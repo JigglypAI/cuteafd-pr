@@ -858,7 +858,7 @@ def test_v7_release_cards_match_live_and_retired_inventory():
     hy4, = [row for row in published["cells"] if row["checkpoint"] == HY4_MC]
     assert hy4["1rtx"]["status"] == hy4["2rtx"]["status"] == "current"
     hy4_full, = [row for row in published["cells"] if row["checkpoint"] == HY4_FULL_MC]
-    assert hy4_full["1rtx"]["status"] == hy4_full["2rtx"]["status"] == "pending"
+    assert hy4_full["1rtx"]["status"] == hy4_full["2rtx"]["status"] == "current"
     # #2675 / #2782: the K8-compact v7 smoke cards are published, each on its own report.
     for row in published["cells"] + published["supplemental"]:
         if row["checkpoint"] in V7_MC:
@@ -925,14 +925,9 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
                 report = json.loads((ROOT / directory / "report.json").read_text())
                 snapshot = Path(report["server"]["configuration"]["snapshot"])
                 assert snapshot.name == revision, (study["checkpoint"], view, snapshot.name, revision)
-        if study["checkpoint"] == HY4_MC:
-            # #2675: Hy4-flash has only its K8 main card (2x+0); compare views are unmeasured.
-            assert {v for v, d in study["views"].items() if d} == {"k8-compact"}
-        if study["checkpoint"] == HY4_FULL_MC:
-            assert not any(study["views"].values())
-        if study["checkpoint"] == GLMF_MUL1:
-            # Its v7 K8 cards are pending; the earlier original-view max card is its original study.
-            assert {v for v, d in study["views"].items() if d} == {"original"}
+        # v7.0.0: every compared view of every kept MC study has its own Release smoke card.
+        assert all(study["views"].values()), (study["checkpoint"], study["views"])
+        assert len(set(study["views"].values())) == len(study["views"]), study["checkpoint"]
 
 
 @pytest.mark.parametrize("path", starting_configs(), ids=lambda p: p.name)
