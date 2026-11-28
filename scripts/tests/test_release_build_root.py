@@ -81,8 +81,10 @@ def _recording_shims(log: Path, guard_log: Path) -> dict[str, str]:
             done
             printf '%s\\n' "$build_dir" >>{log}
             mkdir -p "$build_dir/v41_experts" "$build_dir/v41_fp8" "$build_dir/x86-64-v4"
-            printf 'native\\n' >"$build_dir/libcuteafd_native.so"
-            printf 'native\\n' >"$build_dir/x86-64-v4/libcuteafd_native.so"
+            # A real shared library: the release script checks the V4.1 ABI with nm.
+            printf 'void cuteafd_v41_local_expert_info(void){{}}\\nvoid cuteafd_v41_tp2_expert_info(void){{}}\\n' >"$build_dir/abi.c"
+            cc -shared -fPIC -o "$build_dir/libcuteafd_native.so" "$build_dir/abi.c"
+            cc -shared -fPIC -o "$build_dir/x86-64-v4/libcuteafd_native.so" "$build_dir/abi.c"
             printf '{{}}\\n' >"$build_dir/v41_experts/v41_experts.json"
             printf '{{}}\\n' >"$build_dir/v41_fp8/v41_fp8.json"
             """,

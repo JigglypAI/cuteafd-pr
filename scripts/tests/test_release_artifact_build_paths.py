@@ -219,8 +219,10 @@ def test_relocated_cargo_target_is_where_the_daemon_is_installed(scratch):
           cp "$build_dir/$expert_dir/v41_experts.json" "$build_dir/$expert_dir/v41_nvfp4_experts.json"
         done
         mkdir -p "$build_dir/v41_experts" "$build_dir/v41_fp8" "$build_dir/x86-64-v4"
-        printf 'native\\n' >"$build_dir/libcuteafd_native.so"
-        printf 'native v4\\n' >"$build_dir/x86-64-v4/libcuteafd_native.so"
+        # A real shared library: the release script checks the V4.1 ABI with nm.
+        printf 'void cuteafd_v41_local_expert_info(void){}\\nvoid cuteafd_v41_tp2_expert_info(void){}\\n' >"$build_dir/abi.c"
+        cc -shared -fPIC -o "$build_dir/libcuteafd_native.so" "$build_dir/abi.c"
+        cc -shared -fPIC -o "$build_dir/x86-64-v4/libcuteafd_native.so" "$build_dir/abi.c"
         printf '{}\\n' >"$build_dir/v41_experts/v41_experts.json"
         printf '{}\\n' >"$build_dir/v41_fp8/v41_fp8.json"
         exit 0
@@ -289,7 +291,7 @@ def test_relocated_cargo_target_is_where_the_daemon_is_installed(scratch):
     # read the same selected target rather than a hardcoded default.
     assert (output / "cuteafd").read_text() == "daemon\n"
     assert (output / "bin-variants" / "x86-64-v4" / "cuteafd").read_text() == "daemon\n"
-    assert (output / "lib-variants" / "x86-64-v4" / "libcuteafd_native.so").read_text() == "native v4\n"
+    assert (output / "lib-variants" / "x86-64-v4" / "libcuteafd_native.so").is_file()
     assert not (output / "cargo-target").exists()
 
 
