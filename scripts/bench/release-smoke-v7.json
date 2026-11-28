@@ -1072,7 +1072,7 @@
         "MODEL_ID": "thinkingmachines/Inkling-2-Mini",
         "MODEL_REVISION": "7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6",
         "EXPERT_BACKEND": "local",
-        "SPECULATOR": "dspark",
+        "SPECULATOR": "dflash2",
         "VISION": "auto",
         "AUDIO": "off"
       }
