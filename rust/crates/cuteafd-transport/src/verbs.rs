@@ -1690,6 +1690,10 @@ struct VerbsHostProtocolV2PendingChunkRoundtrip {
     assembler: ProtocolV2ResponseChunkAssembler,
     response_frames: usize,
     response_wire_bytes: usize,
+    /// Set for a kind-5 Engram fetch, which has no chunk
+    /// consumer. Its reply frames are appended here and the oneshot completes
+    /// on the final frame (see [`EngramFetchReply`]).
+    fetch_reply: Option<EngramFetchReply>,
     total_started: Option<Instant>,
     encode_ms: f64,
     expected_response_ms: f64,
@@ -1698,6 +1702,18 @@ struct VerbsHostProtocolV2PendingChunkRoundtrip {
     copy_recv_ms: f64,
     post_recv_ms: f64,
     parse_ms: f64,
+}
+
+/// A kind-5 fetch's pending state: the reply body so far, where the caller
+/// waits for it, and when it was posted (the stale-entry bound counts from
+/// here, `LocalTp4Client::reap_engram`). When the caller stopped waiting (its
+/// deadline passed) the receiver is gone and the late reply is dropped into
+/// this entry — absorbed, never matched to another request, never a
+/// session retirement.
+pub(crate) struct EngramFetchReply {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) tx: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
+    pub(crate) posted: Instant,
 }
 
 struct VerbsHostProtocolV2ChunkSubmissionTiming {
@@ -1721,6 +1737,7 @@ impl VerbsHostProtocolV2PendingChunkRoundtrip {
             assembler,
             response_frames: 0,
             response_wire_bytes: 0,
+            fetch_reply: None,
             total_started: timing.total_started,
             encode_ms: timing.encode_ms,
             expected_response_ms: timing.expected_response_ms,
@@ -2587,7 +2604,9 @@ impl VerbsHostProtocolV2PersistentClientSession {
     }
 
     fn fits(&self, request: &ExpertProtocolV2Request) -> Result<bool> {
-        if let Some(lease) = &self.endpoint.credits.endpoint { lease.validate_request(&request.header)?; }
+        if let Some(lease) = &self.endpoint.credits.endpoint {
+            lease.validate_request_of(&request.header, crate::is_engram_fetch(request))?;
+        }
         let request_wire_bytes = request.wire_stats().wire_bytes;
         let response_wire_bytes = verbs_host_expected_response_wire_bytes(request)?;
         Ok(request_wire_bytes <= self.request_capacity_wire_bytes
@@ -2750,9 +2769,50 @@ impl VerbsHostProtocolV2PersistentClientSession {
         let view = ExpertProtocolV2ResponseView::parse(response_frame.as_ref())
             .context("validating pipelined persistent verbs-host ProtocolV2 response chunk")?;
         let more_chunks = view.more_chunks();
-        let front = pending
-            .front_mut()
-            .context("persistent verbs-host response arrived without a pending request")?;
+        // Request-id demux: a frame is attributed by
+        // its own `request_id`, never by queue position, so a kind-5 fetch entry
+        // left in front by a missed deadline cannot be handed the next wave's
+        // reply. Ids are unique per connection: waves count from 1
+        // (`next_request_id`), fetches from `ENGRAM_FETCH_REQUEST_ID_BASE`.
+        let request_id = view.header.request_id;
+        let Some(index) = demux_index(pending.iter().map(|entry| entry.request.header.request_id), request_id)
+        else {
+            bail!("persistent verbs-host response request_id {request_id} matches none of the {} pending requests",
+                pending.len());
+        };
+        if pending[index].fetch_reply.is_some() {
+            // The identity fields only: an expert error reply (status Error,
+            // zero rows) is a FETCH error carried to the caller, not a dead
+            // connection (`ensure_success` would error the session).
+            validate_response_identity_matches_request(&view.header, &pending[index].request)?;
+            let status = view.header.status;
+            let (_, _, payload_start, payload_end) =
+                response_chunk_metadata_from_view(&view, response_frame.as_ref())?;
+            let entry = &mut pending[index];
+            let reply = entry.fetch_reply.as_mut().expect("fetch entry");
+            if status == ExpertProtocolV2Status::Ok {
+                reply.bytes.extend_from_slice(&response_frame.as_ref()[payload_start..payload_end]);
+            }
+            entry.response_frames += 1;
+            entry.response_wire_bytes = entry.response_wire_bytes.checked_add(response_wire_bytes)
+                .context("persistent verbs-host received response byte count overflow")?;
+            entry.copy_recv_ms += copy_recv_ms;
+            entry.post_recv_ms += post_recv_ms;
+            entry.parse_ms += elapsed_ms_optional(parse_started);
+            if more_chunks { return Ok(()); }
+            let completed = pending.remove(index).expect("persistent verbs-host pending request is present");
+            let reply = completed.fetch_reply.expect("fetch entry");
+            // The receiver is gone when the fetch missed its deadline: the late
+            // reply is then dropped here, which is the absorption rule.
+            let _ = reply.tx.send(if status == ExpertProtocolV2Status::Ok {
+                Ok(reply.bytes)
+            } else {
+                Err(anyhow::anyhow!("engram shard returned status {status:?} for request {}",
+                    completed.request.header.request_id))
+            });
+            return Ok(());
+        }
+        let front = &mut pending[index];
         front.assembler.accept(&front.request, &view)?;
         let (header, row_indices, payload_start, payload_end) =
             response_chunk_metadata_from_view(&view, response_frame.as_ref())?;
@@ -2787,7 +2847,7 @@ impl VerbsHostProtocolV2PersistentClientSession {
         }
 
         let completed = pending
-            .pop_front()
+            .remove(index)
             .expect("persistent verbs-host pending request is present");
         let response_executor_id = completed.assembler.finish_validation()?.executor_id;
         if timing_enabled {
@@ -3497,6 +3557,7 @@ fn handle_verbs_host_protocol_v2_persistent_connection(
         start,
         crate::protocol_v2_timing_from_env(),
     )?;
+    connection.set_engram_server(executor.engram_server());
     loop {
         if !connection.poll(None, |request, payload, emit| {
             executor.execute_streaming_device_payload_with_identity(request, payload, emit)
@@ -4629,6 +4690,12 @@ fn verbs_host_expected_response_for_request(
 }
 
 pub(crate) fn verbs_host_expected_response_wire_bytes(request: &ExpertProtocolV2Request) -> Result<usize> {
+    // A kind-5 fetch replies one 264 B row per id, not the
+    // request's (1 B/row) hidden geometry, so `fits()`, `post_request` and the
+    // timing line name the real reply size.
+    if crate::is_engram_fetch(request) {
+        return crate::engram_fetch_reply_wire_bytes(request.header.row_count as usize);
+    }
     if let Some(plan) = &request.partial {
         // A partial reply is its header and the request's own region payload, never row-indexed.
         let rows = request.header.row_count as usize;
@@ -4677,7 +4744,24 @@ pub(crate) fn verbs_host_expected_response_wire_bytes(request: &ExpertProtocolV2
         .context("verbs-host expected response wire byte count overflow")
 }
 
+/// Which outstanding request a reply frame belongs to: the one whose
+/// `request_id` it carries (`None`: no such request is outstanding).
+pub(crate) fn demux_index<I: Iterator<Item = u64>>(mut outstanding: I, request_id: u64) -> Option<usize> {
+    outstanding.position(|id| id == request_id)
+}
+
 fn validate_response_matches_request(
+    response: &ExpertProtocolV2ResponseHeader,
+    request: &ExpertProtocolV2Request,
+) -> Result<()> {
+    validate_response_identity_matches_request(response, request)?;
+    response.ensure_success(request.header.row_count)
+}
+
+/// The identity half of [`validate_response_matches_request`] without the
+/// status check: a kind-5 fetch's error reply is a fetch error the caller
+/// receives, not a failed connection.
+fn validate_response_identity_matches_request(
     response: &ExpertProtocolV2ResponseHeader,
     request: &ExpertProtocolV2Request,
 ) -> Result<()> {
@@ -4702,7 +4786,7 @@ fn validate_response_matches_request(
             request.header.layer_id
         );
     }
-    response.ensure_success(request.header.row_count)
+    Ok(())
 }
 
 fn validate_control_endpoint_metadata(
@@ -5929,4 +6013,30 @@ mod persistent_tests {
             max_sge: 1,
         }
     }
+}
+
+/// Accounting: a kind-5 fetch replies one
+/// 264 B row per id, not the request's 1 B/row hidden geometry, so `fits()` and
+/// `post_request` size it by the real reply.
+#[cfg(test)]
+#[test]
+fn expected_response_wire_bytes_size_a_kind_five_reply_at_264_bytes_per_row() -> Result<()> {
+    let fetch = |rows: usize| crate::build_engram_fetch_request(1 << 63, 1, &(0..rows as u32).collect::<Vec<_>>(), 0);
+    assert_eq!(verbs_host_expected_response_wire_bytes(&fetch(3)?)?, EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN + 3 * 264);
+    assert_eq!(verbs_host_expected_response_wire_bytes(&fetch(992)?)?, 261_984);
+    Ok(())
+}
+
+/// Request-id demux: a reply frame is attributed by its own
+/// `request_id`, never by queue position, so a fetch entry left in front by a
+/// missed deadline is never handed a wave's reply.
+#[cfg(test)]
+#[test]
+fn reply_frames_are_matched_by_request_id_not_position() {
+    let late_fetch = 1_u64 << 63;
+    let outstanding = [late_fetch, 10, 11];
+    assert_eq!(demux_index(outstanding.into_iter(), 10), Some(1), "the wave reply skips the absorbed fetch");
+    assert_eq!(demux_index(outstanding.into_iter(), late_fetch), Some(0));
+    assert_eq!(demux_index(outstanding.into_iter(), 11), Some(2));
+    assert_eq!(demux_index(outstanding.into_iter(), 99), None);
 }

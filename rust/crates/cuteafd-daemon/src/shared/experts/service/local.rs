@@ -297,6 +297,9 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let family = cuteafd_loader::plan::family::detect(&inventory).map_or("", |family| family.id());
     config.attention.validate_view(&view)?;
     let v41 = family == "deepseek_v41";
+    // This rank's Engram shard (knob `CUTEAFD_ENGRAM_SHARD`);
+    // every accepted connection answers kind-5 fetches from it.
+    let engram = super::engram_shard(&config.snapshot, config.rank)?;
     let mut catalog = if v41 {
         cuteafd_loader::read_official_v41_spark_catalog(&config.snapshot, config.rank, config.world)?
     } else {
@@ -683,7 +686,9 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             progressed |= queues.complete_ready(owner, execution)?;
         }
         if connections.is_empty() {
-            connections.push(incoming.recv().context("native RoCE admission stopped")?);
+            let mut connection = incoming.recv().context("native RoCE admission stopped")?;
+            connection.set_engram_server(engram.clone());
+            connections.push(connection);
             holding.push(std::collections::VecDeque::new());
             progressed = true;
             pending_steady_log = true;
@@ -694,7 +699,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 Some(connections.len()),
                 Some((ring_budget_log.used(), ring_budget_log.peak())),
             );
-        } else if let Ok(connection) = incoming.try_recv() {
+        } else if let Ok(mut connection) = incoming.try_recv() {
+            connection.set_engram_server(engram.clone());
             progressed = true;
             if connections.len() < 16 {
                 connections.push(connection);
@@ -760,17 +766,20 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     let mut input_address = 0;
                     let launched = connections[index].begin_deferred(wait, deferred_limit, |view, mapped| {
                         input_address = mapped.hidden_payload.ptr as usize;
+                        // A kind-5 fetch takes no owner and
+                        // no GPU unit; the connection answers it (`None`).
+                        if cuteafd_transport::is_engram_fetch_view(view) { return Ok((None, false)); }
                         let owner = execution_owner(&owners, view, mapped.execution_lane)?;
                         queues.admit(owner)?;
                         serve.launch(&mut executions[owner], view, mapped).map(|launched| {
-                            (owner, launched)
+                            (Some(owner), launched)
                         }).map_err(|failure| {
                             launch_failed = failure.execution;
                             failure.error
                         })
                     });
                     match launched {
-                        Ok(Some((owner, true))) => {
+                        Ok(Some((Some(owner), true))) => {
                             received = true;
                             intake_stats.received += 1;
                             holding[index].push_back(queues.record_request(owner, input_address)?);
@@ -789,7 +798,31 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                         }
                         // The host-only path drains its owner before using blocking
                         // uploads. Earlier replies still leave in connection order.
-                        Ok(Some((owner, false))) => (|| -> Result<bool> {
+                        // A kind-5 fetch is answered from this
+                        // rank's shard by the connection (`serve_request`),
+                        // never by an execution. Earlier replies on the
+                        // connection still leave first (the coordinator posts a
+                        // fetch only with no wave in flight, so none are held).
+                        Ok(Some((None, _))) => (|| -> Result<bool> {
+                            received = true;
+                            intake_stats.received += 1;
+                            while let Some(earlier) = holding[index].front().copied() {
+                                executions[earlier.owner].flush_staged()?;
+                                executions[earlier.owner].synchronize()?;
+                                queues.complete_ready(earlier.owner, &mut executions[earlier.owner])?;
+                                connections[index].finish_deferred(|view, mapped, emit| {
+                                    let response = Serve::device_response(view, mapped, executor_id, &config)?;
+                                    emit(ProtocolV2ExecutorResponseRef::Device(response))
+                                })?;
+                                holding[index].pop_front();
+                                queues.release(earlier)?;
+                            }
+                            connections[index].finish_deferred(|_, _, _| {
+                                anyhow::bail!("a kind-5 Engram fetch is answered by its connection, never by an execution")
+                            })?;
+                            Ok(true)
+                        })(),
+                        Ok(Some((Some(owner), false))) => (|| -> Result<bool> {
                             received = true;
                             intake_stats.received += 1;
                             executions[owner].flush_staged()?;

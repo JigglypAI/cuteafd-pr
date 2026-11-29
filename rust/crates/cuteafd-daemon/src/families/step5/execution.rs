@@ -995,7 +995,7 @@ impl<'e, 'a> Execution<'e, 'a> {
             ExpertV2SourceKind::Decode => Cycle::Decode,
             ExpertV2SourceKind::MtpVerify => Cycle::Verify,
             ExpertV2SourceKind::Prefill => Cycle::Prefill,
-            ExpertV2SourceKind::Benchmark => Cycle::Other,
+            ExpertV2SourceKind::Benchmark | ExpertV2SourceKind::EngramFetch => Cycle::Other,
         };
         for bank in &self.main.graphs { bank.cycle(cycle); }
     }

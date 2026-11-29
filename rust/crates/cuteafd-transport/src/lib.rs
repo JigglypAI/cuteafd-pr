@@ -73,6 +73,9 @@ pub use protocol_v2::{
     EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,
     EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3,
     EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES, EXPERT_PROTOCOL_V2_PARTIAL_REGION_ALIGN, PartialReplyPlan, PartialWire,
+    build_engram_fetch_request, decode_engram_fetch_reply, engram_fetch_error_response,
+    engram_fetch_reply_wire_bytes, ensure_engram_frame_fits, is_engram_fetch, is_engram_fetch_view,
+    serve_engram_fetch, EngramRowServer, ENGRAM_ROW_BYTES,
 };
 #[cfg(test)]
 pub(crate) use protocol_v2_tcp::handle_protocol_v2_synthetic_connection;

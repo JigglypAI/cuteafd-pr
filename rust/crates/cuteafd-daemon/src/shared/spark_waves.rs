@@ -472,6 +472,43 @@ pub(crate) trait Backend {
     /// After a failure: clears every pull descriptor, then releases every
     /// wait up to `sequence` (`arrived` of every rank and `landed`).
     fn fail(&mut self, sequence: u32) { self.publish(sequence) }
+    /// Serve every queued Engram fetch whose owner can take
+    /// one now, at the wave boundary (the worker calls this only with no wave
+    /// in flight). Returns the jobs completed (served or failed). Knob off:
+    /// no drain exists and this is 0.
+    fn drain_engram(&mut self) -> usize { 0 }
+    /// How long an idle worker may block on its channel before draining
+    /// again: `Some` only with an Engram drain installed (knob on), `None`
+    /// keeps today's blocking `recv`.
+    fn engram_idle_poll(&self) -> Option<Duration> { None }
+}
+
+/// The knob-on Engram drain a link's worker owns. Built only
+/// from `EngramRemote::from_env()` = `Some` (`CUTEAFD_ENGRAM_RDMA` on); with the
+/// knob off nothing of it exists.
+pub(crate) struct EngramDrain {
+    queue: std::sync::Arc<cuteafd_loader::EngramFetchQueue>,
+    /// `CUTEAFD_ENGRAM_IDLE_POLL_US` (config, no compiled default).
+    idle_poll: Duration,
+    /// `CUTEAFD_ENGRAM_FRAME_ROWS`: checked against every rank's reply slot
+    /// when the worker starts ([`cuteafd_transport::ensure_engram_frame_fits`]).
+    frame_rows: usize,
+}
+
+impl EngramDrain {
+    /// The drain for a link of `ranks` ranks. The expert-side shard key: an
+    /// expert serves host index == its Spark rank (`--rank`), so the column
+    /// map's owner host `h` is fetched from rank `h` of this link; a map with
+    /// more hosts than the link has ranks would name owners nobody serves and
+    /// is refused here.
+    pub(crate) fn new(remote: &cuteafd_loader::EngramRemote, ranks: usize) -> Result<Self> {
+        let config = remote.config();
+        ensure!(config.column_map.hosts() <= ranks,
+            "{}: the column map names {} hosts but the link has {ranks} Spark ranks (host index = rank)",
+            cuteafd_loader::ENGRAM_COLUMN_MAP_ENV, config.column_map.hosts());
+        Ok(Self { queue: std::sync::Arc::clone(remote.queue()), idle_poll: config.idle_poll,
+            frame_rows: config.frame_rows })
+    }
 }
 
 struct Inflight<W> {
@@ -560,18 +597,33 @@ pub(crate) fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Com
         loop {
             let mut progressed = false;
             let mut closed = false;
+            // Engram fetches ride this link's expert
+            // connections, which only this thread owns, and only between waves:
+            // drained here, at the top of the pass, with no wave in flight.
+            if inflight.is_empty() && backend.drain_engram() > 0 { progressed = true; }
             let empty = queued.is_empty() && inflight.is_empty();
             if empty && idle_passes % IDLE_CLOCK == 0 && idle_since.is_some_and(|since| since.elapsed() >= IDLE_SPIN) {
-                // Nothing outstanding: block until the engine sends.
-                match inbox.recv() {
-                    Ok(Command::Wave(job)) => { highest = Some(job.sequence); queued.push_back(job); progressed = true; }
-                    Ok(Command::Cancel) => { backend.release_consumed(); return Ok(Stop::Cancelled); }
-                    Ok(Command::Census(reply)) => answer_census(backend, true, reply),
-                    Err(_) => {
+                // Nothing outstanding: block until the engine sends. With an
+                // Engram drain installed, wake every configured idle poll so a
+                // fetch submitted while the link rests is still posted.
+                let command = match backend.engram_idle_poll() {
+                    Some(poll) => match inbox.recv_timeout(poll) {
+                        Ok(command) => Some(Ok(command)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(())),
+                    },
+                    None => Some(inbox.recv().map_err(|_| ())),
+                };
+                match command {
+                    Some(Ok(Command::Wave(job))) => { highest = Some(job.sequence); queued.push_back(job); progressed = true; }
+                    Some(Ok(Command::Cancel)) => { backend.release_consumed(); return Ok(Stop::Cancelled); }
+                    Some(Ok(Command::Census(reply))) => answer_census(backend, true, reply),
+                    Some(Err(())) => {
                         // At rest: the frames of reduces already consumed go back now.
                         backend.release_consumed();
                         return Ok(Stop::Closed);
                     }
+                    None => {}
                 }
             }
             loop {
@@ -776,6 +828,18 @@ pub(crate) trait Transport: Send + 'static {
     /// Per rank: reply frames its receive ring lets consumers keep at once
     /// (0: frames are copies, which keep no receive).
     fn retained_reply_slots(&self) -> Vec<usize>;
+    /// Post one kind-5 fetch to `rank` on this transport's
+    /// own connection and return its reply payload (no wave in flight).
+    fn fetch_engram(&mut self, _rank: usize, _request: &ExpertProtocolV2Request, _deadline: Duration)
+        -> Result<Vec<u8>> {
+        anyhow::bail!("this transport cannot serve an Engram fetch")
+    }
+    /// Whether `rank` can take a fetch now (also reaps stale fetch entries).
+    fn engram_rank_free(&mut self, _rank: usize) -> bool { false }
+    /// The check that one frame of `frame_rows` row ids fits every rank's reply slot.
+    fn ensure_engram_frame_fits(&self, _frame_rows: usize) -> Result<()> {
+        anyhow::bail!("this transport cannot serve an Engram fetch")
+    }
 }
 
 impl Transport for SparkExperts {
@@ -799,6 +863,13 @@ impl Transport for SparkExperts {
     fn abandon(&mut self) { self.abandon_waves("Spark exchange failed with waves in flight"); }
     fn cancel(&mut self) { self.cancel_waves(); }
     fn retained_reply_slots(&self) -> Vec<usize> { SparkExperts::retained_reply_slots(self) }
+    fn fetch_engram(&mut self, rank: usize, request: &ExpertProtocolV2Request, deadline: Duration) -> Result<Vec<u8>> {
+        SparkExperts::fetch_engram(self, rank, request, deadline)
+    }
+    fn engram_rank_free(&mut self, rank: usize) -> bool { SparkExperts::engram_rank_free(self, rank) }
+    fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {
+        SparkExperts::ensure_engram_frame_fits(self, frame_rows)
+    }
 }
 
 /// Bytes of one rank's pull descriptor ([`PullFrames`]) in the mapped block.
@@ -892,6 +963,8 @@ struct Native<T: Transport> {
     receiving: Vec<(usize, Vec<PullEntry>, Vec<T::Frame>)>,
     /// Landed waves' frames, oldest first, until their reduce was consumed.
     retained: VecDeque<Retained<T::Frame>>,
+    /// The knob-on Engram drain; `None` with the knob off.
+    engram: Option<EngramDrain>,
 }
 
 impl<T: Transport> Native<T> {
@@ -906,6 +979,22 @@ impl<T: Transport> Native<T> {
 
 impl<T: Transport> Backend for Native<T> {
     type Wave = T::Wave;
+
+    fn drain_engram(&mut self) -> usize {
+        let Some(engram) = &self.engram else { return 0 };
+        let deadline = engram.queue.deadline();
+        // Both closures need the transport: `ready` asks (and reaps) a rank,
+        // `fetch` posts on it; the drain calls them one at a time.
+        let transport = std::cell::RefCell::new(&mut self.transport);
+        engram.queue.drain_ready(|owner| transport.borrow_mut().engram_rank_free(owner), |job| {
+            let request = cuteafd_transport::build_engram_fetch_request(job.request_id, job.layer, &job.ids, 0)?;
+            // A wire deadline miss comes back as `EngramDeadlineMissed` (failed_deadline).
+            let payload = transport.borrow_mut().fetch_engram(job.owner, &request, deadline)?;
+            cuteafd_transport::decode_engram_fetch_reply(&payload, job.ids.len())
+        })
+    }
+
+    fn engram_idle_poll(&self) -> Option<Duration> { self.engram.as_ref().map(|engram| engram.idle_poll) }
 
     fn allocation_census(&self) -> cuteafd_transport::TransportAllocationCensus {
         let mut census = self.transport.allocation_census();
@@ -1295,8 +1384,17 @@ impl<'a> Waves<'a> {
     /// `intake`'s slots, staging each wave's request in `arenas` (one per slot).
     pub(crate) fn start<T: Transport>(library: &'a NativeLibrary, intake: Intake, transport: T,
         grouping: Vec<cuteafd_transport::worker_selection::InstalledExpertGrouping>,
-        arenas: Vec<StagingArena>, timing: bool, storage: std::rc::Rc<ExchangeStorage<'a>>) -> Result<Self> {
+        arenas: Vec<StagingArena>, timing: bool, storage: std::rc::Rc<ExchangeStorage<'a>>,
+        engram: Option<EngramDrain>) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("spark-intake");
+        if let Some(drain) = &engram {
+            // A GPU-landing rank would land a fetch's rows in a wave's device
+            // slot; refuse the knob-on start instead of failing every fetch.
+            ensure!(intake.landing == 0, "{}=1 needs a host-intake link (CUTEAFD_SPARK_INTAKE=pinned or host); this \
+                link lands ranks {:#b} in GPU memory", cuteafd_loader::ENGRAM_RDMA_ENV, intake.landing);
+            transport.ensure_engram_frame_fits(drain.frame_rows)
+                .with_context(|| format!("{}={}", cuteafd_loader::ENGRAM_FRAME_ROWS_ENV, drain.frame_rows))?;
+        }
         let slots = intake.geometry.slots();
         let range_bytes = intake.geometry.reserve_rows() * intake.row_bytes;
         ensure!(arenas.len() == slots, "one staging arena per admitted slot");
@@ -1326,7 +1424,8 @@ impl<'a> Waves<'a> {
             prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing, arenas: arenas.clone(), words,
             pulls: pulls.unwrap_or(Pulls { base: 0 }), slots, ranks: intake.ranks, row_bytes: intake.row_bytes,
             landing: intake.landing, placed: intake.placed,
-            receiving: (0..intake.ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new() };
+            receiving: (0..intake.ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new(),
+            engram };
         let cut = intake.geometry.cut();
         tracing::info!(slots, waves = cut.waves, rows = cut.rows, reserve_rows = intake.geometry.reserve_rows(),
             ranks = intake.ranks, landing = format!("{:#b}", intake.landing), placed = intake.placed,

@@ -209,6 +209,11 @@ impl<'a> NativeTp4Wave<'a> {
     pub(crate) fn bootstrap(&mut self, nvfp4: bool) -> Result<()> {
         self.own_link()?.bootstrap(nvfp4)
     }
+    /// Install the knob-on Engram remote this lane's link
+    /// worker drains at its wave boundary (before [`Self::bootstrap`]).
+    pub(crate) fn set_engram(&mut self, remote: std::sync::Arc<cuteafd_loader::EngramRemote>) -> Result<()> {
+        self.own_link()?.link().set_engram(remote)
+    }
     /// Prefill slot 0 owns the one prefill link (its non-unit work sends on
     /// it). A units call borrows it for every slot's waves
     /// ([`Self::dispatch_unit`]) and returns it ([`Self::restore_link`]).

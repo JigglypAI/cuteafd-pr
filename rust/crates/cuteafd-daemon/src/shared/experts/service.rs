@@ -83,6 +83,51 @@ pub(crate) async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> 
         .context("native local RoCE owner failed")?
 }
 
+/// The expert-side shard knob. On (`1`/`on`/`true`/`yes`),
+/// this rank loads its slice of the Engram tables into RAM and answers kind-5
+/// fetches from it; off (unset/`0`/`off`/`false`/`no`/empty) nothing is read or
+/// mapped and every fetch gets an error reply.
+pub(crate) const ENGRAM_SHARD_ENV: &str = "CUTEAFD_ENGRAM_SHARD";
+
+/// This rank's Engram shard, or `None` with [`ENGRAM_SHARD_ENV`] off.
+///
+/// The shard key (previously left open): the host index IS this expert's Spark rank
+/// (`--rank`), because the coordinator fetches the column map's owner host `h`
+/// from rank `h` of its link (`spark_waves::EngramDrain`); a separate host-index
+/// key could disagree with the rank and send rows to the wrong owner. The
+/// columns come from the same `CUTEAFD_ENGRAM_COLUMN_MAP` the coordinator reads
+/// (required with the knob on, no default). A rank at or past the map's host
+/// count owns no columns and loads nothing. The shard's bytes are checked
+/// against MemAvailable before anything is mapped (`EngramShard::open`).
+pub(crate) fn engram_shard(snapshot: &std::path::Path, rank: usize)
+    -> Result<Option<std::sync::Arc<dyn cuteafd_transport::EngramRowServer>>> {
+    engram_shard_from_lookup(|key| std::env::var(key).ok(), snapshot, rank)
+}
+
+pub(crate) fn engram_shard_from_lookup(get: impl Fn(&str) -> Option<String>, snapshot: &std::path::Path, rank: usize)
+    -> Result<Option<std::sync::Arc<dyn cuteafd_transport::EngramRowServer>>> {
+    match get(ENGRAM_SHARD_ENV).as_deref().map(str::trim) {
+        None | Some("" | "0" | "false" | "off" | "no") => return Ok(None),
+        Some("1" | "true" | "on" | "yes") => {}
+        Some(other) => anyhow::bail!("{ENGRAM_SHARD_ENV}={other} is neither on (1) nor off (0)"),
+    }
+    let key = cuteafd_loader::ENGRAM_COLUMN_MAP_ENV;
+    let map = get(key).filter(|value| !value.trim().is_empty())
+        .with_context(|| format!("{ENGRAM_SHARD_ENV}=1 requires {key} (the coordinator's column map)"))?;
+    let map = cuteafd_core::EngramColumnMap::parse(&map).with_context(|| format!("{key}={map}"))?;
+    if rank >= map.hosts() {
+        tracing::info!(target: "cuteafd::engram", rank, hosts = map.hosts(), "this rank owns no Engram columns");
+        return Ok(None);
+    }
+    let started = std::time::Instant::now();
+    let shard = cuteafd_loader::EngramShard::open_from_snapshot(snapshot, rank, &map)
+        .with_context(|| format!("loading rank {rank}'s Engram shard"))?;
+    tracing::info!(target: "cuteafd::engram", rank, columns = ?shard.columns(), mapped_bytes = shard.mapped_bytes(),
+        huge_page_aligned = shard.huge_page_aligned(), elapsed_ms = started.elapsed().as_millis() as u64,
+        "Engram shard loaded; kind-5 fetches are answered from RAM");
+    Ok(Some(std::sync::Arc::new(shard)))
+}
+
 #[derive(Clone)]
 pub(crate) struct NativeExpertServiceConfig {
     pub attention: crate::cli::CoreViewArgs,
@@ -573,6 +618,30 @@ mod tests {
             prefill: cuteafd_core::PrefillExecution { capacity, compiled_capacity,
                 unit_rows: capacity, buffered_units: 1 },
         }
+    }
+
+    /// The expert-side shard knob off reads nothing and maps
+    /// nothing (the snapshot path is never touched); on, it needs the column
+    /// map, and a rank past the map's hosts owns no shard.
+    #[test]
+    fn the_engram_shard_knob_off_loads_nothing_and_on_needs_the_column_map() {
+        let missing = std::path::Path::new("/nonexistent/engram-snapshot");
+        for off in [None, Some(""), Some("0"), Some("off")] {
+            let shard = engram_shard_from_lookup(|key| (key == ENGRAM_SHARD_ENV).then(|| off.map(str::to_owned)).flatten(),
+                missing, 0);
+            assert!(shard.unwrap().is_none(), "{off:?} must be off");
+        }
+        let on = |map: Option<&'static str>| move |key: &str| match key {
+            ENGRAM_SHARD_ENV => Some("1".to_owned()),
+            "CUTEAFD_ENGRAM_COLUMN_MAP" => map.map(str::to_owned),
+            _ => None,
+        };
+        let error = format!("{:#}", engram_shard_from_lookup(on(None), missing, 0).err().expect("map required"));
+        assert!(error.contains("CUTEAFD_ENGRAM_COLUMN_MAP"), "{error}");
+        assert!(engram_shard_from_lookup(on(Some("even:2")), missing, 2).unwrap().is_none(), "rank 2 of 2 hosts");
+        assert!(engram_shard_from_lookup(on(Some("even:2")), missing, 0).is_err(), "rank 0 loads from the snapshot");
+        assert!(engram_shard_from_lookup(|key| (key == ENGRAM_SHARD_ENV).then(|| "maybe".to_owned()), missing, 0)
+            .is_err());
     }
 
     fn config(world: usize, rank: usize) -> NativeExpertServiceConfig {

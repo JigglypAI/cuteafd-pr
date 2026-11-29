@@ -88,7 +88,7 @@ pub use cuteafd_core::spark_executions::{DecodeExecution, ExecutionAdmissionErro
 pub fn execution_owner(executions: &SparkExecutions, source: crate::ExpertV2SourceKind, lane: u32, rows: u32)
     -> std::result::Result<ExecutionOwner, ExecutionAdmissionError> {
     use crate::ExpertV2SourceKind::*;
-    executions.owner(match source { Prefill | Benchmark => None, Decode | MtpVerify => Some(lane) }, rows)
+    executions.owner(match source { Prefill | Benchmark | EngramFetch => None, Decode | MtpVerify => Some(lane) }, rows)
 }
 
 impl ModelAdmission {
@@ -948,6 +948,21 @@ pub(crate) struct EndpointReservation {
 impl EndpointReservation {
     pub(crate) fn validate_request(&self, header: &crate::ExpertProtocolV2RequestHeader) -> Result<()> {
         validate_endpoint_request(&self.endpoints.selection, self.index, header)
+    }
+    /// The ingress contract dispatched on the request's kind: a kind-5 Engram
+    /// fetch carries no hidden geometry (1 B per row,
+    /// `Fp8Debug`) and its `layer_id` is an engram layer, not one of the
+    /// expert's loaded layers, so it is held to the endpoint's admitted row
+    /// capacity only; the expert's shard checks the layer and every row id.
+    /// Every other request keeps [`Self::validate_request`] unchanged.
+    pub(crate) fn validate_request_of(&self, header: &crate::ExpertProtocolV2RequestHeader, engram_fetch: bool)
+        -> Result<()> {
+        if !engram_fetch { return self.validate_request(header); }
+        let model = self.endpoints.selection.model().expect("typed endpoint");
+        let capacity = model.endpoints[self.index].capacity.min(model.capacity());
+        ensure!(header.row_count <= capacity,
+            "endpoint {} engram fetch rows {} exceed admitted capacity {capacity}", self.index, header.row_count);
+        Ok(())
     }
     pub(crate) fn index(&self) -> u32 { self.index as u32 }
     pub(crate) fn contract(&self) -> (cuteafd_core::SparkEndpoint, cuteafd_core::SparkRings) {

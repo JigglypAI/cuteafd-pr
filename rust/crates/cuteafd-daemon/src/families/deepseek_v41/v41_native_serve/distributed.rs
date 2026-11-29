@@ -513,9 +513,15 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         Ok(transport)
     }).collect::<Result<Vec<_>>>()?;
     drop(ffn_storage);
+    let engram = super::engram_remote()?;
     if expert_layers < 40 {
         // The workers serve their layers: open the sessions and start each
         // link's exchange worker using its admitted geometry.
+        // The primary decode lane's worker drains the Engram
+        // fetch queue at its wave boundary (one queue per daemon, one drain).
+        if let Some(remote) = &engram {
+            devices[1].run(|| transport.get_mut().set_engram(remote.clone()))?;
+        }
         for transport in std::iter::once(&mut transport).chain(second_transport.as_mut()) {
             devices[1].run(|| transport.get_mut().bootstrap(catalog.nvfp4().is_some()))?;
         }
@@ -541,7 +547,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         cache_bytes=?pool.cache_bytes,reservation_bytes=?pool.reservation_bytes,snapshot_slots,snapshot_bytes,
         rtx_expert_layers=expert_layers,"dual RTX cache reservation after fixed allocations");
     let cache_bytes: [usize;2]=pool.cache_bytes.clone().try_into().map_err(|_|anyhow::anyhow!("dual cache budgets"))?;
-    let pipeline = super::engram_pipeline(&lib, &catalog, &args, &pool)?;
+    let pipeline = super::engram_pipeline(&lib, &catalog, &args, &pool, engram.as_deref())?;
     let mut requests = if args.tp2_attention {
         Requests::new_replicated(&lib,pipeline,args.concurrency as usize,pool.pages,map,cache_bytes)?
     } else { Requests::new_distributed(&lib,pipeline,args.concurrency as usize,pool.pages,map,cache_bytes)? };

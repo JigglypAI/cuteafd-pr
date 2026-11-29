@@ -990,7 +990,7 @@ fn gpu_exchange_queues_a_step_ahead_and_lands_byte_exact() -> Result<()> {
         let geometry = crate::shared::wave_geometry::SlotGeometry::new(slots, max_rows)?;
         let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing, placed: true, next_slot: 0 };
         let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
-        let mut exchange = Waves::start(&library, intake, echo, Vec::new(), arenas, false, storage.clone())?;
+        let mut exchange = Waves::start(&library, intake, echo, Vec::new(), arenas, false, storage.clone(), None)?;
         let _ = words.set(exchange.words());
         let stream = crate::shared::spark_intake::WarmStream::new(library.as_ref())?;
         let ids = DeviceAllocation::new(&library, max_rows * topk * 4, crate::shared::memory::TEST)?;
@@ -1112,7 +1112,7 @@ fn gpu_decode_reduction_captured_before_first_wave_reads_replay_format() -> Resu
         geometry: crate::shared::wave_geometry::SlotGeometry::new(1, rows)?, landing: 3, placed: true, next_slot: 0 };
     let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
     let layout = RouteStaging::new(rows, 6, row_bytes)?;
-    let exchange = Waves::start(&library, intake, echo, Vec::new(), vec![StagingArena::new(layout.bytes)?], false, storage)?;
+    let exchange = Waves::start(&library, intake, echo, Vec::new(), vec![StagingArena::new(layout.bytes)?], false, storage, None)?;
     let binding = exchange.reduction(0);
     assert!(binding.fused.is_some(), "decode format is bound before any host-observed wave");
     let stream = crate::shared::spark_intake::WarmStream::new(library.as_ref())?;
@@ -1192,7 +1192,7 @@ fn terminal_close_with_codec(compressed: bool) -> Result<()> {
     let reducer = storage.reply_reduce.as_ref().map(std::rc::Rc::as_ptr);
     assert_eq!(reducer.is_some(), compressed);
     assert!(owner.exchange_storage(&intake).is_err(), "live exchange storage must not be reset");
-    let mut exchange = Waves::start(&library, intake, echo, Vec::new(), arenas, false, storage)?;
+    let mut exchange = Waves::start(&library, intake, echo, Vec::new(), arenas, false, storage, None)?;
     let _ = words.set(exchange.words());
     let stream = crate::shared::spark_intake::WarmStream::new(library.as_ref())?;
     let ids = DeviceAllocation::new(&library, rows * topk * 4, crate::shared::memory::TEST)?;
@@ -1313,6 +1313,8 @@ struct Ring {
     /// Waves given up after a failure / for a deliberate reset.
     abandoned: Arc<AtomicUsize>,
     cancelled: Arc<AtomicUsize>,
+    /// Kind-5 fetches this fake answered.
+    engram_fetches: Arc<AtomicUsize>,
 }
 struct RingFrame { address: usize, bytes: usize, capacity: usize, free: Arc<Mutex<Vec<(usize, usize)>>> }
 impl ReplyFrame for RingFrame {
@@ -1338,7 +1340,7 @@ impl Ring {
         }).collect();
         Self { ranks, depth, rows, row_bytes, free, posted: Arc::new(AtomicUsize::new(0)), _buffers: buffers,
             fail_poll_after: None, hold_polls: 0, payload_bytes: None, request_bytes: None, landing_slices: Vec::new(), abandoned: Arc::new(AtomicUsize::new(0)),
-            cancelled: Arc::new(AtomicUsize::new(0)) }
+            cancelled: Arc::new(AtomicUsize::new(0)), engram_fetches: Arc::new(AtomicUsize::new(0)) }
     }
 }
 
@@ -1375,6 +1377,20 @@ impl Transport for Ring {
     fn abandon(&mut self) { self.abandoned.fetch_add(1, Ordering::SeqCst); }
     fn cancel(&mut self) { self.cancelled.fetch_add(1, Ordering::SeqCst); }
     fn retained_reply_slots(&self) -> Vec<usize> { vec![self.depth; self.ranks] }
+    /// Answers a kind-5 fetch with each id's 264 B pattern row.
+    fn fetch_engram(&mut self, rank: usize, request: &ExpertProtocolV2Request, _deadline: Duration) -> Result<Vec<u8>> {
+        ensure!(rank < self.ranks && cuteafd_transport::is_engram_fetch(request), "not a fetch for a rank of this ring");
+        self.engram_fetches.fetch_add(1, Ordering::SeqCst);
+        Ok(request.rows.iter().flat_map(|row| engram_row(request.header.layer_id, row.row_id)).collect())
+    }
+    fn engram_rank_free(&mut self, rank: usize) -> bool { rank < self.ranks }
+    fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {
+        cuteafd_transport::ensure_engram_frame_fits(frame_rows, self.rows * self.row_bytes)
+    }
+}
+
+fn engram_row(layer: u32, id: u64) -> Vec<u8> {
+    (0..264u64).map(|i| ((u64::from(layer) * 131 + id * 17 + i) % 251) as u8).collect()
 }
 
 /// The real [`Native`] backend over a [`Ring`], with host memory for the
@@ -1388,7 +1404,8 @@ fn ring_backend(ring: Ring, slots: usize) -> (Native<Ring>, Vec<u8>, Vec<u8>) {
     let row_bytes = ring.row_bytes;
     (Native { transport: ring, reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(), reply_payloads: vec![0; slots],
         prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing: false, arenas: Vec::new(), words, pulls: pulls_at, slots, ranks, row_bytes, landing: 0,
-        placed: true, receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new() },
+        placed: true, receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new(),
+        engram: None },
         control, pulls)
 }
 
@@ -1667,7 +1684,7 @@ fn gpu_pinned_pull_waits_for_its_rank_and_the_control_clobbers() -> Result<()> {
         let stagger = Arc::new(AtomicUsize::new(0));
         let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
         let mut exchange = Waves::start(&library, intake, StaggerSwitch { echo, stagger: stagger.clone() }, Vec::new(),
-            arenas, false, storage.clone())?;
+            arenas, false, storage.clone(), None)?;
         let _ = words.set(exchange.words());
         let stream = crate::shared::spark_intake::WarmStream::new(library.as_ref())?;
         let ids = DeviceAllocation::new(&library, rows * topk * 4, crate::shared::memory::TEST)?;
@@ -2088,4 +2105,110 @@ fn the_reply_pace_of_every_rank_reaches_the_exchange_counters() -> Result<()> {
     assert_eq!(units["busy_ns_total"], serde_json::json!([2_100_000, 0, 2_700_000, 0, 0, 0, 0, 0]));
     assert_eq!(units["idle_ns_total"], serde_json::json!([90_000, 0, 0, 0, 0, 0, 0, 0]));
     Ok(())
+}
+
+// ---- the wave-boundary drain ------------------------------
+
+/// The knob-on config the tests use (every key is required; values are test
+/// inputs, not defaults).
+fn engram_config(hosts: usize) -> cuteafd_loader::EngramRdmaConfig {
+    cuteafd_loader::EngramRdmaConfig::from_lookup(|key| Some(match key {
+        "CUTEAFD_ENGRAM_RDMA" => "1".into(),
+        "CUTEAFD_ENGRAM_COLUMN_MAP" => format!("even:{hosts}"),
+        "CUTEAFD_ENGRAM_FETCH_DEADLINE_US" | "CUTEAFD_ENGRAM_QUEUE_WAIT_US" => "2000000".into(),
+        "CUTEAFD_ENGRAM_IDLE_POLL_US" => "200".into(),
+        "CUTEAFD_ENGRAM_BREAKER_COOLDOWN_MS" => "1".into(),
+        "CUTEAFD_ENGRAM_FETCH_QUEUE_DEPTH" | "CUTEAFD_ENGRAM_FRAME_ROWS" | "CUTEAFD_ENGRAM_BREAKER_FAILURES" => "4".into(),
+        _ => return None,
+    })).unwrap().expect("knob on")
+}
+
+/// Knob off is today's path: the daemon builds no Engram remote (so no queue,
+/// drain or kind-5 post), the worker's backend has no drain, its idle wait is
+/// the blocking `recv`, and a run of waves never touches the fetch path.
+#[test]
+fn knob_off_builds_no_engram_drain_and_the_wave_path_never_fetches() {
+    if std::env::var_os(cuteafd_loader::ENGRAM_RDMA_ENV).is_none() {
+        assert!(crate::families::deepseek_v41::v41_native_serve::engram_remote().unwrap().is_none(),
+            "knob off must build no Engram remote");
+    }
+    let ring = Ring::new(2, 2, 4, 16);
+    let fetches = ring.engram_fetches.clone();
+    let (mut backend, _control, _pulls) = ring_backend(ring, 2);
+    assert!(backend.engram.is_none());
+    assert_eq!(backend.drain_engram(), 0);
+    assert_eq!(backend.engram_idle_poll(), None, "knob off keeps the blocking idle recv");
+    let words = backend.words;
+    let (jobs, inbox) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
+        jobs.send(Command::Wave(built_job(1, 0, 4, &[0, 0], Vec::new()))).unwrap();
+        jobs.send(Command::Wave(built_job(2, 1, 4, &[0, 0], Vec::new()))).unwrap();
+        let started = Instant::now();
+        while !reached(words.load(Counter::Landed), 2) {
+            assert!(!worker.is_finished() && started.elapsed() < Duration::from_secs(5), "the waves never landed");
+            std::thread::yield_now();
+        }
+        drop(jobs);
+        let (result, highest) = worker.join().unwrap();
+        assert_eq!(result.unwrap(), Stop::Closed);
+        assert_eq!(highest, Some(2));
+    });
+    assert_eq!(fetches.load(Ordering::SeqCst), 0, "knob off: no kind-5 fetch is ever posted");
+}
+
+/// Knob on: a fetch the look-ahead submits while the link rests is posted by
+/// the exchange worker at its wave boundary (the idle wait wakes for it) and
+/// its rows reach the submitter in caller order; the counters record it.
+#[test]
+fn a_queued_engram_fetch_is_served_at_the_wave_boundary() {
+    let counters = cuteafd_loader::EngramCounters::new();
+    let remote = cuteafd_loader::EngramRemote::new(engram_config(2), counters.clone());
+    let ring = Ring::new(2, 2, 4, 1024);
+    let fetches = ring.engram_fetches.clone();
+    let (mut backend, _control, _pulls) = ring_backend(ring, 2);
+    backend.engram = Some(EngramDrain::new(&remote, 2).unwrap());
+    assert_eq!(backend.engram_idle_poll(), Some(Duration::from_micros(200)));
+    let (jobs, inbox) = mpsc::channel::<Command>();
+    // Head 0 of layer 1 (host 0) and the last head (host 1): one job per owner.
+    let (first, _) = cuteafd_core::engram_column_range(0, 0).unwrap();
+    let (last, _) = cuteafd_core::engram_column_range(0, 23).unwrap();
+    let ids = [last as u32, first as u32, first as u32 + 1];
+    let rows = remote.rows();
+    let submitter = std::thread::spawn(move || rows.lock().unwrap().fetch_rows(&ids, 1));
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
+        let fetched = submitter.join().unwrap().expect("the fetch must be served at the wave boundary");
+        assert_eq!(fetched, ids.iter().map(|&id| engram_row(1, u64::from(id))).collect::<Vec<_>>(),
+            "rows in caller order");
+        drop(jobs);
+        assert_eq!(worker.join().unwrap().0.unwrap(), Stop::Closed);
+    });
+    assert_eq!(fetches.load(Ordering::SeqCst), 2, "one kind-5 post per owning host");
+    let snapshot = counters.snapshot();
+    assert_eq!((snapshot.submitted, snapshot.served, snapshot.failed), (2, 2, 0));
+    assert_eq!(snapshot.l1_hits, 3);
+}
+
+/// The drain names its owner ranks from the column map (host index = Spark
+/// rank) and refuses a map with more hosts than the link has ranks.
+#[test]
+fn an_engram_map_with_more_hosts_than_ranks_is_refused() {
+    let remote = cuteafd_loader::EngramRemote::new(engram_config(3), cuteafd_loader::EngramCounters::new());
+    let error = format!("{:#}", EngramDrain::new(&remote, 2).err().expect("3 hosts on 2 ranks"));
+    assert!(error.contains("3 hosts") && error.contains("2 Spark ranks"), "{error}");
+    assert!(EngramDrain::new(&remote, 3).is_ok());
+}
+
+/// The source wiring the rig cannot see: the drain runs at the top of the
+/// worker's pass, before `empty` is computed, only with no wave in flight,
+/// and the fetch rides the worker's own transport (no fourth connection).
+#[test]
+fn the_exchange_worker_drains_engram_only_at_its_wave_boundary() {
+    let source = include_str!("spark_waves.rs");
+    let drain = source.find("if inflight.is_empty() && backend.drain_engram() > 0").expect("run_worker drains");
+    let empty = source.find("let empty = queued.is_empty() && inflight.is_empty();").expect("`empty`");
+    assert!(drain < empty, "the drain runs at the top of the pass");
+    assert!(!source.contains("EngramFetchConnection") && !source.contains("engram_connect"),
+        "the fetch must never open its own connection");
 }

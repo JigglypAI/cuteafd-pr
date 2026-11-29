@@ -180,12 +180,11 @@ pub const ENGRAM_IDLE_POLL_ENV: &str = "CUTEAFD_ENGRAM_IDLE_POLL_US";
 ///
 /// Basis: wave request ids come from
 /// `v41_backbone_router.rs::next_request_id`, one process-wide sequence from 1.
-/// Replies on an expert connection are attributed in FIFO order and each one is
-/// checked by `request_id` equality against the request it is matched to
-/// (`verbs.rs`), so a fetch id must never equal a wave id: then a misattributed
-/// reply fails that check instead of being accepted. Fetches take the top half
-/// of the u64 space: the wave sequence would need 2^63 ids (292,471 years at
-/// 1e6 waves/s) to reach it.
+/// Replies on an expert connection are attributed by their `request_id`
+/// (`verbs.rs::demux_index`), so a late fetch reply lands
+/// in its own pending entry; that holds only while a fetch id can never equal a
+/// wave id. Fetches take the top half of the u64 space: the wave sequence would
+/// need 2^63 ids (292,471 years at 1e6 waves/s) to reach it.
 pub const ENGRAM_FETCH_REQUEST_ID_BASE: u64 = 1 << 63;
 
 /// The remote arm's configuration: built only when the knob is on, every value
@@ -1440,16 +1439,17 @@ mod tests {
     }
 
     /// Defect 4: the request-id base's comment states its real basis (wave ids
-    /// are `v41_backbone_router.rs::next_request_id`, a sequence from 1, and a
-    /// reply is checked by `request_id` equality) and cites no demux, which v5
-    /// does not have (replies are attributed FIFO per connection).
+    /// are `v41_backbone_router.rs::next_request_id`, a sequence from 1) and
+    /// cites only reply attribution that exists. At first replies were FIFO and the
+    /// comment had to cite no demux; a later change added the request-id demux
+    /// (`verbs.rs::demux_index`), so the comment must now name that function.
     #[test]
     fn the_request_id_base_comment_names_its_real_basis() {
         let source = include_str!("engram_lookahead.rs");
         let at = source.find("pub const ENGRAM_FETCH_REQUEST_ID_BASE").expect("the constant");
         let doc: Vec<&str> = source[..at].lines().rev().take_while(|line| line.trim_start().starts_with("///")).collect();
         let doc = doc.into_iter().rev().collect::<Vec<_>>().join("\n");
-        assert!(!doc.to_lowercase().contains("demux"), "the comment cites a demux v5 does not have:\n{doc}");
+        assert!(doc.contains("demux_index"), "the comment must name the attribution that exists:\n{doc}");
         assert!(doc.contains("next_request_id"), "the comment must name the wave-id sequence it avoids:\n{doc}");
         assert!(ENGRAM_FETCH_REQUEST_ID_BASE > u64::MAX / 2);
     }

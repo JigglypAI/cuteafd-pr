@@ -275,6 +275,10 @@ fn serving_stats<C: cuteafd_engine::media::EncoderClient>(prefixes: &PrefixCache
         // into `phases.active_decode`, alongside the shared `phases`, `exchange` and
         // `graph_instantiate_ns` groups).
         "active": decoding,
+        // The Engram remote tier's counters (submitted =
+        // served + failed; failed = sum of failed_*; L1 rows served remotely,
+        // L2 rows read from the local table). All zero with CUTEAFD_ENGRAM_RDMA off.
+        "engram": cuteafd_loader::engram_counters_snapshot(),
     });
     stats
 }
@@ -3594,6 +3598,13 @@ mod sampling_tests {
         }
         assert_eq!(snapshot["prefill_queue"]["prefilling"], 2);
         assert!(snapshot["prefill_queue"]["prefetch_waves_cancelled"].is_u64(), "{snapshot}");
+        // The Engram tier counters and the prefill wall-time
+        // denominator are published (prefill tok/s is a stats delta).
+        for key in ["submitted", "served", "failed", "failed_deadline", "l1_hits", "l2_hits", "remote_fetch_ns"] {
+            assert!(snapshot["engram"][key].is_u64(), "missing engram {key} in {snapshot}");
+        }
+        assert!(snapshot["totals"]["prefill_wall_ns"].is_u64() && snapshot["totals"]["prefill_tokens"].is_u64(),
+            "{snapshot}");
         assert!(snapshot["host_cache"].is_null(), "{snapshot}");
         assert!(snapshot["host_cache_config"].is_null(), "{snapshot}");
         for key in COUNTERS {

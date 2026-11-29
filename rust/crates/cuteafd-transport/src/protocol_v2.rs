@@ -168,16 +168,145 @@ pub enum ExpertV2SourceKind {
     Prefill = 2,
     MtpVerify = 3,
     Benchmark = 4,
+    /// Engram row fetch: an expert request whose
+    /// reply is `N x 264 B` rows from the owner's RAM-resident shard, in the
+    /// expert-reply direction on the existing expert connection. 5, not 3
+    /// (3 is `MtpVerify`).
+    EngramFetch = 5,
 }
 
 impl ExpertV2SourceKind {
-    fn from_u16(value: u16) -> Result<Self> {
+    pub(crate) fn from_u16(value: u16) -> Result<Self> {
         match value {
             1 => Ok(Self::Decode),
             2 => Ok(Self::Prefill),
             3 => Ok(Self::MtpVerify),
             4 => Ok(Self::Benchmark),
+            5 => Ok(Self::EngramFetch),
             other => bail!("unknown ExpertProtocolV2 source kind {other}"),
+        }
+    }
+}
+
+// ---- Engram row fetch (kind 5) -------------------------------------------
+//
+// Folded here from an earlier `engram_fetch.rs` (no new file).
+// A fetch is NOT a new message type: it is an expert request whose rows carry
+// `EngramFetch`, whose `layer_id` is the model layer (1 or 14), whose row ids
+// are the engram row ids, and whose hidden payload is one unused byte per row
+// (the protocol requires `rows x stride`). The reply is an ordinary framed
+// expert reply of `rows x ENGRAM_ROW_BYTES`, or status `Error` with zero rows.
+
+/// Bytes of one engram row on the wire (256 B FP8 weight + 8 B UE8M0 scale).
+/// One definition, owned by the loader's shard.
+pub use cuteafd_loader::ENGRAM_ROW_BYTES;
+
+/// Whether `request` is a kind-5 Engram fetch (decided by its first row; the
+/// expert refuses a request that mixes kinds).
+pub fn is_engram_fetch(request: &ExpertProtocolV2Request) -> bool {
+    request.rows.first().is_some_and(|row| row.source_kind == ExpertV2SourceKind::EngramFetch)
+}
+
+/// [`is_engram_fetch`] for a received view (a stream-data frame has no rows).
+pub fn is_engram_fetch_view(view: &ExpertProtocolV2RequestView<'_>) -> bool {
+    view.header.row_count > 0 && !view.stream_data_enabled()
+        && view.row(0).is_ok_and(|row| row.source_kind == ExpertV2SourceKind::EngramFetch)
+}
+
+/// Wire bytes of the reply to a fetch of `rows` ids: one response header plus
+/// `rows x ENGRAM_ROW_BYTES` (no row indices, no debug checksum).
+pub fn engram_fetch_reply_wire_bytes(rows: usize) -> Result<usize> {
+    rows.checked_mul(ENGRAM_ROW_BYTES)
+        .and_then(|payload| payload.checked_add(EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN))
+        .context("engram fetch reply byte count overflow")
+}
+
+/// The check that ONE frame of `frame_rows` row ids fits the reply slot a
+/// session receives into (`response_capacity` wire bytes): a fetch is one
+/// request and one unchunked reply, so a frame that does not fit could never
+/// be answered. Run once when the knob-on drain is installed on a link, with
+/// the configured `CUTEAFD_ENGRAM_FRAME_ROWS`, and again by `fits()` per fetch.
+pub fn ensure_engram_frame_fits(frame_rows: usize, response_capacity: usize) -> Result<()> {
+    let reply = engram_fetch_reply_wire_bytes(frame_rows)?;
+    anyhow::ensure!(frame_rows > 0 && reply <= response_capacity,
+        "an engram frame of {frame_rows} rows replies {reply} B ({EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN} + \
+        {frame_rows} x {ENGRAM_ROW_BYTES}), which does not fit the session's {response_capacity} B reply slot; \
+        at most {} rows fit", response_capacity.saturating_sub(EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN) / ENGRAM_ROW_BYTES);
+    Ok(())
+}
+
+/// Build one kind-5 request for `ids` of model layer `layer` (one frame).
+pub fn build_engram_fetch_request(request_id: u64, layer: u8, ids: &[u32], placement_version: u64)
+    -> Result<ExpertProtocolV2Request> {
+    anyhow::ensure!(!ids.is_empty(), "an engram fetch needs at least one row id");
+    let rows = ids.iter().map(|&id| ExpertProtocolV2RowDescriptor {
+        row_id: u64::from(id),
+        source_kind: ExpertV2SourceKind::EngramFetch,
+        source_request_id: request_id,
+        token_position: 0,
+        route_offset: 0,
+        route_count: 0,
+    }).collect();
+    ExpertProtocolV2Request::new(request_id, placement_version, u32::from(layer), 1, ExpertV2Dtype::Fp8Debug,
+        rows, Vec::new(), vec![0u8; ids.len()])
+}
+
+/// Split a kind-5 reply payload into one `ENGRAM_ROW_BYTES` row per id.
+pub fn decode_engram_fetch_reply(payload: &[u8], expected_rows: usize) -> Result<Vec<Vec<u8>>> {
+    anyhow::ensure!(payload.len() == expected_rows * ENGRAM_ROW_BYTES,
+        "engram shard returned {} B, expected {expected_rows} rows of {ENGRAM_ROW_BYTES} B", payload.len());
+    Ok(payload.chunks(ENGRAM_ROW_BYTES).map(<[u8]>::to_vec).collect())
+}
+
+/// What an expert serves kind 5 from: this rank's RAM-resident shard
+/// ([`cuteafd_loader::EngramShard`] in serving; a fake in tests).
+pub trait EngramRowServer: Send + Sync {
+    /// Append the 264 B rows of `ids` (model layer `layer`) to `payload`; any
+    /// id this server does not hold is an error.
+    fn serve_rows(&self, ids: &[u32], layer: u8, payload: &mut Vec<u8>) -> Result<()>;
+}
+
+impl EngramRowServer for cuteafd_loader::EngramShard {
+    fn serve_rows(&self, ids: &[u32], layer: u8, payload: &mut Vec<u8>) -> Result<()> {
+        cuteafd_loader::EngramShard::serve_rows(self, ids, layer, payload)
+    }
+}
+
+/// The error reply for a fetch this rank cannot serve: status `Error`, zero
+/// rows, so the coordinator completes that fetch as a protocol error (local-read
+/// fallback) instead of waiting for a reply that never comes.
+pub fn engram_fetch_error_response(header: &ExpertProtocolV2RequestHeader) -> Result<ExpertProtocolV2Response> {
+    ExpertProtocolV2Response::new(header.request_id, header.placement_version, header.layer_id, 0,
+        ENGRAM_ROW_BYTES as u32, ExpertV2Dtype::Fp8Debug, ExpertProtocolV2Status::Error, Vec::new())
+}
+
+/// Expert side: answer one kind-5 request from `server`. Always a reply: rows
+/// on success, [`engram_fetch_error_response`] for no shard, a foreign or
+/// unknown row, a non-u8 layer or mixed kinds.
+pub fn serve_engram_fetch(view: &ExpertProtocolV2RequestView<'_>, server: Option<&dyn EngramRowServer>)
+    -> Result<ExpertProtocolV2Response> {
+    let header = &view.header;
+    let served = (|| -> Result<Vec<u8>> {
+        let server = server.context("no engram shard is configured on this rank")?;
+        let layer = u8::try_from(header.layer_id).context("engram fetch layer is not a u8")?;
+        let mut ids = Vec::with_capacity(header.row_count as usize);
+        for index in 0..header.row_count as usize {
+            let row = view.row(index)?;
+            anyhow::ensure!(row.source_kind == ExpertV2SourceKind::EngramFetch, "mixed source kinds in an engram fetch");
+            ids.push(u32::try_from(row.row_id).context("engram row id does not fit u32")?);
+        }
+        let mut payload = Vec::with_capacity(ids.len() * ENGRAM_ROW_BYTES);
+        server.serve_rows(&ids, layer, &mut payload)?;
+        anyhow::ensure!(payload.len() == ids.len() * ENGRAM_ROW_BYTES, "engram shard served a short body");
+        Ok(payload)
+    })();
+    match served {
+        Ok(payload) => ExpertProtocolV2Response::new(header.request_id, header.placement_version, header.layer_id,
+            header.row_count, ENGRAM_ROW_BYTES as u32, ExpertV2Dtype::Fp8Debug, ExpertProtocolV2Status::Ok, payload),
+        Err(error) => {
+            tracing::debug!(target: "cuteafd::engram", request_id = header.request_id, error = %format!("{error:#}"),
+                "engram fetch answered with an error reply");
+            engram_fetch_error_response(header)
         }
     }
 }

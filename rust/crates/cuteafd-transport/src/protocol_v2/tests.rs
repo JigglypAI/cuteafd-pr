@@ -1963,3 +1963,82 @@ fn request_view_reads_and_validates_partial_regions() -> Result<()> {
     assert!(ExpertProtocolV2RequestView::parse(&stray).is_err());
     Ok(())
 }
+
+// ---- kind 5 (Engram row fetch) ---------------------------
+
+/// A test shard: holds the rows of `owned` ids, each a pattern of (layer, id).
+pub(crate) struct PatternShard { pub(crate) owns: fn(u32) -> bool }
+pub(crate) fn engram_pattern(layer: u8, id: u32) -> Vec<u8> {
+    (0..ENGRAM_ROW_BYTES).map(|i| ((u64::from(layer) * 131 + u64::from(id) * 17 + i as u64) % 251) as u8).collect()
+}
+impl EngramRowServer for PatternShard {
+    fn serve_rows(&self, ids: &[u32], layer: u8, payload: &mut Vec<u8>) -> Result<()> {
+        for &id in ids {
+            anyhow::ensure!((self.owns)(id), "row {id} is not in this shard");
+            payload.extend(engram_pattern(layer, id));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn the_engram_fetch_kind_is_five_round_trips_and_does_not_collide() -> Result<()> {
+    assert_eq!(ExpertV2SourceKind::EngramFetch as u16, 5);
+    assert_eq!(ExpertV2SourceKind::from_u16(5)?, ExpertV2SourceKind::EngramFetch);
+    assert_ne!(ExpertV2SourceKind::EngramFetch as u16, ExpertV2SourceKind::MtpVerify as u16);
+    let ids = [0u32, 1, 384_006_167];
+    let request = build_engram_fetch_request(cuteafd_loader::ENGRAM_FETCH_REQUEST_ID_BASE, 14, &ids, 3)?;
+    assert!(is_engram_fetch(&request));
+    let frame = request.encode()?;
+    let view = ExpertProtocolV2RequestView::parse(&frame)?;
+    assert!(is_engram_fetch_view(&view));
+    assert_eq!(view.header.layer_id, 14);
+    for (index, id) in ids.iter().enumerate() {
+        let row = view.row(index)?;
+        assert_eq!((row.row_id, row.source_kind), (u64::from(*id), ExpertV2SourceKind::EngramFetch));
+    }
+    // A wave request is never mistaken for a fetch.
+    assert!(!is_engram_fetch(&request_for_kind(ExpertV2SourceKind::Prefill)?));
+    assert!(build_engram_fetch_request(1, 1, &[], 0).is_err(), "an empty fetch is refused");
+    Ok(())
+}
+
+fn request_for_kind(kind: ExpertV2SourceKind) -> Result<ExpertProtocolV2Request> { request(2, kind) }
+
+/// The frame check: a fetch is one request and ONE
+/// unchunked reply, so `frame_rows x 264 + 96` must fit the reply slot.
+#[test]
+fn a_frame_of_engram_rows_must_fit_the_reply_slot() -> Result<()> {
+    assert_eq!(engram_fetch_reply_wire_bytes(3)?, 96 + 3 * 264);
+    // 96 + 992 x 264 = 261,984 <= 262,144 (one 256 KiB slot); 993 rows do not fit.
+    assert_eq!(engram_fetch_reply_wire_bytes(992)?, 261_984);
+    ensure_engram_frame_fits(992, 262_144)?;
+    let error = format!("{:#}", ensure_engram_frame_fits(993, 262_144).unwrap_err());
+    assert!(error.contains("at most 992 rows"), "{error}");
+    assert!(ensure_engram_frame_fits(0, 262_144).is_err());
+    assert!(engram_fetch_reply_wire_bytes(usize::MAX).is_err());
+    Ok(())
+}
+
+#[test]
+fn the_expert_answers_rows_or_an_error_reply_never_nothing() -> Result<()> {
+    let shard = PatternShard { owns: |id| id % 2 == 0 };
+    let serve = |ids: &[u32], server: Option<&dyn EngramRowServer>| -> Result<ExpertProtocolV2Response> {
+        let frame = build_engram_fetch_request(77, 1, ids, 0)?.encode()?;
+        serve_engram_fetch(&ExpertProtocolV2RequestView::parse(&frame)?, server)
+    };
+    let ok = serve(&[2, 4], Some(&shard))?;
+    assert_eq!(ok.header.status, ExpertProtocolV2Status::Ok);
+    assert_eq!((ok.header.request_id, ok.header.layer_id, ok.header.row_count), (77, 1, 2));
+    assert_eq!(decode_engram_fetch_reply(&ok.partial_output_payload, 2)?,
+        vec![engram_pattern(1, 2), engram_pattern(1, 4)]);
+    for (ids, server) in [(&[2u32, 3][..], Some(&shard as &dyn EngramRowServer)), (&[2][..], None)] {
+        let error = serve(ids, server)?;
+        assert_eq!(error.header.status, ExpertProtocolV2Status::Error);
+        assert_eq!((error.header.request_id, error.header.row_count), (77, 0));
+        assert!(error.partial_output_payload.is_empty());
+        assert!(error.encode().is_ok(), "the error reply is a valid frame");
+    }
+    assert!(decode_engram_fetch_reply(&[0; 263], 1).is_err());
+    Ok(())
+}

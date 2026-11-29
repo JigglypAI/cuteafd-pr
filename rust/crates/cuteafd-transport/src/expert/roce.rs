@@ -200,6 +200,29 @@ impl SparkExperts {
         self.clients.allocation_census()
     }
     pub fn open_waves(&self) -> usize { self.open_waves.len() }
+
+    /// Serve one kind-5 Engram row fetch from `owner_rank`'s shard over the
+    /// connection this transport owns (no new QP, no
+    /// fourth connection). Legal only with no wave in flight: the exchange
+    /// worker calls it at its wave boundary, the one place that holds.
+    pub fn fetch_engram(&mut self, owner_rank: usize, request: &ExpertProtocolV2Request,
+        deadline: std::time::Duration) -> Result<Vec<u8>> {
+        ensure!(self.open_waves.is_empty(), "an engram fetch needs the connection with no wave in flight");
+        self.clients.fetch_single_rank(owner_rank, request, deadline)
+    }
+
+    /// Whether `rank` can take an Engram fetch now (no wave in flight, a live
+    /// host-landing session with a free reply slot); also reaps stale fetch
+    /// entries (`LocalTp4Client::reap_engram`).
+    pub fn engram_rank_free(&mut self, rank: usize) -> bool {
+        self.open_waves.is_empty() && self.clients.engram_rank_free(rank)
+    }
+
+    /// The check that one frame of `frame_rows` Engram row ids fits every
+    /// rank's reply slot (run when the knob-on drain is installed).
+    pub fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {
+        self.clients.ensure_engram_frame_fits(frame_rows)
+    }
     /// Immutable metadata returned by the workers' completed persistent bootstrap.
     pub fn installed_grouping(&self) -> Result<Vec<crate::worker_selection::InstalledExpertGrouping>> {
         self.clients.installed_grouping()

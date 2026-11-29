@@ -380,7 +380,7 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41PrefillStep<'_, '_, 'a, P, 
                 result?;
                 let kind = if matches!(unit.work, V41Unit::ReplayChunk(_)) { console::PrefillKind::Replay }
                     else { console::PrefillKind::Single };
-                console::totals::prefill(chunk.len());
+                console::totals::prefill(chunk.len(), started);
                 console::Prefill::done(kind, 0, 0, 1, chunk.len(), started);
                 tracing::debug!(target: "cuteafd::timing", rows=chunk.len(), total_us=started.elapsed().as_micros() as u64, "target encoder step");
                 *next = range.end;

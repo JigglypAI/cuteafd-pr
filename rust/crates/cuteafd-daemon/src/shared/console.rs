@@ -232,6 +232,12 @@ pub(crate) mod totals {
     static VERIFIED: AtomicU64 = AtomicU64::new(0);
     static ACCEPTED: AtomicU64 = AtomicU64::new(0);
     static LOOP_ABORTS: AtomicU64 = AtomicU64::new(0);
+    /// (Before this field the stats had no prefill wall-time
+    /// denominator): nanoseconds during which at least one prefill chunk ran,
+    /// so prefill tok/s = delta `prefill_tokens` / delta `prefill_wall_ns` x 1e9.
+    static PREFILL_WALL_NS: AtomicU64 = AtomicU64::new(0);
+    /// The end of the prefill busy time already counted (see [`prefill`]).
+    static PREFILL_BUSY_UNTIL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
     pub fn admitted(prompt: usize, cached: usize) {
         ADMITTED.fetch_add(1, Relaxed);
@@ -240,7 +246,24 @@ pub(crate) mod totals {
     }
     pub fn active() -> u64 { ADMITTED.load(Relaxed).saturating_sub(RETIRED.load(Relaxed)) }
     pub fn retired() { RETIRED.fetch_add(1, Relaxed); }
-    pub fn prefill(rows: usize) { PREFILL.fetch_add(rows as u64, Relaxed); }
+    /// A prefill chunk of `rows` rows that ran from `started` until now.
+    /// `prefill_wall_ns` grows by the part of `[started, now]` not already
+    /// counted: chunks are reported as they finish (one serving thread), so
+    /// overlapping chunks (packed members, pipelined units) count once.
+    pub fn prefill(rows: usize, started: std::time::Instant) {
+        PREFILL.fetch_add(rows as u64, Relaxed);
+        prefill_wall(started, std::time::Instant::now());
+    }
+    fn prefill_wall(started: std::time::Instant, finished: std::time::Instant) {
+        let Ok(mut until) = PREFILL_BUSY_UNTIL.lock() else { return };
+        let from = until.map_or(started, |until| until.max(started));
+        PREFILL_WALL_NS.fetch_add(finished.saturating_duration_since(from).as_nanos() as u64, Relaxed);
+        *until = Some(until.map_or(finished, |until| until.max(finished)));
+    }
+    #[cfg(test)]
+    pub(crate) fn prefill_wall_for_test(started: std::time::Instant, finished: std::time::Instant) {
+        prefill_wall(started, finished)
+    }
     /// A reply the loop guard aborted.
     pub fn loop_abort() { LOOP_ABORTS.fetch_add(1, Relaxed); }
     pub fn output(tokens: usize) { OUTPUT.fetch_add(tokens as u64, Relaxed); }
@@ -263,6 +286,7 @@ pub(crate) mod totals {
             "input_tokens": INPUT.load(Relaxed),
             "cached_input_tokens": CACHED.load(Relaxed),
             "prefill_tokens": PREFILL.load(Relaxed),
+            "prefill_wall_ns": PREFILL_WALL_NS.load(Relaxed),
             "output_tokens": OUTPUT.load(Relaxed),
             "verification_rounds": ROUNDS.load(Relaxed),
             "drafted_tokens": DRAFTED.load(Relaxed),
@@ -377,7 +401,7 @@ impl Ticket {
     /// A prefill chunk of `rows` prompt rows that began at `started` just finished.
     #[inline]
     pub fn prefill(&self, rows: usize, index: usize, of: usize, started: Instant) {
-        totals::prefill(rows);
+        totals::prefill(rows, started);
         if let Some(live) = live() {
             live.push(Event::Prefill(Prefill { id: Some(self.id), kind: PrefillKind::Chunk, lane: 0,
                 index: index as u32, of: of.max(index + 1) as u32, rows: rows as u32, started,
@@ -712,6 +736,22 @@ mod tests {
         totals::loop_abort();
         let after = totals::snapshot()["loop_aborts"].as_u64().expect("loop_aborts is a u64");
         assert!(after > before, "loop_abort must increment the total ({before} -> {after})");
+    }
+
+    /// `/v1/stats` totals carry the prefill wall-time
+    /// denominator, and overlapping chunks (packed members, pipelined units)
+    /// count once while idle gaps do not count. Intervals sit an hour ahead so
+    /// a concurrent test's real chunk (in the past) adds nothing.
+    #[test]
+    fn prefill_wall_counts_busy_time_once_and_no_gaps() {
+        let base = Instant::now() + std::time::Duration::from_secs(3600);
+        let at = |ms: u64| base + std::time::Duration::from_millis(ms);
+        let wall = || totals::snapshot()["prefill_wall_ns"].as_u64().expect("prefill_wall_ns is a u64");
+        let before = wall();
+        totals::prefill_wall_for_test(at(0), at(10));
+        totals::prefill_wall_for_test(at(5), at(12));
+        totals::prefill_wall_for_test(at(20), at(25));
+        assert_eq!(wall() - before, 17_000_000, "10 ms + 2 ms not yet counted + 5 ms after an idle gap");
     }
 
     #[test]

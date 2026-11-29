@@ -73,6 +73,13 @@ pub trait ProtocolV2ExpertExecutor: Send + Sync {
         None
     }
 
+    /// The shard a persistent verbs connection serving this
+    /// executor answers kind-5 Engram fetches from. `None` (the default): every
+    /// fetch gets an error reply. Kind 5 never reaches `execute*`.
+    fn engram_server(&self) -> Option<std::sync::Arc<dyn crate::EngramRowServer>> {
+        None
+    }
+
     fn execute_with_identity(
         &self,
         request: &ExpertProtocolV2RequestView<'_>,

@@ -278,7 +278,7 @@ impl<'a> UnitHooks<'_, '_, '_, 'a> {
         while !slot.pass.poll_cache_commit()? { tokio::task::yield_now().await; }
         slot.pass.commit(&mut self.requests.borrow_mut(), batch, &rows)?;
         slot.batch = None;
-        crate::families::deepseek_v41::v41_native_serve::console::totals::prefill(unit.rows.len());
+        crate::families::deepseek_v41::v41_native_serve::console::totals::prefill(unit.rows.len(), slot.started);
         crate::families::deepseek_v41::v41_native_serve::console::Prefill::done(
             crate::families::deepseek_v41::v41_native_serve::console::PrefillKind::Chunk,
             unit.slot, unit.index, self.chunks.len(), unit.rows.len(), slot.started);

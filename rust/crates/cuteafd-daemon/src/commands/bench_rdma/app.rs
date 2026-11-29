@@ -1767,6 +1767,7 @@ fn source_kind_label(source_kind: ExpertV2SourceKind) -> &'static str {
         ExpertV2SourceKind::Prefill => "prefill",
         ExpertV2SourceKind::MtpVerify => "mtp_verify",
         ExpertV2SourceKind::Benchmark => "benchmark",
+        ExpertV2SourceKind::EngramFetch => "engram_fetch",
     }
 }
 

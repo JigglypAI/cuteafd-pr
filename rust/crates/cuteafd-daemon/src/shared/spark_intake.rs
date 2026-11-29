@@ -1541,9 +1541,20 @@ pub(crate) struct SparkLink<'a> {
     world_size: usize,
     capacity: u32,
     admitted: Option<cuteafd_loader::placement::PreparedSparkLink>,
+    /// The knob-on Engram remote whose fetch queue this
+    /// link's exchange worker drains at its wave boundary (installed before
+    /// bootstrap, kept across exchange restarts); `None` with the knob off.
+    engram: Option<Arc<cuteafd_loader::EngramRemote>>,
 }
 
 impl<'a> SparkLink<'a> {
+    /// Install the Engram remote this link's worker drains (before bootstrap).
+    pub(crate) fn set_engram(&mut self, remote: Arc<cuteafd_loader::EngramRemote>) -> Result<()> {
+        ensure!(self.exchange.is_none(), "the Engram drain must be installed before the exchange starts");
+        self.engram = Some(remote);
+        Ok(())
+    }
+
     /// Startup/test-only: observe current transport ownership without progressing it.
     pub(crate) fn allocation_census(&self, devices: cuteafd_loader::placement::planner::CoordinatorDevices<'_>,
         prefix: &str) -> Result<crate::shared::memory::receipts::Census> {
@@ -1696,7 +1707,8 @@ impl<'a> SparkLink<'a> {
         let world = transport.world();
         Ok(Self { prefill, intake: std::rc::Rc::new(intake), egress_bytes: 0, egress_enabled: enable_egress,
             terminal_library: None, terminal_released: false, exchange: None, transport: Some(transport),
-            staging_bytes: 0, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None })
+            staging_bytes: 0, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None,
+            engram: None })
     }
 
     /// The transport while no exchange runs (setup and teardown only).
@@ -1843,8 +1855,15 @@ impl<'a> SparkLink<'a> {
             })();
             if let Err(error) = check { self.transport = Some(transport); return Err(error); }
         }
+        let engram = match &self.engram {
+            Some(remote) => match crate::shared::spark_waves::EngramDrain::new(remote, self.world_size) {
+                Ok(drain) => Some(drain),
+                Err(error) => { self.transport = Some(transport); return Err(error); }
+            },
+            None => None,
+        };
         self.exchange = Some(crate::shared::spark_waves::Waves::start(intake.library, geometry, transport, grouping,
-            arenas, self.timing, storage)?);
+            arenas, self.timing, storage, engram)?);
         Ok(())
     }
 

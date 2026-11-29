@@ -65,7 +65,9 @@ impl VerbsHostProtocolV2PersistentClientSession {
         landing: Option<LandingSlice>) -> Result<VerbsHostProtocolV2ChunkSubmissionTiming> {
         anyhow::ensure!(landing.is_some() == self.placed_landing,
             "a placed GPU landing needs every request's landing slice, and only it takes one");
-        if let Some(lease) = &self.endpoint.credits.endpoint { lease.validate_request(&request.header)?; }
+        if let Some(lease) = &self.endpoint.credits.endpoint {
+            lease.validate_request_of(&request.header, crate::is_engram_fetch(request))?;
+        }
         if let Some(ring) = &mut self.retained_response_ring {
             ring.reclaim_before_request(&self.endpoint, self.response_ring)?;
         }

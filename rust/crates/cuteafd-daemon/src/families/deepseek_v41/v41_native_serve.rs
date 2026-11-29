@@ -333,16 +333,37 @@ const ENGRAM_WARM_READERS: usize = 8;
 /// `--engram-warm`, a background page-cache warm that starts once the API
 /// reports ready (and skips preloaded tables).
 fn engram_pipeline(lib: &NativeLibrary, catalog: &cuteafd_loader::OfficialV41Catalog,
-    args: &crate::cli::NativeServeArgs, admitted: &admission::Admitted) -> Result<cuteafd_loader::EngramPipeline> {
+    args: &crate::cli::NativeServeArgs, admitted: &admission::Admitted,
+    remote: Option<&cuteafd_loader::EngramRemote>) -> Result<cuteafd_loader::EngramPipeline> {
     let map = cuteafd_loader::EngramTokenMap::from_file(&args.snapshot.join("tokenizer.json"))?;
     // SAFETY: the checkpoint remains immutable for all mapping lifetimes.
-    let mut pipeline = unsafe { cuteafd_loader::EngramPipeline::new_admitted(lib, catalog, map, admitted.host.engram_shape,
+    let pipeline = unsafe { cuteafd_loader::EngramPipeline::new_admitted(lib, catalog, map, admitted.host.engram_shape,
         admitted.host.mapped.clone())? };
     cuteafd_bench::context::set_mapped_placement(pipeline.placement().clone());
+    // Knob on, the look-ahead's remote arm submits into the
+    // queue the decode lane's exchange worker drains; knob off (`None`) is
+    // today's local read path unchanged (`with_remote(None)` is a no-op).
+    let mut pipeline = pipeline.with_remote(remote.map(cuteafd_loader::EngramRemote::rows))?;
     if args.engram_warm {
         pipeline.start_warm(ENGRAM_WARM_READERS, || cuteafd_bench::context::readiness_s().is_some())?;
     }
     Ok(pipeline)
+}
+
+/// The knob-on Engram remote (`CUTEAFD_ENGRAM_RDMA`), built
+/// once per daemon before any link starts. `None` with the knob off: then no
+/// queue, drain or kind-5 path is constructed and no other engram key is read.
+/// A knob-on start with a missing key refuses, naming the key.
+pub(crate) fn engram_remote() -> Result<Option<std::sync::Arc<cuteafd_loader::EngramRemote>>> {
+    let remote = cuteafd_loader::EngramRemote::from_env()?;
+    if let Some(remote) = &remote {
+        let config = remote.config();
+        tracing::info!(target: "cuteafd::engram", hosts = config.column_map.hosts(),
+            deadline_us = config.fetch_deadline.as_micros() as u64, queue_wait_us = config.queue_wait.as_micros() as u64,
+            depth = config.queue_depth, frame_rows = config.frame_rows, idle_poll_us = config.idle_poll.as_micros() as u64,
+            "CUTEAFD_ENGRAM_RDMA=1: Engram rows fetch from the Spark shards over the decode lane's expert connection");
+    }
+    Ok(remote.map(std::sync::Arc::new))
 }
 
 fn require_planned_peer(probe: Result<()>, restore: Result<()>) -> Result<()> {
@@ -483,7 +504,8 @@ fn worker(
     );
     admission::startup_phase(&lib, "v41/weights:backbone,cache-producers,index,embedding", device_total)?;
     let attention_plan = attention_plan(&args)?;
-    let pipeline = engram_pipeline(&lib, &catalog, &args, &pool)?;
+    let engram = engram_remote()?;
+    let pipeline = engram_pipeline(&lib, &catalog, &args, &pool, engram.as_deref())?;
     let engram_weights = [0, 1]
         .map(|i| EngramLayerWeights::load_in(&lib, &catalog, i, 256 * 1024 * 1024, 16 * 1024 * 1024, arena))
         .into_iter()
@@ -753,6 +775,9 @@ fn worker(
     if local_layers < 40 {
         // The workers serve their layers now: open the sessions and start each
         // link's exchange worker using its admitted geometry.
+        // The primary decode lane's worker drains the Engram
+        // fetch queue at its wave boundary (one queue per daemon, one drain).
+        if let Some(remote) = &engram { transport.set_engram(remote.clone())?; }
         transport.bootstrap(catalog.nvfp4().is_some())?;
         if let Some(second) = &mut second_transport { second.bootstrap(catalog.nvfp4().is_some())?; }
         prefill_slots.slots[0].1.bootstrap(catalog.nvfp4().is_some())?;
@@ -1382,7 +1407,7 @@ fn prefill_continuation<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a Na
         })();
         if result.is_err() { pass.discard(&mut batch)?; }
         anchor = Some(result?);
-        console::totals::prefill(chunk.len());
+        console::totals::prefill(chunk.len(), started);
         console::Prefill::done(console::PrefillKind::Continuation, 0, index, count, chunk.len(), started);
     }
     // The last chunk committed: a client that left meanwhile is answered here,

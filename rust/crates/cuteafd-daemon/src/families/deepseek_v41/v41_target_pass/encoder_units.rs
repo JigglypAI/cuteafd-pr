@@ -386,7 +386,7 @@ impl<'a> UnitHooks<'_, '_, '_, 'a> {
             &accepted,
         )?;
         slot.batch = None;
-        crate::families::deepseek_v41::v41_native_serve::console::totals::prefill(unit.rows.len());
+        crate::families::deepseek_v41::v41_native_serve::console::totals::prefill(unit.rows.len(), slot.started);
         crate::families::deepseek_v41::v41_native_serve::console::Prefill::done(
             crate::families::deepseek_v41::v41_native_serve::console::PrefillKind::Chunk,
             unit.slot,

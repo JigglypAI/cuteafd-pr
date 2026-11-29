@@ -317,6 +317,9 @@ impl LocalTp4Client {
             {
                 anyhow::ensure!(self.terminal_owner.is_none() && self.waves.is_empty(),
                     "Spark request exceeds its prewarmed session capacity; reconnect is unsupported here");
+                // No wave is in flight, so only absorbed fetch entries can be
+                // pending; their replies die with the retired QP.
+                self.pending[rank].clear();
                 self.retire_session(rank)?;
             }
             if self.sessions[rank].is_none() {
@@ -362,6 +365,134 @@ impl LocalTp4Client {
         self.egress_slot = (self.egress_slot + 1) % self.max_waves;
         Ok(())
     }
+
+    /// Whether `rank` can take a kind-5 Engram fetch now,
+    /// after reaping its stale fetch entries ([`Self::reap_engram`]). Free
+    /// means: no wave in flight on this transport (the serving loop drains
+    /// fetches only at its wave boundary), the rank's session is live and
+    /// receives replies in host memory (a GPU-landing session would land the
+    /// rows in a wave's device slot), and its receive ring has a reply slot
+    /// left after the transport's admitted waves (every outstanding request
+    /// needs a posted receive: fetch entries, including absorbed late ones,
+    /// plus `max_waves` waves must stay within the ring depth; no new number).
+    pub(crate) fn engram_rank_free(&mut self, rank: usize) -> bool {
+        if !self.waves.is_empty() || rank >= self.peers.len() || self.terminal_failed || self.terminal_quiesced {
+            return false;
+        }
+        if let Err(error) = self.reap_engram(rank) {
+            tracing::warn!(target: "cuteafd::engram", rank, error = %format!("{error:#}"),
+                "engram fetch session failed while idle; retiring it (the next wave reconnects)");
+            self.pending[rank].clear();
+            if let Err(error) = self.retire_session(rank) {
+                crate::health::record_failure(format!("expert session teardown failed: {error:#}"));
+            }
+            return false;
+        }
+        self.sessions[rank].as_ref().is_some_and(|session| !session.gpu_landing && !session.placed_landing
+            && self.pending[rank].len() + self.max_waves < session.response_ring.depth)
+    }
+
+    /// Defect 3: a fetch whose caller stopped waiting keeps its
+    /// pending entry so its late reply is absorbed into it (the entry holds the
+    /// receive-ring slot the reply will consume). With no wave in flight nothing
+    /// else progresses the rank, so this does: it accepts every reply that has
+    /// arrived, then retires the session if the OLDEST fetch entry has been
+    /// outstanding for `config.timeout`.
+    ///
+    /// Bound basis: `config.timeout` is the response deadline this transport
+    /// already holds every wave to (`poll_inner`, "local TP4 response deadline
+    /// expired", after which the failure path tears the session down). A fetch
+    /// reply is one frame on the same connection, so a peer that has not
+    /// answered a fetch within the deadline a wave gets is treated exactly as a
+    /// wave would treat it. A late reply inside the bound is absorbed and costs
+    /// nothing; only a reply that never comes costs one reconnect, by the next
+    /// post. No new number.
+    pub(crate) fn reap_engram(&mut self, rank: usize) -> Result<()> {
+        if self.pending[rank].is_empty() || !self.waves.is_empty() { return Ok(()); }
+        if let Some(session) = self.sessions[rank].as_mut() {
+            session.try_progress_chunk_requests(&mut self.pending[rank], &self.config)?;
+        }
+        let stale = self.pending[rank].front().and_then(|entry| entry.fetch_reply.as_ref())
+            .is_some_and(|reply| reply.posted.elapsed() >= self.config.timeout);
+        if stale {
+            tracing::warn!(target: "cuteafd::engram", rank, timeout = ?self.config.timeout,
+                "an engram fetch reply never arrived within the wave response deadline; retiring the rank's session");
+            self.pending[rank].clear();
+            self.retire_session(rank)?;
+        }
+        Ok(())
+    }
+
+    /// The check that one frame of `frame_rows` Engram row ids fits every live
+    /// session's reply slot (see [`crate::ensure_engram_frame_fits`]).
+    pub(crate) fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {
+        for (rank, session) in self.sessions.iter().enumerate() {
+            let session = session.as_ref().with_context(|| format!("rank {rank} has no live session to size an \
+                engram frame against; bootstrap the transport first"))?;
+            crate::ensure_engram_frame_fits(frame_rows, session.response_capacity_wire_bytes.min(self.config.max_frame_bytes))
+                .with_context(|| format!("rank {rank}"))?;
+            anyhow::ensure!(session.response_ring.depth > self.max_waves, "rank {rank}'s reply ring holds {} replies, \
+                all taken by the {} admitted waves: no slot is left for an engram fetch", session.response_ring.depth,
+                self.max_waves);
+        }
+        Ok(())
+    }
+
+    /// Post kind-5 `request` to `rank` only and return its reply payload
+    /// (`rows x 264 B`). The serving loop owns this connection and calls this
+    /// only at its wave boundary, so no wave is in flight
+    /// ([`Self::engram_rank_free`] holds).
+    ///
+    /// The wait is `while !reply { progress }` over the same
+    /// `try_progress_chunk_requests` that reaps this session's sends and
+    /// accepts its replies, never a send-only wait. A missed `deadline` returns
+    /// [`cuteafd_loader::EngramDeadlineMissed`] and LEAVES the entry in place:
+    /// its late reply is matched by request id into that entry and dropped
+    /// (absorbed), never handed to another request, and the session is never
+    /// retired for it (a 0.84 s reconnect per wave). A reply that
+    /// never comes is bounded by [`Self::reap_engram`].
+    pub(crate) fn fetch_single_rank(&mut self, rank: usize, request: &ExpertProtocolV2Request,
+        deadline: Duration) -> Result<Vec<u8>> {
+        crate::health::ensure_available()?;
+        anyhow::ensure!(crate::is_engram_fetch(request), "fetch_single_rank posts only kind-5 Engram fetches");
+        anyhow::ensure!(rank < self.peers.len(), "engram fetch rank {rank} is outside the world");
+        anyhow::ensure!(self.engram_rank_free(rank), "rank {rank} cannot take an engram fetch now (a wave in flight, \
+            no live host-landing session, or its reply ring is full)");
+        let config = self.config.clone();
+        let session = self.sessions[rank].as_mut().context("engram fetch session missing")?;
+        anyhow::ensure!(session.fits(request)?, "engram fetch of {} rows exceeds rank {rank}'s session capacity",
+            request.header.row_count);
+        let timing = session.post_request(request, &config, None)?;
+        let posted = Instant::now();
+        // The fetch's entry has no chunk consumer: `fetch_reply` collects the
+        // payload and completes the oneshot on the final frame.
+        let (chunk_tx, _chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        let (tx, mut reply) = tokio::sync::oneshot::channel();
+        let mut entry = VerbsHostProtocolV2PendingChunkRoundtrip::new(
+            VerbsHostProtocolV2QueuedChunkCommand { request: request.clone(), stream_id: rank, chunk_tx, response_tx },
+            timing);
+        entry.fetch_reply = Some(EngramFetchReply { bytes: Vec::new(), tx, posted });
+        self.pending[rank].push_back(entry);
+        loop {
+            self.sessions[rank].as_mut().context("engram fetch session missing")?
+                .try_progress_chunk_requests(&mut self.pending[rank], &config)?;
+            match reply.try_recv() {
+                Ok(result) => return result,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(error) => return Err(error).context("engram fetch reply channel closed"),
+            }
+            if posted.elapsed() >= deadline {
+                // The entry stays: its late reply is absorbed into it.
+                return Err(anyhow::Error::new(cuteafd_loader::EngramDeadlineMissed));
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Requests outstanding on `rank` (waves and fetches, incl. absorbed ones).
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self, rank: usize) -> usize { self.pending[rank].len() }
 
     pub(crate) fn enable_terminal_ownership(&mut self) -> Result<()> {
         anyhow::ensure!(self.sessions.iter().all(Option::is_none) && self.waves.is_empty(),
@@ -901,6 +1032,247 @@ mod tests {
                 route_offset: row, route_count: 1 }).collect(),
             (0..rows).map(|row| crate::ExpertProtocolV2RouteEntry { row_index: row, expert_id: 0, gate_weight: 1.0 })
                 .collect(), payload)
+    }
+
+    /// A kind-5 fetch entry as `fetch_single_rank` leaves it, posted `age` ago.
+    fn push_fetch_entry(client: &mut LocalTp4Client, rank: usize, age: Duration)
+        -> Result<tokio::sync::oneshot::Receiver<Result<Vec<u8>>>> {
+        let request = crate::build_engram_fetch_request(cuteafd_loader::ENGRAM_FETCH_REQUEST_ID_BASE, 1, &[7], 0)?;
+        let (chunk_tx, _chunks) = tokio::sync::mpsc::unbounded_channel();
+        let (response_tx, _response) = tokio::sync::oneshot::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut entry = VerbsHostProtocolV2PendingChunkRoundtrip::new(
+            VerbsHostProtocolV2QueuedChunkCommand { request, stream_id: rank, chunk_tx, response_tx },
+            VerbsHostProtocolV2ChunkSubmissionTiming { total_started: None, encode_ms: 0.0, expected_response_ms: 0.0,
+                send_ms: 0.0 });
+        let posted = Instant::now().checked_sub(age).context("clock too young for the test")?;
+        entry.fetch_reply = Some(EngramFetchReply { bytes: Vec::new(), tx, posted });
+        client.pending[rank].push_back(entry);
+        Ok(rx)
+    }
+
+    /// Defect 3: with no wave in flight nothing progresses a rank,
+    /// so a fetch entry whose reply never comes would pin a reply slot (and,
+    /// at the ring depth, refuse every later fetch). The reaper keeps a young
+    /// entry (its late reply is absorbed into it) and retires one that has been
+    /// outstanding for the transport's wave response deadline — the bound every
+    /// wave on the connection is already held to — and not before.
+    #[test]
+    fn a_stale_engram_fetch_entry_is_retired_at_the_wave_response_deadline() -> Result<()> {
+        let timeout = Duration::from_millis(50);
+        let mut client = LocalTp4Client::new_ranks(vec!["127.0.0.1:19461".parse()?],
+            TcpTransportConfig { timing: false, timeout, max_frame_bytes: 1 << 20 }, 0);
+        let _young = push_fetch_entry(&mut client, 0, Duration::ZERO)?;
+        assert!(!client.engram_rank_free(0), "no live session: not free");
+        assert_eq!(client.pending_len(0), 1, "a young fetch entry stays to absorb its late reply");
+        client.pending[0].clear();
+        let mut stale = push_fetch_entry(&mut client, 0, timeout + Duration::from_millis(1))?;
+        // A wave in flight owns progress: the reaper leaves the entry to the wave's poll.
+        let (_sender, chunks) = tokio::sync::mpsc::unbounded_channel();
+        let (_done, completed) = tokio::sync::oneshot::channel();
+        client.waves.push_back(OpenWave { chunks, done: vec![completed], deadline: None, polls: 0 });
+        assert!(!client.engram_rank_free(0), "no fetch while a wave is in flight");
+        assert_eq!(client.pending_len(0), 1);
+        client.waves.clear();
+        assert!(!client.engram_rank_free(0));
+        assert_eq!(client.pending_len(0), 0, "an entry outstanding for the response deadline is retired");
+        assert!(matches!(stale.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)),
+            "its waiter (if any) sees the fetch end, not a hang");
+        Ok(())
+    }
+
+    /// A refused fetch costs nothing: no session, a non-fetch request or an
+    /// out-of-world rank is refused before anything is posted.
+    #[test]
+    fn a_fetch_is_refused_before_posting_when_the_rank_cannot_take_it() -> Result<()> {
+        let mut client = LocalTp4Client::new_ranks(vec!["127.0.0.1:19462".parse()?], TcpTransportConfig::default(), 0);
+        let fetch = crate::build_engram_fetch_request(cuteafd_loader::ENGRAM_FETCH_REQUEST_ID_BASE, 1, &[7], 0)?;
+        for (rank, request) in [(0, fetch.clone()), (1, fetch), (0, crate::expert::test_request(1))] {
+            assert!(client.fetch_single_rank(rank, &request, Duration::from_millis(1)).is_err());
+            assert_eq!(client.pending_len(0), 0);
+        }
+        Ok(())
+    }
+
+    /// The rig expert: echoes waves (as [`Echo`]) and answers kind 5 from a
+    /// [`RigShard`] through the connection (never through `execute`).
+    struct EngramEcho { shard: Arc<RigShard> }
+    impl crate::synthetic::ProtocolV2ExpertExecutor for EngramEcho {
+        fn name(&self) -> &'static str { "engram-echo" }
+        fn execute(&self, request: &crate::ExpertProtocolV2RequestView<'_>) -> Result<crate::ExpertProtocolV2Response> {
+            Echo.execute(request)
+        }
+        fn engram_server(&self) -> Option<Arc<dyn crate::EngramRowServer>> {
+            Some(self.shard.clone() as Arc<dyn crate::EngramRowServer>)
+        }
+    }
+
+    /// Rank `rank`'s rows are the ids `id % ranks == rank`; any id at or above
+    /// [`RIG_SLOW_FROM`] is served only after `slow` (the deliberately-late fetch).
+    struct RigShard { rank: usize, ranks: usize, slow: Duration }
+    const RIG_SLOW_FROM: u32 = 1 << 26;
+    fn rig_row(layer: u8, id: u32) -> Vec<u8> {
+        (0..264u64).map(|i| ((u64::from(layer) * 131 + u64::from(id) * 17 + i) % 251) as u8).collect()
+    }
+    impl crate::EngramRowServer for RigShard {
+        fn serve_rows(&self, ids: &[u32], layer: u8, payload: &mut Vec<u8>) -> Result<()> {
+            if ids.iter().any(|&id| id >= RIG_SLOW_FROM) { std::thread::sleep(self.slow); }
+            for &id in ids {
+                anyhow::ensure!(id as usize % self.ranks == self.rank, "row {id} is not rank {}'s", self.rank);
+                payload.extend(rig_row(layer, id));
+            }
+            Ok(())
+        }
+    }
+
+    fn rig_env<T: std::str::FromStr>(key: &str, default: Option<T>) -> Result<T>
+    where T::Err: std::fmt::Display {
+        match std::env::var(key) {
+            Ok(value) => value.parse().map_err(|error| anyhow::anyhow!("{key}={value}: {error}")),
+            Err(_) => default.with_context(|| format!("set {key} (no compiled default: it has no basis yet)")),
+        }
+    }
+
+    /// Value at quantile `q` of ascending `samples`.
+    fn quantile(samples: &[f64], q: f64) -> f64 {
+        if samples.is_empty() { return 0.0; }
+        samples[((samples.len() - 1) as f64 * q).round() as usize]
+    }
+
+    /// Hardware test (explicit gate: `CUTEAFD_LOOPBACK_ADDR` = a
+    /// local RoCE address; the fetch deadline and frame come from the same
+    /// knob-on keys the coordinator reads, `CUTEAFD_ENGRAM_FETCH_DEADLINE_US`
+    /// and `CUTEAFD_ENGRAM_FRAME_ROWS`, with no compiled default). `ranks` real
+    /// verbs experts (one shard each) and one coordinator client on the SAME
+    /// persistent connections: prefill waves (`CUTEAFD_RIG_PREFILL_ROWS` BF16
+    /// rows of 6144) and decode waves (2 rows), every echo byte-exact, with a
+    /// kind-5 fetch to every rank at every wave boundary, every row byte-exact
+    /// against the owner's shard. Once per run one fetch is DELIBERATELY LATE
+    /// (its owner answers after twice the deadline, defect 5): the
+    /// fetch reports `EngramDeadlineMissed`, its entry stays, the next wave is
+    /// still byte-exact and the late reply is absorbed into its own entry (no
+    /// reconnect). The same wave load runs with fetches off, then on, and one
+    /// `ENGRAM_RIG_SUMMARY {json}` line reports the L1 fetch latency
+    /// distribution and the prefill/decode wave throughput of both passes.
+    #[test]
+    #[ignore = "requires approved native RDMA loopback hardware gate"]
+    fn native_loopback_engram_fetch_interleaves_with_prefill_and_decode_waves() -> Result<()> {
+        let ip = std::env::var("CUTEAFD_LOOPBACK_ADDR").context("set CUTEAFD_LOOPBACK_ADDR to a local RoCE address")?;
+        let ranks: usize = rig_env("CUTEAFD_RIG_RANKS", Some(6))?;
+        let rounds: usize = rig_env("CUTEAFD_RIG_ROUNDS", Some(20))?;
+        let prefill_rows: u32 = rig_env("CUTEAFD_RIG_PREFILL_ROWS", Some(512))?;
+        let deadline = Duration::from_micros(rig_env::<u64>(cuteafd_loader::ENGRAM_FETCH_DEADLINE_ENV, None)?);
+        let frame_rows: usize = rig_env(cuteafd_loader::ENGRAM_FRAME_ROWS_ENV, None)?;
+        anyhow::ensure!(ranks > 0 && rounds >= 2 && frame_rows > 0, "rig needs ranks, >= 2 rounds and a frame");
+        let hidden = 6144u32;
+        let slow = deadline * 2 + Duration::from_millis(1);
+        let mut addrs = Vec::with_capacity(ranks);
+        for rank in 0..ranks {
+            let listener = std::net::TcpListener::bind(format!("{ip}:0"))?;
+            let addr = listener.local_addr()?;
+            drop(listener);
+            let executor: Arc<dyn crate::synthetic::ProtocolV2ExpertExecutor> =
+                Arc::new(EngramEcho { shard: Arc::new(RigShard { rank, ranks, slow }) });
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let _ = runtime.block_on(super::super::serve_protocol_v2_verbs_host_with_executor(&addr.to_string(),
+                    executor));
+            });
+            addrs.push(addr);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let mut client = LocalTp4Client::new_ranks(addrs, TcpTransportConfig {
+            timing: false, timeout: Duration::from_secs(30), max_frame_bytes: 64 << 20 }, 0);
+        let mut id = 0u64;
+        // One wave, posted and received to completion; every rank's echo byte-exact. Returns its seconds.
+        let mut wave = |client: &mut LocalTp4Client, rows: u32| -> Result<f64> {
+            id += 1;
+            let expected: Vec<u8> = (0..rows as usize * hidden as usize * 2)
+                .map(|i| ((i * 7 + id as usize * 13) % 253) as u8).collect();
+            let request = bf16_request(id, rows, hidden, expected.clone().into())?;
+            let started = Instant::now();
+            client.dispatch(&request, None)?;
+            let mut seen = vec![0usize; ranks];
+            while !client.poll(|chunk| {
+                anyhow::ensure!(chunk.partial_output_payload.as_ref() == expected.as_slice(),
+                    "wave {id} rank {} echo differs", chunk.stream_id);
+                seen[chunk.stream_id] += 1;
+                Ok(())
+            })? {}
+            anyhow::ensure!(seen.iter().all(|&frames| frames == 1), "wave {id}: frames per rank {seen:?}");
+            Ok(started.elapsed().as_secs_f64())
+        };
+        // The widest wave first: it sizes every rank's rings.
+        wave(&mut client, prefill_rows)?;
+        client.ensure_engram_frame_fits(frame_rows)?;
+        let mut latencies_us = Vec::new();
+        let mut late_absorbed = 0usize;
+        let fetch_id = std::cell::Cell::new(cuteafd_loader::ENGRAM_FETCH_REQUEST_ID_BASE);
+        let next_fetch_id = || { fetch_id.set(fetch_id.get() + 1); fetch_id.get() };
+        let fetch_all = |client: &mut LocalTp4Client, latencies: &mut Vec<f64>| -> Result<()> {
+            for rank in 0..ranks {
+                let ids: Vec<u32> = (0..frame_rows).map(|i| (i * ranks + rank) as u32).collect();
+                let request = crate::build_engram_fetch_request(next_fetch_id(), 14, &ids, 0)?;
+                let started = Instant::now();
+                let payload = client.fetch_single_rank(rank, &request, deadline)
+                    .with_context(|| format!("rank {rank} engram fetch"))?;
+                latencies.push(started.elapsed().as_secs_f64() * 1e6);
+                let rows = crate::decode_engram_fetch_reply(&payload, ids.len())?;
+                for (row, &id) in rows.iter().zip(&ids) {
+                    anyhow::ensure!(row == &rig_row(14, id), "rank {rank} row {id} is not the shard's bytes");
+                }
+            }
+            Ok(())
+        };
+        let mut passes = Vec::new();
+        for fetches in [false, true] {
+            let (mut prefill_s, mut decode_s, mut prefill_waves, mut decode_waves) = (0.0, 0.0, 0usize, 0usize);
+            for round in 0..rounds {
+                for _ in 0..2 {
+                    decode_s += wave(&mut client, 2)?;
+                    decode_waves += 1;
+                    if fetches { fetch_all(&mut client, &mut latencies_us)?; }
+                }
+                prefill_s += wave(&mut client, prefill_rows)?;
+                prefill_waves += 1;
+                if fetches { fetch_all(&mut client, &mut latencies_us)?; }
+                if fetches && round == rounds / 2 {
+                    // The deliberately-late fetch: its owner answers after 2x the deadline.
+                    let rank = round % ranks;
+                    let slow_id = (RIG_SLOW_FROM / ranks as u32 + 1) * ranks as u32 + rank as u32;
+                    let request = crate::build_engram_fetch_request(next_fetch_id(), 14, &[slow_id], 0)?;
+                    let error = client.fetch_single_rank(rank, &request, deadline)
+                        .expect_err("the late fetch must miss its deadline");
+                    anyhow::ensure!(error.downcast_ref::<cuteafd_loader::EngramDeadlineMissed>().is_some(),
+                        "a missed deadline must be EngramDeadlineMissed, got {error:#}");
+                    anyhow::ensure!(client.pending_len(rank) == 1, "the missed fetch's entry must stay to absorb its reply");
+                    // The next wave on the same connection: byte-exact, and the late reply is absorbed.
+                    decode_s += wave(&mut client, 2)?;
+                    decode_waves += 1;
+                    anyhow::ensure!(client.pending_len(rank) == 0, "the late reply was not absorbed into its entry");
+                    anyhow::ensure!(client.sessions[rank].is_some(), "a late reply must never retire the session");
+                    late_absorbed += 1;
+                }
+            }
+            passes.push((fetches, prefill_waves as f64 * f64::from(prefill_rows) / prefill_s,
+                decode_waves as f64 / decode_s, prefill_waves, decode_waves));
+        }
+        client.reset();
+        anyhow::ensure!(late_absorbed == 1, "the late fetch never ran");
+        latencies_us.sort_by(f64::total_cmp);
+        let summary = serde_json::json!({
+            "ranks": ranks, "rounds": rounds, "prefill_rows": prefill_rows, "frame_rows": frame_rows,
+            "deadline_us": deadline.as_micros() as u64, "fetches": latencies_us.len(), "late_absorbed": late_absorbed,
+            "l1_fetch_us": { "n": latencies_us.len(), "p50": quantile(&latencies_us, 0.5),
+                "p90": quantile(&latencies_us, 0.9), "p99": quantile(&latencies_us, 0.99),
+                "max": latencies_us.last().copied().unwrap_or(0.0) },
+            "fetches_off": { "prefill_rows_per_s": passes[0].1, "decode_waves_per_s": passes[0].2,
+                "prefill_waves": passes[0].3, "decode_waves": passes[0].4 },
+            "fetches_on": { "prefill_rows_per_s": passes[1].1, "decode_waves_per_s": passes[1].2,
+                "prefill_waves": passes[1].3, "decode_waves": passes[1].4 },
+        });
+        eprintln!("ENGRAM_RIG_SUMMARY {summary}");
+        Ok(())
     }
 
     /// Explicit hardware gate only (`CUTEAFD_LOOPBACK_ADDR` = a local RoCE

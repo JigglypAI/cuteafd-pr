@@ -117,6 +117,10 @@ pub struct LocalVerbsExpertConnection {
     /// receive slot `request_recv_sequence + k` and send slot
     /// `response_send_sequence + k`; they finish in this order.
     deferred: std::collections::VecDeque<Option<Instant>>,
+    /// What this connection answers kind-5 Engram fetches
+    /// from (this rank's shard); `None` answers every fetch with an error
+    /// reply. See [`serve_request`].
+    engram: Option<Arc<dyn crate::EngramRowServer>>,
     // EOF acknowledges teardown only after native rings and their credit are released.
     stream: TcpStream,
 }
@@ -464,6 +468,7 @@ impl LocalVerbsExpertConnection {
             next_liveness: Instant::now(),
             liveness_polls: 0,
             deferred: std::collections::VecDeque::new(),
+            engram: None,
             timing,
         })
     }
@@ -540,6 +545,7 @@ impl LocalVerbsExpertConnection {
         let response_copy_stream = &mut self.response_copy_stream;
         let mut request_recv_sequence = self.request_recv_sequence;
         let mut response_send_sequence = self.response_send_sequence;
+        let engram = self.engram.clone();
         let mut poster = ReplyPoster { endpoint, sends: &mut self.response_sends };
         let result = (|| -> Result<()> {
             let poll_recv_ms = elapsed_ms_optional(poll_recv_started);
@@ -568,7 +574,7 @@ impl LocalVerbsExpertConnection {
                 ExpertProtocolV2RequestView::parse(&request_storage[..request_wire_bytes])
                     .context("parsing persistent verbs-host ProtocolV2 request frame")?;
             if let Some(admitted) = &endpoint.credits.endpoint {
-                admitted.validate_request(&request.header)?;
+                admitted.validate_request_of(&request.header, crate::is_engram_fetch_view(&request))?;
             }
             let parse_ms = elapsed_ms_optional(parse_started);
             let request_id = request.header.request_id;
@@ -620,7 +626,7 @@ impl LocalVerbsExpertConnection {
             // slot's receive is reposted (below), so the coordinator's next
             // request finds that receive posted.
             let mut deferred_final: Option<(usize, usize, u64)> = None;
-            execute(&request, device_payload, &mut |response| {
+            serve_request(engram.as_deref(), &request, device_payload, &mut execute, &mut |response| {
                 if final_response_emitted {
                     bail!(
                         "persistent verbs-host executor emitted a response after the final chunk"
@@ -783,6 +789,10 @@ impl LocalVerbsExpertConnection {
         result
     }
 
+    /// Install the shard this connection answers kind-5 Engram fetches from
+    /// (`None`: every fetch gets an error reply, never a hang).
+    pub fn set_engram_server(&mut self, server: Option<Arc<dyn crate::EngramRowServer>>) { self.engram = server; }
+
     /// Requests launched by [`Self::begin_deferred`] that await
     /// [`Self::finish_deferred`]; their request and response slots stay held.
     pub fn deferred(&self) -> usize { self.deferred.len() }
@@ -853,7 +863,9 @@ impl LocalVerbsExpertConnection {
             &storage[..EXPERT_PROTOCOL_V2_REQUEST_HEADER_LEN], self.start.request_capacity_wire_bytes)?;
         let request = ExpertProtocolV2RequestView::parse(&storage[..wire_bytes])
             .context("parsing deferred verbs-host ProtocolV2 request frame")?;
-        if let Some(admitted) = &self.endpoint.credits.endpoint { admitted.validate_request(&request.header)?; }
+        if let Some(admitted) = &self.endpoint.credits.endpoint {
+            admitted.validate_request_of(&request.header, crate::is_engram_fetch_view(&request))?;
+        }
         // The response goes into send slot `response_send_sequence + held`;
         // drain send completions until that slot (and every earlier deferred
         // request's) is free, exactly as the emit path does for one.
@@ -881,6 +893,31 @@ impl LocalVerbsExpertConnection {
         let started = self.deferred.pop_front().context("no deferred request to finish")?;
         self.serve_received(started, started, &mut complete)
     }
+}
+
+/// The one place every persistent-connection request is answered: both
+/// [`LocalVerbsExpertConnection::poll`] (the transport's executor path) and
+/// [`LocalVerbsExpertConnection::finish_deferred`] (the native expert service)
+/// reach it through `serve_received`. A kind-5 Engram fetch is answered here
+/// from the connection's shard (`engram`; an error reply without one) and
+/// never reaches `execute`, whose executors size replies from the request's
+/// hidden geometry (defect 6: the fetch lived only in `execute`, which
+/// the persistent connection never calls).
+pub(crate) fn serve_request<F>(engram: Option<&dyn crate::EngramRowServer>, request: &ExpertProtocolV2RequestView<'_>,
+    payload: ProtocolV2RequestDevicePayload, execute: &mut F,
+    emit: &mut dyn FnMut(ProtocolV2ExecutorResponseRef<'_>) -> Result<()>) -> Result<()>
+where
+    F: FnMut(
+        &ExpertProtocolV2RequestView<'_>,
+        ProtocolV2RequestDevicePayload,
+        &mut dyn FnMut(ProtocolV2ExecutorResponseRef<'_>) -> Result<()>,
+    ) -> Result<()>,
+{
+    if crate::is_engram_fetch_view(request) {
+        let response = crate::serve_engram_fetch(request, engram)?;
+        return emit(ProtocolV2ExecutorResponseRef::Host(response.as_borrowed()));
+    }
+    execute(request, payload, emit)
 }
 
 /// Whether a connection holding `held` deferred requests may receive another:
@@ -1311,5 +1348,101 @@ mod budget_tests {
         assert!(budget.peak() > 0);
         assert!(rejections.load(Ordering::Acquire) > 0);
         assert_eq!(budget.used(), 0);
+    }
+}
+
+#[cfg(test)]
+mod engram_serve_tests {
+    use super::*;
+
+    /// A wave executor shaped like the rig's echo (`LiveShapeEcho`):
+    /// it replies from the request's hidden geometry, so a kind-5 fetch that
+    /// reaches it gets an echo of its 1 B/row placeholder, not shard rows.
+    struct WaveEcho;
+    impl crate::synthetic::ProtocolV2ExpertExecutor for WaveEcho {
+        fn name(&self) -> &'static str { "wave-echo" }
+        fn execute(&self, request: &ExpertProtocolV2RequestView<'_>) -> Result<crate::ExpertProtocolV2Response> {
+            let h = &request.header;
+            crate::ExpertProtocolV2Response::new_with_output_stride(h.request_id, h.placement_version, h.layer_id,
+                h.row_count, h.hidden_dim, h.hidden_dtype, h.hidden_row_stride_bytes,
+                crate::ExpertProtocolV2Status::Ok, request.hidden_payload().to_vec())
+        }
+    }
+
+    struct Shard;
+    fn row(layer: u8, id: u32) -> Vec<u8> {
+        (0..264u64).map(|i| ((u64::from(layer) * 131 + u64::from(id) * 17 + i) % 251) as u8).collect()
+    }
+    impl crate::EngramRowServer for Shard {
+        fn serve_rows(&self, ids: &[u32], layer: u8, payload: &mut Vec<u8>) -> Result<()> {
+            for &id in ids {
+                anyhow::ensure!(id < 1000, "row {id} is not in this shard");
+                payload.extend(row(layer, id));
+            }
+            Ok(())
+        }
+    }
+
+    /// Drive one request through [`serve_request`] — what `serve_received`
+    /// runs for both the persistent `poll` path and `finish_deferred` — with
+    /// the executor's streaming entry point as `execute`, exactly as
+    /// `handle_verbs_host_protocol_v2_persistent_connection` passes it.
+    fn serve(frame: &[u8], shard: Option<&dyn crate::EngramRowServer>)
+        -> Result<Vec<(crate::ExpertProtocolV2ResponseHeader, Vec<u8>)>> {
+        let executor: Arc<dyn crate::synthetic::ProtocolV2ExpertExecutor> = Arc::new(WaveEcho);
+        let view = ExpertProtocolV2RequestView::parse(frame)?;
+        let payload = ProtocolV2RequestDevicePayload { hidden_payload: Default::default(), response_slot: None,
+            execution_lane: 0 };
+        let mut frames = Vec::new();
+        serve_request(shard, &view, payload,
+            &mut |request, payload, emit| executor.execute_streaming_device_payload_with_identity(request, payload, emit),
+            &mut |response| {
+                match response {
+                    ProtocolV2ExecutorResponseRef::Host(response) =>
+                        frames.push((response.header.clone(), response.partial_output_payload.to_vec())),
+                    ProtocolV2ExecutorResponseRef::Device(_) => bail!("a host executor emitted a device reply"),
+                }
+                Ok(())
+            })?;
+        Ok(frames)
+    }
+
+    /// FAILING-FIRST for defect 6 (the rig echo never reached the
+    /// kind-5 branch: kind 5 lived in `execute`, but the persistent connection
+    /// only calls the executor's streaming path). A kind-5 fetch on the real
+    /// persistent serve path must be answered from the connection's shard —
+    /// rows on a hit, an error reply on a foreign id — while a wave request
+    /// still reaches the executor unchanged.
+    #[test]
+    fn a_kind_five_fetch_on_the_persistent_serve_path_is_answered_from_the_shard() -> Result<()> {
+        let ids = [3u32, 7, 999];
+        let fetch = crate::build_engram_fetch_request(cuteafd_loader::ENGRAM_FETCH_REQUEST_ID_BASE, 14, &ids, 0)?
+            .encode()?;
+        let frames = serve(&fetch, Some(&Shard))?;
+        anyhow::ensure!(frames.len() == 1, "a fetch is one reply frame, got {}", frames.len());
+        let (header, payload) = &frames[0];
+        assert_eq!(header.status, crate::ExpertProtocolV2Status::Ok);
+        assert_eq!((header.request_id, header.layer_id, header.row_count),
+            (cuteafd_loader::ENGRAM_FETCH_REQUEST_ID_BASE, 14, 3));
+        let expected: Vec<u8> = ids.iter().flat_map(|&id| row(14, id)).collect();
+        assert_eq!(payload.len(), expected.len(), "the reply must be 264 B per id, not the request's echo");
+        assert!(payload == &expected, "the reply rows must be the shard's bytes");
+        // A foreign id and a rank with no shard: an error reply, never silence.
+        for (ids, shard) in [(&[3u32, 5000][..], Some(&Shard as &dyn crate::EngramRowServer)), (&[3][..], None)] {
+            let frame = crate::build_engram_fetch_request(9, 1, ids, 0)?.encode()?;
+            let frames = serve(&frame, shard)?;
+            assert_eq!(frames.len(), 1);
+            assert_eq!((frames[0].0.status, frames[0].0.row_count), (crate::ExpertProtocolV2Status::Error, 0));
+        }
+        // A wave request is untouched: the executor answers it.
+        let wave = ExpertProtocolV2Request::new(5, 1, 3, 4, crate::ExpertV2Dtype::Bf16,
+            vec![crate::ExpertProtocolV2RowDescriptor { row_id: 0, source_kind: crate::ExpertV2SourceKind::Decode,
+                source_request_id: 5, token_position: 0, route_offset: 0, route_count: 1 }],
+            vec![crate::ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 0, gate_weight: 1.0 }],
+            vec![1, 2, 3, 4, 5, 6, 7, 8])?.encode()?;
+        let frames = serve(&wave, Some(&Shard))?;
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].0.request_id, frames[0].1.as_slice()), (5, &[1u8, 2, 3, 4, 5, 6, 7, 8][..]));
+        Ok(())
     }
 }
