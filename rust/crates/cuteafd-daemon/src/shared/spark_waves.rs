@@ -834,6 +834,15 @@ pub(crate) trait Transport: Send + 'static {
         -> Result<Vec<u8>> {
         anyhow::bail!("this transport cannot serve an Engram fetch")
     }
+    /// Post every `(owner, request)` first, then reap them
+    /// together, so a batch costs the slowest owner's round trip, not the sum
+    /// of every owner's. Results are in the input order. The default posts and
+    /// reaps one at a time (correct, but serial); a transport with a real
+    /// batch overrides it.
+    fn fetch_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)], deadline: Duration)
+        -> Vec<Result<Vec<u8>>> {
+        jobs.iter().map(|(rank, request)| self.fetch_engram(*rank, request, deadline)).collect()
+    }
     /// Whether `rank` can take a fetch now (also reaps stale fetch entries).
     fn engram_rank_free(&mut self, _rank: usize) -> bool { false }
     /// How many fetches `rank` can take in one
@@ -872,6 +881,10 @@ impl Transport for SparkExperts {
     fn retained_reply_slots(&self) -> Vec<usize> { SparkExperts::retained_reply_slots(self) }
     fn fetch_engram(&mut self, rank: usize, request: &ExpertProtocolV2Request, deadline: Duration) -> Result<Vec<u8>> {
         SparkExperts::fetch_engram(self, rank, request, deadline)
+    }
+    fn fetch_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)], deadline: Duration)
+        -> Vec<Result<Vec<u8>>> {
+        SparkExperts::fetch_engram_batch(self, jobs, deadline)
     }
     fn engram_rank_free(&mut self, rank: usize) -> bool { SparkExperts::engram_rank_free(self, rank) }
     fn engram_rank_slots(&mut self, rank: usize) -> usize { SparkExperts::engram_rank_slots(self, rank) }
