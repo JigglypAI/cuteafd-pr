@@ -1,21 +1,32 @@
 #!/usr/bin/env bash
 # Resolve the PeerSwarm binary and repo-contained cache root for CuteAFD scripts.
+# Handles nested peer/task worktrees under `<root>/peerswarm.state/peers/<peer>/...`
+# so every worktree shares one `<root>/peerswarm.state/caches` tree.
 
 peerswarm_repo_root() {
   if [[ -n "${PEERSWARM_ROOT:-}" && -f "$PEERSWARM_ROOT/peerswarm.toml" ]]; then
     printf '%s\n' "$PEERSWARM_ROOT"
     return 0
   fi
-  local dir
-  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+  local start dir outer="" inner=""
+  start="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+  dir="$start"
   while [[ "$dir" != "/" ]]; do
     if [[ -f "$dir/peerswarm.toml" ]]; then
-      printf '%s\n' "$dir"
-      return 0
+      [[ -n "$inner" ]] || inner="$dir"
+      if [[ "$start" == "$dir/peerswarm.state/"* || "$start" == "$dir/peerswarm.state" ]]; then
+        outer="$dir"
+      fi
     fi
     dir="$(dirname "$dir")"
   done
-  cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P
+  if [[ -n "$outer" ]]; then
+    printf '%s\n' "$outer"
+  elif [[ -n "$inner" ]]; then
+    printf '%s\n' "$inner"
+  else
+    printf '%s\n' "$start"
+  fi
 }
 
 peerswarm_bin() {
@@ -46,9 +57,10 @@ cuteafd_cache_root() {
     printf '%s\n' "$PEERSWARM_CACHES"
     return 0
   fi
-  local root
+  local root home_real
   root="$(peerswarm_repo_root)"
-  if [[ -f "$root/peerswarm.toml" ]]; then
+  home_real="$(cd "${HOME:-/}" 2>/dev/null && pwd -P || printf '%s' "${HOME:-}")"
+  if [[ -f "$root/peerswarm.toml" && ( -z "$home_real" || "$root" == "$home_real"/* || "$root" == "$home_real" ) ]]; then
     printf '%s\n' "$root/peerswarm.state/caches"
     return 0
   fi

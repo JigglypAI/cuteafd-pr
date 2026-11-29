@@ -86,16 +86,10 @@ import time
 import uuid
 
 REPO = Path(__file__).resolve().parents[2]
-_default_cache_root = (
-    Path(os.environ['CUTEAFD_CACHE_ROOT']).expanduser()
-    if os.environ.get('CUTEAFD_CACHE_ROOT')
-    else (REPO / 'peerswarm.state' / 'caches' if (REPO / 'peerswarm.toml').is_file() else Path.home() / '.cache/cuteafd')
-)
-BUILDS = (
-    Path(os.environ['CUTEAFD_BUILD_ROOT']).expanduser()
-    if os.environ.get('CUTEAFD_BUILD_ROOT')
-    else _default_cache_root / 'builds'
-)
+sys.path.insert(0, str(REPO / 'scripts/lib'))
+import cuteafd_paths  # noqa: E402
+_default_cache_root = cuteafd_paths.cache_root(REPO)
+BUILDS = cuteafd_paths.builds_root(REPO)
 GATE_REQUIREMENTS = REPO / 'scripts/dev/gate-requirements.txt'
 # Real-checkpoint V4 placement tests: minutes each, need sparknest snapshots.
 LIVE_PLANNERS = ('families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4',
@@ -216,10 +210,15 @@ def checked(cmd, **kwargs):
 
 
 def gate_venv_for(env=None):
-    """Shared host gate venv (~/.cache/cuteafd/gate-venv); preferred over a main
-    checkout's .venv so worktrees on maxq never fall back to the quant venv."""
+    """Shared host gate venv (under peerswarm.state/caches/gate-venv when in a PeerSwarm repo,
+    else ~/.cache/cuteafd/gate-venv); preferred over a main checkout's .venv so worktrees on maxq
+    never fall back to the quant venv."""
+    primary = cuteafd_paths.cache_root(REPO, env) / 'gate-venv'
+    if primary.exists():
+        return primary
     home = Path((os.environ if env is None else env).get('HOME') or Path.home())
-    return home / '.cache/cuteafd/gate-venv'
+    legacy = home / '.cache/cuteafd/gate-venv'
+    return legacy if legacy.exists() else primary
 
 
 def parse_requirements(path=GATE_REQUIREMENTS):
@@ -428,8 +427,7 @@ def clean_scratch(root):
 
 def persistent_cargo_home(env=None):
     """The architecture Cargo home where tools are installed without root (see AGENTS.md)."""
-    home = Path((os.environ if env is None else env).get('HOME') or Path.home())
-    return home / '.cache/cuteafd/cargo-home' / platform.machine()
+    return cuteafd_paths.cache_root(REPO, env) / 'cargo-home' / platform.machine()
 
 
 def nextest_for(env):
@@ -561,9 +559,12 @@ def compiler_cache_env(source, root, env):
     if env.get('CUTEAFD_BUILD_CACHES') == 'off':
         env, _ = scrub_compiler_cache_env(env)
         return env
-    native = home / '.cache/cuteafd/tools' / platform.machine() / 'kache'
+    cache_dir = cuteafd_paths.cache_root(source, env)
+    native = cache_dir / 'tools' / platform.machine() / 'kache'
+    if not native.is_file():
+        native = home / '.cache/cuteafd/tools' / platform.machine() / 'kache'
     env['CUTEAFD_KACHE'] = env.get('CUTEAFD_KACHE') or (str(native) if native.is_file() else '1')
-    env.setdefault('CUTEAFD_KACHE_CACHE_DIR', str(home / '.cache/cuteafd/kache'))
+    env.setdefault('CUTEAFD_KACHE_CACHE_DIR', str(cache_dir / 'kache'))
     # Reinitialize managed launchers: the inherited config/shims belong to the
     # caller's build. Preserve cache paths and unmanaged compiler wrappers.
     if env.get('CUTEAFD_KACHE_ACTIVE') and env.get('RUSTC_WRAPPER', '').endswith('/compiler-cache.sh'):
@@ -698,7 +699,7 @@ def placement_inputs(source, env, args):
         fingerprints = publications.checkout_fingerprints(source)
     except (OSError, ValueError, KeyError, AttributeError) as error:
         return {}, f'cannot compute placement inputs key for {source}: {error}'
-    builds = Path(env.get('HOME', str(Path.home()))) / '.cache/cuteafd/builds'
+    builds = cuteafd_paths.builds_root(source, env)
     required = {'all': not getattr(args, 'cargo_filter', None),
                 'v4': getattr(args, 'full', False) and not getattr(args, 'cargo_filter', None)}
     record, errors = {}, []
@@ -774,7 +775,7 @@ def cargo(source, root, args, env):
     env = {**env, 'CARGO_TARGET_DIR': str(target), 'CARGO_BUILD_JOBS': str(getattr(args, 'cargo_jobs', 16)),
            'RUST_TEST_THREADS': str(getattr(args, 'cargo_jobs', 16))}
     env.setdefault('CUTEAFD_DEPLOYMENT_TEST_PROGRAMS',
-                   str(Path(env.get('HOME', str(Path.home()))) / '.cache/cuteafd/builds/placement-inputs/current/share/PROGRAMS.json'))
+                   str(cuteafd_paths.builds_root(source, env) / 'placement-inputs/current/share/PROGRAMS.json'))
     placement = getattr(args, 'placement_inputs', None)
     log('cargo: compiling tests (build slot held while compiling)')
     build_log = root / 'logs/cargo-build.log'

@@ -266,7 +266,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--delete', action='store_true', help='delete the listed publications (default: dry run)')
     parser.add_argument('--keep-newest', type=int, default=10, help='newest publications kept per store (default 10)')
-    parser.add_argument('--root', type=Path, default=Path.home() / '.cache/cuteafd')
+    _repo = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(_repo / 'scripts/lib'))
+    import cuteafd_paths
+    parser.add_argument('--root', type=Path, default=cuteafd_paths.cache_root(_repo))
     parser.add_argument('--verbose', action='store_true', help='also list kept publications and why')
     args = parser.parse_args(argv)
     if args.keep_newest < 0:

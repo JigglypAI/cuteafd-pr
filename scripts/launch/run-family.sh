@@ -2649,7 +2649,7 @@ audio_encoder_hash=""
   [[ -z "$wip_slot" ]] || readiness_args=()
   # Only unresolved settings enter the config channel. Every other serving
   # choice is already represented by the composed argv above.
-  plan_config_dir="$HOME/.cache/cuteafd/run-config"
+  plan_config_dir="$(cuteafd_cache_root)/run-config"
   mkdir -p "$plan_config_dir"
   plan_config_text="$(for key in MODEL_ID MODEL_REVISION SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION \
       GLM5_FLASH_INDEX_CACHE GLM5_FLASH_REPLAY_RECORDS GLM5_FLASH_DRAFT_LINEAR SPECULATOR_FP8 \

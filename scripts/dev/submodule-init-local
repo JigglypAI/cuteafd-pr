@@ -34,8 +34,10 @@ cd "$root"
 
 if [ -n "${CUTEAFD_GIT_MIRRORS:-}" ]; then
   mirrors="$CUTEAFD_GIT_MIRRORS"
-elif [ -d "$HOME/.cache/cuteafd/git-mirrors" ]; then
-  mirrors="$HOME/.cache/cuteafd/git-mirrors"
+elif [ -f "$root/scripts/lib/peerswarm.sh" ]; then
+  # shellcheck source=scripts/lib/peerswarm.sh
+  source "$root/scripts/lib/peerswarm.sh"
+  mirrors="$(cuteafd_cache_root)/git-mirrors"
 elif [ -f "$root/peerswarm.toml" ]; then
   mirrors="$root/peerswarm.state/caches/git-mirrors"
 else

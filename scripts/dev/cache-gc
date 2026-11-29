@@ -353,7 +353,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--days', type=float, default=7.0, help='minimum idle age (default 7)')
     parser.add_argument('--dry-run', action='store_true', help='print what would be deleted and its allocated size')
-    parser.add_argument('--root', type=Path, default=Path.home() / '.cache/cuteafd')
+    _repo = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(_repo / 'scripts/lib'))
+    import cuteafd_paths
+    parser.add_argument('--root', type=Path, default=cuteafd_paths.cache_root(_repo))
     parser.add_argument('--no-docker-prune', action='store_true', help='skip docker builder prune')
     parser.add_argument('--no-placement-prune', action='store_true', help='skip prune-placement-inputs')
     args = parser.parse_args()

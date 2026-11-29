@@ -94,7 +94,10 @@ def pid_alive(pid):
 
 
 def live_pids(task):
-    directory = Path.home() / '.cache/cuteafd/builds' / task
+    _repo = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(_repo / 'scripts/lib'))
+    import cuteafd_paths
+    directory = cuteafd_paths.builds_root(_repo) / task
     if not directory.exists():
         return False
     for path in directory.glob('*.pid'):

@@ -65,7 +65,10 @@ def verify(slot: Path, key: str) -> dict:
 
 
 def find(args) -> int:
-    builds = Path.home() / '.cache/cuteafd/builds'
+    _repo = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(_repo / 'scripts/lib'))
+    import cuteafd_paths
+    builds = cuteafd_paths.builds_root(_repo)
     candidates = []
     # This instance's own slot first: a repeat build of the same key is a no-op.
     own = Path(args.exclude_root) / 'slots' / args.slot / args.role if args.exclude_root else None

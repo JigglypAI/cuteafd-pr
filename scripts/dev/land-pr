@@ -46,9 +46,11 @@ import tempfile
 import uuid
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'scripts/lib'))
+import cuteafd_paths  # noqa: E402
 REPOSITORY = 'tpurtell/cuteafd'
 BASE = 'dev'
-BUILDS = Path.home() / '.cache/cuteafd/builds'
+BUILDS = cuteafd_paths.builds_root(REPO)
 STORES = {'all': 'placement-inputs', 'v4': 'v4-placement-inputs'}
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 HEX = re.compile(r'[0-9a-f]{64}\Z')
@@ -392,9 +394,26 @@ def promote(hosts, targets):
     return links, problems
 
 
+def remote_builds_for(host, override=None):
+    """Resolve the builds store on a remote host (preferring peerswarm.state/caches/builds if present)."""
+    if override:
+        return Path(override)
+    probe = subprocess.run(
+        ['ssh', '-o', 'BatchMode=yes', host,
+         'if [ -f "$HOME/Developer/cuteafd/peerswarm.toml" ]; then '
+         'printf "%s/Developer/cuteafd/peerswarm.state/caches/builds" "$HOME"; '
+         'else printf "%s/.cache/cuteafd/builds" "$HOME"; fi'],
+        capture_output=True, text=True, timeout=30,
+    )
+    if probe.returncode == 0 and probe.stdout.strip():
+        return Path(probe.stdout.strip())
+    return Path.home() / '.cache/cuteafd/builds'
+
+
 def hosts_for(args):
     local = Host(platform.node().split('.')[0], BUILDS, LocalTransport())
-    return [local, *(Host(name, BUILDS, SshTransport(name)) for name in args.host)]
+    remote_override = getattr(args, 'remote_builds', None)
+    return [local, *(Host(name, remote_builds_for(name, remote_override), SshTransport(name)) for name in args.host)]
 
 
 def run(args, hosts, fingerprints=head_fingerprints, view=pr_view, merge_pr=pr_merge):
@@ -441,6 +460,7 @@ def main(argv=None):
     parser.add_argument('--v4-publication', help='V4 publication directory (name or path in the store)')
     parser.add_argument('--v4-inputs-sha256', help="sha256 of the V4 publication's INPUTS.json")
     parser.add_argument('--host', action='append', help='other hosts to promote on (default: maxq)')
+    parser.add_argument('--remote-builds', help='override builds store path on remote --host machines')
     parser.add_argument('--dry-run', action='store_true', help='check and report; merge and change nothing')
     args = parser.parse_args(argv)
     args.host = args.host if args.host is not None else ['maxq']

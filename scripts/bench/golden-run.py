@@ -122,6 +122,8 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'scripts/lib'))
+import cuteafd_paths  # noqa: E402
 SUBCOMMANDS = {'dsv4': 'dsv4-golden', 'v41': 'v41-golden', 'glm': 'glm-golden', 'glmf': 'glmf-golden',
                'mimo': 'mimo-golden', 'qwen4': 'qwen4-golden', 'qwen35': 'qwen35-golden',
                'step5': 'step5-golden', 'muse': 'muse-golden', 'kimi': 'kimi-golden',
@@ -733,11 +735,15 @@ def sm121_candidates(state):
 
 def seed_record(arm):
     """The host wip.sh sealed ARM's Spark leg on (its raptor seed-host record), or None."""
-    path = Path.home() / '.cache/cuteafd/builds' / f"wip-{arm['instance']}" / 'slots' / arm['slot'] / 'seed-host'
-    try:
-        return path.read_text().strip() or None
-    except OSError:
-        return None
+    for base in (cuteafd_paths.builds_root(REPO), Path.home() / '.cache/cuteafd/builds'):
+        path = base / f"wip-{arm['instance']}" / 'slots' / arm['slot'] / 'seed-host'
+        try:
+            text = path.read_text().strip()
+            if text:
+                return text
+        except OSError:
+            continue
+    return None
 
 
 def check_sm121(state, name, arm):
@@ -1888,7 +1894,7 @@ def check_reference_logits(directory):
 
 
 def build_state(args, arms):
-    task_root = Path.home() / '.cache/cuteafd/builds' / args.task
+    task_root = cuteafd_paths.builds_root(REPO) / args.task
     snapshot, container_path, extra = resolve_model(args.model)
     hub = hub_root()
     sparks = None

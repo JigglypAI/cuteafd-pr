@@ -534,7 +534,7 @@ REMOTE
 )
 
 source "$repo_root/scripts/lib/build-supervision.sh"
-dev_image_log_root="$HOME/.cache/cuteafd/builds/wip-dev-image"
+dev_image_log_root="$(cuteafd_cache_root)/builds/wip-dev-image"
 python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$dev_image_log_root"
 mkdir -p "$dev_image_log_root"
 dev_image_logs="$(mktemp -d "$dev_image_log_root/legs.XXXXXXXX")"
@@ -1167,12 +1167,12 @@ native_store_sync() {
   local host="$1" root="$2" arch="$3" output="$4" direction="$5"
   local script='
 set -euo pipefail
-root="$1"; arch="$2"; output="$3"; direction="$4"
+root="$1"; arch="$2"; output="$3"; direction="$4"; cache_root="${5:-$HOME/.cache/cuteafd}"
 [[ -s "$root/output/$output/.native-cache-key" ]] || exit 0
 read -r scope key <"$root/output/$output/.native-cache-key"
 [[ "$scope" =~ ^[a-z-]+-[0-9]+$ && "$key" =~ ^[0-9a-f]{64}$ ]] || exit 0
 local_entry="$root/cache/native-store/$scope/$key"
-global_root="$HOME/.cache/cuteafd/native-store/$arch/$scope"
+global_root="$cache_root/native-store/$arch/$scope"
 global_entry="$global_root/$key"
 if [[ "$direction" == import ]]; then
   [[ -f "$global_entry/COMPLETE" && ! -e "$local_entry" ]] || exit 0
@@ -1195,7 +1195,7 @@ else
 fi
 '
   if [[ -z "$host" ]]; then
-    bash -c "$script" native-store "$root" "$arch" "$output" "$direction" || true
+    bash -c "$script" native-store "$root" "$arch" "$output" "$direction" "$(cuteafd_cache_root)" || true
   else
     ssh -o BatchMode=yes "$host" bash -s -- "$root" "$arch" "$output" "$direction" <<<"$script" || true
   fi

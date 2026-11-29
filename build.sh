@@ -611,7 +611,7 @@ fi
 
 # Only the coordinator writes local artifacts/reuse proof. Allocate the proof path
 # before forking so the shared tail can read it without importing worker variables.
-release_log_root="${release_build_root:-$HOME/.cache/cuteafd/builds/release-source}"
+release_log_root="${release_build_root:-$(cuteafd_cache_root)/builds/release-source}"
 python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$release_log_root"
 mkdir -p "$release_log_root"
 release_leg_log_dir="$(mktemp -d "$release_log_root/build-legs.XXXXXXXX")"
@@ -648,7 +648,7 @@ mkdir -p "$artifact_dir"
 release_prepare_build_root "" "$repo_root"
 # Git worktree submodule gitfiles refer outside /source. Verify them on the host
 # above, then give the compiler a clean copy whose tree locks remain authoritative.
-release_source_parent="${release_build_root:-$HOME/.cache/cuteafd/builds/release-source}"
+release_source_parent="${release_build_root:-$(cuteafd_cache_root)/builds/release-source}"
 python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$release_source_parent"
 mkdir -p "$release_source_parent"
 release_source_dir="$(mktemp -d "$release_source_parent/coordinator-source.XXXXXXXX")"
@@ -897,7 +897,7 @@ mkdir -p .cuteafd-release-image
 # passed explicitly; the artifact compiler creates them before Cargo runs.
 container_home=/tmp/cuteafd-home
 [[ -z "$release_build_root" ]] || container_home="$release_build_root/container-home"
-cache_plan="$(cuteafd_build_cache_docker_args "${release_build_root:-$HOME/.cache/cuteafd/builds/release-cache-fallback}" "$container_home" "$(python3 scripts/build/dev-toolchain.py)")" || exit 2
+cache_plan="$(cuteafd_build_cache_docker_args "${release_build_root:-$(cuteafd_cache_root)/builds/release-cache-fallback}" "$container_home" "$(python3 scripts/build/dev-toolchain.py)")" || exit 2
 mapfile -t compiler_cache_args <<<"$cache_plan"
 mapfile -t export_cache_args < <(cuteafd_export_cache_docker_args "$dev_image" /output/EXPORT_CACHE_STATS.jsonl)
 spark_export_status=0

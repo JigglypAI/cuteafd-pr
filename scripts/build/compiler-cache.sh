@@ -56,12 +56,15 @@ cuteafd_kache_setup() {
     cuteafd_compiler_cache_warn 'an existing compiler wrapper is configured'; return 0
   fi
   local default_cache_root="$HOME/.cache/cuteafd"
-  if [[ -n "${CUTEAFD_CACHE_ROOT:-}" ]]; then
+  local ps_helper="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)/scripts/lib/peerswarm.sh"
+  if [[ -f "$ps_helper" ]]; then
+    # shellcheck source=scripts/lib/peerswarm.sh
+    source "$ps_helper"
+    default_cache_root="$(cuteafd_cache_root)"
+  elif [[ -n "${CUTEAFD_CACHE_ROOT:-}" ]]; then
     default_cache_root="$CUTEAFD_CACHE_ROOT"
   elif [[ -n "${PEERSWARM_CACHES:-}" ]]; then
     default_cache_root="$PEERSWARM_CACHES"
-  elif [[ -f "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)/peerswarm.toml" ]]; then
-    default_cache_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)/peerswarm.state/caches"
   fi
   cache="${CUTEAFD_KACHE_CACHE_DIR:-$default_cache_root/kache}/$(uname -m)"
   # Local index/runtime must stay on a build-safe local filesystem, never the remote.
@@ -231,7 +234,10 @@ cuteafd_compiler_cache_docker_args() {
 
 cuteafd_sccache_cuda_docker_args() {
   [[ "${CUTEAFD_SCCACHE_CUDA:-0}" == 1 ]] || return 0
-  local cache="${CUTEAFD_SCCACHE_CACHE_DIR:-$HOME/.cache/cuteafd/builds/compiler-cache/sccache}"
+  local _croot="$HOME/.cache/cuteafd"
+  local _psh="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)/scripts/lib/peerswarm.sh"
+  if [[ -f "$_psh" ]]; then source "$_psh"; _croot="$(cuteafd_cache_root)"; fi
+  local cache="${CUTEAFD_SCCACHE_CACHE_DIR:-$_croot/builds/compiler-cache/sccache}"
   [[ "$cache" != *','* ]] || { cuteafd_compiler_cache_warn 'cache path contains comma'; return 0; }
   python3 "$(dirname "${BASH_SOURCE[0]}")/assert-build-filesystem.py" "$cache" >/dev/null 2>&1 && mkdir -p "$cache" || {
     cuteafd_compiler_cache_warn 'sccache host cache unavailable'; return 0;
@@ -256,7 +262,10 @@ cuteafd_kache_docker_args() {
     cuteafd_compiler_cache_warn "kache is not an executable file ($wrapper)"; return 0
   fi
   [[ "$CUTEAFD_KACHE" == 1 ]] || wrapper="$(realpath "$wrapper")"
-  cache="${CUTEAFD_KACHE_CACHE_DIR:-$HOME/.cache/cuteafd/builds/compiler-cache/kache}"
+  local _kcroot="$HOME/.cache/cuteafd"
+  local _kpsh="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)/scripts/lib/peerswarm.sh"
+  if [[ -f "$_kpsh" ]]; then source "$_kpsh"; _kcroot="$(cuteafd_cache_root)"; fi
+  cache="${CUTEAFD_KACHE_CACHE_DIR:-$_kcroot/builds/compiler-cache/kache}"
   cache="$(realpath -m "$cache")"
   if [[ "$wrapper$cache${CUTEAFD_KACHE_REMOTE:-}" == *','* ]]; then
     cuteafd_compiler_cache_warn 'Docker mount paths contain a comma'; return 0

@@ -246,11 +246,15 @@ release_wip_container() {
 # The host slot index finds the producing instance even when the launch config
 # omits it. Old slots without an index retain the legacy unnamed container.
 release_wip_slot_instance() {
-  local slot="$1" metadata="$HOME/.cache/cuteafd/wip-slots/$1.json" recorded
+  local slot="$1" slots_dir="$(cuteafd_cache_root)/wip-slots" metadata recorded
+  metadata="$slots_dir/$1.json"
   [[ "$slot" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || release_die "invalid WIP slot: $slot"
   release_validate_wip_instance
   if [[ -n "${WIP_INSTANCE:-}" ]]; then
-    metadata="$HOME/.cache/cuteafd/wip-slots/$WIP_INSTANCE/$slot.json"
+    metadata="$slots_dir/$WIP_INSTANCE/$slot.json"
+    [[ -f "$metadata" ]] || [[ ! -f "$HOME/.cache/cuteafd/wip-slots/$WIP_INSTANCE/$slot.json" ]] || metadata="$HOME/.cache/cuteafd/wip-slots/$WIP_INSTANCE/$slot.json"
+  else
+    [[ -f "$metadata" ]] || [[ ! -f "$HOME/.cache/cuteafd/wip-slots/$1.json" ]] || metadata="$HOME/.cache/cuteafd/wip-slots/$1.json"
   fi
   if [[ -f "$metadata" ]]; then
     recorded="$(python3 - "$metadata" "$slot" <<'PYMETA'
@@ -279,7 +283,7 @@ release_wip_serving_layout() {
 
 release_record_wip_slot() {
   release_validate_wip_instance
-  python3 - "$HOME/.cache/cuteafd/wip-slots" "$1" "${WIP_INSTANCE:-}" <<'PYMETA'
+  python3 - "$(cuteafd_cache_root)/wip-slots" "$1" "${WIP_INSTANCE:-}" <<'PYMETA'
 import json, os, pathlib, sys, tempfile
 root = pathlib.Path(sys.argv[1]); root.mkdir(parents=True, exist_ok=True)
 with tempfile.NamedTemporaryFile(mode='w', dir=root, delete=False) as f:

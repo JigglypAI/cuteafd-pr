@@ -54,6 +54,8 @@ import urllib.request
 import zlib
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'scripts/lib'))
+import cuteafd_paths  # noqa: E402
 _cdi_spec = importlib.util.spec_from_file_location('cdi_gpus', REPO / 'scripts/lib/cdi_gpus.py')
 _cdi = importlib.util.module_from_spec(_cdi_spec)
 _cdi_spec.loader.exec_module(_cdi)
@@ -789,7 +791,7 @@ def adopt_roots(arms):
 
 def slot_workspace(arm):
     """A sealed WIP slot's frozen coordinator source tree."""
-    root = arm.get('root') or str(Path.home() / '.cache/cuteafd/builds' / ('wip-' + arm.get('wip_instance', arm['instance'])))
+    root = arm.get('root') or str(cuteafd_paths.builds_root(REPO) / ('wip-' + arm.get('wip_instance', arm['instance'])))
     return Path(root) / 'slots' / arm['slot'] / 'coordinator/workspace'
 
 
@@ -1188,7 +1190,7 @@ def slot_launcher(name, arm, global_repo, task, dry):
     commit = slot_source_commit(name, arm)
     if clean_checkout_at(global_repo, commit):
         return str(global_repo), commit
-    repo = Path.home() / '.cache/cuteafd/builds' / task / ('launcher-' + commit[:12])
+    repo = cuteafd_paths.builds_root(REPO) / task / ('launcher-' + commit[:12])
     if (repo / '.git').exists():
         if not clean_checkout_at(repo, commit):
             raise ValueError(f'{name}: launcher checkout {repo} is not a clean checkout of {commit[:12]}; remove it or use a new --task')
@@ -1222,7 +1224,7 @@ def resolve_launchers(arms, arm_repos, builds, global_repo, state, task, dry):
     for name, arm in arms.items():
         if name in builds:
             # The commit pinned by resolve_builds, never a ref resolved again here.
-            repo = Path.home() / '.cache/cuteafd/builds' / task / ('source-' + name)
+            repo = cuteafd_paths.builds_root(REPO) / task / ('source-' + name)
             wanted = builds[name]
         elif name in explicit:
             repo, wanted = explicit[name], None
@@ -3252,7 +3254,7 @@ def cleanup_script(arm, task):
     # cleanup removes one slot's build root, overlay and registrations, and only
     # tears down the instance once no slot remains on that host.
     instance, slot = arm['instance'], arm['slot']
-    root = arm.get('root', str(Path.home() / '.cache/cuteafd/builds' / ('wip-' + instance)))
+    root = arm.get('root', str(cuteafd_paths.builds_root(REPO) / ('wip-' + instance)))
     owner = json.dumps({'task': task, 'instance': instance}, sort_keys=True)
     script = '''import json, pathlib, shutil, subprocess, sys
 home=pathlib.Path.home()
@@ -3361,7 +3363,11 @@ def resolved_card(card, overrides, unsets=()):
 
 def build_scopes(cards):
     env = family_scopes(cards, config)
-    env.update(CUTEAFD_KACHE_SPARK='1', CUTEAFD_KACHE=str(Path.home() / '.cache/cuteafd/tools/x86_64/kache'), CARGO_BUILD_JOBS=os.environ.get('CARGO_BUILD_JOBS', '16'), RUST_TEST_THREADS=os.environ.get('RUST_TEST_THREADS', '16'))
+    croot = cuteafd_paths.cache_root(REPO)
+    kache = croot / 'tools/x86_64/kache'
+    if not kache.is_file():
+        kache = Path.home() / '.cache/cuteafd/tools/x86_64/kache'
+    env.update(CUTEAFD_KACHE_SPARK='1', CUTEAFD_KACHE=str(kache), CARGO_BUILD_JOBS=os.environ.get('CARGO_BUILD_JOBS', '16'), RUST_TEST_THREADS=os.environ.get('RUST_TEST_THREADS', '16'))
     return env
 
 
@@ -3623,10 +3629,10 @@ def build_arms(builds, arms, cards, state, task, dry, seed=DEFAULT_SEED):
         arm = arms[name]
         if 'release' in arm:
             raise ValueError('--build refuses release arm ' + name)
-        source = Path.home() / '.cache/cuteafd/builds' / task / ('source-' + name)
+        source = cuteafd_paths.builds_root(REPO) / task / ('source-' + name)
         if not dry:
             source.parent.mkdir(parents=True, exist_ok=True)
-        root = Path.home() / '.cache/cuteafd/builds' / ('wip-' + arm['instance'])
+        root = cuteafd_paths.builds_root(REPO) / ('wip-' + arm['instance'])
         arm['root'] = str(root)
         arm['build_revision'] = revision
         arm['build_lock_mode'] = build_lock_mode(revision)

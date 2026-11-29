@@ -484,7 +484,10 @@ def check_inventory(root, role, wanted, symbols=None):
 
 
 def check_image(image, role, wanted):
-    parent = Path.home() / '.cache/cuteafd/builds/release-inventory'
+    _repo = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(_repo / 'scripts/lib'))
+    import cuteafd_paths
+    parent = cuteafd_paths.builds_root(_repo) / 'release-inventory'
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent) as directory:
         root = Path(directory)

@@ -109,7 +109,7 @@ check_body='set -euo pipefail
 [[ "$(docker image inspect -f "{{index .Config.Labels \"io.cuteafd.toolchain.hash\"}}" "$1")" == "$2" ]] || { printf "toolchain label mismatch\n" >&2; exit 1; }
 [[ "$(docker image inspect -f "{{.Architecture}}" "$1")" == "$3" ]] || { printf "architecture mismatch\n" >&2; exit 1; }'
 release_need mkfifo
-log_root="${CUTEAFD_DEV_IMAGE_LOG_ROOT:-$HOME/.cache/cuteafd/builds/devimg}"
+log_root="${CUTEAFD_DEV_IMAGE_LOG_ROOT:-$(cuteafd_cache_root)/builds/devimg}"
 release_validate_path_setting CUTEAFD_DEV_IMAGE_LOG_ROOT "$log_root"
 python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$log_root"
 mkdir -p "$log_root"
