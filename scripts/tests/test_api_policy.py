@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 COMMON = ROOT / "scripts/lib/release-common.sh"
 
 
-def test_api_policy_keys_are_recognized_and_defaults_stay_open():
+def test_api_policy_keys_are_recognized_and_bench_defaults_on():
     script = f'''set -euo pipefail
 source "{COMMON}"
 release_known_key API_KEY_FILE
@@ -18,7 +18,7 @@ printf 'KEY=%s BENCH=%s' "$API_KEY_FILE" "$ENABLE_BENCH"
 '''
     result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.endswith("KEY= BENCH=off")
+    assert result.stdout.endswith("KEY= BENCH=on")
 
 
 def prepare_key(home, enabled="off", instance="test", supplied=""):

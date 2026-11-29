@@ -539,7 +539,7 @@ mkdir -p "$fidelity_cache" "$bench_dir"
 release_require_writable_state "$bench_dir" "$fidelity_cache"
 api_args=() api_mount_args=()
 API_KEY_FILE="$(get API_KEY_FILE "${API_KEY_FILE:-}")"
-ENABLE_BENCH="$(get ENABLE_BENCH off)"
+ENABLE_BENCH="$(get ENABLE_BENCH on)"
 release_prepare_api_key "$ENABLE_BENCH" "$api_instance"
 usage="$(get USAGE on)"
 case "$usage" in on|off) ;; *) echo "USAGE must be on or off" >&2; exit 2 ;; esac

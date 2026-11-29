@@ -102,6 +102,7 @@
     "/run/cuteafd-console-secret",
     "--usage-dir",
     "/run/cuteafd/usage",
+    "--enable-bench",
     "--http-queue-depth",
     "16",
     "--http-queue-wait-ms",

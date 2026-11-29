@@ -26,8 +26,8 @@ per-round console work while nobody is watching.
 ## Benchmark (`/bench`)
 
 Runs `cuteafd bench` profiles against the server it is served from.
-`ENABLE_BENCH=on` turns it on and requires an API key; controls need that key,
-even on private networks. While a run is active, other clients' inference
+On by default; `ENABLE_BENCH=off` removes it. Controls need the console
+cookie or the `API_KEY_FILE` key, even on private networks. While a run is active, other clients' inference
 requests get 503 with `Retry-After`, so measurements are not shared.
 
 Panels:
