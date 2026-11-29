@@ -487,6 +487,7 @@ impl PhysicalKvLayout for DsparkRingKvLayout {
         match self { Self::Fp8 => KvPrecision::Fp8 }
     }
     fn label(self) -> &'static str { DsparkRingKvLayout::label(self) }
+    fn version(self) -> u8 { match self { Self::Fp8 => 1 } }
 }
 parse_layout!(DsparkRingKvLayout, std::convert::identity);
 
