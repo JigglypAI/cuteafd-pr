@@ -892,12 +892,19 @@ instance="${7:-__none__}"
 [[ "$instance" != __none__ ]] || instance=
 root="${8:-__none__}"
 [[ "$root" != __none__ ]] || root="$HOME/Developer/cuteafd/peerswarm.state/caches/builds/wip${instance:+-$instance}"
-[[ "$root" == "$HOME/.cache/cuteafd/builds/"* || "$root" == "$HOME/Developer/"*"/peerswarm.state/caches/builds/"* ]] || { echo "WIP_ROOT outside host build root" >&2; exit 2; }
+# The staged helpers have no checkout to resolve from: derive their canonical
+# cache root from the validated <cache root>/builds/<...> prefix so nested
+# custom WIP_ROOT paths (e.g. builds/configured/wip) never fragment caches.
+case "$root" in
+  "$HOME/.cache/cuteafd/builds/"*)
+    export CUTEAFD_CACHE_ROOT="$HOME/.cache/cuteafd" ;;
+  "$HOME/Developer/"*"/peerswarm.state/caches/builds/"*)
+    rel="${root#"$HOME/Developer/"}"
+    export CUTEAFD_CACHE_ROOT="$HOME/Developer/${rel%%/peerswarm.state/caches/builds/*}/peerswarm.state/caches" ;;
+  *) echo "WIP_ROOT outside host build root" >&2; exit 2 ;;
+esac
 printf '%s' "$9" | base64 -d | python3 - "$root"
 mkdir -p "$root"
-# The staged helpers have no checkout to resolve from: their caches live beside this
-# host's WIP root (<cache root>/builds/<wip root>).
-export CUTEAFD_CACHE_ROOT="$(dirname "$(dirname "$root")")"
 cache_args=()
 export CUTEAFD_BUILD_CACHES="${11:-on}" CUTEAFD_SCCACHE_CUDA="${10:-1}"
 [[ "${3:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE="$3"
@@ -1026,8 +1033,16 @@ fi
 wip_reuse_role() {
   local role="$1" host="$2" root="$3" key="$4" found builds
   [[ -n "$key" ]] || return 1
-  # Locally the shared builds root; on a Spark, the directory holding its WIP roots.
-  if [[ -z "$host" ]]; then builds="$(cuteafd_cache_root)/builds"; else builds="$(dirname "$root")"; fi
+  # Locally the shared builds root; on a Spark, the canonical builds directory holding its WIP roots.
+  if [[ -z "$host" ]]; then
+    builds="$(cuteafd_cache_root)/builds"
+  else
+    case "$root" in
+      */peerswarm.state/caches/builds/*) builds="${root%/peerswarm.state/caches/builds/*}/peerswarm.state/caches/builds" ;;
+      */.cache/cuteafd/builds/*) builds="${root%/.cache/cuteafd/builds/*}/.cache/cuteafd/builds" ;;
+      *) builds="$(dirname "$root")" ;;
+    esac
+  fi
   local -a find_cmd=(python3 - find --key "$key" --role "$role" --slot "$slot" --builds "$builds" --exclude-root "$root")
   local -a adopt_cmd=(python3 - adopt --key "$key" --role "$role" --root "$root"
     --slot "$slot" --generation "$wip_generation" --instance "${WIP_INSTANCE:-}" --wip-root "${WIP_ROOT:-}")

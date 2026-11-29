@@ -225,6 +225,79 @@ def test_staged_spark_helpers_use_the_wip_hosts_cache_root(tmp_path, enabled):
     assert sorted(path.name for path in (home / ".cache/cuteafd").iterdir()) == ["kache-helper"]
 
 
+@pytest.mark.parametrize(
+    ("rel_root", "rel_caches"),
+    [
+        ("Developer/cuteafd/peerswarm.state/caches/builds/configured/wip", "Developer/cuteafd/peerswarm.state/caches"),
+        (".cache/cuteafd/builds/configured/wip", ".cache/cuteafd"),
+    ],
+)
+def test_staged_spark_helpers_nested_wip_root_keeps_canonical_cache_root(tmp_path, rel_root, rel_caches):
+    """Nested custom WIP_ROOT paths (e.g. builds/configured/wip) must resolve
+    CUTEAFD_CACHE_ROOT to the canonical cache root, never .../builds."""
+    env = fixture(tmp_path)
+    env["CUTEAFD_BUILD_CACHES"] = "on"
+    env["HF_HOME"] = str(tmp_path / "hf")
+    text = (ROOT / "wip.sh").read_text()
+    staging_code = text.split('ensure_remote_container() {', 1)[1].split('\n  ssh -o BatchMode=yes "$host" bash -s', 1)[0]
+    staged = re.findall(r'"\$repo_root/(scripts/[^"]+)"', staging_code)
+    home = Path(env["HOME"])
+    helper = home / ".cache/cuteafd/kache-helper"
+    for relative in staged:
+        (helper / relative).parent.mkdir(parents=True, exist_ok=True)
+        (helper / relative).write_bytes((ROOT / relative).read_bytes())
+    wip_root = home / rel_root
+    caches = home / rel_caches
+    body = text.split('"$wip_toolchain_hash" <<\'REMOTE\'\n', 1)[1].split('\nREMOTE', 1)[0]
+    args = ['container', 'image', '1', '__unset__', '__unset__', str(helper), '__none__', str(wip_root),
+            __import__('base64').b64encode((ROOT / 'scripts/build/assert-build-filesystem.py').read_bytes()).decode(),
+            '1', 'on', 'abcd']
+    result = subprocess.run(['bash', '-s', '--', *args], input=body, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    argv = next(tokens for tokens in (json.loads(line) for line in Path(env["DOCKER_LOG"]).read_text().splitlines())
+                if tokens[0] == 'run')
+    mount_sources = [dict(part.split("=", 1) for part in value.split(",") if "=" in part)["src"]
+                     for value in pairs(argv, '--mount')]
+    assert mount_sources
+    for src in mount_sources:
+        p = Path(src)
+        assert p.is_relative_to(caches), f"{src} not under {caches}"
+        if p != wip_root / "container-home":
+            assert not p.is_relative_to(caches / "builds"), f"cache leaked into builds/: {src}"
+    assert any(src == str(caches / "cargo-home") or src.startswith(str(caches / "cargo-home") + "/") for src in mount_sources), mount_sources
+    assert f"{wip_root}:/wip" in pairs(argv, '-v')
+
+
+@pytest.mark.parametrize(
+    ("remote_root", "expected_builds"),
+    [
+        ("/home/agent/Developer/cuteafd/peerswarm.state/caches/builds/configured/wip",
+         "/home/agent/Developer/cuteafd/peerswarm.state/caches/builds"),
+        ("/home/agent/.cache/cuteafd/builds/configured/wip",
+         "/home/agent/.cache/cuteafd/builds"),
+    ],
+)
+def test_wip_reuse_role_remote_nested_wip_root_uses_canonical_builds_root(tmp_path, remote_root, expected_builds):
+    """Remote wip_reuse_role must search the canonical builds root rather than
+    dirname(root) when WIP_ROOT is nested under builds/."""
+    env = fixture(tmp_path)
+    ssh_log = tmp_path / "ssh.log"
+    ssh_stub = tmp_path / "bin/ssh"
+    ssh_stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {ssh_log}\nexit 1\n")
+    ssh_stub.chmod(0o755)
+    text = (ROOT / "wip.sh").read_text()
+    fn = text[text.index('wip_reuse_role() {'):text.index('\necho "== ensuring persistent WIP development containers =="')]
+    script = (
+        f"set -u\nrepo_root={ROOT}\nslot=test-slot\nwip_generation=1\n"
+        f"{fn}\n"
+        f"wip_reuse_role spark-expert ostrich {remote_root} deadbeef || true\n"
+    )
+    result = subprocess.run(['bash', '-c', script], env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    logged = ssh_log.read_text()
+    assert f"--builds {expected_builds}" in logged, logged
+
+
 def test_legacy_root_container_refused_without_mutation(tmp_path):
     env = fixture(tmp_path)
     docker = tmp_path / 'bin/docker'
