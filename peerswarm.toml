@@ -41,9 +41,9 @@ max_pending_merges_before_throttle = 6
 max_queued_hw_before_throttle = 4
 
 [dashboard]
-# Auto-launched alongside the swarm on LAN (strictly read-only web UI + telemetry collector)
+# Auto-launched alongside the swarm (bound to 127.0.0.1 so Tailscale Serve exposes HTTPS on :7788)
 enabled = true
-bind = "0.0.0.0"
+bind = "127.0.0.1"
 port = 7788
 window_name = "dashboard"
 poll_interval_secs = 3
