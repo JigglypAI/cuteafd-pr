@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Run the sparkinfer (b12x) test suite in the dev image with the inputs its
+# tests expect: the pinned transformers on PYTHONPATH, this checkout at
+# /workspace/cuteafd, and any CUTEAFD_*/B12X_* path variables from the caller.
+#
+#   scripts/dev/sparkinfer-suite --out DIR [--source DIR] [--workers N]
+#       [--timeout S] [--gpu all|N] [--image IMAGE] [--files LIST] [--hf-home DIR]
+#
+# --source   sparkinfer tree to test (default: third_party/sparkinfer)
+# --out      per-file junit XML, logs and state/results.tsv (rc and seconds per file)
+# --files    newline-separated test files relative to the source; default: all
+#            tests/**/test_*.py. A rerun with the same --out resumes.
+#
+# It takes no hardware lock itself. Run it under a lease on the host that owns
+# the GPU, in a durable job, for example:
+#
+#   peerswarm job run --name sparkinfer-suite --peer "$PEERSWARM_PEER" -- \
+#     peerswarm resource exec --locks gpu1 --max-run 3600 -- \
+#       scripts/dev/sparkinfer-suite --out "$OUT" --gpu 1 --workers 8
+#
+# The whole suite is about 4 GPU-hours of per-file wall time on SM120; split
+# --files across leases rather than holding one for the full run.
+set -euo pipefail
+repo_root=$(cd "$(dirname "$0")/../.." && pwd -P)
+source="$repo_root/third_party/sparkinfer"; out=""; workers=8; timeout_s=1200; gpu=all
+image=""; files=""; hf_home="${HF_HOME:-}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --source) source=$(cd "$2" && pwd -P); shift 2 ;;
+    --out) mkdir -p "$2"; out=$(cd "$2" && pwd -P); shift 2 ;;
+    --workers) workers=$2; shift 2 ;;
+    --timeout) timeout_s=$2; shift 2 ;;
+    --gpu) gpu=$2; shift 2 ;;
+    --image) image=$2; shift 2 ;;
+    --files) files=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2"); shift 2 ;;
+    --hf-home) hf_home=$2; shift 2 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+[[ -n "$out" ]] || { echo "--out is required" >&2; exit 2; }
+[[ -d "$source/tests" && -d "$source/b12x" ]] || { echo "$source is not a sparkinfer tree" >&2; exit 2; }
+transformers="$repo_root/third_party/transformers/src"
+[[ -d "$transformers/transformers" ]] || { echo "third_party/transformers is not checked out" >&2; exit 2; }
+if [[ -z "$image" ]]; then
+  case "$(uname -m)" in
+    x86_64) image=cuteafd-coordinator-dev:latest ;;
+    *) image=cuteafd-spark-expert-dev:latest ;;
+  esac
+fi
+mkdir -p "$out/state"
+if [[ -n "$files" ]]; then
+  cp "$files" "$out/state/files.txt"
+else
+  (cd "$source" && find tests -name 'test_*.py' | sort) > "$out/state/files.txt"
+fi
+cp "$repo_root/scripts/dev/sparkinfer-suite-runner.sh" "$out/state/runner.sh"
+case "$gpu" in all) gpus=all ;; *) gpus="device=$gpu" ;; esac
+args=(--rm --init --gpus "$gpus" -u "$(id -u):$(id -g)"
+  -e USER="$(id -un)" -e LOGNAME="$(id -un)" -e HOME=/tmp
+  -e PYTHONPATH=/work:/workspace/cuteafd/third_party/transformers/src
+  -e CUTEAFD_SOURCE_ROOT=/workspace/cuteafd
+  -v "$source:/work:ro" -v "$repo_root:/workspace/cuteafd:ro" -v "$out:/out")
+if [[ -n "$hf_home" && -d "$hf_home" ]]; then
+  args+=(-v "$hf_home:$hf_home:ro" -e HF_HOME="$hf_home" -e HF_HUB_OFFLINE=1)
+fi
+# Checkpoint, fixture and vendor paths the tests read by name: pass each one
+# through and mount it read-only when it is a path on this host.
+while IFS='=' read -r name value; do
+  [[ "$name" =~ ^(CUTEAFD|B12X)_[A-Z0-9_]+$ && "$name" != CUTEAFD_SOURCE_ROOT ]] || continue
+  args+=(-e "$name=$value")
+  [[ "$value" == /* && -e "$value" ]] && args+=(-v "$value:$value:ro")
+done < <(env)
+exec docker run "${args[@]}" "$image" bash /out/state/runner.sh /out/state/files.txt "$workers" "$timeout_s"
