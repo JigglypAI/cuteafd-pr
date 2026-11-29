@@ -24,7 +24,7 @@ def test_launch_takes_gpu1_through_hwlock_not_flock(tmp_path, monkeypatch):
     assert len(spawns) == 1 and spawns[0][1]["start_new_session"] is True
     assert not any("flock" in arg for arg in command)
     assert not any(arg.endswith(".lock") for arg in command)
-    assert command[1] == str(launch.REPO / "scripts/hw/hwlock.py")
+    assert "resource" in command and "exec" in command
     separator = command.index("--")
     options = command[:separator]
     assert options[options.index("--locks") + 1] == "gpu1"

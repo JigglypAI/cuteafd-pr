@@ -84,9 +84,9 @@ def test_family_launch_early_dispatch_only(tmp_path, monkeypatch, family):
 
 
 @pytest.mark.parametrize("family,digest", [
-    ("kimi-k31", "a9ab3069888a0b8e95177f368e10f69a59f62bc78d56f0447ac9c360ae46b2e6"),
-    ("glmf", "19bddc8c5ff3a165bad4f4191a4775569cf8a3a2cd60d66820185dfa1de8f7e9"),
-    ("muse", "696c2b88d6a1902cdd78c8796d4029d9f593a1b6b05256765d163e896572206d"),
+    ("kimi-k31", "52431899130e73d7567b050eda20d0ca7a22b464f6fb37edf7a206f6d9b47468"),
+    ("glmf", "f1be55679f2b8217ff7154b4aa3435c8c25e14c457c27c63f5aae0970e267c30"),
+    ("muse", "ce5763b27ab898c84cf8b8fcad47859a2e9175e94eb3153feb41508ac4cd846d"),
 ])
 def test_legacy_launch_path_byte_identical(family, digest):
     path = launch.REPO / "quantization" / launch.FAMILIES[family] / "launch.py"
@@ -427,9 +427,9 @@ def test_lost_remote_start_reply_retries_same_unit_without_cleanup(tmp_path, mon
 def test_seed_counting_lease_command(tmp_path, host, family):
     row = record(tmp_path, family, host)
     command = launch.seed_lease_command(row, tmp_path / 'lease')
-    assert command[1].endswith('scripts/build/build-resource.py')
-    assert command[command.index('--host') + 1] == host
-    assert '--lease-dir' in command and '--owner' in command
+    assert 'resource' in command and 'hold' in command
+    assert command[command.index('--locks') + 1] == host
+    assert '--ready-file' in command and '--owner' in command
     assert '--container' in command and '--fallback' not in command
     assert launch.locks_for(host) == ''
 
@@ -469,7 +469,7 @@ def test_supervise_routes_seeds_away_from_hwlock_wrapper(tmp_path, monkeypatch, 
         return 0
     def wrapper(command, **kwargs):
         calls.append(('hwlock', command))
-        assert command[1].endswith('scripts/hw/hwlock.py')
+        assert 'resource' in command and 'exec' in command
         assert command[command.index('--locks') + 1] == host
         return 0
     monkeypatch.setattr(launch, 'supervise_seed', seed)
@@ -489,6 +489,8 @@ def test_seed_protocol_preflights_and_releases_every_exit(tmp_path, monkeypatch,
     class Process:
         def __init__(self, command, **kwargs):
             events.append(('lease', command))
+        def terminate(self):
+            pass
         def wait(self, timeout):
             events.append(('released', timeout))
             return 0

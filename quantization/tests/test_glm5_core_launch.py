@@ -37,10 +37,11 @@ def test_launch_records_bounded_guarded_quant_or_cpu_only_publish(tmp_path,monke
         assert "--publish-only" in record["command"]
         assert record["environment"]["CUDA_VISIBLE_DEVICES"]==""
         assert "--publication-only" in checks[0]
-        assert not any("hwlock.py" in arg or "container.py" in arg for arg in record["command"])
+        assert not ("resource" in record["command"] and "exec" in record["command"])
+        assert not any("container.py" in arg for arg in record["command"])
     else:
         command=record["command"]
-        assert any(arg.endswith("hwlock.py") for arg in command)
+        assert "resource" in command and "exec" in command
         assert command[command.index("--wait")+1]=="60"
         assert command[command.index("--locks")+1]=="gpu1"
         assert "--preflight" in command and "30d" in command

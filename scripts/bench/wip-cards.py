@@ -1083,10 +1083,10 @@ def explicit_launchers(arms, arm_repos):
     return explicit
 
 
-# Publishing-only submodules: no launcher, build or serving path reads them, so
-# wip-source-checkout.sh leaves them uninitialized (its header names the same two).
+# Publishing/tooling submodules: no launcher, build or serving path reads them, so
+# wip-source-checkout.sh leaves them uninitialized.
 # Initialized, they must still sit at their pins.
-LAUNCHER_OPTIONAL_SUBMODULES = frozenset({'third_party/gptqmodel', 'third_party/tool-eval-bench'})
+LAUNCHER_OPTIONAL_SUBMODULES = frozenset({'peerswarm', 'third_party/gptqmodel', 'third_party/tool-eval-bench'})
 
 
 def submodule_problems(repo):

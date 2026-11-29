@@ -5,19 +5,17 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_build_takes_a_cpu_lock_and_runs_cpu_only_exports():
-    """`build.sh` serializes only on its CPU build.lock and runs both
-    coordinator and Spark AOT exports CPU-only without any GPU or lock."""
+    """`build.sh` serializes only on PeerSwarm's CPU `build` resource (--exclusive)
+    and runs both coordinator and Spark AOT exports CPU-only without any GPU or lock."""
     build = (ROOT / 'build.sh').read_text()
-    assert 'exec 9>"$release_build_lock_dir/build.lock"' in build
-    assert 'release_build_lock_dir="$HOME/.cache/cuteafd"' in build
-    # The only flock in the build is the build lock: no sparks.lock/gpu1.lock,
-    # no hardware-lock helper, and therefore no wait behind or for a measurement.
-    assert [line.strip() for line in build.splitlines() if 'flock' in line and not line.strip().startswith('release_need')] == [
-        'flock -w "$release_build_lock_timeout" 9 ||'
-    ]
+    assert '--locks build --exclusive --wait "$release_build_lock_timeout"' in build
+    assert 'resource hold' in build
+    # No legacy flock or hardware-lock helper in build.sh: no sparks/gpu1 lock,
+    # and therefore no wait behind or for a measurement.
+    assert [line.strip() for line in build.splitlines() if 'flock' in line and not line.strip().startswith('release_need') and not line.strip().startswith('#')] == []
     assert 'release_with_export_locks' not in build
     assert 'release-export-locks.sh' not in build
-    assert build.index('if ((dry_run)); then') < build.index('exec 9>"$release_build_lock_dir/build.lock"')
+    assert build.index('if ((dry_run)); then') < build.index('--locks build --exclusive --wait "$release_build_lock_timeout"')
     # Neither coordinator nor Spark export touches a GPU or runs nvidia-smi.
     for removed in (
         'release_select_idle_export_gpu',

@@ -209,7 +209,8 @@ def test_wip_launchers_use_recorded_container_and_layout():
         assert 'docker cp "cuteafd-spark-expert-wip:' not in text
         assert '$HOME/.cache/cuteafd/wip-run/$wip_slot' not in text
     text = (ROOT / "wip.sh").read_text()
-    assert 'state_dir="${WIP_ROOT:-$HOME/.cache/cuteafd/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"' in text
+    assert 'wip_builds_parent="$(cuteafd_cache_root)/builds"' in text
+    assert 'state_dir="${WIP_ROOT:-$wip_builds_parent/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"' in text
     assert 'release_record_wip_slot "$slot"' in text
     assert 'args+=(-v "$wip_mount_root:/wip")' in text
     assert '"wip_instance": ${wip_instance@Q}' in (ROOT / "scripts/build/finalize-wip-slot.sh").read_text()

@@ -24,7 +24,8 @@ def test_gpu_lease_is_on_raptor_but_numerics_and_preflights_are_on_maxq():
                                  qualification_report="/proof.json")
     assert command[0] == "ssh" and command[-2] == "raptor"
     remote = shlex.split(command[-1])
-    assert remote[:2] == ["python3", "/remote/hwlock.py"]
+    assert remote[0] == "/remote/hwlock.py"
+    assert "resource" in remote and "exec" in remote
     assert remote[remote.index("--locks") + 1] == "maxq"
     precheck = shlex.split(remote[remote.index("--preflight") + 1])
     assert precheck[-2] == "maxq"
