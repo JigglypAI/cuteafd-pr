@@ -118,6 +118,7 @@ pub use kv_cache::{
     MlaKvCacheRepresentation, DsparkRingKvLayout, GqaKvFormat, GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaRowKvLayout, KvFormatError, KvFormatSet,
     KvPrecision, MimoKvLayout, MlaKvFormat, MlaKvLayout, PhysicalKvLayout, MLA_FP8_SCALE_GROUP,
     MLA_LATENT_DIMS, MLA_ROPE_DIMS, DSPARK_RING_DIMS, DSPARK_RING_SCALE_GROUP,
+    KvRecords, KvSplit, PrefixIdentity,
 };
 pub use layerwave::{
     admit_layerwaves_for_iteration, plan_prefill_chunks, plan_prefill_chunks_with_model,
