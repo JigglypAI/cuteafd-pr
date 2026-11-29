@@ -472,11 +472,18 @@ pub(crate) trait Backend {
     /// After a failure: clears every pull descriptor, then releases every
     /// wait up to `sequence` (`arrived` of every rank and `landed`).
     fn fail(&mut self, sequence: u32) { self.publish(sequence) }
-    /// Serve every queued Engram fetch whose owner can take
-    /// one now, at the wave boundary (the worker calls this only with no wave
-    /// in flight). Returns the jobs completed (served or failed). Knob off:
-    /// no drain exists and this is 0.
-    fn drain_engram(&mut self) -> usize { 0 }
+    /// Post every queued Engram fetch
+    /// whose owner can take one now, WITHOUT waiting for replies (the worker
+    /// calls this only with no MoE wave in flight, after checking `queued.front()`).
+    /// Returns the number of jobs popped/posted. Knob off: 0.
+    fn post_engram(&mut self) -> usize { 0 }
+    /// Non-blockingly progress and reap
+    /// replies (or deadline misses) for already-posted Engram batches on every
+    /// pass, without delaying queued MoE waves. Returns the number of jobs
+    /// completed. Knob off: 0.
+    fn poll_engram(&mut self) -> usize { 0 }
+    /// Whether any posted Engram batch is currently awaiting a reply on the wire.
+    fn has_engram_in_flight(&self) -> bool { false }
     /// How long an idle worker may block on its channel before draining
     /// again: `Some` only with an Engram drain installed (knob on), `None`
     /// keeps today's blocking `recv`.
@@ -597,12 +604,14 @@ pub(crate) fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Com
         loop {
             let mut progressed = false;
             let mut closed = false;
-            // Engram fetches ride this link's expert
-            // connections, which only this thread owns, and only between waves:
-            // drained here, at the top of the pass, with no wave in flight.
-            if inflight.is_empty() && backend.drain_engram() > 0 { progressed = true; }
+            // Reap arrived replies for
+            // already-posted Engram batches non-blockingly on every pass, so
+            // the exchange thread never spin-waits for a kind-5 round trip.
+            if backend.poll_engram() > 0 { progressed = true; }
             let empty = queued.is_empty() && inflight.is_empty();
-            if empty && idle_passes % IDLE_CLOCK == 0 && idle_since.is_some_and(|since| since.elapsed() >= IDLE_SPIN) {
+            if empty && !backend.has_engram_in_flight()
+                && idle_passes % IDLE_CLOCK == 0
+                && idle_since.is_some_and(|since| since.elapsed() >= IDLE_SPIN) {
                 // Nothing outstanding: block until the engine sends. With an
                 // Engram drain installed, wake every configured idle poll so a
                 // fetch submitted while the link rests is still posted.
@@ -685,6 +694,12 @@ pub(crate) fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Com
                     progressed = true;
                 }
             }
+            // Post ready Engram fetches
+            // only AFTER checking `queued.front()` and only with no MoE wave in
+            // flight (preserving the wave-boundary invariant), returning
+            // immediately without spinning; replies are reaped on later passes
+            // by `poll_engram()`.
+            if inflight.is_empty() && backend.post_engram() > 0 { progressed = true; }
             let empty = queued.is_empty() && inflight.is_empty();
             if closed {
                 // The link closed the channel: at rest, or unwinding with
@@ -834,14 +849,19 @@ pub(crate) trait Transport: Send + 'static {
         -> Result<Vec<u8>> {
         anyhow::bail!("this transport cannot serve an Engram fetch")
     }
-    /// Post every `(owner, request)` first, then reap them
-    /// together, so a batch costs the slowest owner's round trip, not the sum
-    /// of every owner's. Results are in the input order. The default posts and
-    /// reaps one at a time (correct, but serial); a transport with a real
-    /// batch overrides it.
-    fn fetch_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)], deadline: Duration)
-        -> Vec<Result<Vec<u8>>> {
-        jobs.iter().map(|(rank, request)| self.fetch_engram(*rank, request, deadline)).collect()
+    /// Post every `(owner, request)` and
+    /// return immediately without spinning for replies. Replies are reaped
+    /// non-blockingly on later passes via [`Self::poll_engram_batch`].
+    fn post_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)], deadline: Duration)
+        -> cuteafd_transport::EngramFetchBatch {
+        cuteafd_transport::EngramFetchBatch::failed(jobs.len(),
+            "this transport cannot serve an Engram fetch", deadline)
+    }
+    /// Non-blockingly progress and reap
+    /// replies or deadline misses for an already-posted batch.
+    fn poll_engram_batch(&mut self, batch: &mut cuteafd_transport::EngramFetchBatch)
+        -> Vec<(usize, Result<Vec<u8>>)> {
+        batch.poll_ready()
     }
     /// Whether `rank` can take a fetch now (also reaps stale fetch entries).
     fn engram_rank_free(&mut self, _rank: usize) -> bool { false }
@@ -882,9 +902,13 @@ impl Transport for SparkExperts {
     fn fetch_engram(&mut self, rank: usize, request: &ExpertProtocolV2Request, deadline: Duration) -> Result<Vec<u8>> {
         SparkExperts::fetch_engram(self, rank, request, deadline)
     }
-    fn fetch_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)], deadline: Duration)
-        -> Vec<Result<Vec<u8>>> {
-        SparkExperts::fetch_engram_batch(self, jobs, deadline)
+    fn post_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)], deadline: Duration)
+        -> cuteafd_transport::EngramFetchBatch {
+        SparkExperts::post_engram_batch(self, jobs, deadline)
+    }
+    fn poll_engram_batch(&mut self, batch: &mut cuteafd_transport::EngramFetchBatch)
+        -> Vec<(usize, Result<Vec<u8>>)> {
+        SparkExperts::poll_engram_batch(self, batch)
     }
     fn engram_rank_free(&mut self, rank: usize) -> bool { SparkExperts::engram_rank_free(self, rank) }
     fn engram_rank_slots(&mut self, rank: usize) -> usize { SparkExperts::engram_rank_slots(self, rank) }
@@ -987,6 +1011,24 @@ struct Native<T: Transport> {
     retained: VecDeque<Retained<T::Frame>>,
     /// The knob-on Engram drain; `None` with the knob off.
     engram: Option<EngramDrain>,
+    /// In-flight kind-5 batches posted by
+    /// `post_engram()` and reaped non-blockingly on later passes by `poll_engram()`.
+    pending_engram: Vec<PendingEngramBatch>,
+}
+
+struct PendingEngramBatch {
+    jobs: Vec<Option<cuteafd_loader::EngramFetchJob>>,
+    batch: cuteafd_transport::EngramFetchBatch,
+}
+
+fn complete_engram_slot(
+    jobs: &mut [Option<cuteafd_loader::EngramFetchJob>],
+    index: usize,
+    payload: Result<Vec<u8>>,
+) {
+    let Some(job) = jobs.get_mut(index).and_then(Option::take) else { return };
+    let decoded = payload.and_then(|bytes| cuteafd_transport::decode_engram_fetch_reply(&bytes, job.ids.len()));
+    job.complete(decoded.map_err(|error| cuteafd_loader::EngramRemoteError::from_fetch_error(&error)));
 }
 
 impl<T: Transport> Native<T> {
@@ -1002,51 +1044,70 @@ impl<T: Transport> Native<T> {
 impl<T: Transport> Backend for Native<T> {
     type Wave = T::Wave;
 
-    fn drain_engram(&mut self) -> usize {
+    fn post_engram(&mut self) -> usize {
         let Some(engram) = &self.engram else { return 0 };
         let deadline = engram.queue.deadline();
-        // Both closures need the transport: `ready` asks (and reaps) a rank,
-        // `fetch_batch` posts on every ready rank and reaps them together, so a
-        // batch costs the slowest owner's round trip, not the sum of every
-        // owner's (the serial per-job drain was the 3.2x cost).
-        let transport = std::cell::RefCell::new(&mut self.transport);
         // Bound the pops per owner to the reply-ring
-        // slots it has free. `drain_ready_batched` pops every ready job BEFORE
-        // posting any, so `engram_rank_free` (which reads `pending[rank]`) cannot
-        // see the jobs already popped for that owner; without this bound a burst
-        // of more than `depth - max_waves` jobs for one rank posts the excess
-        // into a full ring and fails them as `Protocol`, tripping the breaker.
+        // slots it has free (which already accounts for posted-not-yet-reaped
+        // entries in `pending[rank]`), so a burst for one rank never overflows
+        // the ring or trips the breaker.
         let mut popped: Vec<usize> = vec![0; cuteafd_core::MAX_SPARK_WORLD];
-        engram.queue.drain_ready_batched(|owner| {
-            let mut transport = transport.borrow_mut();
-            let slots = transport.engram_rank_slots(owner);
+        let mut jobs: Vec<cuteafd_loader::EngramFetchJob> = Vec::new();
+        while let Some(job) = engram.queue.try_pop_ready(|owner| {
+            let slots = self.transport.engram_rank_slots(owner);
             if popped.get(owner).copied().unwrap_or(0) >= slots { return false; }
-            if !transport.engram_rank_free(owner) { return false; }
+            if !self.transport.engram_rank_free(owner) { return false; }
             if let Some(count) = popped.get_mut(owner) { *count += 1; }
             true
-        }, |jobs| {
-            let mut results: Vec<Option<Result<Vec<Vec<u8>>>>> = (0..jobs.len()).map(|_| None).collect();
-            let mut requests: Vec<(usize, usize, ExpertProtocolV2Request)> = Vec::with_capacity(jobs.len());
-            for (index, job) in jobs.iter().enumerate() {
-                match cuteafd_transport::build_engram_fetch_request(job.request_id, job.layer, &job.ids, 0) {
-                    Ok(request) => requests.push((index, job.owner, request)),
-                    Err(error) => results[index] = Some(Err(error)),
+        }) {
+            job.mark_posted();
+            jobs.push(job);
+        }
+        if jobs.is_empty() { return 0; }
+        let count = jobs.len();
+        let mut wire_jobs: Vec<Option<cuteafd_loader::EngramFetchJob>> = Vec::with_capacity(count);
+        let mut wire_requests: Vec<(usize, ExpertProtocolV2Request)> = Vec::with_capacity(count);
+        for job in jobs {
+            match cuteafd_transport::build_engram_fetch_request(job.request_id, job.layer, &job.ids, 0) {
+                Ok(request) => {
+                    wire_requests.push((job.owner, request));
+                    wire_jobs.push(Some(job));
+                }
+                Err(error) => {
+                    job.complete(Err(cuteafd_loader::EngramRemoteError::from_fetch_error(&error)));
                 }
             }
-            let batch: Vec<(usize, ExpertProtocolV2Request)> =
-                requests.iter().map(|(_, owner, request)| (*owner, request.clone())).collect();
-            // A wire deadline miss comes back as `EngramDeadlineMissed` (failed_deadline).
-            let payloads = transport.borrow_mut().fetch_engram_batch(&batch, deadline);
-            for ((index, _, _), payload) in requests.iter().zip(payloads) {
-                results[*index] = Some(payload.and_then(|payload| {
-                    cuteafd_transport::decode_engram_fetch_reply(&payload, jobs[*index].ids.len())
-                }));
+        }
+        if !wire_requests.is_empty() {
+            let batch = self.transport.post_engram_batch(&wire_requests, deadline);
+            let mut pending = PendingEngramBatch { jobs: wire_jobs, batch };
+            // Complete any immediate post failures right away; live handles stay
+            // in `pending_engram` for non-blocking reaping in `poll_engram()`.
+            if pending.batch.in_flight() == 0 {
+                for (index, payload) in self.transport.poll_engram_batch(&mut pending.batch) {
+                    complete_engram_slot(&mut pending.jobs, index, payload);
+                }
+            } else {
+                self.pending_engram.push(pending);
             }
-            results.into_iter()
-                .map(|result| result.unwrap_or_else(|| Err(anyhow::anyhow!("engram batch produced no result"))))
-                .collect()
-        })
+        }
+        count
     }
+
+    fn poll_engram(&mut self) -> usize {
+        if self.pending_engram.is_empty() { return 0; }
+        let mut completed = 0usize;
+        for pending in &mut self.pending_engram {
+            for (index, payload) in self.transport.poll_engram_batch(&mut pending.batch) {
+                complete_engram_slot(&mut pending.jobs, index, payload);
+                completed += 1;
+            }
+        }
+        self.pending_engram.retain(|pending| !pending.batch.is_empty());
+        completed
+    }
+
+    fn has_engram_in_flight(&self) -> bool { !self.pending_engram.is_empty() }
 
     fn engram_idle_poll(&self) -> Option<Duration> { self.engram.as_ref().map(|engram| engram.idle_poll) }
 
@@ -1498,7 +1559,7 @@ impl<'a> Waves<'a> {
             pulls: pulls.unwrap_or(Pulls { base: 0 }), slots, ranks: intake.ranks, row_bytes: intake.row_bytes,
             landing: intake.landing, placed: intake.placed,
             receiving: (0..intake.ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new(),
-            engram };
+            engram, pending_engram: Vec::new() };
         let cut = intake.geometry.cut();
         tracing::info!(slots, waves = cut.waves, rows = cut.rows, reserve_rows = intake.geometry.reserve_rows(),
             ranks = intake.ranks, landing = format!("{:#b}", intake.landing), placed = intake.placed,

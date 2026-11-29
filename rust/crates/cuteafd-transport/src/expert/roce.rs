@@ -268,16 +268,25 @@ impl SparkExperts {
         self.engram().fetch_single_rank(owner_rank, request, deadline)
     }
 
-    /// Post every `(owner_rank, request)` first, then reap them together, so a
-    /// batch costs the slowest owner's round trip, not the sum of every owner's
-    ///. Results are in the input order.
-    pub fn fetch_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)],
-        deadline: std::time::Duration) -> Vec<Result<Vec<u8>>> {
+    /// Post every `(owner_rank, request)`
+    /// on the Engram session set and return immediately without spinning for
+    /// replies. Callers reap replies non-blockingly on later passes via
+    /// [`Self::poll_engram_batch`].
+    pub fn post_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)],
+        deadline: std::time::Duration) -> crate::EngramFetchBatch {
         if !self.open_waves.is_empty() {
-            return jobs.iter().map(|_| Err(anyhow::anyhow!(
-                "an engram fetch needs the connection with no wave in flight"))).collect();
+            return crate::EngramFetchBatch::failed(jobs.len(),
+                "an engram fetch needs the connection with no wave in flight", deadline);
         }
-        self.engram().fetch_engram_batch(jobs, deadline)
+        self.engram().post_engram_batch(jobs, deadline)
+    }
+
+    /// Non-blockingly progress the Engram
+    /// session set once and reap any replies or deadline misses for an
+    /// already-posted [`crate::EngramFetchBatch`]. Safe to call while a MoE
+    /// wave is in flight.
+    pub fn poll_engram_batch(&mut self, batch: &mut crate::EngramFetchBatch) -> Vec<(usize, Result<Vec<u8>>)> {
+        self.engram().poll_engram_batch(batch)
     }
 
     /// Whether `rank` can take an Engram fetch now (no wave in flight, a live
@@ -775,7 +784,8 @@ mod tests {
         assert!(experts.enable_engram_host_landing().is_err(), "the Engram set is created once");
         // The kind-5 path routes to the Engram client, not the MoE one.
         let source = include_str!("roce.rs");
-        for call in ["self.engram().fetch_single_rank(", "self.engram().fetch_engram_batch(",
+        for call in ["self.engram().fetch_single_rank(", "self.engram().post_engram_batch(",
+            "self.engram().poll_engram_batch(",
             "self.engram().engram_rank_free(", "self.engram().engram_rank_slots(",
             "self.engram_ref().ensure_engram_frame_fits("] {
             assert!(source.contains(call), "the kind-5 path routes to the Engram client: {call}");

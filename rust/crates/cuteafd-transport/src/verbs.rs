@@ -9,6 +9,7 @@ mod flows;
 mod local;
 mod local_client;
 pub use flows::FlowProbesOnly;
+pub use local_client::EngramFetchBatch;
 pub(crate) use local_client::LocalTp4Client;
 pub use local::{LocalVerbsExpertConnection, RingBudget, RingReservation};
 use anyhow::{bail, Context, Result};

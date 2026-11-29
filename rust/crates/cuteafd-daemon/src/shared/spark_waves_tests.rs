@@ -1315,6 +1315,12 @@ struct Ring {
     cancelled: Arc<AtomicUsize>,
     /// Kind-5 fetches this fake answered.
     engram_fetches: Arc<AtomicUsize>,
+    /// When `Some`, kind-5 replies stay
+    /// in flight until this gate flips `true` (or the fetch deadline expires).
+    engram_reply_gate: Option<Arc<AtomicBool>>,
+    /// Replies held back while `engram_reply_gate` is closed, delivered on
+    /// `poll_engram_batch` once the gate opens.
+    engram_held: Vec<(tokio::sync::oneshot::Sender<Result<Vec<u8>>>, Vec<u8>)>,
 }
 struct RingFrame { address: usize, bytes: usize, capacity: usize, free: Arc<Mutex<Vec<(usize, usize)>>> }
 impl ReplyFrame for RingFrame {
@@ -1340,7 +1346,8 @@ impl Ring {
         }).collect();
         Self { ranks, depth, rows, row_bytes, free, posted: Arc::new(AtomicUsize::new(0)), _buffers: buffers,
             fail_poll_after: None, hold_polls: 0, payload_bytes: None, request_bytes: None, landing_slices: Vec::new(), abandoned: Arc::new(AtomicUsize::new(0)),
-            cancelled: Arc::new(AtomicUsize::new(0)), engram_fetches: Arc::new(AtomicUsize::new(0)) }
+            cancelled: Arc::new(AtomicUsize::new(0)), engram_fetches: Arc::new(AtomicUsize::new(0)),
+            engram_reply_gate: None, engram_held: Vec::new() }
     }
 }
 
@@ -1377,11 +1384,40 @@ impl Transport for Ring {
     fn abandon(&mut self) { self.abandoned.fetch_add(1, Ordering::SeqCst); }
     fn cancel(&mut self) { self.cancelled.fetch_add(1, Ordering::SeqCst); }
     fn retained_reply_slots(&self) -> Vec<usize> { vec![self.depth; self.ranks] }
-    /// Answers a kind-5 fetch with each id's 264 B pattern row.
-    fn fetch_engram(&mut self, rank: usize, request: &ExpertProtocolV2Request, _deadline: Duration) -> Result<Vec<u8>> {
-        ensure!(rank < self.ranks && cuteafd_transport::is_engram_fetch(request), "not a fetch for a rank of this ring");
-        self.engram_fetches.fetch_add(1, Ordering::SeqCst);
-        Ok(request.rows.iter().flat_map(|row| engram_row(request.header.layer_id, row.row_id)).collect())
+    /// Posts kind-5 fetches immediately
+    /// without spinning; if `engram_reply_gate` is closed, holds the replies
+    /// until `poll_engram_batch` sees the gate open (or the batch's deadline
+    /// expires inside `EngramFetchBatch::poll_ready`).
+    fn post_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)], deadline: Duration)
+        -> cuteafd_transport::EngramFetchBatch {
+        let mut entries = Vec::with_capacity(jobs.len());
+        for (index, (rank, request)) in jobs.iter().enumerate() {
+            if *rank >= self.ranks || !cuteafd_transport::is_engram_fetch(request) {
+                entries.push((index, Err(anyhow::anyhow!("not a fetch for a rank of this ring"))));
+                continue;
+            }
+            self.engram_fetches.fetch_add(1, Ordering::SeqCst);
+            let payload: Vec<u8> = request.rows.iter()
+                .flat_map(|row| engram_row(request.header.layer_id, row.row_id))
+                .collect();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if self.engram_reply_gate.as_ref().is_some_and(|gate| !gate.load(Ordering::SeqCst)) {
+                self.engram_held.push((tx, payload));
+            } else {
+                let _ = tx.send(Ok(payload));
+            }
+            entries.push((index, Ok(rx)));
+        }
+        cuteafd_transport::EngramFetchBatch::from_receivers(deadline, entries)
+    }
+    fn poll_engram_batch(&mut self, batch: &mut cuteafd_transport::EngramFetchBatch)
+        -> Vec<(usize, Result<Vec<u8>>)> {
+        if self.engram_reply_gate.as_ref().is_none_or(|gate| gate.load(Ordering::SeqCst)) {
+            for (tx, payload) in self.engram_held.drain(..) {
+                let _ = tx.send(Ok(payload));
+            }
+        }
+        batch.poll_ready()
     }
     fn engram_rank_free(&mut self, rank: usize) -> bool { rank < self.ranks }
     fn engram_rank_slots(&mut self, rank: usize) -> usize { if rank < self.ranks { self.depth } else { 0 } }
@@ -1406,7 +1442,7 @@ fn ring_backend(ring: Ring, slots: usize) -> (Native<Ring>, Vec<u8>, Vec<u8>) {
     (Native { transport: ring, reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(), reply_payloads: vec![0; slots],
         prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing: false, arenas: Vec::new(), words, pulls: pulls_at, slots, ranks, row_bytes, landing: 0,
         placed: true, receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new(),
-        engram: None },
+        engram: None, pending_engram: Vec::new() },
         control, pulls)
 }
 
@@ -2137,7 +2173,8 @@ fn knob_off_builds_no_engram_drain_and_the_wave_path_never_fetches() {
     let fetches = ring.engram_fetches.clone();
     let (mut backend, _control, _pulls) = ring_backend(ring, 2);
     assert!(backend.engram.is_none());
-    assert_eq!(backend.drain_engram(), 0);
+    assert_eq!(backend.post_engram(), 0);
+    assert_eq!(backend.poll_engram(), 0);
     assert_eq!(backend.engram_idle_poll(), None, "knob off keeps the blocking idle recv");
     let words = backend.words;
     let (jobs, inbox) = mpsc::channel();
@@ -2278,12 +2315,12 @@ fn a_fetch_is_never_posted_while_a_wave_is_pending_on_the_link() {
 #[test]
 fn the_drain_bounds_its_pops_to_the_reply_ring_slots_an_owner_has_free() {
     let source = include_str!("spark_waves.rs");
-    // The `Backend` trait also declares `fn drain_engram(&mut self) -> usize { 0 }`;
+    // The `Backend` trait also declares `fn post_engram(&mut self) -> usize { 0 }`;
     // anchor on the `Native` impl's body so the slice is the real drain.
-    let start = source.find("fn drain_engram(&mut self) -> usize {\n        let Some(engram) = &self.engram")
-        .expect("the Native drain_engram impl exists");
+    let start = source.find("fn post_engram(&mut self) -> usize {\n        let Some(engram) = &self.engram")
+        .expect("the Native post_engram impl exists");
     let body = &source[start..];
-    let end = body.find("\n    fn engram_idle_poll").expect("drain_engram ends before engram_idle_poll");
+    let end = body.find("\n    fn poll_engram").expect("post_engram ends before poll_engram");
     let body = &body[..end];
     assert!(body.contains("engram_rank_slots(owner)"),
         "the drain asks the transport for the owner's free reply-ring slots");
@@ -2292,15 +2329,20 @@ fn the_drain_bounds_its_pops_to_the_reply_ring_slots_an_owner_has_free() {
     assert!(body.contains("*count += 1"), "the drain counts the jobs it popped per owner");
 }
 
-/// The source wiring the rig cannot see: the drain runs at the top of the
-/// worker's pass, before `empty` is computed, only with no wave in flight,
-/// and the fetch rides the worker's own transport (no fourth connection).
+/// The source wiring the rig cannot see: `poll_engram` reaps in-flight replies
+/// non-blockingly at the top of the pass, `post_engram` runs only AFTER
+/// `queued.front()` and only with no wave in flight, and no synchronous
+/// `fetch_engram_batch` spin-wait remains.
 #[test]
 fn the_exchange_worker_drains_engram_only_at_its_wave_boundary() {
     let source = include_str!("spark_waves.rs");
-    let drain = source.find("if inflight.is_empty() && backend.drain_engram() > 0").expect("run_worker drains");
+    let poll = source.find("if backend.poll_engram() > 0").expect("run_worker polls engram non-blockingly");
     let empty = source.find("let empty = queued.is_empty() && inflight.is_empty();").expect("`empty`");
-    assert!(drain < empty, "the drain runs at the top of the pass");
+    let queued_front = source.find("if let Some(job) = queued.front()").expect("queued wave post");
+    let post = source.find("if inflight.is_empty() && backend.post_engram() > 0").expect("run_worker posts engram");
+    assert!(poll < empty, "poll_engram runs non-blockingly at the top of the pass");
+    assert!(queued_front < post, "queued waves preempt posting new Engram fetches");
+    assert!(!source.contains("fetch_engram_batch"), "synchronous fetch_engram_batch must not exist in spark_waves.rs");
     assert!(!source.contains("EngramFetchConnection") && !source.contains("engram_connect"),
         "the fetch must never open its own connection");
 }
@@ -2340,4 +2382,81 @@ fn a_gpu_landing_link_starts_engram_only_with_a_host_landing_session_set() {
         .expect("a dedicated host-landing set admits the knob on a GPU-landing link");
     // Knob on, host-intake link: admitted without a dedicated set.
     engram_start_guard(0, &Claim(false), Some(&drain)).expect("a host-intake link needs no dedicated set");
+}
+
+/// An in-flight Engram fetch must NOT
+/// block or spin the exchange worker while a MoE wave is queued. With a kind-5
+/// fetch posted and its reply held back behind `reply_gate`, a `Command::Wave`
+/// sent to the worker MUST post BEFORE `reply_gate` opens (and long before the
+/// fetch deadline). Once the wave is posted, opening `reply_gate` delivers the
+/// fetch's exact rows with zero deadline misses and lands the wave.
+#[test]
+fn a_queued_wave_posts_before_an_inflight_engram_fetch_reply_lands() {
+    let config = cuteafd_loader::EngramRdmaConfig::from_lookup(|key| Some(match key {
+        "CUTEAFD_ENGRAM_RDMA" => "1".into(),
+        "CUTEAFD_ENGRAM_COLUMN_MAP" => "even:2".into(),
+        "CUTEAFD_ENGRAM_FETCH_DEADLINE_US" => "400000".into(),
+        "CUTEAFD_ENGRAM_QUEUE_WAIT_US" => "2000000".into(),
+        "CUTEAFD_ENGRAM_IDLE_POLL_US" => "200".into(),
+        "CUTEAFD_ENGRAM_BREAKER_COOLDOWN_MS" => "1".into(),
+        "CUTEAFD_ENGRAM_FETCH_QUEUE_DEPTH" | "CUTEAFD_ENGRAM_FRAME_ROWS" | "CUTEAFD_ENGRAM_BREAKER_FAILURES" => "4".into(),
+        _ => return None,
+    })).unwrap().expect("knob on");
+    let counters = cuteafd_loader::EngramCounters::new();
+    let remote = cuteafd_loader::EngramRemote::new(config, counters.clone());
+    let reply_gate = Arc::new(AtomicBool::new(false));
+    let mut ring = Ring::new(2, 2, 4, 16);
+    ring.engram_reply_gate = Some(reply_gate.clone());
+    let posted = ring.posted.clone();
+    let fetches = ring.engram_fetches.clone();
+    let (mut backend, _control, _pulls) = ring_backend(ring, 2);
+    backend.engram = Some(EngramDrain::new(&remote, 2).unwrap());
+    let words = backend.words;
+    let (jobs, inbox) = mpsc::channel::<Command>();
+    let (first, _) = cuteafd_core::engram_column_range(0, 0).unwrap();
+    let ids = [first as u32];
+    let rows = remote.rows();
+    let submitter = std::thread::spawn(move || rows.lock().unwrap().fetch_rows(&ids, 1));
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
+        // Wait until the kind-5 fetch has been posted (now in flight with its
+        // reply still held back behind `reply_gate`).
+        let wait_post = Instant::now();
+        while fetches.load(Ordering::SeqCst) == 0 {
+            assert!(wait_post.elapsed() < Duration::from_secs(2), "engram fetch was never posted");
+            std::thread::yield_now();
+        }
+        assert!(!reply_gate.load(Ordering::SeqCst), "reply gate is still closed when the wave is queued");
+        // Queue a MoE wave while the Engram fetch reply has NOT landed.
+        jobs.send(Command::Wave(built_job(1, 0, 4, &[0, 0], Vec::new()))).unwrap();
+        // Give the worker up to 100 ms (well under the 400 ms fetch deadline)
+        // to post the queued wave WITHOUT waiting for the fetch reply.
+        let wait_wave = Instant::now();
+        while posted.load(Ordering::SeqCst) == 0 && wait_wave.elapsed() < Duration::from_millis(100) {
+            std::thread::yield_now();
+        }
+        let wave_posted_before_reply = posted.load(Ordering::SeqCst);
+        // Always release the gate before asserting so the worker/submitter exit cleanly on failure.
+        reply_gate.store(true, Ordering::SeqCst);
+        if wave_posted_before_reply == 0 {
+            let _ = jobs.send(Command::Cancel);
+            let _ = worker.join();
+            panic!(
+                "queued wave did not post before the in-flight Engram fetch reply landed (wave_posted={wave_posted_before_reply}, expected 1; worker spin-waited on drain_engram)"
+            );
+        }
+        // Both the wave and the Engram fetch must now complete cleanly.
+        let wait_land = Instant::now();
+        while !reached(words.load(Counter::Landed), 1) {
+            assert!(wait_land.elapsed() < Duration::from_secs(2), "queued wave never landed");
+            std::thread::yield_now();
+        }
+        let fetched = submitter.join().unwrap().expect("in-flight Engram fetch must complete once reply lands");
+        assert_eq!(fetched, vec![engram_row(1, u64::from(first as u32))], "exact row bytes after non-blocking reap");
+        drop(jobs);
+        assert_eq!(worker.join().unwrap().0.unwrap(), Stop::Closed);
+    });
+    let snap = counters.snapshot();
+    assert_eq!((snap.submitted, snap.served, snap.failed_deadline), (1, 1, 0),
+        "non-blocking reap must serve the fetch with zero deadline misses");
 }

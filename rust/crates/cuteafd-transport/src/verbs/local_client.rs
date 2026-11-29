@@ -48,6 +48,87 @@ pub(crate) struct EngramFetchHandle {
     pub(crate) posted: Instant,
 }
 
+/// Non-blocking handle for a posted
+/// kind-5 Engram fetch batch. Posted once via [`LocalTp4Client::post_engram_batch`]
+/// / [`crate::expert::SparkExperts::post_engram_batch`] and reaped incrementally
+/// on later exchange-worker passes via `poll_engram_batch`, eliminating the
+/// synchronous `fetch_deadline` spin loop on the exchange thread.
+pub struct EngramFetchBatch {
+    deadline: Duration,
+    handles: Vec<(usize, EngramFetchHandle)>,
+    /// Immediate post failures staged at post time and returned on the next poll.
+    immediate: Vec<(usize, Result<Vec<u8>>)>,
+}
+
+impl EngramFetchBatch {
+    /// Construct a batch whose entries all failed before posting (e.g. a
+    /// transport that cannot serve kind-5 fetches, or a wave still in flight).
+    pub fn failed(count: usize, reason: &str, deadline: Duration) -> Self {
+        let immediate = (0..count).map(|index| (index, Err(anyhow::anyhow!("{reason}")))).collect();
+        Self { deadline, handles: Vec::new(), immediate }
+    }
+
+    /// Construct a batch from pre-wired reply receivers (for in-process fake
+    /// transports and unit tests exercising the exact same poll/deadline logic).
+    pub fn from_receivers(
+        deadline: Duration,
+        entries: Vec<(usize, Result<tokio::sync::oneshot::Receiver<Result<Vec<u8>>>>)>,
+    ) -> Self {
+        let posted = Instant::now();
+        let mut handles = Vec::new();
+        let mut immediate = Vec::new();
+        for (index, entry) in entries {
+            match entry {
+                Ok(reply) => handles.push((index, EngramFetchHandle { reply, posted })),
+                Err(error) => immediate.push((index, Err(error))),
+            }
+        }
+        Self { deadline, handles, immediate }
+    }
+
+    /// Whether every entry in this batch has already been returned by polling.
+    pub fn is_empty(&self) -> bool { self.handles.is_empty() && self.immediate.is_empty() }
+
+    /// Entries still awaiting a reply on the wire.
+    pub fn in_flight(&self) -> usize { self.handles.len() }
+
+    /// One non-blocking pass over `immediate` and `handles`: drains any
+    /// immediate post errors, completed replies, and handles whose `deadline`
+    /// has elapsed (returning [`cuteafd_loader::EngramDeadlineMissed`]). Never
+    /// spins or blocks.
+    pub fn poll_ready(&mut self) -> Vec<(usize, Result<Vec<u8>>)> {
+        let mut done = std::mem::take(&mut self.immediate);
+        let mut still = Vec::with_capacity(self.handles.len());
+        for (index, mut handle) in self.handles.drain(..) {
+            match handle.reply.try_recv() {
+                Ok(result) => done.push((index, result)),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    if handle.posted.elapsed() >= self.deadline {
+                        // The pending entry stays on the rank so any late reply
+                        // is absorbed into it without retiring the session.
+                        done.push((index, Err(anyhow::Error::new(cuteafd_loader::EngramDeadlineMissed))));
+                    } else {
+                        still.push((index, handle));
+                    }
+                }
+                Err(error) => done.push((index, Err(error).context("engram fetch reply channel closed"))),
+            }
+        }
+        self.handles = still;
+        done
+    }
+
+    /// Fail every remaining entry in this batch after a fatal transport
+    /// progress error.
+    fn fail_all(&mut self, error: &anyhow::Error) -> Vec<(usize, Result<Vec<u8>>)> {
+        let mut done = std::mem::take(&mut self.immediate);
+        for (index, _) in self.handles.drain(..) {
+            done.push((index, Err(anyhow::anyhow!("{error:#}"))));
+        }
+        done
+    }
+}
+
 impl LocalTp4Client {
     /// Generic peer set for the declared physical rank counts 1 through 6.
     pub(crate) fn new_ranks(peers: Vec<SocketAddr>, config: TcpTransportConfig, execution_lane: u32) -> Self {
@@ -555,47 +636,34 @@ impl LocalTp4Client {
         }
     }
 
-    /// Post every `(rank, request)` first, then reap them together: the batch
-    /// costs the slowest owner's round trip, not the sum. Results are returned
-    /// in the input order; a post that fails (rank busy, frame too large) is
-    /// that entry's error and does not stop the others.
-    pub(crate) fn fetch_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)],
-        deadline: Duration) -> Vec<Result<Vec<u8>>> {
-        let mut results: Vec<Option<Result<Vec<u8>>>> = (0..jobs.len()).map(|_| None).collect();
+    /// Post every `(rank, request)` first
+    /// and return immediately WITHOUT spinning for replies. A post that fails
+    /// (rank busy, frame too large) is recorded in the batch's `immediate`
+    /// results and does not stop the others. Reap replies incrementally on
+    /// later passes via [`Self::poll_engram_batch`].
+    pub(crate) fn post_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)],
+        deadline: Duration) -> EngramFetchBatch {
         let mut handles: Vec<(usize, EngramFetchHandle)> = Vec::with_capacity(jobs.len());
+        let mut immediate: Vec<(usize, Result<Vec<u8>>)> = Vec::new();
         for (index, (rank, request)) in jobs.iter().enumerate() {
             match self.post_engram(*rank, request) {
                 Ok(handle) => handles.push((index, handle)),
-                Err(error) => results[index] = Some(Err(error)),
+                Err(error) => immediate.push((index, Err(error))),
             }
         }
-        while !handles.is_empty() {
+        EngramFetchBatch { deadline, handles, immediate }
+    }
+
+    /// Non-blockingly progress the wire
+    /// once and return every `(input_index, Result<Vec<u8>>)` that has landed
+    /// or hit its `deadline`. Never loops or spins.
+    pub(crate) fn poll_engram_batch(&mut self, batch: &mut EngramFetchBatch) -> Vec<(usize, Result<Vec<u8>>)> {
+        if !batch.handles.is_empty() {
             if let Err(error) = self.progress_engram() {
-                for (index, _) in handles.drain(..) {
-                    results[index] = Some(Err(anyhow::anyhow!("{error:#}")));
-                }
-                break;
+                return batch.fail_all(&error);
             }
-            let mut still = Vec::with_capacity(handles.len());
-            for (index, mut handle) in handles.drain(..) {
-                match handle.reply.try_recv() {
-                    Ok(result) => results[index] = Some(result),
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                        if handle.posted.elapsed() >= deadline {
-                            results[index] = Some(Err(anyhow::Error::new(cuteafd_loader::EngramDeadlineMissed)));
-                        } else {
-                            still.push((index, handle));
-                        }
-                    }
-                    Err(error) => results[index] = Some(Err(error).context("engram fetch reply channel closed")),
-                }
-            }
-            handles = still;
-            if !handles.is_empty() { std::hint::spin_loop(); }
         }
-        results.into_iter()
-            .map(|result| result.unwrap_or_else(|| Err(anyhow::anyhow!("engram fetch produced no result"))))
-            .collect()
+        batch.poll_ready()
     }
 
     /// Requests outstanding on `rank` (waves and fetches, incl. absorbed ones).
@@ -1811,6 +1879,51 @@ mod tests {
             if let Some(mut buffer) = plane { library.free_device_buffer(&mut buffer)?; }
             result?;
         }
+        Ok(())
+    }
+
+    /// `EngramFetchBatch` reaps replies
+    /// incrementally without spinning, returns `EngramDeadlineMissed` once an
+    /// unanswered handle passes `deadline`, and the batch path in
+    /// `local_client.rs` contains no spin loop.
+    #[test]
+    fn engram_fetch_batch_polls_incrementally_without_spinning() -> Result<()> {
+        let (tx0, rx0) = tokio::sync::oneshot::channel();
+        let (_tx1, rx1) = tokio::sync::oneshot::channel();
+        let mut batch = EngramFetchBatch::from_receivers(
+            Duration::from_millis(30),
+            vec![(0, Ok(rx0)), (1, Ok(rx1)), (2, Err(anyhow::anyhow!("rank busy")))],
+        );
+        assert_eq!(batch.in_flight(), 2);
+        assert!(!batch.is_empty());
+        // First poll returns the immediate post error without blocking on 0 or 1.
+        let first = batch.poll_ready();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, 2);
+        assert!(first[0].1.is_err());
+        assert_eq!(batch.in_flight(), 2);
+        // Second poll before either reply arrives returns immediately with 0 items.
+        assert!(batch.poll_ready().is_empty());
+        // Deliver reply 0: poll returns only index 0 while index 1 stays in flight.
+        tx0.send(Ok(vec![0xAB; 264])).unwrap();
+        let second = batch.poll_ready();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, 0);
+        assert_eq!(second[0].1.as_ref().unwrap(), &vec![0xAB; 264]);
+        assert_eq!(batch.in_flight(), 1);
+        // After deadline, index 1 returns EngramDeadlineMissed without spinning.
+        std::thread::sleep(Duration::from_millis(35));
+        let third = batch.poll_ready();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].0, 1);
+        assert!(third[0].1.as_ref().unwrap_err().downcast_ref::<cuteafd_loader::EngramDeadlineMissed>().is_some());
+        assert!(batch.is_empty());
+        // Pin that the synchronous batch spin loop is gone from local_client.rs production code.
+        let prod = include_str!("local_client.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(!prod.contains("fn fetch_engram_batch("), "synchronous spin-waiting fetch_engram_batch must be removed");
+        assert!(!prod[prod.find("fn post_engram_batch(").unwrap()..].split("pub(crate) fn pending_len")
+            .next().unwrap().contains("spin_loop"),
+            "post_engram_batch and poll_engram_batch must never spin_loop");
         Ok(())
     }
 }
