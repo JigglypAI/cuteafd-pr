@@ -28,7 +28,7 @@ CuteAFD is developed by a multi-vendor **PeerSwarm** of native CLI coordinators 
 
 ## Measurement, Fidelity & Kernel Duels
 
-- **Fidelity gates generated rows only (`fidelity.rs` `verdict()`)**: Never cite all-rows or context-row KL/top-1 as a pass, failure, or drift. Exact reference compares run vendor PyTorch built against our CUDA toolkit.
+- **Fidelity gates generated rows only (`fidelity.rs` `verdict()`)**: Never cite all-rows or context-row KL/top-1 as a pass, failure, or drift. Exact reference compares run vendor PyTorch built against our CUDA toolkit. Quant quality is qualified only by the engine's generated-row `verdict()` on the family's golden dataset; never gate or qualify a quant on a PyTorch reference forward (use PyTorch only for kernel oracles, offline numerical sims, and reference parity).
 - **Measure-first, profile first, no proof padding**: State ceiling and stop bar before spending GPU time. For a steady perf gap (not noise), take one matched `nsys` pair (pinned shapes, calibration/adaptive off) and inspect controller logs before spending rounds on speculative theories or A/B arms. When a root cause is already known, state it and fix directly; only run repros/goldens where behavior is unclear or changed. Exclude one untimed warm-up batch per concurrency level.
 - **Matched A/B discipline**: Same launcher in both arms; report commits, settings diff, identical inputs, time gap, host load, `/v1/thermal` slowdown/clock/temp windows, and power cap (else mark confounded). One launch per arm unless borderline; judge noisy C8/C1 variance on 3 interleaved alternating pairs using the paired median.
 - **Timed runs proceed under build load**: Use pressure-only grant checks (CPU PSI avg10 ≤10, mem ≤5); do not add build-hold gates.
