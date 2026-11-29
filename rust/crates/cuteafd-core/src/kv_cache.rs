@@ -3,6 +3,7 @@ mod backing_store;
 mod config;
 mod format;
 mod identity;
+mod int_format;
 
 pub use allocator::{
     KvCacheAllocator, KvCacheSnapshot, KvReservation, KvReservationState, KvWriteRecord,
@@ -15,3 +16,8 @@ pub use format::{
     MlaKvFormat, MlaKvLayout, PhysicalKvLayout, MLA_FP8_SCALE_GROUP, MLA_LATENT_DIMS, MLA_ROPE_DIMS, DSPARK_RING_DIMS, DSPARK_RING_SCALE_GROUP,
 };
 pub use identity::{geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity};
+pub use int_format::{
+    KvByteRange, DraftIntKvLayout, DraftRing, GqaIntPlaneRecord, GqaIntRowRecord, GqaIntSection, GqaPlaneIntKvLayout,
+    GqaRowIntKvLayout, KvIntCode, MlaIntKvLayout, MlaIntRecord, MlaIntRope, SwaIntKvLayout, KV_INT_GROUP,
+    KV_INT_LAYOUT_VERSION, KV_INT_RECORD_ALIGN, KV_INT_ROPE_PAIR_ALIGN,
+};

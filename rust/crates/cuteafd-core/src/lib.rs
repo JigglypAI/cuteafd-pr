@@ -120,6 +120,11 @@ pub use kv_cache::{
     MLA_LATENT_DIMS, MLA_ROPE_DIMS, DSPARK_RING_DIMS, DSPARK_RING_SCALE_GROUP,
     geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity,
 };
+pub use kv_cache::{
+    KvByteRange, DraftIntKvLayout, DraftRing, GqaIntPlaneRecord, GqaIntRowRecord, GqaIntSection, GqaPlaneIntKvLayout,
+    GqaRowIntKvLayout, KvIntCode, MlaIntKvLayout, MlaIntRecord, MlaIntRope, SwaIntKvLayout, KV_INT_GROUP,
+    KV_INT_LAYOUT_VERSION, KV_INT_RECORD_ALIGN, KV_INT_ROPE_PAIR_ALIGN,
+};
 pub use layerwave::{
     admit_layerwaves_for_iteration, plan_prefill_chunks, plan_prefill_chunks_with_model,
     DecodeStep, GraphBucket, HiddenShape, KvBlockDescriptor, LayerWave, LayerWaveAdmission,
