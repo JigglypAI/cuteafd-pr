@@ -149,6 +149,7 @@ effort = "high"
 plan_usd = 500
 affinity_kinds = ["feature", "bug", "infra", "perf"]
 yolo = true
+remote_control = true
 add_dirs = [
   "/home/tj/Developer/sparkinfer-glmrt",
   "/home/tj/Developer/GPTQModel",
