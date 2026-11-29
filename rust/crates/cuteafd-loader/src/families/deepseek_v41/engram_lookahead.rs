@@ -659,6 +659,10 @@ impl EngramFetchQueue {
     pub fn try_pop_ready(&self, mut ready: impl FnMut(usize) -> bool) -> Option<EngramFetchJob> {
         let mut jobs = self.jobs.lock().ok()?;
         jobs.retain(|job| !job.is_abandoned());
+        // The gauge is the LIVE depth: the retain above may have dropped jobs
+        // whose submitter gave up, and that must be published even when no job
+        // is ready to post.
+        self.counters.record_queue_depth(jobs.len());
         let index = jobs.iter().position(|job| ready(job.owner))?;
         let job = jobs.remove(index);
         self.counters.record_queue_depth(jobs.len());
@@ -680,6 +684,31 @@ impl EngramFetchQueue {
             drained += 1;
         }
         drained
+    }
+
+    /// Drain every job whose owner `ready` accepts, POSTING them all before
+    /// reaping any: `fetch_batch` receives the whole batch and returns one
+    /// result per job, in order. This is the shape the doc comment on
+    /// [`QueueEngramRows`] promises — "owners are fetched in parallel, so a
+    /// batch costs the slowest owner, not the sum" — and the shape
+    /// [`Self::drain_ready`] does NOT deliver, because it fetches one job at a
+    /// time (that serial drain was the 3.2x decode cost).
+    /// Returns the jobs completed.
+    pub fn drain_ready_batched(&self, mut ready: impl FnMut(usize) -> bool,
+        mut fetch_batch: impl FnMut(&[EngramFetchJob]) -> Vec<Result<Vec<Vec<u8>>>>) -> usize {
+        let mut jobs: Vec<EngramFetchJob> = Vec::new();
+        while let Some(job) = self.try_pop_ready(&mut ready) {
+            job.mark_posted();
+            jobs.push(job);
+        }
+        if jobs.is_empty() { return 0; }
+        let count = jobs.len();
+        let mut results = fetch_batch(&jobs);
+        results.resize_with(count, || Err(anyhow::anyhow!("engram batch returned no result for a job")));
+        for (job, result) in jobs.into_iter().zip(results) {
+            job.complete(result.map_err(|error| EngramRemoteError::from_fetch_error(&error)));
+        }
+        count
     }
 
     /// Queue `ids` (one owner, at most one frame) of `layer`. Counts the
@@ -1100,7 +1129,9 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&stop);
             let thread = std::thread::spawn(move || while !flag.load(Ordering::Acquire) {
-                if queue.drain_ready(|_| true, &answer) == 0 { std::thread::sleep(Duration::from_micros(200)); }
+                if queue.drain_ready_batched(|_| true, |jobs| jobs.iter().map(|job| answer(job)).collect()) == 0 {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
             });
             Self { stop, thread: Some(thread) }
         }
@@ -1435,6 +1466,65 @@ mod tests {
         let after = counters.snapshot();
         assert_eq!(after.served, before.served, "an open breaker sends nothing to the wire");
         assert_eq!(after.breaker_opens, 1);
+        Ok(())
+    }
+
+    /// The drain must POST every ready job before reaping any,
+    /// so a batch costs the slowest owner's round trip, not the sum of every
+    /// owner's. This is the contract `QueueEngramRows`'s doc comment already
+    /// claimed and `drain_ready` did not deliver (it fetched one job at a time).
+    ///
+    /// Failing-first note: this test cannot fail before this change by running,
+    /// because `drain_ready_batched` does not exist there (it would not
+    /// compile). Its proof is a MUTATION: change `drain_ready_batched` to call
+    /// `fetch_batch` once per job (the old serial shape) and this test fails
+    /// with `[1, 1, 1]` instead of `[3]`.
+    #[test]
+    fn the_drain_posts_every_ready_job_before_reaping_any() -> Result<()> {
+        let counters = EngramCounters::new();
+        let config = config("even:3", Duration::from_secs(2), Duration::from_secs(2), 8, 992);
+        let queue = EngramFetchQueue::new(&config, Arc::clone(&counters));
+        let mut pending = Vec::new();
+        for owner in 0..3 {
+            pending.push(queue.enqueue(&[head_start(0, owner)], 1, owner).map_err(anyhow::Error::msg)?);
+        }
+        let batch_sizes = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&batch_sizes);
+        let drained = queue.drain_ready_batched(|_| true, move |jobs| {
+            seen.lock().unwrap().push(jobs.len());
+            jobs.iter().map(|job| Ok(job.ids.iter().map(|&id| row_bytes(u64::from(id))).collect())).collect()
+        });
+        assert_eq!(drained, 3);
+        assert_eq!(*batch_sizes.lock().unwrap(), vec![3],
+            "one batch of all three owners, not three batches of one");
+        for job in pending {
+            assert!(job.reply.recv_timeout(Duration::from_secs(1)).is_ok(), "every job is completed");
+        }
+        Ok(())
+    }
+
+    /// The queue's published depth is the LIVE depth. A job
+    /// whose submitter gave up on the queue wait is dropped by the drain's
+    /// retain; the gauge must follow it even when no job is ready to post,
+    /// because the fallback rig reads that gauge as the queue's occupancy.
+    #[test]
+    fn the_queue_depth_gauge_drops_abandoned_jobs_even_when_nothing_is_ready() -> Result<()> {
+        let counters = EngramCounters::new();
+        let config = config("even:2", Duration::from_secs(2), Duration::from_millis(1), 8, 992);
+        let queue = EngramFetchQueue::new(&config, Arc::clone(&counters));
+        // Two jobs in the queue: one whose submitter will give up, one live.
+        // Both are enqueued BEFORE the give-up, because `enqueue`'s own retain
+        // would otherwise drop the abandoned job and the drain's retain (the
+        // path under test) would never see it.
+        let abandoned = queue.enqueue(&[head_start(0, 0)], 1, 0)?;
+        let _live = queue.enqueue(&[head_start(0, 23)], 1, 1)?;
+        assert_eq!(counters.snapshot().queue_depth, 2, "both jobs are in the queue");
+        // The first submitter gives up on the queue wait (nothing drains it).
+        assert!(matches!(queue.wait(abandoned, Instant::now()), Err(EngramRemoteError::QueueWait)));
+        // Nothing is ready: the drain drops the abandoned job and must publish the live depth.
+        assert!(queue.try_pop_ready(|_| false).is_none());
+        assert_eq!(counters.snapshot().queue_depth, 1,
+            "the abandoned job is gone; the gauge must not keep counting it");
         Ok(())
     }
 

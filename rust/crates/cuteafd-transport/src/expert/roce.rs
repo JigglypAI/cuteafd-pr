@@ -211,6 +211,18 @@ impl SparkExperts {
         self.clients.fetch_single_rank(owner_rank, request, deadline)
     }
 
+    /// Post every `(owner_rank, request)` first, then reap them together, so a
+    /// batch costs the slowest owner's round trip, not the sum of every owner's
+    ///. Results are in the input order.
+    pub fn fetch_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)],
+        deadline: std::time::Duration) -> Vec<Result<Vec<u8>>> {
+        if !self.open_waves.is_empty() {
+            return jobs.iter().map(|_| Err(anyhow::anyhow!(
+                "an engram fetch needs the connection with no wave in flight"))).collect();
+        }
+        self.clients.fetch_engram_batch(jobs, deadline)
+    }
+
     /// Whether `rank` can take an Engram fetch now (no wave in flight, a live
     /// host-landing session with a free reply slot); also reaps stale fetch
     /// entries (`LocalTp4Client::reap_engram`).

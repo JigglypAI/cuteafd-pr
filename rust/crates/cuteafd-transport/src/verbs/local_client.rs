@@ -38,6 +38,16 @@ pub(crate) struct LocalTp4Client {
     /// (`CUTEAFD_RDMA_BOND_BALANCE`; all 0 when off).
     flows: super::flows::FlowSlots,
 }
+
+/// A posted kind-5 fetch whose reply has not been reaped yet. The serving loop
+/// posts every ready owner first and reaps them together, so a batch costs the
+/// slowest owner's round trip, not the sum of every owner's
+/// (the serial per-job drain was the 3.2x decode cost).
+pub(crate) struct EngramFetchHandle {
+    pub(crate) reply: tokio::sync::oneshot::Receiver<Result<Vec<u8>>>,
+    pub(crate) posted: Instant,
+}
+
 impl LocalTp4Client {
     /// Generic peer set for the declared physical rank counts 1 through 6.
     pub(crate) fn new_ranks(peers: Vec<SocketAddr>, config: TcpTransportConfig, execution_lane: u32) -> Self {
@@ -438,6 +448,54 @@ impl LocalTp4Client {
         Ok(())
     }
 
+    /// Post kind-5 `request` to `rank` only, WITHOUT waiting for its reply.
+    /// The serving loop owns this connection and calls this only at its wave
+    /// boundary, so no wave is in flight ([`Self::engram_rank_free`] holds).
+    /// The caller must reap with [`Self::progress_engram`] and read
+    /// [`EngramFetchHandle::reply`]; a handle dropped without a reply leaves
+    /// its entry in place, and the late reply is absorbed into it (the
+    /// late-reply rule), bounded by [`Self::reap_engram`].
+    pub(crate) fn post_engram(&mut self, rank: usize, request: &ExpertProtocolV2Request)
+        -> Result<EngramFetchHandle> {
+        crate::health::ensure_available()?;
+        anyhow::ensure!(crate::is_engram_fetch(request), "post_engram posts only kind-5 Engram fetches");
+        anyhow::ensure!(rank < self.peers.len(), "engram fetch rank {rank} is outside the world");
+        anyhow::ensure!(self.engram_rank_free(rank), "rank {rank} cannot take an engram fetch now (a wave in flight, \
+            no live host-landing session, or its reply ring is full)");
+        let config = self.config.clone();
+        let session = self.sessions[rank].as_mut().context("engram fetch session missing")?;
+        anyhow::ensure!(session.fits(request)?, "engram fetch of {} rows exceeds rank {rank}'s session capacity",
+            request.header.row_count);
+        let timing = session.post_request(request, &config, None)?;
+        let posted = Instant::now();
+        // The fetch's entry has no chunk consumer: `fetch_reply` collects the
+        // payload and completes the oneshot on the final frame.
+        let (chunk_tx, _chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        let (tx, reply) = tokio::sync::oneshot::channel();
+        let mut entry = VerbsHostProtocolV2PendingChunkRoundtrip::new(
+            VerbsHostProtocolV2QueuedChunkCommand { request: request.clone(), stream_id: rank, chunk_tx, response_tx },
+            timing);
+        entry.fetch_reply = Some(EngramFetchReply { bytes: Vec::new(), tx, posted });
+        self.pending[rank].push_back(entry);
+        Ok(EngramFetchHandle { reply, posted })
+    }
+
+    /// Progress every rank that has an outstanding fetch entry: reaps sends and
+    /// accepts replies on each, so N posted fetches advance together. Never
+    /// blocks on one rank's reply.
+    pub(crate) fn progress_engram(&mut self) -> Result<()> {
+        let config = self.config.clone();
+        let ranks = self.peers.len();
+        for rank in 0..ranks {
+            if self.pending[rank].is_empty() { continue; }
+            if let Some(session) = self.sessions[rank].as_mut() {
+                session.try_progress_chunk_requests(&mut self.pending[rank], &config)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Post kind-5 `request` to `rank` only and return its reply payload
     /// (`rows x 264 B`). The serving loop owns this connection and calls this
     /// only at its wave boundary, so no wave is in flight
@@ -453,41 +511,63 @@ impl LocalTp4Client {
     /// never comes is bounded by [`Self::reap_engram`].
     pub(crate) fn fetch_single_rank(&mut self, rank: usize, request: &ExpertProtocolV2Request,
         deadline: Duration) -> Result<Vec<u8>> {
-        crate::health::ensure_available()?;
-        anyhow::ensure!(crate::is_engram_fetch(request), "fetch_single_rank posts only kind-5 Engram fetches");
-        anyhow::ensure!(rank < self.peers.len(), "engram fetch rank {rank} is outside the world");
-        anyhow::ensure!(self.engram_rank_free(rank), "rank {rank} cannot take an engram fetch now (a wave in flight, \
-            no live host-landing session, or its reply ring is full)");
-        let config = self.config.clone();
-        let session = self.sessions[rank].as_mut().context("engram fetch session missing")?;
-        anyhow::ensure!(session.fits(request)?, "engram fetch of {} rows exceeds rank {rank}'s session capacity",
-            request.header.row_count);
-        let timing = session.post_request(request, &config, None)?;
-        let posted = Instant::now();
-        // The fetch's entry has no chunk consumer: `fetch_reply` collects the
-        // payload and completes the oneshot on the final frame.
-        let (chunk_tx, _chunk_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
-        let (tx, mut reply) = tokio::sync::oneshot::channel();
-        let mut entry = VerbsHostProtocolV2PendingChunkRoundtrip::new(
-            VerbsHostProtocolV2QueuedChunkCommand { request: request.clone(), stream_id: rank, chunk_tx, response_tx },
-            timing);
-        entry.fetch_reply = Some(EngramFetchReply { bytes: Vec::new(), tx, posted });
-        self.pending[rank].push_back(entry);
+        let mut handle = self.post_engram(rank, request)?;
         loop {
-            self.sessions[rank].as_mut().context("engram fetch session missing")?
-                .try_progress_chunk_requests(&mut self.pending[rank], &config)?;
-            match reply.try_recv() {
+            self.progress_engram()?;
+            match handle.reply.try_recv() {
                 Ok(result) => return result,
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 Err(error) => return Err(error).context("engram fetch reply channel closed"),
             }
-            if posted.elapsed() >= deadline {
+            if handle.posted.elapsed() >= deadline {
                 // The entry stays: its late reply is absorbed into it.
                 return Err(anyhow::Error::new(cuteafd_loader::EngramDeadlineMissed));
             }
             std::hint::spin_loop();
         }
+    }
+
+    /// Post every `(rank, request)` first, then reap them together: the batch
+    /// costs the slowest owner's round trip, not the sum. Results are returned
+    /// in the input order; a post that fails (rank busy, frame too large) is
+    /// that entry's error and does not stop the others.
+    pub(crate) fn fetch_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)],
+        deadline: Duration) -> Vec<Result<Vec<u8>>> {
+        let mut results: Vec<Option<Result<Vec<u8>>>> = (0..jobs.len()).map(|_| None).collect();
+        let mut handles: Vec<(usize, EngramFetchHandle)> = Vec::with_capacity(jobs.len());
+        for (index, (rank, request)) in jobs.iter().enumerate() {
+            match self.post_engram(*rank, request) {
+                Ok(handle) => handles.push((index, handle)),
+                Err(error) => results[index] = Some(Err(error)),
+            }
+        }
+        while !handles.is_empty() {
+            if let Err(error) = self.progress_engram() {
+                for (index, _) in handles.drain(..) {
+                    results[index] = Some(Err(anyhow::anyhow!("{error:#}")));
+                }
+                break;
+            }
+            let mut still = Vec::with_capacity(handles.len());
+            for (index, mut handle) in handles.drain(..) {
+                match handle.reply.try_recv() {
+                    Ok(result) => results[index] = Some(result),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        if handle.posted.elapsed() >= deadline {
+                            results[index] = Some(Err(anyhow::Error::new(cuteafd_loader::EngramDeadlineMissed)));
+                        } else {
+                            still.push((index, handle));
+                        }
+                    }
+                    Err(error) => results[index] = Some(Err(error).context("engram fetch reply channel closed")),
+                }
+            }
+            handles = still;
+            if !handles.is_empty() { std::hint::spin_loop(); }
+        }
+        results.into_iter()
+            .map(|result| result.unwrap_or_else(|| Err(anyhow::anyhow!("engram fetch produced no result"))))
+            .collect()
     }
 
     /// Requests outstanding on `rank` (waves and fetches, incl. absorbed ones).
@@ -1272,6 +1352,233 @@ mod tests {
                 "prefill_waves": passes[1].3, "decode_waves": passes[1].4 },
         });
         eprintln!("ENGRAM_RIG_SUMMARY {summary}");
+        Ok(())
+    }
+
+    /// One row id range of engram layer index 1 (model layer 14) owned by
+    /// `owner`: the rig's fetch batches are one frame per owner, as production's
+    /// are (`QueueEngramRows` chunks each owner's positions by `frame_rows`).
+    fn owner_ids(map: &cuteafd_core::EngramColumnMap, owner: usize, count: usize) -> Vec<u32> {
+        let column = map.columns_of(owner).into_iter().find(|&column| column >= 24)
+            .expect("every host owns a layer-14 column");
+        let (start, _) = cuteafd_core::engram_column_range(1, column - 24).expect("layer 14 head");
+        (0..count as u64).map(|i| (start + i) as u32).collect()
+    }
+
+    /// The fallback rig's shard: serves the rows the COLUMN MAP gives `rank`
+    /// (layer 14) and refuses any id another host owns, so a fetch posted to the
+    /// wrong owner fails loudly instead of returning plausible bytes.
+    struct MapShard { rank: usize, map: cuteafd_core::EngramColumnMap }
+    impl crate::EngramRowServer for MapShard {
+        fn serve_rows(&self, ids: &[u32], layer: u8, payload: &mut Vec<u8>) -> Result<()> {
+            for &id in ids {
+                anyhow::ensure!(self.map.owner_of_row(1, u64::from(id)) == Some(self.rank),
+                    "row {id} is not rank {}'s (column map)", self.rank);
+                payload.extend(rig_row(layer, id));
+            }
+            Ok(())
+        }
+    }
+
+    /// [`EngramEcho`] over a [`MapShard`].
+    struct MapEcho { shard: Arc<MapShard> }
+    impl crate::synthetic::ProtocolV2ExpertExecutor for MapEcho {
+        fn name(&self) -> &'static str { "engram-map-echo" }
+        fn execute(&self, request: &crate::ExpertProtocolV2RequestView<'_>) -> Result<crate::ExpertProtocolV2Response> {
+            Echo.execute(request)
+        }
+        fn engram_server(&self) -> Option<Arc<dyn crate::EngramRowServer>> {
+            Some(self.shard.clone() as Arc<dyn crate::EngramRowServer>)
+        }
+    }
+
+    /// The engram drain's fallback share under
+    /// continuous pipelined prefill. T3 posts fetches synchronously between
+    /// waves and so never builds the queue; this rig drives the production
+    /// path: a submitter thread calls `QueueEngramRows::fetch_rows_partial`
+    /// (enqueue, then wait up to the queue wait for the serving loop to post
+    /// it), and the main thread runs waves back-to-back and calls
+    /// `EngramFetchQueue::drain_ready` at EVERY wave boundary with the daemon's
+    /// own two closures (`spark_waves.rs:879-891`). One pass per queue-wait
+    /// value in `CUTEAFD_RIG_QUEUE_WAITS_US`, each with its own `EngramRemote`
+    /// and counters, plus one drain-off control pass, so the share is reported
+    /// as a function of the queue wait and the drain's decode cost is priced
+    /// with the queue in the path.
+    ///
+    /// Expected shape: a fetch enqueued during wave N is posted at
+    /// the end of wave N, so its queue wait is at most one wave period — the
+    /// share is ~0 above 2x the period, ~1 below half of it, and the step sits
+    /// between. The rig prints the measured wave period so the step is checked
+    /// against the arithmetic, not assumed.
+    ///
+    /// `l2_hits` is 0 by construction here: the L2 counter is recorded in
+    /// `EngramTable::start_read_window_remote`, which the rig does not call (it
+    /// drives `fetch_rows_partial` directly). The authoritative row-level
+    /// fallback is the submitter's `rows_holes`; `l2_hits` is reported beside it
+    /// so the two can be compared when the rig is run through the table path.
+    #[test]
+    #[ignore = "requires approved native RDMA loopback hardware gate"]
+    fn native_loopback_engram_drain_fallback_share_under_continuous_prefill() -> Result<()> {
+        use cuteafd_loader::RemoteEngramRows as _;
+        let ip = std::env::var("CUTEAFD_LOOPBACK_ADDR").context("set CUTEAFD_LOOPBACK_ADDR to a local RoCE address")?;
+        let ranks: usize = rig_env("CUTEAFD_RIG_RANKS", Some(6))?;
+        let rounds: usize = rig_env("CUTEAFD_RIG_ROUNDS", Some(20))?;
+        let prefill_rows: u32 = rig_env("CUTEAFD_RIG_PREFILL_ROWS", Some(512))?;
+        let waits: Vec<u64> = std::env::var("CUTEAFD_RIG_QUEUE_WAITS_US")
+            .context("set CUTEAFD_RIG_QUEUE_WAITS_US (comma list of queue waits to sweep)")?
+            .split(',').map(|value| value.trim().parse::<u64>()
+                .with_context(|| format!("CUTEAFD_RIG_QUEUE_WAITS_US: {value} is not an integer")))
+            .collect::<Result<Vec<_>>>()?;
+        anyhow::ensure!(ranks > 0 && rounds >= 2 && !waits.is_empty(), "rig needs ranks, >= 2 rounds and a wait");
+        // The same keys the coordinator reads, so the rig cannot drift from production config.
+        let base = cuteafd_loader::EngramRdmaConfig::from_env()?
+            .context("set CUTEAFD_ENGRAM_RDMA=1 and every CUTEAFD_ENGRAM_* key (the coordinator's own config)")?;
+        anyhow::ensure!(base.column_map.hosts() == ranks, "{} names {} hosts but the rig runs {ranks} ranks",
+            cuteafd_loader::ENGRAM_COLUMN_MAP_ENV, base.column_map.hosts());
+        let frame_rows = base.frame_rows;
+        let deadline = base.fetch_deadline;
+        let hidden = 6144u32;
+        let mut addrs = Vec::with_capacity(ranks);
+        for rank in 0..ranks {
+            let listener = std::net::TcpListener::bind(format!("{ip}:0"))?;
+            let addr = listener.local_addr()?;
+            drop(listener);
+            let executor: Arc<dyn crate::synthetic::ProtocolV2ExpertExecutor> = Arc::new(MapEcho {
+                shard: Arc::new(MapShard { rank, map: base.column_map.clone() }) });
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let _ = runtime.block_on(super::super::serve_protocol_v2_verbs_host_with_executor(&addr.to_string(),
+                    executor));
+            });
+            addrs.push(addr);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let mut client = LocalTp4Client::new_ranks(addrs, TcpTransportConfig {
+            timing: false, timeout: Duration::from_secs(30), max_frame_bytes: 64 << 20 }, 0);
+        let mut id = 0u64;
+        // One wave, posted and received to completion; every rank's echo byte-exact. Returns its seconds.
+        let mut wave = |client: &mut LocalTp4Client, rows: u32| -> Result<f64> {
+            id += 1;
+            let expected: Vec<u8> = (0..rows as usize * hidden as usize * 2)
+                .map(|i| ((i * 7 + id as usize * 13) % 253) as u8).collect();
+            let request = bf16_request(id, rows, hidden, expected.clone().into())?;
+            let started = Instant::now();
+            client.dispatch(&request, None)?;
+            let mut seen = vec![0usize; ranks];
+            while !client.poll(|chunk| {
+                anyhow::ensure!(chunk.partial_output_payload.as_ref() == expected.as_slice(),
+                    "wave {id} rank {} echo differs", chunk.stream_id);
+                seen[chunk.stream_id] += 1;
+                Ok(())
+            })? {}
+            anyhow::ensure!(seen.iter().all(|&frames| frames == 1), "wave {id}: frames per rank {seen:?}");
+            Ok(started.elapsed().as_secs_f64())
+        };
+        // The widest wave first: it sizes every rank's rings.
+        wave(&mut client, prefill_rows)?;
+        client.ensure_engram_frame_fits(frame_rows)?;
+        let mut passes = Vec::new();
+        // Every queue wait with the drain on, then the largest wait with it off (the control).
+        let mut plan: Vec<(u64, bool)> = waits.iter().map(|&wait| (wait, true)).collect();
+        plan.push((*waits.iter().max().unwrap(), false));
+        for &(wait_us, drain_on) in &plan {
+            let mut config = base.clone();
+            config.queue_wait = Duration::from_micros(wait_us);
+            let counters = cuteafd_loader::EngramCounters::new();
+            let remote = cuteafd_loader::EngramRemote::new(config.clone(), Arc::clone(&counters));
+            let queue = Arc::clone(remote.queue());
+            let rows = remote.rows();
+            let ids: Vec<u32> = (0..ranks).flat_map(|owner| owner_ids(&config.column_map, owner, frame_rows))
+                .collect();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let submitted_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let served_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let hole_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let batches = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let bytes_ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let submitter = {
+                let (stop, submitted_rows, served_rows, hole_rows, batches, bytes_ok) = (Arc::clone(&stop),
+                    Arc::clone(&submitted_rows), Arc::clone(&served_rows), Arc::clone(&hole_rows),
+                    Arc::clone(&batches), Arc::clone(&bytes_ok));
+                let ids = ids.clone();
+                std::thread::spawn(move || {
+                    use std::sync::atomic::Ordering;
+                    while !stop.load(Ordering::Acquire) {
+                        let Ok(partial) = rows.lock().unwrap().fetch_rows_partial(&ids, 14) else { continue };
+                        batches.fetch_add(1, Ordering::Relaxed);
+                        submitted_rows.fetch_add(ids.len() as u64, Ordering::Relaxed);
+                        let mut served = 0u64;
+                        for (row, &id) in partial.iter().zip(&ids) {
+                            if let Some(row) = row {
+                                served += 1;
+                                if row != &rig_row(14, id) { bytes_ok.store(false, Ordering::Release); }
+                            }
+                        }
+                        served_rows.fetch_add(served, Ordering::Relaxed);
+                        hole_rows.fetch_add(ids.len() as u64 - served, Ordering::Relaxed);
+                    }
+                })
+            };
+            let (mut prefill_s, mut decode_s, mut prefill_waves, mut decode_waves) = (0.0, 0.0, 0usize, 0usize);
+            for _ in 0..rounds {
+                for _ in 0..2 {
+                    decode_s += wave(&mut client, 2)?;
+                    decode_waves += 1;
+                    if drain_on {
+                        let transport = std::cell::RefCell::new(&mut client);
+                        queue.drain_ready(|owner| transport.borrow_mut().engram_rank_free(owner), |job| {
+                            let request = crate::build_engram_fetch_request(job.request_id, job.layer, &job.ids, 0)?;
+                            let payload = transport.borrow_mut().fetch_single_rank(job.owner, &request, deadline)?;
+                            crate::decode_engram_fetch_reply(&payload, job.ids.len())
+                        });
+                    }
+                }
+                prefill_s += wave(&mut client, prefill_rows)?;
+                prefill_waves += 1;
+                if drain_on {
+                    let transport = std::cell::RefCell::new(&mut client);
+                    queue.drain_ready(|owner| transport.borrow_mut().engram_rank_free(owner), |job| {
+                        let request = crate::build_engram_fetch_request(job.request_id, job.layer, &job.ids, 0)?;
+                        let payload = transport.borrow_mut().fetch_single_rank(job.owner, &request, deadline)?;
+                        crate::decode_engram_fetch_reply(&payload, job.ids.len())
+                    });
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            submitter.join().map_err(|_| anyhow::anyhow!("the submitter thread panicked"))?;
+            anyhow::ensure!(bytes_ok.load(std::sync::atomic::Ordering::Acquire),
+                "a served engram row is not the owner's bytes");
+            let s = counters.snapshot();
+            // The accounting invariant: every job has exactly one outcome.
+            anyhow::ensure!(s.submitted == s.served + s.failed,
+                "submitted {} != served {} + failed {}", s.submitted, s.served, s.failed);
+            anyhow::ensure!(s.failed == s.failed_deadline + s.failed_queue_wait + s.failed_queue_full
+                + s.failed_degraded + s.failed_protocol, "failed {} != the sum of its buckets", s.failed);
+            let submitted_rows = submitted_rows.load(std::sync::atomic::Ordering::Relaxed);
+            let served_rows = served_rows.load(std::sync::atomic::Ordering::Relaxed);
+            let hole_rows = hole_rows.load(std::sync::atomic::Ordering::Relaxed);
+            passes.push(serde_json::json!({
+                "queue_wait_us": wait_us, "drain_on": drain_on, "batches": batches.load(std::sync::atomic::Ordering::Relaxed),
+                "submitted": s.submitted, "served": s.served, "failed": s.failed,
+                "failed_deadline": s.failed_deadline, "failed_queue_wait": s.failed_queue_wait,
+                "failed_queue_full": s.failed_queue_full, "failed_degraded": s.failed_degraded,
+                "failed_protocol": s.failed_protocol, "l1_hits": s.l1_hits, "l2_hits": s.l2_hits,
+                "remote_fetch_ns": s.remote_fetch_ns, "queue_depth": s.queue_depth, "breaker_opens": s.breaker_opens,
+                "rows_requested": submitted_rows, "rows_served": served_rows, "rows_holes": hole_rows,
+                "fallback_share_jobs": if s.submitted > 0 { s.failed as f64 / s.submitted as f64 } else { 0.0 },
+                "fallback_share_rows": if submitted_rows > 0 { hole_rows as f64 / submitted_rows as f64 } else { 0.0 },
+                "prefill_waves_per_s": prefill_waves as f64 / prefill_s,
+                "decode_waves_per_s": decode_waves as f64 / decode_s,
+                "prefill_wave_ms": prefill_s / prefill_waves as f64 * 1e3,
+                "decode_wave_ms": decode_s / decode_waves as f64 * 1e3,
+            }));
+        }
+        client.reset();
+        let summary = serde_json::json!({
+            "ranks": ranks, "rounds": rounds, "prefill_rows": prefill_rows, "frame_rows": frame_rows,
+            "deadline_us": deadline.as_micros() as u64, "passes": passes,
+        });
+        eprintln!("ENGRAM_DRAIN_RIG_SUMMARY {summary}");
         Ok(())
     }
 

@@ -2200,6 +2200,70 @@ fn an_engram_map_with_more_hosts_than_ranks_is_refused() {
     assert!(EngramDrain::new(&remote, 3).is_ok());
 }
 
+/// The expert answers kind 5 in CONNECTION order
+/// (there are no expert-side completion-order replies), which is safe only
+/// because a fetch is never posted while a wave is pending on the link. This
+/// pins that behaviourally, not by reading the source: a fetch submitted while
+/// a wave is in flight is NOT posted, and it stays unposted for as long as the
+/// wave is in flight.
+///
+/// The fake ring's `engram_rank_free` is always true, so the ONLY thing that
+/// can hold the fetch back here is the worker's `inflight.is_empty()` guard.
+/// Delete that guard and this test fails on the first pass that reaches the
+/// drain (the fetch is posted mid-wave).
+#[test]
+fn a_fetch_is_never_posted_while_a_wave_is_pending_on_the_link() {
+    let counters = cuteafd_loader::EngramCounters::new();
+    let remote = cuteafd_loader::EngramRemote::new(engram_config(2), counters.clone());
+    let mut ring = Ring::new(2, 2, 4, 1024);
+    // The wave never lands inside the test: it is in flight for the whole
+    // assertion window, which is the state under test.
+    ring.hold_polls = usize::MAX / 2;
+    let posted = ring.posted.clone();
+    let fetches = ring.engram_fetches.clone();
+    let (mut backend, _control, _pulls) = ring_backend(ring, 2);
+    backend.engram = Some(EngramDrain::new(&remote, 2).unwrap());
+    let (jobs, inbox) = mpsc::channel::<Command>();
+    let (first, _) = cuteafd_core::engram_column_range(0, 0).unwrap();
+    let ids = [first as u32];
+    let rows = remote.rows();
+    let submitter = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
+        jobs.send(Command::Wave(built_job(1, 0, 4, &[0, 0], Vec::new()))).unwrap();
+        // The wave is dispatched: from here on it is pending on the link.
+        let started = Instant::now();
+        while posted.load(Ordering::SeqCst) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "the wave was never posted");
+            std::thread::yield_now();
+        }
+        // Only now is the fetch submitted, so it is queued while that wave is
+        // still in flight. Submitting it earlier would let the drain serve it
+        // before the wave exists, which is not the state under test.
+        let submitter = std::thread::spawn(move || rows.lock().unwrap().fetch_rows(&ids, 1));
+        let started = Instant::now();
+        while counters.snapshot().submitted == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "the fetch was never submitted");
+            std::thread::yield_now();
+        }
+        // A full second of the worker's passes with the wave in flight: a drain
+        // that ran here would post the fetch (the ring's `engram_rank_free` is
+        // always true), so any post is the invariant broken.
+        let window = Instant::now();
+        while window.elapsed() < Duration::from_secs(1) {
+            assert_eq!(fetches.load(Ordering::SeqCst), 0,
+                "a kind-5 fetch was posted while a wave was in flight on the link");
+            std::thread::yield_now();
+        }
+        jobs.send(Command::Cancel).unwrap();
+        assert_eq!(worker.join().unwrap().0.unwrap(), Stop::Cancelled);
+        submitter
+    });
+    // The submitter gives up on its queue wait (the wave never landed, so the
+    // fetch was never posted); it must not hang.
+    assert!(submitter.join().unwrap().is_err(), "an unposted fetch is a queue-wait miss, not a served batch");
+    assert_eq!(fetches.load(Ordering::SeqCst), 0, "still no kind-5 post after the worker stopped");
+}
+
 /// The source wiring the rig cannot see: the drain runs at the top of the
 /// worker's pass, before `empty` is computed, only with no wave in flight,
 /// and the fetch rides the worker's own transport (no fourth connection).

@@ -984,13 +984,31 @@ impl<T: Transport> Backend for Native<T> {
         let Some(engram) = &self.engram else { return 0 };
         let deadline = engram.queue.deadline();
         // Both closures need the transport: `ready` asks (and reaps) a rank,
-        // `fetch` posts on it; the drain calls them one at a time.
+        // `fetch_batch` posts on every ready rank and reaps them together, so a
+        // batch costs the slowest owner's round trip, not the sum of every
+        // owner's (the serial per-job drain was the 3.2x cost).
         let transport = std::cell::RefCell::new(&mut self.transport);
-        engram.queue.drain_ready(|owner| transport.borrow_mut().engram_rank_free(owner), |job| {
-            let request = cuteafd_transport::build_engram_fetch_request(job.request_id, job.layer, &job.ids, 0)?;
+        engram.queue.drain_ready_batched(|owner| transport.borrow_mut().engram_rank_free(owner), |jobs| {
+            let mut results: Vec<Option<Result<Vec<Vec<u8>>>>> = (0..jobs.len()).map(|_| None).collect();
+            let mut requests: Vec<(usize, usize, ExpertProtocolV2Request)> = Vec::with_capacity(jobs.len());
+            for (index, job) in jobs.iter().enumerate() {
+                match cuteafd_transport::build_engram_fetch_request(job.request_id, job.layer, &job.ids, 0) {
+                    Ok(request) => requests.push((index, job.owner, request)),
+                    Err(error) => results[index] = Some(Err(error)),
+                }
+            }
+            let batch: Vec<(usize, ExpertProtocolV2Request)> =
+                requests.iter().map(|(_, owner, request)| (*owner, request.clone())).collect();
             // A wire deadline miss comes back as `EngramDeadlineMissed` (failed_deadline).
-            let payload = transport.borrow_mut().fetch_engram(job.owner, &request, deadline)?;
-            cuteafd_transport::decode_engram_fetch_reply(&payload, job.ids.len())
+            let payloads = transport.borrow_mut().fetch_engram_batch(&batch, deadline);
+            for ((index, _, _), payload) in requests.iter().zip(payloads) {
+                results[*index] = Some(payload.and_then(|payload| {
+                    cuteafd_transport::decode_engram_fetch_reply(&payload, jobs[*index].ids.len())
+                }));
+            }
+            results.into_iter()
+                .map(|result| result.unwrap_or_else(|| Err(anyhow::anyhow!("engram batch produced no result"))))
+                .collect()
         })
     }
 
