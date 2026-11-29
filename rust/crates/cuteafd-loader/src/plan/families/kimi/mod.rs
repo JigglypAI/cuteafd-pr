@@ -389,20 +389,10 @@ impl FamilyModel for Model {
         }
         let layers = self.cfg.mla_layers();
         let resident = if options.coordinator_ranks == 1 { vec![layers] }
-            else if attention == AttentionPlacement::Heads { vec![layers; 2] }
+            else if matches!(attention, AttentionPlacement::Heads | AttentionPlacement::Context) { vec![layers; 2] }
             else { vec![layers.div_ceil(2), layers / 2] };
-        let mut geometry = crate::families::kimi_k3::kda::cache_geometry_for_ranks(&self.cfg, &resident, options.mla_kv)?;
-        if context {
-            geometry.placement = crate::serving_capacity::KvPlacement::PartitionedContext;
-            for rank in &mut geometry.ranks {
-                rank.persistent_unit_bytes = (layers * 64 * options.mla_kv.record_bytes() / 2) as u64;
-                // Index keys/scales follow the MLA page's parity owner.
-                if let Some(index) = self.cfg.dsa {
-                    rank.persistent_unit_bytes += (layers * 64 * (index.head_dim + 4) / 2) as u64;
-                }
-            }
-        }
-        Ok(Some(geometry))
+        Ok(Some(crate::families::kimi_k3::kda::cache_geometry_for_ranks(
+            &self.cfg, &resident, options.mla_kv, context)?))
     }
     fn activation(&self, layer: usize, _shared: bool) -> Option<FfnActivation> {
         (layer < self.cfg.layers).then(|| self.cfg.activation())

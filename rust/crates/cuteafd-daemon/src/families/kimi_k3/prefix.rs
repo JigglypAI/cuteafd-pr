@@ -103,9 +103,9 @@ impl<'a> KimiPrefix<'a> {
             else if resident.iter().all(|&layers| layers == cfg.mla_layers()) { cuteafd_core::KvSplit::Heads { ranks } }
             else { cuteafd_core::KvSplit::Layers { ranks } };
         ensure!(mla.iter().all(|bank| bank.parity() == parity), "Kimi prefix page ownership differs between ranks");
-        let geometry = cuteafd_loader::families::kimi_k3::kda::cache_geometry_for_ranks(cfg, &resident, mla[0].format())?;
-        let resident_page_bytes: usize = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes as usize).sum();
-        let page_bytes = if parity { resident_page_bytes / 2 } else { resident_page_bytes };
+        let geometry = cuteafd_loader::families::kimi_k3::kda::cache_geometry_for_ranks(
+            cfg, &resident, mla[0].format(), parity)?;
+        let page_bytes: usize = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes as usize).sum();
         let mark_bytes = geometry.ranks.iter().map(|rank| rank.retained_mark_bytes as usize).sum();
         ensure!(mark_bytes == kda.iter().map(|bank| bank.mark_bytes()).sum::<usize>(), "Kimi prefix KDA shard geometry differs");
         ensure!(page_bytes > 0, "Kimi prefix has no resident MLA pages");

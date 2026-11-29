@@ -15,24 +15,32 @@ pub fn geometry(cfg: &KimiK3Config) -> KdaGeometry {
 /// MLA copy. Head-split MLA keeps two copies, so neither may be deduplicated.
 pub fn cache_geometry(cfg: &KimiK3Config, mla_layers: [usize; 2], cache_format: cuteafd_core::MlaKvLayout)
     -> Result<crate::serving_capacity::FamilyCacheGeometry, crate::serving_capacity::CacheGeometryError> {
-    cache_geometry_for_ranks(cfg, &mla_layers, cache_format)
+    cache_geometry_for_ranks(cfg, &mla_layers, cache_format, false)
 }
 
-pub fn cache_geometry_for_ranks(cfg: &KimiK3Config, mla_layers: &[usize], cache_format: cuteafd_core::MlaKvLayout)
+/// Common logical host-prefix page geometry. For context split, each rank
+/// has every MLA layer but owns alternating complete 64-row pages. Charge
+/// half a logical unit to each rank, not two physical copies. KDA marks
+/// remain the sum of both rank-local recurrent-state shards.
+pub fn cache_geometry_for_ranks(cfg: &KimiK3Config, mla_layers: &[usize],
+    cache_format: cuteafd_core::MlaKvLayout, context_split: bool)
     -> Result<crate::serving_capacity::FamilyCacheGeometry, crate::serving_capacity::CacheGeometryError> {
     use crate::serving_capacity::{CacheGeometryError, FamilyCacheGeometry, KvPlacement, RankCacheGeometry};
     if !matches!(mla_layers.len(), 1 | 2) || cfg.kda_heads != 96 || cfg.kda_head_dim != 128 || cfg.kda_conv != 4
         || cfg.layers != cfg.attention.len() || cfg.mla_record_values() != 576
-        || mla_layers.iter().any(|&n| n > cfg.mla_layers()) {
+        || mla_layers.iter().any(|&n| n > cfg.mla_layers())
+        || (context_split && (mla_layers.len() != 2 || mla_layers.iter().any(|&n| n != cfg.mla_layers()))) {
         return Err(CacheGeometryError::Unsupported { family: "kimi_k3", what: "native single/dual-rank cache geometry" });
     }
     let mark = (cfg.kda_state_bytes() + cfg.kda_conv_bytes()) / mla_layers.len() as u64 * cfg.kda_layers() as u64;
+    let divisor = if context_split { 2 } else { 1 };
     let ranks = mla_layers.iter().map(|&layers| RankCacheGeometry {
         persistent_unit_bytes: layers as u64 * 64 * (cache_format.record_bytes()
-            + cfg.dsa.map_or(0, |index| index.head_dim + 4)) as u64,
+            + cfg.dsa.map_or(0, |index| index.head_dim + 4)) as u64 / divisor,
         active_state_per_sequence_bytes: mark, retained_mark_bytes: mark, ..Default::default()
     }).collect();
-    Ok(FamilyCacheGeometry { logical_unit_rows: 64, placement: KvPlacement::PartitionedLayers, ranks })
+    Ok(FamilyCacheGeometry { logical_unit_rows: 64,
+        placement: if context_split { KvPlacement::PartitionedContext } else { KvPlacement::PartitionedLayers }, ranks })
 }
 
 /// The checkpoint tensor holding `role` of KDA layer `layer` (0-based), or
@@ -66,21 +74,48 @@ pub fn pack(cfg: &KimiK3Config, layer: usize, operand: KdaOperand, ranks: usize,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::families::kimi_k3::config::tests::release_config;
+    use crate::families::kimi_k3::config::tests::{release_config, k31_config};
 
     #[test]
     fn single_owner_cache_contains_full_state_and_each_mla_layer_once() {
         let cfg = KimiK3Config::from_hf(&release_config()).unwrap();
         for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
-            let single = cache_geometry_for_ranks(&cfg, &[cfg.mla_layers()], format).unwrap();
+            let single = cache_geometry_for_ranks(&cfg, &[cfg.mla_layers()], format, false).unwrap();
             let pair = cache_geometry(&cfg, [12, 12], format).unwrap();
             assert_eq!(single.ranks.len(), 1);
             assert_eq!(single.ranks[0].retained_mark_bytes,
                 pair.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>());
             assert_eq!(single.ranks[0].persistent_unit_bytes,
                 pair.ranks.iter().map(|r| r.persistent_unit_bytes).sum::<u64>());
-            assert!(cache_geometry_for_ranks(&cfg, &[], format).is_err());
-            assert!(cache_geometry_for_ranks(&cfg, &[0, 0, 0], format).is_err());
+            assert!(cache_geometry_for_ranks(&cfg, &[], format, false).is_err());
+            assert!(cache_geometry_for_ranks(&cfg, &[0, 0, 0], format, false).is_err());
+        }
+    }
+
+    #[test]
+    fn context_prefix_charges_one_parity_owned_page_and_both_kda_marks() {
+        use crate::serving_capacity::KvPlacement;
+        for source in [release_config(), k31_config()] {
+            let cfg = KimiK3Config::from_hf(&source).unwrap();
+            let layers = cfg.mla_layers();
+            for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
+                let one = cache_geometry_for_ranks(&cfg, &[layers], format, false).unwrap();
+                let context = cache_geometry_for_ranks(&cfg, &[layers, layers], format, true).unwrap();
+                let heads = cache_geometry_for_ranks(&cfg, &[layers, layers], format, false).unwrap();
+                let page = layers as u64 * 64 * (format.record_bytes()
+                    + cfg.dsa.map_or(0, |index| index.head_dim + 4)) as u64;
+                assert_eq!(context.placement, KvPlacement::PartitionedContext);
+                assert_eq!(context.logical_unit_rows, 64);
+                assert_eq!(context.ranks[0], context.ranks[1]);
+                assert_eq!(context.ranks[0].persistent_unit_bytes, page / 2);
+                assert_eq!(context.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>(), page);
+                assert_eq!(one.ranks[0].persistent_unit_bytes, page);
+                assert_eq!(heads.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>(), 2 * page);
+                assert_eq!(context.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>(),
+                    one.ranks[0].retained_mark_bytes);
+                assert!(cache_geometry_for_ranks(&cfg, &[layers], format, true).is_err());
+                assert!(cache_geometry_for_ranks(&cfg, &[layers, layers - 1], format, true).is_err());
+            }
         }
     }
 

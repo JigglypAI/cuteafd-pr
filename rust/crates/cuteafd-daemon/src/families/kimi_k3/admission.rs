@@ -997,9 +997,9 @@ pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Re
         }
         resident
     });
-    let geometry = cuteafd_loader::families::kimi_k3::kda::cache_geometry_for_ranks(cfg, &resident, cache_format)?;
-    let mut page_bytes = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>();
-    if placement_mode == AttentionPlacement::Context { page_bytes /= 2; }
+    let geometry = cuteafd_loader::families::kimi_k3::kda::cache_geometry_for_ranks(
+        cfg, &resident, cache_format, placement_mode == AttentionPlacement::Context)?;
+    let page_bytes = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>();
     let host = kimi::host_prefix_geometry(page_bytes,
         geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>(), draft.as_ref())?;
     let host_prefix = prefix_args.map(|args| args.resolve_host_config(host_prefix_layout(host,
