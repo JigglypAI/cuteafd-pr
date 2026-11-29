@@ -336,8 +336,12 @@ fn engram_pipeline(lib: &NativeLibrary, catalog: &cuteafd_loader::OfficialV41Cat
     args: &crate::cli::NativeServeArgs, admitted: &admission::Admitted,
     remote: Option<&cuteafd_loader::EngramRemote>) -> Result<cuteafd_loader::EngramPipeline> {
     let map = cuteafd_loader::EngramTokenMap::from_file(&args.snapshot.join("tokenizer.json"))?;
+    // The row cache is shared by every request, so size its
+    // prefill share for the concurrent working set (`--concurrency`), not one
+    // request's look-ahead window (measured).
+    let shape = admitted.host.engram_shape.with_concurrency(args.concurrency as usize);
     // SAFETY: the checkpoint remains immutable for all mapping lifetimes.
-    let pipeline = unsafe { cuteafd_loader::EngramPipeline::new_admitted(lib, catalog, map, admitted.host.engram_shape,
+    let pipeline = unsafe { cuteafd_loader::EngramPipeline::new_admitted(lib, catalog, map, shape,
         admitted.host.mapped.clone())? };
     cuteafd_bench::context::set_mapped_placement(pipeline.placement().clone());
     // Knob on, the look-ahead's remote arm submits into the

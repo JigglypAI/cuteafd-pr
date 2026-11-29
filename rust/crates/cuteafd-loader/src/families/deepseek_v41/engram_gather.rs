@@ -29,7 +29,17 @@ pub enum EngramStagingError {
 /// OS fault latency is unbounded: readiness remains a correctness fence even
 /// with the mandatory burst of lead time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EngramStagingShape { rows: usize, units: usize, decode_lanes: u8 }
+pub struct EngramStagingShape { rows: usize, units: usize, decode_lanes: u8, concurrency: usize }
+
+/// Rows one request's look-ahead needs, measured on live traffic
+/// (measured: `needed=[34568, 34568]` for a 1,659-token
+/// prompt). The L0 is shared by every request, so its prefill share is the
+/// concurrent working set — `concurrency * MEASURED_ROWS_PER_REQUEST` — not one
+/// request's look-ahead window. The measured distribution over 4,499 requests
+/// (2026-11-21, `docker logs cuteafd-coordinator`): p50 4,576, mean 39,492,
+/// p90 54,143; 34,568 is the order's cited sample and sits between p50 and p90.
+pub const MEASURED_ROWS_PER_REQUEST: usize = 34_568;
+
 impl EngramStagingShape {
     pub fn new(rows: usize, units: usize, decode_lanes: u8) -> std::result::Result<Self, EngramStagingError> {
         if !(1..=4096).contains(&rows) || !(1..=4).contains(&units) {
@@ -38,8 +48,16 @@ impl EngramStagingShape {
         if !(1..=crate::plan::decode_lanes::MAX_DECODE_LANES).contains(&decode_lanes) {
             return Err(EngramStagingError::DecodeLanes(decode_lanes));
         }
-        Ok(Self { rows, units, decode_lanes })
+        Ok(Self { rows, units, decode_lanes, concurrency: 1 })
     }
+    /// Size the row cache for `concurrency` concurrent requests (the launch's
+    /// `--concurrency`). The cache is shared by every request, so its prefill
+    /// share is the concurrent working set, not one request's window.
+    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
+        self.concurrency = concurrency.max(1);
+        self
+    }
+    pub fn concurrency(self) -> usize { self.concurrency }
     pub fn rows(self) -> usize { self.rows }
     pub fn units(self) -> usize { self.units }
     pub fn decode_lanes(self) -> u8 { self.decode_lanes }
@@ -69,14 +87,16 @@ impl EngramStagingShape {
             + crate::formats::mapped_table::TABLE_REACTOR_WORKSPACE_BYTES) as u64)
     }
     pub fn device_bytes(self) -> usize { self.units * self.rows * ENGRAM_DEVICE_ROW_BYTES }
-    /// Row-cache slots per layer: prefill holds the look-ahead's window (two
-    /// full prefills of this shape, [`window_units`](super::engram_lookahead::window_units))
-    /// plus the unit being gathered and committed; decode holds two verify
-    /// windows of every decode lane. Rows of 24 per token.
+    /// Row-cache slots per layer. The prefill share is the concurrent working
+    /// set — `concurrency * MEASURED_ROWS_PER_REQUEST` — because the cache is
+    /// shared by every request; sizing it for one request's look-ahead window
+    /// (the old `(window_units + 1) * rows * 24`) starves the other 63 at
+    /// `--concurrency 64` (measured). Decode holds two
+    /// verify windows of every decode lane.
     pub fn cache_shares(self) -> [usize; 2] {
-        let prefill = (super::engram_lookahead::window_units(self.units) + 1) * self.rows;
+        let prefill = self.concurrency * MEASURED_ROWS_PER_REQUEST;
         let decode = 2 * cuteafd_core::V41_VERIFY_ROWS * usize::from(self.decode_lanes);
-        [prefill * 24, decode * 24]
+        [prefill, decode * 24]
     }
     /// Both layers' row caches for an encoding's row width (weight + scale bytes).
     pub fn cache_bytes(self, row_width: usize) -> usize {
@@ -268,6 +288,45 @@ mod lifecycle_tests {
 
     struct CopyLease { ready: Arc<AtomicBool>, drops: Rc<RefCell<Vec<usize>>>, id: usize }
     impl Drop for CopyLease { fn drop(&mut self) { self.drops.borrow_mut().push(self.id); } }
+
+    /// The L0 is sized from the measured per-request working
+    /// set, not one request's look-ahead window. Measured 2026-11-21
+    /// (measured): a 1,659-token prompt needs 34,568 rows
+    /// per table (`needed=[34568, 34568]`). The old share was
+    /// `(window_units(3) + 1) * 2752 * 24 = 462,336` slots — one request's window,
+    /// 13.4x the measured set, and 4.8x too small for 64 concurrent requests.
+    #[test]
+    fn the_l0_is_sized_from_the_measured_per_request_working_set() {
+        let shape = EngramStagingShape::new(2752, 3, 2).unwrap();
+        let [prefill, decode] = shape.cache_shares();
+        assert_eq!(prefill, 34_568, "one request's measured working set, not its window");
+        assert_eq!(decode, 2 * 64 * 2 * 24);
+        let one_request_window = (super::super::engram_lookahead::window_units(3) + 1) * 2752 * 24;
+        assert_eq!(one_request_window, 462_336);
+        assert!(prefill < one_request_window, "the measured set is smaller than the window");
+    }
+
+    /// At `--concurrency 64` the L0 holds the concurrent
+    /// working set: 64 x 34,568 = 2,212,352 prefill slots + 6,144 decode =
+    /// 2,218,496 slots/table. One cached row is 264 B (weight 256 + scale 8), so
+    /// payload is 2,218,496 x 264 B = 585.68 MB/layer, 1,171.37 MB both layers;
+    /// host is 2,218,496 x 334 B = 740.98 MB/layer, 1,481,955,328 B = 1.38 GiB.
+    #[test]
+    fn the_l0_holds_the_concurrent_working_set() {
+        let shape = EngramStagingShape::new(2752, 3, 2).unwrap().with_concurrency(64);
+        let [prefill, decode] = shape.cache_shares();
+        assert_eq!(prefill, 64 * 34_568);
+        assert_eq!(prefill, 2_212_352);
+        assert_eq!(decode, 6_144);
+        let capacity = prefill + decode;
+        assert_eq!(capacity, 2_218_496);
+        assert_eq!(capacity * 264, 585_682_944);
+        assert_eq!(capacity * 264 * 2, 1_171_365_888);
+        assert_eq!(capacity * 334 * 2, 1_481_955_328);
+        // The old one-request window is 462,336 slots; the concurrent set is 4.78x it.
+        let one_request_window = (super::super::engram_lookahead::window_units(3) + 1) * 2752 * 24;
+        assert_eq!(prefill / one_request_window, 4);
+    }
 
     #[test]
     fn decode_cache_share_holds_two_verify_windows_per_admitted_lane() -> Result<()> {
