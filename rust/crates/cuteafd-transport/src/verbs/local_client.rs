@@ -79,6 +79,16 @@ impl LocalTp4Client {
     }
     pub(crate) fn execution_lane(&self) -> u32 { self.execution_lane }
     pub(crate) fn peers(&self) -> &[SocketAddr] { &self.peers }
+    /// The transport config this client was built with, so a second session set
+    /// (the host-landing Engram client) mirrors it exactly.
+    pub(crate) fn config(&self) -> &TcpTransportConfig { &self.config }
+    /// Whether any rank's session is open. A second session set may only be
+    /// created before the first one bootstraps.
+    pub(crate) fn sessions_open(&self) -> bool { self.sessions.iter().any(Option::is_some) }
+    /// Per rank: the device range its replies land in (`None` = host memory).
+    /// Read by the Engram host-landing wiring test to prove the two session
+    /// sets keep different landings.
+    pub(crate) fn landing(&self) -> &[Option<DeviceLanding>] { &self.landing }
     pub(crate) fn set_capacity(&mut self, capacity: u32) { self.capacity = Some(capacity); }
     pub(crate) fn bind_model_endpoint(&mut self, endpoint: u32) -> Result<()> {
         anyhow::ensure!(endpoint < 8, "ModelAdmission endpoint index must be below eight");

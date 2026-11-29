@@ -2304,3 +2304,40 @@ fn the_exchange_worker_drains_engram_only_at_its_wave_boundary() {
     assert!(!source.contains("EngramFetchConnection") && !source.contains("engram_connect"),
         "the fetch must never open its own connection");
 }
+
+/// A GPU-landing link may start the knob-on drain
+/// only when its transport has a dedicated host-landing Engram session set.
+/// `Waves::start` needs a GPU library, so the test drives the guard it calls
+/// with the same fake transports the start path passes it.
+#[test]
+fn a_gpu_landing_link_starts_engram_only_with_a_host_landing_session_set() {
+    /// Answers only the one question the knob-on start guard asks.
+    struct Claim(bool);
+    impl Transport for Claim {
+        type Wave = ();
+        type Frame = RingFrame;
+        fn dispatch(&mut self, _: &ExpertProtocolV2Request, _: Option<&[cuteafd_transport::LandingSlice]>)
+            -> Result<()> { anyhow::bail!("the guard test never dispatches") }
+        fn poll(&mut self, _: &mut (), _: &mut dyn FnMut(usize, u32, RingFrame) -> Result<()>)
+            -> Result<Option<u8>> { anyhow::bail!("the guard test never polls") }
+        fn timeout(&self) -> Duration { Duration::from_secs(1) }
+        fn abandon(&mut self) {}
+        fn retained_reply_slots(&self) -> Vec<usize> { Vec::new() }
+        fn has_engram_host_landing(&self) -> bool { self.0 }
+    }
+    let remote = cuteafd_loader::EngramRemote::new(engram_config(2), cuteafd_loader::EngramCounters::new());
+    let drain = EngramDrain::new(&remote, 2).expect("two hosts on two ranks");
+    // Knob off: no drain, so a GPU-landing link starts as before.
+    engram_start_guard(0b0101, &Claim(false), None).expect("knob off needs no host-landing set");
+    // Knob on, GPU landing, no dedicated set: refused, naming the knob and mask.
+    let refused = engram_start_guard(0b0101, &Claim(false), Some(&drain))
+        .expect_err("a GPU-landing link without a host-landing set must be refused");
+    let message = format!("{refused:#}");
+    assert!(message.contains(cuteafd_loader::ENGRAM_RDMA_ENV), "the refusal names the knob: {message}");
+    assert!(message.contains("0b101"), "the refusal names the landing mask: {message}");
+    // Knob on, GPU landing, dedicated host-landing set: admitted.
+    engram_start_guard(0b0101, &Claim(true), Some(&drain))
+        .expect("a dedicated host-landing set admits the knob on a GPU-landing link");
+    // Knob on, host-intake link: admitted without a dedicated set.
+    engram_start_guard(0, &Claim(false), Some(&drain)).expect("a host-intake link needs no dedicated set");
+}

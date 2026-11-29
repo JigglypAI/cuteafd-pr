@@ -843,6 +843,10 @@ pub(crate) trait Transport: Send + 'static {
     fn ensure_engram_frame_fits(&self, _frame_rows: usize) -> Result<()> {
         anyhow::bail!("this transport cannot serve an Engram fetch")
     }
+    /// Whether this transport has a dedicated
+    /// host-landing session set for kind-5 fetches, so a GPU-landing link may
+    /// serve them without a host-intake link.
+    fn has_engram_host_landing(&self) -> bool { false }
 }
 
 impl Transport for SparkExperts {
@@ -874,6 +878,7 @@ impl Transport for SparkExperts {
     fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {
         SparkExperts::ensure_engram_frame_fits(self, frame_rows)
     }
+    fn has_engram_host_landing(&self) -> bool { SparkExperts::has_engram_host_landing(self) }
 }
 
 /// Bytes of one rank's pull descriptor ([`PullFrames`]) in the mapped block.
@@ -1341,6 +1346,23 @@ fn combined_codec_enabled(_intake: &Intake, format: cuteafd_core::SparkReplyForm
         && !cuteafd_core::expert_geometry().partial_replies()
 }
 
+/// The knob-on start guard. A GPU-landing link may
+/// serve kind-5 fetches only when the transport has a dedicated host-landing
+/// session set for them; otherwise the fetch's reply would be read from host
+/// memory while the session landed it in a wave's device slot (garbage).
+///
+/// The refusal still names the knob and the landing mask, so an operator sees
+/// which link and which ranks are the problem. Knob off (no drain) is always
+/// admitted: nothing fetches.
+fn engram_start_guard<T: Transport>(intake_landing: u8, transport: &T, engram: Option<&EngramDrain>) -> Result<()> {
+    if engram.is_none() { return Ok(()); }
+    ensure!(intake_landing == 0 || transport.has_engram_host_landing(),
+        "{}=1 needs a host-intake link (CUTEAFD_SPARK_INTAKE=pinned or host) or a dedicated host-landing \
+         Engram session set; this link lands ranks {:#b} in GPU memory",
+        cuteafd_loader::ENGRAM_RDMA_ENV, intake_landing);
+    Ok(())
+}
+
 /// A link's persistent exchange: the engine side of the worker.
 pub(crate) struct Waves<'a> {
     library: &'a NativeLibrary,
@@ -1423,11 +1445,13 @@ impl<'a> Waves<'a> {
         arenas: Vec<StagingArena>, timing: bool, storage: std::rc::Rc<ExchangeStorage<'a>>,
         engram: Option<EngramDrain>) -> Result<Self> {
         let _scope = cuteafd_ffi::memory_ledger::scope("spark-intake");
+        // A GPU-landing rank would land a fetch's rows in a wave's device
+        // slot; refuse the knob-on start instead of failing every fetch.
+        // A transport with a dedicated host-landing Engram
+        // session set is exempt — its fetches never touch a wave's device slot,
+        // so the MoE links keep GPUDirect.
+        engram_start_guard(intake.landing, &transport, engram.as_ref())?;
         if let Some(drain) = &engram {
-            // A GPU-landing rank would land a fetch's rows in a wave's device
-            // slot; refuse the knob-on start instead of failing every fetch.
-            ensure!(intake.landing == 0, "{}=1 needs a host-intake link (CUTEAFD_SPARK_INTAKE=pinned or host); this \
-                link lands ranks {:#b} in GPU memory", cuteafd_loader::ENGRAM_RDMA_ENV, intake.landing);
             transport.ensure_engram_frame_fits(drain.frame_rows)
                 .with_context(|| format!("{}={}", cuteafd_loader::ENGRAM_FRAME_ROWS_ENV, drain.frame_rows))?;
         }

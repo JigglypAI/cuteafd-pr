@@ -60,6 +60,12 @@ fn poll_quantum(rows: &[ExpertProtocolV2RowDescriptor]) -> std::time::Duration {
 
 pub struct SparkExperts {
     clients: LocalTp4Client,
+    /// A second session set per rank that always
+    /// receives in host memory, used exclusively by the kind-5 Engram fetch
+    /// path. `None` until [`Self::enable_engram_host_landing`]; the MoE
+    /// `clients` keep their GPU landing, so enabling Engram RDMA no longer
+    /// strips GPUDirect from every MoE link.
+    engram_clients: Option<LocalTp4Client>,
     executors: Vec<u64>,
     capacity: u32,
     max_frame_bytes: usize,
@@ -149,6 +155,7 @@ impl SparkExperts {
         clients.set_capacity(capacity);
         Ok(Self {
             clients,
+            engram_clients: None,
             executors: executors.to_vec(),
             capacity,
             max_frame_bytes: config.max_frame_bytes,
@@ -186,11 +193,61 @@ impl SparkExperts {
     /// first. The workers already serve each QP's requests in post order.
     pub fn set_max_waves(&mut self, waves: usize) -> Result<()> {
         ensure!(self.open_waves.is_empty(), "cannot change wave admission with waves in flight");
-        self.clients.set_max_waves(waves)
+        self.clients.set_max_waves(waves)?;
+        // The Engram client's reply ring is sized by the same admitted wave
+        // count, so it must move with the MoE client's.
+        if let Some(engram) = &mut self.engram_clients { engram.set_max_waves(waves)?; }
+        Ok(())
     }
     pub fn max_waves(&self) -> usize { self.clients.max_waves() }
     /// The response deadline every wave is held to.
     pub fn timeout(&self) -> std::time::Duration { self.clients.timeout() }
+
+    /// Create the dedicated host-landing session
+    /// set the kind-5 Engram fetch path uses, so `CUTEAFD_ENGRAM_RDMA=1` no
+    /// longer needs a host-intake link (which strips GPUDirect from every MoE
+    /// link, 25.3 -> 12.9 GB/s). One QP per rank, `landing = None` for its
+    /// whole life: a kind-5 reply is read from host memory, never from a wave's
+    /// device slot.
+    ///
+    /// Callable only before [`Self::bootstrap`]: a second session set cannot be
+    /// added once the first one's rings are registered. It mirrors the MoE
+    /// client's peers, config, execution lane, capacity and admitted wave count
+    /// (so its reply ring is sized by the same numbers — no new constant), and
+    /// takes the terminal contract when the MoE client already has it.
+    ///
+    /// It deliberately does NOT copy the MoE client's ModelAdmission endpoint:
+    /// a worker refuses a second live lease of one endpoint index, and the
+    /// Engram client's own admission picks a free endpoint of the same shape.
+    pub fn enable_engram_host_landing(&mut self) -> Result<()> {
+        ensure!(self.engram_clients.is_none(), "the Engram host-landing session set is already enabled");
+        ensure!(self.open_waves.is_empty(), "cannot enable the Engram host-landing session set with waves in flight");
+        ensure!(!self.clients.sessions_open(), "the Engram host-landing session set must be enabled before bootstrap");
+        let mut engram = LocalTp4Client::new_ranks(self.clients.peers().to_vec(), self.clients.config().clone(),
+            self.clients.execution_lane());
+        engram.set_capacity(self.capacity);
+        engram.set_max_waves(self.clients.max_waves())?;
+        if self.clients.terminal_owned() { engram.enable_terminal_ownership()?; }
+        // `landing` stays `vec![None; world]` from `new_ranks`: host landing for
+        // this client's whole life. `set_gpu_landing`/`set_landing` act on
+        // `self.clients` only and must never touch this set.
+        self.engram_clients = Some(engram);
+        Ok(())
+    }
+
+    /// Whether the dedicated host-landing Engram session set exists, so a
+    /// GPU-landing link may serve kind-5 fetches without a host-intake link.
+    pub fn has_engram_host_landing(&self) -> bool { self.engram_clients.is_some() }
+
+    /// The client the kind-5 Engram path posts on: the dedicated host-landing
+    /// set when it exists, else the MoE client (the pre-fix behaviour, legal
+    /// only on a host-intake link).
+    fn engram(&mut self) -> &mut LocalTp4Client {
+        self.engram_clients.as_mut().unwrap_or(&mut self.clients)
+    }
+    fn engram_ref(&self) -> &LocalTp4Client {
+        self.engram_clients.as_ref().unwrap_or(&self.clients)
+    }
 
     /// Startup/test-only observation of already bootstrapped coordinator storage.
     pub fn allocation_census(&self) -> crate::TransportAllocationCensus {
@@ -208,7 +265,7 @@ impl SparkExperts {
     pub fn fetch_engram(&mut self, owner_rank: usize, request: &ExpertProtocolV2Request,
         deadline: std::time::Duration) -> Result<Vec<u8>> {
         ensure!(self.open_waves.is_empty(), "an engram fetch needs the connection with no wave in flight");
-        self.clients.fetch_single_rank(owner_rank, request, deadline)
+        self.engram().fetch_single_rank(owner_rank, request, deadline)
     }
 
     /// Post every `(owner_rank, request)` first, then reap them together, so a
@@ -220,27 +277,27 @@ impl SparkExperts {
             return jobs.iter().map(|_| Err(anyhow::anyhow!(
                 "an engram fetch needs the connection with no wave in flight"))).collect();
         }
-        self.clients.fetch_engram_batch(jobs, deadline)
+        self.engram().fetch_engram_batch(jobs, deadline)
     }
 
     /// Whether `rank` can take an Engram fetch now (no wave in flight, a live
     /// host-landing session with a free reply slot); also reaps stale fetch
     /// entries (`LocalTp4Client::reap_engram`).
     pub fn engram_rank_free(&mut self, rank: usize) -> bool {
-        self.open_waves.is_empty() && self.clients.engram_rank_free(rank)
+        self.open_waves.is_empty() && self.engram().engram_rank_free(rank)
     }
 
     /// The reply-ring slots `rank` has free for a
     /// drain batch (0 with a wave in flight).
     pub fn engram_rank_slots(&mut self, rank: usize) -> usize {
         if !self.open_waves.is_empty() { return 0; }
-        self.clients.engram_rank_slots(rank)
+        self.engram().engram_rank_slots(rank)
     }
 
     /// The check that one frame of `frame_rows` Engram row ids fits every
     /// rank's reply slot (run when the knob-on drain is installed).
     pub fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {
-        self.clients.ensure_engram_frame_fits(frame_rows)
+        self.engram_ref().ensure_engram_frame_fits(frame_rows)
     }
     /// Immutable metadata returned by the workers' completed persistent bootstrap.
     pub fn installed_grouping(&self) -> Result<Vec<crate::worker_selection::InstalledExpertGrouping>> {
@@ -260,7 +317,12 @@ impl SparkExperts {
         ensure!(shape.row_count <= self.capacity,
             "Spark bootstrap request of {} rows exceeds the transport's {}-row capacity",
             shape.row_count, self.capacity);
-        self.clients.bootstrap(shape)
+        self.clients.bootstrap(shape)?;
+        // The dedicated host-landing set bootstraps with the
+        // same shape, so its rings are sized by the same numbers and its
+        // sessions reopen with host landing after a reset.
+        if let Some(engram) = &mut self.engram_clients { engram.bootstrap(shape)?; }
+        Ok(())
     }
     /// Physical rank world bound before any connection.
     pub fn world(&self) -> SparkWorld { self.world }
@@ -268,6 +330,7 @@ impl SparkExperts {
     /// intake owners use `reset_drained` after dropping every detached ticket.
     pub fn reset_connections(&mut self) {
         self.clients.reset();
+        if let Some(engram) = &mut self.engram_clients { engram.reset(); }
     }
 
     /// Checks that cancelled detached waves no longer have live receivers.
@@ -284,6 +347,7 @@ impl SparkExperts {
     pub fn reset_drained(&mut self) -> Result<()> {
         self.require_drained_reset()?;
         self.clients.reset();
+        if let Some(engram) = &mut self.engram_clients { engram.reset(); }
         self.open_waves.clear();
         self.wave_sequence = 0;
         Ok(())
@@ -292,14 +356,29 @@ impl SparkExperts {
     /// Opt-in owner contract for a terminal engine. Error paths retain pending
     /// slots instead of resetting them before queued CUDA consumers drain.
     pub fn enable_terminal_ownership(&mut self) -> Result<()> {
-        self.clients.enable_terminal_ownership()
+        self.clients.enable_terminal_ownership()?;
+        // The Engram session set is a second owner of QPs and
+        // must quiesce/release with the MoE set, or it leaks them.
+        if let Some(engram) = &mut self.engram_clients { engram.enable_terminal_ownership()?; }
+        Ok(())
     }
     #[cfg(test)]
     pub(super) fn terminal_ready_for_test(&self) -> bool { self.clients.terminal_ready_for_test() }
     pub fn terminal_owned(&self) -> bool { self.clients.terminal_owned() }
-    pub fn terminal_released(&self) -> bool { self.clients.terminal_released() }
-    pub fn terminal_quiesce(&mut self) -> Result<()> { self.clients.terminal_quiesce() }
-    pub fn terminal_release(&mut self) -> Result<()> { self.clients.terminal_release() }
+    pub fn terminal_released(&self) -> bool {
+        self.clients.terminal_released()
+            && self.engram_clients.as_ref().is_none_or(LocalTp4Client::terminal_released)
+    }
+    pub fn terminal_quiesce(&mut self) -> Result<()> {
+        let first = self.clients.terminal_quiesce();
+        let second = self.engram_clients.as_mut().map_or(Ok(()), |engram| engram.terminal_quiesce());
+        first.and(second)
+    }
+    pub fn terminal_release(&mut self) -> Result<()> {
+        let first = self.clients.terminal_release();
+        let second = self.engram_clients.as_mut().map_or(Ok(()), |engram| engram.terminal_release());
+        first.and(second)
+    }
 
     /// Receive each rank's response payloads straight into its device range
     /// (`planes[rank]`, registered with the NIC over dma-buf) from the next
@@ -314,6 +393,10 @@ impl SparkExperts {
     /// planes are written from its dispatch until its receive returns; the
     /// caller must not read them before that, and must finish every read
     /// (including queued GPU work) before dispatching the next wave.
+    ///
+    /// This sets the MoE client's landing only. The dedicated
+    /// Engram session set keeps `landing = None` for its whole life — a kind-5
+    /// reply is read from host memory, so it must never land in a device slot.
     pub unsafe fn set_gpu_landing(&mut self, planes: Option<Vec<DeviceLanding>>) -> Result<()> {
         let world = self.world_size();
         let landing = match planes {
@@ -654,6 +737,51 @@ impl Drop for SparkExpertPending<'_, '_> {
 mod tests {
     use super::*;
     use crate::{VerbsHostProtocolV2ResponseChunk, VerbsHostProtocolV2ResponsePayload};
+
+    /// The dedicated Engram session set keeps host
+    /// landing while the MoE client keeps its GPU landing, and the kind-5 path
+    /// reads the Engram client's ring, not the MoE one.
+    ///
+    /// This is a WIRING test: the container has no live RoCE worker, so no QP
+    /// can be opened and `engram_rank_free`/`engram_rank_slots` cannot be
+    /// exercised against a real ring. The landing invariant is asserted on the
+    /// two constructed clients' landing vectors, and the routing is pinned on
+    /// the source — the same precedent an earlier Engram fix used for two of its
+    /// tests, stated rather than pretended.
+    #[test]
+    fn the_engram_session_set_keeps_host_landing_while_the_moe_set_keeps_its_gpu_landing() -> Result<()> {
+        let peers = ["127.0.0.1:19441".parse()?, "127.0.0.1:19442".parse()?];
+        let config = TcpTransportConfig { timing: false,
+            timeout: std::time::Duration::from_secs(1), max_frame_bytes: 200_000 };
+        let mut experts = SparkExperts::new_world(SparkWorld::canonical(2)?, &peers, 2, config, 0)?;
+        let landing = DeviceLanding { ptr: 0x1000, bytes: 4096, slot_bytes: 4096, placed: false };
+        // SAFETY: no session is ever opened in this test, so the range is never
+        // written; the pointer is a placeholder.
+        unsafe { experts.set_gpu_landing(Some(vec![landing, landing]))?; }
+        assert!(experts.clients.landing().iter().all(Option::is_some), "the MoE client keeps its GPU landing");
+        assert!(!experts.has_engram_host_landing(), "no Engram set before it is enabled");
+        experts.enable_engram_host_landing()?;
+        assert!(experts.has_engram_host_landing());
+        let engram = experts.engram_clients.as_ref().expect("the Engram session set exists");
+        assert!(engram.landing().iter().all(Option::is_none),
+            "the Engram set receives in host memory for its whole life");
+        assert!(experts.clients.landing().iter().all(Option::is_some),
+            "enabling the Engram set must not touch the MoE client's landing");
+        // A later GPU-landing change still never touches the Engram set.
+        // SAFETY: as above; no session is opened.
+        unsafe { experts.set_gpu_landing(None)?; }
+        assert!(experts.engram_clients.as_ref().unwrap().landing().iter().all(Option::is_none),
+            "set_gpu_landing must never touch the Engram set");
+        assert!(experts.enable_engram_host_landing().is_err(), "the Engram set is created once");
+        // The kind-5 path routes to the Engram client, not the MoE one.
+        let source = include_str!("roce.rs");
+        for call in ["self.engram().fetch_single_rank(", "self.engram().fetch_engram_batch(",
+            "self.engram().engram_rank_free(", "self.engram().engram_rank_slots(",
+            "self.engram_ref().ensure_engram_frame_fits("] {
+            assert!(source.contains(call), "the kind-5 path routes to the Engram client: {call}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn tp2_constructor_validates_real_peers_and_identities() -> Result<()> {

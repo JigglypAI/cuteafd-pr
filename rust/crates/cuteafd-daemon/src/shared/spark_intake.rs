@@ -1769,6 +1769,7 @@ impl<'a> SparkLink<'a> {
             Self::validate_admitted_bootstrap(admitted, request, staging, self.egress_enabled)?;
         }
         let (egress_enabled, egress_bytes, waves) = (self.egress_enabled, self.egress_bytes, self.slots());
+        let engram_enabled = self.engram.is_some();
         let transport = self.idle_transport()?;
         let mut registered = egress_bytes;
         if egress_enabled && egress_bytes == 0 {
@@ -1779,6 +1780,12 @@ impl<'a> SparkLink<'a> {
             tracing::info!(slot_bytes = bytes, slots = waves, min_bytes = EGRESS_MIN_BYTES,
                 registered_bytes = bytes * waves, "Spark registered request egress");
         }
+        // The kind-5 fetch path gets its own
+        // host-landing session set, so the MoE links keep GPUDirect. Created
+        // before bootstrap (a second session set cannot be added once the first
+        // one's rings are registered); `reset_connections` re-bootstraps both,
+        // so the Engram set reopens with the same host landing.
+        if engram_enabled { transport.enable_engram_host_landing()?; }
         transport.bootstrap(request)?;
         self.egress_bytes = registered;
         self.staging_bytes = staging;
