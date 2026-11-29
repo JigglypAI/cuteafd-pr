@@ -5,7 +5,7 @@ use cuteafd_loader::plan::families::step5::native;
 use crate::shared::memory::{device::{Allocation, Device, Event, Stream}, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader::families::qwen4::Qwen4KvCache;
+use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer};
 use cuteafd_loader::plan::{checkpoint::Checkpoint,
     families::step5::{Config, coordinator::{RankWeightLayout, WeightOperand}}};
@@ -235,7 +235,7 @@ pub(super) struct StageOwner<'a> {
     uploads: Vec<crate::shared::memory::HostAllocation<'a>>,
     upload_done: Vec<(Event<'a>, bool)>,
     compact: Option<CompactKv<'a>>,
-    kv_format: Qwen4KvCache,
+    kv_format: GqaPlaneKvLayout,
     stage: usize,
     rows: usize,
     cache_owner: std::cell::Cell<Option<usize>>,
@@ -250,7 +250,7 @@ impl<'a> StageOwner<'a> {
     pub(super) fn load(device: Device<'a>, programs: &'a Programs<'a>,
         checkpoint: &'a Checkpoint, stage: usize, rows: usize,
         rope: Rc<super::rope::TargetTables<'a>>, available: u64, reservations: &[u64],
-        arena: &Arena<'a>, stream: Rc<Stream<'a>>, kv_format: Qwen4KvCache,
+        arena: &Arena<'a>, stream: Rc<Stream<'a>>, kv_format: GqaPlaneKvLayout,
         contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract,
         weight_arena: &DeviceWeightArena<'a>) -> Result<Self> {
         let capacities = native::mtp_rows(rows)?;
@@ -281,7 +281,7 @@ impl<'a> StageOwner<'a> {
         // Tokens selected by earlier stages must survive reuse of shared scratch.
         metadata.extend(arena.planes(device, &sizes[4..],
             usize::try_from(native::mtp_scratch_core(rows, kv_format)?)? + stage * 256)?);
-        let compact = if kv_format == Qwen4KvCache::Fp8 {
+        let compact = if (match kv_format { GqaPlaneKvLayout::Fp8 => true, GqaPlaneKvLayout::Bf16 => false }) {
             // The stage planes are views of the rank's sequential scratch arena, so
             // the tag must describe that backing, not the predictor.
             Some(CompactKv::new(device, programs, rows, &[64],
@@ -886,7 +886,7 @@ mod tests {
         let programs = library.programs()?.with_manifest(std::path::Path::new(&std::env::var("CUTEAFD_PROGRAM_MANIFEST")?))?;
         let checkpoint = Checkpoint::open(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let cfg = Config::parse(&checkpoint)?;
-        let kv_format: Qwen4KvCache = std::env::var("CUTEAFD_STEP5_KV_CACHE")
+        let kv_format: GqaPlaneKvLayout = std::env::var("CUTEAFD_STEP5_KV_CACHE")
             .unwrap_or_else(|_| "bf16".into()).parse()?;
         let layout = cuteafd_loader::serving_capacity::step5::Step5CacheLayout::new(&cfg, 1, 1024, 3, 64, 64, kv_format)?;
         let mut cache = CacheRank::new(device, layout.clone(), 0, 1, 2, 1, usize::MAX)?;
@@ -982,7 +982,7 @@ mod tests {
         ensure!(checkpoint.snapshot.file_name().and_then(|s| s.to_str()) == manifest["snapshot"].as_str(),
             "MTP fixture checkpoint identity");
         let cfg = Config::parse(&checkpoint)?;
-        let kv_format: Qwen4KvCache = std::env::var("CUTEAFD_STEP5_KV_CACHE")
+        let kv_format: GqaPlaneKvLayout = std::env::var("CUTEAFD_STEP5_KV_CACHE")
             .unwrap_or_else(|_| "bf16".into()).parse()?;
         let layout = cuteafd_loader::serving_capacity::step5::Step5CacheLayout::new(&cfg, 1, 1024, 3, 64, 64, kv_format)?;
         let mut cache = CacheRank::new(device, layout.clone(), 0, 1, 2, 1, usize::MAX)?;
@@ -1136,7 +1136,7 @@ mod tests {
                         (e/n).sqrt()
                     }).fold(0f64, f64::max);
                     eprintln!("MTP pass={pass} stage={stage} {name} rel_l2={relative:.9e} max_abs={maximum:.9e} worst_row_rel_l2={worst:.9e}");
-                    if same_input && kv_format == Qwen4KvCache::Bf16 {
+                    if same_input && (match kv_format { GqaPlaneKvLayout::Bf16 => true, GqaPlaneKvLayout::Fp8 => false }) {
                         agreement &= relative <= 0.01 && worst <= 0.01;
                     }
                 }
@@ -1224,7 +1224,7 @@ mod tests {
     #[test]
     fn predictor_scratch_is_max_shared_and_only_tokens_survive_stage_reuse() -> Result<()> {
         for (rows, kv_format) in [1, 16, 64, 256, 4096].into_iter().flat_map(|rows|
-            [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8].into_iter().map(move |format| (rows, format))) {
+            [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8].into_iter().map(move |format| (rows, format))) {
             let metadata = native::mtp_metadata_planes(rows)?;
             assert!(metadata.iter().all(|n| *n >= 256));
             let input = native::plane_bytes(&planes(rows)?)?;

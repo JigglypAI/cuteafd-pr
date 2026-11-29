@@ -24,7 +24,7 @@ const SOURCE: [(&str, &str); 3] = [
 pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
-    #[arg(long, default_value = "fp8")] kv_cache: cuteafd_core::MlaCacheFormat,
+    #[arg(long, default_value = "fp8")] kv_cache: cuteafd_core::MlaKvLayout,
     /// Prefill unit rows for scoring chunks; unset uses the shared serving policy.
     #[arg(long)] prefill_rows: Option<usize>,
     /// Prefill units in flight while scoring; unset uses the shared serving policy.
@@ -1315,7 +1315,7 @@ mod tests {
         let parsed = crate::cli::Cli::try_parse_from(args)?;
         let crate::cli::Commands::KimiGolden(parsed) = parsed.command else { panic!("Kimi command"); };
         assert_eq!(parsed.last_layer, Some(3));
-        assert_eq!(parsed.kv_cache, cuteafd_core::MlaCacheFormat::Fp8);
+        assert_eq!(parsed.kv_cache, cuteafd_core::MlaKvLayout::Fp8);
         assert_eq!(parsed.split_device, None);
         use cuteafd_loader::placement::OnboardSetting;
         assert_eq!(parsed.rtx_expert_layers, OnboardSetting::Auto);
@@ -1331,7 +1331,7 @@ mod tests {
         assert_eq!((pair.device, pair.split_device), (0, Some(1)));
         let crate::cli::Commands::KimiGolden(bf16) = crate::cli::Cli::try_parse_from(
             args.into_iter().chain(["--kv-cache", "bf16"]))?.command else { panic!("Kimi command"); };
-        assert_eq!(bf16.kv_cache, cuteafd_core::MlaCacheFormat::Bf16);
+        assert_eq!(bf16.kv_cache, cuteafd_core::MlaKvLayout::Bf16);
         assert_eq!(parsed.reference_state.as_deref(), Some(Path::new("/state")));
         for flag in ["--last-layer", "--reference-state"] {
             let at = args.iter().position(|arg| *arg == flag).unwrap();
@@ -1884,7 +1884,7 @@ mod tests {
             cuteafd_loader::serving_capacity::spark_memory::serving_bytes().into_iter().max().unwrap_or(0),
             cuteafd_loader::families::kimi_k3::spark::reserve_bytes(6, 2, rows as u64)?)?;
         let admitted = admission::admit(admission::Inputs { vision: None, skip_routed_experts: false, expert_usage: false, cfg: &cfg, core: Default::default(),
-            resident_weight_limit: cuteafd_loader::placement::ResidentWeights::DEFAULT_LIMIT, cache_format: cuteafd_core::MlaCacheFormat::Bf16, gpus: [GpuBudget {
+            resident_weight_limit: cuteafd_loader::placement::ResidentWeights::DEFAULT_LIMIT, cache_format: cuteafd_core::MlaKvLayout::Bf16, gpus: [GpuBudget {
             capacity_bytes: 96 << 30, reserve_bytes: 2 << 30,
             baseline: cuteafd_loader::placement::Baseline::Measured { free_bytes: (96 << 30) - reserve } }; 2],
             devices: [0, 1], peer_access: true, spark_ranks: 6, attention: None, context: None, serving_context: cuteafd_loader::placement::planner::Context::pinned(1_048_576),

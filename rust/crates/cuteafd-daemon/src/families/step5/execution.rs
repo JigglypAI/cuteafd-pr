@@ -9,7 +9,7 @@ use crate::shared::{experts::{rtx::pair::{self, SubmissionScope}, staging::Route
         LaneOrder, LayerKernels, LayerProtocol, PipelineKernels}, hop::{HopLink, HopTicket}, TerminalState}, spark_intake::SparkLink};
 use anyhow::{ensure, Context, Result};
 use crate::shared::memory::weight_arena::DeviceWeightArena;
-use cuteafd_loader::families::qwen4::Qwen4KvCache;
+use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::{CuteafdDeviceBuffer, programs::Programs};
 use cuteafd_hostcache::copy::CopyEngine;
 use cuteafd_loader::{placement::{Hop, HopPoint, LayerMode}, plan::{checkpoint::Checkpoint,
@@ -120,7 +120,7 @@ struct NativeOwners<'a> {
 impl<'a> NativeOwners<'a> {
     fn load(programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         ownership: &ExecutionOwnership, devices: &[Device<'a>], rows: usize, span: usize, logits: usize,
-        count: usize, available: &[u64], reservations: &[u64], depth: usize, kv_format: Qwen4KvCache,
+        count: usize, available: &[u64], reservations: &[u64], depth: usize, kv_format: GqaPlaneKvLayout,
         plan: &NativePlan, weight_arenas: &[DeviceWeightArena<'a>]) -> Result<Self> {
         validate_rank_inventory(ownership.ranks(), &[devices.len(), available.len(), reservations.len()])?;
         ensure!(matches!(count, 1 | 92), "Step-5 native layer inventory");

@@ -1,6 +1,6 @@
 //! Exact context-only allocations shared by the Kimi planner and native owner.
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::MlaCacheFormat;
+use cuteafd_core::MlaKvLayout;
 use crate::placement::ContextBuffers;
 
 /// Runtime split choices share one captured executable and fixed device scalar.
@@ -135,13 +135,13 @@ pub struct ContextLayout {
 }
 
 /// Required names are format-specific: a BF16 package cannot admit FP8 context.
-pub fn program_names(format: MlaCacheFormat) -> Vec<String> {
+pub fn program_names(format: MlaKvLayout) -> Vec<String> {
     program_names_rows(format, ROWS)
 }
 
-pub fn program_names_rows(format: MlaCacheFormat, decode_rows: usize) -> Vec<String> {
+pub fn program_names_rows(format: MlaKvLayout, decode_rows: usize) -> Vec<String> {
     let cap = super::decode_capacity(decode_rows);
-    let tag = if format == MlaCacheFormat::Fp8 { "_fp8" } else { "" };
+    let tag = format.program_suffix();
     let mut names = vec!["kimik3_lse_combine2".into(), format!("kimik3_paged_staging_gather{tag}")];
     for head in [0, HEADS] { for tile in [8, 16] {
         names.push(format!("kimik3_mla_partial{tag}_h{head}_t{tile}_m{cap}"));
@@ -149,15 +149,15 @@ pub fn program_names_rows(format: MlaCacheFormat, decode_rows: usize) -> Vec<Str
     names
 }
 
-pub fn program_names_for_config(format: MlaCacheFormat, cfg: &super::config::KimiK3Config) -> Vec<String> {
+pub fn program_names_for_config(format: MlaKvLayout, cfg: &super::config::KimiK3Config) -> Vec<String> {
     program_names_for_config_rows(format, cfg, ROWS)
 }
 
-pub fn program_names_for_config_rows(format: MlaCacheFormat, cfg: &super::config::KimiK3Config, decode_rows: usize) -> Vec<String> {
+pub fn program_names_for_config_rows(format: MlaKvLayout, cfg: &super::config::KimiK3Config, decode_rows: usize) -> Vec<String> {
     variant_program_names(format, cfg.dsa.is_some(), decode_rows)
 }
 
-fn variant_program_names(format: MlaCacheFormat, dsa: bool, decode_rows: usize) -> Vec<String> {
+fn variant_program_names(format: MlaKvLayout, dsa: bool, decode_rows: usize) -> Vec<String> {
     if !dsa { return program_names_rows(format, decode_rows); }
     let cap = super::decode_capacity(decode_rows);
     let tag = format.program_suffix();
@@ -170,24 +170,24 @@ fn variant_program_names(format: MlaCacheFormat, dsa: bool, decode_rows: usize) 
 }
 
 impl ContextLayout {
-    pub fn from_manifest(manifest: &serde_json::Value, format: MlaCacheFormat,
+    pub fn from_manifest(manifest: &serde_json::Value, format: MlaKvLayout,
         max_context: usize, unit_rows: usize, metadata_banks: usize) -> Result<Self> {
         Self::from_variant(manifest, format, max_context, unit_rows, metadata_banks, false, ROWS)
     }
 
-    pub fn from_manifest_for_config(manifest: &serde_json::Value, format: MlaCacheFormat,
+    pub fn from_manifest_for_config(manifest: &serde_json::Value, format: MlaKvLayout,
         max_context: usize, unit_rows: usize, metadata_banks: usize,
         cfg: &super::config::KimiK3Config) -> Result<Self> {
         Self::from_manifest_for_config_rows(manifest, format, max_context, unit_rows, metadata_banks, cfg, ROWS)
     }
 
-    pub fn from_manifest_for_config_rows(manifest: &serde_json::Value, format: MlaCacheFormat,
+    pub fn from_manifest_for_config_rows(manifest: &serde_json::Value, format: MlaKvLayout,
         max_context: usize, unit_rows: usize, metadata_banks: usize,
         cfg: &super::config::KimiK3Config, decode_rows: usize) -> Result<Self> {
         Self::from_variant(manifest, format, max_context, unit_rows, metadata_banks, cfg.dsa.is_some(), decode_rows)
     }
 
-    fn from_variant(manifest: &serde_json::Value, format: MlaCacheFormat,
+    fn from_variant(manifest: &serde_json::Value, format: MlaKvLayout,
         max_context: usize, unit_rows: usize, metadata_banks: usize, dsa: bool, decode_rows: usize) -> Result<Self> {
         let decode_cap = super::decode_capacity(decode_rows);
         ensure!((1..=128).contains(&decode_rows)
@@ -329,7 +329,7 @@ impl ContextLayout {
 
 #[cfg(test)]
 pub(crate) fn add_manifest_programs(manifest: &mut serde_json::Value) {
-    for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+    for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
         for name in program_names(format) {
             let splits = 16;
             let bytes = if name.contains("_partial") {
@@ -423,7 +423,7 @@ mod tests {
     fn context_tiles_follow_complete_package_policy_without_changing_graphs_or_storage() -> Result<()> {
         let mut manifest = native_manifest(serde_json::json!([8, 16, 32, 48]));
         add_manifest_programs(&mut manifest);
-        let baseline = ContextLayout::from_manifest(&manifest, MlaCacheFormat::Bf16, 8192, 128, 3)?;
+        let baseline = ContextLayout::from_manifest(&manifest, MlaKvLayout::Bf16, 8192, 128, 3)?;
         for (rows, tile) in [(1, 8), (2, 8), (3, 8), (4, 16), (8, 16), (16, 16), (32, 16), (48, 16), (64, 16)] {
             assert_eq!(baseline.tiles().unwrap().tile(rows)?, tile);
             assert_eq!(baseline.tiles().unwrap().index(rows)?, usize::from(tile == 16));
@@ -435,7 +435,7 @@ mod tests {
             .filter(|program| program["name"].as_str().unwrap().contains("_partial")) {
             program["geometry"]["context_heads_per_tile"] = serde_json::json!(routes);
         }
-        let changed = ContextLayout::from_manifest(&manifest, MlaCacheFormat::Bf16, 8192, 128, 3)?;
+        let changed = ContextLayout::from_manifest(&manifest, MlaKvLayout::Bf16, 8192, 128, 3)?;
         for rows in 1..=64 { assert_eq!(changed.tiles().unwrap().tile(rows)?, routes[rows - 1]); }
         assert_eq!(baseline.decode(), changed.decode());
         assert_eq!(baseline.workspace(), changed.workspace());
@@ -446,11 +446,11 @@ mod tests {
             serde_json::json!(vec![4; 64]), serde_json::json!(vec!["8"; 64]), serde_json::json!(vec![8; 64])] {
             let mut broken = manifest.clone();
             broken["programs"][index]["geometry"]["context_heads_per_tile"] = bad;
-            assert!(ContextLayout::from_manifest(&broken, MlaCacheFormat::Bf16, 8192, 128, 3).is_err());
+            assert!(ContextLayout::from_manifest(&broken, MlaKvLayout::Bf16, 8192, 128, 3).is_err());
         }
         let mut broken = manifest;
         broken["programs"][index]["geometry"]["heads_per_tile"] = 16.into();
-        assert!(ContextLayout::from_manifest(&broken, MlaCacheFormat::Bf16, 8192, 128, 3).is_err());
+        assert!(ContextLayout::from_manifest(&broken, MlaKvLayout::Bf16, 8192, 128, 3).is_err());
         Ok(())
     }
 
@@ -458,7 +458,7 @@ mod tests {
     fn named_runtime_allocations_equal_planner_context_charges() {
         let mut manifest = serde_json::json!({"programs":[]});
         add_manifest_programs(&mut manifest);
-        for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             for extent in [262_144, 524_288, 1_048_576] {
                 let layout = ContextLayout::from_manifest(&manifest, format, extent, 2752, 3).unwrap();
                 let buffers = layout.buffers();
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn k31_context_admits_selected_partials_and_exact_candidate_owners() -> Result<()> {
-        for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             let scratch = ROWS * HEADS * 16 * (512 * 2 + 4);
             let entries = variant_program_names(format, true, ROWS).into_iter().map(|name| {
                 let begin = if name.contains("_h0_") { 0 } else { HEADS };
@@ -555,16 +555,16 @@ mod tests {
     fn context_manifest_is_format_specific_and_fails_closed() {
         let mut manifest = serde_json::json!({"programs":[]});
         add_manifest_programs(&mut manifest);
-        for name in program_names(MlaCacheFormat::Fp8) {
+        for name in program_names(MlaKvLayout::Fp8) {
             let mut bad = manifest.clone();
             bad["programs"].as_array_mut().unwrap().retain(|p| p["name"] != name);
-            assert!(ContextLayout::from_manifest(&bad, MlaCacheFormat::Fp8, 1024, 64, 1)
+            assert!(ContextLayout::from_manifest(&bad, MlaKvLayout::Fp8, 1024, 64, 1)
                 .unwrap_err().to_string().contains(&name));
         }
         let mut bad = manifest.clone();
         bad["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "kimik3_mla_partial_fp8_h0_t8_m64")
             .unwrap()["scratch_bytes_at_capacity"]["scratch"] = 1.into();
-        assert!(ContextLayout::from_manifest(&bad, MlaCacheFormat::Fp8, 1024, 64, 1).is_err());
-        assert!(ContextLayout::from_manifest(&manifest, MlaCacheFormat::Fp8, usize::MAX, 64, 1).is_err());
+        assert!(ContextLayout::from_manifest(&bad, MlaKvLayout::Fp8, 1024, 64, 1).is_err());
+        assert!(ContextLayout::from_manifest(&manifest, MlaKvLayout::Fp8, usize::MAX, 64, 1).is_err());
     }
 }

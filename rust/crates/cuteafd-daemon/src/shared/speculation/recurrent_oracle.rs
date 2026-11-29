@@ -41,7 +41,7 @@ fn installed_inkling_recurrent_forward_matches_real_weight_reference()->Result<(
     let layout=source.rank(0,1,0)?;
     let weights=Weights::load(device,&source,layout,stream.raw)?;
     let runtime=RecurrentRuntimeLayout::new(&source.config,1,1,2048,2048,4096,library.sm_count()? as usize,
-        cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,0,1,0)?;
+        cuteafd_core::GqaPlaneKvLayout::Bf16,0,1,0)?;
     let native=ProgramsForRank::load(&programs,&weights,&source.config,&runtime,device)?;
     let rank=Rank::allocate(weights,Rc::clone(&stream),source.config.clone(),runtime,native)?;
     let target=Checkpoint::open_for_role(&snapshot,"recurrent-oracle-target",|name|
@@ -92,8 +92,8 @@ fn installed_inkling_recurrent_head_baseline() -> Result<()> {
     use super::recurrent_head::HeadStage;
     use crate::{families::inkling2::{layers::Kernels, weights::{ProjectionWeight, TargetWeights}},
         shared::memory::device::Event};
-    use cuteafd_loader::{families::inkling2::{Inkling2Config, InklingKvCache,
-        weight_layout::{CoordinatorWeights, HEAD}}};
+    use cuteafd_loader::{families::inkling2::{Inkling2Config, weight_layout::{CoordinatorWeights, HEAD}}};
+    use cuteafd_core::GqaRowKvLayout;
 
     let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?);
     let mode = std::env::var("CUTEAFD_TEST_CORE_VIEW")?.parse::<CoreView>()?;
@@ -108,7 +108,7 @@ fn installed_inkling_recurrent_head_baseline() -> Result<()> {
     let weights = Weights::load(device, &source, source.rank(0, 1, 0)?, stream.raw)?;
     let config = &source.config;
     let runtime = RecurrentRuntimeLayout::new(config, 64, 64, 512, 2048, 4096,
-        library.sm_count()? as usize, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, 0, 1, 0)?;
+        library.sm_count()? as usize, cuteafd_core::GqaPlaneKvLayout::Bf16, 0, 1, 0)?;
     let native = ProgramsForRank::load(&programs, &weights, config, &runtime, device)?;
     let rank = Rank::allocate(weights, Rc::clone(&stream), config.clone(), runtime, native)?;
 
@@ -120,7 +120,7 @@ fn installed_inkling_recurrent_head_baseline() -> Result<()> {
     let stored = layout.stored_head().unwrap_or(config.padded_vocab);
     let f32_stage = Allocation::new(device, 64*stored*4, Tag::drafter_workspace("head-bench/f32"))?;
     let bf16_stage = Allocation::new(device, 64*stored*2, Tag::drafter_workspace("head-bench/bf16"))?;
-    let mut kernels = Kernels::bind(&programs, InklingKvCache::Bf16)?;
+    let mut kernels = Kernels::bind(&programs, GqaRowKvLayout::Bf16)?;
     let fp8_bytes = layout.fp8_scratch(&serde_json::from_slice(&std::fs::read(&manifest)?)?, 64, 64)?;
     kernels.bind_compact(&programs, Rc::clone(&stream), &layout, 64, 64, fp8_bytes)?;
 

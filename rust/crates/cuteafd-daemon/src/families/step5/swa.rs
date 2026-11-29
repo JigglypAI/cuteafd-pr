@@ -10,7 +10,7 @@ use super::{
 use crate::shared::memory::device::{Allocation, Device, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader::families::qwen4::Qwen4KvCache;
+use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::{
     programs::{Program, Programs, Scalar},
     CuteafdDeviceBuffer,
@@ -149,7 +149,7 @@ const DEFS: [(&str, &[&str], &[u8]); 12] = [
 ];
 
 struct SwaWeights<'a> {
-    kv_format: Qwen4KvCache,
+    kv_format: GqaPlaneKvLayout,
     rope: std::rc::Rc<TargetTables<'a>>,
     attention_rope: std::rc::Rc<crate::shared::rope::Table<'a>>,
     layer: usize,
@@ -209,7 +209,7 @@ impl<'a> SwaLayer<'a> {
         rope: Option<std::rc::Rc<TargetTables<'a>>>,
         available: u64,
         reservations: &[u64],
-        kv_format: Qwen4KvCache,
+        kv_format: GqaPlaneKvLayout,
     ) -> Result<Self> {
         Self::load_weights_in(device, programs, checkpoint, layer_id, rows, rope, available,
             reservations, kv_format, None)
@@ -218,7 +218,7 @@ impl<'a> SwaLayer<'a> {
     pub(super) fn load_weights_in(
         device: Device<'a>, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         layer_id: usize, rows: usize, rope: Option<std::rc::Rc<TargetTables<'a>>>,
-        available: u64, reservations: &[u64], kv_format: Qwen4KvCache,
+        available: u64, reservations: &[u64], kv_format: GqaPlaneKvLayout,
         weight_arena: Option<&DeviceWeightArena<'a>>,
     ) -> Result<Self> {
         Self::load_layout(device, programs, checkpoint, layer_id, rows, rope, available,
@@ -237,7 +237,7 @@ impl<'a> SwaLayer<'a> {
         rank: usize,
         arena: &Arena<'a>,
         ownership: &cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership,
-        kv_format: Qwen4KvCache,
+        kv_format: GqaPlaneKvLayout,
         native_scratch: Option<std::rc::Rc<super::native::NativeScratch<'a>>>,
         contract: &CoordinatorContract, layout: &RankWeightLayout,
         weight_arena: &DeviceWeightArena<'a>,
@@ -252,7 +252,7 @@ impl<'a> SwaLayer<'a> {
     pub(super) fn for_mtp_stage(
         device: Device<'a>, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         stage: usize, rows: usize, rope: std::rc::Rc<TargetTables<'a>>,
-        available: u64, reservations: &[u64], arena: &Arena<'a>, kv_format: Qwen4KvCache,
+        available: u64, reservations: &[u64], arena: &Arena<'a>, kv_format: GqaPlaneKvLayout,
         contract: &CoordinatorContract,
         weight_arena: &DeviceWeightArena<'a>,
     ) -> Result<Self> {
@@ -275,7 +275,7 @@ impl<'a> SwaLayer<'a> {
         heads: usize,
         include_dense: bool,
         arena: Option<(&Arena<'a>, usize)>,
-        kv_format: Qwen4KvCache,
+        kv_format: GqaPlaneKvLayout,
         native_scratch: Option<std::rc::Rc<super::native::NativeScratch<'a>>>,
         contract: Option<&CoordinatorContract>,
         weight_arena: Option<&DeviceWeightArena<'a>>,
@@ -283,7 +283,7 @@ impl<'a> SwaLayer<'a> {
         let name = |full: &str| {
             let name = if heads == 32 { full.replacen("step5_", "step52_", 1) }
                 else { full.to_owned() };
-            if full == "step5_swa_attention" && kv_format == Qwen4KvCache::Fp8 {
+            if full == "step5_swa_attention" && (match kv_format { GqaPlaneKvLayout::Fp8 => true, GqaPlaneKvLayout::Bf16 => false }) {
                 format!("{name}_fp8")
             } else { name }
         };
@@ -438,8 +438,8 @@ impl<'a> SwaLayer<'a> {
         }
         let g = &programs.spec(&name("step5_swa_attention"))?.geometry;
         let stride = match kv_format {
-            Qwen4KvCache::Bf16 => kv,
-            Qwen4KvCache::Fp8 => kv_format.plane_record_bytes(heads / 16, 192),
+            GqaPlaneKvLayout::Bf16 => kv,
+            GqaPlaneKvLayout::Fp8 => kv_format.plane_record_bytes(heads / 16, 192),
         };
         ensure!(
             g["query_heads"] == heads
@@ -908,7 +908,7 @@ impl<'a> SwaLayer<'a> {
     }
 
     fn attend(&self, rows: usize) -> Result<()> {
-        ensure!(self.immutable.kv_format == Qwen4KvCache::Bf16, "SWA raw projection diagnostic requires BF16 reader");
+        ensure!(self.immutable.kv_format == GqaPlaneKvLayout::Bf16, "SWA raw projection diagnostic requires BF16 reader");
         self.attend_on(
             0,
             rows,
@@ -1143,7 +1143,7 @@ mod tests {
         );
         let mut chain = SwaLayer::load_layout(device, programs, checkpoint, layer, 513, None,
             u64::MAX, &[], RankWeightLayout::from_checkpoint(checkpoint, 0, 1)?, 64, true,
-            Some((arena, 0)), Qwen4KvCache::Bf16, None, None, None)?;
+            Some((arena, 0)), GqaPlaneKvLayout::Bf16, None, None, None)?;
         for (plane, data) in [
             (POSITIONS, (0..513i64).flat_map(i64::to_le_bytes).collect::<Vec<_>>()),
             (REQUESTS, vec![0; 513 * 4]),
@@ -1165,7 +1165,7 @@ mod tests {
             513,
             None,
             chain.admission.bytes - 1,
-            &[], cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)
+            &[], cuteafd_core::GqaPlaneKvLayout::Bf16)
         .is_err());
         assert!(chain.enqueue(514).is_err());
         let boundaries = [
@@ -1440,7 +1440,7 @@ mod tests {
             total,
             None,
             u64::MAX,
-            &[], cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)?;
+            &[], cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         let source = fixture(&root, &manifest, "r513_residual")?;
         let residual: Vec<u8> = source.iter().copied().cycle().take(total * H * 4).collect();
         device.run(|| library.copy_h2d(chain.input(), &residual))?;
@@ -1578,7 +1578,7 @@ mod tests {
             1,
             Some(std::rc::Rc::clone(&chain.immutable.rope)),
             u64::MAX,
-            &[], cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)?;
+            &[], cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         ensure!(
             std::rc::Rc::ptr_eq(&routed.immutable.rope, &chain.immutable.rope) && routed.ffn.is_none(),
             "SWA shared layer binding"

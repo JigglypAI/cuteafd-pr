@@ -1124,7 +1124,7 @@ mod tests {
             file.write_all_at(&bytes, tensor.byte_offset)?;
         }
         let layout = cfg.runtime_layout(Bf16Only, GlmDraftCapacity::new(1, 1, 3)?,
-            4096, 4096, 1, 0, cuteafd_core::MlaCacheFormat::Fp8)?;
+            4096, 4096, 1, 0, cuteafd_core::MlaKvLayout::Fp8)?;
         let source = Source::open(&snapshot)?;
         let device = Device { library: &library, id: 1 };
         let load = || device.run(|| {

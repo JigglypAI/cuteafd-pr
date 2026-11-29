@@ -91,8 +91,8 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     pool_tokens: Option<u64>,
     /// Immutable target and native predictor KV storage.
-    #[arg(long, default_value = "fp8")]
-    kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    #[arg(long, default_value_t = cuteafd_loader::plan::families::step5::DEFAULT_KV)]
+    kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[arg(long = "max-context-tokens", default_value = "auto", value_parser = crate::shared::context::parse_tokens::<u64>)]
     max_context: u64,
     /// Prefill unit rows (PLAN "Prefill contract"); a prefill call holds
@@ -1429,8 +1429,10 @@ mod tests {
         let mut args = args();
         args.validate()?;
         assert_eq!((args.max_context, args.max_sequences, args.mtp), (0, 16, 3));
-        assert_eq!(args.kv_cache, cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8);
+        assert_eq!(args.kv_cache, cuteafd_core::GqaPlaneKvLayout::Fp8);
         assert_eq!(cuteafd_loader::plan::layout::LayoutOptions::default().step5_kv, args.kv_cache);
+        // The storage-only cache report sizes the same records serve allocates.
+        assert_eq!(cuteafd_loader::serving_capacity::CacheOptions::default().step5_kv, args.kv_cache);
         for format in ["bf16", "fp8"] {
             let cli = crate::cli::Cli::try_parse_from(["cuteafd", "serve-step5", "--snapshot", "/m",
                 "--native-lib", "/lib.so", "--peers", "127.0.0.1:1,127.0.0.1:2,127.0.0.1:3,127.0.0.1:4",
@@ -1644,7 +1646,7 @@ fn step5_mtp_report_uses_the_predictor_head_and_cache() -> Result<()> {
     let (json, tensors) = step5_fixture("fp8");
     write_snapshot(root.path(), &json, &tensors, None);
     let cfg = Config::parse(&Checkpoint::open(root.path())?)?;
-    let cache = Step5CacheLayout::new(&cfg, 2, 8192, 3, 256, 256, Default::default())?;
+    let cache = Step5CacheLayout::new(&cfg, 2, 8192, 3, 256, 256, cuteafd_core::GqaPlaneKvLayout::Fp8)?;
     let state = &cache.ranks[0];
     let first = state.sliding.iter().find(|ring| ring.mtp).unwrap();
     let layout = mtp_layout(&[4, 2], 0, &cache, &plan(vec![owner(0, 1024)]), 2)?;

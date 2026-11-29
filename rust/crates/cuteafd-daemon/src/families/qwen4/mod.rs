@@ -61,8 +61,8 @@ pub(crate) struct EngineArgs {
     #[arg(long, default_value_t = 32_768)]
     pub pool_tokens: usize,
     /// Full-attention KV records (BF16 index keys in either format).
-    #[arg(long = "kv-cache", default_value_t = cuteafd_loader::families::qwen4::Qwen4KvCache::default())]
-    pub kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    #[arg(long = "kv-cache", default_value_t = cuteafd_core::GqaPlaneKvLayout::Fp8)]
+    pub kv_format: cuteafd_core::GqaPlaneKvLayout,
     /// Concrete serving prefix arena reservation; filled before engine loading.
     #[arg(skip)]
     pub planner_prefix_bytes: Option<u64>,
@@ -318,7 +318,7 @@ fn required_fp8_programs(args: &EngineArgs, decode_rows: usize) -> Vec<String> {
     let mut required = Vec::new();
     let decode_cap = if decode_rows <= engine::DECODE_ROWS { "m64" } else { "m128" };
     if args.fp8_decode {
-        let suffix = if args.kv_format == cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8 { "_kv_fp8" } else { "" };
+        let suffix = args.kv_format.program_suffix();
         for cap in [decode_cap, "m4096"] {
             required.extend([format!("qwen4_gdn_w8_{cap}"),
                 format!("qwen4_attn_producer_w8{suffix}_{cap}"), format!("qwen4_attn_o_w8_{cap}")]);
@@ -522,10 +522,10 @@ mod weight_representation_tests {
 
     #[test]
     fn kv_cache_defaults_to_fp8_and_keeps_explicit_bf16() {
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
-        assert_eq!(args(&[]).unwrap().kv_format, Qwen4KvCache::Fp8);
-        assert_eq!(args(&["--kv-cache", "bf16"]).unwrap().kv_format, Qwen4KvCache::Bf16);
-        assert_eq!(args(&["--kv-cache", "fp8"]).unwrap().kv_format, Qwen4KvCache::Fp8);
+        use cuteafd_core::GqaPlaneKvLayout;
+        assert_eq!(args(&[]).unwrap().kv_format, GqaPlaneKvLayout::Fp8);
+        assert_eq!(args(&["--kv-cache", "bf16"]).unwrap().kv_format, GqaPlaneKvLayout::Bf16);
+        assert_eq!(args(&["--kv-cache", "fp8"]).unwrap().kv_format, GqaPlaneKvLayout::Fp8);
         assert!(args(&["--kv-cache", "int8"]).is_err());
         assert!(args(&["--kv-format", "bf16"]).is_err());
     }

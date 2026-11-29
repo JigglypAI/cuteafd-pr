@@ -371,7 +371,7 @@ mod packed_tests {
         cfg.layers = 2;
         cfg.local = vec![true, false];
         let cache = super::super::cache::CacheBank::new(vec![stream.clone()], CacheLayout::new(&cfg, 2, 4)?, 0)?;
-        let mut unit = UnitOwner::new(stream.clone(), UnitLayout::serving_format(&cfg, 4, 128, Default::default(), 2)?)?;
+        let mut unit = UnitOwner::new(stream.clone(), UnitLayout::serving_format(&cfg, 4, 128, cuteafd_loader::families::inkling2::DEFAULT_KV, 2)?)?;
         let mut uploads = unit.uploads(&cfg, 2)?;
         let members = vec![
             PackedMember { sequence: 1, rows: 0..1, metadata: UnitMetadata::new(&cfg, 63..64, &[2], 4)? },

@@ -85,7 +85,7 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
             let sms = std::env::var("CUTEAFD_PUSH_SMS").ok()
                 .map(|sms| sms.parse::<u64>().context("CUTEAFD_PUSH_SMS")).transpose()?.unwrap_or(188);
             Some(shared::drafter_inventory(&cfg, &config, SEQUENCES, SEQUENCES, head, sms,
-                cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8)?)
+                cuteafd_core::GqaPlaneKvLayout::Fp8)?)
         }
         None => None,
     };
@@ -99,7 +99,7 @@ fn dump_max_group_plan_from_installed_headers() -> Result<()> {
     ];
     let (host_total, host_available) = cuteafd_loader::formats::mapped_preload::host_memory()?;
     let built = super::startup::admit(super::startup::Options { decode_graphs: true,
-        kv_cache: Default::default(), host: shared::HostInput { total: host_total, available: host_available, reserve: 8 << 30,
+        kv_cache: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV, host: shared::HostInput { total: host_total, available: host_available, reserve: 8 << 30,
             prefix_bytes: Some(0), prefix_entries: 0, media_bytes: Some(0), device_sampling: true },
         cfg: &cfg, core: &core,
         projections: cuteafd_loader::families::muse_spark::weight_layout::projections_with_manifest(

@@ -43,7 +43,7 @@ impl Family for Qwen35 {
             notes: vec!["0-Spark dense target; no router, experts, mHC, PLE or QSA indexer".into(),
                 "Transformers 5.13.0 reference: GDN SiLU, full-attention sigmoid; output_gate_type=swish is not a GQA gate selector".into(),
                 format!("BF16 full KV {} bytes/token; exact FP32 GDN + BF16 convolution state {} bytes/sequence or retained mark; native context {} tokens",
-                    cfg.full_kv_bytes_per_token(crate::families::qwen4::Qwen4KvCache::Bf16), cfg.recurrent_state_bytes(), cfg.max_context),
+                    cfg.full_kv_bytes_per_token(cuteafd_core::GqaPlaneKvLayout::Bf16), cfg.recurrent_state_bytes(), cfg.max_context),
                 "Native BF16/block-FP8 whole layers on one or two RTX ranks; exact owner-local KV/GDN, prefix marks and rank-local decode graphs. Head/context sharding needs native exports (#2133)".into()],
         };
         Ok(Box::new(Model { header, spec }))

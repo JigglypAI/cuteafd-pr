@@ -2,7 +2,7 @@
 use crate::shared::launch_grid::mla_wave_balanced_splits;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, Programs};
-use cuteafd_loader::families::hy4_flash::Hy4KvCache;
+use cuteafd_core::MlaKvLayout;
 
 #[derive(Clone, Copy)]
 pub(super) struct MlaSplitPlan {
@@ -91,7 +91,7 @@ pub(crate) struct Hy4ContextPrograms<'a> {
 /// Resolved, ABI-validated Hy4-flash coordinator AOT programs for one GPU rank.
 pub(crate) struct Hy4Programs<'a> {
     pub(crate) tp: usize,
-    pub(crate) kv_format: Hy4KvCache,
+    pub(crate) kv_format: MlaKvLayout,
     // iHC
     pub(crate) ihc_pre: Program<'a>,
     pub(crate) ihc_post: Program<'a>,
@@ -150,15 +150,15 @@ impl<'a> Hy4Programs<'a> {
     pub(crate) fn load(
         programs: &'a Programs<'a>,
         tp: usize,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         context_split: bool,
     ) -> Result<Self> {
         ensure!(matches!(tp, 1 | 2), "Hy4-flash programs support TP1 or TP2, got {tp}");
         ensure!(!context_split || tp == 2, "Hy4-flash ContextSplit programs require TP2");
         let prefix = if tp == 1 { "hy4f" } else { "hy4f2" };
         let kv = match kv_format {
-            Hy4KvCache::Bf16 => "bf16",
-            Hy4KvCache::Fp8 => "fp8",
+            MlaKvLayout::Bf16 => "bf16",
+            MlaKvLayout::Fp8 => "fp8",
         };
         let load = |suffix: &str, ptrs: &[&str]| -> Result<Program<'a>> {
             let name = format!("{prefix}_{suffix}");

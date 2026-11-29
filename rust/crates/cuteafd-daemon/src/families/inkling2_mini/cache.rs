@@ -371,7 +371,7 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
     type Placement = Placement;
 
     fn record_format(&self) -> &'static str {
-        self.bank.layout.kv_format.record_format()
+        cuteafd_loader::families::inkling2::record_format(self.bank.layout.kv_format)
     }
 
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {

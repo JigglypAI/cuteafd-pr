@@ -121,8 +121,9 @@ pub(crate) const SPARSE_TOPK: usize = 2112;
 /// width. Rows past it take the TMA GEMM, whose K order differs -- for the `_m64`
 /// programs that is the prefill route, for the `_m128` programs rows 65 to 128.
 const FP8_DECODE_ROWS: i32 = 64;
-/// FP8 latent record bytes (512 E4M3 + 4 FP32 group scales).
-pub(crate) const RECORD_BYTES: usize = 528;
+/// Latent record bytes ([`cuteafd_loader::families::glm5_flash::KV_LAYOUT`] NoPE: 512 E4M3 + 4
+/// FP32 group scales, 528 B).
+pub(crate) const RECORD_BYTES: usize = cuteafd_loader::families::glm5_flash::KV_LAYOUT.nope_record_bytes();
 
 /// The decode program capacity a step of `rows` rows runs: `m64`, or the wide `m128` past
 /// [`DECODE_ROWS`] rows.

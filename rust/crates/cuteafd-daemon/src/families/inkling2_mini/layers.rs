@@ -18,10 +18,8 @@ use cuteafd_ffi::{
     programs::Programs,
     CuteafdDeviceBuffer as Buffer,
 };
-use cuteafd_loader::families::inkling2_mini::{
-    execution::{residual_site, DECODE_TILE_ROWS, PREFILL_TILE_ROWS},
-    Inkling2MiniConfig, InklingKvCache, LoopVisit,
-};
+use cuteafd_loader::families::inkling2_mini::{execution::{residual_site, DECODE_TILE_ROWS, PREFILL_TILE_ROWS}, Inkling2MiniConfig, LoopVisit};
+use cuteafd_core::GqaRowKvLayout;
 use std::collections::BTreeMap;
 
 const HIDDEN: usize = 2304;
@@ -42,7 +40,7 @@ pub(crate) struct MiniKernels<'a> {
     local_decode_128: Option<Attention<'a>>,
     global_decode: Attention<'a>,
     global_decode_128: Option<Attention<'a>>,
-    kv_format: InklingKvCache,
+    kv_format: GqaRowKvLayout,
     producers: BTreeMap<String, Producer<'a>>,
     strided: BTreeMap<(usize, bool), cuteafd_ffi::fir_strided::Convolution<'a>>,
     replay: BTreeMap<(usize, bool), cuteafd_ffi::fir_replay::Convolution<'a>>,
@@ -61,11 +59,11 @@ pub(crate) fn select_decode_capacity(rows: usize) -> usize {
 }
 
 impl<'a> MiniKernels<'a> {
-    pub fn bind(programs: &'a Programs<'a>, kv_format: InklingKvCache) -> Result<Self> {
+    pub fn bind(programs: &'a Programs<'a>, kv_format: GqaRowKvLayout) -> Result<Self> {
         Self::bind_rows(programs, kv_format, 64)
     }
 
-    pub fn bind_rows(programs: &'a Programs<'a>, kv_format: InklingKvCache, decode_rows: usize) -> Result<Self> {
+    pub fn bind_rows(programs: &'a Programs<'a>, kv_format: GqaRowKvLayout, decode_rows: usize) -> Result<Self> {
         let load_128 = select_decode_capacity(decode_rows) == 128;
         let fir = [(HIDDEN, false), (KV_WIDTH, false), (KV_WIDTH, true)];
         let mut ops = Vec::new();
@@ -92,7 +90,7 @@ impl<'a> MiniKernels<'a> {
                 ops.push(Op::Norm { value, precision });
             }
             ops.push(Op::KvPack { precision, fp8: false });
-            if kv_format == InklingKvCache::Fp8 {
+            if (match kv_format { GqaRowKvLayout::Fp8 => true, GqaRowKvLayout::Bf16 => false }) {
                 ops.push(Op::KvPack { precision, fp8: true });
             }
         }
@@ -132,7 +130,7 @@ impl<'a> MiniKernels<'a> {
             Op::AttnCrossPairNorm { broadcast_dest: true },
             Op::AttnCrossPairNorm { broadcast_dest: false },
         ]);
-        let global_fp8 = kv_format == InklingKvCache::Fp8;
+        let global_fp8 = (match kv_format { GqaRowKvLayout::Fp8 => true, GqaRowKvLayout::Bf16 => false });
         for replay in [true, false] {
             ops.push(Op::AttnPrep {
                 local: true,
@@ -205,7 +203,7 @@ impl<'a> MiniKernels<'a> {
             ProjectionOutput::F32,
         )?;
 
-        let fp8 = kv_format == InklingKvCache::Fp8;
+        let fp8 = (match kv_format { GqaRowKvLayout::Fp8 => true, GqaRowKvLayout::Bf16 => false });
         Ok(Self {
             projections_bf16,
             projections_f32,
@@ -640,7 +638,7 @@ pub(crate) fn begin_visit<'a>(
     };
 
     // 3..7. Fused Q/R/Gate/Sinks/K/V projections + fused decode/verify AttnPrep (or parallel prefill path).
-    let fp8 = !local && k.kv_format == InklingKvCache::Fp8;
+    let fp8 = !local && (match k.kv_format { GqaRowKvLayout::Fp8 => true, GqaRowKvLayout::Bf16 => false });
     // 3. Fused attention-input projections: Q / R / Gate / K / V (BF16) and Sinks [+ k/v dynamic] (F32).
     if local {
         // SAFETY: disjoint retained input, weight, and output planes on ordered stream.

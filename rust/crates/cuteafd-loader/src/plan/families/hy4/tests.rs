@@ -1,7 +1,8 @@
 use super::*;
 use crate::families::hy4::execution::{CacheLayout, INDEX_PAGE_BYTES};
 use crate::families::hy4::weight_layout::target_arenas;
-use crate::families::hy4::{Hy4Config, Hy4KvCache, IndexCacheSchedule};
+use crate::families::hy4::{Hy4Config, IndexCacheSchedule};
+use cuteafd_core::MlaKvLayout;
 use crate::families::hy4_common::{core_split, PAGE_ROWS};
 use crate::placement::families::hy4::HY4 as HY4_EXECUTOR;
 use crate::placement::AttentionPlacement;
@@ -370,7 +371,7 @@ fn hy4_pages_only_cache_geometry_charges_21_full_indexers_and_zero_marks() {
         .cache_geometry(crate::serving_capacity::CacheOptions {
             coordinator_ranks: 1,
             attention_placement: None,
-            mla_kv: cuteafd_core::MlaCacheFormat::Bf16,
+            mla_kv: cuteafd_core::MlaKvLayout::Bf16,
             ..Default::default()
         })
         .unwrap()
@@ -389,14 +390,14 @@ fn hy4_pages_only_cache_geometry_charges_21_full_indexers_and_zero_marks() {
         .cache_geometry(crate::serving_capacity::CacheOptions {
             coordinator_ranks: 2,
             attention_placement: Some(AttentionPlacement::Context),
-            mla_kv: cuteafd_core::MlaCacheFormat::Fp8,
+            mla_kv: cuteafd_core::MlaKvLayout::Fp8,
             ..Default::default()
         })
         .unwrap()
         .unwrap();
     assert_eq!(geom_2x.logical_unit_rows, 2 * PAGE_ROWS as u64);
     assert_eq!(geom_2x.placement, crate::serving_capacity::KvPlacement::PartitionedContext);
-    let expected_rank = CacheLayout::new(Hy4KvCache::Fp8, 78, 21)
+    let expected_rank = CacheLayout::new(MlaKvLayout::Fp8, 78, 21)
         .unwrap()
         .persistent_unit_bytes()
         .unwrap();

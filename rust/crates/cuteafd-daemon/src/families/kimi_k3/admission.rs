@@ -71,7 +71,7 @@ pub(crate) struct Inputs<'a, const RANKS: usize = 2> {
     pub expert_usage: bool,
     pub cfg: &'a KimiK3Config,
     pub resident_weight_limit: ResidentWeights,
-    pub cache_format: cuteafd_core::MlaCacheFormat,
+    pub cache_format: cuteafd_core::MlaKvLayout,
     pub core: cuteafd_loader::families::kimi_k3::core::CoreInventory,
     pub gpus: [GpuBudget; RANKS],
     pub devices: [i32; RANKS],
@@ -266,7 +266,7 @@ impl<'a> Admission<'a> {
         ->Result<DeviceOwner<'a,super::draft_common::CommonDraft<'a>>> {
         use crate::shared::{speculation::block_dspark::DsparkDrafter,fp8_linear::{Fp8Scales,Fp8Rows},
             memory::weight_arena::DeviceWeightArena};
-        use cuteafd_loader::families::{glm5::draft_representation::GlmDraftRepresentation,qwen4::Qwen4KvCache};
+        use cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation;
         let target_projection=crate::shared::speculation::dflash::TargetProjection::from_bf16(
             !self.core.projections.contains_key("language_model.lm_head"));
         self.allocate_draft_with(device.id,|layout|device.own(|| {
@@ -1414,7 +1414,7 @@ pub(super) mod tests {
         println!("spark minimum_onboard={} max_four_expert_bytes={}", spark.minimum_rtx_layers()?,
             (0..6).map(|rank| spark.rank_bytes(rank, 4)).collect::<Result<Vec<_>>>()?.into_iter().max().unwrap());
         let context = std::env::var("CUTEAFD_KIMI_REPLAY_CONTEXT").ok().map(|v| v.parse::<usize>()).transpose()?.unwrap_or(1 << 20);
-        let draft = super::super::draft::Options { snapshot: path("CUTEAFD_KIMI_DRAFT")?, fp8: true, tp2_dflash: false, cache_format: cuteafd_core::MlaCacheFormat::Bf16, context_window: 0, draft_kv_cache: Default::default() }.layout(8, context, 188,1)?;
+        let draft = super::super::draft::Options { snapshot: path("CUTEAFD_KIMI_DRAFT")?, fp8: true, tp2_dflash: false, cache_format: cuteafd_core::MlaKvLayout::Bf16, context_window: 0, draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8 }.layout(8, context, 188,1)?;
         // Sealed program manifests and the failed card's post-module CUDA samples.
         // These are CPU arithmetic inputs, not a new hardware measurement.
         let scratch = NativeScratch { kda: 629_464_064, mla: [168_296_448, 101_056_512, 201_326_592] };
@@ -1537,7 +1537,7 @@ pub(super) mod tests {
     }
 
     fn inputs_for_ranks<const RANKS: usize>(cfg: &KimiK3Config) -> Inputs<'_, RANKS> {
-        Inputs { vision: None, skip_routed_experts: false, expert_usage: false, cfg, resident_weight_limit: ResidentWeights::DEFAULT_LIMIT, core: Default::default(), cache_format: cuteafd_core::MlaCacheFormat::Bf16, gpus: [GpuBudget { capacity_bytes: 96 << 30, reserve_bytes: 2 << 30,
+        Inputs { vision: None, skip_routed_experts: false, expert_usage: false, cfg, resident_weight_limit: ResidentWeights::DEFAULT_LIMIT, core: Default::default(), cache_format: cuteafd_core::MlaKvLayout::Bf16, gpus: [GpuBudget { capacity_bytes: 96 << 30, reserve_bytes: 2 << 30,
             baseline: Baseline::Measured { free_bytes: 96 << 30 } }; RANKS], devices: std::array::from_fn(|rank| rank as i32), peer_access: RANKS == 2, spark_ranks: 6,
             attention: (RANKS == 2).then_some(AttentionPlacement::Layers), context: None, serving_context: cuteafd_loader::placement::planner::Context::pinned(1 << 20), requested_pool: None, state_slots: 2, prefix_marks: 2, rows: 4096, lanes: 2, waves: 2, unit_rows: None,
             lane_layouts: vec![std::array::from_fn(|_| LaneLayout::for_ranks(
@@ -1583,7 +1583,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    fn context_layout(format: cuteafd_core::MlaCacheFormat) -> Result<cuteafd_loader::families::kimi_k3::context::ContextLayout> {
+    fn context_layout(format: cuteafd_core::MlaKvLayout) -> Result<cuteafd_loader::families::kimi_k3::context::ContextLayout> {
         let scratch = (64usize * 48 * 16 * 512 * 2).next_multiple_of(1024) + 64 * 48 * 16 * 4;
         let programs = cuteafd_loader::families::kimi_k3::context::program_names(format).into_iter()
             .map(|name| {
@@ -1601,7 +1601,7 @@ pub(super) mod tests {
     #[test]
     fn explicit_context_charges_one_parity_pool_and_whole_step_graphs() -> Result<()> {
         let cfg = cfg();
-        for format in [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8] {
+        for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
             let layout = context_layout(format)?;
             let mut i = inputs(&cfg);
             i.lanes = 1;
@@ -1649,7 +1649,7 @@ pub(super) mod tests {
         let mut i = inputs(&cfg);
         i.lanes = 1;
         i.lane_layouts.truncate(1);
-        i.cache_format = cuteafd_core::MlaCacheFormat::Fp8;
+        i.cache_format = cuteafd_core::MlaKvLayout::Fp8;
         i.attention = Some(AttentionPlacement::Context);
         let initial = context_layout(i.cache_format)?;
         i.context = Some(initial.clone());
@@ -1739,7 +1739,7 @@ pub(super) mod tests {
         let cfg = cfg();
         for case in 0..4 {
             let mut i = inputs(&cfg);
-            i.context = Some(context_layout(cuteafd_core::MlaCacheFormat::Fp8)?);
+            i.context = Some(context_layout(cuteafd_core::MlaKvLayout::Fp8)?);
             match case {
                 0 => i.attention = None,
                 1 => i.attention = Some(AttentionPlacement::Heads),
@@ -1852,11 +1852,11 @@ pub(super) mod tests {
     }
 
     fn draft_layout(slots: usize, sequences: usize, context: usize) -> DraftLayout {
-        draft_layout_with_cache(slots, sequences, context, cuteafd_core::MlaCacheFormat::Bf16)
+        draft_layout_with_cache(slots, sequences, context, cuteafd_core::MlaKvLayout::Bf16)
     }
 
     fn draft_layout_with_cache(slots: usize, sequences: usize, context: usize,
-        cache: cuteafd_core::MlaCacheFormat) -> DraftLayout {
+        cache: cuteafd_core::MlaKvLayout) -> DraftLayout {
         use cuteafd_loader::{formats::dflash::MlaDflashConfig,
             families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation}};
         let config = serde_json::json!({"architectures":["DFlash2DraftModel"], "hidden_size":7168,
@@ -1889,7 +1889,7 @@ pub(super) mod tests {
         for marks in [0, 1, 2] {
             let mut i = inputs_for_ranks::<1>(&cfg);
             i.core = core.clone();
-            i.cache_format = cuteafd_core::MlaCacheFormat::Fp8;
+            i.cache_format = cuteafd_core::MlaKvLayout::Fp8;
             i.rows = 2048; i.waves = 2; i.unit_rows = Some(1024); i.lanes = 1;
             i.state_slots = 2; i.prefix_marks = marks; i.requested_pool = Some(16384);
             i.serving_context = cuteafd_loader::placement::planner::Context::pinned(8192);
@@ -2044,7 +2044,7 @@ pub(super) mod tests {
             assert!(request(i).is_err());
         }
         let mut mixed = inputs(&cfg);
-        mixed.cache_format = cuteafd_core::MlaCacheFormat::Fp8;
+        mixed.cache_format = cuteafd_core::MlaKvLayout::Fp8;
         mixed.draft = Some(draft_layout(2, 2, 1048576));
         assert!(request(mixed).is_ok(), "draft cache records are independent of target records");
         let mut i = inputs(&cfg);
@@ -2120,7 +2120,7 @@ pub(super) mod tests {
         MemoryPolicy { kv_max: Some(100_000_000), ..Default::default() }.scoped(|| -> Result<()> {
             let automatic = request(inputs(&cfg))?;
             let derived = (192u64 << 30) / (cfg.mla_layers() as u64 * MLA_PAGE_ROWS as u64
-                * cuteafd_core::MlaCacheFormat::Bf16.record_bytes() as u64) * MLA_PAGE_ROWS as u64;
+                * cuteafd_core::MlaKvLayout::Bf16.record_bytes() as u64) * MLA_PAGE_ROWS as u64;
             assert_eq!(automatic.pool.maximum_tokens(), 100_000_000.min(derived));
             assert_eq!(automatic.pool.target(), 2 << 20);
             assert_eq!(automatic.pool.compiled_context(), 1 << 20);
@@ -2212,7 +2212,7 @@ pub(super) mod tests {
             i.resident_weight_limit = ResidentWeights(options.coordinator_budget_bytes);
             i.rows = rows; i.waves = waves; i.unit_rows = Some(unit);
             i.lanes = 1; i.state_slots = slots; i.prefix_marks = marks;
-            i.cache_format = cuteafd_core::MlaCacheFormat::Fp8;
+            i.cache_format = cuteafd_core::MlaKvLayout::Fp8;
             i.lane_layouts = vec![[LaneLayout::for_ranks(&cfg, rows, unit, context,
                 allocation::NativeScratch::from_manifest_for_ranks(&manifest, 1)?, 1)?]];
             i.fixed = vec![allocation::code_demand(0,
@@ -2349,7 +2349,7 @@ pub(super) mod tests {
         let context = 1_048_576;
         let capacity = cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES;
         let spark_bytes = 115_964_116_992;
-        use cuteafd_core::MlaCacheFormat;
+        use cuteafd_core::MlaKvLayout;
         let automatic = plan_input.plan_spark_count(&PlanOptions {
             vision: plan::MediaMode::Off,
             attention_placement: Some(AttentionPlacement::Layers),
@@ -2385,14 +2385,14 @@ pub(super) mod tests {
             >= cuteafd_core::memory_policy::AGENTIC_FLOOR_TOKENS);
         let mut refused = 0;
         for ((slots, prefix_slots, host_cache_bytes, entries, format, requested_pool), waves) in [
-            (16, Some(1), Some(0), 20, MlaCacheFormat::Fp8, None),
-            (8, None, Some(32 << 30), 20, MlaCacheFormat::Fp8, None),
-            (16, None, Some(8 << 30), 20, MlaCacheFormat::Fp8, None),
-            (8, None, Some(0), 20, MlaCacheFormat::Bf16, None),
+            (16, Some(1), Some(0), 20, MlaKvLayout::Fp8, None),
+            (8, None, Some(32 << 30), 20, MlaKvLayout::Fp8, None),
+            (16, None, Some(8 << 30), 20, MlaKvLayout::Fp8, None),
+            (8, None, Some(0), 20, MlaKvLayout::Bf16, None),
         ].into_iter().flat_map(|case| [2usize, 3, 4].map(move |waves| (case, waves)))
             // Reduced Spark scratch lets all automatic pools fit; retain an
             // explicitly infeasible pool to exercise the typed refusal path.
-            .chain([((8, None, Some(0), 20, MlaCacheFormat::Bf16, Some(1 << 30)), 3)]) {
+            .chain([((8, None, Some(0), 20, MlaKvLayout::Bf16, Some(1 << 30)), 3)]) {
             let shape = cuteafd_loader::serving_capacity::prefill_waves::prefill_shape(6,
                 Default::default(), cuteafd_loader::serving_capacity::prefill_waves::PrefillOverrides {
                     waves: Some(waves as u64), ..Default::default()
@@ -2583,7 +2583,7 @@ pub(super) mod tests {
         testing::write_kimi_snapshot(snapshot.path(), true);
         let plan_input = cuteafd_loader::plan::testing::BudgetedPlanInput::open(snapshot.path())?;
         let cfg = KimiK3Config::from_hf(&testing::kimi_k3_config())?;
-        for format in [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8] {
+        for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
             let mut lane_bytes = Vec::new();
             let mut cache_bytes = Vec::new();
             for context in [262_144, 524_288, 1_048_576] {
@@ -2660,7 +2660,7 @@ pub(super) mod tests {
         testing::write_kimi_snapshot(snapshot.path(), true);
         let plan_input = cuteafd_loader::plan::testing::BudgetedPlanInput::open(snapshot.path())?;
         let cfg = KimiK3Config::from_hf(&testing::kimi_k3_config())?;
-        for format in [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8] {
+        for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
             let mut i = inputs(&cfg);
             i.cache_format = format;
             i.serving_context = cuteafd_loader::placement::planner::Context::automatic(cfg.max_position as u64);
@@ -2830,7 +2830,7 @@ pub(super) mod tests {
     fn compact_cache_admission_and_owner_ranges_use_the_same_record() -> Result<()> {
         let cfg = cfg();
         for attention in [Some(AttentionPlacement::Layers), Some(AttentionPlacement::Heads)] {
-            for format in [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8] {
+            for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
                 let mut input = inputs(&cfg);
                 input.cache_format = format;
                 input.attention = attention;
@@ -2890,14 +2890,14 @@ pub(super) mod tests {
             let mut placement = owned.placement.clone();
             for invalid in [LayerMode::ContextSplit, LayerMode::Whole { gpu: 2, ffn: FfnMode::Split }] {
                 placement.layers[1].mode = invalid;
-                assert!(CacheLayout::new(&cfg, &placement, 0, cuteafd_core::MlaCacheFormat::Bf16).is_err());
+                assert!(CacheLayout::new(&cfg, &placement, 0, cuteafd_core::MlaKvLayout::Bf16).is_err());
             }
             placement = owned.placement.clone();
             for pool in [0, 65, u64::MAX] {
                 placement.pool_tokens = pool;
-                assert!(CacheLayout::new(&cfg, &placement, 0, cuteafd_core::MlaCacheFormat::Bf16).is_err());
+                assert!(CacheLayout::new(&cfg, &placement, 0, cuteafd_core::MlaKvLayout::Bf16).is_err());
             }
-            assert!(CacheLayout::new(&cfg, &owned.placement, 2, cuteafd_core::MlaCacheFormat::Bf16).is_err());
+            assert!(CacheLayout::new(&cfg, &owned.placement, 2, cuteafd_core::MlaKvLayout::Bf16).is_err());
             Ok(())
                 })
     }
@@ -3267,7 +3267,7 @@ pub(super) mod tests {
                 cfg: &truncated,
                 core: Default::default(),
                 resident_weight_limit: ResidentWeights::DEFAULT_LIMIT,
-                cache_format: cuteafd_core::MlaCacheFormat::Fp8,
+                cache_format: cuteafd_core::MlaKvLayout::Fp8,
                 gpus: [GpuBudget {
                     capacity_bytes: PRO_TOTAL_BYTES,
                     reserve_bytes: cuteafd_loader::placement::reserve::gpu("kimi_k3"),
@@ -3446,7 +3446,7 @@ fn paired_block_report_uses_the_draft_selector_rank() -> Result<()> {
         |parts, cols| { for (name, rows) in parts { shapes.borrow_mut().push(t(*name, "BF16", &[*rows, cols])); } Ok(()) })?;
     write_safetensors(&root.path().join("model.safetensors"), &shapes.into_inner());
     let options = super::draft::Options { snapshot: root.path().to_owned(), fp8: false, tp2_dflash: false,
-        cache_format: cuteafd_core::MlaCacheFormat::Bf16, context_window: 0, draft_kv_cache: Default::default() };
+        cache_format: cuteafd_core::MlaKvLayout::Bf16, context_window: 0, draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8 };
     let layout = options.layout(2, 64, 188, 1)?;
     let reported = draft_layout_report(&layout, 1, &[5, 2], &plan(vec![owner(0, 100), owner(1, 200)]))?;
     assert_eq!((reported.kind, reported.placement, reported.lead), (Kind::Dspark, Some(Placement::PairedBlock), Some(Rank::CudaRank(2))));

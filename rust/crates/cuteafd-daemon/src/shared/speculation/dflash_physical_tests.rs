@@ -1,7 +1,7 @@
 //! Header-driven real serving loads against the allocation-only CPU native DSO.
 use super::*;
-use cuteafd_loader::{families::glm5::draft_physical::GlmDflashPhysicalLayout,
-    families::qwen4::Qwen4KvCache, placement::planner::{CoordinatorDevices, Location}};
+use cuteafd_loader::{families::glm5::draft_physical::GlmDflashPhysicalLayout, placement::planner::{CoordinatorDevices, Location}};
+use cuteafd_core::GqaPlaneKvLayout;
 use std::{collections::BTreeMap, path::PathBuf};
 
 fn installed_snapshot(repo: &str) -> Result<PathBuf> {
@@ -81,7 +81,7 @@ fn arena_ordered_upload_receipt_uses_the_offset_zero_alias() -> Result<()> {
     let (drafter, records) = device.run(|| crate::shared::experts::rtx::dense::recording(||
         DflashDrafter::load_with(&library, &programs, crate::shared::speculation::dflash::TargetProjection::Native, snapshot, Vec::new(), stream.raw, 2, 1,
             vec![0; cfg.hidden * 2], false, representation, fp8_linear::Fp8Scales::Amax,
-            fp8_linear::Fp8Rows::W8a16, Qwen4KvCache::Bf16, |physical, name, bytes| {
+            fp8_linear::Fp8Rows::W8a16, GqaPlaneKvLayout::Bf16, |physical, name, bytes| {
                 assert_eq!(physical, 1);
                 let view = arena.view(name, bytes)?;
                 bound.push((name.to_owned(), view.buffer.ptr as usize - first.ptr as usize, view.buffer.bytes));
@@ -157,7 +157,7 @@ fn installed_standard_dflash_physical_layout_equals_serving_receipts() -> Result
         std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs":entries}))?)?;
         let programs = library.programs()?.with_manifest(&manifest)?;
         for (slots, sequences) in [(2, 1), (20, 16)] {
-            for kv in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+            for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
                 for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
                 for mode in [fp8_linear::Fp8Rows::W8a16, fp8_linear::Fp8Rows::Wide, fp8_linear::Fp8Rows::W8a8] {
                     let capacity = GlmDraftCapacity::new(slots, sequences, cfg.block)?;
@@ -255,7 +255,7 @@ fn installed_tp2_dflash_physical_layout_equals_both_rank_receipts() -> Result<()
         for lead in 0..2 {
             library.cuda_set_device(lead as i32)?;
             for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
-                for kv in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+                for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
                     let capacity = GlmDraftCapacity::new(20, 16, cfg.block)?;
                     let layouts = cuteafd_loader::placement::families::glm5_flash::drafter_tp2_inventory(
                         &snapshot, capacity, &[library.sm_count()? as u64; 2], representation,
@@ -330,7 +330,7 @@ fn native_tp2_gqa_cross_owner_restore_is_byte_exact() -> Result<()> {
         1, 65536, 65536)?);
     let cfg = DflashConfig::read(&snapshot)?;
     for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
-        for kv in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+        for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
             let draft = DflashDrafter::load_tp2(&library, &programs, crate::shared::speculation::dflash::TargetProjection::Native, &snapshot,
                 std::fs::read(snapshot.join("model.safetensors"))?, 2, 2, vec![0; cfg.hidden * 2],
                 true, representation, fp8_linear::Fp8Scales::Amax, fp8_linear::Fp8Rows::W8a16,
@@ -492,7 +492,7 @@ fn with_mla_arena_fixture_config(complete: bool, windows_only: bool, mut verify:
     let cfg = MlaDflashConfig::read(snapshot)?;
     write_safetensors(&snapshot.join("model.safetensors"), &cfg.tensor_shapes().iter()
         .map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
-    for cache in [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8] {
+    for cache in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
         for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
             if complete && representation != GlmDraftRepresentation::Fp8Only { continue; }
             let layout = if complete {
@@ -698,7 +698,7 @@ fn ml4_arena_requests_exactly_cover_real_loader_bindings() -> Result<()> {
     let source = super::super::weights::Source::open(root.path())?;
     let layout = native.runtime_layout(GlmDraftRepresentation::Bf16Only,
         GlmDraftCapacity::new(2, 1, 3)?, 8192, 16384, library.sm_count()?, 0,
-        cuteafd_core::MlaCacheFormat::Fp8)?;
+        cuteafd_core::MlaKvLayout::Fp8)?;
     let p = layout.program();
     let mut entries = [(6144, 256), (128, 6144)].into_iter().map(|(k, n)| serde_json::json!({
         "name":format!("draft_bf16_k{k}_n{n}"), "pointers":[{"name":"x"},{"name":"w"},{"name":"out"}],
@@ -846,7 +846,7 @@ fn mla_mount_and_push_bound_device_staging_to_step_bytes_and_free_before_return(
     let cfg = MlaDflashConfig::read(snapshot)?;
     write_safetensors(&snapshot.join("model.safetensors"), &cfg.tensor_shapes().iter()
         .map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
-    let cache = cuteafd_core::MlaCacheFormat::Fp8;
+    let cache = cuteafd_core::MlaKvLayout::Fp8;
     let peak_staging = |events: &[AllocationEvent], space: Space, owner: &str| -> (usize, usize) {
         let (mut cur, mut peak, mut allocs) = (0usize, 0usize, 0usize);
         for event in events {
@@ -1005,7 +1005,7 @@ fn mla_drafter_load_peak_and_weight_hash_on_gpu() -> Result<()> {
     };
     let sms = device.run(|| library.sm_count())?;
     let cap = GlmDraftCapacity::new(2, 1, native.block)?;
-    let cache = cuteafd_core::MlaCacheFormat::Fp8;
+    let cache = cuteafd_core::MlaKvLayout::Fp8;
 
     let hash_arena = |arena: &DeviceWeightArena<'_>, planned: &WeightArenaLayout| -> Result<String> {
         let mut views: Vec<_> = planned.views().iter().collect();

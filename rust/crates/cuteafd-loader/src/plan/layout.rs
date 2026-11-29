@@ -130,7 +130,7 @@ pub struct LayoutOptions {
     /// Muse Spark's lossless partial-reply cutoff (`--expert-partial-bf16-max-rows`).
     pub muse_partial_bf16_max_rows: usize,
     pub kimi_draft_fp8: bool,
-    pub mla_kv: cuteafd_core::MlaCacheFormat,
+    pub mla_kv: cuteafd_core::MlaKvLayout,
     /// Concurrent sequences; automatic active state slots equal concurrency.
     pub concurrency: u64,
     /// Exact diagnostic engine slots when they differ from active concurrency.
@@ -148,8 +148,8 @@ pub struct LayoutOptions {
     /// MiMo target rings (zero derives concurrency).
     pub mimo_rings: u64,
     /// Sliding/native-MTP ring storage, independent of the full-attention pool.
-    pub mimo_swa_kv: crate::families::mimo_v2::MimoKvCache,
-    pub mimo_full_kv: crate::families::mimo_v2::MimoKvCache,
+    pub mimo_swa_kv: cuteafd_core::MimoKvLayout,
+    pub mimo_full_kv: cuteafd_core::MimoKvLayout,
     /// MiMo Spark activation format, matching serving's --expert-input.
     pub mimo_expert_input: crate::families::mimo_v2::MimoExpertInput,
     /// Drafter batch override; absent uses the family serving default.
@@ -161,7 +161,7 @@ pub struct LayoutOptions {
     pub glmf_draft_representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
     pub glmf_draft_fp8_mode: u8,
     /// Shared GQA drafter rings, independent of target KV and weight precision.
-    pub draft_kv_cache: crate::families::qwen4::Qwen4KvCache,
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     pub draft_context_window: usize,
     /// Explicit MiMo DFlash context arena; does not widen its draft batch.
     pub draft_context_slots: Option<u64>,
@@ -181,11 +181,11 @@ pub struct LayoutOptions {
     /// Resident native drafter stages (zero disables optional native MTP).
     pub native_mtp_layers: usize,
     /// Qwen full-attention record format; index keys remain BF16.
-    pub dense_qwen_kv: crate::families::qwen4::Qwen4KvCache,
-    pub qwen_kv: crate::families::qwen4::Qwen4KvCache,
-    pub step5_kv: crate::families::qwen4::Qwen4KvCache,
-    pub muse_kv: crate::families::muse_spark::cache::MuseKvCache,
-    pub inkling_kv: crate::families::inkling2::InklingKvCache,
+    pub dense_qwen_kv: cuteafd_core::GqaPlaneKvLayout,
+    pub qwen_kv: cuteafd_core::GqaPlaneKvLayout,
+    pub step5_kv: cuteafd_core::GqaPlaneKvLayout,
+    pub muse_kv: cuteafd_core::GqaRowKvLayout,
+    pub inkling_kv: cuteafd_core::GqaRowKvLayout,
     /// Selected Qwen projection/head residency, matching serve-qwen4.
     pub qwen_representation: crate::families::qwen4::resident::Qwen4Representation,
     /// Qwen immutable attention scratch override.
@@ -340,7 +340,7 @@ impl Default for LayoutOptions {
             muse_drafter_snapshot: None,
             muse_partial_bf16_max_rows: crate::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
             kimi_draft_fp8: false,
-            mla_kv: Default::default(),
+            mla_kv: cuteafd_core::MlaKvLayout::Fp8,
             concurrency: 0,
             state_slots: None,
             glmf_mark_lanes: None,
@@ -350,14 +350,14 @@ impl Default for LayoutOptions {
             mimo_prefix_draft: false,
             mimo_rings: 0,
             mimo_swa_kv: crate::families::mimo_v2::MimoKvFormats::default().sliding,
-            mimo_full_kv: crate::families::mimo_v2::MimoKvCache::Int8,
+            mimo_full_kv: cuteafd_core::MimoKvLayout::Int8,
             mimo_expert_input: Default::default(),
             draft_sequences: None,
             tp2_dspark_experts: false,
             tp2_dflash: false,
             glmf_draft_representation: crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only,
             glmf_draft_fp8_mode: 0,
-            draft_kv_cache: crate::families::qwen4::Qwen4KvCache::Fp8,
+            draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8,
             draft_context_window: 0,
             draft_context_slots: None,
             decode_graphs: true,
@@ -367,11 +367,11 @@ impl Default for LayoutOptions {
             mimo_expert_manifest: None,
             context_tokens: 0,
             native_mtp_layers: 3,
-            dense_qwen_kv: crate::families::qwen4::Qwen4KvCache::Fp8,
-            qwen_kv: Default::default(),
-            step5_kv: crate::families::qwen4::Qwen4KvCache::Fp8,
-            muse_kv: Default::default(),
-            inkling_kv: Default::default(),
+            dense_qwen_kv: cuteafd_core::GqaPlaneKvLayout::Fp8,
+            qwen_kv: cuteafd_core::GqaPlaneKvLayout::Fp8,
+            step5_kv: crate::plan::families::step5::DEFAULT_KV,
+            muse_kv: crate::families::muse_spark::cache::DEFAULT_KV,
+            inkling_kv: crate::families::inkling2::DEFAULT_KV,
             qwen_representation: crate::families::qwen4::resident::Qwen4Representation {
                 fp8_projections: false, fp8_head: false },
             qwen_attention_plan_rows: None,
@@ -700,12 +700,12 @@ const fn gib(hundredths: u64) -> u64 {
     hundredths * GIB / 100
 }
 
-fn mimo_draft_prefix_bytes(config: &serde_json::Value, marks: u64, rings: u64, kv_cache: crate::families::qwen4::Qwen4KvCache) -> Result<(u64, u64), String> {
+fn mimo_draft_prefix_bytes(config: &serde_json::Value, marks: u64, rings: u64, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<(u64, u64), String> {
     mimo_draft_prefix_bytes_tp(config, marks, rings, kv_cache, 1)
 }
 
 fn mimo_draft_prefix_bytes_tp(config: &serde_json::Value, marks: u64, rings: u64,
-    kv_cache: crate::families::qwen4::Qwen4KvCache, ranks: usize) -> Result<(u64, u64), String> {
+    kv_cache: cuteafd_core::GqaPlaneKvLayout, ranks: usize) -> Result<(u64, u64), String> {
     if !matches!(ranks, 1 | 2) { return Err("invalid DFlash rank count".into()); }
     let field = |name| config[name].as_u64().filter(|&n| n > 0)
         .ok_or_else(|| format!("missing or zero {name}"));
@@ -834,7 +834,7 @@ mod draft_prefix_tests {
                 "conv_kernel_size":2, "conv_group_size":16, "selector_rank":256,
                 "selector_top_k":16, "target_layer_ids":[0,1], "mask_token_id":163592}});
         std::fs::write(draft.path().join("config.json"), config.to_string())?;
-        for format in [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8] {
+        for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
             let mut options = LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2], concurrency: 2,
                 mla_kv: format, prefix_slots: Some(2), host_cache_bytes: Some(0),
                 onboard: Some(crate::placement::OnboardSetting::Layers(5)), ..Default::default() };
@@ -865,9 +865,9 @@ mod draft_prefix_tests {
 
     #[test]
     fn tp2_draft_prefix_counts_rank_local_padding_and_one_floor() {
-        use crate::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         let config = serde_json::json!({"num_hidden_layers": 5, "num_key_value_heads": 2, "head_dim": 128});
-        for format in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+        for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
             let local = crate::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
                 5, 1, 128, format).unwrap();
             let aggregate = (local - 8) * 2 + 8;
@@ -875,28 +875,27 @@ mod draft_prefix_tests {
                 (aggregate * 3, 144));
             let whole = mimo_draft_prefix_bytes(&config, 1, 18, format).unwrap().0;
             match format {
-                Qwen4KvCache::Bf16 => assert_eq!(aggregate, whole),
-                Qwen4KvCache::Fp8 => assert!(aggregate > whole),
-                _ => unreachable!(),
+                GqaPlaneKvLayout::Bf16 => assert_eq!(aggregate, whole),
+                GqaPlaneKvLayout::Fp8 => assert!(aggregate > whole),
             }
             assert!(mimo_draft_prefix_bytes_tp(&config, u64::MAX, 18, format, 2).is_err());
         }
         for ranks in [0, 3] {
-            assert!(mimo_draft_prefix_bytes_tp(&config, 1, 1, Qwen4KvCache::Bf16, ranks).is_err());
+            assert!(mimo_draft_prefix_bytes_tp(&config, 1, 1, GqaPlaneKvLayout::Bf16, ranks).is_err());
         }
         let odd = serde_json::json!({"num_hidden_layers": 5, "num_key_value_heads": 3, "head_dim": 128});
-        assert!(mimo_draft_prefix_bytes_tp(&odd, 1, 1, Qwen4KvCache::Bf16, 2).is_err());
+        assert!(mimo_draft_prefix_bytes_tp(&odd, 1, 1, GqaPlaneKvLayout::Bf16, 2).is_err());
     }
 
     #[test]
     fn draft_prefix_reserves_marks_and_all_ring_floors() {
         let config = serde_json::json!({"num_hidden_layers": 5, "num_key_value_heads": 8, "head_dim": 128});
-        assert_eq!(mimo_draft_prefix_bytes(&config, 42, 18, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap(), ((20 * MIB + 8) * 42, 144));
-        assert_eq!(mimo_draft_prefix_bytes(&config, 42, 18, crate::families::qwen4::Qwen4KvCache::Fp8).unwrap(),
+        assert_eq!(mimo_draft_prefix_bytes(&config, 42, 18, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap(), ((20 * MIB + 8) * 42, 144));
+        assert_eq!(mimo_draft_prefix_bytes(&config, 42, 18, cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap(),
             ((5 * 1024 * 2 * 1056 + 8) * 42, 144));
-        assert!(mimo_draft_prefix_bytes(&config, u64::MAX, 18, crate::families::qwen4::Qwen4KvCache::Bf16).is_err());
-        assert!(mimo_draft_prefix_bytes(&config, 42, u64::MAX, crate::families::qwen4::Qwen4KvCache::Bf16).is_err());
-        assert!(mimo_draft_prefix_bytes(&serde_json::json!({}), 42, 18, crate::families::qwen4::Qwen4KvCache::Bf16).is_err());
+        assert!(mimo_draft_prefix_bytes(&config, u64::MAX, 18, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
+        assert!(mimo_draft_prefix_bytes(&config, 42, u64::MAX, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
+        assert!(mimo_draft_prefix_bytes(&serde_json::json!({}), 42, 18, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
     }
 }
 

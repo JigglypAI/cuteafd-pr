@@ -24,7 +24,8 @@ use crate::families::hy4_flash::execution::{
     ContextStagingLayout, SharedScratchLayout, WaveScratchLayout, PAGE_ROWS,
 };
 use crate::families::hy4_flash::weight_layout::CoordinatorWeights;
-use crate::families::hy4_flash::{Hy4FlashConfig, Hy4KvCache};
+use crate::families::hy4_flash::Hy4FlashConfig;
+use cuteafd_core::MlaKvLayout;
 use crate::serving_capacity::WeightArenaLayout;
 
 pub const LANES: u64 = 1;
@@ -137,7 +138,7 @@ pub struct SparkCharge {
 #[derive(Debug, Clone)]
 pub struct Hy4Inputs {
     pub cfg: Hy4FlashConfig,
-    pub kv_format: Hy4KvCache,
+    pub kv_format: MlaKvLayout,
     pub gpus: usize,
     pub spark_ranks: usize,
     pub context: Context,

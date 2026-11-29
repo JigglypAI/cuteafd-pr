@@ -5,8 +5,9 @@ use crate::families::glm5::{GlmDsaConfig, GlmIndexer};
 use crate::families::glm5_flash::{GlmNextAttention, GlmNextConfig};
 use crate::families::mimo_v2::{MimoAttention, MimoKvFormats, MimoV2Config};
 #[cfg(test)]
-use crate::families::mimo_v2::MimoKvCache;
-use crate::families::qwen4::{Qwen4Attention, Qwen4Config, Qwen4KvCache};
+use cuteafd_core::MimoKvLayout;
+use crate::families::qwen4::{Qwen4Attention, Qwen4Config};
+use cuteafd_core::GqaPlaneKvLayout;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -158,11 +159,11 @@ pub struct CacheOptions {
     pub coordinator_ranks: usize,
     pub native_mtp_layers: usize,
     pub mimo_kv: MimoKvFormats,
-    pub dense_qwen_kv: crate::families::qwen4::Qwen4KvCache,
-    pub qwen_kv: Qwen4KvCache,
-    pub step5_kv: Qwen4KvCache,
-    pub muse_kv: crate::families::muse_spark::cache::MuseKvCache,
-    pub mla_kv: cuteafd_core::MlaCacheFormat,
+    pub dense_qwen_kv: cuteafd_core::GqaPlaneKvLayout,
+    pub qwen_kv: GqaPlaneKvLayout,
+    pub step5_kv: GqaPlaneKvLayout,
+    pub muse_kv: cuteafd_core::GqaRowKvLayout,
+    pub mla_kv: cuteafd_core::MlaKvLayout,
     /// One staged prefill unit (one wave's rows): the largest step a shared
     /// prefill kernel reads at once. Rings sized by the whole multi-wave span
     /// are oversized ([`cuteafd_core::prefix::swa_ring`]).
@@ -186,11 +187,11 @@ impl Default for CacheOptions {
             coordinator_ranks: 1,
             native_mtp_layers: 0,
             mimo_kv: MimoKvFormats::default(),
-            dense_qwen_kv: crate::families::qwen4::Qwen4KvCache::Fp8,
-            qwen_kv: Qwen4KvCache::default(),
-            step5_kv: Qwen4KvCache::Bf16,
-            muse_kv: Default::default(),
-            mla_kv: Default::default(),
+            dense_qwen_kv: cuteafd_core::GqaPlaneKvLayout::Fp8,
+            qwen_kv: GqaPlaneKvLayout::Fp8,
+            step5_kv: crate::plan::families::step5::DEFAULT_KV,
+            muse_kv: crate::families::muse_spark::cache::DEFAULT_KV,
+            mla_kv: cuteafd_core::MlaKvLayout::Fp8,
             prefill_rows: 4096,
             prefill_span_rows: 0,
             glmf_index: GlmfIndexCache::Keys,
@@ -324,6 +325,24 @@ pub fn draft_attention_workspace_bytes(sequences: u64, kv_heads: u64, slices: u6
 }
 
 #[cfg(test)]
+mod fixed_record_tests {
+    /// Every fixed-format family's record sizes derive from its layout and keep today's bytes.
+    #[test]
+    fn fixed_family_records_keep_their_bytes() {
+        use crate::families::{glm5, glm5_flash, inkling2::execution::RING_LAYOUT};
+        assert_eq!(glm5::KV_LAYOUT.record_bytes(), 656);
+        assert_eq!(glm5::KV_LAYOUT.nope_record_bytes(), 528);
+        assert_eq!(crate::placement::families::glm5::RECORD_PAGE_BYTES, 64 * 656);
+        assert_eq!(glm5_flash::KV_LAYOUT.nope_record_bytes(), 528);
+        assert_eq!(super::glm_flash_mla_unit_pieces(super::GlmfIndexCache::Keys,
+            crate::placement::AttentionPlacement::Heads)[0], ("records", 256 * 528));
+        // Inkling 2 Small/Mini local rings: BF16 K and V of 8 heads x 128 dims.
+        assert_eq!(RING_LAYOUT.record_bytes(8, 128), 4096);
+        assert_eq!(RING_LAYOUT.record_bytes(4, 128), 2048);
+    }
+}
+
+#[cfg(test)]
 mod draft_attention_tests {
     use super::*;
 
@@ -449,7 +468,7 @@ pub fn glm_cache_geometry(
     let record_bytes = sum(
         "GLM records",
         &[
-            product("GLM latent records", &[layers as u64, 656])?,
+            product("GLM latent records", &[layers as u64, crate::families::glm5::KV_LAYOUT.record_bytes() as u64])?,
             product("GLM index records", &[indexers, 132])?,
         ],
     )?;
@@ -490,8 +509,8 @@ pub fn mistral_large4_cache_geometry(
     let owners = |rope: bool| cfg.kv_owners().filter(|&layer| cfg.rope[layer] == rope).count() as u64;
     let indexers = cfg.indexers.iter().filter(|&&kind| kind == Ml4Indexer::Full).count() as u64;
     let record_bytes = sum("Mistral Large 4 records", &[
-        product("Mistral Large 4 RoPE latent records", &[owners(true), 656])?,
-        product("Mistral Large 4 NoPE latent records", &[owners(false), 528])?,
+        product("Mistral Large 4 RoPE latent records", &[owners(true), crate::families::glm5::KV_LAYOUT.record_bytes() as u64])?,
+        product("Mistral Large 4 NoPE latent records", &[owners(false), crate::families::glm5::KV_LAYOUT.nope_record_bytes() as u64])?,
         product("Mistral Large 4 index records", &[indexers, 132])?,
     ])?;
     let cost = RankCacheGeometry {
@@ -569,14 +588,14 @@ pub fn glm_flash_kda_state_pieces(cfg: &GlmNextConfig, ranks: usize, state_bytes
 }
 
 /// One unit's pool storage in one resident MLA layer, split by the physical
-/// allocation that owns it: the 256 latent records (528 B each), the full index
+/// allocation that owns it: the 256 latent records ([`crate::families::glm5_flash::KV_LAYOUT`], 528 B each), the full index
 /// cache's 256 key | gate rows (512 B each, absent when the cache is compact) and
 /// the 64-entry pool-key page (132 B each). The engine allocates one request per
 /// piece and MLA layer, so each piece carries its own driver granularity.
 pub fn glm_flash_mla_unit_pieces(index: GlmfIndexCache,
     attention: crate::placement::AttentionPlacement) -> [(&'static str, u64); 3] {
     let half = if attention == crate::placement::AttentionPlacement::Context { 2 } else { 1 };
-    [("records", 256 * 528 / half),
+    [("records", 256 * crate::families::glm5_flash::KV_LAYOUT.nope_record_bytes() as u64 / half),
         ("pool-keys", 64 * 132 / half),
         ("index-keys", if index == GlmfIndexCache::Keys { 256 * 512 / half } else { 0 })]
 }
@@ -725,7 +744,7 @@ pub fn qwen_cache_geometry(
     cfg: &Qwen4Config,
     layers: usize,
     mtp: bool,
-    kv_format: Qwen4KvCache,
+    kv_format: GqaPlaneKvLayout,
 ) -> Result<FamilyCacheGeometry, CacheGeometryError> {
     qwen_cache_geometry_rows(cfg, layers, mtp, kv_format, crate::families::qwen4::VERIFY_ROWS)
 }
@@ -734,7 +753,7 @@ pub fn qwen_cache_geometry_rows(
     cfg: &Qwen4Config,
     layers: usize,
     mtp: bool,
-    kv_format: Qwen4KvCache,
+    kv_format: GqaPlaneKvLayout,
     decode_rows: usize,
 ) -> Result<FamilyCacheGeometry, CacheGeometryError> {
     selected("qwen4", cfg.layers, layers)?;
@@ -1235,8 +1254,8 @@ mod tests {
         let mut config = qwen4_config(48);
         config["text_config"]["mtp_num_hidden_layers"] = json!(1);
         let cfg = Qwen4Config::from_hf(&config).unwrap();
-        let plain = qwen_cache_geometry(&cfg, 48, false, Qwen4KvCache::Bf16).unwrap();
-        let mtp = qwen_cache_geometry(&cfg, 48, true, Qwen4KvCache::Bf16).unwrap();
+        let plain = qwen_cache_geometry(&cfg, 48, false, GqaPlaneKvLayout::Bf16).unwrap();
+        let mtp = qwen_cache_geometry(&cfg, 48, true, GqaPlaneKvLayout::Bf16).unwrap();
         assert_eq!(plain.ranks[0].persistent_unit_bytes / 256, 28416);
         assert_eq!(plain.ranks[0].pool_metadata_unit_bytes, 0);
         assert_eq!(mtp.ranks[0].pool_metadata_unit_bytes, 0);
@@ -1260,13 +1279,13 @@ mod tests {
         let mut config = qwen4_config(48);
         config["text_config"]["mtp_num_hidden_layers"] = json!(1);
         let cfg = Qwen4Config::from_hf(&config).unwrap();
-        assert_eq!(CacheOptions::default().qwen_kv, Qwen4KvCache::Fp8);
-        assert_eq!(crate::plan::layout::LayoutOptions::default().qwen_kv, Qwen4KvCache::Fp8);
-        assert_eq!(Qwen4KvCache::Bf16.record_bytes(2, 256), 2048);
-        assert_eq!(Qwen4KvCache::Fp8.record_bytes(2, 256), 1040);
+        assert_eq!(CacheOptions::default().qwen_kv, GqaPlaneKvLayout::Fp8);
+        assert_eq!(crate::plan::layout::LayoutOptions::default().qwen_kv, GqaPlaneKvLayout::Fp8);
+        assert_eq!(GqaPlaneKvLayout::Bf16.record_bytes(2, 256), 2048);
+        assert_eq!(GqaPlaneKvLayout::Fp8.record_bytes(2, 256), 1040);
         for mtp in [false, true] {
-            let bf16 = qwen_cache_geometry(&cfg, 48, mtp, Qwen4KvCache::Bf16).unwrap();
-            let mut fp8 = qwen_cache_geometry(&cfg, 48, mtp, Qwen4KvCache::Fp8).unwrap();
+            let bf16 = qwen_cache_geometry(&cfg, 48, mtp, GqaPlaneKvLayout::Bf16).unwrap();
+            let mut fp8 = qwen_cache_geometry(&cfg, 48, mtp, GqaPlaneKvLayout::Fp8).unwrap();
             let layers = 12 + u64::from(mtp);
             assert_eq!(bf16.ranks[0].persistent_unit_bytes, layers * 256 * 2368);
             assert_eq!(fp8.ranks[0].persistent_unit_bytes, layers * 256 * 1360);
@@ -1290,7 +1309,7 @@ mod tests {
             (true, true, [1036032, 1803264]),
         ];
         for (dual, mtp, capacities) in expected {
-            for (format, capacity) in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8].into_iter().zip(capacities) {
+            for (format, capacity) in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8].into_iter().zip(capacities) {
                 let all = qwen_cache_geometry(&cfg, 48, mtp, format).unwrap();
                 let first = qwen_cache_geometry(&cfg, 24, false, format).unwrap();
                 let records = if dual {
@@ -1326,9 +1345,9 @@ mod tests {
     #[test]
     fn mimo_pro_records_partition_heads_while_rings_and_marks_keep_the_exact_window() {
         let cfg = full_mimo(mimo_pro_config(), 10, 60);
-        for (sliding, record) in [(MimoKvCache::Bf16, 5120u64),
-            (MimoKvCache::Int8, 2880), (MimoKvCache::Fp8, 2720)] {
-            let kv = MimoKvFormats { full: MimoKvCache::Int8, sliding };
+        for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
+            (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
+            let kv = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
             let one = mimo_cache_geometry(&cfg, 70, 1, kv, 0).unwrap();
             let split = mimo_cache_geometry(&cfg, 70, 2, kv, 0).unwrap();
             assert_eq!(one.ranks[0].persistent_unit_bytes / 64, 28800);
@@ -1344,7 +1363,7 @@ mod tests {
             assert_eq!(one.ranks[0].active_state_per_sequence_bytes, 60 * 256 * record);
             assert_eq!(one.ranks[0].retained_mark_bytes, 60 * 128 * record);
             assert_eq!(
-                mimo_cache_geometry(&cfg, 70, 1, MimoKvFormats { full: MimoKvCache::Bf16, sliding: MimoKvCache::Bf16 }, 0)
+                mimo_cache_geometry(&cfg, 70, 1, MimoKvFormats { full: MimoKvLayout::Bf16, sliding: MimoKvLayout::Bf16 }, 0)
                     .unwrap()
                     .ranks[0]
                     .persistent_unit_bytes
@@ -1357,9 +1376,9 @@ mod tests {
     #[test]
     fn mimo_flash_and_native_mtp_keep_lead_rank_only_history_costs() {
         let cfg = full_mimo(mimo_flash_config(), 9, 39);
-        for (sliding, record) in [(MimoKvCache::Bf16, 5120u64),
-            (MimoKvCache::Int8, 2880), (MimoKvCache::Fp8, 2720)] {
-            let kv = MimoKvFormats { full: MimoKvCache::Int8, sliding };
+        for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
+            (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
+            let kv = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
             let plain = mimo_cache_geometry(&cfg, 48, 2, kv, 0).unwrap();
             let mtp = mimo_cache_geometry(&cfg, 48, 2, kv, 3).unwrap();
             assert_eq!(
@@ -1394,9 +1413,9 @@ mod tests {
         for config in [mimo_flash_config(), mimo_pro_config()] {
             let cfg = full_mimo(config, 2, 3);
             let mut identities = std::collections::BTreeSet::new();
-            for (sliding, record) in [(MimoKvCache::Bf16, 5120u64),
-                (MimoKvCache::Int8, 2880), (MimoKvCache::Fp8, 2720)] {
-                let kv = MimoKvFormats { full: MimoKvCache::Int8, sliding };
+            for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
+                (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
+                let kv = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
                 assert!(identities.insert(kv.record_format()));
                 for ranks in [1, 2] {
                     let target = mimo_cache_geometry(&cfg, cfg.layers, ranks, kv, 0).unwrap();

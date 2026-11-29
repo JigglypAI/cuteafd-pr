@@ -8,11 +8,8 @@ use crate::shared::{
     token_io::DeviceLogits,
 };
 use anyhow::{ensure, Result};
-use cuteafd_loader::{
-    families::inkling2_mini::{Inkling2MiniConfig, InklingKvCache},
-    placement::planner::PrefillShape,
-    plan::Checkpoint,
-};
+use cuteafd_loader::{families::inkling2_mini::Inkling2MiniConfig, placement::planner::PrefillShape, plan::Checkpoint};
+use cuteafd_core::GqaRowKvLayout;
 use std::{path::PathBuf, sync::Arc};
 
 #[derive(Debug, clap::Args)]
@@ -26,7 +23,7 @@ pub(crate) struct GoldenArgs {
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
     #[arg(long = "kv-cache", default_value = "fp8")]
-    pub kv_format: InklingKvCache,
+    pub kv_format: GqaRowKvLayout,
     /// JSON array of token ids.
     #[arg(long)]
     pub tokens: PathBuf,
@@ -73,7 +70,7 @@ pub(crate) struct GoldenArgs {
     #[arg(long, requires = "draft")]
     pub draft_oracle: Option<PathBuf>,
     #[arg(long, default_value = "fp8")]
-    pub draft_kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[command(flatten)]
     pub prefix: PrefixArgs,
 }
@@ -126,7 +123,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
             cfg.text.layers,
             cfg.total_visits(),
             tokens.len() - 1,
-            args.kv_format.name()
+            args.kv_format.label()
         );
         return Ok(());
     }
@@ -671,7 +668,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let report = serde_json::json!({
         "family": "inkling2_mini",
         "precision_oracle": "f1940f40eb",
-        "kv_format": args.kv_format.name(),
+        "kv_format": args.kv_format.label(),
         "visits": cfg.total_visits(),
         "rows": rows,
         "vocab": vocab,

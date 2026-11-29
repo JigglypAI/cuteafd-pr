@@ -108,7 +108,7 @@ pub fn context_programs<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item = 
 /// Index records per page (64 keys) and their bytes (64 x 128 E4M3, 64 FP32 scales).
 pub const INDEX_PAGE_BYTES: u64 = PAGE_ROWS * 132;
 /// Latent record pages of GLM 5.x (64 x 656 B); [`record_page_bytes`] per variant.
-pub const RECORD_PAGE_BYTES: u64 = PAGE_ROWS * 656;
+pub const RECORD_PAGE_BYTES: u64 = PAGE_ROWS * crate::families::glm5::KV_LAYOUT.record_bytes() as u64;
 
 /// The widest latent record page over `cfg`'s layers (staging reused across layers).
 pub fn record_page_bytes(cfg: &GlmDsaConfig) -> u64 { PAGE_ROWS * cfg.max_record_bytes() as u64 }
@@ -387,7 +387,7 @@ pub fn resolve_context_attention(cfg: &GlmDsaConfig, requested: Option<Attention
 
 /// Header-only draft storage shared by plan and serve (mode 0 is GLM's W8A16).
 pub fn drafter_residency(snapshot: &std::path::Path, slots: usize, sequences: usize,
-    sms: u64, bf16: bool, kv_cache: crate::families::qwen4::Qwen4KvCache) -> anyhow::Result<(u64, ResidentWeights)> {
+    sms: u64, bf16: bool, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> anyhow::Result<(u64, ResidentWeights)> {
     use crate::families::glm5::draft_representation::{draft_resident_bytes_with_mode, GlmDraftRepresentation};
     let config = crate::plan::checkpoint::read_json(&snapshot.join("config.json"))?;
     let residency = draft_resident_bytes_with_mode(&config, slots, sequences, sms,
@@ -428,7 +428,7 @@ pub fn ml4_draft_layout(snapshot: &std::path::Path, slots: usize, sequences: usi
     let draft = crate::formats::dflash::MlaDflashConfig::ml4(&dspark, &target)?;
     let capacity = GlmDraftCapacity::new(slots, sequences, dspark.depth)?;
     Ok(draft.runtime_layout(GlmDraftRepresentation::Bf16Only, capacity, compiled_context, compiled_context, sms, 0,
-        cuteafd_core::MlaCacheFormat::Fp8)?)
+        cuteafd_core::MlaKvLayout::Fp8)?)
 }
 
 /// Per-rank runtime layouts for Mistral Large 4's two-GPU head/FFN-split mtp_dspark
@@ -444,8 +444,8 @@ pub fn ml4_tp2_draft_layouts(snapshot: &std::path::Path, slots: usize, sequences
     let draft = crate::formats::dflash::MlaDflashConfig::ml4_tp2(&dspark, &target)?;
     let capacity = GlmDraftCapacity::new(slots, sequences, dspark.depth)?;
     Ok([
-        draft.ml4_tp2_runtime_layout(0, capacity, compiled_context, compiled_context, sms, cuteafd_core::MlaCacheFormat::Fp8)?,
-        draft.ml4_tp2_runtime_layout(1, capacity, compiled_context, compiled_context, sms, cuteafd_core::MlaCacheFormat::Fp8)?,
+        draft.ml4_tp2_runtime_layout(0, capacity, compiled_context, compiled_context, sms, cuteafd_core::MlaKvLayout::Fp8)?,
+        draft.ml4_tp2_runtime_layout(1, capacity, compiled_context, compiled_context, sms, cuteafd_core::MlaKvLayout::Fp8)?,
     ])
 }
 

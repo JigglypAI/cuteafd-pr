@@ -1,13 +1,14 @@
 //! Exact mixed-context cache inventory for recurrent-hidden block drafting.
 use super::{ContextPolicy, RecurrentBlockConfig};
-use crate::{families::qwen4::Qwen4KvCache, formats::dflash::DraftCacheLayout};
+use crate::formats::dflash::DraftCacheLayout;
+use cuteafd_core::GqaPlaneKvLayout;
 use anyhow::{ensure, Context, Result};
 
 impl RecurrentBlockConfig {
     /// Full-layer pages follow the admitted target token pool, not concurrency
     /// times max context. Window layers retain their own exact per-slot rings.
     pub fn cache_layout(&self, slots: usize, context: usize, target_tokens: usize,
-        format: Qwen4KvCache, rank: usize, ranks: usize, lead: usize) -> Result<DraftCacheLayout> {
+        format: GqaPlaneKvLayout, rank: usize, ranks: usize, lead: usize) -> Result<DraftCacheLayout> {
         let local = self.rank(rank, ranks, lead)?;
         ensure!(slots > 0 && super::super::supports_sequences(slots) && context > 0
             && context <= self.transformer.max_position && target_tokens > 0,
@@ -46,7 +47,7 @@ impl RecurrentBlockConfig {
 
     /// Only bounded local planes are snapshotted; full-context pages are retained
     /// through the shared prefix attachment/page pool, never copied into a ring.
-    pub fn window_mark_bytes(&self, format: Qwen4KvCache, rank: usize, ranks: usize, lead: usize) -> Result<usize> {
+    pub fn window_mark_bytes(&self, format: GqaPlaneKvLayout, rank: usize, ranks: usize, lead: usize) -> Result<usize> {
         let local = self.rank(rank, ranks, lead)?;
         let record = format.plane_record_bytes(local.kv_heads, self.transformer.head_dim)
             .checked_mul(2).context("recurrent mark record overflow")?;
@@ -71,7 +72,7 @@ mod tests {
         let config = release();
         assert_eq!(config.predictions(), 7);
         let runtime = RecurrentRuntimeLayout::new(&config, 16, 16, 2048, 32768, 32768,
-            188, Qwen4KvCache::Fp8, 0, 1, 0)?;
+            188, GqaPlaneKvLayout::Fp8, 0, 1, 0)?;
         // Five K/V pairs + table + last features, seven context planes,
         // twelve block planes, six projection/metadata owners and seventeen head planes.
         assert_eq!(runtime.buffers.len(), 56);
@@ -89,7 +90,7 @@ mod tests {
     #[test]
     fn recurrent_cache_preserves_one_full_layer_and_four_bounded_rings() -> Result<()> {
         let c = release();
-        for format in [Qwen4KvCache::Fp8, Qwen4KvCache::Bf16] {
+        for format in [GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::Bf16] {
             for ranks in [1, 2] {
                 for rank in 0..ranks {
                     let cache = c.cache_layout(16, 32768, 131072, format, rank, ranks, 0)?;
@@ -107,9 +108,9 @@ mod tests {
                 }
             }
         }
-        assert!(c.cache_layout(0, 1, 1, Qwen4KvCache::Fp8, 0, 1, 0).is_err());
-        assert!(c.cache_layout(1, usize::MAX, 1, Qwen4KvCache::Fp8, 0, 1, 0).is_err());
-        assert!(c.cache_layout(1, 1, usize::MAX, Qwen4KvCache::Fp8, 0, 1, 0).is_err());
+        assert!(c.cache_layout(0, 1, 1, GqaPlaneKvLayout::Fp8, 0, 1, 0).is_err());
+        assert!(c.cache_layout(1, usize::MAX, 1, GqaPlaneKvLayout::Fp8, 0, 1, 0).is_err());
+        assert!(c.cache_layout(1, 1, usize::MAX, GqaPlaneKvLayout::Fp8, 0, 1, 0).is_err());
         Ok(())
     }
 }
@@ -123,7 +124,7 @@ pub struct RecurrentRuntimeLayout {
     pub sequences: usize,
     pub context_rows: usize,
     pub buffers: Vec<(String, usize)>,
-    pub kv_cache: Qwen4KvCache,
+    pub kv_cache: GqaPlaneKvLayout,
     pub cache: DraftCacheLayout,
     pub window_mark_bytes: usize,
 }
@@ -131,7 +132,7 @@ pub struct RecurrentRuntimeLayout {
 impl RecurrentRuntimeLayout {
     pub fn new(config: &RecurrentBlockConfig, slots: usize, sequences: usize,
         context_rows: usize, context: usize, target_tokens: usize, sms: usize,
-        kv_cache: Qwen4KvCache, rank: usize, ranks: usize, lead: usize) -> Result<Self> {
+        kv_cache: GqaPlaneKvLayout, rank: usize, ranks: usize, lead: usize) -> Result<Self> {
         ensure!(sequences > 0 && sequences <= slots && context_rows > 0 && context_rows <= 4096 && sms > 0,
             "recurrent draft work capacity outside native exports");
         let local = config.rank(rank, ranks, lead)?;

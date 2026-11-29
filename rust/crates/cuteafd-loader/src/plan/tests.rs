@@ -4872,8 +4872,8 @@ fn glm5_flash_layout_uses_physical_candidate_scratch_without_double_counting_ove
             "conv_kernel_size":2, "mask_token_id":0, "selector_rank":256,
             "selector_top_k":16, "block_size":8}});
     std::fs::write(draft.path().join("config.json"), config.to_string()).unwrap();
-    for draft_kv_cache in [crate::families::qwen4::Qwen4KvCache::Bf16,
-        crate::families::qwen4::Qwen4KvCache::Fp8] {
+    for draft_kv_cache in [cuteafd_core::GqaPlaneKvLayout::Bf16,
+        cuteafd_core::GqaPlaneKvLayout::Fp8] {
         let mut options = layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![32 << 30, 96 << 30], concurrency:8,
             draft_sequences:Some(8), draft_context_slots:Some(8), draft_kv_cache, glmf_draft_fp8_mode:2, glmf_drafter_snapshot:Some(draft.path().into()),
             context_tokens:131_072, ..Default::default() };
@@ -5244,8 +5244,8 @@ fn all_family_concurrency_defaults_match_explicit_logical_capacity() {
 fn mimo_draft_prefix_ledger_is_opt_in_and_checked() {
         cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
         for (draft_kv_cache, plane_bytes) in [
-            (crate::families::qwen4::Qwen4KvCache::Bf16, 2048),
-            (crate::families::qwen4::Qwen4KvCache::Fp8, 1056),
+            (cuteafd_core::GqaPlaneKvLayout::Bf16, 2048),
+            (cuteafd_core::GqaPlaneKvLayout::Fp8, 1056),
         ] {
             let dir = tempfile::tempdir().unwrap();
             write_snapshot(dir.path(), &mimo_pro_config(), &mimo_pro_tensors(), Some(8));

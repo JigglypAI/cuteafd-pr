@@ -15,21 +15,8 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{chat::hy4_flash::Hy4Encoding, ModelEncoding, ModelProfile, NativeRequest};
 use cuteafd_core::memory_layout::Category;
 use cuteafd_engine::prefix::PrefixFamily;
-use cuteafd_loader::{
-    families::hy4_flash::{
-        admission::{self, Coordinator, FactsRequest},
-        Hy4FlashConfig, Hy4KvCache,
-    },
-    placement::{
-        families::hy4_flash::{self as hy4_place, AdmittedHy4, Hy4Inputs},
-        planner::{
-            ComponentKind, CoordinatorDevices, Lifetime, Location, Operation, PrefillShape,
-            Phase, Receipt, Recipe, ResolvedPlan,
-        },
-        ArchContext, AttentionPlacement, Onboard,
-    },
-    plan::Checkpoint,
-};
+use cuteafd_loader::{families::hy4_flash::{admission::{self, Coordinator, FactsRequest}, Hy4FlashConfig}, placement::{families::hy4_flash::{self as hy4_place, AdmittedHy4, Hy4Inputs}, planner::{ComponentKind, CoordinatorDevices, Lifetime, Location, Operation, PrefillShape, Phase, Receipt, Recipe, ResolvedPlan}, ArchContext, AttentionPlacement, Onboard}, plan::Checkpoint};
+use cuteafd_core::MlaKvLayout;
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -62,7 +49,7 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     pub pool_tokens: Option<u64>,
     #[arg(long = "kv-cache", default_value = "fp8")]
-    pub kv_format: Hy4KvCache,
+    pub kv_format: MlaKvLayout,
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<usize>)]
     pub max_context: Option<usize>,
     #[arg(long, default_value = "auto")]
@@ -1103,7 +1090,8 @@ mod tests {
     #[test]
     fn reconcile_runtime_inventory_accepts_exact_and_rejects_drift() -> anyhow::Result<()> {
         use cuteafd_loader::families::hy4_flash::weight_layout::CoordinatorWeights;
-        use cuteafd_loader::families::hy4_flash::{Hy4FlashConfig, Hy4KvCache};
+        use cuteafd_loader::families::hy4_flash::Hy4FlashConfig;
+        use cuteafd_core::MlaKvLayout;
         use cuteafd_loader::formats::mapped_preload::MappedPlacement;
         use cuteafd_loader::placement::families::hy4_flash::{
             self as hy4_place, Hy4Inputs, LocalPackage, SparkCharge,
@@ -1192,7 +1180,7 @@ mod tests {
         let inputs = Hy4Inputs {
             vision: None,
             cfg,
-            kv_format: Hy4KvCache::Fp8,
+            kv_format: MlaKvLayout::Fp8,
             gpus: 1,
             spark_ranks: 1,
             context,

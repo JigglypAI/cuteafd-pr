@@ -44,7 +44,7 @@ pub(crate) struct GoldenArgs {
     pub(crate) attention: crate::cli::CoreViewArgs,
     /// Same immutable target KV storage as serving.
     #[arg(long, default_value = "fp8")]
-    kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[arg(long)]
     pub(crate) snapshot: PathBuf,
     #[arg(long, env = "CUTEAFD_NATIVE_LIB")]
@@ -676,7 +676,7 @@ fn committed_step<'a>(
 fn check_prefix_state<'a>(
     device: Device<'a>, programs: &'a cuteafd_ffi::programs::Programs<'a>,
     checkpoint: &Checkpoint, cfg: &Config, tokens: &[u32], chain: &mut TargetChain<'a>,
-    kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    kv_format: cuteafd_core::GqaPlaneKvLayout,
     input: &Allocation<'a>, link: &RefCell<SparkLink<'a>>, available: usize,
 ) -> Result<()> {
     let shape = Step5CacheLayout::new(cfg, 1, tokens.len() as u64, 0, tokens.len() as u64, tokens.len() as u64, kv_format)?;
@@ -1643,8 +1643,8 @@ mod tests {
     fn diagnostic_files_preserve_full_rows_bits_positions_and_head_input() -> Result<()> {
         use cuteafd_loader::plan::checkpoint::CoreView;
         for (mode, format) in [CoreView::Original, CoreView::K6Compact].into_iter().flat_map(|mode|
-            [cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
-             cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8].map(|format| (mode, format))) {
+            [cuteafd_core::GqaPlaneKvLayout::Bf16,
+             cuteafd_core::GqaPlaneKvLayout::Fp8].map(|format| (mode, format))) {
             let root = tempfile::tempdir()?;
             let mut args = diagnostic_args(&["--nll", "--dump-residuals", "/unused", "--dump-layers", "0,91"])?;
             args.kv_cache = format;
@@ -1872,7 +1872,7 @@ mod tests {
         std::fs::write(folder.join("layer87.bin"), &bytes)?;
         let mut args = GoldenArgs {
             attention: Default::default(),
-            kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
+            kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16,
             snapshot: root.path().into(),
             native_lib: None,
             manifest: PathBuf::new(),
@@ -1939,7 +1939,7 @@ mod tests {
         std::fs::write(folder.join("logits.bin"), &logits)?;
         let mut args = GoldenArgs {
             attention: Default::default(),
-            kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, snapshot: root.path().into(), native_lib: None,
+            kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16, snapshot: root.path().into(), native_lib: None,
             manifest: PathBuf::new(), golden: Some(golden.clone()), window: Some("code-1".into()), graph_oracle: false,
             peers: vec![], last_layer: 91, prefill: None, device: 0, split_device: None,  poison_scratch: false, check_headers: true, nll: true, prefix_state: false,
             fp8_diagnostic_reference: false, compare_layers: vec![], compare_final_norm: false,

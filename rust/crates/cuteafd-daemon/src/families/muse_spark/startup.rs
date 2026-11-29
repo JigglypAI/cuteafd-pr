@@ -11,11 +11,11 @@ use std::path::Path;
 /// Every program a coordinator layout binds is in the image's manifest, before
 /// any module load or device query.
 pub(crate) fn preflight(manifest: &Path, gpus: usize) -> Result<serde_json::Value> {
-    preflight_with_format(manifest, gpus, Default::default())
+    preflight_with_format(manifest, gpus, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV)
 }
 
 pub(crate) fn preflight_with_format(manifest: &Path, gpus: usize,
-    format: cuteafd_loader::families::muse_spark::cache::MuseKvCache) -> Result<serde_json::Value> {
+    format: cuteafd_core::GqaRowKvLayout) -> Result<serde_json::Value> {
     let inventory: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)
         .with_context(|| format!("Muse program manifest {}", manifest.display()))?)?;
     let names = inventory["programs"].as_array().context("Muse PROGRAMS.json has no program list")?
@@ -38,7 +38,7 @@ pub(crate) struct Measured {
 }
 
 pub(crate) struct Options<'a> {
-    pub kv_cache: cuteafd_loader::families::muse_spark::cache::MuseKvCache,
+    pub kv_cache: cuteafd_core::GqaRowKvLayout,
     pub cfg: &'a MuseSparkConfig,
     pub core: &'a CoreInventory,
     pub projections: Vec<cuteafd_loader::families::muse_spark::weight_layout::RankProjections>,
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn plan_equals_serve_admission_for_every_override() -> Result<()> {
         use cuteafd_loader::families::muse_spark::replies::{Cutoff, WideFormat, DEFAULT_BF16_MAX_ROWS};
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         use cuteafd_core::{spark_reply::SparkReplyFormats, SparkReplyFormat::{Bf16, Fp8, Nvfp4}};
         let dir = tempfile::tempdir()?;
         testing::write_muse_spark_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
@@ -188,18 +188,18 @@ mod tests {
         let image = dir.path().join("image");
         let path = testing::write_muse_exl3_capacities(&image);
         std::fs::write(&path, serde_json::to_vec(&manifest(gpus))?)?;
-        let mut cases = [(DEFAULT_BF16_MAX_ROWS, WideFormat::Nvfp4, None, Qwen4KvCache::Fp8),
-            (128, WideFormat::Nvfp4, None, Qwen4KvCache::Fp8), (512, WideFormat::Fp8, None, Qwen4KvCache::Fp8),
-            (DEFAULT_BF16_MAX_ROWS, WideFormat::Fp8, Some("radixark.json"), Qwen4KvCache::Fp8),
-            (DEFAULT_BF16_MAX_ROWS, WideFormat::Nvfp4, Some("radixark.json"), Qwen4KvCache::Bf16),
-            (128, WideFormat::Nvfp4, Some("nvidia.json"), Qwen4KvCache::Fp8)]
+        let mut cases = [(DEFAULT_BF16_MAX_ROWS, WideFormat::Nvfp4, None, GqaPlaneKvLayout::Fp8),
+            (128, WideFormat::Nvfp4, None, GqaPlaneKvLayout::Fp8), (512, WideFormat::Fp8, None, GqaPlaneKvLayout::Fp8),
+            (DEFAULT_BF16_MAX_ROWS, WideFormat::Fp8, Some("radixark.json"), GqaPlaneKvLayout::Fp8),
+            (DEFAULT_BF16_MAX_ROWS, WideFormat::Nvfp4, Some("radixark.json"), GqaPlaneKvLayout::Bf16),
+            (128, WideFormat::Nvfp4, Some("nvidia.json"), GqaPlaneKvLayout::Fp8)]
             .into_iter().map(|(rows, wide, draft, kv)| (rows, SparkReplyFormats {
                 prefill: Some(match wide { WideFormat::Bf16 => Bf16, WideFormat::Fp8 => Fp8, WideFormat::Nvfp4 => Nvfp4 }),
                 decode: None }, draft, kv)).collect::<Vec<_>>();
         cases.extend([
-            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: Some(Bf16), decode: Some(Fp8) }, None, Qwen4KvCache::Fp8),
-            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: Some(Fp8), decode: Some(Nvfp4) }, None, Qwen4KvCache::Fp8),
-            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: None, decode: Some(Bf16) }, None, Qwen4KvCache::Fp8),
+            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: Some(Bf16), decode: Some(Fp8) }, None, GqaPlaneKvLayout::Fp8),
+            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: Some(Fp8), decode: Some(Nvfp4) }, None, GqaPlaneKvLayout::Fp8),
+            (DEFAULT_BF16_MAX_ROWS, SparkReplyFormats { prefill: None, decode: Some(Bf16) }, None, GqaPlaneKvLayout::Fp8),
         ]);
         let mut host_rings = std::collections::BTreeSet::new();
         let cases = cases.into_iter().flat_map(|(cutoff, formats, draft, kv)| {
@@ -207,8 +207,8 @@ mod tests {
             if draft.is_some() { cases.push((cutoff, formats, draft, kv, true)); }
             cases
         });
-        let cases = cases.flat_map(|case| [cuteafd_loader::families::muse_spark::cache::MuseKvCache::Bf16,
-            cuteafd_loader::families::muse_spark::cache::MuseKvCache::Fp8].into_iter().map(move |format| (case, format)));
+        let cases = cases.flat_map(|case| [cuteafd_core::GqaRowKvLayout::Bf16,
+            cuteafd_core::GqaRowKvLayout::Fp8].into_iter().map(move |format| (case, format)));
         for ((cutoff_rows, formats, drafter, draft_kv, tp2), target_kv) in cases {
             let label = format!("cutoff {cutoff_rows} {formats:?} drafter {drafter:?} {draft_kv:?} TP2={tp2} target={target_kv:?}");
             let snapshot = drafter.map(|name| -> Result<_> {
@@ -379,7 +379,7 @@ mod tests {
             assert_eq!((report.prefill_unit_rows, report.prefill_waves), (Some(prefill.unit_rows), Some(prefill.waves)));
             let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", total);
             let inventory = preflight(&path, gpus)?;
-            let live = admit(Options { decode_graphs: true, kv_cache: Default::default(), host: shared::HostInput { total: 256 << 30, available: 256 << 30,
+            let live = admit(Options { decode_graphs: true, kv_cache: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV, host: shared::HostInput { total: 256 << 30, available: 256 << 30,
                 reserve: 8 << 30, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                 media_bytes: opts.media_cache_bytes, device_sampling: true }, cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
                 manifest: &inventory,
@@ -427,7 +427,7 @@ mod tests {
                 std::fs::remove_dir_all(image.join("share/exl3"))?;
                 let local = shared::local_workspace(input.expert_catalog()?, Some(&path), gpus, prefill.unit_rows)?;
                 assert!(matches!(local, shared::LocalPackage::Missing(_)));
-                let error = admit(Options { decode_graphs: true, kv_cache: Default::default(), host: shared::HostInput { total: 256 << 30, available: 256 << 30,
+                let error = admit(Options { decode_graphs: true, kv_cache: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV, host: shared::HostInput { total: 256 << 30, available: 256 << 30,
                     reserve: 8 << 30, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                     media_bytes: opts.media_cache_bytes, device_sampling: true }, cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
                     manifest: &inventory,
@@ -505,7 +505,7 @@ mod tests {
             cuteafd_loader::plan::Family::prefill_limits(&cuteafd_loader::plan::families::muse_spark::MUSE_SPARK),
             Default::default())?;
         let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", total);
-        let built = admit(Options { decode_graphs: true, kv_cache: Default::default(), host: shared::HostInput { total: 256 << 30, available: 256 << 30,
+        let built = admit(Options { decode_graphs: true, kv_cache: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV, host: shared::HostInput { total: 256 << 30, available: 256 << 30,
                 reserve: 8 << 30, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                 media_bytes: opts.media_cache_bytes, device_sampling: true }, cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
             manifest: &preflight(&path, gpus)?,
@@ -624,7 +624,7 @@ mod tests {
         )?;
         let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", total);
         let live = admit(Options { decode_graphs: true,
-            kv_cache: Default::default(),
+            kv_cache: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV,
             host: shared::HostInput {
                 total: 256 << 30, available: 256 << 30, reserve: 8 << 30,
                 prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,

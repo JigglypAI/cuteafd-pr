@@ -1,7 +1,7 @@
 //! Retained owners of the standard GQA drafter, excluding program/graph internals.
 use super::draft_physical::{GlmDflashConfig, RING, TAP_ROWS};
 use super::draft_representation::{draft_fp8_scratch_bytes, draft_workspace_bytes, GlmDraftCapacity, GlmDraftRepresentation};
-use crate::families::qwen4::Qwen4KvCache;
+use cuteafd_core::GqaPlaneKvLayout;
 use crate::placement::planner::{Allocation, Lifetime, Location, Phase};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::Category, DType};
@@ -17,12 +17,12 @@ pub struct GlmDflashPhysicalLayout {
 
 impl GlmDflashPhysicalLayout {
     pub fn read(snapshot: &Path, representation: GlmDraftRepresentation, capacity: GlmDraftCapacity,
-        sm_count: usize, fp8_mode: u8, kv_cache: Qwen4KvCache) -> Result<Self> {
+        sm_count: usize, fp8_mode: u8, kv_cache: GqaPlaneKvLayout) -> Result<Self> {
         Self::read_tp(snapshot, representation, capacity, sm_count, fp8_mode, kv_cache, 0, 1)
     }
 
     pub fn read_tp(snapshot: &Path, representation: GlmDraftRepresentation, capacity: GlmDraftCapacity,
-        sm_count: usize, fp8_mode: u8, kv_cache: Qwen4KvCache, rank: usize, ranks: usize) -> Result<Self> {
+        sm_count: usize, fp8_mode: u8, kv_cache: GqaPlaneKvLayout, rank: usize, ranks: usize) -> Result<Self> {
         ensure!(rank < ranks, "invalid DFlash rank {rank}/{ranks}");
         let cfg = GlmDflashConfig::read(snapshot)?;
         let mut layout = Self::new(&cfg.for_tp(ranks)?, representation, capacity, sm_count, fp8_mode, kv_cache)?;
@@ -53,7 +53,7 @@ impl GlmDflashPhysicalLayout {
     }
 
     pub fn new(cfg: &GlmDflashConfig, representation: GlmDraftRepresentation, capacity: GlmDraftCapacity,
-        sm_count: usize, fp8_mode: u8, kv_cache: Qwen4KvCache) -> Result<Self> {
+        sm_count: usize, fp8_mode: u8, kv_cache: GqaPlaneKvLayout) -> Result<Self> {
         ensure!(GlmDraftCapacity::new(capacity.context_slots, capacity.max_batch_sequences, cfg.block)? == capacity,
             "DFlash capacity differs from checkpoint block size");
         // This checked contract validates products before the itemized arithmetic below.
@@ -208,7 +208,7 @@ impl GlmDflashPhysicalLayout {
 /// then linear/attention scratch), from the same checkpoint config the runtime
 /// layout reads. `None` for a dSpark drafter, whose owners are not this layout.
 pub fn draft_device_requests(config: &serde_json::Value, slots: usize, sequences: usize,
-    sms: &[u64], representation: GlmDraftRepresentation, fp8_mode: u8, kv_cache: Qwen4KvCache)
+    sms: &[u64], representation: GlmDraftRepresentation, fp8_mode: u8, kv_cache: GqaPlaneKvLayout)
     -> Result<Option<(Vec<Vec<u64>>, Vec<Vec<u64>>)>> {
     if crate::families::glm5::draft_representation::is_dspark(config) { return Ok(None); }
     let cfg = GlmDflashConfig::from_value(config)?;

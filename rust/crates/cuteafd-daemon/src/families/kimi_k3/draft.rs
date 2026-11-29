@@ -14,9 +14,9 @@ pub(crate) struct Options {
     pub snapshot: PathBuf,
     pub fp8: bool,
     pub tp2_dflash: bool,
-    pub cache_format: cuteafd_core::MlaCacheFormat,
+    pub cache_format: cuteafd_core::MlaKvLayout,
     pub context_window: usize,
-    pub draft_kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
 }
 
 impl Options {
@@ -213,7 +213,7 @@ pub(crate) struct NativeDraft<'a> {
     /// only the immutable target head weights are shared with the target lane.
     fp8_head: Option<(crate::shared::target_head::BlockFp8Head<'a>, Allocation<'a>)>,
     k6_head: Option<(crate::shared::dense_trellis::Projection<'a>, crate::shared::dense_trellis::ProjectionScratch<'a>)>,
-    cache_format: cuteafd_core::MlaCacheFormat,
+    cache_format: cuteafd_core::MlaKvLayout,
     marks: usize,
 }
 
@@ -330,7 +330,7 @@ impl<'a> NativeDraft<'a> {
             context_pending: Cell::new(false), target_streams: streams })
     }
 
-    pub(crate) fn cache_format(&self) -> cuteafd_core::MlaCacheFormat { self.cache_format }
+    pub(crate) fn cache_format(&self) -> cuteafd_core::MlaKvLayout { self.cache_format }
 
     /// Validate the head rank, retaining a separate K6 program and scratch
     /// sized at the drafter's own admitted capacity.
@@ -841,8 +841,8 @@ mod tests {
 
     #[test]
     fn lithos_tp1_and_tp2_keep_one_whole_lead_local_body_and_native_taps() -> Result<()> {
-        use cuteafd_loader::{formats::block_dspark::{BlockDsparkConfig,block_dspark_weight_recipe},
-            plan::testing::{t,write_safetensors},families::qwen4::Qwen4KvCache};
+        use cuteafd_loader::{formats::block_dspark::{BlockDsparkConfig, block_dspark_weight_recipe}, plan::testing::{t, write_safetensors}};
+        use cuteafd_core::GqaPlaneKvLayout;
         let root=tempfile::tempdir()?;
         let raw=include_str!("../../../../cuteafd-loader/src/families/kimi_k3/fixtures/lithos-dspark-config.json");
         std::fs::write(root.path().join("config.json"),raw)?;
@@ -852,16 +852,16 @@ mod tests {
             tensors.borrow_mut().push(t(name,"BF16",shape));Ok::<_,anyhow::Error>(())
         },|parts,cols| { for (name,rows) in parts { tensors.borrow_mut().push(t(*name,"BF16",&[*rows,cols])); } Ok(()) })?;
         write_safetensors(&root.path().join("model.safetensors"),&tensors.into_inner());
-        for head in [0,1] { for context_window in [0,2048] { for kv in [Qwen4KvCache::Bf16,Qwen4KvCache::Fp8] {
+        for head in [0,1] { for context_window in [0,2048] { for kv in [GqaPlaneKvLayout::Bf16,GqaPlaneKvLayout::Fp8] {
             let options=Options { snapshot:root.path().to_owned(),fp8:false,tp2_dflash:false,
-                cache_format:Default::default(),draft_kv_cache:kv,context_window };
+                cache_format:cuteafd_core::MlaKvLayout::Fp8,draft_kv_cache:kv,context_window };
             assert!(crate::shared::speculation::block_dspark::is_dspark(&options.snapshot)?);
             let layout=options.layout(16,8192,188,head)?;
             let DraftLayout::Block(local)=&layout else { anyhow::bail!("Lithos must not create body collectives") };
             assert_eq!((local.config.heads,local.config.kv_heads,local.config.intermediate),(64,16,14336));
             assert_eq!(layout.target_taps(),[7,23,67,83,91]);
             assert_eq!(local.reduction_bytes,0);assert!(local.exchange_buffers.is_empty());
-            layout.validate_capacity(16,64,8192,Default::default())?;
+            layout.validate_capacity(16,64,8192,cuteafd_core::MlaKvLayout::Fp8)?;
             let (owned,_)=layout.demands(head as u8)?;
             assert!(owned.owned.iter().all(|d|d.gpu==head as u8));
             assert!(Options {tp2_dflash:true,..options}.layout(16,8192,188,head).is_err());
@@ -871,7 +871,7 @@ mod tests {
 
     #[test]
     fn precision_is_one_explicit_resident_representation() {
-        let options = Options { snapshot: PathBuf::new(), fp8: false, cache_format: Default::default(), tp2_dflash: false, context_window: 0, draft_kv_cache: Default::default() };
+        let options = Options { snapshot: PathBuf::new(), fp8: false, cache_format: cuteafd_core::MlaKvLayout::Fp8, tp2_dflash: false, context_window: 0, draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8 };
         assert_eq!(options.representation(), GlmDraftRepresentation::Bf16Only);
         assert_eq!(Options { fp8: true, ..options }.representation(), GlmDraftRepresentation::Fp8Only);
     }
@@ -911,7 +911,7 @@ mod tests {
         // SAFETY: golden-run supplies the sealed library; all borrowers drop before it.
         let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&native)? });
         let programs = library.programs()?.with_manifest(&manifest)?;
-        let cache_format = cuteafd_core::MlaCacheFormat::Fp8;
+        let cache_format = cuteafd_core::MlaKvLayout::Fp8;
         let spark_cap = cuteafd_core::memory_policy::MemoryPolicy { spark_cap: Some(110 << 30), ..Default::default() };
         let loaded = spark_cap.scoped(|| startup::load(&library, &programs, &checkpoint, &cfg, &cfg, startup::Options { media: None, role: startup::Role::Golden { skip_routed_experts: false }, expert_usage: false, expert_usage_reader: Default::default(),
             cache_format, attention: None, devices: [0], native_lib: &native, manifest: &manifest, peers,
@@ -919,7 +919,7 @@ mod tests {
             rows: 2048, waves: 2, prefill_rows: Some(1024),
             context: cuteafd_loader::placement::planner::Context::pinned(8192), slots: 2, marks: 0, max_context: 8192, pool_tokens: Some(16384), graphs: false, decode_graphs: false,
             ffn_mode: cuteafd_ffi::KimiFfnMode::default(), hosted_layers: Some(hosted_layers),
-            draft: Some(Options { snapshot: drafter, fp8: true, tp2_dflash: false, cache_format, context_window: 0, draft_kv_cache: Default::default() }), verify_rows: 0, decode_rows: 64, prefix: None,
+            draft: Some(Options { snapshot: drafter, fp8: true, tp2_dflash: false, cache_format, context_window: 0, draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8 }), verify_rows: 0, decode_rows: 64, prefix: None,
             prove_serve_admission: false,
         }))?;
         let engine = &loaded.engine;
@@ -1009,7 +1009,7 @@ mod tests {
             rows: TARGET_TAP_ROWS, waves: 2, prefill_rows: None, context: cuteafd_loader::placement::planner::Context::pinned(524_288), slots: 1, marks: 1, max_context: 524_288,
             pool_tokens: Some(524_288), graphs: true, decode_graphs: true, ffn_mode: cuteafd_ffi::KimiFfnMode::default(),
             hosted_layers: Some(hosted_layers),
-            draft: Some(Options { snapshot: drafter, fp8: true, tp2_dflash, cache_format, context_window: 0, draft_kv_cache: Default::default() }), verify_rows: 0, decode_rows: 64, prefix: None,
+            draft: Some(Options { snapshot: drafter, fp8: true, tp2_dflash, cache_format, context_window: 0, draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8 }), verify_rows: 0, decode_rows: 64, prefix: None,
             prove_serve_admission: false,
         })?;
         let engine = &loaded.engine;

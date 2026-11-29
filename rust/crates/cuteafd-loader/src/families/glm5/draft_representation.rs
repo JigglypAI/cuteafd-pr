@@ -230,7 +230,7 @@ pub fn draft_fp8_scratch_bytes(rows: u64, k: u64, n: u64, sms: u64, mode: u8) ->
 /// SM-independent owned arenas and candidate-local linear/attention scratch at readiness.
 /// The target head and its mask row are borrowed.
 pub fn draft_workspace_bytes(g: GlmDraftGeometry, capacity: GlmDraftCapacity, block: u64,
-    fp8: bool, sms: u64, mode: u8, kv_cache: crate::families::qwen4::Qwen4KvCache) -> Result<(u64, u64), GlmDraftStorageError> {
+    fp8: bool, sms: u64, mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<(u64, u64), GlmDraftStorageError> {
     // Validate before arithmetic, including hostile config.json values. Native kernels and
     // allocation indices are signed32; the additional bound keeps all arena products in u64.
     if [g.hidden, g.intermediate, g.layers, g.heads, g.kv_heads, g.head_dim, g.taps, g.vocab,
@@ -318,13 +318,13 @@ pub struct DraftResidency {
     pub weights: crate::placement::ResidentWeights,
 }
 
-pub fn draft_resident_bytes(config: &serde_json::Value, slots: usize, sequences: usize, sms: u64, kv_cache: crate::families::qwen4::Qwen4KvCache)
+pub fn draft_resident_bytes(config: &serde_json::Value, slots: usize, sequences: usize, sms: u64, kv_cache: cuteafd_core::GqaPlaneKvLayout)
     -> Result<DraftResidency, GlmDraftStorageError> {
     draft_resident_bytes_with_mode(config, slots, sequences, sms, GlmDraftRepresentation::Fp8Only, 2, kv_cache)
 }
 
 pub fn draft_resident_bytes_with_mode(config: &serde_json::Value, slots: usize, sequences: usize, sms: u64,
-    representation: GlmDraftRepresentation, mode: u8, kv_cache: crate::families::qwen4::Qwen4KvCache) -> Result<DraftResidency, GlmDraftStorageError> {
+    representation: GlmDraftRepresentation, mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<DraftResidency, GlmDraftStorageError> {
     if mode > 2 || sms == 0 || sms > 4096 { return Err(GlmDraftStorageError::Unsupported("invalid draft scratch mode or SM count")); }
     if is_dspark(config) {
         return dspark_resident_bytes(config, slots, sequences.min(32), sms, representation, mode, kv_cache);
@@ -340,7 +340,7 @@ pub fn draft_resident_bytes_with_mode(config: &serde_json::Value, slots: usize, 
 }
 
 fn dspark_resident_bytes(config: &serde_json::Value, slots: usize, sequences: usize, sms: u64,
-    representation: GlmDraftRepresentation, mode: u8, kv_cache: crate::families::qwen4::Qwen4KvCache) -> Result<DraftResidency, GlmDraftStorageError> {
+    representation: GlmDraftRepresentation, mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<DraftResidency, GlmDraftStorageError> {
     block_dspark_resident_bytes(config, slots, sequences, sms, representation, mode, 2048, kv_cache)
 }
 
@@ -348,7 +348,7 @@ fn dspark_resident_bytes(config: &serde_json::Value, slots: usize, sequences: us
 /// target embedding/head remain borrowed, never charged as owned draft weights.
 #[allow(clippy::too_many_arguments)]
 pub fn block_dspark_resident_bytes(config: &serde_json::Value, slots: usize, sequences: usize, sms: u64,
-    representation: GlmDraftRepresentation, mode: u8, capacity: usize, kv_cache: crate::families::qwen4::Qwen4KvCache)
+    representation: GlmDraftRepresentation, mode: u8, capacity: usize, kv_cache: cuteafd_core::GqaPlaneKvLayout)
     -> Result<DraftResidency, GlmDraftStorageError> {
     if mode > 2 || sms == 0 || sms > 4096 {
         return Err(GlmDraftStorageError::Unsupported("invalid draft scratch mode or SM count"));
@@ -405,7 +405,7 @@ pub fn block_dspark_resident_bytes(config: &serde_json::Value, slots: usize, seq
 #[allow(clippy::too_many_arguments)]
 pub fn block_dspark_paged_resident_bytes(config: &serde_json::Value, slots: usize, sequences: usize,
     sms: u64, representation: GlmDraftRepresentation, mode: u8, context: usize,
-    target_tokens: usize, kv: crate::families::qwen4::Qwen4KvCache)
+    target_tokens: usize, kv: cuteafd_core::GqaPlaneKvLayout)
     -> Result<DraftResidency, GlmDraftStorageError> {
     let cfg = crate::formats::block_dspark::BlockDsparkConfig::from_json(config)
         .map_err(|_| GlmDraftStorageError::Unsupported("invalid dSpark checkpoint"))?;
@@ -499,7 +499,7 @@ mod tests {
             let cap = flash_draft_capacity(&config,slots,sequences).unwrap();
             assert_eq!((cap.context_slots,cap.max_batch_sequences,cap.block_rows),expected);
             let residency = draft_resident_bytes(&config,cap.context_slots,cap.max_batch_sequences,
-                188,crate::families::qwen4::Qwen4KvCache::Bf16).unwrap();
+                188,cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
             assert!(residency.owned > residency.weights.0 && residency.weights.0 > 0 && residency.scratch > 0);
         }
         let mut specforge = config["transformer_layer_config"].clone();
@@ -511,7 +511,7 @@ mod tests {
             "mask_token_id":154856,"target_layer_ids":[19,27,31,35,39,43]});
         assert!(is_dspark(&specforge));
         assert_eq!(flash_draft_capacity(&specforge,None,8).unwrap().block_rows,64);
-        assert!(draft_resident_bytes(&specforge,20,8,188,crate::families::qwen4::Qwen4KvCache::Bf16).is_ok());
+        assert!(draft_resident_bytes(&specforge,20,8,188,cuteafd_core::GqaPlaneKvLayout::Bf16).is_ok());
         assert!(flash_draft_capacity(&config,Some(0),8).is_err());
         assert!(flash_draft_capacity(&config,None,0).is_err());
     }
@@ -544,8 +544,8 @@ mod tests {
             "enable_confidence_head":true,"confidence_head_with_markov":true,"num_target_layers":64,
             "dflash_config":{"projector_type":"dspark","mask_token_id":248077,
                 "target_layer_ids":[4,16,28,40,52]}});
-        use crate::families::qwen4::Qwen4KvCache;
-        for (format, plane) in [(Qwen4KvCache::Bf16, 8 * 128 * 2), (Qwen4KvCache::Fp8, 1056)] {
+        use cuteafd_core::GqaPlaneKvLayout;
+        for (format, plane) in [(GqaPlaneKvLayout::Bf16, 8 * 128 * 2), (GqaPlaneKvLayout::Fp8, 1056)] {
             let bytes = |capacity| block_dspark_resident_bytes(&config, 1, 1, 188,
                 GlmDraftRepresentation::Bf16Only, 0, capacity, format).unwrap();
             let small = bytes(2048);
@@ -573,12 +573,12 @@ mod tests {
                 "layer_types":vec!["sliding_attention";5],"sliding_window":2048,
                 "rope_parameters":{"rope_type":"default","rope_theta":10000.0},
                 "vocab_size":163840}});
-        use crate::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         let cfg = crate::formats::block_dspark::BlockDsparkConfig::from_json(&config).unwrap();
         assert_eq!(cfg.taps, [75,79,83,87,91]);
         let bytes = |config: &serde_json::Value, slots| block_dspark_paged_resident_bytes(
             config, slots, 1, 188, GlmDraftRepresentation::Bf16Only, 0,
-            2048, 1_393_792, Qwen4KvCache::Bf16).unwrap();
+            2048, 1_393_792, GqaPlaneKvLayout::Bf16).unwrap();
         let rank512 = bytes(&config, 1);
         assert_eq!(bytes(&config, 2).owned - rank512.owned, 40 << 20);
         config["markov_rank"] = serde_json::json!(256);
@@ -592,7 +592,7 @@ mod tests {
         let g = geometry(true);
         let capacity = GlmDraftCapacity::new(8,8,8).unwrap();
         let layout = GlmDraftRuntimeLayout::new(g,GlmDraftRepresentation::Fp8Only,capacity,2048).unwrap();
-        let (arenas,scratch) = draft_workspace_bytes(g,capacity,8,true,188,2, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap();
+        let (arenas,scratch) = draft_workspace_bytes(g,capacity,8,true,188,2, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
         let old_attention = 8 * 8 * 17 * 64 * 130 * 4;
         let new_attention = crate::serving_capacity::draft_attention_workspace_bytes(8, 8, 2,
             2056, 128, 188).unwrap();
@@ -601,21 +601,21 @@ mod tests {
         // The shared fc arena adds 128 rows * (20480 / 256) K tiles * 4 B.
         assert_eq!(scratch,30_491_648 + 128 * 80 * 4 + new_attention);
         let mut invalid = g; invalid.conv_group = 0;
-        assert!(draft_workspace_bytes(invalid,capacity,8,true,188,2, crate::families::qwen4::Qwen4KvCache::Bf16).is_err());
+        assert!(draft_workspace_bytes(invalid,capacity,8,true,188,2, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
     }
 
     #[test]
     fn compact_rings_change_only_owned_bytes_for_both_glm_geometries() {
-        use crate::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         for flash in [false, true] {
             let g = geometry(flash);
             let capacity = GlmDraftCapacity::new(20, 16, 8).unwrap();
             for weights in [false, true] {
                 for sms in [170, 188] {
                     let (bf16, bf16_scratch) = draft_workspace_bytes(g, capacity, 8, weights,
-                        sms, 2, Qwen4KvCache::Bf16).unwrap();
+                        sms, 2, GqaPlaneKvLayout::Bf16).unwrap();
                     let (fp8, fp8_scratch) = draft_workspace_bytes(g, capacity, 8, weights,
-                        sms, 2, Qwen4KvCache::Fp8).unwrap();
+                        sms, 2, GqaPlaneKvLayout::Fp8).unwrap();
                     assert_eq!(bf16 - fp8, 2 * g.layers * 20 * 2048 * (2048 - 1056));
                     assert_eq!(bf16_scratch, fp8_scratch);
                 }

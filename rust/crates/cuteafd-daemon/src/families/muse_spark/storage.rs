@@ -44,7 +44,7 @@ pub(crate) struct RankKv<'a> {
     pub rings: Allocation<'a>,
     pub layers: Vec<LayerKv>,
     pub extents: KvExtents,
-    pub format: cuteafd_loader::families::muse_spark::cache::MuseKvCache,
+    pub format: cuteafd_core::GqaRowKvLayout,
 }
 
 impl<'a> RankKv<'a> {
@@ -53,7 +53,7 @@ impl<'a> RankKv<'a> {
         cfg: &MuseSparkConfig, ranks: usize) -> Result<()> {
         inventory.device("pool", self.pool.buffer)?;
         inventory.device("rings", self.rings.buffer)?;
-        if self.format == cuteafd_loader::families::muse_spark::cache::MuseKvCache::Fp8 {
+        if (match self.format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }) {
             let heads = cfg.kv_heads / ranks;
             let payload = self.format.payload_bytes(heads, cfg.head_dim);
             let stride = self.format.record_bytes(heads, cfg.head_dim);
@@ -116,8 +116,8 @@ mod tests {
     fn ring_extents_equal_the_admitted_charge() -> Result<()> {
         let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
         for (ranks, format) in [1usize, 2].into_iter().flat_map(|rank|
-            [cuteafd_loader::families::muse_spark::cache::MuseKvCache::Bf16,
-             cuteafd_loader::families::muse_spark::cache::MuseKvCache::Fp8].into_iter().map(move |format| (rank, format))) {
+            [cuteafd_core::GqaRowKvLayout::Bf16,
+             cuteafd_core::GqaRowKvLayout::Fp8].into_iter().map(move |format| (rank, format))) {
             let cache = MuseCacheLayout::with_format(&cfg, ranks, format)?;
             let extents = KvExtents::new(&cfg, &cache, 1 << 20, 16)?;
             let record = format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;

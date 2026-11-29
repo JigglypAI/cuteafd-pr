@@ -100,7 +100,7 @@ pub struct BlockDsparkRuntimeLayout {
     pub config: BlockDsparkConfig,
     pub context_capacity: usize,
     pub target_tokens: usize,
-    pub kv_cache: crate::families::qwen4::Qwen4KvCache,
+    pub kv_cache: cuteafd_core::GqaPlaneKvLayout,
     pub weight_requests: Vec<(String, usize)>,
     pub capacity: crate::families::glm5::draft_representation::GlmDraftCapacity,
     pub weights: crate::serving_capacity::WeightArenaLayout,
@@ -116,15 +116,15 @@ pub struct BlockDsparkRuntimeLayout {
 impl BlockDsparkRuntimeLayout {
     pub fn new(snapshot: &Path, slots: usize, sequences: usize, sms: usize, arena: &str)
         -> anyhow::Result<Self> {
-        Self::with_kv(snapshot,slots,sequences,sms,arena,crate::families::qwen4::Qwen4KvCache::Bf16)
+        Self::with_kv(snapshot,slots,sequences,sms,arena,cuteafd_core::GqaPlaneKvLayout::Bf16)
     }
     pub fn with_kv(snapshot: &Path, slots: usize, sequences: usize, sms: usize, arena: &str,
-        kv_cache:crate::families::qwen4::Qwen4KvCache) -> anyhow::Result<Self> {
+        kv_cache:cuteafd_core::GqaPlaneKvLayout) -> anyhow::Result<Self> {
         Self::with_representation(snapshot, slots, sequences, sms, arena, kv_cache,
             crate::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only)
     }
     pub fn with_representation(snapshot: &Path, slots: usize, sequences: usize, sms: usize, arena: &str,
-        kv_cache: crate::families::qwen4::Qwen4KvCache,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout,
         representation: crate::families::glm5::draft_representation::GlmDraftRepresentation) -> anyhow::Result<Self> {
         let context = BlockDsparkConfig::read(snapshot)?.window
             .ok_or_else(|| anyhow::anyhow!("full-context block draft requires explicit admission"))?;
@@ -133,7 +133,7 @@ impl BlockDsparkRuntimeLayout {
     }
 
     pub fn with_context(snapshot: &Path, slots: usize, sequences: usize, sms: usize, arena: &str,
-        kv_cache: crate::families::qwen4::Qwen4KvCache,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout,
         representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
         context: usize, target_tokens: usize, context_window: usize) -> anyhow::Result<Self> {
         use anyhow::{ensure, Context};
@@ -210,12 +210,12 @@ impl BlockDsparkRuntimeLayout {
     /// Rank-local body workspace sized from the source checkpoint. Each peer
     /// retains full residual rows but only its own heads, neurons and KV planes.
     pub fn for_rank(snapshot:&Path,slots:usize,sequences:usize,sms:usize,arena:&str,
-        kv_cache:crate::families::qwen4::Qwen4KvCache,rank:usize,ranks:usize,lead:usize)->anyhow::Result<Self> {
+        kv_cache:cuteafd_core::GqaPlaneKvLayout,rank:usize,ranks:usize,lead:usize)->anyhow::Result<Self> {
         Self::for_rank_representation(snapshot, slots, sequences, sms, arena, kv_cache, rank, ranks, lead,
             crate::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only)
     }
     pub fn for_rank_representation(snapshot:&Path,slots:usize,sequences:usize,sms:usize,arena:&str,
-        kv_cache:crate::families::qwen4::Qwen4KvCache,rank:usize,ranks:usize,lead:usize,
+        kv_cache:cuteafd_core::GqaPlaneKvLayout,rank:usize,ranks:usize,lead:usize,
         representation:crate::families::glm5::draft_representation::GlmDraftRepresentation)->anyhow::Result<Self> {
         use anyhow::{ensure,Context};
         ensure!(matches!(ranks,1|2) && rank<ranks && lead<ranks,"invalid block draft rank");
@@ -635,7 +635,7 @@ impl BlockDsparkConfig {
     /// Full layers share the target token budget; windowed layers keep their
     /// original slot-local rings. Both use the shared draft cache inventory.
     pub fn paged_cache_layout(&self, slots: usize, context: usize, target_tokens: usize,
-        kv: crate::families::qwen4::Qwen4KvCache) -> Result<super::dflash::DraftCacheLayout, DsparkConfigError> {
+        kv: cuteafd_core::GqaPlaneKvLayout) -> Result<super::dflash::DraftCacheLayout, DsparkConfigError> {
         let invalid = || DsparkConfigError::Unsupported("invalid dSpark paged cache admission".into());
         if slots == 0 || context == 0 || target_tokens == 0
             || context.checked_add(self.block).is_none_or(|n| n > i32::MAX as usize)
@@ -964,31 +964,31 @@ mod tests {
         assert_eq!(total(&two)-total(&one),5*2*2048*8*128*2);
         assert_eq!(one.window_mark_bytes()?,(16usize+5*2*2048*8*128*2).div_ceil(256)*256);
         let fp8=BlockDsparkRuntimeLayout::with_kv(root.path(),1,1,188,"test/draft",
-            crate::families::qwen4::Qwen4KvCache::Fp8)?;
-        let plane=crate::families::qwen4::Qwen4KvCache::Fp8.plane_record_bytes(8,128);
+            cuteafd_core::GqaPlaneKvLayout::Fp8)?;
+        let plane=cuteafd_core::GqaPlaneKvLayout::Fp8.plane_record_bytes(8,128);
         assert_eq!(total(&one)-total(&fp8),5*2*2048*(8*128*2-plane));
         assert_eq!(fp8.window_mark_bytes()?,(16usize+5*2*2048*plane).div_ceil(256)*256);
         assert_eq!(one.weights,fp8.weights);
         use crate::families::glm5::draft_representation::GlmDraftRepresentation;
         let quant=BlockDsparkRuntimeLayout::with_representation(root.path(),1,1,188,"test/quant",
-            crate::families::qwen4::Qwen4KvCache::Bf16,GlmDraftRepresentation::Fp8Only)?;
+            cuteafd_core::GqaPlaneKvLayout::Bf16,GlmDraftRepresentation::Fp8Only)?;
         assert!(quant.weights.payload_bytes() < one.weights.payload_bytes());
         assert_eq!(quant.window_mark_bytes()?,one.window_mark_bytes()?);
         assert!(quant.buffers.iter().any(|(name,bytes)|name=="workspace.fp8-linear" && *bytes>0));
         for rank in 0..2 {
             let quant=BlockDsparkRuntimeLayout::for_rank_representation(root.path(),1,1,188,"test/quant",
-                crate::families::qwen4::Qwen4KvCache::Fp8,rank,2,0,GlmDraftRepresentation::Fp8Only)?;
+                cuteafd_core::GqaPlaneKvLayout::Fp8,rank,2,0,GlmDraftRepresentation::Fp8Only)?;
             let native=BlockDsparkRuntimeLayout::for_rank(root.path(),1,1,188,"test/native",
-                crate::families::qwen4::Qwen4KvCache::Fp8,rank,2,0)?;
+                cuteafd_core::GqaPlaneKvLayout::Fp8,rank,2,0)?;
             assert!(quant.weights.payload_bytes()<native.weights.payload_bytes());
             assert_eq!(quant.weight_requests.iter().filter(|(name,_)|name.ends_with(".payload")).count(),21);
             assert_eq!(quant.window_mark_bytes()?,native.window_mark_bytes()?);
             assert!(quant.buffers.iter().any(|(name,_)|name=="workspace.fp8-linear"));
         }
         let lead=BlockDsparkRuntimeLayout::for_rank(root.path(),1,1,188,"test/draft/1",
-            crate::families::qwen4::Qwen4KvCache::Bf16,0,2,0)?;
+            cuteafd_core::GqaPlaneKvLayout::Bf16,0,2,0)?;
         let peer=BlockDsparkRuntimeLayout::for_rank(root.path(),1,1,188,"test/draft/0",
-            crate::families::qwen4::Qwen4KvCache::Bf16,1,2,0)?;
+            cuteafd_core::GqaPlaneKvLayout::Bf16,1,2,0)?;
         assert_eq!((lead.config.heads,lead.config.kv_heads,lead.config.intermediate),(20,4,5120));
         assert!(lead.weights.view("markov_head.markov_w1.weight").is_some());
         assert!(peer.weights.view("markov_head.markov_w1.weight").is_none());
@@ -1012,7 +1012,7 @@ mod tests {
         for physical_lead in [0,1] {
             for rank in 0..2 {
                 let local=BlockDsparkRuntimeLayout::for_rank(root.path(),1,1,188,&format!("test/draft/{rank}"),
-                    crate::families::qwen4::Qwen4KvCache::Bf16,rank,2,physical_lead)?;
+                    cuteafd_core::GqaPlaneKvLayout::Bf16,rank,2,physical_lead)?;
                 assert_eq!(local.weights.view("markov_head.markov_w1.weight").is_some(),rank==physical_lead);
                 assert_eq!(local.buffers.iter().any(|(n,_)|n=="workspace.logits"),rank==physical_lead);
             }
@@ -1075,7 +1075,8 @@ mod tests {
 
     #[test]
     fn lithos_full_pool_and_window_owners_charge_once_in_both_formats() -> anyhow::Result<()> {
-        use crate::families::{glm5::draft_representation::GlmDraftRepresentation,qwen4::Qwen4KvCache};
+        use crate::families::glm5::draft_representation::GlmDraftRepresentation;
+        use cuteafd_core::GqaPlaneKvLayout;
         use crate::plan::testing::{t,write_safetensors};
         let root=tempfile::tempdir()?;
         let raw=lithos();
@@ -1123,7 +1124,7 @@ mod tests {
         }
         assert_eq!(fp8.len(),bf16.len()+body.borrow().len());
         for representation in [GlmDraftRepresentation::Bf16Only,GlmDraftRepresentation::Fp8Only] {
-            for (kv,per_token) in [(Qwen4KvCache::Bf16,20480),(Qwen4KvCache::Fp8,10880)] {
+            for (kv,per_token) in [(GqaPlaneKvLayout::Bf16,20480),(GqaPlaneKvLayout::Fp8,10880)] {
                 let full=BlockDsparkRuntimeLayout::with_context(root.path(),16,8,188,"kimi/draft/1",
                     kv,representation,8192,1<<21,0)?;
                 assert_eq!(full.window_mark_bytes()?,0);
@@ -1381,9 +1382,9 @@ mod tests {
 
     #[test]
     fn shared_paged_inventory_is_token_budget_not_slot_context_product() {
-        use crate::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         let cfg = BlockDsparkConfig::from_json(&qwen()).unwrap();
-        for kv in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+        for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
             let one = cfg.paged_cache_layout(1, 262144, 8193, kv).unwrap();
             let many = cfg.paged_cache_layout(16, 262144, 8193, kv).unwrap();
             assert_eq!(one.full_bytes, many.full_bytes);

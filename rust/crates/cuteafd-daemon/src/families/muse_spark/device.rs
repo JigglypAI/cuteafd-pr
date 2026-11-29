@@ -63,13 +63,13 @@ pub(crate) enum LayerKv {
 pub(crate) struct RankPrograms<'a> {
     bound: BTreeMap<String, Program<'a>>,
     prefix: &'static str,
-    format: cuteafd_loader::families::muse_spark::cache::MuseKvCache,
+    format: cuteafd_core::GqaRowKvLayout,
     exact_cap: usize,
 }
 
 impl<'a> RankPrograms<'a> {
     pub(crate) fn bind(programs: &'a Programs<'a>, ranks: usize,
-        format: cuteafd_loader::families::muse_spark::cache::MuseKvCache) -> Result<Self> {
+        format: cuteafd_core::GqaRowKvLayout) -> Result<Self> {
         use crate::shared::prefill_packing::{coordinator_row_cap, ProgramRows};
         let inventory = programs::required_with_format(ranks, format)?;
         let exact_cap = coordinator_row_cap(programs, inventory.iter().map(|(name, _)| {
@@ -85,7 +85,7 @@ impl<'a> RankPrograms<'a> {
 
     /// A geometry-free (`muse_`) or per-heads (`muse_`/`muse2_`) program.
     fn get(&self, stem: &str) -> Result<&Program<'a>> {
-        let suffix = if self.format == cuteafd_loader::families::muse_spark::cache::MuseKvCache::Fp8
+        let suffix = if (match self.format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false })
             && (stem.starts_with("qk_norm_") || stem.starts_with("attention_full_")
                 || stem.starts_with("attention_swa_") || stem == "swa_commit") { "_kv_fp8" } else { "" };
         let heads = format!("{}_{stem}{suffix}", self.prefix);

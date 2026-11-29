@@ -1333,9 +1333,8 @@ mod tests {
 
     #[test]
     fn tp2_draft_arenas_replace_only_immutable_physical_owners() -> anyhow::Result<()> {
-        use crate::{families::glm5::{draft_physical::GlmDflashConfig,
-            draft_representation::{GlmDraftCapacity, GlmDraftRepresentation}},
-            families::qwen4::Qwen4KvCache, plan::testing::{t, write_safetensors}};
+        use crate::{families::glm5::{draft_physical::GlmDflashConfig, draft_representation::{GlmDraftCapacity, GlmDraftRepresentation}}, plan::testing::{t, write_safetensors}};
+        use cuteafd_core::GqaPlaneKvLayout;
         let snapshot = tempfile::tempdir()?;
         let config = serde_json::json!({"hidden_size":4096, "intermediate_size":12288, "num_hidden_layers":2,
             "num_attention_heads":32, "num_key_value_heads":8, "head_dim":128, "vocab_size":154880,
@@ -1354,7 +1353,7 @@ mod tests {
             input.requested_pool = Some(262_144);
             let mut process = measured_process((512 << 30, 512 << 30), 8 << 30);
             process.draft_tp2 = super::super::drafter_tp2_inventory(snapshot.path(),
-                GlmDraftCapacity::new(8, 8, draft.block)?, &[188, 188], representation, 2, Qwen4KvCache::Bf16)?;
+                GlmDraftCapacity::new(8, 8, draft.block)?, &[188, 188], representation, 2, GqaPlaneKvLayout::Bf16)?;
             process.draft(snapshot.path(), representation, 2, true)?;
             let layouts = process.draft_tp2.clone();
             let arenas = process.draft_arenas.clone();

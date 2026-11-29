@@ -85,7 +85,7 @@ impl<'a> CompactKv<'a> {
 
     pub(super) fn with_planes(device: Device<'a>, programs: &'a cuteafd_ffi::programs::Programs<'a>,
         rows: usize, heads: &[usize], planes: Vec<Plane<'a>>) -> Result<Self> {
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         ensure!(rows > 0 && !heads.is_empty() && planes.len() == 2, "Step-5 compact producer capacity");
         let sizes = planes.iter().map(|plane| plane.buffer.bytes).collect::<Vec<_>>();
         let writers = heads.iter().copied().map(|heads| {
@@ -93,7 +93,7 @@ impl<'a> CompactKv<'a> {
             let groups = heads / 16;
             let name = if heads == 32 { "step52_pack_fp8_kv_plane" } else { "step5_pack_fp8_kv_plane" };
             let spec = programs.spec(name)?;
-            let record = Qwen4KvCache::Fp8.plane_record_bytes(groups, 192);
+            let record = GqaPlaneKvLayout::Fp8.plane_record_bytes(groups, 192);
             ensure!(sizes.iter().all(|&n| rows.checked_mul(record).is_some_and(|bytes| bytes <= n))
                 && spec.pointers == ["x", "out"] && spec.scalar_kinds == b"i"
                 && spec.capacity_rows as usize >= rows && spec.scratch.is_empty()
@@ -186,7 +186,7 @@ mod tests {
         view_layout(arena, &head_planes, 0)?;
         for depth in [0, 1, 3] {
             let predictor = native::mtp_forecast_workspace(unit, depth,
-                cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8)?;
+                cuteafd_core::GqaPlaneKvLayout::Fp8)?;
             let admitted = native::with_arena_phase(total, projection, predictor)?;
             assert_eq!(admitted - projection, (arena as u64).max(predictor));
         }
@@ -227,9 +227,9 @@ mod tests {
     fn predictor_arena_spans_preserve_live_inputs_output_and_selected_tokens() -> Result<()> {
         let disjoint = |a: (usize, usize), b: (usize, usize)|
             a.0 + a.1 <= b.0 || b.0 + b.1 <= a.0;
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         for (rows, kv_format) in [1, 3, 16, 63, 64, 65, 256, 640, 1025, 4095, 4096]
-            .into_iter().flat_map(|rows| [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8]
+            .into_iter().flat_map(|rows| [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8]
                 .into_iter().map(move |format| (rows, format))) {
             let predictor = usize::try_from(native::mtp_forecast_workspace(rows, 3, kv_format)?)?;
             let attention_sizes = native::swa_planes(rows, 64)?;
@@ -246,7 +246,7 @@ mod tests {
             let selected = (0..3).map(|stage| view_layout(predictor, &metadata_sizes[4..],
                 core + stage * 256).map(|views| views[0])).collect::<Result<Vec<_>>>()?;
             assert_eq!(input_offset, attention_bytes + usize::try_from(native::ffn_region_bytes(rows, rows)?)?);
-            let compact = if kv_format == Qwen4KvCache::Fp8 {
+            let compact = if (match kv_format { GqaPlaneKvLayout::Fp8 => true, GqaPlaneKvLayout::Bf16 => false }) {
                 view_layout(predictor, &native::mtp_compact_planes(rows, kv_format)?,
                     usize::try_from(native::mtp_compact_offset(rows)?)?)?
             } else { Vec::new() };

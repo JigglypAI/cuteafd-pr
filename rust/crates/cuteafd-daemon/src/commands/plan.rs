@@ -15,6 +15,11 @@ fn coordinator_bytes(args: &PlanArgs) -> u64 {
     args.memory.policy().gpu_cap.unwrap_or(cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES)
 }
 
+/// A `--kv-cache` choice no layout of the family's kind stores fails closed.
+fn kv<T>(layout: Result<T, cuteafd_core::KvFormatError>) -> Result<T, PlanError> {
+    layout.map_err(|error| PlanError::InvalidOption { option: "--kv-cache", reason: error.to_string() })
+}
+
 /// The planning options `args` name, validated before any checkpoint is read.
 fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
     if !args.layout && args.exlr8_prefill_activations.is_some() {
@@ -23,6 +28,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
     if !args.layout && args.vision_replicas != 1 {
         return Err(PlanError::InvalidOption { option: "--vision-replicas", reason: "requires --layout to describe replica inventory".into() });
     }
+    let kv_set = cuteafd_core::KvFormatSet { main: args.kv_format, ..Default::default() };
     let mut options = PlanOptions {
         fp8_prefill: args.fp8_prefill.clone(),
         decode_lanes: args.decode_lanes,
@@ -56,27 +62,14 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 rtx_bytes: vec![coordinator_bytes(args); args.rtx],
                 spark_allocation_budget_bytes: args.memory.spark_memory_cap,
                 pool_tokens: args.pool_tokens,
-                dense_qwen_kv: args.kv_format.map(|format| match format {
-                    cuteafd_core::MlaCacheFormat::Bf16 => cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
-                    cuteafd_core::MlaCacheFormat::Fp8 => cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8,
-                }).unwrap_or(cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8),
-                qwen_kv: args.kv_format.map(|format| match format {
-                    cuteafd_core::MlaCacheFormat::Bf16 => cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
-                    cuteafd_core::MlaCacheFormat::Fp8 => cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8,
-                }).unwrap_or_default(),
-                step5_kv: args.kv_format.map(|format| match format {
-                    cuteafd_core::MlaCacheFormat::Bf16 => cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
-                    cuteafd_core::MlaCacheFormat::Fp8 => cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8,
-                }).unwrap_or_default(),
-                inkling_kv: args.kv_format.map(|format| match format {
-                    cuteafd_core::MlaCacheFormat::Bf16 => cuteafd_loader::families::inkling2::InklingKvCache::Bf16,
-                    cuteafd_core::MlaCacheFormat::Fp8 => cuteafd_loader::families::inkling2::InklingKvCache::Fp8,
-                }).unwrap_or_default(),
-                muse_kv: args.kv_format.map(|format| match format {
-                    cuteafd_core::MlaCacheFormat::Bf16 => cuteafd_loader::families::muse_spark::cache::MuseKvCache::Bf16,
-                    cuteafd_core::MlaCacheFormat::Fp8 => cuteafd_loader::families::muse_spark::cache::MuseKvCache::Fp8,
-                }).unwrap_or_default(),
-                mla_kv: args.kv_format.unwrap_or_default(),
+                // One launch value per cache, resolved to each family's physical layout with its
+                // own default; a value no layout of a kind stores fails here, never falls back.
+                dense_qwen_kv: kv(kv_set.gqa_planes(cuteafd_core::GqaPlaneKvLayout::Fp8))?,
+                qwen_kv: kv(kv_set.gqa_planes(cuteafd_core::GqaPlaneKvLayout::Fp8))?,
+                step5_kv: kv(kv_set.gqa_planes(cuteafd_loader::plan::families::step5::DEFAULT_KV))?,
+                inkling_kv: kv(kv_set.gqa_rows(cuteafd_loader::families::inkling2::DEFAULT_KV))?,
+                muse_kv: kv(kv_set.gqa_rows(cuteafd_loader::families::muse_spark::cache::DEFAULT_KV))?,
+                mla_kv: kv(kv_set.mla(cuteafd_core::MlaKvLayout::Fp8))?,
                 qwen_representation: cuteafd_loader::families::qwen4::resident::Qwen4Representation {
                     fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head },
                 qwen_attention_plan_rows: args.attention_plan_rows,
@@ -115,8 +108,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                     .ok_or_else(|| PlanError::InvalidOption { option: "--prefix-cache-mark-mib", reason: "byte budget overflows".into() })?,
                 mimo_prefix_draft: args.mimo_prefix_draft,
                 mimo_rings: args.mimo_rings,
-                mimo_swa_kv: args.mimo_swa_kv_cache.into(),
-                mimo_full_kv: args.mimo_kv_cache.into(),
+                mimo_swa_kv: args.mimo_swa_kv_cache,
+                mimo_full_kv: args.mimo_kv_cache,
                 mimo_expert_input: args.expert_input.into(),
                 draft_sequences: args.draft_sequences,
                 draft_kv_cache: args.draft_kv_cache,
@@ -403,14 +396,61 @@ fn resolve_plan_audio_config(args: &mut PlanArgs, cfg: &std::collections::BTreeM
     Ok(())
 }
 
+/// Families whose target cache serve selects with `KV_CACHE` / `--kv-cache` (MiMo's is
+/// `--mimo-kv-cache`); scripts/lib/family-keys.sh accepts the key for exactly these.
+const KV_CACHE_FAMILIES: [&str; 9] = ["qwen4", "qwen3_5", "kimi_k3", "step5", "muse_spark", "inkling2",
+    "inkling2_mini", "hy4", "hy4_flash"];
+/// Families whose drafter ring serve selects with `DRAFT_KV_CACHE` / `--draft-kv-cache`.
+const DRAFT_KV_CACHE_FAMILIES: [&str; 7] = ["kimi_k3", "inkling2", "inkling2_mini", "glm5", "glm5_flash",
+    "mimo_v2", "muse_spark"];
+/// Families whose target and drafter caches are fixed by their kernels (no serve option).
+const FIXED_KV_FAMILIES: [&str; 4] = ["glm5", "glm5_flash", "mistral_large4", "minimax_m3"];
+const FIXED_DRAFT_KV_FAMILIES: [&str; 7] = ["mistral_large4", "minimax_m3", "qwen3_5", "qwen4", "step5",
+    "hy4", "hy4_flash"];
+
+/// `KV_CACHE`, `SWA_KV_CACHE` and `DRAFT_KV_CACHE` as serve reads them for `family`; an explicit
+/// planner flag for a cache serve cannot select is refused as serve refuses it.
+fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    let get = |key: &str| cfg.get(key).filter(|v| !v.is_empty());
+    if family == "mimo_v2" {
+        if !args.explicit_settings.contains("mimo_kv_cache") {
+            if let Some(value) = get("KV_CACHE") { args.mimo_kv_cache = crate::families::mimo_v2::full_kv_cache(value).map_err(anyhow::Error::msg)?; }
+        }
+        if !args.explicit_settings.contains("mimo_swa_kv_cache") {
+            if let Some(value) = get("SWA_KV_CACHE") { args.mimo_swa_kv_cache = value.parse().context("SWA_KV_CACHE")?; }
+        }
+    } else if KV_CACHE_FAMILIES.contains(&family) {
+        if args.kv_format.is_none() {
+            args.kv_format = get("KV_CACHE").map(|v| v.parse().context("KV_CACHE")).transpose()?;
+        }
+    } else if FIXED_KV_FAMILIES.contains(&family) {
+        // Configuration keys a family does not serve are ignored like every other family knob
+        // (the launcher refuses them); an explicit planner flag is refused as serve refuses it.
+        anyhow::ensure!(args.kv_format.is_none(), "{family} KV records are fixed FP8; --kv-cache is unsupported");
+    }
+    if DRAFT_KV_CACHE_FAMILIES.contains(&family) {
+        resolve_draft_kv_config(args, cfg)?;
+    } else if FIXED_DRAFT_KV_FAMILIES.contains(&family) {
+        anyhow::ensure!(!args.explicit_settings.contains("draft_kv_cache"),
+            "{family} drafter KV format is fixed; --draft-kv-cache is unsupported");
+    }
+    Ok(())
+}
+
+fn resolve_draft_kv_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    if !args.explicit_settings.contains("draft_kv_cache") {
+        if let Some(value) = cfg.get("DRAFT_KV_CACHE").filter(|v| !v.is_empty()) {
+            args.draft_kv_cache = value.parse().context("DRAFT_KV_CACHE")?;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
-    use clap::ValueEnum;
     let get = |key: &str| cfg.get(key).filter(|v| !v.is_empty());
     if family == "deepseek_v41" { resolve_v41_audio(args, cfg)?; }
+    resolve_kv_config(args, family, cfg)?;
     if family == "inkling2" {
-        if !args.explicit_settings.contains("draft_kv_cache") {
-            if let Some(value) = get("DRAFT_KV_CACHE") { args.draft_kv_cache = value.parse()?; }
-        }
         anyhow::ensure!(!args.draft_fp8.unwrap_or(false)
             && matches!(get("SPECULATOR_FP8").map(String::as_str), None | Some("auto" | "off")),
             "Inkling SPECULATOR_FP8 must be auto or off (checkpoint-native drafter)");
@@ -435,13 +475,6 @@ fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collectio
     }
     if glm && !args.explicit_settings.contains("prefill_span_rows") {
         if let Some(value) = get("PREFILL_SPAN_ROWS") { args.prefill_span_rows = value.parse().context("PREFILL_SPAN_ROWS")?; }
-    }
-    if family == "mimo_v2" {
-        if !args.explicit_settings.contains("mimo_kv_cache") {
-            if let Some(value) = get("KV_CACHE") { args.mimo_kv_cache = crate::families::mimo_v2::KvCacheArg::from_str(value, false).map_err(anyhow::Error::msg)?; }
-        }
-    } else if matches!(family, "qwen4" | "qwen3_5" | "kimi_k3" | "step5" | "muse_spark" | "inkling2") && args.kv_format.is_none() {
-        args.kv_format = get("KV_CACHE").map(|v| v.parse().map_err(anyhow::Error::msg)).transpose()?;
     }
     if matches!(family, "qwen4" | "step5") && !args.explicit_settings.contains("native_mtp_layers") {
         if let Some(value) = get("SPECULATOR_DEPTH") { args.native_mtp_layers = value.parse().context("SPECULATOR_DEPTH")?; }
@@ -1074,13 +1107,14 @@ fn resolve_kimi_content(args: &PlanArgs, snapshot: &std::path::Path,
 
 fn kimi_qualification<'a>(args: &'a PlanArgs, _cfg: &'a std::collections::BTreeMap<String, String>)
     -> cuteafd_core::launch_settings::KimiDraftQualification<'a> {
-    use cuteafd_loader::{plan::checkpoint::CoreView, families::qwen4::Qwen4KvCache};
+    use cuteafd_loader::plan::checkpoint::CoreView;
     cuteafd_core::launch_settings::KimiDraftQualification {
         content_qualified: args.kimi_content_qualified,
         core_view: match args.attention.core_view { CoreView::Original => "original", CoreView::K6Compact => "k6-compact", _ => "unqualified" },
         rtx: args.rtx,
-        target_kv: if args.kv_format.unwrap_or_default() == cuteafd_core::MlaCacheFormat::Fp8 { "fp8" } else { "bf16" },
-        draft_kv: if args.draft_kv_cache == Qwen4KvCache::Bf16 { "bf16" } else { "fp8" },
+        // Only launch values the Kimi qualification table knows; anything else is unqualified.
+        target_kv: args.kv_format.map_or("fp8", cuteafd_core::KvPrecision::label),
+        draft_kv: args.draft_kv_cache.label(),
     }
 }
 
@@ -1098,12 +1132,7 @@ fn mimo_drafter_available(args: &PlanArgs, snapshot: &std::path::Path,
 fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     if family == "kimi_k3" {
-        if !args.explicit_settings.contains("draft_kv_cache") {
-            args.draft_kv_cache = match cfg.get("DRAFT_KV_CACHE") {
-                Some(value) => value.parse()?,
-                None => args.draft_kv_cache,
-            };
-        }
+        resolve_draft_kv_config(args, cfg)?;
         args.kimi_content_qualified = resolve_kimi_content(args, snapshot, cfg)?;
         args.speculator=cuteafd_core::launch_settings::kimi_speculator(
             (args.speculator != "auto").then_some(args.speculator.as_str()),cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?.value;
@@ -1905,11 +1934,11 @@ mod tests {
 
     #[test]
     fn step5_plan_defaults_to_fp8_and_preserves_explicit_bf16() {
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         let mut args = args(std::path::Path::new("/model"), 6, false);
-        assert_eq!(options(&args).unwrap().layout.unwrap().step5_kv, Qwen4KvCache::Fp8);
-        for (selected, format) in [(cuteafd_core::MlaCacheFormat::Bf16, Qwen4KvCache::Bf16),
-            (cuteafd_core::MlaCacheFormat::Fp8, Qwen4KvCache::Fp8)] {
+        assert_eq!(options(&args).unwrap().layout.unwrap().step5_kv, GqaPlaneKvLayout::Fp8);
+        for (selected, format) in [(cuteafd_core::KvPrecision::Bf16, GqaPlaneKvLayout::Bf16),
+            (cuteafd_core::KvPrecision::Fp8, GqaPlaneKvLayout::Fp8)] {
             args.kv_format = Some(selected);
             assert_eq!(options(&args).unwrap().layout.unwrap().step5_kv, format);
         }
@@ -1917,11 +1946,11 @@ mod tests {
 
     #[test]
     fn muse_plan_preserves_bf16_until_fp8_quality_qualification() {
-        use cuteafd_loader::families::muse_spark::cache::MuseKvCache;
+        use cuteafd_core::GqaRowKvLayout;
         let mut args = args(std::path::Path::new("/model"), 6, false);
-        assert_eq!(options(&args).unwrap().layout.unwrap().muse_kv, MuseKvCache::Bf16);
-        for (selected, format) in [(cuteafd_core::MlaCacheFormat::Bf16, MuseKvCache::Bf16),
-            (cuteafd_core::MlaCacheFormat::Fp8, MuseKvCache::Fp8)] {
+        assert_eq!(options(&args).unwrap().layout.unwrap().muse_kv, GqaRowKvLayout::Bf16);
+        for (selected, format) in [(cuteafd_core::KvPrecision::Bf16, GqaRowKvLayout::Bf16),
+            (cuteafd_core::KvPrecision::Fp8, GqaRowKvLayout::Fp8)] {
             args.kv_format = Some(selected);
             assert_eq!(options(&args).unwrap().layout.unwrap().muse_kv, format);
         }
@@ -1929,20 +1958,21 @@ mod tests {
 
     #[test]
     fn inkling_plan_and_config_preserve_selected_global_kv() {
-        use cuteafd_loader::families::inkling2::InklingKvCache;
+        use cuteafd_core::GqaRowKvLayout;
         let mut args = args(std::path::Path::new("/model"), 6, false);
-        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, InklingKvCache::Fp8);
+        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, GqaRowKvLayout::Fp8);
         let config = [("KV_CACHE".into(), "fp8".into())].into_iter().collect();
         resolve_family_config(&mut args, "inkling2", &config).unwrap();
-        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, InklingKvCache::Fp8);
-        args.kv_format = Some(cuteafd_core::MlaCacheFormat::Bf16);
+        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, GqaRowKvLayout::Fp8);
+        args.kv_format = Some(cuteafd_core::KvPrecision::Bf16);
         resolve_family_config(&mut args, "inkling2", &config).unwrap();
-        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, InklingKvCache::Bf16);
+        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, GqaRowKvLayout::Bf16);
     }
 
     #[test]
     fn inkling_bundled_speculator_is_explicit_and_preserves_draft_storage() {
-        use cuteafd_loader::{families::qwen4::Qwen4KvCache, plan::spec::DraftOwnership};
+        use cuteafd_loader::plan::spec::DraftOwnership;
+        use cuteafd_core::GqaPlaneKvLayout;
         let mut args = args(std::path::Path::new("/model"), 4, false);
         args.speculator = "auto".into();
         resolve_speculator(&mut args, std::path::Path::new("/model"), "inkling2", &Default::default()).unwrap();
@@ -1956,7 +1986,7 @@ mod tests {
         assert_eq!(DraftOwnership::selected("inkling2", &args.speculator), DraftOwnership::BundledDspark);
         let config = [("DRAFT_KV_CACHE".into(), "bf16".into()), ("SPECULATOR_FP8".into(), "off".into())].into_iter().collect();
         resolve_family_config(&mut args, "inkling2", &config).unwrap();
-        assert_eq!(options(&args).unwrap().layout.unwrap().draft_kv_cache, Qwen4KvCache::Bf16);
+        assert_eq!(options(&args).unwrap().layout.unwrap().draft_kv_cache, GqaPlaneKvLayout::Bf16);
         args.draft_fp8 = Some(true);
         assert!(resolve_family_config(&mut args, "inkling2", &config).is_err());
     }
@@ -1974,12 +2004,101 @@ mod tests {
     }
 
     #[test]
+    fn kv_cache_config_resolves_every_serving_family_and_fixed_families_refuse_it() {
+        use cuteafd_core::{GqaPlaneKvLayout, GqaRowKvLayout, KvPrecision, MlaKvLayout};
+        let model = std::path::Path::new("/model");
+        let layout = options(&args(model, 6, false)).unwrap().layout.unwrap();
+        // Each family's own default (Muse BF16 until quality qualifies FP8).
+        assert_eq!((layout.mla_kv, layout.qwen_kv, layout.dense_qwen_kv, layout.step5_kv, layout.inkling_kv, layout.muse_kv),
+            (MlaKvLayout::Fp8, GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::Fp8,
+                GqaRowKvLayout::Fp8, GqaRowKvLayout::Bf16));
+        let bf16 = [("KV_CACHE".into(), "bf16".into())].into_iter().collect();
+        for family in KV_CACHE_FAMILIES {
+            let mut request = args(model, 6, false);
+            resolve_family_config(&mut request, family, &bf16).unwrap();
+            assert_eq!(request.kv_format, Some(KvPrecision::Bf16), "{family}");
+            let layout = options(&request).unwrap().layout.unwrap();
+            assert_eq!((layout.mla_kv, layout.qwen_kv, layout.dense_qwen_kv, layout.step5_kv, layout.inkling_kv, layout.muse_kv),
+                (MlaKvLayout::Bf16, GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16,
+                    GqaRowKvLayout::Bf16, GqaRowKvLayout::Bf16), "{family}");
+            // An explicit --kv-cache wins over the configuration.
+            let mut explicit = args(model, 6, false);
+            explicit.kv_format = Some(KvPrecision::Fp8);
+            resolve_family_config(&mut explicit, family, &bf16).unwrap();
+            assert_eq!(explicit.kv_format, Some(KvPrecision::Fp8), "{family}");
+        }
+        for family in FIXED_KV_FAMILIES {
+            let mut configured = args(model, 6, false);
+            resolve_family_config(&mut configured, family, &bf16).unwrap();
+            assert_eq!(configured.kv_format, None, "{family} ignores KV_CACHE");
+            let mut explicit = args(model, 6, false);
+            explicit.kv_format = Some(KvPrecision::Fp8);
+            assert!(resolve_family_config(&mut explicit, family, &Default::default()).is_err(), "{family}");
+        }
+        // A choice no layout stores fails closed at plan, never falls back.
+        let mut request = args(model, 6, false);
+        request.kv_format = Some(KvPrecision::Int8);
+        assert!(matches!(options(&request), Err(PlanError::InvalidOption { option: "--kv-cache", .. })));
+    }
+
+    #[test]
+    fn draft_kv_cache_config_reaches_every_selectable_drafter() {
+        use cuteafd_core::GqaPlaneKvLayout;
+        let model = std::path::Path::new("/model");
+        let bf16 = [("DRAFT_KV_CACHE".into(), "bf16".into())].into_iter().collect();
+        for family in DRAFT_KV_CACHE_FAMILIES {
+            let mut request = args(model, 6, false);
+            resolve_family_config(&mut request, family, &bf16).unwrap();
+            assert_eq!(options(&request).unwrap().layout.unwrap().draft_kv_cache, GqaPlaneKvLayout::Bf16, "{family}");
+            let mut explicit = args(model, 6, false);
+            explicit.draft_kv_cache = GqaPlaneKvLayout::Fp8;
+            explicit.explicit_settings.insert("draft_kv_cache".into());
+            resolve_family_config(&mut explicit, family, &bf16).unwrap();
+            assert_eq!(explicit.draft_kv_cache, GqaPlaneKvLayout::Fp8, "{family}");
+            let int8 = [("DRAFT_KV_CACHE".into(), "int8".into())].into_iter().collect();
+            assert!(resolve_family_config(&mut args(model, 6, false), family, &int8).is_err(), "{family}");
+        }
+        for family in FIXED_DRAFT_KV_FAMILIES {
+            let mut configured = args(model, 6, false);
+            configured.draft_kv_cache = GqaPlaneKvLayout::Fp8;
+            resolve_family_config(&mut configured, family, &bf16).unwrap();
+            assert_eq!(configured.draft_kv_cache, GqaPlaneKvLayout::Fp8, "{family} ignores DRAFT_KV_CACHE");
+            let mut explicit = args(model, 6, false);
+            explicit.explicit_settings.insert("draft_kv_cache".into());
+            assert!(resolve_family_config(&mut explicit, family, &Default::default()).is_err(), "{family}");
+            // The CLI default alone is not a selection.
+            resolve_family_config(&mut args(model, 6, false), family, &Default::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn mimo_swa_kv_cache_config_matches_serving() {
+        use cuteafd_core::MimoKvLayout;
+        let model = std::path::Path::new("/model");
+        let layout = options(&args(model, 6, false)).unwrap().layout.unwrap();
+        assert_eq!((layout.mimo_full_kv, layout.mimo_swa_kv), (MimoKvLayout::Int8, MimoKvLayout::Int8));
+        let config = [("KV_CACHE".into(), "bf16".into()), ("SWA_KV_CACHE".into(), "fp8".into())].into_iter().collect();
+        let mut request = args(model, 6, false);
+        resolve_family_config(&mut request, "mimo_v2", &config).unwrap();
+        let layout = options(&request).unwrap().layout.unwrap();
+        assert_eq!((layout.mimo_full_kv, layout.mimo_swa_kv), (MimoKvLayout::Bf16, MimoKvLayout::Fp8));
+        let mut explicit = args(model, 6, false);
+        explicit.explicit_settings.insert("mimo_swa_kv_cache".into());
+        resolve_family_config(&mut explicit, "mimo_v2", &config).unwrap();
+        assert_eq!(explicit.mimo_swa_kv_cache, MimoKvLayout::Int8);
+        // Full attention has no FP8 programs; serve-mimo refuses it as the planner does.
+        let fp8 = [("KV_CACHE".into(), "fp8".into())].into_iter().collect();
+        assert!(resolve_family_config(&mut args(model, 6, false), "mimo_v2", &fp8).is_err());
+        assert!(crate::families::mimo_v2::full_kv_cache("fp8").is_err());
+    }
+
+    #[test]
     fn kimi_plan_defaults_to_fp8_and_preserves_explicit_bf16() {
-        use cuteafd_core::MlaCacheFormat;
+        use cuteafd_core::MlaKvLayout;
         let mut args = args(std::path::Path::new("/model"), 6, false);
-        assert_eq!(options(&args).unwrap().layout.unwrap().mla_kv, MlaCacheFormat::Fp8);
-        for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
-            args.kv_format = Some(format);
+        assert_eq!(options(&args).unwrap().layout.unwrap().mla_kv, MlaKvLayout::Fp8);
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
+            args.kv_format = Some(cuteafd_core::PhysicalKvLayout::format(format).content);
             assert_eq!(options(&args).unwrap().layout.unwrap().mla_kv, format);
         }
     }
@@ -2162,7 +2281,7 @@ mod tests {
             test_host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
             fp8_prefill: Default::default(),
             attention: Default::default(),
-            draft_kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
+            draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16,
             draft_context_window: 0,
             expert_partial_bf16_max_rows: cuteafd_loader::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
             exlr8_manifest: None,
@@ -2223,8 +2342,8 @@ mod tests {
             prefix_cache_mark_mib: 2048,
             mimo_prefix_draft: false,
             mimo_rings: 0,
-            mimo_swa_kv_cache: crate::families::mimo_v2::SwaKvCacheArg::Int8,
-            mimo_kv_cache: crate::families::mimo_v2::KvCacheArg::Int8,
+            mimo_swa_kv_cache: cuteafd_core::MimoKvLayout::Int8,
+            mimo_kv_cache: cuteafd_core::MimoKvLayout::Int8,
             expert_input: crate::families::mimo_v2::engine::ExpertInput::Fp8,
             draft_sequences: None,
             draft_context_slots: None,
@@ -3406,10 +3525,10 @@ mod tests {
     #[test]
     fn dense_kv_defaults_to_fp8_and_preserves_explicit_formats() {
         use clap::Parser;
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
-        for (extra, expected) in [(&[][..], Qwen4KvCache::Fp8),
-            (&["--kv-cache", "bf16"][..], Qwen4KvCache::Bf16),
-            (&["--kv-cache", "fp8"][..], Qwen4KvCache::Fp8)] {
+        use cuteafd_core::GqaPlaneKvLayout;
+        for (extra, expected) in [(&[][..], GqaPlaneKvLayout::Fp8),
+            (&["--kv-cache", "bf16"][..], GqaPlaneKvLayout::Bf16),
+            (&["--kv-cache", "fp8"][..], GqaPlaneKvLayout::Fp8)] {
             let cli = crate::cli::Cli::try_parse_from(
                 ["cuteafd", "plan", "/not-read", "--layout"].into_iter().chain(extra.iter().copied())).unwrap();
             let crate::cli::Commands::Plan(args) = cli.command else { panic!("plan") };

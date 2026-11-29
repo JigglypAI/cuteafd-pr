@@ -13,12 +13,12 @@ pub fn geometry(cfg: &KimiK3Config) -> KdaGeometry {
 
 /// Exact physical host snapshot segments: both KDA shards and every resident
 /// MLA copy. Head-split MLA keeps two copies, so neither may be deduplicated.
-pub fn cache_geometry(cfg: &KimiK3Config, mla_layers: [usize; 2], cache_format: cuteafd_core::MlaCacheFormat)
+pub fn cache_geometry(cfg: &KimiK3Config, mla_layers: [usize; 2], cache_format: cuteafd_core::MlaKvLayout)
     -> Result<crate::serving_capacity::FamilyCacheGeometry, crate::serving_capacity::CacheGeometryError> {
     cache_geometry_for_ranks(cfg, &mla_layers, cache_format)
 }
 
-pub fn cache_geometry_for_ranks(cfg: &KimiK3Config, mla_layers: &[usize], cache_format: cuteafd_core::MlaCacheFormat)
+pub fn cache_geometry_for_ranks(cfg: &KimiK3Config, mla_layers: &[usize], cache_format: cuteafd_core::MlaKvLayout)
     -> Result<crate::serving_capacity::FamilyCacheGeometry, crate::serving_capacity::CacheGeometryError> {
     use crate::serving_capacity::{CacheGeometryError, FamilyCacheGeometry, KvPlacement, RankCacheGeometry};
     if !matches!(mla_layers.len(), 1 | 2) || cfg.kda_heads != 96 || cfg.kda_head_dim != 128 || cfg.kda_conv != 4
@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn single_owner_cache_contains_full_state_and_each_mla_layer_once() {
         let cfg = KimiK3Config::from_hf(&release_config()).unwrap();
-        for format in [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8] {
+        for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
             let single = cache_geometry_for_ranks(&cfg, &[cfg.mla_layers()], format).unwrap();
             let pair = cache_geometry(&cfg, [12, 12], format).unwrap();
             assert_eq!(single.ranks.len(), 1);

@@ -54,7 +54,7 @@ fn both_drafters_are_charged_against_the_target_head() {
         let config: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         for stored in [target.vocab_size, 202_112] {
             let drafter = cuteafd_loader::placement::families::muse_spark::drafter_inventory(&target, &config, 16, 16, stored,
-                188, cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+                188, cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap_or_else(|error| panic!("{name}: {error:#}"));
             assert_eq!((drafter.head_dim, drafter.block, drafter.sequences), (head_dim, 8, 16), "{name}");
             assert!(drafter.owned > 0 && drafter.scratch > 0, "{name}");
             assert_eq!(drafter.head_scratch, (16 * 8 * (stored + target.vocab_size) * 4) as u64);

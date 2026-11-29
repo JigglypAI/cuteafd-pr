@@ -62,10 +62,10 @@ pub(crate) struct ServeArgs {
     pub draft_length: crate::shared::draft::length::DraftLength,
     /// Target KV storage. FP8 remains opt-in until quality qualification.
     #[arg(long, default_value = "bf16")]
-    pub kv_cache: cuteafd_loader::families::muse_spark::cache::MuseKvCache,
+    pub kv_cache: cuteafd_core::GqaRowKvLayout,
     /// The drafter's ring storage (independent of weight precision).
     #[arg(long, default_value = "fp8")]
-    pub draft_kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Prefill unit rows, at most 4096; unset follows the shared wave policy.
     #[arg(long)] pub prefill_rows: Option<usize>,
     #[arg(long, default_value = "unrestricted")]
@@ -178,8 +178,8 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
     cuteafd_bench::context::set_family(cfg.family_id());
     cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
     cuteafd_bench::context::set_resolved("kv-cache", match args.kv_cache {
-        cuteafd_loader::families::muse_spark::cache::MuseKvCache::Bf16 => "bf16",
-        cuteafd_loader::families::muse_spark::cache::MuseKvCache::Fp8 => "fp8",
+        cuteafd_core::GqaRowKvLayout::Bf16 => "bf16",
+        cuteafd_core::GqaRowKvLayout::Fp8 => "fp8",
     });
     crate::cli::publish_core_view(&view);
     let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
@@ -478,7 +478,7 @@ fn preload_modules<'a>(devices: &[crate::shared::memory::device::Device<'a>],
     programs: &[cuteafd_ffi::programs::Programs<'a>],
     projections: &[cuteafd_loader::families::muse_spark::weight_layout::RankProjections],
     unit_rows: u64, package: Option<&std::path::Path>,
-    kv_cache: cuteafd_loader::families::muse_spark::cache::MuseKvCache)
+    kv_cache: cuteafd_core::GqaRowKvLayout)
     -> Result<Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>>> {
     use crate::shared::experts::rtx::{exl3::Exl3Tp2, RtxSelectionPolicy};
     let ranks = devices.len();
@@ -659,15 +659,15 @@ mod tests {
 
     #[test]
     fn target_kv_selection_does_not_change_the_drafter() -> Result<()> {
-        use cuteafd_loader::families::muse_spark::cache::MuseKvCache;
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
-        assert_eq!(args(&[])?.kv_cache, MuseKvCache::Bf16);
+        use cuteafd_core::GqaRowKvLayout;
+        use cuteafd_core::GqaPlaneKvLayout;
+        assert_eq!(args(&[])?.kv_cache, GqaRowKvLayout::Bf16);
         let selected = args(&["--kv-cache", "fp8"])?;
-        assert_eq!(selected.kv_cache, MuseKvCache::Fp8);
-        assert_eq!(selected.draft_kv_cache, Qwen4KvCache::Fp8);
+        assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8);
+        assert_eq!(selected.draft_kv_cache, GqaPlaneKvLayout::Fp8);
         let selected = args(&["--kv-cache", "fp8", "--draft-kv-cache", "bf16"])?;
-        assert_eq!(selected.kv_cache, MuseKvCache::Fp8);
-        assert_eq!(selected.draft_kv_cache, Qwen4KvCache::Bf16);
+        assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8);
+        assert_eq!(selected.draft_kv_cache, GqaPlaneKvLayout::Bf16);
         assert!(args(&["--kv-cache", "int8"]).is_err());
         Ok(())
     }

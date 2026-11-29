@@ -1,7 +1,7 @@
 //! External standard GQA DFlash2 contract for Inkling Mini's visit-indexed target.
 use super::Inkling2MiniConfig;
-use crate::{families::{glm5::{draft_physical::{GlmDflashConfig, GlmDflashPhysicalLayout, gqa_checkpoint_arena_requests, RING},
-    draft_representation::{GlmDraftCapacity, GlmDraftRepresentation}}, qwen4::Qwen4KvCache}, serving_capacity::WeightArenaLayout};
+use crate::{families::{glm5::{draft_physical::{GlmDflashConfig, GlmDflashPhysicalLayout, gqa_checkpoint_arena_requests, RING}, draft_representation::{GlmDraftCapacity, GlmDraftRepresentation}}}, serving_capacity::WeightArenaLayout};
+use cuteafd_core::GqaPlaneKvLayout;
 use anyhow::{ensure, Result};
 use std::path::{Path, PathBuf};
 
@@ -18,7 +18,7 @@ pub struct Layout {
     pub arena: WeightArenaLayout,
     pub target: Vec<(String, usize)>,
     pub mark_bytes: usize,
-    pub kv_cache: Qwen4KvCache,
+    pub kv_cache: GqaPlaneKvLayout,
 }
 
 pub fn config(snapshot: &Path, target: &Inkling2MiniConfig) -> Result<GlmDflashConfig> {
@@ -34,14 +34,14 @@ pub fn config(snapshot: &Path, target: &Inkling2MiniConfig) -> Result<GlmDflashC
     Ok(cfg)
 }
 
-pub fn mark_bytes(cfg: &GlmDflashConfig, kv: Qwen4KvCache) -> usize {
+pub fn mark_bytes(cfg: &GlmDflashConfig, kv: GqaPlaneKvLayout) -> usize {
     (16 + cfg.layers * 2 * RING * kv.plane_record_bytes(cfg.kv_heads, cfg.head_dim)).div_ceil(256) * 256
 }
 
 impl Layout {
     #[allow(clippy::too_many_arguments)]
     pub fn new(snapshot: &Path, target: &Inkling2MiniConfig, slots: usize, prefill: usize,
-        waves: usize, decode_rows: usize, sms: usize, kv_cache: Qwen4KvCache, manifest: Option<&serde_json::Value>) -> Result<Self> {
+        waves: usize, decode_rows: usize, sms: usize, kv_cache: GqaPlaneKvLayout, manifest: Option<&serde_json::Value>) -> Result<Self> {
         let config = config(snapshot, target)?;
         // Scored DFlash2 plans every eligible active sequence before head-score
         // settling trims to the verify row budget; admit up to DECODE_ROWS / 2

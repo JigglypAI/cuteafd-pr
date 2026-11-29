@@ -100,19 +100,19 @@ pub(crate) struct CorePrograms<'a> {
 impl<'a> CorePrograms<'a> {
     pub(crate) fn load(programs:&'a Programs<'a>,cfg:&cuteafd_loader::families::kimi_k3::config::KimiK3Config,
         inventory:&cuteafd_loader::families::kimi_k3::core::CoreInventory,rows:usize,
-        cache_format:cuteafd_core::MlaCacheFormat)->Result<Option<Self>> {
+        cache_format:cuteafd_core::MlaKvLayout)->Result<Option<Self>> {
         Self::load_for_ranks(programs, cfg, inventory, rows, cache_format, 2)
     }
 
     pub(crate) fn load_for_ranks(programs:&'a Programs<'a>,cfg:&cuteafd_loader::families::kimi_k3::config::KimiK3Config,
         inventory:&cuteafd_loader::families::kimi_k3::core::CoreInventory,rows:usize,
-        cache_format:cuteafd_core::MlaCacheFormat,ranks:usize)->Result<Option<Self>> {
+        cache_format:cuteafd_core::MlaKvLayout,ranks:usize)->Result<Option<Self>> {
         Self::load_for_ranks_rows(programs, cfg, inventory, rows, cache_format, ranks, 64)
     }
 
     pub(crate) fn load_for_ranks_rows(programs:&'a Programs<'a>,cfg:&cuteafd_loader::families::kimi_k3::config::KimiK3Config,
         inventory:&cuteafd_loader::families::kimi_k3::core::CoreInventory,rows:usize,
-        cache_format:cuteafd_core::MlaCacheFormat,ranks:usize,decode_rows:usize)->Result<Option<Self>> {
+        cache_format:cuteafd_core::MlaKvLayout,ranks:usize,decode_rows:usize)->Result<Option<Self>> {
         use cuteafd_loader::placement::{LayerMode,FfnMode};
         ensure!(matches!(ranks,1|2),"Kimi K6 physical rank count");
         let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);

@@ -66,7 +66,7 @@ pub(crate) struct Options<'a, const RANKS: usize = 2> {
     pub role: Role,
     pub expert_usage: bool,
     pub expert_usage_reader: cuteafd_core::expert_usage::Reader,
-    pub cache_format: cuteafd_core::MlaCacheFormat,
+    pub cache_format: cuteafd_core::MlaKvLayout,
     pub devices: [i32; RANKS],
     pub attention: Option<cuteafd_loader::placement::AttentionPlacement>,
     pub native_lib: &'a Path,
@@ -563,7 +563,7 @@ pub(crate) fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeL
 
 #[cfg(test)]
 fn admission_snapshot(admitted: &admission::Admission<'_>,
-    context: cuteafd_loader::placement::planner::Context, format: cuteafd_core::MlaCacheFormat)
+    context: cuteafd_loader::placement::planner::Context, format: cuteafd_core::MlaKvLayout)
     -> Result<serde_json::Value> {
     let graph_keys = admitted.graph_set.as_ref().map(|set|
         set.keys.iter().map(|key| format!("{key:?}")).collect::<Vec<_>>());
@@ -818,7 +818,7 @@ mod tests {
             cfg: &four_layer,
             core: Default::default(),
             resident_weight_limit: ResidentWeights::DEFAULT_LIMIT,
-            cache_format: cuteafd_core::MlaCacheFormat::Fp8,
+            cache_format: cuteafd_core::MlaKvLayout::Fp8,
             gpus: [GpuBudget {
                 capacity_bytes: PRO_TOTAL_BYTES,
                 reserve_bytes: cuteafd_loader::placement::reserve::gpu("kimi_k3"),
@@ -940,7 +940,7 @@ mod tests {
         let mut small_placement = admitted.placement.clone();
         small_placement.pool_tokens = 64;
         let cache_bank = super::super::mla::CacheLayout::for_ranks(
-            &four_layer, &small_placement, 0, cuteafd_core::MlaCacheFormat::Fp8, 1,
+            &four_layer, &small_placement, 0, cuteafd_core::MlaKvLayout::Fp8, 1,
         )?.allocate(device, vec![stream.clone()])?;
 
         for layer in 0..4 {

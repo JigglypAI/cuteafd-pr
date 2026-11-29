@@ -21,45 +21,6 @@ pub const HEAD_WEIGHT: &str = "lm_head.weight";
 pub const SPARSE_ATTENTION: &str = "deepseek_sparse_attention";
 pub const PAGE_ROWS: usize = 64;
 
-/// Paged KV cache precision for Hy4 / Hy4-flash absorbed MLA layers
-/// (576-dim record: 512 normalized latent + 64 interleaved-RoPE key).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Hy4KvCache {
-    #[default]
-    Bf16,
-    Fp8,
-}
-
-impl Hy4KvCache {
-    pub const fn record_bytes(self) -> usize {
-        match self {
-            // 576 BF16 elements (512 latent + 64 RoPE).
-            Self::Bf16 => 1152,
-            // 512 E4M3 latent + 4x F32 block-128 scales (16 B) + 64 BF16 RoPE (128 B).
-            Self::Fp8 => 656,
-        }
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Bf16 => "bf16",
-            Self::Fp8 => "fp8",
-        }
-    }
-}
-
-impl std::str::FromStr for Hy4KvCache {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "bf16" => Ok(Self::Bf16),
-            "fp8" => Ok(Self::Fp8),
-            _ => Err("Hy4 KV format must be bf16 or fp8".into()),
-        }
-    }
-}
-
 /// Routed-expert storage representation detected from checkpoint headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Hy4ExpertStorage {

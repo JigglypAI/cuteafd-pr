@@ -15,8 +15,8 @@ use crate::shared::memory::device::Device;
 use crate::shared::speculation::{block_dspark::DsparkDrafter, dflash::{DflashConfig, DflashDrafter}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use cuteafd_loader::families::{glm5::draft_representation::{flash_draft_capacity, GlmDraftRepresentation},
-    qwen4::Qwen4KvCache};
+use cuteafd_loader::families::{glm5::draft_representation::{flash_draft_capacity, GlmDraftRepresentation}};
+use cuteafd_core::GqaPlaneKvLayout;
 use std::path::PathBuf;
 
 fn installed(repo: &str) -> Result<PathBuf> {
@@ -111,14 +111,14 @@ fn installed_flash_drafters_push_byte_identical_to_mount_within_admitted_staging
                             .map_err(|_| anyhow::anyhow!("prefetch panicked"))?? };
                     Loaded::Dspark(DsparkDrafter::load(&library, &programs, crate::shared::speculation::dflash::TargetProjection::Bf16, &snapshot, tensors, std::ptr::null_mut(),
                         slots, batch, mask(cfg.hidden), representation, crate::shared::fp8_linear::Fp8Scales::Pow2,
-                        crate::shared::fp8_linear::Fp8Rows::W8a16, Qwen4KvCache::Bf16)?)
+                        crate::shared::fp8_linear::Fp8Rows::W8a16, GqaPlaneKvLayout::Bf16)?)
                 } else {
                     let cfg = DflashConfig::read(&snapshot)?;
                     let file = if recording { Vec::new() } else { crate::shared::speculation::dflash::prefetch(&snapshot)
                         .join().map_err(|_| anyhow::anyhow!("prefetch panicked"))?? };
                     Loaded::Dflash(DflashDrafter::load(&library, &programs, crate::shared::speculation::dflash::TargetProjection::Bf16, &snapshot, file, std::ptr::null_mut(),
                         slots, batch, mask(cfg.hidden), true, representation, crate::shared::fp8_linear::Fp8Scales::Pow2,
-                        crate::shared::fp8_linear::Fp8Rows::W8a16, Qwen4KvCache::Bf16)?)
+                        crate::shared::fp8_linear::Fp8Rows::W8a16, GqaPlaneKvLayout::Bf16)?)
                 }))
             };
             let mounted = load(false)?;

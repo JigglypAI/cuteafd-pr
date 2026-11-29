@@ -58,7 +58,7 @@ pub struct FactsRequest<'a> {
     pub checkpoint: &'a crate::plan::Checkpoint,
     pub catalog: &'a crate::OfficialV41Catalog,
     pub cfg: &'a Inkling2Config,
-    pub kv_format: super::InklingKvCache,
+    pub kv_format: cuteafd_core::GqaRowKvLayout,
     pub drafter: Option<super::draft::Selection>,
     pub manifest_path: Option<&'a Path>,
     pub manifest: Option<Arc<serde_json::Value>>,
@@ -216,7 +216,7 @@ pub fn spark_charges_for_rows(catalog: &crate::OfficialV41Catalog, experts: &[La
 /// One pool unit's global-layer records on each rank: a wholly owned layer
 /// carries the full page, a head- or context-split layer half of it, and a
 /// layer owned by the peer none (the shares `rank_owners` charges).
-pub(crate) fn pool_memory(cfg: &Inkling2Config, kv_format: super::InklingKvCache,
+pub(crate) fn pool_memory(cfg: &Inkling2Config, kv_format: cuteafd_core::GqaRowKvLayout,
     modes: &[crate::placement::LayerMode], page_rows: u64, capacities: &[u64])
     -> Vec<crate::placement::PoolMemory> {
     let record_bytes = kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;

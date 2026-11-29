@@ -1,10 +1,8 @@
 //! Unified fact gatherer for Inkling 2 Mini TP1 admission (`cuteafd plan --layout` and serve).
 use crate::families::inkling2::draft::{prefix_mark_slots, DraftLayout, Selection};
 use crate::families::inkling2::execution::SequenceLayout;
-use crate::families::inkling2_mini::{
-    weight_layout::{layer_experts, MiniTargetWeights},
-    Inkling2MiniConfig, InklingKvCache,
-};
+use crate::families::inkling2_mini::{weight_layout::{layer_experts, MiniTargetWeights}, Inkling2MiniConfig};
+use cuteafd_core::GqaRowKvLayout;
 use crate::placement::families::inkling2_mini::{self as shared, LocalBacking, LocalPackage, MiniInputs};
 use crate::placement::planner::{serving, Budget, Context, PrefillShape};
 use crate::placement::{ArchContext, ResidentWeights};
@@ -58,7 +56,7 @@ pub struct FactsRequest<'a> {
     pub checkpoint: &'a crate::plan::Checkpoint,
     pub catalog: &'a crate::OfficialV41Catalog,
     pub cfg: &'a Inkling2MiniConfig,
-    pub kv_format: InklingKvCache,
+    pub kv_format: GqaRowKvLayout,
     pub drafter: Option<Selection>,
     pub dflash: Option<(&'a Path, Selection)>,
     pub manifest_path: Option<&'a Path>,

@@ -8,5 +8,5 @@ pub mod execution;
 pub mod dflash;
 pub mod weight_layout;
 
-pub use crate::families::inkling2::{Inkling2MtpConfig, Inkling2VisionConfig, InklingKvCache};
+pub use crate::families::inkling2::{Inkling2MtpConfig, Inkling2VisionConfig};
 pub use config::{Inkling2LoopConfig, Inkling2MiniConfig, LoopVisit};

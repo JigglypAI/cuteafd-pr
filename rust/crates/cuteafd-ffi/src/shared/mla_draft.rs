@@ -5,7 +5,7 @@ use crate::CuteafdDeviceBuffer as Buffer;
 use cuteafd_core::coordinator_programs::MlaDraftProgramLayout as Layout;
 pub use cuteafd_core::coordinator_programs::MlaDraftKind;
 use std::ffi::c_void;
-use cuteafd_core::MlaCacheFormat;
+use cuteafd_core::MlaKvLayout;
 use thiserror::Error;
 
 const ROWS: usize = Layout::ROWS;
@@ -197,12 +197,12 @@ pub struct MlaDraftPartialBatch {
 
 /// All h64 normalized partials with base2 LSE, not a target head shard.
 pub struct MlaDraftPartial<'a> {
-    program: Program<'a>, context: usize, cache_format: MlaCacheFormat,
+    program: Program<'a>, context: usize, cache_format: MlaKvLayout,
 }
 
 impl<'a> MlaDraftPartial<'a> {
     pub fn load(programs: &'a Programs<'a>, namespace: &str, window: MlaDraftWindow,
-        cache_format: MlaCacheFormat) -> Result<Self> {
+        cache_format: MlaKvLayout) -> Result<Self> {
         let program = programs.program(&format!("{namespace}_mla_draft_partial_{}{}_m64",
             window.suffix(), cache_format.program_suffix()), PARTIAL)?;
         let context = validate_partial_manifest(program.spec(), window, cache_format)?;
@@ -236,7 +236,7 @@ impl<'a> MlaDraftPartial<'a> {
 }
 
 fn validate_partial_manifest(spec: &ProgramSpec, window: MlaDraftWindow,
-    cache_format: MlaCacheFormat) -> Result<usize> {
+    cache_format: MlaKvLayout) -> Result<usize> {
     let g = &spec.geometry;
     if !matches!(window, MlaDraftWindow::Full | MlaDraftWindow::Sliding4096)
         || spec.capacity_rows as usize != ROWS || spec.scalar_kinds != b"ilif"
@@ -263,7 +263,7 @@ fn validate_partial_manifest(spec: &ProgramSpec, window: MlaDraftWindow,
         .map(|n| n as usize).ok_or(MlaDraftError::Invalid("partial context"))
 }
 
-fn validate_partial_batch(b: MlaDraftPartialBatch, context: usize, cache_format: MlaCacheFormat) -> Result<()> {
+fn validate_partial_batch(b: MlaDraftPartialBatch, context: usize, cache_format: MlaKvLayout) -> Result<()> {
     let scratch = MlaDraftPartial::scratch_bytes(b.rows)?;
     if context == 0 || context > 1048576 || b.page_table_width == 0
         || b.page_table_width > context.div_ceil(PAGE) + 1
@@ -285,13 +285,13 @@ fn validate_partial_batch(b: MlaDraftPartialBatch, context: usize, cache_format:
 pub struct MlaDraft<'a> {
     producer: Program<'a>, attention: Program<'a>, output: Program<'a>,
     layout: Layout,
-    cache_format: MlaCacheFormat,
+    cache_format: MlaKvLayout,
     kind: MlaDraftKind,
     fp8_weights: bool,
 }
 
 impl<'a> MlaDraft<'a> {
-    pub fn load(programs: &'a Programs<'a>, program_namespace: &str, window: MlaDraftWindow, cache_format: MlaCacheFormat) -> Result<Self> {
+    pub fn load(programs: &'a Programs<'a>, program_namespace: &str, window: MlaDraftWindow, cache_format: MlaKvLayout) -> Result<Self> {
         let cache = cache_format.program_suffix();
         let causal = window == MlaDraftWindow::CausalSliding1024;
         let geometry = if causal { "_causal_h96" } else { "" };
@@ -305,7 +305,7 @@ impl<'a> MlaDraft<'a> {
 
     /// Complete single-copy FP8 body. Cache precision is independently selected.
     pub fn load_fp8_weights(programs: &'a Programs<'a>, namespace: &str, window: MlaDraftWindow,
-        cache_format: MlaCacheFormat) -> Result<Self> {
+        cache_format: MlaKvLayout) -> Result<Self> {
         let causal = window == MlaDraftWindow::CausalSliding1024;
         let geometry = if causal { "_causal_h96" } else { "" };
         let cache = cache_format.program_suffix();
@@ -334,12 +334,12 @@ impl<'a> MlaDraft<'a> {
         let attention = programs.program(&format!("{prefix}_attention_m64"), ATTENTION)?;
         let output = programs.program(&format!("{prefix}_output_m64"), OUTPUT)?;
         let layout = validate_ml4_manifest_kind([producer.spec(), attention.spec(), output.spec()], kind)?;
-        Ok(Self { producer, attention, output, layout, cache_format: MlaCacheFormat::Fp8, kind, fp8_weights: false })
+        Ok(Self { producer, attention, output, layout, cache_format: MlaKvLayout::Fp8, kind, fp8_weights: false })
     }
 
     pub fn kind(&self) -> MlaDraftKind { self.kind }
 
-    pub fn cache_format(&self) -> MlaCacheFormat { self.cache_format }
+    pub fn cache_format(&self) -> MlaKvLayout { self.cache_format }
 
     pub fn scratch_bytes(&self) -> [usize; 3] { self.layout.scratch }
     pub fn max_context(&self) -> usize { self.layout.context }
@@ -452,7 +452,7 @@ impl<'a> MlaDraft<'a> {
     }
 }
 
-fn validate_manifest(specs: [&ProgramSpec; 3], window: MlaDraftWindow, cache_format: MlaCacheFormat) -> Result<Layout> {
+fn validate_manifest(specs: [&ProgramSpec; 3], window: MlaDraftWindow, cache_format: MlaKvLayout) -> Result<Layout> {
     let causal = window == MlaDraftWindow::CausalSliding1024;
     let kind = if causal { MlaDraftKind::CausalDflash2 } else { MlaDraftKind::Dflash2 };
     for (i, spec) in specs.iter().enumerate() {
@@ -494,7 +494,7 @@ fn validate_manifest(specs: [&ProgramSpec; 3], window: MlaDraftWindow, cache_for
 }
 
 fn validate_fp8_manifest(specs: [&ProgramSpec; 3], window: MlaDraftWindow,
-    cache: MlaCacheFormat) -> Result<Layout> {
+    cache: MlaKvLayout) -> Result<Layout> {
     for (index, spec) in specs.iter().enumerate().filter(|(index, _)| *index != 1) {
         let pointers = if index == 0 { PRODUCER_FP8 } else { OUTPUT_FP8 };
         if !spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied())
@@ -560,7 +560,7 @@ fn ml4_producer_requirements(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraft
     if !(1..=ROWS).contains(&b.rows) || b.cache_pages == 0 || b.cache_pages > i32::MAX as usize {
         return Err(MlaDraftError::Invalid("producer geometry"));
     }
-    let cache = b.cache_pages.checked_mul(PAGE * MlaCacheFormat::Fp8.record_bytes())
+    let cache = b.cache_pages.checked_mul(PAGE * MlaKvLayout::Fp8.record_bytes())
         .ok_or(MlaDraftError::Invalid("cache extent overflow"))?;
     let hidden = kind.hidden();
     let heads = kind.heads();
@@ -573,7 +573,7 @@ fn ml4_producer_requirements(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraft
 }
 
 fn validate_producer_kind(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBatch, l: Layout,
-    cache_format: MlaCacheFormat) -> Result<()> {
+    cache_format: MlaKvLayout) -> Result<()> {
     match kind {
         MlaDraftKind::Dflash2 | MlaDraftKind::CausalDflash2 =>
             validate_buffers(&producer_requirements(w, b, l, cache_format, kind.heads())?, b.x.device_id),
@@ -583,7 +583,7 @@ fn validate_producer_kind(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBat
 }
 
 fn validate_batch_kind(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBatch, l: Layout,
-    cache_format: MlaCacheFormat) -> Result<()> {
+    cache_format: MlaKvLayout) -> Result<()> {
     if kind.is_dflash() { return validate_dflash_batch(w, b, l, cache_format, kind.heads()); }
     if b.requests == 0 || b.requests > b.rows || b.page_table_width == 0
         || b.page_table_width > l.context.div_ceil(PAGE) + 1
@@ -608,7 +608,7 @@ fn validate_batch_kind(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBatch,
     Ok(())
 }
 
-fn producer_requirements(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_format: MlaCacheFormat, heads: usize) -> Result<Vec<(Buffer, usize)>> {
+fn producer_requirements(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_format: MlaKvLayout, heads: usize) -> Result<Vec<(Buffer, usize)>> {
     if !(1..=ROWS).contains(&b.rows) || b.cache_pages == 0 || b.cache_pages > i32::MAX as usize
         || !b.rotary_factor.is_finite() || b.rotary_factor <= 0.0 {
         return Err(MlaDraftError::Invalid("producer geometry/rotary scale"));
@@ -629,16 +629,16 @@ fn producer_requirements(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_
 }
 
 #[cfg(test)]
-fn validate_producer(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_format: MlaCacheFormat) -> Result<()> {
+fn validate_producer(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_format: MlaKvLayout) -> Result<()> {
     validate_buffers(&producer_requirements(w, b, l, cache_format, HEADS)?, b.x.device_id)
 }
 
 #[cfg(test)]
-fn validate_batch(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_format: MlaCacheFormat) -> Result<()> {
+fn validate_batch(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_format: MlaKvLayout) -> Result<()> {
     validate_dflash_batch(w, b, l, cache_format, HEADS)
 }
 
-fn validate_dflash_batch(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_format: MlaCacheFormat, heads: usize) -> Result<()> {
+fn validate_dflash_batch(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_format: MlaKvLayout, heads: usize) -> Result<()> {
     if b.requests == 0 || b.requests > b.rows || b.page_table_width == 0
         || b.page_table_width > l.context.div_ceil(PAGE) + 1
         || b.active_splits != l.splits || !b.attention_scale.is_finite() || b.attention_scale <= 0.0 {
@@ -787,19 +787,19 @@ mod tests {
         native[1].geometry["partial_output_bytes"] = layout.partial_output_bytes.into();
         native[1].geometry["partial_lse_bytes"] = layout.partial_lse_bytes.into();
         native[1].geometry["scratch_bytes"] = layout.scratch[1].into();
-        assert_eq!(validate_manifest(native.each_ref(), window, MlaCacheFormat::Bf16).unwrap(), layout);
+        assert_eq!(validate_manifest(native.each_ref(), window, MlaKvLayout::Bf16).unwrap(), layout);
         for (index, field, bad) in [(0, "heads", 64.into()), (1, "noncausal_block", true.into()),
             (1, "window_size", 4096.into()), (0, "rotary_style", "half".into())] {
             let mut broken = native.clone(); broken[index].geometry[field] = bad;
-            assert!(validate_manifest(broken.each_ref(), window, MlaCacheFormat::Bf16).is_err());
+            assert!(validate_manifest(broken.each_ref(), window, MlaKvLayout::Bf16).is_err());
         }
-        assert!(validate_manifest(native.each_ref(), MlaDraftWindow::Sliding4096, MlaCacheFormat::Bf16).is_err());
+        assert!(validate_manifest(native.each_ref(), MlaDraftWindow::Sliding4096, MlaKvLayout::Bf16).is_err());
     }
 
     #[test]
     fn draft_context_partial_checks_distinct_interval_and_base2_contract() {
         for window in [MlaDraftWindow::Full, MlaDraftWindow::Sliding4096] {
-            for cache in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+            for cache in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
                 let mut spec = specs(window, 1048576)[1].clone();
                 spec.pointers = PARTIAL.iter().map(|s| s.to_string()).collect();
                 spec.scalar_kinds = b"ilif".to_vec();
@@ -832,7 +832,7 @@ mod tests {
             active_splits: 8, attention_scale: 0.037, query: b.query, cache: b.cache,
             page_table: b.page_table, intervals: b.lengths, query_offsets: b.query_offsets,
             attention: b.attention, lse: b.lse, scratch: b.attention_scratch };
-        for cache in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+        for cache in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             validate_partial_batch(good, 1048576, cache).unwrap();
             for rows in [0, 65, usize::MAX] {
                 assert!(validate_partial_batch(MlaDraftPartialBatch { rows, ..good }, 1048576, cache).is_err());
@@ -868,11 +868,11 @@ mod tests {
         for window in [MlaDraftWindow::Full, MlaDraftWindow::Sliding4096] {
             let mut compact = specs(window, 524288);
             for spec in &mut compact[..2] { spec.geometry["kv_cache"] = "fp8".into(); }
-            assert!(validate_manifest(compact.each_ref(), window, MlaCacheFormat::Fp8).is_ok());
+            assert!(validate_manifest(compact.each_ref(), window, MlaKvLayout::Fp8).is_ok());
             for index in 0..2 {
                 let mut wrong = compact.clone();
                 wrong[index].geometry["kv_cache"] = "bf16".into();
-                assert!(validate_manifest(wrong.each_ref(), window, MlaCacheFormat::Fp8).is_err());
+                assert!(validate_manifest(wrong.each_ref(), window, MlaKvLayout::Fp8).is_err());
             }
         }
     }
@@ -882,30 +882,30 @@ mod tests {
         for window in [MlaDraftWindow::Full, MlaDraftWindow::Sliding4096] {
             for context in [64, 262144, 1048576] {
                 let good = specs(window, context);
-                let layout = validate_manifest(good.each_ref(), window, MlaCacheFormat::Bf16).unwrap();
+                let layout = validate_manifest(good.each_ref(), window, MlaKvLayout::Bf16).unwrap();
                 assert_eq!(layout.context, context);
                 assert_eq!(layout.scratch[2], 1048576, "ungated output has one value plane");
                 for i in 0..3 {
                     for (key, bad) in [("heads", serde_json::json!(96)), ("hidden", 3584.into()),
                         ("norm_eps", serde_json::json!(1e-6)), ("page_rows", 128.into())] {
                         let mut wrong = good.clone(); wrong[i].geometry[key] = bad;
-                        assert!(validate_manifest(wrong.each_ref(), window, MlaCacheFormat::Bf16).is_err());
+                        assert!(validate_manifest(wrong.each_ref(), window, MlaKvLayout::Bf16).is_err());
                     }
                     let mut wrong = good.clone(); wrong[i].pointers.swap(0, 1);
-                    assert!(validate_manifest(wrong.each_ref(), window, MlaCacheFormat::Bf16).is_err());
+                    assert!(validate_manifest(wrong.each_ref(), window, MlaKvLayout::Bf16).is_err());
                     let mut wrong = good.clone(); wrong[i].scalar_kinds.push(b'i');
-                    assert!(validate_manifest(wrong.each_ref(), window, MlaCacheFormat::Bf16).is_err());
+                    assert!(validate_manifest(wrong.each_ref(), window, MlaKvLayout::Bf16).is_err());
                     let mut wrong = good.clone(); wrong[i].capacity_rows = 4096;
-                    assert!(validate_manifest(wrong.each_ref(), window, MlaCacheFormat::Bf16).is_err());
+                    assert!(validate_manifest(wrong.each_ref(), window, MlaKvLayout::Bf16).is_err());
                     let mut wrong = good.clone(); *wrong[i].scratch.get_mut("scratch").unwrap() += 1024;
-                    assert!(validate_manifest(wrong.each_ref(), window, MlaCacheFormat::Bf16).is_err());
+                    assert!(validate_manifest(wrong.each_ref(), window, MlaKvLayout::Bf16).is_err());
                 }
                 for (i, key, bad) in [(0, "rotary_style", "neox".into()), (0, "rotary_dim", 32.into()),
                     (1, "noncausal_block", false.into()), (1, "max_context", 0.into()),
                     (1, "num_splits", 0.into()), (1, "chunks_per_split", 0.into()),
                     (1, "window_size", 2048.into()), (2, "output_gate", true.into())] {
                     let mut wrong = good.clone(); wrong[i].geometry[key] = bad;
-                    assert!(validate_manifest(wrong.each_ref(), window, MlaCacheFormat::Bf16).is_err());
+                    assert!(validate_manifest(wrong.each_ref(), window, MlaKvLayout::Bf16).is_err());
                 }
             }
         }
@@ -972,14 +972,14 @@ mod tests {
         let mut wrong = good.clone(); wrong[0].pointers.swap(4, 5);
         assert!(validate_ml4_manifest(wrong.each_ref()).is_err());
         // Neither validator admits the other's programs.
-        assert!(validate_manifest(good.each_ref(), MlaDraftWindow::BlockAnchored2048, MlaCacheFormat::Fp8).is_err());
+        assert!(validate_manifest(good.each_ref(), MlaDraftWindow::BlockAnchored2048, MlaKvLayout::Fp8).is_err());
         let kimi = specs(MlaDraftWindow::Sliding4096, 1048576);
         assert!(validate_ml4_manifest(kimi.each_ref()).is_err());
     }
 
     #[test]
     fn fp8_body_manifest_requires_explicit_scales_and_preserves_cache_contract() {
-        for cache in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+        for cache in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             let mut native = specs(MlaDraftWindow::Full,1048576);
             for (index,spec) in native.iter_mut().enumerate() {
                 spec.geometry["kv_cache"] = cache.label().into();
@@ -1029,7 +1029,7 @@ mod tests {
     }
 
     fn fixture() -> (MlaDraftWeights, MlaDraftBatch, Layout) {
-        let l = validate_manifest(specs(MlaDraftWindow::Sliding4096, 1048576).each_ref(), MlaDraftWindow::Sliding4096, MlaCacheFormat::Bf16).unwrap();
+        let l = validate_manifest(specs(MlaDraftWindow::Sliding4096, 1048576).each_ref(), MlaDraftWindow::Sliding4096, MlaKvLayout::Bf16).unwrap();
         let mut next = 0x100000usize;
         let mut alloc = || { next += 0x10000000; Buffer { ptr: next as *mut c_void, bytes: 0x10000000, device_id: 1, flags: 0 } };
         let w = MlaDraftWeights { qkv_a: alloc(), q_a_norm: alloc(), kv_a_norm: alloc(), q_b: alloc(),
@@ -1046,9 +1046,9 @@ mod tests {
     #[test]
     fn batch_checks_all_extents_devices_aliases_and_runtime_scales_before_mutation() {
         let (w, good, l) = fixture();
-        validate_batch(w, good, l, MlaCacheFormat::Bf16).unwrap();
+        validate_batch(w, good, l, MlaKvLayout::Bf16).unwrap();
         let mut shared = good; shared.attention_scratch = shared.producer_scratch; shared.output_scratch = shared.producer_scratch;
-        validate_batch(w, shared, l, MlaCacheFormat::Bf16).unwrap();
+        validate_batch(w, shared, l, MlaKvLayout::Bf16).unwrap();
         let fields: [fn(&mut MlaDraftBatch) -> &mut Buffer; 16] = [|b| &mut b.x, |b| &mut b.slots,
             |b| &mut b.positions, |b| &mut b.inv_freq, |b| &mut b.cache, |b| &mut b.page_table,
             |b| &mut b.lengths, |b| &mut b.query_offsets, |b| &mut b.query, |b| &mut b.q_resid,
@@ -1060,32 +1060,32 @@ mod tests {
                 match defect { 0 => field(&mut bad).bytes = 0, 1 => field(&mut bad).device_id = 0,
                     2 => field(&mut bad).ptr = 1usize as *mut c_void,
                     _ => field(&mut bad).ptr = std::ptr::null_mut() }
-                assert!(validate_batch(w, bad, l, MlaCacheFormat::Bf16).is_err());
+                assert!(validate_batch(w, bad, l, MlaKvLayout::Bf16).is_err());
             }
         }
         for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             let mut bad = good; bad.rotary_factor = scale;
-            assert!(validate_batch(w, bad, l, MlaCacheFormat::Bf16).is_err());
+            assert!(validate_batch(w, bad, l, MlaKvLayout::Bf16).is_err());
             let mut bad = good; bad.attention_scale = scale;
-            assert!(validate_batch(w, bad, l, MlaCacheFormat::Bf16).is_err());
+            assert!(validate_batch(w, bad, l, MlaKvLayout::Bf16).is_err());
         }
         for (rows, requests, pages, width, splits) in [(0, 1, 1, 1, 16), (65, 1, 1, 1, 16),
             (8, 9, 1, 1, 16), (8, 0, 1, 1, 16), (8, 1, 0, 1, 16),
             (8, 1, usize::MAX, 1, 16), (8, 1, 1, usize::MAX, 16), (8, 1, 1, 66, 1)] {
             let mut bad = good; bad.rows = rows; bad.requests = requests; bad.cache_pages = pages;
             bad.page_table_width = width; bad.active_splits = splits;
-            assert!(validate_batch(w, bad, l, MlaCacheFormat::Bf16).is_err());
+            assert!(validate_batch(w, bad, l, MlaKvLayout::Bf16).is_err());
         }
         let mut bad = good; bad.query = bad.cache;
-        assert!(validate_batch(w, bad, l, MlaCacheFormat::Bf16).is_err());
+        assert!(validate_batch(w, bad, l, MlaKvLayout::Bf16).is_err());
         let mut bad = good; bad.attention_scratch = bad.query;
-        assert!(validate_batch(w, bad, l, MlaCacheFormat::Bf16).is_err());
+        assert!(validate_batch(w, bad, l, MlaKvLayout::Bf16).is_err());
         let mut bad = good; bad.positions.ptr = (usize::MAX - 15) as *mut c_void;
-        assert!(validate_batch(w, bad, l, MlaCacheFormat::Bf16).is_err());
+        assert!(validate_batch(w, bad, l, MlaKvLayout::Bf16).is_err());
         let mut bad_w = w; bad_w.q_b.bytes = 0;
-        assert!(validate_batch(bad_w, good, l, MlaCacheFormat::Bf16).is_err());
+        assert!(validate_batch(bad_w, good, l, MlaKvLayout::Bf16).is_err());
         // Context-only projection does not require attention/output operands.
         let mut context = good; context.page_table.ptr = std::ptr::null_mut();
-        validate_producer(w, context, l, MlaCacheFormat::Bf16).unwrap();
+        validate_producer(w, context, l, MlaKvLayout::Bf16).unwrap();
     }
 }

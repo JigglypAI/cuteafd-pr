@@ -5,7 +5,6 @@
 //! same KV pool, onboarding count, and owner bytes.
 use super::Model;
 use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
-use crate::families::hy4_flash::Hy4KvCache;
 use crate::placement::families::hy4_flash::{self, LocalPackage, HY4_FLASH};
 use crate::placement::planner::{Device, Domain, Location, Operation, PrefillShape};
 use crate::placement::{Onboard, ResidentWeights};
@@ -79,10 +78,7 @@ pub(super) fn layout(
     };
     report.attention_placement = attention;
 
-    let kv_format = match opts.mla_kv {
-        cuteafd_core::MlaCacheFormat::Bf16 => Hy4KvCache::Bf16,
-        cuteafd_core::MlaCacheFormat::Fp8 => Hy4KvCache::Fp8,
-    };
+    let kv_format = opts.mla_kv;
     let sequences = opts.resolved_concurrency("hy4_flash");
     let manifest_path = opts.workspace_manifest.clone().or_else(|| {
         let path = std::path::PathBuf::from("/opt/cuteafd/share/PROGRAMS.json");

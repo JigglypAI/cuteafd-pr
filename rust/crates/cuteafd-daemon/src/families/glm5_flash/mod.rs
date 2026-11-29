@@ -71,7 +71,7 @@ pub(crate) struct EngineArgs {
     pub prefill_packing: Option<crate::shared::prefill_packing::PackingMode>,
     /// Shared GQA drafter-ring storage (independent of weight precision).
     #[arg(long, default_value = "fp8")]
-    pub draft_kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Checkpoint snapshot (coordinator weights, config, tokenizer).
     #[arg(long)]
     pub snapshot: PathBuf,

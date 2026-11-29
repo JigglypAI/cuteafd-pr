@@ -57,7 +57,7 @@ mod tests {
     fn context_curves_and_receipts_follow_solved_pool_and_pins() -> anyhow::Result<()> {
         let mut manifest = serde_json::json!({"programs": []});
         crate::families::kimi_k3::context::add_manifest_programs(&mut manifest);
-        let initial = ContextLayout::from_manifest(&manifest, cuteafd_core::MlaCacheFormat::Fp8,
+        let initial = ContextLayout::from_manifest(&manifest, cuteafd_core::MlaKvLayout::Fp8,
             1_048_576, 2752, 3)?;
         let mut recipe = super::super::tests::recipe();
         recipe.context = 1_048_576;

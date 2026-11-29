@@ -544,11 +544,11 @@ pub(super) mod tests {
     }
 
     pub(in crate::families::step5) fn layout_for(context: u64, ranks: usize, mtp: usize, step: u64) -> Step5CacheLayout {
-        layout_with_format(context, ranks, mtp, step, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)
+        layout_with_format(context, ranks, mtp, step, cuteafd_core::GqaPlaneKvLayout::Bf16)
     }
 
     pub(in crate::families::step5) fn layout_with_format(context: u64, ranks: usize, mtp: usize, step: u64,
-        kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache) -> Step5CacheLayout {
+        kv_format: cuteafd_core::GqaPlaneKvLayout) -> Step5CacheLayout {
         let config = cuteafd_loader::plan::families::step5::Config {
             norm_eps: 1e-5, hidden: 4096, vocab: 128896, layers: 92, mtp: 3,
             dense: 13824, experts: 352, intermediate: 1536, shared: 1536, topk: 8,
@@ -564,11 +564,11 @@ pub(super) mod tests {
     #[test]
     #[ignore = "requires CUTEAFD_NATIVE_LIB and CUDA"]
     fn native_cold_slot_reset_clears_both_banks_without_touching_other_slots() -> Result<()> {
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         // SAFETY: the selected library implements the native CUDA ABI.
         let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let device = crate::shared::memory::device::cache_test_device(&library)?;
-        for (kv_format, depth) in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8].into_iter()
+        for (kv_format, depth) in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8].into_iter()
             .flat_map(|format| (0..=3).map(move |depth| (format, depth))) {
         let layout = layout_with_format(65, 1, depth, 64, kv_format);
         let cache = CacheRank::new(device, layout.clone(), 0, 2, 1, 2, usize::MAX)?;
@@ -641,7 +641,7 @@ pub(super) mod tests {
 
     #[test]
     fn shipping_mark_is_context_independent_and_summary_pages_scale() {
-        use cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8;
+        use cuteafd_core::GqaPlaneKvLayout::Fp8;
         let short = layout_with_format(32 << 10, 1, 3, 2752, Fp8);
         let long = layout_with_format(1 << 20, 1, 3, 2752, Fp8);
         assert_eq!(short.ranks[0].mark_bytes, long.ranks[0].mark_bytes);
@@ -711,8 +711,8 @@ pub(super) mod tests {
         // SAFETY: the explicitly selected native library implements the CUDA ABI.
         let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let device = crate::shared::memory::device::cache_test_device(&library)?;
-        for kv_format in [cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
-            cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8] {
+        for kv_format in [cuteafd_core::GqaPlaneKvLayout::Bf16,
+            cuteafd_core::GqaPlaneKvLayout::Fp8] {
         for depth in 0..=3 {
         let layout = layout_with_format(65, 1, depth, 64, kv_format);
         let stages = [64u64, 62, 60][..depth].to_vec();

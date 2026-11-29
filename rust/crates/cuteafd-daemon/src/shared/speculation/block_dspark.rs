@@ -546,7 +546,7 @@ pub(crate) fn prefetch(snapshot: &Path) -> std::thread::JoinHandle<Result<HashMa
 }
 
 pub(crate) struct DsparkDrafter<'a> {
-    pub(crate) kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub(crate) kv_cache: cuteafd_core::GqaPlaneKvLayout,
     library: &'a NativeLibrary,
     pub cfg: DsparkConfig,
     stream: *mut c_void,
@@ -637,7 +637,7 @@ impl<'a> DsparkDrafter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_tp2_with(library:&'a NativeLibrary,programs:&'a cuteafd_ffi::programs::Programs<'a>,
         target_projection:super::dflash::TargetProjection,snapshot:&Path,slots:usize,sequences:usize,
-        kv:cuteafd_loader::families::qwen4::Qwen4KvCache,representation:GlmDraftRepresentation,
+        kv:cuteafd_core::GqaPlaneKvLayout,representation:GlmDraftRepresentation,
         devices:[i32;2],lead_stream:*mut c_void,lead:usize,
         mut allocate:impl FnMut(i32,&str,usize)->Result<device::Allocation<'a>>)->Result<Self> {
         ensure!(lead<2 && library.cuda_get_device()?==devices[lead] && !lead_stream.is_null(),"block TP2 current device differs from lead");
@@ -673,7 +673,7 @@ impl<'a> DsparkDrafter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn load(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: super::dflash::TargetProjection, snapshot: &Path, tensors: HashMap<String, Vec<u8>>, stream: *mut c_void,
         slots: usize, max_sequences: usize, mask_row: Vec<u8>, representation: GlmDraftRepresentation,
-        scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache) -> Result<Self> {
+        scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<Self> {
         Self::load_with(library, programs, target_projection, snapshot, tensors, stream, slots, max_sequences, mask_row,
             representation, scales, fp8_rows, kv_cache,
             |device, name, bytes| super::weights::standalone(library, device, name, bytes))
@@ -682,7 +682,7 @@ impl<'a> DsparkDrafter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn load_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: super::dflash::TargetProjection, snapshot: &Path, tensors: HashMap<String, Vec<u8>>, stream: *mut c_void,
         slots: usize, max_sequences: usize, mask_row: Vec<u8>, representation: GlmDraftRepresentation,
-        scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+        scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::GqaPlaneKvLayout,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<crate::shared::memory::device::Allocation<'a>>) -> Result<Self> {
         let cfg = DsparkConfig::read(snapshot)?;
         let capacity = cfg.window.context("full-context dSpark requires explicit admitted context capacity")?;
@@ -696,7 +696,7 @@ impl<'a> DsparkDrafter<'a> {
     pub fn load_admitted(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: super::dflash::TargetProjection, snapshot: &Path, tensors: HashMap<String, Vec<u8>>,
         stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, context_capacity: usize, kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache) -> Result<Self> {
+        fp8_rows: fp8_linear::Fp8Rows, context_capacity: usize, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<Self> {
         Self::load_admitted_with(library, programs, target_projection, snapshot, tensors, stream, slots, max_sequences, mask_row,
             representation, scales, fp8_rows, context_capacity, kv_cache,
             |device, name, bytes| super::weights::standalone(library, device, name, bytes))
@@ -706,7 +706,7 @@ impl<'a> DsparkDrafter<'a> {
     pub fn load_admitted_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: super::dflash::TargetProjection, snapshot: &Path, tensors: HashMap<String, Vec<u8>>,
         stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, context_capacity: usize, kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+        fp8_rows: fp8_linear::Fp8Rows, context_capacity: usize, kv_cache: cuteafd_core::GqaPlaneKvLayout,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<crate::shared::memory::device::Allocation<'a>>) -> Result<Self> {
         let target_tokens = slots.checked_mul(context_capacity).context("dSpark token budget overflow")?;
         Self::load_paged_with(library, programs, target_projection, snapshot, tensors, stream, slots, max_sequences, mask_row,
@@ -719,7 +719,7 @@ impl<'a> DsparkDrafter<'a> {
         stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
         fp8_rows: fp8_linear::Fp8Rows, context_capacity: usize, target_tokens: usize,
-        kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache) -> Result<Self> {
+        kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<Self> {
         Self::load_paged_with(library, programs, target_projection, snapshot, tensors, stream, slots, max_sequences, mask_row,
             representation, scales, fp8_rows, context_capacity, target_tokens, kv_cache,
             |device, name, bytes| super::weights::standalone(library, device, name, bytes))
@@ -730,7 +730,7 @@ impl<'a> DsparkDrafter<'a> {
         stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
         fp8_rows: fp8_linear::Fp8Rows, context_capacity: usize, target_tokens: usize,
-        kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<crate::shared::memory::device::Allocation<'a>>) -> Result<Self> {
         Self::load_window_paged_with(library,programs,target_projection,snapshot,tensors,stream,slots,
             max_sequences,mask_row,representation,scales,fp8_rows,context_capacity,target_tokens,kv_cache,0,&mut allocate)
@@ -741,7 +741,7 @@ impl<'a> DsparkDrafter<'a> {
         target_projection: super::dflash::TargetProjection, snapshot: &Path, tensors: HashMap<String, Vec<u8>>,
         stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows,
-        context_capacity: usize, target_tokens: usize, kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+        context_capacity: usize, target_tokens: usize, kv_cache: cuteafd_core::GqaPlaneKvLayout,
         context_window: usize, mut allocate: impl FnMut(i32,&str,usize)->Result<device::Allocation<'a>>) -> Result<Self> {
         Self::load_rank_with(library,programs,target_projection,snapshot,tensors,stream,slots,max_sequences,
             mask_row,representation,scales,fp8_rows,context_capacity,target_tokens,kv_cache,None,
@@ -758,14 +758,14 @@ impl<'a> DsparkDrafter<'a> {
         Self::load_backbone_with(library, programs, target_projection, snapshot, HashMap::new(), stream,
             slots, max_sequences, mask_row, GlmDraftRepresentation::Bf16Only, fp8_linear::Fp8Scales::Pow2,
             fp8_linear::Fp8Rows::W8a16, capacity, slots.checked_mul(capacity).context("native draft capacity overflow")?,
-            cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, Some((rope,positions)), &mut allocate)
+            cuteafd_core::GqaPlaneKvLayout::Bf16, Some((rope,positions)), &mut allocate)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn load_backbone_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: super::dflash::TargetProjection, snapshot: &Path, tensors: HashMap<String, Vec<u8>>, stream: *mut c_void,
         slots: usize, max_sequences: usize, mask_row: Vec<u8>, representation: GlmDraftRepresentation,
         scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, context_capacity: usize, target_tokens: usize,
-        kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache, native_rope: Option<(CuteafdDeviceBuffer,usize)>,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout, native_rope: Option<(CuteafdDeviceBuffer,usize)>,
         allocate: &mut WeightAllocator<'a, '_>) -> Result<Self> {
         Self::load_rank_with(library,programs,target_projection,snapshot,tensors,stream,slots,max_sequences,
             mask_row,representation,scales,fp8_rows,context_capacity,target_tokens,kv_cache,native_rope,
@@ -777,7 +777,7 @@ impl<'a> DsparkDrafter<'a> {
         target_projection:super::dflash::TargetProjection,snapshot:&Path,tensors:HashMap<String,Vec<u8>>,
         stream:*mut c_void,slots:usize,max_sequences:usize,mask_row:Vec<u8>,representation:GlmDraftRepresentation,
         scales:fp8_linear::Fp8Scales,fp8_rows:fp8_linear::Fp8Rows,context_capacity:usize,target_tokens:usize,
-        kv_cache:cuteafd_loader::families::qwen4::Qwen4KvCache,native_rope:Option<(CuteafdDeviceBuffer,usize)>,
+        kv_cache:cuteafd_core::GqaPlaneKvLayout,native_rope:Option<(CuteafdDeviceBuffer,usize)>,
         physical_rank:usize,physical_ranks:usize,lead:usize,context_window:usize,allocate:&mut WeightAllocator<'a,'_>)->Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("drafter");
         let mut cfg = DsparkConfig::read(snapshot)?;
@@ -1245,7 +1245,7 @@ impl<'a> DsparkDrafter<'a> {
                     self.library.block_dspark_qk_rope(self.context_kv.buffer.ptr, layer.q_norm.buffer.ptr,
                         layer.k_norm.buffer.ptr, self.context_positions.buffer.ptr, self.context_slots.buffer.ptr,
                         self.inv_freq.as_ref().map_or(std::ptr::null(), |v| v.buffer.ptr.cast_const()), std::ptr::null_mut(), layer.k_ring.buffer.ptr, layer.v_ring.buffer.ptr, n, 0, self.cfg.kv_heads, self.cfg.head_dim,
-                        self.cfg.theta, self.cfg.rotary.as_ref().map_or(1.0, |p| p.attention_factor), self.cfg.eps, self.kv_cache == cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8, s)?;
+                        self.cfg.theta, self.cfg.rotary.as_ref().map_or(1.0, |p| p.attention_factor), self.cfg.eps, (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), s)?;
                 }
             }
         }
@@ -1636,7 +1636,7 @@ impl<'a> DsparkDrafter<'a> {
                 layer.v_ring.buffer.ptr,w.tables.buffer.ptr,at(&w.tables,sequences*4),at(&w.tables,sequences*8),
                 w.attn.buffer.ptr,w.attention_workspace.buffer.ptr,sequences,c.block,c.heads,c.kv_heads,self.context_capacity,
                 max_keys,c.window.unwrap_or(0),c.causal,c.head_dim,1./(c.head_dim as f32).sqrt(),
-                self.kv_cache==cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8,self.stream)?;
+                (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }),self.stream)?;
             self.linear(w.attn.buffer.ptr,&layer.o,0,w.delta.buffer.ptr,rows,c.q_width(),c.hidden)
         }
     }
@@ -1807,12 +1807,12 @@ impl<'a> DsparkDrafter<'a> {
                         w.attn.buffer.ptr, w.attention_workspace.buffer.ptr, s_count, block, c.heads,
                         c.kv_heads, self.context_capacity, max_keys, c.window.unwrap_or(0), c.causal, c.head_dim, table_width,
                         1.0 / (c.head_dim as f32).sqrt(),
-                        self.kv_cache == cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8, s)?;
+                        (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), s)?;
                 } else {
                     l.block_dspark_attention(w.q.buffer.ptr, w.k.buffer.ptr, w.v.buffer.ptr, layer.k_ring.buffer.ptr,
                         layer.v_ring.buffer.ptr, w.tables.buffer.ptr, at(&w.tables, s_count * 4), at(&w.tables, 2 * s_count * 4),
                         w.attn.buffer.ptr, w.attention_workspace.buffer.ptr, s_count, block, c.heads, c.kv_heads, self.context_capacity,
-                        max_keys, c.window.unwrap_or(0), c.causal, c.head_dim, 1.0 / (c.head_dim as f32).sqrt(), self.kv_cache == cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8, s)?;
+                        max_keys, c.window.unwrap_or(0), c.causal, c.head_dim, 1.0 / (c.head_dim as f32).sqrt(), (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), s)?;
                 }
                 self.linear(w.attn.buffer.ptr, &layer.o, 0, w.delta.buffer.ptr, rows, c.q_width(), h)?;
                 if let Some(native) = &self.native {
@@ -1993,8 +1993,8 @@ mod tests {
         std::fs::write(&manifest,serde_json::to_vec(&serde_json::json!({"programs":entries}))?)?;
         let programs=library.programs()?.with_manifest(&manifest)?;
         let devices=[0,1].map(|id|Device { library:&library,id });
-        for lead in [0,1] { for kv in [cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
-            cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8] {
+        for lead in [0,1] { for kv in [cuteafd_core::GqaPlaneKvLayout::Bf16,
+            cuteafd_core::GqaPlaneKvLayout::Fp8] {
             let layouts=[0,1].map(|rank|BlockDsparkRuntimeLayout::for_rank(root.path(),2,2,188,
                 &format!("test/block/{rank}"),kv,rank,2,lead)).into_iter().collect::<Result<Vec<_>>>()?;
             let arenas=layouts.iter().enumerate().map(|(rank,l)|DeviceWeightArena::new(devices[rank],l.weights.clone(),
@@ -2185,8 +2185,8 @@ mod tests {
     #[test]
     fn block_drafter_header_requests_match_arena_mount_and_push_bytes() -> Result<()> {
         use crate::shared::{experts::rtx::dense, memory::{device::Device, weight_arena::{DeviceWeightArena, weight_allocation}, receipts::Inventory}};
-        use cuteafd_loader::{plan::testing::{t, write_safetensors}, serving_capacity::WeightArenaLayout,
-            placement::planner::{CoordinatorDevices, Lifetime, Phase}, families::qwen4::Qwen4KvCache};
+        use cuteafd_loader::{plan::testing::{t, write_safetensors}, serving_capacity::WeightArenaLayout, placement::planner::{CoordinatorDevices, Lifetime, Phase}};
+        use cuteafd_core::GqaPlaneKvLayout;
         use cuteafd_core::memory_layout::Category;
         use std::{collections::BTreeSet, os::unix::fs::FileExt};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -2252,11 +2252,11 @@ mod tests {
                     let drafter = device.run(|| if cfg.window.is_some() {
                         DsparkDrafter::load_with(device.library,programs,crate::shared::speculation::dflash::TargetProjection::Native,snapshot,tensors,std::ptr::null_mut(),
                             1,1,vec![0;512],representation,fp8_linear::Fp8Scales::Pow2,fp8_linear::Fp8Rows::W8a16,
-                            Qwen4KvCache::Bf16,&mut allocate)
+                            GqaPlaneKvLayout::Bf16,&mut allocate)
                     } else {
                         DsparkDrafter::load_paged_with(device.library,programs,crate::shared::speculation::dflash::TargetProjection::Native,snapshot,tensors,std::ptr::null_mut(),
                             1,1,vec![0;512],representation,fp8_linear::Fp8Scales::Pow2,fp8_linear::Fp8Rows::W8a16,
-                            8,64,Qwen4KvCache::Bf16,&mut allocate)
+                            8,64,GqaPlaneKvLayout::Bf16,&mut allocate)
                     })?;
                     assert_eq!(requested.into_inner(),expected);
                     device.library.cuda_set_device(0)?;
@@ -2336,7 +2336,7 @@ mod tests {
     fn installed_lithos_dspark_forward_parity_fixture() -> Result<()> {
         use crate::shared::memory::{device::{Device,Stream},weight_arena::DeviceWeightArena};
         use cuteafd_core::memory_layout::ArenaTag;
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         let Some(snapshot)=std::env::var_os("CUTEAFD_TEST_DRAFT_SNAPSHOT").map(std::path::PathBuf::from)
             .filter(|p|p.join("config.json").is_file()) else {
             eprintln!("SKIP installed Lithos parity fixture: checkpoint absent"); return Ok(());
@@ -2378,7 +2378,7 @@ mod tests {
             super::super::weights::Load::open(&library,&target)?.with_allocator(&mut allocate)
                 .tensor(&head_name,&[cfg.vocab,cfg.hidden])
         })?;
-        for window in [0,2048] { for kv in [Qwen4KvCache::Bf16,Qwen4KvCache::Fp8] {
+        for window in [0,2048] { for kv in [GqaPlaneKvLayout::Bf16,GqaPlaneKvLayout::Fp8] {
             let name=format!("{}-{kv}",if window==0 { "full" } else { "window2048" });
             let reference=root.join(&name);
             let words=|file:&str|->Result<Vec<u32>> { Ok(std::fs::read(reference.join(file))?.chunks_exact(4)

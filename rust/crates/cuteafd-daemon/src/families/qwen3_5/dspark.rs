@@ -32,7 +32,7 @@ pub(super) fn load_drafter<'a>(engine: &DenseEngine<'a>, programs: &'a Programs<
         DsparkDrafter::load_paged_with(device.library, programs, crate::shared::speculation::dflash::TargetProjection::Bf16, snapshot, tensors,
             engine.target_stream().raw, lanes, lanes, mask, GlmDraftRepresentation::Bf16Only,
             Fp8Scales::Amax, Fp8Rows::W8a16, engine.cfg.max_context, engine.pool_tokens,
-            cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, |id, name, bytes| {
+            cuteafd_core::GqaPlaneKvLayout::Bf16, |id, name, bytes| {
                 ensure!(id == device.id, "dense dSpark weight {name} requested on GPU {id}, not {}", device.id);
                 arena.allocate(name, bytes)
             })
@@ -331,7 +331,7 @@ mod tests {
         let pool_tokens = cfg.max_context.max(16384).next_multiple_of(64);
         let demand = DrafterBytes::block_dspark(&draft, &config, 2, library.sm_count()? as u64, cfg.max_context)?;
         let mut engine = DenseEngine::with_prefix(&library, &programs, &checkpoint, cfg.clone(), Some(pool_tokens as u64),
-            Some(demand), 2, None, cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8, None, false, false)?;
+            Some(demand), 2, None, cuteafd_core::GqaPlaneKvLayout::Fp8, None, false, false)?;
         let mask = engine.token_embedding().host_rows(&[draft_cfg.mask_token])?;
         let drafter = load_drafter(&engine, &programs, &draft, 2, mask)?;
         drafter.prepare_workspace()?;

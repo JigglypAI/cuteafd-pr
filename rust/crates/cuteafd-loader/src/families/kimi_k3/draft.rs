@@ -92,7 +92,7 @@ impl DraftLayout {
         Ok(match self { Self::Mla(l) => Self::Mla(l.with_pool_tokens(tokens)?), Self::Block(l) => Self::Block(l.with_pool_tokens(tokens)?),Self::BlockTp2 { ranks,lead }=>Self::BlockTp2 { ranks:ranks.clone(),lead:*lead } })
     }
     pub fn validate_capacity(&self, slots: usize, rows: usize, context: usize,
-        _target_cache: cuteafd_core::MlaCacheFormat) -> Result<()> {
+        _target_cache: cuteafd_core::MlaKvLayout) -> Result<()> {
         ensure!(self.capacity().context_slots == slots && self.capacity().max_batch_sequences <= rows.min(64),
             "Kimi drafter capacity differs from target slots/rows");
         match self {

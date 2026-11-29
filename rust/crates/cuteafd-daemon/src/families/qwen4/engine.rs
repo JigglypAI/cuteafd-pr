@@ -775,7 +775,7 @@ pub(crate) struct Qwen4Engine<'a> {
     pub(super) admitted_host: Option<cuteafd_loader::placement::families::qwen4::QwenHost>,
     request_id: Cell<u64>,
     pub pages: usize,
-    pub kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub kv_format: cuteafd_core::GqaPlaneKvLayout,
     pub kv_record_bytes: usize,
     pub slots: usize,
     /// Per full layer: the K/V record pool.
@@ -888,14 +888,14 @@ impl<'a> Qwen4Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(library: &'a NativeLibrary, programs: &'a Programs<'a>, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
         ple: Option<super::ple::PleTable<'a>>, stream: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize,
-        pages: usize, slots: usize, kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache, embedding: TokenEmbedding<'a>) -> Result<Self> {
+        pages: usize, slots: usize, kv_format: cuteafd_core::GqaPlaneKvLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         Self::new_with_decode_rows(library, programs, cfg, weights, ple, stream, max_context, prefill_rows, pages, slots, DECODE_ROWS, kv_format, embedding)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_decode_rows(library: &'a NativeLibrary, programs: &'a Programs<'a>, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
         ple: Option<super::ple::PleTable<'a>>, stream: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize,
-        pages: usize, slots: usize, decode_rows: usize, kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache, embedding: TokenEmbedding<'a>) -> Result<Self> {
+        pages: usize, slots: usize, decode_rows: usize, kv_format: cuteafd_core::GqaPlaneKvLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         let device = Device { library, id: library.cuda_get_device()? };
         let owners = vec![0; weights.layers.len()];
         Self::new_placed_with_decode_rows(library, cfg, weights, ple, &owners, &[(device, programs, stream)],
@@ -909,7 +909,7 @@ impl<'a> Qwen4Engine<'a> {
         ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
         ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
         prefill_rows: usize, pages: usize, slots: usize,
-        kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache, embedding: TokenEmbedding<'a>) -> Result<Self> {
+        kv_format: cuteafd_core::GqaPlaneKvLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         Self::new_placed_with_decode_rows(library, cfg, weights, ple, owners, ranks, max_context, prefill_rows,
             pages, slots, DECODE_ROWS, kv_format, embedding)
     }
@@ -919,7 +919,7 @@ impl<'a> Qwen4Engine<'a> {
         ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
         ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
         prefill_rows: usize, pages: usize, slots: usize, decode_rows: usize,
-        kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache, embedding: TokenEmbedding<'a>) -> Result<Self> {
+        kv_format: cuteafd_core::GqaPlaneKvLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
         let decode_cap = if decode_rows <= DECODE_ROWS { "m64" } else { "m128" };
         let gdn_commit_program = if decode_rows <= DECODE_ROWS { "qwen4_gdn_commit" } else { "qwen4_gdn_commit_m128" };
@@ -940,7 +940,7 @@ impl<'a> Qwen4Engine<'a> {
             super::programs::validate_all(&cfg, programs, max_context)?;
         }
         let kv_record_bytes = kv_format.record_bytes(cfg.kv_heads, cfg.head_dim);
-        let kv_suffix = if kv_format == cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8 { "_kv_fp8" } else { "" };
+        let kv_suffix = kv_format.program_suffix();
         for (owner, (_, owner_programs, _)) in ranks.iter().enumerate() {
             for cap in [decode_cap, "m4096"] {
                 for layer in weights.layers.iter().enumerate()
@@ -3388,7 +3388,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn kv_stem(&self, stem: &str) -> String {
-        if self.kv_format == cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8 { format!("{stem}_kv_fp8") } else { stem.into() }
+        format!("{stem}{}", self.kv_format.program_suffix())
     }
 
     fn kv_program(&self, layer: &Qwen4Layer<'_>, cap: &str) -> String {
@@ -4312,7 +4312,7 @@ mod prefill_unit_tests {
                     let runtime = buffers.into_iter().map(|bytes| bytes.max(256)).sum::<u64>();
                     let admitted = qwen_admission(&QwenAdmissionInputs {
                         cfg: &cfg, layers: 48, mtp,
-                        kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8, manifest: None,
+                        kv_format: cuteafd_core::GqaPlaneKvLayout::Fp8, manifest: None,
                         prefill_rows: span, prefill_shape: Some(shape), slots: 8, mark_bytes: 0,
                         ple: mapped.map(|width| (width, width == 160)),
                         future_expert_bytes: 0, headroom: 0, decode_rows: 64,

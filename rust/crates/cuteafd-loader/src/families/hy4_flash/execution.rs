@@ -8,7 +8,8 @@ use anyhow::{ensure, Context, Result};
 
 use crate::serving_capacity::WeightArenaLayout;
 
-use super::{Hy4FlashConfig, Hy4KvCache};
+use super::Hy4FlashConfig;
+use cuteafd_core::MlaKvLayout;
 
 /// KV page quantum for the 12 DSA layers (64-token pages).
 pub const PAGE_ROWS: usize = 64;
@@ -95,7 +96,7 @@ impl ContextStagingLayout {
 
     pub fn new(
         cfg: &Hy4FlashConfig,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         gpu: usize,
         max_seq_pages: usize,
     ) -> Result<Self> {
@@ -174,7 +175,7 @@ pub struct CacheLayout {
 impl CacheLayout {
     pub fn new(
         cfg: &Hy4FlashConfig,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         sequences: usize,
         owned_dsa_layers: usize,
         owned_swa_layers: usize,
@@ -184,7 +185,7 @@ impl CacheLayout {
 
     pub fn for_unit(
         cfg: &Hy4FlashConfig,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         sequences: usize,
         owned_dsa_layers: usize,
         owned_swa_layers: usize,
@@ -514,7 +515,7 @@ pub struct UnitLayout {
 impl UnitLayout {
     pub fn new(
         cfg: &Hy4FlashConfig,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         rows: usize,
         head_parts: usize,
     ) -> Result<Self> {
@@ -661,7 +662,7 @@ mod tests {
                 }
             }
         }
-        let cache = CacheLayout::for_unit(&cfg, Hy4KvCache::Fp8, 16, 12, 30, 2752)?;
+        let cache = CacheLayout::for_unit(&cfg, MlaKvLayout::Fp8, 16, 12, 30, 2752)?;
         assert_eq!(cache.swa_ring_pages, swa_ring_pages(512, 2752));
         assert_eq!(cache.swa_ring_rows, cache.swa_ring_pages * PAGE_ROWS);
         Ok(())
@@ -751,7 +752,7 @@ mod tests {
             .filter(|(name, _)| name.starts_with("ctx_")).map(|(_, v)| v.bytes()).sum::<usize>();
         assert_eq!(ctx_bytes(&wide_scratch), ctx_bytes(&narrow));
         assert_eq!(wide_scratch.arena.view("attn_scratch").unwrap().bytes(), narrow.arena.view("attn_scratch").unwrap().bytes());
-        let staging = ContextStagingLayout::new(&cfg, Hy4KvCache::Fp8, 0, 4096)?;
+        let staging = ContextStagingLayout::new(&cfg, MlaKvLayout::Fp8, 0, 4096)?;
         assert_eq!(staging.arena.view("kv").unwrap().bytes(), 4096 * 64 * 656);
         assert_eq!(staging.arena.view("index").unwrap().bytes(), 4096 * 16 * 132);
         Ok(())

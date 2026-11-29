@@ -82,7 +82,7 @@ impl<'a> ProgramsForRank<'a> {
             context_rotary:Primitive::load(programs,Op::QkRope{query_heads:0,kv_heads:local.kv_heads})?,
             silu:Primitive::load(programs,Op::Silu{intermediate:local.intermediate})?,
             store:Primitive::load(programs,Op::Store{kv_heads:local.kv_heads,
-                fp8:layout.kv_cache==cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8})?})
+                fp8:(match layout.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false })})?})
     }
 
     pub fn project(&self,name:&str,weights:&ProjectionWeight<'_>,input:Buffer,output:Buffer,
@@ -230,7 +230,7 @@ impl<'a> Rank<'a> {
         let ends=Buffer{ptr:tables.ptr.wrapping_byte_add(sequences*8),bytes:sequences*4,..tables};
         let key=self.buffer(&format!("cache.layer.{index}.k"))?;
         let value=self.buffer(&format!("cache.layer.{index}.v"))?;
-        let fp8=self.layout.kv_cache==cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8;
+        let fp8=(match self.layout.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false });
         ensure!(matches!(self.config.context[index],cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full)
             || max_keys<=self.config.transformer.window+self.config.transformer.block,
             "local recurrent attention requires clamped committed lengths");

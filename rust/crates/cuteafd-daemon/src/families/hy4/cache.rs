@@ -16,7 +16,8 @@ use crate::shared::prefix::{PrefixCopies, Reader};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader::families::hy4::execution::{CacheLayout, INDEX_PAGE_BYTES};
-use cuteafd_loader::families::hy4::{Hy4Config, Hy4KvCache};
+use cuteafd_loader::families::hy4::Hy4Config;
+use cuteafd_core::MlaKvLayout;
 use cuteafd_loader::families::hy4_common::PAGE_ROWS;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -29,7 +30,7 @@ pub(crate) struct Hy4CacheRank<'a> {
     copies: PrefixCopies<'a>,
     readers: Vec<Rc<Stream<'a>>>,
     pub(crate) device: Device<'a>,
-    pub(crate) kv_format: Hy4KvCache,
+    pub(crate) kv_format: MlaKvLayout,
     pub(crate) layout: CacheLayout,
     pub(crate) kv_layers: usize,
     pub(crate) full_index_layers: usize,
@@ -45,7 +46,7 @@ impl<'a> Hy4CacheRank<'a> {
     pub(crate) fn new(
         readers: Vec<Rc<Stream<'a>>>,
         cfg: &Hy4Config,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         pages: usize,
         sequences: usize,
     ) -> Result<Self> {
@@ -475,8 +476,8 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
 
     fn record_format(&self) -> &'static str {
         match self.ranks[0].kv_format {
-            Hy4KvCache::Fp8 => "mla_fp8_ds_v1",
-            Hy4KvCache::Bf16 => "mla_bf16_v1",
+            MlaKvLayout::Fp8 => "mla_fp8_ds_v1",
+            MlaKvLayout::Bf16 => "mla_bf16_v1",
         }
     }
 
@@ -701,7 +702,7 @@ mod tests {
             video_token_id: 120_124,
             eos: vec![120_025],
         };
-        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, Hy4KvCache::Fp8, 8, 2)?);
+        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, MlaKvLayout::Fp8, 8, 2)?);
         let family = Hy4Prefix::new(vec![rank.clone()], false)?;
         assert_eq!(family.layout().mark_bytes, 0);
         assert_eq!(rank.layout.index_page_bytes, INDEX_PAGE_BYTES);
@@ -723,7 +724,7 @@ mod tests {
             .admit(&family, &tokens, 128, false, |units| Hy4Placement::new(units, 0))?
             .placement;
         p0.len = tokens.len();
-        let rec = Hy4KvCache::Fp8.record_bytes();
+        let rec = MlaKvLayout::Fp8.record_bytes();
         for layer in 0..4 {
             for (lp, &phys) in p0.units.iter().enumerate() {
                 let rows = if lp == 0 { PAGE_ROWS } else { 11 };
@@ -837,8 +838,8 @@ mod tests {
             video_token_id: 120_124,
             eos: vec![120_025],
         };
-        let rank0 = Rc::new(Hy4CacheRank::new(vec![r0_stream], &cfg, Hy4KvCache::Fp8, 16, 2)?);
-        let rank1 = Rc::new(Hy4CacheRank::new(vec![r1_stream], &cfg, Hy4KvCache::Fp8, 16, 2)?);
+        let rank0 = Rc::new(Hy4CacheRank::new(vec![r0_stream], &cfg, MlaKvLayout::Fp8, 16, 2)?);
+        let rank1 = Rc::new(Hy4CacheRank::new(vec![r1_stream], &cfg, MlaKvLayout::Fp8, 16, 2)?);
         let family = Hy4Prefix::new(vec![rank0.clone(), rank1.clone()], true)?;
         let layout = family.layout();
         assert_eq!(layout.page_rows, PAGE_ROWS);

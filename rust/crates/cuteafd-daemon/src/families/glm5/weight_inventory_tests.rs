@@ -328,20 +328,18 @@ fn installed_arena_cpu_inventory() -> Result<()> {
 
 #[test]
 fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Result<()> {
-    use cuteafd_loader::{families::glm5::{draft_physical::{GlmDflashConfig, GlmDflashPhysicalLayout,
-        gqa_checkpoint_arena_requests}, draft_representation::{GlmDraftCapacity, GlmDraftRepresentation}},
-        families::qwen4::Qwen4KvCache, placement::{families::glm5::{admission::DraftFacts, ml4_draft_layout},
-        planner::{ComponentKind, Location}}, serving_capacity::WeightArenaLayout};
+    use cuteafd_loader::{families::glm5::{draft_physical::{GlmDflashConfig, GlmDflashPhysicalLayout, gqa_checkpoint_arena_requests}, draft_representation::{GlmDraftCapacity, GlmDraftRepresentation}}, placement::{families::glm5::{admission::DraftFacts, ml4_draft_layout}, planner::{ComponentKind, Location}}, serving_capacity::WeightArenaLayout};
+    use cuteafd_core::GqaPlaneKvLayout;
     let snapshot = installed("incoai--GLM-5.3-DFlash2", "425aa615ce320caac34400208b30808c8f14f76c")?;
     let cfg = GlmDflashConfig::read(&snapshot)?;
     for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
         let capacity = GlmDraftCapacity::new(20, 16, cfg.block)?;
-        let layout = GlmDflashPhysicalLayout::read(&snapshot, representation, capacity, 188, 0, Qwen4KvCache::Fp8)?;
+        let layout = GlmDflashPhysicalLayout::read(&snapshot, representation, capacity, 188, 0, GqaPlaneKvLayout::Fp8)?;
         let logical = layout.resident_weights().0;
         let requests = gqa_checkpoint_arena_requests(&snapshot, representation, 0, 1)?;
         let arena = WeightArenaLayout::new("glm/draft/0", requests)?;
         assert_eq!(arena.payload_bytes() as u64, logical);
-        let facts = DraftFacts::gqa(&snapshot, representation, capacity, 188, 0, Qwen4KvCache::Fp8)?;
+        let facts = DraftFacts::gqa(&snapshot, representation, capacity, 188, 0, GqaPlaneKvLayout::Fp8)?;
         assert!(!facts.owners().iter().any(|owner| layout.weight_owners().any(|weight|
             owner.id == format!("glm.draft.{}", weight.id))), "no retired per-tensor charge");
         for home in facts.homes(2) {

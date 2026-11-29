@@ -145,7 +145,7 @@ mod tests {
         assert!(cfg.weight_layout(GlmDraftRepresentation::Fp8Only).is_err());
         let capacity = GlmDraftCapacity::new(20, 16, 3)?;
         let layout = cfg.runtime_layout(GlmDraftRepresentation::Bf16Only, capacity, 1 << 20, 1 << 21, 188, 0,
-            cuteafd_core::MlaCacheFormat::Fp8)?;
+            cuteafd_core::MlaKvLayout::Fp8)?;
         assert_eq!(layout.capacity().block_rows, layout.capacity().max_batch_sequences * cfg.block);
         assert_eq!(layout.selector_workspace_bytes()?, 0);
         assert!(!layout.buffers().iter().any(|b| b.name == "topk_workspace"));
@@ -166,7 +166,7 @@ mod tests {
         let cos_sin = layout.buffers().iter().find(|b| b.name == "inverse_frequencies").unwrap();
         assert_eq!(cos_sin.bytes, (1 << 20) * 64 * 4);
         assert!(cfg.runtime_layout(GlmDraftRepresentation::Bf16Only, capacity, 1 << 20, 1 << 21, 188, 0,
-            cuteafd_core::MlaCacheFormat::Bf16).is_err(), "the ML4 draft records are the FP8 656-byte ones");
+            cuteafd_core::MlaKvLayout::Bf16).is_err(), "the ML4 draft records are the FP8 656-byte ones");
         Ok(())
     }
 

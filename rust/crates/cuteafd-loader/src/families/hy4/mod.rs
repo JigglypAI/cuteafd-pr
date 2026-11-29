@@ -9,5 +9,5 @@ pub mod graph_reserve;
 pub mod vision;
 pub mod weight_layout;
 
-pub use super::hy4_common::{Hy4DflyConfig, Hy4ExpertStorage, Hy4KvCache, Hy4VisionConfig};
+pub use super::hy4_common::{Hy4DflyConfig, Hy4ExpertStorage, Hy4VisionConfig};
 pub use config::{Hy4Config, Hy4IndexerKind, IndexCacheSchedule};

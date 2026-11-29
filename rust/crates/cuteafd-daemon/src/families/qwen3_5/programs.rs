@@ -6,7 +6,7 @@ use cuteafd_ffi::programs::{ProgramSpec, Programs};
 use cuteafd_loader::families::qwen3_5::Qwen35Config;
 
 pub(crate) struct DensePrograms {
-    pub(crate) kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub(crate) kv_format: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) prefix: &'static str,
     pub(crate) format: DenseFormat,
     pub(crate) norm_dtype: DType,
@@ -24,7 +24,7 @@ fn norm_dtype(spec: &ProgramSpec) -> Result<DType> {
     cuteafd_loader::placement::families::qwen3_5::norm_dtype(&native(spec))
 }
 
-fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_loader::families::qwen4::Qwen4KvCache, spec: &ProgramSpec) -> Result<()> {
+fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core::GqaPlaneKvLayout, spec: &ProgramSpec) -> Result<()> {
     cuteafd_loader::placement::families::qwen3_5::validate(cfg, op, rows, format, &native(spec))
 }
 
@@ -33,7 +33,7 @@ fn validate_abi(op: &str, rows: usize, spec: &ProgramSpec) -> Result<()> {
 }
 
 impl DensePrograms {
-    pub(crate) fn new(cfg: &Qwen35Config, programs: &Programs<'_>, kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache, format: DenseFormat) -> Result<Self> {
+    pub(crate) fn new(cfg: &Qwen35Config, programs: &Programs<'_>, kv_format: cuteafd_core::GqaPlaneKvLayout, format: DenseFormat) -> Result<Self> {
         // These are actual exported geometries, not aliases for Flash Next.
         let prefix = match (cfg.hidden, cfg.intermediate, cfg.heads, cfg.gdn.value_heads) {
             (4096, 12288, 16, 32) => "qwen35",
@@ -108,20 +108,20 @@ mod tests {
             scratch: Default::default(), capacity_rows: 64, geometry: json!({"hidden":4096,"max_rows":64,
                 "key_heads":16,"value_heads":32,"head_dim":128,"in_width":12352,"eps":1e-6,
                 "output_gate":"silu","fp8_weights":false,"norm_dtype":"torch.float32"}) };
-        validate(&cfg, "gdn", 64, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, &spec)?;
+        validate(&cfg, "gdn", 64, cuteafd_core::GqaPlaneKvLayout::Bf16, &spec)?;
         assert_eq!(norm_dtype(&spec)?, DType::F32);
         for (key, wrong) in [("value_heads", json!(48)), ("output_gate", json!("sigmoid")),
             ("norm_dtype", json!("torch.float16")), ("fp8_weights", json!(true)), ("in_width", json!(16480))] {
             let saved = spec.geometry[key].clone();
             spec.geometry[key] = wrong;
-            assert!(validate(&cfg, "gdn", 64, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, &spec).is_err(), "{key}");
+            assert!(validate(&cfg, "gdn", 64, cuteafd_core::GqaPlaneKvLayout::Bf16, &spec).is_err(), "{key}");
             spec.geometry[key] = saved;
         }
         spec.geometry = json!({"key_heads":16,"value_heads":32,"channels":8192,"replay_rows":64,
             "replay_bytes":crate::shared::qwen::GdnLayout::new(cfg.gdn)?.replay_layer_bytes});
-        validate(&cfg, "gdn_commit", 0, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, &spec)?;
+        validate(&cfg, "gdn_commit", 0, cuteafd_core::GqaPlaneKvLayout::Bf16, &spec)?;
         spec.geometry["replay_bytes"] = json!(0);
-        assert!(validate(&cfg, "gdn_commit", 0, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, &spec).is_err());
+        assert!(validate(&cfg, "gdn_commit", 0, cuteafd_core::GqaPlaneKvLayout::Bf16, &spec).is_err());
         Ok(())
     }
 
@@ -163,24 +163,24 @@ mod tests {
             scratch: Default::default(), capacity_rows: 64, geometry: json!({"max_rows":64,"heads":16,"kv_heads":4,
                 "head_dim":256,"record_bytes":4096,"kv_format":"bf16","indexed":false,"page_rows":64,"max_splits":1,
                 "causal":true,"empty_rows_zero":true}) };
-        validate(&cfg, "full_gqa", 64, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, &spec)?;
+        validate(&cfg, "full_gqa", 64, cuteafd_core::GqaPlaneKvLayout::Bf16, &spec)?;
         for (key, wrong) in [("heads", json!(24)), ("record_bytes", json!(2048)), ("indexed", json!(true)),
             ("empty_rows_zero", json!(false)), ("causal", json!(false)), ("max_rows", json!(32)), ("max_splits", json!(32))] {
             let saved = spec.geometry[key].clone();
             spec.geometry[key] = wrong;
-            assert!(validate(&cfg, "full_gqa", 64, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, &spec).is_err(), "{key}");
+            assert!(validate(&cfg, "full_gqa", 64, cuteafd_core::GqaPlaneKvLayout::Bf16, &spec).is_err(), "{key}");
             spec.geometry[key] = saved;
         }
-        let fp8 = cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8;
+        let fp8 = cuteafd_core::GqaPlaneKvLayout::Fp8;
         assert!(validate(&cfg, "full_gqa", 64, fp8, &spec).is_err());
         spec.geometry["record_bytes"] = json!(2080);
         spec.geometry["kv_format"] = json!("fp8");
         validate(&cfg, "full_gqa", 64, fp8, &spec)?;
-        assert!(validate(&cfg, "full_gqa", 64, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, &spec).is_err());
+        assert!(validate(&cfg, "full_gqa", 64, cuteafd_core::GqaPlaneKvLayout::Bf16, &spec).is_err());
         spec.geometry = json!({"hidden":4096,"eps":1e-6,"zero_centered":true});
-        validate(&cfg, "norm", 0, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, &spec)?;
+        validate(&cfg, "norm", 0, cuteafd_core::GqaPlaneKvLayout::Bf16, &spec)?;
         spec.geometry["zero_centered"] = json!(false);
-        assert!(validate(&cfg, "norm", 0, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16, &spec).is_err());
+        assert!(validate(&cfg, "norm", 0, cuteafd_core::GqaPlaneKvLayout::Bf16, &spec).is_err());
         assert!(norm_dtype(&spec).is_err());
         Ok(())
     }

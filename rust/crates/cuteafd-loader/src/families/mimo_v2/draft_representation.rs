@@ -23,7 +23,7 @@ pub struct MimoDraftCapacity {
     pub context_slots: usize,
     pub max_batch_sequences: usize,
     pub block_rows: usize,
-    pub kv_cache: crate::families::qwen4::Qwen4KvCache,
+    pub kv_cache: cuteafd_core::GqaPlaneKvLayout,
 }
 
 impl MimoDraftCapacity {
@@ -48,7 +48,7 @@ impl MimoDraftCapacity {
             ));
         }
         Ok(Self {
-            kv_cache: crate::families::qwen4::Qwen4KvCache::Bf16,
+            kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16,
             context_slots,
             max_batch_sequences,
             block_rows: mul(max_batch_sequences as u64, block as u64)?
@@ -88,11 +88,11 @@ impl MimoDraftGeometry {
 
 /// One byte-exact retained DFlash context mark (opaque K/V records and valid floor).
 pub fn mimo_draft_mark_bytes(layers: u64, kv_heads: u64, head_dim: u64,
-    kv_cache: crate::families::qwen4::Qwen4KvCache) -> Result<u64, MimoDraftStorageError> {
+    kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<u64, MimoDraftStorageError> {
     let payload = mul(kv_heads, head_dim)?;
     let plane = match kv_cache {
-        crate::families::qwen4::Qwen4KvCache::Bf16 => mul(payload, 2)?,
-        crate::families::qwen4::Qwen4KvCache::Fp8 => add(payload, mul(kv_heads, 4)?)?
+        cuteafd_core::GqaPlaneKvLayout::Bf16 => mul(payload, 2)?,
+        cuteafd_core::GqaPlaneKvLayout::Fp8 => add(payload, mul(kv_heads, 4)?)?
             .checked_add(15).ok_or(MimoDraftStorageError::Overflow)? / 16 * 16,
     };
     mul(mul(mul(layers, 1024)?, plane)?, 2)?.checked_add(8)
@@ -322,11 +322,11 @@ mod tests {
 
     #[test]
     fn retained_draft_context_mark_counts_both_planes_and_floor() {
-        assert_eq!(mimo_draft_mark_bytes(5, 8, 128, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap(), 20 * 1024 * 1024 + 8);
-        assert!(mimo_draft_mark_bytes(u64::MAX, 1024, 1, crate::families::qwen4::Qwen4KvCache::Bf16).is_err());
-        assert_eq!(mimo_draft_mark_bytes(5, 8, 128, crate::families::qwen4::Qwen4KvCache::Fp8).unwrap(),
+        assert_eq!(mimo_draft_mark_bytes(5, 8, 128, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap(), 20 * 1024 * 1024 + 8);
+        assert!(mimo_draft_mark_bytes(u64::MAX, 1024, 1, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
+        assert_eq!(mimo_draft_mark_bytes(5, 8, 128, cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap(),
             5 * 1024 * 2 * 1056 + 8);
-        assert!(mimo_draft_mark_bytes(u64::MAX, 8, 128, crate::families::qwen4::Qwen4KvCache::Fp8).is_err());
+        assert!(mimo_draft_mark_bytes(u64::MAX, 8, 128, cuteafd_core::GqaPlaneKvLayout::Fp8).is_err());
     }
 
     fn pro() -> MimoDraftGeometry {
@@ -430,7 +430,7 @@ mod tests {
                 context_slots: 20,
                 max_batch_sequences: 16,
                 block_rows: 128,
-                kv_cache: crate::families::qwen4::Qwen4KvCache::Bf16,
+                kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16,
             }
         );
         assert!(MimoDraftCapacity::new(16, 20, 8).is_err());

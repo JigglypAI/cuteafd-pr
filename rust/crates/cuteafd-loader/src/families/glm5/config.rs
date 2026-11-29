@@ -233,10 +233,10 @@ impl GlmDsaConfig {
     /// Whether `layer` owns (computes and caches) its latent.
     pub fn owns_kv(&self, layer: usize) -> bool { self.kv_source(layer) == layer }
 
-    /// FP8 latent record bytes of `layer`: 656 (512 E4M3 + 4 F32 scales + 64
+    /// Latent record bytes of `layer` in [`super::KV_LAYOUT`]: 656 (512 E4M3 + 4 F32 scales + 64
     /// BF16 RoPE) or 528 without RoPE.
     pub fn record_bytes(&self, layer: usize) -> usize {
-        self.kv_lora_rank + 4 * (self.kv_lora_rank / 128) + if self.rope(layer) { 2 * self.qk_rope_head_dim } else { 0 }
+        super::KV_LAYOUT.record_bytes_for(self.kv_lora_rank, if self.rope(layer) { self.qk_rope_head_dim } else { 0 })
     }
 
     /// The plan family descriptor this checkpoint is admitted under.

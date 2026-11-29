@@ -12,79 +12,46 @@ use serde_json::Value;
 use std::path::Path;
 
 use crate::plan::checkpoint::read_json;
-
-/// Storage format of an attention KV record. Full and sliding attention select
-/// independently; native MTP uses the sliding-attention selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MimoKvCache {
-    /// BF16 keys and values.
-    Bf16,
-    /// Signed 8-bit keys and values with FP32 scales `amax / 127` per 32 dims of each head's key
-    /// and value (sparkinfer `_mimo_kernels`, `kv8="s8"`).
-    #[default]
-    Int8,
-    /// E4M3 keys and values with FP32 scales per 64 dimensions.
-    Fp8,
-}
-
-impl MimoKvCache {
-    /// Program-name tag of the attention programs over these records (`full_producer{tag}_m64`).
-    pub fn program_tag(self) -> &'static str {
-        match self {
-            Self::Bf16 => "",
-            Self::Int8 => "_kvint8",
-            Self::Fp8 => "_kvfp8",
-        }
-    }
-
-    /// Dims of a key or value sharing one FP32 scale (0 for BF16).
-    pub fn scale_group(self) -> usize {
-        match self {
-            Self::Bf16 => 0,
-            Self::Int8 => 32,
-            Self::Fp8 => 64,
-        }
-    }
-}
+use cuteafd_core::MimoKvLayout;
 
 /// Explicit selection shared by allocation, admission, dispatch and snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MimoKvFormats {
-    pub full: MimoKvCache,
-    pub sliding: MimoKvCache,
+    pub full: MimoKvLayout,
+    pub sliding: MimoKvLayout,
 }
 
 impl Default for MimoKvFormats {
-    fn default() -> Self { Self { full: MimoKvCache::Int8, sliding: MimoKvCache::Int8 } }
+    fn default() -> Self { Self { full: MimoKvLayout::Int8, sliding: MimoKvLayout::Int8 } }
 }
 
 impl MimoKvFormats {
-    pub fn of(self, attention: MimoAttention) -> MimoKvCache {
+    pub fn of(self, attention: MimoAttention) -> MimoKvLayout {
         match attention { MimoAttention::Full => self.full, MimoAttention::Sliding => self.sliding }
     }
 
     pub fn record_format(self) -> &'static str { self.snapshot_record_format(None) }
 
     /// Retained draft records are part of the snapshot identity, not target KV.
-    pub fn snapshot_record_format(self, draft: Option<crate::families::qwen4::Qwen4KvCache>) -> &'static str {
-        use crate::families::qwen4::Qwen4KvCache;
+    pub fn snapshot_record_format(self, draft: Option<cuteafd_core::GqaPlaneKvLayout>) -> &'static str {
+        use cuteafd_core::GqaPlaneKvLayout;
         macro_rules! format {
             ($base:literal) => { match draft {
                 None => concat!($base, "_mtp_hidden_bf16_draft_cold_v1"),
-                Some(Qwen4KvCache::Bf16) => concat!($base, "_mtp_hidden_bf16_draft_bf16_v1"),
-                Some(Qwen4KvCache::Fp8) => concat!($base, "_mtp_hidden_bf16_draft_e4m3_head_f32_planar_v1"),
+                Some(GqaPlaneKvLayout::Bf16) => concat!($base, "_mtp_hidden_bf16_draft_bf16_v1"),
+                Some(GqaPlaneKvLayout::Fp8) => concat!($base, "_mtp_hidden_bf16_draft_e4m3_head_f32_planar_v1"),
             } };
         }
         match (self.full, self.sliding) {
-            (MimoKvCache::Bf16, MimoKvCache::Bf16) => format!("mimo_full_bf16_swa_bf16"),
-            (MimoKvCache::Bf16, MimoKvCache::Int8) => format!("mimo_full_bf16_swa_s8g32"),
-            (MimoKvCache::Bf16, MimoKvCache::Fp8) => format!("mimo_full_bf16_swa_e4m3g64"),
-            (MimoKvCache::Int8, MimoKvCache::Bf16) => format!("mimo_full_s8g32_swa_bf16"),
-            (MimoKvCache::Int8, MimoKvCache::Int8) => format!("mimo_full_s8g32_swa_s8g32"),
-            (MimoKvCache::Int8, MimoKvCache::Fp8) => format!("mimo_full_s8g32_swa_e4m3g64"),
-            (MimoKvCache::Fp8, MimoKvCache::Bf16) => format!("mimo_full_e4m3g64_swa_bf16"),
-            (MimoKvCache::Fp8, MimoKvCache::Int8) => format!("mimo_full_e4m3g64_swa_s8g32"),
-            (MimoKvCache::Fp8, MimoKvCache::Fp8) => format!("mimo_full_e4m3g64_swa_e4m3g64"),
+            (MimoKvLayout::Bf16, MimoKvLayout::Bf16) => format!("mimo_full_bf16_swa_bf16"),
+            (MimoKvLayout::Bf16, MimoKvLayout::Int8) => format!("mimo_full_bf16_swa_s8g32"),
+            (MimoKvLayout::Bf16, MimoKvLayout::Fp8) => format!("mimo_full_bf16_swa_e4m3g64"),
+            (MimoKvLayout::Int8, MimoKvLayout::Bf16) => format!("mimo_full_s8g32_swa_bf16"),
+            (MimoKvLayout::Int8, MimoKvLayout::Int8) => format!("mimo_full_s8g32_swa_s8g32"),
+            (MimoKvLayout::Int8, MimoKvLayout::Fp8) => format!("mimo_full_s8g32_swa_e4m3g64"),
+            (MimoKvLayout::Fp8, MimoKvLayout::Bf16) => format!("mimo_full_e4m3g64_swa_bf16"),
+            (MimoKvLayout::Fp8, MimoKvLayout::Int8) => format!("mimo_full_e4m3g64_swa_s8g32"),
+            (MimoKvLayout::Fp8, MimoKvLayout::Fp8) => format!("mimo_full_e4m3g64_swa_e4m3g64"),
         }
     }
 }
@@ -380,10 +347,10 @@ impl MimoV2Config {
     }
 
     /// [`Self::record_bytes`] of a record holding `heads` KV heads.
-    pub fn record_bytes_of(&self, heads: usize, kv: MimoKvCache) -> usize {
+    pub fn record_bytes_of(&self, heads: usize, kv: MimoKvLayout) -> usize {
         match kv {
-            MimoKvCache::Bf16 => heads * (self.head_dim + self.v_head_dim) * 2,
-            MimoKvCache::Int8 | MimoKvCache::Fp8 => {
+            MimoKvLayout::Bf16 => heads * (self.head_dim + self.v_head_dim) * 2,
+            MimoKvLayout::Int8 | MimoKvLayout::Fp8 => {
                 let raw = heads * (self.head_dim + self.v_head_dim)
                     + 4 * heads * (self.head_dim + self.v_head_dim) / kv.scale_group();
                 raw.div_ceil(16) * 16
@@ -406,15 +373,15 @@ mod tests {
     #[test]
     fn record_identities_distinguish_full_and_sliding_formats() {
         let mut formats = std::collections::BTreeSet::new();
-        for full in [MimoKvCache::Bf16, MimoKvCache::Int8, MimoKvCache::Fp8] {
-            for sliding in [MimoKvCache::Bf16, MimoKvCache::Int8, MimoKvCache::Fp8] {
+        for full in [MimoKvLayout::Bf16, MimoKvLayout::Int8, MimoKvLayout::Fp8] {
+            for sliding in [MimoKvLayout::Bf16, MimoKvLayout::Int8, MimoKvLayout::Fp8] {
                 let kv = MimoKvFormats { full, sliding };
                 assert_eq!(kv.of(MimoAttention::Full), full);
                 assert_eq!(kv.of(MimoAttention::Sliding), sliding);
                 assert!(kv.record_format().contains("mtp_hidden_bf16"));
                 assert_eq!(kv.record_format(), kv.snapshot_record_format(None));
-                for draft in [None, Some(crate::families::qwen4::Qwen4KvCache::Bf16),
-                    Some(crate::families::qwen4::Qwen4KvCache::Fp8)] {
+                for draft in [None, Some(cuteafd_core::GqaPlaneKvLayout::Bf16),
+                    Some(cuteafd_core::GqaPlaneKvLayout::Fp8)] {
                     assert!(formats.insert(kv.snapshot_record_format(draft)));
                 }
             }
@@ -446,9 +413,9 @@ mod tests {
         assert_eq!((cfg.record_elems(MimoAttention::Full), cfg.record_elems(MimoAttention::Sliding)), (1280, 2560));
         assert_eq!((cfg.record_bytes(MimoAttention::Full, MimoKvFormats::default()),
             cfg.record_bytes(MimoAttention::Sliding, MimoKvFormats::default())), (1440, 2880));
-        for (sliding, bytes) in [(MimoKvCache::Bf16, 5120), (MimoKvCache::Int8, 2880), (MimoKvCache::Fp8, 2720)] {
+        for (sliding, bytes) in [(MimoKvLayout::Bf16, 5120), (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
             assert_eq!(cfg.record_bytes(MimoAttention::Sliding,
-                MimoKvFormats { full: MimoKvCache::Int8, sliding }), bytes);
+                MimoKvFormats { full: MimoKvLayout::Int8, sliding }), bytes);
         }
         assert_eq!(cfg.head_split(2)?.record_bytes(MimoAttention::Full, MimoKvFormats::default()), 720);
         assert!((cfg.routed_scale - 1.0).abs() < 1e-12 && !cfg.full_sinks && cfg.swa_sinks);
@@ -478,8 +445,8 @@ mod tests {
         assert_eq!(cfg.record_bytes(MimoAttention::Full, MimoKvFormats::default()), 2560 + 320);
         assert_eq!(cfg.head_split(2)?.record_bytes(MimoAttention::Full, MimoKvFormats::default()), 1280 + 160);
         assert_eq!(cfg.record_bytes(MimoAttention::Sliding, MimoKvFormats::default()), 2880);
-        for (sliding, bytes) in [(MimoKvCache::Bf16, 5120), (MimoKvCache::Int8, 2880), (MimoKvCache::Fp8, 2720)] {
-            let formats = MimoKvFormats { full: MimoKvCache::Int8, sliding };
+        for (sliding, bytes) in [(MimoKvLayout::Bf16, 5120), (MimoKvLayout::Int8, 2880), (MimoKvLayout::Fp8, 2720)] {
+            let formats = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
             assert_eq!(cfg.record_bytes(MimoAttention::Sliding, formats), bytes);
             assert_eq!(cfg.head_split(2)?.record_bytes(MimoAttention::Sliding, formats), bytes / 2);
         }

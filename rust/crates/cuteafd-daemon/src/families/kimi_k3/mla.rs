@@ -1,6 +1,6 @@
 //! Family caller for W7's native NoPE MLA chain. W9 supplies the owning
 //! allocations, launch metadata and TP2 partial-sum exchange.
-use cuteafd_core::MlaCacheFormat;
+use cuteafd_core::MlaKvLayout;
 use anyhow::{ensure, Context, Result};
 use crate::shared::{memory::{device::{Allocation, Device, Stream}, Tag}, placement::layers::AttentionShare, prefix::view};
 use cuteafd_core::prefix::ReuseRule;
@@ -24,7 +24,7 @@ enum MlaNative<'a> {
 
 impl<'a> Mla<'a> {
     pub(crate) fn load(cfg: &KimiK3Config, programs: &'a Programs<'a>, heads: usize,
-                       capacity: usize, mode: KimiMlaMode, cache_format: MlaCacheFormat) -> Result<Self> {
+                       capacity: usize, mode: KimiMlaMode, cache_format: MlaKvLayout) -> Result<Self> {
         ensure!(cfg.hidden == 7168 && cfg.heads == 96 && cfg.q_lora_rank == 1536
             && cfg.kv_lora_rank == 512 && cfg.qk_nope_dim == 128 && cfg.qk_rope_dim == 64
             && cfg.v_head_dim == 128, "unsupported Kimi native MLA geometry");
@@ -109,7 +109,7 @@ impl<'a> Mla<'a> {
 /// alternating-layer assumptions. Head split intentionally keeps both copies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CacheLayout {
-    format: MlaCacheFormat,
+    format: MlaKvLayout,
     layers: Vec<Option<AttentionShare>>,
     pages: usize,
     rank: usize,
@@ -120,12 +120,12 @@ pub(crate) struct CacheLayout {
 }
 
 impl CacheLayout {
-    pub(crate) fn new(cfg: &KimiK3Config, placement: &Placement, rank: usize, format: MlaCacheFormat) -> Result<Self> {
+    pub(crate) fn new(cfg: &KimiK3Config, placement: &Placement, rank: usize, format: MlaKvLayout) -> Result<Self> {
         Self::for_ranks(cfg, placement, rank, format, 2)
     }
 
     pub(crate) fn for_ranks(cfg: &KimiK3Config, placement: &Placement, rank: usize,
-        format: MlaCacheFormat, ranks: usize) -> Result<Self> {
+        format: MlaKvLayout, ranks: usize) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2) && rank < ranks
             && placement.layers.len() == cfg.layers && cfg.attention.len() == cfg.layers,
             "Kimi MLA cache placement inventory/rank");
@@ -278,7 +278,7 @@ impl<'a> CacheBank<'a> {
 
     pub(crate) fn index_page_bytes(&self) -> usize { if self.layout.index_layer_bytes == 0 { 0 } else { 8448 } }
 
-    pub(crate) fn format(&self) -> MlaCacheFormat { self.layout.format }
+    pub(crate) fn format(&self) -> MlaKvLayout { self.layout.format }
 
     pub(crate) fn pages(&self) -> usize { self.layout.pages }
 
@@ -313,7 +313,7 @@ mod tests {
         let bank = CacheBank { stream: Stream { device, raw: std::ptr::null_mut() }, readers: readers.clone(),
             layers: vec![None, Some(Rc::new(Allocation::new(device, bytes, crate::shared::memory::TEST)?))],
             indices: vec![None, None],
-            layout: CacheLayout { format: MlaCacheFormat::Bf16, layers: vec![None, Some(AttentionShare::Whole)], pages: 1, rank: 0, parity: false, layer_bytes: bytes, index_layer_bytes: 0, bytes } };
+            layout: CacheLayout { format: MlaKvLayout::Bf16, layers: vec![None, Some(AttentionShare::Whole)], pages: 1, rank: 0, parity: false, layer_bytes: bytes, index_layer_bytes: 0, bytes } };
         assert!(bank.layer(0).is_err());
         assert!(bank.layer(2).is_err());
         assert_eq!(bank.pages(), 1);
@@ -356,7 +356,7 @@ mod tests {
             for (kind, layer) in cfg.attention.iter().zip(&mut placement.layers) {
                 if *kind == KimiAttention::Mla { layer.mode = LayerMode::ContextSplit; }
             }
-            for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+            for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
                 let shards = [CacheLayout::new(&cfg, &placement, 0, format)?,
                     CacheLayout::new(&cfg, &placement, 1, format)?];
                 assert!(shards.iter().all(|shard| shard.parity));
@@ -392,7 +392,7 @@ mod tests {
             for (kind, layer) in cfg.attention.iter().zip(&mut placement.layers) {
                 if *kind == KimiAttention::Mla { layer.mode = LayerMode::ContextSplit; }
             }
-            for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+            for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
                 for rank in 0..2 {
                     let layout = CacheLayout::new(&cfg, &placement, rank, format)?;
                     // Index records follow the same logical-page parity as the

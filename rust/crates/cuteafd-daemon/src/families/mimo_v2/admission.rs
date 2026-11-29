@@ -5,7 +5,8 @@ use cuteafd_loader::families::mimo_v2::admission::{tensor_bytes, draft_prefix_re
 
 use cuteafd_core::serving_capacity::MemoryReservation;
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::families::mimo_v2::{MimoKvCache, MimoKvFormats, MimoPrefillOutput, MimoV2Config};
+use cuteafd_loader::families::mimo_v2::{MimoKvFormats, MimoPrefillOutput, MimoV2Config};
+use cuteafd_core::MimoKvLayout;
 
 /// Exact tensor admission against the measured post-module baseline.
 pub(super) struct Preflight {
@@ -138,12 +139,12 @@ mod draft_prefix_tests {
             r#"{"num_hidden_layers":5,"num_key_value_heads":8,"head_dim":128}"#).unwrap();
         let cfg = MimoV2Config::from_hf(&config).unwrap();
         assert_eq!(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), ..Default::default() }.mimo_swa_kv, MimoKvFormats::default().sliding);
-        for sliding in [MimoKvCache::Bf16, MimoKvCache::Int8, MimoKvCache::Fp8] {
+        for sliding in [MimoKvLayout::Bf16, MimoKvLayout::Int8, MimoKvLayout::Fp8] {
             let cache = cuteafd_loader::serving_capacity::mimo_cache_geometry(
-                &cfg, cfg.layers, 1, MimoKvFormats { full: MimoKvCache::Int8, sliding }, 0).unwrap();
+                &cfg, cfg.layers, 1, MimoKvFormats { full: MimoKvLayout::Int8, sliding }, 0).unwrap();
             let target: u64 = cache.ranks.iter().map(|r| r.retained_mark_bytes).sum();
-            for draft_kv_cache in [cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
-                cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8] {
+            for draft_kv_cache in [cuteafd_core::GqaPlaneKvLayout::Bf16,
+                cuteafd_core::GqaPlaneKvLayout::Fp8] {
                 let draft = cuteafd_loader::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(5, 8, 128, draft_kv_cache).unwrap();
                 for concurrency in [4, 16] {
                     for enabled in [false, true] {
@@ -1202,8 +1203,8 @@ mod tests {
 
     #[test]
     fn tp2_draft_admission_validates_full_sources_and_charges_local_owners() {
-        use cuteafd_loader::families::{mimo_v2::draft_representation::{MimoDraftCapacity,
-            MimoDraftRepresentation, mimo_draft_mark_bytes}, qwen4::Qwen4KvCache};
+        use cuteafd_loader::families::{mimo_v2::draft_representation::{MimoDraftCapacity, MimoDraftRepresentation, mimo_draft_mark_bytes}};
+        use cuteafd_core::GqaPlaneKvLayout;
         let (mut cfg, mut headers) = draft_fixture();
         cfg.heads = 4;
         cfg.kv_heads = 2;
@@ -1220,7 +1221,7 @@ mod tests {
             header.byte_length = 2 * header.shape.iter().product::<usize>() as u64;
         }
         for mode in [MimoDraftRepresentation::Bf16Only, MimoDraftRepresentation::Fp8Only] {
-            for kv in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+            for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
                 let capacity = MimoDraftCapacity { kv_cache: kv,
                     ..MimoDraftCapacity::new(20, 16, cfg.block).unwrap() };
                 let whole = draft_reservations_with(&cfg, &headers, mode, capacity, |_| Ok(2048)).unwrap();
@@ -1235,7 +1236,7 @@ mod tests {
                 for ring in ["draft.layer0.k_ring", "draft.layer0.v_ring"] {
                     let local_record = kv.plane_record_bytes(1, 128) as u64;
                     assert_eq!(bytes(&local.steady, ring), 20 * 1024 * local_record);
-                    if kv == Qwen4KvCache::Bf16 {
+                    if (match kv { GqaPlaneKvLayout::Bf16 => true, GqaPlaneKvLayout::Fp8 => false }) {
                         assert_eq!(2 * bytes(&local.steady, ring), bytes(&whole.steady, ring));
                     }
                 }
@@ -1261,7 +1262,7 @@ mod tests {
                 let whole_mark = mimo_draft_mark_bytes(1, 2, 128, kv).unwrap();
                 let local_mark = mimo_draft_mark_bytes(1, 1, 128, kv).unwrap();
                 assert_eq!(cfg.mark_bytes(2, kv).unwrap(), 2 * local_mark - 8);
-                if kv == Qwen4KvCache::Bf16 { assert_eq!(whole_mark, 2 * local_mark - 8); }
+                if kv == GqaPlaneKvLayout::Bf16 { assert_eq!(whole_mark, 2 * local_mark - 8); }
                 else { assert!(cfg.mark_bytes(2, kv).unwrap() > whole_mark); }
             }
         }
@@ -1272,13 +1273,13 @@ mod tests {
 
     #[test]
     fn compact_draft_rings_preserve_every_other_reservation() {
-        use cuteafd_loader::families::{mimo_v2::draft_representation::{MimoDraftCapacity,
-            MimoDraftRepresentation}, qwen4::Qwen4KvCache};
+        use cuteafd_loader::families::{mimo_v2::draft_representation::{MimoDraftCapacity, MimoDraftRepresentation}};
+        use cuteafd_core::GqaPlaneKvLayout;
         let (cfg, headers) = draft_fixture();
         for mode in [MimoDraftRepresentation::Bf16Only, MimoDraftRepresentation::Fp8Only] {
             let capacity = MimoDraftCapacity::new(20, 16, cfg.block).unwrap();
             let bf16 = draft_reservations_with(&cfg, &headers, mode, capacity, |_| Ok(2048)).unwrap();
-            let compact = MimoDraftCapacity { kv_cache: Qwen4KvCache::Fp8, ..capacity };
+            let compact = MimoDraftCapacity { kv_cache: GqaPlaneKvLayout::Fp8, ..capacity };
             let fp8 = draft_reservations_with(&cfg, &headers, mode, compact, |_| Ok(2048)).unwrap();
             assert_eq!(bf16.steady.len(), fp8.steady.len());
             for (index, (a, b)) in bf16.steady.iter().zip(&fp8.steady).enumerate() {
@@ -1349,7 +1350,7 @@ mod tests {
         assert!(reservations.arena.layout.views().keys().all(|name| !name.ends_with(".payload")));
         assert!(reservations.packing.is_empty());
         let invalid = MimoDraftCapacity {
-            kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
+            kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16,
             context_slots: 16,
             max_batch_sequences: 20,
             block_rows: 160,
@@ -1396,10 +1397,10 @@ mod tests {
     #[test]
     fn selected_swa_format_queries_target_and_unsplit_mtp_programs() {
         let cfg = MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_pro_config()).unwrap();
-        for sliding in [MimoKvCache::Bf16, MimoKvCache::Int8, MimoKvCache::Fp8] {
+        for sliding in [MimoKvLayout::Bf16, MimoKvLayout::Int8, MimoKvLayout::Fp8] {
             for (rank, decode) in [(0, true), (0, false), (1, true), (1, false)] {
                 let mut queried = Vec::new();
-                let kv = MimoKvFormats { full: MimoKvCache::Int8, sliding };
+                let kv = MimoKvFormats { full: MimoKvLayout::Int8, sliding };
                 let bytes = workspace_scratch(&cfg, 2, rank, decode, kv, false, |name| {
                     queried.push(name.to_owned());
                     Ok(if name.contains("swa_attention") { 8192 } else { 4096 })
@@ -1419,7 +1420,7 @@ mod tests {
     fn missing_selected_native_program_fails_before_workspace_allocation() {
         let cfg =
             MimoV2Config::from_hf(&cuteafd_loader::plan::testing::mimo_flash_config()).unwrap();
-        let error = workspace_scratch(&cfg, 1, 0, true, MimoKvFormats { full: MimoKvCache::Bf16, sliding: MimoKvCache::Bf16 }, false, |name| {
+        let error = workspace_scratch(&cfg, 1, 0, true, MimoKvFormats { full: MimoKvLayout::Bf16, sliding: MimoKvLayout::Bf16 }, false, |name| {
             if name == "mimo_full_attention_decode_m64" {
                 anyhow::bail!("missing {name}")
             } else {

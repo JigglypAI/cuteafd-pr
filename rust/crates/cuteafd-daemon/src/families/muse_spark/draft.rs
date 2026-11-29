@@ -57,7 +57,7 @@ impl<'a> MuseDraft<'a> {
     /// bounds a draft batch and the context slots (the admitted charge).
     pub(crate) fn load(programs: &'a cuteafd_ffi::programs::Programs<'a>, cfg: &MuseSparkConfig, head: &RankResources<'a>, stream: *mut c_void, snapshot: &Path,
         table: &crate::shared::token_io::TokenEmbedding<'_>, admitted: &cuteafd_loader::placement::families::muse_spark::MuseDrafter,
-        kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout,
         exchange: Option<std::rc::Rc<crate::shared::peer_split::PeerExchange<'a>>>) -> Result<Self> {
         head.check_head_stream(stream)?;
         let device = head.device;
@@ -187,11 +187,11 @@ mod tests {
         let config: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
         let draft = cuteafd_loader::placement::families::muse_spark::drafter_inventory(
             &target, &config, 16, 16, 202_112, 188,
-            cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8)?;
+            cuteafd_core::GqaPlaneKvLayout::Fp8)?;
         for devices in [vec![1], vec![0, 1], vec![1, 0]] {
             let admitted = if devices.len() == 2 {
                 draft.clone().with_tp2(&snapshot, &[188; 2],
-                    cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8)?
+                    cuteafd_core::GqaPlaneKvLayout::Fp8)?
             } else { draft.clone() };
             let head_rank = devices.len() - 1;
             let head = Device { library: &library, id: devices[head_rank] };

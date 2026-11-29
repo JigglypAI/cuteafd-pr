@@ -201,8 +201,8 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
 
     fn record_format(&self) -> &'static str {
         match self.engine.kv_format {
-            cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16 => "qwen4_bf16_v1",
-            cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8 => "qwen4_e4m3_token_head_f32_v1",
+            cuteafd_core::GqaPlaneKvLayout::Bf16 => "qwen4_bf16_v1",
+            cuteafd_core::GqaPlaneKvLayout::Fp8 => "qwen4_e4m3_token_head_f32_v1",
         }
     }
 

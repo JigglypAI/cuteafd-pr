@@ -54,7 +54,8 @@ use cuteafd_loader::families::hy4::execution::{
     WaveScratchLayout, CONTEXT_COMMIT_PLANES, INDEX_PAGE_BYTES, WAVE_METADATA,
     WAVE_METADATA_CONTEXT,
 };
-use cuteafd_loader::families::hy4::{Hy4Config, Hy4KvCache};
+use cuteafd_loader::families::hy4::Hy4Config;
+use cuteafd_core::MlaKvLayout;
 use cuteafd_loader::families::hy4_common::PAGE_ROWS;
 use cuteafd_loader::formats::mapped_table::ReadPriority;
 use cuteafd_loader::formats::trellis_core::ProjectionScratchLayout;
@@ -378,7 +379,7 @@ impl<'a> ContextStaging<'a> {
     fn new(
         device: Device<'a>,
         cfg: &Hy4Config,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         rank: usize,
         max_seq_pages: usize,
     ) -> Result<Self> {
@@ -1848,7 +1849,7 @@ impl<'a> Hy4Engine<'a> {
         manifest_path: Option<&Path>,
         checkpoint: &Checkpoint,
         cfg: Hy4Config,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         attention: AttentionPlacement,
         max_rows: usize,
         decode_rows: usize,
@@ -1894,7 +1895,7 @@ impl<'a> Hy4Engine<'a> {
         manifest_path: Option<&Path>,
         checkpoint: &Checkpoint,
         cfg: Hy4Config,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         attention: AttentionPlacement,
         unit_rows: usize,
         decode_rows: usize,

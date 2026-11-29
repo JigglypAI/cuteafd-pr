@@ -12,7 +12,8 @@ use crate::shared::golden_scores::{scored_nll, ReferenceRows};
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::hy4_flash::{Hy4FlashConfig, Hy4KvCache};
+use cuteafd_loader::families::hy4_flash::Hy4FlashConfig;
+use cuteafd_core::MlaKvLayout;
 use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointView};
 use cuteafd_loader::plan::families::hy4_flash as hy4_plan;
 use sha2::{Digest, Sha256};
@@ -24,7 +25,7 @@ pub(crate) struct GoldenArgs {
     pub(crate) attention: crate::cli::CoreViewArgs,
     /// KV cache storage format (matches serving default `fp8`).
     #[arg(long, default_value = "fp8")]
-    pub(crate) kv_cache: Hy4KvCache,
+    pub(crate) kv_cache: MlaKvLayout,
     /// Checkpoint snapshot directory (e.g. Hy4-flash-EXL3-K4-MC).
     #[arg(long)]
     pub(crate) snapshot: PathBuf,

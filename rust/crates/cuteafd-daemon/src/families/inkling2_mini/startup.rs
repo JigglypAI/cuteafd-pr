@@ -12,20 +12,8 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{chat::inkling2::InklingEncoding, ModelEncoding};
 use cuteafd_ffi::{programs::Programs, NativeLibrary};
-use cuteafd_loader::{
-    families::inkling2::draft::Selection,
-    families::inkling2_mini::{
-        admission::{gather_with_weights, Coordinator, FactsRequest, SelectedWeights},
-        execution::DECODE_ROWS,
-        Inkling2MiniConfig, InklingKvCache,
-    },
-    placement::{
-        families::inkling2_mini::{self as shared, AdmittedMini, LocalPackage, MiniInputs},
-        planner::PrefillShape,
-        ResidentWeights,
-    },
-    plan::Checkpoint,
-};
+use cuteafd_loader::{families::inkling2::draft::Selection, families::inkling2_mini::{admission::{gather_with_weights, Coordinator, FactsRequest, SelectedWeights}, execution::DECODE_ROWS, Inkling2MiniConfig}, placement::{families::inkling2_mini::{self as shared, AdmittedMini, LocalPackage, MiniInputs}, planner::PrefillShape, ResidentWeights}, plan::Checkpoint};
+use cuteafd_core::GqaRowKvLayout;
 use std::{path::Path, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -38,9 +26,9 @@ pub(crate) struct Options<'a> {
     pub sequences: u64,
     pub context_tokens: u64,
     pub pool_tokens: Option<u64>,
-    pub kv_format: InklingKvCache,
-    pub drafter: Option<cuteafd_loader::families::qwen4::Qwen4KvCache>,
-    pub dflash: Option<(&'a Path, cuteafd_loader::families::qwen4::Qwen4KvCache)>,
+    pub kv_format: GqaRowKvLayout,
+    pub drafter: Option<cuteafd_core::GqaPlaneKvLayout>,
+    pub dflash: Option<(&'a Path, cuteafd_core::GqaPlaneKvLayout)>,
     pub prefix: &'a PrefixArgs,
     pub resident_weights: ResidentWeights,
     pub expert_usage: bool,

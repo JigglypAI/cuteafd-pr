@@ -69,7 +69,7 @@ pub(super) struct StepInputs<'s, 'a> {
     pub base: usize,
     pub extent: usize,
     pub heads: usize,
-    pub kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub kv_format: cuteafd_core::GqaPlaneKvLayout,
 }
 
 /// Borrowed only inside the transaction callback, after this layer was staged.
@@ -461,7 +461,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
 
     /// Positions and request ids of the selected unit's rows.
     fn unit_inputs<'s>(&self, stage: &'s Staging<'a>, rows: usize, heads: usize,
-        kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache) -> Result<StepInputs<'s, 'a>> {
+        kv_format: cuteafd_core::GqaPlaneKvLayout) -> Result<StepInputs<'s, 'a>> {
         let window = self.unit_rows();
         Ok(StepInputs {
             stream: &stage.stream,
@@ -1580,12 +1580,12 @@ pub(super) mod tests {
 
     #[test]
     fn compact_staging_is_one_pair_per_lane_not_per_layer_or_sequence() -> Result<()> {
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         for ranks in [1, 2] { for rows in [1, 64, 513, 4096] {
-            let bf16 = super::super::cache::tests::layout_with_format(8192, ranks, 3, rows, Qwen4KvCache::Bf16);
-            let fp8 = super::super::cache::tests::layout_with_format(8192, ranks, 3, rows, Qwen4KvCache::Fp8);
+            let bf16 = super::super::cache::tests::layout_with_format(8192, ranks, 3, rows, GqaPlaneKvLayout::Bf16);
+            let fp8 = super::super::cache::tests::layout_with_format(8192, ranks, 3, rows, GqaPlaneKvLayout::Fp8);
             for rank in 0..ranks {
-                let expected = rows as usize * Qwen4KvCache::Fp8.plane_record_bytes(4 / ranks, 192);
+                let expected = rows as usize * GqaPlaneKvLayout::Fp8.plane_record_bytes(4 / ranks, 192);
                 assert_eq!(bf16.target_pack_planes(rank)?, [0; 2]);
                 assert_eq!(fp8.target_pack_planes(rank)?, [expected; 2]);
                 for sequences in [1, 4, 16] {
@@ -1600,16 +1600,17 @@ pub(super) mod tests {
 
     #[test]
     fn packed_staging_views_share_one_retained_backing_for_every_format() -> Result<()> {
-        use cuteafd_loader::{families::qwen4::Qwen4KvCache, plan::families::step5::admission::staging_layout};
+        use cuteafd_loader::plan::families::step5::admission::staging_layout;
+        use cuteafd_core::GqaPlaneKvLayout;
         let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
         let library = fixture.load()?;
         let device = Device { library: &library, id: 0 };
-        for format in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+        for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
             for rows in [1, 64, 513] {
                 let layout = super::super::cache::tests::layout_with_format(8192, 2, 0, rows, format);
                 let storage = staging_layout(&layout, 0, 4)?;
                 assert_eq!(storage.bytes, Staging::bytes_for_sequences(&layout, 0, 4)?);
-                assert_eq!(storage.regions.len(), 7 + 3 + 2 * 23 + if format == Qwen4KvCache::Fp8 { 2 } else { 0 });
+                assert_eq!(storage.regions.len(), 7 + 3 + 2 * 23 + if format == GqaPlaneKvLayout::Fp8 { 2 } else { 0 });
                 assert!(storage.regions.windows(2).all(|r| r[0].end <= r[1].start));
                 let before = fixture.events()?.matches('D').count();
                 let arena = Arena::new(device, storage.bytes, Tag::staging("step5/test-producers"))?;

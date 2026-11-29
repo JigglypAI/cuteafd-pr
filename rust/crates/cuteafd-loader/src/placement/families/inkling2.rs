@@ -130,7 +130,7 @@ pub type Vision = crate::placement::still_encoder::StillEncoder;
 #[derive(Debug, Clone)]
 pub struct InklingInputs {
     pub cfg: Inkling2Config,
-    pub kv_format: crate::families::inkling2::InklingKvCache,
+    pub kv_format: cuteafd_core::GqaRowKvLayout,
     pub gpus: usize,
     pub spark_ranks: usize,
     pub context: Context,

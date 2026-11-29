@@ -1,11 +1,8 @@
 //! Inkling 2 Mini HTTP/request lifecycle (`serve-inkling2-mini`) over the shared scheduler.
 use crate::shared::{prefix::PrefixArgs, token_io::TokenIoArgs};
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader::{
-    families::inkling2_mini::{Inkling2MiniConfig, InklingKvCache},
-    placement::planner::PrefillShape,
-    plan::Checkpoint,
-};
+use cuteafd_loader::{families::inkling2_mini::Inkling2MiniConfig, placement::planner::PrefillShape, plan::Checkpoint};
+use cuteafd_core::GqaRowKvLayout;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -31,13 +28,13 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     pub pool_tokens: Option<u64>,
     #[arg(long = "kv-cache", default_value = "fp8")]
-    pub kv_format: InklingKvCache,
+    pub kv_format: GqaRowKvLayout,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub dspark: bool,
     #[arg(long)]
     pub draft: Option<PathBuf>,
     #[arg(long, default_value = "fp8")]
-    pub draft_kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<usize>)]
     pub max_context: Option<usize>,
     #[arg(long, default_value_t = 16)]

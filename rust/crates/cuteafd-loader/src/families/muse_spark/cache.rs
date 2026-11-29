@@ -5,6 +5,7 @@
 //! graphs and weights are separate reservations.
 use super::{MuseAttention, MuseSparkConfig};
 use crate::serving_capacity::{CacheGeometryError, FamilyCacheGeometry, KvPlacement, RankCacheGeometry};
+use cuteafd_core::GqaRowKvLayout;
 
 pub const PAGE_ROWS: u64 = 64;
 
@@ -29,53 +30,22 @@ fn invalid(what: &'static str) -> CacheGeometryError {
     CacheGeometryError::Unsupported { family: "muse_spark", what }
 }
 
-/// Target KV storage; the DFlash ring chooses its format independently.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MuseKvCache {
-    #[default]
-    Bf16,
-    /// E4M3 K|V followed by per-token/head FP32 K and V descales.
-    Fp8,
-}
+/// Target KV records when a launch names none: BF16 until paired quality qualifies FP8.
+pub const DEFAULT_KV: GqaRowKvLayout = GqaRowKvLayout::Bf16;
 
-impl MuseKvCache {
-    pub const fn record_bytes(self, heads: usize, dim: usize) -> usize {
-        self.payload_bytes(heads, dim) + self.scale_bytes(heads)
-    }
-
-    pub const fn payload_bytes(self, heads: usize, dim: usize) -> usize {
-        2 * heads * dim * match self { Self::Bf16 => 2, Self::Fp8 => 1 }
-    }
-
-    pub const fn scale_bytes(self, heads: usize) -> usize {
-        match self { Self::Bf16 => 0, Self::Fp8 => 2 * heads * 4 }
-    }
-
-    pub const fn record_format(self) -> &'static str {
-        match self { Self::Bf16 => "muse_bf16_kv_v1", Self::Fp8 => "muse_fp8_head_scales_kv_v1" }
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("unsupported Muse KV format {0:?}: expected bf16 or fp8")]
-pub struct MuseKvFormatError(String);
-
-impl std::str::FromStr for MuseKvCache {
-    type Err = MuseKvFormatError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "bf16" => Ok(Self::Bf16),
-            "fp8" => Ok(Self::Fp8),
-            _ => Err(MuseKvFormatError(value.into())),
-        }
+/// Prefix-cache identity of the target KV records ([`cuteafd_core::GqaRowKvLayout`];
+/// the DFlash ring chooses its format independently).
+pub const fn record_format(kv: cuteafd_core::GqaRowKvLayout) -> &'static str {
+    match kv {
+        cuteafd_core::GqaRowKvLayout::Bf16 => "muse_bf16_kv_v1",
+        cuteafd_core::GqaRowKvLayout::Fp8 => "muse_fp8_head_scales_kv_v1",
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MuseCacheLayout {
     pub ranks: usize,
-    pub format: MuseKvCache,
+    pub format: GqaRowKvLayout,
     /// Complete K|V payload plus scales of one token on one rank.
     pub record_bytes: u64,
     /// Ring rows per sliding layer per sequence.
@@ -85,10 +55,10 @@ pub struct MuseCacheLayout {
 
 impl MuseCacheLayout {
     pub fn new(cfg: &MuseSparkConfig, ranks: usize) -> Result<Self, CacheGeometryError> {
-        Self::with_format(cfg, ranks, MuseKvCache::Bf16)
+        Self::with_format(cfg, ranks, DEFAULT_KV)
     }
 
-    pub fn with_format(cfg: &MuseSparkConfig, ranks: usize, format: MuseKvCache) -> Result<Self, CacheGeometryError> {
+    pub fn with_format(cfg: &MuseSparkConfig, ranks: usize, format: GqaRowKvLayout) -> Result<Self, CacheGeometryError> {
         if ![1, 2].contains(&ranks) || cfg.kv_heads % ranks != 0 {
             return Err(invalid("one GPU or a head-split pair over whole KV heads"));
         }
@@ -199,10 +169,10 @@ mod tests {
     #[test]
     fn scaled_records_charge_payload_and_scale_alias_once() {
         let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config()).unwrap();
-        assert_eq!(MuseKvCache::default(), MuseKvCache::Bf16, "quality gates precede default changes");
-        assert_ne!(MuseKvCache::Bf16.record_format(), MuseKvCache::Fp8.record_format());
+        assert_eq!(DEFAULT_KV, GqaRowKvLayout::Bf16, "quality gates precede default changes");
+        assert_ne!(record_format(GqaRowKvLayout::Bf16), record_format(GqaRowKvLayout::Fp8));
         for (ranks, bytes) in [(1, 2176), (2, 1088)] {
-            let format = MuseKvCache::Fp8;
+            let format = GqaRowKvLayout::Fp8;
             let cache = MuseCacheLayout::with_format(&cfg, ranks, format).unwrap();
             let heads = cfg.kv_heads / ranks;
             assert_eq!(cache.record_bytes, bytes);
@@ -211,9 +181,9 @@ mod tests {
             assert_eq!(cache.geometry.ranks[0].persistent_unit_bytes, 16 * 64 * bytes);
             assert_eq!(cache.geometry.ranks[0].active_state_per_sequence_bytes, 46 * 2112 * bytes + 16);
             assert_eq!(cache.geometry.ranks[0].retained_mark_bytes, 46 * 2048 * bytes + 16);
-            assert_eq!("fp8".parse::<MuseKvCache>().unwrap(), format);
+            assert_eq!("fp8".parse::<GqaRowKvLayout>().unwrap(), format);
         }
-        assert!("e4m3".parse::<MuseKvCache>().is_err());
+        assert!("e4m3".parse::<GqaRowKvLayout>().is_err());
     }
 
     #[test]
@@ -247,7 +217,7 @@ mod tests {
         text["layer_rope_theta"] = serde_json::json!([500000.0, 0, 500000.0, 500000.0]);
         text["mlp_layer_types"] = serde_json::json!(vec!["sparse"; 4]);
         let cfg = MuseSparkConfig::from_hf(&config).unwrap();
-        for format in [MuseKvCache::Bf16, MuseKvCache::Fp8] {
+        for format in [GqaRowKvLayout::Bf16, GqaRowKvLayout::Fp8] {
             for ranks in [1, 2] {
                 let cache = MuseCacheLayout::with_format(&cfg, ranks, format).unwrap();
                 let state = MuseStateLayout::new(&cfg, &cache, 3).unwrap();

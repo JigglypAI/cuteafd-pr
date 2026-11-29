@@ -18,7 +18,8 @@ use crate::plan::checkpoint::Checkpoint;
 use crate::serving_capacity::WeightArenaLayout;
 
 use super::execution::KV_A_PADDED;
-use super::{Hy4Config, Hy4DflyConfig, Hy4KvCache};
+use super::{Hy4Config, Hy4DflyConfig};
+use cuteafd_core::MlaKvLayout;
 
 pub const PREFIX: &str = "model.dfly_layers.";
 pub const MLP_WIDTH: usize = 18_432;
@@ -314,7 +315,7 @@ fn add_bf16(
 pub fn workspace_rank(
     cfg: &Hy4DflyConfig,
     text: &Hy4Config,
-    kv: Hy4KvCache,
+    kv: MlaKvLayout,
     slots: usize,
     verify_rows: usize,
     attention_scratch: usize,
@@ -423,7 +424,7 @@ impl Admission {
         text: &Hy4Config,
         cfg: &Hy4DflyConfig,
         core: &BTreeMap<String, CoreProjection>,
-        kv: Hy4KvCache,
+        kv: MlaKvLayout,
         slots: usize,
         rows: usize,
         tp: usize,

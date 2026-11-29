@@ -137,7 +137,7 @@ pub(crate) struct Draft {
 }
 
 pub(crate) struct MimoDrafter<'a> {
-    pub(crate) kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub(crate) kv_cache: cuteafd_core::GqaPlaneKvLayout,
     library: &'a NativeLibrary,
     projections: cuteafd_ffi::draft_projection::DraftProjections<'a>,
     timing: crate::shared::draft::timing::DraftTiming<'a>,
@@ -579,7 +579,7 @@ impl<'a> MimoDrafter<'a> {
     /// to `max_sequences` sequences. The trained mask keeps its host fallback row.
     pub fn load(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, dir: &Path, file: Vec<u8>, stream_owner: Rc<crate::shared::memory::device::Stream<'a>>, slots: usize,
         max_sequences: usize, representation: MimoDraftRepresentation, bf16_head: bool,
-        scales: fp8_linear::Fp8Scales, kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+        scales: fp8_linear::Fp8Scales, kv_cache: cuteafd_core::GqaPlaneKvLayout,
         exchange: Option<Rc<PeerExchange<'a>>>) -> Result<Self> {
         let ranks = if exchange.is_some() { 2 } else { 1 };
         let mut lead = Self::load_rank(library, programs, dir, Some(file), stream_owner.raw, Some(stream_owner), slots, max_sequences,
@@ -599,7 +599,7 @@ impl<'a> MimoDrafter<'a> {
         dir: &Path, file: Option<Vec<u8>>, stream: *mut c_void,
         stream_owner: Option<Rc<crate::shared::memory::device::Stream<'a>>>, slots: usize, max_sequences: usize,
         representation: MimoDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache, bf16_head: bool, rank: usize, ranks: usize) -> Result<Self> {
+        kv_cache: cuteafd_core::GqaPlaneKvLayout, bf16_head: bool, rank: usize, ranks: usize) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("drafter");
         let source_cfg = DflashConfig::read(dir)?;
         let cfg = source_cfg.for_tp(ranks)?;
@@ -883,7 +883,7 @@ impl<'a> MimoDrafter<'a> {
                 self.library.mimo_dflash_qk_rope(self.context_kv.buffer.ptr, layer.q_norm.buffer.ptr,
                     layer.k_norm.buffer.ptr, self.context_positions.buffer.ptr, self.context_slots.buffer.ptr,
                     std::ptr::null_mut(), layer.k_ring.buffer.ptr, layer.v_ring.buffer.ptr, n, 0, c.kv_heads,
-                    c.rope_dim, c.theta, c.eps, c.v_scale, self.kv_cache == cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8, s)?;
+                    c.rope_dim, c.theta, c.eps, c.v_scale, (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), s)?;
             }
         }
         self.timing.end(context_span, s)?;
@@ -1121,7 +1121,7 @@ impl<'a> MimoDrafter<'a> {
                 at(&w.tables, 2 * sequences * 4), layer.sinks.as_ref().map_or(std::ptr::null(), |v| v.buffer.ptr),
                 w.attn.buffer.ptr, w.attention_workspace.buffer.ptr, sequences, c.block, c.heads, c.kv_heads,
                 RING, max_keys, c.window, 1.0 / (c.head_dim as f32).sqrt(),
-                self.kv_cache == cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8, s)?;
+                (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), s)?;
             self.linear(w.attn.buffer.ptr, &layer.o, 0, w.delta.buffer.ptr, rows, c.heads * c.head_dim, c.hidden)
         }
     }

@@ -1757,7 +1757,8 @@ mod tests {
         use crate::formats::block_dspark::DsparkRotaryPlan;
         use crate::formats::dflash::MlaDflashConfig;
         use crate::formats::mla::MlaGeometry;
-        use cuteafd_core::{coordinator_programs::MlaDraftKind, MlaCacheFormat};
+        use cuteafd_core::coordinator_programs::MlaDraftKind;
+        use cuteafd_core::MlaKvLayout;
         let step = crate::shared::dense_read::STEP_BYTES as u64;
         let configs = [
             // lightseek h64 (5 taps -> 490 MiB full FC2 source)
@@ -1780,9 +1781,9 @@ mod tests {
         for cfg in configs {
             let cap = GlmDraftCapacity::new(8, 8, cfg.block)?;
             let modes = [
-                ("partial-fp8", cfg.runtime_layout(Fp8Only, cap, 8192, 16384, 188, 0, MlaCacheFormat::Fp8)?, step),
-                ("complete-fp8", cfg.complete_fp8_runtime_layout(cap, 8192, 16384, 188, 0, MlaCacheFormat::Fp8)?, step),
-                ("bf16-only", cfg.runtime_layout(Bf16Only, cap, 8192, 16384, 188, 0, MlaCacheFormat::Fp8)?, 0),
+                ("partial-fp8", cfg.runtime_layout(Fp8Only, cap, 8192, 16384, 188, 0, MlaKvLayout::Fp8)?, step),
+                ("complete-fp8", cfg.complete_fp8_runtime_layout(cap, 8192, 16384, 188, 0, MlaKvLayout::Fp8)?, step),
+                ("bf16-only", cfg.runtime_layout(Bf16Only, cap, 8192, 16384, 188, 0, MlaKvLayout::Fp8)?, 0),
             ];
             for (label, layout, expected_staging) in modes {
                 let mut r = recipe();

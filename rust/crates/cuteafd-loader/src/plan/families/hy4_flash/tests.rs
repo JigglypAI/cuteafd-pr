@@ -529,7 +529,7 @@ fn installed_hy4_flash_plan_across_all_mc_views_and_two_cards() {
         let draft_checkpoint = Checkpoint::open_view_for_role(&selected, "test DFly2", |n| n.starts_with(draft::PREFIX)).unwrap();
         let model = Model::open(input.checkpoint()).unwrap();
         let facts = draft::Admission::new(&draft_checkpoint, &model.cfg, &draft_config, &model.core,
-            crate::families::hy4_flash::Hy4KvCache::Fp8, 16, 64).unwrap();
+            cuteafd_core::MlaKvLayout::Fp8, 16, 64).unwrap();
         let compact = matches!(view, CoreView::K8Compact | CoreView::K6Compact);
         assert_eq!(facts.ranks.len(), 1);
         assert_eq!(facts.ranks[0].weights.native.len(), if compact { 40 } else { 0 });
@@ -542,7 +542,7 @@ fn installed_hy4_flash_plan_across_all_mc_views_and_two_cards() {
         assert!(facts.backing_bytes(1).unwrap() < 1 << 22);
 
         let split = draft::Admission::new_tp(&draft_checkpoint, &model.cfg, &draft_config, &model.core,
-            crate::families::hy4_flash::Hy4KvCache::Fp8, 16, 64, 2).unwrap();
+            cuteafd_core::MlaKvLayout::Fp8, 16, 64, 2).unwrap();
         assert_eq!(split.ranks.len(), 2);
         assert_eq!(split.ranks[0].weights.arena.id(), "hy4_flash/dfly2/gpu0");
         assert_eq!(split.ranks[1].weights.arena.id(), "hy4_flash/dfly2/gpu1");
@@ -633,7 +633,7 @@ fn hy4_flash_plan_refuses_checkpoint_without_engram_fp8() {
 #[test]
 fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
     use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
-    use crate::families::hy4_flash::Hy4KvCache;
+    use cuteafd_core::MlaKvLayout;
     use crate::placement::families::hy4_flash as hy4_place;
     use crate::placement::planner::{Operation, PrefillShape};
     use crate::placement::{ArchContext, Onboard};
@@ -664,7 +664,7 @@ fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
         catalog: &catalog,
         cfg: &model.cfg,
         model_core: &model.core,
-        kv_format: Hy4KvCache::Fp8,
+        kv_format: MlaKvLayout::Fp8,
         manifest_path: Some(&manifest),
         coordinator: Coordinator::Planned { rtx_bytes: vec![rtx_bytes] },
         attention: AttentionPlacement::Heads,
@@ -696,7 +696,7 @@ fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
         catalog: &catalog,
         cfg: &model.cfg,
         model_core: &model.core,
-        kv_format: Hy4KvCache::Fp8,
+        kv_format: MlaKvLayout::Fp8,
         manifest_path: Some(&manifest),
         coordinator: Coordinator::Measured {
             samples: vec![(rtx_bytes, rtx_bytes, rtx_bytes - arch.context_bytes)],
@@ -747,7 +747,7 @@ fn hy4_flash_planned_and_measured_admission_agree() -> anyhow::Result<()> {
 #[test]
 fn hy4_flash_admission_refuses_invalid_or_unfitting_rtx_expert_layers() -> anyhow::Result<()> {
     use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
-    use crate::families::hy4_flash::Hy4KvCache;
+    use cuteafd_core::MlaKvLayout;
     use crate::placement::families::hy4_flash as hy4_place;
     use crate::placement::planner::{Operation, PrefillShape};
     use crate::placement::Onboard;
@@ -765,7 +765,7 @@ fn hy4_flash_admission_refuses_invalid_or_unfitting_rtx_expert_layers() -> anyho
         catalog: &catalog,
         cfg: &model.cfg,
         model_core: &model.core,
-        kv_format: Hy4KvCache::Fp8,
+        kv_format: MlaKvLayout::Fp8,
         manifest_path: Some(&manifest),
         coordinator: Coordinator::Planned { rtx_bytes: vec![96u64 << 30] },
         attention: AttentionPlacement::Heads,
@@ -866,7 +866,7 @@ fn hy4_flash_cache_geometry_auto_resolves_context_on_2gpu_and_whole_on_1gpu() ->
 fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_table() -> anyhow::Result<()> {
     use crate::families::hy4_flash::admission::{self, Coordinator, FactsRequest};
     use crate::families::hy4_flash::execution::hy4_peer_slot_sizes;
-    use crate::families::hy4_flash::Hy4KvCache;
+    use cuteafd_core::MlaKvLayout;
     use crate::placement::families::hy4_flash as hy4_place;
     use crate::placement::planner::{
         sm120_request_backing, Location, Operation, Phase, PrefillShape, Recipe,
@@ -895,7 +895,7 @@ fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_tab
                 catalog: &catalog,
                 cfg: &model.cfg,
                 model_core: &model.core,
-                kv_format: Hy4KvCache::Fp8,
+                kv_format: MlaKvLayout::Fp8,
                 dfly2: true,
                 tp2_dflash,
                 manifest_path: Some(&manifest),

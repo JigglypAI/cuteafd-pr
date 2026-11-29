@@ -808,7 +808,7 @@ fn drafter_is_charged_on_the_head_gpu_and_must_match_the_target_head() {
     let config: serde_json::Value = serde_json::from_str(radixark).unwrap();
     let sms = crate::placement::ArchContext::for_device("sm_120", crate::placement::inventory::PRO_TOTAL_BYTES).sms;
     let expected = crate::placement::families::muse_spark::drafter_inventory(&cfg, &config, 16, 16, 202_112,
-        u64::from(sms), crate::families::qwen4::Qwen4KvCache::Fp8).unwrap();
+        u64::from(sms), cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
     let nonweights = expected.owned - expected.weights.0 + expected.scratch + expected.head_scratch + expected.runtime;
     assert_eq!(group(1), nonweights);
     let arena = expected.arena(0, 1).unwrap();
@@ -1034,7 +1034,8 @@ fn routed_experts_declare_the_partial_reply_epilogue() {
 
 #[test]
 fn kv_formats_price_exact_pool_ring_marks_and_lane_without_duplicate_scales() {
-    use crate::families::muse_spark::cache::{MuseKvCache, PAGE_ROWS};
+    use crate::families::muse_spark::cache::PAGE_ROWS;
+    use cuteafd_core::GqaRowKvLayout;
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let package = tempfile::tempdir().unwrap();
@@ -1047,7 +1048,7 @@ fn kv_formats_price_exact_pool_ring_marks_and_lane_without_duplicate_scales() {
         layout.onboard = Some(crate::placement::OnboardSetting::Layers(0));
         layout.host_cache_bytes = Some(0);
         layout.prefix_slots = Some(1);
-        for format in [MuseKvCache::Bf16, MuseKvCache::Fp8] {
+        for format in [GqaRowKvLayout::Bf16, GqaRowKvLayout::Fp8] {
             options.layout.as_mut().unwrap().muse_kv = format;
             let report = input.plan(&options).unwrap();
             assert!(report.fits, "{gpus} {format:?}: {:?}", report.hints);

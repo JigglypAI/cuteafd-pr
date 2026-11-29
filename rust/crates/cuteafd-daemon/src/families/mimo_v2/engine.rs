@@ -47,8 +47,8 @@ use cuteafd_transport::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvCache, MimoKvFormats, MimoV2Config,
-    MimoAttentionWorkspace, MimoPrefillOutput, MimoWorkspaceLayout, MimoWorkspaceOptions};
+use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats, MimoV2Config, MimoAttentionWorkspace, MimoPrefillOutput, MimoWorkspaceLayout, MimoWorkspaceOptions};
+use cuteafd_core::MimoKvLayout;
 use crate::shared::peer_split::{PeerExchange, RankDevice, DIRECT};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -3065,7 +3065,7 @@ impl<'a> MimoEngine<'a> {
                     ("positions", bindings.attention_positions), ("page_table", w.page_table.buffer.ptr)];
                 if tables.decode {
                     scalars.push(Scalar::I32(DECODE_SPLITS));
-                } else if self.kv_cache.full != MimoKvCache::Bf16 {
+                } else if (match self.kv_cache.full { MimoKvLayout::Int8 | MimoKvLayout::Fp8 => true, MimoKvLayout::Bf16 => false }) {
                     // 8-bit prefill: the sequence's keys are widened once into `kv_wide`.
                     let keys = tables.positions.last().map_or(0, |&p| p + 1);
                     ensure!(keys as usize <= self.max_context, "prefill past max_context ({keys} keys)");

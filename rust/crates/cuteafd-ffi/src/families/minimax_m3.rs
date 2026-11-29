@@ -504,8 +504,14 @@ pub struct AttentionBatch {
     pub lse: Buffer,
     pub scratch: Buffer,
 }
-/// Inline E4M3 payload and per-head FP32 scales, padded to a 16-byte row.
-pub const fn kv_plane_record_bytes(heads: usize) -> usize { (heads * 132 + 15) / 16 * 16 }
+/// MSA K and V planes: FP8 until the BF16 programs exist (#2942 P3-D).
+pub const KV_LAYOUT: cuteafd_core::GqaPlaneKvLayout = cuteafd_core::GqaPlaneKvLayout::Fp8;
+/// Key and value dims of every MSA head.
+pub const KV_HEAD_DIM: usize = 128;
+
+/// One K or V plane of `heads` heads in [`KV_LAYOUT`]: inline E4M3 payload and per-head FP32
+/// scales, padded to a 16-byte row.
+pub const fn kv_plane_record_bytes(heads: usize) -> usize { KV_LAYOUT.plane_record_bytes(heads, KV_HEAD_DIM) }
 
 fn bytes(count: usize, width: usize) -> Result<usize> {
     count
@@ -634,6 +640,14 @@ impl Layout {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn msa_plane_records_keep_their_bytes() {
+        // Head split (2 of 4 KV heads per rank) and whole layers (4 heads).
+        assert_eq!(kv_plane_record_bytes(2), 272);
+        assert_eq!(kv_plane_record_bytes(4), 528);
+        for heads in 1..=16 { assert_eq!(kv_plane_record_bytes(heads), (heads * 132 + 15) / 16 * 16); }
+    }
 
     #[test]
     #[ignore = "requires installed placement PROGRAMS.json; run explicitly by name"]

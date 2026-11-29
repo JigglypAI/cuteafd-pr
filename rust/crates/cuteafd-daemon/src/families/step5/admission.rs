@@ -232,11 +232,11 @@ mod tests {
             (1_048_576, Some(262_144), false, None, 20),
             (1_048_576, None, full_context_fits, Some(0), 20),
             (1_048_576, None, full_context_fits, None, 0),
-        ].into_iter().flat_map(|case| [cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
-            cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8]
+        ].into_iter().flat_map(|case| [cuteafd_core::GqaPlaneKvLayout::Bf16,
+            cuteafd_core::GqaPlaneKvLayout::Fp8]
             .into_iter().map(move |format| (case, format))) {
             if std::env::var_os("CUTEAFD_TEST_STEP5_RECONCILIATION").is_some()
-                && !(context == 262_144 && kv_format == cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8) {
+                && !(context == 262_144 && (match kv_format { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false })) {
                 continue;
             }
             let opts = LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
@@ -258,7 +258,7 @@ mod tests {
                 },
             )?;
             let launchable = launchable
-                || (context > 262_144 && pool.is_none() && kv_format == cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8);
+                || (context > 262_144 && pool.is_none() && (match kv_format { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }));
             let retention_pressure = host == Some(0) && entries > 0;
             if !retention_pressure {
                 assert_eq!(report.wip_launchable(), launchable,

@@ -589,8 +589,11 @@ pub(crate) struct PlanArgs {
     #[arg(long)]
     pub(crate) pool_tokens: Option<u64>,
     /// Full-attention KV format for --layout (family default when omitted).
-    #[arg(long = "kv-cache")]
-    pub(crate) kv_format: Option<cuteafd_core::MlaCacheFormat>,
+    /// Every family's main-cache layouts store exactly bf16 and fp8 (MiMo: --mimo-kv-cache).
+    #[arg(long = "kv-cache", value_parser = clap::builder::TypedValueParser::map(
+        clap::builder::PossibleValuesParser::new(["bf16", "fp8"]),
+        |value: String| value.parse::<cuteafd_core::KvPrecision>().expect("listed KV values parse")))]
+    pub(crate) kv_format: Option<cuteafd_core::KvPrecision>,
     /// Qwen projection residency for --layout.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub(crate) fp8_decode: bool,
@@ -703,11 +706,11 @@ pub(crate) struct PlanArgs {
     #[arg(long = "rings", default_value_t = 0)]
     pub(crate) mimo_rings: u64,
     /// MiMo sliding and native-MTP ring format for --layout (matches serving).
-    #[arg(long, value_enum, default_value = "int8")]
-    pub(crate) mimo_swa_kv_cache: crate::families::mimo_v2::SwaKvCacheArg,
+    #[arg(long, default_value = "int8", value_parser = crate::families::mimo_v2::swa_kv_parser())]
+    pub(crate) mimo_swa_kv_cache: cuteafd_core::MimoKvLayout,
     /// MiMo full-attention KV format; separate from MLA cache formats.
-    #[arg(long, value_enum, default_value = "int8")]
-    pub(crate) mimo_kv_cache: crate::families::mimo_v2::KvCacheArg,
+    #[arg(long, default_value = "int8", value_parser = crate::families::mimo_v2::full_kv_parser())]
+    pub(crate) mimo_kv_cache: cuteafd_core::MimoKvLayout,
     /// MiMo Spark activation format for --layout (matches serve-mimo).
     #[arg(long, value_enum, default_value = "fp8")]
     pub(crate) expert_input: crate::families::mimo_v2::engine::ExpertInput,
@@ -716,7 +719,7 @@ pub(crate) struct PlanArgs {
     pub(crate) draft_sequences: Option<u64>,
     /// Shared GQA drafter-ring format for layout admission.
     #[arg(long, default_value = "fp8")]
-    pub(crate) draft_kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub(crate) draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Zero preserves the native drafter context; positive values bound it.
     #[arg(long, default_value_t = 0)]
     pub(crate) draft_context_window: usize,
@@ -1076,10 +1079,10 @@ mod tests {
     #[test]
     fn retained_draft_kv_defaults_to_fp8_and_preserves_explicit_bf16() {
         use clap::Parser;
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
-        for (flags, expected) in [(vec![], Qwen4KvCache::Fp8),
-            (vec!["--draft-kv-cache", "bf16"], Qwen4KvCache::Bf16),
-            (vec!["--draft-kv-cache", "fp8"], Qwen4KvCache::Fp8)] {
+        use cuteafd_core::GqaPlaneKvLayout;
+        for (flags, expected) in [(vec![], GqaPlaneKvLayout::Fp8),
+            (vec!["--draft-kv-cache", "bf16"], GqaPlaneKvLayout::Bf16),
+            (vec!["--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8)] {
             let super::Commands::Plan(args) = super::Cli::try_parse_from(
                 ["cuteafd", "plan", "/model"].into_iter().chain(flags.iter().copied()))
                 .unwrap().command else { panic!("expected plan"); };
@@ -1233,18 +1236,17 @@ mod tests {
     #[test]
     fn plan_qwen_kv_defaults_to_fp8_and_keeps_explicit_bf16() {
         use clap::Parser;
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         let base = ["cuteafd", "plan", "/model"];
         for (flags, expected) in [
             (vec![], None),
-            (vec!["--kv-cache", "bf16"], Some(Qwen4KvCache::Bf16)),
-            (vec!["--kv-cache", "fp8"], Some(Qwen4KvCache::Fp8)),
+            (vec!["--kv-cache", "bf16"], Some(GqaPlaneKvLayout::Bf16)),
+            (vec!["--kv-cache", "fp8"], Some(GqaPlaneKvLayout::Fp8)),
         ] {
             let super::Commands::Plan(args) = super::Cli::try_parse_from(
                 base.into_iter().chain(flags)).unwrap().command else { panic!("expected plan"); };
-            assert_eq!(args.kv_format.map(|format| match format {
-                cuteafd_core::MlaCacheFormat::Bf16 => Qwen4KvCache::Bf16,
-                cuteafd_core::MlaCacheFormat::Fp8 => Qwen4KvCache::Fp8 }), expected);
+            let set = cuteafd_core::KvFormatSet { main: args.kv_format, ..Default::default() };
+            assert_eq!(args.kv_format.map(|_| set.gqa_planes(GqaPlaneKvLayout::Fp8).unwrap()), expected);
         }
         assert!(super::Cli::try_parse_from(base.into_iter().chain(["--kv-cache", "int8"])).is_err());
         assert!(super::Cli::try_parse_from(base.into_iter().chain(["--kv-format", "bf16"])).is_err());
@@ -1498,16 +1500,16 @@ mod tests {
 
     #[test]
     fn mimo_layout_swa_default_and_explicit_formats_match_serving() {
-        use cuteafd_loader::families::mimo_v2::MimoKvCache;
+        use cuteafd_core::MimoKvLayout;
         let parse = |extra: &[&str]| {
             let Commands::Plan(args) = Cli::try_parse_from(
                 ["cuteafd", "plan", "model"].into_iter().chain(extra.iter().copied())).unwrap().command else {
                 panic!("expected plan command");
             };
-            MimoKvCache::from(args.mimo_swa_kv_cache)
+            args.mimo_swa_kv_cache
         };
-        assert_eq!(parse(&[]), MimoKvCache::Int8);
-        for (flag, expected) in [("bf16", MimoKvCache::Bf16), ("int8", MimoKvCache::Int8), ("fp8", MimoKvCache::Fp8)] {
+        assert_eq!(parse(&[]), MimoKvLayout::Int8);
+        for (flag, expected) in [("bf16", MimoKvLayout::Bf16), ("int8", MimoKvLayout::Int8), ("fp8", MimoKvLayout::Fp8)] {
             assert_eq!(parse(&["--mimo-swa-kv-cache", flag]), expected);
         }
     }

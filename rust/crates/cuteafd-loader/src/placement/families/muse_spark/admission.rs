@@ -129,11 +129,11 @@ impl HostInput {
     }
 
     pub fn quotas(self, cfg: &MuseSparkConfig, context: u64, slots: u64) -> Result<HostAdmission, Refusal> {
-        self.quotas_with_format(cfg, context, slots, crate::families::muse_spark::cache::MuseKvCache::Bf16)
+        self.quotas_with_format(cfg, context, slots, cuteafd_core::GqaRowKvLayout::Bf16)
     }
 
     pub fn quotas_with_format(self, cfg: &MuseSparkConfig, context: u64, slots: u64,
-        format: crate::families::muse_spark::cache::MuseKvCache) -> Result<HostAdmission, Refusal> {
+        format: cuteafd_core::GqaRowKvLayout) -> Result<HostAdmission, Refusal> {
         let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE_ROWS,
             page_bytes: cfg.full_layers() as u64 * format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64 * PAGE_ROWS,
             mark_bytes: super::mark_bytes_with_format(cfg, 1, format), draft_bytes: 0 };
@@ -151,7 +151,7 @@ impl HostInput {
 /// Everything Muse knows before a solve: geometry, budgets and header-exact
 /// cost tables, identical on the planned and measured edges.
 pub struct ProductionInput<'a> {
-    pub kv_cache: crate::families::muse_spark::cache::MuseKvCache,
+    pub kv_cache: cuteafd_core::GqaRowKvLayout,
     pub cfg: &'a MuseSparkConfig,
     pub core: &'a CoreInventory,
     /// Preweight resolution retained unchanged through admission and owner checks.
@@ -189,7 +189,7 @@ pub struct ProductionInput<'a> {
 /// The prepared recipe plus everything the caller reports from it.
 pub struct PreparedMuse<'a> {
     pub pool: PoolPolicy,
-    kv_cache: crate::families::muse_spark::cache::MuseKvCache,
+    kv_cache: cuteafd_core::GqaRowKvLayout,
     pub recipe: MuseRecipe<'a>,
     budgets: Vec<Budget>,
     local: LocalPackage,
@@ -203,7 +203,7 @@ pub struct PreparedMuse<'a> {
 
 /// The one admitted answer. Both edges read the same fields.
 pub struct AdmittedMuse {
-    pub kv_cache: crate::families::muse_spark::cache::MuseKvCache,
+    pub kv_cache: cuteafd_core::GqaRowKvLayout,
     pub placement: Placement,
     pub spark: SparkWorkingSet,
     pub solved: ResolvedPlan,
@@ -444,7 +444,7 @@ impl<'a> ProductionInput<'a> {
             components.extend(buffer(format!("muse.rings.{gpu}"), location, rings * slots / gpus as u64,
                 Lifetime::RESIDENT, Category::Kv,
                 &format!("sliding rings, {slots} sequences x {} layers", cfg.sliding_layers()), maximum_pages));
-            if kv_cache == crate::families::muse_spark::cache::MuseKvCache::Fp8 {
+            if (match kv_cache { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }) {
                 let payload = kv_cache.payload_bytes(cfg.kv_heads / gpus, cfg.head_dim) as u64;
                 let rank_record = record / gpus as u64;
                 let rows = cfg.sliding_layers() as u64 * ring_rows(cfg).map_err(anyhow_refusal)? * slots;
@@ -494,7 +494,7 @@ impl<'a> ProductionInput<'a> {
                     Allocation::buffer(format!("muse.kv.{gpu}.{layer}"), location, slope, Lifetime::TARGET,
                         Category::Kv, "full-layer KV (paged K+V records)"),
                     ByteCurve::linear(slope, slope, maximum_pages), false, maximum_pages));
-                if kv_cache == crate::families::muse_spark::cache::MuseKvCache::Fp8 {
+                if (match kv_cache { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }) {
                     let payload = kv_cache.payload_bytes(cfg.kv_heads / gpus, cfg.head_dim) as u64;
                     let rank_record = record / gpus as u64;
                     components.push(scale_alias(format!("muse.kv.{gpu}.{layer}.scales"),
@@ -1035,14 +1035,15 @@ mod contract_tests {
     fn pool_facts(cfg: &MuseSparkConfig, cards: &[u64], context: impl Into<Context>,
         requested: Option<u64>) -> crate::placement::PoolFacts {
         let cache = crate::families::muse_spark::cache::MuseCacheLayout::with_format(cfg, cards.len(),
-            crate::families::muse_spark::cache::MuseKvCache::Bf16).unwrap();
+            cuteafd_core::GqaRowKvLayout::Bf16).unwrap();
         let units = cache.geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).collect::<Vec<_>>();
         crate::plan::testing::pool_facts(cards, context, requested, PAGE_ROWS, &units)
     }
 
     #[test]
     fn trellis_staging_follows_each_muse_target_rank() -> anyhow::Result<()> {
-        use crate::families::muse_spark::{cache::MuseKvCache, weight_layout::projections};
+        use crate::families::muse_spark::weight_layout::projections;
+        use cuteafd_core::GqaRowKvLayout;
         use crate::plan::{testing, MediaMode};
         let dir = tempfile::tempdir()?;
         testing::write_muse_spark_complete_headers(dir.path());
@@ -1057,7 +1058,7 @@ mod contract_tests {
             let mut budgets = cards.iter().enumerate().map(|(rank, &bytes)|
                 planned_budget(rank as u8, bytes, bytes, 0, 0)).collect::<Vec<_>>();
             budgets.extend((0..6).map(|rank| spark_budget(rank, 120 << 30)));
-            let prepared = ProductionInput { kv_cache: MuseKvCache::Bf16, cfg: &cfg, core,
+            let prepared = ProductionInput { kv_cache: GqaRowKvLayout::Bf16, cfg: &cfg, core,
                 projections: projections(&cfg, core, 2, 64)?, catalog: model.expert_catalog()?, budgets,
                 host: HostInput { total: 256 << 30, available: 256 << 30, reserve: 0, prefix_bytes: Some(0),
                     prefix_entries: 0, media_bytes: None, device_sampling: true },
@@ -1080,19 +1081,19 @@ mod contract_tests {
 
     #[test]
     fn program_inventory_retains_only_the_selected_kv_modules() {
-        use crate::families::muse_spark::cache::MuseKvCache;
+        use cuteafd_core::GqaRowKvLayout;
         let manifest = serde_json::json!({"programs": [
             {"name":"muse_qk_norm_rope_swa"}, {"name":"muse_qk_norm_rope_swa_kv_fp8"},
             {"name":"muse2_attention_full_decode"}, {"name":"muse2_attention_full_decode_kv_fp8"},
             {"name":"muse2_swa_commit"}, {"name":"muse2_swa_commit_kv_fp8"},
             {"name":"muse2_attention_output"}, {"name":"muse_router"}, {"name":"step5_norm"}]});
-        for format in [MuseKvCache::Bf16, MuseKvCache::Fp8] {
+        for format in [GqaRowKvLayout::Bf16, GqaRowKvLayout::Fp8] {
             let set = super::super::program_set(&manifest, 2, format);
             assert_eq!(set.names.len(), 5);
             assert!(set.names.iter().any(|name| name == "muse_router"));
             assert!(set.names.iter().any(|name| name == "muse2_attention_output"));
             for name in set.names.iter().filter(|name| !matches!(name.as_str(), "muse_router" | "muse2_attention_output")) {
-                assert_eq!(name.ends_with("_kv_fp8"), format == MuseKvCache::Fp8);
+                assert_eq!(name.ends_with("_kv_fp8"), format == GqaRowKvLayout::Fp8);
             }
         }
     }
@@ -1166,7 +1167,7 @@ mod contract_tests {
             let config = serde_json::from_str(raw).unwrap();
             let cfg = GlmDflashConfig::from_value(&config).unwrap();
             let draft = super::super::drafter_inventory(&target, &config, 16, 16, 202_112, 188,
-                crate::families::qwen4::Qwen4KvCache::Fp8).unwrap();
+                cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
             assert_eq!(draft.weights.0, old_single);
             let arena = draft.arena(0, 0).unwrap();
             let floor_delta = if cfg.head_dim == 64 { 1_280 } else { 0 };
@@ -1177,7 +1178,7 @@ mod contract_tests {
             for (rank, old) in old_pair.into_iter().enumerate() {
                 let physical = GlmDflashPhysicalLayout::new(&cfg.for_tp(2).unwrap(),
                     draft.representation, capacity, 188, 2,
-                    crate::families::qwen4::Qwen4KvCache::Fp8).unwrap();
+                    cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
                 let payload = physical.weight_owners().filter(|owner| rank == 0 || !owner.id.starts_with("head."))
                     .map(|owner| owner.bytes).sum::<u64>();
                 assert_eq!(payload, old);
@@ -1199,7 +1200,7 @@ mod contract_tests {
             "../../../../../cuteafd-daemon/src/families/muse_spark/fixtures/drafters/nvidia.json")).unwrap();
         let draft_cfg = GlmDflashConfig::from_value(&config).unwrap();
         let base = super::super::drafter_inventory(&cfg, &config, 16, 16, 202_112, 188,
-            crate::families::qwen4::Qwen4KvCache::Fp8).unwrap();
+            cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
         for ranks in [1, 2] {
             let mut draft = base.clone();
             if ranks == 2 {
@@ -1207,7 +1208,7 @@ mod contract_tests {
                 for rank in 0..2 {
                     let physical = GlmDflashPhysicalLayout::new(&draft_cfg.for_tp(2).unwrap(),
                         draft.representation, capacity, 188, 2,
-                        crate::families::qwen4::Qwen4KvCache::Fp8).unwrap();
+                        cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
                     // Synthetic rank owners exercise the immutable/nonweight filter;
                     // the installed fixture covers read_tp's real peer exclusions.
                     draft.tp2.push(physical);

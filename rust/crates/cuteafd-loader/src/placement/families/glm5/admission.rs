@@ -511,7 +511,7 @@ impl DraftFacts {
     pub fn gqa(snapshot: &std::path::Path,
         representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
         capacity: crate::families::glm5::draft_representation::GlmDraftCapacity,
-        sm_count: usize, fp8_mode: u8, kv_cache: crate::families::qwen4::Qwen4KvCache)
+        sm_count: usize, fp8_mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout)
         -> anyhow::Result<Self> {
         let layout = crate::families::glm5::draft_physical::GlmDflashPhysicalLayout::read(
             snapshot, representation, capacity, sm_count, fp8_mode, kv_cache)?;
@@ -529,7 +529,7 @@ impl DraftFacts {
     pub fn gqa_tp2(snapshot: &std::path::Path,
         representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
         capacity: crate::families::glm5::draft_representation::GlmDraftCapacity,
-        sm_count: usize, fp8_mode: u8, kv_cache: crate::families::qwen4::Qwen4KvCache)
+        sm_count: usize, fp8_mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout)
         -> anyhow::Result<Self> {
         use anyhow::{ensure, Context};
         use cuteafd_core::memory_layout::Category;

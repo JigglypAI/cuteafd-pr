@@ -475,13 +475,13 @@ mod tests {
     fn native_draft_marks_preserve_record_bytes_at_page_and_ring_frontiers() -> anyhow::Result<()> {
         use super::{RingState, view};
         use crate::shared::memory::device::{Allocation, Stream, cache_test_device};
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         // SAFETY: the explicitly selected test library implements the native CUDA ABI.
         let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let device = cache_test_device(&library)?;
         device.run(|| {
             let stream = Stream::new(device)?;
-            for format in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+            for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
                 for (heads, dim, ring_rows) in [(1, 64, 1024), (2, 128, 1024), (8, 128, 2048)] {
                     let row = format.plane_record_bytes(heads, dim);
                     let ring = Allocation::new(device, 3 * ring_rows * row, crate::shared::memory::TEST)?;

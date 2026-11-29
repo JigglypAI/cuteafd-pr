@@ -16,7 +16,8 @@ use anyhow::{ensure, Context, Result};
 use crate::families::hy4_common::PAGE_ROWS;
 use crate::serving_capacity::WeightArenaLayout;
 
-use super::{Hy4Config, Hy4KvCache};
+use super::Hy4Config;
+use cuteafd_core::MlaKvLayout;
 
 /// Per-token DSA index key record bytes: 128 E4M3 dims + 4B F32 scale
 /// (matching `glm_index_topk` `index_page_bytes = 64 * 132 = 8448`).
@@ -215,7 +216,7 @@ pub struct CacheLayout {
 
 impl CacheLayout {
     pub fn new(
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         owned_kv_layers: usize,
         owned_full_index_layers: usize,
     ) -> Result<Self> {
@@ -264,7 +265,7 @@ impl ContextStagingLayout {
 
     pub fn new(
         cfg: &Hy4Config,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         gpu: usize,
         max_seq_pages: usize,
     ) -> Result<Self> {
@@ -698,7 +699,7 @@ mod tests {
         assert_eq!(topk.scored_bytes, 1_048_576);
         assert_eq!(topk.topk_bytes.max(topk.scored_bytes), 8_388_608);
 
-        let staging = ContextStagingLayout::new(&cfg, Hy4KvCache::Fp8, 0, 2048)?;
+        let staging = ContextStagingLayout::new(&cfg, MlaKvLayout::Fp8, 0, 2048)?;
         assert_eq!(staging.arena.id(), "hy4.context_staging.0");
         for name in ["kv", "index", "identity_pt", "empty_cand_scores", "empty_cand_indices"] {
             let v = staging.arena.view(name).expect(name);

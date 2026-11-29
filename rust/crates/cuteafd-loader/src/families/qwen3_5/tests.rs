@@ -104,7 +104,7 @@ pub(crate) fn native_planner_fixture() -> (tempfile::TempDir, PlanOptions, crate
         audio: plan::MediaMode::Off, layout: Some(plan::layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
             rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES], concurrency: 4, state_slots: Some(4), prefix_slots: Some(10), native_mtp_layers: 0,
             pool_tokens: Some(262144), workspace_manifest: Some(manifest.clone()),
-            dense_qwen_kv: crate::families::qwen4::Qwen4KvCache::Bf16, ..Default::default() }),
+            dense_qwen_kv: cuteafd_core::GqaPlaneKvLayout::Bf16, ..Default::default() }),
         ..Default::default() };
     (dir, options, buffers, exports)
 }
@@ -414,9 +414,9 @@ fn automatic_spark_count_retains_native_wip_zero_spark_candidate() {
 
 #[test]
 fn dense_default_kv_is_compact_in_planner_and_cache_geometry() {
-    use crate::families::qwen4::Qwen4KvCache;
-    assert_eq!(plan::layout::LayoutOptions::default().dense_qwen_kv, Qwen4KvCache::Fp8);
-    assert_eq!(crate::serving_capacity::CacheOptions::default().dense_qwen_kv, Qwen4KvCache::Fp8);
+    use cuteafd_core::GqaPlaneKvLayout;
+    assert_eq!(plan::layout::LayoutOptions::default().dense_qwen_kv, GqaPlaneKvLayout::Fp8);
+    assert_eq!(crate::serving_capacity::CacheOptions::default().dense_qwen_kv, GqaPlaneKvLayout::Fp8);
 }
 
 #[test]
@@ -432,10 +432,11 @@ fn head_output_is_bounded_for_every_state_slot_count() {
 
 #[test]
 fn bounded_head_planner_equals_runtime_recipe_for_each_kv_format() {
-    use crate::{families::qwen4::Qwen4KvCache, placement::families::qwen3_5::NativeBuffers};
+    use crate::placement::families::qwen3_5::NativeBuffers;
+    use cuteafd_core::GqaPlaneKvLayout;
     let (dir, mut options, _, _) = native_planner_fixture();
     let cfg = Qwen35Config::from_hf(&config(4096, 12288, 16, 32, 4)).unwrap();
-    for kv in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+    for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
         {
             let layout = options.layout.as_mut().unwrap();
             layout.dense_qwen_kv = kv;
@@ -478,8 +479,8 @@ fn dense_geometry_and_native_gate_sites() {
         (5120, 17408, 24, 48, 64, 65536, 153944064)] {
         let cfg = Qwen35Config::from_hf(&config(h, i, heads, values, layers)).unwrap();
         assert_eq!(cfg.gdn.output_gate, GdnOutputGate::Silu);
-        assert_eq!(cfg.full_kv_bytes_per_token(crate::families::qwen4::Qwen4KvCache::Bf16), kv);
-        assert_eq!(cfg.full_kv_bytes_per_token(crate::families::qwen4::Qwen4KvCache::Fp8), kv / 4096 * 2080);
+        assert_eq!(cfg.full_kv_bytes_per_token(cuteafd_core::GqaPlaneKvLayout::Bf16), kv);
+        assert_eq!(cfg.full_kv_bytes_per_token(cuteafd_core::GqaPlaneKvLayout::Fp8), kv / 4096 * 2080);
         assert_eq!(cfg.recurrent_state_bytes(), state);
         assert_eq!(cfg.attention[3], HybridAttention::Full);
     }
@@ -540,12 +541,12 @@ fn missing_or_malformed_projection_is_named() {
 
 #[test]
 fn native_compact_admission_keeps_fixed_slots_and_spends_half_the_pool_bytes() {
-    use crate::families::qwen4::Qwen4KvCache;
+    use cuteafd_core::GqaPlaneKvLayout;
     use crate::serving_capacity::CacheOptions;
     use cuteafd_core::memory_layout::Category;
     let (dir, mut options, _, _) = native_planner_fixture();
     let mut memories = Vec::new();
-    for format in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+    for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
         let layout = options.layout.as_mut().unwrap();
         layout.dense_qwen_kv = format;
         layout.pool_tokens = Some(2_097_152);
@@ -557,7 +558,7 @@ fn native_compact_admission_keeps_fixed_slots_and_spends_half_the_pool_bytes() {
         memories.push(memory.devices[0].by_category());
         let cfg = Qwen35Config::from_hf(&config(4096, 12288, 16, 32, 32)).unwrap();
         let bytes = cfg.full_kv_bytes_per_token(format);
-        assert_eq!(bytes, if format == Qwen4KvCache::Bf16 { 32768 } else { 16640 });
+        assert_eq!(bytes, if format == GqaPlaneKvLayout::Bf16 { 32768 } else { 16640 });
         assert_eq!(CacheOptions { dense_qwen_kv: format, ..Default::default() }.dense_qwen_kv, format);
     }
     assert_eq!(memories[0][&Category::Prefix], memories[1][&Category::Prefix]);
@@ -612,7 +613,7 @@ fn native_two_rtx_uses_exact_contiguous_owners_and_one_backing_per_rank() {
         .find(|layout| layout.ranks.len() == 2).unwrap();
     assert_eq!(cache.placement, crate::serving_capacity::KvPlacement::PartitionedLayers);
     assert_eq!(cache.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>(),
-        64 * cfg.full_kv_bytes_per_token(crate::families::qwen4::Qwen4KvCache::Bf16) as u64);
+        64 * cfg.full_kv_bytes_per_token(cuteafd_core::GqaPlaneKvLayout::Bf16) as u64);
     assert_eq!(cache.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>(), cfg.recurrent_state_bytes() as u64);
     assert!(!serde_json::to_string(ledger).unwrap().is_empty());
     for placement in [crate::placement::AttentionPlacement::Heads, crate::placement::AttentionPlacement::Context] {

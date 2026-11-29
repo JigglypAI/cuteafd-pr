@@ -1,6 +1,6 @@
 //! Already-projected Kimi seams. The original fused BF16 bindings are unchanged.
 use super::kimi_k3::{KimiKdaGeometry, MLA_PAGE_ROWS};
-use cuteafd_core::MlaCacheFormat;
+use cuteafd_core::MlaKvLayout;
 use crate::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
 use std::ffi::c_void;
 use thiserror::Error;
@@ -21,21 +21,21 @@ const KDA: &[&str] = &["x", "q", "k", "v", "gate", "w_fab", "w_f", "conv_w", "a_
 
 pub struct KimiMlaSplit<'a> {
     rank: Program<'a>, query: Program<'a>, gate: Program<'a>,
-    heads: usize, rows: usize, kv_stride: usize, scratch: usize, cache_format: MlaCacheFormat,
+    heads: usize, rows: usize, kv_stride: usize, scratch: usize, cache_format: MlaKvLayout,
 }
 impl<'a> KimiMlaSplit<'a> {
     pub fn load(programs: &'a Programs<'a>, names: [&str; 3], heads: usize, rows: usize,
-        kv_stride: usize, cache_format: MlaCacheFormat) -> Result<Self> {
+        kv_stride: usize, cache_format: MlaKvLayout) -> Result<Self> {
         Self::load_variant(programs, names, heads, rows, kv_stride, cache_format, false)
     }
 
     pub fn load_k31(programs: &'a Programs<'a>, names: [&str; 3], heads: usize, rows: usize,
-        kv_stride: usize, cache_format: MlaCacheFormat) -> Result<Self> {
+        kv_stride: usize, cache_format: MlaKvLayout) -> Result<Self> {
         Self::load_variant(programs, names, heads, rows, kv_stride, cache_format, true)
     }
 
     fn load_variant(programs: &'a Programs<'a>, names: [&str; 3], heads: usize, rows: usize,
-        kv_stride: usize, cache_format: MlaCacheFormat, k31: bool) -> Result<Self> {
+        kv_stride: usize, cache_format: MlaKvLayout, k31: bool) -> Result<Self> {
         if !matches!(heads, 48 | 96) || !(1..=4096).contains(&rows) || !matches!(kv_stride, 576 | 640) {
             return Err(KimiSplitError::Invalid("MLA geometry"));
         }
@@ -159,11 +159,11 @@ fn schema(spec: &ProgramSpec, pointers: &[&str], scalars: &[u8], rows: usize) ->
 }
 #[cfg(test)]
 fn validate_mla(specs: [&ProgramSpec;3], heads: usize, rows: usize, kv_stride: usize,
-    cache_format: MlaCacheFormat) -> Result<usize> {
+    cache_format: MlaKvLayout) -> Result<usize> {
     validate_mla_variant(specs, heads, rows, kv_stride, cache_format, false)
 }
 fn validate_mla_variant(specs: [&ProgramSpec;3], heads: usize, rows: usize, kv_stride: usize,
-    cache_format: MlaCacheFormat, k31: bool) -> Result<usize> {
+    cache_format: MlaKvLayout, k31: bool) -> Result<usize> {
     for (spec, pointers) in specs.iter().zip([RANK,QUERY,GATE]) {
         schema(spec,pointers,b"i",rows)?;
         if [("heads",heads),("hidden",7168),("q_lora_rank",1536),("kv_lora_rank",512),
@@ -251,15 +251,15 @@ mod tests {
         a.geometry["kv_cache"]=json!("bf16");
         a.scratch.insert("scratch".into(),(64usize*2112*2).div_ceil(1024) as u64*1024);
         let b=spec(QUERY,64); let c=spec(GATE,64);
-        assert!(validate_mla([&a,&b,&c],48,64,640,MlaCacheFormat::Bf16).is_ok());
-        assert!(validate_mla([&a,&b,&c],48,64,576,MlaCacheFormat::Bf16).is_err());
+        assert!(validate_mla([&a,&b,&c],48,64,640,MlaKvLayout::Bf16).is_ok());
+        assert!(validate_mla([&a,&b,&c],48,64,576,MlaKvLayout::Bf16).is_err());
         // Cache records are written by this stage: its format must match the target's.
-        assert!(validate_mla([&a,&b,&c],48,64,640,MlaCacheFormat::Fp8).is_err());
+        assert!(validate_mla([&a,&b,&c],48,64,640,MlaKvLayout::Fp8).is_err());
         a.geometry["kv_cache"]=json!("fp8");
-        assert!(validate_mla([&a,&b,&c],48,64,640,MlaCacheFormat::Fp8).is_ok());
-        assert!(validate_mla([&a,&b,&c],48,64,640,MlaCacheFormat::Bf16).is_err());
+        assert!(validate_mla([&a,&b,&c],48,64,640,MlaKvLayout::Fp8).is_ok());
+        assert!(validate_mla([&a,&b,&c],48,64,640,MlaKvLayout::Bf16).is_err());
         a.pointers.swap(0,1);
-        assert!(validate_mla([&a,&b,&c],48,64,640,MlaCacheFormat::Fp8).is_err());
+        assert!(validate_mla([&a,&b,&c],48,64,640,MlaKvLayout::Fp8).is_err());
     }
     #[test]
     fn k31_projected_mla_requires_its_own_rank_norm_epsilon() {
@@ -268,12 +268,12 @@ mod tests {
         a.geometry["kv_cache"]=json!("bf16");
         a.scratch.insert("scratch".into(),(64usize*2112*2).div_ceil(1024) as u64*1024);
         let mut b=spec(QUERY,64); let mut c=spec(GATE,64);
-        assert!(validate_mla_variant([&a,&b,&c],48,64,640,MlaCacheFormat::Bf16,true).is_err());
+        assert!(validate_mla_variant([&a,&b,&c],48,64,640,MlaKvLayout::Bf16,true).is_err());
         for spec in [&mut a,&mut b,&mut c] { spec.geometry["norm_eps"]=json!(1e-5); }
-        assert!(validate_mla_variant([&a,&b,&c],48,64,640,MlaCacheFormat::Bf16,true).is_ok());
-        assert!(validate_mla([&a,&b,&c],48,64,640,MlaCacheFormat::Bf16).is_err());
+        assert!(validate_mla_variant([&a,&b,&c],48,64,640,MlaKvLayout::Bf16,true).is_ok());
+        assert!(validate_mla([&a,&b,&c],48,64,640,MlaKvLayout::Bf16).is_err());
         b.geometry["norm_eps"]=json!(1e-6);
-        assert!(validate_mla_variant([&a,&b,&c],48,64,640,MlaCacheFormat::Bf16,true).is_err());
+        assert!(validate_mla_variant([&a,&b,&c],48,64,640,MlaKvLayout::Bf16,true).is_err());
     }
 
     #[test]

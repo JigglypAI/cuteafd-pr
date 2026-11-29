@@ -47,7 +47,7 @@ pub(crate) struct EngineArgs {
     pub expert_usage_reader: cuteafd_core::expert_usage::Reader,
     /// Shared GQA drafter-ring storage (independent of weight precision).
     #[arg(long, default_value = "fp8")]
-    pub draft_kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Checkpoint snapshot (the EXL3 publication carries the dense weights).
     #[arg(long)]
     pub snapshot: PathBuf,
@@ -435,7 +435,7 @@ mod draft_cli_tests {
             rotary: DsparkRotaryPlan { inv_freq: vec![1.; 32], attention_factor: 1., softmax_factor: 1. },
             kind: cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark, markov_rank: 512 };
         let state = std::cell::RefCell::new(MlaDraftCacheState::new(
-            cfg.cache_layout(3, 32768, cuteafd_core::MlaCacheFormat::Bf16)?)?);
+            cfg.cache_layout(3, 32768, cuteafd_core::MlaKvLayout::Bf16)?)?);
         for start in [17, dflash::TAP_ROWS + 19] {
             for sequences in [1, 3, 2] {
                 let origin = bench_verify_draft_context(start, sequences,

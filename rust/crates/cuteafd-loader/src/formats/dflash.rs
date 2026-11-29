@@ -1,7 +1,7 @@
 //! Checkpoint-native MLA DFlash2 geometry shared by admission and loading.
 use super::{block_dspark::{DsparkConfigError, DsparkRope, DsparkRotaryPlan}, mla::MlaGeometry};
 use serde::Deserialize;
-use cuteafd_core::MlaCacheFormat;
+use cuteafd_core::MlaKvLayout;
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, DsparkConfigError>;
@@ -225,7 +225,7 @@ pub struct MlaDraftRuntimeLayout {
     tp2_rank: Option<usize>,
     hidden_stream: crate::families::kimi_k3::draft::DraftHiddenStream,
     complete_fp8_body: bool,
-    cache_format: MlaCacheFormat,
+    cache_format: MlaKvLayout,
     target_hidden: usize,
     target_vocab: usize,
     target_taps: Vec<usize>,
@@ -283,7 +283,7 @@ impl MlaDraftRuntimeLayout {
     }
     pub fn complete_fp8_body(&self) -> bool { self.complete_fp8_body }
     pub fn hidden_stream(&self) -> crate::families::kimi_k3::draft::DraftHiddenStream { self.hidden_stream }
-    pub fn cache_format(&self) -> MlaCacheFormat { self.cache_format }
+    pub fn cache_format(&self) -> MlaKvLayout { self.cache_format }
     pub fn target_hidden(&self) -> usize { self.target_hidden }
     pub fn target_vocab(&self) -> usize { self.target_vocab }
     pub fn target_taps(&self) -> &[usize] { &self.target_taps }
@@ -1075,9 +1075,9 @@ impl MlaDflashConfig {
     fn is_ml4(&self) -> bool { self.kind.is_ml4() }
 
     /// Every MLA drafter owns records independently of target KV storage.
-    pub fn cache_format(&self, draft: crate::families::qwen4::Qwen4KvCache) -> MlaCacheFormat {
-        match draft { crate::families::qwen4::Qwen4KvCache::Bf16 => MlaCacheFormat::Bf16,
-            crate::families::qwen4::Qwen4KvCache::Fp8 => MlaCacheFormat::Fp8 }
+    pub fn cache_format(&self, draft: cuteafd_core::GqaPlaneKvLayout) -> MlaKvLayout {
+        match draft { cuteafd_core::GqaPlaneKvLayout::Bf16 => MlaKvLayout::Bf16,
+            cuteafd_core::GqaPlaneKvLayout::Fp8 => MlaKvLayout::Fp8 }
     }
 
     /// Drafted tokens per proposal: DFlash2's block holds the anchor (block - 1);
@@ -1234,7 +1234,7 @@ impl MlaDflashConfig {
     pub fn runtime_layout(&self,
         mode: crate::families::glm5::draft_representation::GlmDraftRepresentation,
         capacity: crate::families::glm5::draft_representation::GlmDraftCapacity,
-        compiled_context: usize, target_pool_tokens: usize, sm_count: usize, fp8_mode: u8, cache_format: MlaCacheFormat) -> Result<MlaDraftRuntimeLayout> {
+        compiled_context: usize, target_pool_tokens: usize, sm_count: usize, fp8_mode: u8, cache_format: MlaKvLayout) -> Result<MlaDraftRuntimeLayout> {
         use crate::families::glm5::draft_representation::{draft_fp8_scratch_bytes,
             GlmDraftCapacity, GlmDraftFp8ScratchLayout, GlmDraftLinearShape, GlmDraftRepresentation};
         use cuteafd_core::coordinator_programs::MlaDraftProgramLayout;
@@ -1339,7 +1339,7 @@ impl MlaDflashConfig {
         mode: crate::families::glm5::draft_representation::GlmDraftRepresentation,
         capacity: crate::families::glm5::draft_representation::GlmDraftCapacity,
         compiled_context: usize, target_pool_tokens: usize, sm_count: usize, fp8_mode: u8,
-        cache_format: MlaCacheFormat) -> Result<MlaDraftRuntimeLayout> {
+        cache_format: MlaKvLayout) -> Result<MlaDraftRuntimeLayout> {
         if self.kind.is_dflash() && mode == crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only {
             self.complete_fp8_runtime_layout(capacity, compiled_context, target_pool_tokens, sm_count, fp8_mode, cache_format)
         } else { self.runtime_layout(mode, capacity, compiled_context, target_pool_tokens, sm_count, fp8_mode, cache_format) }
@@ -1349,7 +1349,7 @@ impl MlaDflashConfig {
     pub fn complete_fp8_runtime_layout(&self,
         capacity: crate::families::glm5::draft_representation::GlmDraftCapacity,
         compiled_context: usize, target_pool_tokens: usize, sm_count: usize, fp8_mode: u8,
-        cache_format: MlaCacheFormat) -> Result<MlaDraftRuntimeLayout> {
+        cache_format: MlaKvLayout) -> Result<MlaDraftRuntimeLayout> {
         let mut layout = self.runtime_layout(crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only,
             capacity, compiled_context, target_pool_tokens, sm_count, fp8_mode, cache_format)?;
         layout.complete_fp8_body = true;
@@ -1365,7 +1365,7 @@ impl MlaDflashConfig {
     /// slice and replicated KV cache/norms/target_projection).
     pub fn ml4_tp2_runtime_layout(&self, rank: usize,
         capacity: crate::families::glm5::draft_representation::GlmDraftCapacity,
-        compiled_context: usize, target_pool_tokens: usize, sm_count: usize, cache_format: MlaCacheFormat)
+        compiled_context: usize, target_pool_tokens: usize, sm_count: usize, cache_format: MlaKvLayout)
         -> Result<MlaDraftRuntimeLayout> {
         if self.kind != cuteafd_core::coordinator_programs::MlaDraftKind::Ml4DsparkTp2 || rank >= 2 {
             return Err(unsupported("mtp_dspark TP2 layout requires Ml4DsparkTp2 kind and rank 0 or 1"));
@@ -1378,7 +1378,7 @@ impl MlaDflashConfig {
     /// soft cap) and inputs (position-specific mask rows), BF16 weights. The
     /// cos|sin table covers every compiled position (YaRN without LeRoPE).
     fn ml4_runtime_layout(&self, capacity: crate::families::glm5::draft_representation::GlmDraftCapacity,
-        compiled_context: usize, target_pool_tokens: usize, sm_count: usize, cache_format: MlaCacheFormat)
+        compiled_context: usize, target_pool_tokens: usize, sm_count: usize, cache_format: MlaKvLayout)
         -> Result<MlaDraftRuntimeLayout> {
         if self.kind != cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark {
             return Err(unsupported("mtp_dspark whole layout requires Ml4Dspark kind; use ml4_tp2_runtime_layout for TP2"));
@@ -1388,14 +1388,14 @@ impl MlaDflashConfig {
 
     fn ml4_runtime_layout_for(&self, tp2_rank: Option<usize>,
         capacity: crate::families::glm5::draft_representation::GlmDraftCapacity,
-        compiled_context: usize, target_pool_tokens: usize, sm_count: usize, cache_format: MlaCacheFormat)
+        compiled_context: usize, target_pool_tokens: usize, sm_count: usize, cache_format: MlaKvLayout)
         -> Result<MlaDraftRuntimeLayout> {
         use crate::families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftWeightLayout};
         use cuteafd_core::coordinator_programs::MlaDraftProgramLayout;
         let invalid = || unsupported("mtp_dspark runtime geometry/capacity outside native limits");
         if capacity != GlmDraftCapacity::new(capacity.context_slots, capacity.max_batch_sequences, self.block)
             .map_err(|_| invalid())? || capacity.max_batch_sequences > 32 || !(1..=4096).contains(&sm_count)
-            || cache_format != MlaCacheFormat::Fp8 || self.windows.iter().any(|w| *w != Some(2048))
+            || cache_format != MlaKvLayout::Fp8 || self.windows.iter().any(|w| *w != Some(2048))
             || self.markov_rank != 512 {
             return Err(invalid());
         }
@@ -1561,7 +1561,7 @@ impl MlaDflashConfig {
 
     /// Full-context pages come from the target's aggregate token budget. Window
     /// rings retain their existing per-request append slack and table geometry.
-    pub fn paged_cache_layout(&self, slots: usize, context: usize, target_tokens: usize, cache_format: MlaCacheFormat)
+    pub fn paged_cache_layout(&self, slots: usize, context: usize, target_tokens: usize, cache_format: MlaKvLayout)
         -> Result<DraftCacheLayout> {
         let source = self.cache_layout(slots, context, cache_format)?;
         let pages = target_tokens.div_ceil(64);
@@ -1596,7 +1596,7 @@ impl MlaDflashConfig {
     /// Cache admission shared by planner and runtime. Full layers admit the
     /// selected context (blocks must end inside it); sliding layers additionally
     /// admit a private block and page-offset slack in their virtual tables.
-    pub fn cache_layout(&self, slots: usize, context: usize, cache_format: MlaCacheFormat) -> Result<MlaDraftCacheLayout> {
+    pub fn cache_layout(&self, slots: usize, context: usize, cache_format: MlaKvLayout) -> Result<MlaDraftCacheLayout> {
         const PAGE: usize = 64;
         if slots == 0 || context == 0 || context > self.max_context || self.block == 0 {
             return Err(unsupported("MLA draft cache slots/context outside checkpoint extent"));
@@ -1739,7 +1739,7 @@ mod tests {
         use crate::families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
         for raw in [config(), causal_config()] {
             let cfg = MlaDflashConfig::from_json(&raw).unwrap();
-            for cache in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+            for cache in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
                 let capacity = GlmDraftCapacity::new(2, 2, cfg.block).unwrap();
                 let make = |mode| cfg.serving_runtime_layout(mode, capacity, 8192, 16384, 188, 0, cache).unwrap();
                 let fp8 = make(GlmDraftRepresentation::Fp8Only);
@@ -1814,11 +1814,11 @@ mod tests {
 
     #[test]
     fn all_mla_draft_kv_is_independent_of_target_storage() -> anyhow::Result<()> {
-        use crate::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         let causal=MlaDflashConfig::from_json(&causal_config())?;
         let legacy=MlaDflashConfig::from_json(&config())?;
-        for _target in [MlaCacheFormat::Bf16,MlaCacheFormat::Fp8] {
-            for (draft,expected) in [(Qwen4KvCache::Bf16,MlaCacheFormat::Bf16),(Qwen4KvCache::Fp8,MlaCacheFormat::Fp8)] {
+        for _target in [MlaKvLayout::Bf16,MlaKvLayout::Fp8] {
+            for (draft,expected) in [(GqaPlaneKvLayout::Bf16,MlaKvLayout::Bf16),(GqaPlaneKvLayout::Fp8,MlaKvLayout::Fp8)] {
                 assert_eq!(causal.cache_format(draft),expected);
                 assert_eq!(legacy.cache_format(draft),expected);
                 let cache=causal.cache_layout(2,8192,expected)?;
@@ -1870,7 +1870,7 @@ mod tests {
             assert_eq!(capacity.block_rows, sequences * 8);
             assert!(capacity.block_rows <= cuteafd_core::coordinator_programs::MlaDraftProgramLayout::ROWS);
             let layout = cfg.serving_runtime_layout(GlmDraftRepresentation::Fp8Only,
-                capacity, 8192, 16 * 8192, 188, 0, MlaCacheFormat::Fp8)?;
+                capacity, 8192, 16 * 8192, 188, 0, MlaKvLayout::Fp8)?;
             let bytes = |name: &str| layout.buffers().iter().find(|b| b.name == name).unwrap().bytes;
             assert_eq!(bytes("logits"), sequences * 8 * cfg.vocab * 4);
             assert_eq!(bytes("unary"), sequences * 7 * 32 * 4);
@@ -1883,7 +1883,7 @@ mod tests {
             assert_eq!(peak.bytes, resident + layout.weights().max_load_staging);
             let old_capacity = GlmDraftCapacity::new(16, sequences, 5)?;
             assert!(cfg.serving_runtime_layout(GlmDraftRepresentation::Fp8Only,
-                old_capacity, 8192, 16 * 8192, 188, 0, MlaCacheFormat::Fp8).is_err());
+                old_capacity, 8192, 16 * 8192, 188, 0, MlaKvLayout::Fp8).is_err());
         }
         assert_eq!(MlaDflashConfig::from_json(&config())?.block, 8);
         Ok(())
@@ -1905,9 +1905,9 @@ mod tests {
             kind: cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark, markov_rank: 512 };
         let capacity = GlmDraftCapacity::new(8, 8, 8).unwrap();
         let layouts = [
-            cfg.runtime_layout(Bf16Only, capacity, 8192, 4096, 188, 0, MlaCacheFormat::Bf16).unwrap(),
-            cfg.runtime_layout(Fp8Only, capacity, 8192, 4096, 188, 0, MlaCacheFormat::Fp8).unwrap(),
-            ml4.runtime_layout(Bf16Only, GlmDraftCapacity::new(5, 1, 3).unwrap(), 1 << 20, 1 << 21, 188, 0, MlaCacheFormat::Fp8).unwrap(),
+            cfg.runtime_layout(Bf16Only, capacity, 8192, 4096, 188, 0, MlaKvLayout::Bf16).unwrap(),
+            cfg.runtime_layout(Fp8Only, capacity, 8192, 4096, 188, 0, MlaKvLayout::Fp8).unwrap(),
+            ml4.runtime_layout(Bf16Only, GlmDraftCapacity::new(5, 1, 3).unwrap(), 1 << 20, 1 << 21, 188, 0, MlaKvLayout::Fp8).unwrap(),
         ];
         for layout in &layouts {
             let mut buffers = layout.device_buffers();
@@ -1939,7 +1939,7 @@ mod tests {
     fn context_draft_recipe_charges_physical_cache_and_exchange_owners() {
         use crate::families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
         let cfg = MlaDflashConfig::from_json(&config()).unwrap();
-        for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             let base = cfg.runtime_layout(GlmDraftRepresentation::Fp8Only,
                 GlmDraftCapacity::new(16, 8, 8).unwrap(), 8192, 4096, 188, 0, format).unwrap();
             assert!(!base.context_split());
@@ -2071,7 +2071,7 @@ mod tests {
             kind: cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark, markov_rank: 512 };
         for (label, slots, sequences, device) in [("tp1", 5, 1, 0), ("min-five-sparks", 20, 16, 1)] {
             let layout = cfg.runtime_layout(Bf16Only, GlmDraftCapacity::new(slots, sequences, 3)?,
-                1 << 20, 1 << 21, 188, 0, MlaCacheFormat::Fp8)?;
+                1 << 20, 1 << 21, 188, 0, MlaKvLayout::Fp8)?;
             let allocated: BTreeMap<_, _> = layout.allocate_device_with(|b| Ok::<_, anyhow::Error>((b.name.clone(), b.bytes)))?
                 .into_iter().collect();
             let movable = layout.demands(device)?.0.movable(2)?;
@@ -2203,8 +2203,8 @@ mod tests {
         assert_eq!((tp2_cfg.mla.heads, tp2_cfg.intermediate), (32, 12288));
         assert_eq!(tp2_cfg.tensor_shapes(), whole_cfg.tensor_shapes());
         let capacity = GlmDraftCapacity::new(20, 16, 3)?;
-        let lead = tp2_cfg.ml4_tp2_runtime_layout(0, capacity, 1 << 20, 1 << 20, 188, MlaCacheFormat::Fp8)?;
-        let peer = tp2_cfg.ml4_tp2_runtime_layout(1, capacity, 1 << 20, 1 << 20, 188, MlaCacheFormat::Fp8)?;
+        let lead = tp2_cfg.ml4_tp2_runtime_layout(0, capacity, 1 << 20, 1 << 20, 188, MlaKvLayout::Fp8)?;
+        let peer = tp2_cfg.ml4_tp2_runtime_layout(1, capacity, 1 << 20, 1 << 20, 188, MlaKvLayout::Fp8)?;
         assert!(lead.has_head() && !peer.has_head());
         assert_eq!(lead.window_mark_bytes()?, peer.window_mark_bytes()?);
         assert_eq!(lead.buffers().iter().find(|b| b.name == "query").unwrap().bytes, 64 * 32 * 576 * 2);
@@ -2228,7 +2228,7 @@ mod tests {
             for sms in [170, 188] {
                 for mode in [Bf16Only, Fp8Only] {
                     let capacity = GlmDraftCapacity::new(8, 8, 8).unwrap();
-                    let layout = cfg.runtime_layout(mode, capacity, context, context, sms, 2, MlaCacheFormat::Bf16).unwrap();
+                    let layout = cfg.runtime_layout(mode, capacity, context, context, sms, 2, MlaKvLayout::Bf16).unwrap();
                     let bridge = crate::families::kimi_k3::draft_bridge_demands(&layout, 4096).unwrap();
                     assert_eq!(bridge.len(), 5);
                     assert_eq!(bridge.iter().find(|d| d.group == "DFlash bridge taps").unwrap().bytes,
@@ -2272,7 +2272,7 @@ mod tests {
         let mut cfg = MlaDflashConfig::from_json(&config()).unwrap();
         for windows in [vec![Some(2048); 3], vec![Some(2048), Some(2049)], vec![Some(2048), None]] {
             cfg.windows = windows.clone();
-            let mut state = MlaDraftCacheState::new(cfg.cache_layout(2, 262144, MlaCacheFormat::Fp8).unwrap()).unwrap();
+            let mut state = MlaDraftCacheState::new(cfg.cache_layout(2, 262144, MlaKvLayout::Fp8).unwrap()).unwrap();
             state.reset(0, 0).unwrap();
             state.reset(1, 513).unwrap();
             let before = state.clone();
@@ -2312,7 +2312,7 @@ mod tests {
             for sms in [170, 188] {
                 for mode in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
                     let layout = cfg.runtime_layout(mode, GlmDraftCapacity::new(sequences, sequences, 8).unwrap(),
-                        262144, 262144, sms, 2, MlaCacheFormat::Fp8).unwrap();
+                        262144, 262144, sms, 2, MlaKvLayout::Fp8).unwrap();
                     assert!(layout.owners().is_empty(), "DFlash2 owner population belongs to planner adapters");
                     assert_eq!(layout.device_buffers(), layout.buffers());
                     assert_eq!(layout.allocate_device_with(|b| Ok::<_, ()>(b.clone())).unwrap(),
@@ -2347,7 +2347,7 @@ mod tests {
         use crate::families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation::Fp8Only};
         let cfg = MlaDflashConfig::from_json(&config()).unwrap();
         let make = |slots, sequences, sms| cfg.runtime_layout(Fp8Only,
-            GlmDraftCapacity::new(slots, sequences, 8).unwrap(), 262144, 262144, sms, 2, MlaCacheFormat::Bf16).unwrap();
+            GlmDraftCapacity::new(slots, sequences, 8).unwrap(), 262144, 262144, sms, 2, MlaKvLayout::Bf16).unwrap();
         let eight = make(8, 8, 188);
         let sixteen = make(16, 16, 188);
         let bytes = |l: &MlaDraftRuntimeLayout, name| l.buffers().iter().find(|b| b.name == name).unwrap().bytes;
@@ -2377,16 +2377,16 @@ mod tests {
         let capacity = GlmDraftCapacity::new(8, 8, 8).unwrap();
         let mut bad = capacity;
         bad.block_rows += 1;
-        assert!(cfg.runtime_layout(Bf16Only, bad, 262144, 262144, 188, 0, MlaCacheFormat::Bf16).is_err());
+        assert!(cfg.runtime_layout(Bf16Only, bad, 262144, 262144, 188, 0, MlaKvLayout::Bf16).is_err());
         for (context, sms, mode) in [(0,188,0), (1048577,188,0), (262144,0,0), (262144,4097,0), (262144,188,3)] {
-            assert!(cfg.runtime_layout(Fp8Only, capacity, context, 262144, sms, mode, MlaCacheFormat::Bf16).is_err());
+            assert!(cfg.runtime_layout(Fp8Only, capacity, context, 262144, sms, mode, MlaKvLayout::Bf16).is_err());
         }
         cfg.intermediate = 32768;
-        let layout = cfg.runtime_layout(Fp8Only, capacity, 262144, 262144, 188, 2, MlaCacheFormat::Bf16).unwrap();
+        let layout = cfg.runtime_layout(Fp8Only, capacity, 262144, 262144, 188, 2, MlaKvLayout::Bf16).unwrap();
         assert_eq!(layout.weights.max_load_staging, crate::shared::dense_read::STEP_BYTES as u64);
         assert!(layout.fp8_scratch.as_ref().unwrap().shapes.iter().any(|s| s.n == 65536 && s.k == 7168));
         cfg.mla.hidden = usize::MAX;
-        assert!(cfg.runtime_layout(Bf16Only, capacity, 262144, 262144, 188, 0, MlaCacheFormat::Bf16).is_err());
+        assert!(cfg.runtime_layout(Bf16Only, capacity, 262144, 262144, 188, 0, MlaKvLayout::Bf16).is_err());
     }
 
     #[test]
@@ -2462,9 +2462,9 @@ mod tests {
         let capacity = GlmDraftCapacity::new(8, 8, cfg.block).unwrap();
         for weights in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
             let make = |format, tokens| cfg.runtime_layout(weights, capacity, 524288, tokens, 188, 0, format).unwrap();
-            let bf16 = make(MlaCacheFormat::Bf16, 524288);
-            let fp8 = make(MlaCacheFormat::Fp8, 524288);
-            assert_eq!(fp8.cache_format(), MlaCacheFormat::Fp8);
+            let bf16 = make(MlaKvLayout::Bf16, 524288);
+            let fp8 = make(MlaKvLayout::Fp8, 524288);
+            assert_eq!(fp8.cache_format(), MlaKvLayout::Fp8);
             assert_eq!(fp8.cache().layers, bf16.cache().layers);
             assert_eq!(fp8.paged_cache().page_table_bytes, bf16.paged_cache().page_table_bytes);
             assert_eq!(fp8.program(), bf16.program());
@@ -2475,7 +2475,7 @@ mod tests {
             }
             assert_eq!(fp8.window_mark_bytes().unwrap(), 4 * 4160 * 656);
             for tokens in [65, 262144, 1048576] {
-                assert_eq!(fp8.with_pool_tokens(tokens).unwrap(), make(MlaCacheFormat::Fp8, tokens));
+                assert_eq!(fp8.with_pool_tokens(tokens).unwrap(), make(MlaKvLayout::Fp8, tokens));
             }
         }
     }
@@ -2485,7 +2485,7 @@ mod tests {
         let cfg = MlaDflashConfig::from_json(&config()).unwrap();
         let tokens = 1 << 20;
         for slots in [1, 8, 20] {
-            let layout = cfg.paged_cache_layout(slots, tokens, tokens, MlaCacheFormat::Bf16).unwrap();
+            let layout = cfg.paged_cache_layout(slots, tokens, tokens, MlaKvLayout::Bf16).unwrap();
             assert_eq!(layout.pages, tokens / 64);
             assert_eq!(layout.full_layers, 1);
             assert_eq!(layout.full_bytes, tokens as u64 * 1152);
@@ -2494,12 +2494,12 @@ mod tests {
             assert_eq!(layout.demands(1).unwrap().iter().map(|d| d.bytes).sum::<u64>(),
                 layout.cache_bytes().unwrap() + layout.page_table_bytes);
         }
-        let layout = cfg.paged_cache_layout(8, tokens, tokens, MlaCacheFormat::Bf16).unwrap();
+        let layout = cfg.paged_cache_layout(8, tokens, tokens, MlaKvLayout::Bf16).unwrap();
         assert_eq!(layout.cache_bytes().unwrap(), 1_361_313_792);
-        assert_eq!(cfg.paged_cache_layout(8, 262144, tokens, MlaCacheFormat::Bf16).unwrap().full_bytes, layout.full_bytes);
-        assert_eq!(cfg.paged_cache_layout(8, tokens, 65, MlaCacheFormat::Bf16).unwrap().full_bytes, 128 * 1152);
-        assert!(cfg.paged_cache_layout(8, tokens, 0, MlaCacheFormat::Bf16).is_err());
-        assert!(cfg.paged_cache_layout(8, tokens, usize::MAX, MlaCacheFormat::Bf16).is_err());
+        assert_eq!(cfg.paged_cache_layout(8, 262144, tokens, MlaKvLayout::Bf16).unwrap().full_bytes, layout.full_bytes);
+        assert_eq!(cfg.paged_cache_layout(8, tokens, 65, MlaKvLayout::Bf16).unwrap().full_bytes, 128 * 1152);
+        assert!(cfg.paged_cache_layout(8, tokens, 0, MlaKvLayout::Bf16).is_err());
+        assert!(cfg.paged_cache_layout(8, tokens, usize::MAX, MlaKvLayout::Bf16).is_err());
     }
 
     #[test]
@@ -2508,10 +2508,10 @@ mod tests {
         let cfg = MlaDflashConfig::from_json(&config()).unwrap();
         let capacity = GlmDraftCapacity::new(8, 8, cfg.block).unwrap();
         for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
-            let initial = cfg.runtime_layout(representation, capacity, 1 << 20, 8 << 20, 188, 0, MlaCacheFormat::Bf16).unwrap();
+            let initial = cfg.runtime_layout(representation, capacity, 1 << 20, 8 << 20, 188, 0, MlaKvLayout::Bf16).unwrap();
             for tokens in [65, 262144, 1048576] {
                 let resized = initial.with_pool_tokens(tokens).unwrap();
-                let native = cfg.runtime_layout(representation, capacity, 1 << 20, tokens, 188, 0, MlaCacheFormat::Bf16).unwrap();
+                let native = cfg.runtime_layout(representation, capacity, 1 << 20, tokens, 188, 0, MlaKvLayout::Bf16).unwrap();
                 assert_eq!(resized, native);
                 assert_eq!(resized.window_mark_bytes().unwrap(), 4 * 4160 * 1152);
             }
@@ -2524,7 +2524,7 @@ mod tests {
     fn admitted_cache_charges_private_blocks_and_virtual_page_slack_per_slot() {
         let cfg = MlaDflashConfig::from_json(&config()).unwrap();
         for (context, tables) in [(262144, 139520), (1048576, 532736)] {
-            let layout = cfg.cache_layout(8, context, MlaCacheFormat::Bf16).unwrap();
+            let layout = cfg.cache_layout(8, context, MlaKvLayout::Bf16).unwrap();
             assert_eq!(layout.margin_bytes, 2_359_296);
             assert_eq!(layout.cache_bytes, cfg.cache_bytes(8, context).unwrap() + layout.margin_bytes);
             assert_eq!(layout.page_table_bytes, tables);
@@ -2549,10 +2549,10 @@ mod tests {
             assert!(full.bind(0, 0).unwrap().block_view(0, cfg.block + 1).is_err());
             assert!(full.bind(0, 0).unwrap().block_view(usize::MAX, cfg.block).is_err());
         }
-        assert!(cfg.cache_layout(0, 262144, MlaCacheFormat::Bf16).is_err());
-        assert!(cfg.cache_layout(8, 1048577, MlaCacheFormat::Bf16).is_err());
-        assert!(cfg.cache_layout(usize::MAX, 1048576, MlaCacheFormat::Bf16).is_err());
-        let small = cfg.cache_layout(2, 7, MlaCacheFormat::Bf16).unwrap();
+        assert!(cfg.cache_layout(0, 262144, MlaKvLayout::Bf16).is_err());
+        assert!(cfg.cache_layout(8, 1048577, MlaKvLayout::Bf16).is_err());
+        assert!(cfg.cache_layout(usize::MAX, 1048576, MlaKvLayout::Bf16).is_err());
+        let small = cfg.cache_layout(2, 7, MlaKvLayout::Bf16).unwrap();
         assert!(small.layers.iter().all(|l| l.rows_per_slot() == 64));
         assert!(small.layers[0].bind(0, 0).unwrap().block_view(0, 7).is_ok());
         assert!(small.layers[0].bind(0, 0).unwrap().block_view(0, 8).is_err());
@@ -2561,7 +2561,7 @@ mod tests {
     #[test]
     fn full_block_at_window_edge_preserves_live_rows_across_wraps_and_slots() {
         let cfg = MlaDflashConfig::from_json(&config()).unwrap();
-        let layout = cfg.cache_layout(3, 262144, MlaCacheFormat::Bf16).unwrap();
+        let layout = cfg.cache_layout(3, 262144, MlaKvLayout::Bf16).unwrap();
         let layer = &layout.layers[0];
         let capacity = layer.rows_per_slot();
         let mut saw_repeated_page = false;
@@ -2610,7 +2610,7 @@ mod tests {
     #[test]
     fn cold_prefix_restore_rebases_storage_without_exposing_stale_prefix_rows() {
         let cfg = MlaDflashConfig::from_json(&config()).unwrap();
-        let layout = cfg.cache_layout(3, 262144, MlaCacheFormat::Bf16).unwrap();
+        let layout = cfg.cache_layout(3, 262144, MlaKvLayout::Bf16).unwrap();
         for layer in [&layout.layers[0], &layout.layers[4]] {
             let capacity = layer.rows_per_slot();
             assert!(layer.bind(0, 262144).is_err());
@@ -2678,7 +2678,7 @@ mod tests {
     fn restored_slot_matches_clean_cold_start_origin_rows_and_reachable_state() {
         let cfg = MlaDflashConfig::from_json(&config()).unwrap();
         for context in [262144, 1048576] {
-            let layout = cfg.cache_layout(3, context, MlaCacheFormat::Bf16).unwrap();
+            let layout = cfg.cache_layout(3, context, MlaKvLayout::Bf16).unwrap();
             for origin in (0..64).chain([4095, 4096, 4097, context - 16]) {
                 let mut restored = MlaDraftCacheState::new(layout.clone()).unwrap();
                 restored.reset(1, 0).unwrap();
@@ -2775,7 +2775,7 @@ mod tests {
     #[test]
     fn native_block_batches_chunk_concurrency_without_changing_positions_or_cache_rows() {
         let cfg = MlaDflashConfig::from_json(&config()).unwrap();
-        let layout = cfg.cache_layout(16, 262144, MlaCacheFormat::Bf16).unwrap();
+        let layout = cfg.cache_layout(16, 262144, MlaKvLayout::Bf16).unwrap();
         for layer in [&layout.layers[0], &layout.layers[4]] {
             for origin in 0..64 {
                 let requests = (0..16).map(|slot| MlaDraftCacheRequest { slot,
@@ -2819,7 +2819,7 @@ mod tests {
     #[test]
     fn native_block_batches_reject_bad_later_chunks_before_returning_metadata() {
         let cfg = MlaDflashConfig::from_json(&config()).unwrap();
-        let layer = &cfg.cache_layout(16, 262144, MlaCacheFormat::Bf16).unwrap().layers[0];
+        let layer = &cfg.cache_layout(16, 262144, MlaKvLayout::Bf16).unwrap().layers[0];
         let requests = (0..16).map(|slot| MlaDraftCacheRequest { slot, position: 4096, valid_from: 17 })
             .collect::<Vec<_>>();
         for defect in 0..5 {
@@ -2877,7 +2877,7 @@ mod tests {
             assert_eq!(bf16_weights.max_load_staging, 0);
             let fc_bf16_bytes = (cfg.taps.len() * cfg.mla.hidden * cfg.mla.hidden * 2) as u64;
             assert!(fc_bf16_bytes > step, "fixture must exceed STEP_BYTES to catch full-matrix overcharge");
-            for cache in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+            for cache in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
                 let partial = cfg.runtime_layout(Fp8Only, capacity, 8192, 16384, 188, 0, cache)?;
                 let complete = cfg.complete_fp8_runtime_layout(capacity, 8192, 16384, 188, 0, cache)?;
                 let bf16 = cfg.runtime_layout(Bf16Only, capacity, 8192, 16384, 188, 0, cache)?;
@@ -2893,7 +2893,7 @@ mod tests {
             let mut oversized = cfg;
             oversized.intermediate = (crate::shared::dense_read::STEP_BYTES / 32) + 128;
             assert!(oversized.weight_layout(Fp8Only).is_err());
-            assert!(oversized.runtime_layout(Fp8Only, capacity, 8192, 16384, 188, 0, MlaCacheFormat::Fp8).is_err());
+            assert!(oversized.runtime_layout(Fp8Only, capacity, 8192, 16384, 188, 0, MlaKvLayout::Fp8).is_err());
             assert!(oversized.weight_layout(Bf16Only).is_ok());
         }
         // BF16-only ML4 mtp_dspark stays at 0 B transient device staging.
@@ -2903,7 +2903,7 @@ mod tests {
             vocab: 204800, mask_token: 0, max_context: 1 << 20, windows: vec![Some(2048); 3],
             rotary: DsparkRotaryPlan { inv_freq: vec![1.; 32], attention_factor: 1., softmax_factor: 1. },
             kind: cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark, markov_rank: 512 };
-        let ml4_layout = ml4.runtime_layout(Bf16Only, GlmDraftCapacity::new(5, 1, 3)?, 1 << 20, 1 << 21, 188, 0, MlaCacheFormat::Fp8)?;
+        let ml4_layout = ml4.runtime_layout(Bf16Only, GlmDraftCapacity::new(5, 1, 3)?, 1 << 20, 1 << 21, 188, 0, MlaKvLayout::Fp8)?;
         assert_eq!(ml4_layout.weights().max_load_staging, 0);
         assert!(ml4.weight_layout(Fp8Only).is_err());
         Ok(())

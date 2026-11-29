@@ -50,7 +50,7 @@ pub(crate) struct EngineArgs {
     pub decode_lanes: u8,
     /// Shared GQA drafter-ring storage (independent of weight precision).
     #[arg(long, default_value = "fp8")]
-    pub draft_kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Checkpoint snapshot (XiaomiMiMo/MiMo-V2-Flash).
     #[arg(long)]
     pub snapshot: PathBuf,
@@ -83,11 +83,11 @@ pub(crate) struct EngineArgs {
     /// Full-attention KV record format: int8 (signed bytes with an FP32 scale
     /// `amax / 127` per 32 dims of each head's key and value: 0.56x the bytes of
     /// BF16) or bf16.
-    #[arg(long, value_enum, default_value_t = KvCacheArg::Int8, env = "CUTEAFD_MIMO_KV_CACHE")]
-    pub kv_cache: KvCacheArg,
+    #[arg(long, default_value = "int8", env = "CUTEAFD_MIMO_KV_CACHE", value_parser = full_kv_parser())]
+    pub kv_cache: cuteafd_core::MimoKvLayout,
     /// Sliding-attention and native-MTP ring format, independent of full KV.
-    #[arg(long, value_enum, default_value = "int8")]
-    pub swa_kv_cache: SwaKvCacheArg,
+    #[arg(long, default_value = "int8", value_parser = swa_kv_parser())]
+    pub swa_kv_cache: cuteafd_core::MimoKvLayout,
     /// Sequences with a sliding-window ring (0 derives from concurrency).
     #[arg(long, default_value_t = 0)]
     pub rings: usize,
@@ -430,8 +430,8 @@ mod draft_storage_tests {
 
     #[test]
     fn context_slots_do_not_widen_the_admitted_draft_batch() {
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
-        for (format, kv_cache) in [("bf16", Qwen4KvCache::Bf16), ("fp8", Qwen4KvCache::Fp8)] {
+        use cuteafd_core::GqaPlaneKvLayout;
+        for (format, kv_cache) in [("bf16", GqaPlaneKvLayout::Bf16), ("fp8", GqaPlaneKvLayout::Fp8)] {
             let args = args(&["--draft-representation", "fp8-only", "--draft-context-slots", "20",
                 "--draft-sequences", "16", "--draft-kv-cache", format]);
             assert_eq!(args.draft_capacity(8).unwrap(), MimoDraftCapacity {
@@ -693,13 +693,14 @@ mod source_format_tests {
 
     #[test]
     fn full_and_sliding_kv_select_independently_with_int8_swa_default() {
-        use cuteafd_loader::families::mimo_v2::{MimoKvCache, MimoKvFormats};
+        use cuteafd_loader::families::mimo_v2::MimoKvFormats;
+        use cuteafd_core::MimoKvLayout;
         let args = Command::try_parse_from(["mimo", "--snapshot", "/missing", "--native-lib", "/missing.so"])
             .unwrap().engine;
-        assert_eq!(args.kv_formats(), MimoKvFormats { full: MimoKvCache::Int8, sliding: MimoKvCache::Int8 });
+        assert_eq!(args.kv_formats(), MimoKvFormats { full: MimoKvLayout::Int8, sliding: MimoKvLayout::Int8 });
         assert_eq!(args.kv_formats(), MimoKvFormats::default());
-        for (full, full_format) in [("bf16", MimoKvCache::Bf16), ("int8", MimoKvCache::Int8)] {
-            for (swa, sliding) in [("bf16", MimoKvCache::Bf16), ("int8", MimoKvCache::Int8), ("fp8", MimoKvCache::Fp8)] {
+        for (full, full_format) in [("bf16", MimoKvLayout::Bf16), ("int8", MimoKvLayout::Int8)] {
+            for (swa, sliding) in [("bf16", MimoKvLayout::Bf16), ("int8", MimoKvLayout::Int8), ("fp8", MimoKvLayout::Fp8)] {
                 let args = Command::try_parse_from(["mimo", "--snapshot", "/missing", "--native-lib", "/missing.so",
                     "--kv-cache", full, "--swa-kv-cache", swa]).unwrap().engine;
                 assert_eq!(args.kv_formats(), MimoKvFormats { full: full_format, sliding });
@@ -811,36 +812,31 @@ mod source_format_tests {
 impl EngineArgs {
     fn kv_formats(&self) -> cuteafd_loader::families::mimo_v2::MimoKvFormats {
         cuteafd_loader::families::mimo_v2::MimoKvFormats {
-            full: self.kv_cache.into(), sliding: self.swa_kv_cache.into(),
+            full: self.kv_cache, sliding: self.swa_kv_cache,
         }
     }
 }
 
-/// Sliding-attention storage is independently measured before default changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum SwaKvCacheArg { Bf16, Int8, Fp8 }
-
-impl From<SwaKvCacheArg> for cuteafd_loader::families::mimo_v2::MimoKvCache {
-    fn from(value: SwaKvCacheArg) -> Self {
-        match value { SwaKvCacheArg::Bf16 => Self::Bf16, SwaKvCacheArg::Int8 => Self::Int8,
-            SwaKvCacheArg::Fp8 => Self::Fp8 }
+/// `--kv-cache`: full-attention records are int8 or bf16 (no full-attention FP8 programs).
+pub(crate) fn full_kv_cache(value: &str) -> Result<cuteafd_core::MimoKvLayout, String> {
+    use cuteafd_core::MimoKvLayout;
+    match value.parse::<MimoKvLayout>().map_err(|error| error.to_string())? {
+        layout @ (MimoKvLayout::Int8 | MimoKvLayout::Bf16) => Ok(layout),
+        MimoKvLayout::Fp8 => Err("MiMo full-attention KV cache must be int8 or bf16".into()),
     }
 }
 
-/// `--kv-cache` values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum KvCacheArg {
-    Int8,
-    Bf16,
+pub(crate) fn full_kv_parser() -> impl clap::builder::TypedValueParser<Value = cuteafd_core::MimoKvLayout> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PossibleValuesParser::new(["int8", "bf16"])
+        .map(|value| full_kv_cache(&value).expect("listed MiMo full-attention KV values resolve"))
 }
 
-impl From<KvCacheArg> for cuteafd_loader::families::mimo_v2::MimoKvCache {
-    fn from(value: KvCacheArg) -> Self {
-        match value {
-            KvCacheArg::Int8 => Self::Int8,
-            KvCacheArg::Bf16 => Self::Bf16,
-        }
-    }
+/// `--swa-kv-cache`: sliding and native-MTP rings, measured independently before default changes.
+pub(crate) fn swa_kv_parser() -> impl clap::builder::TypedValueParser<Value = cuteafd_core::MimoKvLayout> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PossibleValuesParser::new(["bf16", "int8", "fp8"])
+        .map(|value| value.parse().expect("listed MiMo sliding KV values resolve"))
 }
 
 #[derive(Debug, clap::Args)]

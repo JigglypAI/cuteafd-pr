@@ -110,7 +110,7 @@ fn physical(fixed: &mut Vec<Demand>, backings: &mut Vec<GranularityBacking>, ran
 /// FP8 plane alignment can make head splits larger than whole-layer records.
 /// The domain must cover either layout, before the owner cut is selected.
 fn pool_unit_lower_bound(cfg: &Config, ranks: usize, context: u64, depth: usize,
-    rows: u64, step: u64, format: crate::families::qwen4::Qwen4KvCache) -> Result<u64> {
+    rows: u64, step: u64, format: cuteafd_core::GqaPlaneKvLayout) -> Result<u64> {
     (1..=ranks).map(|count| {
         let cache = Step5CacheLayout::new(cfg, count, context, depth, rows, step, format)?;
         checked_sum(cache.geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes))
@@ -162,7 +162,7 @@ mod physical_pool_tests {
         let ownership = ExecutionOwnership::for_modes(&cfg, 2, &modes, HopSpec {
             storage: HopStorage::ReceiveSlots, row_bytes: 4096 * 4, rows: 64, lanes: 1,
             entry_gpu: 0, head_gpu: 0, terminal: TerminalHome::AttentionOwner })?;
-        for format in [crate::families::qwen4::Qwen4KvCache::Bf16, crate::families::qwen4::Qwen4KvCache::Fp8] {
+        for format in [cuteafd_core::GqaPlaneKvLayout::Bf16, cuteafd_core::GqaPlaneKvLayout::Fp8] {
             let minimum = pool_unit_lower_bound(&cfg, 2, 262_144, 0, 64, 64, format)?;
             let whole = Step5CacheLayout::for_execution(&cfg, &ownership, 262_144, 0, 64, 64, format)?;
             let split = Step5CacheLayout::new(&cfg, 2, 262_144, 0, 64, 64, format)?;

@@ -193,7 +193,7 @@ pub(super) fn layout(
         inputs.target.execution_arena().map_or(0, |a| a.views().len()),
         cfg.global_cache_slots().len(),
         cfg.global_cache_slots(),
-        opts.inkling_kv.name(),
+        opts.inkling_kv.label(),
         placed.pool_tokens,
         shape.rows,
         shape.waves,

@@ -191,7 +191,7 @@ fn gqa_layout(representation: crate::families::glm5::draft_representation::GlmDr
         mask_token: 0, rank: 256, taps: vec![0, 1], vocab: 64, window: 2048,
         row_window: false, sample_from_anchor: false, post_selector_softcap: None };
     GlmDflashPhysicalLayout::new(&cfg, representation, GlmDraftCapacity::new(20, 16, cfg.block).unwrap(),
-        188, 0, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap()
+        188, 0, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap()
 }
 
 #[test]
@@ -205,7 +205,7 @@ fn packed_draft_is_charged_once_during_push_target_load() {
     for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
         let layout = GlmDflashPhysicalLayout::new(&draft, representation,
             GlmDraftCapacity::new(20, 16, draft.block).unwrap(), 188, 0,
-            crate::families::qwen4::Qwen4KvCache::Bf16).unwrap();
+            cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
         let mut facts = DraftFacts::from_gqa(&layout).unwrap();
         let old = facts.weights.iter().map(|owner| owner.weights.0).sum::<u64>();
         facts.pack_arena(gqa_arena_requests(&draft, representation, 0, 1).unwrap()).unwrap();
@@ -343,7 +343,7 @@ fn ml4_draft_facts_preserve_native_owners_and_share_the_library_upload_bank() {
         rotary: DsparkRotaryPlan { inv_freq: vec![1.; 32], attention_factor: 1., softmax_factor: 1. },
         kind: cuteafd_core::coordinator_programs::MlaDraftKind::Ml4Dspark, markov_rank: 512 };
     let layout = cfg.runtime_layout(Bf16Only, GlmDraftCapacity::new(20, 16, 3).unwrap(),
-        1 << 20, 1 << 21, 188, 0, cuteafd_core::MlaCacheFormat::Fp8).unwrap();
+        1 << 20, 1 << 21, 188, 0, cuteafd_core::MlaKvLayout::Fp8).unwrap();
     let facts = DraftFacts::ml4(&layout).unwrap();
     let retained = layout.owners().iter().filter(|owner| !layout.is_immutable_buffer(&owner.id)
         && !owner.on_use && owner.shared_key.as_deref() != Some("library/sync-h2d")).collect::<Vec<_>>();
@@ -388,8 +388,8 @@ fn ml4_tp2_draft_facts_split_arenas_charge_standalone_tails_and_omit_bridge() {
         kind: cuteafd_core::coordinator_programs::MlaDraftKind::Ml4DsparkTp2, markov_rank: 512 };
     let cap = GlmDraftCapacity::new(20, 16, 3).unwrap();
     let layouts = [
-        cfg.ml4_tp2_runtime_layout(0, cap, 1 << 20, 1 << 20, 188, cuteafd_core::MlaCacheFormat::Fp8).unwrap(),
-        cfg.ml4_tp2_runtime_layout(1, cap, 1 << 20, 1 << 20, 188, cuteafd_core::MlaCacheFormat::Fp8).unwrap(),
+        cfg.ml4_tp2_runtime_layout(0, cap, 1 << 20, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap(),
+        cfg.ml4_tp2_runtime_layout(1, cap, 1 << 20, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap(),
     ];
     let facts = DraftFacts::ml4_tp2(&layouts).unwrap().with_window_marks(16 * 1024 * 1024);
     assert!(facts.is_tp2());
@@ -452,13 +452,13 @@ fn tp2_gqa_draft_splits_arenas_charges_standalone_tails_and_balances_embedding()
     let capacity = GlmDraftCapacity::new(20, 16, draft_cfg.block).unwrap();
     for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
         let facts = DraftFacts::gqa_tp2(draft_dir.path(), representation, capacity, 188, 0,
-            crate::families::qwen4::Qwen4KvCache::Fp8).unwrap();
+            cuteafd_core::GqaPlaneKvLayout::Fp8).unwrap();
         assert!(facts.is_tp2());
         assert!(facts.homes(2).is_empty());
         assert!(facts.weights.is_empty());
         let expected_ranks = [0usize, 1].map(|rank| GlmDflashPhysicalLayout::read_tp(
             draft_dir.path(), representation, capacity, 188, 0,
-            crate::families::qwen4::Qwen4KvCache::Fp8, rank, 2).unwrap());
+            cuteafd_core::GqaPlaneKvLayout::Fp8, rank, 2).unwrap());
         let mut input = production_input(&cfg, 2, 2, PrefillShape { rows: 128, waves: 3 });
         input.target = TargetFacts::checkpoint(&checkpoint, cfg.layers, 2, None, false,
             &[EmbeddingHome::Device(0), EmbeddingHome::Device(1)], None).unwrap();

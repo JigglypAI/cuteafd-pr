@@ -187,7 +187,7 @@ pub struct RuntimeInputs {
     pub resident_weight_limit: Option<ResidentWeights>,
     /// Requested Spark reply formats; admission resolves and records both phases.
     pub spark_reply_formats: cuteafd_core::spark_reply::SparkReplyFormats,
-    pub kv_format: crate::families::qwen4::Qwen4KvCache,
+    pub kv_format: cuteafd_core::GqaPlaneKvLayout,
     pub inventory: Inventory,
     /// Span rows: every per-call plane's rows (`waves` units).
     pub rows: usize,
@@ -658,7 +658,7 @@ mod tests {
     fn inputs(ranks: usize) -> RuntimeInputs {
         RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: crate::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::placement::planner::serving::BlasHead::TensorLt,
             host: Default::default(), resident_weight_limit: None, spark_reply_formats: Default::default(),
-                kv_format: crate::families::qwen4::Qwen4KvCache::Bf16,
+                kv_format: cuteafd_core::GqaPlaneKvLayout::Bf16,
             waves: 1, unit: 0,
             inventory: Inventory {
                 gpus: vec![
@@ -906,7 +906,7 @@ mod tests {
         inputs.context = EXTENT;
         inputs.serving_context = crate::placement::planner::Context::pinned(EXTENT);
         inputs.inventory.spark_ranks = 6;
-        inputs.kv_format = crate::families::qwen4::Qwen4KvCache::Fp8;
+        inputs.kv_format = cuteafd_core::GqaPlaneKvLayout::Fp8;
         let mut recipes = Vec::new();
         for boundary in [0, 48, 92] {
             let owners = (0..cfg.layers).map(|layer| u8::from(layer >= boundary)).collect::<Vec<_>>();
@@ -941,7 +941,7 @@ mod tests {
         inputs.context = EXTENT;
         inputs.serving_context = crate::placement::planner::Context::pinned(EXTENT);
         inputs.inventory.spark_ranks = 6;
-        inputs.kv_format = crate::families::qwen4::Qwen4KvCache::Fp8;
+        inputs.kv_format = cuteafd_core::GqaPlaneKvLayout::Fp8;
         let groups = cfg.full[..cfg.layers].iter().map(|&full| (full, None)).collect::<Vec<_>>();
         let mut recipes = Vec::new();
         for boundary in attention::owner_boundaries(&groups, false) {
@@ -1091,8 +1091,8 @@ mod tests {
     #[test]
     fn predictor_owners_on_the_head_gpu_move_csa_off_it() -> Result<()> {
         let cfg = config();
-        for format in [crate::families::qwen4::Qwen4KvCache::Bf16,
-            crate::families::qwen4::Qwen4KvCache::Fp8] {
+        for format in [cuteafd_core::GqaPlaneKvLayout::Bf16,
+            cuteafd_core::GqaPlaneKvLayout::Fp8] {
             let mut inputs = inputs(2);
             inputs.kv_format = format;
             inputs.requested_pool = None;
@@ -1485,7 +1485,7 @@ mod tests {
         input.context = EXTENT;
         input.serving_context = crate::placement::planner::Context::automatic(EXTENT);
         input.requested_pool = None;
-        input.kv_format = crate::families::qwen4::Qwen4KvCache::Fp8;
+        input.kv_format = cuteafd_core::GqaPlaneKvLayout::Fp8;
         let probe = run(&input)?;
         let location = crate::placement::planner::Location::coordinator(0);
         let phase = probe.solved.phases.iter().find(|phase| phase.phase ==

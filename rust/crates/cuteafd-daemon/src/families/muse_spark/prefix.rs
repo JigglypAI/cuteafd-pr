@@ -51,11 +51,11 @@ impl crate::shared::qwen::scheduler::Placement for Placement {
 
 /// Bytes of one mark summed over the coordinator ranks (each keeps its KV heads).
 pub(crate) fn mark_bytes(cfg: &MuseSparkConfig, ranks: usize) -> Result<usize> {
-    mark_bytes_with_format(cfg, ranks, Default::default())
+    mark_bytes_with_format(cfg, ranks, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV)
 }
 
 pub(crate) fn mark_bytes_with_format(cfg: &MuseSparkConfig, ranks: usize,
-    format: cuteafd_loader::families::muse_spark::cache::MuseKvCache) -> Result<usize> {
+    format: cuteafd_core::GqaRowKvLayout) -> Result<usize> {
     let cache = MuseCacheLayout::with_format(cfg, ranks, format)?;
     Ok(usize::try_from(MuseStateLayout::new(cfg, &cache, 1)?.mark_bytes())? * ranks)
 }
@@ -143,7 +143,7 @@ impl<'r, 'a> MusePrefix<'r, 'a> {
 impl PrefixFamily for MusePrefix<'_, '_> {
     type Placement = Placement;
 
-    fn record_format(&self) -> &'static str { self.ranks[0].kv.format.record_format() }
+    fn record_format(&self) -> &'static str { cuteafd_loader::families::muse_spark::cache::record_format(self.ranks[0].kv.format) }
 
     fn layout(&self) -> FamilyLayout {
         FamilyLayout { page_rows: PAGE_ROWS as usize, pages: self.pages, page_bytes: self.page_bytes(),
@@ -321,8 +321,8 @@ mod tests {
         use cuteafd_loader::families::muse_spark::{cache::{MuseCacheLayout, MuseStateLayout}, MuseSparkConfig};
         let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
         for (ranks, format) in [1usize, 2].into_iter().flat_map(|ranks|
-            [cuteafd_loader::families::muse_spark::cache::MuseKvCache::Bf16,
-             cuteafd_loader::families::muse_spark::cache::MuseKvCache::Fp8].into_iter().map(move |format| (ranks, format))) {
+            [cuteafd_core::GqaRowKvLayout::Bf16,
+             cuteafd_core::GqaRowKvLayout::Fp8].into_iter().map(move |format| (ranks, format))) {
             let state = MuseStateLayout::new(&cfg, &MuseCacheLayout::with_format(&cfg, ranks, format)?, 16)?;
             let aggregate = cuteafd_loader::placement::families::muse_spark::mark_bytes_with_format(&cfg, 1, format);
             assert_eq!(state.mark_bytes(), aggregate / ranks as u64, "ranks {ranks} {format:?}");

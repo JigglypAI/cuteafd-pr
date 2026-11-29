@@ -169,13 +169,13 @@ impl<'a> TargetChain<'a> {
         rows: usize,
         available: u64,
         reservations: &[u64],
-        kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache,
+        kv_format: cuteafd_core::GqaPlaneKvLayout,
     ) -> Result<Self> {
         Self::load_with_head(device, programs, checkpoint, count, rows, available, reservations, kv_format, false)
     }
     pub(super) fn load_with_head(device: Device<'a>, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         count: usize, rows: usize, available: u64, reservations: &[u64],
-        kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache, head: bool) -> Result<Self> {
+        kv_format: cuteafd_core::GqaPlaneKvLayout, head: bool) -> Result<Self> {
         let (bytes, routed) = Self::plan(programs, checkpoint, count, rows, head)?;
         let contract = CoordinatorContract::from_checkpoint(checkpoint)?;
         let total = reservations
@@ -838,7 +838,7 @@ mod tests {
             &[
                 cache.borrow().bytes() as u64,
                 staging.allocation_bytes() as u64,
-            ], cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)?;
+            ], cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         let input = Allocation::new(device, 64 * H * 4, crate::shared::memory::TEST)?;
         let read = |buffer, bytes| {
             let mut result = vec![0; bytes];

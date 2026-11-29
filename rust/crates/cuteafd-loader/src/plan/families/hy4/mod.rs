@@ -625,7 +625,6 @@ impl FamilyModel for Model {
         options: crate::serving_capacity::CacheOptions,
     ) -> Result<Option<crate::serving_capacity::FamilyCacheGeometry>, crate::serving_capacity::CacheGeometryError> {
         use crate::families::hy4::execution::CacheLayout;
-        use crate::families::hy4::Hy4KvCache;
         use crate::families::hy4_common::PAGE_ROWS;
         use crate::placement::{families::hy4 as placement_hy4, AttentionPlacement, LayerMode};
         use crate::serving_capacity::{
@@ -651,10 +650,7 @@ impl FamilyModel for Model {
                 what: "unsupported attention placement",
             })?;
         let modes = placement_hy4::layer_modes(&self.cfg, gpus, attention);
-        let kv_format = match options.mla_kv {
-            cuteafd_core::MlaCacheFormat::Bf16 => Hy4KvCache::Bf16,
-            cuteafd_core::MlaCacheFormat::Fp8 => Hy4KvCache::Fp8,
-        };
+        let kv_format = options.mla_kv;
         let context_split = modes.iter().any(|m| *m == LayerMode::ContextSplit);
         let logical_unit_rows = if context_split {
             2 * PAGE_ROWS as u64

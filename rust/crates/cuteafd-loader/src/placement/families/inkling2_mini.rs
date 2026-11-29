@@ -17,11 +17,8 @@ use super::super::{
     ResidentWeights, TerminalHome,
 };
 use crate::families::inkling2::execution::SequenceLayout;
-use crate::families::inkling2_mini::{
-    execution::MiniUnitLayout,
-    weight_layout::{MiniLayerExperts, MiniTargetWeights},
-    Inkling2MiniConfig, InklingKvCache,
-};
+use crate::families::inkling2_mini::{execution::MiniUnitLayout, weight_layout::{MiniLayerExperts, MiniTargetWeights}, Inkling2MiniConfig};
+use cuteafd_core::GqaRowKvLayout;
 use crate::serving_capacity::WeightArenaLayout;
 use cuteafd_core::memory_layout::{Category, MemoryKind};
 
@@ -74,7 +71,7 @@ pub type Vision = crate::placement::still_encoder::StillEncoder;
 #[derive(Debug, Clone)]
 pub struct MiniInputs {
     pub cfg: Inkling2MiniConfig,
-    pub kv_format: InklingKvCache,
+    pub kv_format: GqaRowKvLayout,
     pub context: Context,
     pub pool: crate::placement::PoolPolicy,
     pub prefill: PrefillShape,

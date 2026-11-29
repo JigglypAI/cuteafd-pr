@@ -64,7 +64,7 @@ pub(super) struct ContextRank<'a> {
     commit: Vec<Dev<'a>>,
     /// The staging view's pool-page map: page `j` is logical page `j` (`glmf_index_expand`).
     identity: Dev<'a>,
-    /// Two layer-parity views: `[units, 256 x 528]` records, then `[units, 64 x 132]` pool keys.
+    /// Two layer-parity views: `[units, 256 x RECORD_BYTES]` records, then `[units, 64 x 132]` pool keys.
     staging: [Dev<'a>; 2],
 }
 

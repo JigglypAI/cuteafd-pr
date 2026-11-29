@@ -3,7 +3,7 @@
 use crate::programs::{Program, ProgramSpec, Programs, Scalar};
 use crate::CuteafdDeviceBuffer as Buffer;
 use std::ffi::c_void;
-use cuteafd_core::MlaCacheFormat;
+use cuteafd_core::MlaKvLayout;
 use thiserror::Error;
 
 pub const MLA_RECORD_BYTES: usize = 1152;
@@ -57,11 +57,11 @@ pub struct KimiMla<'a> {
     producer: Program<'a>, attention: Program<'a>, output: Program<'a>,
     heads: usize, rows: usize, context: usize, splits: usize,
     scratch: [usize; 3],
-    cache_format: MlaCacheFormat,
+    cache_format: MlaKvLayout,
 }
 
 impl<'a> KimiMla<'a> {
-    pub fn load(programs: &'a Programs<'a>, heads: usize, rows: usize, mode: KimiMlaMode, cache_format: MlaCacheFormat) -> Result<Self> {
+    pub fn load(programs: &'a Programs<'a>, heads: usize, rows: usize, mode: KimiMlaMode, cache_format: MlaKvLayout) -> Result<Self> {
         if !matches!(heads, 48 | 96) || !(1..=4096).contains(&rows) {
             return Err(KimiMlaError::Invalid("head/row geometry"));
         }
@@ -165,12 +165,12 @@ impl<'a> KimiMla<'a> {
 /// program. The shared lane inserts index production and selection between them.
 pub struct KimiMlaProjection<'a> {
     producer: Program<'a>, output: Program<'a>,
-    heads: usize, rows: usize, scratch: [usize; 2], cache_format: MlaCacheFormat,
+    heads: usize, rows: usize, scratch: [usize; 2], cache_format: MlaKvLayout,
 }
 
 impl<'a> KimiMlaProjection<'a> {
     pub fn load_k31(programs: &'a Programs<'a>, heads: usize, rows: usize,
-        cache_format: MlaCacheFormat) -> Result<Self> {
+        cache_format: MlaKvLayout) -> Result<Self> {
         let suffix = if heads == 48 { "" } else { "_h96" };
         let cache = cache_format.program_suffix();
         let producer = programs.program(&format!("kimik31_mla_producer{suffix}{cache}_m{rows}"), PRODUCER)?;
@@ -212,7 +212,7 @@ impl<'a> KimiMlaProjection<'a> {
 }
 
 fn validate_k31_projection_manifest(specs: [&ProgramSpec; 2], heads: usize, rows: usize,
-    format: MlaCacheFormat) -> Result<[usize; 2]> {
+    format: MlaKvLayout) -> Result<[usize; 2]> {
     if !matches!(heads, 48 | 96) || !(1..=4096).contains(&rows) {
         return Err(KimiMlaError::Invalid("K3.1 projection head/row geometry"));
     }
@@ -504,10 +504,10 @@ pub struct KimiSparseBatch {
 /// emits natural-log LSE; Context partials emit base2 for the shared peer combine.
 pub struct KimiSparseMla<'a> {
     program: Program<'a>, heads: usize, rows: usize, partial: bool,
-    scratch: usize, row_chunk_size: usize, format: MlaCacheFormat,
+    scratch: usize, row_chunk_size: usize, format: MlaKvLayout,
 }
 impl<'a> KimiSparseMla<'a> {
-    pub fn load(programs: &'a Programs<'a>, heads: usize, rows: usize, format: MlaCacheFormat,
+    pub fn load(programs: &'a Programs<'a>, heads: usize, rows: usize, format: MlaKvLayout,
         context_head_begin: Option<usize>) -> Result<Self> {
         let suffix = format.program_suffix();
         let name = if let Some(begin) = context_head_begin {
@@ -570,7 +570,7 @@ impl<'a> KimiSparseMla<'a> {
 }
 
 fn validate_sparse_batch(b: KimiSparseBatch, heads: usize, rows: usize, partial: bool,
-    scratch: usize, format: MlaCacheFormat) -> Result<()> {
+    scratch: usize, format: MlaKvLayout) -> Result<()> {
     if b.rows == 0 || b.rows > rows || b.cache_tokens == 0 || b.cache_tokens > i32::MAX as usize {
         return Err(KimiMlaError::Invalid("selected MLA batch/cache geometry"));
     }
@@ -583,7 +583,7 @@ fn validate_sparse_batch(b: KimiSparseBatch, heads: usize, rows: usize, partial:
         (b.lse, b.rows * output_heads * 4), (b.scratch, scratch)], 5..8, b.query.device_id)
 }
 
-fn validate_sparse_manifest(spec: &ProgramSpec, heads: usize, rows: usize, format: MlaCacheFormat,
+fn validate_sparse_manifest(spec: &ProgramSpec, heads: usize, rows: usize, format: MlaKvLayout,
     begin: Option<usize>) -> Result<usize> {
     let g = &spec.geometry;
     let partial = begin.is_some();
@@ -711,7 +711,7 @@ pub struct KimiMlaPartialBatch {
 
 impl<'a> KimiMlaPartial<'a> {
     pub fn load(programs: &'a Programs<'a>, name: &str, head_begin: usize, rows: usize,
-        format: MlaCacheFormat) -> Result<Self> {
+        format: MlaKvLayout) -> Result<Self> {
         let program = programs.program(name, &["query", "kv_cache", "page_table", "cache_seqlens",
             "cu_seqlens_q", "attn", "lse", "scratch", "active_splits"])?;
         let (context, scratch) = validate_partial_manifest(program.spec(), head_begin, rows, format)?;
@@ -758,7 +758,7 @@ impl<'a> KimiMlaPartial<'a> {
     }
 }
 
-fn validate_partial_manifest(spec: &ProgramSpec, begin: usize, rows: usize, format: MlaCacheFormat)
+fn validate_partial_manifest(spec: &ProgramSpec, begin: usize, rows: usize, format: MlaKvLayout)
     -> Result<(usize, usize)> {
     let g = &spec.geometry;
     if !matches!(begin, 0 | 48) || !(1..=4096).contains(&rows)
@@ -787,7 +787,7 @@ fn validate_partial_manifest(spec: &ProgramSpec, begin: usize, rows: usize, form
     Ok((context, scratch))
 }
 
-fn validate_manifest(specs: [&ProgramSpec; 3], heads: usize, rows: usize, mode: KimiMlaMode, cache_format: MlaCacheFormat)
+fn validate_manifest(specs: [&ProgramSpec; 3], heads: usize, rows: usize, mode: KimiMlaMode, cache_format: MlaKvLayout)
     -> Result<(usize, usize, [usize; 3])> {
     for (i, spec) in specs.iter().enumerate() {
         let geometry = &spec.geometry;
@@ -1766,7 +1766,7 @@ mod tests {
     #[test]
     fn k31_native_mla_projection_requires_variant_epsilon_and_exact_seam_abi() {
         for heads in [48, 96] { for rows in [64, 4096] {
-            for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+            for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
                 let entries = specs(heads, rows, KimiMlaMode::Decode);
                 let mut seams = [entries[0].clone(), entries[2].clone()];
                 for (i, spec) in seams.iter_mut().enumerate() {
@@ -1924,7 +1924,7 @@ mod tests {
 
     #[test]
     fn k31_selected_mla_manifest_separates_final_and_peer_lse_units() {
-        for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             for (heads, begin) in [(48, None), (96, None), (96, Some(0)), (96, Some(48))] {
                 let rows = 64;
                 let n = rows * if begin.is_some() { 48 } else { heads } * 16;
@@ -1991,7 +1991,7 @@ mod tests {
             let rows = spec.capacity_rows as usize;
             let begin = spec.geometry.get("head_begin").map(|value| value.as_u64().unwrap() as usize);
             let format = match spec.geometry["kv_cache"].as_str().unwrap() {
-                "bf16" => MlaCacheFormat::Bf16, "fp8" => MlaCacheFormat::Fp8,
+                "bf16" => MlaKvLayout::Bf16, "fp8" => MlaKvLayout::Fp8,
                 other => panic!("unexpected cache format {other}"),
             };
             validate_sparse_manifest(&spec, heads, rows, format, begin).unwrap();
@@ -2014,17 +2014,17 @@ mod tests {
                 let b = KimiSparseBatch { rows, cache_tokens: 128, query: buffer(1), cache: buffer(2),
                     indices: buffer(3), lengths: buffer(4), query_offsets: buffer(5), output: buffer(6),
                     lse: buffer(7), scratch: Buffer { bytes: scratch, ..buffer(8) } };
-                validate_sparse_batch(b, heads, 4096, false, scratch, MlaCacheFormat::Fp8).unwrap();
+                validate_sparse_batch(b, heads, 4096, false, scratch, MlaKvLayout::Fp8).unwrap();
                 let short = KimiSparseBatch { scratch: Buffer { bytes: scratch - 1, ..b.scratch }, ..b };
-                assert!(validate_sparse_batch(short, heads, 4096, false, scratch, MlaCacheFormat::Fp8).is_err());
+                assert!(validate_sparse_batch(short, heads, 4096, false, scratch, MlaKvLayout::Fp8).is_err());
                 if heads == 48 {
                     let wider = KimiSparseMla::scratch_bytes_for(rows, 96, false).unwrap();
-                    assert!(validate_sparse_batch(b, 96, 4096, false, wider, MlaCacheFormat::Fp8).is_err());
+                    assert!(validate_sparse_batch(b, 96, 4096, false, wider, MlaKvLayout::Fp8).is_err());
                 }
                 if rows < 4096 {
                     let next = KimiSparseBatch { rows: rows + 1, ..b };
                     let needed = KimiSparseMla::scratch_bytes_for(rows + 1, heads, false).unwrap();
-                    assert!(validate_sparse_batch(next, heads, 4096, false, needed, MlaCacheFormat::Fp8).is_err());
+                    assert!(validate_sparse_batch(next, heads, 4096, false, needed, MlaKvLayout::Fp8).is_err());
                 }
             }
         }
@@ -2039,7 +2039,7 @@ mod tests {
         let b = KimiSparseBatch { rows: 17, cache_tokens: 128, query: buffer(1), cache: buffer(2),
             indices: buffer(3), lengths: buffer(4), query_offsets: buffer(5),
             output: buffer(6), lse: buffer(7), scratch: buffer(8) };
-        for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             for (heads, partial) in [(48, false), (96, false), (96, true)] {
                 let check = |b| validate_sparse_batch(b, heads, 64, partial, 4096, format);
                 check(b).unwrap();
@@ -2188,7 +2188,7 @@ mod tests {
 
     #[test]
     fn context_partial_manifest_rejects_lse_base_and_owned_traversal_drift() {
-        for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             for begin in [0, 48] {
                 let mut spec = specs(96, 64, KimiMlaMode::Decode)[1].clone();
                 spec.scalar_kinds = b"il".to_vec();
@@ -2229,24 +2229,24 @@ mod tests {
         for heads in [48, 96] {
             for mode in [KimiMlaMode::Decode, KimiMlaMode::Verify, KimiMlaMode::Extend] {
                 let entries = specs(heads, 64, mode);
-                assert!(validate_manifest(entries.each_ref(), heads, 64, mode, MlaCacheFormat::Bf16).is_ok());
+                assert!(validate_manifest(entries.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_ok());
                 for index in 0..3 {
                     for (key, bad) in [("heads", serde_json::json!(32)), ("hidden", serde_json::json!(4096)),
                         ("page_rows", serde_json::json!(128)), ("norm_eps", serde_json::json!(1e-5))] {
                         let mut wrong = entries.clone(); wrong[index].geometry[key] = bad;
-                        assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaCacheFormat::Bf16).is_err());
+                        assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
                     }
                     let mut wrong = entries.clone(); wrong[index].scratch.clear();
-                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaCacheFormat::Bf16).is_err());
+                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
                     let mut wrong = entries.clone(); wrong[index].scalar_kinds = b"iii".to_vec();
-                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaCacheFormat::Bf16).is_err());
+                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
                     let mut wrong = entries.clone(); wrong[index].capacity_rows = 4096;
-                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaCacheFormat::Bf16).is_err());
+                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
                 }
                 for (key, bad) in [("max_context", serde_json::json!(0)), ("num_splits", serde_json::json!(0)),
                     ("chunks_per_split", serde_json::json!(1)), ("mode", serde_json::json!("wrong"))] {
                     let mut wrong = entries.clone(); wrong[1].geometry[key] = bad;
-                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaCacheFormat::Bf16).is_err());
+                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
                 }
             }
         }
@@ -2258,12 +2258,12 @@ mod tests {
             for mode in [KimiMlaMode::Decode, KimiMlaMode::Verify, KimiMlaMode::Extend] {
                 let mut compact = specs(heads, 64, mode);
                 for spec in &mut compact[..2] { spec.geometry["kv_cache"] = "fp8".into(); }
-                assert!(validate_manifest(compact.each_ref(), heads, 64, mode, MlaCacheFormat::Fp8).is_ok());
-                assert!(validate_manifest(compact.each_ref(), heads, 64, mode, MlaCacheFormat::Bf16).is_err());
+                assert!(validate_manifest(compact.each_ref(), heads, 64, mode, MlaKvLayout::Fp8).is_ok());
+                assert!(validate_manifest(compact.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
                 for index in 0..2 {
                     let mut mixed = compact.clone();
                     mixed[index].geometry["kv_cache"] = "bf16".into();
-                    assert!(validate_manifest(mixed.each_ref(), heads, 64, mode, MlaCacheFormat::Fp8).is_err());
+                    assert!(validate_manifest(mixed.each_ref(), heads, 64, mode, MlaKvLayout::Fp8).is_err());
                 }
             }
         }

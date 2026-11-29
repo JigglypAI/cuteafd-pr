@@ -215,7 +215,7 @@ impl<'a> InklingPrefix<'a> {
 }
 impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
     type Placement = Placement;
-    fn record_format(&self) -> &'static str { self.bank.layout.kv_format.record_format() }
+    fn record_format(&self) -> &'static str { cuteafd_loader::families::inkling2::record_format(self.bank.layout.kv_format) }
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
         use cuteafd_engine::prefix::{FamilyLayout, MarkStore, ReuseRule};
         FamilyLayout { page_rows: 64, pages: self.bank.layout.pool_pages,
@@ -534,15 +534,15 @@ mod tests {
 
     #[test]
     fn persistent_cache_marks_copy_exact_bytes_and_fence_only_registered_readers() -> Result<()> {
-        cache_mark_oracle(cuteafd_loader::families::inkling2::InklingKvCache::Bf16)
+        cache_mark_oracle(cuteafd_core::GqaRowKvLayout::Bf16)
     }
 
     #[test]
     fn fp8_cache_marks_and_tail_scales_restore_byte_exactly() -> Result<()> {
-        cache_mark_oracle(cuteafd_loader::families::inkling2::InklingKvCache::Fp8)
+        cache_mark_oracle(cuteafd_core::GqaRowKvLayout::Fp8)
     }
 
-    fn cache_mark_oracle(format: cuteafd_loader::families::inkling2::InklingKvCache) -> Result<()> {
+    fn cache_mark_oracle(format: cuteafd_core::GqaRowKvLayout) -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;

@@ -336,13 +336,13 @@ impl PrefixFamily<SnapshotMeta> for KimiPrefix<'_> {
     fn record_format(&self) -> &'static str {
         if self.0.cfg.dsa.is_some() {
             return match self.0.mla[0].format() {
-                cuteafd_core::MlaCacheFormat::Bf16 => "kimi_k31_bf16_mla_e4m3_pow2_index_v1",
-                cuteafd_core::MlaCacheFormat::Fp8 => "kimi_k31_fp8_mla_e4m3_pow2_index_v1",
+                cuteafd_core::MlaKvLayout::Bf16 => "kimi_k31_bf16_mla_e4m3_pow2_index_v1",
+                cuteafd_core::MlaKvLayout::Fp8 => "kimi_k31_fp8_mla_e4m3_pow2_index_v1",
             };
         }
         match self.0.mla[0].format() {
-            cuteafd_core::MlaCacheFormat::Bf16 => "kimi_k3_bf16_mla_tp2_kda_f32_v1",
-            cuteafd_core::MlaCacheFormat::Fp8 => "kimi_k3_ds_fp8_mla_tp2_kda_f32_v1",
+            cuteafd_core::MlaKvLayout::Bf16 => "kimi_k3_bf16_mla_tp2_kda_f32_v1",
+            cuteafd_core::MlaKvLayout::Fp8 => "kimi_k3_ds_fp8_mla_tp2_kda_f32_v1",
         }
     }
     fn layout(&self) -> FamilyLayout { self.0.layout }
@@ -489,7 +489,7 @@ mod tests {
         let model = family::detect(&checkpoint).context("Kimi family")?.open(&checkpoint)?;
         let cfg = KimiK3Config::from_hf(&checkpoint.config)?;
         for (attention, cache_format) in [AttentionPlacement::Layers, AttentionPlacement::Heads].into_iter()
-            .flat_map(|attention| [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8]
+            .flat_map(|attention| [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8]
                 .map(|format| (attention, format))) {
             let planned = model.cache_geometry(CacheOptions { coordinator_ranks: 2, mla_kv: cache_format,
                 attention_placement: Some(attention), ..Default::default() })?.context("host layout")?;
@@ -538,7 +538,7 @@ mod tests {
         for (ranks, attention, context, cache_format) in [
             (1, AttentionPlacement::Layers, 262_144), (2, AttentionPlacement::Layers, 262_144),
             (2, AttentionPlacement::Heads, 524_288), (2, AttentionPlacement::Context, 1_048_576)].into_iter()
-            .flat_map(|(ranks, attention, context)| [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8]
+            .flat_map(|(ranks, attention, context)| [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8]
                 .map(|format| (ranks, attention, context, format))) {
             let fixture = if indexer { Fixture::build_for_tests()? } else { Fixture::build()? };
             let library = fixture.load()?;
@@ -748,7 +748,7 @@ mod tests {
     fn exact_page_adapter(indexer: bool) -> Result<()> {
         for (attention, cache_format) in [AttentionPlacement::Layers, AttentionPlacement::Heads,
             AttentionPlacement::Context].into_iter()
-            .flat_map(|attention| [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8]
+            .flat_map(|attention| [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8]
                 .map(|format| (attention, format))) {
             let fixture = if indexer { Fixture::build_for_tests()? } else { Fixture::build()? };
             let library = fixture.load()?;
@@ -939,7 +939,7 @@ mod tests {
         cfg.dense.truncate(3);
         let mut inputs = super::super::admission::tests::inputs(&cfg);
         inputs.attention = Some(AttentionPlacement::Layers);
-        inputs.cache_format = cuteafd_core::MlaCacheFormat::Bf16;
+        inputs.cache_format = cuteafd_core::MlaKvLayout::Bf16;
         inputs.serving_context = cuteafd_loader::placement::planner::Context::pinned(context as u64);
         let unit = cuteafd_loader::families::kimi_k3::allocation::prefill_shape_with(
             inputs.rows, inputs.waves, inputs.unit_rows)?.unit_rows as usize;
@@ -961,7 +961,7 @@ mod tests {
         let kda = super::super::state::KdaLayout::for_ranks(&cfg, 3, 1, 2, 1)?
             .allocate(device, readers.clone())?;
         let mla = super::super::mla::CacheLayout::for_ranks(&cfg, &placement, 0,
-            cuteafd_core::MlaCacheFormat::Bf16, 1)?.allocate(device, readers)?;
+            cuteafd_core::MlaKvLayout::Bf16, 1)?.allocate(device, readers)?;
         let family = KimiPrefix::from_ranks(&cfg, context, vec![Rc::new(kda)], vec![Rc::new(mla)])?;
         let mut cache = PrefixCache::<CudaCopyEngine<'_>, SnapshotMeta>::new(family.layout(),
             PrefixConfig { entries: 8, mark_slots: family.slots(), keep_logits: true, min_tokens: 1 },

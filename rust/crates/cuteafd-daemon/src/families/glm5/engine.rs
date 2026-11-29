@@ -108,7 +108,8 @@ pub(crate) const PAGE_ROWS: usize = 64;
 
 /// Statuses follow the ids in a decode workspace's `select` buffer at a fixed offset.
 const SELECT_STATUS_OFFSET: usize = DECODE_ROWS * 4;
-pub(crate) const RECORD_BYTES: usize = 656;
+/// One latent record ([`cuteafd_loader::families::glm5::KV_LAYOUT`] with RoPE, 656 B).
+pub(crate) const RECORD_BYTES: usize = cuteafd_loader::families::glm5::KV_LAYOUT.record_bytes();
 const RECORD_PAGE_BYTES: usize = PAGE_ROWS * RECORD_BYTES;
 pub(crate) const INDEX_PAGE_BYTES: usize = 8448;
 /// Most Spark ranks a step's partials come from (the compact reducer's limit).
@@ -2801,7 +2802,7 @@ impl<'a> GlmEngine<'a> {
             self.on(rank, || unsafe {
                 self.library.glm_mla_prefill(w.query.buffer.ptr, kv.ptr, w.indices.buffer.ptr,
                     w.lengths.buffer.ptr, w.attn.buffer.ptr, tables.positions.len(), heads,
-                    self.cfg.index_topk, 656, scale * std::f32::consts::LOG2_E, cuteafd_ffi::MlaPrefillKernel::Bf16, self.stream_of(rank))
+                    self.cfg.index_topk, RECORD_BYTES, scale * std::f32::consts::LOG2_E, cuteafd_ffi::MlaPrefillKernel::Bf16, self.stream_of(rank))
             })?;
         } else {
             let decode_scalars = [rows, Scalar::I32(self.attention_plan.rows() as i32)];

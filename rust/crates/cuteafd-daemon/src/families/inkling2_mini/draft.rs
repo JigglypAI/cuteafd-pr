@@ -501,14 +501,8 @@ mod gpu_tests {
         speculation::{dflash::DraftSeq, recurrent_cache::ContextSpan},
     };
     use cuteafd_core::memory_layout::Tag;
-    use cuteafd_loader::{
-        families::qwen4::Qwen4KvCache,
-        formats::block_dspark::recurrent::{loading::RecurrentSource, runtime::RecurrentRuntimeLayout},
-        plan::{
-            checkpoint::{Checkpoint, CheckpointView, CoreView},
-        },
-        serving_capacity::WeightArenaLayout,
-    };
+    use cuteafd_loader::{formats::block_dspark::recurrent::{loading::RecurrentSource, runtime::RecurrentRuntimeLayout}, plan::{checkpoint::{Checkpoint, CheckpointView, CoreView}}, serving_capacity::WeightArenaLayout};
+    use cuteafd_core::GqaPlaneKvLayout;
     use crate::shared::{
         experts::rtx::dense::{DenseLoad, Operand, Rect},
         memory::weight_arena::DeviceWeightArena,
@@ -587,7 +581,7 @@ mod gpu_tests {
         let embed_norm = targets["model.llm.embed_norm.weight"].buffer;
         let unembed = targets["model.llm.unembed.weight"].buffer;
 
-        let make_drafter = |kv: Qwen4KvCache| -> Result<Drafter<'_>> {
+        let make_drafter = |kv: GqaPlaneKvLayout| -> Result<Drafter<'_>> {
             let weights = Weights::load(device, &source, source.rank(0, 1, 0)?, stream.raw)?;
             let runtime = RecurrentRuntimeLayout::new(
                 &config,
@@ -635,7 +629,7 @@ mod gpu_tests {
             out
         };
 
-        for kv in [Qwen4KvCache::Fp8, Qwen4KvCache::Bf16] {
+        for kv in [GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::Bf16] {
             let serial = make_drafter(kv)?;
             let batched = make_drafter(kv)?;
             let seq_lens: Vec<usize> = (0..64)

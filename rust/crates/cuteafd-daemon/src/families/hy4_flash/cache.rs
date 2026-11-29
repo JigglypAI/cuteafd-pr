@@ -14,10 +14,8 @@ use crate::shared::prefix::cuda_copy::SnapshotOwner;
 use crate::shared::prefix::{PrefixCopies, Reader};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::families::hy4_flash::{
-    execution::{CacheLayout, PAGE_ROWS, SWA_RING_PAGES},
-    Hy4FlashConfig, Hy4KvCache,
-};
+use cuteafd_loader::families::hy4_flash::{execution::{CacheLayout, PAGE_ROWS, SWA_RING_PAGES}, Hy4FlashConfig};
+use cuteafd_core::MlaKvLayout;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -32,7 +30,7 @@ pub(crate) struct Hy4CacheRank<'a> {
     copies: PrefixCopies<'a>,
     readers: Vec<Rc<Stream<'a>>>,
     pub(crate) device: Device<'a>,
-    pub(crate) kv_format: Hy4KvCache,
+    pub(crate) kv_format: MlaKvLayout,
     pub(crate) layout: CacheLayout,
     pub(crate) dsa_layers: usize,
     pub(crate) swa_layers: usize,
@@ -62,7 +60,7 @@ impl<'a> Hy4CacheRank<'a> {
     pub(crate) fn new(
         readers: Vec<Rc<Stream<'a>>>,
         cfg: &Hy4FlashConfig,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         pages: usize,
         sequences: usize,
         max_chunk_rows: usize,
@@ -609,8 +607,8 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
 
     fn record_format(&self) -> &'static str {
         match self.ranks[0].kv_format {
-            Hy4KvCache::Fp8 => "mla_fp8_ds_v1",
-            Hy4KvCache::Bf16 => "mla_bf16_v1",
+            MlaKvLayout::Fp8 => "mla_fp8_ds_v1",
+            MlaKvLayout::Bf16 => "mla_bf16_v1",
         }
     }
 
@@ -836,7 +834,7 @@ mod tests {
             video_token_id: 120_124,
             eos: vec![120_025],
         };
-        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, Hy4KvCache::Fp8, 32, 2, 64, 3)?);
+        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, MlaKvLayout::Fp8, 32, 2, 64, 3)?);
         assert_eq!(rank.mark_bytes_per_slot, rank.layout.mark_bytes_per_slot);
         let family = Hy4Prefix::new(vec![rank.clone()], cfg.engram_pad_id, false)?;
         let mut cache: PrefixCache<CudaCopyEngine<'_>> = PrefixCache::new(
@@ -844,7 +842,7 @@ mod tests {
             PrefixConfig { entries: 3, mark_slots: 3, keep_logits: true, min_tokens: 1 },
             None,
         )?;
-        let rec = Hy4KvCache::Fp8.record_bytes();
+        let rec = MlaKvLayout::Fp8.record_bytes();
 
         // Case 1: non-wrapped frontier (67 tokens -> 2 pages, partial tail = 3 rows, pending = 3).
         let tokens: Vec<u32> = (10..77).collect();
@@ -993,8 +991,8 @@ mod tests {
             video_token_id: 120_124,
             eos: vec![120_025],
         };
-        let rank0 = Rc::new(Hy4CacheRank::new(vec![r0_stream], &cfg, Hy4KvCache::Fp8, 16, 2, 64, 3)?);
-        let rank1 = Rc::new(Hy4CacheRank::new(vec![r1_stream], &cfg, Hy4KvCache::Fp8, 16, 2, 64, 3)?);
+        let rank0 = Rc::new(Hy4CacheRank::new(vec![r0_stream], &cfg, MlaKvLayout::Fp8, 16, 2, 64, 3)?);
+        let rank1 = Rc::new(Hy4CacheRank::new(vec![r1_stream], &cfg, MlaKvLayout::Fp8, 16, 2, 64, 3)?);
         let family = Hy4Prefix::new(vec![rank0.clone(), rank1.clone()], cfg.engram_pad_id, true)?;
         let layout = family.layout();
         assert_eq!(layout.page_rows, PAGE_ROWS);

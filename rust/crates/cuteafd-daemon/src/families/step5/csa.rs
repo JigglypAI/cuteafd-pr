@@ -10,7 +10,7 @@ use super::{
 use crate::shared::memory::device::{Allocation, Device, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader::families::qwen4::Qwen4KvCache;
+use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::{
     programs::{Program, Programs, Scalar},
     CuteafdDeviceBuffer,
@@ -178,7 +178,7 @@ const DEFS: [(&str, &[&str], &[u8]); 17] = [
 ];
 
 struct CsaWeights<'a> {
-    kv_format: Qwen4KvCache,
+    kv_format: GqaPlaneKvLayout,
     rope: std::rc::Rc<TargetTables<'a>>,
     layer: usize,
     /// Native q/k/v/o slots (1, 2, 3, 7) hold no BF16 allocation.
@@ -229,7 +229,7 @@ impl<'a> CsaLayer<'a> {
         rope: Option<std::rc::Rc<TargetTables<'a>>>,
         available: u64,
         reservations: &[u64],
-        kv_format: Qwen4KvCache,
+        kv_format: GqaPlaneKvLayout,
     ) -> Result<Self> {
         Self::load_weights_in(device, programs, checkpoint, layer_id, rows, rope, available,
             reservations, kv_format, None)
@@ -238,7 +238,7 @@ impl<'a> CsaLayer<'a> {
     pub(super) fn load_weights_in(
         device: Device<'a>, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         layer_id: usize, rows: usize, rope: Option<std::rc::Rc<TargetTables<'a>>>,
-        available: u64, reservations: &[u64], kv_format: Qwen4KvCache,
+        available: u64, reservations: &[u64], kv_format: GqaPlaneKvLayout,
         weight_arena: Option<&DeviceWeightArena<'a>>,
     ) -> Result<Self> {
         Self::load_layout(device, programs, checkpoint, layer_id, rows, rope, available,
@@ -257,7 +257,7 @@ impl<'a> CsaLayer<'a> {
         rank: usize,
         arena: &Arena<'a>,
         ownership: &cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership,
-        kv_format: Qwen4KvCache,
+        kv_format: GqaPlaneKvLayout,
         native_scratch: Option<std::rc::Rc<super::native::NativeScratch<'a>>>,
         contract: &CoordinatorContract, layout: &RankWeightLayout,
         weight_arena: &DeviceWeightArena<'a>,
@@ -282,7 +282,7 @@ impl<'a> CsaLayer<'a> {
         layout: RankWeightLayout,
         include_dense: bool,
         arena: Option<(&Arena<'a>, usize)>,
-        kv_format: Qwen4KvCache,
+        kv_format: GqaPlaneKvLayout,
         native_scratch: Option<std::rc::Rc<super::native::NativeScratch<'a>>>,
         contract: Option<&CoordinatorContract>,
         weight_arena: Option<&DeviceWeightArena<'a>>,
@@ -398,7 +398,7 @@ impl<'a> CsaLayer<'a> {
             available,
             reservations,
         )?;
-        let selected_name = |name: &str| if name == "step5_csa_attention" && kv_format == Qwen4KvCache::Fp8 {
+        let selected_name = |name: &str| if name == "step5_csa_attention" && (match kv_format { GqaPlaneKvLayout::Fp8 => true, GqaPlaneKvLayout::Bf16 => false }) {
             "step5_csa_attention_fp8".to_owned()
         } else { name.to_owned() };
         for (name, pointers, scalars) in DEFS {
@@ -504,8 +504,8 @@ impl<'a> CsaLayer<'a> {
         );
         let g = &programs.spec(&selected_name("step5_csa_attention"))?.geometry;
         let stride = match kv_format {
-            Qwen4KvCache::Bf16 => 768,
-            Qwen4KvCache::Fp8 => kv_format.plane_record_bytes(4, 192),
+            GqaPlaneKvLayout::Bf16 => 768,
+            GqaPlaneKvLayout::Fp8 => kv_format.plane_record_bytes(4, 192),
         };
         ensure!(
             g["query_heads"] == 64
@@ -1063,7 +1063,7 @@ impl<'a> CsaLayer<'a> {
         )
     }
     fn attend(&self, start: usize, rows: usize) -> Result<()> {
-        ensure!(self.immutable.kv_format == Qwen4KvCache::Bf16, "CSA raw projection diagnostic requires BF16 reader");
+        ensure!(self.immutable.kv_format == GqaPlaneKvLayout::Bf16, "CSA raw projection diagnostic requires BF16 reader");
         self.attend_on(
             start,
             rows,
@@ -1377,7 +1377,7 @@ mod tests {
             total,
             None,
             u64::MAX,
-            &[], cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)?;
+            &[], cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         let residual = fixture(&root, &manifest, "r513_residual")?;
         device.run(|| library.copy_h2d(chain.input(), &residual))?;
         chain.enqueue(total, 0)?;
@@ -1515,7 +1515,7 @@ mod tests {
             1,
             Some(std::rc::Rc::clone(&chain.immutable.rope)),
             u64::MAX,
-            &[], cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)?;
+            &[], cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         ensure!(
             std::rc::Rc::ptr_eq(&other.immutable.rope, &chain.immutable.rope) && other.immutable.layer == 7,
             "CSA shared layer binding"
@@ -1562,7 +1562,7 @@ mod tests {
             rows,
             None,
             u64::MAX,
-            &[], cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)?;
+            &[], cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         ensure!(chain.has_dense_ffn(), "planned sparse+dense owner");
         assert!(CsaLayer::load(
             device,
@@ -1572,7 +1572,7 @@ mod tests {
             rows,
             None,
             chain.admission.bytes - 1,
-            &[], cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)
+            &[], cuteafd_core::GqaPlaneKvLayout::Bf16)
         .is_err());
         let load = |name: &str| fixture(&root, &manifest, &format!("r{rows}_{name}"));
         upload(&chain, X, 0, &load("residual")?)?;
@@ -1655,7 +1655,7 @@ mod tests {
             "CSA snapshot revision"
         );
         let mut chain =
-            CsaLayer::load(device, &programs, &checkpoint, 3, 4105, None, u64::MAX, &[], cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)?;
+            CsaLayer::load(device, &programs, &checkpoint, 3, 4105, None, u64::MAX, &[], cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         ensure!(
             manifest["epsilon"].as_f64().map(|v| v as f32) == Some(chain.immutable.epsilon),
             "CSA epsilon"
@@ -1668,7 +1668,7 @@ mod tests {
             4105,
             None,
             chain.admission.bytes - 1,
-            &[], cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)
+            &[], cuteafd_core::GqaPlaneKvLayout::Bf16)
         .is_err());
         assert!(chain.enqueue(4106, 0).is_err());
         assert!(chain.score_select(0, TILE + 1).is_err());

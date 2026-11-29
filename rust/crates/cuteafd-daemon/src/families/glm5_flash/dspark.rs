@@ -172,7 +172,7 @@ impl<'a> Drafter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn load(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: crate::shared::speculation::dflash::TargetProjection, snapshot: &Path, stream: *mut c_void, slots: usize, sequences: usize,
         embedding: &TokenEmbedding<'_>, hidden: usize, vocab: usize, layers: usize,
-        representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache, read: DraftRead)
+        representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::GqaPlaneKvLayout, read: DraftRead)
         -> Result<Self> {
         let read = match read {
             DraftRead::Dspark(_) | DraftRead::Pushed { dspark: true } => Err(read),
@@ -387,10 +387,10 @@ mod tests {
                         snapshot, representation, &devices[..ranks], 0)? };
                 let old = if ranks == 1 {
                     vec![drafter_inventory(&config, capacity.context_slots, capacity.max_batch_sequences,
-                        &[188], representation, 2, cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)?.0.resident_weights.0]
+                        &[188], representation, 2, cuteafd_core::GqaPlaneKvLayout::Bf16)?.0.resident_weights.0]
                 } else {
                     drafter_tp2_inventory(snapshot, capacity, &[188, 188], representation, 2,
-                        cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16)?.iter().map(|layout| layout.resident_weights().0).collect()
+                        cuteafd_core::GqaPlaneKvLayout::Bf16)?.iter().map(|layout| layout.resident_weights().0).collect()
                 };
                 for (rank, layout) in process.draft_arenas.iter().enumerate() {
                     let expected = WeightArenaLayout::new(layout.id(), runtime.remove(&devices[rank]).context("runtime draft rank missing")?)?;

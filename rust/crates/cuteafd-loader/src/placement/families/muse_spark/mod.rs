@@ -39,13 +39,13 @@ pub fn program_families(gpus: usize) -> &'static [&'static str] {
 /// Only the selected immutable KV format can be loaded in one process. Do not
 /// charge the dormant format's modules alongside the actual runtime selection.
 pub fn program_set(manifest: &serde_json::Value, gpus: usize,
-    format: crate::families::muse_spark::cache::MuseKvCache) -> ProgramSet {
+    format: cuteafd_core::GqaRowKvLayout) -> ProgramSet {
     let mut set = ProgramSet::from_manifest(manifest, program_families(gpus));
     let keep = |name: &str| {
         let kv = name.contains("_qk_norm_") || name.contains("_attention_full_")
             || name.contains("_attention_swa_") || name.contains("_swa_commit");
         !kv || name.ends_with("_kv_fp8")
-            == (format == crate::families::muse_spark::cache::MuseKvCache::Fp8)
+            == ((match format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }))
     };
     set.names.retain(|name| keep(name));
     set.scratch.retain(|(name, _)| keep(name));
@@ -115,11 +115,11 @@ pub fn ring_rows(cfg: &MuseSparkConfig) -> Result<u64> {
 
 /// Bytes of one retained mark on one rank: each sliding layer's visible window.
 pub fn mark_bytes(cfg: &MuseSparkConfig, ranks: usize) -> u64 {
-    mark_bytes_with_format(cfg, ranks, crate::families::muse_spark::cache::MuseKvCache::Bf16)
+    mark_bytes_with_format(cfg, ranks, cuteafd_core::GqaRowKvLayout::Bf16)
 }
 
 pub fn mark_bytes_with_format(cfg: &MuseSparkConfig, ranks: usize,
-    format: crate::families::muse_spark::cache::MuseKvCache) -> u64 {
+    format: cuteafd_core::GqaRowKvLayout) -> u64 {
     (cfg.sliding_layers() * cfg.window * format.record_bytes(cfg.kv_heads / ranks, cfg.head_dim)) as u64
 }
 
@@ -217,7 +217,7 @@ impl MuseDrafter {
     }
 
     pub fn with_tp2(mut self, snapshot: &std::path::Path, sms: &[u64],
-        kv_cache: crate::families::qwen4::Qwen4KvCache) -> Result<Self> {
+        kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<Self> {
         use crate::families::glm5::draft_representation::GlmDraftCapacity;
         ensure!(sms.len() == 2, "Muse TP2 DFlash needs two GPUs");
         let capacity = GlmDraftCapacity::new(self.context_slots, self.sequences, self.block)?;
@@ -236,7 +236,7 @@ impl MuseDrafter {
 /// against other values is refused by name). `stored` is the K6 head's
 /// stored vocabulary width; `sms` the head GPU's SM count.
 pub fn drafter_inventory(cfg: &MuseSparkConfig, config: &serde_json::Value, slots: usize, sequences: usize,
-    stored: usize, sms: u64, kv_cache: crate::families::qwen4::Qwen4KvCache) -> Result<MuseDrafter> {
+    stored: usize, sms: u64, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<MuseDrafter> {
     use crate::families::glm5::draft_representation::{draft_geometry, draft_resident_bytes_with_mode, GlmDraftCapacity,
         GlmDraftRepresentation};
     let (geometry, block) = draft_geometry(config).map_err(|error| anyhow::anyhow!("Muse drafter geometry: {error}"))?;

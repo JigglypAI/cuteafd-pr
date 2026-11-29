@@ -9,7 +9,8 @@ use anyhow::Context as _;
 
 use crate::families::hy4::execution::{IndexTopkScratch, INDEX_PAGE_BYTES};
 use crate::families::hy4::weight_layout::{fp8_role, target_arenas, target_mount_load};
-use crate::families::hy4::{Hy4Config, Hy4KvCache};
+use crate::families::hy4::Hy4Config;
+use cuteafd_core::MlaKvLayout;
 use crate::families::hy4_common::PAGE_ROWS;
 use crate::formats::trellis_core::CoreProjection;
 use crate::placement::families::hy4::{
@@ -72,7 +73,7 @@ pub struct FactsRequest<'a> {
     pub catalog: &'a crate::OfficialV41Catalog,
     pub cfg: &'a Hy4Config,
     pub model_core: &'a BTreeMap<String, CoreProjection>,
-    pub kv_format: Hy4KvCache,
+    pub kv_format: MlaKvLayout,
     pub dfly2: bool,
     pub tp2_dflash: bool,
     pub manifest_path: Option<&'a Path>,

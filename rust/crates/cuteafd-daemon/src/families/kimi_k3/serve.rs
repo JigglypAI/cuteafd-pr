@@ -15,7 +15,7 @@ pub(crate) struct ServeArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
     /// Target and drafter share the exact selected MLA record.
-    #[arg(long, default_value = "fp8")] pub kv_cache: cuteafd_core::MlaCacheFormat,
+    #[arg(long, default_value = "fp8")] pub kv_cache: cuteafd_core::MlaKvLayout,
     #[arg(long)] pub snapshot: PathBuf,
     /// Aggregate executed routed-expert selections on each canonical producer GPU.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
@@ -47,7 +47,7 @@ pub(crate) struct ServeArgs {
     /// Opt in to a checkpoint-native MLA DFlash2 or GQA block dSpark drafter.
     #[arg(long)] pub draft: Option<PathBuf>,
     /// Independent windowed block-drafter KV record format.
-    #[arg(long,default_value="fp8")] pub draft_kv_cache: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    #[arg(long,default_value="fp8")] pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)] pub draft_fp8: bool,
     /// Split the native draft cache and attention over both physical GPUs.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)] pub tp2_dflash: bool,
@@ -422,10 +422,10 @@ mod tests {
         assert_eq!(defaults.max_context, None);
         assert_eq!(args(&["--peers", peers, "--max-context-tokens", "auto"])?.max_context, Some(0));
         assert_eq!(args(&["--peers", peers, "--max-context-tokens", "524288"])?.max_context, Some(524_288));
-        assert_eq!(defaults.kv_cache, cuteafd_core::MlaCacheFormat::Fp8);
+        assert_eq!(defaults.kv_cache, cuteafd_core::MlaKvLayout::Fp8);
         assert_eq!(cuteafd_loader::plan::layout::LayoutOptions::default().mla_kv, defaults.kv_cache);
-        assert_eq!(args(&["--peers", peers, "--kv-cache", "bf16"])?.kv_cache, cuteafd_core::MlaCacheFormat::Bf16);
-        assert_eq!(args(&["--peers", peers, "--kv-cache", "fp8"])?.kv_cache, cuteafd_core::MlaCacheFormat::Fp8);
+        assert_eq!(args(&["--peers", peers, "--kv-cache", "bf16"])?.kv_cache, cuteafd_core::MlaKvLayout::Bf16);
+        assert_eq!(args(&["--peers", peers, "--kv-cache", "fp8"])?.kv_cache, cuteafd_core::MlaKvLayout::Fp8);
         assert!(args(&["--peers", peers, "--kv-cache", "int8"]).is_err());
         assert_eq!(defaults.rtx_expert_layers, cuteafd_loader::placement::OnboardSetting::Auto);
         assert_eq!(defaults.max_sequences, 16);

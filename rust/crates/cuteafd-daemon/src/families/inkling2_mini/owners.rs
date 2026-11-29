@@ -523,10 +523,8 @@ impl<'a> RequestOwners<'a> {
 mod packed_tests {
     use super::*;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader::families::{
-        inkling2::execution::UnitMetadata,
-        inkling2_mini::{Inkling2MiniConfig, InklingKvCache},
-    };
+    use cuteafd_loader::families::{inkling2::execution::UnitMetadata, inkling2_mini::Inkling2MiniConfig};
+    use cuteafd_core::GqaRowKvLayout;
 
     fn test_mini_config() -> Result<Inkling2MiniConfig> {
         Inkling2MiniConfig::from_hf(&serde_json::from_str(include_str!(
@@ -548,10 +546,10 @@ mod packed_tests {
         let cfg = test_mini_config()?;
         let cache = super::super::cache::CacheBank::new(
             vec![stream.clone()],
-            MiniCacheLayout::with_format(&cfg, 2, 4, InklingKvCache::Fp8)?,
+            MiniCacheLayout::with_format(&cfg, 2, 4, GqaRowKvLayout::Fp8)?,
             0,
         )?;
-        let mut unit = UnitOwner::new(stream.clone(), MiniUnitLayout::serving(&cfg, 4, 128, InklingKvCache::Fp8, 2)?)?;
+        let mut unit = UnitOwner::new(stream.clone(), MiniUnitLayout::serving(&cfg, 4, 128, GqaRowKvLayout::Fp8, 2)?)?;
         let mut uploads = unit.uploads(&cfg, 2)?;
         let members = vec![
             PackedMember {

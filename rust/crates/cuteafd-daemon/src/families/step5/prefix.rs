@@ -56,7 +56,7 @@ impl Frontier {
 pub(super) struct Step5Prefix<'e, 'a, T = ()> {
     ranks: Vec<&'e RefCell<CacheRank<'a>>>,
     layout: FamilyLayout,
-    kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache,
+    kv_format: cuteafd_core::GqaPlaneKvLayout,
     sequences: u64,
     context: u64,
     pending: Pending<T>,
@@ -142,8 +142,8 @@ impl<T> PrefixFamily<Frontier> for Step5Prefix<'_, '_, T> {
     fn layout(&self) -> FamilyLayout { self.layout }
     fn record_format(&self) -> &'static str {
         match self.kv_format {
-            cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16 => "step5_bf16_csa64_paged_e4m3_marks_v2",
-            cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8 => "step5_fp8_head_scales_csa64_paged_e4m3_marks_v2",
+            cuteafd_core::GqaPlaneKvLayout::Bf16 => "step5_bf16_csa64_paged_e4m3_marks_v2",
+            cuteafd_core::GqaPlaneKvLayout::Fp8 => "step5_fp8_head_scales_csa64_paged_e4m3_marks_v2",
         }
     }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
@@ -275,7 +275,7 @@ mod tests {
         // No CUDA owners are needed to exercise the production placement hook.
         // A nonzero committed prompt avoids resetting a device sequence at bind.
         let family = Step5Prefix { ranks: Vec::new(), sequences: 3, context: 1 << 20,
-            kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
+            kv_format: cuteafd_core::GqaPlaneKvLayout::Bf16,
             layout: FamilyLayout { page_rows: 64, pages: 849, page_bytes: 64,
                 mark_bytes: 0, draft_bytes: 0, rule: ReuseRule::EXACT,
                 mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform },
@@ -355,15 +355,15 @@ mod tests {
         let retired = Rc::new(Cell::new(0));
         let pending = Pending::default();
         let mut family = Step5Prefix { ranks: Vec::new(), sequences: 0, context: 0,
-            kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16,
+            kv_format: cuteafd_core::GqaPlaneKvLayout::Bf16,
             layout: FamilyLayout { page_rows: 64, pages: 1, page_bytes: 64,
                 mark_bytes: 0, draft_bytes: 0, rule: ReuseRule::EXACT,
                 mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform },
             pending: pending.clone() };
         let bf16_identity = family.record_format();
-        family.kv_format = cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8;
+        family.kv_format = cuteafd_core::GqaPlaneKvLayout::Fp8;
         assert_ne!(family.record_format(), bf16_identity);
-        family.kv_format = cuteafd_loader::families::qwen4::Qwen4KvCache::Bf16;
+        family.kv_format = cuteafd_core::GqaPlaneKvLayout::Bf16;
         assert_eq!(family.record_format(), bf16_identity);
         let mut placement = Placement { media: None, pages: vec![0], sequence: 0, committed: 1 };
         pending.verify(|| Ok((Evidence(retired.clone()), ())))?;

@@ -610,7 +610,7 @@ fn cache_geometry_preserves_actual_physical_owners_and_mla_copies() {
         (24 * 64 * CacheOptions::default().mla_kv.record_bytes()) as u64);
     assert!(model.cache_geometry(CacheOptions { coordinator_ranks: 3, ..Default::default() }).is_err());
     for (attention, format) in [AttentionPlacement::Layers, AttentionPlacement::Heads].into_iter()
-        .flat_map(|attention| [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8]
+        .flat_map(|attention| [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8]
             .map(|format| (attention, format))) {
         let cache = model.cache_geometry(CacheOptions { coordinator_ranks: 2, mla_kv: format,
             attention_placement: Some(attention), ..Default::default() }).unwrap().unwrap();
@@ -844,7 +844,8 @@ fn add_k6_program_inventory(model: &Model, manifest: &mut Value) {
 fn k6_max_context_plan_charges_parity_pool_and_each_shared_allocation() -> Result<()> {
     use crate::{families::kimi_k3::{context::{self, ContextLayout}, core::CoreSplit},
         placement::{AttentionPlacement, LayerMode}};
-    use cuteafd_core::{MlaCacheFormat, memory_layout::{Category, DeviceKind}};
+    use cuteafd_core::{memory_layout::{Category, DeviceKind}};
+    use cuteafd_core::MlaKvLayout;
     let dir = tempfile::tempdir()?;
     testing::write_kimi_core_snapshot(dir.path(), true);
     let checkpoint = Checkpoint::open(dir.path())?;
@@ -862,7 +863,7 @@ fn k6_max_context_plan_charges_parity_pool_and_each_shared_allocation() -> Resul
     layout.context_tokens = 262_144;
     layout.pool_tokens = Some(2_097_152);
     layout.target_pool_tokens = Some(2_097_152);
-    layout.mla_kv = MlaCacheFormat::Fp8;
+    layout.mla_kv = MlaKvLayout::Fp8;
     layout.prefix_slots = Some(1);
     options.attention_placement = None;
     let auto = input.plan(&options)?;
@@ -883,7 +884,7 @@ fn k6_max_context_plan_charges_parity_pool_and_each_shared_allocation() -> Resul
         assert_eq!(assignment.mode, if model.cfg.attention[layer] == KimiAttention::Mla {
             LayerMode::ContextSplit } else { LayerMode::HeadSplit });
     }
-    let expected = ContextLayout::from_manifest(&manifest, MlaCacheFormat::Fp8, 262_144,
+    let expected = ContextLayout::from_manifest(&manifest, MlaKvLayout::Fp8, 262_144,
         report.prefill_unit_rows.unwrap() as usize, report.prefill_waves.unwrap() as usize)?.buffers();
     let demands = expected.demands()?;
     let memory = report.memory_layout.as_ref().unwrap();
@@ -893,7 +894,7 @@ fn k6_max_context_plan_charges_parity_pool_and_each_shared_allocation() -> Resul
         }
         let kv = device.items.iter().filter(|i| i.category == Category::Kv && i.group == "records")
             .map(|i| i.bytes).sum::<u64>();
-        assert_eq!(kv, placed.pool_tokens * model.cfg.mla_layers() as u64 * MlaCacheFormat::Fp8.record_bytes() as u64 / 2);
+        assert_eq!(kv, placed.pool_tokens * model.cfg.mla_layers() as u64 * MlaKvLayout::Fp8.record_bytes() as u64 / 2);
     }
     assert!(memory.notes.iter().any(|n| n.contains("configured 262144 tokens = 343932928 B")
         && n.contains("compiled cap 1048576 tokens = 1375731712 B")), "{:?}", memory.notes);
@@ -946,7 +947,7 @@ fn k31_native_indexer_headers_are_required_and_never_core_quantized() -> Result<
     }
     let options = crate::serving_capacity::CacheOptions {
         coordinator_ranks: 2, attention_placement: Some(crate::placement::AttentionPlacement::Context),
-        mla_kv: cuteafd_core::MlaCacheFormat::Bf16, ..Default::default() };
+        mla_kv: cuteafd_core::MlaKvLayout::Bf16, ..Default::default() };
     let cache = model.cache_geometry(options)?.unwrap();
     for rank in &cache.ranks { assert_eq!(rank.persistent_unit_bytes, (24*64*(576*2+128+4)/2) as u64); }
     assert_eq!(cache.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>(),

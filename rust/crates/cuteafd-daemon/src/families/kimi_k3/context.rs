@@ -20,25 +20,25 @@ pub(crate) struct Programs<'a> {
 
 impl<'a> Programs<'a> {
     pub(crate) fn load(programs: &'a cuteafd_ffi::programs::Programs<'a>,
-        format: cuteafd_core::MlaCacheFormat) -> Result<Self> {
+        format: cuteafd_core::MlaKvLayout) -> Result<Self> {
         Self::load_variant(programs, format, false, 64)
     }
 
     pub(crate) fn load_for_config(programs: &'a cuteafd_ffi::programs::Programs<'a>,
-        format: cuteafd_core::MlaCacheFormat,
+        format: cuteafd_core::MlaKvLayout,
         cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config) -> Result<Self> {
         Self::load_for_config_rows(programs, format, cfg, 64)
     }
 
     pub(crate) fn load_for_config_rows(programs: &'a cuteafd_ffi::programs::Programs<'a>,
-        format: cuteafd_core::MlaCacheFormat,
+        format: cuteafd_core::MlaKvLayout,
         cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config,
         decode_rows: usize) -> Result<Self> {
         Self::load_variant(programs, format, cfg.dsa.is_some(), decode_rows)
     }
 
     fn load_variant(programs: &'a cuteafd_ffi::programs::Programs<'a>,
-        format: cuteafd_core::MlaCacheFormat, dsa: bool, decode_rows: usize) -> Result<Self> {
+        format: cuteafd_core::MlaKvLayout, dsa: bool, decode_rows: usize) -> Result<Self> {
         if dsa {
             let combine = programs.spec("kimik31_lse_combine2")?;
             ensure!(combine.scalar_kinds == b"i" && combine.geometry["heads"] == 48
@@ -92,13 +92,13 @@ impl<'a> Programs<'a> {
     }
 
     pub(crate) fn layout(programs: &cuteafd_ffi::programs::Programs<'_>,
-        format: cuteafd_core::MlaCacheFormat, extent: usize, rows: usize, banks: usize,
+        format: cuteafd_core::MlaKvLayout, extent: usize, rows: usize, banks: usize,
         cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config) -> Result<ContextLayout> {
         Self::layout_rows(programs, format, extent, rows, banks, cfg, 64)
     }
 
     pub(crate) fn layout_rows(programs: &cuteafd_ffi::programs::Programs<'_>,
-        format: cuteafd_core::MlaCacheFormat, extent: usize, rows: usize, banks: usize,
+        format: cuteafd_core::MlaKvLayout, extent: usize, rows: usize, banks: usize,
         cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config, decode_rows: usize) -> Result<ContextLayout> {
         let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
         let mut names = cuteafd_loader::families::kimi_k3::context::program_names_for_config_rows(format, cfg, decode_rows);
@@ -658,7 +658,7 @@ mod tests {
             let loaded = super::super::startup::load(&library, &programs, &checkpoint, &full, &cfg,
                 super::super::startup::Options { media: None,
                     role: super::super::startup::Role::Golden { skip_routed_experts: true },
-                    expert_usage: false, expert_usage_reader: Default::default(), cache_format: cuteafd_core::MlaCacheFormat::Fp8,
+                    expert_usage: false, expert_usage_reader: Default::default(), cache_format: cuteafd_core::MlaKvLayout::Fp8,
                     devices: [0, 1], attention: Some(cuteafd_loader::placement::AttentionPlacement::Context),
                     native_lib: &native, manifest: &manifest, peers: vec![], rtx_expert_layers: cuteafd_loader::placement::OnboardSetting::Auto,
                     rows: 256, waves: 1, prefill_rows: Some(256), slots: 2, marks: 2, max_context: 8192,
@@ -887,10 +887,10 @@ mod tests {
 
     #[test]
     fn context_native_allocations_equal_planner_charges_on_each_rank() -> Result<()> {
-        use cuteafd_core::MlaCacheFormat;
+        use cuteafd_core::MlaKvLayout;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         let fixture = Fixture::build_for_tests()?;
-        for format in [MlaCacheFormat::Bf16, MlaCacheFormat::Fp8] {
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
             let tag = format.program_suffix();
             let mut programs = Vec::new();
             for head in [0, 48] { for tile in [8, 16] {

@@ -626,7 +626,7 @@ mod tests {
                 });
                 let runtime = qwen_admission(&QwenAdmissionInputs {
                     cfg: &cfg, layers: 4, mtp: false,
-                    kv_format: cuteafd_loader::families::qwen4::Qwen4KvCache::default(),
+                    kv_format: cuteafd_core::GqaPlaneKvLayout::Fp8,
                     manifest: None, prefill_rows: rows * waves, prefill_shape: shape,
                     slots: 8, mark_bytes: 0,
                     ple: mapped_ple.then_some((160, true)), future_expert_bytes: 0, headroom: 0, decode_rows: 64,
@@ -757,7 +757,8 @@ mod tests {
     fn large_ple_default_stays_mapped_and_charges_only_rows_and_scale() -> anyhow::Result<()> {
         use clap::Parser;
         use cuteafd_core::memory_layout::Category;
-        use cuteafd_loader::families::qwen4::{resident::Qwen4CheckpointResident, Qwen4Config, Qwen4KvCache};
+        use cuteafd_loader::families::qwen4::{resident::Qwen4CheckpointResident, Qwen4Config};
+        use cuteafd_core::GqaPlaneKvLayout;
         use cuteafd_loader::placement::{families::qwen4, Baseline, GpuBudget, Onboard};
         #[derive(Parser)]
         struct Cli {
@@ -797,7 +798,7 @@ mod tests {
         resident_weight_limit: None, context: cuteafd_loader::placement::planner::Context::pinned(131_072),
                     owner_manifests: [None; 2],
                     admission: QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: 48, mtp: false,
-                        kv_format: Qwen4KvCache::Bf16, manifest: None, prefill_rows: 4096,
+                        kv_format: GqaPlaneKvLayout::Bf16, manifest: None, prefill_rows: 4096,
                         slots: 16, mark_bytes: 0,
                         ple: Some((resident.ple_row_bytes, false)), future_expert_bytes: 0, headroom: 3 << 30, decode_rows: 64 },
                     gpus: [GpuBudget { capacity_bytes: capacity, reserve_bytes: 3 << 30,
@@ -1076,7 +1077,7 @@ mod tests {
         use clap::Parser;
         use cuteafd_loader::plan::{plan, testing, ExpertPlacement, PlanOptions};
         use cuteafd_loader::plan::layout::LayoutOptions;
-        use cuteafd_loader::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         use cuteafd_loader::placement::{families::qwen4, Baseline, ResidentWeights};
         #[derive(Parser)]
         struct Cli {
@@ -1096,7 +1097,7 @@ mod tests {
         let catalog = cuteafd_loader::read_expert_catalog(snapshot.path())?;
         let input = testing::BudgetedPlanInput::open(snapshot.path())?;
         for (capacity, kv_format) in [32_u64 << 30, 101_973_491_712].into_iter().flat_map(|capacity|
-            [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8].map(|format| (capacity, format))) {
+            [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8].map(|format| (capacity, format))) {
             for (pool, concurrency) in [None, Some(32768)].into_iter()
                 .flat_map(|pool| [16, 17, 64].map(|c| (pool, c))) {
                 let context = pool.unwrap_or(131072);

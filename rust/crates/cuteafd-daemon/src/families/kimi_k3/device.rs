@@ -344,7 +344,7 @@ struct DsaPrograms<'a> {
 }
 
 impl<'a> DsaPrograms<'a> {
-    fn load(programs: &'a Programs<'a>, format: cuteafd_core::MlaCacheFormat, decode_rows: usize) -> Result<Self> {
+    fn load(programs: &'a Programs<'a>, format: cuteafd_core::MlaKvLayout, decode_rows: usize) -> Result<Self> {
         use cuteafd_ffi::{KimiIndexMode, KimiIndexProducer, KimiIndexTopK, KimiSparseMla};
         let decode_cap = cuteafd_loader::families::kimi_k3::decode_capacity(decode_rows);
         let pages = cuteafd_loader::families::kimi_k3::COMPILED_CONTEXT.div_ceil(64);
@@ -387,24 +387,24 @@ pub(crate) fn resolve_native_programs(programs: &Programs<'_>,
 
 impl<'a> NativePrograms<'a> {
     pub(crate) fn load(device: Device<'a>, cfg: &KimiK3Config,
-        programs: &'a Programs<'a>, ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaCacheFormat) -> Result<Self> {
+        programs: &'a Programs<'a>, ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaKvLayout) -> Result<Self> {
         Self::load_with_core(device, cfg, programs, ffn_mode, cache_format, &Default::default(), 4096)
     }
     pub(crate) fn load_with_core(device: Device<'a>, cfg: &KimiK3Config, programs: &'a Programs<'a>,
-        ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaCacheFormat,
+        ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaKvLayout,
         inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize) -> Result<Self> {
         Self::load_for_ranks(device, cfg, programs, ffn_mode, cache_format, inventory, rows, 2)
     }
 
     pub(crate) fn load_for_ranks(device: Device<'a>, cfg: &KimiK3Config, programs: &'a Programs<'a>,
-        ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaCacheFormat,
+        ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaKvLayout,
         inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize) -> Result<Self> {
         let native = device.run(|| resolve_native_programs(programs, inventory, rows, ranks))?;
         Self::load_resolved(device, cfg, programs, ffn_mode, cache_format, inventory, rows, ranks, &native)
     }
 
     pub(crate) fn load_resolved(device: Device<'a>, cfg: &KimiK3Config, programs: &'a Programs<'a>,
-        ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaCacheFormat,
+        ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaKvLayout,
         inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize,
         native: &cuteafd_loader::placement::planner::native_attention::NativePrograms) -> Result<Self> {
         Self::load_resolved_rows(device, cfg, programs, ffn_mode, cache_format, inventory, rows, ranks, native, 64)
@@ -412,7 +412,7 @@ impl<'a> NativePrograms<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_resolved_rows(device: Device<'a>, cfg: &KimiK3Config, programs: &'a Programs<'a>,
-        ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaCacheFormat,
+        ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaKvLayout,
         inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize,
         native: &cuteafd_loader::placement::planner::native_attention::NativePrograms, decode_rows: usize) -> Result<Self> {
         use cuteafd_loader::placement::planner::native_attention::NativeResolution;
@@ -2402,7 +2402,7 @@ struct ContextRows {
 }
 
 impl ContextRows {
-    fn commit_bytes(&self, rank: usize, format: cuteafd_core::MlaCacheFormat) -> Result<Vec<u8>> {
+    fn commit_bytes(&self, rank: usize, format: cuteafd_core::MlaKvLayout) -> Result<Vec<u8>> {
         let unit = self.gathered.as_ref().and_then(|units| units.get(rank))
             .context("Kimi commit needs gathered rank metadata")?;
         let mut bytes = Vec::with_capacity(unit.commit.table.len() * 8);
@@ -3342,7 +3342,7 @@ mod tests {
                     copied += count;
                 }
                 assert_eq!(copied, (start..start + rows).filter(|position| position / 64 % 2 == rank).count());
-                for format in [cuteafd_core::MlaCacheFormat::Bf16, cuteafd_core::MlaCacheFormat::Fp8] {
+                for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
                     let scaled = context.commit_bytes(rank, format)?;
                     assert_eq!(scaled.len(), 3 * limit * 8);
                     for (actual, expected) in scaled.chunks_exact(8).zip(&unit.commit.table) {

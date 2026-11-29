@@ -398,7 +398,7 @@ mod tests {
                 .join("src/families/muse_spark/fixtures/drafters").join(name);
             let config:serde_json::Value=serde_json::from_slice(&std::fs::read(path)?)?;
             let admitted=cuteafd_loader::placement::families::muse_spark::drafter_inventory(&cfg,&config,16,16,
-                202112,188,cuteafd_loader::families::qwen4::Qwen4KvCache::Fp8)?;
+                202112,188,cuteafd_core::GqaPlaneKvLayout::Fp8)?;
             let rows=admitted.sequences*admitted.block;
             assert_eq!(admitted.head_scratch,(rows*(weights.stored_head_outputs(cfg.vocab_size)+cfg.vocab_size)*4) as u64);
         }

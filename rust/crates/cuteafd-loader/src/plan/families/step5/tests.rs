@@ -142,8 +142,8 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
     let programs = ProgramSet::from_manifest(&manifest, &["step5", "step52"]);
     let capacity = inventory::PRO_TOTAL_BYTES;
     let arch = ArchContext::coordinator(capacity, None);
-    for kv_format in [crate::families::qwen4::Qwen4KvCache::Bf16,
-        crate::families::qwen4::Qwen4KvCache::Fp8] {
+    for kv_format in [cuteafd_core::GqaPlaneKvLayout::Bf16,
+        cuteafd_core::GqaPlaneKvLayout::Fp8] {
         let inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: crate::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::placement::planner::serving::BlasHead::TensorLt,
             host: Default::default(), resident_weight_limit: None, spark_reply_formats: Default::default(),
             kv_format,
@@ -158,7 +158,7 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
             peer_diagnostics: false, onboard: None,
         };
         for depth in [0, 1, 3].into_iter().filter(|&depth| depth != 3
-            || kv_format == crate::families::qwen4::Qwen4KvCache::Bf16) {
+            || kv_format == cuteafd_core::GqaPlaneKvLayout::Bf16) {
             let admitted = admission::forecast_mtp(&cp, &inputs, depth)?;
             assert_eq!(admitted.cache.context, 1_048_576);
             assert_eq!(admitted.placement.pool_tokens, 1_048_576);
@@ -279,7 +279,7 @@ fn execution_owners_bind_native_weights_cache_and_exact_snapshots() {
         let dir = snapshot(quant);
         let cp = Checkpoint::open(dir.path()).unwrap();
         let cfg = Config::parse(&cp).unwrap();
-        let diagnostic = Step5CacheLayout::new(&cfg, 1, 1024, 0, 64, 64, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap();
+        let diagnostic = Step5CacheLayout::new(&cfg, 1, 1024, 0, 64, 64, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
         // Exercise unequal owner counts, a rank with no CSA, and owned SWA.
         for (ranks, policy) in [(1, 0), (2, 0), (2, 1), (2, 2)] {
             let modes: Vec<_> = (0..cfg.layers).map(|l| {
@@ -297,7 +297,7 @@ fn execution_owners_bind_native_weights_cache_and_exact_snapshots() {
             let head = if ranks == 1 { 0 } else { 1 };
             let owners = ExecutionOwnership::new(&cfg, ranks, ownership::plan(&modes, 0, head)).unwrap();
             assert_eq!(owners.routed_endpoints().unwrap(), 1);
-            let layout = Step5CacheLayout::for_execution(&cfg, &owners, 1024, 0, 64, 64, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap();
+            let layout = Step5CacheLayout::for_execution(&cfg, &owners, 1024, 0, 64, 64, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
             assert_eq!(layout.geometry.placement, if ranks == 1 { KvPlacement::SingleDevice }
                 else { KvPlacement::PartitionedLayers });
             assert_eq!(layout.geometry.ranks.iter().map(|r| r.persistent_unit_bytes).sum::<u64>(),
@@ -387,7 +387,7 @@ fn execution_owners_bind_native_weights_cache_and_exact_snapshots() {
                     assert_eq!(layout.csa_tail_bytes(rank, frontier % 64).unwrap(), state.regions.iter().map(|r| r.page_bytes * 2 / 64 * (frontier % 64) + if r.summaries.is_some() { frontier % 64 / 8 * 256 } else { 0 }).sum::<u64>());
                 }
             }
-            let mtp = Step5CacheLayout::for_execution(&cfg, &owners, 1024, 3, 64, 64, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap();
+            let mtp = Step5CacheLayout::for_execution(&cfg, &owners, 1024, 3, 64, 64, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
             for (rank, state) in mtp.ranks.iter().enumerate() {
                 assert_eq!(state.mtp_hidden.is_some(), rank == head as usize);
                 assert_eq!(state.mtp_stage_hidden.len(), if rank == head as usize { 3 } else { 0 });
@@ -422,7 +422,7 @@ fn execution_ownership_refuses_unbound_modes_and_checkpoint_changes() {
     let mut changed = cfg.clone();
     changed.full[3] = false;
     assert!(owners.validate_config(&changed).is_err());
-    assert!(crate::serving_capacity::step5::Step5CacheLayout::for_execution(&changed, &owners, 1024, 0, 64, 64, crate::families::qwen4::Qwen4KvCache::Bf16).is_err());
+    assert!(crate::serving_capacity::step5::Step5CacheLayout::for_execution(&changed, &owners, 1024, 0, 64, 64, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
 }
 
 #[test]
@@ -486,7 +486,7 @@ fn predictor_histories_are_private_charged_and_snapshotted_without_append_slack(
     let dir = snapshot("fp8");
     let cp = Checkpoint::open(dir.path()).unwrap();
     let cfg = Config::parse(&cp).unwrap();
-    for kv_format in [crate::families::qwen4::Qwen4KvCache::Bf16, crate::families::qwen4::Qwen4KvCache::Fp8] {
+    for kv_format in [cuteafd_core::GqaPlaneKvLayout::Bf16, cuteafd_core::GqaPlaneKvLayout::Fp8] {
     for depth in 0..=3 {
         let layout = Step5CacheLayout::new(&cfg, 2, 1 << 20, depth, 256, 256, kv_format).unwrap();
         let state = &layout.ranks[0];
@@ -538,7 +538,7 @@ fn predictor_marks_validate_independent_frontiers_and_ignore_rejected_rows() {
     let dir = snapshot("fp8");
     let cp = Checkpoint::open(dir.path()).unwrap();
     let cfg = Config::parse(&cp).unwrap();
-    for kv_format in [crate::families::qwen4::Qwen4KvCache::Bf16, crate::families::qwen4::Qwen4KvCache::Fp8] {
+    for kv_format in [cuteafd_core::GqaPlaneKvLayout::Bf16, cuteafd_core::GqaPlaneKvLayout::Fp8] {
     let layout = Step5CacheLayout::new(&cfg, 1, 1024, 3, 64, 64, kv_format).unwrap();
     let state = &layout.ranks[0];
     for stages in [[600, 0, 0], [600, 598, 0], [600, 598, 597]] {
@@ -581,7 +581,7 @@ fn exact_cache_layout_charges_dense_summaries_and_every_retained_byte() {
     let dir = snapshot("fp8");
     let cp = Checkpoint::open(dir.path()).unwrap();
     let cfg = Model::open(&cp).unwrap().cfg;
-    for kv_format in [crate::families::qwen4::Qwen4KvCache::Bf16, crate::families::qwen4::Qwen4KvCache::Fp8] {
+    for kv_format in [cuteafd_core::GqaPlaneKvLayout::Bf16, cuteafd_core::GqaPlaneKvLayout::Fp8] {
     for ranks in [1, 2] {
         let layout = Step5CacheLayout::new(&cfg, ranks, 1 << 20, 3, 64, 64, kv_format).unwrap();
         assert_eq!(layout.mtp_hidden_rows, 640);
@@ -1824,7 +1824,7 @@ fn target_ring_is_one_unit_and_the_reserve_only_sizes_step_storage() {
     use crate::serving_capacity::step5::{swa_ring, Step5CacheLayout};
     let fixture = exl3_snapshot();
     let cfg = Config::parse(&Checkpoint::open(fixture.path()).unwrap()).unwrap();
-    let fp8 = crate::families::qwen4::Qwen4KvCache::Fp8;
+    let fp8 = cuteafd_core::GqaPlaneKvLayout::Fp8;
     let one = Step5CacheLayout::new(&cfg, 1, 1 << 20, 3, 2752, 2752, fp8).unwrap();
     let reserve = Step5CacheLayout::new(&cfg, 1, 1 << 20, 3, 2752, 3 * 2752, fp8).unwrap();
     assert_eq!(one.ring, swa_ring(512, 2752).unwrap());
@@ -2238,7 +2238,7 @@ fn default_vision_and_native_fp8_single_gpu_use_joint_admission() -> anyhow::Res
                 rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; gpus],
                 workspace_manifest: Some(manifest.to_path_buf()),
                 native_mtp_layers: 3,
-                step5_kv: crate::families::qwen4::Qwen4KvCache::Fp8,
+                step5_kv: cuteafd_core::GqaPlaneKvLayout::Fp8,
                 ..Default::default()
             }), ..Default::default()
         })?;

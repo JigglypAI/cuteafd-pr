@@ -10,7 +10,8 @@ use anyhow::Context as _;
 use crate::families::hy4_flash::engram::{mapped_engram_bytes, Hy4EngramShape};
 use crate::families::hy4_flash::execution::{CacheLayout, INDEX_GROUP_RECORD_BYTES, PAGE_ROWS};
 use crate::families::hy4_flash::weight_layout::{fp8_role, target_arenas};
-use crate::families::hy4_flash::{Hy4FlashConfig, Hy4KvCache};
+use crate::families::hy4_flash::Hy4FlashConfig;
+use cuteafd_core::MlaKvLayout;
 use crate::formats::mapped_preload::MappedPlacement;
 use crate::formats::trellis_core::CoreProjection;
 use crate::placement::families::hy4_flash::{
@@ -67,7 +68,7 @@ pub struct FactsRequest<'a> {
     pub catalog: &'a crate::OfficialV41Catalog,
     pub cfg: &'a Hy4FlashConfig,
     pub model_core: &'a BTreeMap<String, CoreProjection>,
-    pub kv_format: Hy4KvCache,
+    pub kv_format: MlaKvLayout,
     pub dfly2: bool,
     pub tp2_dflash: bool,
     pub manifest_path: Option<&'a Path>,

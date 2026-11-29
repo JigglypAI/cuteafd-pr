@@ -115,11 +115,11 @@ impl LanePlanes {
     pub const SPAN: [&'static str; 5] = ["hidden", "residual", "route_ids", "route_weights", "expert_wire"];
 
     pub fn with_waves(cfg: &MuseSparkConfig, ranks: usize, rows: usize, waves: usize) -> Result<Self> {
-        Self::with_format(cfg, ranks, rows, waves, super::cache::MuseKvCache::Bf16)
+        Self::with_format(cfg, ranks, rows, waves, cuteafd_core::GqaRowKvLayout::Bf16)
     }
 
     pub fn with_format(cfg: &MuseSparkConfig, ranks: usize, rows: usize, waves: usize,
-        format: super::cache::MuseKvCache) -> Result<Self> {
+        format: cuteafd_core::GqaRowKvLayout) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2) && (1..=4096).contains(&rows) && (1..=4).contains(&waves), "Muse lane geometry");
         let (h, e, d) = (cfg.hidden, cfg.expert_hidden, cfg.head_dim);
         let (q, kv) = (cfg.heads * d / ranks, cfg.kv_heads * d / ranks);

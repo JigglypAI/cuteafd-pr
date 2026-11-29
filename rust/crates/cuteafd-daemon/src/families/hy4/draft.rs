@@ -25,14 +25,8 @@ use cuteafd_core::memory_layout::{ArenaTag, Tag};
 use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use cuteafd_ffi::{Bf16Add, CuteafdDeviceBuffer as Buffer, F32Add};
-use cuteafd_loader::families::hy4::{
-    draft::{
-        attention_scratch_bytes, matrix_split, trellis_id, Admission, RankAdmission, HEADS,
-        MAX_BATCH, MLP_WIDTH, PREFIX,
-    },
-    execution::KV_A_PADDED,
-    Hy4Config, Hy4DflyConfig, Hy4KvCache,
-};
+use cuteafd_loader::families::hy4::{draft::{attention_scratch_bytes, matrix_split, trellis_id, Admission, RankAdmission, HEADS, MAX_BATCH, MLP_WIDTH, PREFIX}, execution::KV_A_PADDED, Hy4Config, Hy4DflyConfig};
+use cuteafd_core::MlaKvLayout;
 use cuteafd_loader::formats::dense_trellis::TrellisSide;
 use cuteafd_loader::formats::trellis_core::CoreSplit;
 use cuteafd_loader::plan::Checkpoint;
@@ -135,7 +129,7 @@ impl<'a> DraftRank<'a> {
         text: &Hy4Config,
         cfg: &Hy4DflyConfig,
         admission: RankAdmission,
-        format: Hy4KvCache,
+        format: MlaKvLayout,
         slots: usize,
         tp: usize,
     ) -> Result<Self> {
@@ -287,7 +281,7 @@ impl<'a> DraftRank<'a> {
                 bound.insert(key, programs.program(&format!("hy4_{suffix}"), args)?);
             }
         }
-        let f = format.name();
+        let f = format.label();
         bound.insert(
             "gather",
             programs.program(&format!("hy4_draft_gather_{f}"), &["pool", "table", "staging"])?,
@@ -803,7 +797,7 @@ impl<'a> DraftRank<'a> {
 
 pub(super) struct Drafter<'a> {
     pub cfg: Hy4DflyConfig,
-    format: Hy4KvCache,
+    format: MlaKvLayout,
     ranks: Vec<DraftRank<'a>>,
     frontiers: Vec<Cell<Option<usize>>>,
     verify_rows: usize,
@@ -819,7 +813,7 @@ impl<'a> Drafter<'a> {
         text: &Hy4Config,
         cfg: Hy4DflyConfig,
         admission: Admission,
-        format: Hy4KvCache,
+        format: MlaKvLayout,
         slots: usize,
         verify_rows: usize,
     ) -> Result<Self> {

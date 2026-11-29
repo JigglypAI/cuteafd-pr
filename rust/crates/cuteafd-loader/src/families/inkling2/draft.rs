@@ -1,7 +1,6 @@
 //! Bundled recurrent drafter facts; the shared solver decides pool and placement.
-use crate::{formats::block_dspark::recurrent::{loading::{RecurrentSource,RecurrentWeightLayout},
-    runtime::RecurrentRuntimeLayout,RecurrentBlockConfig},families::qwen4::Qwen4KvCache,
-    plan::checkpoint::CheckpointView};
+use crate::{formats::block_dspark::recurrent::{loading::{RecurrentSource, RecurrentWeightLayout}, runtime::RecurrentRuntimeLayout, RecurrentBlockConfig}, plan::checkpoint::CheckpointView};
+use cuteafd_core::GqaPlaneKvLayout;
 use anyhow::{ensure,Context,Result};
 
 /// Target and drafter banks share this single combined-budget slot count.
@@ -21,7 +20,7 @@ pub fn fold_programs(hidden: usize, rank: usize, stored: usize) -> [String; 2] {
 }
 
 #[derive(Debug,Clone,Copy)]
-pub struct Selection {pub kv_cache:Qwen4KvCache,pub sms:usize}
+pub struct Selection {pub kv_cache:GqaPlaneKvLayout,pub sms:usize}
 
 #[derive(Debug,Clone)]
 pub struct DraftLayout {
@@ -35,7 +34,7 @@ pub struct DraftLayout {
 }
 impl DraftLayout {
     pub fn new(view:&CheckpointView,ranks:usize,slots:usize,sequences:usize,context:usize,pool:usize,
-        prefill:usize,waves:usize,sms:usize,format:Qwen4KvCache,manifest:Option<&serde_json::Value>)->Result<Self>{
+        prefill:usize,waves:usize,sms:usize,format:GqaPlaneKvLayout,manifest:Option<&serde_json::Value>)->Result<Self>{
         let (config, weights, _) = Self::select_weights(view, ranks, 0)?;
         Self::from_weights(config, weights, slots, sequences, context, pool, prefill, waves, sms, format, manifest)
     }
@@ -50,14 +49,14 @@ impl DraftLayout {
 
     pub fn from_weights(config: RecurrentBlockConfig, weights: Vec<RecurrentWeightLayout>, slots: usize,
         sequences: usize, context: usize, pool: usize, prefill: usize, waves: usize, sms: usize,
-        format: Qwen4KvCache, manifest: Option<&serde_json::Value>) -> Result<Self> {
+        format: GqaPlaneKvLayout, manifest: Option<&serde_json::Value>) -> Result<Self> {
         Self::from_weights_for_decode_rows(config, weights, slots, sequences, context, pool, prefill, waves, 64, sms, format, manifest)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn from_weights_for_decode_rows(config: RecurrentBlockConfig, weights: Vec<RecurrentWeightLayout>, slots: usize,
         sequences: usize, context: usize, pool: usize, prefill: usize, waves: usize, decode_rows: usize, sms: usize,
-        format: Qwen4KvCache, manifest: Option<&serde_json::Value>) -> Result<Self> {
+        format: GqaPlaneKvLayout, manifest: Option<&serde_json::Value>) -> Result<Self> {
         let ranks = weights.len();
         ensure!(matches!(ranks, 1 | 2) && slots > 0 && sequences > 0 && prefill > 0 && waves > 0
             && (1..=128).contains(&decode_rows),

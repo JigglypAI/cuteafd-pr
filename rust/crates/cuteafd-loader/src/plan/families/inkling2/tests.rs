@@ -7,7 +7,7 @@ fn pool_facts(cfg: &crate::families::inkling2::Inkling2Config,
     context: impl Into<crate::placement::planner::Context>, requested: Option<u64>)
     -> crate::placement::PoolFacts {
     let units = crate::families::inkling2::admission::pool_memory(cfg,
-        crate::families::inkling2::InklingKvCache::Bf16, modes, page_rows, cards)
+        cuteafd_core::GqaRowKvLayout::Bf16, modes, page_rows, cards)
         .iter().map(|memory| memory.bytes_per_unit).collect::<Vec<_>>();
     crate::plan::testing::pool_facts(cards, context, requested, page_rows, &units)
 }
@@ -417,7 +417,7 @@ fn installed_native_measured_five_sparks_fit_with_exact_ledgers() -> anyhow::Res
     let input = testing::BudgetedPlanInput::open(&snapshot)?;
     let options = PlanOptions { placement: ExpertPlacement::from_spark_ranks(6),
         vision: MediaMode::Off, audio: MediaMode::Off,
-        layout: Some(LayoutOptions { workspace_manifest: Some(manifest), inkling_kv: crate::families::inkling2::InklingKvCache::Bf16, ..Default::default() }),
+        layout: Some(LayoutOptions { workspace_manifest: Some(manifest), inkling_kv: cuteafd_core::GqaRowKvLayout::Bf16, ..Default::default() }),
         ..Default::default() };
     let report = input.plan(&options)?;
     assert_eq!(report.runtime, Some(RuntimeStatus::Serving));
@@ -428,9 +428,9 @@ fn installed_native_measured_five_sparks_fit_with_exact_ledgers() -> anyhow::Res
     let pool = report.memory_layout.as_ref().unwrap().pool_tokens;
     assert!(pool >= 2_097_152, "pool {pool} grew into the memory bound");
     let mut fp8_options = options.clone();
-    fp8_options.layout.as_mut().unwrap().inkling_kv = Default::default();
+    fp8_options.layout.as_mut().unwrap().inkling_kv = crate::families::inkling2::DEFAULT_KV;
     assert_eq!(fp8_options.layout.as_ref().unwrap().inkling_kv,
-        crate::families::inkling2::InklingKvCache::Fp8);
+        cuteafd_core::GqaRowKvLayout::Fp8);
     let fp8 = input.plan(&fp8_options)?;
     assert!(fp8.fits && fp8.placement_supported && fp8.native_serving_admitted, "{:?}", fp8.hints);
     let fp8_pool = fp8.memory_layout.as_ref().unwrap().pool_tokens;
@@ -617,7 +617,7 @@ fn installed_inkling_mc_views_have_native_target_and_draft_programs() -> anyhow:
         let target = CoordinatorWeights::plan(&checkpoint, &cfg, 1,
             &layer_modes(&cfg, 1, AttentionPlacement::Heads))?.remove(0);
         let drafts = DraftLayout::new(&view, 1, 16, 8, 262144, 2_097_152, 2048, 3, 188,
-            Default::default(), Some(&exports))?;
+            cuteafd_core::GqaPlaneKvLayout::Fp8, Some(&exports))?;
         let draft = &drafts.weights[0];
         let compact = mode != CoreView::Original;
         assert_eq!(target.stored_head(), compact.then_some(201088));
@@ -664,7 +664,7 @@ fn installed_inkling_mc_tp2(mode: crate::plan::checkpoint::CoreView) -> anyhow::
     let cfg = Inkling2Config::from_hf(&checkpoint.config)?;
     let weights = SelectedWeights::new(&checkpoint, &cfg, 2, AttentionPlacement::Heads, true)?;
     let draft = DraftLayout::new(&view, 2, 16, 8, 262144, 2_097_152, 2048, 3, 188,
-        Default::default(), Some(&exports))?;
+        cuteafd_core::GqaPlaneKvLayout::Fp8, Some(&exports))?;
     let target_o = "model.llm.layers.0.attn.wo_ud";
     let draft_o = "mtp.layers.0.self_attn.o_proj.weight";
     let draft_down = "mtp.layers.0.mlp.down_proj.weight";
@@ -754,7 +754,7 @@ fn shared_recipe_charges_every_owner_once_on_one_and_two_rtx() {
                     tp2_rows: None }
             }).collect()
         }).collect() };
-        let inputs = InklingInputs { cfg: cfg.clone(), kv_format: crate::families::inkling2::InklingKvCache::Bf16, gpus, spark_ranks: ranks, context: Context::automatic(1 << 20),
+        let inputs = InklingInputs { cfg: cfg.clone(), kv_format: cuteafd_core::GqaRowKvLayout::Bf16, gpus, spark_ranks: ranks, context: Context::automatic(1 << 20),
             pool: crate::placement::prepare_pool(pool_facts(&cfg, &modes, shared::PAGE_ROWS,
             &vec![96 << 30; gpus], Context::automatic(1 << 20), None)).unwrap(), prefill, decode_rows: shared::DECODE_ROWS, sequences: 16, prefix_entries: 8, prefix_mark_budget: 2 << 30, prefix_mark_slots: crate::families::inkling2::draft::prefix_mark_slots(16, 8,
                 (0..cfg.layers).map(|layer| shared::SequenceState::new(&cfg,cfg.local[layer]).unwrap())
@@ -916,7 +916,7 @@ fn shared_recipe_charges_every_owner_once_on_one_and_two_rtx() {
         });
         assert_eq!(explicit.solved.pool_tokens, admitted.solved.pool_tokens);
         let mut fp8_inputs = inputs.clone();
-        fp8_inputs.kv_format = crate::families::inkling2::InklingKvCache::Fp8;
+        fp8_inputs.kv_format = cuteafd_core::GqaRowKvLayout::Fp8;
         let fp8_contract = fp8_inputs.prepare(&request).unwrap();
         for component in &contract.components {
             let ComponentKind::Allocation { template, .. } = &component.kind else { continue };

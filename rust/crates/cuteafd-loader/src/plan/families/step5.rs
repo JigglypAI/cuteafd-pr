@@ -5,6 +5,9 @@ use cuteafd_core::{DType, FfnActivation};
 use crate::plan::{checkpoint::Checkpoint, family::*, format::QuantOperand, names::indexed, spec::*};
 
 mod placement;
+
+/// Step-5 target KV records when a launch names none (serve's `--kv-cache` default).
+pub const DEFAULT_KV: cuteafd_core::GqaPlaneKvLayout = cuteafd_core::GqaPlaneKvLayout::Fp8;
 pub mod admission;
 pub mod exl3;
 pub mod native;

@@ -4,6 +4,9 @@ use crate::serving_capacity::{self as cache, glmf_graphs};
 use crate::placement::*;
 use cuteafd_core::memory_layout::{Basis, Category};
 
+/// One MLA layer's latent record ([`crate::families::glm5_flash::KV_LAYOUT`], 528 B).
+const RECORD_BYTES: u64 = crate::families::glm5_flash::KV_LAYOUT.nope_record_bytes() as u64;
+
 pub mod admission;
 
 /// Two-GPU attention placement of GLM Flash's MLA layers and the `context` programs' scratch.
@@ -160,7 +163,7 @@ pub fn context_workspace(cfg: &GlmNextConfig, extent: u64, rows: u64, lanes: u64
 
 pub fn context_buffers(cfg: &GlmNextConfig, extent: u64, rows: u64, lanes: u64,
     context: GlmfAttention) -> ContextBuffers {
-    ContextBuffers { staging_unit_bytes: 256 * 528 + 64 * 132, staging_unit_rows: 256,
+    ContextBuffers { staging_unit_bytes: 256 * RECORD_BYTES + 64 * 132, staging_unit_rows: 256,
         query_row_bytes: cfg.heads as u64 / 2 * 512 * 2,
         partial_row_bytes: cfg.heads as u64 / 2 * (512 * 2 + 4),
         candidate_row_bytes: (cfg.index_topk / cfg.index_kpool) as u64 * 8,
@@ -261,7 +264,7 @@ pub fn replicated_mla_bytes(cfg: &GlmNextConfig, index: cache::GlmfIndexCache,
     }
     let replicas = placed.layers.iter().zip(&cfg.attention).filter(|(layer, kind)|
         **kind == GlmNextAttention::Mla && layer.mode == LayerMode::HeadSplit).count() as u64;
-    let unit = 256 * (528 + if index == cache::GlmfIndexCache::Keys { 512 } else { 0 }) + 64 * 132;
+    let unit = 256 * (RECORD_BYTES + if index == cache::GlmfIndexCache::Keys { 512 } else { 0 }) + 64 * 132;
     replicas.checked_mul(unit).and_then(|bytes| bytes.checked_mul(placed.pool_tokens.div_ceil(256)))
         .ok_or(PlacementError::Overflow("GLM Flash replicated MLA records"))
 }
@@ -269,7 +272,7 @@ pub fn replicated_mla_bytes(cfg: &GlmNextConfig, index: cache::GlmfIndexCache,
 /// Shared checkpoint-derived inventory; linear/attention scratch follows the chosen GPU.
 pub fn drafter_inventory(config: &serde_json::Value, slots: usize, sequences: usize,
     sms: &[u64], representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
-    mode: u8, kv_cache: crate::families::qwen4::Qwen4KvCache) -> Result<(MovablePart, Vec<u64>), crate::families::glm5::draft_representation::GlmDraftStorageError> {
+    mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<(MovablePart, Vec<u64>), crate::families::glm5::draft_representation::GlmDraftStorageError> {
     use crate::families::glm5::draft_representation::{draft_resident_bytes_with_mode, GlmDraftStorageError};
     if ![1, 2].contains(&sms.len()) {
         return Err(GlmDraftStorageError::Unsupported("GLM Flash draft candidate inventory needs one or two GPUs"));
@@ -293,7 +296,7 @@ pub fn drafter_inventory(config: &serde_json::Value, slots: usize, sequences: us
 pub fn drafter_tp2_inventory(snapshot: &std::path::Path,
     capacity: crate::families::glm5::draft_representation::GlmDraftCapacity, sms: &[u64],
     representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
-    mode: u8, kv_cache: crate::families::qwen4::Qwen4KvCache)
+    mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout)
     -> anyhow::Result<Vec<crate::families::glm5::draft_physical::GlmDflashPhysicalLayout>> {
     anyhow::ensure!(sms.len() == 2, "TP2 DFlash requires two coordinator GPUs");
     sms.iter().enumerate().map(|(rank, &sm)| crate::families::glm5::draft_physical::GlmDflashPhysicalLayout::read_tp(
@@ -401,7 +404,7 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
     let mut layers = Vec::new();
     for layer in 0..i.layers {
         let mla = i.cfg.attention[layer] == GlmNextAttention::Mla;
-        let unit = if mla { 256 * (528 + if i.index == cache::GlmfIndexCache::Keys { 512 } else { 0 }) + 64 * 132 } else { 0 };
+        let unit = if mla { 256 * (RECORD_BYTES + if i.index == cache::GlmfIndexCache::Keys { 512 } else { 0 }) + 64 * 132 } else { 0 };
         layers.push(LayerDemand { kind: if mla { AttentionClass::Dsa } else { AttentionClass::Kda },
             weights: ModeBytes::default(), kv_unit: KvDemand { unit_bytes_whole: unit, unit_bytes_split: [unit; 2],
                 unit_bytes_context: mla.then_some([unit / 2; 2]) },
@@ -1397,10 +1400,10 @@ pub(crate) mod tests {
     #[test]
     fn draft_inventory_keeps_owned_bytes_independent_and_scratch_candidate_local() {
         use crate::families::glm5::draft_representation::{draft_resident_bytes_with_mode, GlmDraftRepresentation};
-        use crate::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         for mode in 0..=2 {
             for representation in [GlmDraftRepresentation::Fp8Only, GlmDraftRepresentation::Bf16Only] {
-                for format in [Qwen4KvCache::Bf16, Qwen4KvCache::Fp8] {
+                for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
                     let (owned, scratch) = drafter_inventory(&draft_config(), 8, 8, &[188, 170], representation, mode, format).unwrap();
                     for (rank, sms) in [188, 170].into_iter().enumerate() {
                         let expected = draft_resident_bytes_with_mode(&draft_config(), 8, 8,
@@ -1416,7 +1419,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        let (owned, scratch) = drafter_inventory(&draft_config(), 8, 8, &[188, 170], GlmDraftRepresentation::Fp8Only, 2, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap();
+        let (owned, scratch) = drafter_inventory(&draft_config(), 8, 8, &[188, 170], GlmDraftRepresentation::Fp8Only, 2, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
         let old_attention = 8 * 8 * 17 * 64 * 130 * 4;
         let attention: Vec<_> = [188, 170].into_iter().map(|sms|
             cache::draft_attention_workspace_bytes(8, 8, 2, 2056, 128, sms).unwrap()).collect();
@@ -1450,7 +1453,7 @@ pub(crate) mod tests {
     #[test]
     fn draft_device_requests_cover_each_drafter_row_exactly() {
         use crate::families::glm5::draft_representation::GlmDraftRepresentation;
-        use crate::families::qwen4::Qwen4KvCache;
+        use cuteafd_core::GqaPlaneKvLayout;
         // The runtime's checkpoint reader validates the fields the plan's loose
         // fixture omits; fill in the shipping drafter's own values.
         let mut config = draft_config();
@@ -1466,9 +1469,9 @@ pub(crate) mod tests {
         for mode in 0..=2 {
             for representation in [GlmDraftRepresentation::Fp8Only, GlmDraftRepresentation::Bf16Only] {
                 let (owned, scratch) = drafter_inventory(&config, 8, 8, &sms,
-                    representation, mode, Qwen4KvCache::Bf16).unwrap();
+                    representation, mode, GqaPlaneKvLayout::Bf16).unwrap();
                 let (resident, linear) = crate::families::glm5::draft_physical::draft_device_requests(
-                    &config, 8, 8, &sms, representation, mode, Qwen4KvCache::Bf16)
+                    &config, 8, 8, &sms, representation, mode, GqaPlaneKvLayout::Bf16)
                     .unwrap().expect("DFlash has an exact request inventory");
                 for rank in 0..2 {
                     assert_eq!(resident[rank].iter().sum::<u64>(),
@@ -1485,7 +1488,7 @@ pub(crate) mod tests {
     fn draft_inventory_rejects_bad_devices_and_orphan_or_overflow_scratch() {
         use crate::families::glm5::draft_representation::GlmDraftRepresentation;
         for sms in [vec![], vec![188, 170, 188], vec![0], vec![4097], vec![188, 0]] {
-            assert!(drafter_inventory(&draft_config(), 8, 8, &sms, GlmDraftRepresentation::Fp8Only, 2, crate::families::qwen4::Qwen4KvCache::Bf16).is_err());
+            assert!(drafter_inventory(&draft_config(), 8, 8, &sms, GlmDraftRepresentation::Fp8Only, 2, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
         }
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(2)).unwrap();
         let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
@@ -1509,7 +1512,7 @@ pub(crate) mod tests {
                 "num_key_value_heads":8, "head_dim":64, "vocab_size":154880, "rms_norm_eps":1e-6,
                 "rope_parameters":{"rope_type":"default","rope_theta":10000.0}, "hidden_act":"silu",
                 "layer_types":["sliding_attention","sliding_attention","sliding_attention"], "sliding_window":2048}});
-        let (owned, scratch) = drafter_inventory(&config, 8, 8, &[188, 170], GlmDraftRepresentation::Fp8Only, 2, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap();
+        let (owned, scratch) = drafter_inventory(&config, 8, 8, &[188, 170], GlmDraftRepresentation::Fp8Only, 2, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(2)).unwrap();
         let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
         input.drafter_bytes = owned.memory.resident;
@@ -1527,7 +1530,7 @@ pub(crate) mod tests {
         let config = draft_config();
         let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(2)).unwrap();
         let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
-        let (owned, scratch) = drafter_inventory(&config, 8, 8, &[188, 170], GlmDraftRepresentation::Fp8Only, 2, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap();
+        let (owned, scratch) = drafter_inventory(&config, 8, 8, &[188, 170], GlmDraftRepresentation::Fp8Only, 2, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
         input.drafter_bytes = owned.memory.resident;
         input.drafter_weights = owned.resident_weights;
         input.drafter_scratch = scratch;
@@ -1563,7 +1566,7 @@ pub(crate) mod tests {
             // Make one target rank heavier without forcing the Movable's home.
             planned.resident[1 - expected_home as usize].weights += 6 << 30;
             let (owned, scratch) = drafter_inventory(&draft_config(), 8, 8, &[188, 170],
-                GlmDraftRepresentation::Fp8Only, 2, crate::families::qwen4::Qwen4KvCache::Bf16).unwrap();
+                GlmDraftRepresentation::Fp8Only, 2, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
             planned.drafter_bytes = owned.memory.resident;
             planned.drafter_weights = owned.resident_weights;
             planned.drafter_scratch = scratch;

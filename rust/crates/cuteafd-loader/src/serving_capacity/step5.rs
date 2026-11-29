@@ -2,7 +2,8 @@
 //! This is cache storage, not serving admission: executable workspace, graph,
 //! transport and weight owners must contribute their actual reservations too.
 use super::{CacheGeometryError, FamilyCacheGeometry, KvPlacement, RankCacheGeometry};
-use crate::{families::qwen4::Qwen4KvCache, plan::families::step5::Config};
+use crate::plan::families::step5::Config;
+use cuteafd_core::GqaPlaneKvLayout;
 
 pub const PAGE_ROWS: u64 = 64;
 pub const REGION_ROWS: u64 = 8;
@@ -87,7 +88,7 @@ pub struct Step5CacheLayout {
     pub ranks: Vec<RankState>,
     pub geometry: FamilyCacheGeometry,
     pub context: u64,
-    pub kv_format: Qwen4KvCache,
+    pub kv_format: GqaPlaneKvLayout,
     pub mtp_hidden_rows: u64,
     /// Target SWA rings: [`swa_ring`] of one prefill unit.
     pub ring: cuteafd_core::prefix::AppendRing,
@@ -164,21 +165,21 @@ impl Step5CacheLayout {
     /// `step_rows` (at least one unit) sizes staging and the target hidden
     /// history, which one step publishes for later steps.
     pub fn new(cfg: &Config, ranks: usize, context: u64, mtp: usize, unit_rows: u64, step_rows: u64,
-        kv_format: Qwen4KvCache) -> Result<Self, CacheGeometryError> {
+        kv_format: GqaPlaneKvLayout) -> Result<Self, CacheGeometryError> {
         Self::build(cfg, ranks, context, mtp, unit_rows, step_rows, kv_format, None)
     }
 
     /// The serving candidate uses the same validated ownership as its weights.
     /// This storage contract alone does not admit execution or serving.
     pub fn for_execution(cfg: &Config, ownership: &crate::plan::families::step5::ownership::ExecutionOwnership,
-        context: u64, mtp: usize, unit_rows: u64, step_rows: u64, kv_format: Qwen4KvCache) -> Result<Self, CacheGeometryError> {
+        context: u64, mtp: usize, unit_rows: u64, step_rows: u64, kv_format: GqaPlaneKvLayout) -> Result<Self, CacheGeometryError> {
         ownership.validate_config(cfg).map_err(|_| invalid("ownership/checkpoint geometry"))?;
         Self::build(cfg, ownership.ranks(), context, mtp, unit_rows, step_rows, kv_format, Some(ownership))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn build(cfg: &Config, ranks: usize, context: u64, mtp: usize, unit_rows: u64, step_rows: u64,
-        kv_format: Qwen4KvCache, ownership: Option<&crate::plan::families::step5::ownership::ExecutionOwnership>) -> Result<Self, CacheGeometryError> {
+        kv_format: GqaPlaneKvLayout, ownership: Option<&crate::plan::families::step5::ownership::ExecutionOwnership>) -> Result<Self, CacheGeometryError> {
         if unit_rows == 0 || unit_rows > step_rows {
             return Err(invalid("prefill unit outside the step rows"));
         }
@@ -317,7 +318,7 @@ impl Step5CacheLayout {
         let state = self.ranks.get(rank).ok_or_else(|| invalid("attention rank"))?;
         let heads = state.sliding.iter().filter(|s| !s.mtp).map(|s| s.query_heads)
             .chain(state.regions.iter().map(|s| s.query_heads)).max().unwrap_or(0);
-        let bytes = if self.kv_format == Qwen4KvCache::Fp8 && heads > 0 {
+        let bytes = if (match self.kv_format { GqaPlaneKvLayout::Fp8 => true, GqaPlaneKvLayout::Bf16 => false }) && heads > 0 {
             mul(&[self.ring.step, self.kv_format.plane_record_bytes(heads / 16, 192) as u64])?
         } else { 0 };
         let bytes = usize::try_from(bytes).map_err(|_| invalid("producer staging extent"))?;

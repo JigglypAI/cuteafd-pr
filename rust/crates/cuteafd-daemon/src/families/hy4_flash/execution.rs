@@ -43,7 +43,8 @@ use cuteafd_loader::families::hy4_flash::execution::{
 };
 use cuteafd_loader::placement::AttentionPlacement;
 use cuteafd_loader::placement::families::hy4_flash::DECODE_ROWS;
-use cuteafd_loader::families::hy4_flash::{Hy4FlashConfig, Hy4KvCache};
+use cuteafd_loader::families::hy4_flash::Hy4FlashConfig;
+use cuteafd_core::MlaKvLayout;
 use cuteafd_loader::formats::mapped_table::ReadPriority;
 use cuteafd_loader::formats::trellis_core::ProjectionScratchLayout;
 use cuteafd_loader::plan::checkpoint::Checkpoint;
@@ -373,7 +374,7 @@ impl<'a> ContextStaging<'a> {
     fn new(
         device: Device<'a>,
         cfg: &Hy4FlashConfig,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         rank: usize,
         max_seq_pages: usize,
     ) -> Result<Self> {
@@ -1939,7 +1940,7 @@ impl<'a> Hy4Engine<'a> {
         programs: &'a Programs<'a>,
         checkpoint: &Checkpoint,
         cfg: Hy4FlashConfig,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         attention: AttentionPlacement,
         max_rows: usize,
         decode_rows: usize,
@@ -1982,7 +1983,7 @@ impl<'a> Hy4Engine<'a> {
         mut preloaded_programs: Option<Vec<Hy4Programs<'a>>>,
         checkpoint: &Checkpoint,
         cfg: Hy4FlashConfig,
-        kv_format: Hy4KvCache,
+        kv_format: MlaKvLayout,
         attention: AttentionPlacement,
         unit_rows: usize,
         decode_rows: usize,
