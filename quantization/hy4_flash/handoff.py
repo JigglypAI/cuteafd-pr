@@ -32,6 +32,7 @@ class Placement:
     engram: bool = False
     adoption_host: str = ADOPTION_HOST
     keep_ref: str = KEEP_REF
+    task_intermediates: tuple[str, ...] = ()
 
     @property
     def model(self):
@@ -376,7 +377,7 @@ def retire(root, output, *, intermediates=(), build_root=None, engram_stage=None
         stage = _engram_staging(root, engram_stage, published['files']) if engram_stage else None
         return nest.retire(root, intermediates=intermediates, build_root=build_root, repo_id=layout.target.repo_id,
                            family=layout.target.family, build_prefix=layout.build_prefix, verified_staging=stage,
-                           placement_check='one_fabric_copy_per_file')
+                           placement_check='one_fabric_copy_per_file', task_intermediates=layout.task_intermediates)
 
 
 def run_cli(layout):

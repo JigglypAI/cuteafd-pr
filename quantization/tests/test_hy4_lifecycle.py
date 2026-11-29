@@ -329,12 +329,14 @@ def test_hy4_refuses_adoption_eviction_before_any_apply(published):
     assert not any(args[:2] == ('plan', 'apply') for args in call.calls)
     assert output.is_dir() and not (root / 'handoff-complete.json').exists()
 
-@pytest.mark.parametrize("family", ["hy4", "glm5_flash"])
+@pytest.mark.parametrize("family", ["hy4", "glm5_flash", "ernie55_flash"])
 def test_no_engram_placement_uses_its_own_ref_and_adoption_host(tmp_path, monkeypatch, family):
     if family == "hy4":
         from hy4.handoff import LAYOUT
-    else:
+    elif family == "glm5_flash":
         from glm5_flash.mul1_mc.publish import LAYOUT
+    else:
+        from ernie55_flash.handoff import LAYOUT
 
     root, output, managed, record = publication_fixture(tmp_path, LAYOUT, ())
     native = Native(record["files"], shared_blobs=True, layout=LAYOUT)

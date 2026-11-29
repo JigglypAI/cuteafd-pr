@@ -26,6 +26,32 @@ from kimi_k3.uniform_k2.storage import (
 
 DTYPES = {'BF16': 'bfloat16', 'F32': 'float32', 'F16': 'float16',
           'F8_E4M3': 'float8_e4m3fn', 'I16': 'int16', 'I32': 'int32'}
+# Families that share the strict direct-writer MUL1 contract.
+DIRECT_MUL1_FAMILIES = {"hy4_flash", "hy4", "glm5_flash", "ernie55_flash"}
+
+
+def check_source_shard(family, shard):
+    # ERNIE's twelve additional source tensors live outside the main index.
+    if family == "ernie55_flash" and shard == "flashindexer/flashindexer.safetensors":
+        return
+    if not shard or shard in (".", "..") or Path(shard).name != shard or any(c in shard for c in "\\\0\n\r"):
+        raise ValueError("unsafe original source shard")
+
+
+def native_direct_selection(family, compact, config):
+    """Resolve the native row layout corresponding to the compact module inventory."""
+    if family == "ernie55_flash":
+        from ernie55_flash.hca_format import original_selection
+        return original_selection(compact, config)
+    return compact
+
+
+def original_tensor_name(family, module):
+    if family == "ernie55_flash" and module.endswith(".self_attn.linear_o_group_proj"):
+        return module
+    return module + ".weight"
+
+
 PARENTS = {
     'glmf': ('GLM-5.3-Flash-EXL3-K4-Core-K6', '5d3fffe1df9c4a109bbbdafb60dc19df9fac019d'),
     'glmf-k325': ('GLM-5.3-Flash-EXL3-K4-MC', '91a8dbc9c12e790c65aa1a38c6aede6a3e23a77d'),
@@ -755,9 +781,6 @@ def _check_direct_markers(output, inv, markers, checked):
                 checked.add((filename, name))
 
 
-DIRECT_MUL1_FAMILIES = {"hy4_flash", "hy4", "glm5_flash"}
-
-
 def _direct_mul1_markers(inv, quantize, config, core, view):
     """Require full metadata for every indexed shared expert and compact projection."""
     if any(value.get('codebook') != 'mul1' or value.get('codebook_multiplier') != MUL1
@@ -800,8 +823,9 @@ def validate(output, *, verification='full'):
     if verification == 'streaming-receipts':
         source_names = set(state['core_tensors']['original'])
         if family in DIRECT_MUL1_FAMILIES:
+            expert_prefix = '.block_sparse_moe.experts.' if family == 'ernie55_flash' else '.mlp.experts.'
             source_names.update(n for n in state['direct_expected_specs']['original']
-                                if '.mlp.experts.' not in n)
+                                if expert_prefix not in n)
         if set(state['source_tensor_locations']) != source_names:
             raise ValueError('original streaming proof inventory is incomplete')
     for filename, receipt in state['new_shards'].items():
@@ -892,11 +916,12 @@ def validate(output, *, verification='full'):
     if reviewed_selection is None:
         recipe, compact_selection = family_recipe(family)
         reviewed_selection = original_core_selection(family, recipe, compact_selection)
+    reviewed_selection = native_direct_selection(family, reviewed_selection, load_json(output / 'config.json'))
     original_quant = load_json(output / 'quantize_config.json')
     for module, geometry in reviewed_selection.items():
         if module in original_quant['tensor_storage']:
             raise ValueError('original view still declares quantized core: ' + module)
-        if family != 'ml4' and original_native_specs.get(module + '.weight') != (
+        if family != 'ml4' and original_native_specs.get(original_tensor_name(family, module)) != (
                 'BF16', [geometry['out_features'], geometry['in_features']]):
             raise ValueError('original view omits native core or differs from source geometry: ' + module)
         if family == 'ml4':
@@ -911,8 +936,7 @@ def validate(output, *, verification='full'):
         # Direct sources can carry unindexed, bare-name MTP tensors.
         shard = location['shard'] if isinstance(location, dict) else location
         source_name = location['source_name'] if isinstance(location, dict) else name
-        if Path(shard).name != shard:
-            raise ValueError('unsafe original source shard')
+        check_source_shard(family, shard)
         if verification == 'streaming-receipts':
             receipt = state['new_shards'][original['mapping'][name]]
             proof = receipt.get('original_tensor_proofs', {}).get(name, {})
