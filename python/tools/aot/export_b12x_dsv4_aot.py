@@ -1039,6 +1039,22 @@ def glmf_stage_programs(g, decode_rows: int, prefill_rows: int):
     return out
 
 
+def glmf_stage_worklist(name, geometry, whole_geometry, decode_rows, prefill_rows, whole_requested):
+    """The rank-normalization writer has no head-dependent operands.
+
+    Retain one capacity-specific writer under the whole geometry's name, even
+    for a TP2-only export; the other stages still have rank-local geometry.
+    """
+    entries = glmf_stage_programs(geometry, decode_rows, prefill_rows)
+    if name == "glmf_stage":
+        return [(name, *item) for item in entries]
+    work = [(name, *item) for item in entries if not item[0].startswith("rank_norm_")]
+    if not whole_requested:
+        work += [("glmf_stage", *item) for item in glmf_stage_programs(
+            whole_geometry, decode_rows, prefill_rows) if item[0].startswith("rank_norm_")]
+    return work
+
+
 def glm_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
     """GLM 5.x programs, same (stem suffix, op, params, thunk) shape as ``programs``."""
     from b12x.integration.cuteafd import glm_attention as attn
@@ -1144,20 +1160,29 @@ def mimo_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
         ]
         # Compact SWA reads codes directly and commits the record bytes unchanged.
         for kind in ("full", "swa"):
+            out.append((f"{kind}_qkv_projection_m{rows}", "qkv_projection",
+                        {"kind": kind, "max_rows": rows, "fp8_only": mode},
+                        lambda k=kind, r=rows, m=mode: attn.compile_mimo_qkv_projection_aot(
+                            g, kind=k, max_rows=r, fp8_only=m)))
             formats = (("bf16", ""), ("int8", "_kvint8"))
             if kind == "swa":
                 formats += (("fp8", "_kvfp8"),)
             for kv, tag in formats:
                 out += [
-                    (f"{kind}_producer{tag}_m{rows}", "producer",
-                     {"kind": kind, "max_rows": rows, "fp8_only": mode, "kv": kv},
-                     lambda k=kind, r=rows, m=mode, c=kv: attn.compile_mimo_producer_aot(
-                         g, kind=k, max_rows=r, fp8_only=m, kv=c)),
                     (f"{kind}_attention{tag}_{mode}_m{rows}", "attention",
                      {"kind": kind, "route": mode, "max_rows": rows, "kv": kv},
                      lambda k=kind, m=mode, r=rows, c=kv: attn.compile_mimo_attention_aot(
                          g, kind=k, route=m, max_rows=r, kv=c)),
                 ]
+    for kind in ("full", "swa"):
+        formats = (("bf16", ""), ("int8", "_kvint8"))
+        if kind == "swa":
+            formats += (("fp8", "_kvfp8"),)
+        for kv, tag in formats:
+            out.append((f"{kind}_qkv_post{tag}", "qkv_post",
+                        {"kind": kind, "max_rows": prefill_rows, "kv": kv},
+                        lambda k=kind, r=prefill_rows, c=kv: attn.compile_mimo_qkv_post_aot(
+                            g, kind=k, max_rows=r, kv=c)))
     return out
 
 
@@ -1166,7 +1191,7 @@ def mimo_head_split_programs(g, decode_rows: int, prefill_rows: int, max_context
     KV heads, half the dense intermediate): the qkv producers, attention, o_proj (a partial
     over its heads) and dense FFN (a partial over its intermediate); norms, router, expert
     input and the LM head stay the whole model's programs."""
-    keep = ("o_m", "o_w8_m", "ffn_m", "full_producer_", "swa_producer_", "full_attention_", "swa_attention_")
+    keep = ("o_m", "o_w8_m", "ffn_m", "full_qkv_", "swa_qkv_", "full_attention_", "swa_attention_")
     return [item for item in mimo_programs(g, decode_rows, prefill_rows, max_context) if item[0].startswith(keep)]
 
 
@@ -1591,9 +1616,6 @@ def kimi_kda_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
             mla = kimi_mla.KimiMlaGeometry(heads=heads, kv_cache=cache)
             cache_suffix = "" if cache == "bf16" else "_fp8"
             for rows in sorted({decode_rows, prefill_rows}):
-                out.append((f"mla_producer{suffix}{cache_suffix}_m{rows}", "mla_producer",
-                            {"max_rows": rows, "heads": heads, "kv_cache": cache},
-                            lambda r=rows, g=mla: kimi_mla.compile_kimi_mla_producer_aot(g, max_rows=r)))
                 if cache == "bf16":
                     out.append((f"mla_output{suffix}_m{rows}", "mla_output", {"max_rows": rows, "heads": heads},
                                 lambda r=rows, g=mla: kimi_mla.compile_kimi_mla_output_aot(g, max_rows=r)))
@@ -1619,9 +1641,6 @@ def kimi_kda_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
             for cache in ("bf16", "fp8"):
                 mla = kimi_mla.KimiMlaGeometry(heads=heads, kv_cache=cache)
                 cache_suffix = "" if cache == "bf16" else "_fp8"
-                out.append((f"mla_producer{suffix}{cache_suffix}_m{wide}", "mla_producer",
-                            {"max_rows": wide, "heads": heads, "kv_cache": cache},
-                            lambda r=wide, g=mla: kimi_mla.compile_kimi_mla_producer_aot(g, max_rows=r)))
                 if cache == "bf16":
                     out.append((f"mla_output{suffix}_m{wide}", "mla_output", {"max_rows": wide, "heads": heads},
                                 lambda r=wide, g=mla: kimi_mla.compile_kimi_mla_output_aot(g, max_rows=r)))
@@ -1632,6 +1651,8 @@ def kimi_kda_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
                                     g, max_rows=r, max_context=max_context, mode=m)))
         out.extend(item for item in kimi_context_programs(wide, max_context)
                    if item[1] == "mla_partial")
+    from export_b12x_kimi_split_aot import stock_producer_programs
+    out.extend(stock_producer_programs(False, decode_rows, prefill_rows))
     return out
 
 
@@ -1677,8 +1698,6 @@ def kimi_k31_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
                 mla = kimi_mla.KimiMlaGeometry(heads=heads, kv_cache=cache, norm_eps=1e-5)
                 cache_suffix = "" if cache == "bf16" else "_fp8"
                 params = {"max_rows": rows, "heads": heads, "kv_cache": cache}
-                out.append((f"mla_producer{suffix}{cache_suffix}_m{rows}", "mla_producer", params,
-                            lambda r=rows, g=mla: kimi_mla.compile_kimi_mla_producer_aot(g, max_rows=r)))
                 out.append((f"sparse_mla{suffix}{cache_suffix}_m{rows}", "sparse_mla", params,
                             lambda r=rows, g=mla: kimi_dsa.compile_kimi_sparse_mla_aot(
                                 g, max_rows=r, row_chunk_size=index.sparse_mla_row_chunk_size)))
@@ -1721,8 +1740,6 @@ def kimi_k31_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
                 mla = kimi_mla.KimiMlaGeometry(heads=heads, kv_cache=cache, norm_eps=1e-5)
                 cache_suffix = "" if cache == "bf16" else "_fp8"
                 params = {"max_rows": wide, "heads": heads, "kv_cache": cache}
-                out.append((f"mla_producer{suffix}{cache_suffix}_m{wide}", "mla_producer", params,
-                            lambda r=wide, g=mla: kimi_mla.compile_kimi_mla_producer_aot(g, max_rows=r)))
                 out.append((f"sparse_mla{suffix}{cache_suffix}_m{wide}", "sparse_mla", params,
                             lambda r=wide, g=mla: kimi_dsa.compile_kimi_sparse_mla_aot(
                                 g, max_rows=r, row_chunk_size=index.sparse_mla_row_chunk_size)))
@@ -1735,6 +1752,8 @@ def kimi_k31_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
                                     {**params, "head_begin": begin, "head_count": 48},
                                     lambda r=wide, g=mla, b=begin: kimi_dsa.compile_kimi_sparse_mla_partial_aot(
                                         g, max_rows=r, head_begin=b, row_chunk_size=index.sparse_mla_row_chunk_size)))
+    from export_b12x_kimi_split_aot import stock_producer_programs
+    out.extend(stock_producer_programs(True, decode_rows, prefill_rows))
     return out
 
 
@@ -1965,8 +1984,8 @@ def qwen4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
     for mode, rows in (("decode", decode_rows), ("prefill", prefill_rows)):
         out += [
             (f"gdn_m{rows}", "gdn", {"max_rows": rows}, lambda r=rows: qwen4_gdn.compile_qwen4_gdn_aot(g, max_rows=r)),
-            (f"attn_producer_m{rows}", "attn_producer", {"max_rows": rows},
-             lambda r=rows: attn.compile_qwen4_attn_producer_aot(g, max_rows=r)),
+            (f"attn_projection_m{rows}", "attn_projection", {"max_rows": rows},
+             lambda r=rows: attn.compile_qwen4_attn_projection_aot(g, max_rows=r)),
             (f"index_topk_m{rows}", "index_topk", {"max_rows": rows, "max_context": max_context},
              lambda r=rows: attn.compile_qwen4_index_topk_aot(g, max_rows=r, max_context=max_context)),
             (f"sparse_gqa_m{rows}", "sparse_gqa", {"max_rows": rows, "route": mode},
@@ -1978,8 +1997,8 @@ def qwen4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
     out += [
         (f"gdn_fp8_m{rows}", "gdn", {"max_rows": rows, "fp8": True},
          lambda: qwen4_gdn.compile_qwen4_gdn_aot(g, max_rows=rows, fp8=True)),
-        (f"attn_producer_fp8_m{rows}", "attn_producer", {"max_rows": rows, "fp8": True},
-         lambda: attn.compile_qwen4_attn_producer_aot(g, max_rows=rows, fp8=True)),
+        (f"attn_projection_fp8_m{rows}", "attn_projection", {"max_rows": rows, "fp8": True},
+         lambda: attn.compile_qwen4_attn_projection_aot(g, max_rows=rows, fp8=True)),
         (f"attn_o_fp8_m{rows}", "attn_o", {"max_rows": rows, "fp8": True},
          lambda: attn.compile_qwen4_attn_o_aot(g, max_rows=rows, fp8=True)),
     ]
@@ -1991,26 +2010,21 @@ def qwen4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
         out += [
             (f"gdn_w8_m{cap}", "gdn", {"max_rows": cap, "fp8_only": mode},
              lambda r=cap, m=mode: qwen4_gdn.compile_qwen4_gdn_aot(g, max_rows=r, fp8_only=m)),
-            (f"attn_producer_w8_m{cap}", "attn_producer", {"max_rows": cap, "fp8_only": mode},
-             lambda r=cap, m=mode: attn.compile_qwen4_attn_producer_aot(g, max_rows=r, fp8_only=m)),
+            (f"attn_projection_w8_m{cap}", "attn_projection", {"max_rows": cap, "fp8_only": mode},
+             lambda r=cap, m=mode: attn.compile_qwen4_attn_projection_aot(g, max_rows=r, fp8_only=m)),
             (f"attn_o_w8_m{cap}", "attn_o", {"max_rows": cap, "fp8_only": mode},
              lambda r=cap, m=mode: attn.compile_qwen4_attn_o_aot(g, max_rows=r, fp8_only=m)),
         ]
-    # KV format is independent of projection-weight format; preserve the BF16 exports.
+    # Projection-weight and KV formats are independent. The post writer and
+    # pooled index update accept dynamic live rows, so export once per format.
+    for fmt, tag in (("bf16", ""), ("fp8", "_kv_fp8")):
+        out.append((f"attn_post{tag}", "attn_post", {"max_rows": prefill_rows, "kv_format": fmt},
+                    lambda c=fmt, r=prefill_rows: attn.compile_qwen4_attn_post_aot(g, max_rows=r, kv_format=c)))
     for mode, cap in (("decode", decode_rows), ("prefill", prefill_rows)):
         out += [
-            (f"attn_producer_kv_fp8_m{cap}", "attn_producer", {"max_rows": cap, "kv_format": "fp8"},
-             lambda r=cap: attn.compile_qwen4_attn_producer_aot(g, max_rows=r, kv_format="fp8")),
             (f"sparse_gqa_kv_fp8_m{cap}", "sparse_gqa", {"max_rows": cap, "kv_format": "fp8", "route": mode},
              lambda r=cap, m=mode: attn.compile_qwen4_sparse_gqa_aot(g, max_rows=r, kv_format="fp8", route=m)),
         ]
-    out.append((f"attn_producer_fp8_kv_fp8_m{decode_rows}", "attn_producer",
-                {"max_rows": decode_rows, "fp8": True, "kv_format": "fp8"},
-                lambda: attn.compile_qwen4_attn_producer_aot(g, max_rows=decode_rows, fp8=True, kv_format="fp8")))
-    for mode, cap in (("decode", decode_rows), ("prefill", prefill_rows)):
-        out.append((f"attn_producer_w8_kv_fp8_m{cap}", "attn_producer",
-                    {"max_rows": cap, "fp8_only": mode, "kv_format": "fp8"},
-                    lambda r=cap, m=mode: attn.compile_qwen4_attn_producer_aot(g, max_rows=r, fp8_only=m, kv_format="fp8")))
     # Wide decode/verify (DECODE_ROWS=128) additive exports: preserve every m64/m4096 export byte-identically.
     wide = 128
     if wide != decode_rows and wide != prefill_rows:
@@ -2021,8 +2035,8 @@ def qwen4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
              lambda r=wide: qwen4_gdn.compile_qwen4_gdn_commit_aot(g, replay_rows=r)),
             (f"gdn_m{wide}", "gdn", {"max_rows": wide, "decode": True},
              lambda r=wide: qwen4_gdn.compile_qwen4_gdn_aot(g, max_rows=r, decode=True)),
-            (f"attn_producer_m{wide}", "attn_producer", {"max_rows": wide},
-             lambda r=wide: attn.compile_qwen4_attn_producer_aot(g, max_rows=r)),
+            (f"attn_projection_m{wide}", "attn_projection", {"max_rows": wide},
+             lambda r=wide: attn.compile_qwen4_attn_projection_aot(g, max_rows=r)),
             (f"index_topk_m{wide}", "index_topk", {"max_rows": wide, "max_context": max_context},
              lambda r=wide: attn.compile_qwen4_index_topk_aot(g, max_rows=r, max_context=max_context)),
             (f"sparse_gqa_m{wide}", "sparse_gqa", {"max_rows": wide, "route": "decode"},
@@ -2031,26 +2045,18 @@ def qwen4_programs(g, decode_rows: int, prefill_rows: int, max_context: int):
              lambda r=wide: attn.compile_qwen4_attn_o_aot(g, max_rows=r)),
             (f"gdn_fp8_m{wide}", "gdn", {"max_rows": wide, "fp8": True},
              lambda r=wide: qwen4_gdn.compile_qwen4_gdn_aot(g, max_rows=r, fp8=True)),
-            (f"attn_producer_fp8_m{wide}", "attn_producer", {"max_rows": wide, "fp8": True},
-             lambda r=wide: attn.compile_qwen4_attn_producer_aot(g, max_rows=r, fp8=True)),
+            (f"attn_projection_fp8_m{wide}", "attn_projection", {"max_rows": wide, "fp8": True},
+             lambda r=wide: attn.compile_qwen4_attn_projection_aot(g, max_rows=r, fp8=True)),
             (f"attn_o_fp8_m{wide}", "attn_o", {"max_rows": wide, "fp8": True},
              lambda r=wide: attn.compile_qwen4_attn_o_aot(g, max_rows=r, fp8=True)),
             (f"gdn_w8_m{wide}", "gdn", {"max_rows": wide, "fp8_only": "decode"},
              lambda r=wide: qwen4_gdn.compile_qwen4_gdn_aot(g, max_rows=r, fp8_only="decode")),
-            (f"attn_producer_w8_m{wide}", "attn_producer", {"max_rows": wide, "fp8_only": "decode"},
-             lambda r=wide: attn.compile_qwen4_attn_producer_aot(g, max_rows=r, fp8_only="decode")),
+            (f"attn_projection_w8_m{wide}", "attn_projection", {"max_rows": wide, "fp8_only": "decode"},
+             lambda r=wide: attn.compile_qwen4_attn_projection_aot(g, max_rows=r, fp8_only="decode")),
             (f"attn_o_w8_m{wide}", "attn_o", {"max_rows": wide, "fp8_only": "decode"},
              lambda r=wide: attn.compile_qwen4_attn_o_aot(g, max_rows=r, fp8_only="decode")),
-            (f"attn_producer_kv_fp8_m{wide}", "attn_producer", {"max_rows": wide, "kv_format": "fp8"},
-             lambda r=wide: attn.compile_qwen4_attn_producer_aot(g, max_rows=r, kv_format="fp8")),
             (f"sparse_gqa_kv_fp8_m{wide}", "sparse_gqa", {"max_rows": wide, "kv_format": "fp8", "route": "decode"},
              lambda r=wide: attn.compile_qwen4_sparse_gqa_aot(g, max_rows=r, kv_format="fp8", route="decode")),
-            (f"attn_producer_fp8_kv_fp8_m{wide}", "attn_producer",
-             {"max_rows": wide, "fp8": True, "kv_format": "fp8"},
-             lambda r=wide: attn.compile_qwen4_attn_producer_aot(g, max_rows=r, fp8=True, kv_format="fp8")),
-            (f"attn_producer_w8_kv_fp8_m{wide}", "attn_producer",
-             {"max_rows": wide, "fp8_only": "decode", "kv_format": "fp8"},
-             lambda r=wide: attn.compile_qwen4_attn_producer_aot(g, max_rows=r, fp8_only="decode", kv_format="fp8")),
         ]
     return out
 
@@ -2063,13 +2069,16 @@ def qwen_dense_programs(g, decode_rows: int, prefill_rows: int, max_context: int
         ("norm", "norm", {}, lambda: dense.compile_qwen_dense_norm_aot(g)),
         ("add", "add", {}, lambda: dense.compile_qwen_dense_add_aot(g)),
         ("gdn_commit", "gdn_commit", {}, lambda: dense.compile_qwen_dense_gdn_commit_aot(g)),
+        (f"attn_projection_m{prefill_rows}", "attn_projection", {"max_rows": prefill_rows},
+         lambda: dense.compile_qwen_dense_projection_aot(g, max_rows=prefill_rows)),
     ]
+    for fmt, tag in (("bf16", ""), ("fp8", "_kv_fp8")):
+        out.append((f"attn_post{tag}", "attn_post", {"max_rows": prefill_rows, "kv_format": fmt},
+                    lambda c=fmt: dense.compile_qwen_dense_post_aot(g, max_rows=prefill_rows, kv_format=c)))
     for rows in dict.fromkeys((decode_rows, prefill_rows)):
         out += [
             (f"gdn_m{rows}", "gdn", {"max_rows": rows, "norm_dtype": str(norm_dtype)},
              lambda r=rows: dense.compile_qwen_dense_gdn_aot(g, max_rows=r, norm_dtype=norm_dtype)),
-            (f"attn_producer_m{rows}", "attn_producer", {"max_rows": rows},
-             lambda r=rows: dense.compile_qwen_dense_producer_aot(g, max_rows=r)),
             (f"full_gqa_m{rows}", "full_gqa", {"max_rows": rows, "max_splits": 1},
              lambda r=rows: dense.compile_qwen_dense_full_gqa_aot(g, max_rows=r, max_splits=1)),
             (f"attn_o_m{rows}", "attn_o", {"max_rows": rows},
@@ -2078,8 +2087,6 @@ def qwen_dense_programs(g, decode_rows: int, prefill_rows: int, max_context: int
              lambda r=rows: dense.compile_qwen_dense_ffn_aot(g, max_rows=r)),
         ]
         out += [
-            (f"attn_producer_kv_fp8_m{rows}", "attn_producer", {"max_rows": rows, "kv_format": "fp8"},
-             lambda r=rows: dense.compile_qwen_dense_producer_aot(g, max_rows=r, kv_format="fp8")),
             (f"full_gqa_kv_fp8_m{rows}", "full_gqa", {"max_rows": rows, "max_splits": 1, "kv_format": "fp8"},
              lambda r=rows: dense.compile_qwen_dense_full_gqa_aot(g, max_rows=r, max_splits=1, kv_format="fp8")),
         ]
@@ -2087,15 +2094,12 @@ def qwen_dense_programs(g, decode_rows: int, prefill_rows: int, max_context: int
             from b12x.integration.cuteafd import qwen_dense_fp8 as native
             for op, compile_fn in [
                 ("gdn", native.compile_qwen_dense_gdn_fp8_aot),
-                ("attn_producer", native.compile_qwen_dense_producer_fp8_aot),
+                ("attn_projection", native.compile_qwen_dense_projection_fp8_aot),
                 ("attn_o", native.compile_qwen_dense_attn_o_fp8_aot),
                 ("ffn", native.compile_qwen_dense_ffn_fp8_aot),
             ]:
                 out.append((f"{op}_fp8_m{rows}", op, {"max_rows": rows, "fp8_weights": "only"},
                             lambda r=rows, fn=compile_fn: fn(g, max_rows=r)))
-            out.append((f"attn_producer_fp8_kv_fp8_m{rows}", "attn_producer",
-                        {"max_rows": rows, "fp8_weights": "only", "kv_format": "fp8"},
-                        lambda r=rows: native.compile_qwen_dense_producer_fp8_aot(g, max_rows=r, kv_format="fp8")))
     return out
 
 
@@ -2260,8 +2264,11 @@ def build_worklist(args, props):
                     kda_heads=g.kda_heads // 2, dense_inter=g.dense_inter // 2,
                     moe_inter=g.moe_inter // 2)
             manifest["families"][name] = dataclasses.asdict(g)
-            work += [(name, *item) for item in glmf_stage_programs(
-                g, max(args.decode_rows, args.glmf_wide_decode_rows), args.prefill_rows)]
+            if name == "glmf2_stage" and "glmf_stage" not in geometries:
+                manifest["families"]["glmf_stage"] = dataclasses.asdict(GLM53_FLASH)
+            work += glmf_stage_worklist(name, g, GLM53_FLASH,
+                max(args.decode_rows, args.glmf_wide_decode_rows), args.prefill_rows,
+                "glmf_stage" in geometries)
             continue
         if name in ("glm_stage", "glm2_stage"):
             g = glm_stage_geometry(GLM53, name == "glm2_stage")
@@ -2419,7 +2426,9 @@ def build_worklist(args, props):
         # Runtime intentionally shares these unchanged K3 kernels. A K3.1-only
         # package must publish them too, without exporting duplicate K3 modules.
         manifest["families"]["kimik3"] = {k: v for k, v in vars(kimi_kda).items()}
-        work += [("kimik3", *item) for item in kimi_shared_programs()]
+        from export_b12x_kimi_split_aot import stock_projection_programs
+        work += [("kimik3", *item) for item in kimi_shared_programs() +
+                 stock_projection_programs(args.decode_rows, args.prefill_rows)]
     if "glmf" in geometries and not args.context_split_only:
         # Last, so every program above compiles exactly as before.
         work += [("glmf", *item) for item in glmf_wide_decode_programs(GLM53_FLASH, args.decode_rows,

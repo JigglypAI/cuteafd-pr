@@ -136,15 +136,13 @@ fn packing_inventory(core: Option<&serde_json::Value>, native: &[String])
     for heads in [48, 96] {
         let suffix = if heads == 48 { "" } else { "_h96" };
         for capacity in [64, 128, 4096] {
+            add(format!("kimik3_mla_stock_qkv_m{capacity}"), SequenceLocal)?;
+            add(format!("kimik3_mla_stock_query_h{heads}_m{capacity}"), SequenceLocal)?;
             add(format!("kimik3_mla_output{suffix}_m{capacity}"), SequenceLocal)?;
             add(format!("kda_core_h{heads}_m{capacity}"), SequenceLocal)?;
             add(format!("mla_query_h{heads}_m{capacity}"), SequenceLocal)?;
             add(format!("mla_gate_output_h{heads}_m{capacity}"), SequenceLocal)?;
             for cache in ["", "_fp8"] {
-                add(format!("kimik3_mla_producer{suffix}{cache}_m{capacity}"), SequenceLocal)?;
-                for stride in [576, 640] {
-                    add(format!("mla_rank_norm_h{heads}_kv{stride}{cache}_m{capacity}"), SequenceLocal)?;
-                }
                 for mode in if capacity <= 128 { &["decode", "verify"][..] } else { &["extend"][..] } {
                     add(format!("kimik3_dense_mla_{mode}{suffix}{cache}_m{capacity}"), SequenceLocal)?;
                 }
@@ -167,12 +165,7 @@ fn packing_inventory(core: Option<&serde_json::Value>, native: &[String])
                 add(format!("kimik31_{stem}_h{heads}_m{capacity}"), SequenceLocal)?;
             }
             for cache in ["", "_fp8"] {
-                for stem in ["mla_producer", "sparse_mla"] {
-                    add(format!("kimik31_{stem}{suffix}{cache}_m{capacity}"), SequenceLocal)?;
-                }
-                for stride in [576, 640] {
-                    add(format!("kimik31_mla_rank_norm_h{heads}_kv{stride}{cache}_m{capacity}"), SequenceLocal)?;
-                }
+                add(format!("kimik31_sparse_mla{suffix}{cache}_m{capacity}"), SequenceLocal)?;
             }
         }
         for cache in ["", "_fp8"] { for begin in [0, 48] {
@@ -180,6 +173,12 @@ fn packing_inventory(core: Option<&serde_json::Value>, native: &[String])
         }}
     }
     for cache in ["", "_fp8"] {
+        add(format!("kimik3_mla_packed_rank_norm{cache}_m4096"), SequenceLocal)?;
+        add(format!("kimik31_mla_packed_rank_norm{cache}_m4096"), SequenceLocal)?;
+        for stride in [576, 640] {
+            add(format!("mla_rank_norm_kv{stride}{cache}_m4096"), SequenceLocal)?;
+            add(format!("kimik31_mla_rank_norm_kv{stride}{cache}_m4096"), SequenceLocal)?;
+        }
         add(format!("kimik31_paged_staging_gather{cache}"), SequenceLocal)?;
     }
     add("kimik31_mla_draft_output_causal_h96_m64".into(), SequenceLocal)?;
@@ -2927,15 +2926,15 @@ mod packing_inventory_tests {
             assert_eq!(roles[name], PackedRows, "{name}");
         }
         for name in ["kimik3_kda_m64", "kimik3_kda_m4096", "kda_core_h48_m4096",
-            "kimik3_dense_mla_extend_h96_fp8_m4096", "mla_rank_norm_h48_kv640_fp8_m64",
+            "kimik3_dense_mla_extend_h96_fp8_m4096", "mla_rank_norm_kv640_fp8_m4096",
             "mla_query_h96_m4096", "kimik3_mla_draft_attention_full_m64",
             "kimik3_lse_combine2", "kimik3_mla_partial_fp8_h48_t8_m64",
             "kimik3_mla_partial_fp8_h48_t16_m64", "kimik3_paged_staging_gather",
             "kimik31_kda_commit", "kimik31_kda_m64", "kimik31_index_producer_m4096",
             "kimik31_index_topk_decode_m64", "kimik31_scored_index_topk_prefill_m4096",
-            "kimik31_mla_producer_h96_fp8_m4096", "kimik31_sparse_mla_h96_m64",
+            "kimik3_mla_stock_qkv_m4096", "kimik3_mla_stock_query_h96_m4096", "kimik31_mla_packed_rank_norm_fp8_m4096", "kimik31_sparse_mla_h96_m64",
             "kimik31_sparse_mla_partial_fp8_h48_m4096", "kimik31_dsa_candidate_merge",
-            "kimik31_mla_query_h96_m64", "kimik31_mla_rank_norm_h48_kv576_fp8_m4096"] {
+            "kimik31_mla_query_h96_m64", "kimik31_mla_rank_norm_kv576_fp8_m4096"] {
             assert_eq!(roles[name], SequenceLocal, "{name}");
         }
         for name in ["kimik3_new_projection", "dense_trellis_k6_new_projection", "mla_query_new"] {

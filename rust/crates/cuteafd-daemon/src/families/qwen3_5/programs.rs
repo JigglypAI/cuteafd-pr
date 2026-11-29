@@ -46,9 +46,7 @@ impl DensePrograms {
         let mut scratch_bytes = 0;
         let mut norm = None;
         let mut required_names = Vec::new();
-        for (op, rows) in [("norm", 0), ("add", 0), ("gdn_commit", 0)].into_iter().chain(
-            [64, 4096].into_iter().flat_map(|rows|
-                ["gdn", "attn_producer", "full_gqa", "attn_o", "ffn"].map(|op| (op, rows)))) {
+        for (op, rows) in cuteafd_loader::placement::families::qwen3_5::native_program_inventory(format.fp8()) {
             let name = cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix, op, rows, kv_format, format.fp8());
             required_names.push(name.clone());
             let spec = programs.spec(&name)?;
@@ -131,8 +129,7 @@ mod tests {
             for (op, pointers) in [
                 ("gdn", vec!["x", "w_qkvz_fp8", "w_qkvz_scale", "w_ba", "conv_w", "a_log", "dt_bias", "norm_w",
                     "w_out_fp8", "w_out_scale", "conv_state", "state", "slots", "seq_first", "out"]),
-                ("attn_producer", vec!["x", "w_in_fp8", "w_in_scale", "q_norm", "k_norm", "rope_positions", "kv_slots",
-                    "kv_cache", "query", "gate", "scratch"]),
+                ("attn_projection", vec!["x", "w_in_fp8", "w_in_scale", "scratch"]),
                 ("attn_o", vec!["attn", "gate", "w_o_fp8", "w_o_scale", "out", "scratch"]),
                 ("ffn", vec!["x", "w_gate_up_fp8", "w_gate_up_scale", "w_down_fp8", "w_down_scale", "out", "scratch"]),
             ] {

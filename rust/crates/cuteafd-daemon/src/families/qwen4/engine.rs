@@ -948,8 +948,9 @@ impl<'a> Qwen4Engine<'a> {
                     .chain(weights.mtp.iter().filter(|_| owner == 0).map(|m| &m.layer))
                     .filter(|layer| layer.attention == Qwen4Attention::Full) {
                     owner_programs.spec(&format!("qwen4_sparse_gqa{kv_suffix}_{cap}"))?;
-                    let stem = if Self::w8(layer) { "attn_producer_w8" } else { "attn_producer" };
-                    owner_programs.spec(&format!("qwen4_{stem}{kv_suffix}_{cap}"))?;
+                    let stem = if Self::w8(layer) { "attn_projection_w8" } else { "attn_projection" };
+                    owner_programs.spec(&format!("qwen4_{stem}_{cap}"))?;
+                    owner_programs.spec(&format!("qwen4_attn_post{kv_suffix}"))?;
                 }
             }
         }
@@ -1760,8 +1761,8 @@ impl<'a> Qwen4Engine<'a> {
         let mut scratch = 0;
         for name in ["qwen4_hc_pre".to_string(), "qwen4_hc_post_pre".into(), "qwen4_head".into(),
             "qwen4_shared".into(), ple.into(), "qwen4_mtp_feedback".into(), format!("qwen4_gdn_{cap}"),
-            format!("qwen4_{}_{cap}", self.kv_stem("attn_producer")), format!("qwen4_gdn_w8_{cap}"),
-            format!("qwen4_{}_{cap}", self.kv_stem("attn_producer_w8")), format!("qwen4_attn_o_w8_{cap}"),
+            format!("qwen4_attn_projection_{cap}"), format!("qwen4_gdn_w8_{cap}"),
+            format!("qwen4_attn_projection_w8_{cap}"), format!("qwen4_attn_o_w8_{cap}"),
             format!("qwen4_{}_{cap}", self.kv_stem("sparse_gqa")), format!("qwen4_attn_o_{cap}")] {
             if let Ok(bytes) = self.scratch(&name) {
                 scratch = usize::max(scratch, bytes);
@@ -3391,11 +3392,6 @@ impl<'a> Qwen4Engine<'a> {
         format!("{stem}{}", self.kv_format.program_suffix())
     }
 
-    fn kv_program(&self, layer: &Qwen4Layer<'_>, cap: &str) -> String {
-        let stem = if Self::w8(layer) { "attn_producer_w8" } else { "attn_producer" };
-        format!("qwen4_{}_{cap}", self.kv_stem(stem))
-    }
-
     fn program(layer: &Qwen4Layer<'_>, stem: &str, cap: &str) -> String {
         if Self::w8(layer) { format!("qwen4_{stem}_w8_{cap}") } else { format!("qwen4_{stem}_{cap}") }
     }
@@ -3447,14 +3443,17 @@ impl<'a> Qwen4Engine<'a> {
         blocks: *mut c_void, rows: Scalar, cap: &str, tables: &StepTables, pages: AttentionTables) -> Result<()> {
         let mut pointers = vec![("x", w.live(&w.x, self.cfg.hidden * 2))];
         pointers.extend(Self::projection(layer, "w_in")?);
-        pointers.extend([("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
+        pointers.push(("scratch", w.scratch.buffer.ptr));
+        self.run(&Self::program(layer, "attn_projection", cap), &pointers, &self.w8_scalars(layer, rows, cap))?;
+        // The BF16 projection is the prefix of the same scratch allocation used by the fused producer.
+        let pointers = [("proj", w.scratch.buffer.ptr), ("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
             ("iq_norm", layer.ptr("iq_norm")?), ("ik_norm", layer.ptr("ik_norm")?),
-            ("positions", w.row_table(&w.positions, 8)), ("rope_positions", w.row_table(&w.rope_positions, 12)),
+            ("rope_positions", w.row_table(&w.rope_positions, 12)),
             ("block_rope_positions", w.row_table(&w.block_rope_positions, 12)), ("kv_slots", w.row_table(&w.kv_slots, 8)),
             ("pool_slots", w.row_table(&w.pool_slots, 8)), ("kv_cache", cache), ("token_keys", keys),
             ("index_cache", blocks), ("query", w.query.buffer.ptr), ("gate", w.gate.buffer.ptr),
-            ("index_q", w.index_q.buffer.ptr), ("scratch", w.scratch.buffer.ptr)]);
-        self.run(&self.kv_program(layer, cap), &pointers, &self.w8_scalars(layer, rows, cap))?;
+            ("index_q", w.index_q.buffer.ptr)];
+        self.run(&format!("qwen4_{}", self.kv_stem("attn_post")), &pointers, &[rows])?;
         if tables.long {
             self.run(&format!("qwen4_index_topk_{cap}"), &[("index_q", w.index_q.buffer.ptr),
                 ("positions", w.row_table(&w.positions, 8)), ("index_cache", blocks),

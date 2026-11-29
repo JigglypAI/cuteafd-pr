@@ -60,20 +60,21 @@ pub(crate) fn native_planner_fixture() -> (tempfile::TempDir, PlanOptions, crate
     write_snapshot(dir.path(), &raw, &tensors(false), None);
     let buffers = NativeBuffers::new(&cfg, 1024, 4, 10).unwrap();
     let mut programs = Vec::new();
-    for (op, rows) in [("norm", 0), ("add", 0), ("gdn_commit", 0)].into_iter().chain(
-        [64, 4096].into_iter().flat_map(|rows| ["gdn", "attn_producer", "full_gqa", "attn_o", "ffn"].map(|op| (op, rows)))) {
+    for (op, rows) in crate::placement::families::qwen3_5::native_program_inventory(false) {
         let mut pointers = match op {
             "norm" => vec!["x", "weight", "out"], "add" => vec!["a", "b", "out"],
             "gdn_commit" => vec!["state", "conv_state", "replay", "tables"],
             "gdn" => vec!["x", "w_in", "conv_w", "a_log", "dt_bias", "norm_w", "w_out", "conv_state", "state", "slots", "seq_first", "out"],
-            "attn_producer" => vec!["x", "w_in", "q_norm", "k_norm", "rope_positions", "kv_slots", "kv_cache", "query", "gate", "scratch"],
+            "attn_projection" => vec!["x", "w_in", "scratch"],
+            "attn_post" => vec!["proj", "q_norm", "k_norm", "rope_positions", "kv_slots", "kv_cache", "query", "gate"],
             "full_gqa" => vec!["query", "kv_cache", "positions", "page_table", "out", "scratch"],
             "attn_o" => vec!["attn", "gate", "w_o", "out", "scratch"],
             "ffn" => vec!["x", "w_gate_up", "w_down", "out", "scratch"], _ => unreachable!(),
         };
         if op == "gdn" { if rows == 64 { pointers.push("replay"); } pointers.push("scratch"); }
         let scalars = match op { "gdn_commit" | "full_gqa" => 3, "gdn" if rows == 64 => 2, _ => 1 };
-        let name = if rows == 0 { format!("qwen35_{op}") } else { format!("qwen35_{op}_m{rows}") };
+        let name = crate::placement::families::qwen3_5::native_program_name("qwen35", op, rows,
+            crate::families::qwen4::Qwen4KvCache::Bf16, false);
         let in_width = if op == "gdn" { 12352 } else { 10240 };
         programs.push(json!({"name":name, "capacity_rows":rows,
             "geometry":{"hidden":4096,"max_rows":rows,"eps":1e-6,"zero_centered":true,
@@ -85,13 +86,15 @@ pub(crate) fn native_planner_fixture() -> (tempfile::TempDir, PlanOptions, crate
                 "empty_rows_zero":true,"width":4096,"intermediate":12288},
             "pointers":pointers.iter().map(|name| json!({"name":name})).collect::<Vec<_>>(),
             "scalars":(0..scalars).map(|_| json!({"type":"int32"})).collect::<Vec<_>>(),
-            "scratch_bytes_at_capacity":{"scratch":1024}}));
+            "scratch_bytes_at_capacity":if op == "attn_post" { json!({}) } else { json!({"scratch":1024}) }}));
     }
     let compact = programs.iter().filter(|entry| {
         let name = entry["name"].as_str().unwrap();
-        name.contains("attn_producer") || name.contains("full_gqa")
+        name.contains("attn_post") || name.contains("full_gqa")
     }).cloned().map(|mut entry| {
-        entry["name"] = json!(entry["name"].as_str().unwrap().replace("_m", "_kv_fp8_m"));
+        let name = entry["name"].as_str().unwrap();
+        entry["name"] = json!(if name.ends_with("attn_post") { format!("{name}_kv_fp8") }
+            else { name.replace("_m", "_kv_fp8_m") });
         entry["geometry"]["record_bytes"] = json!(2080);
         entry["geometry"]["kv_format"] = json!("fp8");
         entry

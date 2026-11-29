@@ -432,9 +432,9 @@ impl NativeScratch {
         sparse_mla_chunk_rows(manifest, decode_rows)?;
         ensure!(matches!(ranks, 1 | 2), "Kimi native scratch physical rank count");
         let mut mla = Vec::new();
-        for rows in [decode_cap, 4096] { for suffix in ["", "_h96"] { for cache in ["", "_fp8"] {
+        for rows in [decode_cap, 4096] { for (suffix, heads) in [("", 48), ("_h96", 96)] { for cache in ["", "_fp8"] {
             let output = program_scratch(manifest, &format!("kimik31_mla_output{suffix}_m{rows}"), rows)?;
-            let producer = program_scratch(manifest, &format!("kimik31_mla_producer{suffix}{cache}_m{rows}"), rows)?;
+            let producer = program_scratch(manifest, &format!("kimik3_mla_stock_query_h{heads}_m{rows}"), rows)?;
             mla.push([producer, program_scratch(manifest,
                 &format!("kimik31_sparse_mla{suffix}{cache}_m{rows}"), rows)?, output]);
             if suffix == "_h96" { for begin in [0, 48] {
@@ -466,9 +466,9 @@ impl NativeScratch {
                 .with_context(|| format!("Kimi missing {name} scratch extent"))?).context("Kimi scratch overflow")
         };
         let mut mla = Vec::new();
-        for suffix in ["", "_h96"] {
+        for (suffix, heads) in [("", 48), ("_h96", 96)] {
             for (mode, rows) in [("decode", decode_cap), ("verify", decode_cap), ("extend", 4096)] {
-                mla.push([scratch(&format!("kimik3_mla_producer{suffix}_m{rows}"))?,
+                mla.push([scratch(&format!("kimik3_mla_stock_query_h{heads}_m{rows}"))?,
                     scratch(&format!("kimik3_dense_mla_{mode}{suffix}_m{rows}"))?,
                     scratch(&format!("kimik3_mla_output{suffix}_m{rows}"))?]);
             }
@@ -930,10 +930,10 @@ mod tests {
             for (stem, bytes) in [("index_topk", rows * 128), ("scored_index_topk", rows * 256)] {
                 add(format!("kimik31_{stem}_{mode}_m{rows}"), rows, bytes);
             }
-            for suffix in ["", "_h96"] {
+            for (suffix, heads) in [("", 48), ("_h96", 96)] {
                 add(format!("kimik31_mla_output{suffix}_m{rows}"), rows, rows * 1024);
+                add(format!("kimik3_mla_stock_query_h{heads}_m{rows}"), rows, rows * 2048);
                 for cache in ["", "_fp8"] {
-                    add(format!("kimik31_mla_producer{suffix}{cache}_m{rows}"), rows, rows * 2048);
                     add(format!("kimik31_sparse_mla{suffix}{cache}_m{rows}"), rows, rows * 4096);
                     if suffix == "_h96" { for begin in [0, 48] {
                         add(format!("kimik31_sparse_mla_partial{cache}_h{begin}_m{rows}"), rows, rows * 3072);
@@ -1120,9 +1120,9 @@ mod tests {
         for (prefix, bytes) in [("kimik3_kda", 1024), ("kda_fused_h96", 2048)] {
             for rows in [64, 4096] { add(format!("{prefix}_m{rows}"), bytes); }
         }
-        for suffix in ["", "_h96"] {
+        for (suffix, heads) in [("", 48), ("_h96", 96)] {
             for (mode, rows) in [("decode", 64), ("verify", 64), ("extend", 4096)] {
-                for name in [format!("kimik3_mla_producer{suffix}_m{rows}"),
+                for name in [format!("kimik3_mla_stock_query_h{heads}_m{rows}"),
                     format!("kimik3_dense_mla_{mode}{suffix}_m{rows}"),
                     format!("kimik3_mla_output{suffix}_m{rows}")] { add(name, 512); }
             }

@@ -419,7 +419,8 @@ impl<'a> GlmfEngine<'a> {
         let (q,k,scratch) = (s.stage("q")?,s.stage("k")?,s.stage("scratch")?);
         self.core_linear(rank,w,layer,"self_attn.q_a_proj",w.x.buffer,q,rows,0,cap)?;
         self.core_linear(rank,w,layer,"self_attn.kv_a_proj_with_mqa",w.x.buffer,k,rows,0,cap)?;
-        self.core_stage(rank,layer.attention_share.split(),&format!("rank_norm_{cap}"),&[("q_a",q.ptr),("kv_a",k.ptr),
+        // Every rank writes the same MLA latent record, independent of its query heads.
+        self.core_stage(rank,false,&format!("rank_norm_{cap}"),&[("q_a",q.ptr),("kv_a",k.ptr),
             ("q_a_norm",layer.ptr("q_a_norm")?),("kv_a_norm",layer.ptr("kv_a_norm")?),
             ("kv_slots",w.kv_slots.buffer.ptr),("q_resid",w.q_resid.buffer.ptr),("kv_cache",cache),("scratch",scratch.ptr)],&[count])?;
         self.core_linear(rank,w,layer,"self_attn.q_b_proj",w.q_resid.buffer,q,rows,0,cap)?;

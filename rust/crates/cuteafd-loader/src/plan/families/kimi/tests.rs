@@ -831,13 +831,13 @@ fn add_k6_program_inventory(model: &Model, manifest: &mut Value) {
     manifest["families"] = serde_json::json!({"dense_trellis_k6":{"abi_version":1,
         "row_policies":policies.into_values().collect::<Vec<_>>()}});
     for capacity in [64, 4096] {
-        let mut names = vec![format!("kda_core_h48_m{capacity}")];
-        for heads in [48, 96] { for stride in [576, 640] { for cache in ["", "_fp8"] {
-            names.push(format!("mla_rank_norm_h{heads}_kv{stride}{cache}_m{capacity}"));
-        } } }
-        manifest["programs"].as_array_mut().unwrap().extend(names.into_iter().map(|name|
-            serde_json::json!({"name":name,"scratch_bytes_at_capacity":{"scratch":256}})));
+        manifest["programs"].as_array_mut().unwrap().push(
+            serde_json::json!({"name":format!("kda_core_h48_m{capacity}"),"scratch_bytes_at_capacity":{"scratch":256}}));
     }
+    for stride in [576, 640] { for cache in ["", "_fp8"] {
+        manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
+            "name":format!("mla_rank_norm_kv{stride}{cache}_m4096"),"scratch_bytes_at_capacity":{"scratch":256}}));
+    }}
 }
 
 #[test]
@@ -1120,12 +1120,9 @@ fn k31_qualified_cores_charge_index_records_once_and_unlock_serve() -> Result<()
         }
         for (suffix, heads) in [("", 48), ("_h96", 96)] {
             for cache in ["", "_fp8"] {
-                for (stem, bytes) in [("mla_producer", cuteafd_ffi::KimiMlaProjection::scratch_bytes_for(rows, heads)?[0]), ("sparse_mla",
-                    cuteafd_ffi::KimiSparseMla::scratch_bytes_for(rows, heads, false)?)] {
-                    manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
-                        "name":format!("kimik31_{stem}{suffix}{cache}_m{rows}"),"capacity_rows":rows,
-                        "scratch_bytes_at_capacity":{"scratch":bytes}}));
-                }
+                manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                    "name":format!("kimik31_sparse_mla{suffix}{cache}_m{rows}"),"capacity_rows":rows,
+                    "scratch_bytes_at_capacity":{"scratch":cuteafd_ffi::KimiSparseMla::scratch_bytes_for(rows, heads, false)?}}));
             }
             manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
                 "name":format!("kimik31_mla_output{suffix}_m{rows}"),"capacity_rows":rows,
@@ -1141,6 +1138,13 @@ fn k31_qualified_cores_charge_index_records_once_and_unlock_serve() -> Result<()
         let name = program["name"].as_str().unwrap_or("").to_owned();
         if name.starts_with("kimik31_index_producer_") {
             program["geometry"]["sparse_mla_row_chunk_size"] = serde_json::json!(64);
+        }
+        if name.starts_with("kimik3_mla_stock_query_h") {
+            let rows = name.rsplit_once("_m").unwrap().1.parse::<usize>()?;
+            let heads = if name.contains("_h96_") {96} else {48};
+            program["capacity_rows"] = serde_json::json!(rows);
+            program["scratch_bytes_at_capacity"]["scratch"] = serde_json::json!(
+                cuteafd_ffi::KimiMlaProjection::scratch_bytes_for(rows, heads)?[0]);
         }
         if name.starts_with("kimik31_sparse_mla") {
             let heads = if name.contains("_h96_") || name.contains("_partial") { 96 } else { 48 };

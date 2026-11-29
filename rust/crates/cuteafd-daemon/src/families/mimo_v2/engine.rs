@@ -1627,10 +1627,11 @@ impl<'a> MimoEngine<'a> {
         for layers in std::iter::once(&self.weights.layers)
             .chain(self.peer.as_ref().map(|p| &p.layers)) {
             for layer in layers {
-                // The fused producer and output projection run within packed_attention's member loop.
+                // Projection and KV writer run within packed_attention's member loop.
                 let k = kind(layer.attention);
                 let kv = self.kv_cache.of(layer.attention).program_tag();
-                add(format!("mimo_{k}_producer{kv}_m4096"), layer.split, SequenceLocal);
+                add(format!("mimo_{k}_qkv_projection_m4096"), layer.split, SequenceLocal);
+                add(format!("mimo_{k}_qkv_post{kv}"), layer.split, SequenceLocal);
                 add(format!("mimo_{k}_attention{kv}_prefill_m4096"), layer.split, SequenceLocal);
                 add(format!("mimo_o{}_m4096", if layer.has("w_o_fp8") { "_w8" } else { "" }), layer.split, SequenceLocal);
                 if layer.dense { add("mimo_ffn_m4096".into(), layer.split, PackedRows); }
@@ -3050,11 +3051,15 @@ impl<'a> MimoEngine<'a> {
         };
         let decode = tables.decode;
         if part == 0 {
-            let pointers = [("x", w.x.buffer.ptr), ("positions", bindings.producer_positions), ("kv_slots", bindings.kv_slots),
-                ("cos_sin", bindings.cos_sin), ("w_qkv_fp8", layer.ptr("w_qkv_fp8")?), scale("w_qkv", decode, layer)?,
-                ("kv_cache", records), ("query", w.query.buffer.ptr), ("scratch", w.scratch.buffer.ptr)];
+            let pointers = [("x", w.x.buffer.ptr), ("w_qkv_fp8", layer.ptr("w_qkv_fp8")?),
+                scale("w_qkv", decode, layer)?, ("scratch", w.scratch.buffer.ptr)];
+            self.run_on(rank, split, &format!("mimo_{k}_qkv_projection_{cap}"), &pointers, &self.w8_scalars(rows, decode))?;
             let kv = self.kv_cache.of(layer.attention).program_tag();
-            return self.run_on(rank, split, &format!("mimo_{k}_producer{kv}_{cap}"), &pointers, &self.w8_scalars(rows, decode));
+            // The projected BF16 rows remain at the scratch base on this rank's stream.
+            let pointers = [("qkv", w.scratch.buffer.ptr), ("positions", bindings.producer_positions),
+                ("cos_sin", bindings.cos_sin), ("kv_slots", bindings.kv_slots),
+                ("query", w.query.buffer.ptr), ("kv_cache", records)];
+            return self.run_on(rank, split, &format!("mimo_{k}_qkv_post{kv}"), &pointers, &[rows]);
         }
         let name = format!("mimo_{k}_attention{}_{mode}_{cap}", self.kv_cache.of(layer.attention).program_tag());
         match layer.attention {

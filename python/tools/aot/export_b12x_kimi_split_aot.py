@@ -36,30 +36,17 @@ def programs():
             params = dict(max_rows=rows, decode=rows == 64)
             result.append((f"kda_core_h{heads}_m{rows}",
                            partial(compile_kimi_kda_core_aot, kg, **params), rows))
-            # The rank-norm stage writes cache records, so it follows the
-            # target's admitted KV format (BF16 576 or compact FP8 656 bytes).
-            for cache, cache_suffix in (("bf16", ""), ("fp8", "_fp8")):
-                cg = KimiMlaGeometry(heads=heads, kv_cache=cache)
-                for stride in (576, 640):
-                    result.append((f"mla_rank_norm_h{heads}_kv{stride}{cache_suffix}_m{rows}",
-                        partial(compile_kimi_mla_rank_norm_aot, cg, max_rows=rows, kv_stride=stride), rows))
             for name, compiler in (("mla_query", compile_kimi_mla_query_aot),
                                    ("mla_gate_output", compile_kimi_mla_gate_output_aot)):
                 result.append((f"{name}_h{heads}_m{rows}", partial(compiler, mg, max_rows=rows), rows))
-    # K3.1 shares projected math but has a distinct rank-norm epsilon. Append
-    # variant seams so the existing K3 objects and their table indices stay put.
+    # K3.1 shares projected math but has a distinct rank-norm epsilon.
     for heads in (48, 96):
         mg = KimiMlaGeometry(heads=heads, norm_eps=1e-5)
         for rows in (64, 4096):
-            for cache, suffix in (("bf16", ""), ("fp8", "_fp8")):
-                cg = KimiMlaGeometry(heads=heads, kv_cache=cache, norm_eps=1e-5)
-                for stride in (576, 640):
-                    result.append((f"kimik31_mla_rank_norm_h{heads}_kv{stride}{suffix}_m{rows}",
-                        partial(compile_kimi_mla_rank_norm_aot, cg, max_rows=rows, kv_stride=stride), rows))
             for name, compiler in (("mla_query", compile_kimi_mla_query_aot),
                                    ("mla_gate_output", compile_kimi_mla_gate_output_aot)):
                 result.append((f"kimik31_{name}_h{heads}_m{rows}", partial(compiler, mg, max_rows=rows), rows))
-    # Additive 128-row decode/verify stems appended after existing m64/m4096 exports.
+    # Additive 128-row decode/verify query/gate and KDA stems.
     wide = 128
     for heads in (48, 96):
         kg = KDAGeometry(hidden=7168, kda_heads=heads)
@@ -71,25 +58,56 @@ def programs():
                            kg, max_rows=wide, output_kind="norm", decode=True), wide))
         result.append((f"kda_core_h{heads}_m{wide}",
                        partial(compile_kimi_kda_core_aot, kg, max_rows=wide, decode=True), wide))
-        for cache, cache_suffix in (("bf16", ""), ("fp8", "_fp8")):
-            cg = KimiMlaGeometry(heads=heads, kv_cache=cache)
-            for stride in (576, 640):
-                result.append((f"mla_rank_norm_h{heads}_kv{stride}{cache_suffix}_m{wide}",
-                    partial(compile_kimi_mla_rank_norm_aot, cg, max_rows=wide, kv_stride=stride), wide))
         for name, compiler in (("mla_query", compile_kimi_mla_query_aot),
                                ("mla_gate_output", compile_kimi_mla_gate_output_aot)):
             result.append((f"{name}_h{heads}_m{wide}", partial(compiler, mg, max_rows=wide), wide))
     for heads in (48, 96):
         mg = KimiMlaGeometry(heads=heads, norm_eps=1e-5)
-        for cache, suffix in (("bf16", ""), ("fp8", "_fp8")):
-            cg = KimiMlaGeometry(heads=heads, kv_cache=cache, norm_eps=1e-5)
-            for stride in (576, 640):
-                result.append((f"kimik31_mla_rank_norm_h{heads}_kv{stride}{suffix}_m{wide}",
-                    partial(compile_kimi_mla_rank_norm_aot, cg, max_rows=wide, kv_stride=stride), wide))
         for name, compiler in (("mla_query", compile_kimi_mla_query_aot),
                                ("mla_gate_output", compile_kimi_mla_gate_output_aot)):
             result.append((f"kimik31_{name}_h{heads}_m{wide}", partial(compiler, mg, max_rows=wide), wide))
+    # Replicated rank norm is independent of query heads and specialized row
+    # buckets. Eight physical formats/strides/epsilons cover both target families.
+    for prefix, eps in (("", 1e-6), ("kimik31_", 1e-5)):
+        for cache, suffix in (("bf16", ""), ("fp8", "_fp8")):
+            cg = KimiMlaGeometry(kv_cache=cache, norm_eps=eps)
+            for stride in (576, 640):
+                result.append((f"{prefix}mla_rank_norm_kv{stride}{suffix}_m4096",
+                    partial(compile_kimi_mla_rank_norm_aot, cg, max_rows=4096, kv_stride=stride), 4096))
     return result
+
+
+def stock_producer_programs(k31, decode_rows, prefill_rows):
+    """K3/K3.1 stock BF16 producer seams; shared projection table in kimik3."""
+    from b12x.integration.cuteafd.kimi_mla import (
+        KimiMlaGeometry, compile_kimi_mla_stock_qkv_aot,
+        compile_kimi_mla_packed_rank_norm_aot, compile_kimi_mla_stock_query_aot)
+    out = []
+    if not k31:
+        # Shared projection arithmetic: keep original 64/128/4096 wide-capacity
+        # choices, independent of cache format and rank norm epsilon.
+        for rows in sorted({decode_rows, prefill_rows} | ({128} if decode_rows < 128 else set())):
+            params = {"max_rows": rows}
+            out.append((f"mla_stock_qkv_m{rows}", "mla_stock_qkv", params,
+                        partial(compile_kimi_mla_stock_qkv_aot, **params)))
+            for heads in (48, 96):
+                params = {"max_rows": rows, "heads": heads}
+                out.append((f"mla_stock_query_h{heads}_m{rows}", "mla_stock_query", params,
+                            partial(compile_kimi_mla_stock_query_aot, **params)))
+    eps = 1e-5 if k31 else 1e-6
+    for cache, suffix in (("bf16", ""), ("fp8", "_fp8")):
+        g = KimiMlaGeometry(norm_eps=eps, kv_cache=cache)
+        # The writer takes live rows, so one capacity serves all row buckets.
+        out.append((f"mla_packed_rank_norm{suffix}_m4096", "mla_packed_rank_norm",
+                    {"max_rows": 4096, "kv_cache": cache, "norm_eps": eps},
+                    partial(compile_kimi_mla_packed_rank_norm_aot, g, max_rows=4096)))
+    return out
+
+
+def stock_projection_programs(decode_rows, prefill_rows):
+    """K3.1-only packages need the shared projections, but not K3's writers."""
+    return [item for item in stock_producer_programs(False, decode_rows, prefill_rows)
+            if item[1] != "mla_packed_rank_norm"]
 
 
 def main():

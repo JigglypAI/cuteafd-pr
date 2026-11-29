@@ -22,8 +22,8 @@ pub(super) fn packed_inventory<'a>(required: impl IntoIterator<Item = &'a str>)
             "hc_pre" | "hc_post_pre" | "hc_post" | "router_scores" | "shared" | "add"
                 | "ple_bf16" | "ple_fp8" | "expert_input_quant" => PackedRows,
             "head" | "head_fp8" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128"
-                | "ple_commit" | "ple_commit_m128" | "index_expand" => SequenceLocal,
-            _ if ["gdn_", "attn_producer_", "sparse_gqa_", "index_topk_", "attn_o_"]
+                | "ple_commit" | "ple_commit_m128" | "index_expand" | "attn_post" | "attn_post_kv_fp8" => SequenceLocal,
+            _ if ["gdn_", "attn_projection_", "sparse_gqa_", "index_topk_", "attn_o_"]
                 .iter().any(|stem| op.starts_with(stem)) => SequenceLocal,
             _ => bail!("Qwen program {name} lacks an explicit packed row role"),
         };
@@ -87,10 +87,11 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         "gdn" => json!({"hidden":cfg.hidden,"key_heads":cfg.gdn_key_heads,"value_heads":cfg.gdn_value_heads,
             "head_dim":cfg.gdn_head_dim,"in_width":cfg.gdn_conv_width() + cfg.gdn_value_width() + 2 * cfg.gdn_value_heads,
             "eps":cfg.rms_norm_eps,"fp8_weights":weights}),
-        "attn_producer" => json!({"hidden":cfg.hidden,"heads":cfg.heads,"kv_heads":cfg.kv_heads,
+        "attn_projection" => json!({"hidden":cfg.hidden,"in_width":cfg.attn_in_width(),"fp8_weights":weights}),
+        "attn_post" => json!({"hidden":cfg.hidden,"heads":cfg.heads,"kv_heads":cfg.kv_heads,
             "head_dim":cfg.head_dim,"index_heads":cfg.index_heads,"rope_dim":cfg.rope_dim,
             "rope_theta":cfg.rope_theta,"mrope_section":[11,11,10],"page_rows":64,"eps":cfg.rms_norm_eps,
-            "fp8_weights":weights}),
+            "max_rows":4096}),
         "attn_o" => json!({"hidden":cfg.hidden,"width":cfg.heads * cfg.head_dim,"fp8_weights":weights}),
         "index_topk" => json!({"index_heads":cfg.index_heads,"index_head_dim":cfg.index_head_dim,
             "blocks":cfg.index_budget / cfg.index_block,"block":cfg.index_block}),
@@ -113,7 +114,7 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
             }
         }
     }
-    if matches!(stem, "attn_producer" | "sparse_gqa") {
+    if matches!(stem, "attn_post" | "sparse_gqa") {
         geometry["kv_format"] = json!(if kv_fp8 { "fp8" } else { "bf16" });
         geometry["record_bytes"] = json!(2 * cfg.kv_heads * if kv_fp8 { cfg.head_dim + 4 } else { cfg.head_dim * 2 });
     }
@@ -130,7 +131,8 @@ fn validate(cfg: &Qwen4Config, context: usize, spec: &ProgramSpec) -> Result<()>
         ensure!(equal, "{}: geometry.{key} must be {value}, got {actual:?}", spec.name);
     }
     if let Some(rows) = expected.get("max_rows").and_then(Value::as_u64) {
-        if spec.name.rsplit_once("_m").is_some_and(|(_, r)| r.parse::<usize>().is_ok()) {
+        if spec.name.rsplit_once("_m").is_some_and(|(_, r)| r.parse::<usize>().is_ok())
+            || spec.name.starts_with("qwen4_attn_post") {
             ensure!(u64::from(spec.capacity_rows) == rows, "{}: manifest row capacity disagrees with geometry", spec.name);
         }
     }
@@ -164,13 +166,13 @@ mod tests {
     #[test]
     fn pinned_exporter_attention_geometry_is_accepted_independently() -> Result<()> {
         let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
-        // Literal fields from compile_qwen4_attn_producer_aot, not expected().
-        let mut spec = ProgramSpec { name: "qwen4_attn_producer_w8_kv_fp8_m64".into(),
-            pointers: vec![], scalar_kinds: vec![], scratch: Default::default(), capacity_rows: 64,
+        // Literal fields from compile_qwen4_attn_post_aot, not expected().
+        let mut spec = ProgramSpec { name: "qwen4_attn_post_kv_fp8".into(),
+            pointers: vec![], scalar_kinds: vec![], scratch: Default::default(), capacity_rows: 4096,
             geometry: json!({"hidden":2560,"heads":24,"kv_heads":2,"head_dim":256,
                 "index_heads":4,"rope_dim":64,"rope_theta":10000000,"mrope_section":[11,11,10],
                 "record_bytes":1040,"kv_format":"fp8","page_rows":64,"eps":1e-6,
-                "max_rows":64,"fp8_weights":"only","mode":"decode"}) };
+                "max_rows":4096}) };
         validate(&cfg, 262144, &spec)?;
         spec.geometry["record_bytes"] = json!(2048);
         assert!(validate(&cfg, 262144, &spec).is_err());
@@ -186,7 +188,7 @@ mod tests {
         for op in ["hc_pre", "hc_post_pre", "hc_post", "head", "head_fp8", "mtp_feedback", "router_scores",
             "shared", "add", "expert_input_quant", "ple_bf16", "ple_fp8", "ple_commit", "gdn_commit",
             "index_expand", "gdn_m64", "gdn_m4096", "gdn_w8_m64", "gdn_w8_m4096", "gdn_fp8_m64",
-            "attn_producer_m64", "attn_producer_kv_fp8_m4096", "attn_producer_w8_kv_fp8_m64",
+            "attn_projection_m64", "attn_projection_w8_m64", "attn_post", "attn_post_kv_fp8",
             "attn_o_fp8_m64", "attn_o_w8_m4096", "index_topk_m64", "index_topk_m4096",
             "sparse_gqa_m64", "sparse_gqa_kv_fp8_m4096"] {
             let name = format!("qwen4_{op}");

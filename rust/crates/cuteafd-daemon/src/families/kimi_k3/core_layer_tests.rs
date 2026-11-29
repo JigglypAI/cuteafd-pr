@@ -292,7 +292,7 @@ fn mla_layer(device:Device<'_>,base:&Programs<'_>,programs:&Programs<'_>,source:
     use cuteafd_loader::{families::kimi_k3::mla,formats::mla::MlaOperand};
     let stream=Stream::new(device)?;
     let attention=device.run(||Ok(KimiMla::load(base,96,64,KimiMlaMode::Verify,cuteafd_core::MlaKvLayout::Bf16)?))?;
-    let split=device.run(||Ok(KimiMlaSplit::load(programs,["mla_rank_norm_h96_kv640_m64",
+    let split=device.run(||Ok(KimiMlaSplit::load(programs,["mla_rank_norm_kv640_m4096",
         "mla_query_h96_m64","mla_gate_output_h96_m64"],96,64,640,cuteafd_core::MlaKvLayout::Bf16)?))?;
     let mut weights=BTreeMap::new();
     for (name,operand) in [("qa",MlaOperand::QkvA),("qn",MlaOperand::QNorm),("kn",MlaOperand::KvNorm),

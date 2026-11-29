@@ -198,9 +198,11 @@ def jobs(scope):
                            ["--geometry", geometry, "--only", names]))
     for heads in (48, 96):
         suffix = "" if heads == 48 else "_h96"
-        names = [f"{op}{suffix}_m{rows}" for rows in (64, 4096)
-                 for op in ("mla_producer", "mla_output")]
-        names += [f"mla_producer{suffix}_fp8_m{rows}" for rows in (64, 4096)]
+        names = [f"mla_output{suffix}_m{rows}" for rows in (64, 4096)]
+        names += [f"mla_stock_query_h{heads}_m{rows}" for rows in (64, 4096)]
+        if heads == 48:  # The projection and writer are shared across heads.
+            names += [f"mla_stock_qkv_m{rows}" for rows in (64, 4096)]
+            names += ["mla_packed_rank_norm_m4096", "mla_packed_rank_norm_fp8_m4096"]
         names += [f"dense_mla_{mode}{suffix}{cache}_m{rows}"
                   for cache in ("", "_fp8")
                   for mode, rows in (("decode", 64), ("verify", 64), ("extend", 4096))]

@@ -13,6 +13,7 @@ pub enum KimiSplitError {
     Program(#[from] anyhow::Error),
 }
 type Result<T> = std::result::Result<T, KimiSplitError>;
+const RANK_CAPACITY: usize = 4096;
 const RANK: &[&str] = &["q_a", "kv_a", "q_a_norm", "kv_a_norm", "kv_slots", "q_resid", "kv_cache", "scratch"];
 const QUERY: &[&str] = &["q", "w_uk", "query"];
 const GATE: &[&str] = &["attn", "w_uv", "gates", "out"];
@@ -24,6 +25,11 @@ pub struct KimiMlaSplit<'a> {
     heads: usize, rows: usize, kv_stride: usize, scratch: usize, cache_format: MlaKvLayout,
 }
 impl<'a> KimiMlaSplit<'a> {
+    pub fn rank_program_name(k31: bool, kv_stride: usize, cache_format: MlaKvLayout) -> String {
+        let prefix = if k31 { "kimik31_" } else { "" };
+        format!("{prefix}mla_rank_norm_kv{kv_stride}{}_m{RANK_CAPACITY}", cache_format.program_suffix())
+    }
+
     pub fn load(programs: &'a Programs<'a>, names: [&str; 3], heads: usize, rows: usize,
         kv_stride: usize, cache_format: MlaKvLayout) -> Result<Self> {
         Self::load_variant(programs, names, heads, rows, kv_stride, cache_format, false)
@@ -164,23 +170,26 @@ fn validate_mla(specs: [&ProgramSpec;3], heads: usize, rows: usize, kv_stride: u
 }
 fn validate_mla_variant(specs: [&ProgramSpec;3], heads: usize, rows: usize, kv_stride: usize,
     cache_format: MlaKvLayout, k31: bool) -> Result<usize> {
-    for (spec, pointers) in specs.iter().zip([RANK,QUERY,GATE]) {
-        schema(spec,pointers,b"i",rows)?;
-        if [("heads",heads),("hidden",7168),("q_lora_rank",1536),("kv_lora_rank",512),
+    for (i, (spec, pointers)) in specs.iter().zip([RANK,QUERY,GATE]).enumerate() {
+        schema(spec,pointers,b"i",if i == 0 { RANK_CAPACITY } else { rows })?;
+        if (i == 0 && !spec.geometry["heads"].is_null())
+            || (i != 0 && spec.geometry["heads"].as_u64()!=Some(heads as u64))
+            || [("hidden",7168),("q_lora_rank",1536),("kv_lora_rank",512),
             ("qk_nope_dim",128),("qk_rope_dim",64),("v_head_dim",128),("page_rows",64)]
             .iter().any(|&(key,value)|spec.geometry[key].as_u64()!=Some(value as u64))
             || spec.geometry["norm_eps"].as_f64()!=Some(if k31 { 1e-5 } else { 1e-6 }) {
             return Err(KimiSplitError::Invalid("MLA manifest geometry"));
         }
     }
-    let bytes = (rows*2112*2).div_ceil(1024)*1024;
+    let scratch_bytes = |rows: usize| (rows*2112*2).div_ceil(1024)*1024;
     if specs[0].geometry["kv_stride"].as_u64()!=Some(kv_stride as u64)
         || specs[0].geometry["kv_cache"].as_str()!=Some(cache_format.label())
-        || specs[0].scratch.get("scratch").copied()!=Some(bytes as u64)
+        || specs[0].scratch.get("scratch").copied()!=Some(scratch_bytes(RANK_CAPACITY) as u64)
         || specs[0].scratch.len()!=1 || !specs[1].scratch.is_empty() || !specs[2].scratch.is_empty() {
         return Err(KimiSplitError::Invalid("MLA manifest stride/scratch"));
     }
-    Ok(bytes)
+    // Only the calling row bucket is admitted, not the shared export's maximum.
+    Ok(scratch_bytes(rows))
 }
 fn validate_kda(spec: &ProgramSpec, rows: usize, decode: bool) -> Result<(KimiKdaGeometry, usize)> {
     schema(spec,KDA,b"ii",rows)?;
@@ -246,12 +255,18 @@ mod tests {
     }
     #[test]
     fn mla_accepts_stored_h640_without_changing_logical_geometry() {
-        let mut a = spec(RANK,64);
+        let mut a = spec(RANK,RANK_CAPACITY);
+        a.geometry.as_object_mut().unwrap().remove("heads");
         a.geometry["kv_stride"]=json!(640);
         a.geometry["kv_cache"]=json!("bf16");
-        a.scratch.insert("scratch".into(),(64usize*2112*2).div_ceil(1024) as u64*1024);
+        a.scratch.insert("scratch".into(),(RANK_CAPACITY*2112*2).div_ceil(1024) as u64*1024);
         let b=spec(QUERY,64); let c=spec(GATE,64);
-        assert!(validate_mla([&a,&b,&c],48,64,640,MlaKvLayout::Bf16).is_ok());
+        assert_eq!(validate_mla([&a,&b,&c],48,64,640,MlaKvLayout::Bf16).unwrap(),
+            (64usize*2112*2).next_multiple_of(1024));
+        let mut wide_b=spec(QUERY,128); let mut wide_c=spec(GATE,128);
+        for spec in [&mut wide_b,&mut wide_c] { spec.geometry["heads"]=json!(96); }
+        assert_eq!(validate_mla([&a,&wide_b,&wide_c],96,128,640,MlaKvLayout::Bf16).unwrap(),
+            (128usize*2112*2).next_multiple_of(1024));
         assert!(validate_mla([&a,&b,&c],48,64,576,MlaKvLayout::Bf16).is_err());
         // Cache records are written by this stage: its format must match the target's.
         assert!(validate_mla([&a,&b,&c],48,64,640,MlaKvLayout::Fp8).is_err());
@@ -263,10 +278,11 @@ mod tests {
     }
     #[test]
     fn k31_projected_mla_requires_its_own_rank_norm_epsilon() {
-        let mut a = spec(RANK,64);
+        let mut a = spec(RANK,RANK_CAPACITY);
+        a.geometry.as_object_mut().unwrap().remove("heads");
         a.geometry["kv_stride"]=json!(640);
         a.geometry["kv_cache"]=json!("bf16");
-        a.scratch.insert("scratch".into(),(64usize*2112*2).div_ceil(1024) as u64*1024);
+        a.scratch.insert("scratch".into(),(RANK_CAPACITY*2112*2).div_ceil(1024) as u64*1024);
         let mut b=spec(QUERY,64); let mut c=spec(GATE,64);
         assert!(validate_mla_variant([&a,&b,&c],48,64,640,MlaKvLayout::Bf16,true).is_err());
         for spec in [&mut a,&mut b,&mut c] { spec.geometry["norm_eps"]=json!(1e-5); }

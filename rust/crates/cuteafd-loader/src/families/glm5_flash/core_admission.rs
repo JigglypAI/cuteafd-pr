@@ -247,10 +247,13 @@ pub fn route_stage_names(cfg: &GlmNextConfig, ranks: usize, owned: bool, decode:
 
 /// Stage package names are separate from the existing fused programs.
 fn stage_names(cfg: &GlmNextConfig, ranks: usize, owned: bool, cap: &str) -> Vec<String> {
-    let mut names = Vec::new();
+    // Rank normalization and the latent-cache writer have the same q/kv ranks,
+    // epsilon and record geometry on every rank. Only the other stages depend
+    // on the attention-head split. Preserve the capacity-specific scratch.
+    let mut names = vec![format!("glmf_stage_rank_norm_{cap}")];
     for prefix in if ranks == 1 { vec!["glmf_stage"] } else if owned { vec!["glmf_stage", "glmf2_stage"] }
         else { vec!["glmf2_stage"] } {
-        for stage in ["kda_core", "rank_norm", "absorb", "values"] {
+        for stage in ["kda_core", "absorb", "values"] {
             names.push(format!("{prefix}_{stage}_{cap}"));
         }
     }
@@ -278,6 +281,32 @@ mod tests {
         assert!(wide.iter().any(|n| n.ends_with("_m128")));
         let full = CoreStageLayout::new(&cfg, 64, 2, true, 256)?;
         assert!(full.extents["values"] >= 64 * cfg.heads * cfg.v_head_dim * 2);
+        Ok(())
+    }
+
+    #[test]
+    fn rank_norm_writer_is_shared_without_changing_capacity_or_other_stages() -> Result<()> {
+        let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(45))?;
+        for (ranks, owned, decode_rows) in [(1, false, 64), (1, false, 128), (2, false, 64), (2, true, 64)] {
+            for decode in [true, false] {
+                let names = route_stage_names(&cfg, ranks, owned, decode, decode_rows);
+                let writers: Vec<_> = names.iter().filter(|n| n.contains("_rank_norm_"))
+                    .map(String::as_str).collect();
+                let expected = if !decode {
+                    vec!["glmf_stage_rank_norm_m4096"]
+                } else if decode_rows == 128 {
+                    vec!["glmf_stage_rank_norm_m128", "glmf_stage_rank_norm_m64"]
+                } else {
+                    vec!["glmf_stage_rank_norm_m64"]
+                };
+                assert_eq!(writers, expected);
+                let cap = if decode { "m64" } else { "m4096" };
+                let split = format!("glmf2_stage_absorb_{cap}");
+                let full = format!("glmf_stage_absorb_{cap}");
+                assert_eq!(names.contains(&split), ranks == 2);
+                assert_eq!(names.contains(&full), ranks == 1 || owned);
+            }
+        }
         Ok(())
     }
 

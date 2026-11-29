@@ -225,7 +225,8 @@ impl<'a> GlmfEngine<'a> {
         let (q, k, temp) = (scratch.stage("q")?, scratch.stage("k")?, scratch.stage("scratch")?);
         self.native_linear(rank, w, layer, "q_a", w.x.buffer, q, n)?;
         self.native_linear(rank, w, layer, "kv_a", w.x.buffer, k, n)?;
-        self.native_stage(rank, layer.attention_share.split(), "rank_norm", cap, &[("q_a", q.ptr), ("kv_a", k.ptr),
+        // Every rank writes the same MLA latent record, independent of its query heads.
+        self.native_stage(rank, false, "rank_norm", cap, &[("q_a", q.ptr), ("kv_a", k.ptr),
             ("q_a_norm", layer.ptr("q_a_norm")?), ("kv_a_norm", layer.ptr("kv_a_norm")?),
             ("kv_slots", w.kv_slots.buffer.ptr), ("q_resid", w.q_resid.buffer.ptr), ("kv_cache", cache.ptr), ("scratch", temp.ptr)], count)?;
         self.native_linear(rank, w, layer, "q_b", w.q_resid.buffer, q, n)?;

@@ -324,8 +324,10 @@ pub fn workspace_scratch(
         let swa = kv.sliding.program_tag();
         let kv = kv.full.program_tag();
         for name in [
-            format!("{family}_full_producer{kv}_{cap}"),
-            format!("{family}_swa_producer{swa}_{cap}"),
+            format!("{family}_full_qkv_projection_{cap}"),
+            format!("{family}_swa_qkv_projection_{cap}"),
+            format!("{family}_full_qkv_post{kv}"),
+            format!("{family}_swa_qkv_post{swa}"),
             format!("{family}_full_attention{kv}_{mode}_{cap}"),
             format!("{family}_swa_attention{swa}_{mode}_{cap}"),
             format!("{family}_ffn_{cap}"),

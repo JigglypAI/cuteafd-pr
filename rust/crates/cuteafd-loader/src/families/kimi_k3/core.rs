@@ -142,13 +142,12 @@ fn package_lane_extents_with_dsa(manifest: &serde_json::Value, rows: usize, unit
         base_kda=base_kda.max(scratch(&format!("{kda_prefix}_m{capacity}"))?);
         split_kda=split_kda.max(scratch(&format!("kda_core_h{}_m{capacity}", 96 / ranks))?);
         for heads in [48,96] {
-            let suffix=if heads==48 {""}else{"_h96"};
-            base_mla=base_mla.max(scratch(&format!("{family}_mla_producer{suffix}_m{capacity}"))?);
-            for stride in [576,640] {for cache in ["","_fp8"] {
-                split_mla=split_mla.max(scratch(&format!("{split_prefix}mla_rank_norm_h{heads}_kv{stride}{cache}_m{capacity}"))?);
-            }}
+            base_mla=base_mla.max(scratch(&format!("kimik3_mla_stock_query_h{heads}_m{capacity}"))?);
         }
     }
+    for stride in [576,640] {for cache in ["","_fp8"] {
+        split_mla=split_mla.max(scratch(&format!("{split_prefix}mla_rank_norm_kv{stride}{cache}_m4096"))?);
+    }}
     let (base_kda, base_mla) = live_base.unwrap_or((base_kda, base_mla));
     lane_extents_for_ranks(rows,unit,base_kda,base_mla,split_kda,split_mla,ranks)
 }

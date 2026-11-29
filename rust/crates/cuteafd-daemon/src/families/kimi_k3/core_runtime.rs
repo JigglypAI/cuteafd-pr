@@ -194,7 +194,7 @@ impl<'a> CorePrograms<'a> {
         let k31 = cfg.dsa.is_some();
         let prefix = if k31 { "kimik31_" } else { "" };
         for heads in [48,96] {for stride in [576,640] {for capacity in [decode_cap,4096] {
-            let names=[format!("{prefix}mla_rank_norm_h{heads}_kv{stride}{}_m{capacity}",cache_format.program_suffix()),
+            let names=[KimiMlaSplit::rank_program_name(k31,stride,cache_format),
                 format!("{prefix}mla_query_h{heads}_m{capacity}"),format!("{prefix}mla_gate_output_h{heads}_m{capacity}")];
             let load = if k31 { KimiMlaSplit::load_k31 } else { KimiMlaSplit::load };
             mla.insert((heads,stride,capacity),load(programs,
@@ -321,16 +321,16 @@ mod runtime_layout_tests {
             program(format!("kda_core_h96_m{capacity}"),3072);
             for heads in [48,96] {
                 let suffix=if heads==48 {""}else{"_h96"};
-                program(format!("kimik3_mla_producer{suffix}_m{capacity}"),4096);
+                program(format!("kimik3_mla_stock_query_h{heads}_m{capacity}"),4096);
                 program(format!("kimik3_mla_output{suffix}_m{capacity}"),4096);
                 for mode in if capacity == 64 { &["decode", "verify"][..] } else { &["extend"][..] } {
                     program(format!("kimik3_dense_mla_{mode}{suffix}_m{capacity}"),4096);
                 }
-                for stride in [576,640] {for cache in ["","_fp8"] {
-                    program(format!("mla_rank_norm_h{heads}_kv{stride}{cache}_m{capacity}"),2048);
-                }}
             }
         }
+        for stride in [576,640] {for cache in ["","_fp8"] {
+            program(format!("mla_rank_norm_kv{stride}{cache}_m4096"),2048);
+        }}
         let metadata=serde_json::json!({"abi_version":1,"row_policies":policies});
         let manifest=serde_json::json!({"programs":programs,"families":{"dense_trellis_k6":metadata}});
         // `rows` lane rows of `unit`-row units: one-unit lanes and the 4096 x 2 lane.

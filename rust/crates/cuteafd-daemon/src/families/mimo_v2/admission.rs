@@ -1408,7 +1408,8 @@ mod tests {
                 assert_eq!(bytes, 8192);
                 let (mode, cap) = if decode { ("decode", "m64") } else { ("prefill", "m4096") };
                 for family in if rank == 0 { vec!["mimop2", "mimop"] } else { vec!["mimop2"] } {
-                    assert!(queried.contains(&format!("{family}_swa_producer{}_{}", sliding.program_tag(), cap)));
+                    assert!(queried.contains(&format!("{family}_swa_qkv_projection_{cap}")));
+                    assert!(queried.contains(&format!("{family}_swa_qkv_post{}", sliding.program_tag())));
                     assert!(queried.contains(&format!("{family}_swa_attention{}_{mode}_{cap}", sliding.program_tag())));
                     assert!(queried.contains(&format!("{family}_full_attention_kvint8_{mode}_{cap}")));
                 }

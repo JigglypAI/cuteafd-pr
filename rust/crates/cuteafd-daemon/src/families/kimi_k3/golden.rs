@@ -1852,7 +1852,7 @@ mod tests {
                 .collect::<Result<Vec<_>>>()?.into_iter().max().context("missing sealed scratch")
         };
         let native_scratch = super::super::device::NativeScratch { kda: scratch("kimik3_kda_m")?,
-            mla: [scratch("kimik3_mla_producer_")?, scratch("kimik3_dense_mla_")?, scratch("kimik3_mla_output_")?] };
+            mla: [scratch("kimik3_mla_stock_query_")?, scratch("kimik3_dense_mla_")?, scratch("kimik3_mla_output_")?] };
         let rows = 4096;
         let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", 96 << 30);
         let names = programs.iter().filter_map(|p| p["name"].as_str()).collect::<Vec<_>>();

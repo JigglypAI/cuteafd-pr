@@ -110,11 +110,12 @@ impl DrafterBytes {
     pub fn block_dspark(snapshot: &std::path::Path, config: &serde_json::Value, slots: usize, sms: u64, context: usize)
         -> anyhow::Result<Self> {
         use crate::families::glm5::draft_representation::{block_dspark_paged_resident_bytes, GlmDraftRepresentation};
+        use cuteafd_core::GqaRowKvLayout;
         let model = crate::formats::block_dspark::BlockDsparkConfig::from_json(config)?;
         ensure!(model.window.is_none(), "dense dSpark requires full-context cache");
-        let layout = model.paged_cache_layout(slots, context, PAGE_ROWS as usize, cuteafd_core::GqaPlaneKvLayout::Bf16)?;
+        let layout = model.paged_cache_layout(slots, context, PAGE_ROWS as usize, GqaRowKvLayout::Bf16)?;
         let residency = block_dspark_paged_resident_bytes(config, slots, slots, sms,
-            GlmDraftRepresentation::Bf16Only, 0, context, PAGE_ROWS as usize, cuteafd_core::GqaPlaneKvLayout::Bf16)?;
+            GlmDraftRepresentation::Bf16Only, 0, context, PAGE_ROWS as usize, GqaRowKvLayout::Bf16)?;
         let host_prefetch = crate::read_safetensors_metadata(&snapshot.join("model.safetensors"))?.iter()
             .filter(|tensor| tensor.name != "embed_tokens.weight" && tensor.name != "lm_head.weight")
             .try_fold(0u64, |bytes, tensor| bytes.checked_add(tensor.byte_length))
@@ -380,24 +381,32 @@ pub fn norm_dtype(spec: &NativeProgram) -> Result<DType> {
     }
 }
 
-pub fn program_name(prefix: &str, op: &str, rows: usize, format: cuteafd_core::GqaRowKvLayout) -> String {
-    let suffix = if matches!(op, "attn_producer" | "full_gqa") && (match format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }) { "_kv_fp8" } else { "" };
-    if rows == 0 { format!("{prefix}_{op}{suffix}") } else { format!("{prefix}_{op}{suffix}_m{rows}") }
+/// The complete set used by offline admission, daemon admission and packed rows.
+pub fn native_program_inventory(fp8: bool) -> Vec<(&'static str, usize)> {
+    let mut ops = vec![("norm", 0), ("add", 0), ("gdn_commit", 0), ("attn_post", 4096)];
+    for rows in [64, 4096] {
+        ops.extend([("gdn", rows), ("full_gqa", rows), ("attn_o", rows), ("ffn", rows)]);
+        if fp8 || rows == 4096 {
+            ops.push(("attn_projection", rows));
+        }
+    }
+    ops
 }
 
 pub fn native_program_name(prefix: &str, op: &str, rows: usize,
     kv: cuteafd_core::GqaRowKvLayout, fp8: bool) -> String {
-    let op = if fp8 && matches!(op, "gdn" | "attn_producer" | "attn_o" | "ffn") {
-        format!("{op}_fp8")
-    } else { op.to_owned() };
-    let suffix = if (match kv { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false })
-        && matches!(op.as_str(), "attn_producer_fp8" | "full_gqa") { "_kv_fp8" } else { "" };
-    if fp8 { if rows == 0 { format!("{prefix}_{op}{suffix}") } else { format!("{prefix}_{op}{suffix}_m{rows}") } }
-    else { program_name(prefix, &op, rows, kv) }
+    let suffix = if kv == cuteafd_core::GqaRowKvLayout::Fp8
+        && matches!(op, "attn_post" | "full_gqa") { "_kv_fp8" } else { "" };
+    // The BF16 projection is row-dynamic, and both step workspaces already
+    // charge the maximum scratch. The writer is independent of the projection.
+    let rows = if op == "attn_projection" && !fp8 { 4096 } else if op == "attn_post" { 0 } else { rows };
+    let weights = if fp8 && matches!(op, "gdn" | "attn_projection" | "attn_o" | "ffn") { "_fp8" } else { "" };
+    if rows == 0 { format!("{prefix}_{op}{weights}{suffix}") }
+    else { format!("{prefix}_{op}{weights}{suffix}_m{rows}") }
 }
 
 pub fn validate_projection_format(op: &str, fp8: bool, spec: &NativeProgram) -> Result<()> {
-    if matches!(op, "gdn" | "attn_producer" | "attn_o" | "ffn") {
+    if matches!(op, "gdn" | "attn_projection" | "attn_o" | "ffn") {
         ensure!((spec.geometry["fp8_weights"] == "only") == fp8,
             "{}: checkpoint projection format mismatch", spec.name);
         if fp8 {
@@ -413,7 +422,7 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
         ensure!(spec.capacity_rows as usize >= rows, "{} capacity is smaller than {rows}", spec.name);
         integer(spec, "max_rows", rows)?;
     }
-    if matches!(op, "norm" | "add" | "gdn" | "attn_producer" | "attn_o" | "ffn") {
+    if matches!(op, "norm" | "add" | "gdn" | "attn_projection" | "attn_post" | "attn_o" | "ffn") {
         integer(spec, "hidden", cfg.hidden)?;
     }
     match op {
@@ -443,14 +452,15 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
             integer(spec, "replay_rows", VERIFY_ROWS)?;
             integer(spec, "replay_bytes", NativeBuffers::new(cfg, 0, 1, 0)?.replay_per_layer)?;
         }
-        "attn_producer" | "full_gqa" => {
+        "attn_projection" => integer(spec, "in_width", 2 * (cfg.heads + cfg.kv_heads) * cfg.head_dim)?,
+        "attn_post" | "full_gqa" => {
             integer(spec, "heads", cfg.heads)?;
             integer(spec, "kv_heads", cfg.kv_heads)?;
             integer(spec, "head_dim", cfg.head_dim)?;
             integer(spec, "record_bytes", format.record_bytes(cfg.kv_heads, cfg.head_dim))?;
             ensure!(spec.geometry["kv_format"] == format.to_string(), "{}: dense KV format mismatch", spec.name);
             ensure!(spec.geometry["indexed"] == false, "{}: dense attention must not use QSA", spec.name);
-            if op == "attn_producer" {
+            if op == "attn_post" {
                 integer(spec, "in_width", 2 * (cfg.heads + cfg.kv_heads) * cfg.head_dim)?;
                 integer(spec, "rope_dim", cfg.rope_dim)?;
                 number(spec, "rope_theta", cfg.rope_theta)?;
@@ -479,8 +489,9 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram) -> Result<()> {
         "gdn_commit" => vec!["state", "conv_state", "replay", "tables"],
         "gdn" => vec!["x", "w_in", "conv_w", "a_log", "dt_bias", "norm_w", "w_out",
             "conv_state", "state", "slots", "seq_first", "out"],
-        "attn_producer" => vec!["x", "w_in", "q_norm", "k_norm", "rope_positions", "kv_slots",
-            "kv_cache", "query", "gate", "scratch"],
+        "attn_projection" => vec!["x", "w_in", "scratch"],
+        "attn_post" => vec!["proj", "q_norm", "k_norm", "rope_positions", "kv_slots",
+            "kv_cache", "query", "gate"],
         "full_gqa" => vec!["query", "kv_cache", "positions", "page_table", "out", "scratch"],
         "attn_o" => vec!["attn", "gate", "w_o", "out", "scratch"],
         "ffn" => vec!["x", "w_gate_up", "w_down", "out", "scratch"],
@@ -491,8 +502,7 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram) -> Result<()> {
         pointers = match op {
             "gdn" => vec!["x", "w_qkvz_fp8", "w_qkvz_scale", "w_ba", "conv_w", "a_log", "dt_bias", "norm_w",
                 "w_out_fp8", "w_out_scale", "conv_state", "state", "slots", "seq_first", "out"],
-            "attn_producer" => vec!["x", "w_in_fp8", "w_in_scale", "q_norm", "k_norm", "rope_positions", "kv_slots",
-                "kv_cache", "query", "gate", "scratch"],
+            "attn_projection" => vec!["x", "w_in_fp8", "w_in_scale", "scratch"],
             "attn_o" => vec!["attn", "gate", "w_o_fp8", "w_o_scale", "out", "scratch"],
             "ffn" => vec!["x", "w_gate_up_fp8", "w_gate_up_scale", "w_down_fp8", "w_down_scale", "out", "scratch"],
             _ => anyhow::bail!("unexpected FP8 projection ABI {op}"),
@@ -588,13 +598,17 @@ mod tests {
     fn native_fp8_names_and_block_contract_match_offline_and_runtime_admission() -> Result<()> {
         use cuteafd_core::GqaRowKvLayout::{Bf16, Fp8};
         for rows in [64, 4096] {
-            assert_eq!(native_program_name("qwen38", "attn_producer", rows, Fp8, true),
-                format!("qwen38_attn_producer_fp8_kv_fp8_m{rows}"));
+            assert_eq!(native_program_name("qwen38", "attn_projection", rows, Fp8, true),
+                format!("qwen38_attn_projection_fp8_m{rows}"));
+            assert_eq!(native_program_name("qwen38", "attn_projection", rows, Fp8, false),
+                "qwen38_attn_projection_m4096");
+            assert_eq!(native_program_name("qwen38", "attn_post", rows, Fp8, true),
+                "qwen38_attn_post_kv_fp8");
             assert_eq!(native_program_name("qwen38", "full_gqa", rows, Fp8, true),
                 format!("qwen38_full_gqa_kv_fp8_m{rows}"));
             assert_eq!(native_program_name("qwen38", "gdn", rows, Bf16, true),
                 format!("qwen38_gdn_fp8_m{rows}"));
-            for op in ["gdn", "attn_producer", "attn_o", "ffn"] {
+            for op in ["gdn", "attn_projection", "attn_o", "ffn"] {
                 let mut spec = NativeProgram { name: op.into(), geometry: serde_json::json!({
                     "fp8_weights":"only", "weight_block":[128,128]}), capacity_rows: rows as u64,
                     pointers: vec![], scalar_kinds: vec![], scratch: Default::default() };

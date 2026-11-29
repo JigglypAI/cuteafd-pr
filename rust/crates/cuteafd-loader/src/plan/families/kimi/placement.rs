@@ -728,7 +728,7 @@ mod program_tests {
             {"name":"kimik3_rmsnorm_h7168", "scratch_bytes_at_capacity":{"scratch":16}},
             {"name":"kimik31_index_producer_m64", "scratch_bytes_at_capacity":{"scratch":32}},
             {"name":"kimik31_sparse_mla_h96_m64", "scratch_bytes_at_capacity":{"scratch":64}},
-            {"name":"kimi_mla_rank_norm_h96_kv576_m64", "scratch_bytes_at_capacity":{"scratch":128}},
+            {"name":"kimi_mla_rank_norm_kv576_m4096", "scratch_bytes_at_capacity":{"scratch":128}},
             {"name":"glmf_index_topk_decode_m64", "scratch_bytes_at_capacity":{"scratch":256}}
         ]});
         for dsa in [false, true] { for projected in [false, true] {
@@ -737,7 +737,7 @@ mod program_tests {
             for name in ["kimik31_index_producer_m64", "kimik31_sparse_mla_h96_m64"] {
                 assert_eq!(programs.names.iter().any(|selected| selected == name), dsa);
             }
-            assert_eq!(programs.names.iter().any(|name| name == "kimi_mla_rank_norm_h96_kv576_m64"), projected);
+            assert_eq!(programs.names.iter().any(|name| name == "kimi_mla_rank_norm_kv576_m4096"), projected);
             assert!(!programs.names.iter().any(|name| name.starts_with("glmf_")));
             assert_eq!(programs.names.len(), 1 + usize::from(dsa) * 2 + usize::from(projected));
             assert_eq!(programs.scratch.iter().map(|(_, bytes)| bytes).sum::<u64>(),

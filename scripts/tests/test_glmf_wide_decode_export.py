@@ -37,7 +37,7 @@ class _Compilers(types.ModuleType):
 
 @pytest.fixture()
 def exporter(monkeypatch):
-    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "path", [str(EXPORTER.parent), *sys.path])
     for name in ("B12X_COMPILE_DISK_CACHE", "B12X_COMPILE_MEMORY_CACHE"):
         monkeypatch.setenv(name, "1")
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", types.SimpleNamespace(REVISION="test"))
@@ -247,7 +247,26 @@ def test_flash_wide_native_stages_preserve_narrow_catalog(exporter):
     assert len(narrow) == 42 and len(wide) == 63
     assert {name: wide[name] for name in narrow} == narrow
     assert all(name.endswith("_m128") for name in wide.keys() - narrow.keys())
-    assert "g, max(args.decode_rows, args.glmf_wide_decode_rows), args.prefill_rows)" in EXPORTER.read_text()
+    assert "max(args.decode_rows, args.glmf_wide_decode_rows), args.prefill_rows," in EXPORTER.read_text()
+
+
+@pytest.mark.parametrize("whole_requested", [False, True])
+def test_flash_native_rank_writer_shared_across_head_layouts(exporter, whole_requested):
+    whole = GEOMETRY
+    half = types.SimpleNamespace(**{**vars(whole), "heads": whole.heads // 2,
+                                   "dense_inter": whole.dense_inter // 2,
+                                   "moe_inter": whole.moe_inter // 2})
+    work = exporter.glmf_stage_worklist("glmf2_stage", half, whole, 128, 4096, whole_requested)
+    if whole_requested:
+        work += exporter.glmf_stage_worklist("glmf_stage", whole, whole, 128, 4096, True)
+    writers = [(family, suffix, thunk()) for family, suffix, _, _, thunk in work
+               if suffix.startswith("rank_norm_")]
+    assert [(family, suffix) for family, suffix, _ in writers] == [
+        ("glmf_stage", f"rank_norm_m{rows}") for rows in (64, 128, 4096)]
+    assert all(call[2] == (whole,) for _, _, call in writers)
+    assert any(family == "glmf2_stage" and suffix.startswith("absorb_")
+               for family, suffix, *_ in work)
+    assert len({(family, suffix) for family, suffix, *_ in work}) == len(work)
 
 
 @pytest.mark.parametrize("geometry,checkpoint,limit", [
@@ -277,51 +296,47 @@ def test_mimo_swa_exports_each_record_without_changing_full_formats(exporter, sp
     programs = make(GEOMETRY, 64, 4096, 1048576)
     calls = {stem: (params, thunk()[3]) for stem, _, params, thunk in programs}
     assert len(calls) == len(programs)
-    for mode, rows in [("decode", 64), ("prefill", 4096)]:
-        for kind, formats in [("full", [("bf16", ""), ("int8", "_kvint8")]),
-                              ("swa", [("bf16", ""), ("int8", "_kvint8"), ("fp8", "_kvfp8")])]:
+    for kind, formats in [("full", [("bf16", ""), ("int8", "_kvint8")]),
+                          ("swa", [("bf16", ""), ("int8", "_kvint8"), ("fp8", "_kvfp8")])]:
+        for mode, rows in [("decode", 64), ("prefill", 4096)]:
+            projection = dict(kind=kind, max_rows=rows, fp8_only=mode)
+            assert calls[f"{kind}_qkv_projection_m{rows}"] == (projection, projection)
             for fmt, tag in formats:
-                producer = dict(kind=kind, max_rows=rows, fp8_only=mode, kv=fmt)
                 reader = dict(kind=kind, route=mode, max_rows=rows, kv=fmt)
-                assert calls[f"{kind}_producer{tag}_m{rows}"] == (producer, producer)
                 assert calls[f"{kind}_attention{tag}_{mode}_m{rows}"] == (reader, reader)
-        assert f"full_producer_kvfp8_m{rows}" not in calls
-        assert f"full_attention_kvfp8_{mode}_m{rows}" not in calls
+        for fmt, tag in formats:
+            post = dict(kind=kind, max_rows=4096, kv=fmt)
+            assert calls[f"{kind}_qkv_post{tag}"] == (post, post)
+    assert not any("producer" in stem for stem in calls)
+    assert len([stem for stem in calls if "_qkv_" in stem]) == 9
+    assert "full_qkv_post_kvfp8" not in calls
 
 
 def test_qwen_fp8_kv_exports_preserve_bf16_and_weight_variants(exporter):
     programs = exporter.qwen4_programs(GEOMETRY, 64, 4096, 262144)
     calls = {stem: thunk()[3] for stem, _, _, thunk in programs}
     assert len(calls) == len(programs)
-    for cap in (64, 4096):
-        mode = "decode" if cap == 64 else "prefill"
-        for stem in ("attn_producer", "sparse_gqa"):
-            assert "kv_format" not in calls[f"{stem}_m{cap}"]
-            expected = {"max_rows": cap, "kv_format": "fp8"}
-            if stem == "sparse_gqa":
-                expected["route"] = mode
-                assert calls[f"{stem}_m{cap}"]["route"] == mode
-            assert calls[f"{stem}_kv_fp8_m{cap}"] == expected
-        assert calls[f"attn_producer_w8_kv_fp8_m{cap}"] == {
-            "max_rows": cap, "fp8_only": mode, "kv_format": "fp8"}
-    assert calls["attn_producer_fp8_kv_fp8_m64"] == {"max_rows": 64, "fp8": True, "kv_format": "fp8"}
+    for cap in (64, 128, 4096):
+        mode = "prefill" if cap == 4096 else "decode"
+        assert calls[f"attn_projection_m{cap}"] == {"max_rows": cap}
+        assert calls[f"attn_projection_w8_m{cap}"] == {"max_rows": cap, "fp8_only": mode}
+        assert calls[f"sparse_gqa_m{cap}"] == {"max_rows": cap, "route": mode}
+        assert calls[f"sparse_gqa_kv_fp8_m{cap}"] == {"max_rows": cap, "kv_format": "fp8", "route": mode}
+    for cap in (64, 128):
+        assert calls[f"attn_projection_fp8_m{cap}"] == {"max_rows": cap, "fp8": True}
+    assert calls["attn_post"] == {"max_rows": 4096, "kv_format": "bf16"}
+    assert calls["attn_post_kv_fp8"] == {"max_rows": 4096, "kv_format": "fp8"}
+    assert len([stem for stem in calls if stem.startswith(("attn_projection", "attn_post"))]) == 10
+    assert not any("attn_producer" in stem for stem in calls)
     assert calls["ple_commit_m128"] == {"replay_rows": 128}
     assert calls["gdn_commit_m128"] == {"replay_rows": 128}
     assert calls["gdn_m128"] == {"max_rows": 128, "decode": True}
-    assert calls["attn_producer_m128"] == {"max_rows": 128}
     assert calls["index_topk_m128"] == {"max_rows": 128, "max_context": 262144}
-    assert calls["sparse_gqa_m128"] == {"max_rows": 128, "route": "decode"}
     assert calls["attn_o_m128"] == {"max_rows": 128}
     assert calls["gdn_fp8_m128"] == {"max_rows": 128, "fp8": True}
-    assert calls["attn_producer_fp8_m128"] == {"max_rows": 128, "fp8": True}
     assert calls["attn_o_fp8_m128"] == {"max_rows": 128, "fp8": True}
     assert calls["gdn_w8_m128"] == {"max_rows": 128, "fp8_only": "decode"}
-    assert calls["attn_producer_w8_m128"] == {"max_rows": 128, "fp8_only": "decode"}
     assert calls["attn_o_w8_m128"] == {"max_rows": 128, "fp8_only": "decode"}
-    assert calls["attn_producer_kv_fp8_m128"] == {"max_rows": 128, "kv_format": "fp8"}
-    assert calls["sparse_gqa_kv_fp8_m128"] == {"max_rows": 128, "kv_format": "fp8", "route": "decode"}
-    assert calls["attn_producer_fp8_kv_fp8_m128"] == {"max_rows": 128, "fp8": True, "kv_format": "fp8"}
-    assert calls["attn_producer_w8_kv_fp8_m128"] == {"max_rows": 128, "fp8_only": "decode", "kv_format": "fp8"}
 
 
 @pytest.mark.parametrize("name", ["qwen35_9b", "qwen38_27b"])
@@ -333,18 +348,18 @@ def test_dense_qwen_exports_only_native_dense_programs(exporter, name, norm_dtyp
                                              norm_dtype=norm_dtype)
     calls = {stem: (op, params, thunk()) for stem, op, params, thunk in programs}
     caps = set((decode_rows, prefill_rows))
-    fp8 = {f"{op}_fp8_m{cap}" for cap in caps for op in ("gdn", "attn_producer", "attn_o", "ffn")}
-    fp8 |= {f"attn_producer_fp8_kv_fp8_m{cap}" for cap in caps}
+    fp8 = {f"{op}_fp8_m{cap}" for cap in caps for op in ("gdn", "attn_projection", "attn_o", "ffn")}
     if name != "qwen38_27b":
         fp8 = set()
-    assert len(calls) == len(programs) == 3 + 7 * len(caps) + len(fp8)
-    assert set(calls) == {"norm", "add", "gdn_commit"} | {
-        f"{op}_m{cap}" for cap in caps for op in ("gdn", "attn_producer", "full_gqa", "attn_o", "ffn")} | {
-        f"{op}_kv_fp8_m{cap}" for cap in caps for op in ("attn_producer", "full_gqa")} | fp8
+    assert len(calls) == len(programs) == 6 + 5 * len(caps) + len(fp8)
+    assert set(calls) == {"norm", "add", "gdn_commit", f"attn_projection_m{prefill_rows}",
+                         "attn_post", "attn_post_kv_fp8"} | {
+        f"{op}_m{cap}" for cap in caps for op in ("gdn", "full_gqa", "attn_o", "ffn")} | {
+        f"full_gqa_kv_fp8_m{cap}" for cap in caps} | fp8
     for stem, (op, params, call) in calls.items():
         module, function, args, kwargs = call
         assert args == (geometry,)
-        expected_function = "producer" if op == "attn_producer" else op
+        expected_function = {"attn_projection": "projection", "attn_post": "post"}.get(op, op)
         if stem in fp8:
             assert module == "qwen_dense_fp8"
             assert function == f"compile_qwen_dense_{expected_function}_fp8_aot"
@@ -353,19 +368,13 @@ def test_dense_qwen_exports_only_native_dense_programs(exporter, name, norm_dtyp
             assert module == "qwen_dense"
             assert function == f"compile_qwen_dense_{expected_function}_aot"
             assert params == {k: str(v) if k == "norm_dtype" else v for k, v in kwargs.items()}
+    assert calls[f"attn_projection_m{prefill_rows}"][2][3] == {"max_rows": prefill_rows}
+    assert calls["attn_post"][2][3] == {"max_rows": prefill_rows, "kv_format": "bf16"}
+    assert calls["attn_post_kv_fp8"][2][3] == {"max_rows": prefill_rows, "kv_format": "fp8"}
     for cap in caps:
-        if name == "qwen38_27b":
-            assert calls[f"attn_producer_fp8_kv_fp8_m{cap}"][2][3] == {"max_rows": cap, "kv_format": "fp8"}
         assert calls[f"gdn_m{cap}"][2][3] == {"max_rows": cap, "norm_dtype": norm_dtype}
-        assert calls[f"attn_producer_m{cap}"][2][3] == {"max_rows": cap}
         assert calls[f"full_gqa_m{cap}"][2][3] == {"max_rows": cap, "max_splits": 1}
-        for op in ("attn_producer", "full_gqa"):
-            expected = {"max_rows": cap, "kv_format": "fp8"}
-            if op == "full_gqa":
-                expected["max_splits"] = 1
-            assert calls[f"{op}_kv_fp8_m{cap}"][2][3] == expected
-            assert "kv_format" not in calls[f"{op}_m{cap}"][1]
-            assert calls[f"{op}_kv_fp8_m{cap}"][1]["kv_format"] == "fp8"
+        assert calls[f"full_gqa_kv_fp8_m{cap}"][2][3] == {"max_rows": cap, "kv_format": "fp8", "max_splits": 1}
 
 
 def test_glm_declared_static_w8a8_exports_decode_and_prefill(exporter):
@@ -672,21 +681,27 @@ def test_kimi_kda_exports_share_glmf_program_and_native_tp2_abi(exporter, decode
 def test_kimi_nope_mla_exports_both_head_layouts_and_all_modes(exporter, decode_rows, prefill_rows):
     programs = exporter.kimi_kda_programs(GEOMETRY, decode_rows, prefill_rows, 1048576)
     calls = {stem: (op, params, thunk()) for stem, op, params, thunk in programs
-             if op in ("mla_producer", "mla_output", "dense_mla")}
+             if op in ("mla_output", "dense_mla", "mla_stock_qkv", "mla_stock_query", "mla_packed_rank_norm")}
     decode_caps = {decode_rows, 128} if decode_rows < 128 else {decode_rows}
     all_rows = decode_caps | {prefill_rows}
     assert len([p for p in programs if p[1].startswith("mla_draft_")]) == 14
-    assert len(calls) == 2 * (3 * len(all_rows) + 4 * len(decode_caps) + 2)
+    assert len(calls) == 5 * len(all_rows) + 8 * len(decode_caps) + 6
+    assert not any("mla_producer" in stem for stem in calls)
+    for rows in all_rows:
+        assert calls[f"mla_stock_qkv_m{rows}"][2][3] == {"max_rows": rows}
+        for heads in (48, 96):
+            assert calls[f"mla_stock_query_h{heads}_m{rows}"][2][3] == {"max_rows": rows, "heads": heads}
+    for cache, cs in (("bf16", ""), ("fp8", "_fp8")):
+        op, params, (module, fn, args, kwargs) = calls[f"mla_packed_rank_norm{cs}_m4096"]
+        assert (op, module, fn) == ("mla_packed_rank_norm", "kimi_mla", "compile_kimi_mla_packed_rank_norm_aot")
+        assert vars(args[0]) == {"kv_cache": cache, "norm_eps": 1e-6}
+        assert kwargs == {"max_rows": 4096}
+        assert params == {"max_rows": 4096, "kv_cache": cache, "norm_eps": 1e-6}
     for heads in (48, 96):
         suffix = "" if heads == 48 else "_h96"
         for cache in ("bf16", "fp8"):
             cs = "" if cache == "bf16" else "_fp8"
             for rows in all_rows:
-                op, params, (module, fn, args, kwargs) = calls[f"mla_producer{suffix}{cs}_m{rows}"]
-                assert op == "mla_producer" and module == "kimi_mla" and fn == "compile_kimi_mla_producer_aot"
-                assert vars(args[0]) == {"heads": heads, "kv_cache": cache}
-                assert kwargs == {"max_rows": rows}
-                assert params == {"max_rows": rows, "heads": heads, "kv_cache": cache}
                 if cache == "bf16":
                     op, params, (module, fn, args, kwargs) = calls[f"mla_output{suffix}_m{rows}"]
                     assert fn == "compile_kimi_mla_output_aot"
@@ -731,8 +746,7 @@ def test_kimi_k31_exports_native_dsa_and_causal_draft_without_changing_k3(export
             suffix = "" if heads == 48 else "_h96"
             for cache in ("bf16", "fp8"):
                 cache_suffix = "" if cache == "bf16" else "_fp8"
-                for stem in (f"mla_producer{suffix}{cache_suffix}_m{rows}",
-                             f"sparse_mla{suffix}{cache_suffix}_m{rows}"):
+                for stem in (f"sparse_mla{suffix}{cache_suffix}_m{rows}",):
                     module, function, args, kwargs = catalog[stem][2]()
                     assert args[0].norm_eps == 1e-5
                     assert (args[0].heads, args[0].kv_cache, kwargs["max_rows"]) == (heads, cache, rows)
@@ -744,9 +758,12 @@ def test_kimi_k31_exports_native_dsa_and_causal_draft_without_changing_k3(export
                         assert (module, function) == ("kimi_dsa", "compile_kimi_sparse_mla_partial_aot")
                         assert args[0].norm_eps == 1e-5
                         assert kwargs == {"max_rows": rows, "head_begin": begin, "row_chunk_size": 64}
-    for stem, op, params, build in exporter.kimi_kda_programs(GEOMETRY, decode_rows, prefill_rows, 1048576):
-        if op == "mla_producer":
-            assert "norm_eps" not in vars(build()[2][0])
+    for cache, suffix in (("bf16", ""), ("fp8", "_fp8")):
+        op, params, build = catalog[f"mla_packed_rank_norm{suffix}_m4096"]
+        assert op == "mla_packed_rank_norm"
+        assert vars(build()[2][0]) == {"norm_eps": 1e-5, "kv_cache": cache}
+        assert params == {"max_rows": 4096, "norm_eps": 1e-5, "kv_cache": cache}
+    assert not any("mla_stock_" in stem or "mla_producer" in stem for stem in catalog)
 
 
 def test_kimi_k31_shared_programs_keep_one_existing_runtime_namespace(exporter):
@@ -759,7 +776,8 @@ def test_kimi_k31_shared_programs_keep_one_existing_runtime_namespace(exporter):
     assert {"rmsnorm_h7168", "latent_down", "router_scores", "expert_input_quant"} <= shared_names
     source = EXPORTER.read_text()
     assert '"kimik31" in geometries and not args.context_split_only and "kimik3" not in geometries' in source
-    assert 'work += [("kimik3", *item) for item in kimi_shared_programs()]' in source
+    assert 'work += [("kimik3", *item) for item in kimi_shared_programs() +' in source
+    assert 'stock_projection_programs(args.decode_rows, args.prefill_rows)' in source
 
 
 def test_kimi_context_exports_native_partial_ranges_and_shared_primitives(exporter, monkeypatch):
@@ -1175,9 +1193,9 @@ def _rust_methods(source, names):
 
 @pytest.mark.parametrize("family,methods,launches,inventory_names", [
     ("mimo_v2", {"norm_full", "attention_part", "dense_ffn", "moe_front_on", "moe_front_on_accounted"},
-     {"mimo_norm", "mimo_norm_head_split", "mimo_{k}_producer{kv}_{cap}", "mimo_{k}_attention{}_{mode}_{cap}",
+     {"mimo_norm", "mimo_norm_head_split", "mimo_{k}_qkv_projection_{cap}", "mimo_{k}_qkv_post{kv}", "mimo_{k}_attention{}_{mode}_{cap}",
       "mimo_o_w8_{cap}", "mimo_o_{cap}", "mimo_ffn_{cap}", "mimo_router_scores", "mimo_expert_input_quant"},
-     {"mimo_norm", "mimo_norm_head_split", "mimo_{k}_producer{kv}_m4096", "mimo_{k}_attention{kv}_prefill_m4096",
+     {"mimo_norm", "mimo_norm_head_split", "mimo_{k}_qkv_projection_m4096", "mimo_{k}_qkv_post{kv}", "mimo_{k}_attention{kv}_prefill_m4096",
       "mimo_o{}_m4096", "mimo_ffn_m4096", "mimo_router_scores", "mimo_expert_input_quant"}),
     ("glm5_flash", {"pre_at", "post_pre_at", "mhc_post_at", "kda_on", "kda_w8", "ffn_on",
                    "mla_producer_into", "index_producer_part", "mla_output", "mla_over", "moe_front", "moe_experts"},

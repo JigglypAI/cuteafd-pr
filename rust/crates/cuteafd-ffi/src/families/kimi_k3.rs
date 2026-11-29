@@ -8,7 +8,9 @@ use thiserror::Error;
 
 pub const MLA_RECORD_BYTES: usize = 1152;
 pub const MLA_PAGE_ROWS: usize = 64;
-const PRODUCER: &[&str] = &["x", "kv_slots", "w_qkv_a", "q_a_norm", "kv_a_norm", "w_q_b", "w_uk", "kv_cache", "query", "q_resid", "scratch"];
+const STOCK_QKV: &[&str] = &["x", "w_qkv_a", "qkv"];
+const PACKED_RANK: &[&str] = &["qkv", "q_norm", "kv_norm", "slots", "q_resid", "cache"];
+const STOCK_QUERY: &[&str] = &["q_resid", "w_q_b", "w_uk", "query", "scratch"];
 const ATTENTION: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q", "attn", "lse", "scratch"];
 const OUTPUT: &[&str] = &["attn", "x", "w_uv", "w_g", "w_o", "out", "scratch"];
 
@@ -51,10 +53,74 @@ pub struct KimiMlaBatch {
     pub output_scratch: Buffer,
 }
 
+
+/// One immutable sequence of the original five producer kernels, now exported
+/// as format-independent projection programs around a physical-format writer.
+struct StockMlaProducer<'a> {
+    qkv: Program<'a>, rank: Program<'a>, query: Program<'a>,
+}
+impl<'a> StockMlaProducer<'a> {
+    fn load(programs: &'a Programs<'a>, heads: usize, rows: usize, k31: bool,
+        format: MlaKvLayout) -> Result<Self> {
+        let family = if k31 { "kimik31" } else { "kimik3" };
+        let names = [format!("kimik3_mla_stock_qkv_m{rows}"),
+            format!("{family}_mla_packed_rank_norm{}_m4096", format.program_suffix()),
+            format!("kimik3_mla_stock_query_h{heads}_m{rows}")];
+        let specs = [programs.spec(&names[0])?, programs.spec(&names[1])?, programs.spec(&names[2])?];
+        validate_stock_producer(specs, heads, rows, k31, format)?;
+        Ok(Self { qkv: programs.program(&names[0], STOCK_QKV)?,
+            rank: programs.program(&names[1], PACKED_RANK)?,
+            query: programs.program(&names[2], STOCK_QUERY)? })
+    }
+
+    /// SAFETY: caller validated all extents, device, aliases and the original
+    /// producer scratch owner; all three stages remain on the retained stream.
+    unsafe fn launch(&self, w: KimiMlaWeights, b: KimiMlaBatch, stream: *mut c_void) -> Result<()> {
+        let scalars = [Scalar::I32(b.rows as i32)];
+        // SAFETY: the first scratch region is the packed qkv egress; rank
+        // consumes that region, and query uses the original aligned q_b offset.
+        unsafe {
+            self.qkv.launch(&[b.x.ptr, w.qkv_a.ptr, b.producer_scratch.ptr], &scalars, stream)?;
+            self.rank.launch(&[b.producer_scratch.ptr, w.q_a_norm.ptr, w.kv_a_norm.ptr,
+                b.slots.ptr, b.q_resid.ptr, b.cache.ptr], &scalars, stream)?;
+            self.query.launch(&[b.q_resid.ptr, w.q_b.ptr, w.uk.ptr, b.query.ptr,
+                b.producer_scratch.ptr], &scalars, stream)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_stock_producer(specs: [&ProgramSpec; 3], heads: usize, rows: usize, k31: bool,
+    format: MlaKvLayout) -> Result<()> {
+    let expected = KimiMlaProjection::scratch_bytes_for(rows, heads)?[0];
+    for (i, (spec, pointers)) in specs.iter().zip([STOCK_QKV, PACKED_RANK, STOCK_QUERY]).enumerate() {
+        let capacity = if i == 1 { 4096 } else { rows };
+        let g = &spec.geometry;
+        if spec.capacity_rows as usize != capacity || g["max_rows"].as_u64() != Some(capacity as u64)
+            || spec.scalar_kinds != b"i" || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
+            || g["qkv_width"].as_u64() != Some(2112) {
+            return Err(KimiMlaError::Invalid("stock MLA producer stage ABI/geometry"));
+        }
+    }
+    let a = &specs[0].geometry; let rank = &specs[1].geometry; let b = &specs[2].geometry;
+    if !specs[0].scratch.is_empty() || !specs[1].scratch.is_empty()
+        || specs[2].scratch.len() != 1 || specs[2].scratch.get("scratch").copied() != Some(expected as u64)
+        || a["hidden"].as_u64() != Some(7168)
+        || rank["norm_eps"].as_f64() != Some(if k31 { 1e-5 } else { 1e-6 })
+        || rank["kv_cache"].as_str() != Some(format.label())
+        || rank["q_lora_rank"].as_u64() != Some(1536) || rank["kv_lora_rank"].as_u64() != Some(512)
+        || rank["page_rows"].as_u64() != Some(64)
+        || b["q_lora_rank"].as_u64() != Some(1536) || b["heads"].as_u64() != Some(heads as u64)
+        || b["query_dim"].as_u64() != Some(576) {
+        return Err(KimiMlaError::Invalid("stock MLA writer/attention format or scratch"));
+    }
+    Ok(())
+}
+
 /// Resolved producer -> full causal dense MLA -> UV/sigmoid gate/o_proj.
 /// With 48 heads output is one TP2 partial; the caller performs the TP meet.
 pub struct KimiMla<'a> {
-    producer: Program<'a>, attention: Program<'a>, output: Program<'a>,
+    producer: StockMlaProducer<'a>, attention: Program<'a>, output: Program<'a>,
     heads: usize, rows: usize, context: usize, splits: usize,
     scratch: [usize; 3],
     cache_format: MlaKvLayout,
@@ -67,11 +133,11 @@ impl<'a> KimiMla<'a> {
         }
         let suffix = if heads == 48 { "" } else { "_h96" };
         let cache = cache_format.program_suffix();
-        let producer = programs.program(&format!("kimik3_mla_producer{suffix}{cache}_m{rows}"), PRODUCER)?;
+        let producer = StockMlaProducer::load(programs, heads, rows, false, cache_format)?;
         let attention = programs.program(&format!("kimik3_dense_mla_{}{suffix}{cache}_m{rows}", mode.name()), ATTENTION)?;
         let output = programs.program(&format!("kimik3_mla_output{suffix}_m{rows}"), OUTPUT)?;
         let (context, splits, scratch) = validate_manifest(
-            [producer.spec(), attention.spec(), output.spec()], heads, rows, mode, cache_format)?;
+            [attention.spec(), output.spec()], heads, rows, mode, cache_format)?;
         Ok(Self { producer, attention, output, heads, rows, context, splits, scratch, cache_format })
     }
 
@@ -99,9 +165,7 @@ impl<'a> KimiMla<'a> {
         validate_producer(weights, b, self.heads, self.rows, self.scratch[0], self.cache_format.record_bytes())?;
         // SAFETY: phase-local extents, devices and writer aliases are checked;
         // caller retains the compact cache, fixed query and exact stream.
-        unsafe { self.producer.launch(&[b.x.ptr, b.slots.ptr, weights.qkv_a.ptr, weights.q_a_norm.ptr,
-            weights.kv_a_norm.ptr, weights.q_b.ptr, weights.uk.ptr, b.cache.ptr, b.query.ptr,
-            b.q_resid.ptr, b.producer_scratch.ptr], &[Scalar::I32(b.rows as i32)], stream)?; }
+        unsafe { self.producer.launch(weights, b, stream)?; }
         Ok(())
     }
 
@@ -147,9 +211,7 @@ impl<'a> KimiMla<'a> {
         // SAFETY: extents, alignment and devices are checked; the engine owns
         // the live buffers and stream, ordered metadata and graph lifetimes.
         unsafe {
-            self.producer.launch(&[b.x.ptr, b.slots.ptr, weights.qkv_a.ptr, weights.q_a_norm.ptr,
-                weights.kv_a_norm.ptr, weights.q_b.ptr, weights.uk.ptr, b.cache.ptr, b.query.ptr,
-                b.q_resid.ptr, b.producer_scratch.ptr], &[Scalar::I32(r as i32)], stream)?;
+            self.producer.launch(weights, b, stream)?;
             self.attention.launch(&[b.query.ptr, b.cache.ptr, b.page_table.ptr, b.lengths.ptr,
                 b.query_offsets.ptr, b.attention.ptr, b.lse.ptr, b.attention_scratch.ptr],
                 &[Scalar::I32(r as i32), Scalar::I32(b.requests as i32), Scalar::I64(b.page_table_width as i64),
@@ -164,7 +226,7 @@ impl<'a> KimiMla<'a> {
 /// K3.1's native BF16 MLA projection seams, without any dense-attention
 /// program. The shared lane inserts index production and selection between them.
 pub struct KimiMlaProjection<'a> {
-    producer: Program<'a>, output: Program<'a>,
+    producer: StockMlaProducer<'a>, output: Program<'a>,
     heads: usize, rows: usize, scratch: [usize; 2], cache_format: MlaKvLayout,
 }
 
@@ -172,10 +234,9 @@ impl<'a> KimiMlaProjection<'a> {
     pub fn load_k31(programs: &'a Programs<'a>, heads: usize, rows: usize,
         cache_format: MlaKvLayout) -> Result<Self> {
         let suffix = if heads == 48 { "" } else { "_h96" };
-        let cache = cache_format.program_suffix();
-        let producer = programs.program(&format!("kimik31_mla_producer{suffix}{cache}_m{rows}"), PRODUCER)?;
+        let producer = StockMlaProducer::load(programs, heads, rows, true, cache_format)?;
         let output = programs.program(&format!("kimik31_mla_output{suffix}_m{rows}"), OUTPUT)?;
-        let scratch = validate_k31_projection_manifest([producer.spec(), output.spec()], heads, rows, cache_format)?;
+        let scratch = validate_k31_output_manifest(output.spec(), heads, rows)?;
         Ok(Self { producer, output, heads, rows, scratch, cache_format })
     }
 
@@ -195,9 +256,7 @@ impl<'a> KimiMlaProjection<'a> {
             Self::scratch_bytes_for(b.rows, self.heads)?[0], self.cache_format.record_bytes())?;
         // SAFETY: validated native operands and disjoint writes; caller retains
         // the stream and all backing arenas through completion and graph replay.
-        unsafe { self.producer.launch(&[b.x.ptr, b.slots.ptr, weights.qkv_a.ptr, weights.q_a_norm.ptr,
-            weights.kv_a_norm.ptr, weights.q_b.ptr, weights.uk.ptr, b.cache.ptr, b.query.ptr,
-            b.q_resid.ptr, b.producer_scratch.ptr], &[Scalar::I32(b.rows as i32)], stream)?; }
+        unsafe { self.producer.launch(weights, b, stream)?; }
         Ok(())
     }
 
@@ -211,25 +270,17 @@ impl<'a> KimiMlaProjection<'a> {
     }
 }
 
-fn validate_k31_projection_manifest(specs: [&ProgramSpec; 2], heads: usize, rows: usize,
-    format: MlaKvLayout) -> Result<[usize; 2]> {
-    if !matches!(heads, 48 | 96) || !(1..=4096).contains(&rows) {
-        return Err(KimiMlaError::Invalid("K3.1 projection head/row geometry"));
-    }
+fn validate_k31_output_manifest(spec: &ProgramSpec, heads: usize, rows: usize) -> Result<[usize; 2]> {
     let scratch = KimiMlaProjection::scratch_bytes_for(rows, heads)?;
-    for (i, spec) in specs.iter().enumerate() {
-        let g = &spec.geometry;
-        let pointers = if i == 0 { PRODUCER } else { OUTPUT };
-        if spec.capacity_rows as usize != rows || spec.scalar_kinds != b"i"
-            || spec.pointers.iter().map(String::as_str).ne(pointers.iter().copied())
-            || g["norm_eps"].as_f64() != Some(1e-5)
-            || (i == 0 && g["kv_cache"].as_str() != Some(format.label()))
-            || [("heads", heads), ("hidden", 7168), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
-                ("qk_nope_dim", 128), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64)]
-                .iter().any(|&(key, value)| g[key].as_u64() != Some(value as u64))
-            || spec.scratch.len() != 1 || spec.scratch.get("scratch").copied() != Some(scratch[i] as u64) {
-            return Err(KimiMlaError::Invalid("K3.1 projection manifest geometry/ABI/scratch"));
-        }
+    let g = &spec.geometry;
+    if spec.capacity_rows as usize != rows || spec.scalar_kinds != b"i"
+        || spec.pointers.iter().map(String::as_str).ne(OUTPUT.iter().copied())
+        || g["norm_eps"].as_f64() != Some(1e-5)
+        || [("heads", heads), ("hidden", 7168), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
+            ("qk_nope_dim", 128), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64)]
+            .iter().any(|&(key, value)| g[key].as_u64() != Some(value as u64))
+        || spec.scratch.len() != 1 || spec.scratch.get("scratch").copied() != Some(scratch[1] as u64) {
+        return Err(KimiMlaError::Invalid("K3.1 projection manifest geometry/ABI/scratch"));
     }
     Ok(scratch)
 }
@@ -787,21 +838,21 @@ fn validate_partial_manifest(spec: &ProgramSpec, begin: usize, rows: usize, form
     Ok((context, scratch))
 }
 
-fn validate_manifest(specs: [&ProgramSpec; 3], heads: usize, rows: usize, mode: KimiMlaMode, cache_format: MlaKvLayout)
+fn validate_manifest(specs: [&ProgramSpec; 2], heads: usize, rows: usize, mode: KimiMlaMode, cache_format: MlaKvLayout)
     -> Result<(usize, usize, [usize; 3])> {
     for (i, spec) in specs.iter().enumerate() {
         let geometry = &spec.geometry;
-        if (i != 2 && geometry["kv_cache"].as_str() != Some(cache_format.label()))
+        if (i == 0 && geometry["kv_cache"].as_str() != Some(cache_format.label()))
             || spec.capacity_rows as usize != rows || geometry["heads"].as_u64() != Some(heads as u64)
             || [("hidden", 7168), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
                 ("qk_nope_dim", 128), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64)]
                 .iter().any(|&(key, n)| geometry[key].as_u64() != Some(n))
             || geometry["norm_eps"].as_f64() != Some(1e-6)
-            || spec.scalar_kinds.as_slice() != if i == 1 { &b"iili"[..] } else { &b"i"[..] } {
+            || spec.scalar_kinds.as_slice() != if i == 0 { &b"iili"[..] } else { &b"i"[..] } {
             return Err(KimiMlaError::Invalid("manifest geometry/capacity/scalars"));
         }
     }
-    let attention = &specs[1].geometry;
+    let attention = &specs[0].geometry;
     let context = attention["max_context"].as_u64().filter(|&n| n > 0 && n <= 1048576)
         .ok_or(KimiMlaError::Invalid("manifest context"))? as usize;
     let splits = if mode == KimiMlaMode::Extend { 1 } else { context.div_ceil(64).min(16) };
@@ -814,7 +865,7 @@ fn validate_manifest(specs: [&ProgramSpec; 3], heads: usize, rows: usize, mode: 
     let expected = [align(rows * 2112 * 2) + align(rows * heads * 192 * 2),
         if splits > 1 { align(rows * heads * splits * 512 * 2) + align(rows * heads * splits * 4) } else { 0 },
         2 * align(rows * heads * 128 * 2)];
-    for (spec, bytes) in specs.iter().zip(expected) {
+    for (spec, bytes) in specs.iter().zip([expected[1], expected[2]]) {
         if spec.scratch.get("scratch").copied() != Some(bytes as u64) {
             return Err(KimiMlaError::Invalid("manifest scratch"));
         }
@@ -1763,39 +1814,60 @@ mod tests {
         Ok(())
     }
 
+    fn stock_specs(heads: usize, rows: usize, k31: bool, format: MlaKvLayout) -> [ProgramSpec; 3] {
+        let mut entries = specs(heads, rows, KimiMlaMode::Decode);
+        let scratch = entries[0].scratch.clone();
+        for (i, (spec, pointers)) in entries.iter_mut().zip([STOCK_QKV, PACKED_RANK, STOCK_QUERY]).enumerate() {
+            spec.pointers = pointers.iter().map(|s| (*s).into()).collect();
+            spec.scalar_kinds = b"i".to_vec();
+            spec.scratch.clear();
+            spec.capacity_rows = (if i == 1 {4096} else {rows}) as u32;
+        }
+        entries[0].geometry = serde_json::json!({"hidden":7168,"qkv_width":2112,"max_rows":rows});
+        entries[1].geometry = serde_json::json!({"qkv_width":2112,"q_lora_rank":1536,"kv_lora_rank":512,
+            "page_rows":64,"max_rows":4096,"norm_eps":if k31 {1e-5} else {1e-6},"kv_cache":format.label()});
+        entries[2].geometry = serde_json::json!({"heads":heads,"q_lora_rank":1536,"qkv_width":2112,
+            "query_dim":576,"max_rows":rows});
+        entries[2].scratch = scratch;
+        entries
+    }
+
     #[test]
-    fn k31_native_mla_projection_requires_variant_epsilon_and_exact_seam_abi() {
-        for heads in [48, 96] { for rows in [64, 4096] {
-            for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
-                let entries = specs(heads, rows, KimiMlaMode::Decode);
-                let mut seams = [entries[0].clone(), entries[2].clone()];
-                for (i, spec) in seams.iter_mut().enumerate() {
-                    spec.geometry["norm_eps"] = 1e-5.into();
-                    spec.pointers = (if i == 0 { PRODUCER } else { OUTPUT })
-                        .iter().map(|name| (*name).into()).collect();
+    fn stock_mla_requires_exact_shared_projection_and_writer_contract() {
+        for heads in [48,96] { for rows in [64,128,4096] { for k31 in [false,true] {
+            for format in [MlaKvLayout::Bf16,MlaKvLayout::Fp8] {
+                let entries = stock_specs(heads,rows,k31,format);
+                let validate = |s: &[ProgramSpec;3]| validate_stock_producer(s.each_ref(),heads,rows,k31,format);
+                assert!(validate(&entries).is_ok());
+                assert!(validate_stock_producer(entries.each_ref(),heads,rows,!k31,format).is_err());
+                for i in 0..3 {
+                    let mut wrong=entries.clone(); wrong[i].pointers.swap(0,1); assert!(validate(&wrong).is_err());
+                    let mut wrong=entries.clone(); wrong[i].capacity_rows+=1; assert!(validate(&wrong).is_err());
+                    let mut wrong=entries.clone(); wrong[i].scalar_kinds=b"ii".to_vec(); assert!(validate(&wrong).is_err());
+                    let mut wrong=entries.clone(); wrong[i].scratch.insert("unadmitted".into(),16); assert!(validate(&wrong).is_err());
+                    let mut wrong=entries.clone(); wrong[i].geometry["qkv_width"]=1024.into(); assert!(validate(&wrong).is_err());
                 }
-                seams[0].geometry["kv_cache"] = format.label().into();
-                let validate = |s: &[ProgramSpec; 2]| validate_k31_projection_manifest(s.each_ref(), heads, rows, format);
-                assert_eq!(validate(&seams).unwrap(), [entries[0].scratch["scratch"] as usize,
-                    entries[2].scratch["scratch"] as usize]);
-                for i in 0..2 {
-                    for (key, value) in [("norm_eps", serde_json::json!(1e-6)),
-                        ("heads", serde_json::json!(32)), ("page_rows", serde_json::json!(1))] {
-                        let mut wrong = seams.clone(); wrong[i].geometry[key] = value;
-                        assert!(validate(&wrong).is_err(), "{i}/{key}");
-                    }
-                    let mut wrong = seams.clone(); wrong[i].pointers.swap(0, 1);
-                    assert!(validate(&wrong).is_err());
-                    let mut wrong = seams.clone(); wrong[i].scratch.insert("unadmitted".into(), 16);
-                    assert!(validate(&wrong).is_err());
-                    let mut wrong = seams.clone(); wrong[i].capacity_rows += 1;
-                    assert!(validate(&wrong).is_err());
-                    let mut wrong = seams.clone(); wrong[i].scalar_kinds = b"ii".to_vec();
-                    assert!(validate(&wrong).is_err());
-                }
-                seams[0].geometry["kv_cache"] = "wrong".into();
-                assert!(validate(&seams).is_err());
+                let mut wrong=entries.clone(); wrong[1].geometry["kv_cache"]="wrong".into(); assert!(validate(&wrong).is_err());
+                let mut wrong=entries.clone(); wrong[2].geometry["heads"]=32.into(); assert!(validate(&wrong).is_err());
+                let mut wrong=entries.clone(); wrong[2].scratch.clear(); assert!(validate(&wrong).is_err());
             }
+        }}}
+    }
+
+    #[test]
+    fn k31_native_mla_output_requires_variant_epsilon_and_exact_seam_abi() {
+        for heads in [48,96] { for rows in [64,128,4096] {
+            let mut output = specs(heads,rows,KimiMlaMode::Decode)[2].clone();
+            output.geometry["norm_eps"] = 1e-5.into();
+            output.pointers = OUTPUT.iter().map(|name| (*name).into()).collect();
+            let validate = |s: &ProgramSpec| validate_k31_output_manifest(s,heads,rows);
+            assert!(validate(&output).is_ok());
+            for (key,value) in [("norm_eps",serde_json::json!(1e-6)),("heads",serde_json::json!(32)),("page_rows",serde_json::json!(1))] {
+                let mut wrong=output.clone(); wrong.geometry[key]=value; assert!(validate(&wrong).is_err());
+            }
+            let mut wrong=output.clone(); wrong.pointers.swap(0,1); assert!(validate(&wrong).is_err());
+            let mut wrong=output.clone(); wrong.scratch.insert("unadmitted".into(),16); assert!(validate(&wrong).is_err());
+            let mut wrong=output.clone(); wrong.capacity_rows+=1; assert!(validate(&wrong).is_err());
         }}
     }
 
@@ -2229,24 +2301,24 @@ mod tests {
         for heads in [48, 96] {
             for mode in [KimiMlaMode::Decode, KimiMlaMode::Verify, KimiMlaMode::Extend] {
                 let entries = specs(heads, 64, mode);
-                assert!(validate_manifest(entries.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_ok());
-                for index in 0..3 {
+                assert!(validate_manifest([&entries[1],&entries[2]], heads, 64, mode, MlaKvLayout::Bf16).is_ok());
+                for index in 1..3 {
                     for (key, bad) in [("heads", serde_json::json!(32)), ("hidden", serde_json::json!(4096)),
                         ("page_rows", serde_json::json!(128)), ("norm_eps", serde_json::json!(1e-5))] {
                         let mut wrong = entries.clone(); wrong[index].geometry[key] = bad;
-                        assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
+                        assert!(validate_manifest([&wrong[1],&wrong[2]], heads, 64, mode, MlaKvLayout::Bf16).is_err());
                     }
                     let mut wrong = entries.clone(); wrong[index].scratch.clear();
-                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
+                    assert!(validate_manifest([&wrong[1],&wrong[2]], heads, 64, mode, MlaKvLayout::Bf16).is_err());
                     let mut wrong = entries.clone(); wrong[index].scalar_kinds = b"iii".to_vec();
-                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
+                    assert!(validate_manifest([&wrong[1],&wrong[2]], heads, 64, mode, MlaKvLayout::Bf16).is_err());
                     let mut wrong = entries.clone(); wrong[index].capacity_rows = 4096;
-                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
+                    assert!(validate_manifest([&wrong[1],&wrong[2]], heads, 64, mode, MlaKvLayout::Bf16).is_err());
                 }
                 for (key, bad) in [("max_context", serde_json::json!(0)), ("num_splits", serde_json::json!(0)),
                     ("chunks_per_split", serde_json::json!(1)), ("mode", serde_json::json!("wrong"))] {
                     let mut wrong = entries.clone(); wrong[1].geometry[key] = bad;
-                    assert!(validate_manifest(wrong.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
+                    assert!(validate_manifest([&wrong[1],&wrong[2]], heads, 64, mode, MlaKvLayout::Bf16).is_err());
                 }
             }
         }
@@ -2257,14 +2329,11 @@ mod tests {
         for heads in [48, 96] {
             for mode in [KimiMlaMode::Decode, KimiMlaMode::Verify, KimiMlaMode::Extend] {
                 let mut compact = specs(heads, 64, mode);
-                for spec in &mut compact[..2] { spec.geometry["kv_cache"] = "fp8".into(); }
-                assert!(validate_manifest(compact.each_ref(), heads, 64, mode, MlaKvLayout::Fp8).is_ok());
-                assert!(validate_manifest(compact.each_ref(), heads, 64, mode, MlaKvLayout::Bf16).is_err());
-                for index in 0..2 {
-                    let mut mixed = compact.clone();
-                    mixed[index].geometry["kv_cache"] = "bf16".into();
-                    assert!(validate_manifest(mixed.each_ref(), heads, 64, mode, MlaKvLayout::Fp8).is_err());
-                }
+                compact[1].geometry["kv_cache"] = "fp8".into();
+                assert!(validate_manifest([&compact[1],&compact[2]], heads, 64, mode, MlaKvLayout::Fp8).is_ok());
+                assert!(validate_manifest([&compact[1],&compact[2]], heads, 64, mode, MlaKvLayout::Bf16).is_err());
+                compact[1].geometry["kv_cache"] = "bf16".into();
+                assert!(validate_manifest([&compact[1],&compact[2]], heads, 64, mode, MlaKvLayout::Fp8).is_err());
             }
         }
     }

@@ -1432,13 +1432,13 @@ pub fn write_kimi_installed_inventory(root: &std::path::Path, spark: bool) -> st
             ("kda_fused_h96_m64", 17_330_176), ("kda_fused_h96_m4096", 1_182_153_728)] {
             programs.push(json!({"name":name,"scratch_bytes_at_capacity":{"scratch":bytes}}));
         }
-        for (suffix, producer, output, attention) in [("",92_798_976,100_663_296,50_528_256),
-            ("_h96",168_296_448,201_326_592,101_056_512)] {
+        for (heads, suffix, producer, output, attention) in [(48,"",92_798_976,100_663_296,50_528_256),
+            (96,"_h96",168_296_448,201_326_592,101_056_512)] {
             for rows in [64,4096] {
-                for (prefix, bytes) in [("mla_producer",producer), ("mla_output",output)] {
-                    programs.push(json!({"name":format!("kimik3_{prefix}{suffix}_m{rows}"),
-                        "scratch_bytes_at_capacity":{"scratch":bytes}}));
-                }
+                programs.push(json!({"name":format!("kimik3_mla_stock_query_h{heads}_m{rows}"),
+                    "scratch_bytes_at_capacity":{"scratch":producer}}));
+                programs.push(json!({"name":format!("kimik3_mla_output{suffix}_m{rows}"),
+                    "scratch_bytes_at_capacity":{"scratch":output}}));
             }
             for (mode, rows, bytes) in [("decode",64,attention),("verify",64,attention),("extend",4096,0)] {
                 programs.push(json!({"name":format!("kimik3_dense_mla_{mode}{suffix}_m{rows}"),

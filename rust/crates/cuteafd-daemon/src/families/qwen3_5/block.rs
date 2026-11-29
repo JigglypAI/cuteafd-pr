@@ -153,10 +153,14 @@ impl Blocks<'_, '_> {
                 if self.admitted.format.fp8() {
                     for name in ["w_in_fp8", "w_in_scale"] { pointers.push((name, layer.ptr(name)?)); }
                 } else { pointers.push(("w_in", layer.ptr("w_in")?)); }
-                pointers.extend([("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
+                pointers.push(("scratch", p.scratch.ptr));
+                self.launch("attn_projection", Some(step.capacity), &pointers, &rows)?;
+                // The native projection writes BF16 into the same scratch prefix
+                // read by the writer on this stream before GQA reuses scratch.
+                let pointers = [("proj", p.scratch.ptr), ("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
                     ("rope_positions", p.rope_positions.ptr), ("kv_slots", p.kv_slots.ptr), ("kv_cache", kv.ptr),
-                    ("query", p.query.ptr), ("gate", p.gate.ptr), ("scratch", p.scratch.ptr)]);
-                self.launch("attn_producer", Some(step.capacity), &pointers, &rows)?;
+                    ("query", p.query.ptr), ("gate", p.gate.ptr)];
+                self.launch("attn_post", None, &pointers, &rows)?;
                 self.launch("full_gqa", Some(step.capacity), &[("query", p.query.ptr), ("kv_cache", kv.ptr),
                     ("positions", p.positions.ptr), ("page_table", p.page_table.ptr),
                     ("out", p.attention.ptr), ("scratch", p.scratch.ptr)],

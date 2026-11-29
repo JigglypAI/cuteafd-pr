@@ -308,8 +308,8 @@ pub fn qwen_step_scratch_rows(manifest: &serde_json::Value, decode: bool, decode
         .find(|p| p["name"] == name).and_then(|p| p["scratch_bytes_at_capacity"]["scratch"].as_u64()).unwrap_or(0);
     let names = ["qwen4_hc_pre".to_string(), "qwen4_hc_post_pre".into(), "qwen4_head".into(), "qwen4_shared".into(),
         if ple_fp8 { "qwen4_ple_fp8" } else { "qwen4_ple_bf16" }.into(), "qwen4_mtp_feedback".into(),
-        format!("qwen4_gdn_{cap}"), format!("qwen4_attn_producer{suffix}_{cap}"), format!("qwen4_gdn_w8_{cap}"),
-        format!("qwen4_attn_producer_w8{suffix}_{cap}"), format!("qwen4_attn_o_w8_{cap}"), format!("qwen4_sparse_gqa{suffix}_{cap}"),
+        format!("qwen4_gdn_{cap}"), format!("qwen4_attn_projection_{cap}"), format!("qwen4_gdn_w8_{cap}"),
+        format!("qwen4_attn_projection_w8_{cap}"), format!("qwen4_attn_o_w8_{cap}"), format!("qwen4_sparse_gqa{suffix}_{cap}"),
         format!("qwen4_attn_o_{cap}")];
     (names.iter().map(|n| scratch(n)).max().unwrap_or(0), scratch(&format!("qwen4_index_topk_{cap}")))
 }
@@ -475,9 +475,8 @@ mod tests {
     fn scratch_admission_selects_the_kv_format_and_capacity() {
         let mut programs = Vec::new();
         for (cap, factor) in [("m64", 1_u64), ("m4096", 10)] {
-            for (stem, bytes) in [("attn_producer", 300), ("attn_producer_w8", 400),
-                ("sparse_gqa", 500), ("attn_producer_kv_fp8", 600),
-                ("attn_producer_w8_kv_fp8", 700), ("sparse_gqa_kv_fp8", 800),
+            for (stem, bytes) in [("attn_projection", 300), ("attn_projection_w8", 400),
+                ("sparse_gqa", 500), ("sparse_gqa_kv_fp8", 800),
                 ("index_topk", 200)] {
                 programs.push(serde_json::json!({"name": format!("qwen4_{stem}_{cap}"),
                     "scratch_bytes_at_capacity": {"scratch": bytes * factor}}));
