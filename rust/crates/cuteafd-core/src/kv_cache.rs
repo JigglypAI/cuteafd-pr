@@ -14,4 +14,4 @@ pub use format::{
     DsparkRingKvLayout, GqaKvFormat, GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaRowKvLayout, KvFormatError, KvFormatSet, KvPrecision, MimoKvLayout,
     MlaKvFormat, MlaKvLayout, PhysicalKvLayout, MLA_FP8_SCALE_GROUP, MLA_LATENT_DIMS, MLA_ROPE_DIMS, DSPARK_RING_DIMS, DSPARK_RING_SCALE_GROUP,
 };
-pub use identity::{KvRecords, KvSplit, PrefixIdentity};
+pub use identity::{geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity};
