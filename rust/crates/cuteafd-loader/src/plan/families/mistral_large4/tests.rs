@@ -244,7 +244,8 @@ fn bundled_drafter_is_admitted_on_the_glm_layout() {
     let dir = snapshot(true, None);
     // The planner's GLM drafter admission reads the release's own params.json mtp
     // block (never the GLM DFlash2 snapshot).
-    let layout = crate::placement::families::glm5::ml4_draft_layout(dir.path(), 20, 16, 1 << 20, 188).unwrap();
+    let layout = crate::placement::families::glm5::ml4_draft_layout(dir.path(), 20, 16, 1 << 20, 188,
+        cuteafd_core::MlaKvLayout::Fp8).unwrap();
     let bytes = layout.resident_bytes().unwrap();
     // BF16 weights (3 dense MLA layers + target projection + the 204800 x 512 Markov tables) and arenas.
     assert!(bytes > 4 << 30 && bytes < 8 << 30, "{bytes}");

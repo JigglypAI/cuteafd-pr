@@ -107,6 +107,9 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 mimo_expert_input: args.expert_input.into(),
                 draft_sequences: args.draft_sequences,
                 draft_kv_cache: args.draft_kv_cache,
+                dense_qwen_draft_kv: args.kv.dense_qwen_draft,
+                minimax_draft_kv: args.kv.minimax_draft,
+                ml4_draft_kv: args.kv.ml4_draft,
                 draft_context_window: args.draft_context_window,
                 draft_context_slots: args.draft_context_slots,
                 decode_graphs: args.decode_graphs == "on",
@@ -397,6 +400,9 @@ pub(crate) struct PlanKv {
     pub(crate) mla: cuteafd_core::MlaKvLayout,
     pub(crate) qwen: cuteafd_core::GqaRowKvLayout,
     pub(crate) dense_qwen: cuteafd_core::GqaRowKvLayout,
+    pub(crate) dense_qwen_draft: cuteafd_core::GqaPlaneKvLayout,
+    pub(crate) minimax_draft: cuteafd_core::GqaPlaneKvLayout,
+    pub(crate) ml4_draft: cuteafd_core::MlaKvLayout,
     pub(crate) step5: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) inkling: cuteafd_core::GqaRowKvLayout,
     pub(crate) muse: cuteafd_core::GqaRowKvLayout,
@@ -406,7 +412,9 @@ pub(crate) struct PlanKv {
 impl Default for PlanKv {
     fn default() -> Self {
         let layout = cuteafd_loader::plan::layout::LayoutOptions::default();
-        Self { mla: layout.mla_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv, step5: layout.step5_kv,
+        Self { mla: layout.mla_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
+            dense_qwen_draft: layout.dense_qwen_draft_kv, minimax_draft: layout.minimax_draft_kv,
+            ml4_draft: layout.ml4_draft_kv, step5: layout.step5_kv,
             inkling: layout.inkling_kv, muse: layout.muse_kv,
             mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
     }
@@ -426,7 +434,8 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "glm5" | "glm5_flash" | "mistral_large4" | "kimi_k3" | "ernie55_flash" => &[MLA_KV_CACHE, DRAFT_KV_CACHE],
         "hy4" => &[MLA_KV_CACHE],
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
-        "qwen4" | "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE],
+        "qwen4" => &[GQA_KV_CACHE],
+        "qwen3_5" | "minimax_m3" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
         "step5" => &[GQA_KV_CACHE, SWA_KV_CACHE],
         "muse_spark" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         _ => &[],
@@ -534,11 +543,21 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
         Ok(())
     })().with_context(|| format!("{family} {named}"))?;
     match family {
-        // Mistral Large 4's bundled mtp_dspark ring and ERNIE's dSpark context rings
-        // (`v41_dspark_attention` reads FP8 only) are fixed FP8.
+        // Mistral Large 4's bundled mtp_dspark ring (layout supports BF16/FP8, BF16 kernels
+        // land in K2) and ERNIE's dSpark context rings (`v41_dspark_attention` reads FP8 only)
+        // are fixed FP8 today.
         "mistral_large4" | "ernie55_flash" => {
             resolve_draft_kv_config(args, cfg)?;
             if draft { fixed_kv(family, DRAFT_KV_CACHE, Some(args.draft_kv_cache), cuteafd_core::GqaPlaneKvLayout::Fp8)?; }
+            args.kv.ml4_draft = cuteafd_core::MlaKvLayout::Fp8;
+        }
+        "qwen3_5" => {
+            resolve_draft_kv_config(args, cfg)?;
+            if draft { args.kv.dense_qwen_draft = args.draft_kv_cache; }
+        }
+        "minimax_m3" => {
+            resolve_draft_kv_config(args, cfg)?;
+            if draft { args.kv.minimax_draft = args.draft_kv_cache; }
         }
         _ if keys.contains(&DRAFT_KV_CACHE) => resolve_draft_kv_config(args, cfg)?,
         _ => {}
@@ -2164,10 +2183,11 @@ mod tests {
     fn kv_cache_keys_resolve_each_family_kind_with_canonical_spellings() {
         use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowKvLayout as Row, MimoKvLayout as Mimo, MlaKvLayout as Mla};
         let default = PlanKv::default();
-        // Each family's own default (Muse BF16 until quality qualifies FP8; MiMo i8).
-        assert_eq!((default.mla, default.qwen, default.dense_qwen, default.step5, default.inkling, default.muse,
-            default.mimo.full, default.mimo.sliding),
-            (Mla::Fp8, Row::Fp8, Row::Fp8, Plane::Fp8, Row::Fp8, Row::Bf16, Mimo::I8, Mimo::I8));
+        // Each family's own default (Muse BF16 until quality qualifies FP8; MiMo i8;
+        // dense Qwen and MiniMax drafters BF16 until Phase 3 qualification).
+        assert_eq!((default.mla, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.minimax_draft,
+            default.ml4_draft, default.step5, default.inkling, default.muse, default.mimo.full, default.mimo.sliding),
+            (Mla::Fp8, Row::Fp8, Row::Fp8, Plane::Bf16, Plane::Bf16, Mla::Fp8, Plane::Fp8, Row::Fp8, Row::Bf16, Mimo::I8, Mimo::I8));
         assert_eq!(resolved_kv("deepseek_v41", &[]).unwrap(), default);
         for family in ["kimi_k3", "hy4"] {
             for value in ["bf16", "bf16:bf16"] {
@@ -2179,6 +2199,8 @@ mod tests {
         assert_eq!(resolved_kv("hy4_flash", &[("SWA_KV_CACHE", "fp8")]).unwrap().mla, Mla::Fp8);
         assert_eq!(resolved_kv("qwen4", &[("GQA_KV_CACHE", "bf16")]).unwrap().qwen, Row::Bf16);
         assert_eq!(resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "bf16:bf16")]).unwrap().dense_qwen, Row::Bf16);
+        assert_eq!(resolved_kv("qwen3_5", &[("DRAFT_KV_CACHE", "fp8")]).unwrap().dense_qwen_draft, Plane::Fp8);
+        assert_eq!(resolved_kv("minimax_m3", &[("DRAFT_KV_CACHE", "fp8")]).unwrap().minimax_draft, Plane::Fp8);
         assert_eq!(resolved_kv("step5", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().step5, Plane::Bf16);
         assert_eq!(resolved_kv("muse_spark", &[("GQA_KV_CACHE", "fp8:fp8"), ("SWA_KV_CACHE", "fp8")]).unwrap().muse, Row::Fp8);
         for family in ["inkling2", "inkling2_mini"] {
@@ -2208,7 +2230,7 @@ mod tests {
         for (family, key) in [("glm5", "GQA_KV_CACHE"), ("glm5", "SWA_KV_CACHE"), ("glm5_flash", "SWA_KV_CACHE"),
             ("kimi_k3", "GQA_KV_CACHE"), ("kimi_k3", "SWA_KV_CACHE"), ("hy4", "SWA_KV_CACHE"), ("hy4", "DRAFT_KV_CACHE"),
             ("hy4_flash", "GQA_KV_CACHE"), ("qwen4", "MLA_KV_CACHE"), ("qwen4", "SWA_KV_CACHE"), ("qwen4", "DRAFT_KV_CACHE"),
-            ("qwen3_5", "DRAFT_KV_CACHE"), ("minimax_m3", "SWA_KV_CACHE"), ("minimax_m3", "DRAFT_KV_CACHE"),
+            ("qwen3_5", "SWA_KV_CACHE"), ("minimax_m3", "SWA_KV_CACHE"), ("minimax_m3", "MLA_KV_CACHE"),
             ("step5", "MLA_KV_CACHE"), ("step5", "DRAFT_KV_CACHE"), ("muse_spark", "MLA_KV_CACHE"),
             ("inkling2", "MLA_KV_CACHE"), ("mimo_v2", "MLA_KV_CACHE"), ("deepseek_v4", "MLA_KV_CACHE"),
             ("deepseek_v41", "GQA_KV_CACHE"), ("deepseek_v41", "DRAFT_KV_CACHE")] {
@@ -2242,7 +2264,8 @@ mod tests {
         }
         // i8 and i4 have no layout outside MiMo's i8; `int8` is not a spelling.
         for (family, key) in [("kimi_k3", "MLA_KV_CACHE"), ("hy4", "MLA_KV_CACHE"), ("qwen4", "GQA_KV_CACHE"),
-            ("qwen3_5", "GQA_KV_CACHE"), ("inkling2", "GQA_KV_CACHE"), ("inkling2_mini", "GQA_KV_CACHE"),
+            ("qwen3_5", "GQA_KV_CACHE"), ("qwen3_5", "DRAFT_KV_CACHE"), ("minimax_m3", "DRAFT_KV_CACHE"),
+            ("inkling2", "GQA_KV_CACHE"), ("inkling2_mini", "GQA_KV_CACHE"),
             ("kimi_k3", "DRAFT_KV_CACHE"), ("glm5", "DRAFT_KV_CACHE"), ("muse_spark", "DRAFT_KV_CACHE")] {
             for value in ["i8", "i4", "int8"] { refused(family, &[(key, value)]); }
         }
@@ -2373,21 +2396,49 @@ mod tests {
 
     #[test]
     fn draft_kv_cache_config_reaches_every_selectable_drafter() {
-        use cuteafd_core::GqaPlaneKvLayout;
+        use cuteafd_core::{GqaPlaneKvLayout, MlaKvLayout};
         let model = std::path::Path::new("/model");
+        // Default per-family drafter formats when DRAFT_KV_CACHE is unset (the test helper sets draft_kv_cache = Bf16).
+        let defaults = options(&args(model, 6, false)).unwrap().layout.unwrap();
+        assert_eq!((defaults.draft_kv_cache, defaults.dense_qwen_draft_kv, defaults.minimax_draft_kv, defaults.ml4_draft_kv),
+            (GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16, MlaKvLayout::Fp8));
         let bf16 = [("DRAFT_KV_CACHE".into(), "bf16".into())].into_iter().collect();
-        for family in ["kimi_k3", "inkling2", "inkling2_mini", "glm5", "glm5_flash", "mimo_v2", "muse_spark"] {
+        let fp8 = [("DRAFT_KV_CACHE".into(), "fp8".into())].into_iter().collect();
+        for family in ["kimi_k3", "inkling2", "inkling2_mini", "glm5", "glm5_flash", "mimo_v2", "muse_spark",
+            "qwen3_5", "minimax_m3"] {
             let mut request = args(model, 6, false);
             request.draft_kv_cache = GqaPlaneKvLayout::Fp8;
             resolve_family_config(&mut request, family, &bf16).unwrap();
-            assert_eq!(options(&request).unwrap().layout.unwrap().draft_kv_cache, GqaPlaneKvLayout::Bf16, "{family}");
+            let layout = options(&request).unwrap().layout.unwrap();
+            assert_eq!(layout.draft_kv_cache, GqaPlaneKvLayout::Bf16, "{family}");
+            if family == "qwen3_5" { assert_eq!(layout.dense_qwen_draft_kv, GqaPlaneKvLayout::Bf16); }
+            if family == "minimax_m3" { assert_eq!(layout.minimax_draft_kv, GqaPlaneKvLayout::Bf16); }
+            let mut fp8_req = args(model, 6, false);
+            resolve_family_config(&mut fp8_req, family, &fp8).unwrap();
+            let fp8_layout = options(&fp8_req).unwrap().layout.unwrap();
+            assert_eq!(fp8_layout.draft_kv_cache, GqaPlaneKvLayout::Fp8, "{family}");
+            if family == "qwen3_5" { assert_eq!(fp8_layout.dense_qwen_draft_kv, GqaPlaneKvLayout::Fp8); }
+            if family == "minimax_m3" { assert_eq!(fp8_layout.minimax_draft_kv, GqaPlaneKvLayout::Fp8); }
             let mut explicit = args(model, 6, false);
             explicit.draft_kv_cache = GqaPlaneKvLayout::Fp8;
             explicit.explicit_settings.insert("draft_kv_cache".into());
             resolve_family_config(&mut explicit, family, &bf16).unwrap();
             assert_eq!(explicit.draft_kv_cache, GqaPlaneKvLayout::Fp8, "{family}");
+            for bad in ["int8", "i8", "i4", "fp8:fp8"] {
+                let unsupported = [("DRAFT_KV_CACHE".into(), bad.into())].into_iter().collect();
+                assert!(resolve_family_config(&mut args(model, 6, false), family, &unsupported).is_err(), "{family} {bad}");
+            }
         }
-        for family in ["minimax_m3", "qwen3_5", "qwen4", "step5", "hy4", "hy4_flash"] {
+        // Unset DRAFT_KV_CACHE keeps Qwen 3.5/3.8 and MiniMax M3 at their BF16 shipping default.
+        for family in ["qwen3_5", "minimax_m3"] {
+            let mut unset = args(model, 6, false);
+            unset.draft_kv_cache = GqaPlaneKvLayout::Fp8;
+            resolve_family_config(&mut unset, family, &Default::default()).unwrap();
+            let layout = options(&unset).unwrap().layout.unwrap();
+            assert_eq!((layout.dense_qwen_draft_kv, layout.minimax_draft_kv),
+                (GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16), "{family}");
+        }
+        for family in ["qwen4", "step5", "hy4", "hy4_flash"] {
             assert!(resolve_family_config(&mut args(model, 6, false), family, &bf16).is_err(), "{family}");
             let mut explicit = args(model, 6, false);
             explicit.explicit_settings.insert("draft_kv_cache".into());
@@ -2417,7 +2468,8 @@ mod tests {
         // Launcher default and an explicit DRAFT_KV_CACHE=bf16 (refused by ML4's FP8-only drafter at serve).
         for (family, draft, accepted) in [("mistral_large4", "fp8", true), ("mistral_large4", "bf16", false),
             ("glm5", "fp8", true), ("glm5", "bf16", true), ("glm5_flash", "fp8", true), ("glm5_flash", "bf16", true),
-            ("mimo_v2", "fp8", true)] {
+            ("mimo_v2", "fp8", true), ("qwen3_5", "bf16", true), ("qwen3_5", "fp8", true),
+            ("minimax_m3", "bf16", true), ("minimax_m3", "fp8", true)] {
             let mut args = plan(&["--draft-kv-cache", draft]);
             assert!(args.explicit_settings.contains("draft_kv_cache"));
             assert_eq!(resolve_family_config(&mut args, family, &Default::default()).is_ok(), accepted,

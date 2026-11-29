@@ -165,8 +165,13 @@ mod tests {
         assert_eq!(layout.owners().iter().filter(|o| o.id.ends_with(".unit_scale")).count(), 3);
         let cos_sin = layout.buffers().iter().find(|b| b.name == "inverse_frequencies").unwrap();
         assert_eq!(cos_sin.bytes, (1 << 20) * 64 * 4);
-        assert!(cfg.runtime_layout(GlmDraftRepresentation::Bf16Only, capacity, 1 << 20, 1 << 21, 188, 0,
-            cuteafd_core::MlaKvLayout::Bf16).is_err(), "the ML4 draft records are the FP8 656-byte ones");
+        let bf16 = cfg.runtime_layout(GlmDraftRepresentation::Bf16Only, capacity, 1 << 20, 1 << 21, 188, 0,
+            cuteafd_core::MlaKvLayout::Bf16)?;
+        assert_eq!((layout.cache_format(), bf16.cache_format()),
+            (cuteafd_core::MlaKvLayout::Fp8, cuteafd_core::MlaKvLayout::Bf16));
+        assert_eq!((layout.cache_format().record_bytes(), bf16.cache_format().record_bytes()), (656, 1152));
+        assert_eq!(layout.window_mark_bytes()?, 3 * 2112 * 656);
+        assert_eq!(bf16.window_mark_bytes()?, 3 * 2112 * 1152);
         Ok(())
     }
 

@@ -32,7 +32,7 @@ fn bundled_draft_head_shares_one_blas_pool_with_target() {
         inputs.head=head;
         let weights=crate::serving_capacity::WeightArenaLayout::new("minimax/draft",[("fixture".into(),256)]).unwrap();
         inputs.drafter=Some(Drafter { arena:weights.clone(),scratch:Vec::new(),state_per_page:0,
-            native:NativeDsparkLayout { snapshot:Default::default(),weights,buffers:Vec::new(),host_landing:16,
+            native:NativeDsparkLayout { snapshot:Default::default(),kv_cache:cuteafd_core::GqaPlaneKvLayout::Bf16,weights,buffers:Vec::new(),host_landing:16,
                 verify_rows:128,mark_bytes:0,marks:0 } });
         let request=shared::request(inputs.context,None,crate::placement::Onboard::Layers(0),inputs.prefill,
             Operation::Serving,None,Default::default());

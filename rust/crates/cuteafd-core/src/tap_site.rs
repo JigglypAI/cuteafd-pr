@@ -1,5 +1,5 @@
 //! Checkpoint-defined hidden-state sites, independent of layer numbering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TapSite {
     LayerExit(usize),
     LayerEntry(usize),

@@ -317,24 +317,28 @@ impl<'a> MlaDraft<'a> {
             kind: if causal { MlaDraftKind::CausalDflash2 } else { MlaDraftKind::Dflash2 }, fp8_weights: true })
     }
 
-    /// Mistral Large 4's bundled mtp_dspark (`ml4_draft_*`): FP8 656-byte records,
-    /// every block row windowed to the 2048 records before its block.
-    pub fn load_ml4(programs: &'a Programs<'a>) -> Result<Self> {
-        Self::load_ml4_kind(programs, MlaDraftKind::Ml4Dspark)
+    /// Mistral Large 4's bundled mtp_dspark (`ml4_draft_*`): every block row
+    /// windowed to the 2048 records before its block. Cache format selects the
+    /// matching compiled producer/attention export and fails closed when absent.
+    pub fn load_ml4(programs: &'a Programs<'a>, cache_format: MlaKvLayout) -> Result<Self> {
+        Self::load_ml4_kind(programs, MlaDraftKind::Ml4Dspark, cache_format)
     }
 
     /// Mistral Large 4's two-GPU head-split mtp_dspark (`ml4_draft2_*`, 32 heads/rank).
-    pub fn load_ml4_tp2(programs: &'a Programs<'a>) -> Result<Self> {
-        Self::load_ml4_kind(programs, MlaDraftKind::Ml4DsparkTp2)
+    pub fn load_ml4_tp2(programs: &'a Programs<'a>, cache_format: MlaKvLayout) -> Result<Self> {
+        Self::load_ml4_kind(programs, MlaDraftKind::Ml4DsparkTp2, cache_format)
     }
 
-    fn load_ml4_kind(programs: &'a Programs<'a>, kind: MlaDraftKind) -> Result<Self> {
+    fn load_ml4_kind(programs: &'a Programs<'a>, kind: MlaDraftKind, cache_format: MlaKvLayout) -> Result<Self> {
         let prefix = if kind == MlaDraftKind::Ml4DsparkTp2 { "ml4_draft2" } else { "ml4_draft" };
-        let producer = programs.program(&format!("{prefix}_producer_m64"), ML4_PRODUCER)?;
-        let attention = programs.program(&format!("{prefix}_attention_m64"), ATTENTION)?;
+        // Shipped FP8 exports use the unsuffixed names; BF16 requires its own compiled exports
+        // (and fails closed until those programs exist in the manifest).
+        let suffix = match cache_format { MlaKvLayout::Fp8 => "", MlaKvLayout::Bf16 => "_bf16" };
+        let producer = programs.program(&format!("{prefix}_producer{suffix}_m64"), ML4_PRODUCER)?;
+        let attention = programs.program(&format!("{prefix}_attention{suffix}_m64"), ATTENTION)?;
         let output = programs.program(&format!("{prefix}_output_m64"), OUTPUT)?;
-        let layout = validate_ml4_manifest_kind([producer.spec(), attention.spec(), output.spec()], kind)?;
-        Ok(Self { producer, attention, output, layout, cache_format: MlaKvLayout::Fp8, kind, fp8_weights: false })
+        let layout = validate_ml4_manifest_kind([producer.spec(), attention.spec(), output.spec()], kind, cache_format)?;
+        Ok(Self { producer, attention, output, layout, cache_format, kind, fp8_weights: false })
     }
 
     pub fn kind(&self) -> MlaDraftKind { self.kind }
@@ -511,14 +515,14 @@ fn validate_fp8_manifest(specs: [&ProgramSpec; 3], window: MlaDraftWindow,
 }
 
 /// The ml4_draft_* / ml4_draft2_* manifest: Mistral Large 4's draft geometry
-/// (hidden 6144, 64 or 32 heads, no q-LoRA, nope 64, v 128, FP8 656-byte
-/// records, block-anchored window 2048).
+/// (hidden 6144, 64 or 32 heads, no q-LoRA, nope 64, v 128, block-anchored
+/// window 2048, cache format matching `cache_format`).
 #[cfg(test)]
-fn validate_ml4_manifest(specs: [&ProgramSpec; 3]) -> Result<Layout> {
-    validate_ml4_manifest_kind(specs, MlaDraftKind::Ml4Dspark)
+fn validate_ml4_manifest(specs: [&ProgramSpec; 3], cache_format: MlaKvLayout) -> Result<Layout> {
+    validate_ml4_manifest_kind(specs, MlaDraftKind::Ml4Dspark, cache_format)
 }
 
-fn validate_ml4_manifest_kind(specs: [&ProgramSpec; 3], kind: MlaDraftKind) -> Result<Layout> {
+fn validate_ml4_manifest_kind(specs: [&ProgramSpec; 3], kind: MlaDraftKind, cache_format: MlaKvLayout) -> Result<Layout> {
     if !kind.is_ml4() { return Err(MlaDraftError::Invalid("ML4 draft manifest kind")); }
     let expected_name = if kind == MlaDraftKind::Ml4DsparkTp2 { "ml4_draft2" } else { "ml4_draft" };
     let heads = kind.heads() as u64;
@@ -526,13 +530,20 @@ fn validate_ml4_manifest_kind(specs: [&ProgramSpec; 3], kind: MlaDraftKind) -> R
     for (i, spec) in specs.iter().enumerate() {
         let g = &spec.geometry;
         let pointers = [ML4_PRODUCER, ATTENTION, OUTPUT][i];
+        // The output stage does not touch KV records, so it may carry the default manifest label
+        // while producer and attention must match the requested `cache_format` strictly.
+        let kv_ok = if i == 2 {
+            g["kv_cache"].as_str().is_some_and(|label| label == cache_format.label() || label == "fp8")
+        } else {
+            g["kv_cache"].as_str() == Some(cache_format.label())
+        };
         if spec.capacity_rows as usize != ROWS || spec.scalar_kinds != scalars[i]
             || !spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied())
             || [("heads", heads), ("hidden", 6144), ("q_lora_rank", 0), ("kv_lora_rank", 512),
                 ("qk_nope_dim", 64), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64),
                 ("window_size", 2048)].iter().any(|&(key, n)| g[key].as_u64() != Some(n))
             || g["name"].as_str() != Some(expected_name) || g["norm_eps"].as_f64() != Some(1e-5)
-            || g["kv_cache"].as_str() != Some("fp8") {
+            || !kv_ok {
             return Err(MlaDraftError::Invalid("ML4 draft manifest geometry/pointers/scalars"));
         }
     }
@@ -556,11 +567,12 @@ fn validate_ml4_manifest_kind(specs: [&ProgramSpec; 3], kind: MlaDraftKind) -> R
     Ok(layout)
 }
 
-fn ml4_producer_requirements(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBatch, l: Layout) -> Result<Vec<(Buffer, usize)>> {
+fn ml4_producer_requirements(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBatch, l: Layout,
+    cache_format: MlaKvLayout) -> Result<Vec<(Buffer, usize)>> {
     if !(1..=ROWS).contains(&b.rows) || b.cache_pages == 0 || b.cache_pages > i32::MAX as usize {
         return Err(MlaDraftError::Invalid("producer geometry"));
     }
-    let cache = b.cache_pages.checked_mul(PAGE * MlaKvLayout::Fp8.record_bytes())
+    let cache = b.cache_pages.checked_mul(PAGE * cache_format.record_bytes())
         .ok_or(MlaDraftError::Invalid("cache extent overflow"))?;
     let hidden = kind.hidden();
     let heads = kind.heads();
@@ -578,7 +590,7 @@ fn validate_producer_kind(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBat
         MlaDraftKind::Dflash2 | MlaDraftKind::CausalDflash2 =>
             validate_buffers(&producer_requirements(w, b, l, cache_format, kind.heads())?, b.x.device_id),
         MlaDraftKind::Ml4Dspark | MlaDraftKind::Ml4DsparkTp2 =>
-            validate_buffers(&ml4_producer_requirements(kind, w, b, l)?, b.x.device_id),
+            validate_buffers(&ml4_producer_requirements(kind, w, b, l, cache_format)?, b.x.device_id),
     }
 }
 
@@ -592,7 +604,7 @@ fn validate_batch_kind(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBatch,
     }
     let hidden = kind.hidden();
     let heads = kind.heads();
-    let mut requirements = ml4_producer_requirements(kind, w, b, l)?;
+    let mut requirements = ml4_producer_requirements(kind, w, b, l, cache_format)?;
     let scratch = requirements.pop().ok_or(MlaDraftError::Invalid("producer scratch"))?;
     requirements.extend([(b.page_table, b.requests * b.page_table_width * 4),
         (b.lengths, b.requests * 4), (b.query_offsets, (b.requests + 1) * 4),
@@ -911,13 +923,14 @@ mod tests {
         }
     }
 
-    fn ml4_specs_kind(kind: MlaDraftKind, context: usize) -> [ProgramSpec; 3] {
+    fn ml4_specs_kind(kind: MlaDraftKind, context: usize, cache_format: MlaKvLayout) -> [ProgramSpec; 3] {
         let layout = Layout::for_kind(kind, context).unwrap();
         let name = if kind == MlaDraftKind::Ml4DsparkTp2 { "ml4_draft2" } else { "ml4_draft" };
         std::array::from_fn(|i| {
             let mut geometry = serde_json::json!({"name": name, "heads": kind.heads(), "hidden": 6144,
                 "q_lora_rank": 0, "kv_lora_rank": 512, "qk_nope_dim": 64, "qk_rope_dim": 64,
-                "v_head_dim": 128, "page_rows": 64, "norm_eps": 1e-5, "window_size": 2048, "kv_cache": "fp8"});
+                "v_head_dim": 128, "page_rows": 64, "norm_eps": 1e-5, "window_size": 2048,
+                "kv_cache": cache_format.label()});
             match i {
                 0 => geometry["max_rows"] = 64.into(),
                 1 => {
@@ -940,41 +953,46 @@ mod tests {
     }
 
     fn ml4_specs(context: usize) -> [ProgramSpec; 3] {
-        ml4_specs_kind(MlaDraftKind::Ml4Dspark, context)
+        ml4_specs_kind(MlaDraftKind::Ml4Dspark, context, MlaKvLayout::Fp8)
     }
 
     #[test]
     fn ml4_draft2_tp2_manifest_is_isolated_from_whole_and_halves_scratch() {
         let whole = ml4_specs(1048576);
-        let tp2 = ml4_specs_kind(MlaDraftKind::Ml4DsparkTp2, 1048576);
-        let layout = validate_ml4_manifest_kind(tp2.each_ref(), MlaDraftKind::Ml4DsparkTp2).unwrap();
+        let tp2 = ml4_specs_kind(MlaDraftKind::Ml4DsparkTp2, 1048576, MlaKvLayout::Fp8);
+        let layout = validate_ml4_manifest_kind(tp2.each_ref(), MlaDraftKind::Ml4DsparkTp2, MlaKvLayout::Fp8).unwrap();
         assert_eq!(layout.scratch[0], 64 * 32 * 128 * 2 + 73728);
         assert_eq!(layout.scratch[1], 33_685_504);
         assert_eq!(layout.scratch[2], 524_288);
-        assert!(validate_ml4_manifest_kind(whole.each_ref(), MlaDraftKind::Ml4DsparkTp2).is_err());
-        assert!(validate_ml4_manifest_kind(tp2.each_ref(), MlaDraftKind::Ml4Dspark).is_err());
+        assert!(validate_ml4_manifest_kind(whole.each_ref(), MlaDraftKind::Ml4DsparkTp2, MlaKvLayout::Fp8).is_err());
+        assert!(validate_ml4_manifest_kind(tp2.each_ref(), MlaDraftKind::Ml4Dspark, MlaKvLayout::Fp8).is_err());
     }
 
     #[test]
     fn ml4_draft_manifest_is_its_own_contract_and_dflash2_is_unchanged() {
         let good = ml4_specs(1048576);
-        let layout = validate_ml4_manifest(good.each_ref()).unwrap();
+        let layout = validate_ml4_manifest(good.each_ref(), MlaKvLayout::Fp8).unwrap();
         // mtp_dspark producer: [64, 64, 128] q then [64, 576] kv_a; the other planes are DFlash2's.
         assert_eq!(layout.scratch[0], 64 * 64 * 128 * 2 + 73728);
         assert_eq!(layout.scratch[1..], Layout::new(1048576).unwrap().scratch[1..]);
         assert_eq!(Layout::new(1048576).unwrap(), Layout::for_kind(MlaDraftKind::Dflash2, 1048576).unwrap());
+        // BF16 manifest passes for BF16 and fails closed against FP8 (and vice versa).
+        let bf16 = ml4_specs_kind(MlaDraftKind::Ml4Dspark, 1048576, MlaKvLayout::Bf16);
+        assert!(validate_ml4_manifest(bf16.each_ref(), MlaKvLayout::Bf16).is_ok());
+        assert!(validate_ml4_manifest(bf16.each_ref(), MlaKvLayout::Fp8).is_err());
+        assert!(validate_ml4_manifest(good.each_ref(), MlaKvLayout::Bf16).is_err());
         for (i, key, bad) in [(0, "hidden", serde_json::json!(7168)), (1, "block_window", false.into()),
-            (1, "window_size", 4096.into()), (0, "q_lora_rank", 1536.into()), (2, "kv_cache", "bf16".into()),
-            (1, "noncausal_block", false.into()), (2, "output_gate", true.into())] {
+            (1, "window_size", 4096.into()), (0, "q_lora_rank", 1536.into()), (0, "kv_cache", "bf16".into()),
+            (1, "kv_cache", "bf16".into()), (1, "noncausal_block", false.into()), (2, "output_gate", true.into())] {
             let mut wrong = good.clone(); wrong[i].geometry[key] = bad;
-            assert!(validate_ml4_manifest(wrong.each_ref()).is_err(), "{key}");
+            assert!(validate_ml4_manifest(wrong.each_ref(), MlaKvLayout::Fp8).is_err(), "{key}");
         }
         let mut wrong = good.clone(); wrong[0].pointers.swap(4, 5);
-        assert!(validate_ml4_manifest(wrong.each_ref()).is_err());
+        assert!(validate_ml4_manifest(wrong.each_ref(), MlaKvLayout::Fp8).is_err());
         // Neither validator admits the other's programs.
         assert!(validate_manifest(good.each_ref(), MlaDraftWindow::BlockAnchored2048, MlaKvLayout::Fp8).is_err());
         let kimi = specs(MlaDraftWindow::Sliding4096, 1048576);
-        assert!(validate_ml4_manifest(kimi.each_ref()).is_err());
+        assert!(validate_ml4_manifest(kimi.each_ref(), MlaKvLayout::Fp8).is_err());
     }
 
     #[test]

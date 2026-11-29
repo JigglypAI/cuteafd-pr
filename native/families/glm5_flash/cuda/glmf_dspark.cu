@@ -140,6 +140,28 @@ __global__ void qk_rope_table_kernel(const bf16* qkv, const bf16* q_norm, const 
   }
 }
 
+// Scatter-pack already-rotated BF16 K/V rows [rows, kv_heads, dim] into planar
+// FP8 ring slots (`slots[row]`, skipped when negative) for native backbones
+// whose RoPE/norm runs outside qk_rope_table_kernel (MiniMax M3 bundled dSpark).
+template <int dim>
+__global__ void kv_pack_fp8_kernel(const bf16* k_in, const bf16* v_in, const int32_t* slots,
+                                   void* k_out, void* v_out, int rows, int kv_heads) {
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+  if (warp >= rows * kv_heads) return;
+  const int row = warp / kv_heads, kv = warp % kv_heads;
+  const int slot = slots != nullptr ? slots[row] : row;
+  if (slot < 0) return;
+  const uint64_t offset = (uint64_t(row) * kv_heads + kv) * dim;
+  float keys[dim / 32], values[dim / 32];
+#pragma unroll
+  for (int i = 0; i < dim / 32; ++i) {
+    keys[i] = f(k_in[offset + lane + i * 32]);
+    values[i] = f(v_in[offset + lane + i * 32]);
+  }
+  cuteafd::draft_kv::store<dim>(k_out, uint64_t(slot), kv, kv_heads, keys);
+  cuteafd::draft_kv::store<dim>(v_out, uint64_t(slot), kv, kv_heads, values);
+}
+
 // Block attention: every block row sees the sequence's last `ctx[s]` context
 // entries (ring slots) and the block rows up to itself (all of them when not
 // causal). One CTA per (key chunk, kv head, sequence); one warp per query
@@ -596,6 +618,26 @@ extern "C" int32_t cuteafd_block_dspark_qk_rope_fp8(const void* qkv, const void*
         static_cast<const int64_t*>(positions), static_cast<const int32_t*>(slots), static_cast<const float*>(inv_freq),
         static_cast<bf16*>(q_out), static_cast<bf16*>(k_out), static_cast<bf16*>(v_out), rows, heads, kv_heads,
         attention_factor, eps);
+  }
+  return cudaGetLastError();
+}
+
+extern "C" int32_t cuteafd_block_dspark_kv_pack_fp8(const void* k_in, const void* v_in, const void* slots,
+                                                    void* k_out, void* v_out, int32_t rows, int32_t kv_heads,
+                                                    int32_t head_dim, void* stream) {
+  if ((head_dim != 64 && head_dim != 128) || rows < 1 || kv_heads < 1 ||
+      k_in == nullptr || v_in == nullptr || k_out == nullptr || v_out == nullptr)
+    return cudaErrorInvalidValue;
+  const int64_t warps = int64_t(rows) * kv_heads;
+  if (warps > INT32_MAX / 32) return cudaErrorInvalidValue;
+  if (head_dim == 64) {
+    kv_pack_fp8_kernel<64><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(k_in), static_cast<const bf16*>(v_in), static_cast<const int32_t*>(slots),
+        k_out, v_out, rows, kv_heads);
+  } else {
+    kv_pack_fp8_kernel<128><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(k_in), static_cast<const bf16*>(v_in), static_cast<const int32_t*>(slots),
+        k_out, v_out, rows, kv_heads);
   }
   return cudaGetLastError();
 }

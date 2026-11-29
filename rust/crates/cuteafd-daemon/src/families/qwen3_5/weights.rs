@@ -304,7 +304,7 @@ mod tests {
             let mtp = mtp_arena(&checkpoint, &cfg, format)?;
             let weights = NativeWeights::native(&checkpoint, &cfg, DType::Bf16)?;
             let buffers = NativeBuffers::new(&cfg, 256, 1, 0)?;
-            let draft = DrafterBytes::native_mtp(&checkpoint, &cfg)?;
+            let draft = DrafterBytes::native_mtp(&checkpoint, &cfg, cuteafd_core::GqaRowKvLayout::Bf16)?;
             assert_eq!(draft.weight_arena, Some(("qwen3_5/mtp/gpu0", mtp.bytes() as u64)));
             assert_eq!(draft.weights.0, mtp.payload_bytes() as u64);
             let request = Request { context: 4096.into(), pool: Pin::Exact(4096), onboard: Pin::Auto,
@@ -388,7 +388,7 @@ mod tests {
         let mut drafts = vec![None];
         if cfg.mtp_layers == 1 {
             layouts.push(mtp_arena(&checkpoint, &cfg, format)?);
-            drafts.push(Some(DrafterBytes::native_mtp(&checkpoint, &cfg)?));
+            drafts.push(Some(DrafterBytes::native_mtp(&checkpoint, &cfg, cuteafd_core::GqaRowKvLayout::Bf16)?));
         }
         if let Ok(draft) = std::env::var("CUTEAFD_QWEN_DENSE_ARENA_DRAFT") {
             use crate::shared::speculation::block_dspark::DsparkDrafter;
@@ -397,7 +397,8 @@ mod tests {
             let mut requests = DsparkDrafter::arena_requests(snapshot,
                 cuteafd_loader::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only, 0)?;
             layouts.push(WeightArenaLayout::new("qwen3_5/dspark/gpu0", requests.remove(&0).context("dSpark device")?)?);
-            drafts.push(Some(DrafterBytes::block_dspark(snapshot, &config, 1, 142, cfg.max_context)?));
+            drafts.push(Some(DrafterBytes::block_dspark(snapshot, &config, 1, 142, cfg.max_context,
+                cuteafd_core::GqaPlaneKvLayout::Bf16)?));
         }
         for drafter in drafts {
             let expected = layouts.iter().filter(|layout| layout.id() == target.id()

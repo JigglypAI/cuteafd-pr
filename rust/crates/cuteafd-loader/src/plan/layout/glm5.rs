@@ -391,7 +391,7 @@ fn drafter_admission(options: &LayoutOptions, checkpoint: &Checkpoint)
             options.draft_context_slots.map(usize::try_from).transpose()?);
         let context = if options.context_tokens == 0 { 1 << 20 } else { usize::try_from(options.context_tokens)? };
         let layout = crate::placement::families::glm5::ml4_draft_layout(
-            &checkpoint.snapshot, slots, sequences, context, 1)?;
+            &checkpoint.snapshot, slots, sequences, context, 1, options.ml4_draft_kv)?;
         return Ok((Some(layout.capacity().block_rows / sequences), Some(layout.capacity().block_rows)));
     }
     let snapshot = options.glm5_drafter_snapshot.clone().or_else(|| {
@@ -448,11 +448,13 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
         let (facts, mark_layout) = if options.tp2_dflash {
             anyhow::ensure!(gpus == 2 && options.drafter_bytes == 0,
                 "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
-            let layouts = glm::ml4_tp2_draft_layouts(&checkpoint.snapshot, slots, sequences, context as usize, sms)?;
+            let layouts = glm::ml4_tp2_draft_layouts(&checkpoint.snapshot, slots, sequences, context as usize, sms,
+                options.ml4_draft_kv)?;
             let facts = DraftFacts::ml4_tp2(&layouts)?;
             (facts, layouts[0].clone())
         } else {
-            let layout = glm::ml4_draft_layout(&checkpoint.snapshot, slots, sequences, context as usize, sms)?;
+            let layout = glm::ml4_draft_layout(&checkpoint.snapshot, slots, sequences, context as usize, sms,
+                options.ml4_draft_kv)?;
             let facts = DraftFacts::ml4(&layout)?;
             (facts, layout)
         };
@@ -1069,7 +1071,7 @@ mod tests {
         let layout = crate::placement::families::glm5::ml4_draft_layout(ml4.path(),
             crate::families::glm5::draft_representation::serving_draft_context_slots(
                 on.glm_draft_sequences() as usize, on.resolved_concurrency("mistral_large4") as usize, None),
-            on.glm_draft_sequences() as usize, 1 << 20, 188).unwrap();
+            on.glm_draft_sequences() as usize, 1 << 20, 188, cuteafd_core::MlaKvLayout::Fp8).unwrap();
         let mark = crate::placement::families::glm5::draft_window_mark_bytes(&layout).unwrap() as u64;
         assert_eq!(mark, 16 + layout.window_mark_bytes().unwrap() as u64);
         assert_eq!(warm - cold, 7 * mark);

@@ -372,7 +372,11 @@ enum DraftContext<'a> {
     Mla(MlaContext<'a>),
 }
 
-struct GqaContext<'a> { kv: Dev<'a>, slots: Dev<'a> }
+struct GqaContext<'a> {
+    kv: Dev<'a>,
+    slots: Dev<'a>,
+    kv_cache: cuteafd_core::GqaPlaneKvLayout,
+}
 
 // Keep exhaustion downcastable across the family adapter's boxed error boundary.
 fn box_draft_page_error(error: anyhow::Error) -> cuteafd_engine::prefix::BoxError {
@@ -393,7 +397,7 @@ impl MlaPagedState {
         use std::hash::{Hash, Hasher};
         let mut identity = std::collections::hash_map::DefaultHasher::new();
         (layout.program().context, layout.target_hidden(), layout.target_vocab(), layout.target_taps(),
-            layout.paged_cache().target_tokens, layout.paged_cache().record_bytes).hash(&mut identity);
+            layout.cache_format(), layout.paged_cache().target_tokens, layout.paged_cache().record_bytes).hash(&mut identity);
         for layer in &layout.cache().layers { layer.window().hash(&mut identity); }
         Ok(Self { rings: cuteafd_loader::formats::dflash::MlaDraftCacheState::new(layout.cache().clone())?,
             pool: cuteafd_engine::prefix::DraftPagePool::new(layout.paged_cache().target_tokens,
@@ -838,7 +842,6 @@ pub(crate) struct MlaReadback {
 }
 
 pub(crate) struct DflashDrafter<'a> {
-    pub(crate) kv_cache: cuteafd_core::GqaPlaneKvLayout,
     library: &'a NativeLibrary,
     timing: crate::shared::draft::timing::DraftTiming<'a>,
     pub cfg: DflashConfig,
@@ -1248,7 +1251,6 @@ impl<'a> DflashDrafter<'a> {
             own_weight_bytes = physical.resident_weights().0, max_load_staging = layout.weights.max_load_staging,
             "DFlash single-copy storage admitted; vocabulary head borrowed from target");
         Ok(Self {
-            kv_cache,
             library,
             stream,
             slots,
@@ -1265,7 +1267,9 @@ impl<'a> DflashDrafter<'a> {
             fused_norm: zeroed("fused_norm", Tag::drafter_workspace("shared/dflash-context-update"))?,
             context_positions: zeroed("context_positions", Tag::drafter_workspace("shared/dflash-context-update"))?,
             context: DraftContext::Gqa(GqaContext {
-                kv: zeroed("context.kv", Tag::drafter_workspace("shared/dflash-context-update"))?, slots: zeroed("context.slots", Tag::drafter_workspace("shared/dflash-context-update"))?,
+                kv: zeroed("context.kv", Tag::drafter_workspace("shared/dflash-context-update"))?,
+                slots: zeroed("context.slots", Tag::drafter_workspace("shared/dflash-context-update"))?,
+                kv_cache,
             }),
             mask_row,
             mask_rows: None,
@@ -1383,7 +1387,7 @@ impl<'a> DflashDrafter<'a> {
         let AttentionWorkspace::Mla(attention) = &workspace.attention else { unreachable!() };
         library.copy_h2d(draft_view(attention.inverse_frequencies.buffer, 0,
             native.rotary.inv_freq.len() * 4)?, bytes_of(&native.rotary.inv_freq))?;
-        let result = Self { kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16, library, stream, slots: layout.capacity().context_slots,
+        let result = Self { library, stream, slots: layout.capacity().context_slots,
             max_sequences: layout.capacity().max_batch_sequences,
             fc: weights.fc, context_fc: None, physical: None, head_split: None, projections,
             hidden_norm: weights.hidden_norm, norm: weights.norm,
@@ -1511,7 +1515,8 @@ impl<'a> DflashDrafter<'a> {
         for index in 0..cfg.layers {
             let p = format!("backbone.layers.{index}");
             let a = format!("{p}.attention");
-            let program = if tp2 { MlaDraft::load_ml4_tp2(programs)? } else { MlaDraft::load_ml4(programs)? };
+            let program = if tp2 { MlaDraft::load_ml4_tp2(programs, layout.cache_format())? }
+                else { MlaDraft::load_ml4(programs, layout.cache_format())? };
             ensure!(program.max_context() >= layout.program().context && program.splits() == layout.program().splits
                 && program.scratch_bytes() == layout.program().scratch,
                 "mtp_dspark draft program differs from admitted scratch/context");
@@ -1558,7 +1563,7 @@ impl<'a> DflashDrafter<'a> {
         } else {
             (DraftHeadOps::Peer, None, None)
         };
-        let result = Self { kv_cache: cuteafd_core::GqaPlaneKvLayout::Bf16, library, stream,
+        let result = Self { library, stream,
             slots: layout.capacity().context_slots, max_sequences: layout.capacity().max_batch_sequences,
             fc: DraftWeight::Bf16(tensor(&mut owners, "backbone.target_projection.weight", &[h, cfg.taps.len() * h])?),
             context_fc: Some(context_fc), physical: None, head_split: None, projections,
@@ -1789,7 +1794,8 @@ impl<'a> DflashDrafter<'a> {
     /// Complete rank-local GQA ring planes for one sequence, in layer/K/V order.
     pub(crate) fn gqa_window_planes(&self, slot: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
         ensure!(slot < self.slots && self.head_split.is_none(), "GQA window mark requires one admitted rank");
-        let bytes = RING * self.kv_cache.plane_record_bytes(self.cfg.kv_heads, self.cfg.head_dim);
+        let DraftContext::Gqa(gqa) = &self.context else { anyhow::bail!("GQA window planes require GQA context"); };
+        let bytes = RING * gqa.kv_cache.plane_record_bytes(self.cfg.kv_heads, self.cfg.head_dim);
         let mut planes = Vec::new();
         for layer in &self.layers {
             let layer = layer.attention.gqa()?;
@@ -1944,7 +1950,7 @@ impl<'a> DflashDrafter<'a> {
                 self.library.glm_dflash_qk_rope(context.kv.buffer.ptr, layer.q_norm.buffer.ptr,
                     layer.k_norm.buffer.ptr, self.context_positions.buffer.ptr, context.slots.buffer.ptr,
                     std::ptr::null_mut(), layer.k_ring.buffer.ptr, layer.v_ring.buffer.ptr, n, 0, self.cfg.kv_heads,
-                    self.cfg.theta, self.cfg.eps, (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }),
+                    self.cfg.theta, self.cfg.eps, (match context.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }),
                     self.cfg.head_dim, s)?;
             }
         }
@@ -2291,7 +2297,7 @@ impl<'a> DflashDrafter<'a> {
         let kv = match &self.context {
             DraftContext::Mla(context) => cuteafd_core::KvRecords::Mla { layout: context.layout.cache_format(),
                 latent: context.cfg.mla.kv_rank, rope: context.cfg.mla.rope },
-            DraftContext::Gqa(_) => cuteafd_core::KvRecords::gqa_planes(self.kv_cache, self.cfg.kv_heads, self.cfg.head_dim),
+            DraftContext::Gqa(context) => cuteafd_core::KvRecords::gqa_planes(context.kv_cache, self.cfg.kv_heads, self.cfg.head_dim),
         };
         cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::Dflash, kv)
     }
@@ -2514,6 +2520,7 @@ impl<'a> DflashDrafter<'a> {
         let LayerBody::Dflash { attn_conv, attn_base, .. } = &layer.body else {
             anyhow::bail!("head-split GQA requires the DFlash block body");
         };
+        let DraftContext::Gqa(gqa) = &self.context else { anyhow::bail!("head-split GQA requires GQA context"); };
         let d = w.dflash()?;
         // SAFETY: rank-local projections and KV share the checked local geometry.
         unsafe {
@@ -2529,7 +2536,7 @@ impl<'a> DflashDrafter<'a> {
                 at(&attention.tables, sequences * 4), at(&attention.tables, sequences * 8),
                 attention.attn.buffer.ptr, attention.scratch.buffer.ptr, sequences, c.block, c.heads, c.kv_heads,
                 RING, max_keys, if c.row_window { c.window } else { 0 }, 1.0 / (c.head_dim as f32).sqrt(),
-                (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), c.head_dim, self.stream)?;
+                (match gqa.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), c.head_dim, self.stream)?;
             self.linear(attention.attn.buffer.ptr, &a.o, 0, w.delta.buffer.ptr, rows, c.heads * c.head_dim, c.hidden)
         }
     }
@@ -3075,7 +3082,7 @@ impl<'a> DflashDrafter<'a> {
                     LayerBody::Plain => w.n.buffer,
                 };
                 match (&layer.attention, &w.attention, &self.context) {
-                    (DraftAttention::Gqa(a), AttentionWorkspace::Gqa(attention), DraftContext::Gqa(_)) => {
+                    (DraftAttention::Gqa(a), AttentionWorkspace::Gqa(attention), DraftContext::Gqa(gqa)) => {
                         self.linear(w.dflash()?.conv.buffer.ptr, &a.qkv, 0, attention.qkv.buffer.ptr, rows, h, c.qkv_width())?;
                         l.glm_dflash_qk_rope(attention.qkv.buffer.ptr, a.q_norm.buffer.ptr, a.k_norm.buffer.ptr,
                             w.positions.buffer.ptr, std::ptr::null(), attention.q.buffer.ptr, attention.k.buffer.ptr, attention.v.buffer.ptr,
@@ -3084,7 +3091,7 @@ impl<'a> DflashDrafter<'a> {
                             a.k_ring.buffer.ptr, a.v_ring.buffer.ptr, attention.tables.buffer.ptr,
                             at(&attention.tables, s_count * 4), at(&attention.tables, 2 * s_count * 4),
                             attention.attn.buffer.ptr, attention.scratch.buffer.ptr, s_count, block, c.heads, c.kv_heads, RING,
-                            max_keys, if c.row_window { c.window } else { 0 }, 1.0 / (c.head_dim as f32).sqrt(), (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), c.head_dim, s)?;
+                            max_keys, if c.row_window { c.window } else { 0 }, 1.0 / (c.head_dim as f32).sqrt(), (match gqa.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), c.head_dim, s)?;
                         self.linear(attention.attn.buffer.ptr, &a.o, 0, w.delta.buffer.ptr, rows, attention_width, h)?;
                     }
                     (DraftAttention::Mla(a), AttentionWorkspace::Mla(attention), DraftContext::Mla(context)) => {

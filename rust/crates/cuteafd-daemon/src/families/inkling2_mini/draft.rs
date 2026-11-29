@@ -119,12 +119,13 @@ impl<'a> Binding<'a> {
             stream.drain()?;
             Ok(rank)
         })?;
+        let served_context = usize::try_from(admitted.served_context())?;
         let context = ContextBank {
             state: RefCell::new(ContextState::new(
                 runtime.slots,
-                usize::try_from(admitted.served_context())?,
+                served_context,
                 runtime.cache.target_tokens,
-                0x494e4b4d494e49,
+                runtime.pool_layout_identity(&layout.config, served_context),
             )?),
         };
         let drafter = Rc::new(Drafter::whole(lead, context)?);
@@ -612,7 +613,7 @@ mod gpu_tests {
                     runtime.slots,
                     4096,
                     runtime.cache.target_tokens,
-                    0x494e4b4d494e49,
+                    runtime.pool_layout_identity(&config, 4096),
                 )?),
             };
             let drafter = Drafter::whole(rank, context)?;

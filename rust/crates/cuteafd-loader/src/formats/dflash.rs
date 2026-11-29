@@ -1399,7 +1399,7 @@ impl MlaDflashConfig {
         let invalid = || unsupported("mtp_dspark runtime geometry/capacity outside native limits");
         if capacity != GlmDraftCapacity::new(capacity.context_slots, capacity.max_batch_sequences, self.block)
             .map_err(|_| invalid())? || capacity.max_batch_sequences > 32 || !(1..=4096).contains(&sm_count)
-            || cache_format != MlaKvLayout::Fp8 || self.windows.iter().any(|w| *w != Some(2048))
+            || self.windows.iter().any(|w| *w != Some(2048))
             || self.markov_rank != 512 {
             return Err(invalid());
         }
@@ -2221,6 +2221,22 @@ mod tests {
         }
         assert!(peer.weight_destinations().iter().all(|w| !w.owner.contains("autoregressive_head") && !w.owner.contains("mask_embedding")));
         assert!(lead.weights().resident_bytes()? > peer.weights().resident_bytes()?);
+        // Format-driven layout selection supports both FP8 (656 B) and BF16 (1152 B) for whole & TP2.
+        let whole_fp8 = whole_cfg.runtime_layout(
+            crate::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only,
+            capacity, 1 << 20, 1 << 20, 188, 0, MlaKvLayout::Fp8)?;
+        let whole_bf16 = whole_cfg.runtime_layout(
+            crate::families::glm5::draft_representation::GlmDraftRepresentation::Bf16Only,
+            capacity, 1 << 20, 1 << 20, 188, 0, MlaKvLayout::Bf16)?;
+        assert_eq!(whole_fp8.cache_format(), MlaKvLayout::Fp8);
+        assert_eq!(whole_bf16.cache_format(), MlaKvLayout::Bf16);
+        assert_eq!(whole_fp8.paged_cache().record_bytes, 656);
+        assert_eq!(whole_bf16.paged_cache().record_bytes, 1152);
+        let tp2_bf16_lead = tp2_cfg.ml4_tp2_runtime_layout(0, capacity, 1 << 20, 1 << 20, 188, MlaKvLayout::Bf16)?;
+        assert_eq!(tp2_bf16_lead.cache_format(), MlaKvLayout::Bf16);
+        assert_eq!(tp2_bf16_lead.paged_cache().record_bytes, 1152);
+        assert_eq!(tp2_bf16_lead.window_mark_bytes()?, 3 * (2048 + 64) * 1152);
+        assert_eq!(lead.window_mark_bytes()?, 3 * (2048 + 64) * 656);
         Ok(())
     }
 

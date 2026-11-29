@@ -199,6 +199,21 @@ impl KvFormatSet {
         self.gqa.map_or(Ok(default), MimoKvLayout::resolve)
     }
 
+    /// The drafter's GQA planar cache (`draft_kv.cuh` / block dSpark / DFlash2).
+    pub fn draft_gqa_planes(&self, default: GqaPlaneKvLayout) -> Result<GqaPlaneKvLayout, KvFormatError> {
+        self.draft.map_or(Ok(default), |p| GqaPlaneKvLayout::resolve(GqaKvFormat::uniform(p)))
+    }
+
+    /// The drafter's GQA row cache (dense Qwen native MTP).
+    pub fn draft_gqa_rows(&self, default: GqaRowKvLayout) -> Result<GqaRowKvLayout, KvFormatError> {
+        self.draft.map_or(Ok(default), |p| GqaRowKvLayout::resolve(GqaKvFormat::uniform(p)))
+    }
+
+    /// The drafter's MLA cache (Kimi MLA DFlash2, Mistral Large 4 mtp_dspark).
+    pub fn draft_mla(&self, default: MlaKvLayout) -> Result<MlaKvLayout, KvFormatError> {
+        self.draft.map_or(Ok(default), |p| MlaKvLayout::resolve(MlaKvFormat::content(p)))
+    }
+
     pub fn mimo_swa(&self, default: MimoKvLayout) -> Result<MimoKvLayout, KvFormatError> {
         self.swa.map_or(Ok(default), |p| MimoKvLayout::resolve(GqaKvFormat::uniform(p)))
     }
@@ -756,10 +771,20 @@ mod tests {
         let rope = MlaKvFormat { content: KvPrecision::Fp8, rope: KvPrecision::Fp8 };
         assert!(MlaKvLayout::resolve(rope).is_err());
         let set = KvFormatSet { mla: Some(MlaKvFormat::content(KvPrecision::I8)),
-            gqa: Some(GqaKvFormat::uniform(KvPrecision::I8)), swa: Some(KvPrecision::Fp8), draft: None };
+            gqa: Some(GqaKvFormat::uniform(KvPrecision::I8)), swa: Some(KvPrecision::Fp8), draft: Some(KvPrecision::I8) };
         assert!(set.mla(MlaKvLayout::Fp8).is_err());
         assert!(set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err());
         assert!(set.gqa_rows(GqaRowKvLayout::Fp8).is_err());
+        assert!(set.draft_gqa_planes(GqaPlaneKvLayout::Fp8).is_err());
+        assert!(set.draft_gqa_rows(GqaRowKvLayout::Fp8).is_err());
+        assert!(set.draft_mla(MlaKvLayout::Fp8).is_err());
+        assert_eq!(KvFormatSet { draft: Some(KvPrecision::Bf16), ..Default::default() }
+            .draft_mla(MlaKvLayout::Fp8), Ok(MlaKvLayout::Bf16));
+        assert_eq!(KvFormatSet { draft: Some(KvPrecision::Fp8), ..Default::default() }
+            .draft_gqa_planes(GqaPlaneKvLayout::Bf16), Ok(GqaPlaneKvLayout::Fp8));
+        assert_eq!(KvFormatSet { draft: Some(KvPrecision::Fp8), ..Default::default() }
+            .draft_gqa_rows(GqaRowKvLayout::Bf16), Ok(GqaRowKvLayout::Fp8));
+        assert_eq!(KvFormatSet::default().draft_mla(MlaKvLayout::Fp8), Ok(MlaKvLayout::Fp8));
         assert_eq!(set.mimo_full(MimoKvLayout::Bf16), Ok(MimoKvLayout::I8));
         assert_eq!(set.mimo_swa(MimoKvLayout::I8), Ok(MimoKvLayout::Fp8));
         assert_eq!(KvFormatSet::default().gqa_rows(GqaRowKvLayout::Bf16), Ok(GqaRowKvLayout::Bf16));

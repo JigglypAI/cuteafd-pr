@@ -88,8 +88,9 @@ impl<'a> Binding<'a>{
             for (name,bytes) in &layout.exchange {check(&format!("inkling2.draft.{rank}.{name}"),*bytes,rank)?;}
         }
         let runtime=&layout.runtime[0];
+        let served_context = usize::try_from(admitted.served_context())?;
         let context=ContextBank{state:RefCell::new(ContextState::new(runtime.slots,
-            usize::try_from(admitted.served_context())?,runtime.cache.target_tokens,0x494e4b4d5450)?)};
+            served_context,runtime.cache.target_tokens,runtime.pool_layout_identity(&layout.config,served_context))?)};
         let mut ranks=ranks.into_iter();
         let lead=ranks.next().context("Inkling lead draft rank absent")?;
         let drafter=Rc::new(if let Some(peer)=ranks.next(){Drafter::pair(lead,peer,context)?}else{Drafter::whole(lead,context)?});

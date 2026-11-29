@@ -12,7 +12,7 @@ use cuteafd_loader::{families::{glm5::draft_representation::GlmDraftRepresentati
 use std::time::{Duration, Instant};
 
 pub(super) fn load_drafter<'a>(engine: &DenseEngine<'a>, programs: &'a Programs<'a>, snapshot: &std::path::Path,
-    lanes: usize, mask: Vec<u8>) -> Result<DsparkDrafter<'a>> {
+    lanes: usize, mask: Vec<u8>, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<DsparkDrafter<'a>> {
     let device = engine.target_stream().device;
     // The drafter is an independently admitted scope with its own per-device arena.
     let mut requests = DsparkDrafter::arena_requests(snapshot, GlmDraftRepresentation::Bf16Only, device.id)?;
@@ -32,7 +32,7 @@ pub(super) fn load_drafter<'a>(engine: &DenseEngine<'a>, programs: &'a Programs<
         DsparkDrafter::load_paged_with(device.library, programs, crate::shared::speculation::dflash::TargetProjection::Bf16, snapshot, tensors,
             engine.target_stream().raw, lanes, lanes, mask, GlmDraftRepresentation::Bf16Only,
             Fp8Scales::Amax, Fp8Rows::W8a16, engine.cfg.max_context, engine.pool_tokens,
-            cuteafd_core::GqaPlaneKvLayout::Bf16, |id, name, bytes| {
+            kv_cache, |id, name, bytes| {
                 ensure!(id == device.id, "dense dSpark weight {name} requested on GPU {id}, not {}", device.id);
                 arena.allocate(name, bytes)
             })
@@ -163,7 +163,8 @@ pub(super) fn spec_decode<'a>(args: &GoldenArgs, library: &'a NativeLibrary, pro
         .context("dense draft context size overflow")?;
     ensure!(required <= cfg.max_context, "spec decode exceeds target checkpoint context");
     let config = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
-    let demand = DrafterBytes::block_dspark(snapshot, &config, 1, library.sm_count()? as u64, cfg.max_context)?;
+    let demand = DrafterBytes::block_dspark(snapshot, &config, 1, library.sm_count()? as u64, cfg.max_context,
+        args.draft_kv_cache)?;
     let peer_device = args.split_device.map(|id| crate::shared::memory::device::Device { library, id });
     let peer_programs = peer_device.map(|device| device.run(|| library.programs()?.with_manifest(&args.manifest))).transpose()?;
     let mut engine = DenseEngine::with_owners(library, programs, checkpoint, cfg.clone(), args.pool_tokens,
@@ -194,7 +195,7 @@ pub(super) fn spec_decode<'a>(args: &GoldenArgs, library: &'a NativeLibrary, pro
     engine.warm_decode_graphs()?;
     let stream = engine.target_stream().raw;
     let mask = engine.token_embedding().host_rows(&[draft_cfg.mask_token])?;
-    let drafter = load_drafter(&engine, programs, snapshot, 1, mask)?;
+    let drafter = load_drafter(&engine, programs, snapshot, 1, mask, args.draft_kv_cache)?;
     drafter.prepare_workspace()?;
     let mut last = vec![];
     let mut position = 0;
@@ -329,11 +330,12 @@ mod tests {
         let programs = library.programs()?.with_manifest(&manifest)?;
         let config = serde_json::from_slice(&std::fs::read(draft.join("config.json"))?)?;
         let pool_tokens = cfg.max_context.max(16384).next_multiple_of(64);
-        let demand = DrafterBytes::block_dspark(&draft, &config, 2, library.sm_count()? as u64, cfg.max_context)?;
+        let demand = DrafterBytes::block_dspark(&draft, &config, 2, library.sm_count()? as u64, cfg.max_context,
+            cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         let mut engine = DenseEngine::with_prefix(&library, &programs, &checkpoint, cfg.clone(), Some(pool_tokens as u64),
             Some(demand), 2, None, cuteafd_core::GqaRowKvLayout::Fp8, None, false, false)?;
         let mask = engine.token_embedding().host_rows(&[draft_cfg.mask_token])?;
-        let drafter = load_drafter(&engine, &programs, &draft, 2, mask)?;
+        let drafter = load_drafter(&engine, &programs, &draft, 2, mask, cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         drafter.prepare_workspace()?;
         for sequences in [1, 2] {
             let prompts = regression::prompts(sequences);

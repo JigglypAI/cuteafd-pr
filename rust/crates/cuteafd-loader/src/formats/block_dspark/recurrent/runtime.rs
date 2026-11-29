@@ -204,4 +204,42 @@ impl RecurrentRuntimeLayout {
         Ok(Self { rank: local, slots, sequences, context_rows, buffers, kv_cache, cache,
             window_mark_bytes: config.window_mark_bytes(kv_cache, rank, ranks, lead)? })
     }
+
+    /// Structured pool-layout identity for `DraftPagePool` / `ContextState`,
+    /// replacing family-local magic constants and binding full-context page
+    /// attachments to the drafter's physical KV format and geometry.
+    pub fn pool_layout_identity(&self, config: &RecurrentBlockConfig, served_context: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let c = &config.transformer;
+        ("recurrent_dspark", served_context, self.rank.ranks, self.kv_cache, self.cache.target_tokens,
+            self.cache.record_bytes, self.cache.full_layers, self.window_mark_bytes).hash(&mut hasher);
+        (c.hidden, c.layers, c.kv_heads, c.head_dim, config.valid_vocab, &config.taps).hash(&mut hasher);
+        for policy in &config.context {
+            match *policy {
+                ContextPolicy::Full => None::<usize>,
+                ContextPolicy::BlockAnchoredWindow(window) => Some(window),
+            }.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+}
+
+#[cfg(test)]
+mod layout_identity_tests {
+    use super::*;
+
+    #[test]
+    fn pool_layout_identity_distinguishes_kv_format_ranks_and_context() -> Result<()> {
+        let cfg = RecurrentBlockConfig::from_hf(&serde_json::from_str(
+            include_str!("../../../families/inkling2/fixtures/config.json"))?)?;
+        let bf16 = RecurrentRuntimeLayout::new(&cfg, 4, 4, 64, 4096, 4096, 142, GqaPlaneKvLayout::Bf16, 0, 1, 0)?;
+        let fp8 = RecurrentRuntimeLayout::new(&cfg, 4, 4, 64, 4096, 4096, 142, GqaPlaneKvLayout::Fp8, 0, 1, 0)?;
+        let tp2 = RecurrentRuntimeLayout::new(&cfg, 4, 4, 64, 4096, 4096, 142, GqaPlaneKvLayout::Fp8, 0, 2, 0)?;
+        assert_eq!(bf16.pool_layout_identity(&cfg, 4096), bf16.pool_layout_identity(&cfg, 4096));
+        assert_ne!(bf16.pool_layout_identity(&cfg, 4096), fp8.pool_layout_identity(&cfg, 4096));
+        assert_ne!(fp8.pool_layout_identity(&cfg, 4096), tp2.pool_layout_identity(&cfg, 4096));
+        assert_ne!(fp8.pool_layout_identity(&cfg, 4096), fp8.pool_layout_identity(&cfg, 8192));
+        Ok(())
+    }
 }

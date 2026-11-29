@@ -227,7 +227,7 @@ impl<'a> Owners<'a> {
                 &native.snapshot,&[head_stream.device],|| DsparkDrafter::load_native_with(library,programs,
                     crate::shared::speculation::dflash::TargetProjection::Bf16,&native.snapshot,
                     head_stream.raw,inputs.sequences as usize,inputs.sequences as usize,mask,
-                    rope.buffer,inputs.context.maximum as usize,|id,name,bytes| {
+                    rope.buffer,inputs.context.maximum as usize,native.kv_cache,|id,name,bytes| {
                         ensure!(id == head_stream.device.id,"MiniMax draft weight device differs");
                         arena.view(name,bytes)
                     })))?;

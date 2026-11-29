@@ -40,8 +40,9 @@ family_kv_caches() {
     kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE fp8 bf16' ;;
     hy4) echo 'MLA_KV_CACHE fp8 bf16' ;;
     hy4_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE fp8 bf16' ;;
-    qwen4|qwen3_5) echo 'GQA_KV_CACHE fp8 bf16' ;;
-    minimax_m3) echo 'GQA_KV_CACHE fp8' ;;
+    qwen4) echo 'GQA_KV_CACHE fp8 bf16' ;;
+    qwen3_5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE bf16 fp8' ;;
+    minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8' 'DRAFT_KV_CACHE bf16 fp8' ;;
     step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE fp8 bf16' ;;
     muse_spark) printf '%s\n' 'GQA_KV_CACHE bf16 fp8' 'SWA_KV_CACHE bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16' ;;
     inkling2|inkling2_mini) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'SWA_KV_CACHE bf16' 'DRAFT_KV_CACHE fp8 bf16' ;;

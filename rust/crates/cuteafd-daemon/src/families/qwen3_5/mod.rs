@@ -50,6 +50,9 @@ pub(crate) struct GoldenArgs {
     /// `GQA_KV_CACHE`: full-attention KV storage only; GDN recurrence remains FP32.
     #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     pub kv_cache: cuteafd_core::GqaRowKvLayout,
+    /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format.
+    #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Input chunk size, including serial decode-shaped qualification.
     #[arg(long, default_value_t = 4096)]
     pub prefill_chunk: usize,
@@ -157,7 +160,11 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     let marks = args.prefix_check.then_some(crate::shared::prefix::MarkRule {
         lanes: slots, entries: 1, budget_bytes: 1 << 30, host: false });
     let reader = crate::shared::qwen::weights::WeightReader { library: &library, checkpoint: &checkpoint };
-    let mtp_admission = args.packed_mtp.then(|| engine::mtp::Admission::new(&reader, cfg, &programs)).transpose()?;
+    let mtp_admission = args.packed_mtp.then(|| {
+        let mtp_kv: cuteafd_core::GqaRowKvLayout = cuteafd_core::PhysicalKvLayout::resolve(
+            cuteafd_core::PhysicalKvLayout::format(args.draft_kv_cache))?;
+        engine::mtp::Admission::new(&reader, cfg, &programs, mtp_kv)
+    }).transpose()?;
     let mut engine = engine::DenseEngine::with_owners(&library, &programs, &checkpoint, cfg.clone(),
         args.pool_tokens, mtp_admission.as_ref().map(|a| a.bytes.clone()), slots, marks, args.kv_cache, None, args.verify_check,
         args.decode_graphs, peer_device.zip(peer_programs.as_ref()))?;

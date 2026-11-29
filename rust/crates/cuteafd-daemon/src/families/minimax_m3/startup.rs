@@ -41,6 +41,7 @@ pub(crate) struct Options<'a> {
     pub usage_reader: Reader,
     pub resident_weights: ResidentWeights,
     pub draft: bool,
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
 }
 
 /// The executor drops first: it terminally drains links before storage retires.
@@ -209,7 +210,8 @@ pub(crate) fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &
         drafter: if options.draft { Some(cuteafd_loader::formats::block_dspark::NativeDsparkLayout::new_with_decode_rows(
             &checkpoint.snapshot.join("dspark"),options.sequences as usize,options.prefill.rows as usize,
             options.prefill.waves as usize,library.sm_count()? as usize,options.prefix.prefix_cache_entries,
-            options.prefix.prefix_cache_mark_mib as u64 * (1 << 20),options.prefix.host_cache_bytes.enabled(), decode_cap as usize)?) } else { None }, replies,
+            options.prefix.prefix_cache_mark_mib as u64 * (1 << 20),options.prefix.host_cache_bytes.enabled(),
+            decode_cap as usize, options.draft_kv_cache)?) } else { None }, replies,
         head: crate::shared::target_head::TargetHead::configured().blas_head(true),
         decode_graphs: options.decode_graphs, expert_usage: usage_enabled, resident_weight_limit: options.resident_weights }, &samples, options.onboard)?;
     cuteafd_bench::context::ResolvedSettings::placement(&admitted.placement).publish();

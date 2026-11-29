@@ -18,6 +18,7 @@ pub const fn supports_sequences(sequences: usize) -> bool {
 #[derive(Debug, Clone)]
 pub struct NativeDsparkLayout {
     pub snapshot: std::path::PathBuf,
+    pub kv_cache: cuteafd_core::GqaPlaneKvLayout,
     pub weights: crate::serving_capacity::WeightArenaLayout,
     pub buffers: Vec<(String, usize)>,
     pub host_landing: usize,
@@ -28,12 +29,15 @@ pub struct NativeDsparkLayout {
 
 impl NativeDsparkLayout {
     pub fn new(snapshot:&Path, slots:usize, prefill_rows:usize, waves:usize, sms:usize,
-        prefix_entries:usize, mark_budget:u64, host_prefix:bool) -> anyhow::Result<Self> {
-        Self::new_with_decode_rows(snapshot, slots, prefill_rows, waves, sms, prefix_entries, mark_budget, host_prefix, 64)
+        prefix_entries:usize, mark_budget:u64, host_prefix:bool,
+        kv_cache:cuteafd_core::GqaPlaneKvLayout) -> anyhow::Result<Self> {
+        Self::new_with_decode_rows(snapshot, slots, prefill_rows, waves, sms, prefix_entries, mark_budget, host_prefix, 64, kv_cache)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_decode_rows(snapshot:&Path, slots:usize, prefill_rows:usize, waves:usize, sms:usize,
-        prefix_entries:usize, mark_budget:u64, host_prefix:bool, max_verify_rows:usize) -> anyhow::Result<Self> {
+        prefix_entries:usize, mark_budget:u64, host_prefix:bool, max_verify_rows:usize,
+        kv_cache:cuteafd_core::GqaPlaneKvLayout) -> anyhow::Result<Self> {
         use anyhow::{ensure,Context};
         use crate::families::glm5::draft_representation::GlmDraftRepresentation;
         let cfg = BlockDsparkConfig::read(snapshot)?;
@@ -53,8 +57,9 @@ impl NativeDsparkLayout {
         let mut buffers = Vec::new();
         let mut add = |name:String,bytes:usize| { buffers.push((name,crate::serving_capacity::WeightArenaLayout::allocation_bytes(bytes))); };
         let window = cfg.window.context("native block drafter has no window")?;
+        let plane_bytes = kv_cache.plane_record_bytes(cfg.kv_heads, cfg.head_dim);
         for layer in 0..cfg.layers {
-            for plane in ["k_ring","v_ring"] { add(format!("layer.{layer}.{plane}"),slots * window * kv * 2); }
+            for plane in ["k_ring","v_ring"] { add(format!("layer.{layer}.{plane}"),slots * window * plane_bytes); }
         }
         for (name,bytes) in [("taps",context_rows * taps * h * 2),("fused",context_rows * h * 2),
             ("fused_norm",context_rows * h * 2),("context_kv",context_rows * kv * 4),
@@ -84,11 +89,11 @@ impl NativeDsparkLayout {
         }
         add("decode.target_taps.narrow".into(),verify_rows * h * 2);
         add("decode.target_taps.output".into(),verify_rows * taps * h * 2);
-        let mark_bytes = (16 + cfg.layers * 2 * window * kv * 2).div_ceil(256) * 256;
+        let mark_bytes = (16 + cfg.layers * 2 * window * plane_bytes).div_ceil(256) * 256;
         let marks = cuteafd_core::prefix::mark_slots_with_host(slots as u64,prefix_entries as u64,
             mark_bytes as u64,mark_budget,host_prefix) as usize;
         if marks > 0 { add("prefix.marks".into(),mark_bytes.checked_mul(marks).context("native draft marks overflow")?); }
-        Ok(Self { snapshot:snapshot.to_owned(),weights,buffers,host_landing:rows * 8,verify_rows,mark_bytes,marks })
+        Ok(Self { snapshot:snapshot.to_owned(),kv_cache,weights,buffers,host_landing:rows * 8,verify_rows,mark_bytes,marks })
     }
 }
 
@@ -1447,6 +1452,46 @@ mod tests {
         let mut c = qwen();
         c["dflash_config"]["target_layer_ids"] = json!([4, 64]);
         assert!(BlockDsparkConfig::from_json(&c).is_err());
+    }
+
+    #[test]
+    fn minimax_native_dspark_fp8_rings_save_310_mib_at_c16() {
+        use crate::plan::testing::{t, write_safetensors};
+        use cuteafd_core::GqaPlaneKvLayout;
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::families::minimax_m3::config::tests::release_dspark();
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        let cfg = BlockDsparkConfig::from_json(&config).unwrap();
+        let shapes = std::cell::RefCell::new(Vec::new());
+        block_dspark_weight_recipe(&cfg,
+            |name, shape| { shapes.borrow_mut().push(t(name, "BF16", shape)); Ok::<_, ()>(()) },
+            |parts, cols| {
+                for &(name, rows) in parts {
+                    let bf16 = name.ends_with("dspark.fc.weight");
+                    shapes.borrow_mut().push(t(name, if bf16 { "BF16" } else { "F8_E4M3" }, &[rows, cols]));
+                    if !bf16 {
+                        shapes.borrow_mut().push(t(&format!("{name}_scale_inv"), "U8", &[rows, cols / 32]));
+                    }
+                }
+                Ok(())
+            }).unwrap();
+        write_safetensors(&dir.path().join("model.safetensors"), &shapes.into_inner());
+
+        let bf16 = NativeDsparkLayout::new(dir.path(), 16, 4096, 1, 188, 16, 2 << 30, true, GqaPlaneKvLayout::Bf16).unwrap();
+        let fp8 = NativeDsparkLayout::new(dir.path(), 16, 4096, 1, 188, 16, 2 << 30, true, GqaPlaneKvLayout::Fp8).unwrap();
+        assert_eq!(bf16.kv_cache, GqaPlaneKvLayout::Bf16);
+        assert_eq!(fp8.kv_cache, GqaPlaneKvLayout::Fp8);
+        let ring_bytes = |layout: &NativeDsparkLayout| -> usize {
+            layout.buffers.iter().filter(|(n, _)| n.ends_with(".k_ring") || n.ends_with(".v_ring"))
+                .map(|(_, b)| *b).sum()
+        };
+        // 5 layers * 2 planes * 16 slots * 4096 window * (1024 - 528) = 325,058,560 B = 310 MiB.
+        assert_eq!(ring_bytes(&bf16), 640 << 20);
+        assert_eq!(ring_bytes(&fp8), 330 << 20);
+        assert_eq!(ring_bytes(&bf16) - ring_bytes(&fp8), 310 << 20);
+        assert_eq!(bf16.mark_bytes, (16 + 5 * 2 * 4096 * 1024usize).div_ceil(256) * 256);
+        assert_eq!(fp8.mark_bytes, (16 + 5 * 2 * 4096 * 528usize).div_ceil(256) * 256);
+        assert!(fp8.mark_bytes < bf16.mark_bytes);
     }
 }
 

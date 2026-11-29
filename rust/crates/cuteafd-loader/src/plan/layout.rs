@@ -162,6 +162,12 @@ pub struct LayoutOptions {
     pub glmf_draft_fp8_mode: u8,
     /// Shared GQA drafter rings, independent of target KV and weight precision.
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// Dense Qwen (3.5/3.8) DSpark/MTP drafter KV format (shipping default BF16).
+    pub dense_qwen_draft_kv: cuteafd_core::GqaPlaneKvLayout,
+    /// MiniMax M3 bundled dSpark drafter KV format (shipping default BF16).
+    pub minimax_draft_kv: cuteafd_core::GqaPlaneKvLayout,
+    /// Mistral Large 4 bundled mtp_dspark drafter KV format (shipping default FP8).
+    pub ml4_draft_kv: cuteafd_core::MlaKvLayout,
     pub draft_context_window: usize,
     /// Explicit MiMo DFlash context arena; does not widen its draft batch.
     pub draft_context_slots: Option<u64>,
@@ -358,6 +364,9 @@ impl Default for LayoutOptions {
             glmf_draft_representation: crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only,
             glmf_draft_fp8_mode: 0,
             draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8,
+            dense_qwen_draft_kv: cuteafd_core::GqaPlaneKvLayout::Bf16,
+            minimax_draft_kv: cuteafd_core::GqaPlaneKvLayout::Bf16,
+            ml4_draft_kv: cuteafd_core::MlaKvLayout::Fp8,
             draft_context_window: 0,
             draft_context_slots: None,
             decode_graphs: true,

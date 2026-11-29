@@ -51,6 +51,27 @@ impl NativeLibrary {
             i(rows)?, i(heads)?, i(kv_heads)?, i(head_dim)?, theta, factor, eps, stream) }, "block qk rope")
     }
 
+    /// Scatter-pack rotated BF16 K/V rows `[rows, kv_heads, head_dim]` into
+    /// planar E4M3 ring slots (`slots[row]`, skipped when negative).
+    ///
+    /// # Safety
+    /// `k_in`/`v_in` hold BF16 `[rows, kv_heads, head_dim]`, `slots` holds I32
+    /// `[rows]` (or null for identity rows), and `k_out`/`v_out` cover every
+    /// non-negative slot in `align16(kv_heads * (head_dim + 4))`-byte records
+    /// on the stream's device until `stream` completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn block_dspark_kv_pack_fp8(&self, k_in: P, v_in: P, slots: P, k_out: M, v_out: M,
+        rows: usize, kv_heads: usize, head_dim: usize, stream: M) -> Result<()> {
+        ensure!(rows > 0 && kv_heads > 0 && matches!(head_dim, 64 | 128),
+            "invalid block dSpark FP8 KV pack geometry");
+        type F = unsafe extern "C" fn(P, P, P, M, M, i32, i32, i32, M) -> i32;
+        // SAFETY: the symbol has the native signature above.
+        let f = *unsafe { self.lib.get::<F>(b"cuteafd_block_dspark_kv_pack_fp8") }?;
+        // SAFETY: caller supplies live device buffers in the documented layouts.
+        check(unsafe { f(k_in, v_in, slots, k_out, v_out, i(rows)?, i(kv_heads)?, i(head_dim)?, stream) },
+            "block kv pack fp8")
+    }
+
     /// Shared block attention workspace, including all query slices for GQA.
     pub fn block_dspark_attention_workspace(&self, sequences: usize, heads: usize, kv_heads: usize,
         block: usize, max_keys: usize, head_dim: usize) -> Result<usize> {

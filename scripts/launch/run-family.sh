@@ -2000,7 +2000,8 @@ if [[ "$family" == muse_spark ]]; then
 fi
 if [[ "$family" == qwen3_5 ]]; then
   release_kv_cache dense_qwen_kv_cache GQA_KV_CACHE
-  family_args+=(--gqa-kv-cache "$dense_qwen_kv_cache")
+  release_kv_cache dense_qwen_draft_kv DRAFT_KV_CACHE
+  family_args+=(--gqa-kv-cache "$dense_qwen_kv_cache" --draft-kv-cache "$dense_qwen_draft_kv")
   [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
   # Qwen templates can remove old thinking; retain the exact frontier before
   # the generation message, not an approximate reconstruction of that state.
@@ -2127,8 +2128,9 @@ fi
 if [[ $family == minimax_m3 ]]; then
   # MiniMax KV records are fixed FP8: GQA_KV_CACHE may only spell that out.
   release_kv_cache minimax_kv GQA_KV_CACHE
+  release_kv_cache minimax_draft_kv DRAFT_KV_CACHE
   local_layers="$(get RTX_EXPERT_LAYERS auto)"
-  family_args+=(--rtx-expert-layers "$local_layers" --split-wire fp32)
+  family_args+=(--rtx-expert-layers "$local_layers" --split-wire fp32 --draft-kv-cache "$minimax_draft_kv")
   if [[ "$speculator" == dspark ]]; then family_args+=(--dspark); else family_args+=(--dspark=false); fi
 fi
 if [[ $family == kimi_k3 ]]; then
@@ -2513,7 +2515,7 @@ audio_encoder_hash=""
     plan_draft_args+=(--native-mtp-layers "$(get SPECULATOR_DEPTH)")
   fi
   if [[ "$family" == qwen3_5 ]]; then
-    plan_draft_args+=(--gqa-kv-cache "$dense_qwen_kv_cache" --prefill-rows 4096
+    plan_draft_args+=(--gqa-kv-cache "$dense_qwen_kv_cache" --draft-kv-cache "$dense_qwen_draft_kv" --prefill-rows 4096
       --prefix-cache-entries "$effective_prefix_entries")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
   fi
@@ -2565,6 +2567,7 @@ audio_encoder_hash=""
   fi
   if [[ "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 ]]; then
     plan_draft_args+=(--prefix-cache-entries "$effective_prefix_entries")
+    [[ "$family" != minimax_m3 ]] || plan_draft_args+=(--draft-kv-cache "$minimax_draft_kv")
     [[ "$family" == hy4 || -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")

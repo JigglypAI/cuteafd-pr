@@ -27,6 +27,8 @@ def bind(path):
     for name, count in (("block_dspark", 6), ("glm_dflash", 3), ("mimo_dflash", 5)):
         function = getattr(lib, "cuteafd_" + name + "_attention_workspace")
         function.argtypes, function.restype = [I] * count, C.c_uint64
+    pack_fn = lib.cuteafd_block_dspark_kv_pack_fp8
+    pack_fn.argtypes, pack_fn.restype = [P] * 5 + [I] * 3 + [P], I
     return lib
 
 
@@ -95,6 +97,38 @@ def writer_check(lib):
             print(f"writer {family} D{dim} Q{queries} H{kvh}: exact codes/scales/padding/query; negative slot intact")
 
 
+def kv_pack_fp8_check(lib):
+    stream = torch.cuda.current_stream().cuda_stream
+    slots = torch.tensor([3, -1, 0, 5, 2, 4], device="cuda", dtype=torch.int32)
+    for dim, kvh in ((64, 1), (128, 2), (128, 4)):
+        rows = len(slots)
+        k = torch.randn(rows, kvh, dim, device="cuda").bfloat16()
+        v = torch.randn(rows, kvh, dim, device="cuda").bfloat16()
+        k[0].zero_()
+        v[0].zero_()
+        ck = torch.full((rows, plane_bytes(kvh, dim)), 0xA5, device="cuda", dtype=torch.uint8)
+        cv = torch.full_like(ck, 0xA5)
+        assert lib.cuteafd_block_dspark_kv_pack_fp8(
+            k.data_ptr(), v.data_ptr(), slots.data_ptr(), ck.data_ptr(), cv.data_ptr(),
+            rows, kvh, dim, stream) == 0
+        torch.cuda.synchronize()
+        ek, ev = pack(k), pack(v)
+        for src_row, dst_slot in enumerate(slots.tolist()):
+            if dst_slot >= 0:
+                assert torch.equal(ek[src_row], ck[dst_slot]), (dim, kvh, src_row, dst_slot, "k bytes")
+                assert torch.equal(ev[src_row], cv[dst_slot]), (dim, kvh, src_row, dst_slot, "v bytes")
+        assert torch.all(ck[1] == 0xA5) and torch.all(cv[1] == 0xA5), (dim, kvh, "untouched slot overwritten")
+        # Identity slots (slots == nullptr) write row i -> row i.
+        ck_id = torch.full_like(ck, 0x5A)
+        cv_id = torch.full_like(cv, 0x5A)
+        assert lib.cuteafd_block_dspark_kv_pack_fp8(
+            k.data_ptr(), v.data_ptr(), None, ck_id.data_ptr(), cv_id.data_ptr(),
+            rows, kvh, dim, stream) == 0
+        torch.cuda.synchronize()
+        assert torch.equal(ek, ck_id) and torch.equal(ev, cv_id), (dim, kvh, "identity pack bytes")
+        print(f"kv_pack_fp8 D{dim} H{kvh}: exact scattered & identity codes/scales/padding; negative slot intact")
+
+
 def attention_check(lib):
     stream = torch.cuda.current_stream().cuda_stream
     for family, dim, heads, kvh, block in (("glm", 128, 8, 2, 8), ("mimo", 128, 16, 2, 8),
@@ -160,6 +194,7 @@ def main():
     torch.manual_seed(595)
     lib = bind(args.library)
     writer_check(lib)
+    kv_pack_fp8_check(lib)
     attention_check(lib)
     print("compact GQA ring kernel gate passed")
 

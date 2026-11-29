@@ -201,8 +201,12 @@ fn size_draft_window_marks(resolved: &mut super::ResolvedEngineArgs, prefix: &Pr
     let args = &mut resolved.args;
     // Marks and engine admission consume the same concrete context, never the auto sentinel.
     if args.dspark && prefix.prefix_cache_entries > 0 {
+        let cache_format = match args.draft_kv_cache {
+            cuteafd_core::GqaPlaneKvLayout::Bf16 => cuteafd_core::MlaKvLayout::Bf16,
+            cuteafd_core::GqaPlaneKvLayout::Fp8 => cuteafd_core::MlaKvLayout::Fp8,
+        };
         let layout = cuteafd_loader::placement::families::glm5::ml4_draft_layout(&args.snapshot,
-            args.draft_context_slots.unwrap_or(20), args.draft_sequences, args.max_context, 1)?;
+            args.draft_context_slots.unwrap_or(20), args.draft_sequences, args.max_context, 1, cache_format)?;
         let mut rule = prefix.mark_rule(max_sequences);
         let attention = cuteafd_loader::placement::attention::parse(&args.attention_placement)
             .map_err(anyhow::Error::msg)?.unwrap_or(cuteafd_loader::placement::AttentionPlacement::Context);
@@ -1628,7 +1632,7 @@ mod draft_tests {
             size_draft_window_marks(&mut resolved, &args.prefix, args.max_sequences.unwrap())?;
             let layout = cuteafd_loader::placement::families::glm5::ml4_draft_layout(&resolved.args.snapshot,
                 resolved.args.draft_context_slots.unwrap_or(20), resolved.args.draft_sequences,
-                resolved.args.max_context, 1)?;
+                resolved.args.max_context, 1, cuteafd_core::MlaKvLayout::Fp8)?;
             let mut rule = args.prefix.mark_rule(args.max_sequences.unwrap());
             rule.host = false;
             assert_eq!(resolved.args.draft_window_marks, rule.slots(

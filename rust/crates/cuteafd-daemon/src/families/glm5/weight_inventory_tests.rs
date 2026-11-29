@@ -354,7 +354,7 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
     }
     let snapshot = installed("wrldsuksgo2mars--Mistral-Large-4-EXL3-K4",
         "9c354cee78cd6feddb057549b8edde6e3b319822")?;
-    let layout = ml4_draft_layout(&snapshot, 20, 16, 16384, 188)?;
+    let layout = ml4_draft_layout(&snapshot, 20, 16, 16384, 188, cuteafd_core::MlaKvLayout::Fp8)?;
     let arena = WeightArenaLayout::new("glm/draft/0", layout.immutable_arena_requests())?;
     let logical = layout.owners().iter().map(|owner| owner.resident_weights.0).sum::<u64>();
     let generated = layout.owners().iter().find(|owner| owner.id == "markov_norms")
@@ -374,7 +374,8 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
         eprintln!("ARENA_CHARGE ML4-bundled-draft home={home} old={old} logical={logical} B={} tail={tail} new={} delta={} old_rounding=no",
             arena.bytes(), arena.bytes() as u64 + tail, arena.bytes() as u64 + tail - old);
     }
-    let tp2_layouts = cuteafd_loader::placement::families::glm5::ml4_tp2_draft_layouts(&snapshot, 20, 16, 16384, 188)?;
+    let tp2_layouts = cuteafd_loader::placement::families::glm5::ml4_tp2_draft_layouts(
+        &snapshot, 20, 16, 16384, 188, cuteafd_core::MlaKvLayout::Fp8)?;
     let tp2_facts = DraftFacts::ml4_tp2(&tp2_layouts)?;
     let tp2_components = tp2_facts.tp2_components(1)?;
     for (rank, rank_layout) in tp2_layouts.iter().enumerate() {

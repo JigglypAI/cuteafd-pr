@@ -689,7 +689,8 @@ mod tests {
                 onboard: args.rtx_expert_layers.resolve(cfg.moe.iter().filter(|&&moe| moe).count()),
                 prefix: &args.prefix, decode_graphs: args.decode_graphs, expert_usage: args.expert_usage,
                 usage_reader: args.expert_usage_reader.clone(),
-                resident_weights: crate::shared::memory::budget::resident_weight_limit(), draft: true,
+                resident_weights: crate::shared::memory::budget::resident_weight_limit(),
+                draft: true, draft_kv_cache: args.draft_kv_cache,
             })?;
         let context = usize::try_from(loaded.admitted.solved.served_context())?;
         let backend = MiniMaxBackend::new(&loaded.owners, &cfg, loaded.execution, context,

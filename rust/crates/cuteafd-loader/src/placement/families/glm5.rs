@@ -418,7 +418,7 @@ pub fn ml4_draft_resident_bytes(layout: &crate::formats::dflash::MlaDraftRuntime
 }
 
 pub fn ml4_draft_layout(snapshot: &std::path::Path, slots: usize, sequences: usize, compiled_context: usize,
-    sms: usize) -> anyhow::Result<crate::formats::dflash::MlaDraftRuntimeLayout> {
+    sms: usize, cache_format: cuteafd_core::MlaKvLayout) -> anyhow::Result<crate::formats::dflash::MlaDraftRuntimeLayout> {
     use crate::families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation};
     use crate::families::mistral_large4::{dspark::Ml4DsparkConfig, Ml4Config};
     let config = crate::plan::checkpoint::read_json(&snapshot.join("config.json"))?;
@@ -428,13 +428,13 @@ pub fn ml4_draft_layout(snapshot: &std::path::Path, slots: usize, sequences: usi
     let draft = crate::formats::dflash::MlaDflashConfig::ml4(&dspark, &target)?;
     let capacity = GlmDraftCapacity::new(slots, sequences, dspark.depth)?;
     Ok(draft.runtime_layout(GlmDraftRepresentation::Bf16Only, capacity, compiled_context, compiled_context, sms, 0,
-        cuteafd_core::MlaKvLayout::Fp8)?)
+        cache_format)?)
 }
 
 /// Per-rank runtime layouts for Mistral Large 4's two-GPU head/FFN-split mtp_dspark
 /// (32 heads and half dense intermediate per rank; RNN Markov head on rank 0).
 pub fn ml4_tp2_draft_layouts(snapshot: &std::path::Path, slots: usize, sequences: usize, compiled_context: usize,
-    sms: usize) -> anyhow::Result<[crate::formats::dflash::MlaDraftRuntimeLayout; 2]> {
+    sms: usize, cache_format: cuteafd_core::MlaKvLayout) -> anyhow::Result<[crate::formats::dflash::MlaDraftRuntimeLayout; 2]> {
     use crate::families::glm5::draft_representation::GlmDraftCapacity;
     use crate::families::mistral_large4::{dspark::Ml4DsparkConfig, Ml4Config};
     let config = crate::plan::checkpoint::read_json(&snapshot.join("config.json"))?;
@@ -444,8 +444,8 @@ pub fn ml4_tp2_draft_layouts(snapshot: &std::path::Path, slots: usize, sequences
     let draft = crate::formats::dflash::MlaDflashConfig::ml4_tp2(&dspark, &target)?;
     let capacity = GlmDraftCapacity::new(slots, sequences, dspark.depth)?;
     Ok([
-        draft.ml4_tp2_runtime_layout(0, capacity, compiled_context, compiled_context, sms, cuteafd_core::MlaKvLayout::Fp8)?,
-        draft.ml4_tp2_runtime_layout(1, capacity, compiled_context, compiled_context, sms, cuteafd_core::MlaKvLayout::Fp8)?,
+        draft.ml4_tp2_runtime_layout(0, capacity, compiled_context, compiled_context, sms, cache_format)?,
+        draft.ml4_tp2_runtime_layout(1, capacity, compiled_context, compiled_context, sms, cache_format)?,
     ])
 }
 

@@ -976,12 +976,16 @@ impl Opened {
         let ml4_draft = if args.dspark {
             let slots = args.draft_context_slots.unwrap_or(20.max(args.draft_sequences));
             let sms = self.library.sm_count()? as usize;
+            let cache_format = match args.draft_kv_cache {
+                cuteafd_core::GqaPlaneKvLayout::Bf16 => cuteafd_core::MlaKvLayout::Bf16,
+                cuteafd_core::GqaPlaneKvLayout::Fp8 => cuteafd_core::MlaKvLayout::Fp8,
+            };
             Some(if args.tp2_dflash {
                 Ml4DraftLayout::Tp2(Box::new(cuteafd_loader::placement::families::glm5::ml4_tp2_draft_layouts(
-                    &args.snapshot, slots, args.draft_sequences, args.max_context, sms)?))
+                    &args.snapshot, slots, args.draft_sequences, args.max_context, sms, cache_format)?))
             } else {
                 Ml4DraftLayout::Whole(cuteafd_loader::placement::families::glm5::ml4_draft_layout(
-                    &args.snapshot, slots, args.draft_sequences, args.max_context, sms)?)
+                    &args.snapshot, slots, args.draft_sequences, args.max_context, sms, cache_format)?)
             })
         } else { None };
         if ml4_draft.is_some() {

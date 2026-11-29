@@ -50,7 +50,8 @@ impl DrafterBytes {
     pub fn page_bytes(&self) -> u64 { self.pools.iter().sum() }
 
     /// Native MTP owns one dense block, bounded hidden/logit planes and pooled KV sidecars.
-    pub fn native_mtp(checkpoint: &crate::plan::checkpoint::Checkpoint, cfg: &Qwen35Config) -> anyhow::Result<Self> {
+    pub fn native_mtp(checkpoint: &crate::plan::checkpoint::Checkpoint, cfg: &Qwen35Config,
+        kv_cache: cuteafd_core::GqaRowKvLayout) -> anyhow::Result<Self> {
         use crate::families::qwen3_5::weight_layout::{mtp_arena, DenseFormat};
         let format = if checkpoint.tensors.iter().any(|t|
             t.meta.name == "mtp.layers.0.mlp.gate_proj.weight" && t.meta.dtype == DType::F8E4M3) {
@@ -58,10 +59,11 @@ impl DrafterBytes {
         } else { DenseFormat::Bf16 };
         let arena = mtp_arena(checkpoint, cfg, format)?;
         Ok(Self { weight_arena: Some(("qwen3_5/mtp/gpu0", arena.bytes() as u64)),
-            ..Self::native_mtp_payload(checkpoint, cfg)? })
+            ..Self::native_mtp_payload(checkpoint, cfg, kv_cache)? })
     }
 
-    pub(crate) fn native_mtp_payload(checkpoint: &crate::plan::checkpoint::Checkpoint, cfg: &Qwen35Config) -> anyhow::Result<Self> {
+    pub(crate) fn native_mtp_payload(checkpoint: &crate::plan::checkpoint::Checkpoint, cfg: &Qwen35Config,
+        kv_cache: cuteafd_core::GqaRowKvLayout) -> anyhow::Result<Self> {
         use anyhow::Context;
         ensure!(cfg.mtp_layers == 1, "dense MTP requires one checkpoint-native layer");
         let tensor = |name: &str| checkpoint.tensors.iter().find(|t| t.meta.name == name)
@@ -105,21 +107,22 @@ impl DrafterBytes {
         let workspace_requests = vec![((64 * 2) * cfg.hidden * 2) as u64,
             (4096 * cfg.hidden * 2) as u64, (64 * cfg.vocab * 4) as u64, 12];
         owned += workspace_requests.iter().sum::<u64>();
-        let record = cuteafd_core::GqaRowKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim);
+        let record = kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim);
         Ok(Self { owned, weights, weight_arena: None, scratch: 0,
             pools: vec![(64 * record) as u64, (cfg.hidden * 2) as u64],
             workspace_requests, page_table_bytes: 0, landing: 0, staging: vec![],
             host_prefetch: 0, gemm_head: false })
     }
 
-    pub fn block_dspark(snapshot: &std::path::Path, config: &serde_json::Value, slots: usize, sms: u64, context: usize)
+    pub fn block_dspark(snapshot: &std::path::Path, config: &serde_json::Value, slots: usize, sms: u64, context: usize,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout)
         -> anyhow::Result<Self> {
         use crate::families::glm5::draft_representation::{block_dspark_paged_resident_bytes, GlmDraftRepresentation};
         let model = crate::formats::block_dspark::BlockDsparkConfig::from_json(config)?;
         ensure!(model.window.is_none(), "dense dSpark requires full-context cache");
-        let layout = model.paged_cache_layout(slots, context, PAGE_ROWS as usize, cuteafd_core::GqaPlaneKvLayout::Bf16)?;
+        let layout = model.paged_cache_layout(slots, context, PAGE_ROWS as usize, kv_cache)?;
         let residency = block_dspark_paged_resident_bytes(config, slots, slots, sms,
-            GlmDraftRepresentation::Bf16Only, 0, context, PAGE_ROWS as usize, cuteafd_core::GqaPlaneKvLayout::Bf16)?;
+            GlmDraftRepresentation::Bf16Only, 0, context, PAGE_ROWS as usize, kv_cache)?;
         let host_prefetch = crate::read_safetensors_metadata(&snapshot.join("model.safetensors"))?.iter()
             .filter(|tensor| tensor.name != "embed_tokens.weight" && tensor.name != "lm_head.weight")
             .try_fold(0u64, |bytes, tensor| bytes.checked_add(tensor.byte_length))

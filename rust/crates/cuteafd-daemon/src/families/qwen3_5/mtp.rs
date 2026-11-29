@@ -88,6 +88,16 @@ fn fixed_bytes(reader: &WeightReader<'_>, cfg: &Qwen35Config, format: DenseForma
     Ok(bytes + ((HEAD_ROWS * 2 + ROWS) * cfg.hidden * 2 + HEAD_ROWS * cfg.vocab * 4) as u64)
 }
 
+/// Structured `DraftPagePool` layout identity for native dense MTP, binding
+/// attachments to the physical KV record format and layer geometry.
+fn mtp_layout_identity(cfg: &Qwen35Config, kv_cache: GqaRowKvLayout, layout: PageLayout, pool_tokens: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ("qwen3_5_mtp", kv_cache, layout.record_bytes, layout.hidden_bytes,
+        cfg.hidden, cfg.kv_heads, cfg.head_dim, cfg.max_context, pool_tokens).hash(&mut hasher);
+    hasher.finish()
+}
+
 impl<'a> Mtp<'a> {
     fn load(engine: &DenseEngine<'a>, reader: &WeightReader<'a>, format: DenseFormat,
         programs: DensePrograms, expected: u64) -> Result<Self> {
@@ -95,12 +105,14 @@ impl<'a> Mtp<'a> {
         let mut cfg = engine.cfg.clone();
         cfg.attention = vec![HybridAttention::Full];
         let homes = LayerStateMap::new(&cfg.attention, &[0], 1)?;
-        let mut pool = DraftPagePool::new(engine.pool_tokens, engine.slot_count(), cfg.max_context, 0x514d545000000001)?;
+        let kv_cache = programs.kv_format;
+        let layout = PageLayout { record_bytes: kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim),
+            hidden_bytes: cfg.hidden * 2 };
+        let mut pool = DraftPagePool::new(engine.pool_tokens, engine.slot_count(), cfg.max_context,
+            mtp_layout_identity(&cfg, kv_cache, layout, engine.pool_tokens))?;
         let binding = pool.bind(0, 0)?;
         let mut bindings = vec![None; engine.slot_count()];
         bindings[0] = Some(binding);
-        let layout = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim),
-            hidden_bytes: cfg.hidden * 2 };
         // Native MTP is its own retired scope: one arena, borrowing only the target embedding/head.
         let arena = super::super::weights::ScopeArena::new(device,
             super::super::weights::mtp_arena(reader.checkpoint, &cfg, format)?,
@@ -302,13 +314,14 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
-    pub(crate) fn new(reader: &WeightReader<'_>, cfg: &Qwen35Config, programs: &Programs<'_>) -> Result<Self> {
+    pub(crate) fn new(reader: &WeightReader<'_>, cfg: &Qwen35Config, programs: &Programs<'_>,
+        kv_cache: GqaRowKvLayout) -> Result<Self> {
         let format = format(reader)?;
-        let programs = DensePrograms::new(cfg, programs, GqaRowKvLayout::Bf16, format)?;
+        let programs = DensePrograms::new(cfg, programs, kv_cache, format)?;
         let fixed = fixed_bytes(reader, cfg, format)?;
-        let layout = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim),
+        let layout = PageLayout { record_bytes: kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim),
             hidden_bytes: cfg.hidden * 2 };
-        let bytes = DrafterBytes::native_mtp(reader.checkpoint, cfg)?;
+        let bytes = DrafterBytes::native_mtp(reader.checkpoint, cfg, kv_cache)?;
         ensure!(bytes.owned == fixed + 12 && bytes.pools ==
             [(64 * layout.record_bytes) as u64, layout.hidden_bytes as u64],
             "native MTP planner and runtime inventory differ");
@@ -524,11 +537,11 @@ impl MtpCache<'_> {
         queued
     }
     pub(crate) fn page_bytes(&self) -> usize { self.0.borrow().layout.bytes() }
-    /// The BF16 K|V rows (beside each page's hidden sidecar) a prefix snapshot retains.
+    /// The K|V rows (beside each page's hidden sidecar) a prefix snapshot retains.
     pub(crate) fn draft_records(&self) -> cuteafd_core::DraftRecords {
         let mtp = self.0.borrow();
         cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp,
-            cuteafd_core::KvRecords::gqa_rows(GqaRowKvLayout::Bf16, mtp.cfg.kv_heads, mtp.cfg.head_dim))
+            cuteafd_core::KvRecords::gqa_rows(mtp.programs.kv_format, mtp.cfg.kv_heads, mtp.cfg.head_dim))
     }
     pub(crate) fn page_segments(&self, page: DraftPageId) -> Result<Vec<DeviceRange>> {
         let mtp = self.0.borrow();
@@ -630,13 +643,15 @@ pub(crate) fn oracle<'a>(args: &super::super::GoldenArgs, library: &'a NativeLib
     let ref_best = payload.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>();
     let reader = WeightReader { library, checkpoint };
     let format = format(&reader)?;
-    let admitted = DensePrograms::new(cfg, programs, GqaRowKvLayout::Bf16, format)?;
+    let kv_cache: GqaRowKvLayout = cuteafd_core::PhysicalKvLayout::resolve(
+        cuteafd_core::PhysicalKvLayout::format(args.draft_kv_cache))?;
+    let admitted = DensePrograms::new(cfg, programs, kv_cache, format)?;
     let fixed = fixed_bytes(&reader, cfg, format)?;
     // Target planes/scratch/head stay shared; each pooled page adds just one hidden sidecar.
-    let layout = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim), hidden_bytes: width };
+    let layout = PageLayout { record_bytes: kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim), hidden_bytes: width };
     let demand = DrafterBytes { owned: fixed + (HEAD_ROWS * width) as u64,
         pools: vec![(64 * layout.record_bytes) as u64, layout.hidden_bytes as u64],
-        ..DrafterBytes::native_mtp(checkpoint, cfg)? };
+        ..DrafterBytes::native_mtp(checkpoint, cfg, kv_cache)? };
     let mut engine = DenseEngine::with_prefix(library, programs, checkpoint, cfg.clone(), args.pool_tokens,
         Some(demand), 1, None, args.kv_cache, None, false, false)?;
     ensure!(engine.planes.scratch.bytes >= admitted.scratch_bytes, "MTP scratch exceeds shared target admission");
@@ -749,14 +764,16 @@ mod tests {
         let checkpoint = Checkpoint::open(&snapshot)?;
         let reader = WeightReader { library: &library, checkpoint: &checkpoint };
         let format = format(&reader)?;
-        let admitted = DensePrograms::new(&cfg, &programs, GqaRowKvLayout::Bf16, format)?;
+        let kv_cache: GqaRowKvLayout = std::env::var("CUTEAFD_DENSE_TEST_DRAFT_KV_CACHE")
+            .unwrap_or_else(|_| "bf16".into()).parse()?;
+        let admitted = DensePrograms::new(&cfg, &programs, kv_cache, format)?;
         let fixed = fixed_bytes(&reader, &cfg, format)?;
-        let layout = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim),
+        let layout = PageLayout { record_bytes: kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim),
             hidden_bytes: cfg.hidden * 2 };
         let engine = RefCell::new(DenseEngine::with_prefix(&library, &programs, &checkpoint, cfg.clone(),
             Some(262144), Some(DrafterBytes { owned: fixed + (HEAD_ROWS * layout.hidden_bytes) as u64,
                 pools: vec![(64 * layout.record_bytes) as u64, layout.hidden_bytes as u64],
-                ..DrafterBytes::native_mtp(&checkpoint, &cfg)? }), 2,
+                ..DrafterBytes::native_mtp(&checkpoint, &cfg, kv_cache)? }), 2,
             Some(crate::shared::prefix::MarkRule { lanes: 2, entries: 2, budget_bytes: 1 << 30, host: false }),
             std::env::var("CUTEAFD_DENSE_TEST_KV_CACHE").unwrap_or_else(|_| "fp8".into()).parse()?, None, false, false)?);
         let mut mtp = Mtp::load(&engine.borrow(), &reader, format, admitted, fixed)?;
@@ -896,9 +913,19 @@ mod tests {
 
     #[test]
     fn sidecar_budget_is_one_bf16_hidden_row_per_native_page() {
-        let layout = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(4, 256), hidden_bytes: 5120 * 2 };
-        assert_eq!(layout.bytes(), 64 * 4096 + 10240);
-        assert_eq!(layout.bytes() * 4096, 1_115_684_864);
+        let bf16 = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(4, 256), hidden_bytes: 5120 * 2 };
+        let fp8 = PageLayout { record_bytes: GqaRowKvLayout::Fp8.record_bytes(4, 256), hidden_bytes: 5120 * 2 };
+        assert_eq!(bf16.bytes(), 64 * 4096 + 10240);
+        assert_eq!(bf16.bytes() * 4096, 1_115_684_864);
+        assert_eq!(fp8.bytes(), 64 * 2080 + 10240);
+        assert_eq!((bf16.bytes() - fp8.bytes()) * 4096, 528_482_304);
+        let cfg = Qwen35Config { hidden: 5120, intermediate: 17408, vocab: 248320,
+            attention: vec![HybridAttention::Full], heads: 24, kv_heads: 4, head_dim: 256,
+            gdn: cuteafd_loader::families::qwen::GdnGeometry { key_heads: 16, value_heads: 48, key_dim: 128,
+                value_dim: 128, conv_kernel: 4, output_gate: cuteafd_loader::families::qwen::GdnOutputGate::Silu },
+            rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 1, tied_embeddings: false };
+        assert_ne!(mtp_layout_identity(&cfg, GqaRowKvLayout::Bf16, bf16, 262144),
+            mtp_layout_identity(&cfg, GqaRowKvLayout::Fp8, fp8, 262144));
     }
 
     #[test]

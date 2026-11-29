@@ -39,6 +39,9 @@ pub(crate) struct ServeArgs {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
         num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub dspark: bool,
+    /// `DRAFT_KV_CACHE`: bundled DSpark drafter KV ring format.
+    #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[command(flatten)] pub draft_length: crate::shared::draft::length::DraftLength,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
         num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -156,7 +159,8 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 onboard: worker_args.rtx_expert_layers.resolve(cfg.moe.iter().filter(|&&moe| moe).count()),
                 prefix: &worker_args.prefix, decode_graphs: worker_args.decode_graphs, expert_usage: worker_args.expert_usage,
                 usage_reader: worker_args.expert_usage_reader.clone(),
-                resident_weights: crate::shared::memory::budget::resident_weight_limit(),draft:worker_args.dspark })?;
+                resident_weights: crate::shared::memory::budget::resident_weight_limit(),
+                draft: worker_args.dspark, draft_kv_cache: worker_args.draft_kv_cache })?;
             if loaded.owners.storage.draft_prefix.is_some() {
                 let physical = std::iter::once(worker_args.device).chain(worker_args.split_device).collect::<Vec<_>>();
                 crate::shared::draft::report::publish(drafter_report(&physical, &loaded.admitted.solved)?);

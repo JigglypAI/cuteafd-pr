@@ -85,7 +85,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             opts.physical_sms.unwrap_or(crate::placement::ArchContext::for_device("sm_120",
                 cards.last().map_or(96 << 30,|card| card.physical_bytes)).sms) as usize,
             opts.prefix_entries("minimax_m3") as usize,opts.mimo_prefix_mark_bytes,
-            opts.host_cache_bytes != Some(0), opts.decode_rows as usize) {
+            opts.host_cache_bytes != Some(0), opts.decode_rows as usize, opts.minimax_draft_kv) {
             Ok(layout) => Some(layout),
             Err(error) => { report.refuse_placement(format!("MiniMax bundled DSpark inventory refused: {error:#}"),
                 "Supply the bundled dspark/config.json and native safetensors headers.");return empty(notes); }

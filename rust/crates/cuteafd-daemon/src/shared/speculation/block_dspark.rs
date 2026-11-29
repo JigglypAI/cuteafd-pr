@@ -752,13 +752,14 @@ impl<'a> DsparkDrafter<'a> {
     pub fn load_native_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>,
         target_projection: super::dflash::TargetProjection, snapshot: &Path, stream: *mut c_void,
         slots: usize, max_sequences: usize, mask_row: Vec<u8>, rope: CuteafdDeviceBuffer, positions: usize,
+        kv_cache: cuteafd_core::GqaPlaneKvLayout,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<crate::shared::memory::device::Allocation<'a>>) -> Result<Self> {
         let cfg = DsparkConfig::read(snapshot)?;
         let capacity = cfg.window.context("native block drafter requires a declared sliding window")?;
         Self::load_backbone_with(library, programs, target_projection, snapshot, HashMap::new(), stream,
             slots, max_sequences, mask_row, GlmDraftRepresentation::Bf16Only, fp8_linear::Fp8Scales::Pow2,
             fp8_linear::Fp8Rows::W8a16, capacity, slots.checked_mul(capacity).context("native draft capacity overflow")?,
-            cuteafd_core::GqaPlaneKvLayout::Bf16, Some((rope,positions)), &mut allocate)
+            kv_cache, Some((rope,positions)), &mut allocate)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -894,7 +895,7 @@ impl<'a> DsparkDrafter<'a> {
                 use std::hash::{Hash, Hasher};
                 let mut identity = std::collections::hash_map::DefaultHasher::new();
                 (context_capacity, cfg.hidden, cfg.layers, cfg.kv_heads, cfg.head_dim,
-                    &cfg.taps, cache_layout.record_bytes).hash(&mut identity);
+                    &cfg.taps, kv_cache, cache_layout.record_bytes).hash(&mut identity);
                 let mut state = PagedState {
                     pool: cuteafd_engine::prefix::DraftPagePool::new(target_tokens, slots,
                         context_capacity, identity.finish())?, bindings: vec![None; slots] };
@@ -1219,26 +1220,36 @@ impl<'a> DsparkDrafter<'a> {
                 if let Some(native) = &self.native {
                     native.rope(&self.cfg,self.context_kv.buffer,layer.q_norm.buffer,layer.k_norm.buffer,
                         self.context_positions.buffer,CuteafdDeviceBuffer::default(),native.gate.buffer,native.up.buffer,n,true,s)?;
-                    let row_bytes = kv * 2;
-                    for group in groups.values() {
-                        let mut offset = 0;
-                        while offset < group.len() {
-                            let begin = group[offset];
-                            let mut count = 1;
-                            while offset + count < group.len() {
-                                let next = group[offset + count];
-                                if next.tap_row != begin.tap_row + count || next.position != begin.position + count
-                                    || (begin.position % self.context_capacity) + count >= self.context_capacity { break; }
-                                count += 1;
+                    match self.kv_cache {
+                        cuteafd_core::GqaPlaneKvLayout::Bf16 => {
+                            let row_bytes = kv * 2;
+                            for group in groups.values() {
+                                let mut offset = 0;
+                                while offset < group.len() {
+                                    let begin = group[offset];
+                                    let mut count = 1;
+                                    while offset + count < group.len() {
+                                        let next = group[offset + count];
+                                        if next.tap_row != begin.tap_row + count || next.position != begin.position + count
+                                            || (begin.position % self.context_capacity) + count >= self.context_capacity { break; }
+                                        count += 1;
+                                    }
+                                    let source = (begin.tap_row - first) * row_bytes;
+                                    let destination = usize::try_from(self.cfg.context_row(begin.slot,begin.position,self.slots,self.context_capacity)?)? * row_bytes;
+                                    for (src,dst) in [(&native.gate,&layer.k_ring),(&native.up,&layer.v_ring)] {
+                                        let from = CuteafdDeviceBuffer { ptr:at(src,source),bytes:count * row_bytes,..src.buffer };
+                                        let to = CuteafdDeviceBuffer { ptr:at(dst,destination),bytes:count * row_bytes,..dst.buffer };
+                                        self.library.copy_d2d_async(to,from,count * row_bytes,s)?;
+                                    }
+                                    offset += count;
+                                }
                             }
-                            let source = (begin.tap_row - first) * row_bytes;
-                            let destination = usize::try_from(self.cfg.context_row(begin.slot,begin.position,self.slots,self.context_capacity)?)? * row_bytes;
-                            for (src,dst) in [(&native.gate,&layer.k_ring),(&native.up,&layer.v_ring)] {
-                                let from = CuteafdDeviceBuffer { ptr:at(src,source),bytes:count * row_bytes,..src.buffer };
-                                let to = CuteafdDeviceBuffer { ptr:at(dst,destination),bytes:count * row_bytes,..dst.buffer };
-                                self.library.copy_d2d_async(to,from,count * row_bytes,s)?;
-                            }
-                            offset += count;
+                        }
+                        cuteafd_core::GqaPlaneKvLayout::Fp8 => {
+                            self.library.block_dspark_kv_pack_fp8(
+                                native.gate.buffer.ptr, native.up.buffer.ptr, self.context_slots.buffer.ptr,
+                                layer.k_ring.buffer.ptr, layer.v_ring.buffer.ptr,
+                                n, self.cfg.kv_heads, self.cfg.head_dim, s)?;
                         }
                     }
                 } else {
@@ -2475,7 +2486,7 @@ mod tests {
             "window-oracle", requests)?, ArenaTag::drafter_weights("window-oracle"))?;
         let drafter = device.run(|| DsparkDrafter::load_native_with(&library, &programs,
             super::super::dflash::TargetProjection::Bf16, &snapshot, stream.raw,
-            1, 1, vec![0; cfg.hidden * 2], rope.buffer, positions,
+            1, 1, vec![0; cfg.hidden * 2], rope.buffer, positions, cuteafd_core::GqaPlaneKvLayout::Bf16,
             |id, name, bytes| { ensure!(id == device.id, "oracle device"); arena.view(name, bytes) }))?;
         let planes = drafter.window_planes(0)?;
         let marks = WindowSnapshots::new(&stream, planes.iter().map(|plane| plane.bytes).collect(), 2)?;

@@ -219,10 +219,13 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
         let draft = crate::formats::block_dspark::BlockDsparkConfig::from_json(&config)?;
         ensure!(draft.hidden == cfg.hidden && draft.vocab == cfg.vocab && draft.taps.iter().all(|&layer| layer < cfg.attention.len()),
             "dense dSpark checkpoint differs from target geometry");
-        qwen3_5::DrafterBytes::block_dspark(snapshot, &config, slots, sms as u64, cfg.max_context)
+        qwen3_5::DrafterBytes::block_dspark(snapshot, &config, slots, sms as u64, cfg.max_context,
+            options.dense_qwen_draft_kv)
     }).transpose()?;
     let drafter = if options.dense_qwen_mtp {
-        Some(qwen3_5::DrafterBytes::native_mtp(input.checkpoint(), cfg)?)
+        use cuteafd_core::PhysicalKvLayout;
+        let mtp_kv = cuteafd_core::GqaRowKvLayout::resolve(options.dense_qwen_draft_kv.format())?;
+        Some(qwen3_5::DrafterBytes::native_mtp(input.checkpoint(), cfg, mtp_kv)?)
     } else { drafter };
     let host = crate::plan::layout::recipe_host_memory(options)?;
     let mut budgets = qwen3_5::forecast_budgets(physical, capacity, set.module_bytes(), host)?;

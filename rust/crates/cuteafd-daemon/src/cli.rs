@@ -1108,6 +1108,31 @@ mod tests {
                 assert_eq!(actual, expected, "{command}");
             }
         }
+        // Dense Qwen and MiniMax bundled dSpark default to BF16 and accept explicit FP8, failing closed otherwise.
+        for (flags, expected) in [(vec![], GqaPlaneKvLayout::Bf16),
+            (vec!["--draft-kv-cache", "bf16"], GqaPlaneKvLayout::Bf16),
+            (vec!["--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8)] {
+            for command in ["serve-qwen35", "qwen35-golden", "serve-minimax"] {
+                let parsed = super::Cli::try_parse_from(
+                    ["cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so"]
+                        .into_iter().chain(flags.iter().copied())).unwrap();
+                let actual = match parsed.command {
+                    super::Commands::ServeQwen35(args) => args.draft_kv_cache,
+                    super::Commands::Qwen35Golden(args) => args.draft_kv_cache,
+                    super::Commands::ServeMinimax(args) => args.draft_kv_cache,
+                    _ => panic!("expected dense/minimax command"),
+                };
+                assert_eq!(actual, expected, "{command}");
+            }
+        }
+        for command in ["serve-qwen35", "qwen35-golden", "serve-minimax", "serve-glm"] {
+            for bad in ["int8", "i8", "i4", "fp8:fp8"] {
+                assert!(super::Cli::try_parse_from([
+                    "cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so",
+                    "--draft-kv-cache", bad
+                ]).is_err(), "{command} {bad}");
+            }
+        }
     }
 
     #[test]

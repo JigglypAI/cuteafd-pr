@@ -136,7 +136,7 @@ fn native_dspark_high_concurrency_admits_and_matches_anchor_only_inventory() {
     use crate::families::glm5::draft_representation::GlmDraftRepresentation;
     let arena = crate::serving_capacity::WeightArenaLayout::new("qwen3_5/dspark/gpu0",
         crate::formats::block_dspark::block_dspark_arena_requests(draft.path(), GlmDraftRepresentation::Bf16Only).unwrap()).unwrap();
-    let charge = DrafterBytes::block_dspark(draft.path(), &config, 17, 142, 262144).unwrap();
+    let charge = DrafterBytes::block_dspark(draft.path(), &config, 17, 142, 262144, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
     assert_eq!(charge.weight_arena, Some(("qwen3_5/dspark/gpu0", arena.bytes() as u64)));
     assert_eq!(charge.weights.0, arena.payload_bytes() as u64);
     let checkpoint = plan::Checkpoint::open(dir.path()).unwrap();
@@ -167,7 +167,86 @@ fn native_dspark_high_concurrency_admits_and_matches_anchor_only_inventory() {
     }
     let missing = tensors.into_iter().filter(|(name, _, _)| name != "layers.0.self_attn.q_proj.weight").collect::<Vec<_>>();
     crate::plan::testing::write_safetensors(&draft.path().join("model.safetensors"), &missing);
-    assert!(DrafterBytes::block_dspark(draft.path(), &config, 17, 142, 262144).is_err());
+    assert!(DrafterBytes::block_dspark(draft.path(), &config, 17, 142, 262144, cuteafd_core::GqaPlaneKvLayout::Bf16).is_err());
+}
+
+#[test]
+fn qwen38_dspark_and_mtp_fp8_admission_savings_and_format_fail_closed() {
+    use crate::placement::families::qwen3_5::DrafterBytes;
+    use cuteafd_core::{GqaPlaneKvLayout, GqaRowKvLayout};
+
+    // Qwen 3.8 DSpark release geometry: 5 layers, 8 KV heads, head_dim 128, 262,144 pool tokens (4096 pages).
+    let draft = tempfile::tempdir().unwrap();
+    let config = json!({"architectures":["DSparkDraftModel"], "hidden_size":5120,
+        "intermediate_size":12288,"num_hidden_layers":5,"num_attention_heads":32,
+        "num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-6,
+        "rope_parameters":{"rope_type":"default","rope_theta":10000.0},
+        "vocab_size":64,"hidden_act":"silu","layer_types":vec!["full_attention"; 5],
+        "sliding_window":null,"block_size":7,"markov_rank":256,"markov_head_type":"vanilla",
+        "enable_confidence_head":true,"confidence_head_with_markov":true,
+        "dflash_config":{"projector_type":"dspark","mask_token_id":63,"target_layer_ids":[0,1,2,3,4]}});
+    std::fs::write(draft.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    let cfg = crate::formats::block_dspark::BlockDsparkConfig::from_json(&config).unwrap();
+    let tensors = std::cell::RefCell::new(Vec::new());
+    crate::formats::block_dspark::block_dspark_weight_recipe(&cfg,
+        |name, shape| { tensors.borrow_mut().push(t(name, "BF16", shape)); Ok::<_, ()>(()) },
+        |parts, cols| { for (name, rows) in parts { tensors.borrow_mut().push(t(*name, "BF16", &[*rows, cols])); } Ok(()) }).unwrap();
+    crate::plan::testing::write_safetensors(&draft.path().join("model.safetensors"), &tensors.into_inner());
+
+    let bf16 = DrafterBytes::block_dspark(draft.path(), &config, 16, 188, 262144, GqaPlaneKvLayout::Bf16).unwrap();
+    let fp8 = DrafterBytes::block_dspark(draft.path(), &config, 16, 188, 262144, GqaPlaneKvLayout::Fp8).unwrap();
+    let pages: u64 = 262144 / 64;
+    let bf16_pool_bytes: u64 = bf16.pools.iter().sum::<u64>() * pages;
+    let fp8_pool_bytes: u64 = fp8.pools.iter().sum::<u64>() * pages;
+    // 5 layers * 2 planes * 262144 * (2048 - 1056) = 2,600,468,480 B (~2.42 GiB saved).
+    assert_eq!(bf16_pool_bytes, 5 * 2 * 262144 * 2048);
+    assert_eq!(fp8_pool_bytes, 5 * 2 * 262144 * 1056);
+    assert_eq!(bf16_pool_bytes - fp8_pool_bytes, 2_600_468_480);
+    assert_eq!(bf16.weights, fp8.weights);
+
+    // Native MTP (4 KV heads, head_dim 256, hidden 5120): 64 * (4096 - 2080) = 129,024 B/page saved.
+    let mtp_dir = tempfile::tempdir().unwrap();
+    let mtp_cfg = Qwen35Config { hidden: 5120, intermediate: 17408, vocab: 64,
+        attention: vec![crate::families::qwen::HybridAttention::Full], heads: 24, kv_heads: 4, head_dim: 256,
+        gdn: crate::families::qwen::GdnGeometry { key_heads: 16, value_heads: 48, key_dim: 128, value_dim: 128,
+            conv_kernel: 4, output_gate: crate::families::qwen::GdnOutputGate::Silu },
+        rope_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6, max_context: 262144, mtp_layers: 1, tied_embeddings: false };
+    let mut mtp_tensors = Vec::new();
+    for (name, shape) in [
+        ("mtp.layers.0.input_layernorm.weight", vec![5120]),
+        ("mtp.layers.0.post_attention_layernorm.weight", vec![5120]),
+        ("mtp.layers.0.mlp.down_proj.weight", vec![5120, 17408]),
+        ("mtp.layers.0.mlp.gate_proj.weight", vec![17408, 5120]),
+        ("mtp.layers.0.mlp.up_proj.weight", vec![17408, 5120]),
+        ("mtp.layers.0.self_attn.q_proj.weight", vec![2 * 24 * 256, 5120]),
+        ("mtp.layers.0.self_attn.k_proj.weight", vec![4 * 256, 5120]),
+        ("mtp.layers.0.self_attn.v_proj.weight", vec![4 * 256, 5120]),
+        ("mtp.layers.0.self_attn.q_norm.weight", vec![256]),
+        ("mtp.layers.0.self_attn.k_norm.weight", vec![256]),
+        ("mtp.layers.0.self_attn.o_proj.weight", vec![5120, 24 * 256]),
+        ("mtp.fc.weight", vec![5120, 2 * 5120]),
+        ("mtp.norm.weight", vec![5120]),
+        ("mtp.pre_fc_norm_hidden.weight", vec![5120]),
+        ("mtp.pre_fc_norm_embedding.weight", vec![5120]),
+    ] {
+        mtp_tensors.push(t(name, "BF16", &shape));
+    }
+    std::fs::write(mtp_dir.path().join("config.json"), b"{}").unwrap();
+    crate::plan::testing::write_safetensors(&mtp_dir.path().join("model.safetensors"), &mtp_tensors);
+    let mtp_ckpt = plan::Checkpoint::open(mtp_dir.path()).unwrap();
+    let mtp_bf16 = DrafterBytes::native_mtp(&mtp_ckpt, &mtp_cfg, GqaRowKvLayout::Bf16).unwrap();
+    let mtp_fp8 = DrafterBytes::native_mtp(&mtp_ckpt, &mtp_cfg, GqaRowKvLayout::Fp8).unwrap();
+    assert_eq!(mtp_bf16.pools, vec![64 * 4096, 5120 * 2]);
+    assert_eq!(mtp_fp8.pools, vec![64 * 2080, 5120 * 2]);
+    assert_eq!((mtp_bf16.pools[0] - mtp_fp8.pools[0]) * pages, 528_482_304);
+    assert_eq!(mtp_bf16.weights, mtp_fp8.weights);
+    drop(mtp_dir);
+
+    // Unsupported formats fail closed before reaching admission.
+    for bad in ["int8", "i8", "i4"] {
+        assert!(bad.parse::<GqaPlaneKvLayout>().is_err(), "{bad} must fail closed");
+        assert!(bad.parse::<GqaRowKvLayout>().is_err(), "{bad} must fail closed");
+    }
 }
 
 #[test]

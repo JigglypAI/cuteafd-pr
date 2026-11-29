@@ -550,6 +550,9 @@ pub(crate) struct ServeArgs {
     /// `GQA_KV_CACHE`: full-attention KV storage only; GDN recurrence remains FP32.
     #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     pub kv_cache: cuteafd_core::GqaRowKvLayout,
+    /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format.
+    #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Bound packed rows to the singleton arithmetic route for exact validation.
     #[arg(long, value_enum, default_value_t = crate::shared::prefill_packing::PackingMode::default())]
     pub prefill_packing: crate::shared::prefill_packing::PackingMode,
@@ -618,12 +621,16 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
             let lanes = usize::from(engine_args.max_sequences);
             let slots = cuteafd_core::concurrency::state_slots(lanes as u64) as usize;
             let reader = crate::shared::qwen::weights::WeightReader { library: &library, checkpoint: &checkpoint };
-            let mtp_admission = (engine_args.mtp > 0).then(|| super::engine::mtp::Admission::new(
-                &reader, &header.config, &programs)).transpose()?;
+            let mtp_admission = (engine_args.mtp > 0).then(|| {
+                let mtp_kv: cuteafd_core::GqaRowKvLayout = cuteafd_core::PhysicalKvLayout::resolve(
+                    cuteafd_core::PhysicalKvLayout::format(engine_args.draft_kv_cache))?;
+                super::engine::mtp::Admission::new(&reader, &header.config, &programs, mtp_kv)
+            }).transpose()?;
             let draft_config = engine_args.draft.as_ref().map(|snapshot| {
                 block_dspark::check_checkpoint(snapshot, header.config.hidden, header.config.vocab, header.config.attention.len())?;
                 let config = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
-                super::engine::DrafterBytes::block_dspark(snapshot, &config, lanes, library.sm_count()? as u64, header.config.max_context)
+                super::engine::DrafterBytes::block_dspark(snapshot, &config, lanes, library.sm_count()? as u64,
+                    header.config.max_context, engine_args.draft_kv_cache)
             }).transpose()?;
             let startup_audit = crate::shared::inventory::startup_probe_enabled()
                 .then(cuteafd_ffi::memory_ledger::AllocationAudit::begin);
@@ -641,7 +648,8 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
                 let target = engine.borrow();
                 let config = block_dspark::DsparkConfig::read(snapshot)?;
                 let mask = target.token_embedding().host_rows(&[config.mask_token])?;
-                let draft = Rc::new(super::dspark::load_drafter(&target, &programs, snapshot, lanes, mask)?);
+                let draft = Rc::new(super::dspark::load_drafter(&target, &programs, snapshot, lanes, mask,
+                    engine_args.draft_kv_cache)?);
                 draft.prepare_workspace()?;
                 let depth = config.drafts();
                 backend.drafter = Some(draft);
@@ -908,8 +916,10 @@ mod tests {
         let cfg = Qwen35Config::read(&snapshot)?;
         let checkpoint = Checkpoint::open(&snapshot)?;
         let config = serde_json::from_slice(&std::fs::read(draft_snapshot.join("config.json"))?)?;
+        let draft_kv: cuteafd_core::GqaPlaneKvLayout = std::env::var("CUTEAFD_DENSE_TEST_DRAFT_KV_CACHE")
+            .unwrap_or_else(|_| "bf16".into()).parse()?;
         let bytes = super::super::engine::DrafterBytes::block_dspark(&draft_snapshot, &config, 4,
-            library.sm_count()? as u64, cfg.max_context)?;
+            library.sm_count()? as u64, cfg.max_context, draft_kv)?;
         let engine = RefCell::new(DenseEngine::with_prefix(&library, &programs, &checkpoint, cfg,
             Some(262144), Some(bytes), 4, Some(crate::shared::prefix::MarkRule {
                 lanes: 4, entries: 4, budget_bytes: 1 << 30, host: false }),
@@ -918,7 +928,7 @@ mod tests {
             let target = engine.borrow();
             let cfg = block_dspark::DsparkConfig::read(&draft_snapshot)?;
             let mask = target.token_embedding().host_rows(&[cfg.mask_token])?;
-            Rc::new(super::super::dspark::load_drafter(&target, &programs, &draft_snapshot, 4, mask)?)
+            Rc::new(super::super::dspark::load_drafter(&target, &programs, &draft_snapshot, 4, mask, draft_kv)?)
         };
         draft.prepare_workspace()?;
         let family = DensePrefix::with_draft(&engine, Some(draft.clone()))?;
@@ -941,7 +951,9 @@ mod tests {
         let cfg = Qwen35Config::read(&snapshot)?;
         let checkpoint = Checkpoint::open(&snapshot)?;
         let reader = crate::shared::qwen::weights::WeightReader { library: &library, checkpoint: &checkpoint };
-        let admission = Admission::new(&reader, &cfg, &programs)?;
+        let draft_kv: cuteafd_core::GqaRowKvLayout = std::env::var("CUTEAFD_DENSE_TEST_DRAFT_KV_CACHE")
+            .unwrap_or_else(|_| "bf16".into()).parse()?;
+        let admission = Admission::new(&reader, &cfg, &programs, draft_kv)?;
         let engine = RefCell::new(DenseEngine::with_prefix(&library, &programs, &checkpoint, cfg,
             Some(262144), Some(admission.bytes.clone()), 4, Some(crate::shared::prefix::MarkRule {
                 lanes: 4, entries: 4, budget_bytes: 1 << 30, host: false }),
