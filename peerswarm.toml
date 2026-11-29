@@ -61,6 +61,17 @@ idle_alert_mins = 25
 idle_util_threshold_pct = 10.0
 idle_alert_cooldown_mins = 60
 
+[summarizer]
+# Background fast-LLM condenser (DeepSeek v4 Flash, thinking disabled) for crisp mobile/dashboard
+# titles, subagent labels, comms summaries, and live Swarm Pulse (cached by content hash in SQLite).
+enabled = true
+api_base = "https://api.deepseek.com"
+model = "deepseek-v4-flash"
+api_key_env = "DEEPSEEK_API_KEY"
+api_key_file = "~/.config/cuteafd/secrets/deepseek.key"
+batch_per_tick = 4
+pulse_interval_secs = 90
+
 [github]
 enabled = true
 repo = "tpurtell/cuteafd"
