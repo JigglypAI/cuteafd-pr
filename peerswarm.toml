@@ -36,8 +36,9 @@ conserve_below_pct = 8.0
 failover_below_pct = 3.0
 auto_failover = true
 failover_cooldown_secs = 1800
-max_concurrent_wip_per_peer = 3
-max_pending_merges_before_throttle = 4
+max_concurrent_wip_per_peer = 6
+max_pending_merges_before_throttle = 6
+max_queued_hw_before_throttle = 4
 
 [dashboard]
 # Auto-launched alongside the swarm on LAN (strictly read-only web UI + telemetry collector)
