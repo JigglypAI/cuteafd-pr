@@ -19,10 +19,11 @@
 //!
 //! These are definitions only, and no family can select them yet: they are not
 //! [`PhysicalKvLayout`](super::PhysicalKvLayout)s, they parse from no launch
-//! value and deserialize from nothing, [`KvPrecision`](super::KvPrecision) names
-//! no `i4` or split component, and every [`KvFormatSet`](super::KvFormatSet)
-//! resolver returns one of the existing layout types. Launching `i8`/`i4`
-//! therefore fails closed exactly as before (MiMo keeps its legacy s8/g32 `i8`,
+//! value and deserialize from nothing. [`KvPrecision`](super::KvPrecision) spells
+//! `i8` and `i4` and the composite MLA/GQA values spell split components, but
+//! those are logical choices only: every [`KvFormatSet`](super::KvFormatSet)
+//! resolver returns one of the existing layout types, none of which stores `i4`
+//! or a split K:V. Launching `i8`/`i4` therefore fails closed (MiMo keeps its legacy s8/g32 `i8`,
 //! [`MimoKvLayout::I8`](super::MimoKvLayout::I8), which is a different
 //! record). A family gains one of these when its P3 lane wires the kernels and
 //! maps that family's launch value to it.

@@ -40,7 +40,9 @@ pub enum KvPrecision {
     /// 8-bit integer. Today only MiMo stores it ([`MimoKvLayout::I8`]: symmetric s8, FP32
     /// scale per 32 dims); every other cache refuses it until its layout lands.
     I8,
-    /// 4-bit integer. No cache stores it yet.
+    /// 4-bit integer: a logical launch spelling only. No [`PhysicalKvLayout`] stores it yet
+    /// (the v1 integer records in `int_format` are definitions no family selects), so every
+    /// resolver refuses it.
     I4,
 }
 

@@ -466,9 +466,10 @@ fn swa_follows(family: &str, swa: Option<cuteafd_core::KvPrecision>, default: cu
 /// that kind stores, or a non-default value for a fixed cache is refused, never ignored.
 fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     use cuteafd_core::{KvPrecision, PhysicalKvLayout};
-    // The launcher refuses an unknown key; a direct planner config must too, rather than
-    // plan the family default as if no KV cache had been named.
-    anyhow::ensure!(cfg.get("KV_CACHE").is_none_or(|v| v.is_empty()), "unknown configuration key KV_CACHE \
+    // The launcher refuses an unknown key whatever its value (an empty `KV_CACHE=` too); a
+    // direct planner config must too, rather than plan the family default as if no KV cache
+    // had been named.
+    anyhow::ensure!(cfg.get("KV_CACHE").is_none(), "unknown configuration key KV_CACHE \
         (KV caches are set with {MLA_KV_CACHE}, {GQA_KV_CACHE}, {SWA_KV_CACHE}, {DRAFT_KV_CACHE})");
     let set = cuteafd_core::KvFormatSet {
         mla: kv_choice(args.mla_kv_cache, MLA_KV_CACHE, cfg)?,
@@ -2261,13 +2262,15 @@ mod tests {
     fn unknown_kv_cache_config_key_is_refused_on_every_planner_path() {
         // `KV_CACHE` is an unknown key: refused, never ignored, so `KV_CACHE=bf16` cannot
         // quietly plan the family's FP8 default.
-        for family in ["qwen4", "kimi_k3", "mimo_v2", "glm5", "deepseek_v4"] {
-            let cfg = [("KV_CACHE".into(), "bf16".into())].into_iter().collect();
+        // An empty value is still the key, as the launcher reads it.
+        for (family, value) in ["qwen4", "kimi_k3", "mimo_v2", "glm5", "deepseek_v4"].into_iter()
+            .flat_map(|family| [(family, "bf16"), (family, "")]) {
+            let cfg = [("KV_CACHE".into(), value.into())].into_iter().collect();
             let error = format!("{:#}", resolve_family_config(&mut args(std::path::Path::new("/model"), 6, false), family, &cfg)
                 .unwrap_err());
             assert!(error.contains("unknown configuration key KV_CACHE") && error.contains("MLA_KV_CACHE")
                 && error.contains("GQA_KV_CACHE") && error.contains("SWA_KV_CACHE") && error.contains("DRAFT_KV_CACHE"),
-                "{family}: {error}");
+                "{family} KV_CACHE={value:?}: {error}");
         }
         // End to end through --config, on the settings-only and storage-only paths too.
         let dir = tempfile::tempdir().unwrap();
