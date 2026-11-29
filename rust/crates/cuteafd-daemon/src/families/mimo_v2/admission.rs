@@ -1390,8 +1390,11 @@ mod tests {
         .unwrap();
         assert_eq!(bytes, 2048);
         assert!(peer.iter().any(|n| n == "mimop_router_scores"));
+        assert!(peer.iter().any(|n| n == "mimop2_full_qkv_post_kvint8"));
+        assert!(peer.iter().any(|n| n == "mimop2_swa_qkv_post_kvint8"));
         assert!(peer.iter().all(|n| n == "mimop_router_scores"
-            || (n.starts_with("mimop2_") && n.ends_with("m4096"))));
+            || (n.starts_with("mimop2_") && n.ends_with("m4096"))
+            || n == "mimop2_full_qkv_post_kvint8" || n == "mimop2_swa_qkv_post_kvint8"));
     }
 
     #[test]
