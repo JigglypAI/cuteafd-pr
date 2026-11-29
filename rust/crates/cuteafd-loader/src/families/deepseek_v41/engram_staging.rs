@@ -1,12 +1,14 @@
 //! Bounded gathered native rows: a lookup in the layer's row cache, then a copy
 //! into the pinned upload staging. Rows the cache does not hold are read here
 //! (and cached when the class has room); rows another reader is filling are waited for.
+use super::engram_lookahead::{RemoteEngramRows, RemoteRowRead};
 use super::engram_prefetch::RowRead;
 use crate::formats::mapped_table::row_cache::{Lookup, Pins, RowClass};
 use crate::formats::mapped_table::{GatherMode, ReadPriority};
 use crate::{EngramEncoding, EngramTable};
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{EngramBatch, ENGRAM_ROWS};
+use cuteafd_core::{EngramBatch, ENGRAM_LAYERS, ENGRAM_ROWS};
+use std::sync::Mutex;
 
 enum StagingBytes {
     Host(Vec<u8>),
@@ -34,11 +36,22 @@ pub(crate) struct PreparedEngram {
     pending: Vec<(u32, usize, u64)>,
     /// Rows this gather reads itself (row-cache misses), with each one's cache
     /// slot when it reserved one and its canonical staging slot.
-    read: Option<(RowRead, Vec<(Option<u32>, usize)>)>,
+    read: Option<PendingRead>,
     rows: usize, layer: usize,
     /// The gather's read priority (layer 0's first-layer rank included).
     priority: ReadPriority,
     encoding: EngramEncoding, global_scale: f32,
+}
+/// The rows a gather reads itself, and where each one lands.
+///
+/// `Local` is the local read: the knob-off path, and the whole-batch fallback
+/// when the remote source is absent or every owner failed. `Remote` is the
+/// Spark-RAM read: the owners served these rows in memory, and a
+/// failed owner's rows are holes (`None`) that `finish` reads from the local table and
+/// fills in, so a dead owner costs only its own rows.
+pub(crate) enum PendingRead {
+    Local(RowRead, Vec<(Option<u32>, usize)>),
+    Remote { read: RemoteRowRead, targets: Vec<(Option<u32>, usize)>, ids: Vec<u64> },
 }
 /// Copy one cached row (weight bytes then scale bytes) into its canonical slot.
 fn place(weights: &mut [u8], scales: &mut [u8], scale_base: usize, encoding: EngramEncoding, slot: usize, row: &[u8]) {
@@ -127,6 +140,11 @@ impl EngramBatchStaging {
     /// Read each distinct table row once, in token order, then copy duplicates
     /// back to their canonical token/head slots using preallocated storage.
     /// Any failure invalidates the view; no eager table load is performed.
+    ///
+    /// This convenience wrapper has no remote row source, so it takes the local
+    /// local read path exactly as before the knob existed. The serving pipeline
+    /// submits through [`EngramGatherer`](crate::EngramGatherer), which passes
+    /// its installed source to [`Self::prepare`].
     pub fn gather(
         &mut self,
         table: &EngramTable,
@@ -139,8 +157,22 @@ impl EngramBatchStaging {
     }
     /// Look up every distinct row of the batches: copy published rows now,
     /// start reading the rows the cache lacks, and pin rows being filled elsewhere.
+    ///
+    /// This is the local-only entry point (no remote row source): the knob-off
+    /// path, byte-identical to before the remote arm existed.
     pub(crate) fn prepare(&mut self, table: &EngramTable, batches: &[&EngramBatch], layer_index: usize,
         priority: ReadPriority) -> Result<PreparedEngram> {
+        self.prepare_with_remote(table, batches, layer_index, priority, None)
+    }
+    /// [`Self::prepare`] with the coordinator's Spark-RAM row source.
+    ///
+    /// `remote` is `None` (the knob off) or the source installed on the gatherer.
+    /// `None` is byte-identical to the local-only path: no remote call, no extra
+    /// allocation, the same `start_read`. `Some` asks the owners for the miss
+    /// rows first; only a whole-batch failure falls back to `start_read`.
+    pub(crate) fn prepare_with_remote(&mut self, table: &EngramTable, batches: &[&EngramBatch],
+        layer_index: usize, priority: ReadPriority,
+        remote: Option<&Mutex<Box<dyn RemoteEngramRows>>>) -> Result<PreparedEngram> {
         self.ready = None;
         ensure!(
             !batches.is_empty() && batches.len() <= cuteafd_core::V41_MAX_REQUESTS,
@@ -225,8 +257,17 @@ impl EngramBatchStaging {
         let priority = if layer_index == 0 { priority.first() } else { priority };
         let read = if misses.is_empty() { None } else {
             let ids: Vec<u64> = misses.iter().map(|m| m.0).collect();
-            Some((table.start_read(&ids, priority, GatherMode::default())?,
-                misses.into_iter().map(|(_, cached, slot)| (cached, slot)).collect()))
+            let targets: Vec<(Option<u32>, usize)> =
+                misses.iter().map(|&(_, cached, slot)| (cached, slot)).collect();
+            // With a remote source installed, the demand gather reads
+            // the rows the look-ahead did not prefetch from Spark RAM. `None`
+            // (knob off, or every owner failed) is the byte-identical local read.
+            let layer = u8::try_from(ENGRAM_LAYERS[layer_index]).context("engram layer exceeds u8")?;
+            match table.start_read_window_remote(&ids, layer, remote)? {
+                Some(read) => Some(PendingRead::Remote { read, targets, ids }),
+                None => Some(PendingRead::Local(
+                    table.start_read(&ids, priority, GatherMode::default())?, targets)),
+            }
         };
         Ok(PreparedEngram { pins, pending, read, rows, layer: layer_index, priority, encoding,
             global_scale: table.global_scale() })
@@ -240,17 +281,44 @@ impl EngramBatchStaging {
         let (weights, rest) = self.payload.bytes_mut().split_at_mut(self.capacity * 24 * 256);
         let (scales, _) = rest.split_at_mut(self.capacity * 24 * 8);
         let (mut fallback, mut device) = (0, 0);
-        if let Some((mut read, targets)) = read {
-            read.finish(table)?;
-            fallback = targets.len();
-            device = read.misses();
-            let mut row = [0u8; 280];
-            pins.publish_all(targets.iter().enumerate().filter_map(|(i, (cached, _))| cached.map(|c| (c, read.row(i)))))?;
-            for (i, &(_, slot)) in targets.iter().enumerate() {
-                let [w, s] = read.row(i);
-                row[..w.len()].copy_from_slice(w);
-                row[w.len()..w.len() + s.len()].copy_from_slice(s);
-                place(weights, scales, scale_base, encoding, slot, &row[..w.len() + s.len()]);
+        if let Some(read) = read {
+            match read {
+                PendingRead::Local(mut read, targets) => {
+                    read.finish(table)?;
+                    fallback = targets.len();
+                    device = read.misses();
+                    let mut row = [0u8; 280];
+                    pins.publish_all(targets.iter().enumerate().filter_map(|(i, (cached, _))| cached.map(|c| (c, read.row(i)))))?;
+                    for (i, &(_, slot)) in targets.iter().enumerate() {
+                        let [w, s] = read.row(i);
+                        row[..w.len()].copy_from_slice(w);
+                        row[w.len()..w.len() + s.len()].copy_from_slice(s);
+                        place(weights, scales, scale_base, encoding, slot, &row[..w.len() + s.len()]);
+                    }
+                }
+                PendingRead::Remote { mut read, targets, ids } => {
+                    // A failed owner's rows are holes: read exactly those from
+                    // the local table and fill them in, so a dead owner costs only its own
+                    // rows. The holes are the fallback rows.
+                    let missing = read.missing();
+                    if !missing.is_empty() {
+                        let hole_ids: Vec<u64> = missing.iter().map(|&index| ids[index]).collect();
+                        let mut local = table.start_read(&hole_ids, priority, GatherMode::default())?;
+                        local.finish(table)?;
+                        let filled = (0..missing.len()).map(|index| local.row(index).concat()).collect();
+                        read.fill(filled).map_err(|error| anyhow::anyhow!("{error}"))?;
+                        fallback = missing.len();
+                        device = local.misses();
+                    }
+                    let mut row = [0u8; 280];
+                    pins.publish_all(targets.iter().enumerate().filter_map(|(i, (cached, _))| cached.map(|c| (c, read.row(i)))))?;
+                    for (i, &(_, slot)) in targets.iter().enumerate() {
+                        let [w, s] = read.row(i);
+                        row[..w.len()].copy_from_slice(w);
+                        row[w.len()..w.len() + s.len()].copy_from_slice(s);
+                        place(weights, scales, scale_base, encoding, slot, &row[..w.len() + s.len()]);
+                    }
+                }
             }
         }
         let mut failed = Vec::new();
@@ -318,7 +386,230 @@ impl EngramBatchStaging {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::families::deepseek_v41::engram_lookahead::EngramRemoteError;
     use std::os::unix::fs::FileExt;
+    use std::sync::Arc;
+
+    /// A fake Spark-RAM row source. It records every id it was asked
+    /// for and answers with a pattern that is deliberately DIFFERENT from the
+    /// local fixture's, so a test can tell a remote row from a local row.
+    struct FakeRows {
+        calls: Arc<Mutex<Vec<(Vec<u32>, u8)>>>,
+        /// Ids answered as holes (a failed owner's rows).
+        holes: Vec<u32>,
+        /// When set, the whole batch fails (every breaker open / fetch error).
+        fail: bool,
+    }
+    impl FakeRows {
+        fn new() -> (Self, Arc<Mutex<Vec<(Vec<u32>, u8)>>>) {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            (Self { calls: Arc::clone(&calls), holes: Vec::new(), fail: false }, calls)
+        }
+        fn remote_row(id: u32) -> Vec<u8> {
+            let mut row = vec![((id + 7) % 251) as u8; 256];
+            row.extend(std::iter::repeat_n(((id + 11) % 127) as u8, 8));
+            row
+        }
+    }
+    impl RemoteEngramRows for FakeRows {
+        fn fetch_rows(&mut self, ids: &[u32], layer: u8) -> Result<Vec<Vec<u8>>, EngramRemoteError> {
+            self.calls.lock().unwrap().push((ids.to_vec(), layer));
+            if self.fail { return Err(EngramRemoteError::Degraded); }
+            Ok(ids.iter().map(|&id| Self::remote_row(id)).collect())
+        }
+        fn fetch_rows_partial(&mut self, ids: &[u32], layer: u8)
+            -> Result<Vec<Option<Vec<u8>>>, EngramRemoteError> {
+            self.calls.lock().unwrap().push((ids.to_vec(), layer));
+            if self.fail { return Err(EngramRemoteError::Degraded); }
+            Ok(ids.iter().map(|&id| if self.holes.contains(&id) { None } else { Some(Self::remote_row(id)) }).collect())
+        }
+    }
+
+    /// A local fixture table whose row `id` is `[(id) % 251; 256]` weight and
+    /// `[(id) % 127; 8]` scale — distinct from [`FakeRows::remote_row`]. The
+    /// fixture files are returned so the mapping outlives the helper.
+    struct LocalFixture {
+        table: EngramTable,
+        batch: cuteafd_core::EngramBatch,
+        _files: (tempfile::NamedTempFile, tempfile::NamedTempFile),
+    }
+    fn local_table() -> Result<LocalFixture> {
+        let batch = cuteafd_core::EngramHistory::new(0)?.prepare(0, &[Some(7), None, Some(31)], 3)?;
+        let weights = tempfile::NamedTempFile::new()?;
+        let scales = tempfile::NamedTempFile::new()?;
+        weights.as_file().set_len(ENGRAM_ROWS[0] * 256)?;
+        scales.as_file().set_len(ENGRAM_ROWS[0] * 8)?;
+        for hashes in batch.hashes() {
+            for &address in &hashes[0] {
+                weights.as_file().write_all_at(&vec![(address % 251) as u8; 256], address * 256)?;
+                scales.as_file().write_all_at(&vec![(address % 127) as u8; 8], address * 8)?;
+            }
+        }
+        let map = |file: &tempfile::NamedTempFile, width| {
+            // SAFETY: the test retains immutable sparse files for every gather.
+            unsafe { crate::MappedTable::single(file.path(), 0, ENGRAM_ROWS[0],
+                crate::RowFormat::of(cuteafd_core::DType::U8, width)?) }
+        };
+        let table = EngramTable::new(map(&weights, 256)?, map(&scales, 8)?)?;
+        // A tiny row cache: these tests need a handful of rows, and the default
+        // 5,120-slot cache is a >128 KiB allocation that glibc serves with mmap,
+        // so freeing it returns pages to the OS and perturbs the process RSS that
+        // `a_mapped_segment_is_populated_at_open_so_serving_takes_no_major_faults`
+        // measures in this same (parallel) test process.
+        let mut table = table;
+        table.set_cache_shares([64, 64])?;
+        Ok(LocalFixture { table, batch, _files: (weights, scales) })
+    }
+
+    /// Demand-gather half: with a remote source installed, the rows
+    /// the row cache lacks are fetched from Spark RAM, not the local table. The staged
+    /// payload must carry the remote bytes and the source must be asked for
+    /// exactly the miss ids of the model layer (1 for layer index 0).
+    ///
+    /// FAIL before the wiring: `prepare` ignored `remote`, so the fake was never
+    /// called and the payload carried the local fixture's bytes.
+    #[test]
+    fn the_demand_gather_reads_cache_miss_rows_from_the_remote_source() -> Result<()> {
+        let LocalFixture { table, batch, _files } = local_table()?;
+        let (fake, calls) = FakeRows::new();
+        let remote = Mutex::new(Box::new(fake) as Box<dyn RemoteEngramRows>);
+        let mut staging = EngramBatchStaging::new(8)?;
+        let prepared = staging.prepare_with_remote(&table, &[&batch], 0, ReadPriority::Prefill, Some(&remote))?;
+        staging.finish(&table, prepared)?;
+        let view = staging.view()?;
+        // Every text row carries the remote pattern, not the local fixture's.
+        for token in [0usize, 2] {
+            for head in 0..24 {
+                let address = batch.hashes()[token][0][head];
+                let slot = token * 24 + head;
+                assert_eq!(&view.weights[slot * 256..(slot + 1) * 256],
+                    &FakeRows::remote_row(address as u32)[..256], "token {token} head {head} must come from Spark RAM");
+                assert_eq!(&view.scales[slot * 8..(slot + 1) * 8], &FakeRows::remote_row(address as u32)[256..]);
+            }
+        }
+        // The image row is zero/one, never fetched.
+        assert_eq!(view.text_mask[1], 0);
+        // The source was asked for exactly the distinct text rows, once, layer 1.
+        let mut expected: Vec<u32> = batch.hashes().iter().enumerate()
+            .filter(|(token, _)| *token != 1)
+            .flat_map(|(_, hashes)| hashes[0].iter().map(|&a| a as u32)).collect();
+        expected.sort_unstable(); expected.dedup();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "one fetch for the whole miss set");
+        let (ids, layer) = &calls[0];
+        assert_eq!(*layer, 1, "layer index 0 is model layer 1");
+        let mut got = ids.clone(); got.sort_unstable();
+        assert_eq!(got, expected, "the source is asked for exactly the miss ids");
+        Ok(())
+    }
+
+    /// A failed owner's rows are holes. Only those rows are read from
+    /// the local table; the rest still come from Spark RAM, and the fallback counter moves
+    /// by exactly the hole count so the counters stay honest.
+    ///
+    /// FAIL before the wiring: the whole batch was a local read, so the
+    /// non-hole rows carried the local pattern and the counter moved by every row.
+    #[test]
+    fn a_failed_owner_falls_back_to_the_local_table_for_only_its_rows() -> Result<()> {
+        let LocalFixture { table, batch, _files } = local_table()?;
+        let hole = batch.hashes()[0][0][0];
+        let (mut fake, _calls) = FakeRows::new();
+        fake.holes = vec![hole as u32];
+        let remote = Mutex::new(Box::new(fake) as Box<dyn RemoteEngramRows>);
+        let before = table.stats().stall_prefill_fallback_rows;
+        let mut staging = EngramBatchStaging::new(8)?;
+        let prepared = staging.prepare_with_remote(&table, &[&batch], 0, ReadPriority::Prefill, Some(&remote))?;
+        staging.finish(&table, prepared)?;
+        let view = staging.view()?;
+        // The hole's row is the local fixture's bytes.
+        assert_eq!(&view.weights[0..256], &vec![(hole % 251) as u8; 256][..], "the hole is read from the local table");
+        assert_eq!(&view.scales[0..8], &vec![(hole % 127) as u8; 8][..]);
+        // Every other text row is still the remote pattern.
+        let (head, other) = batch.hashes()[0][0].iter().enumerate()
+            .find(|(_, address)| **address != hole)
+            .map(|(head, &address)| (head, address))
+            .expect("a second distinct row");
+        assert_eq!(&view.weights[head * 256..(head + 1) * 256], &FakeRows::remote_row(other as u32)[..256],
+            "a healthy owner's rows still come from Spark RAM");
+        // Exactly one fallback row was counted.
+        assert_eq!(table.stats().stall_prefill_fallback_rows - before, 1,
+            "only the hole is a fallback row");
+        Ok(())
+    }
+
+    /// A whole-batch failure (every breaker open, or the fetch
+    /// errored) is the local read path exactly as without the knob — `None` from
+    /// `start_read_window_remote`, so `prepare` takes today's `start_read`.
+    #[test]
+    fn a_whole_batch_failure_reads_every_row_from_the_local_table() -> Result<()> {
+        let LocalFixture { table, batch, _files } = local_table()?;
+        let (mut fake, calls) = FakeRows::new();
+        fake.fail = true;
+        let remote = Mutex::new(Box::new(fake) as Box<dyn RemoteEngramRows>);
+        let mut staging = EngramBatchStaging::new(8)?;
+        let prepared = staging.prepare_with_remote(&table, &[&batch], 0, ReadPriority::Prefill, Some(&remote))?;
+        staging.finish(&table, prepared)?;
+        let view = staging.view()?;
+        let address = batch.hashes()[0][0][0];
+        assert_eq!(&view.weights[0..256], &vec![(address % 251) as u8; 256][..],
+            "a failed batch is read from the local table, not left as holes");
+        assert_eq!(calls.lock().unwrap().len(), 1, "the source was tried once");
+        Ok(())
+    }
+
+    /// The knob off is byte-identical to today. `remote = None` takes
+    /// the local path and never touches a source; the result equals the
+    /// convenience `gather()` wrapper, which also passes `None`.
+    #[test]
+    fn the_knob_off_demand_gather_is_byte_identical_to_the_local_path() -> Result<()> {
+        let LocalFixture { table, batch, _files } = local_table()?;
+        let mut with_none = EngramBatchStaging::new(8)?;
+        let prepared = with_none.prepare_with_remote(&table, &[&batch], 0, ReadPriority::Prefill, None)?;
+        with_none.finish(&table, prepared)?;
+        let none_view = with_none.view()?;
+        let mut wrapper = EngramBatchStaging::new(8)?;
+        let wrapper_view = wrapper.gather(&table, &[&batch], 0)?;
+        assert_eq!(none_view.weights, wrapper_view.weights);
+        assert_eq!(none_view.scales, wrapper_view.scales);
+        assert_eq!(none_view.text_mask, wrapper_view.text_mask);
+        // And the local fixture's bytes, not a remote pattern.
+        let address = batch.hashes()[0][0][0];
+        assert_eq!(&none_view.weights[0..256], &vec![(address % 251) as u8; 256][..]);
+        Ok(())
+    }
+
+    /// Wiring: the source installed on the gatherer reaches the job
+    /// the worker runs, so the serving pipeline's demand gather (not just a
+    /// direct `prepare` call) reads Spark RAM. This is the threading half; the
+    /// behavioural half is the three tests above.
+    #[test]
+    fn the_gatherer_threads_its_remote_source_into_the_job() -> Result<()> {
+        let LocalFixture { table, batch, _files } = local_table()?;
+        let batch = Arc::new(batch);
+        let (fake, calls) = FakeRows::new();
+        let remote: crate::SharedRemoteRows = Arc::new(Mutex::new(Box::new(fake) as Box<dyn RemoteEngramRows>));
+        let mut gatherer = crate::EngramGatherer::new(1, 8, EngramBatchStaging::storage_bytes(8)?)?;
+        gatherer.set_remote(Some(remote));
+        let mut ticket = gatherer.try_submit(Arc::new(table), &[Arc::clone(&batch)], 0)?
+            .expect("free staging slot");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let lease = loop {
+            match ticket.poll()? {
+                crate::EngramGatherPoll::Ready(lease) => break lease,
+                crate::EngramGatherPoll::Pending => {
+                    assert!(std::time::Instant::now() < deadline, "gather did not complete");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                crate::EngramGatherPoll::Cancelled => panic!("gather was cancelled"),
+            }
+        };
+        let view = lease.view()?;
+        let address = batch.hashes()[0][0][0];
+        assert_eq!(&view.weights[0..256], &FakeRows::remote_row(address as u32)[..256],
+            "the gatherer's job must carry the installed remote source");
+        assert_eq!(calls.lock().unwrap().len(), 1, "the source was asked once");
+        Ok(())
+    }
 
     #[test]
     fn staging_and_gather_jobs_cover_c33_c64_without_relaxing_row_capacity() -> Result<()> {

@@ -244,9 +244,24 @@ impl EngramPipeline {
     }
     /// Install the coordinator's remote row source ([`crate::EngramRemote::rows`]).
     /// `None` (the knob off) keeps the local read path and changes nothing.
+    ///
+    /// The source reaches **both** readers — the look-ahead (which
+    /// prefetches) and the demand gather (which reads what the look-ahead did
+    /// not). Without the second, every running prefill call's tokens and every
+    /// decode miss still read the local table at 1.66-1.74 ms per miss. Both gatherers
+    /// are uniquely owned here (the pipeline is not yet shared), so
+    /// `Arc::get_mut` must succeed; a shared gatherer is a wiring bug, not a
+    /// reason to silently skip the install.
     pub fn with_remote(mut self, remote: Option<crate::SharedRemoteRows>) -> Result<Self> {
-        if remote.is_some() {
-            self.lookahead = crate::EngramLookahead::with_remote(self.tables.clone(), self.shape.decode_lanes(), remote)?;
+        if let Some(remote) = remote {
+            self.lookahead = crate::EngramLookahead::with_remote(self.tables.clone(), self.shape.decode_lanes(),
+                Some(remote.clone()))?;
+            Arc::get_mut(&mut self.gatherer)
+                .context("engram gatherer is shared before with_remote")?
+                .set_remote(Some(remote.clone()));
+            Arc::get_mut(&mut self.decode_gatherer)
+                .context("engram decode gatherer is shared before with_remote")?
+                .set_remote(Some(remote));
         }
         Ok(self)
     }

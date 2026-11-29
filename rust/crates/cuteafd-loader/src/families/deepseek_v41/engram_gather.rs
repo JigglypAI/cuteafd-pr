@@ -117,6 +117,9 @@ pub struct EngramGatherJob {
     table: Arc<EngramTable>,
     layer: usize,
     batches: Vec<Arc<EngramBatch>>,
+    /// The coordinator's Spark-RAM row source; `None` (the knob off)
+    /// keeps the local-only demand gather byte-identical.
+    remote: Option<crate::SharedRemoteRows>,
 }
 
 /// A pinned gather source. After enqueue it is retained by the gatherer until
@@ -178,6 +181,9 @@ impl EngramGatherTicket {
 pub struct EngramGatherer {
     worker: TablePipeline<EngramBatchStaging, EngramGatherJob>,
     capacity: usize,
+    /// The coordinator's Spark-RAM row source, installed by
+    /// [`Self::set_remote`] before the gatherer is shared. `None` = local reads only.
+    remote: Option<crate::SharedRemoteRows>,
 }
 impl EngramGatherer {
     /// The slot pool bounds queued, in-flight and completed-but-unconsumed storage.
@@ -219,7 +225,7 @@ impl EngramGatherer {
             move |staging: &mut EngramBatchStaging, job: &EngramGatherJob| {
                 let started = Instant::now();
                 let batches: Vec<_> = job.batches.iter().map(Arc::as_ref).collect();
-                Ok((staging.prepare(&job.table, &batches, job.layer, priority)?, started))
+                Ok((staging.prepare_with_remote(&job.table, &batches, job.layer, priority, job.remote.as_deref())?, started))
             },
             |staging: &mut EngramBatchStaging, job: &EngramGatherJob, (prepared, started)| {
                 staging.finish(&job.table, prepared)?;
@@ -229,7 +235,14 @@ impl EngramGatherer {
                 Ok(())
             }, EngramBatchStaging::copy_ready)
         .context("starting engram gather worker")?;
-        Ok(Self { worker, capacity })
+        Ok(Self { worker, capacity, remote: None })
+    }
+    /// Install the coordinator's Spark-RAM row source so the demand
+    /// gather reads rows the look-ahead did not prefetch from Spark RAM instead
+    /// of the local table. Must be called before the gatherer is shared (`Arc::get_mut`).
+    /// `None` leaves the local-only path byte-identical.
+    pub fn set_remote(&mut self, remote: Option<crate::SharedRemoteRows>) {
+        self.remote = remote;
     }
     pub fn retain_copy(&self, lease: EngramGatherLease) {
         self.worker.retain_copy(lease.0);
@@ -277,7 +290,7 @@ impl EngramGatherer {
             table.weights().rows() == *ENGRAM_ROWS.get(layer).context("invalid engram layer")?,
             "engram gather table belongs to another layer"
         );
-        Ok(EngramGatherJob { table, layer, batches: batches.to_vec() })
+        Ok(EngramGatherJob { table, layer, batches: batches.to_vec(), remote: self.remote.clone() })
     }
 }
 
