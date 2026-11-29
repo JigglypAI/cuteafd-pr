@@ -250,6 +250,76 @@ fn qwen38_dspark_and_mtp_fp8_admission_savings_and_format_fail_closed() {
 }
 
 #[test]
+fn native_mtp_planner_validates_draft_kv_programs_and_shared_scratch() {
+    use cuteafd_core::{GqaPlaneKvLayout, GqaRowKvLayout};
+    let (dir, mut options, _, exports) = native_planner_fixture();
+    let mut raw = config(4096, 12288, 16, 32, 4);
+    raw["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    let mut weights = tensors(false);
+    for (name, shape) in [
+        ("mtp.layers.0.input_layernorm.weight", vec![4096]),
+        ("mtp.layers.0.post_attention_layernorm.weight", vec![4096]),
+        ("mtp.layers.0.mlp.down_proj.weight", vec![4096, 12288]),
+        ("mtp.layers.0.mlp.gate_proj.weight", vec![12288, 4096]),
+        ("mtp.layers.0.mlp.up_proj.weight", vec![12288, 4096]),
+        ("mtp.layers.0.self_attn.q_proj.weight", vec![8192, 4096]),
+        ("mtp.layers.0.self_attn.k_proj.weight", vec![1024, 4096]),
+        ("mtp.layers.0.self_attn.v_proj.weight", vec![1024, 4096]),
+        ("mtp.layers.0.self_attn.q_norm.weight", vec![256]),
+        ("mtp.layers.0.self_attn.k_norm.weight", vec![256]),
+        ("mtp.layers.0.self_attn.o_proj.weight", vec![4096, 4096]),
+        ("mtp.fc.weight", vec![4096, 8192]),
+        ("mtp.norm.weight", vec![4096]),
+        ("mtp.pre_fc_norm_hidden.weight", vec![4096]),
+        ("mtp.pre_fc_norm_embedding.weight", vec![4096]),
+    ] {
+        weights.push(t(name, "BF16", &shape));
+    }
+    write_snapshot(dir.path(), &raw, &weights, None);
+    let manifest = options.layout.as_ref().unwrap().workspace_manifest.clone().unwrap();
+    {
+        let layout = options.layout.as_mut().unwrap();
+        layout.dense_qwen_mtp = true;
+        layout.dense_qwen_kv = GqaRowKvLayout::Bf16;
+        layout.dense_qwen_draft_kv = GqaPlaneKvLayout::Fp8;
+    }
+
+    // (a) Missing MTP program variant for draft_kv_format fails closed at plan time
+    // even when every target KV program is present.
+    let mut missing = exports.clone();
+    missing["programs"].as_array_mut().unwrap()
+        .retain(|entry| entry["name"] != "qwen35_full_gqa_kv_fp8_m64");
+    std::fs::write(&manifest, serde_json::to_vec(&missing).unwrap()).unwrap();
+    let refused = plan::plan(dir.path(), &options).unwrap();
+    assert!(!refused.fits && !refused.native_serving_admitted, "{:?}", refused.hints);
+    assert!(refused.hints.iter().any(|hint| hint.what.contains("qwen35_full_gqa_kv_fp8_m64")
+        || hint.how.contains("qwen35_full_gqa_kv_fp8_m64")), "{:?}", refused.hints);
+
+    // (b) When draft_kv_format != target_kv_format and the MTP variant needs larger scratch,
+    // shared target scratch (`planes.6`) is sized to max(target_scratch, mtp_scratch).
+    let mut larger_mtp = exports.clone();
+    for entry in larger_mtp["programs"].as_array_mut().unwrap() {
+        if entry["name"] == "qwen35_full_gqa_kv_fp8_m64" {
+            entry["scratch_bytes_at_capacity"] = json!({"scratch": 65536});
+        }
+    }
+    std::fs::write(&manifest, serde_json::to_vec(&larger_mtp).unwrap()).unwrap();
+    let fp8_mtp = plan::plan(dir.path(), &options).unwrap();
+    assert!(fp8_mtp.fits && fp8_mtp.native_serving_admitted, "{:?}", fp8_mtp.hints);
+    let scratch_group_bytes = |report: &plan::PlanReport| -> u64 {
+        report.memory_layout.as_ref().unwrap().devices[0].items.iter()
+            .filter(|item| item.group == "native step planes and scratch")
+            .map(|item| item.bytes).sum()
+    };
+
+    // Matching target/MTP BF16 keeps target's 1024-byte scratch.
+    options.layout.as_mut().unwrap().dense_qwen_draft_kv = GqaPlaneKvLayout::Bf16;
+    let bf16_mtp = plan::plan(dir.path(), &options).unwrap();
+    assert!(bf16_mtp.fits && bf16_mtp.native_serving_admitted, "{:?}", bf16_mtp.hints);
+    assert_eq!(scratch_group_bytes(&fp8_mtp) - scratch_group_bytes(&bf16_mtp), 65536 - 1024);
+}
+
+#[test]
 fn native_planner_uses_export_contract_and_exact_dense_allocations() {
     let (dir, options, buffers, mut exports) = native_planner_fixture();
     let manifest = options.layout.as_ref().unwrap().workspace_manifest.as_ref().unwrap();

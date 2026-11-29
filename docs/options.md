@@ -948,7 +948,7 @@ The old `-HQA` checkpoints were withdrawn from Hugging Face. Historical results 
 | `GQA_KV_CACHE` | family default | `k[:v]`: `bf16`, `fp8`; MiMo `i8`, `bf16` | Main-model full-attention GQA layers (Qwen4, dense Qwen, Step-5, Muse, Inkling, MiMo, MiniMax). A bare value names both halves (`i8` is `i8:i8`); no split K:V layout exists yet. MiniMax fixes `fp8`. |
 | `SWA_KV_CACHE` | family default | one value | Main-model sliding-window layers only (Step-5, Muse, Inkling, Hy4-flash, MiMo); drafter windows follow `DRAFT_KV_CACHE`. MiMo selects its sliding and native-MTP rings independently (`i8` default, `bf16`, `fp8`). Step-5, Muse and Hy4-flash sliding layers store the full-attention format today, so the two keys must name the same value; Inkling local rings are fixed `bf16`. On Hy4-flash it names the MLA latent; the RoPE key follows `MLA_KV_CACHE`. |
 | `DRAFT_CONTEXT_WINDOW` | `0` | Nonnegative token count | Kimi K3.1 DSpark context override (other launcher families reject this key). Unset/0 preserves native attention (full context for Lithos K3.1 DSpark, trained window for Inferact); a positive value selects a window, e.g. 2048. It never changes target KV or target taps. |
-| `DRAFT_KV_CACHE` | family default | `bf16`, `fp8` (one value) | Drafter ring storage (GLM 5.3, GLM Flash, MiMo, Muse, Kimi GQA block dSpark and MLA DFlash2, Inkling, dense Qwen DSpark/MTP, MiniMax bundled dSpark). Every drafter selects BF16/FP8 independently of target KV and body weights; dense Qwen and MiniMax default `bf16` while other selectable drafters default `fp8`. Mistral Large 4's bundled `mtp_dspark` ring is fixed `fp8`. |
+| `DRAFT_KV_CACHE` | family default | `bf16`, `fp8` (one value) | Drafter ring storage (GLM 5.3, GLM Flash, MiMo, Muse, Kimi GQA block dSpark and MLA DFlash2, Inkling). Every selectable drafter chooses BF16/FP8 independently of target KV and body weights; default FP8. Mistral Large 4's bundled `mtp_dspark` ring is fixed `fp8`; dense Qwen (DSpark/MTP) and MiniMax (bundled dSpark) are fixed `bf16` until integrated FP8 serving qualification lands. |
 | `PREFIX_CACHE_ENTRIES` | `auto` | `auto`, non-negative | Snapshot entries; auto derives from context × concurrency. |
 | `PREFIX_CACHE_MARK_MIB` | unset | MiB | Recurrent/ring state retained per mark. |
 | `PREFIX_PARTIAL` | `off` | `on`, `off` | MiMo approximate partial reuse; off keeps exact restores only. V4.1 always uses its official bounded replay for partial divergence (approximate encoder SWA; 128 tokens, extended before overlapping images). Both pick the snapshot that leaves the fewest rows to prefill or replay; an exact restore wins a tie. A retained entry whose positional mark is gone restores by bounded replay from its own pages. Approximation is a label only (`ApproximateReplay`, `approximate_lineage_hits`), scoped to the replay's shared frontier: pages before it keep content identities and host dedup. Exact restores copy the retained state byte-exactly. Other families restore exact snapshot frontiers only and refuse `on`. |
@@ -1365,7 +1365,7 @@ has; `= KEY`: sliding-window layers that store that key's format today):
 | `MLA_KV_CACHE` | ✗ | ✗ | `fp8` (fixed) | `fp8` (fixed, NoPE) | ✗ | ✗ | ✗ | `fp8` (default), `bf16` | ✗ | ✗ | ✗ | ✗ | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ |
 | `GQA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16` | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | `fp8` (default), `bf16` | `bf16` (default), `fp8` (opt-in) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | `fp8` (fixed) |
 | `SWA_KV_CACHE` | ✗ | ✗ | ✗ | ✗ | `i8` (default), `bf16`, `fp8` | ✗ | ✗ | ✗ | = `GQA_KV_CACHE`: `fp8` (default), `bf16` | = `GQA_KV_CACHE`: `bf16` (default), `fp8` | `bf16` (fixed) | `bf16` (fixed) | = `MLA_KV_CACHE`: `fp8` (default), `bf16` | ✗ | ✗ |
-| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (fixed) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | `bf16` (default), `fp8` | `fp8` (default), `bf16` | ✗ | `fp8` (default), `bf16` | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | `bf16` (default), `fp8` |
+| `DRAFT_KV_CACHE` | ✗ | ✗ | `fp8` (default), `bf16`; ML4: `fp8` (fixed) | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | `bf16` (fixed) | `fp8` (default), `bf16` | ✗ | `fp8` (default), `bf16` | `fp8` (default), `bf16` | `fp8` (default), `bf16` | ✗ | ✗ | `bf16` (fixed) |
 
 Unset keys take the family default (there is no `auto`); a fixed cache accepts
 its own value spelled out and refuses any other. A value is exactly one of the listed
@@ -1382,8 +1382,9 @@ with per-token/per-head FP32 K/V scales on both full and sliding layers.
 Muse FP8 passes absolute fidelity but fails paired quality and C1 default bars;
 it remains opt-in (measurements in the performance-levers table). GLM families,
 Muse, MiMo, Kimi block dSpark and Inkling expose independent `DRAFT_KV_CACHE`
-(`fp8` default, `bf16`), and dense Qwen (DSpark/MTP) and MiniMax (bundled dSpark)
-expose `DRAFT_KV_CACHE` (`bf16` default, `fp8`); it never changes target KV.
+(`fp8` default, `bf16`); dense Qwen (DSpark/MTP) and MiniMax (bundled dSpark)
+fix `DRAFT_KV_CACHE=bf16` until integrated FP8 serving qualification lands. It
+never changes target KV.
 
 Inkling defaults to `GQA_KV_CACHE=fp8`; `bf16` is an explicit option for global layers. FP8 records hold 2,048 E4M3 payload bytes
 plus 16 FP32 per-token/head K/V scales: exactly 2,112 bytes per global layer

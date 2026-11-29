@@ -184,7 +184,7 @@ fn auto_pool_matches_the_declared_owners_and_never_shrinks_context() {
 fn drafter_owners_track_pages_and_lower_the_compiled_extent() {
     let (cfg, weights, buffers, arena) = fixture();
     let drafter = DrafterBytes { owned: 4096, weights: ResidentWeights(1024),
-        weight_arena: Some(("qwen3_5/mtp/gpu0", 1280)), scratch: 512, pools: vec![4096],
+        weight_arena: Some(("qwen3_5/mtp/gpu0", 1280)), scratch: 512, shared_scratch: 0, pools: vec![4096],
         workspace_requests: vec![2048, 1024], page_table_bytes: 0, landing: 0, staging: vec![],
         host_prefetch: 2_720_000_000, gemm_head: false };
     let mut input = facts(&cfg, &weights, &buffers, &arena);

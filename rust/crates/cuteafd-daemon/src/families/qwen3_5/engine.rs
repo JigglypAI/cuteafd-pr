@@ -182,7 +182,10 @@ impl<'a> DenseEngine<'a> {
             .context("dense prefix mark size overflow")?;
         let prefix_marks = prefix.map_or(0, |rule| rule.slots(mark_bytes));
         let prefix_bytes = prefix_marks.checked_mul(mark_bytes).context("dense prefix arena overflow")?;
-        let buffers = NativeBuffers::new(&cfg, admitted.scratch_bytes, slots, prefix_marks)?;
+        let shared_scratch = admitted.scratch_bytes.max(drafter.as_ref()
+            .map(|draft| usize::try_from(draft.shared_scratch).context("dense MTP shared scratch exceeds usize"))
+            .transpose()?.unwrap_or(0));
+        let buffers = NativeBuffers::new(&cfg, shared_scratch, slots, prefix_marks)?;
         ensure!(buffers.mark_bytes == mark_bytes && buffers.prefix == prefix_bytes,
             "dense native prefix admission differs from state layout");
         let logit_bytes = buffers.logits;
@@ -240,7 +243,7 @@ impl<'a> DenseEngine<'a> {
             1 + usize::from(peer_programs.is_some()))?;
         let mut local_cfg = cfg.clone();
         local_cfg.attention = cfg.attention.iter().zip(&owners).filter_map(|(&kind, &rank)| (rank == 0).then_some(kind)).collect();
-        let buffers = NativeBuffers::new(&local_cfg, admitted.scratch_bytes, slots, prefix_marks)?;
+        let buffers = NativeBuffers::new(&local_cfg, shared_scratch, slots, prefix_marks)?;
         let mut buffers = buffers;
         buffers.verify[2] = cfg.attention.len() * HEAD_ROWS * cfg.hidden * 2;
         let sizes = buffers.planes;
@@ -310,7 +313,7 @@ impl<'a> DenseEngine<'a> {
         let peer = peer_programs.map(|(device, programs)| {
             let mut peer_cfg = cfg.clone();
             peer_cfg.attention = cfg.attention.iter().zip(&owners).filter_map(|(&kind, &owner)| (owner == 1).then_some(kind)).collect();
-            let peer_buffers = NativeBuffers::new(&peer_cfg, admitted.scratch_bytes, slots, prefix_marks)?;
+            let peer_buffers = NativeBuffers::new(&peer_cfg, shared_scratch, slots, prefix_marks)?;
             dual::make_peer(device, programs, &cfg, &admitted, &peer_buffers, &homes, &stream, &owners, slots, decode_graphs)
         }).transpose()?;
         let prefix_arena = if prefix_bytes == 0 { None } else {

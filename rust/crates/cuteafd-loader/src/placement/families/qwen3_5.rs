@@ -24,6 +24,9 @@ pub struct DrafterBytes {
     /// The independently retired runtime arena; payload stays separate for workspace subtraction.
     pub weight_arena: Option<(&'static str, u64)>,
     pub scratch: u64,
+    /// Shared target-scratch floor required by native MTP programs (sizes target
+    /// `planes[6]`, not a separate allocation).
+    pub shared_scratch: u64,
     /// Per target-pool-page bytes of every shared-pool KV backing, one entry per
     /// cudaMalloc the drafter keeps: dSpark's two planes of every layer, or
     /// native MTP's records and hidden sidecars.
@@ -108,7 +111,7 @@ impl DrafterBytes {
             (4096 * cfg.hidden * 2) as u64, (64 * cfg.vocab * 4) as u64, 12];
         owned += workspace_requests.iter().sum::<u64>();
         let record = kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim);
-        Ok(Self { owned, weights, weight_arena: None, scratch: 0,
+        Ok(Self { owned, weights, weight_arena: None, scratch: 0, shared_scratch: 0,
             pools: vec![(64 * record) as u64, (cfg.hidden * 2) as u64],
             workspace_requests, page_table_bytes: 0, landing: 0, staging: vec![],
             host_prefetch: 0, gemm_head: false })
@@ -150,7 +153,7 @@ impl DrafterBytes {
             "dense dSpark workspace differs from the shared residency inventory");
         Ok(Self { owned: residency.owned.checked_sub(layout.full_bytes).ok_or_else(|| anyhow::anyhow!("draft inventory underflow"))?,
             weights: residency.weights, weight_arena: Some(("qwen3_5/dspark/gpu0", arena.bytes() as u64)),
-            scratch: residency.scratch, pools,
+            scratch: residency.scratch, shared_scratch: 0, pools,
             workspace_requests: requests, page_table_bytes: tables, landing: rows * 8,
             // The serving draft path uploads these destinations through
             // copy_h2d_ordered, which sizes each retained pinned staging to
@@ -534,6 +537,34 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram) -> Result<()> {
             "{}: missing or unaligned scratch admission", spec.name);
     }
     Ok(())
+}
+
+/// Validate every native program in `(prefix, kv, fp8)` against `PROGRAMS.json`
+/// entries, returning `(scratch_bytes, gdn_norm_dtype)`. Used by offline planning
+/// for both the target model and checkpoint-native MTP so a variant missing from
+/// the manifest or requiring larger shared scratch never passes planning.
+pub fn validate_program_inventory(cfg: &Qwen35Config, entries: &[serde_json::Value], prefix: &str,
+    kv: cuteafd_core::GqaRowKvLayout, fp8: bool) -> Result<(u64, DType)> {
+    use anyhow::Context;
+    let mut scratch = 0u64;
+    let mut norm = None;
+    for (op, rows) in native_program_inventory(fp8) {
+        let name = native_program_name(prefix, op, rows, kv, fp8);
+        let entry = entries.iter().find(|entry| entry["name"] == name)
+            .with_context(|| format!("missing native dense program {name}"))?;
+        let spec = NativeProgram::from_manifest(entry)?;
+        validate_projection_format(op, fp8, &spec)?;
+        validate(cfg, op, rows, kv, &spec)?;
+        validate_abi(op, rows, &spec)?;
+        scratch = scratch.max(spec.scratch.values().copied().max().unwrap_or(0));
+        if op == "gdn" {
+            let dtype = norm_dtype(&spec)?;
+            ensure!(norm.as_ref().is_none_or(|old| *old == dtype), "native GDN norm precision differs across shapes");
+            norm = Some(dtype);
+        }
+    }
+    ensure!(scratch > 0, "dense native prefill requires nonzero scratch");
+    Ok((scratch, norm.context("missing GDN precision")?))
 }
 
 #[cfg(test)]

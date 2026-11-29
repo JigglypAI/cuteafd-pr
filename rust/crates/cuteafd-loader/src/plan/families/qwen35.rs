@@ -181,30 +181,29 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     let entries = manifest["programs"].as_array().context("native manifest lacks programs")?;
     let fp8 = input.checkpoint().tensors.iter().any(|t|
         t.meta.name == "model.language_model.layers.0.mlp.gate_proj.weight" && t.meta.dtype == cuteafd_core::DType::F8E4M3);
-    let mut scratch = 0;
-    let mut norm = None;
-    for (op, rows) in qwen3_5::native_program_inventory(fp8) {
-        let name = qwen3_5::native_program_name(prefix, op, rows, options.dense_qwen_kv, fp8);
-        let entry = entries.iter().find(|entry| entry["name"] == name)
-            .with_context(|| format!("missing native dense program {name}"))?;
-        let spec = qwen3_5::NativeProgram::from_manifest(entry)?;
-        qwen3_5::validate_projection_format(op, fp8, &spec)?;
-        qwen3_5::validate(cfg, op, rows, options.dense_qwen_kv, &spec)?;
-        qwen3_5::validate_abi(op, rows, &spec)?;
-        scratch = scratch.max(spec.scratch.values().copied().max().unwrap_or(0));
-        if op == "gdn" {
-            let dtype = qwen3_5::norm_dtype(&spec)?;
-            ensure!(norm.as_ref().is_none_or(|old| *old == dtype), "native GDN norm precision differs across shapes");
-            norm = Some(dtype);
-        }
-    }
-    ensure!(scratch > 0, "dense native prefill requires nonzero scratch");
+    let (target_scratch, norm) = qwen3_5::validate_program_inventory(cfg, entries, prefix, options.dense_qwen_kv, fp8)?;
+    let mtp_admission = if options.dense_qwen_mtp {
+        use cuteafd_core::{DType, PhysicalKvLayout};
+        let mtp_gate = input.checkpoint().tensors.iter()
+            .find(|t| t.meta.name == "mtp.layers.0.mlp.gate_proj.weight")
+            .context("dense MTP tensor missing: mtp.layers.0.mlp.gate_proj.weight")?;
+        let mtp_fp8 = match mtp_gate.meta.dtype {
+            DType::Bf16 => false,
+            DType::F8E4M3 => true,
+            ref dtype => anyhow::bail!("unsupported dense MTP projection format {dtype:?}"),
+        };
+        let mtp_kv = cuteafd_core::GqaRowKvLayout::resolve(options.dense_qwen_draft_kv.format())?;
+        let (mtp_scratch, _) = qwen3_5::validate_program_inventory(cfg, entries, prefix, mtp_kv, mtp_fp8)?;
+        let mut bytes = qwen3_5::DrafterBytes::native_mtp(input.checkpoint(), cfg, mtp_kv)?;
+        bytes.shared_scratch = mtp_scratch;
+        Some(bytes)
+    } else { None };
+    let scratch = target_scratch.max(mtp_admission.as_ref().map_or(0, |draft| draft.shared_scratch));
     let slots = usize::try_from(options.resolved_state_slots("qwen3_5"))?;
     let mark = qwen3_5::NativeBuffers::new(cfg, scratch as usize, slots, 0)?.mark_bytes;
     let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(options.resolved_concurrency("qwen3_5"),
         options.prefix_entries("qwen3_5"), mark as u64, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
     let buffers = qwen3_5::NativeBuffers::new(cfg, scratch as usize, slots, usize::try_from(marks)?)?;
-    let norm = norm.context("missing GDN precision")?;
     let weights = qwen3_5::NativeWeights::native(input.checkpoint(), cfg, norm.clone())?;
     let target_arena = crate::families::qwen3_5::weight_layout::target_arena(input.checkpoint(), cfg, norm,
         crate::families::qwen3_5::weight_layout::DenseFormat::detect(input.checkpoint())?)?;
@@ -213,20 +212,19 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     // `--gpu-memory-cap` only lowers the logical ceiling.
     let physical = ArchContext::for_device("sm_120", capacity);
     let sms = options.physical_sms.unwrap_or(physical.sms);
-    let drafter = options.dense_qwen_drafter_snapshot.as_ref().map(|snapshot| {
-        ensure!(crate::formats::block_dspark::supports_sequences(slots), "dense dSpark sequence capacity exceeded");
-        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
-        let draft = crate::formats::block_dspark::BlockDsparkConfig::from_json(&config)?;
-        ensure!(draft.hidden == cfg.hidden && draft.vocab == cfg.vocab && draft.taps.iter().all(|&layer| layer < cfg.attention.len()),
-            "dense dSpark checkpoint differs from target geometry");
-        qwen3_5::DrafterBytes::block_dspark(snapshot, &config, slots, sms as u64, cfg.max_context,
-            options.dense_qwen_draft_kv)
-    }).transpose()?;
-    let drafter = if options.dense_qwen_mtp {
-        use cuteafd_core::PhysicalKvLayout;
-        let mtp_kv = cuteafd_core::GqaRowKvLayout::resolve(options.dense_qwen_draft_kv.format())?;
-        Some(qwen3_5::DrafterBytes::native_mtp(input.checkpoint(), cfg, mtp_kv)?)
-    } else { drafter };
+    let drafter = if let Some(mtp) = mtp_admission {
+        Some(mtp)
+    } else {
+        options.dense_qwen_drafter_snapshot.as_ref().map(|snapshot| {
+            ensure!(crate::formats::block_dspark::supports_sequences(slots), "dense dSpark sequence capacity exceeded");
+            let config: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
+            let draft = crate::formats::block_dspark::BlockDsparkConfig::from_json(&config)?;
+            ensure!(draft.hidden == cfg.hidden && draft.vocab == cfg.vocab && draft.taps.iter().all(|&layer| layer < cfg.attention.len()),
+                "dense dSpark checkpoint differs from target geometry");
+            qwen3_5::DrafterBytes::block_dspark(snapshot, &config, slots, sms as u64, cfg.max_context,
+                options.dense_qwen_draft_kv)
+        }).transpose()?
+    };
     let host = crate::plan::layout::recipe_host_memory(options)?;
     let mut budgets = qwen3_5::forecast_budgets(physical, capacity, set.module_bytes(), host)?;
     if ranks == 2 {

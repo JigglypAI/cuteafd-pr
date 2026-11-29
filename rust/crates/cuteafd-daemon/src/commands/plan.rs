@@ -551,13 +551,13 @@ fn resolve_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::
             if draft { fixed_kv(family, DRAFT_KV_CACHE, Some(args.draft_kv_cache), cuteafd_core::GqaPlaneKvLayout::Fp8)?; }
             args.kv.ml4_draft = cuteafd_core::MlaKvLayout::Fp8;
         }
-        "qwen3_5" => {
+        // Dense Qwen (DSpark/MTP) and MiniMax M3 (bundled dSpark) layouts support BF16/FP8,
+        // but launch selection stays fixed BF16 until Phase 3 integrated serving qualification.
+        "qwen3_5" | "minimax_m3" => {
             resolve_draft_kv_config(args, cfg)?;
-            if draft { args.kv.dense_qwen_draft = args.draft_kv_cache; }
-        }
-        "minimax_m3" => {
-            resolve_draft_kv_config(args, cfg)?;
-            if draft { args.kv.minimax_draft = args.draft_kv_cache; }
+            if draft { fixed_kv(family, DRAFT_KV_CACHE, Some(args.draft_kv_cache), cuteafd_core::GqaPlaneKvLayout::Bf16)?; }
+            if family == "qwen3_5" { args.kv.dense_qwen_draft = cuteafd_core::GqaPlaneKvLayout::Bf16; }
+            else { args.kv.minimax_draft = cuteafd_core::GqaPlaneKvLayout::Bf16; }
         }
         _ if keys.contains(&DRAFT_KV_CACHE) => resolve_draft_kv_config(args, cfg)?,
         _ => {}
@@ -2199,8 +2199,8 @@ mod tests {
         assert_eq!(resolved_kv("hy4_flash", &[("SWA_KV_CACHE", "fp8")]).unwrap().mla, Mla::Fp8);
         assert_eq!(resolved_kv("qwen4", &[("GQA_KV_CACHE", "bf16")]).unwrap().qwen, Row::Bf16);
         assert_eq!(resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "bf16:bf16")]).unwrap().dense_qwen, Row::Bf16);
-        assert_eq!(resolved_kv("qwen3_5", &[("DRAFT_KV_CACHE", "fp8")]).unwrap().dense_qwen_draft, Plane::Fp8);
-        assert_eq!(resolved_kv("minimax_m3", &[("DRAFT_KV_CACHE", "fp8")]).unwrap().minimax_draft, Plane::Fp8);
+        assert_eq!(resolved_kv("qwen3_5", &[("DRAFT_KV_CACHE", "bf16")]).unwrap().dense_qwen_draft, Plane::Bf16);
+        assert_eq!(resolved_kv("minimax_m3", &[("DRAFT_KV_CACHE", "bf16")]).unwrap().minimax_draft, Plane::Bf16);
         assert_eq!(resolved_kv("step5", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().step5, Plane::Bf16);
         assert_eq!(resolved_kv("muse_spark", &[("GQA_KV_CACHE", "fp8:fp8"), ("SWA_KV_CACHE", "fp8")]).unwrap().muse, Row::Fp8);
         for family in ["inkling2", "inkling2_mini"] {
@@ -2248,6 +2248,8 @@ mod tests {
         }
         assert!(refused("minimax_m3", &[("GQA_KV_CACHE", "bf16")]).contains("minimax_m3 GQA_KV_CACHE=bf16"));
         assert!(refused("mistral_large4", &[("DRAFT_KV_CACHE", "bf16")]).contains("stores fp8 only"));
+        assert!(refused("qwen3_5", &[("DRAFT_KV_CACHE", "fp8")]).contains("stores bf16 only"));
+        assert!(refused("minimax_m3", &[("DRAFT_KV_CACHE", "fp8")]).contains("stores bf16 only"));
         for family in ["inkling2", "inkling2_mini"] {
             assert!(refused(family, &[("SWA_KV_CACHE", "fp8")]).contains("stores bf16 only"), "{family}");
         }
@@ -2404,21 +2406,16 @@ mod tests {
             (GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16, MlaKvLayout::Fp8));
         let bf16 = [("DRAFT_KV_CACHE".into(), "bf16".into())].into_iter().collect();
         let fp8 = [("DRAFT_KV_CACHE".into(), "fp8".into())].into_iter().collect();
-        for family in ["kimi_k3", "inkling2", "inkling2_mini", "glm5", "glm5_flash", "mimo_v2", "muse_spark",
-            "qwen3_5", "minimax_m3"] {
+        for family in ["kimi_k3", "inkling2", "inkling2_mini", "glm5", "glm5_flash", "mimo_v2", "muse_spark"] {
             let mut request = args(model, 6, false);
             request.draft_kv_cache = GqaPlaneKvLayout::Fp8;
             resolve_family_config(&mut request, family, &bf16).unwrap();
             let layout = options(&request).unwrap().layout.unwrap();
             assert_eq!(layout.draft_kv_cache, GqaPlaneKvLayout::Bf16, "{family}");
-            if family == "qwen3_5" { assert_eq!(layout.dense_qwen_draft_kv, GqaPlaneKvLayout::Bf16); }
-            if family == "minimax_m3" { assert_eq!(layout.minimax_draft_kv, GqaPlaneKvLayout::Bf16); }
             let mut fp8_req = args(model, 6, false);
             resolve_family_config(&mut fp8_req, family, &fp8).unwrap();
             let fp8_layout = options(&fp8_req).unwrap().layout.unwrap();
             assert_eq!(fp8_layout.draft_kv_cache, GqaPlaneKvLayout::Fp8, "{family}");
-            if family == "qwen3_5" { assert_eq!(fp8_layout.dense_qwen_draft_kv, GqaPlaneKvLayout::Fp8); }
-            if family == "minimax_m3" { assert_eq!(fp8_layout.minimax_draft_kv, GqaPlaneKvLayout::Fp8); }
             let mut explicit = args(model, 6, false);
             explicit.draft_kv_cache = GqaPlaneKvLayout::Fp8;
             explicit.explicit_settings.insert("draft_kv_cache".into());
@@ -2429,7 +2426,7 @@ mod tests {
                 assert!(resolve_family_config(&mut args(model, 6, false), family, &unsupported).is_err(), "{family} {bad}");
             }
         }
-        // Unset DRAFT_KV_CACHE keeps Qwen 3.5/3.8 and MiniMax M3 at their BF16 shipping default.
+        // Dense Qwen and MiniMax M3 keep DRAFT_KV_CACHE fixed BF16 until integrated FP8 qualification.
         for family in ["qwen3_5", "minimax_m3"] {
             let mut unset = args(model, 6, false);
             unset.draft_kv_cache = GqaPlaneKvLayout::Fp8;
@@ -2437,6 +2434,13 @@ mod tests {
             let layout = options(&unset).unwrap().layout.unwrap();
             assert_eq!((layout.dense_qwen_draft_kv, layout.minimax_draft_kv),
                 (GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16), "{family}");
+            let mut request = args(model, 6, false);
+            resolve_family_config(&mut request, family, &bf16).unwrap();
+            assert!(resolve_family_config(&mut args(model, 6, false), family, &fp8).is_err(), "{family} fp8");
+            for bad in ["int8", "i8", "i4", "fp8:fp8"] {
+                let unsupported = [("DRAFT_KV_CACHE".into(), bad.into())].into_iter().collect();
+                assert!(resolve_family_config(&mut args(model, 6, false), family, &unsupported).is_err(), "{family} {bad}");
+            }
         }
         for family in ["qwen4", "step5", "hy4", "hy4_flash"] {
             assert!(resolve_family_config(&mut args(model, 6, false), family, &bf16).is_err(), "{family}");
@@ -2468,8 +2472,8 @@ mod tests {
         // Launcher default and an explicit DRAFT_KV_CACHE=bf16 (refused by ML4's FP8-only drafter at serve).
         for (family, draft, accepted) in [("mistral_large4", "fp8", true), ("mistral_large4", "bf16", false),
             ("glm5", "fp8", true), ("glm5", "bf16", true), ("glm5_flash", "fp8", true), ("glm5_flash", "bf16", true),
-            ("mimo_v2", "fp8", true), ("qwen3_5", "bf16", true), ("qwen3_5", "fp8", true),
-            ("minimax_m3", "bf16", true), ("minimax_m3", "fp8", true)] {
+            ("mimo_v2", "fp8", true), ("qwen3_5", "bf16", true), ("qwen3_5", "fp8", false),
+            ("minimax_m3", "bf16", true), ("minimax_m3", "fp8", false)] {
             let mut args = plan(&["--draft-kv-cache", draft]);
             assert!(args.explicit_settings.contains("draft_kv_cache"));
             assert_eq!(resolve_family_config(&mut args, family, &Default::default()).is_ok(), accepted,
