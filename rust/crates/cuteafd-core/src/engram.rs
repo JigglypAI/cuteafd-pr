@@ -59,6 +59,124 @@ fn primes() -> &'static [[u64; 24]; 2] {
     })
 }
 
+/// Head tables per engram layer.
+pub const ENGRAM_HEADS: usize = 24;
+/// Engram columns a host can own: 24 head tables x 2 engram layers. Column `c`
+/// is head `c % 24` of engram layer index `c / 24` (0 = model layer 1,
+/// 1 = model layer 14). A head table is a contiguous row range, so a column is
+/// a contiguous byte range of the checkpoint (`row_id * 264`).
+pub const ENGRAM_COLUMNS: usize = ENGRAM_HEADS * 2;
+
+/// Row-id range `[start, end)` of head table `head` in engram layer index
+/// `layer` (0/1, not the model layer id). Row ids are the concatenation of the
+/// 24 head tables, so head `h` starts at `sum(primes[layer][..h])`.
+pub fn engram_column_range(layer: usize, head: usize) -> Option<(u64, u64)> {
+    let primes = primes().get(layer)?;
+    let prime = *primes.get(head)?;
+    let start: u64 = primes[..head].iter().sum();
+    Some((start, start + prime))
+}
+
+/// The column (`0..ENGRAM_COLUMNS`) holding `row` of engram layer index `layer`.
+pub fn engram_column_for_row(layer: usize, row: u64) -> Option<usize> {
+    let primes = primes().get(layer)?;
+    let mut start = 0u64;
+    for (head, prime) in primes.iter().enumerate() {
+        if row < start + prime {
+            return Some(layer * ENGRAM_HEADS + head);
+        }
+        start += prime;
+    }
+    None
+}
+
+/// A malformed column-to-host map.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("engram column map: {0}")]
+pub struct EngramColumnMapError(String);
+
+/// Which host owns each of the [`ENGRAM_COLUMNS`] engram columns. This table
+/// replaces the old compiled `ENGRAM_SHARDS = 6` / `engram_shard_for_row`
+/// (one shard per Spark at TP6): the layout is config, not a constant.
+///
+/// Spelling (one config value): `even:<hosts>` splits the columns evenly, or a
+/// comma list of exactly 48 host indices in column order (`c = layer * 24 +
+/// head`). Hosts are `0..hosts`, and every host must own at least one column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngramColumnMap {
+    hosts: usize,
+    owner: [u16; ENGRAM_COLUMNS],
+}
+
+impl EngramColumnMap {
+    /// The even split. Basis: `48 / hosts` columns per host (the first
+    /// `48 % hosts` hosts take one more). Columns are dealt in head-major order
+    /// (head 0 of both layers, then head 1, ...), so every host holds the same
+    /// heads of both layers and each token's two layer lookups load the same
+    /// hosts equally; at 6 hosts this is exactly the old 6 x (4 heads x 2
+    /// layers) shard layout.
+    pub fn even(hosts: usize) -> std::result::Result<Self, EngramColumnMapError> {
+        if hosts == 0 || hosts > ENGRAM_COLUMNS {
+            return Err(EngramColumnMapError(format!(
+                "even split needs 1..={ENGRAM_COLUMNS} hosts, got {hosts}")));
+        }
+        let mut owner = [0u16; ENGRAM_COLUMNS];
+        for head in 0..ENGRAM_HEADS {
+            for layer in 0..2 {
+                let dealt = head * 2 + layer;
+                owner[layer * ENGRAM_HEADS + head] = (dealt * hosts / ENGRAM_COLUMNS) as u16;
+            }
+        }
+        Ok(Self { hosts, owner })
+    }
+
+    /// An explicit owner per column (`owner[c]` for column `c`).
+    pub fn explicit(owner: &[usize]) -> std::result::Result<Self, EngramColumnMapError> {
+        if owner.len() != ENGRAM_COLUMNS {
+            return Err(EngramColumnMapError(format!(
+                "explicit map needs {ENGRAM_COLUMNS} host indices, got {}", owner.len())));
+        }
+        let hosts = owner.iter().copied().max().unwrap_or(0) + 1;
+        if hosts > ENGRAM_COLUMNS {
+            return Err(EngramColumnMapError(format!("host index {} has no column to own", hosts - 1)));
+        }
+        let mut table = [0u16; ENGRAM_COLUMNS];
+        for (column, &host) in owner.iter().enumerate() {
+            table[column] = host as u16;
+        }
+        if let Some(idle) = (0..hosts).find(|host| !owner.contains(host)) {
+            return Err(EngramColumnMapError(format!("host {idle} owns no column (hosts are 0..{hosts})")));
+        }
+        Ok(Self { hosts, owner: table })
+    }
+
+    /// Parse the config spelling (see the type docs).
+    pub fn parse(value: &str) -> std::result::Result<Self, EngramColumnMapError> {
+        let value = value.trim();
+        if let Some(hosts) = value.strip_prefix("even:") {
+            let hosts = hosts.trim().parse::<usize>().map_err(|_| EngramColumnMapError(format!(
+                "`{value}`: the host count after `even:` is not an integer")))?;
+            return Self::even(hosts);
+        }
+        let owner = value.split(',').map(|field| field.trim().parse::<usize>()).collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| EngramColumnMapError(format!(
+                "`{value}` is neither `even:<hosts>` nor {ENGRAM_COLUMNS} comma-separated host indices")))?;
+        Self::explicit(&owner)
+    }
+
+    pub fn hosts(&self) -> usize { self.hosts }
+    /// The host owning column `column`.
+    pub fn owner(&self, column: usize) -> Option<usize> { self.owner.get(column).map(|&host| host as usize) }
+    /// The host owning `row` of engram layer index `layer` (0/1).
+    pub fn owner_of_row(&self, layer: usize, row: u64) -> Option<usize> {
+        self.owner(engram_column_for_row(layer, row)?)
+    }
+    /// The columns `host` owns, ascending.
+    pub fn columns_of(&self, host: usize) -> Vec<usize> {
+        (0..ENGRAM_COLUMNS).filter(|&column| self.owner[column] as usize == host).collect()
+    }
+}
+
 pub type EngramHashes = [[u64; 24]; 2];
 
 fn hash(tokens: [u32; 4]) -> EngramHashes {
@@ -386,6 +504,62 @@ mod tests {
             assert!(cursor.advance_full(&first).is_err());
         }
         Ok(())
+    }
+    #[test]
+    fn column_ranges_are_contiguous_and_cover_every_row() {
+        for layer in 0..2 {
+            let mut next = 0u64;
+            for head in 0..super::ENGRAM_HEADS {
+                let (start, end) = super::engram_column_range(layer, head).unwrap();
+                assert_eq!(start, next, "layer {layer} head {head} start");
+                assert!(end > start);
+                assert_eq!(super::engram_column_for_row(layer, start), Some(layer * 24 + head));
+                assert_eq!(super::engram_column_for_row(layer, end - 1), Some(layer * 24 + head));
+                next = end;
+            }
+            assert_eq!(next, ENGRAM_ROWS[layer]);
+            assert_eq!(super::engram_column_for_row(layer, next), None);
+            assert!(super::engram_column_range(layer, 24).is_none());
+        }
+        assert!(super::engram_column_range(2, 0).is_none());
+    }
+    #[test]
+    fn the_even_column_map_splits_48_columns_by_host_count() {
+        use super::{EngramColumnMap, ENGRAM_COLUMNS};
+        for hosts in [1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 48] {
+            let map = EngramColumnMap::even(hosts).unwrap();
+            assert_eq!(map.hosts(), hosts);
+            let counts: Vec<usize> = (0..hosts).map(|host| map.columns_of(host).len()).collect();
+            assert_eq!(counts.iter().sum::<usize>(), ENGRAM_COLUMNS);
+            // The basis: 48 / hosts each (the remainder spread one per host).
+            assert!(counts.iter().all(|&count| count == ENGRAM_COLUMNS / hosts
+                || count == ENGRAM_COLUMNS / hosts + 1), "{hosts}: {counts:?}");
+        }
+        // Two hosts: 24 columns each, 12 heads of each layer.
+        let two = EngramColumnMap::even(2).unwrap();
+        assert_eq!(two.columns_of(0), (0..12).chain(24..36).collect::<Vec<_>>());
+        // Six hosts reproduce the old compiled 6 x (4 heads x 2 layers) layout.
+        let six = EngramColumnMap::even(6).unwrap();
+        for column in 0..ENGRAM_COLUMNS {
+            assert_eq!(six.owner(column), Some((column % 24) / 4), "column {column}");
+        }
+        let (start, _) = super::engram_column_range(1, 23).unwrap();
+        assert_eq!(six.owner_of_row(1, start), Some(5));
+        assert!(EngramColumnMap::even(0).is_err());
+        assert!(EngramColumnMap::even(49).is_err());
+    }
+    #[test]
+    fn the_column_map_parses_even_and_explicit_spellings_and_refuses_bad_ones() {
+        use super::EngramColumnMap;
+        assert_eq!(EngramColumnMap::parse(" even:2 ").unwrap(), EngramColumnMap::even(2).unwrap());
+        let explicit: Vec<String> = (0..48).map(|column| if column < 40 { "0".into() } else { "1".into() }).collect();
+        let map = EngramColumnMap::parse(&explicit.join(",")).unwrap();
+        assert_eq!(map.hosts(), 2);
+        assert_eq!(map.columns_of(1), (40..48).collect::<Vec<_>>());
+        for bad in ["", "even:", "even:x", "even:0", "0,1", "a,b",
+            &(0..48).map(|_| "1").collect::<Vec<_>>().join(",")] {
+            assert!(EngramColumnMap::parse(bad).is_err(), "`{bad}` must be refused");
+        }
     }
     #[test]
     fn official_prime_ranges_match_checkpoint_rows() {

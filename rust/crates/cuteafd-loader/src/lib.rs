@@ -33,8 +33,18 @@ pub use families::deepseek_v41::v41_config::{
     V41TextConfig, V41VisionConfig,
 };
 pub use families::deepseek_v41::engram_tokenizer::EngramTokenMap;
-pub use families::deepseek_v41::engram_prefetch::{EngramEncoding, EngramTable};
-pub use families::deepseek_v41::engram_lookahead::EngramLookahead;
+pub use families::deepseek_v41::engram_prefetch::{
+    EngramEncoding, EngramShard, EngramShardPart, EngramTable, ENGRAM_ROWS_PER_HUGE_PAGE, ENGRAM_ROW_BYTES,
+};
+pub use families::deepseek_v41::engram_lookahead::{
+    counters as engram_counters, counters_snapshot as engram_counters_snapshot, DegradedShards, EngramCounters,
+    EngramCountersSnapshot, EngramDeadlineMissed, EngramFetchJob, EngramFetchQueue, EngramLookahead,
+    EngramRdmaConfig, EngramRemote, EngramRemoteError, EngramRowSource, EngramTierCounters, QueueEngramRows,
+    RemoteEngramRows, RemoteEngramSource, RemoteRowRead, SharedRemoteRows, SingleShardRows,
+    ENGRAM_BREAKER_COOLDOWN_ENV, ENGRAM_BREAKER_FAILURES_ENV, ENGRAM_COLUMN_MAP_ENV, ENGRAM_FETCH_DEADLINE_ENV,
+    ENGRAM_FETCH_QUEUE_DEPTH_ENV, ENGRAM_FETCH_REQUEST_ID_BASE, ENGRAM_FRAME_ROWS_ENV, ENGRAM_IDLE_POLL_ENV,
+    ENGRAM_QUEUE_WAIT_ENV, ENGRAM_RDMA_ENV,
+};
 pub use formats::mapped_table::lookahead::{LookaheadHandle, UnitPlan as TableUnitPlan};
 pub use formats::mapped_table::{
     GatherFailure, GatherLease, GatherPool, GatherPoll, GatherReport, GatherTicket, GatherTiming,

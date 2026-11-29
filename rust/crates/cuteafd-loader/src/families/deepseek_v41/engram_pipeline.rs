@@ -242,6 +242,14 @@ impl EngramPipeline {
             lookahead,
         })
     }
+    /// Install the coordinator's remote row source ([`crate::EngramRemote::rows`]).
+    /// `None` (the knob off) keeps the local read path and changes nothing.
+    pub fn with_remote(mut self, remote: Option<crate::SharedRemoteRows>) -> Result<Self> {
+        if remote.is_some() {
+            self.lookahead = crate::EngramLookahead::with_remote(self.tables.clone(), self.shape.decode_lanes(), remote)?;
+        }
+        Ok(self)
+    }
     pub fn placement(&self) -> &crate::formats::mapped_preload::MappedPlacement { &self.placement }
     pub fn shape(&self) -> crate::EngramStagingShape { self.shape }
     /// Both layers' row caches (rows, index and slot metadata).

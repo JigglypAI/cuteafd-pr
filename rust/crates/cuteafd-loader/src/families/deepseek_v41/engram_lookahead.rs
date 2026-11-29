@@ -3,15 +3,24 @@
 //! request's rows come from a forked Engram history (nothing is committed),
 //! hashed once per piece for both layers; layer 14 of a unit is read once layer
 //! 1 has landed through the units in flight (the shared N-layer deadline rule).
-use super::engram_prefetch::RowRead;
+//!
+//! The look-ahead's rows can also come from the hosts that hold the engram
+//! columns in RAM (the remote arm, ported from the
+//! v4 line's `engram_remote.rs`): see [`EngramRemote`]. With
+//! `CUTEAFD_ENGRAM_RDMA` unset nothing below the remote seam is built and no
+//! other `CUTEAFD_ENGRAM_*` key is read.
+use super::engram_prefetch::{RowRead, ENGRAM_ROW_BYTES};
 use crate::formats::mapped_table::lookahead::{self, LookaheadTable, RowLanding, RowSource};
 use crate::formats::mapped_table::row_cache::RowCache;
 use crate::formats::mapped_table::{placement::Placement, GatherMode, ReadPriority, TableStats};
 use crate::EngramTable;
-use anyhow::Result;
-use cuteafd_core::EngramHistory;
+use anyhow::{bail, Context, Result};
+use cuteafd_core::{EngramColumnMap, EngramHistory};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub use lookahead::{window_units, LookaheadHandle, UnitPlan};
 
@@ -22,19 +31,59 @@ impl RowLanding for EngramLanding {
     fn row(&self, index: usize) -> [&[u8]; 2] { self.read.row(index) }
 }
 
+/// The shared remote row source both layers' look-aheads call.
+pub type SharedRemoteRows = Arc<Mutex<Box<dyn RemoteEngramRows>>>;
+
 /// One Engram layer as a look-ahead table.
-struct EngramLayer(Arc<EngramTable>);
-impl LookaheadTable for EngramLayer {
-    fn cache(&self) -> &Arc<RowCache> { self.0.cache() }
-    fn start_read(&self, rows: &[u64], priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
-        let read = self.0.start_read_window(rows, priority, 1, GatherMode { no_wait: true })?;
-        Ok(Box::new(EngramLanding { read, table: Arc::clone(&self.0) }))
+struct EngramLayer {
+    table: Arc<EngramTable>,
+    /// The model layer this table serves (1 or 14); the remote fetch keys on it.
+    layer: u8,
+    /// The coordinator's remote row source; `None` (the knob off) = local reads only.
+    remote: Option<SharedRemoteRows>,
+}
+
+/// A remote read: rows the owners served are in memory; rows whose owner
+/// failed (holes) are read from the local table by a local read started with it and
+/// filled in when that read lands, so a dead owner costs only its own rows.
+/// `poll` never blocks.
+struct RemoteLanding {
+    read: RemoteRowRead,
+    table: Arc<EngramTable>,
+    holes: Option<RowRead>,
+}
+impl RowLanding for RemoteLanding {
+    fn poll(&mut self) -> Result<bool> {
+        if let Some(local) = self.holes.as_mut() {
+            if !local.poll(&self.table)? { return Ok(false); }
+            let filled = (0..self.read.misses()).map(|index| local.row(index).concat()).collect();
+            self.read.fill(filled).map_err(|error| anyhow::anyhow!("{error}"))?;
+            self.holes = None;
+        }
+        Ok(true)
     }
-    fn stats(&self) -> &TableStats { self.0.weights().stats() }
+    fn row(&self, index: usize) -> [&[u8]; 2] { self.read.row(index) }
+}
+
+impl LookaheadTable for EngramLayer {
+    fn cache(&self) -> &Arc<RowCache> { self.table.cache() }
+    fn start_read(&self, rows: &[u64], priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
+        if let Some(read) = self.table.start_read_window_remote(rows, self.layer, self.remote.as_deref())? {
+            let missing = read.missing();
+            let holes = if missing.is_empty() { None } else {
+                let hole_rows: Vec<u64> = missing.iter().map(|&index| rows[index]).collect();
+                Some(self.table.start_read_window(&hole_rows, priority, 1, GatherMode { no_wait: true })?)
+            };
+            return Ok(Box::new(RemoteLanding { read, table: Arc::clone(&self.table), holes }));
+        }
+        let read = self.table.start_read_window(rows, priority, 1, GatherMode { no_wait: true })?;
+        Ok(Box::new(EngramLanding { read, table: Arc::clone(&self.table) }))
+    }
+    fn stats(&self) -> &TableStats { self.table.weights().stats() }
     fn rows_per_token(&self) -> usize { 24 }
     fn placement(&self) -> Placement {
-        let weights = self.0.weights().placement();
-        let scales = self.0.scales().map_or(Placement::Local, |scales| scales.placement());
+        let weights = self.table.weights().placement();
+        let scales = self.table.scales().map_or(Placement::Local, |scales| scales.placement());
         if weights == Placement::Local && scales == Placement::Local { Placement::Local } else { Placement::Remote }
     }
 }
@@ -56,7 +105,24 @@ pub struct EngramLookahead(lookahead::Lookahead);
 
 impl EngramLookahead {
     pub fn new(tables: [Arc<EngramTable>; 2], decode_lanes: u8) -> Result<Self> {
-        let tables = tables.into_iter().map(|table| Arc::new(EngramLayer(table)) as Arc<dyn LookaheadTable>).collect();
+        Self::with_remote(tables, decode_lanes, None)
+    }
+
+    /// [`Self::new`] with the coordinator's remote row source
+    /// ([`EngramRemote::rows`]). `None` (the knob off) is exactly [`Self::new`]:
+    /// every read takes the local read path.
+    pub fn with_remote(tables: [Arc<EngramTable>; 2], decode_lanes: u8, remote: Option<SharedRemoteRows>) -> Result<Self> {
+        if remote.is_some() {
+            for table in &tables {
+                anyhow::ensure!(table.row_width() == ENGRAM_ROW_BYTES,
+                    "the remote engram arm serves {ENGRAM_ROW_BYTES} B FP8 rows; this table's rows are {} B",
+                    table.row_width());
+            }
+        }
+        let tables = tables.into_iter().zip(cuteafd_core::ENGRAM_LAYERS)
+            .map(|(table, layer)| Arc::new(EngramLayer { table, layer: layer as u8, remote: remote.clone() })
+                as Arc<dyn LookaheadTable>)
+            .collect();
         Ok(Self(lookahead::Lookahead::new("engram", tables, usize::from(decode_lanes))?))
     }
 
@@ -75,6 +141,729 @@ impl EngramLookahead {
         let start = history.position();
         self.0.start(tag, start, Box::new(EngramSource { history, tokens }), units)
     }
+}
+
+// ---- The remote (Spark RAM) row source -------------------------------------
+//
+// Tiering: **L0** the layer's `RowCache` -> **L1** the hosts that hold the
+// engram columns in RAM (`EngramShard`, fetched with a kind-5 request on the
+// existing expert connection) -> **L2** the local table. A host that misses its deadline
+// leaves its rows as holes that are read from the local table for that batch; the tables
+// are immutable, so that is always safe.
+//
+// Every limit below (deadline, queue wait, queue depth, frame rows, breaker
+// failures and cooldown, idle poll) has NO accepted basis yet.
+// So none has a compiled value: each is a
+// required config key, read only when `CUTEAFD_ENGRAM_RDMA` is on, and a
+// missing key refuses to start ([`EngramRdmaConfig::from_env`]).
+
+/// The knob that selects the remote row source. Unset/`0` = local reads only.
+pub const ENGRAM_RDMA_ENV: &str = "CUTEAFD_ENGRAM_RDMA";
+/// Which host owns each of the 48 columns ([`EngramColumnMap::parse`]).
+pub const ENGRAM_COLUMN_MAP_ENV: &str = "CUTEAFD_ENGRAM_COLUMN_MAP";
+/// Wire deadline per fetch, from the moment the serving loop posts it (us).
+pub const ENGRAM_FETCH_DEADLINE_ENV: &str = "CUTEAFD_ENGRAM_FETCH_DEADLINE_US";
+/// How long a fetch may wait for the serving loop to post it (us).
+pub const ENGRAM_QUEUE_WAIT_ENV: &str = "CUTEAFD_ENGRAM_QUEUE_WAIT_US";
+/// Fetch jobs the queue holds at once.
+pub const ENGRAM_FETCH_QUEUE_DEPTH_ENV: &str = "CUTEAFD_ENGRAM_FETCH_QUEUE_DEPTH";
+/// Row ids per fetch job (one reply frame).
+pub const ENGRAM_FRAME_ROWS_ENV: &str = "CUTEAFD_ENGRAM_FRAME_ROWS";
+/// Consecutive failed batches that open the breaker.
+pub const ENGRAM_BREAKER_FAILURES_ENV: &str = "CUTEAFD_ENGRAM_BREAKER_FAILURES";
+/// How long an open breaker skips the remote arm before one batch probes it (ms).
+pub const ENGRAM_BREAKER_COOLDOWN_ENV: &str = "CUTEAFD_ENGRAM_BREAKER_COOLDOWN_MS";
+/// The serving loop's idle wake to drain the queue (us); read here, used by the daemon.
+pub const ENGRAM_IDLE_POLL_ENV: &str = "CUTEAFD_ENGRAM_IDLE_POLL_US";
+
+/// The first request id an Engram fetch may use.
+///
+/// Basis: wave request ids come from
+/// `v41_backbone_router.rs::next_request_id`, one process-wide sequence from 1.
+/// Replies on an expert connection are attributed in FIFO order and each one is
+/// checked by `request_id` equality against the request it is matched to
+/// (`verbs.rs`), so a fetch id must never equal a wave id: then a misattributed
+/// reply fails that check instead of being accepted. Fetches take the top half
+/// of the u64 space: the wave sequence would need 2^63 ids (292,471 years at
+/// 1e6 waves/s) to reach it.
+pub const ENGRAM_FETCH_REQUEST_ID_BASE: u64 = 1 << 63;
+
+/// The remote arm's configuration: built only when the knob is on, every value
+/// read from config (no compiled defaults; see the section comment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngramRdmaConfig {
+    pub column_map: EngramColumnMap,
+    pub fetch_deadline: Duration,
+    pub queue_wait: Duration,
+    pub queue_depth: usize,
+    pub frame_rows: usize,
+    pub breaker_failures: u32,
+    pub breaker_cooldown: Duration,
+    pub idle_poll: Duration,
+}
+
+impl EngramRdmaConfig {
+    /// `Ok(None)` when `CUTEAFD_ENGRAM_RDMA` is unset or off — and then no other
+    /// key is read. With the knob on, every key is required: a missing or
+    /// malformed one is an error naming the key (refuse to start).
+    pub fn from_env() -> Result<Option<Self>> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// [`Self::from_env`] over any key lookup (tests inject one).
+    pub fn from_lookup(mut get: impl FnMut(&str) -> Option<String>) -> Result<Option<Self>> {
+        match get(ENGRAM_RDMA_ENV).as_deref().map(str::trim) {
+            None | Some("" | "0" | "false" | "off" | "no") => return Ok(None),
+            Some("1" | "true" | "on" | "yes") => {}
+            Some(other) => bail!("{ENGRAM_RDMA_ENV}={other} is neither on (1) nor off (0)"),
+        }
+        let mut required = |key: &str| -> Result<String> {
+            get(key).filter(|value| !value.trim().is_empty())
+                .with_context(|| format!("{ENGRAM_RDMA_ENV}=1 requires {key} (no compiled default: the value has no basis yet)"))
+        };
+        let mut positive = |key: &str| -> Result<u64> {
+            let value = required(key)?;
+            let number = value.trim().parse::<u64>()
+                .with_context(|| format!("{key}={value} is not a non-negative integer"))?;
+            anyhow::ensure!(number > 0, "{key}=0 would never fetch");
+            Ok(number)
+        };
+        let fetch_deadline = Duration::from_micros(positive(ENGRAM_FETCH_DEADLINE_ENV)?);
+        let queue_wait = Duration::from_micros(positive(ENGRAM_QUEUE_WAIT_ENV)?);
+        let queue_depth = usize::try_from(positive(ENGRAM_FETCH_QUEUE_DEPTH_ENV)?)?;
+        let frame_rows = usize::try_from(positive(ENGRAM_FRAME_ROWS_ENV)?)?;
+        let breaker_failures = u32::try_from(positive(ENGRAM_BREAKER_FAILURES_ENV)?)
+            .with_context(|| format!("{ENGRAM_BREAKER_FAILURES_ENV} does not fit u32"))?;
+        let breaker_cooldown = Duration::from_millis(positive(ENGRAM_BREAKER_COOLDOWN_ENV)?);
+        let idle_poll = Duration::from_micros(positive(ENGRAM_IDLE_POLL_ENV)?);
+        let map = required(ENGRAM_COLUMN_MAP_ENV)?;
+        let column_map = EngramColumnMap::parse(&map).with_context(|| format!("{ENGRAM_COLUMN_MAP_ENV}={map}"))?;
+        Ok(Some(Self { column_map, fetch_deadline, queue_wait, queue_depth, frame_rows, breaker_failures,
+            breaker_cooldown, idle_poll }))
+    }
+}
+
+/// Engram layer index (0/1) of model layer `layer` (1/14).
+fn engram_layer_index(layer: u8) -> Option<usize> {
+    cuteafd_core::ENGRAM_LAYERS.iter().position(|&candidate| candidate == u32::from(layer))
+}
+
+/// A fetch missed its deadline on the wire. The transport returns this (inside
+/// its `anyhow::Error`) so the drain can count it as `failed_deadline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngramDeadlineMissed;
+impl std::fmt::Display for EngramDeadlineMissed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "engram fetch missed its deadline") }
+}
+impl std::error::Error for EngramDeadlineMissed {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngramRemoteError {
+    /// The fetch was posted but its reply missed the wire deadline.
+    Deadline,
+    /// The serving loop did not post the fetch within the queue wait.
+    QueueWait,
+    /// The bounded fetch queue was full.
+    QueueFull,
+    /// The remote arm refused without a wire attempt (closed queue, open
+    /// breaker, poisoned lock, a reply that never came).
+    Degraded,
+    /// The owner answered with an error status or a malformed reply.
+    Protocol(String),
+    /// The owner answered with the wrong number of rows.
+    RowCount { expected: usize, got: usize },
+    /// The local-read fallback itself failed.
+    LocalRead(String),
+}
+
+impl EngramRemoteError {
+    /// Classify a transport fetch error: a wire deadline miss
+    /// ([`EngramDeadlineMissed`]) is [`Self::Deadline`]; an
+    /// `EngramRemoteError` passes through; anything else is a protocol error.
+    pub fn from_fetch_error(error: &anyhow::Error) -> Self {
+        if error.downcast_ref::<EngramDeadlineMissed>().is_some() {
+            return Self::Deadline;
+        }
+        if let Some(remote) = error.downcast_ref::<EngramRemoteError>() {
+            return remote.clone();
+        }
+        Self::Protocol(format!("{error:#}"))
+    }
+}
+
+impl std::fmt::Display for EngramRemoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deadline => write!(f, "engram fetch missed its deadline"),
+            Self::QueueWait => write!(f, "engram fetch was not posted within the queue wait"),
+            Self::QueueFull => write!(f, "engram fetch queue is full"),
+            Self::Degraded => write!(f, "engram remote arm is degraded"),
+            Self::Protocol(why) => write!(f, "engram fetch protocol error: {why}"),
+            Self::RowCount { expected, got } => write!(f, "engram owner returned {got} rows, expected {expected}"),
+            Self::LocalRead(why) => write!(f, "engram local read fallback failed: {why}"),
+        }
+    }
+}
+impl std::error::Error for EngramRemoteError {}
+
+/// The Engram tier counters the daemon publishes under `engram` in `/v1/stats`.
+/// Every fetch job has exactly one outcome:
+/// `submitted == served + failed` and `failed == sum(failed_*)` by construction
+/// (each bucket recorder bumps `failed`; there is no bare `record_failed`).
+#[derive(Debug, Default)]
+pub struct EngramCounters {
+    submitted: AtomicU64,
+    served: AtomicU64,
+    failed: AtomicU64,
+    failed_deadline: AtomicU64,
+    failed_queue_wait: AtomicU64,
+    failed_queue_full: AtomicU64,
+    failed_degraded: AtomicU64,
+    failed_protocol: AtomicU64,
+    l1_hits: AtomicU64,
+    l2_hits: AtomicU64,
+    remote_fetch_ns: AtomicU64,
+    queue_depth: AtomicU64,
+    breaker_opens: AtomicU64,
+}
+
+/// A point-in-time copy of [`EngramCounters`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct EngramCountersSnapshot {
+    /// Fetch jobs submitted (one per owner and frame of a batch).
+    pub submitted: u64,
+    pub served: u64,
+    pub failed: u64,
+    pub failed_deadline: u64,
+    pub failed_queue_wait: u64,
+    pub failed_queue_full: u64,
+    pub failed_degraded: u64,
+    pub failed_protocol: u64,
+    /// Rows served from the hosts' RAM (L1).
+    pub l1_hits: u64,
+    /// Rows the remote arm handed to the local table (L2): holes and whole fallbacks.
+    pub l2_hits: u64,
+    /// Wall time of remote batches (enqueue to last reply).
+    pub remote_fetch_ns: u64,
+    /// Jobs waiting in the queue (a gauge).
+    pub queue_depth: u64,
+    pub breaker_opens: u64,
+}
+
+impl EngramCounters {
+    pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
+    fn record_submitted(&self) { self.submitted.fetch_add(1, Ordering::Relaxed); }
+    fn record_served(&self) { self.served.fetch_add(1, Ordering::Relaxed); }
+    /// Exactly one bucket per failed job. A local-read failure is not a fetch
+    /// failure (it is the fallback failing) and is never passed here.
+    fn record_failed(&self, error: &EngramRemoteError) {
+        let bucket = match error {
+            EngramRemoteError::Deadline => &self.failed_deadline,
+            EngramRemoteError::QueueWait => &self.failed_queue_wait,
+            EngramRemoteError::QueueFull => &self.failed_queue_full,
+            EngramRemoteError::Degraded | EngramRemoteError::LocalRead(_) => &self.failed_degraded,
+            EngramRemoteError::Protocol(_) | EngramRemoteError::RowCount { .. } => &self.failed_protocol,
+        };
+        bucket.fetch_add(1, Ordering::Relaxed);
+        self.failed.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn record_l1(&self, rows: usize, elapsed: Duration) {
+        self.l1_hits.fetch_add(rows as u64, Ordering::Relaxed);
+        self.remote_fetch_ns.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    }
+    pub fn record_l2(&self, rows: usize) { self.l2_hits.fetch_add(rows as u64, Ordering::Relaxed); }
+    fn record_queue_depth(&self, depth: usize) { self.queue_depth.store(depth as u64, Ordering::Relaxed); }
+    fn record_breaker_open(&self) { self.breaker_opens.fetch_add(1, Ordering::Relaxed); }
+
+    pub fn snapshot(&self) -> EngramCountersSnapshot {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        EngramCountersSnapshot {
+            submitted: load(&self.submitted), served: load(&self.served), failed: load(&self.failed),
+            failed_deadline: load(&self.failed_deadline), failed_queue_wait: load(&self.failed_queue_wait),
+            failed_queue_full: load(&self.failed_queue_full), failed_degraded: load(&self.failed_degraded),
+            failed_protocol: load(&self.failed_protocol), l1_hits: load(&self.l1_hits), l2_hits: load(&self.l2_hits),
+            remote_fetch_ns: load(&self.remote_fetch_ns), queue_depth: load(&self.queue_depth),
+            breaker_opens: load(&self.breaker_opens),
+        }
+    }
+}
+
+/// The process-wide counters the daemon publishes (one per process).
+pub fn counters() -> &'static Arc<EngramCounters> {
+    static COUNTERS: std::sync::OnceLock<Arc<EngramCounters>> = std::sync::OnceLock::new();
+    COUNTERS.get_or_init(EngramCounters::new)
+}
+/// The snapshot `/v1/stats` publishes under `engram`.
+pub fn counters_snapshot() -> EngramCountersSnapshot { counters().snapshot() }
+
+/// A completed (or partial) remote read: one row per requested id, weight
+/// bytes then scale bytes as the local `RowRead` lands them. A row is a hole
+/// (`None`) when its owner failed; the look-ahead reads the holes from the local table
+/// and [`fill`](Self::fill)s them.
+pub struct RemoteRowRead {
+    rows: Vec<Option<Vec<u8>>>,
+    /// Weight and scale bytes of one row (the table's planes).
+    widths: [usize; 2],
+}
+
+impl RemoteRowRead {
+    pub fn new(rows: Vec<Vec<u8>>, widths: [usize; 2]) -> Result<Self, EngramRemoteError> {
+        Self::with_holes(rows.into_iter().map(Some).collect(), widths)
+    }
+    /// A read with per-owner holes. Every present row must be `widths[0] + widths[1]` bytes.
+    pub fn with_holes(rows: Vec<Option<Vec<u8>>>, widths: [usize; 2]) -> Result<Self, EngramRemoteError> {
+        let width = widths[0] + widths[1];
+        if let Some(bad) = rows.iter().flatten().find(|row| row.len() != width) {
+            return Err(EngramRemoteError::Protocol(format!("engram row is {} B, expected {width}", bad.len())));
+        }
+        Ok(Self { rows, widths })
+    }
+    pub fn poll(&mut self) -> bool { self.missing().is_empty() }
+    /// Rows still to be read from the local table.
+    pub fn misses(&self) -> usize { self.rows.iter().filter(|row| row.is_none()).count() }
+    pub fn len(&self) -> usize { self.rows.len() }
+    pub fn is_empty(&self) -> bool { self.rows.is_empty() }
+    /// The positions whose row is still a hole, in caller order.
+    pub fn missing(&self) -> Vec<usize> {
+        self.rows.iter().enumerate().filter(|(_, row)| row.is_none()).map(|(index, _)| index).collect()
+    }
+    /// Fill the holes from a local read of exactly [`Self::missing`]'s rows.
+    pub fn fill(&mut self, rows: Vec<Vec<u8>>) -> Result<(), EngramRemoteError> {
+        let holes = self.missing();
+        if rows.len() != holes.len() {
+            return Err(EngramRemoteError::RowCount { expected: holes.len(), got: rows.len() });
+        }
+        let width = self.widths[0] + self.widths[1];
+        if let Some(bad) = rows.iter().find(|row| row.len() != width) {
+            return Err(EngramRemoteError::Protocol(format!("filled engram row is {} B, expected {width}", bad.len())));
+        }
+        for (position, row) in holes.into_iter().zip(rows) {
+            self.rows[position] = Some(row);
+        }
+        Ok(())
+    }
+    /// Row `index` as `[weight, scale]`, matching `RowRead::row`. A hole is empty.
+    pub fn row(&self, index: usize) -> [&[u8]; 2] {
+        match self.rows[index].as_deref() {
+            Some(row) => { let (weight, scale) = row.split_at(self.widths[0]); [weight, scale] }
+            None => [&[], &[]],
+        }
+    }
+}
+
+/// The coordinator's remote row seam: returns one 264 B row per id of `layer`
+/// (model layer 1 or 14).
+pub trait RemoteEngramRows: Send {
+    fn fetch_rows(&mut self, ids: &[u32], layer: u8) -> Result<Vec<Vec<u8>>, EngramRemoteError>;
+
+    /// [`Self::fetch_rows`] with per-owner holes: one `Option` row
+    /// per id, `None` where that id's owner failed. The default is the
+    /// all-or-nothing read.
+    fn fetch_rows_partial(&mut self, ids: &[u32], layer: u8) -> Result<Vec<Option<Vec<u8>>>, EngramRemoteError> {
+        Ok(self.fetch_rows(ids, layer)?.into_iter().map(Some).collect())
+    }
+
+    /// The counters this source reports into (the remote arm records its L2
+    /// rows there); `None` = the process-wide [`counters`].
+    fn counters(&self) -> Option<&Arc<EngramCounters>> { None }
+}
+
+/// A remote shard answering one layer's `ids` synchronously (the per-rank seam).
+pub trait EngramRowSource {
+    fn fetch_rows(&self, ids: &[u32], layer: u8, deadline: Duration) -> Result<Vec<Vec<u8>>, EngramRemoteError>;
+}
+
+/// Per-instance tier counters of a [`RemoteEngramSource`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EngramTierCounters {
+    pub l1_hits: u64,
+    pub l2_hits: u64,
+    pub remote_fetch_ns: u64,
+    /// Batches that fell back because a shard failed.
+    pub degraded_batches: u64,
+}
+
+/// Which owners are currently degraded (one flag per host of the column map).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DegradedShards { degraded: Vec<bool> }
+
+impl DegradedShards {
+    pub fn new(hosts: usize) -> Self { Self { degraded: vec![false; hosts] } }
+    /// An unknown owner counts as degraded.
+    pub fn is_degraded(&self, shard: usize) -> bool { self.degraded.get(shard).copied().unwrap_or(true) }
+    pub fn mark_degraded(&mut self, shard: usize) { if let Some(slot) = self.degraded.get_mut(shard) { *slot = true; } }
+    pub fn mark_healthy(&mut self, shard: usize) { if let Some(slot) = self.degraded.get_mut(shard) { *slot = false; } }
+    pub fn degraded_count(&self) -> usize { self.degraded.iter().filter(|d| **d).count() }
+    pub fn all_healthy(&self) -> bool { self.degraded_count() == 0 }
+}
+
+/// A synchronous L1 source with a per-batch local-read fallback and degraded-owner
+/// accounting. The deadline is the caller's (config, never a compiled value).
+pub struct RemoteEngramSource<S, F> {
+    source: S,
+    local: F,
+    deadline: Duration,
+    shards: DegradedShards,
+    counters: EngramTierCounters,
+}
+
+impl<S, F> RemoteEngramSource<S, F>
+where
+    S: EngramRowSource,
+    F: Fn(&[u32], u8) -> Result<Vec<Vec<u8>>, String>,
+{
+    pub fn new(source: S, local: F, hosts: usize, deadline: Duration) -> Self {
+        Self { source, local, deadline, shards: DegradedShards::new(hosts), counters: EngramTierCounters::default() }
+    }
+    pub fn counters(&self) -> EngramTierCounters { self.counters }
+    pub fn shards(&self) -> &DegradedShards { &self.shards }
+    pub fn deadline(&self) -> Duration { self.deadline }
+
+    /// Fetch `ids` from `shard`. A degraded shard, a failure or a short reply
+    /// falls back to the local table **for this batch only**.
+    pub fn fetch(&mut self, shard: usize, ids: &[u32], layer: u8) -> Result<Vec<Vec<u8>>, EngramRemoteError> {
+        if ids.is_empty() { return Ok(Vec::new()); }
+        if self.shards.is_degraded(shard) { return self.local_fallback(ids, layer); }
+        let started = Instant::now();
+        let result = self.source.fetch_rows(ids, layer, self.deadline);
+        self.counters.remote_fetch_ns += started.elapsed().as_nanos() as u64;
+        match result {
+            Ok(rows) if rows.len() == ids.len() => {
+                self.shards.mark_healthy(shard);
+                self.counters.l1_hits += rows.len() as u64;
+                Ok(rows)
+            }
+            _ => {
+                self.shards.mark_degraded(shard);
+                self.counters.degraded_batches += 1;
+                self.local_fallback(ids, layer)
+            }
+        }
+    }
+
+    /// Fetch one batch from every shard, falling back per shard.
+    pub fn fetch_batch(&mut self, ids_per_shard: &[Vec<u32>], layer: u8) -> Result<Vec<Vec<Vec<u8>>>, EngramRemoteError> {
+        ids_per_shard.iter().enumerate().map(|(shard, ids)| self.fetch(shard, ids, layer)).collect()
+    }
+
+    fn local_fallback(&mut self, ids: &[u32], layer: u8) -> Result<Vec<Vec<u8>>, EngramRemoteError> {
+        let rows = (self.local)(ids, layer).map_err(EngramRemoteError::LocalRead)?;
+        self.counters.l2_hits += rows.len() as u64;
+        Ok(rows)
+    }
+}
+
+/// One shard behind the [`RemoteEngramRows`] seam.
+pub struct SingleShardRows<S, F> { inner: RemoteEngramSource<S, F>, shard: usize }
+
+impl<S, F> SingleShardRows<S, F>
+where
+    S: EngramRowSource + Send,
+    F: Fn(&[u32], u8) -> Result<Vec<Vec<u8>>, String> + Send,
+{
+    pub fn new(inner: RemoteEngramSource<S, F>, shard: usize) -> Self { Self { inner, shard } }
+    pub fn counters(&self) -> EngramTierCounters { self.inner.counters() }
+}
+
+impl<S, F> RemoteEngramRows for SingleShardRows<S, F>
+where
+    S: EngramRowSource + Send,
+    F: Fn(&[u32], u8) -> Result<Vec<Vec<u8>>, String> + Send,
+{
+    fn fetch_rows(&mut self, ids: &[u32], layer: u8) -> Result<Vec<Vec<u8>>, EngramRemoteError> {
+        self.inner.fetch(self.shard, ids, layer)
+    }
+}
+
+/// One queued fetch: the ids one owner holds (at most one frame), one layer.
+/// The serving loop marks it posted when the wire send starts and completes it
+/// with the rows (or the error).
+pub struct EngramFetchJob {
+    pub request_id: u64,
+    /// Model layer (1 or 14).
+    pub layer: u8,
+    /// Host index in the column map.
+    pub owner: usize,
+    pub ids: Vec<u32>,
+    reply: SyncSender<Result<Vec<Vec<u8>>, EngramRemoteError>>,
+    posted: SyncSender<Instant>,
+    abandoned: Arc<AtomicBool>,
+}
+
+impl EngramFetchJob {
+    /// The submitter stopped waiting (queue wait or deadline passed): the
+    /// serving loop skips the job instead of spending wire time on it.
+    pub fn is_abandoned(&self) -> bool { self.abandoned.load(Ordering::Acquire) }
+    /// The wire send starts now: the deadline runs from here, not from enqueue
+    /// (the wire budget is never spent waiting for a wave boundary).
+    pub fn mark_posted(&self) { let _ = self.posted.try_send(Instant::now()); }
+    /// Hand the rows (or the error) back to the submitter. Never blocks.
+    pub fn complete(self, result: Result<Vec<Vec<u8>>, EngramRemoteError>) { let _ = self.reply.try_send(result); }
+}
+
+/// A submitted job's receiving half.
+struct PendingFetch {
+    ids: usize,
+    reply: Receiver<Result<Vec<Vec<u8>>, EngramRemoteError>>,
+    posted: Receiver<Instant>,
+    abandoned: Arc<AtomicBool>,
+}
+
+/// The bounded hand-off between the look-ahead thread and the serving loop that
+/// owns the expert connections. The look-ahead
+/// enqueues one job per owner and frame and waits — first up to the queue wait
+/// for the serving loop to post it, then up to the wire deadline for the reply;
+/// the serving loop drains jobs at its wave boundary ([`Self::drain_ready`]). A
+/// full queue, a queue-wait or deadline miss is an error the caller turns into a
+/// local read. The serving loop is never blocked by the look-ahead.
+pub struct EngramFetchQueue {
+    jobs: Mutex<std::collections::VecDeque<EngramFetchJob>>,
+    capacity: usize,
+    closed: AtomicBool,
+    next_request_id: AtomicU64,
+    deadline: Duration,
+    queue_wait: Duration,
+    counters: Arc<EngramCounters>,
+}
+
+impl EngramFetchQueue {
+    /// The queue for the knob-on path (`config` exists only then).
+    pub fn new(config: &EngramRdmaConfig, counters: Arc<EngramCounters>) -> Arc<Self> {
+        Arc::new(Self {
+            jobs: Mutex::new(std::collections::VecDeque::new()),
+            capacity: config.queue_depth,
+            closed: AtomicBool::new(false),
+            next_request_id: AtomicU64::new(ENGRAM_FETCH_REQUEST_ID_BASE),
+            deadline: config.fetch_deadline,
+            queue_wait: config.queue_wait,
+            counters,
+        })
+    }
+
+    pub fn deadline(&self) -> Duration { self.deadline }
+    pub fn queue_wait(&self) -> Duration { self.queue_wait }
+    pub fn capacity(&self) -> usize { self.capacity }
+    pub fn counters(&self) -> &Arc<EngramCounters> { &self.counters }
+    pub fn len(&self) -> usize { self.jobs.lock().map(|jobs| jobs.len()).unwrap_or(0) }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    /// Stop accepting fetches (the link is going away): queued jobs are dropped
+    /// (their submitters see `Degraded`) and every later submit falls back.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut jobs) = self.jobs.lock() { jobs.clear(); self.counters.record_queue_depth(0); }
+    }
+    pub fn is_closed(&self) -> bool { self.closed.load(Ordering::Acquire) }
+
+    /// The serving loop's side: the oldest live job whose owner `ready` accepts.
+    /// Abandoned jobs are discarded on the way. Never blocks.
+    pub fn try_pop_ready(&self, mut ready: impl FnMut(usize) -> bool) -> Option<EngramFetchJob> {
+        let mut jobs = self.jobs.lock().ok()?;
+        jobs.retain(|job| !job.is_abandoned());
+        let index = jobs.iter().position(|job| ready(job.owner))?;
+        let job = jobs.remove(index);
+        self.counters.record_queue_depth(jobs.len());
+        job
+    }
+    pub fn try_pop(&self) -> Option<EngramFetchJob> { self.try_pop_ready(|_| true) }
+
+    /// Drain every job whose owner `ready` accepts: post it, run `fetch` (the
+    /// transport's kind-5 round trip on the connection the caller owns) and
+    /// complete it. Returns the jobs completed.
+    pub fn drain_ready(&self, mut ready: impl FnMut(usize) -> bool,
+        mut fetch: impl FnMut(&EngramFetchJob) -> Result<Vec<Vec<u8>>>) -> usize {
+        let mut drained = 0;
+        while let Some(job) = self.try_pop_ready(&mut ready) {
+            job.mark_posted();
+            // A wire deadline miss is `Deadline` (failed_deadline), never `Protocol`.
+            let result = fetch(&job).map_err(|error| EngramRemoteError::from_fetch_error(&error));
+            job.complete(result);
+            drained += 1;
+        }
+        drained
+    }
+
+    /// Queue `ids` (one owner, at most one frame) of `layer`. Counts the
+    /// submission; a refusal is counted and returned.
+    fn enqueue(&self, ids: &[u32], layer: u8, owner: usize) -> Result<PendingFetch, EngramRemoteError> {
+        self.counters.record_submitted();
+        let refuse = |error: EngramRemoteError| { self.counters.record_failed(&error); Err(error) };
+        if self.is_closed() { return refuse(EngramRemoteError::Degraded); }
+        let (reply, reply_rx) = sync_channel(1);
+        let (posted, posted_rx) = sync_channel(1);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let Ok(mut jobs) = self.jobs.lock() else { return refuse(EngramRemoteError::Degraded) };
+        jobs.retain(|job| !job.is_abandoned());
+        if jobs.len() >= self.capacity { return refuse(EngramRemoteError::QueueFull); }
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        jobs.push_back(EngramFetchJob { request_id, layer, owner, ids: ids.to_vec(), reply, posted,
+            abandoned: Arc::clone(&abandoned) });
+        self.counters.record_queue_depth(jobs.len());
+        Ok(PendingFetch { ids: ids.len(), reply: reply_rx, posted: posted_rx, abandoned })
+    }
+
+    /// Wait for one job: posted within the queue wait from `batch_start`, then
+    /// the reply within the deadline from the post. Records the job's one outcome.
+    fn wait(&self, pending: PendingFetch, batch_start: Instant) -> Result<Vec<Vec<u8>>, EngramRemoteError> {
+        let outcome = (|| {
+            let posted_at = match pending.posted.recv_timeout(
+                (batch_start + self.queue_wait).saturating_duration_since(Instant::now())) {
+                Ok(at) => at,
+                Err(RecvTimeoutError::Timeout) => return Err(EngramRemoteError::QueueWait),
+                Err(RecvTimeoutError::Disconnected) => return Err(EngramRemoteError::Degraded),
+            };
+            let rows = match pending.reply.recv_timeout(
+                (posted_at + self.deadline).saturating_duration_since(Instant::now())) {
+                Ok(result) => result?,
+                Err(RecvTimeoutError::Timeout) => return Err(EngramRemoteError::Deadline),
+                Err(RecvTimeoutError::Disconnected) => return Err(EngramRemoteError::Degraded),
+            };
+            if rows.len() != pending.ids {
+                return Err(EngramRemoteError::RowCount { expected: pending.ids, got: rows.len() });
+            }
+            if let Some(bad) = rows.iter().find(|row| row.len() != ENGRAM_ROW_BYTES) {
+                return Err(EngramRemoteError::Protocol(format!("engram row is {} B, expected {ENGRAM_ROW_BYTES}", bad.len())));
+            }
+            Ok(rows)
+        })();
+        match &outcome {
+            Ok(_) => self.counters.record_served(),
+            Err(error) => {
+                pending.abandoned.store(true, Ordering::Release);
+                self.counters.record_failed(error);
+            }
+        }
+        outcome
+    }
+}
+
+/// The coordinator's [`RemoteEngramRows`] over the serving-loop queue: split a
+/// layer's ids by owning host ([`EngramColumnMap`]) and by frame, submit every
+/// job, then join the replies in the caller's id order — owners are fetched in
+/// parallel, so a batch costs the slowest owner, not the sum.
+pub struct QueueEngramRows {
+    queue: Arc<EngramFetchQueue>,
+    map: EngramColumnMap,
+    frame_rows: usize,
+    breaker_failures: u32,
+    breaker_cooldown: Duration,
+    consecutive_failures: AtomicU32,
+    open_until: Mutex<Option<Instant>>,
+}
+
+impl QueueEngramRows {
+    pub fn new(queue: Arc<EngramFetchQueue>, config: &EngramRdmaConfig) -> Self {
+        Self { queue, map: config.column_map.clone(), frame_rows: config.frame_rows,
+            breaker_failures: config.breaker_failures, breaker_cooldown: config.breaker_cooldown,
+            consecutive_failures: AtomicU32::new(0), open_until: Mutex::new(None) }
+    }
+    pub fn queue(&self) -> &Arc<EngramFetchQueue> { &self.queue }
+
+    /// Whether the breaker is open right now (the remote arm is skipped without
+    /// waiting). A batch after the cooldown probes the queue again.
+    pub fn breaker_open(&self) -> bool {
+        self.open_until.lock().ok().and_then(|until| *until).is_some_and(|until| Instant::now() < until)
+    }
+
+    /// One outcome for the breaker: success closes it, a failure counts toward
+    /// the configured limit and opens it for the configured cooldown.
+    fn record_outcome(&self, ok: bool) {
+        if ok {
+            self.consecutive_failures.store(0, Ordering::Relaxed);
+            if let Ok(mut until) = self.open_until.lock() { *until = None; }
+            return;
+        }
+        let failures = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if failures >= self.breaker_failures {
+            if let Ok(mut until) = self.open_until.lock() {
+                *until = Instant::now().checked_add(self.breaker_cooldown);
+                self.queue.counters.record_breaker_open();
+            }
+        }
+    }
+
+    /// The owner of every id, in caller order.
+    fn owners(&self, ids: &[u32], layer: u8) -> Result<Vec<usize>, EngramRemoteError> {
+        let index = engram_layer_index(layer)
+            .ok_or_else(|| EngramRemoteError::Protocol(format!("layer {layer} has no engram table")))?;
+        ids.iter().map(|&id| self.map.owner_of_row(index, u64::from(id))
+            .ok_or_else(|| EngramRemoteError::Protocol(format!("row id {id} is outside engram layer {layer}"))))
+            .collect()
+    }
+}
+
+impl RemoteEngramRows for QueueEngramRows {
+    /// All-or-nothing: any hole fails the batch.
+    fn fetch_rows(&mut self, ids: &[u32], layer: u8) -> Result<Vec<Vec<u8>>, EngramRemoteError> {
+        self.fetch_rows_partial(ids, layer)?.into_iter()
+            .map(|row| row.ok_or(EngramRemoteError::Degraded)).collect()
+    }
+
+    /// Per-owner partial landing: an owner that fails leaves its
+    /// rows as holes instead of discarding the rows the others served.
+    ///
+    /// The breaker sees ONE outcome per batch: success only when every row was
+    /// served. So a single dead owner opens it after the configured failures
+    /// (each of its batches would otherwise cost a full wait), and while it is
+    /// open the batch goes to the local table without touching the queue.
+    fn fetch_rows_partial(&mut self, ids: &[u32], layer: u8) -> Result<Vec<Option<Vec<u8>>>, EngramRemoteError> {
+        if ids.is_empty() { return Ok(Vec::new()); }
+        if self.breaker_open() {
+            self.queue.counters.record_submitted();
+            self.queue.counters.record_failed(&EngramRemoteError::Degraded);
+            return Err(EngramRemoteError::Degraded);
+        }
+        let owners = self.owners(ids, layer)?;
+        let mut per_owner: Vec<Vec<usize>> = vec![Vec::new(); self.map.hosts()];
+        for (position, &owner) in owners.iter().enumerate() { per_owner[owner].push(position); }
+        let started = Instant::now();
+        // Enqueue every (owner, frame) job first, then wait: owners run in parallel.
+        let mut submitted = Vec::new();
+        for (owner, positions) in per_owner.iter().enumerate() {
+            for frame in positions.chunks(self.frame_rows) {
+                let frame_ids: Vec<u32> = frame.iter().map(|&position| ids[position]).collect();
+                if let Ok(pending) = self.queue.enqueue(&frame_ids, layer, owner) { submitted.push((frame, pending)); }
+            }
+        }
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
+        let mut served = 0usize;
+        for (frame, pending) in submitted {
+            if let Ok(rows) = self.queue.wait(pending, started) {
+                for (&position, row) in frame.iter().zip(rows) { out[position] = Some(row); }
+                served += frame.len();
+            }
+        }
+        if served > 0 { self.queue.counters.record_l1(served, started.elapsed()); }
+        self.record_outcome(served == ids.len());
+        Ok(out)
+    }
+
+    fn counters(&self) -> Option<&Arc<EngramCounters>> { Some(&self.queue.counters) }
+}
+
+/// The remote arm, built once at startup: `None` when the knob is off.
+pub struct EngramRemote {
+    config: EngramRdmaConfig,
+    queue: Arc<EngramFetchQueue>,
+    rows: SharedRemoteRows,
+}
+
+impl EngramRemote {
+    /// Read [`EngramRdmaConfig::from_env`]; `Ok(None)` with the knob off (no
+    /// queue, no other key read), an error naming the key when one is missing.
+    pub fn from_env() -> Result<Option<Self>> {
+        Ok(EngramRdmaConfig::from_env()?.map(|config| Self::new(config, Arc::clone(counters()))))
+    }
+    pub fn new(config: EngramRdmaConfig, counters: Arc<EngramCounters>) -> Self {
+        let queue = EngramFetchQueue::new(&config, counters);
+        let rows: SharedRemoteRows = Arc::new(Mutex::new(Box::new(QueueEngramRows::new(Arc::clone(&queue), &config))));
+        Self { config, queue, rows }
+    }
+    pub fn config(&self) -> &EngramRdmaConfig { &self.config }
+    /// The queue the serving loop drains ([`EngramFetchQueue::drain_ready`]).
+    pub fn queue(&self) -> &Arc<EngramFetchQueue> { &self.queue }
+    /// The row source to install with `EngramPipeline::with_remote(Some(..))`.
+    pub fn rows(&self) -> SharedRemoteRows { Arc::clone(&self.rows) }
 }
 
 #[cfg(test)]
@@ -276,5 +1065,392 @@ mod tests {
         outcome.map_err(anyhow::Error::msg)?;
         drop(ahead);
         Ok(())
+    }
+
+    // ---- the remote arm (from the v4 line's engram_remote.rs) ----
+
+    /// Every knob-on key with a value (tests only; production has no defaults).
+    fn knob_on(key: &str) -> Option<String> {
+        Some(match key {
+            ENGRAM_RDMA_ENV => "1",
+            ENGRAM_COLUMN_MAP_ENV => "even:2",
+            ENGRAM_FETCH_DEADLINE_ENV => "3000",
+            ENGRAM_QUEUE_WAIT_ENV => "50000",
+            ENGRAM_FETCH_QUEUE_DEPTH_ENV => "4",
+            ENGRAM_FRAME_ROWS_ENV => "992",
+            ENGRAM_BREAKER_FAILURES_ENV => "4",
+            ENGRAM_BREAKER_COOLDOWN_ENV => "250",
+            ENGRAM_IDLE_POLL_ENV => "1000",
+            _ => return None,
+        }.to_string())
+    }
+
+    fn config(map: &str, deadline: Duration, queue_wait: Duration, depth: usize, frame_rows: usize) -> EngramRdmaConfig {
+        EngramRdmaConfig { column_map: EngramColumnMap::parse(map).unwrap(), fetch_deadline: deadline, queue_wait,
+            queue_depth: depth, frame_rows, breaker_failures: 4, breaker_cooldown: Duration::from_millis(250),
+            idle_poll: Duration::from_millis(1) }
+    }
+
+    fn row_bytes(row: u64) -> Vec<u8> { [vec![(row % 251) as u8; 256], vec![(row % 13) as u8; 8]].concat() }
+
+    /// A serving loop on its own thread: drains every job with `answer` until dropped.
+    struct ServingLoop { stop: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
+    impl ServingLoop {
+        fn start(queue: Arc<EngramFetchQueue>,
+            answer: impl Fn(&EngramFetchJob) -> Result<Vec<Vec<u8>>> + Send + 'static) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || while !flag.load(Ordering::Acquire) {
+                if queue.drain_ready(|_| true, &answer) == 0 { std::thread::sleep(Duration::from_micros(200)); }
+            });
+            Self { stop, thread: Some(thread) }
+        }
+    }
+    impl Drop for ServingLoop {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        }
+    }
+
+    fn serve_all(job: &EngramFetchJob) -> Result<Vec<Vec<u8>>> {
+        Ok(job.ids.iter().map(|&id| row_bytes(u64::from(id))).collect())
+    }
+
+    fn head_start(layer: usize, head: usize) -> u32 { cuteafd_core::engram_column_range(layer, head).unwrap().0 as u32 }
+
+    #[test]
+    fn knob_off_builds_nothing_and_reads_no_other_engram_key() -> Result<()> {
+        for off in [None, Some("0"), Some(""), Some("off")] {
+            let mut read = Vec::new();
+            let config = EngramRdmaConfig::from_lookup(|key| {
+                read.push(key.to_string());
+                if key == ENGRAM_RDMA_ENV { off.map(str::to_string) } else { knob_on(key) }
+            })?;
+            assert!(config.is_none(), "{off:?} must be off");
+            assert_eq!(read, vec![ENGRAM_RDMA_ENV.to_string()], "knob off read only the knob");
+        }
+        assert!(EngramRdmaConfig::from_lookup(|key| if key == ENGRAM_RDMA_ENV { Some("maybe".into()) } else { None })
+            .is_err(), "a garbled knob refuses to start");
+        // The remote arm with no source installed is inert: the local path runs.
+        let table = table(0, &[1, 2, 3])?;
+        assert!(table.start_read_window_remote(&[1, 2, 3], 1, None)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn knob_on_requires_every_basis_less_limit_and_names_the_missing_key() -> Result<()> {
+        let config = EngramRdmaConfig::from_lookup(knob_on)?.expect("knob on");
+        assert_eq!(config.fetch_deadline, Duration::from_micros(3000));
+        assert_eq!(config.queue_wait, Duration::from_micros(50_000));
+        assert_eq!((config.queue_depth, config.frame_rows, config.breaker_failures), (4, 992, 4));
+        assert_eq!(config.breaker_cooldown, Duration::from_millis(250));
+        assert_eq!(config.idle_poll, Duration::from_micros(1000));
+        assert_eq!(config.column_map.hosts(), 2);
+        for key in [ENGRAM_COLUMN_MAP_ENV, ENGRAM_FETCH_DEADLINE_ENV, ENGRAM_QUEUE_WAIT_ENV,
+            ENGRAM_FETCH_QUEUE_DEPTH_ENV, ENGRAM_FRAME_ROWS_ENV, ENGRAM_BREAKER_FAILURES_ENV,
+            ENGRAM_BREAKER_COOLDOWN_ENV, ENGRAM_IDLE_POLL_ENV] {
+            let missing = EngramRdmaConfig::from_lookup(|asked| if asked == key { None } else { knob_on(asked) })
+                .expect_err("a missing limit must refuse to start");
+            assert!(format!("{missing:#}").contains(key), "{key}: {missing:#}");
+            let zero = EngramRdmaConfig::from_lookup(|asked| if asked == key { Some("0".into()) } else { knob_on(asked) });
+            assert!(zero.is_err(), "{key}=0 must be refused");
+        }
+        Ok(())
+    }
+
+    /// Knob off is today's path: a look-ahead built `with_remote(None)` reads the
+    /// same rows, bytes and counters as `new` for the same input.
+    #[test]
+    fn with_remote_none_reads_exactly_what_new_reads() -> Result<()> {
+        let tokens: Vec<Option<u32>> = (0..200).map(|i| Some(i * 13 % 99_000)).collect();
+        let history = EngramHistory::new(2)?;
+        let batch = history.prepare(0, &tokens, 200)?;
+        let rows = [batch.prefetch_rows(0)?, batch.prefetch_rows(1)?];
+        let run = |remote: bool| -> Result<Vec<(TableStatsCounts, Vec<Vec<u8>>)>> {
+            let tables = [table(0, &rows[0])?, table(1, &rows[1])?];
+            let ahead = if remote { EngramLookahead::with_remote(tables.clone(), 1, None)? }
+                else { EngramLookahead::new(tables.clone(), 1)? };
+            let _handle = ahead.start(history.fork()?, tokens.clone(), UnitPlan::new(vec![128, 200], 3));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while tables.iter().any(|t| t.weights().stats().snapshot().lookahead_pieces < 4) {
+                assert!(Instant::now() < deadline, "look-ahead did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tables.iter().enumerate().map(|(layer, table)| {
+                let mut distinct = rows[layer].clone();
+                distinct.sort_unstable();
+                distinct.dedup();
+                let (pins, lookups) = table.cache().acquire(&distinct, RowClass::Decode);
+                let bytes = lookups.iter().map(|lookup| match *lookup {
+                    Lookup::Ready(slot) => Ok(pins.row(slot).to_vec()),
+                    other => anyhow::bail!("row not cached: {other:?}"),
+                }).collect::<Result<Vec<_>>>()?;
+                Ok((TableStatsCounts::of(table), bytes))
+            }).collect()
+        };
+        assert_eq!(run(false)?, run(true)?);
+        Ok(())
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TableStatsCounts { lookahead_rows: u64, lookahead_pieces: u64, gathers: u64, rows: u64, bytes: u64 }
+    impl TableStatsCounts {
+        fn of(table: &EngramTable) -> Self {
+            let s = table.weights().stats().snapshot();
+            Self { lookahead_rows: s.lookahead_rows, lookahead_pieces: s.lookahead_pieces, gathers: s.gathers,
+                rows: s.rows, bytes: s.bytes }
+        }
+    }
+
+    #[test]
+    fn a_queued_fetch_returns_the_serving_loops_rows_in_caller_order() -> Result<()> {
+        let counters = EngramCounters::new();
+        let config = config("even:2", Duration::from_secs(2), Duration::from_secs(2), 8, 992);
+        let remote = EngramRemote::new(config, Arc::clone(&counters));
+        let _serving = ServingLoop::start(Arc::clone(remote.queue()), serve_all);
+        // Head 0 is host 0's, head 23 host 1's: one batch, two owners, mixed order.
+        let ids = vec![head_start(0, 23), head_start(0, 0), head_start(0, 23) + 1, head_start(0, 0) + 1];
+        let fetched = remote.rows().lock().unwrap().fetch_rows(&ids, 1).map_err(anyhow::Error::msg)?;
+        assert_eq!(fetched, ids.iter().map(|&id| row_bytes(u64::from(id))).collect::<Vec<_>>());
+        let snapshot = counters.snapshot();
+        assert_eq!((snapshot.submitted, snapshot.served, snapshot.failed, snapshot.l1_hits), (2, 2, 0, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_are_split_by_owning_host_and_by_frame() -> Result<()> {
+        let config = config("even:2", Duration::from_secs(2), Duration::from_secs(2), 16, 2);
+        let remote = EngramRemote::new(config, EngramCounters::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let _serving = ServingLoop::start(Arc::clone(remote.queue()), move |job| {
+            log.lock().unwrap().push((job.owner, job.ids.len(), job.request_id));
+            serve_all(job)
+        });
+        let ids: Vec<u32> = (0..5).map(|i| head_start(1, 0) + i).chain([head_start(1, 23)]).collect();
+        remote.rows().lock().unwrap().fetch_rows(&ids, 14).map_err(anyhow::Error::msg)?;
+        let mut jobs = seen.lock().unwrap().clone();
+        assert!(jobs.iter().all(|job| job.2 >= ENGRAM_FETCH_REQUEST_ID_BASE), "fetch ids live above the wave ids");
+        jobs.sort();
+        let shape: Vec<(usize, usize)> = jobs.iter().map(|job| (job.0, job.1)).collect();
+        assert_eq!(shape, vec![(0, 1), (0, 2), (0, 2), (1, 1)], "5 rows of host 0 in frames of 2, 1 row of host 1");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unposted_fetch_is_a_queue_wait_and_a_silent_owner_is_a_deadline() -> Result<()> {
+        // Nobody drains: the job is never posted.
+        let counters = EngramCounters::new();
+        let remote = EngramRemote::new(config("even:1", Duration::from_millis(2), Duration::from_millis(2), 8, 992),
+            Arc::clone(&counters));
+        let error = remote.rows().lock().unwrap().fetch_rows(&[head_start(0, 0)], 1).expect_err("never posted");
+        assert_eq!(error, EngramRemoteError::Degraded, "a hole fails the all-or-nothing read");
+        assert_eq!(counters.snapshot().failed_queue_wait, 1);
+        assert!(remote.queue().try_pop().is_none(), "the abandoned job is discarded, not fetched");
+        // Posted, never answered: the wire deadline.
+        let counters = EngramCounters::new();
+        let remote = EngramRemote::new(config("even:1", Duration::from_millis(2), Duration::from_secs(2), 8, 992),
+            Arc::clone(&counters));
+        let queue = Arc::clone(remote.queue());
+        let (keep, kept) = std::sync::mpsc::channel();
+        let poster = std::thread::spawn(move || loop {
+            if let Some(job) = queue.try_pop() { job.mark_posted(); let _ = keep.send(job); break; }
+            std::thread::sleep(Duration::from_micros(100));
+        });
+        let partial = remote.rows().lock().unwrap().fetch_rows_partial(&[head_start(0, 0)], 1).map_err(anyhow::Error::msg)?;
+        poster.join().unwrap();
+        drop(kept);
+        assert_eq!(partial, vec![None]);
+        let snapshot = counters.snapshot();
+        assert_eq!((snapshot.failed_deadline, snapshot.failed_queue_wait, snapshot.served), (1, 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_queue_refuses_without_blocking() -> Result<()> {
+        let counters = EngramCounters::new();
+        let config = config("even:1", Duration::from_millis(50), Duration::from_millis(50), 1, 1);
+        let remote = EngramRemote::new(config, Arc::clone(&counters));
+        // Two frames of one row each into a queue of one: the second is refused at once.
+        let started = Instant::now();
+        let partial = remote.rows().lock().unwrap()
+            .fetch_rows_partial(&[head_start(0, 0), head_start(0, 0) + 1], 1).map_err(anyhow::Error::msg)?;
+        assert_eq!(partial, vec![None, None]);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let snapshot = counters.snapshot();
+        assert_eq!((snapshot.failed_queue_full, snapshot.failed_queue_wait), (1, 1));
+        Ok(())
+    }
+
+    /// Per-owner holes, one outcome per job: a dead owner leaves holes only at its own
+    /// rows; every job has exactly one outcome.
+    #[test]
+    fn a_dead_owner_costs_only_its_own_rows_and_every_job_has_one_outcome() -> Result<()> {
+        let counters = EngramCounters::new();
+        let remote = EngramRemote::new(config("even:2", Duration::from_secs(2), Duration::from_secs(2), 8, 992),
+            Arc::clone(&counters));
+        let _serving = ServingLoop::start(Arc::clone(remote.queue()), |job| {
+            if job.owner == 1 { anyhow::bail!("endpoint 1 rejects the fetch") } else { serve_all(job) }
+        });
+        let ids = vec![head_start(0, 0), head_start(0, 23), head_start(0, 1)];
+        let partial = remote.rows().lock().unwrap().fetch_rows_partial(&ids, 1).map_err(anyhow::Error::msg)?;
+        assert_eq!(partial, vec![Some(row_bytes(u64::from(ids[0]))), None, Some(row_bytes(u64::from(ids[2])))]);
+        let s = counters.snapshot();
+        assert_eq!(s.submitted, s.served + s.failed);
+        assert_eq!(s.failed, s.failed_deadline + s.failed_queue_wait + s.failed_queue_full + s.failed_degraded
+            + s.failed_protocol);
+        assert_eq!((s.served, s.failed_protocol, s.l1_hits), (1, 1, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn remote_row_reads_split_planes_and_fill_only_their_holes() {
+        let mut read = RemoteRowRead::with_holes(vec![Some(row_bytes(1)), None, Some(row_bytes(3)), None], [256, 8]).unwrap();
+        assert_eq!((read.missing(), read.misses(), read.len()), (vec![1, 3], 2, 4));
+        assert!(!read.poll());
+        let [weight, scale] = read.row(0);
+        assert_eq!((weight.len(), scale.len(), weight[0], scale[0]), (256, 8, 1, 1));
+        read.fill(vec![row_bytes(2), row_bytes(4)]).unwrap();
+        assert!(read.poll());
+        assert_eq!(read.row(3)[0][0], 4);
+        assert!(RemoteRowRead::with_holes(vec![None, None], [256, 8]).unwrap().fill(vec![row_bytes(0)]).is_err());
+        assert!(RemoteRowRead::new(vec![vec![0; 100]], [256, 8]).is_err(), "a wrong-width row is refused");
+    }
+
+    struct FakeSource { fail: bool, calls: std::cell::Cell<usize> }
+    impl EngramRowSource for FakeSource {
+        fn fetch_rows(&self, ids: &[u32], _layer: u8, _deadline: Duration) -> Result<Vec<Vec<u8>>, EngramRemoteError> {
+            self.calls.set(self.calls.get() + 1);
+            if self.fail { return Err(EngramRemoteError::Deadline); }
+            Ok(ids.iter().map(|&id| vec![id as u8 ^ 0xff; 264]).collect())
+        }
+    }
+    fn local(ids: &[u32], _layer: u8) -> std::result::Result<Vec<Vec<u8>>, String> {
+        Ok(ids.iter().map(|&id| vec![id as u8; 264]).collect())
+    }
+    fn source(fail: bool) -> RemoteEngramSource<FakeSource, fn(&[u32], u8) -> std::result::Result<Vec<Vec<u8>>, String>> {
+        RemoteEngramSource::new(FakeSource { fail, calls: Default::default() }, local, 6, Duration::from_millis(3))
+    }
+
+    #[test]
+    fn the_synchronous_source_serves_l1_and_falls_back_per_shard() {
+        let mut healthy = source(false);
+        assert_eq!(healthy.fetch(0, &[1, 2], 1).unwrap()[0][0], 1 ^ 0xff);
+        assert_eq!(healthy.counters().l1_hits, 2);
+        assert_eq!(healthy.fetch_batch(&[vec![1], vec![2, 3]], 1).unwrap().len(), 2);
+        let mut failing = source(true);
+        assert_eq!(failing.fetch(2, &[9, 10], 1).unwrap()[0][0], 9, "the rows came from the local table");
+        assert!(failing.shards().is_degraded(2));
+        failing.fetch(2, &[11], 1).unwrap();
+        assert_eq!(failing.counters().degraded_batches, 1, "a degraded shard is not retried");
+        assert_eq!(failing.counters().l2_hits, 3);
+        assert!(failing.shards().is_degraded(6), "an unknown shard counts as degraded");
+        let mut single = SingleShardRows::new(source(true), 4);
+        assert_eq!(single.fetch_rows(&[5], 1).unwrap()[0][0], 5);
+        assert_eq!(single.counters().l2_hits, 1);
+    }
+
+    /// The landing end to end: the owner serves even ids, odd ids are holes the
+    /// look-ahead reads from the local table; both land the same bytes in the cache.
+    #[test]
+    fn a_remote_landing_fills_its_holes_from_the_local_table() -> Result<()> {
+        struct HalfOwner { calls: Arc<AtomicU64> }
+        impl RemoteEngramRows for HalfOwner {
+            fn fetch_rows(&mut self, _ids: &[u32], _layer: u8) -> Result<Vec<Vec<u8>>, EngramRemoteError> {
+                unreachable!("the look-ahead takes the partial read")
+            }
+            fn fetch_rows_partial(&mut self, ids: &[u32], _layer: u8) -> Result<Vec<Option<Vec<u8>>>, EngramRemoteError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(ids.iter().map(|&id| (id % 2 == 0).then(|| row_bytes(u64::from(id)))).collect())
+            }
+        }
+        let history = EngramHistory::new(2)?;
+        let batch = history.prepare(0, &[Some(21), Some(22), Some(23)], 3)?;
+        let rows = [batch.prefetch_rows(0)?, batch.prefetch_rows(1)?];
+        let tables = [table(0, &rows[0])?, table(1, &rows[1])?];
+        let calls = Arc::new(AtomicU64::new(0));
+        let remote: SharedRemoteRows = Arc::new(Mutex::new(Box::new(HalfOwner { calls: Arc::clone(&calls) })));
+        let ahead = EngramLookahead::with_remote(tables.clone(), 1, Some(remote))?;
+        ahead.decode(0, rows.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tables.iter().any(|t| t.weights().stats().snapshot().lookahead_pieces < 1) {
+            assert!(Instant::now() < deadline, "remote look-ahead did not land");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(calls.load(Ordering::Relaxed) >= 2, "both layers asked the remote source");
+        for (layer, table) in tables.iter().enumerate() {
+            let (pins, lookups) = table.cache().acquire(&rows[layer], RowClass::Decode);
+            for (lookup, &row) in lookups.iter().zip(&rows[layer]) {
+                let Lookup::Ready(slot) = *lookup else { panic!("row {row} not cached: {lookup:?}") };
+                assert_eq!(pins.row(slot), &row_bytes(row)[..], "row {row} (even = remote, odd = local)");
+            }
+        }
+        Ok(())
+    }
+
+    // ---- defects 1, 2, 4: failing-first on the v4-line behaviour ----
+
+    /// Defect 1: a deadline miss on the wire must be counted as `failed_deadline`
+    /// (the v4 drain mapped every fetch error to `Protocol`).
+    #[test]
+    fn a_wire_deadline_miss_is_counted_as_failed_deadline_not_protocol() -> Result<()> {
+        let counters = EngramCounters::new();
+        let remote = EngramRemote::new(config("even:1", Duration::from_secs(2), Duration::from_secs(2), 8, 992),
+            Arc::clone(&counters));
+        let _serving = ServingLoop::start(Arc::clone(remote.queue()),
+            |_job| Err(anyhow::Error::new(EngramDeadlineMissed).context("rank 0 kind-5 fetch")));
+        let partial = remote.rows().lock().unwrap().fetch_rows_partial(&[head_start(0, 0)], 1).map_err(anyhow::Error::msg)?;
+        assert_eq!(partial, vec![None]);
+        let s = counters.snapshot();
+        assert_eq!((s.failed_deadline, s.failed_protocol), (1, 0), "a wire deadline miss is a deadline, not a protocol error");
+        // Any other wire error is still a protocol error.
+        assert_eq!(EngramRemoteError::from_fetch_error(&anyhow::anyhow!("endpoint rejects Fp8Debug ingress")),
+            EngramRemoteError::Protocol("endpoint rejects Fp8Debug ingress".into()));
+        Ok(())
+    }
+
+    /// Defect 2: the breaker counts whole-batch outcomes, so ONE dead owner opens
+    /// it (v4: every served job reset the counter, so it never opened).
+    #[test]
+    fn one_dead_owner_opens_the_breaker() -> Result<()> {
+        let counters = EngramCounters::new();
+        let mut config = config("even:2", Duration::from_secs(2), Duration::from_secs(2), 8, 992);
+        config.breaker_failures = 3;
+        config.breaker_cooldown = Duration::from_secs(60);
+        let queue = EngramFetchQueue::new(&config, Arc::clone(&counters));
+        let mut rows = QueueEngramRows::new(Arc::clone(&queue), &config);
+        let _serving = ServingLoop::start(Arc::clone(&queue), |job| {
+            if job.owner == 1 { anyhow::bail!("host 1 is down") } else { serve_all(job) }
+        });
+        let ids = [head_start(0, 0), head_start(0, 23)];
+        for batch in 0..3 {
+            assert!(!rows.breaker_open(), "open before batch {batch}");
+            let partial = rows.fetch_rows_partial(&ids, 1).map_err(anyhow::Error::msg)?;
+            assert!(partial[0].is_some() && partial[1].is_none());
+        }
+        assert!(rows.breaker_open(), "3 failed batches (one dead owner each) must open the breaker");
+        let before = counters.snapshot();
+        let skipped = rows.fetch_rows_partial(&ids, 1);
+        assert!(skipped.is_err() || skipped.as_ref().unwrap().iter().all(Option::is_none));
+        let after = counters.snapshot();
+        assert_eq!(after.served, before.served, "an open breaker sends nothing to the wire");
+        assert_eq!(after.breaker_opens, 1);
+        Ok(())
+    }
+
+    /// Defect 4: the request-id base's comment states its real basis (wave ids
+    /// are `v41_backbone_router.rs::next_request_id`, a sequence from 1, and a
+    /// reply is checked by `request_id` equality) and cites no demux, which v5
+    /// does not have (replies are attributed FIFO per connection).
+    #[test]
+    fn the_request_id_base_comment_names_its_real_basis() {
+        let source = include_str!("engram_lookahead.rs");
+        let at = source.find("pub const ENGRAM_FETCH_REQUEST_ID_BASE").expect("the constant");
+        let doc: Vec<&str> = source[..at].lines().rev().take_while(|line| line.trim_start().starts_with("///")).collect();
+        let doc = doc.into_iter().rev().collect::<Vec<_>>().join("\n");
+        assert!(!doc.to_lowercase().contains("demux"), "the comment cites a demux v5 does not have:\n{doc}");
+        assert!(doc.contains("next_request_id"), "the comment must name the wave-id sequence it avoids:\n{doc}");
+        assert!(ENGRAM_FETCH_REQUEST_ID_BASE > u64::MAX / 2);
     }
 }

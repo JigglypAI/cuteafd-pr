@@ -50,7 +50,8 @@ pub mod memory_policy;
 pub mod packed_head;
 pub mod media;
 pub use media::{AudioKey, ImageKey, MediaKey, MediaSpan};
-pub use engram::{EngramBatch, EngramError, EngramHashes, EngramHistory, EngramPrefillCursor, ENGRAM_LAYERS, ENGRAM_ROWS, ENGRAM_COMPRESSED_VOCAB};
+pub use engram::{EngramBatch, EngramError, EngramHashes, EngramHistory, EngramPrefillCursor, ENGRAM_LAYERS, ENGRAM_ROWS, ENGRAM_COMPRESSED_VOCAB,
+    engram_column_for_row, engram_column_range, EngramColumnMap, EngramColumnMapError, ENGRAM_COLUMNS, ENGRAM_HEADS};
 mod attention_geometry;
 mod constants;
 mod debug_expert;
