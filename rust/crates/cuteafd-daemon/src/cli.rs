@@ -1108,25 +1108,39 @@ mod tests {
                 assert_eq!(actual, expected, "{command}");
             }
         }
-        // Dense Qwen and MiniMax bundled dSpark default to BF16 and accept explicit FP8, failing closed otherwise.
-        for (flags, expected) in [(vec![], GqaPlaneKvLayout::Bf16),
-            (vec!["--draft-kv-cache", "bf16"], GqaPlaneKvLayout::Bf16),
-            (vec!["--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8)] {
-            for command in ["serve-qwen35", "qwen35-golden", "serve-minimax"] {
+        // Production serve-qwen35 and serve-minimax fix --draft-kv-cache to BF16 until Phase 3
+        // integrated FP8 qualification lands; qwen35-golden keeps BF16/FP8 for qualification.
+        for flags in [vec![], vec!["--draft-kv-cache", "bf16"]] {
+            for command in ["serve-qwen35", "serve-minimax"] {
                 let parsed = super::Cli::try_parse_from(
                     ["cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so"]
                         .into_iter().chain(flags.iter().copied())).unwrap();
                 let actual = match parsed.command {
                     super::Commands::ServeQwen35(args) => args.draft_kv_cache,
-                    super::Commands::Qwen35Golden(args) => args.draft_kv_cache,
                     super::Commands::ServeMinimax(args) => args.draft_kv_cache,
-                    _ => panic!("expected dense/minimax command"),
+                    _ => panic!("expected dense/minimax serve command"),
                 };
-                assert_eq!(actual, expected, "{command}");
+                assert_eq!(actual, GqaPlaneKvLayout::Bf16, "{command}");
             }
         }
+        for command in ["serve-qwen35", "serve-minimax"] {
+            assert!(super::Cli::try_parse_from([
+                "cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so",
+                "--draft-kv-cache", "fp8"
+            ]).is_err(), "{command} must refuse fp8 until integrated qualification");
+        }
+        for (flags, expected) in [(vec![], GqaPlaneKvLayout::Bf16),
+            (vec!["--draft-kv-cache", "bf16"], GqaPlaneKvLayout::Bf16),
+            (vec!["--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8)] {
+            let super::Commands::Qwen35Golden(args) = super::Cli::try_parse_from(
+                ["cuteafd", "qwen35-golden", "--snapshot", "/model", "--native-lib", "/native.so"]
+                    .into_iter().chain(flags.iter().copied())).unwrap().command else {
+                panic!("expected qwen35-golden");
+            };
+            assert_eq!(args.draft_kv_cache, expected);
+        }
         for command in ["serve-qwen35", "qwen35-golden", "serve-minimax", "serve-glm"] {
-            for bad in ["int8", "i8", "i4", "fp8:fp8"] {
+            for bad in ["int8", "i8", "i4", "fp8:fp8", "bf16:bf16"] {
                 assert!(super::Cli::try_parse_from([
                     "cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so",
                     "--draft-kv-cache", bad

@@ -524,6 +524,16 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
     }
 }
 
+/// Production serving fixes dense Qwen drafter KV to BF16 until Phase 3 integrated
+/// FP8 qualification lands; `qwen35-golden` retains BF16/FP8 for qualification.
+fn parse_fixed_bf16_draft_kv(value: &str) -> std::result::Result<cuteafd_core::GqaPlaneKvLayout, String> {
+    let layout: cuteafd_core::GqaPlaneKvLayout = cuteafd_core::parse_single_kv(value).map_err(|error| error.to_string())?;
+    if layout != cuteafd_core::GqaPlaneKvLayout::Bf16 {
+        return Err(format!("--draft-kv-cache={layout}: qwen3_5 stores bf16 only until integrated FP8 serving qualification lands"));
+    }
+    Ok(layout)
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct ServeArgs {
     #[arg(long, default_value = "bf16")]
@@ -550,8 +560,8 @@ pub(crate) struct ServeArgs {
     /// `GQA_KV_CACHE`: full-attention KV storage only; GDN recurrence remains FP32.
     #[arg(long = "gqa-kv-cache", default_value = "fp8")]
     pub kv_cache: cuteafd_core::GqaRowKvLayout,
-    /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format.
-    #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format (fixed bf16 in serving).
+    #[arg(long, default_value = "bf16", value_parser = parse_fixed_bf16_draft_kv)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Bound packed rows to the singleton arithmetic route for exact validation.
     #[arg(long, value_enum, default_value_t = crate::shared::prefill_packing::PackingMode::default())]
@@ -583,6 +593,8 @@ pub(crate) struct ServeArgs {
 }
 
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
+    ensure!(args.draft_kv_cache == cuteafd_core::GqaPlaneKvLayout::Bf16,
+        "--draft-kv-cache={}: qwen3_5 stores bf16 only until integrated FP8 serving qualification lands", args.draft_kv_cache);
     args.draft_length.report_inactive(args.draft.is_some() || args.mtp > 0);
     cuteafd_core::concurrency::validate("qwen3_5", args.max_sequences as u64)?;
     args.prefix.resolve_entries(args.max_sequences as usize);

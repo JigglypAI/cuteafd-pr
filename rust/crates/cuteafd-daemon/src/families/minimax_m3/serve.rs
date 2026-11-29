@@ -6,6 +6,16 @@ use cuteafd_core::expert_usage::Reader;
 use cuteafd_loader::{families::minimax_m3::MiniMaxM3Config, placement::planner::PrefillShape, plan::Checkpoint};
 use std::{net::SocketAddr, sync::Arc};
 
+/// Production serving fixes MiniMax bundled dSpark KV to BF16 until Phase 3
+/// integrated FP8 qualification lands.
+fn parse_fixed_bf16_draft_kv(value: &str) -> std::result::Result<cuteafd_core::GqaPlaneKvLayout, String> {
+    let layout: cuteafd_core::GqaPlaneKvLayout = cuteafd_core::parse_single_kv(value).map_err(|error| error.to_string())?;
+    if layout != cuteafd_core::GqaPlaneKvLayout::Bf16 {
+        return Err(format!("--draft-kv-cache={layout}: minimax_m3 stores bf16 only until integrated FP8 serving qualification lands"));
+    }
+    Ok(layout)
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct ServeArgs {
     /// Bounded decode/verify CUDA graph replay; false runs decode eagerly and charges no reserve.
@@ -39,8 +49,8 @@ pub(crate) struct ServeArgs {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
         num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub dspark: bool,
-    /// `DRAFT_KV_CACHE`: bundled DSpark drafter KV ring format.
-    #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    /// `DRAFT_KV_CACHE`: bundled DSpark drafter KV ring format (fixed bf16 in serving).
+    #[arg(long, default_value = "bf16", value_parser = parse_fixed_bf16_draft_kv)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[command(flatten)] pub draft_length: crate::shared::draft::length::DraftLength,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
@@ -80,6 +90,8 @@ impl ServeArgs {
 }
 
 pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
+    ensure!(args.draft_kv_cache == cuteafd_core::GqaPlaneKvLayout::Bf16,
+        "--draft-kv-cache={}: minimax_m3 stores bf16 only until integrated FP8 serving qualification lands", args.draft_kv_cache);
     use crate::shared::qwen::scheduler::{self, Backend};
     use cuteafd_api::openai::{ModelProfile, NativeRequest};
     use std::sync::Mutex;
