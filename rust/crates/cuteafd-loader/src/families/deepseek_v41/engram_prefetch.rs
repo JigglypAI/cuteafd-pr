@@ -332,11 +332,27 @@ fn shard_bytes(geometry: &ShardGeometry, map: &EngramColumnMap, host: usize) -> 
     }).sum()
 }
 
-/// Refuse a shard of `shard_bytes` when it exceeds `mem_available` bytes.
+/// Headroom a shard must leave in `MemAvailable` before it is mapped.
+///
+/// Basis: the mapping is `MAP_POPULATE`d, so the
+/// kernel must be able to make every page resident at open. `MemAvailable`
+/// does not account for the mapping's own page tables (94 GiB at 2 MiB pages
+/// is 48,128 PTEs = 385 KiB) nor for the process's resident growth while it
+/// serves, and a shard that exactly equals `MemAvailable` leaves the kernel no
+/// room to fault its last page in — the old check had 0 B margin. 1 GiB is the
+/// margin an earlier review recommended and is
+/// ~2,700x the page tables it must cover.
+pub const ENGRAM_SHARD_MARGIN_BYTES: u64 = 1 << 30;
+
+/// Refuse a shard of `shard_bytes` when it exceeds `mem_available` bytes less
+/// [`ENGRAM_SHARD_MARGIN_BYTES`].
 fn check_shard_fits(host: usize, shard_bytes: u64, mem_available: u64) -> Result<()> {
-    ensure!(shard_bytes <= mem_available,
-        "engram shard for host {host} is {shard_bytes} B ({:.1} GiB) but MemAvailable is {mem_available} B ({:.1} GiB): refusing to load",
-        shard_bytes as f64 / (1u64 << 30) as f64, mem_available as f64 / (1u64 << 30) as f64);
+    let budget = mem_available.saturating_sub(ENGRAM_SHARD_MARGIN_BYTES);
+    ensure!(shard_bytes <= budget,
+        "engram shard for host {host} is {shard_bytes} B ({:.1} GiB) but MemAvailable is {mem_available} B ({:.1} GiB) \
+        less the {:.1} GiB margin = {budget} B ({:.1} GiB): refusing to load",
+        shard_bytes as f64 / (1u64 << 30) as f64, mem_available as f64 / (1u64 << 30) as f64,
+        ENGRAM_SHARD_MARGIN_BYTES as f64 / (1u64 << 30) as f64, budget as f64 / (1u64 << 30) as f64);
     Ok(())
 }
 
@@ -411,25 +427,67 @@ fn map_aligned(file: &std::fs::File, offset: u64, len: u64) -> Result<(std::ptr:
     let mapped_len = usize::try_from(map_end - map_offset).context("engram mapping length overflow")?;
     ensure!(mapped_len <= isize::MAX as usize, "engram mapping exceeds addressable size");
     let file_offset = libc::off_t::try_from(map_offset).context("engram mapping offset overflow")?;
-    // Over-map by one huge page so the base can be trimmed to a 2 MiB boundary.
-    // Mapping past EOF is allowed; the padding is never read.
+    // Reserve an address range with one huge page of slack, then map the file
+    // at the 2 MiB-aligned address inside it with `MAP_FIXED`.
+    //
+    // The old code mapped the file at a NULL hint and then
+    // `munmap`ped the unaligned head, which left the surviving mapping starting
+    // at file offset `map_offset + head` while `data_offset` still assumed
+    // `map_offset` — correct only when the kernel happened to return a 2 MiB
+    // aligned address (head == 0). Reserving first and mapping with `MAP_FIXED`
+    // makes the base 2 MiB aligned AND the file offset exactly `map_offset`, so
+    // `data_offset` is right for every address the kernel returns.
     let reserve = mapped_len.checked_add(HUGE_PAGE_BYTES as usize).context("engram mapping reserve overflow")?;
-    // SAFETY: a fresh read-only private mapping of a validated file range.
-    let raw = unsafe { libc::mmap(std::ptr::null_mut(), reserve, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), file_offset) };
+    // SAFETY: a fresh anonymous reservation; nothing else owns this range.
+    let raw = unsafe { libc::mmap(std::ptr::null_mut(), reserve, libc::PROT_NONE,
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
     if raw == libc::MAP_FAILED {
-        return Err(std::io::Error::last_os_error()).context("mapping engram shard");
+        return Err(std::io::Error::last_os_error()).context("reserving engram shard address range");
     }
     let addr = raw as usize;
     let aligned = (addr + HUGE_PAGE_BYTES as usize - 1) & !(HUGE_PAGE_BYTES as usize - 1);
     let (head, tail) = (aligned - addr, addr + reserve - (aligned + mapped_len));
-    // SAFETY: head/tail are the unaligned ends of the mapping just created.
+    // SAFETY: head/tail are the unaligned ends of the reservation just created.
     unsafe {
         if head > 0 { libc::munmap(raw.cast(), head); }
         if tail > 0 { libc::munmap((aligned + mapped_len) as *mut libc::c_void, tail); }
     }
+    // SAFETY: `[aligned, aligned + mapped_len)` is our own reservation, so
+    // MAP_FIXED replaces it and cannot clobber anyone else's mapping.
+    let mapped = unsafe { libc::mmap(aligned as *mut libc::c_void, mapped_len, libc::PROT_READ,
+        libc::MAP_PRIVATE | libc::MAP_FIXED, file.as_raw_fd(), file_offset) };
+    if mapped == libc::MAP_FAILED {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::munmap(aligned as *mut libc::c_void, mapped_len); }
+        return Err(error).context("mapping engram shard");
+    }
     let base = std::ptr::NonNull::new(aligned as *mut u8).context("engram mapping returned null")?;
+    // Make every file-backed page resident NOW, at
+    // open, so the first `serve_rows` on the Spark's single-threaded expert
+    // loop takes no major storage fault. Without this the mapping was
+    // empty after startup and the first access per 4 KiB page blocked the whole
+    // rank's MoE decode and prefill waves for 1-10+ ms.
+    //
+    // `MADV_POPULATE_READ` (not `MAP_POPULATE`) because the mapping is rounded
+    // up to a 2 MiB boundary and may extend past EOF: populating a page with no
+    // file backing is a SIGBUS, while `MADV_POPULATE_READ` reports it. Only the
+    // file-backed prefix is populated; the padding is never read.
+    let file_len = file.metadata().context("reading engram shard length")?.len();
+    let backed = mapped_len.min(usize::try_from(file_len.saturating_sub(map_offset)).unwrap_or(usize::MAX));
     // SAFETY: base/mapped_len describe the live mapping. Advice only, never fatal.
     unsafe {
+        // Populate BEFORE advising huge pages: on a huge-page-capable backing
+        // (tmpfs/shmem) a 2 MiB fault that crosses EOF is a SIGBUS, which
+        // `MADV_POPULATE_READ` reports as EFAULT. Populating first faults 4 KiB
+        // pages; `MADV_HUGEPAGE` then lets khugepaged collapse them.
+        if backed > 0 {
+            let rc = libc::madvise(base.as_ptr().cast(), backed, libc::MADV_POPULATE_READ);
+            if rc != 0 {
+                let error = std::io::Error::last_os_error();
+                libc::munmap(base.as_ptr().cast(), mapped_len);
+                return Err(error).context("populating engram shard mapping");
+            }
+        }
         libc::madvise(base.as_ptr().cast(), mapped_len, libc::MADV_HUGEPAGE);
         libc::madvise(base.as_ptr().cast(), mapped_len, libc::MADV_RANDOM);
     }
@@ -759,8 +817,10 @@ mod tests {
         let (_dir, planes) = fixture(&geometry, false)?;
         let map = EngramColumnMap::even(2).unwrap();
         let bytes = shard_bytes(&geometry, &map, 1);
-        assert!(EngramShard::open_with(&geometry, 1, &map, [&planes[0], &planes[1]], bytes).is_ok(), "exactly fits");
-        let refused = EngramShard::open_with(&geometry, 1, &map, [&planes[0], &planes[1]], bytes - 1)
+        // The shard must leave ENGRAM_SHARD_MARGIN_BYTES.
+        let fits = bytes + ENGRAM_SHARD_MARGIN_BYTES;
+        assert!(EngramShard::open_with(&geometry, 1, &map, [&planes[0], &planes[1]], fits).is_ok(), "exactly fits");
+        let refused = EngramShard::open_with(&geometry, 1, &map, [&planes[0], &planes[1]], fits - 1)
             .err().expect("one byte short must refuse");
         assert!(format!("{refused:#}").contains("refusing to load"), "{refused:#}");
         // The arithmetic at the official geometry: 2 hosts x 24 columns, 4 hosts x 12.
@@ -779,6 +839,55 @@ mod tests {
         assert!(check_shard_fits(0, host_bytes, 55 << 30).is_err());
         assert_eq!(parse_mem_available("MemTotal: 10 kB\nMemAvailable:   2048 kB\n")?, 2 << 20);
         assert!(parse_mem_available("MemTotal: 10 kB\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_shard_that_leaves_no_margin_is_refused() -> Result<()> {
+        // The old check had 0 B margin, so a shard
+        // exactly equal to MemAvailable was admitted and the kernel had no room
+        // to fault its last page in.
+        let official = ShardGeometry::official();
+        let map = EngramColumnMap::even(2).unwrap();
+        let host_bytes = shard_bytes(&official, &map, 0);
+        assert!(check_shard_fits(0, host_bytes, host_bytes).is_err(), "0 B margin must refuse");
+        assert!(check_shard_fits(0, host_bytes, host_bytes + ENGRAM_SHARD_MARGIN_BYTES).is_ok(),
+            "shard + margin exactly fits");
+        assert!(check_shard_fits(0, host_bytes, host_bytes + ENGRAM_SHARD_MARGIN_BYTES - 1).is_err(),
+            "one byte short of the margin must refuse");
+        Ok(())
+    }
+
+    /// Resident pages of this process (`/proc/self/statm` field 2).
+    fn resident_pages() -> u64 {
+        let statm = std::fs::read_to_string("/proc/self/statm").expect("/proc/self/statm");
+        statm.split_whitespace().nth(1).and_then(|value| value.parse().ok()).expect("statm resident field")
+    }
+
+    #[test]
+    fn a_mapped_segment_is_populated_at_open_so_serving_takes_no_major_faults() -> Result<()> {
+        // Without MADV_POPULATE_READ the mapping was
+        // empty after startup and the first serve_rows took a major fault per
+        // 4 KiB page on the Spark's single-threaded expert loop.
+        //
+        // The proof is the process's resident set, not `mincore`: mincore counts
+        // page-cache residency, which a just-written fixture already has, so it
+        // cannot tell a populated mapping from an untouched one. RSS only grows
+        // when the mapping's pages have PTEs, which is exactly what populating
+        // does at open.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rows.bin");
+        let len = 8u64 << 20; // exactly 2 MiB-aligned: no padding past EOF
+        std::fs::write(&path, vec![0x5au8; len as usize])?;
+        let file = std::fs::File::open(&path)?;
+        let before = resident_pages();
+        let (base, _data_offset, mapped_len, _map_offset) = map_aligned(&file, 0, len)?;
+        let after = resident_pages();
+        // SAFETY: the mapping this test created.
+        unsafe { libc::munmap(base.as_ptr().cast(), mapped_len); }
+        let grew = after.saturating_sub(before) * 4096;
+        assert!(grew >= len,
+            "the mapping must be resident at open: RSS grew {grew} B, expected at least {len} B");
         Ok(())
     }
 

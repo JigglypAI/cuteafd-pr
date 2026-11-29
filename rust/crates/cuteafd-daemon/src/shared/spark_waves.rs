@@ -836,6 +836,9 @@ pub(crate) trait Transport: Send + 'static {
     }
     /// Whether `rank` can take a fetch now (also reaps stale fetch entries).
     fn engram_rank_free(&mut self, _rank: usize) -> bool { false }
+    /// How many fetches `rank` can take in one
+    /// drain batch (its free reply-ring slots). 0 = this transport cannot say.
+    fn engram_rank_slots(&mut self, _rank: usize) -> usize { 0 }
     /// The check that one frame of `frame_rows` row ids fits every rank's reply slot.
     fn ensure_engram_frame_fits(&self, _frame_rows: usize) -> Result<()> {
         anyhow::bail!("this transport cannot serve an Engram fetch")
@@ -867,6 +870,7 @@ impl Transport for SparkExperts {
         SparkExperts::fetch_engram(self, rank, request, deadline)
     }
     fn engram_rank_free(&mut self, rank: usize) -> bool { SparkExperts::engram_rank_free(self, rank) }
+    fn engram_rank_slots(&mut self, rank: usize) -> usize { SparkExperts::engram_rank_slots(self, rank) }
     fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {
         SparkExperts::ensure_engram_frame_fits(self, frame_rows)
     }
@@ -988,7 +992,21 @@ impl<T: Transport> Backend for Native<T> {
         // batch costs the slowest owner's round trip, not the sum of every
         // owner's (the serial per-job drain was the 3.2x cost).
         let transport = std::cell::RefCell::new(&mut self.transport);
-        engram.queue.drain_ready_batched(|owner| transport.borrow_mut().engram_rank_free(owner), |jobs| {
+        // Bound the pops per owner to the reply-ring
+        // slots it has free. `drain_ready_batched` pops every ready job BEFORE
+        // posting any, so `engram_rank_free` (which reads `pending[rank]`) cannot
+        // see the jobs already popped for that owner; without this bound a burst
+        // of more than `depth - max_waves` jobs for one rank posts the excess
+        // into a full ring and fails them as `Protocol`, tripping the breaker.
+        let mut popped: Vec<usize> = vec![0; cuteafd_core::MAX_SPARK_WORLD];
+        engram.queue.drain_ready_batched(|owner| {
+            let mut transport = transport.borrow_mut();
+            let slots = transport.engram_rank_slots(owner);
+            if popped.get(owner).copied().unwrap_or(0) >= slots { return false; }
+            if !transport.engram_rank_free(owner) { return false; }
+            if let Some(count) = popped.get_mut(owner) { *count += 1; }
+            true
+        }, |jobs| {
             let mut results: Vec<Option<Result<Vec<Vec<u8>>>>> = (0..jobs.len()).map(|_| None).collect();
             let mut requests: Vec<(usize, usize, ExpertProtocolV2Request)> = Vec::with_capacity(jobs.len());
             for (index, job) in jobs.iter().enumerate() {

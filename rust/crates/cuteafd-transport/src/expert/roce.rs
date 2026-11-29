@@ -230,6 +230,13 @@ impl SparkExperts {
         self.open_waves.is_empty() && self.clients.engram_rank_free(rank)
     }
 
+    /// The reply-ring slots `rank` has free for a
+    /// drain batch (0 with a wave in flight).
+    pub fn engram_rank_slots(&mut self, rank: usize) -> usize {
+        if !self.open_waves.is_empty() { return 0; }
+        self.clients.engram_rank_slots(rank)
+    }
+
     /// The check that one frame of `frame_rows` Engram row ids fits every
     /// rank's reply slot (run when the knob-on drain is installed).
     pub fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {

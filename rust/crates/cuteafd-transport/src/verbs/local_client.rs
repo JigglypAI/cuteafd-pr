@@ -402,6 +402,24 @@ impl LocalTp4Client {
             && self.pending[rank].len() + self.max_waves < session.response_ring.depth)
     }
 
+    /// How many kind-5 fetches `rank` can take in
+    /// ONE drain batch — the reply-ring slots left after the transport's
+    /// admitted waves and the fetch entries already pending. [`Self::engram_rank_free`]
+    /// is the same bound for a single fetch; a batch that pops more than this
+    /// posts the excess into a full ring and fails them as `Protocol`, which
+    /// trips the breaker. No new number: the ring depth and `max_waves` are the
+    /// ones the transport already admits.
+    pub(crate) fn engram_rank_slots(&mut self, rank: usize) -> usize {
+        if !self.waves.is_empty() || rank >= self.peers.len() || self.terminal_failed || self.terminal_quiesced {
+            return 0;
+        }
+        if self.reap_engram(rank).is_err() { return 0; }
+        self.sessions[rank].as_ref()
+            .filter(|session| !session.gpu_landing && !session.placed_landing)
+            .map_or(0, |session| session.response_ring.depth
+                .saturating_sub(self.max_waves + self.pending[rank].len()))
+    }
+
     /// Defect 3: a fetch whose caller stopped waiting keeps its
     /// pending entry so its late reply is absorbed into it (the entry holds the
     /// receive-ring slot the reply will consume). With no wave in flight nothing

@@ -82,6 +82,14 @@ impl LookaheadTable for EngramLayer {
     fn stats(&self) -> &TableStats { self.table.weights().stats() }
     fn rows_per_token(&self) -> usize { 24 }
     fn placement(&self) -> Placement {
+        // With a remote row source the rows come
+        // from the Sparks' RAM through this table's own `start_read`
+        // (`start_read_window_remote`), so the table is NOT a local-only
+        // remote table. Reporting `Remote` here made the look-ahead skip every
+        // running prefill call's tokens (`mapped_table/lookahead.rs`
+        // `start_piece`: `plan.remote && running`), handing them straight to
+        // the local demand gather — the exact bypass this change fixes.
+        if self.remote.is_some() { return Placement::Local; }
         let weights = self.table.weights().placement();
         let scales = self.table.scales().map_or(Placement::Local, |scales| scales.placement());
         if weights == Placement::Local && scales == Placement::Local { Placement::Local } else { Placement::Remote }
@@ -775,37 +783,55 @@ pub struct QueueEngramRows {
     frame_rows: usize,
     breaker_failures: u32,
     breaker_cooldown: Duration,
-    consecutive_failures: AtomicU32,
-    open_until: Mutex<Option<Instant>>,
+    /// One breaker per owning host, not one for
+    /// the fleet. A single slow or dead Spark used to open the breaker for all
+    /// six, sending every owner's rows to the local table (a transient error
+    /// must not become sticky state, and one peer's fault is not the fleet's).
+    consecutive_failures: Vec<AtomicU32>,
+    open_until: Mutex<Vec<Option<Instant>>>,
 }
 
 impl QueueEngramRows {
     pub fn new(queue: Arc<EngramFetchQueue>, config: &EngramRdmaConfig) -> Self {
+        let hosts = config.column_map.hosts();
         Self { queue, map: config.column_map.clone(), frame_rows: config.frame_rows,
             breaker_failures: config.breaker_failures, breaker_cooldown: config.breaker_cooldown,
-            consecutive_failures: AtomicU32::new(0), open_until: Mutex::new(None) }
+            consecutive_failures: (0..hosts).map(|_| AtomicU32::new(0)).collect(),
+            open_until: Mutex::new(vec![None; hosts]) }
     }
     pub fn queue(&self) -> &Arc<EngramFetchQueue> { &self.queue }
 
-    /// Whether the breaker is open right now (the remote arm is skipped without
-    /// waiting). A batch after the cooldown probes the queue again.
-    pub fn breaker_open(&self) -> bool {
-        self.open_until.lock().ok().and_then(|until| *until).is_some_and(|until| Instant::now() < until)
+    /// Whether `owner`'s breaker is open right now (that owner's rows are
+    /// skipped without waiting). A batch after the cooldown probes it again.
+    pub fn breaker_open(&self, owner: usize) -> bool {
+        self.open_until.lock().ok()
+            .and_then(|until| until.get(owner).copied().flatten())
+            .is_some_and(|until| Instant::now() < until)
     }
 
-    /// One outcome for the breaker: success closes it, a failure counts toward
-    /// the configured limit and opens it for the configured cooldown.
-    fn record_outcome(&self, ok: bool) {
+    /// Whether every owner's breaker is open (nothing can be fetched).
+    pub fn all_breakers_open(&self) -> bool {
+        (0..self.map.hosts()).all(|owner| self.breaker_open(owner))
+    }
+
+    /// One outcome for `owner`'s breaker: success closes it, a failure counts
+    /// toward the configured limit and opens it for the configured cooldown.
+    fn record_outcome(&self, owner: usize, ok: bool) {
+        let Some(failures) = self.consecutive_failures.get(owner) else { return };
         if ok {
-            self.consecutive_failures.store(0, Ordering::Relaxed);
-            if let Ok(mut until) = self.open_until.lock() { *until = None; }
+            failures.store(0, Ordering::Relaxed);
+            if let Ok(mut until) = self.open_until.lock() {
+                if let Some(slot) = until.get_mut(owner) { *slot = None; }
+            }
             return;
         }
-        let failures = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if failures >= self.breaker_failures {
+        let count = failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if count >= self.breaker_failures {
             if let Ok(mut until) = self.open_until.lock() {
-                *until = Instant::now().checked_add(self.breaker_cooldown);
-                self.queue.counters.record_breaker_open();
+                if let Some(slot) = until.get_mut(owner) {
+                    *slot = Instant::now().checked_add(self.breaker_cooldown);
+                    self.queue.counters.record_breaker_open();
+                }
             }
         }
     }
@@ -830,13 +856,13 @@ impl RemoteEngramRows for QueueEngramRows {
     /// Per-owner partial landing: an owner that fails leaves its
     /// rows as holes instead of discarding the rows the others served.
     ///
-    /// The breaker sees ONE outcome per batch: success only when every row was
-    /// served. So a single dead owner opens it after the configured failures
-    /// (each of its batches would otherwise cost a full wait), and while it is
-    /// open the batch goes to the local table without touching the queue.
+    /// The breaker is PER OWNER. One dead Spark
+    /// opens only its own breaker; the other owners keep being fetched. Before
+    /// this, one dead owner opened a fleet-wide breaker and sent every owner's
+    /// rows to the local table.
     fn fetch_rows_partial(&mut self, ids: &[u32], layer: u8) -> Result<Vec<Option<Vec<u8>>>, EngramRemoteError> {
         if ids.is_empty() { return Ok(Vec::new()); }
-        if self.breaker_open() {
+        if self.all_breakers_open() {
             self.queue.counters.record_submitted();
             self.queue.counters.record_failed(&EngramRemoteError::Degraded);
             return Err(EngramRemoteError::Degraded);
@@ -848,21 +874,33 @@ impl RemoteEngramRows for QueueEngramRows {
         // Enqueue every (owner, frame) job first, then wait: owners run in parallel.
         let mut submitted = Vec::new();
         for (owner, positions) in per_owner.iter().enumerate() {
+            if positions.is_empty() { continue; }
+            if self.breaker_open(owner) {
+                // This owner is skipped without touching the wire; its rows are holes.
+                self.queue.counters.record_submitted();
+                self.queue.counters.record_failed(&EngramRemoteError::Degraded);
+                continue;
+            }
             for frame in positions.chunks(self.frame_rows) {
                 let frame_ids: Vec<u32> = frame.iter().map(|&position| ids[position]).collect();
-                if let Ok(pending) = self.queue.enqueue(&frame_ids, layer, owner) { submitted.push((frame, pending)); }
+                if let Ok(pending) = self.queue.enqueue(&frame_ids, layer, owner) { submitted.push((owner, frame, pending)); }
             }
         }
         let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
         let mut served = 0usize;
-        for (frame, pending) in submitted {
+        let mut owner_served = vec![0usize; self.map.hosts()];
+        for (owner, frame, pending) in submitted {
             if let Ok(rows) = self.queue.wait(pending, started) {
                 for (&position, row) in frame.iter().zip(rows) { out[position] = Some(row); }
                 served += frame.len();
+                owner_served[owner] += frame.len();
             }
         }
         if served > 0 { self.queue.counters.record_l1(served, started.elapsed()); }
-        self.record_outcome(served == ids.len());
+        for (owner, positions) in per_owner.iter().enumerate() {
+            if positions.is_empty() || self.breaker_open(owner) { continue; }
+            self.record_outcome(owner, owner_served[owner] == positions.len());
+        }
         Ok(out)
     }
 
@@ -1192,6 +1230,38 @@ mod tests {
     /// Knob off is today's path: a look-ahead built `with_remote(None)` reads the
     /// same rows, bytes and counters as `new` for the same input.
     #[test]
+    fn a_remote_engram_table_is_local_for_the_lookahead_so_running_prefill_is_not_skipped() -> Result<()> {
+        // With a remote row source the rows come
+        // from the Sparks' RAM through this table's own `start_read`
+        // (`start_read_window_remote`), so the table must report `Local`.
+        // Reporting `Remote` made the look-ahead skip every running prefill
+        // call's tokens (`mapped_table/lookahead.rs` `start_piece`:
+        // `plan.remote && running`), handing them to the local demand gather.
+        //
+        // The container has no Engram table mount, so a `Remote` table cannot be
+        // built here (`MappedTable::placement` reads the part's file placement);
+        // the rule is pinned on the source, and the invariant is asserted on a
+        // real table below.
+        let source = include_str!("engram_lookahead.rs");
+        let start = source.find("fn placement(&self) -> Placement {").expect("EngramLayer::placement exists");
+        let body = &source[start..];
+        let end = body.find("\n    }\n").expect("placement ends");
+        let body = &body[..end];
+        assert!(body.contains("if self.remote.is_some() { return Placement::Local; }"),
+            "a remote row source must report Local, or the look-ahead skips running prefill");
+        let rows: Vec<u64> = (0..8).collect();
+        let table = table(0, &rows)?;
+        let remote = EngramRemote::new(config("even:2", Duration::from_secs(2), Duration::from_secs(2), 8, 992),
+            EngramCounters::new());
+        let with_remote = EngramLayer { table: Arc::clone(&table), layer: 1, remote: Some(remote.rows()) };
+        assert_eq!(with_remote.placement(), Placement::Local,
+            "a remote row source is not a local-only table");
+        let local = EngramLayer { table, layer: 1, remote: None };
+        assert_eq!(local.placement(), Placement::Local);
+        Ok(())
+    }
+
+    #[test]
     fn with_remote_none_reads_exactly_what_new_reads() -> Result<()> {
         let tokens: Vec<Option<u32>> = (0..200).map(|i| Some(i * 13 % 99_000)).collect();
         let history = EngramHistory::new(2)?;
@@ -1440,10 +1510,12 @@ mod tests {
         Ok(())
     }
 
-    /// Defect 2: the breaker counts whole-batch outcomes, so ONE dead owner opens
-    /// it (v4: every served job reset the counter, so it never opened).
+    /// The breaker is PER OWNER. One dead Spark
+    /// opens only its own breaker; the other owners keep being fetched. Before
+    /// the fix a single dead owner opened a fleet-wide breaker and sent every
+    /// owner's rows to the local table (one peer's fault is not the fleet's).
     #[test]
-    fn one_dead_owner_opens_the_breaker() -> Result<()> {
+    fn one_dead_owner_opens_only_its_own_breaker() -> Result<()> {
         let counters = EngramCounters::new();
         let mut config = config("even:2", Duration::from_secs(2), Duration::from_secs(2), 8, 992);
         config.breaker_failures = 3;
@@ -1455,16 +1527,20 @@ mod tests {
         });
         let ids = [head_start(0, 0), head_start(0, 23)];
         for batch in 0..3 {
-            assert!(!rows.breaker_open(), "open before batch {batch}");
+            assert!(!rows.breaker_open(1), "owner 1 open before batch {batch}");
             let partial = rows.fetch_rows_partial(&ids, 1).map_err(anyhow::Error::msg)?;
             assert!(partial[0].is_some() && partial[1].is_none());
         }
-        assert!(rows.breaker_open(), "3 failed batches (one dead owner each) must open the breaker");
+        assert!(rows.breaker_open(1), "3 failed batches must open owner 1's breaker");
+        assert!(!rows.breaker_open(0), "owner 0 served every batch: its breaker must stay closed");
+        assert!(!rows.all_breakers_open(), "one dead owner is not the whole fleet");
+        // Owner 1 is skipped without touching the wire; owner 0 is still fetched.
         let before = counters.snapshot();
-        let skipped = rows.fetch_rows_partial(&ids, 1);
-        assert!(skipped.is_err() || skipped.as_ref().unwrap().iter().all(Option::is_none));
+        let partial = rows.fetch_rows_partial(&ids, 1).map_err(anyhow::Error::msg)?;
+        assert!(partial[0].is_some(), "owner 0 must still be served while owner 1's breaker is open");
+        assert!(partial[1].is_none());
         let after = counters.snapshot();
-        assert_eq!(after.served, before.served, "an open breaker sends nothing to the wire");
+        assert!(after.served > before.served, "owner 0's rows still come from the wire");
         assert_eq!(after.breaker_opens, 1);
         Ok(())
     }

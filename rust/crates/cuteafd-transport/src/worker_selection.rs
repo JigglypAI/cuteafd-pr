@@ -952,16 +952,30 @@ impl EndpointReservation {
     /// The ingress contract dispatched on the request's kind: a kind-5 Engram
     /// fetch carries no hidden geometry (1 B per row,
     /// `Fp8Debug`) and its `layer_id` is an engram layer, not one of the
-    /// expert's loaded layers, so it is held to the endpoint's admitted row
-    /// capacity only; the expert's shard checks the layer and every row id.
-    /// Every other request keeps [`Self::validate_request`] unchanged.
+    /// expert's loaded layers; the expert's shard checks the layer and every
+    /// row id. Every other request keeps [`Self::validate_request`] unchanged.
+    ///
+    /// A fetch's rows are NOT expert rows, so the
+    /// endpoint's admitted ROW capacity does not bound them. The decode lane
+    /// this drain rides admits `DECODE_LANE_ROWS = 64` rows, and holding a
+    /// fetch to that refused 100 % of >64-row fetches on the first batch (a
+    /// 64-token piece or a c64 verify is ~256 rows/owner). What bounds a fetch
+    /// is its reply: one request, one unchunked reply of
+    /// `row_count x ENGRAM_ROW_BYTES`, which must fit the endpoint's frame
+    /// budget ([`cuteafd_core::SparkEndpoint::frame_bytes`]) — the same bytes
+    /// [`crate::ensure_engram_frame_fits`] checks at startup and `fits()`
+    /// re-checks per fetch.
     pub(crate) fn validate_request_of(&self, header: &crate::ExpertProtocolV2RequestHeader, engram_fetch: bool)
         -> Result<()> {
         if !engram_fetch { return self.validate_request(header); }
         let model = self.endpoints.selection.model().expect("typed endpoint");
-        let capacity = model.endpoints[self.index].capacity.min(model.capacity());
-        ensure!(header.row_count <= capacity,
-            "endpoint {} engram fetch rows {} exceed admitted capacity {capacity}", self.index, header.row_count);
+        let endpoint = model.endpoints[self.index];
+        let frame_bytes = endpoint.frame_bytes(self.endpoints.selection.geometry(), model.rings)
+            .context("engram fetch endpoint has no frame budget")?;
+        let reply = crate::engram_fetch_reply_wire_bytes(header.row_count as usize)?;
+        ensure!(reply <= frame_bytes,
+            "endpoint {} engram fetch of {} rows replies {reply} B, which exceeds its {frame_bytes} B frame budget",
+            self.index, header.row_count);
         Ok(())
     }
     pub(crate) fn index(&self) -> u32 { self.index as u32 }
@@ -1365,9 +1379,47 @@ mod tests {
         Ok(())
     }
 
+    /// A decode lane admits 64 rows, but a kind-5
+    /// Engram fetch is bounded by its reply frame, not by that row capacity.
+    /// Before the fix this refused every >64-row fetch on the first batch.
     #[test]
-    fn sparse_installed_layers_are_exact_and_gaps_reject_requests() -> Result<()> {
-        let mut selection = admission_selection();
+    fn an_engram_fetch_is_bounded_by_its_reply_frame_not_the_decode_row_capacity() -> Result<()> {
+        use cuteafd_core::{SparkEndpoint, SparkIngress, SparkRings};
+        // A decode lane's admitted rows (DECODE_LANE_ROWS = 64) on the fleet's
+        // 64 MiB frame budget.
+        let exports = [1u32, 16, 64, 80, 256, 1024, 2048, 2752, 4096];
+        let executions = SparkExecutions::admit(&[64], 64, 64, 1, &exports).unwrap();
+        let selection = WorkerSelection::new(WorkerIdentity { world: 1, ..identity() }, &[13])?
+            .with_model(ModelAdmission { executions,
+                endpoints: vec![SparkEndpoint { ring_depth: None, capacity: 64,
+                    ingress: SparkIngress::Bf16Decode { rows: 64 }, partial_reply_bytes: None }],
+                rings: SparkRings { max_frame_bytes: 64 << 20, depth: 8, slot_bytes: 8 << 20, alignment: 4096 } })?;
+        let installed = InstalledModelAdmission::new(0, selection.clone(), Some(admission_report(&selection)))?;
+        let lease = installed.reserve_endpoint(Some(0))?.unwrap();
+        let mut header = crate::ExpertProtocolV2RequestHeader {
+            request_id: 1, placement_version: 1, layer_id: 14, row_count: 992,
+            hidden_dim: 6144, hidden_dtype: crate::ExpertV2Dtype::Fp8Debug,
+            hidden_row_stride_bytes: 1, route_count: 0, row_descriptor_bytes: 40,
+            route_bytes: 0, hidden_payload_bytes: 992, flags: 0,
+        };
+        // 992 rows x 264 B + 96 B header = 261,984 B: it fits the frame budget,
+        // so a 64-row decode lane must not refuse it.
+        assert_eq!(crate::engram_fetch_reply_wire_bytes(992)?, 261_984);
+        lease.validate_request_of(&header, true)?;
+        // The same header as an expert wave is still refused by the row capacity.
+        assert!(lease.validate_request_of(&header, false).is_err());
+        // The frame budget is the real bound: 254,199 rows fit 64 MiB, one more does not.
+        header.row_count = 254_199;
+        assert_eq!(crate::engram_fetch_reply_wire_bytes(254_199)?, 67_108_632);
+        lease.validate_request_of(&header, true)?;
+        header.row_count = 254_200;
+        assert_eq!(crate::engram_fetch_reply_wire_bytes(254_200)?, 67_108_896);
+        assert!(lease.validate_request_of(&header, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_installed_layers_are_exact_and_gaps_reject_requests() -> Result<()> {        let mut selection = admission_selection();
         selection.ranges = WorkerSelection::new(selection.identity.clone(), &[13, 15, 20])?.ranges;
         let mut report = admission_report(&selection);
         let slice = report.slices[0].clone();

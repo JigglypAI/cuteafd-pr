@@ -1384,6 +1384,7 @@ impl Transport for Ring {
         Ok(request.rows.iter().flat_map(|row| engram_row(request.header.layer_id, row.row_id)).collect())
     }
     fn engram_rank_free(&mut self, rank: usize) -> bool { rank < self.ranks }
+    fn engram_rank_slots(&mut self, rank: usize) -> usize { if rank < self.ranks { self.depth } else { 0 } }
     fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {
         cuteafd_transport::ensure_engram_frame_fits(frame_rows, self.rows * self.row_bytes)
     }
@@ -2262,6 +2263,33 @@ fn a_fetch_is_never_posted_while_a_wave_is_pending_on_the_link() {
     // fetch was never posted); it must not hang.
     assert!(submitter.join().unwrap().is_err(), "an unposted fetch is a queue-wait miss, not a served batch");
     assert_eq!(fetches.load(Ordering::SeqCst), 0, "still no kind-5 post after the worker stopped");
+}
+
+/// The drain bounds its pops per owner to the
+/// reply-ring slots that owner has free. `drain_ready_batched` pops every ready
+/// job BEFORE posting any, so `engram_rank_free` (which reads `pending[rank]`)
+/// cannot see the jobs already popped for that owner; without the bound a burst
+/// of more than `depth - max_waves` jobs for one rank posts the excess into a
+/// full ring and fails them as `Protocol`, tripping the breaker.
+///
+/// The rig cannot see this (its ring never fills), so the wiring is pinned here
+/// the same way `the_exchange_worker_drains_engram_only_at_its_wave_boundary`
+/// pins the wave-boundary guard.
+#[test]
+fn the_drain_bounds_its_pops_to_the_reply_ring_slots_an_owner_has_free() {
+    let source = include_str!("spark_waves.rs");
+    // The `Backend` trait also declares `fn drain_engram(&mut self) -> usize { 0 }`;
+    // anchor on the `Native` impl's body so the slice is the real drain.
+    let start = source.find("fn drain_engram(&mut self) -> usize {\n        let Some(engram) = &self.engram")
+        .expect("the Native drain_engram impl exists");
+    let body = &source[start..];
+    let end = body.find("\n    fn engram_idle_poll").expect("drain_engram ends before engram_idle_poll");
+    let body = &body[..end];
+    assert!(body.contains("engram_rank_slots(owner)"),
+        "the drain asks the transport for the owner's free reply-ring slots");
+    assert!(body.contains("popped.get(owner).copied().unwrap_or(0) >= slots"),
+        "the drain stops popping an owner at its free slots");
+    assert!(body.contains("*count += 1"), "the drain counts the jobs it popped per owner");
 }
 
 /// The source wiring the rig cannot see: the drain runs at the top of the
