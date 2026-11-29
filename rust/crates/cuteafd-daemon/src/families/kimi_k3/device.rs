@@ -133,10 +133,12 @@ fn packing_inventory(core: Option<&serde_json::Value>, native: &[String])
         "kda_fused_h96_m64", "kda_fused_h96_m128", "kda_fused_h96_m4096", "kda_output_h96"] {
         add(name.into(), SequenceLocal)?;
     }
+    for capacity in [64, 128, 4096] {
+        add(format!("kimik3_mla_stock_qkv_m{capacity}"), SequenceLocal)?;
+    }
     for heads in [48, 96] {
         let suffix = if heads == 48 { "" } else { "_h96" };
         for capacity in [64, 128, 4096] {
-            add(format!("kimik3_mla_stock_qkv_m{capacity}"), SequenceLocal)?;
             add(format!("kimik3_mla_stock_query_h{heads}_m{capacity}"), SequenceLocal)?;
             add(format!("kimik3_mla_output{suffix}_m{capacity}"), SequenceLocal)?;
             add(format!("kda_core_h{heads}_m{capacity}"), SequenceLocal)?;
