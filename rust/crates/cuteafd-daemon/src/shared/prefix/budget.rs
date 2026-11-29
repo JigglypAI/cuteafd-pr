@@ -118,7 +118,7 @@ mod tests {
     #[test]
     fn planner_matches_runtime_for_bf16_qwen_with_native_mtp() -> Result<()> {
         use cuteafd_loader::{families::qwen4::{Qwen4Attention, Qwen4Config}, plan::{testing, layout::LayoutOptions, PlanInput, PlanOptions, MediaMode}};
-        use cuteafd_core::GqaPlaneKvLayout;
+        use cuteafd_core::GqaRowKvLayout;
         let dir = tempfile::tempdir()?;
         let mut config = testing::qwen4_config(4);
         config["text_config"]["mtp_num_hidden_layers"] = serde_json::json!(1);
@@ -129,7 +129,7 @@ mod tests {
         let context = 1 << 18;
         let concurrency = 1;
         let mut quotas = Vec::new();
-        for (mtp, kv) in [(false, GqaPlaneKvLayout::Fp8), (true, GqaPlaneKvLayout::Fp8), (true, GqaPlaneKvLayout::Bf16)] {
+        for (mtp, kv) in [(false, GqaRowKvLayout::Fp8), (true, GqaRowKvLayout::Fp8), (true, GqaRowKvLayout::Bf16)] {
             let options = LayoutOptions { host_memory: Some((memory.total, memory.available)),
                 host_cache_bytes: None, context_tokens: context, concurrency,
                 native_mtp_layers: usize::from(mtp), qwen_kv: kv, ..Default::default() };

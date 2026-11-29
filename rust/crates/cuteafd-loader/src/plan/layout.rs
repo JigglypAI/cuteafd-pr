@@ -181,8 +181,8 @@ pub struct LayoutOptions {
     /// Resident native drafter stages (zero disables optional native MTP).
     pub native_mtp_layers: usize,
     /// Qwen full-attention record format; index keys remain BF16.
-    pub dense_qwen_kv: cuteafd_core::GqaPlaneKvLayout,
-    pub qwen_kv: cuteafd_core::GqaPlaneKvLayout,
+    pub dense_qwen_kv: cuteafd_core::GqaRowKvLayout,
+    pub qwen_kv: cuteafd_core::GqaRowKvLayout,
     pub step5_kv: cuteafd_core::GqaPlaneKvLayout,
     pub muse_kv: cuteafd_core::GqaRowKvLayout,
     pub inkling_kv: cuteafd_core::GqaRowKvLayout,
@@ -367,8 +367,8 @@ impl Default for LayoutOptions {
             mimo_expert_manifest: None,
             context_tokens: 0,
             native_mtp_layers: 3,
-            dense_qwen_kv: cuteafd_core::GqaPlaneKvLayout::Fp8,
-            qwen_kv: cuteafd_core::GqaPlaneKvLayout::Fp8,
+            dense_qwen_kv: cuteafd_core::GqaRowKvLayout::Fp8,
+            qwen_kv: cuteafd_core::GqaRowKvLayout::Fp8,
             step5_kv: crate::plan::families::step5::DEFAULT_KV,
             muse_kv: crate::families::muse_spark::cache::DEFAULT_KV,
             inkling_kv: crate::families::inkling2::DEFAULT_KV,

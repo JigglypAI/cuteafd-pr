@@ -379,7 +379,7 @@ mod tests {
                 rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES], host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), concurrency: 1,
                 state_slots: Some(1), prefix_slots: Some(0), host_cache_bytes: Some(0), native_mtp_layers: 0,
                 pool_tokens: Some(262144), workspace_manifest: Some(programs.into()),
-                dense_qwen_kv: cuteafd_core::GqaPlaneKvLayout::Bf16, ..Default::default()
+                dense_qwen_kv: cuteafd_core::GqaRowKvLayout::Bf16, ..Default::default()
             }), ..Default::default()
         };
         let weights = NativeWeights::native(&checkpoint, &cfg, norm)?;

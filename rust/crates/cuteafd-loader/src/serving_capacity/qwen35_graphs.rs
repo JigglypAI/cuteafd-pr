@@ -1,6 +1,6 @@
 //! Dense Qwen's single-RTX decode working set; never borrow another checkpoint's trace.
 use crate::families::qwen3_5::Qwen35Config;
-use cuteafd_core::GqaPlaneKvLayout;
+use cuteafd_core::GqaRowKvLayout;
 use serde::Deserialize;
 
 pub const BOOTSTRAP_BYTES: u64 = 2 << 20;
@@ -40,7 +40,7 @@ fn prewarm() -> &'static Prewarm {
     })
 }
 
-pub fn variant(cfg: &Qwen35Config, fp8: bool, kv: GqaPlaneKvLayout) -> String {
+pub fn variant(cfg: &Qwen35Config, fp8: bool, kv: GqaRowKvLayout) -> String {
     format!("h{}-l{}-{}-kv{}-rtx1", cfg.hidden, cfg.attention.len(),
         if fp8 { "fp8" } else { "bf16" }, kv)
 }
@@ -87,9 +87,9 @@ mod tests {
 
     #[test]
     fn kv_tags_derive_from_the_layout_and_match_committed_traces() {
-        assert_eq!([GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8].map(|kv| format!("-kv{kv}-")), ["-kvbf16-", "-kvfp8-"]);
+        assert_eq!([GqaRowKvLayout::Bf16, GqaRowKvLayout::Fp8].map(|kv| format!("-kv{kv}-")), ["-kvbf16-", "-kvfp8-"]);
         for layout in &prewarm().layouts {
-            assert!(<GqaPlaneKvLayout as cuteafd_core::PhysicalKvLayout>::ALL.iter()
+            assert!(<GqaRowKvLayout as cuteafd_core::PhysicalKvLayout>::ALL.iter()
                 .any(|kv| layout.variant.contains(&format!("-kv{kv}-"))),
                 "{} names no KV layout", layout.variant);
         }

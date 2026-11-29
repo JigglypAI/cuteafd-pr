@@ -3,7 +3,7 @@ use super::*;
 use super::super::weights::{DenseFormat, DenseLayer};
 use cuteafd_engine::prefix::{DraftBinding, DraftPageAttachment, DraftPageId, DraftPagePool};
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_core::GqaPlaneKvLayout;
+use cuteafd_core::GqaRowKvLayout;
 use std::path::Path;
 
 /// A page retains 64 native KV rows and just the frontier's last target hidden.
@@ -99,7 +99,7 @@ impl<'a> Mtp<'a> {
         let binding = pool.bind(0, 0)?;
         let mut bindings = vec![None; engine.slot_count()];
         bindings[0] = Some(binding);
-        let layout = PageLayout { record_bytes: GqaPlaneKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim),
+        let layout = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim),
             hidden_bytes: cfg.hidden * 2 };
         // Native MTP is its own retired scope: one arena, borrowing only the target embedding/head.
         let arena = super::super::weights::ScopeArena::new(device,
@@ -304,9 +304,9 @@ pub(crate) struct Admission {
 impl Admission {
     pub(crate) fn new(reader: &WeightReader<'_>, cfg: &Qwen35Config, programs: &Programs<'_>) -> Result<Self> {
         let format = format(reader)?;
-        let programs = DensePrograms::new(cfg, programs, GqaPlaneKvLayout::Bf16, format)?;
+        let programs = DensePrograms::new(cfg, programs, GqaRowKvLayout::Bf16, format)?;
         let fixed = fixed_bytes(reader, cfg, format)?;
-        let layout = PageLayout { record_bytes: GqaPlaneKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim),
+        let layout = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim),
             hidden_bytes: cfg.hidden * 2 };
         let bytes = DrafterBytes::native_mtp(reader.checkpoint, cfg)?;
         ensure!(bytes.owned == fixed + 12 && bytes.pools ==
@@ -624,10 +624,10 @@ pub(crate) fn oracle<'a>(args: &super::super::GoldenArgs, library: &'a NativeLib
     let ref_best = payload.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>();
     let reader = WeightReader { library, checkpoint };
     let format = format(&reader)?;
-    let admitted = DensePrograms::new(cfg, programs, GqaPlaneKvLayout::Bf16, format)?;
+    let admitted = DensePrograms::new(cfg, programs, GqaRowKvLayout::Bf16, format)?;
     let fixed = fixed_bytes(&reader, cfg, format)?;
     // Target planes/scratch/head stay shared; each pooled page adds just one hidden sidecar.
-    let layout = PageLayout { record_bytes: GqaPlaneKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim), hidden_bytes: width };
+    let layout = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim), hidden_bytes: width };
     let demand = DrafterBytes { owned: fixed + (HEAD_ROWS * width) as u64,
         pools: vec![(64 * layout.record_bytes) as u64, layout.hidden_bytes as u64],
         ..DrafterBytes::native_mtp(checkpoint, cfg)? };
@@ -743,9 +743,9 @@ mod tests {
         let checkpoint = Checkpoint::open(&snapshot)?;
         let reader = WeightReader { library: &library, checkpoint: &checkpoint };
         let format = format(&reader)?;
-        let admitted = DensePrograms::new(&cfg, &programs, GqaPlaneKvLayout::Bf16, format)?;
+        let admitted = DensePrograms::new(&cfg, &programs, GqaRowKvLayout::Bf16, format)?;
         let fixed = fixed_bytes(&reader, &cfg, format)?;
-        let layout = PageLayout { record_bytes: GqaPlaneKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim),
+        let layout = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim),
             hidden_bytes: cfg.hidden * 2 };
         let engine = RefCell::new(DenseEngine::with_prefix(&library, &programs, &checkpoint, cfg.clone(),
             Some(262144), Some(DrafterBytes { owned: fixed + (HEAD_ROWS * layout.hidden_bytes) as u64,
@@ -890,7 +890,7 @@ mod tests {
 
     #[test]
     fn sidecar_budget_is_one_bf16_hidden_row_per_native_page() {
-        let layout = PageLayout { record_bytes: GqaPlaneKvLayout::Bf16.record_bytes(4, 256), hidden_bytes: 5120 * 2 };
+        let layout = PageLayout { record_bytes: GqaRowKvLayout::Bf16.record_bytes(4, 256), hidden_bytes: 5120 * 2 };
         assert_eq!(layout.bytes(), 64 * 4096 + 10240);
         assert_eq!(layout.bytes() * 4096, 1_115_684_864);
     }

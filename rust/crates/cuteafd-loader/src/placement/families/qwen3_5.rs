@@ -100,7 +100,7 @@ impl DrafterBytes {
         let workspace_requests = vec![((64 * 2) * cfg.hidden * 2) as u64,
             (4096 * cfg.hidden * 2) as u64, (64 * cfg.vocab * 4) as u64, 12];
         owned += workspace_requests.iter().sum::<u64>();
-        let record = cuteafd_core::GqaPlaneKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim);
+        let record = cuteafd_core::GqaRowKvLayout::Bf16.record_bytes(cfg.kv_heads, cfg.head_dim);
         Ok(Self { owned, weights, weight_arena: None, scratch: 0,
             pools: vec![(64 * record) as u64, (cfg.hidden * 2) as u64],
             workspace_requests, page_table_bytes: 0, landing: 0, staging: vec![],
@@ -110,12 +110,11 @@ impl DrafterBytes {
     pub fn block_dspark(snapshot: &std::path::Path, config: &serde_json::Value, slots: usize, sms: u64, context: usize)
         -> anyhow::Result<Self> {
         use crate::families::glm5::draft_representation::{block_dspark_paged_resident_bytes, GlmDraftRepresentation};
-        use cuteafd_core::GqaPlaneKvLayout;
         let model = crate::formats::block_dspark::BlockDsparkConfig::from_json(config)?;
         ensure!(model.window.is_none(), "dense dSpark requires full-context cache");
-        let layout = model.paged_cache_layout(slots, context, PAGE_ROWS as usize, GqaPlaneKvLayout::Bf16)?;
+        let layout = model.paged_cache_layout(slots, context, PAGE_ROWS as usize, cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         let residency = block_dspark_paged_resident_bytes(config, slots, slots, sms,
-            GlmDraftRepresentation::Bf16Only, 0, context, PAGE_ROWS as usize, GqaPlaneKvLayout::Bf16)?;
+            GlmDraftRepresentation::Bf16Only, 0, context, PAGE_ROWS as usize, cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         let host_prefetch = crate::read_safetensors_metadata(&snapshot.join("model.safetensors"))?.iter()
             .filter(|tensor| tensor.name != "embed_tokens.weight" && tensor.name != "lm_head.weight")
             .try_fold(0u64, |bytes, tensor| bytes.checked_add(tensor.byte_length))
@@ -381,17 +380,17 @@ pub fn norm_dtype(spec: &NativeProgram) -> Result<DType> {
     }
 }
 
-pub fn program_name(prefix: &str, op: &str, rows: usize, format: cuteafd_core::GqaPlaneKvLayout) -> String {
-    let suffix = if matches!(op, "attn_producer" | "full_gqa") && (match format { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }) { "_kv_fp8" } else { "" };
+pub fn program_name(prefix: &str, op: &str, rows: usize, format: cuteafd_core::GqaRowKvLayout) -> String {
+    let suffix = if matches!(op, "attn_producer" | "full_gqa") && (match format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }) { "_kv_fp8" } else { "" };
     if rows == 0 { format!("{prefix}_{op}{suffix}") } else { format!("{prefix}_{op}{suffix}_m{rows}") }
 }
 
 pub fn native_program_name(prefix: &str, op: &str, rows: usize,
-    kv: cuteafd_core::GqaPlaneKvLayout, fp8: bool) -> String {
+    kv: cuteafd_core::GqaRowKvLayout, fp8: bool) -> String {
     let op = if fp8 && matches!(op, "gdn" | "attn_producer" | "attn_o" | "ffn") {
         format!("{op}_fp8")
     } else { op.to_owned() };
-    let suffix = if (match kv { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false })
+    let suffix = if (match kv { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false })
         && matches!(op.as_str(), "attn_producer_fp8" | "full_gqa") { "_kv_fp8" } else { "" };
     if fp8 { if rows == 0 { format!("{prefix}_{op}{suffix}") } else { format!("{prefix}_{op}{suffix}_m{rows}") } }
     else { program_name(prefix, &op, rows, kv) }
@@ -409,7 +408,7 @@ pub fn validate_projection_format(op: &str, fp8: bool, spec: &NativeProgram) -> 
     Ok(())
 }
 
-pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core::GqaPlaneKvLayout, spec: &NativeProgram) -> Result<()> {
+pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core::GqaRowKvLayout, spec: &NativeProgram) -> Result<()> {
     if rows > 0 {
         ensure!(spec.capacity_rows as usize >= rows, "{} capacity is smaller than {rows}", spec.name);
         integer(spec, "max_rows", rows)?;
@@ -587,7 +586,7 @@ mod tests {
 
     #[test]
     fn native_fp8_names_and_block_contract_match_offline_and_runtime_admission() -> Result<()> {
-        use cuteafd_core::GqaPlaneKvLayout::{Bf16, Fp8};
+        use cuteafd_core::GqaRowKvLayout::{Bf16, Fp8};
         for rows in [64, 4096] {
             assert_eq!(native_program_name("qwen38", "attn_producer", rows, Fp8, true),
                 format!("qwen38_attn_producer_fp8_kv_fp8_m{rows}"));

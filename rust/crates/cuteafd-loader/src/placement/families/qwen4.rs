@@ -1252,7 +1252,7 @@ pub fn dual_admitted(inputs: &QwenDualInputs<'_>) -> anyhow::Result<(Placement, 
 mod tests {
     use super::*;
     use crate::families::qwen4::Qwen4Config;
-    use cuteafd_core::GqaPlaneKvLayout;
+    use cuteafd_core::GqaRowKvLayout;
 
     #[test]
     fn single_expert_weights_use_native_whole_arenas_not_tp2_halves_or_workspace() {
@@ -1373,7 +1373,7 @@ mod tests {
                 blas_head: crate::placement::planner::serving::BlasHead::Native,
                 resident_weight_limit: None, context: crate::placement::planner::Context::pinned(131072),
                 admission: QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: 4, mtp: false,
-                    kv_format: GqaPlaneKvLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 8,
+                    kv_format: GqaRowKvLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 8,
                     mark_bytes: 0, ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 64 },
                 owner_manifests: [None; 2],
                 gpus: [GpuBudget { capacity_bytes: 96 << 30, reserve_bytes: 0,
@@ -1497,7 +1497,7 @@ mod tests {
         let inputs = QwenDualInputs { decode_graphs: true, target_pool: None,
         experts: None,            blas_head: crate::placement::planner::serving::BlasHead::Native, resident_weight_limit: None, context: crate::placement::planner::Context::pinned(131_072),
             admission: QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: 4, mtp: false,
-                kv_format: GqaPlaneKvLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
+                kv_format: GqaRowKvLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
                 mark_bytes: 0,  ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 64 },
             owner_manifests: [None; 2],
             gpus: [GpuBudget { capacity_bytes: 96 * gib, reserve_bytes: 0,
@@ -1706,7 +1706,7 @@ mod tests {
             let owners = dual_program_manifests(&manifest, sms, plan).unwrap();
             for rank in 0..2 {
                 assert_eq!(crate::serving_capacity::qwen_graphs::qwen_step_scratch(
-                    &owners[rank], true, false, GqaPlaneKvLayout::Fp8).0,
+                    &owners[rank], true, false, GqaRowKvLayout::Fp8).0,
                     if sms[rank] == 170 { 8192 } else { 1024 });
             }
         }
@@ -1728,7 +1728,7 @@ mod tests {
             arenas: vec![], expert_arenas: vec![], preallocation: false, future: vec![],
             spark_reply_format: cuteafd_core::SparkReplyFormat::Bf16, context: crate::placement::planner::Context::pinned(131_072),
             admission: QwenAdmissionInputs { prefill_shape: None, cfg, layers: cfg.layers, mtp: false,
-                kv_format: GqaPlaneKvLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
+                kv_format: GqaRowKvLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
                 mark_bytes: 0,  ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 64 },
             capacity_bytes: 96 * gib, baseline, pending_code_bytes: 0, max_context: 131072,
             requested_pool, spark_ranks,
@@ -1802,7 +1802,7 @@ mod tests {
         experts: None,                blas_head: crate::placement::planner::serving::BlasHead::Native,
                 resident_weight_limit: None, context: crate::placement::planner::Context::pinned(131072),
                 admission: QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: cfg.layers, mtp: false,
-                    kv_format: GqaPlaneKvLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
+                    kv_format: GqaRowKvLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
                     mark_bytes: 0,  ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 64 },
                 owner_manifests: [None; 2], gpus: [GpuBudget { capacity_bytes: 96 << 30, reserve_bytes: 0,
                     baseline: Baseline::Measured { free_bytes: 96 << 30 } }; 2],
@@ -1854,7 +1854,7 @@ mod tests {
             let granule = SM120_ALLOCATION_GRANULARITY_BYTES;
             let pool_pages = (2u64 << 20) / QWEN_UNIT_ROWS as u64;
             let geometry = |layers, mtp| crate::serving_capacity::qwen_cache_geometry(&cfg, layers, mtp,
-                GqaPlaneKvLayout::Bf16).unwrap().ranks[0].persistent_unit_bytes;
+                GqaRowKvLayout::Bf16).unwrap().ranks[0].persistent_unit_bytes;
             let (mut previous, mut expected) = (0u64, 0u64);
             for layer in 0..cfg.layers {
                 let current = geometry(layer + 1, false);
@@ -1881,7 +1881,7 @@ mod tests {
             let mtp_planned = placement(&mtp_inputs).unwrap();
             assert_eq!(mtp_planned.pool_tokens, 2 << 20);
             let geometry_mtp = |layers, mtp| crate::serving_capacity::qwen_cache_geometry(&mtp_cfg, layers, mtp,
-                GqaPlaneKvLayout::Bf16).unwrap().ranks[0].persistent_unit_bytes;
+                GqaRowKvLayout::Bf16).unwrap().ranks[0].persistent_unit_bytes;
             let mtp_records = geometry_mtp(mtp_cfg.layers, true) - geometry_mtp(mtp_cfg.layers, false);
             let (mut previous, mut mtp_expected) = (0u64, 0u64);
             for layer in 0..mtp_cfg.layers {
@@ -2192,7 +2192,7 @@ mod tests {
         let build = || QwenDualInputs { decode_graphs: true, target_pool: None,
         experts: None,            blas_head: crate::placement::planner::serving::BlasHead::Native, resident_weight_limit: None, context: crate::placement::planner::Context::pinned(131_072),
             admission: QwenAdmissionInputs { prefill_shape: None, cfg: &cfg, layers: 4, mtp: false,
-                kv_format: GqaPlaneKvLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
+                kv_format: GqaRowKvLayout::Bf16, manifest: None, prefill_rows: 4096, slots: 16,
                 mark_bytes: 0,  ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 64 },
             owner_manifests: [None; 2],
             gpus: [GpuBudget { capacity_bytes: 96 * gib, reserve_bytes: 0,

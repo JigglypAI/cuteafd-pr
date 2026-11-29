@@ -9,6 +9,13 @@ pub(crate) fn tp2_dflash_default(family: &str, split: bool, draft: bool) -> bool
 }
 
 /// Resolve the topology-dependent bool once, without losing an explicit false.
+/// Plan settings the operator named (command line or environment), not clap defaults.
+pub(crate) fn explicit_settings(matches: &clap::ArgMatches) -> std::collections::BTreeSet<String> {
+    matches.ids().filter(|id| matches!(matches.value_source(id.as_str()),
+        Some(clap::parser::ValueSource::CommandLine | clap::parser::ValueSource::EnvVariable)))
+        .map(|id| id.to_string()).collect()
+}
+
 pub(crate) fn resolve_tp2_dflash(command: &mut Commands, matches: &clap::ArgMatches) -> anyhow::Result<()> {
     let explicit = matches.subcommand().is_some_and(|(_, sub)|
         sub.try_contains_id("tp2_dflash").is_ok_and(|present| present)
@@ -1236,17 +1243,17 @@ mod tests {
     #[test]
     fn plan_qwen_kv_defaults_to_fp8_and_keeps_explicit_bf16() {
         use clap::Parser;
-        use cuteafd_core::GqaPlaneKvLayout;
+        use cuteafd_core::GqaRowKvLayout;
         let base = ["cuteafd", "plan", "/model"];
         for (flags, expected) in [
             (vec![], None),
-            (vec!["--kv-cache", "bf16"], Some(GqaPlaneKvLayout::Bf16)),
-            (vec!["--kv-cache", "fp8"], Some(GqaPlaneKvLayout::Fp8)),
+            (vec!["--kv-cache", "bf16"], Some(GqaRowKvLayout::Bf16)),
+            (vec!["--kv-cache", "fp8"], Some(GqaRowKvLayout::Fp8)),
         ] {
             let super::Commands::Plan(args) = super::Cli::try_parse_from(
                 base.into_iter().chain(flags)).unwrap().command else { panic!("expected plan"); };
             let set = cuteafd_core::KvFormatSet { main: args.kv_format, ..Default::default() };
-            assert_eq!(args.kv_format.map(|_| set.gqa_planes(GqaPlaneKvLayout::Fp8).unwrap()), expected);
+            assert_eq!(args.kv_format.map(|_| set.gqa_rows(GqaRowKvLayout::Fp8).unwrap()), expected);
         }
         assert!(super::Cli::try_parse_from(base.into_iter().chain(["--kv-cache", "int8"])).is_err());
         assert!(super::Cli::try_parse_from(base.into_iter().chain(["--kv-format", "bf16"])).is_err());

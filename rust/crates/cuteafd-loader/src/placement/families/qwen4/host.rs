@@ -326,7 +326,7 @@ pub fn unsolved_ledger(host: &QwenHost, media_cache: u64, pages: u64)
 /// Header-only host prefix geometry: one owner's pool unit and retained mark,
 /// the aggregate a dual executor's concatenated snapshot also stores.
 pub fn prefix_geometry(cfg: &Qwen4Config, layers: usize, mtp: bool,
-    kv: cuteafd_core::GqaPlaneKvLayout) -> Result<cuteafd_core::prefix::HostCacheGeometry, Refusal> {
+    kv: cuteafd_core::GqaRowKvLayout) -> Result<cuteafd_core::prefix::HostCacheGeometry, Refusal> {
     let cache = crate::serving_capacity::qwen_cache_geometry(cfg, layers, mtp, kv)
         .map_err(|error| Refusal::InvalidFact(format!("Qwen host prefix geometry: {error:#}")))?;
     let rank = cache.ranks.first().ok_or_else(|| Refusal::InvalidFact("Qwen host cache has no owner".into()))?;

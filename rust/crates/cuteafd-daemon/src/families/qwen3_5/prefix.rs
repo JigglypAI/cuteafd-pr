@@ -390,8 +390,8 @@ impl PrefixFamily for DensePrefix<'_, '_> {
 
     fn record_format(&self) -> &'static str {
         match self.engine.borrow().kv_format {
-            cuteafd_core::GqaPlaneKvLayout::Bf16 => "qwen_dense_bf16_gqa_gdn_f32_v1",
-            cuteafd_core::GqaPlaneKvLayout::Fp8 => "qwen_dense_e4m3_head_f32_gqa_gdn_f32_v1",
+            cuteafd_core::GqaRowKvLayout::Bf16 => "qwen_dense_bf16_gqa_gdn_f32_v1",
+            cuteafd_core::GqaRowKvLayout::Fp8 => "qwen_dense_e4m3_head_f32_gqa_gdn_f32_v1",
         }
     }
     fn layout(&self) -> FamilyLayout { self.layout }

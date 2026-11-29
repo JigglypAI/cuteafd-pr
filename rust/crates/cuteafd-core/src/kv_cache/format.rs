@@ -10,8 +10,9 @@
 //! | Layout | Records | Families |
 //! |---|---|---|
 //! | [`MlaKvLayout`] | 512 latent + 64 RoPE (or 512 NoPE) | GLM 5.3, GLM Flash, ML4, Kimi, Hy4, Hy4-flash |
-//! | [`GqaPlaneKvLayout`] | separate K and V planes, inline per-head FP32 descales | Qwen4, dense Qwen, Step-5, MiniMax, GQA drafter rings |
-//! | [`GqaRowKvLayout`] | one K\|V row, then every head's FP32 K and V descales | Muse Spark, Inkling 2 Small/Mini |
+//! | [`GqaRowKvLayout`] | one row: K, V, then every head's FP32 K and V descales | Qwen4, dense Qwen, Muse Spark, Inkling 2 Small/Mini |
+//! | [`GqaPlaneKvLayout`] | separate K and V planes, each row its codes then head descales | Step-5, GQA drafter rings (`draft_kv.cuh`) |
+//! | [`GqaPagePlaneKvLayout`] | separate K and V pages: every row's codes, then every row's descales | MiniMax M3 |
 //! | [`MimoKvLayout`] | K (192) and V (128) with grouped FP32 scales | MiMo V2 / V2.6 |
 //!
 //! [`PhysicalKvLayout::resolve`] maps a logical choice to the one existing
@@ -110,8 +111,9 @@ impl std::fmt::Display for GqaKvFormat {
 pub struct KvFormatSet {
     /// `KV_CACHE`: the target's main attention cache (MLA latent, or GQA K and V).
     pub main: Option<KvPrecision>,
-    /// MiMo's `SWA_KV_CACHE`: its sliding-window and native-MTP rings. Every
-    /// other family's SWA rings follow `main`.
+    /// MiMo's `SWA_KV_CACHE`: its sliding-window and native-MTP rings. No other
+    /// family selects SWA rings separately: Step-5, Muse and Hy4-flash rings
+    /// follow `main`, Inkling's local rings are fixed BF16.
     pub swa: Option<KvPrecision>,
     /// `DRAFT_KV_CACHE`: the drafter's own GQA ring.
     pub draft: Option<KvPrecision>,
@@ -242,9 +244,9 @@ impl PhysicalKvLayout for MlaKvLayout {
 }
 parse_layout!(MlaKvLayout, MlaKvFormat::content);
 
-/// GQA records as separate K and V planes. FP8 stores each plane as E4M3
-/// values of every KV head followed by one FP32 descale per head, the plane
-/// padded to 16 B (version 1).
+/// GQA records as separate K and V planes, one row per token. FP8 stores each
+/// row as the E4M3 codes of every KV head, then one FP32 descale per head, then
+/// zero padding to 16 B (version 1; `native/shared/cuda/draft_kv.cuh`, Step-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GqaPlaneKvLayout {
@@ -259,19 +261,6 @@ impl GqaPlaneKvLayout {
             Self::Bf16 => kv_heads * head_dim * 2,
             Self::Fp8 => (kv_heads * (head_dim + 4)).div_ceil(16) * 16,
         }
-    }
-
-    /// One token's unpadded K and V payload plus descales.
-    pub const fn record_bytes(self, kv_heads: usize, head_dim: usize) -> usize {
-        match self {
-            Self::Bf16 => 2 * kv_heads * head_dim * 2,
-            Self::Fp8 => 2 * kv_heads * (head_dim + 4),
-        }
-    }
-
-    /// Suffix of the attention producer/reader programs over these records.
-    pub const fn program_suffix(self) -> &'static str {
-        match self { Self::Bf16 => "", Self::Fp8 => "_kv_fp8" }
     }
 
     pub const fn label(self) -> &'static str {
@@ -294,8 +283,10 @@ impl PhysicalKvLayout for GqaPlaneKvLayout {
 }
 parse_layout!(GqaPlaneKvLayout, GqaKvFormat::uniform);
 
-/// GQA records as one row: K then V of every KV head, then (FP8) one FP32 K
-/// descale and one FP32 V descale per head (version 1).
+/// GQA records as one row per token: K of every KV head, V of every KV head,
+/// then (FP8) one FP32 K descale per head and one FP32 V descale per head,
+/// unpadded (version 1; sparkinfer `_qwen4_attention_kernels`, `_muse_attention`,
+/// `_inkling2_kernels`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GqaRowKvLayout {
@@ -314,6 +305,19 @@ impl GqaRowKvLayout {
 
     pub const fn record_bytes(self, kv_heads: usize, head_dim: usize) -> usize {
         self.payload_bytes(kv_heads, head_dim) + self.scale_bytes(kv_heads)
+    }
+
+    /// Byte offsets within one record: `[K, V, K descales, V descales]` (the
+    /// descale offsets equal the record end for BF16, which has none).
+    pub const fn offsets(self, kv_heads: usize, head_dim: usize) -> [usize; 4] {
+        let v = self.payload_bytes(kv_heads, head_dim) / 2;
+        let k_scales = 2 * v;
+        [0, v, k_scales, k_scales + self.scale_bytes(kv_heads) / 2]
+    }
+
+    /// Suffix of the attention producer/reader programs over these records.
+    pub const fn program_suffix(self) -> &'static str {
+        match self { Self::Bf16 => "", Self::Fp8 => "_kv_fp8" }
     }
 
     pub const fn label(self) -> &'static str {
@@ -335,6 +339,49 @@ impl PhysicalKvLayout for GqaRowKvLayout {
     fn label(self) -> &'static str { GqaRowKvLayout::label(self) }
 }
 parse_layout!(GqaRowKvLayout, GqaKvFormat::uniform);
+
+/// GQA records as separate K and V buffers of fixed-height pages. Each page
+/// holds every row's E4M3 codes of every KV head, then every row's FP32 head
+/// descales at a 16 B-aligned stride (version 1; sparkinfer `minimax_attention`
+/// `inline_scale_offsets`). FP8 is the only layout MiniMax exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GqaPagePlaneKvLayout {
+    Fp8,
+}
+
+impl GqaPagePlaneKvLayout {
+    /// One row's share of a page: its codes plus its descale stride.
+    pub const fn row_bytes(self, kv_heads: usize, head_dim: usize) -> usize {
+        match self { Self::Fp8 => kv_heads * head_dim + self.scale_stride(kv_heads) }
+    }
+
+    /// Offset of a page's descales: after every row's codes.
+    pub const fn scale_offset(self, kv_heads: usize, head_dim: usize, page_rows: usize) -> usize {
+        match self { Self::Fp8 => page_rows * kv_heads * head_dim }
+    }
+
+    /// Bytes between consecutive rows' descales.
+    pub const fn scale_stride(self, kv_heads: usize) -> usize {
+        match self { Self::Fp8 => (4 * kv_heads).div_ceil(16) * 16 }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self { Self::Fp8 => "fp8" }
+    }
+}
+
+impl PhysicalKvLayout for GqaPagePlaneKvLayout {
+    type Format = GqaKvFormat;
+    const ALL: &'static [Self] = &[Self::Fp8];
+    const CACHE: &'static str = "paged GQA";
+    const SUPPORTED: &'static str = "fp8";
+    fn format(self) -> GqaKvFormat {
+        match self { Self::Fp8 => GqaKvFormat::uniform(KvPrecision::Fp8) }
+    }
+    fn label(self) -> &'static str { GqaPagePlaneKvLayout::label(self) }
+}
+parse_layout!(GqaPagePlaneKvLayout, GqaKvFormat::uniform);
 
 /// MiMo's GQA records (sparkinfer `_mimo_kernels`): keys then values of every
 /// KV head (unequal key and value dims), then for the quantized layouts one
@@ -408,6 +455,7 @@ mod tests {
         round_trips::<GqaPlaneKvLayout>();
         round_trips::<GqaRowKvLayout>();
         round_trips::<MimoKvLayout>();
+        round_trips::<GqaPagePlaneKvLayout>();
         for precision in KvPrecision::ALL {
             assert_eq!(precision.label().parse::<KvPrecision>(), Ok(precision));
             assert_eq!(precision.to_string(), precision.label());
@@ -427,26 +475,55 @@ mod tests {
 
     #[test]
     fn gqa_records_keep_their_family_contracts() {
-        // Qwen4 (2 x 256), dense Qwen (8 x 128), MiniMax planes (heads x 128).
-        assert_eq!(GqaPlaneKvLayout::Fp8.plane_record_bytes(2, 256), 528);
-        assert_eq!(GqaPlaneKvLayout::Fp8.record_bytes(2, 256), 1040);
-        assert_eq!(GqaPlaneKvLayout::Bf16.plane_record_bytes(2, 256), 1024);
-        assert_eq!(GqaPlaneKvLayout::Bf16.record_bytes(8, 128), 4096);
-        assert_eq!(GqaPlaneKvLayout::Fp8.record_bytes(8, 128), 2112);
-        for heads in 1..=16 {
-            assert_eq!(GqaPlaneKvLayout::Fp8.plane_record_bytes(heads, 128), (heads * 132 + 15) / 16 * 16);
-        }
-        assert_eq!((GqaPlaneKvLayout::Bf16.program_suffix(), GqaPlaneKvLayout::Fp8.program_suffix()), ("", "_kv_fp8"));
-        // Muse (8 x 64) and Inkling (8 x 128) rows.
+        // Qwen4 (2 x 256) and dense Qwen (8 x 128) rows: sparkinfer `_qwen4_attention_kernels`
+        // writes K at 0, V at heads x dim, K descales at 2 x heads x dim, V descales after them.
+        assert_eq!(GqaRowKvLayout::Fp8.record_bytes(2, 256), 1040);
+        assert_eq!(GqaRowKvLayout::Fp8.offsets(2, 256), [0, 512, 1024, 1032]);
+        assert_eq!(GqaRowKvLayout::Bf16.record_bytes(2, 256), 2048);
+        assert_eq!(GqaRowKvLayout::Bf16.offsets(2, 256), [0, 1024, 2048, 2048]);
+        assert_eq!(GqaRowKvLayout::Bf16.record_bytes(8, 128), 4096);
+        assert_eq!(GqaRowKvLayout::Fp8.record_bytes(8, 128), 2112);
+        assert_eq!(GqaRowKvLayout::Fp8.offsets(8, 128), [0, 1024, 2048, 2080]);
+        assert_eq!((GqaRowKvLayout::Bf16.program_suffix(), GqaRowKvLayout::Fp8.program_suffix()), ("", "_kv_fp8"));
+        // Muse (8 x 64) rows; Inkling (8 x 128) rows put descales at 2 x heads x 128 (`inkling2_glue`).
         assert_eq!(GqaRowKvLayout::Bf16.record_bytes(8, 64), 2048);
         assert_eq!(GqaRowKvLayout::Fp8.record_bytes(8, 64), 1024 + 64);
-        assert_eq!(GqaRowKvLayout::Bf16.record_bytes(8, 128), 4096);
-        assert_eq!(GqaRowKvLayout::Fp8.record_bytes(8, 128), 2048 + 64);
+        assert_eq!(GqaRowKvLayout::Fp8.offsets(8, 128)[2], 2 * 8 * 128);
+        // Step-5 (4 x 192) and drafter ring planes (8 x 128): codes, head descales, 16 B pad.
+        assert_eq!(GqaPlaneKvLayout::Fp8.plane_record_bytes(4, 192), 784);
+        assert_eq!(GqaPlaneKvLayout::Fp8.plane_record_bytes(8, 128), 1056);
+        assert_eq!(GqaPlaneKvLayout::Bf16.plane_record_bytes(8, 128), 2048);
+        // MiniMax pages (sparkinfer `minimax_attention`): record (heads x 132) padded to 16 B,
+        // descales after the page's 64 rows of codes at stride record - heads x 128.
         for heads in 1..=16 {
-            for dim in [64, 128, 192, 256] {
-                assert_eq!(GqaRowKvLayout::Fp8.record_bytes(heads, dim), GqaPlaneKvLayout::Fp8.record_bytes(heads, dim));
-            }
+            let record = (heads * 132 + 15) / 16 * 16;
+            assert_eq!(GqaPagePlaneKvLayout::Fp8.row_bytes(heads, 128), record);
+            assert_eq!(GqaPagePlaneKvLayout::Fp8.scale_offset(heads, 128, 64), 64 * heads * 128);
+            assert_eq!(GqaPagePlaneKvLayout::Fp8.scale_stride(heads), record - heads * 128);
         }
+        assert!("bf16".parse::<GqaPagePlaneKvLayout>().is_err());
+    }
+
+    #[test]
+    fn serialized_labels_are_the_launch_values() {
+        fn json<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(value: T, label: &str) {
+            assert_eq!(serde_json::to_string(&value).unwrap(), format!("\"{label}\""));
+            assert_eq!(serde_json::from_str::<T>(&format!("\"{label}\"")).unwrap(), value);
+        }
+        for (precision, label) in [(KvPrecision::Bf16, "bf16"), (KvPrecision::Fp8, "fp8"), (KvPrecision::Int8, "int8")] {
+            json(precision, label);
+        }
+        json(MlaKvLayout::Bf16, "bf16");
+        json(MlaKvLayout::Fp8, "fp8");
+        json(GqaPlaneKvLayout::Bf16, "bf16");
+        json(GqaPlaneKvLayout::Fp8, "fp8");
+        json(GqaRowKvLayout::Bf16, "bf16");
+        json(GqaRowKvLayout::Fp8, "fp8");
+        json(GqaPagePlaneKvLayout::Fp8, "fp8");
+        json(MimoKvLayout::Bf16, "bf16");
+        json(MimoKvLayout::Int8, "int8");
+        json(MimoKvLayout::Fp8, "fp8");
+        assert!(serde_json::from_str::<MlaKvLayout>("\"int8\"").is_err());
     }
 
     #[test]

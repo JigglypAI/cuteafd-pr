@@ -370,8 +370,8 @@ impl Layout {
                 ("query_heads", 16 * kv_heads),
                 ("kv_heads", kv_heads),
                 ("record_bytes", kv_plane_record_bytes(kv_heads as usize) as u32),
-                ("scale_offset", kv_heads * 128 * 64),
-                ("scale_stride", kv_plane_record_bytes(kv_heads as usize) as u32 - kv_heads * 128),
+                ("scale_offset", kv_scale_offset(kv_heads as usize) as u32),
+                ("scale_stride", kv_scale_stride(kv_heads as usize) as u32),
                 ("head_dim", 128),
                 ("block_tokens", 128),
                 ("topk", 16),
@@ -504,14 +504,20 @@ pub struct AttentionBatch {
     pub lse: Buffer,
     pub scratch: Buffer,
 }
-/// MSA K and V planes: FP8 until the BF16 programs exist (#2942 P3-D).
-pub const KV_LAYOUT: cuteafd_core::GqaPlaneKvLayout = cuteafd_core::GqaPlaneKvLayout::Fp8;
+/// MSA K and V pages: FP8 until the BF16 programs exist (#2942 P3-D).
+pub const KV_LAYOUT: cuteafd_core::GqaPagePlaneKvLayout = cuteafd_core::GqaPagePlaneKvLayout::Fp8;
 /// Key and value dims of every MSA head.
 pub const KV_HEAD_DIM: usize = 128;
+/// Rows of one K or V page.
+pub const KV_PAGE_ROWS: usize = 64;
 
-/// One K or V plane of `heads` heads in [`KV_LAYOUT`]: inline E4M3 payload and per-head FP32
-/// scales, padded to a 16-byte row.
-pub const fn kv_plane_record_bytes(heads: usize) -> usize { KV_LAYOUT.plane_record_bytes(heads, KV_HEAD_DIM) }
+/// One row's share of a K or V page of `heads` heads in [`KV_LAYOUT`]: its E4M3 codes plus its
+/// 16 B-aligned FP32 head descale stride.
+pub const fn kv_plane_record_bytes(heads: usize) -> usize { KV_LAYOUT.row_bytes(heads, KV_HEAD_DIM) }
+/// Offset of a K or V page's descales (after every row's codes).
+pub const fn kv_scale_offset(heads: usize) -> usize { KV_LAYOUT.scale_offset(heads, KV_HEAD_DIM, KV_PAGE_ROWS) }
+/// Bytes between consecutive rows' descales.
+pub const fn kv_scale_stride(heads: usize) -> usize { KV_LAYOUT.scale_stride(heads) }
 
 fn bytes(count: usize, width: usize) -> Result<usize> {
     count
@@ -646,7 +652,12 @@ mod tests {
         // Head split (2 of 4 KV heads per rank) and whole layers (4 heads).
         assert_eq!(kv_plane_record_bytes(2), 272);
         assert_eq!(kv_plane_record_bytes(4), 528);
-        for heads in 1..=16 { assert_eq!(kv_plane_record_bytes(heads), (heads * 132 + 15) / 16 * 16); }
+        for heads in 1..=16 {
+            assert_eq!(kv_plane_record_bytes(heads), (heads * 132 + 15) / 16 * 16);
+            // sparkinfer `minimax_attention`: scale_offset 64 x heads x 128, stride record - heads x 128.
+            assert_eq!(kv_scale_offset(heads), 64 * heads * 128);
+            assert_eq!(kv_scale_stride(heads), kv_plane_record_bytes(heads) - heads * 128);
+        }
     }
 
     #[test]

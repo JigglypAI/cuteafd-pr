@@ -39,7 +39,7 @@ pub(crate) struct DenseEngine<'a> {
     graphs: graphs::Graphs<'a>,
     graph_cycles: std::cell::RefCell<Option<crate::shared::decode_graph::device::EventCycles<'a>>>,
     pub(crate) cfg: Qwen35Config,
-    pub(crate) kv_format: cuteafd_core::GqaPlaneKvLayout,
+    pub(crate) kv_format: cuteafd_core::GqaRowKvLayout,
     programs: &'a Programs<'a>,
     admitted: DensePrograms,
     embedding: TokenEmbedding<'a>,
@@ -142,7 +142,7 @@ impl<'a> DenseEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_prefix(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
-        prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaPlaneKvLayout,
+        prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowKvLayout,
         serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
         decode_graphs: bool) -> Result<Self> {
         Self::with_owners(library, programs, checkpoint, cfg, requested_pool, drafter, slots, prefix,
@@ -152,7 +152,7 @@ impl<'a> DenseEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_owners(library: &'a NativeLibrary, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         mut cfg: Qwen35Config, requested_pool: Option<u64>, drafter: Option<DrafterBytes>, slots: usize,
-        prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaPlaneKvLayout,
+        prefix: Option<crate::shared::prefix::MarkRule>, kv_format: cuteafd_core::GqaRowKvLayout,
         serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>) -> Result<Self> {
         ensure!((1..=cuteafd_core::concurrency::state_slots(cuteafd_core::concurrency::MAX_CONCURRENCY) as usize).contains(&slots), "dense state storage must be in 1..=64 slots");

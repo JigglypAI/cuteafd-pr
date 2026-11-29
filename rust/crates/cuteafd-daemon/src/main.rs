@@ -446,9 +446,7 @@ async fn run() -> Result<()> {
                 if let Commands::Plan(args) = &mut cli.command {
                     args.spark_memory_samples = cli.spark_memory_samples.clone();
                     if let Some((_, options)) = matches.subcommand() {
-                        args.explicit_settings = options.ids().filter(|id| matches!(options.value_source(id.as_str()),
-                            Some(clap::parser::ValueSource::CommandLine | clap::parser::ValueSource::EnvVariable)))
-                            .map(|id| id.to_string()).collect();
+                        args.explicit_settings = cli::explicit_settings(options);
                     }
                     if cli.audio.is_some() { args.explicit_settings.insert("audio".into()); }
                 }

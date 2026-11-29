@@ -115,7 +115,6 @@ impl StepTableBytes {
 
 #[cfg(test)]
 mod kv_record_tests {
-    use cuteafd_core::GqaPlaneKvLayout;
 
     #[test]
     fn retained_source_schedule_covers_units_and_live_verify_rows() -> anyhow::Result<()> {
@@ -187,8 +186,8 @@ mod kv_record_tests {
     #[test]
     fn planar_records_keep_inline_scales_and_vector_alignment() {
         for (heads, dim, fp8_bytes) in [(2, 192, 400), (4, 192, 784), (2, 256, 528)] {
-            assert_eq!(GqaPlaneKvLayout::Bf16.plane_record_bytes(heads, dim), heads * dim * 2);
-            assert_eq!(GqaPlaneKvLayout::Fp8.plane_record_bytes(heads, dim), fp8_bytes);
+            assert_eq!(cuteafd_core::GqaPlaneKvLayout::Bf16.plane_record_bytes(heads, dim), heads * dim * 2);
+            assert_eq!(cuteafd_core::GqaPlaneKvLayout::Fp8.plane_record_bytes(heads, dim), fp8_bytes);
             assert_eq!(fp8_bytes % 16, 0);
             assert!(fp8_bytes >= heads * (dim + 4));
             assert!(fp8_bytes < heads * (dim + 4) + 16);

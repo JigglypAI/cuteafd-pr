@@ -549,7 +549,7 @@ pub(crate) struct ServeArgs {
     pub max_context: Option<u64>,
     /// Full-attention KV storage only; GDN recurrence remains FP32.
     #[arg(long, default_value = "fp8")]
-    pub kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    pub kv_cache: cuteafd_core::GqaRowKvLayout,
     /// Bound packed rows to the singleton arithmetic route for exact validation.
     #[arg(long, value_enum, default_value_t = crate::shared::prefill_packing::PackingMode::default())]
     pub prefill_packing: crate::shared::prefill_packing::PackingMode,
@@ -988,7 +988,7 @@ mod tests {
             parsed.prefix.resolve_entries(parsed.max_sequences as usize);
             Ok(())
         }).unwrap();
-        assert_eq!(parsed.kv_cache, cuteafd_core::GqaPlaneKvLayout::Fp8);
+        assert_eq!(parsed.kv_cache, cuteafd_core::GqaRowKvLayout::Fp8);
     }
 
     #[test]

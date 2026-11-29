@@ -348,14 +348,7 @@ impl MimoV2Config {
 
     /// [`Self::record_bytes`] of a record holding `heads` KV heads.
     pub fn record_bytes_of(&self, heads: usize, kv: MimoKvLayout) -> usize {
-        match kv {
-            MimoKvLayout::Bf16 => heads * (self.head_dim + self.v_head_dim) * 2,
-            MimoKvLayout::Int8 | MimoKvLayout::Fp8 => {
-                let raw = heads * (self.head_dim + self.v_head_dim)
-                    + 4 * heads * (self.head_dim + self.v_head_dim) / kv.scale_group();
-                raw.div_ceil(16) * 16
-            }
-        }
+        kv.record_bytes(heads, self.head_dim, self.v_head_dim)
     }
 
     pub fn rope_theta(&self, attention: MimoAttention) -> f64 {

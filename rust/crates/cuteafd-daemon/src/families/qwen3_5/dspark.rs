@@ -331,7 +331,7 @@ mod tests {
         let pool_tokens = cfg.max_context.max(16384).next_multiple_of(64);
         let demand = DrafterBytes::block_dspark(&draft, &config, 2, library.sm_count()? as u64, cfg.max_context)?;
         let mut engine = DenseEngine::with_prefix(&library, &programs, &checkpoint, cfg.clone(), Some(pool_tokens as u64),
-            Some(demand), 2, None, cuteafd_core::GqaPlaneKvLayout::Fp8, None, false, false)?;
+            Some(demand), 2, None, cuteafd_core::GqaRowKvLayout::Fp8, None, false, false)?;
         let mask = engine.token_embedding().host_rows(&[draft_cfg.mask_token])?;
         let drafter = load_drafter(&engine, &programs, &draft, 2, mask)?;
         drafter.prepare_workspace()?;

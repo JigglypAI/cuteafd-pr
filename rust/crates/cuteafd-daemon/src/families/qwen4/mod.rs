@@ -61,8 +61,8 @@ pub(crate) struct EngineArgs {
     #[arg(long, default_value_t = 32_768)]
     pub pool_tokens: usize,
     /// Full-attention KV records (BF16 index keys in either format).
-    #[arg(long = "kv-cache", default_value_t = cuteafd_core::GqaPlaneKvLayout::Fp8)]
-    pub kv_format: cuteafd_core::GqaPlaneKvLayout,
+    #[arg(long = "kv-cache", default_value_t = cuteafd_core::GqaRowKvLayout::Fp8)]
+    pub kv_format: cuteafd_core::GqaRowKvLayout,
     /// Concrete serving prefix arena reservation; filled before engine loading.
     #[arg(skip)]
     pub planner_prefix_bytes: Option<u64>,
@@ -522,10 +522,10 @@ mod weight_representation_tests {
 
     #[test]
     fn kv_cache_defaults_to_fp8_and_keeps_explicit_bf16() {
-        use cuteafd_core::GqaPlaneKvLayout;
-        assert_eq!(args(&[]).unwrap().kv_format, GqaPlaneKvLayout::Fp8);
-        assert_eq!(args(&["--kv-cache", "bf16"]).unwrap().kv_format, GqaPlaneKvLayout::Bf16);
-        assert_eq!(args(&["--kv-cache", "fp8"]).unwrap().kv_format, GqaPlaneKvLayout::Fp8);
+        use cuteafd_core::GqaRowKvLayout;
+        assert_eq!(args(&[]).unwrap().kv_format, GqaRowKvLayout::Fp8);
+        assert_eq!(args(&["--kv-cache", "bf16"]).unwrap().kv_format, GqaRowKvLayout::Bf16);
+        assert_eq!(args(&["--kv-cache", "fp8"]).unwrap().kv_format, GqaRowKvLayout::Fp8);
         assert!(args(&["--kv-cache", "int8"]).is_err());
         assert!(args(&["--kv-format", "bf16"]).is_err());
     }

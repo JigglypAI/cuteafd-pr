@@ -7,7 +7,7 @@ use crate::families::mimo_v2::{MimoAttention, MimoKvFormats, MimoV2Config};
 #[cfg(test)]
 use cuteafd_core::MimoKvLayout;
 use crate::families::qwen4::{Qwen4Attention, Qwen4Config};
-use cuteafd_core::GqaPlaneKvLayout;
+use cuteafd_core::{GqaPlaneKvLayout, GqaRowKvLayout};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -159,8 +159,8 @@ pub struct CacheOptions {
     pub coordinator_ranks: usize,
     pub native_mtp_layers: usize,
     pub mimo_kv: MimoKvFormats,
-    pub dense_qwen_kv: cuteafd_core::GqaPlaneKvLayout,
-    pub qwen_kv: GqaPlaneKvLayout,
+    pub dense_qwen_kv: cuteafd_core::GqaRowKvLayout,
+    pub qwen_kv: GqaRowKvLayout,
     pub step5_kv: GqaPlaneKvLayout,
     pub muse_kv: cuteafd_core::GqaRowKvLayout,
     pub mla_kv: cuteafd_core::MlaKvLayout,
@@ -187,8 +187,8 @@ impl Default for CacheOptions {
             coordinator_ranks: 1,
             native_mtp_layers: 0,
             mimo_kv: MimoKvFormats::default(),
-            dense_qwen_kv: cuteafd_core::GqaPlaneKvLayout::Fp8,
-            qwen_kv: GqaPlaneKvLayout::Fp8,
+            dense_qwen_kv: cuteafd_core::GqaRowKvLayout::Fp8,
+            qwen_kv: GqaRowKvLayout::Fp8,
             step5_kv: crate::plan::families::step5::DEFAULT_KV,
             muse_kv: crate::families::muse_spark::cache::DEFAULT_KV,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
@@ -744,7 +744,7 @@ pub fn qwen_cache_geometry(
     cfg: &Qwen4Config,
     layers: usize,
     mtp: bool,
-    kv_format: GqaPlaneKvLayout,
+    kv_format: GqaRowKvLayout,
 ) -> Result<FamilyCacheGeometry, CacheGeometryError> {
     qwen_cache_geometry_rows(cfg, layers, mtp, kv_format, crate::families::qwen4::VERIFY_ROWS)
 }
@@ -753,7 +753,7 @@ pub fn qwen_cache_geometry_rows(
     cfg: &Qwen4Config,
     layers: usize,
     mtp: bool,
-    kv_format: GqaPlaneKvLayout,
+    kv_format: GqaRowKvLayout,
     decode_rows: usize,
 ) -> Result<FamilyCacheGeometry, CacheGeometryError> {
     selected("qwen4", cfg.layers, layers)?;
@@ -1254,8 +1254,8 @@ mod tests {
         let mut config = qwen4_config(48);
         config["text_config"]["mtp_num_hidden_layers"] = json!(1);
         let cfg = Qwen4Config::from_hf(&config).unwrap();
-        let plain = qwen_cache_geometry(&cfg, 48, false, GqaPlaneKvLayout::Bf16).unwrap();
-        let mtp = qwen_cache_geometry(&cfg, 48, true, GqaPlaneKvLayout::Bf16).unwrap();
+        let plain = qwen_cache_geometry(&cfg, 48, false, GqaRowKvLayout::Bf16).unwrap();
+        let mtp = qwen_cache_geometry(&cfg, 48, true, GqaRowKvLayout::Bf16).unwrap();
         assert_eq!(plain.ranks[0].persistent_unit_bytes / 256, 28416);
         assert_eq!(plain.ranks[0].pool_metadata_unit_bytes, 0);
         assert_eq!(mtp.ranks[0].pool_metadata_unit_bytes, 0);
@@ -1279,13 +1279,13 @@ mod tests {
         let mut config = qwen4_config(48);
         config["text_config"]["mtp_num_hidden_layers"] = json!(1);
         let cfg = Qwen4Config::from_hf(&config).unwrap();
-        assert_eq!(CacheOptions::default().qwen_kv, GqaPlaneKvLayout::Fp8);
-        assert_eq!(crate::plan::layout::LayoutOptions::default().qwen_kv, GqaPlaneKvLayout::Fp8);
-        assert_eq!(GqaPlaneKvLayout::Bf16.record_bytes(2, 256), 2048);
-        assert_eq!(GqaPlaneKvLayout::Fp8.record_bytes(2, 256), 1040);
+        assert_eq!(CacheOptions::default().qwen_kv, GqaRowKvLayout::Fp8);
+        assert_eq!(crate::plan::layout::LayoutOptions::default().qwen_kv, GqaRowKvLayout::Fp8);
+        assert_eq!(GqaRowKvLayout::Bf16.record_bytes(2, 256), 2048);
+        assert_eq!(GqaRowKvLayout::Fp8.record_bytes(2, 256), 1040);
         for mtp in [false, true] {
-            let bf16 = qwen_cache_geometry(&cfg, 48, mtp, GqaPlaneKvLayout::Bf16).unwrap();
-            let mut fp8 = qwen_cache_geometry(&cfg, 48, mtp, GqaPlaneKvLayout::Fp8).unwrap();
+            let bf16 = qwen_cache_geometry(&cfg, 48, mtp, GqaRowKvLayout::Bf16).unwrap();
+            let mut fp8 = qwen_cache_geometry(&cfg, 48, mtp, GqaRowKvLayout::Fp8).unwrap();
             let layers = 12 + u64::from(mtp);
             assert_eq!(bf16.ranks[0].persistent_unit_bytes, layers * 256 * 2368);
             assert_eq!(fp8.ranks[0].persistent_unit_bytes, layers * 256 * 1360);
@@ -1309,7 +1309,7 @@ mod tests {
             (true, true, [1036032, 1803264]),
         ];
         for (dual, mtp, capacities) in expected {
-            for (format, capacity) in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8].into_iter().zip(capacities) {
+            for (format, capacity) in [GqaRowKvLayout::Bf16, GqaRowKvLayout::Fp8].into_iter().zip(capacities) {
                 let all = qwen_cache_geometry(&cfg, 48, mtp, format).unwrap();
                 let first = qwen_cache_geometry(&cfg, 24, false, format).unwrap();
                 let records = if dual {
