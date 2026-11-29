@@ -146,3 +146,41 @@ def test_inputs_are_mounted_and_forwarded(env, tmp_path):
                        ("STEP5_REFERENCE_SNAPSHOT", other)):
         assert f"{name}={path}" in args and f"{path}:{path}:ro" in args
     assert not any(a.startswith("UNRELATED_PATH=") for a in args)
+
+
+def test_resume_is_invalidated_by_imported_benchmark_sources(env):
+    source = env[0]
+    (source / "benchmarks").mkdir()
+    (source / "benchmarks/benchmark_x.py").write_text("X = 1\n")
+    assert run(env).returncode == 0
+    (source / "benchmarks/benchmark_x.py").write_text("X = 2\n")
+    assert run(env).returncode == 2
+
+
+def test_resume_is_invalidated_by_the_mounted_transformers_checkout(env):
+    repo = env[3]
+    checkout = repo / "third_party/transformers"
+    git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    (checkout / "src/transformers/__init__.py").write_text("V = 1\n")
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "one"], check=True)
+    assert run(env).returncode == 0
+    assert run(env).returncode == 0  # same commit, clean: resumable
+    (checkout / "src/transformers/__init__.py").write_text("V = 2\n")
+    assert run(env).returncode == 2  # uncommitted change
+    subprocess.run([*git, "commit", "-q", "-am", "two"], check=True)
+    assert run(env).returncode == 2  # new commit, lock file unchanged
+    assert run(env, "--fresh").returncode == 0
+
+
+def test_resume_is_invalidated_by_hf_home_and_by_optional_inputs(env, tmp_path):
+    first, second, vendor = tmp_path / "hf1", tmp_path / "hf2", tmp_path / "vendor"
+    for path in (first, second, vendor):
+        path.mkdir()
+    assert run(env, "--hf-home", str(first)).returncode == 0
+    assert run(env, "--hf-home", str(first)).returncode == 0
+    assert run(env, "--hf-home", str(second)).returncode == 2
+    assert run(env, "--hf-home", str(first), CUTEAFD_PE_VENDOR_DIR=str(vendor)).returncode == 2
+    provenance = (env[1] / "state/provenance.txt").read_text()
+    assert str(first) not in provenance and "HF_HOME=" in provenance

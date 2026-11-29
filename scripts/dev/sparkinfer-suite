@@ -15,8 +15,9 @@
 #            CUTEAFD_*, B12X_* and FIR_BASELINE_SOURCE are passed by default.
 # --fresh    discard results already in --out.
 #
-# A rerun with the same --out resumes, but only for the same sparkinfer source,
-# transformers pin, image, file list and (checked in the container) GPU; any
+# A rerun with the same --out resumes, but only for the same sparkinfer source
+# (every file), transformers checkout (commit and local changes), image, file
+# list, HF_HOME, forwarded inputs and (checked in the container) GPU; any
 # difference is refused unless --fresh is given.
 #
 # Exit status: 0 every file ran and passed; 1 every file ran and some failed
@@ -76,16 +77,38 @@ while read -r f; do
   [[ -f "$source/$f" ]] || { echo "$f is not a file in $source" >&2; exit 2; }
 done < "$out/state/files.new"
 image_id=$(docker image inspect "$image" --format '{{.Id}}') || { echo "image $image is not available" >&2; exit 2; }
-# Identity of what is being tested: every tracked source byte, the transformers
-# pin, the image and the file list. Results from any other identity are not reused.
-source_hash=$(cd "$source" && find b12x tests pyproject.toml -type f ! -name '*.pyc' -print0 | sort -z \
-  | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
-provenance=$(printf 'source_sha256=%s\ntransformers=%s\nimage=%s\nfiles_sha256=%s\n' "$source_hash" \
-  "$(sha256sum "$repo_root/third_party/transformers.lock.json" | cut -d' ' -f1)" "$image_id" \
-  "$(sha256sum "$out/state/files.new" | cut -d' ' -f1)")
+# Identity of what is being tested and of what it is tested with. Results
+# recorded under any other identity are not reused: a skip taken while an
+# input was absent must not survive once the input is supplied.
+tree_id() {  # git commit plus a hash of uncommitted changes; else a content hash
+  local dir=$1
+  if git -C "$dir" rev-parse --show-toplevel >/dev/null 2>&1 \
+     && [[ "$(git -C "$dir" rev-parse --show-toplevel)" == "$(cd "$dir" && pwd -P)" ]]; then
+    printf '%s+%s' "$(git -C "$dir" rev-parse HEAD)" \
+      "$({ git -C "$dir" status --porcelain; git -C "$dir" diff HEAD; } | sha256sum | cut -c1-16)"
+  else
+    (cd "$dir" && find . -type f ! -name '*.pyc' ! -path './.git/*' ! -path '*/__pycache__/*' -print0 | sort -z \
+      | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+  fi
+}
+# Every file under the source (tests import benchmarks/ and scripts/ too).
+source_hash=$(cd "$source" && find . -type f ! -name '*.pyc' ! -path './.git/*' ! -path '*/__pycache__/*' -print0 \
+  | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+# The optional inputs in effect: names in the clear, values only as a digest.
+inputs=$(
+  printf 'HF_HOME=%s\n' "$(printf '%s' "$hf_home" | sha256sum | cut -c1-16)"
+  while IFS='=' read -r name value; do
+    [[ "$name" != CUTEAFD_SOURCE_ROOT ]] || continue
+    [[ "$name" =~ ^(CUTEAFD|B12X)_[A-Z0-9_]+$ || " ${extra_env[*]} " == *" $name "* ]] || continue
+    printf '%s=%s\n' "$name" "$(printf '%s' "$value" | sha256sum | cut -c1-16)"
+  done < <(env | sort)
+)
+provenance=$(printf 'source_sha256=%s\ntransformers=%s\nimage=%s\nfiles_sha256=%s\ninputs:\n%s\n' "$source_hash" \
+  "$(tree_id "$repo_root/third_party/transformers")" "$image_id" \
+  "$(sha256sum "$out/state/files.new" | cut -d' ' -f1)" "$inputs")
 if [[ -s "$out/state/results.tsv" ]]; then
   if [[ ! -f "$out/state/provenance.txt" || "$(cat "$out/state/provenance.txt")" != "$provenance" ]]; then
-    echo "$out holds results for a different source, transformers pin, image or file list:" >&2
+    echo "$out holds results for a different source, transformers checkout, image, file list or set of inputs:" >&2
     diff <(cat "$out/state/provenance.txt" 2>/dev/null) <(echo "$provenance") >&2 || true
     echo "pass --fresh to discard them, or use another --out" >&2
     exit 2
