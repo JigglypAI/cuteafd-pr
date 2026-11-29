@@ -5,11 +5,22 @@
 #
 #   scripts/dev/sparkinfer-suite --out DIR [--source DIR] [--workers N]
 #       [--timeout S] [--gpu all|N] [--image IMAGE] [--files LIST] [--hf-home DIR]
+#       [--env NAME]... [--fresh]
 #
 # --source   sparkinfer tree to test (default: third_party/sparkinfer)
 # --out      per-file junit XML, logs and state/results.tsv (rc and seconds per file)
 # --files    newline-separated test files relative to the source; default: all
-#            tests/**/test_*.py. A rerun with the same --out resumes.
+#            tests/**/test_*.py.
+# --env      also pass this variable (and mount it when it is a host path);
+#            CUTEAFD_*, B12X_* and FIR_BASELINE_SOURCE are passed by default.
+# --fresh    discard results already in --out.
+#
+# A rerun with the same --out resumes, but only for the same sparkinfer source,
+# transformers pin, image, file list and (checked in the container) GPU; any
+# difference is refused unless --fresh is given.
+#
+# Exit status: 0 every file ran and passed; 1 every file ran and some failed
+# or timed out; 2 the run is incomplete or the harness failed.
 #
 # It takes no hardware lock itself. Run it under a lease on the host that owns
 # the GPU, in a durable job, for example:
@@ -18,12 +29,14 @@
 #     peerswarm resource exec --locks gpu1 --max-run 3600 -- \
 #       scripts/dev/sparkinfer-suite --out "$OUT" --gpu 1 --workers 8
 #
-# The whole suite is about 4 GPU-hours of per-file wall time on SM120; split
-# --files across leases rather than holding one for the full run.
+# Summed per-file wall time for the whole suite, measured in the 2026-11-29
+# audit: about 4.0 hours on SM121 (5 workers per Spark) and about 9.9 hours on
+# SM120 (8 to 14 workers sharing maxq). Split --files across leases rather than
+# holding one for the full run.
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/../.." && pwd -P)
 source="$repo_root/third_party/sparkinfer"; out=""; workers=8; timeout_s=1200; gpu=all
-image=""; files=""; hf_home="${HF_HOME:-}"
+image=""; files=""; hf_home="${HF_HOME:-}"; fresh=0; extra_env=(FIR_BASELINE_SOURCE)
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --source) source=$(cd "$2" && pwd -P); shift 2 ;;
@@ -34,10 +47,14 @@ while [[ $# -gt 0 ]]; do
     --image) image=$2; shift 2 ;;
     --files) files=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2"); shift 2 ;;
     --hf-home) hf_home=$2; shift 2 ;;
+    --env) extra_env+=("$2"); shift 2 ;;
+    --fresh) fresh=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [[ -n "$out" ]] || { echo "--out is required" >&2; exit 2; }
+[[ "$workers" =~ ^[1-9][0-9]*$ ]] || { echo "--workers must be a positive integer" >&2; exit 2; }
+[[ "$timeout_s" =~ ^[1-9][0-9]*$ ]] || { echo "--timeout must be a positive integer" >&2; exit 2; }
 [[ -d "$source/tests" && -d "$source/b12x" ]] || { echo "$source is not a sparkinfer tree" >&2; exit 2; }
 transformers="$repo_root/third_party/transformers/src"
 [[ -d "$transformers/transformers" ]] || { echo "third_party/transformers is not checked out" >&2; exit 2; }
@@ -47,12 +64,35 @@ if [[ -z "$image" ]]; then
     *) image=cuteafd-spark-expert-dev:latest ;;
   esac
 fi
+if [[ $fresh -eq 1 ]]; then rm -rf "$out/state" "$out/junit" "$out/logs"; fi
 mkdir -p "$out/state"
 if [[ -n "$files" ]]; then
-  cp "$files" "$out/state/files.txt"
+  grep -v '^[[:space:]]*$' "$files" > "$out/state/files.new"
 else
-  (cd "$source" && find tests -name 'test_*.py' | sort) > "$out/state/files.txt"
+  (cd "$source" && find tests -name 'test_*.py' | sort) > "$out/state/files.new"
 fi
+[[ -s "$out/state/files.new" ]] || { echo "no test files to run" >&2; exit 2; }
+while read -r f; do
+  [[ -f "$source/$f" ]] || { echo "$f is not a file in $source" >&2; exit 2; }
+done < "$out/state/files.new"
+image_id=$(docker image inspect "$image" --format '{{.Id}}') || { echo "image $image is not available" >&2; exit 2; }
+# Identity of what is being tested: every tracked source byte, the transformers
+# pin, the image and the file list. Results from any other identity are not reused.
+source_hash=$(cd "$source" && find b12x tests pyproject.toml -type f ! -name '*.pyc' -print0 | sort -z \
+  | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+provenance=$(printf 'source_sha256=%s\ntransformers=%s\nimage=%s\nfiles_sha256=%s\n' "$source_hash" \
+  "$(sha256sum "$repo_root/third_party/transformers.lock.json" | cut -d' ' -f1)" "$image_id" \
+  "$(sha256sum "$out/state/files.new" | cut -d' ' -f1)")
+if [[ -s "$out/state/results.tsv" ]]; then
+  if [[ ! -f "$out/state/provenance.txt" || "$(cat "$out/state/provenance.txt")" != "$provenance" ]]; then
+    echo "$out holds results for a different source, transformers pin, image or file list:" >&2
+    diff <(cat "$out/state/provenance.txt" 2>/dev/null) <(echo "$provenance") >&2 || true
+    echo "pass --fresh to discard them, or use another --out" >&2
+    exit 2
+  fi
+fi
+echo "$provenance" > "$out/state/provenance.txt"
+mv "$out/state/files.new" "$out/state/files.txt"
 cp "$repo_root/scripts/dev/sparkinfer-suite-runner.sh" "$out/state/runner.sh"
 case "$gpu" in all) gpus=all ;; *) gpus="device=$gpu" ;; esac
 args=(--rm --init --gpus "$gpus" -u "$(id -u):$(id -g)"
@@ -66,8 +106,19 @@ fi
 # Checkpoint, fixture and vendor paths the tests read by name: pass each one
 # through and mount it read-only when it is a path on this host.
 while IFS='=' read -r name value; do
-  [[ "$name" =~ ^(CUTEAFD|B12X)_[A-Z0-9_]+$ && "$name" != CUTEAFD_SOURCE_ROOT ]] || continue
+  [[ "$name" != CUTEAFD_SOURCE_ROOT ]] || continue
+  [[ "$name" =~ ^(CUTEAFD|B12X)_[A-Z0-9_]+$ || " ${extra_env[*]} " == *" $name "* ]] || continue
   args+=(-e "$name=$value")
   [[ "$value" == /* && -e "$value" ]] && args+=(-v "$value:$value:ro")
 done < <(env)
-exec docker run "${args[@]}" "$image" bash /out/state/runner.sh /out/state/files.txt "$workers" "$timeout_s"
+status=0
+docker run "${args[@]}" "$image" bash /out/state/runner.sh /out/state/files.txt "$workers" "$timeout_s" || status=$?
+# Do not trust the container's word alone: a killed container or a lost lease
+# leaves a partial table. Every requested file needs exactly one record.
+missing=$({ grep -v -x -F -f <(cut -f1 "$out/state/results.tsv" 2>/dev/null) "$out/state/files.txt" || true; } | wc -l)
+if [[ "$missing" -ne 0 ]]; then
+  echo "incomplete: $missing of $(wc -l < "$out/state/files.txt") files have no result (container exit $status); rerun with the same --out to resume" >&2
+  exit 2
+fi
+[[ $status -le 1 ]] || { echo "harness failure (container exit $status)" >&2; exit 2; }
+exit $status

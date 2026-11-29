@@ -1,0 +1,148 @@
+"""scripts/dev/sparkinfer-suite: completeness, provenance-bound resume and input passthrough.
+
+Docker is replaced by a stub on PATH that plays the in-container runner, so
+these run on the CPU gate without a GPU or an image.
+"""
+import os
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+STUB = r"""#!/usr/bin/env bash
+# docker stub: `image inspect` prints an id; `run` records its arguments and
+# writes results the way STUB_MODE says the container behaved.
+if [[ "$1" == image ]]; then echo "sha256:${STUB_IMAGE_ID:-aaaa}"; exit 0; fi
+out=""; prev=""
+for a in "$@"; do
+  [[ "$prev" == -v && "$a" == *:/out ]] && out="${a%:/out}"
+  prev="$a"
+done
+printf '%s\n' "$@" > "$out/state/docker-args.txt"
+touch "$out/state/results.tsv"
+todo=$(grep -v -x -F -f <(cut -f1 "$out/state/results.tsv") "$out/state/files.txt")
+case "${STUB_MODE:-complete}" in
+  complete) for f in $todo; do printf '%s\t0\t1.0\n' "$f" >> "$out/state/results.tsv"; done; exit 0 ;;
+  failing) for f in $todo; do printf '%s\t1\t1.0\n' "$f" >> "$out/state/results.tsv"; done; exit 1 ;;
+  partial) printf '%s\t0\t1.0\n' "$(echo "$todo" | head -n1)" >> "$out/state/results.tsv"; exit 0 ;;
+  killed) exit 137 ;;
+  harness) for f in $todo; do printf '%s\t0\t1.0\n' "$f" >> "$out/state/results.tsv"; done; exit 2 ;;
+esac
+"""
+
+
+@pytest.fixture
+def env(tmp_path):
+    # A minimal checkout around a copy of the scripts: the launcher resolves the
+    # transformers pin and the /workspace/cuteafd mount from its own location.
+    repo = tmp_path / "cuteafd"
+    (repo / "scripts/dev").mkdir(parents=True)
+    for name in ("sparkinfer-suite", "sparkinfer-suite-runner.sh"):
+        shutil.copy2(ROOT / "scripts/dev" / name, repo / "scripts/dev" / name)
+    (repo / "third_party/transformers/src/transformers").mkdir(parents=True)
+    (repo / "third_party/transformers.lock.json").write_text('{"revision": "0000"}\n')
+    source = tmp_path / "sparkinfer"
+    (source / "b12x").mkdir(parents=True)
+    (source / "tests").mkdir()
+    (source / "b12x/__init__.py").write_text("")
+    (source / "pyproject.toml").write_text("[project]\nname='b12x'\n")
+    for name in ("test_a.py", "test_b.py", "test_c.py"):
+        (source / "tests" / name).write_text("def test_x():\n    pass\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text(STUB)
+    docker.chmod(docker.stat().st_mode | stat.S_IEXEC)
+    environ = {k: v for k, v in os.environ.items() if not k.startswith(("CUTEAFD_", "B12X_", "FIR_", "STUB_"))}
+    environ["PATH"] = f"{bin_dir}:{environ['PATH']}"
+    environ.pop("HF_HOME", None)
+    return source, tmp_path / "out", environ, repo
+
+
+def run(env, *extra, **overrides):
+    source, out, environ, repo = env
+    return subprocess.run([str(repo / "scripts/dev/sparkinfer-suite"), "--source", str(source), "--out", str(out), *extra],
+                          env={**environ, **overrides}, capture_output=True, text=True)
+
+
+def test_a_complete_passing_run_exits_zero_and_records_every_file(env):
+    result = run(env)
+    assert result.returncode == 0, result.stderr
+    rows = (env[1] / "state/results.tsv").read_text().splitlines()
+    assert sorted(r.split("\t")[0] for r in rows) == ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+
+
+def test_test_failures_exit_one(env):
+    assert run(env, STUB_MODE="failing").returncode == 1
+
+
+@pytest.mark.parametrize("mode", ["partial", "killed"])
+def test_an_incomplete_run_is_not_a_pass(env, mode):
+    result = run(env, STUB_MODE=mode)
+    assert result.returncode == 2
+    assert "incomplete" in result.stderr
+
+
+def test_a_harness_failure_with_a_full_table_is_not_a_pass(env):
+    result = run(env, STUB_MODE="harness")
+    assert result.returncode == 2 and "harness failure" in result.stderr
+
+
+@pytest.mark.parametrize("flag,value", [("--workers", "0"), ("--workers", "x"), ("--timeout", "0")])
+def test_invalid_arguments_are_refused_before_docker_runs(env, flag, value):
+    result = run(env, flag, value)
+    assert result.returncode == 2
+    assert not (env[1] / "state/docker-args.txt").exists()
+
+
+def test_resume_finishes_an_incomplete_run_of_the_same_source(env):
+    assert run(env, STUB_MODE="partial").returncode == 2
+    assert run(env).returncode == 0
+    assert len((env[1] / "state/results.tsv").read_text().splitlines()) == 3
+
+
+def test_resume_refuses_results_from_a_different_source_image_or_file_list(env, tmp_path):
+    source, out, _, _ = env
+    assert run(env).returncode == 0
+    (source / "b12x/__init__.py").write_text("changed = True\n")
+    changed = run(env)
+    assert changed.returncode == 2 and "different source" in changed.stderr
+    (source / "b12x/__init__.py").write_text("")
+    assert run(env).returncode == 0
+    assert run(env, STUB_IMAGE_ID="bbbb").returncode == 2
+    subset = tmp_path / "subset.txt"
+    subset.write_text("tests/test_a.py\n")
+    assert run(env, "--files", str(subset)).returncode == 2
+    fresh = run(env, "--files", str(subset), "--fresh")
+    assert fresh.returncode == 0
+    assert (out / "state/results.tsv").read_text().splitlines() == ["tests/test_a.py\t0\t1.0"]
+
+
+def test_a_listed_file_that_is_not_in_the_source_is_refused(env, tmp_path):
+    listing = tmp_path / "files.txt"
+    listing.write_text("tests/test_missing.py\n")
+    result = run(env, "--files", str(listing))
+    assert result.returncode == 2 and "is not a file" in result.stderr
+
+
+def test_inputs_are_mounted_and_forwarded(env, tmp_path):
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    result = run(env, "--env", "STEP5_REFERENCE_SNAPSHOT", FIR_BASELINE_SOURCE=str(baseline),
+                 CUTEAFD_PE_VENDOR_DIR=str(vendor), STEP5_REFERENCE_SNAPSHOT=str(other), UNRELATED_PATH=str(other))
+    assert result.returncode == 0, result.stderr
+    args = (env[1] / "state/docker-args.txt").read_text().splitlines()
+    assert "PYTHONPATH=/work:/workspace/cuteafd/third_party/transformers/src" in args
+    assert f"{env[3]}:/workspace/cuteafd:ro" in args
+    for name, path in (("FIR_BASELINE_SOURCE", baseline), ("CUTEAFD_PE_VENDOR_DIR", vendor),
+                       ("STEP5_REFERENCE_SNAPSHOT", other)):
+        assert f"{name}={path}" in args and f"{path}:{path}:ro" in args
+    assert not any(a.startswith("UNRELATED_PATH=") for a in args)
