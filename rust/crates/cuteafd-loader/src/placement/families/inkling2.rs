@@ -131,6 +131,7 @@ pub type Vision = crate::placement::still_encoder::StillEncoder;
 pub struct InklingInputs {
     pub cfg: Inkling2Config,
     pub kv_format: cuteafd_core::GqaRowServingLayout,
+    pub swa_format: cuteafd_core::GqaRowServingLayout,
     pub gpus: usize,
     pub spark_ranks: usize,
     pub context: Context,
@@ -257,7 +258,11 @@ pub struct SequenceState {
 
 impl SequenceState {
     pub fn new(cfg: &Inkling2Config, local: bool) -> Result<Self, Refusal> {
-        let layout = crate::families::inkling2::execution::SequenceLayout::new(cfg, local, 1)
+        Self::with_swa(cfg, local, 1, crate::families::inkling2::execution::RING_LAYOUT)
+    }
+    pub fn with_swa(cfg: &Inkling2Config, local: bool, parts: usize,
+        format: cuteafd_core::GqaRowServingLayout) -> Result<Self, Refusal> {
+        let layout = crate::families::inkling2::execution::SequenceLayout::with_swa(cfg, local, parts, format)
             .map_err(|error| invalid(error.to_string()))?;
         let ring = layout.fields["ring"].len();
         let kv_lags = layout.fields["k_conv_history"].len() + layout.fields["v_conv_history"].len();
@@ -289,7 +294,7 @@ impl InklingInputs {
 
     fn mark_bytes(&self) -> Result<u64, Refusal> {
         (0..self.cfg.layers).try_fold(0u64, |bytes, layer| {
-            let state = SequenceState::new(&self.cfg, self.cfg.local[layer])?;
+            let state = SequenceState::with_swa(&self.cfg, self.cfg.local[layer], 1, self.swa_format)?;
             bytes.checked_add(state.ring_bytes + state.lag_bytes).ok_or(Refusal::Overflow("Inkling mark bytes"))
         })
     }
@@ -418,8 +423,8 @@ impl InklingInputs {
         let context = usize::try_from(self.context.maximum).map_err(|_| Refusal::Overflow("Inkling context"))?;
         let parts = if self.modes.iter().all(|mode| *mode == LayerMode::HeadSplit) { 2 } else { 1 };
         use crate::families::inkling2::execution::UnitLayout;
-        let layout = if decode { UnitLayout::serving_decode_rows(&self.cfg, rows as usize, context, self.kv_format, self.sequences as usize, parts) }
-            else { UnitLayout::serving_head_parts(&self.cfg, rows as usize, context, self.kv_format, self.sequences as usize, parts) }
+        let layout = if decode { UnitLayout::serving_decode_formats(&self.cfg, rows as usize, context, self.kv_format, self.swa_format, self.sequences as usize, parts) }
+            else { UnitLayout::serving_formats(&self.cfg, rows as usize, context, self.kv_format, self.swa_format, self.sequences as usize, parts) }
             .map_err(refusal)?;
         let mut out = Vec::new();
         let uploads = layout.upload_shape(&self.cfg, usize::try_from(self.sequences).map_err(|_| Refusal::Overflow("Inkling upload members"))?
@@ -471,7 +476,7 @@ impl InklingInputs {
                 LayerMode::Whole { .. } => None,
                 LayerMode::HeadSplit | LayerMode::ContextSplit => Some((1, 2)),
             };
-            let Some((num, den)) = share else { continue };
+            let Some((_num, den)) = share else { continue };
             if !cfg.local[layer] {
                 // One page of records on this rank: heads split the row; context
                 // parity interleaves whole pages (page_rows doubles, half land here).
@@ -482,11 +487,11 @@ impl InklingInputs {
                     ByteCurve::linear_rounded(stride, stride, maximum, SM120_ALLOCATION_GRANULARITY_BYTES),
                     false, maximum));
             }
-            let state = SequenceState::new(cfg, cfg.local[layer])?;
-            // Rings split by KV head; the hidden-stream conv lags are replicated
-            // under a split (the residual is replicated), the K/V lags split.
-            let ring = state.ring_bytes * num / den;
-            let lags = if den == 1 { state.lag_bytes } else { state.kv_lag_bytes / 2 + (state.lag_bytes - state.kv_lag_bytes) };
+            let state = SequenceState::with_swa(cfg, cfg.local[layer], den as usize, self.swa_format)?;
+            // Size each rank's actual aligned rows. Hidden-stream conv lags
+            // replicate; K/V lags split through the same SequenceLayout.
+            let ring = state.ring_bytes;
+            let lags = state.lag_bytes;
             rings = rings.checked_add(ring.checked_mul(sequences)
                 .ok_or(Refusal::Overflow("Inkling ring state"))?).ok_or(Refusal::Overflow("Inkling ring state"))?;
             conv = conv.checked_add(lags.checked_mul(sequences)
@@ -583,6 +588,9 @@ impl InklingInputs {
 
 impl Recipe for InklingInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        if self.swa_format != crate::families::inkling2::execution::RING_LAYOUT {
+            return Err(invalid("Inkling integer SWA serving qualification is pending"));
+        }
         let cfg = &self.cfg;
         let maximum = self.maximum_pages();
         if !(1..=2).contains(&self.gpus) || self.spark_ranks > 8 || maximum == 0 || maximum == u64::MAX

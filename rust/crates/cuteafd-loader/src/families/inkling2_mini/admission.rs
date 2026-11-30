@@ -57,6 +57,7 @@ pub struct FactsRequest<'a> {
     pub catalog: &'a crate::OfficialV41Catalog,
     pub cfg: &'a Inkling2MiniConfig,
     pub kv_format: GqaRowServingLayout,
+    pub swa_format: GqaRowServingLayout,
     pub drafter: Option<Selection>,
     pub dflash: Option<(&'a Path, Selection)>,
     pub manifest_path: Option<&'a Path>,
@@ -230,7 +231,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
             let mut set = crate::placement::ProgramSet::from_manifest(manifest,
                 &["inkling2_mini", "inkling_draft", "draft_bf16"]);
             let keep = |name: &str| match cuteafd_core::coordinator_programs::program_namespace(name) {
-                Some("inkling2_mini") => selected_target_program(name, true, 1, decode_rows as usize, request.kv_format),
+                Some("inkling2_mini") => selected_target_program(name, true, 1, decode_rows as usize, request.kv_format, request.swa_format),
                 Some("inkling_draft") => selected_draft_program(name, recurrent),
                 Some("draft_bf16") if recurrent.is_none() && request.dflash.is_none() => {
                     use cuteafd_ffi::draft_projection::ProjectionOutput::{Bf16, F32};
@@ -277,7 +278,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
     let record_bytes = request.kv_format.record_bytes(t.kv_heads, t.head_dim) as u64;
     let page_bytes = shared::PAGE_ROWS * record_bytes * global_slots;
     let mark_bytes = (0..cfg.cache_slots())
-        .map(|slot| SequenceLayout::new(t, cfg.cache_slot_is_local(slot), 1).map(|l| l.bytes as u64))
+        .map(|slot| SequenceLayout::with_swa(t, cfg.cache_slot_is_local(slot), 1, request.swa_format).map(|l| l.bytes as u64))
         .sum::<anyhow::Result<u64>>()
         .map_err(|error| refused(format!("Inkling 2 Mini 48-slot state refused: {error}"), "Check window geometry."))?;
     let dflash = request.dflash.map(|(snapshot, selection)| {
@@ -412,6 +413,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
     Ok(MiniInputs {
         cfg: cfg.clone(),
         kv_format: request.kv_format,
+        swa_format: request.swa_format,
         context: ctx,
         pool,
         prefill: shape,

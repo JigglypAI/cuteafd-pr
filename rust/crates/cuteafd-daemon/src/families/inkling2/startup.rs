@@ -23,6 +23,7 @@ pub(crate) struct Options<'a> {
     pub context_tokens: u64,
     pub pool_tokens: Option<u64>,
     pub kv_format: cuteafd_core::GqaRowServingLayout,
+    pub swa_format: cuteafd_core::GqaRowServingLayout,
     pub drafter:Option<cuteafd_core::GqaPlaneKvLayout>,
     pub onboard: Onboard,
     pub prefix: &'a PrefixArgs,
@@ -48,6 +49,8 @@ pub(crate) struct Prepared<'a> {
 }
 
 fn validate(options: &Options<'_>, cfg: &Inkling2Config) -> Result<()> {
+    ensure!(options.swa_format == cuteafd_loader::families::inkling2::execution::RING_LAYOUT,
+        "Inkling integer SWA serving qualification is pending");
     ensure!(options.device >= 0 && (2..=8).contains(&options.peers.len()),
         "Inkling distributed startup requires 2..8 Spark endpoints");
     ensure!(options.peers.iter().collect::<std::collections::BTreeSet<_>>().len() == options.peers.len(),
@@ -102,7 +105,7 @@ pub(crate) fn prepare<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>
         // Static load finish is explicitly checked before any push owner exists.
         // Missing pin/export is a named startup error, never a host fallback.
         programs.program("inkling2_padded_transpose_bf16_r16_c1024_p64", &["source", "output"])?;
-        kernels.push(Kernels::bind_rank_rows(programs, options.kv_format, gpus, options.decode_rows as usize)?);
+        kernels.push(Kernels::bind_rank_formats(programs, options.kv_format, options.swa_format, gpus, options.decode_rows as usize)?);
         let rank = devices.iter().position(|&device| device == id).context("Inkling rank not in the prepared device list")?;
         let names = &compact_programs[rank];
         let (loaded, _) = programs.load_matching(|name| names.contains(name))?;
@@ -140,7 +143,7 @@ pub(crate) fn prepare<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>
     };
     let request = FactsRequest { target_pool_tokens: None, vision: options.vision.vision,
         vision_replicas: options.vision.vision_replicas,
-        media_cache_bytes: options.vision.media_cache_bytes.map(|bytes| bytes.0 as u64), kv_format: options.kv_format, drafter: options.drafter.map(|kv_cache|cuteafd_loader::families::inkling2::draft::Selection{
+        media_cache_bytes: options.vision.media_cache_bytes.map(|bytes| bytes.0 as u64), kv_format: options.kv_format, swa_format: options.swa_format, drafter: options.drafter.map(|kv_cache|cuteafd_loader::families::inkling2::draft::Selection{
         kv_cache,sms:library.sm_count().unwrap_or(1) as usize}), checkpoint, catalog: &catalog, cfg, manifest_path: Some(options.manifest), manifest: Some(manifest),
         coordinator: Coordinator::Measured { samples, loaded_code: vec![0; gpus] }, attention: AttentionPlacement::Heads,
         spark_ranks: options.peers.len(), spark_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?.into_iter().max().unwrap_or(0),

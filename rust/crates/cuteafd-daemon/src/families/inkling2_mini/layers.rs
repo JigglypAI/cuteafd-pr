@@ -41,6 +41,7 @@ pub(crate) struct MiniKernels<'a> {
     global_decode: Attention<'a>,
     global_decode_128: Option<Attention<'a>>,
     kv_format: GqaRowServingLayout,
+    swa_format: GqaRowServingLayout,
     producers: BTreeMap<String, Producer<'a>>,
     strided: BTreeMap<(usize, bool), cuteafd_ffi::fir_strided::Convolution<'a>>,
     replay: BTreeMap<(usize, bool), cuteafd_ffi::fir_replay::Convolution<'a>>,
@@ -64,6 +65,11 @@ impl<'a> MiniKernels<'a> {
     }
 
     pub fn bind_rows(programs: &'a Programs<'a>, kv_format: GqaRowServingLayout, decode_rows: usize) -> Result<Self> {
+        Self::bind_formats(programs, kv_format, cuteafd_loader::families::inkling2::execution::RING_LAYOUT, decode_rows)
+    }
+    pub fn bind_formats(programs: &'a Programs<'a>, kv_format: GqaRowServingLayout,
+        swa_format: GqaRowServingLayout, decode_rows: usize) -> Result<Self> {
+        cuteafd_loader::families::inkling2::execution::validate_swa_format(swa_format)?;
         let load_128 = select_decode_capacity(decode_rows) == 128;
         let fir = [(HIDDEN, false), (KV_WIDTH, false), (KV_WIDTH, true)];
         let mut ops = Vec::new();
@@ -89,8 +95,8 @@ impl<'a> MiniKernels<'a> {
             for value in [false, true] {
                 ops.push(Op::Norm { value, precision });
             }
-            ops.push(Op::KvPack { precision, format: GqaRowServingLayout::Bf16 });
-            if kv_format != GqaRowServingLayout::Bf16 {
+            ops.push(Op::KvPack { precision, format: swa_format });
+            if kv_format != swa_format {
                 ops.push(Op::KvPack { precision, format: kv_format });
             }
         }
@@ -132,11 +138,9 @@ impl<'a> MiniKernels<'a> {
         ]);
         let global_fp8 = kv_format == GqaRowServingLayout::Fp8;
         for replay in [true, false] {
-            ops.push(Op::AttnPrep {
-                local: true,
-                fp8: false,
-                replay,
-            });
+            if swa_format == GqaRowServingLayout::Bf16 {
+                ops.push(Op::AttnPrep { local: true, fp8: false, replay });
+            }
             if kv_format.legacy().is_some() {
                 ops.push(Op::AttnPrep {
                     local: false,
@@ -208,11 +212,11 @@ impl<'a> MiniKernels<'a> {
         Ok(Self {
             projections_bf16,
             projections_f32,
-            local: Attention::load(programs, Kind::Local, Route::Prefill, GqaRowServingLayout::Bf16)?,
+            local: Attention::load(programs, Kind::Local, Route::Prefill, swa_format)?,
             global: Attention::load(programs, Kind::Global, Route::Prefill, kv_format)?,
-            local_decode: Attention::load_rows(programs, Kind::Local, Route::Decode, GqaRowServingLayout::Bf16, 64)?,
+            local_decode: Attention::load_rows(programs, Kind::Local, Route::Decode, swa_format, 64)?,
             local_decode_128: if load_128 {
-                Some(Attention::load_rows(programs, Kind::Local, Route::Decode, GqaRowServingLayout::Bf16, 128)?)
+                Some(Attention::load_rows(programs, Kind::Local, Route::Decode, swa_format, 128)?)
             } else {
                 None
             },
@@ -223,6 +227,7 @@ impl<'a> MiniKernels<'a> {
                 None
             },
             kv_format,
+            swa_format,
             producers,
             strided,
             replay,
@@ -639,6 +644,12 @@ pub(crate) fn begin_visit<'a>(
     };
 
     // 3..7. Fused Q/R/Gate/Sinks/K/V projections + fused decode/verify AttnPrep (or parallel prefill path).
+    ensure!(owner.layout().kv_format == k.kv_format && owner.layout().swa_format == k.swa_format,
+        "Inkling Mini unit/cache record layout differs from bound kernels");
+    if let Some((_, cache, _, _)) = owner.packed() {
+        ensure!(cache.layout.kv_format == k.kv_format && cache.layout.swa_format == k.swa_format,
+            "Inkling Mini persistent cache record layout differs from bound kernels");
+    }
     let fp8 = !local && k.kv_format == GqaRowServingLayout::Fp8;
     // 3. Fused attention-input projections: Q / R / Gate / K / V (BF16) and Sinks [+ k/v dynamic] (F32).
     if local {
@@ -673,7 +684,7 @@ pub(crate) fn begin_visit<'a>(
 
 
     if rows <= 64 && owner.decode_attention() && owner.convolution_strides().is_some()
-        && (local || k.kv_format.legacy().is_some()) {
+        && (if local { k.swa_format == GqaRowServingLayout::Bf16 } else { k.kv_format.legacy().is_some() }) {
         let (slot_stride, lag_stride, _slots) = owner.convolution_strides().unwrap();
         let k_rep = owner.convolution_replay("k_conv_history")?;
         let v_rep = owner.convolution_replay("v_conv_history")?;
@@ -833,7 +844,7 @@ pub(crate) fn begin_visit<'a>(
         unsafe {
             k.producer(Op::KvPack {
                 precision: Precision::Bf16,
-                format: if local { GqaRowServingLayout::Bf16 } else { k.kv_format },
+                format: if local { k.swa_format } else { k.kv_format },
             })?
             .launch(
                 &[

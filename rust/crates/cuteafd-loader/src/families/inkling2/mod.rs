@@ -13,10 +13,10 @@ pub use config::{Inkling2Config, Inkling2MtpConfig, Inkling2VisionConfig};
 pub const DEFAULT_KV: cuteafd_core::GqaRowServingLayout = cuteafd_core::GqaRowServingLayout::Fp8;
 
 /// Record-dependent target exports must agree with the selected global
-/// format, fixed BF16 local ring, head partition and bound decode capacities.
+/// format, independently selected local ring, head partition and bound decode capacities.
 /// Other target operations retain the existing offline code-estimate policy.
 pub fn selected_target_program(name: &str, mini: bool, parts: usize, decode_rows: usize,
-    global: cuteafd_core::GqaRowServingLayout) -> bool {
+    global: cuteafd_core::GqaRowServingLayout, swa: cuteafd_core::GqaRowServingLayout) -> bool {
     use cuteafd_core::GqaRowServingLayout as Layout;
     let family = if mini { "inkling2_mini" } else { "inkling2" };
     if cuteafd_core::coordinator_programs::program_namespace(name) != Some(family) {
@@ -27,13 +27,13 @@ pub fn selected_target_program(name: &str, mini: bool, parts: usize, decode_rows
     };
     let tp = if parts == 2 { "_tp2" } else { "" };
     if op.starts_with("kv_pack_") {
-        return [Layout::Bf16, global].into_iter().any(|format|
+        return [swa, global].into_iter().any(|format|
             ["bf16", "f32"].into_iter().any(|precision|
                 op == format!("kv_pack_{}_{}_v2{tp}", format.program_tag(), precision)));
     }
     if op.starts_with("global_attention_") || op.starts_with("local_attention_") {
         let cap = if decode_rows > 64 { 128 } else { 64 };
-        return [("local", Layout::Bf16), ("global", global)].into_iter().any(|(kind, format)| {
+        return [("local", swa), ("global", global)].into_iter().any(|(kind, format)| {
             let tag = format.program_tag();
             op == format!("{kind}_attention_prefill_{tag}_v2_m4096{tp}")
                 || op == format!("{kind}_attention_decode_{tag}_v2_m{cap}{tp}")
@@ -42,7 +42,7 @@ pub fn selected_target_program(name: &str, mini: bool, parts: usize, decode_rows
     }
     if mini && op.starts_with("attn_prep_") {
         return ["replay", "strided"].into_iter().any(|route|
-            op == format!("attn_prep_local_bf16_{route}")
+            (swa == Layout::Bf16 && op == format!("attn_prep_local_bf16_{route}"))
                 || (global.legacy().is_some() && op == format!("attn_prep_global_{}_{route}", global.program_tag())));
     }
     true
@@ -74,16 +74,21 @@ mod program_selection_tests {
                 let family = if mini { "inkling2_mini" } else { "inkling2" };
                 let tp = if parts == 2 { "_tp2" } else { "" };
                 for &format in Layout::ALL {
-                    let keep = |op: &str| selected_target_program(&format!("{family}_{op}"), mini, parts, 128, format);
-                    for &variant in Layout::ALL {
-                        let tag = variant.program_tag();
-                        assert_eq!(keep(&format!("kv_pack_{tag}_f32_v2{tp}")), variant == Layout::Bf16 || variant == format);
-                        assert_eq!(keep(&format!("local_attention_decode_{tag}_v2_m128{tp}")), variant == Layout::Bf16);
-                        assert_eq!(keep(&format!("global_attention_decode_{tag}_v2_m128{tp}")), variant == format);
-                        assert_eq!(keep(&format!("global_attention_decode_{tag}_v2_m64{tp}")), mini && variant == format);
-                        assert_eq!(keep(&format!("global_attention_prefill_{tag}_v2_m4096{tp}")), variant == format);
+                    for swa in [Layout::Bf16, Layout::I8] {
+                        let keep = |op: &str| selected_target_program(&format!("{family}_{op}"), mini, parts, 128, format, swa);
+                        for &variant in Layout::ALL {
+                            let tag = variant.program_tag();
+                            assert_eq!(keep(&format!("kv_pack_{tag}_f32_v2{tp}")), variant == swa || variant == format);
+                            assert_eq!(keep(&format!("local_attention_decode_{tag}_v2_m128{tp}")), variant == swa);
+                            assert_eq!(keep(&format!("global_attention_decode_{tag}_v2_m128{tp}")), variant == format);
+                            assert_eq!(keep(&format!("global_attention_decode_{tag}_v2_m64{tp}")), mini && variant == format);
+                            assert_eq!(keep(&format!("global_attention_prefill_{tag}_v2_m4096{tp}")), variant == format);
+                        }
+                        assert!(!keep(&format!("global_attention_decode_{}_v2_m256{tp}", format.program_tag())));
+                        if mini {
+                            assert_eq!(keep("attn_prep_local_bf16_replay"), swa == Layout::Bf16);
+                        }
                     }
-                    assert!(!keep(&format!("global_attention_decode_{}_v2_m256{tp}", format.program_tag())));
                 }
             }
         }

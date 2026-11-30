@@ -72,6 +72,7 @@ pub type Vision = crate::placement::still_encoder::StillEncoder;
 pub struct MiniInputs {
     pub cfg: Inkling2MiniConfig,
     pub kv_format: GqaRowServingLayout,
+    pub swa_format: GqaRowServingLayout,
     pub context: Context,
     pub pool: crate::placement::PoolPolicy,
     pub prefill: PrefillShape,
@@ -285,9 +286,9 @@ impl MiniInputs {
         let location = Location::coordinator(0);
         let context = usize::try_from(self.context.maximum).map_err(|_| Refusal::Overflow("Mini context"))?;
         let layout = if decode {
-            MiniUnitLayout::serving_decode_rows(&self.cfg, rows as usize, context, self.kv_format, self.sequences as usize)
+            MiniUnitLayout::serving_decode_formats(&self.cfg, rows as usize, context, self.kv_format, self.swa_format, self.sequences as usize)
         } else {
-            MiniUnitLayout::serving(&self.cfg, rows as usize, context, self.kv_format, self.sequences as usize)
+            MiniUnitLayout::serving_formats(&self.cfg, rows as usize, context, self.kv_format, self.swa_format, self.sequences as usize)
         }
         .map_err(refusal)?;
         let mut out = Vec::new();
@@ -353,7 +354,7 @@ impl MiniInputs {
                     maximum,
                 ));
             }
-            let layout = SequenceLayout::new(t, local, 1).map_err(refusal)?;
+            let layout = SequenceLayout::with_swa(t, local, 1, self.swa_format).map_err(refusal)?;
             let ring = layout.fields["ring"].len() as u64;
             let lags = (layout.bytes - ring as usize) as u64;
             rings = rings
@@ -467,6 +468,9 @@ impl MiniInputs {
 
 impl Recipe for MiniInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        if self.swa_format != crate::families::inkling2::execution::RING_LAYOUT {
+            return Err(invalid("Inkling Mini integer SWA serving qualification is pending"));
+        }
         let t = &self.cfg.text;
         let maximum = self.maximum_pages();
         if maximum == 0

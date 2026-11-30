@@ -456,12 +456,12 @@ impl<'a> RequestOwners<'a> {
         let sequences = usize::try_from(inputs.sequences)?;
         let context = usize::try_from(inputs.context.maximum)?;
         let pages = usize::try_from(admitted.solved.pool_tokens.div_ceil(64))?;
-        let cache_layout = MiniCacheLayout::with_format(cfg, sequences, pages, inputs.kv_format)?;
+        let cache_layout = MiniCacheLayout::with_formats(cfg, sequences, pages, inputs.kv_format, inputs.swa_format)?;
         let mark_slots = inputs.prefix_mark_slots;
         let decode_layout =
-            MiniUnitLayout::serving_decode_rows(cfg, inputs.decode_rows as usize, context, inputs.kv_format, sequences)?;
+            MiniUnitLayout::serving_decode_formats(cfg, inputs.decode_rows as usize, context, inputs.kv_format, inputs.swa_format, sequences)?;
         let prefill_layout =
-            MiniUnitLayout::serving(cfg, usize::try_from(inputs.prefill.rows)?, context, inputs.kv_format, sequences)?;
+            MiniUnitLayout::serving_formats(cfg, usize::try_from(inputs.prefill.rows)?, context, inputs.kv_format, inputs.swa_format, sequences)?;
         let owner = |id: &str, bytes: usize, location| -> Result<()> {
             let allocation = admitted
                 .solved

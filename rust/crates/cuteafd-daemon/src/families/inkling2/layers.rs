@@ -20,6 +20,7 @@ pub(crate) struct Kernels<'a> {
     local_decode: Attention<'a>,
     global_decode: Attention<'a>,
     kv_format: cuteafd_core::GqaRowServingLayout,
+    swa_format: cuteafd_core::GqaRowServingLayout,
     head_parts: usize,
     producers: BTreeMap<String, Producer<'a>>,
     strided: BTreeMap<(usize, bool), cuteafd_ffi::fir_strided::Convolution<'a>>,
@@ -104,6 +105,11 @@ impl<'a> Kernels<'a> {
     }
     pub fn bind_rank_rows(programs: &'a Programs<'a>, kv_format: cuteafd_core::GqaRowServingLayout,
         head_parts: usize, decode_rows: usize) -> Result<Self> {
+        Self::bind_rank_formats(programs, kv_format, cuteafd_loader::families::inkling2::execution::RING_LAYOUT, head_parts, decode_rows)
+    }
+    pub fn bind_rank_formats(programs: &'a Programs<'a>, kv_format: cuteafd_core::GqaRowServingLayout,
+        swa_format: cuteafd_core::GqaRowServingLayout, head_parts: usize, decode_rows: usize) -> Result<Self> {
+        cuteafd_loader::families::inkling2::execution::validate_swa_format(swa_format)?;
         ensure!(matches!(head_parts, 1 | 2), "Inkling kernel head partition differs");
         let decode_cap = cuteafd_loader::families::inkling2::execution::replay_capacity(decode_rows);
         let kv = 1024 / head_parts;
@@ -119,8 +125,8 @@ impl<'a> Kernels<'a> {
             }
             for situ in [false, true] { ops.push(Op::Gate { situ, precision }); }
             for value in [false, true] { ops.push(Op::Norm { value, precision }); }
-            ops.push(Op::KvPack { precision, format: cuteafd_core::GqaRowServingLayout::Bf16 });
-            if kv_format != cuteafd_core::GqaRowServingLayout::Bf16 {
+            ops.push(Op::KvPack { precision, format: swa_format });
+            if kv_format != swa_format {
                 ops.push(Op::KvPack { precision, format: kv_format });
             }
         }
@@ -145,10 +151,10 @@ impl<'a> Kernels<'a> {
         Ok(Self { projections: DraftProjections::load_with_output(programs, &[
             (4608, 6144 / head_parts), (4608, 768 / head_parts), (4608, kv),
             (4608, 48 / head_parts), (4608, 32 / head_parts), (4608, 384), (6144 / head_parts, 4608), (64, 1024)], 4096, ProjectionOutput::F32)?,
-            local: Attention::load_rank(programs, Kind::Local, Route::Prefill, cuteafd_core::GqaRowServingLayout::Bf16, head_parts)?,
+            local: Attention::load_rank(programs, Kind::Local, Route::Prefill, swa_format, head_parts)?,
             global: Attention::load_rank(programs, Kind::Global, Route::Prefill, kv_format, head_parts)?,
-            local_decode: Attention::load_rank_rows(programs, Kind::Local, Route::Decode, cuteafd_core::GqaRowServingLayout::Bf16, head_parts, decode_cap)?,
-            global_decode: Attention::load_rank_rows(programs, Kind::Global, Route::Decode, kv_format, head_parts, decode_cap)?, kv_format, head_parts,
+            local_decode: Attention::load_rank_rows(programs, Kind::Local, Route::Decode, swa_format, head_parts, decode_cap)?,
+            global_decode: Attention::load_rank_rows(programs, Kind::Global, Route::Decode, kv_format, head_parts, decode_cap)?, kv_format, swa_format, head_parts,
             add: programs.library().f32_add()?, narrow: programs.library().f32_bf16_narrow()?,
             copy: programs.library().v41_peer_copy()?, widen_add: programs.library().bf16_f32_add()?,
             quant, compact: None, draft_head: None,
@@ -485,11 +491,17 @@ pub(crate) fn attention<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, targe
 fn attention_cache<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, cfg: &Inkling2Config,
     layer: usize, rows: usize) -> Result<()> {
     use cuteafd_ffi::inkling2::{Batch, Global, Local};
+    ensure!(owner.layout().kv_format == k.kv_format && owner.layout().swa_format == k.swa_format,
+        "Inkling unit/cache record layout differs from bound writer and readers");
+    if let Some((_, cache, _, _)) = owner.packed() {
+        ensure!(cache.layout.kv_format == k.kv_format && cache.layout.swa_format == k.swa_format,
+            "Inkling persistent cache record layout differs from bound kernels");
+    }
     let local = cfg.local[layer];
     let b = |name: &str| owner.buffer(name);
     // SAFETY: the per-sequence view retains private cache slots and writes only
     // its own scratch rows before attention consumes them on the same stream.
-    unsafe { k.producer(Op::KvPack { precision: Precision::F32, format: if local { cuteafd_core::GqaRowServingLayout::Bf16 } else { k.kv_format } })?.launch(&[b("k_clipped")?, b("v_norm")?,
+    unsafe { k.producer(Op::KvPack { precision: Precision::F32, format: if local { k.swa_format } else { k.kv_format } })?.launch(&[b("k_clipped")?, b("v_norm")?,
         b("cache_slots")?, if local { b("kv_step")? } else { b("global_cache")? }], rows, None, owner.stream().raw)?; }
     let decode=owner.decode_attention();
     let tile_rows=if decode {1}else{10};

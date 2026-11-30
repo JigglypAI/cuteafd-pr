@@ -27,6 +27,7 @@ pub(crate) struct Options<'a> {
     pub context_tokens: u64,
     pub pool_tokens: Option<u64>,
     pub kv_format: GqaRowServingLayout,
+    pub swa_format: GqaRowServingLayout,
     pub drafter: Option<cuteafd_core::GqaPlaneKvLayout>,
     pub dflash: Option<(&'a Path, cuteafd_core::GqaPlaneKvLayout)>,
     pub prefix: &'a PrefixArgs,
@@ -49,6 +50,8 @@ pub(crate) struct Prepared<'a> {
 }
 
 fn validate(options: &Options<'_>, cfg: &Inkling2MiniConfig) -> Result<()> {
+    ensure!(options.swa_format == cuteafd_loader::families::inkling2::execution::RING_LAYOUT,
+        "Inkling Mini integer SWA serving qualification is pending");
     ensure!(options.device >= 0, "Inkling 2 Mini requires a valid GPU device");
     cuteafd_core::concurrency::validate("inkling2_mini", options.sequences)?;
     let ring = cuteafd_loader::families::inkling2::execution::SequenceLayout::new(&cfg.text, true, 1)?.ring_rows;
@@ -103,7 +106,7 @@ pub(crate) fn prepare<'a>(
     let devices = [options.device];
     let runtime = RuntimeInventory::measure(library, &devices, InventoryPhase::PreWeight, |_| {
         programs.program("inkling2_padded_transpose_bf16_r16_c1024_p64", &["source", "output"])?;
-        kernels = Some(MiniKernels::bind_rows(programs, options.kv_format, options.decode_rows as usize)?);
+        kernels = Some(MiniKernels::bind_formats(programs, options.kv_format, options.swa_format, options.decode_rows as usize)?);
         if options.drafter.is_some() || options.dflash.is_some() {
             programs.load_matching(|name| {
                 cuteafd_loader::families::inkling2::selected_draft_program(name, recurrent)
@@ -137,7 +140,7 @@ pub(crate) fn prepare<'a>(
         checkpoint,
         catalog: &catalog,
         cfg,
-        kv_format: options.kv_format,
+        kv_format: options.kv_format, swa_format: options.swa_format,
         drafter: options.drafter.map(|kv_cache| Selection {
             kv_cache,
             sms: library.sm_count().unwrap_or(1) as usize,

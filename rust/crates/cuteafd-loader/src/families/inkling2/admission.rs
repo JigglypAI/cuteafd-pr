@@ -59,6 +59,7 @@ pub struct FactsRequest<'a> {
     pub catalog: &'a crate::OfficialV41Catalog,
     pub cfg: &'a Inkling2Config,
     pub kv_format: cuteafd_core::GqaRowServingLayout,
+    pub swa_format: cuteafd_core::GqaRowServingLayout,
     pub drafter: Option<super::draft::Selection>,
     pub manifest_path: Option<&'a Path>,
     pub manifest: Option<Arc<serde_json::Value>>,
@@ -324,7 +325,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
             let recurrent = weights.drafter.as_ref().zip(request.drafter).map(|((cfg, _, _), draft)|
                 (draft.kv_cache, cfg.transformer.kv_heads / gpus));
             let keep = |name: &str| match cuteafd_core::coordinator_programs::program_namespace(name) {
-                Some("inkling2") => super::selected_target_program(name, false, parts, decode_rows as usize, request.kv_format),
+                Some("inkling2") => super::selected_target_program(name, false, parts, decode_rows as usize, request.kv_format, request.swa_format),
                 Some("inkling_draft") => super::selected_draft_program(name, recurrent),
                 Some("dense_trellis_k6" | "native_attention") => selected.contains(name),
                 Some("draft_bf16") if recurrent.is_none() => {
@@ -398,7 +399,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         .iter().map(|rank| rank.bytes_per_unit).sum::<u64>();
     let mark_bytes = modes.iter().enumerate().map(|(layer, mode)| {
         let parts = if matches!(mode, crate::placement::LayerMode::Whole { .. }) { 1 } else { 2 };
-        super::execution::SequenceLayout::new(cfg, cfg.local[layer], parts)
+        super::execution::SequenceLayout::with_swa(cfg, cfg.local[layer], parts, request.swa_format)
             .map(|layout| (layout.bytes * parts) as u64)
     }).sum::<anyhow::Result<u64>>()
         .map_err(|error| refused(format!("Inkling 2 sequence state refused: {error}"), "Check the window geometry."))?;
@@ -450,7 +451,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
             usize::try_from(shape.rows)?,usize::try_from(shape.waves)?,decode_rows as usize,selection.sms,selection.kv_cache,request.manifest.as_deref())
             .map(|layout|shared::Drafter{layout})
     }).transpose().map_err(|error|refused(format!("bundled drafter inventory refused: {error:#}"),"Check MTP tensor headers and exports."))?;
-    Ok(InklingInputs { cfg: cfg.clone(), kv_format: request.kv_format, gpus, spark_ranks: ranks,
+    Ok(InklingInputs { cfg: cfg.clone(), kv_format: request.kv_format, swa_format: request.swa_format, gpus, spark_ranks: ranks,
         context: Context::resolve(context, (request.context_tokens > 0).then_some(request.context_tokens)),
         pool, prefill: shape, decode_rows, sequences: request.sequences, prefix_entries: request.prefix_entries,
         prefix_mark_budget: request.prefix_mark_budget, prefix_mark_slots, targets, target_fp8_scratch, placement, modes,

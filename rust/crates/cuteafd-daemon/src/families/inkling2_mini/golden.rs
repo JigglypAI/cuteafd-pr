@@ -162,7 +162,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
             sequences: args.max_sequences as u64,
             context_tokens: tokens.len().max(4096) as u64,
             pool_tokens: args.pool_tokens,
-            kv_format: args.kv_format,
+            kv_format: args.kv_format, swa_format: cuteafd_loader::families::inkling2::execution::RING_LAYOUT,
             drafter: (args.dspark && args.draft.is_none()).then_some(args.draft_kv_cache),
             dflash: args.draft.as_deref().map(|p| (p, args.draft_kv_cache)),
             prefix: &args.prefix,
