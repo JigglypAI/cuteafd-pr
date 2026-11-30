@@ -8,16 +8,18 @@ approved release inventory. Consumers must preserve its codec and provenance.
 import argparse
 import hashlib
 import json
-import os
-import tempfile
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from probe import CODEBOOK, EXPERTS, HIDDEN, INTERMEDIATE, load_oracle, verify_release
-from release_inventory import LAYERS, PROJECTIONS
+from public_oracle import load_oracle
+from release_inventory import EXPERTS, HIDDEN, INTERMEDIATE, LAYERS, PROJECTIONS
+from transfer_io import atomic_output, checked_parent
+from verified_release import verified_layer
+
+CODEBOOK = "pmul1x-f16"
 
 
 def unit_grid(raw, projection, hidden):
@@ -49,21 +51,19 @@ def signed_side(sign, block):
     return (block.repeat_interleave(128).contiguous().view(torch.int16) ^ flips).view(torch.float16)
 
 
-def extract(args, ref):
-    origin = verify_release(args)
-    layer = ref.ExpertLayer(str(args.release), args.layer, "cpu")
-    if (layer.H, layer.U * 128, layer.E) != (HIDDEN, INTERMEDIATE, EXPERTS):
-        raise ValueError("Kimi routed geometry differs")
+def extract(layer, ref, expert):
+    if not 0 <= expert < layer.E:
+        raise ValueError("expert outside verified layer")
     f, cb, mixed = layer.trellis_file(2)
-    if (layer.index.meta.get("format") != "exlr8-v4" or f.meta.get("format") != "exlr8-v4"
-            or layer.index.meta.get("layer") != str(args.layer) or f.meta.get("layer") != str(args.layer)
-            or float(f.meta["k"]) != 2 or f.meta.get("gate_up_order") != "grouped"
-            or f.meta.get("down_order") != "item128" or 2 not in layer.widths):
-        raise ValueError("unexpected EXLR8 K2 layer identity or unit storage order")
+    indices, checksums = layer.t["k2.index"], layer.t["k2.checksum"]
+    shape = (layer.E, 3, layer.U)
+    if (indices.dtype != torch.int64 or indices.shape != (*shape, 2)
+            or layer.index.header["k2.checksum"]["dtype"] != "U64" or checksums.shape != shape):
+        raise ValueError("invalid K2 index or checksum geometry")
     extra = []
     if mixed:
-        code = mixed[""][args.expert:args.expert+1]
-        if code.dtype != torch.uint8:
+        code = mixed[""][expert:expert+1]
+        if mixed[""].shape != (layer.E,) or code.dtype != torch.uint8:
             raise ValueError("invalid mixed-codebook id representation")
         resolved = mixed["names"][int(code.item())]
         extra = [code]
@@ -76,17 +76,17 @@ def extract(args, ref):
     for proj, hf in PROJECTIONS:
         p = f"k2.{proj}."
         if proj == "down":
-            sign, block, channel = (layer.t["signs.out"], layer.t[p+"sv_block"][args.expert],
-                                    layer.t[p+"suh"][args.expert])
+            sign, block, channel = (layer.t["signs.out"], layer.t[p+"sv_block"][expert],
+                                    layer.t[p+"suh"][expert])
         else:
-            sign, block, channel = (layer.t["signs.in"], layer.t[p+"su_block"][args.expert],
-                                    layer.t[p+"svh"][args.expert])
+            sign, block, channel = (layer.t["signs.in"], layer.t[p+"su_block"][expert],
+                                    layer.t[p+"svh"][expert])
         if (sign.shape != (HIDDEN,) or block.shape != (HIDDEN // 128,) or
                 channel.shape != (INTERMEDIATE,) or channel.dtype != torch.float16
                 or not torch.isfinite(channel).all()):
             raise ValueError(f"invalid {proj} side vector")
         hidden_side = signed_side(sign, block)
-        prefix = f"language_model.model.layers.{args.layer}.block_sparse_moe.experts.{args.expert}.{hf}"
+        prefix = f"language_model.model.layers.{layer.L}.block_sparse_moe.experts.{expert}.{hf}"
         tensors[prefix+".suh"], tensors[prefix+".svh"] = (
             (channel, hidden_side) if proj == "down" else (hidden_side, channel))
         projection = ref.PROJS.index(proj)
@@ -94,13 +94,17 @@ def extract(args, ref):
         if bounds["dtype"] != "U8":
             raise ValueError(f"{proj} trellis is not uint8")
         lo, hi = (f.start + off for off in bounds["data_offsets"])
+        size = HIDDEN * 32
+        stride = ((size + 65535) // 65536) * 65536 if f.meta["pad_halves"] == "true" else size
+        if hi - lo != layer.E * layer.U * stride or bounds["shape"] != [hi-lo]:
+            raise ValueError(f"{proj}: unexpected trellis extent")
         parts, digests = [], []
         for u in range(layer.U):
-            off, length = layer.t["k2.index"][args.expert, projection, u].tolist()
-            if length != HIDDEN * 32 or not lo <= off <= hi - length:
+            off, length = layer.t["k2.index"][expert, projection, u].tolist()
+            if length != size or off != lo + (expert * layer.U + u) * stride:
                 raise ValueError(f"{proj} unit {u} outside its K2 store")
             data = f.read(off, length)
-            want = int(layer.t["k2.checksum"][args.expert, projection, u]) % (1 << 64)
+            want = int(layer.t["k2.checksum"][expert, projection, u]) % (1 << 64)
             if ref.xxh64(data, channel[128*u:128*(u+1)], block, *extra) != want:
                 raise ValueError(f"{proj} unit {u}: original XXH64 mismatch")
             parts.append(unit_grid(data, proj, HIDDEN))
@@ -108,15 +112,15 @@ def extract(args, ref):
         name = prefix + ".trellis"
         tensors[name] = torch.cat(parts, dim=0 if proj == "down" else 1).contiguous().view(torch.int16)
         expected[name] = (proj, digests)
-    return tensors, expected, origin
+    return tensors, expected
 
 
 def publish_stage(path, tensors, expected, metadata):
     # Same-filesystem link publishes a fully verified file without replacing
     # another writer's result. Exceptions cannot expose a partial destination.
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".safetensors") as tmp:
-        save_file(tensors, tmp.name, metadata=metadata)
-        with safe_open(tmp.name, framework="pt", device="cpu") as sf:
+    with atomic_output(path) as tmp:
+        save_file(tensors, str(tmp), metadata=metadata)
+        with safe_open(str(tmp), framework="pt", device="cpu") as sf:
             if set(sf.keys()) != set(tensors) or sf.metadata() != metadata:
                 raise ValueError("staged file inventory or metadata changed")
             for name, tensor in tensors.items():
@@ -133,7 +137,8 @@ def publish_stage(path, tensors, expected, metadata):
                     got = hashlib.sha256(unit_stream(grid, proj, u).numpy().tobytes()).digest()
                     if got != want:
                         raise ValueError(f"{name}: staged unit {u} differs from community bytes")
-        os.link(tmp.name, path)
+        with tmp.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def main():
@@ -143,19 +148,29 @@ def main():
     p.add_argument("--release-manifest", required=True, type=Path)
     p.add_argument("--release-manifest-sha256", required=True)
     p.add_argument("--layer", required=True, type=int, choices=range(1, LAYERS+1), metavar="1..92")
-    p.add_argument("--expert", required=True, type=int, choices=range(EXPERTS), metavar="0..895")
+    selection = p.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--expert", type=int, choices=range(EXPERTS), metavar="0..895")
+    selection.add_argument("--all-experts", action="store_true", help="verify layer once, stage each expert into --output directory")
     p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--format-witness", action="store_true", help="require the generated two-expert fixture schema and mark every output as test data")
     args = p.parse_args()
     torch.set_num_threads(1)
-    tensors, expected, origin = extract(args, load_oracle(args.oracle))
-    metadata = dict(format="cuteafd.pmul1x-k2-expert-stage/1", codebook=CODEBOOK,
-                    layer=str(args.layer), expert=str(args.expert), k="2",
-                    source=json.dumps(origin, sort_keys=True),
-                    release_manifest_sha256=args.release_manifest_sha256)
-    publish_stage(args.output, tensors, expected, metadata)
-    with args.output.open("rb") as f:
-        print(json.dumps(dict(sha256=hashlib.file_digest(f,"sha256").hexdigest(), tensors=len(tensors),
-                              verified_units=sum(len(v[1]) for v in expected.values()))))
+    output = args.output
+    protected = [args.release, args.oracle]
+    parent = checked_parent(output / "stage" if args.all_experts else output, protected)
+    if not args.all_experts and (output.exists() or output.is_symlink()):
+        raise FileExistsError(output)
+    ref = load_oracle(args.oracle)
+    with verified_layer(args, ref, parent) as (layer, origin):
+        for expert in range(layer.E) if args.all_experts else (args.expert,):
+            path = output / f"layer-{args.layer:03d}-expert-{expert:03d}.safetensors" if args.all_experts else output
+            tensors, expected = extract(layer, ref, expert)
+            metadata = dict(format="cuteafd.pmul1x-k2-expert-stage/1", codebook=CODEBOOK,
+                            layer=str(args.layer), expert=str(expert), k="2",
+                            source=json.dumps(origin, sort_keys=True), release_manifest_sha256=args.release_manifest_sha256)
+            checksum = publish_stage(path, tensors, expected, metadata)
+            print(json.dumps(dict(path=str(path), sha256=checksum, tensors=len(tensors),
+                                  verified_units=sum(len(v[1]) for v in expected.values()))))
 
 
 if __name__ == "__main__":

@@ -17,10 +17,8 @@ N identical projections per graph replay against a resident dense FP32 matrix.
 import argparse
 import ctypes
 import hashlib
-import importlib.util
 import json
 import math
-import re
 from functools import cache
 from pathlib import Path
 
@@ -29,23 +27,10 @@ import torch
 
 
 CODEBOOK = "pmul1x-f16"
-ORACLE_REVISION = "94f7b9e887f505b40afa16499cab475ad9ad99da"
+from public_oracle import ORACLE_REVISION, load_oracle
+from verified_release import verified_layer
 KIMI_REVISION = "6d0a0202956796543364d666ab19c6ad1a494ee1"
 HIDDEN, INTERMEDIATE, EXPERTS = 3584, 3072, 896
-
-
-def load_oracle(root):
-    import subprocess
-
-    revision = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
-    if revision != ORACLE_REVISION or subprocess.run(
-        ["git", "-C", root, "diff", "--quiet", "HEAD", "--", "loader/exlr8.py"]
-    ).returncode:
-        raise ValueError(f"expected unmodified public EXLR8 loader at {ORACLE_REVISION}")
-    spec = importlib.util.spec_from_file_location("exlr8_oracle", root / "loader/exlr8.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def digest(path):
@@ -140,30 +125,12 @@ def source_probe(w, ref):
     return raw, su, sv, decoded, dict(kind="greedy MXFP4 source slice")
 
 
-def verify_release(args):
-    # The approved digest is supplied independently of the downloaded files.
-    # Geometry, a directory name, and an unpinned adjacent manifest cannot bind
-    # the same-shaped Kimi K3 and K3.1 checkpoints to a particular release.
-    if digest(args.release_manifest) != args.release_manifest_sha256:
-        raise ValueError("untrusted Kimi release manifest digest")
-    manifest = json.loads(args.release_manifest.read_text())
-    expected = {"job": "kimi-k31-pmul1x-f16", "source_repo": "moonshotai/Kimi-K3.1-Pro",
-                "source_revision": "80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
-                "weights_id": "fd60deec1f24953995872744cf085c3cdae261e73fd203046e5f74f6ee9d9c79"}
-    if (any(manifest.get(key) != value for key, value in expected.items())
-            or not re.fullmatch(r"[0-9a-f]{40}", manifest.get("release_revision", ""))
-            or not manifest.get("release_repo")):
-        raise ValueError("manifest origin differs from the Kimi K3.1 Campfire job")
-    for suffix in ("index", "k2"):
-        file = f"experts/exlr8-layer-{args.layer:03d}.{suffix}.safetensors"
-        if digest(args.release / file) != manifest["sha256"][file]:
-            raise ValueError(f"Kimi release file differs from trusted manifest: {file}")
-    return {key: manifest[key] for key in ("release_repo", "release_revision", *expected)}
-
-
 def release_probe(args, ref):
-    origin = verify_release(args)
-    layer = ref.ExpertLayer(str(args.release), args.layer, "cpu")
+    with verified_layer(args, ref, args.output.parent) as (layer, origin):
+        return release_unit(args, ref, layer, origin)
+
+
+def release_unit(args, ref, layer, origin):
     if (layer.H, layer.U * 128, layer.E) != (HIDDEN, INTERMEDIATE, EXPERTS):
         raise ValueError("unexpected Kimi routed expert geometry")
     if layer.index.meta.get("layer") != str(args.layer):
