@@ -1259,6 +1259,12 @@ def build(args: argparse.Namespace) -> None:
                     if (policy_tile := ws_tile(geometry, args.role, width, capacity,
                                               compact=compact_ws)) is not None and requested is None:
                         options['tile'] = policy_tile
+                    # HY Flash's GB10 TP4 K4 prefill, BF16 ingress. The real
+                    # 581-row remainder also runs inside this 4096-row export.
+                    if (geometry == 'hy4f' and profile == 'tp4-width384'
+                            and expected_compute == (12, 1) and tuple(args.bits) == (4, 5)
+                            and capacity == 4096 and requested is None):
+                        options.update(tile=(64, 192, 64, 256), ws_dynamic_tiles=True)
                 elif len(args.bits) == 2 and token_major_rotation(geometry, capacity, args.role):
                     options['token_major_rotation'] = True
                 if (limit := swiglu_limit(geometry)) != 10.0:
