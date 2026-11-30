@@ -56,6 +56,37 @@ def release_lock(job, remote):
                 release_repo=repo, release_revision=remote["sha"], sha256=shas, sizes=sizes)
 
 
+def preserved_views(snapshot, original):
+    manifest = (snapshot / "cuteafd-mc.json").read_bytes()
+    if hashlib.sha256(manifest).hexdigest() != "7a44b5e07de0bc6166b3a5420bca99efe4454e5e421951afe03c176636f5f31d":
+        raise ValueError("wrong MC view manifest")
+    view_manifest = json.loads(manifest)
+    results = {}
+    for variant in view_manifest["variants"]:
+        for name, wanted in variant["metadata_sha256"].items():
+            with (snapshot / name).open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != wanted:
+                    raise ValueError(f"{variant['name']}: altered view metadata {name}")
+        view = (original if variant["name"] == "original" else
+                json.loads((snapshot / variant["index"]).read_bytes())["weight_map"])
+        keep = {}
+        expert_count = 0
+        for name, shard in view.items():
+            if ".block_sparse_moe.experts." in name:
+                if original.get(name) != shard:
+                    raise ValueError(f"{variant['name']}: expert source mapping differs from original: {name}")
+                expert_count += 1
+            else:
+                keep[name] = shard
+        if expert_count != 4 * LAYERS * EXPERTS * 3 or not set(variant["core_tensors"]) <= keep.keys():
+            raise ValueError(f"{variant['name']}: incomplete routed/core inventory")
+        serialized = json.dumps(keep, sort_keys=True, separators=(",", ":")).encode()
+        results[variant["name"]] = dict(retained_nonexpert_tensors=len(keep), core_tensors=len(variant["core_tensors"]),
+                                        retained_mapping_sha256=hashlib.sha256(serialized).hexdigest(),
+                                        source_view_fingerprint=variant["fingerprint"])
+    return results
+
+
 def mappings(index):
     for layer in range(1, LAYERS + 1):
         for expert in range(EXPERTS):
@@ -94,6 +125,7 @@ def main():
                   release=job.get("release"), uploaded_slots=job["uploaded"], slots=job["slots"],
                   routed_projections=count, retired_mcg_expert_tensors=4*count,
                   preserved_indexed_mc_tensors=len(index)-4*count,
+                  physical_mc_views=preserved_views(args.mc_snapshot, index),
                   mapping_sha256=digest.hexdigest(), selected_remote_files=2*LAYERS,
                   projected_k2_tile_bytes=count*HIDDEN*INTERMEDIATE//4,
                   source_units=count*INTERMEDIATE//128)
