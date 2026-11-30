@@ -2485,7 +2485,12 @@ mod tests {
         }
         for (family, key, value) in [
             ("minimax_m3", "DRAFT_KV_CACHE", "fp8"),
+            ("minimax_m3", "DRAFT_KV_CACHE", "i8"),
+            ("qwen3_5", "DRAFT_KV_CACHE", "fp8"),
+            ("qwen3_5", "DRAFT_KV_CACHE", "i8"),
             ("qwen3_5", "DRAFT_KV_CACHE", "i4"),
+            ("inkling2", "DRAFT_KV_CACHE", "i8"),
+            ("inkling2_mini", "DRAFT_KV_CACHE", "i8"),
             ("inkling2", "SWA_KV_CACHE", "i8"),
             ("inkling2_mini", "DRAFT_KV_CACHE", "i8"),
         ] {

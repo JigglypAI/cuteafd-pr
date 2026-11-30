@@ -729,11 +729,26 @@ mod p3d_qualification_tests {
                     let set = KvFormatSet { gqa: Some(GqaKvFormat::uniform(float)), ..Default::default() };
                     assert!(require_p3d_records(family, &set, None, &[one]).is_ok());
                 }
+                let mut selected = KvFormatSet::default();
+                if family == one.0 {
+                    match one.1 {
+                        P3dRecord::Target(gqa) => selected.gqa = Some(gqa),
+                        P3dRecord::Sliding(swa) => selected.swa = Some(swa),
+                    }
+                }
+                if family.starts_with("inkling") {
+                    // A launch that requests both native target and native ring needs both approvals.
+                    for layout in [GqaRowServingLayout::I8, GqaRowServingLayout::I8I4, GqaRowServingLayout::I4] {
+                        let both = KvFormatSet { gqa: Some(layout.format()), swa: Some(I8), ..Default::default() };
+                        assert!(require_p3d_records(family, &both, None, &[one]).is_err(),
+                            "{one:?} enabled both {family} {layout} and its i8 ring");
+                    }
+                }
+                // Qwen4 native MTP follows the target and exposes no independent draft setting.
+                if family == "qwen4" { continue; }
                 for draft in [Bf16, Fp8, I8, I4] {
-                    // Qwen4 native MTP follows the target and exposes no independent draft setting.
-                    if family == "qwen4" { continue; }
                     let allowed = draft == Bf16 || (family.starts_with("inkling") && draft == Fp8);
-                    assert_eq!(require_p3d_records(family, &Default::default(), Some(draft.label()), &[one]).is_ok(),
+                    assert_eq!(require_p3d_records(family, &selected, Some(draft.label()), &[one]).is_ok(),
                         allowed, "{one:?} enabled while checking {family} draft {draft}");
                 }
             }
