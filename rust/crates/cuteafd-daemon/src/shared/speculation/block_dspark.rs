@@ -1418,6 +1418,15 @@ impl<'a> DsparkDrafter<'a> {
         copied
     }
 
+    pub(crate) fn golden_owners(&self) -> Vec<crate::shared::golden_kv::Owner> {
+        std::iter::once(self).chain(self.head_split.iter().map(|split| &**split.peer)).flat_map(|body| {
+            let split = if body.physical_ranks == 1 { "whole" } else { "heads" };
+            let bank = if body.paged.is_some() { "paged" } else { "window" };
+            (0..body.layers.len()).map(move |layer| crate::shared::golden_kv::owner(
+                body.physical_rank, bank, layer, split, body.draft_records()))
+        }).collect()
+    }
+
     /// The K and V planes a prefix snapshot retains for this drafter.
     pub(crate) fn draft_records(&self) -> cuteafd_core::DraftRecords {
         cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::BlockDspark,

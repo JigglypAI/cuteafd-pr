@@ -229,6 +229,7 @@ fn graph_parity(execution: &mut Execution<'_>, saved: &Placement, tokens: &[u32]
     }
     std::fs::create_dir_all(&args.save_logits)?;
     std::fs::write(args.save_logits.join("logits-sha256.json"), serde_json::to_vec_pretty(&digests)?)?;
+    crate::shared::golden_kv::save(&args.save_logits, &golden_kv_records(execution))?;
     std::fs::write(args.save_logits.join("graph-parity.json"), serde_json::to_vec_pretty(&evidence)?)?;
     Ok(())
 }
@@ -268,6 +269,23 @@ fn kl_and_top1(candidate: &[u8], reference: &[u8], vocab: usize) -> Result<(usiz
         kl_sum += row_kl.max(0.0);
     }
     Ok((top1_matches, kl_sum / rows as f64, max_abs, bit_identical))
+}
+
+fn golden_kv_records(execution: &Execution<'_>) -> serde_json::Value {
+    use crate::shared::golden_kv::{owner, records};
+    let mut target = Vec::new();
+    let mut swa = Vec::new();
+    for (rank, requests) in execution.request_ranks().enumerate() {
+        let layout = &requests.cache.layout;
+        let split = if layout.head_parts == 1 { "whole" } else { "heads" };
+        let record = |fmt| cuteafd_core::KvRecords::gqa_serving_rows(
+            fmt, execution.cfg.kv_heads / layout.head_parts, execution.cfg.head_dim);
+        target.extend(layout.global_layers.iter().map(|&layer|
+            owner(rank, "global_pages", layer, split, record(layout.kv_format))));
+        swa.extend(layout.layers.iter().enumerate().filter(|(_, cache)| cache.ring_rows > 0).map(|(layer, _)|
+            owner(rank, "ring", layer, split, record(layout.swa_format))));
+    }
+    records(target, swa, execution.draft.iter().flat_map(|binding| binding.drafter.golden_owners()).collect())
 }
 
 fn wide_batch_oracle(
@@ -413,6 +431,7 @@ fn wide_batch_oracle(
         commit_checks.push(serde_json::json!({"slot": s, "accepted": keep, "state_diff": diff, "next_logits_equal": next_equal}));
     }
     let report = serde_json::json!({
+        "kv_records": golden_kv_records(execution),
         "pass": commit_clean,
         "decode_rows": total_rows,
         "sequences": seqs,
@@ -466,6 +485,8 @@ pub(crate) fn run(args:&mut GoldenArgs)->Result<()>{
         context_tokens:0,pool_tokens:args.pool_tokens,kv_format:args.kv_format,swa_format:args.swa_format,drafter:Some(args.draft_kv_cache),
         onboard:args.rtx_expert_layers.resolve(cfg.layers),prefix:&args.prefix,
         resident_weights:crate::shared::memory::budget::resident_weight_limit(),expert_usage:false,vision:&vision,decode_graphs:true})?;
+    let kv_records = golden_kv_records(&execution);
+    crate::shared::golden_kv::emit(&kv_records)?;
     ensure!(inputs.prefix_mark_slots>0,"width oracle has no admitted target mark");
     if args.wide_batch {
         return wide_batch_oracle(&mut execution, &inputs, &admitted, &tokens, args);
@@ -503,7 +524,7 @@ pub(crate) fn run(args:&mut GoldenArgs)->Result<()>{
     }
     let commits=if args.commit_invariance{Some(commit_sweep(&mut execution,&saved,&tokens[args.prefill..],&args.width_invariance)?)}else{None};
     clean&=commits.as_ref().is_none_or(|result|result["pass"]==true);
-    let report=serde_json::json!({"commits":commits,"prefill":args.prefill,"pool_tokens":admitted.solved.pool_tokens,"onboard":admitted.onboard,
+    let report=serde_json::json!({"kv_records":kv_records,"commits":commits,"prefill":args.prefill,"pool_tokens":admitted.solved.pool_tokens,"onboard":admitted.onboard,
         "target":"served startup/push/Spark path","reference":"serial width1 decode from exact prompt state","passes":passes,"pass":clean});
     let digests=serde_json::json!({
         "widths": report["passes"].as_array().unwrap().iter().map(|p| serde_json::json!([p["width"],p["logits_sha256"]])).collect::<Vec<_>>(),

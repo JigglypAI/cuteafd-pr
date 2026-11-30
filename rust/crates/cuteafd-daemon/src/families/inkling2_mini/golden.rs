@@ -103,6 +103,16 @@ fn read_logits(library: &cuteafd_ffi::NativeLibrary, device_id: i32, logits: &De
         .collect())
 }
 
+fn cache_records(cache: &cuteafd_loader::families::inkling2_mini::execution::MiniCacheLayout,
+    cfg: &Inkling2MiniConfig) -> (Vec<crate::shared::golden_kv::Owner>, Vec<crate::shared::golden_kv::Owner>) {
+    use crate::shared::golden_kv::owner;
+    let target = cache.global_slots.iter().map(|&slot| owner(0, "global_pages", slot, "whole", cache.records)).collect();
+    let ring = cuteafd_core::KvRecords::gqa_serving_rows(cache.swa_format, cfg.text.kv_heads, cfg.text.head_dim);
+    let swa = cache.slots.iter().enumerate().filter(|(_, layout)| layout.ring_rows > 0)
+        .map(|(slot, _)| owner(0, "ring", slot, "whole", ring)).collect();
+    (target, swa)
+}
+
 fn run(mut args: GoldenArgs) -> Result<()> {
     let view = args
         .attention
@@ -123,12 +133,33 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         "Inkling 2 Mini golden needs 2..4096 valid token ids"
     );
     if args.check_headers {
+        let plan = cuteafd_loader::families::inkling2_mini::execution::MiniCacheLayout::with_formats(
+            &cfg, 1, 1, args.kv_format, args.swa_format)?;
+        use crate::shared::golden_kv::{owner, planned};
+        use cuteafd_core::{DraftRecords, DraftSpecies, KvRecords};
+        let (target, swa) = cache_records(&plan, &cfg);
+        let draft = if let Some(snapshot) = &args.draft {
+            let config = cuteafd_loader::families::inkling2_mini::dflash::config(snapshot, &cfg)?;
+            let record = DraftRecords::new(DraftSpecies::Dflash,
+                KvRecords::gqa_planes(args.draft_kv_cache, config.kv_heads, config.head_dim));
+            (0..config.layers).map(|layer| owner(0, "window", layer, "whole", record)).collect()
+        } else if args.dspark {
+            use cuteafd_loader::formats::block_dspark::recurrent::{loading::RecurrentSource, ContextPolicy};
+            let config = RecurrentSource::open(&view)?.config;
+            let record = DraftRecords::new(DraftSpecies::Recurrent, KvRecords::gqa_planes(
+                args.draft_kv_cache, config.transformer.kv_heads, config.transformer.head_dim));
+            config.context.iter().enumerate().map(|(layer, policy)| {
+                let bank = if matches!(policy, ContextPolicy::Full) { "paged" } else { "window" };
+                owner(0, bank, layer, "whole", record)
+            }).collect()
+        } else { Vec::new() };
+        println!("golden planned kv_records {}", planned(target, swa, draft));
         println!(
-            "Inkling 2 Mini golden headers: layers={} visits={} rows={} kv={} precision_oracle=f1940f40eb",
+            "Inkling 2 Mini golden headers: layers={} visits={} rows={} kv={} planned_target={} planned_swa={} precision_oracle=f1940f40eb",
             cfg.text.layers,
             cfg.total_visits(),
             tokens.len() - 1,
-            args.kv_format.label()
+            plan.kv_format.label(), plan.records, cuteafd_core::KvRecords::gqa_serving_rows(plan.swa_format, cfg.text.kv_heads, cfg.text.head_dim)
         );
         return Ok(());
     }
@@ -178,6 +209,10 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         },
     )?;
 
+    let (target, swa) = cache_records(&execution.requests.cache.layout, &cfg);
+    let draft = execution.draft.iter().flat_map(|binding| binding.golden_owners()).collect();
+    let kv_records = crate::shared::golden_kv::records(target, swa, draft);
+    crate::shared::golden_kv::emit(&kv_records)?;
     if let Some(oracle) = &args.draft_oracle {
         let binding = execution.draft.as_ref().ok_or_else(|| anyhow::anyhow!("Mini draft oracle missing body"))?;
         let embed = execution.target.operand("model.llm.embed.weight")?.buffer;
@@ -674,6 +709,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         "family": "inkling2_mini",
         "precision_oracle": "f1940f40eb",
         "kv_format": args.kv_format.label(),
+        "kv_records": kv_records,
         "visits": cfg.total_visits(),
         "rows": rows,
         "vocab": vocab,
@@ -685,4 +721,31 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     std::fs::write(args.save_logits.join("result.json"), serde_json::to_vec_pretty(&report)?)?;
     println!("Inkling 2 Mini golden mean NLL={nll:.8} rows={rows} oracle=f1940f40eb");
     Ok(())
+}
+
+#[cfg(test)]
+mod kv_tests {
+    use super::*;
+
+    #[test]
+    fn golden_kv_lists_each_physical_slot_once() -> Result<()> {
+        let config = include_str!("../../../../cuteafd-loader/src/families/inkling2_mini/fixtures/config.json");
+        let cfg = Inkling2MiniConfig::from_hf(&serde_json::from_str(config)?)?;
+        let cache = cuteafd_loader::families::inkling2_mini::execution::MiniCacheLayout::with_formats(
+            &cfg, 2, 4, GqaRowServingLayout::Fp8, GqaRowServingLayout::I8)?;
+        let (target, swa) = cache_records(&cache, &cfg);
+        let manifest = crate::shared::golden_kv::planned(target, swa, vec![]);
+        let global = manifest["target"].as_array().unwrap();
+        let local = manifest["swa"].as_array().unwrap();
+        assert_eq!(global.len(), 8);
+        assert_eq!(local.len(), 40);
+        assert_eq!(global.iter().map(|o| o["cache"].as_u64().unwrap()).collect::<Vec<_>>(),
+            [5, 11, 17, 23, 29, 35, 41, 47]);
+        assert!(global.iter().all(|o| o["record"] == "gqa_rows-fp8-v1[8x128]"));
+        for entry in local {
+            assert!(cfg.cache_slot_is_local(entry["cache"].as_u64().unwrap() as usize));
+            assert_eq!(entry["record"], "gqa_rows-i8-v1[8x128]");
+        }
+        Ok(())
+    }
 }

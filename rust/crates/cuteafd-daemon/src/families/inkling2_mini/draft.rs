@@ -337,6 +337,11 @@ impl<'a> Binding<'a> {
         Ok(())
     }
 
+    pub fn golden_owners(&self) -> Vec<crate::shared::golden_kv::Owner> {
+        self.drafter.iter().flat_map(|drafter| drafter.golden_owners())
+            .chain(self.dflash.iter().flat_map(|draft| draft.body.golden_gqa_owners())).collect()
+    }
+
     /// The drafter records a prefix snapshot retains: the recurrent drafter's pages and window
     /// marks, or the DFlash ring's marks (none without a mark arena: it restores cold).
     pub fn draft_records(&self) -> Option<cuteafd_core::DraftRecords> {

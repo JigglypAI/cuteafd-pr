@@ -141,6 +141,12 @@ fn selected_programs(cfg: &MiniMaxM3Config, weights: &CoordinatorWeights,
         .chain(std::iter::once("minimax_index_cache_gather".to_owned())).collect())
 }
 
+fn msa_owners(rank: usize, layers: impl Iterator<Item = usize>, layout: MsaCache, split: &'static str)
+    -> Vec<crate::shared::golden_kv::Owner> {
+    let record = layout.kv_layout.records(layout.kv_heads() as usize);
+    layers.map(|layer| crate::shared::golden_kv::owner(rank, "msa", layer, split, record)).collect()
+}
+
 fn split_selection(args: &GoldenArgs) -> Result<Option<([i32; 2], WirePrecision)>> {
     let Some(peer) = args.split_device else { return Ok(None); };
     ensure!(args.device >= 0 && peer >= 0 && peer != args.device,
@@ -186,7 +192,12 @@ fn run(args: GoldenArgs) -> Result<()> {
     println!("MiniMax native full golden: reference={} windows={} scored_rows={} programs={}",
         fidelity_dataset::MINIMAX_M3_MANIFEST_SHA256, windows.len(),
         windows.iter().map(|window| window.positions.len()).sum::<usize>(), names.len());
-    if args.check_headers { return Ok(()); }
+    if args.check_headers {
+        let layout = MsaCache::with_layout(cfg.layers as u32, tokens.div_ceil(64), 1, tokens, args.kv_layout)?;
+        let target = msa_owners(0, 0..cfg.layers, layout, "whole");
+        println!("golden planned kv_records {}", crate::shared::golden_kv::planned(target, vec![], vec![]));
+        return Ok(());
+    }
     cuteafd_core::set_expert_geometry(ExpertGeometry::MINIMAX_M3)
         .map_err(|_| anyhow::anyhow!("MiniMax golden needs an isolated process"))?;
     golden_world(&cfg, args.peers.len())?;
@@ -394,6 +405,19 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
         planned.admit(cuteafd_loader::placement::families::minimax_m3::request(planned.context,
             Some(u64::from(tokens).div_ceil(64) * 64), Onboard::Layers(0), planned.prefill,
             Operation::Serving, None, Default::default()))?;
+        let mut target = Vec::new();
+        for rank in 0..planned.gpus {
+            if planned.heads() {
+                let heads = HeadsLayout::new(&cfg, rank as u8, planned.request_capacity()?.execution_rows())?;
+                let cache = MsaCache::for_heads_with_layout(&heads, tokens.div_ceil(64), 1, tokens, planned.kv_layout)?;
+                target.extend(msa_owners(rank, 0..cfg.layers, cache, "heads"));
+            } else {
+                let layers = planned.owners.iter().enumerate().filter_map(|(i, &owner)| (usize::from(owner) == rank).then_some(i));
+                let cache = MsaCache::with_layout(layers.clone().count() as u32, tokens.div_ceil(64), 1, tokens, planned.kv_layout)?;
+                target.extend(msa_owners(rank, layers, cache, "layers"));
+            }
+        }
+        println!("golden planned kv_records {}", crate::shared::golden_kv::planned(target, vec![], vec![]));
         return Ok(());
     }
     ensure!(matches!(args.peers.len(), 4 | 6),
@@ -466,7 +490,14 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
         dispatcher: 0, route: crate::shared::prefill_pipeline::FfnRoute::Spark })).collect();
     let mut execution = ServingPrefill::new(&cfg, vec![Dispatcher::spark(link, None)?], bindings, 17)?;
     let schedule = Requests::new(inputs.request_capacity()?, tokens as usize, cfg.layers, waves)?;
-    let provenance = serde_json::json!({"family":"minimax_m3", "snapshot":view.snapshot(),
+    let banks = owners.storage.requests.borrow().banks();
+    let split = if owners.storage.heads.is_some() { "heads" } else { "layers" };
+    let target = banks.iter().enumerate().flat_map(|(rank, bank)|
+        msa_owners(rank, bank.layers.clone(), bank.layout, split)).collect();
+    let draft = owners.storage.draft_prefix.iter().flat_map(|draft| draft.drafter.golden_owners()).collect();
+    let kv_records = crate::shared::golden_kv::records(target, vec![], draft);
+    crate::shared::golden_kv::emit(&kv_records)?;
+    let provenance = serde_json::json!({"family":"minimax_m3", "kv_records":kv_records, "snapshot":view.snapshot(),
         "reference_manifest_sha256":fidelity_dataset::MINIMAX_M3_MANIFEST_SHA256,
         "native_lib":args.native_lib,"manifest_sha256":digest(&std::fs::read(&args.manifest)?),
         "split_devices":devices,"attention_placement":args.attention_placement,"wire":args.wire,
@@ -598,7 +629,10 @@ fn score<'a>(args: &GoldenArgs, view: &CheckpointView, cfg: &MiniMaxM3Config,
     use cuteafd_api::openai::probe::{Probe, ProbeSpec};
     let windows = reference(&args.golden, args.window.as_deref(), cfg.vocab_size)?;
     std::fs::create_dir(&args.save_logits)?;
-    let provenance = serde_json::json!({"family":"minimax_m3", "snapshot":view.snapshot(),
+    let target = msa_owners(0, 0..cache.layout.layers as usize, cache.layout, "whole");
+    let kv_records = crate::shared::golden_kv::records(target, vec![], vec![]);
+    crate::shared::golden_kv::emit(&kv_records)?;
+    let provenance = serde_json::json!({"family":"minimax_m3", "kv_records":kv_records, "snapshot":view.snapshot(),
         "reference_manifest_sha256":fidelity_dataset::MINIMAX_M3_MANIFEST_SHA256,
         "native_lib":args.native_lib,"manifest_sha256":digest(&std::fs::read(&args.manifest)?),
         "prefill_rows":args.prefill_rows,"prefill_waves":args.prefill_waves,
@@ -695,6 +729,32 @@ mod tests {
             anyhow::Ok(())
         })?;
         assert!(super::split_spark_budgets(&[peers[0]; 7], true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn golden_kv_lists_one_and_two_physical_banks() -> Result<()> {
+        let cfg = MiniMaxM3Config::from_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/families/minimax_m3/fixtures/config.json"))?)?;
+        let fmt = cuteafd_ffi::minimax_m3::KvLayout::Fp8;
+        let whole = MsaCache::with_layout(cfg.layers as u32, 32, 1, 1024, fmt)?;
+        let one = crate::shared::golden_kv::planned(msa_owners(0, 0..cfg.layers, whole, "whole"), vec![], vec![]);
+        let owners = one["target"].as_array().unwrap();
+        assert_eq!(owners.len(), 60);
+        assert!(owners.iter().all(|o| o["rank"] == 0 && o["record"] == "gqa_page_planes-fp8-v1[4x128]"));
+        let mut banks = Vec::new();
+        for rank in 0..2 {
+            let local = MsaCache::for_heads_with_layout(&HeadsLayout::new(&cfg, rank, 64)?, 32, 1, 1024, fmt)?;
+            banks.extend(msa_owners(rank as usize, 0..cfg.layers, local, "heads"));
+        }
+        let pair = crate::shared::golden_kv::planned(banks, vec![], vec![]);
+        let owners = pair["target"].as_array().unwrap();
+        assert_eq!(owners.len(), 120);
+        for (index, owner) in owners.iter().enumerate() {
+            assert_eq!(owner["rank"], index / 60);
+            assert_eq!(owner["cache"], index % 60);
+            assert_eq!(owner["record"], "gqa_page_planes-fp8-v1[2x128]");
+        }
         Ok(())
     }
 

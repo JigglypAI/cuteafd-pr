@@ -127,6 +127,14 @@ impl<'a> ColdDispatch<'a> {
     }
 }
 
+fn unit_records(layout: &UnitLayout, cfg: &Inkling2Config)
+    -> (Vec<crate::shared::golden_kv::Owner>, Vec<crate::shared::golden_kv::Owner>) {
+    use crate::shared::golden_kv::owner;
+    let record = |fmt| cuteafd_core::KvRecords::gqa_serving_rows(fmt, cfg.kv_heads, cfg.head_dim);
+    (vec![owner(0, "global_cache", 0, "whole", record(layout.kv_format))],
+     vec![owner(0, "ring", 0, "whole", record(layout.swa_format))])
+}
+
 fn run(mut args: GoldenArgs) -> Result<()> {
     if !args.width_invariance.is_empty(){return super::width_invariance::run(&mut args);}
     ensure!(args.nll, "Inkling cold golden requires --nll");
@@ -169,6 +177,8 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     }).collect::<Result<Vec<_>>>()?;
     ensure!(!args.save_logits.exists(), "Inkling golden output must be new");
     if args.check_headers {
+        let (target, swa) = unit_records(&unit_layout, &cfg);
+        println!("golden planned kv_records {}", crate::shared::golden_kv::planned(target, swa, vec![]));
         println!("Inkling golden headers: layers={} rows={} core={} nativeMXFP8={} partial={}", args.last_layer+1, rows,
             view.mode(), metadata.is_some(), args.last_layer+1 != cfg.layers);
         return Ok(());
@@ -203,6 +213,9 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     if !args.tap_layers.is_empty() { std::fs::create_dir(&args.save_logits)?; }
     let stream = Rc::new(Stream::new(device)?);
     let owner = UnitOwner::new(Rc::clone(&stream), unit_layout)?;
+    let (target, swa) = unit_records(&owner.layout, &cfg);
+    let kv_records = crate::shared::golden_kv::records(target, swa, vec![]);
+    crate::shared::golden_kv::emit(&kv_records)?;
     let weights = TargetWeights::load(device, &checkpoint, &target_layout)?;
     kernels.bind_compact(&programs, Rc::clone(&stream), &target_layout, rows, rows, fp8_bytes)?;
     let head = Head::new(Rc::clone(&stream), &cfg, rows, target_layout.stored_head())?;
@@ -339,7 +352,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     if args.tap_layers.is_empty() { std::fs::create_dir(&args.save_logits)?; }
     std::fs::write(args.save_logits.join("logits.bin"), bytes)?;
     std::fs::write(args.save_logits.join("tokens.bin"), tokens.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
-    let report = serde_json::json!({"family":"inkling2","native":true,"partial":args.last_layer+1 != cfg.layers,
+    let report = serde_json::json!({"family":"inkling2","kv_records":kv_records,"native":true,"partial":args.last_layer+1 != cfg.layers,
         "last_layer":args.last_layer,"rows":rows,"vocab":cfg.unpadded_vocab_size,"mean_nll":nll,
         "reference_comparison":comparison, "core_view":view.mode().name()});
     std::fs::write(args.save_logits.join("result.json"), serde_json::to_vec_pretty(&report)?)?;

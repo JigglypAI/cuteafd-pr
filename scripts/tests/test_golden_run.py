@@ -2250,3 +2250,375 @@ def test_check_headers_unavailable_fails_closed_before_locks_or_workers(spark_en
     assert 'CPU-only --check-headers preflight could not run' in capsys.readouterr().err
     assert not taken and not runs(spark_env)
     assert not any('expertd-native' in c for _, c in ssh_calls(spark_env))
+
+
+def native_owner(role, bank, record, *, rank=0, cache=0, split='whole'):
+    return dict(role=role, rank=rank, bank=bank, cache=cache, split=split, record=record)
+
+
+def native_records(target, swa=None, draft=None):
+    return dict(schema='cuteafd.kv-records/2', source='built', target=target, swa=swa, draft=draft)
+
+
+def native_record_pair(tmp_path, monkeypatch):
+    monkeypatch.setattr(golden, 'numpy_python', lambda: [sys.executable])
+    expected = {}
+    for arm, fmt, ring in [('a', 'fp8', 'bf16'), ('b', 'i8:i4', 'i8')]:
+        target = [native_owner('target', 'global_pages', f'gqa_rows-{fmt}-v1[4x128]', cache=5)]
+        swa = [native_owner('swa', 'ring', f'gqa_rows-{ring}-v1[4x128]', cache=i) for i in (0,2,10)]
+        draft = [native_owner('draft', 'window', 'dflash:gqa_planes-fp8-v1[4x128]')] if arm == 'b' else None
+        expected[arm] = native_records(target, swa, draft)
+    path = tmp_path / 'expected.json'
+    path.write_text(json.dumps(expected))
+    planned = golden.golden_kv_records.expectations(path, expected, [('a','b')])
+    state = {'root': str(tmp_path), 'expected_kv_records': planned, 'expected_kv_sha256': {
+        arm: golden.golden_kv_records.declaration_hash(record) for arm, record in planned.items()}}
+    for name, record in expected.items():
+        folder = tmp_path / name / 'r1'
+        folder.mkdir(parents=True)
+        (folder/'logits-sha256.json').write_text('{"plain-width":"same-actual-digest"}')
+        (folder/'kv-records.json').write_text(json.dumps({'kv_records':record}))
+        (folder/'log').write_text('golden kv_records ' + json.dumps(record) + '\n')
+        cli = ['inkling2-mini-golden', '--snapshot', '/weights/pin', '--gqa-kv-cache', 'fp8' if name == 'a' else 'i8:i4']
+        receipt = dict(mode='golden', arm=name, repeat=1, exit=0, source_dirty=False,
+                       snapshot='/weights/pin', image_id=IMAGE, artifact_manifest_sha256='cd'*32,
+                       source_commit='ef'*20, seal_sha256='ab'*32, fixtures='/inputs', spark_packages=None,
+                       gpus=[0], locks=['gpu0'], timeout_s=180, env={}, arm_env={}, expert_layers=None,
+                       golden=cli, container=f'golden-run-{name}', workers=[],
+                       argv=['docker','run','--name',f'golden-run-{name}','--label',f'cuteafd.golden-run=test/{name}',
+                             '-v',str(folder.resolve())+':/out',IMAGE,'cuteafd',*cli])
+        (folder/'argv.json').write_text(json.dumps(receipt))
+    return expected, state
+
+
+def check_native_pair(state):
+    result, = golden.compare_pairs(state, [('a', 'b')], 1)
+    return result
+
+
+def test_native_records_match_preregistered_arms(tmp_path, monkeypatch):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    (tmp_path/'expected.json').write_text('{}')  # Loaded before running the arms.
+    assert check_native_pair(state)['byte_identical']
+    assert state['expected_kv_records'] == expected
+
+
+@pytest.mark.parametrize('field,change', [
+    ('target','gqa_rows-i4-v1[4x128]'), ('target','gqa_rows-i8:i4-v1[2x128]'),
+    ('swa',None), ('draft',None), ('draft','block_dspark:gqa_rows-i8:i4-v1[4x128]'),
+    ('swa','absent-key'), ('draft','absent-key'), ('target','absent-key'), ('schema','unknown'),
+    ('target',None), ('swa',123), ('target','unknown'), ('target','gqa_rows-fp8-v1[0x128]'),
+])
+def test_native_records_reject_role_drift_or_unknown(tmp_path, monkeypatch, field, change):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    record = dict(expected['b'])
+    if change == 'absent-key':
+        del record[field]
+    else:
+        record[field] = change
+    # Even coordinated drift in both producer receipts must fail the external expectation.
+    folder = tmp_path/'b/r1'
+    (folder/'kv-records.json').write_text(json.dumps({'kv_records':record}))
+    (folder/'log').write_text('golden kv_records ' + json.dumps(record) + '\n')
+    assert 'error' in check_native_pair(state)
+
+
+@pytest.mark.parametrize('case', ['swapped','both-a','both-b','missing-file','missing-object','duplicate-key',
+                                  'missing-header','two-headers','snapshot','artifact_manifest_sha256','image_id',
+                                  'fixtures','non-kv-arg','env'])
+def test_native_records_reject_ambiguous_arms_and_run_drift(tmp_path, monkeypatch, case):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    folder = tmp_path/'b/r1'
+    file = folder/'kv-records.json'
+    if case in ('swapped','both-a','both-b'):
+        for name, source in zip(('a','b'), {'swapped':('b','a'), 'both-a':('a','a'), 'both-b':('b','b')}[case]):
+            dest = tmp_path/name/'r1'
+            (dest/'kv-records.json').write_text(json.dumps({'kv_records':expected[source]}))
+            (dest/'log').write_text('golden kv_records ' + json.dumps(expected[source]) + '\n')
+    elif case == 'missing-file':
+        file.unlink()
+    elif case == 'missing-object':
+        file.write_text('{}')
+    elif case == 'duplicate-key':
+        file.write_text('{"kv_records":null,"kv_records":'+json.dumps(expected['b'])+'}')
+    elif case in ('missing-header','two-headers'):
+        f = folder/'log'
+        f.write_text('' if case == 'missing-header' else f.read_text()*2)
+    else:
+        f = folder/'argv.json'
+        run = json.loads(f.read_text())
+        if case == 'non-kv-arg':
+            run['golden'] += ['--prefill','64']
+            run['argv'] += ['--prefill','64']
+        elif case == 'env':
+            run['env']['CUTEAFD_CORE_VIEW'] = 'original'
+        else:
+            run[case] += '-changed'
+        f.write_text(json.dumps(run))
+    assert 'error' in check_native_pair(state)
+
+
+def test_native_records_require_predeclared_records_and_complete_pairs(tmp_path, monkeypatch):
+    expected, _ = native_record_pair(tmp_path, monkeypatch)
+    file = tmp_path/'expected.json'
+    for bad in ({'a':expected['a']},
+                {'a':expected['a'],'b':{**expected['b'],'draft':'unknown'}}):
+        file.write_text(json.dumps(bad))
+        with pytest.raises(ValueError):
+            golden.golden_kv_records.expectations(file, ['a','b'], [('a','b')])
+
+
+@pytest.mark.parametrize('file,body', [
+    ('result.json', {'kv_format':'fp8'}),
+    ('fidelity.json', {'provenance':{}}),
+    ('kv-records.json', {'kv_records':{'schema':'wrong'}}),
+])
+def test_native_pair_rejects_old_or_unidentified_result_beside_matching_header(tmp_path, monkeypatch, file, body):
+    _, state = native_record_pair(tmp_path, monkeypatch)
+    dump = tmp_path/'a/r1/logits'
+    dump.mkdir()
+    (dump/file).write_text(json.dumps(body))
+    assert 'error' in check_native_pair(state)
+
+
+def test_preregistered_native_pair_requires_producer_evidence_in_actual_harness(env, monkeypatch):
+    write_slot(env['home'], 'i1')
+    logits = env['tmp']/'logits.bin'
+    np.arange(32, dtype='<f4').tofile(logits)
+    monkeypatch.setenv('STUB_LOGITS', str(logits))
+    expected = native_records([native_owner('target', 'kv', 'gqa_rows-fp8-v1[4x128]')])
+    arm_file = env['tmp']/'declared.json'
+    arm_file.write_text(json.dumps({'a':expected, 'b':{**expected,'target':[native_owner('target', 'kv', 'gqa_rows-i8-v1[4x128]')]}}))
+    args = BASE + ['--arm','a=i1:s1','--arm','b=i1:s1','--compare-logits','a:b',
+                   '--expect-kv-records',str(arm_file),'--vocab','8'] + GOLDEN
+    # Stub coordinator returns identical numerical output without native records.
+    assert golden.main(args) == 1
+    plan_file, = env['tmp'].rglob('plan.json')
+    assert json.loads(plan_file.read_text())['expected_kv_records'] == json.loads(arm_file.read_text())
+    assert not list(plan_file.parent.glob('kv-record-pair-*.json'))
+
+
+@pytest.mark.parametrize('case,reason', [
+    ('unknown-manifest-field','manifest fields'), ('missing-manifest-field','manifest fields'),
+    ('manifest-type','manifest fields'), ('old-v1','unknown native KV schema'),
+    ('unknown-version','unknown native KV schema'), ('missing-source','manifest fields'),
+    ('planned','requires records from built'), ('unknown-source','requires records from built'),
+    ('null-target','nonempty owner list'), ('empty-target','nonempty owner list'),
+    ('empty-swa','nonempty owner list'), ('empty-draft','nonempty owner list'),
+    ('aggregate','nonempty owner list'), ('not-owner','invalid owner fields'),
+    ('extra-owner-field','invalid owner fields'), ('missing-owner-field','invalid owner fields'),
+    ('role','wrong owner role'), ('bank','unknown bank'), ('split','unknown split'),
+    ('negative-rank','invalid rank'), ('bool-rank','invalid rank'), ('string-cache','invalid cache'),
+    ('negative-cache','invalid cache'), ('float-cache','invalid cache'), ('record-type','unknown physical'),
+    ('record-version','unknown physical'), ('record-shape','unknown physical'),
+    ('draft-species','unknown physical'), ('unknown-format','unknown physical'),
+    ('duplicate-split','duplicate or unordered'), ('duplicate-record','duplicate or unordered'),
+    ('reverse-cache','duplicate or unordered'), ('lexical-cache','duplicate or unordered'),
+])
+def test_native_declaration_refuses_serialized_invalid_owner(tmp_path, case, reason):
+    r = native_owner('target', 'msa', 'gqa_page_planes-fp8-v1[2x128]', split='heads')
+    manifest = native_records([dict(r, cache=2), dict(r, cache=10), dict(r, rank=1)],
+        draft=[native_owner('draft','paged','block_dspark:gqa_planes-bf16-v1[2x128]')])
+    muts = {
+        'unknown-manifest-field': lambda: manifest.update(extra=True),
+        'missing-manifest-field': lambda: manifest.pop('draft'),
+        'missing-source': lambda: manifest.pop('source'),
+        'old-v1': lambda: manifest.update(schema='cuteafd.kv-records/1'),
+        'unknown-version': lambda: manifest.update(schema='cuteafd.kv-records/3'),
+        'planned': lambda: manifest.update(source='planned'), 'unknown-source': lambda: manifest.update(source=True),
+        'null-target': lambda: manifest.update(target=None), 'empty-target': lambda: manifest.update(target=[]),
+        'empty-swa': lambda: manifest.update(swa=[]), 'empty-draft': lambda: manifest.update(draft=[]),
+        'aggregate': lambda: manifest.update(target=r['record']), 'not-owner': lambda: manifest.update(target=['unowned']),
+        'extra-owner-field': lambda: manifest['target'][0].update(extra=1),
+        'missing-owner-field': lambda: manifest['target'][0].pop('rank'),
+        'duplicate-split': lambda: manifest['target'].insert(1, dict(r, cache=2, split='whole')),
+        'duplicate-record': lambda: manifest['target'].insert(1, dict(r, cache=2, record='gqa_planes-bf16-v1[2x128]')),
+        'reverse-cache': lambda: manifest['target'].reverse(),
+        'lexical-cache': lambda: manifest['target'].sort(key=lambda x:(x['rank'],str(x['cache']))),
+        'draft-species': lambda: manifest['draft'][0].update(record='unknown:gqa_planes-fp8-v1[2x128]'),
+    }
+    entries = {'role':('role','draft'), 'bank':('bank','implicit'), 'split':('split','unspecified'),
+               'negative-rank':('rank',-1), 'bool-rank':('rank',False), 'string-cache':('cache','0'),
+               'negative-cache':('cache',-1), 'float-cache':('cache',2.0), 'record-type':('record',True),
+               'record-version':('record','gqa_rows-i8-v2[4x128]'), 'record-shape':('record','gqa_rows-i8-v1[0x128]'),
+               'unknown-format':('record','gqa_planes-x-v1[2x128]')}
+    if case == 'manifest-type':
+        manifest = [manifest]
+    elif case in entries:
+        k, v = entries[case]
+        manifest['target'][0][k] = v
+    else:
+        muts[case]()
+    path = tmp_path/'expected.json'
+    path.write_text(json.dumps({'a':manifest,'b':manifest}))
+    with pytest.raises(ValueError, match=reason):
+        golden.golden_kv_records.expectations(path, ['a','b'], [('a','b')])
+
+
+@pytest.mark.parametrize('case', ['drop-rank','extra-owner','rank-swap-same-total','local-width','mixed',
+                                  'wrong-role','wrong-bank','wrong-split','wrong-swa','wrong-draft'])
+def test_native_records_compare_each_local_owner(tmp_path, monkeypatch, case):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    manifest = expected['b']
+    manifest['target'] = [native_owner('target','msa',f'gqa_planes-{fmt}-v1[2x128]',rank=rank, split='heads')
+                          for rank, fmt in enumerate(('bf16','i8'))]
+    state['expected_kv_sha256']['b'] = golden.golden_kv_records.declaration_hash(manifest)
+    actual = json.loads(json.dumps(manifest))
+    a, b = actual['target']
+    if case == 'drop-rank':
+        actual['target'].pop()
+    elif case == 'extra-owner':
+        actual['target'].append(dict(b, cache=1))
+    elif case == 'rank-swap-same-total':
+        a['record'], b['record'] = b['record'], a['record']
+    elif case == 'local-width':
+        b['record'] = b['record'].replace('[2x128]', '[4x128]')
+    elif case == 'mixed':
+        b['record'] = a['record']
+    elif case == 'wrong-bank':
+        b['bank'] = 'kv'
+    elif case == 'wrong-split':
+        b['split'] = 'layers'
+    elif case == 'wrong-role':
+        b['role'] = 'swa'
+    elif case == 'wrong-swa':
+        actual['swa'][1]['record'] = 'gqa_rows-bf16-v1[4x128]'
+    elif case == 'wrong-draft':
+        actual['draft'][0]['record'] = 'recurrent:gqa_planes-fp8-v1[4x128]'
+    folder = tmp_path/'b/r1'
+    (folder/'kv-records.json').write_text(json.dumps({'kv_records':actual}))
+    (folder/'log').write_text('golden kv_records '+json.dumps(actual)+'\n')
+    assert 'error' in check_native_pair(state)
+
+
+def test_native_records_reject_candidate_only_row_dump(tmp_path, monkeypatch):
+    _, state = native_record_pair(tmp_path, monkeypatch)
+    (tmp_path/'b/r1/row-00000001.safetensors').touch()
+    assert 'different sets of row dump' in check_native_pair(state)['error']
+
+
+def test_native_records_reject_candidate_only_logits_file(tmp_path, monkeypatch):
+    _, state = native_record_pair(tmp_path, monkeypatch)
+    (tmp_path/'b/r1/logits.bin').touch()
+    assert 'different sets of logits' in check_native_pair(state)['error']
+
+
+def test_native_records_reject_modified_declaration_hash(tmp_path, monkeypatch):
+    _, state = native_record_pair(tmp_path, monkeypatch)
+    state['expected_kv_sha256']['a'] = '00' * 32
+    assert 'hash mismatch' in check_native_pair(state)['error']
+
+
+def test_native_records_reject_header_only_rank_as_boolean(tmp_path, monkeypatch):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    manifest = json.loads(json.dumps(expected['a']))
+    manifest['target'][0]['rank'] = False  # Python compares False equal to 0.
+    (tmp_path/'a/r1/log').write_text('golden kv_records '+json.dumps(manifest)+'\n')
+    assert 'invalid rank' in check_native_pair(state)['error']
+
+
+def test_native_pair_with_sparks_verifies_packages_and_preserves_worker_settings(tmp_path, monkeypatch):
+    _, state = native_record_pair(tmp_path, monkeypatch)
+    for name in ('a', 'b'):
+        folder = tmp_path/name/'r1'
+        packages = folder.parent/'spark-packages'
+        manifest = packages/'fp8/manifest.json'
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('{"package":"fixture"}')
+        path = folder/'argv.json'
+        run = json.loads(path.read_text())
+        run['spark_packages'] = {'fp8/manifest.json':hashlib.sha256(manifest.read_bytes()).hexdigest()}
+        run['argv'][2:2] = ['-v', str(packages)+':/opt/cuteafd/spark:ro']
+        worker = 'golden-test-worker-'+name
+        run['workers'] = [dict(host='fixture-host',rank=0,container=worker,seal_sha256='ab'*32,image_id=IMAGE,
+            argv=['docker','run','--name',worker,'--label',f'cuteafd.golden-run=test/{name}',IMAGE,'expertd-native'])]
+        path.write_text(json.dumps(run))
+    assert check_native_pair(state)['byte_identical']
+    manifest.write_text('{"package":"other"}')
+    assert 'worker package files' in check_native_pair(state)['error']
+    manifest.write_text('{"package":"fixture"}')
+    run['workers'][0]['argv'].append('--different-worker-argument')
+    path.write_text(json.dumps(run))
+    assert 'workers' in check_native_pair(state)['error']
+
+
+@pytest.mark.parametrize('case', ['sidecar-only','header-only','auxiliary-only','unclean','wrong-repeat','boolean-exit',
+    'missing-snapshot-both','argv-suffix','unexpected-option','empty-option','missing-option','missing-container'])
+def test_native_pair_separate_receipts(tmp_path, monkeypatch, case):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    b = tmp_path/'b/r1'
+    if case == 'sidecar-only':
+        (b/'kv-records.json').write_text(json.dumps({'kv_records':expected['a']}))
+    elif case == 'header-only':
+        (b/'log').write_text('golden kv_records '+json.dumps(expected['a'])+'\n')
+    elif case == 'auxiliary-only':
+        (b/'result.json').write_text(json.dumps({'kv_records':expected['a']}))
+    else:
+        paths = [b/'argv.json']
+        if case in ('missing-snapshot-both', 'missing-container'):
+            paths.append(tmp_path/'a/r1/argv.json')
+        for path in paths:
+            r = json.loads(path.read_text())
+            if case == 'unclean':
+                r['source_dirty'] = 0
+            elif case == 'wrong-repeat':
+                r['repeat'] = True
+            elif case == 'boolean-exit':
+                r['exit'] = False
+            elif case == 'missing-snapshot-both':
+                r['snapshot'] = ''
+            elif case == 'argv-suffix':
+                r['argv'][-1] = 'fp8'
+            elif case == 'missing-container':
+                r['container'] = ''
+            else:
+                delta = {'unexpected-option':['--unrelated','fp8'],
+                         'empty-option':['--gqa-kv-cache='], 'missing-option':['--gqa-kv-cache']}[case]
+                r['argv'].extend(delta)
+                r['golden'].extend(delta)
+            path.write_text(json.dumps(r))
+    assert 'error' in check_native_pair(state)
+
+
+def test_native_declaration_requires_complete_named_pairs(tmp_path):
+    record = native_records([native_owner('target','kv','gqa_rows-fp8-v1[4x128]')])
+    path = tmp_path/'declaration.json'
+    path.write_text(json.dumps({'a':record, 'b':record}))
+    # Identical controls are permitted if explicitly declared for each arm.
+    assert golden.golden_kv_records.expectations(path, ['a','b'], [('a','b')])['a'] == record
+    for arms, pairs in [(['a','b'], []), (['a','b'], [('a','absent')]), (['a'], [('a','a')])]:
+        with pytest.raises(ValueError, match='name every arm'):
+            golden.golden_kv_records.expectations(path, arms, pairs)
+
+
+def test_native_pair_refuses_contradictory_per_window_probe(tmp_path, monkeypatch):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    folder = tmp_path/'a/r1'
+    (folder/'fidelity.json').write_text(json.dumps({'score':{'records':[{'window':'fixture'}]},
+                                                     'provenance':{'kv_records':expected['a']}}))
+    window = folder/'fixture.json'
+    window.write_text(json.dumps({'probe':{'provenance':{'kv_records':expected['a']}}}))
+    assert check_native_pair(state)['byte_identical']
+    window.write_text(json.dumps({'probe':{'provenance':{'kv_records':expected['b']}}}))
+    assert 'probe fixture disagrees' in check_native_pair(state)['error']
+
+
+@pytest.mark.parametrize('args,reason', [
+    (['--gqa-kv-cache', '--next'], 'missing golden argument'),
+    (['--gqa-kv-cache='], 'empty golden argument'),
+])
+def test_native_records_reject_malformed_option(args, reason):
+    with pytest.raises(ValueError, match=reason):
+        golden.golden_kv_records.without_record_options(args, {'target'})
+
+
+def test_native_records_require_generated_container_identity():
+    with pytest.raises(ValueError, match='container identity'):
+        golden.golden_kv_records.launch_settings(['docker','run'], '', 'a')
+
+
+def test_native_records_reject_unsafe_window_identifier(tmp_path, monkeypatch):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    (tmp_path/'b/r1/fidelity.json').write_text(json.dumps({'score':{'records':[{'window':'../invalid'}]},
+                                                          'provenance':{'kv_records':expected['b']}}))
+    assert 'invalid probe window identifier' in check_native_pair(state)['error']

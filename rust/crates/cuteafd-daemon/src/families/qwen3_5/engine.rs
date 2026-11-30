@@ -123,6 +123,14 @@ mod hook_borrow_tests {
 fn alloc_bytes(bytes: usize) -> usize { bytes.max(256) }
 
 impl<'a> DenseEngine<'a> {
+    pub(super) fn golden_kv_records(&self, draft: Vec<crate::shared::golden_kv::Owner>) -> serde_json::Value {
+        let record = cuteafd_core::KvRecords::gqa_serving_rows(self.kv_format, self.cfg.kv_heads, self.cfg.head_dim);
+        let split = if self.homes.gdn_layers.len() == 1 { "whole" } else { "layers" };
+        let target = self.kv.iter().zip(&self.homes.layers).enumerate().filter_map(|(layer,(kv,home))|
+            kv.as_ref().map(|_| crate::shared::golden_kv::owner(home.owner, "kv", layer, split, record))).collect();
+        crate::shared::golden_kv::records(target, vec![], draft)
+    }
+
     pub(crate) fn coordinator_packed_cap(&self) -> Result<usize> {
         use crate::shared::prefill_packing::{coordinator_row_cap, validate_program_inventory, ProgramRows::*};
         // Attention (including its dense projections) runs inside the member loop;

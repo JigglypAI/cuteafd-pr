@@ -189,6 +189,7 @@ pub(super) fn spec_decode<'a>(args: &GoldenArgs, library: &'a NativeLibrary, pro
     })()?;
     // Normal evaluation invalidates target marks; use a fresh executor rather
     // than reconstructing the recurrent state or reusing a stale mark.
+    let plain_records = engine.golden_kv_records(vec![]);
     drop(engine);
     let mut engine = DenseEngine::with_owners(library, programs, checkpoint, cfg.clone(), args.pool_tokens,
         Some(demand), 1, None, args.kv_cache, None, args.verify_check, args.decode_graphs, peer_device.zip(peer_programs.as_ref()))?;
@@ -196,6 +197,9 @@ pub(super) fn spec_decode<'a>(args: &GoldenArgs, library: &'a NativeLibrary, pro
     let stream = engine.target_stream().raw;
     let mask = engine.token_embedding().host_rows(&[draft_cfg.mask_token])?;
     let drafter = load_drafter(&engine, programs, snapshot, 1, mask, args.draft_kv_cache)?;
+    let kv_records = engine.golden_kv_records(drafter.golden_owners());
+    ensure!(plain_records["target"] == kv_records["target"], "dense plain and speculative passes used different target KV owners");
+    crate::shared::golden_kv::emit(&kv_records)?;
     drafter.prepare_workspace()?;
     let mut last = vec![];
     let mut position = 0;

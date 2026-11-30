@@ -6,6 +6,19 @@ use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy;
 
 impl Drafter<'_>{
+    pub(crate) fn golden_owners(&self) -> Vec<crate::shared::golden_kv::Owner> {
+        std::iter::once(&self.lead).chain(self.split.iter().map(|split| &**split.peer)).flat_map(|body| {
+            let rank = body.layout.rank;
+            let split = if rank.ranks == 1 { "whole" } else { "heads" };
+            let record = cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::Recurrent,
+                cuteafd_core::KvRecords::gqa_planes(body.layout.kv_cache, rank.kv_heads, body.config.transformer.head_dim));
+            body.config.context.iter().enumerate().map(move |(layer, policy)| {
+                let bank = if matches!(policy, ContextPolicy::Full) { "paged" } else { "window" };
+                crate::shared::golden_kv::owner(rank.rank, bank, layer, split, record)
+            })
+        }).collect()
+    }
+
     /// The K and V planes (pages and window marks) and last features a prefix snapshot retains.
     pub fn draft_records(&self)->cuteafd_core::DraftRecords {
         cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::Recurrent,

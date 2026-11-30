@@ -99,6 +99,11 @@ fn mtp_layout_identity(cfg: &Qwen35Config, kv_cache: GqaRowKvLayout, layout: Pag
 }
 
 impl<'a> Mtp<'a> {
+    fn draft_records(&self) -> cuteafd_core::DraftRecords {
+        cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp,
+            cuteafd_core::KvRecords::gqa_serving_rows(self.programs.kv_format, self.cfg.kv_heads, self.cfg.head_dim))
+    }
+
     fn load(engine: &DenseEngine<'a>, reader: &WeightReader<'a>, format: DenseFormat,
         programs: DensePrograms, expected: u64) -> Result<Self> {
         let device = engine.stream.device;
@@ -541,9 +546,7 @@ impl MtpCache<'_> {
     pub(crate) fn page_bytes(&self) -> usize { self.0.borrow().layout.bytes() }
     /// The K|V rows (beside each page's hidden sidecar) a prefix snapshot retains.
     pub(crate) fn draft_records(&self) -> cuteafd_core::DraftRecords {
-        let mtp = self.0.borrow();
-        cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp,
-            cuteafd_core::KvRecords::gqa_serving_rows(mtp.programs.kv_format, mtp.cfg.kv_heads, mtp.cfg.head_dim))
+        self.0.borrow().draft_records()
     }
     pub(crate) fn page_segments(&self, page: DraftPageId) -> Result<Vec<DeviceRange>> {
         let mtp = self.0.borrow();
@@ -660,6 +663,8 @@ pub(crate) fn oracle<'a>(args: &super::super::GoldenArgs, library: &'a NativeLib
     ensure!(engine.planes.scratch.bytes >= admitted.scratch_bytes, "MTP scratch exceeds shared target admission");
     let input = Allocation::new(engine.stream.device, HEAD_ROWS * width, Tag::workspace("qwen35/mtp-oracle"))?;
     let mut mtp = Mtp::load(&engine, &reader, format, admitted, fixed)?;
+    let draft = crate::shared::golden_kv::owner(0, "mtp", 0, "whole", mtp.draft_records());
+    crate::shared::golden_kv::emit(&engine.golden_kv_records(vec![draft]))?;
     mtp.pool.admit(mtp.binding, rows, HEAD_ROWS)?;
     let (mut hidden_cos, mut logit_cos, mut agree, mut nll) = (Vec::new(), Vec::new(), 0usize, 0.);
     for first in (0..rows).step_by(HEAD_ROWS) {

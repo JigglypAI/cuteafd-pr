@@ -1390,6 +1390,18 @@ impl<'a> Qwen4Engine<'a> {
         self.drain_state()
     }
 
+    pub(super) fn golden_kv_records(&self) -> serde_json::Value {
+        use crate::shared::golden_kv::{owner, records};
+        let record = cuteafd_core::KvRecords::gqa_serving_rows(self.kv_format, self.cfg.kv_heads, self.cfg.head_dim);
+        let split = if self.state_map.gdn_layers.len() == 1 { "whole" } else { "layers" };
+        let target = self.kv.iter().zip(&self.state_map.layers).enumerate().filter_map(|(layer,(kv,home))|
+            kv.as_ref().map(|_| owner(home.owner, "kv", layer, split, record))).collect();
+        // Construction requires the MTP layer on owner zero, with its own KV allocation.
+        let draft = self.mtp_kv.iter().map(|_| owner(0, "mtp", 0, "whole",
+            cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp, record))).collect();
+        records(target, vec![], draft)
+    }
+
     /// Enable lazy graph capture/replay in golden wide-batch verification without
     /// running the startup prewarm pass over unrelated narrow shapes.
     pub(super) fn enable_lazy_graphs_for_golden(&self) -> Result<()> {

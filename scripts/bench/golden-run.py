@@ -130,6 +130,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
+import golden_kv_records  # noqa: E402
 
 
 def remote_script(script):
@@ -1880,6 +1881,23 @@ def compare_pairs(state, pairs, repeats):
     for a, b in pairs:
         for repeat in range(1, repeats + 1):
             da, db = Path(state['root']) / a / f'r{repeat}', Path(state['root']) / b / f'r{repeat}'
+            if state.get('expected_kv_records') is not None:
+                try:
+                    expected = state['expected_kv_records']
+                    hashes = {arm: golden_kv_records.declaration_hash(expected[arm]) for arm in (a, b)}
+                    if any(hashes[arm] != state.get('expected_kv_sha256', {}).get(arm) for arm in hashes):
+                        raise ValueError('native KV declaration hash mismatch')
+                    golden_kv_records.check_pair(state['root'], a, b, repeat, expected)
+                    if logits_files(da) != logits_files(db):
+                        raise ValueError('native KV pair has different sets of logits files')
+                    if row_dump_dirs(da) != row_dump_dirs(db):
+                        raise ValueError('native KV pair has different sets of row dump directories')
+                    receipt = Path(state['root']) / f'kv-record-pair-{a}-{b}-r{repeat}.json'
+                    receipt.write_text(json.dumps(dict(repeat=repeat, baseline=a, candidate=b,
+                        declaration_sha256=hashes, matched_records={arm:expected[arm] for arm in (a,b)}), indent=2) + '\n')
+                except (ValueError, OSError) as error:
+                    results.append(dict(a=a, b=b, repeat=repeat, file='kv-records.json', error=str(error)))
+                    continue
             dumped = False
             files = [f for f in logits_files(da) if (db / f).is_file()]
             for name in files:
@@ -2270,6 +2288,8 @@ def main(argv=None):
     parser.add_argument('--preflight-at-grant', action='store_true',
                         help='run --preflight only once the locks are granted (free-memory floors and the like)')
     parser.add_argument('--compare-logits', action='append', default=[], metavar='A:B')
+    parser.add_argument('--expect-kv-records', type=Path, metavar='JSON',
+                        help="preregister each arm's full ordered KV owner manifest for a native golden pair")
     parser.add_argument('--require-identical', action='store_true',
                         help='exit 1 unless every --compare-logits pair is byte-identical (comparisons are otherwise report-only)')
     parser.add_argument('--vocab', type=int, help='logits row width (default: the checkpoint config.json vocab_size)')
@@ -2296,6 +2316,12 @@ def main(argv=None):
             arms[name]['args'].append(token)
         pairs = parse_pairs(args.compare_logits, arms)
         state = build_state(args, arms)
+        if args.expect_kv_records is not None:
+            if state['mode'] != 'golden' or state.get('fixtures_writable'):
+                raise ValueError('KV record pairing needs native coordinator goldens and read-only fixtures')
+            expected = golden_kv_records.expectations(args.expect_kv_records, arms, pairs)
+            state['expected_kv_records'] = expected
+            state['expected_kv_sha256'] = {arm: golden_kv_records.declaration_hash(record) for arm, record in expected.items()}
         for name in arms:
             if len(container_name(args.task, name)) > 128:
                 raise ValueError('task and arm names make a container name over 128 characters')
@@ -2391,6 +2417,9 @@ def main(argv=None):
     print(write_summary(state, records, comparisons))
     if code:
         return code
+    if state.get('expected_kv_records') is not None and len(records) != len(order):
+        print('golden-run: missing preregistered native golden arm', file=sys.stderr)
+        return 1
     if any(r['exit'] != 0 for r in records) or any(c.get('error') for c in comparisons):
         return 1
     if args.require_identical and not all(c.get('byte_identical') for c in comparisons):

@@ -887,6 +887,7 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
     }
     let opened = open(&args.engine)?;
     opened.with_engine(&args.engine, |engine| {
+        crate::shared::golden_kv::emit(&engine.golden_kv_records())?;
         if args.replay_check {
             let bytes = std::fs::read(args.golden.join("tokens.bin"))?;
             ensure!(!bytes.is_empty() && bytes.len() % 4 == 0, "invalid replay-check token payload");
@@ -1107,7 +1108,7 @@ fn score_fidelity(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engi
     std::fs::create_dir(root).context("Qwen fidelity output must be a new directory with an existing parent")?;
     let provenance = serde_json::json!({"prefill_rows":engine.prefill_rows,
         "prefill_shape":engine.prefill_shape.map(|shape| serde_json::json!({"unit_rows":shape.unit_rows,"waves":shape.waves})),
-        "kv_cache":args.engine.kv_format.to_string(), "fp8_decode":args.engine.fp8_decode,
+        "kv_cache":args.engine.kv_format.to_string(), "kv_records":engine.golden_kv_records(), "fp8_decode":args.engine.fp8_decode,
         "fp8_prefill_w8a8":args.engine.fp8_prefill_w8a8});
     let mut allocator = engine::Allocator::new(engine.pages, engine.slots, &opened.cfg);
     let mut records = Vec::new();
@@ -1307,7 +1308,7 @@ fn score_wide_batch(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4En
     let (follow_cap_vs_rep_bit, follow_cap_vs_rep_top1, follow_cap_vs_rep_max, follow_cap_vs_rep_cos) = compare_rows(&cap_follow, &rep_follow);
 
     let receipt = serde_json::json!({
-        "schema": "cuteafd.qwen4.wide-batch-128/1",
+        "schema": "cuteafd.qwen4.wide-batch-128/1", "kv_records":engine.golden_kv_records(),
         "decode_rows": engine.decode_rows,
         "sequences": SEQS,
         "verify_per_sequence": VERIFY,
@@ -1503,6 +1504,7 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'
     // prefill row, otherwise the decode/verify rows past --prefill (tokens.bin from --prefill).
     if let Some(dir) = &args.save_logits {
         std::fs::create_dir_all(dir)?;
+        crate::shared::golden_kv::save(dir, &engine.golden_kv_records())?;
         if args.nll {
             println!("saved {prefill} prefill rows to {}", dir.display());
         } else {

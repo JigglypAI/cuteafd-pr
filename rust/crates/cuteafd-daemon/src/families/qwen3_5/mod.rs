@@ -101,7 +101,32 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     let cfg = &header.config;
     tracing::info!(hidden = cfg.hidden, layers = cfg.attention.len(), intermediate = cfg.intermediate,
         tensor_contracts = header.tensors.len(), "dense Qwen checkpoint headers validated for qualification");
-    if args.check_headers { return Ok(()); }
+    if args.check_headers {
+        use crate::shared::golden_kv::{owner, planned};
+        use cuteafd_core::{DraftRecords, DraftSpecies, KvRecords};
+        if args.split_device.is_some() && args.mtp_golden.is_none() {
+            // The contiguous cut is selected by admit_dual using both devices' live budgets.
+            println!("dense planned KV owners unresolved until dual-device admission");
+            return Ok(());
+        }
+        let record = KvRecords::gqa_serving_rows(args.kv_cache, cfg.kv_heads, cfg.head_dim);
+        let target = cfg.attention.iter().enumerate().filter(|(_, kind)|
+            matches!(kind, cuteafd_loader::families::qwen::HybridAttention::Full))
+            .map(|(layer, _)| owner(0, "kv", layer, "whole", record)).collect();
+        let draft = if let Some(snapshot) = args.draft.as_ref().filter(|_| args.spec_decode.is_some()) {
+            let draft = crate::shared::speculation::block_dspark::DsparkConfig::read(snapshot)?;
+            ensure!(draft.window.is_none(), "dense golden expects checkpoint-native full-context drafting");
+            let record = DraftRecords::new(DraftSpecies::BlockDspark,
+                KvRecords::gqa_planes(args.draft_kv_cache, draft.kv_heads, draft.head_dim));
+            (0..draft.layers).map(|layer| owner(0, "paged", layer, "whole", record)).collect()
+        } else if args.packed_mtp || args.mtp_golden.is_some() {
+            let fmt = cuteafd_core::PhysicalKvLayout::resolve(cuteafd_core::PhysicalKvLayout::format(args.draft_kv_cache))?;
+            let record = DraftRecords::new(DraftSpecies::NativeMtp, KvRecords::gqa_rows(fmt, cfg.kv_heads, cfg.head_dim));
+            vec![owner(0, "mtp", 0, "whole", record)]
+        } else { vec![] };
+        println!("golden planned kv_records {}", planned(target, vec![], draft));
+        return Ok(());
+    }
     if let Some(members) = args.packed_check {
         ensure!((2..=8).contains(&members), "--packed-check needs 2..=8 members");
     }
@@ -191,9 +216,14 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             &serde_json::json!([]), "Qwen/Qwen3.8-27B", None)?;
         let mtp = mtp_admission.map(|admission| engine::mtp::MtpCache::load(&engine.borrow(), &reader, admission)
             .map(std::rc::Rc::new)).transpose()?;
+        let draft = mtp.iter().map(|mtp| crate::shared::golden_kv::owner(
+            0, "mtp", 0, "whole", mtp.draft_records())).collect();
+        crate::shared::golden_kv::emit(&engine.borrow().golden_kv_records(draft))?;
         return serve::packed_check(&engine, &library, &tokens, members, args.prefill_packing,
             packed_windows.as_deref(), &precision, mtp);
     }
+    let kv_records = engine.borrow().golden_kv_records(vec![]);
+    crate::shared::golden_kv::emit(&kv_records)?;
     if args.prefix_check { engine::prefix::check(&engine, &tokens)?; }
     let mut engine = engine.into_inner();
     if let Some(window) = graph_window {
@@ -208,6 +238,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     let mut saved = args.save_logits.as_ref().map(|directory| -> Result<_> {
         std::fs::create_dir_all(directory)?;
         std::fs::write(directory.join("tokens.bin"), &token_bytes)?;
+        crate::shared::golden_kv::save(directory, &kv_records)?;
         Ok(std::io::BufWriter::new(std::fs::File::create(directory.join("logits.bin"))?))
     }).transpose()?;
     let reference = reference.context("dense logits reference missing")?;

@@ -2293,6 +2293,13 @@ impl<'a> DflashDrafter<'a> {
         Ok(())
     }
 
+    /// Inkling Mini binds a whole GQA DFlash body, with per-layer K and V rings.
+    pub(crate) fn golden_gqa_owners(&self) -> Vec<crate::shared::golden_kv::Owner> {
+        assert!(matches!(&self.context, DraftContext::Gqa(_)) && self.head_split.is_none());
+        (0..self.layers.len()).map(|layer| crate::shared::golden_kv::owner(
+            0, "window", layer, "whole", self.draft_records())).collect()
+    }
+
     /// The state a prefix snapshot retains for this drafter: MLA latents, or GQA K and V planes.
     pub(crate) fn draft_records(&self) -> cuteafd_core::DraftRecords {
         let kv = match &self.context {
