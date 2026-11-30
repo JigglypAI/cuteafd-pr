@@ -330,10 +330,10 @@ mod tests {
         use cuteafd_loader::families::muse_spark::{cache::{MuseCacheLayout, MuseStateLayout}, MuseSparkConfig};
         use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8};
         let mut cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
-        for heads in [cfg.kv_heads, 6] {
+        for (heads, formats) in [(cfg.kv_heads, &[Bf16, Fp8, I8][..]), (6, &[I8][..])] {
             cfg.kv_heads = heads;
             for ranks in [1, 2] {
-                for format in [Bf16, Fp8, I8] {
+                for &format in formats {
                     let cache = MuseCacheLayout::with_formats(&cfg, ranks, format, format)?;
                     let state = MuseStateLayout::new(&cfg, &cache, 1)?;
                     let aggregate = cuteafd_loader::placement::families::muse_spark::total_mark_bytes(&cfg, ranks, format);
@@ -342,6 +342,9 @@ mod tests {
                 }
             }
         }
+        // Three FP8 heads on a rank lack the required 16-byte record alignment.
+        let error = MuseCacheLayout::with_formats(&cfg, 2, Fp8, Fp8).unwrap_err();
+        assert!(error.to_string().contains("16-byte aligned"));
         Ok(())
     }
 }
