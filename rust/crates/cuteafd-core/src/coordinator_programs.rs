@@ -249,10 +249,27 @@ pub fn program_namespace(name: &str) -> Option<&str> {
     name.split_once('_').and_then(|(family, suffix)| (!suffix.is_empty()).then_some(family))
 }
 
+/// The MLA records program `name` reads or writes in the families whose base programs use FP8
+/// records (GLM 5.3, GLM 5.3 Flash, Mistral Large 4): the exact
+/// [`crate::MlaKvLayout::fp8_base_program_suffix`] before its `_m{rows}` capacity (else at its
+/// end). FP8 for a base program, a record-independent one, and every other family.
+pub fn fp8_base_record(name: &str) -> crate::MlaKvLayout {
+    use crate::{MlaKvLayout, PhysicalKvLayout};
+    if !matches!(program_namespace(name), Some("glm" | "glm2" | "glm_stage" | "glm2_stage"
+        | "glmf" | "glmf2" | "ml4" | "ml42")) { return MlaKvLayout::Fp8; }
+    let stem = name.rsplit_once("_m")
+        .filter(|(_, rows)| !rows.is_empty() && rows.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name, |(stem, _)| stem);
+    MlaKvLayout::ALL.iter().copied()
+        .find(|record| *record != MlaKvLayout::Fp8 && stem.ends_with(record.fp8_base_program_suffix(true)))
+        .unwrap_or(MlaKvLayout::Fp8)
+}
+
 impl CoordinatorPrograms<'_> {
-    /// Namespace boundaries matter: `glmf` must not select `glmf2` or `glm`.
+    /// Namespace boundaries matter: `glmf` must not select `glmf2` or `glm`. A program of
+    /// another MLA record ([`fp8_base_record`]) is never part of an FP8-record launch.
     pub fn contains(self, name: &str) -> bool {
-        program_namespace(name).is_some_and(|family| {
+        fp8_base_record(name) == crate::MlaKvLayout::Fp8 && program_namespace(name).is_some_and(|family| {
             family == self.family || self.split_family == Some(family)
         })
     }
@@ -542,6 +559,34 @@ mod tests {
             assert!(attention_partial_programs_of(&only_fp8, family, kind, "_kvi8", 0, 64, 188).is_err());
             assert!(attention_partial_programs_of(&only_i8, family, kind, "", 0, 64, 188).is_err());
         }
+    }
+
+    #[test]
+    fn fp8_launches_select_no_other_record_program() {
+        use crate::{MlaKvLayout, PhysicalKvLayout};
+        for &record in MlaKvLayout::ALL.iter().filter(|r| **r != MlaKvLayout::Fp8) {
+            let tag = record.fp8_base_program_suffix(true);
+            for (family, split, name) in [("glm", None, format!("glm_sparse_mla_prefill{tag}_m4096")),
+                ("glm", Some("glm2"), format!("glm2_producer{tag}_m64")),
+                ("glm", None, format!("glm_paged_staging_gather_kv{tag}")),
+                ("glmf", None, format!("glmf_stage_rank_norm{tag}_m128")),
+                ("ml4", None, format!("ml4_rank_pack{tag}_m64"))] {
+                assert_eq!(fp8_base_record(&name), record, "{name}");
+                assert!(!CoordinatorPrograms { family, split_family: split }.contains(&name), "{name}");
+            }
+            assert_eq!(fp8_base_record(&format!("glm_stage_rank_pack{tag}_m64")), record);
+            // The tag names records only in these families, and only in its own position.
+            for name in [format!("kimik3_rank_pack{tag}_m64"), format!("glm_rank{tag}_pack_m64"),
+                format!("glm_rank_pack_m64{tag}_x")] {
+                assert_eq!(fp8_base_record(&name), MlaKvLayout::Fp8, "{name}");
+            }
+        }
+        for name in ["glm_sparse_mla_decode_m64", "glm_sparse_mla_decode_m64_bf16", "glm_paged_staging_gather_kv",
+            "ml4_paged_staging_gather_kv_nope", "glmf_stage_absorb_fp8_m64", "glm_norm",
+            "mimo_swa_attention_kvint8_decode_m64", "dsv4f_sparse_mla_partial_h0_s4_m64"] {
+            assert_eq!(fp8_base_record(name), MlaKvLayout::Fp8, "{name}");
+        }
+        assert!(CoordinatorPrograms { family: "glm", split_family: None }.contains("glm_paged_staging_gather_kv"));
     }
 
     #[test]

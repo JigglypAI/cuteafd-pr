@@ -315,22 +315,27 @@ pub struct ProgramSet {
 }
 
 impl ProgramSet {
-    /// Selected runtime program names use the same prefix filter as PROGRAMS.json.
+    /// Whether a launch of `families` takes `name`: FP8-record programs only in the families
+    /// with exports per MLA record, so a launch loads, and is charged for, its own records.
+    fn selects(families: &[&str], name: &str) -> bool {
+        use cuteafd_core::coordinator_programs::{fp8_base_record, program_namespace};
+        program_namespace(name).is_some_and(|prefix| families.contains(&prefix))
+            && fp8_base_record(name) == cuteafd_core::MlaKvLayout::Fp8
+    }
+
+    /// Selected runtime program names use the same filter as PROGRAMS.json.
     pub fn from_names<'a>(families: &[&str], names: impl IntoIterator<Item = &'a str>) -> Self {
         Self { families: families.iter().map(|f| f.to_string()).collect(),
-            names: names.into_iter().filter(|name| cuteafd_core::coordinator_programs::program_namespace(name)
-                .is_some_and(|prefix| families.contains(&prefix))).map(str::to_string).collect(),
+            names: names.into_iter().filter(|name| Self::selects(families, name)).map(str::to_string).collect(),
             scratch: Vec::new() }
     }
 
     /// Programs of `families` in `manifest` (PROGRAMS.json).
     pub fn from_manifest(manifest: &Value, families: &[&str]) -> Self {
-        let keep = |name: &str| cuteafd_core::coordinator_programs::program_namespace(name)
-            .is_some_and(|prefix| families.contains(&prefix));
         let mut names = Vec::new();
         let mut scratch = Vec::new();
         for program in manifest["programs"].as_array().into_iter().flatten() {
-            let Some(name) = program["name"].as_str().filter(|n| keep(n)) else { continue };
+            let Some(name) = program["name"].as_str().filter(|n| Self::selects(families, n)) else { continue };
             names.push(name.to_string());
             let bytes = program["scratch_bytes_at_capacity"].as_object().into_iter().flatten()
                 .filter_map(|(_, v)| v.as_u64()).max().unwrap_or(0);
@@ -1318,6 +1323,26 @@ mod tests {
         assert_eq!(set.names, ["dsv4f_wo_m64", "dsv4f2_wo_m64"]);
         assert_eq!(set.scratch, [("dsv4f_wo_m64".to_string(), 7)]);
         assert!(!set.contains("glmf_kda_w8_m4096") && set.contains("dsv4f2_x"));
+    }
+
+    #[test]
+    fn fp8_program_sets_exclude_other_mla_records() {
+        // Another record's exports must not change what an FP8 launch loads or is charged.
+        for family in ["glm", "glm2", "glmf", "glmf2", "ml4", "ml42"] {
+            let base = json!({"programs": [{"name": format!("{family}_sparse_mla_prefill_m4096"),
+                "scratch_bytes_at_capacity": {"scratch": 7}}, {"name": format!("{family}_paged_staging_gather_kv")}]});
+            let mut mixed = base.clone();
+            for tag in ["_kvbf16", "_kvi8", "_kvi8_i8", "_kvi4", "_kvi4_i8"] {
+                mixed["programs"].as_array_mut().unwrap().extend([
+                    json!({"name": format!("{family}_sparse_mla_prefill{tag}_m4096"),
+                        "scratch_bytes_at_capacity": {"scratch": 999}}),
+                    json!({"name": format!("{family}_paged_staging_gather_kv{tag}")})]);
+            }
+            let (want, got) = (ProgramSet::from_manifest(&base, &[family]), ProgramSet::from_manifest(&mixed, &[family]));
+            assert_eq!((&got.names, &got.scratch, got.module_bytes()), (&want.names, &want.scratch, want.module_bytes()));
+            let names = mixed["programs"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str());
+            assert_eq!(ProgramSet::from_names(&[family], names).names, want.names);
+        }
     }
 
     #[test]

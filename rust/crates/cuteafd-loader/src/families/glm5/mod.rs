@@ -24,6 +24,7 @@ impl DensePrograms {
         let stage = name.strip_prefix("glm_stage_")
             .or_else(|| if split { name.strip_prefix("glm2_stage_") } else { None });
         let Some(stage) = stage else { return false; };
+        if cuteafd_core::coordinator_programs::fp8_base_record(name) != cuteafd_core::MlaKvLayout::Fp8 { return false; }
         match self {
             Self::Fp8 => false,
             Self::Trellis => true,
@@ -107,6 +108,19 @@ mod exported_manifest {
                 expected.difference(&checked).collect::<Vec<_>>(), checked.difference(&expected).collect::<Vec<_>>()));
         }
         Ok(checked.len())
+    }
+
+    #[test]
+    fn dense_stages_exclude_other_mla_records() {
+        use super::DensePrograms;
+        for tag in ["_kvbf16", "_kvi8", "_kvi8_i8", "_kvi4", "_kvi4_i8"] {
+            for prefix in ["glm_stage", "glm2_stage"] {
+                let name = format!("{prefix}_rank_pack{tag}_m64");
+                assert!(!DensePrograms::Trellis.stage(&name, true), "{name}");
+                assert!(!DensePrograms::Exlr8.stage(&name, true), "{name}");
+            }
+        }
+        assert!(DensePrograms::Trellis.stage("glm_stage_rank_pack_m64", false));
     }
 
     #[test]

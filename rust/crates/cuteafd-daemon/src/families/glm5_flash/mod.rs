@@ -522,7 +522,9 @@ mod draft_cli_tests {
     fn startup_loads_only_the_programs_a_glm_flash_engine_launches() {
         let names = ["glmf_kda_m64", "glmf_kda_s16_m4096", "glmf_kda_commit_c_s16", "glmf_index_producer_c_m64",
             "glmf_head_fp8", "glmf2_kda_m64", "glmf2_join_rows", "dsv4f_attention_m64", "dsv4p_compressor_m4096",
-            "glm_mla_m64", "mimo_attention_m64", "qwen4_gdn_m64", "glmf_kda_m128", "glmf_kda_commit_c_s16_m128"];
+            "glm_mla_m64", "mimo_attention_m64", "qwen4_gdn_m64", "glmf_kda_m128", "glmf_kda_commit_c_s16_m128",
+            "glmf_mla_producer_kvi8_m64", "glmf2_sparse_mla_prefill_kvbf16_m4096",
+            "glmf_sparse_mla_decode_kvi4_m128", "glmf_paged_staging_gather_kv_kvi8"];
         let kept = |split: bool, wide: bool| -> Vec<&str> {
             names.iter().copied().filter(|n| glmf_startup_program(n, split, wide)).collect()
         };
@@ -1706,10 +1708,14 @@ fn step_settings(args: &EngineArgs, index_cache: engine::IndexCache) -> engine::
 /// Whether start-up loads program `name` for a GLM Flash engine: its own programs (`glmf_`), the
 /// head split's `glmf2_` shares with a second GPU (rank 0 runs shares too), and the wide `_m128`
 /// decode programs only with `--decode-rows 128` (`wide`: steps of up to 64 rows never launch them).
+/// Programs of records other than the FP8 ones this engine stores are never loaded (admission
+/// charges the same set, `ProgramSet`).
 /// Every program a step can launch inside a decode graph capture is loaded; the engine launches no
 /// other family's program.
 pub(crate) fn glmf_startup_program(name: &str, split: bool, wide: bool) -> bool {
-    (name.starts_with("glmf_") && (wide || !name.ends_with("_m128"))) || (split && name.starts_with("glmf2_"))
+    cuteafd_core::coordinator_programs::fp8_base_record(name) == cuteafd_core::MlaKvLayout::Fp8
+        && ((name.starts_with("glmf_") && (wide || !name.ends_with("_m128")))
+            || (split && name.starts_with("glmf2_")))
 }
 
 fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader::placement::OnboardSetting, String> {
