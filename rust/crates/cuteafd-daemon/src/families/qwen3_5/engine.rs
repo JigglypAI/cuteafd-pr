@@ -170,8 +170,10 @@ impl<'a> DenseEngine<'a> {
             device.run(|| library.cuda_enable_peer(peer.id))?;
             peer.run(|| {
                 library.cuda_enable_peer(device.id)?;
-                DensePrograms::new(&cfg, programs, kv_format, format)?;
-                programs.load_matching(required)?;
+                let peer_admitted = DensePrograms::new(&cfg, programs, kv_format, format)?;
+                // Native MTP is bound to rank zero; its independent record
+                // layout must not occupy the target-only peer's module bank.
+                programs.load_matching(|name| peer_admitted.required_names.iter().any(|n| n == name))?;
                 crate::shared::inventory::preload_native_modules(library)?;
                 library.peer_exchange_initialize()
             })?;

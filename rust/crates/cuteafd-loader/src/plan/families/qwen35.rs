@@ -200,6 +200,11 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
         Some(bytes)
     } else { None };
     let selected = qwen3_5::native_program_names(prefix, options.dense_qwen_kv, fp8);
+    // Rank one executes only target whole layers. The draft module allowance
+    // belongs to rank zero, matching the engine's pre-weight load inventory.
+    let mut peer_set = set.clone();
+    peer_set.names.retain(|name| selected.contains(name));
+    peer_set.scratch.retain(|(name, _)| selected.contains(name));
     let keep = |name: &str| selected.iter().any(|n| n == name)
         || mtp_admission.as_ref().is_some_and(|draft| draft.native_programs.iter().any(|n| n == name));
     set.names.retain(|name| keep(name));
@@ -235,7 +240,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     let mut budgets = qwen3_5::forecast_budgets(physical, capacity, set.module_bytes(), host)?;
     if ranks == 2 {
         let mut peer = qwen3_5::forecast_budgets(ArchContext::for_device("sm_120", options.rtx_bytes[1]),
-            options.rtx_bytes[1], set.module_bytes(), host)?.remove(0);
+            options.rtx_bytes[1], peer_set.module_bytes(), host)?.remove(0);
         peer.id = "rtx1".into();
         peer.locations = vec![Location::coordinator(1)];
         budgets.insert(1, peer);
