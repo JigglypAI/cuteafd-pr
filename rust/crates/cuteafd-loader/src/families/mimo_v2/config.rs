@@ -45,15 +45,11 @@ impl MimoKvFormats {
     pub fn program_enabled(self, name: &str) -> bool {
         if !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name) { return true; }
         let Some((_, stem)) = name.split_once('_') else { return false };
-        for (kind, layout) in [("full", self.full), ("swa", self.sliding)] {
-            let tag = layout.program_tag();
-            if stem == format!("{kind}_qkv_post{tag}") ||
-                [("decode", 64), ("prefill", 4096)].into_iter().any(|(route, rows)|
-                    stem == format!("{kind}_attention{tag}_{route}_m{rows}")) {
-                return true;
-            }
+        match cuteafd_core::coordinator_programs::mimo_staged_kv_record(stem) {
+            Some(("full", tag)) => self.full.program_tag() == tag,
+            Some(("swa", tag)) => self.sliding.program_tag() == tag,
+            _ => false,
         }
-        false
     }
 
     /// Prefix-cache identity of a snapshot: the full and sliding records head-split across

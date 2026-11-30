@@ -1281,8 +1281,9 @@ impl<'a> MimoEngine<'a> {
         let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
             family: self.family, split_family: self.split_family,
         };
-        ensure!(selected.contains(name) && self.kv_cache.program_enabled(name),
-            "MiMo program {name} is outside its preloaded family set");
+        ensure!(selected.contains(name), "MiMo program {name} is outside its preloaded family set");
+        ensure!(self.kv_cache.program_enabled(name),
+            "MiMo program {name} is dormant for the configured KV records {:?}", self.kv_cache);
         let names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
         let program = self.programs.program(name, &names)?;
         let raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();

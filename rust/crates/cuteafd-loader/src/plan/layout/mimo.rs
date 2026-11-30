@@ -7,11 +7,17 @@ use anyhow::{Context, Result};
 fn runtime_charge(manifest: Option<&serde_json::Value>, base: &str, ranks: usize, rank: usize, total: u64,
     formats: MimoKvFormats) -> Item {
     let families = program_families(base, ranks == 2);
-    let mut item = runtime_item_filtered(manifest, &families, "*", ranks == 2, rank, total,
+    let charge = |formats: MimoKvFormats| runtime_item_filtered(manifest, &families, "*", ranks == 2, rank, total,
         |name| formats.program_enabled(name));
+    let mut item = charge(formats);
     if ranks == 1 && base == "mimof" {
-        item.bytes = crate::placement::families::mimo_v2::admission::FLASH_MIN_BASELINE_BYTES;
-        item.basis = Basis::Calibrated;
+        // The measured Flash baseline predates the staged modules. Add only the
+        // extra allocation steps selected by this request's physical records.
+        let extra = if formats.requires_p3c() {
+            item.bytes.saturating_sub(charge(MimoKvFormats::default()).bytes)
+        } else { 0 };
+        item.bytes = crate::placement::families::mimo_v2::admission::FLASH_MIN_BASELINE_BYTES + extra;
+        item.basis = if extra == 0 { Basis::Calibrated } else { Basis::Estimated };
     }
     item
 }
@@ -659,18 +665,21 @@ mod tests {
 
     #[test]
     fn offline_module_charge_excludes_dormant_mimo_records() {
-        // Sixteen existing Pro exports exactly fill one module allocation step.
-        let installed = ["norm", "norm_head_split", "router_scores", "expert_input_quant", "head_fp8",
+        // Sixteen existing MiMo exports exactly fill one module allocation step.
+        let installed = ["full_qkv_post", "full_qkv_post_kvint8", "swa_qkv_post", "swa_qkv_post_kvint8", "swa_qkv_post_kvfp8",
             "o_m64", "o_w8_m64", "ffn_m64", "full_qkv_projection_m64", "full_attention_decode_m64",
             "full_attention_kvint8_decode_m64", "swa_qkv_projection_m64", "swa_attention_decode_m64",
             "swa_attention_kvint8_decode_m64", "swa_attention_kvfp8_decode_m64", "o_m4096"];
         let legacy = MimoKvFormats::default();
         let mixed = MimoKvFormats { full: cuteafd_core::MimoServingKvLayout::Integer(cuteafd_core::GqaRowIntKvLayout::I8I4), ..legacy };
-        for (ranks, family) in [(1, "mimop"), (2, "mimop2")] {
+        for (base, ranks, family) in [("mimof", 1, "mimof"), ("mimop", 1, "mimop"), ("mimop", 2, "mimop2")] {
             let mut entries = installed.map(|suffix| serde_json::json!({"name": format!("{family}_{suffix}")})).to_vec();
             let charge = |entries: &[serde_json::Value], formats| runtime_charge(
-                Some(&serde_json::json!({"programs": entries})), "mimop", ranks, ranks - 1, 96 << 30, formats).bytes;
+                Some(&serde_json::json!({"programs": entries})), base, ranks, ranks - 1, 96 << 30, formats).bytes;
             let baseline = charge(&entries, legacy);
+            if base == "mimof" {
+                assert_eq!(baseline, crate::placement::families::mimo_v2::admission::FLASH_MIN_BASELINE_BYTES);
+            }
             entries.push(serde_json::json!({"name": format!("{family}_full_qkv_post_kv_i4")}));
             assert_eq!(charge(&entries, mixed), baseline);
             entries.push(serde_json::json!({"name": format!("{family}_full_qkv_post_kv_i8_i4")}));

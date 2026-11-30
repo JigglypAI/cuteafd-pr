@@ -249,6 +249,21 @@ pub fn program_namespace(name: &str) -> Option<&str> {
     name.split_once('_').and_then(|(family, suffix)| (!suffix.is_empty()).then_some(family))
 }
 
+/// Extract the attention role and physical record tag from an exact staged MiMo kernel stem.
+pub fn mimo_staged_kv_record(stem: &str) -> Option<(&str, &str)> {
+    let (role, kernel) = stem.split_once('_')?;
+    let tag = if let Some(tag) = kernel.strip_prefix("qkv_post") {
+        tag
+    } else {
+        let attention = kernel.strip_prefix("attention")?;
+        attention.strip_suffix("_decode_m64").or_else(|| attention.strip_suffix("_prefill_m4096"))?
+    };
+    match (role, tag) {
+        ("full", "_kvfp8" | "_kv_i8" | "_kv_i8_i4" | "_kv_i4") | ("swa", "_kv_i8") => Some((role, tag)),
+        _ => None,
+    }
+}
+
 /// Only the known P3-C staged exports are excluded from legacy runtime
 /// inventories. Other new program names must still pass the family's normal
 /// inventory checks. The signed per-32 MiMo record uses `_kvint8`, NOT
@@ -260,18 +275,7 @@ pub fn p3c_staged_kv_program(name: &str) -> bool {
             "pack_int_kv_plane_i8" | "pack_int_kv_plane_i4" |
             "swa_attention_kv_i8" | "csa_attention_kv_i8" |
             "csa_attention_kv_i8_i4" | "csa_attention_kv_i4"),
-        "mimo" | "mimo2" | "mimof" | "mimof2" | "mimop" | "mimop2" => {
-            ["full", "swa"].into_iter().any(|kind| {
-                let tags: &[&str] = if kind == "full" {
-                    &["_kvfp8", "_kv_i8", "_kv_i8_i4", "_kv_i4"]
-                } else { &["_kv_i8"] };
-                tags.iter().any(|tag| {
-                    stem == format!("{kind}_qkv_post{tag}")
-                        || [("decode", 64), ("prefill", 4096)].into_iter().any(|(route, rows)|
-                            stem == format!("{kind}_attention{tag}_{route}_m{rows}"))
-                })
-            })
-        }
+        "mimo" | "mimo2" | "mimof" | "mimof2" | "mimop" | "mimop2" => mimo_staged_kv_record(stem).is_some(),
         _ => false,
     }
 }
@@ -595,7 +599,10 @@ mod tests {
             }
             assert!(p3c_staged_kv_program(&format!("{family}_full_attention_kv_i8_i4_prefill_m4096")));
             assert!(p3c_staged_kv_program(&format!("{family}_full_attention_kvfp8_decode_m64")));
-            assert!(!p3c_staged_kv_program(&format!("{family}_swa_attention_kvfp8_decode_m64")));
+            for dormant in ["swa_attention_kvfp8_decode_m64", "full_attention_kv_i8_decode_m640",
+                "full_qkv_post_kv_i8_i4_extra", "full_attention_kv_i4_prefill_m64", "other_qkv_post_kv_i8"] {
+                assert!(!p3c_staged_kv_program(&format!("{family}_{dormant}")));
+            }
         }
         for family in ["step5", "step52"] {
             for stem in ["pack_int_kv_plane_i8", "pack_int_kv_plane_i4",

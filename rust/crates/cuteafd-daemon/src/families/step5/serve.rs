@@ -1409,17 +1409,28 @@ mod tests {
     fn packed_startup_catalogue_has_explicit_roles_and_rejects_new_programs() -> Result<()> {
         use crate::shared::prefill_packing::{validate_program_inventory, ProgramRows::*};
         for split in [false, true] {
-            let owned = packed_program_inventory(split, cuteafd_loader::plan::families::step5::DEFAULT_KV.into());
+            let default = Step5KvFormats::from(cuteafd_loader::plan::families::step5::DEFAULT_KV);
+            let owned = packed_program_inventory(split, default);
             let inventory = owned.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
             // Exporter namespace equality is exercised independently by test_step5_reference.py.
             assert_eq!(inventory.len(), if split { 104 } else { 52 });
             let mut required = inventory.iter().map(|(name, _)| *name).collect::<Vec<_>>();
-            // The optional K3 records can coexist in the shipping namespace.
-            // Only known, intentionally dormant records are exempted.
-            assert!(validate_program_inventory(required.iter().copied()
-                .chain(["step5_pack_int_kv_plane_i8", "step5_csa_attention_kv_i8_i4"])
-                .filter(|name| !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name)),
-                &inventory).is_ok());
+            let selected = ["step5_pack_int_kv_plane_i8", "step5_pack_int_kv_plane_i4",
+                "step5_swa_attention_kv_i8", "step5_csa_attention_kv_i8_i4"];
+            let unused = "step5_csa_attention_kv_i4";
+            assert!(validate_program_inventory(required.iter().copied().chain(selected).chain([unused])
+                .filter(|name| default.program_enabled(name)), &inventory).is_ok());
+            let mixed = Step5KvFormats { full: cuteafd_core::GqaPlaneServingLayout::I8I4,
+                sliding: cuteafd_core::GqaPlaneServingLayout::I8 };
+            let mixed_owned = packed_program_inventory(split, mixed);
+            let mixed_inventory = mixed_owned.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
+            let mut additions = selected.to_vec();
+            if split {
+                additions.extend(["step52_pack_int_kv_plane_i8", "step52_swa_attention_kv_i8"]);
+            }
+            assert!(validate_program_inventory(required.iter().copied().chain(additions.iter().copied()), &mixed_inventory).is_ok());
+            additions.push(unused);
+            assert!(validate_program_inventory(required.iter().copied().chain(additions), &mixed_inventory).is_err());
             required.push("step5_new_projection");
             assert!(validate_program_inventory(required, &inventory).is_err());
             assert!(validate_program_inventory(inventory.iter().skip(1).map(|(name, _)| *name), &inventory).is_err());
