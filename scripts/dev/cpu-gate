@@ -135,6 +135,7 @@ INSTALLED_PLANNERS = (
     'installed_glm_exlr8_min_max_plans_pass_launcher_worker_budget',
     'installed_example_deployments_publish_executable_prefill_shapes',
     'installed_release_matrix_recipe_ids_parse_from_checkpoint_headers',
+    'installed_k31_plans_are_unchanged_by_integer_record_exports',
 )
 MERGE_INSTALLED_PLANNERS = (
     'installed_mimo_min_onboarding_is_eligible',
@@ -144,6 +145,11 @@ MERGE_INSTALLED_PLANNERS = (
     'families::glm5::weights::inventory_tests::official_ml4_native_inventory_keeps_expert_package_refusal',
     'families::kimi_k3::admission::tests::k31_mla_and_index_cache_owners_reconcile_without_cross_cancellation',
     'families::kimi_k3::device::packing_inventory_tests::installed_kimi_programs_equal_runtime_required_packing_inventory',
+    'families::kimi_k3::device::packing_inventory_tests::installed_kimi_packing_is_unchanged_by_integer_record_exports',
+    'families::kimi_k3::records::tests::installed_kimi_launches_are_charged_the_same_with_integer_records_added',
+    'families::kimi_k3::records::tests::installed_kimi_record_programs_are_exactly_the_listed_ones',
+    'families::kimi_k3::startup::tests::installed_launches_are_charged_for_no_integer_record_program',
+    'plan::families::kimi::tests::installed_manifest_plans_are_unchanged_by_integer_record_exports',
     'families::kimi_k3::startup::tests::single_gpu_k31_startup_resolves_whole_kda_and_binds_state_owners',
     'plan::families::inkling2::tests::installed_native_measured_five_sparks_fit_with_exact_ledgers',
     'shared::experts::rtx::local_physical_tests::installed_glm_local_physical_equals_serving',
