@@ -863,17 +863,31 @@ fn uncovered_locks(entries: &[Entry], held: &[String]) -> Vec<&'static str> {
 /// A nested `hwlock.py` hold names its locks in CUTEAFD_HW_LOCKS_HELD. An inner
 /// ticket for a lock the hold does not cover queues behind tickets waiting on
 /// the outer hold itself and cannot be granted (#2364): fail at once instead.
-fn check_nested_holds(entries: &[Entry]) -> Result<()> {
-    let held: Vec<String> = std::env::var("CUTEAFD_HW_LOCKS_HELD").unwrap_or_default()
-        .split(',').filter(|s| !s.is_empty())
+fn normalized_parent_locks(compat: &str, peerswarm: &str) -> Vec<String> {
+    let mut held: Vec<String> = [compat, peerswarm].into_iter().flat_map(|csv| csv.split(','))
+        .map(str::trim).filter(|s| !s.is_empty())
         .map(|s| format!("{}.lock", s.trim_end_matches(".lock"))).collect();
+    held.sort();
+    held.dedup();
+    held
+}
+
+fn parent_locks() -> Vec<String> {
+    normalized_parent_locks(
+        &std::env::var("CUTEAFD_HW_LOCKS_HELD").unwrap_or_default(),
+        &std::env::var("PEERSWARM_LOCKS_HELD").unwrap_or_default(),
+    )
+}
+
+fn check_nested_holds(entries: &[Entry]) -> Result<()> {
+    let held = parent_locks();
     if held.is_empty() {
         return Ok(());
     }
     let missing = uncovered_locks(entries, &held);
     if !missing.is_empty() {
         let wanted: Vec<&str> = run_locks(entries).iter().map(|lock| lock.trim_end_matches(".lock")).collect();
-        bail!("nested resource lock: this run needs {missing:?} beyond CUTEAFD_HW_LOCKS_HELD={}; \
+        bail!("nested resource lock: this run needs {missing:?} beyond enclosing locks (CUTEAFD_HW_LOCKS_HELD/PEERSWARM_LOCKS_HELD)={}; \
                an inner ticket cannot be granted while the outer hold waits; \
                rerun under `peerswarm resource exec --locks {} -- ...`", held.join(","), wanted.join(","));
     }
@@ -917,96 +931,171 @@ fn discover_peerswarm() -> Option<(PathBuf, PathBuf)> {
     Some((bin, repo_root))
 }
 
+/// A PeerSwarm hold is atomic across its entire granted lock set. Keep it
+/// until the last entry using any of those locks completes.
+struct PsLease {
+    child: Child,
+    _ready_dir: tempfile::TempDir,
+    refs: HashMap<&'static str, usize>,
+}
+
+impl PsLease {
+    fn stderr_detail(&self) -> String {
+        // Resource hold emits a small terminal diagnostic. Keep it out of the
+        // scheduler's normal log (especially expected --wait 0 misses), but
+        // include a bounded tail when the hold fails unexpectedly.
+        let path = self._ready_dir.path().join("stderr.log");
+        let Ok(mut f) = File::open(path) else { return String::new(); };
+        use std::io::{Read, Seek, SeekFrom};
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = f.seek(SeekFrom::Start(len.saturating_sub(4096)));
+        let mut bytes = Vec::new();
+        let _ = f.take(4096).read_to_end(&mut bytes);
+        let detail = String::from_utf8_lossy(&bytes);
+        if detail.trim().is_empty() { String::new() } else { format!(": {}", detail.trim()) }
+    }
+}
+
+impl Drop for PsLease {
+    fn drop(&mut self) {
+        stop_ps_holder(&mut self.child);
+    }
+}
+
+/// Allow the holder to release its SQLite ticket on SIGTERM before reaping it.
+fn stop_ps_holder(child: &mut Child) {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    let _ = Command::new("/bin/kill").args(["-TERM", "--", &child.id().to_string()])
+        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Bounded shutdown of our own stuck child; stale tickets are reaped by
+    // PeerSwarm via its process-identity fence.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Resource leases this process holds, backed by PeerSwarm SQLite holds when
 /// available (falling back to flock files in isolated containers/tests).
 #[derive(Default)]
 struct Locks {
     held: HashMap<&'static str, (File, usize)>,
-    ps_holders: HashMap<&'static str, (std::process::Child, PathBuf, usize)>,
-}
-
-impl Drop for Locks {
-    fn drop(&mut self) {
-        for (_, (mut child, ready_dir, _)) in self.ps_holders.drain() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_dir_all(ready_dir);
-        }
-    }
+    ps_leases: Vec<PsLease>,
+    ps: Option<(PathBuf, PathBuf)>,
 }
 
 impl Locks {
-    /// Takes `names`, waiting in line via PeerSwarm's SQLite FIFO queue when
-    /// available (or flock fallback), when nothing of ours runs; with entries
-    /// running, only what is free now.
-    fn take(&mut self, names: &[&'static str], wait: bool, cancelled: &dyn Fn() -> Option<i32>) -> Result<bool> {
-        if !wait {
-            return self.try_take(names);
+    fn new() -> Self {
+        // Pin the scheduler backend for the run: disappearance of a previously
+        // discovered CLI is a launch error, never a switch to fallback locks.
+        Self { ps: discover_peerswarm(), ..Self::default() }
+    }
+
+    fn check_alive(&mut self) -> Result<()> {
+        for lease in &mut self.ps_leases {
+            if let Some(status) = lease.child.try_wait()? {
+                bail!("active peerswarm smoke resource hold exited ({status}); stopping run{}", lease.stderr_detail());
+            }
         }
-        let mut ordered: Vec<&'static str> = names.to_vec();
-        ordered.sort_by_key(|n| match *n {
-            "sparks.lock" => 0, "gpu0.lock" => 1, "gpu1.lock" => 2,
-            "rhea.lock" => 3, "moa.lock" => 4, _ => 5,
-        });
+        Ok(())
+    }
+
+    fn acquire_refs(&mut self, names: &[&'static str]) {
+        for name in names {
+            if let Some((_, count)) = self.held.get_mut(name) { *count += 1; }
+            for lease in &mut self.ps_leases {
+                if let Some(count) = lease.refs.get_mut(name) { *count += 1; }
+            }
+        }
+    }
+
+    /// Takes names through PeerSwarm whenever configured, even with an entry
+    /// already running. A zero-wait request still goes through the FIFO queue.
+    fn take(&mut self, names: &[&'static str], wait: bool, cancelled: &dyn Fn() -> Option<i32>) -> Result<bool> {
         let wait_secs = ["CUTEAFD_SMOKE_LOCK_WAIT_S", "CUTEAFD_HW_LOCK_WAIT_S"].iter()
             .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse().ok())).unwrap_or(21600u64);
-        let parent: Vec<String> = std::env::var("CUTEAFD_HW_LOCKS_HELD")
-            .or_else(|_| std::env::var("PEERSWARM_LOCKS_HELD"))
-            .unwrap_or_default()
-            .split(',').filter(|s| !s.is_empty()).map(|s| format!("{}.lock", s.trim_end_matches(".lock"))).collect();
-        let wanted: Vec<&'static str> = ordered.iter().copied()
-            .filter(|n| !self.held.contains_key(n) && !self.ps_holders.contains_key(n) && !parent.iter().any(|p| p == n))
+        let ps = self.ps.clone();
+        self.take_in(names, wait, wait_secs, cancelled, ps.as_ref(),
+            &expand("~/.cache/cuteafd"), &parent_locks())
+    }
+
+    fn take_in(
+        &mut self, names: &[&'static str], wait: bool, wait_secs: u64,
+        cancelled: &dyn Fn() -> Option<i32>, ps: Option<&(PathBuf, PathBuf)>,
+        dir: &Path, parent: &[String],
+    ) -> Result<bool> {
+        self.check_alive()?;
+        let mut wanted: Vec<&'static str> = names.iter().copied()
+            .filter(|n| !self.held.contains_key(n)
+                && !self.ps_leases.iter().any(|lease| lease.refs.contains_key(n))
+                && !parent.iter().any(|p| p == n))
             .collect();
+        wanted.sort_by_key(|n| SERVING_LOCK_ORDER.iter().position(|x| x == n).unwrap_or(usize::MAX));
+        wanted.dedup();
         if wanted.is_empty() {
-            for name in names {
-                if let Some((_, count)) = self.held.get_mut(name) { *count += 1; }
-                if let Some((_, _, count)) = self.ps_holders.get_mut(name) { *count += 1; }
-            }
+            self.acquire_refs(names);
             return Ok(true);
         }
-        if let Some((ps_bin, ps_root)) = discover_peerswarm() {
-            let lock_csv: String = wanted.iter().map(|n| n.trim_end_matches(".lock")).collect::<Vec<_>>().join(",");
-            let ready_dir = std::env::temp_dir().join(format!("cuteafd-smoke-lock-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
-            std::fs::create_dir_all(&ready_dir)?;
-            let ready_file = ready_dir.join("granted.json");
-            let mut child = Command::new(&ps_bin)
-                .args(["--root", &ps_root.display().to_string(), "resource", "hold",
-                       "--locks", &lock_csv, "--wait", &wait_secs.to_string(),
-                       "--owner", "cuteafd-bench-smoke",
-                       "--ready-file", &ready_file.display().to_string()])
-                .spawn()
+        if !parent.is_empty() {
+            bail!("nested resource lock: enclosing hold does not cover {wanted:?}");
+        }
+        if let Some((ps_bin, ps_root)) = ps {
+            if !self.held.is_empty() {
+                bail!("PeerSwarm became available while fallback smoke locks were held; refusing to mix backends");
+            }
+            let lock_csv = wanted.iter().map(|n| n.trim_end_matches(".lock")).collect::<Vec<_>>().join(",");
+            let ready_dir = tempfile::Builder::new().prefix("cuteafd-smoke-lock-").tempdir()?;
+            let ready_file = ready_dir.path().join("granted.json");
+            let stderr = File::create(ready_dir.path().join("stderr.log"))?;
+            let wait_secs = if wait { wait_secs } else { 0 };
+            let child = Command::new(ps_bin)
+                .arg("--root").arg(ps_root).args(["resource", "hold", "--locks", &lock_csv,
+                    "--wait", &wait_secs.to_string(), "--owner", "cuteafd-bench-smoke", "--ready-file"])
+                // The holder must survive a signal to the smoke process group
+                // until ServingCleanup has stopped the hardware it protects.
+                .arg(&ready_file).process_group(0).stderr(Stdio::from(stderr)).spawn()
                 .with_context(|| format!("spawning {} resource hold", ps_bin.display()))?;
-            let deadline = Instant::now() + Duration::from_secs(wait_secs + 5);
+            let mut lease = PsLease { child, _ready_dir: ready_dir,
+                refs: wanted.iter().map(|&name| (name, 0)).collect() };
+            let deadline = Instant::now() + Duration::from_secs(wait_secs.saturating_add(5));
             loop {
+                if let Some(sig) = cancelled() {
+                    return Err(Cancelled(sig).into());
+                }
+                if let Some(status) = lease.child.try_wait()? {
+                    // PeerSwarm's defined WAIT_TIMEOUT is 75. Other failures
+                    // are fatal, not an excuse to bypass the lease scheduler.
+                    if !wait && status.code() == Some(75) {
+                        return Ok(false);
+                    }
+                    bail!("peerswarm resource hold for {lock_csv} exited early ({status}){}", lease.stderr_detail());
+                }
                 if ready_file.is_file() {
                     break;
                 }
-                if let Some(sig) = cancelled() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_dir_all(&ready_dir);
-                    return Err(Cancelled(sig).into());
-                }
-                if let Some(status) = child.try_wait()? {
-                    let _ = std::fs::remove_dir_all(&ready_dir);
-                    bail!("peerswarm resource hold for {lock_csv} exited early ({status})");
-                }
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_dir_all(&ready_dir);
-                    bail!("timed out after {wait_secs} s waiting for peerswarm locks {lock_csv}");
+                    bail!("timed out after {wait_secs} s waiting for peerswarm locks {lock_csv}{}", lease.stderr_detail());
                 }
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(Duration::from_millis(25));
             }
-            // Anchor the child handle on the first lock name; remaining locks share its lifetime.
-            if let Some(&first) = wanted.first() {
-                self.ps_holders.insert(first, (child, ready_dir, names.len()));
-            }
+            self.ps_leases.push(lease);
+            self.acquire_refs(names);
             return Ok(true);
         }
-        let dir = expand("~/.cache/cuteafd");
-        std::fs::create_dir_all(&dir)?;
+        if !self.ps_leases.is_empty() {
+            bail!("PeerSwarm unavailable while smoke leases are held; refusing fallback locks");
+        }
+        if !wait {
+            return self.try_take_in(dir, names, &parent.join(","));
+        }
+        std::fs::create_dir_all(dir)?;
         let deadline = Instant::now() + Duration::from_secs(wait_secs);
         let ticket = if fair::inside_gate(&dir) { None } else { Some(fair::Ticket::take(&dir, &wanted)?) };
         loop {
@@ -1036,17 +1125,8 @@ impl Locks {
             std::thread::sleep(Duration::from_secs(2));
         }
         drop(ticket);
-        for name in names {
-            if let Some((_, count)) = self.held.get_mut(name) {
-                *count += 1;
-            }
-        }
+        self.acquire_refs(names);
         Ok(true)
-    }
-
-    fn try_take(&mut self, names: &[&'static str]) -> Result<bool> {
-        let parent = std::env::var("CUTEAFD_HW_LOCKS_HELD").unwrap_or_default();
-        self.try_take_in(&expand("~/.cache/cuteafd"), names, &parent)
     }
 
     fn try_take_in(&mut self, dir: &Path, names: &[&'static str], parent: &str) -> Result<bool> {
@@ -1093,21 +1173,13 @@ impl Locks {
                     let _ = file.unlock();
                 }
             }
-            let drop_ps = match self.ps_holders.get_mut(name) {
-                Some((_, _, count)) => {
+            for lease in &mut self.ps_leases {
+                if let Some(count) = lease.refs.get_mut(name) {
                     *count = count.saturating_sub(1);
-                    *count == 0
-                }
-                None => false,
-            };
-            if drop_ps {
-                if let Some((mut child, ready_dir, _)) = self.ps_holders.remove(name) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_dir_all(ready_dir);
                 }
             }
         }
+        self.ps_leases.retain(|lease| lease.refs.values().any(|&count| count != 0));
     }
 }
 
@@ -1284,7 +1356,7 @@ pub fn run(args: SmokeArgs) -> Result<()> {
     inflight.install()?;
     let mut queue: std::collections::VecDeque<Entry> = pending.into();
     let mut running: Vec<Entry> = Vec::new();
-    let mut locks = Locks::default();
+    let mut locks = Locks::new();
     let _cleanup = ServingCleanup(inflight.clone());
     let (done_tx, done_rx) = mpsc::channel::<(String, Outcome)>();
     let started = Instant::now();
@@ -1293,6 +1365,7 @@ pub fn run(args: SmokeArgs) -> Result<()> {
         if let Some(signal) = inflight.cancelled() {
             return cancel_run(&inflight, signal, &running, &mut state, &paths, &state_dir, &entries, &build, started);
         }
+        locks.check_alive()?;
         // Start whatever fits beside the running entries.
         let mut started_one = false;
         if running.len() < args.parallel.max(1) {
@@ -2233,6 +2306,130 @@ mod tests {
         parent.unlock().unwrap();
         drop(parent);
         assert!(check.try_lock().is_ok());
+    }
+
+    #[test]
+    fn parallel_smoke_uses_peerswarm_nonblocking_and_keeps_shared_lease() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let fake_bin = root.path().join("bin");
+        let legacy = root.path().join("legacy");
+        std::fs::create_dir(&fake_bin).unwrap();
+        std::fs::create_dir(&legacy).unwrap();
+        let ps_bin = fake_bin.join("peerswarm");
+        // A fixture CLI, injected as the discovered executable. No PATH/env
+        // mutation across concurrent tests and no real resource scheduler.
+        std::fs::write(&ps_bin, r#"#!/usr/bin/python3
+import os, pathlib, signal, sys, time
+root = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+def arg(key):
+    return args[args.index(key) + 1]
+locks, wait = arg('--locks'), arg('--wait')
+with (root / 'attempts').open('a') as f:
+    f.write(f'{locks} {wait}\n')
+with (root / 'groups').open('a') as f:
+    f.write(f'{os.getpid()} {os.getpgrp()}\n')
+if 'gpu1' in locks and (root / 'occupied').exists():
+    sys.stderr.write('fixture busy (expected to stay quiet)\n')
+    sys.exit(75)
+if (root / 'refused').exists():
+    sys.stderr.write('fixture nesting refused\n')
+    sys.exit(77)
+def stop(sig, frame):
+    with (root / 'released').open('a') as f:
+        f.write(locks + '\n')
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+pathlib.Path(arg('--ready-file')).write_text('{}')
+while True:
+    if (root / 'die').exists():
+        sys.stderr.write('fixture holder exited unexpectedly\n')
+        sys.exit(9)
+    time.sleep(0.1)
+"#).unwrap();
+        std::fs::set_permissions(&ps_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ps = (ps_bin, root.path().to_path_buf());
+        std::fs::write(fake_bin.join("occupied"), "").unwrap();
+        let free = File::options().create(true).append(true).open(legacy.join("gpu1.lock")).unwrap();
+        assert!(free.try_lock().is_ok(), "legacy gpu1 lock is free despite PeerSwarm occupancy");
+        free.unlock().unwrap();
+
+        let mut locks = Locks::default();
+        let a = ["sparks.lock", "gpu0.lock"];
+        let b = ["sparks.lock", "gpu1.lock"];
+        let attempt = |locks: &mut Locks, names: &[&'static str], wait| {
+            locks.take_in(names, wait, 5, &|| None, Some(&ps), &legacy, &[])
+        };
+        assert!(attempt(&mut locks, &a, true).unwrap());
+        assert_eq!(locks.ps_leases[0].refs["sparks.lock"], 1);
+        assert!(!attempt(&mut locks, &b, false).unwrap());
+        assert_eq!(locks.ps_leases.len(), 1);
+        assert_eq!(locks.ps_leases[0].refs["sparks.lock"], 1, "failed attempts do not borrow shared locks");
+        assert!(locks.held.is_empty(), "no fallback even though legacy file is free");
+
+        std::fs::remove_file(fake_bin.join("occupied")).unwrap();
+        assert!(attempt(&mut locks, &b, false).unwrap());
+        assert_eq!(locks.ps_leases[0].refs["sparks.lock"], 2);
+        assert_eq!(locks.ps_leases[1].refs["gpu1.lock"], 1);
+        assert_eq!(std::fs::read_to_string(fake_bin.join("attempts")).unwrap(),
+            "sparks,gpu0 5\ngpu1 0\ngpu1 0\n");
+        locks.release(&a);
+        assert_eq!(locks.ps_leases[0].refs["sparks.lock"], 1);
+        assert_eq!(locks.ps_leases[0].refs["gpu0.lock"], 0);
+        assert!(!fake_bin.join("released").exists(), "atomic shared hold still covers the second entry");
+        locks.release(&b);
+        assert!(locks.ps_leases.is_empty());
+        let mut released: Vec<String> = std::fs::read_to_string(fake_bin.join("released")).unwrap()
+            .lines().map(str::to_string).collect();
+        released.sort();
+        assert_eq!(released, ["gpu1", "sparks,gpu0"]);
+
+        std::fs::write(fake_bin.join("refused"), "").unwrap();
+        let err = attempt(&mut locks, &b, false).unwrap_err().to_string();
+        assert!(err.contains("fixture nesting refused"), "fatal holder diagnostics must be preserved: {err}");
+        assert!(locks.held.is_empty());
+        assert!(locks.ps_leases.is_empty());
+        std::fs::remove_file(fake_bin.join("refused")).unwrap();
+        assert!(attempt(&mut locks, &a, true).unwrap());
+        std::fs::write(fake_bin.join("die"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match locks.check_alive() {
+                Err(err) => {
+                    assert!(err.to_string().contains("fixture holder exited unexpectedly"));
+                    break;
+                }
+                Ok(()) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                Ok(()) => panic!("fixture holder did not exit"),
+            }
+        }
+        locks.release(&a);
+        assert!(locks.ps_leases.is_empty());
+        for line in std::fs::read_to_string(fake_bin.join("groups")).unwrap().lines() {
+            let mut ids = line.split_whitespace();
+            assert_eq!(ids.next(), ids.next(), "holder needs its own process group");
+        }
+    }
+
+    #[test]
+    fn smoke_parent_holds_normalize_both_schedulers() {
+        let parent = normalized_parent_locks("gpu1.lock,rhea", "rhea,moa,gpu1");
+        assert_eq!(parent, ["gpu1.lock", "moa.lock", "rhea.lock"]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut locks = Locks::default();
+        // Even if the discovery path is unavailable, an outer complete hold
+        // needs no new child or fallback file. An incomplete hold fails closed.
+        let missing_bin = (dir.path().join("missing-peerswarm"), dir.path().to_path_buf());
+        assert!(locks.take_in(&["gpu1.lock", "rhea.lock"], false, 0, &|| None,
+            Some(&missing_bin), dir.path(), &parent).unwrap());
+        assert!(locks.take_in(&["gpu0.lock", "gpu1.lock"], false, 0, &|| None,
+            Some(&missing_bin), dir.path(), &parent).is_err());
+        assert!(locks.take_in(&["gpu0.lock"], false, 0, &|| None,
+            Some(&missing_bin), dir.path(), &[]).is_err(),
+            "a missing discovered backend cannot fall back to flock");
+        assert!(locks.ps_leases.is_empty());
+        assert!(locks.held.is_empty());
     }
 
     #[test]
