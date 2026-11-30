@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import builtins
 import fcntl
-import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -14,14 +13,7 @@ import pytest
 # and its fair-queue tickets (hwq/) exclude the cluster's jobs. No test may touch
 # them (#1048: a script-test run held the real gpu1.lock while a hardware job
 # waited). Resolved at import, before any test can point HOME elsewhere.
-def _real_cache_root() -> Path:
-    spec = importlib.util.spec_from_file_location("cuteafd_paths_locks", Path(__file__).resolve().parents[1] / "lib/cuteafd_paths.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.cache_root()
-
-
-REAL_LOCK_DIR = _real_cache_root()
+REAL_LOCK_DIR = Path.home() / "Developer/cuteafd/peerswarm.state/caches"
 LOCK_DIR_ATTRIBUTES = ("LOCK_DIR", "LOCKS_DIR", "LOCK_ROOT")
 
 # Startup files a shell runs before its first command: every non-interactive bash runs

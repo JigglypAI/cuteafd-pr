@@ -649,9 +649,11 @@ fn expand(path: &str) -> PathBuf {
     }
 }
 
-/// The flock fallback's lock directory (and its `hwq/` fair queue): the cache root.
-fn flock_dir() -> Result<PathBuf> {
-    cuteafd_core::paths::cache_root().context("CuteAFD cache root unavailable (HOME unset)")
+/// The flock lock directory (and its `hwq/` fair queue): one fixed place per user,
+/// the same default as quantization's lease checks. Never `cache_root()`: runs with
+/// different `CUTEAFD_CACHE_ROOT` or `PEERSWARM_CACHES` must still exclude each other.
+fn flock_dir() -> PathBuf {
+    expand(&format!("~/{}", cuteafd_core::paths::HOME_CACHE_ROOT))
 }
 
 /// KEY=VALUE lines of a config file.
@@ -1028,7 +1030,7 @@ impl Locks {
             .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse().ok())).unwrap_or(21600u64);
         let ps = self.ps.clone();
         self.take_in(names, wait, wait_secs, cancelled, ps.as_ref(),
-            &flock_dir()?, &parent_locks())
+            &flock_dir(), &parent_locks())
     }
 
     fn take_in(
@@ -2288,6 +2290,30 @@ mod tests {
         Entry { name: name.into(), family: Some("glm5_flash".into()), gpus: Some(gpus.to_vec()),
             sparks: Some(sparks.iter().map(|s| s.to_string()).collect()),
             set: [("ADDR".to_string(), format!("0.0.0.0:{port}"))].into(), ..Entry::default() }
+    }
+
+    #[test]
+    fn cache_overrides_cannot_move_the_lock_directory() {
+        // quantization/core_launch.py and glm5/core_k6/launch.py default to the same path.
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        assert_eq!(flock_dir(), home.join("Developer/cuteafd/peerswarm.state/caches"));
+        // Set the overrides only in a child: other tests read this process's environment.
+        const CHILD: &str = "CUTEAFD_TEST_LOCK_DIR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return;
+        }
+        let elsewhere = tempfile::tempdir().unwrap();
+        let name = std::thread::current().name().unwrap().to_string();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", &name, "--nocapture"]).env(CHILD, "1");
+        for key in ["CUTEAFD_CACHE_ROOT", "PEERSWARM_CACHES", "CUTEAFD_BUILD_ROOT", "PEERSWARM_ROOT"] {
+            child.env(key, elsewhere.path());
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // `1 passed`: a name that matched nothing would also exit 0.
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]
