@@ -6,8 +6,12 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 
 import pytest
 
@@ -20,13 +24,18 @@ from scripts.corpus.long_context_bank import (
     scan_text_for_privacy_and_secrets,
     scan_text_for_secrets,
 )
+from scripts.corpus import long_context_harness
 from scripts.corpus.long_context_harness import (
+    SANDBOX_TOOLS_ROOT,
+    SandboxToolError,
     WorkspaceSandbox,
     _extract_sse_reasoning_delta,
     build_cli_bwrap_argv,
     check_trace_quality,
     cut_at_message_boundary,
     ephemeral_cli_cred_dir,
+    sandbox_tool_argv,
+    select_host_tools,
 )
 from scripts.corpus.long_context_specs import (
     CASES,
@@ -364,6 +373,7 @@ def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
     import socket
 
     sb = WorkspaceSandbox(tmp_path / "cli_sb")
+    login_home = _fake_login_home(tmp_path / "login_home")  # never the real login
     pw = pwd.getpwuid(os.getuid())
     home = pw.pw_dir
     real_user = pw.pw_name
@@ -379,7 +389,7 @@ def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
         "id && hostname && ls -la && echo EPHEMERAL_ISOLATED_OK"
     )
     for cli_kind in ("codex", "claude"):
-        with ephemeral_cli_cred_dir(sb.root, cli_kind) as cred_dir:
+        with ephemeral_cli_cred_dir(sb.root, cli_kind, host_home=login_home) as cred_dir:
             assert cred_dir.is_dir()
             names = {p.name for p in cred_dir.iterdir()}
             if cli_kind == "codex":
@@ -403,3 +413,530 @@ def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
             assert vproc.returncode == 0, f"{cli_kind} --version inside bwrap failed: {vproc.stderr}"
         # After context exit, ephemeral credential directory must be completely deleted
         assert not cred_dir.exists()
+
+
+FAKE_SECRET = "FAKE-PRIVATE-VALUE"
+needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None, reason="needs bubblewrap")
+
+
+def _write(path: Path, text: str, mode: int = 0o644) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(mode)
+    return path
+
+
+def _fake_native(path: Path, marker: str) -> Path:
+    """A native executable (sh) that can tell which copy it is: `node script` runs the script."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(Path(os.path.realpath("/bin/sh")).read_bytes() + f"\n{marker}".encode())
+    path.chmod(0o755)
+    return path
+
+
+CLI_SCRIPT = '#!/usr/bin/env node\necho "cli={marker} node=$(tail -n1 /proc/$$/exe)"\n'
+
+
+def _fake_nvm(home: Path, version: str) -> Path:
+    """An nvm prefix with node, codex, npm and another global package, all with private config."""
+    prefix = home / ".nvm/versions/node" / version
+    _fake_native(prefix / "bin/node", f"nvm-{version}")
+    modules = prefix / "lib/node_modules"
+    _write(modules / "@openai/codex/bin/codex.js", CLI_SCRIPT.format(marker=f"nvm-{version}"), 0o755)
+    (prefix / "bin/codex").symlink_to("../lib/node_modules/@openai/codex/bin/codex.js")
+    for private in (prefix / "etc/npmrc", modules / "npm/.npmrc", modules / "other/.npmrc", home / ".npmrc"):
+        _write(private, FAKE_SECRET)
+    return prefix
+
+
+def _fake_rustup(home: Path, toolchain: str = "stable-fake") -> tuple[Path, Path]:
+    """rustup proxies in ~/.cargo/bin and the toolchain they stand for."""
+    root = home / ".rustup/toolchains" / toolchain
+    for tool in ("rustc", "rustdoc", "cargo-clippy"):
+        _write(root / "bin" / tool, f"#!/bin/sh\necho {tool}={toolchain}\n", 0o755)
+    _write(root / "bin/cargo", f"#!/bin/sh\necho cargo={toolchain}\nrustc\nrustdoc\ncargo-clippy\n", 0o755)
+    _write(root / "lib/librustc.so", "library\n")
+    for private in ("etc/config", "share/notes", "lib/rustlib/.cargo/credentials.toml", "lib/rustlib/a/b/.npmrc"):
+        _write(root / private, FAKE_SECRET)
+    proxies = home / ".cargo/bin"
+    _write(proxies / "rustup", f'#!/bin/sh\n[ "$1" = which ] && echo "{root}/bin/$2"\n', 0o755)
+    for tool in ("rustc", "cargo", "rustdoc"):
+        (proxies / tool).symlink_to("rustup")
+    return root, proxies
+
+
+def _run_in_tools_sandbox(tool_argv: list[str], command: str, system: Path | None = None) -> str:
+    argv = ["bwrap", "--unshare-all", "--die-with-parent", "--clearenv"]
+    for root in ("/usr", "/bin", "/lib", "/lib64"):
+        if Path(root).exists():
+            argv += ["--ro-bind", root, root]
+    path = f"{SANDBOX_TOOLS_ROOT}/bin:/usr/bin:/bin"
+    if system is not None:
+        argv += ["--ro-bind", str(system), str(system)]
+        path = f"{SANDBOX_TOOLS_ROOT}/bin:{system}/bin:/usr/bin:/bin"
+    argv += ["--proc", "/proc", "--dev", "/dev", *tool_argv, "--setenv", "PATH", path]
+    proc = subprocess.run(
+        [*argv, "--", "/bin/bash", "-c", command],
+        env={}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return proc.stdout
+
+
+# Lists what is exposed, then fails if the fake secret can be read anywhere in it.
+SCAN = f"find {SANDBOX_TOOLS_ROOT} -type f; ! grep -rasq {FAKE_SECRET} {SANDBOX_TOOLS_ROOT}"
+
+
+@needs_bwrap
+def test_sandbox_tools_expose_only_node_and_the_cli_package(tmp_path):
+    home = tmp_path / "home/someone"
+    prefix = _fake_nvm(home, "v1.0.0")
+    selected = select_host_tools(("node", "codex", "missing"), home=home, host_path=f"{prefix}/bin")
+    argv = sandbox_tool_argv(selected, home=home)
+    package = f"{SANDBOX_TOOLS_ROOT}/lib/node_modules/@openai/codex"
+    assert argv == [
+        "--tmpfs", SANDBOX_TOOLS_ROOT,
+        "--ro-bind", str(prefix / "bin/node"), f"{SANDBOX_TOOLS_ROOT}/bin/node",
+        "--ro-bind", str(prefix / "lib/node_modules/@openai/codex"), package,
+        "--symlink", f"{package}/bin/codex.js", f"{SANDBOX_TOOLS_ROOT}/bin/codex",
+        "--remount-ro", SANDBOX_TOOLS_ROOT,
+    ]
+    # A package installed later stays out of view too.
+    _write(prefix / "lib/node_modules/later/.npmrc", FAKE_SECRET)
+    read_only = " && ".join(
+        f"! touch {d}/x 2>/dev/null" for d in (package, SANDBOX_TOOLS_ROOT, f"{SANDBOX_TOOLS_ROOT}/bin")
+    )
+    out = _run_in_tools_sandbox(argv, f"test ! -e {home} && {read_only} && {SCAN}")
+    assert sorted(out.split()) == [f"{SANDBOX_TOOLS_ROOT}/bin/node", f"{package}/bin/codex.js"]
+
+
+@needs_bwrap
+def test_sandbox_tools_hide_private_config_at_any_depth_and_through_links(tmp_path):
+    home = tmp_path / "home"
+    prefix = _fake_nvm(home, "v1.0.0")
+    toolchain, proxies = _fake_rustup(home)
+    package = prefix / "lib/node_modules/@openai/codex"
+    for private in (
+        ".npmrc", "node_modules/dep/.npmrc", "node_modules/dep/deep/er/.env.local",
+        "node_modules/dep/etc/npmrc", "node_modules/dep/.Codex/history.txt", "a/b/c/d/.npmrc",
+        "plain/linked.txt", "plain/linked-dir/inner/settings.txt",
+    ):
+        _write(package / private, FAKE_SECRET)
+    (package / ".netrc").symlink_to("plain/linked.txt")
+    (package / "a/.config").symlink_to("../plain/linked-dir")
+    (package / "harmless-name").symlink_to("a/b/c/d/.npmrc")
+    (package / "linkdir").symlink_to("a/b")
+    os.link(package / ".npmrc", package / "plain/hard-linked.txt")
+    (package / ".pypirc").symlink_to("does-not-exist")
+    # A private link in one tree to an ordinary file in another.
+    _write(toolchain / "lib/ordinary.txt", FAKE_SECRET)
+    (package / "npmrc").symlink_to(toolchain / "lib/ordinary.txt")
+    _write(package / "sdk/credentials/chain.js", "code\n")
+
+    selected = select_host_tools(
+        ("node", "codex", "rustc", "cargo"), home=home, host_path=f"{prefix}/bin:{proxies}:/usr/bin:/bin"
+    )
+    check = (
+        f"cat {SANDBOX_TOOLS_ROOT}/lib/node_modules/@openai/codex/sdk/credentials/chain.js && "
+        f"test -e {SANDBOX_TOOLS_ROOT}/rust/lib/librustc.so && "
+        f"test ! -e {SANDBOX_TOOLS_ROOT}/rust/etc && test ! -e {SANDBOX_TOOLS_ROOT}/rust/share && "
+        "codex >/dev/null && "
+    )
+    out = _run_in_tools_sandbox(sandbox_tool_argv(selected, home=home), check + SCAN)
+    assert out.startswith("code\n")
+    # Config added between launches, with the same selection, is hidden at the next launch.
+    _write(package / "node_modules/new-dep/.npmrc", FAKE_SECRET)
+    _write(toolchain / "lib/new/.npmrc", FAKE_SECRET)
+    _run_in_tools_sandbox(sandbox_tool_argv(selected, home=home), check + SCAN)
+
+
+def test_sandbox_tools_refuse_what_cannot_be_hidden(tmp_path):
+    home = tmp_path / "home"
+    prefix = _fake_nvm(home, "v1.0.0")
+    package = prefix / "lib/node_modules/@openai/codex"
+    selected = select_host_tools(("node", "codex"), home=home, host_path=f"{prefix}/bin")
+
+    link = package / "deep/.npmrc"
+    link.parent.mkdir()
+    for target, reason in ((home / ".npmrc", "outside"), (package, "outside"), (link, "cannot check")):
+        link.symlink_to(target)
+        with pytest.raises(SandboxToolError, match=reason):
+            sandbox_tool_argv(selected, home=home)
+        link.unlink()
+
+    if os.getuid() != 0:
+        link.parent.chmod(0)
+        try:
+            with pytest.raises(SandboxToolError, match="cannot check"):
+                sandbox_tool_argv(selected, home=home)
+        finally:
+            link.parent.chmod(0o755)
+
+    # A bound tree that is itself a link would expose whatever it points to.
+    toolchain, proxies = _fake_rustup(home)
+    rust = select_host_tools(("rustc",), home=home, host_path=f"{proxies}:/usr/bin:/bin")
+    (toolchain / "lib").rename(toolchain / "moved")
+    (toolchain / "lib").symlink_to(home)
+    with pytest.raises(SandboxToolError, match="link to another directory"):
+        sandbox_tool_argv(rust, home=home)
+
+
+@pytest.mark.parametrize("error", [SandboxToolError("cannot hide it"), PermissionError("unreadable")])
+def test_run_shell_refusal_is_not_returned_as_tool_output(tmp_path, monkeypatch, error):
+    def refuse(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(long_context_harness, "sandbox_tool_argv", refuse)
+    with pytest.raises(SandboxToolError):
+        WorkspaceSandbox(tmp_path / "sb").execute_tool("run_shell", {"command": "true"})
+
+
+@needs_bwrap
+@pytest.mark.parametrize(
+    ("node_from", "cli_from"),
+    [("v1.0.0", "v1.0.0"), ("v1.0.0", "v2.0.0"), ("v2.0.0", "v1.0.0"), ("v1.0.0", "brew"), ("brew", "v1.0.0"), ("brew", "brew")],
+)
+def test_sandbox_runs_the_exact_node_and_cli_the_host_selects(tmp_path, monkeypatch, node_from, cli_from):
+    """Every install has both tools, so any wrong lookup order would run a different copy."""
+    home, brew = tmp_path / "home", tmp_path / "brew"
+    installs = {version: _fake_nvm(home, version) for version in ("v1.0.0", "v2.0.0")}
+    _fake_native(brew / "Cellar/node/bin/node", "brew")
+    _write(brew / "lib/node_modules/@openai/codex/bin/codex.js", CLI_SCRIPT.format(marker="brew"), 0o755)
+    (brew / "bin").mkdir()
+    (brew / "bin/node").symlink_to("../Cellar/node/bin/node")
+    (brew / "bin/codex").symlink_to("../lib/node_modules/@openai/codex/bin/codex.js")
+    installs["brew"] = brew
+    monkeypatch.setattr(
+        long_context_harness, "_SANDBOX_SYSTEM_ROOTS", ("/usr", "/bin", "/lib", "/lib64", str(brew))
+    )
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    (shims / "node").symlink_to(installs[node_from] / "bin/node")
+    (shims / "codex").symlink_to(installs[cli_from] / "bin/codex")
+    selected = select_host_tools(("node", "codex"), home=home, host_path=f"{shims}:{brew}/bin:/usr/bin:/bin")
+
+    label = {"v1.0.0": "nvm-v1.0.0", "v2.0.0": "nvm-v2.0.0", "brew": "brew"}
+    child = r"printf '#!/usr/bin/env node\ntail -n1 /proc/$$/exe; echo\n' > /dev/shm/c; chmod +x /dev/shm/c"
+    out = _run_in_tools_sandbox(
+        sandbox_tool_argv(selected, home=home),
+        f"{SANDBOX_TOOLS_ROOT}/bin/codex; codex; {child}; /dev/shm/c; bash -c /dev/shm/c; "
+        "node -c 'tail -n1 /proc/$$/exe; echo'",
+        system=brew,
+    )
+    cli = f"cli={label[cli_from]} node={label[node_from]}"
+    assert out.split("\n")[:-1] == [cli, cli, *[label[node_from]] * 3]
+
+
+@needs_bwrap
+def test_sandbox_rust_tools_and_their_children_use_the_rustup_toolchain(tmp_path, monkeypatch):
+    home, decoy = tmp_path / "home", tmp_path / "decoy"
+    _, proxies = _fake_rustup(home)
+    for tool in ("rustc", "cargo", "rustdoc", "cargo-clippy"):
+        _write(decoy / "bin" / tool, "#!/bin/sh\necho wrong\n", 0o755)
+    host_path = f"{proxies}:{decoy}/bin:/usr/bin:/bin"
+    selected = select_host_tools(("rustc", "cargo", "rustdoc"), home=home, host_path=host_path)
+    out = _run_in_tools_sandbox(sandbox_tool_argv(selected, home=home), "rustc; cargo", system=decoy)
+    tools = ("rustc", "cargo", "rustc", "rustdoc", "cargo-clippy")
+    assert out.split() == [f"{tool}=stable-fake" for tool in tools]
+
+    # cargo from rustup with rustc from elsewhere would mix toolchains in child processes.
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    (mixed / "rustc").symlink_to(decoy / "bin/rustc")
+    with pytest.raises(SandboxToolError, match="different installs"):
+        select_host_tools(("rustc", "cargo"), home=home, host_path=f"{mixed}:{host_path}")
+    # A proxy that cannot name its toolchain never falls back to another copy.
+    _write(proxies / "rustup", "#!/bin/sh\nexit 1\n", 0o755)
+    with pytest.raises(SandboxToolError, match="rustup cannot resolve"):
+        select_host_tools(("rustc",), home=home, host_path=host_path)
+
+
+def test_sandbox_tools_refuse_unsupported_installs(tmp_path):
+    home = tmp_path / "home"
+    prefix = _fake_nvm(home, "v1.0.0")
+    bin_dir = home / ".local/bin"
+
+    def offer(*tools):
+        selected = select_host_tools(tools, home=home, host_path=f"{bin_dir}:{prefix}/bin")
+        return sandbox_tool_argv(selected, home=home)
+
+    # A native CLI outside nvm (such as bun's claude) is the host's choice: that file only.
+    claude = _fake_native(home / ".bun/install/claude", "bun")
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "claude").symlink_to(claude)
+    assert offer("claude")[2:-2] == ["--ro-bind", str(claude), f"{SANDBOX_TOOLS_ROOT}/bin/claude"]
+
+    # A wrapper in $HOME is not swapped for the nvm codex behind it.
+    _write(bin_dir / "codex", "#!/bin/sh\nexec real-codex\n", 0o755)
+    with pytest.raises(SandboxToolError, match="unsupported install"):
+        offer("node", "codex")
+    (bin_dir / "codex").unlink()
+    with pytest.raises(SandboxToolError, match="runs on node"):
+        offer("codex")  # no node selected for its #! line
+    codex = prefix / "lib/node_modules/@openai/codex/bin/codex.js"
+    for line, reason in (
+        ("#!/usr/bin/env bun", "runs on bun"), (f"#!{prefix}/bin/node", "interpreter"), ("text", "neither"),
+    ):
+        _write(codex, line + "\n", 0o755)
+        with pytest.raises(SandboxToolError, match=reason):
+            offer("node", "codex")
+    _fake_native(bin_dir / "go", "go")  # needs its GOROOT, so one file is not enough
+    with pytest.raises(SandboxToolError, match="unsupported install"):
+        offer("go")
+
+
+@needs_bwrap
+def test_cli_sandbox_starts_the_selected_cli_by_full_path(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    prefix = _fake_nvm(home, "v1.0.0")
+    monkeypatch.setenv("PATH", f"{prefix}/bin:/usr/bin:/bin")
+    sb = WorkspaceSandbox(tmp_path / "sb")
+    cred_dir = tmp_path / "login/cred"
+    cred_dir.mkdir(parents=True)
+    kwargs = {"sandbox_root": sb.root, "cred_dir": cred_dir, "host_home": home}
+    cmd = build_cli_bwrap_argv(cli_kind="codex", inner_cmd=["codex", "exec"], **kwargs)
+    assert cmd[cmd.index("--") + 1 :] == [f"{SANDBOX_TOOLS_ROOT}/bin/codex", "exec"]
+    proc = subprocess.run(cmd, env={}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    assert (proc.returncode, proc.stdout) == (0, "cli=nvm-v1.0.0 node=nvm-v1.0.0\n"), proc.stderr
+    with pytest.raises(SandboxToolError, match="claude is not on the host PATH"):
+        build_cli_bwrap_argv(cli_kind="claude", inner_cmd=["claude"], **kwargs)
+
+
+def _fake_login_home(home: Path) -> Path:
+    for name in (".codex/auth.json", ".claude/.credentials.json"):
+        _write(home / name, FAKE_SECRET, 0o600)
+    return home
+
+
+def _fake_cli_home(tmp_path: Path, monkeypatch) -> Path:
+    """A fake home with fake logins and the only node, codex and claude on PATH."""
+    home = _fake_login_home(tmp_path / "home")
+    prefix = _fake_nvm(home, "v1.0.0")
+    _fake_native(prefix / "bin/claude", "claude")
+    monkeypatch.setenv("PATH", f"{prefix}/bin:/usr/bin:/bin")
+    return home
+
+
+def _run_cli_sandbox(sb, cred_dir: Path, kind: str, home: Path, command: str) -> str:
+    cmd = build_cli_bwrap_argv(
+        sandbox_root=sb.root, cred_dir=cred_dir, cli_kind=kind,
+        inner_cmd=["/bin/bash", "-c", command], host_home=home,
+    )
+    proc = subprocess.run(cmd, env={}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+@needs_bwrap
+@pytest.mark.parametrize("kind", ["codex", "claude"])
+def test_login_directory_stays_the_same_between_prompts(tmp_path, monkeypatch, kind):
+    home = _fake_cli_home(tmp_path, monkeypatch)
+    outside = _write(tmp_path / "outside/host.txt", "HOST-DATA").parent
+    sb = WorkspaceSandbox(tmp_path / "sb")
+    with ephemeral_cli_cred_dir(sb.root, kind, host_home=home) as cred_dir:
+        inside, mounted = f"/sandbox/.ephemeral_cred_{kind}", f"/sandbox_cred/{kind}"
+        _run_cli_sandbox(
+            sb, cred_dir, kind, home,
+            f"mv {inside} /sandbox/moved; ln -sn {outside} {inside}; "
+            f"mv -T {mounted} /sandbox_cred/moved; true",
+        )
+        out = _run_cli_sandbox(
+            sb, cred_dir, kind, home, f"cat {mounted}/host.txt; echo x > {mounted}/new.txt; true"
+        )
+        assert "HOST-DATA" not in out
+        assert [p.name for p in outside.iterdir()] == ["host.txt"]
+        assert (cred_dir / "new.txt").is_file()
+        assert not cred_dir.resolve().is_relative_to(sb.root)
+        for directory in (cred_dir, cred_dir.parent):
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert not cred_dir.parent.exists()
+    assert not [p for p in sb.root.rglob("*") if p.name in ("auth.json", ".credentials.json")]
+    monkeypatch.setattr(long_context_harness.tempfile, "mkdtemp", lambda **_: str(sb.work_dir))
+    with pytest.raises(SandboxToolError, match="inside the sandbox root"):
+        with ephemeral_cli_cred_dir(sb.root, kind, host_home=home):
+            pass
+
+
+@needs_bwrap
+@pytest.mark.parametrize("planted", ["directory", "files"])
+@pytest.mark.parametrize("kind", ["run_shell", "codex", "claude"])
+def test_generated_etc_files_never_follow_sandbox_links(tmp_path, monkeypatch, kind, planted):
+    home = _fake_cli_home(tmp_path, monkeypatch)
+    names = ("passwd", "group", "hostname", "hosts")
+    outside = tmp_path / "outside"
+    for name in names:
+        _write(outside / name, f"original {name}")
+    sb = WorkspaceSandbox(tmp_path / "sb")
+    cred_dir = tmp_path / "login/cred"
+    cred_dir.mkdir(parents=True)
+
+    def launch(command):
+        if kind == "run_shell":
+            return sb.execute_tool("run_shell", {"command": command})
+        return _run_cli_sandbox(sb, cred_dir, kind, home, command)
+
+    if planted == "directory":
+        plant = f"mv /sandbox/.sandbox_etc /sandbox/moved; ln -s {outside} /sandbox/.sandbox_etc; true"
+    else:
+        plant = "mkdir -p /sandbox/.sandbox_etc; " + "; ".join(
+            f"ln -sf {outside / name} /sandbox/.sandbox_etc/{name}" for name in names
+        )
+    launch(plant)
+    etc = sb.root / ".sandbox_etc"
+    assert (etc if planted == "directory" else etc / "passwd").is_symlink()
+    for _ in range(2):
+        out = launch("cat /etc/passwd; echo x 2>/dev/null >> /etc/passwd || echo read-only")
+        assert "Sandbox User" in out and "read-only" in out
+    assert {p.name: p.read_text() for p in outside.iterdir()} == {n: f"original {n}" for n in names}
+
+
+def test_login_copy_cleanup_fixes_permissions_or_stops(tmp_path, monkeypatch):
+    home = _fake_login_home(tmp_path / "home")
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o500)
+    sb = WorkspaceSandbox(tmp_path / "sb")
+    with ephemeral_cli_cred_dir(sb.root, "codex", host_home=home) as cred_dir:
+        locked = cred_dir / "a/locked"
+        locked.mkdir(parents=True)
+        (cred_dir / "auth.json").rename(locked / "auth.json")
+        (cred_dir / "a/link").symlink_to(outside)
+        for directory in (locked, cred_dir / "a", cred_dir):
+            directory.chmod(0)
+    assert not cred_dir.parent.exists()
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o500
+
+    def fail(*args, **kwargs):
+        raise OSError(f"cannot remove auth.json {FAKE_SECRET}")
+
+    with monkeypatch.context() as patch, pytest.raises(SandboxToolError) as caught:
+        with ephemeral_cli_cred_dir(sb.root, "codex", host_home=home) as cred_dir:
+            patch.setattr(long_context_harness.shutil, "rmtree", fail)
+    assert str(caught.value) == f"could not remove the login copy: {cred_dir.parent}"
+    assert caught.value.__suppress_context__
+    shutil.rmtree(cred_dir.parent)
+
+
+def test_file_tools_refuse_special_files_and_hide_host_paths(tmp_path):
+    sb = WorkspaceSandbox(tmp_path / "sb")
+    fifo = sb.work_dir / "pipe"
+    os.mkfifo(fifo)
+    results = []
+
+    def call_tools():
+        results.append(sb.execute_tool("read_file", {"path": "pipe"}))
+        results.append(sb.execute_tool("write_file", {"path": "pipe", "content": "x"}))
+        results.append(sb.execute_tool("edit_file", {"path": "pipe", "target": "a", "replacement": "b"}))
+
+    thread = threading.Thread(target=call_tools, daemon=True)
+    thread.start()
+    thread.join(5)
+    assert len(results) == 3 and all(r.startswith("Error") for r in results)
+    # A FIFO that replaces the file after the check does not block, even with a reader.
+    with pytest.raises(OSError):
+        long_context_harness._regular_file(str(fifo), os.O_WRONLY)
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    with pytest.raises(ValueError, match="not a regular file"):
+        long_context_harness._regular_file(str(fifo), os.O_WRONLY)
+    os.close(reader)
+    outside = _write(tmp_path / "outside.txt", "HOST-DATA")
+    (sb.work_dir / "link").symlink_to(outside)
+    with pytest.raises(OSError):
+        long_context_harness._regular_file(str(sb.work_dir / "link"), os.O_RDONLY)
+    sb.execute_tool("write_file", {"path": "sub/real.txt", "content": "a\n"})
+    assert sb.execute_tool("list_files", {}) == "sub/\nsub/real.txt (2 bytes)"
+    assert sb.execute_tool("edit_file", {"path": "sub/real.txt", "target": "a", "replacement": "b"}).startswith("Edited")
+    assert sb.execute_tool("read_file", {"path": "sub/real.txt"}) == "1: b"
+    error = sb.execute_tool("write_file", {"path": "sub", "content": "x"})
+    assert error.startswith("Error") and str(tmp_path) not in error
+
+
+@pytest.fixture
+def safe_tmp(monkeypatch):
+    """A folder whose parents are safe, unlike some TMPDIRs, with its own private base."""
+    with tempfile.TemporaryDirectory(prefix="cuteafd-test-", dir="/tmp") as path:
+        monkeypatch.setattr(long_context_harness, "_PRIVATE_BASE", Path(path) / "private")
+        long_context_harness._neutral_etc.cache_clear()
+        yield Path(path)
+        long_context_harness._neutral_etc.cache_clear()
+
+
+@pytest.mark.parametrize("kind", ["run_shell", "codex", "claude"])
+def test_launch_refuses_mounts_that_show_a_private_folder(safe_tmp, monkeypatch, kind):
+    home = _fake_cli_home(safe_tmp, monkeypatch)
+    base = long_context_harness._PRIVATE_BASE
+    sb = WorkspaceSandbox(safe_tmp / "sb")
+    sb.root.chmod(0o755)  # a safe parent, so only the mount check can refuse a base inside it
+    real_tool_argv, extra = long_context_harness.sandbox_tool_argv, []
+    monkeypatch.setattr(
+        long_context_harness, "sandbox_tool_argv", lambda *a, **k: [*real_tool_argv(*a, **k), *extra]
+    )
+    cli = "codex" if kind == "run_shell" else kind
+    with ephemeral_cli_cred_dir(sb.root, cli, host_home=home) as cred_dir:
+        def launch():
+            if kind == "run_shell":
+                return sb.bwrap_argv(["true"])
+            return build_cli_bwrap_argv(
+                sandbox_root=sb.root, cred_dir=cred_dir, cli_kind=kind, inner_cmd=["true"], host_home=home
+            )
+
+        def refused(*mount, match="would show a private folder"):
+            extra[:] = mount
+            with pytest.raises(SandboxToolError, match=match):
+                launch()
+            if kind == "run_shell":
+                with pytest.raises(SandboxToolError, match=match):
+                    sb.execute_tool("run_shell", {"command": "true"})
+            extra.clear()
+
+        launch()  # a normal layout passes and caches the generated files
+        etc = long_context_harness._neutral_etc("/sandbox/.sandbox_home" if kind == "run_shell" else "/sandbox_home")
+        link = safe_tmp / "link"
+        link.symlink_to(safe_tmp)
+        for option in ("--bind", "--ro-bind"):
+            for source in (safe_tmp, link, base, etc, etc / "passwd", cred_dir.parent, cred_dir):
+                refused(option, str(source), "/opt/extra")
+        refused("--dev-bind", "/dev", "/dev", match="unknown bwrap option")
+        launch()  # the same cached files pass again without the extra mount
+
+        # The whole base inside the writable workspace.
+        monkeypatch.setattr(long_context_harness, "_PRIVATE_BASE", sb.root / "private")
+        refused()
+        long_context_harness._neutral_etc.cache_clear()
+        refused()
+        monkeypatch.setattr(long_context_harness, "_PRIVATE_BASE", base)
+        long_context_harness._neutral_etc.cache_clear()
+
+        if kind != "run_shell":
+            cred_dir.rename(cred_dir.with_name("moved"))
+            cred_dir.symlink_to(safe_tmp)
+            refused(match="through a link")
+            cred_dir.unlink()
+
+
+def test_private_base_must_be_safe(safe_tmp, monkeypatch):
+    base = long_context_harness._private_base()
+    assert stat.S_IMODE(base.stat().st_mode) == 0o700
+    monkeypatch.setenv("TMPDIR", str(safe_tmp / "elsewhere"))
+    assert long_context_harness._private_base() == base
+
+    def refused(path):
+        monkeypatch.setattr(long_context_harness, "_PRIVATE_BASE", path)
+        with pytest.raises(SandboxToolError, match="private folder"):
+            long_context_harness._private_base()
+
+    base.chmod(0o770)
+    refused(base)
+    base.chmod(0o700)
+    (safe_tmp / "link").symlink_to(base)
+    refused(safe_tmp / "link")
+    refused(safe_tmp / "link/below")
+    shared = safe_tmp / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    refused(shared / "base")
+    assert not (shared / "base").exists()
+    shared.chmod(0o1777)
+    monkeypatch.setattr(long_context_harness, "_PRIVATE_BASE", shared / "base")
+    assert long_context_harness._private_base() == shared / "base"
+    refused(_write(safe_tmp / "file", ""))
+    refused(safe_tmp / "missing/base")

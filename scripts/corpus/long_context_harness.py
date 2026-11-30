@@ -19,8 +19,10 @@ Security, privacy, and provenance guarantees:
 """
 from __future__ import annotations
 
+import atexit
 from contextlib import contextmanager
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -30,7 +32,9 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -130,6 +134,352 @@ AGENTIC_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+# Host tools appear under this neutral root; only <root>/bin goes in front of the system PATH.
+SANDBOX_TOOLS_ROOT = "/opt/sandbox-tools"
+SANDBOX_SYSTEM_PATH = "/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
+SANDBOX_PATH = f"{SANDBOX_TOOLS_ROOT}/bin:{SANDBOX_SYSTEM_PATH}"
+# Host trees every sandbox already binds at the same path.
+_SANDBOX_SYSTEM_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/home/linuxbrew/.linuxbrew")
+# Tools whose native executable runs on its own, so only that one file is bound.
+_STANDALONE_TOOLS = frozenset({"node", "codex", "claude"})
+_RUST_TOOLS = ("rustc", "cargo", "rustdoc")
+# The parts of a rustup toolchain the compiler needs (not etc/ or share/).
+_RUST_SUBDIRS = ("bin", "lib", "libexec")
+# Names that hold private configuration, hidden at any depth of a bound tree.
+_PRIVATE_FILES = frozenset({
+    ".npmrc", "npmrc", ".yarnrc", ".yarnrc.yml", ".netrc", ".pypirc", ".git-credentials",
+    ".env", "auth.json", ".credentials.json", ".claude.json", "credentials", "credentials.toml",
+})
+_PRIVATE_DIRS = frozenset({"etc", ".ssh", ".aws", ".gnupg", ".docker", ".codex", ".claude", ".cargo", ".config"})
+
+
+class SandboxToolError(RuntimeError):
+    """A host tool cannot be offered exactly and privately, so the sandbox must not launch."""
+
+
+# The one host folder for login copies and generated files. It does not depend on TMPDIR.
+_PRIVATE_BASE = Path(f"/tmp/cuteafd-sandbox-{os.getuid()}")
+# Every bwrap option the sandboxes use, with its argument count. Others are refused, so a
+# new kind of mount must be added here, and to _BWRAP_BINDS if it shows a host path.
+_BWRAP_OPTIONS = {
+    "--unshare-all": 0, "--unshare-user": 0, "--unshare-pid": 0, "--unshare-ipc": 0,
+    "--unshare-uts": 0, "--die-with-parent": 0, "--clearenv": 0,
+    "--hostname": 1, "--tmpfs": 1, "--proc": 1, "--dev": 1, "--chdir": 1, "--remount-ro": 1,
+    "--bind": 2, "--ro-bind": 2, "--symlink": 2, "--setenv": 2,
+}
+_BWRAP_BINDS = ("--bind", "--ro-bind")
+
+
+def _private_base() -> Path:
+    """The private base folder, or raise unless only we can change or replace it."""
+    base = _PRIVATE_BASE
+    try:
+        safe = Path(os.path.realpath(base)) == base
+        for parent in base.parents:
+            info = parent.lstat()
+            shared = info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+            safe = safe and info.st_uid in (0, os.geteuid()) and not shared
+        if safe:
+            base.mkdir(mode=0o700, exist_ok=True)
+            info = base.lstat()
+            safe = (
+                stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077
+            )
+    except OSError as exc:
+        raise SandboxToolError(f"cannot use the private folder {base}: {exc.strerror}") from exc
+    if not safe:
+        raise SandboxToolError(f"the private folder is not safe to use: {base}")
+    return base
+
+
+def _check_private_dirs(argv: list[str], etc: Path, login: tuple[Path, str] | None = None) -> None:
+    """Raise if a launch would show a private folder, apart from its intended mounts.
+
+    Checks the real paths in the finished bwrap options `argv`. The base is checked too,
+    which covers other cases' folders. `login` is the login copy and where it is mounted.
+    """
+    private = [_private_base(), etc]
+    intended = {("--ro-bind", str(etc / n), f"/etc/{n}") for n in ("passwd", "group", "hostname", "hosts")}
+    if login is not None:
+        private.append(login[0].parent)
+        intended.add(("--bind", str(login[0]), login[1]))
+    private = [Path(os.path.realpath(folder)) for folder in private]
+    index = 1  # after "bwrap"
+    while index < len(argv):
+        option = argv[index]
+        if option not in _BWRAP_OPTIONS:
+            raise SandboxToolError(f"cannot check an unknown bwrap option: {option}")
+        mount = tuple(argv[index : index + 3])
+        index += 1 + _BWRAP_OPTIONS[option]
+        if option not in _BWRAP_BINDS:
+            continue
+        source = Path(os.path.realpath(mount[1]))
+        if mount in intended:
+            if source != Path(mount[1]):
+                raise SandboxToolError(f"a private mount is reached through a link: {mount[1]}")
+        elif any(_within(folder, source) or _within(source, folder) for folder in private):
+            raise SandboxToolError(f"a sandbox mount would show a private folder: {mount[1]}")
+
+
+@functools.lru_cache(maxsize=None)
+def _neutral_etc(home: str) -> Path:
+    """Private host directory of /etc files that map our uid and gid to 'user' on host 'sandbox'.
+
+    Reused between launches, which each check it (see _check_private_dirs). Removed at exit.
+    """
+    uid, gid = os.getuid(), os.getgid()
+    etc = Path(tempfile.mkdtemp(prefix="etc-", dir=_private_base()))
+    atexit.register(shutil.rmtree, etc, ignore_errors=True)
+    for name, text in {
+        "passwd": (
+            "root:x:0:0:root:/root:/bin/bash\n"
+            "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
+            f"user:x:{uid}:{gid}:Sandbox User:{home}:/bin/bash\n"
+        ),
+        "group": f"root:x:0:\nnogroup:x:65534:\nuser:x:{gid}:\n",
+        "hostname": "sandbox\n",
+        "hosts": "127.0.0.1 localhost sandbox\n::1 localhost ip6-localhost ip6-loopback\n",
+    }.items():
+        with open(etc / name, "x", encoding="utf-8") as fh:
+            fh.write(text)
+    return etc
+
+
+def _regular_file(path: str, flags: int) -> int:
+    """open() opener that refuses links and special files, and never waits on a FIFO."""
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError("not a regular file")
+    return fd
+
+
+def _remove_login_copy(private: Path) -> None:
+    """Remove `private`, retrying once after restoring directory permissions, or raise."""
+    try:
+        shutil.rmtree(private)
+        return
+    except (OSError, RecursionError):
+        time.sleep(1)  # a process from the last launch may still be exiting
+    try:
+        for _, dirs, _, dir_fd in os.fwalk(private):
+            for name in dirs:
+                try:
+                    fd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                except OSError:
+                    continue  # a link, or already gone
+                try:
+                    os.chmod(f"/proc/self/fd/{fd}", 0o700)
+                finally:
+                    os.close(fd)
+        shutil.rmtree(private)
+    except (OSError, RecursionError):
+        # Hide the cause, which can name files inside.
+        raise SandboxToolError(f"could not remove the login copy: {private}") from None
+
+
+def _within(path: Path, root: Path | str) -> bool:
+    return path.is_relative_to(root)
+
+
+def _visible_in_sandbox(path: Path) -> bool:
+    return any(_within(path, root) for root in _SANDBOX_SYSTEM_ROOTS if Path(root).is_dir())
+
+
+def _rustup_toolchain(real: Path, home: Path) -> Path | None:
+    base = home / ".rustup" / "toolchains"
+    if not _within(real, base):
+        return None
+    parts = real.relative_to(base).parts
+    return base / parts[0] if len(parts) == 3 and parts[1] == "bin" else None
+
+
+def _nvm_package(real: Path, home: Path) -> tuple[Path, str] | None:
+    """(directory, name) of the npm global in an nvm prefix that holds `real`; npm nests its dependencies."""
+    base = home / ".nvm" / "versions" / "node"
+    if not _within(real, base):
+        return None
+    parts = real.relative_to(base).parts
+    if parts[1:3] != ("lib", "node_modules"):
+        return None
+    size = 2 if parts[3].startswith("@") else 1
+    if len(parts) <= 3 + size:
+        return None
+    return base.joinpath(*parts[: 3 + size]), "/".join(parts[3 : 3 + size])
+
+
+def select_host_tools(
+    tools: tuple[str, ...], *, home: Path, host_path: str | None = None
+) -> dict[str, Path]:
+    """The real file the host runs for each tool on its PATH; tools the host lacks are left out.
+
+    A rustup proxy stands for the toolchain file rustup picks. A tool the host has but
+    that cannot be resolved raises, so no other copy is used in its place.
+    """
+    host_path = os.environ.get("PATH", "") if host_path is None else host_path
+    home = Path(os.path.realpath(home))
+    selected: dict[str, Path] = {}
+    for name in tools:
+        found = shutil.which(name, path=host_path)
+        if not found:
+            continue
+        real = Path(os.path.realpath(found))
+        if real.name == "rustup":
+            # RUSTUP_HOME defaults from $HOME; use the account's real home so that a
+            # redirected HOME still resolves, and never install a toolchain from here.
+            env = {
+                **os.environ,
+                "RUSTUP_HOME": os.environ.get("RUSTUP_HOME") or str(home / ".rustup"),
+                "RUSTUP_AUTO_INSTALL": "0",
+            }
+            try:
+                out = subprocess.run(
+                    [str(real), "which", name], capture_output=True, text=True, timeout=30, check=True, env=env
+                ).stdout.strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise SandboxToolError(f"rustup cannot resolve the host's {name}") from exc
+            real = Path(os.path.realpath(out))
+        if not real.is_file():
+            raise SandboxToolError(f"the host's {name} does not resolve to a file: {real}")
+        selected[name] = real
+
+    toolchains = {
+        name: _rustup_toolchain(selected[name], home) for name in _RUST_TOOLS if name in selected
+    }
+    if len(set(toolchains.values())) > 1:
+        raise SandboxToolError(f"the host's Rust tools come from different installs: {sorted(toolchains)}")
+    return selected
+
+
+def _check_interpreter(name: str, real: Path, selected: dict[str, Path]) -> bool:
+    """Whether `real` is a script; its interpreter must be one the sandbox runs too."""
+    with real.open("rb") as fh:
+        head = fh.readline(512)
+    if head.startswith(b"\x7fELF"):
+        return False
+    words = head[2:].decode("utf-8", "replace").split() if head.startswith(b"#!") else []
+    if not words:
+        raise SandboxToolError(f"the host's {name} is neither a native executable nor a #! script: {real}")
+    if Path(words[0]).name == "env":
+        command = next((w for w in words[1:] if not w.startswith("-") and "=" not in w), "")
+        if command not in selected and command not in ("sh", "bash"):
+            raise SandboxToolError(f"the host's {name} runs on {command or 'an unknown command'}, which was not selected")
+    if not _visible_in_sandbox(Path(os.path.realpath(words[0]))):
+        raise SandboxToolError(f"the host's {name} uses an interpreter the sandbox does not have: {words[0]}")
+    return True
+
+
+def _private_masks(trees: dict[Path, str]) -> list[str]:
+    """bwrap arguments that hide private configuration in the bound `trees`, or raise.
+
+    Files and directories are matched by name at any depth. What a private name links to
+    is hidden too, as is every other name (hard link) of a private file. Raises when a
+    tree cannot be read in full, or when a private link leads outside the bound trees.
+    """
+    entries: list[tuple[str, tuple[int, int], bool]] = []  # sandbox path, inode, is a directory
+    private: dict[tuple[int, int], str] = {}
+
+    def refuse(exc: OSError) -> None:
+        raise SandboxToolError(f"cannot check a sandbox tool tree for private files: {exc}") from exc
+
+    for root, dest in trees.items():
+        for current, dirs, files in os.walk(root, onerror=refuse):
+            for entry in (*dirs, *files):
+                path = Path(current) / entry
+                lowered = entry.lower()
+                named = lowered in _PRIVATE_FILES or lowered in _PRIVATE_DIRS or lowered.startswith(".env.")
+                try:
+                    link = path.is_symlink()
+                    if link and not named:
+                        continue  # what it points to is checked where it is bound, if it is
+                    info = path.stat()
+                except FileNotFoundError:
+                    continue  # a dangling link shows nothing
+                except OSError as exc:
+                    refuse(exc)
+                inode, is_dir = (info.st_dev, info.st_ino), stat.S_ISDIR(info.st_mode)
+                if not link:
+                    entries.append((f"{dest}/{path.relative_to(root)}", inode, is_dir))
+                # A real entry must have the matching type (an SDK's credentials/ is code);
+                # whatever a private name links to is private.
+                if named and (link or is_dir == (lowered in _PRIVATE_DIRS)):
+                    private[inode] = str(path)
+
+    unreachable = set(private) - {inode for _, inode, _ in entries}
+    if unreachable:
+        raise SandboxToolError(
+            "cannot hide private links that lead outside the sandbox tool trees: "
+            + ", ".join(sorted(private[i] for i in unreachable))
+        )
+    argv: list[str] = []
+    hidden_dirs: list[str] = []
+    for path, inode, is_dir in sorted(entries):
+        if inode not in private or any(_within(Path(path), d) for d in hidden_dirs):
+            continue
+        if is_dir:
+            hidden_dirs.append(path)
+            argv.extend(["--tmpfs", path, "--remount-ro", path])
+        else:
+            argv.extend(["--ro-bind", "/dev/null", path])
+    return argv
+
+
+def sandbox_tool_argv(selected: dict[str, Path], *, home: Path) -> list[str]:
+    """bwrap arguments that offer exactly the `selected` host tools, or raise SandboxToolError.
+
+    Each tool becomes <SANDBOX_TOOLS_ROOT>/bin/<name>, the first PATH entry, so a
+    `#!/usr/bin/env node` script and any other child process get the same copy:
+    - a tool under a system bind is linked at its real path;
+    - a native node, codex or claude is bound as that single file;
+    - a script CLI from an nvm prefix gets its own package, which includes its nested
+      dependencies, but no other global package and not the prefix's npm or etc/;
+    - Rust tools from rustup get that toolchain's bin, lib and libexec, with every tool in
+      its bin offered so that cargo's helpers match.
+    Anything else is refused. Binds are read-only, which protects integrity, not privacy,
+    so the bound trees are rescanned at every launch and private configuration in them is
+    hidden (see _private_masks). A file added to a bound tree while a sandbox runs is not.
+
+    The mount paths are neutral, but /proc/self/mountinfo still shows each bind's source
+    path, including the host username.
+    """
+    home = Path(os.path.realpath(home))
+    bin_dir = f"{SANDBOX_TOOLS_ROOT}/bin"
+    trees: dict[Path, str] = {}
+    links: dict[str, str] = {}
+    argv = ["--tmpfs", SANDBOX_TOOLS_ROOT]
+    for name, real in selected.items():
+        toolchain = _rustup_toolchain(real, home)
+        if toolchain is not None:
+            for sub in _RUST_SUBDIRS:
+                source = toolchain / sub
+                if source.is_dir():
+                    trees[source] = f"{SANDBOX_TOOLS_ROOT}/rust/{sub}"
+            for tool in sorted((toolchain / "bin").iterdir()):
+                links.setdefault(tool.name, f"{SANDBOX_TOOLS_ROOT}/rust/bin/{tool.name}")
+            continue
+        script = _check_interpreter(name, real, selected)
+        package = _nvm_package(real, home)
+        if _visible_in_sandbox(real):
+            links[name] = str(real)
+        elif not script and name in _STANDALONE_TOOLS:
+            argv.extend(["--ro-bind", str(real), f"{bin_dir}/{name}"])
+        elif script and package is not None:
+            source, package_name = package
+            trees[source] = f"{SANDBOX_TOOLS_ROOT}/lib/node_modules/{package_name}"
+            links[name] = f"{trees[source]}/{real.relative_to(source)}"
+        else:
+            raise SandboxToolError(f"unsupported install of the host's {name}: {real}")
+    for source, dest in trees.items():
+        if Path(os.path.realpath(source)) != source:
+            raise SandboxToolError(f"sandbox tool tree is a link to another directory: {source}")
+        argv.extend(["--ro-bind", str(source), dest])
+    argv.extend(_private_masks(trees))
+    for name, target in links.items():
+        argv.extend(["--symlink", target, f"{bin_dir}/{name}"])
+    # Nothing in the sandbox can replace a selected tool.
+    argv.extend(["--remount-ro", SANDBOX_TOOLS_ROOT])
+    return argv
+
 
 class TokenEstimator:
     """Fast local multi-tokenizer length estimator (never persists token IDs)."""
@@ -185,11 +535,15 @@ class TokenEstimator:
 class WorkspaceSandbox:
     """Strictly contained bwrap sandbox workspace for executing untrusted model tool calls."""
 
+    # Tools run_shell offers as the exact copies the host runs (see sandbox_tool_argv).
+    SHELL_TOOLS = ("node", *_RUST_TOOLS, "go")
+
     def __init__(self, root: Path):
         self.root = root.resolve()
         self.work_dir = self.root / "work"
         self.home_dir = self.root / ".sandbox_home"
         self.tmp_dir = self.root / ".sandbox_tmp"
+        self._host_tools: dict[str, Path] | None = None
         if self.root.exists():
             shutil.rmtree(self.root)
         self.work_dir.mkdir(parents=True, exist_ok=True)
@@ -209,33 +563,19 @@ class WorkspaceSandbox:
             raise ValueError(f"path escapes sandbox: {rel}") from exc
         return resolved
 
-    def _ensure_neutral_etc(self) -> tuple[Path, Path, Path]:
-        """Generate neutral passwd, group, and hostname files mapping uid/gid to 'user'."""
-        etc_dir = self.root / ".sandbox_etc"
-        etc_dir.mkdir(parents=True, exist_ok=True)
-        uid, gid = os.getuid(), os.getgid()
-        passwd = etc_dir / "passwd"
-        group = etc_dir / "group"
-        hostname = etc_dir / "hostname"
-        passwd.write_text(
-            f"root:x:0:0:root:/root:/bin/bash\n"
-            f"nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
-            f"user:x:{uid}:{gid}:Sandbox User:/sandbox/.sandbox_home:/bin/bash\n",
-            encoding="utf-8",
-        )
-        group.write_text(
-            f"root:x:0:\n"
-            f"nogroup:x:65534:\n"
-            f"user:x:{gid}:\n",
-            encoding="utf-8",
-        )
-        hostname.write_text("sandbox\n", encoding="utf-8")
-        return passwd, group, hostname
+    def _tool_argv(self) -> list[str]:
+        """Tool binds for run_shell: tools are selected once per sandbox, private files checked every launch."""
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        try:
+            if self._host_tools is None:
+                self._host_tools = select_host_tools(self.SHELL_TOOLS, home=home)
+            return sandbox_tool_argv(self._host_tools, home=home)
+        except OSError as exc:
+            raise SandboxToolError(f"cannot prepare the sandbox tools: {exc}") from exc
 
     def _clean_env(self) -> dict[str, str]:
-        safe_path = "/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
         return {
-            "PATH": safe_path,
+            "PATH": SANDBOX_PATH,
             "HOME": "/sandbox/.sandbox_home",
             "USER": "user",
             "LOGNAME": "user",
@@ -255,7 +595,7 @@ class WorkspaceSandbox:
     def bwrap_argv(self, inner_cmd: list[str]) -> list[str]:
         """Build an unprivileged bubblewrap command with full namespace/network isolation
         and neutral /etc/passwd, /etc/group, /etc/hostname (never exposing host username/hostname)."""
-        passwd, group, hostname = self._ensure_neutral_etc()
+        etc = _neutral_etc("/sandbox/.sandbox_home")
         argv = [
             "bwrap",
             "--unshare-all",
@@ -282,13 +622,14 @@ class WorkspaceSandbox:
                 argv.extend(["--ro-bind", etc_item, etc_item])
         argv.extend(
             [
-                "--ro-bind", str(passwd), "/etc/passwd",
-                "--ro-bind", str(group), "/etc/group",
-                "--ro-bind", str(hostname), "/etc/hostname",
+                "--ro-bind", str(etc / "passwd"), "/etc/passwd",
+                "--ro-bind", str(etc / "group"), "/etc/group",
+                "--ro-bind", str(etc / "hostname"), "/etc/hostname",
             ]
         )
         if Path("/home/linuxbrew/.linuxbrew").is_dir():
             argv.extend(["--ro-bind", "/home/linuxbrew/.linuxbrew", "/home/linuxbrew/.linuxbrew"])
+        argv.extend(self._tool_argv())
         argv.extend(
             [
                 "--tmpfs", "/tmp",
@@ -300,6 +641,7 @@ class WorkspaceSandbox:
         )
         for k, v in self._clean_env().items():
             argv.extend(["--setenv", k, v])
+        _check_private_dirs(argv, etc)
         argv.extend(["--", *inner_cmd])
         return argv
 
@@ -325,6 +667,8 @@ class WorkspaceSandbox:
                 for p in sorted(target.rglob("*")):
                     if any(part.startswith(".git") or part == "target" for part in p.relative_to(self.work_dir).parts):
                         continue
+                    if p.is_symlink():
+                        continue
                     rel_p = p.relative_to(self.work_dir).as_posix()
                     if p.is_file():
                         entries.append(f"{rel_p} ({p.stat().st_size} bytes)")
@@ -336,7 +680,8 @@ class WorkspaceSandbox:
                 target = self._safe_path(args["path"])
                 if not target.is_file():
                     return f"Error: file not found: {args['path']}"
-                lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+                with open(target, encoding="utf-8", errors="replace", opener=_regular_file) as fh:
+                    lines = fh.read().splitlines()
                 start = max(1, int(args.get("start_line") or 1))
                 end = int(args.get("end_line") or len(lines))
                 end = min(len(lines), max(start, end))
@@ -347,21 +692,24 @@ class WorkspaceSandbox:
                 target = self._safe_path(args["path"])
                 content = str(args["content"])
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
+                with open(target, "w", encoding="utf-8", opener=_regular_file) as fh:
+                    fh.write(content)
                 return f"Wrote {args['path']} ({len(content)} chars, {len(content.splitlines())} lines)."
 
             if name == "edit_file":
                 target = self._safe_path(args["path"])
                 if not target.is_file():
                     return f"Error: file not found: {args['path']}"
-                old = target.read_text(encoding="utf-8")
+                with open(target, encoding="utf-8", opener=_regular_file) as fh:
+                    old = fh.read()
                 needle = str(args["target"])
                 repl = str(args["replacement"])
                 count = old.count(needle)
                 if count == 0:
                     return f"Error: target text not found in {args['path']}"
                 new = old.replace(needle, repl)
-                target.write_text(new, encoding="utf-8")
+                with open(target, "w", encoding="utf-8", opener=_regular_file) as fh:
+                    fh.write(new)
                 return f"Edited {args['path']} ({count} replacement(s), now {len(new.splitlines())} lines)."
 
             if name == "run_shell":
@@ -412,8 +760,11 @@ class WorkspaceSandbox:
                 return self._truncate(combined.strip())
 
             return f"Error: unknown tool '{name}'"
+        except SandboxToolError:
+            raise  # a refused launch must stop the case, not become model-visible output
         except Exception as exc:
-            return f"Error executing {name}: {type(exc).__name__}: {exc}"
+            detail = exc.strerror if isinstance(exc, OSError) else str(exc)  # no host paths
+            return f"Error executing {name}: {type(exc).__name__}: {detail}".replace(str(self.root), "/sandbox")
 
 
 def _read_openrouter_key() -> str:
@@ -1053,14 +1404,16 @@ def ephemeral_cli_cred_dir(
     """Create a fresh per-case credential directory with ONLY the auth file and minimal config.
 
     Never binds or exposes real ~/.codex or ~/.claude history, memory, projects,
-    CLAUDE.md, AGENTS.md, plugins, or settings. Always deletes the temp dir on exit.
+    CLAUDE.md, AGENTS.md, plugins, or settings. The directory is outside the sandbox root
+    and its parent is never mounted, so sandboxed code cannot replace it. Always deletes
+    it on exit, and raises if it cannot. Nothing is copied back to the real login.
     """
     real_home = host_home or Path(pwd.getpwuid(os.getuid()).pw_dir)
-    cred_dir = (sandbox_root / f".ephemeral_cred_{cli_kind}").resolve()
-    if cred_dir.exists():
-        shutil.rmtree(cred_dir)
-    cred_dir.mkdir(parents=True, mode=0o700)
+    private = Path(tempfile.mkdtemp(prefix="login-", dir=_private_base()))
     try:
+        if _within(private.resolve(), sandbox_root.resolve()):
+            raise SandboxToolError(f"the private folder is inside the sandbox root: {private}")
+        cred_dir = Path(tempfile.mkdtemp(dir=private))
         if cli_kind == "codex":
             src_auth = real_home / ".codex/auth.json"
             if src_auth.is_file():
@@ -1083,7 +1436,7 @@ def ephemeral_cli_cred_dir(
             raise ValueError(f"Unknown cli_kind: {cli_kind}")
         yield cred_dir
     finally:
-        shutil.rmtree(cred_dir, ignore_errors=True)
+        _remove_login_copy(private)
 
 
 def build_cli_bwrap_argv(
@@ -1100,28 +1453,7 @@ def build_cli_bwrap_argv(
     the uid/gid to 'user' and hostname to 'sandbox'.
     """
     real_home = host_home or Path(pwd.getpwuid(os.getuid()).pw_dir)
-    etc_dir = sandbox_root / ".sandbox_etc"
-    etc_dir.mkdir(parents=True, exist_ok=True)
-    uid, gid = os.getuid(), os.getgid()
-    passwd = etc_dir / "passwd"
-    group = etc_dir / "group"
-    hostname = etc_dir / "hostname"
-    hosts = etc_dir / "hosts"
-    passwd.write_text(
-        f"root:x:0:0:root:/root:/bin/bash\n"
-        f"nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
-        f"user:x:{uid}:{gid}:Sandbox User:/sandbox_home:/bin/bash\n",
-        encoding="utf-8",
-    )
-    group.write_text(
-        f"root:x:0:\n"
-        f"nogroup:x:65534:\n"
-        f"user:x:{gid}:\n",
-        encoding="utf-8",
-    )
-    hostname.write_text("sandbox\n", encoding="utf-8")
-    hosts.write_text("127.0.0.1 localhost sandbox\n::1 localhost ip6-localhost ip6-loopback\n", encoding="utf-8")
-
+    etc = _neutral_etc("/sandbox_home")
     argv = [
         "bwrap",
         "--unshare-user",
@@ -1154,10 +1486,10 @@ def build_cli_bwrap_argv(
             argv.extend(["--ro-bind", etc_item, etc_item])
     argv.extend(
         [
-            "--ro-bind", str(passwd), "/etc/passwd",
-            "--ro-bind", str(group), "/etc/group",
-            "--ro-bind", str(hostname), "/etc/hostname",
-            "--ro-bind", str(hosts), "/etc/hosts",
+            "--ro-bind", str(etc / "passwd"), "/etc/passwd",
+            "--ro-bind", str(etc / "group"), "/etc/group",
+            "--ro-bind", str(etc / "hostname"), "/etc/hostname",
+            "--ro-bind", str(etc / "hosts"), "/etc/hosts",
         ]
     )
     if Path("/run/systemd/resolve").is_dir():
@@ -1194,21 +1526,23 @@ def build_cli_bwrap_argv(
     if cli_kind == "codex":
         argv.extend(["--bind", str(cred_dir), "/sandbox_cred/codex"])
         cli_env["CODEX_HOME"] = "/sandbox_cred/codex"
-        cli_env["PATH"] = "/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
     elif cli_kind == "claude":
-        nvm_dir = real_home / ".nvm"
-        if nvm_dir.is_dir():
-            argv.extend(["--ro-bind", str(nvm_dir), "/opt/nvm"])
         argv.extend(["--bind", str(cred_dir), "/sandbox_cred/claude"])
         cli_env["CLAUDE_CONFIG_DIR"] = "/sandbox_cred/claude"
-        cands = sorted((nvm_dir / "versions/node").glob("*/bin/claude")) if nvm_dir.is_dir() else []
-        node_ver = cands[-1].parent.parent.name if cands else "v24.18.0"
-        cli_env["PATH"] = f"/opt/nvm/versions/node/{node_ver}/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
     else:
         raise ValueError(f"Unknown cli_kind: {cli_kind}")
+    # Offer the exact CLI and node the host runs, and start the CLI by its full path.
+    host_tools = select_host_tools(("node", cli_kind), home=real_home)
+    if cli_kind not in host_tools:
+        raise SandboxToolError(f"{cli_kind} is not on the host PATH")
+    argv.extend(sandbox_tool_argv(host_tools, home=real_home))
+    cli_env["PATH"] = SANDBOX_PATH
+    if inner_cmd[0] == cli_kind:
+        inner_cmd = [f"{SANDBOX_TOOLS_ROOT}/bin/{cli_kind}", *inner_cmd[1:]]
 
     for k, v in cli_env.items():
         argv.extend(["--setenv", k, v])
+    _check_private_dirs(argv, etc, (cred_dir, f"/sandbox_cred/{cli_kind}"))
     argv.extend(["--", *inner_cmd])
     return argv
 
