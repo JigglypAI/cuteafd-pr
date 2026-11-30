@@ -573,6 +573,15 @@ pub fn require_p3c_kv_serving(
     set: &KvFormatSet,
     draft: Option<&str>,
 ) -> Result<(), KvFormatError> {
+    require_p3c_kv_serving_with(family, set, draft, K3_P3C_KV_SERVING)
+}
+
+fn require_p3c_kv_serving_with(
+    family: &str,
+    set: &KvFormatSet,
+    draft: Option<&str>,
+    serving: bool,
+) -> Result<(), KvFormatError> {
     use KvPrecision::*;
     let mimo = family == "mimo_v2";
     let step = family == "step5";
@@ -588,17 +597,24 @@ pub fn require_p3c_kv_serving(
             phase: "P3-C",
         })
     };
-    // Both selectable P3-C drafters have windowed rings; i4 is not a
-    // prospective record for either. Reject independently of the staging gate.
+    // All P3-C sliding-window rings, and both selectable P3-C drafters,
+    // have no i4 form. Name only served choices, not staged ones.
     let draft = draft.map(str::parse::<KvPrecision>).transpose()?;
+    if set.swa == Some(I4) {
+        return Err(KvFormatError::Unsupported {
+            cache: "SWA_KV_CACHE (windowed)",
+            choice: "i4".into(),
+            supported: if mimo || serving { "fp8, bf16, i8" } else { "fp8, bf16" },
+        });
+    }
     if (mimo || muse) && draft == Some(I4) {
         return Err(KvFormatError::Unsupported {
             cache: "DRAFT_KV_CACHE (windowed)",
             choice: "i4".into(),
-            supported: "fp8, bf16, i8",
+            supported: if serving { "fp8, bf16, i8" } else { "fp8, bf16" },
         });
     }
-    if !K3_P3C_KV_SERVING {
+    if !serving {
         if let Some(gqa) = set.gqa {
             let candidate = match (gqa.k, gqa.v) {
                 (I8, I8) => !mimo,
@@ -610,7 +626,9 @@ pub fn require_p3c_kv_serving(
                 return reject("GQA_KV_CACHE", gqa.to_string());
             }
         }
-        if !mimo && set.swa == Some(I8) {
+        // The logical choices are independent. The planner, which owns the
+        // actual family layouts/defaults, checks whether it can represent both.
+        if (step || muse) && set.swa == Some(I8) {
             return reject("SWA_KV_CACHE", "i8".into());
         }
         if (mimo || muse) && draft == Some(I8) {
@@ -623,6 +641,33 @@ pub fn require_p3c_kv_serving(
 #[cfg(test)]
 mod p3c_prep_tests {
     use super::*;
+
+    #[test]
+    fn p3c_swa_choices_are_independent_when_integrated() {
+        use KvPrecision::*;
+        for family in ["step5", "muse_spark"] {
+            for gqa in [GqaKvFormat::uniform(Bf16), GqaKvFormat::uniform(Fp8),
+                GqaKvFormat::uniform(I8), GqaKvFormat { k: I8, v: I4 }, GqaKvFormat::uniform(I4)] {
+                for swa in [Bf16, Fp8, I8] {
+                    let set = KvFormatSet { gqa: Some(gqa), swa: Some(swa), ..Default::default() };
+                    assert!(require_p3c_kv_serving_with(family, &set, None, true).is_ok());
+                    let qualified = matches!(swa, Bf16 | Fp8) && matches!((gqa.k, gqa.v), (Bf16, Bf16) | (Fp8, Fp8));
+                    assert_eq!(require_p3c_kv_serving_with(family, &set, None, false).is_ok(), qualified);
+                }
+            }
+            let set = KvFormatSet { swa: Some(I4), ..Default::default() };
+            for (serving, supported) in [(false, "fp8, bf16"), (true, "fp8, bf16, i8")] {
+                assert!(matches!(require_p3c_kv_serving_with(family, &set, None, serving),
+                    Err(KvFormatError::Unsupported { cache: "SWA_KV_CACHE (windowed)", supported: values, .. }) if values == supported));
+            }
+        }
+        for family in ["mimo_v2", "muse_spark"] {
+            for (serving, supported) in [(false, "fp8, bf16"), (true, "fp8, bf16, i8")] {
+                assert!(matches!(require_p3c_kv_serving_with(family, &KvFormatSet::default(), Some("i4"), serving),
+                    Err(KvFormatError::Unsupported { cache: "DRAFT_KV_CACHE (windowed)", supported: values, .. }) if values == supported));
+            }
+        }
+    }
 
     #[test]
     fn p3c_preparation_refuses_unintegrated_records_and_windowed_i4() {

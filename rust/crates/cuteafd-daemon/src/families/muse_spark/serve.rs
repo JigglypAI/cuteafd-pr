@@ -60,8 +60,9 @@ pub(crate) struct ServeArgs {
     /// Fixed draft depth; absent lets the shared policy choose up to the drafter's block.
     #[command(flatten)]
     pub draft_length: crate::shared::draft::length::DraftLength,
-    /// `GQA_KV_CACHE`: target KV storage, full and sliding-window layers alike today
-    /// (`SWA_KV_CACHE` must match). FP8 remains opt-in until quality qualification.
+    /// `GQA_KV_CACHE`: target KV storage. Sliding-window layers share this
+    /// physical layout until P3-C integrated serving enables independent
+    /// `SWA_KV_CACHE`. FP8 remains opt-in until quality qualification.
     #[arg(long = "gqa-kv-cache", default_value = "bf16")]
     pub kv_cache: cuteafd_core::GqaRowKvLayout,
     /// `DRAFT_KV_CACHE`: the drafter's ring storage (independent of weight precision).

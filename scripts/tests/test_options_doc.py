@@ -540,13 +540,6 @@ def kv_caches(family: str, checkpoint_family: str = "") -> dict[str, list[str]]:
     return {line.split()[0]: line.split()[1:] for line in result.stdout.splitlines()}
 
 
-def swa_follows(family: str) -> str:
-    result = subprocess.run(["bash", "-c", BASH_PRELUDE + 'family_kv_swa_follows "$1"', "_", family],
-                            cwd=ROOT, capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    return result.stdout.strip()
-
-
 @pytest.mark.parametrize("column", COLUMNS)
 def test_kv_cache_key_table_matches_the_launcher_registry(column: str):
     family = FAMILIES[column]
@@ -559,8 +552,7 @@ def test_kv_cache_key_table_matches_the_launcher_registry(column: str):
         assert MATRIX[key][column] == (key in registry), (column, key)
         if key not in registry:
             continue
-        follows = re.match(r"= `([A-Z_]+)`: ", main)
-        assert (follows.group(1) if follows else "") == (swa_follows(family) if key == "SWA_KV_CACHE" else ""), cell
+        assert not re.match(r"= `([A-Z_]+)`: ", main), cell
         values = [value for value in re.findall(r"`([^`]+)`", main) if not value.isupper()]
         assert values == registry[key], (column, key, values, registry[key])
         assert ("(fixed" in main) == (len(values) == 1), cell
@@ -665,7 +657,7 @@ def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
     assert kv_caches("muse_spark") == {"GQA_KV_CACHE": ["bf16", "fp8", "i8", "i8:i4", "i4"],
                                        "SWA_KV_CACHE": ["bf16", "fp8", "i8"],
                                        "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
-    assert swa_follows("muse_spark") == "GQA_KV_CACHE"
+    assert "distinct GQA/SWA" in KV_CACHES["SWA_KV_CACHE"]["Muse"]
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
     assert 'family_args+=(--gqa-kv-cache "$muse_kv_cache")' in launcher
     assert 'plan_draft_args+=(--gqa-kv-cache "$muse_kv_cache")' in launcher

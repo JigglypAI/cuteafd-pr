@@ -1569,7 +1569,8 @@ if [[ -n "$wip_slot" ]]; then
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
 fi
 # Any non-default P3-C/D record is validated by the actual Rust resolver before
-# restart. The registry supplies defaults; this does not duplicate the gate.
+# restart, including independently selected Step-5/Muse GQA and SWA formats.
+# The registry supplies defaults; this does not duplicate the serving gate.
 p3_candidate=0
 p3_check_phase=
 case "$family" in
@@ -1600,7 +1601,7 @@ if ((p3_candidate)); then
 fi
 if [[ "$family" == step5 ]]; then
   release_kv_cache step5_kv_cache GQA_KV_CACHE
-  release_kv_swa_follows step5_swa_kv "$step5_kv_cache"
+  release_kv_cache step5_swa_kv SWA_KV_CACHE
 fi
 # Families with their own serve command: refuse a WIP slot whose binary
 # predates it before planning or touching any service.
@@ -2047,7 +2048,7 @@ if [[ $family == mimo_v2 ]]; then
 fi
 if [[ "$family" == muse_spark ]]; then
   release_kv_cache muse_kv_cache GQA_KV_CACHE
-  release_kv_swa_follows muse_swa_kv "$muse_kv_cache"
+  release_kv_cache muse_swa_kv SWA_KV_CACHE
   family_args+=(--gqa-kv-cache "$muse_kv_cache")
 fi
 if [[ "$family" == qwen3_5 ]]; then
