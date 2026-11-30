@@ -325,8 +325,10 @@ def conformance(args):
 
 def native(args):
     lib = ctypes.CDLL(str(args.library.resolve()))
-    project = lib.pmul1x_k2_project
-    project.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+    split = args.kernel != "scalar"
+    project = getattr(lib, f"pmul1x_k2_project_{args.kernel}") if split else lib.pmul1x_k2_project
+    size_arg = [ctypes.c_size_t] if split else []
+    project.argtypes = [ctypes.c_void_p] * 6 + size_arg + [ctypes.c_int] * 3 + [ctypes.c_void_p]
     project.restype = ctypes.c_int
     baseline = None
     with np.load(args.fixture, allow_pickle=False) as f:
@@ -344,10 +346,12 @@ def native(args):
             or x.shape != (33, k) or expected.shape != (33, n)
             or any(t.dtype != torch.float32 for t in (su, sv, x, expected))):
         raise ValueError("invalid K2 projection buffers")
-    scratch = torch.empty(x.shape[0] * (k+n), device=x.device)
+    scratch = torch.empty(x.shape[0] * ((k // 128) * n if split else k + n), device=x.device)
     y = torch.empty((len(expected) + 1, n), device=x.device)
     stream = torch.cuda.current_stream()
     args_ptr = [t.data_ptr() for t in (x, raw, su, sv, scratch, y)]
+    if split:
+        args_ptr.append(scratch.numel())
     torch.set_float32_matmul_precision("highest")
     prefix = None
     for rows in (1, 8, 33):
@@ -435,6 +439,7 @@ def main():
     check = commands.add_parser("check")
     check.add_argument("--library", required=True, type=Path)
     check.add_argument("--fixture", required=True, type=Path)
+    check.add_argument("--kernel", choices=("scalar", "split", "mma"), default="scalar")
     check.add_argument("--repeat", type=int, default=0)
     args = parser.parse_args()
     torch.set_num_threads(1)
