@@ -30,6 +30,8 @@ pub struct Layout {
     pub fp8: bool,
     pub nope_dim: u32,
     pub query_dim: u32,
+    /// The MLA record `RankPack` writes (FP8 for every other stage).
+    pub record: cuteafd_core::MlaKvLayout,
 }
 
 impl Layout {
@@ -81,7 +83,7 @@ impl Layout {
                 ("int64", "[rows]".into(), "in"),
                 ("float32", "[P,64]".into(), "in"),
                 ("bfloat16", "[rows,2048]".into(), "out"),
-                ("uint8", "[pages,41984]".into(), "inout"),
+                ("uint8", format!("[pages,{}]", 64 * self.record.record_bytes()), "inout"),
             ],
             Kind::QueryRope => vec![
                 ("bfloat16", format!("[rows,{n},256]"), "in"),
@@ -177,6 +179,10 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
     } else {
         name
     };
+    let record = cuteafd_core::coordinator_programs::fp8_base_record(&spec.name);
+    let name = name
+        .strip_suffix(record.fp8_base_program_suffix(true))
+        .ok_or_else(|| invalid("record suffix disagrees with stage table"))?;
     let (name, context) = name
         .strip_suffix("_context")
         .map_or((name, false), |s| (s, true));
@@ -191,6 +197,10 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         "values" => Kind::Values,
         _ => return Err(invalid("unknown primitive")),
     };
+    let fp8_record = record == cuteafd_core::MlaKvLayout::Fp8;
+    if !fp8_record && (flash || !matches!(kind, Kind::RankPack)) {
+        return Err(invalid("only GLM rank_pack writes another record"));
+    }
     let batched = matches!(kind, Kind::Absorb | Kind::Values);
     if (flash && (!batched || bf16 || context))
         || (bf16 && !batched)
@@ -211,6 +221,7 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         fp8: batched && !bf16,
         nope_dim: if flash { 256 } else { 192 },
         query_dim: if flash { 512 } else { 576 },
+        record,
     };
     let g = &spec.geometry;
     let stage = match kind {
@@ -226,12 +237,13 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
             ("heads", heads),
             ("index_heads", 32),
             ("q_lora_rank", if flash { 1536 } else { 2048 }),
-            ("record_bytes", if flash { 528 } else { 656 }),
+            ("record_bytes", if flash { 528 } else { record.record_bytes() as u32 }),
             ("page_rows", 64),
             ("query_row", layout.query_row),
         ]
         .iter()
         .any(|&(name, value)| g[name].as_u64() != Some(u64::from(value)))
+        || (!fp8_record && g["kv_cache"].as_str() != Some(record.program_tag()))
         || g["norm_eps"].as_f64() != Some(1e-5)
         || g["index_norm_eps"].as_f64() != Some(1e-6)
         || g["fp8_weights"].as_bool() != Some(layout.fp8)
@@ -441,6 +453,7 @@ mod tests {
             fp8,
             nope_dim: 192,
             query_dim: 576,
+            record: cuteafd_core::MlaKvLayout::Fp8,
         };
         let suffix = if context {
             "_context"
@@ -507,6 +520,33 @@ mod tests {
     }
 
     #[test]
+    fn rank_pack_follows_its_named_record() {
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        // Another record's export beside the FP8 one must pass the whole-library check with its
+        // own page bytes and tag, and only then.
+        for &record in MlaKvLayout::ALL.iter().filter(|r| **r != MlaKvLayout::Fp8) {
+            let (mut spec, mut entry) = fixture(Kind::RankPack, 64, 64, false, false);
+            spec.name = format!("glm_stage_rank_pack{}_m64", record.fp8_base_program_suffix(true));
+            assert!(validate_entry(&spec, &entry).is_err(), "{record:?}: FP8 metadata");
+            spec.geometry["record_bytes"] = json!(record.record_bytes());
+            spec.geometry["kv_cache"] = json!(record.program_tag());
+            assert!(validate_entry(&spec, &entry).is_err(), "{record:?}: FP8 page shape");
+            let cache = entry["pointers"].as_array_mut().unwrap().last_mut().unwrap();
+            cache["shape"] = json!(format!("[pages,{}]", 64 * record.record_bytes()));
+            assert_eq!(validate_entry(&spec, &entry).unwrap().record, record);
+            spec.geometry["kv_cache"] = json!("fp8");
+            assert!(validate_entry(&spec, &entry).is_err(), "{record:?}: tag");
+            // No other stage depends on the record.
+            let (mut other, entry) = fixture(Kind::QueryRope, 64, 64, false, false);
+            other.name = format!("glm_stage_query_rope{}_m64", record.fp8_base_program_suffix(true));
+            assert!(validate_entry(&other, &entry).is_err(), "{record:?}: query_rope");
+        }
+        let (mut spec, entry) = fixture(Kind::RankPack, 64, 64, false, false);
+        spec.name = "glm_stage_rank_pack_kvi2_m64".into();
+        assert!(validate_entry(&spec, &entry).is_err(), "unknown record tag");
+    }
+
+    #[test]
     fn flash_native_kv_uses_its_own_geometry() {
         for heads in [32, 64] {
             for capacity in [64, 128, 4096] {
@@ -536,6 +576,7 @@ mod tests {
                         fp8: true,
                         nope_dim: 256,
                         query_dim: 512,
+                        record: cuteafd_core::MlaKvLayout::Fp8,
                     };
                     let pointers: Vec<_> = l.pointers().iter().zip(l.pointer_contract())
                         .map(|(name,(dtype,shape,role))| json!({"name":name,"dtype":dtype,"shape":shape,"role":role}))
