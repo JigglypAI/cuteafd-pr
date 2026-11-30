@@ -108,6 +108,9 @@ release_kv_cache() {
       return
     fi
   done
+  if [[ "$key" == SWA_KV_CACHE && "$value" == i4 && ( "$family" == step5 || "$family" == muse_spark ) ]]; then
+    release_die "$key=$value is not a $family windowed KV cache format (supported today: fp8, bf16; i8 needs K3/K4 integrated serving)"
+  fi
   release_die "$key=$(get "$key") is not a $family KV cache format (supported: $(sed 's/ /, /g' <<<"$default${values:+ $values}"))"
 }
 _spark_slot_keys() {

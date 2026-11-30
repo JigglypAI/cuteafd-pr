@@ -3848,6 +3848,18 @@ def test_p3d_unserved_records_refuse_before_restart(tmp_path, family, keys):
                    for line in result.stderr.splitlines())
 
 
+@pytest.mark.parametrize("family", ["step5", "muse_spark"])
+def test_p3c_windowed_swa_i4_diagnostic_before_restart(tmp_path, family):
+    from test_serve_launch_new_families import STEP5, MUSE
+    config = {"step5": STEP5, "muse_spark": MUSE}[family]
+    result = _family_launch_result(tmp_path, config, "test/model",
+                                   "SPECULATOR=off\nVISION=off\nAUDIO=off\nSWA_KV_CACHE=i4\n", restart=True)
+    assert result.returncode == 2, result.stderr
+    assert "supported today: fp8, bf16; i8 needs K3/K4 integrated serving" in result.stderr
+    assert not any(line.startswith(("docker rm", "docker stop", "docker run -d"))
+                   for line in result.stderr.splitlines())
+
+
 @pytest.mark.parametrize("family", ["mimo_v2", "muse_spark"])
 def test_p3c_windowed_draft_i4_refused_before_restart(tmp_path, family):
     from test_serve_launch_new_families import MUSE

@@ -464,6 +464,17 @@ fn fixed_kv<T: PartialEq + std::fmt::Display>(family: &str, key: &str, named: Op
     }
 }
 
+/// Step-5/Muse currently have one physical cache field. Even if the P3-C
+/// qualification switch changes, do not silently substitute that field for an
+/// independently selected SWA format until the layout carries both records.
+fn require_single_p3c_layout(family: &str, gqa: cuteafd_core::GqaKvFormat,
+    selected_swa: Option<cuteafd_core::KvPrecision>, default_swa: cuteafd_core::KvPrecision) -> Result<()> {
+    let swa = selected_swa.unwrap_or(default_swa);
+    anyhow::ensure!(cuteafd_core::GqaKvFormat::uniform(swa) == gqa,
+        "{family} SWA_KV_CACHE={swa} (GQA_KV_CACHE={gqa}) needs K3/K4 integrated serving with a separate physical SWA layout");
+    Ok(())
+}
+
 /// Hy4-flash's SWA-512 ring is an MLA record (`hy4_mla` `window_size=512` geometry, its own
 /// `kv_cache`): `SWA_KV_CACHE` names its latent and the RoPE key follows `MLA_KV_CACHE`'s RoPE
 /// component. The value set is `bf16` and `i8` (no `i4`); `fp8` only as the MLA layers' own FP8
@@ -576,12 +587,19 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             "qwen3_5" => kv.dense_qwen = set.gqa_rows(kv.dense_qwen)?,
             "minimax_m3" => fixed_kv(family, GQA_KV_CACHE, set.gqa.map(cuteafd_core::GqaPagePlaneKvLayout::resolve).transpose()?,
                 cuteafd_core::GqaPagePlaneKvLayout::Fp8)?,
-            // The logical GQA and SWA choices are independent, but this build
-            // still has one physical Step-5/Muse layout. The P3-C serving gate
-            // above refuses distinct layouts until the planner and serve path
-            // carry separate physical records (including MTP's shared SWA).
-            "step5" => kv.step5 = set.gqa_planes(kv.step5)?,
-            "muse_spark" => kv.muse = set.gqa_rows(kv.muse)?,
+            // Logical GQA/SWA choices are independent; this physical planner
+            // still has one field apiece for Step-5 and Muse. The check must
+            // survive the P3-C switch until that representation is split.
+            "step5" => {
+                kv.step5 = set.gqa_planes(kv.step5)?;
+                require_single_p3c_layout(family, kv.step5.format(), set.swa,
+                    cuteafd_loader::plan::families::step5::DEFAULT_KV.format().k)?;
+            }
+            "muse_spark" => {
+                kv.muse = set.gqa_rows(kv.muse)?;
+                require_single_p3c_layout(family, kv.muse.format(), set.swa,
+                    cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.format().k)?;
+            }
             // Local (sliding-window) rings are fixed BF16.
             "inkling2" | "inkling2_mini" => {
                 kv.inkling = set.gqa_rows(kv.inkling)?;
@@ -2530,6 +2548,23 @@ mod tests {
             resolved_kv("muse_spark", &[]).unwrap().muse,
             cuteafd_core::GqaRowKvLayout::Bf16
         );
+    }
+
+    #[test]
+    fn p3c_physical_single_layout_never_ignores_a_distinct_swa_choice() {
+        use cuteafd_core::{GqaKvFormat, KvPrecision::{Bf16, Fp8, I8, I4}, PhysicalKvLayout};
+        for (family, default) in [
+            ("step5", cuteafd_loader::plan::families::step5::DEFAULT_KV.format().k),
+            ("muse_spark", cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.format().k),
+        ] {
+            for gqa in [GqaKvFormat::uniform(Bf16), GqaKvFormat::uniform(Fp8),
+                GqaKvFormat::uniform(I8), GqaKvFormat { k: I8, v: I4 }, GqaKvFormat::uniform(I4)] {
+                for swa in [None, Some(Bf16), Some(Fp8), Some(I8)] {
+                    assert_eq!(require_single_p3c_layout(family, gqa, swa, default).is_ok(),
+                        gqa == GqaKvFormat::uniform(swa.unwrap_or(default)));
+                }
+            }
+        }
     }
 
     #[test]

@@ -626,22 +626,10 @@ fn require_p3c_kv_serving_with(
                 return reject("GQA_KV_CACHE", gqa.to_string());
             }
         }
-        if step || muse {
-            // GQA and SWA select independent formats and independent defaults.
-            // Today Step-5/Muse still allocate, account and execute one common
-            // physical layout, unlike MiMo. Until the same P3-C switch enables
-            // separate layouts, refuse any distinct choice rather than ignore it.
-            let default = if step { Fp8 } else { Bf16 };
-            let gqa = set.gqa.unwrap_or(GqaKvFormat::uniform(default));
-            let swa = set.swa.unwrap_or(default);
-            // The integer candidates have already been handled above. An
-            // unsupported full GQA pair is not a staged mixed-layout choice;
-            // let its physical layout resolver diagnose it as unsupported.
-            if matches!((gqa.k, gqa.v), (Bf16, Bf16) | (Fp8, Fp8))
-                && (swa == I8 || GqaKvFormat::uniform(swa) != gqa)
-            {
-                return reject("SWA_KV_CACHE", format!("{swa} (GQA_KV_CACHE={gqa})"));
-            }
+        // The logical choices are independent. The planner, which owns the
+        // actual family layouts/defaults, checks whether it can represent both.
+        if (step || muse) && set.swa == Some(I8) {
+            return reject("SWA_KV_CACHE", "i8".into());
         }
         if (mimo || muse) && draft == Some(I8) {
             return reject("DRAFT_KV_CACHE", "i8".into());
@@ -663,7 +651,7 @@ mod p3c_prep_tests {
                 for swa in [Bf16, Fp8, I8] {
                     let set = KvFormatSet { gqa: Some(gqa), swa: Some(swa), ..Default::default() };
                     assert!(require_p3c_kv_serving_with(family, &set, None, true).is_ok());
-                    let qualified = matches!(swa, Bf16 | Fp8) && GqaKvFormat::uniform(swa) == gqa;
+                    let qualified = matches!(swa, Bf16 | Fp8) && matches!((gqa.k, gqa.v), (Bf16, Bf16) | (Fp8, Fp8));
                     assert_eq!(require_p3c_kv_serving_with(family, &set, None, false).is_ok(), qualified);
                 }
             }
