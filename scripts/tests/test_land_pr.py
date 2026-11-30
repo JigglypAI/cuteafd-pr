@@ -503,6 +503,44 @@ def test_branch_mode_post_push_readback_failure_exits_1_and_resume_promotion_fin
         assert sha256(builds / 'placement-inputs/current/INPUTS.json') == world.candidate
 
 
+def test_branch_mode_transport_drop_nonzero_push_exits_1_with_full_resume_hint_and_recovers(
+        world, tmp_path, monkeypatch, capsys):
+    seed_local_branch(world, 'work/agy/transport-drop')
+    gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
+    real_run = land.subprocess.run
+
+    def drop_after_push(cmd, *pos, **kw):
+        res = real_run(cmd, *pos, **kw)
+        if isinstance(cmd, list) and 'push' in cmd and any(':refs/heads/dev' in str(a) for a in cmd):
+            return subprocess.CompletedProcess(cmd, 128, '', 'fatal: the remote end hung up unexpectedly\n')
+        return res
+
+    monkeypatch.setattr(land.subprocess, 'run', drop_after_push)
+    rc = run_branch(world, branch='work/agy/transport-drop', no_pr=True,
+                    host=['maxq', 'spare'], remote_builds='/custom/builds')
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert 'POST-PUSH ERROR' in err
+    assert 'REFUSED before merging' not in err
+    assert 'uncertain remote state' in err
+    assert f'--publication {world.head} --inputs-sha256 {world.candidate}' in err
+    assert '--host maxq --host spare' in err
+    assert '--remote-builds /custom/builds' in err
+    assert '--resume-promotion' in err
+    assert git(world.origin, 'rev-parse', 'dev') == world.head
+    assert link(world.local) == link(world.remote) == 'a' * 40
+
+    monkeypatch.setattr(land.subprocess, 'run', real_run)
+    rc_resume = run_branch(world, branch='work/agy/transport-drop', resume_promotion=True)
+    out = capsys.readouterr()
+    assert rc_resume == 0, out.err
+    assert not gh_log.exists()
+    assert f'resumed promotion for branch work/agy/transport-drop: dev {world.head}' in out.out
+    for builds in (world.local, world.remote):
+        assert link(builds) == world.head
+        assert sha256(builds / 'placement-inputs/current/INPUTS.json') == world.candidate
+
+
 def test_branch_mode_resume_promotion_refuses_when_dev_is_not_yet_at_head(world, tmp_path, monkeypatch, capsys):
     seed_local_branch(world, 'work/agy/not-pushed')
     gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')

@@ -19,7 +19,8 @@ any failure:
 1. in PR mode: the PR is open, ready, targets dev, its head is SHA, and SHA
    contains origin/dev (so the merge commit's tree is SHA's tree);
    in --branch mode: BRANCH resolves to HEAD (matching --sha if given), contains
-   origin/dev, and has commits ahead of origin/dev;
+   origin/dev, and has commits ahead of origin/dev (or equals origin/dev when
+   --resume-promotion is passed to finish an interrupted promotion);
 2. HEAD's own placement-input fingerprints (fork pin, tree hash and export source
    hashes, computed by HEAD's own exporter code from `git archive HEAD`) either
    equal the store's current publication or equal the named publication;
@@ -395,10 +396,27 @@ def push_branch_to_dev(plan_):
         raise PostPushError(f'git push to origin/{BASE} timed out; remote state is uncertain') from None
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()[-300:]
-        if 'stale info' in detail or 'rejected' in detail:
-            raise Refused(f'origin/{BASE} moved away from {plan_.base[:12]} concurrently; '
-                          f'current was NOT flipped ({detail})')
-        raise Refused(f'git push to origin/{BASE} failed: {detail}')
+        lowered = detail.lower()
+        if any(token in lowered for token in ('stale info', 'rejected', 'non-fast-forward', 'fetch first')):
+            try:
+                git('fetch', '--quiet', 'origin', f'+refs/heads/{BASE}:refs/remotes/origin/{BASE}')
+                actual = git('rev-parse', f'refs/remotes/origin/{BASE}')
+            except (Refused, OSError, subprocess.SubprocessError) as error:
+                raise PostPushError(
+                    f'git push to origin/{BASE} reported rejection ({detail}) '
+                    f'and post-push readback failed ({error}); remote state is uncertain'
+                ) from None
+            if actual != plan_.head:
+                raise Refused(f'origin/{BASE} moved away from {plan_.base[:12]} concurrently '
+                              f'(now {actual[:12]}); current was NOT flipped ({detail})')
+            raise PostPushError(
+                f'git push to origin/{BASE} reported rejection ({detail}) '
+                f'but origin/{BASE} is already at {plan_.head[:12]}; current was NOT flipped'
+            )
+        raise PostPushError(
+            f'git push to origin/{BASE} exited {result.returncode} with uncertain remote state '
+            f'(origin/{BASE} may already have updated): {detail}'
+        )
     try:
         git('fetch', '--quiet', 'origin', f'+refs/heads/{BASE}:refs/remotes/origin/{BASE}')
         dev = git('rev-parse', f'refs/remotes/origin/{BASE}')
@@ -642,6 +660,21 @@ def run(args, hosts, fingerprints=head_fingerprints, view=pr_view, merge_pr=pr_m
             subprocess.run(['git', '-C', str(REPO), 'update-ref', '-d', ref], capture_output=True)
 
 
+def resume_command_hint(planned, args):
+    parts = ['scripts/dev/land-pr', '--branch', planned.branch, '--sha', planned.head, '--resume-promotion']
+    if getattr(args, 'publication', None):
+        parts += ['--publication', str(args.publication), '--inputs-sha256', str(args.inputs_sha256)]
+    if getattr(args, 'v4_publication', None):
+        parts += ['--v4-publication', str(args.v4_publication), '--v4-inputs-sha256', str(args.v4_inputs_sha256)]
+    hosts = getattr(args, 'host', None)
+    if hosts is not None and list(hosts) != ['maxq']:
+        for host in hosts:
+            parts += ['--host', str(host)]
+    if getattr(args, 'remote_builds', None):
+        parts += ['--remote-builds', str(args.remote_builds)]
+    return shlex.join(parts)
+
+
 def land(args, hosts, fingerprints, view, merge_pr,
          create_pr=ensure_best_effort_pr, push_dev=push_branch_to_dev, cleanup_refs=None):
     pr_url = None
@@ -692,9 +725,9 @@ def land(args, hosts, fingerprints, view, merge_pr,
         else:
             dev = merge(planned, merge_pr)
     except PostPushError as error:
+        cmd = resume_command_hint(planned, args)
         log(f'POST-PUSH ERROR (origin/{BASE} may already have moved to {planned.head}; current was NOT flipped): '
-            f'{error}. Verify origin/{BASE} and rerun with --branch {planned.branch} --sha {planned.head} '
-            '--resume-promotion once confirmed.')
+            f'{error}. Verify origin/{BASE} and rerun `{cmd}` once confirmed.')
         return 1
     except Refused as error:
         log(f'REFUSED before merging: {error}')
@@ -702,8 +735,7 @@ def land(args, hosts, fingerprints, view, merge_pr,
     try:
         links, problems = promote(hosts, planned.targets)
     except Refused as error:
-        hint = (f' Rerun with --branch {planned.branch} --sha {dev} --resume-promotion to finish.'
-                if planned.branch is not None else '')
+        hint = f' Rerun `{resume_command_hint(planned, args)}` to finish.' if planned.branch is not None else ''
         log(f'MERGED as {BASE} {dev} but promotion FAILED: {error}.{hint}')
         return 3
     if planned.branch is not None:
@@ -717,8 +749,7 @@ def land(args, hosts, fingerprints, view, merge_pr,
     for line in links:
         print(line)
     if problems:
-        hint = (f' Rerun with --branch {planned.branch} --sha {dev} --resume-promotion to finish.'
-                if planned.branch is not None else '')
+        hint = f' Rerun `{resume_command_hint(planned, args)}` to finish.' if planned.branch is not None else ''
         log('MERGED but hosts disagree after promotion: ' + '; '.join(problems) + hint)
         return 3
     return 0
