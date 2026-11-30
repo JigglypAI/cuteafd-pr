@@ -83,6 +83,10 @@ pr_on_merge = true
 watch_repos = ["tpurtell/cuteafd", "tpurtell/sparkinfer-glmrt"]
 watch_interval_secs = 1800
 watch_ignore_authors = ["tpurtell"]
+# Read-only GitHub contribution intake (#47, Ask #21): cached read-only list/detail; explicit operator proposals only
+intake_enabled = true
+intake_owner_ids = [429022]
+intake_owner_logins = ["tpurtell"]
 
 [worktrees]
 post_create_hook = "scripts/dev/submodule-init-local"
