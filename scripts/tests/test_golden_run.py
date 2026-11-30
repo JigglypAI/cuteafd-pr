@@ -1239,6 +1239,7 @@ def test_core_view_mismatch_refused_before_preflight(spark_env, options, golden_
 @pytest.mark.parametrize('options,expected', [
     (['--arm-env', 'a:CUTEAFD_CORE_VIEW=k8-compact'], 'k8-compact'),
     (['--worker-arg=--core-view=k6-compact'], 'k6-compact'),
+    (['--expert-layers', '6', '--worker-arg=--core-view=k{expert_layers}-compact'], 'k6-compact'),
 ])
 def test_native_core_view_env_or_manual_override(spark_env, options, expected, capsys):
     assert golden.main(spark_argv(spark_env, *options, '--dry-run')) == 0
@@ -2166,9 +2167,13 @@ def test_resolved_worker_placeholders_reach_worker_launch_command(spark_env):
     assert not any('{expert_layers}' in tok for tok in command)
 
 
-def test_cpu_only_check_headers_preflight_runs_with_exact_env_and_zero_gpus(spark_env, monkeypatch):
+@pytest.mark.parametrize('cap_args,expected_cap', [([], '80GiB'), (['--spark-memory-cap', '75GiB'], '75GiB')])
+def test_cpu_only_check_headers_preflight_runs_with_exact_env_and_zero_gpus(spark_env, monkeypatch, cap_args, expected_cap):
+    with spark_env['config'].open('a') as config:
+        config.write('\nSPARK_MEMORY_CAP=80GiB\nSPARK_RESERVE=2GiB\n')
+    monkeypatch.setattr(golden.spark_plan, 'sample', lambda *a: pytest.fail('offline header check probed rank memory'))
     capture = spark_env['tmp'] / 'check-headers-argv.json'
-    monkeypatch.setenv('STUB_GOLDEN_HELP', STEP5_CHECK_HEADERS_HELP)
+    monkeypatch.setenv('STUB_GOLDEN_HELP', STEP5_CHECK_HEADERS_HELP + '      --spark-memory-cap <CAP>\n')
     monkeypatch.setenv('STUB_CHECK_HEADERS_CAPTURE', str(capture))
     taken = []
     monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
@@ -2177,7 +2182,7 @@ def test_cpu_only_check_headers_preflight_runs_with_exact_env_and_zero_gpus(spar
         '--gpus', '0,1',
         '--env', 'CUTEAFD_GPU_GRAPH_RESERVE=1GB',
         '--dry-run',
-        golden_args=['--split-device', '1', '--graph-oracle', '--last-layer', '91'],
+        golden_args=['--split-device', '1', '--graph-oracle', '--last-layer', '91', *cap_args],
     )
     assert golden.main(argv) == 0
     assert not taken and not runs(spark_env)
@@ -2199,6 +2204,9 @@ def test_cpu_only_check_headers_preflight_runs_with_exact_env_and_zero_gpus(spar
     assert env_map['CUTEAFD_NATIVE_LIB'] == '/opt/cuteafd/lib/libcuteafd_native.so'
     tail = cmd[cmd.index('cuteafd'):]
     assert tail[:2] == ['cuteafd', 'step5-golden']
+    assert tail.count('--spark-memory-cap') == 1 and tail[tail.index('--spark-memory-cap') + 1] == expected_cap
+    assert tail[tail.index('--spark-reserve') + 1] == '2GiB'
+    assert '--spark-memory-samples' not in tail
     assert '--graph-oracle' in tail and '--split-device' in tail and '--check-headers' in tail
     assert f'10.9.0.1:{golden.DEFAULT_EXPERT_PORT}' in tail
 
