@@ -45,13 +45,16 @@ fn invalid(message: impl Into<String>) -> MsaError {
 }
 
 /// The frozen native MiniMax record ABIs: page-scoped FP8 codes/descales,
-/// or contiguous integer rows in independent K/V planes. BF16 is not exported.
+/// or contiguous BF16/integer rows in independent K/V planes.
 /// This describes physical exports; it does not enable their serving paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvLayout { Fp8, Integer(GqaPlaneIntKvLayout) }
+pub enum KvLayout { Fp8, Bf16, Integer(GqaPlaneIntKvLayout) }
 
 impl KvLayout {
     pub(crate) fn split_export_name(name: &str) -> (&str, Self) {
+        if let Some(base) = name.strip_suffix("_kv_bf16") {
+            return (base, Self::Bf16);
+        }
         for layout in GqaPlaneIntKvLayout::ALL {
             if let Some(base) = name.strip_suffix(layout.program_suffix()) {
                 return (base, Self::Integer(layout));
@@ -78,12 +81,13 @@ impl KvLayout {
     }
 
     pub const fn suffix(self) -> &'static str {
-        match self { Self::Fp8 => "", Self::Integer(layout) => layout.program_suffix() }
+        match self { Self::Fp8 => "", Self::Bf16 => "_kv_bf16", Self::Integer(layout) => layout.program_suffix() }
     }
 
     pub fn plane_bytes(self, heads: usize) -> [usize; 2] {
         match self {
             Self::Fp8 => [kv_plane_record_bytes(heads); 2],
+            Self::Bf16 => [heads * KV_HEAD_DIM * 2; 2],
             Self::Integer(layout) => [layout.k_plane(heads, KV_HEAD_DIM).record_bytes,
                 layout.v_plane(heads, KV_HEAD_DIM).record_bytes],
         }
@@ -92,11 +96,20 @@ impl KvLayout {
     pub const fn records(self, heads: usize) -> cuteafd_core::KvRecords {
         match self {
             Self::Fp8 => cuteafd_core::KvRecords::gqa_page_planes(KV_LAYOUT, heads, KV_HEAD_DIM),
+            Self::Bf16 => cuteafd_core::KvRecords::gqa_planes(cuteafd_core::GqaPlaneKvLayout::Bf16, heads, KV_HEAD_DIM),
             Self::Integer(layout) => cuteafd_core::KvRecords::gqa_int_planes(layout, heads, KV_HEAD_DIM),
         }
     }
 
+    fn cache_dtype(self) -> &'static str {
+        if self == Self::Bf16 { "bfloat16" } else { "uint8" }
+    }
+
     fn plane_shapes(self, pages: &str, heads: usize) -> [String; 2] {
+        if self == Self::Bf16 {
+            let shape = format!("[{pages},64,{heads},{KV_HEAD_DIM}]");
+            return [shape.clone(), shape];
+        }
         self.plane_bytes(heads).map(|bytes| format!("[{pages},64,{bytes}]{}",
             if self == Self::Fp8 { " scaled E4M3 records" } else { "" }))
     }
@@ -107,6 +120,8 @@ impl KvLayout {
             Self::Fp8 => (g["kv_format"].is_null() || g["kv_format"] == "fp8")
                 && (g["value_record_bytes"].is_null() || g["value_record_bytes"] == v)
                 && g["scale_offset"] == kv_scale_offset(heads) && g["scale_stride"] == kv_scale_stride(heads),
+            Self::Bf16 => g["kv_format"] == "bf16" && g["value_record_bytes"] == v
+                && g["scale_offset"].is_null() && g["scale_stride"].is_null(),
             Self::Integer(layout) => g["kv_format"] == layout.label() && g["value_record_bytes"] == v
                 && g["scale_offset"].is_null() && g["scale_stride"].is_null(),
         }
@@ -352,13 +367,13 @@ impl Layout {
                 operand("query", "bfloat16", format!("[rows,{q},128]"), "in"),
                 operand(
                     "key_cache",
-                    "uint8",
+                    self.kv_layout.cache_dtype(),
                     k,
                     "in",
                 ),
                 operand(
                     "value_cache",
-                    "uint8",
+                    self.kv_layout.cache_dtype(),
                     v,
                     "in",
                 ),
@@ -862,6 +877,47 @@ mod tests {
             }
         }
         assert!(!KvLayout::integer_export("minimax_index_decode_kv_i8"));
+    }
+
+    #[test]
+    fn native_bf16_readers_match_pin_2b_geometry_and_reject_legacy_metadata() {
+        for heads in [2, 4] {
+            for (mode, rows, extent) in [(Mode::AttentionDecode, 64, 64),
+                (Mode::AttentionDecode, 128, 128), (Mode::AttentionExtend, 4096, 64)] {
+                let mut layout = Layout::with_heads(mode, rows, extent, heads).unwrap();
+                layout.kv_layout = KvLayout::Bf16;
+                let (mut spec, _) = fixture(mode);
+                spec.name = layout.name();
+                spec.capacity_rows = rows;
+                for (key, value) in [("max_rows", rows), ("max_batch", extent),
+                    ("query_heads", heads * 16), ("kv_heads", heads),
+                    ("record_bytes", heads * 256), ("value_record_bytes", heads * 256)] {
+                    spec.geometry[key] = value.into();
+                }
+                spec.geometry["kv_format"] = "bf16".into();
+                for field in ["scale_offset", "scale_stride"] {
+                    spec.geometry.as_object_mut().unwrap().remove(field);
+                }
+                spec.scratch.insert("scratch".into(), layout.scratch);
+                let got = Layout::from_spec(&spec).unwrap();
+                assert_eq!(got, layout);
+                assert_eq!(KvLayout::record_export(&spec.name), Some(KvLayout::Bf16));
+                assert_eq!(got.kv_layout.plane_bytes(heads as usize), [heads as usize * 256; 2]);
+                for operand in &got.operands()[1..=2] {
+                    assert_eq!(operand.shape, format!("[pool_pages,64,{heads},128]"));
+                    assert_eq!(operand.dtype, "bfloat16");
+                }
+                let mut wrong = spec.clone();
+                wrong.geometry["scale_offset"] = 0.into();
+                assert!(Layout::from_spec(&wrong).is_err());
+                wrong = spec.clone();
+                wrong.geometry["record_bytes"] = (heads * 132).into();
+                assert!(Layout::from_spec(&wrong).is_err());
+            }
+        }
+        let (mut index, _) = fixture(Mode::IndexDecode);
+        index.name.push_str("_kv_bf16");
+        assert!(Layout::from_spec(&index).is_err());
     }
 
     #[test]

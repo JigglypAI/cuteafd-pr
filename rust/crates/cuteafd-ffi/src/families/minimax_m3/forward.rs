@@ -103,8 +103,8 @@ pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<F
     let kv = [("bfloat16", format!("[rows,{h},128]"), "in"),
         ("bfloat16", format!("[rows,{h},128]"), "in"),
         ("int64", "[rows] (physical slots; negative skips writes)".into(), "in"),
-        ("uint8", k, "out"),
-        ("uint8", v, "out")];
+        (layout.kv_layout.cache_dtype(), k, "out"),
+        (layout.kv_layout.cache_dtype(), v, "out")];
     let kv_refs = kv.iter().map(|(d, s, r)| (*d, s.as_str(), *r)).collect::<Vec<_>>();
     let operands: &[(&str, &str, &str)] = match layout.kind {
         Kind::ResidualNorm => &[("float32", "[rows,1,6144]", "in"), ("bfloat16", "[6144]", "in"),
@@ -198,6 +198,37 @@ mod tests {
         ProgramSpec { name: kind.name().into(), pointers: kind.names().iter().map(|s| (*s).into()).collect(),
             scalar_kinds: b"i".to_vec(), scratch: Default::default(), capacity_rows: 4096, geometry }
     }
+    #[test]
+    fn bf16_writer_accepts_only_native_plane_contract() {
+        for kind in [Kind::KvPack, Kind::KvPackHeads] {
+            let heads = kind.kv_heads().unwrap();
+            let mut export = spec(kind);
+            export.name = kind.export_name(KvLayout::Bf16);
+            export.geometry["kv_format"] = "bf16".into();
+            export.geometry["record_bytes"] = (heads * 256).into();
+            export.geometry["value_record_bytes"] = (heads * 256).into();
+            for field in ["scale_offset", "scale_stride"] {
+                export.geometry.as_object_mut().unwrap().remove(field);
+            }
+            let shapes = [format!("[rows,{heads},128]"), format!("[rows,{heads},128]"),
+                "[rows] (physical slots; negative skips writes)".into(),
+                format!("[pages,64,{heads},128]"), format!("[pages,64,{heads},128]")];
+            let entry = serde_json::json!({"op":kind.op(),
+                "scalars":[{"name":"rows","type":"int32"}],
+                "pointers":kind.names().iter().zip(shapes).enumerate().map(|(i,(name,shape))|
+                    serde_json::json!({"name":name,"shape":shape,
+                        "dtype":if i == 2 {"int64"} else {"bfloat16"},
+                        "role":if i >= 3 {"out"} else {"in"}})).collect::<Vec<_>>()});
+            assert_eq!(validate_entry(&export, &entry).unwrap().kv_layout, KvLayout::Bf16);
+            let mut wrong = entry.clone();
+            wrong["pointers"][3]["dtype"] = "uint8".into();
+            assert!(validate_entry(&export, &wrong).is_err());
+            wrong = entry;
+            wrong["pointers"][4]["shape"] = format!("[pages,64,{}]", heads*256).into();
+            assert!(validate_entry(&export, &wrong).is_err());
+        }
+    }
+
     #[test]
     fn integer_writer_checks_independent_k_and_v_record_geometry() {
         use cuteafd_core::GqaPlaneIntKvLayout::*;

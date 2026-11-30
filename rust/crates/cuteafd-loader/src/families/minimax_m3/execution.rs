@@ -716,7 +716,7 @@ mod tests {
         use cuteafd_core::GqaPlaneIntKvLayout::*;
         // Frozen K1 plane layout, D128. Sizes differ for i8:i4; FP8
         // retains the original page-scoped descales and byte extents.
-        for (layout, k, v) in [(KvLayout::Fp8, 528, 528),
+        for (layout, k, v) in [(KvLayout::Fp8, 528, 528), (KvLayout::Bf16, 1024, 1024),
             (KvLayout::Integer(I8), 544, 544), (KvLayout::Integer(I8I4), 544, 288),
             (KvLayout::Integer(I4), 288, 288)] {
             let cache = MsaCache::with_layout(2, 17, 4, 1024, layout).unwrap();
@@ -726,7 +726,7 @@ mod tests {
             assert_eq!(buffers["layer.1.values"], 17*64*v);
             assert_eq!(buffers["layer.1.index"], 17*8448);
             assert_eq!(layout.records(4).record_bytes(), Some((k+v) as usize));
-            for other in [KvLayout::Fp8, KvLayout::Integer(I8), KvLayout::Integer(I8I4), KvLayout::Integer(I4)] {
+            for other in [KvLayout::Fp8, KvLayout::Bf16, KvLayout::Integer(I8), KvLayout::Integer(I8I4), KvLayout::Integer(I4)] {
                 assert_eq!(layout.records(4) == other.records(4), layout == other);
             }
         }

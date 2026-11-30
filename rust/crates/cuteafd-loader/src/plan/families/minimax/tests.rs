@@ -2443,14 +2443,15 @@ fn minimax_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() 
 
 
 #[test]
-fn staged_integer_minimax_records_cannot_admit_the_fp8_engine() {
+fn staged_non_fp8_minimax_records_cannot_admit_the_fp8_engine() {
     let mut inputs = recipe_inputs(1, 4);
     let request = crate::placement::families::minimax_m3::request(inputs.context, None,
         crate::placement::Onboard::Layers(0), inputs.prefill,
         crate::placement::planner::Operation::Serving, None, Default::default());
-    for layout in cuteafd_core::GqaPlaneIntKvLayout::ALL {
-        inputs.kv_layout = cuteafd_ffi::minimax_m3::KvLayout::Integer(layout);
+    for layout in std::iter::once(cuteafd_ffi::minimax_m3::KvLayout::Bf16).chain(
+        cuteafd_core::GqaPlaneIntKvLayout::ALL.into_iter().map(cuteafd_ffi::minimax_m3::KvLayout::Integer)) {
+        inputs.kv_layout = layout;
         let error = inputs.admit(request.clone()).unwrap_err();
-        assert!(error.to_string().contains("integer MSA native serving qualification is pending"), "{error}");
+        assert!(error.to_string().contains("non-FP8 MSA native serving qualification is pending"), "{error}");
     }
 }

@@ -822,7 +822,7 @@ impl MiniMaxInputs {
 impl Recipe for MiniMaxInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
         if self.kv_layout != cuteafd_ffi::minimax_m3::KvLayout::Fp8 {
-            return Err(invalid("MiniMax integer MSA native serving qualification is pending"));
+            return Err(invalid("MiniMax non-FP8 MSA native serving qualification is pending"));
         }
         let cfg = &self.cfg;
         let maximum = self.maximum_pages();
