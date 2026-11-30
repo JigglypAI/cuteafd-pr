@@ -28,14 +28,11 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn super::super::FamilyMo
         Ok(shape) => shape,
         Err(error) => return unsupported_prefill(report, error),
     };
-    let mut shape = Shape::resolve(input, report, model, options, ShapePolicy::manifest_bounded());
+    let shape = Shape::resolve(input, report, model, options, ShapePolicy::manifest_bounded());
     if let Err(error) = crate::families::qwen4::validate_integer_target_records(
         shape.manifest.as_deref(), options.qwen_kv, shape.decode_rows) {
         report.refuse_placement(error.to_string(), "Install matching Qwen sparse integer KV exports.");
         return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![error.to_string()] };
-    }
-    if let Some(manifest) = &mut shape.manifest {
-        crate::families::qwen4::select_record_manifest(std::sync::Arc::make_mut(manifest), options.qwen_kv);
     }
     report.prefill_span_rows = Some(prefill.span_rows);
     if options.rtx_bytes.len() == 2 && options.head_split {
@@ -76,6 +73,9 @@ fn single_layout(report: &mut PlanReport, model: &dyn super::super::FamilyModel,
     let mut notes = vec![format!("resolved context {} tokens (checkpoint {})", shape.context_tokens, shape.checkpoint_context),
         format!("attention placement {}", report.attention_placement)];
     shape.select_card_plans(report, options, &mut notes);
+    if let Some(manifest) = &mut shape.manifest {
+        crate::families::qwen4::select_record_manifest(std::sync::Arc::make_mut(manifest), options.qwen_kv);
+    }
     let mtp = shape.native_layers > 0;
     let routed = model.spec().moe_layers();
     let all_onboarded = routed > 0

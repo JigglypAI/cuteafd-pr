@@ -737,8 +737,8 @@ pub fn dual_program_manifests(manifest: &serde_json::Value, sms: [u32; 2],
     let selected = |name: &str| crate::families::qwen4::selected_program(name, layout);
     let mut manifests = [manifest.clone(), manifest.clone()];
     for (owner, manifest) in manifests.iter_mut().enumerate() {
-        crate::families::qwen4::select_record_manifest(manifest, layout);
         cuteafd_core::coordinator_programs::select_card_plans(manifest, sms[owner])?;
+        crate::families::qwen4::select_record_manifest(manifest, layout);
         for entry in manifest["programs"].as_array_mut().into_iter().flatten() {
             if entry["name"].as_str().is_some_and(selected) {
                 if let Some(bytes) = cuteafd_core::coordinator_programs::attention_plan_scratch(&entry["geometry"], plan)? {
@@ -1758,6 +1758,13 @@ mod tests {
                     if sms[rank] == 170 { 8192 } else { 1024 });
             }
         }
+        // Malformed card metadata is a catalog error even on an unselected integer KV record.
+        let mut malformed = manifest.clone();
+        malformed["programs"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": "qwen4_sparse_gqa_kv_i4_m64", "card_plans": null
+        }));
+        assert!(dual_program_manifests(&malformed, [170, 188], plan, GqaRowServingLayout::Fp8)
+            .unwrap_err().to_string().contains("qwen4_sparse_gqa_kv_i4_m64"));
         assert!(dual_peer_diagnostics(false).is_empty());
         let demands = dual_peer_diagnostics(true);
         assert_eq!(demands.len(), 2);
