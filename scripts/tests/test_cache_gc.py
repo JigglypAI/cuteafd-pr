@@ -721,3 +721,250 @@ def test_no_manifest_docker_failure_skips_placement_cleanup_and_bad_manifest_sto
     assert 'invalid evidence pin manifest' in res_bad.stderr
     assert not sentinel.exists()
     assert (cache / 'builds/idle').exists()
+
+
+def test_expired_pin_skips_symlink_resolution_while_grace_enforces_it(cache, tmp_path, monkeypatch, capsys):
+    # Review #292 I1: repointed/broken escaping symlinks on an old pin MUST still fail closed
+    # during the 7-day grace window, and MUST NOT halt GC once fully expired past grace.
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (cache / 'builds/repointed').symlink_to(outside)
+    (cache / 'builds/broken_escape').symlink_to(outside / 'missing_target')
+    (cache / 'builds/top_loop').symlink_to(cache / 'builds')
+    write_pins(cache, [
+        {'path': 'builds/repointed', 'owner': 'agy', 'expires': '2026-12-10', 'reason': 'Repointed old link'},
+        {'path': 'builds/broken_escape', 'owner': 'claude', 'expires': '2026-12-10', 'reason': 'Broken old link'},
+        {'path': 'builds/top_loop', 'owner': 'codex', 'expires': '2026-12-10', 'reason': 'Loop to builds/'},
+    ])
+    t_grace_last = dt.datetime(2026, 12, 17, 23, 59, 59, tzinfo=dt.timezone.utc)
+    t_expired = dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc)
+    backdate(cache / 'builds/idle', age=t_grace_last.timestamp() - 30 * 86400)
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda root, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+    args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+
+    # Inside grace window (last second): escaping symlink MUST fail closed with exit 2.
+    assert gc.collect(cache, args, now_utc=t_grace_last) == 2
+    assert (cache / 'builds/idle').exists()
+    captured = capsys.readouterr()
+    assert 'escapes builds/ via symlink' in captured.err
+    assert 'ABORTED exit=2' in (cache / 'cache-gc.log').read_text(encoding='utf-8')
+
+    # Past grace window (next second): expired pins skip symlink resolution, ask operator to remove them,
+    # and normal cleanup proceeds.
+    assert gc.check_pins(cache, now_utc=t_expired) == 0
+    check_out = capsys.readouterr().out
+    assert 'please remove expired entry from evidence-pins.json' in check_out
+
+    assert gc.collect(cache, args, now_utc=t_expired) == 0
+    run_err = capsys.readouterr().err
+    assert 'please remove expired entry from evidence-pins.json' in run_err
+    assert not (cache / 'builds/idle').exists()
+
+    # Syntax errors on expired pins MUST still fail closed even past grace.
+    write_pins(cache, [
+        {'path': 'builds/../escape', 'owner': 'agy', 'expires': '2026-12-10', 'reason': 'Bad expired syntax'},
+    ])
+    with pytest.raises(gc.PinError, match='traversal segments'):
+        gc.load_pin_manifest(cache, now_utc=t_expired)
+
+
+def test_expired_vs_grace_escaping_symlink_under_asia_shanghai_both_scripts(cache, tmp_path):
+    # Review #292 I1 under TZ=Asia/Shanghai (UTC+8) for BOTH cache-gc and prune-placement-inputs.
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    store = cache / 'builds/placement-inputs'
+    store.mkdir(parents=True)
+    pub = store / ('a' * 40)
+    pub.mkdir()
+    (pub / 'INPUTS.json').write_text(json.dumps({'schema': 1, 'engine_commit': 'a' * 40, 'files': {}}))
+    (store / 'repointed').symlink_to(outside)
+    (store / 'broken_escape').symlink_to(outside / 'missing')
+    write_pins(cache, [
+        {'path': 'builds/placement-inputs/repointed', 'owner': 'agy', 'expires': '2026-12-10', 'reason': 'Repointed link'},
+        {'path': 'builds/placement-inputs/broken_escape', 'owner': 'claude', 'expires': '2026-12-10', 'reason': 'Broken link'},
+    ])
+    prune_script = ROOT / 'scripts/dev/prune-placement-inputs'
+    probe = f"""
+import datetime as dt, importlib.machinery, importlib.util, os, sys
+from pathlib import Path
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+gc_mod = load('cache_gc_r3_tz', {str(SCRIPT)!r})
+prune_mod = load('prune_r3_tz', {str(prune_script)!r})
+root = Path({str(cache)!r})
+
+# 2026-12-17T20:17:00Z == 2026-12-18 04:17+08 local -> STILL grace day 7 in UTC!
+t_grace = dt.datetime(2026, 12, 17, 20, 17, 0, tzinfo=dt.timezone.utc)
+assert dt.datetime.fromtimestamp(t_grace.timestamp()).date() == dt.date(2026, 12, 18)
+
+# 2026-12-18T00:00:00Z == 2026-12-18 08:00+08 local -> EXPIRED in UTC!
+t_expired = dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc)
+
+# Fake Docker/PRs/proc for both modules.
+gc_mod.docker_mounts = lambda: []
+gc_mod.process_paths = lambda r, ignore_own_cmdline=False: ([], 0)
+gc_mod.held_lock_inodes = lambda: set()
+prune_mod.open_pr_commits = lambda repository=prune_mod.REPOSITORY: {{}}
+prune_mod.GC.docker_mounts = lambda: []
+prune_mod.GC.process_paths = lambda r, ignore_own_cmdline=False: ([], 0)
+prune_mod.GC.held_lock_inodes = lambda: set()
+
+gc_args = type('Args', (), {{'days': 7.0, 'dry_run': False, 'no_docker_prune': True}})()
+prune_args = type('Args', (), {{'delete': True, 'keep_newest': 0, 'verbose': True}})()
+
+# Grace window under UTC+8: BOTH cache-gc and prune-placement-inputs MUST fail closed exit 2.
+assert gc_mod.collect(root, gc_args, now_utc=t_grace) == 2
+assert prune_mod.run(root, prune_args, now_utc=t_grace) == 2
+assert (root / 'builds/idle').exists()
+assert (root / 'builds/placement-inputs' / ('a' * 40)).is_dir()
+
+# Past grace window under UTC+8: BOTH succeed (exit 0) and clean up unpinned idle/unreferenced dirs.
+for dirpath, dirs, files in os.walk(root / 'builds/idle'):
+    for name in dirs + files:
+        os.utime(Path(dirpath) / name, (t_expired.timestamp() - 30 * 86400,) * 2, follow_symlinks=False)
+os.utime(root / 'builds/idle', (t_expired.timestamp() - 30 * 86400,) * 2, follow_symlinks=False)
+
+assert gc_mod.collect(root, gc_args, now_utc=t_expired) == 0
+assert not (root / 'builds/idle').exists()
+assert prune_mod.run(root, prune_args, now_utc=t_expired) == 0
+assert not (root / 'builds/placement-inputs' / ('a' * 40)).exists()
+print('BOTH_SCRIPTS_TZ_OK')
+"""
+    result = subprocess.run(
+        [sys.executable, '-c', probe],
+        capture_output=True, text=True, env={**os.environ, 'TZ': 'Asia/Shanghai'}, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert 'BOTH_SCRIPTS_TZ_OK' in result.stdout
+
+
+def test_manifest_in_root_symlink_and_toctou_fifo_swap_never_hangs(cache, tmp_path, monkeypatch):
+    # Review #292 NIT 2: single shared non-blocking manifest reader supports allowed in-root symlinks,
+    # rejects escaping symlinks, and never hangs if the manifest is swapped with a FIFO or symlink before open.
+    future = (utc_today() + dt.timedelta(days=10)).isoformat()
+    in_root_dir = cache / 'pin-store'
+    in_root_dir.mkdir()
+    real_manifest = in_root_dir / 'current.json'
+    real_manifest.write_text(json.dumps({
+        'schema': 1,
+        'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': future, 'reason': 'In-root symlink manifest'}],
+    }), encoding='utf-8')
+    pins_path = cache / gc.PINS_FILE
+    pins_path.symlink_to('pin-store/current.json')
+
+    # (a) Allowed in-root symlink works in cache-gc, --check-pins, and direct load_pin_manifest.
+    env_path = fake_docker(tmp_path, [])
+    check = subprocess.run(
+        [sys.executable, str(SCRIPT), '--check-pins', '--root', str(cache)],
+        capture_output=True, text=True, env={**os.environ, 'PATH': env_path}, timeout=30,
+    )
+    assert check.returncode == 0, check.stderr
+    assert 'evidence pin [active]: builds/idle' in check.stdout
+    run = run_script(cache, path=env_path)
+    assert run.returncode == 0, run.stderr
+    assert (cache / 'builds/idle').exists()
+
+    # (b) Escaping symlink still fails closed with exit 2.
+    outside = tmp_path / 'outside_manifest.json'
+    outside.write_text(json.dumps({'schema': 1, 'pins': []}), encoding='utf-8')
+    pins_path.unlink()
+    pins_path.symlink_to(outside)
+    escaped = run_script(cache, path=env_path)
+    assert escaped.returncode == 2
+    assert 'symlink escapes cache root' in escaped.stderr
+
+    # (c) TOCTOU swap to a FIFO right before os.open() fails closed immediately (no hang!).
+    pins_path.unlink()
+    pins_path.write_text(json.dumps({'schema': 1, 'pins': []}), encoding='utf-8')
+    real_open = os.open
+    swapped = {'done': False}
+
+    def swap_to_fifo_on_open(path, flags, *args, **kwargs):
+        if not swapped['done'] and Path(path) == gc.real(pins_path):
+            swapped['done'] = True
+            pins_path.unlink()
+            os.mkfifo(pins_path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', swap_to_fifo_on_open)
+    gc.real.cache_clear()
+    with pytest.raises(gc.PinError, match='must be a regular file'):
+        gc.load_pin_manifest(cache)
+    assert swapped['done']
+
+    # (d) TOCTOU swap to an escaping symlink right before os.open() is rejected by O_NOFOLLOW (ELOOP).
+    pins_path.unlink()
+    pins_path.write_text(json.dumps({'schema': 1, 'pins': []}), encoding='utf-8')
+    swapped_link = {'done': False}
+
+    def swap_to_symlink_on_open(path, flags, *args, **kwargs):
+        if not swapped_link['done'] and Path(path) == gc.real(pins_path):
+            swapped_link['done'] = True
+            pins_path.unlink()
+            pins_path.symlink_to(outside)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', swap_to_symlink_on_open)
+    gc.real.cache_clear()
+    with pytest.raises(gc.PinError, match='cannot open evidence-pins.json'):
+        gc.load_pin_manifest(cache)
+    assert swapped_link['done']
+
+
+def test_mid_run_abort_preserves_error_count_and_prints_kept_entries(tmp_path, monkeypatch, capsys):
+    # Review #292 NIT 1 & NIT 3: shared abort_run logs errors=N and prints already-collected kept lines.
+    root = tmp_path / 'midrun_abort_errors'
+    make(root / 'builds/aaa_pinned/blob', size=4096)
+    make(root / 'builds/bbb_fail/blob', size=4096)
+    make(root / 'builds/ccc_later/blob', size=4096)
+    for name in ('aaa_pinned', 'bbb_fail', 'ccc_later'):
+        backdate(root / 'builds' / name)
+    future = (utc_today() + dt.timedelta(days=10)).isoformat()
+    write_pins(root, [
+        {'path': 'builds/aaa_pinned', 'owner': 'agy', 'expires': future, 'reason': 'Pinned before abort'},
+    ])
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+
+    def fail_then_corrupt(path):
+        if path.name == 'bbb_fail':
+            (root / gc.PINS_FILE).write_text('{corrupt after oserror', encoding='utf-8')
+            raise OSError('simulated delete failure')
+        raise AssertionError(f'unexpected delete of {path}')
+
+    monkeypatch.setattr(gc, 'remove', fail_then_corrupt)
+    args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+    assert gc.collect(root, args) == 2
+    out = capsys.readouterr().out
+    assert 'kept     build' in out and 'Pinned before abort' in out
+    assert 'ABORTED exit=2' in out and 'errors=1' in out
+    log_lines = (root / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1
+    assert 'ABORTED exit=2' in log_lines[0] and 'deleted=0/2' in log_lines[0] and 'errors=1' in log_lines[0]
+    assert (root / 'builds/ccc_later/blob').is_file()
+
+
+@pytest.mark.parametrize('bad_date', [
+    '2026-12-05\n',
+    '٢٠٢٦-١٢-٠٥',
+])
+def test_pin_date_regex_rejects_trailing_newline_and_unicode_digits_with_format_error(cache, bad_date):
+    # Review #292 NIT 4: fullmatch ASCII date regex rejects trailing newline & non-ASCII digits
+    # with the exact "must be YYYY-MM-DD" format error message.
+    write_pins(cache, [
+        {'path': 'builds/idle', 'owner': 'agy', 'expires': bad_date, 'reason': 'Strict date regex'},
+    ])
+    with pytest.raises(gc.PinError, match='must be YYYY-MM-DD'):
+        gc.load_pin_manifest(cache, now_utc=dt.datetime(2026, 12, 1, 0, 0, 0, tzinfo=dt.timezone.utc))

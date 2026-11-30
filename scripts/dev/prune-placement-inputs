@@ -306,18 +306,28 @@ def run(root, args, *, now_utc=None):
     references, error = gather(root, now_utc=start_dt)
     gathered = time.time()
     if references is None:
-        log(f'{error}; deleting nothing')
-        if args.delete:
-            aborted = GC.format_aborted_summary(error, exit_code=2, now_utc=start_dt,
-                                                prefix='placement publications:')
-            print(aborted)
-            GC.append_gc_log(root, aborted)
-        return 2
+        return GC.abort_run(
+            root, error, log_fn=log, log_suffix='deleting nothing',
+            dry_run=not args.delete, now_utc=start_dt, prefix='placement publications:',
+        )
     if references.manifest is not None:
         GC.report_pins(references.manifest, emit=log)
     chosen, kept = plan(root, args.keep_newest, references)
     before = GC.free_bytes(root)
     deleted, deleted_allocated, errors = 0, 0, []
+
+    def abort_mid_run(problem, when):
+        kept_lines = (
+            [f'kept         {p.store:20} {p.path.name}: {p.reason}' for p in kept]
+            if args.verbose else ()
+        )
+        return GC.abort_run(
+            root, problem, log_fn=log, log_suffix='deleting nothing more',
+            dry_run=not args.delete, before=before, deleted=deleted, total=len(chosen),
+            deleted_allocated=deleted_allocated, errors=len(errors),
+            kept_lines=kept_lines, now_utc=when, prefix='placement publications:',
+        )
+
     for publication in chosen:
         line = f'{publication.store:20} {GC.gib(publication.allocated):>10}  {publication.commit or "-":40}  {publication.path}'
         if not args.delete:
@@ -330,32 +340,14 @@ def run(root, args, *, now_utc=None):
             references, problem = gather(root, now_utc=reread_dt)
             gathered = time.time()
             if references is None:
-                log(f'{problem}; deleting nothing more')
-                freed = GC.free_bytes(root) - before
-                aborted = GC.format_aborted_summary(
-                    problem, exit_code=2, deleted=deleted, total=len(chosen),
-                    deleted_allocated=deleted_allocated, freed=freed, now_utc=reread_dt,
-                    prefix='placement publications:',
-                )
-                print(aborted)
-                GC.append_gc_log(root, aborted)
-                return 2
+                return abort_mid_run(problem, reread_dt)
         else:
             GC.real.cache_clear()
             try:
                 manifest = GC.load_pin_manifest(root, now_utc=reread_dt)
             except GC.PinError as pin_error:
                 problem = f'invalid evidence pin manifest ({root / GC.PINS_FILE}): {pin_error}'
-                log(f'{problem}; deleting nothing more')
-                freed = GC.free_bytes(root) - before
-                aborted = GC.format_aborted_summary(
-                    problem, exit_code=2, deleted=deleted, total=len(chosen),
-                    deleted_allocated=deleted_allocated, freed=freed, now_utc=reread_dt,
-                    prefix='placement publications:',
-                )
-                print(aborted)
-                GC.append_gc_log(root, aborted)
-                return 2
+                return abort_mid_run(problem, reread_dt)
             references.gc.pins = manifest.active
             references.manifest = manifest
         reason = protection(publication, link_targets(publication.path.parent), references)

@@ -379,4 +379,52 @@ def test_mid_run_manifest_corruption_stops_placement_prune_with_exit_2_and_logs_
     assert len(remaining) == 2
     log_lines = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
     assert len(log_lines) == 1
-    assert 'ABORTED exit=2' in log_lines[0] and 'deleted=1/3' in log_lines[0]
+    assert 'ABORTED exit=2' in log_lines[0] and 'deleted=1/3' in log_lines[0] and 'errors=0' in log_lines[0]
+
+
+def test_mid_run_abort_in_placement_prune_preserves_error_count_and_verbose_kept(cache, monkeypatch, capsys):
+    # Review #292 NIT 1 & NIT 3: earlier OSError count and --verbose kept lines are preserved on mid-run abort.
+    store = cache / 'builds/placement-inputs'
+    calls = []
+
+    def fail_then_corrupt(publication, store_dir):
+        calls.append(publication.path.name)
+        if len(calls) == 1:
+            (cache / prune.GC.PINS_FILE).write_text('{corrupt after oserror', encoding='utf-8')
+            raise OSError('simulated publication delete error')
+        raise AssertionError(f'unexpected second remove: {publication.path}')
+
+    monkeypatch.setattr(prune, 'remove', fail_then_corrupt)
+    code = run(cache, monkeypatch, '--delete', '--verbose', heads={}, mounts=[])
+    assert code == 2
+    out = capsys.readouterr().out
+    assert 'kept         placement-inputs' in out and 'target of current' in out
+    assert 'ABORTED exit=2' in out and 'errors=1' in out
+    log_lines = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1
+    assert 'ABORTED exit=2' in log_lines[0] and 'deleted=0/3' in log_lines[0] and 'errors=1' in log_lines[0]
+    assert all((store / s).is_dir() for s in (sha(3), sha(4), sha(8)))
+
+
+def test_expired_escaping_symlink_in_placement_prune_vs_grace_cutoff(cache, tmp_path, monkeypatch):
+    # Review #292 I1: grace-window escaping symlink halts placement prune (exit 2); expired one does not.
+    store = cache / 'builds/placement-inputs'
+    outside = tmp_path / 'outside_escape'
+    outside.mkdir()
+    (store / 'repointed_pub').symlink_to(outside)
+    _write_pins(cache, [
+        {'path': 'builds/placement-inputs/repointed_pub', 'owner': 'agy', 'expires': '2026-12-10', 'reason': 'Old link'},
+    ])
+    monkeypatch.setattr(prune, 'open_pr_commits', lambda repository=prune.REPOSITORY: {})
+    monkeypatch.setattr(prune.GC, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(prune.GC, 'process_paths', lambda root, ignore_own_cmdline=False: ([], 0))
+    args = type('Args', (), {'delete': True, 'keep_newest': 2, 'verbose': False})()
+
+    t_grace = dt.datetime(2026, 12, 17, 23, 59, 59, tzinfo=dt.timezone.utc)
+    t_expired = dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc)
+
+    assert prune.run(cache, args, now_utc=t_grace) == 2
+    assert (store / sha(8)).is_dir()
+
+    assert prune.run(cache, args, now_utc=t_expired) == 0
+    assert not (store / sha(8)).exists()
