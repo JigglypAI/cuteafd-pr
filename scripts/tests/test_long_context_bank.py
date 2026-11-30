@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import pwd
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -370,6 +372,7 @@ def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
     import socket
 
     sb = WorkspaceSandbox(tmp_path / "cli_sb")
+    login_home = _fake_login_home(tmp_path / "login_home")  # never the real login
     pw = pwd.getpwuid(os.getuid())
     home = pw.pw_dir
     real_user = pw.pw_name
@@ -385,7 +388,7 @@ def test_cli_bwrap_ephemeral_cred_isolation(tmp_path):
         "id && hostname && ls -la && echo EPHEMERAL_ISOLATED_OK"
     )
     for cli_kind in ("codex", "claude"):
-        with ephemeral_cli_cred_dir(sb.root, cli_kind) as cred_dir:
+        with ephemeral_cli_cred_dir(sb.root, cli_kind, host_home=login_home) as cred_dir:
             assert cred_dir.is_dir()
             names = {p.name for p in cred_dir.iterdir()}
             if cli_kind == "codex":
@@ -696,3 +699,151 @@ def test_cli_sandbox_starts_the_selected_cli_by_full_path(tmp_path, monkeypatch)
     assert (proc.returncode, proc.stdout) == (0, "cli=nvm-v1.0.0 node=nvm-v1.0.0\n"), proc.stderr
     with pytest.raises(SandboxToolError, match="claude is not on the host PATH"):
         build_cli_bwrap_argv(cli_kind="claude", inner_cmd=["claude"], **kwargs)
+
+
+def _fake_login_home(home: Path) -> Path:
+    for name in (".codex/auth.json", ".claude/.credentials.json"):
+        _write(home / name, FAKE_SECRET, 0o600)
+    return home
+
+
+def _fake_cli_home(tmp_path: Path, monkeypatch) -> Path:
+    """A fake home with fake logins and the only node, codex and claude on PATH."""
+    home = _fake_login_home(tmp_path / "home")
+    prefix = _fake_nvm(home, "v1.0.0")
+    _fake_native(prefix / "bin/claude", "claude")
+    monkeypatch.setenv("PATH", f"{prefix}/bin:/usr/bin:/bin")
+    return home
+
+
+def _run_cli_sandbox(sb, cred_dir: Path, kind: str, home: Path, command: str) -> str:
+    cmd = build_cli_bwrap_argv(
+        sandbox_root=sb.root, cred_dir=cred_dir, cli_kind=kind,
+        inner_cmd=["/bin/bash", "-c", command], host_home=home,
+    )
+    proc = subprocess.run(cmd, env={}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+@needs_bwrap
+@pytest.mark.parametrize("kind", ["codex", "claude"])
+def test_login_directory_stays_the_same_between_prompts(tmp_path, monkeypatch, kind):
+    home = _fake_cli_home(tmp_path, monkeypatch)
+    outside = _write(tmp_path / "outside/host.txt", "HOST-DATA").parent
+    sb = WorkspaceSandbox(tmp_path / "sb")
+    with ephemeral_cli_cred_dir(sb.root, kind, host_home=home) as cred_dir:
+        inside, mounted = f"/sandbox/.ephemeral_cred_{kind}", f"/sandbox_cred/{kind}"
+        _run_cli_sandbox(
+            sb, cred_dir, kind, home,
+            f"mv {inside} /sandbox/moved; ln -sn {outside} {inside}; "
+            f"mv -T {mounted} /sandbox_cred/moved; true",
+        )
+        out = _run_cli_sandbox(
+            sb, cred_dir, kind, home, f"cat {mounted}/host.txt; echo x > {mounted}/new.txt; true"
+        )
+        assert "HOST-DATA" not in out
+        assert [p.name for p in outside.iterdir()] == ["host.txt"]
+        assert (cred_dir / "new.txt").is_file()
+        assert not cred_dir.resolve().is_relative_to(sb.root)
+        for directory in (cred_dir, cred_dir.parent):
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    assert not cred_dir.parent.exists()
+    assert not [p for p in sb.root.rglob("*") if p.name in ("auth.json", ".credentials.json")]
+    monkeypatch.setattr(long_context_harness.tempfile, "mkdtemp", lambda **_: str(sb.work_dir))
+    with pytest.raises(SandboxToolError, match="inside the sandbox root"):
+        with ephemeral_cli_cred_dir(sb.root, kind, host_home=home):
+            pass
+
+
+@needs_bwrap
+@pytest.mark.parametrize("planted", ["directory", "files"])
+@pytest.mark.parametrize("kind", ["run_shell", "codex", "claude"])
+def test_generated_etc_files_never_follow_sandbox_links(tmp_path, monkeypatch, kind, planted):
+    home = _fake_cli_home(tmp_path, monkeypatch)
+    names = ("passwd", "group", "hostname", "hosts")
+    outside = tmp_path / "outside"
+    for name in names:
+        _write(outside / name, f"original {name}")
+    sb = WorkspaceSandbox(tmp_path / "sb")
+    cred_dir = tmp_path / "cred"
+    cred_dir.mkdir()
+
+    def launch(command):
+        if kind == "run_shell":
+            return sb.execute_tool("run_shell", {"command": command})
+        return _run_cli_sandbox(sb, cred_dir, kind, home, command)
+
+    if planted == "directory":
+        plant = f"mv /sandbox/.sandbox_etc /sandbox/moved; ln -s {outside} /sandbox/.sandbox_etc; true"
+    else:
+        plant = "mkdir -p /sandbox/.sandbox_etc; " + "; ".join(
+            f"ln -sf {outside / name} /sandbox/.sandbox_etc/{name}" for name in names
+        )
+    launch(plant)
+    etc = sb.root / ".sandbox_etc"
+    assert (etc if planted == "directory" else etc / "passwd").is_symlink()
+    for _ in range(2):
+        out = launch("cat /etc/passwd; echo x 2>/dev/null >> /etc/passwd || echo read-only")
+        assert "Sandbox User" in out and "read-only" in out
+    assert {p.name: p.read_text() for p in outside.iterdir()} == {n: f"original {n}" for n in names}
+
+
+def test_login_copy_cleanup_fixes_permissions_or_stops(tmp_path, monkeypatch):
+    home = _fake_login_home(tmp_path / "home")
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o500)
+    sb = WorkspaceSandbox(tmp_path / "sb")
+    with ephemeral_cli_cred_dir(sb.root, "codex", host_home=home) as cred_dir:
+        locked = cred_dir / "a/locked"
+        locked.mkdir(parents=True)
+        (cred_dir / "auth.json").rename(locked / "auth.json")
+        (cred_dir / "a/link").symlink_to(outside)
+        for directory in (locked, cred_dir / "a", cred_dir):
+            directory.chmod(0)
+    assert not cred_dir.parent.exists()
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o500
+
+    def fail(*args, **kwargs):
+        raise OSError(f"cannot remove auth.json {FAKE_SECRET}")
+
+    with monkeypatch.context() as patch, pytest.raises(SandboxToolError) as caught:
+        with ephemeral_cli_cred_dir(sb.root, "codex", host_home=home) as cred_dir:
+            patch.setattr(long_context_harness.shutil, "rmtree", fail)
+    assert str(caught.value) == f"could not remove the login copy: {cred_dir.parent}"
+    assert caught.value.__suppress_context__
+    shutil.rmtree(cred_dir.parent)
+
+
+def test_file_tools_refuse_special_files_and_hide_host_paths(tmp_path):
+    sb = WorkspaceSandbox(tmp_path / "sb")
+    fifo = sb.work_dir / "pipe"
+    os.mkfifo(fifo)
+    results = []
+
+    def call_tools():
+        results.append(sb.execute_tool("read_file", {"path": "pipe"}))
+        results.append(sb.execute_tool("write_file", {"path": "pipe", "content": "x"}))
+        results.append(sb.execute_tool("edit_file", {"path": "pipe", "target": "a", "replacement": "b"}))
+
+    thread = threading.Thread(target=call_tools, daemon=True)
+    thread.start()
+    thread.join(5)
+    assert len(results) == 3 and all(r.startswith("Error") for r in results)
+    # A FIFO that replaces the file after the check does not block, even with a reader.
+    with pytest.raises(OSError):
+        long_context_harness._regular_file(str(fifo), os.O_WRONLY)
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    with pytest.raises(ValueError, match="not a regular file"):
+        long_context_harness._regular_file(str(fifo), os.O_WRONLY)
+    os.close(reader)
+    outside = _write(tmp_path / "outside.txt", "HOST-DATA")
+    (sb.work_dir / "link").symlink_to(outside)
+    with pytest.raises(OSError):
+        long_context_harness._regular_file(str(sb.work_dir / "link"), os.O_RDONLY)
+    sb.execute_tool("write_file", {"path": "sub/real.txt", "content": "a\n"})
+    assert sb.execute_tool("list_files", {}) == "sub/\nsub/real.txt (2 bytes)"
+    assert sb.execute_tool("edit_file", {"path": "sub/real.txt", "target": "a", "replacement": "b"}).startswith("Edited")
+    assert sb.execute_tool("read_file", {"path": "sub/real.txt"}) == "1: b"
+    error = sb.execute_tool("write_file", {"path": "sub", "content": "x"})
+    assert error.startswith("Error") and str(tmp_path) not in error

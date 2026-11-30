@@ -19,8 +19,10 @@ Security, privacy, and provenance guarantees:
 """
 from __future__ import annotations
 
+import atexit
 from contextlib import contextmanager
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -32,6 +34,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -152,6 +155,63 @@ _PRIVATE_DIRS = frozenset({"etc", ".ssh", ".aws", ".gnupg", ".docker", ".codex",
 
 class SandboxToolError(RuntimeError):
     """A host tool cannot be offered exactly and privately, so the sandbox must not launch."""
+
+
+@functools.lru_cache(maxsize=None)
+def _neutral_etc(home: str) -> Path:
+    """Private host directory of /etc files that map our uid and gid to 'user' on host 'sandbox'.
+
+    It is outside every sandbox root, so sandboxed code cannot change it. Removed at exit.
+    """
+    uid, gid = os.getuid(), os.getgid()
+    etc = Path(tempfile.mkdtemp(prefix="cuteafd-sandbox-etc-"))
+    atexit.register(shutil.rmtree, etc, ignore_errors=True)
+    for name, text in {
+        "passwd": (
+            "root:x:0:0:root:/root:/bin/bash\n"
+            "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
+            f"user:x:{uid}:{gid}:Sandbox User:{home}:/bin/bash\n"
+        ),
+        "group": f"root:x:0:\nnogroup:x:65534:\nuser:x:{gid}:\n",
+        "hostname": "sandbox\n",
+        "hosts": "127.0.0.1 localhost sandbox\n::1 localhost ip6-localhost ip6-loopback\n",
+    }.items():
+        with open(etc / name, "x", encoding="utf-8") as fh:
+            fh.write(text)
+    return etc
+
+
+def _regular_file(path: str, flags: int) -> int:
+    """open() opener that refuses links and special files, and never waits on a FIFO."""
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError("not a regular file")
+    return fd
+
+
+def _remove_login_copy(private: Path) -> None:
+    """Remove `private`, retrying once after restoring directory permissions, or raise."""
+    try:
+        shutil.rmtree(private)
+        return
+    except (OSError, RecursionError):
+        time.sleep(1)  # a process from the last launch may still be exiting
+    try:
+        for _, dirs, _, dir_fd in os.fwalk(private):
+            for name in dirs:
+                try:
+                    fd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                except OSError:
+                    continue  # a link, or already gone
+                try:
+                    os.chmod(f"/proc/self/fd/{fd}", 0o700)
+                finally:
+                    os.close(fd)
+        shutil.rmtree(private)
+    except (OSError, RecursionError):
+        # Hide the cause, which can name files inside.
+        raise SandboxToolError(f"could not remove the login copy: {private}") from None
 
 
 def _within(path: Path, root: Path | str) -> bool:
@@ -439,29 +499,6 @@ class WorkspaceSandbox:
             raise ValueError(f"path escapes sandbox: {rel}") from exc
         return resolved
 
-    def _ensure_neutral_etc(self) -> tuple[Path, Path, Path]:
-        """Generate neutral passwd, group, and hostname files mapping uid/gid to 'user'."""
-        etc_dir = self.root / ".sandbox_etc"
-        etc_dir.mkdir(parents=True, exist_ok=True)
-        uid, gid = os.getuid(), os.getgid()
-        passwd = etc_dir / "passwd"
-        group = etc_dir / "group"
-        hostname = etc_dir / "hostname"
-        passwd.write_text(
-            f"root:x:0:0:root:/root:/bin/bash\n"
-            f"nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
-            f"user:x:{uid}:{gid}:Sandbox User:/sandbox/.sandbox_home:/bin/bash\n",
-            encoding="utf-8",
-        )
-        group.write_text(
-            f"root:x:0:\n"
-            f"nogroup:x:65534:\n"
-            f"user:x:{gid}:\n",
-            encoding="utf-8",
-        )
-        hostname.write_text("sandbox\n", encoding="utf-8")
-        return passwd, group, hostname
-
     def _tool_argv(self) -> list[str]:
         """Tool binds for run_shell: tools are selected once per sandbox, private files checked every launch."""
         home = Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -494,7 +531,7 @@ class WorkspaceSandbox:
     def bwrap_argv(self, inner_cmd: list[str]) -> list[str]:
         """Build an unprivileged bubblewrap command with full namespace/network isolation
         and neutral /etc/passwd, /etc/group, /etc/hostname (never exposing host username/hostname)."""
-        passwd, group, hostname = self._ensure_neutral_etc()
+        etc = _neutral_etc("/sandbox/.sandbox_home")
         argv = [
             "bwrap",
             "--unshare-all",
@@ -521,9 +558,9 @@ class WorkspaceSandbox:
                 argv.extend(["--ro-bind", etc_item, etc_item])
         argv.extend(
             [
-                "--ro-bind", str(passwd), "/etc/passwd",
-                "--ro-bind", str(group), "/etc/group",
-                "--ro-bind", str(hostname), "/etc/hostname",
+                "--ro-bind", str(etc / "passwd"), "/etc/passwd",
+                "--ro-bind", str(etc / "group"), "/etc/group",
+                "--ro-bind", str(etc / "hostname"), "/etc/hostname",
             ]
         )
         if Path("/home/linuxbrew/.linuxbrew").is_dir():
@@ -565,6 +602,8 @@ class WorkspaceSandbox:
                 for p in sorted(target.rglob("*")):
                     if any(part.startswith(".git") or part == "target" for part in p.relative_to(self.work_dir).parts):
                         continue
+                    if p.is_symlink():
+                        continue
                     rel_p = p.relative_to(self.work_dir).as_posix()
                     if p.is_file():
                         entries.append(f"{rel_p} ({p.stat().st_size} bytes)")
@@ -576,7 +615,8 @@ class WorkspaceSandbox:
                 target = self._safe_path(args["path"])
                 if not target.is_file():
                     return f"Error: file not found: {args['path']}"
-                lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+                with open(target, encoding="utf-8", errors="replace", opener=_regular_file) as fh:
+                    lines = fh.read().splitlines()
                 start = max(1, int(args.get("start_line") or 1))
                 end = int(args.get("end_line") or len(lines))
                 end = min(len(lines), max(start, end))
@@ -587,21 +627,24 @@ class WorkspaceSandbox:
                 target = self._safe_path(args["path"])
                 content = str(args["content"])
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
+                with open(target, "w", encoding="utf-8", opener=_regular_file) as fh:
+                    fh.write(content)
                 return f"Wrote {args['path']} ({len(content)} chars, {len(content.splitlines())} lines)."
 
             if name == "edit_file":
                 target = self._safe_path(args["path"])
                 if not target.is_file():
                     return f"Error: file not found: {args['path']}"
-                old = target.read_text(encoding="utf-8")
+                with open(target, encoding="utf-8", opener=_regular_file) as fh:
+                    old = fh.read()
                 needle = str(args["target"])
                 repl = str(args["replacement"])
                 count = old.count(needle)
                 if count == 0:
                     return f"Error: target text not found in {args['path']}"
                 new = old.replace(needle, repl)
-                target.write_text(new, encoding="utf-8")
+                with open(target, "w", encoding="utf-8", opener=_regular_file) as fh:
+                    fh.write(new)
                 return f"Edited {args['path']} ({count} replacement(s), now {len(new.splitlines())} lines)."
 
             if name == "run_shell":
@@ -655,7 +698,8 @@ class WorkspaceSandbox:
         except SandboxToolError:
             raise  # a refused launch must stop the case, not become model-visible output
         except Exception as exc:
-            return f"Error executing {name}: {type(exc).__name__}: {exc}"
+            detail = exc.strerror if isinstance(exc, OSError) else str(exc)  # no host paths
+            return f"Error executing {name}: {type(exc).__name__}: {detail}".replace(str(self.root), "/sandbox")
 
 
 def _read_openrouter_key() -> str:
@@ -1295,14 +1339,16 @@ def ephemeral_cli_cred_dir(
     """Create a fresh per-case credential directory with ONLY the auth file and minimal config.
 
     Never binds or exposes real ~/.codex or ~/.claude history, memory, projects,
-    CLAUDE.md, AGENTS.md, plugins, or settings. Always deletes the temp dir on exit.
+    CLAUDE.md, AGENTS.md, plugins, or settings. The directory is outside the sandbox root
+    and its parent is never mounted, so sandboxed code cannot replace it. Always deletes
+    it on exit, and raises if it cannot. Nothing is copied back to the real login.
     """
     real_home = host_home or Path(pwd.getpwuid(os.getuid()).pw_dir)
-    cred_dir = (sandbox_root / f".ephemeral_cred_{cli_kind}").resolve()
-    if cred_dir.exists():
-        shutil.rmtree(cred_dir)
-    cred_dir.mkdir(parents=True, mode=0o700)
+    private = Path(tempfile.mkdtemp(prefix="cuteafd-sandbox-login-"))
     try:
+        if _within(private.resolve(), sandbox_root.resolve()):
+            raise SandboxToolError(f"the temporary directory is inside the sandbox root: {private}")
+        cred_dir = Path(tempfile.mkdtemp(dir=private))
         if cli_kind == "codex":
             src_auth = real_home / ".codex/auth.json"
             if src_auth.is_file():
@@ -1325,7 +1371,7 @@ def ephemeral_cli_cred_dir(
             raise ValueError(f"Unknown cli_kind: {cli_kind}")
         yield cred_dir
     finally:
-        shutil.rmtree(cred_dir, ignore_errors=True)
+        _remove_login_copy(private)
 
 
 def build_cli_bwrap_argv(
@@ -1342,28 +1388,7 @@ def build_cli_bwrap_argv(
     the uid/gid to 'user' and hostname to 'sandbox'.
     """
     real_home = host_home or Path(pwd.getpwuid(os.getuid()).pw_dir)
-    etc_dir = sandbox_root / ".sandbox_etc"
-    etc_dir.mkdir(parents=True, exist_ok=True)
-    uid, gid = os.getuid(), os.getgid()
-    passwd = etc_dir / "passwd"
-    group = etc_dir / "group"
-    hostname = etc_dir / "hostname"
-    hosts = etc_dir / "hosts"
-    passwd.write_text(
-        f"root:x:0:0:root:/root:/bin/bash\n"
-        f"nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
-        f"user:x:{uid}:{gid}:Sandbox User:/sandbox_home:/bin/bash\n",
-        encoding="utf-8",
-    )
-    group.write_text(
-        f"root:x:0:\n"
-        f"nogroup:x:65534:\n"
-        f"user:x:{gid}:\n",
-        encoding="utf-8",
-    )
-    hostname.write_text("sandbox\n", encoding="utf-8")
-    hosts.write_text("127.0.0.1 localhost sandbox\n::1 localhost ip6-localhost ip6-loopback\n", encoding="utf-8")
-
+    etc = _neutral_etc("/sandbox_home")
     argv = [
         "bwrap",
         "--unshare-user",
@@ -1396,10 +1421,10 @@ def build_cli_bwrap_argv(
             argv.extend(["--ro-bind", etc_item, etc_item])
     argv.extend(
         [
-            "--ro-bind", str(passwd), "/etc/passwd",
-            "--ro-bind", str(group), "/etc/group",
-            "--ro-bind", str(hostname), "/etc/hostname",
-            "--ro-bind", str(hosts), "/etc/hosts",
+            "--ro-bind", str(etc / "passwd"), "/etc/passwd",
+            "--ro-bind", str(etc / "group"), "/etc/group",
+            "--ro-bind", str(etc / "hostname"), "/etc/hostname",
+            "--ro-bind", str(etc / "hosts"), "/etc/hosts",
         ]
     )
     if Path("/run/systemd/resolve").is_dir():
