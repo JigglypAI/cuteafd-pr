@@ -116,8 +116,8 @@ pub fn manifest_context(manifest: &serde_json::Value, family: &str, heads: usize
         lookup(&format!("{family}_{suffix}"))?;
     }
     let partial = |begin| programs.iter().filter(|p| p["name"].as_str().is_some_and(|name|
-        name.starts_with(&format!("{family}_sparse_mla_partial_h{begin}_s"))
-            && name.ends_with(&format!("_m{decode_rows}"))))
+        cuteafd_core::coordinator_programs::is_attention_partial(
+            name, family, "sparse_mla", "", begin, decode_rows as usize)))
         .map(|p| p["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap_or(0)).max();
     Some(V4Context { selector_tile: cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile::from_geometry(
         &programs.iter().find(|p| p["name"] == format!("{family}_scored_index_topk_decode_m{decode_rows}"))?["geometry"]).ok()?, topk_scratch: lookup(&format!("{family}_scored_index_topk_decode_m{decode_rows}"))?,
@@ -741,6 +741,18 @@ mod default_tests {
             .collect::<Vec<_>>()});
         assert_eq!(manifest_context(&manifest, "dsv4f", 64, 64),
             Some(V4Context { selector_tile: None, topk_scratch: 0, partial_scratch: 6144 }));
+        // Only exact untagged names count, for capability and for scratch.
+        let mut tagged = manifest.clone();
+        for begin in [0, 32] {
+            for suffix in ["s4_kvi8_m64", "s4x_m64", "s_m64", "s4_m64_bf16", "s4_m128_m64"] {
+                tagged["programs"].as_array_mut().unwrap().push(serde_json::json!({
+                    "name": format!("dsv4f_sparse_mla_partial_h{begin}_{suffix}"),
+                    "scratch_bytes_at_capacity": {"scratch": 1 << 20}}));
+            }
+        }
+        assert_eq!(manifest_context(&tagged, "dsv4f", 64, 64), manifest_context(&manifest, "dsv4f", 64, 64));
+        tagged["programs"].as_array_mut().unwrap().retain(|p| p["name"] != names[5]);
+        assert_eq!(manifest_context(&tagged, "dsv4f", 64, 64), None);
         for missing in 0..names.len() {
             let mut incomplete = manifest.clone();
             incomplete["programs"].as_array_mut().unwrap().remove(missing);

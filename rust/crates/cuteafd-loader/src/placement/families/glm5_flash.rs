@@ -48,8 +48,8 @@ pub fn context_program_list() -> String {
 /// Needs the head split's compact commit too.
 pub fn context_programs<'n>(names: impl IntoIterator<Item = &'n str> + Clone,
     lookup: impl Fn(&str) -> Option<u64>) -> Option<GlmfAttention> {
-    let partial = |begin: u64| names.clone().into_iter()
-        .filter(|n| n.starts_with(&format!("glmf_sparse_mla_partial_h{begin}_s")) && n.ends_with("_m64"))
+    let partial = |begin: usize| names.clone().into_iter()
+        .filter(|n| cuteafd_core::coordinator_programs::is_attention_partial(n, "glmf", "sparse_mla", "", begin, 64))
         .filter_map(&lookup).max();
     CONTEXT_PROGRAMS.iter().chain(&["glmf2_kda_commit_c", "glmf_index_producer_c_m64", "glmf_index_producer_c_m4096"])
         .all(|n| lookup(n).is_some()).then_some(())?;
@@ -66,6 +66,15 @@ pub fn manifest_context(manifest: &serde_json::Value) -> Option<GlmfAttention> {
     context.selector_tile = cuteafd_core::coordinator_programs::scored_decode::ScoredDecodeTile::from_geometry(
         &programs.iter().find(|p| p["name"] == CONTEXT_PROGRAMS[0])?["geometry"]).ok()?;
     Some(context)
+}
+
+/// Whether an FP8 launch takes `name`'s plan-selected scratch: its own programs, the `_m128` ones
+/// with wide decode (`wide`) and the `glmf2_` shares with a second GPU (`split`). Another MLA
+/// record's recipe is never read, so it cannot fail or change an FP8 launch.
+pub(crate) fn recipe_program(name: &str, wide: bool, split: bool) -> bool {
+    cuteafd_core::coordinator_programs::fp8_base_record(name) == cuteafd_core::MlaKvLayout::Fp8
+        && ((name.starts_with("glmf_") && (wide || !name.ends_with("_m128")))
+            || (split && name.starts_with("glmf2_")))
 }
 
 /// Context admission selects the same partial program as runtime, not the largest exported variant.
@@ -92,7 +101,7 @@ pub fn manifest_context_for_cards(manifest: &serde_json::Value, heads: usize, sm
         let mut selected = manifest.clone();
         cuteafd_core::coordinator_programs::select_card_plans(&mut selected, sm_count.try_into()?)?;
         cuteafd_core::coordinator_programs::select_core_view_plans(&mut selected, plan,
-            |name| (name.starts_with("glmf_") && !name.ends_with("_m128")) || name.starts_with("glmf2_"))?;
+            |name| recipe_program(name, false, true))?;
         let Some(card) = manifest_context_for_plan(&selected, heads, sm_count, &plan)? else { return Ok(None) };
         context = Some(match context {
             Some(previous) => GlmfAttention { topk_scratch: previous.topk_scratch.max(card.topk_scratch),
@@ -579,6 +588,50 @@ pub(crate) mod tests {
         assert_eq!(planned, sampled);
     }
 
+
+    #[test]
+    fn context_capability_scratch_and_recipes_take_only_this_records_programs() {
+        use cuteafd_core::attention::{select_sparse_mla_manifest, AttentionPrecision};
+        let entry = |name: String, bytes: u64| serde_json::json!({"name": name,
+            "params": {"device_sm_counts": [170, 188], "row_caps": {"170": [64], "188": [64]}},
+            "scratch_bytes_at_capacity": {"scratch": bytes}});
+        let base: Vec<_> = CONTEXT_PROGRAMS.iter().chain(&["glmf2_kda_commit_c", "glmf_index_producer_c_m64",
+            "glmf_index_producer_c_m4096"]).map(|name| entry(name.to_string(), 70)).collect();
+        let partials = |suffix: &str, bytes: u64| [0, 32].map(|begin|
+            entry(format!("glmf_sparse_mla_partial_h{begin}_s4{suffix}"), bytes)).to_vec();
+        let others: Vec<_> = ["_kvbf16_m64", "_kvi8_m64", "_kvi4_m64", "_kvi2_m64", "_m64_kvi8", "x_m64"]
+            .into_iter().flat_map(|suffix| partials(suffix, 9000)).collect();
+        let manifest = |parts: &[Vec<serde_json::Value>]| serde_json::json!({"programs": parts.concat()});
+        let mixed = manifest(&[base.clone(), others.clone(), partials("_m64", 100)]);
+        assert_eq!(manifest_context(&mixed).unwrap().partial_scratch, 100, "another record was charged");
+        assert!(manifest_context(&manifest(&[base.clone(), others])).is_none(), "another record made context available");
+        let alternates = manifest(&[base.clone(), partials("_m64", 100), partials("_m64_bf16", 300)]);
+        assert_eq!(manifest_context(&alternates).unwrap().partial_scratch, 100);
+        for (mode, bytes) in [(AttentionPrecision::Fp8, 100), (AttentionPrecision::Bf16, 300)] {
+            let mut selected = alternates.clone();
+            select_sparse_mla_manifest(&mut selected, mode);
+            assert_eq!(manifest_context(&selected).unwrap().partial_scratch, bytes, "{mode}");
+        }
+        // A broken recipe on another record's program must not fail an FP8 launch.
+        let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(64, None, None).unwrap();
+        let broken = serde_json::json!({"attention_plan_capacity_rows": 64, "attention_plan_scratch": "broken"});
+        for name in ["glmf_sparse_mla_decode_kvi8_m64", "glmf2_sparse_mla_decode_kvbf16_m64"] {
+            let mut other = mixed.clone();
+            other["programs"].as_array_mut().unwrap().push(serde_json::json!({"name": name, "geometry": broken,
+                "scratch_bytes_at_capacity": {"scratch": 1}}));
+            assert!(manifest_context_for_cards(&other, 64, &[170, 188], plan).unwrap().is_some(), "{name}");
+        }
+        let mut own = mixed;
+        own["programs"].as_array_mut().unwrap().push(serde_json::json!({"name": "glmf_sparse_mla_decode_m64",
+            "geometry": broken, "scratch_bytes_at_capacity": {"scratch": 1}}));
+        assert!(manifest_context_for_cards(&own, 64, &[170], plan).is_err(), "an FP8 recipe is still checked");
+        for (name, wide, split, taken) in [("glmf_kda_m64", false, false, true), ("glmf_kda_m128", false, true, false),
+            ("glmf_kda_m128", true, false, true), ("glmf2_kda_m64", false, true, true),
+            ("glmf2_kda_m64", true, false, false), ("glmf_sparse_mla_decode_kvi4_m128", true, true, false),
+            ("glmf2_mla_producer_kvi8_m64", true, true, false), ("glm_producer_m64", true, true, false)] {
+            assert_eq!(recipe_program(name, wide, split), taken, "{name} wide={wide} split={split}");
+        }
+    }
 
     #[test]
     fn mismatched_card_recipes_resolve_auto_to_layers_but_keep_heads_explicit() {

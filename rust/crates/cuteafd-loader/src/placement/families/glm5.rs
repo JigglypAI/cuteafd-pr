@@ -94,7 +94,8 @@ pub fn context_programs<'n>(cfg: &GlmDsaConfig, names: impl IntoIterator<Item = 
     lookup: impl Fn(&str) -> Option<u64>) -> Option<GlmContext> {
     let family = cfg.program_family();
     let partial = |kind: &str, begin: usize| names.clone().into_iter()
-        .filter(|n| n.starts_with(&format!("{family}_{kind}_partial_h{begin}_s")) && n.ends_with("_m64"))
+        .filter(|n| cuteafd_core::coordinator_programs::is_attention_partial(
+            n, family, kind, "", begin, DECODE_ROWS as usize))
         .filter_map(&lookup).max();
     CONTEXT_PROGRAMS.iter().all(|n| lookup(&format!("{family}_{n}")).is_some()).then_some(())?;
     let mut partial_scratch = 0;
@@ -1524,6 +1525,42 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn context_capability_and_scratch_take_only_this_records_partials() {
+        use cuteafd_core::attention::{select_sparse_mla_manifest, AttentionPrecision};
+        let ml4 = GlmDsaConfig::from_hf(&crate::plan::testing::mistral_large4_config()).unwrap();
+        for cfg in [config(), ml4] {
+            let (family, half) = (cfg.program_family(), cfg.heads / 2);
+            let entry = |name: String, bytes: u64| serde_json::json!({"name": name,
+                "scratch_bytes_at_capacity": {"scratch": bytes}});
+            let mut base: Vec<_> = CONTEXT_PROGRAMS.iter().map(|n| entry(format!("{family}_{n}"), 70)).collect();
+            base.extend(cfg.attention_kinds().into_iter().map(|kind| entry(context_gather(&cfg, kind), 70)));
+            let partials = |suffix: &str, bytes: u64| cfg.attention_kinds().into_iter().flat_map(|kind| [0, half]
+                .map(|begin| entry(format!("{family}_{kind}_partial_h{begin}_s4{suffix}"), bytes))).collect::<Vec<_>>();
+            // Other records, an unknown tag, a misplaced one and no split count, all with more scratch.
+            let others: Vec<_> = ["_kvbf16_m64", "_kvi8_m64", "_kvi8_i8_m64", "_kvi4_m64", "_kvi4_i8_m64", "_kvi2_m64",
+                "_m64_kvi8", "x_m64"].into_iter().flat_map(|suffix| partials(suffix, 9000)).collect();
+            let context = |programs: &[serde_json::Value]| context_programs(&cfg,
+                programs.iter().filter_map(|p| p["name"].as_str()),
+                |name| programs.iter().find(|p| p["name"] == name)
+                    .map(|p| p["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap()));
+            let mixed = [base.clone(), others.clone(), partials("_m64", 100)].concat();
+            assert_eq!(context(&mixed).unwrap().partial_scratch, 100, "{family}: another record was charged");
+            // `glm5::core` asks only for capability, from the raw manifest names.
+            let only_others = [base.clone(), others].concat();
+            assert_eq!(context(&only_others), None, "{family}: another record made context available");
+            // A precision alternate counts only under its logical name, as at load.
+            let alternates = [base, partials("_m64", 100), partials("_m64_bf16", 300)].concat();
+            assert_eq!(context(&alternates).unwrap().partial_scratch, 100, "{family}");
+            for (mode, bytes) in [(AttentionPrecision::Fp8, 100), (AttentionPrecision::Bf16, 300)] {
+                let mut manifest = serde_json::json!({"programs": alternates});
+                select_sparse_mla_manifest(&mut manifest, mode);
+                assert_eq!(context(manifest["programs"].as_array().unwrap()).unwrap().partial_scratch, bytes,
+                    "{family} {mode}");
+            }
+        }
+    }
 
     #[test]
     fn context_manifest_scratch_matches_runtime_partial_recipe_for_every_plan() {

@@ -90,8 +90,7 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
                 report.attention_precision.as_ref().map(|precision| precision.mode).unwrap_or_default());
             cuteafd_core::coordinator_programs::select_card_plans(&mut selected, sms)?;
             cuteafd_core::coordinator_programs::select_core_view_plans(&mut selected, attention_plan,
-                |name| (name.starts_with("glmf_") && (decode_rows > 64 || !name.ends_with("_m128")))
-                    || (ranks == 2 && name.starts_with("glmf2_")))?;
+                |name| glmf::recipe_program(name, decode_rows > 64, ranks == 2))?;
             Ok(selected)
         }).transpose()?;
         let manifest = selected_manifest.as_ref();

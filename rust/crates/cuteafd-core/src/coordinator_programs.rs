@@ -351,6 +351,14 @@ fn partial_splits(name: &str, prefix: &str, suffix: &str) -> Option<usize> {
     splits.parse().ok()
 }
 
+/// Whether `name` is exactly `{family}_{kind}_partial_h{begin}_s{N}{record}_m{rows}` (`N` digits).
+/// Capability and admission checks use this match too: `record` is the launch's exact record tag
+/// (empty for FP8 and DeepSeek V4), so no other record, unknown tag or precision alternate not
+/// yet bound to its logical name makes context available or is charged.
+pub fn is_attention_partial(name: &str, family: &str, kind: &str, record: &str, begin: usize, rows: usize) -> bool {
+    partial_splits(name, &format!("{family}_{kind}_partial_h{begin}_s"), &format!("{record}_m{rows}")).is_some()
+}
+
 /// The `{family}_sparse_mla_partial_h{begin}_s{N}{record}_m{rows}` variants a GPU with `sms` SMs
 /// runs, as (row cap, program) ascending: the exporter's split plan per (SM count, row cap)
 /// (`row_caps`; a variant without it serves the full `rows` of its `device_sm_counts`), else
