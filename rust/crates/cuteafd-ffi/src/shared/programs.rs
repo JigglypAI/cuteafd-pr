@@ -334,7 +334,8 @@ impl<'a> Programs<'a> {
             let name = entry["name"].as_str().context("program without a name")?;
             let (_, spec) = self.programs.get_mut(name)
                 .with_context(|| format!("manifest program {name} is not in the library"))?;
-            if let Err(error) = crate::qwen_dense::validate_record_entry(name, entry) {
+            if let Err(error) = crate::qwen_dense::validate_record_entry(name, entry)
+                .and_then(|()| crate::inkling2::records::validate_entry(name, entry)) {
                 self.record_abi_errors.insert(name.to_owned(), error.to_string());
             }
             let pointers: Vec<String> = entry["pointers"].as_array().context("pointers")?

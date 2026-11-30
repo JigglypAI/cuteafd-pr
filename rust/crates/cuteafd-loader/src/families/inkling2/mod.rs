@@ -48,6 +48,43 @@ pub fn selected_target_program(name: &str, mini: bool, parts: usize, decode_rows
     true
 }
 
+/// Require the exact native writers and readers the rank will bind before charging their code.
+pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, mini: bool,
+    parts: usize, decode_rows: usize, global: cuteafd_core::GqaRowServingLayout,
+    swa: cuteafd_core::GqaRowServingLayout) -> anyhow::Result<()> {
+    if global.legacy().is_some() && swa.legacy().is_some() {
+        return Ok(());
+    }
+    let family = if mini { "inkling2_mini" } else { "inkling2" };
+    let suffix = if parts == 2 { "_tp2" } else { "" };
+    let capacity = if decode_rows > 64 { 128 } else { 64 };
+    let mut required = std::collections::BTreeSet::new();
+    for (kind, record) in [("local", swa), ("global", global)] {
+        if record.legacy().is_some() { continue; }
+        let tag = record.program_tag();
+        for precision in ["bf16", "f32"] {
+            required.insert(format!("{family}_kv_pack_{tag}_{precision}_v2{suffix}"));
+        }
+        required.insert(format!("{family}_{kind}_attention_prefill_{tag}_v2_m4096{suffix}"));
+        required.insert(format!("{family}_{kind}_attention_decode_{tag}_v2_m{capacity}{suffix}"));
+        if mini && capacity == 128 {
+            required.insert(format!("{family}_{kind}_attention_decode_{tag}_v2_m64"));
+        }
+    }
+    let entries = manifest.and_then(|m| m["programs"].as_array())
+        .ok_or_else(|| anyhow::anyhow!("{family}: integer target requires a native program manifest"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        let Some(name) = entry["name"].as_str().filter(|n| required.contains(*n)) else { continue; };
+        anyhow::ensure!(seen.insert(name), "{family}: duplicate selected integer target export {name}");
+        cuteafd_ffi::inkling2::records::validate_entry(name, entry)?;
+    }
+    for name in required {
+        anyhow::ensure!(seen.contains(name.as_str()), "{family}: missing selected integer target export {name}");
+    }
+    Ok(())
+}
+
 /// Existing recurrent stores have exactly two physical ABIs on the frozen
 /// pin. Reject other store stems rather than loading a neighboring variant.
 /// The portable draft projection family is format-independent.
@@ -66,6 +103,46 @@ pub fn selected_draft_program(name: &str, recurrent: Option<(cuteafd_core::GqaPl
 mod program_selection_tests {
     use super::*;
     use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout as Layout, PhysicalKvLayout};
+
+    #[test]
+    fn installed_integer_target_set_requires_the_exact_selected_writers_and_readers() -> anyhow::Result<()> {
+        use cuteafd_core::GqaRowServingLayout as Layout;
+        // Actual Pin 54 compiler records, including the unrelated Small TP2 local-ring reader.
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/inkling2_integer_records.json"))?;
+        let validate = |m: &serde_json::Value| super::validate_integer_target_records(
+            Some(m), true, 1, 128, Layout::I8I4, Layout::Bf16);
+        validate(&manifest)?;
+        let entries = manifest["programs"].as_array().unwrap();
+        for (index, entry) in entries.iter().enumerate() {
+            let name = entry["name"].as_str().unwrap();
+            let mut missing = manifest.clone();
+            missing["programs"].as_array_mut().unwrap().remove(index);
+            if !name.starts_with("inkling2_mini_") {
+                validate(&missing)?;
+                cuteafd_ffi::inkling2::records::validate_entry(name, entry)?;
+                let mut bad_ring = entry.clone();
+                bad_ring["pointers"][2]["shape"] = "[rings*1088,2144]".into();
+                assert!(cuteafd_ffi::inkling2::records::validate_entry(name, &bad_ring).is_err());
+                continue;
+            }
+            assert!(validate(&missing).unwrap_err().to_string().contains(name));
+            let mut duplicate = manifest.clone();
+            duplicate["programs"].as_array_mut().unwrap().push(entry.clone());
+            assert!(validate(&duplicate).is_err());
+            for (field, value) in [("role", "out"), ("shape", "[bad]"), ("dtype", "int64")] {
+                let mut corrupt = manifest.clone();
+                corrupt["programs"][index]["pointers"][0][field] = value.into();
+                assert!(validate(&corrupt).is_err(), "{name} {field}");
+            }
+            let mut corrupt = manifest.clone();
+            corrupt["programs"][index]["geometry"]["record_bytes"] = 2144.into();
+            assert!(validate(&corrupt).is_err(), "{name} record geometry");
+        }
+        assert!(super::validate_integer_target_records(None, true, 1, 64, Layout::I8I4, Layout::Bf16).is_err());
+        super::validate_integer_target_records(None, true, 1, 64, Layout::Fp8, Layout::Bf16)?;
+        Ok(())
+    }
 
     #[test]
     fn target_record_inventory_keeps_only_bound_global_ring_and_capacity() {

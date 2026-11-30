@@ -216,6 +216,9 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
             "Provide complete NVFP4 (layers 0..20) and MXFP8 (layers 20..24) headers.",
         )
     })?;
+    crate::families::inkling2::validate_integer_target_records(request.manifest.as_deref(), true, 1,
+        decode_rows as usize, request.kv_format, request.swa_format)
+        .map_err(|e| refused(e.to_string(), "Install matching Inkling Mini integer KV exports."))?;
     let allow_fallback = matches!(request.coordinator, Coordinator::Planned { .. });
     let local = local_package(
         request.catalog,
