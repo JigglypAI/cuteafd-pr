@@ -15,7 +15,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from probe import CODEBOOK, HIDDEN, INTERMEDIATE, digest, load_oracle
+from probe import CODEBOOK, HIDDEN, INTERMEDIATE, KIMI_REVISION, digest, load_oracle
 
 
 def activation_params(config):
@@ -38,7 +38,8 @@ def fixture_data(paths):
         with np.load(path, allow_pickle=False) as f:
             info = json.loads(str(f["identity"]))
             current, proj = info["tensor"].rsplit(".", 1)
-            if proj != field or (slot and current != slot) or info["codebook"] != CODEBOOK:
+            if (proj != field or (slot and current != slot) or info["codebook"] != CODEBOOK
+                    or info["width"] != 2 or info["comparison_source_revision"] != KIMI_REVISION):
                 raise ValueError("expected W1/W3/W2 of the same source-probe expert")
             if info["raw_sha256"] != hashlib.sha256(f["raw"].tobytes()).hexdigest():
                 raise ValueError("fixture tile digest mismatch")
@@ -53,13 +54,16 @@ def fixture_data(paths):
 
 
 def stage_data(args):
-    if not args.oracle or not args.input or not args.stage_sha256 or digest(args.stage) != args.stage_sha256:
-        raise ValueError("stage mode requires the matching stage SHA256, pinned oracle, and input")
+    if (not args.oracle or not args.input or not args.slot or not args.stage_sha256
+            or not args.input_sha256 or digest(args.stage) != args.stage_sha256
+            or digest(args.input) != args.input_sha256):
+        raise ValueError("stage requires trusted stage/input SHA256, expected layer/expert and public oracle")
     ref = load_oracle(args.oracle)
     packs, matrices = [], []
     with safe_open(args.stage, framework="pt", device="cpu") as f:
         m = f.metadata()
-        if m["format"] != "cuteafd.pmul1x-k2-expert-stage/1" or m["codebook"] != CODEBOOK:
+        if (m["format"] != "cuteafd.pmul1x-k2-expert-stage/1" or m["codebook"] != CODEBOOK
+                or (m["layer"],m["expert"]) != tuple(map(str,args.slot))):
             raise ValueError("wrong stage format or codebook")
         for field in ("w1", "w3", "w2"):
             prefix = f"language_model.model.layers.{m['layer']}.block_sparse_moe.experts.{m['expert']}.{field}"
@@ -152,6 +156,8 @@ if __name__ == "__main__":
     group.add_argument("--fixtures", type=Path, nargs=3)
     group.add_argument("--stage", type=Path)
     parser.add_argument("--stage-sha256")
+    parser.add_argument("--slot", type=int, nargs=2, metavar=("LAYER","EXPERT"))
+    parser.add_argument("--input-sha256")
     parser.add_argument("--input", type=Path)
     parser.add_argument("--input-key", default="x")
     parser.add_argument("--oracle", type=Path)
