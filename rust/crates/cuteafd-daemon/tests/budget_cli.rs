@@ -1379,6 +1379,93 @@ fn installed_mc_views_cover_executable_projection_manifests() {
     }
 }
 
+/// The real `plan` command on K3.1's own example configs and published checkpoint, against the
+/// published manifest and the same manifest plus the integer-record names. Every case runs, and
+/// both complete results are compared, refusals included. Only the host RAM is simulated.
+#[test]
+fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
+    let hf_home = require_installed_hf_home("installed_k31_plans_are_unchanged_by_integer_record_exports",
+        std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"));
+    let programs = installed_example_programs(
+        std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
+        &std::path::PathBuf::from(std::env::var_os("HOME").unwrap()));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let snapshot = require_installed_snapshot("K3.1 integer records", "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC",
+        Some("1455b31b0acc53f36df916864fb541d9f536b3f8"), &hf_home);
+    let published: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs).unwrap()).unwrap();
+    let mut mixed = published.clone();
+    // Labelled test data: only the names of unpublished integer-record programs, with scratch.
+    mixed["programs"].as_array_mut().unwrap().extend(
+        cuteafd_loader::families::kimi_k3::records::integer_record_programs().into_iter().map(|name|
+            serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 1u64 << 30}})));
+    // Each copy keeps the publication's other files (expert metadata, lib) beside its manifest.
+    let files = tempfile::tempdir().unwrap();
+    let publication = programs.parent().unwrap().parent().unwrap().canonicalize().unwrap();
+    let copies = [("published", &published), ("mixed", &mixed)].map(|(label, manifest)| {
+        let (copy, share) = (files.path().join(label), files.path().join(label).join("share"));
+        std::fs::create_dir_all(&share).unwrap();
+        for (from, to) in [(publication.clone(), &copy), (publication.join("share"), &share)] {
+            for entry in std::fs::read_dir(&from).unwrap().map(Result::unwrap) {
+                if !to.join(entry.file_name()).exists() && entry.file_name() != "PROGRAMS.json" {
+                    std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+        std::fs::write(share.join("PROGRAMS.json"), manifest.to_string()).unwrap();
+        copy
+    });
+    let mut cases = Vec::new();
+    for record in ["fp8", "bf16"] {
+        cases.push(("min", "1", "k6-compact", "auto", record));
+        for view in ["k6-compact", "original"] {
+            for attention in ["context", "heads", "layers"] {
+                cases.push(("max", "2", view, attention, record));
+            }
+        }
+    }
+    let run = |&(config, rtx, view, attention, record): &(&str, &str, &str, &str, &str), copy: &std::path::Path| {
+        let output = test_command(env!("CARGO_BIN_EXE_cuteafd")).arg("plan").arg(&snapshot)
+            .args(["--layout", "--json", "--rtx", rtx, "--spark-ranks", "6", "--core-view", view,
+                "--attention-placement", attention, "--mla-kv-cache", record, "--config"])
+            .arg(root.join(format!("examples/configs/kimi-k31-exl3-k2-mc-{config}.config")))
+            .arg("--workspace-manifest").arg(copy.join("share/PROGRAMS.json"))
+            .env("HF_HOME", &hf_home).output().unwrap();
+        // The copies' own paths are the only expected difference.
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(copy.to_str().unwrap(), "<copy>");
+        (output.status.code(), text(&output.stdout), text(&output.stderr))
+    };
+    let (mut differ, mut planned) = (Vec::new(), std::collections::BTreeSet::new());
+    for case in &cases {
+        let [before, after] = [0, 1].map(|index| run(case, &copies[index]));
+        let outcome = |result: &(Option<i32>, String, String)| {
+            let report: serde_json::Value = serde_json::from_str(&result.1).unwrap_or_default();
+            let fits = result.0 == Some(0) && report["placement_supported"] == true && report["fits"] == true;
+            let code = report["memory_layout"]["devices"].as_array().into_iter().flatten()
+                .filter(|device| device["kind"] == "rtx")
+                .map(|device| device["items"].as_array().into_iter().flatten()
+                    .filter(|item| item["group"] == "Kimi selected-program loaded code")
+                    .filter_map(|item| item["bytes"].as_u64()).sum::<u64>()).collect::<Vec<_>>();
+            let detail = if fits {
+                format!("planned: pool {}, code bytes {code:?}", report["memory_layout"]["pool_tokens"])
+            } else {
+                format!("refused: exit {:?}, hints {}, stderr {}", result.0, report["hints"],
+                    result.2.lines().last().unwrap_or_default())
+            };
+            (fits, !code.is_empty() && code.iter().all(|bytes| *bytes > 0), detail)
+        };
+        let (was, now) = (outcome(&before), outcome(&after));
+        let same = before == after;
+        eprintln!("K3.1 case {case:?}: published {}; mixed {}; identical {same}", was.2, now.2);
+        if !same { differ.push(format!("{case:?}: published {}; mixed {}", was.2, now.2)); }
+        if was.0 && now.0 {
+            assert!(was.1 && now.1, "{case:?}: a planned GPU has no code charge");
+            planned.insert(case.4);
+        }
+    }
+    assert!(differ.is_empty(), "integer records changed these K3.1 results:\n{}", differ.join("\n"));
+    assert_eq!(planned, ["fp8", "bf16"].into(), "each record needs a K3.1 plan that succeeds on both manifests");
+}
+
 #[test]
 fn installed_release_matrix_recipe_ids_parse_from_checkpoint_headers() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
