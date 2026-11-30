@@ -93,7 +93,7 @@ def world(tmp_path, monkeypatch):
     pr = {'state': 'OPEN', 'isDraft': False, 'baseRefName': 'dev', 'headRefOid': head}
     hosts = [land.Host('raptor', local, land.LocalTransport()), land.Host('maxq', remote, FakeRemote())]
     return SimpleNamespace(base=base, head=head, local=local, remote=remote, candidate=candidate, old=old, v4=v4,
-                           work=work, origin=origin, merged=merged, merge_pr=merge_pr, pr=pr, hosts=hosts)
+                           work=work, clone=clone, origin=origin, merged=merged, merge_pr=merge_pr, pr=pr, hosts=hosts)
 
 
 def args(world, **overrides):
@@ -262,3 +262,239 @@ def test_exporters_refuse_to_write_a_current_link_or_its_target(tmp_path):
                                 capture_output=True, text=True, timeout=120)
         assert result.returncode != 0 and 'land-pr' in result.stderr, (script, result.stderr[-400:])
         assert os.readlink(store / 'current') == 'a' * 40
+
+
+def make_fake_gh(tmp_path, monkeypatch, body):
+    bin_dir = tmp_path / 'fake-gh-bin'
+    bin_dir.mkdir(exist_ok=True)
+    log_file = tmp_path / 'gh-calls.log'
+    script = bin_dir / 'gh'
+    script.write_text(f'#!/bin/sh\necho "$*" >> "{log_file}"\n{body}\n')
+    script.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}:{os.environ["PATH"]}')
+    return log_file
+
+
+def branch_args(world, branch='work/agy/demo', **overrides):
+    values = dict(
+        pr=None, branch=branch, sha=world.head, match_head_commit=None,
+        pr_title=None, pr_body=None, no_pr=False,
+        publication=world.head, inputs_sha256=world.candidate,
+        v4_publication=None, v4_inputs_sha256=None, dry_run=False,
+    )
+    return SimpleNamespace(**{**values, **overrides})
+
+
+def run_branch(world, branch='work/agy/demo', fingerprints=None, hosts=None, create_pr=None, **overrides):
+    expected = fingerprints or {'all': FINGERPRINT, 'v4': FINGERPRINT}
+    kwargs = {'fingerprints': lambda head: expected}
+    if create_pr is not None:
+        kwargs['create_pr'] = create_pr
+    return land.run(branch_args(world, branch=branch, **overrides), hosts or world.hosts, **kwargs)
+
+
+def seed_local_branch(world, branch='work/agy/demo', commit_sha=None):
+    target = commit_sha or world.head
+    git(world.clone, 'fetch', '-q', 'origin', f'+refs/pull/7/head:refs/heads/{branch}')
+    if target != world.head:
+        git(world.clone, 'branch', '-f', branch, target)
+
+
+def test_branch_mode_happy_path_creates_best_effort_pr_pushes_dev_and_flips_both_hosts(
+        world, tmp_path, monkeypatch, capsys):
+    seed_local_branch(world, 'work/agy/demo')
+    gh_log = make_fake_gh(tmp_path, monkeypatch, '''
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+    echo "[]"
+    exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
+    echo "https://github.com/tpurtell/cuteafd/pull/999"
+    exit 0
+fi
+exit 1
+''')
+    rc = run_branch(world, branch='work/agy/demo', pr_title='Demo landing', pr_body='Automated test body')
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert git(world.origin, 'rev-parse', 'dev') == world.head
+    assert git(world.origin, 'rev-parse', 'refs/heads/work/agy/demo') == world.head
+    assert f'landed branch work/agy/demo (https://github.com/tpurtell/cuteafd/pull/999): dev {world.head}' in out.out
+    assert f'maxq:{world.remote}/placement-inputs/current -> {world.head}' in out.out
+    for builds in (world.local, world.remote):
+        assert link(builds) == world.head and link(builds, 'v4-placement-inputs') == 'b' * 40
+        assert sha256(builds / 'placement-inputs/current/INPUTS.json') == world.candidate
+    calls = gh_log.read_text()
+    assert 'pr list --repo tpurtell/cuteafd --head work/agy/demo --base dev --state open' in calls
+    assert 'pr create --repo tpurtell/cuteafd --base dev --head work/agy/demo --title Demo landing --body Automated test body' in calls
+
+
+def test_branch_mode_remote_only_branch_reuses_open_pr_and_cleans_temp_ref(world, tmp_path, monkeypatch, capsys):
+    git(world.work, 'push', '-q', 'origin', f'{world.head}:refs/heads/work/codex/remote-only')
+    gh_log = make_fake_gh(tmp_path, monkeypatch, '''
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+    echo '[{"number": 42, "url": "https://github.com/tpurtell/cuteafd/pull/42"}]'
+    exit 0
+fi
+echo "unexpected gh call: $*" >&2
+exit 1
+''')
+    rc = run_branch(world, branch='work/codex/remote-only', sha=None)
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert git(world.origin, 'rev-parse', 'dev') == world.head
+    assert 'https://github.com/tpurtell/cuteafd/pull/42' in out.out
+    assert 'pr create' not in gh_log.read_text()
+    for builds in (world.local, world.remote):
+        assert link(builds) == world.head
+    temp_refs = git(world.clone, 'for-each-ref', 'refs/land-pr-branch/')
+    assert temp_refs == ''
+
+
+@pytest.mark.parametrize('failure_mode', ['gh-fails', 'gh-bad-json', 'gh-missing'])
+def test_branch_mode_gh_offline_still_pushes_dev_and_flips_both_hosts(
+        world, tmp_path, monkeypatch, capsys, failure_mode):
+    seed_local_branch(world, 'work/agy/offline')
+    if failure_mode == 'gh-fails':
+        make_fake_gh(tmp_path, monkeypatch, 'echo "could not resolve host: api.github.com" >&2; exit 1')
+    elif failure_mode == 'gh-bad-json':
+        make_fake_gh(tmp_path, monkeypatch, 'echo "not-json"; exit 0')
+    elif failure_mode == 'gh-missing':
+        real_which = land.shutil.which
+        monkeypatch.setattr(land.shutil, 'which', lambda cmd: None if cmd == 'gh' else real_which(cmd))
+
+    rc = run_branch(world, branch='work/agy/offline')
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert 'warning: best-effort GitHub PR skipped' in out.err
+    assert 'continuing with direct local push' in out.err
+    assert f'landed branch work/agy/offline: dev {world.head}' in out.out
+    assert git(world.origin, 'rev-parse', 'dev') == world.head
+    for builds in (world.local, world.remote):
+        assert link(builds) == world.head
+        assert sha256(builds / 'placement-inputs/current/INPUTS.json') == world.candidate
+
+
+def test_branch_mode_no_pr_skips_gh_entirely_and_lands(world, tmp_path, monkeypatch, capsys):
+    seed_local_branch(world, 'work/agy/nopr')
+    gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
+    rc = run_branch(world, branch='work/agy/nopr', no_pr=True)
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert not gh_log.exists()
+    assert 'skipping best-effort GitHub PR (--no-pr)' in out.err
+    assert git(world.origin, 'rev-parse', 'dev') == world.head
+    for builds in (world.local, world.remote):
+        assert link(builds) == world.head
+
+
+@pytest.mark.parametrize('mutation,message', [
+    ('sha-mismatch', 'head is'),
+    ('stale', 'does not contain origin/dev'),
+    ('no-commits', 'has no commits ahead of origin/dev'),
+    ('missing-pub', 'not a real publication directory'),
+    ('corrupt-inputs', 'missing or invalid'),
+    ('modified-file', 'listed file differs'),
+    ('remote-differs', 'differs'),
+    ('origin-prefix', 'without the origin/ prefix'),
+    ('dev-branch', 'non-dev branch name'),
+])
+def test_branch_mode_refuses_invalid_states_before_pr_push_or_flip(
+        world, tmp_path, monkeypatch, capsys, mutation, message):
+    seed_local_branch(world, 'work/agy/bad')
+    gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
+    overrides = {}
+    branch = 'work/agy/bad'
+    if mutation == 'sha-mismatch':
+        overrides['sha'] = '0' * 40
+    elif mutation == 'stale':
+        git(world.work, 'checkout', '-q', 'dev')
+        commit(world.work, 'concurrent-dev')
+        git(world.work, 'push', '-q', 'origin', 'dev')
+    elif mutation == 'no-commits':
+        seed_local_branch(world, 'work/agy/bad', commit_sha=world.base)
+        overrides['sha'] = world.base
+    elif mutation == 'missing-pub':
+        overrides['publication'] = 'does-not-exist'
+    elif mutation == 'corrupt-inputs':
+        (world.local / 'placement-inputs' / world.head / 'INPUTS.json').write_text('{broken')
+    elif mutation == 'modified-file':
+        (world.local / 'placement-inputs' / world.head / 'share/PROGRAMS.json').write_text('tampered')
+    elif mutation == 'remote-differs':
+        publish(world.remote / 'placement-inputs', world.head, world.head)
+        (world.remote / 'placement-inputs' / world.head / 'INPUTS.json').write_text('{}')
+    elif mutation == 'origin-prefix':
+        branch = 'origin/work/agy/bad'
+    elif mutation == 'dev-branch':
+        branch = 'dev'
+
+    dev_before = git(world.origin, 'rev-parse', 'dev')
+    rc = run_branch(world, branch=branch, **overrides)
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert message in err
+    assert not gh_log.exists()
+    assert git(world.origin, 'rev-parse', 'dev') == dev_before
+    assert link(world.local) == link(world.remote) == 'a' * 40
+
+
+def test_branch_mode_concurrent_push_race_refuses_before_flipping_current(world, capsys):
+    seed_local_branch(world, 'work/agy/race')
+    raced_sha = []
+
+    def racing_pr(plan_, title=None, body=None):
+        git(world.work, 'checkout', '-q', 'dev')
+        raced_sha.append(commit(world.work, 'raced-on-dev'))
+        git(world.work, 'push', '-q', 'origin', 'dev')
+        return None
+
+    rc = run_branch(world, branch='work/agy/race', create_pr=racing_pr)
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert 'concurrently' in err and 'current was NOT flipped' in err
+    assert git(world.origin, 'rev-parse', 'dev') == raced_sha[0]
+    assert link(world.local) == link(world.remote) == 'a' * 40
+
+
+def test_branch_mode_dry_run_mutates_nothing(world, tmp_path, monkeypatch, capsys):
+    seed_local_branch(world, 'work/agy/dry')
+    gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
+    rc = run_branch(world, branch='work/agy/dry', dry_run=True)
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert f'dry run: branch work/agy/dry at {world.head} is ready to land onto dev' in out.out
+    assert 'would copy' in out.err
+    assert 'best-effort GitHub PR' in out.err
+    assert 'would flip' in out.err
+    assert not gh_log.exists()
+    assert git(world.origin, 'rev-parse', 'dev') == world.base
+    assert git(world.origin, 'ls-remote', '--heads', '.', 'refs/heads/work/agy/dry') == ''
+    assert not (world.remote / 'placement-inputs' / world.head).exists()
+    assert link(world.local) == link(world.remote) == 'a' * 40
+
+
+def test_parse_args_validates_pr_and_branch_modes():
+    sha = 'a' * 40
+    digest = 'b' * 64
+    parsed = land.parse_args(['7', '--match-head-commit', sha])
+    assert parsed.pr == 7 and parsed.branch is None and parsed.match_head_commit == sha
+
+    parsed = land.parse_args(['--branch', 'work/agy/demo', '--sha', sha, '--no-pr',
+                              '--publication', sha, '--inputs-sha256', digest])
+    assert parsed.pr is None and parsed.branch == 'work/agy/demo' and parsed.sha == sha and parsed.no_pr
+
+    parsed = land.parse_args(['--branch', 'work/agy/demo'])
+    assert parsed.pr is None and parsed.branch == 'work/agy/demo' and parsed.sha is None
+
+    for bad_argv in (
+        [],
+        ['7'],
+        ['7', '--branch', 'work/agy/demo', '--match-head-commit', sha],
+        ['7', '--match-head-commit', sha, '--no-pr'],
+        ['7', '--match-head-commit', sha, '--sha', sha],
+        ['--branch', 'work/agy/demo', '--sha', ''],
+        ['--branch', 'work/agy/demo', '--sha', 'not-a-sha'],
+        ['--branch', 'work/agy/demo', '--sha', sha, '--match-head-commit', 'c' * 40],
+    ):
+        with pytest.raises(SystemExit):
+            land.parse_args(bad_argv)
