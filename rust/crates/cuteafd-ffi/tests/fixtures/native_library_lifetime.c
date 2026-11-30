@@ -90,6 +90,15 @@ enum { FIXTURE_PROGRAM_CAPACITY = 4096 };
 static struct fixture_program_info draft_programs[FIXTURE_PROGRAM_CAPACITY];
 static struct { uint32_t ready; char event; } program_replies[FIXTURE_PROGRAM_CAPACITY];
 static uint32_t draft_program_count;
+/* Off unless a test records loads: then each loaded index is kept, and the device has 188 SMs. */
+static int record_program_loads;
+static uint8_t program_loaded[FIXTURE_PROGRAM_CAPACITY];
+void fixture_record_program_loads(void) {
+    record_program_loads = 1;
+    memset(program_loaded, 0, sizeof(program_loaded));
+}
+int fixture_program_loaded(uint32_t index) { return index < draft_program_count && program_loaded[index]; }
+int cuteafd_sm_count(void) { return record_program_loads ? 188 : 0; }
 static void event(char value);
 int fixture_register_program(uint32_t index, const char *name, uint32_t pointers,
                              const char *scalar_kinds, uint32_t scalars) {
@@ -117,7 +126,11 @@ int cuteafd_dsv4_program_info(uint32_t index, void *out) {
     if (index >= draft_program_count || !out) return 1;
     memcpy(out, &draft_programs[index], sizeof(draft_programs[index])); return 0;
 }
-int cuteafd_dsv4_program_load(uint32_t index) { return index >= draft_program_count; }
+int cuteafd_dsv4_program_load(uint32_t index) {
+    if (index >= draft_program_count) return 1;
+    if (record_program_loads) program_loaded[index] = 1;
+    return 0;
+}
 int fixture_register_reply(uint32_t index, uint32_t ready, char dispatch_event) {
     if (index >= draft_program_count || !ready || !dispatch_event) return 1;
     program_replies[index].ready = ready;

@@ -1856,7 +1856,8 @@ mod tests {
         let rows = 4096;
         let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", 96 << 30);
         let names = programs.iter().filter_map(|p| p["name"].as_str()).collect::<Vec<_>>();
-        let selected = cuteafd_loader::placement::ProgramSet::from_names(&["kimik3"], names);
+        let selected = cuteafd_loader::families::kimi_k3::records::launch_programs(
+            cuteafd_loader::placement::ProgramSet::from_names(&["kimik3"], names));
         let mut fixed = exchange_demands(rows, false)?;
         for rank in 0..2 {
             let code = cuteafd_loader::placement::inventory::loaded_code_allowance("kimik3", "exl3", true,

@@ -2910,9 +2910,17 @@ mod packing_inventory_tests {
         for core in [false, true] {
             let metadata = core.then_some(&manifest["families"]["dense_trellis_k6"]);
             let catalogue = packing_inventory_with_manifest(metadata, &[], entries.iter().copied())?;
-            let required = entries.iter().map(|&(name, _)| name).filter(|name| packing_program(name, core))
+            let required = packing_programs(entries.iter().map(|&(name, _)| name), core)
                 .collect::<std::collections::BTreeSet<_>>();
             ensure!(!required.is_empty(), "installed Kimi program group is empty");
+            // The filter drops none of a BF16 or FP8 launch's record programs, and keeps unlisted ones.
+            for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
+                for name in cuteafd_loader::families::kimi_k3::records::record_programs(format) {
+                    assert!(!packing_program(&name, core) || required.contains(name.as_str()), "{name} (core={core})");
+                }
+            }
+            assert!(classify_packing_inventory(packing_programs(entries.iter().map(|&(name, _)| name)
+                .chain(["kimik31_sparse_mla_m64_i8"]), core), &catalogue).is_err());
             let classified = classify_packing_inventory(required.iter().copied(), &catalogue)?;
             assert_eq!(required, classified.iter().map(|(name, _)| *name).collect(),
                 "installed Kimi required/classified program sets differ (core={core})");
@@ -2935,16 +2943,17 @@ mod packing_inventory_tests {
             .context("CuteAFD builds root unavailable")?;
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
             .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
-        let entries = manifest["programs"].as_array().context("installed program inventory")?.iter()
+        // Without and with every integer-record program; `manifest` above is the publication.
+        let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&manifest);
+        let entries = baseline["programs"].as_array().context("installed program inventory")?.iter()
             .map(|program| Ok((program["name"].as_str().context("installed program name")?, &program["geometry"])))
             .collect::<Result<Vec<_>>>()?;
         let published = entries.iter().map(|&(name, _)| name).collect::<Vec<_>>();
-        // Labelled test data: the names of the unpublished integer-record programs.
-        let integer = cuteafd_loader::families::kimi_k3::records::integer_record_programs();
+        let mixed = full["programs"].as_array().unwrap().iter()
+            .map(|program| program["name"].as_str().unwrap()).collect::<Vec<_>>();
         for core in [false, true] {
             let metadata = core.then_some(&manifest["families"]["dense_trellis_k6"]);
             let catalogue = packing_inventory_with_manifest(metadata, &[], entries.iter().copied())?;
-            let mixed = published.iter().copied().chain(integer.iter().map(String::as_str)).collect::<Vec<_>>();
             assert!(classify_packing_inventory(packing_programs(mixed.iter().copied(), core), &catalogue).is_ok(),
                 "an integer record export stops a BF16 or FP8 launch (core={core})");
             assert_eq!(classify_packing_inventory(packing_programs(mixed.iter().copied(), core), &catalogue)?,

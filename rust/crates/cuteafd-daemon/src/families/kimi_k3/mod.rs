@@ -33,4 +33,6 @@ mod core_native_tests;
 #[cfg(test)]
 mod core_layer_tests;
 #[cfg(test)]
+mod record_load_tests;
+#[cfg(test)]
 mod scoring_qualification;

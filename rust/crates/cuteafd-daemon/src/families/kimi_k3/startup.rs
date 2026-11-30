@@ -616,16 +616,15 @@ mod tests {
         let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
             .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
-        let published = manifest["programs"].as_array().context("installed program inventory")?.iter()
-            .map(|program| program["name"].as_str().context("installed program name")).collect::<Result<Vec<_>>>()?;
-        // Labelled test data: the names of the unpublished integer-record programs.
-        let integer = cuteafd_loader::families::kimi_k3::records::integer_record_programs();
+        let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&manifest);
+        let [published, full] = [&baseline, &full].map(|manifest| manifest["programs"].as_array().unwrap().iter()
+            .map(|program| program["name"].as_str().expect("installed program name")).collect::<Vec<_>>());
         for families in [&["kimik3"][..], &["kimik3", "kimi"], &["kimik3", "kimik31"], &["kimik3", "kimik31", "kimi"]] {
             let mut today = cuteafd_loader::placement::ProgramSet::from_names(families, published.iter().copied());
             today.names.sort();
             let charged = charged_programs(families, published.iter().copied(), &[]);
             assert_eq!(charged, today, "{families:?}: today's charged programs changed");
-            let mixed = charged_programs(families, published.iter().copied().chain(integer.iter().map(String::as_str)), &[]);
+            let mixed = charged_programs(families, full.iter().copied(), &[]);
             assert_eq!(mixed.module_bytes(), charged.module_bytes(), "{families:?}: serve charges an integer record");
             assert_eq!(mixed, charged, "{families:?}: serve counts an integer record");
         }
@@ -838,7 +837,8 @@ mod tests {
         let mut lane = LaneLayout::for_ranks(&full, 4096, 4096, 1_048_576, scratch_1gpu, 1)?;
         *lane = (*lane).clone().with_dsa(&full, dsa_scratch)?;
         let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", PRO_TOTAL_BYTES);
-        let selected = cuteafd_loader::placement::ProgramSet::from_manifest(&manifest, &["kimik3", "kimik31"]);
+        let selected = cuteafd_loader::families::kimi_k3::records::launch_programs(
+            cuteafd_loader::placement::ProgramSet::from_manifest(&manifest, &["kimik3", "kimik31"]));
         let pending = cuteafd_loader::placement::inventory::loaded_code_allowance(
             "kimik3", "exl3", false, 0, arch, Some(&selected),
         ).pending(arch.context_bytes, arch.context_bytes);

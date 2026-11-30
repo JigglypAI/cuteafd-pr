@@ -3381,7 +3381,8 @@ pub(super) mod tests {
             .with_live_projection_rows(96, 1)?;
 
         let arch = ArchContext::for_device("sm_120", PRO_TOTAL_BYTES);
-        let selected = ProgramSet::from_manifest(&manifest, &["kimik3", "kimik31"]);
+        let selected = cuteafd_loader::families::kimi_k3::records::launch_programs(
+            ProgramSet::from_manifest(&manifest, &["kimik3", "kimik31"]));
         let code_allowance = loaded_code_allowance("kimik3", "exl3", false, 0, arch, Some(&selected));
 
         let try_prefix = |last_layer: usize, free_bytes: u64, graphs: bool, verify_rows: usize| -> Result<Admission> {

@@ -94,18 +94,25 @@ mod tests {
         for name in record_programs(MlaKvLayout::Bf16) {
             assert!(published.contains(name.as_str()), "{name} is not published");
         }
-        // No integer record is published, so today's launches lose nothing.
-        assert_eq!(integer_record_programs().iter().filter(|name| published.contains(name.as_str())).count(), 0);
+        // Every integer record is published, each program once. The names are this file's, not the
+        // exporter's table, so a name missing or changed on either side fails.
+        let integer = integer_record_programs();
+        assert_eq!(integer.len(), 161, "unique integer-record programs");
+        let exported = programs.iter().filter_map(|p| p["name"].as_str()).filter(|name| integer.contains(*name))
+            .collect::<Vec<_>>();
+        assert_eq!(exported.len(), integer.len(), "integer-record programs published");
+        assert_eq!(exported.into_iter().collect::<BTreeSet<_>>(), integer.iter().map(String::as_str).collect());
+        // Nor does the publication have a Kimi integer record this list does not.
+        let unlisted = programs.iter().filter(|p| p["geometry"]["kv_cache"].as_str().is_some_and(|kv| kv.starts_with('i')))
+            .filter_map(|p| p["name"].as_str()).filter(|name| ["kimik3_", "kimik31_", "mla_"].iter()
+                .any(|prefix| name.starts_with(prefix)) && !integer.contains(*name)).collect::<Vec<_>>();
+        assert!(unlisted.is_empty(), "unlisted Kimi integer-record programs: {unlisted:?}");
         Ok(())
     }
 
     #[test]
     fn installed_kimi_launches_are_charged_the_same_with_integer_records_added() -> Result<()> {
-        let manifest = installed_manifest()?;
-        let mut mixed = manifest.clone();
-        // Labelled test data: only the names of unpublished integer-record programs, with scratch.
-        mixed["programs"].as_array_mut().unwrap().extend(integer_record_programs().into_iter().map(|name|
-            serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 1 << 30}})));
+        let (manifest, mixed) = crate::plan::testing::kimi_record_manifests(&installed_manifest()?);
         for families in FAMILIES {
             let published = ProgramSet::from_manifest(&manifest, families);
             assert_eq!(launch_programs(published.clone()), published, "{families:?}: today's set changed");

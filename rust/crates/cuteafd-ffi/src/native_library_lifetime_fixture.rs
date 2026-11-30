@@ -281,6 +281,24 @@ impl Fixture {
         Ok(())
     }
 
+    /// From here on, keep the index of every program the library loads (and report 188 SMs).
+    pub fn record_program_loads(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: the export only resets fixture-owned state.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_record_program_loads")?() };
+        Ok(())
+    }
+
+    /// Names of the registered `entries` loaded since [`Self::record_program_loads`].
+    pub fn loaded_programs(&self, library: &NativeLibrary, entries: &[serde_json::Value])
+        -> Result<std::collections::BTreeSet<String>> {
+        // SAFETY: the export bounds-checks its index and reads fixture-owned state.
+        let loaded = unsafe { library.lib.get::<unsafe extern "C" fn(u32) -> i32>(b"fixture_program_loaded")? };
+        entries.iter().enumerate().filter_map(|(index, entry)| {
+            let index = match u32::try_from(index) { Ok(index) => index, Err(error) => return Some(Err(error.into())) };
+            (unsafe { loaded(index) } != 0).then(|| Ok(entry["name"].as_str().context("fixture program name missing")?.to_owned()))
+        }).collect()
+    }
+
     /// Attach an explicit readiness check and dispatch marker to a registered reply program.
     pub fn register_reply(&self, library: &NativeLibrary, index: u32, ready: u32, event: u8) -> Result<()> {
         // SAFETY: the fixture validates the index and copies these scalar values.

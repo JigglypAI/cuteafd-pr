@@ -1226,18 +1226,14 @@ fn kimi_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
 
 #[test]
 fn installed_manifest_plans_are_unchanged_by_integer_record_exports() -> Result<()> {
-    use crate::{families::kimi_k3::records::integer_record_programs,
-        placement::{AttentionPlacement, OnboardSetting}};
+    use crate::placement::{AttentionPlacement, OnboardSetting};
     use cuteafd_core::MlaKvLayout;
     let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
     let published: Value = serde_json::from_slice(&std::fs::read(&path)
         .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
-    let mut mixed = published.clone();
-    // Labelled test data: only the names of unpublished integer-record programs, with scratch.
-    mixed["programs"].as_array_mut().context("installed program inventory")?.extend(integer_record_programs()
-        .into_iter().map(|name| serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 1u64 << 30}})));
+    let (baseline, full) = testing::kimi_record_manifests(&published);
     let files = tempfile::tempdir()?;
-    let paths = [("published", &published), ("mixed", &mixed)].map(|(label, manifest)| {
+    let paths = [("baseline", &baseline), ("full", &full)].map(|(label, manifest)| {
         let file = files.path().join(format!("{label}.json"));
         std::fs::write(&file, manifest.to_string()).map(|()| file)
     });
