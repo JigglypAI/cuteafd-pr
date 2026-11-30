@@ -987,9 +987,9 @@ impl<'e, 'a> Execution<'e, 'a> {
         Ok(())
     }
 
-    pub(super) fn graph_regime_warmed_per_rank(&self, rows: usize) -> Result<Vec<(i32, bool)>> {
+    pub(super) fn graph_capture_ready_per_rank(&self, rows: usize) -> Result<Vec<(i32, bool)>> {
         self.main.graphs.iter().enumerate()
-            .map(|(rank, bank)| Ok((self.main.device(rank)?.id, bank.regime_warmed(rows))))
+            .map(|(rank, bank)| Ok((self.main.device(rank)?.id, bank.capture_ready(rows))))
             .collect()
     }
 

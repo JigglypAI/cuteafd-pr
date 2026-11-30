@@ -182,6 +182,75 @@ fn host_copy_batch_preserves_order_at_stack_boundary() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn sm_copy_regions_batches_up_to_max_regions_in_one_launch() -> Result<()> {
+    let _ledger = memory_ledger::test_guard();
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    let max_regions = crate::shared::peer_exchange::SM_COPY_MAX_REGIONS;
+    assert_eq!(max_regions, 64);
+    let stride = 24usize;
+    let total = max_regions * stride;
+    let mut source = library.alloc_device_buffer(total, memory_ledger::TEST)?;
+    let mut target = library.alloc_device_buffer(total, memory_ledger::TEST)?;
+    let input: Vec<u8> = (0..total).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+    let stream = 1usize as *mut c_void;
+    // SAFETY: fixture owns source/target device buffers of `total` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(input.as_ptr(), source.ptr.cast(), total);
+        std::ptr::write_bytes(target.ptr.cast::<u8>(), 0, total);
+    }
+    // Reject empty and >64 batches cleanly before issuing any native call.
+    // SAFETY: empty/oversized slices are rejected before dereferencing pointers.
+    assert!(unsafe { library.sm_copy_regions(&[], stream) }.is_err());
+    let oversized: Vec<_> = (0..=max_regions)
+        .map(|_| (target.ptr, source.ptr.cast_const(), 1u64))
+        .collect();
+    // SAFETY: oversized slice is rejected before calling native.
+    assert!(unsafe { library.sm_copy_regions(&oversized, stream) }.is_err());
+
+    // Copy all 64 disjoint regions in reversed order in ONE native launch (1 'C' event).
+    let regions: Vec<_> = (0..max_regions)
+        .map(|i| {
+            let src_idx = max_regions - 1 - i;
+            let len = if i % 3 == 0 { 16 } else { 19 };
+            (
+                target.ptr.wrapping_byte_add(i * stride),
+                source.ptr.wrapping_byte_add(src_idx * stride).cast_const(),
+                len as u64,
+            )
+        })
+        .collect();
+    let before = fixture.events()?;
+    // SAFETY: all 64 regions are disjoint live views inside source and target.
+    unsafe { library.sm_copy_regions(&regions, stream)?; }
+    let after = fixture.events()?;
+    assert_eq!(
+        after.strip_prefix(before.as_str()),
+        Some("C"),
+        "all 64 regions must execute in exactly one cuteafd_sm_copy_regions launch"
+    );
+    // SAFETY: fixture completed immediate copies into target.
+    let actual = unsafe { std::slice::from_raw_parts(target.ptr.cast::<u8>(), total) };
+    for i in 0..max_regions {
+        let src_idx = max_regions - 1 - i;
+        let len = if i % 3 == 0 { 16 } else { 19 };
+        assert_eq!(
+            &actual[i * stride..i * stride + len],
+            &input[src_idx * stride..src_idx * stride + len],
+            "region {i} byte mismatch"
+        );
+        assert!(
+            actual[i * stride + len..(i + 1) * stride].iter().all(|&b| b == 0),
+            "region {i} overwrote trailing bytes"
+        );
+    }
+    library.free_device_buffer(&mut target)?;
+    library.free_device_buffer(&mut source)?;
+    Ok(())
+}
+
 /// #2544: a reservation-only upload into an unreserved destination is refused
 /// with the typed error before any event, staging or copy; after the startup
 /// reservation it uploads into exactly the reserved staging, never a new one.

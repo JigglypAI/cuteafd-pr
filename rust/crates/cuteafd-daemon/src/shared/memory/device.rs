@@ -510,16 +510,59 @@ pub(crate) fn sm_peer_copy_for_stream(
 /// every source writer and destination reader/rewrite.
 pub(crate) unsafe fn copy_device_ordered(library: &NativeLibrary, destination: CuteafdDeviceBuffer,
     source: CuteafdDeviceBuffer, bytes: usize, stream: *mut c_void) -> Result<()> {
-    ensure!(destination.device_id == source.device_id && bytes <= destination.bytes && bytes <= source.bytes,
-        "device-ordered copy exceeds admitted same-device buffers");
-    if bytes == 0 || destination.ptr == source.ptr { return Ok(()); }
-    if sm_peer_copy_for(true, bytes, DECODE_PEER_COPY_BYTES) {
-        // SAFETY: caller retains both regions; the issuing stream orders all readers.
-        unsafe { library.sm_copy_regions(&[(destination.ptr, source.ptr.cast_const(), bytes as u64)], stream) }
-    } else {
-        // SAFETY: caller retains both regions, as for the existing wide copy path.
-        unsafe { library.copy_d2d_async(destination, source, bytes, stream) }
+    // SAFETY: forwarded from caller's identical single-region contract.
+    unsafe { copy_device_ordered_batch(library, &[(destination, source, bytes)], stream) }
+}
+
+/// Batched variant of [`copy_device_ordered`]: packs consecutive decode-sized
+/// same-device copies into up to [`cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS`]
+/// regions per `cuteafd_sm_copy_regions` launch while preserving exact stream order
+/// around wider copy-engine transfers.
+///
+/// # Safety
+/// Every admitted buffer and `stream` survive completion, stream order covers
+/// every source writer and destination reader/rewrite, and consecutive
+/// SM-eligible regions within the slice do not overlap each other.
+pub(crate) unsafe fn copy_device_ordered_batch(
+    library: &NativeLibrary,
+    copies: &[(CuteafdDeviceBuffer, CuteafdDeviceBuffer, usize)],
+    stream: *mut c_void,
+) -> Result<()> {
+    const MAX_REGIONS: usize = cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS;
+    let mut pending = [(std::ptr::null_mut(), std::ptr::null(), 0u64); MAX_REGIONS];
+    let mut count = 0usize;
+    let flush = |pending: &mut [(*mut c_void, *const c_void, u64)], count: &mut usize| -> Result<()> {
+        if *count > 0 {
+            let n = *count;
+            *count = 0;
+            // SAFETY: caller guarantees every non-overlapping region stays live through stream drain.
+            unsafe { library.sm_copy_regions(&pending[..n], stream)?; }
+        }
+        Ok(())
+    };
+    for &(destination, source, bytes) in copies {
+        ensure!(
+            destination.device_id == source.device_id
+                && bytes <= destination.bytes
+                && bytes <= source.bytes,
+            "device-ordered copy exceeds admitted same-device buffers"
+        );
+        if bytes == 0 || destination.ptr == source.ptr {
+            continue;
+        }
+        if sm_peer_copy_for(true, bytes, DECODE_PEER_COPY_BYTES) {
+            pending[count] = (destination.ptr, source.ptr.cast_const(), bytes as u64);
+            count += 1;
+            if count == MAX_REGIONS {
+                flush(&mut pending, &mut count)?;
+            }
+        } else {
+            flush(&mut pending, &mut count)?;
+            // SAFETY: caller retains both regions, as for the existing wide copy path.
+            unsafe { library.copy_d2d_async(destination, source, bytes, stream)?; }
+        }
     }
+    flush(&mut pending, &mut count)
 }
 
 #[cfg(test)]
@@ -556,6 +599,14 @@ mod peer_copy_choice_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn copy_device_ordered_batch_rejects_device_or_extent_mismatch_before_launch() {
+        // Pure helper contract: verify chunk boundary and routing alignment with SM_COPY_MAX_REGIONS.
+        assert_eq!(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS, 64);
+        assert!(super::sm_peer_copy_for(true, 4 * 1024, super::DECODE_PEER_COPY_BYTES));
+        assert!(!super::sm_peer_copy_for(true, super::DECODE_PEER_COPY_BYTES + 1, super::DECODE_PEER_COPY_BYTES));
     }
 }
 

@@ -74,6 +74,9 @@ mod diagnostic_abi_tests {
 /// `CUTEAFD_PEER_MAX_PLANES`.
 pub const PEER_MAX_PLANES: usize = 4;
 
+/// `CUTEAFD_SM_COPY_MAX_REGIONS`.
+pub const SM_COPY_MAX_REGIONS: usize = 64;
+
 /// One `cuteafd_p2p_probe` measurement (see `cuteafd_peer_exchange.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum P2pTest {
@@ -524,9 +527,9 @@ impl NativeLibrary {
         Ok(())
     }
 
-    /// Copies up to four byte regions (`(destination, source, bytes)`, any
-    /// alignment) with SM loads and stores on `stream`, then a system-scope
-    /// fence (`cuteafd_sm_copy_regions`).
+    /// Copies up to [`SM_COPY_MAX_REGIONS`] byte regions
+    /// (`(destination, source, bytes)`, any alignment) with SM loads and stores
+    /// on `stream`, then a system-scope fence (`cuteafd_sm_copy_regions`).
     ///
     /// # Safety
     /// Every pointer is a device pointer (or a mapped host alias) valid for
@@ -534,14 +537,30 @@ impl NativeLibrary {
     /// regions do not overlap.
     pub unsafe fn sm_copy_regions(&self, regions: &[(*mut c_void, *const c_void, u64)], stream: *mut c_void)
         -> Result<()> {
-        type F = unsafe extern "C" fn(*const *mut c_void, *const *const c_void, *const u64, u32, *mut c_void) -> i32;
-        ensure!((1..=4).contains(&regions.len()), "{} regions in one SM copy", regions.len());
-        let destinations: Vec<_> = regions.iter().map(|r| r.0).collect();
-        let sources: Vec<_> = regions.iter().map(|r| r.1).collect();
-        let bytes: Vec<_> = regions.iter().map(|r| r.2).collect();
+        ensure!(
+            (1..=SM_COPY_MAX_REGIONS).contains(&regions.len()),
+            "{} regions in one SM copy",
+            regions.len()
+        );
+        let mut destinations = [std::ptr::null_mut(); SM_COPY_MAX_REGIONS];
+        let mut sources = [std::ptr::null(); SM_COPY_MAX_REGIONS];
+        let mut bytes = [0u64; SM_COPY_MAX_REGIONS];
+        for (i, &(dst, src, len)) in regions.iter().enumerate() {
+            destinations[i] = dst;
+            sources[i] = src;
+            bytes[i] = len;
+        }
+        let copy_fn = self.cuteafd_sm_copy_regions()?;
         // SAFETY: the caller vouches for the regions; native copies the descriptors.
-        let status = unsafe { self.lib.get::<F>(b"cuteafd_sm_copy_regions")?(destinations.as_ptr(), sources.as_ptr(),
-            bytes.as_ptr(), regions.len() as u32, stream) };
+        let status = unsafe {
+            copy_fn(
+                destinations.as_ptr(),
+                sources.as_ptr(),
+                bytes.as_ptr(),
+                regions.len() as u32,
+                stream,
+            )
+        };
         ensure!(status == 0, "SM region copy failed with CUDA error {status}");
         Ok(())
     }

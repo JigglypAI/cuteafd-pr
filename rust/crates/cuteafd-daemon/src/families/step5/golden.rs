@@ -1237,7 +1237,7 @@ fn graph_oracle<'e, 'a>(execution: &super::execution::Execution<'e, 'a>,
         (MAX_ROWS, ExpertV2SourceKind::MtpVerify, Cycle::Verify)] {
         let mut outputs: Vec<Vec<f32>> = Vec::new();
         let mut captured = Vec::new();
-        let warmed_before = execution.graph_regime_warmed_per_rank(rows)?;
+        let warmed_before = execution.graph_capture_ready_per_rank(rows)?;
         let any_cold = warmed_before.iter().any(|&(_, warmed)| !warmed);
         let arms = oracle_arms(&warmed_before);
         for &arm in arms {

@@ -268,15 +268,16 @@ __global__ void sm_copy(uint4* destination, const uint4* source, uint64_t units)
     destination[i] = source[i];
 }
 
-// Up to four byte regions in one launch (the Spark exchange's staging into
-// mapped host memory). A region whose pointers and length are 16-byte
-// aligned moves in uint4 units, any other byte by byte. SM copies run in
-// stream order behind stream memory waits, which copy-engine work need not.
+// Up to CUTEAFD_SM_COPY_MAX_REGIONS byte regions in one launch (Spark exchange
+// staging into mapped host memory and batched per-layer KV appends). A region
+// whose pointers and length are 16-byte aligned moves in uint4 units, any other
+// byte by byte. SM copies run in stream order behind stream memory waits, which
+// copy-engine work need not.
 struct Regions {
-  const uint8_t* source[4];
-  uint8_t* destination[4];
-  uint64_t bytes[4];
-  uint32_t vector[4];
+  const uint8_t* source[CUTEAFD_SM_COPY_MAX_REGIONS];
+  uint8_t* destination[CUTEAFD_SM_COPY_MAX_REGIONS];
+  uint64_t first[CUTEAFD_SM_COPY_MAX_REGIONS + 1];
+  uint64_t vector_mask;
   uint32_t count;
 };
 
@@ -335,15 +336,21 @@ __global__ void pull_frames(PullFrames pull) {
 }
 
 __global__ void copy_regions(Regions regions) {
+  const uint64_t total = regions.first[regions.count];
   const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
-  const uint64_t first = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  for (uint32_t r = 0; r < regions.count; ++r) {
-    if (regions.vector[r]) {
-      const uint4* source = reinterpret_cast<const uint4*>(regions.source[r]);
-      uint4* destination = reinterpret_cast<uint4*>(regions.destination[r]);
-      for (uint64_t i = first; i < regions.bytes[r] / 16; i += stride) destination[i] = source[i];
+  for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += stride) {
+    uint32_t lo = 0, hi = regions.count;
+    while (lo + 1 < hi) {
+      const uint32_t mid = (lo + hi) >> 1;
+      if (regions.first[mid] <= i) lo = mid;
+      else hi = mid;
+    }
+    const uint64_t unit = i - regions.first[lo];
+    if ((regions.vector_mask >> lo) & 1ull) {
+      reinterpret_cast<uint4*>(regions.destination[lo])[unit] =
+          reinterpret_cast<const uint4*>(regions.source[lo])[unit];
     } else {
-      for (uint64_t i = first; i < regions.bytes[r]; i += stride) regions.destination[r][i] = regions.source[r][i];
+      regions.destination[lo][unit] = regions.source[lo][unit];
     }
   }
   // System-scope visibility before a following stream write publishes them.
@@ -894,20 +901,27 @@ extern "C" int32_t cuteafd_pull_frames(const cuteafd_pull_frames_t* const* repli
 
 extern "C" int32_t cuteafd_sm_copy_regions(void* const* destinations, const void* const* sources,
     const uint64_t* bytes, uint32_t count, void* stream) {
-  if (!destinations || !sources || !bytes || !count || count > 4 || !stream) return cudaErrorInvalidValue;
+  if (!destinations || !sources || !bytes || !count || count > CUTEAFD_SM_COPY_MAX_REGIONS || !stream) {
+    return cudaErrorInvalidValue;
+  }
   Regions regions{};
   regions.count = count;
-  uint64_t largest = 1;
+  regions.first[0] = 0;
+  uint64_t total_units = 0;
+  uint64_t vector_mask = 0;
   for (uint32_t r = 0; r < count; ++r) {
     if (bytes[r] && (!destinations[r] || !sources[r])) return cudaErrorInvalidValue;
     regions.source[r] = static_cast<const uint8_t*>(sources[r]);
     regions.destination[r] = static_cast<uint8_t*>(destinations[r]);
-    regions.bytes[r] = bytes[r];
-    regions.vector[r] = ((reinterpret_cast<uintptr_t>(sources[r]) | reinterpret_cast<uintptr_t>(destinations[r]) |
+    const bool vector = ((reinterpret_cast<uintptr_t>(sources[r]) | reinterpret_cast<uintptr_t>(destinations[r]) |
         bytes[r]) & 15) == 0;
-    const uint64_t units = regions.vector[r] ? bytes[r] / 16 : bytes[r];
-    if (units > largest) largest = units;
+    if (vector) vector_mask |= (1ull << r);
+    const uint64_t units = vector ? bytes[r] / 16 : bytes[r];
+    if (units > UINT64_MAX - total_units) return cudaErrorInvalidValue;
+    total_units += units;
+    regions.first[r + 1] = total_units;
   }
-  copy_regions<<<staging_blocks(largest), 256, 0, static_cast<cudaStream_t>(stream)>>>(regions);
+  regions.vector_mask = vector_mask;
+  copy_regions<<<staging_blocks(std::max<uint64_t>(total_units, 1)), 256, 0, static_cast<cudaStream_t>(stream)>>>(regions);
   return cudaGetLastError();
 }

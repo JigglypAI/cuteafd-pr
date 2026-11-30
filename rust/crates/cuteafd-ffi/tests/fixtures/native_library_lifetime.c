@@ -887,7 +887,7 @@ int cuteafd_copy_d2d_async(struct device_buffer dst, struct device_buffer src,
 int cuteafd_sm_copy_regions(void *const *destinations, const void *const *sources,
     const uint64_t *bytes, uint32_t count, void *stream) {
     if (!immediate_copies || extent_only || !destinations || !sources || !bytes ||
-        !stream || count < 1 || count > 4) return 1;
+        !stream || count < 1 || count > 64) return 1;
     for (uint32_t i = 0; i < count; ++i) {
         if (!destinations[i] || !sources[i]) return 1;
         memcpy(destinations[i], sources[i], (size_t)bytes[i]);

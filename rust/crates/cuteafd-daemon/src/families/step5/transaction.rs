@@ -868,31 +868,23 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                     .enqueue_format(&stage.stream, [key, value], unit_rows, heads, format)?
             };
         let units = self.unit_mode();
-        for whole in &self.sequences {
-            let sequence = &if units {
-                Sequence { start: 0, rows: unit_rows, base: whole.base + window.start, ..whole.clone() }
-            } else { whole.clone() };
-            // The span's raw indexer rows: the committed pending tail, then
-            // every unit's rows at its offset (identical to one whole step).
-            let (span_pending, span_offset) = (whole.base % 8, if units { window.start } else { 0 });
-            let [key_row, value_row] = cache.layout().ranks[rank].sliding.iter().find(|r| r.layer == layer && !r.mtp)
-                .map(|ring| [ring.key.bytes, ring.value.bytes].map(|bytes| bytes as usize / cache.layout().ring.rows as usize))
-                .or_else(|| state.regions.iter().find(|r| r.layer == layer)
-                    .map(|region| [region.key_page_bytes, region.value_page_bytes].map(|bytes| bytes as usize / 64)))
-                .context("Step-5 staged layer geometry")?;
-            let key = view(key, sequence.start * key_row, sequence.rows * key_row)?;
-            let value = view(value, sequence.start * value_row, sequence.rows * value_row)?;
-            let index = index.map(|(key, z)| -> Result<_> { Ok((view(key, sequence.start * 512, sequence.rows * 512)?,
-                view(z, sequence.start * 512, sequence.rows * 512)?)) }).transpose()?;
-            if let Some(ring) = state.sliding.iter().find(|r| r.layer == layer && !r.mtp) {
-                ensure!(index.is_none(), "SWA must not carry indexer state");
-                let row = ring.key.bytes as usize / cache.layout().ring.rows as usize;
+        if let Some(ring) = state.sliding.iter().find(|r| r.layer == layer && !r.mtp) {
+            ensure!(index.is_none(), "SWA must not carry indexer state");
+            let rows_bytes = [ring.key.bytes, ring.value.bytes]
+                .map(|bytes| bytes as usize / cache.layout().ring.rows as usize);
+            let mut copies = Vec::with_capacity(self.sequences.len() * 2);
+            for whole in &self.sequences {
+                let sequence = if units {
+                    Sequence { start: 0, rows: unit_rows, base: whole.base + window.start, ..whole.clone() }
+                } else { whole.clone() };
+                let seq_key = view(key, sequence.start * rows_bytes[0], sequence.rows * rows_bytes[0])?;
+                let seq_value = view(value, sequence.start * rows_bytes[1], sequence.rows * rows_bytes[1])?;
                 let targets = [
                     cache.request_component(ring.key, sequence.sequence)?,
                     cache.request_component(ring.value, sequence.sequence)?,
                 ];
-                let sources = [key, value];
-                for source in sources {
+                let sources = [seq_key, seq_value];
+                for (source, row) in sources.into_iter().zip(rows_bytes) {
                     self.validate_source(&cache, source, sequence.rows * row)?;
                 }
                 for run in cache
@@ -901,28 +893,42 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                     .proposal(sequence.base as u64, sequence.rows as u64)
                     .context("Step-5 ring proposal")?
                 {
-                    for (target, source) in targets.into_iter().zip(sources) {
-                        copy(
-                            &stage.stream,
-                            view(target, run.slot as usize * row, run.rows as usize * row)?,
-                            view(source, run.offset as usize * row, run.rows as usize * row)?,
-                        )?;
+                    for ((target, source), row) in targets.into_iter().zip(sources).zip(rows_bytes) {
+                        let dst = view(target, run.slot as usize * row, run.rows as usize * row)?;
+                        let src = view(source, run.offset as usize * row, run.rows as usize * row)?;
+                        copies.push((dst, src, src.bytes));
                     }
                 }
-            } else {
-                let at = state
-                    .regions
-                    .iter()
-                    .position(|r| r.layer == layer)
-                    .context("Step-5 target layer")?;
-                let region = &state.regions[at];
-                let stage = self.staging[rank];
-                let rows_bytes = [usize::try_from(region.key_page_bytes / 64)?,
-                    usize::try_from(region.value_page_bytes / 64)?];
-                for (source, row) in [key, value].into_iter().zip(rows_bytes) {
+            }
+            copy_batch(&stage.stream, &copies)?;
+        } else {
+            let at = state
+                .regions
+                .iter()
+                .position(|r| r.layer == layer)
+                .context("Step-5 target layer")?;
+            let region = &state.regions[at];
+            let rows_bytes = [
+                usize::try_from(region.key_page_bytes / 64)?,
+                usize::try_from(region.value_page_bytes / 64)?,
+            ];
+            let (ik_all, iz_all) = index.context("CSA requires indexer K/Z")?;
+            let mut pre_copies = Vec::with_capacity(self.sequences.len() * 6);
+            let mut compress_work = Vec::new();
+            for whole in &self.sequences {
+                let sequence = if units {
+                    Sequence { start: 0, rows: unit_rows, base: whole.base + window.start, ..whole.clone() }
+                } else { whole.clone() };
+                // The span's raw indexer rows: the committed pending tail, then
+                // every unit's rows at its offset (identical to one whole step).
+                let (span_pending, span_offset) = (whole.base % 8, if units { window.start } else { 0 });
+                let seq_key = view(key, sequence.start * rows_bytes[0], sequence.rows * rows_bytes[0])?;
+                let seq_value = view(value, sequence.start * rows_bytes[1], sequence.rows * rows_bytes[1])?;
+                let ik = view(ik_all, sequence.start * 512, sequence.rows * 512)?;
+                let iz = view(iz_all, sequence.start * 512, sequence.rows * 512)?;
+                for (source, row) in [seq_key, seq_value].into_iter().zip(rows_bytes) {
                     self.validate_source(&cache, source, sequence.rows * row)?;
                 }
-                let (ik, iz) = index.context("CSA requires indexer K/Z")?;
                 for source in [ik, iz] {
                     self.validate_source(&cache, source, sequence.rows * 512)?;
                 }
@@ -934,51 +940,55 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                 for ((target, previous), source) in raw.into_iter().zip([old.0, old.1]).zip([ik, iz]) {
                     // The committed pending tail precedes the span's first unit only.
                     if plan.carry > 0 {
-                        copy(
-                            &stage.stream,
-                            view(target, 0, plan.carry * 512)?,
-                            view(previous, 0, plan.carry * 512)?,
-                        )?;
+                        let dst = view(target, 0, plan.carry * 512)?;
+                        let src = view(previous, 0, plan.carry * 512)?;
+                        pre_copies.push((dst, src, src.bytes));
                     }
-                    copy(
-                        &stage.stream,
-                        view(target, plan.first_row * 512, sequence.rows * 512)?,
-                        view(source, 0, sequence.rows * 512)?,
-                    )?;
+                    let dst = view(target, plan.first_row * 512, sequence.rows * 512)?;
+                    let src = view(source, 0, sequence.rows * 512)?;
+                    pre_copies.push((dst, src, src.bytes));
                 }
                 let targets = cache.csa_planes(layer)?;
                 let mut position = sequence.base;
                 while position < sequence.base + sequence.rows {
                     let page = sequence.pages[position / 64] as usize;
                     let count = (64 - position % 64).min(sequence.base + sequence.rows - position);
-                    for ((target, source), row) in [targets.0, targets.1].into_iter().zip([key, value]).zip(rows_bytes) {
-                        copy(
-                            &stage.stream,
-                            view(target, (page * 64 + position % 64) * row, count * row)?,
-                            view(source, (position - sequence.base) * row, count * row)?,
-                        )?;
+                    for ((target, source), row) in [targets.0, targets.1].into_iter().zip([seq_key, seq_value]).zip(rows_bytes) {
+                        let dst = view(target, (page * 64 + position % 64) * row, count * row)?;
+                        let src = view(source, (position - sequence.base) * row, count * row)?;
+                        pre_copies.push((dst, src, src.bytes));
                     }
                     position += count;
                 }
-                // Each region reads only its own eight raw rows, so compressing
-                // the regions this unit completes, at their raw offset, writes
-                // the same bytes as one whole-span compression.
-                let completed = plan.regions.len();
-                if let Some(summary) = region.summaries.filter(|_| completed > 0) {
+                if let Some(summary) = region.summaries.filter(|_| !plan.regions.is_empty()) {
+                    compress_work.push((whole, sequence, plan, raw, summary));
+                }
+            }
+            // All raw indexer and paged KV copies land before any summary compression reads stage.raw.
+            copy_batch(&stage.stream, &pre_copies)?;
+            if !compress_work.is_empty() {
+                let sparse = stage.sparse.as_ref().context("Step-5 CSA compressor owner")?;
+                let mut post_copies = Vec::with_capacity(compress_work.len());
+                for (whole, sequence, plan, raw, summary) in compress_work {
+                    // Each region reads only its own eight raw rows, so compressing
+                    // the regions this unit completes, at their raw offset, writes
+                    // the same bytes as one whole-span compression.
+                    let completed = plan.regions.len();
                     ensure!(plan.regions.end <= stage.regions, "Step-5 staged summary capacity");
                     let target = cache.request_component(summary, sequence.sequence)?;
                     let output = view(target, (whole.base / 8 + plan.regions.start) * 256, completed * 256)?;
-                    let raw = [view(raw[0], plan.regions.start * 8 * 512, (plan.raw_end - plan.regions.start * 8) * 512)?,
-                        view(raw[1], plan.regions.start * 8 * 512, (plan.raw_end - plan.regions.start * 8) * 512)?];
-                    let sparse = stage.sparse.as_ref().context("Step-5 CSA compressor owner")?;
+                    let raw_slice = [
+                        view(raw[0], plan.regions.start * 8 * 512, (plan.raw_end - plan.regions.start * 8) * 512)?,
+                        view(raw[1], plan.regions.start * 8 * 512, (plan.raw_end - plan.regions.start * 8) * 512)?,
+                    ];
                     stage.stream.device.run(|| {
                         // SAFETY: admitted raw staging, immutable metadata, summary suffix and
                         // scratch belong to this lane; no old visible summary is overwritten.
                         unsafe {
                             sparse.compress.launch(
                                 &[
-                                    raw[0].ptr,
-                                    raw[1].ptr,
+                                    raw_slice[0].ptr,
+                                    raw_slice[1].ptr,
                                     sparse.starts.buffer.ptr,
                                     sparse.counts.buffer.ptr,
                                     output.ptr,
@@ -997,9 +1007,10 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                     let start = (whole.base / 8 + plan.regions.start) as u64;
                     for (dense, retained) in cache.summary_runs(layer, sequence.sequence,
                         &sequence.pages, start, start + completed as u64)? {
-                        copy(&stage.stream, retained, dense)?;
+                        post_copies.push((retained, dense, dense.bytes));
                     }
                 }
+                copy_batch(&stage.stream, &post_copies)?;
             }
         }
         guard.complete = true;
@@ -1047,6 +1058,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
             let stage = self.staging[rank];
             let mut guard = stage.stream.cancellation_guard("Step-5 prepare publication");
             guard.complete = self.submission.get();
+            let mut tail_copies = Vec::new();
             for (sequence, &accepted) in self.sequences.iter().zip(accepted) {
                 if accepted == 0 { continue; }
                 let end = sequence.base + accepted;
@@ -1059,8 +1071,9 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                     ]) {
                         zero(&stage.stream, target)?;
                         if tail > 0 {
-                            copy(&stage.stream, view(target, 0, tail * 512)?,
-                                view(source, raw_offset * 512, tail * 512)?)?;
+                            let dst = view(target, 0, tail * 512)?;
+                            let src = view(source, raw_offset * 512, tail * 512)?;
+                            tail_copies.push((dst, src, src.bytes));
                         }
                     }
                 }
@@ -1071,6 +1084,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                         target, &(end as u64).to_le_bytes(), stage.stream.raw) }
                 })?;
             }
+            copy_batch(&stage.stream, &tail_copies)?;
             guard.complete = true;
         }
         // A skipped peer wait or released Spark wait must not publish stale state.
@@ -1181,18 +1195,19 @@ impl<E: CopyEngine> Drop for Step<'_, '_, E> {
     }
 }
 
-fn copy(
+fn copy_batch(
     stream: &Stream<'_>,
-    target: CuteafdDeviceBuffer,
-    source: CuteafdDeviceBuffer,
+    copies: &[(CuteafdDeviceBuffer, CuteafdDeviceBuffer, usize)],
 ) -> Result<()> {
+    if copies.is_empty() {
+        return Ok(());
+    }
     stream.device.run(|| {
         // SAFETY: checked disjoint views and caller-owned inputs remain live through the step drain.
         unsafe {
-            crate::shared::memory::device::copy_device_ordered(stream.device.library,
-                target,
-                source,
-                source.bytes,
+            crate::shared::memory::device::copy_device_ordered_batch(
+                stream.device.library,
+                copies,
                 stream.raw,
             )
         }

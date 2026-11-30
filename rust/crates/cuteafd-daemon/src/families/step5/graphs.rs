@@ -37,6 +37,11 @@ pub(super) struct Graphs<'a> {
     warmed_regimes: RefCell<HashSet<usize>>,
     // Regimes executed eagerly in the current step; promoted on `observed()`.
     pending_warm: RefCell<HashSet<WarmKey>>,
+    // Row counts that have already completed at least one full step; prevents
+    // one-shot staggered tail shapes from paying graph instantiation cost.
+    observed_rows: RefCell<HashSet<usize>>,
+    // Row counts seen eagerly in the current step; promoted at step end (`tick()`).
+    pending_rows: RefCell<HashSet<usize>>,
     // Sorted unique row edges where compiled decode kernels switch variants.
     row_thresholds: Vec<usize>,
     device: i32,
@@ -52,6 +57,8 @@ impl<'a> Graphs<'a> {
             warmed: RefCell::new(HashSet::new()),
             warmed_regimes: RefCell::new(HashSet::new()),
             pending_warm: RefCell::new(HashSet::new()),
+            observed_rows: RefCell::new(HashSet::new()),
+            pending_rows: RefCell::new(HashSet::new()),
             row_thresholds: Vec::new(),
             device: -1,
             pins: HashSet::new(), warming: Cell::new(false), first_touch_pending: Cell::new(false) }
@@ -96,6 +103,15 @@ impl<'a> Graphs<'a> {
     pub(super) fn regime_warmed(&self, rows: usize) -> bool {
         self.warmed_regimes.borrow().contains(&self.row_regime(rows))
     }
+    /// True when the next step at `rows` is eligible to capture immediately
+    /// (regime is warmed AND `rows` is pinned, explicitly warming, or already
+    /// observed on an earlier step so one-shot tail shapes stay eager).
+    pub(super) fn capture_ready(&self, rows: usize) -> bool {
+        self.regime_warmed(rows)
+            && (self.pins.contains(&rows)
+                || self.warming.get()
+                || self.observed_rows.borrow().contains(&rows))
+    }
     pub(super) fn first_touch_pending(&self) -> bool { self.first_touch_pending.get() }
     pub(super) fn is_warming(&self) -> bool { self.warming.get() }
     pub(super) fn observed(&self) {
@@ -109,8 +125,19 @@ impl<'a> Graphs<'a> {
                 warmed.insert(key);
             }
         }
+        self.promote_observed_rows();
     }
-    pub(super) fn tick(&self) { self.bank.borrow_mut().cache_tick(); }
+    pub(super) fn tick(&self) {
+        self.promote_observed_rows();
+        self.bank.borrow_mut().cache_tick();
+    }
+    fn promote_observed_rows(&self) {
+        let mut pending_rows = self.pending_rows.borrow_mut();
+        if !pending_rows.is_empty() {
+            let mut observed = self.observed_rows.borrow_mut();
+            observed.extend(pending_rows.drain());
+        }
+    }
     pub(super) fn visit(&self, visit: &mut device::GraphVisitor<'_>) -> Result<()> {
         visit(self.device, "step5.section", false, &mut *self.bank.borrow_mut())
     }
@@ -125,12 +152,23 @@ impl<'a> Graphs<'a> {
         };
         // First use of a (layer, section, prev_finish, row_regime) initializes modules
         // and workspaces eagerly; the outer step drains and observes the baseline before
-        // promoting `pending_warm` into `warmed` so later row counts in the same regime
-        // capture immediately without a redundant eager pass or boundary drain.
+        // promoting `pending_warm` into `warmed`.
         if !self.warmed.borrow().contains(&warm_key) {
             work()?;
             self.pending_warm.borrow_mut().insert(warm_key);
+            self.pending_rows.borrow_mut().insert(key.rows);
             self.first_touch_pending.set(true);
+            return Ok(());
+        }
+        // In an already-warmed regime, require a non-pinned row shape to appear on at
+        // least two steps before capturing so one-shot staggered tail batch sizes stay
+        // eager without paying graph instantiation or an extra stream drain.
+        if !self.pins.contains(&key.rows)
+            && !self.warming.get()
+            && !self.observed_rows.borrow().contains(&key.rows)
+        {
+            work()?;
+            self.pending_rows.borrow_mut().insert(key.rows);
             return Ok(());
         }
         let cached = self.bank.borrow_mut().cached_launch(&key).map(|graph| graph.raw);
@@ -276,5 +314,43 @@ mod tests {
         // Different prev_finish remains independently tracked.
         let other = WarmKey { prev_finish: false, ..warm_key(4) };
         assert!(!graphs.warmed.borrow().contains(&other));
+    }
+
+    #[test]
+    fn tail_shape_capture_gate_skips_one_shot_rows_and_promotes_on_second_step() {
+        let mut graphs = Graphs::new();
+        // Single-regime K8 fused (no row thresholds).
+        let warm_key = WarmKey {
+            layer: 4, section: Section::Projection, prev_finish: true, regime: graphs.row_regime(1),
+        };
+        // Cold first touch at rows=1 warms regime and observes rows=1 after drain.
+        graphs.pending_warm.borrow_mut().insert(warm_key);
+        graphs.pending_rows.borrow_mut().insert(1);
+        graphs.first_touch_pending.set(true);
+        assert!(!graphs.capture_ready(1));
+        graphs.observed();
+        assert!(graphs.regime_warmed(1));
+        assert!(graphs.capture_ready(1));
+        assert!(!graphs.first_touch_pending());
+
+        // New staggered tail shape (rows=60) in warmed regime: NOT capture-ready on 1st visit,
+        // and recording it in pending_rows does NOT arm first_touch_pending (zero extra drain).
+        assert!(graphs.regime_warmed(60));
+        assert!(!graphs.capture_ready(60));
+        graphs.pending_rows.borrow_mut().insert(60);
+        assert!(!graphs.first_touch_pending());
+
+        // Step-end tick promotes rows=60 so a recurring 2nd visit captures immediately.
+        graphs.tick();
+        assert!(graphs.capture_ready(60));
+
+        // Pinned shapes and explicit warming bypass the 1-shot tail gate once regime is warmed.
+        graphs.pins.insert(16);
+        assert!(graphs.capture_ready(16));
+        assert!(!graphs.capture_ready(48));
+        graphs.warming(true);
+        assert!(graphs.capture_ready(48));
+        graphs.warming(false);
+        assert!(!graphs.capture_ready(48));
     }
 }
