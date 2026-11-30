@@ -507,10 +507,14 @@ compact views. `kv_b_proj`, embeddings, `lm_head`, routers, indexers, mHC, VHA U
 and every vector stay native BF16/F32 in all four views. Routed experts are EXL3 K4
 MUL1 (`ernie55f`, 2048 latent x 2048 intermediate, top-10 of 512, SiTU 4/25).
 
-Layouts: 2 RTX with every routed layer TP2-split on the pair (0 Sparks), or 1 RTX
-with 1..8 Spark ranks holding TP slices of the routed layers the RTX does not
-onboard (`RTX_EXPERT_LAYERS=auto` onboards after the 2M pool target; with
-`RTX_EXPERT_LAYERS=0` the minimum is 2 Sparks). 2 RTX + Sparks has no plan yet.
+Native layout geometry: 2 RTX with every routed layer TP2-split on the pair
+(0 Sparks), or 1 RTX with 1..8 Spark rank slices of the routed layers the RTX
+does not onboard (`RTX_EXPERT_LAYERS=auto` onboards after the 2M pool target;
+with `RTX_EXPERT_LAYERS=0` the minimum for the solver layout is 2 Sparks).
+The published K4 target has 126.49 GiB of routed experts: the shared 16 GiB
+size policy caps its requested Spark count at 7, even though the native TP8
+layout exists. All remain Planned, not executable serving. 2 RTX + Sparks
+has no plan yet.
 `ATTENTION_PLACEMENT=auto|layers`: on a pair the six MLA-DSA layers are owned per
 GPU (records and indexer keys, three each) while HCA splits heads and keeps its
 compressed pool, SWA-128 rings and compressor pending planes replicated;

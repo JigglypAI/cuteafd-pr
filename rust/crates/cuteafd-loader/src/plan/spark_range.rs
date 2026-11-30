@@ -410,6 +410,21 @@ mod tests {
     }
 
     #[test]
+    fn size_cap_boundaries_at_112_and_128_gib() {
+        for (bytes, maximum) in [(112 * (1u64 << 30) - 1, 6), (112 << 30, 7), (112 * (1u64 << 30) + 1, 7),
+            (128 * (1u64 << 30) - 1, 7), (128 << 30, 8), (128 * (1u64 << 30) + 1, 8)] {
+            let range = SparkRange::new(0, bytes, 2048, 128, 0).unwrap();
+            assert_eq!(range.maximum, maximum, "{bytes}");
+            range.admit(maximum).unwrap();
+            if maximum < MAX_SPARKS {
+                assert_eq!(range.admit(maximum + 1), Err(RangeRefusal::Unsupported {
+                    requested: maximum + 1, minimum: 0, maximum, binding: vec![BindingCap::Size],
+                }));
+            }
+        }
+    }
+
+    #[test]
     fn qualified_counts_preserve_release_support_without_extending_the_exception() {
         for (package, expected) in [("qwen4:exl3-k45", 4), ("qwen4:nvfp4", 6)] {
             let shipped = shipped_worlds(package).into_iter().max().unwrap();

@@ -202,7 +202,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
     let gpus = request.gpu_bytes.len();
     let ranks = request.spark_bytes.len();
     ensure!(matches!(gpus, 1 | 2), "ERNIE 5.5 Flash needs one or two coordinator GPUs, not {gpus}");
-    ensure!(ranks <= MAX_SPARKS, "ERNIE 5.5 Flash supports at most {MAX_SPARKS} Spark ranks, not {ranks}");
+    ensure!(ranks <= MAX_SPARKS, "ERNIE 5.5 Flash solver geometry supports at most {MAX_SPARKS} Spark ranks, not {ranks}");
     ensure!(!(gpus == 2 && ranks > 0),
         "ERNIE 5.5 Flash layouts are 2 RTX with every routed layer on the pair (0 Sparks) or 1 RTX + Sparks; \
          2 RTX + {ranks} Sparks has no TP2-coordinator Spark executor plan yet");

@@ -59,7 +59,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let solved = match fit::solve(&model.cfg, input.checkpoint(), &model.experts, &request) {
         Ok(solved) => solved,
         Err(error) => return refused(report, format!("ERNIE 5.5 Flash placement refused: {error}"),
-            "Use 2 RTX with 0 Sparks, or 1 RTX with 2..8 Sparks; a compact core view frees GPU memory."),
+            "Native solver geometry is 2 RTX with 0 Sparks or 1 RTX with 2..8 Sparks; the checkpoint count policy still applies. A compact core view frees GPU memory."),
     };
     report.bytes_by_owner.insert("routed expert weights".into(), model.experts.target_bytes());
     report.bytes_by_owner.insert("dSpark expert weights".into(), model.experts.draft_bytes());
