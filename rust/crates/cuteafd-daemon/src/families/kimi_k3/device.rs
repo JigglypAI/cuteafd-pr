@@ -56,6 +56,7 @@ impl CorePartial {
             Self::K6Bf16(buffer) => (buffer, shape.bf16_bytes),
             Self::NativeF32(buffer) => (buffer, shape.f32_bytes),
         };
+        ensure!(!buffer.ptr.is_null(), "Kimi local partial pointer is null");
         ensure!(buffer.device_id == device, "Kimi local partial on wrong device");
         ensure!(buffer.bytes == bytes, "Kimi local partial extent changed");
         Ok(())
@@ -73,6 +74,7 @@ impl CorePartial {
     pub(super) fn received(self, shape: CoreShape, wire: CoreWire, device: i32) -> Result<CoreMeet> {
         self.validate(shape, device)?;
         let peer = match wire { CoreWire::K6Bf16(b) | CoreWire::NativeBf16(b) => b };
+        ensure!(!peer.ptr.is_null(), "Kimi received partial pointer is null");
         ensure!(peer.device_id == device, "Kimi received partial on wrong device");
         ensure!(peer.bytes == shape.bf16_bytes, "Kimi BF16 wire extent changed");
         match (self, wire) {

@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_loader::placement::{FfnMode, Hop, HopPoint, LayerExecutionPlan, LayerMode};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use crate::shared::peer_split::attention::{AttentionStateOwners, LayerKernels, PipelineKernels};
-use super::{block::MixSite, device::{CorePartial, CoreShape, LocalLane}, spark::RoutedLane};
+use super::{block::MixSite, device::{CoreMeet, CorePartial, CoreShape, LocalLane}, spark::RoutedLane};
 use crate::shared::experts::rtx::{exl3::Exl3Tp2, ExpertInput, Routes, RtxExpertLayer, RtxShard, combine::TokenOwnerReduce, pair::SubmissionScope};
 use std::{cell::{Cell, RefCell}, ffi::c_void, rc::Rc};
 
@@ -51,6 +51,43 @@ impl ResidentAttention {
         plan.validate_state_owners(layer, &owners.kv)?;
         if let Some(indexer) = &owners.indexer { plan.validate_state_owners(layer, indexer)?; }
         Ok(owners)
+    }
+}
+
+/// A peer exchange owns both halves before it submits work on either stream.
+struct CorePair {
+    shape: CoreShape,
+    partials: [CorePartial; 2],
+    meets: [CoreMeet; 2],
+}
+
+enum CorePush {
+    Bf16(CuteafdDeviceBuffer),
+    Narrow { source: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer },
+}
+
+impl CorePair {
+    fn new(shape: CoreShape, partials: [CorePartial; 2], slots: [CuteafdDeviceBuffer; 2],
+        devices: [i32; 2]) -> Result<Self> {
+        let meet = |rank: usize| {
+            let wire = partials[1 - rank].wire_in(shape, slots[rank])?;
+            partials[rank].received(shape, wire, devices[rank])
+        };
+        Ok(Self { shape, partials, meets: [meet(0)?, meet(1)?] })
+    }
+
+    fn publications(&self, mut narrow: impl FnMut(usize) -> Result<CuteafdDeviceBuffer>) -> Result<[CorePush; 2]> {
+        let mut prepare = |rank: usize| -> Result<CorePush> {
+            match self.partials[rank] {
+                CorePartial::K6Bf16(source) => Ok(CorePush::Bf16(source)),
+                CorePartial::NativeF32(source) => {
+                    let output = narrow(rank)?;
+                    crate::shared::peer_split::validate_narrow_partial(source.device_id, source, output, self.shape.elements)?;
+                    Ok(CorePush::Narrow { source, output })
+                }
+            }
+        };
+        Ok([prepare(0)?, prepare(1)?])
     }
 }
 
@@ -450,6 +487,48 @@ fn validate_streams(streams: &[[(i32, *mut c_void); 2]], devices: [i32; 2]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_exchange_prepares_both_ranks_before_submission() -> Result<()> {
+        let shape = CoreShape::new(2)?;
+        let devices = [1, 0];
+        let buffer = |device_id, address: usize, bytes| CuteafdDeviceBuffer {
+            ptr: address as *mut _, bytes, device_id, flags: 0 };
+        let slots = devices.map(|device| buffer(device, 0x30000, shape.bf16_bytes * 2));
+        let narrows = devices.map(|device| buffer(device, 0x50000, shape.bf16_bytes));
+        for native in [false, true] {
+            let make = if native { CorePartial::NativeF32 } else { CorePartial::K6Bf16 };
+            let bytes = if native { shape.elements * size_of::<f32>() } else { shape.bf16_bytes };
+            let inputs = devices.map(|device| buffer(device, 0x10000, bytes));
+            let partials = inputs.map(make);
+            let pair = CorePair::new(shape, partials, slots, devices)?;
+            let mut resolved = Vec::new();
+            let pushes = pair.publications(|rank| { resolved.push(rank); Ok(narrows[rank]) })?;
+            assert_eq!(resolved, if native { vec![0, 1] } else { vec![] });
+            assert!(pushes.iter().all(|push| matches!(push, CorePush::Narrow { .. }) == native));
+            for rank in 0..2 {
+                let mut locals = partials;
+                locals[rank] = make(buffer(devices[rank], 0, bytes));
+                assert!(CorePair::new(shape, locals, slots, devices).is_err());
+                for invalid in [buffer(devices[rank], 0, shape.bf16_bytes),
+                    buffer(devices[rank], 0x30000, shape.bf16_bytes - 1),
+                    buffer(devices[1 - rank], 0x30000, shape.bf16_bytes)] {
+                    let mut bad = slots;
+                    bad[rank] = invalid;
+                    assert!(CorePair::new(shape, partials, bad, devices).is_err());
+                }
+                if native {
+                    assert!(pair.publications(|r| if r == rank { anyhow::bail!("missing narrow plane") }
+                        else { Ok(narrows[r]) }).is_err());
+                    for invalid in [buffer(devices[rank], 0, shape.bf16_bytes), inputs[rank],
+                        buffer(devices[rank], 0x50000, shape.bf16_bytes - 1), narrows[1 - rank]] {
+                        assert!(pair.publications(|r| Ok(if r == rank { invalid } else { narrows[r] })).is_err());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn whole_layer_rank_reports_agree_on_indexer_presence() -> Result<()> {
@@ -903,28 +982,26 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
         Ok(())
     }
 
-    fn publish_core(&self,layer:usize,ffn:bool)->Result<()> {
-        let shape = CoreShape::new(self.rows)?;
-        let partials=[self.local[0].core_partial(layer,ffn,self.rows)?,self.local[1].core_partial(layer,ffn,self.rows)?];
-        ensure!(std::mem::discriminant(&partials[0]) == std::mem::discriminant(&partials[1]),
-            "Kimi peer partial precision/basis differs between ranks");
-        for (rank, partial) in partials.iter().enumerate() {
-            partial.validate(shape, self.protocol.peer()?.device(rank))?;
-        }
-        for rank in 0..2 {
+    fn core_pair(&self, layer: usize, ffn: bool) -> Result<CorePair> {
+        let exchange = self.protocol.peer()?;
+        CorePair::new(CoreShape::new(self.rows)?,
+            [self.local[0].core_partial(layer, ffn, self.rows)?, self.local[1].core_partial(layer, ffn, self.rows)?],
+            [exchange.recv_buffer(0, self.lane)?, exchange.recv_buffer(1, self.lane)?],
+            [exchange.device(0), exchange.device(1)])
+    }
+
+    fn publish_core(&self, layer: usize, ffn: bool) -> Result<()> {
+        let pair = self.core_pair(layer, ffn)?;
+        let plane = if ffn { "ffn output" } else { "attention output" };
+        let pushes = pair.publications(|rank| self.local[rank].plane(plane, self.rows, 7168))?;
+        let exchange = self.protocol.peer()?;
+        for (rank, push) in pushes.into_iter().enumerate() {
             #[cfg(test)]
             if rank == 1 && fault::take() { return self.inject_half_issued_failure(); }
-            self.protocol.producers(self.lane,rank)?;
-            match partials[rank] {
-                CorePartial::NativeF32(buffer) => {
-                    ensure!(self.protocol.peer()?.slot_bytes() >= shape.bf16_bytes, "Kimi peer slot shorter than typed partial");
-                    let narrow = self.local[rank].plane(if ffn { "ffn output" } else { "attention output" }, self.rows, 7168)?;
-                    self.protocol.peer()?.push_partial(rank, self.lane, buffer, narrow, shape.elements)?;
-                }
-                CorePartial::K6Bf16(buffer) => {
-                    ensure!(self.protocol.peer()?.slot_bytes()>=buffer.bytes,"Kimi peer slot shorter than typed partial");
-                    self.protocol.peer()?.push(rank,self.lane,buffer.ptr,buffer.bytes)?;
-                }
+            self.protocol.producers(self.lane, rank)?;
+            match push {
+                CorePush::Bf16(buffer) => exchange.push(rank, self.lane, buffer.ptr, buffer.bytes)?,
+                CorePush::Narrow { source, output } => exchange.push_partial(rank, self.lane, source, output, pair.shape.elements)?,
             }
         }
         Ok(())
@@ -948,18 +1025,14 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
             self.publish("ffn output")
         }
     }
-    fn meet_core(&mut self,layer:usize,ffn:bool,destination:&str)->Result<()> {
-        let shape = CoreShape::new(self.rows)?;
-        let partials = [self.local[0].core_partial(layer, ffn, self.rows)?,
-            self.local[1].core_partial(layer, ffn, self.rows)?];
-        for rank in 0..2 {
-            let exchange = self.protocol.peer()?;
-            exchange.wait(rank,self.lane)?;
-            let wire = partials[1 - rank].wire_in(shape, exchange.recv_buffer(rank, self.lane)?)?;
-            let peer = partials[rank].received(shape, wire, exchange.device(rank))?;
-            exchange.on(rank,||self.local[rank].reduce_core(layer,ffn,self.rows,peer,exchange,destination,
+    fn meet_core(&mut self, layer: usize, ffn: bool, destination: &str) -> Result<()> {
+        let pair = self.core_pair(layer, ffn)?;
+        let exchange = self.protocol.peer()?;
+        for (rank, meet) in pair.meets.into_iter().enumerate() {
+            exchange.wait(rank, self.lane)?;
+            exchange.on(rank, || self.local[rank].reduce_core(layer, ffn, self.rows, meet, exchange, destination,
                 exchange.stream(rank)))?;
-            self.protocol.consumer(self.lane,rank)?;
+            self.protocol.consumer(self.lane, rank)?;
         }
         Ok(())
     }

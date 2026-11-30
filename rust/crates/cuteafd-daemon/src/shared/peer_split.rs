@@ -369,6 +369,27 @@ fn validate_decode_extent(bytes: usize) -> Result<()> {
     Ok(())
 }
 
+/// Check both buffer ranges before submitting an F32-to-BF16 peer publication.
+pub(crate) fn validate_narrow_partial(device: i32, src_f32: cuteafd_ffi::CuteafdDeviceBuffer,
+    dst_bf16: cuteafd_ffi::CuteafdDeviceBuffer, count: usize) -> Result<()> {
+    let src_bytes = count.checked_mul(4).filter(|&b| b > 0).context("invalid F32 partial count")?;
+    let dst_bytes = count.checked_mul(2).context("invalid BF16 partial count")?;
+    ensure!(
+        !src_f32.ptr.is_null()
+            && !dst_bf16.ptr.is_null()
+            && src_f32.device_id == device
+            && dst_bf16.device_id == device
+            && src_f32.bytes >= src_bytes
+            && dst_bf16.bytes >= dst_bytes,
+        "narrow_partial buffer device or extent mismatch"
+    );
+    let (s0, d0) = (src_f32.ptr as usize, dst_bf16.ptr as usize);
+    let s1 = s0.checked_add(src_bytes).context("narrow_partial source overflow")?;
+    let d1 = d0.checked_add(dst_bytes).context("narrow_partial destination overflow")?;
+    ensure!(s1 <= d0 || d1 <= s0, "narrow_partial source and destination overlap");
+    Ok(())
+}
+
 impl<'a> PeerExchange<'a> {
     /// Physical retained owners, never reconstructed from requested slot extents.
     pub(crate) fn allocation_buffers(&self) -> Vec<(usize, String, cuteafd_ffi::CuteafdDeviceBuffer)> {
@@ -900,22 +921,7 @@ impl<'a> PeerExchange<'a> {
         stream: *mut c_void,
     ) -> Result<()> {
         let ops = self.partial_ops(rank)?;
-        let src_bytes = count.checked_mul(4).filter(|&b| b > 0).context("invalid F32 partial count")?;
-        let dst_bytes = count.checked_mul(2).context("invalid BF16 partial count")?;
-        let device = self.device(rank);
-        ensure!(
-            !src_f32.ptr.is_null()
-                && !dst_bf16.ptr.is_null()
-                && src_f32.device_id == device
-                && dst_bf16.device_id == device
-                && src_f32.bytes >= src_bytes
-                && dst_bf16.bytes >= dst_bytes,
-            "narrow_partial buffer device or extent mismatch"
-        );
-        let (s0, d0) = (src_f32.ptr as usize, dst_bf16.ptr as usize);
-        let s1 = s0.checked_add(src_bytes).context("narrow_partial source overflow")?;
-        let d1 = d0.checked_add(dst_bytes).context("narrow_partial destination overflow")?;
-        ensure!(s1 <= d0 || d1 <= s0, "narrow_partial source and destination overlap");
+        validate_narrow_partial(self.device(rank), src_f32, dst_bf16, count)?;
         // SAFETY: validated distinct same-device buffers with live extents ordered on `stream`.
         self.on(rank, || unsafe { ops.narrow.launch(src_f32.ptr, dst_bf16.ptr, count, stream) })
     }
