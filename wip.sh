@@ -1003,9 +1003,10 @@ cache_args=()
 export CUTEAFD_BUILD_CACHES="${11:-on}" CUTEAFD_SCCACHE_CUDA="${10:-1}"
 [[ "${3:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE="$3"
 [[ "${5:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE_CACHE_DIR="$5"
-# The operator's override (validated before it left raptor); unset, the plan
-# sizes the store from this host's disk.
-[[ "${14:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE_MAX_SIZE="${14}"
+# The operator's override (validated before it left raptor). Without one, drop any
+# value inherited from this host's shell: the plan sizes the store from its disk.
+if [[ "${14:-__unset__}" == __unset__ ]]; then unset CUTEAFD_KACHE_MAX_SIZE
+else export CUTEAFD_KACHE_MAX_SIZE="${14}"; fi
 [[ -f "$6/scripts/build/build-caches.sh" ]] || { echo "Spark cache helper not staged" >&2; exit 2; }
 source "$6/scripts/build/build-caches.sh"
 [[ -f "$6/scripts/lib/cdi-gpus.sh" ]] || { echo "Spark CDI helper not staged" >&2; exit 2; }

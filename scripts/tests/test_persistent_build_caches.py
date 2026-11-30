@@ -488,3 +488,17 @@ def test_coordinator_and_spark_build_execs_carry_this_builds_kache_cap():
     assert 'kache_cap="$(wip_kache_cap "$seed_host" "$spark_container" aarch64)" || exit 2' in spark
     build = spark.split('build_command="docker exec -i ', 1)[1].split('\n', 1)[0]
     assert "-e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap'" in build
+
+
+def test_remote_wip_leg_ignores_a_kache_cap_inherited_from_the_remote_shell(tmp_path):
+    """Only the cap forwarded from raptor overrides the Spark's own sizing: one set
+    in the Spark's shell environment must neither win nor break the plan."""
+    env = fixture(tmp_path)
+    env["HF_HOME"] = str(tmp_path / "hf")
+    for inherited in ("7TiB", "not-a-size"):
+        remote = {**env, "CUTEAFD_KACHE_MAX_SIZE": inherited}
+        caps = [value for value in remote_wip_run(tmp_path, remote, "__unset__") if value.startswith("CUTEAFD_KACHE_MAX_SIZE=")]
+        assert len(caps) == 1 and re.fullmatch(r"CUTEAFD_KACHE_MAX_SIZE=[0-9]+GiB", caps[0]), caps
+        Path(env["DOCKER_LOG"]).unlink()
+        assert "CUTEAFD_KACHE_MAX_SIZE=150GiB" in remote_wip_run(tmp_path, remote, "150GiB")
+        Path(env["DOCKER_LOG"]).unlink()
