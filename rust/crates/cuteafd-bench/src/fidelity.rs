@@ -264,8 +264,40 @@ impl ScoringPolicy {
             _ => Self::CalibratedGenerated,
         }
     }
-    pub fn from_verdict_value(verdict: &serde_json::Value) -> Self {
-        serde_json::from_value(verdict["scoring_policy"].clone()).unwrap_or_default()
+    /// Parse `scoring_policy` from a saved `verdict` JSON value.
+    /// Null verdicts and objects with omitted or null `scoring_policy` preserve
+    /// legacy `CalibratedGenerated` reports; non-object verdicts and present
+    /// unknown or non-string `scoring_policy` values return `None`.
+    pub fn from_verdict_value(verdict: &serde_json::Value) -> Option<Self> {
+        let Some(object) = verdict.as_object() else {
+            return verdict.is_null().then_some(Self::CalibratedGenerated);
+        };
+        match object.get("scoring_policy") {
+            None | Some(serde_json::Value::Null) => Some(Self::CalibratedGenerated),
+            Some(value) => serde_json::from_value(value.clone()).ok(),
+        }
+    }
+    pub fn precision_label_for_verdicts(
+        verdicts: &[&serde_json::Value],
+        p: &crate::fidelity_precision::Precision,
+    ) -> String {
+        let mut resolved = Self::CalibratedGenerated;
+        for verdict in verdicts {
+            if verdict.is_null() {
+                continue;
+            }
+            match Self::from_verdict_value(verdict) {
+                Some(Self::MiniMaxGeneratedAggregate) => resolved = Self::MiniMaxGeneratedAggregate,
+                Some(Self::CalibratedGenerated) => {}
+                None => {
+                    return format!(
+                        "{} bpw experts · active bars: unresolved (unknown scoring policy)",
+                        p.bpw_text()
+                    );
+                }
+            }
+        }
+        resolved.precision_label(p)
     }
     pub fn aggregate_only(self) -> bool { self == Self::MiniMaxGeneratedAggregate }
     pub(crate) fn precision(self, p: &crate::fidelity_precision::Precision) -> Result<crate::fidelity_precision::Precision> {
@@ -850,6 +882,52 @@ mod tests {
         assert!(label.contains("unresolved"), "{label}");
         for forbidden in ["93%", "0.05", "95%", "0.03", "90%", "0.08", "3 to <6 bpw", "strict tier"] {
             assert!(!label.contains(forbidden), "{forbidden} must not appear in unresolved label: {label}");
+        }
+    }
+
+    #[test]
+    fn from_verdict_value_preserves_legacy_default_and_marks_unknown_policy_unresolved() {
+        let p = crate::fidelity_precision::Precision::new(4.0, "nvfp4", true, "test").unwrap();
+        // Known variants parse cleanly.
+        let calibrated = serde_json::json!({"pass": true, "scoring_policy": "calibrated-generated"});
+        let minimax = serde_json::json!({"pass": true, "scoring_policy": "minimax-generated-aggregate"});
+        assert_eq!(ScoringPolicy::from_verdict_value(&calibrated), Some(ScoringPolicy::CalibratedGenerated));
+        assert_eq!(ScoringPolicy::from_verdict_value(&minimax), Some(ScoringPolicy::MiniMaxGeneratedAggregate));
+        assert_eq!(ScoringPolicy::precision_label_for_verdicts(&[&calibrated], &p), p.label());
+        assert!(ScoringPolicy::precision_label_for_verdicts(&[&minimax], &p).contains("3 to <6 bpw"));
+
+        // Omitted or null scoring_policy preserves legacy calibrated display.
+        let legacy_omitted = serde_json::json!({"pass": true});
+        let legacy_null = serde_json::json!({"pass": true, "scoring_policy": null});
+        assert_eq!(ScoringPolicy::from_verdict_value(&legacy_omitted), Some(ScoringPolicy::CalibratedGenerated));
+        assert_eq!(ScoringPolicy::from_verdict_value(&legacy_null), Some(ScoringPolicy::CalibratedGenerated));
+        assert_eq!(ScoringPolicy::precision_label_for_verdicts(&[&legacy_omitted], &p), p.label());
+        assert_eq!(ScoringPolicy::precision_label_for_verdicts(&[&legacy_null], &p), p.label());
+        assert_eq!(ScoringPolicy::precision_label_for_verdicts(&[], &p), p.label());
+
+        // Present unknown string, unexpected non-string scoring_policy, or non-object non-null verdict
+        // returns None and renders unresolved with no bar numbers.
+        for bad in [
+            serde_json::json!({"pass": true, "scoring_policy": "future_policy_v9"}),
+            serde_json::json!({"pass": true, "scoring_policy": ""}),
+            serde_json::json!({"pass": true, "scoring_policy": 42}),
+            serde_json::json!({"pass": true, "scoring_policy": true}),
+            serde_json::json!({"pass": true, "scoring_policy": ["minimax-generated-aggregate"]}),
+            serde_json::json!({"pass": true, "scoring_policy": {"name": "calibrated-generated"}}),
+            serde_json::json!("not-an-object"),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["pass"]),
+        ] {
+            assert_eq!(ScoringPolicy::from_verdict_value(&bad), None, "{bad}");
+            let label = ScoringPolicy::precision_label_for_verdicts(&[&bad], &p);
+            assert!(label.contains("unresolved"), "{bad} -> {label}");
+            for forbidden in ["93%", "0.05", "95%", "0.03", "strict tier", "reference-root format"] {
+                assert!(!label.contains(forbidden), "{forbidden} leaked for {bad}: {label}");
+            }
+            // One unknown or non-object verdict among multiple verdicts also fails closed to unresolved.
+            let mixed = ScoringPolicy::precision_label_for_verdicts(&[&calibrated, &bad], &p);
+            assert!(mixed.contains("unresolved"), "{bad} -> {mixed}");
         }
     }
 

@@ -433,10 +433,9 @@ impl<'a> View<'a> {
             if check.id == "fidelity" {
                 if let Some(precision) = check.metrics.get("precision")
                     .and_then(|v| serde_json::from_value::<crate::fidelity_precision::Precision>(v.clone()).ok()) {
-                    let policy = check.metrics.get("verdict")
-                        .map(crate::fidelity::ScoringPolicy::from_verdict_value)
-                        .unwrap_or_default();
-                    for line in wrap(&policy.precision_label(&precision), 10.5, w - 22.0) {
+                    let verdicts: Vec<_> = check.metrics.get("verdict").into_iter().collect();
+                    let label = crate::fidelity::ScoringPolicy::precision_label_for_verdicts(&verdicts, &precision);
+                    for line in wrap(&label, 10.5, w - 22.0) {
                         doc.text(22.0, y + 11.0, Font::new(10.5, t.ink2), &line);
                         y += 16.0;
                     }

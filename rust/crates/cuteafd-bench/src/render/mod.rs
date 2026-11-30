@@ -266,4 +266,50 @@ mod tests {
         assert!(body.contains("4.0 bpw, reference-root format -&gt; strict tier"), "{body}");
     }
 
+    #[test]
+    fn card_and_baseline_body_mark_unknown_scoring_policy_unresolved_and_preserve_legacy() {
+        let precision = crate::fidelity_precision::Precision::new(4.0, "nvfp4", true, "test").unwrap();
+        let render_with_verdict = |verdict: Option<serde_json::Value>| {
+            let mut report = crate::sample::full_report();
+            let fidelity = report.baseline.as_mut().unwrap().quality.checks.iter_mut()
+                .find(|c| c.id == "fidelity").unwrap();
+            fidelity.metrics.insert("precision".into(), serde_json::to_value(&precision).unwrap());
+            match verdict {
+                Some(v) => { fidelity.metrics.insert("verdict".into(), v); }
+                None => { fidelity.metrics.remove("verdict"); }
+            }
+            (super::card::card_svg(&report), super::report::report_svg(&report))
+        };
+
+        // Omitted verdict, omitted scoring_policy, or null scoring_policy preserves legacy calibrated display.
+        for legacy in [
+            None,
+            Some(serde_json::json!({"pass": true})),
+            Some(serde_json::json!({"pass": true, "scoring_policy": null})),
+        ] {
+            let (card, body) = render_with_verdict(legacy);
+            assert!(card.contains("4.0 bpw, reference-root format -&gt; strict tier"), "{card}");
+            assert!(body.contains("4.0 bpw, reference-root format -&gt; strict tier"), "{body}");
+            assert!(!card.contains("unresolved"), "{card}");
+            assert!(!body.contains("unresolved"), "{body}");
+        }
+
+        // Unknown string, non-string scoring_policy, or non-object non-null verdict renders unresolved with no bar numbers.
+        for bad in [
+            serde_json::json!({"pass": true, "scoring_policy": "future_policy_v9"}),
+            serde_json::json!({"pass": true, "scoring_policy": 42}),
+            serde_json::json!("not-an-object"),
+            serde_json::json!(42),
+            serde_json::json!(["pass"]),
+        ] {
+            let (card, body) = render_with_verdict(Some(bad.clone()));
+            assert!(card.contains("active bars: unresolved (unknown scoring policy)"), "{bad} -> {card}");
+            assert!(body.contains("active bars: unresolved (unknown scoring policy)"), "{bad} -> {body}");
+            for forbidden in ["strict tier", "reference-root format", "top-1 ≥ 93%", "top-1 ≥ 95%", "KL ≤ 0.05", "KL ≤ 0.03"] {
+                assert!(!card.contains(forbidden), "{forbidden} leaked into card for {bad}");
+                assert!(!body.contains(forbidden), "{forbidden} leaked into body for {bad}");
+            }
+        }
+    }
+
 }

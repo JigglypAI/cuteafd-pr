@@ -163,12 +163,10 @@ fn fidelity(doc: &mut Doc, t: &Theme, v: &Value, w: f64) -> f64 {
     let mut notes = Vec::new();
     if let Some(precision) = v["decode"]["precision"].as_object().or_else(|| v["prefill"]["precision"].as_object())
         .and_then(|p| serde_json::from_value::<crate::fidelity_precision::Precision>(Value::Object(p.clone())).ok()) {
-        let policy = [&v["verdict"], &v["prefill_verdict"]]
-            .into_iter()
-            .map(crate::fidelity::ScoringPolicy::from_verdict_value)
-            .find(|p| p.aggregate_only())
-            .unwrap_or_default();
-        notes.push(policy.precision_label(&precision));
+        notes.push(crate::fidelity::ScoringPolicy::precision_label_for_verdicts(
+            &[&v["verdict"], &v["prefill_verdict"]],
+            &precision,
+        ));
     }
     if dataset["qualification"] == "reference" {
         notes.push("reference".to_string());
@@ -251,9 +249,14 @@ fn fidelity_path(doc: &mut Doc, t: &Theme, x: f64, y0: f64, w: f64, path: &str, 
     doc.spans(x, y + 13.0, 12.5, Anchor::Start, &[(&format!("{path} "), t.ink, 600), (status, color, 700),
         (&format!("  {} generated rows{}", score["positions"], seconds_taken.map(|s| format!(" · {}", seconds(s))).unwrap_or_default()), t.ink2, 400)]);
     y += 22.0;
-    let aggregate_only = verdict["scoring_policy"] == "minimax-generated-aggregate";
+    let policy = crate::fidelity::ScoringPolicy::from_verdict_value(verdict);
+    let unresolved = policy.is_none();
+    let aggregate_only = policy.is_some_and(crate::fidelity::ScoringPolicy::aggregate_only);
     if aggregate_only {
         doc.text(x, y + 10.0, Font::new(10.0, t.ink2), "MiniMax: generated aggregate only");
+        y += 17.0;
+    } else if unresolved {
+        doc.text(x, y + 10.0, Font::new(10.0, t.ink2), "Scoring policy: unresolved (unknown policy)");
         y += 17.0;
     }
     if let Some(context) = verdict["context"].as_object().filter(|c| c["positions"].as_u64().unwrap_or(0) > 0) {
@@ -271,10 +274,21 @@ fn fidelity_path(doc: &mut Doc, t: &Theme, x: f64, y0: f64, w: f64, path: &str, 
         let cx = x + cell * (i % columns) as f64;
         let cy = y + 40.0 * (i / columns) as f64;
         let value = num(score, metric);
-        let limit = if aggregate_only && i >= 2 { None } else { num(verdict, bound) };
-        let ok = match (value, limit) { (Some(v), Some(l)) => if *metric == "kl" { v <= l } else { v + 1e-12 >= l }, _ => true };
+        let limit = if unresolved || (aggregate_only && i >= 2) { None } else { num(verdict, bound) };
+        let ok = if unresolved {
+            true
+        } else {
+            match (value, limit) { (Some(v), Some(l)) => if *metric == "kl" { v <= l } else { v + 1e-12 >= l }, _ => true }
+        };
+        let suffix = if unresolved {
+            " (unresolved)"
+        } else if aggregate_only && i >= 2 {
+            " (info)"
+        } else {
+            ""
+        };
         let show = |v: f64| if *percent { format!("{:.2}%", v * 100.0) } else { format!("{v:.4}") };
-        doc.text(cx, cy + 10.0, Font::new(10.0, t.muted), &format!("{label}{}", if aggregate_only && i >= 2 { " (info)" } else { "" }));
+        doc.text(cx, cy + 10.0, Font::new(10.0, t.muted), &format!("{label}{suffix}"));
         doc.spans(cx, cy + 28.0, 15.0, Anchor::Start, &[(&value.map_or("N/A".into(), show), if ok { t.ink } else { t.bad }, 600),
             (&limit.map(|l| format!("  {} {}", if *metric == "kl" { "≤" } else { "≥" }, show(l))).unwrap_or_default(), t.muted, 400)]);
     }
@@ -287,6 +301,9 @@ fn fidelity_path(doc: &mut Doc, t: &Theme, x: f64, y0: f64, w: f64, path: &str, 
     if aggregate_only {
         doc.text(x, y + 10.0, Font::new(10.0, t.ink2), "Per-window numbers: informational only");
         y += 17.0;
+    } else if unresolved {
+        doc.text(x, y + 10.0, Font::new(10.0, t.ink2), "Per-window numbers: informational only (unresolved scoring policy)");
+        y += 17.0;
     }
     let Some(windows) = windows.as_object().filter(|w| !w.is_empty()) else { return y - y0 + 10.0 };
     // Per-window: two aligned strips on one window axis (never two y-scales):
@@ -295,8 +312,16 @@ fn fidelity_path(doc: &mut Doc, t: &Theme, x: f64, y0: f64, w: f64, path: &str, 
     let top1_min = num(verdict, "top1_min").unwrap_or(0.9);
     let kls: Vec<f64> = windows.values().map(|s| num(s, "kl").unwrap_or(0.0)).collect();
     let tops: Vec<f64> = windows.values().map(|s| num(s, "top1").unwrap_or(0.0)).collect();
-    let kl_top = kls.iter().cloned().fold(kl_max * 1.25, f64::max) * 1.08;
-    let top_lo = ((tops.iter().cloned().fold(top1_min, f64::min) - 0.02) * 50.0).floor() / 50.0;
+    let kl_top = if unresolved {
+        kls.iter().cloned().fold(0.06_f64, f64::max) * 1.08
+    } else {
+        kls.iter().cloned().fold(kl_max * 1.25, f64::max) * 1.08
+    };
+    let top_lo = if unresolved {
+        ((tops.iter().cloned().fold(0.9_f64, f64::min) - 0.02) * 50.0).floor() / 50.0
+    } else {
+        ((tops.iter().cloned().fold(top1_min, f64::min) - 0.02) * 50.0).floor() / 50.0
+    };
     let (px, pw) = (x + 44.0, w - 44.0);
     let n = windows.len() as f64;
     let step = pw / n;
@@ -316,22 +341,26 @@ fn fidelity_path(doc: &mut Doc, t: &Theme, x: f64, y0: f64, w: f64, path: &str, 
     strip(doc, ttop, th, "TOP-1 PER WINDOW", [(0.0, format!("{:.0}%", top_lo * 100.0)), (1.0, "100%".into())]);
     let ky = |v: f64| ktop + kh - (v / kl_top).clamp(0.0, 1.0) * kh;
     let ty = |v: f64| ttop + th - ((v - top_lo) / (1.0 - top_lo)).clamp(0.0, 1.0) * th;
+    let highlight_window_failures = matches!(policy, Some(crate::fidelity::ScoringPolicy::CalibratedGenerated));
     for (i, (id, s)) in windows.iter().enumerate() {
         let cx = px + step * (i as f64 + 0.5);
         let (kl, top1) = (num(s, "kl").unwrap_or(0.0), num(s, "top1").unwrap_or(0.0));
         doc.titled(&format!("{path} window {id}: KL {kl:.5} nat · top-1 {:.2}% · {} rows", top1 * 100.0, s["positions"]));
-        doc.rect(cx - bw / 2.0, ky(kl), bw, (ktop + kh - ky(kl)).max(1.0), (bw / 4.0).min(2.0), if !aggregate_only && kl > kl_max { t.bad } else { t.series[0] });
-        doc.circle(cx, ty(top1), 3.2, if !aggregate_only && top1 + 1e-12 < top1_min { t.bad } else { t.series[1] });
+        doc.rect(cx - bw / 2.0, ky(kl), bw, (ktop + kh - ky(kl)).max(1.0), (bw / 4.0).min(2.0), if highlight_window_failures && kl > kl_max { t.bad } else { t.series[0] });
+        doc.circle(cx, ty(top1), 3.2, if highlight_window_failures && top1 + 1e-12 < top1_min { t.bad } else { t.series[1] });
         doc.rect_attrs(cx - step / 2.0, ktop, step, ttop + th - ktop, 0.0, r#"fill="transparent""#);
         doc.end();
     }
-    let bound_label = if aggregate_only { "aggregate bar" } else { "floor" };
-    for (gy, label, anchor_x, anchor) in [(ky(kl_max), format!("{bound_label} {kl_max:.3}"), px + pw, Anchor::End),
-        (ty(top1_min), format!("{bound_label} {:.0}%", top1_min * 100.0), px + pw, Anchor::End)] {
-        doc.raw(&format!(r#"<line x1="{px}" x2="{}" y1="{gy}" y2="{gy}" stroke="{}" stroke-width="1" stroke-dasharray="4 3"/>"#, px + pw, t.ink2));
-        doc.text(anchor_x, gy - 4.0, Font::new(9.5, t.ink2).anchor(anchor), &label);
+    if !unresolved {
+        let bound_label = if aggregate_only { "aggregate bar" } else { "floor" };
+        for (gy, label, anchor_x, anchor) in [(ky(kl_max), format!("{bound_label} {kl_max:.3}"), px + pw, Anchor::End),
+            (ty(top1_min), format!("{bound_label} {:.0}%", top1_min * 100.0), px + pw, Anchor::End)] {
+            doc.raw(&format!(r#"<line x1="{px}" x2="{}" y1="{gy}" y2="{gy}" stroke="{}" stroke-width="1" stroke-dasharray="4 3"/>"#, px + pw, t.ink2));
+            doc.text(anchor_x, gy - 4.0, Font::new(9.5, t.ink2).anchor(anchor), &label);
+        }
     }
-    let note = if aggregate_only { format!("{} informational windows · hover for values", windows.len()) }
+    let note = if unresolved { format!("{} informational windows (unresolved scoring policy) · hover for values", windows.len()) }
+        else if aggregate_only { format!("{} informational windows · hover for values", windows.len()) }
         else if w < 480.0 { format!("{} windows · red: past its floor", windows.len()) }
         else { format!("{} windows · red: past its floor · hover a window for values", windows.len()) };
     doc.text(px, ttop + th + 14.0, Font::new(9.5, t.muted), &super::svg::fit(&note, 9.5, pw));
@@ -950,6 +979,106 @@ mod context_load_tests {
                     super::super::png::png(&svg, 1.0).unwrap()).unwrap();
                 std::fs::write(directory.join(format!("minimax-{width}.svg")), &svg).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn fidelity_panel_marks_unknown_scoring_policy_unresolved_and_preserves_legacy() {
+        let precision = crate::fidelity_precision::Precision::new(4.0, "nvfp4", true, "test").unwrap();
+        let make_verdict = |policy: Option<serde_json::Value>| {
+            let mut verdict = serde_json::json!({
+                "pass": true,
+                "kl_max": 0.05,
+                "top1_min": 0.93,
+                "confident_top1_min": 0.95,
+                "top3_min": 0.98,
+                "generated": {"positions": 128, "kl": 0.25, "top1": 0.80, "confident_top1": 0.50, "top3_contained": 0.60}
+            });
+            if let Some(p) = policy {
+                verdict["scoring_policy"] = p;
+            }
+            verdict
+        };
+        let per_window = serde_json::json!({"d00": {"positions": 512, "kl": 0.9, "top1": 0.6}});
+
+        // Legacy verdict omitting scoring_policy (or null) keeps strict-tier precision label and calibrated bars.
+        for legacy in [None, Some(serde_json::Value::Null)] {
+            let value = serde_json::json!({"decode": {"precision": precision}, "verdict": make_verdict(legacy), "per_window": per_window});
+            let mut doc = super::Doc::new(900.0, 900.0);
+            super::fidelity(&mut doc, &super::super::theme::NORMAL, &value, 900.0);
+            let svg = doc.finish();
+            assert!(svg.contains("4.0 bpw, reference-root format -&gt; strict tier"), "{svg}");
+            assert!(svg.contains("red: past its floor"), "{svg}");
+            assert!(svg.contains(super::super::theme::NORMAL.bad), "calibrated failure bars should use t.bad");
+            assert!(!svg.contains("unresolved"), "{svg}");
+        }
+
+        // Unknown string or non-string scoring_policy renders unresolved with no calibrated bar coloring or active-gate bounds.
+        for bad in [serde_json::json!("future_policy_v9"), serde_json::json!(42)] {
+            let value = serde_json::json!({
+                "decode": {"precision": precision},
+                "verdict": make_verdict(Some(bad.clone())),
+                "per_window": per_window,
+            });
+            let mut doc = super::Doc::new(900.0, 900.0);
+            super::fidelity(&mut doc, &super::super::theme::NORMAL, &value, 900.0);
+            let svg = doc.finish();
+            for required in [
+                "active bars: unresolved (unknown scoring policy)",
+                "Scoring policy: unresolved (unknown policy)",
+                "KL (unresolved)",
+                "top-1 (unresolved)",
+                "confident top-1 (unresolved)",
+                "top-3 (unresolved)",
+                "Per-window numbers: informational only (unresolved scoring policy)",
+                "1 informational windows (unresolved scoring policy)",
+            ] {
+                assert!(svg.contains(required), "{required} missing for {bad} -> {svg}");
+            }
+            assert!(
+                !svg.contains(super::super::theme::NORMAL.bad),
+                "calibrated t.bad failure coloring leaked for {bad}"
+            );
+            for forbidden in [
+                "strict tier",
+                "reference-root format",
+                "3 to &lt;6 bpw",
+                "MiniMax: generated aggregate only",
+                "≤ 0.0500",
+                "≥ 93.00%",
+                "≥ 95.00%",
+                "≥ 98.00%",
+                "floor 0.",
+                "floor 9",
+                "aggregate bar",
+                "red: past its floor",
+            ] {
+                assert!(!svg.contains(forbidden), "{forbidden} leaked for {bad}");
+            }
+
+            // Prefill verdict carrying an unknown policy also marks the panel unresolved.
+            let prefill_bad = serde_json::json!({
+                "decode": {"precision": precision},
+                "verdict": make_verdict(Some(serde_json::json!("calibrated-generated"))),
+                "prefill_verdict": make_verdict(Some(bad.clone())),
+            });
+            let mut doc = super::Doc::new(900.0, 900.0);
+            super::fidelity(&mut doc, &super::super::theme::NORMAL, &prefill_bad, 900.0);
+            let svg = doc.finish();
+            assert!(svg.contains("active bars: unresolved (unknown scoring policy)"), "prefill {bad} -> {svg}");
+            assert!(!svg.contains("strict tier"), "strict tier leaked for prefill {bad}");
+        }
+
+        // Non-object non-null verdicts also fail closed to unresolved instead of falling back to calibrated.
+        for bad_verdict in [serde_json::json!("not-an-object"), serde_json::json!(42), serde_json::json!(["pass"])] {
+            let value = serde_json::json!({"decode": {"precision": precision}, "verdict": bad_verdict});
+            let mut doc = super::Doc::new(900.0, 900.0);
+            super::fidelity(&mut doc, &super::super::theme::NORMAL, &value, 900.0);
+            let svg = doc.finish();
+            assert!(svg.contains("active bars: unresolved (unknown scoring policy)"), "{bad_verdict} -> {svg}");
+            assert!(svg.contains("Scoring policy: unresolved (unknown policy)"), "{bad_verdict} -> {svg}");
+            assert!(!svg.contains("strict tier"), "strict tier leaked for {bad_verdict}");
+            assert!(!svg.contains("reference-root format"), "reference-root leaked for {bad_verdict}");
         }
     }
 

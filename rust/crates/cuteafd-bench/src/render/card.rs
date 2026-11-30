@@ -203,10 +203,9 @@ pub fn card_svg(report: &Report) -> String {
     if let Some(check) = baseline.and_then(|b| b.quality.check("fidelity")) {
         if let Some(precision) = check.metrics.get("precision")
             .and_then(|v| serde_json::from_value::<crate::fidelity_precision::Precision>(v.clone()).ok()) {
-            let policy = check.metrics.get("verdict")
-                .map(crate::fidelity::ScoringPolicy::from_verdict_value)
-                .unwrap_or_default();
-            doc.text(pad, 205.0, Font::new(12.0, t.ink2), &fit(&policy.precision_label(&precision), 12.0, WIDTH - 2.0 * pad));
+            let verdicts: Vec<_> = check.metrics.get("verdict").into_iter().collect();
+            let label = crate::fidelity::ScoringPolicy::precision_label_for_verdicts(&verdicts, &precision);
+            doc.text(pad, 205.0, Font::new(12.0, t.ink2), &fit(&label, 12.0, WIDTH - 2.0 * pad));
         }
     }
     let color = t.status(status);
