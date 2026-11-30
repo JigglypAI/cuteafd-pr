@@ -550,7 +550,7 @@ pub(crate) struct ServeArgs {
     /// `GQA_KV_CACHE`: full-attention KV storage only; GDN recurrence remains FP32.
     #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = crate::families::qwen3_5::parse_target_kv)]
     pub kv_cache: cuteafd_core::GqaRowServingLayout,
-    /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format (fixed bf16 in serving).
+    /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format (BF16 by default, or FP8).
     #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Bound packed rows to the singleton arithmetic route for exact validation.

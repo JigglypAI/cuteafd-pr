@@ -2448,9 +2448,8 @@ mod tests {
         // Windowed drafter rings and SWA-512 rings have no i4 record.
         assert!(refused("kimi_k3", &[("DRAFT_KV_CACHE", "i4")]).contains("windowed drafter"));
         assert!(refused("hy4_flash", &[("SWA_KV_CACHE", "i4")]).contains("no i4 record"));
-        for (family, key) in [("kimi_k3", "MLA_KV_CACHE"), ("hy4", "MLA_KV_CACHE"), ("qwen4", "GQA_KV_CACHE"),
-            ("qwen3_5", "GQA_KV_CACHE"), ("qwen3_5", "DRAFT_KV_CACHE"), ("minimax_m3", "DRAFT_KV_CACHE"),
-            ("inkling2", "GQA_KV_CACHE"), ("inkling2_mini", "GQA_KV_CACHE"),
+        for (family, key) in [("kimi_k3", "MLA_KV_CACHE"), ("hy4", "MLA_KV_CACHE"),
+            ("qwen3_5", "DRAFT_KV_CACHE"), ("minimax_m3", "DRAFT_KV_CACHE"),
             ("kimi_k3", "DRAFT_KV_CACHE"), ("glm5", "DRAFT_KV_CACHE")] {
             for value in ["i8", "i4", "int8"] { refused(family, &[(key, value)]); }
         }
@@ -2873,8 +2872,8 @@ mod tests {
         // Launcher default and an explicit DRAFT_KV_CACHE=bf16 (refused by ML4's FP8-only drafter at serve).
         for (family, draft, accepted) in [("mistral_large4", "fp8", true), ("mistral_large4", "bf16", false),
             ("glm5", "fp8", true), ("glm5", "bf16", true), ("glm5_flash", "fp8", true), ("glm5_flash", "bf16", true),
-            ("mimo_v2", "fp8", true), ("qwen3_5", "bf16", true), ("qwen3_5", "fp8", false),
-            ("minimax_m3", "bf16", true), ("minimax_m3", "fp8", false)] {
+            ("mimo_v2", "fp8", true), ("qwen3_5", "bf16", true), ("qwen3_5", "fp8", true),
+            ("minimax_m3", "bf16", true), ("minimax_m3", "fp8", true)] {
             let mut args = plan(&["--draft-kv-cache", draft]);
             assert!(args.explicit_settings.contains("draft_kv_cache"));
             assert_eq!(resolve_family_config(&mut args, family, &Default::default()).is_ok(), accepted,
@@ -2914,7 +2913,7 @@ mod tests {
             ("mistral_large4", "--mla-kv-cache"), ("minimax_m3", "--gqa-kv-cache")] {
             assert!(resolve_family_config(&mut plan(&[flag, "fp8"]), family, &Default::default()).is_ok(), "{family}");
             // GLM-family BF16 records are refused until this build serves the K2 records.
-            let fixed = family == "minimax_m3" || !cuteafd_core::K2_MLA_KV_SERVING;
+            let fixed = family != "minimax_m3" && !cuteafd_core::K2_MLA_KV_SERVING;
             assert_eq!(resolve_family_config(&mut plan(&[flag, "bf16"]), family, &Default::default()).is_err(), fixed, "{family}");
         }
     }

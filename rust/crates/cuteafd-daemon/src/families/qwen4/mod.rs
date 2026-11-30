@@ -529,7 +529,10 @@ mod weight_representation_tests {
         assert_eq!(args(&["--gqa-kv-cache", "bf16"]).unwrap().kv_format, GqaRowServingLayout::Bf16);
         assert_eq!(args(&["--gqa-kv-cache", "fp8"]).unwrap().kv_format, GqaRowServingLayout::Fp8);
         assert_eq!(args(&["--gqa-kv-cache", "fp8:fp8"]).unwrap().kv_format, GqaRowServingLayout::Fp8);
-        for value in ["int8", "i8", "i4", "fp8:bf16"] { assert!(args(&["--gqa-kv-cache", value]).is_err(), "{value}"); }
+        for value in ["i8", "i8:i4", "i4"] {
+            assert_eq!(args(&["--gqa-kv-cache", value]).unwrap().kv_format.to_string(), value);
+        }
+        for value in ["int8", "i4:i8", "fp8:bf16"] { assert!(args(&["--gqa-kv-cache", value]).is_err(), "{value}"); }
         assert!(args(&["--kv-cache", "bf16"]).is_err());
         assert!(args(&["--kv-format", "bf16"]).is_err());
     }
