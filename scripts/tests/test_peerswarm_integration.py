@@ -34,6 +34,7 @@ def test_canonical_lock_order():
     ps = _load_ps_resource()
     assert ps.canonical(['gpu1.lock', 'sparks', 'gpu0']) == ['sparks', 'gpu0', 'gpu1']
     assert ps.canonical(['maxq', 'kakapo', 'rhea']) == ['rhea', 'kakapo', 'maxq']
+    assert ps.canonical(['cpu-gate', 'build', 'maxq-build', 'maxq']) == ['maxq', 'maxq-build', 'build', 'cpu-gate']
     with pytest.raises(ValueError, match='unknown hardware locks'):
         ps.canonical(['nonexistent'])
 
