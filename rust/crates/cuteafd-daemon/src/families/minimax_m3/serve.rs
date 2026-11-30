@@ -154,7 +154,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&worker_args.native_lib)? });
             let programs = library.programs()?.with_manifest(&worker_args.manifest)?;
             let concurrency = usize::from(worker_args.max_sequences);
-            let loaded = super::startup::load(&library, &programs, &view, &checkpoint, &cfg, super::startup::Options {
+            let loaded = super::startup::load(&library, &programs, &view, &checkpoint, &cfg, super::startup::Options { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8,
                 media: &worker_args.media,
                 device: worker_args.device, split_device: worker_args.split_device,
                 peers: &worker_args.peers, native_lib: &worker_args.native_lib,

@@ -677,7 +677,7 @@ mod tests {
         let library = Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
         let programs = library.programs()?.with_manifest(&args.manifest)?;
         let loaded = super::super::startup::load(&library, &programs, &view, &checkpoint, &cfg,
-            super::super::startup::Options { media: &crate::shared::vision::still::Options {vision:cuteafd_loader::plan::MediaMode::Off,..Default::default()},
+            super::super::startup::Options { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, media: &crate::shared::vision::still::Options {vision:cuteafd_loader::plan::MediaMode::Off,..Default::default()},
                 device: args.device, split_device: args.split_device, peers: &args.peers,
                 native_lib: &args.native_lib, manifest_path: &args.manifest,
                 split_wire: super::super::dense::PartialPrecision::DEFAULT,

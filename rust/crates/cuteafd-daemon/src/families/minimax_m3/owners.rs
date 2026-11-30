@@ -168,10 +168,9 @@ impl<'a> Owners<'a> {
         let mut streams = Vec::with_capacity(loaded.len());
         for (gpu, rank) in loaded.into_iter().enumerate() {
             let layout = inputs.targets[gpu].clone();
-            let bind = if inputs.heads() { Kernels::bind_heads_for_decode }
-                else if inputs.split() { Kernels::bind_split_for_decode } else { Kernels::bind_for_decode };
-            let kernels = bind(rank.streams.decode.device, programs, &inputs.manifest,
-                &inputs.cfg, &layout, capacity.decode.rows, capacity.execution_rows(), u32::try_from(inputs.context.maximum)?)?;
+            let kernels = Kernels::bind_role(rank.streams.decode.device, programs, &inputs.manifest,
+                &inputs.cfg, &layout, capacity.decode.rows, capacity.execution_rows(), u32::try_from(inputs.context.maximum)?,
+                inputs.gpus == 2, inputs.heads(), inputs.kv_layout)?;
             let make_unit = |stream: Rc<crate::shared::memory::device::Stream<'a>>, rows, prefill| -> Result<_> {
                 let mut unit = if inputs.heads() { UnitOwner::new_heads(&kernels, stream, &inputs.cfg, &layout, rows, prefill) }
                 else if inputs.split() {

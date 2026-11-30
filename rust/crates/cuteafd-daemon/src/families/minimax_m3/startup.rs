@@ -22,6 +22,7 @@ use std::{collections::BTreeSet, net::SocketAddr, path::Path, rc::Rc, sync::Arc}
 
 pub(crate) struct Options<'a> {
     pub media: &'a crate::shared::vision::still::Options,
+    pub kv_layout: cuteafd_ffi::minimax_m3::KvLayout,
     pub device: i32,
     pub split_device: Option<i32>,
     pub peers: &'a [SocketAddr],
@@ -63,6 +64,8 @@ fn fix_geometry() -> Result<()> {
 }
 
 fn validate(options: &Options<'_>, cfg: &MiniMaxM3Config) -> Result<()> {
+    ensure!(options.kv_layout == cuteafd_ffi::minimax_m3::KvLayout::Fp8,
+        "MiniMax integer MSA native serving qualification is pending");
     validate_devices(options.device, options.split_device)?;
     validate_wire(options.split_device, options.split_wire)?;
     cuteafd_core::concurrency::validate("minimax_m3", options.sequences)?;
@@ -101,14 +104,13 @@ fn validate_spark_world(world: usize, intermediate: usize) -> Result<()> {
 }
 
 pub(super) fn program_names(cfg: &MiniMaxM3Config, target: &CoordinatorWeights,
-    manifest: &serde_json::Value, capacity: RequestCapacity, context: u32, heads: bool) -> Result<BTreeSet<String>> {
-    let (_, msa) = if heads { MsaPrograms::resolve_heads(cfg, manifest, capacity.decode.rows, capacity.prefill.rows, context)? }
-        else { MsaPrograms::resolve(cfg, manifest, capacity.decode.rows, capacity.prefill.rows, context)? };
+    manifest: &serde_json::Value, capacity: RequestCapacity, context: u32, heads: bool,
+    kv_layout: cuteafd_ffi::minimax_m3::KvLayout) -> Result<BTreeSet<String>> {
+    let (_, msa) = MsaPrograms::resolve_with_layout(cfg, manifest, capacity.decode.rows, capacity.prefill.rows, context, heads, kv_layout)?;
     let (_, producers) = if heads { ProducerPrograms::resolve_heads(manifest, capacity.execution_rows())? }
         else if target.layers.len() < cfg.layers { ProducerPrograms::resolve_split(manifest, capacity.execution_rows())? }
         else { ProducerPrograms::resolve(manifest, capacity.execution_rows())? };
-    let (_, forward) = if heads { ForwardPrograms::resolve_heads(manifest, capacity.execution_rows())? }
-        else { ForwardPrograms::resolve(manifest, capacity.execution_rows())? };
+    let (_, forward) = ForwardPrograms::resolve_with_layout(manifest, capacity.execution_rows(), heads, kv_layout)?;
     let dense = target.resolve_dense_programs(manifest, capacity.execution_rows())?;
     Ok(msa.iter().chain(&producers).chain(&forward).chain(&dense)
         .map(|program| program.name.clone())
@@ -150,7 +152,7 @@ pub(crate) fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &
     else { options.sequences };
     let capacity = RequestCapacity::with_queries(options.sequences, options.prefill.rows, queries)?;
     let context = if options.context_tokens == 0 { cfg.max_position as u64 } else { options.context_tokens };
-    let mut names = targets.iter().map(|target| program_names(cfg, target, &manifest, capacity, u32::try_from(context)?, heads))
+    let mut names = targets.iter().map(|target| program_names(cfg, target, &manifest, capacity, u32::try_from(context)?, heads, options.kv_layout))
         .collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
     // The exact NVFP4 wire quantizer is loaded wherever the manifest carries
     // it; admission below decides from the checkpoint headers whether it runs.
@@ -171,9 +173,8 @@ pub(crate) fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &
         let gpu = physical.iter().position(|&device| device == id).context("MiniMax sampled rank missing")?;
         let device = devices[gpu];
         programs.load_matching(|name| names.contains(name))?;
-        let bind = if heads { Kernels::bind_heads_for_decode } else if gpus == 2 { Kernels::bind_split_for_decode } else { Kernels::bind_for_decode };
-        native.push(bind(device, programs, &manifest, cfg, &targets[gpu],
-            capacity.decode.rows, capacity.execution_rows(), u32::try_from(context)?)?);
+        native.push(Kernels::bind_role(device, programs, &manifest, cfg, &targets[gpu],
+            capacity.decode.rows, capacity.execution_rows(), u32::try_from(context)?, gpus == 2, heads, options.kv_layout)?);
         if gpus == 2 { library.peer_exchange_initialize()?; library.peer_abort_initialize()?; }
         if may_onboard && matches!(local, LocalPackage::Installed { .. }) {
             expert_modules.push(fp8::Fp8Modules::load(&package, None, &cuteafd_loader::plan::fp8_prefill::Policy::from_env().map_err(anyhow::Error::msg)?)?);
@@ -197,7 +198,7 @@ pub(crate) fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &
     }else{None};
     let replies = cuteafd_core::spark_reply::requested();
     fp8::validate_reply_formats(catalog.fp8().context("MiniMax expert catalog")?.format(), replies)?;
-    let (inputs, admitted) = serve_admission::prepare(FactsRequest { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, target_pool_tokens: None,
+    let (inputs, admitted) = serve_admission::prepare(FactsRequest { kv_layout: options.kv_layout, target_pool_tokens: None,
         vision: options.media.vision, vision_replicas: options.media.vision_replicas,
         media_cache_bytes: options.media.media_cache_bytes.map(|bytes|bytes.0 as u64),
         spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?,

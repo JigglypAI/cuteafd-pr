@@ -3,7 +3,7 @@ use crate::shared::memory::{device::{Allocation, Device, Stream}, receipts::Inve
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Tag;
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, index_cache,
-    minimax_m3::{self, producers, forward, Mode, Msa}, programs::Programs};
+    minimax_m3::{self, producers, forward, KvLayout, Mode, Msa}, programs::Programs};
 use cuteafd_loader::families::minimax_m3::{MiniMaxM3Config,
     execution::{MsaPrograms, ProducerPrograms, ForwardPrograms}};
 use std::collections::BTreeMap;
@@ -30,43 +30,36 @@ pub(crate) struct Kernels<'a> {
 impl<'a> Kernels<'a> {
     pub fn bind(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
         cfg: &MiniMaxM3Config, rows: u32, context: u32) -> Result<Self> {
-        Self::bind_geometry(device, programs, manifest, cfg, rows.min(64), rows, context, HeadLayout::Whole)
+        Self::bind_geometry(device, programs, manifest, cfg, rows.min(64), rows, context, HeadLayout::Whole, KvLayout::Fp8)
     }
     pub fn bind_for_decode(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
         cfg: &MiniMaxM3Config, decode_rows: u32, rows: u32, context: u32) -> Result<Self> {
-        Self::bind_geometry(device, programs, manifest, cfg, decode_rows, rows, context, HeadLayout::Whole)
+        Self::bind_geometry(device, programs, manifest, cfg, decode_rows, rows, context, HeadLayout::Whole, KvLayout::Fp8)
     }
     pub fn bind_heads(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
         cfg: &MiniMaxM3Config, rows: u32, context: u32, layout: HeadLayout) -> Result<Self> {
-        Self::bind_geometry(device, programs, manifest, cfg, rows.min(64), rows, context, layout)
+        Self::bind_geometry(device, programs, manifest, cfg, rows.min(64), rows, context, layout, KvLayout::Fp8)
     }
     pub fn bind_heads_for_decode(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
         cfg: &MiniMaxM3Config, decode_rows: u32, rows: u32, context: u32, layout: HeadLayout) -> Result<Self> {
-        Self::bind_geometry(device, programs, manifest, cfg, decode_rows, rows, context, layout)
+        Self::bind_geometry(device, programs, manifest, cfg, decode_rows, rows, context, layout, KvLayout::Fp8)
     }
-    fn bind_geometry(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
-        cfg: &MiniMaxM3Config, decode_rows: u32, rows: u32, context: u32, layout: HeadLayout) -> Result<Self> {
+    pub fn bind_geometry(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
+        cfg: &MiniMaxM3Config, decode_rows: u32, rows: u32, context: u32,
+        layout: HeadLayout, kv_layout: KvLayout) -> Result<Self> {
         ensure!(std::ptr::eq(device.library, programs.library()), "MiniMax attention library differs");
-        let (msa_layout, msa) = match layout {
-            HeadLayout::Whole => MsaPrograms::resolve(cfg, manifest, decode_rows, rows, context)?,
-            HeadLayout::Narrow => MsaPrograms::resolve_heads(cfg, manifest, decode_rows, rows, context)?,
-        };
+        let heads = layout == HeadLayout::Narrow;
+        let (msa_layout, msa) = MsaPrograms::resolve_with_layout(cfg, manifest, decode_rows, rows, context, heads, kv_layout)?;
         let (producer_layout, producers) = match layout {
             HeadLayout::Whole => ProducerPrograms::resolve(manifest, rows)?,
             HeadLayout::Narrow => ProducerPrograms::resolve_heads(manifest, rows)?,
         };
-        let (_, forward) = match layout {
-            HeadLayout::Whole => ForwardPrograms::resolve(manifest, rows)?,
-            HeadLayout::Narrow => ForwardPrograms::resolve_heads(manifest, rows)?,
-        };
+        let (_, forward) = ForwardPrograms::resolve_with_layout(manifest, rows, heads, kv_layout)?;
         let (query_heads, kv_heads, index, kv) = match layout {
             HeadLayout::Whole => (64, 4, producers::Kind::Index, forward::Kind::KvPack),
             HeadLayout::Narrow => (32, 2, producers::Kind::IndexHeads, forward::Kind::KvPackHeads),
         };
-        let bind_msa = |mode| match layout {
-            HeadLayout::Whole => Msa::bind_for_rows(programs, mode, decode_rows),
-            HeadLayout::Narrow => Msa::bind_heads_for_rows(programs, mode, decode_rows),
-        };
+        let bind_msa = |mode| Msa::bind_for_layout(programs, mode, heads, decode_rows, kv_layout);
         for expected in msa.iter().chain(&producers).chain(&forward) {
             let actual = programs.spec(&expected.name)?;
             ensure!(actual.pointers == expected.pointers && actual.scalar_kinds == expected.scalar_kinds
@@ -79,7 +72,7 @@ impl<'a> Kernels<'a> {
             query: producers::Producer::bind(programs, producers::Kind::NormRope { heads: query_heads })?,
             key: producers::Producer::bind(programs, producers::Kind::NormRope { heads: kv_heads })?,
             index: producers::Producer::bind(programs, index)?,
-            kv: forward::ForwardProducer::bind(programs, kv)?,
+            kv: forward::ForwardProducer::bind_for_layout(programs, kv, kv_layout)?,
             gather: index_cache::Gather::bind(programs, "minimax_index_cache_gather")?,
             select: bind_msa(Mode::IndexPrefill)?,
             attention: bind_msa(Mode::AttentionExtend)?,
@@ -140,6 +133,7 @@ pub(crate) struct Projections {
 /// This entrypoint stages one request, including keys from earlier units.
 #[derive(Clone, Copy)]
 pub(crate) struct Request {
+    pub kv_layout: KvLayout,
     pub rows: usize,
     pub context: usize,
     pub positions_capacity: usize,
@@ -266,6 +260,10 @@ impl Workspace<'_> {
 
     unsafe fn enqueue_impl(&self, kernels: &Kernels<'_>, p: Projections, r: Request,
         batch: usize, decode: bool, stream: &Stream<'_>) -> Result<Buffer> {
+        ensure!(r.kv_layout == kernels.kv.layout.kv_layout
+            && r.kv_layout == kernels.attention.layout.kv_layout
+            && r.kv_layout == kernels.decode_attention.layout.kv_layout,
+            "MiniMax request cache, writer and reader physical record layouts differ");
         ensure!(self.device.id == kernels.device.id && self.device.id == stream.device.id
             && std::ptr::eq(self.device.library, kernels.device.library)
             && std::ptr::eq(self.device.library, stream.device.library),
@@ -552,7 +550,7 @@ mod tests {
     #[test]
     fn decode_page_bound_ignores_context_and_excludes_table_padding() -> Result<()> {
         let buffer = Buffer::default();
-        let mut request = Request { rows: 1, context: 1, positions_capacity: 4097,
+        let mut request = Request { kv_layout: KvLayout::Fp8, rows: 1, context: 1, positions_capacity: 4097,
             table_width: 68, table_stride: 68, pool_pages: 65,
             positions: buffer, slots: buffer, cos_sin: buffer,
             pages: buffer, causal_lengths: buffer, cache_lengths: buffer,

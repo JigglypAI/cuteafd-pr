@@ -2451,6 +2451,6 @@ fn staged_integer_minimax_records_cannot_admit_the_fp8_engine() {
     for layout in cuteafd_core::GqaPlaneIntKvLayout::ALL {
         inputs.kv_layout = cuteafd_ffi::minimax_m3::KvLayout::Integer(layout);
         let error = inputs.admit(request.clone()).unwrap_err();
-        assert!(error.to_string().contains("integer MSA native bind/serving contract is not integrated"), "{error}");
+        assert!(error.to_string().contains("integer MSA native serving qualification is pending"), "{error}");
     }
 }

@@ -750,14 +750,13 @@ impl MiniMaxInputs {
             }
         }
         out.extend(MsaRope::new(cfg, context)?.components(&Owner::Rope { gpu }.id(), gpu as u8, maximum)?);
-        let (msa, _) = if self.heads() { MsaPrograms::resolve_heads(cfg, &self.manifest, decode_rows, rows, context)? }
-            else { MsaPrograms::resolve(cfg, &self.manifest, decode_rows, rows, context)? };
+        let (msa, _) = MsaPrograms::resolve_with_layout(cfg, &self.manifest, decode_rows, rows, context,
+            self.heads(), self.kv_layout)?;
         let (producers, _) = if self.heads() {
             ProducerPrograms::resolve_heads(&self.manifest, capacity.execution_rows())?
         } else if self.split() { ProducerPrograms::resolve_split(&self.manifest, capacity.execution_rows())? }
         else { ProducerPrograms::resolve(&self.manifest, capacity.execution_rows())? };
-        if self.heads() { ForwardPrograms::resolve_heads(&self.manifest, capacity.execution_rows())?; }
-        else { ForwardPrograms::resolve(&self.manifest, capacity.execution_rows())?; }
+        ForwardPrograms::resolve_with_layout(&self.manifest, capacity.execution_rows(), self.heads(), self.kv_layout)?;
         target.resolve_dense_programs(&self.manifest, capacity.execution_rows())?;
         // One decode lane on every rank (its layers' work), then one owner
         // set per in-flight prefill slot (PrefillHooks unit slots).
@@ -823,7 +822,7 @@ impl MiniMaxInputs {
 impl Recipe for MiniMaxInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
         if self.kv_layout != cuteafd_ffi::minimax_m3::KvLayout::Fp8 {
-            return Err(invalid("MiniMax integer MSA native bind/serving contract is not integrated"));
+            return Err(invalid("MiniMax integer MSA native serving qualification is pending"));
         }
         let cfg = &self.cfg;
         let maximum = self.maximum_pages();

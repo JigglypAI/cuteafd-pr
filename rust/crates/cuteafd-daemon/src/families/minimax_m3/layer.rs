@@ -78,34 +78,34 @@ pub(crate) struct Kernels<'a> {
 impl<'a> Kernels<'a> {
     pub fn bind(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
         cfg: &MiniMaxM3Config, weights: &CoordinatorWeights, rows: u32, context: u32) -> Result<Self> {
-        Self::bind_role(device, programs, manifest, cfg, weights, rows.min(64), rows, context, false, false)
+        Self::bind_role(device, programs, manifest, cfg, weights, rows.min(64), rows, context, false, false, cuteafd_ffi::minimax_m3::KvLayout::Fp8)
     }
     pub fn bind_for_decode(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
         cfg: &MiniMaxM3Config, weights: &CoordinatorWeights, decode_rows: u32, rows: u32, context: u32) -> Result<Self> {
-        Self::bind_role(device, programs, manifest, cfg, weights, decode_rows, rows, context, false, false)
+        Self::bind_role(device, programs, manifest, cfg, weights, decode_rows, rows, context, false, false, cuteafd_ffi::minimax_m3::KvLayout::Fp8)
     }
     pub fn bind_split(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
         cfg: &MiniMaxM3Config, weights: &CoordinatorWeights, rows: u32, context: u32) -> Result<Self> {
-        Self::bind_role(device, programs, manifest, cfg, weights, rows.min(64), rows, context, true, false)
+        Self::bind_role(device, programs, manifest, cfg, weights, rows.min(64), rows, context, true, false, cuteafd_ffi::minimax_m3::KvLayout::Fp8)
     }
     pub fn bind_split_for_decode(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
         cfg: &MiniMaxM3Config, weights: &CoordinatorWeights, decode_rows: u32, rows: u32, context: u32) -> Result<Self> {
-        Self::bind_role(device, programs, manifest, cfg, weights, decode_rows, rows, context, true, false)
+        Self::bind_role(device, programs, manifest, cfg, weights, decode_rows, rows, context, true, false, cuteafd_ffi::minimax_m3::KvLayout::Fp8)
     }
     pub fn bind_heads(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
         cfg: &MiniMaxM3Config, weights: &CoordinatorWeights, rows: u32, context: u32) -> Result<Self> {
-        Self::bind_role(device, programs, manifest, cfg, weights, rows.min(64), rows, context, true, true)
+        Self::bind_role(device, programs, manifest, cfg, weights, rows.min(64), rows, context, true, true, cuteafd_ffi::minimax_m3::KvLayout::Fp8)
     }
     pub fn bind_heads_for_decode(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
         cfg: &MiniMaxM3Config, weights: &CoordinatorWeights, decode_rows: u32, rows: u32, context: u32) -> Result<Self> {
-        Self::bind_role(device, programs, manifest, cfg, weights, decode_rows, rows, context, true, true)
+        Self::bind_role(device, programs, manifest, cfg, weights, decode_rows, rows, context, true, true, cuteafd_ffi::minimax_m3::KvLayout::Fp8)
     }
     pub fn has_router(&self) -> bool { self.router.is_some() }
-    fn bind_role(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
-        cfg: &MiniMaxM3Config, weights: &CoordinatorWeights, decode_rows: u32, rows: u32, context: u32, split: bool, heads: bool) -> Result<Self> {
+    pub(super) fn bind_role(device: Device<'a>, programs: &'a Programs<'a>, manifest: &serde_json::Value,
+        cfg: &MiniMaxM3Config, weights: &CoordinatorWeights, decode_rows: u32, rows: u32, context: u32,
+        split: bool, heads: bool, kv_layout: cuteafd_ffi::minimax_m3::KvLayout) -> Result<Self> {
         UnitLayout::new(cfg, rows)?;
-        let (_, forward) = if heads { ForwardPrograms::resolve_heads(manifest, rows)? }
-            else { ForwardPrograms::resolve(manifest, rows)? };
+        let (_, forward) = ForwardPrograms::resolve_with_layout(manifest, rows, heads, kv_layout)?;
         let (_, producers) = if heads { ProducerPrograms::resolve_heads(manifest, rows)? }
             else if split { ProducerPrograms::resolve_split(manifest, rows)? }
             else { ProducerPrograms::resolve(manifest, rows)? };
@@ -117,9 +117,9 @@ impl<'a> Kernels<'a> {
                 "MiniMax layer program {} differs from admission", expected.name);
         }
         let dense = dense::NativePrograms::bind(device, programs, weights, manifest, rows)?;
-        let attention = (!weights.layers.is_empty()).then(||
-            if heads { attention::Kernels::bind_heads_for_decode(device, programs, manifest, cfg, decode_rows, rows, context, attention::HeadLayout::Narrow) }
-            else { attention::Kernels::bind_for_decode(device, programs, manifest, cfg, decode_rows, rows, context) }).transpose()?;
+        let attention = (!weights.layers.is_empty()).then(|| attention::Kernels::bind_geometry(
+            device, programs, manifest, cfg, decode_rows, rows, context,
+            if heads { attention::HeadLayout::Narrow } else { attention::HeadLayout::Whole }, kv_layout)).transpose()?;
         device.run(|| Ok(Self { device, dense, attention,
             norm: forward::ForwardProducer::bind(programs, forward::Kind::ResidualNorm)?,
             router: (!split || weights.rank == 0).then(||

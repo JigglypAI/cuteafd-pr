@@ -96,7 +96,7 @@ impl<'a> Cache<'a> {
         let span = metadata.span.as_ref().context("MiniMax metadata is not prepared")?;
         ensure!(layer < self.layout.layers as usize && Rc::ptr_eq(&self.stream, &metadata.stream),
             "MiniMax cache request owner/layer");
-        Ok(attention::Request { rows: span.len(), context: span.end,
+        Ok(attention::Request { kv_layout: self.layout.kv_layout, rows: span.len(), context: span.end,
             positions_capacity: self.tokens, table_width: self.layout.table_width as usize,
             table_stride: self.layout.table_width as usize, pool_pages: self.layout.pool_pages as usize,
             positions: metadata.plane("positions")?, slots: metadata.plane("slots")?,
@@ -554,6 +554,7 @@ impl<'a> PageBank<'a> {
         let width = self.layout.table_width as usize;
         let decode = metadata.decode;
         Ok(attention::Request {
+            kv_layout: self.layout.kv_layout,
             rows: if decode { metadata.segments.len() } else { prepared.rows },
             context: if decode { metadata.segments.iter().map(|segment| segment.end).max().unwrap() }
                 else { prepared.end },

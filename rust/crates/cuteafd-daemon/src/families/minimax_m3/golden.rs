@@ -402,7 +402,7 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
     let programs = library.programs()?.with_manifest(&args.manifest)?;
     let capacity = planned.request_capacity()?;
     let names = planned.targets.iter().map(|target| super::startup::program_names(
-        &cfg, target, &manifest, capacity, tokens, planned.heads()))
+        &cfg, target, &manifest, capacity, tokens, planned.heads(), planned.kv_layout))
         .collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
     let runtime = RuntimeInventory::measure(&library, &devices, InventoryPhase::PreWeight, |_| {
         programs.load_matching(|name| names.contains(name))?;

@@ -195,12 +195,13 @@ pub struct ForwardPrograms {
 }
 impl ForwardPrograms {
     pub fn resolve(manifest: &serde_json::Value, rows: u32) -> Result<(Self, Vec<ProgramSpec>), Refusal> {
-        Self::resolve_kinds(manifest, rows, false)
+        Self::resolve_with_layout(manifest, rows, false, KvLayout::Fp8)
     }
     pub fn resolve_heads(manifest: &serde_json::Value, rows: u32) -> Result<(Self, Vec<ProgramSpec>), Refusal> {
-        Self::resolve_kinds(manifest, rows, true)
+        Self::resolve_with_layout(manifest, rows, true, KvLayout::Fp8)
     }
-    fn resolve_kinds(manifest: &serde_json::Value, rows: u32, heads: bool) -> Result<(Self, Vec<ProgramSpec>), Refusal> {
+    pub fn resolve_with_layout(manifest: &serde_json::Value, rows: u32, heads: bool,
+        kv_layout: KvLayout) -> Result<(Self, Vec<ProgramSpec>), Refusal> {
         use cuteafd_ffi::minimax_m3::forward::{Kind, validate_entry};
         let entries = manifest["programs"].as_array()
             .ok_or_else(|| Refusal::InvalidFact("MiniMax PROGRAMS.json has no program list".into()))?;
@@ -208,8 +209,9 @@ impl ForwardPrograms {
         let mut layouts = Vec::new();
         let mut gather = None;
         let kinds = if heads { Kind::HEADS } else { Kind::ALL };
-        for name in kinds.map(Kind::name).into_iter().chain(["minimax_index_cache_gather"]) {
-            let missing = |detail| Refusal::MissingExport { export: name.into(),
+        for name in kinds.map(|kind| kind.export_name(kv_layout)).into_iter()
+            .chain(["minimax_index_cache_gather".into()]) {
+            let missing = |detail| Refusal::MissingExport { export: name.clone(),
                 geometry: "MiniMax residual norm/FP32 router/paged KV and bounded index staging".into(), context: 0, detail };
             let mut found = entries.iter().filter(|entry| entry["name"] == name);
             let entry = found.next().ok_or_else(|| missing("absent from PROGRAMS.json".into()))?;
@@ -247,15 +249,15 @@ impl MsaPrograms {
         prefill_rows: u32,
         max_context: u32,
     ) -> Result<(Self, Vec<ProgramSpec>), Refusal> {
-        Self::resolve_geometry(cfg, manifest, decode_rows, prefill_rows, max_context, false)
+        Self::resolve_with_layout(cfg, manifest, decode_rows, prefill_rows, max_context, false, KvLayout::Fp8)
     }
     pub fn resolve_heads(cfg: &MiniMaxM3Config, manifest: &serde_json::Value,
         decode_rows: u32, prefill_rows: u32, max_context: u32,
     ) -> Result<(Self, Vec<ProgramSpec>), Refusal> {
-        Self::resolve_geometry(cfg, manifest, decode_rows, prefill_rows, max_context, true)
+        Self::resolve_with_layout(cfg, manifest, decode_rows, prefill_rows, max_context, true, KvLayout::Fp8)
     }
-    fn resolve_geometry(cfg: &MiniMaxM3Config, manifest: &serde_json::Value,
-        decode_rows: u32, prefill_rows: u32, max_context: u32, heads: bool,
+    pub fn resolve_with_layout(cfg: &MiniMaxM3Config, manifest: &serde_json::Value,
+        decode_rows: u32, prefill_rows: u32, max_context: u32, heads: bool, kv_layout: KvLayout,
     ) -> Result<(Self, Vec<ProgramSpec>), Refusal> {
         let bad = |message: &str| Refusal::InvalidFact(message.into());
         if (
@@ -292,9 +294,9 @@ impl MsaPrograms {
         let mut specs = Vec::new();
         let mut layouts = Vec::new();
         for (mode, rows, extent) in expected {
-            let name = if heads { mode.heads_name_for_rows(decode_rows) } else { mode.name_for_rows(decode_rows) };
+            let name = mode.export_name(heads, decode_rows, kv_layout);
             let refusal = |detail| Refusal::MissingExport {
-                export: name.into(),
+                export: name.clone(),
                 geometry: if heads { "MiniMax native MSA 32Q/2KV/D128, top16/block128" }
                     else { "MiniMax native MSA 64Q/4KV/D128, top16/block128" }.into(),
                 context: u64::from(max_context),
@@ -1002,6 +1004,72 @@ mod tests {
             }
         }
         manifest
+    }
+
+    #[test]
+    fn mixed_target_manifest_resolves_exact_writer_and_readers_without_fp8_fallback() {
+        use cuteafd_core::GqaPlaneIntKvLayout::*;
+        // Clone the repository's pinned FP8 ABI metadata, changing only the
+        // frozen integer compiler's reported record shapes and fields.
+        for (heads, i8_bytes, i4_bytes) in [(false, 544, 288), (true, 272, 144)] {
+            let base = if heads { narrow_manifest() } else { manifest() };
+            let mut combined = base.clone();
+            let forward: Value = serde_json::from_str(include_str!(
+                "../../../../cuteafd-ffi/tests/fixtures/minimax_forward_programs.json")).unwrap();
+            let mut forward = forward;
+            if heads {
+                let writer = forward["programs"].as_array_mut().unwrap().iter_mut()
+                    .find(|entry| entry["name"] == "minimax_kv_pack").unwrap();
+                writer["name"] = "minimax_kv_pack_h2".into();
+                writer["geometry"]["heads"] = 2.into();
+                writer["geometry"]["record_bytes"] = 272.into();
+                writer["geometry"]["scale_offset"] = 16384.into();
+                for p in writer["pointers"].as_array_mut().unwrap() {
+                    p["shape"] = p["shape"].as_str().unwrap().replace("[rows,4,128]", "[rows,2,128]")
+                        .replace("[pages,64,528]", "[pages,64,272]").into();
+                }
+            }
+            let base_writer = forward.clone();
+            for (record, key, value) in [(I8, i8_bytes, i8_bytes), (I8I4, i8_bytes, i4_bytes), (I4, i4_bytes, i4_bytes)] {
+                for (source, dest) in [(&base, &mut combined), (&base_writer, &mut forward)] {
+                    for entry in source["programs"].as_array().unwrap().iter().filter(|entry|
+                        KvLayout::record_export(entry["name"].as_str().unwrap()) == Some(KvLayout::Fp8)) {
+                        let mut entry = entry.clone();
+                        let name = format!("{}{}", entry["name"].as_str().unwrap(), record.program_suffix());
+                        entry["name"] = name.into();
+                        let geometry = entry["geometry"].as_object_mut().unwrap();
+                        geometry.remove("scale_offset");
+                        geometry.remove("scale_stride");
+                        geometry.insert("record_bytes".into(), key.into());
+                        geometry.insert("value_record_bytes".into(), value.into());
+                        geometry.insert("kv_format".into(), record.label().into());
+                        let prefix = if entry["op"] == "minimax_kv_pack" { "pages" } else { "pool_pages" };
+                        for p in entry["pointers"].as_array_mut().unwrap() {
+                            if p["name"] == "key_cache" { p["shape"] = format!("[{prefix},64,{key}]").into(); }
+                            if p["name"] == "value_cache" { p["shape"] = format!("[{prefix},64,{value}]").into(); }
+                        }
+                        dest["programs"].as_array_mut().unwrap().push(entry);
+                    }
+                }
+            }
+            for layout in [KvLayout::Fp8, KvLayout::Integer(I8), KvLayout::Integer(I8I4), KvLayout::Integer(I4)] {
+                let (msa, specs) = MsaPrograms::resolve_with_layout(&cfg(), &combined, 16, 2048, 2049, heads, layout).unwrap();
+                let (_, writer) = ForwardPrograms::resolve_with_layout(&forward, 2048, heads, layout).unwrap();
+                assert_eq!(msa.layouts[0].kv_layout, KvLayout::Fp8); // independent index cache
+                assert_eq!(msa.layouts[1].kv_layout, KvLayout::Fp8);
+                assert_eq!(msa.layouts[2].kv_layout, layout);
+                assert_eq!(msa.layouts[3].kv_layout, layout);
+                assert_eq!(specs[2].name, Mode::AttentionDecode.export_name(heads, 16, layout));
+                assert_eq!(specs[3].name, Mode::AttentionExtend.export_name(heads, 16, layout));
+                assert!(writer.iter().any(|spec| KvLayout::record_export(&spec.name) == Some(layout)));
+                if layout != KvLayout::Fp8 {
+                    assert!(matches!(MsaPrograms::resolve_with_layout(&cfg(), &base, 16, 2048, 2049, heads, layout),
+                        Err(Refusal::MissingExport { .. })));
+                    assert!(matches!(ForwardPrograms::resolve_with_layout(&base_writer, 2048, heads, layout),
+                        Err(Refusal::MissingExport { .. })));
+                }
+            }
+        }
     }
 
     #[test]

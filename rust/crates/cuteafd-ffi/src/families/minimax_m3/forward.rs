@@ -24,6 +24,9 @@ impl Kind {
             Self::KvPackHeads => "minimax_kv_pack_h2",
         }
     }
+    pub fn export_name(self, layout: KvLayout) -> String {
+        format!("{}{}", self.name(), if self.kv_heads().is_some() { layout.suffix() } else { "" })
+    }
     pub(super) fn from_export_name(name: &str) -> Option<(Self, KvLayout)> {
         let (base, layout) = KvLayout::split_export_name(name);
         let kind = Self::ALL.into_iter().chain([Self::KvPackHeads]).find(|k| base == k.name())?;
@@ -142,9 +145,13 @@ pub struct KvBatch {
 pub struct ForwardProducer<'a> { program: Program<'a>, pub layout: ForwardLayout }
 impl<'a> ForwardProducer<'a> {
     pub fn bind(programs: &'a Programs<'a>, kind: Kind) -> Result<Self> {
-        let spec = programs.spec(kind.name()).map_err(|e| invalid(e.to_string()))?;
+        Self::bind_for_layout(programs, kind, KvLayout::Fp8)
+    }
+    pub fn bind_for_layout(programs: &'a Programs<'a>, kind: Kind, kv_layout: KvLayout) -> Result<Self> {
+        let name = kind.export_name(kv_layout);
+        let spec = programs.spec(&name).map_err(|e| invalid(e.to_string()))?;
         let layout = ForwardLayout::from_spec(spec)?;
-        let program = programs.program(kind.name(), kind.names()).map_err(|e| invalid(e.to_string()))?;
+        let program = programs.program(&name, kind.names()).map_err(|e| invalid(e.to_string()))?;
         Ok(Self { program, layout })
     }
     /// # Safety

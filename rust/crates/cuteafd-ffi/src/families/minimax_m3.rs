@@ -63,13 +63,18 @@ impl KvLayout {
     /// Exact candidate target programs. The FP8 serving inventory must not
     /// include these merely because it shares a manifest with K3 worklists.
     pub fn integer_export(name: &str) -> bool {
+        matches!(Self::record_export(name), Some(Self::Integer(_)))
+    }
+
+    /// Identify only actual record-dependent writer/reader stems; the
+    /// independent index and all other operators have no target record ABI.
+    pub fn record_export(name: &str) -> Option<Self> {
         let (stem, wide) = name.strip_suffix("_m128").map_or((name, false), |stem| (stem, true));
         let (base, record) = Self::split_export_name(stem);
-        if record == Self::Fp8 { return false; }
         matches!((base, wide),
             ("minimax_kv_pack" | "minimax_kv_pack_h2" |
              "minimax_attention_extend" | "minimax_attention_extend_h32", false)
-            | ("minimax_attention_decode" | "minimax_attention_decode_h32", _))
+            | ("minimax_attention_decode" | "minimax_attention_decode_h32", _)).then_some(record)
     }
 
     pub const fn suffix(self) -> &'static str {
@@ -154,6 +159,13 @@ impl Mode {
             self.heads_name()
         }
     }
+    pub fn export_name(self, heads: bool, decode_rows: u32, layout: KvLayout) -> String {
+        let base = if heads { self.heads_name() } else { self.name() };
+        let wide = decode_rows > 64 && matches!(self, Self::IndexDecode | Self::AttentionDecode);
+        format!("{base}{}{}", if self.index() { "" } else { layout.suffix() },
+            if wide { "_m128" } else { "" })
+    }
+
     fn mode(self) -> &'static str {
         match self {
             Self::IndexDecode | Self::AttentionDecode => "decode",
@@ -228,9 +240,7 @@ impl Layout {
     pub fn kv_heads(self) -> u32 { self.kv_heads }
     pub fn query_heads(self) -> u32 { 16 * self.kv_heads }
     pub fn name(self) -> String {
-        let base = if self.kv_heads == 2 { self.mode.heads_name() } else { self.mode.name() };
-        let wide = self.rows > 64 && matches!(self.mode, Mode::IndexDecode | Mode::AttentionDecode);
-        format!("{base}{}{}", self.kv_layout.suffix(), if wide { "_m128" } else { "" })
+        self.mode.export_name(self.kv_heads == 2, self.rows, self.kv_layout)
     }
     fn with_heads(mode: Mode, rows: u32, extent: u32, kv_heads: u32) -> Result<Self> {
         if rows == 0 || extent == 0 || rows > i32::MAX as u32 || extent > i32::MAX as u32 {
@@ -1288,6 +1298,12 @@ impl<'a> Msa<'a> {
     pub fn bind_heads_for_rows(programs: &'a Programs<'a>, mode: Mode, decode_rows: u32) -> Result<Self> {
         Self::bind_name(programs, mode.heads_name_for_rows(decode_rows))
     }
+    /// Bind the exact compiled record; index mode retains its fixed ABI.
+    pub fn bind_for_layout(programs: &'a Programs<'a>, mode: Mode, heads: bool,
+        decode_rows: u32, layout: KvLayout) -> Result<Self> {
+        Self::bind_name(programs, &mode.export_name(heads, decode_rows, layout))
+    }
+
     fn bind_name(programs: &'a Programs<'a>, name: &str) -> Result<Self> {
         let spec = programs
             .spec(name)
