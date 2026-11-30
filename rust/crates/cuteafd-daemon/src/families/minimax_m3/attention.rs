@@ -397,9 +397,9 @@ mod tests {
         Ok(())
     }
 
-    fn binding_names(kernels: &Kernels<'_>) -> Vec<&'static str> {
-        vec![kernels.query.layout.kind.name(), kernels.key.layout.kind.name(),
-            kernels.index.layout.kind.name(), kernels.kv.layout.kind.name(),
+    fn binding_names(kernels: &Kernels<'_>) -> Vec<String> {
+        vec![kernels.query.layout.kind.name().to_owned(), kernels.key.layout.kind.name().to_owned(),
+            kernels.index.layout.kind.name().to_owned(), kernels.kv.layout.kind.name().to_owned(),
             kernels.select.layout.name(), kernels.attention.layout.name(),
             kernels.decode_select.layout.name(), kernels.decode_attention.layout.name()]
     }

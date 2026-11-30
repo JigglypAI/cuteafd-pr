@@ -5,6 +5,7 @@ use crate::{
     CuteafdDeviceBuffer as Buffer,
 };
 use std::ffi::c_void;
+use cuteafd_core::GqaPlaneIntKvLayout;
 pub mod producers;
 pub mod forward;
 pub mod wire;
@@ -18,8 +19,7 @@ pub(crate) fn entry_validator(name: &str) -> Option<EntryValidator> {
     if producers::Kind::ALL.into_iter().chain(producers::Kind::HEADS)
         .any(|kind| kind.name() == name) {
         Some(EntryValidator::Producer)
-    } else if forward::Kind::ALL.into_iter().chain(forward::Kind::HEADS)
-        .any(|kind| kind.name() == name) {
+    } else if forward::Kind::from_export_name(name).is_some() {
         Some(EntryValidator::Forward)
     } else if name == wire::NAME {
         Some(EntryValidator::Wire)
@@ -42,6 +42,51 @@ pub struct MsaError(String);
 type Result<T> = std::result::Result<T, MsaError>;
 fn invalid(message: impl Into<String>) -> MsaError {
     MsaError(message.into())
+}
+
+/// The frozen native MiniMax record ABIs: page-scoped FP8 codes/descales,
+/// or contiguous integer rows in independent K/V planes. BF16 is not exported.
+/// This describes physical exports; it does not enable their serving paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvLayout { Fp8, Integer(GqaPlaneIntKvLayout) }
+
+impl KvLayout {
+    pub(crate) fn split_export_name(name: &str) -> (&str, Self) {
+        for layout in GqaPlaneIntKvLayout::ALL {
+            if let Some(base) = name.strip_suffix(layout.program_suffix()) {
+                return (base, Self::Integer(layout));
+            }
+        }
+        (name, Self::Fp8)
+    }
+
+    pub const fn suffix(self) -> &'static str {
+        match self { Self::Fp8 => "", Self::Integer(layout) => layout.program_suffix() }
+    }
+
+    pub fn plane_bytes(self, heads: usize) -> [usize; 2] {
+        match self {
+            Self::Fp8 => [kv_plane_record_bytes(heads); 2],
+            Self::Integer(layout) => [layout.k_plane(heads, KV_HEAD_DIM).record_bytes,
+                layout.v_plane(heads, KV_HEAD_DIM).record_bytes],
+        }
+    }
+
+    fn plane_shapes(self, pages: &str, heads: usize) -> [String; 2] {
+        self.plane_bytes(heads).map(|bytes| format!("[{pages},64,{bytes}]{}",
+            if self == Self::Fp8 { " scaled E4M3 records" } else { "" }))
+    }
+
+    fn matches_geometry(self, g: &serde_json::Value, heads: usize) -> bool {
+        let [k, v] = self.plane_bytes(heads);
+        g["record_bytes"] == k && match self {
+            Self::Fp8 => (g["kv_format"].is_null() || g["kv_format"] == "fp8")
+                && (g["value_record_bytes"].is_null() || g["value_record_bytes"] == v)
+                && g["scale_offset"] == kv_scale_offset(heads) && g["scale_stride"] == kv_scale_stride(heads),
+            Self::Integer(layout) => g["kv_format"] == layout.label() && g["value_record_bytes"] == v
+                && g["scale_offset"].is_null() && g["scale_stride"].is_null(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +196,7 @@ pub struct Layout {
     pub extent: u32,
     pub scratch: u64,
     kv_heads: u32,
+    pub kv_layout: KvLayout,
 }
 impl Layout {
     pub fn new(mode: Mode, rows: u32, extent: u32) -> Result<Self> {
@@ -162,12 +208,10 @@ impl Layout {
     }
     pub fn kv_heads(self) -> u32 { self.kv_heads }
     pub fn query_heads(self) -> u32 { 16 * self.kv_heads }
-    pub fn name(self) -> &'static str {
-        if self.kv_heads == 2 {
-            self.mode.heads_name_for_rows(self.rows)
-        } else {
-            self.mode.name_for_rows(self.rows)
-        }
+    pub fn name(self) -> String {
+        let base = if self.kv_heads == 2 { self.mode.heads_name() } else { self.mode.name() };
+        let wide = self.rows > 64 && matches!(self.mode, Mode::IndexDecode | Mode::AttentionDecode);
+        format!("{base}{}{}", self.kv_layout.suffix(), if wide { "_m128" } else { "" })
     }
     fn with_heads(mode: Mode, rows: u32, extent: u32, kv_heads: u32) -> Result<Self> {
         if rows == 0 || extent == 0 || rows > i32::MAX as u32 || extent > i32::MAX as u32 {
@@ -236,6 +280,7 @@ impl Layout {
             extent,
             scratch,
             kv_heads,
+            kv_layout: KvLayout::Fp8,
         })
     }
     fn operands(self) -> Vec<Operand> {
@@ -273,18 +318,19 @@ impl Layout {
             ));
             out
         } else {
+            let [k, v] = self.kv_layout.plane_shapes("pool_pages", h as usize);
             vec![
                 operand("query", "bfloat16", format!("[rows,{q},128]"), "in"),
                 operand(
                     "key_cache",
                     "uint8",
-                    format!("[pool_pages,64,{}] scaled E4M3 records", kv_plane_record_bytes(h as usize)),
+                    k,
                     "in",
                 ),
                 operand(
                     "value_cache",
                     "uint8",
-                    format!("[pool_pages,64,{}] scaled E4M3 records", kv_plane_record_bytes(h as usize)),
+                    v,
                     "in",
                 ),
                 operand("page_table", "int32", "[batch,table_stride]", "in"),
@@ -323,6 +369,7 @@ impl Layout {
             Some(base) => (base, true),
             None => (spec.name.as_str(), false),
         };
+        let (base_name, kv_layout) = KvLayout::split_export_name(base_name);
         let mode = [
             Mode::IndexDecode,
             Mode::IndexPrefill,
@@ -335,6 +382,9 @@ impl Layout {
                 && (base_name == mode.name() || base_name == mode.heads_name())
         })
         .ok_or_else(|| invalid("unknown program name"))?;
+        if mode.index() && kv_layout != KvLayout::Fp8 {
+            return Err(invalid("index cache format is fixed independently of target KV"));
+        }
         let g = &spec.geometry;
         let field = |name: &str| {
             g[name]
@@ -347,7 +397,7 @@ impl Layout {
         if wide_decode && max_rows != 128 {
             return Err(invalid("wide _m128 decode program must have max_rows=128"));
         }
-        let layout = Self::with_heads(
+        let mut layout = Self::with_heads(
             mode,
             max_rows,
             field(if mode.index() {
@@ -357,6 +407,7 @@ impl Layout {
             })?,
             kv_heads,
         )?;
+        layout.kv_layout = kv_layout;
         let fixed: &[(&str, u32)] = if mode.index() {
             &[
                 ("heads", kv_heads),
@@ -369,9 +420,6 @@ impl Layout {
                 ("page_rows", 64),
                 ("query_heads", 16 * kv_heads),
                 ("kv_heads", kv_heads),
-                ("record_bytes", kv_plane_record_bytes(kv_heads as usize) as u32),
-                ("scale_offset", kv_scale_offset(kv_heads as usize) as u32),
-                ("scale_stride", kv_scale_stride(kv_heads as usize) as u32),
                 ("head_dim", 128),
                 ("block_tokens", 128),
                 ("topk", 16),
@@ -379,7 +427,8 @@ impl Layout {
         };
         if fixed.iter().any(|&(key, n)| field(key).ok() != Some(n))
             || g["mode"] != mode.mode()
-            || (!mode.index() && g["softmax_scale"].as_f64() != Some(0.08838834764831845))
+            || (!mode.index() && (g["softmax_scale"].as_f64() != Some(0.08838834764831845)
+                || !kv_layout.matches_geometry(g, kv_heads as usize)))
             || spec.capacity_rows != layout.rows
             || spec.scratch.len() != 1
             || spec.scratch.get("scratch") != Some(&layout.scratch)
@@ -623,12 +672,13 @@ impl Layout {
             b.lse,
             b.scratch,
         ];
+        let [k, v] = self.kv_layout.plane_bytes(self.kv_heads as usize);
         self.validate(
             buffers,
             [
                 bytes(b.rows, self.query_heads() as usize * 256)?,
-                bytes(b.pool_pages, kv_plane_record_bytes(self.kv_heads as usize) * 64)?,
-                bytes(b.pool_pages, kv_plane_record_bytes(self.kv_heads as usize) * 64)?,
+                bytes(b.pool_pages, k * 64)?,
+                bytes(b.pool_pages, v * 64)?,
                 bytes(bytes(b.batch, b.table_stride)?, 4)?,
                 bytes(b.batch, 4)?,
                 bytes(b.batch + 1, 4)?,
@@ -767,6 +817,49 @@ mod tests {
         }
         println!("validated {total} installed stems; MiniMax: 20 EXLR8 dense/quant, 12 MSA, 10 Producer, 4 Forward, 1 Wire, 1 gather");
         Ok(())
+    }
+
+    #[test]
+    fn k3_integer_readers_bind_exact_layout_names_and_plane_sizes() {
+        use cuteafd_core::GqaPlaneIntKvLayout::*;
+        for (heads, i8_bytes, i4_bytes) in [(4, 544, 288), (2, 272, 144)] {
+            for (record, k, v) in [(I8, i8_bytes, i8_bytes), (I8I4, i8_bytes, i4_bytes), (I4, i4_bytes, i4_bytes)] {
+                for (mode, rows, extent) in [(Mode::AttentionDecode, 64, 64),
+                    (Mode::AttentionDecode, 128, 128), (Mode::AttentionExtend, 4096, 64)] {
+                    let mut layout = Layout::with_heads(mode, rows, extent, heads).unwrap();
+                    layout.kv_layout = KvLayout::Integer(record);
+                    let (mut spec, _) = fixture(mode);
+                    spec.name = layout.name();
+                    spec.capacity_rows = rows;
+                    spec.geometry["max_rows"] = rows.into();
+                    spec.geometry["max_batch"] = extent.into();
+                    spec.geometry["query_heads"] = (heads * 16).into();
+                    spec.geometry["kv_heads"] = heads.into();
+                    spec.geometry["record_bytes"] = k.into();
+                    spec.geometry["value_record_bytes"] = v.into();
+                    spec.geometry["kv_format"] = record.label().into();
+                    for field in ["scale_offset", "scale_stride"] {
+                        spec.geometry.as_object_mut().unwrap().remove(field);
+                    }
+                    spec.scratch.insert("scratch".into(), layout.scratch);
+                    let got = Layout::from_spec(&spec).unwrap();
+                    assert_eq!(got, layout);
+                    assert_eq!(got.kv_layout.plane_bytes(heads as usize), [k as usize, v as usize]);
+                    let operands = got.operands();
+                    assert_eq!(operands[1].shape, format!("[pool_pages,64,{k}]"));
+                    assert_eq!(operands[2].shape, format!("[pool_pages,64,{v}]"));
+                    let mut wrong = spec.clone();
+                    wrong.geometry["value_record_bytes"] = (v+16).into();
+                    assert!(Layout::from_spec(&wrong).is_err());
+                    wrong = spec.clone();
+                    wrong.name.push_str("_extra");
+                    assert!(Layout::from_spec(&wrong).is_err());
+                }
+            }
+        }
+        let (mut index, _) = fixture(Mode::IndexDecode);
+        index.name.push_str("_kv_i8");
+        assert!(Layout::from_spec(&index).is_err());
     }
 
     #[test]

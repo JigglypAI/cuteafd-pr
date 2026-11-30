@@ -1,5 +1,7 @@
 //! Checked launch contracts for the native MiniMax residual/router/KV producers.
-use super::{bytes, invalid, kv_plane_record_bytes, validate_buffers, Result};
+use super::{bytes, invalid, validate_buffers, KvLayout, Result};
+#[cfg(test)]
+use super::kv_plane_record_bytes;
 use crate::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
 use std::ffi::c_void;
 
@@ -22,6 +24,11 @@ impl Kind {
             Self::KvPackHeads => "minimax_kv_pack_h2",
         }
     }
+    pub(super) fn from_export_name(name: &str) -> Option<(Self, KvLayout)> {
+        let (base, layout) = KvLayout::split_export_name(name);
+        let kind = Self::ALL.into_iter().chain([Self::KvPackHeads]).find(|k| base == k.name())?;
+        (layout == KvLayout::Fp8 || kind.kv_heads().is_some()).then_some((kind, layout))
+    }
     fn names(self) -> &'static [&'static str] {
         match self {
             Self::ResidualNorm => &["x", "weight", "bias", "cos", "sin", "positions", "out"],
@@ -32,10 +39,10 @@ impl Kind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ForwardLayout { pub kind: Kind, pub rows: u32 }
+pub struct ForwardLayout { pub kind: Kind, pub rows: u32, pub kv_layout: KvLayout }
 impl ForwardLayout {
     pub fn from_spec(spec: &ProgramSpec) -> Result<Self> {
-        let kind = Kind::ALL.into_iter().chain([Kind::KvPackHeads]).find(|k| spec.name == k.name())
+        let (kind, kv_layout) = Kind::from_export_name(&spec.name)
             .ok_or_else(|| invalid("unknown forward producer"))?;
         let g = &spec.geometry;
         let geometry = match kind {
@@ -44,16 +51,14 @@ impl ForwardLayout {
                 && g["subtract_mean"] == false && g["bias"] == false && g["rotary"] == 0,
             Kind::RouterScores => g["hidden"] == 6144 && g["experts"] == 128,
             Kind::KvPack | Kind::KvPackHeads => g["heads"] == kind.kv_heads().unwrap() && g["head_dim"] == 128 && g["page_rows"] == 64
-                && g["record_bytes"] == kv_plane_record_bytes(kind.kv_heads().unwrap() as usize)
-                && g["scale_offset"] == super::kv_scale_offset(kind.kv_heads().unwrap() as usize)
-                && g["scale_stride"] == super::kv_scale_stride(kind.kv_heads().unwrap() as usize),
+                && kv_layout.matches_geometry(g, kind.kv_heads().unwrap() as usize),
         };
         if !geometry || spec.capacity_rows == 0 || spec.capacity_rows > 4096
             || spec.scalar_kinds != b"i" || !spec.scratch.is_empty()
             || spec.pointers.iter().map(String::as_str).ne(kind.names().iter().copied()) {
             return Err(invalid("forward producer geometry, capacity or ABI"));
         }
-        Ok(Self { kind, rows: spec.capacity_rows })
+        Ok(Self { kind, rows: spec.capacity_rows, kv_layout })
     }
     fn validate<const N: usize>(self, rows: usize, items: [(Buffer, usize); N],
         align: [usize; N], writable: &[usize]) -> Result<[Buffer; N]> {
@@ -79,21 +84,24 @@ impl ForwardLayout {
         if b.pool_pages == 0 {
             return Err(invalid("KV producer geometry"));
         }
+        let [k, v] = self.kv_layout.plane_bytes(h);
         self.validate(b.rows, [(b.key, bytes(b.rows, h * 256)?), (b.value, bytes(b.rows, h * 256)?),
             (b.slots, bytes(b.rows, 8)?),
-            (b.key_cache, bytes(b.pool_pages, 64 * kv_plane_record_bytes(h))?),
-            (b.value_cache, bytes(b.pool_pages, 64 * kv_plane_record_bytes(h))?)], [16; 5], &[3, 4])
+            (b.key_cache, bytes(b.pool_pages, 64 * k)?),
+            (b.value_cache, bytes(b.pool_pages, 64 * v)?)], [16; 5], &[3, 4])
     }
 }
 
 pub fn validate_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<ForwardLayout> {
     let layout = ForwardLayout::from_spec(spec)?;
     let h = layout.kind.kv_heads().unwrap_or(0);
+    let [k, v] = if h != 0 { layout.kv_layout.plane_shapes("pages", h as usize) }
+        else { [String::new(), String::new()] };
     let kv = [("bfloat16", format!("[rows,{h},128]"), "in"),
         ("bfloat16", format!("[rows,{h},128]"), "in"),
         ("int64", "[rows] (physical slots; negative skips writes)".into(), "in"),
-        ("uint8", format!("[pages,64,{}] scaled E4M3 records", kv_plane_record_bytes(h as usize)), "out"),
-        ("uint8", format!("[pages,64,{}] scaled E4M3 records", kv_plane_record_bytes(h as usize)), "out")];
+        ("uint8", k, "out"),
+        ("uint8", v, "out")];
     let kv_refs = kv.iter().map(|(d, s, r)| (*d, s.as_str(), *r)).collect::<Vec<_>>();
     let operands: &[(&str, &str, &str)] = match layout.kind {
         Kind::ResidualNorm => &[("float32", "[rows,1,6144]", "in"), ("bfloat16", "[6144]", "in"),
@@ -184,10 +192,38 @@ mod tests {
             scalar_kinds: b"i".to_vec(), scratch: Default::default(), capacity_rows: 4096, geometry }
     }
     #[test]
+    fn integer_writer_checks_independent_k_and_v_record_geometry() {
+        use cuteafd_core::GqaPlaneIntKvLayout::*;
+        for (kind, i8_bytes, i4_bytes) in [(Kind::KvPack, 544, 288), (Kind::KvPackHeads, 272, 144)] {
+            for (layout, k, v) in [(I8, i8_bytes, i8_bytes), (I8I4, i8_bytes, i4_bytes), (I4, i4_bytes, i4_bytes)] {
+                let mut export = spec(kind);
+                export.name = format!("{}{}", kind.name(), layout.program_suffix());
+                export.geometry["kv_format"] = serde_json::json!(layout.label());
+                export.geometry["record_bytes"] = serde_json::json!(k);
+                export.geometry["value_record_bytes"] = serde_json::json!(v);
+                for field in ["scale_offset", "scale_stride"] {
+                    export.geometry.as_object_mut().unwrap().remove(field);
+                }
+                assert_eq!(ForwardLayout::from_spec(&export).unwrap().kv_layout, KvLayout::Integer(layout));
+                assert!(matches!(super::super::entry_validator(&export.name), Some(super::super::EntryValidator::Forward)));
+                let mut wrong = export.clone();
+                wrong.geometry["value_record_bytes"] = serde_json::json!(v + 16);
+                assert!(ForwardLayout::from_spec(&wrong).is_err());
+                wrong = export.clone();
+                wrong.geometry["kv_format"] = serde_json::json!("fp8");
+                assert!(ForwardLayout::from_spec(&wrong).is_err());
+                wrong = export.clone();
+                wrong.name.push_str("_extra");
+                assert!(ForwardLayout::from_spec(&wrong).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn accepts_exact_specs_rejects_wrong_abi_geometry_and_capacity() {
         for kind in Kind::ALL {
             let expected = spec(kind);
-            assert_eq!(ForwardLayout::from_spec(&expected).unwrap(), ForwardLayout { kind, rows: 4096 });
+            assert_eq!(ForwardLayout::from_spec(&expected).unwrap(), ForwardLayout { kind, rows: 4096, kv_layout: KvLayout::Fp8 });
             let mut wrong = expected.clone(); wrong.pointers.swap(0, 1);
             assert!(ForwardLayout::from_spec(&wrong).is_err());
             let mut wrong = expected.clone(); wrong.scalar_kinds = b"q".to_vec();
@@ -234,7 +270,7 @@ mod tests {
             let path = fixture.directory().join("PROGRAMS.json");
             std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"programs":[installed]})).unwrap()).unwrap();
             let programs = library.programs().unwrap().with_manifest(&path).unwrap();
-            assert_eq!(ForwardProducer::bind(&programs, kind).unwrap().layout, ForwardLayout { kind, rows: 4096 });
+            assert_eq!(ForwardProducer::bind(&programs, kind).unwrap().layout, ForwardLayout { kind, rows: 4096, kv_layout: KvLayout::Fp8 });
             for field in ["name", "dtype", "shape", "role"] {
                 let mut wrong = entry.clone(); wrong["pointers"][0][field] = "wrong".into();
                 assert!(validate_entry(&spec, &wrong).is_err());
