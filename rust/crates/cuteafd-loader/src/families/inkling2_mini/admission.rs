@@ -223,10 +223,27 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         allow_fallback,
     );
     let program_set = match (&request.coordinator, request.manifest.as_deref()) {
-        (Coordinator::Planned { .. }, Some(manifest)) => Some(crate::placement::ProgramSet::from_manifest(
-            manifest,
-            &["inkling2_mini", "inkling_draft", "draft_bf16"],
-        )),
+        (Coordinator::Planned { .. }, Some(manifest)) => {
+            use crate::families::inkling2::{selected_target_program, selected_draft_program};
+            let recurrent = drafter.as_ref().zip(request.drafter).map(|((cfg, _, _), draft)|
+                (draft.kv_cache, cfg.transformer.kv_heads));
+            let mut set = crate::placement::ProgramSet::from_manifest(manifest,
+                &["inkling2_mini", "inkling_draft", "draft_bf16"]);
+            let keep = |name: &str| match cuteafd_core::coordinator_programs::program_namespace(name) {
+                Some("inkling2_mini") => selected_target_program(name, true, 1, decode_rows as usize, request.kv_format),
+                Some("inkling_draft") => selected_draft_program(name, recurrent),
+                Some("draft_bf16") if recurrent.is_none() && request.dflash.is_none() => {
+                    use cuteafd_ffi::draft_projection::ProjectionOutput::{Bf16, F32};
+                    name == Bf16.program_name(t.heads * t.head_dim, t.hidden)
+                        || name == Bf16.program_name(64, 1024)
+                        || name == F32.program_name(t.hidden, t.experts)
+                }
+                _ => true,
+            };
+            set.names.retain(|name| keep(name));
+            set.scratch.retain(|(name, _)| keep(name));
+            Some(set)
+        },
         _ => None,
     };
     let code = match &request.coordinator {

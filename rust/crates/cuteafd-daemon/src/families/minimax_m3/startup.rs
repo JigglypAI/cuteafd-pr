@@ -100,7 +100,7 @@ fn validate_spark_world(world: usize, intermediate: usize) -> Result<()> {
     Ok(())
 }
 
-fn program_names(cfg: &MiniMaxM3Config, target: &CoordinatorWeights,
+pub(super) fn program_names(cfg: &MiniMaxM3Config, target: &CoordinatorWeights,
     manifest: &serde_json::Value, capacity: RequestCapacity, context: u32, heads: bool) -> Result<BTreeSet<String>> {
     let (_, msa) = if heads { MsaPrograms::resolve_heads(cfg, manifest, capacity.decode.rows, capacity.prefill.rows, context)? }
         else { MsaPrograms::resolve(cfg, manifest, capacity.decode.rows, capacity.prefill.rows, context)? };
@@ -111,7 +111,8 @@ fn program_names(cfg: &MiniMaxM3Config, target: &CoordinatorWeights,
         else { ForwardPrograms::resolve(manifest, capacity.execution_rows())? };
     let dense = target.resolve_dense_programs(manifest, capacity.execution_rows())?;
     Ok(msa.iter().chain(&producers).chain(&forward).chain(&dense)
-        .map(|program| program.name.clone()).collect())
+        .map(|program| program.name.clone())
+        .chain(std::iter::once("minimax_index_cache_gather".to_owned())).collect())
 }
 
 pub(crate) fn load<'a>(library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a Programs<'a>,

@@ -319,9 +319,23 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         (Coordinator::Planned { .. }, Some(manifest)) => (0..gpus).map(|rank| {
             let selected = weights.compact_programs(manifest, rank, body_rows)?;
             let mut set = crate::placement::ProgramSet::from_manifest(manifest,
-                &["inkling2", "exlr8", "dense_trellis_k6", "native_attention"]);
-            let keep = |name: &str| !(name.starts_with("dense_trellis_k6_") || name.starts_with("native_attention_"))
-                || selected.contains(name);
+                &["inkling2", "exlr8", "dense_trellis_k6", "native_attention", "inkling_draft", "draft_bf16"]);
+            let parts = if placement == crate::placement::AttentionPlacement::Layers { 1 } else { gpus };
+            let recurrent = weights.drafter.as_ref().zip(request.drafter).map(|((cfg, _, _), draft)|
+                (draft.kv_cache, cfg.transformer.kv_heads / gpus));
+            let keep = |name: &str| match cuteafd_core::coordinator_programs::program_namespace(name) {
+                Some("inkling2") => super::selected_target_program(name, false, parts, decode_rows as usize, request.kv_format),
+                Some("inkling_draft") => super::selected_draft_program(name, recurrent),
+                Some("dense_trellis_k6" | "native_attention") => selected.contains(name),
+                Some("draft_bf16") if recurrent.is_none() => {
+                    use cuteafd_ffi::draft_projection::ProjectionOutput::F32;
+                    let kv = 1024 / parts;
+                    [(4608, 6144 / parts), (4608, 768 / parts), (4608, kv), (4608, 48 / parts),
+                        (4608, 32 / parts), (4608, 384), (6144 / parts, 4608), (64, 1024)]
+                        .into_iter().any(|(k, n)| name == F32.program_name(k, n))
+                },
+                _ => true,
+            };
             set.names.retain(|name| keep(name));
             set.scratch.retain(|(name, _)| keep(name));
             Ok(set)

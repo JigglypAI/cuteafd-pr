@@ -95,6 +95,8 @@ pub(crate) fn prepare<'a>(
     };
     let manifest = Arc::new(serde_json::from_slice(&std::fs::read(options.manifest)?)?);
     let selected_weights = SelectedWeights::new(checkpoint, cfg, options.drafter.is_some())?;
+    let recurrent = selected_weights.drafter.as_ref().zip(options.drafter).map(|((cfg, _, _), format)|
+        (format, cfg.transformer.kv_heads));
     let mut kernels = None;
     let mut module_pins = Vec::new();
     let load_128 = cuteafd_loader::families::inkling2_mini::execution::replay_capacity(options.decode_rows as usize) == 128;
@@ -104,7 +106,7 @@ pub(crate) fn prepare<'a>(
         kernels = Some(MiniKernels::bind_rows(programs, options.kv_format, options.decode_rows as usize)?);
         if options.drafter.is_some() || options.dflash.is_some() {
             programs.load_matching(|name| {
-                name.starts_with("inkling_draft_")
+                cuteafd_loader::families::inkling2::selected_draft_program(name, recurrent)
                     || name.starts_with("draft_bf16_")
                     || name == "fir_history_commit"
                     || (load_128 && name == "fir_history_commit_m128")

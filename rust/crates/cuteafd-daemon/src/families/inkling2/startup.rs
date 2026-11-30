@@ -89,6 +89,8 @@ pub(crate) fn prepare<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>
     let devices = std::iter::once(options.device).chain(peers).collect::<Vec<_>>();
     let gpus = devices.len();
     let selected_weights = SelectedWeights::new(checkpoint, cfg, gpus, AttentionPlacement::Heads, options.drafter.is_some())?;
+    let recurrent = selected_weights.drafter.as_ref().zip(options.drafter).map(|((cfg, _, _), format)|
+        (format, cfg.transformer.kv_heads / gpus));
     let body_rows = options.prefill.rows.max(u64::from(options.decode_rows)) as usize;
     let replay_cap = cuteafd_loader::families::inkling2::execution::replay_capacity(options.decode_rows as usize);
     let fir_commit = if replay_cap == 64 { "fir_history_commit" } else { "fir_history_commit_m128" };
@@ -106,7 +108,8 @@ pub(crate) fn prepare<'a>(library: &'a NativeLibrary, programs: &'a Programs<'a>
         let (loaded, _) = programs.load_matching(|name| names.contains(name))?;
         ensure!(loaded == names.len(), "Inkling compact pre-weight program inventory differs from manifest");
         if options.drafter.is_some(){
-            programs.load_matching(|name|name.starts_with("inkling_draft_")||name.starts_with("draft_bf16_")||name==fir_commit)?;
+            programs.load_matching(|name|cuteafd_loader::families::inkling2::selected_draft_program(name, recurrent)
+                || name.starts_with("draft_bf16_") || name == fir_commit)?;
         }
         if let Some(tensors) = catalog.fp8() {
             let layers = (0..cfg.layers).collect::<Vec<_>>();

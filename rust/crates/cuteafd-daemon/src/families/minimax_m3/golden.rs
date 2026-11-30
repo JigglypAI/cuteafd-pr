@@ -134,7 +134,8 @@ fn selected_programs(cfg: &MiniMaxM3Config, weights: &CoordinatorWeights,
     let (_, forward) = ForwardPrograms::resolve(manifest, rows)?;
     let dense = weights.resolve_dense_programs(manifest, rows)?;
     Ok(msa.iter().chain(&producers).chain(&forward).chain(&dense)
-        .map(|spec| spec.name.clone()).collect())
+        .map(|spec| spec.name.clone())
+        .chain(std::iter::once("minimax_index_cache_gather".to_owned())).collect())
 }
 
 fn split_selection(args: &GoldenArgs) -> Result<Option<([i32; 2], WirePrecision)>> {
@@ -399,8 +400,12 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
     // SAFETY: all owners and terminal dispatchers retire inside this Arc lifetime.
     let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&args.native_lib)? });
     let programs = library.programs()?.with_manifest(&args.manifest)?;
+    let capacity = planned.request_capacity()?;
+    let names = planned.targets.iter().map(|target| super::startup::program_names(
+        &cfg, target, &manifest, capacity, tokens, planned.heads()))
+        .collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
     let runtime = RuntimeInventory::measure(&library, &devices, InventoryPhase::PreWeight, |_| {
-        programs.load_matching(|name| name.starts_with("minimax_") || name.starts_with("exlr8_dense_"))?;
+        programs.load_matching(|name| names.contains(name))?;
         Ok(())
     })?;
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();

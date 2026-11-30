@@ -243,7 +243,8 @@ pub struct CoordinatorPrograms<'a> {
 /// Compound namespaces precede the ordinary first-underscore boundary. Keep
 /// runtime selection and manifest admission on the same namespace contract.
 pub fn program_namespace(name: &str) -> Option<&str> {
-    for family in ["glm_stage", "glm2_stage", "dense_trellis_k6", "native_attention"] {
+    for family in ["glm_stage", "glm2_stage", "dense_trellis_k6", "native_attention",
+        "inkling2_mini", "inkling_draft", "draft_bf16"] {
         if name.strip_prefix(family).is_some_and(|suffix| suffix.starts_with('_') && suffix.len() > 1) {
             return Some(&name[..family.len()]);
         }
@@ -942,6 +943,20 @@ mod tests {
                 }
                 assert!(!selected.contains(family));
             }
+        }
+    }
+
+    #[test]
+    fn inkling_compound_namespaces_do_not_alias_small_or_each_other() {
+        for (name, family) in [
+            ("inkling2_mini_global_attention_decode_fp8_v2_m64", "inkling2_mini"),
+            ("inkling2_global_attention_decode_fp8_v2_m64", "inkling2"),
+            ("inkling_draft_kv_store_k8_bf16", "inkling_draft"),
+            ("draft_bf16_k2304_n128_f32", "draft_bf16"),
+        ] {
+            assert_eq!(program_namespace(name), Some(family));
+            assert!(CoordinatorPrograms { family, split_family: None }.contains(name));
+            assert_eq!(CoordinatorPrograms { family: "inkling2", split_family: None }.contains(name), family == "inkling2");
         }
     }
 
