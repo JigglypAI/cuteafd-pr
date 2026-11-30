@@ -2153,7 +2153,7 @@ impl<'a> Qwen4Engine<'a> {
 
     fn coordinator_packed_cap(&self, rows: usize) -> Result<usize> {
         let inventory = super::programs::packed_inventory(
-            self.programs.names().filter(|name| name.starts_with("qwen4_")))?;
+            self.programs.names().filter(|name| cuteafd_loader::families::qwen4::selected_program(name, self.kv_format)))?;
         let cap = crate::shared::prefill_packing::coordinator_row_cap(self.programs, inventory, rows)?;
         Ok(super::programs::ple_packed_cap(cap, self.ple.is_some()))
     }

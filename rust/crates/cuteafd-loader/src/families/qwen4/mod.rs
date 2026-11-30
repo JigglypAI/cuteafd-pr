@@ -9,6 +9,34 @@ pub use rope::{ImageSpan, RopeError, RopePositions};
 pub use config::{Qwen4Attention, Qwen4Config};
 pub use ngram::{NgramHasher, NgramHistory};
 
+/// Exact exported writer/reader names identify their physical record layout.
+/// No suffix aliasing: other Qwen programs, and unknown names, are not records.
+pub fn kv_record_program(name: &str) -> Option<cuteafd_core::GqaRowServingLayout> {
+    use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
+    GqaRowServingLayout::ALL.iter().copied().find(|layout| {
+        let suffix = layout.program_suffix();
+        name.strip_prefix("qwen4_attn_post") == Some(suffix)
+            || name.strip_prefix("qwen4_sparse_gqa")
+                .and_then(|rest| rest.strip_prefix(suffix))
+                .is_some_and(|rows| matches!(rows, "_m64" | "_m128" | "_m4096"))
+    })
+}
+
+/// Only the selected record ABI is loaded; all non-record Qwen names retain
+/// their existing startup/validation policy (including fail-closed new names).
+pub fn selected_program(name: &str, layout: cuteafd_core::GqaRowServingLayout) -> bool {
+    name.starts_with("qwen4_") && kv_record_program(name).is_none_or(|candidate| candidate == layout)
+}
+
+/// Header inventory must match runtime load_matching. Leave the other family
+/// namespaces alone for callers that share the image's manifest.
+pub fn select_record_manifest(manifest: &mut serde_json::Value, layout: cuteafd_core::GqaRowServingLayout) {
+    if let Some(entries) = manifest["programs"].as_array_mut() {
+        entries.retain(|entry| entry["name"].as_str().and_then(kv_record_program)
+            .is_none_or(|candidate| candidate == layout));
+    }
+}
+
 /// Whole-step local owners are serial; Spark table slots follow the shared depth.
 pub fn prefill_limits(local: bool) -> crate::serving_capacity::prefill_waves::PrefillLimits {
     crate::serving_capacity::prefill_waves::PrefillLimits {

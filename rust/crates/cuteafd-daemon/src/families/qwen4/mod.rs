@@ -653,10 +653,10 @@ impl Opened {
         }
         // The family's own programs (`qwen4_*`), sampled as the runtime inventory: the image also carries
         // every other family's modules, which Qwen never launches.
-        let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms { family: "qwen4", split_family: None };
+        let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, args.kv_format);
         let device = self.library.cuda_get_device()?;
         let inventory = crate::shared::inventory::RuntimeInventory::measure(&self.library, &[device], crate::shared::inventory::InventoryPhase::PreWeight, |_| {
-            let (loaded, skipped) = programs.load_matching(|name| selected.contains(name))?;
+            let (loaded, skipped) = programs.load_matching(|name| selected(name))?;
             tracing::info!(loaded, skipped, "Qwen programs loaded");
             Ok(())
         })?;
@@ -665,11 +665,12 @@ impl Opened {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let with_mtp = args.mtp > 0 && layers == self.cfg.layers;
         let attention_plan = attention_plan(args, with_mtp)?;
-        let programs = programs.with_attention_plan(attention_plan, |name| selected.contains(name))?;
+        let programs = programs.with_attention_plan(attention_plan, |name| selected(name))?;
         if let Some(manifest) = &mut manifest_json {
+            cuteafd_loader::families::qwen4::select_record_manifest(manifest, args.kv_format);
             if let Some(entries) = manifest["programs"].as_array_mut() {
                 for entry in entries {
-                    if !entry["name"].as_str().is_some_and(|name| selected.contains(name)) { continue; }
+                    if !entry["name"].as_str().is_some_and(|name| selected(name)) { continue; }
                     if let Some(bytes) = cuteafd_core::coordinator_programs::attention_plan_scratch(
                         &entry["geometry"], attention_plan)? {
                         entry["scratch_bytes_at_capacity"]["scratch"] = bytes.into();

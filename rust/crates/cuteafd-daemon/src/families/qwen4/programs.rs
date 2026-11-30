@@ -1,7 +1,7 @@
 //! Checkpoint/AOT geometry agreement before loading Qwen modules or allocating state.
 use anyhow::{bail, ensure, Result};
 use cuteafd_ffi::programs::{ProgramSpec, Programs};
-use cuteafd_loader::families::qwen4::Qwen4Config;
+use cuteafd_loader::families::qwen4::{kv_record_program, Qwen4Config};
 use serde_json::{json, Value};
 
 pub(super) fn validate_all(cfg: &Qwen4Config, programs: &Programs<'_>, context: usize) -> Result<()> {
@@ -22,8 +22,9 @@ pub(super) fn packed_inventory<'a>(required: impl IntoIterator<Item = &'a str>)
             "hc_pre" | "hc_post_pre" | "hc_post" | "router_scores" | "shared" | "add"
                 | "ple_bf16" | "ple_fp8" | "expert_input_quant" => PackedRows,
             "head" | "head_fp8" | "mtp_feedback" | "gdn_commit" | "gdn_commit_m128"
-                | "ple_commit" | "ple_commit_m128" | "index_expand" | "attn_post" | "attn_post_kv_fp8" => SequenceLocal,
-            _ if ["gdn_", "attn_projection_", "sparse_gqa_", "index_topk_", "attn_o_"]
+                | "ple_commit" | "ple_commit_m128" | "index_expand" => SequenceLocal,
+            _ if kv_record_program(name).is_some() => SequenceLocal,
+            _ if ["gdn_", "attn_projection_", "index_topk_", "attn_o_"]
                 .iter().any(|stem| op.starts_with(stem)) => SequenceLocal,
             _ => bail!("Qwen program {name} lacks an explicit packed row role"),
         };
@@ -43,8 +44,8 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         Some((stem, rows)) => (stem, Some(rows.parse::<usize>()?)),
         None => (op, None),
     };
-    let kv_fp8 = stem.contains("_kv_fp8");
-    let stem = stem.trim_end_matches("_kv_fp8");
+    let record = kv_record_program(name);
+    let stem = if let Some(layout) = record { stem.strip_suffix(layout.program_suffix()).expect("record name") } else { stem };
     let (stem, weights) = if let Some(stem) = stem.strip_suffix("_w8") { (stem, json!("only")) }
         else if let Some(stem) = stem.strip_suffix("_fp8").filter(|_| rows.is_some()) { (stem, json!(true)) }
         else { (stem, json!(false)) };
@@ -115,8 +116,9 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         }
     }
     if matches!(stem, "attn_post" | "sparse_gqa") {
-        geometry["kv_format"] = json!(if kv_fp8 { "fp8" } else { "bf16" });
-        geometry["record_bytes"] = json!(2 * cfg.kv_heads * if kv_fp8 { cfg.head_dim + 4 } else { cfg.head_dim * 2 });
+        let layout = record.ok_or_else(|| anyhow::anyhow!("{name}: invalid Qwen record name"))?;
+        geometry["kv_format"] = json!(layout.label());
+        geometry["record_bytes"] = json!(layout.record_bytes(cfg.kv_heads, cfg.head_dim));
     }
     Ok(geometry)
 }
@@ -179,6 +181,43 @@ mod tests {
         spec.geometry["record_bytes"] = json!(1040);
         spec.geometry.as_object_mut().unwrap().remove("mrope_section");
         assert!(validate(&cfg, 262144, &spec).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn integer_record_names_and_literal_k1_geometry_are_validated() -> Result<()> {
+        let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
+        use crate::shared::prefill_packing::ProgramRows::SequenceLocal;
+        // K1 frozen layout table: H=2, D=256. Independent of expected().
+        for (suffix, format, bytes) in [("_kv_i8", "i8", 1072),
+            ("_kv_i8_i4", "i8:i4", 816), ("_kv_i4", "i4", 560)] {
+            let name = format!("qwen4_attn_post{suffix}");
+            let mut spec = ProgramSpec { name, pointers: vec![], scalar_kinds: vec![],
+                scratch: Default::default(), capacity_rows: 4096,
+                geometry: json!({"hidden":2560,"heads":24,"kv_heads":2,"head_dim":256,
+                    "index_heads":4,"rope_dim":64,"rope_theta":10000000,"mrope_section":[11,11,10],
+                    "record_bytes":bytes,"kv_format":format,"page_rows":64,"eps":1e-6,"max_rows":4096}) };
+            validate(&cfg, 262144, &spec)?;
+            assert_eq!(packed_inventory([spec.name.as_str()])?[0].1, SequenceLocal);
+            spec.geometry["record_bytes"] = json!(1040);
+            assert!(validate(&cfg, 262144, &spec).is_err());
+            for (rows, route) in [(64, "decode"), (128, "decode"), (4096, "prefill")] {
+                spec.name = format!("qwen4_sparse_gqa{suffix}_m{rows}");
+                spec.capacity_rows = rows;
+                spec.geometry = json!({"heads":24,"kv_heads":2,"head_dim":256,
+                    "width":cfg.dense_context().next_multiple_of(64),"softmax_scale":0.0625,
+                    "record_bytes":bytes,"kv_format":format,"max_rows":rows,"route":route});
+                validate(&cfg, 262144, &spec)?;
+                assert_eq!(packed_inventory([spec.name.as_str()])?[0].1, SequenceLocal);
+                spec.geometry["kv_format"] = json!("fp8");
+                assert!(validate(&cfg, 262144, &spec).is_err());
+            }
+        }
+        for name in ["qwen4_attn_post_kv_i4_m64", "qwen4_sparse_gqa_kv_i8_m256",
+            "qwen4_sparse_gqa_kv_i8_i4_m64_extra", "qwen4_sparse_gqa_kv_i8_i8_m64"] {
+            assert!(expected(&cfg, name).is_err());
+            assert!(packed_inventory([name]).is_err());
+        }
         Ok(())
     }
 

@@ -28,7 +28,10 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn super::super::FamilyMo
         Ok(shape) => shape,
         Err(error) => return unsupported_prefill(report, error),
     };
-    let shape = Shape::resolve(input, report, model, options, ShapePolicy::manifest_bounded());
+    let mut shape = Shape::resolve(input, report, model, options, ShapePolicy::manifest_bounded());
+    if let Some(manifest) = &mut shape.manifest {
+        crate::families::qwen4::select_record_manifest(std::sync::Arc::make_mut(manifest), options.qwen_kv);
+    }
     report.prefill_span_rows = Some(prefill.span_rows);
     if options.rtx_bytes.len() == 2 && options.head_split {
         return dual_layout(report, model, input, options, shape.prefill_rows, shape.concurrency,
@@ -589,7 +592,7 @@ fn apply(input: &super::super::PlanInput, options: &LayoutOptions, devices: &mut
         mtp.then_some(options.native_mtp_layers), options.qwen_attention_plan_rows)?;
     let sms = [0, 1].map(|rank| options.physical_sms.unwrap_or_else(||
         crate::placement::ArchContext::for_device("sm_120", options.rtx_bytes[rank]).sms));
-    let selected_manifests = manifest.map(|m| qwen4::dual_program_manifests(m, sms, plan)).transpose()?;
+    let selected_manifests = manifest.map(|m| qwen4::dual_program_manifests(m, sms, plan, options.qwen_kv)).transpose()?;
     let owner_manifests = [0, 1].map(|rank| selected_manifests.as_ref().map(|m| &m[rank]));
     let manifest = owner_manifests[0];
     let resident = checkpoint_resident_bytes(checkpoint, &cfg, cfg.layers, mtp, selected)?;

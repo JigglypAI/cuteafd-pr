@@ -732,13 +732,15 @@ pub fn dual_ple_demands(cfg: &crate::families::qwen4::Qwen4Config, layers: usize
 /// stays single-owner until safety and numerical gates enable this caller.
 /// Match each owner's loaded program recipe, including its attention reduction plan.
 pub fn dual_program_manifests(manifest: &serde_json::Value, sms: [u32; 2],
-    plan: cuteafd_core::coordinator_programs::AttentionReductionPlan) -> anyhow::Result<[serde_json::Value; 2]> {
-    let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms { family: "qwen4", split_family: None };
+    plan: cuteafd_core::coordinator_programs::AttentionReductionPlan,
+    layout: cuteafd_core::GqaRowServingLayout) -> anyhow::Result<[serde_json::Value; 2]> {
+    let selected = |name: &str| crate::families::qwen4::selected_program(name, layout);
     let mut manifests = [manifest.clone(), manifest.clone()];
     for (owner, manifest) in manifests.iter_mut().enumerate() {
+        crate::families::qwen4::select_record_manifest(manifest, layout);
         cuteafd_core::coordinator_programs::select_card_plans(manifest, sms[owner])?;
         for entry in manifest["programs"].as_array_mut().into_iter().flatten() {
-            if entry["name"].as_str().is_some_and(|name| selected.contains(name)) {
+            if entry["name"].as_str().is_some_and(selected) {
                 if let Some(bytes) = cuteafd_core::coordinator_programs::attention_plan_scratch(&entry["geometry"], plan)? {
                     entry["scratch_bytes_at_capacity"]["scratch"] = bytes.into();
                 }
@@ -1695,6 +1697,52 @@ mod tests {
     }
 
     #[test]
+    fn mixed_record_manifest_retains_exact_selected_names_on_both_owners() {
+        use crate::families::qwen4::{kv_record_program, select_record_manifest, selected_program};
+        use cuteafd_core::GqaRowServingLayout::*;
+        let cases = [(Bf16, ""), (Fp8, "_kv_fp8"), (I8, "_kv_i8"),
+            (I8I4, "_kv_i8_i4"), (I4, "_kv_i4")];
+        let mut entries = vec![serde_json::json!({"name":"qwen4_shared"}),
+            serde_json::json!({"name":"inkling_global_attn_post_kv_i8"})];
+        for (index, (layout, suffix)) in cases.iter().enumerate() {
+            let writer = format!("qwen4_attn_post{suffix}");
+            assert_eq!(kv_record_program(&writer), Some(*layout));
+            entries.push(serde_json::json!({"name":writer}));
+            for rows in [64, 128, 4096] {
+                let reader = format!("qwen4_sparse_gqa{suffix}_m{rows}");
+                assert_eq!(kv_record_program(&reader), Some(*layout));
+                entries.push(serde_json::json!({"name":reader,
+                    "card_plans":[
+                        {"sm_count":170,"scratch_bytes_at_capacity":{"scratch":(index+1)*4096},"geometry":{}},
+                        {"sm_count":188,"scratch_bytes_at_capacity":{"scratch":(index+1)*1024},"geometry":{}}
+                    ]}));
+            }
+        }
+        let full = serde_json::json!({"programs":entries});
+        let names = |manifest: &serde_json::Value| manifest["programs"].as_array().unwrap().iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(64, None, None).unwrap();
+        for (index, (layout, suffix)) in cases.into_iter().enumerate() {
+            let expected_names = ["qwen4_shared".into(), "inkling_global_attn_post_kv_i8".into(),
+                format!("qwen4_attn_post{suffix}"),format!("qwen4_sparse_gqa{suffix}_m64"),
+                format!("qwen4_sparse_gqa{suffix}_m128"),format!("qwen4_sparse_gqa{suffix}_m4096")];
+            let mut single = full.clone();
+            select_record_manifest(&mut single, layout);
+            assert_eq!(names(&single), expected_names);
+            assert_eq!(names(&full).into_iter().filter(|name| selected_program(name, layout)).collect::<Vec<_>>(),
+                expected_names.iter().filter(|name| name.starts_with("qwen4_")).cloned().collect::<Vec<_>>());
+            let owners = dual_program_manifests(&full, [170,188], plan, layout).unwrap();
+            for (rank, owner) in owners.iter().enumerate() {
+                assert_eq!(names(owner), expected_names);
+                assert_eq!(crate::serving_capacity::qwen_graphs::qwen_step_scratch(owner, true, false, layout).0,
+                    ((index+1) * if rank == 0 { 4096 } else { 1024 }) as u64);
+            }
+        }
+        assert!(kv_record_program("qwen4_sparse_gqa_kv_i4_m256").is_none());
+        assert!(selected_program("qwen4_new_program", Fp8)); // geometry validation fails closed
+    }
+
+    #[test]
     fn dual_card_scratch_selects_each_owner_and_diagnostics_are_opt_in() {
         let manifest = serde_json::json!({"programs": [{"name": "qwen4_sparse_gqa_kv_fp8_m64",
             "card_plans": [
@@ -1703,7 +1751,7 @@ mod tests {
             ]}]});
         let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(64, None, None).unwrap();
         for sms in [[170, 188], [188, 170]] {
-            let owners = dual_program_manifests(&manifest, sms, plan).unwrap();
+            let owners = dual_program_manifests(&manifest, sms, plan, GqaRowServingLayout::Fp8).unwrap();
             for rank in 0..2 {
                 assert_eq!(crate::serving_capacity::qwen_graphs::qwen_step_scratch(
                     &owners[rank], true, false, GqaRowServingLayout::Fp8).0,

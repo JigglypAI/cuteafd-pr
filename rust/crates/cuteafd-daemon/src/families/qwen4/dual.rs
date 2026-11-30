@@ -18,12 +18,12 @@ impl Opened {
         let devices = [args.device, peer].map(|id| Device { library: &self.library, id });
         let _entry = devices[0].enter()?;
         for rank in 0..2 { devices[rank].run(|| self.library.cuda_enable_peer(devices[1-rank].id))?; }
-        let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms { family: "qwen4", split_family: None };
+        let selected = |name: &str| cuteafd_loader::families::qwen4::selected_program(name, args.kv_format);
         let plan = attention_plan(args, mtp)?;
         let mut programs = Vec::with_capacity(2);
         for device in devices {
             programs.push(device.run(|| self.library.programs()?.with_manifest(&args.manifest)?
-                .with_attention_plan(plan, |name| selected.contains(name)))?);
+                .with_attention_plan(plan, |name| selected(name)))?);
         }
         for program in &programs {
             program.capacities().require_context("qwen4", args.max_context)?;
@@ -33,7 +33,7 @@ impl Opened {
         let inventory = crate::shared::inventory::RuntimeInventory::measure(&self.library,
             &[args.device, peer], crate::shared::inventory::InventoryPhase::PreWeight, |id| {
                 let rank = usize::from(id == peer);
-                programs[rank].load_matching(|name| selected.contains(name))?;
+                programs[rank].load_matching(|name| selected(name))?;
                 self.library.peer_exchange_initialize()?;
                 self.library.peer_abort_initialize()?;
                 if cuteafd_loader::serving_capacity::peer_wait_diagnostics() {
@@ -44,7 +44,7 @@ impl Opened {
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
         let sms = [devices[0].run(|| self.library.sm_count())?, devices[1].run(|| self.library.sm_count())?];
         let manifests = qwen4::dual_program_manifests(&manifest,
-            [u32::try_from(sms[0])?, u32::try_from(sms[1])?], plan)?;
+            [u32::try_from(sms[0])?, u32::try_from(sms[1])?], plan, args.kv_format)?;
         let catalog = self.experts.as_ref().context("Qwen TP2 needs the selected expert catalog")?;
         let rows = args.prefill_wave_rows().max(decode_rows);
         let sparks = args.peers.as_ref().map_or(0, |peers| peers.split(',').count());
