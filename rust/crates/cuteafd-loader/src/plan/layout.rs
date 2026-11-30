@@ -195,7 +195,7 @@ pub struct LayoutOptions {
     pub native_mtp_layers: usize,
     /// Qwen full-attention record format; index keys remain BF16.
     pub dense_qwen_kv: cuteafd_core::GqaRowKvLayout,
-    pub qwen_kv: cuteafd_core::GqaRowKvLayout,
+    pub qwen_kv: cuteafd_core::GqaRowServingLayout,
     pub step5_kv: crate::serving_capacity::step5::Step5KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub inkling_kv: cuteafd_core::GqaRowKvLayout,
@@ -391,7 +391,7 @@ impl Default for LayoutOptions {
             context_tokens: 0,
             native_mtp_layers: 3,
             dense_qwen_kv: cuteafd_core::GqaRowKvLayout::Fp8,
-            qwen_kv: cuteafd_core::GqaRowKvLayout::Fp8,
+            qwen_kv: cuteafd_core::GqaRowServingLayout::Fp8,
             step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
             muse_kv: crate::families::muse_spark::cache::DEFAULT_KV.into(),
             inkling_kv: crate::families::inkling2::DEFAULT_KV,

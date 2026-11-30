@@ -7,7 +7,7 @@ use crate::families::mimo_v2::{MimoAttention, MimoKvFormats, MimoV2Config};
 #[cfg(test)]
 use cuteafd_core::MimoKvLayout;
 use crate::families::qwen4::{Qwen4Attention, Qwen4Config};
-use cuteafd_core::GqaRowKvLayout;
+use cuteafd_core::GqaRowServingLayout;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -160,7 +160,7 @@ pub struct CacheOptions {
     pub native_mtp_layers: usize,
     pub mimo_kv: MimoKvFormats,
     pub dense_qwen_kv: cuteafd_core::GqaRowKvLayout,
-    pub qwen_kv: GqaRowKvLayout,
+    pub qwen_kv: GqaRowServingLayout,
     pub step5_kv: step5::Step5KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub mla_kv: cuteafd_core::MlaKvLayout,
@@ -190,7 +190,7 @@ impl Default for CacheOptions {
             native_mtp_layers: 0,
             mimo_kv: MimoKvFormats::default(),
             dense_qwen_kv: cuteafd_core::GqaRowKvLayout::Fp8,
-            qwen_kv: GqaRowKvLayout::Fp8,
+            qwen_kv: GqaRowServingLayout::Fp8,
             step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
             muse_kv: crate::families::muse_spark::cache::DEFAULT_KV.into(),
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
@@ -823,7 +823,7 @@ pub fn qwen_cache_geometry(
     cfg: &Qwen4Config,
     layers: usize,
     mtp: bool,
-    kv_format: GqaRowKvLayout,
+    kv_format: GqaRowServingLayout,
 ) -> Result<FamilyCacheGeometry, CacheGeometryError> {
     qwen_cache_geometry_rows(cfg, layers, mtp, kv_format, crate::families::qwen4::VERIFY_ROWS)
 }
@@ -832,7 +832,7 @@ pub fn qwen_cache_geometry_rows(
     cfg: &Qwen4Config,
     layers: usize,
     mtp: bool,
-    kv_format: GqaRowKvLayout,
+    kv_format: GqaRowServingLayout,
     decode_rows: usize,
 ) -> Result<FamilyCacheGeometry, CacheGeometryError> {
     selected("qwen4", cfg.layers, layers)?;
@@ -1337,8 +1337,8 @@ mod tests {
         let mut config = qwen4_config(48);
         config["text_config"]["mtp_num_hidden_layers"] = json!(1);
         let cfg = Qwen4Config::from_hf(&config).unwrap();
-        let plain = qwen_cache_geometry(&cfg, 48, false, GqaRowKvLayout::Bf16).unwrap();
-        let mtp = qwen_cache_geometry(&cfg, 48, true, GqaRowKvLayout::Bf16).unwrap();
+        let plain = qwen_cache_geometry(&cfg, 48, false, GqaRowServingLayout::Bf16).unwrap();
+        let mtp = qwen_cache_geometry(&cfg, 48, true, GqaRowServingLayout::Bf16).unwrap();
         assert_eq!(plain.ranks[0].persistent_unit_bytes / 256, 28416);
         assert_eq!(plain.ranks[0].pool_metadata_unit_bytes, 0);
         assert_eq!(mtp.ranks[0].pool_metadata_unit_bytes, 0);
@@ -1358,22 +1358,28 @@ mod tests {
     }
 
     #[test]
-    fn qwen_fp8_kv_changes_only_paged_records_including_mtp() {
+    fn qwen_kv_changes_only_paged_records_including_mtp() {
         let mut config = qwen4_config(48);
         config["text_config"]["mtp_num_hidden_layers"] = json!(1);
         let cfg = Qwen4Config::from_hf(&config).unwrap();
-        assert_eq!(CacheOptions::default().qwen_kv, GqaRowKvLayout::Fp8);
-        assert_eq!(crate::plan::layout::LayoutOptions::default().qwen_kv, GqaRowKvLayout::Fp8);
-        assert_eq!(GqaRowKvLayout::Bf16.record_bytes(2, 256), 2048);
-        assert_eq!(GqaRowKvLayout::Fp8.record_bytes(2, 256), 1040);
+        assert_eq!(CacheOptions::default().qwen_kv, GqaRowServingLayout::Fp8);
+        assert_eq!(crate::plan::layout::LayoutOptions::default().qwen_kv, GqaRowServingLayout::Fp8);
+        assert_eq!(GqaRowServingLayout::Bf16.record_bytes(2, 256), 2048);
+        assert_eq!(GqaRowServingLayout::Fp8.record_bytes(2, 256), 1040);
         for mtp in [false, true] {
-            let bf16 = qwen_cache_geometry(&cfg, 48, mtp, GqaRowKvLayout::Bf16).unwrap();
-            let mut fp8 = qwen_cache_geometry(&cfg, 48, mtp, GqaRowKvLayout::Fp8).unwrap();
+            let bf16 = qwen_cache_geometry(&cfg, 48, mtp, GqaRowServingLayout::Bf16).unwrap();
             let layers = 12 + u64::from(mtp);
             assert_eq!(bf16.ranks[0].persistent_unit_bytes, layers * 256 * 2368);
-            assert_eq!(fp8.ranks[0].persistent_unit_bytes, layers * 256 * 1360);
-            fp8.ranks[0].persistent_unit_bytes = bf16.ranks[0].persistent_unit_bytes;
-            assert_eq!(fp8, bf16, "state, marks, tables and replay are independent of KV format");
+            for format in [GqaRowServingLayout::Fp8, GqaRowServingLayout::I8,
+                GqaRowServingLayout::I8I4, GqaRowServingLayout::I4] {
+                let mut selected = qwen_cache_geometry(&cfg, 48, mtp, format).unwrap();
+                let record = if let Some(layout) = format.integer() {
+                    layout.record_bytes(2, 256, 256)
+                } else { 1040 };
+                assert_eq!(selected.ranks[0].persistent_unit_bytes, layers * 256 * (record as u64 + 320));
+                selected.ranks[0].persistent_unit_bytes = bf16.ranks[0].persistent_unit_bytes;
+                assert_eq!(selected, bf16, "state, marks, tables and replay independent of {format}");
+            }
         }
     }
 
@@ -1392,7 +1398,7 @@ mod tests {
             (true, true, [1036032, 1803264]),
         ];
         for (dual, mtp, capacities) in expected {
-            for (format, capacity) in [GqaRowKvLayout::Bf16, GqaRowKvLayout::Fp8].into_iter().zip(capacities) {
+            for (format, capacity) in [GqaRowServingLayout::Bf16, GqaRowServingLayout::Fp8].into_iter().zip(capacities) {
                 let all = qwen_cache_geometry(&cfg, 48, mtp, format).unwrap();
                 let first = qwen_cache_geometry(&cfg, 24, false, format).unwrap();
                 let records = if dual {

@@ -401,7 +401,7 @@ fn resolve_plan_audio_config(args: &mut PlanArgs, cfg: &std::collections::BTreeM
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlanKv {
     pub(crate) mla: cuteafd_core::MlaKvLayout,
-    pub(crate) qwen: cuteafd_core::GqaRowKvLayout,
+    pub(crate) qwen: cuteafd_core::GqaRowServingLayout,
     pub(crate) dense_qwen: cuteafd_core::GqaRowKvLayout,
     pub(crate) dense_qwen_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) minimax_draft: cuteafd_core::GqaPlaneKvLayout,
@@ -569,7 +569,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.hy4)?;
                 kv.hy4_swa = Some(hy4_flash_swa(set.swa.unwrap_or(default), set.swa.is_none(), kv.mla, serving.hy4)?);
             }
-            "qwen4" => kv.qwen = set.gqa_rows(kv.qwen)?,
+            "qwen4" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.qwen),
             "qwen3_5" => kv.dense_qwen = set.gqa_rows(kv.dense_qwen)?,
             "minimax_m3" => fixed_kv(family, GQA_KV_CACHE, set.gqa.map(cuteafd_core::GqaPagePlaneKvLayout::resolve).transpose()?,
                 cuteafd_core::GqaPagePlaneKvLayout::Fp8)?,
@@ -2342,13 +2342,13 @@ mod tests {
 
     #[test]
     fn kv_cache_keys_resolve_each_family_kind_with_canonical_spellings() {
-        use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowKvLayout as Row, MimoKvLayout as Mimo, MlaKvLayout as Mla};
+        use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowKvLayout as Row, GqaRowServingLayout as ServingRow, MimoKvLayout as Mimo, MlaKvLayout as Mla};
         let default = PlanKv::default();
         // Each family's own default (Muse BF16 until quality qualifies FP8; MiMo i8;
         // dense Qwen and MiniMax drafters BF16 until Phase 3 qualification).
         assert_eq!((default.mla, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.minimax_draft,
             default.ml4_draft, default.step5, default.inkling, default.muse, default.mimo.full, default.mimo.sliding),
-            (Mla::Fp8, Row::Fp8, Row::Fp8, Plane::Bf16, Plane::Bf16, Mla::Fp8, Plane::Fp8.into(), Row::Fp8, Row::Bf16.into(), Mimo::I8.into(), Mimo::I8.into()));
+            (Mla::Fp8, ServingRow::Fp8, Row::Fp8, Plane::Bf16, Plane::Bf16, Mla::Fp8, Plane::Fp8.into(), Row::Fp8, Row::Bf16.into(), Mimo::I8.into(), Mimo::I8.into()));
         assert_eq!(resolved_kv("deepseek_v41", &[]).unwrap(), default);
         for family in ["kimi_k3", "hy4"] {
             for value in ["bf16", "bf16:bf16"] {
@@ -2358,7 +2358,7 @@ mod tests {
         }
         assert_eq!(resolved_kv("hy4_flash", &[("MLA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().mla, Mla::Bf16);
         assert_eq!(resolved_kv("hy4_flash", &[("SWA_KV_CACHE", "fp8")]).unwrap().mla, Mla::Fp8);
-        assert_eq!(resolved_kv("qwen4", &[("GQA_KV_CACHE", "bf16")]).unwrap().qwen, Row::Bf16);
+        assert_eq!(resolved_kv("qwen4", &[("GQA_KV_CACHE", "bf16")]).unwrap().qwen, ServingRow::Bf16);
         assert_eq!(resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "bf16:bf16")]).unwrap().dense_qwen, Row::Bf16);
         assert_eq!(resolved_kv("qwen3_5", &[("DRAFT_KV_CACHE", "bf16")]).unwrap().dense_qwen_draft, Plane::Bf16);
         assert_eq!(resolved_kv("minimax_m3", &[("DRAFT_KV_CACHE", "bf16")]).unwrap().minimax_draft, Plane::Bf16);
@@ -2381,7 +2381,7 @@ mod tests {
         let mut explicit = args(std::path::Path::new("/model"), 6, false);
         explicit.gqa_kv_cache = Some("fp8".parse().unwrap());
         resolve_family_config(&mut explicit, "qwen4", &[("GQA_KV_CACHE".into(), "bf16".into())].into()).unwrap();
-        assert_eq!(explicit.kv.qwen, Row::Fp8);
+        assert_eq!(explicit.kv.qwen, ServingRow::Fp8);
     }
 
     #[test]

@@ -60,9 +60,10 @@ pub(crate) struct EngineArgs {
     /// Tokens the K/V record pools hold across sequences (0: planner admission).
     #[arg(long, default_value_t = 32_768)]
     pub pool_tokens: usize,
-    /// `GQA_KV_CACHE`: full-attention KV records (BF16 index keys in either format).
-    #[arg(long = "gqa-kv-cache", default_value_t = cuteafd_core::GqaRowKvLayout::Fp8)]
-    pub kv_format: cuteafd_core::GqaRowKvLayout,
+    /// `GQA_KV_CACHE`: full-attention KV records (BF16 index keys in all formats).
+    #[arg(long = "gqa-kv-cache", default_value_t = cuteafd_core::GqaRowServingLayout::Fp8,
+        value_parser = parse_qwen4_kv_layout)]
+    pub kv_format: cuteafd_core::GqaRowServingLayout,
     /// Concrete serving prefix arena reservation; filled before engine loading.
     #[arg(skip)]
     pub planner_prefix_bytes: Option<u64>,
@@ -523,11 +524,11 @@ mod weight_representation_tests {
 
     #[test]
     fn kv_cache_defaults_to_fp8_and_keeps_explicit_bf16() {
-        use cuteafd_core::GqaRowKvLayout;
-        assert_eq!(args(&[]).unwrap().kv_format, GqaRowKvLayout::Fp8);
-        assert_eq!(args(&["--gqa-kv-cache", "bf16"]).unwrap().kv_format, GqaRowKvLayout::Bf16);
-        assert_eq!(args(&["--gqa-kv-cache", "fp8"]).unwrap().kv_format, GqaRowKvLayout::Fp8);
-        assert_eq!(args(&["--gqa-kv-cache", "fp8:fp8"]).unwrap().kv_format, GqaRowKvLayout::Fp8);
+        use cuteafd_core::GqaRowServingLayout;
+        assert_eq!(args(&[]).unwrap().kv_format, GqaRowServingLayout::Fp8);
+        assert_eq!(args(&["--gqa-kv-cache", "bf16"]).unwrap().kv_format, GqaRowServingLayout::Bf16);
+        assert_eq!(args(&["--gqa-kv-cache", "fp8"]).unwrap().kv_format, GqaRowServingLayout::Fp8);
+        assert_eq!(args(&["--gqa-kv-cache", "fp8:fp8"]).unwrap().kv_format, GqaRowServingLayout::Fp8);
         for value in ["int8", "i8", "i4", "fp8:bf16"] { assert!(args(&["--gqa-kv-cache", value]).is_err(), "{value}"); }
         assert!(args(&["--kv-cache", "bf16"]).is_err());
         assert!(args(&["--kv-format", "bf16"]).is_err());
@@ -572,7 +573,17 @@ fn expert_catalog(args: &EngineArgs) -> Result<Option<cuteafd_loader::OfficialV4
     Ok(Some(catalog))
 }
 
+fn parse_qwen4_kv_layout(value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
+    let layout = value.parse::<cuteafd_core::GqaRowServingLayout>().map_err(|e| e.to_string())?;
+    if layout.integer().is_some() && !cuteafd_core::K3_P3D_KV_SERVING {
+        return Err("Qwen4 integer GQA KV serving needs the qualified K3 kernels".into());
+    }
+    Ok(layout)
+}
+
 pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
+    ensure!(args.kv_format.integer().is_none() || cuteafd_core::K3_P3D_KV_SERVING,
+        "Qwen4 integer GQA KV serving needs the qualified K3 kernels");
     let checkpoint = Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
     let cfg = Qwen4Config::read(&args.snapshot)?;
     cuteafd_bench::context::set_family(cfg.family_id());

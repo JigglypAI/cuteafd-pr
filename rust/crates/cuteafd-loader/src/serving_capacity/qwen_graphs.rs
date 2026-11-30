@@ -179,7 +179,7 @@ mod owner_graph_tests {
         for cut in [1, 2, 24, 47] {
             let owners: Vec<_> = (0..48).map(|layer| usize::from(layer >= cut)).collect();
             for (mtp, kv_format) in [false, true].into_iter().flat_map(|mtp|
-                [cuteafd_core::GqaRowKvLayout::Bf16, cuteafd_core::GqaRowKvLayout::Fp8]
+                [cuteafd_core::GqaRowServingLayout::Bf16, cuteafd_core::GqaRowServingLayout::Fp8]
                     .into_iter().map(move |format| (mtp, format))) {
                 let whole = super::super::qwen_cache_geometry(&cfg, 48, mtp, kv_format).unwrap();
                 let placed = qwen_cache_geometry_placed(&cfg, &owners, mtp, kv_format).unwrap();
@@ -208,13 +208,13 @@ mod owner_graph_tests {
 /// retaining logical global unit ids. Commit tables exist on each owner;
 /// the deferred MTP id buffer and MTP pools remain on the head's owner0.
 pub fn qwen_cache_geometry_placed(cfg: &crate::families::qwen4::Qwen4Config, owners: &[usize], mtp: bool,
-    kv_format: cuteafd_core::GqaRowKvLayout)
+    kv_format: cuteafd_core::GqaRowServingLayout)
     -> anyhow::Result<super::FamilyCacheGeometry> {
     qwen_cache_geometry_placed_rows(cfg, owners, mtp, kv_format, QWEN_DECODE_ROWS)
 }
 
 pub fn qwen_cache_geometry_placed_rows(cfg: &crate::families::qwen4::Qwen4Config, owners: &[usize], mtp: bool,
-    kv_format: cuteafd_core::GqaRowKvLayout, decode_rows: usize)
+    kv_format: cuteafd_core::GqaRowServingLayout, decode_rows: usize)
     -> anyhow::Result<super::FamilyCacheGeometry> {
     use super::{KvPlacement, RankCacheGeometry};
     let segments = qwen_graph_segments(owners).ok_or_else(|| anyhow::anyhow!("invalid Qwen cache owners"))?;
@@ -296,12 +296,12 @@ pub fn qwen_unit_workspace_bytes(cfg: &crate::families::qwen4::Qwen4Config, shap
 /// The largest scratch among the programs one Qwen step launches at `cap`
 /// (`m64` / `m128` / `m4096`), and the index top-k scratch, from the program manifest.
 pub fn qwen_step_scratch(manifest: &serde_json::Value, decode: bool, ple_fp8: bool,
-    kv_format: cuteafd_core::GqaRowKvLayout) -> (u64, u64) {
+    kv_format: cuteafd_core::GqaRowServingLayout) -> (u64, u64) {
     qwen_step_scratch_rows(manifest, decode, QWEN_DECODE_ROWS, ple_fp8, kv_format)
 }
 
 pub fn qwen_step_scratch_rows(manifest: &serde_json::Value, decode: bool, decode_rows: usize, ple_fp8: bool,
-    kv_format: cuteafd_core::GqaRowKvLayout) -> (u64, u64) {
+    kv_format: cuteafd_core::GqaRowServingLayout) -> (u64, u64) {
     let cap = if !decode { "m4096" } else if decode_rows <= QWEN_DECODE_ROWS { "m64" } else { "m128" };
     let suffix = kv_format.program_suffix();
     let scratch = |name: &str| manifest["programs"].as_array().into_iter().flatten()
@@ -335,7 +335,7 @@ pub struct QwenAdmissionInputs<'a> {
     pub cfg: &'a crate::families::qwen4::Qwen4Config,
     pub layers: usize,
     pub mtp: bool,
-    pub kv_format: cuteafd_core::GqaRowKvLayout,
+    pub kv_format: cuteafd_core::GqaRowServingLayout,
     pub manifest: Option<&'a serde_json::Value>,
     pub prefill_rows: u64,
     pub prefill_shape: Option<super::PrefillShape>,
@@ -400,7 +400,7 @@ pub fn qwen_admission(inputs: &QwenAdmissionInputs<'_>) -> Result<QwenAdmission,
 #[cfg(test)]
 mod tests {
     use super::qwen_step_scratch;
-    use cuteafd_core::GqaRowKvLayout;
+    use cuteafd_core::GqaRowServingLayout;
 
     #[test]
     fn serving_head_charge_remains_one_prefill_and_64_decode_rows() {
@@ -408,7 +408,7 @@ mod tests {
         let cfg = crate::families::qwen4::Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(48)).unwrap();
         for rows in [64, 512, 4096, 8256] {
             let admission = qwen_admission(&QwenAdmissionInputs {
-                cfg: &cfg, layers: 48, mtp: false, kv_format: GqaRowKvLayout::Fp8,
+                cfg: &cfg, layers: 48, mtp: false, kv_format: GqaRowServingLayout::Fp8,
                 manifest: None, prefill_rows: rows, prefill_shape: None, slots: 8,
                 mark_bytes: 0, ple: None, future_expert_bytes: 0, headroom: 0, decode_rows: 64,
             }).unwrap();
@@ -451,7 +451,7 @@ mod tests {
         let mut config = crate::plan::testing::qwen4_config(48);
         config["text_config"]["mtp_num_hidden_layers"] = serde_json::json!(1);
         let cfg = crate::families::qwen4::Qwen4Config::from_hf(&config).unwrap();
-        let mut inputs = QwenAdmissionInputs { cfg: &cfg, layers: 48, mtp: true, kv_format: GqaRowKvLayout::Fp8,
+        let mut inputs = QwenAdmissionInputs { cfg: &cfg, layers: 48, mtp: true, kv_format: GqaRowServingLayout::Fp8,
             manifest: None, prefill_rows: 4096, prefill_shape: None, slots: 8, mark_bytes: 0,
              ple: Some((160, true)), future_expert_bytes: 0, headroom: 0, decode_rows: 64 };
         let legacy = qwen_admission(&inputs).unwrap();
@@ -459,7 +459,7 @@ mod tests {
         let units = qwen_admission(&inputs).unwrap();
         let bytes = |name| units.items.iter().find(|item| item.1 == name).unwrap().2;
         assert_eq!(bytes("prefill MTP step"), qwen_workspace_bytes(&cfg, 2048, false, 1, 0, Some(160), 0, 0));
-        let geometry = crate::serving_capacity::qwen_cache_geometry(&cfg, 48, true, GqaRowKvLayout::Fp8).unwrap();
+        let geometry = crate::serving_capacity::qwen_cache_geometry(&cfg, 48, true, GqaRowServingLayout::Fp8).unwrap();
         let rank = &geometry.ranks[0];
         let pool_bytes = rank.persistent_unit_bytes + rank.pool_metadata_unit_bytes;
         assert_eq!(legacy.per_token, (pool_bytes + 65 * 5 * 4).div_ceil(geometry.logical_unit_rows));
@@ -477,17 +477,23 @@ mod tests {
         for (cap, factor) in [("m64", 1_u64), ("m4096", 10)] {
             for (stem, bytes) in [("attn_projection", 300), ("attn_projection_w8", 400),
                 ("sparse_gqa", 500), ("sparse_gqa_kv_fp8", 800),
-                ("index_topk", 200)] {
+                ("sparse_gqa_kv_i8", 900), ("sparse_gqa_kv_i8_i4", 1000),
+                ("sparse_gqa_kv_i4", 1100), ("index_topk", 200)] {
                 programs.push(serde_json::json!({"name": format!("qwen4_{stem}_{cap}"),
                     "scratch_bytes_at_capacity": {"scratch": bytes * factor}}));
             }
         }
         let manifest = serde_json::json!({"programs": programs});
         for (decode, factor) in [(true, 1), (false, 10)] {
-            assert_eq!(qwen_step_scratch(&manifest, decode, false, GqaRowKvLayout::Bf16),
+            assert_eq!(qwen_step_scratch(&manifest, decode, false, GqaRowServingLayout::Bf16),
                 (500 * factor, 200 * factor));
-            assert_eq!(qwen_step_scratch(&manifest, decode, false, GqaRowKvLayout::Fp8),
+            assert_eq!(qwen_step_scratch(&manifest, decode, false, GqaRowServingLayout::Fp8),
                 (800 * factor, 200 * factor));
+            for (format, scratch) in [(GqaRowServingLayout::I8, 900),
+                (GqaRowServingLayout::I8I4, 1000), (GqaRowServingLayout::I4, 1100)] {
+                assert_eq!(qwen_step_scratch(&manifest, decode, false, format),
+                    (scratch * factor, 200 * factor));
+            }
         }
     }
 }
