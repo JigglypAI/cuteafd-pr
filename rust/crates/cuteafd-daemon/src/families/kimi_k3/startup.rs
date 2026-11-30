@@ -576,7 +576,7 @@ fn admission_snapshot(admitted: &admission::Admission<'_>,
 
 /// The programs a launch's module charge counts: its families' exports without the integer MLA
 /// records' ones, which no BF16 or FP8 launch loads (the planner's rule), and its native ones.
-fn charged_programs<'a>(families: &[&str], names: impl IntoIterator<Item = &'a str>, native: &[String])
+pub(super) fn charged_programs<'a>(families: &[&str], names: impl IntoIterator<Item = &'a str>, native: &[String])
     -> cuteafd_loader::placement::ProgramSet {
     let mut selected = cuteafd_loader::families::kimi_k3::records::launch_programs(
         cuteafd_loader::placement::ProgramSet::from_names(families, names));

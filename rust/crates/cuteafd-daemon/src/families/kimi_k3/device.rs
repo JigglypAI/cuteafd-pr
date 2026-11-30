@@ -2910,6 +2910,71 @@ mod packing_inventory_tests {
         Ok(())
     }
 
+    /// What the real startup helpers read from one built library and its manifest, with no GPU.
+    #[derive(Debug)]
+    struct LibraryFacts {
+        integer: std::collections::BTreeSet<String>,
+        /// `coordinator_packing_cap` without and with a compact core.
+        packing_caps: [usize; 2],
+        charged: Vec<cuteafd_loader::placement::ProgramSet>,
+    }
+
+    fn built_library_facts(library: &str, manifest: &str) -> Result<LibraryFacts> {
+        let input = |key: &str| std::env::var_os(key).map(std::path::PathBuf::from)
+            .with_context(|| format!("set {key} to a built Kimi library or its manifest"));
+        // SAFETY: the caller names a trusted library and the manifest built with it; nothing is launched.
+        let native = unsafe { cuteafd_ffi::NativeLibrary::load(input(library)?)? };
+        // An explicit SM count: a CPU-only run has no device to ask.
+        let programs = native.programs()?.with_manifest_for_sms(&input(manifest)?, 188)?;
+        let listed = cuteafd_loader::families::kimi_k3::records::integer_record_programs();
+        let packing_caps = [coordinator_packing_cap(&programs, false, 4096, &[])?,
+            coordinator_packing_cap(&programs, true, 4096, &[])?];
+        let catalogue = packing_inventory(None, &[])?;
+        assert!(classify_packing_inventory(packing_programs(programs.names().chain(["kimik3_new_projection"]), false),
+            &catalogue).is_err(), "an unlisted program (labelled test data) must still stop a launch");
+        Ok(LibraryFacts {
+            integer: programs.names().filter(|name| listed.contains(*name)).map(str::to_owned).collect(),
+            packing_caps,
+            charged: [&["kimik3"][..], &["kimik3", "kimi"], &["kimik3", "kimik31"], &["kimik3", "kimik31", "kimi"]]
+                .map(|families| super::super::startup::charged_programs(families, programs.names(), &[])).into(),
+        })
+    }
+
+    /// Control only: shows that the helpers can read a real table without a GPU. It says nothing
+    /// about integer exports, and not that startup calls the helpers.
+    #[test]
+    #[ignore = "control only: requires CUTEAFD_CONTROL_NATIVE_LIB and CUTEAFD_CONTROL_PROGRAM_MANIFEST of a built Kimi library; CPU only"]
+    fn built_control_library_is_read_without_a_gpu() -> Result<()> {
+        let control = built_library_facts("CUTEAFD_CONTROL_NATIVE_LIB", "CUTEAFD_CONTROL_PROGRAM_MANIFEST")?;
+        assert!(control.integer.is_empty(), "a control library has no integer records: {:?}", control.integer);
+        assert!(control.charged.iter().all(|set| !set.names.is_empty()), "no Kimi programs in the control library");
+        println!("control: packing caps {:?}, charged (programs, bytes) {:?}", control.packing_caps,
+            control.charged.iter().map(|set| (set.names.len(), set.module_bytes())).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// The mixed-set check for the exact library proposed for publishing, beside a control built
+    /// from the same source without integer records. It does not show that startup calls the helpers.
+    #[test]
+    #[ignore = "requires the proposed mixed Kimi library and its control: CUTEAFD_{MIXED,CONTROL}_{NATIVE_LIB,PROGRAM_MANIFEST} and CUTEAFD_MIXED_MLA_RECORDS (e.g. i8,i4:i8); CPU only"]
+    fn built_mixed_library_keeps_the_control_packing_and_charge() -> Result<()> {
+        use cuteafd_core::MlaKvLayout;
+        let records = std::env::var("CUTEAFD_MIXED_MLA_RECORDS").context("set CUTEAFD_MIXED_MLA_RECORDS")?
+            .split(',').map(|record| Ok(record.parse::<MlaKvLayout>()?)).collect::<Result<Vec<_>>>()?;
+        ensure!(!records.is_empty() && records.iter().all(|record| record.int().is_some()),
+            "the mixed library must be checked for integer records, not {records:?}");
+        let expected = records.iter().flat_map(|record|
+            cuteafd_loader::families::kimi_k3::records::record_programs(*record)).collect();
+        let mixed = built_library_facts("CUTEAFD_MIXED_NATIVE_LIB", "CUTEAFD_MIXED_PROGRAM_MANIFEST")?;
+        assert!(!mixed.integer.is_empty(), "the mixed library has no integer programs");
+        assert_eq!(mixed.integer, expected, "the mixed library must export exactly the named records' programs");
+        let control = built_library_facts("CUTEAFD_CONTROL_NATIVE_LIB", "CUTEAFD_CONTROL_PROGRAM_MANIFEST")?;
+        assert!(control.integer.is_empty(), "a control library has no integer records: {:?}", control.integer);
+        assert_eq!(mixed.packing_caps, control.packing_caps, "an integer record changed the packing cap");
+        assert_eq!(mixed.charged, control.charged, "an integer record is charged");
+        Ok(())
+    }
+
     #[test]
     fn shared_trellis_egress_is_classified_without_a_kimi_policy() -> Result<()> {
         let core = serde_json::json!({"row_policies": []});
