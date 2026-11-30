@@ -4350,7 +4350,13 @@ mod tests {
         assert!(layers.contains("cuda_stream_wait_event"));
         let bindings = include_str!("layers.rs").split("fn meet_core").nth(1).unwrap()
             .split("fn transfer").next().unwrap();
-        assert!(bindings.contains("self.protocol.consumer(self.lane,rank)?"));
+        let compact: String = bindings.split_whitespace().collect();
+        let mut remaining = compact.as_str();
+        for step in ["exchange.wait(rank,self.lane)?", "exchange.on(rank,||self.local[rank].reduce_core(",
+            "exchange.stream(rank)))?", "self.protocol.consumer(self.lane,rank)?"] {
+            (_, remaining) = remaining.split_once(step)
+                .with_context(|| format!("missing or out-of-order core meet step {step}"))?;
+        }
         Ok(())
     }
 
