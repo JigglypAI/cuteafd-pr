@@ -278,7 +278,7 @@ def make_fake_gh(tmp_path, monkeypatch, body):
 def branch_args(world, branch='work/agy/demo', **overrides):
     values = dict(
         pr=None, branch=branch, sha=world.head, match_head_commit=None,
-        pr_title=None, pr_body=None, no_pr=False,
+        pr_title=None, pr_body=None, no_pr=False, resume_promotion=False,
         publication=world.head, inputs_sha256=world.candidate,
         v4_publication=None, v4_inputs_sha256=None, dry_run=False,
     )
@@ -351,7 +351,10 @@ exit 1
     assert temp_refs == ''
 
 
-@pytest.mark.parametrize('failure_mode', ['gh-fails', 'gh-bad-json', 'gh-missing'])
+@pytest.mark.parametrize('failure_mode', [
+    'gh-fails', 'gh-bad-json', 'gh-missing',
+    'gh-json-object', 'gh-json-null', 'gh-json-scalar-list', 'gh-json-empty-dict',
+])
 def test_branch_mode_gh_offline_still_pushes_dev_and_flips_both_hosts(
         world, tmp_path, monkeypatch, capsys, failure_mode):
     seed_local_branch(world, 'work/agy/offline')
@@ -359,6 +362,14 @@ def test_branch_mode_gh_offline_still_pushes_dev_and_flips_both_hosts(
         make_fake_gh(tmp_path, monkeypatch, 'echo "could not resolve host: api.github.com" >&2; exit 1')
     elif failure_mode == 'gh-bad-json':
         make_fake_gh(tmp_path, monkeypatch, 'echo "not-json"; exit 0')
+    elif failure_mode == 'gh-json-object':
+        make_fake_gh(tmp_path, monkeypatch, 'echo "{}"; exit 0')
+    elif failure_mode == 'gh-json-null':
+        make_fake_gh(tmp_path, monkeypatch, 'echo "null"; exit 0')
+    elif failure_mode == 'gh-json-scalar-list':
+        make_fake_gh(tmp_path, monkeypatch, 'echo "[123]"; exit 0')
+    elif failure_mode == 'gh-json-empty-dict':
+        make_fake_gh(tmp_path, monkeypatch, 'echo "[{}]"; exit 0')
     elif failure_mode == 'gh-missing':
         real_which = land.shutil.which
         monkeypatch.setattr(land.shutil, 'which', lambda cmd: None if cmd == 'gh' else real_which(cmd))
@@ -456,6 +467,54 @@ def test_branch_mode_concurrent_push_race_refuses_before_flipping_current(world,
     assert link(world.local) == link(world.remote) == 'a' * 40
 
 
+def test_branch_mode_post_push_readback_failure_exits_1_and_resume_promotion_finishes(
+        world, tmp_path, monkeypatch, capsys):
+    seed_local_branch(world, 'work/agy/post-push')
+    gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
+    real_git = land.git
+    fetch_calls = {'count': 0}
+
+    def fail_second_fetch(*git_args):
+        if git_args and git_args[0] == 'fetch':
+            fetch_calls['count'] += 1
+            if fetch_calls['count'] == 2:
+                raise land.Refused('simulated transient post-push fetch drop')
+        return real_git(*git_args)
+
+    monkeypatch.setattr(land, 'git', fail_second_fetch)
+    rc = run_branch(world, branch='work/agy/post-push', no_pr=True)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert 'POST-PUSH ERROR' in err
+    assert 'REFUSED before merging' not in err
+    assert '--resume-promotion' in err
+    assert git(world.origin, 'rev-parse', 'dev') == world.head
+    assert link(world.local) == link(world.remote) == 'a' * 40
+
+    # Restore git and safely resume staging + atomic promotion without pushing or calling gh.
+    monkeypatch.setattr(land, 'git', real_git)
+    rc_resume = run_branch(world, branch='work/agy/post-push', resume_promotion=True)
+    out = capsys.readouterr()
+    assert rc_resume == 0, out.err
+    assert not gh_log.exists()
+    assert f'resumed promotion for branch work/agy/post-push: dev {world.head}' in out.out
+    for builds in (world.local, world.remote):
+        assert link(builds) == world.head
+        assert sha256(builds / 'placement-inputs/current/INPUTS.json') == world.candidate
+
+
+def test_branch_mode_resume_promotion_refuses_when_dev_is_not_yet_at_head(world, tmp_path, monkeypatch, capsys):
+    seed_local_branch(world, 'work/agy/not-pushed')
+    gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
+    rc = run_branch(world, branch='work/agy/not-pushed', resume_promotion=True)
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert '--resume-promotion requires origin/dev' in err
+    assert not gh_log.exists()
+    assert git(world.origin, 'rev-parse', 'dev') == world.base
+    assert link(world.local) == link(world.remote) == 'a' * 40
+
+
 def test_branch_mode_dry_run_mutates_nothing(world, tmp_path, monkeypatch, capsys):
     seed_local_branch(world, 'work/agy/dry')
     gh_log = make_fake_gh(tmp_path, monkeypatch, 'echo "should not be called" >&2; exit 99')
@@ -463,6 +522,7 @@ def test_branch_mode_dry_run_mutates_nothing(world, tmp_path, monkeypatch, capsy
     out = capsys.readouterr()
     assert rc == 0, out.err
     assert f'dry run: branch work/agy/dry at {world.head} is ready to land onto dev' in out.out
+    assert 'remote refs and placement links unchanged' in out.out
     assert 'would copy' in out.err
     assert 'best-effort GitHub PR' in out.err
     assert 'would flip' in out.err
@@ -479,18 +539,20 @@ def test_parse_args_validates_pr_and_branch_modes():
     parsed = land.parse_args(['7', '--match-head-commit', sha])
     assert parsed.pr == 7 and parsed.branch is None and parsed.match_head_commit == sha
 
-    parsed = land.parse_args(['--branch', 'work/agy/demo', '--sha', sha, '--no-pr',
+    parsed = land.parse_args(['--branch', 'work/agy/demo', '--sha', sha, '--no-pr', '--resume-promotion',
                               '--publication', sha, '--inputs-sha256', digest])
-    assert parsed.pr is None and parsed.branch == 'work/agy/demo' and parsed.sha == sha and parsed.no_pr
+    assert (parsed.pr is None and parsed.branch == 'work/agy/demo' and parsed.sha == sha
+            and parsed.no_pr and parsed.resume_promotion)
 
     parsed = land.parse_args(['--branch', 'work/agy/demo'])
-    assert parsed.pr is None and parsed.branch == 'work/agy/demo' and parsed.sha is None
+    assert parsed.pr is None and parsed.branch == 'work/agy/demo' and parsed.sha is None and not parsed.resume_promotion
 
     for bad_argv in (
         [],
         ['7'],
         ['7', '--branch', 'work/agy/demo', '--match-head-commit', sha],
         ['7', '--match-head-commit', sha, '--no-pr'],
+        ['7', '--match-head-commit', sha, '--resume-promotion'],
         ['7', '--match-head-commit', sha, '--sha', sha],
         ['--branch', 'work/agy/demo', '--sha', ''],
         ['--branch', 'work/agy/demo', '--sha', 'not-a-sha'],

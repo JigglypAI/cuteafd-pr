@@ -8,6 +8,7 @@ PR mode (GitHub API merge):
 
 Local-branch mode (best-effort GitHub PR + direct local push to origin/dev):
   scripts/dev/land-pr --branch BRANCH [--sha SHA] [--pr-title TITLE] [--pr-body BODY] [--no-pr]
+      [--resume-promotion]
       [--publication DIR --inputs-sha256 HEX] [--v4-publication DIR --v4-inputs-sha256 HEX]
       [--host maxq ...] [--dry-run]
 
@@ -40,7 +41,8 @@ Finally it flips `current` on this host and every --host (a temporary link
 renamed over it, as ln -sfn + mv -T), reads every link back, and exits 0 only
 when every host resolves each store to the same publication with the expected
 INPUTS.json sha256. It prints the new dev SHA and each host's links. --dry-run
-runs the checks and changes nothing.
+runs the checks without modifying remote refs or placement links (local git
+fetch metadata may be updated).
 """
 from __future__ import annotations
 
@@ -151,6 +153,10 @@ class Refused(Exception):
     """A check failed; nothing (more) is changed."""
 
 
+class PostPushError(Exception):
+    """A push may have already moved origin/dev; placement current links were NOT flipped."""
+
+
 def log(message):
     print(f'land-pr: {message}', file=sys.stderr, flush=True)
 
@@ -224,6 +230,7 @@ class Plan:
     base: str
     targets: list = field(default_factory=list)
     branch: str | None = None
+    resume_promotion: bool = False
 
 
 def pr_view(number):
@@ -319,8 +326,21 @@ def ensure_best_effort_pr(plan_, title=None, body=None):
                 'continuing with direct local push')
             return None
         existing = json.loads(listed.stdout or '[]')
-        if isinstance(existing, list) and existing:
-            url = existing[0].get('url') or f'#{existing[0].get("number")}'
+        if not isinstance(existing, list):
+            log(f'warning: best-effort GitHub PR skipped (unexpected gh pr list JSON type {type(existing).__name__}); '
+                'continuing with direct local push')
+            return None
+        if existing:
+            first = existing[0]
+            if not isinstance(first, dict):
+                log(f'warning: best-effort GitHub PR skipped (unexpected gh pr list entry type {type(first).__name__}); '
+                    'continuing with direct local push')
+                return None
+            url = first.get('url') or (f'#{first["number"]}' if first.get('number') is not None else None)
+            if not url:
+                log('warning: best-effort GitHub PR skipped (gh pr list entry missing url/number); '
+                    'continuing with direct local push')
+                return None
             log(f'reusing existing open PR {url} for {branch}')
             return url
 
@@ -364,23 +384,31 @@ def push_branch_to_dev(plan_):
     """Atomically fast-forward origin/dev from plan_.base to plan_.head and verify readback."""
     if subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', plan_.base, plan_.head]).returncode:
         raise Refused(f'{plan_.head[:12]} does not contain origin/{BASE} {plan_.base[:12]}; refusing push')
-    result = subprocess.run(
-        ['git', '-C', str(REPO), 'push', '--quiet',
-         f'--force-with-lease=refs/heads/{BASE}:{plan_.base}',
-         'origin', f'{plan_.head}:refs/heads/{BASE}'],
-        capture_output=True, text=True, timeout=600,
-    )
+    try:
+        result = subprocess.run(
+            ['git', '-C', str(REPO), 'push', '--quiet',
+             f'--force-with-lease=refs/heads/{BASE}:{plan_.base}',
+             'origin', f'{plan_.head}:refs/heads/{BASE}'],
+            capture_output=True, text=True, timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        raise PostPushError(f'git push to origin/{BASE} timed out; remote state is uncertain') from None
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()[-300:]
         if 'stale info' in detail or 'rejected' in detail:
             raise Refused(f'origin/{BASE} moved away from {plan_.base[:12]} concurrently; '
                           f'current was NOT flipped ({detail})')
         raise Refused(f'git push to origin/{BASE} failed: {detail}')
-    git('fetch', '--quiet', 'origin', f'+refs/heads/{BASE}:refs/remotes/origin/{BASE}')
-    dev = git('rev-parse', f'refs/remotes/origin/{BASE}')
+    try:
+        git('fetch', '--quiet', 'origin', f'+refs/heads/{BASE}:refs/remotes/origin/{BASE}')
+        dev = git('rev-parse', f'refs/remotes/origin/{BASE}')
+    except (Refused, OSError, subprocess.SubprocessError) as error:
+        raise PostPushError(f'push to origin/{BASE} succeeded but post-push verification failed: {error}') from None
     if dev != plan_.head:
-        raise Refused(f'origin/{BASE} is now {dev[:12]}, not {plan_.head[:12]}: '
-                      'another push landed concurrently; current was NOT flipped. Check its inputs and rerun the flip.')
+        raise PostPushError(
+            f'origin/{BASE} is now {dev[:12]}, not {plan_.head[:12]}: '
+            'another push landed concurrently after our push; current was NOT flipped. Check its inputs and rerun.'
+        )
     return dev
 
 
@@ -435,15 +463,23 @@ def plan(args, local, fingerprints=head_fingerprints, view=pr_view, cleanup_refs
     raw_branch = getattr(args, 'branch', None)
     if raw_branch is not None:
         branch = normalize_branch(raw_branch)
-        expected_sha = getattr(args, 'sha', None) or getattr(args, 'match_head_commit', None)
+        expected_sha = getattr(args, 'sha', None)
+        if expected_sha is None:
+            expected_sha = getattr(args, 'match_head_commit', None)
+        resume = bool(getattr(args, 'resume_promotion', False))
         base, head = fetch_branch(branch, cleanup_refs if cleanup_refs is not None else [])
-        if expected_sha and head != expected_sha:
+        if expected_sha is not None and head != expected_sha:
             raise Refused(f'branch {branch} head is {head}, not {expected_sha}')
         if subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', base, head]).returncode:
             raise Refused(f'{head[:12]} does not contain origin/{BASE} {base[:12]}; rebase or merge {BASE} first')
-        if head == base:
-            raise Refused(f'branch {branch} at {head[:12]} has no commits ahead of origin/{BASE}')
-        result = Plan(None, head, base, branch=branch)
+        if resume:
+            if head != base:
+                raise Refused(f'--resume-promotion requires origin/{BASE} ({base[:12]}) to already equal '
+                              f'branch {branch} ({head[:12]})')
+        elif head == base:
+            raise Refused(f'branch {branch} at {head[:12]} has no commits ahead of origin/{BASE} '
+                          '(pass --resume-promotion to finish promotion for an already-pushed head)')
+        result = Plan(None, head, base, branch=branch, resume_promotion=resume)
     else:
         pr = view(args.pr)
         if pr.get('state') != 'OPEN':
@@ -617,43 +653,73 @@ def land(args, hosts, fingerprints, view, merge_pr,
         stage(hosts, planned.targets, args.dry_run)
         if args.dry_run:
             if planned.branch is not None:
-                pr_note = ('skipped (--no-pr)' if getattr(args, 'no_pr', False)
-                           else f'best-effort for {planned.branch} -> {BASE}')
-                log(f'best-effort GitHub PR: {pr_note}')
+                if planned.resume_promotion:
+                    log(f'resume-promotion: origin/{BASE} is already at {planned.head[:12]}; would skip PR and push')
+                else:
+                    pr_note = ('skipped (--no-pr)' if getattr(args, 'no_pr', False)
+                               else f'best-effort for {planned.branch} -> {BASE}')
+                    log(f'best-effort GitHub PR: {pr_note}')
                 for host in hosts:
                     for target in planned.targets:
                         log(f'would flip {host.name}:{host.store(target.kind)}/current -> {target.name}')
-                print(f'dry run: branch {planned.branch} at {planned.head} is ready to land onto {BASE} '
-                      f'({planned.base[:12]}); nothing changed')
+                if planned.resume_promotion:
+                    print(f'dry run: resume-promotion for branch {planned.branch} at {planned.head} '
+                          f'(already on {BASE}); remote refs and placement links unchanged '
+                          '(local fetch metadata updated)')
+                else:
+                    print(f'dry run: branch {planned.branch} at {planned.head} is ready to land onto {BASE} '
+                          f'({planned.base[:12]}); remote refs and placement links unchanged '
+                          '(local fetch metadata updated)')
             else:
-                print(f'dry run: PR #{planned.pr} at {planned.head} is ready to land; nothing changed')
+                print(f'dry run: PR #{planned.pr} at {planned.head} is ready to land; '
+                      'remote refs and placement links unchanged (local fetch metadata updated)')
             return 0
         if planned.branch is not None:
-            if getattr(args, 'no_pr', False):
-                log('skipping best-effort GitHub PR (--no-pr)')
+            if planned.resume_promotion:
+                log(f'resuming promotion for already-landed {BASE} {planned.head}; skipping PR and push')
+                git('fetch', '--quiet', 'origin', f'+refs/heads/{BASE}:refs/remotes/origin/{BASE}')
+                dev = git('rev-parse', f'refs/remotes/origin/{BASE}')
+                if dev != planned.head:
+                    raise Refused(f'origin/{BASE} moved to {dev[:12]} during staging (expected {planned.head[:12]}); '
+                                  'current was NOT flipped')
             else:
-                pr_url = create_pr(planned, title=getattr(args, 'pr_title', None),
-                                   body=getattr(args, 'pr_body', None))
-            dev = push_dev(planned)
+                if getattr(args, 'no_pr', False):
+                    log('skipping best-effort GitHub PR (--no-pr)')
+                else:
+                    pr_url = create_pr(planned, title=getattr(args, 'pr_title', None),
+                                       body=getattr(args, 'pr_body', None))
+                dev = push_dev(planned)
         else:
             dev = merge(planned, merge_pr)
+    except PostPushError as error:
+        log(f'POST-PUSH ERROR (origin/{BASE} may already have moved to {planned.head}; current was NOT flipped): '
+            f'{error}. Verify origin/{BASE} and rerun with --branch {planned.branch} --sha {planned.head} '
+            '--resume-promotion once confirmed.')
+        return 1
     except Refused as error:
         log(f'REFUSED before merging: {error}')
         return 2
     try:
         links, problems = promote(hosts, planned.targets)
     except Refused as error:
-        log(f'MERGED as {BASE} {dev} but promotion FAILED: {error}')
+        hint = (f' Rerun with --branch {planned.branch} --sha {dev} --resume-promotion to finish.'
+                if planned.branch is not None else '')
+        log(f'MERGED as {BASE} {dev} but promotion FAILED: {error}.{hint}')
         return 3
     if planned.branch is not None:
-        pr_suffix = f' ({pr_url})' if pr_url else ''
-        print(f'landed branch {planned.branch}{pr_suffix}: {BASE} {dev}')
+        if planned.resume_promotion:
+            print(f'resumed promotion for branch {planned.branch}: {BASE} {dev}')
+        else:
+            pr_suffix = f' ({pr_url})' if pr_url else ''
+            print(f'landed branch {planned.branch}{pr_suffix}: {BASE} {dev}')
     else:
         print(f'merged PR #{planned.pr}: {BASE} {dev}')
     for line in links:
         print(line)
     if problems:
-        log('MERGED but hosts disagree after promotion: ' + '; '.join(problems))
+        hint = (f' Rerun with --branch {planned.branch} --sha {dev} --resume-promotion to finish.'
+                if planned.branch is not None else '')
+        log('MERGED but hosts disagree after promotion: ' + '; '.join(problems) + hint)
         return 3
     return 0
 
@@ -667,13 +733,16 @@ def parse_args(argv=None):
     parser.add_argument('--pr-title', help='optional title for best-effort GitHub PR in --branch mode')
     parser.add_argument('--pr-body', help='optional body for best-effort GitHub PR in --branch mode')
     parser.add_argument('--no-pr', action='store_true', help='skip best-effort GitHub PR creation in --branch mode')
+    parser.add_argument('--resume-promotion', action='store_true',
+                        help='resume staging/promotion in --branch mode when origin/dev is already at branch HEAD')
     parser.add_argument('--publication', help='all-family publication directory (name or path in the store)')
     parser.add_argument('--inputs-sha256', help="sha256 of the publication's INPUTS.json")
     parser.add_argument('--v4-publication', help='V4 publication directory (name or path in the store)')
     parser.add_argument('--v4-inputs-sha256', help="sha256 of the V4 publication's INPUTS.json")
     parser.add_argument('--host', action='append', help='other hosts to promote on (default: maxq)')
     parser.add_argument('--remote-builds', help='override builds store path on remote --host machines')
-    parser.add_argument('--dry-run', action='store_true', help='check and report; merge and change nothing')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='check and report without modifying remote refs or placement links')
     args = parser.parse_args(argv)
     args.host = args.host if args.host is not None else ['maxq']
 
@@ -683,8 +752,9 @@ def parse_args(argv=None):
         parser.error('specify either a PR number or --branch')
 
     if args.pr is not None:
-        if args.sha is not None or args.pr_title is not None or args.pr_body is not None or args.no_pr:
-            parser.error('--sha, --pr-title, --pr-body, and --no-pr are only valid with --branch')
+        if (args.sha is not None or args.pr_title is not None or args.pr_body is not None
+                or args.no_pr or args.resume_promotion):
+            parser.error('--sha, --pr-title, --pr-body, --no-pr, and --resume-promotion are only valid with --branch')
         if not args.match_head_commit:
             parser.error('--match-head-commit is required in PR mode')
         if not SHA.fullmatch(args.match_head_commit):
