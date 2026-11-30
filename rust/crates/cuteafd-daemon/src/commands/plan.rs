@@ -2345,8 +2345,7 @@ mod tests {
     fn kv_cache_keys_resolve_each_family_kind_with_canonical_spellings() {
         use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowKvLayout as Row, GqaRowServingLayout as ServingRow, MimoKvLayout as Mimo, MlaKvLayout as Mla};
         let default = PlanKv::default();
-        // Each family's own default (Muse BF16 until quality qualifies FP8; MiMo i8;
-        // dense Qwen and MiniMax drafters BF16 until Phase 3 qualification).
+        // Muse defaults to BF16, MiMo to signed I8, and the dense Qwen and MiniMax drafters to BF16.
         assert_eq!((default.mla, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.minimax_draft,
             default.ml4_draft, default.step5, default.inkling, default.muse, default.mimo.full, default.mimo.sliding),
             (Mla::Fp8, ServingRow::Fp8, ServingRow::Fp8, Plane::Bf16, Plane::Bf16, Mla::Fp8, Plane::Fp8.into(), ServingRow::Fp8, Row::Bf16.into(), Mimo::I8.into(), Mimo::I8.into()));
