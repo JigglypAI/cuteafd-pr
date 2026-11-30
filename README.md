@@ -445,8 +445,10 @@ with `~/.cache/cuteafd/build.lock` and the Spark build host's lock.
 Compiler caches are off by default. `CUTEAFD_KACHE=1` uses the image's kache for
 C/C++ and Rust; `CUTEAFD_KACHE_SPARK=1` enables it on Spark builds.
 `CUTEAFD_SCCACHE_CUDA=1` independently selects sccache for CUDA. Cache directories
-are host NVMe bind mounts under `~/.cache/cuteafd/builds/compiler-cache`, not
-image layers. Read-only source/JIT smoke: run
+are host NVMe bind mounts under `peerswarm.state/caches/{kache,sccache}/<arch>`, not
+image layers. `CUTEAFD_KACHE_MAX_SIZE` (e.g. `150GiB`) caps the kache store; by
+default it is a quarter of the cache filesystem's free space, clamped to
+30–200 GiB, computed on the Docker host. Read-only source/JIT smoke: run
 `scripts/build/smoke-b12x-readonly.py --source /source --jit` inside a matching
 architecture's dev container with `/source:ro`, writable `HOME` and cache roots,
 and NVIDIA driver libraries (no GPU device is needed).

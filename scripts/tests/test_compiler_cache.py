@@ -493,3 +493,112 @@ def test_nested_gate_cache_config_pins_event_root(tmp_path):
                                  'CUTEAFD_KACHE_CACHE_DIR': str(tmp_path / 'cache'),
                                  'KACHE_EVENT_ROOT': '/inherited/other-build'})
     assert f'KACHE_EVENT_ROOT={build.resolve()}\n' in result.stdout
+
+
+def kache_max_size_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("kache_max_size", ROOT / "scripts/build/kache-max-size.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_generated_toml_carries_explicit_kache_max_size(tmp_path):
+    import tomllib
+    run_setup(tmp_path, {"CUTEAFD_KACHE": fake_kache(tmp_path), "CUTEAFD_KACHE_CACHE_DIR": str(tmp_path / "cache"),
+                         "CUTEAFD_KACHE_MAX_SIZE": "123GiB"})
+    config = tomllib.loads((tmp_path / "build/compiler-cache/config.toml").read_text())
+    assert config["cache"]["local_max_size"] == "123GiB"
+    assert config["cache"]["auto_clean_orphaned_targets"] is False
+
+
+def test_generated_toml_default_kache_max_size_is_bounded(tmp_path):
+    import re
+    import tomllib
+    run_setup(tmp_path, {"CUTEAFD_KACHE": fake_kache(tmp_path), "CUTEAFD_KACHE_CACHE_DIR": str(tmp_path / "cache")})
+    size = tomllib.loads((tmp_path / "build/compiler-cache/config.toml").read_text())["cache"]["local_max_size"]
+    match = re.fullmatch(r"([0-9]+)GiB", size)
+    assert match and 30 <= int(match.group(1)) <= 200, size
+    assert size != "30GiB" or kache_max_size_module().free_bytes(tmp_path) < 124 << 30
+
+
+@pytest.mark.parametrize("value", ["lots", "0", "30 GiB", "30GB", '30GiB"\nx = "1', "-1GiB", "1.5GiB"])
+def test_invalid_kache_max_size_stays_plain(tmp_path, value):
+    result = run_setup(tmp_path, {"CUTEAFD_KACHE": fake_kache(tmp_path),
+                                "CUTEAFD_KACHE_CACHE_DIR": str(tmp_path / "cache"),
+                                "CUTEAFD_KACHE_MAX_SIZE": value})
+    assert result.stderr.count("warning:") == 1 and "no kache size cap" in result.stderr
+    assert "CUTEAFD_KACHE_MODE=disabled" in result.stdout
+    assert not (tmp_path / "build/compiler-cache/config.toml").exists()
+
+
+@pytest.mark.parametrize("value", ["1000000", "512MiB", "200GiB", "1TiB", "64KiB"])
+def test_valid_kache_max_size_values(value):
+    assert kache_max_size_module().validate(value) == value
+
+
+@pytest.mark.parametrize("free,expected", [
+    (10 << 30, "30GiB"),          # disk emergency: never below the former fixed cap
+    (100 << 30, "30GiB"),
+    (207 * 10**9, "48GiB"),       # maxq /home, 95% used
+    (325 * 10**9, "75GiB"),       # maxq at the 2026-11-30 audit
+    (800 << 30, "200GiB"),
+    (5300 * 10**9, "200GiB"),     # raptor /home/tj/Developer
+    (2700 * 10**9, "200GiB"),     # cassowary
+])
+def test_default_kache_cap_from_free_space(free, expected):
+    assert kache_max_size_module().default_for_free_bytes(free) == expected
+
+
+@pytest.mark.parametrize("free_gib,expected", [(120, "30GiB"), (400, "100GiB"), (4000, "200GiB")])
+def test_default_kache_cap_small_vs_large_disk(tmp_path, monkeypatch, free_gib, expected):
+    module = kache_max_size_module()
+    seen = []
+
+    class Stat:
+        f_frsize = 4096
+        f_bavail = (free_gib << 30) // 4096
+
+    def statvfs(path):
+        seen.append(path)
+        return Stat()
+
+    monkeypatch.setattr(module.os, "statvfs", statvfs)
+    # A store not created yet is sized from its nearest existing parent's filesystem.
+    assert module.resolve(tmp_path / "caches/kache/x86_64", env={}) == expected
+    assert seen == [tmp_path]
+    assert module.resolve(tmp_path, env={"CUTEAFD_KACHE_MAX_SIZE": "77GiB"}) == "77GiB"
+    with pytest.raises(ValueError):
+        module.resolve(tmp_path, env={"CUTEAFD_KACHE_MAX_SIZE": "77G"})
+
+
+def test_docker_args_carry_kache_max_size(tmp_path):
+    env = {**clean_env(), "CUTEAFD_KACHE": fake_kache(tmp_path), "CUTEAFD_KACHE_CACHE_DIR": str(tmp_path / "cache")}
+    run = lambda extra: subprocess.run(["bash", "-c", f'set -eu; source "{HELPER}"; cuteafd_kache_docker_args'],
+                                       env={**env, **extra}, text=True, capture_output=True, check=True)
+    lines = run({"CUTEAFD_KACHE_MAX_SIZE": "150GiB"}).stdout.splitlines()
+    assert "CUTEAFD_KACHE_MAX_SIZE=150GiB" in lines
+    default = [line for line in run({}).stdout.splitlines() if line.startswith("CUTEAFD_KACHE_MAX_SIZE=")]
+    assert len(default) == 1 and default[0].endswith("GiB")
+    refused = run({"CUTEAFD_KACHE_MAX_SIZE": "huge"})
+    assert refused.stdout.splitlines() == ["-e", "CUTEAFD_KACHE_REQUESTED=1"]
+    assert "no kache size cap" in refused.stderr
+
+
+def test_docker_helpers_mount_canonical_cache_roots(tmp_path):
+    """The standalone Docker helpers mount the same <cache root>/{kache,sccache}
+    stores build-cache-plan.py does, never <cache root>/builds/compiler-cache."""
+    croot = tmp_path / "caches"
+    env = {**clean_env(), "CUTEAFD_CACHE_ROOT": str(croot), "CUTEAFD_KACHE": "1", "CUTEAFD_SCCACHE_CUDA": "1"}
+    result = subprocess.run(["bash", "-c", f'set -eu; source "{HELPER}"; cuteafd_compiler_cache_docker_args'],
+                            env=env, text=True, capture_output=True, check=True)
+    mounts = [line for line in result.stdout.splitlines() if line.startswith("type=bind,")]
+    real = croot.resolve()
+    assert f"type=bind,src={real}/sccache,dst=/opt/cuteafd-sccache-cache" in mounts
+    assert f"type=bind,src={real}/kache,dst=/opt/cuteafd-kache-cache" in mounts
+    assert "builds/compiler-cache" not in result.stdout
+    # The container appends its architecture, landing where the plan mounts <root>/kache/<arch>.
+    assert "CUTEAFD_KACHE_CACHE_DIR=/opt/cuteafd-kache-cache" in result.stdout
+    assert "SCCACHE_DIR=/opt/cuteafd-sccache-cache" in result.stdout
+    plan = (ROOT / "scripts/build/build-cache-plan.py").read_text()
+    assert "root / 'kache'" in plan and "root / 'sccache'" in plan
