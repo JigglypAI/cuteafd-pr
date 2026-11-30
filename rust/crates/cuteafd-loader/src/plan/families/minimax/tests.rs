@@ -2462,6 +2462,6 @@ fn staged_non_fp8_minimax_records_cannot_admit_the_fp8_engine() {
         cuteafd_core::GqaPlaneIntKvLayout::ALL.into_iter().map(cuteafd_ffi::minimax_m3::KvLayout::Integer)) {
         inputs.kv_layout = layout;
         let error = inputs.admit(request.clone()).unwrap_err();
-        assert!(error.to_string().contains("non-FP8 MSA native serving qualification is pending"), "{error}");
+        assert!(error.to_string().contains("needs K3/K4 integrated serving"), "{error}");
     }
 }

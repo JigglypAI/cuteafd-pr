@@ -575,15 +575,12 @@ fn expert_catalog(args: &EngineArgs) -> Result<Option<cuteafd_loader::OfficialV4
 
 fn parse_qwen4_kv_layout(value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
     let layout = value.parse::<cuteafd_core::GqaRowServingLayout>().map_err(|e| e.to_string())?;
-    if layout.integer().is_some() && !cuteafd_core::K3_P3D_KV_SERVING {
-        return Err("Qwen4 integer GQA KV serving needs the qualified K3 kernels".into());
-    }
+    cuteafd_core::require_p3d_row_serving("qwen4", layout, None).map_err(|e| e.to_string())?;
     Ok(layout)
 }
 
 pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
-    ensure!(args.kv_format.integer().is_none() || cuteafd_core::K3_P3D_KV_SERVING,
-        "Qwen4 integer GQA KV serving needs the qualified K3 kernels");
+    cuteafd_core::require_p3d_row_serving("qwen4", args.kv_format, None)?;
     let checkpoint = Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
     let cfg = Qwen4Config::read(&args.snapshot)?;
     cuteafd_bench::context::set_family(cfg.family_id());

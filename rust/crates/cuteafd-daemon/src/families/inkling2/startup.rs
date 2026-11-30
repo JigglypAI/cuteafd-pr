@@ -49,8 +49,7 @@ pub(crate) struct Prepared<'a> {
 }
 
 fn validate(options: &Options<'_>, cfg: &Inkling2Config) -> Result<()> {
-    ensure!(options.swa_format == cuteafd_loader::families::inkling2::execution::RING_LAYOUT || cuteafd_core::K3_P3D_KV_SERVING,
-        "Inkling integer SWA serving qualification is pending");
+    cuteafd_core::require_p3d_row_serving("inkling2", options.kv_format, Some(options.swa_format))?;
     ensure!(options.device >= 0 && (2..=8).contains(&options.peers.len()),
         "Inkling distributed startup requires 2..8 Spark endpoints");
     ensure!(options.peers.iter().collect::<std::collections::BTreeSet<_>>().len() == options.peers.len(),

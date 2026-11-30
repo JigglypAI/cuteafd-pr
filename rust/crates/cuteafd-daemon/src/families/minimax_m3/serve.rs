@@ -93,6 +93,7 @@ impl ServeArgs {
 }
 
 pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
+    args.kv_layout.require_serving()?;
     ensure!(args.draft_kv_cache == cuteafd_core::GqaPlaneKvLayout::Bf16,
         "--draft-kv-cache={}: minimax_m3 stores bf16 only until integrated FP8 serving qualification lands", args.draft_kv_cache);
     use crate::shared::qwen::scheduler::{self, Backend};

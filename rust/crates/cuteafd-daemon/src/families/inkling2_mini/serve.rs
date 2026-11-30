@@ -28,10 +28,10 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     pub pool_tokens: Option<u64>,
     /// `GQA_KV_CACHE`: global-layer records.
-    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = crate::families::inkling2::parse_global_kv)]
+    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = |value: &str| crate::families::inkling2::parse_global_kv("inkling2_mini", value))]
     pub kv_format: GqaRowServingLayout,
     /// Local sliding-window target record.
-    #[arg(long = "swa-kv-cache", default_value = "bf16", value_parser = crate::families::inkling2::parse_swa_kv)]
+    #[arg(long = "swa-kv-cache", default_value = "bf16", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2_mini", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub dspark: bool,

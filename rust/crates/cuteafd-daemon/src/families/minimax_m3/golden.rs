@@ -158,6 +158,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
 }
 
 fn run(args: GoldenArgs) -> Result<()> {
+    args.kv_layout.require_serving()?;
     ensure!(args.nll && args.prefill_rows >= 256 && args.prefill_rows <= 4096
         && args.prefill_rows % 64 == 0, "MiniMax needs --nll and page-aligned prefill rows 256..=4096");
     ensure!(args.tap_layers.is_empty() || (args.window.is_some()

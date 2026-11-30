@@ -821,9 +821,7 @@ impl MiniMaxInputs {
 
 impl Recipe for MiniMaxInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
-        if self.kv_layout != cuteafd_ffi::minimax_m3::KvLayout::Fp8 && !cuteafd_core::K3_P3D_KV_SERVING {
-            return Err(invalid("MiniMax non-FP8 MSA native serving qualification is pending"));
-        }
+        self.kv_layout.require_serving().map_err(invalid)?;
         let cfg = &self.cfg;
         let maximum = self.maximum_pages();
         if !(1..=2).contains(&self.gpus) || self.spark_ranks > 8 || maximum == 0 || maximum == u64::MAX

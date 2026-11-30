@@ -2476,7 +2476,6 @@ mod tests {
 
     #[test]
     fn p3d_staged_records_refuse_before_resolving_shipping_layouts() {
-        if cuteafd_core::K3_P3D_KV_SERVING { return; }
         for family in ["qwen4", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3"] {
             for value in ["i8", "i8:i4", "i4"] {
                 let error = resolved_kv(family, &[("GQA_KV_CACHE", value)]).unwrap_err();

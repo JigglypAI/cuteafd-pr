@@ -51,6 +51,24 @@ fn invalid(message: impl Into<String>) -> MsaError {
 pub enum KvLayout { Fp8, Bf16, Integer(GqaPlaneIntKvLayout) }
 
 impl KvLayout {
+    pub const fn format(self) -> cuteafd_core::GqaKvFormat {
+        use cuteafd_core::{GqaKvFormat, KvPrecision::{Bf16, Fp8, I4, I8}};
+        match self {
+            Self::Fp8 => GqaKvFormat::uniform(Fp8),
+            Self::Bf16 => GqaKvFormat::uniform(Bf16),
+            Self::Integer(GqaPlaneIntKvLayout::I8) => GqaKvFormat::uniform(I8),
+            Self::Integer(GqaPlaneIntKvLayout::I8I4) => GqaKvFormat { k: I8, v: I4 },
+            Self::Integer(GqaPlaneIntKvLayout::I4) => GqaKvFormat::uniform(I4),
+        }
+    }
+
+    pub fn require_serving(self) -> anyhow::Result<()> {
+        cuteafd_core::require_p3d_kv_serving("minimax_m3", &cuteafd_core::KvFormatSet {
+            gqa: Some(self.format()), ..Default::default()
+        }, None)?;
+        Ok(())
+    }
+
     pub fn resolve(format: cuteafd_core::GqaKvFormat) -> std::result::Result<Self, cuteafd_core::KvFormatError> {
         use cuteafd_core::KvPrecision::{Bf16, Fp8, I8, I4};
         match (format.k, format.v) {

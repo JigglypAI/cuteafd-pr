@@ -96,6 +96,7 @@ pub(crate) struct GoldenArgs {
 }
 
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
+    cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
     let header = Qwen35Checkpoint::read(&args.snapshot)?;
     let cfg = &header.config;
     tracing::info!(hidden = cfg.hidden, layers = cfg.attention.len(), intermediate = cfg.intermediate,

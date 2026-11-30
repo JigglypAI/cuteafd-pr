@@ -23,10 +23,10 @@ pub(crate) struct GoldenArgs {
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
     /// `GQA_KV_CACHE`: global-layer records.
-    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = crate::families::inkling2::parse_global_kv)]
+    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = |value: &str| crate::families::inkling2::parse_global_kv("inkling2_mini", value))]
     pub kv_format: GqaRowServingLayout,
     /// Local sliding-window target record.
-    #[arg(long = "swa-kv-cache", default_value = "bf16", value_parser = crate::families::inkling2::parse_swa_kv)]
+    #[arg(long = "swa-kv-cache", default_value = "bf16", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2_mini", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
     /// JSON array of token ids.
     #[arg(long)]
@@ -80,6 +80,7 @@ pub(crate) struct GoldenArgs {
 }
 
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
+    cuteafd_core::require_p3d_row_serving("inkling2_mini", args.kv_format, Some(args.swa_format))?;
     tokio::task::spawn_blocking(move || run(args)).await?
 }
 

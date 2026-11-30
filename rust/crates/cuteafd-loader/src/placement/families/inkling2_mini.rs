@@ -468,9 +468,7 @@ impl MiniInputs {
 
 impl Recipe for MiniInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
-        if self.swa_format != crate::families::inkling2::execution::RING_LAYOUT && !cuteafd_core::K3_P3D_KV_SERVING {
-            return Err(invalid("Inkling Mini integer SWA serving qualification is pending"));
-        }
+        cuteafd_core::require_p3d_row_serving("inkling2_mini", self.kv_format, Some(self.swa_format)).map_err(invalid)?;
         let t = &self.cfg.text;
         let maximum = self.maximum_pages();
         if maximum == 0

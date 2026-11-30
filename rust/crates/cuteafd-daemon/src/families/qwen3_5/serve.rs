@@ -593,6 +593,7 @@ pub(crate) struct ServeArgs {
 }
 
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
+    cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
     ensure!(args.draft_kv_cache == cuteafd_core::GqaPlaneKvLayout::Bf16,
         "--draft-kv-cache={}: qwen3_5 stores bf16 only until integrated FP8 serving qualification lands", args.draft_kv_cache);
     args.draft_length.report_inactive(args.draft.is_some() || args.mtp > 0);

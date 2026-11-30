@@ -135,6 +135,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
     let spark_vision = matches!(report.vision, crate::plan::MediaMode::Spark(Some(_)))
         || (matches!(report.vision, crate::plan::MediaMode::Spark(_)) && report.spark_ranks > 0);
+    cuteafd_core::require_p3d_row_serving("qwen3_5", options.dense_qwen_kv, None)?;
     let ranks = options.rtx_bytes.len();
     ensure!((1..=2).contains(&ranks) && (report.spark_ranks == 0 || spark_vision),
         "dense Qwen needs one or two coordinator GPUs and zero expert Sparks");

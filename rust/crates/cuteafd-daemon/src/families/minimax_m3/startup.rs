@@ -64,8 +64,7 @@ fn fix_geometry() -> Result<()> {
 }
 
 fn validate(options: &Options<'_>, cfg: &MiniMaxM3Config) -> Result<()> {
-    ensure!(options.kv_layout == cuteafd_ffi::minimax_m3::KvLayout::Fp8 || cuteafd_core::K3_P3D_KV_SERVING,
-        "MiniMax non-FP8 MSA native serving qualification is pending");
+    options.kv_layout.require_serving()?;
     validate_devices(options.device, options.split_device)?;
     validate_wire(options.split_device, options.split_wire)?;
     cuteafd_core::concurrency::validate("minimax_m3", options.sequences)?;

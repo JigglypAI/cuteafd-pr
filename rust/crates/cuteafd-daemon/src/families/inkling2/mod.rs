@@ -27,18 +27,18 @@ fn vocab_span(cfg: &cuteafd_loader::families::inkling2::Inkling2Config, rank: us
 }
 
 /// Direct serve/golden commands share the settings-only plan's P3-D gate.
-pub(crate) fn parse_global_kv(value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
+pub(crate) fn parse_global_kv(family: &str, value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
     use cuteafd_core::{GqaRowServingLayout, KvFormatSet, PhysicalKvLayout};
     let layout = value.parse::<GqaRowServingLayout>().map_err(|e| e.to_string())?;
-    cuteafd_core::require_p3d_kv_serving("inkling2", &KvFormatSet {
+    cuteafd_core::require_p3d_kv_serving(family, &KvFormatSet {
         gqa: Some(layout.format()), ..Default::default()
     }, None).map_err(|e| e.to_string())?;
     Ok(layout)
 }
 
-pub(crate) fn parse_swa_kv(value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
+pub(crate) fn parse_swa_kv(family: &str, value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
     let swa = value.parse::<cuteafd_core::KvPrecision>().map_err(|e| e.to_string())?;
-    cuteafd_core::require_p3d_kv_serving("inkling2", &cuteafd_core::KvFormatSet {
+    cuteafd_core::require_p3d_kv_serving(family, &cuteafd_core::KvFormatSet {
         swa: Some(swa), ..Default::default()
     }, None).map_err(|e| e.to_string())?;
     cuteafd_loader::families::inkling2::execution::swa_layout(swa).map_err(|e| e.to_string())

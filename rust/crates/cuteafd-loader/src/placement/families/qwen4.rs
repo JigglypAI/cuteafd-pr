@@ -222,6 +222,8 @@ pub struct QwenSingle<'a> {
 
 impl<'a> QwenSingle<'a> {
     pub fn new(inputs: &'a QwenInputs<'a>) -> Result<Self, Refusal> {
+        cuteafd_core::require_p3d_row_serving("qwen4", inputs.admission.kv_format, None)
+            .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
         let admission = qwen_admission(&inputs.admission)
             .map_err(|error| Refusal::InvalidFact(format!("Qwen admission: {error}")))?;
         let page = QWEN_UNIT_ROWS as u64;
@@ -870,6 +872,8 @@ pub struct QwenDual<'a> {
 
 impl<'a> QwenDual<'a> {
     pub fn new(inputs: &'a QwenDualInputs<'a>) -> Result<Self, Refusal> {
+        cuteafd_core::require_p3d_row_serving("qwen4", inputs.admission.kv_format, None)
+            .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
         let a = &inputs.admission;
         let page = QWEN_UNIT_ROWS as u64;
         if a.layers <= 1 || a.layers > a.cfg.layers
