@@ -157,7 +157,7 @@ impl<'a> Hy4Programs<'a> {
         ensure!(!context_split || tp == 2, "Hy4-flash ContextSplit programs require TP2");
         let prefix = if tp == 1 { "hy4f" } else { "hy4f2" };
         // The engine serves BF16 and FP8 records; the K1 integer programs (K2 `hy4_mla` exports)
-        // load once cuteafd_core::HY4_K2_MLA_KV_SERVING flips with the integrated serving path.
+        // load once cuteafd_core::HY4_FLASH_K2_MLA_KV_SERVING flips with the integrated serving path.
         let kv = kv_format.float()?.program_tag();
         let load = |suffix: &str, ptrs: &[&str]| -> Result<Program<'a>> {
             let name = format!("{prefix}_{suffix}");

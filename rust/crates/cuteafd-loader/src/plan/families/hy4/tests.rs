@@ -552,6 +552,90 @@ pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::Pa
 }
 
 #[test]
+fn hy4_integer_plans_need_their_installed_record_programs() {
+    use crate::families::hy4::records::all_record_programs;
+    use crate::families::hy4_records::exported_manifest;
+    let exported_entries = |format| exported_manifest(&all_record_programs(format))["programs"].as_array().unwrap().clone();
+    use cuteafd_core::PhysicalKvLayout;
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::Original).unwrap();
+    let input = PlanInput::open_view(&selected).unwrap();
+    let plan = |gpus: usize, format: MlaKvLayout, programs: &[serde_json::Value]| {
+        std::fs::write(&manifest, serde_json::json!({"programs": programs}).to_string()).unwrap();
+        let mut host = crate::plan::testing::SimulatedHost::raptor();
+        host.gpu_count = gpus;
+        let mut layout = host.layout();
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.mla_kv = format;
+        let opts = PlanOptions { placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+            vision: crate::plan::MediaMode::Off, layout: Some(layout), ..Default::default() };
+        let report = input.plan(&opts).unwrap();
+        (report.placement_supported, format!("{:?}", report.hints))
+    };
+    for gpus in [1, 2] {
+        let attention = if gpus == 1 { "hy4_mla_dsa_decode" } else { "hy42_mla_dsa_decode" };
+        // BF16 and FP8 plan as before, whatever the manifest lists.
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
+            let (supported, hints) = plan(gpus, format, &[]);
+            assert!(supported, "{gpus} GPUs {format:?}: {hints}");
+        }
+        for &format in MlaKvLayout::ALL.iter().filter(|format| format.int().is_some()) {
+            let tag = format.program_tag();
+            let complete = exported_entries(format);
+            let (supported, hints) = plan(gpus, format, &complete);
+            assert!(supported, "{gpus} GPUs {format:?}: {hints}");
+            // Today's set (FP8 only), one reader missing, and that reader compiled for FP8.
+            let name = format!("{attention}_{tag}");
+            let without = complete.iter().filter(|entry| entry["name"] != name.as_str()).cloned().collect::<Vec<_>>();
+            let mut wrong = complete.clone();
+            wrong.iter_mut().find(|entry| entry["name"] == name.as_str()).unwrap()["geometry"]["kv_cache"] = "fp8".into();
+            for (programs, message) in [(exported_entries(MlaKvLayout::Fp8), "missing"), (without, "missing"),
+                (wrong, "was compiled for")] {
+                let (supported, hints) = plan(gpus, format, &programs);
+                assert!(!supported && hints.contains(&name) && hints.contains(message), "{gpus} GPUs {format:?}: {hints}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hy4_bf16_and_fp8_plans_reserve_nothing_for_integer_record_programs() {
+    use crate::families::hy4::records::all_record_programs;
+    use crate::families::hy4_records::exported_manifest;
+    let exported_entries = |format| exported_manifest(&all_record_programs(format))["programs"].as_array().unwrap().clone();
+    use cuteafd_core::PhysicalKvLayout;
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::Original).unwrap();
+    let input = PlanInput::open_view(&selected).unwrap();
+    // Every integer program, each claiming more scratch than any card has.
+    let mut integer = MlaKvLayout::ALL.iter().filter(|format| format.int().is_some())
+        .flat_map(|format| exported_entries(*format)).collect::<Vec<serde_json::Value>>();
+    assert_eq!(integer.len(), 40);
+    for entry in &mut integer {
+        entry["family"] = entry["name"].as_str().unwrap().split('_').next().unwrap().into();
+        entry["scratch_bytes_at_capacity"] = serde_json::json!({"scratch": 1u64 << 40});
+    }
+    let plan = |gpus: usize, format: MlaKvLayout, programs: &[serde_json::Value]| {
+        std::fs::write(&manifest, serde_json::json!({"programs": programs}).to_string()).unwrap();
+        let mut host = crate::plan::testing::SimulatedHost::raptor();
+        host.gpu_count = gpus;
+        let mut layout = host.layout();
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.mla_kv = format;
+        let opts = PlanOptions { placement: crate::plan::ExpertPlacement::from_spark_ranks(4),
+            vision: crate::plan::MediaMode::Off, layout: Some(layout), ..Default::default() };
+        let report = input.plan(&opts).unwrap();
+        assert!(report.placement_supported, "{gpus} GPUs {format:?}: {:?}", report.hints);
+        serde_json::to_string(&report.memory_layout.unwrap()).unwrap()
+    };
+    for gpus in [1, 2] {
+        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
+            assert_eq!(plan(gpus, format, &integer), plan(gpus, format, &[]), "{gpus} GPUs {format:?}");
+        }
+    }
+}
+
+#[test]
 fn hy4_compact_core_trellis_side_is_output_on_tp1_and_input_on_tp2() {
     use crate::formats::dense_trellis::TrellisSide;
     let dir = synthetic_hy4_snapshot(true, Some(8));

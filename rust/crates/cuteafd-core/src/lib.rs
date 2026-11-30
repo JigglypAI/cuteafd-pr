@@ -119,7 +119,7 @@ pub use kv_cache::{
     GqaPlaneKvLayout, GqaPlaneServingLayout, WindowedPlaneKvLayout, GqaRowKvLayout, GqaRowServingLayout, KvFormatError, KvFormatSet,
     KvPrecision, MimoKvLayout, MimoServingKvLayout, MlaKvFormat, MlaKvLayout, PhysicalKvLayout, MLA_FP8_SCALE_GROUP,
     MLA_LATENT_DIMS, MLA_ROPE_DIMS, DSPARK_RING_DIMS, DSPARK_RING_SCALE_GROUP, K2_MLA_KV_SERVING, require_p3c_kv_serving,
-    KIMI_K2_MLA_KV_SERVING, HY4_K2_MLA_KV_SERVING, require_p3d_row_serving, require_p3d_kv_serving,
+    KIMI_K2_MLA_KV_SERVING, HY4_K2_MLA_KV_SERVING, HY4_FLASH_K2_MLA_KV_SERVING, require_p3d_row_serving, require_p3d_kv_serving,
     geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity,
 };
 pub use kv_cache::{

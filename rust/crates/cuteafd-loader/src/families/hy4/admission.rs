@@ -447,6 +447,21 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     };
     let host_headroom = (8u64 << 30).max(host_total / 10);
 
+    let records = super::records::record_programs(
+        request.kv_format,
+        crate::families::hy4_records::RecordScope {
+            gpus,
+            context_split,
+            draft_tp: request.dfly2.then_some(if request.tp2_dflash { 2 } else { 1 }),
+        },
+    );
+    crate::families::hy4_records::require_installed("Hy4", request.manifest_path, &records)
+    .map_err(|error| {
+        refused(
+            format!("{error:#}"),
+            "Use a build that exports this record's Hy4 programs, or MLA_KV_CACHE=fp8 or bf16.",
+        )
+    })?;
     let index_topk = IndexTopkScratch::resolve(
         request.manifest_path,
         gpus,

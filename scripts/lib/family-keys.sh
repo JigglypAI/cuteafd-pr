@@ -32,7 +32,8 @@ release_reject_unused_keys() {
 # Kimi / Hy4 integer records (MLA, Kimi's MLA DFlash2 ring, Hy4-flash's SWA-512 ring),
 # are accepted here; run-family.sh then checks them with the plan's Rust resolver before
 # stopping any service, which refuses them until the build serves that lane
-# (cuteafd_core::K2_MLA_KV_SERVING, KIMI_K2_MLA_KV_SERVING, HY4_K2_MLA_KV_SERVING).
+# (cuteafd_core::K2_MLA_KV_SERVING, KIMI_K2_MLA_KV_SERVING, HY4_K2_MLA_KV_SERVING,
+# HY4_FLASH_K2_MLA_KV_SERVING).
 family_kv_caches() {
   local family="$1" checkpoint_family="${2:-$1}"
   case "$family" in

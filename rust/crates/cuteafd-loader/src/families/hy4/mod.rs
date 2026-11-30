@@ -6,6 +6,7 @@ pub mod config;
 pub mod draft;
 pub mod execution;
 pub mod graph_reserve;
+pub mod records;
 pub mod vision;
 pub mod weight_layout;
 
