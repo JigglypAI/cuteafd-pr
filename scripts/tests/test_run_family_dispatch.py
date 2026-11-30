@@ -3796,13 +3796,15 @@ def test_p3c_optin_records_launch_without_settings_only_hop(tmp_path, family, ke
 
 
 @pytest.mark.parametrize("family,keys", [
-    ("qwen4", "GQA_KV_CACHE=i8:i4\n"),
-    ("qwen3_5", "GQA_KV_CACHE=i4\n"),
-    ("qwen3_5", "DRAFT_KV_CACHE=i4\n"),
-    ("inkling2", "SWA_KV_CACHE=i8\n"),
-    ("inkling2_mini", "GQA_KV_CACHE=i8:i4\n"),
+    *((family, f"GQA_KV_CACHE={record}\n")
+      for family in ("qwen4", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3")
+      for record in ("i8", "i8:i4", "i4")),
     ("minimax_m3", "GQA_KV_CACHE=bf16\n"),
-    ("minimax_m3", "DRAFT_KV_CACHE=i8\n"),
+    *((family, "SWA_KV_CACHE=i8\n") for family in ("inkling2", "inkling2_mini")),
+    *((family, f"DRAFT_KV_CACHE={record}\n") for family, records in [
+        ("qwen3_5", ("fp8", "i8", "i4")), ("minimax_m3", ("fp8", "i8")),
+        ("inkling2", ("i8",)), ("inkling2_mini", ("i8",)),
+    ] for record in records),
 ])
 def test_p3d_unserved_records_refuse_before_restart(tmp_path, family, keys):
     configs = {
@@ -3819,8 +3821,11 @@ def test_p3d_unserved_records_refuse_before_restart(tmp_path, family, keys):
                                    "SPECULATOR=off\nVISION=off\nAUDIO=off\n" + topology + keys, restart=True)
     assert result.returncode == 2, result.stderr
     assert "needs K3/K4 integrated serving" in result.stderr and "nothing was stopped" in result.stderr
-    assert not any(line.startswith(("docker rm", "docker stop", "docker run -d"))
-                   for line in result.stderr.splitlines())
+    actions = result.stderr.splitlines()
+    assert any("--resolve-settings-only" in line and "/run/cuteafd-p3d-kv-check.config" in line for line in actions)
+    for line in actions:
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
 
 
 @pytest.mark.parametrize("family", ["step5", "muse_spark"])
