@@ -1,7 +1,7 @@
 //! Native TP1 execution geometry, 48-slot cache bank, and residual schedule for Inkling 2 Mini.
 use super::Inkling2MiniConfig;
 use cuteafd_core::GqaRowServingLayout;
-use crate::families::inkling2::{conv::ConvLayout, execution::{ResidualSite, SequenceLayout, RING_LAYOUT}};
+use crate::families::inkling2::{conv::ConvLayout, execution::{ResidualSite, SequenceLayout, RING_LAYOUT, validate_swa_format}};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
@@ -104,13 +104,18 @@ pub struct MiniUnitLayout {
     pub rows: usize,
     pub blocks: usize,
     pub kv_format: GqaRowServingLayout,
+    pub swa_format: GqaRowServingLayout,
     pub metadata: MiniMetadataLayout,
     pub buffers: BTreeMap<String, usize>,
 }
 
 impl MiniUnitLayout {
     pub fn with_format(cfg: &Inkling2MiniConfig, rows: usize, context: usize, kv_format: GqaRowServingLayout) -> Result<Self> {
-        Self::with_format_sequences(cfg, rows, context, kv_format, 1)
+        Self::with_formats(cfg, rows, context, kv_format, RING_LAYOUT)
+    }
+    pub fn with_formats(cfg: &Inkling2MiniConfig, rows: usize, context: usize,
+        kv_format: GqaRowServingLayout, swa_format: GqaRowServingLayout) -> Result<Self> {
+        Self::with_format_sequences(cfg, rows, context, kv_format, swa_format, 1)
     }
 
     fn with_format_sequences(
@@ -118,8 +123,10 @@ impl MiniUnitLayout {
         rows: usize,
         context: usize,
         kv_format: GqaRowServingLayout,
+        swa_format: GqaRowServingLayout,
         sequences: usize,
     ) -> Result<Self> {
+        validate_swa_format(swa_format)?;
         let t = &cfg.text;
         let lp = &cfg.loop_cfg;
         ensure!(
@@ -182,7 +189,6 @@ impl MiniUnitLayout {
             ("sinks", t.heads, 4),
             ("attended", q_width, 2),
             ("gated", q_width, 2),
-            ("kv_step", 2 * kv_width, 2),
             ("k_dynamic", t.kv_heads * t.sconv_kernel, 4),
             ("v_dynamic", t.kv_heads * t.sconv_kernel, 4),
         ] {
@@ -203,7 +209,9 @@ impl MiniUnitLayout {
         // Single contiguous device owner holding all 9 read-only per-unit metadata planes.
         buffers.insert("metadata".into(), metadata.bytes);
         buffers.insert("attention_scratch".into(), 64 * 32 * t.heads * (128 * 4 + 4));
-        buffers.insert("ring".into(), 1088 * RING_LAYOUT.record_bytes(t.kv_heads, t.head_dim));
+        let swa_record_bytes = swa_format.record_bytes(t.kv_heads, t.head_dim);
+        buffers.insert("kv_step".into(), rows.checked_mul(swa_record_bytes).context("Mini local KV step overflow")?);
+        buffers.insert("ring".into(), 1088 * swa_record_bytes);
         buffers.insert(
             "global_cache".into(),
             context
@@ -223,6 +231,7 @@ impl MiniUnitLayout {
             rows,
             blocks,
             kv_format,
+            swa_format,
             metadata,
             buffers,
         })
@@ -235,7 +244,11 @@ impl MiniUnitLayout {
         kv_format: GqaRowServingLayout,
         sequences: usize,
     ) -> Result<Self> {
-        let mut layout = Self::with_format_sequences(cfg, rows, context, kv_format, sequences)?;
+        Self::serving_formats(cfg, rows, context, kv_format, RING_LAYOUT, sequences)
+    }
+    pub fn serving_formats(cfg: &Inkling2MiniConfig, rows: usize, context: usize,
+        kv_format: GqaRowServingLayout, swa_format: GqaRowServingLayout, sequences: usize) -> Result<Self> {
+        let mut layout = Self::with_format_sequences(cfg, rows, context, kv_format, swa_format, sequences)?;
         for name in [
             "ring",
             "global_cache",
@@ -265,11 +278,15 @@ impl MiniUnitLayout {
         kv_format: GqaRowServingLayout,
         sequences: usize,
     ) -> Result<Self> {
+        Self::serving_decode_formats(cfg, decode_rows, context, kv_format, RING_LAYOUT, sequences)
+    }
+    pub fn serving_decode_formats(cfg: &Inkling2MiniConfig, decode_rows: usize, context: usize,
+        kv_format: GqaRowServingLayout, swa_format: GqaRowServingLayout, sequences: usize) -> Result<Self> {
         ensure!(
             (1..=MAX_DECODE_ROWS).contains(&decode_rows),
             "Inkling 2 Mini decode rows {decode_rows} outside 1..={MAX_DECODE_ROWS} export"
         );
-        let mut layout = Self::serving(cfg, decode_rows, context, kv_format, sequences)?;
+        let mut layout = Self::serving_formats(cfg, decode_rows, context, kv_format, swa_format, sequences)?;
         let cap = replay_capacity(decode_rows);
         layout
             .buffers
@@ -317,6 +334,8 @@ pub struct MiniCacheLayout {
     pub pool_pages: usize,
     pub page_bytes: usize,
     pub kv_format: GqaRowServingLayout,
+    pub swa_format: GqaRowServingLayout,
+    pub swa_records: Option<cuteafd_core::KvRecords>,
     /// The global slots' K|V rows.
     pub records: cuteafd_core::KvRecords,
     pub global_slots: Vec<usize>,
@@ -329,7 +348,8 @@ impl MiniCacheLayout {
     /// local rings and contiguous FP32 convolution lags in the marks, and the drafter records
     /// a snapshot retains. Distinct from Inkling 2 Small's.
     pub fn prefix_identity(&self, draft: Option<cuteafd_core::DraftRecords>) -> cuteafd_core::PrefixIdentity {
-        cuteafd_core::PrefixIdentity::new("inkling2_mini_swa_rings_conv_f32_v1", self.records).with_draft(draft)
+        let identity = cuteafd_core::PrefixIdentity::new("inkling2_mini_swa_rings_conv_f32_v1", self.records).with_draft(draft);
+        self.swa_records.map_or(identity, |records| identity.with_swa(records))
     }
 
     pub fn with_format(
@@ -338,6 +358,11 @@ impl MiniCacheLayout {
         pool_pages: usize,
         kv_format: GqaRowServingLayout,
     ) -> Result<Self> {
+        Self::with_formats(cfg, sequences, pool_pages, kv_format, RING_LAYOUT)
+    }
+    pub fn with_formats(cfg: &Inkling2MiniConfig, sequences: usize, pool_pages: usize,
+        kv_format: GqaRowServingLayout, swa_format: GqaRowServingLayout) -> Result<Self> {
+        validate_swa_format(swa_format)?;
         cfg.release_geometry()?;
         let t = &cfg.text;
         ensure!(
@@ -346,7 +371,7 @@ impl MiniCacheLayout {
         );
         let cache_slots = cfg.cache_slots();
         let slots = (0..cache_slots)
-            .map(|slot| SequenceLayout::new(t, cfg.cache_slot_is_local(slot), 1))
+            .map(|slot| SequenceLayout::with_swa(t, cfg.cache_slot_is_local(slot), 1, swa_format))
             .collect::<Result<Vec<_>>>()?;
         let mut sequence_bytes = 0usize;
         for slot in &slots {
@@ -385,9 +410,12 @@ impl MiniCacheLayout {
             pool_pages,
             page_bytes,
             kv_format,
+            swa_format,
+            swa_records: (swa_format != RING_LAYOUT).then(||
+                cuteafd_core::KvRecords::gqa_serving_rows(swa_format, t.kv_heads, t.head_dim)),
             records: cuteafd_core::KvRecords::gqa_serving_rows(kv_format, t.kv_heads, t.head_dim),
             global_slots,
-            ring_record_bytes: RING_LAYOUT.record_bytes(t.kv_heads, t.head_dim),
+            ring_record_bytes: swa_format.record_bytes(t.kv_heads, t.head_dim),
         })
     }
 
@@ -437,6 +465,28 @@ pub fn residual_site(cfg: &Inkling2MiniConfig, physical_layer: usize) -> Result<
 mod tests {
     use super::*;
     use crate::families::inkling2_mini::config::tests::release_config;
+
+    #[test]
+    fn mini_integer_swa_preserves_global_pages_and_changes_all_48_slot_marks() -> Result<()> {
+        use GqaRowServingLayout::*;
+        let cfg = Inkling2MiniConfig::from_hf(&release_config())?;
+        let legacy = MiniCacheLayout::with_format(&cfg, 3, 17, Fp8)?;
+        let integer = MiniCacheLayout::with_formats(&cfg, 3, 17, Fp8, I8)?;
+        assert_eq!(integer.page_bytes, legacy.page_bytes);
+        assert_eq!(integer.conv, legacy.conv);
+        assert_eq!((legacy.ring_record_bytes(), integer.ring_record_bytes()), (4096, 2144));
+        assert_eq!(integer.ring_stride_records(), legacy.ring_stride_records());
+        assert_eq!(legacy.sequence_bytes - integer.sequence_bytes,
+            legacy.ring_sequence_bytes - integer.ring_sequence_bytes);
+        assert_eq!(integer.slots.len(), 48);
+        assert_eq!(integer.prefix_identity(None).kv, legacy.prefix_identity(None).kv);
+        assert_ne!(integer.prefix_identity(None), legacy.prefix_identity(None));
+        assert_eq!(integer.prefix_identity(None).swa.unwrap().record_bytes(), Some(2144));
+        let unit = MiniUnitLayout::serving_formats(&cfg, 64, 1024, Fp8, I8, 3)?;
+        assert_eq!(unit.buffers["kv_step"], 64 * 2144);
+        assert!(MiniCacheLayout::with_formats(&cfg, 3, 17, Fp8, I4).is_err());
+        Ok(())
+    }
 
     #[test]
     fn integer_global_records_keep_mini_local_state_and_decode_workspace() -> Result<()> {

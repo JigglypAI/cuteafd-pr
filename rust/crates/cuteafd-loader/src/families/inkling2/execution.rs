@@ -4,8 +4,16 @@ use super::Inkling2Config;
 use cuteafd_core::GqaRowServingLayout;
 use anyhow::{ensure, Context, Result};
 
-/// Local SWA rings keep BF16 K and V of every head per row; `GQA_KV_CACHE` selects global KV only.
+/// Shipping SWA rings retain BF16; global GQA is selected independently.
 pub const RING_LAYOUT: GqaRowServingLayout = GqaRowServingLayout::Bf16;
+
+/// The frozen Inkling local attention exports only BF16 and i8. Selecting a
+/// global integer format never implicitly changes the local ring.
+pub fn validate_swa_format(format: GqaRowServingLayout) -> Result<()> {
+    ensure!(matches!(format, GqaRowServingLayout::Bf16 | GqaRowServingLayout::I8),
+        "Inkling native SWA ring supports only bf16 or i8");
+    Ok(())
+}
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +22,7 @@ pub struct UnitLayout {
     pub blocks: usize,
     pub head_parts: usize,
     pub kv_format: GqaRowServingLayout,
+    pub swa_format: GqaRowServingLayout,
     pub buffers: BTreeMap<String, usize>,
 }
 
@@ -31,6 +40,11 @@ impl UnitLayout {
     }
     pub fn with_head_parts(cfg: &Inkling2Config, rows: usize, context: usize,
         kv_format: GqaRowServingLayout, head_parts: usize) -> Result<Self> {
+        Self::with_formats(cfg, rows, context, kv_format, RING_LAYOUT, head_parts)
+    }
+    pub fn with_formats(cfg: &Inkling2Config, rows: usize, context: usize,
+        kv_format: GqaRowServingLayout, swa_format: GqaRowServingLayout, head_parts: usize) -> Result<Self> {
+        validate_swa_format(swa_format)?;
         ensure!(matches!(head_parts, 1 | 2), "Inkling unit head partition differs");
         ensure!((1..=4096).contains(&rows) && rows <= context && context <= cfg.max_position,
             "Inkling arithmetic rows/context outside checkpoint/export");
@@ -55,7 +69,7 @@ impl UnitLayout {
             ("q_bf16", 6144, 2), ("relative_source", 768, 2), ("relative_input", 48*64, 2), ("relative", 48 * 1024, 2),
             ("relative_f32", 48*1024, 4), ("conv_k", 1024, 4), ("conv_v", 1024, 4),
             ("gate", 6144, 4), ("sinks", 48, 4), ("attended", 6144, 2), ("gated", 6144, 2),
-            ("kv_step", 2048, 2), ("k_dynamic", 32, 4), ("v_dynamic", 32, 4),
+            ("k_dynamic", 32, 4), ("v_dynamic", 32, 4),
         ] {
             add(name, width / head_parts, bytes)?;
         }
@@ -66,7 +80,9 @@ impl UnitLayout {
             add(name, width, bytes)?;
         }
         buffers.insert("attention_scratch".into(), 64 * 32 * (cfg.heads / head_parts) * (128*4+4));
-        buffers.insert("ring".into(), 1088 * RING_LAYOUT.record_bytes(cfg.kv_heads / head_parts, cfg.head_dim));
+        let swa_record_bytes = swa_format.record_bytes(cfg.kv_heads / head_parts, cfg.head_dim);
+        buffers.insert("kv_step".into(), rows.checked_mul(swa_record_bytes).context("Inkling local KV step overflow")?);
+        buffers.insert("ring".into(), 1088 * swa_record_bytes);
         buffers.insert("global_cache".into(), context.div_ceil(64).checked_mul(64*kv_format.record_bytes(cfg.kv_heads / head_parts, cfg.head_dim)).context("Inkling cache overflow")?);
         buffers.insert("page_table".into(), context.div_ceil(64)*4);
         // Cold golden reuses one layer's four conv histories serially. Serving
@@ -75,7 +91,7 @@ impl UnitLayout {
             ("k_conv_history", 1024), ("v_conv_history", 1024)] {
             buffers.insert(name.into(), 3 * if width == 1024 { width / head_parts } else { width } * 4);
         }
-        Ok(Self { rows, blocks, head_parts, kv_format, buffers })
+        Ok(Self { rows, blocks, head_parts, kv_format, swa_format, buffers })
     }
     /// Serving binds per-layer state from the persistent request bank. Scratch
     /// must not also allocate cold-golden copies of those physical owners.
@@ -88,7 +104,11 @@ impl UnitLayout {
     }
     pub fn serving_head_parts(cfg: &Inkling2Config, rows: usize, context: usize, kv_format: GqaRowServingLayout,
         sequences: usize, head_parts: usize) -> Result<Self> {
-        let mut layout = Self::with_head_parts(cfg, rows, context, kv_format, head_parts)?;
+        Self::serving_formats(cfg, rows, context, kv_format, RING_LAYOUT, sequences, head_parts)
+    }
+    pub fn serving_formats(cfg: &Inkling2Config, rows: usize, context: usize, kv_format: GqaRowServingLayout,
+        swa_format: GqaRowServingLayout, sequences: usize, head_parts: usize) -> Result<Self> {
+        let mut layout = Self::with_formats(cfg, rows, context, kv_format, swa_format, head_parts)?;
         layout.buffers.insert("page_table".into(), sequences.checked_mul(context.div_ceil(64)*4)
             .context("Inkling request table bank overflow")?);
         for name in ["ring", "global_cache", "attn_conv_history", "mlp_conv_history",
@@ -104,8 +124,12 @@ impl UnitLayout {
 
     pub fn serving_decode_rows(cfg: &Inkling2Config, decode_rows: usize, context: usize, kv_format: GqaRowServingLayout,
         sequences: usize, head_parts: usize) -> Result<Self> {
+        Self::serving_decode_formats(cfg, decode_rows, context, kv_format, RING_LAYOUT, sequences, head_parts)
+    }
+    pub fn serving_decode_formats(cfg: &Inkling2Config, decode_rows: usize, context: usize,
+        kv_format: GqaRowServingLayout, swa_format: GqaRowServingLayout, sequences: usize, head_parts: usize) -> Result<Self> {
         ensure!((1..=128).contains(&decode_rows), "Inkling decode rows {decode_rows} outside 1..=128 export");
-        let mut layout = Self::serving_head_parts(cfg, decode_rows, context, kv_format, sequences, head_parts)?;
+        let mut layout = Self::serving_formats(cfg, decode_rows, context, kv_format, swa_format, sequences, head_parts)?;
         let cap = replay_capacity(decode_rows);
         layout.buffers.insert("attention_scratch".into(), cap * 32 * (cfg.heads / head_parts) * (128*4+4));
         // Immutable +0 operand preserves the exact eager accumulation, even for -0.
@@ -133,8 +157,8 @@ impl UnitLayout {
     }
 }
 
-/// Byte layout of one layer's exact per-sequence mark. KV records are BF16;
-/// convolution histories preserve the native producers' FP32 inputs.
+/// Byte layout of one layer's exact per-sequence mark. The local ring uses
+/// the selected native SWA record; FIR histories preserve FP32 inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SequenceLayout {
     pub ring_rows: usize,
@@ -147,6 +171,13 @@ impl SequenceLayout {
     /// `kv_parts` splits KV heads only. Hidden-stream convolution inputs are
     /// replicated under both head and context splitting.
     pub fn new(cfg: &Inkling2Config, local: bool, kv_parts: usize) -> Result<Self> {
+        Self::with_swa(cfg, local, kv_parts, RING_LAYOUT)
+    }
+    pub fn with_swa(cfg: &Inkling2Config, local: bool, kv_parts: usize,
+        swa_format: GqaRowServingLayout) -> Result<Self> {
+        validate_swa_format(swa_format)?;
+        ensure!(swa_format == RING_LAYOUT || (cfg.kv_heads, cfg.head_dim) == (8, 128),
+            "Inkling native integer SWA requires released KV head geometry");
         ensure!(matches!(kv_parts, 1 | 2) && cfg.kv_heads > 0
             && cfg.kv_heads % kv_parts == 0 && cfg.head_dim > 0 && cfg.hidden > 0
             && cfg.sconv_kernel > 1, "Inkling sequence state geometry");
@@ -160,7 +191,7 @@ impl SequenceLayout {
         let mut fields = BTreeMap::new();
         let mut bytes = 0usize;
         for (name, rows, width, element) in [
-            ("ring", ring_rows, kv_width, 4),
+            ("ring", ring_rows, swa_format.record_bytes(cfg.kv_heads / kv_parts, cfg.head_dim), 1),
             ("k_conv_history", lags, kv_width, 4),
             ("v_conv_history", lags, kv_width, 4),
             ("attn_conv_history", lags, cfg.hidden, 4),
@@ -195,6 +226,10 @@ pub struct CacheLayout {
     pub page_bytes: usize,
     pub head_parts: usize,
     pub kv_format: GqaRowServingLayout,
+    pub swa_format: GqaRowServingLayout,
+    /// Integer ring identity independent of global KV; None preserves the
+    /// original schema's fixed BF16 ring identity.
+    pub swa_records: Option<cuteafd_core::KvRecords>,
     /// The global layers' K|V rows over every KV head of the model.
     pub records: cuteafd_core::KvRecords,
     pub global_layers: Vec<usize>,
@@ -210,10 +245,15 @@ impl CacheLayout {
     }
     pub fn with_head_parts(cfg: &Inkling2Config, sequences: usize, pool_pages: usize,
         kv_format: GqaRowServingLayout, head_parts: usize) -> Result<Self> {
+        Self::with_formats(cfg, sequences, pool_pages, kv_format, RING_LAYOUT, head_parts)
+    }
+    pub fn with_formats(cfg: &Inkling2Config, sequences: usize, pool_pages: usize,
+        kv_format: GqaRowServingLayout, swa_format: GqaRowServingLayout, head_parts: usize) -> Result<Self> {
+        validate_swa_format(swa_format)?;
         ensure!(matches!(head_parts, 1 | 2), "Inkling cache head partition differs");
         ensure!(sequences > 0 && sequences <= i32::MAX as usize && pool_pages > 0
             && pool_pages <= i32::MAX as usize && cfg.layers == cfg.local.len(), "Inkling cache capacity");
-        let layers = cfg.local.iter().map(|&local| SequenceLayout::new(cfg, local, head_parts))
+        let layers = cfg.local.iter().map(|&local| SequenceLayout::with_swa(cfg, local, head_parts, swa_format))
             .collect::<Result<Vec<_>>>()?;
         let mut sequence_bytes = 0usize;
         for layer in &layers {
@@ -231,9 +271,11 @@ impl CacheLayout {
         }).collect::<Result<Vec<_>>>()?;
         let conv = super::conv::ConvLayout::new(sequences, cfg.layers, cfg.hidden, (cfg.kv_heads / head_parts) * cfg.head_dim)?;
         ensure!(sequence_bytes == ring_sequence_bytes + conv.slot_stride*4, "Inkling serialized state inventory differs");
-        let ring_record_bytes = RING_LAYOUT.record_bytes(cfg.kv_heads / head_parts, cfg.head_dim);
+        let ring_record_bytes = swa_format.record_bytes(cfg.kv_heads / head_parts, cfg.head_dim);
+        let swa_records = (swa_format != RING_LAYOUT).then(||
+            cuteafd_core::KvRecords::gqa_serving_rows(swa_format, cfg.kv_heads, cfg.head_dim));
         Ok(Self { layers, sequence_bytes, ring_sequence_bytes, ring_offsets, conv,
-            sequences, pool_pages, page_bytes, head_parts, kv_format,
+            sequences, pool_pages, page_bytes, head_parts, kv_format, swa_format, swa_records,
             records: cuteafd_core::KvRecords::gqa_serving_rows(kv_format, cfg.kv_heads, cfg.head_dim), global_layers, ring_record_bytes })
     }
     /// Prefix-cache identity of a snapshot over `ranks` banks of this layout: the global
@@ -244,7 +286,8 @@ impl CacheLayout {
         use cuteafd_core::KvSplit;
         let split = if ranks <= 1 { KvSplit::Whole } else if self.head_parts > 1 { KvSplit::Heads { ranks } }
             else { KvSplit::Layers { ranks } };
-        cuteafd_core::PrefixIdentity::new("inkling2_swa_rings_conv_f32_v1", self.records).with_draft(draft).with_split(split)
+        let identity = cuteafd_core::PrefixIdentity::new("inkling2_swa_rings_conv_f32_v1", self.records).with_draft(draft).with_split(split);
+        self.swa_records.map_or(identity, |records| identity.with_swa(records))
     }
     pub fn ring_record_bytes(&self) -> usize { self.ring_record_bytes }
     pub fn ring_stride_records(&self) -> usize { self.ring_sequence_bytes / self.ring_record_bytes() }
@@ -328,6 +371,34 @@ mod tests {
     fn cfg() -> Inkling2Config {
         Inkling2Config::from_hf(&serde_json::from_str(include_str!("fixtures/config.json")).unwrap()).unwrap()
     }
+    #[test]
+    fn independent_integer_swa_ring_and_mark_identity() -> Result<()> {
+        use GqaRowServingLayout::*;
+        let cfg = cfg();
+        for parts in [1, 2] {
+            let legacy = CacheLayout::with_head_parts(&cfg, 3, 17, Fp8, parts)?;
+            let integer = CacheLayout::with_formats(&cfg, 3, 17, Fp8, I8, parts)?;
+            assert_eq!(integer.page_bytes, legacy.page_bytes);
+            assert_eq!(integer.conv, legacy.conv);
+            assert_eq!(legacy.ring_record_bytes(), 4096 / parts);
+            assert_eq!(integer.ring_record_bytes(), if parts == 1 { 2144 } else { 1072 });
+            assert_eq!(integer.ring_stride_records(), legacy.ring_stride_records());
+            assert_eq!(legacy.sequence_bytes - integer.sequence_bytes,
+                legacy.ring_sequence_bytes - integer.ring_sequence_bytes);
+            assert_eq!(integer.prefix_identity(parts, None).kv, legacy.prefix_identity(parts, None).kv);
+            assert_ne!(integer.prefix_identity(parts, None), legacy.prefix_identity(parts, None));
+            assert_eq!(legacy.prefix_identity(parts, None).swa, None);
+            assert_eq!(integer.prefix_identity(parts, None).swa.unwrap().record_bytes(), Some(2144));
+            let unit = UnitLayout::serving_formats(&cfg, 64, 1024, Fp8, I8, 3, parts)?;
+            assert_eq!(unit.buffers["kv_step"], 64 * integer.ring_record_bytes());
+            assert!(!unit.buffers.contains_key("ring"));
+        }
+        for unsupported in [Fp8, I8I4, I4] {
+            assert!(CacheLayout::with_formats(&cfg, 3, 17, Fp8, unsupported, 1).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn fp8_records_charge_payload_and_head_scales_once() -> Result<()> {
         let cfg = cfg();
