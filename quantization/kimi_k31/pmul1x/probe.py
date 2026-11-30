@@ -78,13 +78,12 @@ def checkpoint_slice(snapshot, weights, name, rows, columns):
         return shard.get_slice(name)[rows, columns].contiguous()
 
 
-def encode_probe(target, ref):
+def encode_probe(target, ref, table):
     # Greedy fixture search only. Tail-biting decode defines the final weights,
     # including the first four pair windows that take history from the ring end.
     k, n = target.shape
     tiles = target.reshape(k // 16, 16, n // 16, 16).permute(0, 2, 1, 3).reshape(-1, 256)
     pairs = tiles[:, ref.tile_perm()].reshape(-1, 128, 2)
-    table = ref.codebook(torch.arange(1 << 20), CODEBOOK)
     states = torch.zeros(len(tiles), dtype=torch.long)
     steps = torch.arange(16)
     symbols = torch.empty(len(tiles), 128, dtype=torch.long)
@@ -132,8 +131,11 @@ def source_probe(w, ref):
     h = ref.hadamard()
     left = h @ (normalized / sv).reshape(-1, 128, n)
     target = (left.reshape(k, -1, 128) @ h).reshape(k, n)
-    raw = torch.from_numpy(encode_probe(target, ref))
-    grid = ref.decode_tiles(raw, 2, CODEBOOK).reshape(k // 16, n // 16, 16, 16)
+    table = ref.codebook(torch.arange(1 << 20), CODEBOOK)
+    # Split along whole input tile rows to bound CPU encoding and oracle memory.
+    raw = torch.cat([torch.from_numpy(encode_probe(block, ref, table)) for block in target.split(128)])
+    grid = torch.cat([ref.decode_tiles(block, 2, CODEBOOK) for block in raw.split(512)])
+    grid = grid.reshape(k // 16, n // 16, 16, 16)
     decoded = ref.reconstruct(grid.permute(0, 2, 1, 3).reshape(k, n), su, sv)
     return raw, su, sv, decoded, dict(kind="greedy MXFP4 source slice")
 
@@ -423,7 +425,7 @@ def main():
         p.add_argument("--output", type=Path, required=True)
         if name == "source":
             p.add_argument("--inputs", type=int, choices=(128, 256, 3072, 3584), default=256)
-            p.add_argument("--outputs", type=int, choices=(128, 256, 3584), default=128)
+            p.add_argument("--outputs", type=int, choices=(128, 256, 3072, 3584), default=128)
         if name == "release":
             p.add_argument("--release", type=Path, required=True)
             p.add_argument("--release-manifest", type=Path, required=True)
