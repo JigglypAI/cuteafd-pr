@@ -66,7 +66,8 @@ idle_alert_cooldown_mins = 60
 [summarizer]
 # Fast non-reasoning condenser for titles, comms, and Swarm Pulse (content-hash cached in SQLite).
 # Routing order: anthropic/claude-haiku-5.5 -> openai/gpt-6-luna -> deepseek/deepseek-v4.1-flash-1017
-# (all via OpenRouter using the dedicated PeerSwarm key ~/.ssh/open-router-peerswarm.apikey) ->
+# (all via OpenRouter using the dedicated PeerSwarm key ~/.ssh/open-router-peerswarm.apikey, which has
+# Anthropic, OpenAI, and Google AI Studio BYOK providers connected) ->
 # direct api.deepseek.com deepseek-flash. General project clients use ~/.ssh/open-router-general.apikey.
 # The dedicated OpenRouter key's settings decide the provider/data policy; PeerSwarm adds no data_collection limit to its requests.
 enabled = true
@@ -91,6 +92,44 @@ api_key_file = "~/.ssh/open-router-peerswarm.apikey"
 api_base = "https://api.deepseek.com"
 model = "deepseek-flash" # Direct API alias; currently V4.1 Flash 1017 (no snapshot ID exposed).
 api_key_file = "~/.config/cuteafd/secrets/deepseek.key"
+
+[ocr]
+# Alibaba OpenCodeReview (`ocr`) preferential harness for `--kind code` cross-vendor reviews.
+# Uses OpenRouter BYOK gift credits (~/.ssh/open-router-peerswarm.apikey, with Google AI Studio,
+# Anthropic, and OpenAI connected). Preserves each reviewer peer's vendor/model tier without ever
+# silently swapping vendors: if one vendor's API credits fail, only that vendor enters cooldown and
+# its reviews immediately fall back to the normal peer-agent coordinator flow.
+# Toggle live from Dashboard -> Work -> Reviews ("OpenReview" switch) or `peerswarm review ocr on|off`.
+enabled = true
+binary = "/home/tj/.local/bin/ocr"
+api_base = "https://openrouter.ai/api/v1"
+protocol = "openai"
+api_key_env = ""
+api_key_file = "~/.ssh/open-router-peerswarm.apikey"
+default_effort = "medium"
+max_concurrent = 2
+subtask_concurrency = 4
+timeout_mins = 12
+http_timeout_secs = 300
+include_analysis = true
+billing_cooldown_secs = 1800
+transient_cooldown_secs = 300
+extra_repos = ["peerswarm"]
+
+[ocr.vendors.google]
+fast = { model = "google/gemini-4-neon", reasoning_effort = "medium", ocr_effort = "low" }
+standard = { model = "google/gemini-4-neon", reasoning_effort = "high", ocr_effort = "medium" }
+premium = { model = "google/gemini-4-neon", reasoning_effort = "xhigh", ocr_effort = "high" }
+
+[ocr.vendors.anthropic]
+fast = { model = "anthropic/claude-sonnet-5.5", reasoning_effort = "medium", ocr_effort = "low" }
+standard = { model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium" }
+premium = { model = "anthropic/claude-fable-5.2", reasoning_effort = "high", ocr_effort = "high" }
+
+[ocr.vendors.openai]
+fast = { model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }
+standard = { model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effort = "medium" }
+premium = { model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effort = "high" }
 
 [github]
 enabled = true
