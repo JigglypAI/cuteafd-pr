@@ -767,10 +767,10 @@ def export_exl3(extra, output):
         from b12x.moe._shared.kernels.w4a16 import mixed_trellis4
         luts.append(mixed_trellis4)
     with cpu_trellis_luts(tuple(luts), torch.device("cpu")):
-        _export_exl3(extra, output)
+        _export_exl3(extra, output, tuple(torch.cuda.get_device_capability()))
 
 
-def _export_exl3(extra, output):
+def _export_exl3(extra, output, compute=None):
     import package_exl3_aot as package
     from export_b12x_exl3_aot import export
     geometry = extra[extra.index("--geometry") + 1]
@@ -833,11 +833,15 @@ def _export_exl3(extra, output):
                 stages = package.ws_input_stages(geometry, role, width, rows, **compact_kw)
                 if stages is not None:
                     options["ws_input_stages"] = stages
-                if package.ws_dynamic_tiles(geometry, role, width, rows, **compact_kw):
-                    options["ws_dynamic_tiles"] = True
-                policy_tile = package.ws_tile(geometry, role, width, rows, **compact_kw)
-                if policy_tile is not None:
-                    options["tile"] = policy_tile
+                if hasattr(package, "ws_tiling_options"):
+                    options.update(package.ws_tiling_options(
+                        geometry, role, profile, width, rows, bits, codebook, compute, **compact_kw))
+                else:
+                    if package.ws_dynamic_tiles(geometry, role, width, rows, **compact_kw):
+                        options["ws_dynamic_tiles"] = True
+                    policy_tile = package.ws_tile(geometry, role, width, rows, **compact_kw)
+                    if policy_tile is not None:
+                        options["tile"] = policy_tile
             elif (len(bits) == 2 and tile is None and hasattr(package, "fused_input_rotation")
                   and package.fused_input_rotation(geometry, role, width, rows)):
                 options["fused_input_rotation"] = True

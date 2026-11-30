@@ -768,6 +768,24 @@ def ws_tile(geometry: str, role: str, width: int, capacity: int, *,
     return TILE_384
 
 
+def ws_tiling_options(geometry: str, role: str, profile: str, width: int, capacity: int,
+                      bits: tuple[int, ...] | list[int], codebook: str, compute: tuple[int, int] | None, *,
+                      compact: bool = False, requested: tuple[int, ...] | None = None) -> dict:
+    # HY Flash selects the nearest fitting ordinary export. The SM121 m4096
+    # cell serves 2753..4096-row units; smaller units have separate exports.
+    if (geometry == 'hy4f' and role == 'spark' and profile == 'tp4-width384'
+            and capacity == 4096 and compute == (12, 1) and codebook == 'mul1'
+            and tuple(bits) == (4, 5) and not compact):
+        return {'tile': requested or (64, 192, 64, 256), 'ws_dynamic_tiles': True}
+    options = {}
+    if ws_dynamic_tiles(geometry, role, width, capacity, compact=compact):
+        options['ws_dynamic_tiles'] = True
+    tile = requested or ws_tile(geometry, role, width, capacity, compact=compact)
+    if tile is not None:
+        options['tile'] = tile
+    return options
+
+
 # Decode-schedule variants: a capacity directory m<capacity>-<name> beside the
 # default m<capacity>, exported with per-capacity options (bit-identical; the
 # worker's --exl3-schedule NAME selects it). gb10 is the DGX Spark schedule of
@@ -1254,17 +1272,9 @@ def build(args: argparse.Namespace) -> None:
                     if (stages := ws_input_stages(geometry, args.role, width, capacity,
                                                  compact=compact_ws)) is not None:
                         options['ws_input_stages'] = stages
-                    if ws_dynamic_tiles(geometry, args.role, width, capacity, compact=compact_ws):
-                        options['ws_dynamic_tiles'] = True
-                    if (policy_tile := ws_tile(geometry, args.role, width, capacity,
-                                              compact=compact_ws)) is not None and requested is None:
-                        options['tile'] = policy_tile
-                    # HY Flash's GB10 TP4 K4 prefill, BF16 ingress. The real
-                    # 581-row remainder also runs inside this 4096-row export.
-                    if (geometry == 'hy4f' and profile == 'tp4-width384'
-                            and expected_compute == (12, 1) and tuple(args.bits) == (4, 5)
-                            and capacity == 4096 and requested is None):
-                        options.update(tile=(64, 192, 64, 256), ws_dynamic_tiles=True)
+                    options.update(ws_tiling_options(
+                        geometry, args.role, profile, width, capacity, args.bits, codebook,
+                        expected_compute, compact=compact_ws, requested=requested))
                 elif len(args.bits) == 2 and token_major_rotation(geometry, capacity, args.role):
                     options['token_major_rotation'] = True
                 if (limit := swiglu_limit(geometry)) != 10.0:

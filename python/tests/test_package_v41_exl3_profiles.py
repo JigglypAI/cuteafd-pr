@@ -147,11 +147,11 @@ class PackageProfileTests(unittest.TestCase):
 
     def build_fixture(self, root, role, bits, require=(), tiles=(), geometry='dsv4p',
                       capacities=(1, 80), compact=False, profiles=(), segments=False,
-                      codebook='mcg'):
+                      codebook='mcg', loopback=False):
         args = argparse.Namespace(
             output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
-            require_layout=list(require), tile=list(tiles),
+            require_layout=list(require), tile=list(tiles), loopback=loopback,
             compact_companions=compact, profile=list(profiles), codebook=codebook,
             cxx='unused-cxx', cuda_include=root, cuda_libdir=root,
             cuda_driver=root / 'libcuda.so', runtime=root / 'libcute_dsl_runtime.so')
@@ -160,7 +160,7 @@ class PackageProfileTests(unittest.TestCase):
         pinned.REVISION = 'fixture-revision'
         exporter = ModuleType('export_b12x_exl3_aot')
         torch = ModuleType('torch')
-        compute = [12, 1 if role == 'spark' else 0]
+        compute = [12, 1 if role == 'spark' and not loopback else 0]
         torch.cuda = SimpleNamespace(
             get_device_properties=Mock(return_value=SimpleNamespace(
                 major=compute[0], minor=compute[1], multi_processor_count=48)),
@@ -195,6 +195,8 @@ class PackageProfileTests(unittest.TestCase):
                                                 'wire_input', 'ws_input_stages', 'ws_dynamic_tiles', 'activation',
                                                 'row_addresses', 'codebook'},
                                  'unexpected option consumed by the fake export')
+            if 'activation' in options:
+                meta['activation'] = options['activation']
             if 'codebook' in options:
                 self.assertEqual(options['codebook'], 'mul1')
                 meta['codebook'] = options['codebook']
@@ -1595,6 +1597,35 @@ class PackageProfileTests(unittest.TestCase):
             (mul1_out / 'manifest.json').write_text(json.dumps(mul1_manifest))
             with self.assertRaisesRegex(ValueError, 'variant codebook mismatch'):
                 package.verify(mul1_out)
+
+    def test_hy4f_m4096_exact_export_scope(self):
+        for family, role, profile, bits, loopback, tiles, expected in (
+            ('hy4f', 'spark', 'tp4-width384', (4, 5), False, (), (64, 192, 64, 256)),
+            ('hy4f', 'spark', 'tp4-width384', (4, 5), False,
+             ('tp4-width384=4096:64,128,64,128',), (64, 128, 64, 128)),
+            ('hy4f', 'spark', 'tp4-width384', (4, 5), True, (), None),
+            ('hy4f', 'spark', 'tp4-width384', (3, 4), False, (), None),
+            ('hy4f', 'spark', 'tp5-width384', (4, 5), False, (), None),
+            ('hy4f', 'coordinator', 'rtx-tp1', (4, 5), False, (), None),
+            ('hy4', 'spark', 'tp4-width512', (4, 5), False, (), None),
+            ('ernie55f', 'spark', 'tp4-width512', (4, 5), False, (), None),
+        ):
+            with (self.subTest(family=family, profile=profile, bits=bits, loopback=loopback, tiles=tiles),
+                  tempfile.TemporaryDirectory() as root):
+                _, _, calls, _ = self.build_fixture(Path(root), role, bits, tiles=tiles,
+                    geometry=family, capacities=(1024, 2752, 4096), profiles=(profile,),
+                    segments=True, codebook='mul1', loopback=loopback)
+                for call in calls:
+                    width, cap = call.args[1], call.args[3]
+                    if call.kwargs.get('row_addresses'):
+                        self.assertFalse(call.kwargs.get('ws_dynamic_tiles', False))
+                    elif cap == 4096 and expected:
+                        self.assertEqual(call.kwargs['tile'], expected)
+                        self.assertTrue(call.kwargs['ws_dynamic_tiles'])
+                    else:
+                        self.assertEqual(call.kwargs.get('tile'), package.ws_tile(family, role, width, cap))
+                        self.assertEqual(call.kwargs.get('ws_dynamic_tiles', False),
+                                         package.ws_dynamic_tiles(family, role, width, cap))
 
     def test_hy4f_geometry_profiles_and_mul1_only_contract(self):
         self.assertEqual(package.GEOMETRIES['hy4f'], (1536, 1536, 512, 16))

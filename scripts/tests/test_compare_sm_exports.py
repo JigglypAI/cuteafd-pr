@@ -1038,18 +1038,20 @@ def test_cpu_lut_override_covers_all_bindings_and_restores_on_error():
     ("glm", False, "coordinator", (4, 5)), ("glm", False, "coordinator", (3, 4)),
     ("glmf", False, "spark", (3, 4)), ("glmf", False, "coordinator", (3, 4)),
     ("glmf", False, "coordinator", (4, 5)),
+    ("hy4f", False, "spark", (4, 5)),
 ])
 def test_gate_options_match_real_package(tmp_path, monkeypatch, geometry, compact, role, bits):
     fixture = compare_sm.load_file(
         "gate_package_fixture", ROOT / "python/tests/test_package_v41_exl3_profiles.py")
     package = fixture.package
     # Compare decode and prefill options against the real packager.
+    codebook = "mul1" if geometry == "hy4f" else "mcg"
     capacities = (1, 80, 256, 1024, 2752, 4096)
     build_root = tmp_path / "build-fixture"
     build_root.mkdir()
     _, _, calls, _ = fixture.PackageProfileTests().build_fixture(
         build_root, role, bits, geometry=geometry,
-        capacities=capacities, compact=compact, segments=True,
+        capacities=capacities, compact=compact, segments=True, codebook=codebook,
         profiles=() if compact else tuple(p[0] for p in package.profiles_for_role(role, geometry)))
     expected = [(call.args[1], call.args[3], call.kwargs) for call in calls
                 if bool(call.kwargs.get("compact_weights")) == compact]
@@ -1062,10 +1064,17 @@ def test_gate_options_match_real_package(tmp_path, monkeypatch, geometry, compac
     monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=record_export))
     args = ["--geometry", geometry, "--bits", ",".join(map(str, bits)), "--role", role,
             "--capacities", ",".join(map(str, capacities))]
+    if codebook == "mul1":
+        args.extend(["--codebook", codebook])
     if compact:
         args.append("--compact-companions")
-    compare_sm._export_exl3(args, tmp_path / "gate")
+    compare_sm._export_exl3(args, tmp_path / "gate", (12, 1) if role == "spark" else (12, 0))
     assert recorded
+    if geometry == "hy4f":
+        m4096 = {values[0].parent.name: options for values, options in recorded if values[0].name == "m4096"}
+        assert m4096["tp4-width384"]["tile"] == (64, 192, 64, 256)
+        assert m4096["tp4-width384"]["ws_dynamic_tiles"]
+        assert "ws_dynamic_tiles" not in m4096["tp5-width384"]
     if geometry == "glmf" and role == "spark" and not compact:
         assert any(str(values[0]).endswith("m1-gb10") for values, _ in recorded)
         assert any(options.get("decode_schedule") == "gb10" for _, options in recorded)
