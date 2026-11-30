@@ -32,7 +32,8 @@ ALLOWED = {
     # also deletes idle target/ dirs under every watch path, so never repoint a
     # serving Spark's entry at peerswarm.state; drop these lines only once Council #36
     # Phase E has emptied the old trees.
-    "peerswarm.toml": ['extra_paths = ["~/.cache/cuteafd/builds"]', 'watch_paths = ["~/.cache/cuteafd/builds"]'],
+    "peerswarm.toml": ['extra_paths = ["~/.cache/cuteafd/builds"]', 'watch_paths = ["~/.cache/cuteafd/builds"]',
+                       'watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]'],
     # --recreate retires a stopped pre-move container that still mounts its old /wip
     # root (78 on cassowary on 2026-11-30); everything else refuses that root.
     "wip.sh": ['"$(realpath -m -- "$HOME/.cache/cuteafd/builds")"/?*)',

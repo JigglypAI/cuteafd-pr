@@ -68,7 +68,7 @@ idle_alert_cooldown_mins = 60
 # Routing order: anthropic/claude-haiku-5.5 -> openai/gpt-6-luna -> deepseek/deepseek-v4.1-flash-1017
 # (all via OpenRouter using the dedicated PeerSwarm key ~/.ssh/open-router-peerswarm.apikey) ->
 # direct api.deepseek.com deepseek-flash. General project clients use ~/.ssh/open-router-general.apikey.
-# Account-level provider/BYOK preferences select the backend; PeerSwarm requests deny provider data collection.
+# The dedicated OpenRouter key's settings decide the provider/data policy; PeerSwarm adds no data_collection limit to its requests.
 enabled = true
 api_base = "https://openrouter.ai/api/v1"
 model = "anthropic/claude-haiku-5.5"
@@ -269,17 +269,17 @@ fallback = ["rhea", "moa"]
 [[remote_hosts]]
 host = "maxq"
 role = "quant-and-cpu-gate"
-watch_paths = ["~/.cache/cuteafd/builds"]
+watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
 host = "kakapo"
 role = "lan-build-seed"
-watch_paths = ["~/.cache/cuteafd/builds"]
+watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
 host = "cassowary"
 role = "lan-build-seed"
-watch_paths = ["~/.cache/cuteafd/builds"]
+watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
 host = "ostrich"
