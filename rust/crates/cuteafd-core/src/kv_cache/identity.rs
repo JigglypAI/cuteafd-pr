@@ -316,7 +316,23 @@ mod tests {
             all.extend([KvRecords::gqa_page_planes(l, 4, 128), KvRecords::gqa_page_planes(l, 2, 128)]);
         }
         for &l in MimoKvLayout::ALL { all.extend([KvRecords::mimo(l, 8, 192, 128), KvRecords::mimo(l, 4, 192, 128)]); }
+        for layout in GqaPlaneIntKvLayout::ALL {
+            all.push(KvRecords::GqaIntPlanes { layout, kv_heads: 8, head_dim: 128 });
+        }
+        for layout in GqaRowIntKvLayout::ALL {
+            all.push(KvRecords::GqaIntRows { layout, kv_heads: 8, head_dim: 128 });
+            all.push(KvRecords::MimoInt { layout, kv_heads: 4, k_dim: 192, v_dim: 128 });
+        }
         all
+    }
+
+    #[test]
+    fn legacy_and_native_mimo_i8_records_have_distinct_names() {
+        let legacy = KvRecords::mimo(MimoKvLayout::I8, 4, 192, 128).to_string();
+        let native = KvRecords::mimo_serving(MimoServingKvLayout::Integer(GqaRowIntKvLayout::I8), 4, 192, 128).to_string();
+        assert_ne!(legacy, native, "signed and asymmetric MiMo I8 records must never share a prefix key");
+        assert_eq!(legacy, "mimo-int8-v1[4x192+128]");
+        assert_eq!(native, "mimo-i8-v1[4x192+128]");
     }
 
     #[test]
