@@ -60,6 +60,18 @@ impl KvLayout {
         (name, Self::Fp8)
     }
 
+    /// Exact candidate target programs. The FP8 serving inventory must not
+    /// include these merely because it shares a manifest with K3 worklists.
+    pub fn integer_export(name: &str) -> bool {
+        let (stem, wide) = name.strip_suffix("_m128").map_or((name, false), |stem| (stem, true));
+        let (base, record) = Self::split_export_name(stem);
+        if record == Self::Fp8 { return false; }
+        matches!((base, wide),
+            ("minimax_kv_pack" | "minimax_kv_pack_h2" |
+             "minimax_attention_extend" | "minimax_attention_extend_h32", false)
+            | ("minimax_attention_decode" | "minimax_attention_decode_h32", _))
+    }
+
     pub const fn suffix(self) -> &'static str {
         match self { Self::Fp8 => "", Self::Integer(layout) => layout.program_suffix() }
     }
@@ -817,6 +829,22 @@ mod tests {
         }
         println!("validated {total} installed stems; MiniMax: 20 EXLR8 dense/quant, 12 MSA, 10 Producer, 4 Forward, 1 Wire, 1 gather");
         Ok(())
+    }
+
+    #[test]
+    fn integer_candidate_inventory_has_exact_native_names_only() {
+        for record in GqaPlaneIntKvLayout::ALL {
+            for base in ["minimax_kv_pack", "minimax_kv_pack_h2",
+                "minimax_attention_decode", "minimax_attention_decode_h32",
+                "minimax_attention_extend", "minimax_attention_extend_h32"] {
+                let name = format!("{base}{}", record.program_suffix());
+                assert!(KvLayout::integer_export(&name));
+                assert_eq!(KvLayout::integer_export(&format!("{name}_m128")), base.contains("_decode"));
+                assert!(!KvLayout::integer_export(base));
+                assert!(!KvLayout::integer_export(&format!("{name}_extra")));
+            }
+        }
+        assert!(!KvLayout::integer_export("minimax_index_decode_kv_i8"));
     }
 
     #[test]

@@ -402,7 +402,11 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
                 crate::plan::experts::spark_worlds("minimax:nvfp4a4", cfg.moe_intermediate))))?;
     let links = shared::spark_link(0, ranks, shape, request.replies, ingress.ingress)
         .map_err(|error| refused(format!("MiniMax Spark transport owners refused: {error}"), "Use a supported unit."))?;
-    let programs = crate::placement::ProgramSet::from_manifest(&request.manifest, &["minimax", "exlr8"]);
+    // MiniMax currently serves FP8 target records only. Integer candidates
+    // in a combined K3 manifest are validated but never resident or charged.
+    let mut programs = crate::placement::ProgramSet::from_manifest(&request.manifest, &["minimax", "exlr8"]);
+    programs.names.retain(|name| !cuteafd_ffi::minimax_m3::KvLayout::integer_export(name));
+    programs.scratch.retain(|(name, _)| !cuteafd_ffi::minimax_m3::KvLayout::integer_export(name));
     let mut code = Vec::new();
     let mut graph_reserve = Vec::new();
     for gpu in 0..gpus {
