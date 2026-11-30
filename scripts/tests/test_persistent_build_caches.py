@@ -12,7 +12,7 @@ PLAN = ROOT / "scripts/build/build-cache-plan.py"
 # A Spark's canonical cache root under its own home (release_remote_cache_rel).
 REMOTE_CACHES = "Developer/cuteafd/peerswarm.state/caches"
 # wip.sh's ensure_remote_container heredoc, run on the Spark.
-REMOTE_WIP_START = '"$(release_remote_cache_root)" <<\'REMOTE\'\n'
+REMOTE_WIP_START = '"$(release_remote_cache_root)" "$kache_max_size" <<\'REMOTE\'\n'
 
 
 def fixture(tmp_path, kind="ext4", device="nvme0n1p2"):
@@ -398,3 +398,87 @@ def test_plan_carries_kache_max_size_into_the_container(tmp_path):
     assert invalid.returncode == 2 and "CUTEAFD_KACHE_MAX_SIZE must be" in invalid.stderr
     off = plan(tmp_path, {**env, "CUTEAFD_BUILD_CACHES": "off", "CUTEAFD_KACHE_MAX_SIZE": "150GiB"})
     assert off.returncode == 0 and "CUTEAFD_KACHE_MAX_SIZE" not in off.stdout
+
+
+def remote_wip_run(tmp_path, env, kache_max_size):
+    """Run wip.sh's real Spark heredoc against the checkout's helpers; the docker run argv."""
+    body = (ROOT / "wip.sh").read_text().split(REMOTE_WIP_START, 1)[1].split('\nREMOTE', 1)[0]
+    args = ['container', 'image', '1', '__unset__', '__unset__', str(ROOT), '__none__', '__default__',
+            __import__('base64').b64encode((ROOT/'scripts/build/assert-build-filesystem.py').read_bytes()).decode(),
+            '1', 'on', 'abcd', str(Path(env["HOME"]) / REMOTE_CACHES), kache_max_size]
+    result = subprocess.run(['bash', '-s', '--', *args], input=body, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    runs = [json.loads(line) for line in Path(env["DOCKER_LOG"]).read_text().splitlines()]
+    return pairs(next(tokens for tokens in runs if tokens[0] == 'run'), '-e')
+
+
+def test_remote_wip_leg_forwards_the_operators_kache_cap(tmp_path):
+    env = fixture(tmp_path)
+    env["HF_HOME"] = str(tmp_path / "hf")
+    assert "CUTEAFD_KACHE_MAX_SIZE=150GiB" in remote_wip_run(tmp_path, env, "150GiB")
+    Path(env["DOCKER_LOG"]).unlink()
+    # Unset, the Spark sizes its own store from its own disk.
+    sized = [value for value in remote_wip_run(tmp_path, env, "__unset__") if value.startswith("CUTEAFD_KACHE_MAX_SIZE=")]
+    assert len(sized) == 1 and re.fullmatch(r"CUTEAFD_KACHE_MAX_SIZE=[0-9]+GiB", sized[0])
+    text = (ROOT / "wip.sh").read_text()
+    staging = text.split('ensure_remote_container() {', 1)[1].split("<<'REMOTE'", 1)[0]
+    assert 'kache_max_size="$(wip_kache_max_size_arg)" || exit 2' in staging
+
+
+def wip_function(name):
+    text = (ROOT / "wip.sh").read_text()
+    start = text.index(name + '() {')
+    return text[start:text.index('\n}\n', start) + 3]
+
+
+def cap_script(tmp_path, call):
+    return (f'set -euo pipefail\nrepo_root={ROOT}\nsource "{ROOT}/scripts/build/compiler-cache.sh"\n'
+            'release_die() { printf "%s\\n" "$*" >&2; exit 2; }\n'
+            + wip_function('wip_kache_max_size_arg') + wip_function('wip_kache_cap') + call)
+
+
+@pytest.mark.parametrize("host", ["", "rhea"])
+def test_every_wip_build_resolves_the_kache_cap_on_the_stores_host(tmp_path, host):
+    """A reused container keeps its creation-time env, so each build's docker exec
+    carries a cap resolved now: the override, else the store's own free space."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("kache_max_size", ROOT / "scripts/build/kache-max-size.py")
+    sizes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sizes)
+    env = fixture(tmp_path)
+    store = tmp_path / "remote-home" / REMOTE_CACHES / "kache/aarch64"
+    store.mkdir(parents=True)
+    calls = tmp_path / "calls"
+    (tmp_path / "bin/docker").write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "' + str(calls) + '"\n'
+        '[[ "$1 $2" == "inspect -f" && "$3" == *"/opt/cuteafd-kache-cache/aarch64"* ]] && printf "%s\\n" "' + str(store) + '"\n')
+    (tmp_path / "bin/ssh").write_text('#!/usr/bin/env bash\nwhile [[ "$1" == -o ]]; do shift 2; done\n'
+                                       'printf "ssh %s\\n" "$1" >> "' + str(calls) + '"\nshift\nexec bash -c "$*"\n')
+    for name in ("docker", "ssh"):
+        (tmp_path / "bin" / name).chmod(0o755)
+    call = f'wip_kache_cap "{host}" spark aarch64\n'
+    result = subprocess.run(['bash', '-c', cap_script(tmp_path, call)], env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == sizes.resolve(store, env={})
+    assert (f"ssh {host}" in calls.read_text()) == bool(host)
+    explicit = subprocess.run(['bash', '-c', cap_script(tmp_path, call)], env={**env, "CUTEAFD_KACHE_MAX_SIZE": "77GiB"},
+                              text=True, capture_output=True)
+    assert explicit.returncode == 0 and explicit.stdout.strip() == "77GiB"
+    invalid = subprocess.run(['bash', '-c', cap_script(tmp_path, call)], env={**env, "CUTEAFD_KACHE_MAX_SIZE": "77G"},
+                             text=True, capture_output=True)
+    assert invalid.returncode == 2 and "invalid CUTEAFD_KACHE_MAX_SIZE" in invalid.stderr
+    # An unlocatable store leaves the cap to the container's view of its bind mount.
+    store_missing = subprocess.run(['bash', '-c', cap_script(tmp_path, f'wip_kache_cap "{host}" spark x86_64\n')],
+                                   env=env, text=True, capture_output=True)
+    assert store_missing.returncode == 0 and store_missing.stdout == "\n" and "cannot size the kache store" in store_missing.stderr
+
+
+def test_coordinator_and_spark_build_execs_carry_this_builds_kache_cap():
+    text = (ROOT / "wip.sh").read_text()
+    coordinator = text[text.index('build_coordinator() {'):]
+    assert 'kache_cap="$(wip_kache_cap \'\' "$coordinator_container" "$(uname -m)")" || exit 2' in coordinator
+    assert '-e "CUTEAFD_KACHE_MAX_SIZE=$kache_cap"' in coordinator.split('local -a coordinator_build=', 1)[0]
+    spark = text[text.index('build_expert() ('):]
+    assert 'kache_cap="$(wip_kache_cap "$seed_host" "$spark_container" aarch64)" || exit 2' in spark
+    build = spark.split('build_command="docker exec -i ', 1)[1].split('\n', 1)[0]
+    assert "-e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap'" in build

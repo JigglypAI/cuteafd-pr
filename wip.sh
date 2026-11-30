@@ -854,6 +854,38 @@ if ((wip_spark_leg)); then
   for host in "${wip_container_hosts[@]}"; do wip_pin_spark_host "$host"; done
 fi
 
+# wip_kache_cap HOST CONTAINER ARCH: the kache size cap for this build of
+# CONTAINER: this run's CUTEAFD_KACHE_MAX_SIZE (validated), else sized on HOST
+# (empty: this host) from the free space of the store CONTAINER mounts at
+# /opt/cuteafd-kache-cache/ARCH (scripts/build/kache-max-size.py). Resolved for
+# every build and passed on its docker exec, so a reused container never keeps
+# the cap it was created with. Empty when the store cannot be located: the
+# container then sizes it from its view of the same bind mount.
+wip_kache_cap() {
+  local host="$1" container="$2" arch="$3" helper="$repo_root/scripts/build/kache-max-size.py" format store
+  if [[ -n "${CUTEAFD_KACHE_MAX_SIZE:-}" ]]; then
+    python3 "$helper" / || release_die "invalid CUTEAFD_KACHE_MAX_SIZE=${CUTEAFD_KACHE_MAX_SIZE}"
+    return 0
+  fi
+  format="{{range .Mounts}}{{if eq .Destination \"/opt/cuteafd-kache-cache/$arch\"}}{{.Source}}{{end}}{{end}}"
+  if [[ -z "$host" ]]; then
+    store="$(docker inspect -f "$format" "$container" 2>/dev/null)" && [[ -n "$store" ]] &&
+      env -u CUTEAFD_KACHE_MAX_SIZE python3 "$helper" "$store" && return 0
+  else
+    ssh -o BatchMode=yes "$host" "store=\$(docker inspect -f '$format' '$container' 2>/dev/null) && [ -n \"\$store\" ] && env -u CUTEAFD_KACHE_MAX_SIZE python3 - \"\$store\"" <"$helper" &&
+      return 0
+  fi
+  cuteafd_compiler_cache_warn "cannot size the kache store of $container${host:+ on $host}; the container sizes it"
+  printf '\n'
+}
+
+# wip_kache_max_size_arg: this run's CUTEAFD_KACHE_MAX_SIZE for a remote leg,
+# validated here, or __unset__.
+wip_kache_max_size_arg() {
+  if [[ -z "${CUTEAFD_KACHE_MAX_SIZE:-}" ]]; then printf '__unset__\n'; return 0; fi
+  python3 "$repo_root/scripts/build/kache-max-size.py" / || release_die "invalid CUTEAFD_KACHE_MAX_SIZE=${CUTEAFD_KACHE_MAX_SIZE}"
+}
+
 # wip_container_gpu_ok CONTAINER: its GPU still answers NVML.
 wip_container_gpu_ok() {
   timeout 60 docker exec "$1" nvidia-smi -L >/dev/null 2>&1
@@ -935,6 +967,8 @@ ensure_remote_container() {
       cache_staging=
     fi
   }
+  local kache_max_size
+  kache_max_size="$(wip_kache_max_size_arg)" || exit 2
   ssh -o BatchMode=yes "$host" bash -s -- \
     "$spark_container" "${wip_spark_image_ids[$host]}" \
     "$(printf '%q' "${CUTEAFD_KACHE_SPARK:-__unset__}")" \
@@ -942,7 +976,7 @@ ensure_remote_container() {
     "$(printf '%q' "${CUTEAFD_KACHE_SPARK_CACHE_DIR:-__unset__}")" \
     "$(printf '%q' "${cache_staging:-__unset__}")" "${WIP_INSTANCE:-__none__}" "$wip_remote_wip_root" \
     "$(base64 -w0 "$repo_root/scripts/build/assert-build-filesystem.py")" "${CUTEAFD_SCCACHE_CUDA:-0}" "${CUTEAFD_BUILD_CACHES:-on}" "$wip_toolchain_hash" \
-    "$(release_remote_cache_root)" <<'REMOTE'
+    "$(release_remote_cache_root)" "$kache_max_size" <<'REMOTE'
 set -euo pipefail
 container="$1"
 image="$2"
@@ -967,6 +1001,9 @@ cache_args=()
 export CUTEAFD_BUILD_CACHES="${11:-on}" CUTEAFD_SCCACHE_CUDA="${10:-1}"
 [[ "${3:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE="$3"
 [[ "${5:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE_CACHE_DIR="$5"
+# The operator's override (validated before it left raptor); unset, the plan
+# sizes the store from this host's disk.
+[[ "${14:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE_MAX_SIZE="${14}"
 [[ -f "$6/scripts/build/build-caches.sh" ]] || { echo "Spark cache helper not staged" >&2; exit 2; }
 source "$6/scripts/build/build-caches.sh"
 [[ -f "$6/scripts/lib/cdi-gpus.sh" ]] || { echo "Spark CDI helper not staged" >&2; exit 2; }
@@ -1399,7 +1436,9 @@ build_coordinator() {
   fi
   if [[ -n "${CUTEAFD_KACHE:-}" ]]; then
     if docker exec "$coordinator_container" test -x /opt/cuteafd-kache; then
-      cache_env+=(-e CUTEAFD_KACHE=/opt/cuteafd-kache)
+      local kache_cap
+      kache_cap="$(wip_kache_cap '' "$coordinator_container" "$(uname -m)")" || exit 2
+      cache_env+=(-e CUTEAFD_KACHE=/opt/cuteafd-kache -e "CUTEAFD_KACHE_MAX_SIZE=$kache_cap")
     else
       cuteafd_compiler_cache_warn 'WIP cache mounts absent; --recreate to enable caching'
     fi
@@ -1497,7 +1536,7 @@ build_expert() (
   local image_id image_layers
   image_id="${wip_spark_image_ids[$seed_host]}"
   image_layers="$wip_spark_image_layers"
-  local cache_wrapper= cuda_cache=0
+  local cache_wrapper= cuda_cache=0 kache_cap=
   if [[ "${CUTEAFD_SCCACHE_CUDA:-0}" == 1 ]]; then
     if ssh -o BatchMode=yes "$seed_host" docker exec "$spark_container" test -d /opt/cuteafd-sccache-cache; then
       cuda_cache=1
@@ -1508,6 +1547,7 @@ build_expert() (
   if [[ -n "${CUTEAFD_KACHE_SPARK:-}" ]]; then
     if ssh -o BatchMode=yes "$seed_host" docker exec "$spark_container" test -x /opt/cuteafd-kache; then
       cache_wrapper=/opt/cuteafd-kache
+      kache_cap="$(wip_kache_cap "$seed_host" "$spark_container" aarch64)" || exit 2
     else
       cuteafd_compiler_cache_warn 'Spark WIP cache mounts absent; --recreate to enable caching'
     fi
@@ -1515,7 +1555,7 @@ build_expert() (
   # The role list and build-scope opt-ins travel inside a single quoted remote
   # command so a `tp2;tp3` value is never split by the remote shell.
   local build_command
-  build_command="docker exec -i -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot'${wip_exlr8_env[1]:+ -e '${wip_exlr8_env[1]}' -e 'CUTEAFD_WIP_EXLR8_FAMILIES=${CUTEAFD_WIP_EXLR8_FAMILIES}'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
+  build_command="docker exec -i -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot'${wip_exlr8_env[1]:+ -e '${wip_exlr8_env[1]}' -e 'CUTEAFD_WIP_EXLR8_FAMILIES=${CUTEAFD_WIP_EXLR8_FAMILIES}'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
   wip_pipe --timeout 7260 -- ssh -T -o BatchMode=yes "$seed_host" "$build_command rust" ||
     release_die "Spark WIP Rust phase on $seed_host failed (exit $?)"
   local seed_root
