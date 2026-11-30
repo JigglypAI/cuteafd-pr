@@ -241,6 +241,7 @@ MERGE_INSTALLED_PLANNERS = (
     'families::kimi_k3::admission::tests::k31_mla_and_index_cache_owners_reconcile_without_cross_cancellation',
     'families::kimi_k3::device::packing_inventory_tests::installed_kimi_programs_equal_runtime_required_packing_inventory',
     'families::hy4::records::tests::installed_bf16_and_fp8_programs_record_their_formats',
+    'families::hy4_flash::records::tests::installed_bf16_and_fp8_programs_record_their_formats',
     'families::kimi_k3::device::packing_inventory_tests::installed_kimi_packing_is_unchanged_by_integer_record_exports',
     'families::kimi_k3::records::tests::installed_kimi_launches_are_charged_the_same_with_integer_records_added',
     'families::kimi_k3::records::tests::installed_kimi_record_programs_are_exactly_the_listed_ones',

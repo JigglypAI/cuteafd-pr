@@ -3905,6 +3905,11 @@ def test_kimi_and_hy4_served_records_skip_the_early_check(tmp_path, family, keys
     serve = shlex.split(next(line for line in result.stderr.splitlines()
                              if any(f"{name} --snapshot" in line for name in ("serve-kimi", "serve-hy4", "serve-hy4f"))))
     assert serve[serve.index("--mla-kv-cache") + 1] == served
+    if family == "hy4_flash":
+        swa = dict(line.split("=", 1) for line in keys.splitlines()).get("SWA_KV_CACHE", "fp8")
+        assert serve[serve.index("--swa-kv-cache") + 1] == swa
+    else:
+        assert "--swa-kv-cache" not in serve
 
 
 @pytest.mark.parametrize("value", ["i8:i8", "i4:i8", "i8:fp8", "fp8:i8"])

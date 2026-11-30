@@ -601,6 +601,20 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             "Use two RTX GPUs with SPECULATOR=dfly2, or set TP2_DFLASH=off.",
         ));
     }
+    let records = super::records::record_programs(
+        super::records::KvFormats { dsa: request.kv_format, swa: request.swa_format },
+        crate::families::hy4_records::RecordScope {
+            gpus,
+            context_split,
+            draft_tp: request.dfly2.then_some(if request.tp2_dflash { 2 } else { 1 }),
+        },
+    );
+    crate::families::hy4_records::require_installed("Hy4-flash", request.manifest_path, &records).map_err(|error| {
+        refused(
+            format!("{error:#}"),
+            "Use a build that exports these records' Hy4-flash programs, or BF16 or FP8 KV records.",
+        )
+    })?;
     let draft = request.dfly2.then(|| {
         use super::{draft, Hy4DflyConfig};
         let checkpoint = request.checkpoint;

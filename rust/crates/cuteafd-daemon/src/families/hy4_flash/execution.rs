@@ -45,6 +45,7 @@ use cuteafd_loader::placement::AttentionPlacement;
 use cuteafd_loader::placement::families::hy4_flash::DECODE_ROWS;
 use cuteafd_loader::families::hy4_flash::Hy4FlashConfig;
 use cuteafd_core::MlaKvLayout;
+use cuteafd_loader::families::hy4_flash::records::KvFormats;
 use cuteafd_loader::formats::mapped_table::ReadPriority;
 use cuteafd_loader::formats::trellis_core::ProjectionScratchLayout;
 use cuteafd_loader::plan::checkpoint::Checkpoint;
@@ -882,6 +883,7 @@ impl<'a> RankRuntime<'a> {
             w.swa_slots_i64.buffer.ptr
         };
         let (w_uk, _) = self.weights.kv_b_absorbed(layer, local_heads)?;
+        let pack = if is_sparse { &self.programs.mla_rank_norm_pack_dsa } else { &self.programs.mla_rank_norm_pack_swa };
         let (proj_qb, proj_gate, q_abs) = if is_sparse {
             (&self.programs.proj_q_b_dsa, &self.programs.proj_linear_gate_dsa, &self.programs.mla_q_absorb_dsa)
         } else {
@@ -935,7 +937,7 @@ impl<'a> RankRuntime<'a> {
                 w.y.buffer,
                 self.shared.kv_a.buffer,
             )?;
-            self.programs.mla_rank_norm_pack.launch(
+            pack.launch(
                 &[
                     self.shared.q_a.buffer.ptr,
                     self.shared.kv_a.buffer.ptr,
@@ -1940,7 +1942,7 @@ impl<'a> Hy4Engine<'a> {
         programs: &'a Programs<'a>,
         checkpoint: &Checkpoint,
         cfg: Hy4FlashConfig,
-        kv_format: MlaKvLayout,
+        formats: KvFormats,
         attention: AttentionPlacement,
         max_rows: usize,
         decode_rows: usize,
@@ -1957,7 +1959,7 @@ impl<'a> Hy4Engine<'a> {
             None,
             checkpoint,
             cfg,
-            kv_format,
+            formats,
             attention,
             max_rows,
             decode_rows,
@@ -1983,7 +1985,7 @@ impl<'a> Hy4Engine<'a> {
         mut preloaded_programs: Option<Vec<Hy4Programs<'a>>>,
         checkpoint: &Checkpoint,
         cfg: Hy4FlashConfig,
-        kv_format: MlaKvLayout,
+        formats: KvFormats,
         attention: AttentionPlacement,
         unit_rows: usize,
         decode_rows: usize,
@@ -2069,7 +2071,7 @@ impl<'a> Hy4Engine<'a> {
             let stream = Rc::new(Stream::new(device)?);
             let progs = match preloaded_programs.as_mut() {
                 Some(pre) => pre.remove(0),
-                None => device.run(|| Hy4Programs::load(programs, gpus, kv_format, context_split))?,
+                None => device.run(|| Hy4Programs::load(programs, gpus, formats, context_split))?,
             };
             let sms = device.run(|| device.library.sm_count())?;
             let mla_splits = MlaSplitPlan::new(&progs, max_context, decode_rows, sms)?;
@@ -2086,7 +2088,7 @@ impl<'a> Hy4Engine<'a> {
             let cache = Rc::new(Hy4CacheRank::new(
                 vec![stream.clone()],
                 &cfg,
-                kv_format,
+                formats,
                 max_pages,
                 max_sequences,
                 max_rows,
@@ -2110,7 +2112,7 @@ impl<'a> Hy4Engine<'a> {
                 native_head_layout.as_ref(),
             )?;
             let context_staging = if context_split {
-                Some(ContextStaging::new(device, &cfg, kv_format, rank, max_seq_pages)?)
+                Some(ContextStaging::new(device, &cfg, formats.dsa, rank, max_seq_pages)?)
             } else {
                 None
             };
@@ -2961,7 +2963,7 @@ impl<'a> Hy4Engine<'a> {
         };
         let context_gathered = self.context_split && usage_phase == UsagePhase::Prefill;
         let context_decode = self.context_split && !context_gathered;
-        let kv_rec_bytes = self.ranks[0].cache.kv_format.record_bytes();
+        let kv_rec_bytes = self.ranks[0].cache.formats.dsa.record_bytes();
         let kv_page_bytes = PAGE_ROWS * kv_rec_bytes;
         let groups_per_page = PAGE_ROWS / self.cfg.indexer_compress_ratio;
         let idx_page_bytes = groups_per_page * INDEX_GROUP_RECORD_BYTES;
@@ -3565,7 +3567,7 @@ impl<'a> Hy4Engine<'a> {
                         let y_slice = slice_buf(self.w.y.buffer, m.row_start * H * 2, n * H * 2)?;
 
                         r.device.run(|| unsafe {
-                            r.programs.mla_rank_norm_pack.launch(
+                            r.programs.mla_rank_norm_pack_dsa.launch(
                                 &[
                                     q_a.ptr,
                                     kv_a.ptr,

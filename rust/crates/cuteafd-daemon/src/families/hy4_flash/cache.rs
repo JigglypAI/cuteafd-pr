@@ -14,8 +14,7 @@ use crate::shared::prefix::cuda_copy::SnapshotOwner;
 use crate::shared::prefix::{PrefixCopies, Reader};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
-use cuteafd_loader::families::hy4_flash::{execution::{CacheLayout, PAGE_ROWS, SWA_RING_PAGES}, Hy4FlashConfig};
-use cuteafd_core::MlaKvLayout;
+use cuteafd_loader::families::hy4_flash::{execution::{CacheLayout, PAGE_ROWS, SWA_RING_PAGES}, records::KvFormats, Hy4FlashConfig};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -30,7 +29,8 @@ pub(crate) struct Hy4CacheRank<'a> {
     copies: PrefixCopies<'a>,
     readers: Vec<Rc<Stream<'a>>>,
     pub(crate) device: Device<'a>,
-    pub(crate) kv_format: MlaKvLayout,
+    /// DSA pages store `formats.dsa`; the SWA rings and their marks `formats.swa`.
+    pub(crate) formats: KvFormats,
     pub(crate) layout: CacheLayout,
     pub(crate) dsa_layers: usize,
     pub(crate) swa_layers: usize,
@@ -60,7 +60,7 @@ impl<'a> Hy4CacheRank<'a> {
     pub(crate) fn new(
         readers: Vec<Rc<Stream<'a>>>,
         cfg: &Hy4FlashConfig,
-        kv_format: MlaKvLayout,
+        formats: KvFormats,
         pages: usize,
         sequences: usize,
         max_chunk_rows: usize,
@@ -75,8 +75,7 @@ impl<'a> Hy4CacheRank<'a> {
         ensure!(pages > 0 && sequences > 0, "Hy4-flash cache requires positive pages and sequences");
         let dsa_layers = cfg.sparse_layers().len();
         let swa_layers = cfg.swa_layers().len();
-        // The engine's SWA rings store the MLA record (one --mla-kv-cache, BF16/FP8).
-        let layout = CacheLayout::for_unit(cfg, kv_format, kv_format, sequences, dsa_layers, swa_layers, max_chunk_rows)?;
+        let layout = CacheLayout::for_unit(cfg, formats.dsa, formats.swa, sequences, dsa_layers, swa_layers, max_chunk_rows)?;
         let swa_ring_pages = layout.swa_ring_pages;
         let swa_ring_rows = layout.swa_ring_rows;
         let swa_ring = cuteafd_core::prefix::AppendRing {
@@ -127,7 +126,7 @@ impl<'a> Hy4CacheRank<'a> {
             copies,
             readers,
             device,
-            kv_format,
+            formats,
             layout,
             dsa_layers,
             swa_layers,
@@ -214,14 +213,14 @@ impl<'a> Hy4CacheRank<'a> {
     /// Contiguous `[sequences * swa_ring_rows, record_bytes]` bank for one SWA layer (batched attention).
     pub(crate) fn swa_layer_bank(&self, swa_idx: usize) -> Result<CuteafdDeviceBuffer> {
         ensure!(swa_idx < self.swa_layers, "SWA layer index {swa_idx} out of range");
-        let layer_bytes = self.sequences * self.swa_ring_rows * self.kv_format.record_bytes();
+        let layer_bytes = self.sequences * self.swa_ring_rows * self.formats.swa.record_bytes();
         slice_buf(self.swa_rings.buffer, swa_idx * layer_bytes, layer_bytes)
     }
 
     /// One sequence's `[swa_ring_rows, record_bytes]` ring slice inside `swa_layer_bank(swa_idx)`.
     pub(crate) fn swa_ring(&self, seq: usize, swa_idx: usize) -> Result<CuteafdDeviceBuffer> {
         ensure!(seq < self.sequences && swa_idx < self.swa_layers, "SWA ring ({seq}, {swa_idx}) out of range");
-        let ring_bytes = self.swa_ring_rows * self.kv_format.record_bytes();
+        let ring_bytes = self.swa_ring_rows * self.formats.swa.record_bytes();
         let bank = self.swa_layer_bank(swa_idx)?;
         slice_buf(bank, seq * ring_bytes, ring_bytes)
     }
@@ -240,7 +239,7 @@ impl<'a> Hy4CacheRank<'a> {
 
     fn state_copy(&self, seq: usize, mark_slot: usize, len: usize, capture: bool) -> Result<()> {
         let mark = self.mark(mark_slot)?;
-        let rec = self.kv_format.record_bytes();
+        let rec = self.formats.swa.record_bytes();
         let swa_mark_layer_bytes = (self.swa_ring.window as usize) * rec;
         let runs = self.swa_ring.visible(len as u64);
         let mut copies = Vec::with_capacity(self.swa_layers * runs.len() + 1);
@@ -276,7 +275,7 @@ impl<'a> Hy4CacheRank<'a> {
     /// Exact COW partial-page copy: copies `rows` KV rows and `rows / 4` complete indexer groups across all 12 DSA layers.
     pub(crate) fn copy_page_rows(&self, from: usize, to: usize, rows: usize) -> Result<()> {
         ensure!(from != to && (1..=PAGE_ROWS).contains(&rows), "Hy4-flash page tail copy aliases or exceeds page");
-        let kv_bytes = rows * self.kv_format.record_bytes();
+        let kv_bytes = rows * self.formats.dsa.record_bytes();
         let idx_groups = rows / 4;
         let idx_bytes = idx_groups * (self.layout.dsa_index_page_bytes / (PAGE_ROWS / 4));
         let mut copies = Vec::with_capacity(self.dsa_layers * 2);
@@ -332,7 +331,8 @@ impl<'a> Hy4CacheRank<'a> {
         for reader in &self.readers {
             reader.drain()?;
         }
-        let rec = self.kv_format.record_bytes();
+        let rec = self.formats.dsa.record_bytes();
+        let swa_rec = self.formats.swa.record_bytes();
         let len = placement.len;
         let idx_group_bytes = self.layout.dsa_index_page_bytes / (PAGE_ROWS / 4);
 
@@ -351,7 +351,7 @@ impl<'a> Hy4CacheRank<'a> {
         let mut pending_keys = vec![0u8; self.dsa_layers * pending_tok_bytes];
         let vis_start = len.saturating_sub(self.swa_ring.window as usize);
         let vis_rows = len - vis_start;
-        let mut swa_visible = vec![0u8; self.swa_layers * vis_rows * rec];
+        let mut swa_visible = vec![0u8; self.swa_layers * vis_rows * swa_rec];
 
         self.device.run(|| {
             for d in 0..self.dsa_layers {
@@ -399,9 +399,9 @@ impl<'a> Hy4CacheRank<'a> {
             for s in 0..self.swa_layers {
                 let ring = self.swa_ring(placement.slot, s)?;
                 for run in &runs {
-                    let bytes = (run.rows as usize) * rec;
-                    let src = slice_buf(ring, (run.slot as usize) * rec, bytes)?;
-                    let dst_off = (s * vis_rows + run.offset as usize) * rec;
+                    let bytes = (run.rows as usize) * swa_rec;
+                    let src = slice_buf(ring, (run.slot as usize) * swa_rec, bytes)?;
+                    let dst_off = (s * vis_rows + run.offset as usize) * swa_rec;
                     self.copies.copy_d2h(0, &mut swa_visible[dst_off..dst_off + bytes], src)?;
                 }
             }
@@ -603,16 +603,21 @@ impl<'a> Hy4Prefix<'a> {
     }
 }
 
+/// Snapshots of one DSA and SWA record pair restore only under the same pair.
+fn prefix_identity(formats: KvFormats, ranks: usize, parity: bool) -> cuteafd_core::PrefixIdentity {
+    use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
+    PrefixIdentity::new("hy4_flash_swa_rings_v1", KvRecords::mla(formats.dsa))
+        .with_swa(KvRecords::mla(formats.swa))
+        .with_split(if parity { KvSplit::Tokens { ranks } } else { KvSplit::layers(ranks) })
+}
+
 impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
     type Placement = Hy4Placement;
 
     /// Hy4-flash's 512 + 64 MLA records, its SWA-512 rings in the marks, layer-split or
     /// parity-split.
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
-        use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
-        let ranks = self.ranks.len();
-        PrefixIdentity::new("hy4_flash_swa_rings_v1", KvRecords::mla(self.ranks[0].kv_format))
-            .with_split(if self.parity { KvSplit::Tokens { ranks } } else { KvSplit::layers(ranks) })
+        prefix_identity(self.ranks[0].formats, self.ranks.len(), self.parity)
     }
 
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
@@ -773,12 +778,29 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_core::MlaKvLayout;
+
+    /// DSA and SWA records of one size, and of different sizes with either one larger: a copy at
+    /// the other layer kind's size then moves too few bytes for at least one pair.
+    const FORMATS: [KvFormats; 6] = [
+        KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 },
+        KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::I8 },
+        KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::Bf16 },
+        KvFormats { dsa: MlaKvLayout::I4, swa: MlaKvLayout::I8 },
+        KvFormats { dsa: MlaKvLayout::I4RopeI8, swa: MlaKvLayout::I8RopeI8 },
+        KvFormats { dsa: MlaKvLayout::Bf16, swa: MlaKvLayout::I8 },
+    ];
     use crate::shared::prefix::CudaCopyEngine;
+    use cuteafd_core::PhysicalKvLayout;
     use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
 
     #[test]
     fn hy4_exact_prefix_cache_restores_swa_pending_and_dsa_pages_byte_identically() -> Result<()> {
+        FORMATS.into_iter().try_for_each(exact_restore)
+    }
+
+    fn exact_restore(formats: KvFormats) -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -837,7 +859,7 @@ mod tests {
             video_token_id: 120_124,
             eos: vec![120_025],
         };
-        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, MlaKvLayout::Fp8, 32, 2, 64, 3)?);
+        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, formats, 32, 2, 64, 3)?);
         assert_eq!(rank.mark_bytes_per_slot, rank.layout.mark_bytes_per_slot);
         let family = Hy4Prefix::new(vec![rank.clone()], cfg.engram_pad_id, false)?;
         let mut cache: PrefixCache<CudaCopyEngine<'_>> = PrefixCache::new(
@@ -845,7 +867,10 @@ mod tests {
             PrefixConfig { entries: 3, mark_slots: 3, keep_logits: true, min_tokens: 1 },
             None,
         )?;
-        let rec = MlaKvLayout::Fp8.record_bytes();
+        // The rings' stride; a capture or restore at the DSA stride moves other bytes.
+        let rec = formats.swa.record_bytes();
+        assert_eq!(rank.swa_ring(0, 0)?.bytes, rank.swa_ring_rows * rec);
+        assert_eq!(rank.dsa_kv_page(0, 0)?.bytes, PAGE_ROWS * formats.dsa.record_bytes());
 
         // Case 1: non-wrapped frontier (67 tokens -> 2 pages, partial tail = 3 rows, pending = 3).
         let tokens: Vec<u32> = (10..77).collect();
@@ -919,6 +944,8 @@ mod tests {
         let snap_src = rank.dump_state(&wrap_src, None)?;
         let snap_dst = rank.dump_state(&wrap_restored_p, None)?;
         assert!(snap_src.diff(&snap_dst).is_empty(), "diffs: {:?}", snap_src.diff(&snap_dst));
+        assert_eq!(snap_src.dsa_kv.len(), wrap_len * formats.dsa.record_bytes());
+        assert_eq!(snap_src.swa_visible.len(), cfg.sliding_window * rec);
         let mut flipped = snap_dst.clone();
         flipped.swa_visible[0] ^= 1;
         assert!(snap_src.diff(&flipped).iter().any(|d| d.starts_with("swa_visible:")));
@@ -934,6 +961,23 @@ mod tests {
 
     #[test]
     fn hy4_parity_prefix_cache_exact_restore_and_cow_tail() -> Result<()> {
+        FORMATS.into_iter().try_for_each(parity_restore)
+    }
+
+    #[test]
+    fn prefix_identity_names_both_records() {
+        let mut seen = std::collections::BTreeSet::new();
+        for &dsa in MlaKvLayout::ALL {
+            for &swa in MlaKvLayout::ALL {
+                let identity = prefix_identity(KvFormats { dsa, swa }, 2, true);
+                assert_eq!((identity.kv, identity.swa),
+                    (cuteafd_core::KvRecords::mla(dsa), Some(cuteafd_core::KvRecords::mla(swa))));
+                assert!(seen.insert(identity.to_string()), "{identity}");
+            }
+        }
+    }
+
+    fn parity_restore(formats: KvFormats) -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
@@ -994,8 +1038,8 @@ mod tests {
             video_token_id: 120_124,
             eos: vec![120_025],
         };
-        let rank0 = Rc::new(Hy4CacheRank::new(vec![r0_stream], &cfg, MlaKvLayout::Fp8, 16, 2, 64, 3)?);
-        let rank1 = Rc::new(Hy4CacheRank::new(vec![r1_stream], &cfg, MlaKvLayout::Fp8, 16, 2, 64, 3)?);
+        let rank0 = Rc::new(Hy4CacheRank::new(vec![r0_stream], &cfg, formats, 16, 2, 64, 3)?);
+        let rank1 = Rc::new(Hy4CacheRank::new(vec![r1_stream], &cfg, formats, 16, 2, 64, 3)?);
         let family = Hy4Prefix::new(vec![rank0.clone(), rank1.clone()], cfg.engram_pad_id, true)?;
         let layout = family.layout();
         assert_eq!(layout.page_rows, PAGE_ROWS);
