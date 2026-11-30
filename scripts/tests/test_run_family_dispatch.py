@@ -3614,6 +3614,8 @@ def test_inkling_decode_rows_are_forwarded_from_global_key(tmp_path, keys, expec
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     launch = next(line for line in lines if "serve-inkling2" in line and "--snapshot" in line)
+    assert _kv_flag(launch, "--gqa-kv-cache") == "fp8"
+    assert _kv_flag(launch, "--swa-kv-cache") == "bf16"
     if expected_flag is None:
         assert "--decode-rows" not in launch, launch
     else:
@@ -6511,7 +6513,8 @@ def test_inkling2_mini_tp1_launch_dispatch(tmp_path, extra, want_dspark, want_gr
     )
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-inkling2-mini" in line)
-    assert "--gqa-kv-cache fp8" in serve
+    assert _kv_flag(serve, "--gqa-kv-cache") == "fp8"
+    assert _kv_flag(serve, "--swa-kv-cache") == "bf16"
     assert f"--decode-graphs {want_graphs}" in serve
     assert "CUTEAFD_INKLING2_MINI_GRAPHS" not in result.stderr
     if want_dspark:

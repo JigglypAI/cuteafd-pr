@@ -669,8 +669,9 @@ def test_inkling_global_kv_precision_defaults_fp8_and_accepts_bf16():
         assert kv_caches(family) == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4"], "SWA_KV_CACHE": ["bf16", "i8"],
                                      "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
-    assert 'family_args+=(--gqa-kv-cache "$inkling_kv")' in launcher
+    assert 'family_args+=(--gqa-kv-cache "$inkling_kv" --swa-kv-cache "$inkling_swa_kv")' in launcher
     assert 'plan_draft_args+=(--gqa-kv-cache "$inkling_kv")' in launcher
+    assert 'plan_draft_args+=(--swa-kv-cache "$inkling_swa_kv")' in launcher
 
 
 def test_mc_mtp_docs_distinguish_original_core_from_unchanged_experts():
