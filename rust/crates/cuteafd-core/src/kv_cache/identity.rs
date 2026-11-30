@@ -33,9 +33,6 @@ pub enum KvRecords {
     GqaRows { layout: GqaRowKvLayout, kv_heads: usize, head_dim: usize },
     /// K1 integer K|V row, with asymmetric codes/scales/zero points.
     GqaIntRows { layout: GqaRowIntKvLayout, kv_heads: usize, head_dim: usize },
-    /// Independent padded K and V integer planes, with scales and zero
-    /// points in each token's row (not page-scoped FP8 descales).
-    GqaIntPlanes { layout: GqaPlaneIntKvLayout, kv_heads: usize, head_dim: usize },
     /// MiMo's records: `kv_heads` heads of `k_dim` key and `v_dim` value dims.
     Mimo { layout: MimoKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize },
     /// MiMo K3 native asymmetric codes (new layout, not its legacy signed i8).
@@ -108,8 +105,6 @@ impl KvRecords {
             Self::GqaPagePlanes { layout, kv_heads, head_dim } => 2 * layout.row_bytes(kv_heads, head_dim),
             Self::GqaRows { layout, kv_heads, head_dim } => layout.record_bytes(kv_heads, head_dim),
             Self::GqaIntRows { layout, kv_heads, head_dim } => layout.record_bytes(kv_heads, head_dim, head_dim),
-            Self::GqaIntPlanes { layout, kv_heads, head_dim } => layout.k_plane(kv_heads, head_dim).record_bytes
-                + layout.v_plane(kv_heads, head_dim).record_bytes,
             Self::Mimo { layout, kv_heads, k_dim, v_dim } => layout.record_bytes(kv_heads, k_dim, v_dim),
             Self::MimoInt { layout, kv_heads, k_dim, v_dim } => layout.record_bytes(kv_heads, k_dim, v_dim),
             Self::Native => return None,
@@ -138,9 +133,6 @@ impl std::fmt::Display for KvRecords {
             }
             Self::GqaIntRows { layout: l, kv_heads, head_dim } => {
                 write!(f, "gqa_rows-{}-v{}[{kv_heads}x{head_dim}]", l.label(), KV_INT_LAYOUT_VERSION)
-            }
-            Self::GqaIntPlanes { layout: l, kv_heads, head_dim } => {
-                write!(f, "gqa_planes-{}-v{}[{kv_heads}x{head_dim}]", l.label(), KV_INT_LAYOUT_VERSION)
             }
             Self::Mimo { layout: l, kv_heads, k_dim, v_dim } => {
                 layout(f, "mimo", l)?; write!(f, "[{kv_heads}x{k_dim}+{v_dim}]")
@@ -338,7 +330,6 @@ mod tests {
             all.push(KvRecords::GqaIntPlanes { layout, kv_heads: 8, head_dim: 128 });
         }
         for layout in GqaRowIntKvLayout::ALL {
-            all.push(KvRecords::GqaIntRows { layout, kv_heads: 8, head_dim: 128 });
             all.push(KvRecords::MimoInt { layout, kv_heads: 4, k_dim: 192, v_dim: 128 });
         }
         all
