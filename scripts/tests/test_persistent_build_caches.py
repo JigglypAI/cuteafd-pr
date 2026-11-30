@@ -384,3 +384,17 @@ def test_foreign_owned_nested_target_names_path_and_manual_fix(tmp_path):
     assert str(target) in str(error.value)
     assert "fresh WIP instance" in str(error.value)
     assert "agent-sudo chown" in str(error.value)
+
+
+def test_plan_carries_kache_max_size_into_the_container(tmp_path):
+    env = fixture(tmp_path)
+    explicit = plan(tmp_path, {**env, "CUTEAFD_KACHE_MAX_SIZE": "150GiB"})
+    assert explicit.returncode == 0, explicit.stderr
+    assert "CUTEAFD_KACHE_MAX_SIZE=150GiB" in pairs(explicit.stdout.splitlines(), "-e")
+    default = [value for value in pairs(plan(tmp_path, env).stdout.splitlines(), "-e")
+               if value.startswith("CUTEAFD_KACHE_MAX_SIZE=")]
+    assert len(default) == 1 and re.fullmatch(r"CUTEAFD_KACHE_MAX_SIZE=[0-9]+GiB", default[0])
+    invalid = plan(tmp_path, {**env, "CUTEAFD_KACHE_MAX_SIZE": "lots"})
+    assert invalid.returncode == 2 and "CUTEAFD_KACHE_MAX_SIZE must be" in invalid.stderr
+    off = plan(tmp_path, {**env, "CUTEAFD_BUILD_CACHES": "off", "CUTEAFD_KACHE_MAX_SIZE": "150GiB"})
+    assert off.returncode == 0 and "CUTEAFD_KACHE_MAX_SIZE" not in off.stdout

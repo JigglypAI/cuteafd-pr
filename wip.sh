@@ -924,7 +924,7 @@ ensure_remote_container() {
     if cache_staging="$(release_remote_cache_path "$host" "kache-helper${WIP_INSTANCE:+-$WIP_INSTANCE}")"; then
       printf -v cache_helper_dir '%q' "$cache_staging/scripts/build"
       if ! ssh -o BatchMode=yes "$host" "mkdir -p $cache_helper_dir" ||
-         ! scp -q "$repo_root/scripts/build/compiler-cache.sh" "$repo_root/scripts/build/assert-build-filesystem.py" "$repo_root/scripts/build/build-caches.sh" "$repo_root/scripts/build/build-cache-plan.py" "$host:$cache_staging/scripts/build/" ||
+         ! scp -q "$repo_root/scripts/build/compiler-cache.sh" "$repo_root/scripts/build/assert-build-filesystem.py" "$repo_root/scripts/build/build-caches.sh" "$repo_root/scripts/build/build-cache-plan.py" "$repo_root/scripts/build/kache-max-size.py" "$host:$cache_staging/scripts/build/" ||
          ! ssh -o BatchMode=yes "$host" "mkdir -p ${cache_helper_dir%/build}/lib" ||
          ! scp -q "$repo_root/scripts/lib/cdi-gpus.sh" "$repo_root/scripts/lib/cuteafd_paths.py" "$host:$cache_staging/scripts/lib/"; then
         cuteafd_compiler_cache_warn 'cannot stage Spark cache helper'

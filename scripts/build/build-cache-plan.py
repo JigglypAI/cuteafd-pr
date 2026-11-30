@@ -15,6 +15,9 @@ import sys
 spec = importlib.util.spec_from_file_location("build_filesystem", Path(__file__).with_name("assert-build-filesystem.py"))
 filesystem = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(filesystem)
+spec = importlib.util.spec_from_file_location("kache_max_size", Path(__file__).with_name("kache-max-size.py"))
+kache_max_size = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kache_max_size)
 
 
 def nvme_cache(path: Path) -> None:
@@ -82,7 +85,7 @@ def main() -> int:
             directory(host_home / destination.relative_to(container_home))
         argv.extend(["--mount", f"type=bind,src={source.resolve()},dst={destination}"])
 
-    def leaf(name: str, persistent: Path, destination: Path, env: str | None = None) -> None:
+    def leaf(name: str, persistent: Path, destination: Path, env: str | None = None) -> Path:
         source = persistent if enabled else fallback / name
         if enabled:
             try:
@@ -100,6 +103,7 @@ def main() -> int:
         bind_directory(source, destination)
         if env:
             argv.extend(["-e", f"{env}={destination}"])
+        return source
 
     # Docker creates missing mount parents as root. Bind a host-owned home first
     # so Cargo can write its lock/config alongside the separately mounted inputs.
@@ -144,10 +148,12 @@ def main() -> int:
             else:
                 print(f"warning: kache not found ({requested}); using plain compilers", file=sys.stderr)
         if available:
-            leaf("kache", Path(os.environ.get("CUTEAFD_KACHE_CACHE_DIR", str(root / 'kache'))) / arch,
-                 Path("/opt/cuteafd-kache-cache") / arch)
+            store = leaf("kache", Path(os.environ.get("CUTEAFD_KACHE_CACHE_DIR", str(root / 'kache'))) / arch,
+                         Path("/opt/cuteafd-kache-cache") / arch)
+            # Sized from the store's filesystem on this host, not the container's view of it.
             argv.extend(["-e", f"CUTEAFD_KACHE={wrapper}", "-e", "CUTEAFD_KACHE_REQUESTED=1",
-                         "-e", "CUTEAFD_KACHE_CACHE_DIR=/opt/cuteafd-kache-cache"])
+                         "-e", "CUTEAFD_KACHE_CACHE_DIR=/opt/cuteafd-kache-cache",
+                         "-e", f"CUTEAFD_KACHE_MAX_SIZE={kache_max_size.resolve(store)}"])
     if enabled and os.environ.get("CUTEAFD_SCCACHE_CUDA", "1") == "1":
         leaf("sccache", Path(os.environ.get("CUTEAFD_SCCACHE_CACHE_DIR", str(root / 'sccache'))) / arch,
              Path("/opt/cuteafd-sccache-cache") / arch)

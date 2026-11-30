@@ -91,12 +91,17 @@ PY
       cuteafd_compiler_cache_warn "remote unavailable ($remote)"; return 0
     fi
   fi
+  # The Docker host passes its cap in; a host-native build sizes its own store.
+  local max_size
+  if ! max_size="$(python3 "$(dirname "${BASH_SOURCE[0]}")/kache-max-size.py" "$cache")"; then
+    cuteafd_compiler_cache_warn "no kache size cap (${CUTEAFD_KACHE_MAX_SIZE:-default})"; return 0
+  fi
   config="$build_dir/compiler-cache/config.toml"
-  if ! python3 - "$config" "$remote" "$(uname -m)" <<'PY'
+  if ! python3 - "$config" "$remote" "$(uname -m)" "$max_size" <<'PY'
 import json, sys
 from pathlib import Path
 text = '''[cache]
-local_max_size = "30GiB"
+local_max_size = ''' + json.dumps(sys.argv[4]) + '''
 auto_clean_orphaned_targets = false
 auto_share_target_files = false
 auto_clean_unused_units_days = 0
@@ -237,7 +242,8 @@ cuteafd_sccache_cuda_docker_args() {
   local _croot="$HOME/.cache/cuteafd"
   local _psh="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)/scripts/lib/peerswarm.sh"
   if [[ -f "$_psh" ]]; then source "$_psh"; _croot="$(cuteafd_cache_root)"; fi
-  local cache="${CUTEAFD_SCCACHE_CACHE_DIR:-$_croot/builds/compiler-cache/sccache}"
+  # The same <cache root>/sccache store build-cache-plan.py mounts.
+  local cache="${CUTEAFD_SCCACHE_CACHE_DIR:-$_croot/sccache}"
   [[ "$cache" != *','* ]] || { cuteafd_compiler_cache_warn 'cache path contains comma'; return 0; }
   python3 "$(dirname "${BASH_SOURCE[0]}")/assert-build-filesystem.py" "$cache" >/dev/null 2>&1 && mkdir -p "$cache" || {
     cuteafd_compiler_cache_warn 'sccache host cache unavailable'; return 0;
@@ -265,7 +271,8 @@ cuteafd_kache_docker_args() {
   local _kcroot="$HOME/.cache/cuteafd"
   local _kpsh="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)/scripts/lib/peerswarm.sh"
   if [[ -f "$_kpsh" ]]; then source "$_kpsh"; _kcroot="$(cuteafd_cache_root)"; fi
-  cache="${CUTEAFD_KACHE_CACHE_DIR:-$_kcroot/builds/compiler-cache/kache}"
+  # The same <cache root>/kache store build-cache-plan.py mounts.
+  cache="${CUTEAFD_KACHE_CACHE_DIR:-$_kcroot/kache}"
   cache="$(realpath -m "$cache")"
   if [[ "$wrapper$cache${CUTEAFD_KACHE_REMOTE:-}" == *','* ]]; then
     cuteafd_compiler_cache_warn 'Docker mount paths contain a comma'; return 0
@@ -277,9 +284,15 @@ cuteafd_kache_docker_args() {
   if [[ -n "${CUTEAFD_KACHE_REMOTE:-}" ]] && ! timeout -k 1 3 test -d "$CUTEAFD_KACHE_REMOTE"; then
     cuteafd_compiler_cache_warn "remote unavailable ($CUTEAFD_KACHE_REMOTE)"; return 0
   fi
+  # Size the store from this host's disk; the container sees only a bind mount.
+  local max_size
+  if ! max_size="$(python3 "$(dirname "${BASH_SOURCE[0]}")/kache-max-size.py" "$cache/$(uname -m)")"; then
+    cuteafd_compiler_cache_warn "no kache size cap (${CUTEAFD_KACHE_MAX_SIZE:-default})"; return 0
+  fi
   [[ "$CUTEAFD_KACHE" == 1 ]] || printf '%s\n' --mount "type=bind,src=$wrapper,dst=/opt/cuteafd-kache,readonly"
   printf '%s\n' --mount "type=bind,src=$cache,dst=/opt/cuteafd-kache-cache" \
-    -e CUTEAFD_KACHE=/opt/cuteafd-kache -e CUTEAFD_KACHE_CACHE_DIR=/opt/cuteafd-kache-cache
+    -e CUTEAFD_KACHE=/opt/cuteafd-kache -e CUTEAFD_KACHE_CACHE_DIR=/opt/cuteafd-kache-cache \
+    -e "CUTEAFD_KACHE_MAX_SIZE=$max_size"
   if [[ -n "${CUTEAFD_KACHE_REMOTE:-}" ]]; then
     printf '%s\n' --mount "type=bind,src=$CUTEAFD_KACHE_REMOTE,dst=/opt/cuteafd-kache-remote" \
       -e CUTEAFD_KACHE_REMOTE=/opt/cuteafd-kache-remote
