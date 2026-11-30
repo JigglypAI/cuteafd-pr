@@ -219,11 +219,11 @@ impl ContextLayout {
                 ensure!(entries[0]["geometry"]["topk"] == 2048
                     && entries[0]["geometry"]["unit_rows"] == ROWS, "Kimi DSA context merge geometry differs");
             }
-            if dsa && name.contains("paged_staging_gather") {
+            if name.contains("paged_staging_gather") {
                 let geometry = &entries[0]["geometry"];
                 ensure!(geometry["row_bytes"] == format.record_bytes() && geometry["page_rows"] == ROWS
                     && geometry["page_bytes"] == ROWS * format.record_bytes(),
-                    "Kimi DSA context gather geometry differs");
+                    "Kimi context {name} gather geometry differs");
             }
             if name.contains("_partial") {
                 let bytes = entries[0]["scratch_bytes_at_capacity"]["scratch"].as_u64()
@@ -344,10 +344,14 @@ pub(crate) fn add_manifest_programs(manifest: &mut serde_json::Value) {
             // Combine is shared by the two record formats.
             let programs = manifest["programs"].as_array_mut().unwrap();
             if !programs.iter().any(|p| p["name"] == name) {
-                programs.push(serde_json::json!({"name":name,"scratch_bytes_at_capacity":{"scratch":bytes},
-                    "geometry":{"num_splits":16,"runtime_splits":true,"device_splits":true,"fixed_split_grid":16,"lse_base":2,
+                let geometry = if name.contains("paged_staging_gather") {
+                    serde_json::json!({"row_bytes":format.record_bytes(),"page_rows":ROWS,"page_bytes":ROWS * format.record_bytes()})
+                } else {
+                    serde_json::json!({"num_splits":16,"runtime_splits":true,"device_splits":true,"fixed_split_grid":16,"lse_base":2,
                         "heads_per_tile":if name.contains("_t8_") {8} else {16},
-                        "context_heads_per_tile":(1..=64).map(|rows| if rows < 4 {8} else {16}).collect::<Vec<_>>()}}));
+                        "context_heads_per_tile":(1..=64).map(|rows| if rows < 4 {8} else {16}).collect::<Vec<_>>()})
+                };
+                programs.push(serde_json::json!({"name":name,"scratch_bytes_at_capacity":{"scratch":bytes},"geometry":geometry}));
             }
         }
     }
@@ -572,6 +576,28 @@ mod tests {
                 let mut broken = manifest.clone();
                 broken["programs"].as_array_mut().unwrap().retain(|program| program["name"] != name);
                 assert!(ContextLayout::from_variant(&broken, format, 8192, 2752, 3, true, ROWS).is_err(), "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn k3_context_checks_each_gather_extent_before_admission() -> Result<()> {
+        let mut manifest = serde_json::json!({"programs":[]});
+        add_manifest_programs(&mut manifest);
+        for (format, name, row_bytes, page_bytes) in [
+            (MlaKvLayout::Bf16, "kimik3_paged_staging_gather", 1152, 73728),
+            (MlaKvLayout::Fp8, "kimik3_paged_staging_gather_fp8", 656, 41984),
+        ] {
+            let idx = manifest["programs"].as_array().unwrap().iter().position(|p| p["name"] == name).unwrap();
+            let geometry = serde_json::json!({"row_bytes":row_bytes,"page_rows":64,"page_bytes":page_bytes});
+            manifest["programs"][idx]["geometry"] = geometry;
+            ContextLayout::from_manifest(&manifest, format, 1024, 64, 1)?;
+            for (field, invalid) in [("row_bytes", row_bytes - 1), ("page_rows", 63), ("page_bytes", page_bytes + 1)] {
+                let mut broken = manifest.clone();
+                broken["programs"][idx]["geometry"][field] = invalid.into();
+                let error = ContextLayout::from_manifest(&broken, format, 1024, 64, 1).unwrap_err();
+                assert_eq!(error.to_string(), format!("Kimi context {name} gather geometry differs"), "{field}");
             }
         }
         Ok(())

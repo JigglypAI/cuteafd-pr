@@ -896,7 +896,8 @@ mod tests {
                     "scratch_bytes_at_capacity":{"scratch":64*48*16*(512*2+4)}}));
             }}
             programs.extend([serde_json::json!({"name":"kimik3_lse_combine2"}),
-                serde_json::json!({"name":format!("kimik3_paged_staging_gather{tag}")} )]);
+                serde_json::json!({"name":format!("kimik3_paged_staging_gather{tag}"),
+                    "geometry":{"row_bytes":format.record_bytes(),"page_rows":64,"page_bytes":64 * format.record_bytes()}})]);
             let manifest = serde_json::json!({"programs":programs});
             for extent in [8192, 1_048_576] {
                 // Ordered upload reservations live with the library, not the owner.

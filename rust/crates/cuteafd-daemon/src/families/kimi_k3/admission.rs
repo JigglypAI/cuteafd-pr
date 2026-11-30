@@ -1604,6 +1604,10 @@ pub(super) mod tests {
         let scratch = (64usize * 48 * 16 * 512 * 2).next_multiple_of(1024) + 64 * 48 * 16 * 4;
         let programs = cuteafd_loader::families::kimi_k3::context::program_names(format).into_iter()
             .map(|name| {
+                if name.contains("paged_staging_gather") {
+                    return serde_json::json!({"name":name,"geometry":{
+                        "row_bytes":format.record_bytes(),"page_rows":64,"page_bytes":64 * format.record_bytes()}});
+                }
                 let tile = if name.contains("_t8_") { 8 } else { 16 };
                 serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": scratch},
                     "geometry": {"num_splits":16,"runtime_splits":true,"device_splits":true,
