@@ -115,7 +115,8 @@ fn installed_bf16_and_fp8_startups_load_exactly_todays_programs() -> Result<()> 
                 assert_eq!(mixed, today, "{launch}: the full set changed the programs startup loads");
                 assert!(mixed.is_disjoint(&integer), "{launch}: startup loaded an integer-record program");
                 let other = if format == MlaKvLayout::Bf16 { MlaKvLayout::Fp8 } else { MlaKvLayout::Bf16 };
-                let stray = mixed.intersection(&records(other)).collect::<Vec<_>>();
+                let others = records(other);
+                let stray = mixed.intersection(&others).collect::<Vec<_>>();
                 assert!(stray.is_empty(), "{launch}: startup loaded {} programs: {stray:?}", other.label());
             }
         }

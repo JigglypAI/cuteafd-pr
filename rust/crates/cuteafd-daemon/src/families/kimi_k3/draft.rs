@@ -4,7 +4,7 @@ use crate::shared::{draft::remote::{Prepared, RemoteBridge}, fp8_linear::{Fp8Row
     memory::{device::{Allocation, DeviceOwner, Stream}, Tag}, peer_split::{RankDevice, TerminalState},
     speculation::dflash::{ContextRow, DflashDrafter, Draft, DraftSeq, TargetHead, TAP_ROWS}};
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::{GqaPlaneKvLayout, KvPrecision, MlaKvLayout, PhysicalKvLayout};
+use cuteafd_core::{GqaPlaneKvLayout, KvPrecision, MlaKvLayout};
 use cuteafd_ffi::{CuteafdDeviceBuffer, programs::Programs};
 use cuteafd_loader::{families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation},
     formats::dflash::{MlaDflashConfig, MlaDraftRuntimeLayout}, families::kimi_k3::{draft::DraftLayout, records::DraftKv}, placement::Demand};
@@ -943,7 +943,6 @@ mod tests {
     #[test]
     fn lithos_tp1_and_tp2_keep_one_whole_lead_local_body_and_native_taps() -> Result<()> {
         use cuteafd_loader::{formats::block_dspark::{BlockDsparkConfig, block_dspark_weight_recipe}, plan::testing::{t, write_safetensors}};
-        use cuteafd_core::GqaPlaneKvLayout;
         let root=tempfile::tempdir()?;
         let raw=include_str!("../../../../cuteafd-loader/src/families/kimi_k3/fixtures/lithos-dspark-config.json");
         std::fs::write(root.path().join("config.json"),raw)?;
