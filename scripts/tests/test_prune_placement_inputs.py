@@ -428,3 +428,78 @@ def test_expired_escaping_symlink_in_placement_prune_vs_grace_cutoff(cache, tmp_
 
     assert prune.run(cache, args, now_utc=t_expired) == 0
     assert not (store / sha(8)).exists()
+
+
+def test_oserror_and_000_dir_in_placement_prune_fail_closed_exit_2(cache, tmp_path, monkeypatch):
+    # Review #310 I1 + #2724: EIO (start & mid-run reread) and 0o000 dir in prune-placement-inputs
+    # fail closed with exit 2 and ABORTED log line (deleted & kept counts preserved).
+    import errno
+    store = cache / 'builds/placement-inputs'
+    future = (dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=10)).isoformat()
+    _write_pins(cache, [
+        {'path': f'builds/placement-inputs/{sha(8)}', 'owner': 'agy', 'expires': future, 'reason': 'EIO placement pin'},
+    ])
+    orig_stat = os.stat
+    target_real = prune.GC.real(store / sha(8))
+
+    # 1. Start-of-run EIO fails closed exit 2 without deleting anything.
+    def fail_eio(path, *args, **kwargs):
+        if Path(path) == target_real:
+            raise OSError(errno.EIO, 'Simulated placement EIO', str(path))
+        return orig_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', fail_eio)
+    assert run(cache, monkeypatch, '--delete', heads={}, mounts=[]) == 2
+    monkeypatch.setattr(os, 'stat', orig_stat)
+    assert (store / sha(3)).is_dir() and (store / sha(4)).is_dir() and (store / sha(8)).is_dir()
+    log_lines = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1 and 'ABORTED exit=2' in log_lines[0] and "pins[0].path cannot stat" in log_lines[0]
+
+    # 2. Mid-run reread EIO after deleting 1st unpinned publication (sha 3 or 4) stops with exit 2 + counts.
+    (cache / 'cache-gc.log').unlink()
+    reread = {'trigger': False}
+    real_remove = prune.remove
+
+    def trigger_after_first(publication, store_dir):
+        real_remove(publication, store_dir)
+        reread['trigger'] = True
+
+    def fail_midrun_eio(path, *args, **kwargs):
+        if reread['trigger'] and Path(path) == target_real:
+            raise OSError(errno.EIO, 'Simulated mid-run placement EIO', str(path))
+        return orig_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(prune, 'remove', trigger_after_first)
+    monkeypatch.setattr(os, 'stat', fail_midrun_eio)
+    assert run(cache, monkeypatch, '--delete', heads={}, mounts=[]) == 2
+    monkeypatch.setattr(os, 'stat', orig_stat)
+    monkeypatch.setattr(prune, 'remove', real_remove)
+    mid_log = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(mid_log) == 1
+    assert 'ABORTED exit=2' in mid_log[0] and 'deleted=1/2' in mid_log[0] and 'kept=8' in mid_log[0] and 'errors=0' in mid_log[0]
+
+    # 3. Real 0o000 unsearchable folder via real prune-placement-inputs subprocess (when non-root).
+    if os.geteuid() != 0:
+        locked = cache / 'builds/locked_pub_dir'
+        (locked / 'secret').mkdir(parents=True)
+        holder = cache / 'builds/holder_pub_locked'
+        holder.mkdir(parents=True)
+        (holder / 'link').symlink_to('../locked_pub_dir/secret')
+        _write_pins(cache, [
+            {'path': 'builds/holder_pub_locked/link', 'owner': 'agy', 'expires': future, 'reason': '000 dir placement'},
+        ])
+        (cache / 'cache-gc.log').unlink()
+        env = _fake_tools(tmp_path)
+        locked.chmod(0o000)
+        try:
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT), '--root', str(cache), '--keep-newest', '2', '--delete'],
+                capture_output=True, text=True, env=env, timeout=60,
+            )
+        finally:
+            locked.chmod(0o755)
+        assert res.returncode == 2
+        assert "pins[0].path cannot stat 'builds/holder_pub_locked/link'" in res.stderr
+        assert 'Traceback' not in res.stderr
+        sub_log = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+        assert len(sub_log) == 1 and 'ABORTED exit=2' in sub_log[0]

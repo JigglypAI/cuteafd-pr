@@ -968,3 +968,140 @@ def test_pin_date_regex_rejects_trailing_newline_and_unicode_digits_with_format_
     ])
     with pytest.raises(gc.PinError, match='must be YYYY-MM-DD'):
         gc.load_pin_manifest(cache, now_utc=dt.datetime(2026, 12, 1, 0, 0, 0, tzinfo=dt.timezone.utc))
+
+
+def test_permission_error_and_eio_across_all_pin_commands_and_mid_run_reread(cache, tmp_path, monkeypatch, capsys):
+    # Review #310 I1 + #2724: PermissionError (0o000 dir) and EIO on pin target stat fail closed
+    # with exit 2 naming the pin across cache-gc, --check-pins, and mid-run reread (never treated as missing).
+    import errno
+    future = (utc_today() + dt.timedelta(days=10)).isoformat()
+    write_pins(cache, [
+        {'path': 'builds/idle', 'owner': 'agy', 'expires': future, 'reason': 'EIO target stat'},
+    ])
+    orig_stat = os.stat
+    target_real = gc.real(cache / 'builds/idle')
+
+    def fail_eio(path, *args, **kwargs):
+        if Path(path) == target_real:
+            raise OSError(errno.EIO, 'Input/output error', str(path))
+        return orig_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', fail_eio)
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda r, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+    args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+    assert gc.check_pins(cache) == 2
+    assert "pins[0].path cannot stat 'builds/idle'" in capsys.readouterr().err
+    assert gc.collect(cache, args) == 2
+    monkeypatch.setattr(os, 'stat', orig_stat)
+    assert (cache / 'builds/idle').exists()
+    log_lines = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1
+    assert 'ABORTED exit=2' in log_lines[0] and "pins[0].path cannot stat 'builds/idle'" in log_lines[0]
+
+    # (b) Mid-run reread OSError (EIO) after deleting 1st candidate keeps 2nd and logs deleted & kept counts.
+    root_mid = tmp_path / 'midrun_eio'
+    make(root_mid / 'builds/aaa_kept/blob', size=4096)
+    make(root_mid / 'builds/bbb_first/blob', size=4096)
+    make(root_mid / 'builds/ccc_second/blob', size=4096)
+    for name in ('aaa_kept', 'bbb_first', 'ccc_second'):
+        backdate(root_mid / 'builds' / name)
+    write_pins(root_mid, [
+        {'path': 'builds/aaa_kept', 'owner': 'agy', 'expires': future, 'reason': 'Kept before mid-run EIO'},
+    ])
+    kept_real = gc.real(root_mid / 'builds/aaa_kept')
+    reread_state = {'trigger_eio': False}
+    real_remove = gc.remove
+
+    def trigger_eio_after_first(path):
+        real_remove(path)
+        if path.name == 'bbb_first':
+            reread_state['trigger_eio'] = True
+
+    def fail_midrun_eio(path, *args, **kwargs):
+        if reread_state['trigger_eio'] and Path(path) == kept_real:
+            raise OSError(errno.EIO, 'Simulated mid-run EIO', str(path))
+        return orig_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(gc, 'remove', trigger_eio_after_first)
+    monkeypatch.setattr(os, 'stat', fail_midrun_eio)
+    assert gc.collect(root_mid, args) == 2
+    monkeypatch.setattr(os, 'stat', orig_stat)
+    monkeypatch.setattr(gc, 'remove', real_remove)
+    mid_out = capsys.readouterr().out
+    assert 'kept     build' in mid_out and 'Kept before mid-run EIO' in mid_out
+    assert not (root_mid / 'builds/bbb_first').exists()
+    assert (root_mid / 'builds/ccc_second/blob').is_file()
+    mid_log = (root_mid / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(mid_log) == 1
+    assert 'ABORTED exit=2' in mid_log[0] and 'deleted=1/2' in mid_log[0] and 'kept=1' in mid_log[0] and 'errors=0' in mid_log[0]
+
+    # (c) Real 0o000 unsearchable parent directory via real cache-gc and --check-pins subprocesses (when non-root).
+    if os.geteuid() != 0:
+        locked = cache / 'builds/locked_dir'
+        (locked / 'secret').mkdir(parents=True)
+        holder = cache / 'builds/holder_locked'
+        holder.mkdir(parents=True)
+        (holder / 'link').symlink_to('../locked_dir/secret')
+        write_pins(cache, [
+            {'path': 'builds/holder_locked/link', 'owner': 'agy', 'expires': future, 'reason': '000 dir target'},
+        ])
+        (cache / 'cache-gc.log').unlink()
+        env_path = fake_docker(tmp_path, [])
+        locked.chmod(0o000)
+        try:
+            chk = subprocess.run(
+                [sys.executable, str(SCRIPT), '--check-pins', '--root', str(cache)],
+                capture_output=True, text=True, env={**os.environ, 'PATH': env_path}, timeout=30,
+            )
+            res = run_script(cache, path=env_path)
+        finally:
+            locked.chmod(0o755)
+        assert chk.returncode == 2
+        assert "pins[0].path cannot stat 'builds/holder_locked/link'" in chk.stderr
+        assert 'Traceback' not in chk.stderr
+        assert res.returncode == 2
+        assert "pins[0].path cannot stat 'builds/holder_locked/link'" in res.stderr
+        assert 'Traceback' not in res.stderr
+        assert (cache / 'builds/idle').exists()
+        sub_log = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+        assert len(sub_log) == 1 and 'ABORTED exit=2' in sub_log[0]
+
+
+def test_explicit_today_and_utc_midnight_single_clock_boundaries(cache):
+    # Review #310 NIT 1 + #2724: explicit today= and single UTC clock keep manifest.now_utc.date(),
+    # status, days_left, and grace day counters consistent across every midnight UTC transition.
+    write_pins(cache, [
+        {'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-12-10', 'reason': 'Single clock test'},
+    ])
+    # Explicit today= path (now_utc omitted AND mismatched now_utc overridden cleanly).
+    for explicit_day, expected_status, expected_snippet in [
+        (dt.date(2026, 12, 9), 'expiring_soon', 'expiring_soon, 1d until expiry'),
+        (dt.date(2026, 12, 10), 'expiring_soon', 'expiring_soon, 0d until expiry'),
+        (dt.date(2026, 12, 11), 'grace', 'grace, day 1/7'),
+        (dt.date(2026, 12, 17), 'grace', 'grace, day 7/7'),
+        (dt.date(2026, 12, 18), 'expired', 'expired evidence pin (not protecting)'),
+    ]:
+        manifest = gc.load_pin_manifest(cache, today=explicit_day)
+        assert manifest.now_utc.date() == explicit_day
+        assert manifest.pins[0].status == expected_status
+        lines = []
+        gc.report_pins(manifest, emit=lines.append)
+        assert any(expected_snippet in line for line in lines), (explicit_day, lines)
+
+    # Just before and after midnight UTC transitions via single now_utc clock.
+    for instant, expected_status, expected_snippet in [
+        (dt.datetime(2026, 12, 9, 23, 59, 59, tzinfo=dt.timezone.utc), 'expiring_soon', 'expiring_soon, 1d until expiry'),
+        (dt.datetime(2026, 12, 10, 0, 0, 0, tzinfo=dt.timezone.utc), 'expiring_soon', 'expiring_soon, 0d until expiry'),
+        (dt.datetime(2026, 12, 10, 23, 59, 59, tzinfo=dt.timezone.utc), 'expiring_soon', 'expiring_soon, 0d until expiry'),
+        (dt.datetime(2026, 12, 11, 0, 0, 0, tzinfo=dt.timezone.utc), 'grace', 'grace, day 1/7'),
+        (dt.datetime(2026, 12, 17, 23, 59, 59, tzinfo=dt.timezone.utc), 'grace', 'grace, day 7/7'),
+        (dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc), 'expired', 'expired evidence pin (not protecting)'),
+    ]:
+        manifest = gc.load_pin_manifest(cache, now_utc=instant)
+        assert manifest.now_utc.date() == instant.date()
+        assert manifest.pins[0].status == expected_status
+        lines = []
+        gc.report_pins(manifest, emit=lines.append)
+        assert any(expected_snippet in line for line in lines), (instant, lines)

@@ -208,7 +208,7 @@ def gather(root, *, now_utc=None):
     GC.real.cache_clear()
     try:
         manifest = GC.load_pin_manifest(root, now_utc=now_utc)
-    except GC.PinError as error:
+    except (GC.PinError, OSError) as error:
         return None, f'invalid evidence pin manifest ({root / GC.PINS_FILE}): {error}'
     heads = open_pr_commits()
     if heads is None:
@@ -324,7 +324,7 @@ def run(root, args, *, now_utc=None):
         return GC.abort_run(
             root, problem, log_fn=log, log_suffix='deleting nothing more',
             dry_run=not args.delete, before=before, deleted=deleted, total=len(chosen),
-            deleted_allocated=deleted_allocated, errors=len(errors),
+            deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
             kept_lines=kept_lines, now_utc=when, prefix='placement publications:',
         )
 
@@ -345,7 +345,7 @@ def run(root, args, *, now_utc=None):
             GC.real.cache_clear()
             try:
                 manifest = GC.load_pin_manifest(root, now_utc=reread_dt)
-            except GC.PinError as pin_error:
+            except (GC.PinError, OSError) as pin_error:
                 problem = f'invalid evidence pin manifest ({root / GC.PINS_FILE}): {pin_error}'
                 return abort_mid_run(problem, reread_dt)
             references.gc.pins = manifest.active

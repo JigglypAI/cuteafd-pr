@@ -310,7 +310,13 @@ def _resolve_pin_path(root, posix, raw_path, index):
         raise PinError(f'pins[{index}].path resolves outside {top}/: {raw_path!r}')
     if resolved not in protected:
         protected.append(resolved)
-    exists = written.exists()
+    try:
+        os.stat(written)
+        exists = True
+    except (FileNotFoundError, NotADirectoryError):
+        exists = False
+    except OSError as error:
+        raise PinError(f'pins[{index}].path cannot stat {raw_path!r}: {error}') from error
     return written, resolved, tuple(protected), exists
 
 
@@ -369,8 +375,15 @@ def load_pin_manifest(root, *, now_utc=None, today=None) -> PinManifest:
     Fully expired pins (past the 7-day grace window) are syntax/schema/date-validated
     without resolving symlinks on disk so a repointed stale entry cannot halt GC.
     """
-    now_dt = utc_now(now_utc)
-    today_utc = today if today is not None else now_dt.date()
+    if today is not None:
+        today_utc = today
+        now_dt = (utc_now(now_utc) if now_utc is not None
+                  else dt.datetime(today.year, today.month, today.day, tzinfo=dt.timezone.utc))
+        if now_dt.date() != today_utc:
+            now_dt = dt.datetime(today.year, today.month, today.day, tzinfo=dt.timezone.utc)
+    else:
+        now_dt = utc_now(now_utc)
+        today_utc = now_dt.date()
     pins_path, raw_bytes = _read_pin_manifest_bytes(root)
     if raw_bytes is None:
         return PinManifest(path=pins_path, found=False, pins=(), now_utc=now_dt)
@@ -523,17 +536,17 @@ def append_gc_log(root: Path, line: str):
 
 
 def format_aborted_summary(reason: str, *, exit_code: int = 2, deleted: int = 0, total: int = 0,
-                           deleted_allocated: int = 0, freed: int = 0, errors: int = 0,
+                           deleted_allocated: int = 0, freed: int = 0, kept: int = 0, errors: int = 0,
                            now_utc=None, prefix: str = '') -> str:
     label = f'{prefix} ' if prefix else ''
     return (f'{utc_stamp(now_utc)} {label}ABORTED exit={exit_code} '
             f'deleted={deleted}/{total} deleted_allocated={deleted_allocated} B ({gib(deleted_allocated)}) '
-            f'freed={gib(freed)} (df) errors={errors} reason={reason}')
+            f'freed={gib(freed)} (df) kept={kept} errors={errors} reason={reason}')
 
 
 def abort_run(root: Path, reason: str, *, log_fn=log, log_suffix: str = 'deleting nothing',
               dry_run: bool = False, before: int | None = None, deleted: int = 0, total: int = 0,
-              deleted_allocated: int = 0, errors: int = 0, kept_lines=(), now_utc=None,
+              deleted_allocated: int = 0, kept: int = 0, errors: int = 0, kept_lines=(), now_utc=None,
               prefix: str = '', exit_code: int = 2) -> int:
     """Shared early-abort handler across cache-gc and prune-placement-inputs."""
     log_fn(f'{reason}; {log_suffix}')
@@ -543,7 +556,7 @@ def abort_run(root: Path, reason: str, *, log_fn=log, log_suffix: str = 'deletin
         freed = (free_bytes(root) - before) if before is not None else 0
         aborted = format_aborted_summary(
             reason, exit_code=exit_code, deleted=deleted, total=total,
-            deleted_allocated=deleted_allocated, freed=freed, errors=errors,
+            deleted_allocated=deleted_allocated, freed=freed, kept=kept, errors=errors,
             now_utc=now_utc, prefix=prefix,
         )
         print(aborted)
@@ -816,7 +829,7 @@ def check_pins(root, *, now_utc=None):
     real.cache_clear()
     try:
         manifest = load_pin_manifest(root, now_utc=now_utc)
-    except PinError as error:
+    except (PinError, OSError) as error:
         log(f'invalid evidence pin manifest ({root / PINS_FILE}): {error}')
         return 2
     report_pins(manifest, emit=print)
@@ -875,7 +888,7 @@ def collect(root, args, *, now_utc=None):
     real.cache_clear()
     try:
         env, partial, manifest = gather(root, now_utc=start_dt)
-    except PinError as error:
+    except (PinError, OSError) as error:
         reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
         return abort_run(root, reason, dry_run=args.dry_run, now_utc=start_dt)
     gathered = time.time()
@@ -908,13 +921,13 @@ def collect(root, args, *, now_utc=None):
                 if env is not None:
                     env.pins = manifest.active
             active_pins = manifest.active
-        except PinError as error:
+        except (PinError, OSError) as error:
             reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
             kept_lines = [f'kept     {c.kind:8} {c.path}: {c.reason}' for c in kept]
             return abort_run(
                 root, reason, log_suffix='aborting remaining deletions',
                 dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
-                deleted_allocated=deleted_allocated, errors=len(errors),
+                deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors),
                 kept_lines=kept_lines, now_utc=reread_dt,
             )
         fresh = Candidate(candidate.path, candidate.kind)
@@ -941,12 +954,12 @@ def collect(root, args, *, now_utc=None):
         try:
             manifest = load_pin_manifest(root, now_utc=reread_dt)
             active_pins = manifest.active
-        except PinError as error:
+        except (PinError, OSError) as error:
             reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
             return abort_run(
                 root, reason, log_suffix='aborting empty-directory cleanup',
                 dry_run=args.dry_run, before=before, deleted=deleted, total=len(chosen),
-                deleted_allocated=deleted_allocated, errors=len(errors), now_utc=reread_dt,
+                deleted_allocated=deleted_allocated, kept=len(kept), errors=len(errors), now_utc=reread_dt,
             )
         prune_empty(root / 'wip-run', cutoff, emptied, pins=active_pins)
     docker = 'docker prune skipped' if args.no_docker_prune else builder_prune(args.days, args.dry_run)
