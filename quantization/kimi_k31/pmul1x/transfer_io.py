@@ -67,4 +67,3 @@ def atomic_output(path, protected=()):
             os.fsync(fd)
         finally:
             os.close(fd)
-
