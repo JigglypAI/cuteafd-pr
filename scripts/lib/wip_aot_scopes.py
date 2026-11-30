@@ -117,13 +117,9 @@ def _hub_helper_python() -> Path | None:
     if os.environ.get('CUTEAFD_GATE_VENV'):
         candidates.append(Path(os.environ['CUTEAFD_GATE_VENV']) / 'bin/python')
     else:
-        try:
-            sys.path.insert(0, str(repo / 'scripts/lib'))
-            import cuteafd_paths
-            candidates.append(cuteafd_paths.cache_root(repo) / 'gate-venv/bin/python')
-        except Exception:
-            pass
-        candidates.append(Path.home() / '.cache/cuteafd/gate-venv/bin/python')
+        sys.path.insert(0, str(repo / 'scripts/lib'))
+        import cuteafd_paths
+        candidates.append(cuteafd_paths.cache_root(repo) / 'gate-venv/bin/python')
     git_common = subprocess.run(
         ['git', '-C', str(repo), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
         text=True, capture_output=True,

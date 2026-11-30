@@ -41,12 +41,6 @@ ALLOWED = {
     # Read-only fallback to a busy Spark's pre-move idle-memory sample; boot-keyed,
     # so it goes stale at the next reboot or idle measurement.
     "scripts/launch/spark-memory-probe.py": ["PRE_MOVE_CACHE = Path('.cache/cuteafd/spark-idle-memory.json')"],
-    # TEMPORARY, the next two entries only: both files feed the placement-inputs key, so
-    # changing them needs a new publication. The default output path and the gate-venv
-    # read move in the next placement-inputs batch, which removes these entries; Phase F
-    # stays open until then.
-    "scripts/build/compare-sm-exports.py": ['default=Path.home() / ".cache/cuteafd/builds/plat1-sm120/sm-exports")'],
-    "scripts/lib/wip_aot_scopes.py": ["candidates.append(Path.home() / '.cache/cuteafd/gate-venv/bin/python')"],
     # Proves the pre-move builds tree is never admitted as a build root.
     "rust/crates/cuteafd-core/src/paths.rs": ['let safe_legacy = home.join(".cache/cuteafd/builds");'],
 }

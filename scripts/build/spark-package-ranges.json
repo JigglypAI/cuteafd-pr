@@ -6,6 +6,7 @@
     "scripts/build/mxfp4-layouts.json",
     "rust/crates/cuteafd-core/src/serving_capacity.rs",
     "scripts/build/spark-package-ranges.json",
+    "scripts/lib/cuteafd_paths.py",
     "scripts/lib/wip_aot_scopes.py",
     "scripts/lib/checkpoint-family.py",
     "scripts/launch/preflight-spark-packages.py"

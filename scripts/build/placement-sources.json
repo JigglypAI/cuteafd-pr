@@ -58,6 +58,7 @@
    "scripts/build/mxfp4-layouts.json",
    "scripts/build/spark-package-ranges.json",
    "scripts/build/verify-sparkinfer-source.py",
+   "scripts/lib/cuteafd_paths.py",
    "scripts/qualify/deepseek_v41/inspect-cute-object.py"
   ],
   "v4": [
@@ -112,6 +113,7 @@
    "scripts/build/mxfp4-layouts.json",
    "scripts/build/spark-package-ranges.json",
    "scripts/build/verify-sparkinfer-source.py",
+   "scripts/lib/cuteafd_paths.py",
    "scripts/qualify/deepseek_v41/inspect-cute-object.py"
   ]
  },
