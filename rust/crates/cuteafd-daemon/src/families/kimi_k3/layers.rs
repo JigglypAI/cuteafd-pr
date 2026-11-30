@@ -13,7 +13,34 @@ use super::{block::MixSite, device::{CorePartial, CoreShape, LocalLane}, spark::
 use crate::shared::experts::rtx::{exl3::Exl3Tp2, ExpertInput, Routes, RtxExpertLayer, RtxShard, combine::TokenOwnerReduce, pair::SubmissionScope};
 use std::{cell::{Cell, RefCell}, ffi::c_void, rc::Rc};
 
+#[derive(Default)]
+struct ResidentAttention {
+    weights: Vec<u8>,
+    kv: Vec<u8>,
+    indexer: Option<Vec<u8>>,
+}
+
+impl ResidentAttention {
+    fn bind(plan: &LayerExecutionPlan, layer: usize, local: &[LocalLane<'_>]) -> Result<Self> {
+        let mut owners = Self::default();
+        for (rank, local) in local.iter().enumerate() {
+            let (weights, kv, indexer) = local.attention_resident(layer)?;
+            if weights { owners.weights.push(rank as u8); }
+            if kv { owners.kv.push(rank as u8); }
+            if let Some(present) = indexer {
+                let ranks = owners.indexer.get_or_insert_with(Vec::new);
+                if present { ranks.push(rank as u8); }
+            }
+        }
+        plan.validate_state_owners(layer, &owners.weights)?;
+        plan.validate_state_owners(layer, &owners.kv)?;
+        if let Some(indexer) = &owners.indexer { plan.validate_state_owners(layer, indexer)?; }
+        Ok(owners)
+    }
+}
+
 struct LaneJoins<'a> {
+    owners: Vec<ResidentAttention>,
     streams: Vec<Rc<Stream<'a>>>,
     produced: RefCell<Vec<Event<'a>>>,
     landed: RefCell<Vec<Event<'a>>>,
@@ -53,7 +80,9 @@ pub(crate) struct Ticket {
 
 impl<'a> Execution<'a> {
     pub(crate) fn new(plan: LayerExecutionPlan, peer: Option<&PeerExchange<'a>>, hops: Option<&HopLink<'a>>,
-        exchange_streams: Vec<Rc<Stream<'a>>>, streams: Vec<Vec<Rc<Stream<'a>>>>) -> Result<Self> {
+        exchange_streams: Vec<Rc<Stream<'a>>>, local: &[Vec<LocalLane<'a>>]) -> Result<Self> {
+        let streams = local.iter().map(|ranks| ranks.iter().map(|rank| rank.stream().clone()).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
         ensure!(streams.len() as u64 == plan.spec().lanes && !streams.is_empty(),
             "Kimi layer streams differ from admitted lanes");
         let devices = exchange_streams.iter().map(|stream| stream.device.id).collect::<Vec<_>>();
@@ -89,7 +118,9 @@ impl<'a> Execution<'a> {
                 [streams[0].clone(), streams[1].clone()], lane, plan.spec().rows as usize, 3584))
                 .transpose()?.map(RefCell::new);
             let narrow = streams[0].device.run(|| streams[0].device.library.f32_bf16_narrow())?;
-            Ok(LaneJoins { streams, produced, landed, reducer, narrow })
+            let owners = (0..plan.modes().len()).map(|layer| ResidentAttention::bind(&plan, layer, &local[lane]))
+                .collect::<Result<_>>()?;
+            Ok(LaneJoins { owners, streams, produced, landed, reducer, narrow })
         }).collect::<Result<_>>()?;
         Ok(Self { skip_routed_experts: false, expert_usage: None, usage_phase: Cell::new(cuteafd_ffi::expert_usage::UsagePhase::Prefill), plan, lanes, entry_lane: Cell::new(None), state_ready, state_pending })
     }
@@ -621,7 +652,7 @@ pub(crate) struct Bindings<'e, 'a, 's> {
     lane: usize,
     rows: usize,
     speculative: bool,
-    owners: Vec<(Vec<u8>, Vec<u8>, Option<Vec<u8>>)>,
+    owners: &'e [ResidentAttention],
     completed: usize,
     pending: Option<FfnTicket>,
     draft: Option<&'e super::draft::NativeDraft<'a>>,
@@ -652,7 +683,6 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
         scope: &'e SubmissionScope<'s>, lane: usize, rows: usize, speculative: bool) -> Result<Self> {
         let protocol = execution.protocol(peer, hops)?;
         let joins = execution.lanes.get(lane).context("Kimi binding lane outside admission")?;
-        validate_rank_plan(&execution.plan, local.len())?;
         ensure!((1..=execution.plan.spec().rows as usize).contains(&rows)
             && local.len() == joins.streams.len() && experts.len() == local.len()
             && execution.plan.modes().len() == local[0].config().layers,
@@ -662,30 +692,11 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
                 && local[rank].lane_index() == lane && rows <= local[rank].rows(),
                 "Kimi layer binding differs from admitted lane owner");
         }
-        let mut owners = Vec::new();
-        for layer in 0..execution.plan.modes().len() {
-            let mut resident = (Vec::new(), Vec::new(), None::<Vec<u8>>);
-            for rank in 0..local.len() {
-                let (weights, state, indexer) = local[rank].attention_resident(layer)?;
-                if weights { resident.0.push(rank as u8); }
-                if state { resident.1.push(rank as u8); }
-                if let Some(present) = indexer {
-                    let list = resident.2.get_or_insert_with(Vec::new);
-                    if present { list.push(rank as u8); }
-                }
-            }
-            execution.plan.validate_state_owners(layer, &resident.0)?;
-            execution.plan.validate_state_owners(layer, &resident.1)?;
-            if let Some(indexer) = &resident.2 {
-                execution.plan.validate_state_owners(layer, indexer)?;
-            }
-            owners.push(resident);
-        }
         if let Some(peer) = peer {
             for rank in 0..local.len() { peer.recv(rank, lane)?; }
             ensure!(peer.slot_bytes() >= rows * 7168 * 2, "Kimi peer slot shorter than hidden rows");
         }
-        Ok(Self { execution, scope, local, routed, experts, protocol, lane, rows, speculative, owners, completed: 0, pending: None, draft: None, tap_first: 0, defer_publication: false, packed: None })
+        Ok(Self { execution, scope, local, routed, experts, protocol, lane, rows, speculative, owners: &joins.owners, completed: 0, pending: None, draft: None, tap_first: 0, defer_publication: false, packed: None })
     }
 
     fn begin_local_ffn(&mut self, layer: usize, owner: Option<usize>) -> Result<FfnTicket> {
@@ -1032,7 +1043,7 @@ impl PipelineKernels for Bindings<'_, '_, '_> {
     type FfnTicket = FfnTicket;
     fn state_owners(&self, layer: usize) -> Result<AttentionStateOwners<'_>> {
         let owners = self.owners.get(layer).context("Kimi layer census outside inventory")?;
-        Ok(AttentionStateOwners { weights: &owners.0, kv: &owners.1, indexer: owners.2.as_deref(), compressor: None })
+        Ok(AttentionStateOwners { weights: &owners.weights, kv: &owners.kv, indexer: owners.indexer.as_deref(), compressor: None })
     }
     fn begin_ffn(&mut self, layer: usize, owner: Option<usize>) -> Result<FfnTicket> {
         if self.local.len() == 1 { return self.begin_local_ffn(layer, owner); }

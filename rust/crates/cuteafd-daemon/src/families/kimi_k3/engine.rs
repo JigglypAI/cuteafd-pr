@@ -332,8 +332,7 @@ impl<'a> Engine<'a> {
                     exchange_streams[rank].device.library), "Kimi local and exchange native libraries differ");
             }
         }
-        let streams = local.iter().map(|ranks| ranks.iter().map(|local| local.stream().clone()).collect()).collect();
-        let execution = Execution::new(plan, peer.as_deref(), hops.as_ref(), exchange_streams.clone(), streams)?;
+        let execution = Execution::new(plan, peer.as_deref(), hops.as_ref(), exchange_streams.clone(), &local)?;
         let depth = crate::shared::prefill_depth::PrefillDepth::new(prefill.waves, prefill.unit_rows)?;
         let served_context = local[0][0].max_context();
         Ok(Self { probe_media: RefCell::new(Default::default()), host_prefix: None, max_pool_tokens_no_onboard: None, target_view, depth, draft: None, execution, lanes: RefCell::new(Lanes { local, routed, io, experts }),

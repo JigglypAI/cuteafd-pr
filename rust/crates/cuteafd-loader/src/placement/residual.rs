@@ -310,9 +310,13 @@ impl LayerExecutionPlan {
     /// independent of whether its FFN is split. Split modes retain both ranks;
     /// context page parity is still handled by the context adapter.
     pub fn attention_owners(&self, layer: usize) -> Result<Vec<u8>, LayerPlanError> {
-        Ok(match self.mode(layer)? {
-            LayerMode::Whole { gpu, .. } => vec![gpu],
-            LayerMode::HeadSplit | LayerMode::ContextSplit => vec![0, 1],
+        Ok(self.attention_owner_slice(layer)?.to_vec())
+    }
+
+    fn attention_owner_slice(&self, layer: usize) -> Result<&[u8], LayerPlanError> {
+        Ok(match self.modes.get(layer).ok_or(LayerPlanError::Layer(layer))? {
+            LayerMode::Whole { gpu, .. } => std::slice::from_ref(gpu),
+            LayerMode::HeadSplit | LayerMode::ContextSplit => &[0, 1],
         })
     }
 
@@ -347,11 +351,12 @@ impl LayerExecutionPlan {
     }
 
     pub fn validate_state_owners(&self, layer: usize, actual: &[u8]) -> Result<(), LayerPlanError> {
-        let expected = self.attention_owners(layer)?;
+        let expected = self.attention_owner_slice(layer)?;
+        // Split attention accepts either rank order. Build owned diagnostics only on a mismatch.
+        if actual == expected || (expected.len() == 2 && actual.iter().rev().eq(expected)) { return Ok(()); }
         let mut actual = actual.to_vec();
         actual.sort_unstable();
-        if actual != expected { return Err(LayerPlanError::StateOwners { layer, actual, expected }); }
-        Ok(())
+        Err(LayerPlanError::StateOwners { layer, actual, expected: expected.to_vec() })
     }
 }
 
