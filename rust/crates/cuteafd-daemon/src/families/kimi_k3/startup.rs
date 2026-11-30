@@ -342,7 +342,8 @@ pub(crate) fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeL
         (true, false) => &["kimik3", "kimik31"][..],
         (true, true) => &["kimik3", "kimik31", "kimi"][..],
     };
-    let mut selected = cuteafd_loader::placement::ProgramSet::from_names(program_families, programs.names());
+    let mut selected = cuteafd_loader::families::kimi_k3::records::launch_programs(
+        cuteafd_loader::placement::ProgramSet::from_names(program_families, programs.names()));
     selected.names.extend(native_exports.programs.iter().cloned());
     selected.names.sort();
     selected.names.dedup();
