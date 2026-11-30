@@ -1097,15 +1097,21 @@ mod tests {
             ("inkling2_mini", ["serve-inkling2-mini", "inkling2-mini-golden"]),
         ] {
             for command in commands {
-                let refused = |option, key, value| {
-                    let error = super::Cli::try_parse_from(["cuteafd", command, option, value]).unwrap_err();
-                    assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation, "{command}: {error}");
-                    assert!(error.to_string().contains(&format!("{family} {key}={value} needs K3/K4")),
-                        "{command}: {error}");
+                // Missing required startup arguments are reported after option values have been parsed.
+                let parses = |option, value| {
+                    match super::Cli::try_parse_from(["cuteafd", command, option, value]) {
+                        Ok(_) => true,
+                        Err(e) => e.kind() == clap::error::ErrorKind::MissingRequiredArgument,
+                    }
                 };
-                for value in ["i8", "i8:i4", "i4"] { refused("--gqa-kv-cache", "GQA_KV_CACHE", value); }
-                if family == "minimax_m3" { refused("--gqa-kv-cache", "GQA_KV_CACHE", "bf16"); }
-                if family.starts_with("inkling") { refused("--swa-kv-cache", "SWA_KV_CACHE", "i8"); }
+                for value in ["bf16", "fp8", "i8", "i8:i4", "i4"] {
+                    assert!(parses("--gqa-kv-cache", value), "{command} {value}");
+                }
+                assert!(!parses("--gqa-kv-cache", "i4:i8"), "{command}");
+                if family.starts_with("inkling") {
+                    assert!(parses("--swa-kv-cache", "i8"), "{command}");
+                    assert!(!parses("--swa-kv-cache", "i4"), "{command}");
+                }
             }
         }
     }

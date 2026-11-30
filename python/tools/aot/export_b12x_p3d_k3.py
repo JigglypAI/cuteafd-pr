@@ -1,4 +1,4 @@
-"""Candidate-only K3 target cache programs; no changes to shipping worklists."""
+"""Native target and sliding-window cache programs for the selected serving geometries."""
 
 import dataclasses
 import inspect
@@ -52,7 +52,7 @@ def require_p3d_k3(geometries):
     except (ImportError, AttributeError, TypeError, ValueError):
         ok = False
     if not ok:
-        raise SystemExit("--p3d-k3-kv needs the K3 kernels in the verified sparkinfer pin")
+        raise SystemExit("native target KV exports need the K3 kernels in the verified sparkinfer pin")
 
 
 def programs(geometries, decode_rows, prefill_rows):

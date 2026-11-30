@@ -2475,33 +2475,32 @@ mod tests {
     }
 
     #[test]
-    fn p3d_staged_records_refuse_before_resolving_shipping_layouts() {
+    fn p3d_target_selection_keeps_independent_draft_records() {
         for family in ["qwen4", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3"] {
-            for value in ["i8", "i8:i4", "i4"] {
-                let error = resolved_kv(family, &[("GQA_KV_CACHE", value)]).unwrap_err();
-                assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
+            for value in ["bf16", "fp8", "i8", "i8:i4", "i4"] {
+                let kv = resolved_kv(family, &[("GQA_KV_CACHE", value)]).unwrap();
+                let selected = match family {
+                    "qwen4" => kv.qwen.to_string(),
+                    "qwen3_5" => kv.dense_qwen.to_string(),
+                    "minimax_m3" => kv.minimax.format().to_string(),
+                    _ => kv.inkling.to_string(),
+                };
+                assert_eq!(selected, value, "{family}");
             }
-            assert!(resolved_kv(family, &[]).is_ok());
+            assert!(resolved_kv(family, &[("GQA_KV_CACHE", "i4:i8")]).is_err());
         }
-        for (family, key, value) in [
-            ("minimax_m3", "DRAFT_KV_CACHE", "fp8"),
-            ("minimax_m3", "DRAFT_KV_CACHE", "i8"),
-            ("qwen3_5", "DRAFT_KV_CACHE", "fp8"),
-            ("qwen3_5", "DRAFT_KV_CACHE", "i8"),
-            ("qwen3_5", "DRAFT_KV_CACHE", "i4"),
-            ("inkling2", "DRAFT_KV_CACHE", "i8"),
-            ("inkling2_mini", "DRAFT_KV_CACHE", "i8"),
-            ("inkling2", "SWA_KV_CACHE", "i8"),
-            ("inkling2_mini", "DRAFT_KV_CACHE", "i8"),
-        ] {
-            let error = resolved_kv(family, &[(key, value)]).unwrap_err();
-            assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
+        for family in ["inkling2", "inkling2_mini"] {
+            let kv = resolved_kv(family, &[("GQA_KV_CACHE", "i8:i4"), ("SWA_KV_CACHE", "i8")]).unwrap();
+            assert_eq!(kv.inkling_swa.to_string(), "i8");
+            assert_eq!(kv.inkling.to_string(), "i8:i4");
+            assert!(resolved_kv(family, &[("SWA_KV_CACHE", "i4")]).is_err());
         }
-        let error = resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "bf16")]).unwrap_err();
-        assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
-        for family in ["minimax_m3", "inkling2", "inkling2_mini"] {
-            let error = resolved_kv(family, &[("DRAFT_KV_CACHE", "i4")]).unwrap_err();
-            assert!(format!("{error:#}").contains("windowed or mixed"));
+        for family in ["qwen3_5", "minimax_m3", "inkling2", "inkling2_mini"] {
+            for draft in ["bf16", "fp8", "i8", "i4"] {
+                let config = [("GQA_KV_CACHE", "i8:i4"), ("DRAFT_KV_CACHE", draft)];
+                assert_eq!(resolved_kv(family, &config).is_ok(),
+                    draft == "bf16" || family.starts_with("inkling") && draft == "fp8", "{family} {draft}");
+            }
         }
     }
 

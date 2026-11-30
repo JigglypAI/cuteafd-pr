@@ -626,18 +626,7 @@ mod p3c_prep_tests {
     }
 }
 
-/// P3-D selectors are staging only; serving requires native layout, admission,
-/// prefix identity, reader/writer and measured qualification on each family.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum P3dRecord {
-    Target(GqaKvFormat),
-    Sliding(KvPrecision),
-}
-
-/// Each entry qualifies one physical record for one family. Drafters retain
-/// their independently implemented floating record choices.
-const QUALIFIED_P3D_RECORDS: &[(&str, P3dRecord)] = &[];
-
+/// Validate the physical target and sliding rows selected by the native execution path.
 pub fn require_p3d_row_serving(family: &str, target: GqaRowServingLayout, sliding: Option<GqaRowServingLayout>)
     -> Result<(), KvFormatError> {
     let swa = sliding.map(|layout| match layout {
@@ -648,112 +637,38 @@ pub fn require_p3d_row_serving(family: &str, target: GqaRowServingLayout, slidin
 }
 
 pub fn require_p3d_kv_serving(family: &str, set: &KvFormatSet, draft: Option<&str>) -> Result<(), KvFormatError> {
-    require_p3d_records(family, set, draft, QUALIFIED_P3D_RECORDS)
-}
-
-fn require_p3d_records(family: &str, set: &KvFormatSet, draft: Option<&str>, qualified: &[(&str, P3dRecord)])
-    -> Result<(), KvFormatError> {
     use KvPrecision::*;
-    let dense = family == "qwen3_5";
-    let minimax = family == "minimax_m3";
     let inkling = matches!(family, "inkling2" | "inkling2_mini");
-    if !(family == "qwen4" || dense || minimax || inkling) {
+    if !(inkling || matches!(family, "qwen4" | "qwen3_5" | "minimax_m3")) {
         return Ok(());
     }
-    let reject = |key, choice: String| {
-        Err(KvFormatError::NeedsK3Serving {
-            family: family.into(), key, choice, phase: "P3-D",
-        })
-    };
-    let draft = draft.map(str::parse::<KvPrecision>).transpose()?;
-    if (minimax || inkling) && draft == Some(I4) {
-        // MiniMax uses a windowed ring; Inkling has mixed context policies.
-        return Err(KvFormatError::Unsupported {
-            cache: "DRAFT_KV_CACHE (windowed or mixed)",
-            choice: "i4".into(),
-            supported: if minimax { "bf16" } else { "fp8, bf16" },
-        });
+    if let Some(global) = set.gqa {
+        GqaRowServingLayout::resolve(global)?;
     }
-    if let Some(gqa) = set.gqa {
-        let integer = matches!((gqa.k, gqa.v), (I8, I8) | (I8, I4) | (I4, I4));
-        if (integer || minimax && gqa == GqaKvFormat::uniform(Bf16))
-            && !qualified.contains(&(family, P3dRecord::Target(gqa))) {
-            return reject("GQA_KV_CACHE", gqa.to_string());
+    if inkling {
+        if let Some(swa) = set.swa {
+            if !matches!(swa, Bf16 | I8) {
+                return Err(KvFormatError::Unsupported {
+                    cache: "Inkling SWA", choice: swa.to_string(), supported: "bf16, i8",
+                });
+            }
         }
     }
-    if inkling && set.swa == Some(I8) && !qualified.contains(&(family, P3dRecord::Sliding(I8))) {
-        return reject("SWA_KV_CACHE", "i8".into());
-    }
     if let Some(draft) = draft {
-        if (dense && matches!(draft, Fp8 | I8 | I4))
-            || (minimax && matches!(draft, Fp8 | I8))
-            || (inkling && draft == I8)
-        {
-            return reject("DRAFT_KV_CACHE", draft.to_string());
+        let precision = draft.parse::<KvPrecision>()?;
+        let (supported, accepted) = match family {
+            "qwen3_5" | "minimax_m3" => ("bf16", precision == Bf16),
+            "inkling2" | "inkling2_mini" => ("fp8, bf16", matches!(precision, Fp8 | Bf16)),
+            // Qwen4's native MTP follows its target. Its config has no independent draft key.
+            _ => return Ok(()),
+        };
+        if !accepted {
+            return Err(KvFormatError::Unsupported {
+                cache: "DRAFT_KV_CACHE", choice: draft.to_owned(), supported,
+            });
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod p3d_qualification_tests {
-    use super::*;
-
-    #[test]
-    fn qualifying_one_family_record_leaves_every_other_target_ring_and_draft_gated() {
-        use KvPrecision::{Bf16, Fp8, I4, I8};
-        let families = ["qwen4", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3"];
-        let mut candidates = Vec::new();
-        for family in families {
-            for physical in [GqaRowServingLayout::I8, GqaRowServingLayout::I8I4, GqaRowServingLayout::I4] {
-                candidates.push((family, P3dRecord::Target(physical.format())));
-            }
-        }
-        candidates.push(("minimax_m3", P3dRecord::Target(GqaKvFormat::uniform(Bf16))));
-        for family in ["inkling2", "inkling2_mini"] {
-            candidates.push((family, P3dRecord::Sliding(I8)));
-        }
-        for &one in &candidates {
-            for &(family, record) in &candidates {
-                let set = match record {
-                    P3dRecord::Target(gqa) => KvFormatSet { gqa: Some(gqa), ..Default::default() },
-                    P3dRecord::Sliding(swa) => KvFormatSet { swa: Some(swa), ..Default::default() },
-                };
-                assert!(require_p3d_kv_serving(family, &set, None).is_err(), "{family} {record:?}");
-                assert_eq!(require_p3d_records(family, &set, None, &[one]).is_ok(), one == (family, record),
-                    "{one:?} enabled while checking {family} {record:?}");
-            }
-            for family in families {
-                for float in [Bf16, Fp8] {
-                    if family == "minimax_m3" && float == Bf16 { continue; }
-                    let set = KvFormatSet { gqa: Some(GqaKvFormat::uniform(float)), ..Default::default() };
-                    assert!(require_p3d_records(family, &set, None, &[one]).is_ok());
-                }
-                let mut selected = KvFormatSet::default();
-                if family == one.0 {
-                    match one.1 {
-                        P3dRecord::Target(gqa) => selected.gqa = Some(gqa),
-                        P3dRecord::Sliding(swa) => selected.swa = Some(swa),
-                    }
-                }
-                if family.starts_with("inkling") {
-                    // A launch that requests both native target and native ring needs both approvals.
-                    for layout in [GqaRowServingLayout::I8, GqaRowServingLayout::I8I4, GqaRowServingLayout::I4] {
-                        let both = KvFormatSet { gqa: Some(layout.format()), swa: Some(I8), ..Default::default() };
-                        assert!(require_p3d_records(family, &both, None, &[one]).is_err(),
-                            "{one:?} enabled both {family} {layout} and its i8 ring");
-                    }
-                }
-                // Qwen4 native MTP follows the target and exposes no independent draft setting.
-                if family == "qwen4" { continue; }
-                for draft in [Bf16, Fp8, I8, I4] {
-                    let allowed = draft == Bf16 || (family.starts_with("inkling") && draft == Fp8);
-                    assert_eq!(require_p3d_records(family, &selected, Some(draft.label()), &[one]).is_ok(),
-                        allowed, "{one:?} enabled while checking {family} draft {draft}");
-                }
-            }
-        }
-    }
 }
 
 /// GQA records as separate K and V planes, one row per token. FP8 stores each

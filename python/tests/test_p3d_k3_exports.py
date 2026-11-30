@@ -204,16 +204,13 @@ def test_old_and_incomplete_pin_rejected_before_catalog(modules, monkeypatch, fa
             pytest.fail("old compiler must not execute")
         monkeypatch.setattr(sys.modules["b12x.integration.cuteafd." + name], fn, old_compiler)
     args = exporter.parse_args(["--geometry", family, "--output-dir", "/unused"])
-    assert not args.p3d_k3_kv
-    enabled = exporter.parse_args(["--geometry", family, "--output-dir", "/unused", "--p3d-k3-kv"])
-    assert enabled.p3d_k3_kv
-    with pytest.raises(SystemExit, match="needs the K3 kernels"):
-        exporter.build_worklist(enabled, SimpleNamespace(major=12, minor=0))
+    with pytest.raises(SystemExit, match="need the K3 kernels"):
+        exporter.build_worklist(args, SimpleNamespace(major=12, minor=0))
 
 
 @pytest.mark.parametrize("geometry", ("qwen4", "inkling2", "inkling2_mini", "minimax", "qwen35", "qwen38",
                                       "qwen4,inkling2,inkling2_mini,minimax,qwen35,qwen38"))
-def test_build_worklist_default_off_and_append_only(modules, monkeypatch, geometry):
+def test_build_worklist_contains_native_kv_for_selected_geometries(modules, monkeypatch, geometry):
     m, exporter, _, formats = modules
     # Only shared projection shape enumerations unrelated to target KV are
     # stubbed; every actual family builder runs, using the mock compiler imports.
@@ -222,14 +219,10 @@ def test_build_worklist_default_off_and_append_only(modules, monkeypatch, geomet
         monkeypatch.setattr(exporter, name, lambda: [])
     raw = ["--geometry", geometry, "--output-dir", "/unused"]
     props = SimpleNamespace(major=12, minor=0)
-    monkeypatch.setattr(formats, "GQA_INT_FORMATS", ())
-    old_manifest, old = exporter.build_worklist(exporter.parse_args(raw), props)
-    monkeypatch.setattr(formats, "GQA_INT_FORMATS", m.INTEGER_FORMATS)
-    new_manifest, new = exporter.build_worklist(exporter.parse_args(raw + ["--p3d-k3-kv"]), props)
-    assert old_manifest == new_manifest
-    assert [row[:4] for row in old] == [row[:4] for row in new[:len(old)]]
-    assert [row[:4] for row in new[len(old):]] == [
-        row[:4] for row in m.programs(geometry.split(","), 64, 4096)]
+    _, new = exporter.build_worklist(exporter.parse_args(raw), props)
+    native = m.programs(geometry.split(","), 64, 4096)
+    assert native
+    assert [row[:4] for row in new[-len(native):]] == [row[:4] for row in native]
     assert len({exporter.program_stem(*row[:3]) for row in new}) == len(new)
 
 
@@ -241,5 +234,5 @@ def test_pin_2b_family_scoped_probe(modules, monkeypatch):
     monkeypatch.setattr(c.QWEN35_9B, "kv_record_bytes", lambda fmt: 0)
     m.require_p3d_k3(("qwen38",))
     m.require_p3d_k3(("minimax",))
-    with pytest.raises(SystemExit, match="needs the K3 kernels"):
+    with pytest.raises(SystemExit, match="need the K3 kernels"):
         m.require_p3d_k3(("qwen35",))

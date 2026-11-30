@@ -1110,14 +1110,10 @@ if "--resolve-settings-only" in args:
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-p3d-kv-check.config:ro"))
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
         model_type = checkpoint.get("model_type","")
-        refused = any((k == "GQA_KV_CACHE" and v in ("i8","i8:i4","i4")) or
-                      (k == "GQA_KV_CACHE" and v == "bf16" and "minimax" in model_type.lower()) or
-                      (k == "SWA_KV_CACHE" and v == "i8") or
-                      (k == "DRAFT_KV_CACHE" and (v in ("i8","i4") or
-                       (v == "fp8" and ("minimax" in model_type.lower() or model_type in ("qwen3_5","qwen3_8")))))
-                      for k,v in named.items())
-        if refused:
-            print("Error: P3-D KV record needs K3/K4 integrated serving",file=sys.stderr)
+        draft = named.get("DRAFT_KV_CACHE")
+        if draft in ("i8", "i4") or (draft == "fp8" and ("minimax" in model_type.lower()
+                or model_type in ("qwen3_5","qwen3_8"))):
+            print("Error: unsupported DRAFT_KV_CACHE",file=sys.stderr)
             sys.exit(2)
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
@@ -3796,11 +3792,6 @@ def test_p3c_optin_records_launch_without_settings_only_hop(tmp_path, family, ke
 
 
 @pytest.mark.parametrize("family,keys", [
-    *((family, f"GQA_KV_CACHE={record}\n")
-      for family in ("qwen4", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3")
-      for record in ("i8", "i8:i4", "i4")),
-    ("minimax_m3", "GQA_KV_CACHE=bf16\n"),
-    *((family, "SWA_KV_CACHE=i8\n") for family in ("inkling2", "inkling2_mini")),
     *((family, f"DRAFT_KV_CACHE={record}\n") for family, records in [
         ("qwen3_5", ("fp8", "i8", "i4")), ("minimax_m3", ("fp8", "i8")),
         ("inkling2", ("i8",)), ("inkling2_mini", ("i8",)),
@@ -3820,7 +3811,7 @@ def test_p3d_unserved_records_refuse_before_restart(tmp_path, family, keys):
     result = _family_launch_result(tmp_path, config, model,
                                    "SPECULATOR=off\nVISION=off\nAUDIO=off\n" + topology + keys, restart=True)
     assert result.returncode == 2, result.stderr
-    assert "needs K3/K4 integrated serving" in result.stderr and "nothing was stopped" in result.stderr
+    assert "unsupported DRAFT_KV_CACHE" in result.stderr and "nothing was stopped" in result.stderr
     actions = result.stderr.splitlines()
     assert any("--resolve-settings-only" in line and "/run/cuteafd-p3d-kv-check.config" in line for line in actions)
     for line in actions:
@@ -5762,7 +5753,7 @@ def test_mimo_swa_refuses_values_without_a_layout(tmp_path, value):
     assert "docker run -d" not in result.stderr
 
 
-@pytest.mark.parametrize("kv", [None, "bf16", "fp8"])
+@pytest.mark.parametrize("kv", [None, "bf16", "fp8", "i8", "i8:i4", "i4"])
 def test_dense_prefill_scoring_needs_no_launch_option(tmp_path, kv):
     result = _family_launch_result(tmp_path, DENSE_CONFIG, "Qwen/Qwen3.5-9B",
         "SPARK_COUNT=0\nSPECULATOR=off\n" + (f"GQA_KV_CACHE={kv}\n" if kv else ""),
@@ -5772,7 +5763,7 @@ def test_dense_prefill_scoring_needs_no_launch_option(tmp_path, kv):
     launch = next(line for line in result.stderr.splitlines() if "serve-qwen35 --snapshot" in line)
     plans = [line for line in result.stderr.splitlines() if "cuteafd plan " in line]
     preflights = [line for line in plans if "--resolve-settings-only" in line]
-    assert len(preflights) == (1 if kv == "bf16" else 0)
+    assert len(preflights) == (1 if kv not in (None, "fp8") else 0)
     if preflights:
         assert "/run/cuteafd-p3d-kv-check.config" in preflights[0]
     plan = next(line for line in plans if "--resolve-settings-only" not in line)
