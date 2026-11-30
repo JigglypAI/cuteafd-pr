@@ -4,6 +4,11 @@ Both rank geometries share all non-head-shaped programs. No draft phase,
 speculator, shared MLA kernel, or runtime projection conversion is exported.
 """
 from functools import partial
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import _pinned_sparkinfer
 
 
 def programs(max_rows, max_context):
@@ -74,8 +79,6 @@ def main():
     if os.environ.get("CUDA_VISIBLE_DEVICES", ""):
         parser.error("offline export requires CUDA_VISIBLE_DEVICES to be empty")
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-    import _pinned_sparkinfer
     from b12x._lib.aot_target import describe_target
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
     from export_b12x_dsv4_aot import native_scalar_abi, program_minimum_sms, validate_table_residency

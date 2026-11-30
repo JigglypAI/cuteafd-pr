@@ -3,6 +3,11 @@
 import dataclasses
 import inspect
 from functools import partial
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import _pinned_sparkinfer
 
 INTEGER_FORMATS = ("i8", "i8:i4", "i4")
 FAMILIES = ("qwen4", "inkling2", "inkling2_mini", "minimax")

@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import subprocess
+import sys
 import traceback
 
 
@@ -41,6 +42,8 @@ def export(args):
     if os.environ.get("CUDA_VISIBLE_DEVICES", ""):
         raise ValueError("offline export requires CUDA_VISIBLE_DEVICES to be empty")
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
+    import _pinned_sparkinfer
     from b12x._lib.aot_target import describe_target
     describe_target(args.arch)
     from b12x.integration.cuteafd._common import exportable_compilation, validate_exported_header

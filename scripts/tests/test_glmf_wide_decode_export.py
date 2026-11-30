@@ -1170,10 +1170,19 @@ def test_coordinator_composites_publish_first_route_caps(filename, programs):
     for function in tree.body:
         if not isinstance(function, ast.FunctionDef) or function.name not in programs:
             continue
+        local_dicts = {
+            target.id: stmt.value
+            for stmt in ast.walk(function)
+            if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Dict)
+            for target in stmt.targets
+            if isinstance(target, ast.Name)
+        }
         for call in ast.walk(function):
             if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "compile_program":
                 continue
             geometry = next(kw.value for kw in call.keywords if kw.arg == "geometry")
+            if isinstance(geometry, ast.Name) and geometry.id in local_dicts:
+                geometry = local_dicts[geometry.id]
             assert isinstance(geometry, ast.Dict)
             assert "exact_row_cap" in [key.value for key in geometry.keys if isinstance(key, ast.Constant)], function.name
         found.add(function.name)
