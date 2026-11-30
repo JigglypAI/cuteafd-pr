@@ -186,6 +186,8 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
 
 [peers.codex]
 cli = "codex"
+# Codex counts children, not the coordinator. Keep the vendor-native pool busy.
+extra_args = ["-c", "agents.max_concurrent_threads_per_session=8"]
 vendor = "openai"
 model = "gpt-6.2-sol"
 effort = "high"
