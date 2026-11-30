@@ -1223,3 +1223,48 @@ fn kimi_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
     assert_ne!(on_layout, off_layout);
     assert_eq!(off_layout, zero_reserve_layout, "Kimi K3 decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
 }
+
+#[test]
+fn installed_manifest_plans_are_unchanged_by_integer_record_exports() -> Result<()> {
+    use crate::{families::kimi_k3::records::integer_record_programs,
+        placement::{AttentionPlacement, OnboardSetting}};
+    use cuteafd_core::MlaKvLayout;
+    let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
+    let published: Value = serde_json::from_slice(&std::fs::read(&path)
+        .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+    let mut mixed = published.clone();
+    // Labelled test data: only the names of unpublished integer-record programs, with scratch.
+    mixed["programs"].as_array_mut().context("installed program inventory")?.extend(integer_record_programs()
+        .into_iter().map(|name| serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 1u64 << 30}})));
+    let files = tempfile::tempdir()?;
+    let paths = [("published", &published), ("mixed", &mixed)].map(|(label, manifest)| {
+        let file = files.path().join(format!("{label}.json"));
+        std::fs::write(&file, manifest.to_string()).map(|()| file)
+    });
+    let dir = snapshot(true);
+    let input = testing::BudgetedPlanInput::open(dir.path())?;
+    for record in [MlaKvLayout::Fp8, MlaKvLayout::Bf16] {
+        for attention in [AttentionPlacement::Context, AttentionPlacement::Heads, AttentionPlacement::Layers] {
+            let mut plans = Vec::new();
+            for file in &paths {
+                // Room for every routed expert on the Sparks, as in the header/installed plan test.
+                let mut options = with_layout(6, Some(192 << 30));
+                options.attention_placement = Some(attention);
+                let layout = options.layout.as_mut().unwrap();
+                layout.pool_tokens = Some(262_144);
+                layout.prefix_slots = Some(1);
+                layout.workspace_manifest = Some(file.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?.clone());
+                layout.mla_kv = record;
+                layout.context_tokens = 262_144;
+                layout.onboard = Some(OnboardSetting::Layers(0));
+                let report = input.plan(&options)?;
+                assert!(report.solver_placement.is_some(), "{record:?} {attention:?}: {:?}", report.hints);
+                plans.push(report);
+            }
+            assert_eq!(plans[1].memory_layout, plans[0].memory_layout,
+                "{record:?} {attention:?}: an integer record changed the planned memory");
+            assert_eq!(plans[1].solver_placement, plans[0].solver_placement, "{record:?} {attention:?}");
+        }
+    }
+    Ok(())
+}

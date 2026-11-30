@@ -342,11 +342,7 @@ pub(crate) fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeL
         (true, false) => &["kimik3", "kimik31"][..],
         (true, true) => &["kimik3", "kimik31", "kimi"][..],
     };
-    let mut selected = cuteafd_loader::families::kimi_k3::records::launch_programs(
-        cuteafd_loader::placement::ProgramSet::from_names(program_families, programs.names()));
-    selected.names.extend(native_exports.programs.iter().cloned());
-    selected.names.sort();
-    selected.names.dedup();
+    let selected = charged_programs(program_families, programs.names(), &native_exports.programs);
     for (rank, sample) in inventory.gpus.iter().enumerate() {
         let pending = crate::shared::inventory::pending_code(library, sample.device, rank, RANKS == 2,
             "kimik3", "exl3", &selected)?;
@@ -578,6 +574,18 @@ fn admission_snapshot(admitted: &admission::Admission<'_>,
         "graph_keys":graph_keys}))
 }
 
+/// The programs a launch's module charge counts: its families' exports without the integer MLA
+/// records' ones, which no BF16 or FP8 launch loads (the planner's rule), and its native ones.
+fn charged_programs<'a>(families: &[&str], names: impl IntoIterator<Item = &'a str>, native: &[String])
+    -> cuteafd_loader::placement::ProgramSet {
+    let mut selected = cuteafd_loader::families::kimi_k3::records::launch_programs(
+        cuteafd_loader::placement::ProgramSet::from_names(families, names));
+    selected.names.extend(native.iter().cloned());
+    selected.names.sort();
+    selected.names.dedup();
+    selected
+}
+
 fn check_attention(attention: Option<cuteafd_loader::placement::AttentionPlacement>, ranks: usize, graphs: bool) -> Result<()> {
     use cuteafd_loader::placement::AttentionPlacement;
     if attention == Some(AttentionPlacement::Context) {
@@ -602,6 +610,27 @@ pub(super) fn exchange_demands(rows: usize, diagnostics: bool) -> Result<Vec<Dem
 mod tests {
     use super::*;
     use cuteafd_loader::families::kimi_k3::core::{CoreInventory,CoreProjection,CoreSplit};
+
+    #[test]
+    fn installed_launches_are_charged_for_no_integer_record_program() -> Result<()> {
+        let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        let published = manifest["programs"].as_array().context("installed program inventory")?.iter()
+            .map(|program| program["name"].as_str().context("installed program name")).collect::<Result<Vec<_>>>()?;
+        // Labelled test data: the names of the unpublished integer-record programs.
+        let integer = cuteafd_loader::families::kimi_k3::records::integer_record_programs();
+        for families in [&["kimik3"][..], &["kimik3", "kimi"], &["kimik3", "kimik31"], &["kimik3", "kimik31", "kimi"]] {
+            let mut today = cuteafd_loader::placement::ProgramSet::from_names(families, published.iter().copied());
+            today.names.sort();
+            let charged = charged_programs(families, published.iter().copied(), &[]);
+            assert_eq!(charged, today, "{families:?}: today's charged programs changed");
+            let mixed = charged_programs(families, published.iter().copied().chain(integer.iter().map(String::as_str)), &[]);
+            assert_eq!(mixed.module_bytes(), charged.module_bytes(), "{families:?}: serve charges an integer record");
+            assert_eq!(mixed, charged, "{families:?}: serve counts an integer record");
+        }
+        Ok(())
+    }
 
     #[test]
     fn golden_role_is_explicit_and_skipped_experts_refuse_peers() -> Result<()> {
