@@ -693,11 +693,20 @@ impl<'e, 'a> Backend<'a> for Step5Backend<'e, 'a> {
             let cache = self.ranks[mtp.rank()].borrow();
             // Finished turns can still publish prefix marks; catch up their
             // accepted predictor state before the shared scheduler snapshots it.
+            let mut accepted = Vec::new();
             for sequence in verified.iter_mut().filter(|v| v.neural) {
                 if let Some((kept, after)) = sequence.neural_kept() {
-                    mtp.accept(&cache, sequence.placement.sequence, sequence.start,
-                        &sequence.rows[..kept], after, sequence.seq, self.embedding)?;
+                    accepted.push(super::mtp::AcceptRequest {
+                        sequence: sequence.placement.sequence,
+                        start: sequence.start,
+                        tokens: &sequence.rows[..kept],
+                        after,
+                        state: sequence.seq,
+                    });
                 }
+            }
+            if !accepted.is_empty() {
+                mtp.accept_wave(&cache, &mut accepted, self.embedding)?;
             }
         }
         Ok(())

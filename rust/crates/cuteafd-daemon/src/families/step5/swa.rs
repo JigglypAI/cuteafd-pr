@@ -714,6 +714,17 @@ impl<'a> SwaLayer<'a> {
         self.dense_on(rows, stream)
     }
 
+    pub(super) fn predictor_attend_on(&self, read: AttentionRead<'_, 'a>) -> Result<()> {
+        self.predictor_projection()?;
+        self.read_attention_on(read)
+    }
+
+    pub(super) fn predictor_complete_on(&self, rows: usize, stream: &Stream<'a>) -> Result<()> {
+        self.predictor_projection()?;
+        self.finish_on(rows, stream)?;
+        self.dense_on(rows, stream)
+    }
+
     pub fn attention_output(&self) -> CuteafdDeviceBuffer {
         self.planes[POST].buffer
     }

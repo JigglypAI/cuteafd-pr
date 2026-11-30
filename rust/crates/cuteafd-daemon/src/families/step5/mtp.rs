@@ -367,6 +367,49 @@ impl<'a> UploadRing<'a> {
 /// Predictor weights and cache identity are private. Per-step scratch, including
 /// compact K/V producers, reuses the target's Workspace sequential-scratch arena
 /// on the admitted main stream, after retained outputs have been copied out.
+const STAGE_BATCH_MAX: usize = 32;
+const STAGE_STATUS_OFFSET: usize = STAGE_BATCH_MAX * 4;
+
+struct BatchBusyGuard<'e, 'a> {
+    cache: &'e super::cache::CacheRank<'a>,
+    stream: Rc<Stream<'a>>,
+    sequences: Vec<u64>,
+    complete: bool,
+}
+impl<'e, 'a> BatchBusyGuard<'e, 'a> {
+    fn new(
+        cache: &'e super::cache::CacheRank<'a>,
+        stream: Rc<Stream<'a>>,
+        sequences: Vec<u64>,
+    ) -> Result<Self> {
+        for &seq in &sequences {
+            let slot = cache.busy.get(seq as usize).context("Step-5 predictor sequence out of bounds")?;
+            ensure!(!slot.get(), "Step-5 predictor sequence {seq} already busy");
+            slot.set(true);
+        }
+        Ok(Self { cache, stream, sequences, complete: false })
+    }
+}
+impl Drop for BatchBusyGuard<'_, '_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.stream.drain_or_abort("Step-5 predictor batch retirement");
+        }
+        for &seq in &self.sequences {
+            if let Some(slot) = self.cache.busy.get(seq as usize) {
+                slot.set(false);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BatchSeq {
+    sequence: u64,
+    base: u64,
+    rows: usize,
+}
+
 pub(super) struct StageOwner<'a> {
     stream: Rc<Stream<'a>>,
     input: InputOwner<'a>,
@@ -378,6 +421,7 @@ pub(super) struct StageOwner<'a> {
     kv_format: GqaPlaneServingLayout,
     stage: usize,
     rows: usize,
+    head_rows: usize,
     cache_owner: std::cell::Cell<Option<usize>>,
 }
 impl<'a> StageOwner<'a> {
@@ -430,7 +474,7 @@ impl<'a> StageOwner<'a> {
                 Tag::workspace("step5/sequential-scratch"))?)
         } else { None };
         Ok(Self { stream, input, attention, head, metadata, uploads, compact, kv_format, stage, rows,
-            cache_owner: std::cell::Cell::new(None) })
+            head_rows: capacities.head, cache_owner: std::cell::Cell::new(None) })
     }
 
     /// The H2D copy is the pinned source's last consumer. Double-buffered halves
@@ -546,6 +590,7 @@ impl<'a> StageOwner<'a> {
         })
     }
 
+    #[cfg(test)]
     fn propose(&mut self, cache: &super::cache::CacheRank<'a>, sequence: u64,
         base: u64, anchor: u32, earlier: &[CuteafdDeviceBuffer],
         embedding: &crate::shared::token_io::TokenEmbedding<'a>) -> Result<CuteafdDeviceBuffer> {
@@ -600,6 +645,467 @@ impl<'a> StageOwner<'a> {
                 self.input.planes[4].buffer, self.stream.raw) }
         })?;
         self.live_forward(cache, sequence, base, tokens.len())?.publish_queued(tokens.len())?;
+        guard.complete = true;
+        Ok(())
+    }
+
+    fn gather_history_batch(
+        &self,
+        cache: &super::cache::CacheRank<'a>,
+        items: &[BatchSeq],
+        total_rows: usize,
+    ) -> Result<()> {
+        let state = &cache.layout().ranks[cache.rank()];
+        let span = if self.stage == 0 {
+            state.mtp_hidden.context("Step-5 target history absent")?
+        } else {
+            state.mtp_stage_hidden[self.stage - 1]
+        };
+        let element = if self.stage == 0 { 2 } else { 4 };
+        let target = self.input.planes[5].buffer;
+        let ring = cache.layout().mtp_history.context("Step-5 MTP hidden history ring")?;
+        if element == 2 {
+            self.stream.device.run(|| {
+                // SAFETY: `input.planes[5]` holds `>= total_rows * H * 4` bytes and survives stream drain.
+                unsafe {
+                    self.stream.device.library.cuda_zero_bytes_async(
+                        target,
+                        total_rows * H * 4,
+                        self.stream.raw,
+                    )?;
+                }
+                let mut row_start = 0usize;
+                for item in items {
+                    let source = cache.request_component(span, item.sequence)?;
+                    for run in ring
+                        .runs(item.base, item.rows as u64)
+                        .context("Step-5 predictor source history extent")?
+                    {
+                        let input = slice(
+                            source,
+                            run.slot as usize * H * 2,
+                            run.rows as usize * H * 2,
+                        )?;
+                        let output = slice(
+                            target,
+                            (row_start + run.offset as usize) * H * 4,
+                            run.rows as usize * H * 4,
+                        )?;
+                        // SAFETY: disjoint views belong to retained cache/lane allocations.
+                        unsafe {
+                            self.stream.device.library.cuda_accumulate_bf16_to_f32_async(
+                                input,
+                                output,
+                                run.rows as usize * H,
+                                self.stream.raw,
+                            )?;
+                        }
+                    }
+                    row_start += item.rows;
+                }
+                Ok(())
+            })
+        } else {
+            let mut copies = Vec::with_capacity(items.len() * 2);
+            let mut row_start = 0usize;
+            for item in items {
+                let source = cache.request_component(span, item.sequence)?;
+                for run in ring
+                    .runs(item.base, item.rows as u64)
+                    .context("Step-5 predictor source history extent")?
+                {
+                    let input = slice(
+                        source,
+                        run.slot as usize * H * 4,
+                        run.rows as usize * H * 4,
+                    )?;
+                    let output = slice(
+                        target,
+                        (row_start + run.offset as usize) * H * 4,
+                        run.rows as usize * H * 4,
+                    )?;
+                    copies.push((output, input, output.bytes));
+                }
+                row_start += item.rows;
+            }
+            self.stream.device.run(|| {
+                // SAFETY: all views are disjoint retained cache/lane slices ordered on this stream.
+                unsafe {
+                    crate::shared::memory::device::copy_device_ordered_batch(
+                        self.stream.device.library,
+                        &copies,
+                        self.stream.raw,
+                    )
+                }
+            })
+        }
+    }
+
+    fn live_forward_batch(
+        &mut self,
+        cache: &super::cache::CacheRank<'a>,
+        items: &[BatchSeq],
+        total_rows: usize,
+        publish_frontiers: bool,
+    ) -> Result<()> {
+        ensure!(
+            !items.is_empty()
+                && total_rows > 0
+                && total_rows <= self.rows
+                && self.cache_owner.get() == Some(cache.identity()),
+            "Step-5 batched predictor capacity/cache binding"
+        );
+        let mut prepared = Vec::with_capacity(items.len());
+        let mut seq_ids = Vec::with_capacity(items.len());
+        let mut global_bytes = Vec::with_capacity(total_rows * 8);
+        let mut local_bytes = Vec::with_capacity(total_rows * 8);
+        let mut row_start = 0usize;
+        for &item in items {
+            cache.validate_reset(item.sequence)?;
+            ensure!(
+                cache.predictor_frontier(item.sequence, self.stage)? == item.base,
+                "Step-5 live predictor submission evidence differs from its frontier"
+            );
+            let coords = Coordinates::new(
+                self.stage,
+                item.base,
+                item.rows,
+                cache.layout().context,
+                cache.layout().mtp_ring,
+            )?;
+            let components = self.cache_components(cache, item.sequence)?;
+            for &pos in &coords.global {
+                global_bytes.extend_from_slice(&pos.to_le_bytes());
+            }
+            for &pos in &coords.local {
+                local_bytes.extend_from_slice(&pos.to_le_bytes());
+            }
+            seq_ids.push(item.sequence);
+            prepared.push((item, coords, components, row_start));
+            row_start += item.rows;
+        }
+        ensure!(row_start == total_rows, "Step-5 batched predictor row count mismatch");
+
+        let mut busy_guard = BatchBusyGuard::new(cache, self.stream.clone(), seq_ids)?;
+        let stream = self.stream.clone();
+        let mut guard = stream.cancellation_guard("Step-5 predictor batch forward");
+        self.upload(self.metadata[0].buffer, &global_bytes)?;
+        self.upload(self.metadata[1].buffer, &local_bytes)?;
+        let req_zeros = vec![0u8; total_rows * 4];
+        self.upload(self.metadata[2].buffer, &req_zeros)?;
+
+        let hidden = self.input.enqueue(
+            self.input.planes[4].buffer,
+            self.input.planes[5].buffer,
+            total_rows,
+        )?;
+        stream.device.run(|| {
+            // SAFETY: disjoint admitted EH and SWA input planes survive the batch.
+            unsafe {
+                crate::shared::memory::device::copy_device_ordered(
+                    stream.device.library,
+                    self.attention.input(),
+                    hidden,
+                    total_rows * H * 4,
+                    stream.raw,
+                )
+            }
+        })?;
+        self.attention.project_on(total_rows, self.metadata[0].buffer, &stream)?;
+        let projected = self.attention.predictor_projection()?;
+        let projected = if let Some(compact) = &self.compact {
+            compact.enqueue(&stream, projected, total_rows, 64)?
+        } else {
+            projected
+        };
+
+        let row_bytes = self.kv_format.plane_record_bytes(4, 192);
+        let mut kv_copies = Vec::with_capacity(prepared.len() * 4);
+        for &(item, _, components, start) in &prepared {
+            for run in cache
+                .layout()
+                .mtp_ring
+                .proposal(item.base, item.rows as u64)
+                .context("Step-5 predictor proposal ring")?
+            {
+                for (target, source) in components[..2].iter().copied().zip(projected) {
+                    let src = slice(
+                        source,
+                        (start + run.offset as usize) * row_bytes,
+                        run.rows as usize * row_bytes,
+                    )?;
+                    let dst = slice(target, run.slot as usize * row_bytes, src.bytes)?;
+                    kv_copies.push((dst, src, src.bytes));
+                }
+            }
+        }
+        stream.device.run(|| {
+            // SAFETY: append-only proposal slots are disjoint across sequences and retained.
+            unsafe {
+                crate::shared::memory::device::copy_device_ordered_batch(
+                    stream.device.library,
+                    &kv_copies,
+                    stream.raw,
+                )
+            }
+        })?;
+
+        let pages = cache.layout().mtp_ring.rows as usize / 64;
+        for &(item, ref coords, components, start) in &prepared {
+            let table_bytes: Vec<u8> = coords
+                .table
+                .iter()
+                .flat_map(|n| n.to_le_bytes())
+                .collect();
+            self.upload(self.metadata[3].buffer, &table_bytes)?;
+            self.attention.predictor_attend_on(super::transaction::AttentionRead {
+                inputs: super::transaction::StepInputs {
+                    stream: &stream,
+                    positions: self.metadata[1].buffer,
+                    requests: self.metadata[2].buffer,
+                    rows: item.rows,
+                    base: coords.base as usize,
+                    extent: (coords.end + self.stage as u64 + 1) as usize,
+                    heads: 64,
+                    kv_format: self.kv_format,
+                },
+                start,
+                key: components[0],
+                value: components[1],
+                summaries: None,
+                table: self.metadata[3].buffer,
+                table_width: coords.table.len(),
+                table_batch: 1,
+                pages,
+            })?;
+        }
+        self.attention.predictor_complete_on(total_rows, &stream)?;
+
+        let history_ring = cache
+            .layout()
+            .mtp_history
+            .context("Step-5 MTP hidden history ring")?;
+        let mut hist_copies = Vec::with_capacity(prepared.len() * 2);
+        let output_buf = self.attention.output();
+        for &(item, _, components, start) in &prepared {
+            for run in history_ring
+                .proposal(item.base, item.rows as u64)
+                .context("Step-5 predictor own history ring")?
+            {
+                let src = slice(
+                    output_buf,
+                    (start + run.offset as usize) * H * 4,
+                    run.rows as usize * H * 4,
+                )?;
+                let dst = slice(components[3], run.slot as usize * H * 4, src.bytes)?;
+                hist_copies.push((dst, src, src.bytes));
+            }
+        }
+        stream.device.run(|| {
+            // SAFETY: append-safe F32 own-stage history and output are disjoint and retained.
+            unsafe {
+                crate::shared::memory::device::copy_device_ordered_batch(
+                    stream.device.library,
+                    &hist_copies,
+                    stream.raw,
+                )
+            }
+        })?;
+
+        if publish_frontiers {
+            for &(item, _, components, _) in &prepared {
+                let length = item.base + item.rows as u64;
+                self.upload(components[2], &length.to_le_bytes())
+                    .inspect_err(|_| cache.poisoned.set(true))?;
+                cache.record_predictor_frontier(item.sequence, self.stage, length)?;
+            }
+        }
+        guard.complete = true;
+        busy_guard.complete = true;
+        Ok(())
+    }
+
+    fn propose_batch(
+        &mut self,
+        cache: &super::cache::CacheRank<'a>,
+        chunk: &[PlannedDraft],
+        active: &[usize],
+        earlier: &[(CuteafdDeviceBuffer, [Option<usize>; STAGE_BATCH_MAX])],
+        embedding: &crate::shared::token_io::TokenEmbedding<'a>,
+    ) -> Result<(CuteafdDeviceBuffer, CuteafdDeviceBuffer)> {
+        let rows_per_seq = self.stage + 1;
+        ensure!(
+            !active.is_empty()
+                && active.len() <= STAGE_BATCH_MAX
+                && active.len() <= self.head_rows
+                && earlier.len() == self.stage,
+            "Step-5 batched predictor proposal shape"
+        );
+        let total_rows = active
+            .len()
+            .checked_mul(rows_per_seq)
+            .context("Step-5 batched proposal rows overflow")?;
+        ensure!(total_rows <= self.rows, "Step-5 batched proposal exceeds layer rows");
+
+        let mut items = Vec::with_capacity(active.len());
+        let mut ids_bytes = vec![0u8; total_rows * 4];
+        for (pos, &chunk_idx) in active.iter().enumerate() {
+            let entry = chunk[chunk_idx];
+            let base = entry
+                .frontier
+                .checked_sub(self.stage + 1)
+                .context("Step-5 draft prefix too short")? as u64;
+            items.push(BatchSeq {
+                sequence: entry.sequence,
+                base,
+                rows: rows_per_seq,
+            });
+            let at = pos * rows_per_seq * 4;
+            ids_bytes[at..at + 4].copy_from_slice(&entry.anchor.to_le_bytes());
+        }
+
+        let stream = self.stream.clone();
+        let mut guard = stream.cancellation_guard("Step-5 batched predictor proposal");
+        self.gather_history_batch(cache, &items, total_rows)?;
+        let ids = self.metadata[2].buffer;
+        self.upload(ids, &ids_bytes)?;
+        if self.stage > 0 {
+            let mut token_copies = Vec::with_capacity(active.len() * self.stage);
+            for (pos, &chunk_idx) in active.iter().enumerate() {
+                for (prev_stage, &(prev_buf, ref slot_map)) in earlier.iter().enumerate() {
+                    let prev_slot = slot_map[chunk_idx]
+                        .context("Step-5 batched proposal missing earlier stage token")?;
+                    let dst = slice(ids, (pos * rows_per_seq + prev_stage + 1) * 4, 4)?;
+                    let src = slice(prev_buf, prev_slot * 4, 4)?;
+                    token_copies.push((dst, src, 4));
+                }
+            }
+            stream.device.run(|| {
+                // SAFETY: earlier stages' selected planes precede these reads on the same stream.
+                unsafe {
+                    crate::shared::memory::device::copy_device_ordered_batch(
+                        stream.device.library,
+                        &token_copies,
+                        stream.raw,
+                    )
+                }
+            })?;
+        }
+        stream.device.run(|| {
+            // SAFETY: admitted ids and embedding output remain live through stream drain.
+            unsafe {
+                embedding.embed_device_ids(
+                    ids,
+                    None,
+                    total_rows,
+                    1,
+                    None,
+                    self.input.planes[4].buffer,
+                    stream.raw,
+                )
+            }
+        })?;
+        self.live_forward_batch(cache, &items, total_rows, false)?;
+
+        // Project ONLY the `active.len()` final rows through the 128,896-vocab head.
+        let head_input = if self.stage == 0 {
+            self.attention.output()
+        } else if active.len() == 1 {
+            slice(self.attention.output(), self.stage * H * 4, H * 4)?
+        } else {
+            let output_buf = self.attention.output();
+            let gathered = self.input.planes[5].buffer;
+            let mut gather_copies = Vec::with_capacity(active.len());
+            for pos in 0..active.len() {
+                let src = slice(output_buf, (pos * rows_per_seq + self.stage) * H * 4, H * 4)?;
+                let dst = slice(gathered, pos * H * 4, H * 4)?;
+                gather_copies.push((dst, src, H * 4));
+            }
+            stream.device.run(|| {
+                // SAFETY: `input.planes[5]` is disjoint from both `attention.output()` and `head.planes[0..2]`.
+                unsafe {
+                    crate::shared::memory::device::copy_device_ordered_batch(
+                        stream.device.library,
+                        &gather_copies,
+                        stream.raw,
+                    )
+                }
+            })?;
+            gathered
+        };
+        let logits = self.head.device_logits_on(head_input, active.len(), &stream)?;
+        let selected = self.metadata[4].buffer;
+        let ids_out = slice(selected, 0, active.len() * 4)?;
+        let status_out = slice(selected, STAGE_STATUS_OFFSET, active.len() * 4)?;
+        stream.device.run(|| {
+            // SAFETY: disjoint id and status planes inside the per-stage 256-byte buffer survive drain.
+            unsafe {
+                stream.device.library.cuda_logits_greedy_f32_async(
+                    logits.ptr,
+                    active.len(),
+                    128896,
+                    logits.stride,
+                    ids_out.ptr,
+                    std::ptr::null_mut(),
+                    status_out.ptr,
+                    stream.raw,
+                )
+            }
+        })?;
+        guard.complete = true;
+        Ok((ids_out, status_out))
+    }
+
+    fn teacher_batch(
+        &mut self,
+        cache: &super::cache::CacheRank<'a>,
+        items: &[(u64, u64, Vec<u32>)],
+        embedding: &crate::shared::token_io::TokenEmbedding<'a>,
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut batch_seqs = Vec::with_capacity(items.len());
+        let mut total_rows = 0usize;
+        for (sequence, base, tokens) in items {
+            ensure!(!tokens.is_empty(), "Step-5 batched teacher empty item");
+            embedding.check(tokens)?;
+            total_rows = total_rows
+                .checked_add(tokens.len())
+                .context("Step-5 batched teacher rows overflow")?;
+            batch_seqs.push(BatchSeq {
+                sequence: *sequence,
+                base: *base,
+                rows: tokens.len(),
+            });
+        }
+        ensure!(total_rows <= self.rows, "Step-5 batched teacher exceeds layer rows");
+        let stream = self.stream.clone();
+        let mut guard = stream.cancellation_guard("Step-5 batched teacher history borrow");
+        self.gather_history_batch(cache, &batch_seqs, total_rows)?;
+        let ids = self.metadata[2].buffer;
+        let mut id_bytes = Vec::with_capacity(total_rows * 4);
+        for (_, _, tokens) in items {
+            for &token in tokens {
+                id_bytes.extend_from_slice(&token.to_le_bytes());
+            }
+        }
+        self.upload(ids, &id_bytes)?;
+        stream.device.run(|| {
+            // SAFETY: pinned ids upload precedes this identical gather on the same stream.
+            unsafe {
+                embedding.embed_device_ids(
+                    ids,
+                    None,
+                    total_rows,
+                    1,
+                    None,
+                    self.input.planes[4].buffer,
+                    stream.raw,
+                )
+            }
+        })?;
+        self.live_forward_batch(cache, &batch_seqs, total_rows, true)?;
         guard.complete = true;
         Ok(())
     }
@@ -760,6 +1266,72 @@ pub(super) struct DraftRequest<'s> {
     pub(super) depth: usize,
 }
 
+pub(super) struct AcceptRequest<'s> {
+    pub(super) sequence: u64,
+    pub(super) start: usize,
+    pub(super) tokens: &'s [u32],
+    pub(super) after: u32,
+    pub(super) state: &'s mut DraftState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StageBatchPlan {
+    active: Vec<usize>,
+    slot_map: [Option<usize>; STAGE_BATCH_MAX],
+    ids_offset: usize,
+    status_offset: usize,
+}
+
+fn plan_stage_batches(chunk: &[PlannedDraft], max_depth: usize, landing_bytes: usize) -> Result<Vec<StageBatchPlan>> {
+    ensure!(chunk.len() <= STAGE_BATCH_MAX, "Step-5 stage batch exceeds {STAGE_BATCH_MAX} sequences");
+    let mut plans = Vec::with_capacity(max_depth);
+    let mut offset = 0usize;
+    for stage in 0..max_depth {
+        let mut active = Vec::new();
+        let mut slot_map = [None; STAGE_BATCH_MAX];
+        for (idx, entry) in chunk.iter().enumerate() {
+            if entry.depth > stage {
+                slot_map[idx] = Some(active.len());
+                active.push(idx);
+            }
+        }
+        if active.is_empty() {
+            break;
+        }
+        let bytes = active.len().checked_mul(4).context("Step-5 stage landing bytes overflow")?;
+        let ids_offset = offset;
+        let status_offset = ids_offset.checked_add(bytes).context("Step-5 stage landing status overflow")?;
+        offset = status_offset.checked_add(bytes).context("Step-5 stage landing extent overflow")?;
+        ensure!(offset <= landing_bytes, "Step-5 stage batch exceeds admitted pinned landing capacity");
+        plans.push(StageBatchPlan { active, slot_map, ids_offset, status_offset });
+    }
+    Ok(plans)
+}
+
+fn decode_stage_batch_landing(
+    results: &mut [Vec<u32>],
+    chunk: &[PlannedDraft],
+    plans: &[StageBatchPlan],
+    landing: &[u8],
+) -> Result<()> {
+    for plan in plans {
+        let bytes = plan.active.len() * 4;
+        let ids = landing
+            .get(plan.ids_offset..plan.ids_offset + bytes)
+            .context("Step-5 stage landing ids slice out of bounds")?;
+        let statuses = landing
+            .get(plan.status_offset..plan.status_offset + bytes)
+            .context("Step-5 stage landing status slice out of bounds")?;
+        for (pos, &chunk_idx) in plan.active.iter().enumerate() {
+            let status = u32::from_le_bytes(statuses[pos * 4..pos * 4 + 4].try_into()?);
+            ensure!(status == 0, "Step-5 predictor logits contain a non-finite value");
+            let token = u32::from_le_bytes(ids[pos * 4..pos * 4 + 4].try_into()?);
+            results[chunk[chunk_idx].request_index].push(token);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlannedDraft {
     request_index: usize,
@@ -806,6 +1378,7 @@ fn plan_draft_wave(
     Ok(planned)
 }
 
+#[cfg(test)]
 fn decode_draft_wave(
     request_count: usize,
     planned: &[PlannedDraft],
@@ -941,6 +1514,88 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
+    pub(super) fn accept_wave(
+        &self,
+        cache: &super::cache::CacheRank<'a>,
+        requests: &mut [AcceptRequest<'_>],
+        embedding: &crate::shared::token_io::TokenEmbedding<'a>,
+    ) -> Result<()> {
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let capacity = {
+            let stages = self.stages.borrow();
+            stages.iter().map(|owner| owner.rows).min()
+                .context("Step-5 teacher has no predictor stages")?
+        };
+        let mut seen = std::collections::HashSet::with_capacity(requests.len());
+        let can_batch = requests.len() > 1
+            && requests.iter().all(|req| req.tokens.len() <= capacity && seen.insert(req.sequence));
+        if !can_batch {
+            for req in requests {
+                self.accept(cache, req.sequence, req.start, req.tokens, req.after, req.state, embedding)?;
+            }
+            return Ok(());
+        }
+        let mut stages = self.stages.borrow_mut();
+        let stream = stages[0].stream.clone();
+        ensure!(
+            stages.iter().all(|owner| Rc::ptr_eq(&owner.stream, &stream)),
+            "Step-5 predictor stages must share their retained stream"
+        );
+        let depth = stages.len();
+        let mut per_stage: Vec<Vec<(u64, u64, Vec<u32>)>> = vec![Vec::new(); depth];
+        let mut ends = Vec::with_capacity(requests.len());
+        {
+            let mut retained = self.tokens.borrow_mut();
+            for req in requests.iter() {
+                let end = req.start.checked_add(req.tokens.len()).context("Step-5 teacher token extent")?;
+                let known = &mut retained[req.sequence as usize];
+                known.retain(|&(position, _)| position < req.start);
+                known.extend(req.tokens.iter().copied().enumerate().map(|(i, token)| (req.start + i, token)));
+                for (stage, owner) in stages.iter().enumerate() {
+                    let base = cache.predictor_frontier(req.sequence, stage)? as usize;
+                    let selected = teacher_tokens(stage, base, req.start, end, owner.rows, known)?;
+                    if !selected.is_empty() {
+                        per_stage[stage].push((req.sequence, base as u64, selected));
+                    }
+                }
+                ends.push((req.sequence, end));
+            }
+        }
+        let mut guard = stream.cancellation_guard("Step-5 batched teacher wave");
+        cache.fence()?;
+        for (stage, items) in per_stage.into_iter().enumerate() {
+            let owner = &mut stages[stage];
+            let mut idx = 0usize;
+            while idx < items.len() {
+                let mut rows_sum = 0usize;
+                let start_idx = idx;
+                while idx < items.len() {
+                    let next = items[idx].2.len();
+                    if idx > start_idx && rows_sum + next > owner.rows {
+                        break;
+                    }
+                    rows_sum += next;
+                    idx += 1;
+                }
+                owner.teacher_batch(cache, &items[start_idx..idx], embedding)?;
+            }
+        }
+        guard.complete = true;
+        {
+            let mut retained = self.tokens.borrow_mut();
+            for (sequence, end) in ends {
+                retained[sequence as usize].retain(|&(position, _)| position >= end.saturating_sub(4));
+            }
+        }
+        for req in requests {
+            req.state.anchor = Some(req.after);
+            req.state.open = false;
+        }
+        Ok(())
+    }
+
     pub(super) fn draft_wave(
         &self,
         cache: &super::cache::CacheRank<'a>,
@@ -959,8 +1614,10 @@ impl<'a> Runtime<'a> {
             "Step-5 predictor stages must share their retained stream"
         );
         // Validate every sequence's cache/frontier state before queueing GPU work.
+        let mut max_depth = 0usize;
         for entry in &planned {
             cache.validate_reset(entry.sequence)?;
+            max_depth = max_depth.max(entry.depth);
             for stage in 0..entry.depth {
                 let base = entry
                     .frontier
@@ -972,46 +1629,55 @@ impl<'a> Runtime<'a> {
                 );
             }
         }
+        let chunk_limit = stages
+            .iter()
+            .take(max_depth)
+            .enumerate()
+            .map(|(s, owner)| STAGE_BATCH_MAX.min(owner.head_rows).min(owner.rows / (s + 1)))
+            .min()
+            .unwrap_or(1)
+            .max(1);
         // Declare the cancellation guard after `stages` and `landing` so any
         // error drains the stream before releasing pinned landing or stage borrows.
         let mut guard = stream.cancellation_guard("Step-5 draft wave");
         cache.fence()?;
-        let mut selected = Vec::with_capacity(stages.len());
-        for entry in &planned {
-            selected.clear();
-            for (stage, owner) in stages.iter_mut().take(entry.depth).enumerate() {
-                let base = entry
-                    .frontier
-                    .checked_sub(stage + 1)
-                    .context("Step-5 draft prefix too short")?;
-                selected.push(owner.propose(
-                    cache,
-                    entry.sequence,
-                    base as u64,
-                    entry.anchor,
-                    &selected,
-                    embedding,
-                )?);
-            }
-            let dst = &mut landing.bytes_mut()[entry.landing_offset..entry.landing_offset + entry.depth * 8];
-            for (bytes, &buffer) in dst.chunks_exact_mut(8).zip(&selected) {
+        let mut results = vec![Vec::new(); requests.len()];
+        let mut earlier = Vec::with_capacity(max_depth);
+        for chunk in planned.chunks(chunk_limit) {
+            let chunk_depth = chunk.iter().map(|e| e.depth).max().unwrap_or(0);
+            let stage_plans = plan_stage_batches(chunk, chunk_depth, landing.buffer.bytes)?;
+            earlier.clear();
+            for (stage, plan) in stage_plans.iter().enumerate() {
+                let (ids_buf, status_buf) =
+                    stages[stage].propose_batch(cache, chunk, &plan.active, &earlier, embedding)?;
+                let bytes = plan.active.len() * 4;
+                let landing_bytes = landing.bytes_mut();
                 stream.device.run(|| {
-                    // SAFETY: runtime-owned pinned landing slots are disjoint across
-                    // sequences/stages, and stage token planes stay valid until the
-                    // next sequence runs on this stream; the wave drains (or
-                    // cancellation-drains on error) before host reads or reuse.
+                    // SAFETY: runtime-owned pinned landing slices are disjoint across stages,
+                    // and stage selected planes remain live through the chunk drain.
                     unsafe {
-                        stream.device.library.copy_d2h_async(bytes, slice(buffer, 0, 8)?, stream.raw)
+                        stream.device.library.copy_d2h_async(
+                            &mut landing_bytes[plan.ids_offset..plan.ids_offset + bytes],
+                            ids_buf,
+                            stream.raw,
+                        )?;
+                        stream.device.library.copy_d2h_async(
+                            &mut landing_bytes[plan.status_offset..plan.status_offset + bytes],
+                            status_buf,
+                            stream.raw,
+                        )
                     }
                 })?;
+                earlier.push((ids_buf, plan.slot_map));
             }
-        }
-        stream.drain()?;
-        for owner in stages.iter_mut() {
-            owner.uploads.mark_drained();
+            stream.drain()?;
+            for owner in stages.iter_mut() {
+                owner.uploads.mark_drained();
+            }
+            decode_stage_batch_landing(&mut results, chunk, &stage_plans, landing.bytes())?;
         }
         guard.complete = true;
-        decode_draft_wave(requests.len(), &planned, landing.bytes())
+        Ok(results)
     }
 
     #[cfg(test)]
@@ -1672,10 +2338,81 @@ mod tests {
             < wave.find("let mut guard = stream.cancellation_guard(").unwrap());
         assert!(wave.find("let mut landing = self.selected.borrow_mut();").unwrap()
             < wave.find("let mut guard = stream.cancellation_guard(").unwrap());
-        assert!(wave.find("cache.fence()?").unwrap() < wave.find("owner.propose(").unwrap());
+        assert!(wave.find("cache.fence()?").unwrap() < wave.find("propose_batch(").unwrap());
         assert!(wave.find("copy_d2h_async(").unwrap() < wave.find("stream.drain()?").unwrap());
         assert!(wave.find("stream.drain()?").unwrap() < wave.find("owner.uploads.mark_drained()").unwrap());
         assert!(wave.find("owner.uploads.mark_drained()").unwrap() < wave.find("guard.complete = true").unwrap());
+        let accept = source
+            .split("pub(super) fn accept_wave(")
+            .nth(1)
+            .unwrap()
+            .split("pub(super) fn draft_wave(")
+            .next()
+            .unwrap();
+        assert_eq!(accept.matches("cache.fence()?").count(), 1);
+        assert!(accept.find("cache.fence()?").unwrap() < accept.find("owner.teacher_batch(").unwrap());
+    }
+
+    #[test]
+    fn stage_batch_planning_and_decoding_handle_mixed_depths_and_fail_closed() -> Result<()> {
+        let open = DraftState { anchor: None, open: true };
+        let closed = |anchor| DraftState { anchor: Some(anchor), open: false };
+        let states = [
+            closed(101), // depth 3 -> stages 0,1,2
+            open,        // skipped
+            closed(202), // depth 2 -> stages 0,1
+            closed(505), // depth 1 -> stage 0
+            closed(606), // depth 3 -> stages 0,1,2
+        ];
+        let requests = [
+            DraftRequest { sequence: 0, frontier: 50, state: &states[0], depth: 3 },
+            DraftRequest { sequence: 1, frontier: 50, state: &states[1], depth: 0 },
+            DraftRequest { sequence: 2, frontier: 2, state: &states[2], depth: 3 },
+            DraftRequest { sequence: 5, frontier: 10, state: &states[3], depth: 1 },
+            DraftRequest { sequence: 6, frontier: 64, state: &states[4], depth: 3 },
+        ];
+        let landing_bytes = native::mtp_selected_bytes(3, 16)?;
+        let planned = plan_draft_wave(&requests, 3, landing_bytes)?;
+        let stage_plans = plan_stage_batches(&planned, 3, landing_bytes)?;
+        assert_eq!(stage_plans.len(), 3);
+        // Stage 0 has all 4 planned entries; Stage 1 has 3 (0, 2, 6); Stage 2 has 2 (0, 6).
+        assert_eq!(stage_plans[0].active, vec![0, 1, 2, 3]);
+        assert_eq!(stage_plans[1].active, vec![0, 1, 3]);
+        assert_eq!(stage_plans[2].active, vec![0, 3]);
+        assert_eq!(stage_plans[0].slot_map[3], Some(3));
+        assert_eq!(stage_plans[1].slot_map[2], None);
+        assert_eq!(stage_plans[1].slot_map[3], Some(2));
+        assert_eq!(stage_plans[2].slot_map[3], Some(1));
+
+        // Populate stage-major landing bytes and verify exact decoded token parity.
+        let expected: [&[u32]; 5] = [&[11, 12, 13], &[], &[21, 22], &[51], &[61, 62, 63]];
+        let mut landing = vec![0u8; landing_bytes];
+        for (stage, plan) in stage_plans.iter().enumerate() {
+            for (pos, &chunk_idx) in plan.active.iter().enumerate() {
+                let tok = expected[planned[chunk_idx].request_index][stage];
+                landing[plan.ids_offset + pos * 4..plan.ids_offset + pos * 4 + 4]
+                    .copy_from_slice(&tok.to_le_bytes());
+                landing[plan.status_offset + pos * 4..plan.status_offset + pos * 4 + 4]
+                    .copy_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        let mut got = vec![Vec::new(); requests.len()];
+        decode_stage_batch_landing(&mut got, &planned, &stage_plans, &landing)?;
+        for (a, &b) in got.iter().zip(&expected) {
+            assert_eq!(a.as_slice(), b);
+        }
+
+        // Non-finite status word in stage 2 fails closed.
+        let mut bad = landing.clone();
+        let s2 = &stage_plans[2];
+        bad[s2.status_offset + 4..s2.status_offset + 8].copy_from_slice(&1u32.to_le_bytes());
+        let mut bad_out = vec![Vec::new(); requests.len()];
+        assert!(decode_stage_batch_landing(&mut bad_out, &planned, &stage_plans, &bad).is_err());
+
+        // >STAGE_BATCH_MAX chunk rejected fail-closed.
+        let oversized = vec![planned[0]; STAGE_BATCH_MAX + 1];
+        assert!(plan_stage_batches(&oversized, 3, native::mtp_selected_bytes(3, 64)?).is_err());
+        Ok(())
     }
 
     #[test]
