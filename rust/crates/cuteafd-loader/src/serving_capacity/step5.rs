@@ -53,14 +53,6 @@ impl Step5KvFormats {
             _ => false,
         }
     }
-
-    pub fn require_serving(self) -> Result<Self, cuteafd_core::KvFormatError> {
-        if !cuteafd_core::K3_P3C_KV_SERVING && (self.full != self.sliding || self.full.legacy().is_none()) {
-            return Err(cuteafd_core::KvFormatError::NeedsK3Serving { family: "step5".into(),
-                key: "SWA_KV_CACHE", choice: format!("{} (GQA_KV_CACHE={})", self.sliding, self.full), phase: "P3-C" });
-        }
-        Ok(self)
-    }
 }
 
 pub const PAGE_ROWS: u64 = 64;
@@ -583,6 +575,16 @@ mod format_selection_tests {
             "step5_csa_attention_kv_i4", "step5_csa_attention_kv_i8"] {
             assert!(!formats.program_enabled(name), "{name}");
         }
-        assert_eq!(formats.require_serving().is_ok(), cuteafd_core::K3_P3C_KV_SERVING);
+        // Default/legacy launches never load unused P3-C programs.
+        let default = Step5KvFormats::from(GqaPlaneKvLayout::Fp8);
+        for name in ["step5_pack_int_kv_plane_i8", "step5_pack_int_kv_plane_i4",
+            "step52_pack_int_kv_plane_i8", "step5_csa_attention_kv_i8_i4", "step52_swa_attention_kv_i8"] {
+            assert!(!default.program_enabled(name), "default must not load {name}");
+        }
+        // Windowed SWA i4 remains strictly refused.
+        assert!(matches!(
+            Step5KvFormats::resolve(GqaPlaneKvLayout::Fp8.into(), None, Some(cuteafd_core::KvPrecision::I4)),
+            Err(cuteafd_core::KvFormatError::Unsupported { cache: "Step-5 SWA (windowed)", .. })
+        ));
     }
 }

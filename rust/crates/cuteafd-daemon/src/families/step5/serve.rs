@@ -162,7 +162,7 @@ impl ServeArgs {
                 cuteafd_core::KvPrecision::Bf16 | cuteafd_core::KvPrecision::Fp8) => Some(k),
             _ => None,
         });
-        Ok(Step5KvFormats::resolve(default.into(), Some(self.kv_cache), sliding)?.require_serving()?)
+        Ok(Step5KvFormats::resolve(default.into(), Some(self.kv_cache), sliding)?)
     }
 
     fn validate(&self) -> Result<()> {
@@ -1429,6 +1429,19 @@ mod tests {
                 additions.extend(["step52_pack_int_kv_plane_i8", "step52_swa_attention_kv_i8"]);
             }
             assert!(validate_program_inventory(required.iter().copied().chain(additions.iter().copied()), &mixed_inventory).is_ok());
+            // Missing published P3-C program refuses ONLY the format that needs it; default/other formats still pass!
+            let without_i8_i4: Vec<&str> = required.iter().copied()
+                .chain(additions.iter().copied().filter(|&n| n != "step5_csa_attention_kv_i8_i4"))
+                .collect();
+            assert!(validate_program_inventory(without_i8_i4.iter().copied(), &mixed_inventory).is_err());
+            assert!(validate_program_inventory(without_i8_i4.iter().copied()
+                .filter(|name| default.program_enabled(name)), &inventory).is_ok());
+            let swa_only_i8 = Step5KvFormats { full: cuteafd_core::GqaPlaneServingLayout::Fp8,
+                sliding: cuteafd_core::GqaPlaneServingLayout::I8 };
+            let swa_only_owned = packed_program_inventory(split, swa_only_i8);
+            let swa_only_inv = swa_only_owned.iter().map(|(n, r)| (n.as_str(), *r)).collect::<Vec<_>>();
+            assert!(validate_program_inventory(without_i8_i4.iter().copied()
+                .filter(|name| swa_only_i8.program_enabled(name)), &swa_only_inv).is_ok());
             additions.push(unused);
             assert!(validate_program_inventory(required.iter().copied().chain(additions), &mixed_inventory).is_err());
             required.push("step5_new_projection");

@@ -575,11 +575,11 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 cuteafd_core::GqaPagePlaneKvLayout::Fp8)?,
             "step5" => {
                 kv.step5 = cuteafd_loader::serving_capacity::step5::Step5KvFormats::resolve(
-                    kv.step5, set.gqa, set.swa)?.require_serving()?;
+                    kv.step5, set.gqa, set.swa)?;
             }
             "muse_spark" => {
                 kv.muse = cuteafd_loader::families::muse_spark::cache::MuseKvFormats::resolve(
-                    kv.muse, set.gqa, set.swa)?.require_serving()?;
+                    kv.muse, set.gqa, set.swa)?;
             }
             // Local (sliding-window) rings are fixed BF16.
             "inkling2" | "inkling2_mini" => {
@@ -2453,14 +2453,18 @@ mod tests {
         for (family, key) in [("kimi_k3", "MLA_KV_CACHE"), ("hy4", "MLA_KV_CACHE"), ("qwen4", "GQA_KV_CACHE"),
             ("qwen3_5", "GQA_KV_CACHE"), ("qwen3_5", "DRAFT_KV_CACHE"), ("minimax_m3", "DRAFT_KV_CACHE"),
             ("inkling2", "GQA_KV_CACHE"), ("inkling2_mini", "GQA_KV_CACHE"),
-            ("kimi_k3", "DRAFT_KV_CACHE"), ("glm5", "DRAFT_KV_CACHE"), ("muse_spark", "DRAFT_KV_CACHE")] {
+            ("kimi_k3", "DRAFT_KV_CACHE"), ("glm5", "DRAFT_KV_CACHE")] {
             for value in ["i8", "i4", "int8"] { refused(family, &[(key, value)]); }
         }
-        for config in [&[("GQA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "i8")][..], &[("GQA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "i4")]] {
-            refused("step5", config);
-            refused("muse_spark", config);
+        // P3-C windowed drafters and SWA rings accept i8 but still refuse i4 and invalid spellings.
+        for family in ["mimo_v2", "muse_spark"] {
+            for value in ["i4", "int8"] { refused(family, &[("DRAFT_KV_CACHE", value)]); }
         }
-        for config in [&[("GQA_KV_CACHE", "fp8")][..], &[("GQA_KV_CACHE", "i4")], &[("GQA_KV_CACHE", "i8:bf16")],
+        for family in ["step5", "muse_spark"] {
+            refused(family, &[("GQA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "i4")]);
+            refused(family, &[("GQA_KV_CACHE", "int8")]);
+        }
+        for config in [&[("GQA_KV_CACHE", "i8:bf16")][..],
             &[("GQA_KV_CACHE", "int8")], &[("SWA_KV_CACHE", "i4")], &[("SWA_KV_CACHE", "int8")], &[("SWA_KV_CACHE", "i8:i8")]] {
             refused("mimo_v2", config);
         }
@@ -2501,31 +2505,16 @@ mod tests {
     }
 
     #[test]
-    fn p3c_prepared_values_refuse_pending_records_and_keep_current_defaults() {
-        if !cuteafd_core::K3_P3C_KV_SERVING {
-            for (family, key, value) in [
-                ("mimo_v2", "GQA_KV_CACHE", "fp8"),
-                ("mimo_v2", "GQA_KV_CACHE", "i8:i4"),
-                ("mimo_v2", "DRAFT_KV_CACHE", "i8"),
-                ("step5", "GQA_KV_CACHE", "i8"),
-                ("step5", "SWA_KV_CACHE", "i8"),
-                ("muse_spark", "GQA_KV_CACHE", "i4"),
-                ("muse_spark", "DRAFT_KV_CACHE", "i8"),
-            ] {
-                let error = resolved_kv(family, &[(key, value)]).unwrap_err();
-                assert!(
-                    format!("{error:#}").contains("needs K3/K4 integrated serving"),
-                    "{family} {key} {value}: {error:#}"
-                );
-            }
-        }
-        for family in ["mimo_v2", "muse_spark"] {
-            let error = resolved_kv(family, &[("DRAFT_KV_CACHE", "i4")]).unwrap_err();
-            assert!(format!("{error:#}").contains("windowed"));
-        }
+    fn p3c_optin_records_resolve_while_keeping_defaults_and_refusing_windowed_i4() {
+        use cuteafd_core::{GqaPlaneServingLayout, GqaRowIntKvLayout, GqaRowServingLayout, MimoKvLayout, MimoServingKvLayout, WindowedPlaneKvLayout};
+        // Shipping defaults remain unchanged.
+        assert_eq!(
+            resolved_kv("mimo_v2", &[]).unwrap().mimo,
+            cuteafd_loader::families::mimo_v2::MimoKvFormats::legacy(MimoKvLayout::I8, MimoKvLayout::I8)
+        );
         assert_eq!(
             resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8")]).unwrap().mimo.full,
-            cuteafd_core::MimoKvLayout::I8.into()
+            MimoKvLayout::I8.into()
         );
         assert_eq!(
             resolved_kv("step5", &[]).unwrap().step5,
@@ -2535,11 +2524,50 @@ mod tests {
             resolved_kv("muse_spark", &[]).unwrap().muse,
             cuteafd_core::GqaRowKvLayout::Bf16.into()
         );
+        // Opt-in P3-C formats resolve cleanly.
+        assert_eq!(
+            resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "fp8")]).unwrap().mimo.full,
+            MimoKvLayout::Fp8.into()
+        );
+        assert_eq!(
+            resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i4")]).unwrap().mimo.full,
+            MimoServingKvLayout::Integer(GqaRowIntKvLayout::I8I4)
+        );
+        assert_eq!(
+            resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i4")]).unwrap().mimo.full,
+            MimoServingKvLayout::Integer(GqaRowIntKvLayout::I4)
+        );
+        assert_eq!(
+            resolved_kv("mimo_v2", &[("DRAFT_KV_CACHE", "i8")]).unwrap().windowed_draft,
+            Some(WindowedPlaneKvLayout::I8)
+        );
+        assert_eq!(
+            resolved_kv("step5", &[("GQA_KV_CACHE", "i8"), ("SWA_KV_CACHE", "i8")]).unwrap().step5,
+            cuteafd_loader::serving_capacity::step5::Step5KvFormats {
+                full: GqaPlaneServingLayout::I8,
+                sliding: GqaPlaneServingLayout::I8,
+            }
+        );
+        assert_eq!(
+            resolved_kv("muse_spark", &[("GQA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "i8")]).unwrap().muse,
+            cuteafd_loader::families::muse_spark::cache::MuseKvFormats {
+                full: GqaRowServingLayout::I4,
+                sliding: GqaRowServingLayout::I8,
+            }
+        );
+        assert_eq!(
+            resolved_kv("muse_spark", &[("DRAFT_KV_CACHE", "i8")]).unwrap().windowed_draft,
+            Some(WindowedPlaneKvLayout::I8)
+        );
+        // Windowed drafter i4 remains strictly refused.
+        for family in ["mimo_v2", "muse_spark"] {
+            let error = resolved_kv(family, &[("DRAFT_KV_CACHE", "i4")]).unwrap_err();
+            assert!(format!("{error:#}").contains("windowed"));
+        }
     }
 
     #[test]
-    fn p3c_independent_swa_requires_integrated_serving_for_distinct_layouts() {
-        if cuteafd_core::K3_P3C_KV_SERVING { return; }
+    fn p3c_independent_swa_resolves_distinct_layouts_and_refuses_windowed_i4() {
         for (family, default, other) in [
             ("step5", "fp8", "bf16"), ("muse_spark", "bf16", "fp8"),
         ] {
@@ -2548,31 +2576,24 @@ mod tests {
                 vec![("SWA_KV_CACHE", other)],
                 vec![("GQA_KV_CACHE", default), ("SWA_KV_CACHE", other)],
                 vec![("GQA_KV_CACHE", other), ("SWA_KV_CACHE", default)],
+                vec![("GQA_KV_CACHE", default), ("SWA_KV_CACHE", default)],
+                vec![("GQA_KV_CACHE", other), ("SWA_KV_CACHE", other)],
             ] {
-                let error = resolved_kv(family, &config).unwrap_err();
-                let diagnostic = format!("{error:#}");
-                assert!(diagnostic.contains("SWA_KV_CACHE=") && diagnostic.contains("needs K3/K4 integrated serving"),
-                    "{family} {config:?}: {diagnostic}");
+                assert!(resolved_kv(family, &config).is_ok(), "{family} {config:?}");
             }
-            // Qualified equal layouts remain usable, including the nondefault
-            // BF16 (Step-5) / FP8 (Muse) pair.
-            for value in [default, other] {
-                assert!(resolved_kv(family, &[("GQA_KV_CACHE", value), ("SWA_KV_CACHE", value)]).is_ok());
-            }
-            for gqa in ["i8:i4", "i4"] {
+            for gqa in ["i8", "i8:i4", "i4"] {
                 for swa in ["bf16", "fp8", "i8"] {
-                    let error = resolved_kv(family, &[("GQA_KV_CACHE", gqa), ("SWA_KV_CACHE", swa)]).unwrap_err();
-                    assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
+                    assert!(resolved_kv(family, &[("GQA_KV_CACHE", gqa), ("SWA_KV_CACHE", swa)]).is_ok(),
+                        "{family} gqa={gqa} swa={swa}");
                 }
             }
-            // An unsupported full-attention K:V spelling is not a staged
-            // SWA combination; keep its unsupported-layout diagnostic.
+            // Unsupported full-attention K:V spellings keep their unsupported-layout diagnostic.
             for gqa in ["fp8:bf16", "i8:bf16"] {
                 let error = resolved_kv(family, &[("GQA_KV_CACHE", gqa)]).unwrap_err();
                 assert!(format!("{error:#}").contains(&format!("has no {gqa} layout")));
             }
             let error = resolved_kv(family, &[("SWA_KV_CACHE", "i4")]).unwrap_err();
-            assert!(format!("{error:#}").contains("SWA_KV_CACHE (windowed) KV cache has no i4 layout (supported: fp8, bf16)"));
+            assert!(format!("{error:#}").contains("SWA_KV_CACHE (windowed) KV cache has no i4 layout (supported: fp8, bf16, i8)"));
         }
     }
 
@@ -2669,16 +2690,13 @@ mod tests {
     fn configured_kv_cache_without_a_layout_fails_closed_on_every_planner_path() {
         let model = std::path::Path::new("/model");
         for (family, key) in [("qwen4", "GQA_KV_CACHE"), ("qwen3_5", "GQA_KV_CACHE"),
-            ("step5", "GQA_KV_CACHE"), ("muse_spark", "GQA_KV_CACHE"), ("inkling2", "GQA_KV_CACHE"),
-            ("inkling2_mini", "GQA_KV_CACHE")] {
+            ("inkling2", "GQA_KV_CACHE"), ("inkling2_mini", "GQA_KV_CACHE")] {
             let i8 = [(key.into(), "i8".into())].into_iter().collect();
             let error = resolve_family_config(&mut args(model, 6, false), family, &i8).unwrap_err();
             let diagnostic = if family == "qwen3_5" {
                 "needs native dense-Qwen integer KV writer and reader kernels"
-            } else if matches!(family, "step5" | "muse_spark" | "qwen4" | "inkling2" | "inkling2_mini") {
-                "needs K3/K4 integrated serving"
             } else {
-                "has no i8 layout"
+                "needs K3/K4 integrated serving"
             };
             assert!(format!("{error:#}").contains(diagnostic), "{family}: {error:#}");
         }
@@ -2763,18 +2781,18 @@ mod tests {
         };
         let families = ["glm5", "glm5_flash", "mistral_large4", "kimi_k3", "ernie55_flash", "hy4", "hy4_flash", "qwen4",
             "qwen3_5", "minimax_m3", "step5", "muse_spark", "inkling2", "inkling2_mini", "mimo_v2", "deepseek_v4"];
+        let p3c_selects = |family: &str, key: &str, label: &str| match (family, key) {
+            ("mimo_v2" | "step5" | "muse_spark", GQA_KV_CACHE) => matches!(label, "i8" | "i8:i8" | "i8:i4" | "i4" | "i4:i4"),
+            ("mimo_v2" | "step5" | "muse_spark", SWA_KV_CACHE) => label == "i8",
+            ("mimo_v2" | "muse_spark", DRAFT_KV_CACHE) => label == "i8",
+            _ => false,
+        };
         for label in spellings {
             for family in families {
                 for key in [MLA_KV_CACHE, GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE] {
                     let result = resolved_kv(family, &[(key, label)]);
-                    let mimo_i8 = family == "mimo_v2" && match key {
-                        GQA_KV_CACHE => matches!(label, "i8" | "i8:i8"),
-                        SWA_KV_CACHE => label == "i8",
-                        _ => false,
-                    };
-                    if mimo_i8 {
-                        let mimo = result.unwrap().mimo;
-                        assert!(mimo.full == cuteafd_core::MimoKvLayout::I8.into() || mimo.sliding == cuteafd_core::MimoKvLayout::I8.into());
+                    if p3c_selects(family, key, label) {
+                        result.unwrap();
                     } else if k2_selects(family, key, label) {
                         let kv = result.unwrap();
                         assert!(kv.mla.int().is_some() || kv.ml4_draft.int().is_some() || kv.kimi_mla_draft.int().is_some()
@@ -2811,9 +2829,17 @@ mod tests {
             explicit.requested_draft_kv = Some(cuteafd_core::KvPrecision::Fp8);
             resolve_family_config(&mut explicit, family, &bf16).unwrap();
             assert_eq!(explicit.draft_kv_cache, GqaPlaneKvLayout::Fp8, "{family}");
-            for bad in ["int8", "i8", "i4", "fp8:fp8"] {
+            for bad in ["int8", "i4", "fp8:fp8"] {
                 let unsupported = [("DRAFT_KV_CACHE".into(), bad.into())].into_iter().collect();
                 assert!(resolve_family_config(&mut args(model, 6, false), family, &unsupported).is_err(), "{family} {bad}");
+            }
+            let i8_cfg = [("DRAFT_KV_CACHE".into(), "i8".into())].into_iter().collect();
+            if matches!(family, "mimo_v2" | "muse_spark") {
+                let mut i8_req = args(model, 6, false);
+                resolve_family_config(&mut i8_req, family, &i8_cfg).unwrap();
+                assert_eq!(i8_req.kv.windowed_draft, Some(cuteafd_core::WindowedPlaneKvLayout::I8), "{family} i8");
+            } else {
+                assert!(resolve_family_config(&mut args(model, 6, false), family, &i8_cfg).is_err(), "{family} i8");
             }
         }
         // Dense Qwen and MiniMax M3 keep DRAFT_KV_CACHE fixed BF16 until integrated FP8 qualification.
@@ -2873,9 +2899,13 @@ mod tests {
         for family in ["mimo_v2", "muse_spark"] {
             let mut args = plan(&["--draft-kv-cache", "i8"]);
             let config = [(DRAFT_KV_CACHE.to_owned(), "bf16".to_owned())].into_iter().collect();
-            let error = resolve_family_config(&mut args, family, &config).unwrap_err();
+            resolve_family_config(&mut args, family, &config).unwrap();
+            assert_eq!(args.kv.windowed_draft, Some(cuteafd_core::WindowedPlaneKvLayout::I8));
+            options(&args).unwrap();
+            let mut i4_args = plan(&["--draft-kv-cache", "i4"]);
+            let error = resolve_family_config(&mut i4_args, family, &config).unwrap_err();
             assert!(matches!(error.downcast_ref::<cuteafd_core::KvFormatError>(),
-                Some(cuteafd_core::KvFormatError::NeedsK3Serving { key: "DRAFT_KV_CACHE", choice, .. }) if choice == "i8"));
+                Some(cuteafd_core::KvFormatError::Unsupported { cache: "DRAFT_KV_CACHE (windowed)", choice, .. }) if choice == "i4"));
         }
         let mut mimo = plan(&["--gqa-kv-cache", "i8", "--swa-kv-cache", "i8", "--draft-kv-cache", "fp8"]);
         resolve_family_config(&mut mimo, "mimo_v2", &Default::default()).unwrap();
@@ -2919,11 +2949,15 @@ mod tests {
         explicit.swa_kv_cache = Some(cuteafd_core::KvPrecision::I8);
         resolve_family_config(&mut explicit, "mimo_v2", &config).unwrap();
         assert_eq!((explicit.kv.mimo.full, explicit.kv.mimo.sliding), (MimoKvLayout::Bf16.into(), MimoKvLayout::I8.into()));
-        // Full attention has no FP8 programs; serve-mimo refuses it as the planner does.
+        // P3-C opt-in full attention formats (fp8, i8:i4, i4) resolve cleanly while windowed SWA i4 fails closed.
         let fp8 = [("GQA_KV_CACHE".into(), "fp8".into())].into_iter().collect();
-        assert!(resolve_family_config(&mut args(model, 6, false), "mimo_v2", &fp8).is_err());
+        let mut fp8_req = args(model, 6, false);
+        resolve_family_config(&mut fp8_req, "mimo_v2", &fp8).unwrap();
+        assert_eq!(fp8_req.kv.mimo.full, MimoKvLayout::Fp8.into());
         assert_eq!(cuteafd_core::MimoServingKvLayout::full("i8:i4".parse().unwrap()).unwrap(),
             cuteafd_core::MimoServingKvLayout::Integer(cuteafd_core::GqaRowIntKvLayout::I8I4));
+        let swa_i4 = [("SWA_KV_CACHE".into(), "i4".into())].into_iter().collect();
+        assert!(resolve_family_config(&mut args(model, 6, false), "mimo_v2", &swa_i4).is_err());
     }
 
     #[test]

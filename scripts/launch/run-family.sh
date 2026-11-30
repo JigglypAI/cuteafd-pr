@@ -1569,13 +1569,11 @@ if [[ -n "$wip_slot" ]]; then
     -e PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
 fi
-# Any non-default P3-C/D record is validated by the actual Rust resolver before
-# restart, including independently selected Step-5/Muse GQA and SWA formats.
-# The registry supplies defaults; this does not duplicate the serving gate.
+# Any non-default P3-D record is validated by the actual Rust resolver before
+# restart. The registry supplies defaults; this does not duplicate the serving gate.
 p3_candidate=0
 p3_check_phase=
 case "$family" in
-  mimo_v2|step5|muse_spark) p3_check_phase=p3c; p3_check_label=P3-C ;;
   qwen4|qwen3_5|inkling2|inkling2_mini|minimax_m3) p3_check_phase=p3d; p3_check_label=P3-D ;;
 esac
 if [[ -n "$p3_check_phase" ]]; then

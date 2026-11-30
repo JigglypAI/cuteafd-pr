@@ -105,6 +105,13 @@ def test_placement_job_specs_match_what_the_exporters_derive():
     spec.loader.exec_module(publisher)
     assert JOBS == publisher.derived_jobs(), (
         'scripts/build/placement-jobs.json is stale: python3 scripts/build/export-placement-inputs.py --write-jobs')
+    # --p3c-k3-kv must only be attached to jobs that actually export MiMo, Step-5 or Muse.
+    for kind, jobs in JOBS.items():
+        for name, _, extra in jobs:
+            has_p3c_flag = '--p3c-k3-kv' in extra
+            geom = extra[extra.index('--geometry') + 1].split(',') if '--geometry' in extra else []
+            expects_p3c = name == 'programs' and any(g == 'all' or g.startswith(('mimo', 'step5', 'muse')) for g in geom)
+            assert has_p3c_flag == expects_p3c, (kind, name, extra)
 
 
 def test_ernie55f_target_placement_is_opt_in_and_exact():

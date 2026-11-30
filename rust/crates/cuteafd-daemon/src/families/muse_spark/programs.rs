@@ -198,6 +198,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_p3c_program_isolates_only_the_affected_format_and_default_loads_none() {
+        for ranks in [1, 2] {
+            let pfx = prefix(ranks).unwrap();
+            // Build an explicit published set containing all BF16 and FP8 programs while
+            // omitting all P3-C integer (`_kv_i8`, `_kv_i8_i4`, `_kv_i4`) exports, so this test
+            // never depends on whether `fixtures/exported_abi.json` includes P3-C programs.
+            let bf16 = required_with_formats(ranks, GqaRowServingLayout::Bf16, GqaRowServingLayout::Bf16).unwrap();
+            let fp8 = required_with_formats(ranks, GqaRowServingLayout::Fp8, GqaRowServingLayout::Fp8).unwrap();
+            let published: std::collections::BTreeSet<String> = bf16
+                .iter()
+                .chain(&fp8)
+                .map(|(name, _)| name.clone())
+                .filter(|name| !name.contains("_kv_i8") && !name.contains("_kv_i4"))
+                .collect();
+            // Both BF16 (default) and FP8 resolve completely with zero missing programs,
+            // and neither enables any P3-C integer program.
+            for (label, req, fmt) in [
+                ("bf16", &bf16, GqaRowServingLayout::Bf16),
+                ("fp8", &fp8, GqaRowServingLayout::Fp8),
+            ] {
+                let missing: Vec<&str> = req
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .filter(|name| !published.contains(*name))
+                    .collect();
+                assert!(missing.is_empty(), "Muse TP{ranks} {label} missing programs: {missing:?}");
+                for suffix in ["_kv_i8", "_kv_i8_i4", "_kv_i4"] {
+                    assert!(!cuteafd_core::coordinator_programs::muse_kv_program(
+                        &format!("{pfx}_attention_full_decode{suffix}"),
+                        fmt,
+                        fmt,
+                    ));
+                }
+            }
+            // Requesting P3-C integer formats (`i8`/`i8` and `i8:i4`/`i8`) against the same
+            // published set fails closed naming the exact missing P3-C programs.
+            for (full, slide, expected_full) in [
+                (GqaRowServingLayout::I8, GqaRowServingLayout::I8, format!("{pfx}_attention_full_decode_kv_i8")),
+                (GqaRowServingLayout::I8I4, GqaRowServingLayout::I8, format!("{pfx}_attention_full_decode_kv_i8_i4")),
+            ] {
+                let p3c = required_with_formats(ranks, full, slide).unwrap();
+                let missing: Vec<&str> = p3c
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .filter(|name| !published.contains(*name))
+                    .collect();
+                assert!(missing.contains(&expected_full.as_str()), "missing {expected_full}: {missing:?}");
+                assert!(missing.contains(&format!("{pfx}_attention_swa_decode_kv_i8").as_str()), "{missing:?}");
+            }
+        }
+    }
+
     /// The pinned SM188 fixture remains the BF16 ABI; scaled programs keep
     /// identical pointer order and use distinct names until the next export.
     #[test]

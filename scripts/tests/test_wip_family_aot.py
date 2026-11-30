@@ -497,6 +497,35 @@ def test_glm_context_only_passes_only_supported_base_geometries(tmp_path, mode, 
         if exlr8:
             expected += ['exlr8', 'exlr8_dense']
         assert geometries == expected + ['expert_reply']
+    # Non-P3-C geometries (and context-split ONLY) must never append --p3c-k3-kv.
+    assert '--p3c-k3-kv' not in args
+
+
+@pytest.mark.parametrize('flags,context_split,expect_p3c', [
+    (['set(CUTEAFD_ENABLE_GLM_AOT ON)', 'set(CUTEAFD_GLM_GEOMETRIES "glm;glm2")'], 'OFF', False),
+    (['set(CUTEAFD_ENABLE_DSV4_AOT ON)', 'set(CUTEAFD_DSV4_GEOMETRY "flash")'], 'OFF', False),
+    (['set(CUTEAFD_ENABLE_MIMO_AOT ON)', 'set(CUTEAFD_MIMO_GEOMETRIES "mimof;mimof2")'], 'OFF', True),
+    (['set(CUTEAFD_ENABLE_STEP5_AOT ON)'], 'OFF', True),
+    (['set(CUTEAFD_ENABLE_MUSE_AOT ON)'], 'OFF', True),
+    (['set(CUTEAFD_ENABLE_DSV4_AOT ON)', 'set(CUTEAFD_DSV4_GEOMETRY "flash")',
+      'set(CUTEAFD_ENABLE_MIMO_AOT ON)', 'set(CUTEAFD_MIMO_GEOMETRIES "mimof")'], 'ONLY', False),
+])
+def test_p3c_k3_kv_flag_scoped_to_mimo_step5_muse_only(tmp_path, flags, context_split, expect_p3c):
+    cmake = ROOT / 'native/cmake/shared/dsv4_programs.cmake'
+    (tmp_path / 'CMakeLists.txt').write_text('\n'.join([
+        'cmake_minimum_required(VERSION 3.18)', 'project(p3c_scope NONE)',
+        'set(CUTEAFD_CUDA_ARCHITECTURES 120)',
+        f'set(CUTEAFD_CONTEXT_SPLIT_AOT {context_split})',
+        *flags,
+        'add_custom_target(cuteafd_verify_sparkinfer_source)', f'include("{cmake}")',
+        'file(WRITE "${CMAKE_BINARY_DIR}/args.txt" "${CUTEAFD_DSV4_EXPORT_ARGS}")',
+    ]))
+    build = tmp_path / 'build'
+    result = subprocess.run(['cmake', '-S', str(tmp_path), '-B', str(build)],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = (build / 'args.txt').read_text().split(';')
+    assert ('--p3c-k3-kv' in args) == expect_p3c, (flags, context_split, args)
 
 
 @pytest.mark.parametrize('ranks', [1, 2])

@@ -40,8 +40,8 @@ impl MimoKvFormats {
     }
 
     /// Legacy startup continues loading its established inventory. A native
-    /// export, if selected by a future qualified owner, must match the exact
-    /// record and attention role rather than loading every staged variant.
+    /// export, when selected, must match the exact record and attention role
+    /// rather than loading every P3-C variant.
     pub fn program_enabled(self, name: &str) -> bool {
         if !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name) { return true; }
         let Some((_, stem)) = name.split_once('_') else { return false };
@@ -50,6 +50,40 @@ impl MimoKvFormats {
             Some(("swa", tag)) => self.sliding.program_tag() == tag,
             _ => false,
         }
+    }
+
+    /// Required P3-C KV program names for the selected formats and families.
+    /// Empty for legacy formats so default/legacy launches never demand P3-C exports.
+    pub fn required_p3c_programs(self, families: &[&str]) -> Vec<String> {
+        let mut required = Vec::new();
+        for &family in families {
+            for (role, layout, staged) in [
+                ("full", self.full, self.full.legacy().is_none() || self.full.legacy() == Some(MimoKvLayout::Fp8)),
+                ("swa", self.sliding, self.sliding.legacy().is_none()),
+            ] {
+                if !staged { continue; }
+                let tag = layout.program_tag();
+                required.extend([
+                    format!("{family}_{role}_qkv_post{tag}"),
+                    format!("{family}_{role}_attention{tag}_decode_m64"),
+                    format!("{family}_{role}_attention{tag}_prefill_m4096"),
+                ]);
+            }
+        }
+        required
+    }
+
+    /// Fail closed before loading weights if any required P3-C program for the
+    /// selected format is absent from the published package; unrelated formats
+    /// continue running cleanly.
+    pub fn validate_p3c_programs(self, families: &[&str], has_program: impl Fn(&str) -> bool) -> Result<()> {
+        for name in self.required_p3c_programs(families) {
+            ensure!(has_program(&name),
+                "MiMo selected KV format (full={}, swa={}) requires missing P3-C program {name}; \
+                 export with --p3c-k3-kv or select a published KV format",
+                self.full.label(), self.sliding.label());
+        }
+        Ok(())
     }
 
     /// Programs used to estimate the code still pending after the device's preload sample.
@@ -410,6 +444,35 @@ mod tests {
             assert_eq!(new.record_bytes(), Some(mixed_row));
             assert_eq!(mixed.sliding.record_bytes(heads, 192, 128), legacy.sliding.record_bytes(heads, 192, 128));
         }
+    }
+
+    #[test]
+    fn missing_p3c_program_refuses_only_that_format_while_others_run() {
+        use cuteafd_core::{GqaRowIntKvLayout, MimoServingKvLayout::Integer};
+        let legacy = MimoKvFormats::default();
+        let full_i8_i4 = MimoKvFormats { full: Integer(GqaRowIntKvLayout::I8I4), sliding: MimoKvLayout::I8.into() };
+        let full_fp8 = MimoKvFormats { full: MimoKvLayout::Fp8.into(), sliding: MimoKvLayout::I8.into() };
+        // Package that has legacy + full_fp8 programs, but is missing `mimof_full_attention_kv_i8_i4_decode_m64`.
+        let published: std::collections::BTreeSet<String> = full_fp8
+            .required_p3c_programs(&["mimof", "mimof2"])
+            .into_iter()
+            .chain(
+                full_i8_i4
+                    .required_p3c_programs(&["mimof", "mimof2"])
+                    .into_iter()
+                    .filter(|name| name != "mimof_full_attention_kv_i8_i4_decode_m64"),
+            )
+            .collect();
+        let has = |name: &str| published.contains(name);
+        // Legacy requires zero P3-C programs and still passes.
+        assert!(legacy.required_p3c_programs(&["mimof", "mimof2"]).is_empty());
+        assert!(legacy.validate_p3c_programs(&["mimof", "mimof2"], |_| false).is_ok());
+        // Other published P3-C format (`full_fp8`) still passes.
+        assert!(full_fp8.validate_p3c_programs(&["mimof", "mimof2"], has).is_ok());
+        // Format whose program is missing fails closed naming the exact missing program.
+        let err = full_i8_i4.validate_p3c_programs(&["mimof", "mimof2"], has).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mimof_full_attention_kv_i8_i4_decode_m64"), "{msg}");
     }
 
     #[test]

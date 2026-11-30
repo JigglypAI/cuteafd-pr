@@ -473,8 +473,8 @@ impl<'e, 'a> Execution<'e, 'a> {
             let cache = caches[0].borrow();
             (cache.layout().kv_format, cache.layout().full_format)
         };
-        ensure!((full_format == kv_format && kv_format.legacy().is_some()) || cuteafd_core::K3_P3C_KV_SERVING,
-            "Step-5 distinct full/sliding records require integrated P3-C serving");
+        ensure!(!matches!(kv_format, cuteafd_core::GqaPlaneServingLayout::I4 | cuteafd_core::GqaPlaneServingLayout::I8I4),
+            "Step-5 SWA may not contain i4");
         for rank in 0..ownership.ranks() {
             ensure!(rows as u64 <= ownership.execution().spec().rows, "Step-5 live rows exceed execution plan");
             let cache = caches[rank].borrow();

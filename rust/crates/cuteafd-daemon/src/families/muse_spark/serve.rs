@@ -97,8 +97,6 @@ fn parse_draft_kv(value: &str) -> Result<cuteafd_core::WindowedPlaneKvLayout, cu
 fn parse_target_kv(value: &str) -> Result<cuteafd_core::GqaRowServingLayout, cuteafd_core::KvFormatError> {
     use cuteafd_core::PhysicalKvLayout;
     let format = value.parse()?;
-    let set = cuteafd_core::KvFormatSet { gqa: Some(format), ..Default::default() };
-    cuteafd_core::require_p3c_kv_serving("muse_spark", &set, None)?;
     cuteafd_core::GqaRowServingLayout::resolve(format)
 }
 
@@ -135,7 +133,7 @@ impl ServeArgs {
         use cuteafd_core::PhysicalKvLayout;
         use cuteafd_loader::families::muse_spark::cache::{MuseKvFormats, DEFAULT_KV};
         let sliding = self.swa_kv_cache.or_else(|| self.kv_cache.legacy().map(|layout| layout.format().k));
-        Ok(MuseKvFormats::resolve(DEFAULT_KV.into(), Some(self.kv_cache.format()), sliding)?.require_serving()?)
+        Ok(MuseKvFormats::resolve(DEFAULT_KV.into(), Some(self.kv_cache.format()), sliding)?)
     }
 
     pub(super) fn validate(&self) -> Result<()> {
@@ -682,8 +680,7 @@ mod tests {
 
     #[test]
     fn target_kv_selection_does_not_change_the_drafter() -> Result<()> {
-        use cuteafd_core::GqaRowKvLayout;
-        use cuteafd_core::WindowedPlaneKvLayout;
+        use cuteafd_core::{GqaRowKvLayout, GqaRowServingLayout, WindowedPlaneKvLayout};
         assert_eq!(args(&[])?.kv_cache, GqaRowKvLayout::Bf16.into());
         let selected = args(&["--gqa-kv-cache", "fp8"])?;
         assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8.into());
@@ -691,8 +688,14 @@ mod tests {
         let selected = args(&["--gqa-kv-cache", "fp8:fp8", "--draft-kv-cache", "bf16"])?;
         assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8.into());
         assert_eq!(selected.draft_kv_cache, WindowedPlaneKvLayout::Bf16);
-        for value in ["int8", "i8", "i4", "fp8:bf16"] { assert!(args(&["--gqa-kv-cache", value]).is_err(), "{value}"); }
-        for value in ["i8", "i4", "bf16:bf16"] { assert!(args(&["--draft-kv-cache", value]).is_err(), "{value}"); }
+        let optin = args(&["--gqa-kv-cache", "i8:i4", "--swa-kv-cache", "i8", "--draft-kv-cache", "i8"])?;
+        assert_eq!(optin.kv_cache, GqaRowServingLayout::I8I4);
+        assert_eq!(optin.kv_formats()?.sliding, GqaRowServingLayout::I8);
+        assert_eq!(optin.draft_kv_cache, WindowedPlaneKvLayout::I8);
+        for value in ["i8", "i8:i4", "i4"] { assert!(args(&["--gqa-kv-cache", value]).is_ok(), "{value}"); }
+        for value in ["int8", "fp8:bf16", "i8:bf16"] { assert!(args(&["--gqa-kv-cache", value]).is_err(), "{value}"); }
+        assert!(args(&["--swa-kv-cache", "i4"]).and_then(|a| a.kv_formats().map_err(|e| clap::Error::raw(clap::error::ErrorKind::InvalidValue, e))).is_err());
+        for value in ["i4", "bf16:bf16"] { assert!(args(&["--draft-kv-cache", value]).is_err(), "{value}"); }
         assert!(args(&["--kv-cache", "fp8"]).is_err());
         Ok(())
     }

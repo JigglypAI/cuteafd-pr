@@ -927,8 +927,6 @@ impl<'a> MimoEngine<'a> {
         rings: usize, embedding: TokenEmbedding<'a>, kv_cache: MimoKvFormats,
         prefill_output: MimoPrefillOutput) -> Result<Self> {
         ensure!(kv_cache.sliding.allowed_in_sliding(), "MiMo SWA may not contain i4");
-        ensure!(!kv_cache.requires_p3c() || cuteafd_core::K3_P3C_KV_SERVING,
-            "MiMo selected P3-C KV requires integrated serving and qualification");
         let stream = stream_owner.raw;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("kv");
         let prefill_span_rows = prefill_span_rows(prefill_span, prefill_rows)?;

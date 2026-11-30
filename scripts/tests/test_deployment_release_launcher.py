@@ -345,15 +345,11 @@ def test_deployment_preserves_release_container_commands(
                                    for sample in samples)
             del after["command"][position:position + 2]
         assert after == before, (entry["name"], old["host"])
-    # Non-default P3-C values receive a settings-only preflight before the
-    # unchanged deployment plans. Validate the specific preflight channel.
+    # P3-C is unlocked, so non-default MiMo/Step-5/Muse KV values need no
+    # extra settings-only preflight container hop before deployment planning.
     preflights = [p for p in current["plans"] if "--resolve-settings-only" in p]
-    if entry["family"] == "mimo_v2" and (draft_kv != "fp8" or swa_kv in ("bf16", "fp8")):
-        assert len(preflights) == 1
-        assert "/run/cuteafd-p3c-kv-check.config" in preflights[0]
-    else:
-        assert not preflights
-    assert all("--deployment" in plan for plan in current["plans"] if plan not in preflights)
+    assert not preflights
+    assert all("--deployment" in plan for plan in current["plans"])
 
 
 @pytest.mark.parametrize("explicit", [None, 104 << 30])

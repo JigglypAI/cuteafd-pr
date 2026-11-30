@@ -705,12 +705,14 @@ mod source_format_tests {
                 assert_eq!(args.kv_formats(), MimoKvFormats::legacy(full_format, sliding));
             }
         }
-        // Candidate full records require qualification. Invalid pairs and spellings always fail.
+        // Opt-in P3-C full records are unlocked; invalid pairs and windowed i4 still fail closed.
         let parse = |flag: &str, value: &str| Command::try_parse_from(["mimo", "--snapshot", "/missing",
             "--native-lib", "/missing.so", flag, value]);
         for value in ["fp8", "i8:i4", "i4"] {
-            assert_eq!(parse("--gqa-kv-cache", value).is_ok(), cuteafd_core::K3_P3C_KV_SERVING, "{value}");
+            assert!(parse("--gqa-kv-cache", value).is_ok(), "{value}");
         }
+        assert!(parse("--draft-kv-cache", "i8").is_ok());
+        assert!(parse("--draft-kv-cache", "i4").is_err());
         for value in ["int8", "i8:bf16", "unknown"] { assert!(parse("--gqa-kv-cache", value).is_err(), "{value}"); }
         for value in ["int8", "i4", "i8:i8", "unknown"] { assert!(parse("--swa-kv-cache", value).is_err(), "{value}"); }
         assert!(parse("--kv-cache", "i8").is_err());
@@ -830,8 +832,6 @@ fn parse_draft_kv(value: &str) -> Result<cuteafd_core::WindowedPlaneKvLayout, cu
 
 fn parse_full_kv(value: &str) -> Result<cuteafd_core::MimoServingKvLayout, cuteafd_core::KvFormatError> {
     let format = value.parse()?;
-    let set = cuteafd_core::KvFormatSet { gqa: Some(format), ..Default::default() };
-    cuteafd_core::require_p3c_kv_serving("mimo_v2", &set, None)?;
     cuteafd_core::MimoServingKvLayout::full(format)
 }
 
@@ -1166,6 +1166,11 @@ impl Opened {
                         "{name}: FP8-only output ABI must contain no BF16 w_o operand");
                 }
             }
+        }
+        if args.kv_formats().requires_p3c() {
+            let mut families = vec![self.cfg.program_family()?];
+            if split_device.is_some() { families.push(self.cfg.head_split(2)?.program_family()?); }
+            args.kv_formats().validate_p3c_programs(&families, |name| programs.spec(name).is_ok())?;
         }
         let prefix_draft = serving.is_some_and(|(prefix, _)| prefix.mimo_prefix_draft);
         // Load only selected modules, then measure the admission baseline before tensors.

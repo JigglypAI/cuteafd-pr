@@ -1127,20 +1127,6 @@ if "--resolve-settings-only" in args:
             sys.exit(2)
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
-    if "/run/cuteafd-p3c-kv-check.config" in args:
-        source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-p3c-kv-check.config:ro"))
-        named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
-        mimo = checkpoint.get("model_type","").startswith("mimo")
-        default = "bf16" if checkpoint.get("model_type", "") == "muse_spark" else "fp8"
-        distinct = not mimo and named.get("SWA_KV_CACHE", default) != named.get("GQA_KV_CACHE", default)
-        refused = distinct or any((k == "GQA_KV_CACHE" and (v in ("i8:i4","i4") or (v == "i8" and not mimo) or (v == "fp8" and mimo))) or
-                      (k == "SWA_KV_CACHE" and v == "i8" and not mimo) or
-                      (k == "DRAFT_KV_CACHE" and v in ("i8","i4")) for k,v in named.items())
-        if refused:
-            print("Error: P3-C KV record needs K3/K4 integrated serving",file=sys.stderr)
-            sys.exit(2)
-        print(json.dumps(dict(speculator="off")))
-        sys.exit(0)
     if "/run/cuteafd-kv-check.config" in args:
         # The launcher's early record check, like the Rust resolver: GLM families serve fp8
         # (MlaKvLayout::glm), Kimi and Hy4 bf16 and fp8 (MlaKvLayout::k2_int_with); every other
@@ -2388,15 +2374,12 @@ def test_mimo_kv_cache_omits_the_flag_unless_set(tmp_path, setting, expected):
     assert _kv_flag(launch, "--gqa-kv-cache") == expected
 
 
-@pytest.mark.parametrize("setting", ["fp8", "int8", "i4", "i8:bf16"])
+@pytest.mark.parametrize("setting", ["int8", "i8:bf16"])
 def test_mimo_invalid_kv_cache_fails_before_launch(tmp_path, setting):
     config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}
     result = _family_launch_result(tmp_path, config, "test/mimo", f"SPECULATOR=off\nGQA_KV_CACHE={setting}\n")
     assert result.returncode == 2, result.stderr
-    if setting in ("fp8", "i4"):
-        assert "needs K3/K4 integrated serving" in result.stderr and "nothing was stopped" in result.stderr
-    else:
-        assert f"GQA_KV_CACHE={setting} is not a mimo_v2 KV cache format" in result.stderr
+    assert f"GQA_KV_CACHE={setting} is not a mimo_v2 KV cache format" in result.stderr
     assert "docker run -d" not in result.stderr
 
 
@@ -3790,28 +3773,30 @@ def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
         assert not ("cuteafd plan" in line and "--deployment" in line), line
 
 
-@pytest.mark.parametrize("family,keys",[
-    ("mimo_v2","GQA_KV_CACHE=i8:i4\n"),
-    ("mimo_v2","DRAFT_KV_CACHE=i8\n"),
-    ("step5","GQA_KV_CACHE=i8\n"),
-    ("step5","GQA_KV_CACHE=bf16\nSWA_KV_CACHE=fp8\n"),
-    ("step5","GQA_KV_CACHE=i8:i4\nSWA_KV_CACHE=bf16\n"),
-    ("muse_spark","GQA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n"),
-    ("muse_spark","GQA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n"),
-    ("muse_spark","SWA_KV_CACHE=i8\n"),
-    ("muse_spark","DRAFT_KV_CACHE=i8\n"),
+@pytest.mark.parametrize("family,keys,expected_flags", [
+    ("mimo_v2", "GQA_KV_CACHE=fp8\n", {"--gqa-kv-cache": "fp8"}),
+    ("mimo_v2", "GQA_KV_CACHE=i8:i4\n", {"--gqa-kv-cache": "i8:i4"}),
+    ("mimo_v2", "GQA_KV_CACHE=i4\n", {"--gqa-kv-cache": "i4"}),
+    ("mimo_v2", "DRAFT_KV_CACHE=i8\n", {}),
+    ("step5", "GQA_KV_CACHE=i8\n", {"--gqa-kv-cache": "i8", "--swa-kv-cache": "fp8"}),
+    ("step5", "GQA_KV_CACHE=bf16\nSWA_KV_CACHE=fp8\n", {"--gqa-kv-cache": "bf16", "--swa-kv-cache": "fp8"}),
+    ("step5", "GQA_KV_CACHE=i8:i4\nSWA_KV_CACHE=bf16\n", {"--gqa-kv-cache": "i8:i4", "--swa-kv-cache": "bf16"}),
+    ("muse_spark", "GQA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", {"--gqa-kv-cache": "fp8", "--swa-kv-cache": "bf16"}),
+    ("muse_spark", "GQA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n", {"--gqa-kv-cache": "i4", "--swa-kv-cache": "i8"}),
+    ("muse_spark", "SWA_KV_CACHE=i8\n", {"--gqa-kv-cache": "bf16", "--swa-kv-cache": "i8"}),
+    ("muse_spark", "DRAFT_KV_CACHE=i8\n", {"--gqa-kv-cache": "bf16", "--swa-kv-cache": "bf16"}),
 ])
-def test_p3c_unserved_record_refused_before_restart(tmp_path,family,keys):
+def test_p3c_optin_records_launch_without_settings_only_hop(tmp_path, family, keys, expected_flags):
     from test_serve_launch_new_families import STEP5, MUSE
-    config = {"model_type":"mimo_v2_flash","num_hidden_layers":2,"moe_layer_freq":[0,1]} if family=="mimo_v2" else {"step5":STEP5,"muse_spark":MUSE}[family]
-    result = _family_launch_result(tmp_path,config,"test/model","SPECULATOR=off\nVISION=off\nAUDIO=off\n"+keys,restart=True)
-    assert result.returncode == 2, result.stderr
-    assert "needs K3/K4 integrated serving" in result.stderr and "nothing was stopped" in result.stderr
-    assert any("--resolve-settings-only" in line and "/run/cuteafd-p3c-kv-check.config" in line
-               for line in result.stderr.splitlines())
-    for line in result.stderr.splitlines():
-        assert not line.startswith(("docker rm","docker stop","docker run -d")),line
-        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)),line
+    config = {"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]} if family == "mimo_v2" else {"step5": STEP5, "muse_spark": MUSE}[family]
+    result = _family_launch_result(tmp_path, config, "test/model", "SPECULATOR=off\nVISION=off\nAUDIO=off\n" + keys, restart=True)
+    assert result.returncode == 0, result.stderr
+    assert "/run/cuteafd-p3c-kv-check.config" not in result.stderr
+    assert "--resolve-settings-only" not in result.stderr
+    serve_cmd = {"mimo_v2": "serve-mimo --snapshot", "step5": "serve-step5 --snapshot", "muse_spark": "serve-muse --snapshot"}[family]
+    serve = next(line for line in result.stderr.splitlines() if serve_cmd in line)
+    for flag, value in expected_flags.items():
+        assert _kv_flag(serve, flag) == value, (family, keys, flag, serve)
 
 
 @pytest.mark.parametrize("family,keys", [
@@ -3855,7 +3840,7 @@ def test_p3c_windowed_swa_i4_diagnostic_before_restart(tmp_path, family):
     result = _family_launch_result(tmp_path, config, "test/model",
                                    "SPECULATOR=off\nVISION=off\nAUDIO=off\nSWA_KV_CACHE=i4\n", restart=True)
     assert result.returncode == 2, result.stderr
-    assert "supported today: fp8, bf16; i8 needs K3/K4 integrated serving" in result.stderr
+    assert "supported: fp8, bf16, i8" in result.stderr
     assert not any(line.startswith(("docker rm", "docker stop", "docker run -d"))
                    for line in result.stderr.splitlines())
 

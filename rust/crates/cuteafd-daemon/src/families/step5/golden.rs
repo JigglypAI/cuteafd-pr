@@ -883,7 +883,8 @@ fn layer0_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config, referenc
 }
 
 fn selected_programs(programs: &cuteafd_ffi::programs::Programs<'_>, checkpoint: &Checkpoint,
-    cfg: &Config, ranks: usize, rows: usize, ownership: Option<&cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership>)
+    cfg: &Config, ranks: usize, rows: usize, ownership: Option<&cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership>,
+    formats: cuteafd_loader::serving_capacity::step5::Step5KvFormats)
     -> Result<(cuteafd_loader::placement::ProgramSet, cuteafd_loader::plan::families::step5::native::NativeSelection)> {
     use cuteafd_loader::plan::families::step5::{coordinator::{CoordinatorContract, RankWeightLayout}, native};
     let contract = CoordinatorContract::from_checkpoint(checkpoint)?;
@@ -894,7 +895,10 @@ fn selected_programs(programs: &cuteafd_ffi::programs::Programs<'_>, checkpoint:
         let layout = RankWeightLayout::from_contract(&contract, cfg, rank, ranks, ownership)?;
         selection.validate_layout(&layout, rows)?;
     }
-    let mut selected = cuteafd_loader::placement::ProgramSet::from_names(native::program_prefixes(ranks == 2), programs.names().filter(|name| !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name)));
+    let mut selected = cuteafd_loader::placement::ProgramSet::from_names(
+        native::program_prefixes(ranks == 2),
+        programs.names().filter(|name| formats.program_enabled(name)),
+    );
     selection.augment_programs(&mut selected);
     Ok((selected, selection))
 }
@@ -992,7 +996,7 @@ fn split_run(args: &GoldenArgs, checkpoint: &Checkpoint, cfg: &Config,
     crate::shared::inventory::preload_native_modules(&library)?;
     let devices = [args.device, peer_device].map(|id| Device { library: &library, id });
     let programs = library.programs()?.with_manifest(&args.manifest)?;
-    let (selected, _native_selection) = selected_programs(&programs, checkpoint, cfg, 2, unit, Some(&ownership))?;
+    let (selected, _native_selection) = selected_programs(&programs, checkpoint, cfg, 2, unit, Some(&ownership), args.kv_cache.into())?;
     for device in &devices {
         device.run(|| {
             programs.load_matching(|name| selected.names.iter().any(|selected| selected == name))?;
@@ -1417,7 +1421,7 @@ fn run(args: GoldenArgs) -> Result<()> {
         id: args.device,
     };
     let programs = library.programs()?.with_manifest(&args.manifest)?;
-    let (selected, _native_selection) = selected_programs(&programs, &checkpoint, &cfg, 1, rows, None)?;
+    let (selected, _native_selection) = selected_programs(&programs, &checkpoint, &cfg, 1, rows, None, args.kv_cache.into())?;
     programs.load_matching(|name| selected.names.iter().any(|selected| selected == name))?;
     let pending = crate::shared::inventory::pending_code(
         &library,

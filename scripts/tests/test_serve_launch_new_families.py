@@ -975,6 +975,20 @@ def test_step5_cache_format_matches_plan_and_serve(tmp_path: Path, model, gpus, 
     assert _flag(_line(result, "cuteafd plan"), "--swa-kv-cache") == value
 
 
+@pytest.mark.parametrize("keys,expected_gqa,expected_swa", [
+    ("GQA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "i8", "i8"),
+    ("GQA_KV_CACHE=bf16\n", "bf16", "fp8"),
+    ("SWA_KV_CACHE=bf16\n", "fp8", "bf16"),
+    ("GQA_KV_CACHE=i8:i4\nSWA_KV_CACHE=bf16\n", "i8:i4", "bf16"),
+    ("GQA_KV_CACHE=i4\nSWA_KV_CACHE=fp8\n", "i4", "fp8"),
+])
+def test_step5_p3c_optin_kv_reaches_plan_and_serve(tmp_path: Path, keys: str, expected_gqa: str, expected_swa: str) -> None:
+    result = _step5(tmp_path, "SPARK_COUNT=6\nRTX_GPUS=2\n" + _hosts(6) + keys)
+    serve = _line(result, "cuteafd serve-step5 --snapshot")
+    assert _flag(serve, "--gqa-kv-cache") == expected_gqa
+    assert _flag(serve, "--swa-kv-cache") == expected_swa
+
+
 @pytest.mark.parametrize("keys,diagnostic", [
     ("SPECULATOR=dflash2\n", "SPECULATOR=dflash2 does not apply to step5"),
     ("ATTENTION_PLACEMENT=context\n", "Step-5 has no context/layers attention executor"),
@@ -982,11 +996,7 @@ def test_step5_cache_format_matches_plan_and_serve(tmp_path: Path, model, gpus, 
     ("SPECULATOR_MODEL_ID=x/y\n", "unused configuration key: SPECULATOR_MODEL_ID"),
     ("SPECULATOR_MODEL_REVISION=abc\n", "unused configuration key: SPECULATOR_MODEL_REVISION"),
     ("DRAFT_LENGTH=adaptive\n", "DRAFT_LENGTH must be a positive integer"),
-    ("GQA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "needs K3/K4 integrated serving"),
-    ("GQA_KV_CACHE=bf16\n", "needs K3/K4 integrated serving"),
-    ("SWA_KV_CACHE=bf16\n", "needs K3/K4 integrated serving"),
-    ("GQA_KV_CACHE=i8:i4\nSWA_KV_CACHE=bf16\n", "needs K3/K4 integrated serving"),
-    ("GQA_KV_CACHE=i4\nSWA_KV_CACHE=fp8\n", "needs K3/K4 integrated serving"),
+    ("SWA_KV_CACHE=i4\n", "supported: fp8, bf16, i8"),
     ("DRAFT_KV_CACHE=fp8\n", "DRAFT_KV_CACHE does not apply to step5"),
 ])
 def test_step5_refuses_unsupported_configuration(tmp_path: Path, keys: str, diagnostic: str) -> None:
@@ -1178,13 +1188,23 @@ def test_muse_plan_and_serve_share_graph_reserve_and_media_cache(tmp_path: Path)
     assert _flag(serve, "--media-cache-bytes") == _flag(plan, "--media-cache-bytes") == "2GiB"
 
 
+@pytest.mark.parametrize("keys,expected_gqa,expected_swa", [
+    ("GQA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "i8", "i8"),
+    ("GQA_KV_CACHE=fp8\n", "fp8", "bf16"),
+    ("SWA_KV_CACHE=fp8\n", "bf16", "fp8"),
+    ("GQA_KV_CACHE=i8:i4\nSWA_KV_CACHE=fp8\n", "i8:i4", "fp8"),
+    ("GQA_KV_CACHE=i4\nSWA_KV_CACHE=bf16\n", "i4", "bf16"),
+])
+def test_muse_p3c_optin_target_kv_reaches_plan_and_serve(tmp_path: Path, keys: str, expected_gqa: str, expected_swa: str) -> None:
+    result = _muse(tmp_path, keys)
+    serve = _line(result, "serve-muse --snapshot")
+    assert _flag(serve, "--gqa-kv-cache") == expected_gqa
+    assert _flag(serve, "--swa-kv-cache") == expected_swa
+
+
 @pytest.mark.parametrize("keys,diagnostic", [
-    ("GQA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "needs K3/K4 integrated serving"),
     ("GQA_KV_CACHE=fp8:bf16\n", "GQA_KV_CACHE=fp8:bf16 is not a muse_spark KV cache format"),
-    ("GQA_KV_CACHE=fp8\n", "needs K3/K4 integrated serving"),
-    ("SWA_KV_CACHE=fp8\n", "needs K3/K4 integrated serving"),
-    ("GQA_KV_CACHE=i8:i4\nSWA_KV_CACHE=fp8\n", "needs K3/K4 integrated serving"),
-    ("GQA_KV_CACHE=i4\nSWA_KV_CACHE=bf16\n", "needs K3/K4 integrated serving"),
+    ("SWA_KV_CACHE=i4\n", "supported: fp8, bf16, i8"),
     ("KV_CACHE=fp8\n", "unknown configuration key: KV_CACHE"),
 ])
 def test_muse_invalid_target_kv_is_refused_before_launch(tmp_path: Path, keys: str, diagnostic: str) -> None:
@@ -1338,7 +1358,7 @@ def test_muse_forwards_supported_packing_modes(tmp_path: Path, mode: str) -> Non
      "DRAFT_KV_CACHE=fp16 is not a muse_spark KV cache format (supported: fp8, bf16, i8)"),
     # Speculation off still validates the drafter cache key: a bad value is refused, not ignored.
     ("DRAFT_KV_CACHE=fp16\n", "DRAFT_KV_CACHE=fp16 is not a muse_spark KV cache format (supported: fp8, bf16, i8)"),
-    ("DRAFT_KV_CACHE=i8\n", "needs K3/K4 integrated serving"),
+    ("DRAFT_KV_CACHE=i4\n", "DRAFT_KV_CACHE=i4 is not a muse_spark KV cache format (supported: fp8, bf16, i8)"),
 ])
 def test_muse_refuses_unsupported_configuration(tmp_path: Path, keys: str, diagnostic: str) -> None:
     if "SPECULATOR_MODEL_ID=" in keys:

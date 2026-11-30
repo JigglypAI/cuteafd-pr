@@ -30,14 +30,6 @@ impl MuseKvFormats {
         }
         Ok(Self { full, sliding })
     }
-
-    pub fn require_serving(self) -> Result<Self, cuteafd_core::KvFormatError> {
-        if !cuteafd_core::K3_P3C_KV_SERVING && (self.full != self.sliding || self.full.legacy().is_none()) {
-            return Err(cuteafd_core::KvFormatError::NeedsK3Serving { family: "muse_spark".into(),
-                key: "SWA_KV_CACHE", choice: format!("{} (GQA_KV_CACHE={})", self.sliding, self.full), phase: "P3-C" });
-        }
-        Ok(self)
-    }
 }
 
 pub const PAGE_ROWS: u64 = 64;
