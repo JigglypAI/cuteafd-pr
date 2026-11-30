@@ -1405,20 +1405,27 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
         Some("1455b31b0acc53f36df916864fb541d9f536b3f8"), &hf_home);
     let published: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs).unwrap()).unwrap();
     let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&published);
-    // Each copy keeps the publication's other files (expert metadata, lib) beside its manifest.
-    let files = tempfile::tempdir().unwrap();
+    // `installed_example_programs` checked the publication's key above. Each copy keeps its other
+    // files (expert metadata, lib) beside a changed manifest, but not its provenance (INPUTS.json):
+    // a copy is test data, and the key check must refuse it as a publication.
+    let files = tempfile::Builder::new().prefix("kimi-test-data-not-a-publication-").tempdir().unwrap();
     let publication = programs.parent().unwrap().parent().unwrap().canonicalize().unwrap();
     let copies = [("baseline", &baseline), ("full", &full)].map(|(label, manifest)| {
         let (copy, share) = (files.path().join(label), files.path().join(label).join("share"));
         std::fs::create_dir_all(&share).unwrap();
         for (from, to) in [(publication.clone(), &copy), (publication.join("share"), &share)] {
             for entry in std::fs::read_dir(&from).unwrap().map(Result::unwrap) {
-                if !to.join(entry.file_name()).exists() && entry.file_name() != "PROGRAMS.json" {
+                if !to.join(entry.file_name()).exists() && entry.file_name() != "PROGRAMS.json"
+                    && entry.file_name() != "INPUTS.json" {
                     std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).unwrap();
                 }
             }
         }
         std::fs::write(share.join("PROGRAMS.json"), manifest.to_string()).unwrap();
+        assert!([&copy, &share].iter().all(|folder| folder.join("INPUTS.json").symlink_metadata().is_err()), "{label}");
+        let error = format!("{:#}", cuteafd_loader::plan::inputs::validate_placement_inputs(&share.join("PROGRAMS.json"))
+            .unwrap_err());
+        assert!(error.contains("missing placement provenance"), "{label}: {error}");
         copy
     });
     let mut cases = Vec::new();
