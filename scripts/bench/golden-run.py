@@ -1884,17 +1884,24 @@ def compare_pairs(state, pairs, repeats):
             if state.get('expected_kv_records') is not None:
                 try:
                     expected = state['expected_kv_records']
+                    raw = (Path(state['root']) / 'kv-record-declaration.json').read_bytes()
+                    raw_hash = hashlib.sha256(raw).hexdigest()
+                    if raw_hash != state.get('expected_kv_file_sha256'):
+                        raise ValueError('original native KV declaration file hash mismatch')
+                    if golden_kv_records.expectations(raw, expected, pairs) != expected:
+                        raise ValueError('native KV declaration differs from saved plan')
                     hashes = {arm: golden_kv_records.declaration_hash(expected[arm]) for arm in (a, b)}
                     if any(hashes[arm] != state.get('expected_kv_sha256', {}).get(arm) for arm in hashes):
                         raise ValueError('native KV declaration hash mismatch')
-                    golden_kv_records.check_pair(state['root'], a, b, repeat, expected)
+                    files = golden_kv_records.check_pair(state['root'], a, b, repeat, expected)
                     if logits_files(da) != logits_files(db):
                         raise ValueError('native KV pair has different sets of logits files')
                     if row_dump_dirs(da) != row_dump_dirs(db):
                         raise ValueError('native KV pair has different sets of row dump directories')
                     receipt = Path(state['root']) / f'kv-record-pair-{a}-{b}-r{repeat}.json'
                     receipt.write_text(json.dumps(dict(repeat=repeat, baseline=a, candidate=b,
-                        declaration_sha256=hashes, matched_records={arm:expected[arm] for arm in (a,b)}), indent=2) + '\n')
+                        declaration_file_sha256=raw_hash, declaration_sha256=hashes, producer_file_sha256=files,
+                        matched_records={arm:expected[arm] for arm in (a,b)}), indent=2) + '\n')
                 except (ValueError, OSError) as error:
                     results.append(dict(a=a, b=b, repeat=repeat, file='kv-records.json', error=str(error)))
                     continue
@@ -2319,7 +2326,9 @@ def main(argv=None):
         if args.expect_kv_records is not None:
             if state['mode'] != 'golden' or state.get('fixtures_writable'):
                 raise ValueError('KV record pairing needs native coordinator goldens and read-only fixtures')
-            expected = golden_kv_records.expectations(args.expect_kv_records, arms, pairs)
+            declaration_bytes = args.expect_kv_records.read_bytes()
+            expected = golden_kv_records.expectations(declaration_bytes, arms, pairs)
+            state['expected_kv_file_sha256'] = hashlib.sha256(declaration_bytes).hexdigest()
             state['expected_kv_records'] = expected
             state['expected_kv_sha256'] = {arm: golden_kv_records.declaration_hash(record) for arm, record in expected.items()}
         for name in arms:
@@ -2356,6 +2365,8 @@ def main(argv=None):
         import shutil
         shutil.rmtree(root)
     root.mkdir(parents=True, exist_ok=True)
+    if args.expect_kv_records is not None:
+        (root / 'kv-record-declaration.json').write_bytes(declaration_bytes)
     if state.get('fixtures_writable'):
         Path(state['fixtures']).mkdir(parents=True, exist_ok=True)  # ours, before Docker would create it as root
     (root / 'plan.json').write_text(json.dumps(dict(state, order=order, arms=arms), indent=2, default=str) + '\n')

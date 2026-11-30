@@ -2270,8 +2270,10 @@ def native_record_pair(tmp_path, monkeypatch):
         expected[arm] = native_records(target, swa, draft)
     path = tmp_path / 'expected.json'
     path.write_text(json.dumps(expected))
-    planned = golden.golden_kv_records.expectations(path, expected, [('a','b')])
-    state = {'root': str(tmp_path), 'expected_kv_records': planned, 'expected_kv_sha256': {
+    planned = golden.golden_kv_records.expectations(path.read_bytes(), expected, [('a','b')])
+    (tmp_path/'kv-record-declaration.json').write_bytes(path.read_bytes())
+    state = {'root': str(tmp_path), 'expected_kv_records': planned,
+             'expected_kv_file_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'expected_kv_sha256': {
         arm: golden.golden_kv_records.declaration_hash(record) for arm, record in planned.items()}}
     for name, record in expected.items():
         folder = tmp_path / name / 'r1'
@@ -2365,7 +2367,7 @@ def test_native_records_require_predeclared_records_and_complete_pairs(tmp_path,
                 {'a':expected['a'],'b':{**expected['b'],'draft':'unknown'}}):
         file.write_text(json.dumps(bad))
         with pytest.raises(ValueError):
-            golden.golden_kv_records.expectations(file, ['a','b'], [('a','b')])
+            golden.golden_kv_records.expectations(file.read_bytes(), ['a','b'], [('a','b')])
 
 
 @pytest.mark.parametrize('file,body', [
@@ -2395,6 +2397,8 @@ def test_preregistered_native_pair_requires_producer_evidence_in_actual_harness(
     assert golden.main(args) == 1
     plan_file, = env['tmp'].rglob('plan.json')
     assert json.loads(plan_file.read_text())['expected_kv_records'] == json.loads(arm_file.read_text())
+    assert (plan_file.parent/'kv-record-declaration.json').read_bytes() == arm_file.read_bytes()
+    assert json.loads(plan_file.read_text())['expected_kv_file_sha256'] == hashlib.sha256(arm_file.read_bytes()).hexdigest()
     assert not list(plan_file.parent.glob('kv-record-pair-*.json'))
 
 
@@ -2452,7 +2456,7 @@ def test_native_declaration_refuses_serialized_invalid_owner(tmp_path, case, rea
     path = tmp_path/'expected.json'
     path.write_text(json.dumps({'a':manifest,'b':manifest}))
     with pytest.raises(ValueError, match=reason):
-        golden.golden_kv_records.expectations(path, ['a','b'], [('a','b')])
+        golden.golden_kv_records.expectations(path.read_bytes(), ['a','b'], [('a','b')])
 
 
 @pytest.mark.parametrize('case', ['drop-rank','extra-owner','rank-swap-same-total','local-width','mixed',
@@ -2462,6 +2466,9 @@ def test_native_records_compare_each_local_owner(tmp_path, monkeypatch, case):
     manifest = expected['b']
     manifest['target'] = [native_owner('target','msa',f'gqa_planes-{fmt}-v1[2x128]',rank=rank, split='heads')
                           for rank, fmt in enumerate(('bf16','i8'))]
+    raw = json.dumps(expected).encode()
+    (tmp_path/'kv-record-declaration.json').write_bytes(raw)
+    state['expected_kv_file_sha256'] = hashlib.sha256(raw).hexdigest()
     state['expected_kv_sha256']['b'] = golden.golden_kv_records.declaration_hash(manifest)
     actual = json.loads(json.dumps(manifest))
     a, b = actual['target']
@@ -2585,21 +2592,23 @@ def test_native_declaration_requires_complete_named_pairs(tmp_path):
     path = tmp_path/'declaration.json'
     path.write_text(json.dumps({'a':record, 'b':record}))
     # Identical controls are permitted if explicitly declared for each arm.
-    assert golden.golden_kv_records.expectations(path, ['a','b'], [('a','b')])['a'] == record
+    assert golden.golden_kv_records.expectations(path.read_bytes(), ['a','b'], [('a','b')])['a'] == record
     for arms, pairs in [(['a','b'], []), (['a','b'], [('a','absent')]), (['a'], [('a','a')])]:
         with pytest.raises(ValueError, match='name every arm'):
-            golden.golden_kv_records.expectations(path, arms, pairs)
+            golden.golden_kv_records.expectations(path.read_bytes(), arms, pairs)
 
 
 def test_native_pair_refuses_contradictory_per_window_probe(tmp_path, monkeypatch):
     expected, state = native_record_pair(tmp_path, monkeypatch)
-    folder = tmp_path/'a/r1'
-    (folder/'fidelity.json').write_text(json.dumps({'score':{'records':[{'window':'fixture'}]},
-                                                     'provenance':{'kv_records':expected['a']}}))
-    window = folder/'fixture.json'
-    window.write_text(json.dumps({'probe':{'provenance':{'kv_records':expected['a']}}}))
+    for arm in ('a','b'):
+        folder = tmp_path/arm/'r1'
+        provenance = {'kv_records':expected[arm]}
+        report = {'reference_manifest_sha256':'cd'*32, 'score':{'records':[{'window':'fixture','position':1,'role':'gen'}]},
+                  'provenance':provenance}
+        (folder/'fidelity.json').write_text(json.dumps(report))
+        (folder/'fixture.json').write_text(json.dumps({'probe':{'prompt_ids':[1, 5], 'provenance':provenance}}))
     assert check_native_pair(state)['byte_identical']
-    window.write_text(json.dumps({'probe':{'provenance':{'kv_records':expected['b']}}}))
+    (tmp_path/'a/r1/fixture.json').write_text(json.dumps({'probe':{'prompt_ids':[1, 5], 'provenance':{'kv_records':expected['b']}}}))
     assert 'probe fixture disagrees' in check_native_pair(state)['error']
 
 
@@ -2619,6 +2628,70 @@ def test_native_records_require_generated_container_identity():
 
 def test_native_records_reject_unsafe_window_identifier(tmp_path, monkeypatch):
     expected, state = native_record_pair(tmp_path, monkeypatch)
-    (tmp_path/'b/r1/fidelity.json').write_text(json.dumps({'score':{'records':[{'window':'../invalid'}]},
+    (tmp_path/'b/r1/fidelity.json').write_text(json.dumps({'reference_manifest_sha256':'cd'*32, 'score':{'records':[{'window':'../invalid'}]},
                                                           'provenance':{'kv_records':expected['b']}}))
     assert 'invalid probe window identifier' in check_native_pair(state)['error']
+
+
+@pytest.mark.parametrize('case,reason', [
+    ('raw-whitespace', 'file hash mismatch'), ('changed-declaration','differs from saved plan'),
+    ('nested-duplicate','duplicate field'), ('trailing-json','Extra data'), ('trailing-text','Extra data'),
+    ('nonfinite','invalid JSON number'),
+])
+def test_native_records_bind_original_bytes_and_exact_parsed_declaration(tmp_path, monkeypatch, case, reason):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    path = tmp_path/'kv-record-declaration.json'
+    raw = path.read_bytes()
+    if case == 'raw-whitespace':
+        raw += b' \n'
+    elif case == 'changed-declaration':
+        raw = json.dumps({'a':expected['b'], 'b':expected['a']}).encode()
+    elif case == 'nested-duplicate':
+        raw = raw.replace(b'"cache": 5', b'"cache": 9,"cache": 5', 1)
+    elif case == 'nonfinite':
+        raw = raw.replace(b'"cache": 5', b'"cache": NaN', 1)
+    else:
+        raw += b' {}' if case == 'trailing-json' else b' prose'
+    path.write_bytes(raw)
+    if case != 'raw-whitespace':
+        state['expected_kv_file_sha256'] = hashlib.sha256(raw).hexdigest()
+    assert reason in check_native_pair(state)['error']
+
+
+def test_native_records_receipt_keeps_raw_and_canonical_hashes(tmp_path, monkeypatch):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    assert check_native_pair(state)['byte_identical']
+    receipt = json.loads((tmp_path/'kv-record-pair-a-b-r1.json').read_bytes())
+    raw = (tmp_path/'kv-record-declaration.json').read_bytes()
+    assert receipt['declaration_file_sha256'] == hashlib.sha256(raw).hexdigest()
+    assert receipt['matched_records'] == expected
+    for name, record in expected.items():
+        canonical = json.dumps(record,sort_keys=True,separators=(',',':')).encode()
+        assert receipt['declaration_sha256'][name] == hashlib.sha256(canonical).hexdigest()
+        assert receipt['producer_file_sha256'][name] == {
+            file: hashlib.sha256((tmp_path/name/'r1'/file).read_bytes()).hexdigest()
+            for file in ('kv-records.json','log','argv.json')}
+
+
+@pytest.mark.parametrize('case', ['tokens-missing', 'tokens-different', 'reference-hash', 'prompt-ids',
+                                  'row-position', 'row-role', 'missing-reference', 'unknown-role', 'invalid-prompt'])
+def test_native_records_bind_saved_tokens_and_scored_fixture_identity(tmp_path, monkeypatch, case):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    for arm in ('a','b'):
+        folder = tmp_path/arm/'r1'
+        if arm == 'a' or case != 'tokens-missing':
+            (folder/'tokens.bin').write_bytes(b'\x04\0\0\0' if arm == 'a' or case != 'tokens-different' else b'\x05\0\0\0')
+        row = {'window':'fixture', 'position':2 if arm == 'a' or case != 'row-position' else 1,
+               'role':'ctx' if arm == 'b' and case == 'row-role' else 'gen'}
+        if case == 'unknown-role':
+            row['role'] = 'unknown'
+        pin = 'ab'*32 if arm == 'a' or case != 'reference-hash' else 'cd'*32
+        report = {'reference_manifest_sha256':pin, 'score':{'records':[row]}, 'provenance':{'kv_records':expected[arm]}}
+        if case == 'missing-reference':
+            del report['reference_manifest_sha256']
+        (folder/'fidelity.json').write_text(json.dumps(report))
+        prompt = [3, 5 if arm == 'a' or case != 'prompt-ids' else 7, 4]
+        if case == 'invalid-prompt':
+            prompt[1] = True
+        (folder/'fixture.json').write_text(json.dumps({'probe':{'prompt_ids':prompt,'provenance':report['provenance']}}))
+    assert 'error' in check_native_pair(state)
