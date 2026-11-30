@@ -288,20 +288,90 @@ def _local_remote_path(url: str, sub_path: Path) -> Path | None:
     return candidate if candidate.is_absolute() else (sub_path / candidate)
 
 
+def _verify_object_store_survives(ext_common_dir: Path, removal_scope: tuple[Path, ...]) -> bool:
+    """Verify primary object dir and its entire recursive alternates chain survive outside `removal_scope`."""
+    raw_obj_env = os.environ.get('GIT_OBJECT_DIRECTORY', '').strip()
+    primary_obj = Path(raw_obj_env) if raw_obj_env else (ext_common_dir / 'objects')
+    roots: list[Path] = [primary_obj]
+
+    raw_alt_env = os.environ.get('GIT_ALTERNATE_OBJECT_DIRECTORIES', '').strip()
+    if raw_alt_env:
+        for entry in raw_alt_env.split(os.pathsep):
+            entry = entry.strip()
+            if entry:
+                roots.append(Path(entry))
+
+    verified: set[Path] = set()
+
+    def walk(obj_dir: Path, stack: set[Path]) -> bool:
+        try:
+            resolved = obj_dir.resolve(strict=True)
+        except OSError:
+            return False
+        if not resolved.is_dir():
+            return False
+        if _inside_removal_scope(resolved, removal_scope):
+            return False
+        if resolved in stack:
+            return False  # alternate cycle -> fail closed
+        if resolved in verified:
+            return True
+
+        next_stack = stack | {resolved}
+        alternates = resolved / 'info' / 'alternates'
+        if alternates.is_symlink():
+            return False
+        if alternates.exists():
+            if not alternates.is_file():
+                return False
+            try:
+                lines = alternates.read_text(encoding='utf-8', errors='surrogateescape').splitlines()
+            except OSError:
+                return False
+            for raw in lines:
+                line = raw.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if len(line) >= 2 and line[0] == '"' and line[-1] == '"':
+                    line = line[1:-1]
+                alt_path = Path(line)
+                if not alt_path.is_absolute():
+                    alt_path = resolved / alt_path
+                if not walk(alt_path, next_stack):
+                    return False
+
+        verified.add(resolved)
+        return True
+
+    return all(walk(root, set()) for root in roots)
+
+
 def _surviving_external_repo(
     candidate_path: Path | None,
     sub_git_dir: Path,
     removal_scope: tuple[Path, ...],
 ) -> Path | None:
-    """Return `candidate_path` resolved if it is a valid git repo strictly outside `removal_scope`."""
+    """Return `candidate_path` resolved iff repo, git-dir, common-dir, and object-store chain survive outside `removal_scope`."""
     if candidate_path is None or not candidate_path.exists() or candidate_path.is_symlink():
         return None
     try:
         resolved = candidate_path.resolve(strict=True)
         if _inside_removal_scope(resolved, removal_scope):
             return None
-        ext_git_dir = Path(git_readonly(resolved, 'rev-parse', '--absolute-git-dir').stdout.strip()).resolve(strict=True)
-        if ext_git_dir == sub_git_dir or _inside_removal_scope(ext_git_dir, removal_scope):
+        out = git_readonly(resolved, 'rev-parse', '--absolute-git-dir', '--git-common-dir').stdout.splitlines()
+        if len(out) != 2:
+            return None
+        ext_git_dir = Path(out[0]).resolve(strict=True)
+        common_raw = Path(out[1])
+        ext_common_dir = (common_raw if common_raw.is_absolute() else (resolved / common_raw)).resolve(strict=True)
+        if (
+            ext_git_dir == sub_git_dir
+            or ext_common_dir == sub_git_dir
+            or _inside_removal_scope(ext_git_dir, removal_scope)
+            or _inside_removal_scope(ext_common_dir, removal_scope)
+        ):
+            return None
+        if not _verify_object_store_survives(ext_common_dir, removal_scope):
             return None
         return resolved
     except (SafetyCheckError, OSError):
@@ -317,15 +387,48 @@ def _repo_retains_commit(ext_repo: Path, commit_oid: str) -> bool:
     return unreached.returncode == 0 and not unreached.stdout.strip()
 
 
-def _repo_exact_tags(ext_repo: Path) -> dict[str, str]:
-    """Return `{refs/tags/<name>: <exact_object_oid>}` from a surviving local git repo."""
+def _repo_readable_objects(ext_repo: Path, oids: set[str]) -> set[str]:
+    """Return the subset of `oids` whose objects exist and are readable in `ext_repo`."""
+    if not oids:
+        return set()
+    env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}
+    payload = '\n'.join(sorted(oids)) + '\n'
+    try:
+        result = subprocess.run(
+            ['git', '-C', str(ext_repo), 'cat-file', '--batch-check=%(objectname)\t%(objecttype)'],
+            input=payload,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if result.returncode != 0:
+        return set()
+    readable: set[str] = set()
+    for line in result.stdout.splitlines():
+        if '\t' not in line:
+            continue
+        oid, obj_type = line.split('\t', 1)
+        if obj_type in ('tag', 'commit', 'tree', 'blob'):
+            readable.add(oid)
+    return readable
+
+
+def _repo_exact_tags(ext_repo: Path, needed_refs: set[str] | None = None) -> dict[str, str]:
+    """Return `{refs/tags/<name>: <exact_object_oid>}` with verified readable objects from a surviving local repo."""
     out = git_readonly(ext_repo, 'for-each-ref', '--format=%(refname)\t%(objectname)', 'refs/tags').stdout
-    tags: dict[str, str] = {}
+    raw_tags: dict[str, str] = {}
     for line in out.splitlines():
         if '\t' in line:
             refname, obj_oid = line.split('\t', 1)
-            tags[refname] = obj_oid
-    return tags
+            if needed_refs is None or refname in needed_refs:
+                raw_tags[refname] = obj_oid
+    if not raw_tags:
+        return {}
+    readable = _repo_readable_objects(ext_repo, set(raw_tags.values()))
+    return {refname: oid for refname, oid in raw_tags.items() if oid in readable}
 
 
 def _remote_live_refs(
@@ -453,7 +556,8 @@ def unretained_ref_hazards(
         if not seen_commit_oids[oid]:
             missing_commits.append((label, oid))
 
-    local_ext_tag_maps = [_repo_exact_tags(repo) for repo in local_external_repos] if tag_targets else []
+    needed_tag_refs = {ref for ref, _ in tag_targets}
+    local_ext_tag_maps = [_repo_exact_tags(repo, needed_tag_refs) for repo in local_external_repos] if tag_targets else []
     missing_tags = [
         (ref, oid)
         for ref, oid in tag_targets
@@ -474,7 +578,8 @@ def unretained_ref_hazards(
             return [f'unretained local commit on {label} ({oid[:12]})']
 
     if missing_tags:
-        local_remote_tag_maps = [_repo_exact_tags(remote_repo) for remote_repo in local_remotes]
+        missing_tag_refs = {ref for ref, _ in missing_tags}
+        local_remote_tag_maps = [_repo_exact_tags(remote_repo, missing_tag_refs) for remote_repo in local_remotes]
         for refname, obj_oid in missing_tags:
             retained = any(tmap.get(refname) == obj_oid for tmap in local_remote_tag_maps)
             if not retained:

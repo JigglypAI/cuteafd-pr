@@ -507,6 +507,65 @@ def test_recheck_candidate_refuses_branch_identity_and_eligibility_changes(sub_w
     assert reason is not None and 'no longer eligible' in reason
 
 
+def test_external_retention_verifies_object_store_alternates_chain_and_tag_object_readability(sub_world):
+    main_repo, _, make_wt, tmp_path = sub_world
+
+    # 1. External repo whose objects/info/alternates points back INSIDE the candidate removal scope MUST be refused.
+    wt, sub, _ = make_wt('alt-points-into-candidate')
+    sub_git_dir = Path(_git_sub(sub, 'rev-parse', '--absolute-git-dir')).resolve(strict=True)
+    wt_git_dir = Path(_git_sub(wt, 'rev-parse', '--absolute-git-dir')).resolve(strict=True)
+    removal_scope = (wt.resolve(strict=True), wt_git_dir)
+
+    # Create a bare external repo whose objects/info/alternates references candidate sub's objects dir.
+    ext_bare = tmp_path / 'ext-depends-on-candidate.git'
+    subprocess.run(['git', 'init', '--bare', '-b', 'main', str(ext_bare)], check=True, capture_output=True)
+    alt_file = ext_bare / 'objects' / 'info' / 'alternates'
+    alt_file.parent.mkdir(parents=True, exist_ok=True)
+    alt_file.write_text(f'{sub_git_dir / "objects"}\n')
+    head_oid = _git_sub(sub, 'rev-parse', 'HEAD')
+    _git_sub(ext_bare, 'update-ref', 'refs/heads/main', head_oid)
+
+    # Repoint sub's origin to ext_bare and check with main_root=None (so only ext_bare could attest retention).
+    _git_sub(sub, 'remote', 'set-url', 'origin', str(ext_bare))
+    hazards = worktree_safety.unretained_ref_hazards(
+        sub, sub_git_dir, external_sub_path=None, removal_scope=removal_scope,
+    )
+    assert hazards and 'unretained local commit' in hazards[0]
+
+    # 2. External repo with a cycle in objects/info/alternates MUST fail closed.
+    cyc_a = tmp_path / 'cyc-a.git'
+    cyc_b = tmp_path / 'cyc-b.git'
+    for bare in (cyc_a, cyc_b):
+        subprocess.run(['git', 'init', '--bare', '-b', 'main', str(bare)], check=True, capture_output=True)
+        (bare / 'objects' / 'info').mkdir(parents=True, exist_ok=True)
+    (cyc_a / 'objects' / 'info' / 'alternates').write_text(f'{cyc_b / "objects"}\n')
+    (cyc_b / 'objects' / 'info' / 'alternates').write_text(f'{cyc_a / "objects"}\n')
+    assert worktree_safety._surviving_external_repo(cyc_a, sub_git_dir, removal_scope) is None
+
+    # 3. External repo with a tag ref pointing to an unreadable/missing tag object MUST be refused.
+    wt_tag, sub_tag, _ = make_wt('unreadable-ext-tag')
+    sub_tag_git_dir = Path(_git_sub(sub_tag, 'rev-parse', '--absolute-git-dir')).resolve(strict=True)
+    wt_tag_git_dir = Path(_git_sub(wt_tag, 'rev-parse', '--absolute-git-dir')).resolve(strict=True)
+    _git_sub(sub_tag, 'tag', '-a', 'v-corrupt', '-m', 'annotated tag')
+    tag_obj_oid = _git_sub(sub_tag, 'rev-parse', 'refs/tags/v-corrupt')
+
+    # External bare repo has a loose ref for v-corrupt whose tag object was NOT copied!
+    ext_tag_bare = tmp_path / 'ext-missing-tag-obj.git'
+    subprocess.run(['git', 'clone', '--bare', '-q', str(tmp_path / 'sub-origin.git'), str(ext_tag_bare)], check=True)
+    tag_ref_file = ext_tag_bare / 'refs' / 'tags' / 'v-corrupt'
+    tag_ref_file.parent.mkdir(parents=True, exist_ok=True)
+    tag_ref_file.write_text(f'{tag_obj_oid}\n')
+    assert 'refs/tags/v-corrupt' not in worktree_safety._repo_exact_tags(ext_tag_bare)
+    _git_sub(sub_tag, 'remote', 'set-url', 'origin', str(ext_tag_bare))
+
+    # main/sub retains HEAD, so only v-corrupt is checked against ext_tag_bare and MUST fail as unreadable.
+    tag_hazards = worktree_safety.unretained_ref_hazards(
+        sub_tag, sub_tag_git_dir, external_sub_path=main_repo / 'sub',
+        removal_scope=(wt_tag.resolve(strict=True), wt_tag_git_dir),
+    )
+    assert tag_hazards and 'unretained local tag refs/tags/v-corrupt' in tag_hazards[0]
+
+
 def test_rebase_across_move_remove_scratch_worktree_guard(sub_world):
     main_repo, _, _, tmp_path = sub_world
     spec = importlib.util.spec_from_file_location('rebase_across_move', ROOT / 'scripts/build/rebase_across_move.py')
