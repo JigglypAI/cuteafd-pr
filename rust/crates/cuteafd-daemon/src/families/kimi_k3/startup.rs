@@ -977,13 +977,9 @@ mod tests {
             let (has_weights, has_state, has_indexer) = super::super::device::layer_attention_resident(
                 &four_layer, layer, 0, &layer_weights[layer], &kda_bank, &cache_bank,
             )?;
-            let weights_owners = if has_weights { vec![0u8] } else { vec![] };
-            let state_owners = if has_state { vec![0u8] } else { vec![] };
-            plan.validate_state_owners(layer, &weights_owners)?;
-            plan.validate_state_owners(layer, &state_owners)?;
+            super::super::layers::ResidentAttention::bind(&plan, layer, [Ok((has_weights, has_state, has_indexer))])?;
             if four_layer.attention[layer] == KimiAttention::Mla {
                 assert_eq!(has_indexer, Some(true));
-                plan.validate_state_owners(layer, &[0u8])?;
             } else {
                 assert_eq!(has_indexer, None);
             }
@@ -997,8 +993,9 @@ mod tests {
         )?;
         assert!(!has_weights);
         assert_eq!(
-            plan.validate_state_owners(0, &[]),
-            Err(LayerPlanError::StateOwners { layer: 0, actual: vec![], expected: vec![0] }),
+            super::super::layers::ResidentAttention::bind(&plan, 0, [Ok((has_weights, true, None))])
+                .unwrap_err().downcast::<LayerPlanError>().unwrap(),
+            LayerPlanError::StateOwners { layer: 0, actual: vec![], expected: vec![0] },
         );
         Ok(())
     }

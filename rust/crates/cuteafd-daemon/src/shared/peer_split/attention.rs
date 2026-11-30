@@ -787,7 +787,7 @@ fn validate_stack(placement: &Placement) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
 
@@ -1215,7 +1215,7 @@ mod tests {
         execution_plan_shape(modes, entry, head, 6, 2)
     }
 
-    fn execution_plan_shape(modes: &[LayerMode], entry: u8, head: u8, rows: u64, lanes: u64) -> LayerExecutionPlan {
+    pub(crate) fn execution_plan_shape(modes: &[LayerMode], entry: u8, head: u8, rows: u64, lanes: u64) -> LayerExecutionPlan {
         use cuteafd_loader::placement::{plan_hops, HopSpec, ResidualHome};
         let spec = HopSpec { storage: cuteafd_loader::placement::HopStorage::ReceiveSlots, row_bytes: 32, rows, lanes, entry_gpu: entry, head_gpu: head, terminal: match modes.last() { Some(LayerMode::Whole { ffn: FfnMode::Owner, .. }) => cuteafd_loader::placement::TerminalHome::AttentionOwner, _ => cuteafd_loader::placement::TerminalHome::Replicated } };
         let mut p = placement(modes);
@@ -1234,6 +1234,13 @@ mod tests {
         let plan = execution_plan(&modes, 0, 1);
         plan.validate_state_owners(0, &[1]).unwrap();
         plan.validate_state_owners(1, &[1, 0]).unwrap();
+        for owners in [&[0][..], &[0, 0], &[1, 1], &[1, 0, 1]] {
+            let mut sorted = owners.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(plan.validate_state_owners(1, owners), Err(LayerPlanError::StateOwners {
+                layer: 1, actual: sorted, expected: vec![0, 1],
+            }));
+        }
         for owners in [&[][..], &[0][..], &[0, 1][..], &[1, 1][..]] {
             assert!(plan.validate_state_owners(0, owners).is_err());
         }

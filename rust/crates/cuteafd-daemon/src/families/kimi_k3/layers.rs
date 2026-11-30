@@ -13,18 +13,30 @@ use super::{block::MixSite, device::{CorePartial, CoreShape, LocalLane}, spark::
 use crate::shared::experts::rtx::{exl3::Exl3Tp2, ExpertInput, Routes, RtxExpertLayer, RtxShard, combine::TokenOwnerReduce, pair::SubmissionScope};
 use std::{cell::{Cell, RefCell}, ffi::c_void, rc::Rc};
 
-#[derive(Default)]
-struct ResidentAttention {
+/// Only these two lane bindings are needed to create the layer executor.
+pub(super) trait AttentionRank<'a> {
+    fn compute_stream(&self) -> &Rc<Stream<'a>>;
+    fn resident(&self, layer: usize) -> Result<(bool, bool, Option<bool>)>;
+}
+
+impl<'a> AttentionRank<'a> for LocalLane<'a> {
+    fn compute_stream(&self) -> &Rc<Stream<'a>> { self.stream() }
+    fn resident(&self, layer: usize) -> Result<(bool, bool, Option<bool>)> { self.attention_resident(layer) }
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct ResidentAttention {
     weights: Vec<u8>,
     kv: Vec<u8>,
     indexer: Option<Vec<u8>>,
 }
 
 impl ResidentAttention {
-    fn bind(plan: &LayerExecutionPlan, layer: usize, local: &[LocalLane<'_>]) -> Result<Self> {
+    pub(super) fn bind(plan: &LayerExecutionPlan, layer: usize,
+        ranks: impl IntoIterator<Item = Result<(bool, bool, Option<bool>)>>) -> Result<Self> {
         let mut owners = Self::default();
-        for (rank, local) in local.iter().enumerate() {
-            let (weights, kv, indexer) = local.attention_resident(layer)?;
+        for (rank, resident) in ranks.into_iter().enumerate() {
+            let (weights, kv, indexer) = resident?;
             if weights { owners.weights.push(rank as u8); }
             if kv { owners.kv.push(rank as u8); }
             if let Some(present) = indexer {
@@ -79,9 +91,9 @@ pub(crate) struct Ticket {
 }
 
 impl<'a> Execution<'a> {
-    pub(crate) fn new(plan: LayerExecutionPlan, peer: Option<&PeerExchange<'a>>, hops: Option<&HopLink<'a>>,
-        exchange_streams: Vec<Rc<Stream<'a>>>, local: &[Vec<LocalLane<'a>>]) -> Result<Self> {
-        let streams = local.iter().map(|ranks| ranks.iter().map(|rank| rank.stream().clone()).collect::<Vec<_>>())
+    pub(super) fn new(plan: LayerExecutionPlan, peer: Option<&PeerExchange<'a>>, hops: Option<&HopLink<'a>>,
+        exchange_streams: Vec<Rc<Stream<'a>>>, local: &[Vec<impl AttentionRank<'a>>]) -> Result<Self> {
+        let streams = local.iter().map(|ranks| ranks.iter().map(|rank| rank.compute_stream().clone()).collect::<Vec<_>>())
             .collect::<Vec<_>>();
         ensure!(streams.len() as u64 == plan.spec().lanes && !streams.is_empty(),
             "Kimi layer streams differ from admitted lanes");
@@ -90,6 +102,10 @@ impl<'a> Execution<'a> {
         let handles = streams.iter().map(|ranks| ranks.iter().map(|stream|
             (stream.device.id, stream.raw)).collect::<Vec<_>>()).collect::<Vec<_>>();
         validate_rank_streams(&handles, &devices)?;
+        // Bind the physical owners before creating events or publishing an execution lane.
+        let owners = local.iter().map(|ranks| (0..plan.modes().len())
+            .map(|layer| ResidentAttention::bind(&plan, layer, ranks.iter().map(|rank| rank.resident(layer))))
+            .collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?;
         match (peer, hops, devices.len()) {
             (Some(peer), Some(hops), 2) => {
                 hops.validate_binding(&plan, peer)?;
@@ -109,7 +125,7 @@ impl<'a> Execution<'a> {
                 .collect::<Result<Vec<_>>>()?));
             state_pending.push(devices.iter().map(|_| Cell::new(false)).collect());
         }
-        let lanes = streams.into_iter().enumerate().map(|(lane, streams)| {
+        let lanes = streams.into_iter().zip(owners).enumerate().map(|(lane, (streams, owners))| {
             let events = || streams.iter().map(|stream| Event::new(stream.device)).collect::<Result<Vec<_>>>();
             let produced = RefCell::new(events()?);
             let landed = RefCell::new(events()?);
@@ -118,8 +134,6 @@ impl<'a> Execution<'a> {
                 [streams[0].clone(), streams[1].clone()], lane, plan.spec().rows as usize, 3584))
                 .transpose()?.map(RefCell::new);
             let narrow = streams[0].device.run(|| streams[0].device.library.f32_bf16_narrow())?;
-            let owners = (0..plan.modes().len()).map(|layer| ResidentAttention::bind(&plan, layer, &local[lane]))
-                .collect::<Result<_>>()?;
             Ok(LaneJoins { owners, streams, produced, landed, reducer, narrow })
         }).collect::<Result<_>>()?;
         Ok(Self { skip_routed_experts: false, expert_usage: None, usage_phase: Cell::new(cuteafd_ffi::expert_usage::UsagePhase::Prefill), plan, lanes, entry_lane: Cell::new(None), state_ready, state_pending })
@@ -433,6 +447,53 @@ fn validate_streams(streams: &[[(i32, *mut c_void); 2]], devices: [i32; 2]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_setup_rejects_misplaced_weights_kv_and_indexer_before_peer_binding() -> Result<()> {
+        use crate::shared::{memory::device::Device, peer_split::attention::tests::execution_plan_shape};
+        use cuteafd_loader::placement::LayerPlanError;
+
+        struct Rank<'a> { stream: Rc<Stream<'a>>, present: [bool; 3] }
+        impl<'a> AttentionRank<'a> for Rank<'a> {
+            fn compute_stream(&self) -> &Rc<Stream<'a>> { &self.stream }
+            fn resident(&self, _: usize) -> Result<(bool, bool, Option<bool>)> {
+                Ok((self.present[0], self.present[1], Some(self.present[2])))
+            }
+        }
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let streams = (0..2).map(|id| Stream::new(Device { library: &library, id }).map(Rc::new))
+            .collect::<Result<Vec<_>>>()?;
+        for mode in [LayerMode::Whole { gpu: 1, ffn: FfnMode::Split }, LayerMode::HeadSplit, LayerMode::ContextSplit] {
+            let plan = execution_plan_shape(&[mode], 0, 1, 6, 1);
+            let expected = plan.attention_owners(0)?;
+            for operand in 0..3 {
+                for actual in [vec![], vec![0], vec![1], vec![0, 1], vec![1, 2], vec![0, 1, 2]] {
+                    let ranks = (0..3).map(|id| {
+                        let mut present = [expected.contains(&id); 3];
+                        present[operand] = actual.contains(&id);
+                        present
+                    }).collect::<Vec<_>>();
+                    let bound = ResidentAttention::bind(&plan, 0, ranks.iter().map(|p| Ok((p[0], p[1], Some(p[2])))));
+                    if actual == expected {
+                        assert_eq!(bound?, ResidentAttention { weights: expected.clone(), kv: expected.clone(),
+                            indexer: Some(expected.clone()) });
+                        continue;
+                    }
+                    let error = LayerPlanError::StateOwners { layer: 0, actual: actual.clone(), expected: expected.clone() };
+                    assert_eq!(bound.unwrap_err().downcast_ref::<LayerPlanError>(), Some(&error));
+                    if actual.contains(&2) { continue; } // TP2 setup has exactly two physical ranks.
+                    let local = vec![streams.iter().zip(ranks).map(|(stream, present)| Rank {
+                        stream: stream.clone(), present
+                    }).collect()];
+                    let err = Execution::new(plan.clone(), None, None, streams.clone(), &local)
+                        .err().expect("bad owners must fail setup");
+                    assert_eq!(err.downcast_ref::<LayerPlanError>(), Some(&error), "{mode:?} operand {operand}: {err}");
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn k31_context_chunks_publish_both_ranks_before_waiting_and_reusing_storage() -> Result<()> {
