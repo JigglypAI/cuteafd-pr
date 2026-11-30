@@ -6,11 +6,20 @@ on any git, stat, mount-table, index-flag, retention, or confinement error.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import re
 import subprocess
 from urllib.parse import unquote, urlparse
+
+GIT_OVERRIDE_ENV_VARS = (
+    'GIT_DIR',
+    'GIT_WORK_TREE',
+    'GIT_COMMON_DIR',
+    'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+)
 
 IN_PROGRESS_MARKERS = (
     'MERGE_HEAD',
@@ -29,8 +38,21 @@ class SafetyCheckError(RuntimeError):
     """Raised when a read-only safety check fails and must fail closed."""
 
 
+def _ambient_git_env_overrides() -> list[str]:
+    return [name for name in GIT_OVERRIDE_ENV_VARS if os.environ.get(name)]
+
+
+def _clean_git_env() -> dict[str, str]:
+    overrides = _ambient_git_env_overrides()
+    if overrides:
+        raise SafetyCheckError(f'ambiguous ambient git environment override(s): {", ".join(overrides)}')
+    env = {k: v for k, v in os.environ.items() if k not in GIT_OVERRIDE_ENV_VARS}
+    env['GIT_OPTIONAL_LOCKS'] = '0'
+    return env
+
+
 def git_readonly(root: Path, *args: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
-    env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}
+    env = _clean_git_env()
     try:
         result = subprocess.run(
             ['git', '-C', str(root), *args],
@@ -288,29 +310,89 @@ def _local_remote_path(url: str, sub_path: Path) -> Path | None:
     return candidate if candidate.is_absolute() else (sub_path / candidate)
 
 
+def _path_survives_removal(
+    path: Path,
+    removal_scope: tuple[Path, ...],
+    *,
+    anchor: Path | None = None,
+    max_hops: int = 40,
+) -> Path | None:
+    """Resolve `path` component-by-component, refusing if ANY component or symlink hop touches `removal_scope`."""
+    hops = 0
+
+    def walk_path(raw: Path, base: Path | None) -> Path | None:
+        nonlocal hops
+        if raw.is_absolute():
+            cur = Path(raw.anchor)
+            parts = raw.parts[1:]
+        else:
+            if base is None:
+                return None
+            cur = base
+            parts = raw.parts
+        if _inside_removal_scope(cur, removal_scope):
+            return None
+        for part in parts:
+            if part in ('', '.'):
+                continue
+            if part == '..':
+                cur = cur.parent
+                if _inside_removal_scope(cur, removal_scope):
+                    return None
+                continue
+            nxt = cur / part
+            if _inside_removal_scope(nxt, removal_scope):
+                return None
+            try:
+                is_link = nxt.is_symlink()
+            except OSError:
+                return None
+            if is_link:
+                hops += 1
+                if hops > max_hops:
+                    return None
+                try:
+                    link_target = Path(os.readlink(nxt))
+                except OSError:
+                    return None
+                resolved_target = walk_path(link_target, cur)
+                if resolved_target is None:
+                    return None
+                cur = resolved_target
+            else:
+                if not nxt.exists():
+                    return None
+                cur = nxt
+            if _inside_removal_scope(cur, removal_scope):
+                return None
+        try:
+            final = cur.resolve(strict=True)
+        except OSError:
+            return None
+        if final != cur or _inside_removal_scope(final, removal_scope):
+            return None
+        return final
+
+    if anchor is not None and not anchor.is_absolute():
+        return None
+    resolved_anchor = anchor
+    if resolved_anchor is not None:
+        resolved_anchor = walk_path(resolved_anchor, None)
+        if resolved_anchor is None:
+            return None
+    return walk_path(path, resolved_anchor)
+
+
 def _verify_object_store_survives(ext_common_dir: Path, removal_scope: tuple[Path, ...]) -> bool:
     """Verify primary object dir and its entire recursive alternates chain survive outside `removal_scope`."""
-    raw_obj_env = os.environ.get('GIT_OBJECT_DIRECTORY', '').strip()
-    primary_obj = Path(raw_obj_env) if raw_obj_env else (ext_common_dir / 'objects')
-    roots: list[Path] = [primary_obj]
-
-    raw_alt_env = os.environ.get('GIT_ALTERNATE_OBJECT_DIRECTORIES', '').strip()
-    if raw_alt_env:
-        for entry in raw_alt_env.split(os.pathsep):
-            entry = entry.strip()
-            if entry:
-                roots.append(Path(entry))
+    if _ambient_git_env_overrides():
+        return False
 
     verified: set[Path] = set()
 
-    def walk(obj_dir: Path, stack: set[Path]) -> bool:
-        try:
-            resolved = obj_dir.resolve(strict=True)
-        except OSError:
-            return False
-        if not resolved.is_dir():
-            return False
-        if _inside_removal_scope(resolved, removal_scope):
+    def walk(obj_dir: Path, anchor: Path | None, stack: set[Path]) -> bool:
+        resolved = _path_survives_removal(obj_dir, removal_scope, anchor=anchor)
+        if resolved is None or not resolved.is_dir():
             return False
         if resolved in stack:
             return False  # alternate cycle -> fail closed
@@ -318,32 +400,36 @@ def _verify_object_store_survives(ext_common_dir: Path, removal_scope: tuple[Pat
             return True
 
         next_stack = stack | {resolved}
-        alternates = resolved / 'info' / 'alternates'
-        if alternates.is_symlink():
-            return False
-        if alternates.exists():
-            if not alternates.is_file():
+        info_dir = resolved / 'info'
+        if info_dir.exists() or info_dir.is_symlink():
+            resolved_info = _path_survives_removal(info_dir, removal_scope)
+            if resolved_info is None or not resolved_info.is_dir():
                 return False
-            try:
-                lines = alternates.read_text(encoding='utf-8', errors='surrogateescape').splitlines()
-            except OSError:
+            alternates = info_dir / 'alternates'
+            if alternates.is_symlink():
                 return False
-            for raw in lines:
-                line = raw.strip()
-                if not line or line.startswith('#'):
-                    continue
-                if len(line) >= 2 and line[0] == '"' and line[-1] == '"':
-                    line = line[1:-1]
-                alt_path = Path(line)
-                if not alt_path.is_absolute():
-                    alt_path = resolved / alt_path
-                if not walk(alt_path, next_stack):
+            if alternates.exists():
+                resolved_alt = _path_survives_removal(alternates, removal_scope)
+                if resolved_alt is None or not resolved_alt.is_file():
                     return False
+                try:
+                    raw_lines = resolved_alt.read_text(encoding='utf-8', errors='surrogateescape').splitlines()
+                except OSError:
+                    return False
+                for raw in raw_lines:
+                    if not raw or raw.startswith('#'):
+                        continue
+                    # Conservatively refuse quoted/escaped or whitespace-ambiguous alternate lines.
+                    if raw != raw.strip() or raw.startswith('"') or '\\' in raw or any(ord(ch) < 32 for ch in raw):
+                        return False
+                    alt_path = Path(raw)
+                    if not walk(alt_path, resolved, next_stack):
+                        return False
 
         verified.add(resolved)
         return True
 
-    return all(walk(root, set()) for root in roots)
+    return walk(ext_common_dir / 'objects', None, set())
 
 
 def _surviving_external_repo(
@@ -352,23 +438,28 @@ def _surviving_external_repo(
     removal_scope: tuple[Path, ...],
 ) -> Path | None:
     """Return `candidate_path` resolved iff repo, git-dir, common-dir, and object-store chain survive outside `removal_scope`."""
+    if _ambient_git_env_overrides():
+        return None
     if candidate_path is None or not candidate_path.exists() or candidate_path.is_symlink():
         return None
     try:
-        resolved = candidate_path.resolve(strict=True)
-        if _inside_removal_scope(resolved, removal_scope):
+        resolved = _path_survives_removal(candidate_path, removal_scope)
+        if resolved is None:
             return None
-        out = git_readonly(resolved, 'rev-parse', '--absolute-git-dir', '--git-common-dir').stdout.splitlines()
+        dot_git = resolved / '.git'
+        if dot_git.exists() or dot_git.is_symlink():
+            if _path_survives_removal(dot_git, removal_scope) is None:
+                return None
+        out = git_readonly(resolved, 'rev-parse', '--git-dir', '--git-common-dir').stdout.splitlines()
         if len(out) != 2:
             return None
-        ext_git_dir = Path(out[0]).resolve(strict=True)
-        common_raw = Path(out[1])
-        ext_common_dir = (common_raw if common_raw.is_absolute() else (resolved / common_raw)).resolve(strict=True)
+        ext_git_dir = _path_survives_removal(Path(out[0]), removal_scope, anchor=resolved)
+        ext_common_dir = _path_survives_removal(Path(out[1]), removal_scope, anchor=resolved)
         if (
-            ext_git_dir == sub_git_dir
+            ext_git_dir is None
+            or ext_common_dir is None
+            or ext_git_dir == sub_git_dir
             or ext_common_dir == sub_git_dir
-            or _inside_removal_scope(ext_git_dir, removal_scope)
-            or _inside_removal_scope(ext_common_dir, removal_scope)
         ):
             return None
         if not _verify_object_store_survives(ext_common_dir, removal_scope):
@@ -388,17 +479,20 @@ def _repo_retains_commit(ext_repo: Path, commit_oid: str) -> bool:
 
 
 def _repo_readable_objects(ext_repo: Path, oids: set[str]) -> set[str]:
-    """Return the subset of `oids` whose objects exist and are readable in `ext_repo`."""
+    """Return the subset of `oids` whose full object payloads read cleanly and match their exact object hash."""
     if not oids:
         return set()
-    env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'}
-    payload = '\n'.join(sorted(oids)) + '\n'
+    try:
+        env = _clean_git_env()
+    except SafetyCheckError:
+        return set()
+    ordered = sorted(oids)
+    payload = ('\n'.join(ordered) + '\n').encode('ascii')
     try:
         result = subprocess.run(
-            ['git', '-C', str(ext_repo), 'cat-file', '--batch-check=%(objectname)\t%(objecttype)'],
+            ['git', '-C', str(ext_repo), 'cat-file', '--batch'],
             input=payload,
             capture_output=True,
-            text=True,
             env=env,
             timeout=60,
         )
@@ -406,13 +500,46 @@ def _repo_readable_objects(ext_repo: Path, oids: set[str]) -> set[str]:
         return set()
     if result.returncode != 0:
         return set()
+
+    data = result.stdout
+    pos = 0
     readable: set[str] = set()
-    for line in result.stdout.splitlines():
-        if '\t' not in line:
+    for requested in ordered:
+        nl = data.find(b'\n', pos)
+        if nl < 0:
+            return set()
+        header = data[pos:nl].decode('ascii', errors='strict')
+        pos = nl + 1
+        parts = header.split(' ')
+        if len(parts) == 2 and parts[1] == 'missing':
             continue
-        oid, obj_type = line.split('\t', 1)
-        if obj_type in ('tag', 'commit', 'tree', 'blob'):
-            readable.add(oid)
+        if len(parts) != 3:
+            return set()
+        actual_oid, obj_type, size_str = parts
+        if actual_oid != requested or obj_type not in ('tag', 'commit', 'tree', 'blob'):
+            return set()
+        try:
+            size = int(size_str)
+        except ValueError:
+            return set()
+        if size < 0 or pos + size + 1 > len(data):
+            return set()
+        body = data[pos:pos + size]
+        if data[pos + size:pos + size + 1] != b'\n':
+            return set()
+        pos += size + 1
+        raw_obj = f'{obj_type} {size}\0'.encode('ascii') + body
+        if len(actual_oid) == 40:
+            digest = hashlib.sha1(raw_obj).hexdigest()
+        elif len(actual_oid) == 64:
+            digest = hashlib.sha256(raw_obj).hexdigest()
+        else:
+            return set()
+        if digest != actual_oid:
+            return set()
+        readable.add(actual_oid)
+    if pos != len(data):
+        return set()
     return readable
 
 
@@ -668,6 +795,9 @@ def worktree_hazards(
 ) -> list[str]:
     """Return a non-empty list of safety hazards if removing `worktree_path` could lose data."""
     try:
+        overrides = _ambient_git_env_overrides()
+        if overrides:
+            return [f'ambiguous ambient git environment override(s): {", ".join(overrides)}']
         if worktree_path.is_symlink():
             return ['worktree path is a symlink']
         wt_resolved = worktree_path.resolve(strict=True)

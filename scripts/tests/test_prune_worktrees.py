@@ -566,6 +566,92 @@ def test_external_retention_verifies_object_store_alternates_chain_and_tag_objec
     assert tag_hazards and 'unretained local tag refs/tags/v-corrupt' in tag_hazards[0]
 
 
+def test_ambient_git_env_overrides_and_intermediate_symlink_hops_fail_closed(sub_world, monkeypatch):
+    import shutil
+    import zlib
+    main_repo, _, _, tmp_path = sub_world
+
+    wt = tmp_path / 'wt-r218'
+    _git_sub(main_repo, 'worktree', 'add', '-b', 'work/r218', str(wt))
+    _git_sub(wt, 'submodule', 'update', '--init', '--recursive')
+    sub = wt / 'sub'
+    sub_git_dir = Path(_git_sub(sub, 'rev-parse', '--absolute-git-dir')).resolve(strict=True)
+    wt_git_dir = Path(_git_sub(wt, 'rev-parse', '--absolute-git-dir')).resolve(strict=True)
+    removal_scope = (wt.resolve(strict=True), wt_git_dir)
+
+    # 1. Ambient Git repository/object-store env overrides MUST fail closed.
+    for env_var in (
+        'GIT_DIR',
+        'GIT_WORK_TREE',
+        'GIT_COMMON_DIR',
+        'GIT_OBJECT_DIRECTORY',
+        'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    ):
+        monkeypatch.setenv(env_var, str(tmp_path / 'ambient-override'))
+        hazards = worktree_safety.worktree_hazards(wt, main_root=main_repo)
+        assert hazards and env_var in hazards[0], (env_var, hazards)
+        assert worktree_safety._surviving_external_repo(tmp_path / 'sub-origin.git', sub_git_dir, removal_scope) is None
+        monkeypatch.delenv(env_var, raising=False)
+
+    # 2. Intermediate symlink hop through the candidate worktree directory MUST fail closed,
+    # even though final canonical `.resolve()` lands outside `removal_scope`!
+    outside_objects = tmp_path / 'outside-real-objects'
+    ext_hop_bare = tmp_path / 'ext-hop.git'
+    subprocess.run(['git', 'clone', '--bare', '-q', str(tmp_path / 'sub-origin.git'), str(ext_hop_bare)], check=True)
+    shutil.move(str(ext_hop_bare / 'objects'), str(outside_objects))
+    hop_in_wt = wt / 'target-hop-link'
+    hop_in_wt.symlink_to(outside_objects)
+    (ext_hop_bare / 'objects').symlink_to(hop_in_wt)
+    assert (ext_hop_bare / 'objects').resolve(strict=True) == outside_objects.resolve(strict=True)
+    assert worktree_safety._surviving_external_repo(ext_hop_bare, sub_git_dir, removal_scope) is None
+
+    # 3. Ambiguous quoted/whitespace-padded objects/info/alternates line MUST fail closed.
+    ext_quoted = tmp_path / 'ext-quoted-alt.git'
+    subprocess.run(['git', 'clone', '--bare', '-q', str(tmp_path / 'sub-origin.git'), str(ext_quoted)], check=True)
+    alt_file = ext_quoted / 'objects' / 'info' / 'alternates'
+    alt_file.parent.mkdir(parents=True, exist_ok=True)
+    alt_file.write_text(f'"{outside_objects}"\n')
+    assert worktree_safety._surviving_external_repo(ext_quoted, sub_git_dir, removal_scope) is None
+    alt_file.write_text(f'  {outside_objects}  \n')
+    assert worktree_safety._surviving_external_repo(ext_quoted, sub_git_dir, removal_scope) is None
+
+    # 4. Corrupted/truncated AND bit-flipped loose tag objects MUST fail full-payload verification.
+    _git_sub(sub, 'tag', '-a', 'v-trunc', '-m', 'annotated tag integrity check')
+    tag_oid = _git_sub(sub, 'rev-parse', 'refs/tags/v-trunc')
+    ext_tag_bare = tmp_path / 'ext-corrupt-tag.git'
+    subprocess.run(['git', 'clone', '--bare', '-q', str(tmp_path / 'sub-origin.git'), str(ext_tag_bare)], check=True)
+    _git_sub(sub, 'remote', 'set-url', 'origin', str(ext_tag_bare))
+    _git_sub(sub, 'push', 'origin', 'refs/tags/v-trunc')
+    # Sanity check: intact tag passes exact-tag full-payload verification.
+    assert worktree_safety._repo_exact_tags(ext_tag_bare, {'refs/tags/v-trunc'}) == {'refs/tags/v-trunc': tag_oid}
+
+    # Locate the loose tag object (unpack if packed) and corrupt it.
+    loose_obj = ext_tag_bare / 'objects' / tag_oid[:2] / tag_oid[2:]
+    assert loose_obj.is_file(), f'expected loose tag object at {loose_obj}'
+    orig_bytes = loose_obj.read_bytes()
+
+    # 4a. Truncated loose tag object -> MUST fail closed.
+    loose_obj.chmod(0o644)
+    loose_obj.write_bytes(orig_bytes[: max(1, len(orig_bytes) // 2)])
+    assert 'refs/tags/v-trunc' not in worktree_safety._repo_exact_tags(ext_tag_bare, {'refs/tags/v-trunc'})
+    trunc_hazards = worktree_safety.unretained_ref_hazards(
+        sub, sub_git_dir, external_sub_path=main_repo / 'sub', removal_scope=removal_scope,
+    )
+    assert trunc_hazards and 'unretained local tag refs/tags/v-trunc' in trunc_hazards[0]
+
+    # 4b. Valid-zlib loose tag object with a 1-byte payload flip (same length, wrong SHA-1) -> MUST fail closed.
+    raw_decompressed = zlib.decompress(orig_bytes)
+    assert b'integrity check' in raw_decompressed
+    tampered = raw_decompressed.replace(b'integrity check', b'integrity FAIL!', 1)
+    assert len(tampered) == len(raw_decompressed)
+    loose_obj.write_bytes(zlib.compress(tampered))
+    assert 'refs/tags/v-trunc' not in worktree_safety._repo_exact_tags(ext_tag_bare, {'refs/tags/v-trunc'})
+    flip_hazards = worktree_safety.unretained_ref_hazards(
+        sub, sub_git_dir, external_sub_path=main_repo / 'sub', removal_scope=removal_scope,
+    )
+    assert flip_hazards and 'unretained local tag refs/tags/v-trunc' in flip_hazards[0]
+
+
 def test_rebase_across_move_remove_scratch_worktree_guard(sub_world):
     main_repo, _, _, tmp_path = sub_world
     spec = importlib.util.spec_from_file_location('rebase_across_move', ROOT / 'scripts/build/rebase_across_move.py')
