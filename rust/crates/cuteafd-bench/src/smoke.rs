@@ -939,6 +939,23 @@ struct PsLease {
     refs: HashMap<&'static str, usize>,
 }
 
+impl PsLease {
+    fn stderr_detail(&self) -> String {
+        // Resource hold emits a small terminal diagnostic. Keep it out of the
+        // scheduler's normal log (especially expected --wait 0 misses), but
+        // include a bounded tail when the hold fails unexpectedly.
+        let path = self._ready_dir.path().join("stderr.log");
+        let Ok(mut f) = File::open(path) else { return String::new(); };
+        use std::io::{Read, Seek, SeekFrom};
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = f.seek(SeekFrom::Start(len.saturating_sub(4096)));
+        let mut bytes = Vec::new();
+        let _ = f.take(4096).read_to_end(&mut bytes);
+        let detail = String::from_utf8_lossy(&bytes);
+        if detail.trim().is_empty() { String::new() } else { format!(": {}", detail.trim()) }
+    }
+}
+
 impl Drop for PsLease {
     fn drop(&mut self) {
         stop_ps_holder(&mut self.child);
@@ -984,7 +1001,7 @@ impl Locks {
     fn check_alive(&mut self) -> Result<()> {
         for lease in &mut self.ps_leases {
             if let Some(status) = lease.child.try_wait()? {
-                bail!("active peerswarm smoke resource hold exited ({status}); stopping run");
+                bail!("active peerswarm smoke resource hold exited ({status}); stopping run{}", lease.stderr_detail());
             }
         }
         Ok(())
@@ -1036,11 +1053,14 @@ impl Locks {
             let lock_csv = wanted.iter().map(|n| n.trim_end_matches(".lock")).collect::<Vec<_>>().join(",");
             let ready_dir = tempfile::Builder::new().prefix("cuteafd-smoke-lock-").tempdir()?;
             let ready_file = ready_dir.path().join("granted.json");
+            let stderr = File::create(ready_dir.path().join("stderr.log"))?;
             let wait_secs = if wait { wait_secs } else { 0 };
             let child = Command::new(ps_bin)
                 .arg("--root").arg(ps_root).args(["resource", "hold", "--locks", &lock_csv,
                     "--wait", &wait_secs.to_string(), "--owner", "cuteafd-bench-smoke", "--ready-file"])
-                .arg(&ready_file).spawn()
+                // The holder must survive a signal to the smoke process group
+                // until ServingCleanup has stopped the hardware it protects.
+                .arg(&ready_file).process_group(0).stderr(Stdio::from(stderr)).spawn()
                 .with_context(|| format!("spawning {} resource hold", ps_bin.display()))?;
             let mut lease = PsLease { child, _ready_dir: ready_dir,
                 refs: wanted.iter().map(|&name| (name, 0)).collect() };
@@ -1055,13 +1075,13 @@ impl Locks {
                     if !wait && status.code() == Some(75) {
                         return Ok(false);
                     }
-                    bail!("peerswarm resource hold for {lock_csv} exited early ({status})");
+                    bail!("peerswarm resource hold for {lock_csv} exited early ({status}){}", lease.stderr_detail());
                 }
                 if ready_file.is_file() {
                     break;
                 }
                 if Instant::now() >= deadline {
-                    bail!("timed out after {wait_secs} s waiting for peerswarm locks {lock_csv}");
+                    bail!("timed out after {wait_secs} s waiting for peerswarm locks {lock_csv}{}", lease.stderr_detail());
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -2300,7 +2320,7 @@ mod tests {
         // A fixture CLI, injected as the discovered executable. No PATH/env
         // mutation across concurrent tests and no real resource scheduler.
         std::fs::write(&ps_bin, r#"#!/usr/bin/python3
-import pathlib, signal, sys, time
+import os, pathlib, signal, sys, time
 root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
 def arg(key):
@@ -2308,9 +2328,13 @@ def arg(key):
 locks, wait = arg('--locks'), arg('--wait')
 with (root / 'attempts').open('a') as f:
     f.write(f'{locks} {wait}\n')
+with (root / 'groups').open('a') as f:
+    f.write(f'{os.getpid()} {os.getpgrp()}\n')
 if 'gpu1' in locks and (root / 'occupied').exists():
+    sys.stderr.write('fixture busy (expected to stay quiet)\n')
     sys.exit(75)
 if (root / 'refused').exists():
+    sys.stderr.write('fixture nesting refused\n')
     sys.exit(77)
 def stop(sig, frame):
     with (root / 'released').open('a') as f:
@@ -2319,6 +2343,9 @@ def stop(sig, frame):
 signal.signal(signal.SIGTERM, stop)
 pathlib.Path(arg('--ready-file')).write_text('{}')
 while True:
+    if (root / 'die').exists():
+        sys.stderr.write('fixture holder exited unexpectedly\n')
+        sys.exit(9)
     time.sleep(0.1)
 "#).unwrap();
         std::fs::set_permissions(&ps_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2359,9 +2386,30 @@ while True:
         assert_eq!(released, ["gpu1", "sparks,gpu0"]);
 
         std::fs::write(fake_bin.join("refused"), "").unwrap();
-        assert!(attempt(&mut locks, &b, false).is_err(), "a non-timeout refusal is fatal");
+        let err = attempt(&mut locks, &b, false).unwrap_err().to_string();
+        assert!(err.contains("fixture nesting refused"), "fatal holder diagnostics must be preserved: {err}");
         assert!(locks.held.is_empty());
         assert!(locks.ps_leases.is_empty());
+        std::fs::remove_file(fake_bin.join("refused")).unwrap();
+        assert!(attempt(&mut locks, &a, true).unwrap());
+        std::fs::write(fake_bin.join("die"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match locks.check_alive() {
+                Err(err) => {
+                    assert!(err.to_string().contains("fixture holder exited unexpectedly"));
+                    break;
+                }
+                Ok(()) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                Ok(()) => panic!("fixture holder did not exit"),
+            }
+        }
+        locks.release(&a);
+        assert!(locks.ps_leases.is_empty());
+        for line in std::fs::read_to_string(fake_bin.join("groups")).unwrap().lines() {
+            let mut ids = line.split_whitespace();
+            assert_eq!(ids.next(), ids.next(), "holder needs its own process group");
+        }
     }
 
     #[test]
@@ -2377,6 +2425,9 @@ while True:
             Some(&missing_bin), dir.path(), &parent).unwrap());
         assert!(locks.take_in(&["gpu0.lock", "gpu1.lock"], false, 0, &|| None,
             Some(&missing_bin), dir.path(), &parent).is_err());
+        assert!(locks.take_in(&["gpu0.lock"], false, 0, &|| None,
+            Some(&missing_bin), dir.path(), &[]).is_err(),
+            "a missing discovered backend cannot fall back to flock");
         assert!(locks.ps_leases.is_empty());
         assert!(locks.held.is_empty());
     }
