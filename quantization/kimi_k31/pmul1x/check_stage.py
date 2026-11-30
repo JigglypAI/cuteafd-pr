@@ -37,6 +37,12 @@ FIXTURES = {
 PREFIX = "language_model.model.layers."
 NAMES = {"gate": "block_sparse_moe.experts.{e}.w1", "up": "block_sparse_moe.experts.{e}.w3",
          "down": "block_sparse_moe.experts.{e}.w2"}
+GOLDEN_RELEASE = {
+    "single": ["89c26a3ed7ac81b50ed96a52fb580c885c88ded782f474886aa83e2b5c5ebf7b",
+               "b5c2f553d089f624b2966d7001ff43a093396ec3f757f3e08c4737231c152a7d"],
+    "mixed": ["badc9584448a4e16d32e2d65fdf12dd778638d81828f1ad2e5e0bb9cffd6d3ca",
+              "447042d6dc5268b20be60934c6be5e3aba777b1abab37d2be2d6aeaa73bf90d9"],
+}
 BOOK = "pmul1x-f16 V2 L20 0x13755EC1 0xF8D9B559, fp16"
 OTHER = "mcg 0xCBAC1FED, E4M3 rounding"
 
@@ -103,7 +109,9 @@ def write_example(root, api, inputs, mixed):
         defs = [(name, api.DTYPES[array.dtype], array.shape) for name, array in values.items()]
         writer = api._SafetensorsWriter(path, defs, metadata)
         offsets = {name: writer.data_start + off for name, off, _ in writer.layout}
-        api._write_arrays(writer, list(values.items()))
+        for name, array in values.items():
+            writer.tensor(name, array.tobytes(order="C"))
+        writer.close()
         return offsets
 
     offsets = write(k2, arrays, dict(meta, contents="trellis", k="2", gate_up_order="grouped", down_order="item128"))
@@ -131,7 +139,7 @@ def inspect_stage(output, root, inputs, ref):
     source = ref.ExpertLayer(str(root), 1)
     source.trellis_file(2)
     with safe_open(output, framework="pt", device="cpu") as stage:
-        assert len(stage.keys()) == 9
+        assert len(stage.keys()) == 9 and stage.metadata()["format"] == "cuteafd.generated-k2-stage/1"
         assert json.loads(stage.metadata()["source"])["schema"] == "cuteafd.generated-k2-format-witness/1"
         for proj, (grid, channel, block, _) in inputs.items():
             name = PREFIX + "1." + NAMES[proj].format(e=0)
@@ -233,6 +241,7 @@ def main():
             root = work / ("mixed" if mixed else "single")
             root.mkdir()
             files = write_example(root, api, inputs, mixed)
+            assert [sha(p) for p in files] == GOLDEN_RELEASE[root.name]
             lock, manifest = save_lock(root, files)
             output = work / f"{root.name}.safetensors"
             script = str(Path(extract_expert.__file__).resolve())
@@ -274,6 +283,9 @@ def main():
                 path.symlink_to(saved)
                 reject("symbolic links")
                 path.unlink()
+                os.link(saved, path)
+                reject("multiple hard links")
+                path.unlink()
                 path.write_bytes(saved.read_bytes()[:-1])
                 reject("size mismatch")
                 path.write_bytes(saved.read_bytes())
@@ -291,6 +303,22 @@ def main():
                 save_lock(root, files)
                 reject("mapping differs")
                 path.write_bytes(body)
+                lock.write_bytes(original)
+            # Re-sign a genuine index after changing its offset or checksum.
+            # The byte mapping and unit integrity checks must still reject it.
+            idx = ref.SafeFile(str(files[0]))
+            for field, expected in (("k2.index", "outside"), ("k2.checksum", "XXH64 mismatch")):
+                offset = idx.start + idx.header[field]["data_offsets"][0]
+                with files[0].open("r+b") as target:
+                    target.seek(offset)
+                    byte = target.read(1)
+                    target.seek(offset)
+                    target.write(bytes([byte[0]^1]))
+                save_lock(root, files)
+                reject(expected)
+                with files[0].open("r+b") as target:
+                    target.seek(offset)
+                    target.write(byte)
                 lock.write_bytes(original)
             # Replace all three source paths after their descriptors are opened.
             # The approved manifest and both hashed files must still be used.

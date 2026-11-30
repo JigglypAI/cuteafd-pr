@@ -3,7 +3,10 @@
 The output is a standalone safetensors staging artifact for the packed expert
 ABI. It contains only W1/W3/W2 tile grids and signed FP16 side vectors. It is
 never written into an MC snapshot. The trust manifest comes from an independently
-approved release inventory. Consumers must preserve its codec and provenance.
+approved release inventory. Only the combined signed FP16 side values are kept.
+Use a separate output volume with room for private copies of one input layer.
+--all-experts publishes individually verified experts. Completed outputs remain
+usable if a later expert fails. Resume remaining experts with --expert.
 """
 import argparse
 import hashlib
@@ -63,7 +66,8 @@ def extract(layer, ref, expert):
     extra = []
     if mixed:
         code = mixed[""][expert:expert+1]
-        if mixed[""].shape != (layer.E,) or code.dtype != torch.uint8:
+        if (mixed[""].shape != (layer.E,) or code.dtype != torch.uint8
+                or len(set(mixed["names"])) != len(mixed["names"])):
             raise ValueError("invalid mixed-codebook id representation")
         resolved = mixed["names"][int(code.item())]
         extra = [code]
@@ -165,7 +169,8 @@ def main():
         for expert in range(layer.E) if args.all_experts else (args.expert,):
             path = output / f"layer-{args.layer:03d}-expert-{expert:03d}.safetensors" if args.all_experts else output
             tensors, expected = extract(layer, ref, expert)
-            metadata = dict(format="cuteafd.pmul1x-k2-expert-stage/1", codebook=CODEBOOK,
+            stage_format = "cuteafd.generated-k2-stage/1" if args.format_witness else "cuteafd.pmul1x-k2-expert-stage/1"
+            metadata = dict(format=stage_format, codebook=CODEBOOK,
                             layer=str(args.layer), expert=str(expert), k="2",
                             source=json.dumps(origin, sort_keys=True), release_manifest_sha256=args.release_manifest_sha256)
             checksum = publish_stage(path, tensors, expected, metadata)

@@ -12,8 +12,16 @@ from transfer_io import parse_json, regular_file
 
 
 @contextmanager
+def release_file(path):
+    with regular_file(path) as stream:
+        if os.fstat(stream.fileno()).st_nlink != 1:
+            raise ValueError(f"release file has multiple hard links: {path}")
+        yield stream
+
+
+@contextmanager
 def verified_layer(args, ref, scratch):
-    with regular_file(args.release_manifest) as stream:
+    with release_file(args.release_manifest) as stream:
         data = stream.read()
     if hashlib.sha256(data).hexdigest() != args.release_manifest_sha256:
         raise ValueError("untrusted Kimi release manifest digest")
@@ -40,7 +48,7 @@ def verified_layer(args, ref, scratch):
             digest = hashlib.sha256()
             # Public SafeFile opens its path on every read. Snapshot exactly the
             # bytes hashed from one fd, with an operator-owned private directory.
-            with regular_file(args.release / name) as src, (root / name).open("xb") as dst:
+            with release_file(args.release / name) as src, (root / name).open("xb") as dst:
                 if os.fstat(src.fileno()).st_size != size:
                     raise ValueError(f"release size mismatch: {name}")
                 remaining = size
