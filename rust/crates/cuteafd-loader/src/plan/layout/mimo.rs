@@ -17,7 +17,7 @@ fn runtime_charge(manifest: Option<&serde_json::Value>, base: &str, ranks: usize
             item.bytes.saturating_sub(charge(MimoKvFormats::default()).bytes)
         } else { 0 };
         item.bytes = crate::placement::families::mimo_v2::admission::FLASH_MIN_BASELINE_BYTES + extra;
-        item.basis = if extra == 0 { Basis::Calibrated } else { Basis::Estimated };
+        item.basis = if formats.requires_p3c() { Basis::Estimated } else { Basis::Calibrated };
     }
     item
 }
@@ -658,6 +658,10 @@ fn host_view(solved: &crate::placement::planner::ResolvedPlan, options: &LayoutO
 }
 
 use crate::placement::families::mimo_v2::reservation_category;
+
+#[cfg(test)]
+#[path = "mimo_programs_tests.rs"]
+mod program_inventory_tests;
 
 #[cfg(test)]
 mod tests {

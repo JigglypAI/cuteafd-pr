@@ -52,6 +52,16 @@ impl MimoKvFormats {
         }
     }
 
+    /// Programs used to estimate the code still pending after the device's preload sample.
+    pub fn pending_programs<'a>(self, family: &str, split: bool, names: impl IntoIterator<Item = &'a str>)
+        -> crate::placement::ProgramSet {
+        // Legacy admission counts a published split namespace even on TP1 (#106).
+        // Its existing shipping allowance is reviewed separately from native records.
+        let families = crate::plan::layout::program_families(family, split || !self.requires_p3c());
+        let namespaces = families.iter().map(String::as_str).collect::<Vec<_>>();
+        crate::placement::ProgramSet::from_names(&namespaces, names.into_iter().filter(|name| self.program_enabled(name)))
+    }
+
     /// Prefix-cache identity of a snapshot: the full and sliding records head-split across
     /// `ranks`, the native MTP's BF16 hidden history in the marks (`mtp_stages`: its
     /// `window + stages + 1` rows of `hidden`), and the drafter records it retains.

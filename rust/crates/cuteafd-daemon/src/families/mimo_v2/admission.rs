@@ -358,6 +358,8 @@ fn preflight_shape(
     let mut memory = Vec::with_capacity(ranks);
     let mut post_kv_loading_additional = Vec::with_capacity(ranks);
     let mut draft_packing = vec![vec![]; ranks];
+    let family = cfg.program_family()?;
+    let pending_programs = args.kv_formats().pending_programs(family, ranks == 2, programs.names());
     for (rank, &device) in devices.iter().enumerate() {
         let device_id = u32::try_from(device).context("negative CUDA device id")?;
         let (free, total) =
@@ -371,8 +373,7 @@ fn preflight_shape(
         });
         // Selected program code only; BLAS pools have separate named owners.
         let pending = crate::shared::inventory::pending_code(library, device, rank, ranks == 2,
-            cfg.program_family()?, "*", &cuteafd_loader::placement::ProgramSet::from_names(
-                &[cfg.program_family()?, &format!("{}2", cfg.program_family()?)], programs.names().filter(|name| args.kv_formats().program_enabled(name))))?;
+            family, "*", &pending_programs)?;
         let code = MemoryReservation { name: "runtime.loaded_code".into(), bytes: pending };
         let mut additional = vec![code.clone()];
         let mut resident_weights = cuteafd_loader::placement::ResidentWeights::default();
