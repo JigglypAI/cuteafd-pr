@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 
 import pytest
@@ -690,8 +691,8 @@ def test_cli_sandbox_starts_the_selected_cli_by_full_path(tmp_path, monkeypatch)
     prefix = _fake_nvm(home, "v1.0.0")
     monkeypatch.setenv("PATH", f"{prefix}/bin:/usr/bin:/bin")
     sb = WorkspaceSandbox(tmp_path / "sb")
-    cred_dir = tmp_path / "cred"
-    cred_dir.mkdir()
+    cred_dir = tmp_path / "login/cred"
+    cred_dir.mkdir(parents=True)
     kwargs = {"sandbox_root": sb.root, "cred_dir": cred_dir, "host_home": home}
     cmd = build_cli_bwrap_argv(cli_kind="codex", inner_cmd=["codex", "exec"], **kwargs)
     assert cmd[cmd.index("--") + 1 :] == [f"{SANDBOX_TOOLS_ROOT}/bin/codex", "exec"]
@@ -766,8 +767,8 @@ def test_generated_etc_files_never_follow_sandbox_links(tmp_path, monkeypatch, k
     for name in names:
         _write(outside / name, f"original {name}")
     sb = WorkspaceSandbox(tmp_path / "sb")
-    cred_dir = tmp_path / "cred"
-    cred_dir.mkdir()
+    cred_dir = tmp_path / "login/cred"
+    cred_dir.mkdir(parents=True)
 
     def launch(command):
         if kind == "run_shell":
@@ -847,3 +848,95 @@ def test_file_tools_refuse_special_files_and_hide_host_paths(tmp_path):
     assert sb.execute_tool("read_file", {"path": "sub/real.txt"}) == "1: b"
     error = sb.execute_tool("write_file", {"path": "sub", "content": "x"})
     assert error.startswith("Error") and str(tmp_path) not in error
+
+
+@pytest.fixture
+def safe_tmp(monkeypatch):
+    """A folder whose parents are safe, unlike some TMPDIRs, with its own private base."""
+    with tempfile.TemporaryDirectory(prefix="cuteafd-test-", dir="/tmp") as path:
+        monkeypatch.setattr(long_context_harness, "_PRIVATE_BASE", Path(path) / "private")
+        long_context_harness._neutral_etc.cache_clear()
+        yield Path(path)
+        long_context_harness._neutral_etc.cache_clear()
+
+
+@pytest.mark.parametrize("kind", ["run_shell", "codex", "claude"])
+def test_launch_refuses_mounts_that_show_a_private_folder(safe_tmp, monkeypatch, kind):
+    home = _fake_cli_home(safe_tmp, monkeypatch)
+    base = long_context_harness._PRIVATE_BASE
+    sb = WorkspaceSandbox(safe_tmp / "sb")
+    sb.root.chmod(0o755)  # a safe parent, so only the mount check can refuse a base inside it
+    real_tool_argv, extra = long_context_harness.sandbox_tool_argv, []
+    monkeypatch.setattr(
+        long_context_harness, "sandbox_tool_argv", lambda *a, **k: [*real_tool_argv(*a, **k), *extra]
+    )
+    cli = "codex" if kind == "run_shell" else kind
+    with ephemeral_cli_cred_dir(sb.root, cli, host_home=home) as cred_dir:
+        def launch():
+            if kind == "run_shell":
+                return sb.bwrap_argv(["true"])
+            return build_cli_bwrap_argv(
+                sandbox_root=sb.root, cred_dir=cred_dir, cli_kind=kind, inner_cmd=["true"], host_home=home
+            )
+
+        def refused(*mount, match="would show a private folder"):
+            extra[:] = mount
+            with pytest.raises(SandboxToolError, match=match):
+                launch()
+            if kind == "run_shell":
+                with pytest.raises(SandboxToolError, match=match):
+                    sb.execute_tool("run_shell", {"command": "true"})
+            extra.clear()
+
+        launch()  # a normal layout passes and caches the generated files
+        etc = long_context_harness._neutral_etc("/sandbox/.sandbox_home" if kind == "run_shell" else "/sandbox_home")
+        link = safe_tmp / "link"
+        link.symlink_to(safe_tmp)
+        for option in ("--bind", "--ro-bind"):
+            for source in (safe_tmp, link, base, etc, etc / "passwd", cred_dir.parent, cred_dir):
+                refused(option, str(source), "/opt/extra")
+        refused("--dev-bind", "/dev", "/dev", match="unknown bwrap option")
+        launch()  # the same cached files pass again without the extra mount
+
+        # The whole base inside the writable workspace.
+        monkeypatch.setattr(long_context_harness, "_PRIVATE_BASE", sb.root / "private")
+        refused()
+        long_context_harness._neutral_etc.cache_clear()
+        refused()
+        monkeypatch.setattr(long_context_harness, "_PRIVATE_BASE", base)
+        long_context_harness._neutral_etc.cache_clear()
+
+        if kind != "run_shell":
+            cred_dir.rename(cred_dir.with_name("moved"))
+            cred_dir.symlink_to(safe_tmp)
+            refused(match="through a link")
+            cred_dir.unlink()
+
+
+def test_private_base_must_be_safe(safe_tmp, monkeypatch):
+    base = long_context_harness._private_base()
+    assert stat.S_IMODE(base.stat().st_mode) == 0o700
+    monkeypatch.setenv("TMPDIR", str(safe_tmp / "elsewhere"))
+    assert long_context_harness._private_base() == base
+
+    def refused(path):
+        monkeypatch.setattr(long_context_harness, "_PRIVATE_BASE", path)
+        with pytest.raises(SandboxToolError, match="private folder"):
+            long_context_harness._private_base()
+
+    base.chmod(0o770)
+    refused(base)
+    base.chmod(0o700)
+    (safe_tmp / "link").symlink_to(base)
+    refused(safe_tmp / "link")
+    refused(safe_tmp / "link/below")
+    shared = safe_tmp / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    refused(shared / "base")
+    assert not (shared / "base").exists()
+    shared.chmod(0o1777)
+    monkeypatch.setattr(long_context_harness, "_PRIVATE_BASE", shared / "base")
+    assert long_context_harness._private_base() == shared / "base"
+    refused(_write(safe_tmp / "file", ""))
+    refused(safe_tmp / "missing/base")

@@ -157,14 +157,78 @@ class SandboxToolError(RuntimeError):
     """A host tool cannot be offered exactly and privately, so the sandbox must not launch."""
 
 
+# The one host folder for login copies and generated files. It does not depend on TMPDIR.
+_PRIVATE_BASE = Path(f"/tmp/cuteafd-sandbox-{os.getuid()}")
+# Every bwrap option the sandboxes use, with its argument count. Others are refused, so a
+# new kind of mount must be added here, and to _BWRAP_BINDS if it shows a host path.
+_BWRAP_OPTIONS = {
+    "--unshare-all": 0, "--unshare-user": 0, "--unshare-pid": 0, "--unshare-ipc": 0,
+    "--unshare-uts": 0, "--die-with-parent": 0, "--clearenv": 0,
+    "--hostname": 1, "--tmpfs": 1, "--proc": 1, "--dev": 1, "--chdir": 1, "--remount-ro": 1,
+    "--bind": 2, "--ro-bind": 2, "--symlink": 2, "--setenv": 2,
+}
+_BWRAP_BINDS = ("--bind", "--ro-bind")
+
+
+def _private_base() -> Path:
+    """The private base folder, or raise unless only we can change or replace it."""
+    base = _PRIVATE_BASE
+    try:
+        safe = Path(os.path.realpath(base)) == base
+        for parent in base.parents:
+            info = parent.lstat()
+            shared = info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+            safe = safe and info.st_uid in (0, os.geteuid()) and not shared
+        if safe:
+            base.mkdir(mode=0o700, exist_ok=True)
+            info = base.lstat()
+            safe = (
+                stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077
+            )
+    except OSError as exc:
+        raise SandboxToolError(f"cannot use the private folder {base}: {exc.strerror}") from exc
+    if not safe:
+        raise SandboxToolError(f"the private folder is not safe to use: {base}")
+    return base
+
+
+def _check_private_dirs(argv: list[str], etc: Path, login: tuple[Path, str] | None = None) -> None:
+    """Raise if a launch would show a private folder, apart from its intended mounts.
+
+    Checks the real paths in the finished bwrap options `argv`. The base is checked too,
+    which covers other cases' folders. `login` is the login copy and where it is mounted.
+    """
+    private = [_private_base(), etc]
+    intended = {("--ro-bind", str(etc / n), f"/etc/{n}") for n in ("passwd", "group", "hostname", "hosts")}
+    if login is not None:
+        private.append(login[0].parent)
+        intended.add(("--bind", str(login[0]), login[1]))
+    private = [Path(os.path.realpath(folder)) for folder in private]
+    index = 1  # after "bwrap"
+    while index < len(argv):
+        option = argv[index]
+        if option not in _BWRAP_OPTIONS:
+            raise SandboxToolError(f"cannot check an unknown bwrap option: {option}")
+        mount = tuple(argv[index : index + 3])
+        index += 1 + _BWRAP_OPTIONS[option]
+        if option not in _BWRAP_BINDS:
+            continue
+        source = Path(os.path.realpath(mount[1]))
+        if mount in intended:
+            if source != Path(mount[1]):
+                raise SandboxToolError(f"a private mount is reached through a link: {mount[1]}")
+        elif any(_within(folder, source) or _within(source, folder) for folder in private):
+            raise SandboxToolError(f"a sandbox mount would show a private folder: {mount[1]}")
+
+
 @functools.lru_cache(maxsize=None)
 def _neutral_etc(home: str) -> Path:
     """Private host directory of /etc files that map our uid and gid to 'user' on host 'sandbox'.
 
-    It is outside every sandbox root, so sandboxed code cannot change it. Removed at exit.
+    Reused between launches, which each check it (see _check_private_dirs). Removed at exit.
     """
     uid, gid = os.getuid(), os.getgid()
-    etc = Path(tempfile.mkdtemp(prefix="cuteafd-sandbox-etc-"))
+    etc = Path(tempfile.mkdtemp(prefix="etc-", dir=_private_base()))
     atexit.register(shutil.rmtree, etc, ignore_errors=True)
     for name, text in {
         "passwd": (
@@ -577,6 +641,7 @@ class WorkspaceSandbox:
         )
         for k, v in self._clean_env().items():
             argv.extend(["--setenv", k, v])
+        _check_private_dirs(argv, etc)
         argv.extend(["--", *inner_cmd])
         return argv
 
@@ -1344,10 +1409,10 @@ def ephemeral_cli_cred_dir(
     it on exit, and raises if it cannot. Nothing is copied back to the real login.
     """
     real_home = host_home or Path(pwd.getpwuid(os.getuid()).pw_dir)
-    private = Path(tempfile.mkdtemp(prefix="cuteafd-sandbox-login-"))
+    private = Path(tempfile.mkdtemp(prefix="login-", dir=_private_base()))
     try:
         if _within(private.resolve(), sandbox_root.resolve()):
-            raise SandboxToolError(f"the temporary directory is inside the sandbox root: {private}")
+            raise SandboxToolError(f"the private folder is inside the sandbox root: {private}")
         cred_dir = Path(tempfile.mkdtemp(dir=private))
         if cli_kind == "codex":
             src_auth = real_home / ".codex/auth.json"
@@ -1477,6 +1542,7 @@ def build_cli_bwrap_argv(
 
     for k, v in cli_env.items():
         argv.extend(["--setenv", k, v])
+    _check_private_dirs(argv, etc, (cred_dir, f"/sandbox_cred/{cli_kind}"))
     argv.extend(["--", *inner_cmd])
     return argv
 
