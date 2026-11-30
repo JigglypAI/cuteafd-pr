@@ -131,7 +131,7 @@ impl<'a> DenseEngine<'a> {
             .into_iter().map(|(op, rows)| {
                 let role = if matches!(op, "norm" | "add" | "ffn") { PackedRows } else { SequenceLocal };
                 (cuteafd_loader::placement::families::qwen3_5::native_program_name(self.admitted.prefix,
-                    op, rows, self.admitted.kv_format, self.admitted.format.fp8()), role)
+                    op, rows, self.admitted.kv_format.into(), self.admitted.format.fp8()), role)
             }).collect::<Vec<_>>();
         let refs = inventory.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
         validate_program_inventory(self.admitted.required_names.iter().map(String::as_str), &refs)?;

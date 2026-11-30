@@ -181,7 +181,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     let entries = manifest["programs"].as_array().context("native manifest lacks programs")?;
     let fp8 = input.checkpoint().tensors.iter().any(|t|
         t.meta.name == "model.language_model.layers.0.mlp.gate_proj.weight" && t.meta.dtype == cuteafd_core::DType::F8E4M3);
-    let (target_scratch, norm) = qwen3_5::validate_program_inventory(cfg, entries, prefix, options.dense_qwen_kv, fp8)?;
+    let (target_scratch, norm) = qwen3_5::validate_program_inventory(cfg, entries, prefix, options.dense_qwen_kv.into(), fp8)?;
     let mtp_admission = if options.dense_qwen_mtp {
         use cuteafd_core::{DType, PhysicalKvLayout};
         let mtp_gate = input.checkpoint().tensors.iter()
@@ -193,13 +193,13 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
             ref dtype => anyhow::bail!("unsupported dense MTP projection format {dtype:?}"),
         };
         let mtp_kv = cuteafd_core::GqaRowKvLayout::resolve(options.dense_qwen_draft_kv.format())?;
-        let (mtp_scratch, _) = qwen3_5::validate_program_inventory(cfg, entries, prefix, mtp_kv, mtp_fp8)?;
+        let (mtp_scratch, _) = qwen3_5::validate_program_inventory(cfg, entries, prefix, mtp_kv.into(), mtp_fp8)?;
         let mut bytes = qwen3_5::DrafterBytes::native_mtp(input.checkpoint(), cfg, mtp_kv)?;
         bytes.shared_scratch = mtp_scratch;
-        bytes.native_programs = qwen3_5::native_program_names(prefix, mtp_kv, mtp_fp8);
+        bytes.native_programs = qwen3_5::native_program_names(prefix, mtp_kv.into(), mtp_fp8);
         Some(bytes)
     } else { None };
-    let selected = qwen3_5::native_program_names(prefix, options.dense_qwen_kv, fp8);
+    let selected = qwen3_5::native_program_names(prefix, options.dense_qwen_kv.into(), fp8);
     // Rank one executes only target whole layers. The draft module allowance
     // belongs to rank zero, matching the engine's pre-weight load inventory.
     let mut peer_set = set.clone();

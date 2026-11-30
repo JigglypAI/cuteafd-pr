@@ -408,9 +408,8 @@ pub fn native_program_inventory(fp8: bool) -> Vec<(&'static str, usize)> {
 }
 
 pub fn native_program_name(prefix: &str, op: &str, rows: usize,
-    kv: cuteafd_core::GqaRowKvLayout, fp8: bool) -> String {
-    let suffix = if kv == cuteafd_core::GqaRowKvLayout::Fp8
-        && matches!(op, "attn_post" | "full_gqa") { "_kv_fp8" } else { "" };
+    kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> String {
+    let suffix = if matches!(op, "attn_post" | "full_gqa") { kv.program_suffix() } else { "" };
     // The BF16 projection is row-dynamic, and both step workspaces already
     // charge the maximum scratch. The writer is independent of the projection.
     let rows = if op == "attn_projection" && !fp8 { 4096 } else if op == "attn_post" { 0 } else { rows };
@@ -420,7 +419,7 @@ pub fn native_program_name(prefix: &str, op: &str, rows: usize,
 }
 
 /// Physical export names for the selected checkpoint and record layout.
-pub fn native_program_names(prefix: &str, kv: cuteafd_core::GqaRowKvLayout, fp8: bool) -> Vec<String> {
+pub fn native_program_names(prefix: &str, kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Vec<String> {
     native_program_inventory(fp8).into_iter()
         .map(|(op, rows)| native_program_name(prefix, op, rows, kv, fp8)).collect()
 }
@@ -437,7 +436,7 @@ pub fn validate_projection_format(op: &str, fp8: bool, spec: &NativeProgram) -> 
     Ok(())
 }
 
-pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core::GqaRowKvLayout, spec: &NativeProgram) -> Result<()> {
+pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core::GqaRowServingLayout, spec: &NativeProgram) -> Result<()> {
     if rows > 0 {
         ensure!(spec.capacity_rows as usize >= rows, "{} capacity is smaller than {rows}", spec.name);
         integer(spec, "max_rows", rows)?;
@@ -552,7 +551,7 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram) -> Result<()> {
 /// for both the target model and checkpoint-native MTP so a variant missing from
 /// the manifest or requiring larger shared scratch never passes planning.
 pub fn validate_program_inventory(cfg: &Qwen35Config, entries: &[serde_json::Value], prefix: &str,
-    kv: cuteafd_core::GqaRowKvLayout, fp8: bool) -> Result<(u64, DType)> {
+    kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Result<(u64, DType)> {
     use anyhow::Context;
     let mut scratch = 0u64;
     let mut norm = None;
@@ -644,7 +643,7 @@ mod tests {
 
     #[test]
     fn target_and_mtp_inventory_only_names_their_selected_records() {
-        use cuteafd_core::GqaRowKvLayout::{Bf16, Fp8};
+        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8};
         for prefix in ["qwen35", "qwen38"] {
             let target = native_program_names(prefix, Fp8, true);
             let mtp = native_program_names(prefix, Bf16, false);
@@ -660,8 +659,47 @@ mod tests {
     }
 
     #[test]
+    fn integer_target_inventory_selects_only_exact_record_writer_and_readers() {
+        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8, I8I4, I4};
+        for prefix in ["qwen35", "qwen38"] {
+            for fp8 in [false, true] {
+                let legacy = native_program_names(prefix, Fp8, fp8);
+                for kv in [I8, I8I4, I4] {
+                    let names = native_program_names(prefix, kv, fp8);
+                    assert_eq!(names.len(), legacy.len());
+                    for (actual, old) in names.iter().zip(&legacy) {
+                        if old.contains("_kv_fp8") {
+                            assert_eq!(*actual, old.replace("_kv_fp8", kv.program_suffix()));
+                        } else { assert_eq!(actual, old); }
+                    }
+                    assert!(!names.contains(&native_program_name(prefix, "attn_post", 0, Bf16, fp8)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_integer_reader_geometry_is_record_exact() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout::{Fp8, I8, I8I4, I4};
+        let cfg = cfg();
+        for layout in [I8, I8I4, I4] {
+            let bytes = layout.record_bytes(cfg.kv_heads, cfg.head_dim);
+            let mut spec = NativeProgram { name: native_program_name("qwen35", "full_gqa", 64, layout, false),
+                geometry: serde_json::json!({"max_rows":64,"heads":16,"kv_heads":4,
+                    "head_dim":256,"record_bytes":bytes,"kv_format":layout.to_string(),"indexed":false,
+                    "page_rows":64,"max_splits":1,"causal":true,"empty_rows_zero":true}),
+                capacity_rows:64,pointers:vec![],scalar_kinds:vec![],scratch:Default::default() };
+            validate(&cfg, "full_gqa", 64, layout, &spec)?;
+            assert!(validate(&cfg, "full_gqa", 64, Fp8, &spec).is_err());
+            spec.geometry["record_bytes"] = (bytes+16).into();
+            assert!(validate(&cfg, "full_gqa", 64, layout, &spec).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_fp8_names_and_block_contract_match_offline_and_runtime_admission() -> Result<()> {
-        use cuteafd_core::GqaRowKvLayout::{Bf16, Fp8};
+        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8};
         for rows in [64, 4096] {
             assert_eq!(native_program_name("qwen38", "attn_projection", rows, Fp8, true),
                 format!("qwen38_attn_projection_fp8_m{rows}"));

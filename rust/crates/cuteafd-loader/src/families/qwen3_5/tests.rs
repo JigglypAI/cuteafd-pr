@@ -74,7 +74,7 @@ pub(crate) fn native_planner_fixture() -> (tempfile::TempDir, PlanOptions, crate
         if op == "gdn" { if rows == 64 { pointers.push("replay"); } pointers.push("scratch"); }
         let scalars = match op { "gdn_commit" | "full_gqa" => 3, "gdn" if rows == 64 => 2, _ => 1 };
         let name = crate::placement::families::qwen3_5::native_program_name("qwen35", op, rows,
-            cuteafd_core::GqaRowKvLayout::Bf16, false);
+            cuteafd_core::GqaRowServingLayout::Bf16, false);
         let in_width = if op == "gdn" { 12352 } else { 10240 };
         programs.push(json!({"name":name, "capacity_rows":rows,
             "geometry":{"hidden":4096,"max_rows":rows,"eps":1e-6,"zero_centered":true,

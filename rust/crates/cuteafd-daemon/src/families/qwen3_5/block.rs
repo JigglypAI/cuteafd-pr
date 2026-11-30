@@ -73,7 +73,7 @@ pub(crate) struct Blocks<'p, 'a> {
 impl Blocks<'_, '_> {
     fn launch(&self, op: &str, capacity: Option<usize>, pointers: &[(&str, *mut c_void)], scalars: &[Scalar]) -> Result<()> {
         let prefix = self.admitted.prefix;
-        let name = cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix, op, capacity.unwrap_or(0), self.admitted.kv_format, self.admitted.format.fp8());
+        let name = cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix, op, capacity.unwrap_or(0), self.admitted.kv_format.into(), self.admitted.format.fp8());
         let names: Vec<_> = pointers.iter().map(|&(name, _)| name).collect();
         let values: Vec<_> = pointers.iter().map(|&(_, ptr)| ptr).collect();
         let program = self.programs.program(&name, &names)?;

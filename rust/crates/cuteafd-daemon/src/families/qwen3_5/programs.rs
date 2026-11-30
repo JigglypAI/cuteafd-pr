@@ -25,7 +25,7 @@ fn norm_dtype(spec: &ProgramSpec) -> Result<DType> {
 }
 
 fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core::GqaRowKvLayout, spec: &ProgramSpec) -> Result<()> {
-    cuteafd_loader::placement::families::qwen3_5::validate(cfg, op, rows, format, &native(spec))
+    cuteafd_loader::placement::families::qwen3_5::validate(cfg, op, rows, format.into(), &native(spec))
 }
 
 fn validate_abi(op: &str, rows: usize, spec: &ProgramSpec) -> Result<()> {
@@ -47,7 +47,7 @@ impl DensePrograms {
         let mut norm = None;
         let mut required_names = Vec::new();
         for (op, rows) in cuteafd_loader::placement::families::qwen3_5::native_program_inventory(format.fp8()) {
-            let name = cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix, op, rows, kv_format, format.fp8());
+            let name = cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix, op, rows, kv_format.into(), format.fp8());
             required_names.push(name.clone());
             let spec = programs.spec(&name)?;
             cuteafd_loader::placement::families::qwen3_5::validate_projection_format(op, format.fp8(), &native(spec))?;
