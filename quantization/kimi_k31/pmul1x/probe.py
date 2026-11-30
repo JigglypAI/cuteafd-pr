@@ -4,8 +4,15 @@ source encodes a 128-output slice of one official Kimi MXFP4
 routed projection with a small greedy search. Its residual is diagnostic only.
 release reads one checksum-verified PMUL1x-F16 K2 unit from a v4 release.
 piece reads one routed K2 unit directly from a Campfire encoder piece.
-All three compare against the public kindlingai/exlr8 loader. The input rows are
-Kimi token embeddings sliced to the projection width (arithmetic witnesses).
+All three compare against the public kindlingai/exlr8 loader. Input rows may
+come from a captured routed projection (--activations, --activation-key).
+The default uses embedding slices for arithmetic checks.
+
+Build the host library with g++ -std=c++17 -O2 -shared -fPIC conformance.cpp.
+Build the device library with nvcc -O3 -arch=sm_120 --shared -Xcompiler=-fPIC k2.cu.
+Use -o to place each library in the build cache. Pass its path via --library
+to conformance (CPU) or check (one CUDA device). check --repeat N also times
+N identical projections per graph replay against a resident dense FP32 matrix.
 """
 import argparse
 import ctypes
@@ -67,16 +74,25 @@ def encode_probe(target, ref):
     return words.numpy().astype("<u4").view(np.uint8).reshape(-1, 64)
 
 
-def source_probe(args, ref, weights):
-    p = f"language_model.model.layers.{args.layer}.block_sparse_moe.experts.{args.expert}.{args.proj}"
-    inputs = args.inputs
-    codes = checkpoint_slice(args.snapshot, weights, p + ".weight_packed", slice(128), slice(inputs // 2))
-    scales = checkpoint_slice(args.snapshot, weights, p + ".weight_scale", slice(128), slice(inputs // 32))
-    if codes.shape != (128, inputs // 2) or scales.shape != (128, inputs // 32):
-        raise ValueError("requested slice exceeds source projection")
-    if codes.dtype != torch.uint8 or scales.dtype != torch.uint8 or (scales == 255).any():
-        raise ValueError("expected finite Kimi MXFP4 codes / E8M0 scales")
+def source_weight(args, ref, weights, k, n, input_start, output_start):
+    name = f"language_model.model.layers.{args.layer}.block_sparse_moe.experts.{args.expert}.{args.proj}"
+    rows = slice(output_start, output_start + n)
+    def read(suffix, stride):
+        cols = slice(input_start // stride, (input_start + k) // stride)
+        value = checkpoint_slice(args.snapshot, weights, name + suffix, rows, cols)
+        if value.dtype != torch.uint8 or value.shape != (n, k // stride):
+            raise ValueError("requested slice exceeds Kimi MXFP4 projection")
+        return value
+    codes, scales = read(".weight_packed", 2), read(".weight_scale", 32)
+    if (scales == 255).any():
+        raise ValueError("invalid E8M0 scale")
     w = ref.decode_native(codes, scales, "mxfp4").T.contiguous()
+    identity = dict(tensor=name, revision=KIMI_REVISION, input_start=input_start, output_start=output_start,
+                    source_slice_sha256=hashlib.sha256(codes.numpy().tobytes() + scales.numpy().tobytes()).hexdigest())
+    return w, identity
+
+
+def source_probe(w, ref):
     k, n = w.shape
     # Normalize channels and include both signs in the side vectors. Derive
     # every scale from the source matrix and round it as a stored F16 scale.
@@ -93,10 +109,7 @@ def source_probe(args, ref, weights):
     raw = torch.from_numpy(encode_probe(target, ref))
     grid = ref.decode_tiles(raw, 2, CODEBOOK).reshape(k // 16, n // 16, 16, 16)
     decoded = ref.reconstruct(grid.permute(0, 2, 1, 3).reshape(k, n), su, sv)
-    identity = dict(kind="greedy MXFP4 source slice", tensor=p, revision=KIMI_REVISION,
-                    source_slice_sha256=hashlib.sha256(codes.numpy().tobytes() + scales.numpy().tobytes()).hexdigest(),
-                    relative_weight_error=float((w - decoded).norm() / w.norm()))
-    return raw, su, sv, decoded, identity
+    return raw, su, sv, decoded, dict(kind="greedy MXFP4 source slice")
 
 
 def release_probe(args, ref):
@@ -128,7 +141,7 @@ def release_probe(args, ref):
         su = layer.t["signs.in"] * layer.t[f"k2.{p}.su_block"][e].repeat_interleave(128)
         sv = layer.t[f"k2.{p}.svh"][e, 128*u:128*(u+1)]
     identity = dict(kind="checksum-verified release unit", layer=args.layer, expert=e, unit=u,
-                    projection=p, index_checksum=int(layer.t["k2.checksum"][e, ref.PROJS.index(p), u].item()))
+                    projection=p, index_checksum=int(layer.t["k2.checksum"][e, ref.PROJS.index(p), u].item()) % (1 << 64))
     return raw, su.float(), sv.float(), decoded, identity
 
 
@@ -188,21 +201,40 @@ def prepare(args):
         raise ValueError(f"expected Kimi source snapshot {KIMI_REVISION}")
     ref = load_oracle(args.oracle)
     weights = json.loads((args.snapshot / "model.safetensors.index.json").read_text())["weight_map"]
-    if args.command == "piece":
-        raw, su, sv, w, identity = piece_probe(args, ref)
-    elif args.command == "release":
-        raw, su, sv, w, identity = release_probe(args, ref)
+    start = 0 if args.command == "source" else 128 * args.unit
+    input_start, output_start = (start, 0) if args.proj == "w2" else (0, start)
+    if args.command == "source":
+        source, trace = source_weight(args, ref, weights, args.inputs, 128, 0, 0)
+        raw, su, sv, w, identity = source_probe(source, ref)
     else:
-        raw, su, sv, w, identity = source_probe(args, ref, weights)
-    x = checkpoint_slice(args.snapshot, weights, "language_model.model.embed_tokens.weight",
-                         slice(1, 34), slice(len(su))).float()
+        prepare_unit = piece_probe if args.command == "piece" else release_probe
+        raw, su, sv, w, identity = prepare_unit(args, ref)
+        source, trace = source_weight(args, ref, weights, len(su), len(sv), input_start, output_start)
+    cols = slice(input_start, input_start + len(su))
+    if args.activations is None:
+        x = checkpoint_slice(args.snapshot, weights, "language_model.model.embed_tokens.weight",
+                             slice(1, 34), cols).float()
+        witness = dict(kind="embedding slice", revision=KIMI_REVISION, tokens=[1, 33])
+    else:
+        from safetensors import safe_open
+        with safe_open(args.activations, framework="pt", device="cpu") as f:
+            rows = f.get_slice(args.activation_key)
+            if (len(rows.get_shape()) != 2 or rows.get_dtype() not in ("BF16", "F16", "F32")
+                    or rows.get_shape()[1] != (INTERMEDIATE if args.proj == "w2" else HIDDEN)):
+                raise ValueError("expected floating routed pre-projection rows at full Kimi input width")
+            x = rows[:33, cols].float().contiguous()
+        witness = dict(kind="provided projection input", tensor=args.activation_key, rows=[0, 33])
     if x.shape != (33, len(su)) or not torch.isfinite(x).all():
-        raise ValueError("invalid embedding witness")
+        raise ValueError("invalid projection input rows")
     expected = x @ w
-    if not torch.isfinite(expected).all() or expected.norm() == 0:
+    source_y = x @ source
+    if (not torch.isfinite(expected).all() or not torch.isfinite(source_y).all()
+            or expected.norm() == 0 or source_y.norm() == 0):
         raise ValueError("degenerate projection witness")
-    identity.update(oracle=ORACLE_REVISION, codebook=CODEBOOK, width=2,
-                    embedding_revision=KIMI_REVISION, embedding_tokens=[1, 33],
+    witness["input_sha256"] = hashlib.sha256(x.numpy().tobytes()).hexdigest()
+    identity.update(**trace, oracle=ORACLE_REVISION, codebook=CODEBOOK, width=2, witness=witness,
+                    relative_weight_error=float((w - source).norm() / source.norm()),
+                    relative_witness_output_error=float((expected - source_y).norm() / source_y.norm()),
                     raw_sha256=hashlib.sha256(raw.numpy().tobytes()).hexdigest())
     with args.output.open("xb") as f:
         np.savez(f, raw=raw.numpy(), su=su.numpy(), sv=sv.numpy(), x=x.numpy(),
@@ -312,6 +344,8 @@ def main():
         p = commands.add_parser(name)
         p.add_argument("--oracle", required=True, type=Path)
         p.add_argument("--snapshot", required=True, type=Path)
+        p.add_argument("--activations", type=Path, help="captured rows for this routed expert and projection")
+        p.add_argument("--activation-key", default="x", help="safetensors key for [rows, full projection input]")
         p.add_argument("--layer", type=int, default=1)
         p.add_argument("--expert", type=int, default=0)
         p.add_argument("--proj", choices=("w1", "w2", "w3"), default="w1")
