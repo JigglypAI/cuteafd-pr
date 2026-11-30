@@ -108,6 +108,55 @@ struct KernelNodeParams {
     ctx: *mut c_void,
 }
 
+/// Storage for `CUkernelNodeAttrValue`, a 64-byte union that can hold pointers,
+/// so the driver may write it with 8-byte accesses.
+#[repr(C, align(8))]
+struct AttributeValue([u8; 64]);
+
+/// `CUgraphEdgeData` is eight single-byte fields.
+type EdgeData = [u8; 8];
+
+type GetEdges = unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void,
+    *mut EdgeData, *mut usize) -> i32;
+
+// Every value passed to the driver, as a C++ compiler lays it out from
+// cuda.h in CUDA 13.2 (CUDA_VERSION 13020). Enums are C ints.
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<AttributeValue>() == 64 && align_of::<AttributeValue>() == 8);
+    assert!(size_of::<EdgeData>() == 8 && align_of::<EdgeData>() == 1);
+    assert!(size_of::<KernelNodeParams>() == 72 && align_of::<KernelNodeParams>() == 8);
+    assert!(offset_of!(KernelNodeParams, func) == 0 && offset_of!(KernelNodeParams, grid) == 8
+        && offset_of!(KernelNodeParams, block) == 20 && offset_of!(KernelNodeParams, shared) == 32
+        && offset_of!(KernelNodeParams, params) == 40 && offset_of!(KernelNodeParams, extra) == 48
+        && offset_of!(KernelNodeParams, kern) == 56 && offset_of!(KernelNodeParams, ctx) == 64);
+    assert!(size_of::<i32>() == 4 && align_of::<i32>() == 4);
+    assert!(size_of::<u64>() == 8 && align_of::<u64>() == 8);
+    assert!(size_of::<usize>() == 8 && align_of::<usize>() == 8);
+    assert!(size_of::<*mut c_void>() == 8 && align_of::<*mut c_void>() == 8);
+};
+
+/// Counts the edges, then reads them, and refuses a count that changed between
+/// the two calls.
+///
+/// # Safety
+/// `get` follows `cuGraphGetEdges_v2`, and `graph` is valid for it.
+unsafe fn read_edges(get: GetEdges, graph: *mut c_void)
+    -> Result<(Vec<*mut c_void>, Vec<*mut c_void>, Vec<EdgeData>)> {
+    let check = |status: i32| { ensure!(status == 0, "cuGraphGetEdges returned CUresult {status}"); Ok(()) };
+    let mut count = 0;
+    // SAFETY: null arrays ask only for the count.
+    check(unsafe { get(graph, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut count) })?;
+    let (mut from, mut to, mut data) = (vec![std::ptr::null_mut(); count],
+        vec![std::ptr::null_mut(); count], vec![[0u8; 8]; count]);
+    if count > 0 {
+        // SAFETY: each array holds `count` entries, the capacity passed in.
+        check(unsafe { get(graph, from.as_mut_ptr(), to.as_mut_ptr(), data.as_mut_ptr(), &mut count) })?;
+    }
+    ensure!(count == data.len(), "graph edge count changed while it was read");
+    Ok((from, to, data))
+}
+
 impl CaptureInspector {
     pub fn new() -> Result<Self> {
         // SAFETY: loads the driver already mapped by the CUDA runtime.
@@ -119,15 +168,13 @@ impl CaptureInspector {
     /// touches its capture while this runs.
     pub unsafe fn capturing(&self, stream: *mut c_void) -> Result<CapturedGraph> {
         type Info = unsafe extern "C" fn(*mut c_void, *mut i32, *mut u64, *mut *mut c_void,
-            *mut *const *mut c_void, *mut *const [u8; 8], *mut usize) -> i32;
+            *mut *const *mut c_void, *mut *const EdgeData, *mut usize) -> i32;
         type Nodes = unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut usize) -> i32;
-        type Edges = unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void,
-            *mut [u8; 8], *mut usize) -> i32;
         type Kind = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
         type Params = unsafe extern "C" fn(*mut c_void, *mut KernelNodeParams) -> i32;
         type Count = unsafe extern "C" fn(*mut c_void, *mut usize) -> i32;
         type Layout = unsafe extern "C" fn(*mut c_void, usize, *mut usize, *mut usize) -> i32;
-        type Attribute = unsafe extern "C" fn(*mut c_void, i32, *mut [u8; 64]) -> i32;
+        type Attribute = unsafe extern "C" fn(*mut c_void, i32, *mut AttributeValue) -> i32;
         let check = |name: &str, status: i32| { ensure!(status == 0, "{name} returned CUresult {status}"); Ok(()) };
         // SAFETY: each symbol uses the signature CUDA 13 declares in cuda.h. The
         // capture's graph and nodes stay live until the caller ends capture, and
@@ -172,23 +219,14 @@ impl CaptureInspector {
                 }).collect::<Result<Vec<_>>>()?;
                 // Every launch attribute ID in CUDA 13.2; ones a node cannot hold report an error.
                 let attributes = (1..=18).map(|id| {
-                    let mut value = [0; 64];
+                    let mut value = AttributeValue([0; 64]);
                     let status = attribute(node, id, &mut value);
-                    (id, status, if status == 0 { value } else { [0; 64] })
+                    (id, status, if status == 0 { value.0 } else { [0; 64] })
                 }).collect();
                 kernels.push(KernelNode { function: raw.func as usize, grid: raw.grid, block: raw.block,
                     dynamic_shared_bytes: raw.shared, context: raw.ctx as usize, parameters, attributes });
             }
-            let get_edges = self.driver.get::<Edges>(b"cuGraphGetEdges_v2\0")?;
-            let mut count = 0;
-            check("cuGraphGetEdges", get_edges(graph, std::ptr::null_mut(), std::ptr::null_mut(),
-                std::ptr::null_mut(), &mut count))?;
-            let (mut from, mut to, mut data) = (vec![std::ptr::null_mut(); count],
-                vec![std::ptr::null_mut(); count], vec![[0u8; 8]; count]);
-            if count > 0 {
-                check("cuGraphGetEdges", get_edges(graph, from.as_mut_ptr(), to.as_mut_ptr(),
-                    data.as_mut_ptr(), &mut count))?;
-            }
+            let (from, to, data) = read_edges(*self.driver.get::<GetEdges>(b"cuGraphGetEdges_v2\0")?, graph)?;
             let index = |node: *mut c_void| nodes.iter().position(|&other| other == node)
                 .ok_or_else(|| anyhow::anyhow!("edge endpoint is not a graph node"));
             let mut edges = from.into_iter().zip(to).zip(data)
@@ -197,5 +235,54 @@ impl CaptureInspector {
             edges.sort_unstable();
             Ok(CapturedGraph { kernels, edges })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! { static COUNTS: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) }; }
+
+    /// Follows `cuGraphGetEdges`: reports the first count to a null query and
+    /// the second to a read, never writing past the caller's capacity.
+    unsafe extern "C" fn edges(_: *mut c_void, from: *mut *mut c_void, to: *mut *mut c_void,
+        data: *mut EdgeData, count: *mut usize) -> i32 {
+        let (first, second, calls) = COUNTS.get();
+        COUNTS.set((first, second, calls + 1));
+        // SAFETY: the caller passes null arrays, or arrays of `*count` entries.
+        unsafe {
+            if from.is_null() { *count = first; return 0; }
+            for index in 0..second.min(*count) {
+                *from.add(index) = (index + 1) as *mut c_void;
+                *to.add(index) = (index + 2) as *mut c_void;
+                *data.add(index) = [index as u8; 8];
+            }
+            *count = second;
+        }
+        0
+    }
+
+    #[test]
+    fn edge_read_refuses_a_count_that_changed() -> Result<()> {
+        for (first, second) in [(2, 1), (2, 3), (1, 0)] {
+            COUNTS.set((first, second, 0));
+            // SAFETY: the fake follows the driver's array contract and ignores the graph.
+            let error = unsafe { read_edges(edges, std::ptr::null_mut()) }.err();
+            assert_eq!(error.expect("a changed count must be refused").to_string(),
+                "graph edge count changed while it was read", "{first} then {second}");
+            assert_eq!(COUNTS.get().2, 2);
+        }
+        COUNTS.set((2, 2, 0));
+        // SAFETY: as above.
+        let (from, to, data) = unsafe { read_edges(edges, std::ptr::null_mut())? };
+        assert_eq!((from, to), (vec![1 as *mut c_void, 2 as *mut c_void], vec![2 as *mut c_void, 3 as *mut c_void]));
+        assert_eq!(data, [[0; 8], [1; 8]]);
+        COUNTS.set((0, 9, 0));
+        // SAFETY: as above. No edges means there is no second query to compare.
+        assert!(unsafe { read_edges(edges, std::ptr::null_mut())? }.2.is_empty());
+        assert_eq!(COUNTS.get().2, 1);
+        Ok(())
     }
 }

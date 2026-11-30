@@ -153,9 +153,9 @@ fn check_signature_matches_graph(name: &str, signature: &[u64], graph: &Captured
 fn describe(name: &str, graph: &CapturedGraph) {
     for (index, node) in graph.kernels.iter().enumerate() {
         let readable: Vec<_> = node.attributes.iter().filter(|(_, status, _)| *status == 0).map(|(id, ..)| *id).collect();
-        println!("{name}: node {index} function={:#x} grid={:?} block={:?} dynamic_shared={} context={:#x} argument_layout={:?} readable_attributes={readable:?}",
+        println!("{name}: node {index} function={:#x} grid={:?} block={:?} dynamic_shared={} context={:#x} argument_layout={:?} readable_attributes={readable:?} attributes={}",
             node.function, node.grid, node.block, node.dynamic_shared_bytes, node.context,
-            node.parameters.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>());
+            node.parameters.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>(), attributes(node));
         assert!(!readable.is_empty(), "{name}: node {index} exposes no launch attribute, so comparing them proves nothing");
     }
     println!("{name}: edges={:?}", graph.edges);
@@ -359,4 +359,12 @@ fn same_shape_graphs_with_different_functions_never_donate() -> Result<()> {
     println!("information only: a direct driver update of A's graph to B's function returned {direct:?}");
     println!("all signature and donor checks passed");
     Ok(())
+}
+
+/// Every attribute as `id:status:value`, with trailing zero bytes left out.
+fn attributes(node: &cuteafd_ffi::test_support::KernelNode) -> String {
+    node.attributes.iter().map(|(id, status, value)| {
+        let used = value.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
+        format!("{id}:{status}:{}", value[..used].iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+    }).collect::<Vec<_>>().join(",")
 }
