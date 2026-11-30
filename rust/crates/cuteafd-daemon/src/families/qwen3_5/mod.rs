@@ -218,12 +218,12 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             .map(std::rc::Rc::new)).transpose()?;
         let draft = mtp.iter().map(|mtp| crate::shared::golden_kv::owner(
             0, "mtp", 0, "whole", mtp.draft_records())).collect();
-        crate::shared::golden_kv::emit(&engine.borrow().golden_kv_records(draft))?;
+        crate::shared::golden_kv::emit(&engine.borrow().golden_kv_records(draft), cfg.vocab)?;
         return serve::packed_check(&engine, &library, &tokens, members, args.prefill_packing,
             packed_windows.as_deref(), &precision, mtp);
     }
     let kv_records = engine.borrow().golden_kv_records(vec![]);
-    crate::shared::golden_kv::emit(&kv_records)?;
+    crate::shared::golden_kv::emit(&kv_records, cfg.vocab)?;
     if args.prefix_check { engine::prefix::check(&engine, &tokens)?; }
     let mut engine = engine.into_inner();
     if let Some(window) = graph_window {

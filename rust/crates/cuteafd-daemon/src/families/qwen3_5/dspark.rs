@@ -199,7 +199,7 @@ pub(super) fn spec_decode<'a>(args: &GoldenArgs, library: &'a NativeLibrary, pro
     let drafter = load_drafter(&engine, programs, snapshot, 1, mask, args.draft_kv_cache)?;
     let kv_records = engine.golden_kv_records(drafter.golden_owners());
     ensure!(plain_records["target"] == kv_records["target"], "dense plain and speculative passes used different target KV owners");
-    crate::shared::golden_kv::emit(&kv_records)?;
+    crate::shared::golden_kv::emit(&kv_records, cfg.vocab)?;
     drafter.prepare_workspace()?;
     let mut last = vec![];
     let mut position = 0;

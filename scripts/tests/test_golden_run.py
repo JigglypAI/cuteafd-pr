@@ -2280,7 +2280,7 @@ def native_record_pair(tmp_path, monkeypatch):
         folder.mkdir(parents=True)
         (folder/'logits-sha256.json').write_text('{"plain-width":"same-actual-digest"}')
         (folder/'tokens.bin').write_bytes(bytes([1,0,0,0,5,0,0,0]))
-        (folder/'kv-records.json').write_text(json.dumps({'kv_records':record}))
+        (folder/'kv-records.json').write_text(json.dumps({'kv_records':record, 'vocab':8}))
         (folder/'log').write_text('golden kv_records ' + json.dumps(record) + '\n')
         cli = ['inkling2-mini-golden', '--snapshot', '/weights/pin', '--gqa-kv-cache', 'fp8' if name == 'a' else 'i8:i4']
         receipt = dict(mode='golden', arm=name, repeat=1, exit=0, source_dirty=False,
@@ -2321,7 +2321,7 @@ def test_native_records_reject_role_drift_or_unknown(tmp_path, monkeypatch, fiel
         record[field] = change
     # Even coordinated drift in both producer receipts must fail the external expectation.
     folder = tmp_path/'b/r1'
-    (folder/'kv-records.json').write_text(json.dumps({'kv_records':record}))
+    (folder/'kv-records.json').write_text(json.dumps({'kv_records':record, 'vocab':8}))
     (folder/'log').write_text('golden kv_records ' + json.dumps(record) + '\n')
     assert 'error' in check_native_pair(state)
 
@@ -2336,14 +2336,14 @@ def test_native_records_reject_ambiguous_arms_and_run_drift(tmp_path, monkeypatc
     if case in ('swapped','both-a','both-b'):
         for name, source in zip(('a','b'), {'swapped':('b','a'), 'both-a':('a','a'), 'both-b':('b','b')}[case]):
             dest = tmp_path/name/'r1'
-            (dest/'kv-records.json').write_text(json.dumps({'kv_records':expected[source]}))
+            (dest/'kv-records.json').write_text(json.dumps({'kv_records':expected[source], 'vocab':8}))
             (dest/'log').write_text('golden kv_records ' + json.dumps(expected[source]) + '\n')
     elif case == 'missing-file':
         file.unlink()
     elif case == 'missing-object':
         file.write_text('{}')
     elif case == 'duplicate-key':
-        file.write_text('{"kv_records":null,"kv_records":'+json.dumps(expected['b'])+'}')
+        file.write_text('{"vocab":8,"kv_records":null,"kv_records":'+json.dumps(expected['b'])+'}')
     elif case in ('missing-header','two-headers'):
         f = folder/'log'
         f.write_text('' if case == 'missing-header' else f.read_text()*2)
@@ -2494,7 +2494,7 @@ def test_native_records_compare_each_local_owner(tmp_path, monkeypatch, case):
     elif case == 'wrong-draft':
         actual['draft'][0]['record'] = 'recurrent:gqa_planes-fp8-v1[4x128]'
     folder = tmp_path/'b/r1'
-    (folder/'kv-records.json').write_text(json.dumps({'kv_records':actual}))
+    (folder/'kv-records.json').write_text(json.dumps({'kv_records':actual, 'vocab':8}))
     (folder/'log').write_text('golden kv_records '+json.dumps(actual)+'\n')
     assert 'error' in check_native_pair(state)
 
@@ -2556,7 +2556,7 @@ def test_native_pair_separate_receipts(tmp_path, monkeypatch, case):
     expected, state = native_record_pair(tmp_path, monkeypatch)
     b = tmp_path/'b/r1'
     if case == 'sidecar-only':
-        (b/'kv-records.json').write_text(json.dumps({'kv_records':expected['a']}))
+        (b/'kv-records.json').write_text(json.dumps({'kv_records':expected['a'], 'vocab':8}))
     elif case == 'header-only':
         (b/'log').write_text('golden kv_records '+json.dumps(expected['a'])+'\n')
     elif case == 'auxiliary-only':
@@ -2758,3 +2758,45 @@ def test_native_records_bind_actual_row_outputs_to_prompt(tmp_path, monkeypatch,
         # Exercise just provenance; the numeric reader has its own real safetensors tests.
         proofs = golden.golden_kv_records.check_pair(tmp_path,'a','b',1,expected,8,files)
         assert 'one/manifest.jsonl' in proofs['a']
+
+@pytest.mark.parametrize('arms,value,reason', [
+    (('a',), None, 'missing or invalid native vocabulary'),
+    (('b',), True, 'missing or invalid native vocabulary'),
+    (('a','b'), 0, 'missing or invalid native vocabulary'),
+    (('b',), 9, 'native vocabulary differs from comparison width'),
+    (('a','b'), 9, 'native vocabulary differs from comparison width'),
+])
+def test_native_pair_requires_each_producers_vocabulary(tmp_path, monkeypatch, arms, value, reason):
+    _, state = native_record_pair(tmp_path, monkeypatch)
+    assert check_native_pair(state)['byte_identical']
+    receipt = tmp_path/'kv-record-pair-a-b-r1.json'
+    assert json.loads(receipt.read_bytes())['vocab'] == 8
+    for arm in arms:
+        path = tmp_path/arm/'r1/kv-records.json'
+        data = json.loads(path.read_bytes())
+        if value is None:
+            del data['vocab']
+        else:
+            data['vocab'] = value
+        path.write_text(json.dumps(data))
+    assert check_native_pair(state)['error'] == f'{arms[0]}: {reason}'
+    assert not receipt.exists()
+
+
+def test_native_pair_refuses_correct_length_different_valid_tokens(tmp_path, monkeypatch):
+    _, state = native_record_pair(tmp_path, monkeypatch)
+    (tmp_path/'b/r1/tokens.bin').write_bytes(struct.pack('<II', 1, 6))
+    assert check_native_pair(state)['error'] == "a:b: native golden inputs differ outside expected KV records: ['tokens']"
+    assert not (tmp_path/'kv-record-pair-a-b-r1.json').exists()
+
+
+def test_native_pair_metric_only_produces_no_identity_receipt(tmp_path, monkeypatch):
+    _, state = native_record_pair(tmp_path, monkeypatch)
+    del state['expected_kv_records']
+    for arm in ('a','b'):
+        (tmp_path/arm/'r1/kv-records.json').unlink()
+        (tmp_path/arm/'r1/tokens.bin').unlink()
+    metrics = check_native_pair(state)
+    assert metrics['byte_identical']
+    assert not any('kv' in key for key in metrics)
+    assert not list(tmp_path.glob('kv-record-pair-*.json'))

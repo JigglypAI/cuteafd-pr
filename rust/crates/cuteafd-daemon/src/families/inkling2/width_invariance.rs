@@ -486,7 +486,7 @@ pub(crate) fn run(args:&mut GoldenArgs)->Result<()>{
         onboard:args.rtx_expert_layers.resolve(cfg.layers),prefix:&args.prefix,
         resident_weights:crate::shared::memory::budget::resident_weight_limit(),expert_usage:false,vision:&vision,decode_graphs:true})?;
     let kv_records = golden_kv_records(&execution);
-    crate::shared::golden_kv::emit(&kv_records)?;
+    crate::shared::golden_kv::emit(&kv_records, cfg.unpadded_vocab_size)?;
     ensure!(inputs.prefix_mark_slots>0,"width oracle has no admitted target mark");
     if args.wide_batch {
         return wide_batch_oracle(&mut execution, &inputs, &admitted, &tokens, args);

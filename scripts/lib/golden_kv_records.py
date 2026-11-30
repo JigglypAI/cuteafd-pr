@@ -131,6 +131,13 @@ def arm_inputs(directory, arm, repeat, expected, allowed, vocab, outputs):
     actual = read_json(directory / 'kv-records.json')
     if not isinstance(actual, dict) or validate(actual.get('kv_records')) != expected:
         raise ValueError(f'{arm}: actual native KV records differ from preregistration')
+    # This is the native producer's actual row width (unpadded on Inkling).
+    # The expected width is how the comparison tool will interpret each row.
+    produced_vocab = actual.get('vocab')
+    if type(produced_vocab) is not int or produced_vocab <= 0:
+        raise ValueError(f'{arm}: missing or invalid native vocabulary')
+    if type(vocab) is not int or vocab != produced_vocab:
+        raise ValueError(f'{arm}: native vocabulary differs from comparison width')
     headers = []
     log_hash = hashlib.sha256()
     with (directory / 'log').open('rb') as log:

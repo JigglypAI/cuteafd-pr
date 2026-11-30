@@ -664,7 +664,7 @@ pub(crate) fn oracle<'a>(args: &super::super::GoldenArgs, library: &'a NativeLib
     let input = Allocation::new(engine.stream.device, HEAD_ROWS * width, Tag::workspace("qwen35/mtp-oracle"))?;
     let mut mtp = Mtp::load(&engine, &reader, format, admitted, fixed)?;
     let draft = crate::shared::golden_kv::owner(0, "mtp", 0, "whole", mtp.draft_records());
-    crate::shared::golden_kv::emit(&engine.golden_kv_records(vec![draft]))?;
+    crate::shared::golden_kv::emit(&engine.golden_kv_records(vec![draft]), cfg.vocab)?;
     mtp.pool.admit(mtp.binding, rows, HEAD_ROWS)?;
     let (mut hidden_cos, mut logit_cos, mut agree, mut nll) = (Vec::new(), Vec::new(), 0usize, 0.);
     for first in (0..rows).step_by(HEAD_ROWS) {

@@ -65,7 +65,7 @@ fn manifest(source: &str, target: Vec<Owner>, swa: Vec<Owner>, draft: Vec<Owner>
 }
 
 /// One machine-readable runtime header per invocation, including stdout-only diagnostics.
-pub(crate) fn emit(records: &Value) -> anyhow::Result<()> {
+pub(crate) fn emit(records: &Value, vocab: usize) -> anyhow::Result<()> {
     println!("golden kv_records {records}");
     if let Some(directory) = std::env::var_os("CUTEAFD_GOLDEN_OUT") {
         // The harness supplies a fresh arm/repeat directory. Reject an ambiguous second producer.
@@ -74,7 +74,7 @@ pub(crate) fn emit(records: &Value) -> anyhow::Result<()> {
             .write(true)
             .create_new(true)
             .open(path)?;
-        serde_json::to_writer(file, &json!({"kv_records": records}))?;
+        serde_json::to_writer(file, &json!({"kv_records": records, "vocab": vocab}))?;
     }
     Ok(())
 }

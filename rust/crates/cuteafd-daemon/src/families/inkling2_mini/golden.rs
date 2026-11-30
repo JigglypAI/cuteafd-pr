@@ -212,7 +212,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let (target, swa) = cache_records(&execution.requests.cache.layout, &cfg);
     let draft = execution.draft.iter().flat_map(|binding| binding.golden_owners()).collect();
     let kv_records = crate::shared::golden_kv::records(target, swa, draft);
-    crate::shared::golden_kv::emit(&kv_records)?;
+    crate::shared::golden_kv::emit(&kv_records, cfg.text.unpadded_vocab_size)?;
     if let Some(oracle) = &args.draft_oracle {
         let binding = execution.draft.as_ref().ok_or_else(|| anyhow::anyhow!("Mini draft oracle missing body"))?;
         let embed = execution.target.operand("model.llm.embed.weight")?.buffer;

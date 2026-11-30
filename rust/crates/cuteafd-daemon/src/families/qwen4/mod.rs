@@ -887,7 +887,7 @@ fn golden(mut args: GoldenArgs) -> Result<()> {
     }
     let opened = open(&args.engine)?;
     opened.with_engine(&args.engine, |engine| {
-        crate::shared::golden_kv::emit(&engine.golden_kv_records())?;
+        crate::shared::golden_kv::emit(&engine.golden_kv_records(), opened.cfg.vocab_size)?;
         if args.replay_check {
             let bytes = std::fs::read(args.golden.join("tokens.bin"))?;
             ensure!(!bytes.is_empty() && bytes.len() % 4 == 0, "invalid replay-check token payload");

@@ -496,7 +496,7 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
         msa_owners(rank, bank.layers.clone(), bank.layout, split)).collect();
     let draft = owners.storage.draft_prefix.iter().flat_map(|draft| draft.drafter.golden_owners()).collect();
     let kv_records = crate::shared::golden_kv::records(target, vec![], draft);
-    crate::shared::golden_kv::emit(&kv_records)?;
+    crate::shared::golden_kv::emit(&kv_records, cfg.vocab_size)?;
     let provenance = serde_json::json!({"family":"minimax_m3", "kv_records":kv_records, "snapshot":view.snapshot(),
         "reference_manifest_sha256":fidelity_dataset::MINIMAX_M3_MANIFEST_SHA256,
         "native_lib":args.native_lib,"manifest_sha256":digest(&std::fs::read(&args.manifest)?),
@@ -631,7 +631,7 @@ fn score<'a>(args: &GoldenArgs, view: &CheckpointView, cfg: &MiniMaxM3Config,
     std::fs::create_dir(&args.save_logits)?;
     let target = msa_owners(0, 0..cache.layout.layers as usize, cache.layout, "whole");
     let kv_records = crate::shared::golden_kv::records(target, vec![], vec![]);
-    crate::shared::golden_kv::emit(&kv_records)?;
+    crate::shared::golden_kv::emit(&kv_records, cfg.vocab_size)?;
     let provenance = serde_json::json!({"family":"minimax_m3", "kv_records":kv_records, "snapshot":view.snapshot(),
         "reference_manifest_sha256":fidelity_dataset::MINIMAX_M3_MANIFEST_SHA256,
         "native_lib":args.native_lib,"manifest_sha256":digest(&std::fs::read(&args.manifest)?),

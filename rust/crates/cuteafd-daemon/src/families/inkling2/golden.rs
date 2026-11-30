@@ -215,7 +215,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let owner = UnitOwner::new(Rc::clone(&stream), unit_layout)?;
     let (target, swa) = unit_records(&owner.layout, &cfg);
     let kv_records = crate::shared::golden_kv::records(target, swa, vec![]);
-    crate::shared::golden_kv::emit(&kv_records)?;
+    crate::shared::golden_kv::emit(&kv_records, cfg.unpadded_vocab_size)?;
     let weights = TargetWeights::load(device, &checkpoint, &target_layout)?;
     kernels.bind_compact(&programs, Rc::clone(&stream), &target_layout, rows, rows, fp8_bytes)?;
     let head = Head::new(Rc::clone(&stream), &cfg, rows, target_layout.stored_head())?;

@@ -1906,9 +1906,9 @@ def compare_pairs(state, pairs, repeats):
                                for path in paths]
                     if not outputs:
                         raise ValueError('native KV pair has no reportable output')
-                    files = golden_kv_records.check_pair(state['root'], a, b, repeat, expected, state['vocab'], outputs)
+                    files = golden_kv_records.check_pair(state['root'], a, b, repeat, expected, state.get('vocab'), outputs)
                     receipt.write_text(json.dumps(dict(repeat=repeat, baseline=a, candidate=b,
-                        declaration_file_sha256=raw_hash, declaration_sha256=hashes, producer_file_sha256=files,
+                        vocab=state['vocab'], declaration_file_sha256=raw_hash, declaration_sha256=hashes, producer_file_sha256=files,
                         matched_records={arm:expected[arm] for arm in (a,b)}), indent=2) + '\n')
                 except (ValueError, OSError) as error:
                     results.append(dict(a=a, b=b, repeat=repeat, file='kv-records.json', error=str(error)))
@@ -2336,6 +2336,7 @@ def main(argv=None):
                 raise ValueError('KV record pairing needs native coordinator goldens and read-only fixtures')
             declaration_bytes = args.expect_kv_records.read_bytes()
             expected = golden_kv_records.expectations(declaration_bytes, arms, pairs)
+            state['vocab_source'] = '--vocab' if args.vocab else str(Path(state['snapshot']) / 'config.json')
             state['expected_kv_file_sha256'] = hashlib.sha256(declaration_bytes).hexdigest()
             state['expected_kv_records'] = expected
             state['expected_kv_sha256'] = {arm: golden_kv_records.declaration_hash(record) for arm, record in expected.items()}
