@@ -1,0 +1,350 @@
+"""Prepare a K2 probe on CPU, or run its native single-device projection.
+
+source encodes a 128-output slice of one official Kimi MXFP4
+routed projection with a small greedy search. Its residual is diagnostic only.
+release reads one checksum-verified PMUL1x-F16 K2 unit from a v4 release.
+piece reads one routed K2 unit directly from a Campfire encoder piece.
+All three compare against the public kindlingai/exlr8 loader. The input rows are
+Kimi token embeddings sliced to the projection width (arithmetic witnesses).
+"""
+import argparse
+import ctypes
+import hashlib
+import importlib.util
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import torch
+
+
+CODEBOOK = "pmul1x-f16"
+ORACLE_REVISION = "94f7b9e887f505b40afa16499cab475ad9ad99da"
+KIMI_REVISION = "6d0a0202956796543364d666ab19c6ad1a494ee1"
+HIDDEN, INTERMEDIATE, EXPERTS = 3584, 3072, 896
+
+
+def load_oracle(root):
+    import subprocess
+
+    revision = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
+    if revision != ORACLE_REVISION or subprocess.run(
+        ["git", "-C", root, "diff", "--quiet", "HEAD", "--", "loader/exlr8.py"]
+    ).returncode:
+        raise ValueError(f"expected unmodified public EXLR8 loader at {ORACLE_REVISION}")
+    spec = importlib.util.spec_from_file_location("exlr8_oracle", root / "loader/exlr8.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def checkpoint_slice(snapshot, weights, name, rows, columns):
+    from safetensors import safe_open
+
+    with safe_open(snapshot / weights[name], framework="pt", device="cpu") as shard:
+        return shard.get_slice(name)[rows, columns].contiguous()
+
+
+def encode_probe(target, ref):
+    # Greedy fixture search only. Tail-biting decode defines the final weights,
+    # including the first four pair windows that take history from the ring end.
+    k, n = target.shape
+    tiles = target.reshape(k // 16, 16, n // 16, 16).permute(0, 2, 1, 3).reshape(-1, 256)
+    pairs = tiles[:, ref.tile_perm()].reshape(-1, 128, 2)
+    table = ref.codebook(torch.arange(1 << 20), CODEBOOK)
+    states = torch.zeros(len(tiles), dtype=torch.long)
+    steps = torch.arange(16)
+    symbols = torch.empty(len(tiles), 128, dtype=torch.long)
+    for _ in range(2):
+        for pair in range(128):
+            candidates = ((states[:, None] << 4) & 0xfffff) | steps
+            error = (table[candidates] - pairs[:, pair, None]).square().sum(-1)
+            symbols[:, pair] = error.argmin(-1)
+            states = ((states << 4) & 0xfffff) | symbols[:, pair]
+    # Eight MSB-first nibbles per little-endian 32-bit word.
+    words = (symbols.reshape(-1, 16, 8) << torch.arange(28, -1, -4)).sum(-1)
+    return words.numpy().astype("<u4").view(np.uint8).reshape(-1, 64)
+
+
+def source_probe(args, ref, weights):
+    p = f"language_model.model.layers.{args.layer}.block_sparse_moe.experts.{args.expert}.{args.proj}"
+    inputs = args.inputs
+    codes = checkpoint_slice(args.snapshot, weights, p + ".weight_packed", slice(128), slice(inputs // 2))
+    scales = checkpoint_slice(args.snapshot, weights, p + ".weight_scale", slice(128), slice(inputs // 32))
+    if codes.shape != (128, inputs // 2) or scales.shape != (128, inputs // 32):
+        raise ValueError("requested slice exceeds source projection")
+    if codes.dtype != torch.uint8 or scales.dtype != torch.uint8 or (scales == 255).any():
+        raise ValueError("expected finite Kimi MXFP4 codes / E8M0 scales")
+    w = ref.decode_native(codes, scales, "mxfp4").T.contiguous()
+    k, n = w.shape
+    # Normalize channels and include both signs in the side vectors. Derive
+    # every scale from the source matrix and round it as a stored F16 scale.
+    su = (w.square().mean(1).sqrt().reshape(-1, 128).mean(1).repeat_interleave(128)
+          * torch.where(w.sum(1) < 0, -1, 1)).half().float()
+    if (su == 0).any():
+        raise ValueError("zero input scale")
+    normalized = w / su[:, None]
+    sv = (normalized.square().mean(0).sqrt() * torch.where(w.sum(0) < 0, -1, 1)).half().float()
+    if (sv == 0).any():
+        raise ValueError("zero output scale")
+    h = ref.hadamard()
+    target = (h @ (normalized / sv).reshape(-1, 128, n)).reshape(k, n) @ h
+    raw = torch.from_numpy(encode_probe(target, ref))
+    grid = ref.decode_tiles(raw, 2, CODEBOOK).reshape(k // 16, n // 16, 16, 16)
+    decoded = ref.reconstruct(grid.permute(0, 2, 1, 3).reshape(k, n), su, sv)
+    identity = dict(kind="greedy MXFP4 source slice", tensor=p, revision=KIMI_REVISION,
+                    source_slice_sha256=hashlib.sha256(codes.numpy().tobytes() + scales.numpy().tobytes()).hexdigest(),
+                    relative_weight_error=float((w - decoded).norm() / w.norm()))
+    return raw, su, sv, decoded, identity
+
+
+def release_probe(args, ref):
+    layer = ref.ExpertLayer(str(args.release), args.layer, "cpu")
+    if (layer.H, layer.U * 128, layer.E) != (HIDDEN, INTERMEDIATE, EXPERTS):
+        raise ValueError("unexpected Kimi routed expert geometry")
+    if layer.index.meta.get("layer") != str(args.layer):
+        raise ValueError("requested layer differs from release metadata")
+    if not 0 <= args.unit < layer.U or not 0 <= args.expert < layer.E:
+        raise ValueError("expert/unit outside release")
+    f, book, mix = layer.trellis_file(2)
+    if mix:
+        book = mix["names"][int(mix[""][args.expert])]
+    if f.meta["format"] != "exlr8-v4" or book != CODEBOOK:
+        raise ValueError(f"expected exlr8-v4 {CODEBOOK}, found {f.meta['format']} {book}")
+    p = {"w1": "gate", "w3": "up", "w2": "down"}[args.proj]
+    e, u, h = args.expert, args.unit, layer.H
+    decoded = layer.half(e, p, u, 2, verify=True)
+    if not torch.isfinite(decoded).all():
+        raise ValueError("non-finite decoded release weights")
+    off, size = layer.t["k2.index"][e, ref.PROJS.index(p), u].tolist()
+    raw = f.read(off, size).reshape(-1, 64)
+    if p == "down":
+        # Release units order tiles by output block, input tile, output tile.
+        raw = raw.reshape(h // 128, 8, 8, 64).permute(1, 0, 2, 3).contiguous().reshape(-1, 64)
+        su = layer.t["k2.down.suh"][e, 128*u:128*(u+1)]
+        sv = layer.t["signs.out"] * layer.t["k2.down.sv_block"][e].repeat_interleave(128)
+    else:
+        su = layer.t["signs.in"] * layer.t[f"k2.{p}.su_block"][e].repeat_interleave(128)
+        sv = layer.t[f"k2.{p}.svh"][e, 128*u:128*(u+1)]
+    identity = dict(kind="checksum-verified release unit", layer=args.layer, expert=e, unit=u,
+                    projection=p, index_checksum=int(layer.t["k2.checksum"][e, ref.PROJS.index(p), u].item()))
+    return raw, su.float(), sv.float(), decoded, identity
+
+
+def piece_probe(args, ref):
+    from safetensors import safe_open
+
+    # Campfire's public job identity binds its Moonshot source revision.
+    weights_id = "fd60deec1f24953995872744cf085c3cdae261e73fd203046e5f74f6ee9d9c79"
+    p = {"w1": "gate", "w3": "up", "w2": "down"}[args.proj]
+    hidden, intermediate = HIDDEN, INTERMEDIATE
+    if not 0 <= args.unit < intermediate // 128:
+        raise ValueError("unit outside Kimi expert")
+    channels = slice(128 * args.unit, 128 * (args.unit + 1))
+    tiles = slice(8 * args.unit, 8 * (args.unit + 1))
+    with safe_open(args.piece, framework="pt", device="cpu") as f:
+        m = f.metadata() or {}
+        fields = dict(format="exlr8-v2-job", weights_id=weights_id, shared="false",
+                      layer=str(args.layer), experts=str(args.expert))
+        if any(m.get(k) != v for k, v in fields.items()) or "2" not in m.get("widths", "").split(","):
+            raise ValueError("piece does not identify this routed Kimi K2 slot and source")
+        ref.check_codebook_text(CODEBOOK, m.get("codebook_k2", m.get("codebook", "")))
+        trellis = f.get_slice(f"k2.{p}.trellis")
+        k, n = (intermediate, hidden) if p == "down" else (hidden, intermediate)
+        if trellis.get_shape() != [1, k // 16, n // 16, 32] or trellis.get_dtype() != "I16":
+            raise ValueError("invalid Kimi K2 piece tile shape or dtype")
+        signs = f.get_tensor("signs.out" if p == "down" else "signs.in")
+        block_suffix, channel_suffix = ("sv_block", "suh") if p == "down" else ("su_block", "svh")
+        block = f.get_tensor(f"k2.{p}.{block_suffix}")
+        chan = f.get_tensor(f"k2.{p}.{channel_suffix}")
+        if (signs.shape != (hidden,) or signs.dtype != torch.int8 or (signs.abs() != 1).any()
+                or block.shape != (1, hidden // 128) or chan.shape != (1, intermediate)
+                or block.dtype != torch.half or chan.dtype != torch.half
+                or not torch.isfinite(block).all() or not torch.isfinite(chan).all()):
+            raise ValueError("invalid Kimi K2 piece side vectors")
+        scaled = signs.float() * block[0].float().repeat_interleave(128)
+        chan = chan[0, channels].float()
+        if p == "down":
+            raw = trellis[0, tiles, :, :]
+            su, sv = chan, scaled
+        else:
+            raw = trellis[0, :, tiles, :]
+            su, sv = scaled, chan
+    raw = raw.contiguous().view(torch.uint8).reshape(-1, 64)
+    k, n = len(su), len(sv)
+    grid = ref.decode_tiles(raw, 2, CODEBOOK).reshape(k // 16, n // 16, 16, 16)
+    w = ref.reconstruct(grid.permute(0, 2, 1, 3).reshape(k, n), su, sv)
+    with args.piece.open("rb") as f:
+        sha = hashlib.file_digest(f, "sha256").hexdigest()
+    identity = dict(kind="encoder piece", layer=args.layer, expert=args.expert, unit=args.unit,
+                    projection=p, piece_sha256=sha, weights_id=weights_id,
+                    encoder_commit=m.get("encoder_commit"))
+    return raw, su, sv, w, identity
+
+
+def prepare(args):
+    if args.snapshot.resolve().name != KIMI_REVISION:
+        raise ValueError(f"expected Kimi source snapshot {KIMI_REVISION}")
+    ref = load_oracle(args.oracle)
+    weights = json.loads((args.snapshot / "model.safetensors.index.json").read_text())["weight_map"]
+    if args.command == "piece":
+        raw, su, sv, w, identity = piece_probe(args, ref)
+    elif args.command == "release":
+        raw, su, sv, w, identity = release_probe(args, ref)
+    else:
+        raw, su, sv, w, identity = source_probe(args, ref, weights)
+    x = checkpoint_slice(args.snapshot, weights, "language_model.model.embed_tokens.weight",
+                         slice(1, 34), slice(len(su))).float()
+    if x.shape != (33, len(su)) or not torch.isfinite(x).all():
+        raise ValueError("invalid embedding witness")
+    expected = x @ w
+    if not torch.isfinite(expected).all() or expected.norm() == 0:
+        raise ValueError("degenerate projection witness")
+    identity.update(oracle=ORACLE_REVISION, codebook=CODEBOOK, width=2,
+                    embedding_revision=KIMI_REVISION, embedding_tokens=[1, 33],
+                    raw_sha256=hashlib.sha256(raw.numpy().tobytes()).hexdigest())
+    with args.output.open("xb") as f:
+        np.savez(f, raw=raw.numpy(), su=su.numpy(), sv=sv.numpy(), x=x.numpy(),
+                 expected=expected.numpy(), oracle_weight=w.numpy(), identity=json.dumps(identity, sort_keys=True))
+    print(json.dumps(identity, sort_keys=True))
+
+
+def conformance(args):
+    lib = ctypes.CDLL(str(args.library.resolve()))
+    lib.pmul1x_centered_table.argtypes = [ctypes.c_void_p]
+    lib.pmul1x_centered_table.restype = None
+    lib.pmul1x_decode_tiles.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    lib.pmul1x_decode_tiles.restype = None
+    table = np.empty((1 << 20, 2), np.int16)
+    lib.pmul1x_centered_table(table.ctypes.data)
+    digest = hashlib.sha256(table.astype("<i2", copy=False).tobytes()).hexdigest()
+    if digest != "1371509153e88d27e56616f2aadff81a2c3e3c5043f8fd1829606198cc9cd9a8":
+        raise ValueError(f"codebook differs from EXLR8 FORMAT.md: {digest}")
+    ref = load_oracle(args.oracle)
+    with np.load(args.fixture, allow_pickle=False) as f:
+        raw = np.ascontiguousarray(f["raw"])
+    if raw.ndim != 2 or raw.shape[1] != 64 or raw.dtype != np.uint8 or not raw.shape[0]:
+        raise ValueError("invalid K2 tiles")
+    for batch in range(0, len(raw), 256):
+        tiles = raw[batch:batch+256]
+        actual = np.empty((len(tiles), 16, 16), np.float32)
+        lib.pmul1x_decode_tiles(tiles.ctypes.data, len(tiles), actual.ctypes.data)
+        expected = ref.decode_tiles(torch.from_numpy(tiles), 2, CODEBOOK).numpy()
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    print(json.dumps(dict(states=len(table), table_sha256=digest, bit_exact_tiles=len(raw))))
+
+
+def native(args):
+    lib = ctypes.CDLL(str(args.library.resolve()))
+    project = lib.pmul1x_k2_project
+    project.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+    project.restype = ctypes.c_int
+    baseline = None
+    with np.load(args.fixture, allow_pickle=False) as f:
+        if args.repeat:
+            baseline = torch.from_numpy(f["oracle_weight"]).contiguous().cuda()
+        identity = json.loads(str(f["identity"]))
+        if (identity.get("codebook") != CODEBOOK or identity.get("width") != 2
+                or hashlib.sha256(f["raw"].tobytes()).hexdigest() != identity["raw_sha256"]):
+            raise ValueError("wrong codebook, width or tile digest")
+        raw, su, sv, x, expected = [torch.from_numpy(f[key]).contiguous().cuda()
+                                    for key in ("raw", "su", "sv", "x", "expected")]
+    k, n = su.numel(), sv.numel()
+    if (su.ndim != 1 or sv.ndim != 1 or not k or not n or k % 128 or n % 128
+            or raw.shape != (k * n // 256, 64) or raw.dtype != torch.uint8
+            or x.shape != (33, k) or expected.shape != (33, n)
+            or any(t.dtype != torch.float32 for t in (su, sv, x, expected))):
+        raise ValueError("invalid K2 projection buffers")
+    scratch = torch.empty(x.shape[0] * (k+n), device=x.device)
+    y = torch.empty_like(expected)
+    stream = torch.cuda.current_stream()
+    args_ptr = [t.data_ptr() for t in (x, raw, su, sv, scratch, y)]
+    torch.set_float32_matmul_precision("highest")
+    prefix = None
+    for rows in (1, 8, 33):
+        def launch():
+            code = project(*args_ptr, rows, k, n, torch.cuda.current_stream().cuda_stream)
+            if code:
+                raise RuntimeError(f"projection launch returned CUDA error {code}")
+        launch()
+        ref = expected[:rows]
+        actual = y[:rows]
+        if prefix is not None and not torch.equal(actual[:len(prefix)].view(torch.int32), prefix):
+            raise ValueError("native output changed with row count")
+        prefix = actual.clone().view(torch.int32)
+        error = (actual - ref).norm() / ref.norm()
+        if not math.isfinite(error.item()) or error.item() > 2e-5:
+            raise ValueError(f"{rows} rows: relative output error {error.item()}")
+        result = dict(rows=rows, inputs=k, outputs=n, relative_l2=error.item(),
+                      max_abs=(actual - ref).abs().max().item())
+        if args.repeat:
+            dense_y = torch.empty_like(actual)
+            def dense():
+                torch.mm(x[:rows], baseline, out=dense_y)
+            dense()
+            torch.testing.assert_close(dense_y, ref, atol=2e-6, rtol=2e-5)
+            for name, op in (("native", launch), ("dense_fp32", dense)):
+                # One untimed replay and one timed graph for each arm. Capture
+                # the same repeat count to remove Python launch gaps.
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    for _ in range(args.repeat):
+                        op()
+                observed = actual if name == "native" else dense_y
+                observed.fill_(float("nan"))
+                graph.replay()
+                torch.testing.assert_close(observed, ref, atol=2e-6, rtol=2e-5)
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record(stream)
+                graph.replay()
+                end.record(stream)
+                end.synchronize()
+                result[name + "_us"] = 1000 * start.elapsed_time(end) / args.repeat
+        print(json.dumps(result))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("source", "release", "piece"):
+        p = commands.add_parser(name)
+        p.add_argument("--oracle", required=True, type=Path)
+        p.add_argument("--snapshot", required=True, type=Path)
+        p.add_argument("--layer", type=int, default=1)
+        p.add_argument("--expert", type=int, default=0)
+        p.add_argument("--proj", choices=("w1", "w2", "w3"), default="w1")
+        p.add_argument("--output", type=Path, required=True)
+        if name == "source":
+            p.add_argument("--inputs", type=int, choices=(256, 3072, 3584), default=256)
+        if name == "release":
+            p.add_argument("--release", type=Path, required=True)
+        if name == "piece":
+            p.add_argument("--piece", type=Path, required=True)
+        if name in ("piece", "release"):
+            p.add_argument("--unit", type=int, default=0)
+    host = commands.add_parser("conformance")
+    host.add_argument("--oracle", required=True, type=Path)
+    host.add_argument("--library", required=True, type=Path)
+    host.add_argument("--fixture", required=True, type=Path)
+    check = commands.add_parser("check")
+    check.add_argument("--library", required=True, type=Path)
+    check.add_argument("--fixture", required=True, type=Path)
+    check.add_argument("--repeat", type=int, default=0)
+    args = parser.parse_args()
+    torch.set_num_threads(1)
+    if args.command == "conformance":
+        conformance(args)
+    elif args.command == "check":
+        if args.repeat < 0:
+            parser.error("--repeat must be nonnegative")
+        native(args)
+    else:
+        if not 0 <= args.expert < EXPERTS or not 1 <= args.layer <= 92:
+            parser.error("routed Kimi slot must lie in layers 1..92 and experts 0..895")
+        prepare(args)
+
+
+if __name__ == "__main__":
+    main()
