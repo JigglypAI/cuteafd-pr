@@ -152,9 +152,11 @@ fn check_signature_matches_graph(name: &str, signature: &[u64], graph: &Captured
 
 fn describe(name: &str, graph: &CapturedGraph) {
     for (index, node) in graph.kernels.iter().enumerate() {
-        println!("{name}: node {index} function={:#x} grid={:?} block={:?} dynamic_shared={} argument_layout={:?}",
-            node.function, node.grid, node.block, node.dynamic_shared_bytes,
+        let readable: Vec<_> = node.attributes.iter().filter(|(_, status, _)| *status == 0).map(|(id, ..)| *id).collect();
+        println!("{name}: node {index} function={:#x} grid={:?} block={:?} dynamic_shared={} context={:#x} argument_layout={:?} readable_attributes={readable:?}",
+            node.function, node.grid, node.block, node.dynamic_shared_bytes, node.context,
             node.parameters.iter().map(|p| (p.offset, p.size)).collect::<Vec<_>>());
+        assert!(!readable.is_empty(), "{name}: node {index} exposes no launch attribute, so comparing them proves nothing");
     }
     println!("{name}: edges={:?}", graph.edges);
 }
@@ -314,7 +316,9 @@ fn same_shape_graphs_with_different_functions_never_donate() -> Result<()> {
     // Positive control: one function, other operands and launch extents.
     let changed = differences(&graph_a, &graph_again);
     println!("A against A with other operands differs in {changed:?}");
-    assert!(changed.iter().any(|field| field.ends_with("argument values")), "the control must change arguments");
+    for field in ["argument values", "grid"] {
+        assert!(changed.iter().any(|name| name.ends_with(field)), "the control must change {field}");
+    }
     assert_eq!(source_a.signature, source_again.signature, "A captured twice must keep one signature");
 
     // Nothing except the function may differ between A and B.
@@ -342,6 +346,17 @@ fn same_shape_graphs_with_different_functions_never_donate() -> Result<()> {
     donate(&gpu, a, a_again, [&key_a, &source_again.signature], true)?;
     donate(&gpu, a, b, [&key_a, &key_b], false)?;
     donate(&gpu, b, a, [&key_b, &key_a], false)?;
+
+    // Information only, never a pass condition: production refuses this pairing
+    // before the driver sees it. CUDA allows some function changes. This graph
+    // never launches, and it is destroyed whatever the driver answers.
+    let scratch = source_a.instantiate(stream.raw)?;
+    // SAFETY: waits for this graph's upload; the stream is live.
+    unsafe { library.cuda_stream_synchronize(stream.raw)?; }
+    let direct = source_b.update(scratch as usize);
+    // SAFETY: this test alone owns the graph, and it never launched.
+    unsafe { library.cuda_graph_exec_destroy(scratch)?; }
+    println!("information only: a direct driver update of A's graph to B's function returned {direct:?}");
     println!("all signature and donor checks passed");
     Ok(())
 }
