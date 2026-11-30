@@ -41,12 +41,15 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import rename_paths  # noqa: E402  (read now: the checkout changes branches later)
-
 REPO = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(REPO / "scripts/lib"))
+import rename_paths  # noqa: E402  (read now: the checkout changes branches later)
+import worktree_safety  # noqa: E402
+
 SPLIT_ROOTS = {"scripts", "python/tools", "python/reference", "rust/crates/cuteafd-daemon/src",
                "rust/crates/cuteafd-ffi/src", "rust/crates/cuteafd-loader/src"}
+SCRATCH_PREFIX = "rebase-across-move-"
 
 
 def git(*args: str, check: bool = True, input: bytes | None = None) -> str:
@@ -250,6 +253,60 @@ def state_file() -> Path:
     return Path(git("rev-parse", "--absolute-git-dir").strip()) / "rebase-across-move.json"
 
 
+def remove_scratch_worktree(repo: Path, scratch: Path, wt: Path) -> None:
+    """Safely remove only a clean temporary worktree created inside our own scratch dir."""
+    if scratch.is_symlink() or wt.is_symlink():
+        raise SystemExit(f"refusing to remove symlinked scratch worktree path: {wt}")
+    try:
+        repo_resolved = repo.resolve(strict=True)
+        scratch_resolved = scratch.resolve(strict=True)
+        wt_resolved = wt.resolve(strict=True)
+    except OSError as error:
+        raise SystemExit(f"refusing to remove unresolved scratch worktree {wt}: {error}") from None
+
+    if not scratch_resolved.name.startswith(SCRATCH_PREFIX):
+        raise SystemExit(f"refusing to remove worktree outside {SCRATCH_PREFIX}* scratch dir: {scratch_resolved}")
+    if wt_resolved != scratch_resolved / "wt" or wt_resolved == repo_resolved:
+        raise SystemExit(f"refusing to remove non-scratch worktree path: {wt_resolved}")
+
+    try:
+        listed = worktree_safety.git_readonly(repo_resolved, "worktree", "list", "--porcelain", "-z").stdout
+    except worktree_safety.SafetyCheckError as error:
+        raise SystemExit(f"refusing to remove scratch worktree {wt_resolved}: {error}") from None
+
+    entries = []
+    for record in listed.split("\0\0"):
+        fields = dict(line.split(" ", 1) if " " in line else (line, "")
+                      for line in record.split("\0") if line)
+        if "worktree" in fields:
+            entries.append(fields)
+    if not entries:
+        raise SystemExit(f"refusing to remove scratch worktree {wt_resolved}: no registered worktrees")
+    main_path = Path(entries[0]["worktree"]).resolve(strict=True)
+    matched = next((e for e in entries if Path(e["worktree"]).resolve(strict=False) == wt_resolved), None)
+    if wt_resolved == main_path or matched is None or "locked" in matched:
+        raise SystemExit(f"refusing to remove unregistered, locked, or main worktree: {wt_resolved}")
+
+    hazards = worktree_safety.worktree_hazards(
+        wt_resolved, main_root=main_path, allow_top_level_target_dirs=False,
+    )
+    hazards.extend(worktree_safety.active_mounts_under(wt_resolved))
+    if hazards:
+        raise SystemExit(f"refusing to remove scratch worktree {wt_resolved}: {', '.join(hazards)}")
+
+    result = subprocess.run(
+        ["git", "-C", str(repo_resolved), "worktree", "remove", str(wt_resolved)],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()[-300:]
+        raise SystemExit(f"refusing to force-remove scratch worktree {wt_resolved}: {detail}")
+    try:
+        scratch_resolved.rmdir()
+    except OSError:
+        pass
+
+
 def run_steps(steps: list[dict], pmap: Map, rules, squash_message: str | None) -> int:
     while steps:
         step = steps[0]
@@ -316,21 +373,21 @@ def main() -> int:
         if args.dry_run:
             print(f"(dry run: would bring {source} up to {pre[:12]} first)")
             return 0
-        scratch = tempfile.mkdtemp(prefix="rebase-across-move-")
-        git("worktree", "add", "-q", "-B", source, f"{scratch}/wt", branch)
-        wt = f"{scratch}/wt"
+        scratch = Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX))
+        wt = scratch / "wt"
+        git("worktree", "add", "-q", "-B", source, str(wt), branch)
         if squash:
             print(f"== merging the last pre-move commit {pre[:12]} into {source}")
-            step = ["git", "-C", wt, "merge", "-q", "--no-edit", "-m", f"Merge the last pre-move commit into {branch}", pre]
+            step = ["git", "-C", str(wt), "merge", "-q", "--no-edit", "-m", f"Merge the last pre-move commit into {branch}", pre]
             how = "commit"
         else:
             print(f"== rebasing {source} onto the last pre-move commit {pre[:12]}")
-            step = ["git", "-C", wt, "rebase", "-q", pre]
+            step = ["git", "-C", str(wt), "rebase", "-q", pre]
             how = "git rebase --continue"
         if subprocess.run(step).returncode != 0:
             print(f"resolve the conflicts in {wt}, {how} there, then rerun with BRANCH={source}", file=sys.stderr)
             return 1
-        git("worktree", "remove", "--force", wt)
+        remove_scratch_worktree(REPO, scratch, wt)
 
     if squash:
         steps = [{"base": pre, "theirs": git("rev-parse", source).strip()}]

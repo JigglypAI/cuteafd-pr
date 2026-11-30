@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Prune clean merged/deleted worktrees (dry run by default).
 
---apply checks readable process cwd entries, task PID files and a 30-minute
-file-mtime guard. Inaccessible /proc cwd entries are warned about and skipped:
-these checks cannot prove a quiet, unreadable process is not using a worktree.
-Processes whose cwd can't be read are not checked; --apply removes only clean,
-merged worktrees (or clean worktrees whose tracked origin branch was deleted).
+--apply checks readable process cwd entries, task PID files, active mounts, a
+30-minute file-mtime guard, and recursive submodule/nested-submodule dirt,
+stashes, and unretained local commits/tags (all read-only git checks run with
+GIT_OPTIONAL_LOCKS=0 and fail closed on any error). Inaccessible /proc cwd
+entries are warned about and skipped: these checks cannot prove a quiet,
+unreadable process is not using a worktree. Processes whose cwd can't be read
+are not checked; --apply removes only clean, merged worktrees (or clean
+worktrees whose tracked origin branch was deleted).
 """
 import argparse
 import os
@@ -14,11 +17,17 @@ import subprocess
 import sys
 import time
 
+_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_REPO / 'scripts/lib'))
+import cuteafd_paths  # noqa: E402
+import worktree_safety  # noqa: E402
+
 BASE = 'origin/dev'
 
 
-def git(root, *args, check=True):
-    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, text=True)
+def git(root, *args, check=True, readonly=True):
+    env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0'} if readonly else None
+    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, text=True, env=env)
     if check and result.returncode:
         raise ValueError(f'git {args[0]} failed (exit {result.returncode})')
     return result
@@ -33,19 +42,10 @@ def entries(root):
             yield fields
 
 
-def dirty(root):
-    fields = git(root, 'status', '--porcelain=v1', '-z', '--untracked-files=all').stdout.split('\0')
-    index = 0
-    while index < len(fields):
-        item = fields[index]
-        index += 1
-        if not item:
-            continue
-        state, path = item[:2], item[3:]
-        if state == '??' and any(part.startswith('target') for part in Path(path).parts[:-1]):
-            continue
-        return True
-    return False
+def dirty(root, main_root=None):
+    return bool(worktree_safety.worktree_hazards(
+        Path(root), main_root=main_root, allow_top_level_target_dirs=True,
+    ))
 
 
 def live_cwds():
@@ -94,10 +94,7 @@ def pid_alive(pid):
 
 
 def live_pids(task):
-    _repo = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(_repo / 'scripts/lib'))
-    import cuteafd_paths
-    directory = cuteafd_paths.builds_root(_repo) / task
+    directory = cuteafd_paths.builds_root(_REPO) / task
     if not directory.exists():
         return False
     for path in directory.glob('*.pid'):
@@ -107,6 +104,24 @@ def live_pids(task):
         except (OSError, ValueError):
             return True  # unreadable PID evidence needs a human review
     return False
+
+
+def inspect_worktree(path, main_path, task, cwds):
+    reasons = []
+    if not path.exists():
+        reasons.append('missing directory')
+    else:
+        reasons.extend(worktree_safety.worktree_hazards(
+            path, main_root=main_path, allow_top_level_target_dirs=True,
+        ))
+        reasons.extend(worktree_safety.active_mounts_under(path))
+        if recent_files(path):
+            reasons.append('file modified within 30 minutes')
+    if any(cwd.is_relative_to(path) for _, cwd in cwds):
+        reasons.append('live cwd')
+    if live_pids(task):
+        reasons.append('live task pid')
+    return reasons
 
 
 def main():
@@ -127,7 +142,8 @@ def main():
         print('        (also clean worktrees whose tracked origin branch was deleted)')
         candidates, keep = [], []
         for entry in worktrees:
-            path = Path(entry['worktree']).resolve()
+            raw_path = Path(entry['worktree'])
+            path = raw_path.resolve()
             if path == main_path:
                 continue
             branch = entry.get('branch', '').removeprefix('refs/heads/')
@@ -142,37 +158,43 @@ def main():
             reasons = []
             if 'locked' in entry:
                 reasons.append('locked')
-            if not path.exists():
-                reasons.append('missing directory')
-            elif dirty(path):
-                reasons.append('dirty')
-            if path.exists() and recent_files(path):
-                reasons.append('file modified within 30 minutes')
-            if any(cwd.is_relative_to(path) for _, cwd in cwds):
-                reasons.append('live cwd')
+            if raw_path.is_symlink():
+                reasons.append('worktree path is a symlink')
             task = branch.removeprefix('work/') if branch else path.name.removeprefix('cuteafd-')
-            if live_pids(task):
-                reasons.append('live task pid')
+            reasons.extend(inspect_worktree(path, main_path, task, cwds))
             if not eligible:
                 reasons.append('unmerged branch (not proven deleted on origin)')
             if reasons:
                 keep.append((path, ', '.join(reasons)))
             else:
-                candidates.append(path)
+                candidates.append((path, entry['HEAD'], task))
         print('remove' if args.apply else 'would remove (dry run)')
-        for path in candidates:
-            # Recheck liveness and dirt immediately before a destructive action.
+        for path, scanned_head, task in candidates:
+            # Recheck registration, liveness, mounts, dirt, and submodules immediately before removal.
             if args.apply:
-                now = live_cwds()
-                entry = next(item for item in worktrees if Path(item['worktree']).resolve() == path)
-                task = entry.get('branch', '').removeprefix('refs/heads/').removeprefix('work/') or path.name.removeprefix('cuteafd-')
-                if dirty(path) or recent_files(path) or any(cwd.is_relative_to(path) for _, cwd in now) or live_pids(task):
+                live_entries = list(entries(root))
+                current_main = Path(live_entries[0]['worktree']).resolve()
+                live_entry = next(
+                    (item for item in live_entries if Path(item['worktree']).resolve() == path),
+                    None,
+                )
+                if (
+                    path == current_main
+                    or live_entry is None
+                    or 'locked' in live_entry
+                    or live_entry.get('HEAD') != scanned_head
+                ):
                     keep.append((path, 'changed during scan'))
                     continue
-                git(root, 'worktree', 'remove', '--force', str(path))
+                now = live_cwds()
+                recheck = inspect_worktree(path, current_main, task, now)
+                if recheck:
+                    keep.append((path, f'changed during scan ({", ".join(recheck)})'))
+                    continue
+                git(root, 'worktree', 'remove', '--force', str(path), readonly=False)
             print(f'  {path}')
         if args.apply:
-            git(root, 'worktree', 'prune')
+            git(root, 'worktree', 'prune', readonly=False)
         print('keep (review)')
         for path, reason in keep:
             print(f'  {path}: {reason}')

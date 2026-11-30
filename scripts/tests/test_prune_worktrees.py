@@ -1,12 +1,17 @@
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'dev' / 'prune-worktrees'
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / 'scripts' / 'dev' / 'prune-worktrees'
+sys.path.insert(0, str(ROOT / 'scripts' / 'lib'))
+import worktree_safety  # noqa: E402
 
 
 def git(path, *args):
@@ -95,3 +100,279 @@ def test_apply_uses_git_removal_and_preserves_review_and_orphan_dirs(trees):
     for name in ('dirty', 'live', 'pid', 'unmerged', 'locked', 'never-pushed', 'recent'):
         assert trees[1][name].exists()
     assert trees[0].exists() and trees[3].exists()
+
+
+def _git_sub(path, *args):
+    return subprocess.run(
+        ['git', '-c', 'protocol.file.allow=always', '-C', str(path), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            'GIT_AUTHOR_NAME': 'Test',
+            'GIT_AUTHOR_EMAIL': 'test@example.invalid',
+            'GIT_COMMITTER_NAME': 'Test',
+            'GIT_COMMITTER_EMAIL': 'test@example.invalid',
+        },
+    ).stdout.strip()
+
+
+def _age_tree(root):
+    old = time.time() - 7200
+    for dirpath, _, filenames in os.walk(root, followlinks=False):
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            if not fpath.is_symlink():
+                os.utime(fpath, (old, old))
+
+
+@pytest.fixture
+def sub_world(tmp_path):
+    # Create bare remotes for nested submodule, direct submodule, and superproject.
+    nested_remote = tmp_path / 'nested-origin.git'
+    sub_remote = tmp_path / 'sub-origin.git'
+    main_remote = tmp_path / 'main-origin.git'
+    for bare in (nested_remote, sub_remote, main_remote):
+        subprocess.run(['git', 'init', '--bare', '-b', 'main', str(bare)], check=True, capture_output=True)
+
+    # Seed nested submodule.
+    nested_seed = tmp_path / 'nested-seed'
+    nested_seed.mkdir()
+    _git_sub(nested_seed, 'init', '-b', 'main')
+    (nested_seed / '.gitignore').write_text('*.ign\n')
+    (nested_seed / 'nested.txt').write_text('nested-base\n')
+    _git_sub(nested_seed, 'add', '.gitignore', 'nested.txt')
+    _git_sub(nested_seed, 'commit', '-m', 'nested base')
+    _git_sub(nested_seed, 'remote', 'add', 'origin', str(nested_remote))
+    _git_sub(nested_seed, 'push', 'origin', 'main')
+
+    # Seed direct submodule with nested submodule inside it.
+    sub_seed = tmp_path / 'sub-seed'
+    sub_seed.mkdir()
+    _git_sub(sub_seed, 'init', '-b', 'main')
+    (sub_seed / '.gitignore').write_text('*.ign\n')
+    (sub_seed / 'sub.txt').write_text('sub-base\n')
+    _git_sub(sub_seed, 'submodule', 'add', str(nested_remote), 'nested')
+    _git_sub(sub_seed, 'add', '.gitignore', 'sub.txt', '.gitmodules', 'nested')
+    _git_sub(sub_seed, 'commit', '-m', 'sub base')
+    _git_sub(sub_seed, 'remote', 'add', 'origin', str(sub_remote))
+    _git_sub(sub_seed, 'push', 'origin', 'main')
+
+    # Seed superproject on branch dev with sub (which contains nested).
+    main_repo = tmp_path / 'main'
+    main_repo.mkdir()
+    _git_sub(main_repo, 'init', '-b', 'dev')
+    (main_repo / '.gitignore').write_text('*.ign\n')
+    (main_repo / 'root.txt').write_text('root-base\n')
+    _git_sub(main_repo, 'submodule', 'add', str(sub_remote), 'sub')
+    _git_sub(main_repo, 'submodule', 'update', '--init', '--recursive')
+    _git_sub(main_repo, 'add', '.gitignore', 'root.txt', '.gitmodules', 'sub')
+    _git_sub(main_repo, 'commit', '-m', 'root base')
+    _git_sub(main_repo, 'remote', 'add', 'origin', str(main_remote))
+    _git_sub(main_repo, 'push', 'origin', 'dev')
+
+    home = tmp_path / 'home'
+    home.mkdir()
+
+    def make_wt(name, *, init_submodules=True):
+        wt = tmp_path / f'wt-{name}'
+        _git_sub(main_repo, 'worktree', 'add', '-b', f'work/{name}', str(wt))
+        _git_sub(main_repo, 'push', '-u', 'origin', f'work/{name}')
+        if init_submodules:
+            _git_sub(wt, 'submodule', 'update', '--init', '--recursive')
+        _age_tree(wt)
+        return wt, wt / 'sub', wt / 'sub' / 'nested'
+
+    return main_repo, home, make_wt, tmp_path
+
+
+def test_apply_removes_truly_clean_worktree_with_nested_submodules(sub_world):
+    main_repo, home, make_wt, _ = sub_world
+    wt, sub, nested = make_wt('clean-sub')
+    assert (nested / 'nested.txt').exists()
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), '--apply'],
+        cwd=main_repo,
+        env={**os.environ, 'HOME': str(home)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not wt.exists()
+    assert not sub.exists()
+
+
+@pytest.mark.parametrize('layer', ['sub', 'nested'])
+@pytest.mark.parametrize('hazard', [
+    'modified',
+    'staged',
+    'untracked',
+    'ignored',
+    'stashed',
+    'local-head-commit',
+    'local-branch-commit',
+    'local-tag-commit',
+])
+def test_apply_refuses_and_preserves_submodule_and_nested_submodule_hazards(sub_world, layer, hazard):
+    main_repo, home, make_wt, _ = sub_world
+    wt, sub, nested = make_wt(f'{layer}-{hazard}')
+    target = sub if layer == 'sub' else nested
+    tracked = target / ('sub.txt' if layer == 'sub' else 'nested.txt')
+
+    if hazard == 'modified':
+        tracked.write_text('unsaved edit\n')
+    elif hazard == 'staged':
+        (target / 'staged.txt').write_text('staged work\n')
+        _git_sub(target, 'add', 'staged.txt')
+    elif hazard == 'untracked':
+        (target / 'untracked.txt').write_text('untracked work\n')
+    elif hazard == 'ignored':
+        (target / 'secret.ign').write_text('ignored work\n')
+    elif hazard == 'stashed':
+        tracked.write_text('stashed edit\n')
+        _git_sub(target, 'stash', 'push', '-m', 'wip')
+    elif hazard == 'local-head-commit':
+        tracked.write_text('local detached commit\n')
+        _git_sub(target, 'add', tracked.name)
+        _git_sub(target, 'commit', '-m', 'local-only head')
+    elif hazard == 'local-branch-commit':
+        base_oid = _git_sub(target, 'rev-parse', 'HEAD')
+        _git_sub(target, 'checkout', '-b', 'wip-unpushed')
+        tracked.write_text('local branch commit\n')
+        _git_sub(target, 'add', tracked.name)
+        _git_sub(target, 'commit', '-m', 'local-only branch')
+        _git_sub(target, 'checkout', '--detach', base_oid)
+    elif hazard == 'local-tag-commit':
+        base_oid = _git_sub(target, 'rev-parse', 'HEAD')
+        tracked.write_text('local tag commit\n')
+        _git_sub(target, 'add', tracked.name)
+        _git_sub(target, 'commit', '-m', 'local-only tag')
+        _git_sub(target, 'tag', 'local-save')
+        _git_sub(target, 'checkout', '--detach', base_oid)
+
+    # Age every file past 30 minutes so refusal MUST come from submodule safety, not mtime.
+    _age_tree(wt)
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), '--apply'],
+        cwd=main_repo,
+        env={**os.environ, 'HOME': str(home)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert wt.exists(), f'{layer}/{hazard} worktree was unexpectedly removed!\n{result.stdout}\n{result.stderr}'
+    assert target.exists()
+    _, keeping = result.stdout.split('keep (review)')
+    assert str(wt) in keeping
+    assert 'file modified within 30 minutes' not in keeping
+    if hazard == 'stashed':
+        assert _git_sub(target, 'stash', 'list') != ''
+    elif hazard == 'ignored':
+        assert (target / 'secret.ign').read_text() == 'ignored work\n'
+    elif hazard == 'untracked':
+        assert (target / 'untracked.txt').read_text() == 'untracked work\n'
+    elif hazard == 'local-branch-commit':
+        assert _git_sub(target, 'rev-parse', '--verify', 'refs/heads/wip-unpushed')
+    elif hazard == 'local-tag-commit':
+        assert _git_sub(target, 'rev-parse', '--verify', 'refs/tags/local-save')
+
+
+def test_apply_refuses_nonempty_uninitialized_submodule_dir(sub_world):
+    main_repo, home, make_wt, _ = sub_world
+    wt, sub, _ = make_wt('uninit-nonempty', init_submodules=False)
+    sub.mkdir(exist_ok=True)
+    (sub / 'stray.txt').write_text('do not lose me\n')
+    _age_tree(wt)
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), '--apply'],
+        cwd=main_repo,
+        env={**os.environ, 'HOME': str(home)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (sub / 'stray.txt').read_text() == 'do not lose me\n'
+    _, keeping = result.stdout.split('keep (review)')
+    assert 'non-empty uninitialized directory' in keeping
+
+
+def test_worktree_safety_confinement_symlink_and_mount_checks(sub_world):
+    main_repo, _, make_wt, tmp_path = sub_world
+
+    # 1. Submodule gitdir escaping confinement (same commit so top-level status is clean).
+    wt_escape, sub_escape, _ = make_wt('escape')
+    sub_head = _git_sub(sub_escape, 'rev-parse', 'HEAD')
+    rogue = tmp_path / 'rogue-clone'
+    subprocess.run(
+        ['git', '-c', 'protocol.file.allow=always', 'clone', '-q', str(tmp_path / 'sub-origin.git'), str(rogue)],
+        check=True, capture_output=True,
+    )
+    _git_sub(rogue, 'checkout', '-q', '--detach', sub_head)
+    (sub_escape / '.git').write_text(f'gitdir: {rogue / ".git"}\n')
+    hazards = worktree_safety.worktree_hazards(wt_escape, main_root=main_repo, allow_top_level_target_dirs=True)
+    assert hazards and 'escapes confinement' in hazards[0]
+
+    # 2. Submodule .git symlink is refused.
+    wt_sym, sub_sym, _ = make_wt('sym-git')
+    (sub_sym / '.git').unlink()
+    (sub_sym / '.git').symlink_to(rogue / '.git')
+    sym_hazards = worktree_safety.worktree_hazards(wt_sym, main_root=main_repo, allow_top_level_target_dirs=True)
+    assert sym_hazards and '.git is a symlink' in sym_hazards[0]
+
+    # 3. Active mount detection and fail-closed missing mountinfo.
+    mountinfo = tmp_path / 'mountinfo'
+    mountinfo.write_text(
+        f'22 1 0:20 / / rw - ext4 /dev/sda1 rw\n'
+        f'99 22 0:45 / {wt_escape}/sub rw - tmpfs tmpfs rw\n'
+    )
+    mounts = worktree_safety.active_mounts_under(wt_escape, mountinfo_path=mountinfo)
+    assert mounts and 'active mount' in mounts[0]
+    missing = worktree_safety.active_mounts_under(wt_escape, mountinfo_path=tmp_path / 'no-such-mountinfo')
+    assert missing and 'cannot read mount table' in missing[0]
+
+
+def test_rebase_across_move_remove_scratch_worktree_guard(sub_world):
+    main_repo, _, _, tmp_path = sub_world
+    spec = importlib.util.spec_from_file_location('rebase_across_move', ROOT / 'scripts/build/rebase_across_move.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. Refuses worktree outside rebase-across-move-* scratch dir.
+    non_scratch = tmp_path / 'not-scratch'
+    non_scratch.mkdir()
+    outside_wt = non_scratch / 'wt'
+    _git_sub(main_repo, 'worktree', 'add', '-b', 'work/outside', str(outside_wt))
+    with pytest.raises(SystemExit, match='outside rebase-across-move-'):
+        mod.remove_scratch_worktree(main_repo, non_scratch, outside_wt)
+    assert outside_wt.exists()
+
+    # 2. Refuses dirty/untracked file in a real scratch worktree.
+    scratch_dirty = Path(tempfile.mkdtemp(prefix='rebase-across-move-', dir=tmp_path))
+    wt_dirty = scratch_dirty / 'wt'
+    _git_sub(main_repo, 'worktree', 'add', '-b', 'work/scratch-dirty', str(wt_dirty))
+    (wt_dirty / 'unexpected.ign').write_text('keep me\n')
+    with pytest.raises(SystemExit, match='dirty'):
+        mod.remove_scratch_worktree(main_repo, scratch_dirty, wt_dirty)
+    assert (wt_dirty / 'unexpected.ign').exists()
+
+    # 3. Refuses scratch worktree with unexpected submodule local commit.
+    scratch_sub = Path(tempfile.mkdtemp(prefix='rebase-across-move-', dir=tmp_path))
+    wt_sub = scratch_sub / 'wt'
+    _git_sub(main_repo, 'worktree', 'add', '-b', 'work/scratch-sub', str(wt_sub))
+    _git_sub(wt_sub, 'submodule', 'update', '--init', '--recursive')
+    (wt_sub / 'sub' / 'sub.txt').write_text('unexpected submodule commit\n')
+    _git_sub(wt_sub / 'sub', 'add', 'sub.txt')
+    _git_sub(wt_sub / 'sub', 'commit', '-m', 'unexpected local submodule work')
+    with pytest.raises(SystemExit, match='refusing to remove scratch worktree'):
+        mod.remove_scratch_worktree(main_repo, scratch_sub, wt_sub)
+    assert wt_sub.exists() and (wt_sub / 'sub' / 'sub.txt').read_text() == 'unexpected submodule commit\n'
+
+    # 4. Clean scratch worktree created by rebase-across-move is removed cleanly (without --force).
+    scratch_clean = Path(tempfile.mkdtemp(prefix='rebase-across-move-', dir=tmp_path))
+    wt_clean = scratch_clean / 'wt'
+    _git_sub(main_repo, 'worktree', 'add', '-b', 'work/scratch-clean', str(wt_clean))
+    mod.remove_scratch_worktree(main_repo, scratch_clean, wt_clean)
+    assert not wt_clean.exists() and not scratch_clean.exists()
