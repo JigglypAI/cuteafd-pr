@@ -79,7 +79,8 @@ CUTEAFD_GOLDEN_EXPERT_LAYERS (expanded --expert-layers) and CUTEAFD_GOLDEN_SPARK
 (the workers' package manifest.json files, identical on every host, read-only under
 /opt/cuteafd/spark). A golden subcommand must take them as `--peers {peers}`. Its
 explicit --core-view (or CUTEAFD_CORE_VIEW in an arm's environment) also selects the
-workers' core view; conflicting worker overrides are refused before enqueue. Workers are
+workers' core view; conflicting worker overrides are refused before enqueue. At launch, each worker receives its rank's measured serving budget or an explicit
+cap. Family goldens receive the same memory policy and measurements. The optional container limit is a separate bound. Workers are
 removed (logs kept) after every run, on failure, timeout and SIGTERM/SIGINT too, before
 the locks are released. The LAN-only build seeds are refused.
 
@@ -185,7 +186,6 @@ HOST_LOCKS = {'ostrich': 'sparks', 'dodo': 'sparks', 'emu': 'sparks', 'kiwi': 's
 WORKER_READY = 'native worker bootstrap ready'
 WORKER_LABEL = 'cuteafd.golden-run'
 DEFAULT_EXPERT_PORT = 19451  # beside serving's 19441, so a stray serving worker is detected, not reused
-DEFAULT_WORKER_BUDGET = 107374182400
 # Forwarded to the coordinator and every worker when set (as run-family.sh does).
 RDMA_ENV = ('CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP', 'CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES')
 
@@ -199,6 +199,7 @@ def _load(name, path):
 
 hwlock = _load('hwlock', REPO / 'scripts/hw/peerswarm_resource.py')
 cards = _load('wip_cards', REPO / 'scripts/bench/wip-cards.py')
+spark_plan = _load('golden_spark_plan', REPO / 'scripts/bench/golden_spark_plan.py')
 
 
 class Interrupted(Exception):
@@ -761,8 +762,8 @@ def worker_command(state, arm, rank, record):
     # Bounded by itself: a killed driver still frees the Spark after the run's budget.
     lifetime = state['timeout'] + sparks['ready_timeout'] + 120
     cmd += ['--entrypoint', 'timeout', record['image_id'], '--kill-after=30', str(lifetime), ENTRYPOINT,
-            'cuteafd', 'expertd-native', '--snapshot', snapshot, '--native-lib', f'{SLOT_LIB}/libcuteafd_native.so',
-            '--rank', str(rank), '--world', str(len(sparks['hosts'])), '--device-budget-bytes', str(sparks['budget']),
+            'cuteafd', *record['spark_policy'], 'expertd-native', '--snapshot', snapshot, '--native-lib', f'{SLOT_LIB}/libcuteafd_native.so',
+            '--rank', str(rank), '--world', str(len(sparks['hosts'])), '--device-budget-bytes', str(record['worker_budget_bytes']),
             '--listen', f"0.0.0.0:{sparks['port']}", *resolved_worker_args, *sparks['core_view_args'][arm]]
     return cmd
 
@@ -1427,6 +1428,8 @@ def preflight(state, arms, at_grant=True):
         slot = verify_slot(arm)
         verify_sparkinfer(slot)
         slot['image_record'] = image_record(slot['image_id'])
+        if state['mode'] == 'golden' and state.get('sparks') and '--spark-memory-samples' in spark_plan.options(run_args(state, arm)):
+            raise ValueError('--spark-memory-samples comes from the Spark measurements')
         if state['mode'] == 'golden':
             supports_check_headers = validate_golden_cli(state, arm, sealed_help(slot, state['golden'][0]))
             if supports_check_headers:
@@ -1682,19 +1685,38 @@ def run_args(state, arm=None):
 
 def run_arm(state, name, repeat, arms):
     arm, slot = arms[name], state['slots'][name]
+    golden = run_args(state, arm)
+    if state.get('sparks'):
+        sparks = state['sparks']
+        cli = spark_plan.options(golden) if state['mode'] == 'golden' else {}
+        config_args = spark_plan.policy_args(cli, sparks['config'])
+        policy = spark_plan.options(config_args)
+        policy.update((flag, cli[flag]) for flag in spark_plan.SPARK_POLICY if flag in cli)
+        if any(value is None for value in policy.values()):
+            raise ValueError('Spark memory policy option requires a value')
+        samples, budgets = spark_plan.rank_limits(REPO, sparks['hosts'], policy, sparks['memory'])
+        slot['spark_policy'] = [token for pair in policy.items() for token in pair]
+        for host, budget in zip(sparks['hosts'], budgets):
+            slot['sparks'][host].update(worker_budget_bytes=budget, spark_policy=slot['spark_policy'])
+        if state['mode'] == 'golden':
+            golden += config_args
+            if samples is not None:
+                golden += ['--spark-memory-samples', json.dumps(samples, separators=(',', ':'))]
     out_dir = Path(state['root']) / name / f'r{repeat}'
     out_dir.mkdir(parents=True, exist_ok=False)
-    golden = run_args(state, arm)
     packages, package_digests = spark_package_files(state, name, slot) if state.get('sparks') else (None, None)
     cmd, env = docker_command(state, name, arm, slot, out_dir, golden, packages)
     workers = [dict(host=host, rank=rank, container=worker_name(state['task'], name, rank),
                     argv=worker_command(state, name, rank, slot['sparks'][host]),
+                    worker_budget_bytes=slot['sparks'][host]['worker_budget_bytes'],
                     seal_sha256=slot['sparks'][host]['seal_sha256'], image_id=slot['sparks'][host]['image_id'])
                for rank, host in enumerate(state['sparks']['hosts'])] if state.get('sparks') else []
     record = dict(arm=name, repeat=repeat, argv=cmd, golden=golden, container=container_name(state['task'], name),
                   mode=state['mode'], native_test=state.get('native_test'), native_test_sha256=state.get('native_test_sha256'),
                   fixtures=state.get('fixtures'), workers=workers, spark_packages=package_digests,
                   expert_layers=state['sparks']['layers'] if state.get('sparks') else None,
+                  spark_memory_policy=slot.get('spark_policy'),
+                  spark_memory_samples=samples if state.get('sparks') else None,
                   image=slot['image'], image_id=slot['image_id'], image_tags=slot['image_record']['tags'],
                   seal_sha256=slot['seal_sha256'], artifact_manifest_sha256=slot['artifact_manifest_sha256'],
                   slot=f"{slot['instance']}:{slot['slot']}", slot_root=slot['root'], source_commit=slot['source_commit'],
@@ -2066,9 +2088,14 @@ def build_state(args, arms):
             raise ValueError('--worker-ready-timeout must be positive seconds')
         if not 1 <= args.expert_port <= 65535:
             raise ValueError('--expert-port out of range')
-        if args.worker_memory_bytes is not None and args.worker_memory_bytes <= args.worker_budget_bytes:
-            raise ValueError('--worker-memory-bytes must exceed --worker-budget-bytes')
-        lanes = spark_lanes(args.config, hosts)
+        if args.worker_memory_bytes is not None and args.worker_memory_bytes <= 0:
+            raise ValueError('--worker-memory-bytes must be positive')
+        if any(token.split('=', 1)[0] in {'--device-budget-bytes', '--spark-memory-samples', *spark_plan.SPARK_POLICY}
+               for token in args.worker_arg):
+            raise ValueError('pass Spark memory policy through --config or golden arguments')
+        config_path = args.config or str(REPO / 'cuteafd.config')
+        lanes = spark_lanes(config_path, hosts)
+        policy = cards.config(args.config) if args.config else {}
         worker_env = {}
         for value in args.worker_env:
             key, val = parse_env(value)
@@ -2081,10 +2108,10 @@ def build_state(args, arms):
             key, val = parse_env(setting)
             arm_worker_env[name][key] = val
         sparks = dict(hosts=hosts, lanes=lanes, port=args.expert_port,
-                      seed=build_seed(args.config),
+                      seed=build_seed(config_path),
                       peers_csv=','.join(f'{lane}:{args.expert_port}' for lane in lanes),
                       layers=parse_layers(args.expert_layers) if args.expert_layers else [],
-                      env=worker_env, arm_env=arm_worker_env, args=list(args.worker_arg), budget=args.worker_budget_bytes,
+                      env=worker_env, arm_env=arm_worker_env, args=list(args.worker_arg), config={key: policy[key] for key in spark_plan.SPARK_POLICY.values() if key in policy},
                       memory=args.worker_memory_bytes,
                       ready_timeout=args.worker_ready_timeout, poll_s=args.worker_poll)
     elif args.expert_layers or args.worker_env or args.arm_worker_env or args.worker_arg or args.worker_memory_bytes is not None:
@@ -2223,13 +2250,12 @@ def main(argv=None):
     parser.add_argument('--memory-bytes', type=int, metavar='N',
                         help='host memory cap for the coordinator container (docker --memory/--memory-swap); with '
                         '--sm121-host the Spark container\'s cap (default CUTEAFD_DEV_MEMORY, else 16g)')
-    parser.add_argument('--worker-budget-bytes', type=int, default=DEFAULT_WORKER_BUDGET)
     parser.add_argument('--worker-memory-bytes', type=int, metavar='N',
                         help='container memory cap per worker (docker --memory/--memory-swap); above the device budget')
     parser.add_argument('--worker-ready-timeout', type=int, default=1500, help='seconds for worker bootstrap and coordinator model admission')
     parser.add_argument('--worker-poll', type=float, default=5.0, help=argparse.SUPPRESS)
-    parser.add_argument('--config', default=str(REPO / 'cuteafd.config'),
-                        help='configuration with SPARK_i_HOST/SPARK_i_LANE_A (default cuteafd.config)')
+    parser.add_argument('--config',
+                        help='serving config with Spark hosts, lanes and optional memory policy; by default cuteafd.config supplies topology only')
     parser.add_argument('--repeats', type=int, default=1)
     parser.add_argument('--no-interleave', action='store_true', help='keep arm order on every repeat')
     parser.add_argument('--timeout', type=int, default=3600, help='seconds per arm (default 3600)')
@@ -2286,8 +2312,7 @@ def main(argv=None):
                   f"--max-run {turn_max_run(state, len(order), args):.0f}")
             if state.get('sparks'):
                 for name in arms:
-                    record = next(iter(state['slots'][name]['sparks'].values()))
-                    view = core_view_arg(worker_command(state, name, 0, record))
+                    view = core_view_arg([*state['sparks']['args'], *state['sparks']['core_view_args'][name]])
                     if view is not None:
                         print(f'# arm {name} worker argv: {shlex.join(["--core-view", view])}')
         print('golden-run: preflight pass')

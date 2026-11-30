@@ -344,6 +344,18 @@ fn run(args: GoldenArgs) -> Result<()> {
     result
 }
 
+fn split_spark_budgets(peers: &[SocketAddr], check_headers: bool) -> Result<Vec<u64>> {
+    use cuteafd_loader::serving_capacity::spark_memory::{runtime_bytes, SERVING_HOSTS};
+    let hosts = if check_headers {
+        // Header-only plans can use placeholder endpoints without a running cluster.
+        SERVING_HOSTS.get(..peers.len()).context("too many MiniMax golden Spark ranks")?
+            .iter().map(|host| (*host).to_owned()).collect::<Vec<_>>()
+    } else {
+        peers.iter().map(ToString::to_string).collect()
+    };
+    runtime_bytes(&hosts)
+}
+
 fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
     cfg: MiniMaxM3Config, windows: Vec<Window>, tokens: u32) -> Result<()> {
     use super::{cache::{Placement, RequestStreams}, engine::{Requests, RoutedBinding, ServingPrefill, ServingRequest},
@@ -358,10 +370,12 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
     let manifest: Arc<serde_json::Value> = Arc::new(serde_json::from_slice(&std::fs::read(&args.manifest)?)?);
     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
     let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
-    let fact_request = |coordinator| FactsRequest { target_pool_tokens: None, vision: cuteafd_loader::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, spark_rank_bytes: Vec::new(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
+    let rank_budgets = split_spark_budgets(&args.peers, args.check_headers)?;
+    let budget = rank_budgets.iter().copied().max().unwrap_or(0);
+    let fact_request = |coordinator| FactsRequest { target_pool_tokens: None, vision: cuteafd_loader::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, spark_rank_bytes: rank_budgets.clone(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
         manifest_path: &args.manifest, manifest: Arc::clone(&manifest), coordinator,
         attention: Some(attention), split_wire: Some(wire), physical_devices: &devices,
-        spark_ranks: args.peers.len(), spark_bytes: 100 << 30,
+        spark_ranks: args.peers.len(), spark_bytes: budget,
         prefill: PrefillShape { rows: u64::from(args.prefill_rows), waves: u64::from(args.prefill_waves) }, decode_rows: args.decode_rows,
         context_tokens: u64::from(tokens), pool_tokens: Some(u64::from(tokens).div_ceil(64) * 64), sequences: 1,
         host, host_cache_bytes: Some(0), prefix_entries: 1, drafter:None, replies: Default::default(),
@@ -661,6 +675,19 @@ fn score<'a>(args: &GoldenArgs, view: &CheckpointView, cfg: &MiniMaxM3Config,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_budgets_honor_cap_with_placeholder_endpoints() -> anyhow::Result<()> {
+        use cuteafd_core::memory_policy::MemoryPolicy;
+        let peers = ["192.0.2.1:1234".parse()?, "192.0.2.2:1234".parse()?];
+        MemoryPolicy { spark_cap: Some(17 << 30), ..Default::default() }.scoped(|| {
+            assert_eq!(super::split_spark_budgets(&peers, true)?, vec![17 << 30; 2]);
+            assert_eq!(super::split_spark_budgets(&peers, false)?, vec![17 << 30; 2]);
+            anyhow::Ok(())
+        })?;
+        assert!(super::split_spark_budgets(&[peers[0]; 7], true).is_err());
+        Ok(())
+    }
+
     #[test]
     fn cold_golden_accepts_packaged_spark_worlds_only() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;

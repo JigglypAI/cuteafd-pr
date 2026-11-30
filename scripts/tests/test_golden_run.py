@@ -665,6 +665,11 @@ def write_spark_slot(home, instance, slot='s1', source=b'abc  ./x\n', packages=N
 
 @pytest.fixture
 def spark_env(env, monkeypatch):
+    def samples(repo, hosts):
+        return [dict(host=h, bytes=(100 + rank) << 30, boot_id='test', age_seconds=0,
+                     cached=False, carveout_bytes=0) for rank, h in enumerate(hosts)]
+
+    monkeypatch.setattr(golden.spark_plan, 'sample', samples)
     bindir = env['tmp'] / 'bin'
     (bindir / 'ssh').write_text(STUB_SSH)
     (bindir / 'ssh').chmod(0o755)
@@ -1040,6 +1045,125 @@ def test_leftover_worker_is_refused(spark_env, capsys):
     assert 'golden-gr-a-expert2 already exists' in capsys.readouterr().err
 
 
+def test_each_spark_receives_its_planned_budget(spark_env, monkeypatch):
+    monkeypatch.setenv('STUB_RUN_OUTPUT', PASSED)
+    assert golden.main(spark_argv(spark_env)) == 0
+    commands = [(host, shlex.split(command)) for host, command in ssh_calls(spark_env)
+                if 'expertd-native' in command]
+    for rank, (host, argv) in enumerate(commands):
+        assert argv[argv.index('--device-budget-bytes') + 1] == str((100 + rank) << 30)
+    assert len(commands) == len(SPARKS)
+
+
+def test_normal_measurement_rejects_missing_malformed_and_wrong_rank():
+    row = dict(host='dodo', bytes=120 << 30, boot_id='boot', age_seconds=0.5,
+               carveout_bytes=2 << 20, cached=False)
+    assert golden.spark_plan.validate_samples([row], ['dodo']) == [row]
+    for rows in ([], [dict(row, host='emu')], [dict(row, bytes=0)], [dict(row, boot_id='')],
+                 [dict(row, carveout_bytes=1)], [dict(row, age_seconds=float('nan'))]):
+        with pytest.raises(ValueError, match='Spark memory measurement'):
+            golden.spark_plan.validate_samples(rows, ['dodo'])
+
+
+def test_rank_limits_credit_only_enabled_attic_and_check_overflow(monkeypatch):
+    rows = [dict(host='dodo', bytes=120 << 30, boot_id='boot', age_seconds=0,
+                 carveout_bytes=2 << 20, cached=False)]
+    monkeypatch.setattr(golden.spark_plan, 'sample', lambda *a: rows)
+    measured, budgets = golden.spark_plan.rank_limits(golden.REPO, ['dodo'], {}, None)
+    assert budgets == [(120 << 30) + (2 << 20)] and measured == rows
+    measured, budgets = golden.spark_plan.rank_limits(golden.REPO, ['dodo'], {'--spark-carveout': 'off'}, None)
+    assert budgets == [120 << 30] and measured[0]['carveout_bytes'] == 0
+    rows[0]['bytes'] = 2**64 - 1
+    with pytest.raises(ValueError, match='supported byte range'):
+        golden.spark_plan.rank_limits(golden.REPO, ['dodo'], {}, None)
+
+
+def test_spark_plan_and_coordinator_share_measurements(spark_env, monkeypatch):
+    hosts = ['dodo', 'emu']
+    monkeypatch.setenv('STUB_RUN_OUTPUT', PASSED)
+    args = family_spark_argv(spark_env)
+    args[args.index('--spark-hosts') + 1] = ','.join(hosts)
+    assert golden.main(args) == 0
+    receipt = json.loads(next(spark_env['home'].glob('Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json')).read_text())
+    golden_argv = receipt['golden']
+    rows = json.loads(golden_argv[golden_argv.index('--spark-memory-samples') + 1])
+    assert [r['host'] for r in rows] == hosts
+    assert [w['worker_budget_bytes'] for w in receipt['workers']] == [r['bytes'] for r in rows]
+    assert [w['argv'][w['argv'].index('--device-budget-bytes') + 1] for w in receipt['workers']] == [
+        str(r['bytes']) for r in rows]
+
+
+def test_explicit_config_cap_skips_probe_and_reaches_both_processes(spark_env, monkeypatch):
+    with spark_env['config'].open('a') as config:
+        config.write('\nSPARK_MEMORY_CAP=80GiB\n')
+    monkeypatch.setattr(golden.spark_plan, 'sample', lambda *a: pytest.fail('capped arm probed memory'))
+    assert golden.main(family_spark_argv(spark_env)) == 0
+    receipt = json.loads(next(spark_env['home'].glob('Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json')).read_text())
+    assert receipt['spark_memory_policy'] == ['--spark-memory-cap', '80GiB']
+    assert receipt['spark_memory_samples'] is None
+    for cmd in [receipt['golden'], receipt['workers'][0]['argv']]:
+        assert cmd[cmd.index('--spark-memory-cap') + 1] == '80GiB'
+        assert '--spark-memory-samples' not in cmd
+    assert receipt['workers'][0]['worker_budget_bytes'] == 80 << 30
+
+
+def test_default_repo_config_supplies_topology_only(spark_env, monkeypatch):
+    actual_default = golden.REPO / 'cuteafd.config'
+    private_default = spark_env['tmp'] / 'golden-default.config'
+    lines = [line for line in actual_default.read_text().splitlines()
+             if not line.startswith('SPARK_MEMORY_CAP=')]
+    private_default.write_text('\n'.join([*lines, 'SPARK_MEMORY_CAP=83GiB', '']))
+    read_config = golden.cards.config
+    # Inject only the file used at the default path; keep the actual config parser.
+    monkeypatch.setattr(golden.cards, 'config', lambda path:
+                        read_config(private_default if Path(path) == actual_default else path))
+    args = family_spark_argv(spark_env)
+    index = args.index('--config')
+    del args[index:index+2]
+    assert golden.main(args) == 0
+    receipt = json.loads(next(spark_env['home'].glob('Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json')).read_text())
+    assert receipt['spark_memory_policy'] == []
+    assert receipt['workers'][0]['worker_budget_bytes'] == receipt['spark_memory_samples'][0]['bytes']
+
+
+def test_worker_cgroup_cannot_replace_measured_budget(spark_env, capsys):
+    assert golden.main(spark_argv(spark_env, '--worker-memory-bytes', str(101 << 30))) == 2
+    assert 'must exceed worker budget' in capsys.readouterr().err
+    assert not runs(spark_env)
+
+
+def test_idle_readings_only_at_launch_and_no_cached_substitution(spark_env, monkeypatch, capsys):
+    def busy(repo, hosts):
+        return [dict(host=h, bytes=100 << 30, boot_id='test', age_seconds=1, cached=True,
+                     carveout_bytes=0) for h in hosts]
+    monkeypatch.setattr(golden.spark_plan, 'sample', busy)
+    assert golden.main(spark_argv(spark_env, '--dry-run')) == 0
+    assert golden.main(spark_argv(spark_env)) == 2
+    assert 'busy at launch' in capsys.readouterr().err
+    assert not runs(spark_env)
+
+
+def test_each_arm_uses_its_current_budget_and_partial_native_selection(spark_env, monkeypatch):
+    original = golden.spark_plan.sample
+    calls = []
+    def measure(repo, hosts):
+        calls.append(tuple(hosts))
+        return [dict(row, bytes=row['bytes'] + len(calls)*1024, carveout_bytes=2 << 20)
+                for row in original(repo, hosts)]
+    monkeypatch.setattr(golden.spark_plan, 'sample', measure)
+    monkeypatch.setenv('STUB_RUN_OUTPUT', PASSED)
+    assert golden.main(spark_argv(spark_env, '--arm', 'b=i1:s1', '--worker-arg=--exlr8-manifest=example')) == 0
+    assert len(calls) == 2
+    files = sorted(spark_env['home'].glob('Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/*/r1/argv.json'))
+    assert len(files) == 2
+    for count, path in enumerate(files, 1):
+        record = json.loads(path.read_text())
+        assert record['expert_layers'] == [3]
+        for rank, worker in enumerate(record['workers']):
+            assert worker['worker_budget_bytes'] == ((100 + rank) << 30) + (2 << 20) + count * 1024
+            assert '--exlr8-manifest=example' in worker['argv']
+
+
 def test_dry_run_reports_locks_without_argv_and_takes_nothing(spark_env, monkeypatch, capsys):
     taken = []
     monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
@@ -1216,7 +1340,7 @@ def test_golden_accepts_informative_reference_and_skips_other_layouts(env, tmp_p
     (['--spark-hosts', 'dodo', '--arm-worker-env', 'zz:K=V'], 'names no arm'),
     (['--worker-memory-bytes', '115964116992'], 'need --spark-hosts'),
     (['--arm-arg', 'zz:--x'], 'names no arm'),
-    (['--spark-hosts', 'dodo', '--worker-memory-bytes', '1'], 'must exceed --worker-budget-bytes'),
+    (['--spark-hosts', 'dodo', '--worker-memory-bytes', '0'], '--worker-memory-bytes must be positive'),
     (['--fixtures', 'relative/dir'], 'absolute'),
 ])
 def test_fixture_and_spark_argument_refusals(env, capsys, extra, match):
@@ -2028,9 +2152,16 @@ def test_coordinator_snapshot_disagreeing_with_worker_model_refused(spark_env, m
 
 
 def test_resolved_worker_placeholders_reach_worker_launch_command(spark_env):
-    argv = family_spark_argv(spark_env, '--worker-env', 'EXPERT_HINT={expert_layers}')
+    with spark_env['config'].open('a') as config:
+        config.write('\nSPARK_MEMORY_CAP=80GiB\n')
+    argv = family_spark_argv(spark_env, '--worker-env', 'EXPERT_HINT={expert_layers}',
+                            '--worker-arg=--exlr8-manifest={snapshot}/expert.json')
     assert golden.main(argv) == 0
     command = next(shlex.split(c) for _, c in ssh_calls(spark_env) if 'expertd-native' in c)
+    snapshot = command[command.index('--snapshot') + 1]
+    assert f'--exlr8-manifest={snapshot}/expert.json' in command
+    assert command[command.index('--spark-memory-cap') + 1] == '80GiB'
+    assert command[command.index('--device-budget-bytes') + 1] == str(80 << 30)
     assert 'EXPERT_HINT=3' in command
     assert not any('{expert_layers}' in tok for tok in command)
 
