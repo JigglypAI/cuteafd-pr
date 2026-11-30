@@ -1158,10 +1158,13 @@ class PackageProfileTests(unittest.TestCase):
                 continue
             for bits in combinations(range(2, 6), 2):
                 with self.subTest(geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as temporary:
-                    _, _, calls, _ = self.build_fixture(
-                        Path(temporary), 'coordinator', bits, geometry=geometry,
-                        capacities=(80, 256, 2752),
-                        codebook='mul1' if geometry in package.MUL1_ONLY_GEOMETRIES else 'mcg')
+                    kwargs = dict(geometry=geometry, capacities=(80, 256, 2752),
+                                  codebook='mul1' if geometry in package.MUL1_ONLY_GEOMETRIES else 'mcg')
+                    if geometry == 'ernie55f' and 4 not in bits:
+                        with self.assertRaisesRegex(ValueError, 'must preserve K4 SiTU'):
+                            self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
+                        continue
+                    _, _, calls, _ = self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
                     for call in calls:
                         ws = call.args[3] > 80 and (geometry, call.args[1], call.args[3]) not in package.COOPERATIVE_PREFILL_CELLS
                         self.assertEqual(call.kwargs.get('warp_specialized', False), ws)
