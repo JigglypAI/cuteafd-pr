@@ -1087,6 +1087,30 @@ mod tests {
     }
 
     #[test]
+    fn native_serve_and_golden_commands_check_their_own_p3d_family_records() {
+        use clap::Parser;
+        for (family, commands) in [
+            ("qwen4", ["serve-qwen4", "qwen4-golden"]),
+            ("qwen3_5", ["serve-qwen35", "qwen35-golden"]),
+            ("minimax_m3", ["serve-minimax", "minimax-golden"]),
+            ("inkling2", ["serve-inkling2", "inkling2-golden"]),
+            ("inkling2_mini", ["serve-inkling2-mini", "inkling2-mini-golden"]),
+        ] {
+            for command in commands {
+                let refused = |option, key, value| {
+                    let error = super::Cli::try_parse_from(["cuteafd", command, option, value]).unwrap_err();
+                    assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation, "{command}: {error}");
+                    assert!(error.to_string().contains(&format!("{family} {key}={value} needs K3/K4")),
+                        "{command}: {error}");
+                };
+                for value in ["i8", "i8:i4", "i4"] { refused("--gqa-kv-cache", "GQA_KV_CACHE", value); }
+                if family == "minimax_m3" { refused("--gqa-kv-cache", "GQA_KV_CACHE", "bf16"); }
+                if family.starts_with("inkling") { refused("--swa-kv-cache", "SWA_KV_CACHE", "i8"); }
+            }
+        }
+    }
+
+    #[test]
     fn retained_draft_kv_defaults_to_fp8_and_preserves_explicit_bf16() {
         use clap::Parser;
         use cuteafd_core::GqaPlaneKvLayout;
