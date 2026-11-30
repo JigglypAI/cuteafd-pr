@@ -43,7 +43,7 @@ impl Family for Qwen35 {
             notes: vec!["0-Spark dense target; no router, experts, mHC, PLE or QSA indexer".into(),
                 "Transformers 5.13.0 reference: GDN SiLU, full-attention sigmoid; output_gate_type=swish is not a GQA gate selector".into(),
                 format!("BF16 full KV {} bytes/token; exact FP32 GDN + BF16 convolution state {} bytes/sequence or retained mark; native context {} tokens",
-                    cfg.full_kv_bytes_per_token(cuteafd_core::GqaRowKvLayout::Bf16), cfg.recurrent_state_bytes(), cfg.max_context),
+                    cfg.full_kv_bytes_per_token(cuteafd_core::GqaRowServingLayout::Bf16), cfg.recurrent_state_bytes(), cfg.max_context),
                 "Native BF16/block-FP8 whole layers on one or two RTX ranks; exact owner-local KV/GDN, prefix marks and rank-local decode graphs. Head/context sharding needs native exports (#2133)".into()],
         };
         Ok(Box::new(Model { header, spec }))
@@ -181,7 +181,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     let entries = manifest["programs"].as_array().context("native manifest lacks programs")?;
     let fp8 = input.checkpoint().tensors.iter().any(|t|
         t.meta.name == "model.language_model.layers.0.mlp.gate_proj.weight" && t.meta.dtype == cuteafd_core::DType::F8E4M3);
-    let (target_scratch, norm) = qwen3_5::validate_program_inventory(cfg, entries, prefix, options.dense_qwen_kv.into(), fp8)?;
+    let (target_scratch, norm) = qwen3_5::validate_program_inventory(cfg, entries, prefix, options.dense_qwen_kv, fp8)?;
     let mtp_admission = if options.dense_qwen_mtp {
         use cuteafd_core::{DType, PhysicalKvLayout};
         let mtp_gate = input.checkpoint().tensors.iter()
@@ -199,7 +199,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
         bytes.native_programs = qwen3_5::native_program_names(prefix, mtp_kv.into(), mtp_fp8);
         Some(bytes)
     } else { None };
-    let selected = qwen3_5::native_program_names(prefix, options.dense_qwen_kv.into(), fp8);
+    let selected = qwen3_5::native_program_names(prefix, options.dense_qwen_kv, fp8);
     // Rank one executes only target whole layers. The draft module allowance
     // belongs to rank zero, matching the engine's pre-weight load inventory.
     let mut peer_set = set.clone();

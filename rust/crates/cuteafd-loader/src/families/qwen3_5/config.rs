@@ -111,7 +111,7 @@ impl Qwen35Config {
             tied_embeddings: v["tie_word_embeddings"].as_bool().or(root["tie_word_embeddings"].as_bool()).unwrap_or(false) })
     }
 
-    pub fn full_kv_bytes_per_token(&self, format: cuteafd_core::GqaRowKvLayout) -> usize {
+    pub fn full_kv_bytes_per_token(&self, format: cuteafd_core::GqaRowServingLayout) -> usize {
         self.attention.iter().filter(|&&a| a == HybridAttention::Full).count() * format.record_bytes(self.kv_heads, self.head_dim)
     }
 

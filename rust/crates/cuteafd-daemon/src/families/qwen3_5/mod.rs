@@ -12,6 +12,14 @@ use crate::shared::golden_scores::{select_scored_rows, scored_nll, scored_kl};
 use std::path::PathBuf;
 use cuteafd_loader::families::qwen3_5::Qwen35Checkpoint;
 
+fn parse_target_kv(value: &str) -> Result<cuteafd_core::GqaRowServingLayout, String> {
+    use cuteafd_core::{GqaRowServingLayout, KvFormatSet, PhysicalKvLayout};
+    let layout: GqaRowServingLayout = value.parse().map_err(|e: cuteafd_core::KvFormatError| e.to_string())?;
+    let set = KvFormatSet { gqa: Some(layout.format()), ..Default::default() };
+    cuteafd_core::require_p3d_kv_serving("qwen3_5", &set, None).map_err(|e| e.to_string())?;
+    Ok(layout)
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub(crate) struct GoldenArgs {
     #[arg(long, default_value = "bf16")]
@@ -48,8 +56,8 @@ pub(crate) struct GoldenArgs {
     #[arg(long)]
     pub pool_tokens: Option<u64>,
     /// `GQA_KV_CACHE`: full-attention KV storage only; GDN recurrence remains FP32.
-    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
-    pub kv_cache: cuteafd_core::GqaRowKvLayout,
+    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = crate::families::qwen3_5::parse_target_kv)]
+    pub kv_cache: cuteafd_core::GqaRowServingLayout,
     /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format.
     #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
@@ -485,7 +493,7 @@ mod tests {
         assert_eq!(args.max_sequences, 8);
         assert_eq!(args.pool_tokens.filter(|&tokens| tokens > 0), None);
         assert_eq!(args.prefix.prefix_cache_entries, 4);
-        assert_eq!(args.kv_cache, cuteafd_core::GqaRowKvLayout::Fp8);
+        assert_eq!(args.kv_cache, cuteafd_core::GqaRowServingLayout::Fp8);
     }
 
     #[test]
@@ -504,6 +512,6 @@ mod tests {
         let cli = crate::cli::Cli::try_parse_from(["cuteafd", "qwen35-golden", "--snapshot", "/m", "--check-headers"]).unwrap();
         let crate::cli::Commands::Qwen35Golden(args) = cli.command else { panic!("dense golden not registered") };
         assert_eq!(args.nll_tolerance, 0.01);
-        assert_eq!(args.kv_cache, cuteafd_core::GqaRowKvLayout::Fp8);
+        assert_eq!(args.kv_cache, cuteafd_core::GqaRowServingLayout::Fp8);
     }
 }

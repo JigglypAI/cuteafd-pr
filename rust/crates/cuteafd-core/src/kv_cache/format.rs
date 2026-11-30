@@ -99,8 +99,7 @@ pub enum KvFormatError {
     /// A record gated behind an unfinished K3/K4 serving phase (e.g. P3-D).
     #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 {phase}); this build keeps its qualified records")]
     NeedsK3Serving { family: String, key: &'static str, choice: String, phase: &'static str },
-    #[error("{family} {key}={choice} needs native {missing} kernels (not included in K3 Pin Bump #2); this build keeps its qualified records")]
-    NeedsNativeKvKernels { family: String, key: &'static str, choice: String, missing: &'static str },
+
 }
 
 /// Split `first[:second]`; a bare value is `None` for the second component.
@@ -659,21 +658,7 @@ pub fn require_p3d_kv_serving(
     }
     if let Some(gqa) = set.gqa {
         let integer = matches!((gqa.k, gqa.v), (I8, I8) | (I8, I4) | (I4, I4));
-        // These cases lack native writer/reader implementations even on the
-        // frozen K3 pin. Flipping the serving gate is not sufficient.
-        let missing = if dense && integer {
-            Some("dense-Qwen integer KV writer and reader")
-        } else if minimax && gqa == GqaKvFormat::uniform(Bf16) {
-            Some("MiniMax BF16 target KV writer and reader")
-        } else {
-            None
-        };
-        if let Some(missing) = missing {
-            return Err(KvFormatError::NeedsNativeKvKernels {
-                family: family.into(), key: "GQA_KV_CACHE", choice: gqa.to_string(), missing,
-            });
-        }
-        if integer && !K3_P3D_KV_SERVING {
+        if (integer || minimax && gqa == GqaKvFormat::uniform(Bf16)) && !K3_P3D_KV_SERVING {
             return reject("GQA_KV_CACHE", gqa.to_string());
         }
     }

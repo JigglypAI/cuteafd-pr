@@ -105,7 +105,7 @@ impl<'a> Mtp<'a> {
         let mut cfg = engine.cfg.clone();
         cfg.attention = vec![HybridAttention::Full];
         let homes = LayerStateMap::new(&cfg.attention, &[0], 1)?;
-        let kv_cache = programs.kv_format;
+        let kv_cache = programs.kv_format.legacy().context("native dense MTP requires a BF16 or FP8 draft record")?;
         let layout = PageLayout { record_bytes: kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim),
             hidden_bytes: cfg.hidden * 2 };
         let mut pool = DraftPagePool::new(engine.pool_tokens, engine.slot_count(), cfg.max_context,
@@ -317,7 +317,7 @@ impl Admission {
     pub(crate) fn new(reader: &WeightReader<'_>, cfg: &Qwen35Config, programs: &Programs<'_>,
         kv_cache: GqaRowKvLayout) -> Result<Self> {
         let format = format(reader)?;
-        let programs = DensePrograms::new(cfg, programs, kv_cache, format)?;
+        let programs = DensePrograms::new(cfg, programs, kv_cache.into(), format)?;
         let fixed = fixed_bytes(reader, cfg, format)?;
         let layout = PageLayout { record_bytes: kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim),
             hidden_bytes: cfg.hidden * 2 };
@@ -543,7 +543,7 @@ impl MtpCache<'_> {
     pub(crate) fn draft_records(&self) -> cuteafd_core::DraftRecords {
         let mtp = self.0.borrow();
         cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp,
-            cuteafd_core::KvRecords::gqa_rows(mtp.programs.kv_format, mtp.cfg.kv_heads, mtp.cfg.head_dim))
+            cuteafd_core::KvRecords::gqa_serving_rows(mtp.programs.kv_format, mtp.cfg.kv_heads, mtp.cfg.head_dim))
     }
     pub(crate) fn page_segments(&self, page: DraftPageId) -> Result<Vec<DeviceRange>> {
         let mtp = self.0.borrow();
@@ -647,7 +647,7 @@ pub(crate) fn oracle<'a>(args: &super::super::GoldenArgs, library: &'a NativeLib
     let format = format(&reader)?;
     let kv_cache: GqaRowKvLayout = cuteafd_core::PhysicalKvLayout::resolve(
         cuteafd_core::PhysicalKvLayout::format(args.draft_kv_cache))?;
-    let admitted = DensePrograms::new(cfg, programs, kv_cache, format)?;
+    let admitted = DensePrograms::new(cfg, programs, kv_cache.into(), format)?;
     let fixed = fixed_bytes(&reader, cfg, format)?;
     // Target planes/scratch/head stay shared; each pooled page adds just one hidden sidecar.
     let layout = PageLayout { record_bytes: kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim), hidden_bytes: width };
@@ -769,7 +769,7 @@ mod tests {
         let format = format(&reader)?;
         let kv_cache: GqaRowKvLayout = std::env::var("CUTEAFD_DENSE_TEST_DRAFT_KV_CACHE")
             .unwrap_or_else(|_| "bf16".into()).parse()?;
-        let admitted = DensePrograms::new(&cfg, &programs, kv_cache, format)?;
+        let admitted = DensePrograms::new(&cfg, &programs, kv_cache.into(), format)?;
         let fixed = fixed_bytes(&reader, &cfg, format)?;
         let layout = PageLayout { record_bytes: kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim),
             hidden_bytes: cfg.hidden * 2 };

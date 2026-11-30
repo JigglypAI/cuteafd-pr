@@ -402,7 +402,7 @@ fn resolve_plan_audio_config(args: &mut PlanArgs, cfg: &std::collections::BTreeM
 pub(crate) struct PlanKv {
     pub(crate) mla: cuteafd_core::MlaKvLayout,
     pub(crate) qwen: cuteafd_core::GqaRowServingLayout,
-    pub(crate) dense_qwen: cuteafd_core::GqaRowKvLayout,
+    pub(crate) dense_qwen: cuteafd_core::GqaRowServingLayout,
     pub(crate) dense_qwen_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) minimax_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) ml4_draft: cuteafd_core::MlaKvLayout,
@@ -570,7 +570,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 kv.hy4_swa = Some(hy4_flash_swa(set.swa.unwrap_or(default), set.swa.is_none(), kv.mla, serving.hy4)?);
             }
             "qwen4" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.qwen),
-            "qwen3_5" => kv.dense_qwen = set.gqa_rows(kv.dense_qwen)?,
+            "qwen3_5" => kv.dense_qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.dense_qwen),
             "minimax_m3" => fixed_kv(family, GQA_KV_CACHE, set.gqa.map(cuteafd_core::GqaPagePlaneKvLayout::resolve).transpose()?,
                 cuteafd_core::GqaPagePlaneKvLayout::Fp8)?,
             "step5" => {
@@ -2359,7 +2359,7 @@ mod tests {
         assert_eq!(resolved_kv("hy4_flash", &[("MLA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().mla, Mla::Bf16);
         assert_eq!(resolved_kv("hy4_flash", &[("SWA_KV_CACHE", "fp8")]).unwrap().mla, Mla::Fp8);
         assert_eq!(resolved_kv("qwen4", &[("GQA_KV_CACHE", "bf16")]).unwrap().qwen, ServingRow::Bf16);
-        assert_eq!(resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "bf16:bf16")]).unwrap().dense_qwen, Row::Bf16);
+        assert_eq!(resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "bf16:bf16")]).unwrap().dense_qwen, ServingRow::Bf16);
         assert_eq!(resolved_kv("qwen3_5", &[("DRAFT_KV_CACHE", "bf16")]).unwrap().dense_qwen_draft, Plane::Bf16);
         assert_eq!(resolved_kv("minimax_m3", &[("DRAFT_KV_CACHE", "bf16")]).unwrap().minimax_draft, Plane::Bf16);
         assert_eq!(resolved_kv("step5", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().step5, Plane::Bf16.into());
@@ -2478,12 +2478,7 @@ mod tests {
         for family in ["qwen4", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3"] {
             for value in ["i8", "i8:i4", "i4"] {
                 let error = resolved_kv(family, &[("GQA_KV_CACHE", value)]).unwrap_err();
-                let diagnostic = if family == "qwen3_5" {
-                    "needs native dense-Qwen integer KV writer and reader kernels"
-                } else {
-                    "needs K3/K4 integrated serving"
-                };
-                assert!(format!("{error:#}").contains(diagnostic));
+                assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
             }
             assert!(resolved_kv(family, &[]).is_ok());
         }
@@ -2497,7 +2492,7 @@ mod tests {
             assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
         }
         let error = resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "bf16")]).unwrap_err();
-        assert!(format!("{error:#}").contains("needs native MiniMax BF16 target KV writer and reader kernels"));
+        assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
         for family in ["minimax_m3", "inkling2", "inkling2_mini"] {
             let error = resolved_kv(family, &[("DRAFT_KV_CACHE", "i4")]).unwrap_err();
             assert!(format!("{error:#}").contains("windowed or mixed"));
@@ -2693,12 +2688,7 @@ mod tests {
             ("inkling2", "GQA_KV_CACHE"), ("inkling2_mini", "GQA_KV_CACHE")] {
             let i8 = [(key.into(), "i8".into())].into_iter().collect();
             let error = resolve_family_config(&mut args(model, 6, false), family, &i8).unwrap_err();
-            let diagnostic = if family == "qwen3_5" {
-                "needs native dense-Qwen integer KV writer and reader kernels"
-            } else {
-                "needs K3/K4 integrated serving"
-            };
-            assert!(format!("{error:#}").contains(diagnostic), "{family}: {error:#}");
+            assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"), "{family}: {error:#}");
         }
         // Kimi and Hy4 map i8 to the K1 MLA record, refused until their lane serves it.
         for (family, serving) in [("kimi_k3", cuteafd_core::KIMI_K2_MLA_KV_SERVING), ("hy4", cuteafd_core::HY4_K2_MLA_KV_SERVING),
@@ -4404,10 +4394,10 @@ mod tests {
     #[test]
     fn dense_kv_defaults_to_fp8_and_preserves_explicit_formats() {
         use clap::Parser;
-        use cuteafd_core::GqaRowKvLayout;
-        for (extra, expected) in [(&[][..], GqaRowKvLayout::Fp8),
-            (&["--gqa-kv-cache", "bf16"][..], GqaRowKvLayout::Bf16),
-            (&["--gqa-kv-cache", "fp8"][..], GqaRowKvLayout::Fp8)] {
+        use cuteafd_core::GqaRowServingLayout;
+        for (extra, expected) in [(&[][..], GqaRowServingLayout::Fp8),
+            (&["--gqa-kv-cache", "bf16"][..], GqaRowServingLayout::Bf16),
+            (&["--gqa-kv-cache", "fp8"][..], GqaRowServingLayout::Fp8)] {
             let cli = crate::cli::Cli::try_parse_from(
                 ["cuteafd", "plan", "/not-read", "--layout"].into_iter().chain(extra.iter().copied())).unwrap();
             let crate::cli::Commands::Plan(mut args) = cli.command else { panic!("plan") };

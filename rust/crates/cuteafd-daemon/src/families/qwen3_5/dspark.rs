@@ -333,7 +333,7 @@ mod tests {
         let demand = DrafterBytes::block_dspark(&draft, &config, 2, library.sm_count()? as u64, cfg.max_context,
             cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         let mut engine = DenseEngine::with_prefix(&library, &programs, &checkpoint, cfg.clone(), Some(pool_tokens as u64),
-            Some(demand), 2, None, cuteafd_core::GqaRowKvLayout::Fp8, None, false, false)?;
+            Some(demand), 2, None, cuteafd_core::GqaRowServingLayout::Fp8, None, false, false)?;
         let mask = engine.token_embedding().host_rows(&[draft_cfg.mask_token])?;
         let drafter = load_drafter(&engine, &programs, &draft, 2, mask, cuteafd_core::GqaPlaneKvLayout::Bf16)?;
         drafter.prepare_workspace()?;
