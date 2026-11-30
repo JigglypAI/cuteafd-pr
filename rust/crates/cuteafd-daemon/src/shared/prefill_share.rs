@@ -578,14 +578,15 @@ mod tests {
         queue.push(Prompt { id: 0, left: 3 });
         let mut log = Vec::new();
         assert!(queue.due(true));
-        assert!(run(&mut queue, &mut log, 20).is_empty());
+        assert!(run(&mut queue, &mut log, 1).is_empty());
+        let elapsed = queue.last_round;
         queue.settle(true);
-        // 20 ms of prefill owes 5 ms of steps.
+        // A 20% decode share owes one quarter of the measured prefill time.
         assert!(!queue.due(true));
         assert!(queue.due(false), "nothing decoding: prefill continues");
-        queue.stepped(0.004);
+        queue.stepped(elapsed * 0.2);
         assert!(!queue.due(true));
-        queue.stepped(0.002);
+        queue.stepped(elapsed * 0.1);
         assert!(queue.due(true));
         assert_eq!(log, vec![0]);
     }
