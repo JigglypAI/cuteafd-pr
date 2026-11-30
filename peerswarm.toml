@@ -65,9 +65,10 @@ idle_alert_cooldown_mins = 60
 
 [summarizer]
 # Fast non-reasoning condenser for titles, comms, and Swarm Pulse (content-hash cached in SQLite).
-# All OpenRouter routes use the dedicated PeerSwarm key; general project clients use
-# ~/.ssh/open-router-general.apikey. Account-level provider/BYOK preferences select
-# the backend; PeerSwarm requests deny provider data collection.
+# Routing order: anthropic/claude-haiku-5.5 -> openai/gpt-6-luna -> deepseek/deepseek-v4.1-flash-1017
+# (all via OpenRouter using the dedicated PeerSwarm key ~/.ssh/open-router-peerswarm.apikey) ->
+# direct api.deepseek.com deepseek-flash. General project clients use ~/.ssh/open-router-general.apikey.
+# Account-level provider/BYOK preferences select the backend; PeerSwarm requests deny provider data collection.
 enabled = true
 api_base = "https://openrouter.ai/api/v1"
 model = "anthropic/claude-haiku-5.5"
@@ -114,6 +115,14 @@ extra_roots = ["~/Developer/cute-worktrees"]
 subdir = "caches"
 # Surface legacy escaping cache directories in `peerswarm disk`
 extra_paths = ["~/.cache/cuteafd/builds"]
+
+[colab]
+# Google Colab overflow GPU lane (`--lane colab`, see peerswarm/PEERSWARM.md §9).
+enabled = true
+default_gpu = "G4"
+max_concurrent_jobs = 2
+default_cu_cap = 30.0
+warn_low_balance_cu = 250.0
 
 # ---------------------------------------------------------------------------
 # Coordinator Peers
@@ -260,17 +269,17 @@ fallback = ["rhea", "moa"]
 [[remote_hosts]]
 host = "maxq"
 role = "quant-and-cpu-gate"
-watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
+watch_paths = ["~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
 host = "kakapo"
 role = "lan-build-seed"
-watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
+watch_paths = ["~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
 host = "cassowary"
 role = "lan-build-seed"
-watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
+watch_paths = ["~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
 host = "ostrich"
