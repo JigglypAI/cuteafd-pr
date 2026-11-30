@@ -2757,13 +2757,15 @@ def test_native_records_bind_actual_row_outputs_to_prompt(tmp_path, monkeypatch,
             golden.golden_kv_records.check_pair(tmp_path,'a','b',1,expected,8,files)
     else:
         # Exercise just provenance; the numeric reader has its own real safetensors tests.
-        proofs = golden.golden_kv_records.check_pair(tmp_path,'a','b',1,expected,8,files)
+        proofs, widths = golden.golden_kv_records.check_pair(tmp_path,'a','b',1,expected,8,files)
         assert 'one/manifest.jsonl' in proofs['a']
+        assert widths == {'a':8, 'b':8}
 
 @pytest.mark.parametrize('arms,value,reason', [
     (('a',), None, 'missing or invalid native vocabulary'),
     (('b',), True, 'missing or invalid native vocabulary'),
     (('a','b'), 0, 'missing or invalid native vocabulary'),
+    (('a',), 9, 'native vocabulary differs from comparison width'),
     (('b',), 9, 'native vocabulary differs from comparison width'),
     (('a','b'), 9, 'native vocabulary differs from comparison width'),
 ])
@@ -2772,6 +2774,7 @@ def test_native_pair_requires_each_producers_vocabulary(tmp_path, monkeypatch, a
     assert check_native_pair(state)['byte_identical']
     receipt = tmp_path/'kv-record-pair-a-b-r1.json'
     assert json.loads(receipt.read_bytes())['vocab'] == 8
+    assert json.loads(receipt.read_bytes())['producer_vocab'] == {'a':8, 'b':8}
     for arm in arms:
         path = tmp_path/arm/'r1/kv-records.json'
         data = json.loads(path.read_bytes())
@@ -2803,14 +2806,15 @@ def test_native_pair_metric_only_produces_no_identity_receipt(tmp_path, monkeypa
     assert not list(tmp_path.glob('kv-record-pair-*.json'))
 
 
-def test_native_pair_requires_consistent_nested_dump_vocabulary(tmp_path, monkeypatch):
+@pytest.mark.parametrize('bad_arm', ['a','b'])
+def test_native_pair_requires_consistent_nested_dump_vocabulary(tmp_path, monkeypatch, bad_arm):
     expected, state = native_record_pair(tmp_path, monkeypatch)
     for arm in ('a','b'):
         directory = tmp_path/arm/'r1/logits'
         directory.mkdir()
         (directory/'kv-records.json').write_text(json.dumps({'kv_records':expected[arm], 'vocab':8}))
     assert check_native_pair(state)['byte_identical']
-    path = tmp_path/'b/r1/logits/kv-records.json'
-    path.write_text(json.dumps({'kv_records':expected['b'], 'vocab':9}))
-    assert check_native_pair(state)['error'] == 'b: dump vocabulary differs from comparison width'
+    path = tmp_path/bad_arm/'r1/logits/kv-records.json'
+    path.write_text(json.dumps({'kv_records':expected[bad_arm], 'vocab':9}))
+    assert check_native_pair(state)['error'] == f'{bad_arm}: dump vocabulary differs from comparison width'
     assert not (tmp_path/'kv-record-pair-a-b-r1.json').exists()

@@ -210,6 +210,7 @@ def arm_inputs(directory, arm, repeat, expected, allowed, vocab, outputs):
         if not run.get(key):
             raise ValueError(f'{arm}: missing native golden provenance {key}')
     inputs = {k: run[k] for k in fields}
+    inputs['vocab'] = produced_vocab
     inputs['references'] = reference_inputs
     inputs['tokens'] = {}
     for path in directory.rglob('tokens.bin'):
@@ -267,4 +268,4 @@ def check_pair(root, left, right, repeat, expected, vocab, outputs):
     if a != b:
         changed = [key for key in a if a[key] != b[key]]
         raise ValueError(f'{left}:{right}: native golden inputs differ outside expected KV records: {changed}')
-    return {left: files_a, right: files_b}
+    return {left: files_a, right: files_b}, {left: a['vocab'], right: b['vocab']}

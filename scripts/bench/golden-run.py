@@ -1906,9 +1906,9 @@ def compare_pairs(state, pairs, repeats):
                                for path in paths]
                     if not outputs:
                         raise ValueError('native KV pair has no reportable output')
-                    files = golden_kv_records.check_pair(state['root'], a, b, repeat, expected, state.get('vocab'), outputs)
+                    files, producer_vocab = golden_kv_records.check_pair(state['root'], a, b, repeat, expected, state.get('vocab'), outputs)
                     receipt.write_text(json.dumps(dict(repeat=repeat, baseline=a, candidate=b,
-                        vocab=state['vocab'], declaration_file_sha256=raw_hash, declaration_sha256=hashes, producer_file_sha256=files,
+                        vocab=state['vocab'], producer_vocab=producer_vocab, declaration_file_sha256=raw_hash, declaration_sha256=hashes, producer_file_sha256=files,
                         matched_records={arm:expected[arm] for arm in (a,b)}), indent=2) + '\n')
                 except (ValueError, OSError) as error:
                     results.append(dict(a=a, b=b, repeat=repeat, file='kv-records.json', error=str(error)))
