@@ -232,7 +232,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
             Item::new(Category::Embedding, "embedding", "bf16", w.embedding, Basis::Exact),
             Item::new(Category::Weights, "target core", checkpoint.core_view().name(), w.target, Basis::Exact),
             Item::new(Category::Drafter, "dSpark drafter core", checkpoint.core_view().name(), w.drafter, Basis::Exact),
-            Item::new(Category::Drafter, "dSpark drafter experts", "exl3-k4-mul1", draft_experts, Basis::Exact),
+            Item::new(Category::Drafter, "dSpark drafter experts", "exl3-k45-mul1", draft_experts, Basis::Exact),
             Item::new(Category::Kv, "HCA SWA-128 rings", "584 B records", SLOT_CAPACITY * kv[gpu].swa_ring_bytes(), Basis::Formula),
             Item::new(Category::Kv, "HCA compressor pending planes", "f32", SLOT_CAPACITY * kv[gpu].pending_bytes(), Basis::Formula),
             Item::new(Category::Kv, "dSpark context rings", request.formats.draft.label(), SLOT_CAPACITY * kv[gpu].dspark_ring_bytes(), Basis::Formula),
@@ -295,7 +295,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
             let layers = if ranks == 0 { routed.len() } else { onboarded };
             let bytes = routed[..layers].iter().map(|&l| gpu_layer_bytes(l)).sum::<Result<u64>>()?;
             device.items.push(Item::new(Category::Experts, format!("routed experts ({layers} layers{})",
-                if gpus == 2 { ", TP2" } else { "" }), "exl3-k4-mul1", bytes, Basis::Exact));
+                if gpus == 2 { ", TP2" } else { "" }), "exl3-k45-mul1", bytes, Basis::Exact));
         }
         device.items.push(Item::new(Category::Kv, "MLA-DSA records", request.formats.mla.label(), k.mla_bytes(pool_tokens), Basis::Formula));
         device.items.push(Item::new(Category::Kv, "DSA indexer keys", "fp8 132 B", k.indexer_bytes(pool_tokens), Basis::Formula));
@@ -312,7 +312,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, experts: &Expe
         }).sum::<Result<u64>>()?;
         devices.push(DeviceLayout { kind: DeviceKind::Spark, index: rank as u32,
             capacity_bytes: request.spark_bytes[rank], worker_budget_bytes: request.spark_bytes[rank], kv_tokens: 0,
-            items: vec![Item::new(Category::Experts, format!("routed experts TP{ranks} rank {rank}"), "exl3-k4-mul1",
+            items: vec![Item::new(Category::Experts, format!("routed experts TP{ranks} rank {rank}"), "exl3-k45-mul1",
                 bytes, Basis::Exact)] });
     }
 

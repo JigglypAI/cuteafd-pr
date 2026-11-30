@@ -200,21 +200,35 @@ mod tests {
                     "{key}: wrong refusal: {:?}", report.hints);
             }
             if key == "ernie55f:exl3" {
-                // ERNIE E3 is not executable yet, but real planner admission
-                // must retain all eight workers rather than refusing by count
-                // or silently reducing the topology.
+                // The contract is filtered through the real package recipe by
+                // place(). A list of device budgets alone cannot prove TP8 is
+                // supported; a Planned runtime masks fits/placement_supported.
+                let experts = report.experts.as_ref().expect("ERNIE N8 expert contract");
+                assert_eq!(experts.package, "ernie55f:exl3-k45-mul1", "{key}: wrong native recipe");
+                assert!(experts.spark_worlds.contains(&8), "{key}: recipe refuses TP8: {experts:?}");
                 if report.runtime == Some(cuteafd_loader::plan::RuntimeStatus::Planned) {
-                    assert!(!report.wip_launchable(), "{key}: planned runtime must not launch");
-                    assert!(report.hints.iter().any(|hint| hint.what ==
-                        "planned family has no executable serving admission in this build"), "{key}: wrong refusal");
+                    // The report's final Planned guard intentionally clears both
+                    // flags. Only Planned component/runtime hints may remain;
+                    // any actual geometry, package, or capacity refusal fails.
+                    assert!(!report.fits && !report.placement_supported && !report.wip_launchable(),
+                        "{key}: planned runtime must not launch");
+                    let planned = "planned family has no executable serving admission in this build";
+                    assert!(report.hints.iter().any(|hint| hint.what == planned), "{key}: wrong refusal");
+                    assert!(report.hints.iter().all(|hint| hint.what == planned ||
+                        (hint.what.starts_with("ERNIE 5.5 Flash ") && hint.what.ends_with(" execution is planned (#23)"))),
+                        "{key}: unexpected planner refusal: {:?}", report.hints);
                 }
                 let layout = report.memory_layout.as_ref().expect("ERNIE N8 planned layout");
+                assert!(layout.pool_tokens > 0 && layout.devices.iter().all(|device| device.used_bytes() <= device.capacity_bytes),
+                    "{key}: solved layout must fit its pool and device capacities");
                 let spark_devices: Vec<_> = layout.devices.iter().filter(|device|
                     device.kind == cuteafd_core::memory_layout::DeviceKind::Spark).collect();
-                assert_eq!(spark_devices.len(), 8, "{key}: wrong planned Spark count");
+                assert_eq!(spark_devices.iter().map(|device| device.index).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>(),
+                    "{key}: wrong planned Spark ranks");
                 for device in spark_devices {
                     assert_eq!(device.worker_budget_bytes, spark_rank_bytes[device.index as usize], "{key} rank {}", device.index);
-                    assert!(device.used_bytes() <= device.capacity_bytes, "{key}: device capacity exceeded");
+                    assert!(device.items.iter().any(|item| item.category == cuteafd_core::memory_layout::Category::Experts &&
+                        item.format == "exl3-k45-mul1" && item.bytes > 0), "{key}: rank {} lost native expert ownership", device.index);
                 }
             }
             // Coverage follows each family's own runtime status: a Planned family must
