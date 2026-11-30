@@ -1111,8 +1111,7 @@ if "--resolve-settings-only" in args:
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
         model_type = checkpoint.get("model_type","")
         draft = named.get("DRAFT_KV_CACHE")
-        if draft in ("i8", "i4") or (draft == "fp8" and ("minimax" in model_type.lower()
-                or model_type in ("qwen3_5","qwen3_8"))):
+        if draft in ("i8", "i4"):
             print("Error: unsupported DRAFT_KV_CACHE",file=sys.stderr)
             sys.exit(2)
         print(json.dumps(dict(speculator="off")))
@@ -3793,7 +3792,7 @@ def test_p3c_optin_records_launch_without_settings_only_hop(tmp_path, family, ke
 
 @pytest.mark.parametrize("family,keys", [
     *((family, f"DRAFT_KV_CACHE={record}\n") for family, records in [
-        ("qwen3_5", ("fp8", "i8", "i4")), ("minimax_m3", ("fp8", "i8")),
+        ("qwen3_5", ("i8", "i4")), ("minimax_m3", ("i8",)),
         ("inkling2", ("i8",)), ("inkling2_mini", ("i8",)),
     ] for record in records),
 ])

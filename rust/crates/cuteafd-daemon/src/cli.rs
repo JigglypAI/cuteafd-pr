@@ -1140,9 +1140,8 @@ mod tests {
                 assert_eq!(actual, expected.label(), "{command}");
             }
         }
-        // Production serve-qwen35 and serve-minimax fix --draft-kv-cache to BF16 until Phase 3
-        // integrated FP8 qualification lands; qwen35-golden keeps BF16/FP8 for qualification.
-        for flags in [vec![], vec!["--draft-kv-cache", "bf16"]] {
+        for (flags, expected) in [(vec![], GqaPlaneKvLayout::Bf16), (vec!["--draft-kv-cache", "bf16"], GqaPlaneKvLayout::Bf16),
+            (vec!["--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8)] {
             for command in ["serve-qwen35", "serve-minimax"] {
                 let parsed = super::Cli::try_parse_from(
                     ["cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so"]
@@ -1152,14 +1151,14 @@ mod tests {
                     super::Commands::ServeMinimax(args) => args.draft_kv_cache,
                     _ => panic!("expected dense/minimax serve command"),
                 };
-                assert_eq!(actual, GqaPlaneKvLayout::Bf16, "{command}");
+                assert_eq!(actual, expected, "{command}");
             }
         }
         for command in ["serve-qwen35", "serve-minimax"] {
             assert!(super::Cli::try_parse_from([
                 "cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so",
-                "--draft-kv-cache", "fp8"
-            ]).is_err(), "{command} must refuse fp8 until integrated qualification");
+                "--draft-kv-cache", "i4"
+            ]).is_err(), "{command} has no compiled i4 draft path");
         }
         for (flags, expected) in [(vec![], GqaPlaneKvLayout::Bf16),
             (vec!["--draft-kv-cache", "bf16"], GqaPlaneKvLayout::Bf16),

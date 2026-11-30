@@ -656,15 +656,10 @@ pub fn require_p3d_kv_serving(family: &str, set: &KvFormatSet, draft: Option<&st
     }
     if let Some(draft) = draft {
         let precision = draft.parse::<KvPrecision>()?;
-        let (supported, accepted) = match family {
-            "qwen3_5" | "minimax_m3" => ("bf16", precision == Bf16),
-            "inkling2" | "inkling2_mini" => ("fp8, bf16", matches!(precision, Fp8 | Bf16)),
-            // Qwen4's native MTP follows its target. Its config has no independent draft key.
-            _ => return Ok(()),
-        };
-        if !accepted {
+        // Qwen4's native MTP follows its target and exposes no independent draft key.
+        if family != "qwen4" && !matches!(precision, Fp8 | Bf16) {
             return Err(KvFormatError::Unsupported {
-                cache: "DRAFT_KV_CACHE", choice: draft.to_owned(), supported,
+                cache: "DRAFT_KV_CACHE", choice: draft.to_owned(), supported: "bf16, fp8",
             });
         }
     }

@@ -614,13 +614,12 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             resolve_draft_kv_config(args, cfg)?;
             if draft { fixed_kv(family, DRAFT_KV_CACHE, Some(args.draft_kv_cache), cuteafd_core::GqaPlaneKvLayout::Fp8)?; }
         }
-        // Dense Qwen (DSpark/MTP) and MiniMax M3 (bundled dSpark) layouts support BF16/FP8,
-        // but launch selection stays fixed BF16 until Phase 3 integrated serving qualification.
+        // The generic CLI draft default is FP8. These families default to BF16 unless explicitly selected.
         "qwen3_5" | "minimax_m3" => {
             resolve_draft_kv_config(args, cfg)?;
-            if draft { fixed_kv(family, DRAFT_KV_CACHE, Some(args.draft_kv_cache), cuteafd_core::GqaPlaneKvLayout::Bf16)?; }
-            if family == "qwen3_5" { args.kv.dense_qwen_draft = cuteafd_core::GqaPlaneKvLayout::Bf16; }
-            else { args.kv.minimax_draft = cuteafd_core::GqaPlaneKvLayout::Bf16; }
+            let layout = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::Bf16 };
+            if family == "qwen3_5" { args.kv.dense_qwen_draft = layout; }
+            else { args.kv.minimax_draft = layout; }
         }
         "mimo_v2" | "muse_spark" => {
             args.kv.windowed_draft = draft_choice.map(str::parse).transpose()?;
@@ -2422,11 +2421,8 @@ mod tests {
         // A windowed mtp_dspark ring has no i4 record.
         assert!(refused("mistral_large4", &[("DRAFT_KV_CACHE", "i4")]).contains("windowed drafter"));
         assert!(refused("mistral_large4", &[("DRAFT_KV_CACHE", "i8:i8")]).contains("DRAFT_KV_CACHE"));
-        assert!(refused("minimax_m3", &[("GQA_KV_CACHE", "bf16")]).contains("minimax_m3 GQA_KV_CACHE=bf16"));
-        assert!(refused("qwen3_5", &[("DRAFT_KV_CACHE", "fp8")]).contains("needs K3/K4 integrated serving"));
-        assert!(refused("minimax_m3", &[("DRAFT_KV_CACHE", "fp8")]).contains("needs K3/K4 integrated serving"));
         for family in ["inkling2", "inkling2_mini"] {
-            assert!(refused(family, &[("SWA_KV_CACHE", "fp8")]).contains("SWA ring supports only bf16 or i8"), "{family}");
+            assert!(refused(family, &[("SWA_KV_CACHE", "fp8")]).contains("Inkling SWA"), "{family}");
         }
         // NoPE records refuse a RoPE component; RoPE families have no non-BF16 RoPE layout yet.
         assert!(refused("glm5_flash", &[("MLA_KV_CACHE", "fp8:i8")]).contains("NoPE"));
@@ -2499,7 +2495,7 @@ mod tests {
             for draft in ["bf16", "fp8", "i8", "i4"] {
                 let config = [("GQA_KV_CACHE", "i8:i4"), ("DRAFT_KV_CACHE", draft)];
                 assert_eq!(resolved_kv(family, &config).is_ok(),
-                    draft == "bf16" || family.starts_with("inkling") && draft == "fp8", "{family} {draft}");
+                    matches!(draft, "bf16" | "fp8"), "{family} {draft}");
             }
         }
     }
@@ -2689,12 +2685,6 @@ mod tests {
     #[test]
     fn configured_kv_cache_without_a_layout_fails_closed_on_every_planner_path() {
         let model = std::path::Path::new("/model");
-        for (family, key) in [("qwen4", "GQA_KV_CACHE"), ("qwen3_5", "GQA_KV_CACHE"),
-            ("inkling2", "GQA_KV_CACHE"), ("inkling2_mini", "GQA_KV_CACHE")] {
-            let i8 = [(key.into(), "i8".into())].into_iter().collect();
-            let error = resolve_family_config(&mut args(model, 6, false), family, &i8).unwrap_err();
-            assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"), "{family}: {error:#}");
-        }
         // Kimi and Hy4 map i8 to the K1 MLA record, refused until their lane serves it.
         for (family, serving) in [("kimi_k3", cuteafd_core::KIMI_K2_MLA_KV_SERVING), ("hy4", cuteafd_core::HY4_K2_MLA_KV_SERVING),
             ("hy4_flash", cuteafd_core::HY4_K2_MLA_KV_SERVING)] {
@@ -2709,7 +2699,7 @@ mod tests {
         std::fs::write(dir.path().join("config.json"),
             serde_json::to_vec(&cuteafd_loader::plan::testing::qwen4_config(4)).unwrap()).unwrap();
         let config = dir.path().join("launch.config");
-        for (value, refused) in [("i8", true), ("i8:i4", true), ("i4", true), ("bf16", false), ("fp8", false)] {
+        for (value, refused) in [("i8", false), ("i8:i4", false), ("i4", false), ("bf16", false), ("fp8", false), ("i4:i8", true)] {
             std::fs::write(&config, format!("GQA_KV_CACHE={value}\n")).unwrap();
             for settings_only in [true, false] {
                 let mut request = args(dir.path(), 0, false);
@@ -2718,7 +2708,7 @@ mod tests {
                 request.resolve_settings_only = settings_only;
                 request.speculator = "off".into();
                 let result = run_plan(request).map_err(|error| format!("{error:#}"));
-                let kv_refusal = result.as_ref().err().is_some_and(|error| error.contains(&format!("GQA_KV_CACHE={value} needs K3/K4 integrated serving")));
+                let kv_refusal = result.as_ref().err().is_some_and(|error| error.contains(&format!("no {value} layout")));
                 assert_eq!(kv_refusal, refused, "GQA_KV_CACHE={value} settings_only={settings_only}: {result:?}");
             }
         }
@@ -2747,13 +2737,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_kv_layouts_are_selectable_by_no_family_yet() {
-        // The v1 i8/i4 records are defined in cuteafd-core; the GLM families map MLA_KV_CACHE
-        // (and ML4's DRAFT_KV_CACHE) to the MLA records but refuse them until this build serves
-        // the K2 records (cuteafd_core::K2_MLA_KV_SERVING). Every spelling therefore fails closed on every
-        // KV key, whether the family stores that kind (no layout, or no kernels) or not (wrong
-        // kind). Only MiMo's existing i8 (its legacy s8/g32 record, a different layout)
-        // resolves, on its GQA and SWA keys.
+    fn integer_kv_layouts_select_only_implemented_family_cache_types() {
         let spellings = cuteafd_core::MlaIntKvLayout::ALL.map(cuteafd_core::MlaIntKvLayout::label).into_iter()
             .chain(cuteafd_core::GqaRowIntKvLayout::ALL.map(cuteafd_core::GqaRowIntKvLayout::label));
         // Once each lane serves its K2 records: GLM-family MLA records (NoPE GLM Flash names no
@@ -2786,8 +2770,11 @@ mod tests {
             for family in families {
                 for key in [MLA_KV_CACHE, GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE] {
                     let result = resolved_kv(family, &[(key, label)]);
-                    if p3c_selects(family, key, label) {
-                        result.unwrap();
+                    let native_gqa = matches!(family, "qwen4" | "qwen3_5" | "minimax_m3" | "inkling2" | "inkling2_mini")
+                        && key == GQA_KV_CACHE && label.parse::<cuteafd_core::GqaRowServingLayout>().is_ok();
+                    let inkling_ring = matches!(family, "inkling2" | "inkling2_mini") && key == SWA_KV_CACHE && label == "i8";
+                    if native_gqa || inkling_ring || p3c_selects(family, key, label) {
+                        assert!(result.is_ok(), "{family} {key}={label}: {result:?}");
                     } else if k2_selects(family, key, label) {
                         let kv = result.unwrap();
                         assert!(kv.mla.int().is_some() || kv.ml4_draft.int().is_some() || kv.kimi_mla_draft.int().is_some()
@@ -2837,7 +2824,7 @@ mod tests {
                 assert!(resolve_family_config(&mut args(model, 6, false), family, &i8_cfg).is_err(), "{family} i8");
             }
         }
-        // Dense Qwen and MiniMax M3 keep DRAFT_KV_CACHE fixed BF16 until integrated FP8 qualification.
+        // Each dedicated draft owner defaults to BF16 and honors explicit FP8.
         for family in ["qwen3_5", "minimax_m3"] {
             let mut unset = args(model, 6, false);
             unset.draft_kv_cache = GqaPlaneKvLayout::Fp8;
@@ -2847,7 +2834,10 @@ mod tests {
                 (GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16), "{family}");
             let mut request = args(model, 6, false);
             resolve_family_config(&mut request, family, &bf16).unwrap();
-            assert!(resolve_family_config(&mut args(model, 6, false), family, &fp8).is_err(), "{family} fp8");
+            resolve_family_config(&mut request, family, &fp8).unwrap();
+            let layout = options(&request).unwrap().layout.unwrap();
+            let selected = if family == "qwen3_5" { layout.dense_qwen_draft_kv } else { layout.minimax_draft_kv };
+            assert_eq!(selected, GqaPlaneKvLayout::Fp8, "{family}");
             for bad in ["int8", "i8", "i4", "fp8:fp8"] {
                 let unsupported = [("DRAFT_KV_CACHE".into(), bad.into())].into_iter().collect();
                 assert!(resolve_family_config(&mut args(model, 6, false), family, &unsupported).is_err(), "{family} {bad}");
