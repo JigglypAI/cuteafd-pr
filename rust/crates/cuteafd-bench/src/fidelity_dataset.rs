@@ -351,6 +351,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
     match (commit, config) {
         (FLASH_REVISION, FLASH_CONFIG) => Some(FLASH_MANIFEST_SHA256),
         (MIMO_PRO_REVISION, MIMO_PRO_CONFIG) => Some(MIMO_PRO_MANIFEST_SHA256),
+        (QWEN_REVISION, QWEN_CONFIG) => Some(QWEN_MANIFEST_SHA256),
         (QWEN35_9B_REVISION, QWEN35_9B_CONFIG) => Some(QWEN35_9B_MANIFEST_SHA256),
         (QWEN38_27B_REVISION, QWEN38_27B_CONFIG) => Some(QWEN38_27B_MANIFEST_SHA256),
         (STEP5_REVISION, STEP5_CONFIG) => Some(STEP5_MANIFEST_SHA256),
@@ -875,6 +876,28 @@ fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'stat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qwen4_rejects_index_matching_corrupt_manifest_in_both_loaders() {
+        let cache = tempfile::tempdir().unwrap();
+        let publication = cache.path().join(REPOSITORY.replace('/', "--")).join(QWEN_REVISION);
+        let directory = publication.join(QWEN_CONFIG);
+        std::fs::create_dir_all(&directory).unwrap();
+        // A truncated manifest and an index that endorses its bytes must still fail the independent pin.
+        let truncated = b"{";
+        std::fs::write(directory.join("manifest.json"), truncated).unwrap();
+        let index = serde_json::json!({"schema": "cuteafd.fidelity.configs/1", "configs": [{
+            "name": QWEN_CONFIG, "path": format!("{QWEN_CONFIG}/manifest.json"), "sha256": digest(truncated)
+        }]});
+        std::fs::write(publication.join("configs.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+
+        assert_eq!(pinned_manifest_sha256(REPOSITORY, QWEN_REVISION, QWEN_CONFIG), Some(QWEN_MANIFEST_SHA256));
+        let cached = load_cached(cache.path(), REPOSITORY, QWEN_REVISION, QWEN_CONFIG).unwrap_err();
+        let fetched = download(&ureq::Agent::new(), cache.path(), REPOSITORY, QWEN_REVISION, QWEN_CONFIG).unwrap_err();
+        for error in [cached, fetched] {
+            assert_eq!(error.to_string(), "pinned manifest checksum differs");
+        }
+    }
+
     #[test]
     fn concurrent_store_keeps_an_identical_copy_and_refuses_a_different_one() {
         let dir = tempfile::tempdir().unwrap();
