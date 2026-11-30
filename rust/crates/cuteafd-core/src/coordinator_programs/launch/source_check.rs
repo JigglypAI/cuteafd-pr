@@ -27,7 +27,7 @@ const PRECISION: [&str; 2] = ["select_sparse_mla_manifest", "with_sparse_mla_pre
 const RAW: [&str; 2] = ["from_manifest_bytes", "from_planner_manifest"];
 
 /// (file under `rust/crates`, enclosing function or "", name, count): the definitions and the entry points.
-const ENTRY_POINTS: [(&str, &str, &str, usize); 12] = [
+const ENTRY_POINTS: [(&str, &str, &str, usize); 13] = [
     ("cuteafd-core/src/attention.rs", "", "select_sparse_mla_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/launch.rs", "", "select_mla_record_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/launch.rs", "", "select_sparse_mla_manifest", 1),
@@ -40,6 +40,7 @@ const ENTRY_POINTS: [(&str, &str, &str, usize); 12] = [
     ("cuteafd-daemon/src/families/glm5_flash/mod.rs", "select_launch", "from_manifest_bytes", 1),
     ("cuteafd-ffi/src/shared/programs.rs", "for_launch", "with_mla_record", 1),
     ("cuteafd-ffi/src/shared/programs.rs", "for_launch", "with_sparse_mla_precision", 1),
+    ("cuteafd-loader/src/plan/layout/glm5_flash.rs", "layout_with_native", "from_planner_manifest", 1),
 ];
 /// The method definitions, inside `impl` blocks.
 const METHODS: [(&str, &str, &str, usize); 2] = [
@@ -47,7 +48,7 @@ const METHODS: [(&str, &str, &str, usize); 2] = [
     ("cuteafd-ffi/src/shared/programs.rs", "", "with_sparse_mla_precision", 1),
 ];
 /// Precision calls that have not moved to the entry points. When one moves, remove it here in the same commit.
-const PRECISION_CALLS: [(&str, &str, &str, usize); 8] = [
+const PRECISION_CALLS: [(&str, &str, &str, usize); 7] = [
     ("cuteafd-daemon/src/families/deepseek_v4/mod.rs", "load", "select_sparse_mla_manifest", 1),
     ("cuteafd-daemon/src/families/deepseek_v4/mod.rs", "with_engine", "with_sparse_mla_precision", 1),
     ("cuteafd-daemon/src/families/glm5/mod.rs", "with_resolved_engine_media", "select_sparse_mla_manifest", 1),
@@ -55,7 +56,6 @@ const PRECISION_CALLS: [(&str, &str, &str, usize); 8] = [
     ("cuteafd-loader/src/plan/layout.rs", "select_card_plans", "select_sparse_mla_manifest", 1),
     ("cuteafd-loader/src/plan/layout/glm5.rs", "layout", "select_sparse_mla_manifest", 1),
     ("cuteafd-loader/src/plan/layout/glm5.rs", "native_layout_with_metadata", "select_sparse_mla_manifest", 1),
-    ("cuteafd-loader/src/plan/layout/glm5_flash.rs", "layout_with_native", "select_sparse_mla_manifest", 1),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

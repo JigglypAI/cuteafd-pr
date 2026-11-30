@@ -59,6 +59,12 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
     let admitted = (|| -> anyhow::Result<(placement::Placement, glmf::GlmfWorkingSet)> {
         // The launch's NoPE latent records (`MLA_KV_CACHE`) size the pool.
         let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv)?;
+        let fp8 = cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8;
+        anyhow::ensure!(fp8 || exlr8.is_none(),
+            "EXLR8 GLM Flash stores fp8 latent records, not {}", cfg.kv_cache);
+        // The fixed-size estimate used without a manifest describes FP8 programs.
+        anyhow::ensure!(fp8 || manifest.is_some(),
+            "GLM Flash {} records need --workspace-manifest with their programs", cfg.kv_cache);
         anyhow::ensure!(!options.tp2_dflash || (ranks == 2 && !options.glmf_drafter_disabled
             && options.drafter_bytes == 0),
             "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
@@ -84,16 +90,16 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
             64, draft_config.as_ref().map(|(_, capacity, _)| capacity.block_rows / capacity.max_batch_sequences - 1),
             options.glm5_attention_plan_rows)?;
         let sms = options.physical_sms.unwrap_or(placement::ArchContext::coordinator(options.rtx_bytes[0], None).sms);
-        let selected_manifest = manifest.map(|manifest| -> anyhow::Result<_> {
-            let mut selected = manifest.clone();
-            cuteafd_core::attention::select_sparse_mla_manifest(&mut selected,
-                report.attention_precision.as_ref().map(|precision| precision.mode).unwrap_or_default());
-            cuteafd_core::coordinator_programs::select_card_plans(&mut selected, sms)?;
-            cuteafd_core::coordinator_programs::select_core_view_plans(&mut selected, attention_plan,
-                |name| glmf::recipe_program(name, decode_rows > 64, ranks == 2))?;
-            Ok(selected)
+        // The same selection as the daemon's: this launch's record first, then the card's plans.
+        let card_manifest = shape.manifest.clone().map(|manifest| -> anyhow::Result<_> {
+            use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
+            let selected = launch_manifest(&RawManifest::from_planner_manifest(manifest)?, LaunchPrograms {
+                family: "glm5_flash", record: cfg.kv_cache,
+                precision: report.attention_precision.as_ref().map(|precision| precision.mode).unwrap_or_default() })?;
+            Ok(selected.for_card(sms)?.with_attention_plan(attention_plan,
+                |name| glmf::recipe_program(name, decode_rows > 64, ranks == 2))?)
         }).transpose()?;
-        let manifest = selected_manifest.as_ref();
+        let manifest = card_manifest.as_ref().map(|card| card.manifest());
         // Context and step admission use the same boot-time numerical recipe as serving.
         let context_programs = if ranks == 2 && !matches!(report.requested_attention,
             Some(placement::AttentionPlacement::Heads | placement::AttentionPlacement::Layers)) {
