@@ -461,7 +461,8 @@ def _spark_table(tmp_path, expert_families, exlr8):
     gate = gate[:gate.index('\n')]
     switches = ['DSV4', 'GLM', 'MIMO', 'GLMF', 'QWEN4', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE']
     script = tmp_path / 'gate.cmake'
-    script.write_text(''.join(f'set(CUTEAFD_ENABLE_{name}_AOT OFF)\n' for name in switches)
+    script.write_text('cmake_policy(SET CMP0057 NEW)\n'
+        + ''.join(f'set(CUTEAFD_ENABLE_{name}_AOT OFF)\n' for name in switches)
         + f'set(CUTEAFD_ENABLE_EXLR8_AOT {"ON" if exlr8 else "OFF"})\n'
         + f'set(CUTEAFD_EXPERT_FAMILIES "{";".join(expert_families)}")\n' + scan + '\n'
         + gate + '\n  message(STATUS "TABLE=ON PARTIAL=${CUTEAFD_PARTIAL_REPLY_PROGRAMS}")\nelse()\n'

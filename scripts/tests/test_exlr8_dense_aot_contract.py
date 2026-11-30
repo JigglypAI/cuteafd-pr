@@ -570,7 +570,7 @@ def minimax_forward_fixture():
         "compile_program": lambda launch, **kwargs: kwargs,
         "_dtype": lambda dtype: dtype, "AffineNorm": lambda *args: None,
         "_ResidualNorm": lambda **kwargs: None,
-        "_RouterScores": lambda: None, "_KvPack": lambda heads=4: None, "_IndexCacheGather": lambda: None,
+        "_RouterScores": lambda: None, "_KvPack": lambda heads=4, kv_format="fp8": None, "_IndexCacheGather": lambda: None,
     }
     modules = {}
     for source, names in (("pointwise", ("compile_affine_norm_aot",)),
