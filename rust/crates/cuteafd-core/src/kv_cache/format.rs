@@ -1239,6 +1239,7 @@ mod tests {
         round_trips::<GqaPlaneKvLayout>();
         round_trips::<GqaPlaneServingLayout>();
         round_trips::<GqaRowKvLayout>();
+        round_trips::<GqaRowServingLayout>();
         round_trips::<MimoKvLayout>();
         round_trips::<GqaPagePlaneKvLayout>();
         round_trips::<DsparkRingKvLayout>();

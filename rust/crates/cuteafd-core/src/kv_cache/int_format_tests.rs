@@ -1,6 +1,6 @@
 use super::*;
 use crate::kv_cache::format::{
-    GqaKvFormat, GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaRowKvLayout, KvFormatSet, KvPrecision, MimoKvLayout,
+    GqaKvFormat, GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaRowKvLayout, GqaRowServingLayout, KvFormatSet, KvPrecision, MimoKvLayout,
     MlaKvFormat, MlaKvLayout, PhysicalKvLayout,
 };
 use serde_json::Value;
@@ -536,4 +536,31 @@ fn signed_layout_spec_matches_the_rust_layouts() {
     let stated = SPEC.lines().find_map(|line| line.strip_prefix("Layout table SHA-256: `")?.strip_suffix('`'))
         .expect("spec states its table hash");
     assert_eq!((digest.as_str(), stated), (LAYOUT_TABLE_SHA256, LAYOUT_TABLE_SHA256));
+}
+
+#[test]
+fn serving_rows_preserve_legacy_identity_and_use_k1_integer_records() {
+    use crate::kv_cache::KvRecords;
+    for (serving, legacy) in [
+        (GqaRowServingLayout::Bf16, GqaRowKvLayout::Bf16),
+        (GqaRowServingLayout::Fp8, GqaRowKvLayout::Fp8),
+    ] {
+        assert_eq!(serving.record_bytes(2, 256), legacy.record_bytes(2, 256));
+        assert_eq!(serving.program_suffix(), legacy.program_suffix());
+        assert_eq!(KvRecords::gqa_serving_rows(serving, 2, 256),
+            KvRecords::gqa_rows(legacy, 2, 256));
+    }
+    let mut identities = std::collections::HashSet::new();
+    for &serving in GqaRowServingLayout::ALL {
+        let identity = KvRecords::gqa_serving_rows(serving, 2, 256);
+        assert!(identities.insert(identity));
+        assert_eq!(identity.record_bytes(), Some(serving.record_bytes(2, 256)));
+        if let Some(integer) = serving.integer() {
+            assert_eq!(serving.record_bytes(2, 256), integer.record_bytes(2, 256, 256));
+            assert_eq!(serving.program_suffix(), integer.program_suffix());
+            assert_eq!(serving.version(), KV_INT_LAYOUT_VERSION as u8);
+        }
+    }
+    assert_eq!("i8:i4".parse::<GqaRowServingLayout>(), Ok(GqaRowServingLayout::I8I4));
+    assert!("i8:i4".parse::<GqaRowKvLayout>().is_err());
 }
