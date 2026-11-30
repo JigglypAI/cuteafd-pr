@@ -11,3 +11,4 @@ pub mod minimax_m3;
 pub mod inkling2;
 pub mod inkling2_mini;
 pub mod qwen_dense;
+pub mod qwen4;

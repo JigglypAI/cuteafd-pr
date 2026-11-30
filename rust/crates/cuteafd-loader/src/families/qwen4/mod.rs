@@ -28,6 +28,28 @@ pub fn selected_program(name: &str, layout: cuteafd_core::GqaRowServingLayout) -
     name.starts_with("qwen4_") && kv_record_program(name).is_none_or(|candidate| candidate == layout)
 }
 
+/// Check paged-record ABI and the decode/prefill routes actually required by this launch.
+pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>,
+    layout: cuteafd_core::GqaRowServingLayout, decode_rows: u64) -> anyhow::Result<()> {
+    if layout.legacy().is_some() { return Ok(()); }
+    let cap = if decode_rows > VERIFY_ROWS as u64 { 128 } else { 64 };
+    let suffix = layout.program_suffix();
+    let required = [format!("qwen4_attn_post{suffix}"), format!("qwen4_sparse_gqa{suffix}_m{cap}"),
+        format!("qwen4_sparse_gqa{suffix}_m4096")];
+    let entries = manifest.and_then(|m| m["programs"].as_array())
+        .ok_or_else(|| anyhow::anyhow!("Qwen4 integer target requires a native program manifest"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        let Some(name) = entry["name"].as_str().filter(|n| kv_record_program(n) == Some(layout)) else { continue; };
+        anyhow::ensure!(seen.insert(name), "duplicate selected Qwen4 integer target export {name}");
+        cuteafd_ffi::qwen4::validate_record_entry(name, entry)?;
+    }
+    for name in required {
+        anyhow::ensure!(seen.contains(name.as_str()), "missing selected Qwen4 integer target export {name}");
+    }
+    Ok(())
+}
+
 /// Header inventory must match runtime load_matching. Leave the other family
 /// namespaces alone for callers that share the image's manifest.
 pub fn select_record_manifest(manifest: &mut serde_json::Value, layout: cuteafd_core::GqaRowServingLayout) {
@@ -223,3 +245,31 @@ mod kv_record_tests {
     }
 }
 
+
+#[cfg(test)]
+mod native_record_tests {
+    use super::*;
+    use cuteafd_core::GqaRowServingLayout as Layout;
+
+    #[test]
+    fn sparse_integer_target_uses_real_compiler_pages_and_required_capacities() -> anyhow::Result<()> {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen4_integer_records.json"))?;
+        let validate = |m: &serde_json::Value, rows| validate_integer_target_records(Some(m), Layout::I8I4, rows);
+        for rows in [64, 128] { validate(&manifest, rows)?; }
+        let entries = manifest["programs"].as_array().unwrap();
+        for (index, entry) in entries.iter().enumerate() {
+            let name = entry["name"].as_str().unwrap();
+            let mut missing = manifest.clone();
+            missing["programs"].as_array_mut().unwrap().remove(index);
+            assert_eq!(validate(&missing, 64).is_ok(), name.ends_with("_m128"));
+            assert_eq!(validate(&missing, 128).is_ok(), name.ends_with("_m64"));
+            let cache = entry["pointers"].as_array().unwrap().iter().position(|p| p["name"] == "kv_cache").unwrap();
+            let mut corrupt = manifest.clone();
+            corrupt["programs"][index]["pointers"][cache]["shape"] = "[record_slots,816]".into();
+            assert!(validate(&corrupt, 64).unwrap_err().to_string().contains(name));
+        }
+        validate_integer_target_records(None, Layout::Fp8, 128)?;
+        Ok(())
+    }
+}

@@ -205,6 +205,18 @@ pub struct ProgramSpec {
     pub geometry: serde_json::Value,
 }
 
+pub(crate) fn validate_integer_record_operands(name: &str, entry: &serde_json::Value,
+    pointers: &[(&str, &str, &str, &str)], scalars: &[&str]) -> Result<()> {
+    ensure!(entry["pointers"].as_array().is_some_and(|values| values.len() == pointers.len()
+        && values.iter().zip(pointers).all(|(p, &(name, dtype, shape, role))|
+            p["name"] == name && p["dtype"] == dtype && p["shape"] == shape && p["role"] == role)),
+        "{name}: integer KV pointer order, dtype, shape or role differs from its native record");
+    ensure!(entry["scalars"].as_array().is_some_and(|values| values.len() == scalars.len()
+        && values.iter().zip(scalars).all(|(s, &name)| s["name"] == name && s["type"] == "int32")),
+        "{name}: integer KV scalar ABI differs");
+    Ok(())
+}
+
 pub struct Programs<'a> {
     library: &'a NativeLibrary,
     load: LoadFn,
@@ -335,6 +347,7 @@ impl<'a> Programs<'a> {
             let (_, spec) = self.programs.get_mut(name)
                 .with_context(|| format!("manifest program {name} is not in the library"))?;
             if let Err(error) = crate::qwen_dense::validate_record_entry(name, entry)
+                .and_then(|()| crate::qwen4::validate_record_entry(name, entry))
                 .and_then(|()| crate::inkling2::records::validate_entry(name, entry)) {
                 self.record_abi_errors.insert(name.to_owned(), error.to_string());
             }

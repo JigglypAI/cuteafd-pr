@@ -29,6 +29,11 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn super::super::FamilyMo
         Err(error) => return unsupported_prefill(report, error),
     };
     let mut shape = Shape::resolve(input, report, model, options, ShapePolicy::manifest_bounded());
+    if let Err(error) = crate::families::qwen4::validate_integer_target_records(
+        shape.manifest.as_deref(), options.qwen_kv, shape.decode_rows) {
+        report.refuse_placement(error.to_string(), "Install matching Qwen sparse integer KV exports.");
+        return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![error.to_string()] };
+    }
     if let Some(manifest) = &mut shape.manifest {
         crate::families::qwen4::select_record_manifest(std::sync::Arc::make_mut(manifest), options.qwen_kv);
     }

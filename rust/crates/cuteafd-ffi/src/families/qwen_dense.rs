@@ -1,5 +1,5 @@
 //! Pin #54 integer record ABI, shared by offline admission and native binding.
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use cuteafd_core::GqaRowIntKvLayout;
 use serde_json::Value;
 
@@ -37,15 +37,7 @@ pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
           ("out", "bfloat16", &query, "out"), ("scratch", "uint8", "[full_attention_scratch_bytes]", "scratch")]
     };
     let scalars: &[&str] = if writer { &["rows"] } else { &["rows", "table_stride", "splits"] };
-    let pointers = entry["pointers"].as_array();
-    ensure!(pointers.is_some_and(|values| values.len() == operands.len()
-        && values.iter().zip(operands).all(|(p, &(name, dtype, shape, role))|
-            p["name"] == name && p["dtype"] == dtype && p["shape"] == shape && p["role"] == role)),
-        "{name}: dense integer KV pointer order, dtype, shape or role differs from its native record");
-    ensure!(entry["scalars"].as_array().is_some_and(|values| values.len() == scalars.len()
-        && values.iter().zip(scalars).all(|(s, &name)| s["name"] == name && s["type"] == "int32")),
-        "{name}: dense integer KV scalar ABI differs");
-    Ok(())
+    crate::programs::validate_integer_record_operands(name, entry, operands, scalars)
 }
 
 #[cfg(test)]

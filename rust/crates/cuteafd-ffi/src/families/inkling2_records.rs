@@ -69,11 +69,5 @@ pub fn validate_entry(name: &str, entry: &Value) -> Result<()> {
         }
     };
     let scalars: &[&str] = if writer { &["rows"] } else if local { &["rows","tiles"] } else { &["rows","table_stride","tiles"] };
-    ensure!(entry["pointers"].as_array().is_some_and(|values| values.len() == pointers.len()
-        && values.iter().zip(pointers).all(|(p, &(n, d, s, r))| p["name"] == n && p["dtype"] == d && p["shape"] == s && p["role"] == r)),
-        "{name}: integer record pointer order, dtype, shape or role differs");
-    ensure!(entry["scalars"].as_array().is_some_and(|values| values.len() == scalars.len()
-        && values.iter().zip(scalars).all(|(s, &n)| s["name"] == n && s["type"] == "int32")),
-        "{name}: integer record scalar ABI differs");
-    Ok(())
+    crate::programs::validate_integer_record_operands(name, entry, pointers, scalars)
 }
