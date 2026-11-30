@@ -186,7 +186,7 @@ __device__ void mma(const unsigned (&a)[4], unsigned b0, unsigned b1, float (&d)
 
 __global__ void split_mma(const float* x, const uint32_t* codes, const float* su,
                           float* partial, int rows, int k, int n) {
-    __shared__ __half hi[8][128], lo[8][128];
+    __shared__ __align__(4) __half hi[8][128], lo[8][128];
     __shared__ int exponent[8];
     __shared__ float dot[8][8][16];
     const unsigned tid = threadIdx.x, lane = tid % 32, warp = tid / 32;

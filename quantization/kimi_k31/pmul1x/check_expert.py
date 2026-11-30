@@ -18,6 +18,16 @@ from safetensors import safe_open
 from probe import CODEBOOK, HIDDEN, INTERMEDIATE, digest, load_oracle
 
 
+def activation_params(config):
+    data = config.read_bytes()
+    if hashlib.sha256(data).hexdigest() != "d95037631e3f23bf527a9f476f25209b231b46853a84877b9c56d5672b8d1202":
+        raise ValueError("wrong Kimi config digest")
+    cfg = json.loads(data)["text_config"]
+    if cfg["hidden_act"] != "situ":
+        raise ValueError("invalid checkpoint activation")
+    return cfg["activation_situ_beta"], cfg["activation_situ_linear_beta"]
+
+
 class Projection(ctypes.Structure):
     _fields_ = [(s, ctypes.c_void_p) for s in ("tiles", "su", "sv")]
 
@@ -75,7 +85,7 @@ def run(args):
             or matrices[1].shape != (k, n) or matrices[2].shape != (n, k)):
         raise ValueError("incompatible two-projection expert geometry")
     # Exact K3.1 checkpoint params, used by the native Kimi SiTU paths.
-    beta, linear_beta = 4., 25.
+    beta, linear_beta = activation_params(args.config)
     x = x[:33].contiguous()
     gate, up = x @ matrices[0], x @ matrices[1]
     z = (beta * torch.tanh(gate / beta) * torch.sigmoid(gate)) * (linear_beta * torch.tanh(up / linear_beta))
@@ -101,22 +111,33 @@ def run(args):
     capacity = ctypes.c_size_t()
     if query(33, k, n, ctypes.byref(capacity)):
         raise ValueError("invalid expert dimensions")
-    scratch = torch.empty(capacity.value, device=x.device)
+    guarded = torch.full((2 + capacity.value,), float("inf"), device=x.device)
+    scratch = guarded[1:-1]
     y = torch.empty((34, k), device=x.device)
     prev = None
-    for rows in (1, 8, 33):
+    for rows in (*range(1,10),15,16,17,33):
         def launch(capacity):
             return fn(x.data_ptr(), desc, scratch.data_ptr(), capacity, y.data_ptr(),
                       rows, k, n, beta, linear_beta, torch.cuda.current_stream().cuda_stream)
         y.fill_(float("inf"))
         if launch(rows * (2*n + (k//128)*n) - 1) == 0 or not torch.isposinf(y).all():
             raise ValueError("invalid workspace was accepted or wrote output")
-        if launch(scratch.numel()) != 0 or not torch.isposinf(y[rows:]).all():
+        if (launch(scratch.numel()) != 0 or not torch.isposinf(y[rows:]).all()
+                or not torch.isposinf(guarded[[0,-1]]).all()):
             raise RuntimeError("expert launch failure or guard corruption")
         current = y[:rows].clone()
         if prev is not None and not torch.equal(current[:len(prev)].view(torch.int32), prev.view(torch.int32)):
             raise ValueError("expert changed output bits with row count")
         prev = current
+        # Reverse the real rows and poison one neighbour. Compare every
+        # unaffected output bit, including across the 8-row MMA boundary.
+        saved = x[:rows].clone()
+        x[:rows].copy_(saved.flip(0))
+        x[0].fill_(float("nan"))
+        if launch(scratch.numel()) or not torch.equal(
+                y[1:rows].view(torch.int32), current.flip(0)[1:].view(torch.int32)):
+            raise ValueError("neighbouring routes affected output bits")
+        x[:rows].copy_(saved)
         ref = expected[:rows]
         relative = ((current - ref).norm() / ref.norm()).item()
         if not np.isfinite(relative) or relative > 2e-5:
@@ -134,6 +155,7 @@ if __name__ == "__main__":
     parser.add_argument("--input", type=Path)
     parser.add_argument("--input-key", default="x")
     parser.add_argument("--oracle", type=Path)
+    parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--library", type=Path, required=True)
     torch.set_num_threads(1)
     run(parser.parse_args())
