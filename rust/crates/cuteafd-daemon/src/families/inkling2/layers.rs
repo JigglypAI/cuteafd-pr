@@ -119,9 +119,9 @@ impl<'a> Kernels<'a> {
             }
             for situ in [false, true] { ops.push(Op::Gate { situ, precision }); }
             for value in [false, true] { ops.push(Op::Norm { value, precision }); }
-            ops.push(Op::KvPack { precision, fp8: false });
+            ops.push(Op::KvPack { precision, format: cuteafd_core::GqaRowServingLayout::Bf16 });
             if (match kv_format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }) {
-                ops.push(Op::KvPack { precision, fp8: true });
+                ops.push(Op::KvPack { precision, format: cuteafd_core::GqaRowServingLayout::Fp8 });
             }
         }
         for queries in [1, 3] {
@@ -145,10 +145,10 @@ impl<'a> Kernels<'a> {
         Ok(Self { projections: DraftProjections::load_with_output(programs, &[
             (4608, 6144 / head_parts), (4608, 768 / head_parts), (4608, kv),
             (4608, 48 / head_parts), (4608, 32 / head_parts), (4608, 384), (6144 / head_parts, 4608), (64, 1024)], 4096, ProjectionOutput::F32)?,
-            local: Attention::load_rank(programs, Kind::Local, Route::Prefill, false, head_parts)?,
-            global: Attention::load_rank(programs, Kind::Global, Route::Prefill, (match kv_format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }), head_parts)?,
-            local_decode: Attention::load_rank_rows(programs, Kind::Local, Route::Decode, false, head_parts, decode_cap)?,
-            global_decode: Attention::load_rank_rows(programs, Kind::Global, Route::Decode, (match kv_format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }), head_parts, decode_cap)?, kv_format, head_parts,
+            local: Attention::load_rank(programs, Kind::Local, Route::Prefill, cuteafd_core::GqaRowServingLayout::Bf16, head_parts)?,
+            global: Attention::load_rank(programs, Kind::Global, Route::Prefill, kv_format.into(), head_parts)?,
+            local_decode: Attention::load_rank_rows(programs, Kind::Local, Route::Decode, cuteafd_core::GqaRowServingLayout::Bf16, head_parts, decode_cap)?,
+            global_decode: Attention::load_rank_rows(programs, Kind::Global, Route::Decode, kv_format.into(), head_parts, decode_cap)?, kv_format, head_parts,
             add: programs.library().f32_add()?, narrow: programs.library().f32_bf16_narrow()?,
             copy: programs.library().v41_peer_copy()?, widen_add: programs.library().bf16_f32_add()?,
             quant, compact: None, draft_head: None,
@@ -489,7 +489,7 @@ fn attention_cache<'a>(k: &Kernels<'a>, owner: &impl UnitBuffers<'a>, cfg: &Inkl
     let b = |name: &str| owner.buffer(name);
     // SAFETY: the per-sequence view retains private cache slots and writes only
     // its own scratch rows before attention consumes them on the same stream.
-    unsafe { k.producer(Op::KvPack { precision: Precision::F32, fp8: !local && (match k.kv_format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }) })?.launch(&[b("k_clipped")?, b("v_norm")?,
+    unsafe { k.producer(Op::KvPack { precision: Precision::F32, format: if local { cuteafd_core::GqaRowServingLayout::Bf16 } else { k.kv_format.into() } })?.launch(&[b("k_clipped")?, b("v_norm")?,
         b("cache_slots")?, if local { b("kv_step")? } else { b("global_cache")? }], rows, None, owner.stream().raw)?; }
     let decode=owner.decode_attention();
     let tile_rows=if decode {1}else{10};

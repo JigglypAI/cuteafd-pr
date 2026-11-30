@@ -19,7 +19,7 @@ use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer,
 };
 use cuteafd_loader::families::inkling2_mini::{execution::{residual_site, DECODE_TILE_ROWS, PREFILL_TILE_ROWS}, Inkling2MiniConfig, LoopVisit};
-use cuteafd_core::GqaRowKvLayout;
+use cuteafd_core::{GqaRowKvLayout, GqaRowServingLayout};
 use std::collections::BTreeMap;
 
 const HIDDEN: usize = 2304;
@@ -89,9 +89,9 @@ impl<'a> MiniKernels<'a> {
             for value in [false, true] {
                 ops.push(Op::Norm { value, precision });
             }
-            ops.push(Op::KvPack { precision, fp8: false });
+            ops.push(Op::KvPack { precision, format: GqaRowServingLayout::Bf16 });
             if (match kv_format { GqaRowKvLayout::Fp8 => true, GqaRowKvLayout::Bf16 => false }) {
-                ops.push(Op::KvPack { precision, fp8: true });
+                ops.push(Op::KvPack { precision, format: GqaRowServingLayout::Fp8 });
             }
         }
         for (queries, max_candidates) in [(1, 5), (3, 5), (4, 2)] {
@@ -203,21 +203,20 @@ impl<'a> MiniKernels<'a> {
             ProjectionOutput::F32,
         )?;
 
-        let fp8 = (match kv_format { GqaRowKvLayout::Fp8 => true, GqaRowKvLayout::Bf16 => false });
         Ok(Self {
             projections_bf16,
             projections_f32,
-            local: Attention::load(programs, Kind::Local, Route::Prefill, false)?,
-            global: Attention::load(programs, Kind::Global, Route::Prefill, fp8)?,
-            local_decode: Attention::load_rows(programs, Kind::Local, Route::Decode, false, 64)?,
+            local: Attention::load(programs, Kind::Local, Route::Prefill, GqaRowServingLayout::Bf16)?,
+            global: Attention::load(programs, Kind::Global, Route::Prefill, kv_format.into())?,
+            local_decode: Attention::load_rows(programs, Kind::Local, Route::Decode, GqaRowServingLayout::Bf16, 64)?,
             local_decode_128: if load_128 {
-                Some(Attention::load_rows(programs, Kind::Local, Route::Decode, false, 128)?)
+                Some(Attention::load_rows(programs, Kind::Local, Route::Decode, GqaRowServingLayout::Bf16, 128)?)
             } else {
                 None
             },
-            global_decode: Attention::load_rows(programs, Kind::Global, Route::Decode, fp8, 64)?,
+            global_decode: Attention::load_rows(programs, Kind::Global, Route::Decode, kv_format.into(), 64)?,
             global_decode_128: if load_128 {
-                Some(Attention::load_rows(programs, Kind::Global, Route::Decode, fp8, 128)?)
+                Some(Attention::load_rows(programs, Kind::Global, Route::Decode, kv_format.into(), 128)?)
             } else {
                 None
             },
@@ -831,7 +830,7 @@ pub(crate) fn begin_visit<'a>(
         unsafe {
             k.producer(Op::KvPack {
                 precision: Precision::Bf16,
-                fp8,
+                format: if local { GqaRowServingLayout::Bf16 } else { k.kv_format.into() },
             })?
             .launch(
                 &[

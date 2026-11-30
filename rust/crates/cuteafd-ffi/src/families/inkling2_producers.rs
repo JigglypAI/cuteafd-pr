@@ -2,6 +2,7 @@
 use crate::{programs::{Program, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
 use anyhow::{ensure, Result};
 use std::ffi::c_void;
+use cuteafd_core::GqaRowServingLayout as Kv;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Precision { Bf16, F32 }
@@ -17,7 +18,7 @@ pub enum Op {
     Router,
     Gate { situ: bool, precision: Precision },
     Norm { value: bool, precision: Precision },
-    KvPack { precision: Precision, fp8: bool },
+    KvPack { precision: Precision, format: Kv },
 }
 impl Op {
     pub fn name(self) -> Result<String> {
@@ -47,7 +48,7 @@ impl Op {
             Self::Norm { value, precision } => if value {
                 format!("norm_v_h{}_d128_{}", 8 / parts, precision.suffix())
             } else { format!("norm_h4608_{}", precision.suffix()) },
-            Self::KvPack { precision, fp8 } => format!("kv_pack_{}_{}_v2{tp}", if fp8 { "fp8" } else { "bf16" }, precision.suffix()),
+            Self::KvPack { precision, format } => format!("kv_pack_{}_{}_v2{tp}", format.program_tag(), precision.suffix()),
         }))
     }
     fn pointers(self) -> &'static [&'static str] {
@@ -113,11 +114,11 @@ impl<'a> Producer<'a> {
                 equal("weighted", (!value).into())?; equal("eps", 1e-6.into())?;
                 equal("output_dtype", match precision { Precision::Bf16 => "torch.bfloat16", Precision::F32 => "torch.float32" }.into())?;
             }
-            Op::KvPack { precision, fp8 } => {
+            Op::KvPack { precision, format } => {
                 equal("cache_abi", 2.into())?;
-                equal("kv_format", if fp8 { "fp8" } else { "bf16" }.into())?;
-                equal("record_bytes", ((if fp8 { 2112 } else { 4096 }) / parts).into())?;
-                equal("scale_offset", (if fp8 { 2048 / parts } else { 0 }).into())?;
+                equal("kv_format", format.label().into())?;
+                equal("record_bytes", format.record_bytes(8 / parts, 128).into())?;
+                equal("scale_offset", (if format == Kv::Fp8 { 2048 / parts } else { 0 }).into())?;
                 equal("heads", (8 / parts).into())?; equal("dim", 128.into())?;
                 equal("input_dtype", match precision { Precision::Bf16 => "torch.bfloat16", Precision::F32 => "torch.float32" }.into())?;
             }

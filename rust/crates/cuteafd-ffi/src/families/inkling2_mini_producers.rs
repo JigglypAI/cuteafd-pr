@@ -2,6 +2,7 @@
 use crate::{inkling2::producers::Precision, programs::{Program, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
 use anyhow::{ensure, Result};
 use std::ffi::c_void;
+use cuteafd_core::GqaRowServingLayout as Kv;
 
 pub use crate::inkling2::producers::Precision as MiniPrecision;
 
@@ -19,7 +20,7 @@ pub enum Op {
     Router,
     Gate { precision: Precision },
     Norm { value: bool, precision: Precision },
-    KvPack { precision: Precision, fp8: bool },
+    KvPack { precision: Precision, format: Kv },
     // Dedicated Mini fused per-visit glue programs:
     FastNorm,
     ResidualNorm { queries: usize },
@@ -76,7 +77,7 @@ impl Op {
             } else {
                 format!("norm_h2304_{}", precision_suffix(precision))
             },
-            Self::KvPack { precision, fp8 } => format!("kv_pack_{}_{}_v2", if fp8 { "fp8" } else { "bf16" }, precision_suffix(precision)),
+            Self::KvPack { precision, format } => format!("kv_pack_{}_{}_v2", format.program_tag(), precision_suffix(precision)),
             Self::FastNorm => "fast_norm_h2304_bf16".into(),
             Self::ResidualNorm { queries } => {
                 ensure!(matches!(queries, 1 | 3), "Inkling 2 Mini residual_norm queries unsupported");
@@ -260,11 +261,11 @@ impl<'a> Producer<'a> {
                     Precision::Bf16 => "torch.bfloat16", Precision::F32 => "torch.float32"
                 }.into())?;
             }
-            Op::KvPack { precision, fp8 } => {
+            Op::KvPack { precision, format } => {
                 equal("cache_abi", 2.into())?;
-                equal("kv_format", if fp8 { "fp8" } else { "bf16" }.into())?;
-                equal("record_bytes", (if fp8 { 2112 } else { 4096 }).into())?;
-                equal("scale_offset", (if fp8 { 2048 } else { 0 }).into())?;
+                equal("kv_format", format.label().into())?;
+                equal("record_bytes", format.record_bytes(8, 128).into())?;
+                equal("scale_offset", (if format == Kv::Fp8 { 2048 } else { 0 }).into())?;
                 equal("heads", 8.into())?; equal("dim", 128.into())?;
                 equal("input_dtype", match precision {
                     Precision::Bf16 => "torch.bfloat16", Precision::F32 => "torch.float32"

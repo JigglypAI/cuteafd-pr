@@ -4,6 +4,7 @@ pub mod producers;
 use crate::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
 use anyhow::{ensure, Context, Result};
 use std::ffi::c_void;
+use cuteafd_core::GqaRowServingLayout as Kv;
 
 pub use crate::inkling2::{Batch, Global, Kind, Local, Route, PAGE_ROWS, RECORD_BYTES, RING_ROWS};
 
@@ -25,22 +26,22 @@ pub struct Attention<'a> {
     route: Route,
     capacity: usize,
     scratch: usize,
-    fp8: bool,
+    format: Kv,
 }
 
 impl<'a> Attention<'a> {
-    pub fn load(programs: &'a Programs<'a>, kind: Kind, route: Route, fp8: bool) -> Result<Self> {
-        Self::load_rows(programs, kind, route, fp8, route_capacity(route))
+    pub fn load(programs: &'a Programs<'a>, kind: Kind, route: Route, format: Kv) -> Result<Self> {
+        Self::load_rows(programs, kind, route, format, route_capacity(route))
     }
 
     pub fn load_rows(
         programs: &'a Programs<'a>,
         kind: Kind,
         route: Route,
-        fp8: bool,
+        format: Kv,
         capacity: usize,
     ) -> Result<Self> {
-        ensure!(!fp8 || kind == Kind::Global, "Inkling 2 Mini FP8 local ring unsupported");
+        ensure!(kind == Kind::Global || matches!(format, Kv::Bf16 | Kv::I8), "Inkling 2 Mini local ring format unsupported");
         let valid_cap = match route {
             Route::Decode => matches!(capacity, 64 | 128),
             Route::Prefill => capacity == 4096,
@@ -50,13 +51,13 @@ impl<'a> Attention<'a> {
             "inkling2_mini_{}_attention_{}_{}_v2_m{}",
             kind_name(kind),
             route_name(route),
-            if fp8 { "fp8" } else { "bf16" },
+            format.program_tag(),
             capacity,
         );
         let pointers = if kind == Kind::Local { LOCAL } else { GLOBAL };
         let program = programs.program(&name, pointers)?;
-        let scratch = validate_manifest(program.spec(), kind, route, fp8, capacity)?;
-        Ok(Self { program, kind, route, capacity, scratch, fp8 })
+        let scratch = validate_manifest(program.spec(), kind, route, format, capacity)?;
+        Ok(Self { program, kind, route, capacity, scratch, format })
     }
 
     pub fn scratch_bytes(&self) -> usize { self.scratch }
@@ -65,9 +66,10 @@ impl<'a> Attention<'a> {
         ensure!(self.kind == Kind::Local, "Inkling 2 Mini local launch bound to global attention");
         let mut buffers = self.common(b)?;
         ensure!(local.ring_stride_records >= RING_ROWS, "Inkling 2 Mini ring stride shorter than window");
-        ensure!(local.ring.bytes >= RING_ROWS * RECORD_BYTES, "Inkling 2 Mini ring bank shorter than window");
+        let record_bytes = self.format.record_bytes(KV_HEADS, HEAD_DIM);
+        ensure!(local.ring.bytes >= RING_ROWS * record_bytes, "Inkling 2 Mini ring bank shorter than window");
         buffers.extend([
-            (b.kv, b.rows * RECORD_BYTES, 16),
+            (b.kv, b.rows * record_bytes, 16),
             (local.ring, local.ring.bytes, 16),
             (local.ring_slots, b.rows * 8, 8),
             (local.first, b.rows * 4, 4),
@@ -92,7 +94,7 @@ impl<'a> Attention<'a> {
             && global.pages > 0 && global.pages <= i32::MAX as usize,
             "Inkling 2 Mini page geometry differs");
         let mut buffers = self.common(b)?;
-        let record_bytes = if self.fp8 { FP8_RECORD_BYTES } else { RECORD_BYTES };
+        let record_bytes = self.format.record_bytes(KV_HEADS, HEAD_DIM);
         let cache = global.pages.checked_mul(PAGE_ROWS)
             .and_then(|n| n.checked_mul(record_bytes))
             .context("Inkling 2 Mini cache extent overflow")?;
@@ -142,7 +144,7 @@ impl<'a> Attention<'a> {
     }
 }
 
-fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, fp8: bool, capacity: usize) -> Result<usize> {
+fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, format: Kv, capacity: usize) -> Result<usize> {
     let pointers = if kind == Kind::Local { LOCAL } else { GLOBAL };
     // Global decode exports kinds="iiis" (device_sm_count injected by dsv4_programs.cc);
     // cuteafd_dsv4_program_info exposes the 3 public scalars b"iii".
@@ -161,9 +163,9 @@ fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, fp8: bool, ca
         ("kv_heads", KV_HEADS),
         ("head_dim", HEAD_DIM),
         ("record_elems", 2048),
-        ("record_bytes", if fp8 { FP8_RECORD_BYTES } else { RECORD_BYTES }),
+        ("record_bytes", format.record_bytes(KV_HEADS, HEAD_DIM)),
         ("cache_abi", 2),
-        ("scale_offset", if fp8 { 2048 } else { 0 }),
+        ("scale_offset", if format == Kv::Fp8 { 2048 } else { 0 }),
         ("page_rows", PAGE_ROWS),
         ("ring_rows", RING_ROWS),
         ("extent", 1024),
@@ -177,7 +179,7 @@ fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, fp8: bool, ca
     }
     ensure!(g["runtime_sm_count"].as_bool() == Some(global_decode),
         "Inkling 2 Mini attention runtime_sm_count differs");
-    ensure!(g["kv_format"] == if fp8 { "fp8" } else { "bf16" }
+    ensure!(g["kv_format"] == format.label()
         && g["kind"] == kind_name(kind)
         && g["route"] == route_name(route)
         && g["sinks"] == "per_row_head",
@@ -275,9 +277,9 @@ mod tests {
                 } else {
                     1024
                 };
-                assert_eq!(validate_manifest(&s, kind, Route::Decode, fp8, cap).unwrap(), expected);
+                assert_eq!(validate_manifest(&s, kind, Route::Decode, if fp8 { Kv::Fp8 } else { Kv::Bf16 }, cap).unwrap(), expected);
                 let other = if cap == 64 { 128 } else { 64 };
-                assert!(validate_manifest(&s, kind, Route::Decode, fp8, other).is_err());
+                assert!(validate_manifest(&s, kind, Route::Decode, if fp8 { Kv::Fp8 } else { Kv::Bf16 }, other).is_err());
             }
         }
     }
@@ -288,18 +290,37 @@ mod tests {
             for route in [Route::Decode, Route::Prefill] {
                 let cap = route_capacity(route);
                 let good = spec(kind, route, fp8, cap);
-                validate_manifest(&good, kind, route, fp8, cap).unwrap();
+                validate_manifest(&good, kind, route, if fp8 { Kv::Fp8 } else { Kv::Bf16 }, cap).unwrap();
                 let mut bad_chunk = good.clone();
                 bad_chunk.geometry["split_chunk"] = serde_json::json!(256);
-                assert!(validate_manifest(&bad_chunk, kind, route, fp8, cap).is_err());
+                assert!(validate_manifest(&bad_chunk, kind, route, if fp8 { Kv::Fp8 } else { Kv::Bf16 }, cap).is_err());
                 let mut bad_runtime = good.clone();
                 bad_runtime.geometry["runtime_sm_count"] =
                     serde_json::json!(!(kind == Kind::Global && route == Route::Decode));
-                assert!(validate_manifest(&bad_runtime, kind, route, fp8, cap).is_err());
+                assert!(validate_manifest(&bad_runtime, kind, route, if fp8 { Kv::Fp8 } else { Kv::Bf16 }, cap).is_err());
                 let mut bad_scalars = good.clone();
                 bad_scalars.scalar_kinds.push(b'i');
-                assert!(validate_manifest(&bad_scalars, kind, route, fp8, cap).is_err());
+                assert!(validate_manifest(&bad_scalars, kind, route, if fp8 { Kv::Fp8 } else { Kv::Bf16 }, cap).is_err());
             }
         }
     }
+    #[test]
+    fn k3_integer_manifest_keeps_exact_record_kind_and_size() {
+        for (kind, format) in [(Kind::Global, Kv::I8), (Kind::Global, Kv::I8I4),
+            (Kind::Global, Kv::I4), (Kind::Local, Kv::I8)] {
+            for route in [Route::Decode, Route::Prefill] {
+                let cap = route_capacity(route);
+                let mut export = spec(kind, route, false, cap);
+                export.geometry["kv_format"] = serde_json::json!(format.label());
+                export.geometry["record_bytes"] = serde_json::json!(
+                    format.integer().unwrap().record_bytes(KV_HEADS, HEAD_DIM, HEAD_DIM));
+                assert!(validate_manifest(&export, kind, route, format, cap).is_ok());
+                assert!(validate_manifest(&export, kind, route, Kv::Bf16, cap).is_err());
+            }
+        }
+        use producers::{Op, MiniPrecision};
+        assert_eq!(Op::KvPack { format: Kv::I8I4, precision: MiniPrecision::Bf16 }.name().unwrap(),
+            "inkling2_mini_kv_pack_i8_i4_bf16_v2");
+    }
+
 }

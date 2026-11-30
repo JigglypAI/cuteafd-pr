@@ -6,6 +6,7 @@ pub mod producers;
 use crate::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
 use anyhow::{ensure, Context, Result};
 use std::ffi::c_void;
+use cuteafd_core::GqaRowServingLayout as Kv;
 
 const LOCAL: &[&str] = &["q", "kv_step", "ring", "positions", "ring_slots", "seq_first", "tile_rows", "rel", "sinks", "out", "scratch"];
 const GLOBAL: &[&str] = &["q", "kv_cache", "positions", "page_table", "table_indices", "seq_first", "tile_rows", "rel", "sinks", "out", "scratch"];
@@ -30,7 +31,7 @@ pub struct Attention<'a> {
     route: Route,
     capacity: usize,
     scratch: usize,
-    fp8: bool,
+    format: Kv,
     head_parts: usize,
 }
 
@@ -73,30 +74,30 @@ pub struct Global {
 }
 
 impl<'a> Attention<'a> {
-    pub fn load(programs: &'a Programs<'a>, kind: Kind, route: Route, fp8: bool) -> Result<Self> {
-        Self::load_rank(programs, kind, route, fp8, 1)
+    pub fn load(programs: &'a Programs<'a>, kind: Kind, route: Route, format: Kv) -> Result<Self> {
+        Self::load_rank(programs, kind, route, format, 1)
     }
 
-    pub fn load_rank(programs: &'a Programs<'a>, kind: Kind, route: Route, fp8: bool,
+    pub fn load_rank(programs: &'a Programs<'a>, kind: Kind, route: Route, format: Kv,
         head_parts: usize) -> Result<Self> {
-        Self::load_rank_rows(programs, kind, route, fp8, head_parts, route.capacity())
+        Self::load_rank_rows(programs, kind, route, format, head_parts, route.capacity())
     }
 
-    pub fn load_rank_rows(programs: &'a Programs<'a>, kind: Kind, route: Route, fp8: bool,
+    pub fn load_rank_rows(programs: &'a Programs<'a>, kind: Kind, route: Route, format: Kv,
         head_parts: usize, capacity: usize) -> Result<Self> {
         ensure!(matches!(head_parts, 1 | 2), "Inkling attention head partition differs");
-        ensure!(!fp8 || kind == Kind::Global, "Inkling FP8 local ring unsupported");
+        ensure!(kind == Kind::Global || matches!(format, Kv::Bf16 | Kv::I8), "Inkling local ring format unsupported");
         let valid_capacity = match route {
             Route::Decode => matches!(capacity, 64 | 128),
             Route::Prefill => capacity == 4096,
         };
         ensure!(valid_capacity, "Inkling attention export capacity {capacity} unsupported for {route:?}");
         let name = format!("inkling2_{}_attention_{}_{}_v2_m{}{}", kind.name(), route.name(),
-            if fp8 { "fp8" } else { "bf16" }, capacity, if head_parts == 2 { "_tp2" } else { "" });
+            format.program_tag(), capacity, if head_parts == 2 { "_tp2" } else { "" });
         let pointers = if kind == Kind::Local { LOCAL } else { GLOBAL };
         let program = programs.program(&name, pointers)?;
-        let scratch = validate_manifest(program.spec(), kind, route, fp8, head_parts, capacity)?;
-        Ok(Self { program, kind, route, capacity, scratch, fp8, head_parts })
+        let scratch = validate_manifest(program.spec(), kind, route, format, head_parts, capacity)?;
+        Ok(Self { program, kind, route, capacity, scratch, format, head_parts })
     }
 
     pub fn scratch_bytes(&self) -> usize { self.scratch }
@@ -106,7 +107,7 @@ impl<'a> Attention<'a> {
         let mut buffers = self.common(b)?;
         ensure!(local.ring_stride_records >= RING_ROWS, "Inkling ring stride is shorter than window");
         let ring_bytes = local.ring.bytes;
-        let record_bytes = RECORD_BYTES / self.head_parts;
+        let record_bytes = self.format.record_bytes(8 / self.head_parts, 128);
         ensure!(ring_bytes >= RING_ROWS*record_bytes, "Inkling ring bank is shorter than window");
         buffers.extend([(b.kv, b.rows * record_bytes, 16), (local.ring, ring_bytes, 16),
             (local.ring_slots, b.rows * 8, 8), (local.first, b.rows * 4, 4)]);
@@ -125,7 +126,7 @@ impl<'a> Attention<'a> {
             && global.pages > 0 && global.pages <= i32::MAX as usize,
             "Inkling page geometry differs");
         let mut buffers = self.common(b)?;
-        let cache = global.pages.checked_mul(PAGE_ROWS).and_then(|n| n.checked_mul((if self.fp8 { 2112 } else { RECORD_BYTES }) / self.head_parts))
+        let cache = global.pages.checked_mul(PAGE_ROWS).and_then(|n| n.checked_mul(self.format.record_bytes(8 / self.head_parts, 128)))
             .context("Inkling cache extent overflow")?;
         let stride = global.table_width;
         let tables = global.tables;
@@ -154,7 +155,7 @@ impl<'a> Attention<'a> {
     }
 }
 
-fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, fp8: bool, parts: usize, capacity: usize) -> Result<usize> {
+fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, format: Kv, parts: usize, capacity: usize) -> Result<usize> {
     let pointers = if kind == Kind::Local { LOCAL } else { GLOBAL };
     // Global decode exports kinds="iiis" (device_sm_count injected by dsv4_programs.cc);
     // cuteafd_dsv4_program_info exposes the 3 public scalars b"iii".
@@ -165,8 +166,8 @@ fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, fp8: bool, pa
     let g = &spec.geometry;
     let global_decode = kind == Kind::Global && route == Route::Decode;
     for (key, value) in [("heads", 48 / parts), ("kv_heads", 8 / parts), ("head_dim", 128), ("record_elems", 2048 / parts),
-        ("record_bytes", (if fp8 { 2112 } else { RECORD_BYTES }) / parts), ("cache_abi", 2),
-        ("scale_offset", if fp8 { 2048 / parts } else { 0 }), ("page_rows", PAGE_ROWS), ("ring_rows", RING_ROWS),
+        ("record_bytes", format.record_bytes(8 / parts, 128)), ("cache_abi", 2),
+        ("scale_offset", if format == Kv::Fp8 { 2048 / parts } else { 0 }), ("page_rows", PAGE_ROWS), ("ring_rows", RING_ROWS),
         ("extent", 1024), ("max_rows", capacity),
         ("window", if kind == Kind::Local { 1024 } else { 0 }),
         ("max_splits", if global_decode { 32 } else { 1 }),
@@ -176,7 +177,7 @@ fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, fp8: bool, pa
     }
     ensure!(g["runtime_sm_count"].as_bool() == Some(global_decode),
         "Inkling attention export runtime_sm_count differs");
-    ensure!(g["kv_format"] == if fp8 { "fp8" } else { "bf16" }
+    ensure!(g["kv_format"] == format.label()
         && g["kind"] == kind.name() && g["route"] == route.name() && g["sinks"] == "per_row_head",
         "Inkling attention export bias/sink convention differs");
     let expected = if global_decode {
@@ -243,18 +244,18 @@ mod tests {
         rank.geometry["kv_format"] = serde_json::json!("fp8");
         let scratch = 64 * 32 * 24 * (128 * 4 + 4);
         rank.scratch.insert("scratch".into(), scratch as u64);
-        assert_eq!(validate_manifest(&rank, kind, route, true, 2, 64).unwrap(), scratch);
-        assert!(validate_manifest(&rank, kind, route, true, 1, 64).is_err());
+        assert_eq!(validate_manifest(&rank, kind, route, Kv::Fp8, 2, 64).unwrap(), scratch);
+        assert!(validate_manifest(&rank, kind, route, Kv::Fp8, 1, 64).is_err());
         rank.geometry["record_bytes"] = serde_json::json!(2112);
-        assert!(validate_manifest(&rank, kind, route, true, 2, 64).is_err());
+        assert!(validate_manifest(&rank, kind, route, Kv::Fp8, 2, 64).is_err());
         // Verify 128-row decode manifest geometry and scratch scaling.
         let mut wide = spec(kind, route);
         wide.capacity_rows = 128;
         wide.geometry["max_rows"] = serde_json::json!(128);
         let wide_scratch = 128 * 32 * 48 * (128 * 4 + 4);
         wide.scratch.insert("scratch".into(), wide_scratch as u64);
-        assert_eq!(validate_manifest(&wide, kind, route, false, 1, 128).unwrap(), wide_scratch);
-        assert!(validate_manifest(&wide, kind, route, false, 1, 64).is_err());
+        assert_eq!(validate_manifest(&wide, kind, route, Kv::Bf16, 1, 128).unwrap(), wide_scratch);
+        assert!(validate_manifest(&wide, kind, route, Kv::Bf16, 1, 64).is_err());
     }
 
     #[test]
@@ -263,27 +264,27 @@ mod tests {
             for route in [Route::Decode, Route::Prefill] {
                 let cap = route.capacity();
                 let good = spec(kind, route);
-                validate_manifest(&good, kind, route, false, 1, cap).unwrap();
+                validate_manifest(&good, kind, route, Kv::Bf16, 1, cap).unwrap();
                 for key in ["heads", "kv_heads", "head_dim", "ring_rows", "page_rows", "extent", "window", "max_splits", "split_chunk"] {
                     let mut wrong = good.clone();
                     wrong.geometry[key] = serde_json::json!(999);
-                    assert!(validate_manifest(&wrong, kind, route, false, 1, cap).is_err(), "{key}");
+                    assert!(validate_manifest(&wrong, kind, route, Kv::Bf16, 1, cap).is_err(), "{key}");
                 }
                 let mut wrong = good.clone();
                 wrong.geometry["runtime_sm_count"] = serde_json::json!(!(kind == Kind::Global && route == Route::Decode));
-                assert!(validate_manifest(&wrong, kind, route, false, 1, cap).is_err());
+                assert!(validate_manifest(&wrong, kind, route, Kv::Bf16, 1, cap).is_err());
                 let mut wrong = good.clone();
                 wrong.geometry["sinks"] = serde_json::json!("per_head");
-                assert!(validate_manifest(&wrong, kind, route, false, 1, cap).is_err());
+                assert!(validate_manifest(&wrong, kind, route, Kv::Bf16, 1, cap).is_err());
                 let mut wrong = good.clone();
                 wrong.scratch.insert("scratch".into(), 0);
-                assert!(validate_manifest(&wrong, kind, route, false, 1, cap).is_err());
+                assert!(validate_manifest(&wrong, kind, route, Kv::Bf16, 1, cap).is_err());
                 let mut wrong = good.clone();
                 wrong.pointers.swap(0, 1);
-                assert!(validate_manifest(&wrong, kind, route, false, 1, cap).is_err());
+                assert!(validate_manifest(&wrong, kind, route, Kv::Bf16, 1, cap).is_err());
                 let mut wrong = good.clone();
                 wrong.scalar_kinds[0] = b'l';
-                assert!(validate_manifest(&wrong, kind, route, false, 1, cap).is_err());
+                assert!(validate_manifest(&wrong, kind, route, Kv::Bf16, 1, cap).is_err());
             }
         }
     }
@@ -304,4 +305,27 @@ mod tests {
         assert!(validate_buffers(&[(input, 1024, 16), (wrong, 1024, 16)], &[wrong]).is_err());
         assert!(validate_buffers(&[(buffer(usize::MAX - 15, 32), 32, 16)], &[]).is_err());
     }
+    #[test]
+    fn k3_integer_records_match_native_manifest_and_rank_geometry() {
+        for parts in [1, 2] {
+            for layout in [Kv::I8, Kv::I8I4, Kv::I4] {
+                let mut manifest = spec(Kind::Global, Route::Decode);
+                let record = layout.integer().unwrap().record_bytes(8 / parts, 128, 128);
+                for (key, value) in [("heads", 48 / parts), ("kv_heads", 8 / parts),
+                    ("record_elems", 2048 / parts), ("record_bytes", record)] {
+                    manifest.geometry[key] = serde_json::json!(value);
+                }
+                manifest.geometry["kv_format"] = serde_json::json!(layout.label());
+                manifest.scratch.insert("scratch".into(), (64 * 32 * (48 / parts) * (128 * 4 + 4)) as u64);
+                assert!(validate_manifest(&manifest, Kind::Global, Route::Decode, layout, parts, 64).is_ok());
+                assert!(validate_manifest(&manifest, Kind::Global, Route::Decode, Kv::Fp8, parts, 64).is_err());
+                manifest.geometry["record_bytes"] = serde_json::json!(record + 16);
+                assert!(validate_manifest(&manifest, Kind::Global, Route::Decode, layout, parts, 64).is_err());
+            }
+        }
+        use producers::{Op, Precision};
+        assert_eq!(Op::KvPack { format: Kv::I8I4, precision: Precision::F32 }.rank_name(2).unwrap(),
+            "inkling2_kv_pack_i8_i4_f32_v2_tp2");
+    }
+
 }
