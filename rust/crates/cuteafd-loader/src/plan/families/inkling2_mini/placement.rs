@@ -122,7 +122,7 @@ pub(super) fn layout(
         checkpoint: input.checkpoint(),
         catalog,
         cfg,
-        kv_format: opts.inkling_kv, swa_format: crate::families::inkling2::execution::RING_LAYOUT,
+        kv_format: opts.inkling_kv, swa_format: opts.inkling_swa_kv,
         drafter,
         dflash: opts.inkling_mini_dflash.as_deref().map(|snapshot| (snapshot, Selection {
             kv_cache: opts.draft_kv_cache,

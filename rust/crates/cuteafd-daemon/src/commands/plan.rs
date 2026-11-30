@@ -61,7 +61,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 dense_qwen_kv: args.kv.dense_qwen,
                 qwen_kv: args.kv.qwen,
                 step5_kv: args.kv.step5,
-                inkling_kv: args.kv.inkling,
+                inkling_swa_kv: args.kv.inkling_swa, inkling_kv: args.kv.inkling,
                 muse_kv: args.kv.muse,
                 mla_kv: args.kv.mla,
                 qwen_representation: cuteafd_loader::families::qwen4::resident::Qwen4Representation {
@@ -109,7 +109,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 draft_kv_cache: args.draft_kv_cache,
                 windowed_draft_kv: args.kv.windowed_draft,
                 dense_qwen_draft_kv: args.kv.dense_qwen_draft,
-                minimax_draft_kv: args.kv.minimax_draft,
+                minimax_kv: args.kv.minimax, minimax_draft_kv: args.kv.minimax_draft,
                 ml4_draft_kv: args.kv.ml4_draft,
                 kimi_mla_draft_kv: args.kv.kimi_mla_draft,
                 hy4_swa_kv: args.kv.hy4_swa,
@@ -404,11 +404,13 @@ pub(crate) struct PlanKv {
     pub(crate) qwen: cuteafd_core::GqaRowServingLayout,
     pub(crate) dense_qwen: cuteafd_core::GqaRowServingLayout,
     pub(crate) dense_qwen_draft: cuteafd_core::GqaPlaneKvLayout,
+    pub(crate) minimax: cuteafd_ffi::minimax_m3::KvLayout,
     pub(crate) minimax_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) ml4_draft: cuteafd_core::MlaKvLayout,
     pub(crate) kimi_mla_draft: cuteafd_core::MlaKvLayout,
     pub(crate) hy4_swa: Option<cuteafd_core::MlaKvLayout>,
     pub(crate) step5: cuteafd_loader::serving_capacity::step5::Step5KvFormats,
+    pub(crate) inkling_swa: cuteafd_core::GqaRowServingLayout,
     pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
     pub(crate) muse: cuteafd_loader::families::muse_spark::cache::MuseKvFormats,
     pub(crate) windowed_draft: Option<cuteafd_core::WindowedPlaneKvLayout>,
@@ -419,10 +421,10 @@ impl Default for PlanKv {
     fn default() -> Self {
         let layout = cuteafd_loader::plan::layout::LayoutOptions::default();
         Self { mla: layout.mla_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
-            dense_qwen_draft: layout.dense_qwen_draft_kv, minimax_draft: layout.minimax_draft_kv,
+            dense_qwen_draft: layout.dense_qwen_draft_kv, minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
             ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_swa: layout.hy4_swa_kv,
             step5: layout.step5_kv,
-            inkling: layout.inkling_kv, muse: layout.muse_kv,
+            inkling_swa: layout.inkling_swa_kv, inkling: layout.inkling_kv, muse: layout.muse_kv,
             windowed_draft: layout.windowed_draft_kv,
             mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
     }
@@ -571,8 +573,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             }
             "qwen4" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.qwen),
             "qwen3_5" => kv.dense_qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.dense_qwen),
-            "minimax_m3" => fixed_kv(family, GQA_KV_CACHE, set.gqa.map(cuteafd_core::GqaPagePlaneKvLayout::resolve).transpose()?,
-                cuteafd_core::GqaPagePlaneKvLayout::Fp8)?,
+            "minimax_m3" => kv.minimax = set.gqa.map(cuteafd_ffi::minimax_m3::KvLayout::resolve).transpose()?.unwrap_or(kv.minimax),
             "step5" => {
                 kv.step5 = cuteafd_loader::serving_capacity::step5::Step5KvFormats::resolve(
                     kv.step5, set.gqa, set.swa)?;
@@ -581,10 +582,11 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 kv.muse = cuteafd_loader::families::muse_spark::cache::MuseKvFormats::resolve(
                     kv.muse, set.gqa, set.swa)?;
             }
-            // Local (sliding-window) rings are fixed BF16.
             "inkling2" | "inkling2_mini" => {
                 kv.inkling = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.inkling);
-                fixed_kv(family, SWA_KV_CACHE, set.swa, KvPrecision::Bf16)?;
+                if let Some(precision) = set.swa {
+                    kv.inkling_swa = cuteafd_loader::families::inkling2::execution::swa_layout(precision)?;
+                }
             }
             "mimo_v2" => kv.mimo = cuteafd_loader::families::mimo_v2::MimoKvFormats {
                 full: set.mimo_full(kv.mimo.full)?,
@@ -2348,7 +2350,7 @@ mod tests {
         // dense Qwen and MiniMax drafters BF16 until Phase 3 qualification).
         assert_eq!((default.mla, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.minimax_draft,
             default.ml4_draft, default.step5, default.inkling, default.muse, default.mimo.full, default.mimo.sliding),
-            (Mla::Fp8, ServingRow::Fp8, Row::Fp8, Plane::Bf16, Plane::Bf16, Mla::Fp8, Plane::Fp8.into(), ServingRow::Fp8, Row::Bf16.into(), Mimo::I8.into(), Mimo::I8.into()));
+            (Mla::Fp8, ServingRow::Fp8, ServingRow::Fp8, Plane::Bf16, Plane::Bf16, Mla::Fp8, Plane::Fp8.into(), ServingRow::Fp8, Row::Bf16.into(), Mimo::I8.into(), Mimo::I8.into()));
         assert_eq!(resolved_kv("deepseek_v41", &[]).unwrap(), default);
         for family in ["kimi_k3", "hy4"] {
             for value in ["bf16", "bf16:bf16"] {
@@ -2424,7 +2426,7 @@ mod tests {
         assert!(refused("qwen3_5", &[("DRAFT_KV_CACHE", "fp8")]).contains("needs K3/K4 integrated serving"));
         assert!(refused("minimax_m3", &[("DRAFT_KV_CACHE", "fp8")]).contains("needs K3/K4 integrated serving"));
         for family in ["inkling2", "inkling2_mini"] {
-            assert!(refused(family, &[("SWA_KV_CACHE", "fp8")]).contains("stores bf16 only"), "{family}");
+            assert!(refused(family, &[("SWA_KV_CACHE", "fp8")]).contains("SWA ring supports only bf16 or i8"), "{family}");
         }
         // NoPE records refuse a RoPE component; RoPE families have no non-BF16 RoPE layout yet.
         assert!(refused("glm5_flash", &[("MLA_KV_CACHE", "fp8:i8")]).contains("NoPE"));

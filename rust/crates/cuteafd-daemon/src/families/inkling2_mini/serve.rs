@@ -27,9 +27,12 @@ pub(crate) struct ServeArgs {
     pub device: i32,
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    /// `GQA_KV_CACHE`: global-layer records; local (sliding-window) rings stay BF16.
+    /// `GQA_KV_CACHE`: global-layer records.
     #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = crate::families::inkling2::parse_global_kv)]
     pub kv_format: GqaRowServingLayout,
+    /// Local sliding-window target record.
+    #[arg(long = "swa-kv-cache", default_value = "bf16", value_parser = crate::families::inkling2::parse_swa_kv)]
+    pub swa_format: cuteafd_core::GqaRowServingLayout,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub dspark: bool,
     #[arg(long)]
@@ -165,7 +168,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                     sequences: worker_args.max_sequences as u64,
                     context_tokens: worker_args.max_context.unwrap_or(0) as u64,
                     pool_tokens: worker_args.pool_tokens,
-                    kv_format: worker_args.kv_format, swa_format: cuteafd_loader::families::inkling2::execution::RING_LAYOUT,
+                    kv_format: worker_args.kv_format, swa_format: worker_args.swa_format,
                     drafter: (worker_args.dspark && worker_args.draft.is_none()).then_some(worker_args.draft_kv_cache),
                     dflash: worker_args.draft.as_deref().map(|p| (p, worker_args.draft_kv_cache)),
                     prefix: &worker_args.prefix,

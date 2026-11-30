@@ -16,6 +16,9 @@ pub(crate) struct GoldenArgs {
     #[arg(long, env="CUTEAFD_NATIVE_LIB")] pub native_lib: PathBuf,
     #[arg(long, default_value="/opt/cuteafd/share/PROGRAMS.json")] pub manifest: PathBuf,
     #[arg(long="gqa-kv-cache", default_value="fp8", value_parser=crate::families::inkling2::parse_global_kv)] pub kv_format: cuteafd_core::GqaRowServingLayout,
+    /// Local sliding-window target record.
+    #[arg(long = "swa-kv-cache", default_value = "bf16", value_parser = crate::families::inkling2::parse_swa_kv)]
+    pub swa_format: cuteafd_core::GqaRowServingLayout,
     /// JSON array of token ids; no tokenizer or prompt preprocessing in golden.
     #[arg(long)] pub tokens: PathBuf,
     /// Prefix stops after this zero-based layer; no full-model claim if <47.
@@ -136,7 +139,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         "Inkling golden needs2..4096 valid token ids");
     ensure!(args.tap_layers.iter().all(|&layer| layer<=args.last_layer), "Inkling tap layer exceeds run depth");
     let rows = tokens.len()-1;
-    let unit_layout = UnitLayout::with_format(&cfg, rows, tokens.len().max(64), args.kv_format)?;
+    let unit_layout = UnitLayout::with_formats(&cfg, rows, tokens.len().max(64), args.kv_format, args.swa_format, 1)?;
     let target_layout = CoordinatorWeights::golden(&checkpoint, &cfg, &(0..=args.last_layer).collect::<Vec<_>>())?;
     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
     let geometry = catalog.routed_experts().geometry()?;
@@ -173,7 +176,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let library = unsafe { cuteafd_ffi::NativeLibrary::load_for_experts(&args.native_lib, geometry) }?;
     let device = Device { library: &library, id: args.device };
     let programs = device.run(|| Ok(library.programs()?.with_manifest(&args.manifest)?))?;
-    let mut kernels = device.run(|| Kernels::bind(&programs, args.kv_format))?;
+    let mut kernels = device.run(|| Kernels::bind_rank_formats(&programs, args.kv_format, args.swa_format, 1, 64))?;
     // Load expert code before taking the pre-weight CUDA sample.
     let _expert_code = if metadata.is_some() {
         // SAFETY: trusted generated package on the retained current device.

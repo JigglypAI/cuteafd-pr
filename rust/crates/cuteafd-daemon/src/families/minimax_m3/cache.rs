@@ -29,10 +29,14 @@ impl Drop for Cache<'_> {
 }
 impl<'a> Cache<'a> {
     pub fn new(stream: Rc<Stream<'a>>, cfg: &MiniMaxM3Config, tokens: usize) -> Result<Self> {
+        Self::with_layout(stream, cfg, tokens, cuteafd_ffi::minimax_m3::KvLayout::Fp8)
+    }
+    pub fn with_layout(stream: Rc<Stream<'a>>, cfg: &MiniMaxM3Config, tokens: usize,
+        kv_layout: cuteafd_ffi::minimax_m3::KvLayout) -> Result<Self> {
         let positions = u32::try_from(tokens)?;
         let rope = MsaRope::new(cfg, positions)?;
         let count = positions.div_ceil(64);
-        let layout = MsaCache::new(u32::try_from(cfg.layers)?, count, 1, positions)?;
+        let layout = MsaCache::with_layout(u32::try_from(cfg.layers)?, count, 1, positions, kv_layout)?;
         let mut pool = RefPagePool::new(count as usize, 64);
         let pages = pool.alloc_for(0..count as usize)?;
         let device = stream.device;

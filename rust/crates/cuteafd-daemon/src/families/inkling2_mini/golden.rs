@@ -22,9 +22,12 @@ pub(crate) struct GoldenArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    /// `GQA_KV_CACHE`: global-layer records; local (sliding-window) rings stay BF16.
+    /// `GQA_KV_CACHE`: global-layer records.
     #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = crate::families::inkling2::parse_global_kv)]
     pub kv_format: GqaRowServingLayout,
+    /// Local sliding-window target record.
+    #[arg(long = "swa-kv-cache", default_value = "bf16", value_parser = crate::families::inkling2::parse_swa_kv)]
+    pub swa_format: cuteafd_core::GqaRowServingLayout,
     /// JSON array of token ids.
     #[arg(long)]
     pub tokens: PathBuf,
@@ -162,7 +165,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
             sequences: args.max_sequences as u64,
             context_tokens: tokens.len().max(4096) as u64,
             pool_tokens: args.pool_tokens,
-            kv_format: args.kv_format, swa_format: cuteafd_loader::families::inkling2::execution::RING_LAYOUT,
+            kv_format: args.kv_format, swa_format: args.swa_format,
             drafter: (args.dspark && args.draft.is_none()).then_some(args.draft_kv_cache),
             dflash: args.draft.as_deref().map(|p| (p, args.draft_kv_cache)),
             prefix: &args.prefix,

@@ -25,3 +25,11 @@ pub(crate) fn encoding(snapshot: &std::path::Path) -> anyhow::Result<cuteafd_api
         cuteafd_api::openai::chat::minimax::MiniMaxEncoding::from_snapshot(snapshot)?,
     )))
 }
+
+fn parse_target_kv(value: &str) -> Result<cuteafd_ffi::minimax_m3::KvLayout, String> {
+    let gqa = value.parse::<cuteafd_core::GqaKvFormat>().map_err(|e| e.to_string())?;
+    cuteafd_core::require_p3d_kv_serving("minimax_m3", &cuteafd_core::KvFormatSet {
+        gqa: Some(gqa), ..Default::default()
+    }, None).map_err(|e| e.to_string())?;
+    cuteafd_ffi::minimax_m3::KvLayout::resolve(gqa).map_err(|e| e.to_string())
+}

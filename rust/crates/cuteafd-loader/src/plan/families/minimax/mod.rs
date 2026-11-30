@@ -335,8 +335,6 @@ impl FamilyModel for Model {
             local: Ok("MiniMax fp8moe NVFP4 W4A4 coordinator package (fp8-minimax-nvfp4a4 tp1/tp2)".into()),
         })
     }
-    /// The exported pack/attention ABI requires E4M3 K/V bytes, not BF16.
-    /// Storage inventory includes explicit TP2 heads; it does not qualify kernels or serving.
     fn cache_geometry(&self, options: crate::serving_capacity::CacheOptions)
         -> Result<Option<crate::serving_capacity::FamilyCacheGeometry>, crate::serving_capacity::CacheGeometryError> {
         use crate::placement::AttentionPlacement;
@@ -348,16 +346,17 @@ impl FamilyModel for Model {
             || attention == AttentionPlacement::Context
             || (ranks == 1 && attention != AttentionPlacement::Heads) {
             return Err(CacheGeometryError::Unsupported { family: "minimax_m3",
-                what: "native FP8 MSA cache supports one RTX or a two-RTX layers/heads plan" });
+                what: "native MSA cache supports one RTX or a two-RTX layers/heads plan" });
         }
         let overflow = || CacheGeometryError::Overflow("MiniMax MSA page geometry");
         let rows = crate::placement::families::minimax_m3::PAGE_ROWS;
         let rank_heads = self.cfg.kv_heads / if heads { 2 } else { 1 };
-        let kv = rows.checked_mul(cuteafd_ffi::minimax_m3::kv_plane_record_bytes(rank_heads) as u64)
-            .ok_or_else(overflow)?;
+        let [key, value] = options.minimax_kv.plane_bytes(rank_heads);
+        let kv = (key as u64).checked_add(value as u64)
+            .and_then(|bytes| rows.checked_mul(bytes)).ok_or_else(overflow)?;
         let index = (self.cfg.msa.index_dim as u64).checked_add(4)
             .and_then(|bytes| bytes.checked_mul(rows)).ok_or_else(overflow)?;
-        let page = kv.checked_mul(2).and_then(|bytes| bytes.checked_add(index)).ok_or_else(overflow)?;
+        let page = kv.checked_add(index).ok_or_else(overflow)?;
         let owners = crate::placement::families::minimax_m3::layer_owners(self.cfg.layers, ranks);
         let ranks = (0..ranks).map(|rank| {
             let layers = if heads { self.cfg.layers as u64 } else {

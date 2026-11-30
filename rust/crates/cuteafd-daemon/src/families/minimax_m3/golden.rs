@@ -19,6 +19,9 @@ use std::{collections::BTreeSet, net::SocketAddr, path::{Path, PathBuf}, rc::Rc,
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct GoldenArgs {
+    /// Target MSA cache record in the native K and V planes.
+    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = super::parse_target_kv)]
+    pub kv_layout: cuteafd_ffi::minimax_m3::KvLayout,
     #[command(flatten)] pub(crate) attention: crate::cli::CoreViewArgs,
     #[arg(long)] pub(crate) snapshot: PathBuf,
     #[arg(long, env = "CUTEAFD_NATIVE_LIB")] native_lib: PathBuf,
@@ -128,10 +131,10 @@ fn reference(root: &Path, id: Option<&str>, vocab: usize) -> Result<Vec<Window>>
 }
 
 fn selected_programs(cfg: &MiniMaxM3Config, weights: &CoordinatorWeights,
-    manifest: &serde_json::Value, rows: u32, tokens: u32) -> Result<BTreeSet<String>> {
-    let (_, msa) = MsaPrograms::resolve(cfg, manifest, 1, rows, tokens)?;
+    manifest: &serde_json::Value, rows: u32, tokens: u32, kv_layout: cuteafd_ffi::minimax_m3::KvLayout) -> Result<BTreeSet<String>> {
+    let (_, msa) = MsaPrograms::resolve_with_layout(cfg, manifest, 1, rows, tokens, false, kv_layout)?;
     let (_, producers) = ProducerPrograms::resolve(manifest, rows)?;
-    let (_, forward) = ForwardPrograms::resolve(manifest, rows)?;
+    let (_, forward) = ForwardPrograms::resolve_with_layout(manifest, rows, false, kv_layout)?;
     let dense = weights.resolve_dense_programs(manifest, rows)?;
     Ok(msa.iter().chain(&producers).chain(&forward).chain(&dense)
         .map(|spec| spec.name.clone())
@@ -174,7 +177,7 @@ fn run(args: GoldenArgs) -> Result<()> {
     let weights = CoordinatorWeights::plan(&checkpoint, &cfg, 1, &vec![0; cfg.layers])?
         .into_iter().next().context("MiniMax target layout missing")?;
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
-    let mut names = selected_programs(&cfg, &weights, &manifest, args.prefill_rows, tokens)?;
+    let mut names = selected_programs(&cfg, &weights, &manifest, args.prefill_rows, tokens, args.kv_layout)?;
     if args.expert_ingress != "bf16" && manifest["programs"].as_array().is_some_and(|programs| programs.iter()
         .any(|entry| entry["name"] == cuteafd_ffi::minimax_m3::wire::NAME)) {
         names.insert(cuteafd_ffi::minimax_m3::wire::NAME.to_owned());
@@ -207,7 +210,7 @@ fn run(args: GoldenArgs) -> Result<()> {
         SparkEndpointOwners { ranks: args.peers.len(), geometry: ExpertGeometry::MINIMAX_M3, endpoint, rings },
         waves, true, true, SparkIntakeCandidates::Probed, SparkReplyFormat::Bf16, Lifetime::TARGET)?;
     let mut contract = admission::contract(&checkpoint, &cfg, &weights, &manifest,
-        args.prefill_rows, tokens, waves, &link_layout, &sample.arch)?;
+        args.prefill_rows, tokens, waves, &link_layout, &sample.arch, args.kv_layout)?;
     if !args.tap_layers.is_empty() {
         use cuteafd_loader::placement::planner::{Allocation as PlannedAllocation, ByteCurve, Component, Location};
         let bytes = LayerTaps::host_bytes(args.prefill_rows);
@@ -269,11 +272,12 @@ fn run(args: GoldenArgs) -> Result<()> {
         (target, None)
     };
     weight_load.log("minimax.experts-resident.total");
-    let kernels = Kernels::bind(device, &programs, &manifest, &cfg, &weights, args.prefill_rows, tokens)?;
+    let kernels = Kernels::bind_role(device, &programs, &manifest, &cfg, &weights, args.prefill_rows.min(64),
+        args.prefill_rows, tokens, false, false, args.kv_layout)?;
     let stream = Rc::new(Stream::new(device)?);
     let mut owners = (0..waves).map(|_| UnitOwner::new(&kernels, Rc::clone(&stream), &cfg, &weights,
         args.prefill_rows)).collect::<Result<Vec<_>>>()?;
-    let cache = Cache::new(Rc::clone(&stream), &cfg, tokens as usize)?;
+    let cache = Cache::with_layout(Rc::clone(&stream), &cfg, tokens as usize, args.kv_layout)?;
     let mut metadata = (0..waves).map(|_| cache.metadata(args.prefill_rows)).collect::<Result<Vec<_>>>()?;
     let head = Head::new(Rc::clone(&stream), &programs, &cfg, args.prefill_rows as usize)?;
     let residual = Allocation::new(device, tokens as usize * 6144 * 4, Tag::workspace("minimax/residual"))?;
@@ -373,7 +377,7 @@ fn run_split(args: GoldenArgs, view: CheckpointView, checkpoint: Checkpoint,
     let host = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
     let rank_budgets = split_spark_budgets(&args.peers, args.check_headers)?;
     let budget = rank_budgets.iter().copied().max().unwrap_or(0);
-    let fact_request = |coordinator| FactsRequest { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, target_pool_tokens: None, vision: cuteafd_loader::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, spark_rank_bytes: rank_budgets.clone(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
+    let fact_request = |coordinator| FactsRequest { kv_layout: args.kv_layout, target_pool_tokens: None, vision: cuteafd_loader::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, spark_rank_bytes: rank_budgets.clone(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
         manifest_path: &args.manifest, manifest: Arc::clone(&manifest), coordinator,
         attention: Some(attention), split_wire: Some(wire), physical_devices: &devices,
         spark_ranks: args.peers.len(), spark_bytes: budget,

@@ -39,7 +39,7 @@ pub(crate) fn reconcile_sync_h2d(library: &cuteafd_ffi::NativeLibrary, facts: &F
 
 pub(crate) fn contract(checkpoint: &Checkpoint, cfg: &MiniMaxM3Config, weights: &CoordinatorWeights,
     manifest: &serde_json::Value, rows: u32, tokens: u32, waves: usize,
-    link: &PreparedSparkLink, arch: &str) -> Result<Contract> {
+    link: &PreparedSparkLink, arch: &str, kv_layout: cuteafd_ffi::minimax_m3::KvLayout) -> Result<Contract> {
     let pages = u64::from(tokens.div_ceil(64));
     let empty = Facts { phase_order: PhaseOrder::TARGET_THEN_DRAFT, resident_weights: vec![],
         allocations: vec![], deferred: vec![], sequential: vec![], reservations: vec![], allowances: vec![],
@@ -52,12 +52,12 @@ pub(crate) fn contract(checkpoint: &Checkpoint, cfg: &MiniMaxM3Config, weights: 
     let c = &mut contract.components;
     c.extend(weight_arena_components(&weights.arena, Location::coordinator(0), Lifetime::RESIDENT,
         pages, MemoryKind::Weights)?);
-    c.extend(MsaCache::new(cfg.layers as u32, pages as u32, 1, tokens)?.components("cache", 0, pages)?);
+    c.extend(MsaCache::with_layout(cfg.layers as u32, pages as u32, 1, tokens, kv_layout)?.components("cache", 0, pages)?);
     c.extend(MsaRope::new(cfg, tokens)?.components("cache.rope", 0, pages)?);
     c.extend(HeadLayout::new(cfg, rows)?.components("head", 0, pages)?);
-    let (msa, _) = MsaPrograms::resolve(cfg, manifest, 1, rows, tokens)?;
+    let (msa, _) = MsaPrograms::resolve_with_layout(cfg, manifest, 1, rows, tokens, false, kv_layout)?;
     let (producers, _) = ProducerPrograms::resolve(manifest, rows)?;
-    ForwardPrograms::resolve(manifest, rows)?;
+    ForwardPrograms::resolve_with_layout(manifest, rows, false, kv_layout)?;
     weights.resolve_dense_programs(manifest, rows)?;
     for slot in 0..waves {
         let prefix = format!("unit.{slot}");
@@ -316,7 +316,7 @@ mod tests {
             SparkEndpointOwners { ranks: 4, geometry: ExpertGeometry::MINIMAX_M3,
                 endpoint, rings: spark_rings(TcpTransportConfig::default().max_frame_bytes)? },
             waves, true, true, SparkIntakeCandidates::Probed, SparkReplyFormat::Bf16, Lifetime::TARGET)?;
-        let contract = contract(&checkpoint, &cfg, &weights, &manifest, rows, tokens, waves, &link, "sm_120")?;
+        let contract = contract(&checkpoint, &cfg, &weights, &manifest, rows, tokens, waves, &link, "sm_120", cuteafd_ffi::minimax_m3::KvLayout::Fp8)?;
         assert_cold_finalization_move(&contract)?;
         let decision = contract.decisions(&vec![0; contract.variables.len()])?;
         assert_eq!(decision.prefill, PrefillShape { rows: u64::from(rows), waves: waves as u64 });

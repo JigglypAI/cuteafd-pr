@@ -450,6 +450,16 @@ fn cache_geometry_preserves_native_fp8_pages_and_physical_layer_owners() {
         }
         assert_eq!(geometry.placement, if gpus == 1 { KvPlacement::SingleDevice } else { KvPlacement::PartitionedLayers });
     }
+    for choice in ["bf16", "i8", "i8:i4", "i4"] {
+        let record = cuteafd_ffi::minimax_m3::KvLayout::resolve(choice.parse().unwrap()).unwrap();
+        for gpus in [1, 2] {
+            let geometry = model.cache_geometry(CacheOptions { coordinator_ranks: gpus, minimax_kv: record,
+                attention_placement: Some(AttentionPlacement::Heads), ..Default::default() }).unwrap().unwrap();
+            let [key, value] = record.plane_bytes(cfg.kv_heads / gpus);
+            let bytes = cfg.layers as u64 * (rows * (key + value) as u64 + index);
+            assert!(geometry.ranks.iter().all(|rank| rank.persistent_unit_bytes == bytes), "{choice}, {gpus} ranks");
+        }
+    }
     assert!(model.cache_geometry(CacheOptions { coordinator_ranks: 2,
         attention_placement: Some(AttentionPlacement::Context), ..Default::default() }).is_err());
     assert!(model.cache_geometry(CacheOptions { coordinator_ranks: 3, ..Default::default() }).is_err());

@@ -2135,10 +2135,9 @@ if [[ $family == muse_spark ]]; then
   [[ -z "$(get EXPERT_PARTIAL_BF16_MAX_ROWS)" ]] || family_args+=(--expert-partial-bf16-max-rows "$(get EXPERT_PARTIAL_BF16_MAX_ROWS)")
 fi
 if [[ $family == inkling2 ]]; then
-  # Global layers take GQA_KV_CACHE; local (sliding-window) rings are fixed BF16.
   release_kv_cache inkling_kv GQA_KV_CACHE
   release_kv_cache inkling_swa_kv SWA_KV_CACHE
-  family_args+=(--gqa-kv-cache "$inkling_kv")
+  family_args+=(--gqa-kv-cache "$inkling_kv" --swa-kv-cache "$inkling_swa_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   release_kv_cache inkling_draft_kv DRAFT_KV_CACHE
   case "$(get SPECULATOR_FP8 auto)" in
@@ -2154,7 +2153,7 @@ fi
 if [[ $family == inkling2_mini ]]; then
   release_kv_cache inkling_kv GQA_KV_CACHE
   release_kv_cache inkling_swa_kv SWA_KV_CACHE
-  family_args+=(--gqa-kv-cache "$inkling_kv")
+  family_args+=(--gqa-kv-cache "$inkling_kv" --swa-kv-cache "$inkling_swa_kv")
   release_kv_cache inkling_draft_kv DRAFT_KV_CACHE
   if [[ "$speculator" == dspark ]]; then
     family_args+=(--dspark --draft-kv-cache "$inkling_draft_kv")
@@ -2186,11 +2185,10 @@ if [[ $family == hy4 ]]; then
   if [[ "$speculator" == dfly2 ]]; then family_args+=(--dfly2); else family_args+=(--dfly2=false); fi
 fi
 if [[ $family == minimax_m3 ]]; then
-  # MiniMax KV records are fixed FP8: GQA_KV_CACHE may only spell that out.
   release_kv_cache minimax_kv GQA_KV_CACHE
   release_kv_cache minimax_draft_kv DRAFT_KV_CACHE
   local_layers="$(get RTX_EXPERT_LAYERS auto)"
-  family_args+=(--rtx-expert-layers "$local_layers" --split-wire fp32 --draft-kv-cache "$minimax_draft_kv")
+  family_args+=(--rtx-expert-layers "$local_layers" --split-wire fp32 --gqa-kv-cache "$minimax_kv" --draft-kv-cache "$minimax_draft_kv")
   if [[ "$speculator" == dspark ]]; then family_args+=(--dspark); else family_args+=(--dspark=false); fi
 fi
 if [[ $family == kimi_k3 ]]; then
@@ -2640,7 +2638,7 @@ audio_encoder_hash=""
   fi
   if [[ "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 ]]; then
     plan_draft_args+=(--prefix-cache-entries "$effective_prefix_entries")
-    [[ "$family" != minimax_m3 ]] || plan_draft_args+=(--draft-kv-cache "$minimax_draft_kv")
+    [[ "$family" != minimax_m3 ]] || plan_draft_args+=(--gqa-kv-cache "$minimax_kv" --draft-kv-cache "$minimax_draft_kv")
     [[ "$family" == hy4 || -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")

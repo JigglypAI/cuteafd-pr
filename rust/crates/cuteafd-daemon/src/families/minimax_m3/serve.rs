@@ -21,6 +21,9 @@ pub(crate) struct ServeArgs {
     /// Bounded decode/verify CUDA graph replay; false runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Target MSA cache record in the native K and V planes.
+    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = super::parse_target_kv)]
+    pub kv_layout: cuteafd_ffi::minimax_m3::KvLayout,
     #[command(flatten)] pub media: crate::shared::vision::still::Options,
     #[command(flatten)] pub(crate) attention: crate::cli::CoreViewArgs,
     #[arg(long)] pub snapshot: std::path::PathBuf,
@@ -154,7 +157,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&worker_args.native_lib)? });
             let programs = library.programs()?.with_manifest(&worker_args.manifest)?;
             let concurrency = usize::from(worker_args.max_sequences);
-            let loaded = super::startup::load(&library, &programs, &view, &checkpoint, &cfg, super::startup::Options { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8,
+            let loaded = super::startup::load(&library, &programs, &view, &checkpoint, &cfg, super::startup::Options { kv_layout: worker_args.kv_layout,
                 media: &worker_args.media,
                 device: worker_args.device, split_device: worker_args.split_device,
                 peers: &worker_args.peers, native_lib: &worker_args.native_lib,

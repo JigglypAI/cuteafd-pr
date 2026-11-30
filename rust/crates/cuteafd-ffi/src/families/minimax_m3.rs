@@ -51,6 +51,19 @@ fn invalid(message: impl Into<String>) -> MsaError {
 pub enum KvLayout { Fp8, Bf16, Integer(GqaPlaneIntKvLayout) }
 
 impl KvLayout {
+    pub fn resolve(format: cuteafd_core::GqaKvFormat) -> std::result::Result<Self, cuteafd_core::KvFormatError> {
+        use cuteafd_core::KvPrecision::{Bf16, Fp8, I8, I4};
+        match (format.k, format.v) {
+            (Fp8, Fp8) => Ok(Self::Fp8),
+            (Bf16, Bf16) => Ok(Self::Bf16),
+            (I8, I8) => Ok(Self::Integer(GqaPlaneIntKvLayout::I8)),
+            (I8, I4) => Ok(Self::Integer(GqaPlaneIntKvLayout::I8I4)),
+            (I4, I4) => Ok(Self::Integer(GqaPlaneIntKvLayout::I4)),
+            _ => Err(cuteafd_core::KvFormatError::Unsupported { cache: "MiniMax GQA", choice: format.to_string(),
+                supported: "fp8, bf16, i8, i8:i4, i4" }),
+        }
+    }
+
     pub(crate) fn split_export_name(name: &str) -> (&str, Self) {
         if let Some(base) = name.strip_suffix("_kv_bf16") {
             return (base, Self::Bf16);

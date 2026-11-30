@@ -9,6 +9,13 @@ pub const RING_LAYOUT: GqaRowServingLayout = GqaRowServingLayout::Bf16;
 
 /// The frozen Inkling local attention exports only BF16 and i8. Selecting a
 /// global integer format never implicitly changes the local ring.
+pub fn swa_layout(precision: cuteafd_core::KvPrecision) -> Result<GqaRowServingLayout> {
+    use cuteafd_core::{GqaKvFormat, PhysicalKvLayout};
+    let format = GqaRowServingLayout::resolve(GqaKvFormat::uniform(precision))?;
+    validate_swa_format(format)?;
+    Ok(format)
+}
+
 pub fn validate_swa_format(format: GqaRowServingLayout) -> Result<()> {
     ensure!(matches!(format, GqaRowServingLayout::Bf16 | GqaRowServingLayout::I8),
         "Inkling native SWA ring supports only bf16 or i8");

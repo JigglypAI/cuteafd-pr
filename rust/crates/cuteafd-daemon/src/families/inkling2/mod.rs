@@ -35,3 +35,11 @@ pub(crate) fn parse_global_kv(value: &str) -> std::result::Result<cuteafd_core::
     }, None).map_err(|e| e.to_string())?;
     Ok(layout)
 }
+
+pub(crate) fn parse_swa_kv(value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
+    let swa = value.parse::<cuteafd_core::KvPrecision>().map_err(|e| e.to_string())?;
+    cuteafd_core::require_p3d_kv_serving("inkling2", &cuteafd_core::KvFormatSet {
+        swa: Some(swa), ..Default::default()
+    }, None).map_err(|e| e.to_string())?;
+    cuteafd_loader::families::inkling2::execution::swa_layout(swa).map_err(|e| e.to_string())
+}
