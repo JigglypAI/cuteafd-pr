@@ -20,6 +20,8 @@ import hashlib
 import importlib.util
 import json
 import math
+import re
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -46,9 +48,32 @@ def load_oracle(root):
     return module
 
 
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+@cache
+def source_shards(snapshot):
+    # Authenticate the 96 LFS object IDs of the pinned HF revision before using
+    # any of them as an expected digest. The filenames come from its HF cache.
+    names = {p.name: p.readlink().name for p in snapshot.glob("model-*.safetensors")}
+    packed = json.dumps(names, sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(packed).hexdigest() != "97ebc92f6cc0cd8b58f9bd9cd50b9439ae82ce874098f2a80a8edec29f031f98":
+        raise ValueError("Kimi snapshot LFS manifest differs from the pinned revision")
+    return names
+
+
+@cache
+def verify_source_shard(snapshot, name):
+    if digest(snapshot / name) != source_shards(snapshot)[name]:
+        raise ValueError(f"Kimi source shard hash mismatch: {name}")
+
+
 def checkpoint_slice(snapshot, weights, name, rows, columns):
     from safetensors import safe_open
 
+    verify_source_shard(snapshot, weights[name])
     with safe_open(snapshot / weights[name], framework="pt", device="cpu") as shard:
         return shard.get_slice(name)[rows, columns].contiguous()
 
@@ -87,7 +112,7 @@ def source_weight(args, ref, weights, k, n, input_start, output_start):
     if (scales == 255).any():
         raise ValueError("invalid E8M0 scale")
     w = ref.decode_native(codes, scales, "mxfp4").T.contiguous()
-    identity = dict(tensor=name, revision=KIMI_REVISION, input_start=input_start, output_start=output_start,
+    identity = dict(tensor=name, comparison_source_revision=KIMI_REVISION, input_start=input_start, output_start=output_start,
                     source_slice_sha256=hashlib.sha256(codes.numpy().tobytes() + scales.numpy().tobytes()).hexdigest())
     return w, identity
 
@@ -105,14 +130,37 @@ def source_probe(w, ref):
     if (sv == 0).any():
         raise ValueError("zero output scale")
     h = ref.hadamard()
-    target = (h @ (normalized / sv).reshape(-1, 128, n)).reshape(k, n) @ h
+    left = h @ (normalized / sv).reshape(-1, 128, n)
+    target = (left.reshape(k, -1, 128) @ h).reshape(k, n)
     raw = torch.from_numpy(encode_probe(target, ref))
     grid = ref.decode_tiles(raw, 2, CODEBOOK).reshape(k // 16, n // 16, 16, 16)
     decoded = ref.reconstruct(grid.permute(0, 2, 1, 3).reshape(k, n), su, sv)
     return raw, su, sv, decoded, dict(kind="greedy MXFP4 source slice")
 
 
+def verify_release(args):
+    # The approved digest is supplied independently of the downloaded files.
+    # Geometry, a directory name, and an unpinned adjacent manifest cannot bind
+    # the same-shaped Kimi K3 and K3.1 checkpoints to a particular release.
+    if digest(args.release_manifest) != args.release_manifest_sha256:
+        raise ValueError("untrusted Kimi release manifest digest")
+    manifest = json.loads(args.release_manifest.read_text())
+    expected = {"job": "kimi-k31-pmul1x-f16", "source_repo": "moonshotai/Kimi-K3.1-Pro",
+                "source_revision": "80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
+                "weights_id": "fd60deec1f24953995872744cf085c3cdae261e73fd203046e5f74f6ee9d9c79"}
+    if (any(manifest.get(key) != value for key, value in expected.items())
+            or not re.fullmatch(r"[0-9a-f]{40}", manifest.get("release_revision", ""))
+            or not manifest.get("release_repo")):
+        raise ValueError("manifest origin differs from the Kimi K3.1 Campfire job")
+    for suffix in ("index", "k2"):
+        file = f"experts/exlr8-layer-{args.layer:03d}.{suffix}.safetensors"
+        if digest(args.release / file) != manifest["sha256"][file]:
+            raise ValueError(f"Kimi release file differs from trusted manifest: {file}")
+    return {key: manifest[key] for key in ("release_repo", "release_revision", *expected)}
+
+
 def release_probe(args, ref):
+    origin = verify_release(args)
     layer = ref.ExpertLayer(str(args.release), args.layer, "cpu")
     if (layer.H, layer.U * 128, layer.E) != (HIDDEN, INTERMEDIATE, EXPERTS):
         raise ValueError("unexpected Kimi routed expert geometry")
@@ -140,7 +188,7 @@ def release_probe(args, ref):
     else:
         su = layer.t["signs.in"] * layer.t[f"k2.{p}.su_block"][e].repeat_interleave(128)
         sv = layer.t[f"k2.{p}.svh"][e, 128*u:128*(u+1)]
-    identity = dict(kind="checksum-verified release unit", layer=args.layer, expert=e, unit=u,
+    identity = dict(kind="checksum-verified release unit", origin=origin, layer=args.layer, expert=e, unit=u,
                     projection=p, index_checksum=int(layer.t["k2.checksum"][e, ref.PROJS.index(p), u].item()) % (1 << 64))
     return raw, su.float(), sv.float(), decoded, identity
 
@@ -200,11 +248,14 @@ def prepare(args):
     if args.snapshot.resolve().name != KIMI_REVISION:
         raise ValueError(f"expected Kimi source snapshot {KIMI_REVISION}")
     ref = load_oracle(args.oracle)
-    weights = json.loads((args.snapshot / "model.safetensors.index.json").read_text())["weight_map"]
+    index = args.snapshot / "model.safetensors.index.json"
+    if digest(index) != "6500b553254ae3955e19bbf93d8cf3eee17101df4430493b33ce44d8ea1e2925":
+        raise ValueError("wrong Kimi source index")
+    weights = json.loads(index.read_text())["weight_map"]
     start = 0 if args.command == "source" else 128 * args.unit
     input_start, output_start = (start, 0) if args.proj == "w2" else (0, start)
     if args.command == "source":
-        source, trace = source_weight(args, ref, weights, args.inputs, 128, 0, 0)
+        source, trace = source_weight(args, ref, weights, args.inputs, args.outputs, 0, 0)
         raw, su, sv, w, identity = source_probe(source, ref)
     else:
         prepare_unit = piece_probe if args.command == "piece" else release_probe
@@ -214,16 +265,20 @@ def prepare(args):
     if args.activations is None:
         x = checkpoint_slice(args.snapshot, weights, "language_model.model.embed_tokens.weight",
                              slice(1, 34), cols).float()
-        witness = dict(kind="embedding slice", revision=KIMI_REVISION, tokens=[1, 33])
+        witness = dict(kind="embedding slice", revision=KIMI_REVISION, token_ids_half_open=[1, 34])
     else:
         from safetensors import safe_open
         with safe_open(args.activations, framework="pt", device="cpu") as f:
+            provenance = dict(layer=str(args.layer), expert=str(args.expert), projection=args.proj,
+                              source_revision=KIMI_REVISION)
+            if any((f.metadata() or {}).get(key) != value for key, value in provenance.items()):
+                raise ValueError("routed activation capture provenance differs from requested slot")
             rows = f.get_slice(args.activation_key)
             if (len(rows.get_shape()) != 2 or rows.get_dtype() not in ("BF16", "F16", "F32")
                     or rows.get_shape()[1] != (INTERMEDIATE if args.proj == "w2" else HIDDEN)):
                 raise ValueError("expected floating routed pre-projection rows at full Kimi input width")
             x = rows[:33, cols].float().contiguous()
-        witness = dict(kind="provided projection input", tensor=args.activation_key, rows=[0, 33])
+        witness = dict(kind="provided projection input", tensor=args.activation_key, rows_half_open=[0, 33])
     if x.shape != (33, len(su)) or not torch.isfinite(x).all():
         raise ValueError("invalid projection input rows")
     expected = x @ w
@@ -234,8 +289,9 @@ def prepare(args):
     witness["input_sha256"] = hashlib.sha256(x.numpy().tobytes()).hexdigest()
     identity.update(**trace, oracle=ORACLE_REVISION, codebook=CODEBOOK, width=2, witness=witness,
                     relative_weight_error=float((w - source).norm() / source.norm()),
-                    relative_witness_output_error=float((expected - source_y).norm() / source_y.norm()),
                     raw_sha256=hashlib.sha256(raw.numpy().tobytes()).hexdigest())
+    metric = "embedding_smoke_output_error" if args.activations is None else "routed_activation_output_error"
+    identity[metric] = float((expected - source_y).norm() / source_y.norm())
     with args.output.open("xb") as f:
         np.savez(f, raw=raw.numpy(), su=su.numpy(), sv=sv.numpy(), x=x.numpy(),
                  expected=expected.numpy(), oracle_weight=w.numpy(), identity=json.dumps(identity, sort_keys=True))
@@ -289,7 +345,7 @@ def native(args):
             or any(t.dtype != torch.float32 for t in (su, sv, x, expected))):
         raise ValueError("invalid K2 projection buffers")
     scratch = torch.empty(x.shape[0] * (k+n), device=x.device)
-    y = torch.empty_like(expected)
+    y = torch.empty((len(expected) + 1, n), device=x.device)
     stream = torch.cuda.current_stream()
     args_ptr = [t.data_ptr() for t in (x, raw, su, sv, scratch, y)]
     torch.set_float32_matmul_precision("highest")
@@ -299,12 +355,23 @@ def native(args):
             code = project(*args_ptr, rows, k, n, torch.cuda.current_stream().cuda_stream)
             if code:
                 raise RuntimeError(f"projection launch returned CUDA error {code}")
+        y.fill_(float("inf"))
         launch()
+        if not torch.isposinf(y[rows:]).all():
+            raise ValueError("native projection overwrote output guard rows")
         ref = expected[:rows]
         actual = y[:rows]
         if prefix is not None and not torch.equal(actual[:len(prefix)].view(torch.int32), prefix):
             raise ValueError("native output changed with row count")
         prefix = actual.clone().view(torch.int32)
+        if rows > 1:
+            original = x[:rows].clone()
+            x[:rows].copy_(original.flip(0))
+            launch()
+            if not torch.equal(actual.flip(0).view(torch.int32), prefix):
+                raise ValueError("native projection depends on neighboring rows or row index")
+            x[:rows].copy_(original)
+            launch()
         error = (actual - ref).norm() / ref.norm()
         if not math.isfinite(error.item()) or error.item() > 2e-5:
             raise ValueError(f"{rows} rows: relative output error {error.item()}")
@@ -351,9 +418,12 @@ def main():
         p.add_argument("--proj", choices=("w1", "w2", "w3"), default="w1")
         p.add_argument("--output", type=Path, required=True)
         if name == "source":
-            p.add_argument("--inputs", type=int, choices=(256, 3072, 3584), default=256)
+            p.add_argument("--inputs", type=int, choices=(128, 256, 3072, 3584), default=256)
+            p.add_argument("--outputs", type=int, choices=(128, 256, 3584), default=128)
         if name == "release":
             p.add_argument("--release", type=Path, required=True)
+            p.add_argument("--release-manifest", type=Path, required=True)
+            p.add_argument("--release-manifest-sha256", required=True)
         if name == "piece":
             p.add_argument("--piece", type=Path, required=True)
         if name in ("piece", "release"):
