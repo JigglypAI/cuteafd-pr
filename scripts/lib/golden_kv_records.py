@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import struct
 
 
 _SCHEMA = 'cuteafd.kv-records/2'
@@ -117,9 +118,10 @@ def launch_settings(argv, container, arm, directory=None, packages=None):
     return normalized
 
 
-def arm_inputs(directory, arm, repeat, expected, allowed):
+def arm_inputs(directory, arm, repeat, expected, allowed, vocab, outputs):
     file_hashes = {}
     reference_inputs = {}
+    scored_windows = {}
 
     def read_json(path):
         raw = path.read_bytes()
@@ -176,11 +178,18 @@ def arm_inputs(directory, arm, repeat, expected, allowed):
                     if validate(probe['provenance']['kv_records']) != expected:
                         raise ValueError(f'{arm}: probe {window} disagrees with the expected KV records')
                     tokens = probe['prompt_ids']
-                    if not isinstance(tokens, list) or not tokens or any(type(t) is not int or not 0 <= t <= 0xffffffff for t in tokens):
+                    if not isinstance(tokens, list) or not tokens or any(type(t) is not int or not 0 <= t < vocab for t in tokens):
                         raise ValueError(f'{arm}: invalid probe prompt IDs')
                     prompts[window] = tokens
                 if not rows:
                     raise ValueError(f'{arm}: missing native reference rows')
+                positions = {name: [] for name in prompts}
+                for name, position, _ in rows:
+                    if position >= len(prompts[name]):
+                        raise ValueError(f'{arm}: scored position outside the saved prompt')
+                    positions[name].append(position)
+                for name, selected in positions.items():
+                    scored_windows[path.parent/name] = selected
                 reference_inputs[str(path.relative_to(directory))] = (reference, rows, prompts)
                 body = body[location]
             if not isinstance(body, dict) or validate(body.get('kv_records')) != expected:
@@ -193,8 +202,32 @@ def arm_inputs(directory, arm, repeat, expected, allowed):
             raise ValueError(f'{arm}: missing native golden provenance {key}')
     inputs = {k: run[k] for k in fields}
     inputs['references'] = reference_inputs
-    inputs['tokens'] = {str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
-                        for path in directory.rglob('tokens.bin')}
+    inputs['tokens'] = {}
+    for path in directory.rglob('tokens.bin'):
+        raw = path.read_bytes()
+        if not raw or len(raw) % 4:
+            raise ValueError(f'{arm}: invalid token byte length at {path.relative_to(directory)}')
+        if any(token >= vocab for token, in struct.iter_unpack('<I', raw)):
+            raise ValueError(f'{arm}: token ID outside vocabulary at {path.relative_to(directory)}')
+        inputs['tokens'][str(path.relative_to(directory))] = hashlib.sha256(raw).hexdigest()
+    for name, kind in outputs:
+        path = directory/name
+        parent = path if kind == 'rows' else path.parent
+        if path.name.endswith('.raw-logits.bin') and kind == 'bin':
+            window = path.with_name(path.name.removesuffix('.raw-logits.bin'))
+            if window in scored_windows:
+                if path.stat().st_size != len(scored_windows[window]) * vocab * 4:
+                    raise ValueError(f'{arm}: raw logits extent differs from scored window {window.name}')
+                continue
+        if kind == 'rows' and path in scored_windows:
+            raw = (path/'manifest.jsonl').read_bytes()
+            positions = [parse(line)['position'] for line in raw.splitlines()]
+            if any(type(pos) is not int for pos in positions) or positions != scored_windows[path]:
+                raise ValueError(f'{arm}: row dump positions differ from scored window {name}')
+            file_hashes[str((path/'manifest.jsonl').relative_to(directory))] = hashlib.sha256(raw).hexdigest()
+            continue
+        if str((parent/'tokens.bin').relative_to(directory)) not in inputs['tokens']:
+            raise ValueError(f'{arm}: missing token evidence for {kind} output {name}')
     file_hashes.update(inputs['tokens'])
     packages = None
     if run['spark_packages'] is not None:
@@ -215,10 +248,10 @@ def arm_inputs(directory, arm, repeat, expected, allowed):
     return inputs, file_hashes
 
 
-def check_pair(root, left, right, repeat, expected):
+def check_pair(root, left, right, repeat, expected, vocab, outputs):
     allowed = {role for role in ('target','swa','draft') if expected[left][role] != expected[right][role]}
     try:
-        (a, files_a), (b, files_b) = (arm_inputs(Path(root)/name/f'r{repeat}', name, repeat, expected[name], allowed)
+        (a, files_a), (b, files_b) = (arm_inputs(Path(root)/name/f'r{repeat}', name, repeat, expected[name], allowed, vocab, outputs)
                 for name in (left, right))
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f'incomplete/malformed native golden pair receipt: {error}') from error

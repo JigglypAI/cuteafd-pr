@@ -1882,6 +1882,8 @@ def compare_pairs(state, pairs, repeats):
         for repeat in range(1, repeats + 1):
             da, db = Path(state['root']) / a / f'r{repeat}', Path(state['root']) / b / f'r{repeat}'
             if state.get('expected_kv_records') is not None:
+                receipt = Path(state['root']) / f'kv-record-pair-{a}-{b}-r{repeat}.json'
+                receipt.unlink(missing_ok=True)
                 try:
                     expected = state['expected_kv_records']
                     raw = (Path(state['root']) / 'kv-record-declaration.json').read_bytes()
@@ -1893,12 +1895,18 @@ def compare_pairs(state, pairs, repeats):
                     hashes = {arm: golden_kv_records.declaration_hash(expected[arm]) for arm in (a, b)}
                     if any(hashes[arm] != state.get('expected_kv_sha256', {}).get(arm) for arm in hashes):
                         raise ValueError('native KV declaration hash mismatch')
-                    files = golden_kv_records.check_pair(state['root'], a, b, repeat, expected)
-                    if logits_files(da) != logits_files(db):
+                    bins, row_dirs, digests = logits_files(da), row_dump_dirs(da), logits_digest_files(da)
+                    if bins != logits_files(db):
                         raise ValueError('native KV pair has different sets of logits files')
-                    if row_dump_dirs(da) != row_dump_dirs(db):
+                    if row_dirs != row_dump_dirs(db):
                         raise ValueError('native KV pair has different sets of row dump directories')
-                    receipt = Path(state['root']) / f'kv-record-pair-{a}-{b}-r{repeat}.json'
+                    if digests.keys() != logits_digest_files(db).keys():
+                        raise ValueError('native KV pair has different sets of digest receipts')
+                    outputs = [(path, kind) for paths, kind in ((bins, 'bin'), (row_dirs, 'rows'), (digests, 'digest'))
+                               for path in paths]
+                    if not outputs:
+                        raise ValueError('native KV pair has no reportable output')
+                    files = golden_kv_records.check_pair(state['root'], a, b, repeat, expected, state['vocab'], outputs)
                     receipt.write_text(json.dumps(dict(repeat=repeat, baseline=a, candidate=b,
                         declaration_file_sha256=raw_hash, declaration_sha256=hashes, producer_file_sha256=files,
                         matched_records={arm:expected[arm] for arm in (a,b)}), indent=2) + '\n')

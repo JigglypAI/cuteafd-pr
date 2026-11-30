@@ -2272,13 +2272,14 @@ def native_record_pair(tmp_path, monkeypatch):
     path.write_text(json.dumps(expected))
     planned = golden.golden_kv_records.expectations(path.read_bytes(), expected, [('a','b')])
     (tmp_path/'kv-record-declaration.json').write_bytes(path.read_bytes())
-    state = {'root': str(tmp_path), 'expected_kv_records': planned,
+    state = {'root': str(tmp_path), 'vocab': 8, 'expected_kv_records': planned,
              'expected_kv_file_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'expected_kv_sha256': {
         arm: golden.golden_kv_records.declaration_hash(record) for arm, record in planned.items()}}
     for name, record in expected.items():
         folder = tmp_path / name / 'r1'
         folder.mkdir(parents=True)
         (folder/'logits-sha256.json').write_text('{"plain-width":"same-actual-digest"}')
+        (folder/'tokens.bin').write_bytes(bytes([1,0,0,0,5,0,0,0]))
         (folder/'kv-records.json').write_text(json.dumps({'kv_records':record}))
         (folder/'log').write_text('golden kv_records ' + json.dumps(record) + '\n')
         cli = ['inkling2-mini-golden', '--snapshot', '/weights/pin', '--gqa-kv-cache', 'fp8' if name == 'a' else 'i8:i4']
@@ -2670,7 +2671,7 @@ def test_native_records_receipt_keeps_raw_and_canonical_hashes(tmp_path, monkeyp
         assert receipt['declaration_sha256'][name] == hashlib.sha256(canonical).hexdigest()
         assert receipt['producer_file_sha256'][name] == {
             file: hashlib.sha256((tmp_path/name/'r1'/file).read_bytes()).hexdigest()
-            for file in ('kv-records.json','log','argv.json')}
+            for file in ('kv-records.json','log','argv.json','tokens.bin')}
 
 
 @pytest.mark.parametrize('case', ['tokens-missing', 'tokens-different', 'reference-hash', 'prompt-ids',
@@ -2679,6 +2680,7 @@ def test_native_records_bind_saved_tokens_and_scored_fixture_identity(tmp_path, 
     expected, state = native_record_pair(tmp_path, monkeypatch)
     for arm in ('a','b'):
         folder = tmp_path/arm/'r1'
+        (folder/'tokens.bin').unlink()
         if arm == 'a' or case != 'tokens-missing':
             (folder/'tokens.bin').write_bytes(b'\x04\0\0\0' if arm == 'a' or case != 'tokens-different' else b'\x05\0\0\0')
         row = {'window':'fixture', 'position':2 if arm == 'a' or case != 'row-position' else 1,
@@ -2695,3 +2697,60 @@ def test_native_records_bind_saved_tokens_and_scored_fixture_identity(tmp_path, 
             prompt[1] = True
         (folder/'fixture.json').write_text(json.dumps({'probe':{'prompt_ids':prompt,'provenance':report['provenance']}}))
     assert 'error' in check_native_pair(state)
+
+
+@pytest.mark.parametrize('case,err', [
+    ('absent','missing token evidence'), ('unrelated','missing token evidence'), ('empty','invalid token byte'),
+    ('partial','invalid token byte'), ('out-of-vocab','outside vocabulary'), ('no-output','no reportable output'),
+    ('extra-digest','different sets of digest'),
+])
+def test_native_records_require_output_local_valid_tokens(tmp_path, monkeypatch, case, err):
+    _, state = native_record_pair(tmp_path, monkeypatch)
+    assert check_native_pair(state)['byte_identical']
+    for arm in ('a','b'):
+        directory = tmp_path/arm/'r1'
+        tokens = directory/'tokens.bin'
+        if case == 'absent':
+            tokens.unlink()
+        elif case == 'unrelated':
+            (directory/'elsewhere').mkdir()
+            tokens.rename(directory/'elsewhere/tokens.bin')
+        elif case in ('empty','partial','out-of-vocab'):
+            tokens.write_bytes({'empty':b'','partial':b'abc','out-of-vocab':(8).to_bytes(4, 'little')}[case])
+        elif case == 'no-output':
+            (directory/'logits-sha256.json').unlink()
+        elif case == 'extra-digest' and arm == 'b':
+            (directory/'extra').mkdir()
+            (directory/'extra/logits-sha256.json').write_text('{}')
+    assert err in check_native_pair(state)['error']
+    assert not (tmp_path/'kv-record-pair-a-b-r1.json').exists()
+
+
+@pytest.mark.parametrize('case,err', [
+    ('aligned',None), ('wrong-row','row dump positions'), ('bool-row','row dump positions'),
+    ('unrelated-window','missing token evidence'), ('outside-prompt','outside the saved prompt'),
+    ('raw-extent','raw logits extent'), ('unrelated-raw','missing token evidence')])
+def test_native_records_bind_actual_row_outputs_to_prompt(tmp_path, monkeypatch, case, err):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    for arm in ('a','b'):
+        directory = tmp_path/arm/'r1'
+        (directory/'tokens.bin').unlink()
+        (directory/'logits-sha256.json').unlink()
+        scored = {'window':'one','position':2 if case == 'outside-prompt' else 1,'role':'gen'}
+        provenance = {'kv_records':expected[arm]}
+        (directory/'fidelity.json').write_text(json.dumps({'provenance':provenance, 'reference_manifest_sha256':'ab'*32,
+                                                           'score':{'records':[scored]}}))
+        (directory/'one.json').write_text(json.dumps({'probe':{'prompt_ids':[3,4],'provenance':provenance}}))
+        rows = directory/('other' if case == 'unrelated-window' else 'one')
+        rows.mkdir()
+        (rows/'row-00000000.safetensors').touch()
+        pos = {'wrong-row':2, 'bool-row':True}.get(case,1)
+        (rows/'manifest.jsonl').write_text(json.dumps({'position':pos})+'\n')
+        if case in ('raw-extent', 'unrelated-raw'):
+            (directory/('two.raw-logits.bin' if case == 'unrelated-raw' else 'one.raw-logits.bin')).write_bytes(b'x')
+    if err:
+        assert err in check_native_pair(state)['error']
+    else:
+        # Exercise just provenance; the numeric reader has its own real safetensors tests.
+        proofs = golden.golden_kv_records.check_pair(tmp_path,'a','b',1,expected,8,[('one','rows')])
+        assert 'one/manifest.jsonl' in proofs['a']
