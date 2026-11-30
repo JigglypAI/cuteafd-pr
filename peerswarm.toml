@@ -320,16 +320,19 @@ fallback = ["rhea", "moa"]
 [[remote_hosts]]
 host = "maxq"
 role = "quant-and-cpu-gate"
+worker_compat = "required"
 watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
 host = "kakapo"
 role = "lan-build-seed"
+worker_compat = "legacy"
 watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
 host = "cassowary"
 role = "lan-build-seed"
+worker_compat = "legacy"
 watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]
 
 [[remote_hosts]]
