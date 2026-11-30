@@ -821,7 +821,7 @@ impl MiniMaxInputs {
 
 impl Recipe for MiniMaxInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
-        if self.kv_layout != cuteafd_ffi::minimax_m3::KvLayout::Fp8 {
+        if self.kv_layout != cuteafd_ffi::minimax_m3::KvLayout::Fp8 && !cuteafd_core::K3_P3D_KV_SERVING {
             return Err(invalid("MiniMax non-FP8 MSA native serving qualification is pending"));
         }
         let cfg = &self.cfg;

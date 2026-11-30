@@ -1,0 +1,168 @@
+{
+  "sparkinfer_revision": "1e525ce31987d2d24e1c8062df648cb364d7d46b",
+  "programs": [
+    {
+      "name": "qwen35_attn_post_kv_i8_i4",
+      "family": "qwen35",
+      "op": "attn_post",
+      "params": {
+        "max_rows": 4096,
+        "kv_format": "i8:i4"
+      },
+      "geometry": {
+        "hidden": 4096,
+        "heads": 16,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "in_width": 10240,
+        "record_bytes": 1632,
+        "kv_format": "i8:i4",
+        "max_rows": 4096,
+        "rope_dim": 64,
+        "rope_theta": 10000000.0,
+        "indexed": false
+      },
+      "pointers": [
+        {
+          "name": "proj",
+          "dtype": "bfloat16",
+          "shape": "[rows,10240]",
+          "role": "in"
+        },
+        {
+          "name": "q_norm",
+          "dtype": "bfloat16",
+          "shape": "[256]",
+          "role": "in"
+        },
+        {
+          "name": "k_norm",
+          "dtype": "bfloat16",
+          "shape": "[256]",
+          "role": "in"
+        },
+        {
+          "name": "rope_positions",
+          "dtype": "int32",
+          "shape": "[rows,3]",
+          "role": "in"
+        },
+        {
+          "name": "kv_slots",
+          "dtype": "int64",
+          "shape": "[rows]",
+          "role": "in"
+        },
+        {
+          "name": "kv_cache",
+          "dtype": "uint8",
+          "shape": "[record_slots,1632]",
+          "role": "inout"
+        },
+        {
+          "name": "query",
+          "dtype": "bfloat16",
+          "shape": "[rows,16,256]",
+          "role": "out"
+        },
+        {
+          "name": "gate",
+          "dtype": "bfloat16",
+          "shape": "[rows,4096]",
+          "role": "out"
+        }
+      ],
+      "scalars": [
+        {
+          "name": "rows",
+          "type": "int32"
+        }
+      ],
+      "scratch_bytes_at_capacity": {},
+      "capacity_rows": 4096,
+      "entry": "_mlir_cuteafd_qwen35_attn_post_kv_i8_i4__mlir_ciface_cutlass___call___b12xintegrationcuteafdqwen_dense_AttentionPost_object_at__Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem__CUstream0x0",
+      "object_sha256": "ff27e71f895a5ad48b6cb07b87333a6e8985619b4f9c7cca0b1e035612856145"
+    },
+    {
+      "name": "qwen38_full_gqa_kv_i4_m64",
+      "family": "qwen38",
+      "op": "full_gqa",
+      "params": {
+        "max_rows": 64,
+        "max_splits": 1,
+        "kv_format": "i4"
+      },
+      "geometry": {
+        "heads": 24,
+        "kv_heads": 4,
+        "head_dim": 256,
+        "page_rows": 64,
+        "record_bytes": 1104,
+        "kv_format": "i4",
+        "max_rows": 64,
+        "max_splits": 1,
+        "causal": true,
+        "indexed": false,
+        "empty_rows_zero": true
+      },
+      "pointers": [
+        {
+          "name": "query",
+          "dtype": "bfloat16",
+          "shape": "[rows,24,256]",
+          "role": "in"
+        },
+        {
+          "name": "kv_cache",
+          "dtype": "uint8",
+          "shape": "[record_slots,1104]",
+          "role": "in"
+        },
+        {
+          "name": "positions",
+          "dtype": "int64",
+          "shape": "[rows]",
+          "role": "in"
+        },
+        {
+          "name": "page_table",
+          "dtype": "int32",
+          "shape": "[rows|1,table_stride]",
+          "role": "in"
+        },
+        {
+          "name": "out",
+          "dtype": "bfloat16",
+          "shape": "[rows,24,256]",
+          "role": "out"
+        },
+        {
+          "name": "scratch",
+          "dtype": "uint8",
+          "shape": "[full_attention_scratch_bytes]",
+          "role": "scratch"
+        }
+      ],
+      "scalars": [
+        {
+          "name": "rows",
+          "type": "int32"
+        },
+        {
+          "name": "table_stride",
+          "type": "int32"
+        },
+        {
+          "name": "splits",
+          "type": "int32"
+        }
+      ],
+      "scratch_bytes_at_capacity": {
+        "scratch": 1579008
+      },
+      "capacity_rows": 64,
+      "entry": "_mlir_cuteafd_qwen38_full_gqa_kv_i4_m64__mlir_ciface_cutlass___call___b12xintegrationcuteafdqwen_dense_FullAttention_object_at__Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem_Ptrgmem____CUstream0x0",
+      "object_sha256": "673abfb3bffd2af50ddbdd0e9ba5d020aed487decfc0117607a0f2334207cc86"
+    }
+  ]
+}

@@ -214,6 +214,9 @@ pub struct Programs<'a> {
     /// if a name is repeated. Only [`Programs::for_launch`] refuses that.
     native_entries: u32,
     card_specs: HashMap<String, [ProgramSpec; 2]>,
+    // An unused candidate may coexist with the shipping records. Surface a
+    // malformed candidate only when its spec is selected for binding/loading.
+    record_abi_errors: HashMap<String, String>,
     capacities: ProgramCapacities,
     families: serde_json::Value,
     /// Set by a launch's one [`Programs::with_mla_record`], FP8 included, in the family core tracks.
@@ -260,7 +263,7 @@ impl NativeLibrary {
             };
             programs.insert(name, (index, spec));
         }
-        Ok(Programs { library: self, load, launch, programs, native_entries, card_specs: HashMap::new(),
+        Ok(Programs { library: self, load, launch, programs, native_entries, card_specs: HashMap::new(), record_abi_errors: HashMap::new(),
             capacities: ProgramCapacities::default(), families: serde_json::Value::Null,
             mla_record: None, precision_selected: false, fresh: true, attached: false, launched: false })
     }
@@ -324,12 +327,16 @@ impl<'a> Programs<'a> {
         self.capacities = ProgramCapacities::from_manifest(&manifest)?;
         self.families = manifest.get("families").cloned().unwrap_or_default();
         let entries = manifest["programs"].as_array().context("manifest has no programs")?;
+        self.record_abi_errors.clear();
         ensure!(entries.len() == self.programs.len(), "manifest lists {} programs, the library {}",
             entries.len(), self.programs.len());
         for entry in entries {
             let name = entry["name"].as_str().context("program without a name")?;
             let (_, spec) = self.programs.get_mut(name)
                 .with_context(|| format!("manifest program {name} is not in the library"))?;
+            if let Err(error) = crate::qwen_dense::validate_record_entry(name, entry) {
+                self.record_abi_errors.insert(name.to_owned(), error.to_string());
+            }
             let pointers: Vec<String> = entry["pointers"].as_array().context("pointers")?
                 .iter().map(|p| p["name"].as_str().unwrap_or_default().to_string()).collect();
             ensure!(pointers.len() == spec.pointers.len(), "{name}: manifest and library disagree on pointers");
@@ -588,6 +595,7 @@ impl<'a> Programs<'a> {
                 skipped += 1;
                 continue;
             }
+            self.require_record_abi(name)?;
             // SAFETY: loading reads the static table and loads a CUDA library.
             let status = unsafe { (self.load)(*index) };
             let name = &spec.name;
@@ -597,6 +605,11 @@ impl<'a> Programs<'a> {
             loaded += 1;
         }
         Ok((loaded, skipped))
+    }
+
+    fn require_record_abi(&self, name: &str) -> Result<()> {
+        if let Some(error) = self.record_abi_errors.get(name) { bail!("{error}"); }
+        Ok(())
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -614,6 +627,7 @@ impl<'a> Programs<'a> {
     }
 
     pub fn spec(&self, name: &str) -> Result<&ProgramSpec> {
+        self.require_record_abi(name)?;
         if self.card_specs.contains_key(name) {
             return self.spec_for_sms(name, self.library.sm_count()?);
         }
@@ -622,6 +636,7 @@ impl<'a> Programs<'a> {
 
     /// [`Self::spec`] for an explicit runtime SM count (no device query).
     pub fn spec_for_sms(&self, name: &str, sms: usize) -> Result<&ProgramSpec> {
+        self.require_record_abi(name)?;
         if let Some(specs) = self.card_specs.get(name) {
             ensure!(sms > 0, "runtime SM count must be positive");
             return Ok(&specs[usize::from(sms >= 188)]);
@@ -641,6 +656,7 @@ impl<'a> Programs<'a> {
 
     /// Resolves a program and loads its kernels on the current device.
     pub fn program(&self, name: &str, pointer_names: &[&str]) -> Result<Program<'_>> {
+        self.require_record_abi(name)?;
         let (index, spec) = self.programs.get(name).with_context(|| format!("no DeepSeek V4 program {name}"))?;
         let export = &spec.name;
         ensure!(pointer_names.len() == spec.pointers.len(), "{export} takes {} pointers, caller passes {}",

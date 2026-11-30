@@ -2,6 +2,7 @@
 //! No scheduling or placement decisions live here.
 use super::Inkling2Config;
 use cuteafd_core::GqaRowServingLayout;
+use std::collections::BTreeMap;
 use anyhow::{ensure, Context, Result};
 
 /// Shipping SWA rings retain BF16; global GQA is selected independently.
@@ -21,7 +22,6 @@ pub fn validate_swa_format(format: GqaRowServingLayout) -> Result<()> {
         "Inkling native SWA ring supports only bf16 or i8");
     Ok(())
 }
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitLayout {

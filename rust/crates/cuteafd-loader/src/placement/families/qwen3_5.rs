@@ -358,6 +358,7 @@ impl NativeProgram {
     pub fn from_manifest(entry: &serde_json::Value) -> Result<Self> {
         use anyhow::Context;
         let name = entry["name"].as_str().context("native program name missing")?.to_owned();
+        cuteafd_ffi::qwen_dense::validate_record_entry(&name, entry)?;
         let pointers = entry["pointers"].as_array().context("native pointers missing")?.iter()
             .map(|p| p["name"].as_str().map(str::to_owned).context("native pointer name missing"))
             .collect::<Result<_>>()?;

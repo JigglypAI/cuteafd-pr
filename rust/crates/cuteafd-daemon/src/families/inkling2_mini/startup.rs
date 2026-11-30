@@ -50,7 +50,7 @@ pub(crate) struct Prepared<'a> {
 }
 
 fn validate(options: &Options<'_>, cfg: &Inkling2MiniConfig) -> Result<()> {
-    ensure!(options.swa_format == cuteafd_loader::families::inkling2::execution::RING_LAYOUT,
+    ensure!(options.swa_format == cuteafd_loader::families::inkling2::execution::RING_LAYOUT || cuteafd_core::K3_P3D_KV_SERVING,
         "Inkling Mini integer SWA serving qualification is pending");
     ensure!(options.device >= 0, "Inkling 2 Mini requires a valid GPU device");
     cuteafd_core::concurrency::validate("inkling2_mini", options.sequences)?;

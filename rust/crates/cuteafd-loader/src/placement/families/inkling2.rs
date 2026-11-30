@@ -588,7 +588,7 @@ impl InklingInputs {
 
 impl Recipe for InklingInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
-        if self.swa_format != crate::families::inkling2::execution::RING_LAYOUT {
+        if self.swa_format != crate::families::inkling2::execution::RING_LAYOUT && !cuteafd_core::K3_P3D_KV_SERVING {
             return Err(invalid("Inkling integer SWA serving qualification is pending"));
         }
         let cfg = &self.cfg;
