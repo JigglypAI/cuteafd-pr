@@ -212,10 +212,9 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         && (bits.len() == 1 || bits.as_bytes()[0] != bits.as_bytes()[1]))
         && (matches!(family, "dsv4p" | "glm" | "glmf" | "qwen4" | "kimik3" | "step5" | "muse" | "ml4" | "inkling2")
             || (matches!(family, "hy4f" | "hy4") && format.ends_with("-mul1"))
-            // ERNIE's published routed experts are exactly K4 MUL1. The
-            // registered package coverage supplies whole K128 ownership;
-            // this is placement-only, not a serving-readiness switch.
-            || (family == "ernie55f" && format == "exl3-k4-mul1"));
+            // K4 checkpoint uses the two-tier K4/K5 MUL1 AOT package.
+            // This is placement-only, not a serving-readiness switch.
+            || (family == "ernie55f" && format == "exl3-k45-mul1"));
     let nvfp4 = (matches!(format, "nvfp4" | "nvfp4a4") && matches!(family, "v41" | "glm" | "glmf" | "qwen4" | "minimax" | "inkling2"))
         || (family == "step5" && format == "nvfp4");
     // Inkling 2 MXFP8 experts (E4M3 + UE8M0 K32, W8A8) are an FP8-family package with a K32 wire.
@@ -308,14 +307,14 @@ mod tests {
     #[test]
     fn ernie55_flash_only_admits_published_mul1_spark_recipe() {
         use crate::formats::fp8_experts::Slicing;
-        let package = "ernie55f:exl3-k4-mul1";
+        let package = "ernie55f:exl3-k45-mul1";
         assert_eq!(spark_worlds(package, 2048), (1..=8).collect::<Vec<_>>());
         let eight = spark_recipe(package, 2048, 8).unwrap();
         assert_eq!(eight.slicing, Slicing::Blocks(128));
         assert_eq!(eight.widths, vec![256; 8]);
         assert_eq!(eight.stored_widths, vec![256; 8]);
         assert_eq!(eight.required_layouts, (0..8).map(|rank| format!("tp8-rank{rank}")).collect::<Vec<_>>());
-        for wrong in ["ernie55f:exl3-k4", "ernie55f:exl3-k5-mul1", "ernie55f:fp8"] {
+        for wrong in ["ernie55f:exl3-k4", "ernie55f:exl3-k4-mul1", "ernie55f:exl3-k5-mul1", "ernie55f:fp8"] {
             assert!(matches!(spark_recipe(wrong, 2048, 8), Err(SparkRecipeRefusal::UnknownPackage(_))));
         }
         assert!(spark_recipe(package, 2048, 9).is_err());

@@ -261,7 +261,7 @@ impl FamilyModel for Model {
     }
     fn experts(&self, operand: &QuantOperand) -> Option<ExpertContract> {
         matches!(operand.encoding, Encoding::Exl3 { bits: 4 }).then(|| ExpertContract {
-            package: "ernie55f:exl3-k4-mul1".into(),
+            package: "ernie55f:exl3-k45-mul1".into(),
             block: crate::families::ernie55_flash::fit::EXPERT_BLOCK,
             // 2048 / 128 = 16 blocks: every world 1..8 owns whole blocks.
             spark_worlds: (1..=crate::families::ernie55_flash::fit::MAX_SPARKS).collect(),

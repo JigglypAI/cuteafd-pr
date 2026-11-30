@@ -101,22 +101,8 @@ mod tests {
             assert!(worlds.contains(&8), "{key}: add N7 contract if N8 is genuinely unavailable");
             eprintln!("N8 launch-chain: {key}");
             let root = tempfile::tempdir()?;
-            // ERNIE's full-tier planner tests already require this published MC
-            // snapshot. Use its actual config/index/headers, not an invented
-            // launch result or a smaller generated expert inventory.
-            let snapshot = if family == "ernie55f" {
-                let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
-                    .ok_or_else(|| anyhow::anyhow!("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required for the installed ERNIE N8 fixture"))?;
-                let snapshot = std::path::PathBuf::from(hf_home)
-                    .join("hub/models--wrldsuksgo2mars--ERNIE-5.5-Flash-Preview-EXL3-K4-MC/snapshots")
-                    .join("09ff8d43b2f40f687082bb4b6e5eb316bc7ee423");
-                ensure!(snapshot.is_dir(), "missing installed ERNIE fixture {}", snapshot.display());
-                snapshot
-            } else {
-                let snapshot = root.path().join("snapshot");
-                std::fs::create_dir(&snapshot)?;
-                snapshot
-            };
+            let snapshot = root.path().join("snapshot");
+            std::fs::create_dir(&snapshot)?;
             match (family, format) {
                 ("v41", _) => testing::write_v41_snapshot(&snapshot),
                 ("dsv4f", _) => testing::write_v4_snapshot(&snapshot),
@@ -154,7 +140,7 @@ mod tests {
                 // The full release header inventory (every expert layer), EXL3 K4 + Core-K6.
                 ("ml4", _) => testing::write_mistral_large4_snapshot(&snapshot, None, true),
                 ("hy4", _) => write_hy4_exl3_snapshot(&snapshot)?,
-                ("ernie55f", "exl3") => {}, // real installed MC snapshot (read-only)
+                ("ernie55f", "exl3") => write_ernie55_exl3_snapshot(&snapshot, &source)?,
                 _ => anyhow::bail!("missing full launch fixture for covered {key}"),
             }
             if !matches!(family, "v41" | "kimik3" | "muse" | "ml4" | "minimax" | "inkling2" | "hy4" | "ernie55f") {
@@ -194,14 +180,7 @@ mod tests {
                     workspace_manifest: manifest, glm5_drafter_disabled: true, glmf_drafter_disabled: true,
                     ..Default::default() }), ..Default::default()
             };
-            let report = if family == "ernie55f" {
-                use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView};
-                let view = CheckpointView::select(&snapshot, CoreView::K8Compact)?;
-                let checkpoint = cuteafd_loader::plan::Checkpoint::open_view(&view)?;
-                testing::BudgetedPlanInput::from_checkpoint(checkpoint).plan(&options)?
-            } else {
-                testing::BudgetedPlanInput::open(&snapshot)?.plan(&options)?
-            };
+            let report = testing::BudgetedPlanInput::open(&snapshot)?.plan(&options)?;
             if key == "inkling2:nvfp4" {
                 // The mixed checkpoint's MXFP8 and NVFP4 rows use incompatible TP8 ownership.
                 assert!(!report.placement_supported && !report.executable(), "{key}: TP8 must be refused");
@@ -224,6 +203,11 @@ mod tests {
                 // ERNIE E3 is not executable yet, but real planner admission
                 // must retain all eight workers rather than refusing by count
                 // or silently reducing the topology.
+                if report.runtime == Some(cuteafd_loader::plan::RuntimeStatus::Planned) {
+                    assert!(!report.wip_launchable(), "{key}: planned runtime must not launch");
+                    assert!(report.hints.iter().any(|hint| hint.what ==
+                        "planned family has no executable serving admission in this build"), "{key}: wrong refusal");
+                }
                 let layout = report.memory_layout.as_ref().expect("ERNIE N8 planned layout");
                 let spark_devices: Vec<_> = layout.devices.iter().filter(|device|
                     device.kind == cuteafd_core::memory_layout::DeviceKind::Spark).collect();
@@ -550,6 +534,35 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                     for scale in ["weight_global_scale", "input_global_scale"] {
                         tensors.push(t(format!("{stem}.{scale}"), "F32", &[]));
                     }
+                }
+            }
+        }
+        write_snapshot(snapshot, &config, &tensors, None);
+        Ok(())
+    }
+
+    // Header-only topology fixture (no inference or fabricated reference
+    // numerics). Keep the complete published geometry and real family tensor
+    // contract. The separate installed MC fit tests qualify compact views.
+    fn write_ernie55_exl3_snapshot(snapshot: &std::path::Path, source: &std::path::Path) -> Result<()> {
+        use cuteafd_loader::{families::ernie55_flash::{Ernie55FlashConfig, weights::{self, Storage}},
+            plan::testing::{t, write_snapshot}};
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(source.join(
+            "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)?;
+        let cfg = Ernie55FlashConfig::from_hf(&config)?;
+        let contract = weights::contract(&cfg);
+        let mut tensors: Vec<_> = contract.into_iter().map(|(name, entry)|
+            t(name, match entry.storage { Storage::Bf16 => "BF16", Storage::F32 => "F32" }, &entry.shape)).collect();
+        for base in cfg.routed_layers().into_iter().map(|layer| format!("model.layers.{layer}"))
+            .chain((0..cfg.dspark_stages()).map(|stage| format!("model.mtp.{stage}"))) {
+            for expert in 0..cfg.experts {
+                for (projection, n, k) in [("w1", cfg.moe_intermediate, cfg.latent),
+                    ("w3", cfg.moe_intermediate, cfg.latent), ("w2", cfg.latent, cfg.moe_intermediate)] {
+                    let stem = format!("{base}.block_sparse_moe.experts.{expert}.{projection}");
+                    tensors.push(t(format!("{stem}.trellis"), "I16", &[k/16,n/16,64]));
+                    tensors.push(t(format!("{stem}.suh"), "F16", &[k]));
+                    tensors.push(t(format!("{stem}.svh"), "F16", &[n]));
+                    tensors.push(t(format!("{stem}.mul1"), "I32", &[]));
                 }
             }
         }
