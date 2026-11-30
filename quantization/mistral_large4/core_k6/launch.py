@@ -142,7 +142,7 @@ def main():
                  'timeout','--foreground','--signal=TERM','--kill-after=120','1h' if args.pilot else '30d',*guarded]
     environment={key:os.environ[key] for key in ('PATH','HOME','USER','LOGNAME','LANG','LC_ALL','HF_HOME') if key in os.environ}
     environment['CUDA_VISIBLE_DEVICES']=''
-    environment['TMPDIR']=str(Path.home()/'.cache/cuteafd/builds/mistral-quant/tmp')
+    environment['TMPDIR']=str(Path.home()/'Developer/cuteafd/peerswarm.state/caches/builds/mistral-quant/tmp')
     path=attempts/(stamp+'.json')
     unit=container
     atomic_json(path,dict(command=command,publication_command=publication if args.publish else None,

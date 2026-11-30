@@ -30,7 +30,7 @@ CHAT_KWARGS = dict(tokenize=True, add_generation_prompt=True, reasoning_effort="
 CONTRACT = dict(renderer="checkpoint-chat-template-v1", reasoning_effort="max",
     template_date=FROZEN_TEMPLATE_DATE, add_generation_prompt=True, batch_size=1,
     padding=False, truncation=False, sorting=False, packing=False, attention_mask="all-ones")
-DEFAULT_CORPUS = Path.home() / ".cache/cuteafd/quantization/inkling2-k4-mc/corpus"
+DEFAULT_CORPUS = Path.home() / "Developer/cuteafd/peerswarm.state/caches/quantization/inkling2-k4-mc/corpus"
 SOURCE_FILES = {
     "config.json": "7da68011c7c85af5e040114d3ebd5c8fdc8ce9030851a5706ebe88c379632405",
     "tokenizer_config.json": "6addc2bf8dc756dea8edd083a4ea3b67a66b8f513e9745a36e4a7cc0cc9f55ed",

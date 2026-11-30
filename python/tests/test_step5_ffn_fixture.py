@@ -4,10 +4,13 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/lib"))
+import cuteafd_paths  # noqa: E402
 spec = importlib.util.spec_from_file_location(
     "step5_component_golden", ROOT / "python/reference/families/step5/golden.py")
 golden = importlib.util.module_from_spec(spec)
@@ -27,7 +30,7 @@ def test_official_first_three_dense_fixtures(layer_id):
     root = Path(destination).resolve()
     if layer_id:
         root = root / f"layer{layer_id}"
-    build_root = Path(os.environ.get("CARGO_TARGET_DIR", Path.home() / ".cache/cuteafd/builds")).resolve()
+    build_root = Path(os.environ.get("CARGO_TARGET_DIR", cuteafd_paths.builds_root())).resolve()
     assert root.is_relative_to(build_root), "fixtures require the guarded NVMe build bind mount"
     root.mkdir(parents=True, exist_ok=True)
     ref, _ = golden.load_release(snapshot)

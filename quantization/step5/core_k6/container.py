@@ -16,7 +16,7 @@ def command(arguments, *, name, memory_gib=78):
     # The old wrapper's source/venv path is this same checkout. Keep its CUDA
     # toolchain and JIT directory, including already compiled trellis kernels.
     result = shared_command(arguments, name=name, memory_gib=memory_gib)
-    cache = Path.home() / ".cache/cuteafd/quantization/step5-k4-core-k6/kernel-cache"
+    cache = Path.home() / "Developer/cuteafd/peerswarm.state/caches/quantization/step5-k4-core-k6/kernel-cache"
     cache.mkdir(parents=True, exist_ok=True)
     env = dict(USER=os.environ.get("USER", "tj"), LOGNAME=os.environ.get("LOGNAME", "tj"),
         STEP5_GPTQMODEL_SOURCE=str(REPO / "third_party/gptqmodel"),

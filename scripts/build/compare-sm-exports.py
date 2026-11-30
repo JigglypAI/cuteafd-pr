@@ -26,6 +26,10 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import cuteafd_paths  # noqa: E402
+
+
 def _gitdir_from_file(dot_git: Path) -> Path | None:
     if not dot_git.is_file():
         return None
@@ -1373,7 +1377,7 @@ def main():
     parser.add_argument("--scope", choices=("suspects", "all"), default="all")
     parser.add_argument("--groups", help="comma-separated job names; --list prints available names")
     parser.add_argument("--list", action="store_true")
-    parser.add_argument("--output-dir", type=Path, default=Path.home() / ".cache/cuteafd/builds/plat1-sm120/sm-exports")
+    parser.add_argument("--output-dir", type=Path, default=cuteafd_paths.builds_root() / "plat1-sm120/sm-exports")
     parser.add_argument("--compare-only", action="store_true")
     parser.add_argument("--baseline-source", type=Path,
                         help="baseline engine checkout with pinned fork; compare sources at the first --sms count")

@@ -410,7 +410,7 @@ def test_image_pair_requires_matching_matrix_digests(harness):
 
 def test_inventory_checks_copy_into_each_hosts_canonical_cache_root(harness):
     """The Spark check runs from stdin with no checkout: the caller names that host's
-    peerswarm.state cache root, expanded by the Spark's shell, never ~/.cache/cuteafd."""
+    peerswarm.state cache root, expanded by the Spark's shell."""
     run, calls, ssh_calls, root = harness
     result = run("dev-fixture", "--no-latest", config=V10_CONFIG, env={"CUTEAFD_TEST_SCOPE": "deepseek_v41"})
     assert result.returncode == 0, result.stderr
@@ -419,8 +419,7 @@ def test_inventory_checks_copy_into_each_hosts_canonical_cache_root(harness):
     scratch = remote[0][remote[0].index("--scratch") + 1]
     assert scratch == "$HOME/Developer/cuteafd/peerswarm.state/caches/builds/release-inventory"
     copies = [call[-1] for call in calls() if call and call[0] == "cp"]
+    # The coordinator check resolves locally to the same canonical layout (this
+    # checkout is outside the test HOME).
     spark = root / "Developer/cuteafd/peerswarm.state/caches/builds/release-inventory"
-    # The coordinator check resolves locally (this checkout is outside the test HOME).
-    local = root / ".cache/cuteafd/builds/release-inventory"
-    assert copies and all(Path(target).is_relative_to(spark) or Path(target).is_relative_to(local) for target in copies), copies
-    assert any(Path(target).is_relative_to(spark) for target in copies), copies
+    assert copies and all(Path(target).is_relative_to(spark) for target in copies), copies

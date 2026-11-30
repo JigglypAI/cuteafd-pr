@@ -3,6 +3,7 @@ from http.client import IncompleteRead
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -366,7 +367,7 @@ def test_binary_defaults_to_the_arms_sealed_slot_binary(tmp_path, monkeypatch):
     monkeypatch.setattr(cards.shutil, 'which', lambda name: None)
     with pytest.raises(ValueError, match='not on PATH'):
         cards.resolve_binary(None, arm)
-    binary = tmp_path / 'home/.cache/cuteafd/builds/wip-test-base/slots/s/coordinator/workspace/.cuteafd-wip/cuteafd'
+    binary = tmp_path / 'home/Developer/cuteafd/peerswarm.state/caches/builds/wip-test-base/slots/s/coordinator/workspace/.cuteafd-wip/cuteafd'
     binary.parent.mkdir(parents=True)
     binary.write_text('#!/bin/sh\n')
     assert cards.resolve_binary(None, arm) == str(binary)
@@ -802,7 +803,7 @@ def test_cleanup_leaves_another_instances_legacy_slot_registration(tmp_path):
     root = home / REMOTE_BUILDS / 'wip-test'
     root.mkdir(parents=True)
     (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
-    slots = home / '.cache/cuteafd/wip-slots'
+    slots = home / 'Developer/cuteafd/peerswarm.state/caches/wip-slots'
     slots.mkdir(parents=True)
     (slots / 's.json').write_text(json.dumps(dict(wip_instance='other', slot='s')))
     (slots / 'test').mkdir()
@@ -820,6 +821,31 @@ def test_cleanup_leaves_another_instances_legacy_slot_registration(tmp_path):
     assert result.returncode and 'refusing foreign registration' in result.stderr
 
 
+def test_cleanup_retires_canonical_and_pre_move_serve_overlays(tmp_path):
+    # run-family stages serve overlays under the cache root's wip-run; overlays a
+    # live slot staged before the move still sit in the pre-PeerSwarm tree.
+    home = tmp_path / 'home'
+    root = home / REMOTE_BUILDS / 'wip-test'
+    root.mkdir(parents=True)
+    (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
+    canonical = home / cards.cuteafd_paths.REMOTE_CACHE_ROOT / 'wip-run/test'
+    legacy = home / cards.cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT / 'wip-run/test'
+    for runs in (canonical, legacy):
+        (runs / 's/serve-default/bin').mkdir(parents=True)
+    (legacy / 'other/serve-default/bin').mkdir(parents=True)
+    script = cards.cleanup_script(dict(instance='test', slot='s'), 'task')
+    prefix = 'import subprocess\nsubprocess.check_output=lambda cmd,**kw: ""\n'
+    run = lambda: subprocess.run([sys.executable, '-c', prefix + script], env={**os.environ, 'HOME': str(home)},
+                                 text=True, capture_output=True)
+    result = run()
+    assert result.returncode == 0, result.stderr
+    assert not (canonical / 's').exists() and not (legacy / 's').exists()
+    # Another slot's pre-move overlay keeps the instance root alive.
+    assert (legacy / 'other').exists() and root.exists()
+    shutil.rmtree(legacy / 'other')
+    assert run().returncode == 0 and not root.exists()
+
+
 def test_cleanup_multi_slot_instance_slot_by_slot(tmp_path):
     # An instance can hold several slots; each cleanup removes only its own
     # build root, overlay and registrations, and the last one takes the root.
@@ -828,8 +854,8 @@ def test_cleanup_multi_slot_instance_slot_by_slot(tmp_path):
     for slot in ('a', 'b'):
         (root / 'slots' / slot / 'coordinator').mkdir(parents=True)
     (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
-    runs = home / '.cache/cuteafd/wip-run' / 'test'
-    slots = home / '.cache/cuteafd/wip-slots' / 'test'
+    runs = home / 'Developer/cuteafd/peerswarm.state/caches/wip-run' / 'test'
+    slots = home / 'Developer/cuteafd/peerswarm.state/caches/wip-slots' / 'test'
     for slot in ('a', 'b'):
         (runs / slot).mkdir(parents=True)
         slots.mkdir(parents=True, exist_ok=True)
@@ -887,7 +913,7 @@ def test_cleanup_runs_on_each_hosts_own_canonical_root(tmp_path, monkeypatch):
     assert str(cards.cuteafd_paths.builds_root(cards.REPO)) not in remote
     assert f"pathlib.Path({str(raptor_root)!r})" in local
     assert f"root_base=pathlib.Path({str(tmp_path / 'raptor-builds')!r})" in local  # the configured anchor
-    assert "'.cache/cuteafd/builds'" in remote  # the pre-move tree, read for cleanup only
+    assert repr(LEGACY_BUILDS) in remote  # the pre-move tree, read for cleanup only
     home = tmp_path / 'home'
     for script, root in ((remote, home / REMOTE_BUILDS / 'wip-test'), (local, raptor_root)):
         _sealed_slot(root, instance='test', role='spark-expert')
@@ -995,9 +1021,9 @@ def test_cleanup_refuses_a_symlinked_component_before_removing_anything(tmp_path
     else:
         _sealed_slot(root, instance='test', role='spark-expert')
         (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
-        (home / '.cache/cuteafd').mkdir(parents=True)
+        (home / cards.cuteafd_paths.REMOTE_CACHE_ROOT).mkdir(parents=True, exist_ok=True)
         (elsewhere / 'runs/test/s').mkdir(parents=True)
-        (home / '.cache/cuteafd/wip-run').symlink_to(elsewhere / 'runs')
+        (home / 'Developer/cuteafd/peerswarm.state/caches/wip-run').symlink_to(elsewhere / 'runs')
     name = 'cuteafd-spark-expert-wip-test'
     result, removed = _clean(tmp_path, home, {name: (['WIP_INSTANCE=test'], [str(root)])})
     assert result.returncode and 'through a symlink' in result.stderr, result.stderr
@@ -1067,8 +1093,8 @@ def test_cleanup_verifies_registrations_before_removing_a_container(tmp_path):
     root = home / REMOTE_BUILDS / 'wip-test'
     _sealed_slot(root, instance='test', role='spark-expert')
     (root / '.wip-card-owner.json').write_text(json.dumps(dict(task='task', instance='test')))
-    (home / '.cache/cuteafd/wip-slots/test').mkdir(parents=True)
-    (home / '.cache/cuteafd/wip-slots/test/s.json').write_text(json.dumps(dict(wip_instance='other', slot='s')))
+    (home / 'Developer/cuteafd/peerswarm.state/caches/wip-slots/test').mkdir(parents=True)
+    (home / 'Developer/cuteafd/peerswarm.state/caches/wip-slots/test/s.json').write_text(json.dumps(dict(wip_instance='other', slot='s')))
     name = 'cuteafd-spark-expert-wip-test'
     result, removed = _clean(tmp_path, home, {name: (['WIP_INSTANCE=test'], [str(root)])})
     assert result.returncode and 'refusing foreign registration' in result.stderr
@@ -1128,7 +1154,7 @@ def test_owner_marker_goes_to_the_hosts_canonical_root_and_honours_a_pre_move_cl
     result = subprocess.run([sys.executable, '-c', script], env=env, text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
     assert json.loads((root / '.wip-card-owner.json').read_text()) == owner
-    assert not (home / '.cache').exists()  # nothing new under ~/.cache/cuteafd
+    assert not (home / '.cache').exists()  # nothing new under the pre-PeerSwarm root
     # A root built before the move holds slots sealed for the instance and no marker
     # of its own; the claim that went to the legacy tree still proves it is ours.
     (root / '.wip-card-owner.json').unlink()
@@ -1211,7 +1237,7 @@ def test_spark_leg_does_not_reacquire_its_parent_resource(tmp_path):
     text = (ROOT / 'wip.sh').read_text()
     tools = _trace_tools(tmp_path)
     home = tmp_path / 'home'
-    (home / '.cache/cuteafd').mkdir(parents=True)
+    (home / cards.cuteafd_paths.REMOTE_CACHE_ROOT).mkdir(parents=True, exist_ok=True)
     trace = tmp_path / 'trace'
     setup = f'''set -euo pipefail
 repo_root={str(ROOT)!r}
@@ -2140,7 +2166,7 @@ def test_resume_keeps_passed_jobs_and_reruns_failed_keeping_old_diagnosis(entry,
 def test_default_state_is_fresh_when_the_default_task_collides(entry, tmp_path, monkeypatch):
     kit = _kit(tmp_path, entry)
     monkeypatch.setenv('HOME', str(tmp_path))
-    builds = tmp_path / '.cache/cuteafd/builds'
+    builds = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds'
     argv = ['--kit', str(kit), '--cards', 'v41-min', '--matrix', '--arm', 'a=b:s']
     _run_main(monkeypatch, argv)
     first = [p for p in builds.iterdir() if p.name.startswith('cards-')]
@@ -2922,7 +2948,7 @@ def _per_arm_dry_run(entry, tmp_path, monkeypatch, capsys, extra):
 def test_build_arms_serve_through_their_own_source_checkout(entry, tmp_path, monkeypatch, capsys):
     smoke, plan = _per_arm_dry_run(entry, tmp_path, monkeypatch, capsys,
                                    ['--arm', 'base=b:s1', '--arm', 'cand=c:s2', '--build', 'base=HEAD', '--build', 'cand=HEAD', '--repo', '/global'])
-    home = Path.home() / '.cache/cuteafd/builds/perarm'
+    home = Path.home() / 'Developer/cuteafd/peerswarm.state/caches/builds/perarm'
     assert len(smoke) == 2
     for arm in ('base', 'cand'):
         wanted = str(home / ('source-' + arm))
@@ -2941,7 +2967,7 @@ def test_coordinator_only_build_claims_its_root_before_any_build_work(tmp_path, 
     config = tmp_path / 'zero.config'
     config.write_text('MODEL_ID=zai-org/GLM-5.3\nSPARK_COUNT=0\n')
     card = dict(name='zero', family='glm5', config=str(config), sparks=[], set={})
-    root = home / '.cache/cuteafd/builds/wip-test-base'
+    root = home / 'Developer/cuteafd/peerswarm.state/caches/builds/wip-test-base'
     marker = root / '.wip-card-owner.json'
     revision = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
     real = subprocess.run
@@ -3091,7 +3117,7 @@ def _launcher_fixture(tmp_path):
 
 
 def _stamped_slot(home, instance, slot, stamp):
-    workspace = home / '.cache/cuteafd/builds' / ('wip-' + instance) / 'slots' / slot / 'coordinator/workspace'
+    workspace = home / 'Developer/cuteafd/peerswarm.state/caches/builds' / ('wip-' + instance) / 'slots' / slot / 'coordinator/workspace'
     workspace.mkdir(parents=True)
     if stamp is not None:
         (workspace / '.cuteafd-source-revision').write_text(stamp + '\n')
@@ -3114,7 +3140,7 @@ def test_each_slot_arm_validates_against_its_own_launcher(entry, tmp_path, monke
     # dev's slot serves through the checkout wip-cards runs from, which sits at its commit;
     # the candidate's through its own checkout, never the global one.
     assert arms['base'] == {**arms['base'], 'repo': str(repo), 'repo_commit': dev}
-    own = home / '.cache/cuteafd/builds/per-arm' / ('launcher-' + candidate[:12])
+    own = home / 'Developer/cuteafd/peerswarm.state/caches/builds/per-arm' / ('launcher-' + candidate[:12])
     assert arms['cand'] == {**arms['cand'], 'repo': str(own), 'repo_commit': candidate}
     assert _git(own, 'rev-parse', 'HEAD') == candidate
     for name, accepted in (('base', False), ('cand', True)):
@@ -3163,7 +3189,7 @@ def test_slot_launcher_reuses_its_own_checkout_with_publishing_submodules_uninit
     monkeypatch.setattr(Path, 'home', lambda: home)
     monkeypatch.setattr(cards, 'REPO', repo)
     _stamped_slot(home, 'ab-cand', 'cand', candidate)
-    own = home / '.cache/cuteafd/builds/grant' / ('launcher-' + candidate[:12])
+    own = home / 'Developer/cuteafd/peerswarm.state/caches/builds/grant' / ('launcher-' + candidate[:12])
     for _turn in ('preflight', 'grant-time preflight'):
         arms = cards.resolve_launchers(cards.arms_from(['cand=ab-cand:cand']), [], {}, repo, tmp_path, 'grant', False)
         assert arms['cand']['repo'] == str(own) and arms['cand']['repo_commit'] == candidate
@@ -3211,7 +3237,7 @@ def test_per_arm_repo_preflight_refusals(tmp_path, monkeypatch):
     # A built arm's checkout must sit at the commit resolve_builds pinned, never a ref re-resolved here.
     head = subprocess.run(['git', '-C', str(cards.REPO), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
     monkeypatch.setattr(Path, 'home', lambda: tmp_path / 'home')
-    source = tmp_path / 'home/.cache/cuteafd/builds/perarm/source-a'
+    source = tmp_path / 'home/Developer/cuteafd/peerswarm.state/caches/builds/perarm/source-a'
     _checkout(source)
     with pytest.raises(ValueError, match='not its built revision'):
         cards.resolve_launchers(arms(), [], {'a': head}, good, tmp_path, 'perarm', False)
@@ -3299,7 +3325,7 @@ def _expert_leg(tmp_path, has):
     function = _wip_function('build_expert() (', '\n# Role builders end here.')
     tools = _trace_tools(tmp_path)
     home = tmp_path / 'home'
-    (home / '.cache/cuteafd').mkdir(parents=True)
+    (home / cards.cuteafd_paths.REMOTE_CACHE_ROOT).mkdir(parents=True, exist_ok=True)
     trace = tmp_path / 'trace'
     answers = tmp_path / 'answers'
     answers.write_text(''.join(f'{int(not a)}\n' for a in has))
@@ -4233,7 +4259,7 @@ def test_spark_package_preflight_resolves_the_slot_on_the_sparks_own_home(tmp_pa
     # The launcher resolves the slot on the Spark itself: its container's /wip mount,
     # else the root under its own cache root (test_remote_cache_root runs it).
     assert '"${root:-%s}/slots/%s/spark-expert/workspace/.cuteafd-wip"' in launcher
-    assert '.cache/cuteafd/builds' not in launcher
+    assert LEGACY_BUILDS not in launcher
 
 
 def test_seal_inventory_reads_libraries_not_registered_directories(tmp_path):

@@ -220,7 +220,7 @@ wip_phase_mark() {
 # still builds the daemon. The store is shared by instances on this host.
 # wip.sh imports and publishes entries between this per-instance store
 # (/wip/cache/native-store, on the host's NVMe build root) and the host-wide
-# ~/.cache/cuteafd/native-store/<arch>, by hardlink, so instances share them.
+# <cache root>/native-store/<arch>, by hardlink, so instances share them.
 native_store_root="${CUTEAFD_WIP_NATIVE_STORE:-$(dirname "$build_dir")/../cache/native-store}"
 native_store_root="$(realpath -m "$native_store_root")"
 native_items=(libcuteafd_native.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)

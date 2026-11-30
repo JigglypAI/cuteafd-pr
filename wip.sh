@@ -729,10 +729,12 @@ fi
 # ensure_remote_container creates. Only a root strictly under <cache root>/builds/
 # is checked or cleared; anything else is refused before a container or file is
 # touched. A container created before the PeerSwarm move may still mount
-# ~/.cache/cuteafd/builds/<root>. --recreate accepts that mounted root for cleanup
+# the pre-PeerSwarm builds tree under ~/.cache. --recreate accepts that mounted root for cleanup
 # only (the new container then takes the canonical default); --refresh-containers
-# refuses it, because the payload it preserves would not be mounted again
-# (Council #36 Phase F removes the case). `check-recreate`/`check-refresh` print
+# refuses it, because the payload it preserves would not be mounted again.
+# The case stays while exited pre-move containers remain (78 on cassowary on
+# 2026-11-30); it goes once Council #36
+# Phase E/GC removes them. `check-recreate`/`check-refresh` print
 # the resolved root; `clear` takes it back explicitly, because the container that
 # named it is gone by then.
 # WIP_ROOT as the Spark legs resolve it: the same <rel> under each host's own
@@ -990,7 +992,7 @@ cache_root="${13:?missing remote cache root}"
 # The staged helpers have no checkout to resolve from, so they get the cache root
 # explicitly. A new or reused WIP root lives strictly under <cache root>/builds/
 # (nested custom roots such as builds/configured/wip included); a pre-PeerSwarm
-# ~/.cache/cuteafd root is retired with --recreate or --refresh-containers.
+# root (cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT) is retired with --recreate or --refresh-containers.
 case "$(realpath -m -- "$root")" in
   "$(realpath -m -- "$cache_root/builds")"/?*) export CUTEAFD_CACHE_ROOT="$cache_root" ;;
   *) echo "WIP_ROOT $root is outside $cache_root/builds/ on $(hostname); new WIP roots go under the host's peerswarm.state/caches" >&2; exit 2 ;;

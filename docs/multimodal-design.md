@@ -332,7 +332,7 @@ Fidelity hookup (with `work/fidelity-v2`):
 
 ## 10. Work packages
 
-Sizes are Codex Sol agent-days. Each package has its own branch and worktree; AGENTS rules apply (locks, builds under `~/.cache/cuteafd/builds/<task>`, measurements in commit messages, credit Hugh's files by repo/tag/file).
+Sizes are Codex Sol agent-days. Each package has its own branch and worktree; AGENTS rules apply (locks, builds under `peerswarm.state/caches/builds/<task>`, measurements in commit messages, credit Hugh's files by repo/tag/file).
 
 | WP | Content | Model / size / hardware | Depends | Gate |
 |---|---|---|---|---|

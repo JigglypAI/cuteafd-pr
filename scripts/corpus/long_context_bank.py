@@ -54,7 +54,7 @@ from scripts.corpus.long_context_specs import (  # noqa: E402
 )
 
 
-DEFAULT_WORK_ROOT = Path.home() / ".cache/cuteafd/builds/long-context-bank"
+DEFAULT_WORK_ROOT = Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/long-context-bank"
 HF_V2_REPO = "wrldsuksgo2mars/agentic-quant-panel-v2"
 HF_V2_REVISION = "54683731eb01c7c2fa5b801a0888e029a0e1b1c7"
 HF_DATASET_REPO = "wrldsuksgo2mars/agentic-quant-panel-v3"
@@ -269,7 +269,7 @@ def sanitize_reproduction_script(filename: str, text: str) -> str:
             'OPENROUTER_KEY_PATH = Path(os.environ.get("OPENROUTER_KEY_FILE") or "./openrouter-key").expanduser()',
         ),
         (
-            'DEFAULT_WORK_ROOT = Path.home() / ".cache/cuteafd/builds/long-context-bank"',
+            'DEFAULT_WORK_ROOT = Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/long-context-bank"',
             'DEFAULT_WORK_ROOT = Path(os.environ.get("LC_BANK_WORK_ROOT", "./work/long-context-bank"))',
         ),
         (
@@ -369,7 +369,7 @@ def sanitize_reproduction_script(filename: str, text: str) -> str:
 
     # 4. Neutralize docstring/comment references to host paths, usernames, and private infra names
     doc_replacements = [
-        ("``~/.cache/cuteafd/builds/long-context-bank/sandboxes/<case_id>``", "``$LC_BANK_WORK_ROOT/sandboxes/<case_id>``"),
+        ("``~/Developer/cuteafd/peerswarm.state/caches/builds/long-context-bank/sandboxes/<case_id>``", "``$LC_BANK_WORK_ROOT/sandboxes/<case_id>``"),
         ("no /mnt/sparknest", "no shared storage mounts"),
         ("or /mnt/sparknest", "or shared storage mounts"),
         ("Host ``/home/tj``", "Host ``$HOME``"),

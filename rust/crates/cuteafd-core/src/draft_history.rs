@@ -37,7 +37,7 @@ pub const KEEP_CUT: f64 = 0.3;
 /// request over its per-row time, learned online per context band from the
 /// engine's own round times (see [`RoundCost`]). Refit approved by TJ on
 /// 2026-11-23 over the #2460 fixed-7 replay of 2026-11-22
-/// (`~/.cache/cuteafd/speculation-dataset/2026-11-22/analysis4/refit.txt`,
+/// (`peerswarm.state/caches/speculation-dataset/2026-11-22/analysis4/refit.txt`,
 /// `refit_clamped.py`): full product sweep 0.1..0.9, measured-table pricing,
 /// 25/25/30/20 context mix, six scored families; score 0.9911 of the per-cell
 /// best cut, held-out (fit 4 families, score 2, 15 rotations) mean 0.9898.

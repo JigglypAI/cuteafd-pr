@@ -87,8 +87,8 @@ mod tests {
         let data: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../../scripts/build/spark-package-ranges.json"))?;
         let python = std::env::var_os("CUTEAFD_TEST_PYTHON").map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-                .join(".cache/cuteafd/gate-venv/bin/python"));
+            .unwrap_or_else(|| cuteafd_core::paths::cache_root().expect("HOME")
+                .join("gate-venv/bin/python"));
         ensure!(python.is_file(), "CUTEAFD_TEST_PYTHON must name the gate Python");
         let mut spark_rank_bytes = cuteafd_loader::serving_capacity::spark_memory::serving_bytes();
         // The two simulated ranks repeat the first measured serving host.

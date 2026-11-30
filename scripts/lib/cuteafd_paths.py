@@ -9,12 +9,13 @@ caches, placement inputs, gate venv, git mirrors):
 3. ``<swarm root>/peerswarm.state/caches`` when the checkout lives inside a
    PeerSwarm repository under ``$HOME`` (nested peer/task worktrees share the
    outermost repository's caches),
-4. ``$HOME/.cache/cuteafd``.
+4. ``$HOME/REMOTE_CACHE_ROOT`` (``~/Developer/cuteafd/peerswarm.state/caches``),
+   the canonical layout every host shares.
 
 A checkout outside ``$HOME`` never resolves into a repository's shared caches,
 so relocating ``HOME`` (as script tests do) relocates every derived path.
-Persistent stores (``fidelity``, ``bench``, ``console``, ``instances``) stay in
-``~/.cache/cuteafd`` and are not resolved here. ``scripts/lib/peerswarm.sh``
+Persistent stores stay in ``~/.cache/cuteafd/{fidelity,bench,console,instances}``
+and are not resolved here. ``scripts/lib/peerswarm.sh``
 ``cuteafd_cache_root`` implements the same order for shell scripts.
 """
 from __future__ import annotations
@@ -31,11 +32,10 @@ _THIS_REPO = Path(__file__).resolve().parents[2]
 # release_remote_cache_root is the shell twin.
 REMOTE_CHECKOUT = 'Developer/cuteafd'
 REMOTE_CACHE_ROOT = f'{REMOTE_CHECKOUT}/peerswarm.state/caches'
-# The pre-PeerSwarm remote root. WIP teardown and ownership checks read it, so
-# slots, markers and containers made before the move are still found and removed,
-# and land-pr keeps promoting a host's placement inputs there until that host's
-# checkout carries peerswarm.toml (the Phase E cutover). No other default writes
-# there. Removed in Council #36 Phase F.
+# The pre-PeerSwarm root, relative to a host's home. Only wip-cards teardown reads
+# it: WIP owner markers and serve overlays (wip-run) that predate the move still
+# live there on raptor and the Sparks (Council #36 Phase E migrates or retires
+# them). Nothing resolves to it and nothing writes there.
 LEGACY_REMOTE_CACHE_ROOT = '.cache/cuteafd'
 
 
@@ -74,7 +74,7 @@ def cache_root(start: Path | None = None, env: dict[str, str] | None = None) -> 
     root = swarm_root(start=start, env=environ)
     if root is not None and root.is_relative_to(home):
         return root / 'peerswarm.state' / 'caches'
-    return home / '.cache/cuteafd'
+    return home / REMOTE_CACHE_ROOT
 
 
 def builds_root(start: Path | None = None, env: dict[str, str] | None = None) -> Path:
@@ -86,18 +86,16 @@ def builds_root(start: Path | None = None, env: dict[str, str] | None = None) ->
 
 
 def builds_anchor(root: Path | str, start: Path | None = None, env: dict[str, str] | None = None) -> tuple[Path, str] | None:
-    """The configured builds tree ROOT lies in, and ROOT relative to it: this host's
-    builds_root, or the pre-PeerSwarm ~/.cache/cuteafd/builds until Phase F (as
+    """This host's builds_root, and ROOT relative to it (as
     release_validate_wip_root admits). The anchor always comes from configuration,
-    never from ROOT itself. None when ROOT lies in neither."""
-    path = Path(root)
-    for base in (builds_root(start=start, env=env), _home(env) / LEGACY_REMOTE_CACHE_ROOT / 'builds'):
-        try:
-            rel = path.relative_to(base)
-        except ValueError:
-            continue
-        if rel.parts and '..' not in rel.parts:
-            return base, rel.as_posix()
+    never from ROOT itself. None when ROOT is not under it."""
+    base = builds_root(start=start, env=env)
+    try:
+        rel = Path(root).relative_to(base)
+    except ValueError:
+        return None
+    if rel.parts and '..' not in rel.parts:
+        return base, rel.as_posix()
     return None
 
 

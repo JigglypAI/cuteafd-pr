@@ -128,7 +128,7 @@ sys.exit(0)
 
 
 def write_slot(home, instance, slot='s1', tamper=False, variants=()):
-    root = home / '.cache/cuteafd/builds' / f'wip-{instance}' / 'slots' / slot / 'coordinator'
+    root = home / 'Developer/cuteafd/peerswarm.state/caches/builds' / f'wip-{instance}' / 'slots' / slot / 'coordinator'
     art = root / 'workspace/.cuteafd-wip'
     (art / 'fp8/fp8-glm').mkdir(parents=True)
     files = {'cuteafd': b'bin', 'libcuteafd_native.so': b'lib', 'PROGRAMS.json': b'{}'}
@@ -314,7 +314,7 @@ def test_env_per_arm_and_container_mounts(env, monkeypatch):
             tail = tail[:-2]
         assert tail[-8:] == ['glm-golden', '--snapshot', str(env['tmp'] / 'hub/models--org--model/snapshots/rev1'), '--device', '0',
                              '--split-device', '1', '--skip-routed-experts', '--nll'][-8:]
-    out = env['home'] / '.cache/cuteafd/builds/gr/golden'
+    out = env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden'
     record = json.loads((out / 'heads/r1/argv.json').read_text())
     assert record['arm_env'] == {'RUST_LOG': 'warn', 'CUTEAFD_ATTENTION_PLACEMENT': 'heads'}
     assert record['arm_args'] == ['--trace', '{out}/t']
@@ -351,14 +351,14 @@ def test_failure_removes_container_before_releasing_locks(env, monkeypatch):
     assert golden.main(BASE + ['--arm', 'a=i1:s1'] + GOLDEN) == 1
     assert released == [{}]
     assert any(c[:2] == ['rm', '-f'] for c in docker_calls(env))
-    assert (env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/exit').read_text() == '3\n'
+    assert (env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/exit').read_text() == '3\n'
 
 
 def test_timeout_kills_and_removes(env, monkeypatch):
     write_slot(env['home'], 'i1')
     monkeypatch.setenv('STUB_RUN_SLEEP', '30')
     assert golden.main(BASE + ['--arm', 'a=i1:s1', '--timeout', '1'] + GOLDEN) == 1
-    record = json.loads((env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert record['exit'] == 124 and 'timed out' in record['problem']
     assert json.loads(env['state'].read_text()) == {}
 
@@ -367,7 +367,7 @@ def test_gpu_access_failure_is_named(env, monkeypatch):
     write_slot(env['home'], 'i1')
     monkeypatch.setenv('STUB_RUN_EXIT', str(golden.GPU_CHECK_EXIT))
     assert golden.main(BASE + ['--arm', 'a=i1:s1'] + GOLDEN) == 1
-    record = json.loads((env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert record['problem'] == 'GPU access check failed inside the container'
 
 
@@ -393,7 +393,7 @@ def test_compare_logits_byte_identical_arms(env, monkeypatch):
     argv = BASE + ['--arm', 'a=i1:s1', '--arm', 'b=i1:s1', '--compare-logits', 'a:b'] + GOLDEN + \
         ['--save-logits', '{out}/logits']
     assert golden.main(argv) == 0
-    summary = (env['home'] / '.cache/cuteafd/builds/gr/golden/summary.md').read_text()
+    summary = (env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/summary.md').read_text()
     assert '| a | b | 1 | logits/logits.bin | True | 4 | 0.0000e+00 |' in summary
     assert 'context-only fixture: no quality verdict (use the published fidelity set)' in summary
     assert 'arm-drift mean KL' in summary and '| mean KL |' not in summary
@@ -818,7 +818,7 @@ def test_real_experts_start_before_and_stop_before_locks_release(spark_env, monk
     mounts = [call[i + 1] for i, a in enumerate(call) if a == '-v']
     assert any(m.endswith('/coordinator/workspace:/workspace/cuteafd:ro') for m in mounts)
     assert f"{env['tmp']}/chain-test:/opt/cuteafd/test/chain-test:ro" in mounts
-    out = env['home'] / '.cache/cuteafd/builds/gr/golden/a'
+    out = env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a'
     assert any(m == f'{out}/spark-packages:/opt/cuteafd/spark:ro' for m in mounts)
     assert (out / 'spark-packages/fp8/fp8-step5/manifest.json').read_text() == '{"layouts": {"tp4": {"capacity": 64}}}'
     tail = call[call.index(IMAGE) + 1:]
@@ -899,7 +899,7 @@ def test_native_test_needs_a_passing_summary(spark_env, monkeypatch, output, pro
     monkeypatch.setenv('STUB_RUN_OUTPUT', output)
     argv = [a for a in spark_argv(spark_env) if a]
     assert golden.main(argv) == 1
-    record = json.loads((spark_env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((spark_env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert problem in record['problem']
     assert json.loads(spark_env['state'].read_text()) == {}
 
@@ -909,19 +909,19 @@ def test_worker_exit_before_ready_fails_fast_and_tears_down(spark_env, monkeypat
     assert golden.main(spark_argv(spark_env)) == 1
     calls = docker_calls(spark_env)
     assert not any(c[:2] == ['run', '--rm'] for c in calls)  # the coordinator never ran
-    record = json.loads((spark_env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((spark_env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert 'rank 2 on rhea exited before readiness' in record['problem']
     assert json.loads(spark_env['state'].read_text()) == {}
-    log = spark_env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/workers/rhea.log'
+    log = spark_env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/workers/rhea.log'
     assert 'NV_ERR_NO_MEMORY' in log.read_text()
-    summary = (spark_env['home'] / '.cache/cuteafd/builds/gr/golden/summary.md').read_text()
+    summary = (spark_env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/summary.md').read_text()
     assert 'rhea: NOT ready; 1 error lines' in summary
 
 
 def test_worker_readiness_timeout_tears_down(spark_env, monkeypatch):
     monkeypatch.setenv('STUB_WORKER_SLOW', 'moa')
     assert golden.main(spark_argv(spark_env, '--worker-ready-timeout', '1')) == 1
-    record = json.loads((spark_env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((spark_env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert 'not ready after 1 s' in record['problem'] and '[3]' in record['problem']
     assert not any(c[:2] == ['run', '--rm'] for c in docker_calls(spark_env))
     assert json.loads(spark_env['state'].read_text()) == {}
@@ -930,7 +930,7 @@ def test_worker_readiness_timeout_tears_down(spark_env, monkeypatch):
 def test_run_timeout_tears_down_workers(spark_env, monkeypatch):
     monkeypatch.setenv('STUB_RUN_SLEEP', '30')
     assert golden.main(spark_argv(spark_env, '--timeout', '1')) == 1
-    record = json.loads((spark_env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((spark_env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert record['exit'] == 124 and 'timed out' in record['problem']
     assert json.loads(spark_env['state'].read_text()) == {}
     # The workers bound themselves too: in-container timeout beyond the run's budget.
@@ -1039,7 +1039,7 @@ def test_dry_run_reports_locks_without_argv_and_takes_nothing(spark_env, monkeyp
     assert 'golden-run: preflight pass' in out
     assert not taken and not runs(spark_env)
     assert not any(c[:2] == ['run', '-d'] for c in docker_calls(spark_env))
-    assert not (spark_env['home'] / '.cache/cuteafd/builds/gr/golden').exists()
+    assert not (spark_env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden').exists()
 
 
 def family_spark_argv(env, *options, golden_args=()):
@@ -1115,7 +1115,7 @@ def test_spark_hosts_without_lanes_in_config(spark_env, capsys):
 def test_fixture_generation_command_mode(env, monkeypatch):
     write_slot(env['home'], 'i1')
     monkeypatch.setenv('STUB_RUN_ENV', str(env['tmp'] / 'run-env.json'))
-    fixtures = env['home'] / '.cache/cuteafd/builds/gr/fixtures/chain'
+    fixtures = env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/fixtures/chain'
     argv = SPARK_BASE + ['--model', 'org/model', '--arm', 'a=i1:s1', '--gpus', '1', '--command',
                          '--fixtures', str(fixtures), '--fixtures-writable',
                          '--env', 'CUTEAFD_STEP5_CHAIN_FIXTURE_DIR={fixtures}', '--env', 'CARGO_TARGET_DIR={fixtures}',
@@ -1206,7 +1206,7 @@ def test_golden_accepts_informative_reference_and_skips_other_layouts(env, tmp_p
 ])
 def test_fixture_and_spark_argument_refusals(env, capsys, extra, match):
     write_slot(env['home'], 'i1')
-    task = str(env['home'] / '.cache/cuteafd/builds/gr')
+    task = str(env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr')
     extra = [e.replace('TASK', task) for e in extra]
     argv = SPARK_BASE + ['--model', 'org/model', '--arm', 'a=i1:s1', '--command', *extra, '--', 'true']
     assert golden.main(argv) == 2
@@ -1239,7 +1239,7 @@ def test_muse_command_runs_from_sealed_slot_without_sparks(env):
     assert call[call.index('-w') + 1] == '/workspace/cuteafd'
     assert '--network' not in call
     assert any('/coordinator/workspace:/workspace/cuteafd:ro' in arg for arg in call)
-    record = json.loads((env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert record['mode'] == 'command' and record['gpus'] == [0]
     assert record['arm_env']['CUTEAFD_MUSE_HEAD_GPU_TEST'] == '1'
 
@@ -1426,7 +1426,7 @@ def test_missing_reference_env_derived_from_sealed_image(env, monkeypatch):
     monkeypatch.delenv('CUTEAFD_REFERENCE_IMAGE', raising=False)
     monkeypatch.delenv('CUTEAFD_REFERENCE_IMAGE_SHA256', raising=False)
     assert golden.main(BASE + ['--arm', 'a=i1:s1'] + GOLDEN) == 0
-    record = json.loads((env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert record['env']['CUTEAFD_REFERENCE_IMAGE'] == IMAGE
     assert record['env']['CUTEAFD_REFERENCE_IMAGE_SHA256'] == IMAGE
 
@@ -1645,15 +1645,15 @@ def test_sm121_command_runs_the_spark_leg_under_the_seed_locks(sm121_env, monkey
     assert f'{leg}/workspace/.cuteafd-wip/libcuteafd_native.so:/opt/cuteafd/lib/libcuteafd_native.so:ro' in mounts
     assert not any('/coordinator/' in m for m in mounts)
     assert all(m.endswith(':ro') for m in mounts if not m.endswith(':/out'))
-    # {out} is scratch under the Spark's own canonical builds tree, never ~/.cache/cuteafd.
+    # {out} is scratch under the Spark's own canonical builds tree, never the pre-PeerSwarm root.
     (scratch,) = [m.rsplit(':', 1)[0] for m in mounts if m.endswith(':/out')]
     assert Path(scratch).is_relative_to(env['home'] / SPARK_BUILDS / 'gr/golden-sm121'), scratch
-    assert not any('/.cache/cuteafd/' in m for m in mounts), mounts
+    assert not any(f'/{golden.cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT}/' in m for m in mounts), mounts
     assert f"seccomp={leg}/workspace/docker/seccomp-code-bench.json" in argv
     image = argv.index('spark:tc')
     assert argv[argv.index('--entrypoint') + 1] == 'timeout' and argv[image + 1:image + 3] == ['--kill-after=30', '3660']
     assert argv[-len(SELFTEST):] == SELFTEST and 'K=V' in argv
-    out = env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1'
+    out = env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1'
     assert (out / 'logits/logits.bin').read_bytes() == b'\0' * 32  # {out} copied back from the Spark
     record = json.loads((out / 'argv.json').read_text())
     assert (record['host'], record['compute_cap'], record['mode'], record['exit']) == ('kakapo', '12.1', 'command', 0)
@@ -1684,7 +1684,7 @@ def test_sm121_native_test_resolves_in_the_spark_build_tree(sm121_env, monkeypat
     mounts = [argv[i + 1] for i, a in enumerate(argv) if a == '-v']
     assert f"{env['test']}:/opt/cuteafd/test/cuteafd_native_selftest:ro" in mounts
     assert argv[-3:] == ['/opt/cuteafd/test/cuteafd_native_selftest', 'name', '--exact']
-    record = json.loads((env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert record['native_test'] == str(env['test'])
     assert record['native_test_sha256'] == hashlib.sha256(env['test'].read_bytes()).hexdigest()
 
@@ -1693,7 +1693,7 @@ def test_sm121_native_test_needs_a_passing_summary(sm121_env, monkeypatch):
     monkeypatch.setenv('STUB_RUN_OUTPUT', 'test result: FAILED. 0 passed; 1 failed; 0 ignored')
     assert golden.main(SM121_BASE + ['--sm121-host', 'kakapo', '--native-test', 'native/cuteafd_native_selftest',
                                      '--', 'name']) == 1
-    record = json.loads((sm121_env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((sm121_env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert record['problem'] == 'tests failed'
 
 
@@ -1781,7 +1781,7 @@ def test_sm121_timeout_removes_container_and_scratch(sm121_env, monkeypatch):
     env = sm121_env
     monkeypatch.setenv('STUB_RUN_SLEEP', '30')
     assert golden.main(SM121_BASE + ['--sm121-host', 'kakapo', '--command', '--timeout', '1', '--', 'true']) == 1
-    record = json.loads((env['home'] / '.cache/cuteafd/builds/gr/golden/a/r1/argv.json').read_text())
+    record = json.loads((env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden/a/r1/argv.json').read_text())
     assert record['exit'] == 124 and 'timed out' in record['problem']
     assert json.loads(env['state'].read_text()) == {}
     assert not (env['home'] / SPARK_BUILDS / 'gr/golden-sm121').exists()

@@ -4,7 +4,7 @@ from pathlib import Path
 from hy4_flash.container import command as sm120_command, main
 
 TASK = Path.home() / "Developer/quantization-runs/ernie55-flash-k4-mc"
-BUILD = Path.home() / ".cache/cuteafd/builds/ernie55-flash-k4-mc"
+BUILD = Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/ernie55-flash-k4-mc"
 FAMILY = "ernie55-flash"
 
 

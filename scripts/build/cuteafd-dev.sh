@@ -132,9 +132,19 @@ source "$repo_root/scripts/build/build-caches.sh"
 export CUTEAFD_KACHE="${CUTEAFD_KACHE-}" CUTEAFD_SCCACHE_CUDA="${CUTEAFD_SCCACHE_CUDA-0}"
 cuteafd_build_cache_defaults
 compiler_cache_args=()
-cache_plan="$(cuteafd_build_cache_docker_args "${CUTEAFD_DEV_TARGET_DIR:-$cache_root/builds/dev-cache-fallback}" "$container_home" "$(python3 "$repo_root/scripts/build/dev-toolchain.py")")" || exit 2
+cache_build_root="${CUTEAFD_DEV_TARGET_DIR:-$cache_root/builds/dev-cache-fallback}"
+cache_plan="$(cuteafd_build_cache_docker_args "$cache_build_root" "$container_home" "$(python3 "$repo_root/scripts/build/dev-toolchain.py")")" || exit 2
 mapfile -t compiler_cache_args <<<"$cache_plan"
 docker_args+=("${compiler_cache_args[@]}")
+# With caches off the plan binds a per-run cold-<pid> tree, used by this --rm
+# container only. Take it from the plan, and only when it is exactly
+# <build root>/cache/cold-<digits>: it is deleted once docker has exited.
+cold_cache_dir=
+if [[ "${CUTEAFD_BUILD_CACHES:-on}" == off ]]; then
+  cold_cache_dir="$(sed -n 's#^type=bind,src=\(/.*/cache/cold-[0-9][0-9]*\)/.*#\1#p' <<<"$cache_plan" | head -n 1)"
+  [[ "${cold_cache_dir%/*}" == "$(realpath -m -- "$cache_build_root")/cache" &&
+     "${cold_cache_dir##*/}" =~ ^cold-[0-9]+$ ]] || cold_cache_dir=
+fi
 
 if [[ "$role" == "expert" || "$role" == "spark" ]]; then
   source "$repo_root/scripts/lib/cdi-gpus.sh"
@@ -221,5 +231,27 @@ if [[ -n "${CUTEAFD_KACHE:-}" || "${CUTEAFD_SCCACHE_CUDA:-0}" == 1 ]]; then
   set -- bash -c 'source /workspace/cuteafd/scripts/build/compiler-cache.sh;
     cuteafd_compiler_cache_setup "${CARGO_TARGET_DIR:-$HOME/compiler-cache-build}";
     exec "$@"' cuteafd-cache "$@"
+fi
+if [[ -n "$cold_cache_dir" ]]; then
+  # Without exec, docker would not see a signal sent to this shell: the container
+  # would outlive its caller's lease. Pass signals on, and remove the mounted tree
+  # only after docker has exited (a SIGKILL of this shell leaves it behind).
+  docker_pid= signaled=
+  forward_signal() {
+    signaled="$1"
+    [[ -z "$docker_pid" ]] || kill -s "$1" "$docker_pid" 2>/dev/null || true
+  }
+  for signal in HUP INT TERM; do trap "forward_signal $signal" "$signal"; done
+  docker "${docker_args[@]}" "$image" "$@" <&0 &
+  docker_pid=$!
+  [[ -z "$signaled" ]] || kill -s "$signaled" "$docker_pid" 2>/dev/null || true
+  # A trapped signal interrupts wait; wait again for docker's own exit status.
+  while :; do
+    signaled= status=0
+    wait "$docker_pid" || status=$?
+    [[ -n "$signaled" ]] || break
+  done
+  rm -rf -- "${cold_cache_dir:?}"
+  exit "$status"
 fi
 exec docker "${docker_args[@]}" "$image" "$@"

@@ -2432,7 +2432,7 @@ def test_the_wip_slot_root_a_card_config_names_launches_every_family(tmp_path):
     # container runs ("unused configuration key: WIP_ROOT"), so the key must be
     # accepted here and must reach the ranks, as each Spark names it: the same
     # builds-relative root under that host's own cache root (expanded there).
-    root = tmp_path / "home" / ".cache" / "cuteafd" / "builds" / "configured" / "wip"
+    root = tmp_path / "home" / "Developer/cuteafd/peerswarm.state/caches" / "builds" / "configured" / "wip"
     result = _family_launch_result(
         tmp_path, SPLIT_CONFIGS["qwen4"], "test/model",
         f"SPECULATOR=off\nVISION=off\nAUDIO=off\nWIP_ROOT={root}\n",

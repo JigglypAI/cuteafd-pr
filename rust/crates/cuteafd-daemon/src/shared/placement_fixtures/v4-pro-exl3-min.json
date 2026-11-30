@@ -4,7 +4,7 @@
  "sparks": 4,
  "context": 1048576,
  "onboard": "auto",
- "manifest": "~/.cache/cuteafd/builds/v4-placement/plans-input/pro-1-1048576/PROGRAMS.json",
+ "manifest": "peerswarm.state/caches/builds/v4-placement/plans-input/pro-1-1048576/PROGRAMS.json",
  "driver": "13.2",
  "gpus": [
   {

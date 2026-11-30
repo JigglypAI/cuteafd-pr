@@ -11,8 +11,8 @@ import subprocess
 from kimi_k3.core_k6.container import command as sm120_command
 
 REPO = Path(__file__).resolve().parents[2]
-TASK = Path.home() / ".cache/cuteafd/quantization/hy4-flash-k4-mc"
-BUILD = Path.home() / ".cache/cuteafd/builds/hy4-flash-k4-mc"
+TASK = Path.home() / "Developer/cuteafd/peerswarm.state/caches/quantization/hy4-flash-k4-mc"
+BUILD = Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/hy4-flash-k4-mc"
 SOURCE = Path.home() / (".cache/huggingface/hub/models--tencent--Hy4-flash/snapshots/"
                         "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959")
 

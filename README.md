@@ -440,7 +440,7 @@ and import its mounted submodule. A kernel pin change does not require rebuildin
 the toolchain. Rebuild with `scripts/build/build-dev-images.sh --dry-run` first,
 then without `--dry-run`; `--publish --spark-hosts rhea` publishes only the dev
 package and preserves existing local campaign tags. Serialize actual builds
-with `~/.cache/cuteafd/build.lock` and the Spark build host's lock.
+with the exclusive `peerswarm resource` build lock and the Spark build host's lock.
 
 Compiler caches are off by default. `CUTEAFD_KACHE=1` uses the image's kache for
 C/C++ and Rust; `CUTEAFD_KACHE_SPARK=1` enables it on Spark builds.

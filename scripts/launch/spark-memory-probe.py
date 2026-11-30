@@ -10,18 +10,26 @@ from pathlib import Path
 import subprocess
 import time
 
+# This Spark's canonical cache root (cuteafd_paths.REMOTE_CACHE_ROOT; this source
+# runs from stdin with no checkout to import it from).
+CACHE = Path('Developer/cuteafd/peerswarm.state/caches/spark-idle-memory.json')
+# Samples taken before the PeerSwarm move. A busy Spark may still be serving on
+# one (Council #36 Phase E); it is read, never written, and goes stale at reboot.
+PRE_MOVE_CACHE = Path('.cache/cuteafd/spark-idle-memory.json')
 
-def sample(root=Path('/'), cache=None, gpu_processes=None, now=None):
+
+def sample(root=Path('/'), cache=None, gpu_processes=None, now=None, previous=None):
     boot = (root / 'proc/sys/kernel/random/boot_id').read_text().strip()
     now = time.time() if now is None else now
-    cache = cache or Path.home() / '.cache/cuteafd/spark-idle-memory.json'
+    if cache is None:
+        cache, previous = Path.home() / CACHE, Path.home() / PRE_MOVE_CACHE
     if gpu_processes is None:
         result = subprocess.run(['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader,nounits'],
                                 check=True, capture_output=True, text=True, timeout=10)
         gpu_processes = result.stdout.strip()
     if gpu_processes:
         try:
-            measured = json.loads(cache.read_text())
+            measured = json.loads((cache if previous is None or cache.exists() else previous).read_text())
         except (OSError, ValueError) as error:
             raise RuntimeError('Spark is busy without an idle sample; stop workers first') from error
         if measured.get('boot_id') != boot or measured.get('bytes', 0) <= 0:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import builtins
 import fcntl
+import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -13,7 +14,14 @@ import pytest
 # and its fair-queue tickets (hwq/) exclude the cluster's jobs. No test may touch
 # them (#1048: a script-test run held the real gpu1.lock while a hardware job
 # waited). Resolved at import, before any test can point HOME elsewhere.
-REAL_LOCK_DIR = Path.home() / ".cache" / "cuteafd"
+def _real_cache_root() -> Path:
+    spec = importlib.util.spec_from_file_location("cuteafd_paths_locks", Path(__file__).resolve().parents[1] / "lib/cuteafd_paths.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.cache_root()
+
+
+REAL_LOCK_DIR = _real_cache_root()
 LOCK_DIR_ATTRIBUTES = ("LOCK_DIR", "LOCKS_DIR", "LOCK_ROOT")
 
 # Startup files a shell runs before its first command: every non-interactive bash runs
@@ -27,6 +35,8 @@ SHELL_STARTUP_VARIABLES = ("BASH_ENV", "ENV")
 # Explicit cache/build root overrides (an operator's, or the ones PeerSwarm jobs and
 # sessions export) point at the shared peerswarm.state tree; tests derive theirs from HOME.
 CACHE_OVERRIDE_VARIABLES = ("CUTEAFD_CACHE_ROOT", "CUTEAFD_BUILD_ROOT", "PEERSWARM_CACHES", "PEERSWARM_ROOT")
+# Where cache defaults land under a HOME the checkout is not in (cuteafd_paths.REMOTE_CACHE_ROOT).
+HOME_CACHES = "Developer/cuteafd/peerswarm.state/caches"
 SCRIPTS = Path(__file__).resolve().parents[1]
 # What `peerswarm resource exec/hold` exports to the command it runs.
 LEASE_VARIABLES = ("CUTEAFD_HW_LOCKS_HELD", "PEERSWARM_LOCKS_HELD", "PEERSWARM_RESOURCE_TICKET",
@@ -238,7 +248,7 @@ def no_live_cache(tmp_path_factory):
     patch.setenv("XDG_CACHE_HOME", str(root / ".cache"))
     for name in CACHE_OVERRIDE_VARIABLES:
         patch.delenv(name, raising=False)
-    patch.setenv("CUTEAFD_TEST_BUILD_ROOT", str(root / ".cache/cuteafd/builds"))
+    patch.setenv("CUTEAFD_TEST_BUILD_ROOT", str(root / HOME_CACHES / "builds"))
     from launcher_sandbox import SimCluster, seed_checkpoint_metadata
     patch.setenv("CUTEAFD_TEST_HOST", SimCluster().env()["CUTEAFD_TEST_HOST"])
     hub = root / ".cache/huggingface"
@@ -257,7 +267,7 @@ def _assert_private_cache_root(home: Path) -> None:
     spec = importlib.util.spec_from_file_location("cuteafd_paths_guard", SCRIPTS / "lib/cuteafd_paths.py")
     cuteafd_paths = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cuteafd_paths)
-    expected = home.resolve() / ".cache/cuteafd"
+    expected = home.resolve() / HOME_CACHES
     helper = SCRIPTS / "lib/peerswarm.sh"
     # Session fixtures run before no_shell_startup_files: this shell gets no startup file.
     env = {name: value for name, value in os.environ.items() if name not in SHELL_STARTUP_VARIABLES}

@@ -11,8 +11,8 @@ from .source import HeaderSource
 from . import recipe
 
 REPO = Path(__file__).resolve().parents[2]
-TASK = Path.home()/'.cache/cuteafd/quantization/inkling2-k4-mc'
-BUILD = Path.home()/'.cache/cuteafd/builds/inkling2-k4-mc'
+TASK = Path.home()/'Developer/cuteafd/peerswarm.state/caches/quantization/inkling2-k4-mc'
+BUILD = Path.home()/'Developer/cuteafd/peerswarm.state/caches/builds/inkling2-k4-mc'
 
 
 def main():

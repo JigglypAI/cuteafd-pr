@@ -19,7 +19,7 @@ def sha(data: bytes) -> str:
 
 def sealed_slot(home: Path, instance: str, slot: str, role: str = 'coordinator', key: str = KEY) -> Path:
     """A slot laid out as finalize-wip-slot.sh seals it."""
-    path = home / '.cache/cuteafd/builds' / f'wip-{instance}' / 'slots' / slot / role
+    path = home / 'Developer/cuteafd/peerswarm.state/caches/builds' / f'wip-{instance}' / 'slots' / slot / role
     artifacts = path / 'workspace/.cuteafd-wip'
     artifacts.mkdir(parents=True)
     (artifacts / 'cuteafd').write_bytes(b'daemon')
@@ -51,8 +51,8 @@ def seal_ok(slot: Path):
 
 def test_adopts_a_verified_slot_and_reseals_only_its_identity(tmp_path):
     source = sealed_slot(tmp_path, 'base', 'gate')
-    root = tmp_path / '.cache/cuteafd/builds/wip-mine'
-    found = reuse(tmp_path, 'find', '--builds', str(tmp_path / '.cache/cuteafd/builds'), '--key', KEY, '--role', 'coordinator', '--slot', 'gate', '--exclude-root', str(root))
+    root = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds/wip-mine'
+    found = reuse(tmp_path, 'find', '--builds', str(tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds'), '--key', KEY, '--role', 'coordinator', '--slot', 'gate', '--exclude-root', str(root))
     assert found.returncode == 0, found.stderr
     assert Path(found.stdout.strip()) == source
     assert reuse(tmp_path, 'claim', '--root', str(root), '--slot', 'gate', '--generation', 'fixture').returncode == 0
@@ -83,15 +83,15 @@ def test_refuses_any_slot_whose_seal_or_key_does_not_verify(tmp_path, damage):
         meta['build_key'] = KEY
         meta['slot'] = 'other'
         (source / 'META.json').write_text(json.dumps(meta))
-    found = reuse(tmp_path, 'find', '--builds', str(tmp_path / '.cache/cuteafd/builds'), '--key', KEY, '--role', 'coordinator', '--slot', 'gate', '--exclude-root', str(tmp_path / 'x'))
+    found = reuse(tmp_path, 'find', '--builds', str(tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds'), '--key', KEY, '--role', 'coordinator', '--slot', 'gate', '--exclude-root', str(tmp_path / 'x'))
     assert found.returncode == 1 and not found.stdout.strip()
 
 
 def test_own_slot_with_the_key_is_reused_in_place(tmp_path):
     own = sealed_slot(tmp_path, 'mine', 'gate')
     sealed_slot(tmp_path, 'other', 'gate')
-    root = tmp_path / '.cache/cuteafd/builds/wip-mine'
-    found = reuse(tmp_path, 'find', '--builds', str(tmp_path / '.cache/cuteafd/builds'), '--key', KEY, '--role', 'coordinator', '--slot', 'gate', '--exclude-root', str(root))
+    root = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds/wip-mine'
+    found = reuse(tmp_path, 'find', '--builds', str(tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds'), '--key', KEY, '--role', 'coordinator', '--slot', 'gate', '--exclude-root', str(root))
     assert Path(found.stdout.strip()) == own
     before = (own / 'FINGERPRINT').read_text()
     assert reuse(tmp_path, 'claim', '--root', str(root), '--slot', 'gate', '--generation', 'fixture').returncode == 0
@@ -103,7 +103,7 @@ def test_own_slot_with_the_key_is_reused_in_place(tmp_path):
 
 def test_roles_never_cross(tmp_path):
     sealed_slot(tmp_path, 'base', 'gate', role='spark-expert')
-    found = reuse(tmp_path, 'find', '--builds', str(tmp_path / '.cache/cuteafd/builds'), '--key', KEY, '--role', 'coordinator', '--slot', 'gate', '--exclude-root', str(tmp_path / 'x'))
+    found = reuse(tmp_path, 'find', '--builds', str(tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds'), '--key', KEY, '--role', 'coordinator', '--slot', 'gate', '--exclude-root', str(tmp_path / 'x'))
     assert found.returncode == 1
 
 
@@ -218,7 +218,7 @@ def test_native_store_moves_entries_between_instance_and_host_store(tmp_path):
     (entry / 'output').mkdir(parents=True)
     (entry / 'output/libcuteafd_native.so').write_bytes(b'native')
     (entry / 'COMPLETE').write_text(KEY)
-    # The local host store is this checkout's cache root (HOME is relocated, so ~/.cache/cuteafd).
+    # The local host store is this checkout's cache root (HOME is relocated, so <HOME>/Developer/cuteafd/peerswarm.state/caches).
     command = f'source {str(ROOT / "scripts/lib/release-common.sh")!r}\n' + helpers + f'''
 native_store_sync "" {str(first)!r} x86_64 coordinator publish
 native_store_sync "" {str(second)!r} x86_64 coordinator import

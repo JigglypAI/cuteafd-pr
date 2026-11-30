@@ -5,7 +5,7 @@
  "sparks": 4,
  "context": 1048576,
  "onboard": "max",
- "manifest": "~/.cache/cuteafd/builds/v4-placement/plans-input/flash-2-1048576/PROGRAMS.json",
+ "manifest": "peerswarm.state/caches/builds/v4-placement/plans-input/flash-2-1048576/PROGRAMS.json",
  "driver": "13.2",
  "gpus": [
   {

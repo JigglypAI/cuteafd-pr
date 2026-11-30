@@ -2,8 +2,9 @@
 # Install the SM120 runtime from this checkout's pinned Transformers tree.
 set -euo pipefail
 repo="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+source "$repo/scripts/lib/peerswarm.sh"
 run="$HOME/Developer/quantization-runs/ernie55-flash-k4-mc"
-build="$HOME/.cache/cuteafd/builds/ernie55-flash-k4-mc"
+build="$(cuteafd_cache_root)/builds/ernie55-flash-k4-mc"
 "$repo/scripts/build/assert-build-filesystem.py" "$build"
 mkdir -p "$build" "$run/logs"
 python="$run/environment/bin/python"

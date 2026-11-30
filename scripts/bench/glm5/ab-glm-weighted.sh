@@ -9,7 +9,7 @@
 #   scripts/bench/glm5/ab-glm-weighted.sh stop                  # stop every arm's containers
 #
 # BUILD holds target/release/cuteafd and coord/native/{libcuteafd_native.so,
-# dsv4_programs/dsv4_programs.json} (~/.cache/cuteafd/builds/glm-parity layout;
+# dsv4_programs/dsv4_programs.json} (peerswarm.state/caches/builds/glm-parity layout;
 # NATIVE names another native build directory). An arm's +KEY=VALUE list adds
 # run-family.sh config keys, e.g. IMAGE+L2_PREFETCH=auto or IMAGE+SPECULATOR_FP8=off:
 # the L2 prefetch A/B is `ab OUT 3 IMAGE IMAGE+L2_PREFETCH=auto`.
@@ -21,6 +21,7 @@
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 source "$repo/scripts/lib/cdi-gpus.sh"
+source "$repo/scripts/lib/peerswarm.sh"
 glmrt="${GLMRT_RELEASE:-$HOME/Developer/glmrt-release}"
 py="${PYTHON:-$HOME/Developer/cuteafd-work/.venv/bin/python}"
 export HF_HOME="${HF_HOME:-/mnt/sparknest/hf-home}"
@@ -46,7 +47,7 @@ cuteafd_config() {
   [[ $1 == *+* ]] && keys=${1#*+}
   sed -e "s#^COORDINATOR_DOCKER_INFERENCE=.*#COORDINATOR_DOCKER_INFERENCE=$image#" \
       -e "s#^SPARK_EXPERT_DOCKER_INFERENCE=.*#SPARK_EXPERT_DOCKER_INFERENCE=$p7_spark#" \
-      "$HOME/.cache/cuteafd/builds/sparkrun/glm-p7.config"
+      "$(cuteafd_cache_root)/builds/sparkrun/glm-p7.config"
   echo "SPECULATION_TRACE=$trace"
   [[ -z $keys ]] || tr ',' '\n' <<< "$keys"
 }

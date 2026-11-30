@@ -17,7 +17,7 @@ def gpu_uuid():
 
 
 def command(arguments,*,name,gpu=True,memory_gib=78):
-    home=Path.home();build=home/'.cache/cuteafd/builds/muse-quant'
+    home=Path.home();build=home/'Developer/cuteafd/peerswarm.state/caches/builds/muse-quant'
     cache=home/'Developer/cute-worktrees/muse-quant-work/kernel-cache'
     build.mkdir(parents=True,exist_ok=True);cache.mkdir(parents=True,exist_ok=True)
     uuid=gpu_uuid()

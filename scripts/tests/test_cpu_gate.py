@@ -329,7 +329,7 @@ def test_installed_deployment_inventory_is_enabled_for_both_tiers(tmp_path, monk
     assert result['status'] == 'pass'
     assert calls[1].get('CUTEAFD_DEPLOYMENT_TEST_HF_HOME') == expected
     manifest = env.get('CUTEAFD_DEPLOYMENT_TEST_PROGRAMS',
-                       str(tmp_path / '.cache/cuteafd/builds/placement-inputs/current/share/PROGRAMS.json'))
+                       str(tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds/placement-inputs/current/share/PROGRAMS.json'))
     assert all(call['CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'] == manifest for call in calls)
     assert result['deployment_test_programs'] == manifest
     assert calls[1].get('CUTEAFD_TEST_PYTHON') == '/gate-venv/bin/python'
@@ -820,7 +820,7 @@ def test_gate_requirements_check_prefers_gate_venv_and_fails_fast_on_mismatch(tm
     assert 'torch' not in expected and 'transformers' not in expected
     main_repo = tmp_path / 'main'
     worktree = tmp_path / 'worktree'
-    gate_venv = tmp_path / '.cache/cuteafd/gate-venv/bin'
+    gate_venv = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/gate-venv/bin'
     for path in (main_repo / '.venv/bin', worktree, gate_venv):
         path.mkdir(parents=True)
     for python in (main_repo / '.venv/bin/python', gate_venv / 'python'):
@@ -830,7 +830,7 @@ def test_gate_requirements_check_prefers_gate_venv_and_fails_fast_on_mismatch(tm
     monkeypatch.setattr(gate, 'REPO', main_repo)
     monkeypatch.setattr(gate, 'checked', lambda cmd, **k: str(main_repo / '.git') + '\n')
     monkeypatch.setattr(gate, 'installed_packages', lambda python: dict(expected))
-    # Worktree without .venv linked prefers ~/.cache/cuteafd/gate-venv over main checkout's .venv.
+    # Worktree without .venv linked prefers ~/Developer/cuteafd/peerswarm.state/caches/gate-venv over main checkout's .venv.
     assert gate.python_for(worktree) == gate_venv / 'python'
     # Worktree with .venv linked uses its own .venv first.
     (worktree / '.venv/bin').mkdir(parents=True)
@@ -1131,7 +1131,7 @@ def _publication_tree(tmp_path, edit=None):
         shutil.copy2(ROOT / relative, checkout / relative)
     fingerprints = publications.checkout_fingerprints(checkout)
     home = tmp_path / 'home'
-    builds = home / '.cache/cuteafd/builds'
+    builds = home / 'Developer/cuteafd/peerswarm.state/caches/builds'
     for kind, store in publications.STORES.items():
         for name, fingerprint in (('a' * 40, {**fingerprints[kind], 'source_tree_sha256': 'old'}),
                                   ('b' * 40, fingerprints[kind])):
@@ -1159,7 +1159,7 @@ def test_placement_branch_on_an_older_base_resolves_its_own_publication(tmp_path
     checkout, home = _publication_tree(tmp_path)
     record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home)}, _placement_args())
     assert error is None
-    store = home / '.cache/cuteafd/builds'
+    store = home / 'Developer/cuteafd/peerswarm.state/caches/builds'
     assert record['all']['path'] == str(store / 'placement-inputs' / ('b' * 40) / 'share/PROGRAMS.json')
     assert record['v4']['path'] == str(store / 'v4-placement-inputs' / ('b' * 40))
     assert record['all']['how'] == 'matching publication' and record['all']['engine_commit'] == 'b' * 40
@@ -1203,7 +1203,7 @@ def test_placement_unpublished_exporter_edit_fails_fast_before_compiling(tmp_pat
 
 def test_placement_explicit_override_is_kept_only_when_it_matches(tmp_path, placement_lib):
     checkout, home = _publication_tree(tmp_path)
-    store = home / '.cache/cuteafd/builds/placement-inputs'
+    store = home / 'Developer/cuteafd/peerswarm.state/caches/builds/placement-inputs'
     stale = str(store / ('a' * 40) / 'share/PROGRAMS.json')
     record, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home), 'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': stale},
                                           _placement_args(full=False))

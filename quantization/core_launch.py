@@ -159,7 +159,7 @@ def validate_remote(record):
     if (os.getuid(), os.getgid()) != (record["uid"], record["gid"]):
         raise ValueError("remote container identity changed since launch")
     build = Path(record["build_root"])
-    expected_build = Path.home() / ".cache/cuteafd/builds" / ("mc-" + record["family"])
+    expected_build = Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds" / ("mc-" + record["family"])
     if build != expected_build.resolve():
         raise ValueError("output must be under remote NVMe builds/mc-<family>")
     for name in ("root", "export"):
@@ -220,7 +220,7 @@ def require_lease(host):
     expected = set(filter(None, locks_for(host).split(",")))
     if not expected.issubset(os.environ.get("CUTEAFD_HW_LOCKS_HELD", "").split(",")):
         raise ValueError("execute requires enclosing raptor hwlock lease")
-    directory = Path.home() / ".cache/cuteafd"
+    directory = Path.home() / "Developer/cuteafd/peerswarm.state/caches"
     if host in SEEDS:
         lease = Path(os.environ.get("CUTEAFD_CORE_SEED_LEASE", "/nonexistent"))
         grant = json.loads((lease / "granted").read_text())
@@ -575,7 +575,7 @@ def main(argv=None, *, family=None):
     identity = json.loads(output(ssh(args.host, ["python3", "-c",
         "import os,pwd,json; from pathlib import Path; print(json.dumps(dict(home=str(Path.home()), "
         "uid=os.getuid(), gid=os.getgid(), user=pwd.getpwuid(os.getuid()).pw_name)))"])))
-    build = Path(identity["home"]) / ".cache/cuteafd/builds" / ("mc-" + args.family)
+    build = Path(identity["home"]) / "Developer/cuteafd/peerswarm.state/caches/builds" / ("mc-" + args.family)
     record = dict(family=args.family, host=args.host, commit=commit, unit=unit, container=unit,
                   uid=identity["uid"], gid=identity["gid"], user=identity["user"],
                   build_root=str(build), remote_source_root=str(remote_source), container_memory=expected_cap,
@@ -591,7 +591,7 @@ def main(argv=None, *, family=None):
     # and at grant; neither check exposes a GPU to the producer preflight.
     if record["host"] not in SEEDS:
         main(["--remote-check", json.dumps(record)])
-    local = Path.home() / ".cache/cuteafd/builds" / ("mc-" + args.family) / "launches"
+    local = Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds" / ("mc-" + args.family) / "launches"
     subprocess.run(["python3", str(REPO / "scripts/build/assert-build-filesystem.py"), str(local)],
                    check=True, timeout=60)
     local.mkdir(parents=True, exist_ok=True)

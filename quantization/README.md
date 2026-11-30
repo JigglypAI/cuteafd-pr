@@ -124,14 +124,14 @@ The executed recovery command (already completed; not a pending step) was:
 ```bash
 docker run --name cuteafd-publication-recovery --network host \
   -v /home/tj/Developer/cuteafd/quantization:/recovery-code:ro \
-  -v /home/tj/.cache/cuteafd/quantization/deepseek-v41-exl3-k325-v1:/home/tj/.cache/cuteafd/quantization/deepseek-v41-exl3-k325-v1 \
+  -v /home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1:/home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1 \
   -v /home/tj/.cache/huggingface:/home/tj/.cache/huggingface \
   -e HF_TOKEN_PATH=/home/tj/.cache/huggingface/token \
   -e PYTHONPATH=/recovery-code:/opt/cuteafd/third_party/gptqmodel \
   --entrypoint /opt/glmrt/quant-venv/bin/python \
   sha256:bdd15949d70120fa42e4f9188da727f288ca0617e58b04f4ec97fdc5aa6f88f9 \
   /recovery-code/recover_publication.py \
-  /home/tj/.cache/cuteafd/quantization/deepseek-v41-exl3-k325-v1/production-continuous-manifest.json \
+  /home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1/production-continuous-manifest.json \
   --commit 076c0dcf88436e1d6f69ca50f3557c307439f2ef
 ```
 
@@ -158,9 +158,9 @@ Arguments used with the same qualified image/mounts as the recovery above:
 
 ```text
 /recovery-code/rename_shards.py
-  /home/tj/.cache/cuteafd/quantization/deepseek-v41-exl3-k325-v1/production-continuous-manifest.json
-  --source-state /home/tj/.cache/cuteafd/quantization/deepseek-v41-exl3-k325-v1/export-state/hub-json-lfs-recovery-v1
-  --state /home/tj/.cache/cuteafd/quantization/deepseek-v41-exl3-k325-v1/export-state/numbered-shards-v1
+  /home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1/production-continuous-manifest.json
+  --source-state /home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1/export-state/hub-json-lfs-recovery-v1
+  --state /home/tj/Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1/export-state/numbered-shards-v1
   --output /home/tj/.cache/huggingface/cuteafd-exports/DeepSeek-V4.1-EXL3-K3.25-v1-numbered
   --parent 076c0dcf88436e1d6f69ca50f3557c307439f2ef
   --publish

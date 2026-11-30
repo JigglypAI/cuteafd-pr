@@ -1,0 +1,80 @@
+"""No tracked file names ~/.cache/cuteafd outside the persistent-store allowlist
+(Council #36 Phase F).
+
+Ephemeral state (builds, WIP roots and overlays, compiler caches, gate venv, git
+mirrors, tools, placement inputs) lives in peerswarm.state/caches. Only the
+persistent stores stay in ~/.cache/cuteafd: fidelity, bench, console, instances.
+Every other mention must be listed below with the reason it remains.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[2]
+LEGACY = re.compile(r"\.cache/cuteafd(?!/(?:fidelity|bench|console|instances)\b|/\{fidelity,bench,console,instances\})")
+# The same path spelled as separate components ('.cache' / 'cuteafd', join(".cache")...).
+SPLIT = re.compile(r"""["']\.cache["']\s*\)?\s*(?:/|,|\.join\()\s*["']cuteafd\b""")
+GUARD = "scripts/tests/test_no_legacy_cache_paths.py"
+
+# Recorded data, not code: published benchmark receipts, golden dataset records and
+# prompt-corpus transcripts quote the paths that were current when they were made.
+DATA_PREFIXES = ("benchmarks/", "set/", "rust/crates/cuteafd-bench/assets/corpus/")
+
+# file -> line fragments that may still name the pre-PeerSwarm root, and why.
+ALLOWED = {
+    # The single name of the pre-move root. wip-cards teardown reads owner markers
+    # and wip-run overlays that pre-move WIP slots left there on raptor and the
+    # Sparks (Council #36 Phase E migrates or retires them).
+    "scripts/lib/cuteafd_paths.py": ["LEGACY_REMOTE_CACHE_ROOT = '.cache/cuteafd'"],
+    # Disk monitoring of pre-move leftovers. `peerswarm gc --remotes --targets --apply`
+    # also deletes idle target/ dirs under every watch path, so never repoint a
+    # serving Spark's entry at peerswarm.state; drop these lines only once Council #36
+    # Phase E has emptied the old trees.
+    "peerswarm.toml": ['extra_paths = ["~/.cache/cuteafd/builds"]', 'watch_paths = ["~/.cache/cuteafd/builds"]',
+                       'watch_paths = ["~/Developer/cuteafd/peerswarm.state", "~/.cache/cuteafd/builds"]'],
+    # --recreate retires a stopped pre-move container that still mounts its old /wip
+    # root (78 on cassowary on 2026-11-30); everything else refuses that root.
+    "wip.sh": ['"$(realpath -m -- "$HOME/.cache/cuteafd/builds")"/?*)',
+               "a pre-PeerSwarm root under ~/.cache/cuteafd is only retired by --recreate"],
+    # Read-only fallback to a busy Spark's pre-move idle-memory sample; boot-keyed,
+    # so it goes stale at the next reboot or idle measurement.
+    "scripts/launch/spark-memory-probe.py": ["PRE_MOVE_CACHE = Path('.cache/cuteafd/spark-idle-memory.json')"],
+    # Proves the pre-move builds tree is never admitted as a build root.
+    "rust/crates/cuteafd-core/src/paths.rs": ['let safe_legacy = home.join(".cache/cuteafd/builds");'],
+}
+
+
+def tracked_text_files():
+    names = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], check=True,
+                           capture_output=True).stdout.decode().split("\0")
+    for name in filter(None, names):
+        path = ROOT / name
+        if name.startswith(DATA_PREFIXES) or name == GUARD or not path.is_file() or path.is_symlink():
+            continue  # data, or a submodule gitlink
+        try:
+            yield name, path.read_text()
+        except UnicodeDecodeError:
+            continue
+
+
+def test_no_legacy_cache_root_outside_the_allowlist():
+    stray = []
+    for name, text in tracked_text_files():
+        if ".cache" not in text:
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            if (LEGACY.search(line) or SPLIT.search(line)) and not any(fragment in line for fragment in ALLOWED.get(name, [])):
+                stray.append(f"{name}:{number}: {line.strip()[:160]}")
+    assert not stray, ("~/.cache/cuteafd holds only fidelity, bench, console and instances; "
+                       "use peerswarm.state/caches (cuteafd_paths.cache_root, cuteafd_cache_root):\n"
+                       + "\n".join(stray))
+
+
+def test_allowlist_has_no_stale_entries():
+    texts = dict(tracked_text_files())
+    for name, fragments in ALLOWED.items():
+        assert name in texts, name  # tracked, and not data
+        for fragment in fragments:
+            assert fragment in texts[name], f"{name}: allowlisted line is gone: {fragment}"

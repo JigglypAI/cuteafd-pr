@@ -330,7 +330,7 @@ def cleanup(verify_receipt, roots, receipt_path, protected, dependency_receipt):
     verified = load(verify_receipt)
     if verified['status'] != 'imported-hashes-and-readiness-verified':
         raise ValueError('verified imported snapshot required before cleanup')
-    build_root = (Path.home() / '.cache/cuteafd/builds').resolve()
+    build_root = (Path.home() / 'Developer/cuteafd/peerswarm.state/caches/builds').resolve()
     roots = [Path(p).absolute() for p in roots]
     receipt_path = Path(receipt_path).absolute()
     protected = [Path(p).resolve() for p in protected] + [Path(verified['snapshot']).resolve()]

@@ -86,9 +86,9 @@ def main():
     parser.add_argument("--qualification-only", action="store_true")
     parser.add_argument("--publication-only", action="store_true")
     parser.add_argument("--qualification-report", type=Path, default=Path.home() /
-        ".cache/cuteafd/quantization/step5-k4-core-k6/pilot/qualification.json")
+        "Developer/cuteafd/peerswarm.state/caches/quantization/step5-k4-core-k6/pilot/qualification.json")
     parser.add_argument("--source-audit", type=Path, default=Path.home() /
-        ".cache/cuteafd/builds/step5-core-k6/source-audit.json")
+        "Developer/cuteafd/peerswarm.state/caches/builds/step5-core-k6/source-audit.json")
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments

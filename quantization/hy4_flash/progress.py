@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import os
 
-ROOT = Path(os.environ.get("CUTEAFD_HY4_TASK", Path.home() / ".cache/cuteafd/quantization/hy4-flash-k4-mc"))
+ROOT = Path(os.environ.get("CUTEAFD_HY4_TASK", Path.home() / "Developer/cuteafd/peerswarm.state/caches/quantization/hy4-flash-k4-mc"))
 PRODUCTION = ROOT / "production"
 
 

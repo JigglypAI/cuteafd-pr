@@ -101,3 +101,21 @@ def test_carveout_credit_needs_ready_fresh_unlent_and_access(tmp_path, monkeypat
         assert probe.carveout(attic(tmp_path, **case), now=1005, groups=[], env={})[0] == 0, case
     assert probe.carveout(tmp_path / 'absent', now=1005, env={}) == (0, 'not installed')
     del own_gid
+
+
+def test_default_sample_is_written_canonically_and_a_pre_move_one_is_only_read(tmp_path, monkeypatch):
+    root, _ = host(tmp_path)
+    home = tmp_path / 'home'
+    monkeypatch.setenv('HOME', str(home))
+    old = home / probe.PRE_MOVE_CACHE
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({'bytes': 7, 'boot_id': 'boot-one', 'measured_unix': 900}) + '\n')
+    # A busy Spark still serving on its pre-move sample keeps using it, untouched.
+    assert probe.sample(root, gpu_processes='1234', now=1000)['bytes'] == 7
+    assert not (home / probe.CACHE).exists()
+    # The next idle sample goes to the canonical cache root, and wins from then on.
+    assert probe.sample(root, gpu_processes='', now=1100)['bytes'] == 120000 * 1024
+    assert json.loads((home / probe.CACHE).read_text())['measured_unix'] == 1100
+    assert json.loads(old.read_text())['bytes'] == 7
+    assert probe.sample(root, gpu_processes='1234', now=1200)['bytes'] == 120000 * 1024
+    assert str(probe.CACHE).startswith('Developer/cuteafd/peerswarm.state/caches/')

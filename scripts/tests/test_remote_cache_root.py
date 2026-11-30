@@ -3,8 +3,8 @@
 On a Spark, LAN build seed or maxq the root is that host's own
 ~/Developer/cuteafd/peerswarm.state/caches (release_remote_cache_root, and
 cuteafd_paths.REMOTE_CACHE_ROOT in Python), expanded from that host's $HOME, never
-this host's and never ~/.cache/cuteafd. The pre-PeerSwarm ~/.cache/cuteafd/builds
-tree is read only so WIP cleanup can retire what was made there before the move.
+this host's and never the pre-PeerSwarm root (LEGACY). Only WIP cleanup still reads
+the pre-PeerSwarm builds tree, to retire what was made there before the move.
 
 CPU-only: `ssh` is an emulator that runs the joined remote command with `bash -c`
 under a separate remote HOME (as the remote login shell would parse and expand it),
@@ -552,7 +552,7 @@ def test_golden_run_remote_programs_name_the_sparks_canonical_builds():
     spec.loader.exec_module(golden)
     for name in ("SEED_LAYERS", "REMOTE_CHECK", "SM121_CHECK"):
         program = getattr(golden, name)
-        assert ".cache/cuteafd" not in program and "REMOTE_BUILDS" not in program, name
+        assert LEGACY not in program and "REMOTE_BUILDS" not in program, name
         assert f"home/{REMOTE + '/builds'!r}" in program, name
         compile(program, name, "exec")
 
@@ -580,7 +580,7 @@ def test_dev_image_seed_staging_default_is_the_seeds_canonical_root(remote):
     for heredoc in ("REMOTE", "CANCEL"):
         call = text.split(f"<<'{heredoc}'\n", 1)[0].rsplit("\n", 1)[-1]
         assert call.rstrip().endswith('"$(release_remote_cache_root)"'), call
-    assert text.count('/builds/devimg-processes"') == 2 and ".cache/cuteafd" not in text
+    assert text.count('/builds/devimg-processes"') == 2 and LEGACY not in text
 
 
 def land_pr(remote, monkeypatch):
@@ -596,11 +596,9 @@ def land_pr(remote, monkeypatch):
 
 def test_land_pr_resolves_each_hosts_store_from_its_own_home_and_fails_closed(remote, monkeypatch):
     module = land_pr(remote, monkeypatch)
-    # Before the Phase E cutover a host without peerswarm.toml keeps its legacy store.
-    assert module.remote_builds_for("maxq") == remote["legacy"] / "builds"
-    (remote["remote_home"] / cuteafd_paths.REMOTE_CHECKOUT).mkdir(parents=True)
-    (remote["remote_home"] / cuteafd_paths.REMOTE_CHECKOUT / "peerswarm.toml").write_text("")
+    # Every host's store is canonical, checkout or not (Council #36 Phase F).
     assert module.remote_builds_for("maxq") == remote["canonical"] / "builds"
+    assert "LEGACY_REMOTE_CACHE_ROOT" not in (ROOT / "scripts/dev/land-pr").read_text()
     with pytest.raises(module.Refused, match="unreachable: cannot resolve its builds store"):
         module.remote_builds_for("unreachable")
     assert module.remote_builds_for("unreachable", "/explicit") == Path("/explicit")
@@ -614,17 +612,14 @@ REMOTE_PRODUCERS = ["wip.sh", "scripts/launch/run-family.sh", "scripts/build/bui
 
 @pytest.mark.parametrize("path", REMOTE_PRODUCERS)
 def test_no_remote_default_resolves_to_the_legacy_builds_tree(path):
-    """`.cache/cuteafd/builds` survives only in comments and the explicit
-    cleanup-only legacy reads (removed in Phase F)."""
+    """The pre-PeerSwarm builds tree survives only in comments and wip.sh's
+    cleanup-only read of a pre-move container's mount."""
     allowed = {
-        "wip.sh": ['"$(realpath -m -- "$HOME/.cache/cuteafd/builds")"/?*)'],
-        # raptor-local reads, not remote defaults (Phase F).
-        "scripts/bench/golden-run.py": ["for base in (cuteafd_paths.builds_root(REPO), Path.home() / '.cache/cuteafd/builds'):"],
-        "scripts/bench/wip-cards.py": ["state = (args.state or Path.home() / '.cache/cuteafd/builds' / args.task)"],
+        "wip.sh": [f'"$(realpath -m -- "$HOME/{LEGACY}/builds")"/?*)'],
     }.get(path, [])
     for number, line in enumerate((ROOT / path).read_text().splitlines(), 1):
         code = line.split("#", 1)[0] if not path.endswith(".py") else line
-        if ".cache/cuteafd/builds" not in code or line.lstrip().startswith("#"):
+        if f"{LEGACY}/builds" not in code or line.lstrip().startswith("#"):
             continue
         if path.endswith(".py") and re.match(r"\s*(\"\"\"|#|.*The third value)", line):
             continue

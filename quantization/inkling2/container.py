@@ -8,8 +8,8 @@ import subprocess
 from kimi_k3.core_k6.container import command as base_command
 
 REPO = Path(__file__).resolve().parents[2]
-TASK = Path.home() / '.cache/cuteafd/quantization/inkling2-k4-mc'
-BUILD = Path.home() / '.cache/cuteafd/builds/inkling2-k4-mc'
+TASK = Path.home() / 'Developer/cuteafd/peerswarm.state/caches/quantization/inkling2-k4-mc'
+BUILD = Path.home() / 'Developer/cuteafd/peerswarm.state/caches/builds/inkling2-k4-mc'
 
 
 def command(arguments, *, name, fork=None):

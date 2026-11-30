@@ -9,7 +9,7 @@ from write_export import _fingerprint, _publish_json
 
 
 def audit():
-    root = Path.home() / '.cache/cuteafd/quantization/deepseek-v41-exl3-k325-fp4ple-v1'
+    root = Path.home() / 'Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-fp4ple-v1'
     base_state = root.parent / 'deepseek-v41-exl3-k325-v1/export-state/numbered-shards-v1'
     hf = Path(HF_HOME)
     output = hf / 'cuteafd-exports/DeepSeek-V4.1-EXL3-K3.25-FP4PLE-v1'

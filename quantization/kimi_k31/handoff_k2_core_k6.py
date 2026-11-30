@@ -26,12 +26,12 @@ from step5.core_k6.publish import _manifest_digest
 from kimi_k31.k2_core_k6.publish import _collect_local, _complete_plan
 from kimi_k31.k2_core_k6.recipe import TARGET_REPO
 
-BASE = Path.home() / ".cache/cuteafd/quantization/kimi-k31-k2-core-k6"
+BASE = Path.home() / "Developer/cuteafd/peerswarm.state/caches/quantization/kimi-k31-k2-core-k6"
 ROOT = BASE / "production"
 EXPORT = Path.home() / ".cache/huggingface/cuteafd-exports/Kimi-K3.1-Pro-EXL3-K2-Core-K6"
 LOCAL_HUB = Path.home() / ".cache/huggingface/cuteafd-local-hub"
 STAGE_PARENT = Path("/srv/sparknest/import-sources")
-BUILD_ROOT = Path.home() / ".cache/cuteafd/builds/kimi-k31-quant"
+BUILD_ROOT = Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/kimi-k31-quant"
 NAMESPACE = Path("/hf-home/hub")
 MANAGED = Path("/mnt/sparknest/hf-home/hub")
 REPO_NAME = "models--" + TARGET_REPO.replace("/", "--")

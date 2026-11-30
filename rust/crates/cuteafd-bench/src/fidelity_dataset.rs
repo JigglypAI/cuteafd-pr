@@ -2107,9 +2107,10 @@ mod split_tests {
     #[test]
     fn staged_sets_load_with_their_own_counts() {
         // Locally staged Muse (B = 15) and Mistral (64) sets, when present.
-        for (path, b) in [("~/.cache/cuteafd/builds/fidelity-muse-mistral/muse/windows-v2.json", 15usize),
-                          ("~/.cache/cuteafd/builds/fidelity-muse-mistral/mistral/windows-v2.json", 12)] {
-            let path = PathBuf::from(path.replace('~', &std::env::var("HOME").unwrap_or_default()));
+        let Some(builds) = cuteafd_core::paths::builds_root() else { return };
+        for (path, b) in [("fidelity-muse-mistral/muse/windows-v2.json", 15usize),
+                          ("fidelity-muse-mistral/mistral/windows-v2.json", 12)] {
+            let path = builds.join(path);
             let Ok(bytes) = std::fs::read(&path) else { continue };
             let panel: Value = serde_json::from_slice(&bytes).unwrap();
             let mut reference = layout(&[]);

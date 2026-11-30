@@ -55,7 +55,7 @@ def trees(tmp_path):
     git(root, 'worktree', 'add', '-b', 'work/recent', str(recent))
     paths['recent'] = recent
     home = tmp_path / 'home'
-    pid_dir = home / '.cache/cuteafd/builds/pid'
+    pid_dir = home / 'Developer/cuteafd/peerswarm.state/caches/builds/pid'
     pid_dir.mkdir(parents=True)
     (pid_dir / 'worker.pid').write_text(str(os.getpid()))
     orphan = home / 'Developer/cuteafd-orphan'

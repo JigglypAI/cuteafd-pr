@@ -56,7 +56,7 @@ limits are 425 W per card except FP8 C1's transient GPU0 435-445 W / GPU1
 observations, not a repeat campaign. Incidental timings from the quality
 launches are excluded because those runs experienced host page reclaim.
 
-Receipts are retained under `~/.cache/cuteafd/builds/v5x-muse-kv-quality-max/`,
+Receipts are retained under `peerswarm.state/caches/builds/v5x-muse-kv-quality-max/`,
 `v5x-muse-kv-quality-min/` and `v5x-muse-kv-perf-max/`. Min-card speed and 64K
 prefill were deliberately not run after the paired quality default gate failed.
 

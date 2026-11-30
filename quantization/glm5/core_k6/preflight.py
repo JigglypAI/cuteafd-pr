@@ -33,7 +33,7 @@ def require_local_source(host):
 
 
 def qualified(fork_commit,*,audit=False):
-    root=Path.home()/".cache/cuteafd/builds/glm53-core-k6"
+    root=Path.home()/"Developer/cuteafd/peerswarm.state/caches/builds/glm53-core-k6"
     report=json.loads((root/"native-probe.json").read_text())
     identity=report["identity"]
     if (report.get("status")!="passed" or identity.get("fork_commit")!=fork_commit

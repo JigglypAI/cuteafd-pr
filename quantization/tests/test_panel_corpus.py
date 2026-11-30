@@ -2,7 +2,7 @@
 
 All multi-turn samples and tokenizers are read directly from disk (never inline
 fixture transcripts):
-- Raw traces: ``~/.cache/cuteafd/builds/long-context-bank/raw_traces/*.json``
+- Raw traces: ``~/Developer/cuteafd/peerswarm.state/caches/builds/long-context-bank/raw_traces/*.json``
 - Real checkpoints: local HF hub cache (Hy4, GLM 5.3, Kimi K3.1)
 - Panels: local HF hub cache (``wrldsuksgo2mars/agentic-quant-panel-v3`` and
   ``wrldsuksgo2mars/agentic-quant-panel-v2``)
@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import panel_corpus as pc
 from hy4_flash import prepare_corpus as hy4_flash_corpus
 
-RAW_TRACES_DIR = Path.home() / ".cache/cuteafd/builds/long-context-bank/raw_traces"
+RAW_TRACES_DIR = Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/long-context-bank/raw_traces"
 
 
 def _hf_hub_dir() -> Path:

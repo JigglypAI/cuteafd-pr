@@ -649,6 +649,11 @@ fn expand(path: &str) -> PathBuf {
     }
 }
 
+/// The flock fallback's lock directory (and its `hwq/` fair queue): the cache root.
+fn flock_dir() -> Result<PathBuf> {
+    cuteafd_core::paths::cache_root().context("CuteAFD cache root unavailable (HOME unset)")
+}
+
 /// KEY=VALUE lines of a config file.
 fn read_config(path: &Path) -> Result<HashMap<String, String>> {
     let text = std::fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
@@ -1023,7 +1028,7 @@ impl Locks {
             .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse().ok())).unwrap_or(21600u64);
         let ps = self.ps.clone();
         self.take_in(names, wait, wait_secs, cancelled, ps.as_ref(),
-            &expand("~/.cache/cuteafd"), &parent_locks())
+            &flock_dir()?, &parent_locks())
     }
 
     fn take_in(

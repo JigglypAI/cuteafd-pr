@@ -2,8 +2,9 @@
 # Start one detached phase on this boot. Arguments after the phase go to Python.
 set -euo pipefail
 repo="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+source "$repo/scripts/lib/peerswarm.sh"
 run="$HOME/Developer/quantization-runs/ernie55-flash-k4-mc"
-build="$HOME/.cache/cuteafd/builds/ernie55-flash-k4-mc"
+build="$(cuteafd_cache_root)/builds/ernie55-flash-k4-mc"
 phase="${1:?usage: launch.sh build|preflight|pilot|production PYTHON-ARGUMENT...}"
 shift
 case "$phase" in

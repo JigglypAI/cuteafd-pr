@@ -185,7 +185,7 @@ def test_launch_uses_transient_unit_without_daemon_reload(tmp_path, monkeypatch,
         return json.dumps(dict(home=str(tmp_path), uid=1234, gid=2345, user="tj"))
     monkeypatch.setattr(launch, "output", fake_output)
     monkeypatch.setattr(launch.subprocess, "run", lambda command, **kw: commands.append(command))
-    build = tmp_path / ".cache/cuteafd/builds/mc-glmf"
+    build = tmp_path / "Developer/cuteafd/peerswarm.state/caches/builds/mc-glmf"
     arguments = ["--core-only", "--core-bits", "8", "--host", "moa", "--source-snapshot",
                  "/mnt/sparknest/source", "--tokens", str(build / "tokens"), "--root", str(build / "state"),
                  "--export", str(build / "export"), "--resume", "--remote-source-root", "/staged/source"]
@@ -213,7 +213,7 @@ def test_oversized_or_uncapped_memory_override_refused(tmp_path, monkeypatch, ca
 
 
 def test_validate_remote_refuses_output_escape_and_non_sparknest_source(tmp_path, monkeypatch):
-    build = tmp_path / ".cache/cuteafd/builds/mc-glmf"
+    build = tmp_path / "Developer/cuteafd/peerswarm.state/caches/builds/mc-glmf"
     source = tmp_path / "source"
     (source / ".git").mkdir(parents=True)
     monkeypatch.setattr(launch.Path, "home", lambda: tmp_path)
@@ -234,7 +234,7 @@ def test_validate_remote_refuses_output_escape_and_non_sparknest_source(tmp_path
 
 
 def test_execute_requires_real_enclosing_flock(tmp_path, monkeypatch):
-    directory = tmp_path / '.cache/cuteafd'
+    directory = tmp_path / 'Developer/cuteafd/peerswarm.state/caches'
     directory.mkdir(parents=True)
     monkeypatch.setattr(launch.Path, 'home', lambda: tmp_path)
     monkeypatch.delenv('CUTEAFD_HW_LOCKS_HELD', raising=False)
@@ -270,7 +270,7 @@ def test_preflight_accepts_corpus_directory_not_file(tmp_path, monkeypatch):
     (source / '.git').mkdir(parents=True)
     snapshot = tmp_path / 'snapshot'
     snapshot.mkdir()
-    build = tmp_path / '.cache/cuteafd/builds/mc-glmf'
+    build = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds/mc-glmf'
     tokens = build / 'tokens'
     tokens.mkdir(parents=True)
     monkeypatch.setattr(launch.Path, 'home', lambda: tmp_path)
@@ -534,7 +534,7 @@ def test_seed_protocol_preflights_and_releases_every_exit(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize('host', ['kakapo', 'cassowary'])
 def test_seed_execute_requires_own_counting_slot_without_export_lock(tmp_path, monkeypatch, host):
-    directory = tmp_path / '.cache/cuteafd'
+    directory = tmp_path / 'Developer/cuteafd/peerswarm.state/caches'
     directory.mkdir(parents=True)
     lease = tmp_path / 'lease'
     lease.mkdir()

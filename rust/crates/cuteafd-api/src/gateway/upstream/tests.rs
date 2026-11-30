@@ -218,7 +218,7 @@ async fn capture_scratch_fixtures() {
             for (key,value) in patch { if value.is_object() && target.get(key).is_some_and(Value::is_object) { merge(target.get_mut(key).unwrap(),value); } else { target.insert(key.clone(),value.clone()); } }
         }
     }
-    let cases:Vec<Value> = serde_json::from_slice(&std::fs::read("/home/tj/.cache/cuteafd/builds/api-gateway/scratch/upstream-cases.json").unwrap()).unwrap();
+    let cases:Vec<Value> = serde_json::from_slice(&std::fs::read(cuteafd_core::paths::builds_root().unwrap().join("api-gateway/scratch/upstream-cases.json")).unwrap()).unwrap();
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gateway/upstream");
     std::fs::create_dir_all(&directory).unwrap();
     let sanitizer = Sanitizer::from_env([]);

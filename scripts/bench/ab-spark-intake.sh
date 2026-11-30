@@ -21,7 +21,7 @@
 # the arm order. v41 runs scripts/bench/bench-ab.py between the two clones (its
 # decode path, V41Tp4RocePending::receive_owned, is untouched by this change).
 #
-# Environment: OUT (default ~/.cache/cuteafd/builds/intake-ab), BASE_REV,
+# Environment: OUT (default peerswarm.state/caches/builds/intake-ab), BASE_REV,
 # PRO_RANKS (6: TP6 over all six Sparks; 4 for TP4 on ostrich..kiwi),
 # NEW_REV, OVERLAY_FROM, SPARK_IMAGE, BUILD_GPU (0), ARMS (glmf/pro arm list),
 # V41_CONFIG (a working V4.1 cuteafd.config; its images are replaced),
@@ -29,7 +29,8 @@
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$repo/scripts/lib/cdi-gpus.sh"
-OUT="${OUT:-$HOME/.cache/cuteafd/builds/intake-ab}"
+source "$repo/scripts/lib/peerswarm.sh"
+OUT="${OUT:-$(cuteafd_cache_root)/builds/intake-ab}"
 OVERLAY_FROM="${OVERLAY_FROM:-ghcr.io/tpurtell/cuteafd-coordinator:p7}"
 SPARK_IMAGE="${SPARK_IMAGE:-ghcr.io/tpurtell/cuteafd-spark-expert:p7}"
 ARMS="${ARMS:-base host pinned gpu auto}"

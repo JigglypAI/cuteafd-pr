@@ -569,7 +569,7 @@ workflow: generate own text, build original-quality logits, convert, validate/se
 finalize using declared policy floors, review, publish and re-pin. No engine run.
 
 Branch `work/fidelity-v2` from `origin/work/p0`, worktree, no GPU until step 5. Follow
-AGENTS.md (builds under `~/.cache/cuteafd/builds/fidelity-v2`, locks around
+AGENTS.md (builds under `peerswarm.state/caches/builds/fidelity-v2`, locks around
 hardware runs, small commits, tables in commit messages).
 
 1. **Schema and scorer (host only).** `reference.rs`: schema 2 types, legacy

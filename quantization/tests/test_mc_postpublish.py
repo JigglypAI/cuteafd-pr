@@ -134,7 +134,7 @@ def test_cleanup_never_accepts_unverified_receipt(tmp_path):
 
 def test_cleanup_rejects_shared_stores_and_protected_roots(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
-    builds = tmp_path / '.cache/cuteafd/builds'
+    builds = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds'
     builds.mkdir(parents=True)
     receipt = dump(tmp_path / 'verify.json', dict(status='imported-hashes-and-readiness-verified', snapshot='/mnt/sparknest/model'))
     for root, protected in [(builds, []), (tmp_path / '.cache/cuteafd/instances', []), (builds / 'active', [builds / 'active/input'])]:
@@ -144,7 +144,7 @@ def test_cleanup_rejects_shared_stores_and_protected_roots(tmp_path, monkeypatch
 
 def test_cleanup_separates_retained_payload_and_last_links(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
-    root = tmp_path / '.cache/cuteafd/builds/owned'
+    root = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds/owned'
     root.mkdir(parents=True)
     (root / 'retained.safetensors').write_bytes(b'payload')
     os.link(root / 'retained.safetensors', tmp_path / 'sparknest-owned')
@@ -181,7 +181,7 @@ def test_dependency_check_rejects_referenced_roots(tmp_path):
 @pytest.mark.parametrize('change', ['status', 'roots', 'stale', 'input'])
 def test_cleanup_requires_matching_unchanged_dependency_proof(tmp_path, monkeypatch, change):
     monkeypatch.setattr(Path, 'home', lambda: tmp_path)
-    root = tmp_path / '.cache/cuteafd/builds/owned'
+    root = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds/owned'
     root.mkdir(parents=True)
     script = tmp_path / 'assembly.py'
     script.write_text('independent producer')

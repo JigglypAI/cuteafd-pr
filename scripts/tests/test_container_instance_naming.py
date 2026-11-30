@@ -13,6 +13,7 @@ host or process is contacted.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -22,6 +23,12 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 COMMON = ROOT / "scripts" / "lib" / "release-common.sh"
 STOP = ROOT / "stop.sh"
+# The pre-PeerSwarm root (cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT) and the canonical
+# root a HOME the checkout is not in resolves to (cuteafd_paths.REMOTE_CACHE_ROOT).
+_spec = importlib.util.spec_from_file_location("cuteafd_paths_naming", ROOT / "scripts/lib/cuteafd_paths.py")
+_paths = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_paths)
+LEGACY, CACHES = _paths.LEGACY_REMOTE_CACHE_ROOT, _paths.REMOTE_CACHE_ROOT
 
 DOCKER_STUB = """#!/usr/bin/env bash
 set -euo pipefail
@@ -207,7 +214,8 @@ def test_wip_launchers_use_recorded_container_and_layout():
         assert 'release_stage_wip_layout "$wip_coordinator_container"' in text
         assert '"$(release_wip_container spark-expert)"' in text
         assert 'docker cp "cuteafd-spark-expert-wip:' not in text
-        assert '$HOME/.cache/cuteafd/wip-run/$wip_slot' not in text
+        assert f'$HOME/{LEGACY}/wip-run' not in text
+        assert 'wip_layout="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"' in text
     text = (ROOT / "wip.sh").read_text()
     assert 'wip_builds_parent="$(cuteafd_cache_root)/builds"' in text
     assert 'state_dir="${WIP_ROOT:-$wip_builds_parent/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}"' in text
@@ -228,7 +236,7 @@ def test_wip_recreate_targets_only_resolved_instance_and_role(tmp_path, role, lo
     # implicit default; the pre-PeerSwarm tree beside it is never touched.
     spark_home = tmp_path / "spark-home"
     canonical = spark_home / "Developer/cuteafd/peerswarm.state/caches/builds/wip-own"
-    legacy = spark_home / ".cache/cuteafd/builds/wip-own"
+    legacy = spark_home / LEGACY / "builds/wip-own"
     for root in (state, canonical, legacy):
         for part in ["build", "output", "slots", "incoming", "run", "cache"]:
             (root / part).mkdir(parents=True)
@@ -349,7 +357,8 @@ def test_wip_refresh_containers_cli_and_mutual_exclusion(tmp_path):
     assert "--recreate and --refresh-containers cannot be combined" in both.stderr
 
 
-@pytest.mark.parametrize("root", ["/tmp/build", "/mnt/scratch/wip", "/home/tj/.cache/cuteafd/builds/../wrong", "/home/tj/.cache/cuteafd/builds"])
+@pytest.mark.parametrize("root", ["/tmp/build", "/mnt/scratch/wip", f"/home/tj/{CACHES}/builds/../wrong", f"/home/tj/{CACHES}/builds",
+                                  f"/home/tj/{LEGACY}/builds/wip"])
 def test_wip_root_rejects_paths_outside_build_cache(root):
     result = subprocess.run(["bash", "-c", f'source "{COMMON}"; WIP_ROOT="$1"; release_validate_wip_root', "_", root],
                             env=dict(os.environ, HOME="/home/tj"), capture_output=True, text=True)
@@ -357,18 +366,18 @@ def test_wip_root_rejects_paths_outside_build_cache(root):
     assert "WIP_ROOT" in result.stderr
 
 
-def test_wip_root_config_env_and_legacy_default(tmp_path):
+def test_wip_root_config_env_and_canonical_default(tmp_path):
     config = write_config(tmp_path / "cuteafd.config", None)
-    config.write_text(config.read_text() + "\nWIP_ROOT=" + str(tmp_path / ".cache/cuteafd/builds/configured/wip") + "\n")
+    config.write_text(config.read_text() + "\nWIP_ROOT=" + str(tmp_path / CACHES / "builds/configured/wip") + "\n")
     script = f'source "{COMMON}"; release_load_config "$1"; printf "%s" "$WIP_ROOT"'
-    for override in [None, str(tmp_path / ".cache/cuteafd/builds/environment/wip")]:
+    for override in [None, str(tmp_path / CACHES / "builds/environment/wip")]:
         env = dict(os.environ, HOME=str(tmp_path))
         env.pop("WIP_ROOT", None)
         if override is not None:
             env["WIP_ROOT"] = override
         result = subprocess.run(["bash", "-c", script, "_", str(config)], env=env, capture_output=True, text=True)
         assert result.returncode == 0, result.stderr
-        assert result.stdout == (override or str(tmp_path / ".cache/cuteafd/builds/configured/wip"))
+        assert result.stdout == (override or str(tmp_path / CACHES / "builds/configured/wip"))
     text = (ROOT / "wip.sh").read_text()
     assert 'python3 "$repo_root/scripts/build/assert-build-filesystem.py" "$WIP_ROOT"' in text
     assert 'args+=(-v "$wip_mount_root:/wip")' in text

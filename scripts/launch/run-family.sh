@@ -94,7 +94,7 @@ if ((${#cfg_overrides[@]})); then
 '; for key in $(printf '%s
 ' "${!cfg_overrides[@]}" | sort); do printf '%s=%s
 ' "$key" "${cfg_overrides[$key]}"; done)"
-  merged_dir="$HOME/.cache/cuteafd/run-config"
+  merged_dir="$(cuteafd_cache_root)/run-config"
   mkdir -p "$merged_dir"
   merged_path="$merged_dir/$(printf '%s
 ' "$merged" | sha256sum | cut -c1-16).config"
@@ -770,7 +770,7 @@ if [[ -n "$wip_slot" ]]; then
   # falls back to when no container (running or stopped) names its /wip mount.
   wip_remote_wip_root="$(release_remote_wip_root)" || exit 2
   wip_remote_root_default="$(release_remote_cache_root)/builds/$(release_remote_wip_rel)" || exit 2
-  wip_layout="$HOME/.cache/cuteafd/wip-run/$WIP_LAYOUT_SLOT"
+  wip_layout="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"
   release_ensure_dev_image "$COORDINATOR_DOCKER_INFERENCE"
   release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout"
   engine_commit="wip-$wip_slot-$(sha256sum "$wip_layout/lib/libcuteafd_native.so" | cut -c1-12)"
@@ -794,7 +794,7 @@ count_config_text="$(printf '%s=%s\n' TP2_DSPARK_EXPERTS "$TP2_DSPARK_EXPERTS" S
     host_key="SPARK_${rank}_HOST"
     printf '%s=%s\n' "$host_key" "${!host_key}"
   done)"
-count_config_dir="$HOME/.cache/cuteafd/run-config"
+count_config_dir="$(cuteafd_cache_root)/run-config"
 mkdir -p "$count_config_dir"
 count_config="$count_config_dir/plan-$(printf '%s\n' "$count_config_text" | sha256sum | cut -c1-16).config"
 printf '%s\n' "$count_config_text" >"$count_config.tmp.$$" && mv "$count_config.tmp.$$" "$count_config"
@@ -949,7 +949,7 @@ if find "$hf_home/$snapshot_rel" -xtype l -print -quit | grep -q .; then
   die "model snapshot has dangling links: $snapshot_rel"
 fi
 if [[ "$wip_slot" != __none__ ]]; then
-  layout="$HOME/.cache/cuteafd/wip-run/$wip_layout_slot"
+  layout="$cache_root/wip-run/$wip_layout_slot"
   rm -rf "$layout.tmp" && mkdir -p "$layout.tmp/raw"
   wip_cp "slots/$wip_slot/spark-expert/workspace/.cuteafd-wip/." "$layout.tmp/raw/" ||
     die "WIP slot $wip_slot has no spark-expert artifacts in $wip_spark_container or $wip_root_arg"
@@ -1261,7 +1261,7 @@ for i in "${spark_worker_ranks[@]}"; do
   # SPARK_MEMORY_CAP / SPARK_RESERVE: the worker's global memory flags, always
   # the last segment, behind their own sentinel.
   [[ -z "${spark_memory_args[*]-}" ]] || remote_args+=(--memory-args "${spark_memory_args[@]}")
-  release_ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); export -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args; HF_HOME=$(printf %q "$hf_home") CUTEAFD_SITE_HUB=$site_hub CUTEAFD_NAMESPACE_ROOT=$(printf %q "$namespace_root") bash -s -- $(printf '%q ' "${remote_args[@]}")" <<'REMOTE' &
+  release_ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); export -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args; HF_HOME=$(printf %q "$hf_home") CUTEAFD_SITE_HUB=$site_hub CUTEAFD_NAMESPACE_ROOT=$(printf %q "$namespace_root") CUTEAFD_REMOTE_CACHE_ROOT=$(release_remote_cache_root) bash -s -- $(printf '%q ' "${remote_args[@]}")" <<'REMOTE' &
 set -euo pipefail
 namespace_root="${CUTEAFD_NAMESPACE_ROOT:-/mnt/sparknest}"
 image="$1"; name="$2"; rank="$3"; budget="$4"; port="$5"; snapshot_rel="$6"; fingerprint="$7"; world="$8"
@@ -1280,7 +1280,8 @@ if [[ "$rank" == "${13:--1}" ]]; then
 fi
 wip_args=()
 if [[ "$wip_slot" != __none__ ]]; then
-  layout="$HOME/.cache/cuteafd/wip-run/$wip_layout_slot"
+  # This Spark's canonical cache root, expanded from its own $HOME by the ssh login shell.
+  layout="${CUTEAFD_REMOTE_CACHE_ROOT:?missing remote cache root}/wip-run/$wip_layout_slot"
   wip_args=(-v "$layout/bin:/opt/cuteafd/bin:ro" -v "$layout/lib:/opt/cuteafd/lib:ro"
     -v "$layout/share:/opt/cuteafd/share:ro"
     -v "$layout/source:/source:ro" -e PYTHONPATH=/source/third_party/sparkinfer
@@ -1553,7 +1554,7 @@ if [[ -n "$wip_slot" ]]; then
   wip_remote_root_default="$(release_remote_cache_root)/builds/$(release_remote_wip_rel)" || exit 2
   coordinator_image="$(get COORDINATOR_DOCKER_DEV cuteafd-coordinator-dev)"
   release_ensure_dev_image "$coordinator_image"
-  wip_layout="$HOME/.cache/cuteafd/wip-run/$WIP_LAYOUT_SLOT"
+  wip_layout="$(cuteafd_cache_root)/wip-run/$WIP_LAYOUT_SLOT"
   release_stage_wip_layout "$wip_coordinator_container" "$wip_slot" coordinator "$wip_layout"
   wip_mount_args=(-v "$wip_layout/bin:/opt/cuteafd/bin:ro" -v "$wip_layout/lib:/opt/cuteafd/lib:ro"
     -v "$wip_layout/share:/opt/cuteafd/share:ro"
@@ -1561,10 +1562,10 @@ if [[ -n "$wip_slot" ]]; then
     -e "PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so
     --entrypoint /opt/cuteafd/share/release-entrypoint.sh)
-  wip_worker_args="-v \$HOME/.cache/cuteafd/wip-run/$WIP_LAYOUT_SLOT/bin:/opt/cuteafd/bin:ro \
-    -v \$HOME/.cache/cuteafd/wip-run/$WIP_LAYOUT_SLOT/lib:/opt/cuteafd/lib:ro \
-    -v \$HOME/.cache/cuteafd/wip-run/$WIP_LAYOUT_SLOT/share:/opt/cuteafd/share:ro \
-    -v \$HOME/.cache/cuteafd/wip-run/$WIP_LAYOUT_SLOT/source:/source:ro -e PYTHONPATH=/source/third_party/sparkinfer \
+  wip_worker_args="-v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/bin:/opt/cuteafd/bin:ro \
+    -v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/lib:/opt/cuteafd/lib:ro \
+    -v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/share:/opt/cuteafd/share:ro \
+    -v $(release_remote_cache_root)/wip-run/$WIP_LAYOUT_SLOT/source:/source:ro -e PYTHONPATH=/source/third_party/sparkinfer \
     -e PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
 fi
@@ -3104,7 +3105,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
   [[ "$image" == */* && ( "$registry" == *.* || "$registry" == *:* || "$registry" == localhost ) ]] || { echo "missing local dev image $image" >&2; exit 1; }
   docker pull "$image"
 fi
-layout="$HOME/.cache/cuteafd/wip-run/$layout_slot" raw="$HOME/.cache/cuteafd/wip-run/$layout_slot.tmp/raw"
+layout="$cache_root/wip-run/$layout_slot" raw="$cache_root/wip-run/$layout_slot.tmp/raw"
 rm -rf "$layout.tmp" && mkdir -p "$raw" "$layout.tmp/bin" "$layout.tmp/lib" "$layout.tmp/share"
 wip_cp "slots/$slot/spark-expert/workspace/.cuteafd-wip/." "$raw/"
 wip_cp "slots/$slot/spark-expert/workspace/docker/release-entrypoint.sh" "$raw/"

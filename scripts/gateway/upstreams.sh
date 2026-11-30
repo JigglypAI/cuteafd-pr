@@ -6,7 +6,8 @@
 set -euo pipefail
 provider=${1:?provider required}; shift
 if [[ $provider != openrouter-mimo ]]; then
-    . "$HOME/.cache/cuteafd/builds/api-gateway/secrets.sh"
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/lib/peerswarm.sh"
+    . "$(cuteafd_cache_root)/builds/api-gateway/secrets.sh"
 fi
 model=${1:-}; [[ $# -eq 0 ]] || shift
 export CUTEAFD_TEST_PROVIDER=$provider

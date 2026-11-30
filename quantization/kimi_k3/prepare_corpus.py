@@ -42,7 +42,7 @@ CONTRACT = dict(renderer="checkpoint-segmented-chat-v1", thinking=True,
                 thinking_effort="max", add_generation_prompt=True,
                 batch_size=1, padding=False, truncation=False, sorting=False,
                 packing=False, attention_mask="all-ones")
-DEFAULT_CORPUS = Path.home() / ".cache/cuteafd/quantization/kimi-k3-exl3-k2/corpus"
+DEFAULT_CORPUS = Path.home() / "Developer/cuteafd/peerswarm.state/caches/quantization/kimi-k3-exl3-k2/corpus"
 K31_REPO = "moonshotai/Kimi-K3.1-Pro"
 K31_REVISION = "6d0a0202956796543364d666ab19c6ad1a494ee1"
 

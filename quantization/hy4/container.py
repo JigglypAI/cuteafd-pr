@@ -5,4 +5,4 @@ from hy4_flash.container import main
 
 if __name__ == "__main__":
     raise SystemExit(main(family="hy4", task=Path.home() / "Developer/quantization-runs/hy4-k4-mc",
-                         build=Path.home() / ".cache/cuteafd/builds/hy4-k4-mc"))
+                         build=Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/hy4-k4-mc"))

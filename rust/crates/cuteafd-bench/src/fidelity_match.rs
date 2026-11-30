@@ -705,7 +705,7 @@ mod tests {
     fn live_release_models_and_precision_sanity() {
         let hub = Path::new("/mnt/sparknest/hf-home/hub");
         let inventory: serde_json::Value = serde_json::from_slice(&std::fs::read(
-            "/home/tj/.cache/cuteafd/builds/release-v2-rc2/kit/models.json").unwrap()).unwrap();
+            cuteafd_core::paths::builds_root().unwrap().join("release-v2-rc2/kit/models.json")).unwrap()).unwrap();
         for (label, entry) in inventory.as_object().unwrap() {
             let model = entry["settings"]["MODEL_ID"].as_str().unwrap();
             let snapshot = entry["settings"]["MODEL_REVISION"].as_str().map(|revision|

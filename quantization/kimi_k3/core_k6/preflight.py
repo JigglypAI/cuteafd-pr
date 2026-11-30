@@ -36,13 +36,13 @@ def main():
     helper = runpy.run_path(str(REPO / "scripts/build/verify-sparkinfer-source.py"))
     if actual != lock["revision"] or helper["source_tree_sha256"](REPO / "third_party/gptqmodel") != lock["source_tree_sha256"]:
         raise RuntimeError("GPTQModel differs from its committed source lock")
-    qualification = json.loads((Path.home() / ".cache/cuteafd/builds/kimi-core-k6/qualification.json").read_text())
+    qualification = json.loads((Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/kimi-core-k6/qualification.json").read_text())
     if (qualification["gptqmodel_commit"] != actual
             or qualification["source_tree_sha256"] != lock["source_tree_sha256"]
             or qualification["native_report"]["status"] != "passed"):
         raise RuntimeError("this GPTQModel source has not passed target GPU qualification")
     subprocess.run([str(REPO / ".venv/bin/python"), str(REPO / "scripts/build/assert-build-filesystem.py"),
-        str(Path.home() / ".cache/cuteafd/builds/kimi-k3/exllamav3")], check=True)
+        str(Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/kimi-k3/exllamav3")], check=True)
     subprocess.run(["docker", "image", "inspect", IMAGE], check=True, stdout=subprocess.DEVNULL)
     devices = subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], text=True).strip().splitlines()
     if len(devices) != 1 or "RTX PRO 6000" not in devices[0] or int(devices[0].rsplit(",",1)[1].strip()) < 96000:

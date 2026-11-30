@@ -569,7 +569,7 @@ def test_cleanup_retains_receipts_before_removing_any_payload(tmp_path, monkeypa
     (activation / 'layer-000').mkdir(parents=True)
     taps = root / 'production/target-taps'
     (taps / 'layer-000').mkdir(parents=True)
-    build = tmp_path / '.cache/cuteafd/builds/inkling2-test'
+    build = tmp_path / 'Developer/cuteafd/peerswarm.state/caches/builds/inkling2-test'
     (build / 'release-staging').mkdir(parents=True)
     monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
     kept = {

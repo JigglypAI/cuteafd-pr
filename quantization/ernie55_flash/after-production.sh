@@ -26,7 +26,7 @@ from pathlib import Path
 import sys
 run = Path(sys.argv[1])
 request = dict(intermediates=[str(run / "production/stages")],
-               build_root=str(Path.home() / ".cache/cuteafd/builds/ernie55-flash-k4-mc"))
+               build_root=str(Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/ernie55-flash-k4-mc"))
 path = run / "cleanup-request.json"
 temp = path.with_suffix(".tmp")
 temp.write_text(json.dumps(request) + "\n")

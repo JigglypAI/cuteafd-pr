@@ -11,14 +11,14 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'quantization'))
 from kimi_k3.core_k6.container import IMAGE, command as shared_command
 
-RUNTIME = Path.home() / '.cache/cuteafd/quantization/kimi-k31-k2-core-k6/environment/bin/python'
+RUNTIME = Path.home() / 'Developer/cuteafd/peerswarm.state/caches/quantization/kimi-k31-k2-core-k6/environment/bin/python'
 
 
 def command(arguments, *, name, memory_gib=88):
     result = shared_command(arguments, name=name, memory_gib=memory_gib,
-        build_root=Path.home() / '.cache/cuteafd/builds/kimi-k31-quant/exllamav3')
+        build_root=Path.home() / 'Developer/cuteafd/peerswarm.state/caches/builds/kimi-k31-quant/exllamav3')
     result[result.index('--entrypoint') + 1] = str(RUNTIME)
-    cache = Path.home() / '.cache/cuteafd/quantization/kimi-k31-k2-core-k6/kernel-cache'
+    cache = Path.home() / 'Developer/cuteafd/peerswarm.state/caches/quantization/kimi-k31-k2-core-k6/kernel-cache'
     cache.mkdir(parents=True, exist_ok=True)
     environment = dict(USER=os.environ.get('USER', 'tj'), LOGNAME=os.environ.get('LOGNAME', 'tj'),
         USE_HUB_KERNELS='0', TRANSFORMERS_OFFLINE='1', HF_HUB_OFFLINE='1',

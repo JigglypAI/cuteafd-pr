@@ -9,7 +9,7 @@
 # Run it from a MANAGED background job (the harness job manager), not from a
 # detached `nohup`:
 #   ./scripts/build/release/run-release-build.sh --config cuteafd.build-v11.config \
-#     --source /home/tj/.cache/cuteafd/builds/v11-release-clone \
+#     --source /home/tj/Developer/cuteafd/peerswarm.state/caches/builds/v11-release-clone \
 #     --evidence runs/v11-release/build
 #
 # A single `git worktree` cannot host the coordinator build leg: build.sh bind

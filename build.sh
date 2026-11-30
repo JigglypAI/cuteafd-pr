@@ -35,7 +35,7 @@ CUTEAFD_RELEASE_SPARK_TP_ROLES adds extra roles; --scope selects a smaller
 family/card set or explicit for a raw-knob experimental build.
 --dry-run validates the configuration, host set and role plan without touching
 Docker, SSH, submodules, hardware locks or any image.
-The build takes ~/.cache/cuteafd/build.lock for its whole run, so two release
+The build takes the exclusive peerswarm build lock for its whole run, so two release
 builds serialize; CUTEAFD_RELEASE_LOCK_TIMEOUT_SECONDS bounds that wait
 (default 1200). It never takes sparks.lock or gpu1.lock, and it never touches
 a GPU: both coordinator (SM120) and Spark (SM121) AOT exports run CPU-only

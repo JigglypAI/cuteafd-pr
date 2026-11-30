@@ -7,12 +7,16 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import cuteafd_paths  # noqa: E402
 
 PANELS = ["Flow over time", "Latency", "Prefix cache", "What the cache buys",
           "Speculation", "Clients / protocols / models", "Sessions", "Full log",
@@ -149,7 +153,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--path", default="/usage")
     parser.add_argument("--expect", action="append", help="Override default usage panel headings")
-    parser.add_argument("--temp-dir", type=Path, default=Path.home() / ".cache/cuteafd/builds/full-log/browser")
+    parser.add_argument("--temp-dir", type=Path, default=cuteafd_paths.builds_root() / "full-log/browser")
     args = parser.parse_args()
     # Keep disposable Chrome profiles off the checkout.
     args.temp_dir.mkdir(parents=True, exist_ok=True)

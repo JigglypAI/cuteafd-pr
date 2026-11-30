@@ -54,9 +54,9 @@ def main(argv=None):
     parser.add_argument('--qualification-only', action='store_true')
     parser.add_argument('--publication-only', action='store_true')
     parser.add_argument('--qualification-report', type=Path, default=Path.home() /
-        '.cache/cuteafd/quantization/kimi-k31-k2-core-k6/pilot/qualification.json')
+        'Developer/cuteafd/peerswarm.state/caches/quantization/kimi-k31-k2-core-k6/pilot/qualification.json')
     parser.add_argument('--python', type=Path, default=Path.home() /
-        '.cache/cuteafd/quantization/kimi-k31-k2-core-k6/environment/bin/python')
+        'Developer/cuteafd/peerswarm.state/caches/quantization/kimi-k31-k2-core-k6/environment/bin/python')
     parser.add_argument('arguments', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     if socket.gethostname().lower() != 'maxq':

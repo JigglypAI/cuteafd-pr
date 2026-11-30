@@ -295,7 +295,7 @@ class TestBuildRootWiring:
         assert len(invocations) == 1
 
     def test_remote_leg_guards_on_the_seed_host_through_release_ssh(self, tmp_path):
-        root = "/home/spark/.cache/cuteafd-builds/task-1/build-root"
+        root = "/home/spark/Developer/cuteafd/peerswarm.state/caches/builds/task-1/build-root"
         result, invocations = _run(
             f"{transport_block()}\nrelease_prepare_build_root seed /home/spark/src",
             tmp_path,

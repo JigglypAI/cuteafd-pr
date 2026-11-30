@@ -106,7 +106,7 @@ def test_deployment_preserves_release_container_commands(
                 "CUTEAFD_NATIVE_LIB": "/opt/cuteafd/lib/libcuteafd_native.so",
             }.items():
                 assert before["env"].pop(name) == value
-            root = f"<root>/hosts/{old['host']}/.cache/cuteafd/wip-run/gate/serve-default"
+            root = f"<root>/hosts/{old['host']}/Developer/cuteafd/peerswarm.state/caches/wip-run/gate/serve-default"
             for source, destination in (("bin", "/opt/cuteafd/bin"), ("lib", "/opt/cuteafd/lib"),
                                         ("share", "/opt/cuteafd/share"), ("source", "/source")):
                 before["mounts"].remove(f"{root}/{source}:{destination}:ro")

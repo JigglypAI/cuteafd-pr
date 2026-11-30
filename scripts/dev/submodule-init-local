@@ -7,7 +7,7 @@
 # Every submodule in .gitmodules is cloned from a bare mirror kept per path in a
 # shared object store, so a fresh worktree copies objects from the local
 # filesystem. The mirror lives at
-#   ${CUTEAFD_GIT_MIRRORS:-$HOME/.cache/cuteafd/git-mirrors}/<path>.git
+#   ${CUTEAFD_GIT_MIRRORS:-<cache root>/git-mirrors}/<path>.git (peerswarm.state/caches)
 # with slashes in the submodule path replaced by '-'. It is created with
 # `git clone --mirror <upstream url>` when missing and fetched only when the
 # pinned commit is not already in it. Nested submodules are handled the same way.
@@ -38,10 +38,8 @@ elif [ -f "$root/scripts/lib/peerswarm.sh" ]; then
   # shellcheck source=scripts/lib/peerswarm.sh
   source "$root/scripts/lib/peerswarm.sh"
   mirrors="$(cuteafd_cache_root)/git-mirrors"
-elif [ -f "$root/peerswarm.toml" ]; then
-  mirrors="$root/peerswarm.state/caches/git-mirrors"
 else
-  mirrors="$HOME/.cache/cuteafd/git-mirrors"
+  mirrors="$HOME/Developer/cuteafd/peerswarm.state/caches/git-mirrors"
 fi
 store_ready=0
 if [ "$mirrors" = off ]; then

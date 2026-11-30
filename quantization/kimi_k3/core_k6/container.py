@@ -19,7 +19,7 @@ def command(arguments, *, name, fork=None, memory_gib=None, build_root=None):
         TORCH_ALLOW_TF32_CUBLAS_OVERRIDE="0", CC="/usr/bin/gcc", CXX="/usr/bin/g++",
         MAX_JOBS="4", OMP_NUM_THREADS="8", MKL_NUM_THREADS="8", OPENBLAS_NUM_THREADS="8",
         FLA_DISABLE_TENSOR_CACHE="1", PYTORCH_ALLOC_CONF="expandable_segments:True",
-        GPTQMODEL_EXLLAMAV3_BUILD_ROOT=str(home/".cache/cuteafd/builds/kimi-k3/exllamav3"),
+        GPTQMODEL_EXLLAMAV3_BUILD_ROOT=str(home/"Developer/cuteafd/peerswarm.state/caches/builds/kimi-k3/exllamav3"),
         LD_LIBRARY_PATH=str(REPO/".venv/lib/python3.12/site-packages/torch/lib")+":/usr/local/cuda-13.4/lib64")
     if build_root:
         environment["GPTQMODEL_EXLLAMAV3_BUILD_ROOT"] = str(Path(build_root).resolve())

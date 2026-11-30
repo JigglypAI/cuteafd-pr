@@ -25,8 +25,8 @@ BASE_COMMIT = 'cfd4ca1d1934a8e81dd2d7515598d4ce288e8b88'
 REPO = 'wrldsuksgo2mars/DeepSeek-V4.1-EXL3-K3.25-FP4PLE-v1'
 HF = Path(HF_HOME)
 BASE = HF / 'cuteafd-exports/DeepSeek-V4.1-EXL3-K3.25-v1-numbered'
-BASE_STATE = Path.home() / '.cache/cuteafd/quantization/deepseek-v41-exl3-k325-v1/export-state/numbered-shards-v1'
-ROOT = Path.home() / '.cache/cuteafd/quantization/deepseek-v41-exl3-k325-fp4ple-v1'
+BASE_STATE = Path.home() / 'Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-v1/export-state/numbered-shards-v1'
+ROOT = Path.home() / 'Developer/cuteafd/peerswarm.state/caches/quantization/deepseek-v41-exl3-k325-fp4ple-v1'
 OUTPUT = HF / 'cuteafd-exports/DeepSeek-V4.1-EXL3-K3.25-FP4PLE-v1'
 CHUNK_ROWS = 262144  # 64 MiB source weights; total chunk storage < 128 MiB.
 

@@ -3,8 +3,9 @@
 set -euo pipefail
 
 task_root="$HOME/Developer/quantization-runs/hy4-k4-mc"
-build_root="$HOME/.cache/cuteafd/builds/hy4-k4-mc"
 repo_root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+source "$repo_root/scripts/lib/peerswarm.sh"
+build_root="$(cuteafd_cache_root)/builds/hy4-k4-mc"
 reference="$build_root/transformers-reference"
 baseline=2f1bc5e321b9a736200a590d6e7743ccdeb60772
 rope_fix=bd5b6b6d979cd22a7d237d9e84b88d212b08a545

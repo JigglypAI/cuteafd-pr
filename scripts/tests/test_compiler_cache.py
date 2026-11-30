@@ -602,3 +602,60 @@ def test_docker_helpers_mount_canonical_cache_roots(tmp_path):
     assert "SCCACHE_DIR=/opt/cuteafd-sccache-cache" in result.stdout
     plan = (ROOT / "scripts/build/build-cache-plan.py").read_text()
     assert "root / 'kache'" in plan and "root / 'sccache'" in plan
+
+
+@pytest.mark.parametrize("status", [0, 3])
+def test_cache_off_dev_shell_removes_its_cold_tree_on_exit(tmp_path, status):
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    seen = tmp_path / "seen"
+    docker = binary / "docker"
+    docker.write_text(f'#!/bin/sh\n[ "$1" = run ] || exit 0\nls -d "{tmp_path}"/target/cache/cold-* > "{seen}"\nexit {status}\n')
+    docker.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CUTEAFD_KACHE")}
+    env.update(PATH=str(binary) + os.pathsep + env["PATH"], CUTEAFD_BUILD_CACHES="off",
+               CUTEAFD_DEV_TARGET_DIR=str(tmp_path / "target"))
+    result = subprocess.run(["bash", str(ROOT / "scripts/build/cuteafd-dev.sh"), "cpu", "--", "true"],
+                            env=env, text=True, capture_output=True)
+    assert result.returncode == status, result.stderr
+    (cold,) = seen.read_text().split()
+    assert Path(cold).name.startswith("cold-")
+    assert not Path(cold).exists() and (tmp_path / "target/cache").is_dir()
+
+
+def test_cache_off_dev_shell_forwards_a_stop_and_keeps_the_tree_until_docker_exits(tmp_path):
+    """A lease holder stops the dev shell by signal: docker must get it, and its
+    mounted cold tree must outlive the container."""
+    import signal
+    import time
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    started, log = tmp_path / "started", tmp_path / "log"
+    docker = binary / "docker"
+    docker.write_text(f'''#!/bin/sh
+[ "$1" = run ] || exit 0
+trap 'sleep 0.3; ls -d "{tmp_path}"/target/cache/cold-* >> "{log}"; exit 37' TERM
+echo $$ > "{started}"
+i=0; while [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done
+exit 0
+''')
+    docker.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CUTEAFD_KACHE")}
+    env.update(PATH=str(binary) + os.pathsep + env["PATH"], CUTEAFD_BUILD_CACHES="off",
+               CUTEAFD_DEV_TARGET_DIR=str(tmp_path / "target"))
+    shell = subprocess.Popen(["bash", str(ROOT / "scripts/build/cuteafd-dev.sh"), "cpu", "--", "true"],
+                             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 30
+        while not (started.exists() and started.read_text().strip()):
+            assert shell.poll() is None and time.monotonic() < deadline, "docker never started"
+            time.sleep(0.02)
+        shell.send_signal(signal.SIGTERM)
+        assert shell.wait(timeout=15) == 37  # docker's own status, after its handler ran
+    finally:
+        if shell.poll() is None:
+            shell.kill()
+        shell.stderr.close()
+    (cold,) = log.read_text().split()  # still mounted while docker was stopping
+    assert Path(cold).name.startswith("cold-") and not Path(cold).exists()
+    assert not Path(f"/proc/{int(started.read_text())}").exists()

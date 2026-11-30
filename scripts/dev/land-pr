@@ -395,21 +395,15 @@ def promote(hosts, targets):
 
 
 def remote_builds_for(host, override=None):
-    """The builds store on a remote host, resolved there from its own $HOME: its
-    canonical peerswarm.state/caches/builds once its checkout carries
-    peerswarm.toml, else its pre-PeerSwarm ~/.cache/cuteafd/builds. The checkout's
-    peerswarm.toml is the atomic cutover switch (Council #36 Phase E moves a host's
-    placement inputs before it appears); Phase F removes the legacy branch. A host
+    """The builds store on a remote host, its canonical peerswarm.state/caches/builds
+    resolved there from its own $HOME (uids and homes differ between hosts). A host
     that cannot answer is refused, never guessed from this host's home."""
     if override:
         return Path(override)
-    canonical = f'$HOME/{cuteafd_paths.REMOTE_CACHE_ROOT}'
-    legacy = f'$HOME/{cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT}'
     try:
         probe = subprocess.run(
             ['ssh', '-o', 'BatchMode=yes', host,
-             f'if [ -f "$HOME/{cuteafd_paths.REMOTE_CHECKOUT}/peerswarm.toml" ]; then '
-             f'printf "%s\\n" "{canonical}/builds"; else printf "%s\\n" "{legacy}/builds"; fi'],
+             f'printf "%s\\n" "$HOME/{cuteafd_paths.REMOTE_CACHE_ROOT}/builds"'],
             capture_output=True, text=True, timeout=30,
         )
     except subprocess.TimeoutExpired:

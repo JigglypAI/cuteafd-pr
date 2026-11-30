@@ -3,7 +3,8 @@
 if [[ -f "$(dirname "${BASH_SOURCE[0]}")/peerswarm.sh" ]]; then
   source "$(dirname "${BASH_SOURCE[0]}")/peerswarm.sh"
 else
-  cuteafd_cache_root() { printf '%s\n' "${CUTEAFD_CACHE_ROOT:-$HOME/.cache/cuteafd}"; }
+  # A staged copy without its checkout: the canonical root every host shares.
+  cuteafd_cache_root() { printf '%s\n' "${CUTEAFD_CACHE_ROOT:-$HOME/$(release_remote_cache_rel)}"; }
 fi
 
 RELEASE_COORDINATOR_CONTAINER_NAME=cuteafd-coordinator
@@ -224,17 +225,13 @@ release_validate_wip_instance() {
 release_validate_wip_root() {
   [[ -n "${WIP_ROOT:-}" ]] || return 0
   release_validate_path_setting WIP_ROOT "$WIP_ROOT"
-  local parent legacy_parent resolved
+  local parent resolved
   parent="$(cuteafd_cache_root)/builds"
-  legacy_parent="$HOME/.cache/cuteafd/builds"
   resolved="$(realpath -m "$WIP_ROOT")"
   if [[ "$WIP_ROOT" == "$parent/"* && "$resolved" == "$(realpath -m "$parent")/"* ]]; then
     return 0
   fi
-  if [[ "$WIP_ROOT" == "$legacy_parent/"* && "$resolved" == "$(realpath -m "$legacy_parent")/"* ]]; then
-    return 0
-  fi
-  release_die "WIP_ROOT must be under $parent/ (or $legacy_parent/)"
+  release_die "WIP_ROOT must be under $parent/"
 }
 
 release_wip_container() {
@@ -252,9 +249,6 @@ release_wip_slot_instance() {
   release_validate_wip_instance
   if [[ -n "${WIP_INSTANCE:-}" ]]; then
     metadata="$slots_dir/$WIP_INSTANCE/$slot.json"
-    [[ -f "$metadata" ]] || [[ ! -f "$HOME/.cache/cuteafd/wip-slots/$WIP_INSTANCE/$slot.json" ]] || metadata="$HOME/.cache/cuteafd/wip-slots/$WIP_INSTANCE/$slot.json"
-  else
-    [[ -f "$metadata" ]] || [[ ! -f "$HOME/.cache/cuteafd/wip-slots/$1.json" ]] || metadata="$HOME/.cache/cuteafd/wip-slots/$1.json"
   fi
   if [[ -f "$metadata" ]]; then
     recorded="$(python3 - "$metadata" "$slot" <<'PYMETA'
@@ -402,7 +396,7 @@ release_configure_ssh_transport() {
 # The canonical cache root on a Spark, build seed or maxq, relative to that host's
 # own $HOME: the same <checkout>/peerswarm.state/caches layout as raptor's
 # (scripts/lib/cuteafd_paths.py REMOTE_CACHE_ROOT is the Python twin). Every
-# remote default path derives from it; nothing new goes to ~/.cache/cuteafd.
+# remote default path derives from it.
 release_remote_cache_rel() {
   printf '%s\n' 'Developer/cuteafd/peerswarm.state/caches'
 }
@@ -427,8 +421,7 @@ release_remote_cache_path() {
 
 # release_remote_wip_rel: this instance's WIP root relative to <cache root>/builds,
 # the part every host shares. WIP_ROOT names <this host's cache root>/builds/<rel>
-# (or, until Phase F, the pre-PeerSwarm ~/.cache/cuteafd/builds/<rel> that
-# release_validate_wip_root still admits); on a Spark or seed the same <rel> sits
+# (as release_validate_wip_root admits); on a Spark or seed the same <rel> sits
 # under that host's own canonical root, whatever its HOME. Any other WIP_ROOT has
 # no remote counterpart and is refused. Unset, the default wip[-WIP_INSTANCE].
 # cuteafd_paths.py builds_rel is the Python twin.
@@ -438,12 +431,11 @@ release_remote_wip_rel() {
     return 0
   fi
   local parent
-  for parent in "$(cuteafd_cache_root)/builds" "$HOME/.cache/cuteafd/builds"; do
-    if [[ "$WIP_ROOT" == "$parent"/?* ]]; then
-      printf '%s\n' "${WIP_ROOT#"$parent"/}"
-      return 0
-    fi
-  done
+  parent="$(cuteafd_cache_root)/builds"
+  if [[ "$WIP_ROOT" == "$parent"/?* ]]; then
+    printf '%s\n' "${WIP_ROOT#"$parent"/}"
+    return 0
+  fi
   release_die "WIP_ROOT $WIP_ROOT is not under $(cuteafd_cache_root)/builds/, so it names no WIP root on a Spark or seed"
 }
 

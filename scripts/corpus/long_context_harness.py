@@ -6,7 +6,7 @@ Security, privacy, and provenance guarantees:
 - First-party OpenRouter routing is enforced via ``provider: {only: [...], allow_fallbacks: false}``
   and verified against ``response["provider"]``.
 - Model-generated code runs ONLY inside a dedicated per-case sandbox directory under
-  ``~/.cache/cuteafd/builds/long-context-bank/sandboxes/<case_id>`` executed via
+  ``~/Developer/cuteafd/peerswarm.state/caches/builds/long-context-bank/sandboxes/<case_id>`` executed via
   ``bwrap --unshare-all`` (no network, no host $HOME, no /mnt/sparknest).
 - Codex and Claude CLI drivers run inside ``bwrap`` with ephemeral per-case credential
   directories (``CODEX_HOME`` / ``CLAUDE_CONFIG_DIR``) containing ONLY the auth file

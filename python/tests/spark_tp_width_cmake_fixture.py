@@ -23,6 +23,14 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _cache_root() -> Path:
+    sys.path.insert(0, str(ROOT / "scripts/lib"))
+    import cuteafd_paths
+    return cuteafd_paths.cache_root(ROOT)
+
+
 CMAKE_FILE = ROOT / "native" / "cmake" / "families" / "deepseek_v41" / "v41_spark_tp_experts.cmake"
 
 DEFAULT_MAP = "1:192,16:192,80:192,256:192,1024:192,4096:192"
@@ -96,7 +104,7 @@ def run_width_override_scenario() -> dict:
     """
     base = Path(
         os.environ.get(
-            "CUTEAFD_WIDTH_TEST_TMPDIR", str(Path.home() / ".cache" / "cuteafd" / "tests")
+            "CUTEAFD_WIDTH_TEST_TMPDIR", str(_cache_root() / "tests")
         )
     )
     base.mkdir(parents=True, exist_ok=True)

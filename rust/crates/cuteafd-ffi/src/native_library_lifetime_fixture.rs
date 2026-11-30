@@ -46,7 +46,7 @@ impl Fixture {
         let allowed_roots = cuteafd_core::paths::allowed_build_roots();
         anyhow::ensure!(
             !allowed_roots.is_empty(),
-            "no existing safe CuteAFD builds root found (expected {} or ~/.cache/cuteafd/builds)",
+            "no existing safe CuteAFD builds root found (expected {})",
             cuteafd_core::paths::builds_root()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<unset>".to_string())

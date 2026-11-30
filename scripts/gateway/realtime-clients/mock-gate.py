@@ -4,7 +4,7 @@
 Use the scratch venv (openai==3.26.1, websockets==16.1.1,
 openai-agents[voice]==0.23.1, pipecat-ai[openai]==1.12.0).
 CUTEAFD_RT_NODE_ROOT="$SCRATCH/node" "$SCRATCH/venv/bin/python" mock-gate.py
---capture-dir "$HOME/.cache/cuteafd/builds/api-gateway/rtclients/captures"
+--capture-dir "$HOME/Developer/cuteafd/peerswarm.state/caches/builds/api-gateway/rtclients/captures"
 Runs Python GA+beta, Node WS/native, Agents JS/Python and Pipecat on loopback.
 Use --clients NAME... / --modes NAME... to select cases. Generates an
 isolated TLS CA with openssl for Node's wss-only SDK; never disables verification.

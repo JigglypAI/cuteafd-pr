@@ -433,7 +433,7 @@ serving. No launcher or precision default changes in this branch.
 
 Hugh Madden owns the follow-up ([issue #1](https://github.com/tpurtell/cuteafd/issues/1)).
 The reproducible local kit, provenance, final measurements and gate logs are
-indexed by `/home/tj/.cache/cuteafd/builds/glmf-split-fp8/STATUS.md`.
+indexed by `peerswarm.state/caches/builds/glmf-split-fp8/STATUS.md`.
 The existing 512-position top-k-plus-tail golden is a smoke check, not a
 full-vocabulary teacher KL comparison or a statistically precise top-1
 ranking (about 1.4 percentage-point standard error). The paired precision

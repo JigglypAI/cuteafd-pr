@@ -5,7 +5,8 @@ run=${GLMF_RUN_ROOT:?set the GLM Flash run directory}
 output=${GLMF_EXPORT_ROOT:?set the separate MC export directory}
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
-mirrors=${CUTEAFD_GIT_MIRRORS:-$HOME/.cache/cuteafd/git-mirrors}
+source "$repo/scripts/lib/peerswarm.sh"
+mirrors=${CUTEAFD_GIT_MIRRORS:-$(cuteafd_cache_root)/git-mirrors}
 hub=${HF_HOME:-/mnt/sparknest/hf-home}
 image=$(<"$run/image.id")
 mkdir -p "$output"

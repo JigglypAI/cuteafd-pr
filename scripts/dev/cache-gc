@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Delete idle build scratch under ~/.cache/cuteafd (run daily).
+"""Delete idle build scratch under the cache root (peerswarm.state/caches; run daily).
 
   scripts/dev/cache-gc [--days 7] [--dry-run] [--root DIR] [--no-docker-prune]
 
@@ -24,7 +24,7 @@ A candidate idle for at least --days is deleted unless any of these holds:
 - part of it cannot be read, or a directory in it is neither ours nor
   writable (a partial delete is worse than none).
 
-Holders of the ~/.cache/cuteafd/*.lock hardware and build locks are covered
+Holders of the <cache root>/*.lock hardware and build locks are covered
 by the process checks: the lock files carry no owner, but every process that
 holds one (and every child it runs) is scanned. Docker unreachable while the
 docker CLI exists aborts the run without deleting anything.

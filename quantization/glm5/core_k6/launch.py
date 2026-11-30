@@ -21,7 +21,7 @@ from kimi_k3.core_k6.launch import supervise
 def require_held_gpu_lock():
     if os.environ.get("CUTEAFD_HW_LOCKS_HELD")!="gpu1":
         raise ValueError("using a reservation requires the enclosing hwlock gpu1 lease")
-    directory=Path(os.environ.get("CUTEAFD_LOCK_DIR",Path.home()/".cache/cuteafd"))
+    directory=Path(os.environ.get("CUTEAFD_LOCK_DIR",Path.home()/"Developer/cuteafd/peerswarm.state/caches"))
     with (directory/"gpu1.lock").open("a") as guard:
         try:
             fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)

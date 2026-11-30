@@ -8,11 +8,16 @@
 //! 3. `<swarm root>/peerswarm.state/caches` when the checkout lives inside a
 //!    PeerSwarm repository under `$HOME` (nested peer/task worktrees share the
 //!    outermost repository's caches),
-//! 4. `$HOME/.cache/cuteafd`.
+//! 4. `$HOME/Developer/cuteafd/peerswarm.state/caches` ([`HOME_CACHE_ROOT`]), the
+//!    canonical layout every host shares.
 //!
 //! `builds_root` additionally honors `CUTEAFD_BUILD_ROOT` ahead of `cache_root/builds`.
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+
+/// The cache root relative to `$HOME` when no PeerSwarm repository under `$HOME`
+/// owns the checkout (`cuteafd_paths.REMOTE_CACHE_ROOT`).
+pub const HOME_CACHE_ROOT: &str = "Developer/cuteafd/peerswarm.state/caches";
 
 fn expand_tilde(raw: &OsStr, home: Option<&Path>) -> PathBuf {
     let path = PathBuf::from(raw);
@@ -77,7 +82,7 @@ pub fn cache_root_with(start: &Path, env_get: impl Fn(&str) -> Option<OsString>)
             return Some(root.join("peerswarm.state").join("caches"));
         }
     }
-    Some(home_resolved.join(".cache/cuteafd"))
+    Some(home_resolved.join(HOME_CACHE_ROOT))
 }
 
 /// Resolve the builds root from `start` and an environment lookup function.
@@ -226,16 +231,12 @@ pub fn allowed_build_roots_with(
     if let Some(canonical_builds) = builds_root_with(start, &env_get) {
         push_if_safe(canonical_builds);
     }
-    if let Some(home) = non_empty_env(&env_get, "HOME") {
-        push_if_safe(PathBuf::from(home).join(".cache/cuteafd/builds"));
-    }
     roots
 }
 
 /// Existing canonicalized build roots allowed to hold NVMe test fixtures:
 /// the resolved canonical `builds_root()` (e.g. `peerswarm.state/caches/builds`
-/// or explicit `CUTEAFD_BUILD_ROOT` / `CUTEAFD_CACHE_ROOT/builds`), plus the
-/// legacy `$HOME/.cache/cuteafd/builds` root when present. Any root failing
+/// or explicit `CUTEAFD_BUILD_ROOT` / `CUTEAFD_CACHE_ROOT/builds`). A root failing
 /// `assert_safe_build_filesystem` (e.g. `/mnt/scratch`, NTFS, read-only) is excluded.
 pub fn allowed_build_roots() -> Vec<PathBuf> {
     allowed_build_roots_with(
@@ -354,10 +355,10 @@ mod tests {
             PathBuf::from("/ps/caches/builds")
         );
 
-        // Relocating HOME outside the checkout isolates caches under $HOME/.cache/cuteafd.
+        // Relocating HOME outside the checkout isolates caches under that home's canonical root.
         assert_eq!(
             builds_root_with(&repo, env_from(&[("HOME", other_str)])).unwrap(),
-            other_home.canonicalize().unwrap().join(".cache/cuteafd/builds")
+            other_home.canonicalize().unwrap().join(HOME_CACHE_ROOT).join("builds")
         );
     }
 
@@ -365,7 +366,7 @@ mod tests {
     fn inner_worktree_under_relocated_home_does_not_override_outer_swarm_owner() {
         // Matches scripts/lib/cuteafd_paths.py: resolve outer swarm owner BEFORE checking HOME.
         // When HOME contains the inner task worktree but excludes its outer repo, the outer
-        // owner is outside HOME, so cache_root must fall back to $HOME/.cache/cuteafd.
+        // owner is outside HOME, so cache_root falls back to $HOME/HOME_CACHE_ROOT.
         let tmp = TestDir::new("outer-owner");
         let outer = tmp.path().join("outer");
         let relocated_home = outer.join("peerswarm.state/peers/agy");
@@ -381,7 +382,7 @@ mod tests {
         );
         assert_eq!(
             cache_root_with(&nested, env_from(&[("HOME", home_str)])).unwrap(),
-            relocated_home.canonicalize().unwrap().join(".cache/cuteafd")
+            relocated_home.canonicalize().unwrap().join(HOME_CACHE_ROOT)
         );
     }
 
@@ -420,13 +421,13 @@ mod tests {
     fn allowed_build_roots_excludes_explicit_unsafe_override() {
         let tmp = TestDir::new("unsafe-override");
         let home = tmp.path().join("home");
+        // A pre-PeerSwarm tree is never admitted, even when present and safe.
         let safe_legacy = home.join(".cache/cuteafd/builds");
         let unsafe_override = tmp.path().join("ntfs-builds");
         std::fs::create_dir_all(&safe_legacy).unwrap();
         std::fs::create_dir_all(&unsafe_override).unwrap();
 
         let unsafe_canon = unsafe_override.canonicalize().unwrap();
-        let safe_canon = safe_legacy.canonicalize().unwrap();
         let mountinfo = format!(
             "45 1 0:35 / / rw - btrfs /dev/nvme0n1p1 rw\n\
              280 45 8:6 / {} rw - ntfs3 /dev/sdb1 rw\n",
@@ -441,6 +442,6 @@ mod tests {
             |path| assert_safe_build_filesystem_with(path, mountinfo.as_bytes()),
         );
         assert!(!roots.contains(&unsafe_canon), "unsafe NTFS override must be excluded: {roots:?}");
-        assert_eq!(roots, vec![safe_canon]);
+        assert!(roots.is_empty(), "no fallback root may replace the refused override: {roots:?}");
     }
 }

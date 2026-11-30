@@ -9,7 +9,7 @@ import sys
 REPO = Path(__file__).resolve().parents[3]
 IMAGE = 'cuteafd-coordinator-dev:tc-aa74e55ca2130070'
 GPU_UUID = 'GPU-95f8f212-9131-df99-fd53-7535965197d7'
-BUILD = Path.home()/'.cache/cuteafd/builds/mistral-quant'
+BUILD = Path.home()/'Developer/cuteafd/peerswarm.state/caches/builds/mistral-quant'
 
 
 def command(arguments, *, name, cpu=False):

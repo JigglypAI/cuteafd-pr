@@ -45,12 +45,12 @@ With none of --cargo, --scripts, --benches the first two run. --benches runs
 the release host-cost bounds (BENCHES: the draft policy's round median at C16
 under CUTEAFD_POLICY_BENCH_MAX_US) as their own suite,
 recording each bench's medians. Everything lives under
-~/.cache/cuteafd/builds/NAME (asserted build filesystem): the Cargo target
+<cache root>/builds/NAME (peerswarm.state/caches; asserted build filesystem): the Cargo target
 (fresh target-cpu-gate-kache/plain directories), TMPDIR and
 pytest's basetemp. Submodules are initialized at their pinned commits first.
 Compiling (cargo test --no-run) holds a build slot (scripts/build/build-slot.sh,
 slot 0 is build.lock); running the tests holds none. Each suite has its own
-timeout. The python is the checkout's .venv, else ~/.cache/cuteafd/gate-venv,
+timeout. The python is the checkout's .venv, else <cache root>/gate-venv,
 else the main checkout's .venv, verified against scripts/dev/gate-requirements.txt.
 
 The verdict comes from the parsed test summaries, never from an exit code
@@ -233,15 +233,10 @@ def checked(cmd, **kwargs):
 
 
 def gate_venv_for(env=None):
-    """Shared host gate venv (under peerswarm.state/caches/gate-venv when in a PeerSwarm repo,
-    else ~/.cache/cuteafd/gate-venv); preferred over a main checkout's .venv so worktrees on maxq
-    never fall back to the quant venv."""
-    primary = cuteafd_paths.cache_root(REPO, env) / 'gate-venv'
-    if primary.exists():
-        return primary
-    home = Path((os.environ if env is None else env).get('HOME') or Path.home())
-    legacy = home / '.cache/cuteafd/gate-venv'
-    return legacy if legacy.exists() else primary
+    """Shared host gate venv (<cache root>/gate-venv, peerswarm.state/caches/gate-venv);
+    preferred over a main checkout's .venv so worktrees on maxq never fall back to the
+    quant venv."""
+    return cuteafd_paths.cache_root(REPO, env) / 'gate-venv'
 
 
 def parse_requirements(path=GATE_REQUIREMENTS):
@@ -291,7 +286,7 @@ def python_for(source):
     for candidate in candidates:
         if candidate.is_file():
             return check_venv(candidate)
-    raise SystemExit(f'cpu-gate: no .venv here, in ~/.cache/cuteafd/gate-venv, or in the main checkout '
+    raise SystemExit(f'cpu-gate: no .venv here, in {gate_venv_for()}, or in the main checkout '
                      f'(uv venv --python 3.12 .venv && uv pip sync --python .venv/bin/python {GATE_REQUIREMENTS}; see AGENTS.md)')
 
 
@@ -616,15 +611,12 @@ def scrub_lease_env(env):
 def compiler_cache_env(source, root, env):
     """Use the shipping fail-soft wrapper, with per-run config and local arch stores."""
     env = dict(env)
-    home = Path(env.get('HOME') or Path.home())
     env.setdefault('CARGO_HOME', str(persistent_cargo_home(env)))
     if env.get('CUTEAFD_BUILD_CACHES') == 'off':
         env, _ = scrub_compiler_cache_env(env)
         return env
     cache_dir = cuteafd_paths.cache_root(source, env)
     native = cache_dir / 'tools' / platform.machine() / 'kache'
-    if not native.is_file():
-        native = home / '.cache/cuteafd/tools' / platform.machine() / 'kache'
     env['CUTEAFD_KACHE'] = env.get('CUTEAFD_KACHE') or (str(native) if native.is_file() else '1')
     env.setdefault('CUTEAFD_KACHE_CACHE_DIR', str(cache_dir / 'kache'))
     # Reinitialize managed launchers: the inherited config/shims belong to the
@@ -1169,7 +1161,7 @@ def main():
                              'else min(half logical CPUs, twice the cap))')
     parser.add_argument('--full', action='store_true', help='include full-plan/cache and installed-checkpoint tests (required for releases)')
     parser.add_argument('--slow', action='store_true', help='also run explicit ignored CPU soaks (required at release cuts; never enables GPU tests)')
-    parser.add_argument('--task', required=True, help='build directory name under ~/.cache/cuteafd/builds')
+    parser.add_argument('--task', required=True, help='build directory name under <cache root>/builds')
     parser.add_argument('--cargo', nargs='?', const='', metavar='FILTER', help='Cargo suite, optionally a focused test filter (no gate lease)')
     parser.add_argument('--scripts', nargs='?', const='scripts/tests', metavar='TARGET', help='script suite, optionally a focused pytest path/node (no gate lease)')
     parser.add_argument('--benches', action='store_true', help='release host-cost bounds (BENCHES), recorded as their own suite')

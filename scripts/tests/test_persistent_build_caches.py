@@ -1,4 +1,5 @@
 """CPU-only Docker argv and filesystem-admission gates for persistent caches."""
+import importlib.util
 import json
 import os
 import re
@@ -11,6 +12,11 @@ ROOT = Path(__file__).resolve().parents[2]
 PLAN = ROOT / "scripts/build/build-cache-plan.py"
 # A Spark's canonical cache root under its own home (release_remote_cache_rel).
 REMOTE_CACHES = "Developer/cuteafd/peerswarm.state/caches"
+# The pre-PeerSwarm root; nothing may resolve there.
+_spec = importlib.util.spec_from_file_location("cuteafd_paths_legacy", ROOT / "scripts/lib/cuteafd_paths.py")
+_paths = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_paths)
+LEGACY = _paths.LEGACY_REMOTE_CACHE_ROOT
 # wip.sh's ensure_remote_container heredoc, run on the Spark.
 REMOTE_WIP_START = '"$(release_remote_cache_root)" "$kache_max_size" <<\'REMOTE\'\n'
 
@@ -65,14 +71,14 @@ def assert_plan(tokens, env, arch="x86_64", home="/container/home"):
     mounts = pairs(tokens, "--mount")
     assert any(mount.endswith(f",dst={home}") for mount in mounts)
     for name in ("registry", "git"):
-        assert f"type=bind,src={env['HOME']}/.cache/cuteafd/cargo-home/{arch}/{name},dst={home}/cargo/{name}" in mounts
+        assert f"type=bind,src={env['HOME']}/Developer/cuteafd/peerswarm.state/caches/cargo-home/{arch}/{name},dst={home}/cargo/{name}" in mounts
     for name, var in (("triton", "TRITON_CACHE_DIR"), ("torchinductor", "TORCHINDUCTOR_CACHE_DIR"),
                       ("torch-extensions", "TORCH_EXTENSIONS_DIR"), ("xdg", "XDG_CACHE_HOME"),
                       ("roce", "B12X_ROCE_CACHE_DIR")):
         assert any(f"/jit/abcd/{arch}/{name},dst={home}/{name}" in mount for mount in mounts)
         assert f"{var}={home}/{name}" in pairs(tokens, "-e")
     for name in ("kache", "sccache"):
-        assert f"type=bind,src={env['HOME']}/.cache/cuteafd/{name}/{arch},dst=/opt/cuteafd-{name}-cache/{arch}" in mounts
+        assert f"type=bind,src={env['HOME']}/{REMOTE_CACHES}/{name}/{arch},dst=/opt/cuteafd-{name}-cache/{arch}" in mounts
 
 
 @pytest.mark.parametrize("arch", ["x86_64", "aarch64"])
@@ -81,7 +87,7 @@ def test_architecture_cache_mounts_and_warm_state(tmp_path, arch):
     first = plan(tmp_path, env, arch)
     assert first.returncode == 0, first.stderr
     assert_plan(first.stdout.splitlines(), env, arch)
-    path = Path(env["HOME"]) / f".cache/cuteafd/jit/abcd/{arch}/triton"
+    path = Path(env["HOME"]) / f"Developer/cuteafd/peerswarm.state/caches/jit/abcd/{arch}/triton"
     (path / "cached").write_text("warm")
     second = plan(tmp_path, env, arch)
     assert f"build cache triton: warm {path}" in second.stderr
@@ -94,8 +100,8 @@ def test_off_ignores_all_explicit_compiler_cache_settings(tmp_path):
                CUTEAFD_KACHE_REMOTE="/remote")
     result = plan(tmp_path, env)
     assert result.returncode == 0, result.stderr
-    assert "/.cache/cuteafd/cargo-home" not in result.stdout
-    assert "/.cache/cuteafd/jit" not in result.stdout
+    assert "/Developer/cuteafd/peerswarm.state/caches/cargo-home" not in result.stdout
+    assert "/Developer/cuteafd/peerswarm.state/caches/jit" not in result.stdout
     assert "/opt/cuteafd-kache" not in result.stdout
     assert "CUTEAFD_SCCACHE_CUDA=1" not in result.stdout
     assert "CUTEAFD_KACHE_REMOTE=" in result.stdout
@@ -108,7 +114,7 @@ def test_unsafe_or_non_nvme_persistent_path_falls_back(tmp_path, kind, device):
     # A symlinked cache root must not bypass admission; its separate mount is unsafe.
     (tmp_path / "bin/findmnt").write_text(
         '#!/usr/bin/env python3\nimport json,sys\nfrom pathlib import Path\n'
-        f'cache=Path({env["HOME"]!r})/".cache/cuteafd"\n'
+        f'cache=Path({env["HOME"]!r})/{REMOTE_CACHES!r}\n'
         'persistent=any(Path(arg).is_relative_to(cache) for arg in sys.argv[1:])\n'
         f'kind={kind!r} if persistent else "ext4"\n'
         f'device={device!r} if persistent else "nvme0n1p2"\n'
@@ -116,13 +122,13 @@ def test_unsafe_or_non_nvme_persistent_path_falls_back(tmp_path, kind, device):
     # findmnt checks an existing parent, so create the candidates first.
     for name in ("cargo-home/x86_64/registry", "cargo-home/x86_64/git", "jit/abcd/x86_64",
                  "kache/x86_64", "sccache/x86_64"):
-        (Path(env["HOME"]) / ".cache/cuteafd" / name).mkdir(parents=True, exist_ok=True)
+        (Path(env["HOME"]) / REMOTE_CACHES / name).mkdir(parents=True, exist_ok=True)
     (tmp_path / "bin/lsblk").write_text('#!/bin/sh\nprintf "%s\\n" "$5"\n')
     result = plan(tmp_path, env)
     assert result.returncode == 0, result.stderr
     assert "warning:" in result.stderr and "using per-build directory" in result.stderr
     assert f"src={tmp_path}/build/cache/cargo-registry," in result.stdout
-    assert "src=" + env["HOME"] + "/.cache/cuteafd/" not in result.stdout
+    assert "src=" + env["HOME"] + "/" + REMOTE_CACHES + "/" not in result.stdout
 
 
 def test_dry_plan_has_no_side_effects(tmp_path):
@@ -199,7 +205,7 @@ def test_docker_mounts_reach_each_entrypoint(tmp_path, entry, enabled):
 def test_staged_spark_helpers_use_the_wip_hosts_cache_root(tmp_path, enabled):
     """The Spark leg runs the remote heredoc against only the helpers wip.sh stages
     (no checkout, no peerswarm.toml): every cache must follow the host's WIP root
-    under peerswarm.state/caches, and nothing may resolve to ~/.cache/cuteafd."""
+    under peerswarm.state/caches, and nothing may resolve to the pre-PeerSwarm root."""
     env = fixture(tmp_path)
     env["CUTEAFD_BUILD_CACHES"] = "on" if enabled else "off"
     env["HF_HOME"] = str(tmp_path / "hf")
@@ -226,7 +232,7 @@ def test_staged_spark_helpers_use_the_wip_hosts_cache_root(tmp_path, enabled):
     sources += [value.split(":", 1)[0] for value in pairs(argv, '-v') if value.endswith(":/wip")]
     assert sources and all(Path(source).is_relative_to(caches) for source in sources), sources
     assert bool([source for source in sources if "/cargo-home/" in source]) == enabled
-    assert not (home / ".cache/cuteafd").exists()
+    assert not (home / LEGACY).exists()
 
 
 def test_staged_spark_helpers_nested_wip_root_keeps_canonical_cache_root(tmp_path):
@@ -272,7 +278,7 @@ def test_staged_spark_helpers_nested_wip_root_keeps_canonical_cache_root(tmp_pat
         ("/home/agent/Developer/cuteafd/peerswarm.state/caches/builds/configured/wip",
          "/home/agent/Developer/cuteafd/peerswarm.state/caches/builds"),
         # wip.sh admits no other remote root, so nothing else is searched for reuse.
-        ("/home/agent/.cache/cuteafd/builds/configured/wip", None),
+        (f"/home/agent/{LEGACY}/builds/configured/wip", None),
         ("/home/agent/elsewhere/wip", None),
     ],
 )

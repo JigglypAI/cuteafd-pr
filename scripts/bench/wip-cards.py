@@ -1794,7 +1794,7 @@ def stop_memory_worker(job, host):
     slot = next(iter(job['entry']['run_args'][1:]), None)
     if not slot or '--wip' not in job['entry']['run_args']:
         raise ValueError('memory guard requires a WIP card with verifiable worker mounts')
-    layout = '/.cache/cuteafd/wip-run/' + (values.get('WIP_INSTANCE', '') + '/' if values.get('WIP_INSTANCE') else '')
+    layout = f'/{cuteafd_paths.REMOTE_CACHE_ROOT}/wip-run/' + (values.get('WIP_INSTANCE', '') + '/' if values.get('WIP_INSTANCE') else '')
     layout += slot + '/serve-' + values['INSTANCE'] + '/bin'
     name = 'cuteafd-spark-expert-' + host + '-' + values['EXPERT_PORT']
     program = '''import json,subprocess,sys
@@ -3262,7 +3262,8 @@ def host_root_sources(root, local):
     <home>/REMOTE_CACHE_ROOT/builds (where wip.sh puts it, cuteafd_paths.remote_wip_root),
     anchored at its home. The third value is the pre-PeerSwarm legacy root of the
     same name (cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT), read only to recognise and
-    retire roots and markers made before the move (Council #36 Phase F removes it)."""
+    retire roots and markers made before the move; some WIP roots' only owner
+    markers still sit there on raptor and the Sparks until Council #36 Phase E."""
     if local:
         found = cuteafd_paths.builds_anchor(root)
         if found is None:
@@ -3272,6 +3273,14 @@ def host_root_sources(root, local):
         here = f'pathlib.Path({cuteafd_paths.remote_wip_root(root)!r}).expanduser()'
         base = 'pathlib.Path.home()'
     return here, base, f'pathlib.Path.home()/{cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT + "/builds"!r}/{Path(root).name!r}'
+
+
+def host_cache_source(local):
+    """Python source for the cache root on the host running a cleanup script: raptor's
+    configured cache_root, else that host's canonical <home>/REMOTE_CACHE_ROOT."""
+    if local:
+        return f'pathlib.Path({str(cuteafd_paths.cache_root(REPO))!r})'
+    return f'pathlib.Path.home()/{cuteafd_paths.REMOTE_CACHE_ROOT!r}'
 
 
 # Shared by the cleanup and owner-marker scripts (no uppercase template tokens).
@@ -3350,18 +3359,23 @@ owner=OWNER
 instance=INSTANCE
 slot=SLOT
 names=NAMES
-runs=home/'.cache/cuteafd/wip-run'/instance
-slots=home/'.cache/cuteafd/wip-slots'/instance
+caches=CACHE_HERE
+runs=caches/'wip-run'/instance
+# Serve overlays staged before the PeerSwarm move (Council #36 Phase E retires them).
+legacy_runs=home/LEGACY_HOME_ROOT/'wip-run'/instance
+slots=caches/'wip-slots'/instance
 overlay=runs/slot
+legacy_overlay=legacy_runs/slot
 registration=slots/(slot+'.json')
-legacy=home/'.cache/cuteafd/wip-slots'/(slot+'.json')
+legacy=caches/'wip-slots'/(slot+'.json')
 def remaining_slots():
     # Any build slot, runtime overlay or per-instance registration still on
     # this host means the instance root must survive.
     remaining=set()
     for r in existing:
         if (r/'slots').is_dir(): remaining.update(p.name for p in (r/'slots').iterdir())
-    if runs.is_dir(): remaining.update(p.name for p in runs.iterdir())
+    for r in (runs,legacy_runs):
+        if r.is_dir(): remaining.update(p.name for p in r.iterdir())
     if slots.is_dir(): remaining.update(p.stem for p in slots.glob('*.json'))
     remaining.discard(slot)
     return remaining
@@ -3371,9 +3385,11 @@ def remaining_slots():
 if root_base!=home: require_anchor(root_base)
 require_inside(root,root_base)
 require_inside(legacy_root,home)
-for path in (overlay,registration,legacy): require_inside(path,home)
+require_anchor(caches)
+for path in (overlay,registration,legacy): require_inside(path,caches)
+require_inside(legacy_overlay,home)
 present=subprocess.check_output(['docker','ps','-a','--format','{{.Names}}'],text=True).splitlines()
-residual=[overlay,registration]
+residual=[overlay,legacy_overlay,registration]
 if legacy.is_file() and json.loads(legacy.read_text()).get('wip_instance')==instance: residual.append(legacy)
 existing=[r for r in roots if r.exists()]
 if not existing:
@@ -3416,20 +3432,23 @@ for ident in targets:
 remaining=subprocess.check_output(['docker','ps','-a','--format','{{.Names}}'],text=True).splitlines()
 for name in names:
     if name in remaining: raise RuntimeError('container still present '+name)
-if overlay.exists(): shutil.rmtree(overlay)
+for path in (overlay,legacy_overlay):
+    if path.exists(): shutil.rmtree(path)
 for registration_path in ours: registration_path.unlink()
 for build_slot in build_slots:
     if build_slot.exists(): shutil.rmtree(build_slot)
 if not remaining_slots():
     # The last slot on this host also releases the instance root.
     for r in existing: shutil.rmtree(r)
-for path in [overlay,registration,*ours,*build_slots]:
+for path in [overlay,legacy_overlay,registration,*ours,*build_slots]:
     if path.exists() or path.is_symlink(): raise RuntimeError('cleanup failed '+str(path))
 print('verified absent', *existing, overlay)
 '''
     here, base, legacy_root = host_root_sources(root, local)
-    replacements = {'ROOT_HERE': here, 'ROOT_BASE': base, 'ROOT_LEGACY': legacy_root, 'OWNER': repr(json.loads(owner)), 'NAMES': repr(['cuteafd-coordinator-wip-' + instance, 'cuteafd-spark-expert-wip-' + instance]), 'INSTANCE': repr(instance), 'SLOT': repr(slot)}
-    return re.sub(r'\b(ROOT_HERE|ROOT_BASE|ROOT_LEGACY|OWNER|NAMES|INSTANCE|SLOT)\b', lambda m: replacements[m[0]], script)
+    replacements = {'ROOT_HERE': here, 'ROOT_BASE': base, 'ROOT_LEGACY': legacy_root, 'CACHE_HERE': host_cache_source(local),
+                    'LEGACY_HOME_ROOT': repr(cuteafd_paths.LEGACY_REMOTE_CACHE_ROOT), 'OWNER': repr(json.loads(owner)),
+                    'NAMES': repr(['cuteafd-coordinator-wip-' + instance, 'cuteafd-spark-expert-wip-' + instance]), 'INSTANCE': repr(instance), 'SLOT': repr(slot)}
+    return re.sub(r'\b(ROOT_HERE|ROOT_BASE|ROOT_LEGACY|CACHE_HERE|LEGACY_HOME_ROOT|OWNER|NAMES|INSTANCE|SLOT)\b', lambda m: replacements[m[0]], script)
 
 
 def cleanup(arms, task, dry, seed=None):
@@ -3469,10 +3488,10 @@ def resolved_card(card, overrides, unsets=()):
 
 def build_scopes(cards):
     env = family_scopes(cards, config)
-    croot = cuteafd_paths.cache_root(REPO)
-    kache = croot / 'tools/x86_64/kache'
+    kache = cuteafd_paths.cache_root(REPO) / 'tools/x86_64/kache'
     if not kache.is_file():
-        kache = Path.home() / '.cache/cuteafd/tools/x86_64/kache'
+        print(f'warning: {kache} is missing, so builds run plain; install it with '
+              'scripts/build/install-host-kache.sh', file=sys.stderr)
     env.update(CUTEAFD_KACHE_SPARK='1', CUTEAFD_KACHE=str(kache), CARGO_BUILD_JOBS=os.environ.get('CARGO_BUILD_JOBS', '16'), RUST_TEST_THREADS=os.environ.get('RUST_TEST_THREADS', '16'))
     return env
 
@@ -4045,7 +4064,7 @@ def main():
         parser.error('several arms need --interleave (an A/B: alternating pairs) or --matrix (every card on every arm, once)')
     if args.resume and args.cleanup:
         parser.error('--resume refuses --cleanup')
-    state = (args.state or Path.home() / '.cache/cuteafd/builds' / args.task).expanduser().resolve()
+    state = (args.state or cuteafd_paths.builds_root(REPO) / args.task).expanduser().resolve()
     if not (args.resume or args.cleanup or args.build_only) and (state / 'plan.json').exists() and \
             any(state.glob('*/exit')):
         if args.state is None and '--task' not in sys.argv:

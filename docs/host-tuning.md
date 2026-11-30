@@ -280,11 +280,11 @@ scripts/host/tune.sh fabric-lossless check --role coordinator
 scripts/host/tune.sh fabric-lossless apply --role coordinator --dry-run
 agent-sudo --agent-context "Apply reviewed lossless RoCE NIC policy" scripts/host/tune.sh fabric-lossless apply --role coordinator
 for host in ostrich dodo emu kiwi rhea moa; do
-  ssh "$host" 'mkdir -p /home/tj/.cache/cuteafd/fabric-lossless'
-  scp scripts/host/{tune.sh,fabric-lossless.py} "$host":/home/tj/.cache/cuteafd/fabric-lossless/
-  ssh "$host" '/home/tj/.cache/cuteafd/fabric-lossless/tune.sh fabric-lossless apply --role spark --dry-run'
-  ssh -t "$host" 'agent-sudo --agent-context "Apply reviewed lossless RoCE NIC policy" /home/tj/.cache/cuteafd/fabric-lossless/tune.sh fabric-lossless apply --role spark'
-  ssh "$host" '/home/tj/.cache/cuteafd/fabric-lossless/tune.sh fabric-lossless check --role spark'
+  ssh "$host" 'mkdir -p /home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless'
+  scp scripts/host/{tune.sh,fabric-lossless.py} "$host":/home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless/
+  ssh "$host" '/home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless/tune.sh fabric-lossless apply --role spark --dry-run'
+  ssh -t "$host" 'agent-sudo --agent-context "Apply reviewed lossless RoCE NIC policy" /home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless/tune.sh fabric-lossless apply --role spark'
+  ssh "$host" '/home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless/tune.sh fabric-lossless check --role spark'
 done
 scripts/host/tune.sh fabric-lossless check --role coordinator
 ```
@@ -331,10 +331,10 @@ install commands as root there (use the staged paths):
 ```bash
 scripts/host/tune.sh fabric-lossless persist --role spark > fabric-lossless.service
 for host in ostrich dodo emu kiwi rhea moa; do
-  scp scripts/host/fabric-lossless.py fabric-lossless.service "$host":/home/tj/.cache/cuteafd/fabric-lossless/
+  scp scripts/host/fabric-lossless.py fabric-lossless.service "$host":/home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless/
 done
 # On each Spark, as root:
-cd /home/tj/.cache/cuteafd/fabric-lossless
+cd /home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless
 install -d -o root -g root -m 0755 /usr/local/lib/cuteafd
 install -o root -g root -m 0755 fabric-lossless.py /usr/local/lib/cuteafd/fabric-lossless.py
 install -o root -g root -m 0644 fabric-lossless.service /etc/systemd/system/cuteafd-fabric-lossless.service
@@ -387,7 +387,7 @@ ECN/WRED ends up off (including SparkNest's queue 2; tell SparkNest first).
 ssh SWITCH_ADMIN@switch.200gb '/import file-name=mikrotik-crs8xx-roce-rollback.rsc verbose=yes'
 agent-sudo --agent-context "Restore captured RoCE NIC policy" scripts/host/tune.sh fabric-lossless rollback --role coordinator
 for host in ostrich dodo emu kiwi rhea moa; do
-  ssh -t "$host" 'agent-sudo --agent-context "Restore captured RoCE NIC policy" /home/tj/.cache/cuteafd/fabric-lossless/tune.sh fabric-lossless rollback --role spark'
+  ssh -t "$host" 'agent-sudo --agent-context "Restore captured RoCE NIC policy" /home/tj/Developer/cuteafd/peerswarm.state/caches/fabric-lossless/tune.sh fabric-lossless rollback --role spark'
 done
 ```
 

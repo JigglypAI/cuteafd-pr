@@ -517,7 +517,7 @@ def retire(root, *, intermediates=(), build_root=None, inspect=assert_unused, re
         categories[staging] = (Path('verified-staging'), False)
     if build_root is not None:
         build = Path(build_root).absolute()
-        if build.parent != Path.home() / '.cache/cuteafd/builds' or not build.name.startswith(build_prefix):
+        if build.parent != Path.home() / 'Developer/cuteafd/peerswarm.state/caches/builds' or not build.name.startswith(build_prefix):
             raise ValueError('build cleanup requires this task build root')
         for p in build.iterdir():
             if p.name.startswith('target') or p.name in ('exllamav3', 'tmp', 'release-staging', 'torch-extensions', 'cuda-cache'):

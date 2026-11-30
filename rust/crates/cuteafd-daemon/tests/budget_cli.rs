@@ -494,7 +494,7 @@ fn installed_example_programs(override_path: Option<std::path::PathBuf>, home: &
                 None
             }
         })
-        .unwrap_or_else(|| home.join(".cache/cuteafd/builds"))
+        .expect("HOME is supplied, so the builds root resolves")
         .join("placement-inputs/current/share/PROGRAMS.json")
     });
     cuteafd_loader::plan::inputs::validate_placement_inputs(&manifest)

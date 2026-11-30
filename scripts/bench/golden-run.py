@@ -757,15 +757,11 @@ def sm121_candidates(state):
 
 def seed_record(arm):
     """The host wip.sh sealed ARM's Spark leg on (its raptor seed-host record), or None."""
-    for base in (cuteafd_paths.builds_root(REPO), Path.home() / '.cache/cuteafd/builds'):
-        path = base / f"wip-{arm['instance']}" / 'slots' / arm['slot'] / 'seed-host'
-        try:
-            text = path.read_text().strip()
-            if text:
-                return text
-        except OSError:
-            continue
-    return None
+    path = cuteafd_paths.builds_root(REPO) / f"wip-{arm['instance']}" / 'slots' / arm['slot'] / 'seed-host'
+    try:
+        return path.read_text().strip() or None
+    except OSError:
+        return None
 
 
 def check_sm121(state, name, arm):

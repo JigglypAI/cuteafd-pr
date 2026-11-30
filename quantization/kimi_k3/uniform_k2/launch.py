@@ -88,7 +88,7 @@ def main():
     environment.update(CUDA_VISIBLE_DEVICES="0", CUDA_HOME="/usr/local/cuda-13.4",
                        TORCH_CUDA_ARCH_LIST="12.0", CC="/usr/bin/gcc", CXX="/usr/bin/g++", MAX_JOBS="4",
                        FLA_DISABLE_TENSOR_CACHE="1", PYTORCH_ALLOC_CONF="expandable_segments:True",
-                       GPTQMODEL_EXLLAMAV3_BUILD_ROOT=str(Path.home() / ".cache/cuteafd/builds/kimi-k3/exllamav3"),
+                       GPTQMODEL_EXLLAMAV3_BUILD_ROOT=str(Path.home() / "Developer/cuteafd/peerswarm.state/caches/builds/kimi-k3/exllamav3"),
                        OMP_NUM_THREADS="8", MKL_NUM_THREADS="8", OPENBLAS_NUM_THREADS="8")
     attempt = str(time.time_ns())
     path = attempts / f"{attempt}.json"
