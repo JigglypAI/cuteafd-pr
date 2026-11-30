@@ -91,7 +91,8 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     pool_tokens: Option<u64>,
     /// `GQA_KV_CACHE`: immutable target and native predictor KV storage. The
-    /// sliding-window layers store the same format today (`SWA_KV_CACHE` must match).
+    /// qualified sliding-window layers share this physical layout until the
+    /// P3-C integrated serving switch enables independent `SWA_KV_CACHE`.
     #[arg(long = "gqa-kv-cache", default_value_t = cuteafd_loader::plan::families::step5::DEFAULT_KV)]
     kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[arg(long = "max-context-tokens", default_value = "auto", value_parser = crate::shared::context::parse_tokens::<u64>)]

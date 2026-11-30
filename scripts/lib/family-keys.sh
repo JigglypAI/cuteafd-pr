@@ -59,13 +59,6 @@ family_kv_caches() {
     mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
   esac
 }
-# Sliding-window layers that store the full-attention cache's format today: SWA_KV_CACHE
-# must name the same value as this key.
-family_kv_swa_follows() {
-  case "$1" in
-    step5|muse_spark) echo GQA_KV_CACHE ;;
-  esac
-}
 # MLA records with no RoPE key (NoPE): MLA_KV_CACHE names no RoPE component.
 family_kv_mla_nope() { [[ "$1" == glm5_flash ]]; }
 _kv_cache_kind() {
@@ -116,19 +109,6 @@ release_kv_cache() {
     fi
   done
   release_die "$key=$(get "$key") is not a $family KV cache format (supported: $(sed 's/ /, /g' <<<"$default${values:+ $values}"))"
-}
-# Set VAR to SWA_KV_CACHE for a family whose sliding-window layers store its
-# full-attention format today: it must equal MAIN (that key's canonical value).
-release_kv_swa_follows() {
-  local -n _release_swa_value="$1"
-  local main="$2" main_key
-  release_kv_cache "$1" SWA_KV_CACHE
-  main_key="$(family_kv_swa_follows "$family")"
-  [[ -n "$main_key" ]] || release_die "$family sliding-window layers have their own KV cache format"
-  local coupled="$main"
-  [[ "$main_key" != MLA_KV_CACHE ]] || coupled="${main%%:*}"
-  [[ "$_release_swa_value" == "$coupled" ]] ||
-    release_die "$family sliding-window layers store the $main_key format today: SWA_KV_CACHE=$_release_swa_value and $main_key=$main must match"
 }
 _spark_slot_keys() {
   local rank suffix

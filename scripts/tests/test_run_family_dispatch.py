@@ -1131,7 +1131,9 @@ if "--resolve-settings-only" in args:
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-p3c-kv-check.config:ro"))
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
         mimo = checkpoint.get("model_type","").startswith("mimo")
-        refused = any((k == "GQA_KV_CACHE" and (v in ("i8:i4","i4") or (v == "i8" and not mimo) or (v == "fp8" and mimo))) or
+        default = "bf16" if checkpoint.get("model_type", "") == "muse_spark" else "fp8"
+        distinct = not mimo and named.get("SWA_KV_CACHE", default) != named.get("GQA_KV_CACHE", default)
+        refused = distinct or any((k == "GQA_KV_CACHE" and (v in ("i8:i4","i4") or (v == "i8" and not mimo) or (v == "fp8" and mimo))) or
                       (k == "SWA_KV_CACHE" and v == "i8" and not mimo) or
                       (k == "DRAFT_KV_CACHE" and v in ("i8","i4")) for k,v in named.items())
         if refused:
@@ -3792,6 +3794,10 @@ def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
     ("mimo_v2","GQA_KV_CACHE=i8:i4\n"),
     ("mimo_v2","DRAFT_KV_CACHE=i8\n"),
     ("step5","GQA_KV_CACHE=i8\n"),
+    ("step5","GQA_KV_CACHE=bf16\nSWA_KV_CACHE=fp8\n"),
+    ("step5","GQA_KV_CACHE=i8:i4\nSWA_KV_CACHE=bf16\n"),
+    ("muse_spark","GQA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n"),
+    ("muse_spark","GQA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n"),
     ("muse_spark","SWA_KV_CACHE=i8\n"),
     ("muse_spark","DRAFT_KV_CACHE=i8\n"),
 ])
@@ -3801,6 +3807,8 @@ def test_p3c_unserved_record_refused_before_restart(tmp_path,family,keys):
     result = _family_launch_result(tmp_path,config,"test/model","SPECULATOR=off\nVISION=off\nAUDIO=off\n"+keys,restart=True)
     assert result.returncode == 2, result.stderr
     assert "needs K3/K4 integrated serving" in result.stderr and "nothing was stopped" in result.stderr
+    assert any("--resolve-settings-only" in line and "/run/cuteafd-p3c-kv-check.config" in line
+               for line in result.stderr.splitlines())
     for line in result.stderr.splitlines():
         assert not line.startswith(("docker rm","docker stop","docker run -d")),line
         assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)),line

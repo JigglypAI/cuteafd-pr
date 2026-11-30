@@ -464,34 +464,6 @@ fn fixed_kv<T: PartialEq + std::fmt::Display>(family: &str, key: &str, named: Op
     }
 }
 
-/// Sliding-window layers that store their full-attention cache's format today:
-/// `SWA_KV_CACHE` (its documented default, the full-attention default, when unset)
-/// must name that same format until the two caches have separate layouts.
-fn swa_follows(family: &str, swa: Option<cuteafd_core::KvPrecision>, default: cuteafd_core::KvPrecision,
-    main_key: &str, main: cuteafd_core::KvPrecision) -> Result<()> {
-    let selected = swa.unwrap_or(default);
-    anyhow::ensure!(selected == main, "{family} sliding-window layers store the {main_key} format today: \
-        SWA_KV_CACHE={selected}{} and {main_key}={main} must match", if swa.is_none() { " (default)" } else { "" });
-    Ok(())
-}
-
-/// A coupled GQA sliding ring must match both K and V, not just K.
-fn swa_follows_gqa(
-    family: &str,
-    swa: Option<cuteafd_core::KvPrecision>,
-    default: cuteafd_core::KvPrecision,
-    main: cuteafd_core::GqaKvFormat,
-) -> Result<()> {
-    let selected = swa.unwrap_or(default);
-    anyhow::ensure!(
-        cuteafd_core::GqaKvFormat::uniform(selected) == main,
-        "{family} sliding-window layers store the {GQA_KV_CACHE} format today: \
-         SWA_KV_CACHE={selected}{} and {GQA_KV_CACHE}={main} must match",
-        if swa.is_none() { " (default)" } else { "" }
-    );
-    Ok(())
-}
-
 /// Hy4-flash's SWA-512 ring is an MLA record (`hy4_mla` `window_size=512` geometry, its own
 /// `kv_cache`): `SWA_KV_CACHE` names its latent and the RoPE key follows `MLA_KV_CACHE`'s RoPE
 /// component. The value set is `bf16` and `i8` (no `i4`); `fp8` only as the MLA layers' own FP8
@@ -604,16 +576,12 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             "qwen3_5" => kv.dense_qwen = set.gqa_rows(kv.dense_qwen)?,
             "minimax_m3" => fixed_kv(family, GQA_KV_CACHE, set.gqa.map(cuteafd_core::GqaPagePlaneKvLayout::resolve).transpose()?,
                 cuteafd_core::GqaPagePlaneKvLayout::Fp8)?,
-            "step5" => {
-                let default = kv.step5.format().k;
-                kv.step5 = set.gqa_planes(kv.step5)?;
-                swa_follows_gqa(family, set.swa, default, kv.step5.format())?;
-            }
-            "muse_spark" => {
-                let default = kv.muse.format().k;
-                kv.muse = set.gqa_rows(kv.muse)?;
-                swa_follows_gqa(family, set.swa, default, kv.muse.format())?;
-            }
+            // The logical GQA and SWA choices are independent, but this build
+            // still has one physical Step-5/Muse layout. The P3-C serving gate
+            // above refuses distinct layouts until the planner and serve path
+            // carry separate physical records (including MTP's shared SWA).
+            "step5" => kv.step5 = set.gqa_planes(kv.step5)?,
+            "muse_spark" => kv.muse = set.gqa_rows(kv.muse)?,
             // Local (sliding-window) rings are fixed BF16.
             "inkling2" | "inkling2_mini" => {
                 kv.inkling = set.gqa_rows(kv.inkling)?;
@@ -2458,11 +2426,9 @@ mod tests {
         for family in ["kimi_k3", "hy4", "glm5", "mistral_large4"] {
             assert!(refused(family, &[("MLA_KV_CACHE", "fp8:i8")]).contains("no fp8:i8 layout"), "{family}");
         }
-        // Sliding-window layers that store the full-attention format must name it.
-        for (family, config) in [("step5", &[("GQA_KV_CACHE", "bf16")][..]), ("step5", &[("SWA_KV_CACHE", "bf16")]),
-            ("muse_spark", &[("GQA_KV_CACHE", "fp8")]), ("muse_spark", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "fp8")]),
-            ("hy4_flash", &[("MLA_KV_CACHE", "bf16")]), ("hy4_flash", &[("SWA_KV_CACHE", "bf16")])] {
-            assert!(refused(family, config).contains("sliding-window layers store"), "{family} {config:?}");
+        // Hy4-flash still couples the MLA and SWA latent before its K2 lane.
+        for config in [&[("MLA_KV_CACHE", "bf16")][..], &[("SWA_KV_CACHE", "bf16")]] {
+            assert!(refused("hy4_flash", config).contains("sliding-window layers store"), "hy4_flash {config:?}");
         }
         // Kimi and Hy4 map MLA_KV_CACHE (and Kimi's MLA DFlash2 DRAFT_KV_CACHE, Hy4-flash's
         // SWA-512 ring) to the K1 records, refused until this build serves their K2 lane
@@ -2567,20 +2533,41 @@ mod tests {
     }
 
     #[test]
-    fn p3c_coupled_swa_must_match_both_gqa_components() {
-        use cuteafd_core::{GqaKvFormat, KvPrecision};
-        let split = GqaKvFormat {
-            k: KvPrecision::I8,
-            v: KvPrecision::I4,
-        };
-        for family in ["step5", "muse_spark"] {
-            assert!(swa_follows_gqa(family, Some(KvPrecision::I8), KvPrecision::I8, split).is_err());
-            assert!(swa_follows_gqa(
-                family,
-                Some(KvPrecision::I8),
-                KvPrecision::I8,
-                GqaKvFormat::uniform(KvPrecision::I8),
-            ).is_ok());
+    fn p3c_independent_swa_requires_integrated_serving_for_distinct_layouts() {
+        if cuteafd_core::K3_P3C_KV_SERVING { return; }
+        for (family, default, other) in [
+            ("step5", "fp8", "bf16"), ("muse_spark", "bf16", "fp8"),
+        ] {
+            for config in [
+                vec![("GQA_KV_CACHE", other)],
+                vec![("SWA_KV_CACHE", other)],
+                vec![("GQA_KV_CACHE", default), ("SWA_KV_CACHE", other)],
+                vec![("GQA_KV_CACHE", other), ("SWA_KV_CACHE", default)],
+            ] {
+                let error = resolved_kv(family, &config).unwrap_err();
+                let diagnostic = format!("{error:#}");
+                assert!(diagnostic.contains("SWA_KV_CACHE=") && diagnostic.contains("needs K3/K4 integrated serving"),
+                    "{family} {config:?}: {diagnostic}");
+            }
+            // Qualified equal layouts remain usable, including the nondefault
+            // BF16 (Step-5) / FP8 (Muse) pair.
+            for value in [default, other] {
+                assert!(resolved_kv(family, &[("GQA_KV_CACHE", value), ("SWA_KV_CACHE", value)]).is_ok());
+            }
+            for gqa in ["i8:i4", "i4"] {
+                for swa in ["bf16", "fp8", "i8"] {
+                    let error = resolved_kv(family, &[("GQA_KV_CACHE", gqa), ("SWA_KV_CACHE", swa)]).unwrap_err();
+                    assert!(format!("{error:#}").contains("needs K3/K4 integrated serving"));
+                }
+            }
+            // An unsupported full-attention K:V spelling is not a staged
+            // SWA combination; keep its unsupported-layout diagnostic.
+            for gqa in ["fp8:bf16", "i8:bf16"] {
+                let error = resolved_kv(family, &[("GQA_KV_CACHE", gqa)]).unwrap_err();
+                assert!(format!("{error:#}").contains(&format!("has no {gqa} layout")));
+            }
+            let error = resolved_kv(family, &[("SWA_KV_CACHE", "i4")]).unwrap_err();
+            assert!(format!("{error:#}").contains("SWA_KV_CACHE (windowed) KV cache has no i4 layout (supported: fp8, bf16)"));
         }
     }
 
