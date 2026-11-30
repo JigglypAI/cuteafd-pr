@@ -111,7 +111,7 @@ max_concurrent = 2
 subtask_concurrency = 4
 timeout_mins = 12
 http_timeout_secs = 300
-include_analysis = true
+include_analysis = false
 billing_cooldown_secs = 1800
 transient_cooldown_secs = 300
 extra_repos = ["peerswarm"]
@@ -121,10 +121,12 @@ fast = { model = "google/gemini-4-neon", reasoning_effort = "medium", ocr_effort
 standard = { model = "google/gemini-4-neon", reasoning_effort = "high", ocr_effort = "medium" }
 premium = { model = "google/gemini-4-neon", reasoning_effort = "xhigh", ocr_effort = "high" }
 
+# Anthropic routes use OpenRouter's native Anthropic Messages API (`protocol = "anthropic"`)
+# so OCR enables explicit prompt caching (70-90% cache_read_tokens vs 0% on OpenAI-compat).
 [ocr.vendors.anthropic]
-fast = { model = "anthropic/claude-sonnet-5.5", reasoning_effort = "medium", ocr_effort = "low" }
-standard = { model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium" }
-premium = { model = "anthropic/claude-fable-5.2", reasoning_effort = "high", ocr_effort = "high" }
+fast = { model = "anthropic/claude-sonnet-5.5", reasoning_effort = "medium", ocr_effort = "low", api_base = "https://openrouter.ai/api", protocol = "anthropic" }
+standard = { model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium", api_base = "https://openrouter.ai/api", protocol = "anthropic" }
+premium = { model = "anthropic/claude-fable-5.2", reasoning_effort = "high", ocr_effort = "high", api_base = "https://openrouter.ai/api", protocol = "anthropic" }
 
 [ocr.vendors.openai]
 fast = { model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }
