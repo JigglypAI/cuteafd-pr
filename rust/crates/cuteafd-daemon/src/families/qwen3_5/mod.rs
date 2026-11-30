@@ -238,7 +238,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     let mut saved = args.save_logits.as_ref().map(|directory| -> Result<_> {
         std::fs::create_dir_all(directory)?;
         std::fs::write(directory.join("tokens.bin"), &token_bytes)?;
-        crate::shared::golden_kv::save(directory, &kv_records)?;
+        crate::shared::golden_kv::save(directory, &kv_records, cfg.vocab)?;
         Ok(std::io::BufWriter::new(std::fs::File::create(directory.join("logits.bin"))?))
     }).transpose()?;
     let reference = reference.context("dense logits reference missing")?;

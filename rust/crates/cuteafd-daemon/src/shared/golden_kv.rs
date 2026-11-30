@@ -64,27 +64,36 @@ fn manifest(source: &str, target: Vec<Owner>, swa: Vec<Owner>, draft: Vec<Owner>
         "swa":group("swa",swa), "draft":group("draft",draft)})
 }
 
+fn sidecar(records: &Value, vocab: usize) -> anyhow::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&json!({"kv_records":records, "vocab":vocab}))?)
+}
+
 /// One machine-readable runtime header per invocation, including stdout-only diagnostics.
 pub(crate) fn emit(records: &Value, vocab: usize) -> anyhow::Result<()> {
     println!("golden kv_records {records}");
     if let Some(directory) = std::env::var_os("CUTEAFD_GOLDEN_OUT") {
         // The harness supplies a fresh arm/repeat directory. Reject an ambiguous second producer.
         let path = std::path::Path::new(&directory).join("kv-records.json");
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)?;
-        serde_json::to_writer(file, &json!({"kv_records": records, "vocab": vocab}))?;
+        std::io::Write::write_all(&mut file, &sidecar(records, vocab)?)?;
     }
     Ok(())
 }
 
 /// Save the same metadata beside standalone binary/digest dumps that have no result object.
-pub(crate) fn save(directory: &std::path::Path, records: &Value) -> anyhow::Result<()> {
-    std::fs::write(
-        directory.join("kv-records.json"),
-        serde_json::to_vec(&json!({"kv_records":records}))?,
-    )?;
+pub(crate) fn save(directory: &std::path::Path, records: &Value, vocab: usize) -> anyhow::Result<()> {
+    let path = directory.join("kv-records.json");
+    let bytes = sidecar(records, vocab)?;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => std::io::Write::write_all(&mut file, &bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::ensure!(std::fs::read(&path)? == bytes, "conflicting native KV sidecar at {}", path.display());
+        }
+        Err(e) => return Err(e.into()),
+    }
     Ok(())
 }
 
@@ -94,6 +103,24 @@ mod tests {
     use cuteafd_core::{
         DraftRecords, DraftSpecies, GqaPlaneKvLayout, GqaRowServingLayout, KvRecords,
     };
+
+    #[test]
+    fn same_root_and_nested_dump_preserve_native_vocabulary() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let nested = root.path().join("logits");
+        std::fs::create_dir(&nested)?;
+        let manifest = records(vec![owner(0, "kv", 0, "whole", "gqa_rows-fp8-v1[2x128]")], vec![], vec![]);
+        std::fs::write(root.path().join("kv-records.json"), sidecar(&manifest, 127)?)?;
+        for dir in [root.path(), nested.as_path()] {
+            save(dir, &manifest, 127)?;
+            let path = dir.join("kv-records.json");
+            let before = std::fs::read(&path)?;
+            assert_eq!(serde_json::from_slice::<Value>(&before)?, json!({"kv_records":manifest, "vocab":127}));
+            assert!(save(dir, &manifest, 128).unwrap_err().to_string().contains("conflicting native KV sidecar"));
+            assert_eq!(std::fs::read(path)?, before);
+        }
+        Ok(())
+    }
 
     #[test]
     fn constructed_owner_examples() {

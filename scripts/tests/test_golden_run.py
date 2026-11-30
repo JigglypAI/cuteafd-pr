@@ -2801,3 +2801,16 @@ def test_native_pair_metric_only_produces_no_identity_receipt(tmp_path, monkeypa
     assert metrics['byte_identical']
     assert not any('kv' in key for key in metrics)
     assert not list(tmp_path.glob('kv-record-pair-*.json'))
+
+
+def test_native_pair_requires_consistent_nested_dump_vocabulary(tmp_path, monkeypatch):
+    expected, state = native_record_pair(tmp_path, monkeypatch)
+    for arm in ('a','b'):
+        directory = tmp_path/arm/'r1/logits'
+        directory.mkdir()
+        (directory/'kv-records.json').write_text(json.dumps({'kv_records':expected[arm], 'vocab':8}))
+    assert check_native_pair(state)['byte_identical']
+    path = tmp_path/'b/r1/logits/kv-records.json'
+    path.write_text(json.dumps({'kv_records':expected['b'], 'vocab':9}))
+    assert check_native_pair(state)['error'] == 'b: dump vocabulary differs from comparison width'
+    assert not (tmp_path/'kv-record-pair-a-b-r1.json').exists()

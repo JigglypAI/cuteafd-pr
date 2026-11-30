@@ -163,6 +163,8 @@ def arm_inputs(directory, arm, repeat, expected, allowed, vocab, outputs):
             if path == directory/'kv-records.json':
                 continue
             body = read_json(path)
+            if filename == 'kv-records.json' and (type(body.get('vocab')) is not int or body['vocab'] != vocab):
+                raise ValueError(f'{arm}: dump vocabulary differs from comparison width')
             if location is not None:
                 # Both fidelity producers write one probe per scored window. Bind every
                 # file named in the aggregate to the same cache receipt.

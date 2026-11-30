@@ -1504,7 +1504,7 @@ fn golden_run(args: &GoldenArgs, opened: &Opened, engine: &engine::Qwen4Engine<'
     // prefill row, otherwise the decode/verify rows past --prefill (tokens.bin from --prefill).
     if let Some(dir) = &args.save_logits {
         std::fs::create_dir_all(dir)?;
-        crate::shared::golden_kv::save(dir, &engine.golden_kv_records())?;
+        crate::shared::golden_kv::save(dir, &engine.golden_kv_records(), vocab)?;
         if args.nll {
             println!("saved {prefill} prefill rows to {}", dir.display());
         } else {

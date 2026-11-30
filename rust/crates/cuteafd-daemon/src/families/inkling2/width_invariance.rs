@@ -229,7 +229,7 @@ fn graph_parity(execution: &mut Execution<'_>, saved: &Placement, tokens: &[u32]
     }
     std::fs::create_dir_all(&args.save_logits)?;
     std::fs::write(args.save_logits.join("logits-sha256.json"), serde_json::to_vec_pretty(&digests)?)?;
-    crate::shared::golden_kv::save(&args.save_logits, &golden_kv_records(execution))?;
+    crate::shared::golden_kv::save(&args.save_logits, &golden_kv_records(execution), execution.cfg.unpadded_vocab_size)?;
     std::fs::write(args.save_logits.join("graph-parity.json"), serde_json::to_vec_pretty(&evidence)?)?;
     Ok(())
 }
