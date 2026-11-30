@@ -36,12 +36,15 @@ impl ResidentAttention {
         ranks: impl IntoIterator<Item = Result<(bool, bool, Option<bool>)>>) -> Result<Self> {
         let mut owners = Self::default();
         for (rank, resident) in ranks.into_iter().enumerate() {
+            let rank = u8::try_from(rank).context("Kimi resident rank index overflow")?;
             let (weights, kv, indexer) = resident?;
-            if weights { owners.weights.push(rank as u8); }
-            if kv { owners.kv.push(rank as u8); }
-            if let Some(present) = indexer {
-                let ranks = owners.indexer.get_or_insert_with(Vec::new);
-                if present { ranks.push(rank as u8); }
+            if weights { owners.weights.push(rank); }
+            if kv { owners.kv.push(rank); }
+            if rank == 0 { owners.indexer = indexer.map(|_| Vec::new()); }
+            match (&mut owners.indexer, indexer) {
+                (Some(ranks), Some(true)) => ranks.push(rank),
+                (Some(_), Some(false)) | (None, None) => {},
+                _ => anyhow::bail!("Kimi layer {layer} rank {rank} indexer presence differs across ranks"),
             }
         }
         plan.validate_state_owners(layer, &owners.weights)?;
@@ -447,6 +450,30 @@ fn validate_streams(streams: &[[(i32, *mut c_void); 2]], devices: [i32; 2]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_layer_rank_reports_agree_on_indexer_presence() -> Result<()> {
+        use crate::shared::peer_split::attention::tests::execution_plan_shape;
+        for owner in [0, 1] {
+            let plan = execution_plan_shape(&[LayerMode::Whole { gpu: owner, ffn: FfnMode::Split }], 0, 1, 6, 1);
+            let bind = |indexer: [Option<bool>; 2]| ResidentAttention::bind(&plan, 0,
+                indexer.into_iter().enumerate().map(|(rank, present)| {
+                    let owned = rank == usize::from(owner);
+                    Ok((owned, owned, present))
+                }));
+            let present = [Some(owner == 0), Some(owner == 1)];
+            assert_eq!(bind(present)?.indexer, Some(vec![owner]));
+            assert_eq!(bind([None, None])?.indexer, None);
+            for missing in 0..2 {
+                let mut mixed = present;
+                mixed[missing] = None;
+                assert!(bind(mixed).unwrap_err().to_string().contains("rank 1 indexer presence differs"));
+            }
+            let overflow = (0..=256).map(|rank| Ok((rank == usize::from(owner), rank == usize::from(owner), None)));
+            assert!(ResidentAttention::bind(&plan, 0, overflow).unwrap_err().to_string().contains("rank index overflow"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn execution_setup_rejects_misplaced_weights_kv_and_indexer_before_peer_binding() -> Result<()> {
