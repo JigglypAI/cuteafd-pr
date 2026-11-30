@@ -2520,17 +2520,17 @@ def require_p3c_k3_kv():
 
 def build_worklist(args, props):
     """Build the deterministic manifest header and program worklist for args/props."""
+    geometries = [name.strip() for name in args.geometry.split(",") if name.strip()]
     if getattr(args, "p3c_k3_kv", False):
         require_p3c_k3_kv()
     if getattr(args, "p3d_k3_kv", False):
         from export_b12x_p3d_k3 import require_p3d_k3
-        require_p3d_k3()
+        require_p3d_k3(geometries)
     import torch
     from b12x.integration.cuteafd import (
         FLASH, GLM53, GLM53_FLASH, MIMO_V2_FLASH, MIMO_V26_FLASH, MIMO_V26_PRO, PRO, QWEN35_9B, QWEN38_27B, QWEN38_FLASH_NEXT,
     )
 
-    geometries = [name.strip() for name in args.geometry.split(",") if name.strip()]
     exlr8_families = tuple(args.exlr8_family.split(",")) if args.exlr8_family else ()
     try:
         dense_families, native_families = dense_family_scopes(args.dense_trellis_families, args.exlr8_family)
@@ -3191,7 +3191,7 @@ def parse_args(argv=None):
     parser.add_argument("--p3c-k3-kv", action="store_true",
                         help="append candidate K3 MiMo/Step-5/Muse KV exports after pin assembly")
     parser.add_argument("--p3d-k3-kv", action="store_true",
-                        help="append candidate K3 Qwen/Inkling/MiniMax target KV exports after pin assembly")
+                        help="append candidate K3 Qwen4/Inkling/MiniMax target KV exports after pin assembly")
     parser.add_argument("--context-split-only", action="store_true",
                         help="export K1 primitives for flash/pro/glm/glmf/kimik3, no engine wiring")
     parser.add_argument("--context-split", choices=("off", "on", "only"), default="off",
