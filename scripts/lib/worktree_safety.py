@@ -2,7 +2,7 @@
 
 Shared by `scripts/dev/prune-worktrees` and `scripts/build/rebase_across_move.py`.
 All read-only git inspections run with `GIT_OPTIONAL_LOCKS=0` and fail closed
-on any git, stat, mount-table, or confinement error.
+on any git, stat, mount-table, index-flag, retention, or confinement error.
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from urllib.parse import unquote, urlparse
 
 IN_PROGRESS_MARKERS = (
     'MERGE_HEAD',
@@ -51,7 +52,7 @@ def _unescape_mount_path(raw: str) -> str:
 
 
 def active_mounts_under(target: Path, mountinfo_path: Path = Path('/proc/self/mountinfo')) -> list[str]:
-    """Return mountpoints at or under `target` (fail-closed if mount table is unreadable)."""
+    """Return mountpoints at or under `target` (fail-closed on unreadable/malformed mount rows)."""
     try:
         resolved_target = target.resolve(strict=True)
     except OSError as error:
@@ -72,20 +73,25 @@ def active_mounts_under(target: Path, mountinfo_path: Path = Path('/proc/self/mo
             return [f'cannot read mount table {mountinfo_path}']
 
     hazards = []
-    for line in content.splitlines():
+    for lineno, line in enumerate(content.splitlines(), start=1):
+        if not line.strip():
+            continue
         parts = line.split(' ')
         if is_mountinfo:
-            if len(parts) < 5:
+            if len(parts) < 5 or not parts[4] or '-' not in parts:
+                hazards.append(f'malformed mountinfo row {lineno}')
                 continue
             raw_mp = parts[4]
         else:
-            if len(parts) < 2:
+            if len(parts) < 2 or not parts[1]:
+                hazards.append(f'malformed mounts row {lineno}')
                 continue
             raw_mp = parts[1]
         mp = Path(_unescape_mount_path(raw_mp))
         try:
             mp_resolved = mp.resolve(strict=False)
-        except OSError:
+        except OSError as error:
+            hazards.append(f'cannot resolve mountpoint {raw_mp!r} on row {lineno}: {error}')
             continue
         if mp_resolved.is_relative_to(resolved_target):
             hazards.append(f'active mount at {mp_resolved}')
@@ -128,6 +134,25 @@ def status_hazards(repo_root: Path, *, allow_top_level_target_dirs: bool = False
     return []
 
 
+def index_flag_hazards(repo_root: Path) -> list[str]:
+    """Conservatively refuse assume-unchanged (lowercase) or skip-worktree ('S') index flags."""
+    result = git_readonly(repo_root, 'ls-files', '-v', '-z')
+    for item in result.stdout.split('\0'):
+        if not item:
+            continue
+        if len(item) < 3 or item[1] != ' ':
+            return ['unparseable git ls-files -v output']
+        tag, path = item[0], item[2:]
+        if tag == 'H':
+            continue
+        if tag == 'S':
+            return [f'index skip-worktree flag set on {path}']
+        if tag.islower():
+            return [f'index assume-unchanged flag ({tag}) set on {path}']
+        return [f'unexpected index flag ({tag}) on {path}']
+    return []
+
+
 def stash_hazards(repo_root: Path) -> list[str]:
     result = git_readonly(repo_root, 'stash', 'list')
     if result.stdout.strip():
@@ -152,6 +177,14 @@ def _repo_paths(repo_root: Path) -> tuple[Path, Path, Path]:
     common_raw = Path(lines[2])
     common_dir = (common_raw if common_raw.is_absolute() else (repo_root / common_raw)).resolve(strict=True)
     return toplevel, git_dir, common_dir
+
+
+def _inside_removal_scope(path: Path, removal_scope: tuple[Path, ...]) -> bool:
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return True  # fail closed if path cannot be resolved
+    return any(resolved.is_relative_to(scope) for scope in removal_scope)
 
 
 def discover_submodule_paths(repo_root: Path) -> list[str]:
@@ -239,48 +272,139 @@ def _verify_submodule_confinement(
     return toplevel, git_dir, common_dir
 
 
-def _main_submodule_tag_map(sub_git_dir: Path, external_sub_path: Path | None) -> dict[str, set[str]]:
-    """Collect tag -> commit OIDs from a distinct main-checkout submodule (offline)."""
-    retained: dict[str, set[str]] = {}
-    if external_sub_path is None or not external_sub_path.is_dir() or external_sub_path.is_symlink():
-        return retained
+def _local_remote_path(url: str, sub_path: Path) -> Path | None:
+    """Resolve a local filesystem remote URL to a Path, or return None for network URLs."""
+    if url.startswith('file://'):
+        parsed = urlparse(url)
+        if parsed.netloc not in ('', 'localhost'):
+            return None
+        return Path(unquote(parsed.path))
+    if '://' in url:
+        return None
+    # SCP-like syntax `user@host:path` (ignore Windows drive letters, though this is Linux).
+    if ':' in url and not url.startswith(('/', './', '../')):
+        return None
+    candidate = Path(url)
+    return candidate if candidate.is_absolute() else (sub_path / candidate)
+
+
+def _surviving_external_repo(
+    candidate_path: Path | None,
+    sub_git_dir: Path,
+    removal_scope: tuple[Path, ...],
+) -> Path | None:
+    """Return `candidate_path` resolved if it is a valid git repo strictly outside `removal_scope`."""
+    if candidate_path is None or not candidate_path.exists() or candidate_path.is_symlink():
+        return None
     try:
-        _, ext_git_dir, _ = _repo_paths(external_sub_path)
-        if ext_git_dir == sub_git_dir:
-            return retained
-        refs = git_readonly(
-            external_sub_path,
-            'for-each-ref', '--format=%(refname)\t%(objectname)\t%(*objectname)', 'refs/tags',
-        ).stdout
-        for line in refs.splitlines():
-            parts = line.split('\t')
-            if len(parts) == 3:
-                refname, obj_oid, peeled_oid = parts
-                commit_oid = peeled_oid or obj_oid
-                retained.setdefault(refname, set()).add(commit_oid)
+        resolved = candidate_path.resolve(strict=True)
+        if _inside_removal_scope(resolved, removal_scope):
+            return None
+        ext_git_dir = Path(git_readonly(resolved, 'rev-parse', '--absolute-git-dir').stdout.strip()).resolve(strict=True)
+        if ext_git_dir == sub_git_dir or _inside_removal_scope(ext_git_dir, removal_scope):
+            return None
+        return resolved
     except (SafetyCheckError, OSError):
-        pass
-    return retained
+        return None
 
 
-def _remote_tag_map(sub_path: Path) -> dict[str, set[str]]:
-    """Collect tag -> OIDs from configured remotes (used only when local checks are insufficient)."""
-    retained: dict[str, set[str]] = {}
-    remotes = git_readonly(sub_path, 'remote').stdout.splitlines()
+def _repo_retains_commit(ext_repo: Path, commit_oid: str) -> bool:
+    """True iff `commit_oid` exists in `ext_repo` and is reachable from a live ref in `ext_repo`."""
+    exists = git_readonly(ext_repo, 'cat-file', '-e', f'{commit_oid}^{{commit}}', check=False)
+    if exists.returncode != 0:
+        return False
+    unreached = git_readonly(ext_repo, 'rev-list', '-n', '1', commit_oid, '--not', '--all', check=False)
+    return unreached.returncode == 0 and not unreached.stdout.strip()
+
+
+def _repo_exact_tags(ext_repo: Path) -> dict[str, str]:
+    """Return `{refs/tags/<name>: <exact_object_oid>}` from a surviving local git repo."""
+    out = git_readonly(ext_repo, 'for-each-ref', '--format=%(refname)\t%(objectname)', 'refs/tags').stdout
+    tags: dict[str, str] = {}
+    for line in out.splitlines():
+        if '\t' in line:
+            refname, obj_oid = line.split('\t', 1)
+            tags[refname] = obj_oid
+    return tags
+
+
+def _remote_live_refs(
+    sub_path: Path,
+    sub_git_dir: Path,
+    removal_scope: tuple[Path, ...],
+) -> tuple[list[Path], list[tuple[set[str], dict[str, str]]]]:
+    """Collect surviving local remote repos (outside removal_scope) and live network ls-remote maps."""
+    local_repos: list[Path] = []
+    network_maps: list[tuple[set[str], dict[str, str]]] = []
+    remotes = [r.strip() for r in git_readonly(sub_path, 'remote').stdout.splitlines() if r.strip()]
     for remote in remotes:
-        remote = remote.strip()
-        if not remote:
+        url_res = git_readonly(sub_path, 'remote', 'get-url', remote, check=False)
+        if url_res.returncode != 0 or not url_res.stdout.strip():
             continue
-        ls = git_readonly(sub_path, 'ls-remote', '--tags', remote, check=False, timeout=15)
+        url = url_res.stdout.strip()
+        local_path = _local_remote_path(url, sub_path)
+        if local_path is not None:
+            surviving = _surviving_external_repo(local_path, sub_git_dir, removal_scope)
+            if surviving is not None:
+                local_repos.append(surviving)
+            continue
+        ls = git_readonly(sub_path, 'ls-remote', '--heads', '--tags', remote, check=False, timeout=15)
         if ls.returncode != 0:
             continue
+        commit_tips: set[str] = set()
+        exact_tags: dict[str, str] = {}
         for line in ls.stdout.splitlines():
             if '\t' not in line:
                 continue
             oid, refname = line.split('\t', 1)
-            base_ref = refname[:-3] if refname.endswith('^{}') else refname
-            retained.setdefault(base_ref, set()).add(oid)
-    return retained
+            if refname.startswith('refs/heads/'):
+                commit_tips.add(oid)
+            elif refname.startswith('refs/tags/'):
+                if refname.endswith('^{}'):
+                    commit_tips.add(oid)
+                else:
+                    exact_tags[refname] = oid
+                    commit_tips.add(oid)
+        network_maps.append((commit_tips, exact_tags))
+    return local_repos, network_maps
+
+
+def _network_retains_commit(sub_path: Path, commit_oid: str, live_tips: set[str]) -> bool:
+    if commit_oid in live_tips:
+        return True
+    for tip in live_tips:
+        if git_readonly(sub_path, 'cat-file', '-e', f'{tip}^{{commit}}', check=False).returncode != 0:
+            continue
+        anc = git_readonly(sub_path, 'merge-base', '--is-ancestor', commit_oid, tip, check=False)
+        if anc.returncode == 0:
+            return True
+    return False
+
+
+def _alternate_external_repos(sub_git_dir: Path, removal_scope: tuple[Path, ...]) -> list[Path]:
+    """Discover surviving external git repos referenced via `<sub_git_dir>/objects/info/alternates`."""
+    alternates = sub_git_dir / 'objects' / 'info' / 'alternates'
+    if not alternates.is_file() or alternates.is_symlink():
+        return []
+    found: list[Path] = []
+    seen: set[Path] = set()
+    try:
+        lines = alternates.read_text(encoding='utf-8', errors='surrogateescape').splitlines()
+    except OSError:
+        return []
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        obj_dir = Path(line)
+        if not obj_dir.is_absolute():
+            obj_dir = sub_git_dir / 'objects' / obj_dir
+        repo_candidate = obj_dir.parent
+        surviving = _surviving_external_repo(repo_candidate, sub_git_dir, removal_scope)
+        if surviving is not None and surviving not in seen:
+            seen.add(surviving)
+            found.append(surviving)
+    return found
 
 
 def unretained_ref_hazards(
@@ -288,55 +412,75 @@ def unretained_ref_hazards(
     sub_git_dir: Path,
     *,
     external_sub_path: Path | None = None,
+    removal_scope: tuple[Path, ...] = (),
 ) -> list[str]:
-    """Refuse if HEAD, any local branch tip, or any local-only tag tip is not externally retained."""
-    # Ensure HEAD resolves to a valid commit (fail closed on unborn/corrupt HEAD).
-    git_readonly(sub_path, 'rev-parse', '--verify', 'HEAD^{commit}')
+    """Prove every HEAD/branch commit AND every exact tag ref+object OID is retained outside `removal_scope`.
 
-    # Fast path: if all branches, tags, and HEAD are reachable from remotes, nothing can be lost.
-    fast = git_readonly(sub_path, 'rev-list', '-n', '1', '--branches', '--tags', 'HEAD', '--not', '--remotes')
-    if not fast.stdout.strip():
-        return []
+    Never trusts the candidate submodule's own `refs/remotes/*` (which may be stale and will be
+    destroyed with the candidate worktree). Fails closed if external retention cannot be proven.
+    """
+    head_oid = git_readonly(sub_path, 'rev-parse', '--verify', 'HEAD^{commit}').stdout.strip()
 
-    # Any local branch or detached HEAD not reachable from remotes is unretained local work.
-    branch_head = git_readonly(sub_path, 'rev-list', '-n', '1', '--branches', 'HEAD', '--not', '--remotes')
-    if branch_head.stdout.strip():
-        return [f'unpushed local branch/HEAD commit ({branch_head.stdout.strip()[:12]})']
+    commit_targets: list[tuple[str, str]] = [('HEAD', head_oid)]
+    branch_out = git_readonly(sub_path, 'for-each-ref', '--format=%(refname)\t%(objectname)', 'refs/heads').stdout
+    for line in branch_out.splitlines():
+        if '\t' in line:
+            refname, oid = line.split('\t', 1)
+            commit_targets.append((refname, oid))
 
-    # Otherwise only tag tips are unreachable from remotes: find exact unreachable commits in one call.
-    unreachable_commits = set(
-        git_readonly(sub_path, 'rev-list', '--tags', '--not', '--remotes').stdout.splitlines()
-    )
-    if not unreachable_commits:
-        return []
-
-    tags_out = git_readonly(
-        sub_path, 'for-each-ref', '--format=%(refname)\t%(objectname)\t%(*objectname)', 'refs/tags',
-    ).stdout
-    unreachable_tags: list[tuple[str, str]] = []
+    tag_targets: list[tuple[str, str]] = []
+    tags_out = git_readonly(sub_path, 'for-each-ref', '--format=%(refname)\t%(objectname)', 'refs/tags').stdout
     for line in tags_out.splitlines():
-        parts = line.split('\t')
-        if len(parts) != 3:
-            continue
-        refname, obj_oid, peeled_oid = parts
-        commit_oid = peeled_oid or obj_oid
-        if commit_oid in unreachable_commits:
-            unreachable_tags.append((refname, commit_oid))
+        if '\t' in line:
+            refname, obj_oid = line.split('\t', 1)
+            tag_targets.append((refname, obj_oid))
 
-    if not unreachable_tags:
+    # Source 1 (offline): surviving distinct local stores outside removal_scope
+    # (main checkout's matching submodule + any surviving git alternates / mirrors).
+    local_external_repos: list[Path] = []
+    ext_main = _surviving_external_repo(external_sub_path, sub_git_dir, removal_scope)
+    if ext_main is not None:
+        local_external_repos.append(ext_main)
+    for alt_repo in _alternate_external_repos(sub_git_dir, removal_scope):
+        if alt_repo not in local_external_repos:
+            local_external_repos.append(alt_repo)
+
+    missing_commits: list[tuple[str, str]] = []
+    seen_commit_oids: dict[str, bool] = {}
+    for label, oid in commit_targets:
+        if oid not in seen_commit_oids:
+            seen_commit_oids[oid] = any(_repo_retains_commit(repo, oid) for repo in local_external_repos)
+        if not seen_commit_oids[oid]:
+            missing_commits.append((label, oid))
+
+    local_ext_tag_maps = [_repo_exact_tags(repo) for repo in local_external_repos] if tag_targets else []
+    missing_tags = [
+        (ref, oid)
+        for ref, oid in tag_targets
+        if not any(tmap.get(ref) == oid for tmap in local_ext_tag_maps)
+    ]
+
+    if not missing_commits and not missing_tags:
         return []
 
-    # Check offline external retention in main checkout's distinct submodule first.
-    main_tags = _main_submodule_tag_map(sub_git_dir, external_sub_path)
-    remaining = [(ref, oid) for ref, oid in unreachable_tags if oid not in main_tags.get(ref, set())]
-    if not remaining:
-        return []
+    # Source 2: surviving local remotes (outside removal_scope) or live network ls-remote.
+    local_remotes, network_remotes = _remote_live_refs(sub_path, sub_git_dir, removal_scope)
 
-    # Fall back to configured remotes only for tags not already proven retained locally.
-    remote_tags = _remote_tag_map(sub_path)
-    for refname, commit_oid in remaining:
-        if commit_oid not in remote_tags.get(refname, set()):
-            return [f'unretained local tag {refname} ({commit_oid[:12]})']
+    for label, oid in missing_commits:
+        retained = any(_repo_retains_commit(remote_repo, oid) for remote_repo in local_remotes)
+        if not retained:
+            retained = any(_network_retains_commit(sub_path, oid, tips) for tips, _ in network_remotes)
+        if not retained:
+            return [f'unretained local commit on {label} ({oid[:12]})']
+
+    if missing_tags:
+        local_remote_tag_maps = [_repo_exact_tags(remote_repo) for remote_repo in local_remotes]
+        for refname, obj_oid in missing_tags:
+            retained = any(tmap.get(refname) == obj_oid for tmap in local_remote_tag_maps)
+            if not retained:
+                retained = any(tmap.get(refname) == obj_oid for _, tmap in network_remotes)
+            if not retained:
+                return [f'unretained local tag {refname} ({obj_oid[:12]})']
     return []
 
 
@@ -347,6 +491,7 @@ def _inspect_submodules_recursive(
     *,
     prefix: str,
     main_parent_root: Path | None,
+    removal_scope: tuple[Path, ...],
     visited: set[tuple[int, int]],
 ) -> list[str]:
     hazards: list[str] = []
@@ -385,8 +530,11 @@ def _inspect_submodules_recursive(
         for check in (
             lambda: in_progress_hazards(sub_git_dir),
             lambda: status_hazards(sub_toplevel, allow_top_level_target_dirs=False),
+            lambda: index_flag_hazards(sub_toplevel),
             lambda: stash_hazards(sub_toplevel),
-            lambda: unretained_ref_hazards(sub_toplevel, sub_git_dir, external_sub_path=ext_sub),
+            lambda: unretained_ref_hazards(
+                sub_toplevel, sub_git_dir, external_sub_path=ext_sub, removal_scope=removal_scope,
+            ),
         ):
             found = check()
             if found:
@@ -398,6 +546,7 @@ def _inspect_submodules_recursive(
             sub_common_dir,
             prefix=label,
             main_parent_root=ext_sub,
+            removal_scope=removal_scope,
             visited=visited,
         )
         if nested:
@@ -414,9 +563,9 @@ def worktree_hazards(
 ) -> list[str]:
     """Return a non-empty list of safety hazards if removing `worktree_path` could lose data."""
     try:
-        wt_resolved = worktree_path.resolve(strict=True)
         if worktree_path.is_symlink():
             return ['worktree path is a symlink']
+        wt_resolved = worktree_path.resolve(strict=True)
         toplevel, git_dir, common_dir = _repo_paths(wt_resolved)
         if toplevel != wt_resolved:
             return [f'worktree toplevel mismatch ({toplevel} != {wt_resolved})']
@@ -429,6 +578,11 @@ def worktree_hazards(
         if hazards:
             return hazards
 
+        hazards = index_flag_hazards(wt_resolved)
+        if hazards:
+            return hazards
+
+        removal_scope = (wt_resolved, git_dir)
         st = wt_resolved.stat()
         visited = {(st.st_dev, st.st_ino)}
         return _inspect_submodules_recursive(
@@ -437,6 +591,7 @@ def worktree_hazards(
             common_dir,
             prefix='',
             main_parent_root=main_root,
+            removal_scope=removal_scope,
             visited=visited,
         )
     except (SafetyCheckError, OSError) as error:

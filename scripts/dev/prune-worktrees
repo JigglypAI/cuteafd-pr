@@ -11,6 +11,7 @@ are not checked; --apply removes only clean, merged worktrees (or clean
 worktrees whose tracked origin branch was deleted).
 """
 import argparse
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import subprocess
@@ -23,6 +24,18 @@ import cuteafd_paths  # noqa: E402
 import worktree_safety  # noqa: E402
 
 BASE = 'origin/dev'
+
+
+@dataclass(frozen=True)
+class CandidateSnapshot:
+    raw_path: Path
+    resolved_path: Path
+    dir_identity: tuple[int, int]
+    git_dir: Path
+    branch: str
+    head: str
+    task: str
+    eligible_via: str
 
 
 def git(root, *args, check=True, readonly=True):
@@ -124,37 +137,119 @@ def inspect_worktree(path, main_path, task, cwds):
     return reasons
 
 
-def main():
+def fetch_remote_branches(root):
+    remote = git(root, 'ls-remote', '--heads', 'origin').stdout
+    return {line.split('\t', 1)[1].removeprefix('refs/heads/')
+            for line in remote.splitlines() if '\t' in line}
+
+
+def compute_eligibility(root, head, branch, remote_branches):
+    merged = git(root, 'merge-base', '--is-ancestor', head, BASE, check=False)
+    if merged.returncode not in (0, 1):
+        raise ValueError('could not check merge ancestry')
+    if merged.returncode == 0:
+        return 'merged'
+    upstream = git(root, 'for-each-ref', '--format=%(upstream)',
+                   'refs/heads/' + branch).stdout.strip() if branch else ''
+    deleted = bool(branch and branch not in remote_branches and
+                   upstream == 'refs/remotes/origin/' + branch)
+    return 'deleted-upstream' if deleted else None
+
+
+def capture_identity(raw_path, main_path, main_git_dir):
+    if raw_path.is_symlink():
+        raise ValueError('worktree path is a symlink')
+    st = os.lstat(raw_path)
+    resolved = raw_path.resolve(strict=True)
+    if resolved == main_path:
+        raise ValueError('worktree resolves to main checkout')
+    git_dir = Path(git(resolved, 'rev-parse', '--absolute-git-dir').stdout.strip()).resolve(strict=True)
+    if git_dir == main_git_dir:
+        raise ValueError('worktree shares main git-dir')
+    return resolved, (st.st_dev, st.st_ino), git_dir
+
+
+def recheck_candidate(root, scanned):
+    """Re-verify full registration identity, branch, eligibility, liveness, mounts, and submodule safety."""
+    try:
+        live_entries = list(entries(root))
+        if not live_entries:
+            return 'no registered worktrees'
+        current_main = Path(live_entries[0]['worktree']).resolve(strict=True)
+        current_main_git_dir = Path(
+            git(current_main, 'rev-parse', '--absolute-git-dir').stdout.strip()
+        ).resolve(strict=True)
+        live_entry = next(
+            (item for item in live_entries if Path(item['worktree']).resolve(strict=False) == scanned.resolved_path),
+            None,
+        )
+        if live_entry is None:
+            return 'worktree registration disappeared during scan'
+        if 'locked' in live_entry:
+            return 'worktree became locked during scan'
+        live_raw = Path(live_entry['worktree'])
+        if live_raw != scanned.raw_path or live_raw.is_symlink():
+            return 'worktree raw path changed or became symlink during scan'
+        live_resolved, live_identity, live_git_dir = capture_identity(
+            live_raw, current_main, current_main_git_dir,
+        )
+        if live_resolved != scanned.resolved_path:
+            return 'worktree resolved path changed during scan'
+        if live_identity != scanned.dir_identity:
+            return 'worktree directory identity changed during scan'
+        if live_git_dir != scanned.git_dir:
+            return 'worktree git-dir changed during scan'
+        live_branch = live_entry.get('branch', '').removeprefix('refs/heads/')
+        live_head = live_entry.get('HEAD', '')
+        live_task = live_branch.removeprefix('work/') if live_branch else live_resolved.name.removeprefix('cuteafd-')
+        if live_branch != scanned.branch:
+            return f'branch changed during scan ({scanned.branch!r} -> {live_branch!r})'
+        if live_head != scanned.head:
+            return 'HEAD changed during scan'
+        if live_task != scanned.task:
+            return 'task association changed during scan'
+        merged = git(root, 'merge-base', '--is-ancestor', live_head, BASE, check=False)
+        if merged.returncode not in (0, 1):
+            return 'could not recheck merge ancestry'
+        if merged.returncode == 0:
+            live_eligible = 'merged'
+        else:
+            live_remote_branches = fetch_remote_branches(root)
+            live_eligible = compute_eligibility(root, live_head, live_branch, live_remote_branches)
+        if not live_eligible:
+            return 'worktree is no longer eligible (unmerged / remote restored)'
+        now = live_cwds()
+        recheck = inspect_worktree(live_resolved, current_main, live_task, now)
+        if recheck:
+            return f'changed during scan ({", ".join(recheck)})'
+    except (ValueError, OSError, KeyError, worktree_safety.SafetyCheckError) as error:
+        return f'recheck failed ({error})'
+    return None
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--apply', action='store_true')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         root = Path(git(Path.cwd(), 'rev-parse', '--show-toplevel').stdout.strip())
         worktrees = list(entries(root))
         # The first registered entry is the main checkout, even from a linked cwd.
-        main_path = Path(worktrees[0]['worktree']).resolve()
+        main_path = Path(worktrees[0]['worktree']).resolve(strict=True)
+        main_git_dir = Path(git(main_path, 'rev-parse', '--absolute-git-dir').stdout.strip()).resolve(strict=True)
         git(root, 'rev-parse', '--verify', BASE)
-        remote = git(root, 'ls-remote', '--heads', 'origin').stdout
-        remote_branches = {line.split('\t', 1)[1].removeprefix('refs/heads/')
-                           for line in remote.splitlines() if '\t' in line}
+        remote_branches = fetch_remote_branches(root)
         cwds = live_cwds()
         print("caveat: processes whose cwd can't be read are not checked; --apply removes only clean, merged worktrees")
         print('        (also clean worktrees whose tracked origin branch was deleted)')
         candidates, keep = [], []
         for entry in worktrees:
             raw_path = Path(entry['worktree'])
-            path = raw_path.resolve()
+            path = raw_path.resolve(strict=False)
             if path == main_path:
                 continue
             branch = entry.get('branch', '').removeprefix('refs/heads/')
-            merged = git(root, 'merge-base', '--is-ancestor', entry['HEAD'], BASE, check=False)
-            if merged.returncode not in (0, 1):
-                raise ValueError('could not check merge ancestry')
-            upstream = git(root, 'for-each-ref', '--format=%(upstream)',
-                           'refs/heads/' + branch).stdout.strip() if branch else ''
-            deleted = bool(branch and branch not in remote_branches and
-                           upstream == 'refs/remotes/origin/' + branch)
-            eligible = merged.returncode == 0 or deleted
+            eligible_via = compute_eligibility(root, entry['HEAD'], branch, remote_branches)
             reasons = []
             if 'locked' in entry:
                 reasons.append('locked')
@@ -162,44 +257,43 @@ def main():
                 reasons.append('worktree path is a symlink')
             task = branch.removeprefix('work/') if branch else path.name.removeprefix('cuteafd-')
             reasons.extend(inspect_worktree(path, main_path, task, cwds))
-            if not eligible:
+            if not eligible_via:
                 reasons.append('unmerged branch (not proven deleted on origin)')
+            identity = None
+            if not reasons:
+                try:
+                    resolved, dir_identity, wt_git_dir = capture_identity(raw_path, main_path, main_git_dir)
+                    identity = CandidateSnapshot(
+                        raw_path=raw_path,
+                        resolved_path=resolved,
+                        dir_identity=dir_identity,
+                        git_dir=wt_git_dir,
+                        branch=branch,
+                        head=entry['HEAD'],
+                        task=task,
+                        eligible_via=eligible_via,
+                    )
+                except (ValueError, OSError) as error:
+                    reasons.append(f'identity check failed ({error})')
             if reasons:
                 keep.append((path, ', '.join(reasons)))
             else:
-                candidates.append((path, entry['HEAD'], task))
+                candidates.append(identity)
         print('remove' if args.apply else 'would remove (dry run)')
-        for path, scanned_head, task in candidates:
-            # Recheck registration, liveness, mounts, dirt, and submodules immediately before removal.
+        for scanned in candidates:
+            # Recheck full identity, branch, eligibility, liveness, mounts, dirt, and submodules immediately before removal.
             if args.apply:
-                live_entries = list(entries(root))
-                current_main = Path(live_entries[0]['worktree']).resolve()
-                live_entry = next(
-                    (item for item in live_entries if Path(item['worktree']).resolve() == path),
-                    None,
-                )
-                if (
-                    path == current_main
-                    or live_entry is None
-                    or 'locked' in live_entry
-                    or live_entry.get('HEAD') != scanned_head
-                ):
-                    keep.append((path, 'changed during scan'))
+                problem = recheck_candidate(root, scanned)
+                if problem is not None:
+                    keep.append((scanned.resolved_path, problem))
                     continue
-                now = live_cwds()
-                recheck = inspect_worktree(path, current_main, task, now)
-                if recheck:
-                    keep.append((path, f'changed during scan ({", ".join(recheck)})'))
-                    continue
-                git(root, 'worktree', 'remove', '--force', str(path), readonly=False)
-            print(f'  {path}')
-        if args.apply:
-            git(root, 'worktree', 'prune', readonly=False)
+                git(root, 'worktree', 'remove', '--force', str(scanned.resolved_path), readonly=False)
+            print(f'  {scanned.resolved_path}')
         print('keep (review)')
         for path, reason in keep:
             print(f'  {path}: {reason}')
         print('orphan dirs (list only)')
-        registered = {Path(item['worktree']).resolve() for item in worktrees}
+        registered = {Path(item['worktree']).resolve(strict=False) for item in worktrees}
         for path in sorted((Path.home() / 'Developer').glob('cuteafd-*')):
             if path.is_dir() and path.resolve() not in registered:
                 print(f'  {path}')

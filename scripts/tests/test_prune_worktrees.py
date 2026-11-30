@@ -1,6 +1,8 @@
+import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -322,7 +324,7 @@ def test_worktree_safety_confinement_symlink_and_mount_checks(sub_world):
     sym_hazards = worktree_safety.worktree_hazards(wt_sym, main_root=main_repo, allow_top_level_target_dirs=True)
     assert sym_hazards and '.git is a symlink' in sym_hazards[0]
 
-    # 3. Active mount detection and fail-closed missing mountinfo.
+    # 3. Active mount detection, malformed mountinfo fail-closed, and missing mountinfo fail-closed.
     mountinfo = tmp_path / 'mountinfo'
     mountinfo.write_text(
         f'22 1 0:20 / / rw - ext4 /dev/sda1 rw\n'
@@ -330,8 +332,179 @@ def test_worktree_safety_confinement_symlink_and_mount_checks(sub_world):
     )
     mounts = worktree_safety.active_mounts_under(wt_escape, mountinfo_path=mountinfo)
     assert mounts and 'active mount' in mounts[0]
+    malformed = tmp_path / 'mountinfo-bad'
+    malformed.write_text('22 1 0:20 / / rw - ext4 /dev/sda1 rw\ncorrupt-row-without-separator\n')
+    bad_mounts = worktree_safety.active_mounts_under(wt_escape, mountinfo_path=malformed)
+    assert bad_mounts and 'malformed mountinfo row 2' in bad_mounts[0]
     missing = worktree_safety.active_mounts_under(wt_escape, mountinfo_path=tmp_path / 'no-such-mountinfo')
     assert missing and 'cannot read mount table' in missing[0]
+
+
+def test_external_retention_rejects_stale_candidate_remotes_and_preserves_exact_tags(sub_world):
+    main_repo, home, make_wt, tmp_path = sub_world
+
+    # Publish an annotated tag v1.0 to the surviving sub-origin remote & main/sub.
+    _git_sub(main_repo / 'sub', 'tag', '-a', 'v1.0', '-m', 'release v1.0')
+    _git_sub(main_repo / 'sub', 'push', 'origin', 'refs/tags/v1.0')
+
+    # (a) Stale candidate-only refs/remotes/origin/main pointing at an unpushed local branch commit
+    # (with HEAD back at the clean pinned commit so top-level git status is 100% clean) MUST be refused.
+    wt_stale, sub_stale, _ = make_wt('stale-remote')
+    base_oid = _git_sub(sub_stale, 'rev-parse', 'HEAD')
+    _git_sub(sub_stale, 'checkout', '-b', 'wip-forged')
+    (sub_stale / 'sub.txt').write_text('unpushed commit forged into local remote ref\n')
+    _git_sub(sub_stale, 'add', 'sub.txt')
+    _git_sub(sub_stale, 'commit', '-m', 'local-only forged remote')
+    forged_oid = _git_sub(sub_stale, 'rev-parse', 'HEAD')
+    _git_sub(sub_stale, 'update-ref', 'refs/remotes/origin/main', forged_oid)
+    _git_sub(sub_stale, 'checkout', '--detach', base_oid)
+    assert _git_sub(wt_stale, 'status', '--porcelain=v1') == ''
+    _age_tree(wt_stale)
+
+    # (b) Local-only annotated tag pointing at an ALREADY-PUSHED commit MUST be refused.
+    wt_local_tag, sub_local_tag, _ = make_wt('local-annot-tag')
+    _git_sub(sub_local_tag, 'tag', '-a', 'local-note', '-m', 'keep this local annotation')
+    _age_tree(wt_local_tag)
+
+    # (c) Re-annotated tag with same name as upstream v1.0 but different tag object OID MUST be refused.
+    wt_retag, sub_retag, _ = make_wt('retagged-v1')
+    _git_sub(sub_retag, 'tag', '-f', '-a', 'v1.0', '-m', 'local modified annotation')
+    _age_tree(wt_retag)
+
+    # (d) Clean worktree carrying the exact externally-retained commit + exact annotated tag v1.0 MUST pass.
+    wt_ok, sub_ok, _ = make_wt('retained-ok')
+    assert _git_sub(sub_ok, 'rev-parse', 'refs/tags/v1.0') == _git_sub(main_repo / 'sub', 'rev-parse', 'refs/tags/v1.0')
+    _age_tree(wt_ok)
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), '--apply'],
+        cwd=main_repo,
+        env={**os.environ, 'HOME': str(home)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not wt_ok.exists()
+    assert wt_stale.exists() and _git_sub(sub_stale, 'rev-parse', 'refs/heads/wip-forged') == forged_oid
+    assert wt_local_tag.exists() and _git_sub(sub_local_tag, 'rev-parse', '--verify', 'refs/tags/local-note')
+    assert wt_retag.exists()
+    _, keeping = result.stdout.split('keep (review)')
+    assert str(wt_stale) in keeping and 'unretained local commit' in keeping
+    assert str(wt_local_tag) in keeping and 'unretained local tag refs/tags/local-note' in keeping
+    assert str(wt_retag) in keeping and 'unretained local tag refs/tags/v1.0' in keeping
+
+
+@pytest.mark.parametrize('scope', ['top-level', 'sub', 'nested'])
+@pytest.mark.parametrize('flag', ['--assume-unchanged', '--skip-worktree'])
+def test_apply_refuses_assume_unchanged_and_skip_worktree_flags(sub_world, scope, flag):
+    main_repo, home, make_wt, _ = sub_world
+    wt, sub, nested = make_wt(f'idx-{scope}-{flag.lstrip("-")}')
+    target_repo = {'top-level': wt, 'sub': sub, 'nested': nested}[scope]
+    tracked_name = {'top-level': 'root.txt', 'sub': 'sub.txt', 'nested': 'nested.txt'}[scope]
+    (target_repo / tracked_name).write_text('hidden tracked edit\n')
+    _git_sub(target_repo, 'update-index', flag, tracked_name)
+    # Confirm porcelain status alone is blind to this hidden tracked edit.
+    assert _git_sub(target_repo, 'status', '--porcelain=v1') == ''
+    _age_tree(wt)
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), '--apply'],
+        cwd=main_repo,
+        env={**os.environ, 'HOME': str(home)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert wt.exists(), f'{scope} {flag} hidden edit was destroyed!'
+    assert (target_repo / tracked_name).read_text() == 'hidden tracked edit\n'
+    _, keeping = result.stdout.split('keep (review)')
+    assert str(wt) in keeping
+    expected_token = 'assume-unchanged' if flag == '--assume-unchanged' else 'skip-worktree'
+    assert expected_token in keeping
+
+
+def test_apply_does_not_globally_prune_missing_worktree_admin_metadata(sub_world):
+    main_repo, home, make_wt, _ = sub_world
+    wt_missing, _, _ = make_wt('missing-admin')
+    wt_clean, _, _ = make_wt('clean-prunable')
+    admin_dir = Path(_git_sub(wt_missing, 'rev-parse', '--absolute-git-dir'))
+    assert admin_dir.is_dir()
+    # Delete the working directory while leaving its registered git admin metadata intact.
+    shutil.rmtree(wt_missing)
+    assert not wt_missing.exists() and admin_dir.is_dir()
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), '--apply'],
+        cwd=main_repo,
+        env={**os.environ, 'HOME': str(home)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not wt_clean.exists()
+    assert admin_dir.is_dir(), 'unrelated missing worktree admin metadata was unexpectedly pruned!'
+    _, keeping = result.stdout.split('keep (review)')
+    assert str(wt_missing) in keeping and 'missing directory' in keeping
+
+
+def test_recheck_candidate_refuses_branch_identity_and_eligibility_changes(sub_world):
+    main_repo, _, make_wt, _ = sub_world
+    loader = importlib.machinery.SourceFileLoader('prune_worktrees_mod', str(SCRIPT))
+    spec = importlib.util.spec_from_loader('prune_worktrees_mod', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+
+    wt, _, _ = make_wt('recheck-race')
+    main_git_dir = Path(_git_sub(main_repo, 'rev-parse', '--absolute-git-dir')).resolve(strict=True)
+    head = _git_sub(wt, 'rev-parse', 'HEAD')
+    resolved, dir_id, wt_git_dir = mod.capture_identity(wt, main_repo.resolve(strict=True), main_git_dir)
+    snapshot = mod.CandidateSnapshot(
+        raw_path=wt,
+        resolved_path=resolved,
+        dir_identity=dir_id,
+        git_dir=wt_git_dir,
+        branch='work/recheck-race',
+        head=head,
+        task='recheck-race',
+        eligible_via='merged',
+    )
+    assert mod.recheck_candidate(main_repo, snapshot) is None
+
+    # 1. Changing branch at the EXACT same SHA must be refused.
+    _git_sub(wt, 'checkout', '-b', 'work/switched-same-sha')
+    reason = mod.recheck_candidate(main_repo, snapshot)
+    assert reason is not None and 'branch changed during scan' in reason
+    _git_sub(wt, 'checkout', 'work/recheck-race')
+
+    # 2. Directory identity mismatch must be refused.
+    bad_id = mod.CandidateSnapshot(**{**snapshot.__dict__, 'dir_identity': (dir_id[0], dir_id[1] + 1)})
+    reason = mod.recheck_candidate(main_repo, bad_id)
+    assert reason is not None and 'directory identity changed' in reason
+
+    # 3. Deleted-upstream eligibility revoked (branch re-pushed on origin) must be refused.
+    wt_del, _, _ = make_wt('recheck-deleted', init_submodules=False)
+    (wt_del / 'root.txt').write_text('unmerged change\n')
+    _git_sub(wt_del, 'add', 'root.txt')
+    _git_sub(wt_del, 'commit', '-m', 'unmerged')
+    _git_sub(main_repo, 'push', '-u', 'origin', 'work/recheck-deleted')
+    _git_sub(main_repo, 'push', 'origin', '--delete', 'work/recheck-deleted')
+    _age_tree(wt_del)
+    del_head = _git_sub(wt_del, 'rev-parse', 'HEAD')
+    del_res, del_id, del_git_dir = mod.capture_identity(wt_del, main_repo.resolve(strict=True), main_git_dir)
+    del_snap = mod.CandidateSnapshot(
+        raw_path=wt_del,
+        resolved_path=del_res,
+        dir_identity=del_id,
+        git_dir=del_git_dir,
+        branch='work/recheck-deleted',
+        head=del_head,
+        task='recheck-deleted',
+        eligible_via='deleted-upstream',
+    )
+    assert mod.recheck_candidate(main_repo, del_snap) is None
+    _git_sub(main_repo, 'push', 'origin', 'work/recheck-deleted')
+    reason = mod.recheck_candidate(main_repo, del_snap)
+    assert reason is not None and 'no longer eligible' in reason
 
 
 def test_rebase_across_move_remove_scratch_worktree_guard(sub_world):
