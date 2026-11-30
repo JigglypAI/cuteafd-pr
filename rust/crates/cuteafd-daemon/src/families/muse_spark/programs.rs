@@ -5,7 +5,8 @@
 //! (one RTX), `muse2_*` 64 per GPU (head-split TP2); geometry-free programs
 //! (norms, gate, router, softcap) exist once per prefix. K6 core projections
 //! are bound by package geometry (`shared/dense_trellis.rs`), not here.
-use anyhow::Result;
+use anyhow::{ensure, Result};
+use cuteafd_core::{GqaRowKvLayout, GqaRowServingLayout};
 use cuteafd_ffi::programs::{Program, Programs};
 
 /// The shared rotary-table builder the sliding layers' tables come from
@@ -65,15 +66,37 @@ pub(crate) fn required(ranks: usize) -> Result<Vec<(String, &'static [&'static s
 
 pub(crate) fn required_with_format(ranks: usize,
     format: cuteafd_core::GqaRowKvLayout) -> Result<Vec<(String, &'static [&'static str])>> {
+    required_with_formats(ranks, format.into(), format.into())
+}
+
+pub(crate) fn required_with_formats(ranks: usize, full: GqaRowServingLayout,
+    sliding: GqaRowServingLayout) -> Result<Vec<(String, &'static [&'static str])>> {
+    ensure!(!matches!(sliding, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4),
+        "Muse SWA may not contain i4");
     let head = prefix(ranks)?;
     Ok(POINTWISE.iter().map(|(stem, pointers)| (format!("muse_{stem}"), *pointers))
         .chain(PER_HEADS.iter().map(|(stem, pointers)| {
-            let suffix = if (match format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false })
-                && (stem.starts_with("qk_norm_") || stem.starts_with("attention_full_")
-                    || stem.starts_with("attention_swa_") || *stem == "swa_commit") { "_kv_fp8" } else { "" };
-            (format!("{head}_{stem}{suffix}"), *pointers)
-        }))
-        .collect())
+            (name_for_formats(head, stem, full, sliding).expect("catalogued per-heads program"), *pointers)
+        })).collect())
+}
+
+/// Exact lookup, using the same catalogue and KV suffix as startup binding.
+pub(crate) fn name_for(prefix: &str, stem: &str, format: GqaRowKvLayout) -> Option<String> {
+    name_for_formats(prefix, stem, format.into(), format.into())
+}
+
+pub(crate) fn name_for_formats(prefix: &str, stem: &str, full: GqaRowServingLayout,
+    sliding: GqaRowServingLayout) -> Option<String> {
+    if POINTWISE.iter().any(|(name, _)| *name == stem) {
+        Some(format!("muse_{stem}"))
+    } else if PER_HEADS.iter().any(|(name, _)| *name == stem) {
+        let suffix = match cuteafd_core::coordinator_programs::muse_kv_stem_is_swa(stem) {
+            Some(true) => sliding.program_suffix(),
+            Some(false) => full.program_suffix(),
+            None => "",
+        };
+        Some(format!("{prefix}_{stem}{suffix}"))
+    } else { None }
 }
 
 /// Resolve every required program on the current device: a missing program or
@@ -84,7 +107,35 @@ pub(crate) fn bind<'a>(programs: &'a Programs<'a>, ranks: usize) -> Result<Vec<(
 
 pub(crate) fn bind_with_format<'a>(programs: &'a Programs<'a>, ranks: usize,
     format: cuteafd_core::GqaRowKvLayout) -> Result<Vec<(String, Program<'a>)>> {
-    required_with_format(ranks, format)?.into_iter().map(|(name, pointers)| {
+    bind_with_formats(programs, ranks, format.into(), format.into())
+}
+
+pub(crate) fn bind_with_formats<'a>(programs: &'a Programs<'a>, ranks: usize,
+    full: GqaRowServingLayout, sliding: GqaRowServingLayout) -> Result<Vec<(String, Program<'a>)>> {
+    prefix(ranks)?;
+    let heads = 128 / ranks;
+    let kv_heads = 16 / ranks;
+    required_with_formats(ranks, full, sliding)?.into_iter().map(|(name, pointers)| {
+        // The exported K3 pointer ABI is identical to legacy, but integer
+        // geometry names its version, grouping and K/V code widths.
+        let stem = name.split_once('_').map(|(_, stem)| stem).unwrap_or_default();
+        for base in cuteafd_core::coordinator_programs::MUSE_KV_STEMS {
+            if stem == *base || stem.strip_prefix(*base).is_some_and(|suffix| suffix.starts_with("_kv_")) {
+                let is_swa = cuteafd_core::coordinator_programs::muse_kv_stem_is_swa(base) == Some(true);
+                let format = if is_swa { sliding } else { full };
+                if let Some(layout) = format.integer() {
+                    let g = &programs.spec(&name)?.geometry;
+                    ensure!(g["heads"] == heads && g["kv_heads"] == kv_heads
+                        && g["kv_cache"] == layout.label()
+                        && g["record_bytes"] == format.record_bytes(kv_heads, 64)
+                        && g["kv_layout_version"] == cuteafd_core::KV_INT_LAYOUT_VERSION
+                        && g["kv_group"] == cuteafd_core::KV_INT_GROUP
+                        && g["k_format"] == layout.k().label() && g["v_format"] == layout.v().label(),
+                        "{name}: Muse integer KV geometry differs from retained layout");
+                }
+                break;
+            }
+        }
         let program = programs.program(&name, pointers)?;
         Ok((name, program))
     }).collect()
@@ -115,6 +166,35 @@ mod tests {
                 }
             }
             assert_eq!(replaced, 7);
+        }
+    }
+
+    #[test]
+    fn rank_lookup_never_falls_back_to_bf16_or_unsplit_attention() {
+        use cuteafd_core::GqaRowKvLayout::{Bf16, Fp8};
+        assert_eq!(name_for("muse2", "attention_full_decode", Fp8).as_deref(),
+            Some("muse2_attention_full_decode_kv_fp8"));
+        assert_eq!(name_for("muse2", "attention_full_decode", Bf16).as_deref(),
+            Some("muse2_attention_full_decode"));
+        assert_eq!(name_for("muse2", "router", Fp8).as_deref(), Some("muse_router"));
+        assert!(name_for("muse2", "attention_full_decode_kv_i8", Bf16).is_none());
+    }
+
+    #[test]
+    fn independent_full_and_swa_formats_select_exact_native_names() {
+        for ranks in [1, 2] {
+            let prefix = prefix(ranks).unwrap();
+            for slide in [GqaRowServingLayout::Bf16, GqaRowServingLayout::Fp8, GqaRowServingLayout::I8] {
+                let required = required_with_formats(ranks, GqaRowServingLayout::I8I4, slide).unwrap();
+                let selected = |stem: &str| name_for_formats(prefix, stem, GqaRowServingLayout::I8I4, slide).unwrap();
+                assert_eq!(selected("qk_norm_nope_full"), format!("{prefix}_qk_norm_nope_full_kv_i8_i4"));
+                assert_eq!(selected("attention_full_decode"), format!("{prefix}_attention_full_decode_kv_i8_i4"));
+                assert_eq!(selected("qk_norm_rope_swa"), format!("{prefix}_qk_norm_rope_swa{}", slide.program_suffix()));
+                assert_eq!(selected("swa_commit"), format!("{prefix}_swa_commit{}", slide.program_suffix()));
+                for (name, _) in required { assert!(cuteafd_core::coordinator_programs::muse_kv_program(&name, GqaRowServingLayout::I8I4, slide)); }
+            }
+            assert!(required_with_formats(ranks, GqaRowServingLayout::I8I4, GqaRowServingLayout::I4).is_err());
+            assert!(required_with_formats(ranks, GqaRowServingLayout::I8I4, GqaRowServingLayout::I8I4).is_err());
         }
     }
 

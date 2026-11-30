@@ -12,8 +12,8 @@ pub use allocator::{
 pub use backing_store::{KvBackedBlock, KvCacheBackingStore};
 pub use config::{KvCacheConfig, KvCacheDType, KvLayout, MlaKvCacheRepresentation};
 pub use format::{
-    canonical_kv_value, parse_single_kv, DsparkRingKvLayout, GqaKvFormat, GqaPagePlaneKvLayout, GqaPlaneKvLayout,
-    GqaRowKvLayout, KvFormatError, KvFormatSet, KvPrecision, MimoKvLayout, MlaKvFormat, MlaKvLayout, PhysicalKvLayout,
+    canonical_kv_value, parse_single_kv, DsparkRingKvLayout, GqaKvFormat, GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaPlaneServingLayout, WindowedPlaneKvLayout,
+    GqaRowKvLayout, GqaRowServingLayout, KvFormatError, KvFormatSet, KvPrecision, MimoKvLayout, MimoServingKvLayout, MlaKvFormat, MlaKvLayout, PhysicalKvLayout,
     MLA_FP8_SCALE_GROUP, MLA_LATENT_DIMS, MLA_ROPE_DIMS, DSPARK_RING_DIMS, DSPARK_RING_SCALE_GROUP, K2_MLA_KV_SERVING, K3_P3C_KV_SERVING, require_p3c_kv_serving,
     KIMI_K2_MLA_KV_SERVING, HY4_K2_MLA_KV_SERVING, K3_P3D_KV_SERVING, require_p3d_kv_serving,
 };

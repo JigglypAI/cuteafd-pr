@@ -63,34 +63,38 @@ pub(crate) enum LayerKv {
 pub(crate) struct RankPrograms<'a> {
     bound: BTreeMap<String, Program<'a>>,
     prefix: &'static str,
-    format: cuteafd_core::GqaRowKvLayout,
+    full_format: cuteafd_core::GqaRowServingLayout,
+    sliding_format: cuteafd_core::GqaRowServingLayout,
     exact_cap: usize,
 }
 
 impl<'a> RankPrograms<'a> {
     pub(crate) fn bind(programs: &'a Programs<'a>, ranks: usize,
         format: cuteafd_core::GqaRowKvLayout) -> Result<Self> {
+        Self::bind_with_formats(programs, ranks, format.into(), format.into())
+    }
+
+    pub(crate) fn bind_with_formats(programs: &'a Programs<'a>, ranks: usize,
+        full: cuteafd_core::GqaRowServingLayout, sliding: cuteafd_core::GqaRowServingLayout) -> Result<Self> {
         use crate::shared::prefill_packing::{coordinator_row_cap, ProgramRows};
-        let inventory = programs::required_with_format(ranks, format)?;
+        let inventory = programs::required_with_formats(ranks, full, sliding)?;
         let exact_cap = coordinator_row_cap(programs, inventory.iter().map(|(name, _)| {
-            let role = if name.contains("attention_full_") || name.contains("attention_swa_") || name.ends_with("swa_commit") || name.ends_with("swa_commit_kv_fp8") {
+            let role = if name.contains("attention_full_") || name.contains("attention_swa_") || name.contains("_swa_commit") {
                 ProgramRows::SequenceLocal
             } else { ProgramRows::PackedRows };
             (name.as_str(), role)
         }), usize::MAX)?;
-        Ok(Self { bound: programs::bind_with_format(programs, ranks, format)?.into_iter().collect(), prefix: programs::prefix(ranks)?, format, exact_cap })
+        Ok(Self { bound: programs::bind_with_formats(programs, ranks, full, sliding)?.into_iter().collect(),
+            prefix: programs::prefix(ranks)?, full_format: full, sliding_format: sliding, exact_cap })
     }
 
     pub(crate) fn packed_cap(&self) -> usize { self.exact_cap }
 
     /// A geometry-free (`muse_`) or per-heads (`muse_`/`muse2_`) program.
     fn get(&self, stem: &str) -> Result<&Program<'a>> {
-        let suffix = if (match self.format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false })
-            && (stem.starts_with("qk_norm_") || stem.starts_with("attention_full_")
-                || stem.starts_with("attention_swa_") || stem == "swa_commit") { "_kv_fp8" } else { "" };
-        let heads = format!("{}_{stem}{suffix}", self.prefix);
-        self.bound.get(&heads).or_else(|| self.bound.get(&format!("muse_{stem}")))
-            .with_context(|| format!("Muse program {stem} not bound"))
+        let name = programs::name_for_formats(self.prefix, stem, self.full_format, self.sliding_format)
+            .with_context(|| format!("unknown Muse program stem {stem}"))?;
+        self.bound.get(&name).with_context(|| format!("Muse program {name} not bound"))
     }
 
     /// # Safety

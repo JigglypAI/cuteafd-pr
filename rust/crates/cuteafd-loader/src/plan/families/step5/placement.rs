@@ -90,6 +90,8 @@ pub(super) fn layout(
     );
     let prefixes = super::native::program_prefixes(coordinators == 2);
     let mut programs = ProgramSet::from_manifest(&manifest, prefixes);
+    programs.names.retain(|name| opts.step5_kv.program_enabled(name));
+    programs.scratch.retain(|(name, _)| opts.step5_kv.program_enabled(name));
     native_selection.augment_programs(&mut programs);
     let entries = manifest["programs"]
         .as_array()
@@ -169,7 +171,7 @@ pub(super) fn layout(
     let mut inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: opts.spark_capacities(spark_ranks), graph_layout: crate::serving_capacity::step5_graphs::Step5GraphLayout::resolve(
             &catalog, &contract, coordinators, spark_ranks), decode_graphs: opts.decode_graphs, host: super::admission::HostInputs::from_contract(&contract, coordinators,
             crate::plan::layout::recipe_host_memory(opts)?, opts.host_cache_bytes, 8 << 30)?, resident_weight_limit: Some(ResidentWeights(opts.weight_budget_bytes)), spark_reply_formats: opts.spark_reply_formats,
-                kv_format: opts.step5_kv, bf16_target_head: opts.bf16_target_head,
+                full_format: opts.step5_kv.full, kv_format: opts.step5_kv.sliding, bf16_target_head: opts.bf16_target_head,
         inventory,
         rows: usize::try_from(shape.span_rows)?,
         waves,

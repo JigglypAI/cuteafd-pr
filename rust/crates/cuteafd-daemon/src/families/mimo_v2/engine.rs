@@ -48,7 +48,6 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Programs, Scalar, VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::families::mimo_v2::{MimoAttention, MimoKvFormats, MimoV2Config, MimoAttentionWorkspace, MimoPrefillOutput, MimoWorkspaceLayout, MimoWorkspaceOptions};
-use cuteafd_core::MimoKvLayout;
 use crate::shared::peer_split::{PeerExchange, RankDevice, DIRECT};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -927,6 +926,9 @@ impl<'a> MimoEngine<'a> {
         weights: MimoWeights<'a>, stream_owner: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize, prefill_span: usize, pages: usize,
         rings: usize, embedding: TokenEmbedding<'a>, kv_cache: MimoKvFormats,
         prefill_output: MimoPrefillOutput) -> Result<Self> {
+        ensure!(kv_cache.sliding.allowed_in_sliding(), "MiMo SWA may not contain i4");
+        ensure!(!kv_cache.requires_p3c() || cuteafd_core::K3_P3C_KV_SERVING,
+            "MiMo selected P3-C KV requires integrated serving and qualification");
         let stream = stream_owner.raw;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("kv");
         let prefill_span_rows = prefill_span_rows(prefill_span, prefill_rows)?;
@@ -1010,7 +1012,7 @@ impl<'a> MimoEngine<'a> {
     /// Bytes of `layer`'s KV record on the GPU holding it (its KV heads only under a head split).
     fn record_bytes(&self, layer: &MimoLayer<'_>) -> usize {
         let heads = self.cfg.kv_heads(layer.attention) / if layer.split { 2 } else { 1 };
-        self.cfg.record_bytes_of(heads, self.kv_cache.of(layer.attention))
+        self.kv_cache.record_layout(layer.attention).record_bytes(heads, self.cfg.head_dim, self.cfg.v_head_dim)
     }
 
     /// GPUs this engine runs on: 2 under a head split.
@@ -1057,7 +1059,7 @@ impl<'a> MimoEngine<'a> {
             let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
                 family: self.family, split_family: self.split_family,
             };
-            self.programs.load_matching(|name| selected.contains(name))?;
+            self.programs.load_matching(|name| selected.contains(name) && self.kv_cache.program_enabled(name))?;
             let _kv_scope = cuteafd_ffi::memory_ledger::scope("kv/peer");
             let kv = layers.iter().map(|layer| {
                 let record = self.record_bytes(layer);
@@ -1279,7 +1281,8 @@ impl<'a> MimoEngine<'a> {
         let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
             family: self.family, split_family: self.split_family,
         };
-        ensure!(selected.contains(name), "MiMo program {name} is outside its preloaded family set");
+        ensure!(selected.contains(name) && self.kv_cache.program_enabled(name),
+            "MiMo program {name} is outside its preloaded family set");
         let names: Vec<&str> = pointers.iter().map(|(n, _)| *n).collect();
         let program = self.programs.program(name, &names)?;
         let raw: Vec<*mut c_void> = pointers.iter().map(|(_, p)| *p).collect();
@@ -1629,7 +1632,7 @@ impl<'a> MimoEngine<'a> {
             for layer in layers {
                 // Projection and KV writer run within packed_attention's member loop.
                 let k = kind(layer.attention);
-                let kv = self.kv_cache.of(layer.attention).program_tag();
+                let kv = self.kv_cache.record_layout(layer.attention).program_tag();
                 add(format!("mimo_{k}_qkv_projection_m4096"), layer.split, SequenceLocal);
                 add(format!("mimo_{k}_qkv_post{kv}"), layer.split, SequenceLocal);
                 add(format!("mimo_{k}_attention{kv}_prefill_m4096"), layer.split, SequenceLocal);
@@ -3054,14 +3057,14 @@ impl<'a> MimoEngine<'a> {
             let pointers = [("x", w.x.buffer.ptr), ("w_qkv_fp8", layer.ptr("w_qkv_fp8")?),
                 scale("w_qkv", decode, layer)?, ("scratch", w.scratch.buffer.ptr)];
             self.run_on(rank, split, &format!("mimo_{k}_qkv_projection_{cap}"), &pointers, &self.w8_scalars(rows, decode))?;
-            let kv = self.kv_cache.of(layer.attention).program_tag();
+            let kv = self.kv_cache.record_layout(layer.attention).program_tag();
             // The projected BF16 rows remain at the scratch base on this rank's stream.
             let pointers = [("qkv", w.scratch.buffer.ptr), ("positions", bindings.producer_positions),
                 ("cos_sin", bindings.cos_sin), ("kv_slots", bindings.kv_slots),
                 ("query", w.query.buffer.ptr), ("kv_cache", records)];
             return self.run_on(rank, split, &format!("mimo_{k}_qkv_post{kv}"), &pointers, &[rows]);
         }
-        let name = format!("mimo_{k}_attention{}_{mode}_{cap}", self.kv_cache.of(layer.attention).program_tag());
+        let name = format!("mimo_{k}_attention{}_{mode}_{cap}", self.kv_cache.record_layout(layer.attention).program_tag());
         match layer.attention {
             _ if part != 1 => {}
             MimoAttention::Full => {
@@ -3070,7 +3073,7 @@ impl<'a> MimoEngine<'a> {
                     ("positions", bindings.attention_positions), ("page_table", w.page_table.buffer.ptr)];
                 if tables.decode {
                     scalars.push(Scalar::I32(DECODE_SPLITS));
-                } else if (match self.kv_cache.full { MimoKvLayout::I8 | MimoKvLayout::Fp8 => true, MimoKvLayout::Bf16 => false }) {
+                } else if self.kv_cache.record_layout(MimoAttention::Full).full_prefill_wide() {
                     // 8-bit prefill: the sequence's keys are widened once into `kv_wide`.
                     let keys = tables.positions.last().map_or(0, |&p| p + 1);
                     ensure!(keys as usize <= self.max_context, "prefill past max_context ({keys} keys)");

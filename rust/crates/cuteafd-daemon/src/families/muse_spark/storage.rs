@@ -27,7 +27,7 @@ impl KvExtents {
         ensure!(pool_tokens % PAGE_ROWS == 0 && pool_tokens > 0 && slots > 0, "Muse pool/slots geometry");
         let record = usize::try_from(cache.record_bytes)?;
         let layer_pool = usize::try_from(pool_tokens)?.checked_mul(record).context("Muse pool bytes")?;
-        let layer_rings = usize::try_from(slots * cache.ring.rows)?.checked_mul(record).context("Muse ring bytes")?;
+        let layer_rings = usize::try_from(slots * cache.ring.rows)?.checked_mul(usize::try_from(cache.sliding_record_bytes)?).context("Muse ring bytes")?;
         let full = cfg.attention.iter().filter(|k| **k == MuseAttention::Full).count();
         Ok(Self { layer_pool, layer_rings, full_layers: full, sliding_layers: cfg.layers - full })
     }
@@ -44,7 +44,8 @@ pub(crate) struct RankKv<'a> {
     pub rings: Allocation<'a>,
     pub layers: Vec<LayerKv>,
     pub extents: KvExtents,
-    pub format: cuteafd_core::GqaRowKvLayout,
+    pub full_format: cuteafd_core::GqaRowServingLayout,
+    pub sliding_format: cuteafd_core::GqaRowServingLayout,
 }
 
 impl<'a> RankKv<'a> {
@@ -53,11 +54,15 @@ impl<'a> RankKv<'a> {
         cfg: &MuseSparkConfig, ranks: usize) -> Result<()> {
         inventory.device("pool", self.pool.buffer)?;
         inventory.device("rings", self.rings.buffer)?;
-        if (match self.format { cuteafd_core::GqaRowKvLayout::Fp8 => true, cuteafd_core::GqaRowKvLayout::Bf16 => false }) {
-            let heads = cfg.kv_heads / ranks;
-            let payload = self.format.payload_bytes(heads, cfg.head_dim);
-            let stride = self.format.record_bytes(heads, cfg.head_dim);
-            for (name, buffer) in [("pool", self.pool.buffer), ("rings", self.rings.buffer)] {
+        let heads = cfg.kv_heads / ranks;
+        for (name, buffer, format) in [
+            ("pool", self.pool.buffer, self.full_format),
+            ("rings", self.rings.buffer, self.sliding_format),
+        ] {
+            if let cuteafd_core::GqaRowServingLayout::Fp8 = format {
+                let layout = cuteafd_core::GqaRowKvLayout::Fp8;
+                let payload = layout.payload_bytes(heads, cfg.head_dim);
+                let stride = layout.record_bytes(heads, cfg.head_dim);
                 inventory.view(&format!("{name}.scales"), view(buffer, payload, buffer.bytes - payload), name, buffer)?;
                 let receipt = inventory.receipts.last_mut().context("Muse scale alias")?;
                 receipt.allocation.dtype = "f32".into();
@@ -98,7 +103,7 @@ impl<'a> RankKv<'a> {
                 LayerKv::Ring { ring: view(rings.buffer, at, extents.layer_rings) }
             }
         }).collect();
-        Ok(Self { pool, rings, layers, extents, format: cache.format })
+        Ok(Self { pool, rings, layers, extents, full_format: cache.full_format, sliding_format: cache.sliding_format })
     }
 }
 
@@ -109,6 +114,22 @@ fn view(base: Buffer, offset: usize, bytes: usize) -> Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_integer_extent_keeps_full_pages_and_sliding_rings_independent() -> Result<()> {
+        use cuteafd_core::GqaRowServingLayout;
+        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        for ranks in [1, 2] {
+            let full = GqaRowServingLayout::I8I4;
+            let slide = GqaRowServingLayout::Bf16;
+            let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, slide)?;
+            let extents = KvExtents::new(&cfg, &cache, 8192, 2)?;
+            assert_eq!(extents.layer_pool as u64, 8192 * cache.record_bytes);
+            assert_eq!(extents.layer_rings as u64, 2 * cache.ring.rows * cache.sliding_record_bytes);
+            assert_ne!(cache.record_bytes, cache.sliding_record_bytes);
+        }
+        Ok(())
+    }
 
     /// The ring bytes the storage allocates are the placement's "sliding rings"
     /// charge on each rank (one GPU and a head-split pair).

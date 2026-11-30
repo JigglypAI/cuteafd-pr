@@ -894,7 +894,7 @@ fn selected_programs(programs: &cuteafd_ffi::programs::Programs<'_>, checkpoint:
         let layout = RankWeightLayout::from_contract(&contract, cfg, rank, ranks, ownership)?;
         selection.validate_layout(&layout, rows)?;
     }
-    let mut selected = cuteafd_loader::placement::ProgramSet::from_names(native::program_prefixes(ranks == 2), programs.names());
+    let mut selected = cuteafd_loader::placement::ProgramSet::from_names(native::program_prefixes(ranks == 2), programs.names().filter(|name| !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name)));
     selection.augment_programs(&mut selected);
     Ok((selected, selection))
 }

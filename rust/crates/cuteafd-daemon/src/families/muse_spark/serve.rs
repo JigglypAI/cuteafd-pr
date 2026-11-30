@@ -60,14 +60,16 @@ pub(crate) struct ServeArgs {
     /// Fixed draft depth; absent lets the shared policy choose up to the drafter's block.
     #[command(flatten)]
     pub draft_length: crate::shared::draft::length::DraftLength,
-    /// `GQA_KV_CACHE`: target KV storage. Sliding-window layers share this
-    /// physical layout until P3-C integrated serving enables independent
-    /// `SWA_KV_CACHE`. FP8 remains opt-in until quality qualification.
-    #[arg(long = "gqa-kv-cache", default_value = "bf16")]
-    pub kv_cache: cuteafd_core::GqaRowKvLayout,
+    /// Target full-attention page record. BF16 is the qualified default.
+    #[arg(long = "gqa-kv-cache", default_value = "bf16", value_parser = parse_target_kv)]
+    pub kv_cache: cuteafd_core::GqaRowServingLayout,
+    /// Sliding target ring. A direct legacy command that names only the full
+    /// format retains its old uniform record on both layer kinds.
+    #[arg(long)]
+    pub swa_kv_cache: Option<cuteafd_core::KvPrecision>,
     /// `DRAFT_KV_CACHE`: the drafter's ring storage (independent of weight precision).
-    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
-    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
+    pub draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
     /// Prefill unit rows, at most 4096; unset follows the shared wave policy.
     #[arg(long)] pub prefill_rows: Option<usize>,
     #[arg(long, default_value = "unrestricted")]
@@ -85,6 +87,19 @@ pub(crate) struct ServeArgs {
     #[command(flatten)] pub decode_share: crate::shared::prefill_share::DecodeShareArgs,
     #[command(flatten)] pub token_io: crate::shared::token_io::TokenIoArgs,
     #[command(flatten)] pub api: crate::shared::api::ApiArgs,
+}
+
+fn parse_draft_kv(value: &str) -> Result<cuteafd_core::WindowedPlaneKvLayout, cuteafd_core::KvFormatError> {
+    cuteafd_core::require_p3c_kv_serving("muse_spark", &Default::default(), Some(value))?;
+    value.parse()
+}
+
+fn parse_target_kv(value: &str) -> Result<cuteafd_core::GqaRowServingLayout, cuteafd_core::KvFormatError> {
+    use cuteafd_core::PhysicalKvLayout;
+    let format = value.parse()?;
+    let set = cuteafd_core::KvFormatSet { gqa: Some(format), ..Default::default() };
+    cuteafd_core::require_p3c_kv_serving("muse_spark", &set, None)?;
+    cuteafd_core::GqaRowServingLayout::resolve(format)
 }
 
 impl ServeArgs {
@@ -116,7 +131,16 @@ impl ServeArgs {
         Ok(rows)
     }
 
+    fn kv_formats(&self) -> Result<cuteafd_loader::families::muse_spark::cache::MuseKvFormats> {
+        use cuteafd_core::PhysicalKvLayout;
+        use cuteafd_loader::families::muse_spark::cache::{MuseKvFormats, DEFAULT_KV};
+        let sliding = self.swa_kv_cache.or_else(|| self.kv_cache.legacy().map(|layout| layout.format().k));
+        Ok(MuseKvFormats::resolve(DEFAULT_KV.into(), Some(self.kv_cache.format()), sliding)?.require_serving()?)
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
+        self.kv_formats()?;
+        cuteafd_core::require_p3c_kv_serving("muse_spark", &Default::default(), Some(self.draft_kv_cache.label()))?;
         cuteafd_core::concurrency::validate("muse_spark", u64::from(self.max_sequences))?;
         let devices = self.devices();
         ensure!(!self.tp2_dflash || (devices.len() == 2 && self.draft.is_some()),
@@ -179,12 +203,14 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
     let decode_rows = args.resolved_decode_rows()?;
     cuteafd_bench::context::set_family(cfg.family_id());
     cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
-    cuteafd_bench::context::set_resolved("gqa-kv-cache", args.kv_cache.label());
+    let formats = args.kv_formats()?;
+    cuteafd_bench::context::set_resolved("gqa-kv-cache", formats.full.label());
+    cuteafd_bench::context::set_resolved("swa-kv-cache", formats.sliding.label());
     crate::cli::publish_core_view(&view);
     let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
     let device_ids = args.devices();
     let gpus = device_ids.len();
-    let manifest = startup::preflight_with_format(&args.manifest, gpus, args.kv_cache)?;
+    let manifest = startup::preflight_with_formats(&args.manifest, gpus, formats.full, formats.sliding)?;
     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
     // SAFETY: every native owner drops on this worker before the library.
     let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&args.native_lib)? });
@@ -216,12 +242,12 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
         _ => local_package.as_ref().ok().map(|(path, _)| path.clone()),
     };
     let expert_modules = preload_modules(&devices, &programs, &projections, prefill.unit_rows,
-        package_path.as_deref(), args.kv_cache)?;
+        package_path.as_deref(), formats.full, formats.sliding)?;
     let inventory = RuntimeInventory::measure(&library, &device_ids, InventoryPhase::PreWeight,
         |_| Ok(()))?;
     crate::shared::inventory::startup_probe(&library, &device_ids, "muse-preweight", Default::default())?;
     let (host_total, host_available) = cuteafd_loader::formats::mapped_preload::host_memory()?;
-    let built = startup::admit(startup::Options { decode_graphs: args.decode_graphs, kv_cache: args.kv_cache, host: cuteafd_loader::placement::families::muse_spark::HostInput {
+    let built = startup::admit(startup::Options { decode_graphs: args.decode_graphs, full_format: formats.full, sliding_format: formats.sliding, host: cuteafd_loader::placement::families::muse_spark::HostInput {
         total: host_total, available: host_available, reserve: args.prefix.host_cache_headroom_bytes,
         prefix_bytes: match args.prefix.host_cache_bytes {
             crate::shared::prefix::budget::HostBudget::Auto => None,
@@ -234,7 +260,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
         headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: args.peers.len(), prefill: args.prefill()?,
          slots: u64::from(args.max_sequences), decode_rows,
         mark_slots: args.prefix.mark_rule(usize::from(args.max_sequences))
-            .slots(cuteafd_loader::placement::families::muse_spark::mark_bytes_with_format(&cfg, 1, args.kv_cache) as usize) as u64,
+            .slots(cuteafd_loader::placement::families::muse_spark::total_mark_bytes(&cfg, gpus, formats.sliding) as usize) as u64,
         max_context: args.max_context.filter(|&tokens| tokens > 0),
         pool_tokens: args.pool_tokens.filter(|&tokens| tokens > 0), onboard: args.rtx_expert_layers,
 
@@ -477,7 +503,7 @@ fn preload_modules<'a>(devices: &[crate::shared::memory::device::Device<'a>],
     programs: &[cuteafd_ffi::programs::Programs<'a>],
     projections: &[cuteafd_loader::families::muse_spark::weight_layout::RankProjections],
     unit_rows: u64, package: Option<&std::path::Path>,
-    kv_cache: cuteafd_core::GqaRowKvLayout)
+    full: cuteafd_core::GqaRowServingLayout, sliding: cuteafd_core::GqaRowServingLayout)
     -> Result<Vec<Option<Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>>>> {
     use crate::shared::experts::rtx::{exl3::Exl3Tp2, RtxSelectionPolicy};
     let ranks = devices.len();
@@ -486,9 +512,7 @@ fn preload_modules<'a>(devices: &[crate::shared::memory::device::Device<'a>],
         let rank_programs = programs.get(rank).context("Muse preload programs")?;
         let admitted = projections.get(rank).context("Muse preload projections")?;
         device.run(|| {
-            for (name, pointers) in super::programs::required_with_format(ranks, kv_cache)? {
-                rank_programs.program(&name, pointers)?;
-            }
+            super::programs::bind_with_formats(rank_programs, ranks, full, sliding)?;
             rank_programs.program(super::programs::ROPE_TABLES, &["cos", "sin"])?;
             super::core::CorePrograms::preload(rank_programs, *device, admitted)
         }).with_context(|| format!("Muse module preload on GPU {}", device.id))?;
@@ -659,14 +683,14 @@ mod tests {
     #[test]
     fn target_kv_selection_does_not_change_the_drafter() -> Result<()> {
         use cuteafd_core::GqaRowKvLayout;
-        use cuteafd_core::GqaPlaneKvLayout;
-        assert_eq!(args(&[])?.kv_cache, GqaRowKvLayout::Bf16);
+        use cuteafd_core::WindowedPlaneKvLayout;
+        assert_eq!(args(&[])?.kv_cache, GqaRowKvLayout::Bf16.into());
         let selected = args(&["--gqa-kv-cache", "fp8"])?;
-        assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8);
-        assert_eq!(selected.draft_kv_cache, GqaPlaneKvLayout::Fp8);
+        assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8.into());
+        assert_eq!(selected.draft_kv_cache, WindowedPlaneKvLayout::Fp8);
         let selected = args(&["--gqa-kv-cache", "fp8:fp8", "--draft-kv-cache", "bf16"])?;
-        assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8);
-        assert_eq!(selected.draft_kv_cache, GqaPlaneKvLayout::Bf16);
+        assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8.into());
+        assert_eq!(selected.draft_kv_cache, WindowedPlaneKvLayout::Bf16);
         for value in ["int8", "i8", "i4", "fp8:bf16"] { assert!(args(&["--gqa-kv-cache", value]).is_err(), "{value}"); }
         for value in ["i8", "i4", "bf16:bf16"] { assert!(args(&["--draft-kv-cache", value]).is_err(), "{value}"); }
         assert!(args(&["--kv-cache", "fp8"]).is_err());

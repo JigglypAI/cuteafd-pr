@@ -10,7 +10,7 @@ use super::{
 use crate::shared::memory::device::{Allocation, Device, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_core::GqaPlaneKvLayout;
+use cuteafd_core::{GqaPlaneKvLayout, GqaPlaneServingLayout};
 use cuteafd_ffi::{
     programs::{Program, Programs, Scalar},
     CuteafdDeviceBuffer,
@@ -149,7 +149,7 @@ const DEFS: [(&str, &[&str], &[u8]); 12] = [
 ];
 
 struct SwaWeights<'a> {
-    kv_format: GqaPlaneKvLayout,
+    kv_format: GqaPlaneServingLayout,
     rope: std::rc::Rc<TargetTables<'a>>,
     attention_rope: std::rc::Rc<crate::shared::rope::Table<'a>>,
     layer: usize,
@@ -237,7 +237,7 @@ impl<'a> SwaLayer<'a> {
         rank: usize,
         arena: &Arena<'a>,
         ownership: &cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership,
-        kv_format: GqaPlaneKvLayout,
+        kv_format: impl Into<GqaPlaneServingLayout>,
         native_scratch: Option<std::rc::Rc<super::native::NativeScratch<'a>>>,
         contract: &CoordinatorContract, layout: &RankWeightLayout,
         weight_arena: &DeviceWeightArena<'a>,
@@ -252,7 +252,7 @@ impl<'a> SwaLayer<'a> {
     pub(super) fn for_mtp_stage(
         device: Device<'a>, programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         stage: usize, rows: usize, rope: std::rc::Rc<TargetTables<'a>>,
-        available: u64, reservations: &[u64], arena: &Arena<'a>, kv_format: GqaPlaneKvLayout,
+        available: u64, reservations: &[u64], arena: &Arena<'a>, kv_format: impl Into<GqaPlaneServingLayout>,
         contract: &CoordinatorContract,
         weight_arena: &DeviceWeightArena<'a>,
     ) -> Result<Self> {
@@ -275,17 +275,18 @@ impl<'a> SwaLayer<'a> {
         heads: usize,
         include_dense: bool,
         arena: Option<(&Arena<'a>, usize)>,
-        kv_format: GqaPlaneKvLayout,
+        kv_format: impl Into<GqaPlaneServingLayout>,
         native_scratch: Option<std::rc::Rc<super::native::NativeScratch<'a>>>,
         contract: Option<&CoordinatorContract>,
         weight_arena: Option<&DeviceWeightArena<'a>>,
     ) -> Result<Self> {
+        let kv_format = kv_format.into();
+        let reader = super::native::selected_gqa_name(heads, true, kv_format)
+            .context("Step-5 SWA attention format")?;
         let name = |full: &str| {
-            let name = if heads == 32 { full.replacen("step5_", "step52_", 1) }
-                else { full.to_owned() };
-            if full == "step5_swa_attention" && (match kv_format { GqaPlaneKvLayout::Fp8 => true, GqaPlaneKvLayout::Bf16 => false }) {
-                format!("{name}_fp8")
-            } else { name }
+            if full == "step5_swa_attention" { reader.clone() }
+            else if heads == 32 { full.replacen("step5_", "step52_", 1) }
+            else { full.to_owned() }
         };
         let output = if heads == 32 { "step52_attn_out_partial" } else { "step5_attn_out" };
         let owned;
@@ -436,24 +437,8 @@ impl<'a> SwaLayer<'a> {
                 "SWA Q/K norm geometry mismatch"
             );
         }
-        let g = &programs.spec(&name("step5_swa_attention"))?.geometry;
-        let stride = match kv_format {
-            GqaPlaneKvLayout::Bf16 => kv,
-            GqaPlaneKvLayout::Fp8 => kv_format.plane_record_bytes(heads / 16, 192),
-        };
-        ensure!(
-            g["query_heads"] == heads
-                && g["kv_heads"] == heads / 16
-                && g["page_rows"] == 64
-                && g["selection_width"] == 512
-                && g["selection_groups"] == 1
-                && g["head_dim"] == 192
-                && g["kv_format"] == kv_format.to_string()
-                && g["record_bytes"] == kv_format.plane_record_bytes(heads / 16, 192)
-                && g["key_strides"] == serde_json::json!([64 * stride, stride, 192])
-                && g["value_strides"] == serde_json::json!([64 * stride, stride, 192]),
-            "SWA attention geometry"
-        );
+        let g = &programs.spec(&reader)?.geometry;
+        super::native::validate_selected_gqa_geometry(g, heads, true, kv_format)?;
         ensure!(
             programs.spec(&name("step5_sliding_positions"))?.geometry["window"] == 512
                 && programs.spec(&name("step5_head_gate"))?.geometry["heads"] == heads
@@ -919,7 +904,7 @@ impl<'a> SwaLayer<'a> {
     }
 
     fn attend(&self, rows: usize) -> Result<()> {
-        ensure!(self.immutable.kv_format == GqaPlaneKvLayout::Bf16, "SWA raw projection diagnostic requires BF16 reader");
+        ensure!(self.immutable.kv_format == GqaPlaneServingLayout::Bf16, "SWA raw projection diagnostic requires BF16 reader");
         self.attend_on(
             0,
             rows,

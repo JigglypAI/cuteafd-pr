@@ -69,7 +69,7 @@ pub(super) struct StepInputs<'s, 'a> {
     pub base: usize,
     pub extent: usize,
     pub heads: usize,
-    pub kv_format: cuteafd_core::GqaPlaneKvLayout,
+    pub kv_format: cuteafd_core::GqaPlaneServingLayout,
 }
 
 /// Borrowed only inside the transaction callback, after this layer was staged.
@@ -193,12 +193,9 @@ impl<'a> Staging<'a> {
         let table_width = usize::try_from(cache.layout().context.div_ceil(64))?;
         let sizes = cache.layout().target_pack_planes(cache.rank())?;
         let compact = if sizes[0] == 0 { None } else {
-            let state = &cache.layout().ranks[cache.rank()];
-            let heads = state.sliding.iter().filter(|s| !s.mtp).map(|s| s.query_heads)
-                .chain(state.regions.iter().map(|s| s.query_heads)).collect::<BTreeSet<_>>()
-                .into_iter().collect::<Vec<_>>();
+            let formats = cache.layout().target_pack_formats(cache.rank())?;
             // These compact planes are transaction staging, not persistent KV.
-            Some(CompactKv::with_planes(device, programs, unit_rows, &heads, vec![next()?, next()?])?)
+            Some(CompactKv::with_formats_planes(device, programs, unit_rows, &formats, vec![next()?, next()?])?)
         };
         ensure!(regions_iter.next().is_none(), "Step-5 unused staging views");
         let stream = Rc::new(Stream::new(device)?);
@@ -461,7 +458,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
 
     /// Positions and request ids of the selected unit's rows.
     fn unit_inputs<'s>(&self, stage: &'s Staging<'a>, rows: usize, heads: usize,
-        kv_format: cuteafd_core::GqaPlaneKvLayout) -> Result<StepInputs<'s, 'a>> {
+        kv_format: cuteafd_core::GqaPlaneServingLayout) -> Result<StepInputs<'s, 'a>> {
         let window = self.unit_rows();
         Ok(StepInputs {
             stream: &stage.stream,
@@ -674,7 +671,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
         guard.complete = self.submission.get();
         let inputs = if self.unit_mode() {
             self.unit_inputs(stage, self.unit_rows().len(), cache.layout().query_heads(rank, layer)?,
-                cache.layout().kv_format)?
+                cache.layout().target_record_layout(rank, layer)?)?
         } else {
             StepInputs {
                 stream: &stage.stream,
@@ -684,7 +681,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                 base: self.base,
                 extent: self.extent,
                 heads: cache.layout().query_heads(rank, layer)?,
-                kv_format: cache.layout().kv_format,
+                kv_format: cache.layout().target_record_layout(rank, layer)?,
             }
         };
         let result = work(input_owner, inputs);
@@ -769,13 +766,13 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
             // A unit's rows start at row zero of its hook-local attention planes.
             let (inputs, start) = if self.unit_mode() {
                 (self.unit_inputs(stage, self.unit_rows().len(), cache.layout().query_heads(rank, layer)?,
-                    cache.layout().kv_format)?, 0)
+                    cache.layout().target_record_layout(rank, layer)?)?, 0)
             } else {
                 (StepInputs {
                     stream: &stage.stream, positions: stage.positions.buffer, requests: stage.requests.buffer,
                     rows: sequence.rows, base: sequence.base, extent: sequence.base + sequence.rows,
                     heads: cache.layout().query_heads(rank, layer)?,
-                    kv_format: cache.layout().kv_format,
+                    kv_format: cache.layout().target_record_layout(rank, layer)?,
                 }, sequence.start)
             };
             work(input_owner, AttentionRead { inputs, start, key, value, summaries, table,
@@ -819,7 +816,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
         work(input_owner, AttentionRead { inputs: StepInputs {
             stream: &stage.stream, positions: stage.positions.buffer, requests: stage.graph_requests.buffer,
             rows: self.rows, base: self.base, extent: self.extent,
-            heads: cache.layout().query_heads(rank, layer)?, kv_format: cache.layout().kv_format,
+            heads: cache.layout().query_heads(rank, layer)?, kv_format: cache.layout().target_record_layout(rank, layer)?,
         }, start: 0, key, value, summaries, table, table_width: stage.table_width,
             table_batch: stage.sequences, pages })?;
         self.attended[rank].insert((layer, self.unit));
@@ -864,9 +861,12 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
         for source in [key, value] { self.validate_source(&cache, source, source_bytes)?; }
         // Projections remain BF16; only the selected compact outputs use the
         // retained cache's byte stride. The pair is reused in lane-stream order.
-        let [key, value] = if let Some(compact) = &stage.compact {
-            compact.enqueue(&stage.stream, [key, value], unit_rows, heads)?
-        } else { [key, value] };
+        let format = cache.layout().target_record_layout(rank, layer)?;
+        let [key, value] = if format == cuteafd_core::GqaPlaneServingLayout::Bf16 { [key, value] }
+            else {
+                stage.compact.as_ref().context("Step-5 compact staging missing for selected record")?
+                    .enqueue_format(&stage.stream, [key, value], unit_rows, heads, format)?
+            };
         let units = self.unit_mode();
         for whole in &self.sequences {
             let sequence = &if units {
@@ -875,12 +875,13 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
             // The span's raw indexer rows: the committed pending tail, then
             // every unit's rows at its offset (identical to one whole step).
             let (span_pending, span_offset) = (whole.base % 8, if units { window.start } else { 0 });
-            let kv_row = cache.layout().ranks[rank].sliding.iter().find(|r| r.layer == layer && !r.mtp)
-                .map(|ring| ring.key.bytes as usize / cache.layout().ring.rows as usize)
-                .or_else(|| state.regions.iter().find(|r| r.layer == layer).map(|region| region.page_bytes as usize / 64))
+            let [key_row, value_row] = cache.layout().ranks[rank].sliding.iter().find(|r| r.layer == layer && !r.mtp)
+                .map(|ring| [ring.key.bytes, ring.value.bytes].map(|bytes| bytes as usize / cache.layout().ring.rows as usize))
+                .or_else(|| state.regions.iter().find(|r| r.layer == layer)
+                    .map(|region| [region.key_page_bytes, region.value_page_bytes].map(|bytes| bytes as usize / 64)))
                 .context("Step-5 staged layer geometry")?;
-            let key = view(key, sequence.start * kv_row, sequence.rows * kv_row)?;
-            let value = view(value, sequence.start * kv_row, sequence.rows * kv_row)?;
+            let key = view(key, sequence.start * key_row, sequence.rows * key_row)?;
+            let value = view(value, sequence.start * value_row, sequence.rows * value_row)?;
             let index = index.map(|(key, z)| -> Result<_> { Ok((view(key, sequence.start * 512, sequence.rows * 512)?,
                 view(z, sequence.start * 512, sequence.rows * 512)?)) }).transpose()?;
             if let Some(ring) = state.sliding.iter().find(|r| r.layer == layer && !r.mtp) {
@@ -916,8 +917,9 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                     .context("Step-5 target layer")?;
                 let region = &state.regions[at];
                 let stage = self.staging[rank];
-                let row = usize::try_from(region.page_bytes / 64)?;
-                for source in [key, value] {
+                let rows_bytes = [usize::try_from(region.key_page_bytes / 64)?,
+                    usize::try_from(region.value_page_bytes / 64)?];
+                for (source, row) in [key, value].into_iter().zip(rows_bytes) {
                     self.validate_source(&cache, source, sequence.rows * row)?;
                 }
                 let (ik, iz) = index.context("CSA requires indexer K/Z")?;
@@ -949,7 +951,7 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
                 while position < sequence.base + sequence.rows {
                     let page = sequence.pages[position / 64] as usize;
                     let count = (64 - position % 64).min(sequence.base + sequence.rows - position);
-                    for (target, source) in [targets.0, targets.1].into_iter().zip([key, value]) {
+                    for ((target, source), row) in [targets.0, targets.1].into_iter().zip([key, value]).zip(rows_bytes) {
                         copy(
                             &stage.stream,
                             view(target, (page * 64 + position % 64) * row, count * row)?,

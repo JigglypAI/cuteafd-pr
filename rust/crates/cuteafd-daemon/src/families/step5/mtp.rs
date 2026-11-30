@@ -5,7 +5,7 @@ use cuteafd_loader::plan::families::step5::native;
 use crate::shared::memory::{device::{Allocation, Device, Event, Stream}, Tag};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_core::GqaPlaneKvLayout;
+use cuteafd_core::{GqaPlaneKvLayout, GqaPlaneServingLayout};
 use cuteafd_ffi::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer};
 use cuteafd_loader::plan::{checkpoint::Checkpoint,
     families::step5::{Config, coordinator::{RankWeightLayout, WeightOperand}}};
@@ -375,7 +375,7 @@ pub(super) struct StageOwner<'a> {
     metadata: Vec<Plane<'a>>,
     uploads: UploadRing<'a>,
     compact: Option<CompactKv<'a>>,
-    kv_format: GqaPlaneKvLayout,
+    kv_format: GqaPlaneServingLayout,
     stage: usize,
     rows: usize,
     cache_owner: std::cell::Cell<Option<usize>>,
@@ -391,9 +391,12 @@ impl<'a> StageOwner<'a> {
     pub(super) fn load(device: Device<'a>, programs: &'a Programs<'a>,
         checkpoint: &'a Checkpoint, stage: usize, rows: usize, sequences: usize,
         rope: Rc<super::rope::TargetTables<'a>>, available: u64, reservations: &[u64],
-        arena: &Arena<'a>, stream: Rc<Stream<'a>>, kv_format: GqaPlaneKvLayout,
+        arena: &Arena<'a>, stream: Rc<Stream<'a>>, kv_format: impl Into<GqaPlaneServingLayout>,
         contract: &cuteafd_loader::plan::families::step5::coordinator::CoordinatorContract,
         weight_arena: &DeviceWeightArena<'a>) -> Result<Self> {
+        let kv_format = kv_format.into();
+        ensure!(!matches!(kv_format, GqaPlaneServingLayout::I4 | GqaPlaneServingLayout::I8I4),
+            "Step-5 predictor window may not contain i4");
         let capacities = native::mtp_rows(rows)?;
         let rows = capacities.layer;
         let input = InputPlan::prepare(programs, checkpoint, stage, rows, contract)?;
@@ -418,10 +421,10 @@ impl<'a> StageOwner<'a> {
         // Tokens selected by earlier stages must survive reuse of shared scratch.
         metadata.extend(arena.planes(device, &sizes[4..],
             usize::try_from(native::mtp_scratch_core(rows, kv_format)?)? + stage * 256)?);
-        let compact = if (match kv_format { GqaPlaneKvLayout::Fp8 => true, GqaPlaneKvLayout::Bf16 => false }) {
+        let compact = if kv_format != GqaPlaneServingLayout::Bf16 {
             // The stage planes are views of the rank's sequential scratch arena, so
             // the tag must describe that backing, not the predictor.
-            Some(CompactKv::new(device, programs, rows, &[64],
+            Some(CompactKv::new_with_format(device, programs, rows, &[64], kv_format,
                 native::mtp_compact_planes(rows, kv_format)?,
                 Some((arena, usize::try_from(native::mtp_compact_offset(rows)?)?)),
                 Tag::workspace("step5/sequential-scratch"))?)
@@ -454,7 +457,7 @@ impl<'a> StageOwner<'a> {
         let sliding = state.sliding.iter().find(|s| s.mtp && s.layer == 92 + self.stage)
             .context("Step-5 predictor cache layer missing")?;
         ensure!(cache.layout().kv_format == self.kv_format && sliding.query_heads == 64
-            && sliding.key.bytes == cache.layout().mtp_ring.rows * self.kv_format.plane_record_bytes(4, 192) as u64
+            && sliding.key.bytes == cache.layout().mtp_ring.rows * self.kv_format.plane_record_bytes(4, 192)[0] as u64
             && sliding.value.bytes == sliding.key.bytes,
             "Step-5 predictor cache KV geometry");
         let length = *state.mtp_lengths.get(self.stage).context("Step-5 predictor length missing")?;
@@ -644,9 +647,9 @@ impl<'e, 'a> StageStep<'e, 'a> {
         owner.attention.project_on(rows, owner.metadata[0].buffer, stream)?;
         let projected = owner.attention.predictor_projection()?;
         let projected = if let Some(compact) = &owner.compact {
-            compact.enqueue(stream, projected, rows, 64)?
+            compact.enqueue_format(stream, projected, rows, 64, owner.kv_format)?
         } else { projected };
-        let row_bytes = owner.kv_format.plane_record_bytes(4, 192);
+        let row_bytes = owner.kv_format.plane_record_bytes(4, 192)[0];
         for run in self.cache.layout().mtp_ring.proposal(self.coordinates.base, rows as u64)
             .context("Step-5 predictor proposal ring")? {
             for (target, source) in self.components[..2].iter().copied().zip(projected) {

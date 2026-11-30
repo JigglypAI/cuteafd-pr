@@ -72,45 +72,65 @@ impl<'a> Arena<'a> {
 /// Reuse is safe only in stream order, after copies into retained cache storage.
 pub(super) struct CompactKv<'a> {
     planes: Vec<Plane<'a>>,
-    writers: Vec<(usize, cuteafd_ffi::programs::Program<'a>)>,
+    writers: Vec<(usize, cuteafd_core::GqaPlaneServingLayout, [cuteafd_ffi::programs::Program<'a>; 2])>,
     device: Device<'a>,
     rows: usize,
 }
 impl<'a> CompactKv<'a> {
-    pub(super) fn new(device: Device<'a>, programs: &'a cuteafd_ffi::programs::Programs<'a>,
-        rows: usize, heads: &[usize], sizes: [usize; 2], arena: Option<(&Arena<'a>, usize)>,
+    pub(super) fn new_with_format(device: Device<'a>, programs: &'a cuteafd_ffi::programs::Programs<'a>,
+        rows: usize, heads: &[usize], format: cuteafd_core::GqaPlaneServingLayout, sizes: [usize; 2], arena: Option<(&Arena<'a>, usize)>,
         tag: Tag) -> Result<Self> {
-        Self::with_planes(device, programs, rows, heads, planes(device, &sizes, arena, tag)?)
+        Self::with_format_planes(device, programs, rows, heads, planes(device, &sizes, arena, tag)?, format)
     }
 
-    pub(super) fn with_planes(device: Device<'a>, programs: &'a cuteafd_ffi::programs::Programs<'a>,
-        rows: usize, heads: &[usize], planes: Vec<Plane<'a>>) -> Result<Self> {
-        use cuteafd_core::GqaPlaneKvLayout;
-        ensure!(rows > 0 && !heads.is_empty() && planes.len() == 2, "Step-5 compact producer capacity");
-        let sizes = planes.iter().map(|plane| plane.buffer.bytes).collect::<Vec<_>>();
-        let writers = heads.iter().copied().map(|heads| {
-            ensure!(matches!(heads, 32 | 64), "Step-5 compact producer heads");
+    /// Select K and V writers independently. Integer planes have their own
+    /// byte strides and metadata; the larger K plane cannot pad the V record.
+    pub(super) fn with_format_planes(device: Device<'a>, programs: &'a cuteafd_ffi::programs::Programs<'a>,
+        rows: usize, heads: &[usize], planes: Vec<Plane<'a>>, format: cuteafd_core::GqaPlaneServingLayout) -> Result<Self> {
+        let shapes = heads.iter().map(|&heads| (heads, format)).collect::<Vec<_>>();
+        Self::with_formats_planes(device, programs, rows, &shapes, planes)
+    }
+
+    pub(super) fn with_formats_planes(device: Device<'a>, programs: &'a cuteafd_ffi::programs::Programs<'a>,
+        rows: usize, shapes: &[(usize, cuteafd_core::GqaPlaneServingLayout)], planes: Vec<Plane<'a>>) -> Result<Self> {
+        use cuteafd_core::GqaPlaneServingLayout;
+        ensure!(rows > 0 && !shapes.is_empty() && planes.len() == 2, "Step-5 compact producer capacity");
+        let writers = shapes.iter().copied().map(|(heads, format)| {
+            ensure!(matches!(heads, 32 | 64) && format != GqaPlaneServingLayout::Bf16,
+                "Step-5 compact producer heads/format");
             let groups = heads / 16;
-            let name = if heads == 32 { "step52_pack_fp8_kv_plane" } else { "step5_pack_fp8_kv_plane" };
-            let spec = programs.spec(name)?;
-            let record = GqaPlaneKvLayout::Fp8.plane_record_bytes(groups, 192);
-            ensure!(sizes.iter().all(|&n| rows.checked_mul(record).is_some_and(|bytes| bytes <= n))
-                && spec.pointers == ["x", "out"] && spec.scalar_kinds == b"i"
-                && spec.capacity_rows as usize >= rows && spec.scratch.is_empty()
-                && spec.geometry["kv_heads"] == groups && spec.geometry["head_dim"] == 192
-                && spec.geometry["kv_format"] == "fp8" && spec.geometry["record_bytes"] == record
-                && spec.geometry["scale_offset"] == groups * 192,
-                "{name}: compact producer ABI/geometry/capacity");
-            Ok((heads, device.run(|| programs.program(name, &["x", "out"]))?))
+            let prefix = if heads == 32 { "step52" } else { "step5" };
+            let records = format.plane_record_bytes(groups, 192);
+            let codes = format.integer().map(|layout| [layout.k(), layout.v()]);
+            let bind = |index: usize| {
+                let code = codes.map(|pair| pair[index]);
+                let name = if let Some(code) = code { format!("{prefix}_pack_int_kv_plane_{}", code.label()) }
+                    else { format!("{prefix}_pack_fp8_kv_plane") };
+                let spec = programs.spec(&name)?;
+                let (label, scale_offset) = if let Some(code) = code {
+                    let section = code.plane(groups, 192).section;
+                    ensure!(spec.geometry["zp_offset"] == section.zps.offset, "{name}: compact producer zero points");
+                    (code.label(), section.scales.offset)
+                } else { ("fp8", groups * 192) };
+                ensure!(rows.checked_mul(records[index]).is_some_and(|bytes| bytes <= planes[index].buffer.bytes)
+                    && spec.pointers == ["x", "out"] && spec.scalar_kinds == b"i"
+                    && spec.capacity_rows as usize >= rows && spec.scratch.is_empty()
+                    && spec.geometry["kv_heads"] == groups && spec.geometry["head_dim"] == 192
+                    && spec.geometry["kv_format"] == label && spec.geometry["record_bytes"] == records[index]
+                    && spec.geometry["scale_offset"] == scale_offset,
+                    "{name}: compact producer ABI/geometry/capacity");
+                device.run(|| programs.program(&name, &["x", "out"]))
+            };
+            Ok((heads, format, [bind(0)?, bind(1)?]))
         }).collect::<Result<Vec<_>>>()?;
         Ok(Self { planes, writers, device, rows })
     }
 
-    pub(super) fn enqueue(&self, stream: &Stream<'a>, sources: [CuteafdDeviceBuffer; 2],
-        rows: usize, heads: usize) -> Result<[CuteafdDeviceBuffer; 2]> {
+    pub(super) fn enqueue_format(&self, stream: &Stream<'a>, sources: [CuteafdDeviceBuffer; 2],
+        rows: usize, heads: usize, format: cuteafd_core::GqaPlaneServingLayout) -> Result<[CuteafdDeviceBuffer; 2]> {
         use cuteafd_ffi::programs::Scalar;
-        let (_, writer) = self.writers.iter().find(|(count, _)| *count == heads)
-            .context("Step-5 compact producer head geometry")?;
+        let (_, _, writer) = self.writers.iter().find(|(count, layout, _)| *count == heads && *layout == format)
+            .context("Step-5 compact producer record/head geometry")?;
         ensure!((1..=self.rows).contains(&rows) && stream.device.id == self.device.id
             && std::ptr::eq(stream.device.library, self.device.library),
             "Step-5 compact producer stream/capacity");
@@ -119,7 +139,7 @@ impl<'a> CompactKv<'a> {
             && source.device_id == self.device.id && source.bytes >= bytes),
             "Step-5 compact producer BF16 source extent/device");
         self.device.run(|| {
-            for (source, target) in sources.iter().zip(&self.planes) {
+            for ((source, target), writer) in sources.iter().zip(&self.planes).zip(writer) {
                 // SAFETY: validated BF16 projections and compact planes are borrowed
                 // through the caller's cancellation guard and stream drain.
                 unsafe { writer.launch(&[source.ptr, target.buffer.ptr],

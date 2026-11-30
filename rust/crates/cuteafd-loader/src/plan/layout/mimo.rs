@@ -4,6 +4,18 @@ use crate::families::mimo_v2::{admission::*, capacity::*, resident::MimoResident
     projection::MimoProjectionRepresentation as R, weight_policy::*, *};
 use anyhow::{Context, Result};
 
+fn runtime_charge(manifest: Option<&serde_json::Value>, base: &str, ranks: usize, rank: usize, total: u64,
+    formats: MimoKvFormats) -> Item {
+    let families = program_families(base, ranks == 2);
+    let mut item = runtime_item_filtered(manifest, &families, "*", ranks == 2, rank, total,
+        |name| formats.program_enabled(name));
+    if ranks == 1 && base == "mimof" {
+        item.bytes = crate::placement::families::mimo_v2::admission::FLASH_MIN_BASELINE_BYTES;
+        item.basis = Basis::Calibrated;
+    }
+    item
+}
+
 pub(crate) fn layout(report: &mut PlanReport, model: &dyn super::super::FamilyModel,
     input: &super::super::PlanInput, options: &mut LayoutOptions) -> MemoryLayout {
     let spark_ranks = match report.placement { ExpertPlacement::Sparks { ranks } => ranks, _ => 0 };
@@ -40,15 +52,11 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn super::super::FamilyMo
             Err(error) => notes.push(format!("host embedding ineligible: {error:#}; GPU residency retained")),
         }
     }
+    let cfg = MimoV2Config::from_hf(&checkpoint.config).ok();
+    let base = cfg.as_ref().and_then(|cfg| cfg.program_family().ok()).unwrap_or("mimo");
+    let formats = MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv };
     let mut devices = options.rtx_bytes.iter().take(ranks).enumerate().map(|(rank, &total)| {
-        let cfg = MimoV2Config::from_hf(&checkpoint.config).ok();
-        let base = cfg.as_ref().and_then(|cfg| cfg.program_family().ok()).unwrap_or("mimo");
-        let families = std::iter::once(base.to_string()).chain((ranks == 2).then(|| format!("{base}2"))).collect::<Vec<_>>();
-        let mut runtime = runtime_item(manifest, &families, "*", ranks == 2, rank, total);
-        if ranks == 1 && base == "mimof" {
-            runtime.bytes = crate::placement::families::mimo_v2::admission::FLASH_MIN_BASELINE_BYTES;
-            runtime.basis = Basis::Calibrated;
-        }
+        let runtime = runtime_charge(manifest, base, ranks, rank, total, formats);
         DeviceLayout { kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: total, worker_budget_bytes: 0,
             items: vec![runtime], kv_tokens: 0 }
     }).collect::<Vec<_>>();
@@ -308,10 +316,10 @@ pub(super) fn profile(checkpoint: &super::super::Checkpoint, options: &LayoutOpt
         Some(draft_config::DflashConfig::read(&dir)?)
     } else { None };
     let draft_mark = if options.mimo_prefix_draft && mimo_dflash_dir(checkpoint, options).is_some() {
-        if let Some(draft) = &draft { draft.mark_bytes(if options.tp2_dflash { 2 } else { 1 }, options.draft_kv_cache)? }
+        if let Some(draft) = &draft { draft.mark_bytes(if options.tp2_dflash { 2 } else { 1 }, options.windowed_draft_format())? }
         else if dir.join("config.json").is_file() {
             let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-            super::mimo_draft_prefix_bytes_tp(&config, 1, rings, options.draft_kv_cache, if options.tp2_dflash { 2 } else { 1 }).map_err(anyhow::Error::msg)?.0
+            super::mimo_draft_prefix_bytes_tp(&config, 1, rings, options.windowed_draft_format(), if options.tp2_dflash { 2 } else { 1 }).map_err(anyhow::Error::msg)?.0
         } else { 0 }
     } else { 0 };
     let mark = cache.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>() + draft_mark;
@@ -330,7 +338,7 @@ pub(super) fn profile(checkpoint: &super::super::Checkpoint, options: &LayoutOpt
                 let sequences = options.mimo_draft_sequences().max(concurrency);
                 let slots = draft_representation::mimo_draft_context_slots(sequences, rings, options.draft_context_slots);
                 let mut capacity = draft_representation::MimoDraftCapacity::new(slots as usize, sequences as usize, draft.block)?;
-                capacity.kv_cache = options.draft_kv_cache;
+                capacity.kv_cache = options.windowed_draft_format();
                 let headers = crate::read_safetensors_metadata(&dir.join("dflash_draft_model.safetensors"))?;
                 let costs = draft_rank_reservations_with(draft, &headers,
                     if options.mimo_draft_bf16 { draft_representation::MimoDraftRepresentation::Bf16Only }
@@ -389,7 +397,7 @@ fn offline_draft_packing(checkpoint: &super::super::Checkpoint, options: &Layout
     let sequences = options.mimo_draft_sequences().max(options.resolved_concurrency("mimo_v2"));
     let slots = draft_representation::mimo_draft_context_slots(sequences, options.mimo_rings(), options.draft_context_slots);
     let mut capacity = draft_representation::MimoDraftCapacity::new(slots as usize, sequences as usize, draft.block)?;
-    capacity.kv_cache = options.draft_kv_cache;
+    capacity.kv_cache = options.windowed_draft_format();
     let packing = draft_rank_reservations_with(&draft, &crate::read_safetensors_metadata(&dir.join("dflash_draft_model.safetensors"))?,
         if options.mimo_draft_bf16 { draft_representation::MimoDraftRepresentation::Bf16Only }
             else { draft_representation::MimoDraftRepresentation::Fp8Only }, capacity, 0,
@@ -408,7 +416,7 @@ fn offline_host(checkpoint: &super::super::Checkpoint, options: &LayoutOptions, 
     if let Some(dir) = mimo_dflash_dir(checkpoint, options).filter(|_| options.mimo_prefix_draft) {
         if dir.join("config.json").is_file() {
             let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-            mark_bytes += super::mimo_draft_prefix_bytes_tp(&config, 1, options.mimo_rings(), options.draft_kv_cache, if options.tp2_dflash { 2 } else { 1 })
+            mark_bytes += super::mimo_draft_prefix_bytes_tp(&config, 1, options.mimo_rings(), options.windowed_draft_format(), if options.tp2_dflash { 2 } else { 1 })
                 .map_err(anyhow::Error::msg)?.0;
         }
     }
@@ -648,6 +656,29 @@ use crate::placement::families::mimo_v2::reservation_category;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_module_charge_excludes_dormant_mimo_records() {
+        // Sixteen existing Pro exports exactly fill one module allocation step.
+        let installed = ["norm", "norm_head_split", "router_scores", "expert_input_quant", "head_fp8",
+            "o_m64", "o_w8_m64", "ffn_m64", "full_qkv_projection_m64", "full_attention_decode_m64",
+            "full_attention_kvint8_decode_m64", "swa_qkv_projection_m64", "swa_attention_decode_m64",
+            "swa_attention_kvint8_decode_m64", "swa_attention_kvfp8_decode_m64", "o_m4096"];
+        let legacy = MimoKvFormats::default();
+        let mixed = MimoKvFormats { full: cuteafd_core::MimoServingKvLayout::Integer(cuteafd_core::GqaRowIntKvLayout::I8I4), ..legacy };
+        for (ranks, family) in [(1, "mimop"), (2, "mimop2")] {
+            let mut entries = installed.map(|suffix| serde_json::json!({"name": format!("{family}_{suffix}")})).to_vec();
+            let charge = |entries: &[serde_json::Value], formats| runtime_charge(
+                Some(&serde_json::json!({"programs": entries})), "mimop", ranks, ranks - 1, 96 << 30, formats).bytes;
+            let baseline = charge(&entries, legacy);
+            entries.push(serde_json::json!({"name": format!("{family}_full_qkv_post_kv_i4")}));
+            assert_eq!(charge(&entries, mixed), baseline);
+            entries.push(serde_json::json!({"name": format!("{family}_full_qkv_post_kv_i8_i4")}));
+            assert_eq!(charge(&entries, legacy), baseline);
+            assert_eq!(charge(&entries, mixed), baseline + 2 * MIB);
+        }
+    }
+
     use crate::plan::{checkpoint::Checkpoint, testing::*, PlanInput};
 
     #[test]
@@ -693,13 +724,13 @@ mod tests {
             let checkpoint = input.checkpoint();
             let cfg = MimoV2Config::from_hf(&config).unwrap();
             for swa in [cuteafd_core::MimoKvLayout::Bf16, cuteafd_core::MimoKvLayout::I8, cuteafd_core::MimoKvLayout::Fp8] {
-                let kv = MimoKvFormats { full: cuteafd_core::MimoKvLayout::I8, sliding: swa };
+                let kv = MimoKvFormats::legacy(cuteafd_core::MimoKvLayout::I8, swa);
                 for ranks in [1, 2] {
                     for (graphs, expert_input) in [false, true].into_iter().flat_map(|graphs|
                         [MimoExpertInput::Fp8, MimoExpertInput::Bf16, MimoExpertInput::Bf16Decode]
                             .map(|input| (graphs, input))) {
                         let opts = LayoutOptions { native_mtp_layers: 0, host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![95 * GIB; ranks], concurrency: 4,
-                            pool_tokens: Some(32768), decode_graphs: graphs, mimo_swa_kv: swa,
+                            pool_tokens: Some(32768), decode_graphs: graphs, mimo_swa_kv: swa.into(),
                             mimo_expert_input: expert_input, ..Default::default() };
                         let planned = profile(&checkpoint, &opts, ranks, 4, 4096, 4, 32768, None).unwrap();
                         let lanes = prefill_shape(6, None).unwrap().waves as usize;

@@ -187,7 +187,9 @@ pub struct RuntimeInputs {
     pub resident_weight_limit: Option<ResidentWeights>,
     /// Requested Spark reply formats; admission resolves and records both phases.
     pub spark_reply_formats: cuteafd_core::spark_reply::SparkReplyFormats,
-    pub kv_format: cuteafd_core::GqaPlaneKvLayout,
+    /// Selected physical CSA records and the independent SWA/native-MTP records.
+    pub full_format: cuteafd_core::GqaPlaneServingLayout,
+    pub kv_format: cuteafd_core::GqaPlaneServingLayout,
     pub inventory: Inventory,
     /// Span rows: every per-call plane's rows (`waves` units).
     pub rows: usize,
@@ -658,7 +660,7 @@ mod tests {
     fn inputs(ranks: usize) -> RuntimeInputs {
         RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: crate::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::placement::planner::serving::BlasHead::TensorLt,
             host: Default::default(), resident_weight_limit: None, spark_reply_formats: Default::default(),
-                kv_format: cuteafd_core::GqaPlaneKvLayout::Bf16,
+                full_format: cuteafd_core::GqaPlaneServingLayout::Bf16, kv_format: cuteafd_core::GqaPlaneServingLayout::Bf16,
             waves: 1, unit: 0,
             inventory: Inventory {
                 gpus: vec![
@@ -705,6 +707,34 @@ mod tests {
                 o.ranks()
             ])
         })
+    }
+
+    #[test]
+    fn independent_step5_records_admit_exact_owned_pages_rings_and_staging() -> Result<()> {
+        use cuteafd_core::GqaPlaneServingLayout;
+        let cfg = config();
+        for ranks in [1, 2] {
+            let mut input = inputs(ranks);
+            input.full_format = GqaPlaneServingLayout::I8I4;
+            input.kv_format = GqaPlaneServingLayout::I8;
+            let admitted = run(&input)?;
+            let expected = Step5CacheLayout::for_execution_formats(&cfg, &admitted.ownership,
+                admitted.cache.context, 0, input.unit_rows() as u64, input.rows as u64,
+                input.full_format, input.kv_format)?;
+            assert_eq!(admitted.cache, expected);
+            for rank in 0..ranks {
+                let reservation = Reservation::new(&expected, rank, input.sequences as u64,
+                    admitted.marks as u64, admitted.placement.pool_tokens / 64, usize::MAX)?;
+                assert_eq!(admitted.reservations[rank].total, reservation.total);
+                let [k, v] = expected.target_pack_planes(rank)?;
+                assert!(k > 0 && v > 0);
+                // Target transaction views are physical owner bytes, not per-tensor allocation.
+                let staging = staging_layout(&expected, rank, input.sequences)?;
+                assert_eq!(staging.regions[staging.regions.len() - 2].len(), k);
+                assert_eq!(staging.regions.last().unwrap().len(), v);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -906,7 +936,8 @@ mod tests {
         inputs.context = EXTENT;
         inputs.serving_context = crate::placement::planner::Context::pinned(EXTENT);
         inputs.inventory.spark_ranks = 6;
-        inputs.kv_format = cuteafd_core::GqaPlaneKvLayout::Fp8;
+        inputs.full_format = cuteafd_core::GqaPlaneServingLayout::Fp8;
+        inputs.kv_format = cuteafd_core::GqaPlaneServingLayout::Fp8;
         let mut recipes = Vec::new();
         for boundary in [0, 48, 92] {
             let owners = (0..cfg.layers).map(|layer| u8::from(layer >= boundary)).collect::<Vec<_>>();
@@ -941,7 +972,8 @@ mod tests {
         inputs.context = EXTENT;
         inputs.serving_context = crate::placement::planner::Context::pinned(EXTENT);
         inputs.inventory.spark_ranks = 6;
-        inputs.kv_format = cuteafd_core::GqaPlaneKvLayout::Fp8;
+        inputs.full_format = cuteafd_core::GqaPlaneServingLayout::Fp8;
+        inputs.kv_format = cuteafd_core::GqaPlaneServingLayout::Fp8;
         let groups = cfg.full[..cfg.layers].iter().map(|&full| (full, None)).collect::<Vec<_>>();
         let mut recipes = Vec::new();
         for boundary in attention::owner_boundaries(&groups, false) {
@@ -1094,7 +1126,8 @@ mod tests {
         for format in [cuteafd_core::GqaPlaneKvLayout::Bf16,
             cuteafd_core::GqaPlaneKvLayout::Fp8] {
             let mut inputs = inputs(2);
-            inputs.kv_format = format;
+            inputs.full_format = format.into();
+            inputs.kv_format = format.into();
             inputs.requested_pool = None;
             inputs.marks.host = true;
             let native = |predictor: bool| -> Vec<RankAdmission> {
@@ -1485,7 +1518,8 @@ mod tests {
         input.context = EXTENT;
         input.serving_context = crate::placement::planner::Context::automatic(EXTENT);
         input.requested_pool = None;
-        input.kv_format = cuteafd_core::GqaPlaneKvLayout::Fp8;
+        input.full_format = cuteafd_core::GqaPlaneServingLayout::Fp8;
+        input.kv_format = cuteafd_core::GqaPlaneServingLayout::Fp8;
         let probe = run(&input)?;
         let location = crate::placement::planner::Location::coordinator(0);
         let phase = probe.solved.phases.iter().find(|phase| phase.phase ==

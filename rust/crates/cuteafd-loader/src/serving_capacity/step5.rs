@@ -3,7 +3,65 @@
 //! transport and weight owners must contribute their actual reservations too.
 use super::{CacheGeometryError, FamilyCacheGeometry, KvPlacement, RankCacheGeometry};
 use crate::plan::families::step5::Config;
-use cuteafd_core::GqaPlaneKvLayout;
+use cuteafd_core::{GqaPlaneKvLayout, GqaPlaneServingLayout};
+
+/// CSA pages and sliding-window rings are distinct physical owners. The
+/// native predictor uses the same record as the target's sliding layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step5KvFormats {
+    pub full: GqaPlaneServingLayout,
+    pub sliding: GqaPlaneServingLayout,
+}
+
+impl From<GqaPlaneKvLayout> for Step5KvFormats {
+    fn from(layout: GqaPlaneKvLayout) -> Self {
+        Self { full: layout.into(), sliding: layout.into() }
+    }
+}
+
+impl Step5KvFormats {
+    pub fn resolve(defaults: Self, full: Option<cuteafd_core::GqaKvFormat>,
+        sliding: Option<cuteafd_core::KvPrecision>) -> Result<Self, cuteafd_core::KvFormatError> {
+        use cuteafd_core::{GqaKvFormat, PhysicalKvLayout};
+        let full = full.map(GqaPlaneServingLayout::resolve).transpose()?.unwrap_or(defaults.full);
+        let sliding = sliding.map(|p| GqaPlaneServingLayout::resolve(GqaKvFormat::uniform(p)))
+            .transpose()?.unwrap_or(defaults.sliding);
+        if matches!(sliding, GqaPlaneServingLayout::I4 | GqaPlaneServingLayout::I8I4) {
+            return Err(cuteafd_core::KvFormatError::Unsupported { cache: "Step-5 SWA (windowed)",
+                choice: sliding.label().into(), supported: "fp8, bf16, i8" });
+        }
+        Ok(Self { full, sliding })
+    }
+
+    /// Candidate programs needed by the selected cache owners. CSA runs on a
+    /// whole owner; target SWA can split its heads and MTP uses whole heads.
+    pub fn program_enabled(self, name: &str) -> bool {
+        if !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name) { return true; }
+        let Some((namespace, stem)) = name.split_once('_') else { return false };
+        let csa = namespace == "step5";
+        let full = if csa { self.full.integer() } else { None };
+        let sliding = self.sliding.integer();
+        match stem {
+            "pack_int_kv_plane_i8" | "pack_int_kv_plane_i4" => {
+                let code = stem.trim_start_matches("pack_int_kv_plane_");
+                [full, sliding].into_iter().flatten().any(|plane| plane.k().label() == code || plane.v().label() == code)
+            }
+            "swa_attention_kv_i8" => sliding.is_some(),
+            "csa_attention_kv_i8" => csa && self.full == GqaPlaneServingLayout::I8,
+            "csa_attention_kv_i8_i4" => csa && self.full == GqaPlaneServingLayout::I8I4,
+            "csa_attention_kv_i4" => csa && self.full == GqaPlaneServingLayout::I4,
+            _ => false,
+        }
+    }
+
+    pub fn require_serving(self) -> Result<Self, cuteafd_core::KvFormatError> {
+        if !cuteafd_core::K3_P3C_KV_SERVING && (self.full != self.sliding || self.full.legacy().is_none()) {
+            return Err(cuteafd_core::KvFormatError::NeedsK3Serving { family: "step5".into(),
+                key: "SWA_KV_CACHE", choice: format!("{} (GQA_KV_CACHE={})", self.sliding, self.full), phase: "P3-C" });
+        }
+        Ok(self)
+    }
+}
 
 pub const PAGE_ROWS: u64 = 64;
 pub const REGION_ROWS: u64 = 8;
@@ -42,8 +100,9 @@ pub struct SlidingState {
 pub struct RegionState {
     pub layer: usize,
     pub query_heads: usize,
-    /// One K or V plane's bytes per physical page on this layer's owner.
-    pub page_bytes: u64,
+    /// K and V bytes per physical page on this layer's owner, independently sized.
+    pub key_page_bytes: u64,
+    pub value_page_bytes: u64,
     /// BF16 [8,256], including deterministic unused slots, on each owner.
     pub pending_key: ByteSpan,
     pub pending_z: ByteSpan,
@@ -60,7 +119,7 @@ impl RegionState {
     }
 
     pub fn persistent_page_bytes(&self) -> u64 {
-        2 * self.page_bytes + self.summary_page_bytes()
+        self.key_page_bytes + self.value_page_bytes + self.summary_page_bytes()
     }
 }
 
@@ -88,7 +147,9 @@ pub struct Step5CacheLayout {
     pub ranks: Vec<RankState>,
     pub geometry: FamilyCacheGeometry,
     pub context: u64,
-    pub kv_format: GqaPlaneKvLayout,
+    /// Shared SWA and native MTP ring format (not the CSA format).
+    pub kv_format: GqaPlaneServingLayout,
+    pub full_format: GqaPlaneServingLayout,
     /// KV heads and head dims of every attention layer's K and V planes.
     pub kv_heads: usize,
     pub head_dim: usize,
@@ -169,7 +230,7 @@ impl Step5CacheLayout {
     /// history, which one step publishes for later steps.
     pub fn new(cfg: &Config, ranks: usize, context: u64, mtp: usize, unit_rows: u64, step_rows: u64,
         kv_format: GqaPlaneKvLayout) -> Result<Self, CacheGeometryError> {
-        Self::build(cfg, ranks, context, mtp, unit_rows, step_rows, kv_format, None)
+        Self::build(cfg, ranks, context, mtp, unit_rows, step_rows, kv_format.into(), kv_format.into(), None)
     }
 
     /// The serving candidate uses the same validated ownership as its weights.
@@ -177,12 +238,37 @@ impl Step5CacheLayout {
     pub fn for_execution(cfg: &Config, ownership: &crate::plan::families::step5::ownership::ExecutionOwnership,
         context: u64, mtp: usize, unit_rows: u64, step_rows: u64, kv_format: GqaPlaneKvLayout) -> Result<Self, CacheGeometryError> {
         ownership.validate_config(cfg).map_err(|_| invalid("ownership/checkpoint geometry"))?;
-        Self::build(cfg, ownership.ranks(), context, mtp, unit_rows, step_rows, kv_format, Some(ownership))
+        Self::build(cfg, ownership.ranks(), context, mtp, unit_rows, step_rows, kv_format.into(), kv_format.into(), Some(ownership))
+    }
+
+    /// Physical candidate storage with an independently selected CSA format.
+    /// This does not activate native integer execution or alter the shipping gate.
+    pub fn with_full_format(cfg: &Config, ranks: usize, context: u64, mtp: usize,
+        unit_rows: u64, step_rows: u64, full_format: GqaPlaneServingLayout,
+        ring_format: GqaPlaneKvLayout) -> Result<Self, CacheGeometryError> {
+        Self::with_formats(cfg, ranks, context, mtp, unit_rows, step_rows, full_format, ring_format.into())
+    }
+
+    /// Exact independent full and sliding/native-MTP record storage.
+    pub fn with_formats(cfg: &Config, ranks: usize, context: u64, mtp: usize,
+        unit_rows: u64, step_rows: u64, full_format: GqaPlaneServingLayout,
+        ring_format: GqaPlaneServingLayout) -> Result<Self, CacheGeometryError> {
+        Self::build(cfg, ranks, context, mtp, unit_rows, step_rows, full_format, ring_format, None)
+    }
+
+    pub fn for_execution_formats(cfg: &Config, ownership: &crate::plan::families::step5::ownership::ExecutionOwnership,
+        context: u64, mtp: usize, unit_rows: u64, step_rows: u64, full_format: GqaPlaneServingLayout,
+        ring_format: GqaPlaneServingLayout) -> Result<Self, CacheGeometryError> {
+        ownership.validate_config(cfg).map_err(|_| invalid("ownership/checkpoint geometry"))?;
+        Self::build(cfg, ownership.ranks(), context, mtp, unit_rows, step_rows, full_format, ring_format, Some(ownership))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn build(cfg: &Config, ranks: usize, context: u64, mtp: usize, unit_rows: u64, step_rows: u64,
-        kv_format: GqaPlaneKvLayout, ownership: Option<&crate::plan::families::step5::ownership::ExecutionOwnership>) -> Result<Self, CacheGeometryError> {
+        full_format: GqaPlaneServingLayout, kv_format: GqaPlaneServingLayout, ownership: Option<&crate::plan::families::step5::ownership::ExecutionOwnership>) -> Result<Self, CacheGeometryError> {
+        if matches!(kv_format, GqaPlaneServingLayout::I4 | GqaPlaneServingLayout::I8I4) {
+            return Err(invalid("SWA and native MTP window records may not contain i4"));
+        }
         if unit_rows == 0 || unit_rows > step_rows {
             return Err(invalid("prefill unit outside the step rows"));
         }
@@ -234,9 +320,11 @@ impl Step5CacheLayout {
                     (local.query_heads, local.kv_heads)
                 } else { (cfg.heads / ranks, cfg.groups / ranks) };
                 if heads == 0 { continue; }
-                let record = kv_format.plane_record_bytes(groups, cfg.dim) as u64;
+                let record = kv_format.plane_record_bytes(groups, cfg.dim)[0] as u64;
                 if cfg.full[layer] {
-                    let plane = mul(&[PAGE_ROWS, record])?;
+                    let [key_row, value_row] = full_format.plane_record_bytes(groups, cfg.dim);
+                    let key_page_bytes = mul(&[PAGE_ROWS, key_row as u64])?;
+                    let value_page_bytes = mul(&[PAGE_ROWS, value_row as u64])?;
                     let pending_key = state.reserve(REGION_ROWS * PROXY_DIM * 2)?;
                     let pending_z = state.reserve(REGION_ROWS * PROXY_DIM * 2)?;
                     let next_key = state.reserve(REGION_ROWS * PROXY_DIM * 2)?;
@@ -244,7 +332,7 @@ impl Step5CacheLayout {
                     let summaries = if ownership.is_some() || rank == 0 {
                         Some(state.reserve(mul(&[capacity, PROXY_DIM])?)?)
                     } else { None };
-                    let region = RegionState { layer, query_heads: heads, page_bytes: plane,
+                    let region = RegionState { layer, query_heads: heads, key_page_bytes, value_page_bytes,
                         pending_key, pending_z, next_key, next_z, summaries };
                     page_bytes = page_bytes.checked_add(region.persistent_page_bytes())
                         .ok_or(CacheGeometryError::Overflow("Step-5 page layers"))?;
@@ -256,7 +344,7 @@ impl Step5CacheLayout {
             if rank == mtp_owner && mtp > 0 {
                 for stage in 0..mtp {
                     state.ring(cfg.layers + stage, true, cfg.heads,
-                        mul(&[mtp_ring.rows, kv_format.plane_record_bytes(cfg.groups, cfg.dim) as u64])?)?;
+                        mul(&[mtp_ring.rows, kv_format.plane_record_bytes(cfg.groups, cfg.dim)[0] as u64])?)?;
                     let length = state.reserve(8)?;
                     state.mtp_lengths.push(length);
                     let hidden = state.reserve(mul(&[mtp_hidden_rows, cfg.hidden as u64, 4])?)?;
@@ -304,7 +392,7 @@ impl Step5CacheLayout {
                     else { KvPlacement::PartitionedHeads },
                 ranks: costs,
             },
-            context, kv_format, kv_heads: cfg.groups, head_dim: cfg.dim, mtp_hidden_rows, ring, mtp_ring, mtp_history,
+            context, kv_format, full_format, kv_heads: cfg.groups, head_dim: cfg.dim, mtp_hidden_rows, ring, mtp_ring, mtp_history,
             step_rows, window,
         })
     }
@@ -313,11 +401,13 @@ impl Step5CacheLayout {
     /// the SWA rings and E4M3 marks, split as the ranks own them; MTP predictors' rings and
     /// hidden history ride the marks in the same planes.
     pub fn prefix_identity(&self) -> cuteafd_core::PrefixIdentity {
-        let records = cuteafd_core::KvRecords::gqa_planes(self.kv_format, self.kv_heads, self.head_dim);
-        cuteafd_core::PrefixIdentity::new("step5_csa64_e4m3_marks_v1", records)
+        let records = cuteafd_core::KvRecords::gqa_serving_planes(self.full_format, self.kv_heads, self.head_dim);
+        let ring = cuteafd_core::KvRecords::gqa_serving_planes(self.kv_format, self.kv_heads, self.head_dim);
+        let identity = cuteafd_core::PrefixIdentity::new("step5_csa64_e4m3_marks_v1", records)
             .with_draft(self.mtp_history.is_some()
-                .then_some(cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp, records)))
-            .with_split(self.geometry.kv_split())
+                .then_some(cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::NativeMtp, ring)))
+            .with_split(self.geometry.kv_split());
+        if records != ring { identity.with_swa(ring) } else { identity }
     }
 
     pub fn query_heads(&self, rank: usize, layer: usize) -> Result<usize, CacheGeometryError> {
@@ -327,17 +417,43 @@ impl Step5CacheLayout {
             .ok_or_else(|| invalid("attention layer is not owned on rank"))
     }
 
-    /// One compact producer pair per target lane, reused after stream-ordered
-    /// copies into retained storage. Predictor staging is separate.
-    pub fn target_pack_planes(&self, rank: usize) -> Result<[usize; 2], CacheGeometryError> {
+    /// Record layout of the target layer that owns a transaction's writer/reader.
+    pub fn target_record_layout(&self, rank: usize, layer: usize) -> Result<GqaPlaneServingLayout, CacheGeometryError> {
         let state = self.ranks.get(rank).ok_or_else(|| invalid("attention rank"))?;
-        let heads = state.sliding.iter().filter(|s| !s.mtp).map(|s| s.query_heads)
-            .chain(state.regions.iter().map(|s| s.query_heads)).max().unwrap_or(0);
-        let bytes = if (match self.kv_format { GqaPlaneKvLayout::Fp8 => true, GqaPlaneKvLayout::Bf16 => false }) && heads > 0 {
-            mul(&[self.ring.step, self.kv_format.plane_record_bytes(heads / 16, 192) as u64])?
-        } else { 0 };
-        let bytes = usize::try_from(bytes).map_err(|_| invalid("producer staging extent"))?;
-        Ok([bytes; 2])
+        if state.sliding.iter().any(|s| !s.mtp && s.layer == layer) { return Ok(self.kv_format); }
+        if state.regions.iter().any(|s| s.layer == layer) { return Ok(self.full_format); }
+        Err(invalid("attention layer is not owned on rank"))
+    }
+
+    /// Every compact writer geometry used by this rank's target lanes.
+    /// Exclude BF16, which bypasses staging and writes its projected rows directly.
+    pub fn target_pack_formats(&self, rank: usize) -> Result<Vec<(usize, GqaPlaneServingLayout)>, CacheGeometryError> {
+        let state = self.ranks.get(rank).ok_or_else(|| invalid("attention rank"))?;
+        let mut formats = Vec::new();
+        for shape in state.sliding.iter().filter(|s| !s.mtp)
+            .map(|s| (s.query_heads, self.kv_format))
+            .chain(state.regions.iter().map(|s| (s.query_heads, self.full_format))) {
+            if shape.1 != GqaPlaneServingLayout::Bf16 && !formats.contains(&shape) {
+                formats.push(shape);
+            }
+        }
+        Ok(formats)
+    }
+
+    /// One compact producer pair per target lane, reused after stream-ordered
+    /// copies into retained storage. The independent K/V capacities cover
+    /// every admitted writer geometry, not the largest K geometry twice.
+    pub fn target_pack_planes(&self, rank: usize) -> Result<[usize; 2], CacheGeometryError> {
+        let mut rows = [0usize; 2];
+        for (heads, format) in self.target_pack_formats(rank)? {
+            let [key, value] = format.plane_record_bytes(heads / 16, 192);
+            rows = [rows[0].max(key), rows[1].max(value)];
+        }
+        let extent = |row| -> Result<usize, CacheGeometryError> {
+            usize::try_from(mul(&[self.ring.step, row as u64])?)
+                .map_err(|_| invalid("producer staging extent"))
+        };
+        Ok([extent(rows[0])?, extent(rows[1])?])
     }
 
     /// Canonical marks contain only committed rows, never proposal slack.
@@ -446,5 +562,27 @@ impl Step5CacheLayout {
         let slots = cuteafd_core::prefix::mark_slots_for(lanes, entries, mark, budget);
         let bytes = self.ranks.iter().map(|rank| mul(&[slots, rank.mark_bytes])).collect::<Result<_, _>>()?;
         Ok((slots, bytes))
+    }
+}
+
+#[cfg(test)]
+mod format_selection_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_records_select_only_their_physical_writers_and_readers() {
+        let formats = Step5KvFormats::resolve(GqaPlaneKvLayout::Fp8.into(),
+            Some("i8:i4".parse().unwrap()), Some(cuteafd_core::KvPrecision::I8)).unwrap();
+        assert_eq!(formats.full, GqaPlaneServingLayout::I8I4);
+        assert_eq!(formats.sliding, GqaPlaneServingLayout::I8);
+        for name in ["step5_pack_int_kv_plane_i8", "step5_pack_int_kv_plane_i4",
+            "step52_pack_int_kv_plane_i8", "step5_csa_attention_kv_i8_i4", "step52_swa_attention_kv_i8"] {
+            assert!(formats.program_enabled(name), "{name}");
+        }
+        for name in ["step52_pack_int_kv_plane_i4", "step52_csa_attention_kv_i8_i4",
+            "step5_csa_attention_kv_i4", "step5_csa_attention_kv_i8"] {
+            assert!(!formats.program_enabled(name), "{name}");
+        }
+        assert_eq!(formats.require_serving().is_ok(), cuteafd_core::K3_P3C_KV_SERVING);
     }
 }

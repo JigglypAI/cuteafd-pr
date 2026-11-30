@@ -120,6 +120,13 @@ impl LanePlanes {
 
     pub fn with_format(cfg: &MuseSparkConfig, ranks: usize, rows: usize, waves: usize,
         format: cuteafd_core::GqaRowKvLayout) -> Result<Self> {
+        Self::with_sliding_format(cfg, ranks, rows, waves, format.into())
+    }
+
+    pub fn with_sliding_format(cfg: &MuseSparkConfig, ranks: usize, rows: usize, waves: usize,
+        format: cuteafd_core::GqaRowServingLayout) -> Result<Self> {
+        ensure!(!matches!(format, cuteafd_core::GqaRowServingLayout::I4 | cuteafd_core::GqaRowServingLayout::I8I4),
+            "Muse sliding record may not contain i4");
         ensure!(matches!(ranks, 1 | 2) && (1..=4096).contains(&rows) && (1..=4).contains(&waves), "Muse lane geometry");
         let (h, e, d) = (cfg.hidden, cfg.expert_hidden, cfg.head_dim);
         let (q, kv) = (cfg.heads * d / ranks, cfg.kv_heads * d / ranks);

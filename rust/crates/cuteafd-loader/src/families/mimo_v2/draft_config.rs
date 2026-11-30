@@ -96,7 +96,7 @@ impl DflashConfig {
 
     /// Aggregate opaque rank-local ring records, with one shared valid floor.
     /// FP8 records align per rank, so this is not always a whole-record split.
-    pub fn mark_bytes(&self, ranks: usize, kv: cuteafd_core::GqaPlaneKvLayout) -> Result<u64> {
+    pub fn mark_bytes(&self, ranks: usize, kv: cuteafd_core::WindowedPlaneKvLayout) -> Result<u64> {
         let local = self.for_tp(ranks)?;
         let mark = super::draft_representation::mimo_draft_mark_bytes(
             local.layers as u64, local.kv_heads as u64, local.head_dim as u64, kv)?;

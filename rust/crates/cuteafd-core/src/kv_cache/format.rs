@@ -33,7 +33,7 @@
 //! layout only. Defaults are per family; no format here has a default.
 use serde::{Deserialize, Serialize};
 
-use super::int_format::{KvIntCode, MlaIntKvLayout, MlaIntRope};
+use super::int_format::{GqaPlaneIntKvLayout, GqaRowIntKvLayout, KvIntCode, MlaIntKvLayout, MlaIntRope, KV_INT_LAYOUT_VERSION};
 
 /// Precision of one stored KV component, as a launch value names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -208,8 +208,8 @@ impl KvFormatSet {
         self.gqa.map_or(Ok(default), GqaRowKvLayout::resolve)
     }
 
-    pub fn mimo_full(&self, default: MimoKvLayout) -> Result<MimoKvLayout, KvFormatError> {
-        self.gqa.map_or(Ok(default), MimoKvLayout::resolve)
+    pub fn mimo_full(&self, default: MimoServingKvLayout) -> Result<MimoServingKvLayout, KvFormatError> {
+        self.gqa.map_or(Ok(default), MimoServingKvLayout::full)
     }
 
     /// The drafter's GQA planar cache (`draft_kv.cuh` / block dSpark / DFlash2).
@@ -798,6 +798,123 @@ impl PhysicalKvLayout for GqaPlaneKvLayout {
 }
 parse_layout!(GqaPlaneKvLayout, GqaKvFormat);
 
+/// Independent physical K and V plane records supported by K3 target readers.
+/// Legacy-only draft/cache owners still accept only GqaPlaneKvLayout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GqaPlaneServingLayout {
+    Bf16,
+    Fp8,
+    I8,
+    #[serde(rename = "i8:i4")]
+    I8I4,
+    I4,
+}
+
+impl GqaPlaneServingLayout {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16", Self::Fp8 => "fp8", Self::I8 => "i8",
+            Self::I8I4 => "i8:i4", Self::I4 => "i4",
+        }
+    }
+
+    pub const fn legacy(self) -> Option<GqaPlaneKvLayout> {
+        match self {
+            Self::Bf16 => Some(GqaPlaneKvLayout::Bf16),
+            Self::Fp8 => Some(GqaPlaneKvLayout::Fp8),
+            _ => None,
+        }
+    }
+
+    pub const fn integer(self) -> Option<GqaPlaneIntKvLayout> {
+        match self {
+            Self::I8 => Some(GqaPlaneIntKvLayout::I8),
+            Self::I8I4 => Some(GqaPlaneIntKvLayout::I8I4),
+            Self::I4 => Some(GqaPlaneIntKvLayout::I4),
+            _ => None,
+        }
+    }
+
+    /// K and V plane row widths; they need not agree. Never pad V to K.
+    pub const fn plane_record_bytes(self, heads: usize, dim: usize) -> [usize; 2] {
+        match self.integer() {
+            Some(layout) => [layout.k_plane(heads, dim).record_bytes, layout.v_plane(heads, dim).record_bytes],
+            None => match self.legacy() {
+                Some(layout) => [layout.plane_record_bytes(heads, dim); 2],
+                None => unreachable!(),
+            },
+        }
+    }
+}
+
+impl From<GqaPlaneKvLayout> for GqaPlaneServingLayout {
+    fn from(layout: GqaPlaneKvLayout) -> Self {
+        match layout { GqaPlaneKvLayout::Bf16 => Self::Bf16, GqaPlaneKvLayout::Fp8 => Self::Fp8 }
+    }
+}
+
+impl PhysicalKvLayout for GqaPlaneServingLayout {
+    type Format = GqaKvFormat;
+    const ALL: &'static [Self] = &[Self::Bf16, Self::Fp8, Self::I8, Self::I8I4, Self::I4];
+    const CACHE: &'static str = "GQA planes";
+    const SUPPORTED: &'static str = "bf16, fp8, i8, i8:i4, i4";
+    fn format(self) -> GqaKvFormat {
+        match self {
+            Self::Bf16 => GqaKvFormat::uniform(KvPrecision::Bf16),
+            Self::Fp8 => GqaKvFormat::uniform(KvPrecision::Fp8),
+            Self::I8 => GqaKvFormat::uniform(KvPrecision::I8),
+            Self::I8I4 => GqaKvFormat { k: KvPrecision::I8, v: KvPrecision::I4 },
+            Self::I4 => GqaKvFormat::uniform(KvPrecision::I4),
+        }
+    }
+    fn label(self) -> &'static str { GqaPlaneServingLayout::label(self) }
+    fn version(self) -> u8 {
+        if self.integer().is_some() { KV_INT_LAYOUT_VERSION as u8 } else { 1 }
+    }
+}
+parse_layout!(GqaPlaneServingLayout, GqaKvFormat);
+
+
+/// Identically sized key/value planes retained in a windowed GQA drafter ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowedPlaneKvLayout { Bf16, Fp8, I8 }
+
+impl WindowedPlaneKvLayout {
+    pub const fn planes(self) -> GqaPlaneServingLayout {
+        match self {
+            Self::Bf16 => GqaPlaneServingLayout::Bf16,
+            Self::Fp8 => GqaPlaneServingLayout::Fp8,
+            Self::I8 => GqaPlaneServingLayout::I8,
+        }
+    }
+
+    pub const fn plane_record_bytes(self, heads: usize, dim: usize) -> usize {
+        self.planes().plane_record_bytes(heads, dim)[0]
+    }
+
+    pub const fn label(self) -> &'static str { self.planes().label() }
+}
+
+impl From<GqaPlaneKvLayout> for WindowedPlaneKvLayout {
+    fn from(format: GqaPlaneKvLayout) -> Self {
+        match format { GqaPlaneKvLayout::Bf16 => Self::Bf16, GqaPlaneKvLayout::Fp8 => Self::Fp8 }
+    }
+}
+
+impl std::str::FromStr for WindowedPlaneKvLayout {
+    type Err = KvFormatError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.parse::<KvPrecision>()? {
+            KvPrecision::Bf16 => Ok(Self::Bf16),
+            KvPrecision::Fp8 => Ok(Self::Fp8),
+            KvPrecision::I8 => Ok(Self::I8),
+            KvPrecision::I4 => Err(KvFormatError::Unsupported { cache: "drafter planes (windowed)",
+                choice: value.to_owned(), supported: "bf16, fp8, i8" }),
+        }
+    }
+}
+
 /// GQA records as one row per token: K of every KV head, V of every KV head,
 /// then (FP8) one FP32 K descale per head and one FP32 V descale per head,
 /// unpadded (version 1; sparkinfer `_qwen4_attention_kernels`, `_muse_attention`,
@@ -855,6 +972,103 @@ impl PhysicalKvLayout for GqaRowKvLayout {
     fn version(self) -> u8 { match self { Self::Bf16 | Self::Fp8 => 1 } }
 }
 parse_layout!(GqaRowKvLayout, GqaKvFormat);
+
+/// A physical K|V row in the existing BF16/FP8 ABI or the K1 integer ABI.
+/// Native target row records on families with the K3 producer/reader ABI.
+/// Legacy-only families still take `GqaRowKvLayout`, so a parsed integer
+/// request cannot accidentally select their BF16/FP8 paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GqaRowServingLayout {
+    Bf16,
+    Fp8,
+    I8,
+    #[serde(rename = "i8:i4")]
+    I8I4,
+    I4,
+}
+
+impl GqaRowServingLayout {
+    /// Canonical launch spelling (before conversion to a symbol-safe tag).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16", Self::Fp8 => "fp8", Self::I8 => "i8",
+            Self::I8I4 => "i8:i4", Self::I4 => "i4",
+        }
+    }
+
+    pub const fn program_tag(self) -> &'static str {
+        match self.integer() {
+            Some(layout) => layout.program_tag(),
+            None => self.label(),
+        }
+    }
+
+    pub const fn legacy(self) -> Option<GqaRowKvLayout> {
+        match self {
+            Self::Bf16 => Some(GqaRowKvLayout::Bf16),
+            Self::Fp8 => Some(GqaRowKvLayout::Fp8),
+            Self::I8 | Self::I8I4 | Self::I4 => None,
+        }
+    }
+
+    pub const fn integer(self) -> Option<GqaRowIntKvLayout> {
+        match self {
+            Self::Bf16 | Self::Fp8 => None,
+            Self::I8 => Some(GqaRowIntKvLayout::I8),
+            Self::I8I4 => Some(GqaRowIntKvLayout::I8I4),
+            Self::I4 => Some(GqaRowIntKvLayout::I4),
+        }
+    }
+
+    pub const fn record_bytes(self, kv_heads: usize, head_dim: usize) -> usize {
+        match self.integer() {
+            Some(layout) => layout.record_bytes(kv_heads, head_dim, head_dim),
+            None => match self.legacy() {
+                Some(layout) => layout.record_bytes(kv_heads, head_dim),
+                None => unreachable!(),
+            },
+        }
+    }
+
+    pub const fn program_suffix(self) -> &'static str {
+        match self.integer() {
+            Some(layout) => layout.program_suffix(),
+            None => match self.legacy() {
+                Some(layout) => layout.program_suffix(),
+                None => unreachable!(),
+            },
+        }
+    }
+}
+
+impl From<GqaRowKvLayout> for GqaRowServingLayout {
+    fn from(layout: GqaRowKvLayout) -> Self {
+        match layout { GqaRowKvLayout::Bf16 => Self::Bf16, GqaRowKvLayout::Fp8 => Self::Fp8 }
+    }
+}
+
+impl PhysicalKvLayout for GqaRowServingLayout {
+    type Format = GqaKvFormat;
+    const ALL: &'static [Self] = &[Self::Bf16, Self::Fp8, Self::I8, Self::I8I4, Self::I4];
+    const CACHE: &'static str = "GQA";
+    const SUPPORTED: &'static str = "bf16, fp8, i8, i8:i4, i4";
+    fn format(self) -> GqaKvFormat {
+        match self {
+            Self::Bf16 => GqaKvFormat::uniform(KvPrecision::Bf16),
+            Self::Fp8 => GqaKvFormat::uniform(KvPrecision::Fp8),
+            Self::I8 => GqaKvFormat::uniform(KvPrecision::I8),
+            Self::I8I4 => GqaKvFormat { k: KvPrecision::I8, v: KvPrecision::I4 },
+            Self::I4 => GqaKvFormat::uniform(KvPrecision::I4),
+        }
+    }
+    fn label(self) -> &'static str { GqaRowServingLayout::label(self) }
+    fn version(self) -> u8 {
+        match self.integer() { Some(_) => KV_INT_LAYOUT_VERSION as u8, None => 1 }
+    }
+}
+parse_layout!(GqaRowServingLayout, GqaKvFormat);
+
 
 /// GQA records as separate K and V buffers of fixed-height pages. Each page
 /// holds every row's E4M3 codes of every KV head, then every row's FP32 head
@@ -960,6 +1174,80 @@ impl PhysicalKvLayout for MimoKvLayout {
 }
 parse_layout!(MimoKvLayout, GqaKvFormat);
 
+/// MiMo's K3 native integer rows are not its existing signed per-32 rows.
+/// Keep this physical selector separate from the shipping launch parser so
+/// the bare launch value `i8` still means the original byte ABI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MimoServingKvLayout {
+    Legacy(MimoKvLayout),
+    Integer(super::GqaRowIntKvLayout),
+}
+
+impl From<MimoKvLayout> for MimoServingKvLayout {
+    fn from(value: MimoKvLayout) -> Self { Self::Legacy(value) }
+}
+
+impl MimoServingKvLayout {
+    /// Resolve the public full-attention selector. Uniform i8 retains the signed
+    /// record of existing launches and prefix caches, including its i8:i8 alias.
+    pub fn full(format: GqaKvFormat) -> Result<Self, KvFormatError> {
+        use super::GqaRowIntKvLayout;
+        use KvPrecision::*;
+        match (format.k, format.v) {
+            (I8, I4) => Ok(Self::Integer(GqaRowIntKvLayout::I8I4)),
+            (I4, I4) => Ok(Self::Integer(GqaRowIntKvLayout::I4)),
+            (Bf16, Bf16) | (Fp8, Fp8) | (I8, I8) => MimoKvLayout::resolve(format).map(Self::Legacy),
+            _ => Err(KvFormatError::Unsupported { cache: "MiMo GQA", choice: format.to_string(),
+                supported: "i8, bf16, fp8, i8:i4, i4" }),
+        }
+    }
+
+    pub const fn legacy(self) -> Option<MimoKvLayout> {
+        match self { Self::Legacy(layout) => Some(layout), Self::Integer(_) => None }
+    }
+
+    pub const fn record_bytes(self, heads: usize, k_dim: usize, v_dim: usize) -> usize {
+        match self {
+            Self::Legacy(layout) => layout.record_bytes(heads, k_dim, v_dim),
+            Self::Integer(layout) => layout.record_bytes(heads, k_dim, v_dim),
+        }
+    }
+
+    pub const fn program_tag(self) -> &'static str {
+        match self {
+            Self::Legacy(layout) => layout.program_tag(),
+            Self::Integer(layout) => layout.program_suffix(),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Legacy(layout) => layout.label(),
+            Self::Integer(layout) => layout.label(),
+        }
+    }
+
+    /// The pinned native export spells the signed legacy format `int8`.
+    pub const fn manifest_label(self) -> &'static str {
+        match self {
+            Self::Legacy(MimoKvLayout::I8) => "int8",
+            Self::Legacy(layout) => layout.label(),
+            Self::Integer(layout) => layout.label(),
+        }
+    }
+
+    /// Full prefill widens ONLY legacy signed-int8 / FP8 records once.
+    /// Native K3 integer kernels use direct reads; sending `kv_wide` to
+    /// them would shift both the pointer list and the third scalar.
+    pub const fn full_prefill_wide(self) -> bool {
+        matches!(self, Self::Legacy(MimoKvLayout::I8 | MimoKvLayout::Fp8))
+    }
+
+    pub const fn allowed_in_sliding(self) -> bool {
+        !matches!(self, Self::Integer(super::GqaRowIntKvLayout::I4 | super::GqaRowIntKvLayout::I8I4))
+    }
+}
+
 /// One 512-dim KV head per row as `v41_dspark_attention` reads its committed
 /// rings (`cuteafd_v41_dspark_attention.h`): 512 E4M3 bytes then 16 E8M0
 /// scales, one per 32 dims (version 1). The kernel reads FP8 rings only, so a
@@ -1014,6 +1302,7 @@ mod tests {
     fn every_layout_round_trips_its_launch_value() {
         round_trips::<MlaKvLayout>();
         round_trips::<GqaPlaneKvLayout>();
+        round_trips::<GqaPlaneServingLayout>();
         round_trips::<GqaRowKvLayout>();
         round_trips::<MimoKvLayout>();
         round_trips::<GqaPagePlaneKvLayout>();
@@ -1157,6 +1446,29 @@ mod tests {
     }
 
     #[test]
+    fn mimo_native_int8_does_not_alias_legacy_signed_int8_or_shadow_prefill() {
+        use MimoServingKvLayout::{Legacy, Integer};
+        use super::super::GqaRowIntKvLayout::{I8, I8I4, I4};
+        let legacy = Legacy(MimoKvLayout::I8);
+        let native = Integer(I8);
+        assert_eq!(legacy.program_tag(), "_kvint8");
+        assert_eq!(native.program_tag(), "_kv_i8");
+        assert_eq!(legacy.manifest_label(), "int8");
+        assert_eq!(native.manifest_label(), "i8");
+        assert_eq!(legacy.record_bytes(4, 192, 128), 1440);
+        assert_ne!(legacy.record_bytes(4, 192, 128), native.record_bytes(4, 192, 128));
+        assert_eq!(native.record_bytes(4, 192, 128), I8.record_bytes(4, 192, 128));
+        assert!(legacy.full_prefill_wide());
+        for layout in [Integer(I8), Integer(I8I4), Integer(I4)] {
+            assert!(!layout.full_prefill_wide());
+            assert_eq!(layout.allowed_in_sliding(), layout == native);
+        }
+        assert!(Legacy(MimoKvLayout::Fp8).full_prefill_wide());
+        assert!(!Legacy(MimoKvLayout::Bf16).full_prefill_wide());
+        assert_eq!("i8".parse::<MimoKvLayout>().unwrap(), MimoKvLayout::I8);
+    }
+
+    #[test]
     fn mimo_records_keep_grouped_scales() {
         // MiMo V2.6 Pro sliding attention: 8 KV heads, 192 key + 128 value dims.
         assert_eq!(MimoKvLayout::Bf16.record_bytes(8, 192, 128), 5120);
@@ -1264,7 +1576,7 @@ mod tests {
         assert_eq!(KvFormatSet { draft: Some(KvPrecision::Fp8), ..Default::default() }
             .draft_gqa_rows(GqaRowKvLayout::Bf16), Ok(GqaRowKvLayout::Fp8));
         assert_eq!(KvFormatSet::default().draft_mla(MlaKvLayout::Fp8, super::super::DraftRing::Windowed), Ok(MlaKvLayout::Fp8));
-        assert_eq!(set.mimo_full(MimoKvLayout::Bf16), Ok(MimoKvLayout::I8));
+        assert_eq!(set.mimo_full(MimoKvLayout::Bf16.into()), Ok(MimoKvLayout::I8.into()));
         assert_eq!(set.mimo_swa(MimoKvLayout::I8), Ok(MimoKvLayout::Fp8));
         assert_eq!(KvFormatSet::default().gqa_rows(GqaRowKvLayout::Bf16), Ok(GqaRowKvLayout::Bf16));
     }

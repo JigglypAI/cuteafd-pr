@@ -146,7 +146,7 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
         cuteafd_core::GqaPlaneKvLayout::Fp8] {
         let inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: crate::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::placement::planner::serving::BlasHead::TensorLt,
             host: Default::default(), resident_weight_limit: None, spark_reply_formats: Default::default(),
-            kv_format,
+            full_format: kv_format.into(), kv_format: kv_format.into(),
             inventory: Inventory { gpus: vec![GpuBudget { capacity_bytes: capacity,
                 baseline: Baseline::Planned { context_bytes: arch.context_bytes, loaded_bytes: 0 },
                 reserve_bytes: 1 << 30 }; 2], spark_ranks: 6, peer_access: true },
@@ -215,7 +215,7 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
                 placement: ExpertPlacement::from_spark_ranks(6),
                 draft_ownership: if depth == 0 { Some(spec::DraftOwnership::None) } else { None },
                 layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
-                    rtx_bytes: vec![capacity; 2], pool_tokens: inputs.requested_pool, step5_kv: kv_format,
+                    rtx_bytes: vec![capacity; 2], pool_tokens: inputs.requested_pool, step5_kv: kv_format.into(),
                     context_tokens: inputs.context, concurrency: inputs.sequences as u64,
                     prefill_rows: inputs.unit_rows() as u64, prefill_lanes: inputs.waves as u64,
                     native_mtp_layers: depth, workspace_manifest: Some(manifest_path.clone()),
@@ -347,7 +347,7 @@ fn execution_owners_bind_native_weights_cache_and_exact_snapshots() {
                         assert_eq!(region.is_some(), local.query_heads > 0);
                         if let Some(region) = region {
                             assert_eq!(region.query_heads, 64);
-                            assert_eq!(region.page_bytes, 64 * 4 * 192 * 2);
+                            assert_eq!((region.key_page_bytes, region.value_page_bytes), (64 * 4 * 192 * 2, 64 * 4 * 192 * 2));
                             assert_eq!(region.summaries.unwrap().bytes, 128 * 256);
                             assert!(operands.iter().any(|o| o.name.ends_with("sparse_indexer_q.weight")));
                             assert!(operands.iter().all(|o| o.slice == coordinator::WeightSlice::Replicated));
@@ -382,7 +382,7 @@ fn execution_owners_bind_native_weights_cache_and_exact_snapshots() {
                     assert_eq!(copies.iter().map(|s| s.active.bytes).sum::<u64>(), expected);
                     assert!(copies.iter().all(|c| c.active.offset + c.active.bytes <= state.bytes * 3
                         && c.mark.offset >= state.mark_bytes * 3 && c.mark.offset + c.mark.bytes <= state.mark_bytes * 4));
-                    assert_eq!(layout.csa_tail_bytes(rank, frontier % 64).unwrap(), state.regions.iter().map(|r| r.page_bytes * 2 / 64 * (frontier % 64) + if r.summaries.is_some() { frontier % 64 / 8 * 256 } else { 0 }).sum::<u64>());
+                    assert_eq!(layout.csa_tail_bytes(rank, frontier % 64).unwrap(), state.regions.iter().map(|r| (r.key_page_bytes + r.value_page_bytes) / 64 * (frontier % 64) + if r.summaries.is_some() { frontier % 64 / 8 * 256 } else { 0 }).sum::<u64>());
                 }
             }
             let mtp = Step5CacheLayout::for_execution(&cfg, &owners, 1024, 3, 64, 64, cuteafd_core::GqaPlaneKvLayout::Bf16).unwrap();
@@ -574,6 +574,77 @@ fn predictor_marks_validate_independent_frontiers_and_ignore_rejected_rows() {
 }
 
 #[test]
+fn mixed_integer_csa_retains_distinct_k_and_v_planes_and_legacy_swa() {
+    use cuteafd_core::{GqaPlaneKvLayout, GqaPlaneServingLayout, KvRecords, GqaPlaneIntKvLayout};
+    use crate::serving_capacity::step5::{Step5CacheLayout, PAGE_ROWS, SUMMARY_PAGE_BYTES};
+    let dir = snapshot("fp8");
+    let cfg = Model::open(&Checkpoint::open(dir.path()).unwrap()).unwrap().cfg;
+    for ranks in [1, 2] {
+        let old = Step5CacheLayout::new(&cfg, ranks, 16384, 3, 64, 64, GqaPlaneKvLayout::Bf16).unwrap();
+        let mixed = Step5CacheLayout::with_full_format(&cfg, ranks, 16384, 3, 64, 64,
+            GqaPlaneServingLayout::I8I4, GqaPlaneKvLayout::Bf16).unwrap();
+        let groups = cfg.groups / ranks;
+        let k = GqaPlaneIntKvLayout::I8I4.k_plane(groups, cfg.dim).record_bytes as u64;
+        let v = GqaPlaneIntKvLayout::I8I4.v_plane(groups, cfg.dim).record_bytes as u64;
+        assert_ne!(k, v);
+        for rank in 0..ranks {
+            let state = &mixed.ranks[rank];
+            assert_eq!(state.sliding, old.ranks[rank].sliding);
+            assert_eq!(state.mark_bytes, old.ranks[rank].mark_bytes);
+            for region in &state.regions {
+                assert_eq!([region.key_page_bytes, region.value_page_bytes], [PAGE_ROWS * k, PAGE_ROWS * v]);
+                assert_eq!(region.persistent_page_bytes(), PAGE_ROWS * (k + v)
+                    + if region.summaries.is_some() { SUMMARY_PAGE_BYTES } else { 0 });
+            }
+            assert_eq!(mixed.target_pack_formats(rank).unwrap(),
+                vec![(state.regions[0].query_heads, GqaPlaneServingLayout::I8I4)]);
+            for sliding in state.sliding.iter().filter(|s| !s.mtp) {
+                assert_eq!(mixed.target_record_layout(rank, sliding.layer).unwrap(), GqaPlaneServingLayout::Bf16);
+            }
+            for region in &state.regions {
+                assert_eq!(mixed.target_record_layout(rank, region.layer).unwrap(), GqaPlaneServingLayout::I8I4);
+            }
+            assert_eq!(mixed.target_pack_planes(rank).unwrap(), [64 * k as usize, 64 * v as usize]);
+            assert_eq!(mixed.csa_tail_bytes(rank, 7).unwrap(), 7 * (k + v) * state.regions.len() as u64);
+        }
+        let scaled_ring = Step5CacheLayout::with_full_format(&cfg, ranks, 16384, 3, 64, 64,
+            GqaPlaneServingLayout::I8I4, GqaPlaneKvLayout::Fp8).unwrap();
+        for rank in 0..ranks {
+            let shapes = scaled_ring.target_pack_formats(rank).unwrap();
+            assert!(shapes.iter().any(|(_, format)| *format == GqaPlaneServingLayout::I8I4));
+            assert!(shapes.iter().any(|(_, format)| *format == GqaPlaneServingLayout::Fp8));
+            let expected = shapes.into_iter().map(|(heads, format)| format.plane_record_bytes(heads / 16, cfg.dim))
+                .fold([0usize; 2], |max, [k, v]| [max[0].max(k), max[1].max(v)]).map(|row| row * 64);
+            assert_eq!(scaled_ring.target_pack_planes(rank).unwrap(), expected);
+        }
+        let native_ring = Step5CacheLayout::with_formats(&cfg, ranks, 16384, 3, 64, 64,
+            GqaPlaneServingLayout::I8I4, GqaPlaneServingLayout::I8).unwrap();
+        for rank in &native_ring.ranks {
+            for ring in &rank.sliding {
+                let record = GqaPlaneServingLayout::I8.plane_record_bytes(ring.query_heads / 16, cfg.dim)[0] as u64;
+                let rows = if ring.mtp { native_ring.mtp_ring.rows } else { native_ring.ring.rows };
+                assert_eq!(ring.key.bytes, rows * record);
+                assert_eq!(ring.value.bytes, rows * record);
+            }
+        }
+        assert_eq!(native_ring.prefix_identity().swa,
+            Some(KvRecords::gqa_serving_planes(GqaPlaneServingLayout::I8, cfg.groups, cfg.dim)));
+        assert_eq!(crate::plan::families::step5::native::mtp_compact_planes(64, GqaPlaneServingLayout::I8).unwrap(),
+            GqaPlaneServingLayout::I8.plane_record_bytes(cfg.groups, cfg.dim).map(|row| row * 64));
+        for format in [GqaPlaneServingLayout::I4, GqaPlaneServingLayout::I8I4] {
+            assert!(Step5CacheLayout::with_formats(&cfg, ranks, 16384, 3, 64, 64,
+                GqaPlaneServingLayout::I8I4, format).is_err());
+            assert!(crate::plan::families::step5::native::mtp_compact_planes(64, format).is_err());
+        }
+        assert_ne!(mixed.prefix_identity(), old.prefix_identity());
+        assert_eq!(mixed.prefix_identity().swa, Some(KvRecords::gqa_planes(GqaPlaneKvLayout::Bf16, cfg.groups, cfg.dim)));
+        assert_eq!(mixed.prefix_identity().kv,
+            KvRecords::gqa_serving_planes(GqaPlaneServingLayout::I8I4, cfg.groups, cfg.dim));
+        assert_eq!(old.prefix_identity().swa, None, "legacy identity unchanged");
+    }
+}
+
+#[test]
 fn exact_cache_layout_charges_dense_summaries_and_every_retained_byte() {
     use crate::serving_capacity::step5::{Step5CacheLayout, PAGE_ROWS, REGION_ROWS};
     let dir = snapshot("fp8");
@@ -586,7 +657,7 @@ fn exact_cache_layout_charges_dense_summaries_and_every_retained_byte() {
         assert_eq!(layout.ranks[0].mtp_stage_hidden.len(), 3);
         assert!(layout.ranks[0].mtp_stage_hidden.iter().all(|span| span.bytes == 640 * 4096 * 4));
         assert_eq!(layout.window(), 512);
-        assert_eq!(layout.kv_format, kv_format);
+        assert_eq!(layout.kv_format, kv_format.into());
         for state in &layout.ranks {
             for ring in &state.sliding {
                 let groups = if ring.mtp { 4 } else { 4 / ranks };
@@ -595,7 +666,7 @@ fn exact_cache_layout_charges_dense_summaries_and_every_retained_byte() {
                 assert_eq!(ring.value.bytes, layout.ring.rows * row);
             }
             assert!(state.regions.iter().all(|r|
-                r.page_bytes == PAGE_ROWS * kv_format.plane_record_bytes(4 / ranks, 192) as u64));
+                [r.key_page_bytes, r.value_page_bytes] == [PAGE_ROWS * kv_format.plane_record_bytes(4 / ranks, 192) as u64; 2]));
         }
         assert_eq!(layout.capture_reach(), 0);
         assert_eq!(layout.geometry.logical_unit_rows, PAGE_ROWS);
@@ -637,7 +708,7 @@ fn exact_cache_layout_charges_dense_summaries_and_every_retained_byte() {
                     assert!(!spans.contains(&region.next_key) && !spans.contains(&region.next_z));
                 }
                 assert_eq!(layout.csa_tail_bytes(rank, frontier % PAGE_ROWS).unwrap(),
-                    state.regions.iter().map(|r| r.page_bytes * 2 / PAGE_ROWS * (frontier % PAGE_ROWS) + if r.summaries.is_some() { frontier % PAGE_ROWS / REGION_ROWS * 256 } else { 0 }).sum::<u64>());
+                    state.regions.iter().map(|r| (r.key_page_bytes + r.value_page_bytes) / PAGE_ROWS * (frontier % PAGE_ROWS) + if r.summaries.is_some() { frontier % PAGE_ROWS / REGION_ROWS * 256 } else { 0 }).sum::<u64>());
             }
         }
         let (slots, arena) = layout.prefix_arena_bytes(16, 20, 2 << 30).unwrap();
@@ -2236,7 +2307,7 @@ fn default_vision_and_native_fp8_single_gpu_use_joint_admission() -> anyhow::Res
                 rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; gpus],
                 workspace_manifest: Some(manifest.to_path_buf()),
                 native_mtp_layers: 3,
-                step5_kv: cuteafd_core::GqaPlaneKvLayout::Fp8,
+                step5_kv: cuteafd_core::GqaPlaneKvLayout::Fp8.into(),
                 ..Default::default()
             }), ..Default::default()
         })?;

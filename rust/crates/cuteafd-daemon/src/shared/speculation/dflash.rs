@@ -375,7 +375,7 @@ enum DraftContext<'a> {
 struct GqaContext<'a> {
     kv: Dev<'a>,
     slots: Dev<'a>,
-    kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    kv_cache: cuteafd_core::WindowedPlaneKvLayout,
 }
 
 // Keep exhaustion downcastable across the family adapter's boxed error boundary.
@@ -1096,7 +1096,7 @@ impl<'a> DflashDrafter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn load(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection, snapshot: &Path, file: Vec<u8>, stream: *mut c_void, slots: usize,
         max_sequences: usize, mask_row: Vec<u8>, row_window: bool, representation: GlmDraftRepresentation,
-        scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<Self> {
+        scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>) -> Result<Self> {
         Self::load_with(library, programs, target_projection, snapshot, file, stream, slots, max_sequences, mask_row,
             row_window, representation, scales, fp8_rows, kv_cache,
             |device, name, bytes| super::weights::standalone(library, device, name, bytes))
@@ -1107,10 +1107,10 @@ impl<'a> DflashDrafter<'a> {
         snapshot: &Path, file: Vec<u8>, stream: *mut c_void, slots: usize, max_sequences: usize,
         mask_row: Vec<u8>, row_window: bool, representation: GlmDraftRepresentation,
         scales: fp8_linear::Fp8Scales, fp8_rows: fp8_linear::Fp8Rows,
-        kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
         Self::load_rank(library, programs, target_projection, snapshot, Some(Rc::new(file)), stream, slots, max_sequences,
-            mask_row, row_window, representation, scales, fp8_rows, kv_cache, 0, 1, &mut allocate)
+            mask_row, row_window, representation, scales, fp8_rows, kv_cache.into(), 0, 1, &mut allocate)
     }
 
     /// Header-only requests use the same immutable-weight traversal as `load_with`.
@@ -1143,7 +1143,7 @@ impl<'a> DflashDrafter<'a> {
     pub(crate) fn load_tp2(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
         snapshot: &Path, file: Vec<u8>, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
         exchange: Rc<PeerExchange<'a>>) -> Result<Self> {
         Self::load_tp2_on(library, programs, target_projection, snapshot, file, slots, max_sequences, mask_row,
             row_window, representation, scales, fp8_rows, kv_cache, exchange, 0)
@@ -1154,7 +1154,7 @@ impl<'a> DflashDrafter<'a> {
     pub(crate) fn load_tp2_on(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
         snapshot: &Path, file: Vec<u8>, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
         exchange: Rc<PeerExchange<'a>>, head_rank: usize) -> Result<Self> {
         Self::load_tp2_on_with(library, programs, target_projection, snapshot, file, slots, max_sequences, mask_row,
             row_window, representation, scales, fp8_rows, kv_cache, exchange, head_rank,
@@ -1165,7 +1165,7 @@ impl<'a> DflashDrafter<'a> {
     pub(crate) fn load_tp2_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
         snapshot: &Path, file: Vec<u8>, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
         exchange: Rc<PeerExchange<'a>>,
         allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
         Self::load_tp2_on_with(library, programs, target_projection, snapshot, file, slots, max_sequences, mask_row,
@@ -1176,9 +1176,10 @@ impl<'a> DflashDrafter<'a> {
     pub(crate) fn load_tp2_on_with(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection,
         snapshot: &Path, file: Vec<u8>, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        fp8_rows: fp8_linear::Fp8Rows, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>,
         exchange: Rc<PeerExchange<'a>>, head_rank: usize,
         mut allocate: impl FnMut(i32, &str, usize) -> Result<Allocation<'a>>) -> Result<Self> {
+        let kv_cache = kv_cache.into();
         ensure!(head_rank < 2 && library.cuda_get_device()? == exchange.device(head_rank),
             "invalid DFlash head rank or current device");
         let file = Rc::new(file);
@@ -1197,7 +1198,7 @@ impl<'a> DflashDrafter<'a> {
     fn load_rank(library: &'a NativeLibrary, programs: &'a cuteafd_ffi::programs::Programs<'a>, target_projection: TargetProjection, snapshot: &Path,
         file: Option<Rc<Vec<u8>>>, stream: *mut c_void, slots: usize, max_sequences: usize, mask_row: Vec<u8>,
         row_window: bool, representation: GlmDraftRepresentation, scales: fp8_linear::Fp8Scales,
-        fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        fp8_rows: fp8_linear::Fp8Rows, kv_cache: cuteafd_core::WindowedPlaneKvLayout,
         rank: usize, ranks: usize, allocate: &mut super::weights::WeightAllocator<'a, '_>) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("drafter");
         let source_cfg = DflashConfig { row_window, ..DflashConfig::read(snapshot)? };
@@ -1209,7 +1210,7 @@ impl<'a> DflashDrafter<'a> {
             snapshot, representation, capacity, library.sm_count()?, fp8_rows.code() as u8, kv_cache, rank, ranks)?;
         tracing::info!(rank, ranks, resident_bytes = physical.owners().iter()
             .map(|owner| owner.bytes).sum::<u64>(), resident_weight_bytes = physical.resident_weights().0,
-            kv_cache = %kv_cache, "DFlash shared readiness inventory");
+            kv_cache = kv_cache.label(), "DFlash shared readiness inventory");
         ensure!(mask_row.len() == cfg.hidden * 2, "DFlash BF16 mask row has wrong hidden width");
         let checkpoint = match file {
             Some(file) => super::weights::Load::with_shared_prefetched_file(library, &snapshot.join("model.safetensors"), file)?,
@@ -1950,7 +1951,7 @@ impl<'a> DflashDrafter<'a> {
                 self.library.glm_dflash_qk_rope(context.kv.buffer.ptr, layer.q_norm.buffer.ptr,
                     layer.k_norm.buffer.ptr, self.context_positions.buffer.ptr, context.slots.buffer.ptr,
                     std::ptr::null_mut(), layer.k_ring.buffer.ptr, layer.v_ring.buffer.ptr, n, 0, self.cfg.kv_heads,
-                    self.cfg.theta, self.cfg.eps, (match context.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }),
+                    self.cfg.theta, self.cfg.eps, context.kv_cache,
                     self.cfg.head_dim, s)?;
             }
         }
@@ -2297,7 +2298,7 @@ impl<'a> DflashDrafter<'a> {
         let kv = match &self.context {
             DraftContext::Mla(context) => cuteafd_core::KvRecords::Mla { layout: context.layout.cache_format(),
                 latent: context.cfg.mla.kv_rank, rope: context.cfg.mla.rope },
-            DraftContext::Gqa(context) => cuteafd_core::KvRecords::gqa_planes(context.kv_cache, self.cfg.kv_heads, self.cfg.head_dim),
+            DraftContext::Gqa(context) => cuteafd_core::KvRecords::gqa_serving_planes(context.kv_cache.planes(), self.cfg.kv_heads, self.cfg.head_dim),
         };
         cuteafd_core::DraftRecords::new(cuteafd_core::DraftSpecies::Dflash, kv)
     }
@@ -2530,13 +2531,13 @@ impl<'a> DflashDrafter<'a> {
             self.linear(d.conv.buffer.ptr, &a.qkv, 0, attention.qkv.buffer.ptr, rows, c.hidden, c.qkv_width())?;
             self.library.glm_dflash_qk_rope(attention.qkv.buffer.ptr, a.q_norm.buffer.ptr, a.k_norm.buffer.ptr,
                 w.positions.buffer.ptr, std::ptr::null(), attention.q.buffer.ptr, attention.k.buffer.ptr,
-                attention.v.buffer.ptr, rows, c.heads, c.kv_heads, c.theta, c.eps, false, c.head_dim, self.stream)?;
+                attention.v.buffer.ptr, rows, c.heads, c.kv_heads, c.theta, c.eps, cuteafd_core::WindowedPlaneKvLayout::Bf16, c.head_dim, self.stream)?;
             self.library.glm_dflash_attention(attention.q.buffer.ptr, attention.k.buffer.ptr, attention.v.buffer.ptr,
                 a.k_ring.buffer.ptr, a.v_ring.buffer.ptr, attention.tables.buffer.ptr,
                 at(&attention.tables, sequences * 4), at(&attention.tables, sequences * 8),
                 attention.attn.buffer.ptr, attention.scratch.buffer.ptr, sequences, c.block, c.heads, c.kv_heads,
                 RING, max_keys, if c.row_window { c.window } else { 0 }, 1.0 / (c.head_dim as f32).sqrt(),
-                (match gqa.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), c.head_dim, self.stream)?;
+                gqa.kv_cache, c.head_dim, self.stream)?;
             self.linear(attention.attn.buffer.ptr, &a.o, 0, w.delta.buffer.ptr, rows, c.heads * c.head_dim, c.hidden)
         }
     }
@@ -3086,12 +3087,12 @@ impl<'a> DflashDrafter<'a> {
                         self.linear(w.dflash()?.conv.buffer.ptr, &a.qkv, 0, attention.qkv.buffer.ptr, rows, h, c.qkv_width())?;
                         l.glm_dflash_qk_rope(attention.qkv.buffer.ptr, a.q_norm.buffer.ptr, a.k_norm.buffer.ptr,
                             w.positions.buffer.ptr, std::ptr::null(), attention.q.buffer.ptr, attention.k.buffer.ptr, attention.v.buffer.ptr,
-                            rows, c.heads, c.kv_heads, c.theta, eps, false, c.head_dim, s)?;
+                            rows, c.heads, c.kv_heads, c.theta, eps, cuteafd_core::WindowedPlaneKvLayout::Bf16, c.head_dim, s)?;
                         l.glm_dflash_attention(attention.q.buffer.ptr, attention.k.buffer.ptr, attention.v.buffer.ptr,
                             a.k_ring.buffer.ptr, a.v_ring.buffer.ptr, attention.tables.buffer.ptr,
                             at(&attention.tables, s_count * 4), at(&attention.tables, 2 * s_count * 4),
                             attention.attn.buffer.ptr, attention.scratch.buffer.ptr, s_count, block, c.heads, c.kv_heads, RING,
-                            max_keys, if c.row_window { c.window } else { 0 }, 1.0 / (c.head_dim as f32).sqrt(), (match gqa.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), c.head_dim, s)?;
+                            max_keys, if c.row_window { c.window } else { 0 }, 1.0 / (c.head_dim as f32).sqrt(), gqa.kv_cache, c.head_dim, s)?;
                         self.linear(attention.attn.buffer.ptr, &a.o, 0, w.delta.buffer.ptr, rows, attention_width, h)?;
                     }
                     (DraftAttention::Mla(a), AttentionWorkspace::Mla(attention), DraftContext::Mla(context)) => {

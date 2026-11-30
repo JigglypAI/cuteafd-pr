@@ -967,7 +967,9 @@ def test_step5_cache_format_matches_plan_and_serve(tmp_path: Path, model, gpus, 
         # Until separate layouts serve, qualified equal-format pairs remain usable.
         keys += f"GQA_KV_CACHE={value}\nSWA_KV_CACHE={value}\n"
     result = _step5(tmp_path, keys, model=model)
-    assert _flag(_line(result, "cuteafd serve-step5 --snapshot"), "--gqa-kv-cache") == expected
+    serve = _line(result, "cuteafd serve-step5 --snapshot")
+    assert _flag(serve, "--gqa-kv-cache") == expected
+    assert _flag(serve, "--swa-kv-cache") == expected
     assert _flag(_line(result, "cuteafd plan"), "--gqa-kv-cache") == expected
     # The plan checks the same pair; unset keeps the documented default and no flag.
     assert _flag(_line(result, "cuteafd plan"), "--swa-kv-cache") == value
@@ -1165,7 +1167,7 @@ def test_muse_target_kv_reaches_plan_and_serve(tmp_path: Path, selection: str, e
     serve, plan = _line(result, "serve-muse --snapshot"), _line(result, "cuteafd plan")
     assert _flag(serve, "--gqa-kv-cache") == _flag(plan, "--gqa-kv-cache") == expected
     assert _flag(plan, "--swa-kv-cache") == (expected if selection else None)
-    assert "--swa-kv-cache" not in serve.split()
+    assert _flag(serve, "--swa-kv-cache") == expected
 
 
 def test_muse_plan_and_serve_share_graph_reserve_and_media_cache(tmp_path: Path) -> None:

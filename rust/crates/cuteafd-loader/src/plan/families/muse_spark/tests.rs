@@ -1049,7 +1049,7 @@ fn kv_formats_price_exact_pool_ring_marks_and_lane_without_duplicate_scales() {
         layout.host_cache_bytes = Some(0);
         layout.prefix_slots = Some(1);
         for format in [GqaRowKvLayout::Bf16, GqaRowKvLayout::Fp8] {
-            options.layout.as_mut().unwrap().muse_kv = format;
+            options.layout.as_mut().unwrap().muse_kv = format.into();
             let report = input.plan(&options).unwrap();
             assert!(report.fits, "{gpus} {format:?}: {:?}", report.hints);
             let placed = report.solver_placement.as_ref().unwrap();

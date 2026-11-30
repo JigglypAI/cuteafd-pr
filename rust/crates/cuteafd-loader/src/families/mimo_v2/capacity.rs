@@ -439,7 +439,7 @@ mod tests {
 
     fn options_with_swa(ranks: usize, sliding: cuteafd_core::MimoKvLayout) -> MimoCapacityOptions {
         let mut options = options(ranks);
-        options.kv_cache.sliding = sliding;
+        options.kv_cache.sliding = sliding.into();
         for rank in &mut options.ranks {
             for (_, workspace) in &mut rank.workspaces {
                 workspace.kv_cache = options.kv_cache;

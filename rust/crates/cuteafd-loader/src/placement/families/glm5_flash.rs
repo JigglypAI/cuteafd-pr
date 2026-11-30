@@ -303,8 +303,9 @@ pub fn drafter_inventory(config: &serde_json::Value, slots: usize, sequences: us
 pub fn drafter_tp2_inventory(snapshot: &std::path::Path,
     capacity: crate::families::glm5::draft_representation::GlmDraftCapacity, sms: &[u64],
     representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
-    mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout)
+    mode: u8, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>)
     -> anyhow::Result<Vec<crate::families::glm5::draft_physical::GlmDflashPhysicalLayout>> {
+    let kv_cache = kv_cache.into();
     anyhow::ensure!(sms.len() == 2, "TP2 DFlash requires two coordinator GPUs");
     sms.iter().enumerate().map(|(rank, &sm)| crate::families::glm5::draft_physical::GlmDflashPhysicalLayout::read_tp(
         snapshot, representation, capacity, usize::try_from(sm)?, mode, kv_cache, rank, 2)).collect()

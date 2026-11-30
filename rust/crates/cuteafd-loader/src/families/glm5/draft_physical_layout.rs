@@ -2,6 +2,7 @@
 use super::draft_physical::{GlmDflashConfig, RING, TAP_ROWS};
 use super::draft_representation::{draft_fp8_scratch_bytes, draft_workspace_bytes, GlmDraftCapacity, GlmDraftRepresentation};
 use cuteafd_core::GqaPlaneKvLayout;
+use cuteafd_core::WindowedPlaneKvLayout;
 use crate::placement::planner::{Allocation, Lifetime, Location, Phase};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::Category, DType};
@@ -22,7 +23,7 @@ impl GlmDflashPhysicalLayout {
     }
 
     pub fn read_tp(snapshot: &Path, representation: GlmDraftRepresentation, capacity: GlmDraftCapacity,
-        sm_count: usize, fp8_mode: u8, kv_cache: GqaPlaneKvLayout, rank: usize, ranks: usize) -> Result<Self> {
+        sm_count: usize, fp8_mode: u8, kv_cache: impl Into<WindowedPlaneKvLayout>, rank: usize, ranks: usize) -> Result<Self> {
         ensure!(rank < ranks, "invalid DFlash rank {rank}/{ranks}");
         let cfg = GlmDflashConfig::read(snapshot)?;
         let mut layout = Self::new(&cfg.for_tp(ranks)?, representation, capacity, sm_count, fp8_mode, kv_cache)?;
@@ -53,7 +54,8 @@ impl GlmDflashPhysicalLayout {
     }
 
     pub fn new(cfg: &GlmDflashConfig, representation: GlmDraftRepresentation, capacity: GlmDraftCapacity,
-        sm_count: usize, fp8_mode: u8, kv_cache: GqaPlaneKvLayout) -> Result<Self> {
+        sm_count: usize, fp8_mode: u8, kv_cache: impl Into<WindowedPlaneKvLayout>) -> Result<Self> {
+        let kv_cache = kv_cache.into();
         ensure!(GlmDraftCapacity::new(capacity.context_slots, capacity.max_batch_sequences, cfg.block)? == capacity,
             "DFlash capacity differs from checkpoint block size");
         // This checked contract validates products before the itemized arithmetic below.

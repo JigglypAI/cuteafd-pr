@@ -467,7 +467,7 @@ extern "C" int32_t cuteafd_block_dspark_attention(const void* q, const void* k_b
   if (queries > INT32_MAX - 31) return cudaErrorInvalidValue;
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_context, v_context, seq_slots,
       ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      capacity, max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), false, scale,
+      capacity, max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), cuteafd::draft_attention::RingFormat::Bf16, scale,
       static_cast<cudaStream_t>(stream));
 }
 
@@ -490,7 +490,7 @@ extern "C" int32_t cuteafd_glmf_dspark_attention(const void* q, const void* k_bl
                                                  int32_t window, int32_t causal, float scale, void* stream) {
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
       ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      ring, max_keys, window, causal != 0, kHeadDim, 1, false, scale, static_cast<cudaStream_t>(stream));
+      ring, max_keys, window, causal != 0, kHeadDim, 1, cuteafd::draft_attention::RingFormat::Bf16, scale, static_cast<cudaStream_t>(stream));
 }
 
 // residual_out = residual + delta (may alias residual), normalized = RMSNorm(residual_out) * w.
@@ -654,7 +654,7 @@ extern "C" int32_t cuteafd_block_dspark_attention_fp8(const void* q, const void*
   if (queries > INT32_MAX - 31) return cudaErrorInvalidValue;
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_context, v_context, seq_slots,
       ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      capacity, max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), true, scale,
+      capacity, max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), cuteafd::draft_attention::RingFormat::Fp8, scale,
       static_cast<cudaStream_t>(stream));
 }
 
@@ -666,7 +666,7 @@ extern "C" int32_t cuteafd_glmf_dspark_attention_fp8(const void* q, const void* 
                                                  int32_t window, int32_t causal, float scale, void* stream) {
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
       ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      ring, max_keys, window, causal != 0, kHeadDim, 1, true, scale, static_cast<cudaStream_t>(stream));
+      ring, max_keys, window, causal != 0, kHeadDim, 1, cuteafd::draft_attention::RingFormat::Fp8, scale, static_cast<cudaStream_t>(stream));
 }
 
 // Paged context positions are relative to the binding origin; RoPE remains absolute.
@@ -681,7 +681,7 @@ extern "C" int32_t cuteafd_block_dspark_attention_paged(const void* q, const voi
   if (queries > INT32_MAX - 31) return cudaErrorInvalidValue;
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_context, v_context, slots,
       lengths, ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads, capacity,
-      max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), false, scale,
+      max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), cuteafd::draft_attention::RingFormat::Bf16, scale,
       static_cast<cudaStream_t>(stream), static_cast<const int32_t*>(pages), table_width);
 }
 
@@ -697,6 +697,6 @@ extern "C" int32_t cuteafd_block_dspark_attention_paged_fp8(const void* q, const
   if (queries > INT32_MAX - 31) return cudaErrorInvalidValue;
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_context, v_context, slots,
       lengths, ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads, capacity,
-      max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), true, scale,
+      max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), cuteafd::draft_attention::RingFormat::Fp8, scale,
       static_cast<cudaStream_t>(stream), static_cast<const int32_t*>(pages), table_width);
 }

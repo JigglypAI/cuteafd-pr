@@ -361,7 +361,7 @@ mod tests {
             bf16_target_head: cuteafd_loader::placement::planner::serving::BlasHead::TensorLt,
             host: HostInputs::default(), resident_weight_limit: None,
             spark_reply_formats: Default::default(),
-            kv_format: cuteafd_core::GqaPlaneKvLayout::Fp8,
+            full_format: cuteafd_core::GqaPlaneKvLayout::Fp8.into(), kv_format: cuteafd_core::GqaPlaneKvLayout::Fp8.into(),
             inventory: PlacementInventory { gpus: vec![GpuBudget { capacity_bytes: 96 << 30,
                 reserve_bytes: 0, baseline: Baseline::Measured { free_bytes: 96 << 30 } }; 2],
                 spark_ranks: 6, peer_access: true },

@@ -57,7 +57,7 @@ impl<'a> MuseDraft<'a> {
     /// bounds a draft batch and the context slots (the admitted charge).
     pub(crate) fn load(programs: &'a cuteafd_ffi::programs::Programs<'a>, cfg: &MuseSparkConfig, head: &RankResources<'a>, stream: *mut c_void, snapshot: &Path,
         table: &crate::shared::token_io::TokenEmbedding<'_>, admitted: &cuteafd_loader::placement::families::muse_spark::MuseDrafter,
-        kv_cache: cuteafd_core::GqaPlaneKvLayout,
+        kv_cache: cuteafd_core::WindowedPlaneKvLayout,
         exchange: Option<std::rc::Rc<crate::shared::peer_split::PeerExchange<'a>>>) -> Result<Self> {
         head.check_head_stream(stream)?;
         let device = head.device;

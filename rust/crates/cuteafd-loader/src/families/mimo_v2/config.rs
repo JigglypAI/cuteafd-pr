@@ -12,22 +12,48 @@ use serde_json::Value;
 use std::path::Path;
 
 use crate::plan::checkpoint::read_json;
-use cuteafd_core::MimoKvLayout;
+use cuteafd_core::{MimoKvLayout, MimoServingKvLayout};
 
 /// Explicit selection shared by allocation, admission, dispatch and snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MimoKvFormats {
-    pub full: MimoKvLayout,
-    pub sliding: MimoKvLayout,
+    pub full: MimoServingKvLayout,
+    pub sliding: MimoServingKvLayout,
 }
 
 impl Default for MimoKvFormats {
-    fn default() -> Self { Self { full: MimoKvLayout::I8, sliding: MimoKvLayout::I8 } }
+    fn default() -> Self { Self::legacy(MimoKvLayout::I8, MimoKvLayout::I8) }
 }
 
 impl MimoKvFormats {
-    pub fn of(self, attention: MimoAttention) -> MimoKvLayout {
+    pub fn legacy(full: MimoKvLayout, sliding: MimoKvLayout) -> Self {
+        Self { full: full.into(), sliding: sliding.into() }
+    }
+
+    pub fn record_layout(self, attention: MimoAttention) -> MimoServingKvLayout {
         match attention { MimoAttention::Full => self.full, MimoAttention::Sliding => self.sliding }
+    }
+
+    pub fn requires_p3c(self) -> bool {
+        self.full.legacy().is_none() || self.sliding.legacy().is_none()
+            || self.full.legacy() == Some(MimoKvLayout::Fp8)
+    }
+
+    /// Legacy startup continues loading its established inventory. A native
+    /// export, if selected by a future qualified owner, must match the exact
+    /// record and attention role rather than loading every staged variant.
+    pub fn program_enabled(self, name: &str) -> bool {
+        if !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name) { return true; }
+        let Some((_, stem)) = name.split_once('_') else { return false };
+        for (kind, layout) in [("full", self.full), ("swa", self.sliding)] {
+            let tag = layout.program_tag();
+            if stem == format!("{kind}_qkv_post{tag}") ||
+                [("decode", 64), ("prefill", 4096)].into_iter().any(|(route, rows)|
+                    stem == format!("{kind}_attention{tag}_{route}_m{rows}")) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Prefix-cache identity of a snapshot: the full and sliding records head-split across
@@ -37,8 +63,8 @@ impl MimoKvFormats {
         draft: Option<cuteafd_core::DraftRecords>) -> cuteafd_core::PrefixIdentity {
         use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
         let schema = if mtp_stages.is_some() { "mimo_swa_rings_mtp_hidden_bf16_v1" } else { "mimo_swa_rings_v1" };
-        let identity = PrefixIdentity::new(schema, KvRecords::mimo(self.full, cfg.full_kv_heads, cfg.head_dim, cfg.v_head_dim))
-            .with_swa(KvRecords::mimo(self.sliding, cfg.swa_kv_heads, cfg.head_dim, cfg.v_head_dim))
+        let identity = PrefixIdentity::new(schema, KvRecords::mimo_serving(self.full, cfg.full_kv_heads, cfg.head_dim, cfg.v_head_dim))
+            .with_swa(KvRecords::mimo_serving(self.sliding, cfg.swa_kv_heads, cfg.head_dim, cfg.v_head_dim))
             .with_draft(draft)
             .with_split(if ranks == 1 { KvSplit::Whole } else { KvSplit::Heads { ranks } });
         match mtp_stages {
@@ -335,12 +361,7 @@ impl MimoV2Config {
     /// `_mimo_kernels`): signed bytes for keys and values, then one FP32 scale per
     /// `kv.scale_group()` dims of each KV head's key and value, padded to 16 bytes.
     pub fn record_bytes(&self, attention: MimoAttention, kv: MimoKvFormats) -> usize {
-        self.record_bytes_of(self.kv_heads(attention), kv.of(attention))
-    }
-
-    /// [`Self::record_bytes`] of a record holding `heads` KV heads.
-    pub fn record_bytes_of(&self, heads: usize, kv: MimoKvLayout) -> usize {
-        kv.record_bytes(heads, self.head_dim, self.v_head_dim)
+        kv.record_layout(attention).record_bytes(self.kv_heads(attention), self.head_dim, self.v_head_dim)
     }
 
     pub fn rope_theta(&self, attention: MimoAttention) -> f64 {
@@ -358,15 +379,43 @@ mod tests {
     /// Full and sliding layouts, the retained drafter's layout and the head split each name a
     /// distinct snapshot identity, rebuilt identically from the same parts.
     #[test]
+    fn native_mimo_record_owners_and_names_preserve_legacy_i8() {
+        use cuteafd_core::{GqaRowIntKvLayout, MimoServingKvLayout::Integer};
+        let legacy = MimoKvFormats::default();
+        let mixed = MimoKvFormats { full: Integer(GqaRowIntKvLayout::I8I4),
+            sliding: MimoKvLayout::I8.into() };
+        assert!(mixed.requires_p3c());
+        assert!(!legacy.requires_p3c());
+        for family in ["mimo", "mimo2", "mimof", "mimof2", "mimop", "mimop2"] {
+            let full = format!("{family}_full_attention_kv_i8_i4_prefill_m4096");
+            assert!(mixed.program_enabled(&full));
+            assert!(!legacy.program_enabled(&full));
+            assert!(mixed.program_enabled(&format!("{family}_swa_qkv_post_kvint8")));
+            assert!(!mixed.program_enabled(&format!("{family}_swa_qkv_post_kv_i8")));
+            assert!(!mixed.program_enabled(&format!("{family}_full_qkv_post_kv_i4")));
+        }
+        for heads in [2, 4, 8] {
+            let legacy_row = legacy.record_layout(MimoAttention::Full).record_bytes(heads, 192, 128);
+            let mixed_row = mixed.record_layout(MimoAttention::Full).record_bytes(heads, 192, 128);
+            assert!(mixed_row < legacy_row);
+            let old = cuteafd_core::KvRecords::mimo_serving(legacy.full, heads, 192, 128);
+            let new = cuteafd_core::KvRecords::mimo_serving(mixed.full, heads, 192, 128);
+            assert_ne!(old, new);
+            assert_eq!(new.record_bytes(), Some(mixed_row));
+            assert_eq!(mixed.sliding.record_bytes(heads, 192, 128), legacy.sliding.record_bytes(heads, 192, 128));
+        }
+    }
+
+    #[test]
     fn record_identities_distinguish_full_sliding_draft_and_split() {
         use cuteafd_core::{GqaPlaneKvLayout, KvRecords, KvSplit};
         let cfg = flash_mopd();
         let mut identities = std::collections::BTreeSet::new();
         for full in [MimoKvLayout::Bf16, MimoKvLayout::I8, MimoKvLayout::Fp8] {
             for sliding in [MimoKvLayout::Bf16, MimoKvLayout::I8, MimoKvLayout::Fp8] {
-                let kv = MimoKvFormats { full, sliding };
-                assert_eq!(kv.of(MimoAttention::Full), full);
-                assert_eq!(kv.of(MimoAttention::Sliding), sliding);
+                let kv = MimoKvFormats::legacy(full, sliding);
+                assert_eq!(kv.record_layout(MimoAttention::Full), full.into());
+                assert_eq!(kv.record_layout(MimoAttention::Sliding), sliding.into());
                 for draft in [None, Some(GqaPlaneKvLayout::Bf16), Some(GqaPlaneKvLayout::Fp8)] {
                     for (ranks, mtp) in [(1, None), (2, None), (1, Some(1)), (1, Some(3))] {
                         let draft = draft.map(|layout| cuteafd_core::DraftRecords::new(
@@ -411,7 +460,7 @@ mod tests {
             cfg.record_bytes(MimoAttention::Sliding, MimoKvFormats::default())), (1440, 2880));
         for (sliding, bytes) in [(MimoKvLayout::Bf16, 5120), (MimoKvLayout::I8, 2880), (MimoKvLayout::Fp8, 2720)] {
             assert_eq!(cfg.record_bytes(MimoAttention::Sliding,
-                MimoKvFormats { full: MimoKvLayout::I8, sliding }), bytes);
+                MimoKvFormats::legacy(MimoKvLayout::I8, sliding)), bytes);
         }
         assert_eq!(cfg.head_split(2)?.record_bytes(MimoAttention::Full, MimoKvFormats::default()), 720);
         assert!((cfg.routed_scale - 1.0).abs() < 1e-12 && !cfg.full_sinks && cfg.swa_sinks);
@@ -442,7 +491,7 @@ mod tests {
         assert_eq!(cfg.head_split(2)?.record_bytes(MimoAttention::Full, MimoKvFormats::default()), 1280 + 160);
         assert_eq!(cfg.record_bytes(MimoAttention::Sliding, MimoKvFormats::default()), 2880);
         for (sliding, bytes) in [(MimoKvLayout::Bf16, 5120), (MimoKvLayout::I8, 2880), (MimoKvLayout::Fp8, 2720)] {
-            let formats = MimoKvFormats { full: MimoKvLayout::I8, sliding };
+            let formats = MimoKvFormats::legacy(MimoKvLayout::I8, sliding);
             assert_eq!(cfg.record_bytes(MimoAttention::Sliding, formats), bytes);
             assert_eq!(cfg.head_split(2)?.record_bytes(MimoAttention::Sliding, formats), bytes / 2);
         }

@@ -5,7 +5,40 @@
 //! graphs and weights are separate reservations.
 use super::{MuseAttention, MuseSparkConfig};
 use crate::serving_capacity::{CacheGeometryError, FamilyCacheGeometry, KvPlacement, RankCacheGeometry};
-use cuteafd_core::GqaRowKvLayout;
+use cuteafd_core::{GqaRowKvLayout, GqaRowServingLayout};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuseKvFormats {
+    pub full: GqaRowServingLayout,
+    pub sliding: GqaRowServingLayout,
+}
+
+impl From<GqaRowKvLayout> for MuseKvFormats {
+    fn from(format: GqaRowKvLayout) -> Self { Self { full: format.into(), sliding: format.into() } }
+}
+
+impl MuseKvFormats {
+    pub fn resolve(defaults: Self, full: Option<cuteafd_core::GqaKvFormat>,
+        sliding: Option<cuteafd_core::KvPrecision>) -> Result<Self, cuteafd_core::KvFormatError> {
+        use cuteafd_core::{GqaKvFormat, PhysicalKvLayout};
+        let full = full.map(GqaRowServingLayout::resolve).transpose()?.unwrap_or(defaults.full);
+        let sliding = sliding.map(|p| GqaRowServingLayout::resolve(GqaKvFormat::uniform(p)))
+            .transpose()?.unwrap_or(defaults.sliding);
+        if matches!(sliding, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
+            return Err(cuteafd_core::KvFormatError::Unsupported { cache: "Muse SWA (windowed)",
+                choice: sliding.label().into(), supported: "bf16, fp8, i8" });
+        }
+        Ok(Self { full, sliding })
+    }
+
+    pub fn require_serving(self) -> Result<Self, cuteafd_core::KvFormatError> {
+        if !cuteafd_core::K3_P3C_KV_SERVING && (self.full != self.sliding || self.full.legacy().is_none()) {
+            return Err(cuteafd_core::KvFormatError::NeedsK3Serving { family: "muse_spark".into(),
+                key: "SWA_KV_CACHE", choice: format!("{} (GQA_KV_CACHE={})", self.sliding, self.full), phase: "P3-C" });
+        }
+        Ok(self)
+    }
+}
 
 pub const PAGE_ROWS: u64 = 64;
 
@@ -37,9 +70,12 @@ pub const DEFAULT_KV: GqaRowKvLayout = GqaRowKvLayout::Bf16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MuseCacheLayout {
     pub ranks: usize,
-    pub format: GqaRowKvLayout,
-    /// Complete K|V payload plus scales of one token on one rank.
+    pub full_format: GqaRowServingLayout,
+    pub sliding_format: GqaRowServingLayout,
+    /// Complete K|V record of one full-attention token on one rank.
     pub record_bytes: u64,
+    /// Complete K|V record of one sliding-window token on one rank.
+    pub sliding_record_bytes: u64,
     /// Ring rows per sliding layer per sequence.
     pub ring: cuteafd_core::prefix::AppendRing,
     pub geometry: FamilyCacheGeometry,
@@ -51,22 +87,38 @@ impl MuseCacheLayout {
     }
 
     pub fn with_format(cfg: &MuseSparkConfig, ranks: usize, format: GqaRowKvLayout) -> Result<Self, CacheGeometryError> {
+        Self::with_formats(cfg, ranks, format.into(), format.into())
+    }
+
+    /// Physical geometry only. Launch settings still refuse all unqualified
+    /// combinations until independent reader, writer and admission integration.
+    pub fn with_formats(cfg: &MuseSparkConfig, ranks: usize, full_format: GqaRowServingLayout,
+        sliding_format: GqaRowServingLayout) -> Result<Self, CacheGeometryError> {
+        if matches!(sliding_format, GqaRowServingLayout::I4 | GqaRowServingLayout::I8I4) {
+            return Err(invalid("sliding-window records may not contain i4"));
+        }
         if ![1, 2].contains(&ranks) || cfg.kv_heads % ranks != 0 {
             return Err(invalid("one GPU or a head-split pair over whole KV heads"));
         }
-        let record_bytes = format.record_bytes(cfg.kv_heads / ranks, cfg.head_dim) as u64;
-        if record_bytes % 16 != 0 { return Err(invalid("KV record must be 16-byte aligned")); }
+        if (full_format.integer().is_some()
+            || sliding_format.integer().is_some())
+            && (cfg.head_dim == 0 || cfg.head_dim % cuteafd_core::KV_INT_GROUP != 0) {
+            return Err(invalid("integer KV heads require whole 64-dimension groups"));
+        }
+        let record_bytes = full_format.record_bytes(cfg.kv_heads / ranks, cfg.head_dim) as u64;
+        let sliding_record_bytes = sliding_format.record_bytes(cfg.kv_heads / ranks, cfg.head_dim) as u64;
+        if record_bytes % 16 != 0 || sliding_record_bytes % 16 != 0 { return Err(invalid("KV record must be 16-byte aligned")); }
         let ring = swa_ring(cfg)?;
         let full = cfg.attention.iter().filter(|kind| **kind == MuseAttention::Full).count() as u64;
         let sliding = cfg.layers as u64 - full;
         let overflow = || CacheGeometryError::Overflow("Muse Spark cache storage");
         let unit = full.checked_mul(record_bytes).and_then(|b| b.checked_mul(PAGE_ROWS)).ok_or_else(overflow)?;
-        let rings = sliding.checked_mul(ring.rows).and_then(|b| b.checked_mul(record_bytes)).ok_or_else(overflow)?;
+        let rings = sliding.checked_mul(ring.rows).and_then(|b| b.checked_mul(sliding_record_bytes)).ok_or_else(overflow)?;
         // A mark keeps each sliding layer's visible window (full layers mark through pool pages).
-        let marks = sliding.checked_mul(cfg.window as u64).and_then(|b| b.checked_mul(record_bytes)).ok_or_else(overflow)?;
+        let marks = sliding.checked_mul(cfg.window as u64).and_then(|b| b.checked_mul(sliding_record_bytes)).ok_or_else(overflow)?;
         let rank = RankCacheGeometry { persistent_unit_bytes: unit, active_state_per_sequence_bytes: rings + 16,
             retained_mark_bytes: marks + 16, ..Default::default() };
-        Ok(Self { ranks, format, record_bytes, ring, geometry: FamilyCacheGeometry {
+        Ok(Self { ranks, full_format, sliding_format, record_bytes, sliding_record_bytes, ring, geometry: FamilyCacheGeometry {
             logical_unit_rows: PAGE_ROWS,
             placement: if ranks == 1 { KvPlacement::SingleDevice } else { KvPlacement::PartitionedHeads },
             ranks: vec![rank; ranks],
@@ -76,8 +128,11 @@ impl MuseCacheLayout {
     /// Prefix-cache identity of a snapshot: the full layers' K|V rows, the sliding layers'
     /// windows in the marks, head-split across the ranks. The DFlash ring restores cold.
     pub fn prefix_identity(&self, cfg: &MuseSparkConfig) -> cuteafd_core::PrefixIdentity {
-        cuteafd_core::PrefixIdentity::new("muse_swa_windows_v1",
-            cuteafd_core::KvRecords::gqa_rows(self.format, cfg.kv_heads, cfg.head_dim)).with_split(self.geometry.kv_split())
+        let full = cuteafd_core::KvRecords::gqa_serving_rows(self.full_format, cfg.kv_heads, cfg.head_dim);
+        let sliding = cuteafd_core::KvRecords::gqa_serving_rows(self.sliding_format, cfg.kv_heads, cfg.head_dim);
+        let identity = cuteafd_core::PrefixIdentity::new("muse_swa_windows_v1", full)
+            .with_split(self.geometry.kv_split());
+        if full != sliding { identity.with_swa(sliding) } else { identity }
     }
 }
 
@@ -108,7 +163,7 @@ impl MuseStateLayout {
         if sequences == 0 { return Err(invalid("no sequence slots")); }
         let sliding = cfg.attention.iter().enumerate()
             .filter_map(|(layer, kind)| (*kind == MuseAttention::Sliding).then_some(layer)).collect();
-        Ok(Self { ring: cache.ring, row_bytes: cache.record_bytes, sliding, sequences })
+        Ok(Self { ring: cache.ring, row_bytes: cache.sliding_record_bytes, sliding, sequences })
     }
 
     fn ring_bytes(&self) -> u64 { self.ring.rows * self.row_bytes }
@@ -164,6 +219,42 @@ impl MuseStateLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_full_records_and_sliding_marks_use_their_own_bytes() {
+        let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config()).unwrap();
+        for ranks in [1, 2] {
+            let heads = cfg.kv_heads / ranks;
+            for sliding in [GqaRowServingLayout::Bf16, GqaRowServingLayout::Fp8,
+                GqaRowServingLayout::I8] {
+                for full in [GqaRowServingLayout::I8, GqaRowServingLayout::I8I4, GqaRowServingLayout::I4] {
+                    let integer = full.integer().unwrap();
+                    let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, sliding).unwrap();
+                    let page_row = integer.record_bytes(heads, cfg.head_dim, cfg.head_dim) as u64;
+                    let ring_row = sliding.record_bytes(heads, cfg.head_dim) as u64;
+                    let geometry = cache.geometry.ranks[0];
+                    assert_eq!(cache.record_bytes, page_row);
+                    assert_eq!(cache.sliding_record_bytes, ring_row);
+                    assert_eq!(geometry.persistent_unit_bytes, cfg.full_layers() as u64 * PAGE_ROWS * page_row);
+                    let state = MuseStateLayout::new(&cfg, &cache, 3).unwrap();
+                    assert_eq!(state.row_bytes, ring_row);
+                    assert_eq!(state.active_bytes(), cfg.sliding_layers() as u64 * 3 * cache.ring.rows * ring_row);
+                    assert_eq!(state.mark_bytes(), cfg.sliding_layers() as u64 * cfg.window as u64 * ring_row);
+                    let frontier = cache.ring.rows + 7;
+                    assert_eq!(state.capture(1, frontier, 0).unwrap().iter().map(|copy| copy.bytes).sum::<u64>(),
+                        state.mark_bytes());
+                    let identity = cache.prefix_identity(&cfg);
+                    assert_eq!(identity.kv, cuteafd_core::KvRecords::gqa_serving_rows(full, cfg.kv_heads, cfg.head_dim));
+                    if full != sliding {
+                        assert_eq!(identity.swa, Some(cuteafd_core::KvRecords::gqa_serving_rows(sliding, cfg.kv_heads, cfg.head_dim)));
+                    } else { assert_eq!(identity.swa, None); }
+                }
+            }
+            for blocked in [GqaRowServingLayout::I4, GqaRowServingLayout::I8I4] {
+                assert!(MuseCacheLayout::with_formats(&cfg, ranks, GqaRowServingLayout::I8, blocked).is_err());
+            }
+        }
+    }
 
     #[test]
     fn scaled_records_charge_payload_and_scale_alias_once() {

@@ -725,8 +725,10 @@ pub(crate) struct PlanArgs {
     /// Drafter batch sequences for --layout (defaults to the family serving value).
     #[arg(long)]
     pub(crate) draft_sequences: Option<u64>,
-    /// `DRAFT_KV_CACHE`: shared GQA drafter-ring format for layout admission.
-    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    /// Drafter cache precision. The detected family resolves its physical ring layout.
+    #[arg(long = "draft-kv-cache", id = "draft_kv_cache")]
+    pub(crate) requested_draft_kv: Option<cuteafd_core::KvPrecision>,
+    #[arg(skip = cuteafd_core::GqaPlaneKvLayout::Fp8)]
     pub(crate) draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Zero preserves the native drafter context; positive values bound it.
     #[arg(long, default_value_t = 0)]
@@ -1094,18 +1096,18 @@ mod tests {
             let super::Commands::Plan(args) = super::Cli::try_parse_from(
                 ["cuteafd", "plan", "/model"].into_iter().chain(flags.iter().copied()))
                 .unwrap().command else { panic!("expected plan"); };
-            assert_eq!(args.draft_kv_cache, expected);
+            assert_eq!(args.requested_draft_kv.map_or(args.draft_kv_cache.label(), |p| p.label()), expected.label());
             for command in ["serve-glm", "serve-glmf", "serve-mimo"] {
                 let parsed = super::Cli::try_parse_from(
                     ["cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so"]
                         .into_iter().chain(flags.iter().copied())).unwrap();
                 let actual = match parsed.command {
-                    super::Commands::ServeGlm(args) => args.engine.draft_kv_cache,
-                    super::Commands::ServeGlmf(args) => args.engine.draft_kv_cache,
-                    super::Commands::ServeMimo(args) => args.engine.draft_kv_cache,
+                    super::Commands::ServeGlm(args) => args.engine.draft_kv_cache.label(),
+                    super::Commands::ServeGlmf(args) => args.engine.draft_kv_cache.label(),
+                    super::Commands::ServeMimo(args) => args.engine.draft_kv_cache.label(),
                     _ => panic!("expected retained-ring family"),
                 };
-                assert_eq!(actual, expected, "{command}");
+                assert_eq!(actual, expected.label(), "{command}");
             }
         }
         // Production serve-qwen35 and serve-minimax fix --draft-kv-cache to BF16 until Phase 3
@@ -1287,14 +1289,15 @@ mod tests {
         let base = ["cuteafd", "plan", "/model"];
         let parse = |flags: &[&str]| super::Cli::try_parse_from(base.iter().chain(flags).copied()).map(|cli| {
             let super::Commands::Plan(args) = cli.command else { panic!("expected plan") };
-            (args.mla_kv_cache, args.gqa_kv_cache, args.swa_kv_cache)
+            (args.mla_kv_cache, args.gqa_kv_cache, args.swa_kv_cache, args.requested_draft_kv)
         });
-        assert_eq!(parse(&[]).unwrap(), (None, None, None));
+        assert_eq!(parse(&[]).unwrap(), (None, None, None, None));
         // Composite values are logical choices; families resolve and refuse them.
         assert_eq!(parse(&["--mla-kv-cache", "fp8:bf16", "--gqa-kv-cache", "i8:i8", "--swa-kv-cache", "bf16"]).unwrap(),
-            (Some(MlaKvFormat::content(KvPrecision::Fp8)), Some(GqaKvFormat::uniform(KvPrecision::I8)), Some(KvPrecision::Bf16)));
+            (Some(MlaKvFormat::content(KvPrecision::Fp8)), Some(GqaKvFormat::uniform(KvPrecision::I8)), Some(KvPrecision::Bf16), None));
         assert_eq!(parse(&["--mla-kv-cache", "fp8:i8"]).unwrap().0, Some(MlaKvFormat { content: KvPrecision::Fp8, rope: KvPrecision::I8 }));
-        for flags in [&["--swa-kv-cache", "i8:i8"][..], &["--draft-kv-cache", "fp8:fp8"], &["--draft-kv-cache", "i8"],
+        assert_eq!(parse(&["--draft-kv-cache", "i8"]).unwrap().3, Some(KvPrecision::I8));
+        for flags in [&["--swa-kv-cache", "i8:i8"][..], &["--draft-kv-cache", "fp8:fp8"], &["--draft-kv-cache", "int8"],
             &["--gqa-kv-cache", "int8"], &["--kv-cache", "bf16"], &["--kv-format", "bf16"],
             &["--mimo-kv-cache", "i8"], &["--mimo-swa-kv-cache", "i8"]] {
             assert!(parse(flags).is_err(), "{flags:?}");

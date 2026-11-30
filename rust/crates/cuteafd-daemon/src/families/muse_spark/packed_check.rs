@@ -261,9 +261,11 @@ fn snapshot_and_restore(backend: &MuseBackend<'_, '_>, family: &super::prefix::M
     family.restore(Some(MarkSlot(0)), &mut restored, placement.len).map_err(boxed)?;
     family.capture(MarkSlot(1), &restored, placement.len).map_err(boxed)?;
     family.drain().map_err(boxed)?;
-    let cache = cuteafd_loader::families::muse_spark::cache::MuseCacheLayout::with_format(backend.cfg, backend.ranks.len(), backend.ranks[0].kv.format)?;
+    let cache = cuteafd_loader::families::muse_spark::cache::MuseCacheLayout::with_formats(backend.cfg, backend.ranks.len(),
+        backend.ranks[0].kv.full_format, backend.ranks[0].kv.sliding_format)?;
     let record = usize::try_from(cache.record_bytes)?;
-    let ring_bytes = usize::try_from(cache.ring.rows)? * record;
+    let sliding_record = usize::try_from(cache.sliding_record_bytes)?;
+    let ring_bytes = usize::try_from(cache.ring.rows)? * sliding_record;
     let before = family.mark_segments(MarkSlot(0));
     let after = family.mark_segments(MarkSlot(1));
     let mut snapshot = Vec::new();
@@ -274,8 +276,8 @@ fn snapshot_and_restore(backend: &MuseBackend<'_, '_>, family: &super::prefix::M
             let stream = backend.streams[rank_index];
             let a = read(backend, stream, mark(before[rank_index]))?;
             let b = read(backend, stream, mark(after[rank_index]))?;
-            let mark_layer_bytes = backend.cfg.window * record;
-            let visible_bytes = placement.len.min(backend.cfg.window) * record;
+            let mark_layer_bytes = backend.cfg.window * sliding_record;
+            let visible_bytes = placement.len.min(backend.cfg.window) * sliding_record;
             // Short prompts initialize only their visible rows, not mark padding.
             for (a, b) in a.chunks_exact(mark_layer_bytes).zip(b.chunks_exact(mark_layer_bytes)) {
                 ensure!(a[..visible_bytes] == b[..visible_bytes],

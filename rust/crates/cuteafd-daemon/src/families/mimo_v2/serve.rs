@@ -27,6 +27,7 @@ use cuteafd_engine::prefix::{After, MarkArena, PointPolicy, PrefixCache, PrefixC
 use crate::shared::draft::history::{self, Policy as DraftPolicy, Proposal};
 use super::{open, Opened};
 use crate::shared::token_io::{SelectBatch, SelectPlacement, TokenSelector};
+use crate::shared::prefill_pipeline::PrefillUnitObserver;
 use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs};
 use anyhow::{Context, Result};
 use cuteafd_api::openai::chat::qwen4::QwenEncoding;
@@ -1561,6 +1562,8 @@ fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
     cuteafd_transport::route_log::step(|| group.iter().zip(&counts)
         .map(|(p, &count)| (p.ticket.id(), count as u32)).collect());
     let (result, phases) = isolated_phases(&engine.profile, || engine.submit(|| {
+        let observer = group.iter().zip(&ends).any(|(p, &end)| p.job.probe.is_some() && end == p.tokens.len())
+            .then(PrefillUnitObserver::begin);
         let mut sequences = Vec::new();
         let mut outputs = Vec::new();
         for (p, &end) in group.iter_mut().zip(&ends) {
@@ -1588,6 +1591,13 @@ fn prefill_group(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
             Ok(Ok(()))
         })?;
         drop((sequences, outputs));
+        if let Some(units) = observer.and_then(PrefillUnitObserver::finish) {
+            for ((p, &end), outcome) in group.iter().zip(&ends).zip(&outcomes) {
+                if outcome.is_ok() && end == p.tokens.len() {
+                    probe::prefill_units(&p.job.probe, units);
+                }
+            }
+        }
         if let Some(drafter) = &engine.drafter {
             // Every placement advanced, including clients that left during execution.
             // Cancellation can park it, so its draft state must advance as well.
@@ -1636,12 +1646,16 @@ fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
         let start = p.placement.len;
         let decode = p.job.probe.as_ref().and_then(|probe| probe.spec.cold_steps.get(p.chunks))
             .is_some_and(|step| step.decode);
+        let observer = (p.job.probe.is_some() && end == p.tokens.len() && !decode).then(PrefillUnitObserver::begin);
         let logits = if decode {
             engine.verify_media_device(&mut [(&mut p.placement, count)], &p.tokens[p.done..end], None, Some(&p.media))?
         } else {
             engine.prefill_media_device(&mut p.placement, &p.tokens[p.done..end], false, None, None, Some(&p.media))?
         };
         consume_prefill_chunk(engine, selector, p, start, end, logits, retain)?;
+        if let Some(units) = observer.and_then(PrefillUnitObserver::finish) {
+            probe::prefill_units(&p.job.probe, units);
+        }
         Ok(())
     }));
     p.done += count;

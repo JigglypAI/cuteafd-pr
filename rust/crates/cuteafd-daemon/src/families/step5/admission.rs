@@ -240,7 +240,7 @@ mod tests {
                 continue;
             }
             let opts = LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
-                step5_kv: kv_format,
+                step5_kv: kv_format.into(),
                 rtx_bytes: vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; ranks],
                 pool_tokens: pool,
                 context_tokens: context,
@@ -309,7 +309,7 @@ mod tests {
                 host: admission::HostInputs::from_contract(&contract, ranks,
                     opts.host_memory.unwrap(), host, 8 << 30)?, resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()),
                 spark_reply_formats: Default::default(),
-                kv_format,
+                full_format: kv_format.into(), kv_format: kv_format.into(),
                 inventory: Inventory {
                     gpus,
                     spark_ranks: sparks,

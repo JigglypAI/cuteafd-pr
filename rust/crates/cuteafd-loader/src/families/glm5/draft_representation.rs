@@ -230,7 +230,8 @@ pub fn draft_fp8_scratch_bytes(rows: u64, k: u64, n: u64, sms: u64, mode: u8) ->
 /// SM-independent owned arenas and candidate-local linear/attention scratch at readiness.
 /// The target head and its mask row are borrowed.
 pub fn draft_workspace_bytes(g: GlmDraftGeometry, capacity: GlmDraftCapacity, block: u64,
-    fp8: bool, sms: u64, mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<(u64, u64), GlmDraftStorageError> {
+    fp8: bool, sms: u64, mode: u8, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>) -> Result<(u64, u64), GlmDraftStorageError> {
+    let kv_cache = kv_cache.into();
     // Validate before arithmetic, including hostile config.json values. Native kernels and
     // allocation indices are signed32; the additional bound keeps all arena products in u64.
     if [g.hidden, g.intermediate, g.layers, g.heads, g.kv_heads, g.head_dim, g.taps, g.vocab,
@@ -324,9 +325,11 @@ pub fn draft_resident_bytes(config: &serde_json::Value, slots: usize, sequences:
 }
 
 pub fn draft_resident_bytes_with_mode(config: &serde_json::Value, slots: usize, sequences: usize, sms: u64,
-    representation: GlmDraftRepresentation, mode: u8, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<DraftResidency, GlmDraftStorageError> {
+    representation: GlmDraftRepresentation, mode: u8, kv_cache: impl Into<cuteafd_core::WindowedPlaneKvLayout>) -> Result<DraftResidency, GlmDraftStorageError> {
+    let kv_cache = kv_cache.into();
     if mode > 2 || sms == 0 || sms > 4096 { return Err(GlmDraftStorageError::Unsupported("invalid draft scratch mode or SM count")); }
     if is_dspark(config) {
+        let kv_cache = kv_cache.planes().legacy().ok_or(GlmDraftStorageError::Unsupported("dSpark requires BF16 or FP8 GQA planes"))?;
         return dspark_resident_bytes(config, slots, sequences.min(32), sms, representation, mode, kv_cache);
     }
     let (g, block) = draft_geometry(config)?;
@@ -617,7 +620,12 @@ mod tests {
                     let (fp8, fp8_scratch) = draft_workspace_bytes(g, capacity, 8, weights,
                         sms, 2, GqaPlaneKvLayout::Fp8).unwrap();
                     assert_eq!(bf16 - fp8, 2 * g.layers * 20 * 2048 * (2048 - 1056));
+                    let (i8, i8_scratch) = draft_workspace_bytes(g, capacity, 8, weights,
+                        sms, 2, cuteafd_core::WindowedPlaneKvLayout::I8).unwrap();
+                    // Eight d128 heads each store 128 codes, two FP16 scales and two zero points.
+                    assert_eq!(bf16 - i8, 2 * g.layers * 20 * 2048 * (2048 - 1072));
                     assert_eq!(bf16_scratch, fp8_scratch);
+                    assert_eq!(bf16_scratch, i8_scratch);
                 }
             }
         }

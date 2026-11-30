@@ -8,8 +8,9 @@
 //! sliding window), the drafter records a snapshot retains, and how tensor-parallel ranks split
 //! the records ([`KvSplit`]). Two snapshots are compatible only when their identities are equal;
 //! the prefix cache compares them before it copies any host bytes.
+use super::int_format::{GqaPlaneIntKvLayout, GqaRowIntKvLayout, KV_INT_LAYOUT_VERSION};
 use super::format::{
-    GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaRowKvLayout, MimoKvLayout, MlaKvLayout, PhysicalKvLayout,
+    GqaPagePlaneKvLayout, GqaPlaneKvLayout, GqaPlaneServingLayout, GqaRowKvLayout, GqaRowServingLayout, MimoKvLayout, MimoServingKvLayout, MlaKvLayout, PhysicalKvLayout,
     MLA_LATENT_DIMS, MLA_ROPE_DIMS,
 };
 
@@ -23,13 +24,19 @@ pub enum KvRecords {
     Mla { layout: MlaKvLayout, latent: usize, rope: usize },
     /// Separate K and V planes of `kv_heads` heads of `head_dim` dims, one padded row per token.
     GqaPlanes { layout: GqaPlaneKvLayout, kv_heads: usize, head_dim: usize },
+    /// K1 asymmetric code/scale/zero-point planes.
+    GqaIntPlanes { layout: GqaPlaneIntKvLayout, kv_heads: usize, head_dim: usize },
     /// Separate K and V pages of `kv_heads` heads of `head_dim` dims: every row's codes, then
     /// every row's descales.
     GqaPagePlanes { layout: GqaPagePlaneKvLayout, kv_heads: usize, head_dim: usize },
     /// One K|V row of `kv_heads` heads of `head_dim` dims.
     GqaRows { layout: GqaRowKvLayout, kv_heads: usize, head_dim: usize },
+    /// K1 integer K|V row, with asymmetric codes/scales/zero points.
+    GqaIntRows { layout: GqaRowIntKvLayout, kv_heads: usize, head_dim: usize },
     /// MiMo's records: `kv_heads` heads of `k_dim` key and `v_dim` value dims.
     Mimo { layout: MimoKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize },
+    /// MiMo K3 native asymmetric codes (new layout, not its legacy signed i8).
+    MimoInt { layout: GqaRowIntKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize },
     /// Checkpoint-native records outside these layouts (DeepSeek V4/V4.1's fixed caches),
     /// identified by the family schema alone.
     Native,
@@ -45,6 +52,16 @@ impl KvRecords {
         Self::GqaPlanes { layout, kv_heads, head_dim }
     }
 
+    pub const fn gqa_serving_planes(layout: GqaPlaneServingLayout, kv_heads: usize, head_dim: usize) -> Self {
+        match layout.integer() {
+            Some(layout) => Self::GqaIntPlanes { layout, kv_heads, head_dim },
+            None => match layout.legacy() {
+                Some(layout) => Self::gqa_planes(layout, kv_heads, head_dim),
+                None => unreachable!(),
+            },
+        }
+    }
+
     pub const fn gqa_page_planes(layout: GqaPagePlaneKvLayout, kv_heads: usize, head_dim: usize) -> Self {
         Self::GqaPagePlanes { layout, kv_heads, head_dim }
     }
@@ -53,8 +70,25 @@ impl KvRecords {
         Self::GqaRows { layout, kv_heads, head_dim }
     }
 
+    pub const fn gqa_serving_rows(layout: GqaRowServingLayout, kv_heads: usize, head_dim: usize) -> Self {
+        match layout.integer() {
+            Some(layout) => Self::GqaIntRows { layout, kv_heads, head_dim },
+            None => match layout.legacy() {
+                Some(layout) => Self::gqa_rows(layout, kv_heads, head_dim),
+                None => unreachable!(),
+            },
+        }
+    }
+
     pub const fn mimo(layout: MimoKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize) -> Self {
         Self::Mimo { layout, kv_heads, k_dim, v_dim }
+    }
+
+    pub const fn mimo_serving(layout: MimoServingKvLayout, kv_heads: usize, k_dim: usize, v_dim: usize) -> Self {
+        match layout {
+            MimoServingKvLayout::Legacy(layout) => Self::mimo(layout, kv_heads, k_dim, v_dim),
+            MimoServingKvLayout::Integer(layout) => Self::MimoInt { layout, kv_heads, k_dim, v_dim },
+        }
     }
 
     /// Bytes of one token's record; `None` for checkpoint-native records.
@@ -62,9 +96,13 @@ impl KvRecords {
         Some(match self {
             Self::Mla { layout, latent, rope } => layout.record_bytes_for(latent, rope),
             Self::GqaPlanes { layout, kv_heads, head_dim } => 2 * layout.plane_record_bytes(kv_heads, head_dim),
+            Self::GqaIntPlanes { layout, kv_heads, head_dim } =>
+                layout.k_plane(kv_heads, head_dim).record_bytes + layout.v_plane(kv_heads, head_dim).record_bytes,
             Self::GqaPagePlanes { layout, kv_heads, head_dim } => 2 * layout.row_bytes(kv_heads, head_dim),
             Self::GqaRows { layout, kv_heads, head_dim } => layout.record_bytes(kv_heads, head_dim),
+            Self::GqaIntRows { layout, kv_heads, head_dim } => layout.record_bytes(kv_heads, head_dim, head_dim),
             Self::Mimo { layout, kv_heads, k_dim, v_dim } => layout.record_bytes(kv_heads, k_dim, v_dim),
+            Self::MimoInt { layout, kv_heads, k_dim, v_dim } => layout.record_bytes(kv_heads, k_dim, v_dim),
             Self::Native => return None,
         })
     }
@@ -80,14 +118,23 @@ impl std::fmt::Display for KvRecords {
             Self::GqaPlanes { layout: l, kv_heads, head_dim } => {
                 layout(f, "gqa_planes", l)?; write!(f, "[{kv_heads}x{head_dim}]")
             }
+            Self::GqaIntPlanes { layout: l, kv_heads, head_dim } => {
+                write!(f, "gqa_planes-{}-v{}[{kv_heads}x{head_dim}]", l.label(), KV_INT_LAYOUT_VERSION)
+            }
             Self::GqaPagePlanes { layout: l, kv_heads, head_dim } => {
                 layout(f, "gqa_page_planes", l)?; write!(f, "[{kv_heads}x{head_dim}]")
             }
             Self::GqaRows { layout: l, kv_heads, head_dim } => {
                 layout(f, "gqa_rows", l)?; write!(f, "[{kv_heads}x{head_dim}]")
             }
+            Self::GqaIntRows { layout: l, kv_heads, head_dim } => {
+                write!(f, "gqa_rows-{}-v{}[{kv_heads}x{head_dim}]", l.label(), KV_INT_LAYOUT_VERSION)
+            }
             Self::Mimo { layout: l, kv_heads, k_dim, v_dim } => {
                 layout(f, "mimo", l)?; write!(f, "[{kv_heads}x{k_dim}+{v_dim}]")
+            }
+            Self::MimoInt { layout: l, kv_heads, k_dim, v_dim } => {
+                write!(f, "mimo-{}-v{}[{kv_heads}x{k_dim}+{v_dim}]", l.label(), KV_INT_LAYOUT_VERSION)
             }
             Self::Native => f.write_str("native"),
         }

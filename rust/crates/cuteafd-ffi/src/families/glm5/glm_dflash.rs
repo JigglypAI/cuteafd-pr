@@ -1,10 +1,10 @@
 //! DFlash2 drafter kernels (GLM 5.3 and GLM 5.3 Flash) (`native/families/glm5/cuda/glm_dflash.cu`) and
 //! the cuBLAS BF16 linear its GEMMs use. Every pointer is device memory of
 //! the documented shape on the stream's device; the stream orders them.
-//! With `fp8_kv`, retained K/V planes use `align16(kv_heads * (head_dim + 4))`
-//! bytes per row: E4M3 codes, FP32 head descales, zero alignment padding.
-//! Queries and speculative block K/V remain BF16 in either mode.
+//! Retained K/V planes use the selected windowed record, with FP32 head descales for
+//! FP8 or per-group FP16 scales and zero points for int8. Queries and speculative block K/V use BF16.
 use crate::NativeLibrary;
+use cuteafd_core::WindowedPlaneKvLayout;
 use anyhow::{ensure, Result};
 use std::ffi::c_void;
 
@@ -79,14 +79,16 @@ impl NativeLibrary {
     /// 64-wide heads and norm weights).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn glm_dflash_qk_rope(&self, qkv: P, q_norm: P, k_norm: P, positions: P, slots: P, q_out: M,
-        k_out: M, v_out: M, rows: usize, heads: usize, kv_heads: usize, theta: f32, eps: f32, fp8_kv: bool,
+        k_out: M, v_out: M, rows: usize, heads: usize, kv_heads: usize, theta: f32, eps: f32, format: WindowedPlaneKvLayout,
         head_dim: usize, stream: M) -> Result<()> {
         type F = unsafe extern "C" fn(P, P, P, P, P, M, M, M, i32, i32, i32, f32, f32, M) -> i32;
-        let symbol: &[u8] = match (head_dim, fp8_kv) {
-            (128, true) => b"cuteafd_glm_dflash_qk_rope_fp8",
-            (128, false) => b"cuteafd_glm_dflash_qk_rope",
-            (64, true) => b"cuteafd_glm_dflash_qk_rope_d64_fp8",
-            (64, false) => b"cuteafd_glm_dflash_qk_rope_d64",
+        let symbol: &[u8] = match (head_dim, format) {
+            (128, WindowedPlaneKvLayout::I8) => b"cuteafd_glm_dflash_qk_rope_i8",
+            (128, WindowedPlaneKvLayout::Fp8) => b"cuteafd_glm_dflash_qk_rope_fp8",
+            (128, WindowedPlaneKvLayout::Bf16) => b"cuteafd_glm_dflash_qk_rope",
+            (64, WindowedPlaneKvLayout::I8) => b"cuteafd_glm_dflash_qk_rope_d64_i8",
+            (64, WindowedPlaneKvLayout::Fp8) => b"cuteafd_glm_dflash_qk_rope_d64_fp8",
+            (64, WindowedPlaneKvLayout::Bf16) => b"cuteafd_glm_dflash_qk_rope_d64",
             _ => anyhow::bail!("DFlash2 qk rope takes 128- or 64-wide heads, not {head_dim}"),
         };
         // SAFETY: every width/format symbol has the native signature above.
@@ -121,14 +123,16 @@ impl NativeLibrary {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn glm_dflash_attention(&self, q: P, k_block: P, v_block: P, k_ring: P, v_ring: P, seq_slots: P,
         ctx_lengths: P, ctx_ends: P, out: M, workspace: M, sequences: usize, block_rows: usize, heads: usize,
-        kv_heads: usize, ring: usize, max_keys: usize, window: usize, scale: f32, fp8_kv: bool, head_dim: usize,
+        kv_heads: usize, ring: usize, max_keys: usize, window: usize, scale: f32, format: WindowedPlaneKvLayout, head_dim: usize,
         stream: M) -> Result<()> {
         type F = unsafe extern "C" fn(P, P, P, P, P, P, P, P, M, M, i32, i32, i32, i32, i32, i32, i32, f32, M) -> i32;
-        let symbol: &[u8] = match (head_dim, fp8_kv) {
-            (128, true) => b"cuteafd_glm_dflash_attention_fp8",
-            (128, false) => b"cuteafd_glm_dflash_attention",
-            (64, true) => b"cuteafd_glm_dflash_attention_d64_fp8",
-            (64, false) => b"cuteafd_glm_dflash_attention_d64",
+        let symbol: &[u8] = match (head_dim, format) {
+            (128, WindowedPlaneKvLayout::I8) => b"cuteafd_glm_dflash_attention_i8",
+            (128, WindowedPlaneKvLayout::Fp8) => b"cuteafd_glm_dflash_attention_fp8",
+            (128, WindowedPlaneKvLayout::Bf16) => b"cuteafd_glm_dflash_attention",
+            (64, WindowedPlaneKvLayout::I8) => b"cuteafd_glm_dflash_attention_d64_i8",
+            (64, WindowedPlaneKvLayout::Fp8) => b"cuteafd_glm_dflash_attention_d64_fp8",
+            (64, WindowedPlaneKvLayout::Bf16) => b"cuteafd_glm_dflash_attention_d64",
             _ => anyhow::bail!("DFlash2 attention takes 128- or 64-wide heads, not {head_dim}"),
         };
         // SAFETY: every width/format symbol has the native signature above.

@@ -148,8 +148,8 @@ pub struct LayoutOptions {
     /// MiMo target rings (zero derives concurrency).
     pub mimo_rings: u64,
     /// Sliding/native-MTP ring storage, independent of the full-attention pool.
-    pub mimo_swa_kv: cuteafd_core::MimoKvLayout,
-    pub mimo_full_kv: cuteafd_core::MimoKvLayout,
+    pub mimo_swa_kv: cuteafd_core::MimoServingKvLayout,
+    pub mimo_full_kv: cuteafd_core::MimoServingKvLayout,
     /// MiMo Spark activation format, matching serving's --expert-input.
     pub mimo_expert_input: crate::families::mimo_v2::MimoExpertInput,
     /// Drafter batch override; absent uses the family serving default.
@@ -162,6 +162,7 @@ pub struct LayoutOptions {
     pub glmf_draft_fp8_mode: u8,
     /// Shared GQA drafter rings, independent of target KV and weight precision.
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    pub windowed_draft_kv: Option<cuteafd_core::WindowedPlaneKvLayout>,
     /// Dense Qwen (3.5/3.8) DSpark/MTP drafter KV format (shipping default BF16).
     pub dense_qwen_draft_kv: cuteafd_core::GqaPlaneKvLayout,
     /// MiniMax M3 bundled dSpark drafter KV format (shipping default BF16).
@@ -195,8 +196,8 @@ pub struct LayoutOptions {
     /// Qwen full-attention record format; index keys remain BF16.
     pub dense_qwen_kv: cuteafd_core::GqaRowKvLayout,
     pub qwen_kv: cuteafd_core::GqaRowKvLayout,
-    pub step5_kv: cuteafd_core::GqaPlaneKvLayout,
-    pub muse_kv: cuteafd_core::GqaRowKvLayout,
+    pub step5_kv: crate::serving_capacity::step5::Step5KvFormats,
+    pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub inkling_kv: cuteafd_core::GqaRowKvLayout,
     /// Selected Qwen projection/head residency, matching serve-qwen4.
     pub qwen_representation: crate::families::qwen4::resident::Qwen4Representation,
@@ -218,6 +219,10 @@ pub struct LayoutOptions {
 }
 
 impl LayoutOptions {
+    pub fn windowed_draft_format(&self) -> cuteafd_core::WindowedPlaneKvLayout {
+        self.windowed_draft_kv.unwrap_or_else(|| self.draft_kv_cache.into())
+    }
+
     /// Offline coordinator class for this rank, unless the caller supplied a
     /// physical SM count (e.g. when capping the memory of a larger card).
     pub fn coordinator_sms(&self, rank: usize) -> u32 {
@@ -362,13 +367,14 @@ impl Default for LayoutOptions {
             mimo_prefix_draft: false,
             mimo_rings: 0,
             mimo_swa_kv: crate::families::mimo_v2::MimoKvFormats::default().sliding,
-            mimo_full_kv: cuteafd_core::MimoKvLayout::I8,
+            mimo_full_kv: cuteafd_core::MimoKvLayout::I8.into(),
             mimo_expert_input: Default::default(),
             draft_sequences: None,
             tp2_dspark_experts: false,
             tp2_dflash: false,
             glmf_draft_representation: crate::families::glm5::draft_representation::GlmDraftRepresentation::Fp8Only,
             glmf_draft_fp8_mode: 0,
+            windowed_draft_kv: None,
             draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8,
             dense_qwen_draft_kv: cuteafd_core::GqaPlaneKvLayout::Bf16,
             minimax_draft_kv: cuteafd_core::GqaPlaneKvLayout::Bf16,
@@ -386,8 +392,8 @@ impl Default for LayoutOptions {
             native_mtp_layers: 3,
             dense_qwen_kv: cuteafd_core::GqaRowKvLayout::Fp8,
             qwen_kv: cuteafd_core::GqaRowKvLayout::Fp8,
-            step5_kv: crate::plan::families::step5::DEFAULT_KV,
-            muse_kv: crate::families::muse_spark::cache::DEFAULT_KV,
+            step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
+            muse_kv: crate::families::muse_spark::cache::DEFAULT_KV.into(),
             inkling_kv: crate::families::inkling2::DEFAULT_KV,
             qwen_representation: crate::families::qwen4::resident::Qwen4Representation {
                 fp8_projections: false, fp8_head: false },
@@ -718,11 +724,11 @@ const fn gib(hundredths: u64) -> u64 {
 }
 
 fn mimo_draft_prefix_bytes(config: &serde_json::Value, marks: u64, rings: u64, kv_cache: cuteafd_core::GqaPlaneKvLayout) -> Result<(u64, u64), String> {
-    mimo_draft_prefix_bytes_tp(config, marks, rings, kv_cache, 1)
+    mimo_draft_prefix_bytes_tp(config, marks, rings, kv_cache.into(), 1)
 }
 
 fn mimo_draft_prefix_bytes_tp(config: &serde_json::Value, marks: u64, rings: u64,
-    kv_cache: cuteafd_core::GqaPlaneKvLayout, ranks: usize) -> Result<(u64, u64), String> {
+    kv_cache: cuteafd_core::WindowedPlaneKvLayout, ranks: usize) -> Result<(u64, u64), String> {
     if !matches!(ranks, 1 | 2) { return Err("invalid DFlash rank count".into()); }
     let field = |name| config[name].as_u64().filter(|&n| n > 0)
         .ok_or_else(|| format!("missing or zero {name}"));
@@ -888,22 +894,22 @@ mod draft_prefix_tests {
         let config = serde_json::json!({"num_hidden_layers": 5, "num_key_value_heads": 2, "head_dim": 128});
         for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
             let local = crate::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
-                5, 1, 128, format).unwrap();
+                5, 1, 128, format.into()).unwrap();
             let aggregate = (local - 8) * 2 + 8;
-            assert_eq!(mimo_draft_prefix_bytes_tp(&config, 3, 18, format, 2).unwrap(),
+            assert_eq!(mimo_draft_prefix_bytes_tp(&config, 3, 18, format.into(), 2).unwrap(),
                 (aggregate * 3, 144));
             let whole = mimo_draft_prefix_bytes(&config, 1, 18, format).unwrap().0;
             match format {
                 GqaPlaneKvLayout::Bf16 => assert_eq!(aggregate, whole),
                 GqaPlaneKvLayout::Fp8 => assert!(aggregate > whole),
             }
-            assert!(mimo_draft_prefix_bytes_tp(&config, u64::MAX, 18, format, 2).is_err());
+            assert!(mimo_draft_prefix_bytes_tp(&config, u64::MAX, 18, format.into(), 2).is_err());
         }
         for ranks in [0, 3] {
-            assert!(mimo_draft_prefix_bytes_tp(&config, 1, 1, GqaPlaneKvLayout::Bf16, ranks).is_err());
+            assert!(mimo_draft_prefix_bytes_tp(&config, 1, 1, GqaPlaneKvLayout::Bf16.into(), ranks).is_err());
         }
         let odd = serde_json::json!({"num_hidden_layers": 5, "num_key_value_heads": 3, "head_dim": 128});
-        assert!(mimo_draft_prefix_bytes_tp(&odd, 1, 1, GqaPlaneKvLayout::Bf16, 2).is_err());
+        assert!(mimo_draft_prefix_bytes_tp(&odd, 1, 1, GqaPlaneKvLayout::Bf16.into(), 2).is_err());
     }
 
     #[test]
@@ -1055,9 +1061,14 @@ impl Shape {
 /// formula in `loaded_code_allowance`.
 pub fn runtime_item(manifest: Option<&serde_json::Value>, programs: &[String], package: &str, split: bool,
     rank: usize, total_bytes: u64) -> Item {
+    runtime_item_filtered(manifest, programs, package, split, rank, total_bytes, |_| true)
+}
+
+fn runtime_item_filtered(manifest: Option<&serde_json::Value>, programs: &[String], package: &str, split: bool,
+    rank: usize, total_bytes: u64, enabled: impl Fn(&str) -> bool) -> Item {
     let arch = crate::placement::ArchContext::coordinator(total_bytes, None);
     let families = programs.iter().map(String::as_str).collect::<Vec<_>>();
-    let set = manifest.map(|m| crate::placement::ProgramSet::from_manifest(m, &families));
+    let set = manifest.map(|m| crate::placement::ProgramSet::from_manifest_filtered(m, &families, enabled));
     let allowance = crate::placement::inventory::loaded_code_allowance(&programs[0], package,
         split, rank as u8, &arch, set.as_ref());
     Item::new(Category::Runtime, "context+modules", "", arch.context_bytes + allowance.bytes, allowance.basis)
@@ -1643,10 +1654,10 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
         .then(|| mimo::mimo_dflash_dir(checkpoint, options)).flatten() {
         let draft = if dir.join("dflash_draft_model.safetensors").is_file() {
             let cfg = crate::families::mimo_v2::draft_config::DflashConfig::read(&dir)?;
-            cfg.mark_bytes(if options.tp2_dflash { 2 } else { 1 }, options.draft_kv_cache)?
+            cfg.mark_bytes(if options.tp2_dflash { 2 } else { 1 }, options.windowed_draft_format())?
         } else if dir.join("config.json").is_file() {
             let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-            mimo_draft_prefix_bytes_tp(&config, 1, options.mimo_rings(), options.draft_kv_cache, if options.tp2_dflash { 2 } else { 1 })
+            mimo_draft_prefix_bytes_tp(&config, 1, options.mimo_rings(), options.windowed_draft_format(), if options.tp2_dflash { 2 } else { 1 })
                 .map_err(anyhow::Error::msg)?.0
         } else { 0 };
         mark_bytes = mark_bytes.checked_add(draft).context("MiMo draft mark overflow")?;

@@ -332,10 +332,14 @@ impl ProgramSet {
 
     /// Programs of `families` in `manifest` (PROGRAMS.json).
     pub fn from_manifest(manifest: &Value, families: &[&str]) -> Self {
+        Self::from_manifest_filtered(manifest, families, |_| true)
+    }
+
+    pub(crate) fn from_manifest_filtered(manifest: &Value, families: &[&str], enabled: impl Fn(&str) -> bool) -> Self {
         let mut names = Vec::new();
         let mut scratch = Vec::new();
         for program in manifest["programs"].as_array().into_iter().flatten() {
-            let Some(name) = program["name"].as_str().filter(|n| Self::selects(families, n)) else { continue };
+            let Some(name) = program["name"].as_str().filter(|n| Self::selects(families, n) && enabled(n)) else { continue };
             names.push(name.to_string());
             let bytes = program["scratch_bytes_at_capacity"].as_object().into_iter().flatten()
                 .filter_map(|(_, v)| v.as_u64()).max().unwrap_or(0);

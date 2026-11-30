@@ -321,8 +321,8 @@ pub fn workspace_scratch(
         ("m4096", "prefill")
     };
     for family in families {
-        let swa = kv.sliding.program_tag();
-        let kv = kv.full.program_tag();
+        let swa = kv.record_layout(super::MimoAttention::Sliding).program_tag();
+        let kv = kv.record_layout(super::MimoAttention::Full).program_tag();
         for name in [
             format!("{family}_full_qkv_projection_{cap}"),
             format!("{family}_swa_qkv_projection_{cap}"),

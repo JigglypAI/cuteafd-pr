@@ -9,7 +9,6 @@ use crate::shared::{experts::{rtx::pair::{self, SubmissionScope}, staging::Route
         LaneOrder, LayerKernels, LayerProtocol, PipelineKernels}, hop::{HopLink, HopTicket}, TerminalState}, spark_intake::SparkLink};
 use anyhow::{ensure, Context, Result};
 use crate::shared::memory::weight_arena::DeviceWeightArena;
-use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::{CuteafdDeviceBuffer, programs::Programs};
 use cuteafd_hostcache::copy::CopyEngine;
 use cuteafd_loader::{placement::{Hop, HopPoint, LayerMode}, plan::{checkpoint::Checkpoint,
@@ -133,7 +132,7 @@ struct NativeOwners<'a> {
 impl<'a> NativeOwners<'a> {
     fn load(programs: &'a Programs<'a>, checkpoint: &'a Checkpoint,
         ownership: &ExecutionOwnership, devices: &[Device<'a>], rows: usize, span: usize, logits: usize,
-        count: usize, available: &[u64], reservations: &[u64], depth: usize, kv_format: GqaPlaneKvLayout,
+        count: usize, available: &[u64], reservations: &[u64], depth: usize, kv_format: cuteafd_core::GqaPlaneServingLayout, full_format: cuteafd_core::GqaPlaneServingLayout,
         plan: &NativePlan, weight_arenas: &[DeviceWeightArena<'a>]) -> Result<Self> {
         validate_rank_inventory(ownership.ranks(), &[devices.len(), available.len(), reservations.len()])?;
         ensure!(matches!(count, 1 | 92), "Step-5 native layer inventory");
@@ -184,7 +183,7 @@ impl<'a> NativeOwners<'a> {
                             native_scratch.clone(), contract, rank_layout, &weight_arenas[rank])?)
                     } else {
                         Attention::Sparse(CsaLayer::for_execution(device, programs, checkpoint, layer,
-                            rows, Some(rope.clone()), available[rank], &[], rank, &arena, ownership, kv_format,
+                            rows, Some(rope.clone()), available[rank], &[], rank, &arena, ownership, full_format,
                             native_scratch.clone(), contract, rank_layout, &weight_arenas[rank])?)
                     };
                     // Every FFN kind lives in one region after this rank's largest
@@ -470,11 +469,16 @@ impl<'e, 'a> Execution<'e, 'a> {
         ensure!(matches!(count, 1 | 92), "Step-5 execution count must be layer-zero diagnostic or full target");
         ensure!(rows <= span && (1..=span).contains(&logits), "Step-5 unit or head rows outside the span");
         validate_rank_inventory(ownership.ranks(), &[caches.len(), stages.len(), available.len(), reservations.len()])?;
-        let kv_format = caches[0].borrow().layout().kv_format;
+        let (kv_format, full_format) = {
+            let cache = caches[0].borrow();
+            (cache.layout().kv_format, cache.layout().full_format)
+        };
+        ensure!((full_format == kv_format && kv_format.legacy().is_some()) || cuteafd_core::K3_P3C_KV_SERVING,
+            "Step-5 distinct full/sliding records require integrated P3-C serving");
         for rank in 0..ownership.ranks() {
             ensure!(rows as u64 <= ownership.execution().spec().rows, "Step-5 live rows exceed execution plan");
             let cache = caches[rank].borrow();
-            ensure!(cache.layout().kv_format == kv_format, "Step-5 rank cache formats differ");
+            ensure!(cache.layout().kv_format == kv_format && cache.layout().full_format == full_format, "Step-5 rank cache formats differ");
             ensure!(cache.rank() == rank && cache.layout().ranks.len() == ownership.ranks(), "Step-5 cache rank inventory");
             stages[rank].validate_cache(&cache)?;
         }
@@ -498,7 +502,7 @@ impl<'e, 'a> Execution<'e, 'a> {
             }
         };
         Ok(LoadedNative(NativeOwners::load(programs, checkpoint, ownership, &devices, rows, span, logits, count, available,
-            reservations, depth, kv_format, plan, weight_arenas)?))
+            reservations, depth, kv_format, full_format, plan, weight_arenas)?))
     }
 
     /// Binds loaded native owners to the caches and the (now connected) transport.

@@ -249,6 +249,68 @@ pub fn program_namespace(name: &str) -> Option<&str> {
     name.split_once('_').and_then(|(family, suffix)| (!suffix.is_empty()).then_some(family))
 }
 
+/// Only the known P3-C staged exports are excluded from legacy runtime
+/// inventories. Other new program names must still pass the family's normal
+/// inventory checks. The signed per-32 MiMo record uses `_kvint8`, NOT
+/// the K3 per-64 `_kv_i8` spelling.
+pub fn p3c_staged_kv_program(name: &str) -> bool {
+    let Some((family, stem)) = name.split_once('_') else { return false };
+    match family {
+        "step5" | "step52" => matches!(stem,
+            "pack_int_kv_plane_i8" | "pack_int_kv_plane_i4" |
+            "swa_attention_kv_i8" | "csa_attention_kv_i8" |
+            "csa_attention_kv_i8_i4" | "csa_attention_kv_i4"),
+        "mimo" | "mimo2" | "mimof" | "mimof2" | "mimop" | "mimop2" => {
+            ["full", "swa"].into_iter().any(|kind| {
+                let tags: &[&str] = if kind == "full" {
+                    &["_kvfp8", "_kv_i8", "_kv_i8_i4", "_kv_i4"]
+                } else { &["_kv_i8"] };
+                tags.iter().any(|tag| {
+                    stem == format!("{kind}_qkv_post{tag}")
+                        || [("decode", 64), ("prefill", 4096)].into_iter().any(|(route, rows)|
+                            stem == format!("{kind}_attention{tag}_{route}_m{rows}"))
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Exact Muse cache-consuming/producing stems. A suffix is part of the
+/// physical-record ABI, never a prefix-matching hint.
+pub const MUSE_KV_STEMS: &[&str] = &[
+    "qk_norm_nope_full", "qk_norm_rope_swa",
+    "attention_full_prefill", "attention_full_decode",
+    "attention_swa_prefill", "attention_swa_decode", "swa_commit",
+];
+
+/// Cache role by exact stem (none for the geometry-free/non-KV programs).
+pub fn muse_kv_stem_is_swa(stem: &str) -> Option<bool> {
+    match stem {
+        "qk_norm_rope_swa" | "attention_swa_prefill" | "attention_swa_decode" | "swa_commit" => Some(true),
+        "qk_norm_nope_full" | "attention_full_prefill" | "attention_full_decode" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn muse_kv_program(name: &str, full: crate::GqaRowServingLayout,
+    sliding: crate::GqaRowServingLayout) -> bool {
+    let Some((family, stem)) = name.split_once('_') else { return true };
+    if !matches!(family, "muse" | "muse2") { return true; }
+    for base in MUSE_KV_STEMS {
+        if stem == *base || stem.strip_prefix(*base).is_some_and(|suffix| suffix.starts_with("_kv_")) {
+            let format = if muse_kv_stem_is_swa(base) == Some(true) { sliding } else { full };
+            return stem == format!("{base}{}", format.program_suffix());
+        }
+    }
+    true
+}
+
+/// Legacy startup has one selected immutable format for both cache roles.
+pub fn muse_legacy_kv_program(name: &str, format: crate::GqaRowKvLayout) -> bool {
+    muse_kv_program(name, format.into(), format.into())
+}
+
 /// The MLA records program `name` reads or writes in the families whose base programs use FP8
 /// records (GLM 5.3, GLM 5.3 Flash, Mistral Large 4): the exact
 /// [`crate::MlaKvLayout::fp8_base_program_suffix`] before its `_m{rows}` capacity (else at its
@@ -523,6 +585,43 @@ pub struct CardPlanError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p3c_staged_names_do_not_alias_qualified_mimo_or_step5_records() {
+        for family in ["mimo", "mimo2", "mimof", "mimof2", "mimop", "mimop2"] {
+            for stem in ["full_qkv_post", "swa_qkv_post"] {
+                assert!(!p3c_staged_kv_program(&format!("{family}_{stem}_kvint8")));
+                assert!(p3c_staged_kv_program(&format!("{family}_{stem}_kv_i8")));
+            }
+            assert!(p3c_staged_kv_program(&format!("{family}_full_attention_kv_i8_i4_prefill_m4096")));
+            assert!(p3c_staged_kv_program(&format!("{family}_full_attention_kvfp8_decode_m64")));
+            assert!(!p3c_staged_kv_program(&format!("{family}_swa_attention_kvfp8_decode_m64")));
+        }
+        for family in ["step5", "step52"] {
+            for stem in ["pack_int_kv_plane_i8", "pack_int_kv_plane_i4",
+                "swa_attention_kv_i8", "csa_attention_kv_i8", "csa_attention_kv_i8_i4", "csa_attention_kv_i4"] {
+                assert!(p3c_staged_kv_program(&format!("{family}_{stem}")));
+            }
+            for stem in ["pack_fp8_kv_plane", "swa_attention", "csa_attention_fp8", "new_projection"] {
+                assert!(!p3c_staged_kv_program(&format!("{family}_{stem}")));
+            }
+        }
+    }
+
+    #[test]
+    fn muse_legacy_record_selection_rejects_all_other_suffixes() {
+        use crate::GqaRowKvLayout;
+        for prefix in ["muse", "muse2"] {
+            for stem in MUSE_KV_STEMS {
+                for (kv, suffix) in [(GqaRowKvLayout::Bf16, ""), (GqaRowKvLayout::Fp8, "_kv_fp8")] {
+                    for candidate in ["", "_kv_fp8", "_kv_i8", "_kv_i8_i4", "_kv_i4"] {
+                        assert_eq!(muse_legacy_kv_program(&format!("{prefix}_{stem}{candidate}"), kv), candidate == suffix);
+                    }
+                    assert!(muse_legacy_kv_program(&format!("{prefix}_attention_output"), kv));
+                }
+            }
+        }
+    }
 
     #[test]
     fn partial_lookup_takes_one_record_only() {

@@ -60,6 +60,12 @@ pub(crate) fn mark_bytes_with_format(cfg: &MuseSparkConfig, ranks: usize,
     Ok(usize::try_from(MuseStateLayout::new(cfg, &cache, 1)?.mark_bytes())? * ranks)
 }
 
+pub(crate) fn mark_bytes_with_sliding_format(cfg: &MuseSparkConfig, ranks: usize,
+    format: cuteafd_core::GqaRowServingLayout) -> Result<usize> {
+    let cache = MuseCacheLayout::with_formats(cfg, ranks, format, format)?;
+    Ok(usize::try_from(MuseStateLayout::new(cfg, &cache, 1)?.mark_bytes())? * ranks)
+}
+
 pub(crate) struct MusePrefix<'r, 'a> {
     library: &'a cuteafd_ffi::NativeLibrary,
     ranks: &'r [RankResources<'a>],
@@ -85,9 +91,10 @@ impl<'r, 'a> MusePrefix<'r, 'a> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("prefix");
         ensure!(!ranks.is_empty() && streams.len() == ranks.len(), "Muse prefix ranks and streams");
         let library = ranks[0].device.library;
-        let format = ranks[0].kv.format;
-        ensure!(ranks.iter().all(|rank| rank.kv.format == format), "Muse prefix KV formats differ");
-        let cache = MuseCacheLayout::with_format(cfg, ranks.len(), format)?;
+        let (full_format, sliding_format) = (ranks[0].kv.full_format, ranks[0].kv.sliding_format);
+        ensure!(ranks.iter().all(|rank| rank.kv.full_format == full_format
+            && rank.kv.sliding_format == sliding_format), "Muse prefix KV formats differ");
+        let cache = MuseCacheLayout::with_formats(cfg, ranks.len(), full_format, sliding_format)?;
         let state = MuseStateLayout::new(cfg, &cache, sequences)?;
         let record = usize::try_from(cache.record_bytes)?;
         let mut full = Vec::new();
@@ -321,15 +328,19 @@ mod tests {
     #[test]
     fn mark_arena_equals_the_charge() -> anyhow::Result<()> {
         use cuteafd_loader::families::muse_spark::{cache::{MuseCacheLayout, MuseStateLayout}, MuseSparkConfig};
-        let cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
-        for (ranks, format) in [1usize, 2].into_iter().flat_map(|ranks|
-            [cuteafd_core::GqaRowKvLayout::Bf16,
-             cuteafd_core::GqaRowKvLayout::Fp8].into_iter().map(move |format| (ranks, format))) {
-            let state = MuseStateLayout::new(&cfg, &MuseCacheLayout::with_format(&cfg, ranks, format)?, 16)?;
-            let aggregate = cuteafd_loader::placement::families::muse_spark::mark_bytes_with_format(&cfg, 1, format);
-            assert_eq!(state.mark_bytes(), aggregate / ranks as u64, "ranks {ranks} {format:?}");
-            // The backend sizes the mark rule with the same aggregate bytes admission uses.
-            assert_eq!(super::mark_bytes_with_format(&cfg, ranks, format)? as u64, aggregate);
+        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8};
+        let mut cfg = MuseSparkConfig::from_hf(&cuteafd_loader::plan::testing::muse_spark_config())?;
+        for heads in [cfg.kv_heads, 6] {
+            cfg.kv_heads = heads;
+            for ranks in [1, 2] {
+                for format in [Bf16, Fp8, I8] {
+                    let cache = MuseCacheLayout::with_formats(&cfg, ranks, format, format)?;
+                    let state = MuseStateLayout::new(&cfg, &cache, 1)?;
+                    let aggregate = cuteafd_loader::placement::families::muse_spark::total_mark_bytes(&cfg, ranks, format);
+                    assert_eq!(state.mark_bytes() * ranks as u64, aggregate, "{ranks} ranks, {heads} heads, {format:?}");
+                    assert_eq!(super::mark_bytes_with_sliding_format(&cfg, ranks, format)? as u64, aggregate);
+                }
+            }
         }
         Ok(())
     }

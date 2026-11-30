@@ -10,7 +10,7 @@ use super::{
 use crate::shared::memory::device::{Allocation, Device, Stream};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_core::GqaPlaneKvLayout;
+use cuteafd_core::{GqaPlaneKvLayout, GqaPlaneServingLayout};
 use cuteafd_ffi::{
     programs::{Program, Programs, Scalar},
     CuteafdDeviceBuffer,
@@ -178,7 +178,7 @@ const DEFS: [(&str, &[&str], &[u8]); 17] = [
 ];
 
 struct CsaWeights<'a> {
-    kv_format: GqaPlaneKvLayout,
+    kv_format: GqaPlaneServingLayout,
     rope: std::rc::Rc<TargetTables<'a>>,
     layer: usize,
     /// Native q/k/v/o slots (1, 2, 3, 7) hold no BF16 allocation.
@@ -242,7 +242,7 @@ impl<'a> CsaLayer<'a> {
         weight_arena: Option<&DeviceWeightArena<'a>>,
     ) -> Result<Self> {
         Self::load_layout(device, programs, checkpoint, layer_id, rows, rope, available,
-            reservations, RankWeightLayout::from_checkpoint(checkpoint, 0, 1)?, true, None, kv_format, None, None, weight_arena)
+            reservations, RankWeightLayout::from_checkpoint(checkpoint, 0, 1)?, true, None, kv_format.into(), None, None, weight_arena)
     }
 
     pub fn for_execution(
@@ -257,7 +257,7 @@ impl<'a> CsaLayer<'a> {
         rank: usize,
         arena: &Arena<'a>,
         ownership: &cuteafd_loader::plan::families::step5::ownership::ExecutionOwnership,
-        kv_format: GqaPlaneKvLayout,
+        kv_format: GqaPlaneServingLayout,
         native_scratch: Option<std::rc::Rc<super::native::NativeScratch<'a>>>,
         contract: &CoordinatorContract, layout: &RankWeightLayout,
         weight_arena: &DeviceWeightArena<'a>,
@@ -282,7 +282,7 @@ impl<'a> CsaLayer<'a> {
         layout: RankWeightLayout,
         include_dense: bool,
         arena: Option<(&Arena<'a>, usize)>,
-        kv_format: GqaPlaneKvLayout,
+        kv_format: GqaPlaneServingLayout,
         native_scratch: Option<std::rc::Rc<super::native::NativeScratch<'a>>>,
         contract: Option<&CoordinatorContract>,
         weight_arena: Option<&DeviceWeightArena<'a>>,
@@ -398,8 +398,10 @@ impl<'a> CsaLayer<'a> {
             available,
             reservations,
         )?;
-        let selected_name = |name: &str| if name == "step5_csa_attention" && (match kv_format { GqaPlaneKvLayout::Fp8 => true, GqaPlaneKvLayout::Bf16 => false }) {
-            "step5_csa_attention_fp8".to_owned()
+        let reader = super::native::selected_gqa_name(64, false, kv_format)
+            .context("Step-5 CSA attention format")?;
+        let selected_name = |name: &str| if name == "step5_csa_attention" {
+            reader.clone()
         } else { name.to_owned() };
         for (name, pointers, scalars) in DEFS {
             let s = programs.spec(&selected_name(name))?;
@@ -502,24 +504,8 @@ impl<'a> CsaLayer<'a> {
             g["topk"] == 512 && g["region_tokens"] == 8,
             "CSA selection geometry"
         );
-        let g = &programs.spec(&selected_name("step5_csa_attention"))?.geometry;
-        let stride = match kv_format {
-            GqaPlaneKvLayout::Bf16 => 768,
-            GqaPlaneKvLayout::Fp8 => kv_format.plane_record_bytes(4, 192),
-        };
-        ensure!(
-            g["query_heads"] == 64
-                && g["kv_heads"] == 4
-                && g["page_rows"] == 64
-                && g["selection_width"] == 4104
-                && g["selection_groups"] == 4
-                && g["head_dim"] == 192
-                && g["kv_format"] == kv_format.to_string()
-                && g["record_bytes"] == kv_format.plane_record_bytes(4, 192)
-                && g["key_strides"] == serde_json::json!([64 * stride, stride, 192])
-                && g["value_strides"] == serde_json::json!([64 * stride, stride, 192]),
-            "CSA selected attention geometry"
-        );
+        let g = &programs.spec(&reader)?.geometry;
+        super::native::validate_selected_gqa_geometry(g, 64, false, kv_format)?;
         let g = &programs.spec("step5_head_gate")?.geometry;
         ensure!(
             g["heads"] == 64 && g["dim"] == 192,
@@ -1079,7 +1065,7 @@ impl<'a> CsaLayer<'a> {
         )
     }
     fn attend(&self, start: usize, rows: usize) -> Result<()> {
-        ensure!(self.immutable.kv_format == GqaPlaneKvLayout::Bf16, "CSA raw projection diagnostic requires BF16 reader");
+        ensure!(self.immutable.kv_format == GqaPlaneServingLayout::Bf16, "CSA raw projection diagnostic requires BF16 reader");
         self.attend_on(
             start,
             rows,

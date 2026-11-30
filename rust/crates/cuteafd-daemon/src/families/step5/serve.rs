@@ -1,4 +1,5 @@
 //! Native target, bounded decode sections and default-on MTP over the shared scheduler.
+use cuteafd_loader::serving_capacity::step5::Step5KvFormats;
 use super::{admission::{self, RuntimeInputs}, backend::{Inputs, Step5Backend}, cache::CacheRank,
     execution::Execution, transaction::Staging};
 use crate::shared::{inventory::{InventoryPhase, RuntimeInventory}, memory::device::Device,
@@ -90,11 +91,13 @@ pub(crate) struct ServeArgs {
     peers: Vec<SocketAddr>,
     #[arg(long)]
     pool_tokens: Option<u64>,
-    /// `GQA_KV_CACHE`: immutable target and native predictor KV storage. The
-    /// qualified sliding-window layers share this physical layout until the
-    /// P3-C integrated serving switch enables independent `SWA_KV_CACHE`.
-    #[arg(long = "gqa-kv-cache", default_value_t = cuteafd_loader::plan::families::step5::DEFAULT_KV)]
-    kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// Full-attention CSA page format.
+    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
+    kv_cache: cuteafd_core::GqaKvFormat,
+    /// Sliding target and native predictor ring format. Direct legacy commands
+    /// that name only a uniform full format keep their original ring format.
+    #[arg(long)]
+    swa_kv_cache: Option<cuteafd_core::KvPrecision>,
     #[arg(long = "max-context-tokens", default_value = "auto", value_parser = crate::shared::context::parse_tokens::<u64>)]
     max_context: u64,
     /// Prefill unit rows (PLAN "Prefill contract"); a prefill call holds
@@ -152,7 +155,18 @@ impl ServeArgs {
         Ok(shape)
     }
 
+    fn kv_formats(&self) -> Result<Step5KvFormats> {
+        let default = cuteafd_loader::plan::families::step5::DEFAULT_KV;
+        let sliding = self.swa_kv_cache.or_else(|| match self.kv_cache {
+            cuteafd_core::GqaKvFormat { k, v } if k == v && matches!(k,
+                cuteafd_core::KvPrecision::Bf16 | cuteafd_core::KvPrecision::Fp8) => Some(k),
+            _ => None,
+        });
+        Ok(Step5KvFormats::resolve(default.into(), Some(self.kv_cache), sliding)?.require_serving()?)
+    }
+
     fn validate(&self) -> Result<()> {
+        self.kv_formats()?;
         cuteafd_core::concurrency::validate("step5", u64::from(self.max_sequences))?;
         let shape = self.shape()?;
         ensure!(self.device >= 0 && self.split_device.is_none_or(|d| d >= 0 && d != self.device),
@@ -243,20 +257,27 @@ const PACKED_PROGRAM_ROLES: &[(&str, crate::shared::prefill_packing::ProgramRows
     ]
 };
 
-fn packed_program_inventory(split: bool) -> Vec<(String, crate::shared::prefill_packing::ProgramRows)> {
+fn packed_program_inventory(split: bool, formats: Step5KvFormats) -> Vec<(String, crate::shared::prefill_packing::ProgramRows)> {
+    use crate::shared::prefill_packing::ProgramRows::{PackedRows, SequenceLocal};
+    let candidate_roles = [
+        ("pack_int_kv_plane_i8", PackedRows), ("pack_int_kv_plane_i4", PackedRows),
+        ("swa_attention_kv_i8", SequenceLocal), ("csa_attention_kv_i8", SequenceLocal),
+        ("csa_attention_kv_i8_i4", SequenceLocal), ("csa_attention_kv_i4", SequenceLocal),
+    ];
     std::iter::once("step5").chain(split.then_some("step52")).flat_map(|namespace|
-        PACKED_PROGRAM_ROLES.iter().map(move |&(suffix, role)| (format!("{namespace}_{suffix}"), role)))
-        .collect()
+        PACKED_PROGRAM_ROLES.iter().chain(&candidate_roles)
+            .map(move |&(suffix, role)| (format!("{namespace}_{suffix}"), role)))
+        .filter(|(name, _)| formats.program_enabled(name)).collect()
 }
 
-fn coordinator_packing_cap(programs: &cuteafd_ffi::programs::Programs<'_>, split: bool,
+fn coordinator_packing_cap(programs: &cuteafd_ffi::programs::Programs<'_>, split: bool, formats: Step5KvFormats,
     mode: crate::shared::prefill_packing::PackingMode, rows: usize) -> Result<usize> {
     use crate::shared::prefill_packing::{coordinator_row_cap, validate_program_inventory, PackingMode};
     let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
         family: "step5", split_family: split.then_some("step52") };
-    let owned = packed_program_inventory(split);
+    let owned = packed_program_inventory(split, formats);
     let inventory = owned.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
-    validate_program_inventory(programs.names().filter(|name| selected.contains(name)), &inventory)?;
+    validate_program_inventory(programs.names().filter(|name| selected.contains(name) && formats.program_enabled(name)), &inventory)?;
     if mode == PackingMode::Exact { coordinator_row_cap(programs, inventory, rows) } else { Ok(rows) }
 }
 
@@ -302,7 +323,8 @@ fn with_backend<T>(args: &ServeArgs,
     let ids = std::iter::once(args.device).chain(args.split_device).collect::<Vec<_>>();
     let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
     let programs = library.programs()?.with_manifest(&args.manifest)?;
-    let coordinator_cap = coordinator_packing_cap(&programs, args.split_device.is_some(),
+    let formats = args.kv_formats()?;
+    let coordinator_cap = coordinator_packing_cap(&programs, args.split_device.is_some(), formats,
         args.prefill_packing, args.prefill_rows as usize)?;
     let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
         family: "step5", split_family: args.split_device.map(|_| "step52") };
@@ -312,7 +334,7 @@ fn with_backend<T>(args: &ServeArgs,
     let native_selection = std::rc::Rc::new(cuteafd_loader::plan::families::step5::native::NativeSelection::resolve(
         &contract, &cfg, ids.len(), usize::from(args.mtp), args.prefill_rows as usize, Some(&manifest))?);
     let measured = RuntimeInventory::measure(&library, &ids, InventoryPhase::PreWeight, |id| {
-        programs.load_matching(|name| selected.contains(name)
+        programs.load_matching(|name| (selected.contains(name) && formats.program_enabled(name))
             || native_selection.resolved.programs.iter().any(|selected| selected == name))?;
         if let Some(other) = ids.iter().copied().find(|&other| other != id) {
             library.cuda_enable_peer(other)?;
@@ -325,7 +347,7 @@ fn with_backend<T>(args: &ServeArgs,
         Ok(())
     })?;
     let mut selected_programs = ProgramSet::from_names(
-        cuteafd_loader::plan::families::step5::native::program_prefixes(ids.len() == 2), programs.names());
+        cuteafd_loader::plan::families::step5::native::program_prefixes(ids.len() == 2), programs.names().filter(|name| formats.program_enabled(name)));
     native_selection.augment_programs(&mut selected_programs);
     let pending_code = ids.iter().enumerate().map(|(rank, &id)| crate::shared::inventory::pending_code(
         &library, id, rank, ids.len() == 2, "step5", &format.package_name(), &selected_programs))
@@ -334,7 +356,7 @@ fn with_backend<T>(args: &ServeArgs,
     let graph_layout = cuteafd_loader::serving_capacity::step5_graphs::Step5GraphLayout::resolve(
         &catalog, &contract, ids.len(), args.peers.len());
     let mut inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader::serving_capacity::spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?, graph_layout, decode_graphs: args.decode_graphs, bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
-        host: Default::default(), resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), spark_reply_formats: cuteafd_core::spark_reply::requested(), kv_format: args.kv_cache, inventory: Inventory { gpus: measured.baselines(&[]).into_iter()
+        host: Default::default(), resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()), spark_reply_formats: cuteafd_core::spark_reply::requested(), full_format: formats.full, kv_format: formats.sliding, inventory: Inventory { gpus: measured.baselines(&[]).into_iter()
         .map(|(capacity_bytes, baseline)| GpuBudget { capacity_bytes, baseline, reserve_bytes: reserve }).collect(),
         spark_ranks: args.peers.len(), peer_access: ids.len() == 2 }, rows: usize::try_from(shape.span_rows)?,
         waves: usize::from(args.prefill_waves), unit: args.prefill_rows as usize,
@@ -629,6 +651,7 @@ pub(super) fn publish_reconciliation(args: &ServeArgs, ids: &[i32],
         std::io::copy(&mut file, &mut digest)?;
         Ok(format!("{:x}", digest.finalize()))
     };
+    let formats = args.kv_formats()?;
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
         "memory_reconciliation_provenance": {
             "schema_version": 1, "family": "step5", "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
@@ -637,7 +660,7 @@ pub(super) fn publish_reconciliation(args: &ServeArgs, ids: &[i32],
             "devices": reconciliation_devices(ids),
             "spark_world": args.peers.len(), "onboard_layers": solved.decisions.onboard_layers,
             "prefill": solved.decisions.prefill, "context": solved.served_context(),
-            "kv_cache": format!("{:?}", args.kv_cache), "decode_graphs": args.decode_graphs,
+            "kv_cache": format!("{:?}", formats.full), "swa_kv_cache": formats.sliding.label(), "decode_graphs": args.decode_graphs,
             "graph_basis": "per-device bounded byte basis; layout-specific traced rows, or zero untraced base without pins"
         }
     }));
@@ -986,7 +1009,7 @@ mod tests {
         let selected = ProgramSet::from_names(&["step5", "step52"], programs.names());
         let mut inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: cuteafd_loader::plan::testing::SimulatedHost::raptor().layout().spark_capacities(8), graph_layout: None, decode_graphs: false, bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
             host: Default::default(), resident_weight_limit: None, spark_reply_formats: Default::default(),
-                kv_format: args.kv_cache,
+                full_format: args.kv_formats()?.full, kv_format: args.kv_formats()?.sliding,
             inventory: Inventory { gpus: vec![GpuBudget { capacity_bytes: capacity,
                 baseline: Baseline::Measured { free_bytes: capacity - arch.context_bytes },
                 reserve_bytes: 0 }; 2], spark_ranks: 6, peer_access: true },
@@ -1043,7 +1066,7 @@ mod tests {
             let planned = plan::plan(&args.snapshot, &plan::PlanOptions {
                 placement: plan::ExpertPlacement::from_spark_ranks(6),
                 draft_ownership: Some(DraftOwnership::NativeMtp),
-                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![capacity; 2], step5_kv: args.kv_cache,
+                layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram), rtx_bytes: vec![capacity; 2], step5_kv: args.kv_formats()?,
                     native_mtp_layers: usize::from(depth), workspace_manifest: Some(args.manifest.clone()),
                     ..Default::default() }), ..Default::default()
             })?;
@@ -1386,11 +1409,17 @@ mod tests {
     fn packed_startup_catalogue_has_explicit_roles_and_rejects_new_programs() -> Result<()> {
         use crate::shared::prefill_packing::{validate_program_inventory, ProgramRows::*};
         for split in [false, true] {
-            let owned = packed_program_inventory(split);
+            let owned = packed_program_inventory(split, cuteafd_loader::plan::families::step5::DEFAULT_KV.into());
             let inventory = owned.iter().map(|(name, role)| (name.as_str(), *role)).collect::<Vec<_>>();
             // Exporter namespace equality is exercised independently by test_step5_reference.py.
             assert_eq!(inventory.len(), if split { 104 } else { 52 });
             let mut required = inventory.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            // The optional K3 records can coexist in the shipping namespace.
+            // Only known, intentionally dormant records are exempted.
+            assert!(validate_program_inventory(required.iter().copied()
+                .chain(["step5_pack_int_kv_plane_i8", "step5_csa_attention_kv_i8_i4"])
+                .filter(|name| !cuteafd_core::coordinator_programs::p3c_staged_kv_program(name)),
+                &inventory).is_ok());
             required.push("step5_new_projection");
             assert!(validate_program_inventory(required, &inventory).is_err());
             assert!(validate_program_inventory(inventory.iter().skip(1).map(|(name, _)| *name), &inventory).is_err());
@@ -1431,10 +1460,10 @@ mod tests {
         let mut args = args();
         args.validate()?;
         assert_eq!((args.max_context, args.max_sequences, args.mtp), (0, 16, 3));
-        assert_eq!(args.kv_cache, cuteafd_core::GqaPlaneKvLayout::Fp8);
-        assert_eq!(cuteafd_loader::plan::layout::LayoutOptions::default().step5_kv, args.kv_cache);
+        assert_eq!(args.kv_cache.to_string(), "fp8");
+        assert_eq!(cuteafd_loader::plan::layout::LayoutOptions::default().step5_kv, args.kv_formats()?);
         // The storage-only cache report sizes the same records serve allocates.
-        assert_eq!(cuteafd_loader::serving_capacity::CacheOptions::default().step5_kv, args.kv_cache);
+        assert_eq!(cuteafd_loader::serving_capacity::CacheOptions::default().step5_kv, args.kv_formats()?);
         for format in ["bf16", "fp8"] {
             let cli = crate::cli::Cli::try_parse_from(["cuteafd", "serve-step5", "--snapshot", "/m",
                 "--native-lib", "/lib.so", "--peers", "127.0.0.1:1,127.0.0.1:2,127.0.0.1:3,127.0.0.1:4",

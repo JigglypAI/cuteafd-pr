@@ -7,7 +7,7 @@ use crate::families::mimo_v2::{MimoAttention, MimoKvFormats, MimoV2Config};
 #[cfg(test)]
 use cuteafd_core::MimoKvLayout;
 use crate::families::qwen4::{Qwen4Attention, Qwen4Config};
-use cuteafd_core::{GqaPlaneKvLayout, GqaRowKvLayout};
+use cuteafd_core::GqaRowKvLayout;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -161,8 +161,8 @@ pub struct CacheOptions {
     pub mimo_kv: MimoKvFormats,
     pub dense_qwen_kv: cuteafd_core::GqaRowKvLayout,
     pub qwen_kv: GqaRowKvLayout,
-    pub step5_kv: GqaPlaneKvLayout,
-    pub muse_kv: cuteafd_core::GqaRowKvLayout,
+    pub step5_kv: step5::Step5KvFormats,
+    pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub mla_kv: cuteafd_core::MlaKvLayout,
     /// Hy4-flash SWA-512 ring records; `None` stores the `mla_kv` record.
     pub hy4_swa_kv: Option<cuteafd_core::MlaKvLayout>,
@@ -191,8 +191,8 @@ impl Default for CacheOptions {
             mimo_kv: MimoKvFormats::default(),
             dense_qwen_kv: cuteafd_core::GqaRowKvLayout::Fp8,
             qwen_kv: GqaRowKvLayout::Fp8,
-            step5_kv: crate::plan::families::step5::DEFAULT_KV,
-            muse_kv: crate::families::muse_spark::cache::DEFAULT_KV,
+            step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
+            muse_kv: crate::families::muse_spark::cache::DEFAULT_KV.into(),
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
             hy4_swa_kv: None,
             prefill_rows: 4096,
@@ -985,6 +985,10 @@ pub fn mimo_cache_geometry(
             what: "attention or coordinator rank geometry",
         });
     }
+    if !kv.sliding.allowed_in_sliding() {
+        return Err(CacheGeometryError::Unsupported { family: "mimo_v2",
+            what: "sliding-window records may not contain i4" });
+    }
     let share = cfg
         .head_split(ranks)
         .map_err(|_| CacheGeometryError::Unsupported {
@@ -1422,11 +1426,33 @@ mod tests {
     }
 
     #[test]
+    fn mimo_native_full_records_keep_legacy_swa_and_mtp_owner_bytes() {
+        use cuteafd_core::{GqaRowIntKvLayout, MimoServingKvLayout::Integer};
+        let cfg = full_mimo(mimo_pro_config(), 10, 60);
+        let old = MimoKvFormats::default();
+        for ranks in [1, 2] {
+            let legacy = mimo_cache_geometry(&cfg, 70, ranks, old, 1).unwrap();
+            let mixed = MimoKvFormats { full: Integer(GqaRowIntKvLayout::I8I4), sliding: old.sliding };
+            let native = mimo_cache_geometry(&cfg, 70, ranks, mixed, 1).unwrap();
+            let record = mixed.full.record_bytes(cfg.full_kv_heads / ranks, 192, 128) as u64;
+            for rank in 0..ranks {
+                assert_eq!(native.ranks[rank].persistent_unit_bytes, 10 * 64 * record);
+                assert!(native.ranks[rank].persistent_unit_bytes < legacy.ranks[rank].persistent_unit_bytes);
+                assert_eq!(native.ranks[rank].active_state_per_sequence_bytes, legacy.ranks[rank].active_state_per_sequence_bytes);
+                assert_eq!(native.ranks[rank].retained_mark_bytes, legacy.ranks[rank].retained_mark_bytes);
+            }
+            assert_ne!(mixed.prefix_identity(&cfg, ranks, Some(1), None), old.prefix_identity(&cfg, ranks, Some(1), None));
+            let invalid = MimoKvFormats { sliding: Integer(GqaRowIntKvLayout::I4), ..mixed };
+            assert!(mimo_cache_geometry(&cfg, 70, ranks, invalid, 1).is_err());
+        }
+    }
+
+    #[test]
     fn mimo_pro_records_partition_heads_while_rings_and_marks_keep_the_exact_window() {
         let cfg = full_mimo(mimo_pro_config(), 10, 60);
         for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
             (MimoKvLayout::I8, 2880), (MimoKvLayout::Fp8, 2720)] {
-            let kv = MimoKvFormats { full: MimoKvLayout::I8, sliding };
+            let kv = MimoKvFormats::legacy(MimoKvLayout::I8, sliding);
             let one = mimo_cache_geometry(&cfg, 70, 1, kv, 0).unwrap();
             let split = mimo_cache_geometry(&cfg, 70, 2, kv, 0).unwrap();
             assert_eq!(one.ranks[0].persistent_unit_bytes / 64, 28800);
@@ -1442,7 +1468,7 @@ mod tests {
             assert_eq!(one.ranks[0].active_state_per_sequence_bytes, 60 * 256 * record);
             assert_eq!(one.ranks[0].retained_mark_bytes, 60 * 128 * record);
             assert_eq!(
-                mimo_cache_geometry(&cfg, 70, 1, MimoKvFormats { full: MimoKvLayout::Bf16, sliding: MimoKvLayout::Bf16 }, 0)
+                mimo_cache_geometry(&cfg, 70, 1, MimoKvFormats::legacy(MimoKvLayout::Bf16, MimoKvLayout::Bf16), 0)
                     .unwrap()
                     .ranks[0]
                     .persistent_unit_bytes
@@ -1457,7 +1483,7 @@ mod tests {
         let cfg = full_mimo(mimo_flash_config(), 9, 39);
         for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
             (MimoKvLayout::I8, 2880), (MimoKvLayout::Fp8, 2720)] {
-            let kv = MimoKvFormats { full: MimoKvLayout::I8, sliding };
+            let kv = MimoKvFormats::legacy(MimoKvLayout::I8, sliding);
             let plain = mimo_cache_geometry(&cfg, 48, 2, kv, 0).unwrap();
             let mtp = mimo_cache_geometry(&cfg, 48, 2, kv, 3).unwrap();
             assert_eq!(
@@ -1494,7 +1520,7 @@ mod tests {
             let mut identities = std::collections::HashSet::new();
             for (sliding, record) in [(MimoKvLayout::Bf16, 5120u64),
                 (MimoKvLayout::I8, 2880), (MimoKvLayout::Fp8, 2720)] {
-                let kv = MimoKvFormats { full: MimoKvLayout::I8, sliding };
+                let kv = MimoKvFormats::legacy(MimoKvLayout::I8, sliding);
                 assert!(identities.insert(kv.prefix_identity(&cfg, 1, None, None)));
                 for ranks in [1, 2] {
                     let target = mimo_cache_geometry(&cfg, cfg.layers, ranks, kv, 0).unwrap();

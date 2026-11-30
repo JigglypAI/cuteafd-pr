@@ -215,14 +215,16 @@ impl<'a> CacheRank<'a> {
         let at = self.layout.ranks[self.rank].regions.iter().position(|r| r.layer == layer)
             .context("Step-5 layer is not CSA")?;
         let regions = &self.layout.ranks[self.rank].regions;
-        let bytes = regions[at].page_bytes.checked_mul(self.page_count)
-            .context("Step-5 CSA plane overflow")?;
+        let key_bytes = regions[at].key_page_bytes.checked_mul(self.page_count)
+            .context("Step-5 CSA key plane overflow")?;
+        let value_bytes = regions[at].value_page_bytes.checked_mul(self.page_count)
+            .context("Step-5 CSA value plane overflow")?;
         let offset = regions[..at].iter().try_fold(0u64, |sum, r|
             sum.checked_add(r.persistent_page_bytes().checked_mul(self.page_count)?))
             .context("Step-5 CSA plane offset overflow")?;
         let pool = self.pages.as_ref().context("Step-5 rank has no CSA storage")?.buffer;
-        Ok((view(pool, ByteSpan { offset, bytes })?,
-            view(pool, ByteSpan { offset: offset.checked_add(bytes).context("Step-5 V plane overflow")?, bytes })?))
+        Ok((view(pool, ByteSpan { offset, bytes: key_bytes })?,
+            view(pool, ByteSpan { offset: offset.checked_add(key_bytes).context("Step-5 V plane overflow")?, bytes: value_bytes })?))
     }
 
     /// Each complete region is immutable once its eight token rows commit.

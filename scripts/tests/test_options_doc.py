@@ -659,8 +659,9 @@ def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
                                        "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     assert "distinct GQA/SWA" in KV_CACHES["SWA_KV_CACHE"]["Muse"]
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
-    assert 'family_args+=(--gqa-kv-cache "$muse_kv_cache")' in launcher
+    assert 'family_args+=(--gqa-kv-cache "$muse_kv_cache" --swa-kv-cache "$muse_swa_kv")' in launcher
     assert 'plan_draft_args+=(--gqa-kv-cache "$muse_kv_cache")' in launcher
+    assert '[[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$muse_swa_kv")' in launcher
 
 
 def test_inkling_global_kv_precision_defaults_fp8_and_accepts_bf16():

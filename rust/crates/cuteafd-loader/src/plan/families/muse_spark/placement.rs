@@ -77,13 +77,14 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         }
     };
     // GPU marks follow the shared prefix rule: host-tier retention keeps only staging slots.
+    let mark_bytes = crate::placement::families::muse_spark::total_mark_bytes(cfg, gpus, opts.muse_kv.sliding);
     let mark_slots = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(slots,
-        opts.mimo_prefix_entries, crate::placement::families::muse_spark::mark_bytes_with_format(cfg, 1, opts.muse_kv),
+        opts.mimo_prefix_entries, mark_bytes,
         opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)));
     if opts.host_cache_bytes == Some(0) {
         memory.notes.push(format!("Muse host prefix tier off: retains {mark_slots} exact prefix marks; \
             {} B/mark across {gpus} GPU(s), device mark budget {} B{}",
-            crate::placement::families::muse_spark::mark_bytes_with_format(cfg, 1, opts.muse_kv), opts.mimo_prefix_mark_bytes,
+            mark_bytes, opts.mimo_prefix_mark_bytes,
             if opts.prefix_slots.is_some() { " (explicit slot override)" } else { "" }));
     }
     let onboard = opts.resolve_onboard(catalog.routed_experts().routed_layers()).unwrap_or(Onboard::Auto);
@@ -105,8 +106,8 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         let head = model.core.head_outputs(&cfg);
         let sms = opts.physical_sms.unwrap_or(ArchContext::for_device("sm_120", cards[gpus - 1].physical_bytes).sms);
         let drafter = shared::drafter_inventory(cfg, &config, usize::try_from(slots)?,
-            usize::try_from(slots)?, head, u64::from(sms), opts.draft_kv_cache)?;
-        if opts.tp2_dflash { drafter.with_tp2(snapshot, &vec![u64::from(sms); gpus], opts.draft_kv_cache) }
+            usize::try_from(slots)?, head, u64::from(sms), opts.windowed_draft_format())?;
+        if opts.tp2_dflash { drafter.with_tp2(snapshot, &vec![u64::from(sms); gpus], opts.windowed_draft_format()) }
         else { Ok(drafter) }
     }).transpose() {
         Ok(drafter) => drafter,
@@ -161,8 +162,8 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         ArchContext::for_device("sm_120", card.physical_bytes).context_bytes)).collect::<Vec<_>>();
     budgets.extend((0..ranks).map(|rank| shared::spark_budget(rank as u8, opts.spark_capacity(rank))));
     let card_bytes = cards.iter().map(|card| card.logical_bytes).collect::<Vec<_>>();
-    let cache = match crate::families::muse_spark::cache::MuseCacheLayout::with_format(cfg,
-        card_bytes.len(), opts.muse_kv) {
+    let cache = match crate::families::muse_spark::cache::MuseCacheLayout::with_formats(cfg,
+        card_bytes.len(), opts.muse_kv.full, opts.muse_kv.sliding) {
         Ok(cache) => cache,
         Err(error) => {
             report.refuse_placement(format!("invalid Muse KV cache geometry: {error}"),
@@ -197,7 +198,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             reason: format!("{mode:?} tower not admitted: joint memory contract refused") };
         if component == Component::Vision { report.encoder = Some(encoder); } else { report.audio_encoder = Some(encoder); }
     }
-    let facts = shared::ProductionInput { kv_cache: opts.muse_kv, cfg, core: &model.core, projections, catalog, budgets, host, prefill,
+    let facts = shared::ProductionInput { full_format: opts.muse_kv.full, sliding_format: opts.muse_kv.sliding, cfg, core: &model.core, projections, catalog, budgets, host, prefill,
          bf16_target_head: opts.bf16_target_head, slots, decode_rows: opts.decode_rows, mark_slots, context, pool,
         partial_bf16_max_rows: opts.muse_partial_bf16_max_rows, partial_reply_formats: opts.spark_reply_formats,
         local, drafter, fixed, media, decode_graphs: opts.decode_graphs };
@@ -255,9 +256,9 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     memory.notes.push(format!("Muse K6 core: {} header-native projections ({}); payload + H128 vectors charged",
         model.core.projections.len(), if model.core.complete(cfg) { "complete" } else { "partial: BF16 rest" }));
     let placed = admitted.placement;
-    let record = opts.muse_kv.record_bytes(cfg.kv_heads, cfg.head_dim);
+    let record = opts.muse_kv.full.record_bytes(cfg.kv_heads, cfg.head_dim);
     let rings = crate::placement::families::muse_spark::ring_rows(cfg).unwrap_or(0)
-        * record as u64 * cfg.sliding_layers() as u64;
+        * opts.muse_kv.sliding.record_bytes(cfg.kv_heads, cfg.head_dim) as u64 * cfg.sliding_layers() as u64;
     memory.pool_tokens = placed.pool_tokens;
     memory.notes.push(format!("Muse selected RTX expert layers: {}; pool {} tokens; full-layer KV {} B/token over {} \
         layers; sliding rings {} B/sequence over {} layers", placed.onboard_layers, placed.pool_tokens,
@@ -316,7 +317,7 @@ fn planned_code(input: &crate::plan::PlanInput, opts: &crate::plan::layout::Layo
         path.is_file().then_some(path) });
     let Some(path) = path else { return Ok(Vec::new()) };
     let manifest = input.manifest(path)?;
-    let programs = shared::program_set(&manifest, gpus, opts.muse_kv);
+    let programs = shared::program_set_with_formats(&manifest, gpus, opts.muse_kv.full, opts.muse_kv.sliding);
     (0..gpus).map(|rank| {
         let mut programs = programs.clone();
         projections[rank].include_native_programs(&mut programs);

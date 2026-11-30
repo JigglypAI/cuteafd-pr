@@ -2050,7 +2050,7 @@ fi
 if [[ "$family" == muse_spark ]]; then
   release_kv_cache muse_kv_cache GQA_KV_CACHE
   release_kv_cache muse_swa_kv SWA_KV_CACHE
-  family_args+=(--gqa-kv-cache "$muse_kv_cache")
+  family_args+=(--gqa-kv-cache "$muse_kv_cache" --swa-kv-cache "$muse_swa_kv")
 fi
 if [[ "$family" == qwen3_5 ]]; then
   release_kv_cache dense_qwen_kv_cache GQA_KV_CACHE
@@ -2111,7 +2111,7 @@ fi
 # is auto (default: the planner picks the RTX-onboarded routed layers and marks)
 # or a fixed count, which admission must then fit.
 if [[ "$family" == step5 ]]; then
-  family_args+=(--gqa-kv-cache "$step5_kv_cache")
+  family_args+=(--gqa-kv-cache "$step5_kv_cache" --swa-kv-cache "$step5_swa_kv")
   # Pool-first EXL3 onboarding uses whole layers on one RTX or TP2 halves on
   # two. FP8 supports TP2 onboarding; NVFP4 is deprecated. Select auto, all or N.
   local_layers="$(get RTX_EXPERT_LAYERS auto)"
@@ -2657,7 +2657,9 @@ audio_encoder_hash=""
     [[ "$speculator" != dflash2 ]] || plan_draft_args+=(--draft-kv-cache "$muse_draft_kv")
   fi
   if [[ "$family" == glm5 || "$family" == glm5_flash || "$family" == mimo_v2 ]]; then
-    [[ "$checkpoint_family" == mistral_large4 ]] || plan_draft_args+=(--draft-kv-cache "$draft_kv_cache")
+    if [[ "$checkpoint_family" != mistral_large4 ]]; then
+      plan_draft_args+=(--draft-kv-cache "$draft_kv_cache")
+    fi
   fi
   [[ "$family" != glm5 && "$family" != glm5_flash ]] || plan_draft_args+=(--mla-kv-cache "$glm_mla_kv")
   if [[ "$family" == glm5 ]]; then
@@ -2754,7 +2756,9 @@ audio_encoder_hash=""
       printf '%s=%s\n' "SPARK_${rank}_HOST" "$(get "SPARK_${rank}_HOST")"
     done
     # ML4's mtp_dspark ring is an MLA drafter: the plan resolves its DRAFT_KV_CACHE here.
-    [[ "$checkpoint_family" != mistral_large4 ]] || printf 'DRAFT_KV_CACHE=%s\n' "$draft_kv_cache"
+    if [[ "$checkpoint_family" == mistral_large4 ]]; then
+      printf 'DRAFT_KV_CACHE=%s\n' "$draft_kv_cache"
+    fi
     [[ "$family" != deepseek_v4 ]] || printf 'TP2_DSPARK_EXPERTS=%s\n' "$TP2_DSPARK_EXPERTS")"
   plan_config="$plan_config_dir/plan-$(printf '%s\n' "$plan_config_text" | sha256sum | cut -c1-16).config"
   printf '%s\n' "$plan_config_text" >"$plan_config.tmp.$$" && mv "$plan_config.tmp.$$" "$plan_config"

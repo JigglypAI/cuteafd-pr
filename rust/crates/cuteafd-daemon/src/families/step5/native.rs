@@ -338,3 +338,81 @@ mod push_tests {
         Ok(())
     }
 }
+
+
+/// The exported selected-GQA program's physical record selector. CSA permits
+/// asymmetric K/V planes. SWA remains a windowed ring and may not use i4.
+pub(super) fn selected_gqa_name(heads: usize, swa: bool,
+    format: cuteafd_core::GqaPlaneServingLayout) -> Option<String> {
+    use cuteafd_core::GqaPlaneServingLayout::*;
+    let prefix = match (heads, swa) { (64, _) => "step5", (32, true) => "step52", _ => return None };
+    let suffix = match format {
+        Bf16 => "", Fp8 => "_fp8", I8 => "_kv_i8",
+        I8I4 if !swa => "_kv_i8_i4", I4 if !swa => "_kv_i4",
+        _ => return None,
+    };
+    Some(format!("{prefix}_{}{}",
+        if swa { "swa_attention" } else { "csa_attention" }, suffix))
+}
+
+/// The same selected attention pointer ABI serves each storage format.
+/// Validate both K and V physical strides (integer strides address bytes,
+/// BF16 addresses elements, and integer head axis is encoded in its record).
+pub(super) fn validate_selected_gqa_geometry(g: &serde_json::Value, heads: usize,
+    swa: bool, format: cuteafd_core::GqaPlaneServingLayout) -> anyhow::Result<()> {
+    use cuteafd_core::GqaPlaneServingLayout;
+    ensure!(selected_gqa_name(heads, swa, format).is_some(), "Step-5 selected GQA format/heads");
+    let groups = heads / 16;
+    let [key, value] = format.plane_record_bytes(groups, 192);
+    let integer = format.integer().is_some();
+    let stride = |bytes| if format == GqaPlaneServingLayout::Bf16 { bytes / 2 } else { bytes };
+    let head_stride = if integer { 0 } else { 192 };
+    let k = stride(key);
+    let v = stride(value);
+    ensure!(g["query_heads"] == heads && g["kv_heads"] == groups
+        && g["page_rows"] == 64 && g["head_dim"] == 192
+        && g["selection_width"] == if swa { 512 } else { 4104 }
+        && g["selection_groups"] == if swa { 1 } else { groups }
+        && g["kv_format"] == format.label() && g["record_bytes"] == key
+        && (!integer || g["value_record_bytes"] == value)
+        && g["key_strides"] == serde_json::json!([64*k, k, head_stride])
+        && g["value_strides"] == serde_json::json!([64*v, v, head_stride]),
+        "Step-5 selected GQA physical geometry differs from retained layout");
+    Ok(())
+}
+
+#[cfg(test)]
+mod kv_program_tests {
+    use super::*;
+    use cuteafd_core::GqaPlaneServingLayout::*;
+
+    #[test]
+    fn exact_selected_gqa_names_keep_legacy_and_native_records_distinct() {
+        for (format, suffix) in [(Bf16, ""), (Fp8, "_fp8"), (I8, "_kv_i8"),
+            (I8I4, "_kv_i8_i4"), (I4, "_kv_i4")] {
+            assert_eq!(selected_gqa_name(64, false, format).unwrap(),
+                format!("step5_csa_attention{suffix}"));
+            for (heads, prefix) in [(32, "step52"), (64, "step5")] {
+                let swa = selected_gqa_name(heads, true, format);
+                if matches!(format, I4 | I8I4) { assert!(swa.is_none()); }
+                else { assert_eq!(swa.unwrap(), format!("{prefix}_swa_attention{suffix}")); }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_selected_reader_requires_v_stride_and_record_bytes() {
+        // These fields are the exported selected_paged_gqa geometry, with
+        // independently evaluated physical record sizes (not model outputs).
+        let [key, value] = I8I4.plane_record_bytes(4, 192);
+        let mut geometry = serde_json::json!({
+            "query_heads":64,"kv_heads":4,"head_dim":192,"page_rows":64,
+            "selection_width":4104,"selection_groups":4,"kv_format":"i8:i4",
+            "record_bytes":key,"value_record_bytes":value,
+            "key_strides":[64*key,key,0],"value_strides":[64*value,value,0]
+        });
+        validate_selected_gqa_geometry(&geometry, 64, false, I8I4).unwrap();
+        geometry["value_strides"] = geometry["key_strides"].clone();
+        assert!(validate_selected_gqa_geometry(&geometry, 64, false, I8I4).is_err());
+    }
+}

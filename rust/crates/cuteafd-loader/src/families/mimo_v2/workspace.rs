@@ -72,7 +72,7 @@ impl MimoWorkspaceOptions {
     /// All slots borrow the same arena: the next widen follows every
     /// earlier attention read on that stream. Decode/BF16 keep private dummies.
     pub fn shares_prefill_kv_wide(self) -> bool {
-        !self.decode && (match self.kv_cache.full { MimoKvLayout::I8 | MimoKvLayout::Fp8 => true, MimoKvLayout::Bf16 => false })
+        !self.decode && self.kv_cache.record_layout(MimoAttention::Full).full_prefill_wide()
     }
 }
 
@@ -220,14 +220,14 @@ impl MimoWorkspaceLayout {
             )?,
             delta: bytes("MiMo layer delta", &[live, h, 2])?,
             kv_step: bytes("MiMo KV step", &[t, record])?,
-            kv_wide: if options.decode || (match options.kv_cache.full { MimoKvLayout::Bf16 => true, MimoKvLayout::I8 | MimoKvLayout::Fp8 => false }) {
+            kv_wide: if options.decode || !options.kv_cache.record_layout(MimoAttention::Full).full_prefill_wide() {
                 256
             } else {
                 bytes(
                     "MiMo prefill BF16 KV shadow",
                     &[
                         options.max_context,
-                        attention.record_bytes(MimoAttention::Full, MimoKvFormats { full: MimoKvLayout::Bf16, sliding: MimoKvLayout::Bf16 }) as u64,
+                        attention.record_bytes(MimoAttention::Full, MimoKvFormats::legacy(MimoKvLayout::Bf16, MimoKvLayout::Bf16)) as u64,
                     ],
                 )?
             },
@@ -299,6 +299,20 @@ mod tests {
             native_scratch_bytes: 16 << 20,
             head_workspace_bytes: 32 << 20,
         }
+    }
+
+    #[test]
+    fn native_mimo_prefill_has_no_shared_bf16_shadow() {
+        use cuteafd_core::{GqaRowIntKvLayout, MimoServingKvLayout::Integer};
+        let cfg = MimoV2Config::from_hf(&mimo_pro_config()).unwrap();
+        let legacy = MimoWorkspaceOptions { rows: 64, decode: false, ..options() };
+        let mixed = MimoWorkspaceOptions { kv_cache: MimoKvFormats {
+            full: Integer(GqaRowIntKvLayout::I8I4), sliding: legacy.kv_cache.sliding,
+        }, ..legacy };
+        assert!(legacy.shares_prefill_kv_wide());
+        assert!(!mixed.shares_prefill_kv_wide());
+        assert!(MimoWorkspaceLayout::new(&cfg, legacy).unwrap().kv_wide > 256);
+        assert_eq!(MimoWorkspaceLayout::new(&cfg, mixed).unwrap().kv_wide, 256);
     }
 
     #[test]
@@ -451,7 +465,7 @@ mod tests {
         let cfg = MimoV2Config::from_hf(&mimo_pro_config()).unwrap();
         for ranks in [1, 2] {
             for rank in 0..ranks {
-                for kv_cache in [MimoKvFormats { full: MimoKvLayout::Bf16, sliding: MimoKvLayout::Bf16 }, MimoKvFormats::default()] {
+                for kv_cache in [MimoKvFormats::legacy(MimoKvLayout::Bf16, MimoKvLayout::Bf16), MimoKvFormats::default()] {
                     let before_options = MimoWorkspaceOptions {
                         lead: rank == 0, with_head: false, spark: rank == 0,
                         kv_cache, prefill_output: MimoPrefillOutput::LastRow,
@@ -473,7 +487,7 @@ mod tests {
                     let mut costs = shared.workspace_reservations("first", &after, after_options).unwrap();
                     costs.extend(shared.workspace_reservations("second", &after, after_options).unwrap());
                     costs.extend(shared.reservation());
-                    if (match kv_cache.full { MimoKvLayout::I8 | MimoKvLayout::Fp8 => true, MimoKvLayout::Bf16 => false }) {
+                    if kv_cache.record_layout(MimoAttention::Full).full_prefill_wide() {
                         assert_eq!(costs.iter().filter(|r| r.name == "state.prefill_kv_wide").count(), 1);
                         assert!(!costs.iter().any(|r| r.name == "first.kv_wide" || r.name == "second.kv_wide"));
                     }
@@ -561,7 +575,7 @@ mod tests {
         let prefill = MimoWorkspaceLayout::new(
             &cfg,
             MimoWorkspaceOptions {
-                kv_cache: MimoKvFormats { full: MimoKvLayout::Bf16, sliding: MimoKvLayout::Bf16 },
+                kv_cache: MimoKvFormats::legacy(MimoKvLayout::Bf16, MimoKvLayout::Bf16),
                 ..options()
             },
         )
@@ -614,7 +628,7 @@ mod tests {
         owner.workspace_reservations("prefill", &layout, opts).unwrap();
         assert!(owner.workspace_reservations("lane", &changed, changed_opts).is_err());
         assert_eq!(owner.reservation().unwrap().bytes, layout.kv_wide);
-        let opts = MimoWorkspaceOptions { kv_cache: MimoKvFormats { full: MimoKvLayout::Bf16, sliding: MimoKvLayout::Bf16 }, ..opts };
+        let opts = MimoWorkspaceOptions { kv_cache: MimoKvFormats::legacy(MimoKvLayout::Bf16, MimoKvLayout::Bf16), ..opts };
         let bf16 = MimoWorkspaceLayout::new(&cfg, opts).unwrap();
         let mut owner = MimoPrefillKvShadowPlan::default();
         for name in ["prefill", "lane"] {

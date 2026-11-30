@@ -49,8 +49,8 @@ pub(crate) struct EngineArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
     pub decode_lanes: u8,
     /// `DRAFT_KV_CACHE`: shared GQA drafter-ring storage (independent of weight precision).
-    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
-    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
+    pub draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
     /// Checkpoint snapshot (XiaomiMiMo/MiMo-V2-Flash).
     #[arg(long)]
     pub snapshot: PathBuf,
@@ -84,7 +84,7 @@ pub(crate) struct EngineArgs {
     /// FP32 scale `amax / 127` per 32 dims of each head's key and value: 0.56x the
     /// bytes of BF16) or bf16.
     #[arg(long = "gqa-kv-cache", default_value = "i8", value_parser = parse_full_kv)]
-    pub kv_cache: cuteafd_core::MimoKvLayout,
+    pub kv_cache: cuteafd_core::MimoServingKvLayout,
     /// `SWA_KV_CACHE`: sliding-attention and native-MTP ring format, independent of full KV.
     #[arg(long, default_value = "i8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::MimoKvLayout>)]
     pub swa_kv_cache: cuteafd_core::MimoKvLayout,
@@ -430,7 +430,7 @@ mod draft_storage_tests {
 
     #[test]
     fn context_slots_do_not_widen_the_admitted_draft_batch() {
-        use cuteafd_core::GqaPlaneKvLayout;
+        use cuteafd_core::WindowedPlaneKvLayout as GqaPlaneKvLayout;
         for (format, kv_cache) in [("bf16", GqaPlaneKvLayout::Bf16), ("fp8", GqaPlaneKvLayout::Fp8)] {
             let args = args(&["--draft-representation", "fp8-only", "--draft-context-slots", "20",
                 "--draft-sequences", "16", "--draft-kv-cache", format]);
@@ -697,19 +697,21 @@ mod source_format_tests {
         use cuteafd_core::MimoKvLayout;
         let args = Command::try_parse_from(["mimo", "--snapshot", "/missing", "--native-lib", "/missing.so"])
             .unwrap().engine;
-        assert_eq!(args.kv_formats(), MimoKvFormats { full: MimoKvLayout::I8, sliding: MimoKvLayout::I8 });
         assert_eq!(args.kv_formats(), MimoKvFormats::default());
         for (full, full_format) in [("bf16", MimoKvLayout::Bf16), ("i8", MimoKvLayout::I8), ("i8:i8", MimoKvLayout::I8)] {
             for (swa, sliding) in [("bf16", MimoKvLayout::Bf16), ("i8", MimoKvLayout::I8), ("fp8", MimoKvLayout::Fp8)] {
                 let args = Command::try_parse_from(["mimo", "--snapshot", "/missing", "--native-lib", "/missing.so",
                     "--gqa-kv-cache", full, "--swa-kv-cache", swa]).unwrap().engine;
-                assert_eq!(args.kv_formats(), MimoKvFormats { full: full_format, sliding });
+                assert_eq!(args.kv_formats(), MimoKvFormats::legacy(full_format, sliding));
             }
         }
-        // No full-attention FP8 programs, no i4 or split K:V layout, and `int8` is not a spelling.
+        // Candidate full records require qualification. Invalid pairs and spellings always fail.
         let parse = |flag: &str, value: &str| Command::try_parse_from(["mimo", "--snapshot", "/missing",
             "--native-lib", "/missing.so", flag, value]);
-        for value in ["fp8", "int8", "i4", "i8:bf16", "unknown"] { assert!(parse("--gqa-kv-cache", value).is_err(), "{value}"); }
+        for value in ["fp8", "i8:i4", "i4"] {
+            assert_eq!(parse("--gqa-kv-cache", value).is_ok(), cuteafd_core::K3_P3C_KV_SERVING, "{value}");
+        }
+        for value in ["int8", "i8:bf16", "unknown"] { assert!(parse("--gqa-kv-cache", value).is_err(), "{value}"); }
         for value in ["int8", "i4", "i8:i8", "unknown"] { assert!(parse("--swa-kv-cache", value).is_err(), "{value}"); }
         assert!(parse("--kv-cache", "i8").is_err());
     }
@@ -816,22 +818,21 @@ mod source_format_tests {
 impl EngineArgs {
     fn kv_formats(&self) -> cuteafd_loader::families::mimo_v2::MimoKvFormats {
         cuteafd_loader::families::mimo_v2::MimoKvFormats {
-            full: self.kv_cache, sliding: self.swa_kv_cache,
+            full: self.kv_cache, sliding: self.swa_kv_cache.into(),
         }
     }
 }
 
-/// `GQA_KV_CACHE` on MiMo: full-attention records are i8 or bf16 (no full-attention FP8 programs).
-pub(crate) fn full_kv_layout(layout: cuteafd_core::MimoKvLayout) -> Result<cuteafd_core::MimoKvLayout, String> {
-    use cuteafd_core::MimoKvLayout;
-    match layout {
-        MimoKvLayout::I8 | MimoKvLayout::Bf16 => Ok(layout),
-        MimoKvLayout::Fp8 => Err("MiMo full-attention KV cache is i8 or bf16 (no full-attention fp8 programs)".into()),
-    }
+fn parse_draft_kv(value: &str) -> Result<cuteafd_core::WindowedPlaneKvLayout, cuteafd_core::KvFormatError> {
+    cuteafd_core::require_p3c_kv_serving("mimo_v2", &Default::default(), Some(value))?;
+    value.parse()
 }
 
-fn parse_full_kv(value: &str) -> Result<cuteafd_core::MimoKvLayout, String> {
-    full_kv_layout(value.parse().map_err(|error: cuteafd_core::KvFormatError| error.to_string())?)
+fn parse_full_kv(value: &str) -> Result<cuteafd_core::MimoServingKvLayout, cuteafd_core::KvFormatError> {
+    let format = value.parse()?;
+    let set = cuteafd_core::KvFormatSet { gqa: Some(format), ..Default::default() };
+    cuteafd_core::require_p3c_kv_serving("mimo_v2", &set, None)?;
+    cuteafd_core::MimoServingKvLayout::full(format)
 }
 
 #[derive(Debug, clap::Args)]
@@ -1178,7 +1179,7 @@ impl Opened {
                 let selected = cuteafd_core::coordinator_programs::CoordinatorPrograms {
                     family, split_family: Some(split_cfg.program_family()?),
                 };
-                programs.load_matching(|name| selected.contains(name))?;
+                programs.load_matching(|name| selected.contains(name) && args.kv_formats().program_enabled(name))?;
                 crate::shared::inventory::preload_native_modules(&self.library)?;
                 let after = self.library.cuda_memory_info()?.0;
                 let module_bytes = before.saturating_sub(after) as u64;
@@ -1376,7 +1377,7 @@ impl Opened {
                     .map(|_| self.cfg.record_bytes(MimoAttention::Full, kv)).sum();
                 let ring_bytes: usize = self.cfg.attention.iter().take(layers).filter(|a| **a == MimoAttention::Sliding)
                     .map(|_| self.cfg.record_bytes(MimoAttention::Sliding, kv) * engine::RING_ROWS).sum();
-                tracing::info!(gqa_kv_cache = %args.kv_cache, swa_kv_cache = %args.swa_kv_cache, pool_tokens = pages * engine::PAGE_ROWS,
+                tracing::info!(gqa_kv_cache = %args.kv_cache.label(), swa_kv_cache = %args.swa_kv_cache, pool_tokens = pages * engine::PAGE_ROWS,
                     bytes_per_token = per_token, tokens_per_gib = (1usize << 30) / per_token.max(1),
                     ring_mib_per_sequence = format!("{:.2}", ring_bytes as f64 / (1u64 << 20) as f64), "MiMo KV records");
             }

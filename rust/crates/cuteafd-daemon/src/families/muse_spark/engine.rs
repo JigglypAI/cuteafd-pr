@@ -12,7 +12,7 @@ use cuteafd_loader::families::muse_spark::lane::StepTables;
 use crate::shared::{memory::device::Device, rope::{RotaryTables, Table}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::Programs;
-use cuteafd_loader::families::muse_spark::{cache::MuseCacheLayout, lane::LanePlanes, MuseSparkConfig};
+use cuteafd_loader::families::muse_spark::{lane::LanePlanes, MuseSparkConfig};
 use cuteafd_loader::placement::{families::muse_spark::{self as shared, AdmittedMuse}, Placement};
 use std::{ffi::c_void, rc::Rc};
 
@@ -139,15 +139,15 @@ impl<'a> RankResources<'a> {
         ensure!(built.projections[rank].native_head.as_ref() == expected_head,
             "Muse native head ownership differs from admission");
         // Programs before any allocation: a missing export refuses here.
-        let bound = device.run(|| RankPrograms::bind(programs, ranks, built.kv_cache))?;
+        let bound = device.run(|| RankPrograms::bind_with_formats(programs, ranks, built.cache.full_format, built.cache.sliding_format))?;
         let core = CorePrograms::load(programs, device, built.projections.get(rank).context("Muse rank projections")?)?;
         let layers = load_rank(device, cfg, checkpoint, &built.layouts, rank, arena)?;
-        let kv = RankKv::allocate(device, cfg, &MuseCacheLayout::with_format(cfg, ranks, built.kv_cache)?, placement, rank, slots)?;
+        let kv = RankKv::allocate(device, cfg, &built.cache, placement, rank, slots)?;
         let plan = shared::rope_tables(cfg, context)?;
         let recipe = *plan.recipes.first().context("Muse rotary plan has no recipe")?;
         let rotary = RotaryTables::load(device, programs, plan, "muse_", u64::MAX, &[])?;
         let rope = rotary.get(recipe)?;
-        let lane = Lane::allocate(device, &LanePlanes::with_format(cfg, ranks, unit_rows, waves, built.kv_cache)?)?;
+        let lane = Lane::allocate(device, &LanePlanes::with_sliding_format(cfg, ranks, unit_rows, waves, built.cache.sliding_format)?)?;
         let tp2 = (ranks == 2).then(|| -> Result<Tp2Ops<'a>> {
             Ok(Tp2Ops { narrow: library.f32_bf16_narrow()? })
         }).transpose()?;
