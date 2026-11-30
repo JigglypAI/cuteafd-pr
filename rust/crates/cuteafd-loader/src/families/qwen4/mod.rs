@@ -270,20 +270,40 @@ mod native_record_tests {
                 "qwen4_sparse_gqa_kv_i8_i4_mbogus", "qwen4_sparse_gqa_kv_i8_i4_m064",
                 "qwen4_sparse_gqa_kv_i8_i4_m32", "qwen4_sparse_gqa_kv_i8_i4_m256"][..]),
         ] {
-            for name in names { check(name, raw); }
+            for name in names {
+                assert!(cuteafd_ffi::qwen4::integer_record_name(name).unwrap_err().to_string().contains(name));
+                check(name, raw);
+                let mut extra = raw.clone();
+                extra["name"] = (*name).into();
+                let mut corrupt = manifest.clone();
+                corrupt["programs"].as_array_mut().unwrap().push(extra);
+                let error = validate_integer_target_records(Some(&corrupt), Layout::I8I4, 64).unwrap_err();
+                assert!(error.to_string().contains(name), "{error}");
+            }
             let name = raw["name"].as_str().unwrap();
-            for field in ["capacity_rows", "max_rows", "params", "geometry_route", "params_route"] {
+            for field in ["capacity_rows", "max_rows", "params", "params_format", "geometry_format",
+                "geometry_route", "params_route"] {
                 let mut changed = raw.clone();
                 match field {
                     "capacity_rows" => changed["capacity_rows"] = 32.into(),
                     "max_rows" => changed["geometry"]["max_rows"] = 32.into(),
                     "params" => changed["params"]["max_rows"] = 32.into(),
+                    "params_format" => changed["params"]["kv_format"] = "i4".into(),
+                    "geometry_format" => changed["geometry"]["kv_format"] = "i4".into(),
                     "geometry_route" => changed["geometry"]["route"] = "prefill".into(),
                     _ => changed["params"]["route"] = "prefill".into(),
                 }
                 check(name, &changed);
             }
         }
+        let mut too_small = writer.clone();
+        for key in ["geometry", "params"] { too_small[key]["max_rows"] = 256.into(); }
+        too_small["capacity_rows"] = 256.into();
+        check(writer["name"].as_str().unwrap(), &too_small);
+        let mut wrong_prefill = entries.iter().find(|entry| entry["geometry"]["route"] == "prefill").unwrap().clone();
+        wrong_prefill["geometry"]["route"] = "decode".into();
+        wrong_prefill["params"]["route"] = "decode".into();
+        check(wrong_prefill["name"].as_str().unwrap(), &wrong_prefill);
         for name in ["qwen4_attn_post", "qwen4_sparse_gqa_m64", "qwen4_attn_post_kv_fp8",
             "qwen4_sparse_gqa_kv_fp8_m4096", "qwen4_sparse_gqa_kv_fp8_m32", "qwen35_attn_post_kv_other"] {
             assert!(cuteafd_ffi::qwen4::integer_record_name(name)?.is_none(), "{name}");
