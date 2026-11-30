@@ -118,6 +118,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -294,57 +295,154 @@ def golden_args(family, args, sparks=False):
     return [SUBCOMMANDS[family], *args]
 
 
-def core_view_arg(args):
-    view = None
+EXPERT_LAYERS_REQUIRED_FAMILIES = frozenset({'step5', 'kimi'})
+WORKER_OWNED_FLAGS = frozenset({'--snapshot', '--native-lib', '--rank', '--world', '--device-budget-bytes', '--listen'})
+PLACEHOLDERS = ('snapshot', 'hub', 'out', 'fixtures', 'peers', 'expert_layers')
+PLACEHOLDER_TOKEN = re.compile(r'(?<!\$)\{([A-Za-z_][A-Za-z0-9_.-]*)\}')
+
+
+def option_value(args, target_flag):
+    """Extract a single option value (`--flag VALUE` or `--flag=VALUE`), rejecting duplicates or missing operands."""
+    found = None
     for i, arg in enumerate(args):
         flag, sep, value = arg.partition('=')
-        if flag != '--core-view':
+        if flag != target_flag:
             continue
-        if view is not None:
-            raise ValueError('--core-view supplied more than once')
-        view = value if sep else (args[i + 1] if i + 1 < len(args) else '')
-        if not view or view.startswith('--'):
-            raise ValueError('--core-view requires a value')
-    return view
+        if found is not None:
+            raise ValueError(f'{target_flag} supplied more than once')
+        found = value if sep else (args[i + 1] if i + 1 < len(args) else '')
+        if not found or found.startswith('--'):
+            raise ValueError(f'{target_flag} requires a value')
+    return found
+
+
+def has_flag(args, target_flag):
+    return any(a == target_flag or a.startswith(target_flag + '=') for a in args)
+
+
+def core_view_arg(args):
+    return option_value(args, '--core-view')
+
+
+def coordinator_core_view(state, arm):
+    """Return (explicit_view, effective_view) matching Clap precedence: CLI, env, then original."""
+    key = 'CUTEAFD_CORE_VIEW'
+    view = core_view_arg(run_args(state, arm)) if state['mode'] == 'golden' else None
+    if view is None and key in arm['env']:
+        view = substitute([arm['env'][key]], state['snapshot_container'], **placeholder_values(state))[0]
+    return view, (view if view is not None else 'original')
 
 
 def worker_core_view_args(state, name, arm):
     """Match the coordinator's Clap precedence: CLI, environment, then original."""
     sparks = state['sparks']
     key = 'CUTEAFD_CORE_VIEW'
-    view = core_view_arg(run_args(state, arm)) if state['mode'] == 'golden' else None
-    if view is None and key in arm['env']:
-        view = substitute([arm['env'][key]], state['snapshot_container'], **placeholder_values(state))[0]
-    worker_arg = core_view_arg(sparks['args'])
+    view, expected = coordinator_core_view(state, arm)
+    worker_args = sparks.get('resolved_args', sparks['args'])
+    worker_arg = core_view_arg(worker_args)
     # Arbitrary commands/tests may select their view internally; without an
     # explicit coordinator selection, leave their worker settings alone.
     if view is None and state['mode'] != 'golden':
         return []
-    expected = view if view is not None else 'original'
-    worker_env = {**sparks['env'], **sparks['arm_env'][name]}.get(key)
+    worker_env = sparks.get('resolved_env', {}).get(name, {**sparks['env'], **sparks['arm_env'][name]}).get(key)
     for source, actual in (('--worker-arg --core-view', worker_arg), ('worker ' + key, worker_env)):
         if actual is not None and actual != expected:
             raise ValueError(f'arm {name}: {source}={actual!r} disagrees with coordinator core view {expected!r}')
     return ['--core-view', view] if view is not None and worker_arg is None else []
 
 
-PLACEHOLDERS = ('snapshot', 'hub', 'out', 'fixtures', 'peers', 'expert_layers')
-
-
 def substitute(args, snapshot, out=OUT, **values):
-    """Replace {snapshot}, {hub}, {out}, {fixtures}, {peers} and {expert_layers}."""
+    """Replace {snapshot}, {hub}, {out}, {fixtures}, {peers} and {expert_layers}.
+    Refuses any unknown or unsubstituted {placeholder} token fail-closed."""
     table = {'snapshot': snapshot, 'hub': HUB, 'out': out, **values}
+    valid = ', '.join('{' + key + '}' for key in PLACEHOLDERS)
+    missing_hint = {'fixtures': '--fixtures', 'expert_layers': '--expert-layers'}
     result = []
-    for arg in args:
-        for key in PLACEHOLDERS:
-            token = '{' + key + '}'
-            if token in arg:
-                if table.get(key) is None:
-                    raise ValueError(f'{token} in {arg!r} has no value in this run '
-                                     f'({"--fixtures" if key == "fixtures" else "--spark-hosts"})')
-                arg = arg.replace(token, table[key])
-        result.append(arg)
+    for orig in args:
+        def _replace(match, _orig=orig):
+            key = match.group(1)
+            if key not in PLACEHOLDERS:
+                raise ValueError(f'unknown placeholder {match.group(0)!r} in {_orig!r} (valid placeholders: {valid})')
+            if table.get(key) is None:
+                hint = missing_hint.get(key, '--spark-hosts')
+                raise ValueError(f'{{{key}}} in {_orig!r} has no value in this run ({hint})')
+            return table[key]
+
+        result.append(PLACEHOLDER_TOKEN.sub(_replace, orig))
     return result
+
+
+def validate_golden_arm_args(state, name, arm):
+    """Validate per-arm golden arguments, resolved --snapshot, and compact core-view manifest."""
+    raw_arm_args = arm.get('args', [])
+    if raw_arm_args:
+        for i, arg in enumerate(raw_arm_args):
+            flag, sep, value = arg.partition('=')
+            if flag in ('--native-lib', '--manifest'):
+                raise ValueError(f'arm {name}: {flag} comes from the slot; drop it from --arm-arg')
+            if flag == '--peers' or flag.startswith('--sparks'):
+                value = value if sep else (raw_arm_args[i + 1] if i + 1 < len(raw_arm_args) else '')
+                if not state.get('sparks'):
+                    raise ValueError(f'arm {name}: Spark peers come from --spark-hosts')
+                if flag != '--peers' or value != '{peers}':
+                    raise ValueError(f'arm {name}: with --spark-hosts pass the workers as `--peers {{peers}}`')
+            if flag in WRITERS:
+                target = value if sep else (raw_arm_args[i + 1] if i + 1 < len(raw_arm_args) else '')
+                if not target.startswith('{out}'):
+                    raise ValueError(f'arm {name}: {flag}: write outputs under the arm directory ({flag} {{out}}/NAME)')
+    argv = run_args(state, arm)
+    snap_val = option_value(argv[1:], '--snapshot')
+    if snap_val is not None:
+        snap_path = Path(snap_val)
+        if not (snap_path.is_dir() and (snap_path / 'config.json').is_file()):
+            raise ValueError(f'arm {name}: --snapshot {snap_val!r} is not a checkpoint directory with config.json')
+        if state.get('sparks') and snap_path.resolve() != Path(state['snapshot']).resolve():
+            raise ValueError(f"arm {name}: --snapshot {snap_val!r} disagrees with Spark worker --model snapshot "
+                             f"{state['snapshot_container']!r}")
+        target_snapshot = snap_path
+    else:
+        target_snapshot = Path(state['snapshot'])
+    _, effective_view = coordinator_core_view(state, arm)
+    if effective_view != 'original' and not (target_snapshot / 'cuteafd-mc.json').is_file():
+        raise ValueError(f'arm {name}: CORE_VIEW={effective_view} requires {target_snapshot}/cuteafd-mc.json; '
+                         'no compact view exists in a plain checkpoint')
+
+
+def validate_spark_consistency(state, name, arm):
+    """Validate required Spark/family settings and coordinator-vs-worker agreement before locks."""
+    sparks = state['sparks']
+    worker_args = sparks.get('resolved_args', sparks['args'])
+    for arg in worker_args:
+        flag = arg.partition('=')[0]
+        if flag in WORKER_OWNED_FLAGS:
+            raise ValueError(f'arm {name}: --worker-arg {flag} conflicts with golden-run managed worker launch flags')
+    worker_env = sparks.get('resolved_env', {}).get(name, {**sparks['env'], **sparks['arm_env'][name]})
+    coord_env = {k: substitute([v], state['snapshot_container'], **placeholder_values(state))[0]
+                 for k, v in arm['env'].items()}
+    layers_key = 'CUTEAFD_GOLDEN_EXPERT_LAYERS'
+    expected_layers = sparks['layers'] or None
+    for source, raw in (('arm ' + layers_key, coord_env.get(layers_key)), ('worker ' + layers_key, worker_env.get(layers_key))):
+        if raw is None:
+            continue
+        parsed = parse_layers(raw)
+        if expected_layers is not None and parsed != expected_layers:
+            raise ValueError(f"arm {name}: {source}={raw!r} disagrees with --expert-layers "
+                             f"{','.join(map(str, expected_layers))!r}")
+        expected_layers = parsed
+    if state['mode'] == 'golden':
+        argv = run_args(state, arm)[1:]
+        family = state['family']
+        if family in EXPERT_LAYERS_REQUIRED_FAMILIES:
+            exempt = (family == 'step5' and has_flag(argv, '--dump-layer0')) or (
+                family == 'kimi' and has_flag(argv, '--skip-routed-experts'))
+            if not exempt and not expected_layers:
+                raise ValueError(f'arm {name}: {family}-golden with --spark-hosts requires --expert-layers '
+                                 '(e.g. --expert-layers 3-90)')
+        coord_exlr8 = option_value(argv, '--exlr8-prefill-activations')
+        worker_exlr8 = option_value(worker_args, '--exlr8-prefill-activations')
+        if coord_exlr8 is not None and worker_exlr8 is not None and coord_exlr8 != worker_exlr8:
+            raise ValueError(f'arm {name}: --worker-arg --exlr8-prefill-activations={worker_exlr8!r} disagrees with '
+                             f'coordinator --exlr8-prefill-activations={coord_exlr8!r}')
 
 
 def placeholder_values(state):
@@ -647,13 +745,17 @@ def worker_command(state, arm, rank, record):
         cmd += ['--memory', str(sparks['memory']), '--memory-swap', str(sparks['memory'])]
     for source, target in mounts:
         cmd += ['-v', f'{source}:{target}:ro']
+    resolved_worker_env = sparks.get('resolved_env', {}).get(arm)
+    if resolved_worker_env is None:
+        resolved_worker_env = {**sparks['env'], **sparks.get('arm_env', {}).get(arm, {})}
+    resolved_worker_args = sparks.get('resolved_args', sparks['args'])
     env = {'PATH': f'{SLOT_BIN}:/usr/local/sbin:/usr/local/bin:/usr/local/cuda/bin:/usr/sbin:/usr/bin:/sbin:/bin',
            'PYTHONPATH': '/source/third_party/sparkinfer', 'CUTEAFD_NATIVE_LIB': f'{SLOT_LIB}/libcuteafd_native.so',
            # As the coordinator gets it: workers resolve installed programs and packages from it.
            'CUTEAFD_PROGRAM_MANIFEST': f'{SLOT_SHARE}/PROGRAMS.json',
            'RUST_LOG': 'info', 'HF_HOME': namespace_root() + '/hf-home',
-           **{k: os.environ[k] for k in ('CUTEAFD_PUSH_SOCKET',) if os.environ.get(k)}, **{k: os.environ[k] for k in RDMA_ENV if os.environ.get(k)}, **sparks['env'],
-           **sparks.get('arm_env', {}).get(arm, {})}
+           **{k: os.environ[k] for k in ('CUTEAFD_PUSH_SOCKET',) if os.environ.get(k)}, **{k: os.environ[k] for k in RDMA_ENV if os.environ.get(k)},
+           **resolved_worker_env}
     for key, value in env.items():
         cmd += ['-e', f'{key}={value}']
     # Bounded by itself: a killed driver still frees the Spark after the run's budget.
@@ -661,7 +763,7 @@ def worker_command(state, arm, rank, record):
     cmd += ['--entrypoint', 'timeout', record['image_id'], '--kill-after=30', str(lifetime), ENTRYPOINT,
             'cuteafd', 'expertd-native', '--snapshot', snapshot, '--native-lib', f'{SLOT_LIB}/libcuteafd_native.so',
             '--rank', str(rank), '--world', str(len(sparks['hosts'])), '--device-budget-bytes', str(sparks['budget']),
-            '--listen', f"0.0.0.0:{sparks['port']}", *sparks['args'], *sparks['core_view_args'][arm]]
+            '--listen', f"0.0.0.0:{sparks['port']}", *resolved_worker_args, *sparks['core_view_args'][arm]]
     return cmd
 
 
@@ -1281,10 +1383,39 @@ def validate_golden_cli(state, arm, text):
         if rows is not None and state['family'] == 'v41' and rows < 256:
             raise ValueError(f'{flag}: V4.1 prefill unit cap must equal its live rows (at least 256)')
     waves = number('--prefill-waves')
-    if waves == 0 and defaults.get('--prefill-waves') == '0':
-        return
-    if waves is not None and not 1 <= waves <= 4:
-        raise ValueError('--prefill-waves must be in 1..4')
+    if not (waves == 0 and defaults.get('--prefill-waves') == '0'):
+        if waves is not None and not 1 <= waves <= 4:
+            raise ValueError('--prefill-waves must be in 1..4')
+    return any('--check-headers' in action.option_strings for action in parser._actions)
+
+
+def check_sealed_headers(state, name, arm, slot):
+    """Run the sealed golden subcommand with --check-headers inside the sealed image:
+    CPU-only (--network none, zero GPUs, zero workers, read-only mounts, ephemeral /out).
+    Fails closed if the check fails or cannot run."""
+    golden = list(run_args(state, arm))
+    if not has_flag(golden[1:], '--check-headers'):
+        golden.append('--check-headers')
+    mounts = coordinator_mounts(state, slot, packages=None, fixtures_writable=False)
+    env = coordinator_env(state, arm, slot, packages=None)
+    identity = state.get('serving_args') or ['--user', f'{os.getuid()}:{os.getgid()}']
+    with tempfile.TemporaryDirectory(prefix=f'golden-check-headers-{name}-') as scratch_out:
+        cmd = ['docker', 'run', '--rm', '--init', '--network', 'none', *identity,
+               '--security-opt', f"seccomp={REPO / 'docker/seccomp-code-bench.json'}"]
+        for source, target in mounts:
+            cmd += ['-v', f'{source}:{target}:ro']
+        cmd += ['-v', f'{scratch_out}:{OUT}']
+        for key, value in env.items():
+            cmd += ['-e', f'{key}={value}']
+        cmd += ['--entrypoint', '/usr/bin/timeout', slot['image_id'], '120', ENTRYPOINT, 'cuteafd', *golden]
+        try:
+            result = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=150)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError(f'arm {name}: CPU-only --check-headers preflight could not run: {error}') from None
+        if result.returncode != 0:
+            lines = [line.strip() for line in (result.stderr or result.stdout or '').splitlines() if line.strip()]
+            detail = lines[-1] if lines else f'exit {result.returncode}'
+            raise ValueError(f'arm {name}: CPU-only --check-headers preflight failed (exit {result.returncode}): {detail}')
 
 
 def preflight(state, arms, at_grant=True):
@@ -1297,7 +1428,9 @@ def preflight(state, arms, at_grant=True):
         verify_sparkinfer(slot)
         slot['image_record'] = image_record(slot['image_id'])
         if state['mode'] == 'golden':
-            validate_golden_cli(state, arm, sealed_help(slot, state['golden'][0]))
+            supports_check_headers = validate_golden_cli(state, arm, sealed_help(slot, state['golden'][0]))
+            if supports_check_headers:
+                check_sealed_headers(state, name, arm, slot)
         if container_exists(container_name(state['task'], name)):
             raise ValueError(f"container {container_name(state['task'], name)} already exists "
                              '(a previous run of this task left it; inspect and docker rm it)')
@@ -1340,10 +1473,9 @@ def serving_args():
     return out.decode().rstrip('\0').split('\0')
 
 
-def docker_command(state, name, arm, slot, out_dir, golden, packages=None):
+def coordinator_mounts(state, slot, packages=None, *, fixtures_writable=False):
     root = Path(slot['root'])
     art = root / 'workspace/.cuteafd-wip'
-    gpus = state['gpus']
     mode = state['mode']
     mounts = [(str(art / 'cuteafd'), f'{SLOT_BIN}/cuteafd'),
               (str(art / 'libcuteafd_native.so'), f'{SLOT_LIB}/libcuteafd_native.so')]
@@ -1365,28 +1497,15 @@ def docker_command(state, name, arm, slot, out_dir, golden, packages=None):
         mounts.append((str(root / 'workspace'), SOURCE))
     if mode == 'native-test':
         mounts.append((state['native_test'], f"{TEST_DIR}/{Path(state['native_test']).name}"))
-    if state.get('fixtures') and not state.get('fixtures_writable'):
+    if state.get('fixtures') and not fixtures_writable and Path(state['fixtures']).exists():
         mounts.append((state['fixtures'], state['fixtures']))
     if packages is not None:
         mounts.append((str(packages), SPARK_PACKAGES))
-    cmd = ['docker', 'run', '--rm', '--init', '--name', container_name(state['task'], name),
-           '--label', f"cuteafd.golden-run={state['task']}/{name}",
-           *state['serving_args'], *cards.cdi_gpu_args(gpus), '--ipc', 'host',
-           '--ulimit', 'memlock=-1:-1',
-           # The serving coordinator's profile (run-family.sh): mapped Engram/PLE
-           # tables gather through io_uring instead of the mmap fallback.
-           '--security-opt', f"seccomp={REPO / 'docker/seccomp-code-bench.json'}"]
-    if state.get('memory'):  # cap the coordinator container's host memory, swap equally
-        cmd += ['--memory', str(state['memory']), '--memory-swap', str(state['memory'])]
-    if state.get('sparks') or state.get('rdma'):
-        cmd += ['--network', 'host', '--device=/dev/infiniband']
-    for source, target in mounts:
-        cmd += ['-v', f'{source}:{target}:ro']
-    cmd += ['-v', f'{out_dir}:{OUT}']
-    if state.get('fixtures_writable'):
-        cmd += ['-v', f"{state['fixtures']}:{state['fixtures']}"]
-    if mode != 'golden':
-        cmd += ['-w', SOURCE]
+    return mounts
+
+
+def coordinator_env(state, arm, slot, packages=None):
+    mode = state['mode']
     # The sealed program manifest in every mode: family goldens read it from the
     # environment as well as from --manifest.
     env = {'PATH': f'{SLOT_BIN}:/usr/local/sbin:/usr/local/bin:/usr/local/cuda/bin:/usr/sbin:/usr/bin:/sbin:/bin',
@@ -1411,14 +1530,39 @@ def docker_command(state, name, arm, slot, out_dir, golden, packages=None):
         if packages is not None:
             env['CUTEAFD_GOLDEN_SPARK_PACKAGES'] = SPARK_PACKAGES
         env.update({k: os.environ[k] for k in RDMA_ENV if os.environ.get(k)})
-    if state.get('sparks'):
-        env['CUTEAFD_SPARK_ADMISSION_TIMEOUT_SECONDS'] = str(state['sparks']['ready_timeout'])
+        env['CUTEAFD_SPARK_ADMISSION_TIMEOUT_SECONDS'] = str(sparks['ready_timeout'])
     values = placeholder_values(state)
     for key, value in arm['env'].items():
         env[key] = substitute([value], state['snapshot_container'], **values)[0]
     # Metadata always describes the sealed image actually launched, not a caller override.
     env['CUTEAFD_REFERENCE_IMAGE'] = slot['image_id']
     env['CUTEAFD_REFERENCE_IMAGE_SHA256'] = slot['image_id']
+    return env
+
+
+def docker_command(state, name, arm, slot, out_dir, golden, packages=None):
+    gpus = state['gpus']
+    mode = state['mode']
+    mounts = coordinator_mounts(state, slot, packages=packages, fixtures_writable=bool(state.get('fixtures_writable')))
+    cmd = ['docker', 'run', '--rm', '--init', '--name', container_name(state['task'], name),
+           '--label', f"cuteafd.golden-run={state['task']}/{name}",
+           *state['serving_args'], *cards.cdi_gpu_args(gpus), '--ipc', 'host',
+           '--ulimit', 'memlock=-1:-1',
+           # The serving coordinator's profile (run-family.sh): mapped Engram/PLE
+           # tables gather through io_uring instead of the mmap fallback.
+           '--security-opt', f"seccomp={REPO / 'docker/seccomp-code-bench.json'}"]
+    if state.get('memory'):  # cap the coordinator container's host memory, swap equally
+        cmd += ['--memory', str(state['memory']), '--memory-swap', str(state['memory'])]
+    if state.get('sparks') or state.get('rdma'):
+        cmd += ['--network', 'host', '--device=/dev/infiniband']
+    for source, target in mounts:
+        cmd += ['-v', f'{source}:{target}:ro']
+    cmd += ['-v', f'{out_dir}:{OUT}']
+    if state.get('fixtures_writable'):
+        cmd += ['-v', f"{state['fixtures']}:{state['fixtures']}"]
+    if mode != 'golden':
+        cmd += ['-w', SOURCE]
+    env = coordinator_env(state, arm, slot, packages=packages)
     for key, value in env.items():
         cmd += ['-e', f'{key}={value}']
     # The container first proves it sees its GPUs (a systemd daemon-reload on the
@@ -1976,13 +2120,25 @@ def build_state(args, arms):
                  rdma=bool(args.rdma))
     state['locks'] = locks_for(state['gpus'], sparks['hosts'] if sparks else ())
     state['vocab'] = args.vocab or (vocab_size(snapshot) if args.compare_logits else None)
+    values = placeholder_values(state)
     for arm in arms.values():
         run_args(state, arm)  # every placeholder resolves, per arm
     for arm in arms.values():
         for value in arm['env'].values():
-            substitute([value], container_path, **placeholder_values(state))
+            substitute([value], container_path, **values)
     if sparks:
+        sparks['resolved_args'] = substitute(sparks['args'], container_path, **values)
+        sparks['resolved_env'] = {
+            name: {k: substitute([v], container_path, **values)[0]
+                   for k, v in {**sparks['env'], **sparks['arm_env'][name]}.items()}
+            for name in arms
+        }
         sparks['core_view_args'] = {name: worker_core_view_args(state, name, arm) for name, arm in arms.items()}
+        for name, arm in arms.items():
+            validate_spark_consistency(state, name, arm)
+    if mode == 'golden':
+        for name, arm in arms.items():
+            validate_golden_arm_args(state, name, arm)
     return state
 
 
@@ -2115,8 +2271,8 @@ def main(argv=None):
         if state.get('sm121'):
             state['slots'] = preflight_sm121(state, arms)
         else:
-            state['slots'] = preflight(state, arms, at_grant=False)
             state['serving_args'] = serving_args()
+            state['slots'] = preflight(state, arms, at_grant=False)
         if not args.preflight_at_grant:
             hwlock.check_preflight(args.preflight, args.preflight_timeout)
     except (ValueError, OSError, subprocess.SubprocessError, hwlock.PreflightFailed) as error:

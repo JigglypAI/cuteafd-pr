@@ -1395,6 +1395,9 @@ fn run(args: GoldenArgs) -> Result<()> {
     ensure!(!args.prefix_state || (args.nll && args.last_layer == 91),
         "Step-5 prefix state check requires the complete target");
     let layout = Step5CacheLayout::new(&cfg, 1, rows as u64, 0, rows as u64, rows as u64, args.kv_cache)?;
+    let intake = cuteafd_loader::placement::SparkIntakeCandidates::from_setting(
+        &std::env::var("CUTEAFD_SPARK_INTAKE").unwrap_or_else(|_| "auto".into()),
+    )?;
     if args.check_headers {
         println!("Step-5 headers/reference validated: rows={rows} layers=0..{} TP{}; no CUDA or numerical qualification", args.last_layer, args.peers.len());
         return Ok(());
@@ -1440,7 +1443,7 @@ fn run(args: GoldenArgs) -> Result<()> {
         args.last_layer + 1, rows, args.nll)?;
     let head_plan = args.nll.then(|| HeadPlan::prepare(&programs, &checkpoint, rows)).transpose()?;
     let head_bytes = head_plan.as_ref().map(HeadPlan::cold_workspace_bytes).transpose()?.unwrap_or(0);
-    use cuteafd_loader::placement::{PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates,
+    use cuteafd_loader::placement::{PreparedSparkLink, SparkEndpointOwners,
         planner::{Lifetime, Location}};
     let config = TcpTransportConfig::default();
     let link_layout = PreparedSparkLink::endpoint("step5.golden.spark", 0,
@@ -1448,8 +1451,7 @@ fn run(args: GoldenArgs) -> Result<()> {
             endpoint: SparkEndpoint { ring_depth: None, capacity: rows as u32,
                 ingress: format.ingress(), partial_reply_bytes: None },
             rings: spark_rings(config.max_frame_bytes)? },
-        1, true, true, SparkIntakeCandidates::from_setting(
-            &std::env::var("CUTEAFD_SPARK_INTAKE").unwrap_or_else(|_| "auto".into()))?,
+        1, true, true, intake,
         cuteafd_core::SparkReplyFormat::Bf16, Lifetime::TARGET)?;
     // Charge only physical device backings; endpoint rings and wave controls
     // are pinned host owners. The existing landing probe selects a candidate.
@@ -2303,5 +2305,77 @@ mod tests {
         let drop_step = prod[..settle].rfind("drop(step);").expect("settle after drop(step)");
         let read_after = prod[settle..].find("let now = counters(*id, cycle)?;").expect("settle before counters");
         assert!(drop_step < settle && read_after > 0);
+    }
+
+    #[test]
+    fn split_graph_oracle_validates_nonzero_graph_reserve_before_check_headers() -> Result<()> {
+        use cuteafd_loader::placement::graph_reserve;
+
+        // Without a layout-derived reserve or explicit override, rank 0 fails closed.
+        let err = graph_oracle_policies_with(2, |rank| {
+            graph_reserve::resolve(None, rank, false, 0, 0)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("explicit nonzero graph reserve on rank 0"), "{err}");
+
+        // Setting only rank 0 still fails closed on rank 1.
+        let err = graph_oracle_policies_with(2, |rank| {
+            graph_reserve::resolve(Some("gpu0=1GB"), rank, false, 0, 0)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("explicit nonzero graph reserve on rank 1"), "{err}");
+
+        // Explicit nonzero reserve covering both ranks resolves cleanly CPU-only.
+        let explicit = graph_oracle_policies_with(2, |rank| {
+            graph_reserve::resolve(Some("1GB"), rank, false, 0, 0)
+        })?;
+        assert_eq!(explicit[0].bytes, 1_000_000_000);
+        assert_eq!(explicit[1].bytes, 1_000_000_000);
+
+        // Contract check: split_run resolves Step5GraphLayout and validates graph_oracle_policies
+        // before the --check-headers early return, and run() validates CUTEAFD_SPARK_INTAKE
+        // before its --check-headers early return.
+        let source = include_str!("golden.rs");
+        let split_fn = source
+            .split("fn split_run(")
+            .nth(1)
+            .expect("split_run")
+            .split("\n}\n")
+            .next()
+            .expect("split_run body");
+        let layout_pos = split_fn
+            .find("Step5GraphLayout::resolve(")
+            .expect("Step5GraphLayout::resolve call");
+        let policy_pos = split_fn
+            .find("graph_oracle_policies(graph_layout, 2)")
+            .expect("graph_oracle_policies call");
+        let headers_pos = split_fn
+            .find("if args.check_headers")
+            .expect("split_run check_headers early return");
+        assert!(
+            layout_pos < policy_pos && policy_pos < headers_pos,
+            "Step5GraphLayout and graph_oracle_policies must run before --check-headers returns"
+        );
+
+        let run_fn = source
+            .split("fn run(args: GoldenArgs)")
+            .nth(1)
+            .expect("run")
+            .split("\n}\n")
+            .next()
+            .expect("run body");
+        let intake_pos = run_fn
+            .find("SparkIntakeCandidates::from_setting(")
+            .expect("SparkIntakeCandidates::from_setting call");
+        let run_headers_pos = run_fn
+            .find("if args.check_headers")
+            .expect("run check_headers early return");
+        assert!(
+            intake_pos < run_headers_pos,
+            "CUTEAFD_SPARK_INTAKE must be validated before --check-headers returns"
+        );
+        Ok(())
     }
 }

@@ -99,6 +99,12 @@ if args[:2] == ['rm', '-f']:
     names.pop(find(args[2]), None); save(); sys.exit(0)
 if args[:1] == ['run'] and args[-1:] == ['--help']:
     print(os.environ['STUB_GOLDEN_HELP']); sys.exit(0)
+if args[:1] == ['run'] and '--check-headers' in args:
+    if os.environ.get('STUB_CHECK_HEADERS_CAPTURE'):
+        Path(os.environ['STUB_CHECK_HEADERS_CAPTURE']).write_text(json.dumps(args))
+    if os.environ.get('STUB_CHECK_HEADERS_ERR'):
+        print(os.environ['STUB_CHECK_HEADERS_ERR'], file=sys.stderr)
+    sys.exit(int(os.environ.get('STUB_CHECK_HEADERS_EXIT', '0')))
 if args[:1] == ['run']:
     name = args[args.index('--name') + 1]
     labels = {}
@@ -192,7 +198,12 @@ def docker_calls(env):
 
 
 def runs(env):
-    return [c for c in docker_calls(env) if c[:1] == ['run'] and c[-1:] != ['--help']]
+    return [c for c in docker_calls(env)
+            if c[:1] == ['run'] and c[-1:] != ['--help'] and '--check-headers' not in c]
+
+
+def header_checks(env):
+    return [c for c in docker_calls(env) if c[:1] == ['run'] and '--check-headers' in c]
 
 
 BASE = ['--task', 'gr', '--family', 'glm', '--model', 'org/model']
@@ -1044,7 +1055,8 @@ def test_dry_run_reports_locks_without_argv_and_takes_nothing(spark_env, monkeyp
 
 def family_spark_argv(env, *options, golden_args=()):
     return SPARK_BASE + ['--model', 'org/model', '--arm', 'a=i1:s1', '--gpus', '1',
-                         '--config', str(env['config']), '--spark-hosts', 'dodo', '--worker-poll', '0.05',
+                         '--config', str(env['config']), '--spark-hosts', 'dodo', '--expert-layers', '3',
+                         '--worker-poll', '0.05',
                          *options, '--', '--snapshot', '{snapshot}', '--peers', '{peers}', *golden_args]
 
 
@@ -1058,6 +1070,8 @@ def family_spark_argv(env, *options, golden_args=()):
     ([], [], None),
 ])
 def test_worker_core_view_argv(spark_env, options, golden_args, expected):
+    if expected is not None:
+        (spark_env['tmp'] / 'hub/models--org--model/snapshots/rev1/cuteafd-mc.json').write_text('{}')
     assert golden.main(family_spark_argv(spark_env, *options, golden_args=golden_args)) == 0
     command = next(shlex.split(c) for _, c in ssh_calls(spark_env) if 'expertd-native' in c)
     view_options = [a for a in command if a == '--core-view' or a.startswith('--core-view=')]
@@ -1070,6 +1084,7 @@ def test_worker_core_view_argv(spark_env, options, golden_args, expected):
 
 
 def test_core_view_per_arm(spark_env, capsys):
+    (spark_env['tmp'] / 'hub/models--org--model/snapshots/rev1/cuteafd-mc.json').write_text('{}')
     argv = family_spark_argv(spark_env, '--arm', 'b=i1:s1', '--env', 'CUTEAFD_CORE_VIEW=k8-compact',
                              '--arm-env', 'b:CUTEAFD_CORE_VIEW=k6-compact', '--dry-run')
     assert golden.main(argv) == 0
@@ -1867,3 +1882,231 @@ def test_a_partial_enclosing_hold_is_refused_before_any_ticket(env, monkeypatch,
     assert golden.main(BASE + ['--arm', 'a=i1:s1', '--gpus', '0,1'] + GOLDEN) == 2
     assert 'rerun under hwlock.py --locks gpu0,gpu1' in capsys.readouterr().err
     assert not taken and not runs(env)
+
+
+STEP5_CHECK_HEADERS_HELP = """Usage: cuteafd step5-golden --snapshot <SNAPSHOT>
+Options:
+      --snapshot <SNAPSHOT>
+      --device <DEVICE> [default: 0]
+      --split-device <SPLIT_DEVICE>
+      --peers <PEERS>
+      --core-view <CORE_VIEW> [default: original]
+      --graph-oracle
+      --nll
+      --last-layer <LAST_LAYER> [default: 87]
+      --dump-layer0 <DUMP_LAYER0>
+      --check-headers
+"""
+
+
+@pytest.mark.parametrize('extra_opts,golden_tail,bad_token', [
+    ([], ['--snapshot', '{model}', '--peers', '{peers}'], '{model}'),
+    ([], ['--snapshot={model}', '--peers', '{peers}'], '{model}'),
+    (['--arm-arg=a:--trace={unknown_var}'], ['--snapshot', '{snapshot}', '--peers', '{peers}'], '{unknown_var}'),
+    (['--env', 'FOO={model}'], ['--snapshot', '{snapshot}', '--peers', '{peers}'], '{model}'),
+    (['--arm-env', 'a:BAR={MODEL}'], ['--snapshot', '{snapshot}', '--peers', '{peers}'], '{MODEL}'),
+    (['--worker-arg=--exl3-schedule={model}'], ['--snapshot', '{snapshot}', '--peers', '{peers}'], '{model}'),
+    (['--worker-env', 'WVAR={model}'], ['--snapshot', '{snapshot}', '--peers', '{peers}'], '{model}'),
+    (['--arm-worker-env', 'a:WVAR={bad-key}'], ['--snapshot', '{snapshot}', '--peers', '{peers}'], '{bad-key}'),
+])
+def test_unknown_placeholder_refused_before_locks_or_workers(spark_env, monkeypatch, capsys,
+                                                             extra_opts, golden_tail, bad_token):
+    taken = []
+    monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
+    argv = SPARK_BASE + ['--model', 'org/model', '--arm', 'a=i1:s1', '--gpus', '1',
+                         '--config', str(spark_env['config']), '--spark-hosts', 'dodo',
+                         '--expert-layers', '3', '--dry-run', *extra_opts, '--', *golden_tail]
+    assert golden.main(argv) == 2
+    err = capsys.readouterr().err
+    assert f'unknown placeholder {bad_token!r}' in err
+    assert '{snapshot}' in err
+    assert not taken and not runs(spark_env) and not ssh_calls(spark_env) and not docker_calls(spark_env)
+
+
+@pytest.mark.parametrize('extra_opts,command_tail', [
+    ([], ['bash', '-c', 'echo ${HOME}']),
+    ([], ['find', '/tmp', '-exec', 'echo', '{}', '+']),
+    ([], ['python3', '-c', 'd={}']),
+    (['--env', 'JSON_CFG={}', '--arm-env', 'a:SHELL_REF=${HOME}'], ['bash', '-c', 'echo ${HOME} {}']),
+])
+def test_shell_and_python_brace_syntax_passes_placeholder_check(env, monkeypatch, capsys,
+                                                                extra_opts, command_tail):
+    write_slot(env['home'], 'i1')
+    taken = []
+    monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
+    argv = BASE + ['--arm', 'a=i1:s1', '--gpus', '1', '--command', '--dry-run',
+                   *extra_opts, '--', *command_tail]
+    rc = golden.main(argv)
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert 'golden-run: preflight pass' in out.out
+    assert not taken and not runs(env)
+    assert golden.substitute(['--x=${HOME}', '{}', '{snapshot}'], '/s') == ['--x=${HOME}', '{}', '/s']
+
+
+@pytest.mark.parametrize('options,extra_golden', [
+    ([], ['--core-view', 'k8-compact']),
+    (['--env', 'CUTEAFD_CORE_VIEW=k6-compact'], []),
+    (['--arm-arg=a:--core-view=fp8-compact'], []),
+])
+def test_compact_core_view_without_mc_manifest_refused_before_locks(spark_env, monkeypatch, capsys,
+                                                                    options, extra_golden):
+    taken = []
+    monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
+    argv = family_spark_argv(spark_env, *options, '--dry-run', golden_args=extra_golden)
+    assert golden.main(argv) == 2
+    err = capsys.readouterr().err
+    assert 'cuteafd-mc.json' in err and 'plain checkpoint' in err
+    assert not taken and not runs(spark_env) and not ssh_calls(spark_env) and not docker_calls(spark_env)
+
+
+def test_missing_snapshot_dir_in_golden_args_refused_before_locks(env, monkeypatch, capsys):
+    write_slot(env['home'], 'i1')
+    taken = []
+    monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
+    missing = env['tmp'] / 'does-not-exist'
+    argv = BASE + ['--arm', 'a=i1:s1', '--gpus', '1', '--dry-run', '--',
+                   '--snapshot', str(missing), '--device', '0']
+    assert golden.main(argv) == 2
+    assert 'is not a checkpoint directory with config.json' in capsys.readouterr().err
+    assert not taken and not runs(env) and not docker_calls(env)
+
+
+@pytest.mark.parametrize('family,exempt_flag', [
+    ('step5', '--dump-layer0={out}/l0'),
+    ('kimi', '--skip-routed-experts'),
+])
+def test_missing_expert_layers_refused_for_step5_and_kimi_sparks(spark_env, monkeypatch, capsys, family, exempt_flag):
+    taken = []
+    monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
+    base = ['--task', 'gr', '--family', family, '--model', 'org/model', '--arm', 'a=i1:s1', '--gpus', '1',
+            '--config', str(spark_env['config']), '--spark-hosts', 'dodo', '--dry-run', '--',
+            '--snapshot', '{snapshot}', '--peers', '{peers}']
+    assert golden.main(base) == 2
+    assert f'{family}-golden with --spark-hosts requires --expert-layers' in capsys.readouterr().err
+    assert not taken and not runs(spark_env) and not ssh_calls(spark_env) and not docker_calls(spark_env)
+
+    # Exempt diagnostic modes (layer0 / skip-routed-experts) pass without --expert-layers.
+    monkeypatch.setenv('STUB_GOLDEN_HELP', STEP5_CHECK_HEADERS_HELP + '      --skip-routed-experts\n')
+    assert golden.main(base + [exempt_flag]) == 0
+    assert not taken and not runs(spark_env)
+
+
+@pytest.mark.parametrize('extra_opts,golden_extra,match', [
+    (['--env', 'CUTEAFD_GOLDEN_EXPERT_LAYERS=4'], [], 'disagrees with --expert-layers'),
+    (['--worker-env', 'CUTEAFD_GOLDEN_EXPERT_LAYERS=4'], [], 'disagrees with --expert-layers'),
+    (['--worker-arg=--snapshot=/wrong'], [], 'conflicts with golden-run managed worker launch flags'),
+    (['--worker-arg=--world=2'], [], 'conflicts with golden-run managed worker launch flags'),
+    (['--worker-arg=--rank=1'], [], 'conflicts with golden-run managed worker launch flags'),
+    (['--worker-arg=--listen=0.0.0.0:9999'], [], 'conflicts with golden-run managed worker launch flags'),
+    (['--worker-arg=--exlr8-prefill-activations=a8'], ['--exlr8-prefill-activations=a16'],
+     'disagrees with coordinator --exlr8-prefill-activations'),
+])
+def test_coordinator_worker_mismatches_refused_before_locks(spark_env, monkeypatch, capsys,
+                                                            extra_opts, golden_extra, match):
+    taken = []
+    monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
+    argv = family_spark_argv(spark_env, *extra_opts, '--dry-run', golden_args=golden_extra)
+    assert golden.main(argv) == 2
+    assert match in capsys.readouterr().err
+    assert not taken and not runs(spark_env) and not ssh_calls(spark_env) and not docker_calls(spark_env)
+
+
+def test_coordinator_snapshot_disagreeing_with_worker_model_refused(spark_env, monkeypatch, capsys):
+    other = spark_env['tmp'] / 'other-snap'
+    other.mkdir()
+    (other / 'config.json').write_text(json.dumps({'vocab_size': 8}))
+    taken = []
+    monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
+    argv = SPARK_BASE + ['--model', 'org/model', '--arm', 'a=i1:s1', '--gpus', '1',
+                         '--config', str(spark_env['config']), '--spark-hosts', 'dodo',
+                         '--expert-layers', '3', '--dry-run', '--',
+                         '--snapshot', str(other), '--peers', '{peers}']
+    assert golden.main(argv) == 2
+    assert 'disagrees with Spark worker --model snapshot' in capsys.readouterr().err
+    assert not taken and not runs(spark_env) and not ssh_calls(spark_env)
+
+
+def test_resolved_worker_placeholders_reach_worker_launch_command(spark_env):
+    argv = family_spark_argv(spark_env, '--worker-env', 'EXPERT_HINT={expert_layers}')
+    assert golden.main(argv) == 0
+    command = next(shlex.split(c) for _, c in ssh_calls(spark_env) if 'expertd-native' in c)
+    assert 'EXPERT_HINT=3' in command
+    assert not any('{expert_layers}' in tok for tok in command)
+
+
+def test_cpu_only_check_headers_preflight_runs_with_exact_env_and_zero_gpus(spark_env, monkeypatch):
+    capture = spark_env['tmp'] / 'check-headers-argv.json'
+    monkeypatch.setenv('STUB_GOLDEN_HELP', STEP5_CHECK_HEADERS_HELP)
+    monkeypatch.setenv('STUB_CHECK_HEADERS_CAPTURE', str(capture))
+    taken = []
+    monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
+    argv = family_spark_argv(
+        spark_env,
+        '--gpus', '0,1',
+        '--env', 'CUTEAFD_GPU_GRAPH_RESERVE=1GB',
+        '--dry-run',
+        golden_args=['--split-device', '1', '--graph-oracle', '--last-layer', '91'],
+    )
+    assert golden.main(argv) == 0
+    assert not taken and not runs(spark_env)
+    assert not any(c[:2] == ['run', '-d'] for c in docker_calls(spark_env))
+    assert not (spark_env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden').exists()
+
+    checks = header_checks(spark_env)
+    assert len(checks) == 1
+    cmd = json.loads(capture.read_text())
+    assert '--gpus' not in cmd and not any(a.startswith('nvidia.com/gpu') for a in cmd)
+    assert '--device' not in cmd and '--device=/dev/infiniband' not in cmd
+    assert cmd[cmd.index('--network') + 1] == 'none'
+    assert IMAGE in cmd
+    env_map = dict(cmd[i + 1].split('=', 1) for i, a in enumerate(cmd) if a == '-e')
+    assert env_map['CUTEAFD_GPU_GRAPH_RESERVE'] == '1GB'
+    assert env_map['CUTEAFD_GOLDEN_EXPERT_LAYERS'] == '3'
+    assert env_map['CUTEAFD_GOLDEN_PEERS'] == f'10.9.0.1:{golden.DEFAULT_EXPERT_PORT}'
+    assert env_map['CUTEAFD_PROGRAM_MANIFEST'] == '/opt/cuteafd/share/PROGRAMS.json'
+    assert env_map['CUTEAFD_NATIVE_LIB'] == '/opt/cuteafd/lib/libcuteafd_native.so'
+    tail = cmd[cmd.index('cuteafd'):]
+    assert tail[:2] == ['cuteafd', 'step5-golden']
+    assert '--graph-oracle' in tail and '--split-device' in tail and '--check-headers' in tail
+    assert f'10.9.0.1:{golden.DEFAULT_EXPERT_PORT}' in tail
+
+
+def test_check_headers_failure_refuses_run_before_locks_or_workers(spark_env, monkeypatch, capsys):
+    monkeypatch.setenv('STUB_GOLDEN_HELP', STEP5_CHECK_HEADERS_HELP)
+    monkeypatch.setenv('STUB_CHECK_HEADERS_EXIT', '1')
+    monkeypatch.setenv('STUB_CHECK_HEADERS_ERR',
+                       'Error: Step-5 graph oracle requires explicit nonzero graph reserve on rank 0')
+    taken = []
+    monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
+    argv = family_spark_argv(
+        spark_env,
+        '--gpus', '0,1',
+        golden_args=['--split-device', '1', '--graph-oracle', '--last-layer', '91'],
+    )
+    assert golden.main(argv) == 2
+    err = capsys.readouterr().err
+    assert 'CPU-only --check-headers preflight failed (exit 1)' in err
+    assert 'explicit nonzero graph reserve on rank 0' in err
+    assert not taken and not runs(spark_env)
+    assert not any('expertd-native' in c for _, c in ssh_calls(spark_env))
+    assert not (spark_env['home'] / 'Developer/cuteafd/peerswarm.state/caches/builds/gr/golden').exists()
+
+
+def test_check_headers_unavailable_fails_closed_before_locks_or_workers(spark_env, monkeypatch, capsys):
+    monkeypatch.setenv('STUB_GOLDEN_HELP', STEP5_CHECK_HEADERS_HELP)
+    real_run = golden.subprocess.run
+
+    def timeout_on_check_headers(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and '--check-headers' in cmd:
+            raise subprocess.TimeoutExpired(cmd, 150)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(golden.subprocess, 'run', timeout_on_check_headers)
+    taken = []
+    monkeypatch.setattr(golden.hwlock, 'hold', lambda *a, **k: taken.append(a))
+    argv = family_spark_argv(spark_env, '--gpus', '0,1', golden_args=['--split-device', '1', '--graph-oracle'])
+    assert golden.main(argv) == 2
+    assert 'CPU-only --check-headers preflight could not run' in capsys.readouterr().err
+    assert not taken and not runs(spark_env)
+    assert not any('expertd-native' in c for _, c in ssh_calls(spark_env))
