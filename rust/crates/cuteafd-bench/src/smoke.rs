@@ -2303,9 +2303,8 @@ mod tests {
             return;
         }
         let elsewhere = tempfile::tempdir().unwrap();
-        let name = std::thread::current().name().unwrap().to_string();
-        let mut child = Command::new(std::env::current_exe().unwrap());
-        child.args(["--exact", &name, "--nocapture"]).env(CHILD, "1");
+        let mut child = rerun_test("cache_overrides_cannot_move_the_lock_directory");
+        child.env(CHILD, "1");
         for key in ["CUTEAFD_CACHE_ROOT", "PEERSWARM_CACHES", "CUTEAFD_BUILD_ROOT", "PEERSWARM_ROOT"] {
             child.env(key, elsewhere.path());
         }
@@ -2314,6 +2313,73 @@ mod tests {
         // `1 passed`: a name that matched nothing would also exit 0.
         assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// This test binary running only the named test of this module. The thread name
+    /// is no substitute: with one test thread libtest runs tests on `main`.
+    fn rerun_test(name: &str) -> Command {
+        let module = module_path!().split_once("::").unwrap().1;
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", &format!("{module}::{name}"), "--nocapture"]);
+        child
+    }
+
+    #[test]
+    fn take_locks_only_in_the_fixed_directory_under_cache_overrides() {
+        const CHILD: &str = "CUTEAFD_TEST_LOCK_TAKE_CHILD";
+        const OVERRIDES: [&str; 4] = ["CUTEAFD_CACHE_ROOT", "PEERSWARM_CACHES", "CUTEAFD_BUILD_ROOT", "PEERSWARM_ROOT"];
+        if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+            // Before any lock: both the fixed directory and every override are inside
+            // the private tree, so even a wrong lock directory cannot be the real one.
+            let home = root.join("home");
+            let dir = home.join("Developer/cuteafd/peerswarm.state/caches");
+            assert_eq!(std::env::var_os("HOME"), Some(home.clone().into_os_string()));
+            assert_eq!(flock_dir(), dir);
+            for key in OVERRIDES {
+                assert!(PathBuf::from(std::env::var_os(key).unwrap()).starts_with(&root));
+            }
+            let parent = parent_locks();
+            assert!(parent.is_empty(), "inherited locks: {parent:?}");
+            let mut locks = Locks::default(); // no PeerSwarm backend: the file locks
+            assert!(locks.ps.is_none());
+            for (name, wait) in [("rhea.lock", false), ("moa.lock", true)] {
+                assert!(locks.take(&[name], wait, &|| None).unwrap());
+                let path = dir.join(name);
+                assert!(path.is_file(), "take({name}, wait={wait}) did not lock in {}", dir.display());
+                let other = File::options().append(true).open(&path).unwrap();
+                assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "{name} is not held");
+                assert_eq!(dir.join("hwq").is_dir(), wait, "only a waiting take queues a ticket");
+                locks.release(&[name]);
+                assert!(other.try_lock().is_ok(), "{name} was not released");
+            }
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (home, tmp) = (root.path().join("home"), root.path().join("tmp"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&tmp).unwrap();
+        let mut child = rerun_test("take_locks_only_in_the_fixed_directory_under_cache_overrides");
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(|k| k.starts_with("CUTEAFD_") || k.starts_with("PEERSWARM_")) {
+                child.env_remove(key);
+            }
+        }
+        child.env("HOME", &home).env("TMPDIR", &tmp).env(CHILD, root.path());
+        for key in OVERRIDES {
+            let dir = root.path().join(key);
+            std::fs::create_dir(&dir).unwrap();
+            child.env(key, dir);
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr));
+        for empty in OVERRIDES.iter().map(|key| root.path().join(key)).chain([tmp]) {
+            assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0, "{} was used", empty.display());
+        }
+        let path = root.path().to_path_buf();
+        root.close().unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
