@@ -2522,6 +2522,9 @@ def build_worklist(args, props):
     """Build the deterministic manifest header and program worklist for args/props."""
     if getattr(args, "p3c_k3_kv", False):
         require_p3c_k3_kv()
+    if getattr(args, "p3d_k3_kv", False):
+        from export_b12x_p3d_k3 import require_p3d_k3
+        require_p3d_k3()
     import torch
     from b12x.integration.cuteafd import (
         FLASH, GLM53, GLM53_FLASH, MIMO_V2_FLASH, MIMO_V26_FLASH, MIMO_V26_PRO, PRO, QWEN35_9B, QWEN38_27B, QWEN38_FLASH_NEXT,
@@ -3013,6 +3016,9 @@ def build_worklist(args, props):
                 fp32_partials=flash and params["route"] == "decode",
                 plan_capacity_rows=params.get("plan_capacity_rows"), precision="bf16")
         work.append((family, f"{suffix}_bf16", op, {**params, "attention_precision": "bf16"}, compile_))
+    if getattr(args, "p3d_k3_kv", False):
+        from export_b12x_p3d_k3 import programs as p3d_programs
+        work += p3d_programs(geometries, args.decode_rows, args.prefill_rows)
     return manifest, work
 
 
@@ -3184,6 +3190,8 @@ def parse_args(argv=None):
     parser.add_argument("--only", help="comma-separated stem suffixes (diagnostics)")
     parser.add_argument("--p3c-k3-kv", action="store_true",
                         help="append candidate K3 MiMo/Step-5/Muse KV exports after pin assembly")
+    parser.add_argument("--p3d-k3-kv", action="store_true",
+                        help="append candidate K3 Qwen/Inkling/MiniMax target KV exports after pin assembly")
     parser.add_argument("--context-split-only", action="store_true",
                         help="export K1 primitives for flash/pro/glm/glmf/kimik3, no engine wiring")
     parser.add_argument("--context-split", choices=("off", "on", "only"), default="off",
