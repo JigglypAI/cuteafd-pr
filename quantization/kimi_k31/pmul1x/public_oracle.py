@@ -38,9 +38,11 @@ def public_source(root, relative):
         modules[name] = imported
 
     def trusted_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if level or name not in modules:
+        if level or name.partition(".")[0] not in modules:
             raise ImportError(f"unapproved public EXLR8 import {name}")
-        return modules[name]
+        # PyTorch imports torch.storage from its tensor constructor. Preserve
+        # Python package/fromlist semantics for verified top-level dependencies.
+        return builtins.__import__(name, globals, locals, fromlist, level)
 
     name = "_cuteafd_exlr8_" + Path(relative).stem
     module = ModuleType(name)
