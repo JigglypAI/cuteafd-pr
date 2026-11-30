@@ -22,8 +22,7 @@ class Geometry:
     o_groups: int = 8
 
     def kv_record_bytes(self, fmt):
-        if (fmt not in ("bf16", "fp8", "i8", "i8:i4", "i4")
-                or (self.name in ("qwen35", "qwen38") and fmt not in ("bf16", "fp8"))):
+        if fmt not in ("bf16", "fp8", "i8", "i8:i4", "i4"):
             raise ValueError(fmt)
         return self.kv_heads * self.head_dim
 
@@ -54,6 +53,9 @@ def modules(monkeypatch):
     def qwen_sparse(g, *, max_rows, kv_format, route):
         return (g.name, max_rows, kv_format, route)
 
+    def dense_reader(g, *, max_rows, max_splits, kv_format):
+        return (g.name, max_rows, max_splits, kv_format)
+
     def inkling_attn(g, *, kind, route, max_rows, kv_format):
         return (g.name, g.heads, g.kv_heads, kind, route, max_rows, kv_format)
 
@@ -78,7 +80,8 @@ def modules(monkeypatch):
     c.qwen4_attention = stub(prefix + ".qwen4_attention",
                              compile_qwen4_attn_post_aot=qwen_post,
                              compile_qwen4_sparse_gqa_aot=qwen_sparse)
-    c.qwen_dense = stub(prefix + ".qwen_dense")
+    c.qwen_dense = stub(prefix + ".qwen_dense", compile_qwen_dense_post_aot=qwen_post,
+                        compile_qwen_dense_full_gqa_aot=dense_reader)
     for name in (
         "qwen4", "qwen4_gdn", "inkling2_convolution", "inkling2_clip",
         "inkling2_residual", "inkling2_router", "inkling2_loop_controller",
@@ -92,6 +95,7 @@ def modules(monkeypatch):
     stub(prefix + ".inkling2_glue", compile_inkling2_kv_pack_aot=inkling_pack)
     stub(prefix + ".minimax", compile_minimax_kv_pack_aot=minimax_pack)
     stub(prefix + ".minimax_attention", compile_minimax_attention_aot=minimax_attention)
+    stub(prefix + ".pointwise", PackBf16KvPlane=lambda *args, **kwargs: None)
     stub("b12x.attention")
     stub("b12x.attention._shared")
     formats = stub("b12x.attention._shared.gqa_int_cache",
@@ -127,6 +131,10 @@ def test_p3d_exact_candidate_matrix(modules):
         expected[f"qwen4_attn_post_kv_{tag}"] = ("qwen4", 4096, fmt)
         for rows, route in ((64, "decode"), (4096, "prefill"), (128, "decode")):
             expected[f"qwen4_sparse_gqa_kv_{tag}_m{rows}"] = ("qwen4", rows, fmt, route)
+        for family in ("qwen35", "qwen38"):
+            expected[f"{family}_attn_post_kv_{tag}"] = (family, 4096, fmt)
+            for rows in (64, 4096):
+                expected[f"{family}_full_gqa_kv_{tag}_m{rows}"] = (family, rows, 1, fmt)
         for family, name, heads, kv_heads, suffix in (
             ("inkling2", "inkling2", 48, 8, ""), ("inkling2", "inkling2", 24, 4, "_tp2"),
             ("inkling2_mini", "mini", 24, 8, ""),
@@ -137,6 +145,8 @@ def test_p3d_exact_candidate_matrix(modules):
                 for kind in ("global", "local") if fmt == "i8" else ("global",):
                     expected[f"{family}_{kind}_attention_{route}_{tag}_v2_m{rows}{suffix}"] = (
                         name, heads, kv_heads, kind, route, rows, fmt)
+    for fmt in ("i8", "i8:i4", "i4", "bf16"):
+        tag = fmt.replace(":", "_")
         for heads, kv, suffix in ((64, 4, ""), (32, 2, "_h32")):
             pack_suffix = "_h2" if kv == 2 else ""
             expected[f"minimax_kv_pack{pack_suffix}_kv_{tag}"] = (kv, fmt)
@@ -150,7 +160,8 @@ def test_p3d_exact_candidate_matrix(modules):
 
 @pytest.mark.parametrize("failure", [
     "missing_module", "gqa_formats", "swa_formats", "qwen_record",
-    "inkling_record", "minimax_pack", "minimax_attention",
+    "inkling_record", "dense35_record", "dense38_record", "dense_reader",
+    "minimax_bf16_pack", "minimax_pack", "minimax_attention",
 ])
 def test_old_and_incomplete_pin_rejected_before_catalog(modules, monkeypatch, failure):
     m, exporter, c, formats = modules
@@ -163,6 +174,21 @@ def test_old_and_incomplete_pin_rejected_before_catalog(modules, monkeypatch, fa
         monkeypatch.setattr(formats, "SWA_INT_FORMATS", ())
     elif failure == "qwen_record":
         monkeypatch.setattr(c.QWEN38_FLASH_NEXT, "kv_record_bytes", lambda fmt: 0)
+    elif failure in ("dense35_record", "dense38_record"):
+        family = "qwen35" if failure == "dense35_record" else "qwen38"
+        g = c.QWEN35_9B if family == "qwen35" else c.QWEN38_27B
+        def old_record(fmt):
+            if fmt not in ("bf16", "fp8"):
+                raise ValueError("pre-#54 pin")
+            return 1
+        monkeypatch.setattr(g, "kv_record_bytes", old_record)
+    elif failure == "dense_reader":
+        family = "qwen35"
+        monkeypatch.setattr(c.qwen_dense, "compile_qwen_dense_full_gqa_aot",
+                            lambda g, *, max_rows, kv_format: None)
+    elif failure == "minimax_bf16_pack":
+        family = "minimax"
+        monkeypatch.delattr(sys.modules["b12x.integration.cuteafd.pointwise"], "PackBf16KvPlane")
     elif failure == "inkling_record":
         family = "inkling2"
         def record_bytes(g, fmt):
@@ -185,8 +211,8 @@ def test_old_and_incomplete_pin_rejected_before_catalog(modules, monkeypatch, fa
         exporter.build_worklist(enabled, SimpleNamespace(major=12, minor=0))
 
 
-@pytest.mark.parametrize("geometry", ("qwen4", "inkling2", "inkling2_mini", "minimax",
-                                      "qwen4,inkling2,inkling2_mini,minimax"))
+@pytest.mark.parametrize("geometry", ("qwen4", "inkling2", "inkling2_mini", "minimax", "qwen35", "qwen38",
+                                      "qwen4,inkling2,inkling2_mini,minimax,qwen35,qwen38"))
 def test_build_worklist_default_off_and_append_only(modules, monkeypatch, geometry):
     m, exporter, _, formats = modules
     # Only shared projection shape enumerations unrelated to target KV are
@@ -207,12 +233,13 @@ def test_build_worklist_default_off_and_append_only(modules, monkeypatch, geomet
     assert len({exporter.program_stem(*row[:3]) for row in new}) == len(new)
 
 
-def test_dense_qwen_gap_and_family_scoped_probe(modules, monkeypatch):
+def test_pin_2b_family_scoped_probe(modules, monkeypatch):
     m, _, c, _ = modules
-    for g in (c.QWEN35_9B, c.QWEN38_27B):
-        with pytest.raises(ValueError):
-            g.kv_record_bytes("i8")
-    assert m.programs(("qwen35", "qwen38"), 64, 4096) == []
     monkeypatch.setattr(c.QWEN38_FLASH_NEXT, "kv_record_bytes", lambda fmt: 0)
     m.require_p3d_k3(("minimax",))
     m.require_p3d_k3(("qwen35", "qwen38"))
+    monkeypatch.setattr(c.QWEN35_9B, "kv_record_bytes", lambda fmt: 0)
+    m.require_p3d_k3(("qwen38",))
+    m.require_p3d_k3(("minimax",))
+    with pytest.raises(SystemExit, match="needs the K3 kernels"):
+        m.require_p3d_k3(("qwen35",))

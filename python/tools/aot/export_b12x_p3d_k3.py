@@ -10,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
 
 INTEGER_FORMATS = ("i8", "i8:i4", "i4")
-FAMILIES = ("qwen4", "inkling2", "inkling2_mini", "minimax")
+MINIMAX_FORMATS = (*INTEGER_FORMATS, "bf16")
+FAMILIES = ("qwen4", "inkling2", "inkling2_mini", "minimax", "qwen35", "qwen38")
 
 
 def require_p3d_k3(geometries):
@@ -25,6 +26,15 @@ def require_p3d_k3(geometries):
         if "qwen4" in selected:
             ok = ok and all(c.QWEN38_FLASH_NEXT.kv_record_bytes(fmt) > 0
                             for fmt in INTEGER_FORMATS)
+        if selected.intersection(("qwen35", "qwen38")):
+            from b12x.integration.cuteafd import qwen_dense as dense
+            owners = (getattr(c, symbol) for name, symbol in
+                      (("qwen35", "QWEN35_9B"), ("qwen38", "QWEN38_27B"))
+                      if name in selected)
+            ok = ok and all(g.kv_record_bytes(fmt) > 0 for g in owners for fmt in INTEGER_FORMATS)
+            ok = ok and "kv_format" in inspect.signature(dense.compile_qwen_dense_post_aot).parameters
+            reader = inspect.signature(dense.compile_qwen_dense_full_gqa_aot).parameters
+            ok = ok and {"kv_format", "max_splits"}.issubset(reader)
         if selected.intersection(("inkling2", "inkling2_mini")):
             from b12x.integration.cuteafd.inkling2_attention import record_bytes
             owners = (getattr(c, symbol) for name, symbol in
@@ -34,7 +44,10 @@ def require_p3d_k3(geometries):
         if "minimax" in selected:
             from b12x.integration.cuteafd.minimax import compile_minimax_kv_pack_aot
             from b12x.integration.cuteafd.minimax_attention import compile_minimax_attention_aot
-            ok = ok and all("kv_format" in inspect.signature(fn).parameters
+            # #54 adds a native BF16 writer; the older K3 pin has only FP8
+            # and integer plane packers even though its signatures match.
+            from b12x.integration.cuteafd.pointwise import PackBf16KvPlane
+            ok = ok and callable(PackBf16KvPlane) and all("kv_format" in inspect.signature(fn).parameters
                             for fn in (compile_minimax_kv_pack_aot, compile_minimax_attention_aot))
     except (ImportError, AttributeError, TypeError, ValueError):
         ok = False
@@ -68,6 +81,18 @@ def programs(geometries, decode_rows, prefill_rows):
                     add(family, f"sparse_gqa_kv_{tag}_m{rows}", "sparse_gqa",
                         a.compile_qwen4_sparse_gqa_aot,
                         dict(max_rows=rows, kv_format=fmt, route=route), c.QWEN38_FLASH_NEXT)
+        elif family in ("qwen35", "qwen38"):
+            from b12x.integration.cuteafd import qwen_dense as dense
+            g = c.QWEN35_9B if family == "qwen35" else c.QWEN38_27B
+            for fmt in INTEGER_FORMATS:
+                tag = fmt.replace(":", "_")
+                add(family, f"attn_post_kv_{tag}", "attn_post", dense.compile_qwen_dense_post_aot,
+                    dict(max_rows=prefill_rows, kv_format=fmt), g)
+                # Dense serving has the existing m64/m4096, one split ABI.
+                for rows in dict.fromkeys((decode_rows, prefill_rows)):
+                    add(family, f"full_gqa_kv_{tag}_m{rows}", "full_gqa",
+                        dense.compile_qwen_dense_full_gqa_aot,
+                        dict(max_rows=rows, max_splits=1, kv_format=fmt), g)
         elif family in ("inkling2", "inkling2_mini"):
             import torch
             from b12x.integration.cuteafd.inkling2_attention import compile_inkling2_attention_aot
@@ -98,7 +123,7 @@ def programs(geometries, decode_rows, prefill_rows):
         else:
             from b12x.integration.cuteafd.minimax import compile_minimax_kv_pack_aot
             from b12x.integration.cuteafd.minimax_attention import compile_minimax_attention_aot
-            for fmt in INTEGER_FORMATS:
+            for fmt in MINIMAX_FORMATS:
                 tag = fmt.replace(":", "_")
                 for qh, kvh, suffix in ((64, 4, ""), (32, 2, "_h32")):
                     pack_suffix = "_h2" if kvh == 2 else ""
