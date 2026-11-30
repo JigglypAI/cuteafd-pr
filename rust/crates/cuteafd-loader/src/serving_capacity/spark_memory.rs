@@ -44,12 +44,12 @@ static LIVE: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
 /// only those hold a routed-expert arena, the one owner the carveout backs, so
 /// a media-only rank past the expert world gets `MemAvailable` alone.
 fn credited((available, carveout): (u64, u64), rank: usize, expert_ranks: usize) -> u64 {
-    if rank < expert_ranks { available.saturating_add(carveout) } else { available }
+    if rank < expert_ranks && cuteafd_ffi_attic_enabled() { available.saturating_add(carveout) } else { available }
 }
 
 /// Per-rank capacities with the carveout credited to the first `expert_ranks`.
 pub fn sample_bytes_for(samples: &str, expert_ranks: usize) -> Result<Vec<u64>> {
-    Ok(sample_parts(samples)?.into_iter().enumerate()
+    Ok(raw_sample_parts(samples)?.into_iter().enumerate()
         .map(|(rank, parts)| credited(parts, rank, expert_ranks)).collect())
 }
 
@@ -59,11 +59,20 @@ pub fn sample_bytes_for(samples: &str, expert_ranks: usize) -> Result<Vec<u64>> 
 /// carveout lies outside `MemAvailable`, so the two never overlap; the worker
 /// maps it only into its routed-expert arena, so it never backs another owner.
 pub fn sample_bytes(samples: &str) -> Result<Vec<u64>> {
-    Ok(sample_parts(samples)?.into_iter().map(|(available, carveout)| available.saturating_add(carveout)).collect())
+    sample_bytes_for(samples, usize::MAX)
 }
 
 /// `(MemAvailable, carveout)` per rank; the carveout counts only while enabled.
 pub fn sample_parts(samples: &str) -> Result<Vec<(u64, u64)>> {
+    let mut parts = raw_sample_parts(samples)?;
+    if !cuteafd_ffi_attic_enabled() {
+        for (_, carveout) in &mut parts { *carveout = 0; }
+    }
+    Ok(parts)
+}
+
+// CLI parsing can install the measurements before the family's final policy is resolved.
+fn raw_sample_parts(samples: &str) -> Result<Vec<(u64, u64)>> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(samples)?;
     anyhow::ensure!(!rows.is_empty() && rows.len() <= 8, "Spark samples require 1..8 ranks");
     rows.iter().map(|row| {
@@ -82,7 +91,7 @@ fn capacity_parts(bytes: u64, carveout: &serde_json::Value) -> Result<(u64, u64)
         value => value.as_u64().context("carveout_bytes must be a byte count")?,
     };
     anyhow::ensure!(carveout % (2 << 20) == 0, "carveout_bytes must be whole 2 MiB slices");
-    Ok((bytes, if cuteafd_ffi_attic_enabled() { carveout } else { 0 }))
+    Ok((bytes, carveout))
 }
 
 /// `--spark-carveout off` (process-wide) plans without the carveout.
@@ -91,7 +100,7 @@ static CARVEOUT_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 pub fn set_carveout_enabled(enabled: bool) { CARVEOUT_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst); }
 
 pub fn install_samples(samples: &str) -> Result<()> {
-    let bytes = sample_parts(samples)?;
+    let bytes = raw_sample_parts(samples)?;
     if let Some(current) = LIVE.get() {
         anyhow::ensure!(*current == bytes, "Spark samples already installed with different capacities");
         return Ok(());
