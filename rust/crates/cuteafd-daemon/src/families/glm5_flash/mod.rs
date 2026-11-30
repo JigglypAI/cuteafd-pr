@@ -72,6 +72,9 @@ pub(crate) struct EngineArgs {
     /// `DRAFT_KV_CACHE`: shared GQA drafter-ring storage (independent of weight precision).
     #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// `MLA_KV_CACHE`: the target's latent KV records.
+    #[arg(long, default_value = "fp8")]
+    pub mla_kv_cache: cuteafd_core::MlaKvLayout,
     /// Checkpoint snapshot (coordinator weights, config, tokenizer).
     #[arg(long)]
     pub snapshot: PathBuf,
@@ -1812,6 +1815,8 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     let format = cuteafd_loader::plan::checkpoint::CheckpointFormat::detect_view(&view)?;
     let native = format == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8;
+    let record = args.mla_kv_cache.glm("glm5_flash")?;
+    if native { check_native_record(record)?; }
     let mut resolved = args.clone();
     if native {
         if args.head_format != head::GlmfHeadFormat::Bf16 {
@@ -1822,7 +1827,7 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
         ensure!(args.kda_state == engine::KdaState::F32, "native Flash requires F32 KDA state programs");
     } else { ensure!(args.exlr8_manifest.is_none(), "--exlr8-manifest requires a native EXLR8 checkpoint"); }
     let checkpoint = Checkpoint::coordinator_view(&view, false, false)?;
-    let cfg = GlmNextConfig::from_hf(&checkpoint.config)?;
+    let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(record)?;
     let core = if native { Default::default() } else {
         cuteafd_loader::families::glm5_flash::core::CoreInventory::from_checkpoint(&cfg, &checkpoint)? };
     native::normalize_head(&mut resolved, core.get_weight("lm_head").is_some() || core.native.contains_key("lm_head"));
@@ -1908,9 +1913,31 @@ fn resolve_attention(args: &EngineArgs, available: Option<engine::GlmfAttention>
     Ok(attention)
 }
 
+/// This launch's program selection, from its only read of the manifest. The loaded programs, K6
+/// admission and context all use it, so they can't use different records' programs.
+fn select_launch(args: &EngineArgs, record: cuteafd_core::MlaKvLayout)
+    -> Result<cuteafd_core::coordinator_programs::launch::SelectedManifest> {
+    use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
+    let fallback = args.manifest.with_file_name("DSV4_PROGRAMS.json");
+    let path = if !args.manifest.exists()
+        && args.manifest.file_name() == Some("PROGRAMS.json".as_ref()) && fallback.exists() {
+        &fallback
+    } else { &args.manifest };
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(launch_manifest(&RawManifest::from_manifest_bytes(&bytes)?, LaunchPrograms {
+        family: "glm5_flash", record, precision: args.attention.attention_precision })?)
+}
+
+/// EXLR8's native programs write and read FP8 records only.
+fn check_native_record(record: cuteafd_core::MlaKvLayout) -> Result<()> {
+    ensure!(record == cuteafd_core::MlaKvLayout::Fp8,
+        "EXLR8 GLM Flash stores fp8 latent records, not {record}");
+    Ok(())
+}
+
 impl Opened {
     fn core_admission(&self, args: &EngineArgs, layers: usize, ranks: usize,
-        attention: engine::GlmfAttention) -> Result<Option<cuteafd_loader::families::glm5_flash::core_admission::CoreCharges>> {
+        attention: engine::GlmfAttention, manifest: &serde_json::Value) -> Result<Option<cuteafd_loader::families::glm5_flash::core_admission::CoreCharges>> {
         use cuteafd_loader::families::glm5_flash::{core::CoreInventory, core_admission::CoreCharges, GlmNextAttention};
         if self.native { return Ok(None); }
         let headers = Checkpoint::coordinator_view(&self.view, false, false)?;
@@ -1930,17 +1957,18 @@ impl Opened {
             Ok(cuteafd_loader::families::glm5::draft_representation::flash_draft_capacity(&config,
                 args.draft_context_slots, args.draft_sequences)?.block_rows)
         }).transpose()?;
-        let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
         Ok(Some(CoreCharges::from_package(&self.cfg, &core, layers, ranks, owners.as_deref(),
-            args.prefill_rows, args.prefill_waves, args.program_decode_rows(), draft_rows, args.kda_output_shard, &manifest)?))
+            args.prefill_rows, args.prefill_waves, args.program_decode_rows(), draft_rows, args.kda_output_shard, manifest)?))
     }
 
     fn admission_inventory(&self, args: &EngineArgs, programs: &cuteafd_ffi::programs::Programs<'_>,
         layers: usize, peer: Option<i32>, attention: engine::GlmfAttention,
-        native_admission: Option<&native::Admission>) -> Result<crate::shared::inventory::RuntimeInventory> {
+        native_admission: Option<&native::Admission>,
+        selected: &cuteafd_core::coordinator_programs::launch::SelectedManifest)
+        -> Result<crate::shared::inventory::RuntimeInventory> {
         let devices: Vec<_> = std::iter::once(args.device).chain(peer).collect();
         let split = devices.len() == 2;
-        let core_charge = self.core_admission(args, layers, devices.len(), attention)?;
+        let core_charge = self.core_admission(args, layers, devices.len(), attention, selected.manifest())?;
         let mut native_code = native_admission.map(|c| c.charges.programs.clone()).unwrap_or_default();
         if self.native {
             native_code.extend(cuteafd_loader::plan::exlr8::dense::programs::vocabulary(
@@ -1972,7 +2000,8 @@ impl Opened {
         index: engine::IndexCache, marks: usize, peer: Option<i32>, context: cuteafd_loader::placement::planner::Context,
         remote_draft: bool, attention: engine::GlmfAttention,
         native_admission: Option<&native::Admission>,
-        inventory: &crate::shared::inventory::RuntimeInventory)
+        inventory: &crate::shared::inventory::RuntimeInventory,
+        selected: &cuteafd_core::coordinator_programs::launch::SelectedManifest)
         -> Result<(cuteafd_loader::placement::Placement,
             cuteafd_loader::placement::families::glm5_flash::admission::GlmfGraphs,
             cuteafd_loader::placement::families::glm5_flash::GlmfWorkingSet,
@@ -1987,7 +2016,7 @@ impl Opened {
         ensure!(args.expert_window.is_none(), "solver admission does not support diagnostic expert paging");
         let devices: Vec<_> = std::iter::once(args.device).chain(peer).collect();
         let split = devices.len() == 2;
-        let core_charge = self.core_admission(args, layers, devices.len(), attention)?;
+        let core_charge = self.core_admission(args, layers, devices.len(), attention, selected.manifest())?;
         let mut native_code = native_admission.map(|c| c.charges.programs.clone()).unwrap_or_default();
         if self.native {
             native_code.extend(cuteafd_loader::plan::exlr8::dense::programs::vocabulary(
@@ -2072,9 +2101,8 @@ impl Opened {
         let mut tp2_workspace = [0; 2];
         let mut expert_workspace = 0;
         if let Some(native) = native_admission.filter(|_| !args.skip_experts) {
-            let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
             let bytes = cuteafd_loader::plan::exlr8::native::flash_routed_workspace(&native.metadata,
-                &self.cfg, &manifest, devices.len(), args.expert_rows() as u64)?;
+                &self.cfg, selected.raw(), devices.len(), args.expert_rows() as u64)?;
             if split { tp2_workspace = [bytes; 2]; } else { expert_workspace = bytes; }
         } else if let Some(catalog) = self.experts.as_ref().filter(|_| !args.skip_experts) {
             if split {
@@ -2264,12 +2292,9 @@ impl Opened {
         // m64 and m128 are execution capacities of one numerical domain.
         let attention_plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(
             engine::DECODE_ROWS, active_drafts, args.attention_plan_rows)?;
-        let programs = self.library.programs()?.with_manifest(&args.manifest)?
-            .with_sparse_mla_precision(args.attention.attention_precision, |name| glmf_startup_program(
-                name, args.split_device.is_some(), args.resolved_decode_rows() > engine::DECODE_ROWS))?
-            .with_attention_plan(
-            attention_plan, |name| glmf_startup_program(name, args.split_device.is_some(),
-                args.resolved_decode_rows() > engine::DECODE_ROWS))?;
+        let launch = select_launch(args, self.cfg.kv_cache)?;
+        let programs = self.library.programs()?.for_launch(&launch, Some(attention_plan), |name|
+            glmf_startup_program(name, args.split_device.is_some(), args.resolved_decode_rows() > engine::DECODE_ROWS))?;
         programs.capacities().require_context("glm5_flash", args.max_context)?;
         // The single-copy FP8 consumers of the selected representations, before any weight loads.
         let mut needed = Vec::new();
@@ -2367,16 +2392,9 @@ impl Opened {
         let available_manifest = if split_device.is_some() && !matches!(requested,
             Some(cuteafd_loader::placement::AttentionPlacement::Heads | cuteafd_loader::placement::AttentionPlacement::Layers))
             && !(requested.is_none() && args.prefix_marks == prefix::PrefixMarks::Pool) {
-            let fallback = args.manifest.with_file_name("DSV4_PROGRAMS.json");
-            let path = if !args.manifest.exists()
-                && args.manifest.file_name() == Some("PROGRAMS.json".as_ref()) && fallback.exists() {
-                &fallback
-            } else { &args.manifest };
-            let mut manifest = serde_json::from_slice(&std::fs::read(path)?)?;
-            cuteafd_core::attention::select_sparse_mla_manifest(&mut manifest, args.attention.attention_precision);
-            Some(manifest)
+            Some(launch.manifest())
         } else { None };
-        let available = available_manifest.as_ref().map(|manifest| -> Result<_> {
+        let available = available_manifest.map(|manifest| -> Result<_> {
             let sms = std::iter::once(args.device).chain(split_device).map(|device|
                 crate::shared::peer_split::on_device(&self.library, device, || self.library.sm_count()))
                 .collect::<Result<Vec<_>>>()?;
@@ -2428,9 +2446,8 @@ impl Opened {
         // GPU1-whole has an unresolved cold-replay mismatch; keep it out of admission.
         let remote_draft = false;
         let native_admission = self.native.then(|| {
-            let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
             native::Admission::new(args, &self.cfg, layers, 1 + usize::from(split_device.is_some()),
-                attention, index_cache, &manifest)
+                attention, index_cache, launch.raw())
         }).transpose()?;
         if native_admission.is_some() {
             use cuteafd_loader::plan::family::Family;
@@ -2438,10 +2455,10 @@ impl Opened {
                 .check(1 + usize::from(split_device.is_some()), false)?;
         }
         let inventory = self.admission_inventory(args, &programs, layers, split_device, attention,
-            native_admission.as_ref())?;
+            native_admission.as_ref(), &launch)?;
         let admitted = self.admit_candidate(args, &programs, layers, index_cache, mark_slots,
             split_device, cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context),
-            remote_draft, attention, native_admission.as_ref(), &inventory)?;
+            remote_draft, attention, native_admission.as_ref(), &inventory, &launch)?;
         cuteafd_bench::context::set_resolved("tp2-dflash", if args.tp2_dflash { "on" } else { "off" });
         let (placement, admitted_graphs, working, admitted_host, admitted_native_load,
             admitted_mount_load, admitted_plan) = admitted;
@@ -2648,10 +2665,9 @@ impl Opened {
             if selected.is_empty() { return Ok(None); }
             ensure!(tp2_layers.is_empty() || local_layers.is_empty(), "native Flash mixed whole/TP2 expert homes");
             let native = native_admission.as_ref().context("native expert admission")?;
-            let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
             let world = if tp2_layers.is_empty() { 1 } else { 2 };
             let workspace = usize::try_from(cuteafd_loader::plan::exlr8::native::flash_routed_workspace(
-                &native.metadata, &self.cfg, &manifest, world, args.expert_rows() as u64)?)?;
+                &native.metadata, &self.cfg, launch.raw(), world, args.expert_rows() as u64)?)?;
             let peaks = if world == 1 { vec![native_local_budget()?] } else { tp2_budgets()?.to_vec() };
             let budgets = peaks.into_iter().map(|peak| peak.checked_sub(workspace)
                 .context("native expert workspace exceeds admission")).collect::<Result<Vec<_>>>()?;
@@ -2938,17 +2954,17 @@ impl Opened {
         probe("head-split")?;
         if let Some(native) = &native_admission {
             let shared = native_shared.take().context("native shared owners missing after load")?;
-            let manifest = serde_json::from_slice(&std::fs::read(&args.manifest)?)?;
-            engine.bind_native(&manifest, &native.charges, shared)?;
+            engine.bind_native(launch.raw(), &native.charges, shared)?;
         } else {
-            engine.bind_core(self.core_admission(args, layers, 1 + usize::from(split_device.is_some()), attention)?)?;
+            engine.bind_core(self.core_admission(args, layers, 1 + usize::from(split_device.is_some()), attention,
+                launch.manifest())?)?;
         }
         probe("core-bind")?;
         engine.validate_attention_homes(&execution)?;
         if attention.mode == cuteafd_loader::placement::AttentionPlacement::Layers {
             engine.bind_layer_execution(execution)?;
         }
-        if let Some(manifest) = &context_manifest {
+        if let Some(manifest) = context_manifest {
             // The solver charged selected partial scratch and full-extent staging.
             engine.attach_context(args.max_context, manifest)?;
         }
