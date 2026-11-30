@@ -93,7 +93,7 @@ fn installed_inkling_recurrent_head_baseline() -> Result<()> {
     use crate::{families::inkling2::{layers::Kernels, weights::{ProjectionWeight, TargetWeights}},
         shared::memory::device::Event};
     use cuteafd_loader::{families::inkling2::{Inkling2Config, weight_layout::{CoordinatorWeights, HEAD}}};
-    use cuteafd_core::GqaRowKvLayout;
+    use cuteafd_core::GqaRowServingLayout;
 
     let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_GOLDEN_SNAPSHOT")?);
     let mode = std::env::var("CUTEAFD_TEST_CORE_VIEW")?.parse::<CoreView>()?;
@@ -120,7 +120,7 @@ fn installed_inkling_recurrent_head_baseline() -> Result<()> {
     let stored = layout.stored_head().unwrap_or(config.padded_vocab);
     let f32_stage = Allocation::new(device, 64*stored*4, Tag::drafter_workspace("head-bench/f32"))?;
     let bf16_stage = Allocation::new(device, 64*stored*2, Tag::drafter_workspace("head-bench/bf16"))?;
-    let mut kernels = Kernels::bind(&programs, GqaRowKvLayout::Bf16)?;
+    let mut kernels = Kernels::bind(&programs, GqaRowServingLayout::Bf16)?;
     let fp8_bytes = layout.fp8_scratch(&serde_json::from_slice(&std::fs::read(&manifest)?)?, 64, 64)?;
     kernels.bind_compact(&programs, Rc::clone(&stream), &layout, 64, 64, fp8_bytes)?;
 
