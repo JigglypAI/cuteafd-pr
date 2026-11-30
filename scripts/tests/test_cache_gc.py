@@ -187,7 +187,7 @@ def run_script(cache, *args, path=None):
 
 def fake_docker(tmp_path, mounts, fail=False):
     bin_dir = tmp_path / 'bin'
-    bin_dir.mkdir()
+    bin_dir.mkdir(parents=True, exist_ok=True)
     docker = bin_dir / 'docker'
     lines = '\n'.join(str(m) for m in mounts)
     docker.write_text('#!/bin/sh\n' + ('exit 1\n' if fail else '') +
@@ -224,6 +224,9 @@ def test_docker_failure_aborts_without_deleting(cache, tmp_path):
     assert result.returncode == 2
     assert 'deleting nothing' in result.stderr
     assert (cache / 'builds/idle').exists()
+    log_lines = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1
+    assert 'ABORTED exit=2' in log_lines[0] and 'deleted=0/0' in log_lines[0]
 
 
 def write_pins(cache, pins, schema=1):
@@ -231,10 +234,16 @@ def write_pins(cache, pins, schema=1):
     (cache / gc.PINS_FILE).write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
 
 
+def utc_today():
+    return dt.datetime.now(dt.timezone.utc).date()
+
+
 def test_active_evidence_pins_protect_builds_wip_run_and_nested_candidates(cache, tmp_path):
-    today = dt.date.today()
+    today = utc_today()
     expires_today = today.isoformat()
     expires_future = (today + dt.timedelta(days=14)).isoformat()
+    end_today = f'{(today + dt.timedelta(days=gc.PIN_GRACE_DAYS + 1)).isoformat()}T00:00:00Z'
+    end_future = f'{(today + dt.timedelta(days=14 + gc.PIN_GRACE_DAYS + 1)).isoformat()}T00:00:00Z'
     # Empty pinned directory under wip-run must also survive prune_empty.
     empty_pinned = cache / 'wip-run/pinned-empty/slot'
     empty_pinned.mkdir(parents=True)
@@ -256,22 +265,28 @@ def test_active_evidence_pins_protect_builds_wip_run_and_nested_candidates(cache
     # Unpinned idle wip-run entries are still deleted normally.
     assert not (cache / 'wip-run/inst').exists()
     assert not (cache / 'wip-run/slot2.tmp').exists()
-    assert f'pinned by agy until {expires_today}: Item #94 exact-day pin' in result.stdout
-    assert f'pinned by claude until {expires_future}: Keep active cpu-gate scratch' in result.stdout
-    assert f'pinned by codex until {expires_future}: Staged wip evidence' in result.stdout
+    assert f'pinned by agy until {expires_today} (active, protected until {end_today}): Item #94 exact-day pin' in result.stdout
+    assert f'pinned by claude until {expires_future} (active, protected until {end_future}): Keep active cpu-gate scratch' in result.stdout
+    assert f'pinned by codex until {expires_future} (active, protected until {end_future}): Staged wip evidence' in result.stdout
+    # Visibility: manifest path, resolved path, owner, expiry, and UTC protection end are logged.
+    assert f'evidence pin manifest: {cache / gc.PINS_FILE} (found;' in result.stderr
+    assert f'resolved={gc.real(cache / "builds/idle/target")}' in result.stderr
+    assert f'protection_ends_utc={end_today}' in result.stderr
     assert (cache / gc.PINS_FILE).exists()
 
 
-def test_expired_evidence_pin_does_not_protect_and_is_logged(cache, tmp_path):
-    yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+def test_expired_evidence_pin_past_grace_does_not_protect_and_is_logged(cache, tmp_path):
+    expired_date = (utc_today() - dt.timedelta(days=gc.PIN_GRACE_DAYS + 1)).isoformat()
+    ended_utc = f'{utc_today().isoformat()}T00:00:00Z'
     env_path = fake_docker(tmp_path, [])
     write_pins(cache, [
-        {'path': 'builds/idle', 'owner': 'agy', 'expires': yesterday, 'reason': 'Old completed item'},
+        {'path': 'builds/idle', 'owner': 'agy', 'expires': expired_date, 'reason': 'Old completed item'},
     ])
     dry = run_script(cache, '--dry-run', path=env_path)
     assert dry.returncode == 0, dry.stderr
     assert 'expired evidence pin (not protecting): builds/idle' in dry.stderr
-    assert f'expired={yesterday}' in dry.stderr
+    assert f'expired={expired_date}' in dry.stderr
+    assert f'protection_ended_utc={ended_utc}' in dry.stderr
     assert 'would delete build' in dry.stdout and str(cache / 'builds/idle') in dry.stdout
     assert (cache / 'builds/idle').exists()
 
@@ -282,7 +297,7 @@ def test_expired_evidence_pin_does_not_protect_and_is_logged(cache, tmp_path):
 
 
 def test_unrelated_pin_name_prefix_does_not_protect(cache):
-    future = (dt.date.today() + dt.timedelta(days=10)).isoformat()
+    future = (utc_today() + dt.timedelta(days=10)).isoformat()
     write_pins(cache, [
         {'path': 'builds/idle-other', 'owner': 'agy', 'expires': future, 'reason': 'Different dir'},
     ])
@@ -292,36 +307,96 @@ def test_unrelated_pin_name_prefix_does_not_protect(cache):
     assert 'builds/idle' in selected and 'builds/idle' not in kept
 
 
+_VALID_FUTURE = (dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=10)).isoformat()
+_TOO_FAR_FUTURE = (dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=gc.PIN_MAX_TTL_DAYS + 1)).isoformat()
+
+
 @pytest.mark.parametrize('raw_content', [
+    '',
     '{not valid json',
+    '\ufeff' + json.dumps({'schema': 1, 'pins': []}),
     '[]',
     json.dumps({'schema': 2, 'pins': []}),
     json.dumps({'schema': True, 'pins': []}),
     json.dumps({'schema': 1, 'pins': [], 'extra': 1}),
     json.dumps({'schema': 1, 'pins': 'not-a-list'}),
-    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-12-31'}]}),
-    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expiry': '2026-12-31', 'reason': 'typo'}]}),
-    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': '', 'expires': '2026-12-31', 'reason': 'empty owner'}]}),
-    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'bad\nline'}]}),
+    # Duplicate keys at top level and inside a pin entry (I5).
+    '{"schema": 1, "pins": [{"path": "builds/idle", "owner": "agy", "expires": "' + _VALID_FUTURE + '", "reason": "kept"}], "pins": []}',
+    '{"schema": 1, "pins": [{"path": "builds/idle", "path": "builds/other", "owner": "agy", "expires": "' + _VALID_FUTURE + '", "reason": "dup"}]}',
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': _VALID_FUTURE}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expiry': _VALID_FUTURE, 'reason': 'typo'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': '', 'expires': _VALID_FUTURE, 'reason': 'empty owner'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': _VALID_FUTURE, 'reason': 'bad\nline'}]}),
     json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-2-5', 'reason': 'bad date fmt'}]}),
     json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-02-30', 'reason': 'bad cal date'}]}),
-    json.dumps({'schema': 1, 'pins': [{'path': '/abs/builds/idle', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'abs path'}]}),
-    json.dumps({'schema': 1, 'pins': [{'path': 'builds/../kache', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'traversal'}]}),
-    json.dumps({'schema': 1, 'pins': [{'path': 'builds', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'global disable'}]}),
-    json.dumps({'schema': 1, 'pins': [{'path': 'wip-run', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'global disable'}]}),
-    json.dumps({'schema': 1, 'pins': [{'path': 'kache/x86_64', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'wrong root'}]}),
-    json.dumps({'schema': 1, 'pins': [{'path': 'builds/*', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'wildcard'}]}),
-    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle?', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'wildcard'}]}),
+    # Max TTL > 90 days rejected fail-closed (NIT 2).
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': _TOO_FAR_FUTURE, 'reason': 'too far'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': '/abs/builds/idle', 'owner': 'agy', 'expires': _VALID_FUTURE, 'reason': 'abs path'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/../kache', 'owner': 'agy', 'expires': _VALID_FUTURE, 'reason': 'traversal'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds', 'owner': 'agy', 'expires': _VALID_FUTURE, 'reason': 'global disable'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'wip-run', 'owner': 'agy', 'expires': _VALID_FUTURE, 'reason': 'global disable'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'kache/x86_64', 'owner': 'agy', 'expires': _VALID_FUTURE, 'reason': 'wrong root'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/*', 'owner': 'agy', 'expires': _VALID_FUTURE, 'reason': 'wildcard'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle?', 'owner': 'agy', 'expires': _VALID_FUTURE, 'reason': 'wildcard'}]}),
+    # Lone UTF-16 surrogates, deep nesting (RecursionError), and huge integer (ValueError) exit 2 cleanly (NIT 6).
+    '{"schema": 1, "pins": [{"path": "builds/idle\\ud800", "owner": "agy", "expires": "' + _VALID_FUTURE + '", "reason": "surrogate"}]}',
+    '{"schema": 1, "pins": [{"path": "builds/idle", "owner": "agy\\ud800", "expires": "' + _VALID_FUTURE + '", "reason": "surrogate"}]}',
+    '{"schema": 1, "pins": [{"path": "builds/idle", "owner": "agy", "expires": "' + _VALID_FUTURE + '", "reason": "bad\\ud800"}]}',
+    '[' * 2000 + ']' * 2000,
+    '{"schema": ' + '9' * 5000 + ', "pins": []}',
 ])
 def test_malformed_or_invalid_pin_manifest_fails_closed_without_deleting(cache, tmp_path, raw_content):
     (cache / gc.PINS_FILE).write_text(raw_content, encoding='utf-8')
-    result = run_script(cache, path=fake_docker(tmp_path, []))
+    env_path = fake_docker(tmp_path, [])
+    # Dry-run fails closed with exit 2 and does NOT write cache-gc.log.
+    dry = run_script(cache, '--dry-run', path=env_path)
+    assert dry.returncode == 2
+    assert 'invalid evidence pin manifest' in dry.stderr
+    assert 'Traceback' not in dry.stderr
+    assert not (cache / 'cache-gc.log').exists()
+
+    # Live run fails closed with exit 2, deletes nothing, and writes ABORTED summary to cache-gc.log (I3).
+    result = run_script(cache, path=env_path)
     assert result.returncode == 2
     assert 'invalid evidence pin manifest' in result.stderr
     assert 'deleting nothing' in result.stderr
+    assert 'Traceback' not in result.stderr
     assert (cache / 'builds/idle').exists()
     assert (cache / 'wip-run/slot2.tmp').exists()
-    assert not (cache / 'cache-gc.log').exists()
+    log_lines = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1
+    assert 'ABORTED exit=2' in log_lines[0] and 'deleted=0/0' in log_lines[0]
+
+
+@pytest.mark.parametrize('kind', ['dir', 'fifo', 'broken_symlink', 'invalid_utf8', 'oversized', 'unreadable'])
+def test_unusual_manifest_filesystem_errors_exit_2_and_log_aborted(cache, tmp_path, kind):
+    pins_path = cache / gc.PINS_FILE
+    if kind == 'dir':
+        pins_path.mkdir()
+    elif kind == 'fifo':
+        os.mkfifo(pins_path)
+    elif kind == 'broken_symlink':
+        pins_path.symlink_to(cache / 'does-not-exist.json')
+    elif kind == 'invalid_utf8':
+        pins_path.write_bytes(b'\xff\xfe\x00invalid')
+    elif kind == 'oversized':
+        pins_path.write_bytes(b' ' * (gc.PIN_MAX_FILE_BYTES + 16))
+    elif kind == 'unreadable':
+        if os.getuid() == 0:
+            pytest.skip('root reads chmod 000 files')
+        pins_path.write_text('{"schema": 1, "pins": []}', encoding='utf-8')
+        pins_path.chmod(0o000)
+    try:
+        result = run_script(cache, path=fake_docker(tmp_path, []))
+    finally:
+        if kind == 'unreadable' and pins_path.exists():
+            pins_path.chmod(0o644)
+    assert result.returncode == 2
+    assert 'invalid evidence pin manifest' in result.stderr
+    assert 'Traceback' not in result.stderr
+    assert (cache / 'builds/idle').exists()
+    log_lines = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1 and 'ABORTED exit=2' in log_lines[0]
 
 
 def test_escaping_symlink_pin_and_manifest_symlink_fail_closed(cache, tmp_path):
@@ -330,7 +405,7 @@ def test_escaping_symlink_pin_and_manifest_symlink_fail_closed(cache, tmp_path):
     outside.mkdir()
     escape = cache / 'builds/escape'
     escape.symlink_to(outside)
-    future = (dt.date.today() + dt.timedelta(days=10)).isoformat()
+    future = (utc_today() + dt.timedelta(days=10)).isoformat()
     write_pins(cache, [{'path': 'builds/escape', 'owner': 'agy', 'expires': future, 'reason': 'symlink escape'}])
     result = run_script(cache, path=env_path)
     assert result.returncode == 2
@@ -354,4 +429,295 @@ def test_escaping_symlink_pin_and_manifest_symlink_fail_closed(cache, tmp_path):
     result = run_script(cache, path=env_path)
     assert result.returncode == 2
     assert 'symlink escapes cache root' in result.stderr
+    assert (cache / 'builds/idle').exists()
+
+
+def test_symlink_pin_protects_written_path_and_target_across_two_consecutive_runs(cache, tmp_path):
+    # I1: pin points through a symlink inside builds/ and wip-run/ to an older target.
+    make(cache / 'builds/target_b/data/weights.bin')
+    (cache / 'builds/holder_a').mkdir(parents=True)
+    (cache / 'builds/holder_a/link').symlink_to('../target_b/data')
+    backdate(cache / 'builds/target_b')
+    backdate(cache / 'builds/holder_a')
+
+    make(cache / 'wip-run/wip_target/serve-linked/bin/cuteafd')
+    (cache / 'wip-run/wip_holder/serve-alias/bin').mkdir(parents=True)
+    (cache / 'wip-run/wip_holder/serve-alias/link').symlink_to('../../wip_target/serve-linked')
+    backdate(cache / 'wip-run/wip_target')
+    backdate(cache / 'wip-run/wip_holder')
+
+    future = (utc_today() + dt.timedelta(days=14)).isoformat()
+    write_pins(cache, [
+        {'path': 'builds/holder_a/link', 'owner': 'agy', 'expires': future, 'reason': 'Symlinked build evidence'},
+        {'path': 'wip-run/wip_holder/serve-alias/link', 'owner': 'claude', 'expires': future, 'reason': 'Symlinked wip evidence'},
+    ])
+    env_path = fake_docker(tmp_path, [])
+
+    # Run 1: deletes unrelated builds/idle, keeps both symlink holders AND both targets.
+    run1 = run_script(cache, path=env_path)
+    assert run1.returncode == 0, run1.stderr
+    assert not (cache / 'builds/idle').exists()
+    assert (cache / 'builds/holder_a/link').is_symlink()
+    assert (cache / 'builds/target_b/data/weights.bin').is_file()
+    assert (cache / 'wip-run/wip_holder/serve-alias/link').is_symlink()
+    assert (cache / 'wip-run/wip_target/serve-linked/bin/cuteafd').is_file()
+
+    # Run 2: symlink chain is still intact, so both holders AND both targets remain protected.
+    run2 = run_script(cache, path=env_path)
+    assert run2.returncode == 0, run2.stderr
+    assert (cache / 'builds/holder_a/link').is_symlink()
+    assert (cache / 'builds/target_b/data/weights.bin').is_file()
+    assert (cache / 'wip-run/wip_holder/serve-alias/link').is_symlink()
+    assert (cache / 'wip-run/wip_target/serve-linked/bin/cuteafd').is_file()
+
+
+def test_single_file_pin_does_not_protect_sibling_cpu_gate_scratch(cache):
+    # NIT 3: pinning builds/active/STATUS.md protects builds/active as a task, NOT sibling builds/active/head/tmp.
+    future = (utc_today() + dt.timedelta(days=10)).isoformat()
+    write_pins(cache, [
+        {'path': 'builds/active/STATUS.md', 'owner': 'agy', 'expires': future, 'reason': 'Single file pin'},
+    ])
+    active, _ = gc.load_pins(cache)
+    selected, _ = chosen(cache, gc.Environment(pins=active))
+    assert 'builds/active' not in selected
+    assert 'builds/active/head/tmp' in selected
+
+
+def test_visibility_logging_and_readonly_check_pins_command(cache, tmp_path):
+    # 1. Missing manifest: --check-pins is strictly read-only (exit 0, no lock, no log, no Docker).
+    fail_docker_path = fake_docker(tmp_path, [], fail=True)
+    ok_docker_path = fake_docker(tmp_path / 'ok', [])
+    check_missing = subprocess.run(
+        [sys.executable, str(SCRIPT), '--check-pins', '--root', str(cache)],
+        capture_output=True, text=True, env={**os.environ, 'PATH': fail_docker_path}, timeout=60,
+    )
+    assert check_missing.returncode == 0, check_missing.stderr
+    assert f'evidence pin manifest: {cache / gc.PINS_FILE} (not found; no pins active)' in check_missing.stdout
+    assert (cache / 'builds/idle').exists()
+    assert not (cache / 'cache-gc.log').exists()
+    assert not (cache / 'cache-gc.lock').exists()
+
+    # 2. Valid manifest with active, expiring_soon, grace, expired, and missing target.
+    today = utc_today()
+    write_pins(cache, [
+        {'path': 'builds/idle', 'owner': 'agy', 'expires': (today + dt.timedelta(days=20)).isoformat(), 'reason': 'Active pin'},
+        {'path': 'builds/active', 'owner': 'claude', 'expires': (today + dt.timedelta(days=3)).isoformat(), 'reason': 'Soon pin'},
+        {'path': 'wip-run/slot/serve-default', 'owner': 'codex', 'expires': (today - dt.timedelta(days=2)).isoformat(), 'reason': 'Grace pin'},
+        {'path': 'builds/does-not-exist', 'owner': 'agy', 'expires': (today + dt.timedelta(days=12)).isoformat(), 'reason': 'Missing target'},
+        {'path': 'wip-run/slot2.tmp', 'owner': 'agy', 'expires': (today - dt.timedelta(days=10)).isoformat(), 'reason': 'Expired pin'},
+    ])
+    # --check-pins does not call Docker (passes with failing docker!), never deletes, creates no lock/log.
+    check_ok = subprocess.run(
+        [sys.executable, str(SCRIPT), '--check-pins', '--root', str(cache)],
+        capture_output=True, text=True, env={**os.environ, 'PATH': fail_docker_path}, timeout=60,
+    )
+    assert check_ok.returncode == 0, check_ok.stderr
+    assert 'active=2, expiring_soon=1, grace=1, expired=1, missing_targets=1' in check_ok.stdout
+    assert 'evidence pin [active]: builds/idle' in check_ok.stdout
+    assert 'WARNING: evidence pin [expiring_soon, 3d until expiry]: builds/active' in check_ok.stdout
+    assert 'WARNING: evidence pin [grace, day 2/7]: wip-run/slot/serve-default' in check_ok.stdout
+    assert 'expired evidence pin (not protecting): wip-run/slot2.tmp' in check_ok.stdout
+    assert 'WARNING: evidence pin target does not exist on disk: builds/does-not-exist' in check_ok.stdout
+    assert (cache / 'builds/idle').exists() and (cache / 'wip-run/slot2.tmp').exists()
+    assert not (cache / 'cache-gc.log').exists()
+    assert not (cache / 'cache-gc.lock').exists()
+
+    # 3. Malformed manifest: --check-pins exits 2 without deleting or creating log/lock.
+    saved_valid = (cache / gc.PINS_FILE).read_text(encoding='utf-8')
+    (cache / gc.PINS_FILE).write_text('{bad', encoding='utf-8')
+    check_bad = subprocess.run(
+        [sys.executable, str(SCRIPT), '--check-pins', '--root', str(cache)],
+        capture_output=True, text=True, env={**os.environ, 'PATH': fail_docker_path}, timeout=60,
+    )
+    assert check_bad.returncode == 2
+    assert 'invalid evidence pin manifest' in check_bad.stderr
+    assert (cache / 'builds/idle').exists()
+    assert not (cache / 'cache-gc.log').exists()
+    assert not (cache / 'cache-gc.lock').exists()
+
+    # 4. --dry-run logs manifest + missing target warning on valid manifest, and explicit missing manifest status when absent.
+    (cache / gc.PINS_FILE).write_text(saved_valid, encoding='utf-8')
+    dry_valid = run_script(cache, '--dry-run', path=ok_docker_path)
+    assert dry_valid.returncode == 0, dry_valid.stderr
+    assert 'WARNING: evidence pin target does not exist on disk: builds/does-not-exist' in dry_valid.stderr
+
+    (cache / gc.PINS_FILE).unlink()
+    dry_missing = run_script(cache, '--dry-run', path=ok_docker_path)
+    assert dry_missing.returncode == 0, dry_missing.stderr
+    assert f'evidence pin manifest: {cache / gc.PINS_FILE} (not found; no pins active)' in dry_missing.stderr
+
+
+def test_utc_expiry_warning_grace_boundaries_and_max_ttl(cache, monkeypatch):
+    # Fixed expires=2026-12-10 -> warning starts 2026-12-04 00:00:00Z,
+    # grace runs 2026-12-11..2026-12-17 23:59:59Z, protection ends at 2026-12-18T00:00:00Z.
+    write_pins(cache, [
+        {'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-12-10', 'reason': 'Boundary test'},
+    ])
+    # Max TTL: 91 days ahead rejected; 90 days ahead accepted.
+    with pytest.raises(gc.PinError, match='exceeds maximum TTL of 90 days'):
+        gc.load_pin_manifest(cache, now_utc=dt.datetime(2026, 9, 10, 23, 59, 59, tzinfo=dt.timezone.utc))
+    m_90 = gc.load_pin_manifest(cache, now_utc=dt.datetime(2026, 9, 11, 0, 0, 0, tzinfo=dt.timezone.utc))
+    assert m_90.pins[0].status == 'active' and m_90.pins[0].protecting
+
+    # (a) Just before and just after start of 7-day pre-expiry warning window.
+    m_before_warn = gc.load_pin_manifest(cache, now_utc=dt.datetime(2026, 12, 3, 23, 59, 59, tzinfo=dt.timezone.utc))
+    assert m_before_warn.pins[0].status == 'active' and m_before_warn.pins[0].protecting
+    lines_before = []
+    gc.report_pins(m_before_warn, emit=lines_before.append)
+    assert not any('WARNING:' in line for line in lines_before)
+
+    m_warn_start = gc.load_pin_manifest(cache, now_utc=dt.datetime(2026, 12, 4, 0, 0, 0, tzinfo=dt.timezone.utc))
+    assert m_warn_start.pins[0].status == 'expiring_soon' and m_warn_start.pins[0].protecting
+    lines_warn = []
+    gc.report_pins(m_warn_start, emit=lines_warn.append)
+    assert any('WARNING: evidence pin [expiring_soon, 6d until expiry]' in line for line in lines_warn)
+
+    # (b) Last second of expires date vs midnight UTC start of 7-day grace window.
+    m_exp_last = gc.load_pin_manifest(cache, now_utc=dt.datetime(2026, 12, 10, 23, 59, 59, tzinfo=dt.timezone.utc))
+    assert m_exp_last.pins[0].status == 'expiring_soon' and m_exp_last.pins[0].protecting
+
+    m_grace_start = gc.load_pin_manifest(cache, now_utc=dt.datetime(2026, 12, 11, 0, 0, 0, tzinfo=dt.timezone.utc))
+    assert m_grace_start.pins[0].status == 'grace' and m_grace_start.pins[0].protecting
+    assert m_grace_start.pins[0].protection_ends_utc == '2026-12-18T00:00:00Z'
+    assert m_grace_start.pins[0].protected_through_utc == '2026-12-17T23:59:59Z'
+
+    # (c) Last second of 7th grace day (23:59:59Z still protected) vs next second (00:00:00Z unprotected).
+    t_grace_last = dt.datetime(2026, 12, 17, 23, 59, 59, tzinfo=dt.timezone.utc)
+    t_expired = dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc)
+    backdate(cache / 'builds/idle', age=t_grace_last.timestamp() - 30 * 86400)
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda root, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+    args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+
+    assert gc.collect(cache, args, now_utc=t_grace_last) == 0
+    assert (cache / 'builds/idle').exists()  # still protected at 2026-12-17T23:59:59Z
+
+    assert gc.collect(cache, args, now_utc=t_expired) == 0
+    assert not (cache / 'builds/idle').exists()  # unprotected at 2026-12-18T00:00:00Z
+
+
+def test_utc_expiry_ignores_asia_shanghai_local_date_rollover(cache):
+    # I4: under TZ=Asia/Shanghai (UTC+8), 2026-12-17T20:17:00Z is 2026-12-18 04:17:00+08:00 local time.
+    # Local date has already crossed past grace end (12-18), but UTC is still 12-17 -> MUST remain protected!
+    write_pins(cache, [
+        {'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-12-10', 'reason': 'UTC+8 timezone test'},
+    ])
+    probe = f"""
+import datetime as dt, importlib.machinery, importlib.util, sys
+from pathlib import Path
+
+loader = importlib.machinery.SourceFileLoader('cache_gc_tz', {str(SCRIPT)!r})
+spec = importlib.util.spec_from_loader('cache_gc_tz', loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules['cache_gc_tz'] = mod
+loader.exec_module(mod)
+
+root = Path({str(cache)!r})
+# 2026-12-10T20:17:00Z == 2026-12-11T04:17:00+08:00 local (still expiry day in UTC!)
+t_exp_local_rollover = dt.datetime(2026, 12, 10, 20, 17, 0, tzinfo=dt.timezone.utc)
+assert dt.datetime.fromtimestamp(t_exp_local_rollover.timestamp()).date() == dt.date(2026, 12, 11)
+m1 = mod.load_pin_manifest(root, now_utc=t_exp_local_rollover)
+assert m1.pins[0].status == 'expiring_soon' and m1.pins[0].protecting
+
+# 2026-12-17T20:17:00Z == 2026-12-18T04:17:00+08:00 local (local past grace, UTC still grace day 7!)
+t_grace_local_rollover = dt.datetime(2026, 12, 17, 20, 17, 0, tzinfo=dt.timezone.utc)
+assert dt.datetime.fromtimestamp(t_grace_local_rollover.timestamp()).date() == dt.date(2026, 12, 18)
+m2 = mod.load_pin_manifest(root, now_utc=t_grace_local_rollover)
+assert m2.pins[0].status == 'grace' and m2.pins[0].protecting
+
+# 2026-12-18T00:00:00Z == 2026-12-18T08:00:00+08:00 local (UTC protection ended!)
+t_utc_end = dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc)
+m3 = mod.load_pin_manifest(root, now_utc=t_utc_end)
+assert m3.pins[0].status == 'expired' and not m3.pins[0].protecting
+print('TZ_OK')
+"""
+    result = subprocess.run(
+        [sys.executable, '-c', probe],
+        capture_output=True, text=True, env={**os.environ, 'TZ': 'Asia/Shanghai'}, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert 'TZ_OK' in result.stdout
+
+
+def test_mid_run_manifest_reread_honors_new_pin_and_aborts_on_corruption(tmp_path, monkeypatch):
+    # N1 & N9: manifest is reread immediately before each deletion (without waiting 60s).
+    # Case 1: a new pin is added after the 1st deletion -> 2nd candidate is kept!
+    root1 = tmp_path / 'midrun_pin'
+    make(root1 / 'builds/aaa/blob', size=4096)
+    make(root1 / 'builds/bbb/blob', size=4096)
+    backdate(root1 / 'builds/aaa')
+    backdate(root1 / 'builds/bbb')
+    future = (utc_today() + dt.timedelta(days=10)).isoformat()
+
+    monkeypatch.setattr(gc, 'docker_mounts', lambda: [])
+    monkeypatch.setattr(gc, 'process_paths', lambda root, ignore_own_cmdline=False: ([], 0))
+    monkeypatch.setattr(gc, 'held_lock_inodes', lambda: set())
+    real_remove = gc.remove
+
+    def add_pin_after_first(path):
+        real_remove(path)
+        if path.name == 'aaa':
+            write_pins(root1, [{'path': 'builds/bbb', 'owner': 'agy', 'expires': future, 'reason': 'Added mid-run'}])
+
+    monkeypatch.setattr(gc, 'remove', add_pin_after_first)
+    args = type('Args', (), {'days': 7.0, 'dry_run': False, 'no_docker_prune': True})()
+    assert gc.collect(root1, args) == 0
+    assert not (root1 / 'builds/aaa').exists()
+    assert (root1 / 'builds/bbb/blob').is_file()
+
+    # Case 2: manifest becomes malformed after the 1st deletion -> stops with exit 2 and logs ABORTED!
+    root2 = tmp_path / 'midrun_corrupt'
+    make(root2 / 'builds/aaa/blob', size=4096)
+    make(root2 / 'builds/bbb/blob', size=4096)
+    backdate(root2 / 'builds/aaa')
+    backdate(root2 / 'builds/bbb')
+
+    def corrupt_after_first(path):
+        real_remove(path)
+        if path.name == 'aaa':
+            (root2 / gc.PINS_FILE).write_text('{corrupt mid-run', encoding='utf-8')
+
+    monkeypatch.setattr(gc, 'remove', corrupt_after_first)
+    assert gc.collect(root2, args) == 2
+    assert not (root2 / 'builds/aaa').exists()
+    assert (root2 / 'builds/bbb/blob').is_file()
+    log_lines = (root2 / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1
+    assert 'ABORTED exit=2' in log_lines[0] and 'deleted=1/2' in log_lines[0]
+    assert 'deleted_allocated=' in log_lines[0]
+
+
+def test_no_manifest_docker_failure_skips_placement_cleanup_and_bad_manifest_stops_placement_cleanup(cache, tmp_path):
+    # NIT 5 & NIT 8: run cache-gc WITH placement cleanup enabled (no --no-placement-prune).
+    sentinel = tmp_path / 'gh_invoked'
+    bin_dir = tmp_path / 'bin_sentinel'
+    bin_dir.mkdir()
+    (bin_dir / 'gh').write_text(f'#!/bin/sh\ntouch {str(sentinel)!r}\necho \'{{"data":{{"repository":{{"pullRequests":{{"pageInfo":{{"hasNextPage":false}},"nodes":[]}}}}}}}}\'\n')
+    (bin_dir / 'gh').chmod(0o755)
+    (bin_dir / 'docker').write_text('#!/bin/sh\nexit 1\n')
+    (bin_dir / 'docker').chmod(0o755)
+    env_fail_docker = {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}'}
+
+    # NIT 5: with NO manifest and Docker failing at startup, placement cleanup is skipped.
+    res_docker = subprocess.run(
+        [sys.executable, str(SCRIPT), '--root', str(cache), '--no-docker-prune'],
+        capture_output=True, text=True, env=env_fail_docker, timeout=120,
+    )
+    assert res_docker.returncode == 2
+    assert not sentinel.exists()
+    assert (cache / 'builds/idle').exists()
+
+    # NIT 8: with working Docker, placement cleanup ON, and a BAD manifest, placement cleanup is skipped.
+    (bin_dir / 'docker').write_text('#!/bin/sh\ncase "$1" in ps) ;; esac\n')
+    (bin_dir / 'docker').chmod(0o755)
+    (cache / gc.PINS_FILE).write_text('{bad manifest', encoding='utf-8')
+    res_bad = subprocess.run(
+        [sys.executable, str(SCRIPT), '--root', str(cache), '--no-docker-prune'],
+        capture_output=True, text=True, env=env_fail_docker, timeout=120,
+    )
+    assert res_bad.returncode == 2
+    assert 'invalid evidence pin manifest' in res_bad.stderr
+    assert not sentinel.exists()
     assert (cache / 'builds/idle').exists()

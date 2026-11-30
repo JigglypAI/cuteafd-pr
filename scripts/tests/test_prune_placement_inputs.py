@@ -1,9 +1,11 @@
 """scripts/dev/prune-placement-inputs: keep every referenced publication, delete only the rest."""
+import datetime as dt
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -197,3 +199,184 @@ def test_store_ancestor_mounts_do_not_protect_but_store_and_inside_mounts_do(cac
     assert names(chosen) == {sha(3), sha(4), sha(8)}
     chosen, _ = prune.plan(cache, 2, references(cache, mounts=[store / 'current']))  # resolves to its target
     assert sha(6) not in names(chosen)
+
+
+def _fake_tools(tmp_path, *, docker_fail=False, gh_fail=False):
+    bin_dir = tmp_path / 'bin_tools'
+    bin_dir.mkdir(exist_ok=True)
+    docker_body = 'exit 1\n' if docker_fail else 'case "$1" in ps) ;; esac\n'
+    gh_body = ('exit 1\n' if gh_fail else
+               'echo \'{"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}\'\n')
+    for tool, body in (('docker', docker_body), ('gh', gh_body)):
+        script = bin_dir / tool
+        script.write_text('#!/bin/sh\n' + body)
+        script.chmod(0o755)
+    return {**os.environ, 'PATH': f'{bin_dir}:{os.environ["PATH"]}'}
+
+
+def _write_pins(cache, pins):
+    (cache / prune.GC.PINS_FILE).write_text(json.dumps({'schema': 1, 'pins': pins}, indent=2) + '\n', encoding='utf-8')
+
+
+def test_active_and_grace_evidence_pins_keep_placement_publications_direct_and_via_cache_gc(cache, tmp_path):
+    store = cache / 'builds/placement-inputs'
+    v4 = cache / 'builds/v4-placement-inputs'
+    # Add 10 newer publications to push sha(3), sha(4), sha(8) past --keep-newest 10 for cache-gc too.
+    for index in range(300, 310):
+        publish(store, sha(index), sha(index), age_days=0.1)
+    # Also add an extra older v4 publication that is unreferenced except via store-level grace pin.
+    publish(v4, sha(103), sha(103), age_days=20)
+    today_utc = dt.datetime.now(dt.timezone.utc).date()
+    future = (today_utc + dt.timedelta(days=14)).isoformat()
+    in_grace = (today_utc - dt.timedelta(days=3)).isoformat()  # within 7-day post-expiry grace window
+    _write_pins(cache, [
+        {'path': f'builds/placement-inputs/{sha(8)}', 'owner': 'agy', 'expires': future, 'reason': 'Exact pinned pub'},
+        {'path': f'builds/placement-inputs/{sha(3)}/INPUTS.json', 'owner': 'claude', 'expires': future, 'reason': 'Child file pin'},
+        {'path': 'builds/v4-placement-inputs', 'owner': 'codex', 'expires': in_grace, 'reason': 'Whole store grace pin'},
+    ])
+    env = _fake_tools(tmp_path)
+
+    # 1. Direct real script invocation (dry-run then --delete with --keep-newest 2).
+    direct_dry = subprocess.run(
+        [sys.executable, str(SCRIPT), '--root', str(cache), '--keep-newest', '2', '--verbose'],
+        capture_output=True, text=True, env=env, timeout=120,
+    )
+    assert direct_dry.returncode == 0, direct_dry.stderr
+    assert f'pinned by agy until {future}' in direct_dry.stdout
+    assert f'pinned by claude until {future}' in direct_dry.stdout
+    assert f'pinned by codex until {in_grace} (grace' in direct_dry.stdout
+    assert sha(8) not in direct_dry.stdout.split('kept')[0]
+
+    direct_del = subprocess.run(
+        [sys.executable, str(SCRIPT), '--root', str(cache), '--keep-newest', '2', '--delete', '--verbose'],
+        capture_output=True, text=True, env=env, timeout=120,
+    )
+    assert direct_del.returncode == 0, direct_del.stderr
+    # Pinned publications (exact, child-pinned, and parent-store grace-pinned) MUST survive.
+    assert (store / sha(8) / 'INPUTS.json').is_file()
+    assert (store / sha(3) / 'INPUTS.json').is_file()
+    assert (v4 / sha(103) / 'INPUTS.json').is_file()
+    # Unpinned unreferenced publication sha(4) is deleted normally.
+    assert not (store / sha(4)).exists()
+
+    # 2. Invoked through real cache-gc (with placement cleanup ON, default --keep-newest 10).
+    for index in range(310, 320):  # ensure 10 newer pubs push sha(3), sha(8), sha(9) past --keep-newest 10
+        publish(store, sha(index), sha(index), age_days=0.05)
+    for index in range(410, 420):  # ensure 10 newer v4 pubs push sha(103) past --keep-newest 10
+        publish(v4, sha(index), sha(index), age_days=0.05)
+    publish(store, sha(9), sha(9), age_days=25)  # unpinned doomed pub for cache-gc pass
+    via_gc = subprocess.run(
+        [sys.executable, str(ROOT / 'scripts/dev/cache-gc'), '--root', str(cache),
+         '--no-docker-prune', '--days', '10000'],
+        capture_output=True, text=True, env=env, timeout=120,
+    )
+    assert via_gc.returncode == 0, via_gc.stderr
+    assert (store / sha(8) / 'INPUTS.json').is_file()
+    assert (store / sha(3) / 'INPUTS.json').is_file()
+    assert (v4 / sha(103) / 'INPUTS.json').is_file()
+    assert not (store / sha(9)).exists()
+
+
+def test_expired_evidence_pin_past_grace_allows_placement_pruning_direct_and_via_cache_gc(cache, tmp_path):
+    store = cache / 'builds/placement-inputs'
+    for index in range(300, 310):
+        publish(store, sha(index), sha(index), age_days=0.1)
+    publish(store, sha(9), sha(9), age_days=25)
+    today_utc = dt.datetime.now(dt.timezone.utc).date()
+    expired = (today_utc - dt.timedelta(days=8)).isoformat()  # strictly past 7-day grace window
+    _write_pins(cache, [
+        {'path': f'builds/placement-inputs/{sha(8)}', 'owner': 'agy', 'expires': expired, 'reason': 'Expired direct'},
+        {'path': f'builds/placement-inputs/{sha(9)}', 'owner': 'agy', 'expires': expired, 'reason': 'Expired via gc'},
+    ])
+    env = _fake_tools(tmp_path)
+
+    # Direct invocation deletes expired sha(8) and sha(9).
+    direct = subprocess.run(
+        [sys.executable, str(SCRIPT), '--root', str(cache), '--keep-newest', '10', '--delete'],
+        capture_output=True, text=True, env=env, timeout=120,
+    )
+    assert direct.returncode == 0, direct.stderr
+    assert f'expired evidence pin (not protecting): builds/placement-inputs/{sha(8)}' in direct.stderr
+    assert not (store / sha(8)).exists()
+    assert not (store / sha(9)).exists()
+
+    # Recreate sha(9) and verify cache-gc also prunes past-grace expired placement pin.
+    publish(store, sha(9), sha(9), age_days=25)
+    via_gc = subprocess.run(
+        [sys.executable, str(ROOT / 'scripts/dev/cache-gc'), '--root', str(cache),
+         '--no-docker-prune', '--days', '10000'],
+        capture_output=True, text=True, env=env, timeout=120,
+    )
+    assert via_gc.returncode == 0, via_gc.stderr
+    assert not (store / sha(9)).exists()
+
+
+@pytest.mark.parametrize('bad_manifest', [
+    '{not valid json',
+    '{"schema": 1, "pins": [], "pins": []}',
+])
+def test_bad_manifest_stops_placement_prune_exit_2_direct_and_via_cache_gc(cache, tmp_path, bad_manifest):
+    store = cache / 'builds/placement-inputs'
+    for index in range(300, 310):
+        publish(store, sha(index), sha(index), age_days=0.1)
+    (cache / prune.GC.PINS_FILE).write_text(bad_manifest, encoding='utf-8')
+    env = _fake_tools(tmp_path)
+
+    # Direct dry-run: exits 2, deletes nothing, does not write cache-gc.log.
+    dry = subprocess.run(
+        [sys.executable, str(SCRIPT), '--root', str(cache), '--keep-newest', '2'],
+        capture_output=True, text=True, env=env, timeout=120,
+    )
+    assert dry.returncode == 2
+    assert 'invalid evidence pin manifest' in dry.stderr
+    assert 'deleting nothing' in dry.stderr
+    assert (store / sha(8)).is_dir()
+    assert not (cache / 'cache-gc.log').exists()
+
+    # Direct --delete: exits 2, deletes nothing, logs ABORTED exit=2 to cache-gc.log.
+    direct = subprocess.run(
+        [sys.executable, str(SCRIPT), '--root', str(cache), '--keep-newest', '2', '--delete'],
+        capture_output=True, text=True, env=env, timeout=120,
+    )
+    assert direct.returncode == 2
+    assert 'invalid evidence pin manifest' in direct.stderr
+    assert (store / sha(8)).is_dir() and (store / sha(4)).is_dir() and (store / sha(3)).is_dir()
+    log_lines = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1
+    assert 'ABORTED exit=2' in log_lines[0] and 'deleted=0/0' in log_lines[0]
+
+    # Via cache-gc (with placement cleanup ON): exits 2, deletes nothing, logs ABORTED exit=2.
+    via_gc = subprocess.run(
+        [sys.executable, str(ROOT / 'scripts/dev/cache-gc'), '--root', str(cache),
+         '--no-docker-prune', '--days', '10000'],
+        capture_output=True, text=True, env=env, timeout=120,
+    )
+    assert via_gc.returncode == 2
+    assert 'invalid evidence pin manifest' in via_gc.stderr
+    assert (store / sha(8)).is_dir() and (store / sha(4)).is_dir() and (store / sha(3)).is_dir()
+    log_lines = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 2
+    assert 'ABORTED exit=2' in log_lines[1]
+
+
+def test_mid_run_manifest_corruption_stops_placement_prune_with_exit_2_and_logs_aborted(cache, monkeypatch):
+    store = cache / 'builds/placement-inputs'
+    real_remove = prune.remove
+    removed = []
+
+    def corrupt_after_first(publication, store_dir):
+        real_remove(publication, store_dir)
+        removed.append(publication.path.name)
+        if len(removed) == 1:
+            (cache / prune.GC.PINS_FILE).write_text('{corrupt mid-run', encoding='utf-8')
+
+    monkeypatch.setattr(prune, 'remove', corrupt_after_first)
+    code = run(cache, monkeypatch, '--delete', heads={}, mounts=[])
+    assert code == 2
+    assert len(removed) == 1
+    # Two of the three eligible publications (sha 3, 4, 8) remain untouched after abort.
+    remaining = [s for s in (sha(3), sha(4), sha(8)) if (store / s).is_dir()]
+    assert len(remaining) == 2
+    log_lines = (cache / 'cache-gc.log').read_text(encoding='utf-8').splitlines()
+    assert len(log_lines) == 1
+    assert 'ABORTED exit=2' in log_lines[0] and 'deleted=1/3' in log_lines[0]

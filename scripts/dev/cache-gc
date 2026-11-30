@@ -2,6 +2,7 @@
 """Delete idle build scratch under the cache root (peerswarm.state/caches; run daily).
 
   scripts/dev/cache-gc [--days 7] [--dry-run] [--root DIR] [--no-docker-prune]
+  scripts/dev/cache-gc --check-pins [--root DIR]
 
 Candidates, each judged by the newest mtime of anything inside it (the entry
 itself, every file and directory, symlinks not followed):
@@ -21,29 +22,63 @@ A candidate idle for at least --days is deleted unless any of these holds:
   it, or names a path inside it on its command line or in its environment
   (cmdline is readable for every user's processes; the rest only for ours);
 - a file inside it is held by a flock or POSIX lock (/proc/locks);
-- it matches an active entry in ROOT/evidence-pins.json (explicit evidence pin
-  with owner, YYYY-MM-DD expiry, and reason; malformed manifests fail closed
-  without deleting anything);
+- it matches a protecting entry in ROOT/evidence-pins.json (explicit evidence
+  pin with owner, UTC YYYY-MM-DD expiry at most 90 days ahead, and reason;
+  malformed, unreadable, duplicate-key, or escaping manifests fail closed
+  with exit 2 without deleting anything);
 - part of it cannot be read, or a directory in it is neither ours nor
   writable (a partial delete is worse than none).
+
+Evidence pin semantics (ROOT/evidence-pins.json):
+
+- Dates are evaluated strictly in UTC. Expiry must be at most 90 UTC days ahead
+  (renewals use a new entry with an explicit reason).
+- Daily warnings are emitted during the final 7 days up to and including the
+  expiry date (expires - 6 days .. expires UTC), and during a 7-day post-expiry
+  grace window (expires + 1 day .. expires + 7 days UTC). Protection remains in
+  force through (expires + 7 days) 23:59:59Z and ends at (expires + 8 days)
+  00:00:00Z, after which normal cleanup applies.
+- A pin through a symlink inside builds/ or wip-run/ protects BOTH the written
+  path (keeping its containing directory alive) and the resolved target path.
+  Other symlinks *inside* a pinned folder that point elsewhere are NOT
+  automatically protected; pin those external targets explicitly too.
+- A pin protects candidates that are, contain, or sit inside the pinned path,
+  not sibling candidates: pinning builds/T/cpu-gate.json keeps builds/T as a
+  whole-task candidate, but does not protect sibling scratch such as
+  builds/T/head/tmp. Pin the whole evidence folder (e.g. builds/T) to protect
+  everything inside it from cache-gc.
+- Pins are enforced only by cache-gc and prune-placement-inputs. Other tools
+  (such as cpu-gate or WIP launchers) do not read pins and may overwrite or
+  remove reused directories; never reuse the name of a pinned folder.
+- The manifest is reread immediately before each deletion, narrowing races,
+  though a pin added between that check and rmtree() (or during rmtree()) can
+  still be missed. Edit manifests atomically via a temp file in ROOT, validate
+  with --check-pins, fsync, then os.replace; do not edit in place.
+- Use --check-pins to validate ROOT/evidence-pins.json read-only and print
+  every pin's status, resolved target, disk existence, and exact UTC
+  protection-end timestamp without touching locks, Docker, placement stores,
+  or any files.
 
 Holders of the <cache root>/*.lock hardware and build locks are covered
 by the process checks: the lock files carry no owner, but every process that
 holds one (and every child it runs) is scanned. Docker unreachable while the
-docker CLI exists aborts the run without deleting anything.
+docker CLI exists aborts the run without deleting anything (and skips
+prune-placement-inputs even when no pin manifest exists).
 
 Never touched: the shared stores beside builds/ (bench, fidelity, console,
 instances, jit, kache, sccache, cargo-home, hwq, tools, lock files, ...) -
 only the directories listed above are scanned at all. Also prunes Docker's
 build cache older than --days. Freed space is measured with statvfs before
 and after (builds/ is a btrfs reflink/hardlink farm, so per-entry sizes
-overstate what a delete frees). Appends one summary line per run to
-ROOT/cache-gc.log; --dry-run prints what would go and logs nothing.
+overstate what a delete frees). Appends one summary line per run (including
+ABORTED exit-2 stops) to ROOT/cache-gc.log; --dry-run prints what would go
+and logs nothing.
 
 Then runs scripts/dev/prune-placement-inputs on the placement-input stores
-(with --delete unless --dry-run; --no-placement-prune skips it): those stores
-are rewritten daily, so the idle rule above never reaches their old
-publications. That script keeps every referenced publication.
+(with --delete unless --dry-run; --no-placement-prune skips it, and any exit-2
+abort above skips it too): those stores are rewritten daily, so the idle rule
+above never reaches their old publications. That script keeps every referenced
+or pinned publication and fails closed on bad manifests.
 """
 from __future__ import annotations
 
@@ -70,6 +105,10 @@ PIN_TOP_DIRS = frozenset({'builds', 'wip-run'})
 PIN_REQUIRED_KEYS = frozenset({'path', 'owner', 'expires', 'reason'})
 PIN_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 PIN_GLOB_CHARS = frozenset('*?[]')
+PIN_MAX_FILE_BYTES = 1024 * 1024
+PIN_MAX_TTL_DAYS = 90
+PIN_WARN_DAYS = 7
+PIN_GRACE_DAYS = 7
 
 
 class PinError(ValueError):
@@ -78,11 +117,44 @@ class PinError(ValueError):
 
 @dataclass(frozen=True)
 class EvidencePin:
+    written_path: Path
     path: Path
+    protected_paths: tuple
     rel: str
     owner: str
     expires: dt.date
     reason: str
+    status: str  # 'active' | 'expiring_soon' | 'grace' | 'expired'
+    protection_ends_utc: str
+    protected_through_utc: str
+    exists: bool
+
+    @property
+    def protecting(self) -> bool:
+        return self.status in ('active', 'expiring_soon', 'grace')
+
+
+@dataclass(frozen=True)
+class PinManifest:
+    path: Path
+    found: bool
+    pins: tuple
+    now_utc: dt.datetime
+
+    @property
+    def active(self) -> list:
+        """All pins currently protecting evidence (active, expiring_soon, and grace)."""
+        return [pin for pin in self.pins if pin.protecting]
+
+    @property
+    def expired(self) -> list:
+        """Pins whose protection (including grace window) has ended."""
+        return [pin for pin in self.pins if not pin.protecting]
+
+    @property
+    def missing_targets(self) -> list:
+        """Protecting pins whose target path does not currently exist on disk."""
+        return [pin for pin in self.pins if pin.protecting and not pin.exists]
 
 
 @dataclass
@@ -108,6 +180,18 @@ def log(message):
     print(f'cache-gc: {message}', file=sys.stderr, flush=True)
 
 
+def utc_now(now_utc=None) -> dt.datetime:
+    if now_utc is None:
+        return dt.datetime.now(dt.timezone.utc)
+    if now_utc.tzinfo is None:
+        raise ValueError('now_utc must be timezone-aware')
+    return now_utc.astimezone(dt.timezone.utc)
+
+
+def utc_stamp(now_utc=None) -> str:
+    return utc_now(now_utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
 @functools.lru_cache(maxsize=65536)
 def real(path):
     return Path(os.path.realpath(path))
@@ -122,9 +206,40 @@ def inside(path, root):
     return path == root or path.is_relative_to(root)
 
 
+def pin_matches(path: Path, pin: EvidencePin) -> bool:
+    """True when candidate path (lexical or resolved) matches any protected path of pin."""
+    lexical = real(path.parent) / path.name
+    target = real(path)
+    return any(related(target, protected) or related(lexical, protected)
+               for protected in pin.protected_paths)
+
+
+def pin_protection_reason(path: Path, pins) -> str:
+    """Human-readable pin protection reason for path, or '' when unprotected."""
+    for pin in pins:
+        if pin_matches(path, pin):
+            state = 'grace' if pin.status == 'grace' else 'active'
+            return (f'pinned by {pin.owner} until {pin.expires.isoformat()} '
+                    f'({state}, protected until {pin.protection_ends_utc}): {pin.reason}')
+    return ''
+
+
+def _reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise PinError(f'duplicate JSON key {key!r} in {PINS_FILE}')
+        result[key] = value
+    return result
+
+
 def _validate_pin_text(value, field_name, index):
     if not isinstance(value, str):
         raise PinError(f'pins[{index}].{field_name} must be a string')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError as error:
+        raise PinError(f'pins[{index}].{field_name} contains invalid UTF-8 surrogate characters') from error
     cleaned = value.strip()
     if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise PinError(f'pins[{index}].{field_name} must be a non-empty single-line string')
@@ -134,6 +249,10 @@ def _validate_pin_text(value, field_name, index):
 def _validate_pin_path(root, raw_path, index):
     if not isinstance(raw_path, str):
         raise PinError(f'pins[{index}].path must be a string')
+    try:
+        raw_path.encode('utf-8')
+    except UnicodeEncodeError as error:
+        raise PinError(f'pins[{index}].path contains invalid UTF-8 surrogate characters') from error
     if not raw_path or raw_path != raw_path.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
         raise PinError(f'pins[{index}].path must be a clean relative path')
     if raw_path.startswith('/') or '\\' in raw_path:
@@ -147,35 +266,69 @@ def _validate_pin_path(root, raw_path, index):
     if len(posix.parts) < 2 or posix.parts[0] not in PIN_TOP_DIRS:
         raise PinError(f'pins[{index}].path must target an entry inside builds/ or wip-run/: {raw_path!r}')
     top = posix.parts[0]
-    real_root = real(root)
-    real_top = real(real_root / top)
+    try:
+        real_root = real(root)
+        real_top = real(real_root / top)
+    except OSError as error:
+        raise PinError(f'pins[{index}].path cannot resolve cache root: {error}') from error
     if not inside(real_top, real_root) or real_top == real_root:
         raise PinError(f'pins[{index}].path base directory {top}/ escapes cache root')
+    written = real_top.joinpath(*posix.parts[1:])
+    protected = [written]
     # Reject symlinks anywhere along the path that escape real(root / top) or resolve back to top itself.
-    cur = real_root
-    for depth, part in enumerate(posix.parts):
+    # Record both the written path and symlink targets along the chain so neither a link's parent
+    # directory nor its target can be deleted while the pin is active.
+    cur = real_top
+    for offset, part in enumerate(posix.parts[1:], start=1):
         cur = cur / part
-        if depth >= 1:
+        try:
             resolved_cur = real(cur)
-            if not inside(resolved_cur, real_top) or resolved_cur == real_top:
-                raise PinError(f'pins[{index}].path escapes {top}/ via symlink: {raw_path!r}')
-    resolved = real(cur)
+        except OSError as error:
+            raise PinError(f'pins[{index}].path cannot resolve {raw_path!r}: {error}') from error
+        if not inside(resolved_cur, real_top) or resolved_cur == real_top:
+            raise PinError(f'pins[{index}].path escapes {top}/ via symlink: {raw_path!r}')
+        try:
+            is_link = cur.is_symlink()
+        except OSError as error:
+            raise PinError(f'pins[{index}].path cannot stat {raw_path!r}: {error}') from error
+        if is_link:
+            tail = posix.parts[offset + 1:]
+            via_target = resolved_cur.joinpath(*tail) if tail else resolved_cur
+            if via_target not in protected:
+                protected.append(via_target)
+    try:
+        resolved = real(cur)
+    except OSError as error:
+        raise PinError(f'pins[{index}].path cannot resolve {raw_path!r}: {error}') from error
     if not inside(resolved, real_top) or resolved == real_top:
         raise PinError(f'pins[{index}].path resolves outside {top}/: {raw_path!r}')
-    return resolved, '/'.join(posix.parts)
+    if resolved not in protected:
+        protected.append(resolved)
+    exists = written.exists()
+    return written, resolved, tuple(protected), '/'.join(posix.parts), exists
 
 
-def load_pins(root, today=None):
-    """Load and strictly validate ROOT/evidence-pins.json; return (active, expired).
+def load_pin_manifest(root, *, now_utc=None, today=None) -> PinManifest:
+    """Load and strictly validate ROOT/evidence-pins.json; return PinManifest.
 
-    Missing manifest returns ([], []). Any unreadable, non-regular, escaping, or
+    Missing manifest (FileNotFoundError on lstat) returns found=False with no pins.
+    Any unreadable, non-regular, oversized, duplicate-key, escaping, >90d TTL, or
     malformed manifest raises PinError so callers fail closed without deleting.
     """
+    now_dt = utc_now(now_utc)
+    today_utc = today if today is not None else now_dt.date()
     pins_path = root / PINS_FILE
-    if not os.path.lexists(pins_path):
-        return [], []
-    real_root = real(root)
-    resolved_manifest = real(pins_path)
+    try:
+        os.lstat(pins_path)
+    except FileNotFoundError:
+        return PinManifest(path=pins_path, found=False, pins=(), now_utc=now_dt)
+    except OSError as error:
+        raise PinError(f'cannot stat {PINS_FILE}: {error}') from error
+    try:
+        real_root = real(root)
+        resolved_manifest = real(pins_path)
+    except OSError as error:
+        raise PinError(f'cannot resolve {PINS_FILE}: {error}') from error
     if not inside(resolved_manifest, real_root) or resolved_manifest == real_root:
         raise PinError(f'{PINS_FILE} symlink escapes cache root')
     try:
@@ -184,9 +337,21 @@ def load_pins(root, today=None):
         raise PinError(f'cannot stat {PINS_FILE}: {error}') from error
     if not stat.S_ISREG(info.st_mode):
         raise PinError(f'{PINS_FILE} must be a regular file')
+    if info.st_size > PIN_MAX_FILE_BYTES:
+        raise PinError(f'{PINS_FILE} exceeds maximum size of {PIN_MAX_FILE_BYTES} bytes')
     try:
-        data = json.loads(pins_path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        with open(pins_path, 'rb') as stream:
+            raw_bytes = stream.read(PIN_MAX_FILE_BYTES + 1)
+    except OSError as error:
+        raise PinError(f'cannot read {PINS_FILE}: {error}') from error
+    if len(raw_bytes) > PIN_MAX_FILE_BYTES:
+        raise PinError(f'{PINS_FILE} exceeds maximum size of {PIN_MAX_FILE_BYTES} bytes')
+    try:
+        text = raw_bytes.decode('utf-8')
+        data = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+    except PinError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as error:
         raise PinError(f'cannot read/parse {PINS_FILE}: {error}') from error
     if not isinstance(data, dict):
         raise PinError(f'{PINS_FILE} root must be a JSON object')
@@ -198,9 +363,8 @@ def load_pins(root, today=None):
     entries = data['pins']
     if not isinstance(entries, list):
         raise PinError(f'{PINS_FILE} "pins" must be a JSON array')
-    if today is None:
-        today = dt.date.today()
-    active, expired = [], []
+    max_expires = today_utc + dt.timedelta(days=PIN_MAX_TTL_DAYS)
+    pins = []
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             raise PinError(f'pins[{index}] must be a JSON object')
@@ -209,19 +373,121 @@ def load_pins(root, today=None):
             missing = sorted(PIN_REQUIRED_KEYS - keys)
             extra = sorted(keys - PIN_REQUIRED_KEYS)
             raise PinError(f'pins[{index}] keys mismatch (missing={missing}, extra={extra})')
-        resolved, rel = _validate_pin_path(root, entry['path'], index)
+        written, resolved, protected_paths, rel, exists = _validate_pin_path(root, entry['path'], index)
         owner = _validate_pin_text(entry['owner'], 'owner', index)
         reason = _validate_pin_text(entry['reason'], 'reason', index)
         raw_expires = entry['expires']
-        if not isinstance(raw_expires, str) or not PIN_DATE_RE.match(raw_expires):
+        if not isinstance(raw_expires, str):
+            raise PinError(f'pins[{index}].expires must be YYYY-MM-DD: {raw_expires!r}')
+        try:
+            raw_expires.encode('utf-8')
+        except UnicodeEncodeError as error:
+            raise PinError(f'pins[{index}].expires contains invalid UTF-8 surrogate characters') from error
+        if not PIN_DATE_RE.match(raw_expires):
             raise PinError(f'pins[{index}].expires must be YYYY-MM-DD: {raw_expires!r}')
         try:
             expires = dt.date.fromisoformat(raw_expires)
         except ValueError as error:
             raise PinError(f'pins[{index}].expires is not a valid calendar date: {raw_expires!r}') from error
-        pin = EvidencePin(path=resolved, rel=rel, owner=owner, expires=expires, reason=reason)
-        (active if today <= expires else expired).append(pin)
-    return active, expired
+        if expires > max_expires:
+            raise PinError(
+                f'pins[{index}].expires exceeds maximum TTL of {PIN_MAX_TTL_DAYS} days '
+                f'from UTC today ({today_utc.isoformat()}): {raw_expires!r} '
+                f'(max {max_expires.isoformat()}; renew with a new entry and reason when needed)'
+            )
+        grace_last_day = expires + dt.timedelta(days=PIN_GRACE_DAYS)
+        protection_end_day = grace_last_day + dt.timedelta(days=1)
+        protection_ends_utc = f'{protection_end_day.isoformat()}T00:00:00Z'
+        protected_through_utc = f'{grace_last_day.isoformat()}T23:59:59Z'
+        days_until_expiry = (expires - today_utc).days
+        if days_until_expiry > PIN_WARN_DAYS - 1:
+            status = 'active'
+        elif days_until_expiry >= 0:
+            status = 'expiring_soon'
+        elif today_utc <= grace_last_day:
+            status = 'grace'
+        else:
+            status = 'expired'
+        pins.append(EvidencePin(
+            written_path=written,
+            path=resolved,
+            protected_paths=protected_paths,
+            rel=rel,
+            owner=owner,
+            expires=expires,
+            reason=reason,
+            status=status,
+            protection_ends_utc=protection_ends_utc,
+            protected_through_utc=protected_through_utc,
+            exists=exists,
+        ))
+    return PinManifest(path=pins_path, found=True, pins=tuple(pins), now_utc=now_dt)
+
+
+def load_pins(root, today=None, *, now_utc=None):
+    """Compatibility wrapper returning (protecting_pins, expired_pins)."""
+    manifest = load_pin_manifest(root, now_utc=now_utc, today=today)
+    return manifest.active, manifest.expired
+
+
+def report_pins(manifest: PinManifest, emit=log):
+    """Log manifest status, every pin's resolved target & UTC end time, and warnings."""
+    if not manifest.found:
+        emit(f'evidence pin manifest: {manifest.path} (not found; no pins active)')
+        return
+    today_utc = manifest.now_utc.date()
+    n_active = sum(1 for p in manifest.pins if p.status == 'active')
+    n_warn = sum(1 for p in manifest.pins if p.status == 'expiring_soon')
+    n_grace = sum(1 for p in manifest.pins if p.status == 'grace')
+    n_expired = len(manifest.expired)
+    n_missing = len(manifest.missing_targets)
+    emit(f'evidence pin manifest: {manifest.path} (found; utc_now={utc_stamp(manifest.now_utc)}, '
+         f'active={n_active}, expiring_soon={n_warn}, grace={n_grace}, expired={n_expired}, '
+         f'missing_targets={n_missing})')
+    for pin in manifest.pins:
+        exists_text = 'exists' if pin.exists else 'MISSING'
+        if pin.status == 'active':
+            emit(f'evidence pin [active]: {pin.rel} (resolved={pin.path}, owner={pin.owner}, '
+                 f'expires={pin.expires.isoformat()}, protection_ends_utc={pin.protection_ends_utc}, '
+                 f'through={pin.protected_through_utc}, target={exists_text}: {pin.reason})')
+        elif pin.status == 'expiring_soon':
+            days_left = (pin.expires - today_utc).days
+            emit(f'WARNING: evidence pin [expiring_soon, {days_left}d until expiry]: {pin.rel} '
+                 f'(resolved={pin.path}, owner={pin.owner}, expires={pin.expires.isoformat()}, '
+                 f'protection_ends_utc={pin.protection_ends_utc}, through={pin.protected_through_utc}, '
+                 f'target={exists_text}: {pin.reason})')
+        elif pin.status == 'grace':
+            grace_day = (today_utc - pin.expires).days
+            emit(f'WARNING: evidence pin [grace, day {grace_day}/{PIN_GRACE_DAYS}]: {pin.rel} '
+                 f'(resolved={pin.path}, owner={pin.owner}, expires={pin.expires.isoformat()}, '
+                 f'protection_ends_utc={pin.protection_ends_utc}, through={pin.protected_through_utc}, '
+                 f'target={exists_text}: {pin.reason})')
+        else:
+            emit(f'expired evidence pin (not protecting): {pin.rel} (resolved={pin.path}, '
+                 f'owner={pin.owner}, expired={pin.expires.isoformat()}, '
+                 f'protection_ended_utc={pin.protection_ends_utc}, target={exists_text}: {pin.reason})')
+        if pin.protecting and not pin.exists:
+            emit(f'WARNING: evidence pin target does not exist on disk: {pin.rel} '
+                 f'(resolved={pin.path}, owner={pin.owner}, expires={pin.expires.isoformat()}, '
+                 f'protection_ends_utc={pin.protection_ends_utc})')
+
+
+def append_gc_log(root: Path, line: str):
+    """Append one summary or ABORTED line to ROOT/cache-gc.log."""
+    try:
+        with open(root / 'cache-gc.log', 'a', encoding='utf-8') as stream:
+            stream.write(line + '\n')
+    except OSError as error:
+        log(f'could not append to {root / "cache-gc.log"}: {error}')
+
+
+def format_aborted_summary(reason: str, *, exit_code: int = 2, deleted: int = 0, total: int = 0,
+                           deleted_allocated: int = 0, freed: int = 0, now_utc=None,
+                           prefix: str = '') -> str:
+    label = f'{prefix} ' if prefix else ''
+    return (f'{utc_stamp(now_utc)} {label}ABORTED exit={exit_code} '
+            f'deleted={deleted}/{total} deleted_allocated={deleted_allocated} B ({gib(deleted_allocated)}) '
+            f'freed={gib(freed)} (df) reason={reason}')
 
 
 def scan(candidate, cutoff, stop_early=True):
@@ -288,10 +554,10 @@ def layouts(directory, depth=0):
 
 def protection(candidate, env):
     """Why this candidate must stay, or '' when nothing protects it."""
+    pin_reason = pin_protection_reason(candidate.path, env.pins)
+    if pin_reason:
+        return pin_reason
     target = real(candidate.path)
-    for pin in env.pins:
-        if related(target, pin.path):
-            return f'pinned by {pin.owner} until {pin.expires.isoformat()}: {pin.reason}'
     for source in env.mounts:
         if related(target, source):
             return f'mounted by a Docker container: {source}'
@@ -448,7 +714,7 @@ def prune_empty(directory, cutoff, emptied=(), pins=()):
         path = Path(current)
         if path == directory or files:
             continue
-        if pins and any(related(real(path), pin.path) for pin in pins):
+        if pins and any(pin_matches(path, pin) for pin in pins):
             continue
         try:
             if not any(path.iterdir()) and (path.lstat().st_mtime < cutoff or path in emptied):
@@ -481,20 +747,39 @@ def builder_prune(days, dry_run):
     return 'builder ' + (total[-1].split(':', 1)[-1].strip() if total else 'nothing') + ' reclaimed'
 
 
-def main():
+def check_pins(root, *, now_utc=None):
+    """Validate ROOT/evidence-pins.json read-only and print every pin's status."""
+    if not root.is_dir():
+        print(f'evidence pin manifest: {root / PINS_FILE} (cache root does not exist; no pins active)')
+        return 0
+    real.cache_clear()
+    try:
+        manifest = load_pin_manifest(root, now_utc=now_utc)
+    except PinError as error:
+        log(f'invalid evidence pin manifest ({root / PINS_FILE}): {error}')
+        return 2
+    report_pins(manifest, emit=print)
+    return 0
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--days', type=float, default=7.0, help='minimum idle age (default 7)')
     parser.add_argument('--dry-run', action='store_true', help='print what would be deleted and its allocated size')
+    parser.add_argument('--check-pins', action='store_true',
+                        help='validate ROOT/evidence-pins.json read-only, print pin status, and exit without deleting')
     _repo = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(_repo / 'scripts/lib'))
     import cuteafd_paths
     parser.add_argument('--root', type=Path, default=cuteafd_paths.cache_root(_repo))
     parser.add_argument('--no-docker-prune', action='store_true', help='skip docker builder prune')
     parser.add_argument('--no-placement-prune', action='store_true', help='skip prune-placement-inputs')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.days <= 0:
         parser.error('--days must be positive')
     root = args.root.expanduser().resolve()
+    if args.check_pins:
+        return check_pins(root)
     if not root.is_dir():
         log(f'{root} does not exist; nothing to do')
         return 0
@@ -513,53 +798,76 @@ def main():
     return code or pruned.returncode
 
 
-def gather(root, *, today=None):
-    active_pins, expired_pins = load_pins(root, today=today)
+def gather(root, *, now_utc=None, today=None):
+    manifest = load_pin_manifest(root, now_utc=now_utc, today=today)
     mounts = docker_mounts()
     if mounts is None:
-        return None, 0, expired_pins
+        return None, 0, manifest
     busy, partial = process_paths(root)
-    return Environment(mounts=mounts, busy=busy, held_inodes=held_lock_inodes(), pins=active_pins), partial, expired_pins
+    return Environment(mounts=mounts, busy=busy, held_inodes=held_lock_inodes(), pins=manifest.active), partial, manifest
 
 
-def collect(root, args):
-    now = time.time()
-    today = dt.date.fromtimestamp(now)
+def collect(root, args, *, now_utc=None):
+    start_dt = utc_now(now_utc)
+    now = start_dt.timestamp()
     cutoff = now - args.days * 86400
+    real.cache_clear()
     try:
-        env, partial, expired_pins = gather(root, today=today)
+        env, partial, manifest = gather(root, now_utc=start_dt)
     except PinError as error:
-        log(f'invalid evidence pin manifest ({root / PINS_FILE}): {error}; deleting nothing')
+        reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+        log(f'{reason}; deleting nothing')
+        if not args.dry_run:
+            aborted = format_aborted_summary(reason, exit_code=2, now_utc=start_dt)
+            print(aborted)
+            append_gc_log(root, aborted)
         return 2
     gathered = time.time()
     if env is None:
-        log('docker is installed but its containers could not be listed; deleting nothing')
+        reason = 'docker is installed but its containers could not be listed'
+        log(f'{reason}; deleting nothing')
+        if not args.dry_run:
+            aborted = format_aborted_summary(reason, exit_code=2, now_utc=start_dt)
+            print(aborted)
+            append_gc_log(root, aborted)
         return 2
     if partial:
         log(f'{partial} of our processes could only be partly read; their cwd/open files are not checked')
-    for pin in expired_pins:
-        log(f'expired evidence pin (not protecting): {pin.rel} (owner={pin.owner}, expired={pin.expires.isoformat()}: {pin.reason})')
+    report_pins(manifest, emit=log)
     active_pins = env.pins
     chosen, kept = plan(root, args.days, now, env)
     before = free_bytes(root)
-    deleted, errors, emptied = 0, [], set()
+    deleted, deleted_allocated, errors, emptied = 0, 0, [], set()
     for candidate in chosen:
         age = (now - candidate.newest) / 86400
         line = f'{candidate.kind:8} {gib(candidate.allocated):>10}  idle {age:5.1f} d  {candidate.path}'
         if args.dry_run:
             print('would delete ' + line)
             continue
-        # Re-check right before deleting: a task may have resumed or a pin may have been added.
-        if time.time() - gathered > 60:
-            real.cache_clear()
-            try:
-                env, _, _ = gather(root, today=dt.date.fromtimestamp(time.time()))
-            except PinError as error:
-                log(f'invalid evidence pin manifest ({root / PINS_FILE}): {error}; aborting remaining deletions')
-                return 2
-            if env is not None:
-                active_pins = env.pins
-            gathered = time.time()
+        # Reread the pin manifest immediately before each deletion (cheap and fail-closed);
+        # refresh Docker/proc scans every 60s.
+        real.cache_clear()
+        reread_dt = start_dt if now_utc is not None else utc_now()
+        try:
+            if time.time() - gathered > 60:
+                env, _, manifest = gather(root, now_utc=reread_dt)
+                gathered = time.time()
+            else:
+                manifest = load_pin_manifest(root, now_utc=reread_dt)
+                if env is not None:
+                    env.pins = manifest.active
+            active_pins = manifest.active
+        except PinError as error:
+            reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+            log(f'{reason}; aborting remaining deletions')
+            freed = free_bytes(root) - before
+            aborted = format_aborted_summary(
+                reason, exit_code=2, deleted=deleted, total=len(chosen),
+                deleted_allocated=deleted_allocated, freed=freed, now_utc=reread_dt,
+            )
+            print(aborted)
+            append_gc_log(root, aborted)
+            return 2
         fresh = Candidate(candidate.path, candidate.kind)
         scan(fresh, cutoff)
         reason = 'docker query failed' if env is None else fresh.reason or (
@@ -570,6 +878,7 @@ def collect(root, args):
         try:
             remove(candidate.path)
             deleted += 1
+            deleted_allocated += candidate.allocated
             emptied.update(candidate.path.parents)
             print('deleted ' + line)
         except OSError as error:
@@ -578,18 +887,36 @@ def collect(root, args):
     for candidate in kept:
         print(f'kept     {candidate.kind:8} {candidate.path}: {candidate.reason}')
     if not args.dry_run and (root / 'wip-run').is_dir():
+        real.cache_clear()
+        reread_dt = start_dt if now_utc is not None else utc_now()
+        try:
+            manifest = load_pin_manifest(root, now_utc=reread_dt)
+            active_pins = manifest.active
+        except PinError as error:
+            reason = f'invalid evidence pin manifest ({root / PINS_FILE}): {error}'
+            log(f'{reason}; aborting empty-directory cleanup')
+            freed = free_bytes(root) - before
+            aborted = format_aborted_summary(
+                reason, exit_code=2, deleted=deleted, total=len(chosen),
+                deleted_allocated=deleted_allocated, freed=freed, now_utc=reread_dt,
+            )
+            print(aborted)
+            append_gc_log(root, aborted)
+            return 2
         prune_empty(root / 'wip-run', cutoff, emptied, pins=active_pins)
     docker = 'docker prune skipped' if args.no_docker_prune else builder_prune(args.days, args.dry_run)
     freed = free_bytes(root) - before
     allocated = sum(c.allocated for c in chosen)
-    summary = (f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} days={args.days:g} "
+    end_dt = start_dt if now_utc is not None else utc_now()
+    pins_summary = (f'pins active={len(manifest.active)} expired={len(manifest.expired)} '
+                    f'missing={len(manifest.missing_targets)}')
+    summary = (f'{utc_stamp(end_dt)} days={args.days:g} '
                + (f'would delete {len(chosen)} ({gib(allocated)} allocated, shared extents not freed)'
                   if args.dry_run else f'deleted {deleted}/{len(chosen)} freed {gib(freed)} (df)')
-               + f' kept {len(kept)} errors {len(errors)}; {docker}')
+               + f' kept {len(kept)} errors {len(errors)}; {docker}; {pins_summary}')
     print(summary)
     if not args.dry_run:
-        with open(root / 'cache-gc.log', 'a') as stream:
-            stream.write(summary + '\n')
+        append_gc_log(root, summary)
     return 1 if errors else 0
 
 

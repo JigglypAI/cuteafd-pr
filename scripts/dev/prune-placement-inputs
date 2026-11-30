@@ -10,6 +10,9 @@ symlinks are never followed or removed, so `current` itself is never touched.
 
 A publication is kept when any of these holds:
 
+- it matches a protecting entry in ROOT/evidence-pins.json (evaluated using
+  cache-gc's shared pin loader/matcher; malformed or invalid manifests fail
+  closed with exit 2 without deleting anything);
 - it is the target of a symlink in the store (`current`, and by-key/ links);
 - its INPUTS.json engine_commit is any commit on an open PR branch, current or
   force-pushed away (a candidate is often one rebase behind its PR head);
@@ -21,10 +24,12 @@ A publication is kept when any of these holds:
   line or environment: a gate pointing CUTEAFD_DEPLOYMENT_TEST_PROGRAMS at it);
 - it is among the --keep-newest newest publications of its store by mtime.
 
-If the open PRs or the Docker containers cannot be listed, nothing is deleted.
-Each deletion re-checks the rules first. Sizes are allocated bytes with
-hard links counted once; the stores are btrfs reflink farms, so a delete can
-free less than that (the --delete summary reports df).
+If ROOT/evidence-pins.json is malformed, or the open PRs or Docker containers
+cannot be listed, nothing is deleted (exit 2, and --delete logs an ABORTED line
+to ROOT/cache-gc.log). Each deletion re-reads ROOT/evidence-pins.json and
+re-checks the rules first. Sizes are allocated bytes with hard links counted
+once; the stores are btrfs reflink farms, so a delete can free less than that
+(the --delete summary reports df).
 """
 from __future__ import annotations
 
@@ -195,10 +200,16 @@ def sealed_slot_commits(builds):
 class References:
     heads: dict
     slots: dict
-    gc: object  # cache-gc Environment: mounts, busy paths, held lock inodes
+    gc: object  # cache-gc Environment: mounts, busy paths, held lock inodes, active pins
+    manifest: object = None  # cache-gc PinManifest
 
 
-def gather(root):
+def gather(root, *, now_utc=None):
+    GC.real.cache_clear()
+    try:
+        manifest = GC.load_pin_manifest(root, now_utc=now_utc)
+    except GC.PinError as error:
+        return None, f'invalid evidence pin manifest ({root / GC.PINS_FILE}): {error}'
     heads = open_pr_commits()
     if heads is None:
         return None, 'open PRs could not be listed (gh)'
@@ -206,11 +217,14 @@ def gather(root):
     if mounts is None:
         return None, 'docker is installed but its containers could not be listed'
     busy, _ = GC.process_paths(root / 'builds', ignore_own_cmdline=True)
-    env = GC.Environment(mounts=mounts, busy=busy, held_inodes=GC.held_lock_inodes())
-    return References(heads=heads, slots=sealed_slot_commits(root / 'builds'), gc=env), ''
+    env = GC.Environment(mounts=mounts, busy=busy, held_inodes=GC.held_lock_inodes(), pins=manifest.active)
+    return References(heads=heads, slots=sealed_slot_commits(root / 'builds'), gc=env, manifest=manifest), ''
 
 
 def protection(publication, links, references):
+    pin_reason = GC.pin_protection_reason(publication.path, references.gc.pins)
+    if pin_reason:
+        return pin_reason
     if publication.path.name in links:
         return f'target of {links[publication.path.name]}'
     if publication.commit in references.heads:
@@ -287,28 +301,63 @@ def main(argv=None):
         return run(root, args)
 
 
-def run(root, args):
-    references, error = gather(root)
+def run(root, args, *, now_utc=None):
+    start_dt = GC.utc_now(now_utc)
+    references, error = gather(root, now_utc=start_dt)
     gathered = time.time()
     if references is None:
         log(f'{error}; deleting nothing')
+        if args.delete:
+            aborted = GC.format_aborted_summary(error, exit_code=2, now_utc=start_dt,
+                                                prefix='placement publications:')
+            print(aborted)
+            GC.append_gc_log(root, aborted)
         return 2
+    if references.manifest is not None:
+        GC.report_pins(references.manifest, emit=log)
     chosen, kept = plan(root, args.keep_newest, references)
     before = GC.free_bytes(root)
-    deleted, errors = 0, []
+    deleted, deleted_allocated, errors = 0, 0, []
     for publication in chosen:
         line = f'{publication.store:20} {GC.gib(publication.allocated):>10}  {publication.commit or "-":40}  {publication.path}'
         if not args.delete:
             print('would delete ' + line)
             continue
-        # An open PR, a link or a gate may have appeared since the plan: refresh each minute.
+        # Reread pins immediately before each deletion (cheap and fail-closed);
+        # refresh PRs, mounts, and process scans every 60s.
+        reread_dt = start_dt if now_utc is not None else GC.utc_now()
         if time.time() - gathered > 60:
-            references, problem = gather(root)
+            references, problem = gather(root, now_utc=reread_dt)
             gathered = time.time()
             if references is None:
                 log(f'{problem}; deleting nothing more')
-                errors.append(problem)
-                break
+                freed = GC.free_bytes(root) - before
+                aborted = GC.format_aborted_summary(
+                    problem, exit_code=2, deleted=deleted, total=len(chosen),
+                    deleted_allocated=deleted_allocated, freed=freed, now_utc=reread_dt,
+                    prefix='placement publications:',
+                )
+                print(aborted)
+                GC.append_gc_log(root, aborted)
+                return 2
+        else:
+            GC.real.cache_clear()
+            try:
+                manifest = GC.load_pin_manifest(root, now_utc=reread_dt)
+            except GC.PinError as pin_error:
+                problem = f'invalid evidence pin manifest ({root / GC.PINS_FILE}): {pin_error}'
+                log(f'{problem}; deleting nothing more')
+                freed = GC.free_bytes(root) - before
+                aborted = GC.format_aborted_summary(
+                    problem, exit_code=2, deleted=deleted, total=len(chosen),
+                    deleted_allocated=deleted_allocated, freed=freed, now_utc=reread_dt,
+                    prefix='placement publications:',
+                )
+                print(aborted)
+                GC.append_gc_log(root, aborted)
+                return 2
+            references.gc.pins = manifest.active
+            references.manifest = manifest
         reason = protection(publication, link_targets(publication.path.parent), references)
         if reason:
             kept.append(Publication(publication.path, publication.store, publication.commit, publication.mtime,
@@ -317,6 +366,7 @@ def run(root, args):
         try:
             remove(publication, publication.path.parent)
             deleted += 1
+            deleted_allocated += publication.allocated
             print('deleted ' + line)
         except OSError as failure:
             errors.append(str(failure))
@@ -326,15 +376,15 @@ def run(root, args):
             print(f'kept         {publication.store:20} {publication.path.name}: {publication.reason}')
     allocated = sum(p.allocated for p in chosen)
     by_store = {name: sum(1 for p in chosen if p.store == name) for name in STORES}
-    summary = (f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} placement publications: "
+    end_dt = start_dt if now_utc is not None else GC.utc_now()
+    summary = (f'{GC.utc_stamp(end_dt)} placement publications: '
                + (f'would delete {len(chosen)} ({GC.gib(allocated)} allocated)' if not args.delete
                   else f'deleted {deleted}/{len(chosen)} freed {GC.gib(GC.free_bytes(root) - before)} (df)')
                + ' [' + ', '.join(f'{name} {count}' for name, count in by_store.items()) + ']'
                + f' kept {len(kept)} errors {len(errors)}')
     print(summary)
     if args.delete:
-        with open(root / 'cache-gc.log', 'a') as stream:
-            stream.write(summary + '\n')
+        GC.append_gc_log(root, summary)
     return 1 if errors else 0
 
 
