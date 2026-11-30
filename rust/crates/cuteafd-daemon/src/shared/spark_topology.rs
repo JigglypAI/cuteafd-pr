@@ -287,6 +287,12 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                 Commands::ServeGlmf(a) => a.engine.peers.as_deref().unwrap().split(',').count(),
                 Commands::ServeMimo(a) => a.engine.peers.as_deref().unwrap().split(',').count(),
                 Commands::ServeKimi(a) => a.peers.len(),
+                Commands::ServeHy4(a) => {
+                    assert_eq!(family, "hy4", "{key}: wrong Hy4 dispatch");
+                    assert_eq!(a.prefill_waves, Some(deployment.prefill_waves as _),
+                        "{key}: launch must preserve the admitted prefill wave count");
+                    a.peers.len()
+                }
                 Commands::ServeInkling2(a) => {
                     assert_eq!(family, "inkling2", "{key}: wrong Inkling dispatch");
                     assert_eq!(a.prefill_waves, Some(deployment.prefill_waves as _),
@@ -373,6 +379,18 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
                     .map(|item| item.bytes).sum::<u64>();
                 assert_eq!(planes, intake, "{key}: one admitted intake plane per rank");
                 let ledger = report.phase_ledger.as_ref().expect("Inkling joint physical ledger");
+                assert!(ledger.phases.iter().all(|phase| phase.owned + phase.opaque <= phase.available));
+            } else if family == "hy4" {
+                // Hy4's shared endpoint owns one retained device intake plane
+                // per rank. Its host ledger projects host/pinned owners only.
+                let planes = deployment.memory_layout.devices.iter()
+                    .filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+                    .flat_map(|device| &device.items)
+                    .filter(|item| item.group == "Spark intake"
+                        && item.category == cuteafd_core::memory_layout::Category::Transport)
+                    .map(|item| item.bytes).sum::<u64>();
+                assert_eq!(planes, intake, "{key}: one admitted intake plane per rank");
+                let ledger = report.phase_ledger.as_ref().expect("Hy4 joint physical ledger");
                 assert!(ledger.phases.iter().all(|phase| phase.owned + phase.opaque <= phase.available));
             } else if family != "kimik3" {
                 let host = report.host_ledger.as_ref().expect("full host intake ledger");
