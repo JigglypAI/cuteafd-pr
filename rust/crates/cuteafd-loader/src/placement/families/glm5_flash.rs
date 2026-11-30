@@ -75,7 +75,7 @@ pub fn manifest_context_for_plan(manifest: &serde_json::Value, heads: usize, sms
     let mut scratch = 0;
     for begin in [0, heads / 2] {
         let Ok(name) = cuteafd_core::coordinator_programs::attention_partial_program(
-            manifest, "glmf", begin, 64, sms, plan) else { return Ok(None) };
+            manifest, "glmf", "", begin, 64, sms, plan) else { return Ok(None) };
         let bytes = crate::serving_capacity::glmf_manifest_scratch(manifest)(&name)
             .ok_or_else(|| anyhow::anyhow!("selected Flash context partial missing: {name}"))?;
         scratch = scratch.max(bytes);

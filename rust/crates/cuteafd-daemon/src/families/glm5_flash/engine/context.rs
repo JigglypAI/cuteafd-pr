@@ -108,7 +108,7 @@ impl<'a> GlmfContextSplit<'a> {
             engine.on(rank, || {
                 let sms = engine.library.sm_count()?;
                 let partial = [0, cfg.heads / 2].map(|begin| cuteafd_core::coordinator_programs::attention_partial_program(
-                    manifest, "glmf", begin, DECODE_ROWS, sms, &engine.attention_plan));
+                    manifest, "glmf", "", begin, DECODE_ROWS, sms, &engine.attention_plan));
                 let [a, b] = partial;
                 let partial = [a?, b?];
                 let mut allocations = list.iter()

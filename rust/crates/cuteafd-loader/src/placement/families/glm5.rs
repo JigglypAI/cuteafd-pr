@@ -170,7 +170,7 @@ pub fn manifest_context(cfg: &GlmDsaConfig, manifest: &serde_json::Value, sms: u
     context.partial_scratch = cfg.attention_kinds().iter().flat_map(|kind| [0, cfg.heads / 2].map(|begin| (*kind, begin)))
         .map(|(kind, begin)| {
             let name = cuteafd_core::coordinator_programs::attention_partial_program_of(
-                manifest, cfg.program_family(), kind, begin, DECODE_ROWS as usize, sms, plan).ok()?;
+                manifest, cfg.program_family(), kind, "", begin, DECODE_ROWS as usize, sms, plan).ok()?;
             lookup(&name)
         }).collect::<Option<Vec<_>>>()?.into_iter().max()?;
     Some(context)
@@ -1547,7 +1547,7 @@ mod tests {
                 let plan = AttentionReductionPlan::new(64, None, Some(rows)).unwrap();
                 let selected = manifest_context(&config(), &manifest, sms, &plan).unwrap();
                 let runtime_scratch = [0, 32].into_iter().map(|begin| {
-                    let name = attention_partial_program(&manifest, "glm", begin, 64, sms, &plan).unwrap();
+                    let name = attention_partial_program(&manifest, "glm", "", begin, 64, sms, &plan).unwrap();
                     manifest["programs"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap()
                         ["scratch_bytes_at_capacity"]["scratch"].as_u64().unwrap()
                 }).max().unwrap();

@@ -327,24 +327,34 @@ impl std::fmt::Display for MissingCoordinatorProgram {
 
 impl std::error::Error for MissingCoordinatorProgram {}
 
-/// The `{family}_sparse_mla_partial_h{begin}_s{N}_m{rows}` variants a GPU with `sms` SMs runs,
-/// as (row cap, program) ascending: the exporter's split plan per (SM count, row cap)
+/// `name`'s numeric split count `N`, when it is exactly `{prefix}{N}{suffix}`.
+fn partial_splits(name: &str, prefix: &str, suffix: &str) -> Option<usize> {
+    let splits = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if !splits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    splits.parse().ok()
+}
+
+/// The `{family}_sparse_mla_partial_h{begin}_s{N}{record}_m{rows}` variants a GPU with `sms` SMs
+/// runs, as (row cap, program) ascending: the exporter's split plan per (SM count, row cap)
 /// (`row_caps`; a variant without it serves the full `rows` of its `device_sm_counts`), else
 /// the one variant. These caps describe numerical plan alternatives, not live row limits.
-pub fn attention_partial_programs(manifest: &serde_json::Value, family: &str, begin: usize, rows: usize, sms: usize)
-    -> Result<Vec<(usize, String)>, AttentionPartialError> {
-    attention_partial_programs_of(manifest, family, "sparse_mla", begin, rows, sms)
+/// `record` is the records' exact name tag ([`crate::MlaKvLayout::fp8_base_program_suffix`];
+/// empty for FP8 and DeepSeek V4). The name is matched in full, so another record, an unknown
+/// tag or an attention-precision alternate (bound to its logical name at load) never matches.
+pub fn attention_partial_programs(manifest: &serde_json::Value, family: &str, record: &str, begin: usize,
+    rows: usize, sms: usize) -> Result<Vec<(usize, String)>, AttentionPartialError> {
+    attention_partial_programs_of(manifest, family, "sparse_mla", record, begin, rows, sms)
 }
 
 /// [`attention_partial_programs`] of one record contract `kind` (`sparse_mla`, or a variant's
-/// `sparse_mla_nope` for its NoPE layers): `{family}_{kind}_partial_h{begin}_s{N}_m{rows}`.
-pub fn attention_partial_programs_of(manifest: &serde_json::Value, family: &str, kind: &str, begin: usize,
-    rows: usize, sms: usize) -> Result<Vec<(usize, String)>, AttentionPartialError> {
+/// `sparse_mla_nope` for its NoPE layers): `{family}_{kind}_partial_h{begin}_s{N}{record}_m{rows}`.
+pub fn attention_partial_programs_of(manifest: &serde_json::Value, family: &str, kind: &str, record: &str,
+    begin: usize, rows: usize, sms: usize) -> Result<Vec<(usize, String)>, AttentionPartialError> {
     let programs = manifest["programs"].as_array().ok_or(AttentionPartialError::InvalidManifest("program manifest"))?;
     let prefix = format!("{family}_{kind}_partial_h{begin}_s");
-    let suffix = format!("_m{rows}");
+    let suffix = format!("{record}_m{rows}");
     let variants: Vec<&serde_json::Value> = programs.iter()
-        .filter(|p| p["name"].as_str().is_some_and(|n| n.starts_with(&prefix) && n.ends_with(&suffix))).collect();
+        .filter(|p| p["name"].as_str().is_some_and(|n| partial_splits(n, &prefix, &suffix).is_some())).collect();
     let mut out: Vec<(usize, String)> = Vec::new();
     for p in &variants {
         let name = p["name"].as_str().ok_or(AttentionPartialError::InvalidManifest("program name"))?.to_string();
@@ -369,18 +379,19 @@ pub fn attention_partial_programs_of(manifest: &serde_json::Value, family: &str,
 
 /// Select once at load, using numerical plan rows rather than live execution rows.
 /// Every exported alternative has the same full execution capacity in its name.
-pub fn attention_partial_program(manifest: &serde_json::Value, family: &str, begin: usize,
+pub fn attention_partial_program(manifest: &serde_json::Value, family: &str, record: &str, begin: usize,
     execution_capacity_rows: usize, sms: usize,
     plan: &AttentionReductionPlan) -> Result<String, AttentionPartialError> {
-    attention_partial_program_of(manifest, family, "sparse_mla", begin, execution_capacity_rows, sms, plan)
+    attention_partial_program_of(manifest, family, "sparse_mla", record, begin, execution_capacity_rows, sms, plan)
 }
 
 /// [`attention_partial_program`] of record contract `kind` ([`attention_partial_programs_of`]).
-pub fn attention_partial_program_of(manifest: &serde_json::Value, family: &str, kind: &str, begin: usize,
-    execution_capacity_rows: usize, sms: usize,
+#[allow(clippy::too_many_arguments)]
+pub fn attention_partial_program_of(manifest: &serde_json::Value, family: &str, kind: &str, record: &str,
+    begin: usize, execution_capacity_rows: usize, sms: usize,
     plan: &AttentionReductionPlan) -> Result<String, AttentionPartialError> {
     if plan.capacity_rows() > execution_capacity_rows { return Err(AttentionPartialError::NumericalDomain); }
-    let partials = attention_partial_programs_of(manifest, family, kind, begin, execution_capacity_rows, sms)?;
+    let partials = attention_partial_programs_of(manifest, family, kind, record, begin, execution_capacity_rows, sms)?;
     partials.into_iter().find(|(cap, _)| *cap >= plan.rows()).map(|(_, name)| name)
         .ok_or(AttentionPartialError::NoRecipe)
 }
@@ -487,6 +498,51 @@ pub struct CardPlanError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_lookup_takes_one_record_only() {
+        use crate::{MlaKvLayout, PhysicalKvLayout};
+        let plan = AttentionReductionPlan::new(64, None, None).unwrap();
+        for (family, kind, rope) in [("glm", "sparse_mla", true), ("glmf", "sparse_mla", false),
+            ("ml4", "sparse_mla", true), ("ml4", "sparse_mla_nope", false)] {
+            let stem = format!("{family}_{kind}_partial_h0_s4");
+            // Every record of the same split plan: equal row caps and split counts. `_kv` sorts
+            // before `_m`, so a prefix/suffix match hands FP8 launches another record's program.
+            let entry = |name: String| serde_json::json!({"name": name,
+                "params": {"device_sm_counts": [188], "row_caps": {"188": [64]}}});
+            let mut names: Vec<String> = MlaKvLayout::ALL.iter()
+                .map(|record| format!("{stem}{}_m64", record.fp8_base_program_suffix(rope))).collect();
+            names.sort();
+            names.dedup();
+            let each_record_takes_its_own = |names: &[String]| for reversed in [false, true] {
+                let mut names = names.to_vec();
+                if reversed { names.reverse(); }
+                let manifest = serde_json::json!({"programs": names.into_iter().map(entry).collect::<Vec<_>>()});
+                for &record in MlaKvLayout::ALL {
+                    let tag = record.fp8_base_program_suffix(rope);
+                    let expected = format!("{stem}{tag}_m64");
+                    assert_eq!(attention_partial_programs_of(&manifest, family, kind, tag, 0, 64, 188).unwrap(),
+                        [(64, expected.clone())], "{family} {record:?}");
+                    assert_eq!(attention_partial_program_of(&manifest, family, kind, tag, 0, 64, 188, &plan).unwrap(),
+                        expected);
+                }
+            };
+            // The real exports alone first: this is what a prefix/suffix match gets wrong.
+            each_record_takes_its_own(&names);
+            // Then names this lookup may not take: precision alternate, unknown or misplaced tags, no
+            // or non-numeric split count, another capacity or head range.
+            names.extend([format!("{stem}_m64_bf16"), format!("{stem}_kvi2_m64"), format!("{stem}_m64_kvi8"),
+                format!("{stem}_kvi8_x_m64"), format!("{stem}x_m64"), format!("{stem}+_m64"),
+                format!("{family}_{kind}_partial_h0_s_m64"), format!("{stem}_m128_m64"),
+                format!("{stem}_m128"), format!("{family}_{kind}_partial_h32_s4_m64")]);
+            each_record_takes_its_own(&names);
+            // A record without its export is missing, never another record's program.
+            let only_fp8 = serde_json::json!({"programs": [entry(format!("{stem}_m64"))]});
+            let only_i8 = serde_json::json!({"programs": [entry(format!("{stem}_kvi8_m64"))]});
+            assert!(attention_partial_programs_of(&only_fp8, family, kind, "_kvi8", 0, 64, 188).is_err());
+            assert!(attention_partial_programs_of(&only_i8, family, kind, "", 0, 64, 188).is_err());
+        }
+    }
 
     #[test]
     fn mla_draft_scratch_preserves_export_capacity_and_ungated_output() {
