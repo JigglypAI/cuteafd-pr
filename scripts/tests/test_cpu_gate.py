@@ -963,6 +963,70 @@ def test_build_leg_notification_records_termination(tmp_path):
             process.wait()
 
 
+LEASE_WAIT_MARKER = b'waiting for peerswarm cpu-gate lease'
+
+
+def _read_until_stderr_marker(stderr, marker, timeout):
+    """Observe a raw pipe, including markers split across reads, within one deadline."""
+    import selectors
+
+    seen = bytearray()
+    deadline = time.monotonic() + timeout
+    # A buffered readline() can read ahead into Python's buffer; select()
+    # only observes the kernel pipe and then misses already-buffered lines.
+    with selectors.DefaultSelector() as selector:
+        selector.register(stderr, selectors.EVENT_READ)
+        while marker not in seen:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                break
+            chunk = os.read(stderr.fileno(), 4096)
+            if not chunk:
+                break
+            seen.extend(chunk)
+    return bytes(seen)
+
+
+@pytest.mark.parametrize('payload', [
+    b'resolved child tools\n' + LEASE_WAIT_MARKER + b'\n',
+    b'x' * 4093 + b'\n' + LEASE_WAIT_MARKER + b'\n',
+], ids=['two-lines-one-write', 'marker-crosses-read-boundary'])
+def test_stderr_marker_observer_handles_coalesced_lines(payload):
+    # Deliver both lines in one write and keep the child/pipe open. No later
+    # write or EOF can rescue a marker stranded inside a buffered readline().
+    command = [sys.executable, '-c',
+               f'import os,sys; os.write(2, {payload!r}); sys.stdin.buffer.read(1)']
+    # Deliberately keep the default buffered wrapper here so a future
+    # readline-based observer reproduces the original read-ahead bug.
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert LEASE_WAIT_MARKER in _read_until_stderr_marker(process.stderr, LEASE_WAIT_MARKER, 10)
+        assert process.poll() is None
+    finally:
+        process.terminate()
+        process.communicate(timeout=5)
+
+
+def test_stderr_marker_observer_times_out_on_partial_line():
+    import selectors
+
+    partial = b'waiting for peerswarm '
+    command = [sys.executable, '-c',
+               f'import os,select,sys; os.write(2, {partial!r}); select.select([sys.stdin], [], [], 10)']
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        # Confirm the incomplete line is in the kernel pipe before starting
+        # the short observation deadline. The child will not close it yet.
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stderr, selectors.EVENT_READ)
+            assert selector.select(10)
+        assert _read_until_stderr_marker(process.stderr, LEASE_WAIT_MARKER, 0.1) == partial
+        assert process.poll() is None
+    finally:
+        process.terminate()
+        process.communicate(timeout=5)
+
+
 def test_cpu_gate_terminated_in_lease_queue_writes_nonzero_receipt(tmp_path):
     state_dir = tmp_path / 'ps-state'
     state_dir.mkdir(parents=True)
@@ -981,28 +1045,16 @@ def test_cpu_gate_terminated_in_lease_queue_writes_nonzero_receipt(tmp_path):
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            bufsize=0,
             start_new_session=True,
         )
         try:
-            import selectors
-            selector = selectors.DefaultSelector()
-            selector.register(process.stderr, selectors.EVENT_READ)
-            deadline = time.monotonic() + 10
-            saw_wait = False
-            while time.monotonic() < deadline:
-                if selector.select(timeout=1):
-                    line = process.stderr.readline()
-                    if 'waiting for peerswarm cpu-gate lease' in line:
-                        saw_wait = True
-                        break
-            assert saw_wait
+            assert LEASE_WAIT_MARKER in _read_until_stderr_marker(process.stderr, LEASE_WAIT_MARKER, 10)
             process.terminate()
             process.communicate(timeout=10)
             assert process.returncode == 143
             record = json.loads((builds_dir / 'terminated-lease/cpu-gate.json').read_text())
             assert record['verdict'] == 'terminated' and record['exit'] == 143
-            selector.close()
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, 9)
