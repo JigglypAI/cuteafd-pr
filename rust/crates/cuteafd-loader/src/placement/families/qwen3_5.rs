@@ -27,6 +27,8 @@ pub struct DrafterBytes {
     /// Shared target-scratch floor required by native MTP programs (sizes target
     /// `planes[6]`, not a separate allocation).
     pub shared_scratch: u64,
+    /// Exact target-family programs used by the native MTP block. Empty for dSpark.
+    pub native_programs: Vec<String>,
     /// Per target-pool-page bytes of every shared-pool KV backing, one entry per
     /// cudaMalloc the drafter keeps: dSpark's two planes of every layer, or
     /// native MTP's records and hidden sidecars.
@@ -111,7 +113,7 @@ impl DrafterBytes {
             (4096 * cfg.hidden * 2) as u64, (64 * cfg.vocab * 4) as u64, 12];
         owned += workspace_requests.iter().sum::<u64>();
         let record = kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim);
-        Ok(Self { owned, weights, weight_arena: None, scratch: 0, shared_scratch: 0,
+        Ok(Self { owned, weights, weight_arena: None, scratch: 0, shared_scratch: 0, native_programs: vec![],
             pools: vec![(64 * record) as u64, (cfg.hidden * 2) as u64],
             workspace_requests, page_table_bytes: 0, landing: 0, staging: vec![],
             host_prefetch: 0, gemm_head: false })
@@ -153,7 +155,7 @@ impl DrafterBytes {
             "dense dSpark workspace differs from the shared residency inventory");
         Ok(Self { owned: residency.owned.checked_sub(layout.full_bytes).ok_or_else(|| anyhow::anyhow!("draft inventory underflow"))?,
             weights: residency.weights, weight_arena: Some(("qwen3_5/dspark/gpu0", arena.bytes() as u64)),
-            scratch: residency.scratch, shared_scratch: 0, pools,
+            scratch: residency.scratch, shared_scratch: 0, native_programs: vec![], pools,
             workspace_requests: requests, page_table_bytes: tables, landing: rows * 8,
             // The serving draft path uploads these destinations through
             // copy_h2d_ordered, which sizes each retained pinned staging to
@@ -417,6 +419,12 @@ pub fn native_program_name(prefix: &str, op: &str, rows: usize,
     else { format!("{prefix}_{op}{weights}{suffix}_m{rows}") }
 }
 
+/// Physical export names for the selected checkpoint and record layout.
+pub fn native_program_names(prefix: &str, kv: cuteafd_core::GqaRowKvLayout, fp8: bool) -> Vec<String> {
+    native_program_inventory(fp8).into_iter()
+        .map(|(op, rows)| native_program_name(prefix, op, rows, kv, fp8)).collect()
+}
+
 pub fn validate_projection_format(op: &str, fp8: bool, spec: &NativeProgram) -> Result<()> {
     if matches!(op, "gdn" | "attn_projection" | "attn_o" | "ffn") {
         ensure!((spec.geometry["fp8_weights"] == "only") == fp8,
@@ -632,6 +640,23 @@ mod tests {
         checkpoint.tensors.remove(scale);
         assert!(NativeWeights::native(&checkpoint, &cfg, DType::Bf16).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn target_and_mtp_inventory_only_names_their_selected_records() {
+        use cuteafd_core::GqaRowKvLayout::{Bf16, Fp8};
+        for prefix in ["qwen35", "qwen38"] {
+            let target = native_program_names(prefix, Fp8, true);
+            let mtp = native_program_names(prefix, Bf16, false);
+            for rows in [64, 4096] {
+                let fp8 = format!("{prefix}_full_gqa_kv_fp8_m{rows}");
+                let bf16 = format!("{prefix}_full_gqa_m{rows}");
+                assert!(target.contains(&fp8) && !target.contains(&bf16));
+                assert!(mtp.contains(&bf16) && !mtp.contains(&fp8));
+                assert!(!target.contains(&format!("{prefix}_full_gqa_kv_i8_m{rows}")));
+                assert!(!mtp.contains(&format!("{prefix}_full_gqa_kv_i8_m{rows}")));
+            }
+        }
     }
 
     #[test]

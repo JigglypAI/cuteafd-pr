@@ -644,7 +644,7 @@ impl Opened {
         cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
         let programs = self.library.programs()?.with_manifest(&args.manifest)?;
         programs.capacities().require_context("qwen4", args.max_context)?;
-        self::programs::validate_all(&self.cfg, &programs, args.max_context)?;
+        self::programs::validate_all(&self.cfg, &programs, args.max_context, args.kv_format)?;
         let required = required_fp8_programs(args, decode_rows);
         for name in &required {
             programs.spec(name).with_context(|| format!("--fp8-decode / --mtp-fp8-head need the FP8-only program \

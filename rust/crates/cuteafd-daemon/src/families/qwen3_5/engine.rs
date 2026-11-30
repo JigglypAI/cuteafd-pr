@@ -160,7 +160,9 @@ impl<'a> DenseEngine<'a> {
         let admitted = DensePrograms::new(&cfg, programs, kv_format, format)?;
         let weight_bytes = NativeWeights::native(checkpoint, &cfg, admitted.norm_dtype.clone())?;
         let target_arena = super::weights::target_arena(checkpoint, &cfg, admitted.norm_dtype.clone(), format)?;
-        programs.load_matching(|name| name.starts_with(&format!("{}_", admitted.prefix)))?;
+        let required = |name: &str| admitted.required_names.iter().any(|n| n == name)
+            || drafter.as_ref().is_some_and(|draft| draft.native_programs.iter().any(|n| n == name));
+        programs.load_matching(required)?;
         crate::shared::inventory::preload_native_modules(library)?;
         let device = Device { library, id: library.cuda_get_device()? };
         if let Some((peer, programs)) = peer_programs {
@@ -169,7 +171,7 @@ impl<'a> DenseEngine<'a> {
             peer.run(|| {
                 library.cuda_enable_peer(device.id)?;
                 DensePrograms::new(&cfg, programs, kv_format, format)?;
-                programs.load_matching(|name| name.starts_with(&format!("{}_", admitted.prefix)))?;
+                programs.load_matching(required)?;
                 crate::shared::inventory::preload_native_modules(library)?;
                 library.peer_exchange_initialize()
             })?;

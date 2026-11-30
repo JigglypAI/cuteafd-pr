@@ -4,9 +4,9 @@ use cuteafd_ffi::programs::{ProgramSpec, Programs};
 use cuteafd_loader::families::qwen4::{kv_record_program, Qwen4Config};
 use serde_json::{json, Value};
 
-pub(super) fn validate_all(cfg: &Qwen4Config, programs: &Programs<'_>, context: usize) -> Result<()> {
+pub(super) fn validate_all(cfg: &Qwen4Config, programs: &Programs<'_>, context: usize, layout: cuteafd_core::GqaRowServingLayout) -> Result<()> {
     cfg.check_programs()?;
-    for name in programs.names().filter(|name| name.starts_with("qwen4_")) {
+    for name in programs.names().filter(|name| cuteafd_loader::families::qwen4::selected_program(name, layout)) {
         validate(cfg, context, programs.spec(name)?)?;
     }
     Ok(())

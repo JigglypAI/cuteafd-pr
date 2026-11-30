@@ -323,6 +323,7 @@ impl Admission {
             hidden_bytes: cfg.hidden * 2 };
         let mut bytes = DrafterBytes::native_mtp(reader.checkpoint, cfg, kv_cache)?;
         bytes.shared_scratch = programs.scratch_bytes as u64;
+        bytes.native_programs = programs.required_names.clone();
         ensure!(bytes.owned == fixed + 12 && bytes.pools ==
             [(64 * layout.record_bytes) as u64, layout.hidden_bytes as u64],
             "native MTP planner and runtime inventory differ");
@@ -651,7 +652,7 @@ pub(crate) fn oracle<'a>(args: &super::super::GoldenArgs, library: &'a NativeLib
     // Target planes/scratch/head stay shared; each pooled page adds just one hidden sidecar.
     let layout = PageLayout { record_bytes: kv_cache.record_bytes(cfg.kv_heads, cfg.head_dim), hidden_bytes: width };
     let demand = DrafterBytes { owned: fixed + (HEAD_ROWS * width) as u64,
-        shared_scratch: admitted.scratch_bytes as u64,
+        shared_scratch: admitted.scratch_bytes as u64, native_programs: admitted.required_names.clone(),
         pools: vec![(64 * layout.record_bytes) as u64, layout.hidden_bytes as u64],
         ..DrafterBytes::native_mtp(checkpoint, cfg, kv_cache)? };
     let mut engine = DenseEngine::with_prefix(library, programs, checkpoint, cfg.clone(), args.pool_tokens,
@@ -774,7 +775,7 @@ mod tests {
             hidden_bytes: cfg.hidden * 2 };
         let engine = RefCell::new(DenseEngine::with_prefix(&library, &programs, &checkpoint, cfg.clone(),
             Some(262144), Some(DrafterBytes { owned: fixed + (HEAD_ROWS * layout.hidden_bytes) as u64,
-                shared_scratch: admitted.scratch_bytes as u64,
+                shared_scratch: admitted.scratch_bytes as u64, native_programs: admitted.required_names.clone(),
                 pools: vec![(64 * layout.record_bytes) as u64, layout.hidden_bytes as u64],
                 ..DrafterBytes::native_mtp(&checkpoint, &cfg, kv_cache)? }), 2,
             Some(crate::shared::prefix::MarkRule { lanes: 2, entries: 2, budget_bytes: 1 << 30, host: false }),

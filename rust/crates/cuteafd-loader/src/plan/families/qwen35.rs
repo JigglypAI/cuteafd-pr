@@ -177,7 +177,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     let path = options.workspace_manifest.as_deref().unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(path)
         .context("dense native admission requires its PROGRAMS.json manifest")?)?;
-    let set = ProgramSet::from_manifest(&manifest, &[prefix]);
+    let mut set = ProgramSet::from_manifest(&manifest, &[prefix]);
     let entries = manifest["programs"].as_array().context("native manifest lacks programs")?;
     let fp8 = input.checkpoint().tensors.iter().any(|t|
         t.meta.name == "model.language_model.layers.0.mlp.gate_proj.weight" && t.meta.dtype == cuteafd_core::DType::F8E4M3);
@@ -196,8 +196,14 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
         let (mtp_scratch, _) = qwen3_5::validate_program_inventory(cfg, entries, prefix, mtp_kv, mtp_fp8)?;
         let mut bytes = qwen3_5::DrafterBytes::native_mtp(input.checkpoint(), cfg, mtp_kv)?;
         bytes.shared_scratch = mtp_scratch;
+        bytes.native_programs = qwen3_5::native_program_names(prefix, mtp_kv, mtp_fp8);
         Some(bytes)
     } else { None };
+    let selected = qwen3_5::native_program_names(prefix, options.dense_qwen_kv, fp8);
+    let keep = |name: &str| selected.iter().any(|n| n == name)
+        || mtp_admission.as_ref().is_some_and(|draft| draft.native_programs.iter().any(|n| n == name));
+    set.names.retain(|name| keep(name));
+    set.scratch.retain(|(name, _)| keep(name));
     let scratch = target_scratch.max(mtp_admission.as_ref().map_or(0, |draft| draft.shared_scratch));
     let slots = usize::try_from(options.resolved_state_slots("qwen3_5"))?;
     let mark = qwen3_5::NativeBuffers::new(cfg, scratch as usize, slots, 0)?.mark_bytes;
