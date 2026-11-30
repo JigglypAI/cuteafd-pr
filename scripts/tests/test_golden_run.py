@@ -2748,9 +2748,13 @@ def test_native_records_bind_actual_row_outputs_to_prompt(tmp_path, monkeypatch,
         (rows/'manifest.jsonl').write_text(json.dumps({'position':pos})+'\n')
         if case in ('raw-extent', 'unrelated-raw'):
             (directory/('two.raw-logits.bin' if case == 'unrelated-raw' else 'one.raw-logits.bin')).write_bytes(b'x')
+    files = [(rows.name, 'rows')]
+    if case in ('raw-extent', 'unrelated-raw'):
+        files.append(('two.raw-logits.bin' if case == 'unrelated-raw' else 'one.raw-logits.bin', 'bin'))
     if err:
-        assert err in check_native_pair(state)['error']
+        with pytest.raises(ValueError, match=err):
+            golden.golden_kv_records.check_pair(tmp_path,'a','b',1,expected,8,files)
     else:
         # Exercise just provenance; the numeric reader has its own real safetensors tests.
-        proofs = golden.golden_kv_records.check_pair(tmp_path,'a','b',1,expected,8,[('one','rows')])
+        proofs = golden.golden_kv_records.check_pair(tmp_path,'a','b',1,expected,8,files)
         assert 'one/manifest.jsonl' in proofs['a']
