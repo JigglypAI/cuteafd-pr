@@ -160,7 +160,13 @@ mod tests {
             if !matches!(family, "v41" | "kimik3" | "muse" | "ml4" | "minimax" | "inkling2" | "hy4" | "ernie55f") {
                 expand_eight_rank_fixture(&snapshot)?;
             }
-            let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
+            // Existing families still validate the real Spark service catalog
+            // before planning. ERNIE is Planned: its real header planner can
+            // admit eight ranks, but the Spark service reader is not implemented.
+            // The serving branch below must require that reader once ERNIE is
+            // promoted, never accept a fabricated catalog.
+            let catalog = if family == "ernie55f" { None }
+                else { Some(cuteafd_loader::read_expert_catalog(&snapshot)?) };
             let gpus = if family == "kimik3" { 2 } else { 1 };
             let manifest = if family == "v41" { Some(testing::write_v41_workspaces(&snapshot)) }
                 else if family == "kimik3" { Some(testing::write_kimi_installed_inventory(root.path(), false)) }
@@ -240,6 +246,10 @@ mod tests {
                 tested.push(key.clone());
                 continue;
             }
+            let catalog = match catalog {
+                Some(catalog) => catalog,
+                None => cuteafd_loader::read_expert_catalog(&snapshot)?,
+            };
             assert!(report.fits && report.placement_supported, "{key}: {:?}", report.hints);
             let deployment_options = DeploymentOptions { rtx_gpus: gpus,
                 peers: (0..8).map(|rank| format!("192.0.2.{}:9100", rank + 1)).collect(),
