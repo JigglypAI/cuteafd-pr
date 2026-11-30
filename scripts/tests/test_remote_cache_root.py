@@ -155,6 +155,8 @@ def wip_remote_root_setup(wip_root):
 def ensure_remote(remote, wip_root=None, remote_root=None):
     """ensure_remote_container for rhea; REMOTE_ROOT overrides the translated root text."""
     fn = "ensure_remote_container() {" + wip_text().split("ensure_remote_container() {", 1)[1].split("\nREMOTE\n}\n", 1)[0] + "\nREMOTE\n}\n"
+    # The override it forwards is validated by its helper (wip.sh).
+    fn = "wip_kache_max_size_arg() {" + wip_text().split("wip_kache_max_size_arg() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n" + fn
     setup = f'''set -euo pipefail
 repo_root="{ROOT}"
 source "$repo_root/scripts/lib/release-common.sh"
