@@ -79,10 +79,13 @@ CUTEAFD_GOLDEN_EXPERT_LAYERS (expanded --expert-layers) and CUTEAFD_GOLDEN_SPARK
 (the workers' package manifest.json files, identical on every host, read-only under
 /opt/cuteafd/spark). A golden subcommand must take them as `--peers {peers}`. Its
 explicit --core-view (or CUTEAFD_CORE_VIEW in an arm's environment) also selects the
-workers' core view; conflicting worker overrides are refused before enqueue. At launch, each worker receives its rank's measured serving budget or an explicit
-cap. Family goldens receive the same memory policy and measurements. The optional container limit is a separate bound. Workers are
-removed (logs kept) after every run, on failure, timeout and SIGTERM/SIGINT too, before
-the locks are released. The LAN-only build seeds are refused.
+workers' core view; conflicting worker overrides are refused before enqueue.
+
+At launch, each worker receives its rank's measured serving budget or an explicit
+cap. Family goldens receive the same memory policy and measurements. The optional
+container limit is a separate bound. Workers are removed (logs kept) after every run,
+on failure, timeout and SIGTERM/SIGINT too, before the locks are released. The
+LAN-only build seeds are refused.
 
 Hardware: the locks (sparks for dodo/emu, gpu0, gpu1, rhea, moa, in that order) are
 taken once through the fair queue (scripts/hw/hwlock.py) and every arm and repeat runs
@@ -1395,6 +1398,8 @@ def check_sealed_headers(state, name, arm, slot):
     CPU-only (--network none, zero GPUs, zero workers, read-only mounts, ephemeral /out).
     Fails closed if the check fails or cannot run."""
     golden = list(run_args(state, arm))
+    if state.get('sparks'):
+        golden += spark_plan.policy_args(spark_plan.options(golden), state['sparks']['config'])
     if not has_flag(golden[1:], '--check-headers'):
         golden.append('--check-headers')
     mounts = coordinator_mounts(state, slot, packages=None, fixtures_writable=False)
@@ -2312,7 +2317,7 @@ def main(argv=None):
                   f"--max-run {turn_max_run(state, len(order), args):.0f}")
             if state.get('sparks'):
                 for name in arms:
-                    view = core_view_arg([*state['sparks']['args'], *state['sparks']['core_view_args'][name]])
+                    view = core_view_arg([*state['sparks']['resolved_args'], *state['sparks']['core_view_args'][name]])
                     if view is not None:
                         print(f'# arm {name} worker argv: {shlex.join(["--core-view", view])}')
         print('golden-run: preflight pass')
