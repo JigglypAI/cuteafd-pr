@@ -26,7 +26,7 @@ fn vocab_span(cfg: &cuteafd_loader::families::inkling2::Inkling2Config, rank: us
     Ok(rows.start..rows.end.min(cfg.unpadded_vocab_size))
 }
 
-/// Direct serve/golden commands share the settings-only plan's P3-D gate.
+/// Direct serving, golden runs and planning validate the same physical layout.
 pub(crate) fn parse_global_kv(family: &str, value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
     use cuteafd_core::{GqaRowServingLayout, KvFormatSet, PhysicalKvLayout};
     let layout = value.parse::<GqaRowServingLayout>().map_err(|e| e.to_string())?;

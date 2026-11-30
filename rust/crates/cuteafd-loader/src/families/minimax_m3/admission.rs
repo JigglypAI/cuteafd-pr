@@ -61,8 +61,7 @@ pub struct FactsRequest<'a> {
     pub manifest_path: &'a Path,
     pub manifest: Arc<serde_json::Value>,
     pub coordinator: Coordinator,
-    /// Physical target K/V layout; callers still select FP8 until the native
-    /// integer owner/bind/qualification contract is complete.
+    /// Target K/V layout used to select native programs and size the MSA cache.
     pub kv_layout: cuteafd_ffi::minimax_m3::KvLayout,
     /// Explicit planning mode; None keeps the family attention default.
     pub attention: Option<crate::placement::AttentionPlacement>,

@@ -46,7 +46,7 @@ fn invalid(message: impl Into<String>) -> MsaError {
 
 /// The frozen native MiniMax record ABIs: page-scoped FP8 codes/descales,
 /// or contiguous BF16/integer rows in independent K/V planes.
-/// This describes physical exports; it does not enable their serving paths.
+/// Program selection and the memory ledger both use this layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvLayout { Fp8, Bf16, Integer(GqaPlaneIntKvLayout) }
 
@@ -628,7 +628,7 @@ pub struct AttentionBatch {
     pub lse: Buffer,
     pub scratch: Buffer,
 }
-/// MSA K and V pages: FP8 until the BF16 programs exist (#2942 P3-D).
+/// MSA K and V pages sized for the selected physical record.
 pub const KV_LAYOUT: cuteafd_core::GqaPagePlaneKvLayout = cuteafd_core::GqaPagePlaneKvLayout::Fp8;
 /// Key and value dims of every MSA head.
 pub const KV_HEAD_DIM: usize = 128;
