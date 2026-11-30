@@ -273,6 +273,13 @@ fn packing_program(name: &str, core: bool) -> bool {
         || name.starts_with("mla_gate_output_") || name.starts_with("dense_trellis_k6_"))
 }
 
+/// The exports a launch's packing catalogue must classify. The integer MLA records' programs,
+/// which no BF16 or FP8 launch runs, need no role.
+fn packing_programs<'a>(names: impl Iterator<Item = &'a str>, core: bool) -> impl Iterator<Item = &'a str> {
+    let integer = cuteafd_loader::families::kimi_k3::records::integer_record_programs();
+    names.filter(move |name| packing_program(name, core) && !integer.contains(*name))
+}
+
 fn classify_packing_inventory<'a>(names: impl IntoIterator<Item = &'a str>,
     catalogue: &'a [(String, crate::shared::prefill_packing::ProgramRows)])
     -> Result<Vec<(&'a str, crate::shared::prefill_packing::ProgramRows)>> {
@@ -289,7 +296,7 @@ fn coordinator_packing_cap(programs: &Programs<'_>, core: bool, rows: usize, nat
     let egress = programs.names().filter(|name| core && name.starts_with(TRELLIS_EGRESS_PREFIX))
         .map(|name| Ok((name, &programs.spec(name)?.geometry))).collect::<Result<Vec<_>>>()?;
     let catalogue = packing_inventory_with_manifest(metadata, native, egress)?;
-    let inventory = classify_packing_inventory(programs.names().filter(|name| packing_program(name, core))
+    let inventory = classify_packing_inventory(packing_programs(programs.names(), core)
         .chain(native.iter().map(String::as_str)), &catalogue)?;
     crate::shared::prefill_packing::coordinator_row_cap(programs, inventory, rows)
 }
@@ -2864,6 +2871,40 @@ mod packing_inventory_tests {
                     .cloned().collect::<Vec<_>>();
                 assert!(classify_packing_inventory(required.iter().copied(), &missing).is_err(),
                     "an unclassified export must fail the gate: {name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn installed_kimi_packing_is_unchanged_by_integer_record_exports() -> Result<()> {
+        let path = cuteafd_core::paths::placement_inputs_manifest()
+            .context("CuteAFD builds root unavailable")?;
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        let entries = manifest["programs"].as_array().context("installed program inventory")?.iter()
+            .map(|program| Ok((program["name"].as_str().context("installed program name")?, &program["geometry"])))
+            .collect::<Result<Vec<_>>>()?;
+        let published = entries.iter().map(|&(name, _)| name).collect::<Vec<_>>();
+        // Labelled test data: the names of the unpublished integer-record programs.
+        let integer = cuteafd_loader::families::kimi_k3::records::integer_record_programs();
+        for core in [false, true] {
+            let metadata = core.then_some(&manifest["families"]["dense_trellis_k6"]);
+            let catalogue = packing_inventory_with_manifest(metadata, &[], entries.iter().copied())?;
+            let mixed = published.iter().copied().chain(integer.iter().map(String::as_str)).collect::<Vec<_>>();
+            assert!(classify_packing_inventory(packing_programs(mixed.iter().copied(), core), &catalogue).is_ok(),
+                "an integer record export stops a BF16 or FP8 launch (core={core})");
+            assert_eq!(classify_packing_inventory(packing_programs(mixed.iter().copied(), core), &catalogue)?,
+                classify_packing_inventory(published.iter().copied().filter(|name| packing_program(name, core)),
+                    &catalogue)?,
+                "today's packing inventory changed (core={core})");
+            // Without the exclusion, they do stop it; anything not listed still does.
+            assert!(classify_packing_inventory(mixed.iter().copied().filter(|name| packing_program(name, core)),
+                &catalogue).is_err());
+            for name in ["kimik3_new_projection", "kimik3_dense_mla_decode_i2_m64", "kimik31_sparse_mla_m64_i8",
+                "kimik3_mla_draft_producer_i4_m64"] {
+                assert!(classify_packing_inventory(packing_programs(published.iter().copied().chain([name]), core),
+                    &catalogue).is_err(), "{name} (core={core})");
             }
         }
         Ok(())
