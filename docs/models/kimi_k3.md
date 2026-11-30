@@ -82,7 +82,8 @@ The selected metadata, memory ownership, worker identity and graph prewarm key
 remain fixed for the model lifetime. Untraced views use unpinned bootstrap
 shapes, never another view's measured graph inventory.
 
-`fp8-compact` refuses for this MC original; whole-core FP8 is pending.
+`fp8-compact` is an opt-in load-time conversion of the original view's declared
+`core_tensors` to block FP8. The two-GPU serving path awaits qualification.
 
 ## Release card
 

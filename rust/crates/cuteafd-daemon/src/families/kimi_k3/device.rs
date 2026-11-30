@@ -24,14 +24,62 @@ pub(crate) struct Plane {
 
 /// TP2 publications keep native and transformed-basis arithmetic distinct.
 #[derive(Clone, Copy)]
-pub(crate) enum CorePartial { K6Bf16(CuteafdDeviceBuffer), NativeF32(CuteafdDeviceBuffer) }
-impl CorePartial {
-    pub(crate) fn buffer(self) -> CuteafdDeviceBuffer {
-        match self { Self::K6Bf16(buffer) | Self::NativeF32(buffer) => buffer }
+pub(super) enum CorePartial { K6Bf16(CuteafdDeviceBuffer), NativeF32(CuteafdDeviceBuffer) }
+/// Both bases travel as BF16. Only native split projections start in F32.
+#[derive(Clone, Copy)]
+pub(super) enum CoreWire { K6Bf16(CuteafdDeviceBuffer), NativeBf16(CuteafdDeviceBuffer) }
+
+pub(super) enum CoreMeet {
+    Native { peer_bf16: CuteafdDeviceBuffer },
+    K6 { local: CuteafdDeviceBuffer, peer: CuteafdDeviceBuffer },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CoreShape {
+    pub(super) elements: usize,
+    pub(super) bf16_bytes: usize,
+    f32_bytes: usize,
+}
+
+impl CoreShape {
+    pub(super) fn new(rows: usize) -> Result<Self> {
+        ensure!(rows > 0, "empty Kimi peer partial");
+        let elements = rows.checked_mul(7168).context("Kimi peer element count overflow")?;
+        let f32_bytes = elements.checked_mul(size_of::<f32>()).context("Kimi F32 partial size overflow")?;
+        Ok(Self { elements, bf16_bytes: elements * size_of::<u16>(), f32_bytes })
     }
-    pub(crate) fn received(self, buffer: CuteafdDeviceBuffer) -> Result<Self> {
-        ensure!(self.buffer().bytes == buffer.bytes, "Kimi peer partial extent changed");
-        Ok(match self { Self::K6Bf16(_) => Self::K6Bf16(buffer), Self::NativeF32(_) => Self::NativeF32(buffer) })
+}
+
+impl CorePartial {
+    pub(super) fn validate(self, shape: CoreShape, device: i32) -> Result<()> {
+        let (buffer, bytes) = match self {
+            Self::K6Bf16(buffer) => (buffer, shape.bf16_bytes),
+            Self::NativeF32(buffer) => (buffer, shape.f32_bytes),
+        };
+        ensure!(buffer.device_id == device, "Kimi local partial on wrong device");
+        ensure!(buffer.bytes == bytes, "Kimi local partial extent changed");
+        Ok(())
+    }
+
+    /// Interpret the receive slot according to the publishing rank's basis.
+    pub(super) fn wire_in(self, shape: CoreShape, slot: CuteafdDeviceBuffer) -> Result<CoreWire> {
+        let live = view(slot, 0, shape.bf16_bytes)?;
+        Ok(match self {
+            Self::K6Bf16(_) => CoreWire::K6Bf16(live),
+            Self::NativeF32(_) => CoreWire::NativeBf16(live),
+        })
+    }
+
+    pub(super) fn received(self, shape: CoreShape, wire: CoreWire, device: i32) -> Result<CoreMeet> {
+        self.validate(shape, device)?;
+        let peer = match wire { CoreWire::K6Bf16(b) | CoreWire::NativeBf16(b) => b };
+        ensure!(peer.device_id == device, "Kimi received partial on wrong device");
+        ensure!(peer.bytes == shape.bf16_bytes, "Kimi BF16 wire extent changed");
+        match (self, wire) {
+            (Self::NativeF32(_), CoreWire::NativeBf16(_)) => Ok(CoreMeet::Native { peer_bf16: peer }),
+            (Self::K6Bf16(local), CoreWire::K6Bf16(_)) => Ok(CoreMeet::K6 { local, peer }),
+            _ => bail!("Kimi peer partial precision/basis differs between ranks"),
+        }
     }
 }
 
@@ -1918,7 +1966,7 @@ impl<'a> LocalLane<'a> {
             view(self.lane.buffer("K6 attention partial")?,0,rows*7168*2)
         } else {self.plane("attention output",rows,7168)}
     }
-    pub(crate) fn core_partial(&self, layer:usize, ffn:bool, rows:usize)->Result<CorePartial> {
+    pub(super) fn core_partial(&self, layer:usize, ffn:bool, rows:usize)->Result<CorePartial> {
         if (ffn && self.native_f32_ffn(layer)?) || (!ffn && self.native_f32_attention(layer)?) {
             Ok(CorePartial::NativeF32(if ffn { self.ffn_result(layer,rows)? } else { self.attention_result(layer,rows)? }))
         } else {
@@ -2084,20 +2132,19 @@ impl<'a> LocalLane<'a> {
     /// order, and narrow once. K6 retains its BF16 transformed-basis meet and
     /// exactly one H128 egress.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn reduce_core(&self,layer:usize,ffn:bool,rows:usize,peer:CorePartial,
+    pub(super) fn reduce_core(&self,layer:usize,ffn:bool,rows:usize,meet:CoreMeet,
         exchange:&crate::shared::peer_split::PeerExchange<'_>,
         destination:&str,stream:*mut std::ffi::c_void)->Result<()> {
         let programs=self.programs.core.as_ref().context("Kimi core programs not resolved")?;
-        let local=self.core_partial(layer,ffn,rows)?;
         let reduced=self.lane.buffer("K6 reduced")?;
         let output=self.plane(destination,rows,7168)?;
-        match (local,peer) {
-            (CorePartial::NativeF32(_),CorePartial::NativeF32(peer)) => {
+        match meet {
+            CoreMeet::Native { peer_bf16 } => {
                 let local_bf16 = self.plane(if ffn { "ffn output" } else { "attention output" }, rows, 7168)?;
-                exchange.reduce_partial_narrow_on(self.rank, local_bf16, peer.ptr, reduced, output,
+                exchange.reduce_partial_narrow_on(self.rank, local_bf16, peer_bf16.ptr, reduced, output,
                     rows * 7168, stream)
             }
-            (CorePartial::K6Bf16(local),CorePartial::K6Bf16(peer)) => {
+            CoreMeet::K6 { local, peer } => {
                 let weights=self.layer(layer)?;
                 let name=if ffn {"ffn.down"}else if self.cfg.attention[layer]==cuteafd_loader::families::kimi_k3::config::KimiAttention::Kda {
                     "kda.output"
@@ -2106,7 +2153,6 @@ impl<'a> LocalLane<'a> {
                 let (rank0,rank1)=if self.rank==0 {(local,peer)}else{(peer,local)};
                 programs.projection(weight)?.reduced(&programs.core_add,rows,rank0,rank1,reduced,weight,output,stream)
             }
-            _ => bail!("Kimi peer partial precision/basis differs between ranks"),
         }
     }
 
@@ -3099,17 +3145,85 @@ mod tests {
         bytes.chunks_exact(4).map(|value| i32::from_le_bytes(value.try_into().unwrap())).collect()
     }
 
+    // Opaque device descriptors: these tests exercise the actual publication/receive
+    // contract without allocating memory or submitting work to a CUDA stream.
+    fn descriptor(address: usize, bytes: usize, device_id: i32) -> CuteafdDeviceBuffer {
+        CuteafdDeviceBuffer { ptr: address as *mut _, bytes, device_id, flags: 0 }
+    }
+
     #[test]
-    fn peer_partial_receives_preserve_precision_and_exact_extent() -> Result<()> {
-        for rows in [1, 4, 64, 2752] {
-            for f32 in [false, true] {
-                let buffer = CuteafdDeviceBuffer { ptr: 0x1000usize as *mut _,
-                    bytes: rows * 7168 * if f32 { 4 } else { 2 }, device_id: 0, flags: 0 };
-                let partial = if f32 { CorePartial::NativeF32(buffer) } else { CorePartial::K6Bf16(buffer) };
-                let received = partial.received(CuteafdDeviceBuffer { ptr: 0x2000usize as *mut _, ..buffer })?;
-                assert_eq!(std::mem::discriminant(&partial), std::mem::discriminant(&received));
-                assert_eq!(received.buffer().bytes, buffer.bytes);
-                assert!(partial.received(CuteafdDeviceBuffer { bytes: buffer.bytes - 2, ..buffer }).is_err());
+    fn native_partial_accepts_the_published_bf16_wire() -> Result<()> {
+        use cuteafd_loader::families::kimi_k3::core::CoreInventory;
+        use cuteafd_loader::formats::{native_attention::NativeProjection, trellis_core::CoreSplit};
+        let mut inventory = CoreInventory::default();
+        for (stem, input) in [("language_model.model.layers.0.self_attn.o_proj", 12288),
+            ("language_model.model.layers.1.block_sparse_moe.shared_experts.down_proj", 6144)] {
+            inventory.native.insert(stem.into(), NativeProjection {
+                shape: [7168, input], split: CoreSplit::Input, fp8: true });
+        }
+        let hidden = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?.hidden;
+        let capacity = inventory.attention_receive_bytes(4096, 2)?;
+        assert_eq!(capacity, 117_440_512);
+        for rows in 1..=4096 {
+            let shape = CoreShape::new(rows)?;
+            let stages = inventory.native_attention_stages(rows, 2)?;
+            assert!(inventory.native_attention_stages(rows, 1)?.is_empty());
+            for stage in ["native attention F32 partial", "native FFN F32 partial"] {
+                let partials = [0, 1].map(|device| CorePartial::NativeF32(descriptor(0x1000, stages[stage], device)));
+                for rank in 0..2 {
+                    let slot = descriptor(0x1000_0000, capacity, rank as i32);
+                    let expected = rows * hidden * std::mem::size_of::<u16>();
+                    assert_eq!(stages[stage], rows * hidden * std::mem::size_of::<f32>());
+                    let wire = partials[1 - rank].wire_in(shape, slot)?;
+                    let CoreMeet::Native { peer_bf16 } = partials[rank].received(shape, wire, rank as i32)?
+                        else { bail!("native projection used trellis reduction"); };
+                    assert_eq!((peer_bf16.ptr, peer_bf16.bytes, peer_bf16.device_id),
+                        (slot.ptr, expected, rank as i32));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peer_partial_rejects_invalid_sizes_ranks_and_bases() -> Result<()> {
+        assert!(CoreShape::new(0).is_err(), "accepted zero rows");
+        assert!(CoreShape::new((usize::MAX / 7168) + 1).is_err(), "accepted element overflow");
+        assert!(CoreShape::new(usize::MAX / 7168 / size_of::<f32>() + 1).is_err(), "accepted F32 byte overflow");
+        for rows in [1, 1321, 2752, 4096] {
+            let shape = CoreShape::new(rows)?;
+            let bf16_bytes = rows * 7168 * std::mem::size_of::<u16>();
+            for rank in [0, 1] {
+                let slot = descriptor(0x1000_0000, bf16_bytes, rank);
+                for native in [false, true] {
+                    let local_stride = if native { size_of::<f32>() } else { size_of::<u16>() };
+                    let local = descriptor(0x1000, rows * 7168 * local_stride, rank);
+                    let partial = if native { CorePartial::NativeF32 } else { CorePartial::K6Bf16 };
+                    let wire = if native { CoreWire::NativeBf16 } else { CoreWire::K6Bf16 };
+                    let valid = partial(local);
+                    for bytes in [local.bytes - local_stride, local.bytes + local_stride] {
+                        assert!(partial(CuteafdDeviceBuffer { bytes, ..local }).received(shape, wire(slot), rank).is_err(),
+                            "accepted wrong local extent");
+                    }
+                    for bytes in [bf16_bytes - 2, bf16_bytes + 2, rows * 7168 * size_of::<f32>()] {
+                        assert!(valid.received(shape, wire(CuteafdDeviceBuffer { bytes, ..slot }), rank).is_err(),
+                            "accepted wrong wire extent");
+                    }
+                    assert!(partial(CuteafdDeviceBuffer { device_id: 1 - rank, ..local })
+                        .received(shape, wire(slot), rank).is_err(), "accepted swapped local rank");
+                    assert!(valid.received(shape, wire(CuteafdDeviceBuffer { device_id: 1 - rank, ..slot }), rank)
+                        .is_err(), "accepted swapped receive rank");
+                    assert!(valid.wire_in(shape, CuteafdDeviceBuffer { bytes: bf16_bytes - 2, ..slot })
+                        .is_err(), "accepted short receive slot");
+                    let wrong_basis = if native { CoreWire::K6Bf16(slot) } else { CoreWire::NativeBf16(slot) };
+                    assert!(valid.received(shape, wrong_basis, rank).is_err(), "accepted wrong wire basis");
+                    if !native {
+                        let CoreMeet::K6 { local: kept, peer } = valid.received(shape, wire(slot), rank)?
+                            else { bail!("trellis projection used native reduction"); };
+                        assert_eq!((kept.ptr, peer.ptr, kept.bytes, peer.bytes),
+                            (local.ptr, slot.ptr, bf16_bytes, bf16_bytes));
+                    }
+                }
             }
         }
         Ok(())

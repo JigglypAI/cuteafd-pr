@@ -741,12 +741,13 @@ impl<'a> PeerExchange<'a> {
 
     /// Receive buffer `slot` of rank `rank`.
     pub fn recv(&self, rank: usize, slot: usize) -> Result<*mut c_void> {
-        Ok(self.ends[rank]
-            .recv
-            .get(slot)
-            .with_context(|| format!("exchange slot {slot}"))?
-            .buffer
-            .ptr)
+        Ok(self.recv_buffer(rank, slot)?.ptr)
+    }
+
+    /// Admitted receive allocation, including its actual device and capacity.
+    pub(crate) fn recv_buffer(&self, rank: usize, slot: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+        Ok(self.ends.get(rank).with_context(|| format!("exchange rank {rank}"))?
+            .recv.get(slot).with_context(|| format!("exchange slot {slot}"))?.buffer)
     }
 
     /// Bytes of each receive buffer.

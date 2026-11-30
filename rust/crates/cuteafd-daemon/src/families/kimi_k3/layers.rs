@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_loader::placement::{FfnMode, Hop, HopPoint, LayerExecutionPlan, LayerMode};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use crate::shared::peer_split::attention::{AttentionStateOwners, LayerKernels, PipelineKernels};
-use super::{block::MixSite, device::LocalLane, spark::RoutedLane};
+use super::{block::MixSite, device::{CorePartial, CoreShape, LocalLane}, spark::RoutedLane};
 use crate::shared::experts::rtx::{exl3::Exl3Tp2, ExpertInput, Routes, RtxExpertLayer, RtxShard, combine::TokenOwnerReduce, pair::SubmissionScope};
 use std::{cell::{Cell, RefCell}, ffi::c_void, rc::Rc};
 
@@ -805,21 +805,24 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
     }
 
     fn publish_core(&self,layer:usize,ffn:bool)->Result<()> {
+        let shape = CoreShape::new(self.rows)?;
         let partials=[self.local[0].core_partial(layer,ffn,self.rows)?,self.local[1].core_partial(layer,ffn,self.rows)?];
         ensure!(std::mem::discriminant(&partials[0]) == std::mem::discriminant(&partials[1]),
             "Kimi peer partial precision/basis differs between ranks");
+        for (rank, partial) in partials.iter().enumerate() {
+            partial.validate(shape, self.protocol.peer()?.device(rank))?;
+        }
         for rank in 0..2 {
             #[cfg(test)]
             if rank == 1 && fault::take() { return self.inject_half_issued_failure(); }
             self.protocol.producers(self.lane,rank)?;
             match partials[rank] {
-                super::device::CorePartial::NativeF32(buffer) => {
-                    let bytes = self.rows * 7168 * 2;
-                    ensure!(self.protocol.peer()?.slot_bytes() >= bytes, "Kimi peer slot shorter than typed partial");
+                CorePartial::NativeF32(buffer) => {
+                    ensure!(self.protocol.peer()?.slot_bytes() >= shape.bf16_bytes, "Kimi peer slot shorter than typed partial");
                     let narrow = self.local[rank].plane(if ffn { "ffn output" } else { "attention output" }, self.rows, 7168)?;
-                    self.protocol.peer()?.push_partial(rank, self.lane, buffer, narrow, self.rows * 7168)?;
+                    self.protocol.peer()?.push_partial(rank, self.lane, buffer, narrow, shape.elements)?;
                 }
-                super::device::CorePartial::K6Bf16(buffer) => {
+                CorePartial::K6Bf16(buffer) => {
                     ensure!(self.protocol.peer()?.slot_bytes()>=buffer.bytes,"Kimi peer slot shorter than typed partial");
                     self.protocol.peer()?.push(rank,self.lane,buffer.ptr,buffer.bytes)?;
                 }
@@ -847,16 +850,14 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
         }
     }
     fn meet_core(&mut self,layer:usize,ffn:bool,destination:&str)->Result<()> {
+        let shape = CoreShape::new(self.rows)?;
+        let partials = [self.local[0].core_partial(layer, ffn, self.rows)?,
+            self.local[1].core_partial(layer, ffn, self.rows)?];
         for rank in 0..2 {
             let exchange = self.protocol.peer()?;
             exchange.wait(rank,self.lane)?;
-            let partial=self.local[rank].core_partial(layer,ffn,self.rows)?;
-            let peer_bytes = match partial {
-                super::device::CorePartial::NativeF32(_) => self.rows * 7168 * 2,
-                super::device::CorePartial::K6Bf16(buf) => buf.bytes,
-            };
-            let peer=partial.received(CuteafdDeviceBuffer{ptr:exchange.recv(rank,self.lane)?,
-                bytes:peer_bytes,device_id:self.local[rank].stream().device.id,flags:0})?;
+            let wire = partials[1 - rank].wire_in(shape, exchange.recv_buffer(rank, self.lane)?)?;
+            let peer = partials[rank].received(shape, wire, exchange.device(rank))?;
             exchange.on(rank,||self.local[rank].reduce_core(layer,ffn,self.rows,peer,exchange,destination,
                 exchange.stream(rank)))?;
             self.protocol.consumer(self.lane,rank)?;
