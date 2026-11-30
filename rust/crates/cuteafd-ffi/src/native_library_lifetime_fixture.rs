@@ -473,6 +473,47 @@ impl Fixture {
 mod device_free_tests {
     use super::*;
 
+    /// Recording adds one native entry point to every fixture: `cuteafd_sm_count`. Until a test
+    /// turns recording on it still fails, so no caller sees an SM count it did not see before.
+    #[test]
+    fn recording_is_off_until_a_test_turns_it_on() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let entries = [serde_json::json!({"name": "first", "pointers": [], "scalars": []}),
+            serde_json::json!({"name": "second", "pointers": [], "scalars": []})];
+        // SAFETY: the fixture's loader only checks the index.
+        let load = unsafe { *library.lib.get::<unsafe extern "C" fn(u32) -> i32>(b"cuteafd_dsv4_program_load")? };
+        assert_eq!(unsafe { load(0) }, 1, "no program is registered");
+        fixture.register_programs(&library, &entries)?;
+        assert!(library.sm_count().is_err(), "the fixture reports SMs with recording off");
+        assert_eq!([0, 1, 2].map(|index| unsafe { load(index) }), [0, 0, 1]);
+        assert!(fixture.loaded_programs(&library, &entries)?.is_empty(), "recorded a load with recording off");
+        assert!(library.sm_count().is_err());
+        // Optional entry points this fixture has never had.
+        for name in [
+            "cuteafd_compact_bf16_routes_async", "cuteafd_compact_tokens_bf16_async",
+            "cuteafd_finish_local_bf16_routes_async", "cuteafd_fp8moe_arithmetic_route",
+            "cuteafd_fp8moe_set_options", "cuteafd_fp8moe_weight_read_group",
+            "cuteafd_reduce_compact_bf16_eight_planes_async", "cuteafd_reduce_tp2_bf16_routes_async",
+            "cuteafd_reduce_tp2_compact_bf16_async", "cuteafd_sum_rtx_tp2_routes_async",
+            "cuteafd_sum_tp2_routes_async", "cuteafd_v41_sparse_attention_batch",
+            "cuteafd_v41_sparse_attention_batch_aot", "cuteafd_v41_sparse_attention_batch_validate",
+            "cuteafd_v41_sparse_attention_bounded", "cuteafd_v41_sparse_attention_heads32_batch_aot",
+            "cuteafd_vocabulary_head_launch_tensor_invariant", "cuteafd_vocabulary_head_launch_tensor_op",
+            "cuteafd_l2_prefetch",
+        ] {
+            assert!(unsafe { library.lib.get::<unsafe extern "C" fn()>(name.as_bytes()) }.is_err(), "{name}");
+        }
+        fixture.record_program_loads(&library)?;
+        assert_eq!(library.sm_count()?, 188);
+        assert_eq!([1, 2].map(|index| unsafe { load(index) }), [0, 1]);
+        assert_eq!(fixture.loaded_programs(&library, &entries)?, std::collections::BTreeSet::from(["second".to_owned()]));
+        // Another library is its own copy: turning one on leaves it off there.
+        drop(library);
+        assert!(Fixture::build_for_tests()?.load()?.sm_count().is_err());
+        Ok(())
+    }
+
     #[test]
     fn build_in_accepts_canonical_builds_root_and_rejects_outside_or_parent_escapes() -> Result<()> {
         let builds = cuteafd_core::paths::builds_root().context("CuteAFD builds root unavailable")?;
