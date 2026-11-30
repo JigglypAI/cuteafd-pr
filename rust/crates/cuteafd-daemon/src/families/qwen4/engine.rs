@@ -937,7 +937,7 @@ impl<'a> Qwen4Engine<'a> {
         ensure!(embedding.hidden() == cfg.hidden, "embedding rows of {} for hidden {}", embedding.hidden(), cfg.hidden);
         cfg.check_programs()?;
         for (_, programs, _) in ranks {
-            super::programs::validate_all(&cfg, programs, max_context)?;
+            super::programs::validate_all(&cfg, programs, max_context, kv_format)?;
         }
         let kv_record_bytes = kv_format.record_bytes(cfg.kv_heads, cfg.head_dim);
         let kv_suffix = kv_format.program_suffix();
