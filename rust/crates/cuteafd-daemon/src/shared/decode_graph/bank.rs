@@ -1611,3 +1611,6 @@ mod perf_tests;
 
 #[cfg(test)]
 mod perf_mixed_tests;
+
+#[cfg(test)]
+mod signature_gpu_tests;

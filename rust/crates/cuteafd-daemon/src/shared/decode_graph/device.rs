@@ -2333,6 +2333,10 @@ impl DeviceCache {
     #[cfg(test)]
     pub(super) fn set_soft_limit_for_fixture(&mut self, limit: u64) { self.soft.limit = limit; }
 
+    /// The production donor lookup itself, for tests outside this module.
+    #[cfg(test)]
+    pub(super) fn cold_donor_for_fixture(&mut self, signature: &[u64]) -> Option<u64> { self.cold_donor(signature) }
+
     #[cfg(test)]
     pub(super) fn advance_for_update_fixture(&mut self, lane: usize, cycles: usize) {
         for _ in 0..cycles { self.begin_lane(lane); self.complete_lane(lane); }
