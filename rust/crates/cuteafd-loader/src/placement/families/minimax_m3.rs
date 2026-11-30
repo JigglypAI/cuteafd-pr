@@ -340,6 +340,8 @@ pub type Vision = crate::placement::still_encoder::StillEncoder;
 /// Everything both edges know before one solve.
 #[derive(Debug, Clone)]
 pub struct MiniMaxInputs {
+    /// Native physical K/V layout selected ahead of admission.
+    pub kv_layout: cuteafd_ffi::minimax_m3::KvLayout,
     pub cfg: MiniMaxM3Config,
     pub gpus: usize,
     pub attention: AttentionPlacement,
@@ -394,6 +396,7 @@ pub struct MiniMaxInputs {
 /// The admitted answer. Plan and runtime read the same fields.
 #[derive(Debug, Clone)]
 pub struct AdmittedMiniMax {
+    pub kv_layout: cuteafd_ffi::minimax_m3::KvLayout,
     pub placement: Placement,
     pub solved: ResolvedPlan,
     pub onboard: usize,
@@ -587,7 +590,7 @@ impl MiniMaxInputs {
         let solved = solve_prepared(request, self.budgets.clone(), self, &self.pool)?;
         let placement = self.execution(&solved)?;
         let onboard = placement.onboard_layers;
-        Ok(AdmittedMiniMax { placement, onboard, expert_backings: self.expert_backings[onboard].clone(),
+        Ok(AdmittedMiniMax { kv_layout: self.kv_layout, placement, onboard, expert_backings: self.expert_backings[onboard].clone(),
             draft_home: solved.decisions.draft_home,
             encoder: solved.decisions.encoder, solved })
     }
@@ -709,9 +712,9 @@ impl MiniMaxInputs {
         let target = self.targets.get(gpu).ok_or_else(|| invalid("missing target arena"))?;
         // The native cache descriptor is the physical source of page strides.
         let cache = if self.heads() {
-            MsaCache::for_heads(&HeadsLayout::new(cfg, gpu as u8, rows)?, 1,
-                capacity.requests, context)?
-        } else { MsaCache::new(1, 1, capacity.requests, context)? };
+            MsaCache::for_heads_with_layout(&HeadsLayout::new(cfg, gpu as u8, rows)?, 1,
+                capacity.requests, context, self.kv_layout)?
+        } else { MsaCache::with_layout(1, 1, capacity.requests, context, self.kv_layout)? };
         let buffers = cache.buffers()?;
         for layer in 0..cfg.layers {
             if !self.heads() && usize::from(self.owners[layer]) != gpu { continue; }
@@ -819,6 +822,9 @@ impl MiniMaxInputs {
 
 impl Recipe for MiniMaxInputs {
     fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        if self.kv_layout != cuteafd_ffi::minimax_m3::KvLayout::Fp8 {
+            return Err(invalid("MiniMax integer MSA native bind/serving contract is not integrated"));
+        }
         let cfg = &self.cfg;
         let maximum = self.maximum_pages();
         if !(1..=2).contains(&self.gpus) || self.spark_ranks > 8 || maximum == 0 || maximum == u64::MAX

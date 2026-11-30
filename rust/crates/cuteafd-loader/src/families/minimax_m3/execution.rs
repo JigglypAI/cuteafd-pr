@@ -7,7 +7,7 @@ use crate::placement::{
 };
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::{
-    minimax_m3::{Layout, Mode},
+    minimax_m3::{KvLayout, Layout, Mode},
     programs::ProgramSpec,
 };
 
@@ -610,6 +610,7 @@ pub struct MsaCache {
     pub requests: u32,
     pub table_width: u32,
     kv_heads: u32,
+    pub kv_layout: KvLayout,
 }
 impl MsaCache {
     pub fn new(
@@ -618,6 +619,13 @@ impl MsaCache {
         requests: u32,
         max_context: u32,
     ) -> Result<Self, Refusal> {
+        Self::with_layout(layers, pool_pages, requests, max_context, KvLayout::Fp8)
+    }
+
+    /// Explicit physical layout for the native K/V page owners. The caller
+    /// must separately validate that writer and reader exports share it.
+    pub fn with_layout(layers: u32, pool_pages: u32, requests: u32,
+        max_context: u32, kv_layout: KvLayout) -> Result<Self, Refusal> {
         if [layers, pool_pages, requests, max_context].contains(&0)
             || [pool_pages, requests, max_context]
                 .iter()
@@ -633,18 +641,23 @@ impl MsaCache {
             requests,
             table_width: max_context.div_ceil(64).div_ceil(4) * 4,
             kv_heads: 4,
+            kv_layout,
         })
     }
     pub fn for_heads(layout: &HeadsLayout, pool_pages: u32, requests: u32,
         max_context: u32) -> Result<Self, Refusal> {
-        let mut cache = Self::new(layout.layers(), pool_pages, requests, max_context)?;
+        Self::for_heads_with_layout(layout, pool_pages, requests, max_context, KvLayout::Fp8)
+    }
+    pub fn for_heads_with_layout(layout: &HeadsLayout, pool_pages: u32, requests: u32,
+        max_context: u32, kv_layout: KvLayout) -> Result<Self, Refusal> {
+        let mut cache = Self::with_layout(layout.layers(), pool_pages, requests, max_context, kv_layout)?;
         cache.kv_heads = layout.kv_heads();
         Ok(cache)
     }
     pub fn kv_heads(self) -> u32 { self.kv_heads }
     pub fn page_planes(self) -> [(&'static str, u64); 3] {
-        let kv_stride = cuteafd_ffi::minimax_m3::kv_plane_record_bytes(self.kv_heads as usize) as u64 * 64;
-        [("keys", kv_stride), ("values", kv_stride), ("index", 8448)]
+        let [k, v] = self.kv_layout.plane_bytes(self.kv_heads as usize).map(|bytes| bytes as u64 * 64);
+        [("keys", k), ("values", v), ("index", 8448)]
     }
     pub fn buffers(self) -> Result<Vec<(String, u64)>, Refusal> {
         let mut out = Vec::new();
@@ -696,6 +709,32 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn k3_msa_cache_has_independent_key_value_pages_and_prefix_identity() {
+        use cuteafd_core::GqaPlaneIntKvLayout::*;
+        // Frozen K1 plane layout, D128. Sizes differ for i8:i4; FP8
+        // retains the original page-scoped descales and byte extents.
+        for (layout, k, v) in [(KvLayout::Fp8, 528, 528),
+            (KvLayout::Integer(I8), 544, 544), (KvLayout::Integer(I8I4), 544, 288),
+            (KvLayout::Integer(I4), 288, 288)] {
+            let cache = MsaCache::with_layout(2, 17, 4, 1024, layout).unwrap();
+            assert_eq!(cache.page_planes(), [("keys", 64*k), ("values", 64*v), ("index", 8448)]);
+            let buffers: std::collections::BTreeMap<_, _> = cache.buffers().unwrap().into_iter().collect();
+            assert_eq!(buffers["layer.0.keys"], 17*64*k);
+            assert_eq!(buffers["layer.1.values"], 17*64*v);
+            assert_eq!(buffers["layer.1.index"], 17*8448);
+            assert_eq!(layout.records(4).record_bytes(), Some((k+v) as usize));
+            for other in [KvLayout::Fp8, KvLayout::Integer(I8), KvLayout::Integer(I8I4), KvLayout::Integer(I4)] {
+                assert_eq!(layout.records(4) == other.records(4), layout == other);
+            }
+        }
+        // Rank-local physical rows are independently aligned. TP2 must
+        // not simply divide the whole four-head stride in half.
+        let heads = HeadsLayout::new(&cfg(), 0, 64).unwrap();
+        let cache = MsaCache::for_heads_with_layout(&heads, 17, 4, 1024, KvLayout::Integer(I8I4)).unwrap();
+        assert_eq!(cache.page_planes(), [("keys", 17408), ("values", 9216), ("index", 8448)]);
+    }
+
     #[test]
     fn heads_layout_partitions_paired_queries_index_groups_and_ffn_neurons() {
         let cfg = cfg();

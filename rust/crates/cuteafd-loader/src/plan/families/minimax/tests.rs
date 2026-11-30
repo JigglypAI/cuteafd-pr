@@ -834,7 +834,7 @@ fn recipe_inputs(gpus: usize, ranks: usize) -> crate::placement::families::minim
         else { crate::placement::AttentionPlacement::Heads };
     let pool = pool_facts(&release, gpus, attention,
         &vec![96 << 30; gpus], Context::automatic(1 << 20), None);
-    MiniMaxInputs { cfg: release, gpus, split_wire: Some(crate::families::minimax_m3::execution::WirePrecision::Bf16), attention,
+    MiniMaxInputs { cfg: release, kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, gpus, split_wire: Some(crate::families::minimax_m3::execution::WirePrecision::Bf16), attention,
         spark_ranks: ranks, context: Context::automatic(1 << 20),
         pool, prefill, decode_rows: 64, sequences: 16, targets: targets.clone(), owners: owners.clone(),
         manifest, routed: routed.clone(),
@@ -1974,7 +1974,7 @@ fn heads_gather_uses_sliced_targets_mount_sources_and_replicated_host_prefix_pag
     let catalog = crate::read_expert_catalog(dir.path()).unwrap();
     let manifest_path = dir.path().join("PROGRAMS.json");
     std::fs::write(&manifest_path, expected.manifest.to_string()).unwrap();
-    let mut request = FactsRequest { target_pool_tokens: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, spark_rank_bytes: Vec::new(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
+    let mut request = FactsRequest { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, target_pool_tokens: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, spark_rank_bytes: Vec::new(), checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
         manifest_path: &manifest_path, manifest: expected.manifest.clone(),
         coordinator: Coordinator::Planned { cards: vec![CoordinatorCard {
             physical_bytes: 96 << 30, logical_bytes: 96 << 30 }; 2] },
@@ -2109,7 +2109,7 @@ fn explicit_and_auto_heads_public_layouts_are_executable() {
         let catalog = crate::read_expert_catalog(dir.path()).unwrap();
         let cfg = MiniMaxM3Config::from_hf(&checkpoint.config).unwrap();
         use crate::families::minimax_m3::admission::{gather, Coordinator, FactsRequest};
-        let runtime = gather(&FactsRequest { target_pool_tokens: None, vision: plan::MediaMode::Off,
+        let runtime = gather(&FactsRequest { kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, target_pool_tokens: None, vision: plan::MediaMode::Off,
             vision_replicas: 1, media_cache_bytes: None, checkpoint: &checkpoint, cfg: &cfg, catalog: &catalog,
             manifest_path: &manifest, manifest: std::sync::Arc::new(serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap()),
             coordinator: Coordinator::Measured { samples: vec![(96 << 30, 96 << 30, 95 << 30); 2], loaded_code: vec![0; 2] },
@@ -2392,7 +2392,7 @@ fn minimax_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() 
         let manifest_path = dir.path().join("PROGRAMS.json");
         std::fs::write(&manifest_path, expected.manifest.to_string()).unwrap();
         let request = FactsRequest {
-            target_pool_tokens: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1,
+            kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, target_pool_tokens: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1,
             media_cache_bytes: None, spark_rank_bytes: Vec::new(), checkpoint: &checkpoint, cfg: &cfg,
             catalog: &catalog, manifest_path: &manifest_path, manifest: expected.manifest.clone(),
             coordinator: Coordinator::Planned { cards: vec![CoordinatorCard { physical_bytes: 96 << 30, logical_bytes: 96 << 30 }; 2] },
@@ -2439,4 +2439,18 @@ fn minimax_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() 
     let zero_reserve_admitted = run("zero_reserve", Some("0"));
     assert_ne!(on_admitted, off_admitted);
     assert_eq!(off_admitted, zero_reserve_admitted, "MiniMax decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
+}
+
+
+#[test]
+fn staged_integer_minimax_records_cannot_admit_the_fp8_engine() {
+    let mut inputs = recipe_inputs(1, 4);
+    let request = crate::placement::families::minimax_m3::request(inputs.context, Some(1 << 20),
+        crate::placement::Onboard::Layers(0), inputs.prefill,
+        crate::placement::planner::Operation::Serving, None, Default::default());
+    for layout in cuteafd_core::GqaPlaneIntKvLayout::ALL {
+        inputs.kv_layout = cuteafd_ffi::minimax_m3::KvLayout::Integer(layout);
+        let error = inputs.admit(request.clone()).unwrap_err();
+        assert!(error.to_string().contains("integer MSA native bind/serving contract is not integrated"), "{error}");
+    }
 }

@@ -61,6 +61,9 @@ pub struct FactsRequest<'a> {
     pub manifest_path: &'a Path,
     pub manifest: Arc<serde_json::Value>,
     pub coordinator: Coordinator,
+    /// Physical target K/V layout; callers still select FP8 until the native
+    /// integer owner/bind/qualification contract is complete.
+    pub kv_layout: cuteafd_ffi::minimax_m3::KvLayout,
     /// Explicit planning mode; None keeps the family attention default.
     pub attention: Option<crate::placement::AttentionPlacement>,
     /// Required for two-RTX Layers; qualification chooses the precise layout.
@@ -434,13 +437,11 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
     budgets.extend((0..ranks).map(|rank| shared::spark_budget(rank as u8, request.spark_rank_bytes.get(rank).copied().unwrap_or(request.spark_bytes))));
     let (host_total, host_available) = request.host;
     budgets.push(crate::placement::families::kimi::host_budget(host_total, host_available));
-    // The planner's MSA page geometry (`plan::families::minimax`): two KV
-    // planes (FP8 payload plus per-head scales) and one index record per 64-token
-    // page, owned per rank by the selected head split or balanced whole layers.
+    // Each rank's aligned K and V planes can have different native record
+    // extents. The index plane is independent of target KV selection.
     let rank_heads = cfg.kv_heads / if heads { 2 } else { 1 };
-    let page = shared::PAGE_ROWS
-        * cuteafd_ffi::minimax_m3::kv_plane_record_bytes(rank_heads) as u64 * 2
-        + (cfg.msa.index_dim as u64 + 4) * shared::PAGE_ROWS;
+    let [key, value] = request.kv_layout.plane_bytes(rank_heads).map(|bytes| bytes as u64);
+    let page = shared::PAGE_ROWS * (key + value + cfg.msa.index_dim as u64 + 4);
     // A host prefix snapshot holds every layer's page once, each rank's KV heads (and its
     // replicated index plane) under heads: the daemon's `MiniMaxPrefix` page extent.
     let page_bytes = page * cfg.layers as u64 * if heads { 2 } else { 1 };
@@ -463,7 +464,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
     pool_facts.target = request.target_pool_tokens;
     let pool = crate::placement::prepare_pool(pool_facts).map_err(|error|
         refused(format!("invalid KV pool policy: {error}"), "Set KV min <= target <= max."))?;
-    Ok(MiniMaxInputs { cfg: cfg.clone(), gpus, attention, split_wire: request.split_wire, spark_ranks: ranks,
+    Ok(MiniMaxInputs { cfg: cfg.clone(), kv_layout: request.kv_layout, gpus, attention, split_wire: request.split_wire, spark_ranks: ranks,
         context: Context::resolve(context, (request.context_tokens > 0).then_some(request.context_tokens)),
         pool, prefill: shape, decode_rows: decode_cap, sequences: request.sequences, targets, owners,
         manifest: request.manifest.clone(), routed: routed.clone(), expert_backings, local, spark, links,

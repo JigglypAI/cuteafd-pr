@@ -1,5 +1,7 @@
 //! Exact page-reference snapshots: no recurrent state, private marks or replay.
-use super::cache::{view, PageBank, Placement, PAGE_PLANES, PAGE_ROWS};
+use super::cache::{view, PageBank, Placement, PAGE_ROWS};
+#[cfg(test)]
+use super::cache::PAGE_PLANES;
 use crate::shared::{memory::device::Allocation, prefix::{cuda_copy::range, PrefixCopies, Reader}};
 use anyhow::{ensure, Result};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily,
@@ -86,6 +88,7 @@ impl<'a> MiniMaxPrefix<'a> {
         for bank in &banks {
             ensure!(devices.insert(bank.stream.device.id)
                 && std::ptr::eq(library, bank.stream.device.library)
+                && bank.layout.kv_layout == first.layout.kv_layout
                 && bank.layout.pool_pages == first.layout.pool_pages
                 && bank.layout.requests == first.layout.requests && bank.rope == first.rope
                 && bank.model_layers == first.model_layers,
@@ -122,8 +125,7 @@ impl<'a> MiniMaxPrefix<'a> {
         // of every layer on each rank (and both index planes), a layers split whole layers.
         let kv_heads = if heads { banks.iter().map(|bank| bank.layout.kv_heads() as usize).sum() }
             else { first.layout.kv_heads() as usize };
-        let identity = cuteafd_core::PrefixIdentity::new("minimax_msa_index_v1", cuteafd_core::KvRecords::gqa_page_planes(
-                cuteafd_ffi::minimax_m3::KV_LAYOUT, kv_heads, cuteafd_ffi::minimax_m3::KV_HEAD_DIM))
+        let identity = cuteafd_core::PrefixIdentity::new("minimax_msa_index_v1", first.layout.kv_layout.records(kv_heads))
             .with_draft(draft.as_ref().map(|draft| draft.drafter.draft_records()))
             .with_split(if heads { cuteafd_core::KvSplit::Heads { ranks: 2 } } else { cuteafd_core::KvSplit::layers(banks.len()) });
         Ok(Self(Rc::new(Inner { copies, banks, scratch: residual_scratch, layout, identity, draft })))
@@ -242,9 +244,9 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
         let mut copies = Vec::new();
         for (rank, bank) in self.0.banks.iter().enumerate() {
             for layer in bank.layers.clone() {
-                for (plane, _) in PAGE_PLANES {
-                    // K/V are token-major; index keys/scales are separate
-                    // subplanes. Copy the entire physical page, including its tail.
+                for (plane, _) in bank.layout.page_planes() {
+                    // Copy the entire physical page, including its tail and
+                    // page-scoped FP8 or row-local integer metadata.
                     copies.push((rank, bank.page(layer, plane, copy.to)?,
                         bank.page(layer, plane, copy.from)?));
                 }
@@ -263,7 +265,7 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
     fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
         if page as usize >= self.0.layout.pages { return Vec::new(); }
         self.0.banks.iter().flat_map(|bank| bank.layers.clone().flat_map(move |layer|
-            PAGE_PLANES.into_iter().map(move |(plane, _)|
+            bank.layout.page_planes().into_iter().map(move |(plane, _)|
                 range(bank.page(layer, plane, page).expect("validated MiniMax page"))))).collect()
     }
     fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> {

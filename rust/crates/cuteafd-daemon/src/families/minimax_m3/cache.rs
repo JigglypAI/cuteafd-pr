@@ -265,9 +265,9 @@ impl<'a> RequestState<'a> {
         for (rank, (readers, owned)) in streams.into_iter().zip(layers).enumerate() {
             let range = owned[0]..owned[owned.len() - 1] + 1;
             let layout = if heads {
-                MsaCache::for_heads(&cuteafd_loader::families::minimax_m3::execution::HeadsLayout::new(
-                    cfg, rank as u8, capacity.execution_rows())?, pages, capacity.requests, context)?
-            } else { MsaCache::new(u32::try_from(range.len())?, pages, capacity.requests, context)? };
+                MsaCache::for_heads_with_layout(&cuteafd_loader::families::minimax_m3::execution::HeadsLayout::new(
+                    cfg, rank as u8, capacity.execution_rows())?, pages, capacity.requests, context, admitted.kv_layout)?
+            } else { MsaCache::with_layout(u32::try_from(range.len())?, pages, capacity.requests, context, admitted.kv_layout)? };
             let all = std::iter::once(Rc::clone(&readers.decode))
                 .chain(readers.prefill.iter().cloned()).collect();
             let bank = Rc::new(PageBank::new(all, cfg, capacity, layout, rope, range)?);
@@ -341,11 +341,11 @@ impl<'a> PageBank<'a> {
                 && std::ptr::eq(reader.device.library, device.library)),
             "MiniMax page bank layers/readers differ from admission");
         let expected = if layout.kv_heads() == 2 {
-            let mut expected = MsaCache::for_heads(&cuteafd_loader::families::minimax_m3::execution::HeadsLayout::new(
-                cfg, 0, capacity.execution_rows())?, layout.pool_pages, layout.requests, rope.positions)?;
+            let mut expected = MsaCache::for_heads_with_layout(&cuteafd_loader::families::minimax_m3::execution::HeadsLayout::new(
+                cfg, 0, capacity.execution_rows())?, layout.pool_pages, layout.requests, rope.positions, layout.kv_layout)?;
             expected.layers = layout.layers;
             expected
-        } else { MsaCache::new(layout.layers, layout.pool_pages, layout.requests, rope.positions)? };
+        } else { MsaCache::with_layout(layout.layers, layout.pool_pages, layout.requests, rope.positions, layout.kv_layout)? };
         ensure!(expected == layout && MsaRope::new(cfg, rope.positions)? == rope,
             "MiniMax page bank geometry differs from admission");
         let mut planes = BTreeMap::new();
@@ -586,7 +586,7 @@ impl<'a> PageBank<'a> {
         for (name, allocation) in &self.planes {
             let id = if let Some(suffix) = name.strip_prefix("layer.") {
                 let (layer, plane) = suffix.split_once('.').context("MiniMax KV inventory name")?;
-                let plane = PAGE_PLANES.iter().find(|&&(name, _)| name == plane)
+                let plane = self.layout.page_planes().into_iter().find(|&(name, _)| name == plane)
                     .context("MiniMax KV inventory plane")?.0;
                 (if self.layout.kv_heads() == 2 { Owner::HeadsKv { gpu: gpu.into(), layer: layer.parse()?, plane } }
                     else { Owner::Kv { layer: layer.parse()?, plane } }).inventory_name().unwrap()
@@ -942,6 +942,7 @@ mod tests {
                 deferred: vec![], sequential: vec![], reservations: vec![], allowances: vec![],
                 driver_page_tables: vec![], allocation_granularity: vec![] } };
         Ok(cuteafd_loader::placement::families::minimax_m3::AdmittedMiniMax {
+            kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8,
             placement: ModelPlacement { pool_tokens, pool_limits: PoolLimits(vec![]),
                 attention_placement: AttentionPlacement::Layers, attention_by_kind: vec![],
                 peer_row_bytes: 0, onboard_layers: 0, max_pool_tokens_no_onboard: None,

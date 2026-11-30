@@ -119,6 +119,8 @@ impl<'a> Owners<'a> {
     pub fn with_usage_reader(inputs: &MiniMaxInputs, admitted: &AdmittedMiniMax,
         programs: &'a Programs<'a>, loaded: Vec<LoadedRank<'a>>, embedding: TokenEmbedding<'a>,
         usage_reader: cuteafd_core::expert_usage::Reader) -> Result<Self> {
+        ensure!(inputs.kv_layout == admitted.kv_layout,
+            "MiniMax bound owner and admission target record layouts differ");
         let capacity = inputs.request_capacity()?;
         let contract = inputs.prepare(&admitted.solved.request)?;
         ensure!(admitted.solved.pool_page_rows == contract.page_rows
@@ -766,7 +768,7 @@ pub(super) mod tests {
         let budgets = (0..gpus).map(|gpu| canonical::planned_budget(gpu as u8, 96 << 30, 96 << 30, 1 << 30))
             .chain((0..2).map(|rank| canonical::spark_budget(rank, 100 << 30)))
             .chain([cuteafd_loader::placement::families::kimi::host_budget(512 << 30, 480 << 30)]).collect();
-        Ok(MiniMaxInputs { cfg: cfg.clone(), gpus, split_wire: Some(cuteafd_loader::families::minimax_m3::execution::WirePrecision::Bf16),
+        Ok(MiniMaxInputs { cfg: cfg.clone(), kv_layout: cuteafd_ffi::minimax_m3::KvLayout::Fp8, gpus, split_wire: Some(cuteafd_loader::families::minimax_m3::execution::WirePrecision::Bf16),
             attention: canonical::MINIMAX_M3.check_attention(None, gpus, gpus == 2)?,
             spark_ranks: 2, context: ModelContext::pinned(257),
             pool: cuteafd_loader::placement::prepare_pool(cuteafd_loader::placement::PoolFacts::new(ModelContext::pinned(257), Some(129 * 64), 64))?, prefill, decode_rows: 64, sequences: concurrency, manifest: std::sync::Arc::new(manifest(&targets)?),

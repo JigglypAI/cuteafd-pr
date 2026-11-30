@@ -84,6 +84,13 @@ impl KvLayout {
         }
     }
 
+    pub const fn records(self, heads: usize) -> cuteafd_core::KvRecords {
+        match self {
+            Self::Fp8 => cuteafd_core::KvRecords::gqa_page_planes(KV_LAYOUT, heads, KV_HEAD_DIM),
+            Self::Integer(layout) => cuteafd_core::KvRecords::gqa_int_planes(layout, heads, KV_HEAD_DIM),
+        }
+    }
+
     fn plane_shapes(self, pages: &str, heads: usize) -> [String; 2] {
         self.plane_bytes(heads).map(|bytes| format!("[{pages},64,{bytes}]{}",
             if self == Self::Fp8 { " scaled E4M3 records" } else { "" }))
