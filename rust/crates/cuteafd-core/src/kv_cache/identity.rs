@@ -324,6 +324,9 @@ mod tests {
             all.extend([KvRecords::gqa_planes(l, 8, 128), KvRecords::gqa_planes(l, 4, 128), KvRecords::gqa_planes(l, 8, 64)]);
         }
         for &l in GqaRowKvLayout::ALL { all.extend([KvRecords::gqa_rows(l, 8, 64), KvRecords::gqa_rows(l, 8, 128)]); }
+        for &l in GqaRowServingLayout::ALL.iter().filter(|layout| layout.integer().is_some()) {
+            all.extend([KvRecords::gqa_serving_rows(l, 8, 64), KvRecords::gqa_serving_rows(l, 8, 128)]);
+        }
         for &l in GqaPagePlaneKvLayout::ALL {
             all.extend([KvRecords::gqa_page_planes(l, 4, 128), KvRecords::gqa_page_planes(l, 2, 128)]);
         }

@@ -32,7 +32,7 @@ pub fn selected_program(name: &str, layout: cuteafd_core::GqaRowServingLayout) -
 pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>,
     layout: cuteafd_core::GqaRowServingLayout, decode_rows: u64) -> anyhow::Result<()> {
     if layout.legacy().is_some() { return Ok(()); }
-    let cap = if decode_rows > VERIFY_ROWS as u64 { 128 } else { 64 };
+    let cap = decode_capacity(usize::try_from(decode_rows)?);
     let suffix = layout.program_suffix();
     let required = [format!("qwen4_attn_post{suffix}"), format!("qwen4_sparse_gqa{suffix}_m{cap}"),
         format!("qwen4_sparse_gqa{suffix}_m4096")];
@@ -40,7 +40,9 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>,
         .ok_or_else(|| anyhow::anyhow!("Qwen4 integer target requires a native program manifest"))?;
     let mut seen = std::collections::BTreeSet::new();
     for entry in entries {
-        let Some(name) = entry["name"].as_str().filter(|n| kv_record_program(n) == Some(layout)) else { continue; };
+        let Some(name) = entry["name"].as_str() else { continue; };
+        let Some((candidate, _)) = cuteafd_ffi::qwen4::integer_record_name(name)? else { continue; };
+        if Some(candidate) != layout.integer() { continue; }
         anyhow::ensure!(seen.insert(name), "duplicate selected Qwen4 integer target export {name}");
         cuteafd_ffi::qwen4::validate_record_entry(name, entry)?;
     }
@@ -250,6 +252,44 @@ mod kv_record_tests {
 mod native_record_tests {
     use super::*;
     use cuteafd_core::GqaRowServingLayout as Layout;
+
+    #[test]
+    fn bad_tag_route_or_capacity_is_never_a_valid_sparse_qwen_record() -> anyhow::Result<()> {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/qwen4_integer_records.json"))?;
+        let entries = manifest["programs"].as_array().unwrap();
+        let check = |name: &str, raw: &serde_json::Value| {
+            let message = cuteafd_ffi::qwen4::validate_record_entry(name, raw).unwrap_err().to_string();
+            assert!(message.contains(name), "{message}");
+        };
+        let writer = &entries[0];
+        let reader = &entries[1];
+        for (raw, names) in [
+            (writer, &["qwen4_attn_post_kv_new", "qwen4_attn_post_kv_i8_i4_m32"][..]),
+            (reader, &["qwen4_sparse_gqa_kv_new_m64", "qwen4_sparse_gqa_kv_i8_i4",
+                "qwen4_sparse_gqa_kv_i8_i4_mbogus", "qwen4_sparse_gqa_kv_i8_i4_m064",
+                "qwen4_sparse_gqa_kv_i8_i4_m32", "qwen4_sparse_gqa_kv_i8_i4_m256"][..]),
+        ] {
+            for name in names { check(name, raw); }
+            let name = raw["name"].as_str().unwrap();
+            for field in ["capacity_rows", "max_rows", "params", "geometry_route", "params_route"] {
+                let mut changed = raw.clone();
+                match field {
+                    "capacity_rows" => changed["capacity_rows"] = 32.into(),
+                    "max_rows" => changed["geometry"]["max_rows"] = 32.into(),
+                    "params" => changed["params"]["max_rows"] = 32.into(),
+                    "geometry_route" => changed["geometry"]["route"] = "prefill".into(),
+                    _ => changed["params"]["route"] = "prefill".into(),
+                }
+                check(name, &changed);
+            }
+        }
+        for name in ["qwen4_attn_post", "qwen4_sparse_gqa_m64", "qwen4_attn_post_kv_fp8",
+            "qwen4_sparse_gqa_kv_fp8_m4096", "qwen4_sparse_gqa_kv_fp8_m32", "qwen35_attn_post_kv_other"] {
+            assert!(cuteafd_ffi::qwen4::integer_record_name(name)?.is_none(), "{name}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn sparse_integer_target_uses_real_compiler_pages_and_required_capacities() -> anyhow::Result<()> {

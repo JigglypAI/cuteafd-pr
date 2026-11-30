@@ -1,5 +1,5 @@
 //! Raw compiler contracts for integer global pages and local rings on both Inkling targets.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::GqaRowIntKvLayout;
 use serde_json::Value;
 
@@ -48,7 +48,7 @@ pub fn validate_entry(name: &str, entry: &Value) -> Result<()> {
             "{name}: pack geometry or precision differs");
         &[("k",dtype,&kv,"in"), ("v",dtype,&kv,"in"), ("slots","int64","[rows]","in"), ("cache","uint8",&cache,"inout")]
     } else {
-        let capacity: usize = detail.parse()?;
+        let capacity: usize = detail.parse().with_context(|| format!("{name}: invalid attention capacity suffix"))?;
         let prefill = core.contains("_attention_prefill_");
         ensure!(entry["op"] == "attention" && entry["capacity_rows"] == capacity && geometry["max_rows"] == capacity
             && geometry["kind"] == if local { "local" } else { "global" }
