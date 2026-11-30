@@ -1,7 +1,9 @@
 """scripts/dev/cache-gc: idle selection and the mount/process/lock safety rules."""
+import datetime as dt
 import fcntl
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -221,4 +223,135 @@ def test_docker_failure_aborts_without_deleting(cache, tmp_path):
     result = run_script(cache, path=fake_docker(tmp_path, [], fail=True))
     assert result.returncode == 2
     assert 'deleting nothing' in result.stderr
+    assert (cache / 'builds/idle').exists()
+
+
+def write_pins(cache, pins, schema=1):
+    payload = {'schema': schema, 'pins': pins}
+    (cache / gc.PINS_FILE).write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
+
+
+def test_active_evidence_pins_protect_builds_wip_run_and_nested_candidates(cache, tmp_path):
+    today = dt.date.today()
+    expires_today = today.isoformat()
+    expires_future = (today + dt.timedelta(days=14)).isoformat()
+    # Empty pinned directory under wip-run must also survive prune_empty.
+    empty_pinned = cache / 'wip-run/pinned-empty/slot'
+    empty_pinned.mkdir(parents=True)
+    backdate(cache / 'wip-run/pinned-empty')
+    write_pins(cache, [
+        {'path': 'builds/idle/target', 'owner': 'agy', 'expires': expires_today, 'reason': 'Item #94 exact-day pin'},
+        {'path': 'builds/active', 'owner': 'claude', 'expires': expires_future, 'reason': 'Keep active cpu-gate scratch'},
+        {'path': 'wip-run/slot/serve-default', 'owner': 'codex', 'expires': expires_future, 'reason': 'Staged wip evidence'},
+        {'path': 'wip-run/pinned-empty/slot', 'owner': 'agy', 'expires': expires_future, 'reason': 'Empty pinned slot'},
+    ])
+    result = run_script(cache, path=fake_docker(tmp_path, []))
+    assert result.returncode == 0, result.stderr
+    assert (cache / 'builds/idle/target/debug/big.rlib').exists()
+    assert (cache / 'builds/active/head/tmp/pytest/popen-gw0/test_x0/blob').exists()
+    assert (cache / 'builds/active/head/target-cpu-gate/debug/deps/a.rlib').exists()
+    assert (cache / 'builds/active/base/tmp/old').exists()
+    assert (cache / 'wip-run/slot/serve-default/bin/cuteafd').exists()
+    assert empty_pinned.exists()
+    # Unpinned idle wip-run entries are still deleted normally.
+    assert not (cache / 'wip-run/inst').exists()
+    assert not (cache / 'wip-run/slot2.tmp').exists()
+    assert f'pinned by agy until {expires_today}: Item #94 exact-day pin' in result.stdout
+    assert f'pinned by claude until {expires_future}: Keep active cpu-gate scratch' in result.stdout
+    assert f'pinned by codex until {expires_future}: Staged wip evidence' in result.stdout
+    assert (cache / gc.PINS_FILE).exists()
+
+
+def test_expired_evidence_pin_does_not_protect_and_is_logged(cache, tmp_path):
+    yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+    env_path = fake_docker(tmp_path, [])
+    write_pins(cache, [
+        {'path': 'builds/idle', 'owner': 'agy', 'expires': yesterday, 'reason': 'Old completed item'},
+    ])
+    dry = run_script(cache, '--dry-run', path=env_path)
+    assert dry.returncode == 0, dry.stderr
+    assert 'expired evidence pin (not protecting): builds/idle' in dry.stderr
+    assert f'expired={yesterday}' in dry.stderr
+    assert 'would delete build' in dry.stdout and str(cache / 'builds/idle') in dry.stdout
+    assert (cache / 'builds/idle').exists()
+
+    live = run_script(cache, path=env_path)
+    assert live.returncode == 0, live.stderr
+    assert 'expired evidence pin (not protecting): builds/idle' in live.stderr
+    assert not (cache / 'builds/idle').exists()
+
+
+def test_unrelated_pin_name_prefix_does_not_protect(cache):
+    future = (dt.date.today() + dt.timedelta(days=10)).isoformat()
+    write_pins(cache, [
+        {'path': 'builds/idle-other', 'owner': 'agy', 'expires': future, 'reason': 'Different dir'},
+    ])
+    active, expired = gc.load_pins(cache)
+    assert len(active) == 1 and not expired
+    selected, kept = chosen(cache, gc.Environment(pins=active))
+    assert 'builds/idle' in selected and 'builds/idle' not in kept
+
+
+@pytest.mark.parametrize('raw_content', [
+    '{not valid json',
+    '[]',
+    json.dumps({'schema': 2, 'pins': []}),
+    json.dumps({'schema': True, 'pins': []}),
+    json.dumps({'schema': 1, 'pins': [], 'extra': 1}),
+    json.dumps({'schema': 1, 'pins': 'not-a-list'}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-12-31'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expiry': '2026-12-31', 'reason': 'typo'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': '', 'expires': '2026-12-31', 'reason': 'empty owner'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'bad\nline'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-2-5', 'reason': 'bad date fmt'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle', 'owner': 'agy', 'expires': '2026-02-30', 'reason': 'bad cal date'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': '/abs/builds/idle', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'abs path'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/../kache', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'traversal'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'global disable'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'wip-run', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'global disable'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'kache/x86_64', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'wrong root'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/*', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'wildcard'}]}),
+    json.dumps({'schema': 1, 'pins': [{'path': 'builds/idle?', 'owner': 'agy', 'expires': '2026-12-31', 'reason': 'wildcard'}]}),
+])
+def test_malformed_or_invalid_pin_manifest_fails_closed_without_deleting(cache, tmp_path, raw_content):
+    (cache / gc.PINS_FILE).write_text(raw_content, encoding='utf-8')
+    result = run_script(cache, path=fake_docker(tmp_path, []))
+    assert result.returncode == 2
+    assert 'invalid evidence pin manifest' in result.stderr
+    assert 'deleting nothing' in result.stderr
+    assert (cache / 'builds/idle').exists()
+    assert (cache / 'wip-run/slot2.tmp').exists()
+    assert not (cache / 'cache-gc.log').exists()
+
+
+def test_escaping_symlink_pin_and_manifest_symlink_fail_closed(cache, tmp_path):
+    env_path = fake_docker(tmp_path, [])
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    escape = cache / 'builds/escape'
+    escape.symlink_to(outside)
+    future = (dt.date.today() + dt.timedelta(days=10)).isoformat()
+    write_pins(cache, [{'path': 'builds/escape', 'owner': 'agy', 'expires': future, 'reason': 'symlink escape'}])
+    result = run_script(cache, path=env_path)
+    assert result.returncode == 2
+    assert 'escapes builds/ via symlink' in result.stderr
+    assert (cache / 'builds/idle').exists()
+
+    # Symlink pointing back to builds/ itself must also fail closed (cannot disable GC globally).
+    escape.unlink()
+    escape.symlink_to(cache / 'builds')
+    result = run_script(cache, path=env_path)
+    assert result.returncode == 2
+    assert 'escapes builds/ via symlink' in result.stderr
+    assert (cache / 'builds/idle').exists()
+
+    # Manifest file itself as a symlink escaping cache root must fail closed.
+    escape.unlink()
+    outside_pins = outside / 'pins.json'
+    outside_pins.write_text(json.dumps({'schema': 1, 'pins': []}), encoding='utf-8')
+    (cache / gc.PINS_FILE).unlink()
+    (cache / gc.PINS_FILE).symlink_to(outside_pins)
+    result = run_script(cache, path=env_path)
+    assert result.returncode == 2
+    assert 'symlink escapes cache root' in result.stderr
     assert (cache / 'builds/idle').exists()

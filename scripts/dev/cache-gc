@@ -21,6 +21,9 @@ A candidate idle for at least --days is deleted unless any of these holds:
   it, or names a path inside it on its command line or in its environment
   (cmdline is readable for every user's processes; the rest only for ours);
 - a file inside it is held by a flock or POSIX lock (/proc/locks);
+- it matches an active entry in ROOT/evidence-pins.json (explicit evidence pin
+  with owner, YYYY-MM-DD expiry, and reason; malformed manifests fail closed
+  without deleting anything);
 - part of it cannot be read, or a directory in it is neither ours nor
   writable (a partial delete is worse than none).
 
@@ -46,10 +49,13 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+import datetime as dt
 import fcntl
 import functools
+import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import shutil
 import stat
 import subprocess
@@ -59,6 +65,24 @@ import time
 PROTECTED_BUILDS = frozenset({'compiler-cache', 'codex-runs'})
 CPU_GATE_SCRATCH = ('tmp', 'target-cpu-gate', 'target-cpu-gate-release')
 LAYOUT_CHILDREN = ('bin', 'lib', 'share')
+PINS_FILE = 'evidence-pins.json'
+PIN_TOP_DIRS = frozenset({'builds', 'wip-run'})
+PIN_REQUIRED_KEYS = frozenset({'path', 'owner', 'expires', 'reason'})
+PIN_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+PIN_GLOB_CHARS = frozenset('*?[]')
+
+
+class PinError(ValueError):
+    """Raised when ROOT/evidence-pins.json exists but cannot be safely validated."""
+
+
+@dataclass(frozen=True)
+class EvidencePin:
+    path: Path
+    rel: str
+    owner: str
+    expires: dt.date
+    reason: str
 
 
 @dataclass
@@ -73,10 +97,11 @@ class Candidate:
 
 @dataclass
 class Environment:
-    """What protects a path: mount sources, process-referenced paths, held lock inodes."""
+    """What protects a path: mount sources, process-referenced paths, held lock inodes, active pins."""
     mounts: list = field(default_factory=list)
     busy: list = field(default_factory=list)
     held_inodes: set = field(default_factory=set)
+    pins: list = field(default_factory=list)
 
 
 def log(message):
@@ -95,6 +120,108 @@ def related(a, b):
 
 def inside(path, root):
     return path == root or path.is_relative_to(root)
+
+
+def _validate_pin_text(value, field_name, index):
+    if not isinstance(value, str):
+        raise PinError(f'pins[{index}].{field_name} must be a string')
+    cleaned = value.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise PinError(f'pins[{index}].{field_name} must be a non-empty single-line string')
+    return cleaned
+
+
+def _validate_pin_path(root, raw_path, index):
+    if not isinstance(raw_path, str):
+        raise PinError(f'pins[{index}].path must be a string')
+    if not raw_path or raw_path != raw_path.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        raise PinError(f'pins[{index}].path must be a clean relative path')
+    if raw_path.startswith('/') or '\\' in raw_path:
+        raise PinError(f'pins[{index}].path must be a relative POSIX path under builds/ or wip-run/: {raw_path!r}')
+    if any(ch in PIN_GLOB_CHARS for ch in raw_path):
+        raise PinError(f'pins[{index}].path must not contain wildcard characters: {raw_path!r}')
+    raw_parts = raw_path.split('/')
+    if any(part in ('', '.', '..') for part in raw_parts):
+        raise PinError(f'pins[{index}].path contains empty or traversal segments: {raw_path!r}')
+    posix = PurePosixPath(*raw_parts)
+    if len(posix.parts) < 2 or posix.parts[0] not in PIN_TOP_DIRS:
+        raise PinError(f'pins[{index}].path must target an entry inside builds/ or wip-run/: {raw_path!r}')
+    top = posix.parts[0]
+    real_root = real(root)
+    real_top = real(real_root / top)
+    if not inside(real_top, real_root) or real_top == real_root:
+        raise PinError(f'pins[{index}].path base directory {top}/ escapes cache root')
+    # Reject symlinks anywhere along the path that escape real(root / top) or resolve back to top itself.
+    cur = real_root
+    for depth, part in enumerate(posix.parts):
+        cur = cur / part
+        if depth >= 1:
+            resolved_cur = real(cur)
+            if not inside(resolved_cur, real_top) or resolved_cur == real_top:
+                raise PinError(f'pins[{index}].path escapes {top}/ via symlink: {raw_path!r}')
+    resolved = real(cur)
+    if not inside(resolved, real_top) or resolved == real_top:
+        raise PinError(f'pins[{index}].path resolves outside {top}/: {raw_path!r}')
+    return resolved, '/'.join(posix.parts)
+
+
+def load_pins(root, today=None):
+    """Load and strictly validate ROOT/evidence-pins.json; return (active, expired).
+
+    Missing manifest returns ([], []). Any unreadable, non-regular, escaping, or
+    malformed manifest raises PinError so callers fail closed without deleting.
+    """
+    pins_path = root / PINS_FILE
+    if not os.path.lexists(pins_path):
+        return [], []
+    real_root = real(root)
+    resolved_manifest = real(pins_path)
+    if not inside(resolved_manifest, real_root) or resolved_manifest == real_root:
+        raise PinError(f'{PINS_FILE} symlink escapes cache root')
+    try:
+        info = os.stat(pins_path)
+    except OSError as error:
+        raise PinError(f'cannot stat {PINS_FILE}: {error}') from error
+    if not stat.S_ISREG(info.st_mode):
+        raise PinError(f'{PINS_FILE} must be a regular file')
+    try:
+        data = json.loads(pins_path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PinError(f'cannot read/parse {PINS_FILE}: {error}') from error
+    if not isinstance(data, dict):
+        raise PinError(f'{PINS_FILE} root must be a JSON object')
+    unknown_top = set(data.keys()) - {'schema', 'pins'}
+    if unknown_top or 'schema' not in data or 'pins' not in data:
+        raise PinError(f'{PINS_FILE} must contain exactly keys "schema" and "pins"')
+    if type(data['schema']) is not int or data['schema'] != 1:
+        raise PinError(f'{PINS_FILE} unsupported schema: {data["schema"]!r} (expected 1)')
+    entries = data['pins']
+    if not isinstance(entries, list):
+        raise PinError(f'{PINS_FILE} "pins" must be a JSON array')
+    if today is None:
+        today = dt.date.today()
+    active, expired = [], []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise PinError(f'pins[{index}] must be a JSON object')
+        keys = set(entry.keys())
+        if keys != PIN_REQUIRED_KEYS:
+            missing = sorted(PIN_REQUIRED_KEYS - keys)
+            extra = sorted(keys - PIN_REQUIRED_KEYS)
+            raise PinError(f'pins[{index}] keys mismatch (missing={missing}, extra={extra})')
+        resolved, rel = _validate_pin_path(root, entry['path'], index)
+        owner = _validate_pin_text(entry['owner'], 'owner', index)
+        reason = _validate_pin_text(entry['reason'], 'reason', index)
+        raw_expires = entry['expires']
+        if not isinstance(raw_expires, str) or not PIN_DATE_RE.match(raw_expires):
+            raise PinError(f'pins[{index}].expires must be YYYY-MM-DD: {raw_expires!r}')
+        try:
+            expires = dt.date.fromisoformat(raw_expires)
+        except ValueError as error:
+            raise PinError(f'pins[{index}].expires is not a valid calendar date: {raw_expires!r}') from error
+        pin = EvidencePin(path=resolved, rel=rel, owner=owner, expires=expires, reason=reason)
+        (active if today <= expires else expired).append(pin)
+    return active, expired
 
 
 def scan(candidate, cutoff, stop_early=True):
@@ -162,6 +289,9 @@ def layouts(directory, depth=0):
 def protection(candidate, env):
     """Why this candidate must stay, or '' when nothing protects it."""
     target = real(candidate.path)
+    for pin in env.pins:
+        if related(target, pin.path):
+            return f'pinned by {pin.owner} until {pin.expires.isoformat()}: {pin.reason}'
     for source in env.mounts:
         if related(target, source):
             return f'mounted by a Docker container: {source}'
@@ -309,7 +439,7 @@ def remove(path):
     shutil.rmtree(path)
 
 
-def prune_empty(directory, cutoff, emptied=()):
+def prune_empty(directory, cutoff, emptied=(), pins=()):
     """Remove empty directories under wip-run, never wip-run itself: idle ones anywhere, and the
     parents of what this run deleted (their mtime just changed). A fresh empty directory elsewhere
     may be a launcher's staging parent between its mkdir and its first file."""
@@ -317,6 +447,8 @@ def prune_empty(directory, cutoff, emptied=()):
     for current, dirs, files in os.walk(directory, topdown=False):
         path = Path(current)
         if path == directory or files:
+            continue
+        if pins and any(related(real(path), pin.path) for pin in pins):
             continue
         try:
             if not any(path.iterdir()) and (path.lstat().st_mtime < cutoff or path in emptied):
@@ -373,7 +505,7 @@ def main():
             log('another cache-gc is running')
             return 0
         code = collect(root, args)
-    if args.no_placement_prune:
+    if args.no_placement_prune or code == 2:
         return code
     prune = Path(__file__).resolve().parent / 'prune-placement-inputs'
     command = [sys.executable, str(prune), '--root', str(root), *([] if args.dry_run else ['--delete'])]
@@ -381,24 +513,33 @@ def main():
     return code or pruned.returncode
 
 
-def gather(root):
+def gather(root, *, today=None):
+    active_pins, expired_pins = load_pins(root, today=today)
     mounts = docker_mounts()
     if mounts is None:
-        return None, 0
+        return None, 0, expired_pins
     busy, partial = process_paths(root)
-    return Environment(mounts=mounts, busy=busy, held_inodes=held_lock_inodes()), partial
+    return Environment(mounts=mounts, busy=busy, held_inodes=held_lock_inodes(), pins=active_pins), partial, expired_pins
 
 
 def collect(root, args):
     now = time.time()
+    today = dt.date.fromtimestamp(now)
     cutoff = now - args.days * 86400
-    env, partial = gather(root)
+    try:
+        env, partial, expired_pins = gather(root, today=today)
+    except PinError as error:
+        log(f'invalid evidence pin manifest ({root / PINS_FILE}): {error}; deleting nothing')
+        return 2
     gathered = time.time()
     if env is None:
         log('docker is installed but its containers could not be listed; deleting nothing')
         return 2
     if partial:
         log(f'{partial} of our processes could only be partly read; their cwd/open files are not checked')
+    for pin in expired_pins:
+        log(f'expired evidence pin (not protecting): {pin.rel} (owner={pin.owner}, expired={pin.expires.isoformat()}: {pin.reason})')
+    active_pins = env.pins
     chosen, kept = plan(root, args.days, now, env)
     before = free_bytes(root)
     deleted, errors, emptied = 0, [], set()
@@ -408,9 +549,16 @@ def collect(root, args):
         if args.dry_run:
             print('would delete ' + line)
             continue
-        # Re-check right before deleting: a task may have resumed since the plan.
+        # Re-check right before deleting: a task may have resumed or a pin may have been added.
         if time.time() - gathered > 60:
-            env, _ = gather(root)
+            real.cache_clear()
+            try:
+                env, _, _ = gather(root, today=dt.date.fromtimestamp(time.time()))
+            except PinError as error:
+                log(f'invalid evidence pin manifest ({root / PINS_FILE}): {error}; aborting remaining deletions')
+                return 2
+            if env is not None:
+                active_pins = env.pins
             gathered = time.time()
         fresh = Candidate(candidate.path, candidate.kind)
         scan(fresh, cutoff)
@@ -430,7 +578,7 @@ def collect(root, args):
     for candidate in kept:
         print(f'kept     {candidate.kind:8} {candidate.path}: {candidate.reason}')
     if not args.dry_run and (root / 'wip-run').is_dir():
-        prune_empty(root / 'wip-run', cutoff, emptied)
+        prune_empty(root / 'wip-run', cutoff, emptied, pins=active_pins)
     docker = 'docker prune skipped' if args.no_docker_prune else builder_prune(args.days, args.dry_run)
     freed = free_bytes(root) - before
     allocated = sum(c.allocated for c in chosen)
