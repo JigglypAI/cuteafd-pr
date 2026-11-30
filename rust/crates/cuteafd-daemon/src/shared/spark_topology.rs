@@ -101,8 +101,22 @@ mod tests {
             assert!(worlds.contains(&8), "{key}: add N7 contract if N8 is genuinely unavailable");
             eprintln!("N8 launch-chain: {key}");
             let root = tempfile::tempdir()?;
-            let snapshot = root.path().join("snapshot");
-            std::fs::create_dir(&snapshot)?;
+            // ERNIE's full-tier planner tests already require this published MC
+            // snapshot. Use its actual config/index/headers, not an invented
+            // launch result or a smaller generated expert inventory.
+            let snapshot = if family == "ernie55f" {
+                let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
+                    .ok_or_else(|| anyhow::anyhow!("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required for the installed ERNIE N8 fixture"))?;
+                let snapshot = std::path::PathBuf::from(hf_home)
+                    .join("hub/models--wrldsuksgo2mars--ERNIE-5.5-Flash-Preview-EXL3-K4-MC/snapshots")
+                    .join("09ff8d43b2f40f687082bb4b6e5eb316bc7ee423");
+                ensure!(snapshot.is_dir(), "missing installed ERNIE fixture {}", snapshot.display());
+                snapshot
+            } else {
+                let snapshot = root.path().join("snapshot");
+                std::fs::create_dir(&snapshot)?;
+                snapshot
+            };
             match (family, format) {
                 ("v41", _) => testing::write_v41_snapshot(&snapshot),
                 ("dsv4f", _) => testing::write_v4_snapshot(&snapshot),
@@ -140,9 +154,10 @@ mod tests {
                 // The full release header inventory (every expert layer), EXL3 K4 + Core-K6.
                 ("ml4", _) => testing::write_mistral_large4_snapshot(&snapshot, None, true),
                 ("hy4", _) => write_hy4_exl3_snapshot(&snapshot)?,
+                ("ernie55f", "exl3") => {}, // real installed MC snapshot (read-only)
                 _ => anyhow::bail!("missing full launch fixture for covered {key}"),
             }
-            if !matches!(family, "v41" | "kimik3" | "muse" | "ml4" | "minimax" | "inkling2" | "hy4") {
+            if !matches!(family, "v41" | "kimik3" | "muse" | "ml4" | "minimax" | "inkling2" | "hy4" | "ernie55f") {
                 expand_eight_rank_fixture(&snapshot)?;
             }
             let catalog = cuteafd_loader::read_expert_catalog(&snapshot)?;
@@ -173,7 +188,14 @@ mod tests {
                     workspace_manifest: manifest, glm5_drafter_disabled: true, glmf_drafter_disabled: true,
                     ..Default::default() }), ..Default::default()
             };
-            let report = testing::BudgetedPlanInput::open(&snapshot)?.plan(&options)?;
+            let report = if family == "ernie55f" {
+                use cuteafd_loader::plan::checkpoint::{CheckpointView, CoreView};
+                let view = CheckpointView::select(&snapshot, CoreView::K8Compact)?;
+                let checkpoint = cuteafd_loader::plan::Checkpoint::open_view(&view)?;
+                testing::BudgetedPlanInput::from_checkpoint(checkpoint).plan(&options)?
+            } else {
+                testing::BudgetedPlanInput::open(&snapshot)?.plan(&options)?
+            };
             if key == "inkling2:nvfp4" {
                 // The mixed checkpoint's MXFP8 and NVFP4 rows use incompatible TP8 ownership.
                 assert!(!report.placement_supported && !report.executable(), "{key}: TP8 must be refused");
@@ -191,6 +213,19 @@ mod tests {
                 assert!(report.hints.iter().any(|hint| hint.what
                     == "planned family has no executable serving admission in this build"),
                     "{key}: wrong refusal: {:?}", report.hints);
+            }
+            if key == "ernie55f:exl3" {
+                // ERNIE E3 is not executable yet, but real planner admission
+                // must retain all eight workers rather than refusing by count
+                // or silently reducing the topology.
+                let layout = report.memory_layout.as_ref().expect("ERNIE N8 planned layout");
+                let spark_devices: Vec<_> = layout.devices.iter().filter(|device|
+                    device.kind == cuteafd_core::memory_layout::DeviceKind::Spark).collect();
+                assert_eq!(spark_devices.len(), 8, "{key}: wrong planned Spark count");
+                for device in spark_devices {
+                    assert_eq!(device.worker_budget_bytes, spark_rank_bytes[device.index as usize], "{key} rank {}", device.index);
+                    assert!(device.used_bytes() <= device.capacity_bytes, "{key}: device capacity exceeded");
+                }
             }
             // Coverage follows each family's own runtime status: a Planned family must
             // be refused at deployment until it serves; flipping it to Serving puts it
