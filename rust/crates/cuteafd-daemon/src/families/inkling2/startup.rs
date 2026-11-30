@@ -22,7 +22,7 @@ pub(crate) struct Options<'a> {
     pub sequences: u64,
     pub context_tokens: u64,
     pub pool_tokens: Option<u64>,
-    pub kv_format: cuteafd_core::GqaRowKvLayout,
+    pub kv_format: cuteafd_core::GqaRowServingLayout,
     pub drafter:Option<cuteafd_core::GqaPlaneKvLayout>,
     pub onboard: Onboard,
     pub prefix: &'a PrefixArgs,

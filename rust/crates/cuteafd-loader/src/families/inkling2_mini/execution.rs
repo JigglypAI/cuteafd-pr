@@ -1,6 +1,6 @@
 //! Native TP1 execution geometry, 48-slot cache bank, and residual schedule for Inkling 2 Mini.
 use super::Inkling2MiniConfig;
-use cuteafd_core::GqaRowKvLayout;
+use cuteafd_core::GqaRowServingLayout;
 use crate::families::inkling2::{conv::ConvLayout, execution::{ResidualSite, SequenceLayout, RING_LAYOUT}};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -103,13 +103,13 @@ impl MiniMetadataLayout {
 pub struct MiniUnitLayout {
     pub rows: usize,
     pub blocks: usize,
-    pub kv_format: GqaRowKvLayout,
+    pub kv_format: GqaRowServingLayout,
     pub metadata: MiniMetadataLayout,
     pub buffers: BTreeMap<String, usize>,
 }
 
 impl MiniUnitLayout {
-    pub fn with_format(cfg: &Inkling2MiniConfig, rows: usize, context: usize, kv_format: GqaRowKvLayout) -> Result<Self> {
+    pub fn with_format(cfg: &Inkling2MiniConfig, rows: usize, context: usize, kv_format: GqaRowServingLayout) -> Result<Self> {
         Self::with_format_sequences(cfg, rows, context, kv_format, 1)
     }
 
@@ -117,7 +117,7 @@ impl MiniUnitLayout {
         cfg: &Inkling2MiniConfig,
         rows: usize,
         context: usize,
-        kv_format: GqaRowKvLayout,
+        kv_format: GqaRowServingLayout,
         sequences: usize,
     ) -> Result<Self> {
         let t = &cfg.text;
@@ -232,7 +232,7 @@ impl MiniUnitLayout {
         cfg: &Inkling2MiniConfig,
         rows: usize,
         context: usize,
-        kv_format: GqaRowKvLayout,
+        kv_format: GqaRowServingLayout,
         sequences: usize,
     ) -> Result<Self> {
         let mut layout = Self::with_format_sequences(cfg, rows, context, kv_format, sequences)?;
@@ -252,7 +252,7 @@ impl MiniUnitLayout {
     pub fn serving_decode(
         cfg: &Inkling2MiniConfig,
         context: usize,
-        kv_format: GqaRowKvLayout,
+        kv_format: GqaRowServingLayout,
         sequences: usize,
     ) -> Result<Self> {
         Self::serving_decode_rows(cfg, DECODE_ROWS, context, kv_format, sequences)
@@ -262,7 +262,7 @@ impl MiniUnitLayout {
         cfg: &Inkling2MiniConfig,
         decode_rows: usize,
         context: usize,
-        kv_format: GqaRowKvLayout,
+        kv_format: GqaRowServingLayout,
         sequences: usize,
     ) -> Result<Self> {
         ensure!(
@@ -316,7 +316,7 @@ pub struct MiniCacheLayout {
     pub sequences: usize,
     pub pool_pages: usize,
     pub page_bytes: usize,
-    pub kv_format: GqaRowKvLayout,
+    pub kv_format: GqaRowServingLayout,
     /// The global slots' K|V rows.
     pub records: cuteafd_core::KvRecords,
     pub global_slots: Vec<usize>,
@@ -336,7 +336,7 @@ impl MiniCacheLayout {
         cfg: &Inkling2MiniConfig,
         sequences: usize,
         pool_pages: usize,
-        kv_format: GqaRowKvLayout,
+        kv_format: GqaRowServingLayout,
     ) -> Result<Self> {
         cfg.release_geometry()?;
         let t = &cfg.text;
@@ -385,7 +385,7 @@ impl MiniCacheLayout {
             pool_pages,
             page_bytes,
             kv_format,
-            records: cuteafd_core::KvRecords::gqa_rows(kv_format, t.kv_heads, t.head_dim),
+            records: cuteafd_core::KvRecords::gqa_serving_rows(kv_format, t.kv_heads, t.head_dim),
             global_slots,
             ring_record_bytes: RING_LAYOUT.record_bytes(t.kv_heads, t.head_dim),
         })
@@ -439,9 +439,28 @@ mod tests {
     use crate::families::inkling2_mini::config::tests::release_config;
 
     #[test]
+    fn integer_global_records_keep_mini_local_state_and_decode_workspace() -> Result<()> {
+        let cfg = Inkling2MiniConfig::from_hf(&release_config())?;
+        let bf16 = MiniCacheLayout::with_format(&cfg, 16, 1024, GqaRowServingLayout::Bf16)?;
+        for format in [GqaRowServingLayout::I8, GqaRowServingLayout::I8I4, GqaRowServingLayout::I4] {
+            let cache = MiniCacheLayout::with_format(&cfg, 16, 1024, format)?;
+            assert_eq!(cache.sequence_bytes, bf16.sequence_bytes);
+            assert_eq!(cache.page_bytes, 64 * format.integer().unwrap().record_bytes(8, 128, 128));
+            assert_ne!(cache.records, bf16.records);
+            let decode = MiniUnitLayout::serving_decode(&cfg, 262_144, format, 16)?;
+            // Separate convolution, clip, norm and pack path needs every source
+            // and destination even when the legacy fused prep is unavailable.
+            for name in ["k_f32", "v_f32", "k_clipped", "v_norm", "r_clipped", "relative_input"] {
+                assert!(decode.buffers[name] > 0, "{name}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mini_48_slot_cache_and_unit_layouts_match_release_geometry() -> Result<()> {
         let cfg = Inkling2MiniConfig::from_hf(&release_config())?;
-        let cache = MiniCacheLayout::with_format(&cfg, 16, 1024, GqaRowKvLayout::Fp8)?;
+        let cache = MiniCacheLayout::with_format(&cfg, 16, 1024, GqaRowServingLayout::Fp8)?;
         assert_eq!(cache.slots.len(), 48);
         assert_eq!(cache.global_slots, vec![5, 11, 17, 23, 29, 35, 41, 47]);
         assert_eq!(cache.conv.width, 6656);
@@ -449,7 +468,7 @@ mod tests {
         assert_eq!(cache.active_bytes()? + cache.conv.bytes()?, cache.sequence_bytes * 16);
         assert_eq!(cache.page_bytes, 64 * 2112);
 
-        let decode = MiniUnitLayout::serving_decode(&cfg, 262_144, GqaRowKvLayout::Fp8, 16)?;
+        let decode = MiniUnitLayout::serving_decode(&cfg, 262_144, GqaRowServingLayout::Fp8, 16)?;
         assert_eq!(decode.blocks, 5);
         assert_eq!(decode.buffers["residual_arena"], 5 * 64 * 2304 * 4);
         assert_eq!(decode.buffers["prev_pass_arena"], 2 * 64 * 2304 * 4);
@@ -459,14 +478,14 @@ mod tests {
         assert_eq!(decode.buffers["attention_scratch"], 64 * 32 * 24 * (128 * 4 + 4));
         assert!(decode.buffers.contains_key("decode_zero_bf16"));
 
-        let wide = MiniUnitLayout::serving_decode_rows(&cfg, 128, 262_144, GqaRowKvLayout::Fp8, 16)?;
+        let wide = MiniUnitLayout::serving_decode_rows(&cfg, 128, 262_144, GqaRowServingLayout::Fp8, 16)?;
         assert_eq!(wide.rows, 128);
         assert_eq!(wide.buffers["residual_arena"], 5 * 128 * 2304 * 4);
         assert_eq!(wide.buffers["expert_wire"], 128 * 2376);
         assert_eq!(wide.buffers["attention_scratch"], 128 * 32 * 24 * (128 * 4 + 4));
-        assert!(MiniUnitLayout::serving_decode_rows(&cfg, 129, 262_144, GqaRowKvLayout::Fp8, 16).is_err());
+        assert!(MiniUnitLayout::serving_decode_rows(&cfg, 129, 262_144, GqaRowServingLayout::Fp8, 16).is_err());
 
-        let prefill = MiniUnitLayout::serving(&cfg, 2048, 262_144, GqaRowKvLayout::Fp8, 16)?;
+        let prefill = MiniUnitLayout::serving(&cfg, 2048, 262_144, GqaRowServingLayout::Fp8, 16)?;
         assert!(!prefill.buffers.contains_key("ring"));
         assert!(!prefill.buffers.contains_key("decode_zero_bf16"));
         assert!(prefill.buffers.contains_key("metadata"));

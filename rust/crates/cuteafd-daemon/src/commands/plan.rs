@@ -409,7 +409,7 @@ pub(crate) struct PlanKv {
     pub(crate) kimi_mla_draft: cuteafd_core::MlaKvLayout,
     pub(crate) hy4_swa: Option<cuteafd_core::MlaKvLayout>,
     pub(crate) step5: cuteafd_loader::serving_capacity::step5::Step5KvFormats,
-    pub(crate) inkling: cuteafd_core::GqaRowKvLayout,
+    pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
     pub(crate) muse: cuteafd_loader::families::muse_spark::cache::MuseKvFormats,
     pub(crate) windowed_draft: Option<cuteafd_core::WindowedPlaneKvLayout>,
     pub(crate) mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats,
@@ -583,7 +583,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             }
             // Local (sliding-window) rings are fixed BF16.
             "inkling2" | "inkling2_mini" => {
-                kv.inkling = set.gqa_rows(kv.inkling)?;
+                kv.inkling = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.inkling);
                 fixed_kv(family, SWA_KV_CACHE, set.swa, KvPrecision::Bf16)?;
             }
             "mimo_v2" => kv.mimo = cuteafd_loader::families::mimo_v2::MimoKvFormats {
@@ -2194,15 +2194,15 @@ mod tests {
 
     #[test]
     fn inkling_plan_and_config_preserve_selected_global_kv() {
-        use cuteafd_core::{GqaKvFormat, GqaRowKvLayout, KvPrecision};
+        use cuteafd_core::{GqaKvFormat, KvPrecision};
         let mut args = args(std::path::Path::new("/model"), 6, false);
-        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, GqaRowKvLayout::Fp8);
+        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, cuteafd_core::GqaRowServingLayout::Fp8);
         let config = [("GQA_KV_CACHE".into(), "fp8".into())].into_iter().collect();
         resolve_family_config(&mut args, "inkling2", &config).unwrap();
-        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, GqaRowKvLayout::Fp8);
+        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, cuteafd_core::GqaRowServingLayout::Fp8);
         args.gqa_kv_cache = Some(GqaKvFormat::uniform(KvPrecision::Bf16));
         resolve_family_config(&mut args, "inkling2", &config).unwrap();
-        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, GqaRowKvLayout::Bf16);
+        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, cuteafd_core::GqaRowServingLayout::Bf16);
     }
 
     #[test]
@@ -2348,7 +2348,7 @@ mod tests {
         // dense Qwen and MiniMax drafters BF16 until Phase 3 qualification).
         assert_eq!((default.mla, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.minimax_draft,
             default.ml4_draft, default.step5, default.inkling, default.muse, default.mimo.full, default.mimo.sliding),
-            (Mla::Fp8, ServingRow::Fp8, Row::Fp8, Plane::Bf16, Plane::Bf16, Mla::Fp8, Plane::Fp8.into(), Row::Fp8, Row::Bf16.into(), Mimo::I8.into(), Mimo::I8.into()));
+            (Mla::Fp8, ServingRow::Fp8, Row::Fp8, Plane::Bf16, Plane::Bf16, Mla::Fp8, Plane::Fp8.into(), ServingRow::Fp8, Row::Bf16.into(), Mimo::I8.into(), Mimo::I8.into()));
         assert_eq!(resolved_kv("deepseek_v41", &[]).unwrap(), default);
         for family in ["kimi_k3", "hy4"] {
             for value in ["bf16", "bf16:bf16"] {
@@ -2365,7 +2365,7 @@ mod tests {
         assert_eq!(resolved_kv("step5", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().step5, Plane::Bf16.into());
         assert_eq!(resolved_kv("muse_spark", &[("GQA_KV_CACHE", "fp8:fp8"), ("SWA_KV_CACHE", "fp8")]).unwrap().muse, Row::Fp8.into());
         for family in ["inkling2", "inkling2_mini"] {
-            assert_eq!(resolved_kv(family, &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling, Row::Bf16);
+            assert_eq!(resolved_kv(family, &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling, ServingRow::Bf16);
         }
         let mimo = resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "fp8")]).unwrap().mimo;
         assert_eq!((mimo.full, mimo.sliding), (Mimo::Bf16.into(), Mimo::Fp8.into()));

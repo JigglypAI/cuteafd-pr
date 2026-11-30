@@ -198,7 +198,7 @@ pub struct LayoutOptions {
     pub qwen_kv: cuteafd_core::GqaRowServingLayout,
     pub step5_kv: crate::serving_capacity::step5::Step5KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
-    pub inkling_kv: cuteafd_core::GqaRowKvLayout,
+    pub inkling_kv: cuteafd_core::GqaRowServingLayout,
     /// Selected Qwen projection/head residency, matching serve-qwen4.
     pub qwen_representation: crate::families::qwen4::resident::Qwen4Representation,
     /// Qwen immutable attention scratch override.

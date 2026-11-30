@@ -2,7 +2,7 @@
 use crate::shared::{prefix::PrefixArgs, token_io::TokenIoArgs};
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader::{families::inkling2_mini::Inkling2MiniConfig, placement::planner::PrefillShape, plan::Checkpoint};
-use cuteafd_core::GqaRowKvLayout;
+use cuteafd_core::GqaRowServingLayout;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -28,8 +28,8 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     pub pool_tokens: Option<u64>,
     /// `GQA_KV_CACHE`: global-layer records; local (sliding-window) rings stay BF16.
-    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
-    pub kv_format: GqaRowKvLayout,
+    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = crate::families::inkling2::parse_global_kv)]
+    pub kv_format: GqaRowServingLayout,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub dspark: bool,
     #[arg(long)]

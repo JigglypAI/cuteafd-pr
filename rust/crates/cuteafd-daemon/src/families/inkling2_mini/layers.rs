@@ -19,7 +19,7 @@ use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer,
 };
 use cuteafd_loader::families::inkling2_mini::{execution::{residual_site, DECODE_TILE_ROWS, PREFILL_TILE_ROWS}, Inkling2MiniConfig, LoopVisit};
-use cuteafd_core::{GqaRowKvLayout, GqaRowServingLayout};
+use cuteafd_core::GqaRowServingLayout;
 use std::collections::BTreeMap;
 
 const HIDDEN: usize = 2304;
@@ -40,7 +40,7 @@ pub(crate) struct MiniKernels<'a> {
     local_decode_128: Option<Attention<'a>>,
     global_decode: Attention<'a>,
     global_decode_128: Option<Attention<'a>>,
-    kv_format: GqaRowKvLayout,
+    kv_format: GqaRowServingLayout,
     producers: BTreeMap<String, Producer<'a>>,
     strided: BTreeMap<(usize, bool), cuteafd_ffi::fir_strided::Convolution<'a>>,
     replay: BTreeMap<(usize, bool), cuteafd_ffi::fir_replay::Convolution<'a>>,
@@ -59,11 +59,11 @@ pub(crate) fn select_decode_capacity(rows: usize) -> usize {
 }
 
 impl<'a> MiniKernels<'a> {
-    pub fn bind(programs: &'a Programs<'a>, kv_format: GqaRowKvLayout) -> Result<Self> {
+    pub fn bind(programs: &'a Programs<'a>, kv_format: GqaRowServingLayout) -> Result<Self> {
         Self::bind_rows(programs, kv_format, 64)
     }
 
-    pub fn bind_rows(programs: &'a Programs<'a>, kv_format: GqaRowKvLayout, decode_rows: usize) -> Result<Self> {
+    pub fn bind_rows(programs: &'a Programs<'a>, kv_format: GqaRowServingLayout, decode_rows: usize) -> Result<Self> {
         let load_128 = select_decode_capacity(decode_rows) == 128;
         let fir = [(HIDDEN, false), (KV_WIDTH, false), (KV_WIDTH, true)];
         let mut ops = Vec::new();
@@ -90,8 +90,8 @@ impl<'a> MiniKernels<'a> {
                 ops.push(Op::Norm { value, precision });
             }
             ops.push(Op::KvPack { precision, format: GqaRowServingLayout::Bf16 });
-            if (match kv_format { GqaRowKvLayout::Fp8 => true, GqaRowKvLayout::Bf16 => false }) {
-                ops.push(Op::KvPack { precision, format: GqaRowServingLayout::Fp8 });
+            if kv_format != GqaRowServingLayout::Bf16 {
+                ops.push(Op::KvPack { precision, format: kv_format });
             }
         }
         for (queries, max_candidates) in [(1, 5), (3, 5), (4, 2)] {
@@ -130,18 +130,20 @@ impl<'a> MiniKernels<'a> {
             Op::AttnCrossPairNorm { broadcast_dest: true },
             Op::AttnCrossPairNorm { broadcast_dest: false },
         ]);
-        let global_fp8 = (match kv_format { GqaRowKvLayout::Fp8 => true, GqaRowKvLayout::Bf16 => false });
+        let global_fp8 = kv_format == GqaRowServingLayout::Fp8;
         for replay in [true, false] {
             ops.push(Op::AttnPrep {
                 local: true,
                 fp8: false,
                 replay,
             });
-            ops.push(Op::AttnPrep {
-                local: false,
-                fp8: global_fp8,
-                replay,
-            });
+            if kv_format.legacy().is_some() {
+                ops.push(Op::AttnPrep {
+                    local: false,
+                    fp8: global_fp8,
+                    replay,
+                });
+            }
             for starts_block in [true, false] {
                 ops.push(Op::PostAttnConv { starts_block, replay });
             }
@@ -207,16 +209,16 @@ impl<'a> MiniKernels<'a> {
             projections_bf16,
             projections_f32,
             local: Attention::load(programs, Kind::Local, Route::Prefill, GqaRowServingLayout::Bf16)?,
-            global: Attention::load(programs, Kind::Global, Route::Prefill, kv_format.into())?,
+            global: Attention::load(programs, Kind::Global, Route::Prefill, kv_format)?,
             local_decode: Attention::load_rows(programs, Kind::Local, Route::Decode, GqaRowServingLayout::Bf16, 64)?,
             local_decode_128: if load_128 {
                 Some(Attention::load_rows(programs, Kind::Local, Route::Decode, GqaRowServingLayout::Bf16, 128)?)
             } else {
                 None
             },
-            global_decode: Attention::load_rows(programs, Kind::Global, Route::Decode, kv_format.into(), 64)?,
+            global_decode: Attention::load_rows(programs, Kind::Global, Route::Decode, kv_format, 64)?,
             global_decode_128: if load_128 {
-                Some(Attention::load_rows(programs, Kind::Global, Route::Decode, kv_format.into(), 128)?)
+                Some(Attention::load_rows(programs, Kind::Global, Route::Decode, kv_format, 128)?)
             } else {
                 None
             },
@@ -637,7 +639,7 @@ pub(crate) fn begin_visit<'a>(
     };
 
     // 3..7. Fused Q/R/Gate/Sinks/K/V projections + fused decode/verify AttnPrep (or parallel prefill path).
-    let fp8 = !local && (match k.kv_format { GqaRowKvLayout::Fp8 => true, GqaRowKvLayout::Bf16 => false });
+    let fp8 = !local && k.kv_format == GqaRowServingLayout::Fp8;
     // 3. Fused attention-input projections: Q / R / Gate / K / V (BF16) and Sinks [+ k/v dynamic] (F32).
     if local {
         // SAFETY: disjoint retained input, weight, and output planes on ordered stream.
@@ -670,7 +672,8 @@ pub(crate) fn begin_visit<'a>(
     }
 
 
-    if rows <= 64 && owner.decode_attention() && owner.convolution_strides().is_some() {
+    if rows <= 64 && owner.decode_attention() && owner.convolution_strides().is_some()
+        && (local || k.kv_format.legacy().is_some()) {
         let (slot_stride, lag_stride, _slots) = owner.convolution_strides().unwrap();
         let k_rep = owner.convolution_replay("k_conv_history")?;
         let v_rep = owner.convolution_replay("v_conv_history")?;
@@ -830,7 +833,7 @@ pub(crate) fn begin_visit<'a>(
         unsafe {
             k.producer(Op::KvPack {
                 precision: Precision::Bf16,
-                format: if local { GqaRowServingLayout::Bf16 } else { k.kv_format.into() },
+                format: if local { GqaRowServingLayout::Bf16 } else { k.kv_format },
             })?
             .launch(
                 &[

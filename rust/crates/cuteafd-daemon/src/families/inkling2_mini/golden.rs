@@ -9,7 +9,7 @@ use crate::shared::{
 };
 use anyhow::{ensure, Result};
 use cuteafd_loader::{families::inkling2_mini::Inkling2MiniConfig, placement::planner::PrefillShape, plan::Checkpoint};
-use cuteafd_core::GqaRowKvLayout;
+use cuteafd_core::GqaRowServingLayout;
 use std::{path::PathBuf, sync::Arc};
 
 #[derive(Debug, clap::Args)]
@@ -23,8 +23,8 @@ pub(crate) struct GoldenArgs {
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
     /// `GQA_KV_CACHE`: global-layer records; local (sliding-window) rings stay BF16.
-    #[arg(long = "gqa-kv-cache", default_value = "fp8")]
-    pub kv_format: GqaRowKvLayout,
+    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = crate::families::inkling2::parse_global_kv)]
+    pub kv_format: GqaRowServingLayout,
     /// JSON array of token ids.
     #[arg(long)]
     pub tokens: PathBuf,

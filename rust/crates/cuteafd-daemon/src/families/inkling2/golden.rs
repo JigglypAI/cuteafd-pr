@@ -15,7 +15,7 @@ pub(crate) struct GoldenArgs {
     #[arg(long)] pub snapshot: PathBuf,
     #[arg(long, env="CUTEAFD_NATIVE_LIB")] pub native_lib: PathBuf,
     #[arg(long, default_value="/opt/cuteafd/share/PROGRAMS.json")] pub manifest: PathBuf,
-    #[arg(long="gqa-kv-cache", default_value="fp8")] pub kv_format: cuteafd_core::GqaRowKvLayout,
+    #[arg(long="gqa-kv-cache", default_value="fp8", value_parser=crate::families::inkling2::parse_global_kv)] pub kv_format: cuteafd_core::GqaRowServingLayout,
     /// JSON array of token ids; no tokenizer or prompt preprocessing in golden.
     #[arg(long)] pub tokens: PathBuf,
     /// Prefix stops after this zero-based layer; no full-model claim if <47.

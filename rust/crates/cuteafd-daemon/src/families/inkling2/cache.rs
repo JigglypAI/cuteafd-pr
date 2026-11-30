@@ -536,15 +536,15 @@ mod tests {
 
     #[test]
     fn persistent_cache_marks_copy_exact_bytes_and_fence_only_registered_readers() -> Result<()> {
-        cache_mark_oracle(cuteafd_core::GqaRowKvLayout::Bf16)
+        cache_mark_oracle(cuteafd_core::GqaRowServingLayout::Bf16)
     }
 
     #[test]
     fn fp8_cache_marks_and_tail_scales_restore_byte_exactly() -> Result<()> {
-        cache_mark_oracle(cuteafd_core::GqaRowKvLayout::Fp8)
+        cache_mark_oracle(cuteafd_core::GqaRowServingLayout::Fp8)
     }
 
-    fn cache_mark_oracle(format: cuteafd_core::GqaRowKvLayout) -> Result<()> {
+    fn cache_mark_oracle(format: cuteafd_core::GqaRowServingLayout) -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;

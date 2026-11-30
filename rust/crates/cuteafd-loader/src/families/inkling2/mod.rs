@@ -10,4 +10,4 @@ pub mod draft;
 pub use config::{Inkling2Config, Inkling2MtpConfig, Inkling2VisionConfig};
 
 /// Global KV records when a launch names none.
-pub const DEFAULT_KV: cuteafd_core::GqaRowKvLayout = cuteafd_core::GqaRowKvLayout::Fp8;
+pub const DEFAULT_KV: cuteafd_core::GqaRowServingLayout = cuteafd_core::GqaRowServingLayout::Fp8;

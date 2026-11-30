@@ -1,11 +1,11 @@
 //! Native stage2 arithmetic geometry and immutable program/owner contracts.
 //! No scheduling or placement decisions live here.
 use super::Inkling2Config;
-use cuteafd_core::GqaRowKvLayout;
+use cuteafd_core::GqaRowServingLayout;
 use anyhow::{ensure, Context, Result};
 
 /// Local SWA rings keep BF16 K and V of every head per row; `GQA_KV_CACHE` selects global KV only.
-pub const RING_LAYOUT: GqaRowKvLayout = GqaRowKvLayout::Bf16;
+pub const RING_LAYOUT: GqaRowServingLayout = GqaRowServingLayout::Bf16;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,7 +13,7 @@ pub struct UnitLayout {
     pub rows: usize,
     pub blocks: usize,
     pub head_parts: usize,
-    pub kv_format: GqaRowKvLayout,
+    pub kv_format: GqaRowServingLayout,
     pub buffers: BTreeMap<String, usize>,
 }
 
@@ -24,13 +24,13 @@ pub fn replay_capacity(decode_rows: usize) -> usize {
 
 impl UnitLayout {
     pub fn new(cfg: &Inkling2Config, rows: usize, context: usize) -> Result<Self> {
-        Self::with_format(cfg, rows, context, GqaRowKvLayout::Bf16)
+        Self::with_format(cfg, rows, context, GqaRowServingLayout::Bf16)
     }
-    pub fn with_format(cfg: &Inkling2Config, rows: usize, context: usize, kv_format: GqaRowKvLayout) -> Result<Self> {
+    pub fn with_format(cfg: &Inkling2Config, rows: usize, context: usize, kv_format: GqaRowServingLayout) -> Result<Self> {
         Self::with_head_parts(cfg, rows, context, kv_format, 1)
     }
     pub fn with_head_parts(cfg: &Inkling2Config, rows: usize, context: usize,
-        kv_format: GqaRowKvLayout, head_parts: usize) -> Result<Self> {
+        kv_format: GqaRowServingLayout, head_parts: usize) -> Result<Self> {
         ensure!(matches!(head_parts, 1 | 2), "Inkling unit head partition differs");
         ensure!((1..=4096).contains(&rows) && rows <= context && context <= cfg.max_position,
             "Inkling arithmetic rows/context outside checkpoint/export");
@@ -80,13 +80,13 @@ impl UnitLayout {
     /// Serving binds per-layer state from the persistent request bank. Scratch
     /// must not also allocate cold-golden copies of those physical owners.
     pub fn serving(cfg: &Inkling2Config, rows: usize, context: usize) -> Result<Self> {
-        Self::serving_format(cfg, rows, context, GqaRowKvLayout::Bf16, 1)
+        Self::serving_format(cfg, rows, context, GqaRowServingLayout::Bf16, 1)
     }
-    pub fn serving_format(cfg: &Inkling2Config, rows: usize, context: usize, kv_format: GqaRowKvLayout,
+    pub fn serving_format(cfg: &Inkling2Config, rows: usize, context: usize, kv_format: GqaRowServingLayout,
         sequences: usize) -> Result<Self> {
         Self::serving_head_parts(cfg, rows, context, kv_format, sequences, 1)
     }
-    pub fn serving_head_parts(cfg: &Inkling2Config, rows: usize, context: usize, kv_format: GqaRowKvLayout,
+    pub fn serving_head_parts(cfg: &Inkling2Config, rows: usize, context: usize, kv_format: GqaRowServingLayout,
         sequences: usize, head_parts: usize) -> Result<Self> {
         let mut layout = Self::with_head_parts(cfg, rows, context, kv_format, head_parts)?;
         layout.buffers.insert("page_table".into(), sequences.checked_mul(context.div_ceil(64)*4)
@@ -97,12 +97,12 @@ impl UnitLayout {
         Ok(layout)
     }
 
-    pub fn serving_decode(cfg: &Inkling2Config, context: usize, kv_format: GqaRowKvLayout,
+    pub fn serving_decode(cfg: &Inkling2Config, context: usize, kv_format: GqaRowServingLayout,
         sequences: usize, head_parts: usize) -> Result<Self> {
         Self::serving_decode_rows(cfg, 64, context, kv_format, sequences, head_parts)
     }
 
-    pub fn serving_decode_rows(cfg: &Inkling2Config, decode_rows: usize, context: usize, kv_format: GqaRowKvLayout,
+    pub fn serving_decode_rows(cfg: &Inkling2Config, decode_rows: usize, context: usize, kv_format: GqaRowServingLayout,
         sequences: usize, head_parts: usize) -> Result<Self> {
         ensure!((1..=128).contains(&decode_rows), "Inkling decode rows {decode_rows} outside 1..=128 export");
         let mut layout = Self::serving_head_parts(cfg, decode_rows, context, kv_format, sequences, head_parts)?;
@@ -194,7 +194,7 @@ pub struct CacheLayout {
     pub pool_pages: usize,
     pub page_bytes: usize,
     pub head_parts: usize,
-    pub kv_format: GqaRowKvLayout,
+    pub kv_format: GqaRowServingLayout,
     /// The global layers' K|V rows over every KV head of the model.
     pub records: cuteafd_core::KvRecords,
     pub global_layers: Vec<usize>,
@@ -203,13 +203,13 @@ pub struct CacheLayout {
 }
 impl CacheLayout {
     pub fn new(cfg: &Inkling2Config, sequences: usize, pool_pages: usize) -> Result<Self> {
-        Self::with_format(cfg, sequences, pool_pages, GqaRowKvLayout::Bf16)
+        Self::with_format(cfg, sequences, pool_pages, GqaRowServingLayout::Bf16)
     }
-    pub fn with_format(cfg: &Inkling2Config, sequences: usize, pool_pages: usize, kv_format: GqaRowKvLayout) -> Result<Self> {
+    pub fn with_format(cfg: &Inkling2Config, sequences: usize, pool_pages: usize, kv_format: GqaRowServingLayout) -> Result<Self> {
         Self::with_head_parts(cfg, sequences, pool_pages, kv_format, 1)
     }
     pub fn with_head_parts(cfg: &Inkling2Config, sequences: usize, pool_pages: usize,
-        kv_format: GqaRowKvLayout, head_parts: usize) -> Result<Self> {
+        kv_format: GqaRowServingLayout, head_parts: usize) -> Result<Self> {
         ensure!(matches!(head_parts, 1 | 2), "Inkling cache head partition differs");
         ensure!(sequences > 0 && sequences <= i32::MAX as usize && pool_pages > 0
             && pool_pages <= i32::MAX as usize && cfg.layers == cfg.local.len(), "Inkling cache capacity");
@@ -234,7 +234,7 @@ impl CacheLayout {
         let ring_record_bytes = RING_LAYOUT.record_bytes(cfg.kv_heads / head_parts, cfg.head_dim);
         Ok(Self { layers, sequence_bytes, ring_sequence_bytes, ring_offsets, conv,
             sequences, pool_pages, page_bytes, head_parts, kv_format,
-            records: cuteafd_core::KvRecords::gqa_rows(kv_format, cfg.kv_heads, cfg.head_dim), global_layers, ring_record_bytes })
+            records: cuteafd_core::KvRecords::gqa_serving_rows(kv_format, cfg.kv_heads, cfg.head_dim), global_layers, ring_record_bytes })
     }
     /// Prefix-cache identity of a snapshot over `ranks` banks of this layout: the global
     /// layers' K|V rows (head-split under two head parts, else whole layers per rank), the
@@ -331,19 +331,41 @@ mod tests {
     #[test]
     fn fp8_records_charge_payload_and_head_scales_once() -> Result<()> {
         let cfg = cfg();
-        assert_eq!(GqaRowKvLayout::Fp8.record_bytes(8, 128), 2112);
-        assert_eq!(GqaRowKvLayout::Bf16.record_bytes(8, 128), 4096);
+        assert_eq!(GqaRowServingLayout::Fp8.record_bytes(8, 128), 2112);
+        assert_eq!(GqaRowServingLayout::Bf16.record_bytes(8, 128), 4096);
         let bf16 = CacheLayout::new(&cfg, 16, 32768)?;
-        let fp8 = CacheLayout::with_format(&cfg, 16, 32768, GqaRowKvLayout::Fp8)?;
+        let fp8 = CacheLayout::with_format(&cfg, 16, 32768, GqaRowServingLayout::Fp8)?;
         assert_eq!(fp8.page_bytes, 64*2112);
         assert_eq!(bf16.sequence_bytes, fp8.sequence_bytes);
         assert_eq!(bf16.layer_page_bytes()? - fp8.layer_page_bytes()?, 32768*64*(4096-2112));
         assert_ne!(fp8.prefix_identity(1, None), bf16.prefix_identity(1, None));
         assert_eq!(fp8.prefix_identity(1, None).kv.record_bytes(), Some(2112));
-        let heads = CacheLayout::with_head_parts(&cfg, 16, 32768, GqaRowKvLayout::Fp8, 2)?;
+        let heads = CacheLayout::with_head_parts(&cfg, 16, 32768, GqaRowServingLayout::Fp8, 2)?;
         assert_eq!(heads.prefix_identity(2, None).split, cuteafd_core::KvSplit::Heads { ranks: 2 });
         assert_eq!(heads.prefix_identity(2, None).kv, fp8.prefix_identity(1, None).kv, "model geometry, not one part's");
         assert_ne!(heads.prefix_identity(2, None), fp8.prefix_identity(1, None));
+        Ok(())
+    }
+    #[test]
+    fn integer_global_records_charge_each_rank_and_keep_local_marks() -> Result<()> {
+        let cfg = cfg();
+        let baseline = CacheLayout::new(&cfg, 16, 32768)?;
+        for format in [GqaRowServingLayout::I8, GqaRowServingLayout::I8I4, GqaRowServingLayout::I4] {
+            for parts in [1, 2] {
+                let cache = CacheLayout::with_head_parts(&cfg, 16, 32768, format, parts)?;
+                let reference = CacheLayout::with_head_parts(&cfg, 16, 32768, GqaRowServingLayout::Bf16, parts)?;
+                assert_eq!(cache.page_bytes, 64 * format.integer().unwrap().record_bytes(8 / parts, 128, 128));
+                assert_eq!(cache.sequence_bytes, reference.sequence_bytes);
+                assert_ne!(cache.prefix_identity(parts, None), reference.prefix_identity(parts, None));
+                if parts == 2 {
+                    assert_eq!(super::super::admission::global_page_bytes(&cfg, format,
+                        crate::placement::LayerMode::HeadSplit, 64, 0),
+                        cache.page_bytes as u64);
+                }
+                assert_eq!(cache.records.record_bytes(), Some(format.record_bytes(8, 128)));
+            }
+            assert_ne!(CacheLayout::with_format(&cfg, 16, 32768, format)?.records, baseline.records);
+        }
         Ok(())
     }
     #[test]

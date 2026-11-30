@@ -7,7 +7,7 @@ fn pool_facts(cfg: &crate::families::inkling2::Inkling2Config,
     context: impl Into<crate::placement::planner::Context>, requested: Option<u64>)
     -> crate::placement::PoolFacts {
     let units = crate::families::inkling2::admission::pool_memory(cfg,
-        cuteafd_core::GqaRowKvLayout::Bf16, modes, page_rows, cards)
+        cuteafd_core::GqaRowServingLayout::Bf16, modes, page_rows, cards)
         .iter().map(|memory| memory.bytes_per_unit).collect::<Vec<_>>();
     crate::plan::testing::pool_facts(cards, context, requested, page_rows, &units)
 }
@@ -417,7 +417,7 @@ fn installed_native_measured_five_sparks_fit_with_exact_ledgers() -> anyhow::Res
     let input = testing::BudgetedPlanInput::open(&snapshot)?;
     let options = PlanOptions { placement: ExpertPlacement::from_spark_ranks(6),
         vision: MediaMode::Off, audio: MediaMode::Off,
-        layout: Some(LayoutOptions { workspace_manifest: Some(manifest), inkling_kv: cuteafd_core::GqaRowKvLayout::Bf16, ..Default::default() }),
+        layout: Some(LayoutOptions { workspace_manifest: Some(manifest), inkling_kv: cuteafd_core::GqaRowServingLayout::Bf16, ..Default::default() }),
         ..Default::default() };
     let report = input.plan(&options)?;
     assert_eq!(report.runtime, Some(RuntimeStatus::Serving));
@@ -430,7 +430,7 @@ fn installed_native_measured_five_sparks_fit_with_exact_ledgers() -> anyhow::Res
     let mut fp8_options = options.clone();
     fp8_options.layout.as_mut().unwrap().inkling_kv = crate::families::inkling2::DEFAULT_KV;
     assert_eq!(fp8_options.layout.as_ref().unwrap().inkling_kv,
-        cuteafd_core::GqaRowKvLayout::Fp8);
+        cuteafd_core::GqaRowServingLayout::Fp8);
     let fp8 = input.plan(&fp8_options)?;
     assert!(fp8.fits && fp8.placement_supported && fp8.native_serving_admitted, "{:?}", fp8.hints);
     let fp8_pool = fp8.memory_layout.as_ref().unwrap().pool_tokens;
@@ -754,7 +754,7 @@ fn shared_recipe_charges_every_owner_once_on_one_and_two_rtx() {
                     tp2_rows: None }
             }).collect()
         }).collect() };
-        let inputs = InklingInputs { cfg: cfg.clone(), kv_format: cuteafd_core::GqaRowKvLayout::Bf16, gpus, spark_ranks: ranks, context: Context::automatic(1 << 20),
+        let inputs = InklingInputs { cfg: cfg.clone(), kv_format: cuteafd_core::GqaRowServingLayout::Bf16, gpus, spark_ranks: ranks, context: Context::automatic(1 << 20),
             pool: crate::placement::prepare_pool(pool_facts(&cfg, &modes, shared::PAGE_ROWS,
             &vec![96 << 30; gpus], Context::automatic(1 << 20), None)).unwrap(), prefill, decode_rows: shared::DECODE_ROWS, sequences: 16, prefix_entries: 8, prefix_mark_budget: 2 << 30, prefix_mark_slots: crate::families::inkling2::draft::prefix_mark_slots(16, 8,
                 (0..cfg.layers).map(|layer| shared::SequenceState::new(&cfg,cfg.local[layer]).unwrap())
@@ -916,7 +916,7 @@ fn shared_recipe_charges_every_owner_once_on_one_and_two_rtx() {
         });
         assert_eq!(explicit.solved.pool_tokens, admitted.solved.pool_tokens);
         let mut fp8_inputs = inputs.clone();
-        fp8_inputs.kv_format = cuteafd_core::GqaRowKvLayout::Fp8;
+        fp8_inputs.kv_format = cuteafd_core::GqaRowServingLayout::Fp8;
         let fp8_contract = fp8_inputs.prepare(&request).unwrap();
         for component in &contract.components {
             let ComponentKind::Allocation { template, .. } = &component.kind else { continue };

@@ -58,7 +58,7 @@ pub struct FactsRequest<'a> {
     pub checkpoint: &'a crate::plan::Checkpoint,
     pub catalog: &'a crate::OfficialV41Catalog,
     pub cfg: &'a Inkling2Config,
-    pub kv_format: cuteafd_core::GqaRowKvLayout,
+    pub kv_format: cuteafd_core::GqaRowServingLayout,
     pub drafter: Option<super::draft::Selection>,
     pub manifest_path: Option<&'a Path>,
     pub manifest: Option<Arc<serde_json::Value>>,
@@ -213,21 +213,28 @@ pub fn spark_charges_for_rows(catalog: &crate::OfficialV41Catalog, experts: &[La
     }).collect()
 }
 
-/// One pool unit's global-layer records on each rank: a wholly owned layer
-/// carries the full page, a head- or context-split layer half of it, and a
-/// layer owned by the peer none (the shares `rank_owners` charges).
-pub(crate) fn pool_memory(cfg: &Inkling2Config, kv_format: cuteafd_core::GqaRowKvLayout,
+/// Exact global KV page share per physical rank. Head-split integer records
+/// each have their own aligned tail; splitting a full record byte count in half
+/// can undercharge I4. Context split retains whole records at half the rows.
+pub(crate) fn global_page_bytes(cfg: &Inkling2Config, format: cuteafd_core::GqaRowServingLayout,
+    mode: crate::placement::LayerMode, page_rows: u64, gpu: usize) -> u64 {
+    let record = |heads| format.record_bytes(heads, cfg.head_dim) as u64;
+    match mode {
+        crate::placement::LayerMode::Whole { gpu: owner, .. } if usize::from(owner) == gpu =>
+            page_rows * record(cfg.kv_heads),
+        crate::placement::LayerMode::Whole { .. } => 0,
+        crate::placement::LayerMode::HeadSplit => page_rows * record(cfg.kv_heads / 2),
+        crate::placement::LayerMode::ContextSplit => page_rows / 2 * record(cfg.kv_heads),
+    }
+}
+
+/// One pool unit's global-layer records on each rank.
+pub(crate) fn pool_memory(cfg: &Inkling2Config, kv_format: cuteafd_core::GqaRowServingLayout,
     modes: &[crate::placement::LayerMode], page_rows: u64, capacities: &[u64])
     -> Vec<crate::placement::PoolMemory> {
-    let record_bytes = kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
     let rank_unit_bytes = |gpu: usize| -> u64 {
-        cfg.local.iter().zip(modes).filter(|(local, _)| !**local).map(|(_, mode)| match mode {
-            crate::placement::LayerMode::Whole { gpu: owner, .. } if usize::from(*owner) == gpu =>
-                page_rows * record_bytes,
-            crate::placement::LayerMode::Whole { .. } => 0,
-            crate::placement::LayerMode::HeadSplit | crate::placement::LayerMode::ContextSplit =>
-                page_rows * record_bytes / 2,
-        }).sum()
+        cfg.local.iter().zip(modes).filter(|(local, _)| !**local)
+            .map(|(_, &mode)| global_page_bytes(cfg, kv_format, mode, page_rows, gpu)).sum()
     };
     capacities.iter().enumerate().map(|(gpu, &available_bytes)|
         crate::placement::PoolMemory { available_bytes, bytes_per_unit: rank_unit_bytes(gpu) }).collect()
@@ -373,8 +380,8 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         else { shared::PAGE_ROWS };
     // Host prefix pages hold the global layers' K/V; marks hold the rings and
     // conv lags of every layer (byte-identical restores).
-    let page_bytes = shared::PAGE_ROWS * request.kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64
-        * cfg.global_layers().len() as u64;
+    let page_bytes = pool_memory(cfg, request.kv_format, &modes, page_rows, &vec![0; gpus])
+        .iter().map(|rank| rank.bytes_per_unit).sum::<u64>();
     let mark_bytes = modes.iter().enumerate().map(|(layer, mode)| {
         let parts = if matches!(mode, crate::placement::LayerMode::Whole { .. }) { 1 } else { 2 };
         super::execution::SequenceLayout::new(cfg, cfg.local[layer], parts)
@@ -392,7 +399,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }
     } else {
         let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: page_rows,
-            page_bytes: page_bytes * page_rows / shared::PAGE_ROWS, mark_bytes:mark_bytes+draft_mark,
+            page_bytes, mark_bytes:mark_bytes+draft_mark,
             draft_bytes: 0, draft_page_bytes: draft_page };
         let quota = geometry.resolve(request.host_cache_bytes, context, request.sequences, host_total,
             geometry.chunk_bytes()).unwrap_or(0);

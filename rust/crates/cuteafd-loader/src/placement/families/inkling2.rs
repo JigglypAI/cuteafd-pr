@@ -130,7 +130,7 @@ pub type Vision = crate::placement::still_encoder::StillEncoder;
 #[derive(Debug, Clone)]
 pub struct InklingInputs {
     pub cfg: Inkling2Config,
-    pub kv_format: cuteafd_core::GqaRowKvLayout,
+    pub kv_format: cuteafd_core::GqaRowServingLayout,
     pub gpus: usize,
     pub spark_ranks: usize,
     pub context: Context,
@@ -460,7 +460,6 @@ impl InklingInputs {
         }
         // One interleaved K/V record backing per owned global layer. Local layers
         // keep no pool pages: their window lives in the per-sequence ring.
-        let record_bytes = self.kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
         let page_rows = self.page_rows();
         let mut rings = 0u64;
         let mut conv = 0u64;
@@ -476,7 +475,8 @@ impl InklingInputs {
             if !cfg.local[layer] {
                 // One page of records on this rank: heads split the row; context
                 // parity interleaves whole pages (page_rows doubles, half land here).
-                let stride = page_rows * record_bytes * num / den;
+                let stride = crate::families::inkling2::admission::global_page_bytes(
+                    cfg, self.kv_format, mode, page_rows, gpu);
                 out.push(Component::allocation(Allocation::buffer(format!("inkling2.kv.{layer}.{gpu}.records"), location,
                     stride, Lifetime::TARGET, Category::Kv, "global-layer native KV records and scales"),
                     ByteCurve::linear_rounded(stride, stride, maximum, SM120_ALLOCATION_GRANULARITY_BYTES),

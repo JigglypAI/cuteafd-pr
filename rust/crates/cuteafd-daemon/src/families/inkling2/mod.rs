@@ -25,3 +25,13 @@ fn vocab_span(cfg: &cuteafd_loader::families::inkling2::Inkling2Config, rank: us
     anyhow::ensure!(rows.start < cfg.unpadded_vocab_size, "Inkling rank owns no valid tokens");
     Ok(rows.start..rows.end.min(cfg.unpadded_vocab_size))
 }
+
+/// Direct serve/golden commands share the settings-only plan's P3-D gate.
+pub(crate) fn parse_global_kv(value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
+    use cuteafd_core::{GqaRowServingLayout, KvFormatSet, PhysicalKvLayout};
+    let layout = value.parse::<GqaRowServingLayout>().map_err(|e| e.to_string())?;
+    cuteafd_core::require_p3d_kv_serving("inkling2", &KvFormatSet {
+        gqa: Some(layout.format()), ..Default::default()
+    }, None).map_err(|e| e.to_string())?;
+    Ok(layout)
+}

@@ -724,7 +724,7 @@ mod tests {
     use crate::shared::memory::device::{Device, Stream};
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_loader::families::inkling2_mini::{execution::{MiniCacheLayout, MiniUnitLayout}};
-    use cuteafd_core::GqaRowKvLayout;
+    use cuteafd_core::GqaRowServingLayout;
     use std::rc::Rc;
 
     fn test_config() -> Result<Inkling2MiniConfig> {
@@ -808,12 +808,12 @@ mod tests {
         assert_eq!(all_visits.len(), 48);
         let cache = super::super::cache::CacheBank::new(
             vec![stream.clone()],
-            MiniCacheLayout::with_format(&cfg, 2, 4, GqaRowKvLayout::Fp8)?,
+            MiniCacheLayout::with_format(&cfg, 2, 4, GqaRowServingLayout::Fp8)?,
             0,
         )?;
         let owners = vec![UnitOwner::new(
             stream.clone(),
-            MiniUnitLayout::serving(&cfg, 4, 128, GqaRowKvLayout::Fp8, 2)?,
+            MiniUnitLayout::serving(&cfg, 4, 128, GqaRowServingLayout::Fp8, 2)?,
         )?];
         let mut uploads = vec![owners[0].uploads(&cfg, 2)?];
 
@@ -1041,12 +1041,12 @@ mod tests {
         assert_eq!(all_visits.len(), 48);
         let cache = super::super::cache::CacheBank::new(
             vec![stream.clone()],
-            MiniCacheLayout::with_format(&cfg, 2, 512, GqaRowKvLayout::Fp8)?,
+            MiniCacheLayout::with_format(&cfg, 2, 512, GqaRowServingLayout::Fp8)?,
             0,
         )?;
         let mut owner = UnitOwner::new(
             stream.clone(),
-            MiniUnitLayout::serving_decode(&cfg, 32_768, GqaRowKvLayout::Fp8, 2)?,
+            MiniUnitLayout::serving_decode(&cfg, 32_768, GqaRowServingLayout::Fp8, 2)?,
         )?;
         owner.decode_attention = true;
         let mut uploads = owner.uploads(&cfg, 2)?;
