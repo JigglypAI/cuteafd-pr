@@ -971,9 +971,16 @@ fn stop_ps_holder(child: &mut Child) {
 struct Locks {
     held: HashMap<&'static str, (File, usize)>,
     ps_leases: Vec<PsLease>,
+    ps: Option<(PathBuf, PathBuf)>,
 }
 
 impl Locks {
+    fn new() -> Self {
+        // Pin the scheduler backend for the run: disappearance of a previously
+        // discovered CLI is a launch error, never a switch to fallback locks.
+        Self { ps: discover_peerswarm(), ..Self::default() }
+    }
+
     fn check_alive(&mut self) -> Result<()> {
         for lease in &mut self.ps_leases {
             if let Some(status) = lease.child.try_wait()? {
@@ -997,7 +1004,8 @@ impl Locks {
     fn take(&mut self, names: &[&'static str], wait: bool, cancelled: &dyn Fn() -> Option<i32>) -> Result<bool> {
         let wait_secs = ["CUTEAFD_SMOKE_LOCK_WAIT_S", "CUTEAFD_HW_LOCK_WAIT_S"].iter()
             .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse().ok())).unwrap_or(21600u64);
-        self.take_in(names, wait, wait_secs, cancelled, discover_peerswarm().as_ref(),
+        let ps = self.ps.clone();
+        self.take_in(names, wait, wait_secs, cancelled, ps.as_ref(),
             &expand("~/.cache/cuteafd"), &parent_locks())
     }
 
@@ -1328,16 +1336,16 @@ pub fn run(args: SmokeArgs) -> Result<()> {
     inflight.install()?;
     let mut queue: std::collections::VecDeque<Entry> = pending.into();
     let mut running: Vec<Entry> = Vec::new();
-    let mut locks = Locks::default();
+    let mut locks = Locks::new();
     let _cleanup = ServingCleanup(inflight.clone());
     let (done_tx, done_rx) = mpsc::channel::<(String, Outcome)>();
     let started = Instant::now();
     let mut waiting_note = Instant::now() - Duration::from_secs(600);
     while !queue.is_empty() || !running.is_empty() {
-        locks.check_alive()?;
         if let Some(signal) = inflight.cancelled() {
             return cancel_run(&inflight, signal, &running, &mut state, &paths, &state_dir, &entries, &build, started);
         }
+        locks.check_alive()?;
         // Start whatever fits beside the running entries.
         let mut started_one = false;
         if running.len() < args.parallel.max(1) {
