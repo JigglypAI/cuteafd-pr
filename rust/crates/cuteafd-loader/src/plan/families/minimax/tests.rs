@@ -2445,7 +2445,7 @@ fn minimax_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() 
 #[test]
 fn staged_integer_minimax_records_cannot_admit_the_fp8_engine() {
     let mut inputs = recipe_inputs(1, 4);
-    let request = crate::placement::families::minimax_m3::request(inputs.context, Some(1 << 20),
+    let request = crate::placement::families::minimax_m3::request(inputs.context, None,
         crate::placement::Onboard::Layers(0), inputs.prefill,
         crate::placement::planner::Operation::Serving, None, Default::default());
     for layout in cuteafd_core::GqaPlaneIntKvLayout::ALL {
