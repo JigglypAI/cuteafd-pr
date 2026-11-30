@@ -281,7 +281,7 @@ impl Fixture {
         Ok(())
     }
 
-    /// From here on, keep the index of every program the library loads (and report 188 SMs).
+    /// From here on, keep the index of every program the library loads.
     pub fn record_program_loads(&self, library: &NativeLibrary) -> Result<()> {
         // SAFETY: the export only resets fixture-owned state.
         unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_record_program_loads")?() };
@@ -473,8 +473,8 @@ impl Fixture {
 mod device_free_tests {
     use super::*;
 
-    /// Recording adds one native entry point to every fixture: `cuteafd_sm_count`. Until a test
-    /// turns recording on it still fails, so no caller sees an SM count it did not see before.
+    /// Recording changes only what `loaded_programs` returns: the fixture's SM count (its one
+    /// `cuteafd_sm_count`, in `native_library_kernels.cc`) and the load results stay the same.
     #[test]
     fn recording_is_off_until_a_test_turns_it_on() -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
@@ -485,10 +485,9 @@ mod device_free_tests {
         let load = unsafe { *library.lib.get::<unsafe extern "C" fn(u32) -> i32>(b"cuteafd_dsv4_program_load")? };
         assert_eq!(unsafe { load(0) }, 1, "no program is registered");
         fixture.register_programs(&library, &entries)?;
-        assert!(library.sm_count().is_err(), "the fixture reports SMs with recording off");
+        assert_eq!(library.sm_count()?, 1);
         assert_eq!([0, 1, 2].map(|index| unsafe { load(index) }), [0, 0, 1]);
         assert!(fixture.loaded_programs(&library, &entries)?.is_empty(), "recorded a load with recording off");
-        assert!(library.sm_count().is_err());
         // Optional entry points this fixture has never had.
         for name in [
             "cuteafd_compact_bf16_routes_async", "cuteafd_compact_tokens_bf16_async",
@@ -505,12 +504,17 @@ mod device_free_tests {
             assert!(unsafe { library.lib.get::<unsafe extern "C" fn()>(name.as_bytes()) }.is_err(), "{name}");
         }
         fixture.record_program_loads(&library)?;
-        assert_eq!(library.sm_count()?, 188);
+        assert_eq!(library.sm_count()?, 1);
         assert_eq!([1, 2].map(|index| unsafe { load(index) }), [0, 1]);
         assert_eq!(fixture.loaded_programs(&library, &entries)?, std::collections::BTreeSet::from(["second".to_owned()]));
         // Another library is its own copy: turning one on leaves it off there.
-        drop(library);
-        assert!(Fixture::build_for_tests()?.load()?.sm_count().is_err());
+        let (other, entries) = (Fixture::build_for_tests()?, &entries);
+        let second = other.load()?;
+        other.register_programs(&second, entries)?;
+        // SAFETY: as above.
+        let load = unsafe { *second.lib.get::<unsafe extern "C" fn(u32) -> i32>(b"cuteafd_dsv4_program_load")? };
+        assert_eq!(unsafe { load(0) }, 0);
+        assert!(other.loaded_programs(&second, entries)?.is_empty());
         Ok(())
     }
 

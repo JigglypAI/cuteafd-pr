@@ -90,7 +90,7 @@ enum { FIXTURE_PROGRAM_CAPACITY = 4096 };
 static struct fixture_program_info draft_programs[FIXTURE_PROGRAM_CAPACITY];
 static struct { uint32_t ready; char event; } program_replies[FIXTURE_PROGRAM_CAPACITY];
 static uint32_t draft_program_count;
-/* Off unless a test records loads: then each loaded index is kept, and the device has 188 SMs. */
+/* Off unless a test records loads: then each loaded index is kept. Nothing else changes. */
 static int record_program_loads;
 static uint8_t program_loaded[FIXTURE_PROGRAM_CAPACITY];
 void fixture_record_program_loads(void) {
@@ -98,7 +98,6 @@ void fixture_record_program_loads(void) {
     memset(program_loaded, 0, sizeof(program_loaded));
 }
 int fixture_program_loaded(uint32_t index) { return index < draft_program_count && program_loaded[index]; }
-int cuteafd_sm_count(void) { return record_program_loads ? 188 : 0; }
 static void event(char value);
 int fixture_register_program(uint32_t index, const char *name, uint32_t pointers,
                              const char *scalar_kinds, uint32_t scalars) {

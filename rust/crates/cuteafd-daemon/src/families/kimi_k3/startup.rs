@@ -147,11 +147,44 @@ pub(crate) fn preflight(
     )
 }
 
+/// Starts from a table its caller opened itself, for tests: its manifest is checked here. Serve
+/// and golden can only use [`load_opened`].
+#[cfg(test)]
 pub(crate) fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
     programs: &'a cuteafd_ffi::programs::Programs<'a>,
     checkpoint: &cuteafd_loader::plan::Checkpoint, full: &KimiK3Config,
-    cfg: &KimiK3Config, mut options: Options<'_, RANKS>) -> Result<Loaded<'a>> {
+    cfg: &KimiK3Config, options: Options<'_, RANKS>) -> Result<Loaded<'a>> {
+    let formats = super::kv_programs::formats(options.cache_format, options.draft.as_ref())?;
+    let checked = super::kv_programs::require_table(programs, options.manifest, formats)?;
+    load_formats(library, programs, checkpoint, full, cfg, options, formats, checked.as_ref())
+}
+
+/// Starts from a table and choice `kv_programs::open` checked together.
+pub(super) fn load_opened<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
+    opened: &'a super::kv_programs::Opened<'a>,
+    checkpoint: &cuteafd_loader::plan::Checkpoint, full: &KimiK3Config,
+    cfg: &KimiK3Config, options: Options<'_, RANKS>) -> Result<Loaded<'a>> {
+    let formats = super::kv_programs::formats(options.cache_format, options.draft.as_ref())?;
+    let checked = opened.require_start(options.manifest, formats)?;
+    load_formats(library, &opened.programs, checkpoint, full, cfg, options, formats, checked)
+}
+
+/// `formats` is this start's only choice of KV records: packing, loading, module charges and the
+/// drafter all use it. `checked` is the manifest they were checked in, for an integer launch.
+#[allow(clippy::too_many_arguments)]
+fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibrary>,
+    programs: &'a cuteafd_ffi::programs::Programs<'a>,
+    checkpoint: &cuteafd_loader::plan::Checkpoint, full: &KimiK3Config,
+    cfg: &KimiK3Config, mut options: Options<'_, RANKS>,
+    formats: cuteafd_loader::families::kimi_k3::records::KvFormats,
+    checked: Option<&super::kv_programs::Checked>) -> Result<Loaded<'a>> {
     ensure!(matches!(RANKS, 1 | 2), "Kimi startup requires one or two physical devices");
+    // `preflight` read the manifest itself; the expert package must match the checked contents.
+    if let Some(checked) = checked.filter(|_| !options.role.skip_routed_experts()) {
+        let codebook = cuteafd_loader::plan::families::kimi::routed_exl3_codebook(checkpoint)?;
+        cuteafd_loader::families::kimi_k3::validate_selected_expert_inventory_in(checked.manifest(),
+            &options.native_lib.parent().unwrap_or(Path::new(".")).join("exl3"), codebook)?;
+    }
 
     options.role.validate(full, options.peers.len(), options.draft.is_some())?;
     let skip_routed_experts = options.role.skip_routed_experts();
@@ -183,19 +216,22 @@ pub(crate) fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeL
     let native_manifest = devices[0].run(|| super::device::native_manifest(programs))?;
     let native_exports = core.native_programs(unit, RANKS, Some(&native_manifest))?;
     let native = devices.iter().map(|&device| NativePrograms::load_resolved_rows(device, full, programs, options.ffn_mode,
-        options.cache_format, &core, unit, RANKS, &native_exports, decode_rows).map(Rc::new)).collect::<Result<Vec<_>>>()?;
+        formats, &core, unit, RANKS, &native_exports, decode_rows).map(Rc::new)).collect::<Result<Vec<_>>>()?;
     let native: [_; RANKS] = native.try_into().map_err(|_| anyhow::anyhow!("Kimi native physical rank inventory"))?;
     memory.sample("modules-target")?;
     ensure!(RANKS == 2 || !options.draft.as_ref().is_some_and(|draft| draft.tp2_dflash),
         "Kimi TP2 DFlash requires two physical coordinator GPUs");
     let draft_layout = options.draft.as_ref().map(|draft| devices[head].run(||
         draft.layout(options.slots, options.max_context, library.sm_count()?,head))).transpose()?;
+    ensure!(draft_layout.as_ref().map_or(cuteafd_loader::families::kimi_k3::records::DraftKv::Absent, |layout| layout.kv())
+        == formats.draft(), "Kimi drafter layout differs from the launch's KV records");
     // Resolve native modules before the measured baseline, while retaining their handles.
     let _draft_modules = options.draft.as_ref().filter(|_| matches!(draft_layout,
         Some(cuteafd_loader::families::kimi_k3::draft::DraftLayout::Mla(_)))).map(|draft| devices[head].run(|| {
         use cuteafd_ffi::mla_draft::{MlaDraft, MlaDraftWindow};
         let cfg=cuteafd_loader::formats::dflash::MlaDflashConfig::read(&draft.snapshot)?;
-        let cache=cfg.cache_format(draft.draft_kv_cache);
+        let cuteafd_loader::families::kimi_k3::records::DraftKv::Mla(cache)=formats.draft()
+            else { anyhow::bail!("Kimi MLA drafter has no KV record") };
         let load = |namespace, window| if draft.fp8 { MlaDraft::load_fp8_weights(programs, namespace, window, cache) }
             else { MlaDraft::load(programs, namespace, window, cache) };
         if cfg.kind == cuteafd_core::coordinator_programs::MlaDraftKind::CausalDflash2 {
@@ -342,7 +378,7 @@ pub(crate) fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeL
         (true, false) => &["kimik3", "kimik31"][..],
         (true, true) => &["kimik3", "kimik31", "kimi"][..],
     };
-    let selected = charged_programs(program_families, programs.names(), &native_exports.programs);
+    let selected = charged_programs(formats, program_families, programs.names(), &native_exports.programs);
     for (rank, sample) in inventory.gpus.iter().enumerate() {
         let pending = crate::shared::inventory::pending_code(library, sample.device, rank, RANKS == 2,
             "kimik3", "exl3", &selected)?;
@@ -397,12 +433,15 @@ pub(crate) fn load<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeL
             std::io::copy(&mut file, &mut digest)?;
             Ok(format!("{:x}", digest.finalize()))
         };
+        let programs_sha256 = hash(options.manifest)?;
+        ensure!(checked.is_none_or(|checked| checked.sha256() == programs_sha256),
+            "{} changed after its Kimi programs were opened", options.manifest.display());
         cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
             "memory_reconciliation_provenance": {
                 "schema_version": 1, "family": "kimi_k3",
                 "source_commit": env!("CUTEAFD_BUILD_COMMIT"),
                 "source_dirty": env!("CUTEAFD_BUILD_DIRTY"), "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN"),
-                "native_sha256": hash(options.native_lib)?, "programs_sha256": hash(options.manifest)?,
+                "native_sha256": hash(options.native_lib)?, "programs_sha256": programs_sha256,
                 "layout": format!("{RANKS} RTX/{spark_ranks} Sparks; attention/{:?}; context/{}; slots/{}",
                     options.attention, options.max_context, options.slots),
                 "devices": inventory.gpus, "spark_world": spark_ranks,
@@ -574,12 +613,12 @@ fn admission_snapshot(admitted: &admission::Admission<'_>,
         "graph_keys":graph_keys}))
 }
 
-/// The programs a launch's module charge counts: its families' exports without the integer MLA
-/// records' ones, which no BF16 or FP8 launch loads (the planner's rule), and its native ones.
-pub(super) fn charged_programs<'a>(families: &[&str], names: impl IntoIterator<Item = &'a str>, native: &[String])
+/// The programs a launch's module charge counts: its families' exports without the KV programs
+/// `formats` leaves out (the planner's rule), and its native ones.
+pub(super) fn charged_programs<'a>(formats: cuteafd_loader::families::kimi_k3::records::KvFormats,
+    families: &[&str], names: impl IntoIterator<Item = &'a str>, native: &[String])
     -> cuteafd_loader::placement::ProgramSet {
-    let mut selected = cuteafd_loader::families::kimi_k3::records::launch_programs(
-        cuteafd_loader::placement::ProgramSet::from_names(families, names));
+    let mut selected = formats.launch_programs(cuteafd_loader::placement::ProgramSet::from_names(families, names));
     selected.names.extend(native.iter().cloned());
     selected.names.sort();
     selected.names.dedup();
@@ -610,6 +649,7 @@ pub(super) fn exchange_demands(rows: usize, diagnostics: bool) -> Result<Vec<Dem
 mod tests {
     use super::*;
     use cuteafd_loader::families::kimi_k3::core::{CoreInventory,CoreProjection,CoreSplit};
+    use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
 
     #[test]
     fn installed_launches_are_charged_for_no_integer_record_program() -> Result<()> {
@@ -619,12 +659,15 @@ mod tests {
         let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&manifest);
         let [published, full] = [&baseline, &full].map(|manifest| manifest["programs"].as_array().unwrap().iter()
             .map(|program| program["name"].as_str().expect("installed program name")).collect::<Vec<_>>());
-        for families in [&["kimik3"][..], &["kimik3", "kimi"], &["kimik3", "kimik31"], &["kimik3", "kimik31", "kimi"]] {
+        let formats = [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8].map(|target|
+            KvFormats::new(target, DraftKv::Absent).unwrap());
+        for (families, formats) in [&["kimik3"][..], &["kimik3", "kimi"], &["kimik3", "kimik31"], &["kimik3", "kimik31", "kimi"]]
+            .into_iter().flat_map(|families| formats.map(|formats| (families, formats))) {
             let mut today = cuteafd_loader::placement::ProgramSet::from_names(families, published.iter().copied());
             today.names.sort();
-            let charged = charged_programs(families, published.iter().copied(), &[]);
+            let charged = charged_programs(formats, families, published.iter().copied(), &[]);
             assert_eq!(charged, today, "{families:?}: today's charged programs changed");
-            let mixed = charged_programs(families, full.iter().copied(), &[]);
+            let mixed = charged_programs(formats, families, full.iter().copied(), &[]);
             assert_eq!(mixed.module_bytes(), charged.module_bytes(), "{families:?}: serve charges an integer record");
             assert_eq!(mixed, charged, "{families:?}: serve counts an integer record");
         }
@@ -837,7 +880,7 @@ mod tests {
         let mut lane = LaneLayout::for_ranks(&full, 4096, 4096, 1_048_576, scratch_1gpu, 1)?;
         *lane = (*lane).clone().with_dsa(&full, dsa_scratch)?;
         let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", PRO_TOTAL_BYTES);
-        let selected = cuteafd_loader::families::kimi_k3::records::launch_programs(
+        let selected = KvFormats::new(cuteafd_core::MlaKvLayout::Fp8, DraftKv::Absent)?.launch_programs(
             cuteafd_loader::placement::ProgramSet::from_manifest(&manifest, &["kimik3", "kimik31"]));
         let pending = cuteafd_loader::placement::inventory::loaded_code_allowance(
             "kimik3", "exl3", false, 0, arch, Some(&selected),

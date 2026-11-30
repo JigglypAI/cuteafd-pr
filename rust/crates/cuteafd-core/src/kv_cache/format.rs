@@ -525,6 +525,9 @@ impl MlaKvLayout {
     /// [`Self::k2_int_with`] for Kimi K3 / K3.1 target and MLA drafter records.
     pub fn kimi(self, family: &str) -> Result<Self, KvFormatError> { self.k2_int_with(family, KIMI_K2_MLA_KV_SERVING) }
 
+    /// A Kimi target launch value [`Self::kimi`] accepts (a clap `value_parser`).
+    pub fn parse_kimi(value: &str) -> Result<Self, KvFormatError> { value.parse::<Self>()?.kimi("kimi_k3") }
+
     /// [`Self::k2_int_with`] for Hy4's target and DFly2 records.
     pub fn hy4(self) -> Result<Self, KvFormatError> { self.k2_int_with("hy4", HY4_K2_MLA_KV_SERVING) }
 

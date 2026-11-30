@@ -1,16 +1,23 @@
 //! The programs of each MLA record of Kimi K3 / K3.1, by full export name.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::{ensure, Result};
 use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
 
 use crate::placement::ProgramSet;
 
-/// Every Kimi K3 / K3.1 program that reads or writes `record` pages, by full name: readers,
-/// context partials, gathers, writers, and the MLA DFlash2 drafters' windowed rings (no `i4` and
-/// no `i8` RoPE there). A name has the record's [`MlaKvLayout::program_suffix`] in a fixed place,
-/// often mid-name, so no prefix or suffix rule finds it: `_fp8_weights` names a weight format and
-/// `_kv576`/`_kv640` a stride.
+/// Every Kimi K3 / K3.1 program that reads or writes `record` pages, by full name: the target's
+/// and the MLA DFlash2 drafters'. A name has the record's [`MlaKvLayout::program_suffix`] in a
+/// fixed place, often mid-name, so no prefix or suffix rule finds it: `_fp8_weights` names a
+/// weight format and `_kv576`/`_kv640` a stride.
 pub fn record_programs(record: MlaKvLayout) -> Vec<String> {
+    let mut names = target_programs(record);
+    names.extend(drafter_programs(record));
+    names
+}
+
+/// The target's: readers, context partials, gathers and writers.
+fn target_programs(record: MlaKvLayout) -> Vec<String> {
     let tag = record.program_suffix();
     let mut names = Vec::new();
     for heads in ["", "_h96"] {
@@ -33,6 +40,13 @@ pub fn record_programs(record: MlaKvLayout) -> Vec<String> {
     for prefix in ["", "kimik31_"] {
         names.extend([576, 640].map(|stride| format!("{prefix}mla_rank_norm_kv{stride}{tag}_m4096")));
     }
+    names
+}
+
+/// The MLA DFlash2 drafters' windowed rings: `bf16`, `fp8` and `i8` (no `i4`, no `i8` RoPE).
+fn drafter_programs(record: MlaKvLayout) -> Vec<String> {
+    let tag = record.program_suffix();
+    let mut names = Vec::new();
     if matches!(record, MlaKvLayout::Bf16 | MlaKvLayout::Fp8 | MlaKvLayout::I8) {
         for weights in ["", "_fp8_weights"] {
             names.push(format!("kimik3_mla_draft_producer{weights}{tag}_m64"));
@@ -46,20 +60,105 @@ pub fn record_programs(record: MlaKvLayout) -> Vec<String> {
     names
 }
 
-/// The [`record_programs`] of every integer record. BF16 and FP8 launches, the only ones served
-/// ([`cuteafd_core::KIMI_K2_MLA_KV_SERVING`]), neither classify nor are charged for them.
+/// The [`record_programs`] of every integer record. A BF16 or FP8 launch neither classifies them
+/// nor is charged for them.
 pub fn integer_record_programs() -> BTreeSet<String> {
     MlaKvLayout::ALL.iter().filter(|record| record.int().is_some())
         .flat_map(|record| record_programs(*record)).collect()
 }
 
-/// `set` without the [`integer_record_programs`]: the module charge of a BF16 or FP8 launch,
-/// the same for the planner and serve.
-pub fn launch_programs(mut set: ProgramSet) -> ProgramSet {
-    let integer = integer_record_programs();
-    set.names.retain(|name| !integer.contains(name));
-    set.scratch.retain(|(name, _)| !integer.contains(name));
-    set
+/// A launch's drafter, as far as KV goes: block dSpark rings are GQA planes, not MLA records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftKv {
+    Absent,
+    Block,
+    Mla(MlaKvLayout),
+}
+
+/// What one launch stores. Made once, then planning, packing, module charges and loading all use
+/// this value, so they can't pick different programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvFormats {
+    target: MlaKvLayout,
+    draft: DraftKv,
+}
+
+impl KvFormats {
+    /// Refuses a drafter record that no MLA DFlash2 ring can store; `i8` is its only integer one.
+    pub fn new(target: MlaKvLayout, draft: DraftKv) -> Result<Self> {
+        if let DraftKv::Mla(record) = draft {
+            ensure!(!drafter_programs(record).is_empty(),
+                "Kimi MLA drafter rings store bf16, fp8 or i8 records, not {record}");
+        }
+        Ok(Self { target, draft })
+    }
+
+    pub fn target(self) -> MlaKvLayout { self.target }
+    pub fn draft(self) -> DraftKv { self.draft }
+
+    /// Whether the target or the MLA drafter stores an integer record.
+    pub fn is_integer(self) -> bool {
+        self.target.int().is_some() || matches!(self.draft, DraftKv::Mla(record) if record.int().is_some())
+    }
+
+    /// This launch's own KV programs and their records: each kind's complete set, whatever the
+    /// layout, because they're published together. Without an MLA drafter it needs none of its.
+    pub fn programs(self) -> BTreeMap<String, MlaKvLayout> {
+        let mut programs = target_programs(self.target).into_iter().map(|name| (name, self.target)).collect::<BTreeMap<_, _>>();
+        if let DraftKv::Mla(record) = self.draft {
+            programs.extend(drafter_programs(record).into_iter().map(|name| (name, record)));
+        }
+        programs
+    }
+
+    /// The KV programs this launch leaves out. With BF16 and FP8 only, that's the integer
+    /// records', as before; with an integer record, every one that isn't its own.
+    pub fn excluded_programs(self) -> BTreeSet<String> {
+        if !self.is_integer() { return integer_record_programs(); }
+        let own = self.programs();
+        MlaKvLayout::ALL.iter().flat_map(|record| record_programs(*record)).filter(|name| !own.contains_key(name)).collect()
+    }
+
+    /// `set` without the [`Self::excluded_programs`]: the module charge of the planner and serve.
+    pub fn launch_programs(self, mut set: ProgramSet) -> ProgramSet {
+        let excluded = self.excluded_programs();
+        set.names.retain(|name| !excluded.contains(name));
+        set.scratch.retain(|(name, _)| !excluded.contains(name));
+        set
+    }
+
+    /// Checks `manifest`'s entries for an integer launch's own KV programs, before a program table
+    /// can merge repeated names. It needs its complete sets: each program once, recording its
+    /// record and nothing else. A launch without an integer record refuses nothing here: its
+    /// programs are in every build, and the ones it uses are checked as they load, as before.
+    pub fn require_installed(self, manifest: &serde_json::Value) -> Result<()> {
+        if !self.is_integer() { return Ok(()); }
+        let own = self.programs();
+        let mut entries = BTreeMap::<&str, Vec<&serde_json::Value>>::new();
+        for entry in manifest["programs"].as_array().into_iter().flatten() {
+            if let Some((name, _)) = entry["name"].as_str().and_then(|name| own.get_key_value(name)) {
+                entries.entry(name).or_default().push(entry);
+            }
+        }
+        let (mut missing, mut wrong) = (Vec::new(), Vec::new());
+        for (name, &record) in &own {
+            let found = entries.get(name.as_str()).map_or(&[][..], Vec::as_slice);
+            if found.is_empty() { missing.push(name.as_str()); }
+            if found.len() > 1 { wrong.push(format!("{name} is listed {} times", found.len())); }
+            for entry in found {
+                let plans = entry["card_plans"].as_array().into_iter().flatten().map(|plan| &plan["geometry"]);
+                for geometry in std::iter::once(&entry["geometry"]).filter(|geometry| !geometry.is_null()
+                    || entry.get("card_plans").is_none()).chain(plans) {
+                    if let Err(error) = record.require_program_record(name, geometry) { wrong.push(error.to_string()); }
+                }
+            }
+        }
+        ensure!(wrong.is_empty(), "Kimi KV records: {}", wrong.join("; "));
+        ensure!(missing.is_empty(), "this build doesn't have the complete set of Kimi KV programs for target {} and drafter {:?} \
+            (every layout's are published together, and no other record's can replace them): {} missing ({})",
+            self.target, self.draft, missing.len(), missing.join(", "));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -72,6 +171,104 @@ mod tests {
         let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
         Ok(serde_json::from_slice(&std::fs::read(&path)
             .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?)
+    }
+
+    /// Every launch without an integer record.
+    fn float_formats() -> impl Iterator<Item = KvFormats> {
+        use MlaKvLayout::{Bf16, Fp8};
+        [Bf16, Fp8].into_iter().flat_map(|target| [DraftKv::Absent, DraftKv::Block, DraftKv::Mla(Bf16), DraftKv::Mla(Fp8)]
+            .map(|draft| KvFormats::new(target, draft).unwrap()))
+    }
+
+    /// Every launch with one.
+    fn integer_formats() -> Vec<KvFormats> {
+        let drafts = [DraftKv::Absent, DraftKv::Block, DraftKv::Mla(MlaKvLayout::Bf16), DraftKv::Mla(MlaKvLayout::Fp8),
+            DraftKv::Mla(MlaKvLayout::I8)];
+        MlaKvLayout::ALL.iter().flat_map(|&target| drafts.map(|draft| KvFormats::new(target, draft).unwrap()))
+            .filter(|formats| formats.is_integer()).collect()
+    }
+
+    /// `formats`' own programs, as their exporter records them.
+    fn exported(formats: KvFormats) -> Vec<serde_json::Value> {
+        formats.programs().into_iter().map(|(name, record)| {
+            let geometry = if name.contains("_gather") {
+                serde_json::json!({"row_bytes": record.record_bytes(), "page_bytes": 64 * record.record_bytes()})
+            } else { serde_json::json!({"kv_cache": record.kernel_kv_cache(true)}) };
+            serde_json::json!({"name": name, "geometry": geometry})
+        }).collect()
+    }
+
+    #[test]
+    fn a_launch_keeps_its_own_records_and_no_other_integer_record() {
+        let all = MlaKvLayout::ALL.iter().flat_map(|record| record_programs(*record)).collect::<BTreeSet<_>>();
+        for formats in float_formats() {
+            assert_eq!(formats.excluded_programs(), integer_record_programs(), "{formats:?}");
+        }
+        assert_eq!(integer_formats().len(), 4 * 5 + 2);
+        for formats in integer_formats() {
+            let own = formats.programs();
+            assert!(own.keys().all(|name| all.contains(name)));
+            // Every KV program but its own: BF16's and FP8's too, unless the drafter or target stores them.
+            assert_eq!(formats.excluded_programs(), all.iter().filter(|name| !own.contains_key(*name)).cloned().collect(), "{formats:?}");
+            assert_eq!(own.keys().filter(|name| name.contains("_mla_draft_")).count(),
+                if matches!(formats.draft(), DraftKv::Mla(_)) { 9 } else { 0 }, "{formats:?}");
+            let set = formats.launch_programs(ProgramSet::from_names(&["kimik3", "kimik31", "kimi"],
+                all.iter().map(String::as_str).chain(["kimik3_new_projection", "kimik3_router_scores"])));
+            assert!(set.names.iter().any(|name| name == "kimik3_new_projection"), "an unknown program must stay visible");
+            let kept = set.names.iter().filter(|name| all.contains(*name)).cloned().collect::<BTreeSet<_>>();
+            assert_eq!(kept, own.into_keys().collect(), "{formats:?}");
+        }
+        for record in [MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8] {
+            assert!(KvFormats::new(MlaKvLayout::Fp8, DraftKv::Mla(record)).is_err(), "{record:?}");
+        }
+    }
+
+    #[test]
+    fn an_integer_launch_needs_each_of_its_programs_once_with_its_record() {
+        for formats in integer_formats() {
+            let programs = exported(formats);
+            let check = |programs: &[serde_json::Value]| formats.require_installed(&serde_json::json!({"programs": programs}));
+            check(&programs).unwrap_or_else(|error| panic!("{formats:?}: {error:#}"));
+            for index in 0..programs.len() {
+                let name = programs[index]["name"].as_str().unwrap();
+                let refused = |programs: &[serde_json::Value], message: &str| {
+                    let error = format!("{:#}", check(programs).expect_err(message));
+                    assert!(error.contains(name) && error.contains(message), "{formats:?}: {error}");
+                };
+                let mut changed = programs.clone();
+                let entry = changed.remove(index);
+                refused(&changed, "missing");
+                // Identical or not, a repeated entry is ambiguous once a table is keyed by name.
+                refused(&[&programs[..], std::slice::from_ref(&entry)].concat(), "is listed 2 times");
+                changed = programs.clone();
+                changed[index]["geometry"] = serde_json::json!({"page_rows": 64});
+                refused(&changed, "does not say which KV record");
+                changed = programs.clone();
+                let field = if name.contains("_gather") { "row_bytes" } else { "kv_cache" };
+                let record = formats.programs()[name];
+                let other = if record == MlaKvLayout::Fp8 { MlaKvLayout::I8 } else { MlaKvLayout::Fp8 };
+                changed[index]["geometry"][field] = if field == "row_bytes" { other.record_bytes().into() }
+                    else { other.kernel_kv_cache(true).into() };
+                refused(&changed, "was compiled for");
+                changed = programs.clone();
+                changed[index]["card_plans"] = serde_json::json!([{"sm_count": 188, "geometry": changed[index]["geometry"]},
+                    {"sm_count": 170, "geometry": {"record_bytes": other.record_bytes()}}]);
+                refused(&changed, "was compiled for");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bf16_or_fp8_launch_is_refused_for_no_program_here() {
+        // As before: its own programs are checked as they load, and unused ones never are.
+        for formats in float_formats() {
+            let wrong = record_programs(MlaKvLayout::I8).into_iter().chain(record_programs(MlaKvLayout::Fp8))
+                .flat_map(|name| [serde_json::json!({"name": name, "geometry": {"kv_cache": "other"}}), serde_json::json!({"name": name})])
+                .collect::<Vec<_>>();
+            for programs in [vec![], wrong] {
+                formats.require_installed(&serde_json::json!({"programs": programs})).unwrap();
+            }
+        }
     }
 
     const FAMILIES: [&[&str]; 4] = [&["kimik3"], &["kimik3", "kimi"], &["kimik3", "kimik31"],
@@ -113,15 +310,15 @@ mod tests {
     #[test]
     fn installed_kimi_launches_are_charged_the_same_with_integer_records_added() -> Result<()> {
         let (manifest, mixed) = crate::plan::testing::kimi_record_manifests(&installed_manifest()?);
-        for families in FAMILIES {
+        for (families, formats) in FAMILIES.into_iter().flat_map(|families| float_formats().map(move |formats| (families, formats))) {
             let published = ProgramSet::from_manifest(&manifest, families);
-            assert_eq!(launch_programs(published.clone()), published, "{families:?}: today's set changed");
-            let launch = launch_programs(ProgramSet::from_manifest(&mixed, families));
+            assert_eq!(formats.launch_programs(published.clone()), published, "{families:?}: today's set changed");
+            let launch = formats.launch_programs(ProgramSet::from_manifest(&mixed, families));
             assert_eq!(launch, published, "{families:?}: an integer record joined the set");
             assert_eq!(launch.module_bytes(), published.module_bytes(), "{families:?}: module charge");
             // Serve builds its set from the program table's names.
             let names = mixed["programs"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap());
-            let serve = launch_programs(ProgramSet::from_names(families, names));
+            let serve = formats.launch_programs(ProgramSet::from_names(families, names));
             assert_eq!(serve.names, launch.names, "{families:?}: planner and serve differ");
         }
         // Unfiltered, the records do change the charge, so the filter is what keeps it.

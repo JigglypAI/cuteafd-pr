@@ -16,7 +16,7 @@ pub(crate) struct ServeArgs {
     pub(crate) attention: crate::cli::CoreViewArgs,
     /// Target and drafter share the exact selected MLA record.
     /// `MLA_KV_CACHE`: MLA latent records (`content[:rope]`; the RoPE key stays BF16).
-    #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_float)] pub kv_cache: cuteafd_core::MlaKvLayout,
+    #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_kimi)] pub kv_cache: cuteafd_core::MlaKvLayout,
     #[arg(long)] pub snapshot: PathBuf,
     /// Aggregate executed routed-expert selections on each canonical producer GPU.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
@@ -48,7 +48,7 @@ pub(crate) struct ServeArgs {
     /// Opt in to a checkpoint-native MLA DFlash2 or GQA block dSpark drafter.
     #[arg(long)] pub draft: Option<PathBuf>,
     /// Independent windowed block-drafter KV record format.
-    #[arg(long,default_value="fp8",value_parser=cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)] pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    #[arg(long,default_value="fp8",value_parser=super::draft::parse_kv)] pub draft_kv_cache: cuteafd_core::KvPrecision,
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)] pub draft_fp8: bool,
     /// Split the native draft cache and attention over both physical GPUs.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)] pub tp2_dflash: bool,
@@ -75,6 +75,13 @@ pub(crate) struct ServeArgs {
 }
 
 impl ServeArgs {
+    /// The drafter of this launch: startup's, and the one its programs are opened for.
+    fn draft_options(&self) -> Option<super::draft::Options> {
+        self.draft.as_ref().map(|snapshot| super::draft::Options {
+            snapshot: snapshot.clone(), fp8: self.draft_fp8, tp2_dflash: self.tp2_dflash, cache_format: self.kv_cache,
+            context_window: self.draft_length.draft_context_window, draft_kv_cache: self.draft_kv_cache })
+    }
+
     /// `admitted` is the engine's resolved context extent (the explicit
     /// --max-context-tokens, else the admitted automatic extent).
     fn api_limits(&self, admitted: usize) -> Result<NativeLimits> {
@@ -126,12 +133,12 @@ impl ServeArgs {
 }
 
 fn load_target<'a, const RANKS: usize>(args: &ServeArgs,
-    library: &'a Arc<cuteafd_ffi::NativeLibrary>, programs: &'a cuteafd_ffi::programs::Programs<'a>,
+    library: &'a Arc<cuteafd_ffi::NativeLibrary>, opened: &'a super::kv_programs::Opened<'a>,
     checkpoint: &cuteafd_loader::plan::Checkpoint,
     cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config, devices: [i32; RANKS],
     slots: usize, marks: usize, prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan)
     -> Result<startup::Loaded<'a>> {
-    startup::load(library, programs, checkpoint, cfg, cfg,
+    startup::load_opened(library, opened, checkpoint, cfg, cfg,
         startup_options(args, cfg, devices, slots, marks, prefill)?)
 }
 
@@ -139,8 +146,7 @@ pub(super) fn startup_options<'a, const RANKS: usize>(args: &'a ServeArgs,
     cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config, devices: [i32; RANKS],
     slots: usize, marks: usize, prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan)
     -> Result<startup::Options<'a, RANKS>> {
-    let draft = args.draft.as_ref().map(|snapshot| super::draft::Options {
-        snapshot: snapshot.clone(), fp8: args.draft_fp8, tp2_dflash: args.tp2_dflash, cache_format: args.kv_cache, context_window: args.draft_length.draft_context_window, draft_kv_cache: args.draft_kv_cache });
+    let draft = args.draft_options();
     Ok(startup::Options { media: Some(&args.media), role: startup::Role::Serve,
         expert_usage: args.expert_usage, expert_usage_reader: args.expert_usage_reader.clone(),
         cache_format: args.kv_cache, devices, native_lib: &args.native_lib, manifest: &args.manifest,
@@ -206,11 +212,12 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             startup::preflight(&checkpoint, &worker_args.manifest, &worker_args.native_lib)?;
             // SAFETY: every native owner drops on this worker before the library.
             let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&worker_args.native_lib)? });
-            let programs = library.programs()?.with_manifest(&worker_args.manifest)?;
+            let opened = super::kv_programs::open(&library, &worker_args.manifest,
+                super::kv_programs::formats(worker_args.kv_cache, worker_args.draft_options().as_ref())?)?;
             let loaded = match worker_args.split_device {
-                Some(peer) => load_target(&worker_args, &library, &programs, &checkpoint, &cfg,
+                Some(peer) => load_target(&worker_args, &library, &opened, &checkpoint, &cfg,
                     [worker_args.device, peer], slots, marks, prefill)?,
-                None => load_target(&worker_args, &library, &programs, &checkpoint, &cfg,
+                None => load_target(&worker_args, &library, &opened, &checkpoint, &cfg,
                     [worker_args.device], slots, marks, prefill)?,
             };
             let physical_devices = std::iter::once(worker_args.device).chain(worker_args.split_device).collect::<Vec<_>>();
@@ -281,6 +288,59 @@ mod tests {
         let cli = crate::cli::Cli::try_parse_from(argv)?;
         let crate::cli::Commands::ServeKimi(args) = cli.command else { panic!("Kimi command") };
         Ok(args)
+    }
+
+    /// Serve's start, with programs opened for one choice and options for another.
+    #[test]
+    fn a_start_needs_the_choice_and_table_its_programs_were_opened_with() -> Result<()> {
+        use super::super::kv_programs::{self, tests::{entries, manifest, write}};
+        use cuteafd_core::MlaKvLayout;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader::families::kimi_k3::{config::KimiK3Config, records::{DraftKv, KvFormats}};
+        let snapshot = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_kimi_snapshot(snapshot.path(), true);
+        let checkpoint = cuteafd_loader::plan::Checkpoint::open(snapshot.path())?;
+        let cfg = KimiK3Config::from_hf(&cuteafd_loader::plan::testing::kimi_k3_config())?;
+        let formats = |target, draft| KvFormats::new(target, draft).unwrap();
+        let (i8, fp8) = (MlaKvLayout::I8, MlaKvLayout::Fp8);
+        for (opened_for, target) in [(formats(i8, DraftKv::Absent), fp8), (formats(fp8, DraftKv::Absent), i8),
+            (formats(fp8, DraftKv::Absent), MlaKvLayout::Bf16), (formats(i8, DraftKv::Block), i8),
+            (formats(i8, DraftKv::Mla(fp8)), i8), (formats(fp8, DraftKv::Mla(i8)), fp8)] {
+            let programs = entries(opened_for);
+            let fixture = Fixture::build_for_tests()?;
+            let library = Arc::new(fixture.load()?);
+            fixture.register_programs(&library, &programs)?;
+            let path = fixture.directory().join("PROGRAMS.json");
+            write(&path, &manifest(&programs));
+            fixture.record_program_loads(&library)?;
+            let mut args = args(&[])?;
+            (args.manifest, args.kv_cache) = (path.clone(), target);
+            let opened = kv_programs::open(&library, &path, opened_for)?;
+            let error = load_target(&args, &library, &opened, &checkpoint, &cfg, [0], 1, 0, args.prefill()?)
+                .err().context("a start with another choice must be refused")?;
+            assert!(format!("{error:#}").contains("Kimi programs were opened for"), "{opened_for:?}: {error:#}");
+            assert!(fixture.loaded_programs(&library, &programs)?.is_empty(), "a program loaded first");
+        }
+        // The same choice, but the manifest is changed after its programs were opened.
+        let chosen = formats(i8, DraftKv::Absent);
+        let programs = entries(chosen);
+        let fixture = Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        fixture.register_programs(&library, &programs)?;
+        let path = fixture.directory().join("PROGRAMS.json");
+        write(&path, &manifest(&programs));
+        fixture.record_program_loads(&library)?;
+        let mut args = args(&[])?;
+        (args.manifest, args.kv_cache) = (path.clone(), i8);
+        let opened = kv_programs::open(&library, &path, chosen)?;
+        let mut other = manifest(&programs);
+        other["families"]["other"]["a"] = 2.into();
+        write(&path, &other);
+        let error = load_target(&args, &library, &opened, &checkpoint, &cfg, [0], 1, 0, args.prefill()?)
+            .err().context("a changed manifest must be refused")?;
+        assert!(format!("{error:#}").contains("changed after its Kimi programs were opened"), "{error:#}");
+        assert!(fixture.loaded_programs(&library, &programs)?.is_empty(), "a program loaded first");
+        Ok(())
     }
 
     #[test]

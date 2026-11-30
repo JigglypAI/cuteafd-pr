@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, KimiFfnMode};
 use cuteafd_loader::families::kimi_k3::{config::KimiK3Config, core::CoreInventory,
-    records::{integer_record_programs, record_programs}};
+    records::{integer_record_programs, record_programs, DraftKv, KvFormats}};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -27,7 +27,7 @@ fn loaded(manifest: &Value, cfg: &KimiK3Config, format: MlaKvLayout, ranks: usiz
     let native = resolve_native_programs(&programs, &core, 4096, ranks)?;
     for device in 0..ranks {
         NativePrograms::load_resolved_rows(Device { library: &library, id: i32::try_from(device)? }, cfg, &programs,
-            KimiFfnMode::default(), format, &core, 4096, ranks, &native, 64)?;
+            KimiFfnMode::default(), KvFormats::new(format, DraftKv::Absent)?, &core, 4096, ranks, &native, 64)?;
     }
     fixture.loaded_programs(&library, entries)
 }

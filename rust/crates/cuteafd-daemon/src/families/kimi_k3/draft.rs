@@ -3,10 +3,11 @@ use super::{weights::GlobalWeights,draft_common::CommonDraft};
 use crate::shared::{draft::remote::{Prepared, RemoteBridge}, fp8_linear::{Fp8Rows, Fp8Scales},
     memory::{device::{Allocation, DeviceOwner, Stream}, Tag}, peer_split::{RankDevice, TerminalState},
     speculation::dflash::{ContextRow, DflashDrafter, Draft, DraftSeq, TargetHead, TAP_ROWS}};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::{GqaPlaneKvLayout, KvPrecision, MlaKvLayout, PhysicalKvLayout};
 use cuteafd_ffi::{CuteafdDeviceBuffer, programs::Programs};
 use cuteafd_loader::{families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation},
-    formats::dflash::{MlaDflashConfig, MlaDraftRuntimeLayout}, families::kimi_k3::draft::DraftLayout, placement::Demand};
+    formats::dflash::{MlaDflashConfig, MlaDraftRuntimeLayout}, families::kimi_k3::{draft::DraftLayout, records::DraftKv}, placement::Demand};
 use std::{cell::{Cell, RefCell}, path::PathBuf, rc::Rc};
 
 #[derive(Clone, Debug)]
@@ -16,10 +17,50 @@ pub(crate) struct Options {
     pub tp2_dflash: bool,
     pub cache_format: cuteafd_core::MlaKvLayout,
     pub context_window: usize,
-    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// `DRAFT_KV_CACHE`, for either kind of drafter: [`Options::kv`] resolves it for this one.
+    pub draft_kv_cache: KvPrecision,
+}
+
+/// The MLA DFlash2 record of `DRAFT_KV_CACHE=precision`: windowed, so `bf16`, `fp8` or `i8`.
+fn mla_record(precision: KvPrecision) -> Result<MlaKvLayout> {
+    Ok(match precision {
+        KvPrecision::Bf16 => MlaKvLayout::Bf16,
+        KvPrecision::Fp8 => MlaKvLayout::Fp8,
+        KvPrecision::I8 => MlaKvLayout::I8,
+        KvPrecision::I4 => bail!("Kimi MLA drafter rings are windowed (bf16, fp8, i8): DRAFT_KV_CACHE=i4 has no record"),
+    })
+}
+
+/// A `--draft-kv-cache` value (a clap `value_parser`): `bf16`, `fp8`, and `i8` once this build
+/// serves Kimi's integer records.
+pub(crate) fn parse_kv(value: &str) -> Result<KvPrecision> {
+    let precision = value.parse::<KvPrecision>()?;
+    mla_record(precision)?.kimi("kimi_k3 DFlash2")?;
+    Ok(precision)
 }
 
 impl Options {
+    /// The kind of drafter this checkpoint is, with the record its MLA rings store.
+    pub(crate) fn kv(&self) -> Result<DraftKv> {
+        if crate::shared::speculation::block_dspark::is_dspark(&self.snapshot)? {
+            self.planes()?;
+            return Ok(DraftKv::Block);
+        }
+        // Refuses a checkpoint that is neither kind.
+        MlaDflashConfig::read(&self.snapshot)?;
+        Ok(DraftKv::Mla(mla_record(self.draft_kv_cache)?))
+    }
+
+    /// Block dSpark's GQA planes. No integer MLA record has one.
+    fn planes(&self) -> Result<GqaPlaneKvLayout> {
+        match self.draft_kv_cache {
+            KvPrecision::Bf16 => Ok(GqaPlaneKvLayout::Bf16),
+            KvPrecision::Fp8 => Ok(GqaPlaneKvLayout::Fp8),
+            KvPrecision::I8 | KvPrecision::I4 => bail!("Kimi block dSpark rings are GQA planes (bf16, fp8): \
+                DRAFT_KV_CACHE={} names MLA drafter records", self.draft_kv_cache),
+        }
+    }
+
     pub(crate) fn representation(&self) -> GlmDraftRepresentation {
         if self.fp8 { GlmDraftRepresentation::Fp8Only } else { GlmDraftRepresentation::Bf16Only }
     }
@@ -35,20 +76,21 @@ impl Options {
     pub(crate) fn layout(&self,slots:usize,context:usize,sms:usize,head_rank:usize)->Result<DraftLayout> {
         if crate::shared::speculation::block_dspark::is_dspark(&self.snapshot)? {
             ensure!(!self.tp2_dflash,"block dSpark uses physical GQA head splits, not TP2_DFLASH");
+            let planes=self.planes()?;
             if head_rank==1 && self.context_window==0 && cuteafd_loader::formats::block_dspark::BlockDsparkConfig::read(&self.snapshot)?.window.is_some() {
                 let rank=|rank|cuteafd_loader::formats::block_dspark::BlockDsparkRuntimeLayout::for_rank_representation(
-                    &self.snapshot,slots,slots.min(8),sms,&format!("kimi/draft/{rank}"),self.draft_kv_cache,rank,2,head_rank,self.representation());
+                    &self.snapshot,slots,slots.min(8),sms,&format!("kimi/draft/{rank}"),planes,rank,2,head_rank,self.representation());
                 return Ok(DraftLayout::BlockTp2 { ranks:Box::new([rank(0)?,rank(1)?]),lead:head_rank });
             }
             return Ok(DraftLayout::Block(cuteafd_loader::formats::block_dspark::BlockDsparkRuntimeLayout::with_context(
-                &self.snapshot,slots,slots.min(8),sms,&format!("kimi/draft/{head_rank}"),self.draft_kv_cache,self.representation(),
+                &self.snapshot,slots,slots.min(8),sms,&format!("kimi/draft/{head_rank}"),planes,self.representation(),
                 context,slots.checked_mul(context).context("block draft pool overflow")?,self.context_window)?));
         }
         ensure!(self.context_window==0,"DRAFT_CONTEXT_WINDOW currently requires a Kimi block DSpark drafter");
         let cfg=MlaDflashConfig::read(&self.snapshot)?;
         Ok(cfg.serving_runtime_layout(self.representation(),GlmDraftCapacity::new(slots,slots.min(8),cfg.block)?,
             context,slots.checked_mul(context).context("draft pool overflow")?,sms,Fp8Rows::W8a16.code() as u8,
-            cfg.cache_format(self.draft_kv_cache))?.with_context_split(self.tp2_dflash)?.into())
+            mla_record(self.draft_kv_cache)?)?.with_context_split(self.tp2_dflash)?.into())
     }
 
 }
@@ -260,10 +302,10 @@ impl<'a> NativeDraft<'a> {
         exchange: Option<([Rc<Stream<'a>>; 2], Rc<crate::shared::peer_split::PeerExchange<'a>>)>) -> Result<Self> {
         let hidden_stream = cuteafd_loader::families::kimi_k3::draft::DraftHiddenStream::read(&options.snapshot)?;
         ensure!(hidden_stream == layout.hidden_stream(), "Kimi draft hidden stream differs from admitted checkpoint fact");
+        ensure!(options.kv()? == layout.kv(), "Kimi draft options/admission cache records differ");
         if let DraftLayout::Mla(layout) = layout {
-            let config=MlaDflashConfig::read(&options.snapshot)?;
-            ensure!(config.cache_format(options.draft_kv_cache) == layout.cache_format(),
-                "Kimi draft options/admission cache records differ");
+            ensure!(layout.paged_cache().record_bytes == layout.cache_format().record_bytes(),
+                "Kimi draft ring stride differs from its record");
         }
         ensure!(matches!(streams.len(), 1 | 2)
             && (streams.len() == 1 || streams[0].device.id != streams[1].device.id),
@@ -810,6 +852,65 @@ mod tests {
     }
 
     #[test]
+    fn each_drafter_kind_takes_only_its_own_kv_formats() -> Result<()> {
+        use super::super::kv_programs::formats;
+        use cuteafd_loader::families::kimi_k3::records::KvFormats;
+        let mla = serde_json::json!({"architectures":["DFlash2DraftModel"], "hidden_size":7168,
+            "intermediate_size":14336, "num_hidden_layers":5, "num_attention_heads":64,
+            "num_key_value_heads":64, "q_lora_rank":1536, "kv_lora_rank":512,
+            "qk_nope_head_dim":128, "qk_rope_head_dim":64, "v_head_dim":128,
+            "rms_norm_eps":1e-5, "vocab_size":163840, "draft_vocab_size":163840,
+            "max_position_embeddings":1048576, "num_target_layers":93,
+            "layer_types":["sliding_attention","sliding_attention","sliding_attention",
+                "sliding_attention","full_attention"], "sliding_window":4096,
+            "use_sliding_window":true, "is_causal":false, "mla_use_output_gate":false,
+            "attention_bias":false, "hidden_act":"silu", "fc_norm":false,
+            "rope_parameters":{"rope_type":"yarn", "rope_theta":50000.0, "factor":32.0,
+                "original_max_position_embeddings":32768, "beta_fast":32, "beta_slow":1,
+                "mscale":1.0, "mscale_all_dim":1.0},
+            "dflash_config":{"attention_mode":"mla", "block_size":8,
+                "conv_kernel_size":2, "conv_group_size":16, "selector_rank":256,
+                "selector_top_k":16, "target_layer_ids":[0,1], "mask_token_id":163592}});
+        let snapshot = |config: &serde_json::Value| -> Result<tempfile::TempDir> {
+            let root = tempfile::tempdir()?;
+            std::fs::write(root.path().join("config.json"), config.to_string())?;
+            Ok(root)
+        };
+        let options = |root: &tempfile::TempDir, draft_kv_cache| Options { snapshot: root.path().to_owned(), fp8: false,
+            tp2_dflash: false, cache_format: MlaKvLayout::Fp8, context_window: 0, draft_kv_cache };
+        let (mla, block) = (snapshot(&mla)?, snapshot(&serde_json::json!({"speculators_model_type":"dspark"}))?);
+        let expected = [(KvPrecision::Bf16, Some(MlaKvLayout::Bf16), Some(GqaPlaneKvLayout::Bf16)),
+            (KvPrecision::Fp8, Some(MlaKvLayout::Fp8), Some(GqaPlaneKvLayout::Fp8)),
+            (KvPrecision::I8, Some(MlaKvLayout::I8), None), (KvPrecision::I4, None, None)];
+        assert_eq!(expected.map(|(precision, ..)| precision).as_slice(), KvPrecision::ALL);
+        for target in MlaKvLayout::ALL {
+            assert_eq!(formats(*target, None)?, KvFormats::new(*target, DraftKv::Absent)?);
+            for (precision, record, planes) in expected {
+                let draft = options(&mla, precision);
+                assert_eq!(formats(*target, Some(&draft)).ok(), record.map(|record| KvFormats::new(*target, DraftKv::Mla(record)).unwrap()));
+                let layout = draft.layout(2, 8192, 188, 0).ok();
+                assert_eq!(layout.as_ref().map(DraftLayout::kv), record.map(DraftKv::Mla), "{precision:?}");
+                if let (Some(DraftLayout::Mla(layout)), Some(record)) = (&layout, record) {
+                    assert_eq!(layout.paged_cache().record_bytes, record.record_bytes());
+                }
+                // Block dSpark refuses an integer format before anything is read from its weights.
+                let draft = options(&block, precision);
+                assert_eq!(draft.planes().ok(), planes, "{precision:?}");
+                assert_eq!(formats(*target, Some(&draft)).ok(), planes.map(|_| KvFormats::new(*target, DraftKv::Block).unwrap()));
+            }
+        }
+        // A checkpoint of neither kind is refused, whatever the format.
+        let unknown = snapshot(&serde_json::json!({"architectures":["OtherDraftModel"]}))?;
+        for precision in KvPrecision::ALL { assert!(options(&unknown, precision).kv().is_err(), "{precision:?}"); }
+        // The command line takes `i8` only once this build serves it, and never `i4`.
+        for (value, parsed) in [("bf16", true), ("fp8", true), ("i8", cuteafd_core::KIMI_K2_MLA_KV_SERVING), ("i4", false),
+            ("fp8:fp8", false), ("int8", false)] {
+            assert_eq!(parse_kv(value).is_ok(), parsed, "{value}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn wide_prefill_keeps_every_tap_in_two_common_slices() -> Result<()> {
         let rows = (0..TARGET_TAP_ROWS).map(|tap_row| ContextRow {
             tap_row, slot: 3, position: 8192 + tap_row }).collect::<Vec<_>>();
@@ -852,7 +953,7 @@ mod tests {
             tensors.borrow_mut().push(t(name,"BF16",shape));Ok::<_,anyhow::Error>(())
         },|parts,cols| { for (name,rows) in parts { tensors.borrow_mut().push(t(*name,"BF16",&[*rows,cols])); } Ok(()) })?;
         write_safetensors(&root.path().join("model.safetensors"),&tensors.into_inner());
-        for head in [0,1] { for context_window in [0,2048] { for kv in [GqaPlaneKvLayout::Bf16,GqaPlaneKvLayout::Fp8] {
+        for head in [0,1] { for context_window in [0,2048] { for kv in [KvPrecision::Bf16,KvPrecision::Fp8] {
             let options=Options { snapshot:root.path().to_owned(),fp8:false,tp2_dflash:false,
                 cache_format:cuteafd_core::MlaKvLayout::Fp8,draft_kv_cache:kv,context_window };
             assert!(crate::shared::speculation::block_dspark::is_dspark(&options.snapshot)?);
@@ -871,7 +972,7 @@ mod tests {
 
     #[test]
     fn precision_is_one_explicit_resident_representation() {
-        let options = Options { snapshot: PathBuf::new(), fp8: false, cache_format: cuteafd_core::MlaKvLayout::Fp8, tp2_dflash: false, context_window: 0, draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8 };
+        let options = Options { snapshot: PathBuf::new(), fp8: false, cache_format: cuteafd_core::MlaKvLayout::Fp8, tp2_dflash: false, context_window: 0, draft_kv_cache: cuteafd_core::KvPrecision::Fp8 };
         assert_eq!(options.representation(), GlmDraftRepresentation::Bf16Only);
         assert_eq!(Options { fp8: true, ..options }.representation(), GlmDraftRepresentation::Fp8Only);
     }
@@ -919,7 +1020,7 @@ mod tests {
             rows: 2048, waves: 2, prefill_rows: Some(1024),
             context: cuteafd_loader::placement::planner::Context::pinned(8192), slots: 2, marks: 0, max_context: 8192, pool_tokens: Some(16384), graphs: false, decode_graphs: false,
             ffn_mode: cuteafd_ffi::KimiFfnMode::default(), hosted_layers: Some(hosted_layers),
-            draft: Some(Options { snapshot: drafter, fp8: true, tp2_dflash: false, cache_format, context_window: 0, draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8 }), verify_rows: 0, decode_rows: 64, prefix: None,
+            draft: Some(Options { snapshot: drafter, fp8: true, tp2_dflash: false, cache_format, context_window: 0, draft_kv_cache: cuteafd_core::KvPrecision::Fp8 }), verify_rows: 0, decode_rows: 64, prefix: None,
             prove_serve_admission: false,
         }))?;
         let engine = &loaded.engine;
@@ -1009,7 +1110,7 @@ mod tests {
             rows: TARGET_TAP_ROWS, waves: 2, prefill_rows: None, context: cuteafd_loader::placement::planner::Context::pinned(524_288), slots: 1, marks: 1, max_context: 524_288,
             pool_tokens: Some(524_288), graphs: true, decode_graphs: true, ffn_mode: cuteafd_ffi::KimiFfnMode::default(),
             hosted_layers: Some(hosted_layers),
-            draft: Some(Options { snapshot: drafter, fp8: true, tp2_dflash, cache_format, context_window: 0, draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8 }), verify_rows: 0, decode_rows: 64, prefix: None,
+            draft: Some(Options { snapshot: drafter, fp8: true, tp2_dflash, cache_format, context_window: 0, draft_kv_cache: cuteafd_core::KvPrecision::Fp8 }), verify_rows: 0, decode_rows: 64, prefix: None,
             prove_serve_admission: false,
         })?;
         let engine = &loaded.engine;
