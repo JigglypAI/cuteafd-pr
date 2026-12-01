@@ -364,11 +364,32 @@ impl<'a> UploadRing<'a> {
     }
 }
 
-/// Predictor weights and cache identity are private. Per-step scratch, including
-/// compact K/V producers, reuses the target's Workspace sequential-scratch arena
-/// on the admitted main stream, after retained outputs have been copied out.
 const STAGE_BATCH_MAX: usize = 32;
 const STAGE_STATUS_OFFSET: usize = STAGE_BATCH_MAX * 4;
+
+/// Atomically acquires every sequence busy flag in `sequences`, rolling back any
+/// earlier acquisitions if a later sequence is out of bounds, already busy, or
+/// duplicated in the batch.
+fn acquire_busy_slots(busy: &[std::cell::Cell<bool>], sequences: &[u64]) -> Result<()> {
+    let mut acquired = Vec::with_capacity(sequences.len());
+    for &seq in sequences {
+        let Some(slot) = usize::try_from(seq).ok().and_then(|idx| busy.get(idx)) else {
+            for idx in acquired {
+                busy[idx].set(false);
+            }
+            bail!("Step-5 predictor sequence out of bounds");
+        };
+        if slot.get() {
+            for idx in acquired {
+                busy[idx].set(false);
+            }
+            bail!("Step-5 predictor sequence {seq} already busy");
+        }
+        slot.set(true);
+        acquired.push(seq as usize);
+    }
+    Ok(())
+}
 
 struct BatchBusyGuard<'e, 'a> {
     cache: &'e super::cache::CacheRank<'a>,
@@ -382,11 +403,7 @@ impl<'e, 'a> BatchBusyGuard<'e, 'a> {
         stream: Rc<Stream<'a>>,
         sequences: Vec<u64>,
     ) -> Result<Self> {
-        for &seq in &sequences {
-            let slot = cache.busy.get(seq as usize).context("Step-5 predictor sequence out of bounds")?;
-            ensure!(!slot.get(), "Step-5 predictor sequence {seq} already busy");
-            slot.set(true);
-        }
+        acquire_busy_slots(&cache.busy, &sequences)?;
         Ok(Self { cache, stream, sequences, complete: false })
     }
 }
@@ -410,6 +427,9 @@ struct BatchSeq {
     rows: usize,
 }
 
+/// Predictor weights and cache identity are private. Per-step scratch, including
+/// compact K/V producers, reuses the target's Workspace sequential-scratch arena
+/// on the admitted main stream, after retained outputs have been copied out.
 pub(super) struct StageOwner<'a> {
     stream: Rc<Stream<'a>>,
     input: InputOwner<'a>,
@@ -2650,5 +2670,32 @@ mod tests {
             eprintln!("Step-5 multi-sequence MTP draft_wave matched hand-drained serial reference byte-exact (tokens, status, proposal KV/history, canonical marks; {kv_format})");
         }
         Ok(())
+    }
+
+    #[test]
+    fn acquire_busy_slots_rolls_back_on_oob_duplicate_or_busy() {
+        let busy = [
+            std::cell::Cell::new(false),
+            std::cell::Cell::new(false),
+            std::cell::Cell::new(true),
+        ];
+        // Out of bounds after acquiring slot 0 must restore slot 0.
+        let err = acquire_busy_slots(&busy, &[0, 99]).unwrap_err();
+        assert!(err.to_string().contains("out of bounds"), "{err:#}");
+        assert!(!busy[0].get() && !busy[1].get() && busy[2].get());
+
+        // Duplicate sequence id in the same batch must restore earlier slots.
+        let err = acquire_busy_slots(&busy, &[0, 1, 0]).unwrap_err();
+        assert!(err.to_string().contains("already busy"), "{err:#}");
+        assert!(!busy[0].get() && !busy[1].get() && busy[2].get());
+
+        // Already-busy later sequence must restore earlier slots while keeping pre-existing busy slot set.
+        let err = acquire_busy_slots(&busy, &[0, 1, 2]).unwrap_err();
+        assert!(err.to_string().contains("already busy"), "{err:#}");
+        assert!(!busy[0].get() && !busy[1].get() && busy[2].get());
+
+        // Clean acquisition sets only requested slots.
+        acquire_busy_slots(&busy, &[0, 1]).unwrap();
+        assert!(busy[0].get() && busy[1].get() && busy[2].get());
     }
 }
