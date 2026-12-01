@@ -821,7 +821,7 @@ def test_kimi_min_recipe_launches_one_physical_owner_with_pinned_prefill_shape(t
         values.update(entry["set"])
     assert (values["MODEL_ID"], values["MODEL_REVISION"]) == (KIMI_K6_ID, "1a28050d2954426a43a3db705e53ca120e5f2b47")
     assert (values["RTX_GPUS"], values["COORDINATOR_GPUS"], values["SPARK_COUNT"]) == ("1", "0", "6")
-    assert values["SPARK_MEMORY_CAP"] == str(110 << 30)
+    assert "SPARK_MEMORY_CAP" not in values
     assert values["POOL_TOKENS"] == "auto" and values["SPECULATOR"] == "dflash2"
     assert values["PREFILL_ROWS"] == "1024"
     assert not {"RTX_EXPERT_LAYERS", "PREFILL_WAVES", "PREFILL_SPAN_ROWS",
@@ -832,20 +832,21 @@ def test_kimi_min_recipe_launches_one_physical_owner_with_pinned_prefill_shape(t
                      if key not in ("MODEL_ID", "MODEL_REVISION"))
     result = _family_launch_result(tmp_path, KIMI, KIMI_K6_ID, config,
                                    extra_args=("--wip", "k3"), physical_gpus=(0,),
-                                   encoder_plan={**PLANNED, "spark_budget_bytes": 110 << 30})
+                                   encoder_plan=PLANNED)
     serve = _line(result, "serve-kimi --snapshot")
     plan = _line(result, "cuteafd plan")
     assert _coordinator_gpus(serve) == [0] and _flag(serve, "--split-device") is None
     assert _flag(plan, "--rtx") == "1" and _flag(plan, "--spark-ranks") == "6"
     assert _flag(plan, "--speculator") == "dflash2" and _flag(serve, "--draft") is not None
-    assert _flag(plan, "--spark-memory-cap") == _flag(serve, "--spark-memory-cap") == str(110 << 30)
+    assert _flag(plan, "--spark-memory-cap") is None
+    assert _flag(serve, "--spark-memory-cap") is None
     assert _flag(plan, "--prefill-rows") == _flag(serve, "--prefill-rows") == "1024"
     assert (_flag(plan, "--prefill-waves") or "3") == _flag(serve, "--prefill-waves") == "3"
     assert _flag(serve, "--rtx-expert-layers") == "auto"
     assert "--pool-tokens" not in serve.split()
     assert _flag(serve, "--max-context-tokens") == "auto"
     workers = [line for line in result.stderr.splitlines() if "expertd-native" in line]
-    assert len(workers) == 6 and all(f"--device-budget-bytes {110 << 30} " in worker for worker in workers)
+    assert len(workers) == 6 and all(f"--device-budget-bytes {108 << 30} " in worker for worker in workers)
 
 
 # --- the gate card -------------------------------------------------------------
