@@ -2641,7 +2641,11 @@ mod tests {
             assert!(error.contains("need the missing coordinator export") && error.contains(record.program_tag()), "{error}");
         }
         std::fs::create_dir(dir.path().join("experts")).unwrap();
-        std::fs::write(dir.path().join("experts/exlr8-layer-00003.safetensors"), "").unwrap();
+        // The file name and header that identify a real EXLR8 checkpoint, with no tensors.
+        let header = br#"{"__metadata__":{"format":"exlr8-v2"}}"#;
+        let index = [&(header.len() as u64).to_le_bytes()[..], header].concat();
+        std::fs::write(dir.path().join("experts/exlr8-layer-003.index.safetensors"), index).unwrap();
+        assert!(cuteafd_loader::plan::exlr8::recognizes(dir.path()).unwrap());
         assert_eq!(check(Fp8), Ok(()));
         assert_eq!(check(I8), Err("EXLR8 GLM Flash stores fp8 latent records, not i8".into()));
     }
