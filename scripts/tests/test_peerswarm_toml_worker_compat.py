@@ -1,4 +1,4 @@
-"""Validate remote host worker_compat policy in the real peerswarm.toml."""
+"""Validate remote host worker_compat and coordinator_host policy in the real peerswarm.toml."""
 from __future__ import annotations
 
 import copy
@@ -11,6 +11,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 PEERSWARM_TOML = REPO / "peerswarm.toml"
 
+EXPECTED_COORDINATOR_HOST = "raptor"
 VALID_WORKER_COMPAT = frozenset({"required", "legacy"})
 EXPECTED_LEGACY_HOSTS = frozenset({"kakapo", "cassowary"})
 EXPECTED_EXPLICIT_REQUIRED_HOSTS = frozenset({"maxq"})
@@ -164,6 +165,97 @@ def test_validator_rejects_non_string_worker_compat(bad_value: Any):
     mutated = _set_host_mode(base, "kakapo", bad_value)
     with pytest.raises(ValueError, match="worker_compat must be a string"):
         validate_worker_compat_policy(mutated)
+
+
+def validate_coordinator_host(config: dict[str, Any]) -> str:
+    """Validate tracked peerswarm.toml coordinator_host resolution (mirrors peerswarm/src/config.rs)."""
+    for section_name in ("swarm", "project"):
+        section = config.get(section_name)
+        if isinstance(section, dict) and "host_role" in section:
+            raise ValueError(
+                f"tracked peerswarm.toml [{section_name}] must never set host_role (use untracked host.toml)"
+            )
+    if "host_role" in config:
+        raise ValueError("tracked peerswarm.toml must never set top-level host_role")
+
+    found: dict[str, str] = {}
+    for section_name in ("swarm", "project"):
+        section = config.get(section_name)
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            raise ValueError(f"[{section_name}] must be a table")
+        if "coordinator_host" not in section:
+            continue
+        raw = section["coordinator_host"]
+        if type(raw) is not str or not raw.strip():
+            raise ValueError(
+                f"[{section_name}].coordinator_host must be a non-empty string, got {raw!r}"
+            )
+        found[section_name] = raw.strip()
+
+    if not found:
+        raise ValueError(
+            "peerswarm.toml must set coordinator_host = 'raptor' (in [project] or [swarm]) so non-coordinator hosts default to worker mode"
+        )
+    if "swarm" in found and "project" in found and found["swarm"] != found["project"]:
+        raise ValueError(
+            f"conflicting coordinator_host values: [swarm]={found['swarm']!r} vs [project]={found['project']!r}"
+        )
+
+    effective = found.get("swarm") or found["project"]
+    if effective != EXPECTED_COORDINATOR_HOST:
+        raise ValueError(
+            f"coordinator_host must be {EXPECTED_COORDINATOR_HOST!r}, got {effective!r}"
+        )
+    return effective
+
+
+def test_real_peerswarm_toml_coordinator_host_is_raptor():
+    config = _load_real_config()
+    assert validate_coordinator_host(config) == EXPECTED_COORDINATOR_HOST
+    assert config["project"]["coordinator_host"] == EXPECTED_COORDINATOR_HOST
+
+
+def test_validator_rejects_missing_coordinator_host():
+    base = _load_real_config()
+    mutated = copy.deepcopy(base)
+    mutated.get("project", {}).pop("coordinator_host", None)
+    mutated.get("swarm", {}).pop("coordinator_host", None)
+    with pytest.raises(ValueError, match="must set coordinator_host"):
+        validate_coordinator_host(mutated)
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["", "   ", "maxq", "ostrich", "kakapo", "RAPTOR", True, False, 123, ["raptor"]],
+)
+def test_validator_rejects_wrong_or_invalid_coordinator_host(bad_value: Any):
+    base = _load_real_config()
+    mutated = copy.deepcopy(base)
+    mutated["project"]["coordinator_host"] = bad_value
+    with pytest.raises(ValueError, match="coordinator_host"):
+        validate_coordinator_host(mutated)
+
+
+def test_validator_rejects_conflicting_swarm_and_project_coordinator_host():
+    base = _load_real_config()
+    mutated = copy.deepcopy(base)
+    mutated["swarm"] = {"coordinator_host": "maxq"}
+    with pytest.raises(ValueError, match="conflicting coordinator_host"):
+        validate_coordinator_host(mutated)
+
+
+@pytest.mark.parametrize("section", [None, "project", "swarm"])
+def test_validator_rejects_tracked_host_role(section: str | None):
+    base = _load_real_config()
+    mutated = copy.deepcopy(base)
+    if section is None:
+        mutated["host_role"] = "worker"
+    else:
+        mutated.setdefault(section, {})["host_role"] = "worker"
+    with pytest.raises(ValueError, match="must never set"):
+        validate_coordinator_host(mutated)
 
 
 def test_validator_rejects_duplicate_remote_host():

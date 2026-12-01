@@ -6,6 +6,7 @@ name = "cuteafd"
 integration_branch = "dev"
 state_dir = "peerswarm.state"
 master = "agy"
+coordinator_host = "raptor"
 
 [tmux]
 # Independent per-vendor tmux sessions so separate terminals can attach to each vendor cleanly
