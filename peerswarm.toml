@@ -91,6 +91,7 @@ api_key_file = "~/.config/cuteafd/secrets/deepseek.key"
 # its reviews immediately fall back to the normal peer-agent coordinator flow.
 # Toggle live from Dashboard -> Work -> Reviews ("OpenReview" switch) or `peerswarm review ocr on|off`.
 enabled = true
+fallback_enabled = false
 binary = "/home/tj/.local/bin/ocr"
 api_base = "https://openrouter.ai/api/v1"
 protocol = "openai"
@@ -123,6 +124,27 @@ premium = { model = "anthropic/claude-opus-5.5", reasoning_effort = "medium", oc
 fast = { model = "openai/gpt-6.2-sol", reasoning_effort = "low", ocr_effort = "low" }
 standard = { model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }
 premium = { model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effort = "low" }
+
+# Optional OCR credit-fallback chain (switchable via Dashboard -> Work -> Reviews "Fallback"
+# switch or `peerswarm review ocr fallback on|off`; starts OFF by default). When ON and a
+# designated vendor is out of OCR credits (billing/auth failure), retries via OpenRouter first
+# (to track all spend via OpenRouter) and falls over to official DeepSeek API only if OpenRouter
+# fails — using DeepSeek V4 Pro at high reasoning effort and 2 OCR rounds (`ocr_effort = "medium"`).
+[[ocr.fallbacks]]
+model = "deepseek/deepseek-v4-pro-0813"
+reasoning_effort = "high"
+ocr_effort = "medium"
+api_base = "https://openrouter.ai/api/v1"
+api_key_env = ""
+api_key_file = "~/.ssh/open-router-peerswarm.apikey"
+
+[[ocr.fallbacks]]
+model = "deepseek-v4-pro"
+reasoning_effort = "high"
+ocr_effort = "medium"
+api_base = "https://api.deepseek.com/v1"
+api_key_env = ""
+api_key_file = "~/.config/cuteafd/secrets/deepseek.key"
 
 [github]
 enabled = true
