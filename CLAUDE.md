@@ -8,4 +8,4 @@ When the operator says **"activate peerswarm"**, run:
 peerswarm/target/release/peerswarm activate --peer "${PEERSWARM_PEER:-claude}"
 ```
 
-Delegate bulk implementation, test sweeps, benchmarks, and multi-file audits to native subagents inside task worktrees created via `peerswarm worktree create`. Never poll in a loop—use `peerswarm wait --peer "${PEERSWARM_PEER:-claude}"` when waiting on peers.
+Delegate bulk implementation, test sweeps, benchmarks, and multi-file audits to native subagents inside task worktrees created via `peerswarm worktree create`. **Never poll in a loop** (coordinators or subagents): use ONE blocking `peerswarm wait --peer "${PEERSWARM_PEER:-claude}" --timeout 600` when waiting on peers, ONE blocking `peerswarm job wait <id|name> --timeout 3600` when waiting on durable builds/gates/benchmarks/quants (no `sleep` / repeated `job list` / `job logs` / `ps` / `tail` loops), and include this zero-polling rule in every subagent brief.
