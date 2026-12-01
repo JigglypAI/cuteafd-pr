@@ -198,7 +198,11 @@ mod tests {
                 all.iter().map(String::as_str).chain(["kimik3_new_projection", "kimik3_router_scores"])));
             assert!(set.names.iter().any(|name| name == "kimik3_new_projection"), "an unknown program must stay visible");
             let kept = set.names.iter().filter(|name| all.contains(*name)).cloned().collect::<BTreeSet<_>>();
-            assert_eq!(kept, own.into_keys().collect(), "{formats:?}");
+            assert!(kept.iter().all(|name| own.contains_key(name)), "{formats:?}");
+            // No launch's set has K3's compact-core writers: their names start with no Kimi family.
+            let uncharged = own.into_keys().filter(|name| !kept.contains(name)).collect::<BTreeSet<_>>();
+            assert_eq!(uncharged, [576, 640].map(|stride| format!("mla_rank_norm_kv{stride}{}_m4096",
+                formats.target().program_suffix())).into(), "{formats:?}");
         }
         for record in [MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8] {
             assert!(KvFormats::new(MlaKvLayout::Fp8, DraftKv::Mla(record)).is_err(), "{record:?}");
