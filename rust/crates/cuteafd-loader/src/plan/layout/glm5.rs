@@ -68,6 +68,9 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
         Err(error) => return unsupported_prefill(report, error),
     };
     let mut shape = Shape::resolve(input, report, model, options, ShapePolicy::manifest_bounded());
+    if let Err(error) = shape.validate_unique_program_names() {
+        return unsupported_prefill(report, error);
+    }
     report.prefill_span_rows = Some(prefill.span_rows);
     let gpus = if options.head_split { options.rtx_bytes.len().clamp(1, 2) } else { 1 };
     let split = gpus == 2 && options.head_split;

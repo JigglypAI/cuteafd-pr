@@ -966,7 +966,6 @@ pub fn resolve_prefill(input: &super::PlanInput, report: &mut PlanReport, option
         .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     if manifest_path.is_file() {
         let manifest = input.manifest(manifest_path)?;
-        validate_unique_program_names(&manifest)?;
         if let Some(rows) = manifest["capacities"]["prefill_rows"].as_u64() {
             limits.max_unit_rows = limits.max_unit_rows.min(rows);
         }
@@ -1056,6 +1055,16 @@ impl Shape {
         let context_tokens = resolved_context(policy.context, options.context_tokens, checkpoint_context,
             manifest.as_deref());
         Self { manifest, prefill_rows, decode_rows, concurrency, checkpoint_context, context_tokens, native_layers }
+    }
+
+    /// The old direct precision/record selection paths must reject duplicates
+    /// before selecting an export can hide them, without changing other
+    /// families' own manifest contracts.
+    fn validate_unique_program_names(&self) -> anyhow::Result<()> {
+        if let Some(manifest) = self.manifest.as_deref() {
+            validate_unique_program_names(manifest)?;
+        }
+        Ok(())
     }
 
     /// Selects the manifest's card plans for the lead GPU's SM count; a

@@ -82,6 +82,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn super::super::FamilyM
     };
     let mut shape = Shape::resolve(input, report, model, options,
         ShapePolicy { all_native_stages: true, ..ShapePolicy::manifest_bounded() });
+    if let Err(error) = shape.validate_unique_program_names() {
+        return unsupported_prefill(report, error);
+    }
     shape.prefill_rows = prefill.unit_rows;
     report.prefill_span_rows = Some(prefill.span_rows);
     let gpus = options.rtx_bytes.len().clamp(1, 2);
