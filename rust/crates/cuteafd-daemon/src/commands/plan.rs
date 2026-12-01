@@ -1801,6 +1801,56 @@ mod tests {
         Ok(())
     }
 
+    /// The `plan` command takes one size for every GPU. This gives the same planner the unequal
+    /// totals two RTX PRO 6000 cards in one host reported (#68), for each attention placement
+    /// and opt-in record of the official FP8 checkpoint, both ways around.
+    #[test]
+    #[ignore = "reads the installed zai-org/GLM-5.3-Flash headers via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+    fn installed_official_flash_plans_every_record_on_unequal_gpus() -> Result<()> {
+        use clap::Parser;
+        let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").map(PathBuf::from)
+            .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required");
+        let snapshot = cuteafd_loader::model_cache_dir(&hf_home, "zai-org/GLM-5.3-Flash")
+            .join("snapshots/eb9eb208eb0d988989d07a6a12d0fdeb5f52574a");
+        let manifest = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
+        let config = std::collections::BTreeMap::new();
+        for sparks in [2, 4] {
+            for placement in ["heads", "layers"] {
+                for record in ["bf16", "i8", "i4", "fp8"] {
+                    for totals in [[101_396_774_912, 101_393_629_184], [101_393_629_184, 101_396_774_912]] {
+                        let label = format!("{record} {placement} {sparks} Sparks {totals:?}");
+                        let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", snapshot.to_str().unwrap(),
+                            "--layout", "--rtx", "2", "--attention-placement", placement, "--mla-kv-cache", record,
+                            "--vision", "auto", "--audio", "auto", "--speculator", "dflash2",
+                            "--workspace-manifest", manifest.to_str().unwrap()])?;
+                        let crate::cli::Commands::Plan(mut request) = cli.command else { panic!("plan") };
+                        request.memory = cli.memory;
+                        request.hf_home = Some(hf_home.clone());
+                        request.spark_ranks = Some(sparks);
+                        resolve_family_config(&mut request, "glm5_flash", &config)?;
+                        resolve_speculator(&mut request, &snapshot, "glm5_flash", &config)?;
+                        resolve_settings(&mut request, "glm5_flash", &config)?;
+                        let mut options = options(&request)?;
+                        let tp2_dflash = tp2_dflash(&request, "glm5_flash", &config)?;
+                        let layout = options.layout.as_mut().unwrap();
+                        layout.tp2_dflash = tp2_dflash;
+                        layout.rtx_bytes = totals.to_vec();
+                        let report = cuteafd_loader::plan::plan_spark_count(&snapshot, &options, sparks, Some(sparks))?;
+                        anyhow::ensure!(report.fits && report.placement_supported, "{label} refused: {:?}", report.hints);
+                        let memory = report.memory_layout.as_ref().context("memory layout")?;
+                        let placed = report.solver_placement.as_ref().context("placement")?;
+                        let owner = placed.layers.iter().find_map(|layer| match layer.mode {
+                            cuteafd_loader::placement::LayerMode::Whole { gpu, .. } => Some(gpu), _ => None });
+                        assert_eq!(owner.is_some(), placement == "layers", "{label}");
+                        eprintln!("plan: {label}: pool {} expert layers {} first owner {owner:?}",
+                            memory.pool_tokens, placed.onboard_layers);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn plan_config_uses_installed_muse_context_pin() {
         use cuteafd_loader::placement::planner::{Context, Pin};
