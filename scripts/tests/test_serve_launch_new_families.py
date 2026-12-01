@@ -697,8 +697,8 @@ def test_kimi_forwards_admitted_vision_replicas_and_media_cache(tmp_path):
     ("RTX_EXPERT_LAYERS=max\n", "RTX_EXPERT_LAYERS must be auto, all or N"),
     ("RTX_EXPERT_LAYERS=50%\n", "RTX_EXPERT_LAYERS must be auto, all or N"),
     ("RTX_EXPERT_LAYERS=94\n", "RTX_EXPERT_LAYERS must be"),
-    # Integer records are registry values the launch plan refuses until the Kimi K2 lane serves them.
-    ("MLA_KV_CACHE=i8\n", "needs the K2 kernels"),
+    # Integer MLA KV is refused on the default K3 original view before stopping anything.
+    ("MLA_KV_CACHE=i8\n", "refused by the plan above; nothing was stopped"),
     ("MLA_KV_CACHE=i8:i4\n", "MLA_KV_CACHE=i8:i4 is not a kimi_k3 KV cache format (supported: fp8, bf16, i8, i8:i8, i4, i4:i8)"),
     ("MLA_KV_CACHE=fp8:i8\n", "MLA_KV_CACHE=fp8:i8 is not a kimi_k3 KV cache format"),
     ("GQA_KV_CACHE=fp8\n", "GQA_KV_CACHE does not apply to kimi_k3"),
