@@ -66,28 +66,17 @@ idle_alert_cooldown_mins = 60
 
 [summarizer]
 # Fast non-reasoning condenser for titles, comms, and Swarm Pulse (content-hash cached in SQLite).
-# Routing order: anthropic/claude-haiku-5.5 -> openai/gpt-6-luna -> deepseek/deepseek-v4.1-flash-1017
-# (all via OpenRouter using the dedicated PeerSwarm key ~/.ssh/open-router-peerswarm.apikey, which has
-# Anthropic, OpenAI, and Google AI Studio BYOK providers connected) ->
-# direct api.deepseek.com deepseek-flash. General project clients use ~/.ssh/open-router-general.apikey.
+# Routing order: OpenRouter deepseek/deepseek-v4.1-flash-1017 (via ~/.ssh/open-router-peerswarm.apikey) ->
+# direct api.deepseek.com deepseek-flash (preserves OpenAI/Anthropic/Google BYOK credits for OCR reviews).
+# General project clients use ~/.ssh/open-router-general.apikey.
 # The dedicated OpenRouter key's settings decide the provider/data policy; PeerSwarm adds no data_collection limit to its requests.
 enabled = true
 api_base = "https://openrouter.ai/api/v1"
-model = "anthropic/claude-haiku-5.5"
+model = "deepseek/deepseek-v4.1-flash-1017"
 api_key_env = ""
 api_key_file = "~/.ssh/open-router-peerswarm.apikey"
 batch_per_tick = 4
 pulse_interval_secs = 90
-
-[[summarizer.fallbacks]]
-api_base = "https://openrouter.ai/api/v1"
-model = "openai/gpt-6-luna"
-api_key_file = "~/.ssh/open-router-peerswarm.apikey"
-
-[[summarizer.fallbacks]]
-api_base = "https://openrouter.ai/api/v1"
-model = "deepseek/deepseek-v4.1-flash-1017"
-api_key_file = "~/.ssh/open-router-peerswarm.apikey"
 
 [[summarizer.fallbacks]]
 api_base = "https://api.deepseek.com"
