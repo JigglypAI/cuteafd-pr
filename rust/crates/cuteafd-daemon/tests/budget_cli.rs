@@ -1477,6 +1477,162 @@ fn installed_k31_plans_are_unchanged_by_integer_record_exports() {
     assert_eq!(planned, ["fp8", "bf16"].into(), "each record needs a K3.1 plan that succeeds on both manifests");
 }
 
+/// Runs the real `plan` command on live example configs that `keep` accepts. It uses the published
+/// programs without other MLA records, then the same ones plus every GLM-family and ML4 program
+/// copied for each other record with 64 GiB of scratch and, where it has one, an invalid attention
+/// recipe. Everything it prints must be the same, and every GLM-family and ML4 plan must fit.
+fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> usize {
+    use cuteafd_core::{coordinator_programs::{fp8_base_record, program_namespace, select_card_plans}, MlaKvLayout, PhysicalKvLayout};
+    const OTHER_RECIPE: &str = "another record's recipe";
+    // Reading a copy's scratch changes a plan, and reading its recipe fails one.
+    let spoil = |plan: &mut serde_json::Value| {
+        plan["scratch_bytes_at_capacity"] = serde_json::json!({"scratch": 64u64 << 30});
+        if let Some(recipe) = plan.get_mut("geometry").and_then(|geometry| geometry.get_mut("attention_plan_scratch")) {
+            *recipe = OTHER_RECIPE.into();
+        }
+    };
+    let hf_home = require_installed_hf_home(scope, std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"));
+    let programs = installed_example_programs(
+        std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into),
+        &std::path::PathBuf::from(std::env::var_os("HOME").unwrap()));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut base: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs).unwrap()).unwrap();
+    base["programs"].as_array_mut().unwrap()
+        .retain(|entry| fp8_base_record(entry["name"].as_str().unwrap()) == MlaKvLayout::Fp8);
+    let mut mixed = base.clone();
+    let mut names = std::collections::BTreeSet::new();
+    let mut extra = Vec::new();
+    for entry in base["programs"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        if !matches!(program_namespace(name), Some("glm" | "glm2" | "glm_stage" | "glm2_stage"
+            | "glmf" | "glmf2" | "ml4" | "ml42")) { continue; }
+        let (stem, rows) = match name.rsplit_once("_m") {
+            Some((stem, rows)) if !rows.is_empty() && rows.bytes().all(|b| b.is_ascii_digit()) => (stem, format!("_m{rows}")),
+            _ => (name, String::new()),
+        };
+        for record in MlaKvLayout::ALL.iter().filter(|record| **record != MlaKvLayout::Fp8) {
+            let other = format!("{stem}{}{rows}", record.fp8_base_program_suffix(true));
+            if !names.insert(other.clone()) { continue; }
+            let mut copy = entry.clone();
+            copy["name"] = other.into();
+            spoil(&mut copy);
+            // `select_card_plans` replaces a program's scratch and geometry with its card plan's.
+            for card in copy.get_mut("card_plans").and_then(|plans| plans.as_array_mut()).into_iter().flatten() { spoil(card); }
+            extra.push(copy);
+        }
+    }
+    assert!(extra.len() > 351, "{} other-record programs", extra.len());
+    mixed["programs"].as_array_mut().unwrap().extend(extra);
+    // The card plans stay valid, and both values are still there after the planner's own selection on each card.
+    for sms in [170, 188] {
+        let mut selected = mixed.clone();
+        select_card_plans(&mut selected, sms).unwrap();
+        let (mut with_cards, mut recipes) = (0, 0);
+        for program in selected["programs"].as_array().unwrap().iter().filter(|program| names.contains(program["name"].as_str().unwrap())) {
+            assert_eq!(program["scratch_bytes_at_capacity"], serde_json::json!({"scratch": 64u64 << 30}), "{sms} SMs: {}", program["name"]);
+            let recipe = program["geometry"].get("attention_plan_scratch");
+            assert!(recipe.is_none_or(|recipe| recipe == OTHER_RECIPE), "{sms} SMs: {}", program["name"]);
+            with_cards += usize::from(program.get("card_plans").is_some());
+            recipes += usize::from(recipe.is_some());
+        }
+        assert!(with_cards > 0 && recipes >= with_cards, "{sms} SMs: {recipes} copies have a recipe and {with_cards} have card plans");
+        eprintln!("{scope}: after card selection for {sms} SMs, {} copies: {with_cards} with card plans, {recipes} with an invalid recipe", names.len());
+    }
+    let files = tempfile::tempdir().unwrap();
+    let publication = programs.parent().unwrap().parent().unwrap().canonicalize().unwrap();
+    let copies = [("published", &base), ("mixed", &mixed)].map(|(label, manifest)| {
+        let (copy, share) = (files.path().join(label), files.path().join(label).join("share"));
+        std::fs::create_dir_all(&share).unwrap();
+        for (from, to) in [(publication.clone(), &copy), (publication.join("share"), &share)] {
+            for entry in std::fs::read_dir(&from).unwrap().map(Result::unwrap) {
+                // INPUTS.json records the published PROGRAMS.json's hash, so it never goes beside a changed one.
+                if !to.join(entry.file_name()).exists() && entry.file_name() != "PROGRAMS.json"
+                    && entry.file_name() != "INPUTS.json" {
+                    std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+        std::fs::write(share.join("PROGRAMS.json"), manifest.to_string()).unwrap();
+        for folder in [&copy, &share] {
+            assert!(folder.join("INPUTS.json").symlink_metadata().is_err(), "the {label} copy has INPUTS.json");
+        }
+        copy
+    });
+    let matrix: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("benchmarks/current-matrix.json")).unwrap()).unwrap();
+    let retired = retired_configs(&matrix);
+    let mut examples = std::fs::read_dir(root.join("examples/configs")).unwrap()
+        .map(|entry| entry.unwrap().path()).filter(|path|
+            path.extension().is_some_and(|extension| extension == "config")
+            && !retired.contains(path.strip_prefix(&root).unwrap().to_str().unwrap())
+            && keep(path.file_name().unwrap().to_str().unwrap()))
+        .collect::<Vec<_>>();
+    examples.sort();
+    let (mut differ, mut unfit, mut planned, mut cases) = (Vec::new(), Vec::new(), std::collections::BTreeSet::new(), 0);
+    for example in &examples {
+        let name = example.file_name().unwrap().to_str().unwrap().to_owned();
+        let raw = std::fs::read_to_string(example).unwrap();
+        let config = raw.lines().filter(|line| !line.trim_start().starts_with('#')).filter_map(|line| line.split_once('=')).collect::<std::collections::BTreeMap<_, _>>();
+        let revision = config.get("MODEL_REVISION").copied();
+        require_installed_snapshot(&name, config["MODEL_ID"], revision, &hf_home);
+        let mut options: Vec<&[&str]> = vec![&["--speculator", "off"], &[]];
+        if config["RTX_GPUS"] == "2" {
+            options.extend::<[&[&str]; 3]>([&["--attention-placement", "heads"],
+                &["--attention-placement", "layers"], &["--attention-placement", "context"]]);
+        }
+        for option in options {
+            cases += 1;
+            let run = |copy: &std::path::Path| {
+                let mut command = test_command(env!("CARGO_BIN_EXE_cuteafd"));
+                command.args(["plan", config["MODEL_ID"], "--deployment", "--config"]).arg(example)
+                    .args(["--rtx", config["RTX_GPUS"], "--vision", "off", "--audio", "off", "--hf-home"]).arg(&hf_home)
+                    .args(option).arg("--workspace-manifest").arg(copy.join("share/PROGRAMS.json"))
+                    .env("HF_HOME", &hf_home);
+                if let Some(revision) = revision { command.args(["--revision", revision]); }
+                if let Some(manifest) = config.get("EXLR8_MANIFEST") { command.args(["--exlr8-manifest", manifest]); }
+                let output = command.output().unwrap();
+                // The copies' own paths are the only expected difference.
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(copy.to_str().unwrap(), "<copy>");
+                let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+                // Two plans that both fail without it would match, so a plan that asks for it fails here.
+                assert!(!stdout.contains("INPUTS.json") && !stderr.contains("INPUTS.json"),
+                    "{name} {option:?}: this plan needs INPUTS.json, which the copies leave out");
+                (output.status.code(), stdout, stderr)
+            };
+            let [before, after] = [0, 1].map(|index| run(&copies[index]));
+            let same = before == after;
+            let deployment: serde_json::Value = serde_json::from_str(&before.1).unwrap_or_default();
+            let fits = before.0 == Some(0) && deployment["report"]["fits"] == true
+                && deployment["report"]["placement_supported"] == true;
+            eprintln!("{name} {option:?}: exit {:?} and {:?}, {} and {} bytes, fits {fits}, identical {same}",
+                before.0, after.0, before.1.len(), after.1.len());
+            if !same { differ.push(format!("{name} {option:?}: exit {:?} and {:?}", before.0, after.0)); }
+            if fits {
+                let group = ["glm53-flash", "glm53", "mistral-large4"].into_iter()
+                    .find(|prefix| name.starts_with(prefix)).unwrap_or(&name);
+                planned.insert((group.to_owned(), config["RTX_GPUS"].to_owned()));
+            } else if name.starts_with("glm53") || name.starts_with("mistral-large4") {
+                unfit.push(format!("{name} {option:?}"));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "other MLA records changed these plans:\n{}", differ.join("\n"));
+    eprintln!("{scope}: {cases} cases in {} configs; plans that fit: {planned:?}", examples.len());
+    assert!(unfit.is_empty(), "these plans don't fit, so they can't show a change:\n{}", unfit.join("\n"));
+    for (group, gpus) in [("glm53", "1"), ("glm53", "2"), ("glm53-flash", "1"), ("glm53-flash", "2"),
+        ("mistral-large4", "1"), ("mistral-large4", "2")] {
+        assert!(planned.contains(&(group.to_owned(), gpus.to_owned())), "no {group} plan fits on {gpus} RTX");
+    }
+    cases
+}
+
+#[test]
+fn installed_glm_and_ml4_plans_are_unchanged_by_other_record_exports() {
+    let scope = "installed_glm_and_ml4_plans_are_unchanged_by_other_record_exports";
+    assert!(plans_ignore_other_mla_records(scope, |name|
+        name.starts_with("glm53") || name.starts_with("mistral-large4")) > 0);
+}
+
 #[test]
 fn installed_release_matrix_recipe_ids_parse_from_checkpoint_headers() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
