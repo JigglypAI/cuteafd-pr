@@ -328,6 +328,20 @@ fn header_acceptance_is_independent_of_runtime_inventory() {
     let dir = tempfile::tempdir().unwrap();
     let path = installed_inventory(dir.path(), false);
     let mut inventory: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // PROGRAMS.json must have the package's version: by path, and by the contents an integer launch checks.
+    let exl3 = dir.path().join("lib/exl3");
+    let check = |inventory: &Value| {
+        std::fs::write(&path, inventory.to_string()).unwrap();
+        [validate_expert_inventory(&path, &exl3.join("exl3-kimik3-k23")),
+            crate::families::kimi_k3::validate_selected_expert_inventory_in(inventory, &exl3, crate::Exl3Codebook::Mcg)]
+            .map(|checked| checked.map_err(|error| error.to_string()))
+    };
+    assert_eq!(check(&inventory), [Ok(()), Ok(())]);
+    let mut other = inventory.clone();
+    other["sparkinfer_revision"] = "1".repeat(40).into();
+    assert_ne!(other["sparkinfer_revision"], inventory["sparkinfer_revision"]);
+    let refused = || Err("Kimi K3 program/package revision mismatch".to_string());
+    assert_eq!(check(&other), [refused(), refused()]);
     inventory["programs"] = serde_json::json!([]);
     std::fs::write(&path, inventory.to_string()).unwrap();
     let package = dir.path().join("lib/exl3/exl3-kimik3-k23");
@@ -503,6 +517,40 @@ fn direct_layout_uses_shared_host_mark_rule_and_preserves_overrides() {
         assert_eq!(reserved, expected * mark_bytes,
             "host={host:?} entries={entries} explicit={explicit:?}");
     }
+}
+
+/// The planner refuses an integer launch if any program is repeated, used or not, as a start does.
+/// An FP8 launch is still not refused for one.
+#[test]
+fn an_integer_plan_refuses_a_repeated_program_it_does_not_use() {
+    use crate::families::kimi_k3::records::{DraftKv, KvFormats};
+    use cuteafd_core::MlaKvLayout;
+    let dir = snapshot(true);
+    let installed = installed_inventory(dir.path(), false);
+    let mut complete: Value = serde_json::from_slice(&std::fs::read(&installed).unwrap()).unwrap();
+    let own = KvFormats::new(MlaKvLayout::I8, DraftKv::Absent).unwrap().programs();
+    let programs = complete["programs"].as_array_mut().unwrap();
+    programs.retain(|entry| !own.contains_key(entry["name"].as_str().unwrap()));
+    let unused = programs[0].clone();
+    programs.extend(own.iter().map(|(name, record)| serde_json::json!({"name": name,
+        "geometry": if name.contains("_gather") { serde_json::json!({"row_bytes": record.record_bytes()}) }
+            else { serde_json::json!({"kv_cache": record.kernel_kv_cache(true)}) }})));
+    let mut repeated = complete.clone();
+    repeated["programs"].as_array_mut().unwrap().push(unused.clone());
+    let refusal = |record, manifest: &Value| {
+        std::fs::write(&installed, manifest.to_string()).unwrap();
+        // A new input each time: one input reads a manifest path once.
+        let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+        let mut options = with_layout(6, None);
+        let layout = options.layout.as_mut().unwrap();
+        (layout.workspace_manifest, layout.mla_kv) = (Some(installed.clone()), record);
+        let hints = input.plan(&options).unwrap().hints;
+        hints.into_iter().map(|hint| hint.what).find(|what| what.starts_with("Kimi KV programs refused"))
+    };
+    assert_eq!(refusal(MlaKvLayout::I8, &complete), None);
+    assert_eq!(refusal(MlaKvLayout::I8, &repeated), Some(format!(
+        "Kimi KV programs refused: program {} is listed more than once", unused["name"].as_str().unwrap())));
+    assert_eq!(refusal(MlaKvLayout::Fp8, &repeated), None);
 }
 
 #[test]
@@ -1226,18 +1274,14 @@ fn kimi_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
 
 #[test]
 fn installed_manifest_plans_are_unchanged_by_integer_record_exports() -> Result<()> {
-    use crate::{families::kimi_k3::records::integer_record_programs,
-        placement::{AttentionPlacement, OnboardSetting}};
+    use crate::placement::{AttentionPlacement, OnboardSetting};
     use cuteafd_core::MlaKvLayout;
     let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
     let published: Value = serde_json::from_slice(&std::fs::read(&path)
         .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
-    let mut mixed = published.clone();
-    // Labelled test data: only the names of unpublished integer-record programs, with scratch.
-    mixed["programs"].as_array_mut().context("installed program inventory")?.extend(integer_record_programs()
-        .into_iter().map(|name| serde_json::json!({"name": name, "scratch_bytes_at_capacity": {"scratch": 1u64 << 30}})));
+    let (baseline, full) = testing::kimi_record_manifests(&published);
     let files = tempfile::tempdir()?;
-    let paths = [("published", &published), ("mixed", &mixed)].map(|(label, manifest)| {
+    let paths = [("baseline", &baseline), ("full", &full)].map(|(label, manifest)| {
         let file = files.path().join(format!("{label}.json"));
         std::fs::write(&file, manifest.to_string()).map(|()| file)
     });

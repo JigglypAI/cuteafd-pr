@@ -15,6 +15,7 @@ pub(crate) mod engine;
 pub(crate) mod golden;
 pub(crate) mod serve;
 pub(crate) mod startup;
+mod kv_programs;
 pub(crate) mod graphs;
 mod graph_spanning;
 pub(crate) mod backend;
@@ -32,5 +33,7 @@ pub(crate) mod reference;
 mod core_native_tests;
 #[cfg(test)]
 mod core_layer_tests;
+#[cfg(test)]
+mod record_load_tests;
 #[cfg(test)]
 mod scoring_qualification;

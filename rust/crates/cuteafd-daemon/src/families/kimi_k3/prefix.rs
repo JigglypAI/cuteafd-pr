@@ -567,16 +567,41 @@ mod tests {
         host_spill_roundtrip(true)
     }
 
+    /// One row of integer test data, different for each case, rank, page, segment (layer and part) and row.
+    fn integer_row(case: &str, rank: usize, page: usize, segment: usize, row: usize, bytes: usize) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        (0..bytes.div_ceil(32)).flat_map(|block| Sha256::digest(
+            format!("{case}/{rank}/{page}/{segment}/{row}/{block}").as_bytes()).to_vec()).take(bytes).collect()
+    }
+
     fn host_spill_roundtrip(indexer: bool) -> Result<()> {
         use crate::shared::prefix::CudaCopyEngine;
         use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, SnapshotKind};
         use cuteafd_hostcache::{config::Config, copy::Stream as CopyStream};
 
+        use cuteafd_core::{KvRecords, KvSplit, MlaKvLayout, PrefixIdentity};
+
+        const INTEGER: [MlaKvLayout; 4] = [MlaKvLayout::I8, MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8];
+        // The first 128 bytes of every integer record and index key row, over all cases.
+        let mut all_rows = std::collections::BTreeSet::<Vec<u8>>::new();
         for (ranks, attention, context, cache_format) in [
             (1, AttentionPlacement::Layers, 262_144), (2, AttentionPlacement::Layers, 262_144),
             (2, AttentionPlacement::Heads, 524_288), (2, AttentionPlacement::Context, 1_048_576)].into_iter()
-            .flat_map(|(ranks, attention, context)| [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8]
-                .map(|format| (ranks, attention, context, format))) {
+            .flat_map(|(ranks, attention, context)| [MlaKvLayout::Bf16, MlaKvLayout::Fp8].into_iter().chain(INTEGER)
+                .map(move |format| (ranks, attention, context, format))) {
+            // Bytes in one integer row, written out here rather than read from the cache under test:
+            // codes + RoPE key + latent scales + RoPE scale and offset + zero points + padding
+            // (docs/architecture/kv-int-record-layout.md, scripts/fixtures/kv-int-records.json and
+            // the kernels' frozen sizes). A K3.1 index row is a 128-byte key and an FP32 scale.
+            let record = match cache_format {
+                MlaKvLayout::Bf16 | MlaKvLayout::Fp8 => None,
+                MlaKvLayout::I8 => Some(512 + 128 + 16 + 8 + 8),
+                MlaKvLayout::I8RopeI8 => Some(512 + 64 + 16 + 8 + 8),
+                MlaKvLayout::I4 => Some(256 + 128 + 16 + 4 + 12),
+                MlaKvLayout::I4RopeI8 => Some(256 + 64 + 16 + 8 + 4 + 4),
+            };
+            let sizes = record.map(|record| if indexer { vec![record, 128, 4] } else { vec![record] });
+            let case = format!("{cache_format}/{indexer}/{ranks}/{attention:?}");
             let fixture = Fixture::build_for_tests()?;
             let library = fixture.load()?;
             fixture.immediate_copies(&library)?;
@@ -618,6 +643,19 @@ mod tests {
                 cfg.dsa = Some(cuteafd_loader::families::kimi_k3::config::KimiDsaConfig {
                     heads: 32, head_dim: 128, topk: 2048 });
             }
+            if sizes.is_some() && ranks == 1 {
+                // The cache layout only, not a full launch.
+                for (name, mode) in [("heads", cuteafd_loader::placement::LayerMode::HeadSplit),
+                    ("context", cuteafd_loader::placement::LayerMode::ContextSplit)] {
+                    let mut refused = placement.clone();
+                    for (kind, layer) in cfg.attention.iter().zip(&mut refused.layers) {
+                        if *kind == KimiAttention::Mla { layer.mode = mode; }
+                    }
+                    let error = super::super::mla::CacheLayout::for_ranks(&cfg, &refused, 0, cache_format, 1)
+                        .map(|_| ()).expect_err(name).to_string();
+                    assert_eq!(error, "Kimi MLA cache placement has no executable attention mode", "{case} {name}");
+                }
+            }
             let bank = |rank| -> Result<_> {
                 let device = Device { library: &library, id: rank as i32 };
                 let readers = (0..2).map(|_| Stream::new(device).map(Rc::new)).collect::<Result<Vec<_>>>()?;
@@ -628,6 +666,44 @@ mod tests {
             let (kda, mla) = (0..ranks).map(bank).collect::<Result<Vec<_>>>()?
                 .into_iter().unzip();
             let family = KimiPrefix::from_ranks(&cfg, context, kda, mla)?;
+            if let Some(sizes) = &sizes {
+                let schema = if indexer { "kimi_k31_kda_f32_index_e4m3_pow2_v1" } else { "kimi_k3_kda_f32_v1" };
+                let split = match (ranks, attention) {
+                    (1, _) => KvSplit::Whole,
+                    (_, AttentionPlacement::Layers) => KvSplit::Layers { ranks },
+                    (_, AttentionPlacement::Heads) => KvSplit::Heads { ranks },
+                    _ => KvSplit::Tokens { ranks },
+                };
+                let identity = |layout| PrefixIdentity::new(schema, KvRecords::Mla { layout, latent: 512, rope: 64 })
+                    .with_split(split);
+                assert_eq!(family.record_format(), identity(cache_format), "{case}");
+                for other in INTEGER.into_iter().filter(|other| *other != cache_format) {
+                    assert_ne!(family.record_format(), identity(other), "{case} as {other}");
+                }
+                // One row, a whole page, and the distance to this rank's next page (so any padding).
+                let (count, step) = (family.layout().pages as u32, if attention == AttentionPlacement::Context { 2 } else { 1 });
+                let mut segments = 0;
+                for (rank, page) in (0..ranks).flat_map(|rank| (0..count).map(move |page| (rank, page))) {
+                    let bytes = |rows| -> Result<Vec<usize>> {
+                        Ok(family.page_buffers(rank, page, rows)?.iter().map(|buffer| buffer.bytes).collect())
+                    };
+                    let full = family.page_buffers(rank, page, 64)?;
+                    let expected = |rows: usize| (0..full.len()).map(|i| rows * sizes[i % sizes.len()]).collect::<Vec<_>>();
+                    assert_eq!(full.len() % sizes.len(), 0, "{case} rank {rank} page {page}");
+                    assert_eq!(bytes(1)?, expected(1), "{case} rank {rank} page {page}: one row");
+                    assert_eq!(bytes(64)?, expected(64), "{case} rank {rank} page {page}: whole page");
+                    if page + step < count {
+                        for (i, (this, next)) in full.iter().zip(family.page_buffers(rank, page + step, 64)?).enumerate() {
+                            let stride = if i % sizes.len() == 0 { 64 * sizes[0] } else { 64 * (128 + 4) };
+                            assert_eq!(next.ptr as usize - this.ptr as usize, stride, "{case} rank {rank} page {page} segment {i}");
+                        }
+                    }
+                    segments += full.len();
+                }
+                // Three MLA layers on each page: on both ranks with split heads, otherwise on one.
+                assert_eq!(segments, 3 * count as usize * sizes.len()
+                    * if attention == AttentionPlacement::Heads { 2 } else { 1 }, "{case}");
+            }
             let boxed = |error: BoxError| anyhow::anyhow!("Kimi host fixture: {error}");
             let read = |buffer: CuteafdDeviceBuffer| -> Result<Vec<u8>> {
                 let mut bytes = vec![0; buffer.bytes];
@@ -688,7 +764,12 @@ mod tests {
                                 let offset = first * row_bytes;
                                 let bytes = (last - first) * row_bytes;
                                 let view = crate::shared::prefix::view(buffer, offset, bytes)?;
-                                let bytes = fill(view, end + rank * 71 + index * 17 + segment * 13)?;
+                                let bytes = if let Some(sizes) = &sizes {
+                                    let bytes = (first..last).flat_map(|row| integer_row(&case, rank, index, segment, row,
+                                        sizes[segment % sizes.len()])).collect::<Vec<_>>();
+                                    library.copy_h2d(view, &bytes)?;
+                                    bytes
+                                } else { fill(view, end + rank * 71 + index * 17 + segment * 13)? };
                                 let image = written.entry((rank, index, segment)).or_default();
                                 assert_eq!(image.len(), offset);
                                 image.extend(bytes);
@@ -706,6 +787,21 @@ mod tests {
                     After::from_logits(&[1.0, 2.0], true))?);
                 finish_store(&mut cache)?;
             }
+            if let Some(sizes) = &sizes {
+                // No two rows match, so a row from another format, rank, layer, page or row can't pass.
+                let mut case_rows = std::collections::BTreeSet::new();
+                for (&(rank, index, segment), image) in &written {
+                    let rows = image.chunks_exact(sizes[segment % sizes.len()]).collect::<Vec<_>>();
+                    for apart in [1, 2, 8] {
+                        assert!(rows.iter().zip(rows.iter().skip(apart)).all(|(a, b)| a != b),
+                            "{case} rank {rank} page {index} segment {segment}: rows {apart} apart match");
+                    }
+                    for row in rows {
+                        assert!(case_rows.insert(row.to_vec()), "{case} rank {rank} page {index} segment {segment}");
+                        if row.len() >= 128 { assert!(all_rows.insert(row[..128].to_vec()), "{case}: a row of another case"); }
+                    }
+                }
+            }
             cache.release(&family, &original.units)?;
             cache.clear(&family)?;
             // Every former device byte is poisoned before either host restore.
@@ -715,6 +811,12 @@ mod tests {
                 for page in 0..family.layout().pages as u32 {
                     for buffer in family.page_buffers(rank, page, 64)? { fill(buffer, 251)?; }
                 }
+            }
+            if sizes.is_some() {
+                let (poisoned, saved) = (pages(&original)?, &expected[1].2);
+                assert_eq!(poisoned.len(), saved.len(), "{case}");
+                assert!(poisoned.iter().zip(saved).all(|(now, saved)| now.len() == saved.len() && now != saved),
+                    "{case}: a restore that does nothing would pass");
             }
             for (end, expected_state, expected_pages) in expected {
                 let hit = cache.admit(&family, &tokens[..end], end + 1, false, build(1))?;

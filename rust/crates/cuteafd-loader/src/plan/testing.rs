@@ -22,6 +22,44 @@ pub fn pool_facts(cards: &[u64], context: impl Into<crate::placement::planner::C
     facts
 }
 
+/// `published` without and with every Kimi integer-record program, for tests that BF16 and FP8
+/// launches ignore them. The names come from the Rust list, never from the exporter's table, and
+/// only those exact names are removed or added, so a program on neither side still counts. A
+/// publication with only some of them is refused. One with none (before they are published) gets
+/// labelled copies of each program's FP8 counterpart.
+pub fn kimi_record_manifests(published: &Value) -> (Value, Value) {
+    use crate::families::kimi_k3::records::{integer_record_programs, record_programs};
+    use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+    let integer = integer_record_programs();
+    assert_eq!(integer.len(), 161, "unique Kimi integer-record programs");
+    let entries = published["programs"].as_array().expect("published program inventory");
+    let found = entries.iter().filter_map(|entry| entry["name"].as_str()).filter(|name| integer.contains(*name))
+        .collect::<Vec<_>>();
+    let unique = found.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(found.len(), unique.len(), "an integer-record program is published twice");
+    assert!(unique.is_empty() || unique.len() == integer.len(),
+        "{} of {} integer-record programs are published", unique.len(), integer.len());
+    let mut baseline = published.clone();
+    baseline["programs"].as_array_mut().unwrap().retain(|entry|
+        !entry["name"].as_str().is_some_and(|name| integer.contains(name)));
+    if !unique.is_empty() { return (baseline, published.clone()); }
+    let mut full = baseline.clone();
+    let programs = full["programs"].as_array_mut().unwrap();
+    for record in MlaKvLayout::ALL.iter().filter(|record| record.int().is_some()) {
+        // Every record's list is in one order; only i8 has the drafters' at its end.
+        for (fp8, name) in record_programs(MlaKvLayout::Fp8).into_iter().zip(record_programs(*record)) {
+            let mut entry = entries.iter().find(|entry| entry["name"] == fp8.as_str())
+                .unwrap_or_else(|| panic!("published FP8 counterpart {fp8} of {name}")).clone();
+            entry["name"] = name.into();
+            entry["test_data"] = json!(format!("unpublished integer-record program, copied from {fp8}"));
+            entry["scratch_bytes_at_capacity"] = json!({"scratch": 1u64 << 30});
+            programs.push(entry);
+        }
+    }
+    assert_eq!(full["programs"].as_array().unwrap().len(), baseline["programs"].as_array().unwrap().len() + integer.len());
+    (baseline, full)
+}
+
 /// A planner's reference machine, never a sample of the machine running the test.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

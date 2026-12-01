@@ -135,6 +135,24 @@ pub fn validate_selected_expert_inventory(
     exl3_root: &std::path::Path,
     codebook: crate::Exl3Codebook,
 ) -> anyhow::Result<()> {
+    let package = selected_package(exl3_root, codebook)?;
+    validate_expert_inventory_for_codebook(path, &package, codebook)
+}
+
+/// [`validate_selected_expert_inventory`] with a manifest's checked contents, not its path.
+pub fn validate_selected_expert_inventory_in(
+    programs: &serde_json::Value,
+    exl3_root: &std::path::Path,
+    codebook: crate::Exl3Codebook,
+) -> anyhow::Result<()> {
+    let package = selected_package(exl3_root, codebook)?;
+    validate_package(|| Ok(programs.clone()), &package, codebook)
+}
+
+fn selected_package(
+    exl3_root: &std::path::Path,
+    codebook: crate::Exl3Codebook,
+) -> anyhow::Result<std::path::PathBuf> {
     let package = exl3_root.join(codebook.package_name("kimik3", &[2, 3]));
     if !package.is_dir() {
         anyhow::bail!(
@@ -142,7 +160,7 @@ pub fn validate_selected_expert_inventory(
             codebook.missing_package_detail("kimik3", &[2, 3], "manifest.json", &[exl3_root.to_path_buf()])
         );
     }
-    validate_expert_inventory_for_codebook(path, &package, codebook)
+    Ok(package)
 }
 
 /// Validate sealed role artifacts at runtime, never during checkpoint planning.
@@ -161,6 +179,15 @@ pub fn validate_expert_inventory_for_codebook(
     root: &std::path::Path,
     expected_codebook: crate::Exl3Codebook,
 ) -> anyhow::Result<()> {
+    validate_package(|| crate::plan::checkpoint::read_json(path), root, expected_codebook)
+}
+
+/// `read_programs` gives the `PROGRAMS.json` contents, once the package is the selected one.
+fn validate_package(
+    read_programs: impl FnOnce() -> anyhow::Result<serde_json::Value>,
+    root: &std::path::Path,
+    expected_codebook: crate::Exl3Codebook,
+) -> anyhow::Result<()> {
     use crate::plan::checkpoint::read_json;
     use anyhow::{ensure, Context};
     let expected_name = expected_codebook.package_name("kimik3", &[2, 3]);
@@ -169,7 +196,7 @@ pub fn validate_expert_inventory_for_codebook(
         "Kimi K3 EXL3 package directory {} does not match selected codebook package {expected_name}",
         root.display()
     );
-    let programs = read_json(path)?;
+    let programs = read_programs()?;
     ensure!(programs["schema"] == 1 && programs["programs"].is_array(), "invalid PROGRAMS.json inventory");
     let package = read_json(&root.join("manifest.json"))?;
     ensure!(package["schema"] == "cuteafd.exl3-package.v1" && package["geometry"] == "kimik3",

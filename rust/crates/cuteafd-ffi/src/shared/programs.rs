@@ -294,6 +294,12 @@ impl<'a> Programs<'a> {
         self.with_manifest_resolving(path, None)
     }
 
+    /// [`Self::with_manifest`] for a raw manifest the caller has already read and checked. This
+    /// reads no file, so the attached contents are the checked ones.
+    pub fn with_manifest_value(self, manifest: serde_json::Value) -> Result<Self> {
+        self.attach(manifest, None)
+    }
+
     /// [`Self::with_manifest`] resolving card plans for an explicit runtime SM count
     /// instead of the current device's: build-time checks run in CPU-only containers
     /// with no GPU, and validate every card plan rather than the installed card's.

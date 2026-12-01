@@ -281,6 +281,24 @@ impl Fixture {
         Ok(())
     }
 
+    /// From here on, keep the index of every program the library loads.
+    pub fn record_program_loads(&self, library: &NativeLibrary) -> Result<()> {
+        // SAFETY: the export only resets fixture-owned state.
+        unsafe { library.lib.get::<unsafe extern "C" fn()>(b"fixture_record_program_loads")?() };
+        Ok(())
+    }
+
+    /// Names of the registered `entries` loaded since [`Self::record_program_loads`].
+    pub fn loaded_programs(&self, library: &NativeLibrary, entries: &[serde_json::Value])
+        -> Result<std::collections::BTreeSet<String>> {
+        // SAFETY: the export bounds-checks its index and reads fixture-owned state.
+        let loaded = unsafe { library.lib.get::<unsafe extern "C" fn(u32) -> i32>(b"fixture_program_loaded")? };
+        entries.iter().enumerate().filter_map(|(index, entry)| {
+            let index = match u32::try_from(index) { Ok(index) => index, Err(error) => return Some(Err(error.into())) };
+            (unsafe { loaded(index) } != 0).then(|| Ok(entry["name"].as_str().context("fixture program name missing")?.to_owned()))
+        }).collect()
+    }
+
     /// Attach an explicit readiness check and dispatch marker to a registered reply program.
     pub fn register_reply(&self, library: &NativeLibrary, index: u32, ready: u32, event: u8) -> Result<()> {
         // SAFETY: the fixture validates the index and copies these scalar values.
@@ -454,6 +472,51 @@ impl Fixture {
 #[cfg(test)]
 mod device_free_tests {
     use super::*;
+
+    /// Recording changes only what `loaded_programs` returns: the fixture's SM count (its one
+    /// `cuteafd_sm_count`, in `native_library_kernels.cc`) and the load results stay the same.
+    #[test]
+    fn recording_is_off_until_a_test_turns_it_on() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let entries = [serde_json::json!({"name": "first", "pointers": [], "scalars": []}),
+            serde_json::json!({"name": "second", "pointers": [], "scalars": []})];
+        // SAFETY: the fixture's loader only checks the index.
+        let load = unsafe { *library.lib.get::<unsafe extern "C" fn(u32) -> i32>(b"cuteafd_dsv4_program_load")? };
+        assert_eq!(unsafe { load(0) }, 1, "no program is registered");
+        fixture.register_programs(&library, &entries)?;
+        assert_eq!(library.sm_count()?, 1);
+        assert_eq!([0, 1, 2].map(|index| unsafe { load(index) }), [0, 0, 1]);
+        assert!(fixture.loaded_programs(&library, &entries)?.is_empty(), "recorded a load with recording off");
+        // Optional entry points this fixture has never had.
+        for name in [
+            "cuteafd_compact_bf16_routes_async", "cuteafd_compact_tokens_bf16_async",
+            "cuteafd_finish_local_bf16_routes_async", "cuteafd_fp8moe_arithmetic_route",
+            "cuteafd_fp8moe_set_options", "cuteafd_fp8moe_weight_read_group",
+            "cuteafd_reduce_compact_bf16_eight_planes_async", "cuteafd_reduce_tp2_bf16_routes_async",
+            "cuteafd_reduce_tp2_compact_bf16_async", "cuteafd_sum_rtx_tp2_routes_async",
+            "cuteafd_sum_tp2_routes_async", "cuteafd_v41_sparse_attention_batch",
+            "cuteafd_v41_sparse_attention_batch_aot", "cuteafd_v41_sparse_attention_batch_validate",
+            "cuteafd_v41_sparse_attention_bounded", "cuteafd_v41_sparse_attention_heads32_batch_aot",
+            "cuteafd_vocabulary_head_launch_tensor_invariant", "cuteafd_vocabulary_head_launch_tensor_op",
+            "cuteafd_l2_prefetch",
+        ] {
+            assert!(unsafe { library.lib.get::<unsafe extern "C" fn()>(name.as_bytes()) }.is_err(), "{name}");
+        }
+        fixture.record_program_loads(&library)?;
+        assert_eq!(library.sm_count()?, 1);
+        assert_eq!([1, 2].map(|index| unsafe { load(index) }), [0, 1]);
+        assert_eq!(fixture.loaded_programs(&library, &entries)?, std::collections::BTreeSet::from(["second".to_owned()]));
+        // Another library is its own copy: turning one on leaves it off there.
+        let (other, entries) = (Fixture::build_for_tests()?, &entries);
+        let second = other.load()?;
+        other.register_programs(&second, entries)?;
+        // SAFETY: as above.
+        let load = unsafe { *second.lib.get::<unsafe extern "C" fn(u32) -> i32>(b"cuteafd_dsv4_program_load")? };
+        assert_eq!(unsafe { load(0) }, 0);
+        assert!(other.loaded_programs(&second, entries)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn build_in_accepts_canonical_builds_root_and_rejects_outside_or_parent_escapes() -> Result<()> {

@@ -1430,7 +1430,7 @@ pub(super) mod tests {
         println!("spark minimum_onboard={} max_four_expert_bytes={}", spark.minimum_rtx_layers()?,
             (0..6).map(|rank| spark.rank_bytes(rank, 4)).collect::<Result<Vec<_>>>()?.into_iter().max().unwrap());
         let context = std::env::var("CUTEAFD_KIMI_REPLAY_CONTEXT").ok().map(|v| v.parse::<usize>()).transpose()?.unwrap_or(1 << 20);
-        let draft = super::super::draft::Options { snapshot: path("CUTEAFD_KIMI_DRAFT")?, fp8: true, tp2_dflash: false, cache_format: cuteafd_core::MlaKvLayout::Bf16, context_window: 0, draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8 }.layout(8, context, 188,1)?;
+        let draft = super::super::draft::Options { snapshot: path("CUTEAFD_KIMI_DRAFT")?, fp8: true, tp2_dflash: false, cache_format: cuteafd_core::MlaKvLayout::Bf16, context_window: 0, draft_kv_cache: cuteafd_core::KvPrecision::Fp8 }.layout(8, context, 188,1)?;
         // Sealed program manifests and the failed card's post-module CUDA samples.
         // These are CPU arithmetic inputs, not a new hardware measurement.
         let scratch = NativeScratch { kda: 629_464_064, mla: [168_296_448, 101_056_512, 201_326_592] };
@@ -3381,7 +3381,10 @@ pub(super) mod tests {
             .with_live_projection_rows(96, 1)?;
 
         let arch = ArchContext::for_device("sm_120", PRO_TOTAL_BYTES);
-        let selected = ProgramSet::from_manifest(&manifest, &["kimik3", "kimik31"]);
+        let selected = {
+            use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
+            KvFormats::new(cuteafd_core::MlaKvLayout::Fp8, DraftKv::Absent)?
+        }.launch_programs(ProgramSet::from_manifest(&manifest, &["kimik3", "kimik31"]));
         let code_allowance = loaded_code_allowance("kimik3", "exl3", false, 0, arch, Some(&selected));
 
         let try_prefix = |last_layer: usize, free_bytes: u64, graphs: bool, verify_rows: usize| -> Result<Admission> {
@@ -3578,7 +3581,7 @@ fn paired_block_report_uses_the_draft_selector_rank() -> Result<()> {
         |parts, cols| { for (name, rows) in parts { shapes.borrow_mut().push(t(*name, "BF16", &[*rows, cols])); } Ok(()) })?;
     write_safetensors(&root.path().join("model.safetensors"), &shapes.into_inner());
     let options = super::draft::Options { snapshot: root.path().to_owned(), fp8: false, tp2_dflash: false,
-        cache_format: cuteafd_core::MlaKvLayout::Bf16, context_window: 0, draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8 };
+        cache_format: cuteafd_core::MlaKvLayout::Bf16, context_window: 0, draft_kv_cache: cuteafd_core::KvPrecision::Fp8 };
     let layout = options.layout(2, 64, 188, 1)?;
     let reported = draft_layout_report(&layout, 1, &[5, 2], &plan(vec![owner(0, 100), owner(1, 200)]))?;
     assert_eq!((reported.kind, reported.placement, reported.lead), (Kind::Dspark, Some(Placement::PairedBlock), Some(Rank::CudaRank(2))));

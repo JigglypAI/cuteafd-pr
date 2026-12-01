@@ -11,7 +11,7 @@ use cuteafd_ffi::{CuteafdDeviceBuffer, programs::VocabularyHead};
 use std::rc::Rc;
 use super::weights::GlobalWeights;
 use cuteafd_core::memory_layout::{Basis, Category};
-use cuteafd_loader::{families::kimi_k3::config::{KimiAttention, KimiK3Config}, placement::Demand};
+use cuteafd_loader::{families::kimi_k3::{config::{KimiAttention, KimiK3Config}, records::{DraftKv, KvFormats}}, placement::Demand};
 use std::collections::BTreeMap;
 
 /// A device-resident batch: `rows` BF16 rows of `width` in one plane.
@@ -323,11 +323,11 @@ fn packing_program(name: &str, core: bool) -> bool {
         || name.starts_with("mla_gate_output_") || name.starts_with("dense_trellis_k6_"))
 }
 
-/// The exports a launch's packing catalogue must classify. The integer MLA records' programs,
-/// which no BF16 or FP8 launch runs, need no role.
-fn packing_programs<'a>(names: impl Iterator<Item = &'a str>, core: bool) -> impl Iterator<Item = &'a str> {
-    let integer = cuteafd_loader::families::kimi_k3::records::integer_record_programs();
-    names.filter(move |name| packing_program(name, core) && !integer.contains(*name))
+/// The exports a launch's packing catalogue must classify: all but the KV programs it leaves out.
+fn packing_programs<'a>(names: impl Iterator<Item = &'a str>, core: bool, formats: KvFormats)
+    -> impl Iterator<Item = &'a str> {
+    let excluded = formats.excluded_programs();
+    names.filter(move |name| packing_program(name, core) && !excluded.contains(*name))
 }
 
 fn classify_packing_inventory<'a>(names: impl IntoIterator<Item = &'a str>,
@@ -340,13 +340,17 @@ fn classify_packing_inventory<'a>(names: impl IntoIterator<Item = &'a str>,
     Ok(inventory)
 }
 
-fn coordinator_packing_cap(programs: &Programs<'_>, core: bool, rows: usize, native: &[String]) -> Result<usize> {
-    use crate::shared::prefill_packing::TRELLIS_EGRESS_PREFIX;
+fn coordinator_packing_cap(programs: &Programs<'_>, core: bool, rows: usize, native: &[String], formats: KvFormats)
+    -> Result<usize> {
+    use crate::shared::prefill_packing::{ProgramRows, TRELLIS_EGRESS_PREFIX};
     let metadata = core.then(|| programs.family_metadata("dense_trellis_k6")).transpose()?;
     let egress = programs.names().filter(|name| core && name.starts_with(TRELLIS_EGRESS_PREFIX))
         .map(|name| Ok((name, &programs.spec(name)?.geometry))).collect::<Result<Vec<_>>>()?;
-    let catalogue = packing_inventory_with_manifest(metadata, native, egress)?;
-    let inventory = classify_packing_inventory(packing_programs(programs.names(), core)
+    let mut catalogue = packing_inventory_with_manifest(metadata, native, egress)?;
+    // Every KV program is sequence-local, whatever record it stores.
+    catalogue.extend(formats.programs().into_iter().filter(|(_, record)| record.int().is_some())
+        .map(|(name, _)| (name, ProgramRows::SequenceLocal)));
+    let inventory = classify_packing_inventory(packing_programs(programs.names(), core, formats)
         .chain(native.iter().map(String::as_str)), &catalogue)?;
     crate::shared::prefill_packing::coordinator_row_cap(programs, inventory, rows)
 }
@@ -465,12 +469,14 @@ impl<'a> NativePrograms<'a> {
         ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaKvLayout,
         inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize,
         native: &cuteafd_loader::placement::planner::native_attention::NativePrograms) -> Result<Self> {
-        Self::load_resolved_rows(device, cfg, programs, ffn_mode, cache_format, inventory, rows, ranks, native, 64)
+        // No caller of this wrapper has an MLA drafter; `startup` calls `load_resolved_rows`.
+        Self::load_resolved_rows(device, cfg, programs, ffn_mode, KvFormats::new(cache_format, DraftKv::Absent)?,
+            inventory, rows, ranks, native, 64)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_resolved_rows(device: Device<'a>, cfg: &KimiK3Config, programs: &'a Programs<'a>,
-        ffn_mode: cuteafd_ffi::KimiFfnMode, cache_format: cuteafd_core::MlaKvLayout,
+        ffn_mode: cuteafd_ffi::KimiFfnMode, formats: KvFormats,
         inventory: &cuteafd_loader::families::kimi_k3::core::CoreInventory, rows: usize, ranks: usize,
         native: &cuteafd_loader::placement::planner::native_attention::NativePrograms, decode_rows: usize) -> Result<Self> {
         use cuteafd_loader::placement::planner::native_attention::NativeResolution;
@@ -479,7 +485,8 @@ impl<'a> NativePrograms<'a> {
         ensure!(device.id >= 0 && std::ptr::eq(device.library, programs.library()),
             "Kimi programs and device must share their native library");
         ensure!(native.resolution == NativeResolution::Exact, "Kimi live native programs require exact manifest resolution");
-        let packing_cap = coordinator_packing_cap(programs, !inventory.projections.is_empty(), rows, &native.programs)?;
+        let cache_format = formats.target();
+        let packing_cap = coordinator_packing_cap(programs, !inventory.projections.is_empty(), rows, &native.programs, formats)?;
         device.run(|| {
             let heads = cfg.kda_heads / ranks;
             let load_kda = if cfg.dsa.is_some() { KimiKda::load_k31 } else { KimiKda::load_heads };
@@ -2898,6 +2905,8 @@ mod packing_inventory_tests {
     use super::*;
     use crate::shared::prefill_packing::ProgramRows::{PackedRows, SequenceLocal};
 
+    fn fp8() -> KvFormats { KvFormats::new(cuteafd_core::MlaKvLayout::Fp8, DraftKv::Absent).unwrap() }
+
     #[test]
     fn installed_kimi_programs_equal_runtime_required_packing_inventory() -> Result<()> {
         let path = cuteafd_core::paths::placement_inputs_manifest()
@@ -2910,9 +2919,17 @@ mod packing_inventory_tests {
         for core in [false, true] {
             let metadata = core.then_some(&manifest["families"]["dense_trellis_k6"]);
             let catalogue = packing_inventory_with_manifest(metadata, &[], entries.iter().copied())?;
-            let required = entries.iter().map(|&(name, _)| name).filter(|name| packing_program(name, core))
+            let required = packing_programs(entries.iter().map(|&(name, _)| name), core, fp8())
                 .collect::<std::collections::BTreeSet<_>>();
             ensure!(!required.is_empty(), "installed Kimi program group is empty");
+            // The filter drops none of a BF16 or FP8 launch's record programs, and keeps unlisted ones.
+            for format in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
+                for name in cuteafd_loader::families::kimi_k3::records::record_programs(format) {
+                    assert!(!packing_program(&name, core) || required.contains(name.as_str()), "{name} (core={core})");
+                }
+            }
+            assert!(classify_packing_inventory(packing_programs(entries.iter().map(|&(name, _)| name)
+                .chain(["kimik31_sparse_mla_m64_i8"]), core, fp8()), &catalogue).is_err());
             let classified = classify_packing_inventory(required.iter().copied(), &catalogue)?;
             assert_eq!(required, classified.iter().map(|(name, _)| *name).collect(),
                 "installed Kimi required/classified program sets differ (core={core})");
@@ -2935,19 +2952,20 @@ mod packing_inventory_tests {
             .context("CuteAFD builds root unavailable")?;
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
             .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
-        let entries = manifest["programs"].as_array().context("installed program inventory")?.iter()
+        // Without and with every integer-record program; `manifest` above is the publication.
+        let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&manifest);
+        let entries = baseline["programs"].as_array().context("installed program inventory")?.iter()
             .map(|program| Ok((program["name"].as_str().context("installed program name")?, &program["geometry"])))
             .collect::<Result<Vec<_>>>()?;
         let published = entries.iter().map(|&(name, _)| name).collect::<Vec<_>>();
-        // Labelled test data: the names of the unpublished integer-record programs.
-        let integer = cuteafd_loader::families::kimi_k3::records::integer_record_programs();
+        let mixed = full["programs"].as_array().unwrap().iter()
+            .map(|program| program["name"].as_str().unwrap()).collect::<Vec<_>>();
         for core in [false, true] {
             let metadata = core.then_some(&manifest["families"]["dense_trellis_k6"]);
             let catalogue = packing_inventory_with_manifest(metadata, &[], entries.iter().copied())?;
-            let mixed = published.iter().copied().chain(integer.iter().map(String::as_str)).collect::<Vec<_>>();
-            assert!(classify_packing_inventory(packing_programs(mixed.iter().copied(), core), &catalogue).is_ok(),
+            assert!(classify_packing_inventory(packing_programs(mixed.iter().copied(), core, fp8()), &catalogue).is_ok(),
                 "an integer record export stops a BF16 or FP8 launch (core={core})");
-            assert_eq!(classify_packing_inventory(packing_programs(mixed.iter().copied(), core), &catalogue)?,
+            assert_eq!(classify_packing_inventory(packing_programs(mixed.iter().copied(), core, fp8()), &catalogue)?,
                 classify_packing_inventory(published.iter().copied().filter(|name| packing_program(name, core)),
                     &catalogue)?,
                 "today's packing inventory changed (core={core})");
@@ -2956,7 +2974,7 @@ mod packing_inventory_tests {
                 &catalogue).is_err());
             for name in ["kimik3_new_projection", "kimik3_dense_mla_decode_i2_m64", "kimik31_sparse_mla_m64_i8",
                 "kimik3_mla_draft_producer_i4_m64"] {
-                assert!(classify_packing_inventory(packing_programs(published.iter().copied().chain([name]), core),
+                assert!(classify_packing_inventory(packing_programs(published.iter().copied().chain([name]), core, fp8()),
                     &catalogue).is_err(), "{name} (core={core})");
             }
         }
@@ -2980,16 +2998,16 @@ mod packing_inventory_tests {
         // An explicit SM count: a CPU-only run has no device to ask.
         let programs = native.programs()?.with_manifest_for_sms(&input(manifest)?, 188)?;
         let listed = cuteafd_loader::families::kimi_k3::records::integer_record_programs();
-        let packing_caps = [coordinator_packing_cap(&programs, false, 4096, &[])?,
-            coordinator_packing_cap(&programs, true, 4096, &[])?];
+        let packing_caps = [coordinator_packing_cap(&programs, false, 4096, &[], fp8())?,
+            coordinator_packing_cap(&programs, true, 4096, &[], fp8())?];
         let catalogue = packing_inventory(None, &[])?;
-        assert!(classify_packing_inventory(packing_programs(programs.names().chain(["kimik3_new_projection"]), false),
+        assert!(classify_packing_inventory(packing_programs(programs.names().chain(["kimik3_new_projection"]), false, fp8()),
             &catalogue).is_err(), "an unlisted program (labelled test data) must still stop a launch");
         Ok(LibraryFacts {
             integer: programs.names().filter(|name| listed.contains(*name)).map(str::to_owned).collect(),
             packing_caps,
             charged: [&["kimik3"][..], &["kimik3", "kimi"], &["kimik3", "kimik31"], &["kimik3", "kimik31", "kimi"]]
-                .map(|families| super::super::startup::charged_programs(families, programs.names(), &[])).into(),
+                .map(|families| super::super::startup::charged_programs(fp8(), families, programs.names(), &[], false)).into(),
         })
     }
 

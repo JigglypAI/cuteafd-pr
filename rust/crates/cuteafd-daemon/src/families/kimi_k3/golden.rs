@@ -24,7 +24,7 @@ const SOURCE: [(&str, &str); 3] = [
 pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
-    #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_float)] kv_cache: cuteafd_core::MlaKvLayout,
+    #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_kimi)] kv_cache: cuteafd_core::MlaKvLayout,
     /// Prefill unit rows for scoring chunks; unset uses the shared serving policy.
     #[arg(long)] prefill_rows: Option<usize>,
     /// Prefill units in flight while scoring; unset uses the shared serving policy.
@@ -1135,14 +1135,14 @@ fn score_wide_batch(args: &GoldenArgs, engine: &Engine<'_>, pool: &mut cuteafd_e
 }
 
 fn load_target<'a, const RANKS: usize>(args: &GoldenArgs, library: &'a Arc<cuteafd_ffi::NativeLibrary>,
-    programs: &'a cuteafd_ffi::programs::Programs<'a>, checkpoint: &cuteafd_loader::plan::Checkpoint,
+    opened: &'a super::kv_programs::Opened<'a>, checkpoint: &cuteafd_loader::plan::Checkpoint,
     full: &KimiK3Config, cfg: &KimiK3Config, devices: [i32; RANKS],
     prefill: cuteafd_loader::serving_capacity::prefill_waves::PrefillPlan, graphs: bool, verify: usize)
     -> Result<super::startup::Loaded<'a>> {
     let decode_rows = args.resolved_decode_rows()?;
     ensure!(verify <= decode_rows, "Kimi golden --verify-rows {verify} exceeds resolved --decode-rows {decode_rows}");
     let slots = if args.wide_batch { 16 } else { 1 };
-    super::startup::load(library, programs, checkpoint, full, cfg, super::startup::Options { media: None, role: args.role(), expert_usage: false, expert_usage_reader: Default::default(),
+    super::startup::load_opened(library, opened, checkpoint, full, cfg, super::startup::Options { media: None, role: args.role(), expert_usage: false, expert_usage_reader: Default::default(),
         cache_format: args.kv_cache, devices,
         attention: cuteafd_loader::placement::attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?,
         native_lib: args.native_lib.as_deref().context("--native-lib required")?,
@@ -1167,7 +1167,7 @@ fn native(args: &GoldenArgs, checkpoint: &cuteafd_loader::plan::Checkpoint,
     }
     // SAFETY: sealed runner supplies the DSO; all borrowing owners drop before it.
     let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(args.native_lib.as_ref().context("--native-lib required")?)? });
-    let programs = library.programs()?.with_manifest(&args.manifest)?;
+    let opened = super::kv_programs::open(&library, &args.manifest, super::kv_programs::formats(args.kv_cache, None)?)?;
     let prefill = args.prefill()?;
     cuteafd_bench::context::ResolvedSettings::prefill(prefill).publish();
     let rows = usize::try_from(prefill.span_rows)?;
@@ -1176,9 +1176,9 @@ fn native(args: &GoldenArgs, checkpoint: &cuteafd_loader::plan::Checkpoint,
     ensure!(args.device >= 0 && args.split_device.is_none_or(|peer| peer >= 0 && peer != args.device),
         "Kimi golden devices must name distinct physical owners");
     let super::startup::Loaded { engine, admission_free, admitted_bytes, ownership, .. } = match args.split_device {
-        Some(peer) => load_target(args, &library, &programs, checkpoint, full, cfg,
+        Some(peer) => load_target(args, &library, &opened, checkpoint, full, cfg,
             [args.device, peer], prefill, graphs, verify.unwrap_or(if args.wide_batch { 8 } else { 0 }))?,
-        None => load_target(args, &library, &programs, checkpoint, full, cfg,
+        None => load_target(args, &library, &opened, checkpoint, full, cfg,
             [args.device], prefill, graphs, verify.unwrap_or(if args.wide_batch { 8 } else { 0 }))?,
     };
     let devices = std::iter::once(args.device).chain(args.split_device).collect::<Vec<_>>();
@@ -1856,7 +1856,9 @@ mod tests {
         let rows = 4096;
         let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", 96 << 30);
         let names = programs.iter().filter_map(|p| p["name"].as_str()).collect::<Vec<_>>();
-        let selected = cuteafd_loader::placement::ProgramSet::from_names(&["kimik3"], names);
+        use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
+        let selected = KvFormats::new(cuteafd_core::MlaKvLayout::Bf16, DraftKv::Absent)?.launch_programs(
+            cuteafd_loader::placement::ProgramSet::from_names(&["kimik3"], names));
         let mut fixed = exchange_demands(rows, false)?;
         for rank in 0..2 {
             let code = cuteafd_loader::placement::inventory::loaded_code_allowance("kimik3", "exl3", true,

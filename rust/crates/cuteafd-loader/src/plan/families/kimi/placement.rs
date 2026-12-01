@@ -166,6 +166,34 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             report.refuse_placement(format!("Kimi packed global inventory refused: {error:#}"), "Check checkpoint global geometry."); return memory;
         }
     };
+    // The one choice of KV records: the drafter's checkpoint (read above) says which kind it is.
+    let formats = match (|| -> anyhow::Result<_> {
+        use crate::families::kimi_k3::records::{DraftKv, KvFormats};
+        let draft = match &opts.kimi_drafter_snapshot {
+            None => DraftKv::Absent,
+            Some(snapshot) => {
+                let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
+                if crate::families::glm5::draft_representation::is_dspark(&raw) { DraftKv::Block } else {
+                    // Refuses a checkpoint that is neither kind.
+                    crate::formats::dflash::MlaDflashConfig::from_json(&raw)?;
+                    DraftKv::Mla(opts.kimi_mla_draft_kv)
+                }
+            }
+        };
+        let formats = KvFormats::new(opts.mla_kv, draft)?;
+        match &manifest {
+            Some(manifest) => formats.require_installed(manifest)?,
+            None => anyhow::ensure!(!formats.is_integer(), "Kimi integer KV records need the installed PROGRAMS.json"),
+        }
+        Ok(formats)
+    })() {
+        Ok(formats) => formats,
+        Err(error) => {
+            report.refuse_placement(format!("Kimi KV programs refused: {error:#}"),
+                "Use a build that exports these records' Kimi programs, or BF16 or FP8 KV records.");
+            return memory;
+        }
+    };
     for gpu in 0..gpus as u8 {
         fixed.push(globals[usize::from(gpu)].demand().expect("validated global extent"));
         fixed.push(Demand::new(gpu, Category::Kv, format!("KDA FP32 state + BF16 conv, {slots} slots, {} heads", cfg.kda_heads / gpus), state, Basis::Formula));
@@ -205,8 +233,8 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             let families = program_families(cfg.dsa.is_some(), !model.core.projections.is_empty());
             let native_manifest = input.programs_manifest(path)?;
             let native = model.core.native_programs(unit, gpus, Some(&native_manifest))?;
-            let mut programs = crate::families::kimi_k3::records::launch_programs(
-                ProgramSet::from_manifest(manifest, families));
+            let mut programs = formats.charged_programs(ProgramSet::from_manifest(manifest, families),
+                model.core.has_split_core());
             programs.names.extend(native.programs);
             programs.names.sort();
             programs.names.dedup();
@@ -323,6 +351,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                 usize::try_from(context)?,slots.checked_mul(usize::try_from(context)?).context("draft pool overflow")?,
                 draft_sms,0,opts.kimi_mla_draft_kv)?.with_context_split(opts.tp2_dflash)?)
         };
+        anyhow::ensure!(layout.draft_kv() == formats.draft(), "Kimi drafter layout differs from the launch's KV records");
         match &layout {
             DraftLayout::Block(local)=>{ local.validate_projection_programs(manifest.as_ref().context("block dSpark requires installed projection inventory")?)?; }
             DraftLayout::BlockTp2 { ranks,.. }=>{ for local in ranks.iter() {
