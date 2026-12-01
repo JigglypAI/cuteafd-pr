@@ -1847,7 +1847,7 @@ if "--resolve-settings-only" in args:
         # The launcher's early record check, like the Rust resolver: GLM 5.3 and ML4 serve fp8
         # (MlaKvLayout::glm), GLM Flash also bf16, i8 and i4 (MlaKvLayout::glm_flash), Kimi also
         # bf16 and integer records on qualified setups (MlaKvLayout::kimi + KvFormats::require_qualified_setup),
-        # Hy4-flash serves fp8, bf16, fp8/bf16 and the 4 qualified integer pairs (HY4_FLASH_K2_MLA_KV_SERVING),
+        # Hy4-flash serves matched fp8/fp8, bf16/bf16, and the 4 qualified integer pairs (HY4_FLASH_K2_MLA_KV_SERVING),
         # and Hy4 serves fp8, bf16 and integer records on qualified setups (HY4_K2_MLA_KV_SERVING);
         # every other record is refused unless the fixture says this build serves its K2 lane.
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-kv-check.config:ro"))
@@ -1915,20 +1915,68 @@ if "--resolve-settings-only" in args:
             mla_int = mla in ("i8", "i8:i8", "i4", "i4:i8")
             swa_int = swa == "i8"
             if swa == "fp8" and mla != "fp8":
-                print(f"Error: hy4_flash SWA_KV_CACHE=fp8 is only the MLA layers' own FP8 record", file=sys.stderr)
+                print("Error: hy4_flash SWA_KV_CACHE=fp8 is only the MLA layers' own FP8 record", file=sys.stderr)
                 sys.exit(2)
             if mla_int != swa_int:
-                print(f"Error: hy4_flash integer KV requires integer records on both MLA and SWA layers", file=sys.stderr)
+                print("Error: hy4_flash integer KV requires integer records on both MLA and SWA layers", file=sys.stderr)
                 sys.exit(2)
-            if (mla_int or swa_int) and named.get("RTX_GPUS") == "2" and named.get("ATTENTION_PLACEMENT") == "heads":
-                print("Error: hy4_flash integer KV is not qualified with 2-GPU ATTENTION_PLACEMENT=heads", file=sys.stderr)
+            if (not mla_int and not swa_int) and swa != mla:
+                print("Error: hy4_flash non-integer sliding-window layers must match MLA_KV_CACHE", file=sys.stderr)
                 sys.exit(2)
+            rtx = int(named.get("RTX_GPUS", "1"))
+            att = named.get("ATTENTION_PLACEMENT", "auto")
+            spec = args[args.index("--speculator") + 1] if "--speculator" in args else "off"
+            tp2 = named.get("TP2_DFLASH", "on" if rtx == 2 and spec == "dfly2" else "off")
+            raw_rows = named.get("DECODE_ROWS", "auto")
+            drows = 64 if raw_rows in ("", "auto") else int(raw_rows)
+            conc = int(named.get("CONCURRENCY", "16"))
+            if rtx == 1 and att in ("context", "layers"):
+                print(f"Error: Hy4-flash attention placement refused: {att} requires two coordinator GPUs with peer access", file=sys.stderr)
+                sys.exit(2)
+            if drows > 64:
+                print(f"Error: --decode-rows {drows} exceeds hy4_flash program capacity 64", file=sys.stderr)
+                sys.exit(2)
+            if drows < conc:
+                print(f"Error: --decode-rows {drows} is smaller than lane member count {conc}", file=sys.stderr)
+                sys.exit(2)
+            if spec == "dfly2" and checkpoint.get("dfly_num_hidden_layers") != 5:
+                print("Error: Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json", file=sys.stderr)
+                sys.exit(2)
+            if mla_int or swa_int:
+                if rtx == 2 and att in ("heads", "layers"):
+                    print(f"Error: hy4_flash integer KV is not qualified with 2-GPU ATTENTION_PLACEMENT={att}", file=sys.stderr)
+                    sys.exit(2)
+                if rtx == 2 and spec == "dfly2" and tp2 == "off":
+                    print(f"Error: hy4_flash 2-GPU integer KV (MLA_KV_CACHE={mla}, SWA_KV_CACHE={swa}) with DFly2 does not support TP2_DFLASH=off", file=sys.stderr)
+                    sys.exit(2)
+                if os.environ.get("STUB_HY4F_MISSING_PROGRAMS"):
+                    print(f"Error: this build has no Hy4-flash programs for the selected KV records: missing hy4f_mla_dsa_decode_{mla.replace(':', '_')}", file=sys.stderr)
+                    sys.exit(2)
+                if os.environ.get("STUB_HY4F_MISSING_DRAFT_PROGRAMS") and spec == "dfly2":
+                    pfx = "hy4f2" if (rtx == 2 and tp2 == "on") else "hy4f"
+                    print(f"Error: this build has no Hy4-flash programs for the selected KV records: missing {pfx}_draft_attention_{mla.replace(':', '_')}", file=sys.stderr)
+                    sys.exit(2)
         mla = named.get("MLA_KV_CACHE", "")
         if family == "hy4" and mla not in ("", "fp8", "bf16"):
             rtx = int(named.get("RTX_GPUS", "1"))
             att = named.get("ATTENTION_PLACEMENT", "auto")
             spec = args[args.index("--speculator") + 1] if "--speculator" in args else "off"
             tp2 = named.get("TP2_DFLASH", "on" if rtx == 2 and spec == "dfly2" else "off")
+            raw_rows = named.get("DECODE_ROWS", "auto")
+            drows = 64 if raw_rows in ("", "auto") else int(raw_rows)
+            conc = int(named.get("CONCURRENCY", "16"))
+            if rtx == 1 and att in ("context", "layers"):
+                print(f"Error: Hy4 attention placement refused: {att} requires two coordinator GPUs with peer access", file=sys.stderr)
+                sys.exit(2)
+            if drows > 64:
+                print(f"Error: --decode-rows {drows} exceeds hy4 program capacity 64", file=sys.stderr)
+                sys.exit(2)
+            if drows < conc:
+                print(f"Error: --decode-rows {drows} is smaller than lane member count {conc}", file=sys.stderr)
+                sys.exit(2)
+            if spec == "dfly2" and checkpoint.get("dfly_num_hidden_layers") != 5:
+                print("Error: Hy4 SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json", file=sys.stderr)
+                sys.exit(2)
             if rtx == 2 and att in ("heads", "layers"):
                 print(f"Error: Hy4 2-GPU integer MLA_KV_CACHE={mla} does not support ATTENTION_PLACEMENT={att}", file=sys.stderr)
                 sys.exit(2)
@@ -1937,6 +1985,10 @@ if "--resolve-settings-only" in args:
                 sys.exit(2)
             if os.environ.get("STUB_HY4_MISSING_PROGRAMS"):
                 print(f"Error: this build has no Hy4 programs for the selected KV records: missing hy4_mla_dsa_decode_{mla.replace(':', '_')}", file=sys.stderr)
+                sys.exit(2)
+            if os.environ.get("STUB_HY4_MISSING_DRAFT_PROGRAMS") and spec == "dfly2":
+                pfx = "hy42" if (rtx == 2 and tp2 == "on") else "hy4"
+                print(f"Error: this build has no Hy4 programs for the selected KV records: missing {pfx}_draft_attention_{mla.replace(':', '_')}", file=sys.stderr)
                 sys.exit(2)
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
@@ -4696,7 +4748,6 @@ def _kv_lane_launch(tmp_path, family, keys, **kwargs):
     ("hy4_flash", "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", "bf16", False),
     # Kimi, Hy4, and Hy4-flash all serve their qualified integer records directly without STUB_K2_KERNELS.
     ("hy4", "MLA_KV_CACHE=i4:i8\n", "i4:i8", True),
-    ("hy4_flash", "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", "fp8", True),
     ("hy4_flash", "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "i8", True),
     ("hy4_flash", "MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=i8\n", "i8:i8", True),
     ("hy4_flash", "MLA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n", "i4", True),
@@ -5055,9 +5106,6 @@ def test_kimi_fp8_and_bf16_keep_all_four_setups_working(tmp_path, kv, card, extr
     ("", 2, "context", "fp8", "fp8"),
     ("", 2, "heads", "fp8", "fp8"),
     ("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", 2, "heads", "bf16", "bf16"),
-    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", 1, "heads", "fp8", "bf16"),
-    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", 2, "context", "fp8", "bf16"),
-    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", 2, "heads", "fp8", "bf16"),
     ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", 1, "auto", "i8", "i8"),
     ("MLA_KV_CACHE=i8:bf16\nSWA_KV_CACHE=i8\n", 1, "heads", "i8", "i8"),
     ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", 2, "auto", "i8", "i8"),
@@ -5070,8 +5118,8 @@ def test_kimi_fp8_and_bf16_keep_all_four_setups_working(tmp_path, kv, card, extr
     ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\n", 2, "context", "i4:i8", "i8"),
 ])
 def test_hy4_flash_accepted_kv_pairs_and_placements_reach_plan_and_serve(tmp_path, keys, rtx, placement, exp_mla, exp_swa):
-    """All 7 allowed Hy4-flash KV pairs (including fp8/bf16 and 4 qualified integer pairs) reach
-    both plan and serve on qualified placements without STUB_K2_KERNELS."""
+    """All 6 allowed Hy4-flash KV pairs (matched fp8/fp8, bf16/bf16, and 4 qualified integer pairs)
+    reach both plan and serve on qualified placements without STUB_K2_KERNELS."""
     config, model, _ = _KV_LANES["hy4_flash"]
     base = (f"SPARK_COUNT=0\nRTX_GPUS={rtx}\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
             f"CORE_VIEW=original\nATTENTION_PLACEMENT={placement}\n")
@@ -5098,7 +5146,9 @@ def test_hy4_flash_accepted_kv_pairs_and_placements_reach_plan_and_serve(tmp_pat
     ("MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
     ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
     ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
-    # Refusal B: untested mixed integer/non-integer pairs, fp8 SWA without fp8 MLA, SWA=i4.
+    # Refusal B: unqualified mixed float (fp8/bf16), mixed integer/non-integer pairs, fp8 SWA without fp8 MLA, SWA=i4.
+    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", 1, "auto", "non-integer sliding-window layers must match"),
+    ("SWA_KV_CACHE=bf16\n", 2, "context", "non-integer sliding-window layers must match"),
     ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=bf16\n", 1, "auto", "requires integer records on both MLA and SWA layers"),
     ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=bf16\n", 2, "context", "requires integer records on both MLA and SWA layers"),
     ("MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=bf16\n", 2, "context", "requires integer records on both MLA and SWA layers"),
@@ -5118,8 +5168,8 @@ def test_hy4_flash_accepted_kv_pairs_and_placements_reach_plan_and_serve(tmp_pat
     ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=i4\n", 2, "context", "is not a hy4_flash KV cache format"),
 ])
 def test_hy4_flash_refused_kv_pairs_and_2gpu_heads_stop_nothing_under_restart(tmp_path, keys, rtx, placement, refusal):
-    """Refusal A (2-GPU heads with integer KV) and Refusal B (untested mixed integer pairs, SWA=i4,
-    non-fp8 MLA with fp8 SWA) fail closed in the launcher BEFORE --restart stops any container."""
+    """Refusal A (2-GPU heads with integer KV) and Refusal B (unqualified fp8/bf16, mixed integer
+    pairs, SWA=i4, non-fp8 MLA with fp8 SWA) fail closed BEFORE --restart stops any container."""
     config, model, _ = _KV_LANES["hy4_flash"]
     base = (f"SPARK_COUNT=0\nRTX_GPUS={rtx}\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
             f"CORE_VIEW=original\nATTENTION_PLACEMENT={placement}\n")
@@ -5137,6 +5187,125 @@ def test_hy4_flash_refused_kv_pairs_and_2gpu_heads_stop_nothing_under_restart(tm
         assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
         assert not ("cuteafd plan" in line and "--deployment" in line), line
         assert "serve-hy4f --snapshot" not in line, line
+
+
+@pytest.mark.parametrize("keys, spec, refusal", [
+    ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nTP2_DFLASH=off\n", "dfly2", "TP2_DFLASH=off"),
+    ("MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=i8\nTP2_DFLASH=off\n", "auto", "TP2_DFLASH=off"),
+    ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=i8\nTP2_DFLASH=off\n", "dfly2", "TP2_DFLASH=off"),
+    ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\nTP2_DFLASH=off\n", "auto", "TP2_DFLASH=off"),
+])
+def test_hy4_flash_2gpu_integer_kv_tp2_dflash_off_stops_nothing_under_restart(tmp_path, keys, spec, refusal):
+    """2-GPU Hy4-flash integer KV with active DFly2 + TP2_DFLASH=off fails closed BEFORE --restart
+    stops any running container; matched fp8/bf16 with TP2_DFLASH=off and SPECULATOR=off stay allowed."""
+    config = {"model_type": "hy_v4_flash", "num_hidden_layers": 42,
+              "mlp_layer_types": ["dense"] + ["sparse"] * 41, "dfly_num_hidden_layers": 5}
+    base = (f"SPARK_COUNT=0\nRTX_GPUS=2\nEXPERT_BACKEND=local\nSPECULATOR={spec}\nVISION=off\nAUDIO=off\n"
+            "CORE_VIEW=original\nATTENTION_PLACEMENT=context\n")
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30, "encoder": None,
+               "encoder_plan_hash": "ab" * 32, "spark_ranks": 0}
+    result = _family_launch_result(tmp_path, config, "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC", base + keys,
+                                   physical_gpus=(0, 1), extra_args=("--wip", "kv"), encoder_plan=planned,
+                                   deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1},
+                                   restart=True)
+    assert result.returncode == 2, result.stderr
+    assert refusal in result.stderr and "nothing was stopped" in result.stderr, result.stderr
+    for line in result.stderr.splitlines():
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not ("cuteafd plan" in line and "--deployment" in line), line
+        assert "serve-hy4f --snapshot" not in line, line
+
+
+@pytest.mark.parametrize("kv, swa", [("fp8", "fp8"), ("bf16", "bf16")])
+def test_hy4_flash_fp8_and_bf16_keep_allowing_tp2_dflash_off(tmp_path, kv, swa):
+    """Matched fp8/fp8 and bf16/bf16 on 2x RTX with DFly2 + TP2_DFLASH=off stay accepted unchanged."""
+    config = {"model_type": "hy_v4_flash", "num_hidden_layers": 42,
+              "mlp_layer_types": ["dense"] + ["sparse"] * 41, "dfly_num_hidden_layers": 5}
+    keys = (f"SPARK_COUNT=0\nRTX_GPUS=2\nEXPERT_BACKEND=local\nSPECULATOR=dfly2\nTP2_DFLASH=off\n"
+            f"VISION=off\nAUDIO=off\nCORE_VIEW=original\nMLA_KV_CACHE={kv}\nSWA_KV_CACHE={swa}\n")
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30, "encoder": None,
+               "encoder_plan_hash": "ab" * 32, "spark_ranks": 0}
+    result = _family_launch_result(tmp_path, config, "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC", keys,
+                                   physical_gpus=(0, 1), extra_args=("--wip", "kv"), encoder_plan=planned,
+                                   deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1})
+    assert result.returncode == 0, result.stderr
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-hy4f --snapshot" in line))
+    assert serve[serve.index("--mla-kv-cache") + 1] == kv
+    assert serve[serve.index("--swa-kv-cache") + 1] == swa
+    assert serve[serve.index("--tp2-dflash") + 1] == "false"
+
+
+@pytest.mark.parametrize("family, rtx, keys, with_dfly, extra_env, needle", [
+    # Single-GPU ATTENTION_PLACEMENT=context refused pre-stop (integer KV via --resolve-settings-only + fp8).
+    ("hy4_flash", 1, "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nATTENTION_PLACEMENT=context\nSPECULATOR=off\n", False, None, "requires two coordinator GPUs"),
+    ("hy4_flash", 1, "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\nATTENTION_PLACEMENT=context\nSPECULATOR=off\n", False, None, "ATTENTION_PLACEMENT=context"),
+    ("hy4", 1, "MLA_KV_CACHE=i8\nATTENTION_PLACEMENT=context\nSPECULATOR=off\n", False, None, "requires two coordinator GPUs"),
+    ("hy4", 1, "MLA_KV_CACHE=fp8\nATTENTION_PLACEMENT=context\nSPECULATOR=off\n", False, None, "ATTENTION_PLACEMENT=context"),
+    # Excessive DECODE_ROWS refused pre-stop (integer KV via --resolve-settings-only + fp8).
+    ("hy4_flash", 2, "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nDECODE_ROWS=128\nSPECULATOR=off\n", False, None, "128"),
+    ("hy4_flash", 2, "MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\nDECODE_ROWS=8\nCONCURRENCY=16\nSPECULATOR=off\n", False, None, "lane member count"),
+    ("hy4_flash", 2, "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\nDECODE_ROWS=128\nSPECULATOR=off\n", False, None, "DECODE_ROWS=128"),
+    ("hy4", 2, "MLA_KV_CACHE=i8\nDECODE_ROWS=128\nSPECULATOR=off\n", False, None, "128"),
+    ("hy4", 2, "MLA_KV_CACHE=i4:i8\nDECODE_ROWS=8\nCONCURRENCY=16\nSPECULATOR=off\n", False, None, "lane member count"),
+    ("hy4", 2, "MLA_KV_CACHE=fp8\nDECODE_ROWS=128\nSPECULATOR=off\n", False, None, "DECODE_ROWS=128"),
+    # Active SPECULATOR=dfly2 refuses missing bundled DFly2 or missing drafter programs pre-stop.
+    ("hy4_flash", 2, "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nSPECULATOR=dfly2\n", False, None, "bundled DFly2"),
+    ("hy4_flash", 2, "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\nSPECULATOR=dfly2\n", False, None, "bundled DFly2"),
+    ("hy4_flash", 2, "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nSPECULATOR=dfly2\n", True, {"STUB_HY4F_MISSING_DRAFT_PROGRAMS": "1"}, "hy4f2_draft_attention_i8"),
+    ("hy4", 2, "MLA_KV_CACHE=i8\nSPECULATOR=dfly2\n", False, None, "bundled DFly2"),
+    ("hy4", 2, "MLA_KV_CACHE=fp8\nSPECULATOR=dfly2\n", False, None, "bundled DFly2"),
+    ("hy4", 2, "MLA_KV_CACHE=i8\nSPECULATOR=dfly2\n", True, {"STUB_HY4_MISSING_DRAFT_PROGRAMS": "1"}, "hy42_draft_attention_i8"),
+])
+def test_hy4_and_hy4_flash_pre_stop_settings_refusals_stop_nothing_under_restart(
+    tmp_path, family, rtx, keys, with_dfly, extra_env, needle
+):
+    """Single-GPU ATTENTION_PLACEMENT=context, excessive/invalid DECODE_ROWS, and missing bundled
+    DFly2 config or drafter programs all exit non-zero BEFORE --restart stops any container."""
+    base_cfg, model, _ = _KV_LANES[family]
+    config = dict(base_cfg)
+    if with_dfly:
+        config["dfly_num_hidden_layers"] = 5
+    full = (f"SPARK_COUNT=0\nRTX_GPUS={rtx}\nEXPERT_BACKEND=local\nVISION=off\nAUDIO=off\n"
+            f"CORE_VIEW=original\n{keys}")
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30, "encoder": None,
+               "encoder_plan_hash": "ab" * 32, "spark_ranks": 0}
+    result = _family_launch_result(
+        tmp_path, config, model, full, physical_gpus=(0,) if rtx == 1 else (0, 1),
+        extra_args=("--wip", "kv"), encoder_plan=planned,
+        deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1},
+        restart=True, extra_env=extra_env,
+    )
+    assert result.returncode == 2, result.stderr
+    assert needle in result.stderr and "nothing was stopped" in result.stderr, result.stderr
+    for line in result.stderr.splitlines():
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
+        assert not ("cuteafd plan" in line and "--deployment" in line), line
+        assert "serve-hy4 --snapshot" not in line and "serve-hy4f --snapshot" not in line, line
+
+
+@pytest.mark.parametrize("family, kv_keys, missing_env", [
+    ("hy4_flash", "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", {"STUB_HY4F_MISSING_DRAFT_PROGRAMS": "1"}),
+    ("hy4", "MLA_KV_CACHE=i8\n", {"STUB_HY4_MISSING_DRAFT_PROGRAMS": "1"}),
+])
+def test_hy4_and_hy4_flash_speculator_off_succeeds_without_drafter_package_or_programs(
+    tmp_path, family, kv_keys, missing_env
+):
+    """When SPECULATOR=off, integer KV succeeds without bundled DFly2 config or drafter programs."""
+    config, model, _ = _KV_LANES[family]
+    assert "dfly_num_hidden_layers" not in config
+    keys = (f"SPARK_COUNT=0\nRTX_GPUS=2\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+            f"CORE_VIEW=original\n{kv_keys}")
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30, "encoder": None,
+               "encoder_plan_hash": "ab" * 32, "spark_ranks": 0}
+    result = _family_launch_result(
+        tmp_path, config, model, keys, physical_gpus=(0, 1), extra_args=("--wip", "kv"),
+        encoder_plan=planned, deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1},
+        extra_env=missing_env,
+    )
+    assert result.returncode == 0, result.stderr
+    early = shlex.split(next(line for line in result.stderr.splitlines() if "/run/cuteafd-kv-check.config" in line))
+    assert early[early.index("--speculator") + 1] == "off", early
 
 
 @pytest.mark.parametrize("speculator, exp_flag", [("auto", "dfly2"), ("dfly2", "dfly2"), ("off", "off")])

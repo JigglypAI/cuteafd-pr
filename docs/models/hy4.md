@@ -65,9 +65,9 @@ The [MC comparison](../../scripts/bench/release-smoke-v7-mc-compact.json) runs
 layout as the K8 base. Cards and quality comparisons are pending Release smoke.
 
 See [Hy4 Serving](../options.md#hy4-serving) for accepted launch keys, KV
-defaults (`MLA_KV_CACHE=fp8`, `bf16` opt-in), `DECODE_ROWS` (fixed 64),
-`EMBEDDING=gpu`, `EXPERT_USAGE=on`, `PREFILL_PACKING=unrestricted`, and
-rank-local CUDA graph reserve controls.
+defaults (`MLA_KV_CACHE=fp8`, opt-in `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`),
+`DECODE_ROWS` (fixed 64), `EMBEDDING=gpu`, `EXPERT_USAGE=on`,
+`PREFILL_PACKING=unrestricted`, and rank-local CUDA graph reserve controls.
 
 ## Changelog
 

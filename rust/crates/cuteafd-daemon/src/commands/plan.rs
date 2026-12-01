@@ -290,47 +290,113 @@ fn check_kimi_record(args: &PlanArgs, snapshot: &std::path::Path, family_config:
     Ok(())
 }
 
-/// What a Hy4-flash launch with an integer record needs whatever its memory: a qualified
-/// placement (no 2-GPU `ATTENTION_PLACEMENT=heads`) and all of its integer programs in
-/// `PROGRAMS.json` (including DFly2 drafter programs iff drafter is ON, never when OFF).
-/// run-family.sh checks this (settings only) before it stops anything.
-fn check_hy4_flash_record(formats: cuteafd_loader::families::hy4_flash::records::KvFormats, gpus: usize,
-    attention: &str, draft_tp: Option<usize>, manifest: Option<&std::path::Path>) -> Result<()> {
-    if !formats.has_int() { return Ok(()); }
-    let resolved_attention = match cuteafd_loader::placement::attention::parse(attention)
-        .map_err(|reason| anyhow::anyhow!("ATTENTION_PLACEMENT={attention}: {reason}"))? {
-        Some(mode) => mode,
-        None => if gpus == 2 {
-            cuteafd_loader::placement::AttentionPlacement::Context
-        } else {
-            cuteafd_loader::placement::AttentionPlacement::Heads
-        },
+/// What a Hy4-flash launch needs whatever its memory: valid GPU count, serve placement (no
+/// single-GPU `context`/`layers`, no 2-GPU `heads`/`layers` with integer KV), decode width
+/// within compiled capacity, bundled DFly2 config when active (never checked when
+/// `SPECULATOR=off`), no 2-GPU DFly2 `TP2_DFLASH=off` with integer KV, and all of its integer
+/// target + active DFly2 programs in `PROGRAMS.json`. `run-family.sh` checks this
+/// (`--resolve-settings-only`) before stopping any running service.
+fn check_hy4_flash_record(
+    args: &PlanArgs,
+    cfg: &std::collections::BTreeMap<String, String>,
+    checkpoint_config: &serde_json::Value,
+) -> Result<()> {
+    let formats = cuteafd_loader::families::hy4_flash::records::KvFormats {
+        dsa: args.kv.mla,
+        swa: args.kv.hy4_swa.unwrap_or(args.kv.mla),
     };
-    formats.check_attention_placement(gpus, resolved_attention)?;
-    let path = manifest.unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+    formats.validate()?;
+    let gpus = args.rtx;
+    anyhow::ensure!(
+        matches!(gpus, 1 | 2),
+        "Hy4-flash needs one or two coordinator GPUs, not {gpus}"
+    );
+    let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement)
+        .map_err(|reason| anyhow::anyhow!("ATTENTION_PLACEMENT: {reason}"))?;
+    let attention = cuteafd_loader::placement::families::hy4_flash::HY4_FLASH
+        .check_attention(requested, gpus, gpus == 2)
+        .map_err(|error| anyhow::anyhow!("Hy4-flash attention placement refused: {error}"))?;
+    let dfly2 = args.speculator == "dfly2";
+    if dfly2 {
+        anyhow::ensure!(
+            cuteafd_loader::families::hy4_flash::Hy4DflyConfig::bundled(checkpoint_config),
+            "Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json"
+        );
+        if let Ok(text) = cuteafd_loader::families::hy4_flash::Hy4FlashConfig::from_hf(checkpoint_config) {
+            let dfly = cuteafd_loader::families::hy4_flash::Hy4DflyConfig::from_hf(
+                checkpoint_config,
+                &text,
+            )?
+            .context("Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 config")?;
+            dfly.validate_serving(checkpoint_config, &text)?;
+        }
+    }
+    cuteafd_loader::plan::resolve_decode_rows(
+        "hy4_flash",
+        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+            requested: args.decode_rows.as_option(),
+            concurrency: args.concurrency,
+            decode_lanes: 1,
+            rtx_gpus: gpus,
+            draft_length: if dfly2 { args.draft_length } else { Some(0) },
+        },
+    )?;
+    let tp2_dflash = if let Some(explicit) = args.tp2_dflash {
+        explicit
+    } else {
+        match cfg.get("TP2_DFLASH").map(String::as_str) {
+            None | Some("") => gpus == 2 && dfly2,
+            Some("on") => true,
+            Some("off") => false,
+            Some(_) => anyhow::bail!("TP2_DFLASH must be on or off"),
+        }
+    };
+    if tp2_dflash && (!dfly2 || gpus != 2) {
+        anyhow::bail!("Hy4-flash TP2_DFLASH requires two coordinator GPUs and DFly2");
+    }
+    if !formats.has_int() {
+        return Ok(());
+    }
+    formats.check_attention_placement(gpus, attention)?;
+    if gpus == 2 && attention == cuteafd_loader::placement::AttentionPlacement::Layers {
+        use cuteafd_core::PhysicalKvLayout;
+        anyhow::bail!(
+            "hy4_flash 2-GPU integer KV (MLA_KV_CACHE={}, SWA_KV_CACHE={}) does not support \
+             ATTENTION_PLACEMENT=layers; use ATTENTION_PLACEMENT=auto or context (ContextSplit), or fp8/bf16 KV",
+            formats.dsa,
+            formats.swa.format().content
+        );
+    }
+    formats.check_tp2_dflash(gpus, dfly2, tp2_dflash)?;
+    let context_split = gpus == 2 && attention == cuteafd_loader::placement::AttentionPlacement::Context;
     let scope = cuteafd_loader::families::hy4_records::RecordScope {
         gpus,
-        context_split: gpus == 2 && resolved_attention == cuteafd_loader::placement::AttentionPlacement::Context,
-        draft_tp,
+        context_split,
+        draft_tp: dfly2.then_some(if tp2_dflash { 2 } else { 1 }),
     };
     let programs = cuteafd_loader::families::hy4_flash::records::record_programs(formats, scope);
-    cuteafd_loader::families::hy4_records::require_installed("Hy4-flash", Some(path), &programs)?;
+    let default_manifest = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
+    let manifest = args
+        .workspace_manifest
+        .as_deref()
+        .or_else(|| default_manifest.is_file().then_some(default_manifest));
+    cuteafd_loader::families::hy4_records::require_installed("Hy4-flash", manifest, &programs)
+        .with_context(|| format!("Hy4-flash {}/{} records need their programs", formats.dsa, formats.swa))?;
     Ok(())
 }
 
-/// What a Hy4 launch with an integer MLA KV record (`i8`, `i8:i8`, `i4`, `i4:i8`) needs whatever
-/// its memory: a qualified launch regime (1x RTX whole, or 2x RTX ContextSplit without
-/// `TP2_DFLASH=off`) and all of its target + DFly2 record programs in `PROGRAMS.json`.
-/// `run-family.sh` checks this (`--resolve-settings-only`) before stopping any running service.
+/// What a Hy4 launch needs whatever its memory: valid GPU count, serve placement (no single-GPU
+/// `context`/`layers`, and for integer KV only 1x RTX whole or 2x RTX ContextSplit without
+/// `TP2_DFLASH=off`), decode width within compiled capacity, bundled DFly2 config when active
+/// (never checked when `SPECULATOR=off`), and all of its target + active DFly2 record programs
+/// in `PROGRAMS.json`. `run-family.sh` checks this (`--resolve-settings-only`) before stopping
+/// any running service.
 fn check_hy4_record(
     args: &PlanArgs,
     cfg: &std::collections::BTreeMap<String, String>,
     checkpoint_config: &serde_json::Value,
 ) -> Result<()> {
     let record = args.kv.mla;
-    if record.int().is_none() {
-        return Ok(());
-    }
     let gpus = args.rtx;
     anyhow::ensure!(
         matches!(gpus, 1 | 2),
@@ -358,6 +424,16 @@ fn check_hy4_record(
             cuteafd_loader::families::hy4::draft::validate_serving(checkpoint_config, &text, &dfly)?;
         }
     }
+    cuteafd_loader::plan::resolve_decode_rows(
+        "hy4",
+        cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+            requested: args.decode_rows.as_option(),
+            concurrency: args.concurrency,
+            decode_lanes: 1,
+            rtx_gpus: gpus,
+            draft_length: if dfly2 { args.draft_length } else { Some(0) },
+        },
+    )?;
     let tp2_dflash = if let Some(explicit) = args.tp2_dflash {
         explicit
     } else {
@@ -370,6 +446,9 @@ fn check_hy4_record(
     };
     if tp2_dflash && (!dfly2 || gpus != 2) {
         anyhow::bail!("Hy4 TP2_DFLASH requires two coordinator GPUs and DFly2");
+    }
+    if record.int().is_none() {
+        return Ok(());
     }
     cuteafd_loader::families::hy4::admission::validate_kv_launch(
         record, gpus, attention, dfly2, tp2_dflash,
@@ -801,8 +880,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             "ernie55_flash" => fixed_kv(family, MLA_KV_CACHE, set.mla.map(|f| cuteafd_core::MlaKvLayout::resolve(f)
                 .and_then(cuteafd_core::MlaKvLayout::float)).transpose()?,
                 cuteafd_core::MlaKvLayout::Fp8)?,
-            // Kimi K3 / K3.1 and Hy4 serve BF16/FP8 records (FP8 default); the K1 integer
-            // records (`i8`, `i8:i8`, `i4`, `i4:i8`) are refused until this build serves that lane.
+            // Kimi K3 / K3.1 and Hy4 serve BF16/FP8 records (FP8 default) and their opt-in K1
+            // integer records (`i8`, `i8:i8`, `i4`, `i4:i8`) when their lane serving switch is on.
             "kimi_k3" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.kimi)?,
             "hy4" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.hy4)?,
             "hy4_flash" => {
@@ -1174,24 +1253,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     if args.resolve_settings_only {
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
         if family == "kimi_k3" { check_kimi_record(&args, &snapshot, &family_config, true)?; }
-        if family == "hy4_flash" {
-            let formats = cuteafd_loader::families::hy4_flash::records::KvFormats {
-                dsa: args.kv.mla,
-                swa: args.kv.hy4_swa.unwrap_or(args.kv.mla),
-            };
-            let draft_tp = (args.speculator == "dfly2").then(|| {
-                let tp2 = match args.tp2_dflash {
-                    Some(value) => value,
-                    None => match cfg.get("TP2_DFLASH").map(String::as_str) {
-                        Some("on") => true,
-                        Some("off") => false,
-                        _ => args.rtx == 2,
-                    },
-                };
-                if args.rtx == 2 && tp2 { 2 } else { 1 }
-            });
-            check_hy4_flash_record(formats, args.rtx, &args.attention_placement, draft_tp, args.workspace_manifest.as_deref())?;
-        }
+        if family == "hy4_flash" { check_hy4_flash_record(&args, &cfg, &family_config)?; }
         if family == "hy4" { check_hy4_record(&args, &cfg, &family_config)?; }
         let output = settings_only_output(family, &args, settings, &cfg, replay_explicit);
         println!("{}", serde_json::to_string(&output)?);
@@ -2639,11 +2701,12 @@ mod tests {
         }
         assert!(error("hy4", &[("MLA_KV_CACHE", "i8")], K2Serving { hy4_flash: true, ..off }).contains("needs the K2 kernels"));
         // Hy4-flash's SWA-512 ring: its own MLA record once served (latent SWA_KV_CACHE, RoPE key
-        // MLA_KV_CACHE's); integer KV requires integer records on both MLA and SWA layers (only the
-        // 4 GPU-qualified integer pairs); non-integer BF16/FP8 pairs (including fp8/bf16) stay allowed.
+        // MLA_KV_CACHE's); non-integer pairs must match (fp8/fp8, bf16/bf16; fp8/bf16 is refused);
+        // integer KV requires integer records on both MLA and SWA layers (only the 4 GPU-qualified
+        // integer pairs).
         for (mla, swa, layouts) in [
             ("fp8", "fp8", (Mla::Fp8, Mla::Fp8)), ("bf16", "bf16", (Mla::Bf16, Mla::Bf16)),
-            ("fp8", "bf16", (Mla::Fp8, Mla::Bf16)), ("i8", "i8", (Mla::I8, Mla::I8)),
+            ("i8", "i8", (Mla::I8, Mla::I8)),
             ("i4", "i8", (Mla::I4, Mla::I8)), ("i4:i8", "i8", (Mla::I4RopeI8, Mla::I8RopeI8)),
             ("i8:i8", "i8", (Mla::I8RopeI8, Mla::I8RopeI8))] {
             let kv = resolved_kv_with("hy4_flash", &[("MLA_KV_CACHE", mla), ("SWA_KV_CACHE", swa)], on).unwrap().kv;
@@ -2658,6 +2721,8 @@ mod tests {
         }
         for (config, message) in [
             (&[("MLA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "i4")][..], "no i4 record"),
+            (&[("MLA_KV_CACHE", "fp8"), ("SWA_KV_CACHE", "bf16")], "non-integer sliding-window layers must match"),
+            (&[("SWA_KV_CACHE", "bf16")], "non-integer sliding-window layers must match"),
             (&[("MLA_KV_CACHE", "i8")], "only the MLA layers' own FP8"),
             (&[("MLA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "fp8")], "only the MLA layers' own FP8"),
             (&[("MLA_KV_CACHE", "i8:i8"), ("SWA_KV_CACHE", "bf16")], "no bf16:i8 layout"),
@@ -2774,11 +2839,13 @@ mod tests {
         for family in ["kimi_k3", "hy4", "glm5", "mistral_large4"] {
             assert!(refused(family, &[("MLA_KV_CACHE", "fp8:i8")]).contains("no fp8:i8 layout"), "{family}");
         }
-        // Hy4-flash serves its 4 qualified integer pairs and fp8/bf16; fp8 SWA still pairs only with fp8 MLA,
-        // and untested mixed integer/non-integer pairs fail closed.
+        // Hy4-flash serves matched fp8/fp8, bf16/bf16, and its 4 qualified integer pairs; fp8 SWA
+        // still pairs only with fp8 MLA, and unqualified mixed float (fp8/bf16) and mixed
+        // integer/non-integer pairs fail closed.
         assert!(refused("hy4_flash", &[("MLA_KV_CACHE", "bf16")]).contains("only the MLA layers' own FP8"));
-        let fp8_bf16 = resolved_kv("hy4_flash", &[("SWA_KV_CACHE", "bf16")]).unwrap();
-        assert_eq!((fp8_bf16.mla, fp8_bf16.hy4_swa), (Mla::Fp8, Some(Mla::Bf16)));
+        assert!(refused("hy4_flash", &[("SWA_KV_CACHE", "bf16")]).contains("non-integer sliding-window layers must match"));
+        assert!(refused("hy4_flash", &[("MLA_KV_CACHE", "fp8"), ("SWA_KV_CACHE", "bf16")])
+            .contains("non-integer sliding-window layers must match"));
         assert!(refused("hy4_flash", &[("SWA_KV_CACHE", "i8")]).contains("requires integer records on both MLA and SWA layers"));
         // Kimi serves FP8 (default), BF16 and the K1 integer records (`KIMI_K2_MLA_KV_SERVING`);
         // Hy4-flash serves its 4 qualified integer pairs with SWA_KV_CACHE=i8 (`HY4_FLASH_K2_MLA_KV_SERVING`);
@@ -3420,6 +3487,18 @@ mod tests {
             // Refusal 3: 2x RTX TP2_DFLASH=off + DFly2 + int KV.
             let err3 = run_check(fmt, 2, "context", "dfly2", Some("off"), Some(&manifest), &with_dfly).unwrap_err();
             assert!(err3.contains("TP2_DFLASH=off") && err3.contains(&format!("MLA_KV_CACHE={fmt}")), "{err3}");
+            // Pre-stop 1-GPU context placement and excessive DECODE_ROWS fail closed.
+            let err_1gpu_ctx = run_check(fmt, 1, "context", "off", None, Some(&manifest), &with_dfly).unwrap_err();
+            assert!(err_1gpu_ctx.contains("requires two coordinator GPUs"), "{err_1gpu_ctx}");
+            let mut wide = args(dir.path(), 0, false);
+            wide.rtx = 2;
+            wide.attention_placement = "context".into();
+            wide.speculator = "off".into();
+            wide.kv.mla = fmt;
+            wide.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting::explicit(128);
+            wide.workspace_manifest = Some(manifest.clone());
+            let err_wide = check_hy4_record(&wide, &Default::default(), &with_dfly).unwrap_err().to_string();
+            assert!(err_wide.contains("128") && err_wide.contains("64"), "{err_wide}");
         }
     }
 
@@ -3456,9 +3535,7 @@ mod tests {
             (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=fp8\n", false),
             (hy4("hy_v4_vl"), "MLA_KV_CACHE=bf16\n", false),
             (hy4("hy_v4_flash"), "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", false),
-            (hy4("hy_v4_flash"), "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", false),
             (hy4("hy_v4_flash"), "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", false),
-            (hy4("hy_v4_flash"), "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", false),
         ] {
             settings_only_kv_check(dir.path(), config, launch, refused);
         }
@@ -3472,7 +3549,6 @@ mod tests {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
         for (dsa, swa, exp_mla, exp_swa) in [
             (Fp8, Fp8, None, None),
-            (Fp8, Bf16, None, Some("bf16")),
             (Bf16, Bf16, Some("bf16"), Some("bf16")),
             (I8, I8, Some("i8"), Some("i8")),
             (I8RopeI8, I8RopeI8, Some("i8:i8"), Some("i8")),
@@ -3498,21 +3574,40 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("PROGRAMS.json");
-        let check = |formats: KvFormats, gpus: usize, attention: &str, draft_tp: Option<usize>, m: Option<&std::path::Path>| {
-            check_hy4_flash_record(formats, gpus, attention, draft_tp, m).map_err(|e| format!("{e:#}"))
+        let with_dfly = serde_json::json!({"model_type": "hy_v4_flash", "num_hidden_layers": 2,
+            "mlp_layer_types": ["dense", "sparse"], "dfly_num_hidden_layers": 5});
+        let without_dfly = serde_json::json!({"model_type": "hy_v4_flash", "num_hidden_layers": 2,
+            "mlp_layer_types": ["dense", "sparse"]});
+        let check = |formats: KvFormats, gpus: usize, attention: &str, spec: &str, tp2: Option<&str>,
+                     decode_rows: Option<u32>, m: Option<&std::path::Path>, ckpt: &serde_json::Value| {
+            let mut request = args(dir.path(), 0, false);
+            request.rtx = gpus;
+            request.attention_placement = attention.into();
+            request.speculator = spec.into();
+            request.kv.mla = formats.dsa;
+            request.kv.hy4_swa = Some(formats.swa);
+            request.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting(decode_rows);
+            request.workspace_manifest = m.map(std::path::Path::to_path_buf);
+            let mut cfg = std::collections::BTreeMap::new();
+            if let Some(v) = tp2 { cfg.insert("TP2_DFLASH".into(), v.into()); }
+            check_hy4_flash_record(&request, &cfg, ckpt).map_err(|e| format!("{e:#}"))
         };
-        // Non-integer records never read the manifest and allow 2-GPU heads.
+        // Matched non-integer records never read the manifest and allow 2-GPU heads and 2-GPU TP2_DFLASH=off.
         for formats in [
             KvFormats { dsa: Fp8, swa: Fp8 },
             KvFormats { dsa: Bf16, swa: Bf16 },
-            KvFormats { dsa: Fp8, swa: Bf16 },
         ] {
-            assert_eq!(check(formats, 1, "heads", None, Some(&manifest)), Ok(()));
-            assert_eq!(check(formats, 2, "context", Some(2), Some(&manifest)), Ok(()));
-            assert_eq!(check(formats, 2, "heads", Some(2), Some(&manifest)), Ok(()));
+            assert_eq!(check(formats, 1, "heads", "off", None, None, Some(&manifest), &without_dfly), Ok(()));
+            assert_eq!(check(formats, 2, "context", "dfly2", Some("on"), None, Some(&manifest), &with_dfly), Ok(()));
+            assert_eq!(check(formats, 2, "context", "dfly2", Some("off"), None, Some(&manifest), &with_dfly), Ok(()));
+            assert_eq!(check(formats, 2, "heads", "dfly2", Some("on"), None, Some(&manifest), &with_dfly), Ok(()));
+            assert_eq!(check(formats, 2, "heads", "dfly2", Some("off"), None, Some(&manifest), &with_dfly), Ok(()));
         }
+        // Unqualified mixed float pair (Fp8, Bf16) fails closed.
+        assert!(check(KvFormats { dsa: Fp8, swa: Bf16 }, 1, "auto", "off", None, None, Some(&manifest), &without_dfly)
+            .unwrap_err().contains("non-integer sliding-window layers must match"));
         // Missing manifest fails closed for integer records.
-        assert!(check(KvFormats { dsa: I8, swa: I8 }, 1, "auto", None, Some(&manifest))
+        assert!(check(KvFormats { dsa: I8, swa: I8 }, 1, "auto", "off", None, None, Some(&manifest), &without_dfly)
             .unwrap_err().contains("reading PROGRAMS.json"));
         // Build a target-only manifest (no DFly2 draft programs) covering all 4 qualified integer pairs.
         let mut target_programs = std::collections::BTreeMap::new();
@@ -3545,24 +3640,33 @@ mod tests {
             KvFormats { dsa: I4, swa: I8 },
             KvFormats { dsa: I4RopeI8, swa: I8RopeI8 },
         ] {
-            // Drafter OFF passes with target-only manifest (no drafter programs required).
-            assert_eq!(check(formats, 1, "auto", None, Some(&manifest)), Ok(()));
-            assert_eq!(check(formats, 1, "heads", None, Some(&manifest)), Ok(()));
-            assert_eq!(check(formats, 2, "auto", None, Some(&manifest)), Ok(()));
-            assert_eq!(check(formats, 2, "context", None, Some(&manifest)), Ok(()));
-            // Drafter ON fails closed when DFly2 programs are missing from PROGRAMS.json.
-            assert!(check(formats, 1, "auto", Some(1), Some(&manifest))
+            // Drafter OFF passes with target-only manifest and without bundled DFly2 in config.json.
+            assert_eq!(check(formats, 1, "auto", "off", None, None, Some(&manifest), &without_dfly), Ok(()));
+            assert_eq!(check(formats, 1, "heads", "off", None, None, Some(&manifest), &without_dfly), Ok(()));
+            assert_eq!(check(formats, 2, "auto", "off", None, None, Some(&manifest), &without_dfly), Ok(()));
+            assert_eq!(check(formats, 2, "context", "off", None, None, Some(&manifest), &without_dfly), Ok(()));
+            // Drafter ON fails closed when bundled DFly2 is absent OR DFly2 programs are missing.
+            assert!(check(formats, 1, "auto", "dfly2", None, None, Some(&manifest), &without_dfly)
+                .unwrap_err().contains("bundled DFly2"));
+            assert!(check(formats, 1, "auto", "dfly2", None, None, Some(&manifest), &with_dfly)
                 .unwrap_err().contains("draft_attention"));
-            assert!(check(formats, 2, "context", Some(2), Some(&manifest))
+            assert!(check(formats, 2, "context", "dfly2", Some("on"), None, Some(&manifest), &with_dfly)
                 .unwrap_err().contains("draft_attention"));
-            // Refusal A: 2-GPU heads is refused fail-closed even when every binary is installed.
-            assert!(check(formats, 2, "heads", None, Some(&manifest))
+            // Refusal A: 2-GPU heads is refused fail-closed.
+            assert!(check(formats, 2, "heads", "off", None, None, Some(&manifest), &without_dfly)
                 .unwrap_err().contains("2-GPU ATTENTION_PLACEMENT=heads"));
+            // Refusal C: 2-GPU active DFly2 with TP2_DFLASH=off is refused fail-closed.
+            assert!(check(formats, 2, "context", "dfly2", Some("off"), None, Some(&manifest), &with_dfly)
+                .unwrap_err().contains("TP2_DFLASH=off"));
+            // Pre-stop 1-GPU context placement and excessive DECODE_ROWS fail closed.
+            assert!(check(formats, 1, "context", "off", None, None, Some(&manifest), &without_dfly)
+                .unwrap_err().contains("requires two coordinator GPUs"));
+            assert!(check(formats, 2, "context", "off", None, Some(128), Some(&manifest), &without_dfly)
+                .unwrap_err().contains("128"));
         }
-        // End-to-end settings-only plan refuses Refusal A, Refusal B, and missing DFly2 programs when drafter is ON.
-        let hy4f_cfg = serde_json::json!({"model_type": "hy_v4_flash", "num_hidden_layers": 2,
-            "mlp_layer_types": ["dense", "sparse"], "dfly_num_hidden_layers": 5});
-        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&hy4f_cfg).unwrap()).unwrap();
+        // End-to-end settings-only plan refuses Refusal A, Refusal B (including fp8/bf16), Refusal C
+        // (2-GPU DFly2 + TP2_DFLASH=off), 1-GPU context, excessive DECODE_ROWS, and missing DFly2 programs.
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&with_dfly).unwrap()).unwrap();
         let run_early = |launch: &str, speculator: &str| {
             let path = dir.path().join("kv-check.config");
             std::fs::write(&path, launch).unwrap();
@@ -3582,12 +3686,14 @@ mod tests {
         ] {
             run_early(launch, "off").unwrap_or_else(|e| panic!("{launch:?}: {e}"));
         }
-        // Drafter ON (dfly2) fails closed when target-only manifest lacks DFly2 integer programs.
+        // Drafter ON (dfly2) fails closed when target-only manifest lacks DFly2 integer programs,
+        // and refuses 2-GPU TP2_DFLASH=off with active DFly2 even before checking programs.
         assert!(run_early("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nTP2_DFLASH=on\n", "dfly2")
             .unwrap_err().contains("hy4f2_draft_attention_i8"));
         assert!(run_early("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nTP2_DFLASH=off\n", "dfly2")
-            .unwrap_err().contains("hy4f_draft_attention_i4_i8"));
-        // Once DFly2 integer programs are installed in PROGRAMS.json, drafter ON passes for both TP1 and TP2.
+            .unwrap_err().contains("TP2_DFLASH=off"));
+        // Once DFly2 integer programs are installed in PROGRAMS.json, 2-GPU TP2_DFLASH=on and 1-GPU dfly2 pass,
+        // while 2-GPU DFly2 + TP2_DFLASH=off stays refused and FP8/BF16 + TP2_DFLASH=off stays accepted.
         let mut full_programs = target_programs;
         for formats in [
             KvFormats { dsa: I8, swa: I8 },
@@ -3599,9 +3705,16 @@ mod tests {
             full_programs.extend(record_programs(formats, RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) }));
         }
         std::fs::write(&manifest, to_manifest(&full_programs)).unwrap();
+        run_early("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nRTX_GPUS=1\nATTENTION_PLACEMENT=auto\n", "dfly2").unwrap();
         run_early("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nTP2_DFLASH=on\n", "dfly2").unwrap();
-        run_early("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nTP2_DFLASH=off\n", "dfly2").unwrap();
+        run_early("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nTP2_DFLASH=off\n", "dfly2").unwrap();
+        run_early("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nTP2_DFLASH=off\n", "dfly2").unwrap();
+        assert!(run_early("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nTP2_DFLASH=off\n", "dfly2")
+            .unwrap_err().contains("TP2_DFLASH=off"));
         for (launch, needle) in [
+            ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\nRTX_GPUS=1\nATTENTION_PLACEMENT=auto\n", "non-integer sliding-window layers must match"),
+            ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nRTX_GPUS=1\nATTENTION_PLACEMENT=context\n", "requires two coordinator GPUs"),
+            ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=context\nDECODE_ROWS=128\n", "128"),
             ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", "2-GPU ATTENTION_PLACEMENT=heads"),
             ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", "2-GPU ATTENTION_PLACEMENT=heads"),
             ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=bf16\nRTX_GPUS=1\nATTENTION_PLACEMENT=auto\n", "requires integer records on both MLA and SWA layers"),

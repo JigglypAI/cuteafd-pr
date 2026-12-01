@@ -1775,16 +1775,21 @@ mod tests {
             super::validate_serve_kv_launch(fmt, 2, "auto", true, true, &empty_manifest)?;
         }
 
-        // 3. Source-order check: early validation runs before tokenizer/CUDA/program loading, and
-        // both target engine and DFly2 drafter receive the same `worker_args.kv_format`.
+        // 3. Source-order check: anchored inside `run`'s function body so we locate the actual call
+        // site (not the helper declaration), proving early validation runs before tokenizer/CUDA/
+        // program loading and both target engine and DFly2 drafter receive `worker_args.kv_format`.
         let source = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
-        let validate_pos = source.find("validate_serve_kv_launch(").unwrap();
-        let encoding_pos = source.find("Hy4Encoding::from_snapshot").unwrap();
-        let native_pos = source.find("NativeLibrary::load").unwrap();
-        let measure_pos = source.find("RuntimeInventory::measure").unwrap();
+        let run_body = source
+            .split_once("pub(crate) async fn run(")
+            .expect("serve.rs must define run")
+            .1;
+        let validate_pos = run_body.find("validate_serve_kv_launch(").unwrap();
+        let encoding_pos = run_body.find("Hy4Encoding::from_snapshot").unwrap();
+        let native_pos = run_body.find("NativeLibrary::load").unwrap();
+        let measure_pos = run_body.find("RuntimeInventory::measure").unwrap();
         assert!(validate_pos < encoding_pos && encoding_pos < native_pos && native_pos < measure_pos);
-        assert!(source.contains("worker_args.kv_format"));
-        assert!(source.contains(".value(\"mla-kv-cache\", args.kv_format.label())"));
+        assert!(run_body.contains("worker_args.kv_format"));
+        assert!(run_body.contains(".value(\"mla-kv-cache\", args.kv_format.label())"));
         Ok(())
     }
 }

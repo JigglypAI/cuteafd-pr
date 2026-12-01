@@ -21,10 +21,11 @@ impl KvFormats {
 
     /// `MLA_KV_CACHE=dsa` with `SWA_KV_CACHE=swa` (`default`: the family's, not named by the
     /// launch). The ring keeps the DSA records' RoPE key. It takes `bf16` or `i8` (a window has
-    /// no `i4` record); `fp8` only as the DSA layers' own FP8 record. Until this build serves
-    /// Hy4-flash's integer records (`serving`) both kinds store one BF16 or FP8 record; once
-    /// served, integer KV requires integer records on both MLA and SWA layers (only the 4
-    /// GPU-qualified integer pairs: `i8`/`i8`, `i8:i8`/`i8`, `i4`/`i8`, `i4:i8`/`i8`).
+    /// no `i4` record); `fp8` only as the DSA layers' own FP8 record. Non-integer KV requires
+    /// strictly matched `(Fp8, Fp8)` or `(Bf16, Bf16)` records (`(Fp8, Bf16)` is unqualified and
+    /// refused). Once this build serves Hy4-flash's integer records (`serving`), integer KV
+    /// requires integer records on both MLA and SWA layers (only the 4 GPU-qualified integer
+    /// pairs: `i8`/`i8`, `i8:i8`/`i8`, `i4`/`i8`, `i4:i8`/`i8`).
     pub fn resolve(dsa: MlaKvLayout, swa: KvPrecision, default: bool, serving: bool) -> Result<Self> {
         let rope = dsa.format().rope;
         let dsa = dsa.k2_int_with("hy4_flash", serving)?;
@@ -51,6 +52,14 @@ impl KvFormats {
                  (qualified integer pairs: MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; \
                  got MLA_KV_CACHE={dsa}, SWA_KV_CACHE={swa}{})",
                 if default { " (default)" } else { "" }
+            );
+            ensure!(
+                dsa.int().is_some() && ring.int().is_some(),
+                "hy4_flash non-integer sliding-window layers must match MLA_KV_CACHE: \
+                 SWA_KV_CACHE={swa}{} and MLA_KV_CACHE={} must match \
+                 (allowed non-integer pairs: fp8/fp8, bf16/bf16)",
+                if default { " (default)" } else { "" },
+                dsa.format().content
             );
         }
         Ok(Self { dsa, swa: ring })
@@ -80,6 +89,21 @@ impl KvFormats {
             anyhow::bail!(
                 "hy4_flash integer KV (MLA_KV_CACHE={}, SWA_KV_CACHE={}) is not qualified with 2-GPU \
                  ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto/context on 2 GPUs or 1 GPU",
+                self.dsa,
+                self.swa.format().content
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuse 2-GPU integer KV when DFly2 is active with `TP2_DFLASH=off`.
+    /// Qualified 2-GPU integer KV runs with `SPECULATOR=off` or default `TP2_DFLASH=on`;
+    /// BF16/FP8 remain allowed with `TP2_DFLASH=off`.
+    pub fn check_tp2_dflash(self, gpus: usize, dfly2: bool, tp2_dflash: bool) -> Result<()> {
+        if self.has_int() && gpus == 2 && dfly2 && !tp2_dflash {
+            anyhow::bail!(
+                "hy4_flash 2-GPU integer KV (MLA_KV_CACHE={}, SWA_KV_CACHE={}) with DFly2 does not support TP2_DFLASH=off; \
+                 use default TP2_DFLASH=on (split DFly2 across both GPUs), SPECULATOR=off, or fp8/bf16 KV",
                 self.dsa,
                 self.swa.format().content
             );
@@ -168,11 +192,14 @@ pub(crate) mod tests {
     fn only_storable_dsa_and_swa_pairs_resolve() {
         use MlaKvLayout::*;
         let expected = [
-            (Bf16, Bf16), (Fp8, Bf16), (Fp8, Fp8),
+            (Bf16, Bf16), (Fp8, Fp8),
             (I8, I8), (I8RopeI8, I8RopeI8), (I4, I8), (I4RopeI8, I8RopeI8),
         ];
         let found = pairs().iter().map(|pair| (pair.dsa, pair.swa)).collect::<Vec<_>>();
         assert_eq!(found, expected);
+        // Unqualified mixed float pair (Fp8, Bf16) stays refused fail-closed even when serving=true.
+        let fp8_bf16_err = KvFormats::resolve(Fp8, KvPrecision::Bf16, false, true).unwrap_err().to_string();
+        assert!(fp8_bf16_err.contains("non-integer sliding-window layers must match"), "{fp8_bf16_err}");
         // Mixed integer/non-integer pairs stay refused fail-closed even when serving=true.
         for (dsa, swa) in [
             (Bf16, KvPrecision::I8), (Fp8, KvPrecision::I8),
@@ -203,17 +230,17 @@ pub(crate) mod tests {
         assert!(KvFormats::launch(I4, None).unwrap_err().to_string().contains("no i4 record"));
         assert!(KvFormats::launch(I4RopeI8, None).unwrap_err().to_string().contains("no i4 record"));
         assert!(KvFormats::resolve(I4, I4.format().content, false, true).unwrap_err().to_string().contains("no i4 record"));
-        // validate() catches directly constructed invalid or RoPE-mismatched pairs.
+        // validate() catches directly constructed invalid, mixed-float, or RoPE-mismatched pairs.
         for &(dsa, swa) in &expected {
             assert_eq!(KvFormats { dsa, swa }.validate().unwrap(), KvFormats { dsa, swa });
         }
-        for (dsa, swa) in [(Fp8, I8), (Bf16, I8), (I8, Bf16), (I4, Bf16), (I8RopeI8, I8), (I4RopeI8, I8), (I8, I8RopeI8)] {
+        for (dsa, swa) in [(Fp8, Bf16), (Bf16, Fp8), (Fp8, I8), (Bf16, I8), (I8, Bf16), (I4, Bf16), (I8RopeI8, I8), (I4RopeI8, I8), (I8, I8RopeI8)] {
             assert!(KvFormats { dsa, swa }.validate().is_err(), "{dsa:?} {swa:?}");
         }
     }
 
     #[test]
-    fn attention_placement_refuses_only_two_gpu_heads_with_integer_kv() {
+    fn attention_placement_and_tp2_dflash_refuse_unqualified_two_gpu_integer_kv() {
         use crate::placement::AttentionPlacement::{Context, Heads, Layers};
         for formats in pairs() {
             // 1 GPU heads (whole) and 2 GPU context are always allowed.
@@ -227,6 +254,19 @@ pub(crate) mod tests {
                 assert!(err.contains("2-GPU ATTENTION_PLACEMENT=heads"), "{formats:?}: {err}");
             } else {
                 res.unwrap();
+            }
+            // TP2_DFLASH=off with active DFly2 on 2 GPUs is refused iff integer KV;
+            // 1 GPU, SPECULATOR=off, TP2_DFLASH=on, and BF16/FP8 stay allowed.
+            formats.check_tp2_dflash(1, false, false).unwrap();
+            formats.check_tp2_dflash(1, true, false).unwrap();
+            formats.check_tp2_dflash(2, false, false).unwrap();
+            formats.check_tp2_dflash(2, true, true).unwrap();
+            let tp2_off = formats.check_tp2_dflash(2, true, false);
+            if formats.has_int() {
+                let err = tp2_off.unwrap_err().to_string();
+                assert!(err.contains("TP2_DFLASH=off"), "{formats:?}: {err}");
+            } else {
+                tp2_off.unwrap();
             }
         }
     }
@@ -286,9 +326,9 @@ pub(crate) mod tests {
         ];
         let all_names: Vec<String> = integer_programs().into_keys().collect();
         assert_eq!(all_names, QUALIFIED_48);
-        // Qualified serving scopes (1-GPU whole + 2-GPU context, excluding refused 2-GPU heads)
-        // cover the exact same 48 integer symbols.
-        let qualified_scopes = [(1, false, 1), (2, true, 1), (2, true, 2)].into_iter()
+        // Qualified serving scopes (1-GPU whole + 2-GPU context with TP2 DFly2 or SPECULATOR=off,
+        // excluding refused 2-GPU heads and refused 2-GPU TP1 DFly2) cover the exact same 48 integer symbols.
+        let qualified_scopes = [(1, false, 1), (2, true, 2)].into_iter()
             .flat_map(|(gpus, context_split, tp)| [None, Some(tp)].map(|draft_tp| RecordScope { gpus, context_split, draft_tp }));
         let qualified_names: Vec<String> = pairs().into_iter()
             .filter(|f| f.has_int())

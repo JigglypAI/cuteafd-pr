@@ -125,6 +125,11 @@ impl ServeArgs {
         Ok((formats, resolved_attention, attention_placement))
     }
 
+    /// Validate KV records against resolved drafter / `TP2_DFLASH` regime before startup.
+    pub(crate) fn validate_kv_draft_regime(&self, formats: KvFormats, gpus: usize) -> Result<()> {
+        formats.check_tp2_dflash(gpus, self.dfly2 == Some(true), self.tp2_dflash)
+    }
+
     fn resolved_decode_rows(&self, gpus: usize) -> Result<usize> {
         Ok(cuteafd_loader::plan::resolve_decode_rows(
             "hy4_flash",
@@ -420,7 +425,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
         "Hy4-flash supports 0..=6 distinct Spark peer endpoints"
     );
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
-    let (_, resolved_attention, attention_placement) = args.validate_kv_and_placement()?;
+    let (formats, resolved_attention, attention_placement) = args.validate_kv_and_placement()?;
     args.resolved_decode_rows(gpus)?;
     // Resolve after the early decode-width and attention checks, but before admission.
     if args.dfly2.is_none() && args.peers.is_empty() {
@@ -436,6 +441,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
         !args.tp2_dflash || (args.dfly2 == Some(true) && gpus == 2),
         "Hy4-flash --tp2-dflash requires --dfly2 and --split-device"
     );
+    args.validate_kv_draft_regime(formats, gpus)?;
     let decode_rows = args.resolved_decode_rows(gpus)?;
     args.prefix.resolve_entries(args.max_sequences);
     let prefill = args.prefill()?;
@@ -1422,11 +1428,10 @@ mod tests {
             args.validate_kv_and_placement()
         };
 
-        // 1. All 7 accepted (MLA, SWA) pairs resolve to exact physical formats on 1-GPU auto/heads and 2-GPU auto/context.
+        // 1. All 6 accepted (MLA, SWA) pairs resolve to exact physical formats on 1-GPU auto/heads and 2-GPU auto/context.
         let accepted = [
             ("fp8", "fp8", Mla::Fp8, Mla::Fp8),
             ("bf16", "bf16", Mla::Bf16, Mla::Bf16),
-            ("fp8", "bf16", Mla::Fp8, Mla::Bf16),
             ("i8", "i8", Mla::I8, Mla::I8),
             ("i8:bf16", "i8", Mla::I8, Mla::I8),
             ("i8:i8", "i8", Mla::I8RopeI8, Mla::I8RopeI8),
@@ -1446,7 +1451,7 @@ mod tests {
                 flags.extend_from_slice(extra);
                 assert_eq!(parse(&flags)?, (expected, exp_label, exp_place), "MLA={mla} SWA={swa} {extra:?}");
             }
-            // Refusal A: 2-GPU heads is allowed for BF16/FP8 (including fp8/bf16) and refused for integer KV.
+            // Refusal A: 2-GPU heads is allowed for matched BF16/FP8 and refused for integer KV.
             let res = parse(&["--mla-kv-cache", mla, "--swa-kv-cache", swa, "--split-device", "1", "--attention-placement", "heads"]);
             if expected.has_int() {
                 let err = res.unwrap_err().to_string();
@@ -1454,13 +1459,38 @@ mod tests {
             } else {
                 assert_eq!(res?, (expected, "heads", Place::Heads), "2-GPU heads non-int MLA={mla} SWA={swa}");
             }
+            // Refusal C: 2-GPU active DFly2 + TP2_DFLASH=off is allowed for BF16/FP8 and refused for integer KV;
+            // SPECULATOR=off (--dfly2=false) and TP2_DFLASH=on stay accepted for every pair.
+            let check_draft = |extra: &[&str]| -> anyhow::Result<()> {
+                let mut argv = vec![
+                    "cuteafd", "serve-hy4f", "--snapshot", "/s", "--native-lib", "/l",
+                    "--mla-kv-cache", mla, "--swa-kv-cache", swa, "--split-device", "1",
+                ];
+                argv.extend_from_slice(extra);
+                let matches = <crate::cli::Cli as clap::CommandFactory>::command().try_get_matches_from(&argv)?;
+                let mut cli = <crate::cli::Cli as clap::FromArgMatches>::from_arg_matches(&matches)?;
+                crate::cli::resolve_tp2_dflash(&mut cli.command, &matches)?;
+                let crate::cli::Commands::ServeHy4f(args) = cli.command else { panic!("expected ServeHy4f") };
+                let (formats, _, _) = args.validate_kv_and_placement()?;
+                args.validate_kv_draft_regime(formats, 2)
+            };
+            check_draft(&["--dfly2=false", "--tp2-dflash", "false"])?;
+            check_draft(&["--dfly2", "--tp2-dflash", "true"])?;
+            let tp2_off = check_draft(&["--dfly2", "--tp2-dflash", "false"]);
+            if expected.has_int() {
+                let err = tp2_off.unwrap_err().to_string();
+                assert!(err.contains("TP2_DFLASH=off"), "MLA={mla} SWA={swa}: {err}");
+            } else {
+                tp2_off?;
+            }
         }
 
         // Default serve-hy4f (no KV flags) keeps fp8/fp8.
         assert_eq!(parse(&[])?, (KvFormats { dsa: Mla::Fp8, swa: Mla::Fp8 }, "whole", Place::Heads));
 
-        // Refusal B: every untested mixed integer/non-integer pair and SWA=i4/invalid fp8 pair fails closed.
+        // Refusal B: unqualified mixed float (fp8/bf16), mixed integer/non-integer pairs, SWA=i4, and invalid fp8 pairs fail closed.
         for (mla, swa) in [
+            ("fp8", "bf16"),
             ("i8", "bf16"), ("i4", "bf16"), ("bf16", "i8"), ("fp8", "i8"),
             ("i8", "fp8"), ("i4", "fp8"), ("bf16", "fp8"),
             ("i8:i8", "bf16"), ("i8:i8", "fp8"), ("i4:i8", "bf16"), ("i4:i8", "fp8"),
@@ -1469,6 +1499,14 @@ mod tests {
             assert!(parse(&["--mla-kv-cache", mla, "--swa-kv-cache", swa]).is_err(),
                 "serve-hy4f must refuse MLA={mla} SWA={swa}");
         }
+        // Source-order check anchored inside `run`'s function body.
+        let source = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
+        let run_body = source.split_once("pub(crate) async fn run(").expect("serve.rs must define run").1;
+        let kv_pos = run_body.find("validate_kv_and_placement(").unwrap();
+        let draft_pos = run_body.find("validate_kv_draft_regime(").unwrap();
+        let encoding_pos = run_body.find("Hy4Encoding::from_snapshot").unwrap();
+        let native_pos = run_body.find("NativeLibrary::load").unwrap();
+        assert!(kv_pos < draft_pos && draft_pos < encoding_pos && encoding_pos < native_pos);
         Ok(())
     }
 

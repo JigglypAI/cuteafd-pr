@@ -50,8 +50,9 @@ family_kv_caches() {
     # DFlash2 drafters' windowed MLA records (also i8; no i4).
     kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     hy4) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
-    # The SWA-512 ring is an MLA record of its own: SWA_KV_CACHE names its latent (bf16,
-    # i8; fp8 only as the MLA layers' FP8 record), the RoPE key follows MLA_KV_CACHE.
+    # The SWA-512 ring is an MLA record of its own: non-integer launches match (fp8/fp8 or
+    # bf16/bf16); integer launches pair MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8
+    # (the ring's RoPE key follows MLA_KV_CACHE).
     hy4_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'SWA_KV_CACHE fp8 bf16 i8' ;;
     qwen4) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
     qwen3_5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'DRAFT_KV_CACHE bf16 fp8 i8 i4' ;;

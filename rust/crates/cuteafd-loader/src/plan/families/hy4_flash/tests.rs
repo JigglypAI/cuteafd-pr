@@ -1183,11 +1183,10 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
     let empty = serde_json::json!({"programs": []});
     for gpus in [1, 2] {
         let prefix = if gpus == 1 { "hy4f" } else { "hy4f2" };
-        // Non-integer pairs (including Fp8/Bf16) stay accepted on 1-GPU whole, 2-GPU context, and 2-GPU heads.
+        // Non-integer matched pairs stay accepted on 1-GPU whole, 2-GPU context, and 2-GPU heads.
         for formats in [
             KvFormats { dsa: Bf16, swa: Bf16 },
             KvFormats { dsa: Fp8, swa: Fp8 },
-            KvFormats { dsa: Fp8, swa: Bf16 },
         ] {
             let (supported, hints) = plan(gpus, formats, &empty);
             assert!(supported, "{gpus} GPUs {formats:?}: {hints}");
@@ -1208,10 +1207,7 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
         ] {
             let formats = KvFormats { dsa, swa };
             let name = format!("{prefix}_{name}");
-            let mut programs = record_programs(formats, RecordScope { gpus, context_split: gpus == 2, draft_tp: Some(gpus) });
-            if gpus == 2 {
-                programs.extend(record_programs(formats, RecordScope { gpus, context_split: true, draft_tp: Some(1) }));
-            }
+            let programs = record_programs(formats, RecordScope { gpus, context_split: gpus == 2, draft_tp: Some(gpus) });
             let complete = exported_manifest(&programs);
             let (supported, hints) = plan(gpus, formats, &complete);
             assert!(supported, "{gpus} GPUs {dsa:?}/{swa:?}: {hints}");
@@ -1233,11 +1229,58 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
                 assert!(!supported && hints.contains(&name) && hints.contains(message), "{gpus} GPUs {dsa:?}/{swa:?}: {hints}");
             }
         }
-        // Untested mixed integer/non-integer pairs fail closed at admission.
-        for (dsa, swa) in [(Fp8, I8), (Bf16, I8), (I8, Bf16), (I4, Bf16), (I8, Fp8), (I4, Fp8)] {
+        // Unqualified mixed float (Fp8/Bf16) and mixed integer/non-integer pairs fail closed at admission.
+        for (dsa, swa) in [(Fp8, Bf16), (Bf16, Fp8), (Fp8, I8), (Bf16, I8), (I8, Bf16), (I4, Bf16), (I8, Fp8), (I4, Fp8)] {
             let (supported, hints) = plan(gpus, KvFormats { dsa, swa }, &empty);
             assert!(!supported, "{gpus} GPUs mixed {dsa:?}/{swa:?} must refuse: {hints}");
         }
+    }
+    // 2-GPU active DFly2 with TP2_DFLASH=off fails closed at admission for every integer KV pair.
+    let checkpoint = crate::plan::Checkpoint::open_view(&selected).unwrap();
+    let catalog = crate::read_expert_catalog_view(&selected).unwrap();
+    let model = Model::open(&checkpoint).unwrap();
+    let rtx = 96u64 << 30;
+    for formats in [
+        KvFormats { dsa: I8, swa: I8 },
+        KvFormats { dsa: I8RopeI8, swa: I8RopeI8 },
+        KvFormats { dsa: I4, swa: I8 },
+        KvFormats { dsa: I4RopeI8, swa: I8RopeI8 },
+    ] {
+        let err = crate::families::hy4_flash::admission::gather(&crate::families::hy4_flash::admission::FactsRequest {
+            checkpoint: &checkpoint,
+            catalog: &catalog,
+            cfg: &model.cfg,
+            model_core: &model.core,
+            kv_format: formats.dsa,
+            swa_format: formats.swa,
+            manifest_path: Some(&manifest),
+            coordinator: crate::families::hy4_flash::admission::Coordinator::Planned { rtx_bytes: vec![rtx, rtx] },
+            attention: AttentionPlacement::Context,
+            spark_ranks: 0,
+            spark_bytes: vec![],
+            prefill: crate::placement::planner::PrefillShape { rows: 2048, waves: 1 },
+            dfly2: true,
+            tp2_dflash: false,
+            decode_rows: crate::placement::families::hy4_flash::DECODE_ROWS,
+            context_tokens: 0,
+            pool_tokens: None,
+            target_pool_tokens: None,
+            sequences: 16,
+            host: (512 << 30, 400 << 30),
+            host_cache_bytes: None,
+            prefix_entries: 64,
+            prefix_mark_budget: 2u64 << 30,
+            prefix_slots: None,
+            replies: cuteafd_core::spark_reply::SparkReplyFormats::default(),
+            decode_graphs: true,
+            expert_usage: false,
+            resident_weight_limit: None,
+            vision: crate::plan::MediaMode::Off,
+            vision_replicas: 1,
+            media_cache_bytes: None,
+        })
+        .unwrap_err();
+        assert!(err.what.contains("TP2_DFLASH=off"), "{formats:?}: {err}");
     }
 }
 
@@ -1251,7 +1294,6 @@ fn hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus() {
     let input = PlanInput::open_view(&selected).unwrap();
     let pairs = [
         KvFormats { dsa: Fp8, swa: Fp8 },
-        KvFormats { dsa: Fp8, swa: Bf16 },
         KvFormats { dsa: Bf16, swa: Bf16 },
         KvFormats { dsa: I8, swa: I8 },
         KvFormats { dsa: I8RopeI8, swa: I8RopeI8 },
@@ -1262,7 +1304,6 @@ fn hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus() {
     for formats in pairs {
         if formats.has_int() {
             all_programs.extend(record_programs(formats, RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) }));
-            all_programs.extend(record_programs(formats, RecordScope { gpus: 2, context_split: true, draft_tp: Some(1) }));
         }
     }
     std::fs::write(&manifest, exported_manifest(&all_programs).to_string()).unwrap();

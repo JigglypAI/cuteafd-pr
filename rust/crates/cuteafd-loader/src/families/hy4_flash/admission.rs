@@ -279,13 +279,25 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     formats.validate().map_err(|error| {
         refused(
             format!("{error:#}"),
-            "Use BF16/FP8 (fp8/fp8, bf16/bf16, fp8/bf16) or a qualified integer pair (MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8).",
+            "Use matched BF16/FP8 (fp8/fp8, bf16/bf16) or a qualified integer pair (MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8).",
         )
     })?;
+    if request.tp2_dflash && (!request.dfly2 || gpus != 2) {
+        return Err(refused(
+            "Hy4-flash TP2_DFLASH requires two coordinator GPUs and DFly2",
+            "Use two RTX GPUs with SPECULATOR=dfly2, or set TP2_DFLASH=off.",
+        ));
+    }
     formats.check_attention_placement(gpus, request.attention).map_err(|error| {
         refused(
             format!("{error:#}"),
             "Use ATTENTION_PLACEMENT=auto/context on 2 GPUs, or 1 GPU.",
+        )
+    })?;
+    formats.check_tp2_dflash(gpus, request.dfly2, request.tp2_dflash).map_err(|error| {
+        refused(
+            format!("{error:#}"),
+            "Use default TP2_DFLASH=on (split DFly2 across both GPUs), SPECULATOR=off, or fp8/bf16 KV.",
         )
     })?;
     if request.spark_bytes.len() != ranks {
@@ -608,12 +620,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         ))?;
 
     let context_split = modes.iter().any(|m| *m == LayerMode::ContextSplit);
-    if request.tp2_dflash && (!request.dfly2 || gpus != 2) {
-        return Err(refused(
-            "Hy4-flash TP2_DFLASH requires two coordinator GPUs and DFly2",
-            "Use two RTX GPUs with SPECULATOR=dfly2, or set TP2_DFLASH=off.",
-        ));
-    }
     let records = super::records::record_programs(
         super::records::KvFormats { dsa: request.kv_format, swa: request.swa_format },
         crate::families::hy4_records::RecordScope {

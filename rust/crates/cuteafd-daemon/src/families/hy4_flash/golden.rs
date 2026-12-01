@@ -344,6 +344,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
         !args.tp2_dflash || (args.resume_dfly2 && devices.len() == 2),
         "hy4f-golden --tp2-dflash requires --resume-dfly2 and --split-device"
     );
+    formats.check_tp2_dflash(devices.len(), args.resume_dfly2, args.tp2_dflash)?;
     let mut engine = if !args.resume_at.is_empty() || args.verify_waves {
         let marks = if !args.resume_at.is_empty() {
             if args.resume_host { 2 } else { 4 }

@@ -2191,39 +2191,14 @@ if [[ $family == inkling2_mini ]]; then
   fi
 fi
 # Hy4 serves fp8 (default), bf16, and opt-in integer records (i8, i8:i8, i4, i4:i8;
-# cuteafd_core::HY4_K2_MLA_KV_SERVING); its launch regime and installed PROGRAMS.json coverage
-# are checked below (once coordinator split is resolved) before --restart stops any service.
-# Hy4-flash serves BF16, FP8 (including MLA=fp8 with SWA=bf16) and the 4 GPU-qualified integer
-# pairs (MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; HY4_FLASH_K2_MLA_KV_SERVING).
-# Untested mixed integer/non-integer pairs, SWA_KV_CACHE=fp8 without MLA_KV_CACHE=fp8, and
-# 2-GPU ATTENTION_PLACEMENT=heads with integer KV fail closed here and in the plan's resolver
-# before --restart stops any running service.
+# cuteafd_core::HY4_K2_MLA_KV_SERVING). Hy4-flash serves matched fp8/fp8 (default),
+# bf16/bf16, and the 4 GPU-qualified integer pairs (MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with
+# SWA_KV_CACHE=i8; HY4_FLASH_K2_MLA_KV_SERVING). Both families validate launch regime
+# (placement, decode width, bundled DFly2 / TP2_DFLASH, and installed PROGRAMS.json coverage)
+# below once coordinator split is resolved, before --restart stops any running service.
 if [[ $family == hy4_flash ]]; then
   release_kv_cache hy4_kv MLA_KV_CACHE
   release_kv_cache hy4_swa_kv SWA_KV_CACHE
-  hy4_rtx=1
-  ((${#RELEASE_COORDINATOR_GPU_INDICES[@]} < 2)) || [[ "$split" == off ]] || hy4_rtx=2
-  hy4_kv_int=0
-  case "$hy4_kv" in i8|i8:i8|i4|i4:i8) hy4_kv_int=1 ;; esac
-  hy4_swa_int=0
-  [[ "$hy4_swa_kv" != i8 ]] || hy4_swa_int=1
-  if [[ "$hy4_swa_kv" == fp8 && "$hy4_kv" != fp8 ]]; then
-    hy4_expected_swa=bf16
-    ((hy4_kv_int == 0)) || hy4_expected_swa=i8
-    release_die "hy4_flash SWA_KV_CACHE=fp8 is only the MLA layers' own FP8 record (set SWA_KV_CACHE=$hy4_expected_swa with MLA_KV_CACHE=$hy4_kv); nothing was stopped"
-  fi
-  if ((hy4_kv_int != hy4_swa_int)); then
-    release_die "hy4_flash integer KV requires integer records on both MLA and SWA layers (qualified integer pairs: MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; got MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv); nothing was stopped"
-  fi
-  if (((hy4_kv_int || hy4_swa_int) && hy4_rtx == 2)) && [[ "$attention_placement" == heads ]]; then
-    release_die "hy4_flash integer KV (MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv) is not qualified with 2-GPU ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto/context on 2 GPUs or 1 GPU; nothing was stopped"
-  fi
-  if [[ "$hy4_kv" != fp8 && "$hy4_kv" != bf16 ]] || [[ "$hy4_swa_kv" != "$hy4_kv" ]]; then
-    RELEASE_KV_CHECK_SPECULATOR="$speculator" release_kv_record_check \
-      "MLA_KV_CACHE=$hy4_kv" "SWA_KV_CACHE=$hy4_swa_kv" \
-      "RTX_GPUS=$hy4_rtx" "ATTENTION_PLACEMENT=$attention_placement" \
-      "TP2_DFLASH=$tp2_dflash"
-  fi
   family_args+=(--mla-kv-cache "$hy4_kv" --swa-kv-cache "$hy4_swa_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   if [[ "$speculator" == dfly2 ]]; then family_args+=(--dfly2); else family_args+=(--dfly2=false); fi
@@ -2400,17 +2375,85 @@ if [[ -n "$second" && "$split" != off ]]; then
 fi
 [[ "$tp2_dflash" != on || "$head_split" == 1 ]] ||
   release_die "TP2_DFLASH requires an active two-GPU target split"
-if [[ "$family" == hy4 && "$hy4_kv" != fp8 && "$hy4_kv" != bf16 ]]; then
+if [[ "$family" == hy4_flash ]]; then
   hy4_check_rtx=$((1 + head_split))
-  if ((hy4_check_rtx == 2)); then
-    [[ "$attention_placement" != heads ]] ||
-      release_die "Hy4 2-GPU integer MLA_KV_CACHE=$hy4_kv does not support ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto or context (ContextSplit), or MLA_KV_CACHE=fp8 or bf16; nothing was stopped"
-    [[ "$speculator" != dfly2 || "$tp2_dflash" != off ]] ||
-      release_die "Hy4 2-GPU integer MLA_KV_CACHE=$hy4_kv with DFly2 does not support TP2_DFLASH=off; use default TP2_DFLASH=on, SPECULATOR=off, or MLA_KV_CACHE=fp8 or bf16; nothing was stopped"
+  hy4_kv_int=0
+  case "$hy4_kv" in i8|i8:i8|i4|i4:i8) hy4_kv_int=1 ;; esac
+  hy4_swa_int=0
+  [[ "$hy4_swa_kv" != i8 ]] || hy4_swa_int=1
+  if [[ "$hy4_swa_kv" == fp8 && "$hy4_kv" != fp8 ]]; then
+    hy4_expected_swa=bf16
+    ((hy4_kv_int == 0)) || hy4_expected_swa=i8
+    release_die "hy4_flash SWA_KV_CACHE=fp8 is only the MLA layers' own FP8 record (set SWA_KV_CACHE=$hy4_expected_swa with MLA_KV_CACHE=$hy4_kv); nothing was stopped"
   fi
-  hy4_check_cfg=("MLA_KV_CACHE=$hy4_kv" "RTX_GPUS=$hy4_check_rtx" "ATTENTION_PLACEMENT=$attention_placement")
-  [[ "$speculator" != dfly2 || "$hy4_check_rtx" != 2 ]] || hy4_check_cfg+=("TP2_DFLASH=$tp2_dflash")
-  RELEASE_KV_CHECK_SPECULATOR="$speculator" release_kv_record_check "${hy4_check_cfg[@]}"
+  if ((hy4_kv_int != hy4_swa_int)); then
+    release_die "hy4_flash integer KV requires integer records on both MLA and SWA layers (qualified integer pairs: MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; got MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv); nothing was stopped"
+  fi
+  if ((!hy4_kv_int && !hy4_swa_int)) && [[ "$hy4_swa_kv" != "$hy4_kv" ]]; then
+    release_die "hy4_flash non-integer sliding-window layers must match MLA_KV_CACHE: SWA_KV_CACHE=$hy4_swa_kv and MLA_KV_CACHE=$hy4_kv must match (allowed non-integer pairs: fp8/fp8, bf16/bf16); nothing was stopped"
+  fi
+  if ((hy4_kv_int || hy4_swa_int)); then
+    if ((hy4_check_rtx == 2)); then
+      [[ "$attention_placement" != heads ]] ||
+        release_die "hy4_flash integer KV (MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv) is not qualified with 2-GPU ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto/context on 2 GPUs or 1 GPU; nothing was stopped"
+      [[ "$speculator" != dfly2 || "$tp2_dflash" != off ]] ||
+        release_die "hy4_flash 2-GPU integer KV (MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv) with DFly2 does not support TP2_DFLASH=off; use default TP2_DFLASH=on, SPECULATOR=off, or fp8/bf16 KV; nothing was stopped"
+    fi
+    hy4_check_cfg=(
+      "MLA_KV_CACHE=$hy4_kv"
+      "SWA_KV_CACHE=$hy4_swa_kv"
+      "RTX_GPUS=$hy4_check_rtx"
+      "CORE_VIEW=$core_view"
+      "ATTENTION_PLACEMENT=$attention_placement"
+      "CONCURRENCY=$effective_concurrency"
+    )
+    [[ "$speculator" != dfly2 || "$hy4_check_rtx" != 2 ]] || hy4_check_cfg+=("TP2_DFLASH=$tp2_dflash")
+    [[ -z "$decode_rows" ]] || hy4_check_cfg+=("DECODE_ROWS=$decode_rows")
+    [[ -z "$draft_length" ]] || hy4_check_cfg+=("DRAFT_LENGTH=$draft_length")
+    RELEASE_KV_CHECK_SPECULATOR="$speculator" release_kv_record_check "${hy4_check_cfg[@]}"
+  else
+    if ((hy4_check_rtx == 1)) && [[ "$attention_placement" == context ]]; then
+      release_die "Hy4-flash single-GPU serving does not support ATTENTION_PLACEMENT=context; use auto or heads; nothing was stopped"
+    fi
+    if [[ "$decode_rows" =~ ^[0-9]+$ ]] && ((decode_rows > 64)); then
+      release_die "Hy4-flash split-K decode exports cover at most 64 rows; got DECODE_ROWS=$decode_rows; nothing was stopped"
+    fi
+    if [[ "$speculator" == dfly2 ]] && ! python3 -c 'import json,sys; n=json.load(open(sys.argv[1])).get("dfly_num_hidden_layers"); sys.exit(type(n) is not int or n != 5)' "$snapshot/$selected_config"; then
+      release_die "Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json; nothing was stopped"
+    fi
+  fi
+fi
+if [[ "$family" == hy4 ]]; then
+  hy4_check_rtx=$((1 + head_split))
+  if [[ "$hy4_kv" != fp8 && "$hy4_kv" != bf16 ]]; then
+    if ((hy4_check_rtx == 2)); then
+      [[ "$attention_placement" != heads ]] ||
+        release_die "Hy4 2-GPU integer MLA_KV_CACHE=$hy4_kv does not support ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto or context (ContextSplit), or MLA_KV_CACHE=fp8 or bf16; nothing was stopped"
+      [[ "$speculator" != dfly2 || "$tp2_dflash" != off ]] ||
+        release_die "Hy4 2-GPU integer MLA_KV_CACHE=$hy4_kv with DFly2 does not support TP2_DFLASH=off; use default TP2_DFLASH=on, SPECULATOR=off, or MLA_KV_CACHE=fp8 or bf16; nothing was stopped"
+    fi
+    hy4_check_cfg=(
+      "MLA_KV_CACHE=$hy4_kv"
+      "RTX_GPUS=$hy4_check_rtx"
+      "CORE_VIEW=$core_view"
+      "ATTENTION_PLACEMENT=$attention_placement"
+      "CONCURRENCY=$effective_concurrency"
+    )
+    [[ "$speculator" != dfly2 || "$hy4_check_rtx" != 2 ]] || hy4_check_cfg+=("TP2_DFLASH=$tp2_dflash")
+    [[ -z "$decode_rows" ]] || hy4_check_cfg+=("DECODE_ROWS=$decode_rows")
+    [[ -z "$draft_length" ]] || hy4_check_cfg+=("DRAFT_LENGTH=$draft_length")
+    RELEASE_KV_CHECK_SPECULATOR="$speculator" release_kv_record_check "${hy4_check_cfg[@]}"
+  else
+    if ((hy4_check_rtx == 1)) && [[ "$attention_placement" == context ]]; then
+      release_die "Hy4 single-GPU serving does not support ATTENTION_PLACEMENT=context; use auto or heads; nothing was stopped"
+    fi
+    if [[ "$decode_rows" =~ ^[0-9]+$ ]] && ((decode_rows > 64)); then
+      release_die "Hy4 split-K decode exports cover at most 64 rows; got DECODE_ROWS=$decode_rows; nothing was stopped"
+    fi
+    if [[ "$speculator" == dfly2 ]] && ! python3 -c 'import json,sys; n=json.load(open(sys.argv[1])).get("dfly_num_hidden_layers"); sys.exit(type(n) is not int or n != 5)' "$snapshot/$selected_config"; then
+      release_die "Hy4 SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json; nothing was stopped"
+    fi
+  fi
 fi
 if [[ ( "$family" == qwen4 || "$family" == qwen3_5 ) && "$attention_placement" == layers && "$head_split" != 1 ]]; then
   release_die "Qwen whole-layer attention requires a coordinator pair"
