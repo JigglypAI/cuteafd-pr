@@ -441,41 +441,12 @@ impl<'a> Programs<'a> {
         let (launch, programs) = (selected.launch(), self.attach(selected.raw().clone(), None)?);
         let mut programs = programs.with_mla_record(selected, selected.raw())?;
         if launch.record == cuteafd_core::MlaKvLayout::Fp8 {
-            let bf16_only = match launch.precision {
-                cuteafd_core::attention::AttentionPrecision::Bf16 => programs.take_bf16_only_routes(&keep)?,
-                cuteafd_core::attention::AttentionPrecision::Fp8 => Vec::new(),
-            };
             programs = programs.with_sparse_mla_precision(launch.precision, &keep)?;
-            for (name, program, card_specs) in bf16_only {
-                if let Some(specs) = card_specs { programs.card_specs.insert(name.clone(), specs); }
-                programs.programs.insert(name, program);
-            }
         }
         if let Some(plan) = attention { programs = programs.with_attention_plan(plan, keep)?; }
         // Last, so that none of the steps above is refused.
         programs.launched = true;
         Ok(programs)
-    }
-
-    /// Takes out each route that `keep` accepts, by its normal name, and that has only its `_bf16`
-    /// export. Planning uses that export for BF16, but [`Self::with_sparse_mla_precision`] finds
-    /// routes by their FP8 base and would drop it. Only [`Self::for_launch`] uses this, and it puts
-    /// each one back under its normal name after that call.
-    #[allow(clippy::type_complexity)]
-    fn take_bf16_only_routes(&mut self, keep: impl Fn(&str) -> bool)
-        -> Result<Vec<(String, (u32, ProgramSpec), Option<[ProgramSpec; 2]>)>> {
-        use cuteafd_core::attention::{AttentionPrecision, sparse_mla_precision_stem};
-        let routes = self.programs.keys().filter_map(|name| {
-            let (stem, mode) = sparse_mla_precision_stem(name)?;
-            (mode == AttentionPrecision::Bf16 && !self.programs.contains_key(stem) && keep(stem)).then(|| stem.to_owned())
-        }).collect::<Vec<_>>();
-        routes.into_iter().map(|stem| {
-            let alternate = format!("{stem}_bf16");
-            let (index, spec) = self.programs.remove(&alternate).with_context(|| format!("no DeepSeek V4 program {alternate}"))?;
-            ensure!(spec.geometry["attention_precision"] == "bf16",
-                "{alternate}: missing BF16 arithmetic metadata");
-            Ok((stem, (index, spec), self.card_specs.remove(&alternate)))
-        }).collect()
     }
 
     /// Choose the launch's MLA record, once, after the manifest is attached and before precision
@@ -562,7 +533,11 @@ impl<'a> Programs<'a> {
         self.fresh = false;
         let logical = self.programs.keys().filter_map(|name| {
             let (stem, mode) = sparse_mla_precision_stem(name)?;
-            (mode == AttentionPrecision::Fp8 && keep(stem)).then(|| stem.to_owned())
+            // Visit each kept route once: its base if present, or its lone BF16 export
+            // when BF16 arithmetic is requested (as in planning).
+            (keep(stem) && (mode == AttentionPrecision::Fp8
+                || (precision == AttentionPrecision::Bf16 && !self.programs.contains_key(stem))))
+                .then(|| stem.to_owned())
         }).collect::<Vec<_>>();
         for stem in logical {
             let alternate = format!("{stem}_bf16");
@@ -1336,27 +1311,7 @@ void mock_sms(int count) {{ sms = count; }}
                                     .with_sparse_mla_precision(precision, keep).unwrap();
                                 let old = match plan { Some(plan) => old.with_attention_plan(plan, keep).unwrap(), None => old };
                                 let new = library.programs().unwrap().for_launch(&selected, plan, keep).unwrap();
-                                let mut state = launch_state(&new);
-                                // The one difference: this constructed route has only its `_bf16` export. The old calls
-                                // drop it. A launch binds exactly what attaching, and then the plan, gave that export.
-                                if (label, family, precision) == ("constructed", "glm5", AttentionPrecision::Bf16) {
-                                    let (route, export) = ("glm_sparse_mla_decode_m64", "glm_sparse_mla_decode_m64_bf16");
-                                    assert!(!old.contains(route));
-                                    let index = entries.iter().position(|e| e["name"] == export).unwrap();
-                                    assert_eq!((new.programs[route].0 as usize, new.export_name(route)), (index, Some(export)));
-                                    let attached = library.programs().unwrap().with_manifest(&mock.manifest).unwrap();
-                                    // `keep` takes normal names, and the old route kept its export name.
-                                    let attached = match plan.filter(|_| keep(route)) {
-                                        Some(plan) => attached.with_attention_plan(plan, |name| name == export).unwrap(),
-                                        None => attached,
-                                    };
-                                    let expected: Vec<String> = launch_state(&attached).into_iter()
-                                        .filter_map(|line| Some(format!("{route} {}", line.strip_prefix(export)?.strip_prefix(' ')?))).collect();
-                                    let (found, rest): (Vec<_>, Vec<_>) = state.into_iter().partition(|line| line.starts_with("glm_sparse_mla_decode_m64 "));
-                                    assert_eq!((found.len(), &found), (2, &expected), "its program and its cards' specs");
-                                    state = rest;
-                                }
-                                assert!(state == launch_state(&old),
+                                assert!(launch_state(&new) == launch_state(&old),
                                     "{label} {family} {precision} {sms} SMs split {split} wide {wide} plan {}", plan.is_some());
                                 assert_eq!(new.capacities, old.capacities);
                                 assert_eq!(new.families, old.families);
@@ -1383,8 +1338,8 @@ void mock_sms(int count) {{ sms = count; }}
     }
 
     /// GLM 5.3's route with only a `_bf16` export, against values written by hand. Every field and card has its
-    /// own value, and none is a default, so a dropped or mixed-up field can't pass. The old calls drop the
-    /// route; everything else must match them. Every case runs before the test fails.
+    /// own value, and none is a default, so a dropped or mixed-up field can't pass. Both direct and
+    /// launch calls must match. Every case runs before the test fails.
     #[test]
     fn a_restored_route_keeps_every_field_of_its_bf16_export() {
         use cuteafd_core::attention::AttentionPrecision::{Bf16, Fp8};
@@ -1464,10 +1419,12 @@ void mock_sms(int count) {{ sms = count; }}
                     let old = match plan { Some(plan) => old.with_attention_plan(plan, keep).unwrap(), None => old };
                     let new = fresh().for_launch(&selected, plan, keep).unwrap();
                     let restored = precision == Bf16;
-                    assert!(!old.contains(ROUTE) && !old.contains(EXPORT) && !new.contains(EXPORT), "{case}");
+                    assert!(!old.contains(EXPORT) && !new.contains(EXPORT), "{case}");
+                    assert_eq!(old.contains(ROUTE), restored, "{case}");
                     assert_eq!((new.contains(ROUTE), new.card_specs.contains_key(EXPORT)), (restored, false), "{case}");
                     if restored {
                         check(&case, &new, ROUTE, sms, plan.is_some());
+                        check(&format!("direct {case}"), &old, ROUTE, sms, plan.is_some());
                         let bound = new.bound(ROUTE, &["q", "kv", "out"]).unwrap();
                         let BoundProgram { _library: own, launch, index, spec } = &bound;
                         // SAFETY: only the symbol's address is read.
@@ -1479,10 +1436,9 @@ void mock_sms(int count) {{ sms = count; }}
                         let loaded = mock.last(&library, b"mock_loaded");
                         if loaded != EXPORT { other_failures.push(format!("{case}, loaded: {loaded}")); }
                     }
-                    // Only that route may differ. Every other program and card spec matches the old calls.
-                    let mut state = launch_state(&new);
-                    if restored { state.retain(|line| !line.starts_with("glm_sparse_mla_decode_m64 ")); }
-                    if state != launch_state(&old) { other_failures.push(format!("{case}, another program differs")); }
+                    if launch_state(&new) != launch_state(&old) {
+                        other_failures.push(format!("{case}, direct and launch programs differ"));
+                    }
                     // The set's other fields. Only `launched` differs, by design; the two maps are compared above.
                     let Programs { library: own, load, launch, programs: _, native_entries, card_specs: _, record_abi_errors, capacities, families,
                         mla_record, precision_selected, fresh, attached, launched } = &new;
@@ -1611,10 +1567,10 @@ void mock_sms(int count) {{ sms = count; }}
             }
         }
 
-        // The old direct calls still drop both routes (item #109).
+        // The direct precision call binds both routes as well.
         let old = library.programs().unwrap().with_manifest(&mock.manifest).unwrap()
             .with_sparse_mla_precision(AttentionPrecision::Bf16, |name| name.starts_with("glmf")).unwrap();
-        assert!(old.contains("glmf_sparse_mla_decode_m64") && !old.contains(wide_decode) && !old.contains(partial));
+        assert!(old.contains("glmf_sparse_mla_decode_m64") && old.contains(wide_decode) && old.contains(partial));
 
         // A `_bf16` export that doesn't say it uses BF16 arithmetic is refused, as it is when it has a base.
         let mut wrong = entries.clone();
@@ -1622,8 +1578,14 @@ void mock_sms(int count) {{ sms = count; }}
         let mock = RecordMock::new(&wrong);
         let library = mock.library();
         let selected = selected(&mock.manifest, LaunchPrograms { family: "glm5_flash", record: Fp8, precision: AttentionPrecision::Bf16 });
-        let error = library.programs().unwrap().for_launch(&selected, None, |name| name.starts_with("glmf")).err().unwrap();
-        assert_eq!(error.to_string(), "glmf_sparse_mla_partial_h0_s4_m64_bf16: missing BF16 arithmetic metadata");
+        let keep = |name: &str| name.starts_with("glmf");
+        let direct = library.programs().unwrap().with_manifest(&mock.manifest).unwrap()
+            .with_sparse_mla_precision(AttentionPrecision::Bf16, keep);
+        let launched = library.programs().unwrap().for_launch(&selected, None, keep);
+        for result in [direct, launched] {
+            let error = result.err().unwrap();
+            assert_eq!(error.to_string(), "glmf_sparse_mla_partial_h0_s4_m64_bf16: missing BF16 arithmetic metadata");
+        }
     }
 
     /// Attaching reads every entry's `card_plans`. The entry point must refuse the same sets as the
