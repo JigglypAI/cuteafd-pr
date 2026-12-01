@@ -925,7 +925,8 @@ def test_missing_compiler_cache_is_fail_soft(tmp_path, capsys):
 
 def test_build_slot_termination_while_waiting_is_not_success(tmp_path, monkeypatch):
     monkeypatch.setattr(gate.HWLOCK, 'LOCK_DIR', tmp_path)
-    env = {**os.environ, 'PEERSWARM_STATE_DIR': str(tmp_path), 'PEERSWARM_ROOT': str(ROOT)}
+    ps_root = os.environ.get('PEERSWARM_ROOT', str(ROOT))
+    env = {**os.environ, 'PEERSWARM_STATE_DIR': str(tmp_path), 'PEERSWARM_ROOT': ps_root}
     with gate.HWLOCK.hold(['build'], wait=5, owner='test-blocker', exclusive=True):
         process = subprocess.Popen(
             gate.HWLOCK.exec_argv(['build'], ['true'], wait=30, owner='test-waiter'),
@@ -1032,11 +1033,12 @@ def test_cpu_gate_terminated_in_lease_queue_writes_nonzero_receipt(tmp_path):
     state_dir.mkdir(parents=True)
     builds_dir = tmp_path / 'builds'
     with gate.gate_lease(state_dir, slots=1, timeout=5):
+        ps_root = os.environ.get('PEERSWARM_ROOT', str(ROOT))
         env = {
             **os.environ,
             'HOME': str(tmp_path),
             'PEERSWARM_STATE_DIR': str(state_dir),
-            'PEERSWARM_ROOT': str(ROOT),
+            'PEERSWARM_ROOT': ps_root,
             'CUTEAFD_BUILD_ROOT': str(builds_dir),
         }
         process = subprocess.Popen(
@@ -1070,7 +1072,7 @@ def test_hold_reaps_helper_when_sigterm_hits_popen(tmp_path, monkeypatch):
     state_dir = tmp_path / 'ps-state'
     state_dir.mkdir(parents=True)
     monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
-    monkeypatch.setenv('PEERSWARM_ROOT', str(ROOT))
+    monkeypatch.setenv('PEERSWARM_ROOT', os.environ.get('PEERSWARM_ROOT', str(ROOT)))
 
     real_popen = gate.HWLOCK.subprocess.Popen
     spawned: list[subprocess.Popen] = []

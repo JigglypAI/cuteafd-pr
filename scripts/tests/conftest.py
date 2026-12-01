@@ -84,8 +84,37 @@ def _refuse(action: str, path) -> None:
                 f"{os.environ.get('CUTEAFD_LOCK_DIR')!r})")
 
 
+def _make_isolated_peerswarm_root(ws_root: Path) -> Path:
+    """Create a private test PeerSwarm root without coordinator_host pinning.
+
+    Production checkouts pin `coordinator_host = "raptor"` so non-coordinator
+    hosts (e.g. maxq, Sparks) refuse to open the real workspace DB. Private
+    pytest lock fixtures run on worker hosts too and need their own isolated
+    throwaway workspace root rather than weakening the live role guard.
+    """
+    ws_root.mkdir(parents=True, exist_ok=True)
+    raw = (SCRIPTS.parent / "peerswarm.toml").read_text(encoding="utf-8")
+    stripped = "\n".join(
+        line for line in raw.splitlines()
+        if not line.lstrip().startswith("coordinator_host")
+    ) + "\n"
+    (ws_root / "peerswarm.toml").write_text(stripped, encoding="utf-8")
+    return ws_root
+
+
+def _resolve_real_peerswarm_bin() -> str | None:
+    import shutil
+    env_bin = os.environ.get("PEERSWARM_BIN")
+    if env_bin and os.access(env_bin, os.X_OK):
+        return env_bin
+    candidate = SCRIPTS.parent / "peerswarm" / "target" / "release" / "peerswarm"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return shutil.which("peerswarm")
+
+
 @pytest.fixture(scope="session", autouse=True)
-def isolated_lock_dir(tmp_path_factory):
+def isolated_lock_dir(tmp_path_factory, no_live_cache):
     """Point every lock user at a private directory for the whole session.
 
     `CUTEAFD_LOCK_DIR` reaches code that resolves the lock directory at call time
@@ -93,9 +122,15 @@ def isolated_lock_dir(tmp_path_factory):
     inherits the environment; modules already imported that cached a lock-dir
     attribute get it overwritten too. xdist gives each worker its own directory."""
     lock_dir = tmp_path_factory.mktemp("hardware-locks")
+    ws_root = _make_isolated_peerswarm_root(no_live_cache / "Developer" / "cuteafd")
+    ps_bin = _resolve_real_peerswarm_bin()
     patch = pytest.MonkeyPatch()
+    if ps_bin:
+        patch.setenv("PEERSWARM_BIN", ps_bin)
+    patch.setenv("PEERSWARM_ROOT", str(ws_root))
     patch.setenv("CUTEAFD_LOCK_DIR", str(lock_dir))
     patch.setenv("PEERSWARM_STATE_DIR", str(lock_dir))
+    patch.delenv("PEERSWARM_HOST_ROLE", raising=False)
     # A run launched under a held lease (cpu-gate holds `cpu-gate`) must not hand that
     # grant, or tickets from the real scheduler, to the code under test.
     for name in LEASE_VARIABLES:

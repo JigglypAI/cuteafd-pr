@@ -1898,11 +1898,12 @@ def test_raptor_default_gpus_unchanged(env, capsys):
 def test_sm121_lock_wait_expiry_runs_nothing(sm121_env, capsys):
     import time
     ready = sm121_env['locks'] / 'blocker.json'
+    ps_root = os.environ.get('PEERSWARM_ROOT', str(ROOT))
     blocker = subprocess.Popen(
-        [golden.hwlock.peerswarm_bin(), '--root', str(ROOT), 'resource', 'hold',
+        [golden.hwlock.peerswarm_bin(), '--root', ps_root, 'resource', 'hold',
          '--locks', 'kakapo', '--exclusive', '--wait', '10', '--owner', 'test-blocker',
          '--ready-file', str(ready)],
-        env={**os.environ, 'PEERSWARM_STATE_DIR': str(sm121_env['locks']), 'PEERSWARM_ROOT': str(ROOT)},
+        env={**os.environ, 'PEERSWARM_STATE_DIR': str(sm121_env['locks']), 'PEERSWARM_ROOT': ps_root},
     )
     try:
         deadline = time.monotonic() + 10

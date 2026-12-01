@@ -599,10 +599,11 @@ with open({str(trace)!r}, 'a') as f:
 os.execv({real_ps!r}, [{real_ps!r}, *sys.argv[1:]])
 """)
     spy_ps.chmod(0o755)
+    ps_root = os.environ.get('PEERSWARM_ROOT', str(ROOT))
     probe_script = tmp_path / 'probe_sparks.py'
     probe_script.write_text(
         f"import json, subprocess\n"
-        f"d = json.loads(subprocess.check_output([{real_ps!r}, '--root', {str(ROOT)!r}, '--json', 'resource', 'status'], text=True))\n"
+        f"d = json.loads(subprocess.check_output([{real_ps!r}, '--root', {ps_root!r}, '--json', 'resource', 'status'], text=True))\n"
         f"s = next(r['held_slots'] for r in d['resources'] if r['name'] == 'sparks')\n"
         f"print('sparks-held' if s else 'sparks-free')\n"
     )
@@ -612,7 +613,7 @@ repo_root='{tmp_path}' wip_spark_leg=1 seed_host=kakapo spark_container=owned sl
 wip_target_hosts=({' '.join(targets)})
 CUTEAFD_HW_LOCKS_HELD='{held}'
 peerswarm_bin() {{ printf '%s\\n' '{spy_ps}'; }}
-peerswarm_repo_root() {{ printf '%s\\n' '{ROOT}'; }}
+peerswarm_repo_root() {{ printf '%s\\n' '{ps_root}'; }}
 release_is_lan_seed() {{ [[ $1 == kakapo || $1 == cassowary ]]; }}
 release_die() {{ echo "die: $*" >> '{trace}'; exit 1; }}
 ssh() {{ case "$*" in *'du -sb'*) printf '{bytes_}\\t/wip/slots/s1/spark-expert\\n' ;; *) echo true ;; esac; }}
@@ -628,12 +629,13 @@ def _run_distribution(tmp_path, held, targets, **kwargs):
     trace, locks, script = _distribution_script(tmp_path, held, targets, **kwargs)
     scratch = tmp_path / 'tmp'
     scratch.mkdir()
+    ps_root = os.environ.get('PEERSWARM_ROOT', str(ROOT))
     result = subprocess.run(
         ['bash', '-c', script],
         capture_output=True,
         text=True,
         timeout=60,
-        env={**os.environ, 'PEERSWARM_STATE_DIR': str(locks), 'PEERSWARM_ROOT': str(ROOT), 'TMPDIR': str(scratch)},
+        env={**os.environ, 'PEERSWARM_STATE_DIR': str(locks), 'PEERSWARM_ROOT': ps_root, 'TMPDIR': str(scratch)},
     )
     # The job script never outlives the step.
     assert not list(scratch.iterdir())
@@ -672,10 +674,11 @@ def test_distribution_waits_out_a_busy_lock_and_names_the_timeout(tmp_path, monk
     trace, locks, script = _distribution_script(tmp_path, '', ['ostrich'])
     ready = locks / 'blocker.json'
     real_ps = _peerswarm_bin()
+    ps_root = os.environ.get('PEERSWARM_ROOT', str(ROOT))
     blocker = subprocess.Popen(
-        [real_ps, '--root', str(ROOT), 'resource', 'hold', '--locks', 'sparks', '--wait', '10',
+        [real_ps, '--root', ps_root, 'resource', 'hold', '--locks', 'sparks', '--wait', '10',
          '--owner', 'test-blocker', '--ready-file', str(ready)],
-        env={**os.environ, 'PEERSWARM_STATE_DIR': str(locks), 'PEERSWARM_ROOT': str(ROOT)},
+        env={**os.environ, 'PEERSWARM_STATE_DIR': str(locks), 'PEERSWARM_ROOT': ps_root},
     )
     try:
         deadline = time.monotonic() + 10
@@ -687,7 +690,7 @@ def test_distribution_waits_out_a_busy_lock_and_names_the_timeout(tmp_path, monk
             capture_output=True,
             text=True,
             timeout=60,
-            env={**os.environ, 'PEERSWARM_STATE_DIR': str(locks), 'PEERSWARM_ROOT': str(ROOT)},
+            env={**os.environ, 'PEERSWARM_STATE_DIR': str(locks), 'PEERSWARM_ROOT': ps_root},
         )
     finally:
         blocker.terminate()

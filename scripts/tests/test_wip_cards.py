@@ -3628,7 +3628,7 @@ def test_serving_turn_wait_is_bounded(entry, tmp_path, monkeypatch):
             wait=10,
             owner='test-other',
         ),
-        env={**os.environ, 'PEERSWARM_STATE_DIR': str(locks), 'PEERSWARM_ROOT': str(ROOT)},
+        env={**os.environ, 'PEERSWARM_STATE_DIR': str(locks), 'PEERSWARM_ROOT': os.environ.get('PEERSWARM_ROOT', str(ROOT))},
     )
     try:
         end = time.time() + 10

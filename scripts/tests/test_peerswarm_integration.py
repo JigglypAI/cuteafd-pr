@@ -39,11 +39,29 @@ def test_canonical_lock_order():
         ps.canonical(['nonexistent'])
 
 
+def _isolated_workspace(tmp_path: Path, monkeypatch, ps, state_name: str) -> tuple[Path, Path]:
+    """Create a private test workspace root so worker hosts (e.g. maxq) can exercise
+    local SQLite resource leases without weakening the live coordinator_host guard."""
+    ps_bin = ps.peerswarm_bin()
+    ws_root = tmp_path / 'ws-root'
+    ws_root.mkdir(parents=True, exist_ok=True)
+    raw = (REPO / 'peerswarm.toml').read_text(encoding='utf-8')
+    stripped = '\n'.join(
+        line for line in raw.splitlines()
+        if not line.lstrip().startswith('coordinator_host')
+    ) + '\n'
+    (ws_root / 'peerswarm.toml').write_text(stripped, encoding='utf-8')
+    state_dir = tmp_path / state_name
+    monkeypatch.setenv('PEERSWARM_BIN', ps_bin)
+    monkeypatch.setenv('PEERSWARM_ROOT', str(ws_root))
+    monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
+    monkeypatch.delenv('PEERSWARM_HOST_ROLE', raising=False)
+    return ws_root, state_dir
+
+
 def test_hold_and_exec_use_isolated_sqlite_state(tmp_path, monkeypatch):
     ps = _load_ps_resource()
-    state_dir = tmp_path / 'ps-state'
-    monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
-    monkeypatch.setenv('PEERSWARM_ROOT', str(REPO))
+    ws_root, state_dir = _isolated_workspace(tmp_path, monkeypatch, ps, 'ps-state')
 
     with ps.hold(['gpu0'], wait=10, owner='pytest-hold') as grant:
         assert grant['resources'] == ['gpu0']
@@ -52,7 +70,7 @@ def test_hold_and_exec_use_isolated_sqlite_state(tmp_path, monkeypatch):
 
         # Competing sibling subprocess waiting 1s on gpu0 must time out with exit 75
         argv = ps.exec_argv(['gpu0'], ['true'], wait=1, owner='pytest-contender')
-        env = {**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(REPO)}
+        env = {**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)}
         res = subprocess.run(argv, env=env, capture_output=True, text=True)
         assert res.returncode == 75
 
@@ -61,7 +79,7 @@ def test_hold_and_exec_use_isolated_sqlite_state(tmp_path, monkeypatch):
     outer = ps.exec_argv(['gpu0'], inner, wait=5, owner='pytest-nested-outer')
     res_nested = subprocess.run(
         outer,
-        env={**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(REPO)},
+        env={**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)},
         capture_output=True,
         text=True,
     )
@@ -69,30 +87,26 @@ def test_hold_and_exec_use_isolated_sqlite_state(tmp_path, monkeypatch):
 
     # After exiting the context manager, gpu0 is free immediately
     argv = ps.exec_argv(['gpu0'], ['bash', '-c', 'echo "$CUTEAFD_HW_LOCKS_HELD:$PEERSWARM_LOCKS_HELD"'], wait=5, owner='pytest-after')
-    res = subprocess.run(argv, env={**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(REPO)}, capture_output=True, text=True, check=True)
+    res = subprocess.run(argv, env={**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)}, capture_output=True, text=True, check=True)
     assert res.stdout.strip() == 'gpu0:gpu0'
 
 
 def test_preflight_failure_exits_78(tmp_path, monkeypatch):
     ps = _load_ps_resource()
-    state_dir = tmp_path / 'ps-preflight'
-    monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
-    monkeypatch.setenv('PEERSWARM_ROOT', str(REPO))
+    ws_root, state_dir = _isolated_workspace(tmp_path, monkeypatch, ps, 'ps-preflight')
 
     with pytest.raises(ps.PreflightFailed):
         with ps.hold(['gpu1'], wait=5, owner='pytest-pf', preflight='exit 1'):
             pass
 
     argv = ps.exec_argv(['gpu1'], ['true'], wait=5, preflight='exit 1', owner='pytest-pf-cli')
-    res = subprocess.run(argv, env={**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(REPO)})
+    res = subprocess.run(argv, env={**os.environ, 'PEERSWARM_STATE_DIR': str(state_dir), 'PEERSWARM_ROOT': str(ws_root)})
     assert res.returncode == 78
 
 
 def test_seed_pool_pick_balances_loaded_seed(tmp_path, monkeypatch):
     ps = _load_ps_resource()
-    state_dir = tmp_path / 'ps-pool'
-    monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
-    monkeypatch.setenv('PEERSWARM_ROOT', str(REPO))
+    _isolated_workspace(tmp_path, monkeypatch, ps, 'ps-pool')
 
     with ps.hold(['kakapo'], wait=10, owner='pytest-seed'):
         picked = ps.pick('lan_seeds', prefer='kakapo', fallback=['rhea', 'moa'], probe_ssh=False)
