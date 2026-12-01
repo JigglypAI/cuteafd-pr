@@ -1390,6 +1390,15 @@ def test_placement_explicit_override_is_kept_only_when_it_matches(tmp_path, plac
     link.symlink_to(stale)
     assert error is None and gate.apply_placement_inputs({'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': str(link)}, record)[
         'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS'] == good
+    invalid = store / 'fake private directory'
+    Path(good).parent.parent.rename(invalid)
+    link.unlink()
+    link.symlink_to(invalid / 'share/PROGRAMS.json')
+    rejected, error = REAL_PLACEMENT_INPUTS(checkout, {'HOME': str(home), 'CUTEAFD_DEPLOYMENT_TEST_PROGRAMS': str(link)},
+                                            _placement_args(full=False))
+    assert error and 'invalid path' in error and str(invalid) not in error
+    assert rejected['all']['path'] is None
+    invalid.rename(Path(good).parent.parent)
     # A set found through `current` is named by its own real path (placement_publications.resolve does this).
     for kind in ('placement-inputs', 'v4-placement-inputs'):
         (store.parent / kind / 'current').unlink()
@@ -1550,3 +1559,38 @@ def test_default_budget_and_suite_split_respect_the_host_cap(monkeypatch):
     assert gate.suite_jobs(5, True, 21) == (2, 3)
     monkeypatch.setenv('CUTEAFD_TEST_JOBS', '6')
     assert gate.default_test_jobs() == 6
+
+@pytest.mark.parametrize('second', [
+    'test result: oktest b ... ok',
+    'test result: FAILEDtest b ... FAILED',
+])
+def test_garbled_cargo_binary_summary_blocks_base_comparison(second):
+    first = ('     Running unittests src/lib.rs (target/one)\n'
+             'running 2 tests\ntest shared ... FAILED\n'
+             'test result: FAILED. 1 passed; 1 failed; 0 ignored\n')
+    text = first + '     Running tests/two.rs (target/two)\nrunning 1 test\n' + second
+    totals = [tuple(map(int, m)) for m in gate.CARGO_RESULT.findall(text)]
+    assert gate.cargo_summaries_complete(first, totals)
+    assert not gate.cargo_summaries_complete(text, totals)
+    head = dict(suite='cargo', status='failed', passed=1, failed=1, failing=['shared'],
+                exit=101, ids_certain=False)
+    base = dict(head, ids_certain=True)
+    record = dict(suites=[head], base=dict(suites=[base]))
+    gate.compare_suites(record, SimpleNamespace(cargo=True))
+    assert record['verdict'] == 'failed'
+    assert record['new_failing'] == {'cargo': None}
+
+
+def test_each_checkout_has_its_own_test_policy(tmp_path):
+    source = tmp_path / 'base'
+    script = source / 'scripts/dev/cpu-gate'
+    script.parent.mkdir(parents=True)
+    script.write_text("LIVE_PLANNERS = ('old::live',)\nINSTALLED_PLANNERS = ()\n"
+                      "FULL_TESTS = ('old::test', *LIVE_PLANNERS)\n"
+                      "MERGE_INSTALLED_PLANNERS = ('old::merge',)\n")
+    args = SimpleNamespace(base='fixture')
+    assert gate.test_policy(source, args)['FULL_TESTS'] == ('old::test', 'old::live')
+    assert gate.test_policy(ROOT, args)['FULL_TESTS'] == gate.FULL_TESTS
+    script.write_text("FULL_TESTS = arbitrary_call()\n")
+    with pytest.raises((ValueError, KeyError)):
+        gate.test_policy(source, args)

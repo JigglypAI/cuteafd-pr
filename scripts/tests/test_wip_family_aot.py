@@ -1258,6 +1258,7 @@ def _checkouts_with_recording_venvs(tmp_path):
     """A private main checkout and linked worktree. Each has a .venv that records any use."""
     main, linked, used = tmp_path / 'main', tmp_path / 'linked', tmp_path / 'venv-used'
     shutil.copytree(ROOT / 'scripts/lib', main / 'scripts/lib', ignore=shutil.ignore_patterns('__pycache__'))
+    (main / 'peerswarm.toml').write_text('[project]\nname = "test"\n')
     git = ['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-C', str(main)]
     git_env = {'PATH': '/usr/bin:/bin', 'HOME': str(tmp_path), 'GIT_CONFIG_NOSYSTEM': '1'}
     for command in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture'],
@@ -1309,10 +1310,10 @@ def test_revision_check_hint_is_fixed_and_does_not_depend_on_the_checkout(tmp_pa
         tmp_path, 'release_resolve_model_revision "$1" "" "$2"', REVISION_REPO, tmp_path / 'hf',
         python3=_fails_lookup('unknown error'), lib=checkouts['main checkout'] / 'scripts/lib')
     hint = failed.stderr.splitlines()[-1].strip()
-    assert hint.startswith("bash -c '") and hint.endswith(' check MODEL_ID')
+    assert hint.startswith("bash -c '") and hint.endswith(' check MODEL_ID HF_HOME_DIR')
     assert REVISION_REPO not in hint and str(tmp_path) not in hint
     # A valid name: the helper refuses MODEL_ID itself before it chooses a Python.
-    command = hint.removesuffix('MODEL_ID') + REVISION_REPO
+    command = hint.removesuffix('MODEL_ID HF_HOME_DIR') + REVISION_REPO + ' ' + shlex.quote(str(tmp_path / 'hf'))
     for checkout in checkouts.values():
         for settings in ({}, {'CUTEAFD_TEST_PYTHON': str(tmp_path / 'absent')}):
             result = run_launcher_function(tmp_path, f'cd {shlex.quote(str(checkout))}; {command}',
@@ -1434,19 +1435,16 @@ def test_wip_build_names_the_hub_python_for_the_scope_helper(tmp_path, setting, 
     venv = tmp_path / 'named-venv'
     path = _fake_python(venv / 'bin/python', 'exit 1\n', 0o755 if usable else 0o644)
     python3 = (f'case "$*" in *"wip_aot_scopes.py --config"*) printf %s "${{CUTEAFD_TEST_PYTHON-unset}}" > '
-               f'{shlex.quote(str(named))}; exit 3;; esac\n' + TEST_PYTHON)
+               f'{shlex.quote(str(named))}; echo fake-private-detail >&2; exit 3;; esac\n' + TEST_PYTHON)
     config = config_file(tmp_path, 'deepseek_v4', 'DeepSeek-V4-Flash', 2)
     settings = {} if setting is None else {setting: str(path if setting == 'CUTEAFD_TEST_PYTHON' else venv)}
     result = run_launcher_function(
         tmp_path, 'exec "$1" --config "$2" --role coordinator --dry-run', ROOT / 'wip.sh', config,
         python3=python3, HF_HUB_OFFLINE='1', **settings)
     assert result.returncode == 2
-    if setting is not None and not usable:
-        assert f'{setting} is set, but its Python is not a file that can be run' in result.stderr
-        assert not named.exists()
-    else:
-        assert 'could not derive WIP AOT scopes' in result.stderr
-        assert named.read_text() == str(path if usable else tmp_path / 'launcher-bin/python3')
+    assert 'could not derive WIP AOT scopes' in result.stderr
+    assert named.read_text() == (str(path) if setting == 'CUTEAFD_TEST_PYTHON' else 'unset')
+    assert 'fake-private-detail' not in result.stderr
 
 
 def test_launcher_probes_never_see_or_report_this_process_environment(tmp_path, monkeypatch):
@@ -1722,3 +1720,47 @@ def test_hy4_wip_scope_requires_mul1_routed_index_and_dense_trellis_policies(tmp
 
 
 
+
+def test_bad_hub_python_does_not_block_cached_or_explicit_revision(tmp_path):
+    sha = 'a' * 40
+    _revision_snapshot(tmp_path, sha, ref=True)
+    settings = {'CUTEAFD_TEST_PYTHON': str(tmp_path / 'nonexistent')}
+    result = _run_revision_launcher(tmp_path, NO_HUB_PYTHON, **settings)
+    assert (result.returncode, result.stdout, result.stderr) == (0, sha + '\n', '')
+    pinned = _run_revision_launcher(tmp_path, NO_HUB_PYTHON,
+        'release_resolve_model_revision "$1" "$3" "$2"', args=('b' * 40,), **settings)
+    assert (pinned.returncode, pinned.stdout, pinned.stderr) == (0, 'b' * 40 + '\n', '')
+
+
+def test_revision_lookup_trace_never_contains_captured_error(tmp_path):
+    secret = 'fake-private-error-987'
+    control = run_launcher_function(tmp_path, 'set -x; python3 unused --resolve-revision',
+                                    python3=_fails_lookup(secret))
+    assert secret in control.stderr
+    result = _run_revision_launcher(tmp_path, _fails_lookup(secret),
+                                    'set -x; release_resolve_model_revision "$1" "" "$2"')
+    assert result.returncode == 2 and secret not in result.stderr
+    assert LOOKUP_FAILED in result.stderr
+
+
+@pytest.mark.parametrize('setting', ['CUTEAFD_CACHE_ROOT', 'PEERSWARM_CACHES'])
+def test_hub_cache_override_expands_home(tmp_path, setting):
+    sha = 'c' * 40
+    _revision_snapshot(tmp_path, sha)
+    _fake_python(tmp_path / 'custom/gate-venv/bin/python', f'echo {sha}\n')
+    result = _run_revision_launcher(tmp_path, NO_HUB_PYTHON, **{setting: '~/custom'})
+    assert (result.returncode, result.stdout, result.stderr) == (0, sha + '\n', '')
+
+
+def test_staged_revision_read_failure_uses_fixed_reason(tmp_path):
+    lib = tmp_path / 'staged'
+    shutil.copytree(ROOT / 'scripts/lib', lib, ignore=shutil.ignore_patterns('__pycache__'))
+    (lib / 'wip_aot_scopes.py').unlink()
+    _revision_snapshot(tmp_path, 'a' * 40, ref=True)
+    _fake_python(tmp_path / 'launcher-bin/cat', 'echo fake-private-ref-path >&2\nexit 1\n')
+    control = run_launcher_function(tmp_path, 'cat "$2"', REVISION_REPO, tmp_path / 'hf', lib=lib)
+    assert 'fake-private-ref-path' in control.stderr
+    result = run_launcher_function(tmp_path, 'release_resolve_model_revision "$1" "" "$2"',
+                                   REVISION_REPO, tmp_path / 'hf', lib=lib)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        1, '', 'cuteafd release: cannot read local refs/main\n')

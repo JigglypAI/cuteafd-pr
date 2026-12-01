@@ -1083,7 +1083,7 @@ def test_base_comparison_uses_full_ids_and_fails_when_they_are_uncertain(tmp_pat
     sides = [side('a' * 40, [shared], certain), side('b' * 40, [shared])]
     monkeypatch.setattr(gate, 'gate', lambda *a, **k: sides.pop(0))
     monkeypatch.setattr(gate, 'checked', lambda *a, **k: '')
-    args = SimpleNamespace(task='t', source=ROOT, base='base', skip_live_planners=False)
+    args = SimpleNamespace(task='t', source=ROOT, base='base', skip_live_planners=False, scripts=True)
     assert gate.run_gate(args, tmp_path) == code
     # Another case of the same test is new, even though both names are withheld.
     sides[:] = [side('a' * 40, [f'm.py::t[{OWN} b]']), side('b' * 40, [shared])]
@@ -1546,11 +1546,12 @@ def test_ids_come_from_collection_and_an_ambiguous_line_is_uncertain(tmp_path, m
     (tmp_path / 'logs').mkdir()
 
     ending = ['4 tests collected in 0.01s']
+    status = [0]
 
     def run_logged(cmd, path, env, cwd, timeout):
         assert '--collect-only' in cmd and cmd[-1] == module
         Path(path).write_text('\n'.join([*listed, *ending]) + '\n')
-        return 0, 1.
+        return status[0], 1.
     monkeypatch.setattr(gate, 'run_logged', run_logged)
     args = SimpleNamespace(scripts_timeout=9)
 
@@ -1564,8 +1565,17 @@ def test_ids_come_from_collection_and_an_ambiguous_line_is_uncertain(tmp_path, m
     for ending[:] in ([], ['3 tests collected in 0.01s'], ['4 tests collected, 1 error in 0.01s'],
                       ['no tests collected in 0.01s'], ['4 tests collected (1 deselected) in 0.01s']):
         assert ids(f'{module}::u') == ([f'{module}::u'], {}, False), f'an incomplete collection was used: {ending}'
-    listed[:], ending[:] = [], [f'ERROR {module}', 'no tests collected, 1 error in 0.01s']
+    ending[:] = ['4/5 tests collected (1 deselected) in 0.01s']
+    assert ids(f'{module}::u')[2] is True
+    status[0] = 124
+    assert ids(f'{module}::u')[2] is False
+    status[0] = 0
+    ending.append('timeout after collection')
+    assert ids(f'{module}::u')[2] is False
+    listed[:], ending[:] = [], [f'ERROR {module} - ImportError', 'no tests collected, 1 error in 0.01s']
+    status[0] = 2
     assert ids(f'{module} - ImportError') == ([module], {}, True)
+    status[0] = 0
     listed[:], ending[:] = [f'{module}::t[foo]', f'{module}::t[foo] - old]', f'{module}::t[bar] - x]', f'{module}::u'], \
         ['4 tests collected in 0.01s']
     # Fits two listed tests: kept whole and uncertain, never cut to the shorter id.
@@ -1574,6 +1584,15 @@ def test_ids_come_from_collection_and_an_ambiguous_line_is_uncertain(tmp_path, m
     # Not listed, or not a tracked file: uncertain too.
     for line in (f'{module}::gone - boom', 'scripts/tests/not_tracked.py::t', 'scripts/tests/not_tracked.py - boom'):
         assert ids(line)[2] is False, line
+
+
+def test_real_collection_error_with_detail_is_certain(tmp_path):
+    sandbox = Sandbox(tmp_path, probe='raise RuntimeError("fake collection failure")\n')
+    sandbox.run('--scripts', 'scripts/tests/test_probe.py', extra={}, jobs=1)
+    suite = sandbox.record['suites'][0]
+    assert sandbox.code == 1
+    assert suite['failed'] == 1 and suite['ids_certain'] is True
+    assert suite['failing'] == ['scripts/tests/test_probe.py']
 
 
 SUBTESTS_PROBE = '''

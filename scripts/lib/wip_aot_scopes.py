@@ -108,28 +108,22 @@ def _validate_revision_token(revision: str, source: str) -> str:
     return rev
 
 
+class HubPythonError(ValueError):
+    """A configured interpreter cannot run."""
+
+
 def _hub_helper_python() -> Path | None:
-    repo = Path(__file__).resolve().parents[2]
-    candidates = []
-    if os.environ.get('CUTEAFD_TEST_PYTHON'):
-        candidates.append(Path(os.environ['CUTEAFD_TEST_PYTHON']))
-    candidates.append(repo / '.venv/bin/python')
-    if os.environ.get('CUTEAFD_GATE_VENV'):
-        candidates.append(Path(os.environ['CUTEAFD_GATE_VENV']) / 'bin/python')
-    else:
-        sys.path.insert(0, str(repo / 'scripts/lib'))
-        import cuteafd_paths
-        candidates.append(cuteafd_paths.cache_root(repo) / 'gate-venv/bin/python')
-    git_common = subprocess.run(
-        ['git', '-C', str(repo), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-        text=True, capture_output=True,
-    )
-    if git_common.returncode == 0 and git_common.stdout.strip():
-        candidates.append(Path(git_common.stdout.strip()).parent / '.venv/bin/python')
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
+    # Called only when the current interpreter lacks the Hub dependency.
+    for setting, suffix in (('CUTEAFD_TEST_PYTHON', ''), ('CUTEAFD_GATE_VENV', '/bin/python')):
+        if value := os.environ.get(setting):
+            candidate = Path(value + suffix).expanduser()
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+            raise HubPythonError(f'{setting} is set, but its Python is not a file that can be run')
+    root = (os.environ.get('CUTEAFD_CACHE_ROOT') or os.environ.get('PEERSWARM_CACHES')
+            or '~/Developer/cuteafd/peerswarm.state/caches')
+    candidate = Path(root).expanduser() / 'gate-venv/bin/python'
+    return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
 
 
 def _resolve_remote_main_sha(model: str) -> str:
@@ -142,7 +136,7 @@ def _resolve_remote_main_sha(model: str) -> str:
     except ModuleNotFoundError as import_err:
         helper = _hub_helper_python()
         if helper is None:
-            raise ValueError(f'huggingface_hub is unavailable in {sys.executable}') from import_err
+            raise ValueError(f"ModuleNotFoundError: {import_err}") from import_err
         proc = subprocess.run(
             [str(helper), '-c', _HUB_REMOTE_MAIN_CODE, model],
             text=True, capture_output=True, timeout=120,
@@ -204,6 +198,8 @@ def checkpoint_snapshot(values, default_model=DEFAULT_MODEL_ID):
         revision, _ = resolve_model_revision(
             model, values.get('MODEL_REVISION', ''), hf_home=hf_home, allow_remote=not _is_hf_offline(),
         )
+    except HubPythonError:
+        raise
     except (OSError, ValueError):
         return None
     path = root / 'snapshots' / revision
@@ -229,7 +225,7 @@ def _download_checkpoint_index_at_sha(model: str, exact_sha: str, hub: Path) -> 
     except ModuleNotFoundError as import_err:
         helper = _hub_helper_python()
         if helper is None:
-            raise ValueError(f'huggingface_hub is unavailable in {sys.executable}') from import_err
+            raise ValueError(f"ModuleNotFoundError: {import_err}") from import_err
         proc = subprocess.run(
             [str(helper), '-c', _HUB_INDEX_DOWNLOAD_CODE, model, exact_sha, str(hub)],
             text=True, capture_output=True, timeout=120,

@@ -165,6 +165,7 @@ stay.
 from __future__ import annotations
 
 import argparse
+import ast
 import builtins
 from contextlib import contextmanager, nullcontext
 import fcntl
@@ -314,7 +315,8 @@ PYTEST_SUMMARY_SHAPE = re.compile(
     r'^=*\s*(?:\d{1,6} |no tests )[^\n]{0,400} in [\d.]{1,12}s(?: \([\d:]{1,12}\))?\s*=*$', re.M)
 # What `pytest --collect-only -q` ends with: (tests listed, errors).
 PYTEST_COLLECTED = re.compile(
-    r'^=*\s*(?:(\d{1,6}) tests? collected|no tests collected)(?:, (\d{1,6}) errors?)? in [\d.]{1,12}s\s*=*$', re.M)
+    r'^=*\s*(?:(\d{1,6})(?:/(\d{1,6}))? tests? collected|no tests collected)'
+    r'(?: \((\d{1,6}) deselected\))?(?:, (\d{1,6}) errors?)? in [\d.]{1,12}s\s*=*$')
 PYTEST_FAIL = re.compile(r'^(?:FAILED|ERROR) (\S.*)$', re.M)
 # Release benches with a bound: (crate, label, test target, test-name filter, environment).
 BENCHES = (('cuteafd-core', 'draft_history_bench', 'all', 'draft_history_host_cost_per_round',
@@ -1081,6 +1083,10 @@ def placement_inputs(source, env, args):
             # The real path, used from here on: a link changed later cannot point the tests
             # elsewhere. The all-family file must be the set's own share/PROGRAMS.json.
             real = Path(given).resolve()
+            if not privacy.plain_path(str(real)):
+                errors.append(f'explicit {variable} resolves to an invalid path (value withheld)')
+                record[kind] = dict(key=key, how=f'explicit {variable}', path=None, matches=False)
+                continue
             root = real.parent.parent if kind == 'all' else real
             member = kind != 'all' or (real.name, real.parent.name) == ('PROGRAMS.json', 'share')
             recorded = publications.recorded_fingerprint(root) if member else None
@@ -1094,7 +1100,11 @@ def placement_inputs(source, env, args):
             entry = dict(key=key, how=how, path=None)
             if path is not None:  # publications.resolve() returns the set's real folder, also for `current`
                 entry['path'] = str(path / 'share/PROGRAMS.json') if kind == 'all' else str(path)
-                entry['engine_commit'] = (publications.recorded_fingerprint(path) or {}).get('engine_commit')
+                if not privacy.plain_path(entry['path']):
+                    errors.append(f'{kind} placement publication resolves to an invalid path (value withheld)')
+                    entry['path'] = None
+                else:
+                    entry['engine_commit'] = (publications.recorded_fingerprint(path) or {}).get('engine_commit')
             elif required[kind]:
                 current = publications.recorded_fingerprint(store / 'current')
                 compiled = getattr(publications, 'resolve_compiled', lambda *a: None)(store, fingerprints[kind])
@@ -1130,6 +1140,43 @@ def apply_placement_inputs(env, record):
     return env
 
 
+def test_policy(source, args):
+    """Read only literal test-name tuples from each side; never execute its gate."""
+    keys = ('FULL_TESTS', 'LIVE_PLANNERS', 'INSTALLED_PLANNERS', 'MERGE_INSTALLED_PLANNERS')
+    if not getattr(args, 'base', None) or source == REPO:
+        return {key: globals()[key] for key in keys}
+    assignments = {}
+    for node in ast.parse((source / 'scripts/dev/cpu-gate').read_text()).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            assignments[node.targets[0].id] = node.value
+
+    def names(key, active=()):
+        if key in active:
+            raise ValueError('recursive test policy')
+        node = assignments[key]
+        if not isinstance(node, ast.Tuple):
+            raise ValueError('nonliteral test policy')
+        result = []
+        for item in node.elts:
+            if isinstance(item, ast.Constant) and isinstance(item.value, str) and re.fullmatch(r'[A-Za-z0-9_:]+', item.value):
+                result.append(item.value)
+            elif isinstance(item, ast.Starred) and isinstance(item.value, ast.Name):
+                result.extend(names(item.value.id, (*active, key)))
+            else:
+                raise ValueError('nonliteral test name')
+        return tuple(result)
+
+    return {key: names(key) for key in keys}
+
+
+def cargo_summaries_complete(text, totals):
+    """A failed libtest comparison needs a summary for every announced binary."""
+    starts = re.findall(r'^ *?(?:Running (?:unittests |tests/|benches/)|Doc-tests )[^\n]+$', text, re.M)
+    counts = [int(n) for n in re.findall(r'^running (\d+) tests?$', text, re.M)]
+    return bool(starts) and len(starts) == len(counts) == len(totals) and all(
+        count == sum(total) for count, total in zip(counts, totals))
+
+
 def validate_full_test_ids(source, root, args, env):
     """Check exclusions against compiled libtest IDs, independently of the runner."""
     path = private_logs(root) / 'cargo-test-inventory.log'
@@ -1138,8 +1185,9 @@ def validate_full_test_ids(source, root, args, env):
                               source / 'rust', args.cargo_timeout)
     names = {line.removesuffix(': test') for line in path.read_text(errors='replace').splitlines()
              if line.endswith(': test')}
-    missing_full = sorted(set(FULL_TESTS) - names)
-    missing_merge = sorted(set(MERGE_INSTALLED_PLANNERS) - names)
+    policy = test_policy(source, args)
+    missing_full = sorted(set(policy['FULL_TESTS']) - names)
+    missing_merge = sorted(set(policy['MERGE_INSTALLED_PLANNERS']) - names)
     result = dict(inventory_exit=code, inventory_s=round(seconds), inventory_log=str(path),
                   missing_full_tests=missing_full, missing_merge_installed_planners=missing_merge)
     if code:
@@ -1206,6 +1254,10 @@ def cargo(source, root, args, env):
                   **({'placement_inputs': placement} if placement is not None else {}))
     if code or not complete:
         return {**result, 'status': 'failed', 'error': f'compile failed: {compile_failure(build_log, code)}'}
+    try:
+        policy = test_policy(source, args)
+    except (OSError, ValueError, SyntaxError, KeyError):
+        return {**result, 'status': 'failed', 'error': 'cannot read checkout test policy'}
     if not getattr(args, 'cargo_filter', None):
         result.update(validate_full_test_ids(source, root, args, env))
     if 'error' in result:
@@ -1218,8 +1270,8 @@ def cargo(source, root, args, env):
     if not args.skip_live_planners:
         env.setdefault('CUTEAFD_DEPLOYMENT_TEST_HF_HOME',
                        env.get('HF_HOME') or str(Path(env.get('HOME', str(Path.home()))) / '.cache/huggingface'))
-    skipped_full = [] if full else list(FULL_TESTS)
-    skipped_live = list((*LIVE_PLANNERS, *INSTALLED_PLANNERS, *MERGE_INSTALLED_PLANNERS)) if args.skip_live_planners else []
+    skipped_full = [] if full else list(policy['FULL_TESTS'])
+    skipped_live = [name for key in ('LIVE_PLANNERS', 'INSTALLED_PLANNERS', 'MERGE_INSTALLED_PLANNERS') for name in policy[key]] if args.skip_live_planners else []
     skipped = list(dict.fromkeys(skipped_full + skipped_live))
     skips = [flag for name in skipped for flag in ('--skip', name)]
     test_args = ['nice', '-n', '19', 'cargo', 'test', '--workspace', '--locked', '--no-fail-fast', '--', *skips]
@@ -1257,12 +1309,14 @@ def cargo(source, root, args, env):
     code, test_s = run_cargo(test_args, test_log, env, root, source / 'rust', args.cargo_timeout)
     text = test_log.read_text(errors='replace')
     totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(text)]
+    certain = nextest or cargo_summaries_complete(text, totals)
     if nextest:
         if report.is_file():
             report.chmod(0o600)  # nextest made it with the normal umask, inside our 0700 directory
         totals, nextest_ids = parse_nextest(report)
         if not sum(t[0] + t[1] for t in totals):
             code = code or 1  # Passing doctests cannot mask an empty/missing nextest run.
+            certain = False
     passed, failed, ignored = (sum(t[i] for t in totals) for i in range(3))
     ids = nextest_ids if nextest else sorted(set(CARGO_FAIL.findall(text)))
     if nextest and code != 124 and not test_filter:
@@ -1271,6 +1325,7 @@ def cargo(source, root, args, env):
                                    doc_log, env, root, source / 'rust', args.cargo_timeout)
         doc_text = doc_log.read_text(errors='replace')
         doc_totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(doc_text)]
+        certain = certain and cargo_summaries_complete(doc_text, doc_totals) and doc_code != 124
         passed += sum(t[0] for t in doc_totals)
         failed += sum(t[1] for t in doc_totals)
         ignored += sum(t[2] for t in doc_totals)
@@ -1285,6 +1340,7 @@ def cargo(source, root, args, env):
                                             name, '--', '--ignored'], slow_log, env, root, source / 'rust', args.cargo_timeout)
             slow_text = slow_log.read_text(errors='replace')
             slow_totals = [tuple(map(int, m)) for m in CARGO_RESULT.findall(slow_text)]
+            certain = certain and cargo_summaries_complete(slow_text, slow_totals) and slow_code != 124
             passed += sum(t[0] for t in slow_totals)
             ignored = max(0, ignored - min(1, sum(t[0] + t[1] for t in slow_totals)))
             failed += sum(t[1] for t in slow_totals)
@@ -1292,7 +1348,7 @@ def cargo(source, root, args, env):
             code = code or slow_code or (0 if sum(t[0] + t[1] for t in slow_totals) == 1 else 1)
             test_s += seconds
     result.update(exit=code, test_s=round(test_s), log=str(test_log), passed=passed, failed=failed, ignored=ignored,
-                  binaries=len(totals), failing=ids, full=full,
+                  binaries=len(totals), failing=ids, full=full, ids_certain=bool(certain) if code or failed or ids else True,
                   skipped_full_tests=skipped_full, skipped_live_planners=skipped_live)
     if code == 124:
         result.update(status='failed', error=f'timed out after {args.cargo_timeout} s')
@@ -1429,17 +1485,24 @@ def pytest_ids(source, root, args, env, python, lines):
     collected, unreadable = [], []
     if modules:
         path = private_logs(root) / 'pytest-collect.log'
-        run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
+        code, _ = run_logged(['nice', '-n', '19', str(python), '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
                     '-p', 'no:randomly', '--basetemp', str(root / 'tmp/pytest-collect'), *modules],
                    path, env, source, args.scripts_timeout)
         text = path.read_text(errors='replace')
         collected = [line for line in text.splitlines() if line.split('::', 1)[0] in modules and '::' in line]
         # Files that pytest itself says it could not collect: only these can fail without a test.
-        unreadable = sorted({line[6:] for line in text.splitlines() if line.startswith('ERROR ')} & set(modules))
-        # The list is used only when pytest's own last line agrees with it: as many tests as
-        # it listed and as many errors as it named. A stopped, cut or failed collection is not.
-        ended = PYTEST_COLLECTED.findall(text)[-1:]
-        if ended != [(str(len(collected)) if collected else '', str(len(unreadable)) if unreadable else '')]:
+        unreadable = sorted({module for module in modules for line in text.splitlines()
+                             if line == f'ERROR {module}' or line.startswith(f'ERROR {module} - ')})
+        # Require both a terminal summary and a matching subprocess outcome.
+        ended = PYTEST_COLLECTED.fullmatch(text.rstrip().splitlines()[-1]) if text.strip() else None
+        if ended:
+            selected, total, deselected, errors = (int(value or 0) for value in ended.groups())
+            complete = (selected == len(collected) and errors == len(unreadable)
+                        and (total == selected + deselected if total else not deselected)
+                        and code == (2 if errors else 0))
+        else:
+            complete = False
+        if not complete:
             collected, unreadable = [], []
     ids, cases = privacy.match_cases(lines, [*unreadable, *collected])
     cases = {identifier: cases[identifier] for identifier in collected}
@@ -1628,7 +1691,7 @@ def publishable(record):
     if record.get('base'):
         safe['base'] = side(record['base'])[0]
     if record.get('new_failing') is not None:
-        safe['new_failing'] = {suite: [names.identifier(raw) for raw in ids]
+        safe['new_failing'] = {suite: [names.identifier(raw) for raw in ids] if ids is not None else None
                                for suite, ids in record['new_failing'].items()}
     return safe
 
@@ -1674,7 +1737,7 @@ def render(record):
     if record.get('private_logs') and record['verdict'] != 'pass':
         lines += ['', f"Private logs: `{record['private_logs']}`"]
     if any(suite.get('ids_certain') is False for suite in record['suites']):
-        lines += ['', 'Some failing ids could not be matched to collected tests; see the private log.']
+        lines += ['', 'Some test results or failing ids could not be verified; see the private log.']
     for suite in record['suites']:
         placement = suite.get('placement_inputs') or {}
         for kind in ('all', 'v4'):
@@ -1689,7 +1752,16 @@ def render(record):
         lines += [f"| {entry['bytes'] / (1 << 20):,.0f} MiB | {entry['name']} |" for entry in record['scratch']]
     if record.get('new_failing') is not None:
         lines += ['', '## New against base']
-        lines += [f'- {suite}: {i}' for suite, ids in record['new_failing'].items() for i in ids] or ['- none']
+        for suite, ids in record['new_failing'].items():
+            if ids is None:
+                lines.append(f'- {suite}: unavailable')
+            elif ids:
+                lines.extend(f'- {suite}: {i}' for i in ids)
+            else:
+                lines.append(f'- {suite}: none')
+        for suite in record.get('base', {}).get('suites', []):
+            if suite['status'] != 'pass':
+                lines.append(f"- base {suite['suite']}: {suite['status']} ({suite.get('error', 'test failure')})")
     return '\n'.join(lines) + '\n'
 
 
@@ -1799,6 +1871,31 @@ def main():
                 log('removed scratch: ' + ', '.join(removed))
 
 
+def compare_suites(record, args):
+    """Only compare finished suites on both sides, using their full private IDs."""
+    def comparable(suite, side):
+        return (not side.get('moved') and suite.get('passed', 0) > 0
+                and suite.get('ids_certain', True) and (suite['status'] == 'pass' or (
+                    suite.get('failed', 0) > 0
+                    and suite['failed'] == len(suite.get('failing', []))
+                    and suite.get('exit', 0) != 124
+                    and suite.get('build_exit', 0) == 0
+                    and suite.get('build_complete', True))))
+
+    record['new_failing'] = {}
+    for name in ('cargo', 'scripts', 'benches'):
+        if not getattr(args, name, False):
+            continue
+        head = next((s for s in record['suites'] if s['suite'] == name), {})
+        base = next((s for s in record['base']['suites'] if s['suite'] == name), {})
+        if comparable(head, record) and comparable(base, record['base']):
+            record['new_failing'][name] = sorted(set(head.get('failing', [])) - set(base.get('failing', [])))
+        else:
+            record['new_failing'][name] = None
+    record['verdict'] = 'pass' if record['new_failing'] and all(
+        ids == [] for ids in record['new_failing'].values()) else 'failed'
+
+
 def run_gate(args, root):
     record = {'task': args.task, 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
               'gate_lease': getattr(args, 'gate_lease', None),
@@ -1812,22 +1909,7 @@ def run_gate(args, root):
         else:
             checked(['git', '-C', str(args.source), 'worktree', 'add', '-q', '--detach', str(base_source), args.base])
         record['base'] = gate(base_source, root / 'base', args, owned=True)
-        record['new_failing'] = {}
-        for suite in record['suites']:
-            before = next((s for s in record['base']['suites'] if s['suite'] == suite['suite']), {})
-            record['new_failing'][suite['suite']] = sorted(set(suite.get('failing', [])) - set(before.get('failing', [])))
-        # A shared named test failure may be tolerated; a timeout, moved HEAD,
-        # missing build/report, or unexplained failure must never become green
-        # just because both failing-id sets happen to be empty.
-        comparable = all(not side.get('moved') and all(
-            suite.get('passed', 0) > 0 and suite.get('ids_certain', True) and (suite['status'] == 'pass' or (
-                suite.get('failed', 0) > 0
-                and suite['failed'] == len(suite.get('failing', []))
-                and suite.get('exit', 0) != 124
-                and suite.get('build_exit', 0) == 0
-                and suite.get('build_complete', True)))
-            for suite in side['suites']) for side in (record, record['base']))
-        record['verdict'] = 'pass' if comparable and not any(record['new_failing'].values()) else 'failed'
+        compare_suites(record, args)
     else:
         record['verdict'] = record['status']
     verdict, text = publish(record, root)

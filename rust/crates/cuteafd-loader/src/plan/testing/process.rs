@@ -46,7 +46,9 @@ mod tests {
     const SCRIPT: &str = r#"
 for name in CUTEAFD_BUILD_ROOT CUTEAFD_CACHE_ROOT PEERSWARM_CACHES PEERSWARM_ROOT PEERSWARM_STATE_DIR PEERSWARM_BIN; do
   eval "root=\${$name:-}"
-  if [ -n "$root" ]; then echo "$name=held"; echo changed >"$root/marker"; else echo "$name=absent"; fi
+  eval "present=\${$name+x}"
+  if [ "$present" = x ]; then echo "$name=held"; else echo "$name=absent"; fi
+  if [ -n "$root" ]; then echo changed >"$root/marker"; fi
 done >>"$1"
 if [ "${HOME:-}" = "$2" ]; then echo HOME=private; else echo HOME=other; fi >>"$1"
 if [ "${TMPDIR:-}" = "$3" ]; then echo TMPDIR=private; else echo TMPDIR=other; fi >>"$1"
@@ -55,6 +57,12 @@ if [ -n "${4:-}" ]; then sh -c "$4" sh "$1.child" "$2" "$3"; fi
 
     /// An owner-only folder that is removed when the test ends, also when it fails.
     struct Private(PathBuf);
+    impl Private {
+        fn create(path: PathBuf) -> std::io::Result<Self> {
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+            Ok(Self(path))
+        }
+    }
     impl Drop for Private {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
@@ -92,10 +100,15 @@ if [ -n "${4:-}" ]; then sh -c "$4" sh "$1.child" "$2" "$3"; fi
 
     #[test]
     fn a_started_process_inherits_no_live_root() {
-        let folder = Private(std::env::temp_dir().join(format!("live-root-probe-{}", std::process::id())));
-        std::fs::DirBuilder::new().mode(0o700).create(&folder.0).expect("a new private folder");
+        let path = std::env::temp_dir().join(format!("live-root-probe-{}", std::process::id()));
+        let folder = Private::create(path).expect("a new private folder");
         let folder = &folder.0;
         assert_eq!(std::fs::metadata(folder).unwrap().permissions().mode() & 0o777, 0o700, "the probe folder is open to others");
+        let occupied = folder.join("already-owned");
+        std::fs::create_dir(&occupied).unwrap();
+        std::fs::write(occupied.join("marker"), "kept").unwrap();
+        assert!(Private::create(occupied.clone()).is_err(), "the occupied folder was taken");
+        assert_eq!(std::fs::read_to_string(occupied.join("marker")).unwrap(), "kept");
         let outside = folder.join("outside");
         let name = format!("{}::live_root_probe_parent", module_path!().split_once("::").unwrap().1);
         let mut parent = Command::new(std::env::current_exe().unwrap());

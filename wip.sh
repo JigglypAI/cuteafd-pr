@@ -145,10 +145,9 @@ wip_spark_leg=1
 release_load_config "$config"
 # Resolve once for direct builds too; explicit card/environment scopes win,
 # including an empty expert list or Spark role override.
-wip_hub_python="$(release_hub_python)" || exit
-wip_scopes="$(CUTEAFD_TEST_PYTHON="$wip_hub_python" python3 "$repo_root/scripts/lib/wip_aot_scopes.py" --config "$config" \
-  --set "SPARK_COUNT=$SPARK_COUNT" --set "RTX_GPUS=$RTX_GPUS")" ||
-  release_die "could not derive WIP AOT scopes from $config"
+wip_scopes="$(python3 "$repo_root/scripts/lib/wip_aot_scopes.py" --config "$config" \
+  --set "SPARK_COUNT=$SPARK_COUNT" --set "RTX_GPUS=$RTX_GPUS" 2>/dev/null)" ||
+  release_die "could not derive WIP AOT scopes; helper diagnostic withheld"
 wip_scope_summary=()
 while IFS='=' read -r key value; do
   if [[ "$key" == CUTEAFD_WIP_PROGRAM_FAMILY ]]; then
