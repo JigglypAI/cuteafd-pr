@@ -132,6 +132,47 @@ mod record_tests {
         record_program(&programs, records, name, &GATHER).map(|_| ())
     }
 
+    /// Planning accepts a manifest exactly when the daemon's own table accepts the program on both
+    /// card classes. The fixture has one SM, so a load itself uses the 170-SM plan.
+    #[test]
+    fn planning_and_the_daemon_agree_on_card_plans() {
+        let name = "hy4_draft_gather_i8";
+        let layout = MlaKvLayout::I8;
+        let geometry = |layout: MlaKvLayout| json!({"row_bytes": layout.record_bytes()});
+        let (right, wrong) = (geometry(layout), geometry(MlaKvLayout::I4));
+        let plan = |sms: u32, geometry: &serde_json::Value| json!({"sm_count": sms, "scratch_bytes_at_capacity": {}, "geometry": geometry});
+        let both = |first, second| json!([plan(170, first), plan(188, second)]);
+        let none = json!({});
+        let cases = [
+            (Some(both(&right, &right)), right.clone(), true), (Some(both(&right, &right)), none.clone(), true),
+            (Some(both(&wrong, &right)), right.clone(), false), (Some(both(&right, &wrong)), right.clone(), false),
+            (Some(both(&none, &right)), right.clone(), false), (Some(both(&right, &none)), right.clone(), false),
+            (Some(json!(null)), right.clone(), false), (Some(json!({})), right.clone(), false), (Some(json!([])), right.clone(), false),
+            (Some(json!([plan(170, &right)])), right.clone(), false), (None, right.clone(), true), (None, wrong.clone(), false),
+        ];
+        let records = RecordPrograms::from([(name.to_owned(), layout)]);
+        for (plans, own, accepted) in cases {
+            let mut entry = json!({"name": name, "pointers": GATHER.map(|name| json!({"name": name})), "scalars": [],
+                "geometry": own, "capacity_rows": 64, "scratch_bytes_at_capacity": {}});
+            if let Some(plans) = &plans { entry["card_plans"] = plans.clone(); }
+            let manifest = json!({"programs": [entry.clone()]});
+            let planned = cuteafd_core::check_installed_programs(&manifest, &records) == Default::default();
+            let fixture = Fixture::build_for_tests().unwrap();
+            let library = fixture.load().unwrap();
+            fixture.register_programs(&library, &[entry]).unwrap();
+            let path = fixture.directory().join("PROGRAMS.json");
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            let daemon = |sms: usize| -> Result<()> {
+                let programs = library.programs()?.with_manifest_for_sms(&path, sms)?;
+                layout.require_program_record(name, &programs.spec_for_sms(name, sms)?.geometry)?;
+                if sms == 170 { record_program(&programs, &records, name, &GATHER)?; }
+                Ok(())
+            };
+            let started = [170, 188].map(daemon).into_iter().all(|result| result.is_ok());
+            assert_eq!((planned, started), (accepted, accepted), "{plans:?} with {own}");
+        }
+    }
+
     #[test]
     fn a_kv_program_loads_only_for_the_record_it_was_compiled_for() {
         let name = "hy4_draft_gather_i8";

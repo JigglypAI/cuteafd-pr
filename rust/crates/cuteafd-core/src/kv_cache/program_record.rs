@@ -6,6 +6,7 @@
 
 use super::MlaKvLayout;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MlaProgramRecordError {
@@ -33,6 +34,52 @@ impl MlaKvLayout {
         }
         if recorded { Ok(()) } else { Err(MlaProgramRecordError::Unrecorded(program.into())) }
     }
+}
+
+/// What [`check_installed_programs`] found wrong with a manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstalledProgramErrors {
+    pub missing: Vec<String>,
+    pub wrong: Vec<String>,
+}
+
+/// Checks that `manifest` (a `PROGRAMS.json`) lists each of `programs` once, compiled for its
+/// record. It reads the geometry a start uses on either card: a card plan replaces its entry's
+/// whole geometry, so a plan takes no field from it, and one invalid plan on any program refuses
+/// the whole manifest. An entry's own geometry that a plan replaces may record nothing, but must
+/// not name another record.
+pub fn check_installed_programs(manifest: &Value, programs: &BTreeMap<String, MlaKvLayout>) -> InstalledProgramErrors {
+    let mut errors = InstalledProgramErrors::default();
+    let entries = manifest["programs"].as_array().map_or(&[][..], Vec::as_slice);
+    let planned = entries.iter().any(|entry| entry.get("card_plans").is_some());
+    // As `Programs::with_manifest` resolves them, for each card class.
+    let resolved = if planned {
+        [170, 188].into_iter().map(|sms| {
+            let mut selected = manifest.clone();
+            crate::coordinator_programs::select_card_plans(&mut selected, sms).map(|()| selected)
+        }).collect::<Result<Vec<_>, _>>()
+    } else { Ok(Vec::new()) };
+    let resolved = resolved.unwrap_or_else(|error| { errors.wrong.push(error.to_string()); Vec::new() });
+    for (name, layout) in programs {
+        let found = (0..entries.len()).filter(|&index| entries[index]["name"] == name.as_str()).collect::<Vec<_>>();
+        let &[index] = found.as_slice() else {
+            if found.is_empty() { errors.missing.push(name.clone()); }
+            else { errors.wrong.push(format!("program {name} is listed {} times", found.len())); }
+            continue;
+        };
+        let own = &entries[index]["geometry"];
+        let mut geometries = Vec::new();
+        if entries[index].get("card_plans").is_none() {
+            geometries.push(own);
+        } else {
+            geometries.extend(resolved.iter().map(|selected| &selected["programs"][index]["geometry"]));
+            if ["kv_cache", "record_bytes", "row_bytes"].iter().any(|field| own.get(field).is_some()) { geometries.push(own); }
+        }
+        for geometry in geometries {
+            if let Err(error) = layout.require_program_record(name, geometry) { errors.wrong.push(error.to_string()); }
+        }
+    }
+    errors
 }
 
 #[cfg(test)]
@@ -96,6 +143,56 @@ mod tests {
         }
         for geometry in [Value::Null, json!({}), json!({"heads": 64, "page_bytes": 43008})] {
             assert_eq!(layout.require_program_record("p", &geometry), Err(MlaProgramRecordError::Unrecorded("p".into())));
+        }
+    }
+
+    /// An entry with one valid plan per card, each with its own geometry.
+    fn planned(own: Value, plans: [Value; 2]) -> Value {
+        let [first, second] = plans;
+        json!({"name": "p", "geometry": own, "card_plans": [
+            {"sm_count": 170, "scratch_bytes_at_capacity": {"scratch": 1}, "geometry": first},
+            {"sm_count": 188, "scratch_bytes_at_capacity": {"scratch": 2}, "geometry": second}]})
+    }
+
+    fn check(entries: &[Value]) -> InstalledProgramErrors {
+        check_installed_programs(&json!({"programs": entries}), &BTreeMap::from([("p".to_owned(), MlaKvLayout::I8)]))
+    }
+
+    #[test]
+    fn an_installed_program_is_listed_once_with_its_record_on_every_card() {
+        let (i8, i4) = (json!({"kv_cache": "i8:bf16"}), json!({"kv_cache": "i4:bf16"}));
+        let plain = json!({"name": "p", "geometry": i8});
+        let ok = InstalledProgramErrors::default();
+        assert_eq!(check(&[plain.clone()]), ok);
+        assert_eq!(check(&[]), InstalledProgramErrors { missing: vec!["p".into()], wrong: vec![] });
+        // Identical or not, the first entry isn't the one a start necessarily keeps.
+        for second in [plain.clone(), json!({"name": "p", "geometry": i4})] {
+            assert_eq!(check(&[plain.clone(), second]).wrong, ["program p is listed 2 times"]);
+        }
+        // Valid plans decide, whether the entry's own geometry records the format or nothing.
+        for own in [i8.clone(), json!({}), Value::Null] {
+            assert_eq!(check(&[planned(own, [i8.clone(), i8.clone()])]), ok);
+        }
+        // Either card's plan for another record, and a plan that leaves its record to the entry.
+        for plans in [[i4.clone(), i8.clone()], [i8.clone(), i4.clone()], [json!({}), i8.clone()], [i8.clone(), json!({})]] {
+            let errors = check(&[planned(i8.clone(), plans.clone())]);
+            assert_eq!((errors.missing.len(), errors.wrong.len()), (0, 1), "{plans:?}: {errors:?}");
+        }
+        assert_eq!(check(&[planned(i4.clone(), [i8.clone(), i8.clone()])]).wrong.len(), 1);
+    }
+
+    #[test]
+    fn invalid_card_plans_on_any_program_refuse_the_manifest() {
+        let i8 = json!({"kv_cache": "i8:bf16"});
+        let valid = planned(i8.clone(), [i8.clone(), i8.clone()]);
+        let invalid = [Value::Null, json!({}), json!("plan"), json!([]), json!([valid["card_plans"][0]]),
+            json!([valid["card_plans"][0], valid["card_plans"][0]])];
+        for plans in invalid {
+            let mut needed = valid.clone();
+            needed["card_plans"] = plans.clone();
+            assert!(!check(&[needed]).wrong.is_empty(), "{plans}");
+            let other = json!({"name": "other", "geometry": {}, "card_plans": plans});
+            assert!(!check(&[json!({"name": "p", "geometry": i8}), other]).wrong.is_empty(), "{plans}");
         }
     }
 }

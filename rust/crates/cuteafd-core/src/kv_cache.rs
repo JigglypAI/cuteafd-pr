@@ -18,7 +18,7 @@ pub use format::{
     MLA_FP8_SCALE_GROUP, MLA_LATENT_DIMS, MLA_ROPE_DIMS, DSPARK_RING_DIMS, DSPARK_RING_SCALE_GROUP, K2_MLA_KV_SERVING, require_p3c_kv_serving,
     KIMI_K2_MLA_KV_SERVING, HY4_K2_MLA_KV_SERVING, HY4_FLASH_K2_MLA_KV_SERVING, require_p3d_row_serving, require_p3d_kv_serving,
 };
-pub use program_record::MlaProgramRecordError;
+pub use program_record::{check_installed_programs, InstalledProgramErrors, MlaProgramRecordError};
 pub use identity::{geometry_fingerprint, DraftRecords, DraftSpecies, KvRecords, KvSplit, PrefixIdentity};
 pub use int_format::{
     KvByteRange, DraftIntKvLayout, DraftRing, GqaIntPlaneRecord, GqaIntRowRecord, GqaIntSection, GqaPlaneIntKvLayout,

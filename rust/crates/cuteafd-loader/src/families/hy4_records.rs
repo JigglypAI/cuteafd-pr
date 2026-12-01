@@ -2,7 +2,7 @@
 //! installed set has it. Each family lists its own programs and the record each one is for.
 
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::MlaKvLayout;
+use cuteafd_core::{check_installed_programs, InstalledProgramErrors, MlaKvLayout};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -18,8 +18,8 @@ pub struct RecordScope {
 /// Every KV program a launch loads, with the record it must be compiled for.
 pub type RecordPrograms = BTreeMap<String, MlaKvLayout>;
 
-/// Refuses a launch with an integer record unless the installed `PROGRAMS.json` has each of its
-/// integer programs, compiled for that record. BF16 and FP8 programs are in every build; the
+/// Refuses a launch with an integer record unless the installed `PROGRAMS.json` lists each of its
+/// integer programs once, compiled for that record on either card. BF16 and FP8 programs are in every build; the
 /// daemon checks the record of each program it loads, whatever its format.
 pub fn require_installed(family: &str, manifest: Option<&Path>, programs: &RecordPrograms) -> Result<()> {
     if programs.values().all(|layout| layout.int().is_none()) { return Ok(()); }
@@ -31,16 +31,10 @@ pub fn require_installed(family: &str, manifest: Option<&Path>, programs: &Recor
 }
 
 pub(crate) fn require_in_manifest(family: &str, manifest: &serde_json::Value, programs: &RecordPrograms) -> Result<()> {
-    let installed = manifest["programs"].as_array().context("PROGRAMS.json has no programs")?;
-    let (mut missing, mut wrong) = (Vec::new(), Vec::new());
-    for (name, layout) in programs.iter().filter(|(_, layout)| layout.int().is_some()) {
-        match installed.iter().find(|entry| entry["name"].as_str() == Some(name.as_str())) {
-            None => missing.push(name.as_str()),
-            Some(entry) => if let Err(error) = layout.require_program_record(name, &entry["geometry"]) {
-                wrong.push(error.to_string());
-            },
-        }
-    }
+    ensure!(manifest["programs"].is_array(), "PROGRAMS.json has no programs");
+    let integer = programs.iter().filter(|(_, layout)| layout.int().is_some())
+        .map(|(name, layout)| (name.clone(), *layout)).collect();
+    let InstalledProgramErrors { missing, wrong } = check_installed_programs(manifest, &integer);
     ensure!(wrong.is_empty(), "{family} KV records: {}", wrong.join("; "));
     ensure!(missing.is_empty(), "this build has no {family} programs for the selected KV records: {} missing ({})",
         missing.len(), missing.join(", "));
@@ -56,6 +50,15 @@ pub(crate) fn exported_entry(name: &str, layout: MlaKvLayout) -> serde_json::Val
     serde_json::json!({"name": name, "geometry": geometry})
 }
 
+/// `entry` with a plan for each card class, compiled for `first` (170 SMs) and `second` (188).
+#[cfg(test)]
+pub(crate) fn planned_entry(name: &str, first: MlaKvLayout, second: MlaKvLayout) -> serde_json::Value {
+    let plan = |sms: u32, layout| serde_json::json!({"sm_count": sms, "scratch_bytes_at_capacity": {},
+        "geometry": exported_entry(name, layout)["geometry"]});
+    serde_json::json!({"name": name, "geometry": exported_entry(name, first)["geometry"],
+        "card_plans": [plan(170, first), plan(188, second)]})
+}
+
 /// Every one of `programs`, as the exporter records it.
 #[cfg(test)]
 pub(crate) fn exported_manifest(programs: &RecordPrograms) -> serde_json::Value {
@@ -69,15 +72,8 @@ pub(crate) fn assert_published(programs: &RecordPrograms) -> Result<()> {
     let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
         .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
-    let installed = manifest["programs"].as_array().context("installed program inventory")?;
-    for (name, layout) in programs {
-        let found = installed.iter().filter(|entry| entry["name"] == name.as_str()).collect::<Vec<_>>();
-        ensure!(found.len() == 1, "{name}: published {} times", found.len());
-        layout.require_program_record(name, &found[0]["geometry"])?;
-        for plan in found[0]["card_plans"].as_array().into_iter().flatten() {
-            layout.require_program_record(name, &plan["geometry"])?;
-        }
-    }
+    let errors = check_installed_programs(&manifest, programs);
+    ensure!(errors == InstalledProgramErrors::default(), "{errors:?}");
     Ok(())
 }
 
@@ -97,6 +93,18 @@ pub(crate) fn assert_each_program_is_required(family: &str, programs: &RecordPro
             mixed["programs"][index] = exported_entry(name, *other);
             let error = require_in_manifest(family, &mixed, programs).unwrap_err().to_string();
             assert!(error.contains(name.as_str()) && error.contains("was compiled for"), "{name} {other:?}: {error}");
+            mixed["programs"][index] = planned_entry(name, *layout, *other);
+            let error = require_in_manifest(family, &mixed, programs).unwrap_err().to_string();
+            assert!(error.contains(name.as_str()) && error.contains("was compiled for"), "{name} 188 plan {other:?}: {error}");
         }
+        let mut planned = complete.clone();
+        planned["programs"][index] = planned_entry(name, *layout, *layout);
+        require_in_manifest(family, &planned, programs).unwrap();
+        planned["programs"][index]["card_plans"] = serde_json::Value::Null;
+        assert!(require_in_manifest(family, &planned, programs).unwrap_err().to_string().contains(name.as_str()), "{name}");
+        let mut repeated = complete.clone();
+        repeated["programs"].as_array_mut().unwrap().push(exported_entry(name, *layout));
+        let error = require_in_manifest(family, &repeated, programs).unwrap_err().to_string();
+        assert!(error.contains(&format!("{name} is listed 2 times")), "{error}");
     }
 }
