@@ -120,10 +120,30 @@ def _hub_helper_python() -> Path | None:
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate
             raise HubPythonError(f'{setting} is set, but its Python is not a file that can be run')
-    root = (os.environ.get('CUTEAFD_CACHE_ROOT') or os.environ.get('PEERSWARM_CACHES')
-            or '~/Developer/cuteafd/peerswarm.state/caches')
-    candidate = Path(root).expanduser() / 'gate-venv/bin/python'
-    return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
+    # Anchor linked worktrees to the common checkout, including peer worktrees
+    # outside peerswarm.state. Explicit cache roots still win in cache_root().
+    repo = Path(__file__).resolve().parents[2]
+    common = repo
+    if (repo / '.git').exists():
+        try:
+            git = subprocess.run(
+                ['git', '-C', str(repo), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                text=True, capture_output=True, timeout=10,
+            )
+            if git.returncode == 0 and git.stdout.strip():
+                common = Path(git.stdout.strip()).resolve().parent
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    paths_spec = importlib.util.spec_from_file_location('wip_cuteafd_paths', Path(__file__).with_name('cuteafd_paths.py'))
+    paths = importlib.util.module_from_spec(paths_spec)
+    paths_spec.loader.exec_module(paths)
+    candidates = [paths.cache_root(common) / 'gate-venv/bin/python']
+    # Legacy checkout venvs remain usable, but both main and linked checkouts
+    # choose the common checkout's venv. A private HOME must not reach a real one.
+    if common.is_relative_to(Path.home().resolve()):
+        candidates.append(common / '.venv/bin/python')
+    return next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
+
 
 
 def _resolve_remote_main_sha(model: str) -> str:

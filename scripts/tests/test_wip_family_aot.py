@@ -1255,7 +1255,7 @@ def _fake_python(path, script, mode=0o755):
 
 
 def _checkouts_with_recording_venvs(tmp_path):
-    """A private main checkout and linked worktree. Each has a .venv that records any use."""
+    """A private main checkout and linked worktree; the linked venv must never be selected."""
     main, linked, used = tmp_path / 'main', tmp_path / 'linked', tmp_path / 'venv-used'
     shutil.copytree(ROOT / 'scripts/lib', main / 'scripts/lib', ignore=shutil.ignore_patterns('__pycache__'))
     (main / 'peerswarm.toml').write_text('[project]\nname = "test"\n')
@@ -1264,8 +1264,7 @@ def _checkouts_with_recording_venvs(tmp_path):
     for command in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture'],
                     ['worktree', 'add', '-q', '--detach', str(linked)]):
         subprocess.run([*git, *command], check=True, env=git_env, capture_output=True, timeout=60)
-    for checkout in (main, linked):
-        _fake_python(checkout / '.venv/bin/python', f': > {shlex.quote(str(used))}\necho {"d" * 40}\n')
+    _fake_python(linked / '.venv/bin/python', f': > {shlex.quote(str(used))}\necho {"d" * 40}\n')
     return {'main checkout': main, 'linked worktree': linked}, used
 
 
@@ -1275,7 +1274,11 @@ def _checkouts_with_recording_venvs(tmp_path):
 def test_hub_lookup_does_not_depend_on_the_checkout(tmp_path, monkeypatch, layout, setting, python):
     """SETTING (None: the default gate venv) names PYTHON; python3 has no huggingface_hub."""
     checkouts, used = _checkouts_with_recording_venvs(tmp_path)
-    venv = tmp_path / ('named-venv' if setting else 'Developer/cuteafd/peerswarm.state/caches/gate-venv')
+    # In a gate's nested scratch, the shared resolver intentionally ignores the
+    # outer swarm root when it is outside the fake HOME. Exercise that same
+    # policy, and test an explicitly selected noncanonical swarm root below.
+    venv = tmp_path / 'named-venv' if setting else cards.cuteafd_paths.cache_root(
+        checkouts['main checkout'], {'HOME': str(tmp_path)}) / 'gate-venv'
     path = venv / 'bin/python'
     if python == 'a directory':
         path.mkdir(parents=True)
@@ -1302,6 +1305,31 @@ def test_hub_lookup_does_not_depend_on_the_checkout(tmp_path, monkeypatch, layou
     else:
         assert result.stderr == f'cuteafd release: {setting} is set, but its Python is not a file that can be run\n'
     assert str(venv) not in result.stderr and 'private-detail' not in result.stderr
+
+
+@pytest.mark.parametrize('layout', ['linked worktree', 'main checkout'])
+def test_hub_lookup_falls_back_to_common_checkout_venv(tmp_path, layout):
+    checkouts, used = _checkouts_with_recording_venvs(tmp_path)
+    sha = 'c' * 40
+    _fake_python(checkouts['main checkout'] / '.venv/bin/python', f'echo {sha}\n')
+    result = run_launcher_function(
+        tmp_path, 'release_resolve_model_revision "$1" "" "$2"', REVISION_REPO, tmp_path / 'hf',
+        python3=NO_HUB_PYTHON, lib=checkouts[layout] / 'scripts/lib')
+    assert (result.returncode, result.stdout, result.stderr) == (0, sha + '\n', '')
+    assert not used.exists()
+
+
+@pytest.mark.parametrize('layout', ['linked worktree', 'main checkout'])
+def test_hub_lookup_uses_selected_swarm_cache_root(tmp_path, layout):
+    checkouts, used = _checkouts_with_recording_venvs(tmp_path)
+    sha = 'c' * 40
+    main = checkouts['main checkout']
+    _fake_python(main / 'peerswarm.state/caches/gate-venv/bin/python', f'echo {sha}\n')
+    result = run_launcher_function(
+        tmp_path, 'release_resolve_model_revision "$1" "" "$2"', REVISION_REPO, tmp_path / 'hf',
+        python3=NO_HUB_PYTHON, lib=checkouts[layout] / 'scripts/lib', PEERSWARM_ROOT=str(main))
+    assert (result.returncode, result.stdout, result.stderr) == (0, sha + '\n', '')
+    assert not used.exists()
 
 
 def test_revision_check_hint_is_fixed_and_does_not_depend_on_the_checkout(tmp_path):
@@ -1444,6 +1472,33 @@ def test_wip_build_names_the_hub_python_for_the_scope_helper(tmp_path, setting, 
     assert result.returncode == 2
     assert 'could not derive WIP AOT scopes' in result.stderr
     assert named.read_text() == (str(path) if setting == 'CUTEAFD_TEST_PYTHON' else 'unset')
+    assert 'fake-private-detail' not in result.stderr
+
+
+@pytest.mark.parametrize('diagnostic,reason', [
+    ('WIP AOT: CUTEAFD_TEST_PYTHON is set, but its Python is not a file that can be run',
+     'CUTEAFD_TEST_PYTHON is set, but its Python is not a file that can be run'),
+    ('WIP AOT: CUTEAFD_GATE_VENV is set, but its Python is not a file that can be run',
+     'CUTEAFD_GATE_VENV is set, but its Python is not a file that can be run'),
+    ("WIP AOT: ModuleNotFoundError: No module named 'huggingface_hub'", 'huggingface_hub is missing'),
+    ('WIP AOT: no WIP AOT scope mapping for fake-private-detail', 'unsupported FAMILY'),
+    ('WIP AOT: FAMILY=fake-private-detail does not match checkpoint family a', 'does not match checkpoint metadata'),
+    ('WIP AOT: cannot derive WIP AOT family for fake-private-detail: checkpoint config.json is missing; '
+     'download its metadata or set FAMILY in the build config', 'download its metadata or set FAMILY'),
+    ('WIP AOT: cannot derive WIP AOT EXL3 codebook for fake-private-detail', 'check checkpoint metadata and index'),
+    ('WIP AOT: [Errno 2] fake-private-detail', 'check paths and permissions'),
+    ('WIP AOT: cannot seal coordinator slot for fake-private-detail', 'check the program manifest'),
+    ('unknown fake-private-detail', 'helper diagnostic withheld'),
+])
+def test_wip_scope_failure_has_safe_actionable_reason(tmp_path, diagnostic, reason):
+    python3 = ('case "$*" in *"wip_aot_scopes.py --config"*) echo fake-private-detail >&2; '
+               f'printf "%s\\n" {shlex.quote(diagnostic)} >&2; exit 3;; esac\n' + TEST_PYTHON)
+    config = config_file(tmp_path, 'deepseek_v4', 'DeepSeek-V4-Flash', 2)
+    result = run_launcher_function(
+        tmp_path, 'exec bash -x "$1" --config "$2" --role coordinator --dry-run', ROOT / 'wip.sh', config,
+        python3=python3, HF_HUB_OFFLINE='1')
+    assert result.returncode == 2
+    assert reason in result.stderr
     assert 'fake-private-detail' not in result.stderr
 
 

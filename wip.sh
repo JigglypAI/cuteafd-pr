@@ -145,9 +145,43 @@ wip_spark_leg=1
 release_load_config "$config"
 # Resolve once for direct builds too; explicit card/environment scopes win,
 # including an empty expert list or Spark role override.
-wip_scopes="$(python3 "$repo_root/scripts/lib/wip_aot_scopes.py" --config "$config" \
-  --set "SPARK_COUNT=$SPARK_COUNT" --set "RTX_GPUS=$RTX_GPUS" 2>/dev/null)" ||
-  release_die "could not derive WIP AOT scopes; helper diagnostic withheld"
+# Only fixed diagnostics leave the subshell; helper errors may contain Hub/proxy
+# details. Disabling tracing prevents Bash from exposing the captured stderr.
+wip_config_scopes() (
+  { set +x; } 2>/dev/null
+  local error reason status=0
+  { error="$(python3 "$repo_root/scripts/lib/wip_aot_scopes.py" --config "$config" \
+    --set "SPARK_COUNT=$SPARK_COUNT" --set "RTX_GPUS=$RTX_GPUS" 2>&1 >&3)"; } 3>&1 || status=$?
+  ((status != 0)) || return 0
+  case "${error##*$'\n'}" in
+    "WIP AOT: CUTEAFD_TEST_PYTHON is set, but its Python is not a file that can be run"|\
+    "WIP AOT: "*": CUTEAFD_TEST_PYTHON is set, but its Python is not a file that can be run")
+      reason="CUTEAFD_TEST_PYTHON is set, but its Python is not a file that can be run" ;;
+    "WIP AOT: CUTEAFD_GATE_VENV is set, but its Python is not a file that can be run"|\
+    "WIP AOT: "*": CUTEAFD_GATE_VENV is set, but its Python is not a file that can be run")
+      reason="CUTEAFD_GATE_VENV is set, but its Python is not a file that can be run" ;;
+    "WIP AOT: ModuleNotFoundError: No module named 'huggingface_hub'"|\
+    "WIP AOT: "*": ModuleNotFoundError: No module named 'huggingface_hub'")
+      reason="huggingface_hub is missing; set CUTEAFD_TEST_PYTHON to a Python that has it" ;;
+    "WIP AOT: no WIP AOT scope mapping for "*)
+      reason="unsupported FAMILY in the build config" ;;
+    "WIP AOT: FAMILY="*" does not match checkpoint family "*)
+      reason="FAMILY in the build config does not match checkpoint metadata" ;;
+    "WIP AOT: cannot derive WIP AOT family for "*": checkpoint config.json is missing; download its metadata or set FAMILY in the build config")
+      reason="checkpoint config.json is missing; download its metadata or set FAMILY in the build config" ;;
+    "WIP AOT: cannot derive WIP AOT EXL3 codebook for "*)
+      reason="cannot derive the EXL3 codebook; check checkpoint metadata and index" ;;
+    "WIP AOT: cannot seal coordinator slot for "*)
+      reason="cannot seal coordinator slot; check the program manifest and required AOT exports" ;;
+    "WIP AOT: [Errno "*)
+      reason="could not read config or checkpoint metadata; check paths and permissions" ;;
+    *)
+      reason="helper diagnostic withheld; run scripts/lib/wip_aot_scopes.py --config CONFIG_PATH --set SPARK_COUNT=N --set RTX_GPUS=N locally for details (its output may contain private values)" ;;
+  esac
+  release_die "could not derive WIP AOT scopes: $reason"
+)
+wip_scopes="$(wip_config_scopes)" || exit
+
 wip_scope_summary=()
 while IFS='=' read -r key value; do
   if [[ "$key" == CUTEAFD_WIP_PROGRAM_FAMILY ]]; then
