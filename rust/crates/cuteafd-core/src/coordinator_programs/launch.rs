@@ -93,8 +93,8 @@ impl RawManifest {
     }
 
     /// From the manifest the planner already parsed and has not changed. It must be an object with
-    /// a `programs` list, and each program must have its own name. Attaching one checks only the
-    /// number of programs and that each name exists, so a repeated name could hide another program.
+    /// a `programs` list, and each program must have its own name. Planning validates that
+    /// invariant before the FFI attachment checks the manifest against the native table.
     pub fn from_planner_manifest(manifest: Arc<Value>) -> Result<Self, LaunchProgramsError> {
         if manifest.get(SELECTED).is_some() { return Err(LaunchProgramsError::AlreadySelected(SELECTED)); }
         let programs = manifest.get("programs").and_then(Value::as_array).ok_or(MlaRecordError::Manifest)?;

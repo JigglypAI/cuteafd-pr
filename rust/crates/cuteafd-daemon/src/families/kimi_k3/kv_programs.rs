@@ -269,10 +269,14 @@ pub(super) mod tests {
     fn a_bf16_or_fp8_start_opens_its_table_as_before() {
         let formats = KvFormats::new(MlaKvLayout::Fp8, DraftKv::Absent).unwrap();
         let programs = entries(integer());
-        // Wrong, missing and repeated integer programs are none of its business.
+        // Irrelevant integer geometry is not checked by a non-integer start.
         let mut saved = programs.clone();
-        saved[1] = saved[0].clone();
         saved[0]["geometry"] = json!({"kv_cache": "other"});
         opened(formats, &saved, &programs).unwrap();
+
+        // Unique names are required for every launch, independently of its KV format.
+        saved[1] = saved[0].clone();
+        let error = opened(formats, &saved, &programs).unwrap_err();
+        assert!(error.to_string().contains("manifest lists repeated program"), "{error}");
     }
 }
