@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Result};
-use cuteafd_core::{check_installed_programs, InstalledProgramErrors, MlaKvLayout, PhysicalKvLayout};
+use cuteafd_core::{coordinator_programs::program_namespace, check_installed_programs, InstalledProgramErrors, MlaKvLayout, PhysicalKvLayout};
 
 use crate::placement::ProgramSet;
 
@@ -120,11 +120,22 @@ impl KvFormats {
     }
 
     /// `set` without the [`Self::excluded_programs`]: the module charge of the planner and serve.
+    ///
+    /// `set` takes programs by the family a name starts with, which misses K3's compact-core
+    /// writers (`mla_rank_norm_kv*`), so no BF16 or FP8 launch is charged for them: a separate
+    /// bug. An integer launch adds its own integer ones here, so its formats don't widen that gap.
     pub fn launch_programs(self, mut set: ProgramSet) -> ProgramSet {
         let excluded = self.excluded_programs();
         set.names.retain(|name| !excluded.contains(name));
         set.scratch.retain(|(name, _)| !excluded.contains(name));
+        set.names.extend(self.missed_integer_programs());
         set
+    }
+
+    /// This launch's integer programs that no Kimi family's [`ProgramSet`] takes.
+    fn missed_integer_programs(self) -> impl Iterator<Item = String> {
+        self.programs().into_iter().filter(|(name, record)| record.int().is_some()
+            && !matches!(program_namespace(name), Some("kimik3" | "kimik31" | "kimi"))).map(|(name, _)| name)
     }
 
     /// Checks `manifest`'s entries for an integer launch's own KV programs, before a program table
@@ -199,14 +210,41 @@ mod tests {
             assert!(set.names.iter().any(|name| name == "kimik3_new_projection"), "an unknown program must stay visible");
             let kept = set.names.iter().filter(|name| all.contains(*name)).cloned().collect::<BTreeSet<_>>();
             assert!(kept.iter().all(|name| own.contains_key(name)), "{formats:?}");
-            // No launch's set has K3's compact-core writers: their names start with no Kimi family.
+            // The charge bug above: a BF16 or FP8 target's two compact-core writers, and nothing
+            // else. Once they're charged, this fails: then delete this exception.
             let uncharged = own.into_keys().filter(|name| !kept.contains(name)).collect::<BTreeSet<_>>();
-            assert_eq!(uncharged, [576, 640].map(|stride| format!("mla_rank_norm_kv{stride}{}_m4096",
-                formats.target().program_suffix())).into(), "{formats:?}");
+            let writers = [576, 640].map(|stride| format!("mla_rank_norm_kv{stride}{}_m4096", formats.target().program_suffix()));
+            assert_eq!(uncharged, if formats.target().int().is_some() { [].into() } else { writers.into() }, "{formats:?}");
         }
         for record in [MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8] {
             assert!(KvFormats::new(MlaKvLayout::Fp8, DraftKv::Mla(record)).is_err(), "{record:?}");
         }
+    }
+
+    #[test]
+    fn an_integer_launch_is_charged_for_the_writers_its_family_names_miss() {
+        let missed = |formats: KvFormats| formats.missed_integer_programs().collect::<BTreeSet<_>>();
+        for formats in float_formats() { assert!(missed(formats).is_empty(), "{formats:?}"); }
+        let mut every = BTreeSet::new();
+        for formats in integer_formats() {
+            let own = missed(formats);
+            let target = formats.target();
+            let expected = [576, 640].map(|stride| format!("mla_rank_norm_kv{stride}{}_m4096", target.program_suffix()));
+            assert_eq!(own, if target.int().is_some() { expected.into() } else { [].into() }, "{formats:?}");
+            // Whatever the families and whichever programs are published, once each.
+            for families in FAMILIES {
+                for names in [Vec::new(), own.iter().map(String::as_str).collect()] {
+                    let set = formats.launch_programs(ProgramSet::from_names(families, names));
+                    for name in &own {
+                        assert_eq!(set.names.iter().filter(|kept| *kept == name).count(), 1, "{formats:?} {families:?} {name}");
+                    }
+                }
+            }
+            every.extend(own);
+        }
+        // All of them, out of the 161: every other name starts with a Kimi family.
+        assert_eq!(every.len(), 8);
+        assert_eq!(every, integer_record_programs().into_iter().filter(|name| name.starts_with("mla_")).collect());
     }
 
     #[test]
