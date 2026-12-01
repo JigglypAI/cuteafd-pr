@@ -30,23 +30,19 @@ impl Checked {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let manifest = serde_json::from_slice::<serde_json::Value>(&bytes)
             .with_context(|| format!("parsing {}", path.display()))?;
-        let mut names = std::collections::BTreeSet::new();
-        for entry in manifest["programs"].as_array().context("manifest has no programs")? {
-            let name = entry["name"].as_str().context("program without a name")?;
-            ensure!(names.insert(name), "{}: program {name} is listed more than once", path.display());
-        }
-        formats.require_installed(&manifest)?;
+        formats.require_installed(&manifest).with_context(|| format!("checking {}", path.display()))?;
         Ok(Self { sha256: Sha256::digest(&bytes).into(), manifest })
     }
 
-    /// `programs` opens its manifest itself, so nothing shows that it read these bytes (the file
-    /// can change and change back). Instead, everything it takes from a manifest must be the same.
+    /// [`open`] attaches this manifest itself, but a test's start opens its own table. Everything
+    /// a table takes from a manifest must be the same, for both cards: it keeps both cards' plans.
     fn require_table(&self, programs: &Programs<'_>) -> Result<()> {
+        [170, 188].into_iter().try_for_each(|sms| self.require_card(programs, sms))
+    }
+
+    fn require_card(&self, programs: &Programs<'_>, sms: u32) -> Result<()> {
         let mut manifest = self.manifest.clone();
-        let planned = manifest["programs"].as_array().into_iter().flatten().any(|entry| entry.get("card_plans").is_some());
-        if planned {
-            cuteafd_core::coordinator_programs::select_card_plans(&mut manifest, programs.library().sm_count()?.try_into()?)?;
-        }
+        cuteafd_core::coordinator_programs::select_card_plans(&mut manifest, sms)?;
         // As `Programs` reads them.
         let capacity = |name: &str| manifest["capacities"][name].as_u64().and_then(|rows| usize::try_from(rows).ok());
         ensure!(programs.capacities() == ProgramCapacities { decode_rows: capacity("decode_rows"),
@@ -61,7 +57,7 @@ impl Checked {
         ensure!(programs.names().count() == entries.len(), "program table: program count differs");
         for name in programs.names() {
             let entry = entries.get(name).with_context(|| format!("program table: {name} isn't in the checked manifest"))?;
-            let spec = programs.spec(name)?;
+            let spec = programs.spec_for_sms(name, sms.try_into()?)?;
             let pointers = entry["pointers"].as_array().into_iter().flatten()
                 .map(|pointer| pointer["name"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>();
             let scratch = entry["scratch_bytes_at_capacity"].as_object().into_iter().flatten()
@@ -87,8 +83,18 @@ pub(super) struct Opened<'a> {
 /// `library`'s programs with `path`'s manifest, checked first if `formats` has an integer record.
 pub(super) fn open<'a>(library: &'a NativeLibrary, path: &Path, formats: KvFormats) -> Result<Opened<'a>> {
     let checked = formats.is_integer().then(|| Checked::read(path, formats)).transpose()?;
-    let programs = library.programs()?.with_manifest(path)?;
+    let programs = table(library, path, checked.as_ref())?;
     Ok(Opened { programs, formats, checked })
+}
+
+/// `library`'s programs with the `checked` manifest itself, never read again. Without one, with
+/// `path`'s.
+fn table<'a>(library: &'a NativeLibrary, path: &Path, checked: Option<&Checked>) -> Result<Programs<'a>> {
+    let programs = library.programs()?;
+    match checked {
+        Some(checked) => programs.with_manifest_value(checked.manifest.clone()),
+        None => programs.with_manifest(path),
+    }
 }
 
 impl Opened<'_> {
@@ -164,6 +170,10 @@ pub(super) mod tests {
             let error = format!("{:#}", opened(formats, &saved, &programs).unwrap_err());
             assert!(error.contains("is listed more than once"), "{error}");
         }
+        // A repeated program this launch doesn't use is refused, though none is missing.
+        let saved = [&programs[..], &programs[programs.len() - 1..]].concat();
+        let error = format!("{:#}", opened(formats, &saved, &programs).unwrap_err());
+        assert!(error.contains("kimik3_router_scores is listed more than once"), "{error}");
         for missing in 0..programs.len() - 1 {
             let mut saved = programs.clone();
             let name = saved.remove(missing)["name"].as_str().unwrap().to_owned();
@@ -174,17 +184,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_table_takes_the_checked_manifest_even_if_the_file_changes() {
+        let formats = integer();
+        let programs = entries(formats);
+        let fixture = Fixture::build_for_tests().unwrap();
+        let native = fixture.load().unwrap();
+        fixture.register_programs(&native, &programs).unwrap();
+        let path = fixture.directory().join("PROGRAMS.json");
+        write(&path, &manifest(&programs));
+        let checked = Checked::read(&path, formats).unwrap();
+        let mut other = manifest(&programs);
+        other["programs"][0]["geometry"]["extra"] = 1.into();
+        write(&path, &other);
+        checked.require_table(&table(&native, &path, Some(&checked)).unwrap()).unwrap();
+        // Reading the file again would have taken the changed contents.
+        let error = checked.require_table(&table(&native, &path, None).unwrap()).unwrap_err().to_string();
+        assert!(error.contains("geometry differs"), "{error}");
+    }
+
+    #[test]
     fn a_table_must_have_every_field_of_the_checked_manifest() {
         let formats = integer();
         let programs = entries(formats);
-        let changed = |change: &dyn Fn(&mut Value)| {
-            let mut other = manifest(&programs);
+        let changed_from = |programs: &[Value], change: &dyn Fn(&mut Value)| {
+            let mut other = manifest(programs);
             change(&mut other);
             let fixture = Fixture::build_for_tests().unwrap();
             let native = fixture.load().unwrap();
-            fixture.register_programs(&native, &programs).unwrap();
+            fixture.register_programs(&native, programs).unwrap();
             let (path, read) = (fixture.directory().join("PROGRAMS.json"), fixture.directory().join("read.json"));
-            write(&path, &manifest(&programs));
+            write(&path, &manifest(programs));
             write(&read, &other);
             // The table came from other contents, and the file was the checked one before and after.
             let table = native.programs().unwrap().with_manifest(&read).unwrap();
@@ -195,7 +224,25 @@ pub(super) mod tests {
             assert_eq!(start, direct);
             start
         };
+        let changed = |change: &dyn Fn(&mut Value)| changed_from(&programs, change);
         changed(&|_| {}).unwrap();
+        // A table keeps both cards' plans, so a difference in either one counts. The fixture has
+        // 1 SM, so it uses plan 0 (170 SMs); plan 1 (188 SMs) is only the other card's.
+        for index in [0, programs.len() - 1] {
+            let mut planned = programs.clone();
+            let entry = planned[index].clone();
+            planned[index]["card_plans"] = [170, 188].map(|sms| json!({"sm_count": sms, "geometry": entry["geometry"],
+                "scratch_bytes_at_capacity": entry["scratch_bytes_at_capacity"]})).into_iter().collect();
+            changed_from(&planned, &|_| {}).unwrap();
+            for card in [0, 1] {
+                for (message, field, key) in [("geometry differs", "geometry", "extra"),
+                    ("scratch differs", "scratch_bytes_at_capacity", "scratch")] {
+                    let error = changed_from(&planned, &|manifest|
+                        manifest["programs"][index]["card_plans"][card][field][key] = 32.into()).unwrap_err();
+                    assert!(error.contains(message), "{index} {card}: {error}");
+                }
+            }
+        }
         // The last entry isn't a KV program: everything the table holds must match.
         for index in [0, programs.len() - 1] {
             for (message, change) in [

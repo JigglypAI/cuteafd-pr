@@ -1,7 +1,7 @@
 //! The programs of each MLA record of Kimi K3 / K3.1, by full export name.
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::{coordinator_programs::program_namespace, check_installed_programs, InstalledProgramErrors, MlaKvLayout, PhysicalKvLayout};
 
 use crate::placement::ProgramSet;
@@ -152,11 +152,17 @@ impl KvFormats {
 
     /// Checks `manifest`'s entries for an integer launch's own KV programs, before a program table
     /// can merge repeated names. It needs its complete sets, by the shared rule: each program
-    /// once, compiled for its record on either card ([`check_installed_programs`]). A launch
+    /// once, compiled for its record on either card ([`check_installed_programs`]). No other
+    /// program may be repeated either, so planning and a start refuse the same manifests. A launch
     /// without an integer record refuses nothing here: its programs are in every build, and the
     /// ones it uses are checked as they load, as before.
     pub fn require_installed(self, manifest: &serde_json::Value) -> Result<()> {
         if !self.is_integer() { return Ok(()); }
+        let mut names = BTreeSet::new();
+        for entry in manifest["programs"].as_array().context("manifest has no programs")? {
+            let name = entry["name"].as_str().context("program without a name")?;
+            ensure!(names.insert(name), "program {name} is listed more than once");
+        }
         let InstalledProgramErrors { missing, wrong } = check_installed_programs(manifest, &self.programs());
         ensure!(wrong.is_empty(), "Kimi KV records: {}", wrong.join("; "));
         ensure!(missing.is_empty(), "this build doesn't have the complete set of Kimi KV programs for target {} and drafter {:?} \
@@ -169,7 +175,6 @@ impl KvFormats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::{Context, Result};
 
     /// The published all-family manifest of the placement inputs (`cpu-gate`'s).
     fn installed_manifest() -> Result<serde_json::Value> {
@@ -295,7 +300,7 @@ mod tests {
                 let entry = changed.remove(index);
                 refused(&changed, "missing");
                 // Identical or not, a repeated entry is ambiguous once a table is keyed by name.
-                refused(&[&programs[..], std::slice::from_ref(&entry)].concat(), "is listed 2 times");
+                refused(&[&programs[..], std::slice::from_ref(&entry)].concat(), "is listed more than once");
                 changed = programs.clone();
                 changed[index]["geometry"] = serde_json::json!({"page_rows": 64});
                 refused(&changed, "does not say which KV record");

@@ -14,8 +14,9 @@ pub(crate) struct ServeArgs {
     #[command(flatten)] pub media: crate::shared::vision::still::Options,
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
-    /// Target and drafter share the exact selected MLA record.
-    /// `MLA_KV_CACHE`: MLA latent records (`content[:rope]`; the RoPE key stays BF16).
+    /// `MLA_KV_CACHE`: the target's MLA latent records (`content[:rope]`; the RoPE key is BF16
+    /// unless `:i8` is given). The drafter's format is separate (`--draft-kv-cache`). Integer
+    /// records are refused until this build serves them.
     #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_kimi)] pub kv_cache: cuteafd_core::MlaKvLayout,
     #[arg(long)] pub snapshot: PathBuf,
     /// Aggregate executed routed-expert selections on each canonical producer GPU.
@@ -47,7 +48,8 @@ pub(crate) struct ServeArgs {
     #[arg(long)] pub model_id: Option<String>,
     /// Opt in to a checkpoint-native MLA DFlash2 or GQA block dSpark drafter.
     #[arg(long)] pub draft: Option<PathBuf>,
-    /// Independent windowed block-drafter KV record format.
+    /// The drafter's own KV format, separate from the target's: bf16 or fp8, and i8 for MLA
+    /// DFlash2 rings only once this build serves Kimi's integer records.
     #[arg(long,default_value="fp8",value_parser=super::draft::parse_kv)] pub draft_kv_cache: cuteafd_core::KvPrecision,
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)] pub draft_fp8: bool,
     /// Split the native draft cache and attention over both physical GPUs.
