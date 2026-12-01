@@ -89,9 +89,9 @@ impl MimoKvFormats {
     /// Programs used to estimate the code still pending after the device's preload sample.
     pub fn pending_programs<'a>(self, family: &str, split: bool, names: impl IntoIterator<Item = &'a str>)
         -> crate::placement::ProgramSet {
-        // Legacy admission counts a published split namespace even on TP1 (#106).
-        // Its existing shipping allowance is reviewed separately from native records.
-        let families = crate::plan::layout::program_families(family, split || !self.requires_p3c());
+        // Match preload and offline planning: whole programs on TP1; both
+        // whole and head-split namespaces on TP2, regardless of KV format.
+        let families = crate::plan::layout::program_families(family, split);
         let namespaces = families.iter().map(String::as_str).collect::<Vec<_>>();
         crate::placement::ProgramSet::from_names(&namespaces, names.into_iter().filter(|name| self.program_enabled(name)))
     }

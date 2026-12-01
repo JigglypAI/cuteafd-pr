@@ -73,11 +73,9 @@ fn flash_and_pro_code_totals_match_their_rank_and_record_inventory() {
                         let offline = ProgramSet::from_manifest_filtered(&manifest, &namespaces, |name| formats.program_enabled(name));
                         assert_eq!(offline.names, selected, "{base} TP{ranks} {formats:?} offline");
 
-                        // Existing TP1 pending forecasts include available split names for legacy only (#106).
-                        let startup_expected = if native { selected.clone() }
-                            else { expected_names(base, table_has_split, &[], &[]) };
+                        // TP1 must exclude head-split names even when present in a global table.
                         let startup = formats.pending_programs(base, ranks == 2, available.iter().map(String::as_str));
-                        assert_eq!(startup.names, startup_expected, "{base} TP{ranks} {formats:?} startup");
+                        assert_eq!(startup.names, selected, "{base} TP{ranks} {formats:?} startup");
                         let code_bytes = expected_bytes(selected.len());
                         assert_eq!(offline.module_bytes(), code_bytes);
                         let (bytes, basis) = if base == "mimof" && ranks == 1 {
@@ -88,8 +86,13 @@ fn flash_and_pro_code_totals_match_their_rank_and_record_inventory() {
                             let item = runtime_charge(Some(&manifest), base, ranks, rank, capacity, formats);
                             assert_eq!((item.bytes, item.basis), (bytes, basis), "{base} TP{ranks} {formats:?} offline charge");
                             let live = loaded_code_allowance(base, "*", ranks == 2, rank as u8, &arch, Some(&startup));
-                            assert_eq!((live.bytes, live.basis), (expected_bytes(startup_expected.len()), Basis::Estimated));
-                            if native { assert_eq!(live.bytes, code_bytes); }
+                            assert_eq!((live.bytes, live.basis), (code_bytes, Basis::Estimated));
+                            if !native {
+                                assert_eq!(live.bytes, if selected_split { 40 * MIB } else { 36 * MIB });
+                                assert_eq!(live.pending(arch.context_bytes, arch.context_bytes), code_bytes);
+                                assert_eq!(live.pending(arch.context_bytes + 36 * MIB, arch.context_bytes),
+                                    if selected_split { 4 * MIB } else { 0 });
+                            }
                             assert_eq!(live.pending(arch.context_bytes + live.bytes, arch.context_bytes), 0);
                         }
                     }
