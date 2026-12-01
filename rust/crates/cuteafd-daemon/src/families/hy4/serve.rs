@@ -52,7 +52,8 @@ pub(crate) struct ServeArgs {
     pub peers: Vec<SocketAddr>,
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    /// `MLA_KV_CACHE`: MLA latent records (`content[:rope]`; the RoPE key stays BF16).
+    /// `MLA_KV_CACHE`: MLA latent records (`content[:rope]`; the RoPE key is BF16 unless `:i8` follows
+    /// integer content).
     #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_hy4)]
     pub kv_format: MlaKvLayout,
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<usize>)]

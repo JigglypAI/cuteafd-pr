@@ -710,3 +710,39 @@ fn hy4_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
     assert_ne!(on_layout, off_layout);
     assert_eq!(off_layout, zero_reserve_layout, "Hy4 decode_graphs=off must match GPU_GRAPH_RESERVE=0 plan");
 }
+
+#[test]
+fn hy4_refuses_tp2_dflash_before_its_missing_programs() -> anyhow::Result<()> {
+    use crate::families::hy4::admission::{self, Coordinator, FactsRequest};
+    use crate::placement::families::hy4 as hy4_place;
+    use crate::placement::planner::PrefillShape;
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::Original)?;
+    let checkpoint = crate::plan::Checkpoint::open_view(&selected)?;
+    let catalog = crate::read_expert_catalog_view(&selected)?;
+    let model = Model::open(&checkpoint)?;
+    // The manifest lists nothing, so an integer launch that reached the program check would name
+    // missing programs instead.
+    let refuse = |kv_format, gpus: usize, dfly2, tp2_dflash| admission::gather(&FactsRequest {
+        checkpoint: &checkpoint, catalog: &catalog, cfg: &model.cfg, model_core: &model.core, kv_format, dfly2, tp2_dflash,
+        manifest_path: Some(&manifest), coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
+        attention: AttentionPlacement::Heads, spark_ranks: 4, spark_bytes: vec![120 << 30; 4],
+        prefill: PrefillShape { rows: 2048, waves: 3 }, decode_rows: hy4_place::DECODE_ROWS, context_tokens: 0,
+        pool_tokens: None, target_pool_tokens: None, sequences: 16, host: (512 << 30, 400 << 30), host_cache_bytes: None,
+        prefix_entries: 64, replies: cuteafd_core::spark_reply::SparkReplyFormats::default(), decode_graphs: true,
+        expert_usage: false, resident_weight_limit: None, vision: crate::plan::MediaMode::Off, vision_replicas: 1,
+        media_cache_bytes: None,
+    }).err().map(|refused| refused.what);
+    for format in [MlaKvLayout::I8, MlaKvLayout::I4RopeI8, MlaKvLayout::Fp8] {
+        for (gpus, dfly2) in [(1, true), (1, false), (2, false)] {
+            assert_eq!(refuse(format, gpus, dfly2, true).as_deref(),
+                Some("Hy4 TP2_DFLASH requires two coordinator GPUs and DFly2"), "{format:?} {gpus} GPUs, DFly2 {dfly2}");
+        }
+    }
+    // Without TP2_DFLASH, the same launch is refused for its missing programs.
+    for dfly2 in [true, false] {
+        let what = refuse(MlaKvLayout::I8, 1, dfly2, false).expect("an empty manifest has no i8 programs");
+        assert!(what.contains("this build has no Hy4 programs"), "DFly2 {dfly2}: {what}");
+    }
+    Ok(())
+}
