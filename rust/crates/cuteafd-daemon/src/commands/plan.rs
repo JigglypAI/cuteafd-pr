@@ -2865,7 +2865,7 @@ mod tests {
         let k2_selects = |family: &str, key: &str, label: &str| match key {
             MLA_KV_CACHE => label.parse::<cuteafd_core::MlaKvLayout>().is_ok() && match family {
                 "glm5" | "mistral_large4" => glm,
-                "glm5_flash" => glm && !label.ends_with(":i8"),
+                "glm5_flash" => cuteafd_core::GLM_FLASH_K2_MLA_KV_SERVING && !label.ends_with(":i8"),
                 "kimi_k3" => kimi,
                 "hy4" => hy4,
                 _ => false,
