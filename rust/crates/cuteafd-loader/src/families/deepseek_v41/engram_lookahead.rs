@@ -264,6 +264,41 @@ impl EngramRdmaConfig {
     }
 }
 
+impl EngramRdmaConfig {
+    /// Fetch jobs ONE batch of `tokens` tokens enqueues for one Engram layer:
+    /// every token reads one row per column of the layer, so an owner holding
+    /// `c` of the layer's columns is asked for `tokens x c` rows, split into
+    /// frames of `frame_rows`. The worst layer is returned.
+    pub fn jobs_per_batch(&self, tokens: usize) -> usize {
+        // Column `layer x ENGRAM_HEADS + head` (`cuteafd_core::engram_column_for_row`).
+        (0..cuteafd_core::ENGRAM_LAYERS.len()).map(|layer| (0..self.column_map.hosts()).map(|host| {
+            let owned = self.column_map.columns_of(host).into_iter()
+                .filter(|column| column / cuteafd_core::ENGRAM_HEADS == layer).count();
+            (tokens * owned).div_ceil(self.frame_rows)
+        }).sum::<usize>()).max().unwrap_or(0)
+    }
+
+    /// The fetch queue must hold one whole batch of the
+    /// largest gather the pipeline stages (`tokens` = the staging shape's
+    /// rows: one prefill unit). A batch enqueues every (owner, frame) job
+    /// before it waits for any, and batches are serialised by the shared row
+    /// source's lock, so the queue's high-water mark is exactly one batch.
+    /// A queue shallower than that refuses the batch's tail as `QueueFull`
+    /// on EVERY prefill gather, which fails those owners and opens their
+    /// breakers for every later batch (an early production run: depth 12
+    /// against 72 jobs for a 2,752-token unit at 992-row frames on six
+    /// hosts). Refused at start, naming the arithmetic.
+    pub fn ensure_queue_holds_batch(&self, tokens: usize) -> Result<()> {
+        let jobs = self.jobs_per_batch(tokens);
+        anyhow::ensure!(jobs <= self.queue_depth,
+            "{ENGRAM_FETCH_QUEUE_DEPTH_ENV}={} cannot hold one Engram batch: a gather of {tokens} tokens enqueues \
+            {jobs} fetch jobs ({} hosts, {ENGRAM_FRAME_ROWS_ENV}={} rows per frame, one row per token and owned \
+            column); set {ENGRAM_FETCH_QUEUE_DEPTH_ENV} to at least {jobs}",
+            self.queue_depth, self.column_map.hosts(), self.frame_rows);
+        Ok(())
+    }
+}
+
 /// Engram layer index (0/1) of model layer `layer` (1/14).
 fn engram_layer_index(layer: u8) -> Option<usize> {
     cuteafd_core::ENGRAM_LAYERS.iter().position(|&candidate| candidate == u32::from(layer))
@@ -622,6 +657,9 @@ pub struct EngramFetchJob {
     /// Host index in the column map.
     pub owner: usize,
     pub ids: Vec<u32>,
+    /// When the submitter enqueued the job (the queue wait runs from its
+    /// batch's start, at most this instant).
+    pub queued: Instant,
     reply: SyncSender<Result<Vec<Vec<u8>>, EngramRemoteError>>,
     posted: SyncSender<Instant>,
     abandoned: Arc<AtomicBool>,
@@ -762,7 +800,7 @@ impl EngramFetchQueue {
         jobs.retain(|job| !job.is_abandoned());
         if jobs.len() >= self.capacity { return refuse(EngramRemoteError::QueueFull); }
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-        jobs.push_back(EngramFetchJob { request_id, layer, owner, ids: ids.to_vec(), reply, posted,
+        jobs.push_back(EngramFetchJob { request_id, layer, owner, ids: ids.to_vec(), queued: Instant::now(), reply, posted,
             abandoned: Arc::clone(&abandoned) });
         self.counters.record_queue_depth(jobs.len());
         Ok(PendingFetch { ids: ids.len(), reply: reply_rx, posted: posted_rx, abandoned })
@@ -1008,6 +1046,28 @@ mod tests {
     /// A V4.1 piece: one reactor batch of 24-row tokens (2048 / 24, in 64-token steps).
     const PIECE_TOKENS: usize = 64;
     use std::os::unix::fs::FileExt;
+
+    /// The queue holds one whole batch or the start refuses.
+    /// Numbers are from an early production run: six hosts (`even:6`, 4 of a
+    /// layer's 24 columns each), 992-row frames, `PREFILL_ROWS=2752`, and the
+    /// measured look-ahead piece (64 tokens). Its depth of 12 held a piece
+    /// (6 jobs) but not a prefill gather (2,752 x 4 = 11,008 rows per owner =
+    /// 12 frames, x 6 owners = 72 jobs): `failed_queue_full` 1,186 / 3,868.
+    #[test]
+    fn the_fetch_queue_must_hold_one_whole_batch() -> Result<()> {
+        let config = |depth: &str| EngramRdmaConfig::from_lookup(|key| Some(match key {
+            ENGRAM_RDMA_ENV => "on", ENGRAM_COLUMN_MAP_ENV => "even:6", ENGRAM_FETCH_QUEUE_DEPTH_ENV => depth,
+            ENGRAM_FRAME_ROWS_ENV => "992", ENGRAM_POST_INFLIGHT_ENV => "0", _ => "500" }.to_owned())).map(|config| config.expect("knob on"));
+        let depth12 = config("12")?;
+        assert_eq!(depth12.jobs_per_batch(64), 6, "one look-ahead piece: one frame per owner");
+        assert_eq!(depth12.jobs_per_batch(2752), 72, "one prefill unit: 12 frames per owner");
+        depth12.ensure_queue_holds_batch(64)?;
+        let refused = format!("{:#}", depth12.ensure_queue_holds_batch(2752).expect_err("12 < 72"));
+        assert!(refused.contains("CUTEAFD_ENGRAM_FETCH_QUEUE_DEPTH=12") && refused.contains("72 fetch jobs"), "{refused}");
+        config("72")?.ensure_queue_holds_batch(2752)?;
+        assert!(config("71")?.ensure_queue_holds_batch(2752).is_err());
+        Ok(())
+    }
 
     fn table(layer: usize, rows: &[u64]) -> Result<Arc<EngramTable>> {
         let weights = tempfile::NamedTempFile::new()?;

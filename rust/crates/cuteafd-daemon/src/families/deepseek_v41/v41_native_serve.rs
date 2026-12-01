@@ -340,6 +340,9 @@ fn engram_pipeline(lib: &NativeLibrary, catalog: &cuteafd_loader::OfficialV41Cat
     // prefill share for the concurrent working set (`--concurrency`), not one
     // request's look-ahead window (measured).
     let shape = admitted.host.engram_shape.with_concurrency(args.concurrency as usize);
+    // The largest batch the remote arm is asked for is one
+    // staged gather of `shape.rows()` tokens; the fetch queue must hold it.
+    if let Some(remote) = remote { remote.config().ensure_queue_holds_batch(shape.rows())?; }
     // SAFETY: the checkpoint remains immutable for all mapping lifetimes.
     let pipeline = unsafe { cuteafd_loader::EngramPipeline::new_admitted(lib, catalog, map, shape,
         admitted.host.mapped.clone())? };
