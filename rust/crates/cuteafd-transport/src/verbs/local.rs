@@ -626,6 +626,7 @@ impl LocalVerbsExpertConnection {
             // slot's receive is reposted (below), so the coordinator's next
             // request finds that receive posted.
             let mut deferred_final: Option<(usize, usize, u64)> = None;
+            let engram_reply = crate::is_engram_fetch_view(&request);
             serve_request(engram.as_deref(), &request, device_payload, &mut execute, &mut |response| {
                 if final_response_emitted {
                     bail!(
@@ -642,7 +643,7 @@ impl LocalVerbsExpertConnection {
                 let response_wire_bytes_for_chunk = match response {
                     ProtocolV2ExecutorResponseRef::Host(response) => {
                         let response_prefix =
-                            response_frame.encode_borrowed_response_prefix(&response)?;
+                            encode_host_reply_prefix(response_frame, &response, engram_reply)?;
                         let wire_bytes = response_prefix
                             .len()
                             .checked_add(response.partial_output_payload.len())
@@ -918,6 +919,17 @@ where
         return emit(ProtocolV2ExecutorResponseRef::Host(response.as_borrowed()));
     }
     execute(request, payload, emit)
+}
+
+/// The framed prefix of one host reply, encoded into the connection's
+/// (endpoint-admitted) reply frame. `engram_reply` says the request being
+/// answered is a kind-5 Engram fetch ([`crate::is_engram_fetch_view`]).
+/// The one place the persistent connection picks the reply's
+/// bound, so the test below drives the rule the connection runs.
+fn encode_host_reply_prefix<'a>(frame: &'a mut ExpertProtocolV2FrameBuffer,
+    response: &crate::ExpertProtocolV2ResponseRef<'_>, engram_reply: bool) -> Result<&'a [u8]> {
+    let _ = engram_reply;
+    frame.encode_borrowed_response_prefix(response)
 }
 
 /// Whether a connection holding `held` deferred requests may receive another:
@@ -1445,4 +1457,62 @@ mod engram_serve_tests {
         assert_eq!((frames[0].0.request_id, frames[0].1.as_slice()), (5, &[1u8, 2, 3, 4, 5, 6, 7, 8][..]));
         Ok(())
     }
+    /// FAILING-FIRST for an early production run (100 % of
+    /// 130,749 / 51,046 fetch jobs failed, 0 served). The Engram host-landing
+    /// session set leases a decode-width ModelAdmission endpoint (128 rows,
+    /// `v41_native_serve/admission.rs` `decode_link`), so the worker's reply
+    /// frame is admitted for 128 expert rows. A kind-5 reply's `row_count` is
+    /// the number of ENGRAM row ids (264 B each), and the first look-ahead
+    /// piece asked every owner for ~256 of them: all six Sparks logged
+    /// `native RoCE peer removed error=response rows 252 exceed admitted prefix
+    /// capacity 128` (two workers; 256 on the other four) at 06:09:44Z and
+    /// dropped the connection, so no fetch was ever answered.
+    ///
+    /// This drives the connection's own reply rule ([`encode_host_reply_prefix`])
+    /// on a frame admitted exactly as the worker admits it
+    /// (`for_endpoint_response`), with the fetch sizes of that log.
+    #[test]
+    fn a_kind_five_reply_wider_than_the_endpoints_expert_rows_is_framed_not_refused() -> Result<()> {
+        use cuteafd_core::{SparkEndpoint, SparkIngress};
+        let endpoint = SparkEndpoint { ring_depth: None, capacity: 128, ingress: SparkIngress::Fp8K32,
+            partial_reply_bytes: None };
+        for rows in [128u32, 136, 252, 256, 992] {
+            let mut frame = ExpertProtocolV2FrameBuffer::for_endpoint_response(endpoint)?;
+            let admitted = (frame.capacity(), frame.as_ptr());
+            let ids: Vec<u32> = (0..rows).collect();
+            let fetch = crate::build_engram_fetch_request(cuteafd_loader::ENGRAM_FETCH_REQUEST_ID_BASE, 14, &ids, 0)?
+                .encode()?;
+            let view = ExpertProtocolV2RequestView::parse(&fetch)?;
+            let engram_reply = crate::is_engram_fetch_view(&view);
+            assert!(engram_reply);
+            let payload = ProtocolV2RequestDevicePayload { hidden_payload: Default::default(), response_slot: None,
+                execution_lane: 0 };
+            let mut framed = None;
+            serve_request(Some(&Shard), &view, payload,
+                &mut |_, _, _| bail!("a kind-5 fetch never reaches an execution"),
+                &mut |response| {
+                    let ProtocolV2ExecutorResponseRef::Host(response) = response else { bail!("a device reply") };
+                    let prefix = encode_host_reply_prefix(&mut frame, &response, engram_reply)
+                        .with_context(|| format!("framing the reply to a {rows}-row Engram fetch"))?;
+                    framed = Some((prefix.len(), response.header.row_count, response.partial_output_payload.len()));
+                    Ok(())
+                })?;
+            let (prefix, reply_rows, payload) = framed.context("the fetch emitted no reply")?;
+            assert_eq!((reply_rows, payload), (rows, rows as usize * crate::ENGRAM_ROW_BYTES));
+            // The reply is bounded in bytes, as the fetch was admitted: header + rows x 264 B.
+            assert_eq!(prefix + payload, crate::engram_fetch_reply_wire_bytes(rows as usize)?);
+            // The admitted prefix still never grows (it holds no row indices for a fetch).
+            assert_eq!((frame.capacity(), frame.as_ptr()), admitted, "{rows} rows: the admitted prefix was reallocated");
+        }
+        // The expert-row bound still holds for a WAVE reply on the same endpoint.
+        let mut frame = ExpertProtocolV2FrameBuffer::for_endpoint_response(endpoint)?;
+        for (rows, accepted) in [(128u32, true), (129, false)] {
+            let wave = crate::ExpertProtocolV2Response::new(5, 1, 3, rows, 4, crate::ExpertV2Dtype::Bf16,
+                crate::ExpertProtocolV2Status::Ok, vec![0; rows as usize * 8])?;
+            assert_eq!(encode_host_reply_prefix(&mut frame, &wave.as_borrowed(), false).is_ok(), accepted,
+                "a {rows}-row wave reply on a 128-row endpoint");
+        }
+        Ok(())
+    }
+
 }
