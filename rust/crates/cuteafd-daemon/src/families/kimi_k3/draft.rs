@@ -716,6 +716,7 @@ fn tap_offset(to: usize, rows: usize, stride: usize, tap_rows: usize) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_core::PhysicalKvLayout;
     /// Fixed lane rows for these tap fixtures, independent of serving defaults.
     const TARGET_TAP_ROWS: usize = 4096;
 
