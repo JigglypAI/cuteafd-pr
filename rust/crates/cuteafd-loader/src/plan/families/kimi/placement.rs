@@ -233,7 +233,8 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             let families = program_families(cfg.dsa.is_some(), !model.core.projections.is_empty());
             let native_manifest = input.programs_manifest(path)?;
             let native = model.core.native_programs(unit, gpus, Some(&native_manifest))?;
-            let mut programs = formats.launch_programs(ProgramSet::from_manifest(manifest, families));
+            let mut programs = formats.charged_programs(ProgramSet::from_manifest(manifest, families),
+                model.core.has_split_core());
             programs.names.extend(native.programs);
             programs.names.sort();
             programs.names.dedup();

@@ -378,7 +378,8 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         (true, false) => &["kimik3", "kimik31"][..],
         (true, true) => &["kimik3", "kimik31", "kimi"][..],
     };
-    let selected = charged_programs(formats, program_families, programs.names(), &native_exports.programs);
+    let selected = charged_programs(formats, program_families, programs.names(), &native_exports.programs,
+        core.has_split_core());
     for (rank, sample) in inventory.gpus.iter().enumerate() {
         let pending = crate::shared::inventory::pending_code(library, sample.device, rank, RANKS == 2,
             "kimik3", "exl3", &selected)?;
@@ -614,11 +615,12 @@ fn admission_snapshot(admitted: &admission::Admission<'_>,
 }
 
 /// The programs a launch's module charge counts: its families' exports without the KV programs
-/// `formats` leaves out (the planner's rule), and its native ones.
+/// `formats` leaves out, with the compact-core writers it adds (the planner's rule), and its native ones.
 pub(super) fn charged_programs<'a>(formats: cuteafd_loader::families::kimi_k3::records::KvFormats,
-    families: &[&str], names: impl IntoIterator<Item = &'a str>, native: &[String])
+    families: &[&str], names: impl IntoIterator<Item = &'a str>, native: &[String], split_core: bool)
     -> cuteafd_loader::placement::ProgramSet {
-    let mut selected = formats.launch_programs(cuteafd_loader::placement::ProgramSet::from_names(families, names));
+    let mut selected = formats.charged_programs(
+        cuteafd_loader::placement::ProgramSet::from_names(families, names), split_core);
     selected.names.extend(native.iter().cloned());
     selected.names.sort();
     selected.names.dedup();
@@ -665,11 +667,13 @@ mod tests {
             .into_iter().flat_map(|families| formats.map(|formats| (families, formats))) {
             let mut today = cuteafd_loader::placement::ProgramSet::from_names(families, published.iter().copied());
             today.names.sort();
-            let charged = charged_programs(formats, families, published.iter().copied(), &[]);
-            assert_eq!(charged, today, "{families:?}: today's charged programs changed");
-            let mixed = charged_programs(formats, families, full.iter().copied(), &[]);
-            assert_eq!(mixed.module_bytes(), charged.module_bytes(), "{families:?}: serve charges an integer record");
-            assert_eq!(mixed, charged, "{families:?}: serve counts an integer record");
+            for split_core in [false, true] {
+                let charged = charged_programs(formats, families, published.iter().copied(), &[], split_core);
+                assert_eq!(charged, today, "{families:?}: today's charged programs changed");
+                let mixed = charged_programs(formats, families, full.iter().copied(), &[], split_core);
+                assert_eq!(mixed.module_bytes(), charged.module_bytes(), "{families:?}: serve charges an integer record");
+                assert_eq!(mixed, charged, "{families:?}: serve counts an integer record");
+            }
         }
         Ok(())
     }

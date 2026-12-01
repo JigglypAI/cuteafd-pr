@@ -3007,7 +3007,7 @@ mod packing_inventory_tests {
             integer: programs.names().filter(|name| listed.contains(*name)).map(str::to_owned).collect(),
             packing_caps,
             charged: [&["kimik3"][..], &["kimik3", "kimi"], &["kimik3", "kimik31"], &["kimik3", "kimik31", "kimi"]]
-                .map(|families| super::super::startup::charged_programs(fp8(), families, programs.names(), &[])).into(),
+                .map(|families| super::super::startup::charged_programs(fp8(), families, programs.names(), &[], false)).into(),
         })
     }
 

@@ -119,16 +119,28 @@ impl KvFormats {
         MlaKvLayout::ALL.iter().flat_map(|record| record_programs(*record)).filter(|name| !own.contains_key(name)).collect()
     }
 
-    /// `set` without the [`Self::excluded_programs`]: the module charge of the planner and serve.
-    ///
-    /// `set` takes programs by the family a name starts with, which misses K3's compact-core
-    /// writers (`mla_rank_norm_kv*`), so no BF16 or FP8 launch is charged for them: a separate
-    /// bug. An integer launch adds its own integer ones here, so its formats don't widen that gap.
+    /// `set` without the [`Self::excluded_programs`].
     pub fn launch_programs(self, mut set: ProgramSet) -> ProgramSet {
         let excluded = self.excluded_programs();
         set.names.retain(|name| !excluded.contains(name));
         set.scratch.retain(|(name, _)| !excluded.contains(name));
-        set.names.extend(self.missed_integer_programs());
+        set
+    }
+
+    /// The module charge of the planner and serve: [`Self::launch_programs`], and the integer
+    /// writers a K3 launch with a compact core (`split_core`) loads.
+    ///
+    /// `set` takes programs by the family a name starts with, which misses K3's compact-core
+    /// writers (`mla_rank_norm_kv*`), so no BF16 or FP8 launch is charged for them: a separate
+    /// bug (item 126). Integer formats must not widen that gap. K3.1 loads its own
+    /// `kimik31_mla_rank_norm_kv*` instead, which its family takes.
+    pub fn charged_programs(self, set: ProgramSet, split_core: bool) -> ProgramSet {
+        let mut set = self.launch_programs(set);
+        if split_core && !set.families.iter().any(|family| family == "kimik31") {
+            for name in self.missed_integer_programs() {
+                if !set.names.contains(&name) { set.names.push(name); }
+            }
+        }
         set
     }
 
@@ -210,11 +222,11 @@ mod tests {
             assert!(set.names.iter().any(|name| name == "kimik3_new_projection"), "an unknown program must stay visible");
             let kept = set.names.iter().filter(|name| all.contains(*name)).cloned().collect::<BTreeSet<_>>();
             assert!(kept.iter().all(|name| own.contains_key(name)), "{formats:?}");
-            // The charge bug above: a BF16 or FP8 target's two compact-core writers, and nothing
-            // else. Once they're charged, this fails: then delete this exception.
+            // Item 126: the family rule misses the target's two K3 compact-core writers, and nothing
+            // else. Once it takes them, this fails: then delete this exception.
             let uncharged = own.into_keys().filter(|name| !kept.contains(name)).collect::<BTreeSet<_>>();
             let writers = [576, 640].map(|stride| format!("mla_rank_norm_kv{stride}{}_m4096", formats.target().program_suffix()));
-            assert_eq!(uncharged, if formats.target().int().is_some() { [].into() } else { writers.into() }, "{formats:?}");
+            assert_eq!(uncharged, writers.into(), "{formats:?}");
         }
         for record in [MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8] {
             assert!(KvFormats::new(MlaKvLayout::Fp8, DraftKv::Mla(record)).is_err(), "{record:?}");
@@ -223,22 +235,42 @@ mod tests {
 
     #[test]
     fn an_integer_launch_is_charged_for_the_writers_its_family_names_miss() {
+        use cuteafd_ffi::KimiMlaSplit;
         let missed = |formats: KvFormats| formats.missed_integer_programs().collect::<BTreeSet<_>>();
-        for formats in float_formats() { assert!(missed(formats).is_empty(), "{formats:?}"); }
+        let all = MlaKvLayout::ALL.iter().flat_map(|record| record_programs(*record)).collect::<BTreeSet<_>>();
+        // BF16 and FP8: the same set, whatever the core.
+        for (formats, families) in float_formats().into_iter().flat_map(|f| FAMILIES.map(|families| (f, families))) {
+            assert!(missed(formats).is_empty(), "{formats:?}");
+            let set = ProgramSet::from_names(families, all.iter().map(String::as_str));
+            for split_core in [false, true] {
+                assert_eq!(formats.charged_programs(set.clone(), split_core), formats.launch_programs(set.clone()), "{formats:?} {families:?}");
+            }
+        }
         let mut every = BTreeSet::new();
         for formats in integer_formats() {
             let own = missed(formats);
             let target = formats.target();
-            let expected = [576, 640].map(|stride| format!("mla_rank_norm_kv{stride}{}_m4096", target.program_suffix()));
-            assert_eq!(own, if target.int().is_some() { expected.into() } else { [].into() }, "{formats:?}");
-            // Whatever the families and whichever programs are published, once each.
-            for families in FAMILIES {
-                for names in [Vec::new(), own.iter().map(String::as_str).collect()] {
-                    let set = formats.launch_programs(ProgramSet::from_names(families, names));
-                    for name in &own {
-                        assert_eq!(set.names.iter().filter(|kept| *kept == name).count(), 1, "{formats:?} {families:?} {name}");
-                    }
+            // The names the loader asks for: K3's, and K3.1's own.
+            let loaded = |k31| [576, 640].map(|stride| KimiMlaSplit::rank_program_name(k31, stride, target));
+            assert_eq!(own, if target.int().is_some() { loaded(false).into() } else { [].into() }, "{formats:?}");
+            for (families, split_core) in FAMILIES.into_iter().flat_map(|families| [false, true].map(|core| (families, core))) {
+                let k31 = families.contains(&"kimik31");
+                let set = ProgramSet::from_names(families, all.iter().map(String::as_str));
+                let charged = formats.charged_programs(set.clone(), split_core);
+                let count = |set: &ProgramSet, name: &String| set.names.iter().filter(|kept| *kept == name).count();
+                for name in &own {
+                    assert_eq!(count(&charged, name), usize::from(split_core && !k31), "{formats:?} {families:?} {split_core} {name}");
                 }
+                if k31 { for name in loaded(true) { assert_eq!(count(&charged, &name), 1, "{formats:?} {families:?} {name}"); } }
+                // Nothing else is added.
+                let mut rest = charged.clone();
+                rest.names.retain(|name| !own.contains(name));
+                assert_eq!(rest, formats.launch_programs(set.clone()), "{formats:?} {families:?} {split_core}");
+                // If the family rule takes them one day, they're still counted once.
+                let mut fixed = set;
+                fixed.names.extend(own.iter().cloned());
+                let fixed = formats.charged_programs(fixed, split_core);
+                for name in &own { assert_eq!(count(&fixed, name), 1, "{formats:?} {families:?} {split_core} {name} twice"); }
             }
             every.extend(own);
         }
