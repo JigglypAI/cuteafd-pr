@@ -1471,12 +1471,14 @@ void mock_sms(int count) {{ sms = count; }}
                     if restored { state.retain(|line| !line.starts_with("glm_sparse_mla_decode_m64 ")); }
                     if state != launch_state(&old) { other_failures.push(format!("{case}, another program differs")); }
                     // The set's other fields. Only `launched` differs, by design; the two maps are compared above.
-                    let Programs { library: own, load, launch, programs: _, native_entries, card_specs: _, capacities, families,
+                    let Programs { library: own, load, launch, programs: _, native_entries, card_specs: _, record_abi_errors, capacities, families,
                         mla_record, precision_selected, fresh, attached, launched } = &new;
                     assert!(std::ptr::eq(*own, &library) && std::ptr::eq(old.library, &library), "{case}");
                     assert_eq!((*load as usize, *launch as usize), (old.load as usize, old.launch as usize), "{case}");
                     assert_eq!((*native_entries, old.native_entries), (5, 5), "{case}");
                     assert_eq!((*attached, old.attached), (true, true), "{case}");
+                    assert_eq!(record_abi_errors, &old.record_abi_errors, "{case}");
+                    assert!(record_abi_errors.is_empty(), "{case}");
                     assert_eq!((capacities, families), (&old.capacities, &old.families), "{case}");
                     assert_eq!((*mla_record, *precision_selected, *fresh, *launched), (None, true, false, true), "{case}");
                     assert_eq!((old.mla_record, old.precision_selected, old.fresh, old.launched), (None, true, false, false), "{case}");
