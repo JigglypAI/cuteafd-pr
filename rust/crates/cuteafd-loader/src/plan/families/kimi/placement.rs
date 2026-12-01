@@ -351,7 +351,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                 usize::try_from(context)?,slots.checked_mul(usize::try_from(context)?).context("draft pool overflow")?,
                 draft_sms,0,opts.kimi_mla_draft_kv)?.with_context_split(opts.tp2_dflash)?)
         };
-        anyhow::ensure!(layout.kv() == formats.draft(), "Kimi drafter layout differs from the launch's KV records");
+        anyhow::ensure!(layout.draft_kv() == formats.draft(), "Kimi drafter layout differs from the launch's KV records");
         match &layout {
             DraftLayout::Block(local)=>{ local.validate_projection_programs(manifest.as_ref().context("block dSpark requires installed projection inventory")?)?; }
             DraftLayout::BlockTp2 { ranks,.. }=>{ for local in ranks.iter() {

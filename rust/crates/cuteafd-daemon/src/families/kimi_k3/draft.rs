@@ -302,7 +302,7 @@ impl<'a> NativeDraft<'a> {
         exchange: Option<([Rc<Stream<'a>>; 2], Rc<crate::shared::peer_split::PeerExchange<'a>>)>) -> Result<Self> {
         let hidden_stream = cuteafd_loader::families::kimi_k3::draft::DraftHiddenStream::read(&options.snapshot)?;
         ensure!(hidden_stream == layout.hidden_stream(), "Kimi draft hidden stream differs from admitted checkpoint fact");
-        ensure!(options.kv()? == layout.kv(), "Kimi draft options/admission cache records differ");
+        ensure!(options.kv()? == layout.draft_kv(), "Kimi draft options/admission cache records differ");
         if let DraftLayout::Mla(layout) = layout {
             ensure!(layout.paged_cache().record_bytes == layout.cache_format().record_bytes(),
                 "Kimi draft ring stride differs from its record");
@@ -890,7 +890,7 @@ mod tests {
                 let draft = options(&mla, precision);
                 assert_eq!(formats(*target, Some(&draft)).ok(), record.map(|record| KvFormats::new(*target, DraftKv::Mla(record)).unwrap()));
                 let layout = draft.layout(2, 8192, 188, 0).ok();
-                assert_eq!(layout.as_ref().map(DraftLayout::kv), record.map(DraftKv::Mla), "{precision:?}");
+                assert_eq!(layout.as_ref().map(DraftLayout::draft_kv), record.map(DraftKv::Mla), "{precision:?}");
                 if let (Some(DraftLayout::Mla(layout)), Some(record)) = (&layout, record) {
                     assert_eq!(layout.paged_cache().record_bytes, record.record_bytes());
                 }

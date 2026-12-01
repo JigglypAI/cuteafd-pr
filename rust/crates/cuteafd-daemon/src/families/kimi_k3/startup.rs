@@ -223,7 +223,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         "Kimi TP2 DFlash requires two physical coordinator GPUs");
     let draft_layout = options.draft.as_ref().map(|draft| devices[head].run(||
         draft.layout(options.slots, options.max_context, library.sm_count()?,head))).transpose()?;
-    ensure!(draft_layout.as_ref().map_or(cuteafd_loader::families::kimi_k3::records::DraftKv::Absent, |layout| layout.kv())
+    ensure!(draft_layout.as_ref().map_or(cuteafd_loader::families::kimi_k3::records::DraftKv::Absent, |layout| layout.draft_kv())
         == formats.draft(), "Kimi drafter layout differs from the launch's KV records");
     // Resolve native modules before the measured baseline, while retaining their handles.
     let _draft_modules = options.draft.as_ref().filter(|_| matches!(draft_layout,

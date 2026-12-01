@@ -44,7 +44,7 @@ impl From<MlaDraftRuntimeLayout> for DraftLayout {
 
 impl DraftLayout {
     /// The drafter kind and MLA record this layout allocates and loads.
-    pub fn kv(&self) -> super::records::DraftKv {
+    pub fn draft_kv(&self) -> super::records::DraftKv {
         match self { Self::Mla(layout) => super::records::DraftKv::Mla(layout.cache_format()),
             Self::Block(_) | Self::BlockTp2 { .. } => super::records::DraftKv::Block }
     }
