@@ -47,8 +47,8 @@ use std::sync::Arc;
 type Dev<'a> = Rc<Allocation<'a>>;
 
 pub(crate) const PAGE_ROWS: usize = 64;
-/// Views are 256-byte aligned; every record-set part is `PAGE_ROWS` rows of a
-/// 256-byte multiple (`record bytes` is 1040 or 2048), so the offsets hold.
+/// Views are 256-byte aligned; `PAGE_ROWS` rows of every supported record size
+/// (1040, 2048, 1072, 816 or 560 bytes) total a multiple of 256 bytes.
 const INDEX_DIM_BYTES: usize = INDEX_DIM * 2;
 
 /// One pooled record set's physical request: the KV records, then the token

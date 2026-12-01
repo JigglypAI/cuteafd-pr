@@ -794,8 +794,8 @@ mod tests {
         let entries = manifest["programs"].as_array().expect("installed programs array");
         let total = entries.len();
         assert!(total > 0, "installed programs array must not be empty");
-        // Pin every MiniMax-owned stem (base + 4 m128 additions = 48 total:
-        // 20 EXLR8 dense/quant + 28 minimax_* stems) without coupling this test
+        // Pin every MiniMax-owned stem (base + 4 m128 additions + 32 KV variants = 80 total:
+        // 20 EXLR8 dense/quant + 60 minimax_* stems) without coupling this test
         // to unrelated families' program counts.
         let expected_dense = [
             ("exlr8_dense_mxfp8_k12288_n6144_s1_a8", "dense_mxfp8"),
@@ -822,10 +822,34 @@ mod tests {
         let expected_minimax = [
             ("minimax_attention_decode", "minimax_attention", "msa"),
             ("minimax_attention_decode_h32", "minimax_attention", "msa"),
+            ("minimax_attention_decode_h32_kv_bf16", "minimax_attention", "msa"),
+            ("minimax_attention_decode_h32_kv_bf16_m128", "minimax_attention", "msa"),
+            ("minimax_attention_decode_h32_kv_i4", "minimax_attention", "msa"),
+            ("minimax_attention_decode_h32_kv_i4_m128", "minimax_attention", "msa"),
+            ("minimax_attention_decode_h32_kv_i8", "minimax_attention", "msa"),
+            ("minimax_attention_decode_h32_kv_i8_i4", "minimax_attention", "msa"),
+            ("minimax_attention_decode_h32_kv_i8_i4_m128", "minimax_attention", "msa"),
+            ("minimax_attention_decode_h32_kv_i8_m128", "minimax_attention", "msa"),
             ("minimax_attention_decode_h32_m128", "minimax_attention", "msa"),
+            ("minimax_attention_decode_kv_bf16", "minimax_attention", "msa"),
+            ("minimax_attention_decode_kv_bf16_m128", "minimax_attention", "msa"),
+            ("minimax_attention_decode_kv_i4", "minimax_attention", "msa"),
+            ("minimax_attention_decode_kv_i4_m128", "minimax_attention", "msa"),
+            ("minimax_attention_decode_kv_i8", "minimax_attention", "msa"),
+            ("minimax_attention_decode_kv_i8_i4", "minimax_attention", "msa"),
+            ("minimax_attention_decode_kv_i8_i4_m128", "minimax_attention", "msa"),
+            ("minimax_attention_decode_kv_i8_m128", "minimax_attention", "msa"),
             ("minimax_attention_decode_m128", "minimax_attention", "msa"),
             ("minimax_attention_extend", "minimax_attention", "msa"),
             ("minimax_attention_extend_h32", "minimax_attention", "msa"),
+            ("minimax_attention_extend_h32_kv_bf16", "minimax_attention", "msa"),
+            ("minimax_attention_extend_h32_kv_i4", "minimax_attention", "msa"),
+            ("minimax_attention_extend_h32_kv_i8", "minimax_attention", "msa"),
+            ("minimax_attention_extend_h32_kv_i8_i4", "minimax_attention", "msa"),
+            ("minimax_attention_extend_kv_bf16", "minimax_attention", "msa"),
+            ("minimax_attention_extend_kv_i4", "minimax_attention", "msa"),
+            ("minimax_attention_extend_kv_i8", "minimax_attention", "msa"),
+            ("minimax_attention_extend_kv_i8_i4", "minimax_attention", "msa"),
             ("minimax_index_cache_gather", "index_cache_gather", "gather"),
             ("minimax_index_decode", "minimax_index", "msa"),
             ("minimax_index_decode_h2", "minimax_index", "msa"),
@@ -837,6 +861,14 @@ mod tests {
             ("minimax_index_producer_h2", "minimax_index_producer", "producer"),
             ("minimax_kv_pack", "minimax_kv_pack", "forward"),
             ("minimax_kv_pack_h2", "minimax_kv_pack", "forward"),
+            ("minimax_kv_pack_h2_kv_bf16", "minimax_kv_pack", "forward"),
+            ("minimax_kv_pack_h2_kv_i4", "minimax_kv_pack", "forward"),
+            ("minimax_kv_pack_h2_kv_i8", "minimax_kv_pack", "forward"),
+            ("minimax_kv_pack_h2_kv_i8_i4", "minimax_kv_pack", "forward"),
+            ("minimax_kv_pack_kv_bf16", "minimax_kv_pack", "forward"),
+            ("minimax_kv_pack_kv_i4", "minimax_kv_pack", "forward"),
+            ("minimax_kv_pack_kv_i8", "minimax_kv_pack", "forward"),
+            ("minimax_kv_pack_kv_i8_i4", "minimax_kv_pack", "forward"),
             ("minimax_norm_rope_h2", "minimax_norm_rope", "producer"),
             ("minimax_norm_rope_h32", "minimax_norm_rope", "producer"),
             ("minimax_norm_rope_h4", "minimax_norm_rope", "producer"),
@@ -879,7 +911,7 @@ mod tests {
             .collect();
         expected_family_stems.sort_unstable();
         assert_eq!(actual_family_stems, expected_family_stems,
-            "installed MiniMax family stems/ops must match the exact pinned base + 4 m128 inventory");
+            "installed MiniMax family stems/ops must match the exact pinned base + 4 m128 + 32 KV variant inventory");
         partition.sort_unstable();
         assert_eq!(partition, expected_minimax);
         let fixture = crate::native_library_lifetime_fixture::Fixture::build_for_tests()?;
@@ -890,7 +922,7 @@ mod tests {
         for entry in entries {
             assert!(programs.contains(entry["name"].as_str().unwrap()));
         }
-        println!("validated {total} installed stems; MiniMax: 20 EXLR8 dense/quant, 12 MSA, 10 Producer, 4 Forward, 1 Wire, 1 gather");
+        println!("validated {total} installed stems; MiniMax: 20 EXLR8 dense/quant, 36 MSA, 10 Producer, 12 Forward, 1 Wire, 1 gather");
         Ok(())
     }
 

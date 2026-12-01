@@ -339,7 +339,7 @@ pub struct MiniCacheLayout {
     /// The global slots' K|V rows.
     pub records: cuteafd_core::KvRecords,
     pub global_slots: Vec<usize>,
-    /// One local-ring row: [`RING_LAYOUT`] K and V of every head.
+    /// One local-ring row: `swa_format` K and V of every head.
     pub ring_record_bytes: usize,
 }
 

@@ -240,7 +240,7 @@ pub struct CacheLayout {
     /// The global layers' K|V rows over every KV head of the model.
     pub records: cuteafd_core::KvRecords,
     pub global_layers: Vec<usize>,
-    /// One local-ring row on this rank: [`RING_LAYOUT`] K and V of its heads.
+    /// One local-ring row on this rank: `swa_format` K and V of its heads.
     pub ring_record_bytes: usize,
 }
 impl CacheLayout {
