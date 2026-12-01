@@ -1,13 +1,20 @@
 """run.sh hands every family but DeepSeek V4.1 to scripts/launch/run-family.sh."""
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import errno
+import functools
 import json
 import os
 import re
+import select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -343,6 +350,37 @@ def test_exlr8_prefill_activations_reject_invalid_launch_config(tmp_path, keys, 
     assert not any("docker run" in line and "--resolve-settings-only" not in line for line in result.stderr.splitlines())
 
 
+def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run the checkout's run-family.sh with options that it refuses. Before it reads them, it removes stale
+    container markers from its HOME, and checks their containers with docker or ssh. So this has its own
+    HOME with no markers, and its PATH has only fake docker and ssh and the tools it needs. It must not
+    use either fake or change any file."""
+    own, outside, tools, calls = (tmp_path / name for name in ("own-home", "outside-home", "own-tools", "docker-or-ssh-calls"))
+    for folder in (own, outside, tools):
+        folder.mkdir()
+    (own / "kept").write_text("in its own HOME")
+    # With this HOME, the launcher would remove this marker. Its container is made up, and it has no remote host.
+    marker = outside / ".cache/cuteafd/instances/made-up/unconfirmed-containers.json"
+    assert marker.resolve().is_relative_to(tmp_path.resolve()), "refusing to run: this marker isn't in the test's own folder"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps([{"host": "raptor", "container": "made-up-container"}]))
+    for name in ("cat", "dirname", "python3", "readlink", "rm", "timeout"):
+        (tools / name).symlink_to(shutil.which(name))
+    for name in ("docker", "ssh"):
+        # It records the call and prints nothing, so the container would look like it's gone.
+        (tools / name).write_text(f'#!{shutil.which("bash")}\necho "{name} $*" >> {shlex.quote(str(calls))}\n')
+        (tools / name).chmod(0o755)
+    env = {"HOME": str(own), "HF_HOME": str(hf), "LANG": "C.UTF-8", "PATH": str(tools)}
+    _check_launch(env, tmp_path)
+    before = _files(own, folders=True), _files(outside, folders=True)
+    result = subprocess.run([shutil.which("bash"), str(ROOT / "scripts/launch/run-family.sh"), *args],
+                            env=env, capture_output=True, text=True, timeout=60)
+    assert _files(outside, folders=True) == before[1], "the launcher changed a HOME that isn't its own"
+    assert _files(own, folders=True) == before[0], "the launcher changed its own HOME"
+    assert not calls.exists(), "the launcher used docker or ssh"
+    return result
+
+
 def test_glm_flash_config_goes_to_run_family(tmp_path: Path) -> None:
     repo, hf = _repo(tmp_path), tmp_path / "hf"
     _snapshot(hf, "zai-org/GLM-5.3-Flash", {"model_type": "glm5_next", "num_hidden_layers": 45,
@@ -356,9 +394,8 @@ def test_glm_flash_config_goes_to_run_family(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"run-family --config {repo / 'glmf.config'} --family glm5_flash --restart --all\n"
     # run-family.sh owns the option rules (--all needs --restart).
-    real = subprocess.run(["bash", str(ROOT / "scripts/launch/run-family.sh"), "--config", str(repo / "glmf.config"), "--all"],
-                          capture_output=True, text=True, env={**os.environ, "HF_HOME": str(hf)})
-    assert real.returncode != 0 and "--all requires --restart" in real.stderr
+    real = _refused_by_the_real_launcher(tmp_path, hf, "--config", str(repo / "glmf.config"), "--all")
+    assert real.returncode == 2 and real.stderr == "cuteafd release: --all requires --restart\n"
     # The former DeepSeek V4.1 options are configuration keys now, for every family.
     result = _run(repo, hf, "--config", str(repo / "glmf.config"), "--concurrency", "4")
     assert result.returncode != 0 and "use --set CONCURRENCY=VALUE" in result.stderr
@@ -901,6 +938,696 @@ def _real_planner_keys(raw: str, drop: tuple[str, ...] = ()) -> str:
                      if not line.startswith(dropped)) + "\nMODEL_REVISION=\n"
 
 
+# This only stops a stuck launch. Launches with the real planner run many shell and jq processes, so they
+# slow down on a busy host. On a Ryzen 9 5900X, the MiMo V2.6 Pro launch took 16 s in quiet runs, and 23 s
+# with other jobs running. This doesn't catch a slow launch or plan.
+LAUNCH_HANG_SECONDS = 120
+LAUNCH_CLEANUP_SECONDS = 10
+
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.syscall.restype = ctypes.c_long
+
+
+def _session_processes(session: int) -> list[int]:
+    """The running processes in `session`. A new session's ID is its first process's ID."""
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            stat = Path("/proc", entry, "stat").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        # After the name, which may contain ")": state, parent, process group and session.
+        state, _, _, member = stat.rpartition(")")[2].split()[:4]
+        if int(member) == session and state not in ("Z", "X"):
+            found.append(int(entry))
+    return found
+
+
+def _kernel_call(number: int, *arguments: int) -> int:
+    """Some Python builds don't have the pidfd calls, so use the kernel's. Their numbers are the same on
+    every architecture."""
+    result = _LIBC.syscall(*(ctypes.c_long(value) for value in (number, *arguments)))
+    if result < 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return result
+
+
+def _has_exited(handle: int, seconds: float = 0) -> bool:
+    """Wait up to `seconds` for the process that `handle` names to exit."""
+    poll = select.poll()
+    poll.register(handle, select.POLLIN)
+    return bool(poll.poll(seconds * 1000))
+
+
+def _stop(handle: int) -> None:
+    try:
+        _kernel_call(424, handle, signal.SIGKILL, 0, 0)  # pidfd_send_signal
+    except ProcessLookupError:
+        pass
+
+
+def _handle_in_session(pid: int, session: int) -> int | None:
+    """A pidfd for `pid`, if it's running in `session`. The handle keeps naming one process even if its
+    ID is reused. That process must still be running after its session is checked. Until it's reaped,
+    nothing else can have its ID, so the session is its own.
+
+    If `pid` has stopped, or now belongs to a thread or another user's process, this returns None. EINVAL
+    can also mean a wrong call, but then the process is still running and _stop_session reports it."""
+    try:
+        handle = _kernel_call(434, pid, 0)  # pidfd_open
+    except OSError as error:
+        if error.errno not in (errno.ESRCH, errno.ENOENT, errno.EINVAL):
+            raise
+        return None
+    matches = False
+    try:
+        matches = os.getsid(pid) == session and not _has_exited(handle)
+    except (ProcessLookupError, PermissionError):
+        pass
+    finally:
+        if not matches:
+            os.close(handle)
+    return handle if matches else None
+
+
+def _stop_in_session(pid: int, session: int) -> None:
+    """Stop `pid` if it's still running in `session`."""
+    handle = _handle_in_session(pid, session)
+    if handle is None:
+        return
+    try:
+        _stop(handle)
+    finally:
+        os.close(handle)
+
+
+# The only setting that a launch takes from the test run: the fake host memory that the real planner uses.
+# conftest.py sets it, and so do the Rust tests that start these launches. It isn't a path. The test or
+# _launch_environment sets everything else, so a launch never uses a real host's folders, even without conftest.py.
+LAUNCH_SETTINGS = {"CUTEAFD_TEST_HOST"}
+# Settings that can choose a launch's folders. A test may set one only to a path inside its own folder.
+FOLDER_SETTING = re.compile(r"HOME|HF_HOME|TMPDIR|PROFILE_DIR|(?:XDG|WIP|PEERSWARM)_\w+"
+                            r"|(?:CUTEAFD|RELEASE)_\w*(?:ROOT|DIR|HOME|CACHE|BUILD|STATE|STAG|LAYOUT|VENV)\w*")
+LAUNCH_CACHE = "Developer/cuteafd/peerswarm.state/caches"
+
+
+class _LaunchEnvironment(dict):
+    """A launcher's settings. Failure reports can print arguments and local variables, so its repr
+    never shows the values."""
+
+    def __repr__(self) -> str:
+        return f"<{len(self)} settings, not shown>"
+
+
+def _check_launch_folders(env: dict[str, str], folder: Path) -> None:
+    """A launch deletes and replaces files in some of its folders. After following links, each one must be
+    inside `folder`, the test's own folder."""
+    places = {name: value for name, value in env.items() if FOLDER_SETTING.fullmatch(name) and value}
+    if env.get("CUTEAFD_NAMESPACE_ROOT"):
+        places["the namespace's hf-home"] = os.path.join(env["CUTEAFD_NAMESPACE_ROOT"], "hf-home")
+    # The checkout's peerswarm.sh can use PEERSWARM_CACHES. A copied launcher doesn't have that file.
+    cache = env.get("CUTEAFD_CACHE_ROOT") or env.get("PEERSWARM_CACHES") or os.path.join(env["HOME"], LAUNCH_CACHE)
+    for name in ("builds", "run-config", "wip-run", "wip-slots"):
+        places[f"the cache's {name}"] = os.path.join(cache, name)
+    for name, value in places.items():
+        if not os.path.isabs(value) or not Path(value).resolve().is_relative_to(folder.resolve()):
+            raise ValueError(f"{name} isn't inside the test's own folder")
+
+
+@functools.lru_cache(maxsize=None)
+def _launchers_find_programs_in_path() -> bool:
+    """Whether the launch scripts find docker and ssh only through PATH, and never change it."""
+    scripts = [ROOT / "run.sh", ROOT / "scripts/launch/run-family.sh", *(ROOT / "scripts/lib" / name for name in (
+        "release-common.sh", "peerswarm.sh", "cdi-gpus.sh", "family-keys.sh", "attention-placement.sh"))]
+    other_way = re.compile(r"(?<![\w.~])/(?:[\w.-]+/)*(?:docker|ssh)(?![\w./-])|\bcommand -p\b|^\s*(?:export )?PATH=", re.MULTILINE)
+    return not any(other_way.search(script.read_text()) for script in scripts)
+
+
+def _check_launch(env: dict[str, str], folder: Path) -> None:
+    """Check a launch before it starts. It may only write to or delete from `folder`, the test's own folder,
+    and its docker and ssh must be the test's own fakes."""
+    _check_launch_folders(env, folder)
+    for name in ("docker", "ssh"):
+        found = shutil.which(name, path=env["PATH"])
+        if found is None or not Path(found).resolve().is_relative_to(folder.resolve()):
+            raise ValueError(f"{name} isn't the test's own fake")
+    if not _launchers_find_programs_in_path():
+        raise ValueError("a launch script can find docker or ssh without PATH")
+
+
+def _launch_environment(folder: Path, settings: dict[str, str]) -> _LaunchEnvironment:
+    """The settings for a launch in `folder`, the test's own folder: `settings`, LAUNCH_SETTINGS from this
+    process, and the launch's own folders and made-up host files. It never looks for a model online, and its
+    Python doesn't write bytecode into the checkout."""
+    from launcher_sandbox import FAKE_GPU_UUIDS
+    temporary, inputs = folder / "launch-tmp", folder / "launch-inputs"
+    folders = {"CUTEAFD_FUSE_SYSFS_ROOT": inputs / "fuse", "CUTEAFD_GPU_POWERD_DIR": inputs / "gpu-powerd",
+               "CUTEAFD_SPARKNEST_RUN_DIR": inputs / "sparknest-run"}
+    for place in (temporary, *folders.values()):
+        place.mkdir(parents=True, exist_ok=True)
+    spec = inputs / "nvidia.yaml"
+    spec.write_text("devices:\n" + "".join(f"  - name: {name}\n" for name in (*FAKE_GPU_UUIDS, "0", "1", "all")))
+    return _LaunchEnvironment({name: os.environ[name] for name in LAUNCH_SETTINGS if name in os.environ}
+                              | {name: str(place) for name, place in folders.items()}
+                              | {"CUTEAFD_CDI_CHECK": "off", "CUTEAFD_CDI_SPECS": str(spec), "HF_HUB_OFFLINE": "1",
+                                 "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+                              | settings | {"HOME": str(folder / "home"), "TMPDIR": str(temporary)})
+
+
+class _LaunchCleanupError(RuntimeError):
+    """A launcher's cleanup failed, so some of its processes may still be running."""
+
+
+def _error_name(error: BaseException) -> str:
+    """An error's type and errno name. Its own text and fields may contain settings."""
+    code = errno.errorcode.get(error.errno) if isinstance(error, OSError) else None
+    return f"{type(error).__name__}, {code}" if code else type(error).__name__
+
+
+def _start_failure(error: BaseException) -> BaseException:
+    """A new error to raise instead of `error`, which was raised while starting a launcher. Its text, fields
+    and traceback can all contain settings, so this copies only its type and errno."""
+    if isinstance(error, KeyboardInterrupt):
+        return KeyboardInterrupt()
+    if isinstance(error, SystemExit):
+        return SystemExit(error.code if error.code is None or isinstance(error.code, int) else 1)
+    if isinstance(error, OSError) and error.errno in errno.errorcode:
+        return OSError(error.errno, os.strerror(error.errno))  # Python picks the matching type, such as FileNotFoundError.
+    return RuntimeError(f"couldn't start the launcher ({_error_name(error)})")
+
+
+def _stop_session(process: subprocess.Popen) -> list[str]:
+    """Stop everything in a launcher's session, then stop and reap the launcher, even if something fails.
+    Returns what failed. After any failure, its other processes may still be running."""
+    if process.returncode is not None:
+        return ["the launcher was already reaped, so its session couldn't be checked"]
+    problems = []
+    try:
+        deadline = time.monotonic() + LAUNCH_CLEANUP_SECONDS
+        while not problems and (running := _session_processes(process.pid)):
+            if time.monotonic() >= deadline:
+                problems.append(f"still running after {LAUNCH_CLEANUP_SECONDS} s: {len(running)}")
+                break
+            for pid in running:
+                try:
+                    _stop_in_session(pid, process.pid)
+                except Exception as error:
+                    problems.append(f"couldn't stop a process ({_error_name(error)})")
+            time.sleep(0.02)
+    except Exception as error:
+        problems.append(f"couldn't list its processes ({_error_name(error)})")
+    finally:
+        # Nothing has reaped the launcher yet, so its ID is still its own.
+        for finish in (process.kill, lambda: process.wait(timeout=LAUNCH_CLEANUP_SECONDS)):
+            try:
+                finish()
+            except Exception as error:
+                problems.append(f"couldn't stop and reap the launcher ({_error_name(error)})")
+    return problems
+
+
+def _run_launcher(command: list[str], *, env: dict[str, str], stdout, stderr,
+                  seconds: float = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess:
+    """Run `command` in its own session. If it runs longer than `seconds`, stop everything in that
+    session, then raise TimeoutExpired. Killing its process group isn't enough, because `timeout`
+    starts another one. If the cleanup fails too, the error says so and keeps the first one."""
+    env = _LaunchEnvironment(env)
+    # `subprocess` keeps copies of the settings in its own local variables, and its errors can contain them.
+    # A new error is raised outside `except`, so it doesn't keep the old one, even as a hidden context.
+    failure = None
+    try:
+        process = subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+    except BaseException as error:
+        failure = _start_failure(error)
+    if failure is not None:
+        raise failure
+    reason = None
+    try:
+        code = process.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        reason = subprocess.TimeoutExpired(command, seconds)
+    except BaseException as error:
+        reason = error
+    if reason is None:
+        return subprocess.CompletedProcess(command, code)
+    problems = _stop_session(process)
+    if problems:
+        text = "the launcher's cleanup failed, so some of its processes may still be running: " + "; ".join(problems)
+        if isinstance(reason, Exception):
+            reason = ExceptionGroup("the launcher was stopped, and its cleanup failed", [reason, _LaunchCleanupError(text)])
+        else:
+            reason.add_note(text)  # It still stops the test run as usual.
+    raise reason
+
+
+def test_a_handle_names_only_a_running_process_in_the_right_session() -> None:
+    process = subprocess.Popen(["sleep", "30"], env={"PATH": os.environ["PATH"]}, start_new_session=True)
+    handle = None
+    try:
+        handle = _handle_in_session(process.pid, process.pid)
+        assert handle is not None
+        assert _handle_in_session(process.pid, os.getsid(0)) is None, "got a handle in the wrong session"
+        _stop_in_session(process.pid, os.getsid(0))
+        assert not _has_exited(handle, 0.5), "a running process looks stopped"
+        _stop(handle)
+        assert _has_exited(handle, 10), "the process wasn't stopped"
+        # It isn't reaped yet, so its ID and session still exist.
+        assert _handle_in_session(process.pid, process.pid) is None, "got a handle for a stopped process"
+    finally:
+        if handle is not None:
+            os.close(handle)
+        process.kill()  # It isn't reaped yet, so this can't reach another process.
+        process.wait(timeout=10)
+
+
+def _launched_handle(name: str, pid: int, session: int, parent: int) -> int:
+    """A handle for a process that a test launched, checked by its session and parent."""
+    handle = _handle_in_session(pid, session)
+    assert handle is not None, f"{name} stopped, or left the launcher's session, before its handle was opened"
+    try:
+        actual = int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
+        stopped = _has_exited(handle)  # If it's still running, the parent above is its own.
+    except OSError:
+        actual, stopped = None, True
+    if stopped or actual != parent:
+        os.close(handle)
+        raise AssertionError(f"{name} stopped while its handle was opened" if stopped else f"{name} has the wrong parent")
+    return handle
+
+
+def test_a_launched_handle_names_the_process_that_is_not_the_right_one() -> None:
+    process = subprocess.Popen(["sleep", "30"], env={"PATH": os.environ["PATH"]}, start_new_session=True)
+    try:
+        os.close(_launched_handle("child", process.pid, process.pid, os.getpid()))
+        with pytest.raises(AssertionError, match="^child has the wrong parent"):
+            _launched_handle("child", process.pid, process.pid, process.pid)
+        process.kill()
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)  # It has stopped, but it isn't reaped yet.
+        with pytest.raises(AssertionError, match="^child stopped, or left the launcher's session, before its handle was opened"):
+            _launched_handle("child", process.pid, process.pid, os.getpid())
+    finally:
+        process.kill()  # If it's already reaped, this does nothing.
+        process.wait(timeout=10)
+
+
+# A child in the launcher's process group, then one that `timeout` runs in another group. Each ends by
+# itself within 30 s, even if the cleanup is broken.
+STUCK_LAUNCHER = """
+sleep 30 & echo "child $!" >> "$1"
+timeout 30 bash -c 'echo "grandchild $$" >> "$1"; exec sleep 30' _ "$1" & echo "timeout $!" >> "$1"
+echo "launcher $$" >> "$1"; wait"""
+STUCK_PARENTS = {"launcher": None, "child": "launcher", "timeout": "launcher", "grandchild": "timeout"}
+
+
+def _open_stuck_handles(started: Path, handles: dict[str, int]) -> dict[str, int]:
+    """Open a handle for each process in STUCK_LAUNCHER while it's running. Returns their IDs."""
+    deadline = time.monotonic() + 4
+    while not started.exists() or started.read_text().count("\n") < len(STUCK_PARENTS):
+        assert time.monotonic() < deadline, "the processes didn't all start"
+        time.sleep(0.02)
+    pids = {name: int(pid) for name, pid in (line.split() for line in started.read_text().splitlines())}
+    assert set(pids) == set(STUCK_PARENTS) and len(set(pids.values())) == len(pids), "the processes aren't all different"
+    for name, parent in STUCK_PARENTS.items():
+        handles[name] = _launched_handle(name, pids[name], pids["launcher"], pids[parent] if parent else os.getpid())
+    return pids
+
+
+def _still_running(handles: dict[str, int], seconds: float) -> list[str]:
+    """Wait up to `seconds` for every process, then return the names of those still running."""
+    deadline = time.monotonic() + seconds
+    return sorted(name for name, handle in handles.items()
+                  if not _has_exited(handle, max(0.0, deadline - time.monotonic())))
+
+
+def _stop_handles(handles: dict[str, int]) -> None:
+    """Stop every process that's still running. This uses only the handles, so it can't stop any other process."""
+    try:
+        for handle in handles.values():
+            _stop(handle)
+        left = _still_running(handles, 10)
+    finally:
+        for handle in handles.values():
+            os.close(handle)
+    assert not left, f"couldn't stop: {left}"
+
+
+def _assert_launcher_is_gone(handle: int) -> None:
+    assert _has_exited(handle, 5), "the launcher is still running"
+    try:
+        os.waitid(3, handle, os.WEXITED | os.WNOHANG | os.WNOWAIT)  # 3 is P_PIDFD, which some Python builds don't have.
+    except ChildProcessError:
+        return
+    raise AssertionError("the launcher wasn't reaped")
+
+
+@contextlib.contextmanager
+def _stuck_launcher(tmp_path: Path):
+    """A running launcher, its processes' IDs and their handles. Anything left is stopped at the end."""
+    started, handles = tmp_path / "started", {}
+    process = subprocess.Popen(["bash", "-c", STUCK_LAUNCHER, "launcher", str(started)],
+                               env={"PATH": os.environ["PATH"]}, start_new_session=True)
+    try:
+        yield process, _open_stuck_handles(started, handles), handles
+    finally:
+        try:
+            _stop_handles(handles)
+        finally:
+            process.kill()  # If it's already reaped, this does nothing.
+            process.wait(timeout=10)
+
+
+def test_a_stuck_launcher_and_all_its_children_are_stopped(tmp_path: Path) -> None:
+    started, handles, problems = tmp_path / "started", {}, []
+
+    def open_handles() -> None:
+        try:
+            _open_stuck_handles(started, handles)
+        except BaseException as error:
+            problems.append(error)
+
+    opener = threading.Thread(target=open_handles)
+    opener.start()
+    result = None
+    try:
+        try:
+            with (tmp_path / "output").open("wb") as output:
+                result = _run_launcher(["bash", "-c", STUCK_LAUNCHER, "launcher", str(started)], env={"PATH": os.environ["PATH"]},
+                                       stdout=output, stderr=output, seconds=5)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            opener.join()
+        assert not problems, f"couldn't check every process: {problems}"
+        assert result is None, "the launcher wasn't stopped at its limit"
+        running = _still_running(handles, 5)
+        assert not running, f"still running after the launcher was stopped: {running}"
+        _assert_launcher_is_gone(handles["launcher"])
+    finally:
+        _stop_handles(handles)
+
+
+@pytest.mark.parametrize("fault", ["listing", "stopping", "deadline"])
+def test_a_failed_cleanup_still_stops_and_reaps_the_launcher(tmp_path: Path, monkeypatch, fault: str) -> None:
+    with _stuck_launcher(tmp_path) as (process, pids, handles):
+        call = _kernel_call
+
+        def fail_to_list(session: int) -> list[int]:
+            raise OSError(errno.EIO, "made-up error")
+
+        def fail_to_open_child(number: int, *arguments: int) -> int:
+            if number == 434 and arguments[0] == pids["child"]:
+                raise OSError(errno.ENOSYS, "made-up error")
+            return call(number, *arguments)
+
+        if fault == "listing":
+            monkeypatch.setitem(globals(), "_session_processes", fail_to_list)
+        elif fault == "stopping":
+            monkeypatch.setitem(globals(), "_kernel_call", fail_to_open_child)
+        else:
+            monkeypatch.setitem(globals(), "_stop_in_session", lambda pid, session: None)
+            monkeypatch.setitem(globals(), "LAUNCH_CLEANUP_SECONDS", 1)
+        problems = _stop_session(process)
+        _assert_launcher_is_gone(handles["launcher"])
+        children = ["child", "grandchild", "timeout"]
+        expected, left = {"listing": ("couldn't list its processes (OSError, EIO)", children),
+                          "stopping": ("couldn't stop a process (OSError, ENOSYS)", ["child"]),
+                          "deadline": ("still running after 1 s: 4", children)}[fault]
+        assert problems == [expected], f"cleanup reported {problems}"
+        stopped = {name: handle for name, handle in handles.items() if name not in left}
+        assert not _still_running(stopped, 5), "a process that could be stopped is still running"
+        # The launcher is gone. The rest are still running, so the cleanup was right to report a failure.
+        assert _still_running(handles, 0) == left
+
+
+@pytest.mark.parametrize("times", ["once", "always"])
+@pytest.mark.parametrize("step, code", [("open", errno.ESRCH), ("open", errno.ENOENT), ("open", errno.EINVAL),
+                                        ("session", errno.ESRCH), ("session", errno.EPERM)],
+                         ids=["open-ESRCH", "open-ENOENT", "open-EINVAL", "session-ESRCH", "session-EPERM"])
+def test_a_reused_process_id_does_not_end_or_hide_a_cleanup(tmp_path: Path, monkeypatch, step: str, code: int,
+                                                            times: str) -> None:
+    with _stuck_launcher(tmp_path) as (process, pids, handles):
+        call, getsid, failed = _kernel_call, os.getsid, []
+
+        def fail(pid: int) -> None:
+            if pid == pids["child"] and (times == "always" or not failed):
+                failed.append(pid)
+                raise OSError(code, "made-up error")
+
+        def failing_call(number: int, *arguments: int) -> int:
+            if number == 434 and step == "open":
+                fail(arguments[0])
+            return call(number, *arguments)
+
+        def failing_getsid(pid: int) -> int:
+            if step == "session":
+                fail(pid)
+            return getsid(pid)
+
+        monkeypatch.setitem(globals(), "_kernel_call", failing_call)
+        monkeypatch.setattr(os, "getsid", failing_getsid)
+        if times == "always":
+            monkeypatch.setitem(globals(), "LAUNCH_CLEANUP_SECONDS", 1)
+        problems = _stop_session(process)
+        assert failed, "the made-up error wasn't used"
+        _assert_launcher_is_gone(handles["launcher"])
+        # If it still can't be stopped, the cleanup must say so. Everything else is always stopped.
+        expected = ["still running after 1 s: 1"] if times == "always" else []
+        assert problems == expected, f"cleanup reported {problems}"
+        others = _still_running({name: handle for name, handle in handles.items() if name != "child"}, 5)
+        assert not others, f"still running: {others}"
+        assert _has_exited(handles["child"], 0 if times == "always" else 5) == (times == "once")
+
+
+@pytest.mark.parametrize("kind", ["timeout", "error", "interrupt", "exit"])
+def test_a_failed_cleanup_does_not_hide_why_the_launcher_was_stopped(tmp_path: Path, monkeypatch, kind: str) -> None:
+    first = {"error": RuntimeError("made-up error"), "interrupt": KeyboardInterrupt(), "exit": SystemExit(3)}.get(kind)
+    wait, waits, handles = subprocess.Popen.wait, [], {}
+
+    def fail_to_list(session: int) -> list[int]:
+        handles["launcher"] = _launched_handle("launcher", session, session, os.getpid())
+        raise OSError(errno.EIO, "made-up error")
+
+    def failing_wait(process: subprocess.Popen, timeout: float | None = None) -> int:
+        waits.append(timeout)
+        if first is not None and len(waits) == 1:
+            raise first
+        return wait(process, timeout=timeout)
+
+    monkeypatch.setitem(globals(), "_session_processes", fail_to_list)
+    monkeypatch.setattr(subprocess.Popen, "wait", failing_wait)
+    try:
+        with (tmp_path / "output").open("wb") as output, pytest.raises(BaseException) as caught:
+            _run_launcher(["sleep", "30"], env={"PATH": os.environ["PATH"]}, stdout=output, stderr=output, seconds=0.1)
+        _assert_launcher_is_gone(handles["launcher"])
+        text = ("the launcher's cleanup failed, so some of its processes may still be running: "
+                "couldn't list its processes (OSError, EIO)")
+        if kind in ("interrupt", "exit"):
+            assert caught.value is first, "the first error is hidden"
+            assert getattr(first, "__notes__", []) == [text], "the cleanup failure is hidden"
+        else:
+            errors = getattr(caught.value, "exceptions", (caught.value,))
+            assert any(type(error) is subprocess.TimeoutExpired if first is None else error is first for error in errors), \
+                "the first error is hidden"
+            assert [str(error) for error in errors if type(error) is _LaunchCleanupError] == [text], "the cleanup failure is hidden"
+    finally:
+        _stop_handles(handles)
+
+
+def test_a_reaped_launchers_session_is_never_searched(monkeypatch) -> None:
+    process = subprocess.Popen(["true"], env={"PATH": os.environ["PATH"]}, start_new_session=True)
+    process.wait(timeout=10)
+
+    def search(session: int) -> list[int]:
+        raise AssertionError("searched for a session whose ID may be reused")
+
+    monkeypatch.setitem(globals(), "_session_processes", search)
+    problems = _stop_session(process)
+    assert problems == ["the launcher was already reaped, so its session couldn't be checked"], f"cleanup reported {problems}"
+
+
+def test_a_finished_launcher_returns_its_exit_code(tmp_path: Path) -> None:
+    with (tmp_path / "output").open("wb") as output:
+        result = _run_launcher(["bash", "-c", "echo done; exit 3"], env={"PATH": os.environ["PATH"]}, stdout=output, stderr=output)
+    assert (result.returncode, (tmp_path / "output").read_text()) == (3, "done\n")
+
+
+def _made_up_key() -> str:
+    return "-".join(["made", "up", "launcher", "key"])  # So source lines in a report don't contain it.
+
+
+def _everything_kept_by(error: BaseException) -> str:
+    """The text, fields and notes of an error and every error linked to it."""
+    texts, todo, seen = [], [error], set()
+    while todo:
+        error = todo.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        fields = {name: getattr(error, name, None) for name in dir(error) if not name.startswith("__")}
+        texts.append(f"{error} {error!r} {error.args!r} {fields!r} {getattr(error, '__notes__', None)!r}")
+        todo += [linked for linked in (error.__cause__, error.__context__, *getattr(error, "exceptions", ())) if linked is not None]
+    return "\n".join(texts)
+
+
+def _made_up_settings(failure: str) -> dict:
+    """Two made-up private settings. For some failures, one of them can't be passed to a program."""
+    key = _made_up_key()
+    bad = {"character": {"BAD": key + "\ud800"}, "nul": {"BAD": key + "\0"}, "name": {f"BAD={key}": key},
+           "type": {"BAD": [key]}}.get(failure, {})
+    return {"PATH": "/usr/bin:/bin", "MADE_UP_KEY": key, **bad}
+
+
+def _fail_to_start(failure: str):
+    """Stands in for Popen. It raises an error that holds the settings, from a frame that holds them too."""
+    def popen(command, *, env, **options):
+        env_list = [f"{name}={value}" for name, value in env.items()]
+        error = {"os": OSError(errno.EACCES, env_list[-1], env_list[-1], None, env_list[-1]),
+                 "interrupt": KeyboardInterrupt(env_list[-1]), "exit": SystemExit(env_list[-1])}[failure]
+        error.settings = env_list
+        raise error
+    return popen
+
+
+START_FAILURES = {"start": FileNotFoundError, "character": RuntimeError, "nul": RuntimeError, "name": RuntimeError,
+                  "type": RuntimeError, "os": PermissionError, "interrupt": KeyboardInterrupt, "exit": SystemExit}
+
+
+@pytest.mark.parametrize("failure", ["timeout", "cleanup", *START_FAILURES])
+def test_a_launcher_failure_does_not_show_its_settings(tmp_path: Path, monkeypatch, failure: str) -> None:
+    def fail(session: int) -> list[int]:
+        raise RuntimeError("cleanup failed")
+
+    if failure == "cleanup":
+        monkeypatch.setitem(globals(), "_session_processes", fail)
+    if failure in ("os", "interrupt", "exit"):
+        monkeypatch.setattr(subprocess, "Popen", _fail_to_start(failure))
+    command = ["/missing/launcher"] if failure == "start" else ["sleep", "2"]
+    with (tmp_path / "output").open("wb") as output, pytest.raises(BaseException) as caught:
+        _run_launcher(command, env=_made_up_settings(failure), stdout=output, stderr=output, seconds=0.1)
+    # Don't print either text: this checks that neither has a setting.
+    kept = _made_up_key() in _everything_kept_by(caught.value)
+    # Every frame, argument and local variable, with nothing filtered out.
+    report = str(caught.getrepr(style="long", showlocals=True, funcargs=True, chain=True, tbfilter=False,
+                                truncate_locals=False))
+    shown, hidden = _made_up_key() in report, "settings, not shown>" in report
+    del report
+    assert not kept, "the error keeps a setting"
+    assert not shown, "the report shows a setting"
+    if failure != "cleanup":  # pytest doesn't show local variables for an error group.
+        assert hidden, "the report doesn't hide the settings"
+    expected = {"timeout": subprocess.TimeoutExpired, "cleanup": ExceptionGroup, **START_FAILURES}[failure]
+    assert type(caught.value) is expected
+    if failure == "exit":
+        assert caught.value.code == 1
+
+
+# Settings that a real run may have. None of them may reach a launch from the test run.
+OUTSIDE_SETTINGS = (
+    "CUTEAFD_BUILD_ROOT", "CUTEAFD_CACHE_ROOT", "CUTEAFD_GATE_VENV", "CUTEAFD_KACHE_CACHE_DIR", "CUTEAFD_LOCK_DIR",
+    "CUTEAFD_MADE_UP_ROOT", "CUTEAFD_NAMESPACE_ROOT", "CUTEAFD_PROFILE_DIR", "CUTEAFD_REMOTE_CACHE_ROOT",
+    "CUTEAFD_SITE_HUB", "CUTEAFD_SOURCE_ROOT", "CUTEAFD_TEST_BUILD_ROOT", "HF_HOME", "HOME", "PEERSWARM_CACHES",
+    "PEERSWARM_MADE_UP_DIR", "PEERSWARM_ROOT", "PEERSWARM_STATE_DIR", "PROFILE_DIR", "RELEASE_PROFILE_NSYS_ROOT",
+    "TMPDIR", "WIP_LAYOUT_SLOT", "WIP_ROOT", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    # Launches only read these, but they must never be real folders or files.
+    "CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR", "CUTEAFD_SPARKNEST_RUN_DIR")
+
+
+def test_a_launcher_takes_only_the_settings_it_needs(tmp_path: Path, monkeypatch) -> None:
+    unwanted = (*OUTSIDE_SETTINGS, "MADE_UP_API_KEY", "MADE_UP_SETTING", "CUTEAFD_MADE_UP_SETTING",
+                "CUTEAFD_MADE_UP_TOKEN", "RELEASE_PROFILE_MADE_UP", "AWS_SECRET_ACCESS_KEY")
+    for name in unwanted:
+        monkeypatch.setenv(name, _made_up_key())
+    env = _launch_environment(tmp_path, {"PATH": "/usr/bin:/bin", "HF_HOME": str(tmp_path / "hf"), "STUB_MADE_UP": "added"})
+    assert env["STUB_MADE_UP"] == "added"
+    taken = sorted(name for name, value in env.items() if value == _made_up_key())
+    assert not taken, f"the launch took settings it doesn't need: {taken}"
+    assert sorted(set(env) - LAUNCH_SETTINGS) == [
+        "CUTEAFD_CDI_CHECK", "CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR",
+        "CUTEAFD_SPARKNEST_RUN_DIR", "HF_HOME", "HF_HUB_OFFLINE", "HOME", "LANG", "PATH", "PYTHONDONTWRITEBYTECODE",
+        "STUB_MADE_UP", "TMPDIR"]
+    for name in ("CUTEAFD_CDI_SPECS", "CUTEAFD_FUSE_SYSFS_ROOT", "CUTEAFD_GPU_POWERD_DIR", "CUTEAFD_SPARKNEST_RUN_DIR"):
+        assert Path(env[name]).is_relative_to(tmp_path), f"{name} isn't the test's own"
+
+
+@pytest.mark.parametrize("name", ["docker", "ssh"])
+@pytest.mark.parametrize("kind", ["missing", "outside", "link"])
+def test_a_launch_never_starts_without_its_own_fake_programs(tmp_path: Path, name: str, kind: str) -> None:
+    launch, outside = tmp_path / "launch", tmp_path / "outside"
+    fakes = launch / "bin"
+    for place in (fakes, outside):
+        place.mkdir(parents=True)
+    for program in ("docker", "ssh"):
+        place = outside if program == name and kind != "missing" else fakes
+        if program != name or kind != "missing":
+            (place / program).write_text("#!/bin/sh\n")
+            (place / program).chmod(0o755)
+    if kind == "link":
+        (fakes / name).symlink_to(outside / name)
+    env = _launch_environment(launch, {"PATH": f"{fakes}:{outside}", "HF_HOME": str(launch / "hf")})
+    with pytest.raises(ValueError, match=f"^{name} isn't the test's own fake$"):
+        _check_launch(env, launch)
+
+
+def _files(folder: Path, folders: bool = False) -> dict[str, tuple]:
+    """Every file in `folder`, with its contents and when it last changed. With `folders`, this includes
+    folders, so it finds files that were made and then deleted."""
+    return {str(path.relative_to(folder)): (path.read_bytes() if path.is_file() else None, path.stat().st_mtime_ns)
+            for path in sorted((folder, *folder.rglob("*"))) if path.is_file() or (folders and path.is_dir())}
+
+
+def test_a_wip_launch_replaces_files_only_in_its_own_folder(tmp_path: Path, monkeypatch) -> None:
+    launch, outside = tmp_path / "launch", tmp_path / "outside"
+    layout = "wip-run/folder-test/serve-default"
+    own, other = launch / "home" / LAUNCH_CACHE / layout, outside / layout
+    # A WIP launch deletes both of these in the cache folder it uses. Even a wrong one is in this test's folder.
+    for old in (own, own.with_name("serve-default.tmp"), other, other.with_name("serve-default.tmp")):
+        assert old.resolve().is_relative_to(tmp_path.resolve()), "refusing to launch: this could delete outside the test"
+        old.mkdir(parents=True)
+        (old / "old-file").write_text(f"a made-up file in {'its own' if launch in old.parents else 'an outside'} folder")
+    before = _files(outside)
+    for name in OUTSIDE_SETTINGS:
+        monkeypatch.setenv(name, str(outside))
+    result = _family_launch_result(launch, SPLIT_CONFIGS["qwen4"], "test/model",
+                                   "SPECULATOR=off\nVISION=off\nAUDIO=off\n", extra_args=("--wip", "folder-test"))
+    assert _files(outside) == before, "the launch used the outside folder"
+    assert result.returncode == 0, result.stderr
+    assert not (own / "old-file").exists() and not own.with_name("serve-default.tmp").exists(), "it kept its old layout"
+    assert (own / "lib/libcuteafd_native.so").is_file(), "it didn't write its new layout"
+
+
+@pytest.mark.parametrize("name", ["CUTEAFD_BUILD_ROOT", "CUTEAFD_CACHE_ROOT", "CUTEAFD_MADE_UP_ROOT", "CUTEAFD_NAMESPACE_ROOT",
+                                  "CUTEAFD_REMOTE_CACHE_ROOT", "PEERSWARM_CACHES", "PEERSWARM_STATE_DIR", "PROFILE_DIR", "WIP_ROOT",
+                                  "XDG_CACHE_HOME", "the namespace's hf-home", "the cache's wip-run"])
+@pytest.mark.parametrize("kind", ["outside", "link", "relative"])
+def test_a_launch_never_starts_with_a_folder_outside_its_test(tmp_path: Path, monkeypatch, name: str, kind: str) -> None:
+    launch, outside = tmp_path / "launch", tmp_path / "outside"
+    launch.mkdir()
+    outside.mkdir()
+    (launch / "link").symlink_to(outside)
+    value = {"outside": str(outside), "link": str(launch / "link/folder"), "relative": "folder"}[kind]
+    if name.startswith("the "):
+        # These follow a link inside a folder that's otherwise private.
+        parent, child = {"the namespace's hf-home": (launch / "namespace", "hf-home"),
+                         "the cache's wip-run": (launch / "cache", "wip-run")}[name]
+        parent.mkdir()
+        (parent / child).symlink_to(outside if kind == "outside" else launch / "link/folder" if kind == "link" else "../link")
+        extra = {"the namespace's hf-home": "CUTEAFD_NAMESPACE_ROOT", "the cache's wip-run": "CUTEAFD_CACHE_ROOT"}[name]
+        extra_env = {extra: str(parent)}
+    else:
+        extra_env = {name: value}
+
+    def start(*arguments, **options):
+        raise AssertionError("the launch started")
+
+    monkeypatch.setitem(globals(), "_run_launcher", start)
+    with pytest.raises(ValueError, match=f"^{re.escape(name)} isn't inside the test's own folder$"):
+        _family_launch_result(launch, {"model_type": "deepseek_v4"}, "test/model",
+                              "SPECULATOR=off\nVISION=off\nAUDIO=off\n", extra_env=extra_env)
+
+
 def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys: str,
                           physical_gpus: tuple[int, ...] | None = None, *, preflight_error: bool = False,
                           busy_gpus: tuple[int, ...] = (), plan_rtx_bytes: int | None = None,
@@ -1303,7 +2030,7 @@ print(json.dumps(deployment))
     initial_count = 0 if "EXPERT_BACKEND=local" in keys else 1
     config.write_text(f"MODEL_ID={model}\nSPARK_COUNT={initial_count}\n" + "".join(
         f"SPARK_{rank}_HOST=h{rank}\nSPARK_{rank}_LANE_A=10.0.0.{rank + 1}\n" for rank in range(8)) + keys)
-    env = {**os.environ, "HF_HOME": str(hf), "PATH": f"{bin_dir}:{os.environ['PATH']}",
+    env = _launch_environment(tmp_path, {"HF_HOME": str(hf), "PATH": f"{bin_dir}:{os.environ['PATH']}",
            "STUB_PROGRAMS": str(tmp_path / "PROGRAMS.json"), "STUB_SPARK_COUNT": str(exact_count),
            "STUB_DEPLOYMENT": str(deployment_stub), "STUB_CHECKPOINT": json.dumps(family_config), "STUB_MODEL_ID": model,
            "STUB_CONFIG_PATH": str(hf / "hub" / f"models--{model.replace('/', '--')}" / "snapshots" / ("a" * 40 if native_v41 else "abc") / "config.json"),
@@ -1314,19 +2041,19 @@ print(json.dumps(deployment))
            "STUB_DEPLOYMENT_OVERRIDES": json.dumps(deployment_overrides or {}),
            "STUB_PLAN_RTX_BYTES": str(plan_rtx_bytes if plan_rtx_bytes is not None else 8 << 30),
            "FAKE_GPUS": json.dumps(gpus),
-           **(extra_env or {})}
-    env["HOME"] = str(tmp_path / "home")
+           **(extra_env or {})})
     if not with_nest:
         # Hide any nest the host has, keeping only the stub directory and the system tools.
         env["PATH"] = f"{bin_dir}:/usr/bin:/bin"
+    _check_launch(env, tmp_path)
     # Capture through files, not pipes: the per-host worker legs print
     # concurrently, and a pipe capture also loses a writer that is a moment
     # behind the launcher when it exits.
     stdout_path, stderr_path = tmp_path / "launch.stdout", tmp_path / "launch.stderr"
     with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
-        completed = subprocess.run(["bash", str(repo / "run.sh" if root_launcher else repo / "scripts" / "launch" / "run-family.sh"), "--config", str(config),
-                                    *(["--restart"] if restart else []), *extra_args],
-                                   env=env, stdout=stdout, stderr=stderr, timeout=30)
+        completed = _run_launcher(["bash", str(repo / "run.sh" if root_launcher else repo / "scripts" / "launch" / "run-family.sh"), "--config", str(config),
+                                   *(["--restart"] if restart else []), *extra_args],
+                                  env=env, stdout=stdout, stderr=stderr)
 
     def read(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="replace")
