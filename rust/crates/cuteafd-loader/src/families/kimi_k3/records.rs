@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Result};
-use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+use cuteafd_core::{check_installed_programs, InstalledProgramErrors, MlaKvLayout, PhysicalKvLayout};
 
 use crate::placement::ProgramSet;
 
@@ -128,31 +128,13 @@ impl KvFormats {
     }
 
     /// Checks `manifest`'s entries for an integer launch's own KV programs, before a program table
-    /// can merge repeated names. It needs its complete sets: each program once, recording its
-    /// record and nothing else. A launch without an integer record refuses nothing here: its
-    /// programs are in every build, and the ones it uses are checked as they load, as before.
+    /// can merge repeated names. It needs its complete sets, by the shared rule: each program
+    /// once, compiled for its record on either card ([`check_installed_programs`]). A launch
+    /// without an integer record refuses nothing here: its programs are in every build, and the
+    /// ones it uses are checked as they load, as before.
     pub fn require_installed(self, manifest: &serde_json::Value) -> Result<()> {
         if !self.is_integer() { return Ok(()); }
-        let own = self.programs();
-        let mut entries = BTreeMap::<&str, Vec<&serde_json::Value>>::new();
-        for entry in manifest["programs"].as_array().into_iter().flatten() {
-            if let Some((name, _)) = entry["name"].as_str().and_then(|name| own.get_key_value(name)) {
-                entries.entry(name).or_default().push(entry);
-            }
-        }
-        let (mut missing, mut wrong) = (Vec::new(), Vec::new());
-        for (name, &record) in &own {
-            let found = entries.get(name.as_str()).map_or(&[][..], Vec::as_slice);
-            if found.is_empty() { missing.push(name.as_str()); }
-            if found.len() > 1 { wrong.push(format!("{name} is listed {} times", found.len())); }
-            for entry in found {
-                let plans = entry["card_plans"].as_array().into_iter().flatten().map(|plan| &plan["geometry"]);
-                for geometry in std::iter::once(&entry["geometry"]).filter(|geometry| !geometry.is_null()
-                    || entry.get("card_plans").is_none()).chain(plans) {
-                    if let Err(error) = record.require_program_record(name, geometry) { wrong.push(error.to_string()); }
-                }
-            }
-        }
+        let InstalledProgramErrors { missing, wrong } = check_installed_programs(manifest, &self.programs());
         ensure!(wrong.is_empty(), "Kimi KV records: {}", wrong.join("; "));
         ensure!(missing.is_empty(), "this build doesn't have the complete set of Kimi KV programs for target {} and drafter {:?} \
             (every layout's are published together, and no other record's can replace them): {} missing ({})",
@@ -250,10 +232,31 @@ mod tests {
                 changed[index]["geometry"][field] = if field == "row_bytes" { other.record_bytes().into() }
                     else { other.kernel_kv_cache(true).into() };
                 refused(&changed, "was compiled for");
+                // Valid plans for both cards are accepted. One that a start refuses, or one for
+                // another record on either card, is not.
+                let right = programs[index]["geometry"].clone();
+                let wrong = serde_json::json!({"record_bytes": other.record_bytes()});
+                let plans = |first: &serde_json::Value, second: &serde_json::Value| serde_json::json!([
+                    {"sm_count": 170, "scratch_bytes_at_capacity": {}, "geometry": first},
+                    {"sm_count": 188, "scratch_bytes_at_capacity": {}, "geometry": second}]);
                 changed = programs.clone();
-                changed[index]["card_plans"] = serde_json::json!([{"sm_count": 188, "geometry": changed[index]["geometry"]},
-                    {"sm_count": 170, "geometry": {"record_bytes": other.record_bytes()}}]);
-                refused(&changed, "was compiled for");
+                changed[index]["card_plans"] = plans(&right, &right);
+                check(&changed).unwrap_or_else(|error| panic!("{formats:?} {name}: {error:#}"));
+                for (first, second) in [(&wrong, &right), (&right, &wrong)] {
+                    changed[index]["card_plans"] = plans(first, second);
+                    refused(&changed, "was compiled for");
+                }
+                for (first, second) in [(&serde_json::json!({}), &right), (&right, &serde_json::json!({}))] {
+                    changed[index]["card_plans"] = plans(first, second);
+                    refused(&changed, "does not say which KV record");
+                }
+                // Without its scratch, only the 188-SM plan is invalid: its format is right.
+                let mut invalid = plans(&right, &right);
+                invalid[1].as_object_mut().unwrap().remove("scratch_bytes_at_capacity");
+                for plans in [invalid, serde_json::Value::Null, serde_json::json!([])] {
+                    changed[index]["card_plans"] = plans;
+                    refused(&changed, "invalid 170/188-SM card-plan contract");
+                }
             }
         }
     }
