@@ -630,10 +630,16 @@ impl DeviceLogits {
             unsafe { library.copy_d2h_async(bytes, CuteafdDeviceBuffer { ptr, bytes: bytes.len(), device_id,
                 ..CuteafdDeviceBuffer::default() }, self.stream) }
         });
-        // SAFETY: the producing engine's stream; the queued copies complete before `out`
-        // is read or, after a failed enqueue, dropped.
+        // SAFETY: the producing engine's stream; a successful drain completes all
+        // queued copies before `out` is read or dropped.
         let drained = unsafe { library.cuda_stream_synchronize(self.stream) };
-        queued.and(drained)?;
+        if let Err(error) = drained {
+            // A failed drain does not establish completion. Deliberately retain this
+            // call's destination rather than freeing storage an outstanding copy may use.
+            std::mem::forget(out);
+            return Err(queued.err().unwrap_or(error).into());
+        }
+        queued?;
         // A peer wait that timed out skipped itself: these rows may carry stale receives.
         library.check_peer_wait_timeout()?;
         Ok(out)
