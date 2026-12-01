@@ -46,8 +46,12 @@ pub struct InstalledProgramErrors {
 /// Checks that `manifest` (a `PROGRAMS.json`) lists each of `programs` once, compiled for its
 /// record. It reads the geometry a start uses on either card: a card plan replaces its entry's
 /// whole geometry, so a plan takes no field from it, and one invalid plan on any program refuses
-/// the whole manifest. An entry's own geometry that a plan replaces may record nothing, but must
-/// not name another record.
+/// the whole manifest.
+///
+/// This is stricter than a start in one way. A start never reads an entry's own geometry if the
+/// entry has card plans, so it would accept right plans beside an own geometry that names another
+/// record. This refuses that entry, but not one whose own geometry records nothing. If a real
+/// program ever needs the first, change this check to match the start, never the package.
 pub fn check_installed_programs(manifest: &Value, programs: &BTreeMap<String, MlaKvLayout>) -> InstalledProgramErrors {
     let mut errors = InstalledProgramErrors::default();
     let entries = manifest["programs"].as_array().map_or(&[][..], Vec::as_slice);
