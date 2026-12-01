@@ -310,6 +310,22 @@ impl EngramRemoteError {
         }
         Self::Protocol(format!("{error:#}"))
     }
+
+    /// Whether this error is evidence the owning host is DEAD, as opposed to a
+    /// timing event. A deadline miss means the owner answered late; a queue-wait
+    /// miss is the local serving loop's scheduling; a full queue is local
+    /// backpressure. None of them says the owner is gone, so none may open the
+    /// breaker (a slow owner is not a dead one). A
+    /// disconnected reply, a protocol error or a wrong row count is evidence.
+    pub fn is_owner_dead_evidence(&self) -> bool {
+        match self {
+            Self::Deadline | Self::QueueWait | Self::QueueFull => false,
+            Self::Degraded | Self::Protocol(_) | Self::RowCount { .. } => true,
+            // The local-read fallback failing is not a fetch outcome and never
+            // reaches the breaker (`record_failed`'s doc says so).
+            Self::LocalRead(_) => false,
+        }
+    }
 }
 
 impl std::fmt::Display for EngramRemoteError {
@@ -787,6 +803,20 @@ impl EngramFetchQueue {
     }
 }
 
+/// What one owner's batch outcome means for its breaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerOutcome {
+    /// Every row the owner was asked for arrived.
+    Served,
+    /// Rows are missing, but only because of a timing event: a wire deadline
+    /// miss (the owner answered late) or a queue-wait miss (the local serving
+    /// loop posted late). Not evidence the owner is dead.
+    TimingMiss,
+    /// Rows are missing because the owner's session failed: a disconnected
+    /// reply, a protocol error or a wrong row count. Evidence the owner is dead.
+    Dead,
+}
+
 /// The coordinator's [`RemoteEngramRows`] over the serving-loop queue: split a
 /// layer's ids by owning host ([`EngramColumnMap`]) and by frame, submit every
 /// job, then join the replies in the caller's id order — owners are fetched in
@@ -828,23 +858,29 @@ impl QueueEngramRows {
         (0..self.map.hosts()).all(|owner| self.breaker_open(owner))
     }
 
-    /// One outcome for `owner`'s breaker: success closes it, a failure counts
-    /// toward the configured limit and opens it for the configured cooldown.
-    fn record_outcome(&self, owner: usize, ok: bool) {
+    /// One outcome for `owner`'s breaker. `Served` closes it; `Dead` counts
+    /// toward the configured limit and opens it for the configured cooldown;
+    /// `TimingMiss` is neutral — it neither advances nor resets the run, because
+    /// a late reply is not evidence either way.
+    fn record_outcome(&self, owner: usize, outcome: OwnerOutcome) {
         let Some(failures) = self.consecutive_failures.get(owner) else { return };
-        if ok {
-            failures.store(0, Ordering::Relaxed);
-            if let Ok(mut until) = self.open_until.lock() {
-                if let Some(slot) = until.get_mut(owner) { *slot = None; }
+        match outcome {
+            OwnerOutcome::Served => {
+                failures.store(0, Ordering::Relaxed);
+                if let Ok(mut until) = self.open_until.lock() {
+                    if let Some(slot) = until.get_mut(owner) { *slot = None; }
+                }
             }
-            return;
-        }
-        let count = failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if count >= self.breaker_failures {
-            if let Ok(mut until) = self.open_until.lock() {
-                if let Some(slot) = until.get_mut(owner) {
-                    *slot = Instant::now().checked_add(self.breaker_cooldown);
-                    self.queue.counters.record_breaker_open();
+            OwnerOutcome::TimingMiss => {}
+            OwnerOutcome::Dead => {
+                let count = failures.fetch_add(1, Ordering::Relaxed) + 1;
+                if count >= self.breaker_failures {
+                    if let Ok(mut until) = self.open_until.lock() {
+                        if let Some(slot) = until.get_mut(owner) {
+                            *slot = Instant::now().checked_add(self.breaker_cooldown);
+                            self.queue.counters.record_breaker_open();
+                        }
+                    }
                 }
             }
         }
@@ -887,6 +923,17 @@ impl RemoteEngramRows for QueueEngramRows {
         let started = Instant::now();
         // Enqueue every (owner, frame) job first, then wait: owners run in parallel.
         let mut submitted = Vec::new();
+        // The breaker's evidence is per owner and per
+        // batch. A missing row is only owner-dead evidence when the error says
+        // the session failed; a deadline or queue-wait miss is timing.
+        let mut owner_outcome = vec![OwnerOutcome::Served; self.map.hosts()];
+        let note = |owner: usize, error: &EngramRemoteError, outcomes: &mut Vec<OwnerOutcome>| {
+            let outcome = if error.is_owner_dead_evidence() { OwnerOutcome::Dead } else { OwnerOutcome::TimingMiss };
+            // Dead wins over TimingMiss for the same owner in one batch.
+            if outcome == OwnerOutcome::Dead || outcomes[owner] == OwnerOutcome::Served {
+                outcomes[owner] = outcome;
+            }
+        };
         for (owner, positions) in per_owner.iter().enumerate() {
             if positions.is_empty() { continue; }
             if self.breaker_open(owner) {
@@ -897,23 +944,30 @@ impl RemoteEngramRows for QueueEngramRows {
             }
             for frame in positions.chunks(self.frame_rows) {
                 let frame_ids: Vec<u32> = frame.iter().map(|&position| ids[position]).collect();
-                if let Ok(pending) = self.queue.enqueue(&frame_ids, layer, owner) { submitted.push((owner, frame, pending)); }
+                match self.queue.enqueue(&frame_ids, layer, owner) {
+                    Ok(pending) => submitted.push((owner, frame, pending)),
+                    Err(error) => note(owner, &error, &mut owner_outcome),
+                }
             }
         }
         let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
         let mut served = 0usize;
         let mut owner_served = vec![0usize; self.map.hosts()];
         for (owner, frame, pending) in submitted {
-            if let Ok(rows) = self.queue.wait(pending, started) {
-                for (&position, row) in frame.iter().zip(rows) { out[position] = Some(row); }
-                served += frame.len();
-                owner_served[owner] += frame.len();
+            match self.queue.wait(pending, started) {
+                Ok(rows) => {
+                    for (&position, row) in frame.iter().zip(rows) { out[position] = Some(row); }
+                    served += frame.len();
+                    owner_served[owner] += frame.len();
+                }
+                Err(error) => note(owner, &error, &mut owner_outcome),
             }
         }
         if served > 0 { self.queue.counters.record_l1(served, started.elapsed()); }
         for (owner, positions) in per_owner.iter().enumerate() {
             if positions.is_empty() || self.breaker_open(owner) { continue; }
-            self.record_outcome(owner, owner_served[owner] == positions.len());
+            let outcome = if owner_served[owner] == positions.len() { OwnerOutcome::Served } else { owner_outcome[owner] };
+            self.record_outcome(owner, outcome);
         }
         Ok(out)
     }
@@ -1573,6 +1627,84 @@ mod tests {
         let after = counters.snapshot();
         assert!(after.served > before.served, "owner 0's rows still come from the wire");
         assert_eq!(after.breaker_opens, 1);
+        Ok(())
+    }
+
+    /// A serving loop that answers every job, but makes `slow_owner`'s reply
+    /// take `delay` — longer than the fetch deadline. That is a wire deadline
+    /// miss (the owner answered late), not evidence the owner is dead.
+    struct SlowOwnerLoop { stop: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
+    impl SlowOwnerLoop {
+        fn start(queue: Arc<EngramFetchQueue>, slow_owner: usize, delay: Duration) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || while !flag.load(Ordering::Acquire) {
+                if queue.drain_ready(|_| true, |job| {
+                    if job.owner == slow_owner { std::thread::sleep(delay); }
+                    serve_all(job)
+                }) == 0 {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            });
+            Self { stop, thread: Some(thread) }
+        }
+    }
+    impl Drop for SlowOwnerLoop {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        }
+    }
+
+    /// A deadline miss or a queue-wait miss is a TIMING
+    /// event, not evidence the owner is dead. It must fall back its rows and
+    /// leave `consecutive_failures` alone, so the breaker never opens on it.
+    /// A genuine owner-dead failure (a protocol error / disconnected reply)
+    /// still opens the breaker — `one_dead_owner_opens_only_its_own_breaker`
+    /// is that half of the proof.
+    ///
+    /// Failing-first: before this change `record_outcome` takes a bare `ok` bool, so
+    /// every missing row counts as a failure and `breaker_failures + 1` deadline
+    /// misses open the breaker; the `breaker_opens == 0` assertion fails.
+    #[test]
+    fn a_deadline_miss_falls_back_its_rows_without_opening_the_breaker() -> Result<()> {
+        // Phase 1: a wire deadline miss on owner 1, owner 0 healthy.
+        let counters = EngramCounters::new();
+        let mut cfg = config("even:2", Duration::from_millis(5), Duration::from_secs(2), 8, 992);
+        cfg.breaker_failures = 3;
+        cfg.breaker_cooldown = Duration::from_secs(60);
+        let queue = EngramFetchQueue::new(&cfg, Arc::clone(&counters));
+        let mut rows = QueueEngramRows::new(Arc::clone(&queue), &cfg);
+        let _serving = SlowOwnerLoop::start(Arc::clone(&queue), 1, Duration::from_millis(40));
+        let ids = [head_start(0, 0), head_start(0, 23)];
+        for batch in 0..4 {
+            assert!(!rows.breaker_open(1), "owner 1 open before batch {batch}");
+            let partial = rows.fetch_rows_partial(&ids, 1).map_err(anyhow::Error::msg)?;
+            assert!(partial[0].is_some(), "owner 0 is served on batch {batch}");
+            assert!(partial[1].is_none(), "owner 1's rows are holes on batch {batch}");
+        }
+        let after = counters.snapshot();
+        assert_eq!(after.breaker_opens, 0, "4 deadline misses must not open the breaker");
+        assert!(!rows.breaker_open(1), "a slow owner is not a dead owner");
+        assert_eq!(after.failed_deadline, 4, "each miss is counted as failed_deadline");
+        assert_eq!(after.failed_protocol, 0, "a deadline miss is not a protocol error");
+
+        // Phase 2: a queue-wait miss (nothing drains the queue) is also timing.
+        let counters = EngramCounters::new();
+        let mut config2 = config("even:2", Duration::from_secs(2), Duration::from_millis(5), 8, 992);
+        config2.breaker_failures = 3;
+        config2.breaker_cooldown = Duration::from_secs(60);
+        let queue = EngramFetchQueue::new(&config2, Arc::clone(&counters));
+        let mut rows = QueueEngramRows::new(Arc::clone(&queue), &config2);
+        for batch in 0..4 {
+            assert!(!rows.breaker_open(1), "owner 1 open before queue-wait batch {batch}");
+            let partial = rows.fetch_rows_partial(&ids, 1).map_err(anyhow::Error::msg)?;
+            assert!(partial.iter().all(Option::is_none), "every row is a hole on batch {batch}");
+        }
+        let after = counters.snapshot();
+        assert_eq!(after.breaker_opens, 0, "4 queue-wait misses must not open the breaker");
+        assert!(!rows.breaker_open(1), "a queue-wait miss is the local loop's scheduling");
+        assert_eq!(after.failed_queue_wait, 8, "both owners' jobs missed the queue wait each batch");
         Ok(())
     }
 
