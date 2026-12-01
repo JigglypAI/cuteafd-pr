@@ -2184,16 +2184,37 @@ if [[ $family == inkling2_mini ]]; then
     family_args+=(--dspark=false)
   fi
 fi
-# Hy4 and Hy4-flash serve BF16 or FP8 records: an integer record, or a Hy4-flash SWA-512 record
-# with a latent other than the MLA layers' (serve takes both), is checked by the plan's
-# resolver (refused until cuteafd_core::HY4_K2_MLA_KV_SERVING, or for Hy4-flash
-# HY4_FLASH_K2_MLA_KV_SERVING, serves it), so serve's --mla-kv-cache only
-# ever sees a served value.
+# Hy4 serves BF16 or FP8 records (integer records wait for cuteafd_core::HY4_K2_MLA_KV_SERVING).
+# Hy4-flash serves BF16, FP8 (including MLA=fp8 with SWA=bf16) and the 4 GPU-qualified integer
+# pairs (MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; HY4_FLASH_K2_MLA_KV_SERVING).
+# Untested mixed integer/non-integer pairs, SWA_KV_CACHE=fp8 without MLA_KV_CACHE=fp8, and
+# 2-GPU ATTENTION_PLACEMENT=heads with integer KV fail closed here and in the plan's resolver
+# before --restart stops any running service.
 if [[ $family == hy4_flash ]]; then
   release_kv_cache hy4_kv MLA_KV_CACHE
   release_kv_cache hy4_swa_kv SWA_KV_CACHE
+  hy4_rtx=1
+  ((${#RELEASE_COORDINATOR_GPU_INDICES[@]} < 2)) || [[ "$split" == off ]] || hy4_rtx=2
+  hy4_kv_int=0
+  case "$hy4_kv" in i8|i8:i8|i4|i4:i8) hy4_kv_int=1 ;; esac
+  hy4_swa_int=0
+  [[ "$hy4_swa_kv" != i8 ]] || hy4_swa_int=1
+  if [[ "$hy4_swa_kv" == fp8 && "$hy4_kv" != fp8 ]]; then
+    hy4_expected_swa=bf16
+    ((hy4_kv_int == 0)) || hy4_expected_swa=i8
+    release_die "hy4_flash SWA_KV_CACHE=fp8 is only the MLA layers' own FP8 record (set SWA_KV_CACHE=$hy4_expected_swa with MLA_KV_CACHE=$hy4_kv); nothing was stopped"
+  fi
+  if ((hy4_kv_int != hy4_swa_int)); then
+    release_die "hy4_flash integer KV requires integer records on both MLA and SWA layers (qualified integer pairs: MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; got MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv); nothing was stopped"
+  fi
+  if (((hy4_kv_int || hy4_swa_int) && hy4_rtx == 2)) && [[ "$attention_placement" == heads ]]; then
+    release_die "hy4_flash integer KV (MLA_KV_CACHE=$hy4_kv, SWA_KV_CACHE=$hy4_swa_kv) is not qualified with 2-GPU ATTENTION_PLACEMENT=heads; use ATTENTION_PLACEMENT=auto/context on 2 GPUs or 1 GPU; nothing was stopped"
+  fi
   if [[ "$hy4_kv" != fp8 && "$hy4_kv" != bf16 ]] || [[ "$hy4_swa_kv" != "$hy4_kv" ]]; then
-    release_kv_record_check "MLA_KV_CACHE=$hy4_kv" "SWA_KV_CACHE=$hy4_swa_kv"
+    RELEASE_KV_CHECK_SPECULATOR="$speculator" release_kv_record_check \
+      "MLA_KV_CACHE=$hy4_kv" "SWA_KV_CACHE=$hy4_swa_kv" \
+      "RTX_GPUS=$hy4_rtx" "ATTENTION_PLACEMENT=$attention_placement" \
+      "TP2_DFLASH=$tp2_dflash"
   fi
   family_args+=(--mla-kv-cache "$hy4_kv" --swa-kv-cache "$hy4_swa_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
@@ -2853,6 +2874,14 @@ audio_encoder_hash=""
       [[ -z "$planned_draft_kv" ]] ||
         release_die "the deployment plan sizes $planned_draft_kv drafter KV records with SPECULATOR=off"
     fi
+  fi
+  if [[ "$family" == hy4_flash ]]; then
+    planned_mla_kv="$(jq -r '.resolved_settings.mla_kv_cache.value // "fp8"' <<<"$deployment_json")"
+    [[ "$planned_mla_kv" == "$hy4_kv" ]] ||
+      release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$hy4_kv"
+    planned_swa_kv="$(jq -r '.resolved_settings.swa_kv_cache.value // "fp8"' <<<"$deployment_json")"
+    [[ "$planned_swa_kv" == "$hy4_swa_kv" ]] ||
+      release_die "the deployment plan sizes $planned_swa_kv SWA KV records, not SWA_KV_CACHE=$hy4_swa_kv"
   fi
   if [[ "$family:$speculator" == mimo_v2:dflash2 ]]; then
     draft_args+=(--draft-fp8 "$(jq -er '.resolved_settings.draft_fp8.value | tostring' <<<"$deployment_json")")

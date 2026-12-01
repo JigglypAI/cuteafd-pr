@@ -1166,7 +1166,8 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
     let (dir, manifest) = concurrency_matrix_snapshot();
     let selected = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
     let input = PlanInput::open_view(&selected).unwrap();
-    let plan = |gpus: usize, formats: KvFormats, programs: &serde_json::Value| {
+    let plan_with_attention = |gpus: usize, attention: Option<crate::placement::AttentionPlacement>,
+        formats: KvFormats, programs: &serde_json::Value| {
         std::fs::write(&manifest, programs.to_string()).unwrap();
         let mut host = crate::plan::testing::SimulatedHost::raptor();
         host.gpu_count = gpus;
@@ -1174,29 +1175,54 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
         layout.workspace_manifest = Some(manifest.clone());
         (layout.mla_kv, layout.hy4_swa_kv) = (formats.dsa, Some(formats.swa));
         let opts = PlanOptions { coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::Local,
-            vision: crate::plan::MediaMode::Off, layout: Some(layout), ..Default::default() };
+            attention_placement: attention, vision: crate::plan::MediaMode::Off, layout: Some(layout), ..Default::default() };
         let report = input.plan(&opts).unwrap();
         (report.placement_supported, format!("{:?}", report.hints))
     };
+    let plan = |gpus: usize, formats: KvFormats, programs: &serde_json::Value| plan_with_attention(gpus, None, formats, programs);
     let empty = serde_json::json!({"programs": []});
     for gpus in [1, 2] {
         let prefix = if gpus == 1 { "hy4f" } else { "hy4f2" };
-        for record in [Bf16, Fp8] {
-            let (supported, hints) = plan(gpus, KvFormats { dsa: record, swa: record }, &empty);
-            assert!(supported, "{gpus} GPUs {record:?}: {hints}");
+        // Non-integer pairs (including Fp8/Bf16) stay accepted on 1-GPU whole, 2-GPU context, and 2-GPU heads.
+        for formats in [
+            KvFormats { dsa: Bf16, swa: Bf16 },
+            KvFormats { dsa: Fp8, swa: Fp8 },
+            KvFormats { dsa: Fp8, swa: Bf16 },
+        ] {
+            let (supported, hints) = plan(gpus, formats, &empty);
+            assert!(supported, "{gpus} GPUs {formats:?}: {hints}");
+            let (heads_ok, heads_hints) = plan_with_attention(
+                gpus, Some(crate::placement::AttentionPlacement::Heads), formats, &empty,
+            );
+            assert!(heads_ok, "{gpus} GPUs heads {formats:?}: {heads_hints}");
         }
-        // An integer record on either layer kind, alone or with the other.
-        for (dsa, swa, name) in [(Fp8, I8, "mla_swa_decode_i8"), (I8, Bf16, "mla_dsa_decode_i8"), (I4, I8, "mla_swa_extend_i8"),
-            (I4, I8, "mla_dsa_decode_i4"), (I4RopeI8, I8RopeI8, "mla_rank_norm_pack_i8_i8")] {
+        // All 4 GPU-qualified integer pairs require their installed DSA and SWA programs.
+        for (dsa, swa, name) in [
+            (I8, I8, "mla_dsa_decode_i8"),
+            (I8, I8, "mla_swa_decode_i8"),
+            (I8RopeI8, I8RopeI8, "mla_rank_norm_pack_i8_i8"),
+            (I4, I8, "mla_swa_extend_i8"),
+            (I4, I8, "mla_dsa_decode_i4"),
+            (I4RopeI8, I8RopeI8, "mla_rank_norm_pack_i8_i8"),
+            (I4RopeI8, I8RopeI8, "mla_dsa_decode_i4_i8"),
+        ] {
             let formats = KvFormats { dsa, swa };
             let name = format!("{prefix}_{name}");
-            let mut programs = record_programs(formats, RecordScope { gpus, context_split: false, draft_tp: Some(gpus) });
+            let mut programs = record_programs(formats, RecordScope { gpus, context_split: gpus == 2, draft_tp: Some(gpus) });
             if gpus == 2 {
                 programs.extend(record_programs(formats, RecordScope { gpus, context_split: true, draft_tp: Some(1) }));
             }
             let complete = exported_manifest(&programs);
             let (supported, hints) = plan(gpus, formats, &complete);
             assert!(supported, "{gpus} GPUs {dsa:?}/{swa:?}: {hints}");
+            // 1-GPU heads (whole) accepts integer KV; 2-GPU heads refuses fail-closed.
+            let (heads_ok, heads_hints) = plan_with_attention(
+                gpus, Some(crate::placement::AttentionPlacement::Heads), formats, &complete,
+            );
+            assert_eq!(heads_ok, gpus == 1, "{gpus} GPUs heads {dsa:?}/{swa:?}: {heads_hints}");
+            if gpus == 2 {
+                assert!(heads_hints.contains("2-GPU ATTENTION_PLACEMENT=heads"), "{heads_hints}");
+            }
             let index = complete["programs"].as_array().unwrap().iter().position(|entry| entry["name"] == name.as_str()).unwrap();
             let mut without = complete.clone();
             without["programs"].as_array_mut().unwrap().remove(index);
@@ -1205,6 +1231,79 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
             for (programs, message) in [(&empty, "missing"), (&without, "missing"), (&wrong, "was compiled for")] {
                 let (supported, hints) = plan(gpus, formats, programs);
                 assert!(!supported && hints.contains(&name) && hints.contains(message), "{gpus} GPUs {dsa:?}/{swa:?}: {hints}");
+            }
+        }
+        // Untested mixed integer/non-integer pairs fail closed at admission.
+        for (dsa, swa) in [(Fp8, I8), (Bf16, I8), (I8, Bf16), (I4, Bf16), (I8, Fp8), (I4, Fp8)] {
+            let (supported, hints) = plan(gpus, KvFormats { dsa, swa }, &empty);
+            assert!(!supported, "{gpus} GPUs mixed {dsa:?}/{swa:?} must refuse: {hints}");
+        }
+    }
+}
+
+#[test]
+fn hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus() {
+    use crate::families::hy4_flash::records::{record_programs, KvFormats};
+    use crate::families::hy4_records::{exported_manifest, RecordScope};
+    use cuteafd_core::MlaKvLayout::*;
+    let (dir, manifest) = concurrency_matrix_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let input = PlanInput::open_view(&selected).unwrap();
+    let pairs = [
+        KvFormats { dsa: Fp8, swa: Fp8 },
+        KvFormats { dsa: Fp8, swa: Bf16 },
+        KvFormats { dsa: Bf16, swa: Bf16 },
+        KvFormats { dsa: I8, swa: I8 },
+        KvFormats { dsa: I8RopeI8, swa: I8RopeI8 },
+        KvFormats { dsa: I4, swa: I8 },
+        KvFormats { dsa: I4RopeI8, swa: I8RopeI8 },
+    ];
+    let mut all_programs = std::collections::BTreeMap::new();
+    for formats in pairs {
+        if formats.has_int() {
+            all_programs.extend(record_programs(formats, RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) }));
+            all_programs.extend(record_programs(formats, RecordScope { gpus: 2, context_split: true, draft_tp: Some(1) }));
+        }
+    }
+    std::fs::write(&manifest, exported_manifest(&all_programs).to_string()).unwrap();
+
+    // Mirrors real host unequal RTX PRO 6000 totals (#68 / 3 MiB skew) plus a larger 8 GiB skew.
+    for totals in [
+        [101_396_774_912u64, 101_393_629_184u64],
+        [101_393_629_184u64, 101_396_774_912u64],
+        [96u64 << 30, 88u64 << 30],
+        [88u64 << 30, 96u64 << 30],
+    ] {
+        for formats in pairs {
+            let mut host = crate::plan::testing::SimulatedHost::raptor();
+            host.gpu_count = 2;
+            let mut layout = host.layout();
+            layout.rtx_bytes = totals.to_vec();
+            layout.workspace_manifest = Some(manifest.clone());
+            (layout.mla_kv, layout.hy4_swa_kv) = (formats.dsa, Some(formats.swa));
+            let opts = PlanOptions {
+                coordinator_budget_bytes: totals[0].min(totals[1]),
+                placement: ExpertPlacement::Local,
+                vision: crate::plan::MediaMode::Off,
+                layout: Some(layout),
+                ..Default::default()
+            };
+            let report = input.plan(&opts).unwrap();
+            assert!(
+                report.placement_supported && report.fits,
+                "unequal 2x RTX {totals:?} {formats:?} refused: {:?}",
+                report.hints
+            );
+            let memory = report.memory_layout.as_ref().expect("memory layout");
+            assert!(memory.pool_tokens > 0, "{totals:?} {formats:?}");
+            let rtx: Vec<_> = memory
+                .devices
+                .iter()
+                .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+                .collect();
+            assert_eq!(rtx.len(), 2);
+            for (gpu, device) in rtx.iter().enumerate() {
+                assert_eq!(device.capacity_bytes, totals[gpu]);
             }
         }
     }
