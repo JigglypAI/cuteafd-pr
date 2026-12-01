@@ -362,7 +362,7 @@ pub const K2_MLA_KV_SERVING: bool = false;
 /// fidelity and speed are measured and reported, and never decide whether a record is allowed.
 /// The code must still be shown to be correct: a launch runs the chosen record's own programs,
 /// its KV really is that record, and its output is finite. FP8 serves either way.
-pub const GLM_FLASH_K2_MLA_KV_SERVING: bool = false;
+pub const GLM_FLASH_K2_MLA_KV_SERVING: bool = true;
 
 /// Whether this build serves Kimi K3 / K3.1's v1 integer MLA records (`i8`, `i8:i8`, `i4`,
 /// `i4:i8`; #2942 K2/K4): the switch [`MlaKvLayout::kimi`] reads for the target MLA cache and
@@ -505,15 +505,14 @@ impl MlaKvLayout {
     pub fn parse_float(value: &str) -> Result<Self, KvFormatError> { value.parse::<Self>()?.float() }
 
     /// This layout for a GLM-family target (GLM 5.3, Mistral Large 4; GLM 5.3 Flash has
-    /// [`Self::glm_flash`]) or the
-    /// ML4 `mtp_dspark` drafter: FP8 runs today; BF16 and every integer record wait until this
+    /// [`Self::glm_flash`]) or the ML4 `mtp_dspark` drafter: FP8 runs today; BF16 and every integer record wait until this
     /// build serves them ([`K2_MLA_KV_SERVING`]: the K2 kernels plus the integrated serve path).
     pub fn glm(self, family: &str) -> Result<Self, KvFormatError> {
         self.glm_with(family, K2_MLA_KV_SERVING)
     }
 
     /// This layout for GLM 5.3 Flash, whose NoPE records have no RoPE part: a RoPE component is
-    /// refused whatever the switch says. FP8 always serves; BF16, `i8` and `i4` wait for
+    /// refused whatever the switch says. FP8 always serves; BF16, `i8` and `i4` serve with
     /// [`GLM_FLASH_K2_MLA_KV_SERVING`].
     pub fn glm_flash(self) -> Result<Self, KvFormatError> {
         self.format().nope()?;

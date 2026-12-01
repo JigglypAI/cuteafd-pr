@@ -2412,8 +2412,9 @@ mod tests {
         let mut flag = args(std::path::Path::new("/model"), 6, false);
         flag.mla_kv_cache = Some("fp8".parse().unwrap());
         assert!(resolve_family_config(&mut flag, "qwen4", &Default::default()).is_err());
-        // GLM-family BF16 and K1 integer records wait for the K2 kernels (one switch,
-        // cuteafd_core::K2_MLA_KV_SERVING); NoPE GLM Flash has no RoPE storage to name.
+        // GLM 5.3 / ML4 BF16 and K1 integer records wait for the K2 kernels (one switch,
+        // cuteafd_core::K2_MLA_KV_SERVING). GLM Flash has its own switch, which is on: it serves
+        // BF16, i8 and i4, and its NoPE records have no RoPE storage to name.
         let k2 = |family: &str, config: &[(&str, &str)]| {
             let error = refused(family, config);
             assert!(error.contains("needs the K2 kernels") && error.contains(family), "{family} {config:?}: {error}");
@@ -2424,8 +2425,9 @@ mod tests {
             }
             for value in ["bf16", "i8"] { k2("mistral_large4", &[("DRAFT_KV_CACHE", value)]); }
         }
-        if !cuteafd_core::GLM_FLASH_K2_MLA_KV_SERVING {
-            for value in ["bf16", "i8", "i8:bf16", "i4", "i4:bf16"] { k2("glm5_flash", &[("MLA_KV_CACHE", value)]); }
+        assert_eq!(resolved_kv("glm5_flash", &[]).unwrap().mla, Mla::Fp8);
+        for (value, layout) in [("bf16", Mla::Bf16), ("i8", Mla::I8), ("i8:bf16", Mla::I8), ("i4", Mla::I4), ("i4:bf16", Mla::I4)] {
+            assert_eq!(resolved_kv("glm5_flash", &[("MLA_KV_CACHE", value)]).unwrap().mla, layout, "{value}");
         }
         for value in ["i8:i8", "i4:i8"] { assert!(refused("glm5_flash", &[("MLA_KV_CACHE", value)]).contains("NoPE"), "{value}"); }
         // A windowed mtp_dspark ring has no i4 record.
@@ -2965,11 +2967,12 @@ mod tests {
                 options(&args).unwrap();
             }
         }
-        // Families whose records are fixed accept only their own format when named.
+        // Families whose records are fixed accept only their own format when named. GLM Flash's aren't.
         for (family, flag) in [("glm5", "--mla-kv-cache"), ("glm5_flash", "--mla-kv-cache"),
             ("mistral_large4", "--mla-kv-cache"), ("minimax_m3", "--gqa-kv-cache")] {
             assert!(resolve_family_config(&mut plan(&[flag, "fp8"]), family, &Default::default()).is_ok(), "{family}");
-            // GLM-family BF16 records are refused until this build serves the K2 records.
+            // GLM 5.3 / ML4 BF16 records are refused until this build serves the K2 records.
+            // GLM Flash serves them: only fp8 is its default.
             let fixed = match family {
                 "minimax_m3" => false,
                 "glm5_flash" => !cuteafd_core::GLM_FLASH_K2_MLA_KV_SERVING,

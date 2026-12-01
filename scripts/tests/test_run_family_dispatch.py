@@ -1844,8 +1844,8 @@ if "--resolve-settings-only" in args:
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
     if "/run/cuteafd-kv-check.config" in args:
-        # The launcher's early record check, like the Rust resolver: GLM families serve fp8
-        # (MlaKvLayout::glm), Kimi and Hy4 bf16 and fp8 (MlaKvLayout::k2_int_with); every other
+        # The launcher's early record check, like the Rust resolver: GLM 5.3 and ML4 serve fp8
+        # (MlaKvLayout::glm), GLM Flash also bf16, i8 and i4 (MlaKvLayout::glm_flash), Kimi and Hy4 bf16 and fp8 (MlaKvLayout::k2_int_with); every other
         # record is refused unless the fixture says this build serves its K2 lane. Until then
         # Hy4-flash's SWA-512 ring stores the MLA record, so the two latents must match.
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-kv-check.config:ro"))
@@ -1853,7 +1853,8 @@ if "--resolve-settings-only" in args:
         family = {"glm_moe_dsa": "glm5", "glm5_next": "glm5_flash", "mistral_large4": "mistral_large4",
                   "kimi_k3": "kimi_k3", "kimi_k31": "kimi_k3", "hy_v4_vl": "hy4",
                   "hy_v4_flash": "hy4_flash"}[checkpoint.get("model_type", "")]
-        served = ("fp8",) if family in ("glm5", "glm5_flash", "mistral_large4") else ("fp8", "bf16")
+        served = {"glm5": ("fp8",), "mistral_large4": ("fp8",),
+                  "glm5_flash": ("fp8", "bf16", "i8", "i4")}.get(family, ("fp8", "bf16"))
         refused = [f"{k}={v}" for k, v in named.items() if v not in served]
         if refused and not os.environ.get("STUB_K2_KERNELS"):
             print(f"Error: {family} {' '.join(refused)}: MLA KV cache needs the K2 kernels", file=sys.stderr)
@@ -3038,8 +3039,8 @@ def test_a_kv_cache_key_for_a_kind_the_family_lacks_names_its_keys(tmp_path, fam
     assert "docker run -d" not in result.stderr
 
 
-# The launcher refuses values outside the GLM registry and RoPE storage for NoPE records. GLM-family
-# bf16 and K1 integer records are registry values the launch's plan refuses with "needs the K2
+# The launcher refuses values outside the GLM registry and RoPE storage for NoPE records. GLM 5.3 and
+# ML4 bf16 and K1 integer records are registry values the launch's plan refuses with "needs the K2
 # kernels" until Pin Bump #2 (cuteafd_core::K2_MLA_KV_SERVING; plan.rs kv_cache_keys tests): this
 # sandbox stubs the plan, so test_glm_mla_kv_cache_reaches_the_plan_and_only_flash_serve checks they reach it.
 @pytest.mark.parametrize("family,extra,message", [
@@ -4455,11 +4456,12 @@ def test_invalid_drafter_kv_rejects_before_starting_containers(tmp_path, value):
     ("glm5_flash", "bf16", "bf16"), ("glm5_flash", "i8:bf16", "i8"), ("glm5_flash", "i4", "i4")])
 def test_glm_mla_kv_cache_reaches_the_plan_and_only_flash_serve(tmp_path, family, value, canonical):
     """MLA_KV_CACHE (canonical spelling) reaches the launch's plan. GLM Flash serve takes the
-    record its plan names; the fp8-only GLM 5.3 serve, and every fp8 launch, takes no MLA flag. A build that serves the record (stubbed here) passes the early check."""
+    record its plan names; the fp8-only GLM 5.3 serve, and every fp8 launch, takes no MLA flag.
+    GLM Flash's records pass the early check; for GLM 5.3, a build that serves them is stubbed."""
     config = ({"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}
               if family == "glm5" else SPLIT_CONFIGS["glm5_flash"])
     result = _family_launch_result(tmp_path, config, "test/model", f"MLA_KV_CACHE={value}\n" if value else "",
-                                   extra_env={"STUB_K2_KERNELS": "1"})
+                                   extra_env={"STUB_K2_KERNELS": "1"} if family == "glm5" else {})
     assert result.returncode == 0, result.stderr
     early = [line for line in result.stderr.splitlines() if "/run/cuteafd-kv-check.config" in line]
     assert len(early) == (0 if canonical == "fp8" else 1), early
@@ -4482,7 +4484,7 @@ def test_glmf_serve_never_starts_with_a_record_its_plan_did_not_size(tmp_path, r
     if planned:
         settings["mla_kv_cache"] = {"value": planned, "provenance": "explicit"}
     result = _family_launch_result(tmp_path, SPLIT_CONFIGS["glm5_flash"], "test/model",
-                                   f"MLA_KV_CACHE={requested}\n", extra_env={"STUB_K2_KERNELS": "1"},
+                                   f"MLA_KV_CACHE={requested}\n",
                                    deployment_overrides={"resolved_settings": settings})
     assert result.returncode != 0
     assert (f"the deployment plan sizes {planned or 'fp8'} MLA KV records, not MLA_KV_CACHE={requested}"
@@ -4492,13 +4494,11 @@ def test_glmf_serve_never_starts_with_a_record_its_plan_did_not_size(tmp_path, r
 
 @pytest.mark.parametrize("family, keys", [
     ("glm5", "MLA_KV_CACHE=i8\n"), ("glm5", "MLA_KV_CACHE=bf16\n"), ("glm5", "MLA_KV_CACHE=i4:i8\n"),
-    ("glm5_flash", "MLA_KV_CACHE=i4\n"), ("mistral_large4", "DRAFT_KV_CACHE=i8\n"),
-    ("mistral_large4", "MLA_KV_CACHE=i8:i8\n")])
+    ("mistral_large4", "DRAFT_KV_CACHE=i8\n"), ("mistral_large4", "MLA_KV_CACHE=i8:i8\n")])
 def test_refused_glm_record_stops_nothing_under_restart(tmp_path, family, keys):
     """A GLM-family record this build cannot serve is refused by the Rust resolver (the
     settings-only plan) before --restart tears down the running coordinator or workers."""
     config = {"glm5": {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
-              "glm5_flash": SPLIT_CONFIGS["glm5_flash"],
               "mistral_large4": {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",
                                  "text_config": {"model_type": "mistral_large4_text", "num_hidden_layers": 4,
                                                  "first_k_dense_replace": 1}}}[family]

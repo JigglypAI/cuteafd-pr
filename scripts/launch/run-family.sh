@@ -2227,12 +2227,12 @@ if [[ $serve == serve-dsv4 || $serve == serve-glm || $serve == serve-mimo ]]; th
     *) family_args+=("$onboard_flag" "$local_layers") ;;
   esac
 fi
-# GLM 5.3 / ML4 and GLM Flash MLA records: Rust resolves MLA_KV_CACHE (fp8 serves; BF16 and
-# the K1 integer records are refused until this build serves them, cuteafd_core::MlaKvLayout::glm,
-# or glm_flash for GLM Flash). GLM 5.3 / ML4 serve stores fp8 and takes no MLA flag yet. GLM
-# Flash serve takes the record the deployment plan names (below). ML4's mtp_dspark ring (an MLA
-# drafter, DRAFT_KV_CACHE) reaches the plan through its config channel (below); serve reads
-# only the fp8/bf16 values the plan admits.
+# GLM 5.3 / ML4 and GLM Flash MLA records: Rust resolves MLA_KV_CACHE. GLM 5.3 / ML4 serve
+# stores fp8 and takes no MLA flag yet; BF16 and the K1 integer records are refused until this
+# build serves them (cuteafd_core::MlaKvLayout::glm). GLM Flash serves fp8 (default), bf16, i8
+# and i4 (MlaKvLayout::glm_flash); serve takes the record the deployment plan names (below).
+# ML4's mtp_dspark ring (an MLA drafter, DRAFT_KV_CACHE) reaches the plan through its config
+# channel (below); serve reads only the fp8/bf16 values the plan admits.
 if [[ "$family" == glm5 || "$family" == glm5_flash ]]; then
   release_kv_cache glm_mla_kv MLA_KV_CACHE
 fi
