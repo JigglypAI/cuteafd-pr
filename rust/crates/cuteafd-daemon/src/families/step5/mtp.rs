@@ -3,7 +3,7 @@ use crate::shared::memory::weight_arena::DeviceWeightArena;
 use super::{weights::load_operand, scratch::{Arena, CompactKv, Plane}};
 use cuteafd_loader::plan::families::step5::native;
 use crate::shared::memory::{device::{Allocation, Device, Event, Stream}, Tag};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_core::{GqaPlaneKvLayout, GqaPlaneServingLayout};
 use cuteafd_ffi::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer};
