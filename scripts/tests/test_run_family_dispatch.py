@@ -1909,6 +1909,21 @@ if "--resolve-settings-only" in args:
                 if not is_k31 and not has_split_core:
                     print(f"Error: Kimi integer KV ({kv_label}) has not been tested with Kimi K3 original BF16 core (has_split_core=false)", file=sys.stderr)
                     sys.exit(2)
+        if family in ("hy4_flash", "hy4"):
+            plan_idx = args.index("plan") if "plan" in args else -1
+            snap_dir = Path(args[plan_idx + 1]) if plan_idx >= 0 and plan_idx + 1 < len(args) else None
+            view_name = named.get("CORE_VIEW", "original")
+            cfg_file = {"k8-compact": "config.k8.json", "k6-compact": "config.k6.json"}.get(view_name, "config.json")
+            selected_ckpt = checkpoint
+            if snap_dir is not None and (snap_dir / cfg_file).is_file():
+                try:
+                    selected_ckpt = json.loads((snap_dir / cfg_file).read_text())
+                except Exception as exc:
+                    print(f"Error: parsing selected CORE_VIEW={view_name} config {cfg_file}: {exc}", file=sys.stderr)
+                    sys.exit(2)
+            elif snap_dir is not None and view_name in ("k8-compact", "k6-compact"):
+                print(f"Error: selecting CORE_VIEW={view_name}: {cfg_file} missing", file=sys.stderr)
+                sys.exit(2)
         if family == "hy4_flash":
             mla = named.get("MLA_KV_CACHE", "fp8")
             swa = named.get("SWA_KV_CACHE", "fp8")
@@ -1939,9 +1954,13 @@ if "--resolve-settings-only" in args:
             if drows < conc:
                 print(f"Error: --decode-rows {drows} is smaller than lane member count {conc}", file=sys.stderr)
                 sys.exit(2)
-            if spec == "dfly2" and checkpoint.get("dfly_num_hidden_layers") != 5:
-                print("Error: Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json", file=sys.stderr)
-                sys.exit(2)
+            if spec == "dfly2":
+                if selected_ckpt.get("dfly_num_hidden_layers") != 5:
+                    print("Error: Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 drafter in the selected view config", file=sys.stderr)
+                    sys.exit(2)
+                if selected_ckpt.get("dfly_context_local_window") not in (None, 0):
+                    print("Error: Hy4 DFly2 requires shared full recall, slot0 fusion and hidden correction", file=sys.stderr)
+                    sys.exit(2)
             if mla_int or swa_int:
                 if rtx == 2 and att in ("heads", "layers"):
                     print(f"Error: hy4_flash integer KV is not qualified with 2-GPU ATTENTION_PLACEMENT={att}", file=sys.stderr)
@@ -1974,9 +1993,13 @@ if "--resolve-settings-only" in args:
             if drows < conc:
                 print(f"Error: --decode-rows {drows} is smaller than lane member count {conc}", file=sys.stderr)
                 sys.exit(2)
-            if spec == "dfly2" and checkpoint.get("dfly_num_hidden_layers") != 5:
-                print("Error: Hy4 SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json", file=sys.stderr)
-                sys.exit(2)
+            if spec == "dfly2":
+                if selected_ckpt.get("dfly_num_hidden_layers") != 5:
+                    print("Error: Hy4 SPECULATOR=dfly2 requires a bundled DFly2 drafter in the selected view config", file=sys.stderr)
+                    sys.exit(2)
+                if selected_ckpt.get("dfly_context_local_window") not in (None, 0):
+                    print("Error: Hy4 DFly2 requires shared full recall, dense MLP, causal attention, slot0 fusion, and hidden correction", file=sys.stderr)
+                    sys.exit(2)
             if rtx == 2 and att in ("heads", "layers"):
                 print(f"Error: Hy4 2-GPU integer MLA_KV_CACHE={mla} does not support ATTENTION_PLACEMENT={att}", file=sys.stderr)
                 sys.exit(2)
@@ -5306,6 +5329,60 @@ def test_hy4_and_hy4_flash_speculator_off_succeeds_without_drafter_package_or_pr
     assert result.returncode == 0, result.stderr
     early = shlex.split(next(line for line in result.stderr.splitlines() if "/run/cuteafd-kv-check.config" in line))
     assert early[early.index("--speculator") + 1] == "off", early
+
+
+@pytest.mark.parametrize("family, kv_keys, k8_patch, needle", [
+    ("hy4_flash", "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", {"dfly_num_hidden_layers": None}, "bundled DFly2"),
+    ("hy4_flash", "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", {"dfly_context_local_window": 512}, "shared full recall"),
+    ("hy4", "MLA_KV_CACHE=i8\n", {"dfly_num_hidden_layers": None}, "bundled DFly2"),
+    ("hy4", "MLA_KV_CACHE=i8\n", {"dfly_context_local_window": 512}, "shared full recall"),
+])
+def test_hy4_and_hy4_flash_selected_compact_view_invalid_dfly2_stops_nothing_under_restart(
+    tmp_path, family, kv_keys, k8_patch, needle
+):
+    """When root config.json has valid DFly2 but selected CORE_VIEW=k8-compact lacks or
+    invalidates DFly2, active SPECULATOR=dfly2 refuses pre-stop without tearing down running
+    containers, while SPECULATOR=off still succeeds."""
+    base_cfg, model, _ = _KV_LANES[family]
+    root_cfg = {**base_cfg, "dfly_num_hidden_layers": 5}
+    k8_cfg = dict(root_cfg)
+    for k, v in k8_patch.items():
+        if v is None:
+            k8_cfg.pop(k, None)
+        else:
+            k8_cfg[k] = v
+
+    # Build a checkpoint_source with valid root config.json and mismatched config.k8.json.
+    ckpt_src = tmp_path / "ckpt-src"
+    ckpt_src.mkdir()
+    (ckpt_src / "config.json").write_text(json.dumps(root_cfg))
+    (ckpt_src / "config.k8.json").write_text(json.dumps(k8_cfg))
+
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30, "encoder": None,
+               "encoder_plan_hash": "ab" * 32, "spark_ranks": 0}
+    base = (f"SPARK_COUNT=0\nRTX_GPUS=2\nEXPERT_BACKEND=local\nVISION=off\nAUDIO=off\n"
+            f"CORE_VIEW=k8-compact\n{kv_keys}")
+    refused = _family_launch_result(
+        tmp_path / "refused", root_cfg, model, base + "SPECULATOR=dfly2\n",
+        physical_gpus=(0, 1), extra_args=("--wip", "kv"), encoder_plan=planned,
+        deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1},
+        restart=True, checkpoint_source=ckpt_src,
+    )
+    assert refused.returncode == 2, refused.stderr
+    assert needle in refused.stderr and "nothing was stopped" in refused.stderr, refused.stderr
+    for line in refused.stderr.splitlines():
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not ("cuteafd plan" in line and "--deployment" in line), line
+        assert "serve-hy4 --snapshot" not in line and "serve-hy4f --snapshot" not in line, line
+
+    # SPECULATOR=off succeeds on the exact same mismatched compact view.
+    accepted = _family_launch_result(
+        tmp_path / "spec-off", root_cfg, model, base + "SPECULATOR=off\n",
+        physical_gpus=(0, 1), extra_args=("--wip", "kv"), encoder_plan=planned,
+        deployment_overrides={"prefill_unit_rows": 2048, "prefill_waves": 1},
+        checkpoint_source=ckpt_src,
+    )
+    assert accepted.returncode == 0, accepted.stderr
 
 
 @pytest.mark.parametrize("speculator, exp_flag", [("auto", "dfly2"), ("dfly2", "dfly2"), ("off", "off")])

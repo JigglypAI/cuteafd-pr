@@ -62,6 +62,26 @@ impl CheckpointView {
         Self::select_recipe(snapshot, mode, FP8_RECIPE)
     }
 
+    /// Read only the selected view's config metadata (`cuteafd-mc.json` when present, plus the
+    /// selected variant's config JSON with its declared metadata digest check), without opening
+    /// weight indices, quantize configs, or tensor shards.
+    pub fn select_config(snapshot: &Path, mode: CoreView) -> Result<Value> {
+        let mc = Manifest::read(snapshot)?;
+        let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
+        ensure!(
+            mode == CoreView::Original || variant.is_some(),
+            "CORE_VIEW={mode} requires {MC_MANIFEST}; no compact view exists in a plain checkpoint"
+        );
+        let config_name = variant.map_or("config.json", |v| v.config.as_str());
+        let config_bytes = metadata_bytes(&snapshot.join(config_name))
+            .with_context(|| format!("selecting CORE_VIEW={mode}: {config_name}"))?;
+        if let Some(variant) = variant {
+            variant.check_metadata(config_name, &config_bytes)?;
+        }
+        serde_json::from_slice(&config_bytes)
+            .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))
+    }
+
     fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str) -> Result<Self> {
         let mc = Manifest::read(snapshot)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;

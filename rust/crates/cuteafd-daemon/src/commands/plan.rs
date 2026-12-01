@@ -320,16 +320,16 @@ fn check_hy4_flash_record(
     if dfly2 {
         anyhow::ensure!(
             cuteafd_loader::families::hy4_flash::Hy4DflyConfig::bundled(checkpoint_config),
-            "Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json"
+            "Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 drafter in the selected view config"
         );
-        if let Ok(text) = cuteafd_loader::families::hy4_flash::Hy4FlashConfig::from_hf(checkpoint_config) {
-            let dfly = cuteafd_loader::families::hy4_flash::Hy4DflyConfig::from_hf(
-                checkpoint_config,
-                &text,
-            )?
-            .context("Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 config")?;
-            dfly.validate_serving(checkpoint_config, &text)?;
-        }
+        let text = cuteafd_loader::families::hy4_flash::Hy4FlashConfig::from_hf(checkpoint_config)
+            .context("Hy4-flash SPECULATOR=dfly2 requires a valid target config in the selected view")?;
+        let dfly = cuteafd_loader::families::hy4_flash::Hy4DflyConfig::from_hf(
+            checkpoint_config,
+            &text,
+        )?
+        .context("Hy4-flash SPECULATOR=dfly2 requires a bundled DFly2 config")?;
+        dfly.validate_serving(checkpoint_config, &text)?;
     }
     cuteafd_loader::plan::resolve_decode_rows(
         "hy4_flash",
@@ -411,18 +411,18 @@ fn check_hy4_record(
     if dfly2 {
         anyhow::ensure!(
             cuteafd_loader::families::hy4::Hy4DflyConfig::bundled(checkpoint_config),
-            "Hy4 SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json"
+            "Hy4 SPECULATOR=dfly2 requires a bundled DFly2 drafter in the selected view config"
         );
-        if let Ok(text) = cuteafd_loader::families::hy4::Hy4Config::from_hf(checkpoint_config) {
-            let dfly = cuteafd_loader::families::hy4::Hy4DflyConfig::from_hf(
-                checkpoint_config,
-                "Hy4",
-                text.layers,
-                text.vocab_size,
-            )?
-            .context("Hy4 SPECULATOR=dfly2 requires a bundled DFly2 config")?;
-            cuteafd_loader::families::hy4::draft::validate_serving(checkpoint_config, &text, &dfly)?;
-        }
+        let text = cuteafd_loader::families::hy4::Hy4Config::from_hf(checkpoint_config)
+            .context("Hy4 SPECULATOR=dfly2 requires a valid target config in the selected view")?;
+        let dfly = cuteafd_loader::families::hy4::Hy4DflyConfig::from_hf(
+            checkpoint_config,
+            "Hy4",
+            text.layers,
+            text.vocab_size,
+        )?
+        .context("Hy4 SPECULATOR=dfly2 requires a bundled DFly2 config")?;
+        cuteafd_loader::families::hy4::draft::validate_serving(checkpoint_config, &text, &dfly)?;
     }
     cuteafd_loader::plan::resolve_decode_rows(
         "hy4",
@@ -1207,11 +1207,14 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             .snapshot_path
             .with_context(|| format!("no snapshot of {} under {}", args.model, hf_home.display()))?
     };
-    // Settings-only performs one config read, never checkpoint selection or tensor I/O.
+    // Settings-only reads only the selected view's config metadata (never weight indices or tensor I/O).
     let view = (!args.resolve_settings_only).then(|| args.attention.select(&snapshot)).transpose()?;
     let family_config = match &view {
         Some(view) => view.config()?,
-        None => cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?,
+        None => cuteafd_loader::plan::checkpoint::CheckpointView::select_config(
+            &snapshot,
+            args.attention.core_view,
+        )?,
     };
     let cfg = launch_config(args.config.as_deref())?;
     let family = if args.resolve_settings_only && (family_config["model_type"] == "glm5_next"
@@ -1700,11 +1703,17 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         "hy4_flash" if (args.include_speculator || (args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")))
             && cuteafd_loader::families::hy4_flash::Hy4DflyConfig::bundled(
-                &cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?) => "dfly2",
+                &cuteafd_loader::plan::checkpoint::CheckpointView::select_config(
+                    snapshot,
+                    args.attention.core_view,
+                )?) => "dfly2",
         "hy4" if (args.include_speculator || (args.speculator == "auto"
             && cfg.get("SPECULATOR").is_none_or(|value| value == "auto")))
             && cuteafd_loader::families::hy4::Hy4DflyConfig::bundled(
-                &cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?) => "dfly2",
+                &cuteafd_loader::plan::checkpoint::CheckpointView::select_config(
+                    snapshot,
+                    args.attention.core_view,
+                )?) => "dfly2",
         "glm5" | "glm5_flash" | "muse_spark" => "dflash2",
         "qwen3_5" if serde_json::from_slice::<serde_json::Value>(&std::fs::read(snapshot.join("config.json"))?)
             .is_ok_and(|config| config.get("text_config").unwrap_or(&config)["hidden_size"] == 5120) => "dspark",
@@ -3389,6 +3398,188 @@ mod tests {
         }
     }
 
+    fn hy4_serving_config(with_dfly: bool) -> serde_json::Value {
+        let indexer_types: Vec<&str> = (0..78)
+            .map(|i| if i == 0 || (i >= 1 && (i - 1) % 4 == 0) { "full" } else { "shared" })
+            .collect();
+        let layer_types: Vec<&str> = vec!["deepseek_sparse_attention"; 78];
+        let mlp_layer_types: Vec<&str> = (0..78).map(|i| if i == 0 { "dense" } else { "sparse" }).collect();
+        let mut cfg: serde_json::Value = serde_json::from_str(r#"{
+            "architectures": ["HYV4VLForConditionalGeneration"],
+            "model_type": "hy_v4_vl",
+            "vocab_size": 120832,
+            "hidden_size": 6144,
+            "num_hidden_layers": 78,
+            "image_token_id": 120120,
+            "video_token_id": 120124,
+            "eos_token_id": 120025,
+            "tie_word_embeddings": false,
+            "text_config": {
+                "model_type": "hy_v4",
+                "vocab_size": 120832,
+                "hidden_size": 6144,
+                "num_hidden_layers": 78,
+                "intermediate_size": 18432,
+                "first_k_dense_replace": 1,
+                "max_position_embeddings": 1048576,
+                "rms_norm_eps": 1e-5,
+                "hidden_act": "silu",
+                "attention_bias": false,
+                "enable_ihc": true,
+                "gated_mla": true,
+                "gating_type": "elementwise",
+                "enable_lm_head_fp32": true,
+                "learnable_sink": true,
+                "tie_word_embeddings": false,
+                "hc_mult": 4,
+                "hc_eps": 1e-6,
+                "hc_magnitude": 2.0,
+                "num_attention_heads": 64,
+                "q_lora_rank": 2048,
+                "kv_lora_rank": 512,
+                "qk_head_dim": 256,
+                "qk_nope_head_dim": 192,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 256,
+                "index_n_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 2048,
+                "n_routed_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 2048,
+                "n_shared_experts": 1,
+                "n_group": 1,
+                "topk_group": 1,
+                "norm_topk_prob": true,
+                "routed_scaling_factor": 2.827,
+                "swiglu_limit": 10.0,
+                "rope_parameters": {
+                    "mrope_interleaved": true,
+                    "mrope_section": [12, 10, 10],
+                    "rope_theta": 10000000,
+                    "rope_type": "default"
+                }
+            }
+        }"#).unwrap();
+        cfg["text_config"]["indexer_types"] = serde_json::json!(indexer_types);
+        cfg["text_config"]["layer_types"] = serde_json::json!(layer_types);
+        cfg["text_config"]["mlp_layer_types"] = serde_json::json!(mlp_layer_types);
+        if with_dfly {
+            let map = cfg.as_object_mut().unwrap();
+            map.insert("dfly_enable_ihc".into(), serde_json::json!(false));
+            map.insert("dfly_mtp_fusion".into(), serde_json::json!("slot0"));
+            map.insert("dfly_target_index_topk".into(), serde_json::json!(2048));
+            map.insert("dfly_context_local_window".into(), serde_json::Value::Null);
+            map.insert("dfly_enable_hidden_correction".into(), serde_json::json!(true));
+            map.insert("dfly_num_hidden_layers".into(), serde_json::json!(5));
+            map.insert("dfly_mlp_type".into(), serde_json::json!("dense"));
+            map.insert("dfly_mask_token_id".into(), serde_json::json!(120009));
+            map.insert("dfly_target_index_layer".into(), serde_json::json!([61, 65, 69, 73, 77]));
+            map.insert("dfly_target_kv_layers".into(), serde_json::json!([61, 65, 69, 73, 77]));
+            map.insert("dfly_attn_causal".into(), serde_json::json!(true));
+            map.insert("dfly_block_size".into(), serde_json::json!(7));
+        }
+        cfg
+    }
+
+    fn hy4_flash_serving_config(with_dfly: bool) -> serde_json::Value {
+        let mut cfg: serde_json::Value = serde_json::from_str(r#"{
+            "model_type": "hy_v4_flash",
+            "architectures": ["HYV4FlashForConditionalGeneration"],
+            "image_token_id": 120001,
+            "video_token_id": 120002,
+            "eos_token_id": 2,
+            "text_config": {
+                "vocab_size": 120832,
+                "hidden_size": 3072,
+                "num_hidden_layers": 42,
+                "intermediate_size": 13824,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-5,
+                "hidden_act": "silu",
+                "attention_bias": false,
+                "enable_ihc": true,
+                "use_mla": true,
+                "gated_mla": true,
+                "enable_lm_head_fp32": true,
+                "moe_router_enable_expert_bias": true,
+                "moe_router_use_sigmoid": true,
+                "compressed_indexer_key_pooling": "gated",
+                "compressed_indexer_skip_fine_select": true,
+                "learnable_sink": true,
+                "sandwich_norm": true,
+                "use_compressed_indexer": true,
+                "use_dsa": true,
+                "dsa_skip_attn_post_norm": false,
+                "hc_mult": 4,
+                "hc_eps": 1e-6,
+                "hc_magnitude": 2.0,
+                "q_lora_rank": 1024,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 192,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 256,
+                "num_attention_heads": 32,
+                "swa_num_attention_heads": 64,
+                "swa_qk_nope_head_dim": 192,
+                "swa_qk_rope_head_dim": 64,
+                "swa_v_head_dim": 256,
+                "sliding_window": 512,
+                "compressed_indexer_head_dim": 128,
+                "compressed_indexer_num_attention_heads": 16,
+                "compressed_indexer_compress_ratio": 4,
+                "compressed_indexer_group_topk": 512,
+                "compressed_indexer_candidate_topk": 2048,
+                "n_routed_experts": 512,
+                "num_experts_per_tok": 16,
+                "moe_intermediate_size": 1536,
+                "routed_expert_hidden_size": 1536,
+                "n_shared_experts": 1,
+                "n_group": 1,
+                "topk_group": 1,
+                "norm_topk_prob": true,
+                "routed_scaling_factor": 3.998,
+                "swiglu_limit": 10.0,
+                "engram_layer_ids": [2, 12, 22, 32],
+                "engram_max_ngram_size": 3,
+                "engram_n_embed_per_ngram": 768,
+                "engram_n_head_per_ngram": 8,
+                "engram_pad_id": 0,
+                "engram_seed": 10007,
+                "engram_fp8_embedding": true,
+                "engram_lookup_table_size": 120818,
+                "engram_layer_head_vocab_sizes": {
+                    "2": [[10,10,10,10,10,10,10,10],[10,10,10,10,10,10,10,10]],
+                    "12": [[10,10,10,10,10,10,10,10],[10,10,10,10,10,10,10,10]],
+                    "22": [[10,10,10,10,10,10,10,10],[10,10,10,10,10,10,10,10]],
+                    "32": [[10,10,10,10,10,10,10,10],[10,10,10,10,10,10,10,10]]
+                },
+                "rope_parameters": {
+                    "deepseek_sparse_attention": {"rope_type": "default", "rope_theta": 10000000.0, "mrope_interleaved": true},
+                    "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0, "mrope_interleaved": true}
+                }
+            }
+        }"#).unwrap();
+        cfg["text_config"]["layer_types"] = serde_json::json!(
+            (0..42).map(|i| if i % 4 == 0 { "deepseek_sparse_attention" } else { "sliding_attention" }).collect::<Vec<_>>()
+        );
+        cfg["text_config"]["mlp_layer_types"] = serde_json::json!(
+            (0..42).map(|i| if i == 0 { "dense" } else { "sparse" }).collect::<Vec<_>>()
+        );
+        if with_dfly {
+            let map = cfg.as_object_mut().unwrap();
+            map.insert("dfly_num_hidden_layers".into(), serde_json::json!(5));
+            map.insert("dfly_target_kv_layers".into(), serde_json::json!([20, 24, 28, 32, 36]));
+            map.insert("dfly_target_index_layer".into(), serde_json::json!([20, 24, 28, 32, 36]));
+            map.insert("dfly_target_index_topk".into(), serde_json::json!(2048));
+            map.insert("dfly_mask_token_id".into(), serde_json::json!(120009));
+            map.insert("dfly_enable_hidden_correction".into(), serde_json::json!(true));
+            map.insert("dfly_mtp_fusion".into(), serde_json::json!("slot0"));
+            map.insert("dfly_context_local_window".into(), serde_json::Value::Null);
+        }
+        cfg
+    }
+
     /// Hy4's settings-only early check refuses the three untested 2x RTX integer regimes AND
     /// missing/mismatched integer programs before `--restart` stops anything, while accepting
     /// every qualified regime and never reading the manifest for BF16/FP8.
@@ -3422,8 +3613,8 @@ mod tests {
         assert_eq!(entries.len(), 40);
         std::fs::write(&manifest, serde_json::json!({"programs": entries}).to_string()).unwrap();
 
-        let with_dfly = serde_json::json!({"model_type": "hy_v4_vl", "dfly_num_hidden_layers": 5});
-        let without_dfly = serde_json::json!({"model_type": "hy_v4_vl"});
+        let with_dfly = hy4_serving_config(true);
+        let without_dfly = hy4_serving_config(false);
         let run_check = |record: MlaKvLayout, rtx: usize, att: &str, spec: &str, tp2: Option<&str>, man: Option<&PathBuf>, ckpt: &serde_json::Value| {
             let mut request = args(dir.path(), 0, false);
             request.rtx = rtx;
@@ -3574,10 +3765,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("PROGRAMS.json");
-        let with_dfly = serde_json::json!({"model_type": "hy_v4_flash", "num_hidden_layers": 2,
-            "mlp_layer_types": ["dense", "sparse"], "dfly_num_hidden_layers": 5});
-        let without_dfly = serde_json::json!({"model_type": "hy_v4_flash", "num_hidden_layers": 2,
-            "mlp_layer_types": ["dense", "sparse"]});
+        let with_dfly = hy4_flash_serving_config(true);
+        let without_dfly = hy4_flash_serving_config(false);
         let check = |formats: KvFormats, gpus: usize, attention: &str, spec: &str, tp2: Option<&str>,
                      decode_rows: Option<u32>, m: Option<&std::path::Path>, ckpt: &serde_json::Value| {
             let mut request = args(dir.path(), 0, false);
@@ -3725,6 +3914,157 @@ mod tests {
         ] {
             let err = run_early(launch, "off").unwrap_err();
             assert!(err.contains(needle), "{launch:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn hy4_and_hy4_flash_settings_only_reads_selected_view_config_fail_closed() {
+        use cuteafd_core::MlaKvLayout;
+        use cuteafd_loader::families::{
+            hy4::records as hy4_records,
+            hy4_flash::records::{self as hy4f_records, KvFormats},
+            hy4_records::RecordScope,
+        };
+        use sha2::{Digest, Sha256};
+
+        let write_mc_metadata_only = |dir: &std::path::Path, orig_cfg: &serde_json::Value, k8_cfg: Option<&serde_json::Value>| {
+            let orig_bytes = serde_json::to_vec(orig_cfg).unwrap();
+            std::fs::write(dir.join("config.json"), &orig_bytes).unwrap();
+            let orig_hash = format!("{:x}", Sha256::digest(&orig_bytes));
+            let shared_digest = "0".repeat(64);
+            let dummy_hash = "1".repeat(64);
+            let k8_hash = if let Some(k8) = k8_cfg {
+                let bytes = serde_json::to_vec(k8).unwrap();
+                std::fs::write(dir.join("config.k8.json"), &bytes).unwrap();
+                format!("{:x}", Sha256::digest(&bytes))
+            } else {
+                let _ = std::fs::remove_file(dir.join("config.k8.json"));
+                "2".repeat(64)
+            };
+            let variant = |name: &str, bits: u8, cfg_name: &str, cfg_hash: &str, idx: &str, q: &str, core: &[&str]| {
+                let mut hashes = std::collections::BTreeMap::new();
+                hashes.insert(cfg_name.to_owned(), cfg_hash.to_owned());
+                hashes.insert(idx.to_owned(), dummy_hash.clone());
+                hashes.insert(q.to_owned(), dummy_hash.clone());
+                let mut h = Sha256::new();
+                h.update(format!("cuteafd-mc-view-v1\0{name}\0{shared_digest}\0"));
+                for (k, v) in &hashes {
+                    h.update(format!("{k}\0{v}\n"));
+                }
+                serde_json::json!({
+                    "name": name,
+                    "index": idx,
+                    "config": cfg_name,
+                    "quantize": q,
+                    "core_bits": bits,
+                    "core_tensors": core,
+                    "metadata_sha256": hashes,
+                    "fingerprint": format!("{:x}", h.finalize()),
+                })
+            };
+            let mc = serde_json::json!({
+                "schema": "cuteafd-mc-v1",
+                "source": {"repo": "test/hy4-mc", "revision": "deadbeef"},
+                "original_core_dtype": "BF16",
+                "shared_inventory_sha256": shared_digest,
+                "variants": [
+                    variant("original", 16, "config.json", &orig_hash, "model.safetensors.index.json", "quantize_config.json", &["model.layers.0.self_attn.o_proj.weight"]),
+                    variant("k8-compact", 8, "config.k8.json", &k8_hash, "model.k8.safetensors.index.json", "quantize_config.k8.json", &["model.layers.0.self_attn.o_proj.trellis"]),
+                ],
+            });
+            std::fs::write(dir.join("cuteafd-mc.json"), serde_json::to_vec(&mc).unwrap()).unwrap();
+        };
+
+        let to_manifest = |programs: &std::collections::BTreeMap<String, MlaKvLayout>| {
+            let entries: Vec<_> = programs.iter().map(|(name, layout)| {
+                let bytes = layout.record_bytes();
+                let geometry = if name.contains("_gather_") {
+                    serde_json::json!({"row_bytes": bytes, "page_bytes": bytes * 64})
+                } else {
+                    serde_json::json!({"kv_cache": layout.kernel_kv_cache(true)})
+                };
+                serde_json::json!({"name": name, "geometry": geometry})
+            }).collect();
+            serde_json::json!({"programs": entries}).to_string()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("PROGRAMS.json");
+        let mut all_programs = std::collections::BTreeMap::new();
+        all_programs.extend(hy4f_records::record_programs(
+            KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 },
+            RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) },
+        ));
+        all_programs.extend(hy4_records::record_programs(
+            MlaKvLayout::I8,
+            RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) },
+        ));
+        std::fs::write(&manifest, to_manifest(&all_programs)).unwrap();
+
+        let target_only_manifest = dir.path().join("TARGET_ONLY.json");
+        let target_only: std::collections::BTreeMap<_, _> = all_programs
+            .iter()
+            .filter(|(name, _)| !name.contains("_draft_"))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        std::fs::write(&target_only_manifest, to_manifest(&target_only)).unwrap();
+
+        let run_settings_only = |snap: &std::path::Path, launch: &str, spec: &str, man: &std::path::Path| {
+            let path = dir.path().join("kv-check.config");
+            std::fs::write(&path, launch).unwrap();
+            let mut request = args(snap, 0, false);
+            request.config = Some(path);
+            request.layout = false;
+            request.resolve_settings_only = true;
+            request.speculator = spec.into();
+            request.workspace_manifest = Some(man.to_path_buf());
+            run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}"))
+        };
+
+        for (family, orig_cfg, without_dfly, kv_keys) in [
+            ("hy4_flash", hy4_flash_serving_config(true), hy4_flash_serving_config(false), "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n"),
+            ("hy4", hy4_serving_config(true), hy4_serving_config(false), "MLA_KV_CACHE=i8\n"),
+        ] {
+            let snap = dir.path().join(family);
+            std::fs::create_dir_all(&snap).unwrap();
+
+            // Case 1: Root original config has valid DFly2, but selected k8-compact lacks DFly2.
+            write_mc_metadata_only(&snap, &orig_cfg, Some(&without_dfly));
+            // Original view + active dfly2 succeeds (zero tensor shards needed!).
+            run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=original\n"), "dfly2", &manifest)
+                .unwrap_or_else(|e| panic!("{family} original dfly2: {e}"));
+            // Selected k8-compact + active dfly2 MUST fail closed pre-stop.
+            let err = run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "dfly2", &manifest).unwrap_err();
+            assert!(err.contains("bundled DFly2"), "{family} missing dfly2 in k8-compact: {err}");
+            // Selected k8-compact + SPECULATOR=off MUST still succeed (even with target-only manifest).
+            run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "off", &target_only_manifest)
+                .unwrap_or_else(|e| panic!("{family} k8-compact speculator=off: {e}"));
+
+            // Case 2: Root original config has valid DFly2, but selected k8-compact invalidates DFly2 serving contract.
+            let mut invalid_dfly = orig_cfg.clone();
+            invalid_dfly["dfly_context_local_window"] = serde_json::json!(512);
+            write_mc_metadata_only(&snap, &orig_cfg, Some(&invalid_dfly));
+            let err = run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "dfly2", &manifest).unwrap_err();
+            assert!(err.contains("shared full recall"), "{family} invalid dfly2 in k8-compact: {err}");
+            run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "off", &target_only_manifest)
+                .unwrap_or_else(|e| panic!("{family} invalid dfly2 speculator=off: {e}"));
+
+            // Case 3: Selected k8-compact has dfly_num_hidden_layers=5 but malformed/incomplete target config.
+            let malformed_target = serde_json::json!({
+                "model_type": orig_cfg["model_type"],
+                "dfly_num_hidden_layers": 5,
+            });
+            write_mc_metadata_only(&snap, &orig_cfg, Some(&malformed_target));
+            let err = run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "dfly2", &manifest).unwrap_err();
+            assert!(err.contains("valid target config"), "{family} malformed target config with dfly2: {err}");
+            // SPECULATOR=off never requires draft/target DFly2 validation.
+            run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "off", &target_only_manifest)
+                .unwrap_or_else(|e| panic!("{family} malformed target config speculator=off: {e}"));
+
+            // Case 4: Selected k8-compact config file missing on disk fails closed.
+            write_mc_metadata_only(&snap, &orig_cfg, None);
+            let err = run_settings_only(&snap, &format!("{kv_keys}RTX_GPUS=2\nCORE_VIEW=k8-compact\n"), "dfly2", &manifest).unwrap_err();
+            assert!(err.contains("config.k8.json"), "{family} missing k8 config: {err}");
         }
     }
 
