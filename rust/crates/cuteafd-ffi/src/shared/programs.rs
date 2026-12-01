@@ -538,6 +538,11 @@ impl<'a> Programs<'a> {
         Ok(self)
     }
 
+    /// The MLA record these programs write and read: the launch's, or FP8 where none is selected.
+    pub fn mla_record(&self) -> cuteafd_core::MlaKvLayout {
+        self.mla_record.unwrap_or(cuteafd_core::MlaKvLayout::Fp8)
+    }
+
     /// The export that runs as normal program `name`.
     pub fn export_name(&self, name: &str) -> Option<&str> {
         self.programs.get(name).map(|(_, spec)| spec.name.as_str())

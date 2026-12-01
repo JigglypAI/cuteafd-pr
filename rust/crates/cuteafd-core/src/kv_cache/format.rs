@@ -92,8 +92,8 @@ pub enum KvFormatError {
     #[error("MLA records here have no RoPE key (NoPE): {0} names a {1} RoPE component; only bf16 (or a bare value) is accepted")]
     NoRope(String, KvPrecision),
     /// A record whose kernels and serving path this build does not carry yet (one switch per
-    /// lane: [`K2_MLA_KV_SERVING`], [`KIMI_K2_MLA_KV_SERVING`], [`HY4_K2_MLA_KV_SERVING`],
-    /// [`HY4_FLASH_K2_MLA_KV_SERVING`]).
+    /// lane: [`K2_MLA_KV_SERVING`], [`GLM_FLASH_K2_MLA_KV_SERVING`], [`KIMI_K2_MLA_KV_SERVING`],
+    /// [`HY4_K2_MLA_KV_SERVING`], [`HY4_FLASH_K2_MLA_KV_SERVING`]).
     #[error("{family} MLA KV cache {choice} needs the K2 kernels (#2942 K2/K4, sparkinfer Pin Bump #2) and \
         {family}'s serving path for them, which this build does not serve; {family} stores {served} until then")]
     NeedsK2Kernels { family: String, choice: String, served: &'static str },
@@ -355,6 +355,15 @@ pub const MLA_FP8_SCALE_GROUP: usize = 128;
 /// fidelity/speed run.
 pub const K2_MLA_KV_SERVING: bool = false;
 
+/// Whether this build serves GLM 5.3 Flash's BF16, `i8` and `i4` records: the switch
+/// [`MlaKvLayout::glm_flash`] reads, and the only one for Flash (GLM 5.3 and ML4 have
+/// [`K2_MLA_KV_SERVING`]). The plan, its charges, the loaded programs, the caches, prefix pages,
+/// prefill and the launcher all follow the launch's one record. These records are user options:
+/// fidelity and speed are measured and reported, and never decide whether a record is allowed.
+/// The code must still be shown to be correct: a launch runs the chosen record's own programs,
+/// its KV really is that record, and its output is finite. FP8 serves either way.
+pub const GLM_FLASH_K2_MLA_KV_SERVING: bool = false;
+
 /// Whether this build serves Kimi K3 / K3.1's v1 integer MLA records (`i8`, `i8:i8`, `i4`,
 /// `i4:i8`; #2942 K2/K4): the switch [`MlaKvLayout::kimi`] reads for the target MLA cache and
 /// the MLA DFlash2 drafters' rings (windowed, so no `i4` there). BF16 and FP8 serve today
@@ -495,11 +504,20 @@ impl MlaKvLayout {
     /// A `bf16`/`fp8` launch value of a float-only consumer (a clap `value_parser`).
     pub fn parse_float(value: &str) -> Result<Self, KvFormatError> { value.parse::<Self>()?.float() }
 
-    /// This layout for a GLM-family target (GLM 5.3, Mistral Large 4, GLM 5.3 Flash) or the
+    /// This layout for a GLM-family target (GLM 5.3, Mistral Large 4; GLM 5.3 Flash has
+    /// [`Self::glm_flash`]) or the
     /// ML4 `mtp_dspark` drafter: FP8 runs today; BF16 and every integer record wait until this
     /// build serves them ([`K2_MLA_KV_SERVING`]: the K2 kernels plus the integrated serve path).
     pub fn glm(self, family: &str) -> Result<Self, KvFormatError> {
         self.glm_with(family, K2_MLA_KV_SERVING)
+    }
+
+    /// This layout for GLM 5.3 Flash, whose NoPE records have no RoPE part: a RoPE component is
+    /// refused whatever the switch says. FP8 always serves; BF16, `i8` and `i4` wait for
+    /// [`GLM_FLASH_K2_MLA_KV_SERVING`].
+    pub fn glm_flash(self) -> Result<Self, KvFormatError> {
+        self.format().nope()?;
+        self.glm_with("glm5_flash", GLM_FLASH_K2_MLA_KV_SERVING)
     }
 
     /// [`Self::glm`] with the K2 switch given (tests cover both sides of the pin bump).
@@ -1290,6 +1308,14 @@ mod tests {
         }
         assert_eq!(MlaKvLayout::Fp8.glm("glm5"), Ok(MlaKvLayout::Fp8));
         assert_eq!(MlaKvLayout::I8.glm("glm5").is_ok(), K2_MLA_KV_SERVING);
+        // GLM Flash reads only its own switch, and never takes a RoPE component.
+        assert_eq!(MlaKvLayout::Fp8.glm_flash(), Ok(MlaKvLayout::Fp8));
+        for layout in [MlaKvLayout::Bf16, MlaKvLayout::I8, MlaKvLayout::I4] {
+            assert_eq!(layout.glm_flash(), layout.glm_with("glm5_flash", GLM_FLASH_K2_MLA_KV_SERVING), "{layout:?}");
+        }
+        for layout in [MlaKvLayout::I8RopeI8, MlaKvLayout::I4RopeI8] {
+            assert!(matches!(layout.glm_flash(), Err(KvFormatError::NoRope(..))), "{layout:?}");
+        }
         // Kimi and Hy4 serve BF16/FP8 today; their integer records wait for their own lane.
         for (family, serving) in [("kimi_k3", KIMI_K2_MLA_KV_SERVING), ("hy4", HY4_K2_MLA_KV_SERVING),
             ("hy4_flash", HY4_FLASH_K2_MLA_KV_SERVING)] {

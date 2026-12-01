@@ -139,6 +139,8 @@ def fake_resolved_settings(args, family, sparks):
             raise SystemExit("GLM5_FLASH_REPLAY_RECORDS must be own or shared")
         if result["replay_records"]["value"] == "shared" and tp != 1:
             raise SystemExit("GLM5_FLASH_REPLAY_RECORDS=shared keeps the records in one GPU's prefill scratch; serve it without a head split")
+        if value("--mla-kv-cache", "fp8") != "fp8":
+            result["mla_kv_cache"] = {"value": value("--mla-kv-cache"), "provenance": "explicit"}
     return result
 
 

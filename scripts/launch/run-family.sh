@@ -2228,8 +2228,9 @@ if [[ $serve == serve-dsv4 || $serve == serve-glm || $serve == serve-mimo ]]; th
   esac
 fi
 # GLM 5.3 / ML4 and GLM Flash MLA records: Rust resolves MLA_KV_CACHE (fp8 serves; BF16 and
-# the K1 integer records are refused until this build serves them, cuteafd_core::MlaKvLayout::glm),
-# so the serve engine stores fp8 and takes no MLA flag yet. ML4's mtp_dspark ring (an MLA
+# the K1 integer records are refused until this build serves them, cuteafd_core::MlaKvLayout::glm,
+# or glm_flash for GLM Flash). GLM 5.3 / ML4 serve stores fp8 and takes no MLA flag yet. GLM
+# Flash serve takes the record the deployment plan names (below). ML4's mtp_dspark ring (an MLA
 # drafter, DRAFT_KV_CACHE) reaches the plan through its config channel (below); serve reads
 # only the fp8/bf16 values the plan admits.
 if [[ "$family" == glm5 || "$family" == glm5_flash ]]; then
@@ -2831,6 +2832,11 @@ audio_encoder_hash=""
         *) family_args+=("--${setting//_/-}" "$resolved") ;; esac
       echo "GLM5_FLASH_${setting^^}=$(jq -r --arg key "$setting" '.resolved_settings[$key].provenance' <<<"$deployment_json") -> $resolved" >&2
     done
+    # Serve stores the record the plan sized, and only that one (an fp8 plan names none).
+    planned_mla_kv="$(jq -r '.resolved_settings.mla_kv_cache.value // "fp8"' <<<"$deployment_json")"
+    [[ "$planned_mla_kv" == "$glm_mla_kv" ]] ||
+      release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$glm_mla_kv"
+    [[ "$planned_mla_kv" == fp8 ]] || family_args+=(--mla-kv-cache "$planned_mla_kv")
   fi
   if ((spark_expert_world == 0)); then
     case "$family" in

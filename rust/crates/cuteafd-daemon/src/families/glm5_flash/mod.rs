@@ -609,10 +609,10 @@ mod draft_cli_tests {
         let error = select_launch(&parse(&["--manifest", manifest]), MlaKvLayout::Fp8).unwrap_err();
         assert!(format!("{error:#}").starts_with(&format!("reading {manifest}")), "{error:#}");
         assert_eq!(parse(&[]).mla_kv_cache, MlaKvLayout::Fp8);
-        // Flash doesn't serve these yet. EXLR8 never takes them.
+        // Flash's own switch decides these. EXLR8 never takes them.
         for (value, record) in [("bf16", MlaKvLayout::Bf16), ("i8", MlaKvLayout::I8), ("i4", MlaKvLayout::I4)] {
             assert_eq!(parse(&["--mla-kv-cache", value]).mla_kv_cache, record);
-            assert!(record.glm("glm5_flash").is_err(), "{value}");
+            assert_eq!(record.glm_flash().is_ok(), cuteafd_core::GLM_FLASH_K2_MLA_KV_SERVING, "{value}");
             assert_eq!(check_native_record(record).unwrap_err().to_string(),
                 format!("EXLR8 GLM Flash stores fp8 latent records, not {value}"));
         }
@@ -1854,7 +1854,7 @@ pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     let format = cuteafd_loader::plan::checkpoint::CheckpointFormat::detect_view(&view)?;
     let native = format == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8;
-    let record = args.mla_kv_cache.glm("glm5_flash")?;
+    let record = args.mla_kv_cache.glm_flash()?;
     if native { check_native_record(record)?; }
     let mut resolved = args.clone();
     if native {
@@ -2409,6 +2409,12 @@ impl Opened {
         let (loaded, skipped) = programs.load_matching(|name| glmf_startup_program(name, args.split_device.is_some(),
             args.resolved_decode_rows() > engine::DECODE_ROWS))?;
         tracing::info!(loaded, skipped, "GLM 5.3 Flash programs loaded on the coordinator GPU");
+        // The exports behind this record's writers and readers.
+        tracing::info!(record = %self.cfg.kv_cache, record_bytes = self.cfg.record_bytes(),
+            producer = programs.export_name("glmf_mla_producer_m64"),
+            decode = programs.export_name("glmf_sparse_mla_decode_m64"),
+            prefill = programs.export_name("glmf_sparse_mla_prefill_m4096"),
+            rank_norm = programs.export_name("glmf_stage_rank_norm_m64"), "GLM 5.3 Flash MLA KV records");
         probe("lead-programs")?;
         let stream_owner = std::rc::Rc::new(crate::shared::memory::device::Stream::new(
             crate::shared::memory::device::Device { library: &self.library, id: args.device })?);

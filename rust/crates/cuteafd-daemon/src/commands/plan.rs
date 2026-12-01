@@ -194,6 +194,23 @@ fn setting<T: serde::Serialize>(value: cuteafd_core::launch_settings::Resolved<T
     cuteafd_core::launch_settings::Resolved { value: serde_json::to_value(value.value).expect("setting serialization"), provenance: value.provenance }
 }
 
+/// What a GLM Flash launch with a record other than FP8 needs whatever its memory: a checkpoint
+/// that isn't EXLR8, and all of the record's programs. run-family.sh checks this (settings only)
+/// before it stops anything.
+fn check_flash_record(record: cuteafd_core::MlaKvLayout, snapshot: &std::path::Path,
+    manifest: Option<&std::path::Path>) -> Result<()> {
+    use cuteafd_core::coordinator_programs::launch::{launch_manifest, LaunchPrograms, RawManifest};
+    if record == cuteafd_core::MlaKvLayout::Fp8 { return Ok(()); }
+    anyhow::ensure!(!cuteafd_loader::plan::exlr8::recognizes(snapshot)?,
+        "EXLR8 GLM Flash stores fp8 latent records, not {record}");
+    let path = manifest.unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("GLM Flash {record} records need their programs: reading {}", path.display()))?;
+    launch_manifest(&RawManifest::from_manifest_bytes(&bytes)?,
+        LaunchPrograms { family: "glm5_flash", record, precision: Default::default() })?;
+    Ok(())
+}
+
 fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<ResolvedSettings> {
     use cuteafd_core::launch_settings as defaults;
     use clap::ValueEnum;
@@ -220,6 +237,11 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
             configured("GLM5_FLASH_DRAFT_LINEAR"), args.speculator != "off" && args.draft_fp8.unwrap_or(configured("SPECULATOR_FP8") != Some("off")));
         args.draft_linear = Some(crate::shared::fp8_linear::Fp8Rows::from_str(&linear.value, false).map_err(|e| anyhow::anyhow!("GLM5_FLASH_DRAFT_LINEAR must be w8a16, wide or w8a8: {e}"))?);
         resolved.insert("draft_linear".into(), setting(linear));
+        // The record this plan sizes: the launcher gives serve this value and no other. An FP8
+        // plan leaves it out and is unchanged.
+        if args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
+            resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
+        }
         if args.draft_fp8.is_none() {
             args.draft_fp8 = match configured("SPECULATOR_FP8") {
                 Some("off") => Some(false), Some("on") => Some(true), None | Some("") | Some("auto") => None,
@@ -470,7 +492,8 @@ fn fixed_kv<T: PartialEq + std::fmt::Display>(family: &str, key: &str, named: Op
 }
 
 /// The per-lane K2 integer-record serving switches the KV resolver reads (the GLM families
-/// read `cuteafd_core::K2_MLA_KV_SERVING` through `MlaKvLayout::glm`); tests pass either side.
+/// read `cuteafd_core::K2_MLA_KV_SERVING` through `MlaKvLayout::glm`, and GLM Flash its own
+/// `GLM_FLASH_K2_MLA_KV_SERVING` through `MlaKvLayout::glm_flash`); tests pass either side.
 #[derive(Debug, Clone, Copy)]
 struct K2Serving { kimi: bool, hy4: bool, hy4_flash: bool }
 
@@ -534,7 +557,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             "glm5" | "mistral_large4" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?.glm(family)?,
             // GLM Flash records are NoPE: a RoPE component names a part they do not store.
             "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve))
-                .transpose()?.unwrap_or(cuteafd_core::MlaKvLayout::Fp8).glm(family)?,
+                .transpose()?.unwrap_or(cuteafd_core::MlaKvLayout::Fp8).glm_flash()?,
             // ERNIE 5.5 Flash plans its FP8 MLA-DSA records; its HCA cache has no key.
             "ernie55_flash" => fixed_kv(family, MLA_KV_CACHE, set.mla.map(|f| cuteafd_core::MlaKvLayout::resolve(f)
                 .and_then(cuteafd_core::MlaKvLayout::float)).transpose()?,
@@ -906,6 +929,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             (requested_speculator != "auto").then_some(requested_speculator.as_str()),cfg.get("SPECULATOR").map(String::as_str), kimi_qualification(&args, &cfg))?));
     }
     if args.resolve_settings_only {
+        if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
         let mut output = resolved_output(serde_json::json!({"family": family}), &args, settings, &cfg, replay_explicit);
         output["speculator"] = serde_json::json!(args.speculator);
         output["default_drafter"] = serde_json::json!(if family == "kimi_k3" { cuteafd_core::launch_settings::KIMI_K31_DSPARK } else { GLMF_DEFAULT_DRAFTER });
@@ -2398,8 +2422,10 @@ mod tests {
             for family in ["glm5", "mistral_large4"] {
                 for value in ["bf16", "i8", "i8:bf16", "i8:i8", "i4", "i4:bf16", "i4:i8"] { k2(family, &[("MLA_KV_CACHE", value)]); }
             }
-            for value in ["bf16", "i8", "i8:bf16", "i4", "i4:bf16"] { k2("glm5_flash", &[("MLA_KV_CACHE", value)]); }
             for value in ["bf16", "i8"] { k2("mistral_large4", &[("DRAFT_KV_CACHE", value)]); }
+        }
+        if !cuteafd_core::GLM_FLASH_K2_MLA_KV_SERVING {
+            for value in ["bf16", "i8", "i8:bf16", "i4", "i4:bf16"] { k2("glm5_flash", &[("MLA_KV_CACHE", value)]); }
         }
         for value in ["i8:i8", "i4:i8"] { assert!(refused("glm5_flash", &[("MLA_KV_CACHE", value)]).contains("NoPE"), "{value}"); }
         // A windowed mtp_dspark ring has no i4 record.
@@ -2592,6 +2618,45 @@ mod tests {
             (cuteafd_loader::plan::testing::mistral_large4_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=fp8\n", false),
         ] {
             settings_only_kv_check(dir.path(), config, launch, refused && !cuteafd_core::K2_MLA_KV_SERVING);
+        }
+    }
+
+    /// A record other than FP8 is refused before the launcher stops anything if the checkpoint is
+    /// EXLR8 or any of its programs is missing. The names and geometry are constructed.
+    #[test]
+    fn the_early_check_refuses_a_flash_record_without_its_programs_or_on_exlr8() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I8};
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("PROGRAMS.json");
+        let check = |record| check_flash_record(record, dir.path(), Some(&manifest)).map_err(|e| format!("{e:#}"));
+        assert_eq!(check(Fp8), Ok(())); // never reads the manifest
+        assert!(check(I8).unwrap_err().contains("GLM Flash i8 records need their programs: reading"));
+        let programs: Vec<_> = [Fp8, I8].into_iter().flat_map(|record| ["glmf_mla_producer", "glmf_sparse_mla_decode"].map(|stem|
+            serde_json::json!({"name": format!("{stem}{}_m64", record.fp8_base_program_suffix(false)),
+                "geometry": {"kv_cache": record.program_tag(), "record_bytes": record.nope_record_bytes()}}))).collect();
+        std::fs::write(&manifest, serde_json::json!({"programs": programs}).to_string()).unwrap();
+        assert_eq!(check(I8), Ok(()));
+        for record in [Bf16, I4] {
+            let error = check(record).unwrap_err();
+            assert!(error.contains("need the missing coordinator export") && error.contains(record.program_tag()), "{error}");
+        }
+        std::fs::create_dir(dir.path().join("experts")).unwrap();
+        std::fs::write(dir.path().join("experts/exlr8-layer-00003.safetensors"), "").unwrap();
+        assert_eq!(check(Fp8), Ok(()));
+        assert_eq!(check(I8), Err("EXLR8 GLM Flash stores fp8 latent records, not i8".into()));
+    }
+
+    /// The launcher gives serve the record the plan names, so only a non-FP8 Flash plan names one.
+    #[test]
+    fn a_flash_plan_names_its_record_unless_it_is_fp8() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I8};
+        for record in [Fp8, Bf16, I8, I4] {
+            let mut request = args(std::path::Path::new("/model"), 0, false);
+            request.kv.mla = record;
+            let named = resolve_settings(&mut request, "glm5_flash", &Default::default()).unwrap()
+                .remove("mla_kv_cache").map(|setting| setting.value);
+            assert_eq!(named, (record != Fp8).then(|| record.label().into()), "{record}");
+            assert_eq!(options(&request).unwrap().layout.unwrap().mla_kv, record);
         }
     }
 
@@ -2901,7 +2966,11 @@ mod tests {
             ("mistral_large4", "--mla-kv-cache"), ("minimax_m3", "--gqa-kv-cache")] {
             assert!(resolve_family_config(&mut plan(&[flag, "fp8"]), family, &Default::default()).is_ok(), "{family}");
             // GLM-family BF16 records are refused until this build serves the K2 records.
-            let fixed = family != "minimax_m3" && !cuteafd_core::K2_MLA_KV_SERVING;
+            let fixed = match family {
+                "minimax_m3" => false,
+                "glm5_flash" => !cuteafd_core::GLM_FLASH_K2_MLA_KV_SERVING,
+                _ => !cuteafd_core::K2_MLA_KV_SERVING,
+            };
             assert_eq!(resolve_family_config(&mut plan(&[flag, "bf16"]), family, &Default::default()).is_err(), fixed, "{family}");
         }
     }

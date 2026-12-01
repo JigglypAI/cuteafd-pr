@@ -1639,6 +1639,13 @@ fn validate_attention_shares(plan: &cuteafd_loader::placement::LayerExecutionPla
     Ok(())
 }
 
+/// The caches store `stored` records; the loaded programs write and read `loaded` ones.
+fn check_record(stored: cuteafd_core::MlaKvLayout, loaded: cuteafd_core::MlaKvLayout) -> Result<()> {
+    ensure!(stored == loaded,
+        "the GLM Flash engine stores {stored} latent records, but its loaded programs use {loaded}");
+    Ok(())
+}
+
 impl<'a> GlmfEngine<'a> {
     /// `index_cache`: the DSA index cache (`compact` needs at least one MLA layer to matter;
     /// without one there is no index cache, and the engine records `keys`). `decode_rows`: the most
@@ -1650,9 +1657,8 @@ impl<'a> GlmfEngine<'a> {
         records: Option<PrefillScratch<'a>>, context_mode: Option<GlmfAttention>, pool_marks: bool,
         execution: &cuteafd_loader::placement::LayerExecutionPlan, step_experts: StepExperts) -> Result<Self> {
         let stream = stream_owner.raw;
-        // Sizes follow the configuration's record; programs and native prefill are the FP8 record's.
-        ensure!(cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8,
-            "the GLM Flash engine stores fp8 latent records, not {} (#2942 K2 wiring)", cfg.kv_cache);
+        // Sizes follow the configuration's record, so the loaded programs must be that record's own.
+        check_record(cfg.kv_cache, programs.mla_record())?;
         let sms = library.sm_count()?;
         let quantize_grid = Fp8QuantizeGrid::new(sms, None)?;
         ensure!((1..=WIDE_DECODE_ROWS).contains(&decode_rows),
@@ -2511,14 +2517,14 @@ impl<'a> GlmfEngine<'a> {
         self.exchange = Some(std::rc::Rc::new(exchange));
         // Native kernels load lazily on first launch, and a lazy load can wait for the device:
         // queued a layer ahead, rank 1 would then wait for its own stream, which waits on a
-        // push the host has not queued yet. Load the native MLA prefill on both GPUs now.
+        // push the host has not queued yet. Load this record's MLA prefill on both GPUs now.
         for rank in 0..2 {
             self.on(rank, || self.warm_mla_prefill(rank))?;
         }
         self.synchronize()
     }
 
-    /// One masked row of the native MLA prefill on rank `rank` (loads its kernel there).
+    /// One masked row of this record's MLA prefill on rank `rank` (loads its kernel there).
     fn warm_mla_prefill(&self, rank: usize) -> Result<()> {
         let layers = if rank == 0 { &self.weights.layers } else { &self.peer()?.layers };
         for heads in mla_prefill_head_widths(self.cfg.heads,
@@ -2537,6 +2543,18 @@ impl<'a> GlmfEngine<'a> {
         let lengths = self.alloc(4, tag)?;
         self.library.cuda_zero_bytes(lengths.buffer, 256)?;
         let out = self.alloc(heads * self.cfg.kv_lora_rank * 2, tag)?;
+        if self.cfg.kv_cache != cuteafd_core::MlaKvLayout::Fp8 {
+            // Every other record's prefill reader is its exported program.
+            let split = heads != self.cfg.heads;
+            let name = format!("sparse_mla_prefill_{PREFILL_CAP}");
+            let spec = self.programs.spec(&format!("{}_{name}", if split { "glmf2" } else { "glmf" }))?;
+            let scratch = self.alloc(spec.scratch.get("scratch").copied().unwrap_or(0) as usize, tag)?;
+            self.run_on(rank, split, &name, &[("q", q.buffer.ptr), ("kv_cache", kv.buffer.ptr),
+                ("indices", indices.buffer.ptr), ("lengths", lengths.buffer.ptr), ("out", out.buffer.ptr),
+                ("scratch", scratch.buffer.ptr)], &[Scalar::I32(1)])?;
+            // SAFETY: the stream's one launch above finishes before its buffers drop.
+            return unsafe { self.library.cuda_stream_synchronize(self.stream_of(rank)) };
+        }
         // SAFETY: every buffer above is live and sized for one row of `heads` heads; the
         // stream drains before they drop.
         unsafe {
@@ -4670,8 +4688,9 @@ impl<'a> GlmfEngine<'a> {
             let kv = caches.kv[index].as_ref().context("MLA trace without a record pool")?;
             std::fs::write(dir.join("mla_kv.bin"), self.download(kv, kv.buffer.bytes)?)?;
         }
-        // Q2P2 meets the BF16 tier and there is no separate lower tier for prefill.
-        if !tables.decode {
+        // FP8: Q2P2 meets the BF16 tier and there is no separate lower tier for prefill. The
+        // native kernel reads only FP8 records; each other record's prefill reader is its export.
+        if !tables.decode && self.cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8 {
             let scale = (self.cfg.qk_nope_dim as f32).powf(-0.5);
             let stream = self.stream_of(rank);
             let launch = || self.on(rank, || {
@@ -5563,6 +5582,37 @@ mod graph_key_tests {
     /// A short step's key leaves out the pool table's width and stride, so the pool top-k, which runs
     /// only when a row is long, must stay the one launch that reads them. Re-derive the key (and
     /// this check) if another launch reads the pool table or those scalars.
+    #[test]
+    fn stored_and_loaded_records_must_match() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I8};
+        for stored in [Fp8, Bf16, I8, I4] {
+            for loaded in [Fp8, Bf16, I8, I4] {
+                let result = super::check_record(stored, loaded);
+                assert_eq!(result.is_ok(), stored == loaded, "{stored} {loaded}");
+                if let Err(error) = result {
+                    assert_eq!(error.to_string(), format!("the GLM Flash engine stores {stored} latent records, \
+                        but its loaded programs use {loaded}"));
+                }
+            }
+        }
+    }
+
+    /// The native prefill kernel reads FP8 records only, so both of its calls are FP8-only and
+    /// every other record takes its export's normal name.
+    #[test]
+    fn only_fp8_records_reach_the_native_prefill() {
+        let source = include_str!("engine.rs");
+        let source = &source[..source.find("\n#[cfg(test)]\n").unwrap()];
+        let calls: Vec<_> = source.match_indices("self.library.glm_mla_prefill(").map(|(at, _)| at).collect();
+        assert_eq!(calls.len(), 2);
+        let warm = source[..calls[0]].rfind("if self.cfg.kv_cache != cuteafd_core::MlaKvLayout::Fp8 {").unwrap();
+        let exported = &source[warm..calls[0]];
+        assert!(exported.contains("sparse_mla_prefill_{PREFILL_CAP}") && exported.contains("return unsafe"));
+        let serve = source[..calls[1]].rfind("if !tables.decode && self.cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8 {").unwrap();
+        assert!(serve > calls[0]);
+        assert!(source[calls[1]..].split("self.mla_output(").next().unwrap().contains("&format!(\"sparse_mla_{mode}_{cap}\")"));
+    }
+
     #[test]
     fn only_the_long_pool_top_k_reads_what_short_keys_leave_out() {
         let source = include_str!("engine.rs");

@@ -27,7 +27,7 @@ const PRECISION: [&str; 2] = ["select_sparse_mla_manifest", "with_sparse_mla_pre
 const RAW: [&str; 2] = ["from_manifest_bytes", "from_planner_manifest"];
 
 /// (file under `rust/crates`, enclosing function or "", name, count): the definitions and the entry points.
-const ENTRY_POINTS: [(&str, &str, &str, usize); 13] = [
+const ENTRY_POINTS: [(&str, &str, &str, usize); 14] = [
     ("cuteafd-core/src/attention.rs", "", "select_sparse_mla_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/launch.rs", "", "select_mla_record_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/launch.rs", "", "select_sparse_mla_manifest", 1),
@@ -37,6 +37,7 @@ const ENTRY_POINTS: [(&str, &str, &str, usize); 13] = [
     ("cuteafd-core/src/coordinator_programs/launch.rs", "launch_manifest", "select_mla_record_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/launch.rs", "launch_manifest", "select_sparse_mla_manifest", 1),
     ("cuteafd-core/src/coordinator_programs/mla_record.rs", "", "select_mla_record_manifest", 1),
+    ("cuteafd-daemon/src/commands/plan.rs", "check_flash_record", "from_manifest_bytes", 1),
     ("cuteafd-daemon/src/families/glm5_flash/mod.rs", "select_launch", "from_manifest_bytes", 1),
     ("cuteafd-ffi/src/shared/programs.rs", "for_launch", "with_mla_record", 1),
     ("cuteafd-ffi/src/shared/programs.rs", "for_launch", "with_sparse_mla_precision", 1),

@@ -3041,7 +3041,7 @@ def test_a_kv_cache_key_for_a_kind_the_family_lacks_names_its_keys(tmp_path, fam
 # The launcher refuses values outside the GLM registry and RoPE storage for NoPE records. GLM-family
 # bf16 and K1 integer records are registry values the launch's plan refuses with "needs the K2
 # kernels" until Pin Bump #2 (cuteafd_core::K2_MLA_KV_SERVING; plan.rs kv_cache_keys tests): this
-# sandbox stubs the plan, so test_glm_mla_kv_cache_reaches_the_plan_and_not_serve checks they reach it.
+# sandbox stubs the plan, so test_glm_mla_kv_cache_reaches_the_plan_and_only_flash_serve checks they reach it.
 @pytest.mark.parametrize("family,extra,message", [
     ("glm5_flash", "MLA_KV_CACHE=fp8:i8\n", "MLA_KV_CACHE=fp8:i8: glm5_flash MLA records have no RoPE key (NoPE)"),
     ("glm5_flash", "MLA_KV_CACHE=i8:i8\n", "MLA_KV_CACHE=i8:i8: glm5_flash MLA records have no RoPE key (NoPE)"),
@@ -4451,10 +4451,11 @@ def test_invalid_drafter_kv_rejects_before_starting_containers(tmp_path, value):
 
 @pytest.mark.parametrize("family, value, canonical", [
     ("glm5", None, "fp8"), ("glm5", "fp8:bf16", "fp8"), ("glm5", "i8:bf16", "i8"), ("glm5", "i8:i8", "i8:i8"),
-    ("glm5", "i4:i8", "i4:i8"), ("glm5", "bf16", "bf16"), ("glm5_flash", "i4", "i4"), ("glm5_flash", None, "fp8")])
-def test_glm_mla_kv_cache_reaches_the_plan_and_not_serve(tmp_path, family, value, canonical):
-    """MLA_KV_CACHE (canonical spelling) reaches the launch's plan; the fp8-only serve engine
-    takes no MLA flag. A build that serves the record (stubbed here) passes the early check."""
+    ("glm5", "i4:i8", "i4:i8"), ("glm5", "bf16", "bf16"), ("glm5_flash", None, "fp8"),
+    ("glm5_flash", "bf16", "bf16"), ("glm5_flash", "i8:bf16", "i8"), ("glm5_flash", "i4", "i4")])
+def test_glm_mla_kv_cache_reaches_the_plan_and_only_flash_serve(tmp_path, family, value, canonical):
+    """MLA_KV_CACHE (canonical spelling) reaches the launch's plan. GLM Flash serve takes the
+    record its plan names; the fp8-only GLM 5.3 serve, and every fp8 launch, takes no MLA flag. A build that serves the record (stubbed here) passes the early check."""
     config = ({"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}
               if family == "glm5" else SPLIT_CONFIGS["glm5_flash"])
     result = _family_launch_result(tmp_path, config, "test/model", f"MLA_KV_CACHE={value}\n" if value else "",
@@ -4466,7 +4467,27 @@ def test_glm_mla_kv_cache_reaches_the_plan_and_not_serve(tmp_path, family, value
                             if "cuteafd plan " in line and "--resolve-settings-only" not in line))
     assert plan[plan.index("--mla-kv-cache") + 1] == canonical
     serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-" in line)
-    assert "--mla-kv-cache" not in serve
+    if family == "glm5_flash" and canonical != "fp8":
+        assert serve.count("--mla-kv-cache") == 1 and f"--mla-kv-cache {canonical}" in serve, serve
+    else:
+        assert "--mla-kv-cache" not in serve
+
+
+@pytest.mark.parametrize("requested,planned", [("i8", None), ("i8", "i4"), ("bf16", "i8"), ("fp8", "i8")])
+def test_glmf_serve_never_starts_with_a_record_its_plan_did_not_size(tmp_path, requested, planned):
+    """A plan that sizes another record (or, for a non-fp8 launch, names none) fails the launch."""
+    settings = {name: {"value": value, "provenance": "auto"} for name, value in (
+        ("coordinator_weight_budget_gib", 96), ("index_cache", "keys"), ("draft_linear", "w8a16"),
+        ("replay_records", "own"))}
+    if planned:
+        settings["mla_kv_cache"] = {"value": planned, "provenance": "explicit"}
+    result = _family_launch_result(tmp_path, SPLIT_CONFIGS["glm5_flash"], "test/model",
+                                   f"MLA_KV_CACHE={requested}\n", extra_env={"STUB_K2_KERNELS": "1"},
+                                   deployment_overrides={"resolved_settings": settings})
+    assert result.returncode != 0
+    assert (f"the deployment plan sizes {planned or 'fp8'} MLA KV records, not MLA_KV_CACHE={requested}"
+            in result.stderr), result.stderr
+    assert not any("cuteafd serve-" in line or line.startswith("docker run -d") for line in result.stderr.splitlines())
 
 
 @pytest.mark.parametrize("family, keys", [
