@@ -1207,14 +1207,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             .snapshot_path
             .with_context(|| format!("no snapshot of {} under {}", args.model, hf_home.display()))?
     };
-    // Settings-only reads only the selected view's config metadata (never weight indices or tensor I/O).
+    // Settings-only reads root config.json first so non-Hy4 families never touch MC manifests or
+    // weight indices; Hy4/Hy4-flash then read their selected view's config metadata below.
     let view = (!args.resolve_settings_only).then(|| args.attention.select(&snapshot)).transpose()?;
-    let family_config = match &view {
+    let mut family_config = match &view {
         Some(view) => view.config()?,
-        None => cuteafd_loader::plan::checkpoint::CheckpointView::select_config(
-            &snapshot,
-            args.attention.core_view,
-        )?,
+        None => cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?,
     };
     let cfg = launch_config(args.config.as_deref())?;
     let family = if args.resolve_settings_only && (family_config["model_type"] == "glm5_next"
@@ -1231,6 +1229,12 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         cuteafd_loader::plan::family::detect(&checkpoint).map_or("", |family| family.id())
     };
     resolve_family_config(&mut args, family, &cfg)?;
+    if args.resolve_settings_only && matches!(family, "hy4_flash" | "hy4") {
+        family_config = cuteafd_loader::plan::checkpoint::CheckpointView::select_config(
+            &snapshot,
+            args.attention.core_view,
+        )?;
+    }
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
     let replay_explicit = args.replay_records;
