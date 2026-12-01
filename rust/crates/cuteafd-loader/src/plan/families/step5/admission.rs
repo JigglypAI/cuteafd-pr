@@ -122,7 +122,7 @@ pub fn staging_bytes(layout: &Step5CacheLayout, rank: usize, sequences: usize) -
 
 /// Transaction-local producer planes, including temporary compact K/V output.
 /// These are copied into independently owned cache storage before reuse.
-/// Order: metadata, optional compressor, raw region pairs, optional compact pair.
+/// Order: metadata, optional compressor and zero tail, raw region pairs, optional compact pair.
 pub fn staging_layout(layout: &Step5CacheLayout, rank: usize, sequences: usize)
     -> Result<crate::serving_capacity::PackedWeightRegions> {
     let compact = layout.target_pack_planes(rank)?;
@@ -153,7 +153,7 @@ pub fn staging_layout(layout: &Step5CacheLayout, rank: usize, sequences: usize)
         step.checked_mul(4).context("Step-5 graph requests overflow")?.max(256),
         table.checked_mul(sequences).context("Step-5 graph ring tables overflow")?,
         table.checked_mul(sequences).context("Step-5 graph page tables overflow")?];
-    if layers > 0 { sizes.extend([metadata, metadata, scratch]); }
+    if layers > 0 { sizes.extend([metadata, metadata, scratch, 4096]); }
     let raw = rows.checked_mul(256 * 2).context("Step-5 raw staging overflow")?;
     for _ in 0..layers { sizes.extend([raw, raw]); }
     if compact[0] > 0 { sizes.extend(compact); }

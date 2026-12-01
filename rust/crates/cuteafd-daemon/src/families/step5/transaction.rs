@@ -43,6 +43,9 @@ pub(super) struct Staging<'a> {
     pub stream: Rc<Stream<'a>>,
     raw: Vec<(Plane<'a>, Plane<'a>)>,
     sparse: Option<RegionScratch<'a>>,
+    pending_zero: Option<Plane<'a>>,
+    length_staging: RefCell<crate::shared::memory::HostAllocation<'a>>,
+    length_alias: CuteafdDeviceBuffer,
     compact: Option<CompactKv<'a>>,
     rows: usize,
     regions: usize,
@@ -166,19 +169,24 @@ impl<'a> Staging<'a> {
         };
         let (positions, requests, ring_table, page_table) = (next()?, next()?, next()?, next()?);
         let (graph_requests, graph_ring_table, graph_page_table) = (next()?, next()?, next()?);
-        let sparse = if cache.layout().ranks[cache.rank()].regions.is_empty() { None } else {
+        let (sparse, pending_zero) = if cache.layout().ranks[cache.rank()].regions.is_empty() {
+            (None, None)
+        } else {
             let spec = programs.spec("step5_region_compress")?;
             ensure!(spec.scalar_kinds == b"il" && spec.scratch.is_empty()
                 && spec.geometry["region_tokens"] == 8 && spec.geometry["proxy_dim"] == 256,
                 "Step-5 region compression ABI");
             let compress = device.run(|| programs.program("step5_region_compress",
                 &["keys", "logits", "starts", "counts", "output", "unrounded"]))?;
-            Some(RegionScratch {
+            let scratch = RegionScratch {
                 starts: next()?,
                 counts: next()?,
                 unrounded: next()?,
                 compress,
-            })
+            };
+            let zero_plane = next()?;
+            device.run(|| device.library.copy_h2d(zero_plane.buffer, &[0u8; 4096]))?;
+            (Some(scratch), Some(zero_plane))
         };
         let raw = cache.layout().ranks[cache.rank()]
             .regions
@@ -198,12 +206,21 @@ impl<'a> Staging<'a> {
             Some(CompactKv::with_formats_planes(device, programs, unit_rows, &formats, vec![next()?, next()?])?)
         };
         ensure!(regions_iter.next().is_none(), "Step-5 unused staging views");
+        let length_staging = RefCell::new(crate::shared::memory::HostAllocation::new(
+            device.library,
+            sequences.max(1) * 8,
+            Tag::staging("step5/transaction-lengths"),
+        )?);
+        let length_alias = device.run(|| device.library.cuda_host_buffer_device_alias(length_staging.borrow().buffer))?;
         let stream = Rc::new(Stream::new(device)?);
         cache.register_lane(&stream)?;
         let owner = Self {
             stream,
             raw,
             sparse,
+            pending_zero,
+            length_staging,
+            length_alias,
             compact,
             positions, requests, ring_table, page_table,
             graph_requests, graph_ring_table, graph_page_table,
@@ -1050,41 +1067,53 @@ impl<'e, 'a, E: CopyEngine> Step<'e, 'a, E> {
 
     fn prepare_publication(&self, accepted: &[usize]) -> Result<()> {
         self.validate_complete()?;
-        ensure!(accepted.len() == self.sequences.len()
-            && accepted.iter().zip(&self.sequences).all(|(&rows, sequence)| rows <= sequence.rows),
-            "Step-5 accepted wave extent");
+        let plan = plan_publication(&self.sequences, accepted)?;
         for (rank, owner) in self.ranks.iter().enumerate() {
             let cache = owner.borrow();
             let stage = self.staging[rank];
             let mut guard = stage.stream.cancellation_guard("Step-5 prepare publication");
             guard.complete = self.submission.get();
-            let mut tail_copies = Vec::new();
-            for (sequence, &accepted) in self.sequences.iter().zip(accepted) {
-                if accepted == 0 { continue; }
-                let end = sequence.base + accepted;
-                let raw_offset = sequence.raw + (sequence.base % 8 + accepted) / 8 * 8;
-                let tail = end % 8;
-                for (at, region) in cache.layout().ranks[rank].regions.iter().enumerate() {
-                    let targets = cache.pending(region.layer, sequence.sequence, true)?;
-                    for (target, source) in [targets.0, targets.1].into_iter().zip([
-                        stage.raw[at].0.buffer, stage.raw[at].1.buffer,
-                    ]) {
-                        zero(&stage.stream, target)?;
-                        if tail > 0 {
-                            let dst = view(target, 0, tail * 512)?;
-                            let src = view(source, raw_offset * 512, tail * 512)?;
-                            tail_copies.push((dst, src, src.bytes));
+            if !plan.is_empty() {
+                let regions = &cache.layout().ranks[rank].regions;
+                let mut copies = Vec::with_capacity(plan.len() * (regions.len() * 4 + 1));
+                {
+                    let mut lengths = stage.length_staging.borrow_mut();
+                    let length_bytes = lengths.bytes_mut();
+                    for (slot, entry) in plan.iter().enumerate() {
+                        length_bytes[slot * 8..slot * 8 + 8].copy_from_slice(&entry.end.to_le_bytes());
+                    }
+                }
+                if !regions.is_empty() {
+                    let zero_buf = stage
+                        .pending_zero
+                        .as_ref()
+                        .context("Step-5 missing pending zero tail plane")?
+                        .buffer;
+                    for entry in &plan {
+                        for (at, region) in regions.iter().enumerate() {
+                            let targets = cache.pending(region.layer, entry.sequence, true)?;
+                            for (target, source) in [targets.0, targets.1].into_iter().zip([
+                                stage.raw[at].0.buffer, stage.raw[at].1.buffer,
+                            ]) {
+                                if entry.tail_bytes > 0 {
+                                    let dst = view(target, 0, entry.tail_bytes)?;
+                                    let src = view(source, entry.raw_offset_bytes, entry.tail_bytes)?;
+                                    copies.push((dst, src, entry.tail_bytes));
+                                }
+                                let zero_dst = view(target, entry.tail_bytes, entry.zero_bytes)?;
+                                let zero_src = view(zero_buf, 0, entry.zero_bytes)?;
+                                copies.push((zero_dst, zero_src, entry.zero_bytes));
+                            }
                         }
                     }
                 }
-                let target = cache.length(sequence.sequence, true)?;
-                stage.stream.device.run(|| {
-                    // SAFETY: private length bank and retained source survive lane drainage.
-                    unsafe { stage.stream.device.library.copy_h2d_ordered(
-                        target, &(end as u64).to_le_bytes(), stage.stream.raw) }
-                })?;
+                for (slot, entry) in plan.iter().enumerate() {
+                    let dst = cache.length(entry.sequence, true)?;
+                    let src = view(stage.length_alias, slot * 8, 8)?;
+                    copies.push((dst, src, 8));
+                }
+                copy_batch(&stage.stream, &copies)?;
             }
-            copy_batch(&stage.stream, &tail_copies)?;
             guard.complete = true;
         }
         // A skipped peer wait or released Spark wait must not publish stale state.
@@ -1195,6 +1224,50 @@ impl<E: CopyEngine> Drop for Step<'_, '_, E> {
     }
 }
 
+/// Precomputed batched pending-tail and length publication plan for active
+/// wave entries (`accepted > 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SequencePublicationPlan {
+    sequence: u64,
+    end: u64,
+    raw_offset_bytes: usize,
+    tail_bytes: usize,
+    zero_bytes: usize,
+}
+
+fn plan_publication(
+    sequences: &[Sequence],
+    accepted: &[usize],
+) -> Result<Vec<SequencePublicationPlan>> {
+    ensure!(
+        accepted.len() == sequences.len()
+            && accepted.iter().zip(sequences).all(|(&rows, sequence)| rows <= sequence.rows),
+        "Step-5 accepted wave extent"
+    );
+    let mut plan = Vec::with_capacity(sequences.len());
+    for (sequence, &accepted) in sequences.iter().zip(accepted) {
+        if accepted == 0 {
+            continue;
+        }
+        let end = sequence
+            .base
+            .checked_add(accepted)
+            .context("Step-5 publication frontier overflow")?;
+        let raw_offset = sequence.raw + (sequence.base % 8 + accepted) / 8 * 8;
+        let tail_bytes = (end % 8) * 512;
+        plan.push(SequencePublicationPlan {
+            sequence: sequence.sequence,
+            end: u64::try_from(end).context("Step-5 publication length overflow")?,
+            raw_offset_bytes: raw_offset
+                .checked_mul(512)
+                .context("Step-5 raw pending offset overflow")?,
+            tail_bytes,
+            zero_bytes: 4096 - tail_bytes,
+        });
+    }
+    Ok(plan)
+}
+
 fn copy_batch(
     stream: &Stream<'_>,
     copies: &[(CuteafdDeviceBuffer, CuteafdDeviceBuffer, usize)],
@@ -1208,18 +1281,6 @@ fn copy_batch(
             crate::shared::memory::device::copy_device_ordered_batch(
                 stream.device.library,
                 copies,
-                stream.raw,
-            )
-        }
-    })
-}
-fn zero(stream: &Stream<'_>, target: CuteafdDeviceBuffer) -> Result<()> {
-    stream.device.run(|| {
-        // SAFETY: private pending bank is not read by the committed frontier.
-        unsafe {
-            stream.device.library.cuda_zero_bytes_async(
-                target,
-                target.bytes,
                 stream.raw,
             )
         }
@@ -1627,7 +1688,7 @@ pub(super) mod tests {
                 let layout = super::super::cache::tests::layout_with_format(8192, 2, 0, rows, format);
                 let storage = staging_layout(&layout, 0, 4)?;
                 assert_eq!(storage.bytes, Staging::bytes_for_sequences(&layout, 0, 4)?);
-                assert_eq!(storage.regions.len(), 7 + 3 + 2 * 23 + if format == GqaPlaneKvLayout::Fp8 { 2 } else { 0 });
+                assert_eq!(storage.regions.len(), 7 + 4 + 2 * 23 + if format == GqaPlaneKvLayout::Fp8 { 2 } else { 0 });
                 assert!(storage.regions.windows(2).all(|r| r[0].end <= r[1].start));
                 let before = fixture.events()?.matches('D').count();
                 let arena = Arena::new(device, storage.bytes, Tag::staging("step5/test-producers"))?;
@@ -1661,13 +1722,76 @@ pub(super) mod tests {
                 (8192usize.div_ceil(64) * 4).max(256), (8192usize.div_ceil(64) * 4).max(256),
                 (step as usize * 4).max(256),
                 (8192usize.div_ceil(64) * 4).max(256), (8192usize.div_ceil(64) * 4).max(256),
-                (regions * 4).max(256), (regions * 4).max(256), (regions * 1024).max(256)];
+                (regions * 4).max(256), (regions * 4).max(256), (regions * 1024).max(256), 4096];
             sizes.extend(vec![(step as usize + 7) * 512; 2 * 23]);
             let expected = cuteafd_loader::serving_capacity::PackedWeightRegions::new(sizes).unwrap().bytes;
             assert_eq!(Staging::bytes(&layout, 0).unwrap(), expected);
             assert_eq!(Staging::bytes(&layout, 1).unwrap(), expected);
             assert!(Staging::bytes(&layout, 2).is_err());
         }
+    }
+
+    #[test]
+    fn batched_publication_plan_covers_exact_pending_tails_zeros_and_lengths() -> Result<()> {
+        let descriptors = [
+            SequenceRows { sequence: 5, start: 0, rows: 4, base: 61, pages: &[0, 1] },  // base%8=5, accept=0 -> skipped
+            SequenceRows { sequence: 2, start: 4, rows: 4, base: 61, pages: &[2, 3] },  // base%8=5, accept=3 -> end=64 (tail=0, raw_off=seq.raw+8)
+            SequenceRows { sequence: 9, start: 8, rows: 5, base: 71, pages: &[4, 5] },  // base%8=7, accept=4 -> end=75 (tail=3, raw_off=seq.raw+8)
+            SequenceRows { sequence: 0, start: 13, rows: 7, base: 64, pages: &[6, 7] }, // base%8=0, accept=7 -> end=71 (tail=7, raw_off=seq.raw+0)
+        ];
+        let sequences = retain_wave(&descriptors)?;
+        let accepted = [0usize, 3, 4, 7];
+        let plan = plan_publication(&sequences, &accepted)?;
+        assert_eq!(plan.len(), 3);
+
+        // Sequence 5 (accepted=0) omitted; seqs 2, 9, 0 cover every tail case cleanly.
+        assert_eq!(plan[0], SequencePublicationPlan {
+            sequence: 2,
+            end: 64,
+            raw_offset_bytes: (sequences[1].raw + 8) * 512,
+            tail_bytes: 0,
+            zero_bytes: 4096,
+        });
+        assert_eq!(plan[1], SequencePublicationPlan {
+            sequence: 9,
+            end: 75,
+            raw_offset_bytes: (sequences[2].raw + 8) * 512,
+            tail_bytes: 3 * 512,
+            zero_bytes: 5 * 512,
+        });
+        assert_eq!(plan[2], SequencePublicationPlan {
+            sequence: 0,
+            end: 71,
+            raw_offset_bytes: sequences[3].raw * 512,
+            tail_bytes: 7 * 512,
+            zero_bytes: 512,
+        });
+        for entry in &plan {
+            assert_eq!(entry.tail_bytes + entry.zero_bytes, 4096);
+            assert_eq!(entry.tail_bytes % 16, 0);
+            assert_eq!(entry.zero_bytes % 16, 0);
+        }
+        // Fail closed on mismatched slice length or accepted > rows.
+        assert!(plan_publication(&sequences, &[0, 3, 4]).is_err());
+        assert!(plan_publication(&sequences, &[0, 5, 4, 7]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_publication_eliminates_per_region_memset_and_ordered_h2d_loops() {
+        let source = include_str!("transaction.rs").split("#[cfg(test)]\npub(super) mod tests").next().unwrap();
+        let body = source
+            .split("fn prepare_publication(")
+            .nth(1)
+            .unwrap()
+            .split("pub fn publish(")
+            .next()
+            .unwrap();
+        assert!(!body.contains("cuda_zero_bytes_async"));
+        assert!(!body.contains("zero("));
+        assert!(!body.contains("copy_h2d_ordered("));
+        assert!(body.contains("plan_publication("));
+        assert!(body.contains("copy_batch(&stage.stream, &copies)"));
     }
 
     #[test]

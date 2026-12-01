@@ -310,6 +310,7 @@ impl UploadRingState {
 
 struct UploadRing<'a> {
     storage: crate::shared::memory::HostAllocation<'a>,
+    alias: CuteafdDeviceBuffer,
     state: UploadRingState,
     done: [Event<'a>; 2],
 }
@@ -322,19 +323,21 @@ impl<'a> UploadRing<'a> {
             total,
             Tag::staging("step5/mtp-uploads"),
         )?;
+        let alias = device.run(|| device.library.cuda_host_buffer_device_alias(storage.buffer))?;
         let done = [Event::new(device)?, Event::new(device)?];
-        Ok(Self { storage, state, done })
+        Ok(Self { storage, alias, state, done })
     }
 
-    fn upload(&mut self, stream: &Stream<'a>, target: CuteafdDeviceBuffer, bytes: &[u8]) -> Result<()> {
-        ensure!(bytes.len() <= target.bytes, "Step-5 retained upload extent");
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let plan = self.state.plan(bytes.len())?;
+    fn stage(
+        &mut self,
+        stream: &Stream<'a>,
+        bytes: usize,
+        write: impl FnOnce(&mut [u8]),
+    ) -> Result<(std::ops::Range<usize>, usize)> {
+        let plan = self.state.plan(bytes)?;
         if let Some(half) = plan.sync_half {
             stream.device.run(|| {
-                // SAFETY: this event marks the last H2D read of this pinned half;
+                // SAFETY: this event marks the last GPU read of this pinned half;
                 // no later stream operation reads its host bytes before reuse.
                 unsafe { stream.device.library.cuda_event_synchronize(self.done[half].raw) }
             })?;
@@ -346,8 +349,17 @@ impl<'a> UploadRing<'a> {
             }
             self.state.switch_after_record(plan.record_half, plan.half);
         }
-        let range = plan.offset..plan.offset + bytes.len();
-        self.storage.bytes_mut()[range.clone()].copy_from_slice(bytes);
+        let range = plan.offset..plan.offset + bytes;
+        write(&mut self.storage.bytes_mut()[range.clone()]);
+        Ok((range, plan.aligned))
+    }
+
+    fn upload(&mut self, stream: &Stream<'a>, target: CuteafdDeviceBuffer, bytes: &[u8]) -> Result<()> {
+        ensure!(bytes.len() <= target.bytes, "Step-5 retained upload extent");
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (range, aligned) = self.stage(stream, bytes.len(), |dst| dst.copy_from_slice(bytes))?;
         stream.device.run(|| {
             // SAFETY: private pinned sources and device destinations survive
             // the chain; every destination reader/writer uses this stream.
@@ -355,7 +367,45 @@ impl<'a> UploadRing<'a> {
                 stream.device.library.copy_h2d_async(target, &self.storage.bytes()[range], stream.raw)
             }
         })?;
-        self.state.commit(plan.aligned);
+        self.state.commit(aligned);
+        Ok(())
+    }
+
+    /// Batches multiple 8-byte frontier length writes into one stream-ordered scatter.
+    fn upload_u64_scatter(
+        &mut self,
+        stream: &Stream<'a>,
+        entries: &[(CuteafdDeviceBuffer, u64)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let bytes = entries
+            .len()
+            .checked_mul(8)
+            .context("Step-5 predictor scatter upload byte overflow")?;
+        let (range, aligned) = self.stage(stream, bytes, |dst| {
+            for (slot, &(_, value)) in entries.iter().enumerate() {
+                dst[slot * 8..slot * 8 + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        })?;
+        let mut copies = Vec::with_capacity(entries.len());
+        for (slot, &(target, _)) in entries.iter().enumerate() {
+            ensure!(target.bytes >= 8, "Step-5 predictor scatter target extent");
+            copies.push((target, slice(self.alias, range.start + slot * 8, 8)?, 8));
+        }
+        stream.device.run(|| {
+            // SAFETY: disjoint admitted length slots and retained pinned alias
+            // survive the lane stream; `self.done` fences reuse before overwrite.
+            unsafe {
+                crate::shared::memory::device::copy_device_ordered_batch(
+                    stream.device.library,
+                    &copies,
+                    stream.raw,
+                )
+            }
+        })?;
+        self.state.commit(aligned);
         Ok(())
     }
 
@@ -418,6 +468,83 @@ impl Drop for BatchBusyGuard<'_, '_> {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatchedAttentionMetadata {
+    req_bytes: Vec<u8>,
+    table_bytes: Vec<u8>,
+    table_width: usize,
+    table_batch: usize,
+    total_pages: usize,
+    min_base: usize,
+    max_extent: usize,
+}
+
+fn plan_batched_attention_metadata(
+    stage: usize,
+    pages_per_seq: usize,
+    sequences: usize,
+    total_rows: usize,
+    entries: &[(BatchSeq, Coordinates)],
+) -> Result<BatchedAttentionMetadata> {
+    let total_pages = pages_per_seq
+        .checked_mul(sequences)
+        .context("Step-5 predictor total KV pages overflow")?;
+    let table_width = entries
+        .iter()
+        .map(|(_, coords)| coords.table.len())
+        .max()
+        .context("Step-5 batched predictor empty entries")?;
+    let table_batch = entries.len();
+    let mut req_bytes = Vec::with_capacity(total_rows * 4);
+    let mut table_bytes = Vec::with_capacity(
+        table_batch
+            .checked_mul(table_width)
+            .and_then(|slots| slots.checked_mul(4))
+            .context("Step-5 batched predictor page table overflow")?,
+    );
+    let mut min_base = usize::MAX;
+    let mut max_extent = 0usize;
+    for (batch_idx, &(item, ref coords)) in entries.iter().enumerate() {
+        ensure!(
+            usize::try_from(item.sequence)? < sequences && item.rows == coords.global.len(),
+            "Step-5 batched predictor sequence out of bounds"
+        );
+        let batch_id = i32::try_from(batch_idx).context("Step-5 predictor batch index overflow")?;
+        for _ in 0..item.rows {
+            req_bytes.extend_from_slice(&batch_id.to_le_bytes());
+        }
+        let seq_page_base = i32::try_from(
+            usize::try_from(item.sequence)?
+                .checked_mul(pages_per_seq)
+                .context("Step-5 predictor sequence page base overflow")?,
+        )?;
+        for col in 0..table_width {
+            let page = match coords.table.get(col) {
+                Some(&local_page) => local_page
+                    .checked_add(seq_page_base)
+                    .context("Step-5 predictor physical page overflow")?,
+                None => -1i32,
+            };
+            table_bytes.extend_from_slice(&page.to_le_bytes());
+        }
+        min_base = min_base.min(coords.base as usize);
+        max_extent = max_extent.max((coords.end + stage as u64 + 1) as usize);
+    }
+    ensure!(
+        req_bytes.len() == total_rows * 4,
+        "Step-5 batched predictor request vector length mismatch"
+    );
+    Ok(BatchedAttentionMetadata {
+        req_bytes,
+        table_bytes,
+        table_width,
+        table_batch,
+        total_pages,
+        min_base,
+        max_extent,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -512,8 +639,14 @@ impl<'a> StageOwner<'a> {
         Ok(())
     }
 
-    fn cache_components(&self, cache: &super::cache::CacheRank<'a>, sequence: u64)
-        -> Result<[CuteafdDeviceBuffer; 4]> {
+    fn cache_layer<'c>(
+        &self,
+        cache: &'c super::cache::CacheRank<'a>,
+    ) -> Result<(
+        &'c cuteafd_loader::serving_capacity::step5::SlidingState,
+        cuteafd_loader::serving_capacity::step5::ByteSpan,
+        cuteafd_loader::serving_capacity::step5::ByteSpan,
+    )> {
         ensure!(cache.stream.device.id == self.stream.device.id
             && std::ptr::eq(cache.stream.device.library, self.stream.device.library),
             "Step-5 predictor cache device mismatch");
@@ -528,6 +661,12 @@ impl<'a> StageOwner<'a> {
         let history = *state.mtp_stage_hidden.get(self.stage).context("Step-5 predictor history missing")?;
         ensure!(length.bytes == 8 && history.bytes == cache.layout().mtp_hidden_rows * H as u64 * 4,
             "Step-5 predictor cache history geometry");
+        Ok((sliding, length, history))
+    }
+
+    fn cache_components(&self, cache: &super::cache::CacheRank<'a>, sequence: u64)
+        -> Result<[CuteafdDeviceBuffer; 4]> {
+        let (sliding, length, history) = self.cache_layer(cache)?;
         [sliding.key, sliding.value, length, history].map(|span|
             cache.request_component(span, sequence)).into_iter().collect::<Result<Vec<_>>>()?
             .try_into().map_err(|_| anyhow::anyhow!("Step-5 predictor component inventory"))
@@ -775,7 +914,10 @@ impl<'a> StageOwner<'a> {
                 && self.cache_owner.get() == Some(cache.identity()),
             "Step-5 batched predictor capacity/cache binding"
         );
-        let mut prepared = Vec::with_capacity(items.len());
+        let (sliding, _, _) = self.cache_layer(cache)?;
+        let (key_all, value_all) = (cache.component(sliding.key)?, cache.component(sliding.value)?);
+        let mut entries = Vec::with_capacity(items.len());
+        let mut targets = Vec::with_capacity(items.len());
         let mut seq_ids = Vec::with_capacity(items.len());
         let mut global_bytes = Vec::with_capacity(total_rows * 8);
         let mut local_bytes = Vec::with_capacity(total_rows * 8);
@@ -801,18 +943,32 @@ impl<'a> StageOwner<'a> {
                 local_bytes.extend_from_slice(&pos.to_le_bytes());
             }
             seq_ids.push(item.sequence);
-            prepared.push((item, coords, components, row_start));
+            entries.push((item, coords));
+            targets.push((components, row_start));
             row_start += item.rows;
         }
         ensure!(row_start == total_rows, "Step-5 batched predictor row count mismatch");
+
+        let pages_per_seq = cache.layout().mtp_ring.rows as usize / 64;
+        let batched = plan_batched_attention_metadata(
+            self.stage,
+            pages_per_seq,
+            usize::try_from(cache.sequences())?,
+            total_rows,
+            &entries,
+        )?;
+        let table_buf = self.input.planes[0].buffer;
+        ensure!(
+            batched.table_bytes.len() <= table_buf.bytes,
+            "Step-5 batched predictor table exceeds input scratch"
+        );
 
         let mut busy_guard = BatchBusyGuard::new(cache, self.stream.clone(), seq_ids)?;
         let stream = self.stream.clone();
         let mut guard = stream.cancellation_guard("Step-5 predictor batch forward");
         self.upload(self.metadata[0].buffer, &global_bytes)?;
         self.upload(self.metadata[1].buffer, &local_bytes)?;
-        let req_zeros = vec![0u8; total_rows * 4];
-        self.upload(self.metadata[2].buffer, &req_zeros)?;
+        self.upload(self.metadata[2].buffer, &batched.req_bytes)?;
 
         let hidden = self.input.enqueue(
             self.input.planes[4].buffer,
@@ -840,8 +996,8 @@ impl<'a> StageOwner<'a> {
         };
 
         let row_bytes = self.kv_format.plane_record_bytes(4, 192)[0];
-        let mut kv_copies = Vec::with_capacity(prepared.len() * 4);
-        for &(item, _, components, start) in &prepared {
+        let mut kv_copies = Vec::with_capacity(entries.len() * 4);
+        for (&(item, _), &(components, start)) in entries.iter().zip(&targets) {
             for run in cache
                 .layout()
                 .mtp_ring
@@ -870,44 +1026,38 @@ impl<'a> StageOwner<'a> {
             }
         })?;
 
-        let pages = cache.layout().mtp_ring.rows as usize / 64;
-        for &(item, ref coords, components, start) in &prepared {
-            let table_bytes: Vec<u8> = coords
-                .table
-                .iter()
-                .flat_map(|n| n.to_le_bytes())
-                .collect();
-            self.upload(self.metadata[3].buffer, &table_bytes)?;
-            self.attention.predictor_attend_on(super::transaction::AttentionRead {
-                inputs: super::transaction::StepInputs {
-                    stream: &stream,
-                    positions: self.metadata[1].buffer,
-                    requests: self.metadata[2].buffer,
-                    rows: item.rows,
-                    base: coords.base as usize,
-                    extent: (coords.end + self.stage as u64 + 1) as usize,
-                    heads: 64,
-                    kv_format: self.kv_format,
-                },
-                start,
-                key: components[0],
-                value: components[1],
-                summaries: None,
-                table: self.metadata[3].buffer,
-                table_width: coords.table.len(),
-                table_batch: 1,
-                pages,
-            })?;
-        }
+        // `input.planes[0]` is idle after `input.enqueue`; reusing it holds the batched table
+        // without changing metadata plane admissions, and stream ordering separates producer/reader.
+        self.upload(table_buf, &batched.table_bytes)?;
+        self.attention.predictor_attend_on(super::transaction::AttentionRead {
+            inputs: super::transaction::StepInputs {
+                stream: &stream,
+                positions: self.metadata[1].buffer,
+                requests: self.metadata[2].buffer,
+                rows: total_rows,
+                base: batched.min_base,
+                extent: batched.max_extent,
+                heads: 64,
+                kv_format: self.kv_format,
+            },
+            start: 0,
+            key: key_all,
+            value: value_all,
+            summaries: None,
+            table: table_buf,
+            table_width: batched.table_width,
+            table_batch: batched.table_batch,
+            pages: batched.total_pages,
+        })?;
         self.attention.predictor_complete_on(total_rows, &stream)?;
 
         let history_ring = cache
             .layout()
             .mtp_history
             .context("Step-5 MTP hidden history ring")?;
-        let mut hist_copies = Vec::with_capacity(prepared.len() * 2);
+        let mut hist_copies = Vec::with_capacity(entries.len() * 2);
         let output_buf = self.attention.output();
-        for &(item, _, components, start) in &prepared {
+        for (&(item, _), &(components, start)) in entries.iter().zip(&targets) {
             for run in history_ring
                 .proposal(item.base, item.rows as u64)
                 .context("Step-5 predictor own history ring")?
@@ -933,11 +1083,20 @@ impl<'a> StageOwner<'a> {
         })?;
 
         if publish_frontiers {
-            for &(item, _, components, _) in &prepared {
-                let length = item.base + item.rows as u64;
-                self.upload(components[2], &length.to_le_bytes())
-                    .inspect_err(|_| cache.poisoned.set(true))?;
-                cache.record_predictor_frontier(item.sequence, self.stage, length)?;
+            let frontier_entries: Vec<_> = entries
+                .iter()
+                .zip(&targets)
+                .map(|(&(item, _), &(components, _))| (components[2], item.base + item.rows as u64))
+                .collect();
+            self.uploads
+                .upload_u64_scatter(&stream, &frontier_entries)
+                .inspect_err(|_| cache.poisoned.set(true))?;
+            for &(item, _) in &entries {
+                cache.record_predictor_frontier(
+                    item.sequence,
+                    self.stage,
+                    item.base + item.rows as u64,
+                )?;
             }
         }
         guard.complete = true;
@@ -2697,5 +2856,112 @@ mod tests {
         // Clean acquisition sets only requested slots.
         acquire_busy_slots(&busy, &[0, 1]).unwrap();
         assert!(busy[0].get() && busy[1].get() && busy[2].get());
+    }
+
+    #[test]
+    fn batched_attention_metadata_packs_variable_widths_and_disjoint_sequence_pages() -> Result<()> {
+        let ring = cuteafd_core::prefix::AppendRing::new(512, 640, 64).unwrap();
+        let pages_per_seq = ring.rows as usize / 64;
+        let seqs = [
+            BatchSeq { sequence: 5, base: 100, rows: 4 },
+            BatchSeq { sequence: 1, base: 639, rows: 3 },
+            BatchSeq { sequence: 12, base: 576, rows: 1 },
+        ];
+        let entries: Vec<_> = seqs
+            .iter()
+            .map(|&item| Ok((item, Coordinates::new(2, item.base, item.rows, 1_048_576, ring)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let total_rows = seqs.iter().map(|s| s.rows).sum();
+        let meta = plan_batched_attention_metadata(2, pages_per_seq, 16, total_rows, &entries)?;
+        assert_eq!(meta.table_batch, 3);
+        assert_eq!(meta.total_pages, pages_per_seq * 16);
+        assert_eq!(meta.min_base, 100);
+        assert_eq!(meta.max_extent, 639 + 3 + 3);
+        assert_eq!(meta.table_width, entries.iter().map(|(_, c)| c.table.len()).max().unwrap());
+        assert_eq!(meta.table_width, 10);
+
+        let req_ids: Vec<i32> = meta
+            .req_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(req_ids, vec![0, 0, 0, 0, 1, 1, 1, 2]);
+
+        let table: Vec<i32> = meta
+            .table_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(table.len(), 3 * meta.table_width);
+        for (row_idx, (&(item, ref coords), row)) in
+            entries.iter().zip(table.chunks_exact(meta.table_width)).enumerate()
+        {
+            let expected_base = item.sequence as i32 * pages_per_seq as i32;
+            for (col, &actual) in row.iter().enumerate() {
+                if let Some(&local_page) = coords.table.get(col) {
+                    assert_eq!(actual, local_page + expected_base, "row={row_idx} col={col}");
+                    assert!(actual >= expected_base && actual < expected_base + pages_per_seq as i32);
+                } else {
+                    assert_eq!(actual, -1, "shorter sequence padding row={row_idx} col={col}");
+                }
+            }
+        }
+        // Fail closed when sequence slot >= admitted sequences.
+        assert!(plan_batched_attention_metadata(2, pages_per_seq, 12, total_rows, &entries).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn upload_ring_batches_compact_decode_accept_and_draft_waves_without_mid_wave_syncs() -> Result<()> {
+        for (unit_rows, sequences) in [(64, 16), (256, 16), (2752, 16), (4096, 64)] {
+            let half = native::mtp_stage_upload_half_bytes(unit_rows, sequences)?;
+            let mut ring = UploadRingState::new(half)?;
+            let accept_rows = sequences * 4;
+            let draft_chunk = STAGE_BATCH_MAX.min(sequences);
+            let draft_chunks = sequences.div_ceil(draft_chunk);
+            let table_width = 10usize;
+            let mut uploads = vec![
+                accept_rows * 4,
+                accept_rows * 8,
+                accept_rows * 8,
+                accept_rows * 4,
+                sequences * table_width * 4,
+                sequences * 8,
+            ];
+            for c in 0..draft_chunks {
+                let n = if (c + 1) * draft_chunk <= sequences {
+                    draft_chunk
+                } else {
+                    sequences - c * draft_chunk
+                };
+                let rows = n * 3;
+                uploads.extend([rows * 4, rows * 8, rows * 8, rows * 4, n * table_width * 4]);
+            }
+            for len in uploads {
+                let plan = ring.plan(len)?;
+                assert_eq!(plan.sync_half, None, "unit={unit_rows} seqs={sequences} len={len}");
+                assert_eq!(plan.record_half, None, "unit={unit_rows} seqs={sequences} len={len}");
+                assert!(plan.offset + len <= half);
+                ring.commit(plan.aligned);
+            }
+            ring.mark_drained();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_forward_batch_enforces_single_batched_attention_and_frontier_upload() {
+        let source = include_str!("mtp.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let body = source
+            .split("fn live_forward_batch(")
+            .nth(1)
+            .unwrap()
+            .split("fn propose_batch(")
+            .next()
+            .unwrap();
+        assert_eq!(body.matches("self.attention.predictor_attend_on(").count(), 1);
+        assert!(body.contains("table_batch: batched.table_batch"));
+        assert!(body.contains("self.uploads\n                .upload_u64_scatter("));
+        assert!(!body.contains("req_zeros"));
     }
 }
