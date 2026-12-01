@@ -943,6 +943,18 @@ pub(crate) fn unsupported_prefill(report: &mut PlanReport, error: anyhow::Error)
     MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![error.to_string()] }
 }
 
+/// Legacy planning inventories may omit the program list, but repeated names
+/// cannot attach to the native table. Check before selecting record/precision,
+/// where a duplicate unselected export could otherwise disappear.
+fn validate_unique_program_names(manifest: &serde_json::Value) -> anyhow::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for name in manifest["programs"].as_array().into_iter().flatten()
+        .filter_map(|entry| entry["name"].as_str()) {
+        anyhow::ensure!(seen.insert(name), "manifest lists repeated program {name}");
+    }
+    Ok(())
+}
+
 /// Resolve the shared topology policy before family memory admission. Resolved
 /// fields are written back once and then consumed by workspace and transport
 /// ledgers; the manifest's arena capacity is never an implicit row override.
@@ -954,6 +966,7 @@ pub fn resolve_prefill(input: &super::PlanInput, report: &mut PlanReport, option
         .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     if manifest_path.is_file() {
         let manifest = input.manifest(manifest_path)?;
+        validate_unique_program_names(&manifest)?;
         if let Some(rows) = manifest["capacities"]["prefill_rows"].as_u64() {
             limits.max_unit_rows = limits.max_unit_rows.min(rows);
         }

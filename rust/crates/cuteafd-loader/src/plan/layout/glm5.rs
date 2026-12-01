@@ -32,6 +32,7 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn crate::plan::FamilyMod
                 let sms = options.physical_sms.unwrap_or_else(|| crate::placement::ArchContext::for_device(
                     "sm_120", options.rtx_bytes[0]).sms) as usize;
                 manifest.as_ref().map(|manifest| {
+                    validate_unique_program_names(manifest)?;
                     let mut manifest = (**manifest).clone();
                     cuteafd_core::attention::select_sparse_mla_manifest(&mut manifest,
                         report.attention_precision.as_ref().map(|precision| precision.mode).unwrap_or_default());
@@ -688,6 +689,7 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
     let (active_drafts, _) = drafter_admission(options, checkpoint)?;
     let plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(
         glm::DECODE_ROWS as usize, active_drafts, options.glm5_attention_plan_rows)?;
+    validate_unique_program_names(manifest)?;
     let mut manifest = manifest.clone();
     let precision = report.as_ref().and_then(|report| report.attention_precision.as_ref())
         .map(|precision| precision.mode).unwrap_or_default();
@@ -990,6 +992,57 @@ mod tests {
             Some(AttentionPlacement::Heads), None).unwrap();
         let error = native_layout(&checkpoint, &options, 4, &manifest, "k4").unwrap_err();
         assert!(matches!(error.downcast_ref::<PlacementError>(), Some(PlacementError::MissingContextPrograms { .. })));
+    }
+
+    #[test]
+    fn legacy_program_names_are_checked_before_context_or_precision_selection() {
+        use crate::plan::{PlanInput, PlanOptions, ExpertPlacement};
+        use crate::placement::AttentionPlacement;
+        use cuteafd_core::attention::AttentionPrecision;
+        let dir = tempfile::tempdir().unwrap();
+        write_snapshot(dir.path(), &glm5_config(), &glm5_tensors(|n, r, k| fp8(n, r, k, None)), None);
+        let input = PlanInput::open(dir.path()).unwrap();
+        let manifest = native_manifest();
+        let options = LayoutOptions { rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; 2], physical_sms: Some(188),
+            context_tokens: 65536, pool_tokens: Some(131072), onboard: Some(crate::placement::OnboardSetting::Layers(0)),
+            glm5_drafter_disabled: true, host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+            host_cache_bytes: Some(0), ..Default::default() };
+        // An unused BF16 export would disappear entirely on the FP8 selection.
+        let duplicate = "glm_sparse_mla_partial_h0_s2_m64_bf16";
+        let mut valid = manifest.clone();
+        let export = serde_json::json!({"name": duplicate, "scratch_bytes_at_capacity": {"scratch": 256}});
+        valid["programs"].as_array_mut().unwrap().push(export.clone());
+        let mut invalid = valid.clone();
+        invalid["programs"].as_array_mut().unwrap().push(export);
+        for (label, manifest) in [("valid", valid), ("duplicate", invalid)] {
+            let path = dir.path().join(format!("{label}.json"));
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            for attention in [None, Some(AttentionPlacement::Heads), Some(AttentionPlacement::Layers)] {
+                let report = input.plan(&PlanOptions { placement: ExpertPlacement::Sparks { ranks: 6 },
+                    attention_precision: AttentionPrecision::Fp8, attention_placement: attention,
+                    layout: Some(LayoutOptions { workspace_manifest: Some(path.clone()), ..options.clone() }),
+                    ..Default::default() }).unwrap();
+                assert_eq!(report.placement_supported, label == "valid", "{label} {attention:?}: {:?}", report.hints);
+                if label == "duplicate" {
+                    assert!(report.hints.iter().any(|hint| hint.what.contains(&format!("manifest lists repeated program {duplicate}"))),
+                        "{:?}", report.hints);
+                    assert!(report.solver_placement.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_program_names_are_checked_in_direct_native_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::plan::testing::exlr8::glm_admission_snapshot(dir.path());
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
+        let mut manifest = crate::plan::testing::exlr8::glm_admission_programs();
+        let entry = manifest["programs"][0].clone();
+        let name = entry["name"].as_str().unwrap().to_owned();
+        manifest["programs"].as_array_mut().unwrap().push(entry);
+        let error = native_layout(&checkpoint, &native_fixture_options(2), 4, &manifest, "k4").unwrap_err();
+        assert_eq!(error.to_string(), format!("manifest lists repeated program {name}"));
     }
 
     #[test]
