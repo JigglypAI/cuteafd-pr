@@ -24,6 +24,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{ArenaTag, Tag};
 use cuteafd_ffi::dense_trellis::TrellisDType;
 use cuteafd_ffi::programs::{Program, Programs, Scalar};
+use cuteafd_loader::families::{hy4::records::record_programs, hy4_records::RecordScope};
 use cuteafd_ffi::{Bf16Add, CuteafdDeviceBuffer as Buffer, F32Add};
 use cuteafd_loader::families::hy4::{draft::{attention_scratch_bytes, matrix_split, trellis_id, Admission, RankAdmission, HEADS, MAX_BATCH, MLP_WIDTH, PREFIX}, execution::KV_A_PADDED, Hy4Config, Hy4DflyConfig};
 use cuteafd_core::MlaKvLayout;
@@ -281,16 +282,19 @@ impl<'a> DraftRank<'a> {
                 bound.insert(key, programs.program(&format!("hy4_{suffix}"), args)?);
             }
         }
-        // DFly2 reads the target's BF16/FP8 records (integer programs wait for the Hy4 K2 lane).
-        let f = format.float()?.program_tag();
+        // DFly2 reads the target's records, so it loads the launch's record programs too.
+        let f = format.hy4()?.program_tag();
+        let records = record_programs(format, RecordScope { gpus: tp, context_split: false, draft_tp: Some(tp) });
+        let record_program = |name: String, args: &[&str]|
+            crate::families::hy4_common::record_program(programs, &records, &name, args);
         bound.insert(
             "gather",
-            programs.program(&format!("hy4_draft_gather_{f}"), &["pool", "table", "staging"])?,
+            record_program(format!("hy4_draft_gather_{f}"), &["pool", "table", "staging"])?,
         );
         bound.insert(
             "pack",
-            programs.program(
-                &format!("{prefix}_mla_rank_norm_pack_{f}"),
+            record_program(
+                format!("{prefix}_mla_rank_norm_pack_{f}"),
                 &[
                     "q_a",
                     "kv_a",
@@ -306,8 +310,8 @@ impl<'a> DraftRank<'a> {
         );
         bound.insert(
             "attention",
-            programs.program(
-                &format!("{prefix}_draft_attention_{f}"),
+            record_program(
+                format!("{prefix}_draft_attention_{f}"),
                 &[
                     "query",
                     "kv_cache",

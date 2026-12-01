@@ -2165,7 +2165,8 @@ if [[ $family == inkling2_mini ]]; then
 fi
 # Hy4 / Hy4-flash serve one BF16/FP8 record: an integer record, or a Hy4-flash SWA-512 ring
 # naming a latent other than the MLA layers' (its own record), is checked by the plan's
-# resolver (refused until cuteafd_core::HY4_K2_MLA_KV_SERVING), so serve's --mla-kv-cache only
+# resolver (refused until cuteafd_core::HY4_K2_MLA_KV_SERVING, or for Hy4-flash
+# HY4_FLASH_K2_MLA_KV_SERVING, serves it), so serve's --mla-kv-cache only
 # ever sees a served value.
 if [[ $family == hy4_flash ]]; then
   release_kv_cache hy4_kv MLA_KV_CACHE

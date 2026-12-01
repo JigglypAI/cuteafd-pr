@@ -1,8 +1,10 @@
 //! Validated AOT program table for Hy4 TP1 (`hy4_*`) and TP2 (`hy42_*`).
 use crate::shared::launch_grid::mla_wave_balanced_splits;
+use crate::families::hy4_common::record_program;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, Programs};
 use cuteafd_core::MlaKvLayout;
+use cuteafd_loader::families::{hy4::records::record_programs, hy4_records::RecordScope};
 
 #[derive(Clone, Copy)]
 pub(super) struct MlaSplitPlan {
@@ -136,13 +138,14 @@ impl<'a> Hy4Programs<'a> {
         ensure!(matches!(tp, 1 | 2), "Hy4 programs support TP1 or TP2, got {tp}");
         ensure!(!context_split || tp == 2, "Hy4 ContextSplit programs require TP2");
         let prefix = if tp == 1 { "hy4" } else { "hy42" };
-        // The engine serves BF16 and FP8 records; the K1 integer programs (K2 `hy4_mla` exports)
-        // load once cuteafd_core::HY4_K2_MLA_KV_SERVING flips with the integrated serving path.
-        let kv = kv_format.float()?.program_tag();
+        let kv = kv_format.hy4()?.program_tag();
+        let records = record_programs(kv_format, RecordScope { gpus: tp, context_split, draft_tp: None });
         let load = |suffix: &str, ptrs: &[&str]| -> Result<Program<'a>> {
             let name = format!("{prefix}_{suffix}");
             programs.program(&name, ptrs)
         };
+        let load_kv = |suffix: &str, ptrs: &[&str]| record_program(programs, &records,
+            &format!("{prefix}_{suffix}"), ptrs);
         let attn_ptrs = &[
             "query",
             "kv_cache",
@@ -188,7 +191,7 @@ impl<'a> Hy4Programs<'a> {
                 ],
             )?,
             hc_head: load("hc_head", &["residual", "fn", "scale", "base", "norm", "collapsed", "out"])?,
-            mla_rank_norm_pack: load(
+            mla_rank_norm_pack: load_kv(
                 &format!("mla_rank_norm_pack_{kv}"),
                 &["q_a", "kv_a", "q_norm", "kv_norm", "slots", "positions", "inv_freq", "q_resid", "kv_cache"],
             )?,
@@ -197,7 +200,7 @@ impl<'a> Hy4Programs<'a> {
                 "mla_sink_gate_uv_dsa",
                 &["attn", "w_uv", "gate", "lse", "sink", "out"],
             )?,
-            mla_dsa_decode: load(&format!("mla_dsa_decode_{kv}"), attn_ptrs)?,
+            mla_dsa_decode: load_kv(&format!("mla_dsa_decode_{kv}"), attn_ptrs)?,
             index_post: load(
                 "index_post",
                 &[
@@ -241,8 +244,8 @@ impl<'a> Hy4Programs<'a> {
                 let scored_ptrs = &["q", "weights", "cache", "table", "lengths", "indices", "scores", "scratch"];
                 let gather_ptrs = &["pool", "table", "staging"];
                 Some(Hy4ContextPrograms {
-                    dsa_partial_h0: load(&format!("mla_dsa_partial_{kv}_h0"), attn_ptrs)?,
-                    dsa_partial_h32: load(&format!("mla_dsa_partial_{kv}_h32"), attn_ptrs)?,
+                    dsa_partial_h0: load_kv(&format!("mla_dsa_partial_{kv}_h0"), attn_ptrs)?,
+                    dsa_partial_h32: load_kv(&format!("mla_dsa_partial_{kv}_h32"), attn_ptrs)?,
                     lse_combine2: load("lse_combine2", &["o0", "l0", "o1", "l1", "sink", "out"])?,
                     mla_gate_uv_dsa: load("mla_gate_uv_dsa", &["attn", "w_uv", "gate", "out"])?,
                     scored_index_topk_decode: load("scored_index_topk_decode", scored_ptrs)?,
@@ -259,7 +262,7 @@ impl<'a> Hy4Programs<'a> {
                             "local_lengths",
                         ],
                     )?,
-                    paged_staging_gather_kv: load(&format!("paged_staging_gather_kv_{kv}"), gather_ptrs)?,
+                    paged_staging_gather_kv: load_kv(&format!("paged_staging_gather_kv_{kv}"), gather_ptrs)?,
                     paged_staging_gather_index: load("paged_staging_gather_index", gather_ptrs)?,
                 })
             } else {
