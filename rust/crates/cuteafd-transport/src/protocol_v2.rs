@@ -422,6 +422,35 @@ impl ExpertProtocolV2FrameBuffer {
         Ok(self.as_slice())
     }
 
+    /// The prefix of the reply to a kind-5 Engram fetch.
+    ///
+    /// [`Self::check_response_rows`] bounds a WAVE reply by the endpoint's
+    /// admitted rows, which are rows of the expert geometry. A fetch reply's
+    /// `row_count` is the number of ENGRAM row ids it answers
+    /// ([`ENGRAM_ROW_BYTES`] each), a different unit: a look-ahead piece asks
+    /// one owner for ~256 ids and a frame holds up to
+    /// `CUTEAFD_ENGRAM_FRAME_ROWS` of them, while the Engram host-landing set
+    /// leases a decode-width (128-row) endpoint. Applying the expert-row bound
+    /// refused every such reply and dropped the connection (an early production
+    /// run: 0 of 130,749 fetch jobs served).
+    ///
+    /// The fetch is bounded in BYTES instead, by the two checks that already
+    /// exist for it: the worker admits the request only when
+    /// `header + rows x ENGRAM_ROW_BYTES` fits the endpoint's frame budget
+    /// (`AdmittedEndpoint::validate_request_of`), which is the same sum the
+    /// coordinator's start guard checks ([`ensure_engram_frame_fits`]), and
+    /// the caller checks the framed reply against its send slot. A fetch
+    /// reply carries no row indices, so its prefix is the header alone and
+    /// the admitted prefix never grows.
+    pub(crate) fn encode_borrowed_engram_reply_prefix(
+        &mut self,
+        response: &ExpertProtocolV2ResponseRef<'_>,
+    ) -> Result<&[u8]> {
+        anyhow::ensure!(!response.row_indexed(), "an Engram fetch reply carries no row indices");
+        response.encode_prefix_into(&mut self.bytes)?;
+        Ok(self.as_slice())
+    }
+
     pub(crate) fn encode_device_response_prefix(
         &mut self,
         response: &ExpertProtocolV2DeviceResponseRef<'_>,

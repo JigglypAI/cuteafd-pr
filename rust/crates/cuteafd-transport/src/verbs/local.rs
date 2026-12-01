@@ -365,7 +365,7 @@ impl LocalVerbsExpertConnection {
         // before native rings. Bulk payloads stay in the mapped send ring.
         let response_frame = match pending.as_ref().and_then(|(_, endpoint)| endpoint.as_ref()) {
             Some(endpoint) => ExpertProtocolV2FrameBuffer::for_endpoint_response(endpoint.contract().0)?,
-            None => ExpertProtocolV2FrameBuffer::new(),
+            None => unadmitted_response_frame()?,
         };
         let rdma_device = verbs_host_rdma_device_for_stream(&stream)?;
         let mut endpoint = NativeRdmaEndpoint::create_from_wire_bytes_mapped_on_device(
@@ -921,14 +921,38 @@ where
     execute(request, payload, emit)
 }
 
+/// The reply frame of a connection opened without a typed admission.
+#[cfg(not(test))]
+fn unadmitted_response_frame() -> Result<ExpertProtocolV2FrameBuffer> { Ok(ExpertProtocolV2FrameBuffer::new()) }
+
+/// Rows of the endpoint the hardware rigs' workers admit their reply frame
+/// for; 0 = none (an unbounded frame, as a connection without a typed
+/// admission gets). The rigs open connections without a
+/// ModelAdmission, so their reply frame had no row bound and they never saw
+/// the bound production applies; a rig sets this to the production endpoint
+/// width so its workers frame replies exactly as a serving worker does.
+#[cfg(test)]
+pub(crate) static RIG_ENDPOINT_ROWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(test)]
+fn unadmitted_response_frame() -> Result<ExpertProtocolV2FrameBuffer> {
+    match RIG_ENDPOINT_ROWS.load(std::sync::atomic::Ordering::Acquire) {
+        0 => Ok(ExpertProtocolV2FrameBuffer::new()),
+        capacity => ExpertProtocolV2FrameBuffer::for_endpoint_response(cuteafd_core::SparkEndpoint {
+            ring_depth: None, capacity, ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }),
+    }
+}
+
 /// The framed prefix of one host reply, encoded into the connection's
 /// (endpoint-admitted) reply frame. `engram_reply` says the request being
 /// answered is a kind-5 Engram fetch ([`crate::is_engram_fetch_view`]).
 /// The one place the persistent connection picks the reply's
-/// bound, so the test below drives the rule the connection runs.
+/// bound, so the test below drives the rule the connection runs. A wave reply
+/// is bounded by the endpoint's admitted expert rows; a fetch reply counts
+/// Engram row ids and is bounded in bytes
+/// (`ExpertProtocolV2FrameBuffer::encode_borrowed_engram_reply_prefix`).
 fn encode_host_reply_prefix<'a>(frame: &'a mut ExpertProtocolV2FrameBuffer,
     response: &crate::ExpertProtocolV2ResponseRef<'_>, engram_reply: bool) -> Result<&'a [u8]> {
-    let _ = engram_reply;
+    if engram_reply { return frame.encode_borrowed_engram_reply_prefix(response); }
     frame.encode_borrowed_response_prefix(response)
 }
 
