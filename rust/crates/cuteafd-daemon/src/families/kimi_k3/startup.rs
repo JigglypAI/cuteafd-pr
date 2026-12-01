@@ -198,6 +198,15 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     ensure!(spark_ranks <= cuteafd_core::MAX_SPARK_WORLD, "Kimi Spark peer inventory exceeds eight");
     let core = cuteafd_loader::plan::families::kimi::core_inventory(checkpoint)?;
     core.validate_runtime_groups(full)?;
+    let decode_rows = if options.decode_rows == 0 { 64 } else { options.decode_rows };
+    ensure!((1..=128).contains(&decode_rows), "Kimi decode_rows outside 1..=128");
+    formats.require_qualified_setup(cuteafd_loader::families::kimi_k3::records::IntegerKvSetup {
+        is_k31: full.dsa.is_some(),
+        has_split_core: core.has_split_core(),
+        gpus: RANKS,
+        attention: cuteafd_loader::families::kimi_k3::resolve_attention(options.attention, RANKS),
+        decode_rows,
+    })?;
     let graph_core = cuteafd_loader::serving_capacity::kimi_prewarm::KimiCoreFormat::from_inventory(&core);
     if RANKS == 2 {
         ensure!(crate::shared::peer_split::probed_device(library, options.devices[0], Some(options.devices[1]))?
@@ -211,8 +220,6 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     // peer exchange, hop and Spark wave serves one unit.
     let unit = cuteafd_loader::families::kimi_k3::allocation::prefill_shape_with(rows, options.waves,
         options.prefill_rows)?.unit_rows as usize;
-    let decode_rows = if options.decode_rows == 0 { 64 } else { options.decode_rows };
-    ensure!((1..=128).contains(&decode_rows), "Kimi decode_rows outside 1..=128");
     let native_manifest = devices[0].run(|| super::device::native_manifest(programs))?;
     let native_exports = core.native_programs(unit, RANKS, Some(&native_manifest))?;
     let native = devices.iter().map(|&device| NativePrograms::load_resolved_rows(device, full, programs, options.ffn_mode,

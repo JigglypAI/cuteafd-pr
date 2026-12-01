@@ -160,6 +160,33 @@ pub fn exchange_recv_bytes(rows: usize) -> Result<usize> {
 impl CoreInventory {
     pub fn has_split_core(&self) -> bool { !self.projections.is_empty() || !self.native.is_empty() }
 
+    /// Header-only equivalent of [`Self::has_split_core`] from a selected [`CheckpointView`],
+    /// used by pre-stop settings-only checks without reading safetensors shard payloads.
+    /// Fails closed (`Ok(false)`) when a plain snapshot carries neither an index nor safetensors.
+    pub fn view_has_split_core(view: &crate::plan::checkpoint::CheckpointView) -> Result<bool> {
+        if !view.fp8_tensors().is_empty() {
+            return Ok(true);
+        }
+        let is_core_trellis = |name: &str| {
+            !name.contains(".experts.")
+                && (name.starts_with("language_model.model.") || name.starts_with("language_model.lm_head."))
+                && name.strip_suffix(".trellis").is_some_and(|stem| split(stem).is_some())
+        };
+        if let Some(weight_map) = view.weight_map() {
+            return Ok(weight_map.keys().any(|name| is_core_trellis(name)));
+        }
+        let has_safetensors = std::fs::read_dir(view.snapshot())
+            .map(|entries| entries.filter_map(Result::ok).any(|entry| {
+                entry.path().extension().and_then(|ext| ext.to_str()) == Some("safetensors")
+            }))
+            .unwrap_or(false);
+        if !has_safetensors {
+            return Ok(false);
+        }
+        let checkpoint = Checkpoint::open_view(view)?;
+        Ok(checkpoint.tensors.iter().any(|tensor| is_core_trellis(&tensor.meta.name)))
+    }
+
     pub fn compact_head(&self) -> bool { self.projections.contains_key(HEAD_STEM) || self.native.contains_key(HEAD_STEM) }
 
     pub fn fp8_head(&self) -> Result<Option<NativeLayout>> {
@@ -894,6 +921,51 @@ mod draft_head_tests {
             let expected=ProjectionScratchLayout::new(7168,163840,rows.min(64))?;
             assert_eq!(layouts[1].as_ref().map(|p|(&p.extents,p.rows)),Some((&expected.extents,expected.rows)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn view_has_split_core_matches_checkpoint_core_storage() -> Result<()> {
+        use crate::plan::checkpoint::{CheckpointView, CoreView};
+        // Compact K6 core snapshot (single-file safetensors): true, matching CoreInventory.
+        let compact_dir = tempfile::tempdir()?;
+        crate::plan::testing::write_kimi_core_snapshot(compact_dir.path(), false);
+        let compact_view = CheckpointView::select(compact_dir.path(), CoreView::Original)?;
+        assert!(CoreInventory::view_has_split_core(&compact_view)?);
+        let compact_cp = Checkpoint::open_view(&compact_view)?;
+        assert!(crate::plan::families::kimi::core_inventory(&compact_cp)?.has_split_core());
+
+        // Plain K3 indexed BF16 core (only routed experts have .trellis): false.
+        let bf16_idx_dir = tempfile::tempdir()?;
+        std::fs::write(bf16_idx_dir.path().join("config.json"),
+            serde_json::to_vec(&crate::plan::testing::kimi_k3_config())?)?;
+        std::fs::write(bf16_idx_dir.path().join("model.safetensors.index.json"), serde_json::to_vec(&serde_json::json!({
+            "weight_map": {
+                "language_model.model.layers.0.self_attn.q_proj.weight": "model-00001.safetensors",
+                "language_model.model.layers.1.block_sparse_moe.experts.0.gate_proj.trellis": "model-00002.safetensors",
+            }
+        }))?)?;
+        let bf16_view = CheckpointView::select(bf16_idx_dir.path(), CoreView::Original)?;
+        assert!(!CoreInventory::view_has_split_core(&bf16_view)?);
+
+        // Plain K3 indexed compact core (core projection carries .trellis): true.
+        let k6_idx_dir = tempfile::tempdir()?;
+        std::fs::write(k6_idx_dir.path().join("config.json"),
+            serde_json::to_vec(&crate::plan::testing::kimi_k3_config())?)?;
+        std::fs::write(k6_idx_dir.path().join("model.safetensors.index.json"), serde_json::to_vec(&serde_json::json!({
+            "weight_map": {
+                "language_model.model.layers.0.self_attn.q_proj.trellis": "model-00001.safetensors",
+            }
+        }))?)?;
+        let k6_view = CheckpointView::select(k6_idx_dir.path(), CoreView::Original)?;
+        assert!(CoreInventory::view_has_split_core(&k6_view)?);
+
+        // Config-only directory with no index or safetensors: fails closed (false).
+        let bare_dir = tempfile::tempdir()?;
+        std::fs::write(bare_dir.path().join("config.json"),
+            serde_json::to_vec(&crate::plan::testing::kimi_k3_config())?)?;
+        let bare_view = CheckpointView::select(bare_dir.path(), CoreView::Original)?;
+        assert!(!CoreInventory::view_has_split_core(&bare_view)?);
         Ok(())
     }
 }

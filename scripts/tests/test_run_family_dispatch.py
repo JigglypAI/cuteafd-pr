@@ -1845,7 +1845,9 @@ if "--resolve-settings-only" in args:
         sys.exit(0)
     if "/run/cuteafd-kv-check.config" in args:
         # The launcher's early record check, like the Rust resolver: GLM 5.3 and ML4 serve fp8
-        # (MlaKvLayout::glm), GLM Flash also bf16, i8 and i4 (MlaKvLayout::glm_flash), Kimi and Hy4 bf16 and fp8 (MlaKvLayout::k2_int_with); every other
+        # (MlaKvLayout::glm), GLM Flash also bf16, i8 and i4 (MlaKvLayout::glm_flash), Kimi also
+        # bf16 and integer records on qualified setups (MlaKvLayout::kimi + KvFormats::require_qualified_setup),
+        # and Hy4 / Hy4-flash bf16 and fp8 (MlaKvLayout::k2_int_with); every other
         # record is refused unless the fixture says this build serves its K2 lane. Until then
         # Hy4-flash's SWA-512 ring stores the MLA record, so the two latents must match.
         source = next(a.split(":")[0] for a in args if a.endswith(":/run/cuteafd-kv-check.config:ro"))
@@ -1854,11 +1856,57 @@ if "--resolve-settings-only" in args:
                   "kimi_k3": "kimi_k3", "kimi_k31": "kimi_k3", "hy_v4_vl": "hy4",
                   "hy_v4_flash": "hy4_flash"}[checkpoint.get("model_type", "")]
         served = {"glm5": ("fp8",), "mistral_large4": ("fp8",),
-                  "glm5_flash": ("fp8", "bf16", "i8", "i4")}.get(family, ("fp8", "bf16"))
-        refused = [f"{k}={v}" for k, v in named.items() if v not in served]
+                  "glm5_flash": ("fp8", "bf16", "i8", "i4"),
+                  "kimi_k3": ("fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8")}.get(family, ("fp8", "bf16"))
+        kv_named = {k: v for k, v in named.items() if k in ("MLA_KV_CACHE", "SWA_KV_CACHE", "DRAFT_KV_CACHE")}
+        refused = [f"{k}={v}" for k, v in kv_named.items() if v not in served]
         if refused and not os.environ.get("STUB_K2_KERNELS"):
             print(f"Error: {family} {' '.join(refused)}: MLA KV cache needs the K2 kernels", file=sys.stderr)
             sys.exit(2)
+        if family == "kimi_k3":
+            spec = args[args.index("--speculator") + 1] if "--speculator" in args else "off"
+            drafter_snap = args[args.index("--drafter-snapshot") + 1] if "--drafter-snapshot" in args else None
+            draft_val = named.get("DRAFT_KV_CACHE", "fp8")
+            draft_is_block = False
+            if spec != "off" and drafter_snap:
+                dcfg_path = Path(drafter_snap) / "config.json"
+                if dcfg_path.is_file():
+                    dcfg = json.loads(dcfg_path.read_text())
+                    draft_is_block = (dcfg.get("speculators_model_type") == "dspark"
+                        or "dspark" in str(dcfg.get("model_type", "")).lower())
+            elif spec == "dspark":
+                draft_is_block = True
+            if spec != "off" and draft_is_block and draft_val not in ("fp8", "bf16"):
+                print(f"Error: Kimi block dSpark rings are GQA planes (bf16, fp8): DRAFT_KV_CACHE={draft_val} names MLA drafter records", file=sys.stderr)
+                sys.exit(2)
+            kv_parts = []
+            if named.get("MLA_KV_CACHE", "fp8") not in ("fp8", "bf16"):
+                kv_parts.append(f"MLA_KV_CACHE={named['MLA_KV_CACHE']}")
+            if spec != "off" and not draft_is_block and draft_val not in ("fp8", "bf16"):
+                kv_parts.append(f"DRAFT_KV_CACHE={draft_val}")
+            if kv_parts:
+                kv_label = ", ".join(kv_parts)
+                rtx = int(named.get("RTX_GPUS", "2"))
+                att = named.get("ATTENTION_PLACEMENT", "auto")
+                if att == "auto":
+                    att = "context" if rtx == 2 else "layers"
+                raw_rows = named.get("DECODE_ROWS", "auto")
+                drows = 64 if raw_rows in ("", "auto") else int(raw_rows)
+                is_k31 = checkpoint.get("model_type") == "kimi_k31"
+                model_id = args[args.index("--checkpoint-model-id") + 1] if "--checkpoint-model-id" in args else ""
+                has_split_core = (named.get("CORE_VIEW", "original") != "original" or "Core-K6" in model_id)
+                if drows > 64:
+                    print(f"Error: Kimi integer KV ({kv_label}) has not been tested with DECODE_ROWS={drows} (max 64)", file=sys.stderr)
+                    sys.exit(2)
+                if rtx == 2 and att != "context":
+                    print(f"Error: Kimi integer KV ({kv_label}) has not been tested on 2 RTX GPUs with ATTENTION_PLACEMENT={att}", file=sys.stderr)
+                    sys.exit(2)
+                if not is_k31 and rtx == 1:
+                    print(f"Error: Kimi integer KV ({kv_label}) has not been tested on 1 RTX GPU with Kimi K3 dense (RTX_GPUS=1)", file=sys.stderr)
+                    sys.exit(2)
+                if not is_k31 and not has_split_core:
+                    print(f"Error: Kimi integer KV ({kv_label}) has not been tested with Kimi K3 original BF16 core (has_split_core=false)", file=sys.stderr)
+                    sys.exit(2)
         mla, swa = named.get("MLA_KV_CACHE", ""), named.get("SWA_KV_CACHE")
         if family == "hy4_flash" and swa is not None and swa != mla.split(":")[0] and not os.environ.get("STUB_K2_KERNELS"):
             print(f"Error: hy4_flash sliding-window layers store the MLA_KV_CACHE format today: "
@@ -4616,15 +4664,14 @@ def _kv_lane_launch(tmp_path, family, keys, **kwargs):
 
 
 @pytest.mark.parametrize("family, keys, refusal", [
-    ("kimi_k3", "MLA_KV_CACHE=i8\n", "needs the K2 kernels"), ("kimi_k3", "MLA_KV_CACHE=i4:i8\n", "needs the K2 kernels"),
-    ("kimi_k3", "DRAFT_KV_CACHE=i8\n", "needs the K2 kernels"), ("hy4", "MLA_KV_CACHE=i4\n", "needs the K2 kernels"),
+    ("hy4", "MLA_KV_CACHE=i4\n", "needs the K2 kernels"),
     ("hy4", "MLA_KV_CACHE=i8:i8\n", "needs the K2 kernels"),
     ("hy4_flash", "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "needs the K2 kernels"),
     ("hy4_flash", "SWA_KV_CACHE=i8\n", "needs the K2 kernels"),
     ("hy4_flash", "MLA_KV_CACHE=bf16\n", "must match")])
 def test_refused_kimi_and_hy4_record_stops_nothing_under_restart(tmp_path, family, keys, refusal):
-    """A Kimi / Hy4 integer record (or a Hy4-flash SWA ring the engine cannot store apart) is
-    refused by the Rust resolver (the settings-only plan) before --restart tears anything down."""
+    """An unserved Hy4 / Hy4-flash integer record (or a Hy4-flash SWA ring the engine cannot store
+    apart) is refused by the Rust resolver (the settings-only plan) before --restart tears anything down."""
     result = _kv_lane_launch(tmp_path, family, keys, restart=True)
     assert result.returncode == 2, result.stderr
     assert refusal in result.stderr and "nothing was stopped" in result.stderr
@@ -4641,8 +4688,8 @@ def test_refused_kimi_and_hy4_record_stops_nothing_under_restart(tmp_path, famil
     ("kimi_k3", "", "fp8", False), ("kimi_k3", "MLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=bf16\n", "bf16", False),
     ("hy4", "MLA_KV_CACHE=bf16:bf16\n", "bf16", False), ("hy4_flash", "", "fp8", False),
     ("hy4_flash", "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", "bf16", False),
-    # A build that serves the lane (stubbed) passes the early check.
-    ("kimi_k3", "MLA_KV_CACHE=i8:bf16\n", "i8", True), ("hy4", "MLA_KV_CACHE=i4:i8\n", "i4:i8", True),
+    # A build that serves the lane (stubbed for Hy4 / Hy4-flash) passes the early check.
+    ("hy4", "MLA_KV_CACHE=i4:i8\n", "i4:i8", True),
     ("hy4_flash", "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\n", "fp8", True)])
 def test_kimi_and_hy4_served_records_skip_the_early_check(tmp_path, family, keys, served, checked):
     """bf16/fp8 serve today: no early check; MLA_KV_CACHE reaches serve in canonical spelling."""
@@ -4658,6 +4705,247 @@ def test_kimi_and_hy4_served_records_skip_the_early_check(tmp_path, family, keys
         assert serve[serve.index("--swa-kv-cache") + 1] == swa
     else:
         assert "--swa-kv-cache" not in serve
+
+
+_KIMI_CARDS = {
+    "kimi-k31-mc-min": (
+        {"model_type": "kimi_k31", "text_config": {"model_type": "kimi_linear", "num_hidden_layers": 93,
+         "first_k_dense_replace": 1, "moe_layer_freq": 1}},
+        "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC",
+        "SPARK_COUNT=6\nRTX_GPUS=1\nCORE_VIEW=k6-compact\nVISION=off\nAUDIO=off\n" + _KV_SPARKS,
+    ),
+    "kimi-k31-mc-max": (
+        {"model_type": "kimi_k31", "text_config": {"model_type": "kimi_linear", "num_hidden_layers": 93,
+         "first_k_dense_replace": 1, "moe_layer_freq": 1}},
+        "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC",
+        "SPARK_COUNT=6\nRTX_GPUS=2\nCORE_VIEW=original\nVISION=off\nAUDIO=off\n" + _KV_SPARKS,
+    ),
+    "kimi-k3-max": (
+        {"model_type": "kimi_k3", "text_config": {"model_type": "kimi_linear", "num_hidden_layers": 93,
+         "first_k_dense_replace": 1, "moe_layer_freq": 1}},
+        "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6",
+        "SPARK_COUNT=6\nRTX_GPUS=2\nSPECULATOR=dflash2\nSPECULATOR_MODEL_ID=test/kimi-dflash2\nVISION=off\nAUDIO=off\n" + _KV_SPARKS,
+    ),
+    "kimi-k3-bf16-max": (
+        {"model_type": "kimi_k3", "text_config": {"model_type": "kimi_linear", "num_hidden_layers": 93,
+         "first_k_dense_replace": 1, "moe_layer_freq": 1}},
+        "wrldsuksgo2mars/Kimi-K3-EXL3-K2",
+        "SPARK_COUNT=6\nRTX_GPUS=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + _KV_SPARKS,
+    ),
+}
+
+
+def _kimi_card_launch(tmp_path, card, extra, **kwargs):
+    config, model, base = _KIMI_CARDS[card]
+    keys = base + extra
+    if "SPECULATOR_MODEL_ID=test/kimi-dflash2" in keys:
+        _snapshot(tmp_path / "hf", "test/kimi-dflash2",
+                  {"architectures": ["DFlash2DraftModel"], "dflash_config": {"attention_mode": "mla"}})
+    planned = {"placement_supported": True, "fits": True, "spark_budget_bytes": 108 << 30,
+               "encoder": None, "encoder_plan_hash": "ab" * 32}
+    overrides = {"prefill_unit_rows": 2048, "prefill_waves": 1}
+    if "deployment_overrides" in kwargs:
+        overrides.update(kwargs.pop("deployment_overrides"))
+    return _family_launch_result(tmp_path, config, model, keys, physical_gpus=(0, 1),
+                                 extra_args=("--wip", "kv"), encoder_plan=planned,
+                                 deployment_overrides=overrides, **kwargs)
+
+
+@pytest.mark.parametrize("card,extra,setting_marker", [
+    ("kimi-k31-mc-max", "MLA_KV_CACHE=i8\nDECODE_ROWS=128\n", "DECODE_ROWS=128"),
+    ("kimi-k31-mc-max", "MLA_KV_CACHE=i8\nDECODE_ROWS=96\n", "DECODE_ROWS=96"),
+    ("kimi-k31-mc-max", "MLA_KV_CACHE=i4:i8\nATTENTION_PLACEMENT=heads\n", "ATTENTION_PLACEMENT=heads"),
+    ("kimi-k3-max", "MLA_KV_CACHE=i8:i8\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers"),
+    ("kimi-k3-max", "MLA_KV_CACHE=i4\nRTX_GPUS=1\n", "RTX_GPUS=1"),
+    ("kimi-k3-max", "MLA_KV_CACHE=i4\nCOORDINATOR_SPLIT=off\n", "RTX_GPUS=1"),
+    ("kimi-k3-bf16-max", "MLA_KV_CACHE=i8\n", "original BF16 core"),
+    ("kimi-k31-mc-max", "SPECULATOR=dflash2\nSPECULATOR_MODEL_ID=test/kimi-dflash2\nMLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\nDECODE_ROWS=128\n", "DECODE_ROWS=128"),
+    ("kimi-k3-max", "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\nATTENTION_PLACEMENT=heads\n", "ATTENTION_PLACEMENT=heads"),
+    ("kimi-k3-max", "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\nRTX_GPUS=1\n", "RTX_GPUS=1"),
+    ("kimi-k3-bf16-max", "SPECULATOR=dflash2\nSPECULATOR_MODEL_ID=test/kimi-dflash2\nMLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", "original BF16 core"),
+])
+def test_refused_kimi_integer_kv_setups_stop_nothing_under_restart(tmp_path, card, extra, setting_marker):
+    """Every one of the 4 untested Kimi integer-KV setups (for target or active DFlash2 i8) is
+    refused during --resolve-settings-only before --restart tears down any running container."""
+    result = _kimi_card_launch(tmp_path, card, extra, restart=True)
+    assert result.returncode == 2, result.stderr
+    assert "has not been tested" in result.stderr and setting_marker in result.stderr
+    assert "nothing was stopped" in result.stderr
+    lines = result.stderr.splitlines()
+    assert any("--resolve-settings-only" in line and "/run/cuteafd-kv-check.config" in line for line in lines)
+    for line in lines:
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
+        assert not ("cuteafd plan" in line and "--deployment" in line), line
+        assert "serve-kimi --snapshot" not in line, line
+
+
+def test_kimi_mismatched_actual_drafter_snapshot_stops_nothing_under_restart(tmp_path):
+    """When SPECULATOR=dflash2 is paired with an explicit SPECULATOR_MODEL_ID whose actual
+    config.json is block dSpark, DRAFT_KV_CACHE=i8 is refused pre-stop without tearing down
+    any running container."""
+    snap = tmp_path / "hf/hub/models--test--dspark-override/snapshots/rev1"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text(json.dumps({"speculators_model_type": "dspark"}))
+    refs = snap.parents[1] / "refs"
+    refs.mkdir(parents=True)
+    (refs / "main").write_text("rev1")
+    result = _kimi_card_launch(
+        tmp_path, "kimi-k3-max",
+        "SPECULATOR=dflash2\nSPECULATOR_MODEL_ID=test/dspark-override\nMLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n",
+        restart=True,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "block dSpark" in result.stderr and "DRAFT_KV_CACHE=i8" in result.stderr
+    assert "nothing was stopped" in result.stderr
+    lines = result.stderr.splitlines()
+    assert any("--resolve-settings-only" in line and "/run/cuteafd-kv-check.config" in line
+               and "--drafter-snapshot" in line for line in lines), lines
+    for line in lines:
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
+        assert not ("cuteafd plan" in line and "--deployment" in line), line
+        assert "serve-kimi --snapshot" not in line, line
+
+
+@pytest.mark.parametrize("card,extra,expected_mla,expect_early", [
+    ("kimi-k3-bf16-max", "SPECULATOR=off\nMLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\nDECODE_ROWS=128\n", "fp8", False),
+    ("kimi-k3-bf16-max", "SPECULATOR=off\nMLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=i8\n", "bf16", False),
+    ("kimi-k31-mc-max", "SPECULATOR=off\nMLA_KV_CACHE=i8\nDRAFT_KV_CACHE=i8\n", "i8", True),
+    ("kimi-k31-mc-max", "SPECULATOR=off\nMLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=bf16\n", "fp8", False),
+])
+def test_kimi_speculator_off_ignores_supported_draft_kv_and_agrees_with_plan(tmp_path, card, extra, expected_mla, expect_early):
+    """When SPECULATOR=off, supported DRAFT_KV_CACHE values (including i8) are ignored: no
+    --draft-kv-cache reaches plan or serve-kimi, and float targets skip the early check."""
+    result = _kimi_card_launch(tmp_path, card, extra)
+    assert result.returncode == 0, result.stderr
+    early = [line for line in result.stderr.splitlines() if "/run/cuteafd-kv-check.config" in line]
+    assert len(early) == (1 if expect_early else 0), early
+    plan = shlex.split(next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line))
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-kimi --snapshot" in line))
+    assert plan[plan.index("--mla-kv-cache") + 1] == expected_mla
+    assert serve[serve.index("--mla-kv-cache") + 1] == expected_mla
+    assert "--draft-kv-cache" not in plan, plan
+    assert "--draft-kv-cache" not in serve, serve
+
+
+def test_kimi_speculator_off_refuses_plan_that_emits_draft_kv_cache(tmp_path):
+    """If a plan wrongly reports resolved_settings.draft_kv_cache under SPECULATOR=off, the
+    launcher refuses before starting serve-kimi."""
+    result = _kimi_card_launch(
+        tmp_path, "kimi-k31-mc-max",
+        "SPECULATOR=off\nMLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n",
+        deployment_overrides={"resolved_settings": {
+            "coordinator_weight_budget_gib": {"value": 96.0, "provenance": "auto"},
+            "draft_fp8": {"value": False, "provenance": "auto"},
+            "draft_kv_cache": {"value": "i8", "provenance": "explicit"},
+        }},
+    )
+    assert result.returncode != 0
+    assert "with SPECULATOR=off" in result.stderr, result.stderr
+    assert "serve-kimi --snapshot" not in result.stderr, result.stderr
+
+
+def test_kimi_reverse_override_dspark_label_with_mla_dflash2_snapshot(tmp_path):
+    """Reverse override (`SPECULATOR=dspark` + explicit `SPECULATOR_MODEL_ID` pointing to an
+    actual MLA DFlash2 snapshot): provisional defaults lookup does not fail-refuse on the
+    `dspark` label, post-snapshot pre-stop check validates the actual MLA DFlash2 config, and
+    qualified launches succeed while untested setups still refuse pre-stop."""
+    ok = _kimi_card_launch(
+        tmp_path / "ok", "kimi-k31-mc-max",
+        "SPECULATOR=dspark\nSPECULATOR_MODEL_ID=test/kimi-dflash2\nMLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n",
+    )
+    assert ok.returncode == 0, ok.stderr
+    lines = ok.stderr.splitlines()
+    assert any("--resolve-settings-only" in line and "/run/cuteafd-kv-check.config" in line
+               and "--speculator dspark" in line and "--drafter-snapshot" in line for line in lines), lines
+    plan = shlex.split(next(line for line in lines if "cuteafd plan" in line and "--deployment" in line))
+    serve = shlex.split(next(line for line in lines if "serve-kimi --snapshot" in line))
+    assert plan[plan.index("--draft-kv-cache") + 1] == "i8"
+    assert serve[serve.index("--draft-kv-cache") + 1] == "i8"
+
+    refused = _kimi_card_launch(
+        tmp_path / "refused", "kimi-k31-mc-max",
+        "SPECULATOR=dspark\nSPECULATOR_MODEL_ID=test/kimi-dflash2\nMLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\nDECODE_ROWS=128\n",
+        restart=True,
+    )
+    assert refused.returncode == 2, refused.stderr
+    assert "has not been tested" in refused.stderr and "DECODE_ROWS=128" in refused.stderr
+    assert "DRAFT_KV_CACHE=i8" in refused.stderr and "nothing was stopped" in refused.stderr
+    for line in refused.stderr.splitlines():
+        assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
+        assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
+        assert "serve-kimi --snapshot" not in line, line
+
+
+@pytest.mark.parametrize("card,extra,expected_mla,expected_draft", [
+    ("kimi-k31-mc-min", "MLA_KV_CACHE=i8:bf16\n", "i8", None),
+    ("kimi-k31-mc-min", "MLA_KV_CACHE=i8:i8\n", "i8:i8", None),
+    ("kimi-k31-mc-min", "MLA_KV_CACHE=i4\n", "i4", None),
+    ("kimi-k31-mc-min", "MLA_KV_CACHE=i4:i8\n", "i4:i8", None),
+    ("kimi-k31-mc-max", "MLA_KV_CACHE=i4:i8\nATTENTION_PLACEMENT=auto\n", "i4:i8", None),
+    ("kimi-k3-max", "MLA_KV_CACHE=i8\nDRAFT_KV_CACHE=i8\nSPECULATOR_FP8=on\n", "i8", "i8"),
+    ("kimi-k3-max", "MLA_KV_CACHE=i4:i8\nDRAFT_KV_CACHE=i8\nSPECULATOR_FP8=off\n", "i4:i8", "i8"),
+    ("kimi-k3-max", "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", "fp8", "i8"),
+])
+def test_kimi_integer_kv_qualified_cards_launch_cleanly(tmp_path, card, extra, expected_mla, expected_draft):
+    """All 3 qualified Kimi cards launch cleanly across all 4 integer target formats, DFlash2 i8,
+    and SPECULATOR_FP8=on|off, passing the early check and forwarding canonical flags to plan and serve."""
+    result = _kimi_card_launch(tmp_path, card, extra)
+    assert result.returncode == 0, result.stderr
+    early = [line for line in result.stderr.splitlines() if "/run/cuteafd-kv-check.config" in line]
+    assert len(early) == 1, early
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-kimi --snapshot" in line))
+    plan = shlex.split(next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line))
+    assert serve[serve.index("--mla-kv-cache") + 1] == expected_mla
+    assert plan[plan.index("--mla-kv-cache") + 1] == expected_mla
+    if expected_draft is not None:
+        assert serve[serve.index("--draft-kv-cache") + 1] == expected_draft
+        assert plan[plan.index("--draft-kv-cache") + 1] == expected_draft
+
+
+@pytest.mark.parametrize("extra,resolved_settings,expected_error", [
+    ("MLA_KV_CACHE=i8\n", {"coordinator_weight_budget_gib": {"value": 96.0, "provenance": "auto"},
+                           "draft_fp8": {"value": True, "provenance": "auto"}},
+     "the deployment plan sizes fp8 MLA KV records, not MLA_KV_CACHE=i8"),
+    ("MLA_KV_CACHE=i4:i8\n", {"coordinator_weight_budget_gib": {"value": 96.0, "provenance": "auto"},
+                              "draft_fp8": {"value": True, "provenance": "auto"},
+                              "mla_kv_cache": {"value": "i8", "provenance": "explicit"}},
+     "the deployment plan sizes i8 MLA KV records, not MLA_KV_CACHE=i4:i8"),
+    ("MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", {"coordinator_weight_budget_gib": {"value": 96.0, "provenance": "auto"},
+                                               "draft_fp8": {"value": True, "provenance": "auto"}},
+     "the deployment plan sizes fp8 drafter KV records, not DRAFT_KV_CACHE=i8"),
+    ("MLA_KV_CACHE=i8\nDRAFT_KV_CACHE=i8\n", {"coordinator_weight_budget_gib": {"value": 96.0, "provenance": "auto"},
+                                              "draft_fp8": {"value": True, "provenance": "auto"},
+                                              "mla_kv_cache": {"value": "i8", "provenance": "explicit"},
+                                              "draft_kv_cache": {"value": "bf16", "provenance": "explicit"}},
+     "the deployment plan sizes bf16 drafter KV records, not DRAFT_KV_CACHE=i8"),
+])
+def test_kimi_serve_never_starts_with_a_record_its_plan_did_not_size(tmp_path, extra, resolved_settings, expected_error):
+    """Mirroring GLM Flash: if the deployment plan's resolved_settings names a different target or
+    drafter KV record than requested, run-family.sh refuses before starting serve-kimi."""
+    result = _kimi_card_launch(tmp_path, "kimi-k3-max", extra,
+                               deployment_overrides={"resolved_settings": resolved_settings})
+    assert result.returncode != 0
+    assert expected_error in result.stderr, result.stderr
+    assert "serve-kimi --snapshot" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("kv", ["fp8", "bf16"])
+@pytest.mark.parametrize("card,extra", [
+    ("kimi-k31-mc-max", "DECODE_ROWS=128\n"),
+    ("kimi-k31-mc-max", "ATTENTION_PLACEMENT=heads\n"),
+    ("kimi-k3-max", "ATTENTION_PLACEMENT=layers\n"),
+    ("kimi-k3-max", "RTX_GPUS=1\n"),
+    ("kimi-k3-bf16-max", ""),
+])
+def test_kimi_fp8_and_bf16_keep_all_four_setups_working(tmp_path, kv, card, extra):
+    """FP8 and BF16 Kimi routes remain 100% unaffected and skip the early integer KV check."""
+    result = _kimi_card_launch(tmp_path, card, f"MLA_KV_CACHE={kv}\n" + extra)
+    assert result.returncode == 0, result.stderr
+    assert "/run/cuteafd-kv-check.config" not in result.stderr
+    serve = shlex.split(next(line for line in result.stderr.splitlines() if "serve-kimi --snapshot" in line))
+    assert serve[serve.index("--mla-kv-cache") + 1] == kv
 
 
 @pytest.mark.parametrize("value", ["i8:i8", "i4:i8", "i8:fp8", "fp8:i8"])

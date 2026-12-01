@@ -525,7 +525,8 @@ fn direct_layout_uses_shared_host_mark_rule_and_preserves_overrides() {
 fn an_integer_plan_refuses_a_repeated_program_it_does_not_use() {
     use crate::families::kimi_k3::records::{DraftKv, KvFormats};
     use cuteafd_core::MlaKvLayout;
-    let dir = snapshot(true);
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_kimi_core_snapshot(dir.path(), true);
     let installed = installed_inventory(dir.path(), false);
     let mut complete: Value = serde_json::from_slice(&std::fs::read(&installed).unwrap()).unwrap();
     let own = KvFormats::new(MlaKvLayout::I8, DraftKv::Absent).unwrap().programs();
@@ -542,6 +543,7 @@ fn an_integer_plan_refuses_a_repeated_program_it_does_not_use() {
         // A new input each time: one input reads a manifest path once.
         let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
         let mut options = with_layout(6, None);
+        options.attention_placement = Some(crate::placement::AttentionPlacement::Context);
         let layout = options.layout.as_mut().unwrap();
         (layout.workspace_manifest, layout.mla_kv) = (Some(installed.clone()), record);
         let hints = input.plan(&options).unwrap().hints;
@@ -551,6 +553,130 @@ fn an_integer_plan_refuses_a_repeated_program_it_does_not_use() {
     assert_eq!(refusal(MlaKvLayout::I8, &repeated), Some(format!(
         "Kimi KV programs refused: program {} is listed more than once", unused["name"].as_str().unwrap())));
     assert_eq!(refusal(MlaKvLayout::Fp8, &repeated), None);
+}
+
+#[test]
+fn kimi_integer_kv_plan_enforces_all_four_refusals_and_preserves_float_kv() {
+    use crate::placement::AttentionPlacement::{Context, Heads, Layers};
+    use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
+
+    let k3_bf16 = snapshot(true);
+    let k3_k6 = tempfile::tempdir().unwrap();
+    testing::write_kimi_core_snapshot(k3_k6.path(), true);
+    let installed = installed_inventory(k3_k6.path(), false);
+    let bf16_input = testing::BudgetedPlanInput::open(k3_bf16.path()).unwrap();
+    let k6_input = testing::BudgetedPlanInput::open(k3_k6.path()).unwrap();
+    let dflash_dir = tempfile::tempdir().unwrap();
+    std::fs::write(dflash_dir.path().join("config.json"), serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_size": 7168, "intermediate_size": 14336,
+        "num_hidden_layers": 5, "num_attention_heads": 64, "num_key_value_heads": 64,
+        "q_lora_rank": 1536, "kv_lora_rank": 512, "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64, "v_head_dim": 128, "rms_norm_eps": 1e-5,
+        "vocab_size": 163840, "draft_vocab_size": 163840, "max_position_embeddings": 1048576,
+        "num_target_layers": 93,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        "sliding_window": 4096, "use_sliding_window": true, "is_causal": false,
+        "mla_use_output_gate": false, "attention_bias": false, "hidden_act": "silu", "fc_norm": false,
+        "rope_parameters": {
+            "rope_type": "yarn", "rope_theta": 50000.0, "factor": 32.0,
+            "original_max_position_embeddings": 32768, "beta_fast": 32, "beta_slow": 1,
+            "mscale": 1.0, "mscale_all_dim": 1.0
+        },
+        "dflash_config": {
+            "attention_mode": "mla", "block_size": 8, "conv_kernel_size": 2, "conv_group_size": 16,
+            "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [0, 1], "mask_token_id": 163592
+        }
+    }).to_string()).unwrap();
+    let dspark_dir = tempfile::tempdir().unwrap();
+    std::fs::write(dspark_dir.path().join("config.json"), serde_json::json!({
+        "speculators_model_type": "dspark"
+    }).to_string()).unwrap();
+    let missing_manifest = k3_k6.path().join("absent-PROGRAMS.json");
+
+    let plan_with = |input: &testing::BudgetedPlanInput, gpus: usize, attention: Option<crate::placement::AttentionPlacement>,
+                     decode_rows: u32, mla_kv: cuteafd_core::MlaKvLayout, draft_kv: cuteafd_core::MlaKvLayout,
+                     drafter_snapshot: Option<&std::path::Path>, manifest: &std::path::Path| {
+        let mut options = with_layout(6, None);
+        options.attention_placement = attention;
+        let layout = options.layout.as_mut().unwrap();
+        layout.rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES; gpus];
+        layout.decode_rows = decode_rows;
+        layout.mla_kv = mla_kv;
+        layout.kimi_mla_draft_kv = draft_kv;
+        layout.kimi_drafter_snapshot = drafter_snapshot.map(std::path::Path::to_path_buf);
+        layout.workspace_manifest = Some(manifest.to_path_buf());
+        input.plan(&options).unwrap()
+    };
+
+    // Every integer target format AND fp8 target with active MLA DFlash2 i8 draft refuses all 4
+    // untested setups with the shared untested-setup wording BEFORE checking an explicit missing manifest.
+    let integer_cases: [(cuteafd_core::MlaKvLayout, cuteafd_core::MlaKvLayout, Option<&std::path::Path>, &str); 5] = [
+        (I8, Fp8, None, "MLA_KV_CACHE=i8"),
+        (I8RopeI8, Fp8, None, "MLA_KV_CACHE=i8:i8"),
+        (I4, Fp8, None, "MLA_KV_CACHE=i4"),
+        (I4RopeI8, Fp8, None, "MLA_KV_CACHE=i4:i8"),
+        (Fp8, I8, Some(dflash_dir.path()), "DRAFT_KV_CACHE=i8"),
+    ];
+    for (mla_kv, draft_kv, drafter, kv_marker) in integer_cases {
+        // 1. DECODE_ROWS > 64 (even with auto attention on qualified K3 compact core and missing manifest).
+        let report = plan_with(&k6_input, 2, None, 128, mla_kv, draft_kv, drafter, &missing_manifest);
+        assert!(!report.placement_supported, "{kv_marker} decode_rows=128");
+        let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
+        assert!(text.contains("has not been tested") && text.contains("DECODE_ROWS=128")
+            && text.contains(kv_marker) && !text.contains("missing"), "{text}");
+
+        // 2. 2-RTX heads and layers.
+        for (att, marker) in [(Heads, "ATTENTION_PLACEMENT=heads"), (Layers, "ATTENTION_PLACEMENT=layers")] {
+            let report = plan_with(&k6_input, 2, Some(att), 64, mla_kv, draft_kv, drafter, &installed);
+            assert!(!report.placement_supported, "{kv_marker} {marker}");
+            let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
+            assert!(text.contains("has not been tested") && text.contains(marker)
+                && text.contains(kv_marker) && !text.contains("missing"), "{text}");
+        }
+
+        // 3. 1-RTX K3 dense.
+        let report = plan_with(&k6_input, 1, None, 64, mla_kv, draft_kv, drafter, &installed);
+        assert!(!report.placement_supported, "{kv_marker} 1-rtx k3");
+        let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
+        assert!(text.contains("has not been tested") && text.contains("RTX_GPUS=1")
+            && text.contains(kv_marker) && !text.contains("missing"), "{text}");
+
+        // 4. K3 original BF16 core (2-RTX Context / auto).
+        for att in [None, Some(Context)] {
+            let report = plan_with(&bf16_input, 2, att, 64, mla_kv, draft_kv, drafter, &installed);
+            assert!(!report.placement_supported, "{kv_marker} k3 original bf16 core");
+            let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
+            assert!(text.contains("has not been tested") && text.contains("original BF16 core")
+                && text.contains(kv_marker) && !text.contains("missing"), "{text}");
+        }
+    }
+
+    // Actual block dSpark snapshot + DRAFT_KV_CACHE=i8 refuses mismatched ring format before manifest.
+    let report = plan_with(&k6_input, 2, None, 64, Fp8, I8, Some(dspark_dir.path()), &missing_manifest);
+    assert!(!report.placement_supported);
+    let text = report.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
+    assert!(text.contains("block dSpark") && text.contains("DRAFT_KV_CACHE=i8"), "{text}");
+
+    // Drafter OFF (no drafter snapshot) ignores supported DRAFT_KV_CACHE=i8 (no setup refusal).
+    let report = plan_with(&bf16_input, 2, Some(Layers), 128, Fp8, I8, None, &installed);
+    assert!(!report.hints.iter().any(|h| h.what.contains("has not been tested")),
+        "inactive DRAFT_KV_CACHE=i8 must be ignored when drafter is off: {:?}", report.hints);
+
+    // Float formats (FP8 and BF16) are never refused by the integer-KV setup contract on any of the 4 setups.
+    for float_kv in [Fp8, Bf16] {
+        for (input, gpus, att, rows) in [
+            (&k6_input, 2, Some(Layers), 64),
+            (&k6_input, 2, Some(Heads), 64),
+            (&k6_input, 2, Some(Layers), 128),
+            (&k6_input, 1, None, 64),
+            (&bf16_input, 2, Some(Layers), 64),
+        ] {
+            let report = plan_with(input, gpus, att, rows, float_kv, Fp8, None, &installed);
+            assert!(!report.hints.iter().any(|h| h.what.contains("has not been tested")),
+                "{float_kv} gpus={gpus} att={att:?} rows={rows}: {:?}", report.hints);
+        }
+    }
 }
 
 #[test]

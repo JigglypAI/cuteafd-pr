@@ -166,7 +166,7 @@ impl CheckpointView {
     }
     pub fn config(&self) -> Result<Value> { Ok(self.config.as_ref().clone()) }
     pub(super) fn quantize_config(&self) -> Option<Value> { self.quantize_config.as_deref().cloned() }
-    pub(super) fn weight_map(&self) -> Option<&BTreeMap<String, String>> { self.weight_map.as_deref() }
+    pub(crate) fn weight_map(&self) -> Option<&BTreeMap<String, String>> { self.weight_map.as_deref() }
     pub(super) fn native_core_names(&self) -> impl Iterator<Item = &str> {
         // Family detection is config-only; do not open its model before these headers exist.
         let metadata = super::Checkpoint { view: None, snapshot: self.snapshot.clone(),

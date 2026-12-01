@@ -4,7 +4,7 @@ use crate::shared::{draft::remote::{Prepared, RemoteBridge}, fp8_linear::{Fp8Row
     memory::{device::{Allocation, DeviceOwner, Stream}, Tag}, peer_split::{RankDevice, TerminalState},
     speculation::dflash::{ContextRow, DflashDrafter, Draft, DraftSeq, TargetHead, TAP_ROWS}};
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::{GqaPlaneKvLayout, KvPrecision, MlaKvLayout};
+use cuteafd_core::{GqaPlaneKvLayout, KvPrecision, MlaKvFormat, MlaKvLayout, PhysicalKvLayout, ResolvedMlaDrafter, resolve_active_mla_draft_kv};
 use cuteafd_ffi::{CuteafdDeviceBuffer, programs::Programs};
 use cuteafd_loader::{families::glm5::draft_representation::{GlmDraftCapacity, GlmDraftRepresentation},
     formats::dflash::{MlaDflashConfig, MlaDraftRuntimeLayout}, families::kimi_k3::{draft::DraftLayout, records::DraftKv}, placement::Demand};
@@ -42,22 +42,26 @@ pub(crate) fn parse_kv(value: &str) -> Result<KvPrecision> {
 impl Options {
     /// The kind of drafter this checkpoint is, with the record its MLA rings store.
     pub(crate) fn kv(&self) -> Result<DraftKv> {
-        if crate::shared::speculation::block_dspark::is_dspark(&self.snapshot)? {
-            self.planes()?;
-            return Ok(DraftKv::Block);
+        let mla = MlaKvLayout::resolve(MlaKvFormat::content(self.draft_kv_cache))?;
+        let resolved = cuteafd_loader::families::kimi_k3::records::resolve_draft_kv_from_snapshot(&self.snapshot, mla)?;
+        if matches!(resolved, DraftKv::Mla(_)) {
+            mla_record(self.draft_kv_cache)?;
         }
-        // Refuses a checkpoint that is neither kind.
-        MlaDflashConfig::read(&self.snapshot)?;
-        Ok(DraftKv::Mla(mla_record(self.draft_kv_cache)?))
+        Ok(resolved)
     }
 
     /// Block dSpark's GQA planes. No integer MLA record has one.
     fn planes(&self) -> Result<GqaPlaneKvLayout> {
+        let mla = MlaKvLayout::resolve(MlaKvFormat::content(self.draft_kv_cache))?;
+        resolve_active_mla_draft_kv(
+            "Kimi",
+            mla,
+            ResolvedMlaDrafter::NonMla { kind: "block dSpark", supported: "GQA planes (bf16, fp8)" },
+        )?;
         match self.draft_kv_cache {
             KvPrecision::Bf16 => Ok(GqaPlaneKvLayout::Bf16),
             KvPrecision::Fp8 => Ok(GqaPlaneKvLayout::Fp8),
-            KvPrecision::I8 | KvPrecision::I4 => bail!("Kimi block dSpark rings are GQA planes (bf16, fp8): \
-                DRAFT_KV_CACHE={} names MLA drafter records", self.draft_kv_cache),
+            KvPrecision::I8 | KvPrecision::I4 => unreachable!("integer draft rejected by resolve_active_mla_draft_kv"),
         }
     }
 

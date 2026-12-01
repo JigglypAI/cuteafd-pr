@@ -211,6 +211,85 @@ fn check_flash_record(record: cuteafd_core::MlaKvLayout, snapshot: &std::path::P
     Ok(())
 }
 
+/// What a Kimi launch with an integer target or active MLA drafter record needs before any service
+/// is stopped: actual drafter config/ring compatibility, a qualified setup (shared contract in
+/// `cuteafd_loader::families::kimi_k3::records`) and, when `check_manifest` is true, the complete
+/// set of installed Kimi integer programs.
+///
+/// When the final resolved drafter is `off`, any supported `DRAFT_KV_CACHE` (including `i8`) is
+/// ignored (matching Muse). BF16 and FP8 launches return `Ok(())` immediately without touching the
+/// snapshot or manifest.
+fn check_kimi_record(args: &PlanArgs, snapshot: &std::path::Path, family_config: &serde_json::Value,
+    check_manifest: bool) -> Result<()> {
+    use cuteafd_core::{resolve_active_mla_draft_kv, ResolvedMlaDrafter};
+    use cuteafd_loader::families::kimi_k3::records::{
+        DraftKv, IntegerKvSetup, KvFormats, resolve_draft_kv_from_snapshot,
+    };
+    let draft = if args.speculator == "off" {
+        resolve_active_mla_draft_kv("Kimi", args.kv.kimi_mla_draft, ResolvedMlaDrafter::Absent)?;
+        DraftKv::Absent
+    } else if let Some(drafter_snapshot) = args.drafter_snapshot.as_deref() {
+        resolve_draft_kv_from_snapshot(drafter_snapshot, args.kv.kimi_mla_draft)?
+    } else if args.speculator == "dspark" {
+        // Provisional `dspark` label before snapshot resolution (e.g. initial defaults-only
+        // lookup before SPECULATOR_MODEL_ID is resolved): defer actual drafter/ring validation
+        // until `--drafter-snapshot` is available so reverse overrides pointing at MLA DFlash2
+        // are not refused prematurely.
+        DraftKv::Absent
+    } else if args.speculator == "dflash2" {
+        let active = resolve_active_mla_draft_kv("Kimi", args.kv.kimi_mla_draft, ResolvedMlaDrafter::Mla)?
+            .expect("MLA drafter always yields Some");
+        DraftKv::Mla(active)
+    } else {
+        DraftKv::Absent
+    };
+    let formats = KvFormats::new(args.kv.mla, draft)?;
+    if !formats.is_integer() { return Ok(()); }
+    let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(family_config)?;
+    let is_k31 = cfg.dsa.is_some();
+    let requested_attention = cuteafd_loader::placement::attention::parse(&args.attention_placement)
+        .map_err(anyhow::Error::msg)?;
+    let attention = cuteafd_loader::families::kimi_k3::resolve_attention(requested_attention, args.rtx);
+    // Surface the named integer DECODE_ROWS cap before generic concurrency-demand checks.
+    let decode_rows = match args.decode_rows.as_option() {
+        Some(rows) if rows > 64 => usize::try_from(rows)?,
+        requested => usize::try_from(cuteafd_loader::plan::resolve_decode_rows(
+            "kimi_k3",
+            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                requested,
+                concurrency: args.concurrency,
+                decode_lanes: 1,
+                rtx_gpus: args.rtx,
+                draft_length: args.draft_length,
+            },
+        )?)?,
+    };
+    let has_split_core = if is_k31 {
+        true
+    } else {
+        let view = args.attention.select(snapshot)?;
+        cuteafd_loader::families::kimi_k3::core::CoreInventory::view_has_split_core(&view)?
+    };
+    formats.require_qualified_setup(IntegerKvSetup {
+        is_k31,
+        has_split_core,
+        gpus: args.rtx,
+        attention,
+        decode_rows,
+    })?;
+    if check_manifest {
+        let path = args.workspace_manifest.as_deref()
+            .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Kimi {} records need their programs: reading {}",
+                formats.integer_kv_label().unwrap_or_default(), path.display()))?;
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing {}", path.display()))?;
+        formats.require_installed(&manifest)?;
+    }
+    Ok(())
+}
+
 fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<ResolvedSettings> {
     use cuteafd_core::launch_settings as defaults;
     use clap::ValueEnum;
@@ -272,6 +351,18 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
             "FP8 for content-paired K3.1 block DSpark in every view and explicit Kimi DFlash2");
         args.draft_fp8 = Some(fp8.value);
         resolved.insert("draft_fp8".into(), setting(fp8));
+        // The records this plan sizes: the launcher checks serve gets these values and no others.
+        // Default FP8 leaves them out so existing FP8/default plan JSON is unchanged. When the
+        // final resolved drafter is off, no drafter ring is sized so draft_kv_cache is omitted.
+        if args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
+            resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
+        }
+        if args.speculator != "off" {
+            let draft_kv = kimi_qualification(args, cfg).draft_kv;
+            if draft_kv != "fp8" {
+                resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some(draft_kv), None, "", "")));
+            }
+        }
     }
     if family == "qwen4" {
         let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
@@ -336,6 +427,25 @@ fn resolved_output(mut value: serde_json::Value, args: &PlanArgs, mut settings: 
         "physical_sms": args.physical_sms,
     });
     value
+}
+
+fn settings_only_output(
+    family: &str,
+    args: &PlanArgs,
+    settings: ResolvedSettings,
+    cfg: &std::collections::BTreeMap<String, String>,
+    replay_explicit: Option<crate::cli::PlanReplayRecords>,
+) -> serde_json::Value {
+    let mut output = resolved_output(serde_json::json!({"family": family}), args, settings, cfg, replay_explicit);
+    output["speculator"] = serde_json::json!(args.speculator);
+    output["default_drafter"] = serde_json::json!(if family == "kimi_k3" { cuteafd_core::launch_settings::KIMI_K31_DSPARK } else { GLMF_DEFAULT_DRAFTER });
+    if family == "kimi_k3" {
+        if args.speculator != "off" {
+            output["draft_kv_cache"] = serde_json::json!(kimi_qualification(args, cfg).draft_kv);
+        }
+        output["default_drafter_revision"] = serde_json::json!(cuteafd_core::launch_settings::KIMI_K31_DSPARK_REVISION);
+    }
+    output
 }
 
 fn print_settings(value: &serde_json::Value) {
@@ -901,7 +1011,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         cuteafd_loader::plan::exlr8::architecture(&family_config)?
     } else {
         let checkpoint = cuteafd_loader::plan::Checkpoint { view: None, snapshot: snapshot.clone(),
-            config: family_config, quantize_config: None, weight_map: Default::default(),
+            config: family_config.clone(), quantize_config: None, weight_map: Default::default(),
             tensors: vec![], missing_shards: vec![], shard_bytes: 0 };
         cuteafd_loader::plan::family::detect(&checkpoint).map_or("", |family| family.id())
     };
@@ -930,15 +1040,19 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     if args.resolve_settings_only {
         if family == "glm5_flash" { check_flash_record(args.kv.mla, &snapshot, args.workspace_manifest.as_deref())?; }
-        let mut output = resolved_output(serde_json::json!({"family": family}), &args, settings, &cfg, replay_explicit);
-        output["speculator"] = serde_json::json!(args.speculator);
-        output["default_drafter"] = serde_json::json!(if family == "kimi_k3" { cuteafd_core::launch_settings::KIMI_K31_DSPARK } else { GLMF_DEFAULT_DRAFTER });
-        if family == "kimi_k3" { output["draft_kv_cache"]=serde_json::json!(kimi_qualification(&args, &cfg).draft_kv); output["default_drafter_revision"]=serde_json::json!(cuteafd_core::launch_settings::KIMI_K31_DSPARK_REVISION); }
+        if family == "kimi_k3" { check_kimi_record(&args, &snapshot, &family_config, true)?; }
+        let output = settings_only_output(family, &args, settings, &cfg, replay_explicit);
         println!("{}", serde_json::to_string(&output)?);
         return Ok(());
     }
+    if family == "kimi_k3" && !args.layout {
+        check_kimi_record(&args, &snapshot, &family_config, false)?;
+    }
     if family == "kimi_k3" && matches!(args.speculator.as_str(),"dflash2"|"dspark") && args.drafter_snapshot.is_none() {
         args.drafter_snapshot = file_args(args.clone(), &snapshot)?.drafter_snapshot;
+        if !args.layout && args.drafter_snapshot.is_some() {
+            check_kimi_record(&args, &snapshot, &family_config, false)?;
+        }
     }
     let view = view.context("checkpoint view after settings-only dispatch")?;
     let mut options = options(&args)?;
@@ -2503,12 +2617,16 @@ mod tests {
         for config in [&[("MLA_KV_CACHE", "bf16")][..], &[("SWA_KV_CACHE", "bf16")]] {
             assert!(refused("hy4_flash", config).contains("sliding-window layers store"), "hy4_flash {config:?}");
         }
-        // Kimi and Hy4 map MLA_KV_CACHE (and Kimi's MLA DFlash2 DRAFT_KV_CACHE, Hy4-flash's
-        // SWA-512 ring) to the K1 records, refused until this build serves their K2 lane
-        // (cuteafd_core::KIMI_K2_MLA_KV_SERVING / HY4_K2_MLA_KV_SERVING /
-        // HY4_FLASH_K2_MLA_KV_SERVING); `int8` is not a spelling.
+        // Kimi serves FP8 (default), BF16 and the K1 integer records (`KIMI_K2_MLA_KV_SERVING`);
+        // Hy4 and Hy4-flash wait for their K2 lanes (`HY4_K2_MLA_KV_SERVING` /
+        // `HY4_FLASH_K2_MLA_KV_SERVING`); `int8` is not a spelling.
+        assert_eq!(resolved_kv("kimi_k3", &[]).unwrap().mla, Mla::Fp8);
+        for (value, layout) in [("bf16", Mla::Bf16), ("i8", Mla::I8), ("i8:bf16", Mla::I8),
+            ("i8:i8", Mla::I8RopeI8), ("i4", Mla::I4), ("i4:bf16", Mla::I4), ("i4:i8", Mla::I4RopeI8)] {
+            assert_eq!(resolved_kv("kimi_k3", &[("MLA_KV_CACHE", value)]).unwrap().mla, layout, "{value}");
+        }
+        assert_eq!(resolved_kv("kimi_k3", &[("DRAFT_KV_CACHE", "i8")]).unwrap().kimi_mla_draft, Mla::I8);
         for value in ["i8", "i8:bf16", "i8:i8", "i4", "i4:bf16", "i4:i8"] {
-            if !cuteafd_core::KIMI_K2_MLA_KV_SERVING { k2("kimi_k3", &[("MLA_KV_CACHE", value)]); }
             if !cuteafd_core::HY4_K2_MLA_KV_SERVING {
                 k2("hy4", &[("MLA_KV_CACHE", value)]);
             }
@@ -2516,14 +2634,15 @@ mod tests {
                 k2("hy4_flash", &[("MLA_KV_CACHE", value), ("SWA_KV_CACHE", "i8")]);
             }
         }
-        if !cuteafd_core::KIMI_K2_MLA_KV_SERVING { k2("kimi_k3", &[("DRAFT_KV_CACHE", "i8")]); }
         if !cuteafd_core::HY4_FLASH_K2_MLA_KV_SERVING { k2("hy4_flash", &[("SWA_KV_CACHE", "i8")]); }
         // Windowed drafter rings and SWA-512 rings have no i4 record.
         assert!(refused("kimi_k3", &[("DRAFT_KV_CACHE", "i4")]).contains("windowed drafter"));
         assert!(refused("hy4_flash", &[("SWA_KV_CACHE", "i4")]).contains("no i4 record"));
-        for (family, key) in [("kimi_k3", "MLA_KV_CACHE"), ("hy4", "MLA_KV_CACHE"),
+        refused("kimi_k3", &[("MLA_KV_CACHE", "int8")]);
+        refused("kimi_k3", &[("DRAFT_KV_CACHE", "int8")]);
+        for (family, key) in [("hy4", "MLA_KV_CACHE"),
             ("qwen3_5", "DRAFT_KV_CACHE"), ("minimax_m3", "DRAFT_KV_CACHE"),
-            ("kimi_k3", "DRAFT_KV_CACHE"), ("glm5", "DRAFT_KV_CACHE")] {
+            ("glm5", "DRAFT_KV_CACHE")] {
             for value in ["i8", "i4", "int8"] { refused(family, &[(key, value)]); }
         }
         // P3-C windowed drafters and SWA rings accept i8 but still refuse i4 and invalid spellings.
@@ -2724,6 +2843,289 @@ mod tests {
         }
     }
 
+    /// The launcher verifies serve gets the target and active draft records the plan sized, so
+    /// only non-FP8 target records and non-FP8 active drafter records are named in
+    /// `resolved_settings` (default FP8 plan JSON is unchanged, and `SPECULATOR=off` never emits
+    /// `draft_kv_cache`).
+    #[test]
+    fn a_kimi_plan_names_its_records_unless_they_are_fp8() {
+        use cuteafd_core::{GqaPlaneKvLayout, MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8}};
+        for speculator in ["off", "dflash2", "dspark"] {
+            for target in [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8] {
+                for (draft_mla, draft_plane, expected_draft) in [
+                    (Fp8, GqaPlaneKvLayout::Fp8, None),
+                    (Bf16, GqaPlaneKvLayout::Bf16, Some("bf16")),
+                    (I8, GqaPlaneKvLayout::Fp8, Some("i8")),
+                ] {
+                    let mut request = args(std::path::Path::new("/model"), 6, false);
+                    request.speculator = speculator.into();
+                    request.kv.mla = target;
+                    request.kv.kimi_mla_draft = draft_mla;
+                    request.draft_kv_cache = draft_plane;
+                    let resolved = resolve_settings(&mut request, "kimi_k3", &Default::default()).unwrap();
+                    let named_target = resolved.get("mla_kv_cache").map(|setting| setting.value.clone());
+                    let named_draft = resolved.get("draft_kv_cache").map(|setting| setting.value.clone());
+                    assert_eq!(named_target, (target != Fp8).then(|| target.label().into()), "{speculator} {target} {draft_mla}");
+                    let expected_active_draft = if speculator == "off" { None } else { expected_draft };
+                    assert_eq!(named_draft, expected_active_draft.map(Into::into), "{speculator} {target} {draft_mla}");
+                    // Top-level --resolve-settings-only `draft_kv_cache` is also omitted when speculator=off.
+                    let output = settings_only_output("kimi_k3", &request, resolved, &Default::default(), None);
+                    if speculator == "off" {
+                        assert!(output.get("draft_kv_cache").is_none(), "{target} {draft_mla}: {output}");
+                        assert!(output["resolved_settings"].get("draft_kv_cache").is_none(), "{target} {draft_mla}: {output}");
+                    } else {
+                        assert_eq!(output.get("draft_kv_cache").and_then(|v| v.as_str()),
+                            Some(draft_mla.label()), "{speculator} {target} {draft_mla}");
+                    }
+                    let layout = options(&request).unwrap().layout.unwrap();
+                    assert_eq!(layout.mla_kv, target);
+                    assert_eq!(layout.kimi_mla_draft_kv, draft_mla);
+                }
+            }
+        }
+    }
+
+    /// Pre-stop `--resolve-settings-only` (and storage-only plan) enforces all 4 untested-setup
+    /// refusals and `KvFormats::require_installed` for Kimi integer KV, while allowing qualified
+    /// Kimi setups and leaving BF16/FP8 routes untouched.
+    #[test]
+    fn check_kimi_record_refuses_all_four_untested_setups_and_missing_programs_before_stop() {
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
+
+        let make_k31 = |dir: &std::path::Path| {
+            let mut k31 = cuteafd_loader::plan::testing::kimi_k3_config();
+            k31["model_type"] = serde_json::json!("kimi_k31");
+            k31["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
+            let full_layers = k31["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
+            k31["text_config"]["dsa_config"] = serde_json::json!({
+                "dsa_layers": full_layers, "index_num_heads": 64, "index_head_dim": 128, "index_topk": 2048,
+                "index_rope_dim": 0, "index_k_norm_type": "layernorm", "index_topk_freq": 1, "index_skip_topk_offset": 1,
+            });
+            std::fs::write(dir.join("config.json"), serde_json::to_vec(&k31).unwrap()).unwrap();
+        };
+        let make_manifest = |path: &std::path::Path, omit: Option<&str>| {
+            let mut programs = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for target in MlaKvLayout::ALL.iter().copied() {
+                let draft = if matches!(target, MlaKvLayout::Fp8 | MlaKvLayout::Bf16 | MlaKvLayout::I8) {
+                    DraftKv::Mla(target)
+                } else {
+                    DraftKv::Absent
+                };
+                for (name, record) in KvFormats::new(target, draft).unwrap().programs() {
+                    if omit == Some(name.as_str()) || !seen.insert(name.clone()) { continue; }
+                    let geometry = if name.contains("_gather") {
+                        serde_json::json!({"row_bytes": record.record_bytes(), "page_bytes": 64 * record.record_bytes()})
+                    } else {
+                        serde_json::json!({"kv_cache": record.kernel_kv_cache(true)})
+                    };
+                    programs.push(serde_json::json!({"name": name, "geometry": geometry}));
+                }
+            }
+            std::fs::write(path, serde_json::json!({"programs": programs}).to_string()).unwrap();
+        };
+
+        let k31_dir = tempfile::tempdir().unwrap();
+        make_k31(k31_dir.path());
+
+        let k3_bf16_dir = tempfile::tempdir().unwrap();
+        std::fs::write(k3_bf16_dir.path().join("config.json"),
+            serde_json::to_vec(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap()).unwrap();
+        std::fs::write(k3_bf16_dir.path().join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "weight_map": {"language_model.model.layers.0.self_attn.q_proj.weight": "model-00001.safetensors"}
+            })).unwrap()).unwrap();
+
+        let k3_k6_dir = tempfile::tempdir().unwrap();
+        std::fs::write(k3_k6_dir.path().join("config.json"),
+            serde_json::to_vec(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap()).unwrap();
+        std::fs::write(k3_k6_dir.path().join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "weight_map": {"language_model.model.layers.0.self_attn.q_proj.trellis": "model-00001.safetensors"}
+            })).unwrap()).unwrap();
+
+        let manifest_dir = tempfile::tempdir().unwrap();
+        let manifest = manifest_dir.path().join("PROGRAMS.json");
+        make_manifest(&manifest, None);
+
+        let dflash_dir = tempfile::tempdir().unwrap();
+        std::fs::write(dflash_dir.path().join("config.json"), serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 7168, "intermediate_size": 14336,
+            "num_hidden_layers": 5, "num_attention_heads": 64, "num_key_value_heads": 64,
+            "q_lora_rank": 1536, "kv_lora_rank": 512, "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64, "v_head_dim": 128, "rms_norm_eps": 1e-5,
+            "vocab_size": 163840, "draft_vocab_size": 163840, "max_position_embeddings": 1048576,
+            "num_target_layers": 93,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "sliding_window": 4096, "use_sliding_window": true, "is_causal": false,
+            "mla_use_output_gate": false, "attention_bias": false, "hidden_act": "silu", "fc_norm": false,
+            "rope_parameters": {
+                "rope_type": "yarn", "rope_theta": 50000.0, "factor": 32.0,
+                "original_max_position_embeddings": 32768, "beta_fast": 32, "beta_slow": 1,
+                "mscale": 1.0, "mscale_all_dim": 1.0
+            },
+            "dflash_config": {
+                "attention_mode": "mla", "block_size": 8, "conv_kernel_size": 2, "conv_group_size": 16,
+                "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [0, 1], "mask_token_id": 163592
+            }
+        }).to_string()).unwrap();
+        let dspark_dir = tempfile::tempdir().unwrap();
+        std::fs::write(dspark_dir.path().join("config.json"), serde_json::json!({
+            "speculators_model_type": "dspark"
+        }).to_string()).unwrap();
+
+        let run_check_with = |dir: &std::path::Path, launch: &str, manifest_path: Option<&std::path::Path>,
+                              speculator: &str, drafter_snapshot: Option<&std::path::Path>,
+                              settings_only: bool| -> Result<(), String> {
+            let cfg_path = dir.join("kv-check.config");
+            std::fs::write(&cfg_path, launch).unwrap();
+            let mut request = args(dir, 0, false);
+            request.config = Some(cfg_path);
+            request.layout = false;
+            request.resolve_settings_only = settings_only;
+            request.speculator = speculator.into();
+            request.drafter_snapshot = drafter_snapshot.map(PathBuf::from);
+            request.workspace_manifest = manifest_path.map(PathBuf::from);
+            run_plan(request).map(|_| ()).map_err(|error| format!("{error:#}"))
+        };
+        let run_check = |dir: &std::path::Path, launch: &str, manifest_path: Option<&std::path::Path>,
+                         speculator: &str, settings_only: bool| -> Result<(), String> {
+            run_check_with(dir, launch, manifest_path, speculator, None, settings_only)
+        };
+
+        // Qualified cards pass across all 4 integer formats, draft i8, SPECULATOR_FP8=on|off, and auto attention.
+        for kv in ["i8", "i8:i8", "i4", "i4:i8"] {
+            // kimi-k31-mc-min (1-RTX)
+            run_check(k31_dir.path(), &format!("MLA_KV_CACHE={kv}\nRTX_GPUS=1\n"), Some(&manifest), "off", true).unwrap();
+            // kimi-k31-mc-max (2-RTX, auto -> context)
+            run_check(k31_dir.path(), &format!("MLA_KV_CACHE={kv}\nRTX_GPUS=2\nATTENTION_PLACEMENT=auto\n"), Some(&manifest), "off", true).unwrap();
+            // kimi-k3-max (2-RTX compact core, auto -> context) + draft i8 + SPECULATOR_FP8 on|off
+            for fp8 in ["on", "off"] {
+                run_check_with(k3_k6_dir.path(), &format!(
+                    "MLA_KV_CACHE={kv}\nDRAFT_KV_CACHE=i8\nRTX_GPUS=2\nATTENTION_PLACEMENT=auto\nSPECULATOR_FP8={fp8}\n"
+                ), Some(&manifest), "dflash2", Some(dflash_dir.path()), true).unwrap();
+            }
+        }
+        // fp8 target + i8 draft passes on qualified K3 compact core with actual DFlash2 snapshot.
+        run_check_with(k3_k6_dir.path(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\nRTX_GPUS=2\n",
+            Some(&manifest), "dflash2", Some(dflash_dir.path()), true).unwrap();
+
+        // Missing manifest / missing integer program is refused pre-stop.
+        let missing_manifest = manifest_dir.path().join("absent.json");
+        let err = run_check(k31_dir.path(), "MLA_KV_CACHE=i8\nRTX_GPUS=2\n", Some(&missing_manifest), "off", true).unwrap_err();
+        assert!(err.contains("MLA_KV_CACHE=i8") && err.contains("need their programs"), "{err}");
+
+        let partial = manifest_dir.path().join("partial.json");
+        make_manifest(&partial, Some("kimik31_sparse_mla_h96_i8_m64"));
+        let err = run_check(k31_dir.path(), "MLA_KV_CACHE=i8\nRTX_GPUS=1\n", Some(&partial), "off", true).unwrap_err();
+        assert!(err.contains("kimik31_sparse_mla_h96_i8_m64") && err.contains("missing"), "{err}");
+
+        // Drafter OFF ignores supported DRAFT_KV_CACHE=i8 (no drafter programs required and no
+        // untested-setup refusal when target is float).
+        let no_draft_i8_manifest = manifest_dir.path().join("no-draft-i8.json");
+        make_manifest(&no_draft_i8_manifest, Some("kimik3_mla_draft_producer_i8_m64"));
+        run_check(k3_bf16_dir.path(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\nRTX_GPUS=2\nDECODE_ROWS=128\n",
+            Some(&missing_manifest), "off", true).unwrap();
+        run_check(k31_dir.path(), "MLA_KV_CACHE=i8\nDRAFT_KV_CACHE=i8\nRTX_GPUS=2\n",
+            Some(&no_draft_i8_manifest), "off", true).unwrap();
+        // With drafter ON (dflash2), omitting a DFlash2 i8 program IS refused pre-stop.
+        let err = run_check_with(k3_k6_dir.path(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\nRTX_GPUS=2\n",
+            Some(&no_draft_i8_manifest), "dflash2", Some(dflash_dir.path()), true).unwrap_err();
+        assert!(err.contains("kimik3_mla_draft_producer_i8_m64") && err.contains("missing"), "{err}");
+
+        // Provisional `dspark` label without a resolved drafter snapshot defers actual drafter
+        // validation so a reverse override (`SPECULATOR=dspark` + MLA DFlash2 snapshot) is not
+        // refused prematurely during defaults lookup; once `--drafter-snapshot` is provided,
+        // actual `config.json` decides:
+        let k31_cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(k31_dir.path().join("config.json")).unwrap()).unwrap();
+        let mut dspark_req = args(k31_dir.path(), 0, false);
+        dspark_req.speculator = "dspark".into();
+        dspark_req.kv.kimi_mla_draft = MlaKvLayout::I8;
+        dspark_req.workspace_manifest = Some(manifest.clone());
+        check_kimi_record(&dspark_req, k31_dir.path(), &k31_cfg, true).unwrap();
+        // Actual block dSpark snapshot refuses DRAFT_KV_CACHE=i8 under either `dspark` or `dflash2`.
+        dspark_req.drafter_snapshot = Some(dspark_dir.path().to_path_buf());
+        let err = format!("{:#}", check_kimi_record(&dspark_req, k31_dir.path(), &k31_cfg, true).unwrap_err());
+        assert!(err.contains("block dSpark") && err.contains("DRAFT_KV_CACHE=i8"), "{err}");
+
+        let err = run_check_with(k3_k6_dir.path(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\nRTX_GPUS=2\n",
+            Some(&missing_manifest), "dflash2", Some(dspark_dir.path()), true).unwrap_err();
+        assert!(err.contains("block dSpark") && err.contains("DRAFT_KV_CACHE=i8"), "{err}");
+
+        // Reverse override (`--speculator dspark` + actual MLA DFlash2 snapshot) resolves MLA i8,
+        // passes on qualified setups, enforces installed DFlash2 i8 programs, and refuses untested setups.
+        dspark_req.drafter_snapshot = Some(dflash_dir.path().to_path_buf());
+        dspark_req.rtx = 2;
+        check_kimi_record(&dspark_req, k31_dir.path(), &k31_cfg, true).unwrap();
+        dspark_req.workspace_manifest = Some(no_draft_i8_manifest.clone());
+        let err = format!("{:#}", check_kimi_record(&dspark_req, k31_dir.path(), &k31_cfg, true).unwrap_err());
+        assert!(err.contains("kimik3_mla_draft_producer_i8_m64") && err.contains("missing"), "{err}");
+        dspark_req.workspace_manifest = Some(manifest.clone());
+        dspark_req.decode_rows = "128".parse().unwrap();
+        let err = format!("{:#}", check_kimi_record(&dspark_req, k31_dir.path(), &k31_cfg, true).unwrap_err());
+        assert!(err.contains("has not been tested") && err.contains("DECODE_ROWS=128")
+            && err.contains("DRAFT_KV_CACHE=i8"), "{err}");
+
+        // [NIT 1] CONCURRENCY=1 + DECODE_ROWS=128 + integer KV surfaces the named integer cap
+        // before generic concurrency-demand checks, and setup checks run before manifest reads.
+        let err = run_check(k31_dir.path(), "MLA_KV_CACHE=i8\nRTX_GPUS=2\nCONCURRENCY=1\nDECODE_ROWS=128\n",
+            Some(&missing_manifest), "off", true).unwrap_err();
+        assert!(err.contains("has not been tested") && err.contains("DECODE_ROWS=128")
+            && err.contains("MLA_KV_CACHE=i8") && !err.contains("missing"), "{err}");
+
+        // All 4 refusals on all 4 integer target formats AND fp8 target + active DFlash2 i8 draft
+        // (in both --resolve-settings-only AND storage-only plan!).
+        for (kv_cfg, spec, drafter, marker) in [
+            ("MLA_KV_CACHE=i8\n", "off", None, "MLA_KV_CACHE=i8"),
+            ("MLA_KV_CACHE=i8:i8\n", "off", None, "MLA_KV_CACHE=i8:i8"),
+            ("MLA_KV_CACHE=i4\n", "off", None, "MLA_KV_CACHE=i4"),
+            ("MLA_KV_CACHE=i4:i8\n", "off", None, "MLA_KV_CACHE=i4:i8"),
+            ("MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", "dflash2", Some(dflash_dir.path()), "DRAFT_KV_CACHE=i8"),
+        ] {
+            for settings_only in [true, false] {
+                let err = run_check_with(k31_dir.path(), &format!("{kv_cfg}RTX_GPUS=2\nDECODE_ROWS=128\n"),
+                    Some(&manifest), spec, drafter, settings_only).unwrap_err();
+                assert!(err.contains("has not been tested") && err.contains("DECODE_ROWS=128")
+                    && err.contains(marker) && !err.contains("missing"), "{err}");
+
+                for placement in ["heads", "layers"] {
+                    let err = run_check_with(k31_dir.path(),
+                        &format!("{kv_cfg}RTX_GPUS=2\nATTENTION_PLACEMENT={placement}\n"),
+                        Some(&manifest), spec, drafter, settings_only).unwrap_err();
+                    assert!(err.contains("has not been tested")
+                        && err.contains(&format!("ATTENTION_PLACEMENT={placement}"))
+                        && err.contains(marker) && !err.contains("missing"), "{err}");
+                }
+
+                let err = run_check_with(k3_k6_dir.path(), &format!("{kv_cfg}RTX_GPUS=1\n"),
+                    Some(&manifest), spec, drafter, settings_only).unwrap_err();
+                assert!(err.contains("has not been tested") && err.contains("RTX_GPUS=1")
+                    && err.contains(marker) && !err.contains("missing"), "{err}");
+
+                let err = run_check_with(k3_bf16_dir.path(), &format!("{kv_cfg}RTX_GPUS=2\n"),
+                    Some(&manifest), spec, drafter, settings_only).unwrap_err();
+                assert!(err.contains("has not been tested") && err.contains("original BF16 core")
+                    && err.contains(marker) && !err.contains("missing"), "{err}");
+            }
+        }
+
+        // Float KV (fp8 and bf16) passes all 4 setups without even needing a manifest.
+        for kv in ["fp8", "bf16"] {
+            run_check(k31_dir.path(), &format!("MLA_KV_CACHE={kv}\nRTX_GPUS=2\nDECODE_ROWS=128\n"),
+                Some(&missing_manifest), "off", true).unwrap();
+            run_check(k31_dir.path(), &format!("MLA_KV_CACHE={kv}\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n"),
+                Some(&missing_manifest), "off", true).unwrap();
+            run_check(k31_dir.path(), &format!("MLA_KV_CACHE={kv}\nRTX_GPUS=2\nATTENTION_PLACEMENT=layers\n"),
+                Some(&missing_manifest), "off", true).unwrap();
+            run_check(k3_k6_dir.path(), &format!("MLA_KV_CACHE={kv}\nRTX_GPUS=1\n"),
+                Some(&missing_manifest), "off", true).unwrap();
+            run_check(k3_bf16_dir.path(), &format!("MLA_KV_CACHE={kv}\nRTX_GPUS=2\n"),
+                Some(&missing_manifest), "off", true).unwrap();
+        }
+    }
+
     /// run-family.sh's early record check: the settings-only plan, --speculator off, the
     /// record in --config.
     fn settings_only_kv_check(dir: &std::path::Path, config: serde_json::Value, launch: &str, refused: bool) {
@@ -2746,17 +3148,15 @@ mod tests {
 
     #[test]
     fn settings_only_plan_refuses_unserved_kimi_and_hy4_records_for_the_launcher_check() {
-        // run-family.sh checks a non-default integer Kimi / Hy4 / Hy4-flash record with the same
-        // call before --restart stops anything; served BF16/FP8 records pass.
+        // run-family.sh checks a non-default integer Hy4 / Hy4-flash record with the same
+        // call before --restart stops anything; served BF16/FP8 records pass (Kimi integer
+        // records now serve on qualified setups and are tested in check_kimi_record_*).
         let dir = tempfile::tempdir().unwrap();
         let hy4 = |model_type: &str| serde_json::json!({"model_type": model_type, "num_hidden_layers": 2,
             "mlp_layer_types": ["dense", "sparse"]});
-        let (kimi, hy4_lane, flash_lane) = (cuteafd_core::KIMI_K2_MLA_KV_SERVING, cuteafd_core::HY4_K2_MLA_KV_SERVING,
+        let (hy4_lane, flash_lane) = (cuteafd_core::HY4_K2_MLA_KV_SERVING,
             cuteafd_core::HY4_FLASH_K2_MLA_KV_SERVING);
         for (config, launch, refused) in [
-            (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=i8\n", !kimi),
-            (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=i4:i8\n", !kimi),
-            (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=fp8\nDRAFT_KV_CACHE=i8\n", !kimi),
             (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=fp8\n", false),
             (hy4("hy_v4_vl"), "MLA_KV_CACHE=i4\n", !hy4_lane),
             (hy4("hy_v4_vl"), "MLA_KV_CACHE=bf16\n", false),
@@ -2936,6 +3336,10 @@ mod tests {
                 let mut i8_req = args(model, 6, false);
                 resolve_family_config(&mut i8_req, family, &i8_cfg).unwrap();
                 assert_eq!(i8_req.kv.windowed_draft, Some(cuteafd_core::WindowedPlaneKvLayout::I8), "{family} i8");
+            } else if family == "kimi_k3" && cuteafd_core::KIMI_K2_MLA_KV_SERVING {
+                let mut i8_req = args(model, 6, false);
+                resolve_family_config(&mut i8_req, family, &i8_cfg).unwrap();
+                assert_eq!(i8_req.kv.kimi_mla_draft, MlaKvLayout::I8, "{family} i8");
             } else {
                 assert!(resolve_family_config(&mut args(model, 6, false), family, &i8_cfg).is_err(), "{family} i8");
             }

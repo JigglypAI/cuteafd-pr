@@ -118,6 +118,10 @@ def fake_resolved_settings(args, family, sparks):
         raw = precision["value"]
         precision["value"] = raw if isinstance(raw, bool) else raw in ("on", "true")
         result["draft_fp8"] = precision
+        if value("--mla-kv-cache", "fp8") != "fp8":
+            result["mla_kv_cache"] = {"value": value("--mla-kv-cache"), "provenance": "explicit"}
+        if value("--speculator", "off") != "off" and value("--draft-kv-cache", "fp8") != "fp8":
+            result["draft_kv_cache"] = {"value": value("--draft-kv-cache"), "provenance": "explicit"}
     if family == "qwen4":
         result["native_mtp_layers"] = {"value": int(value("--native-mtp-layers", config.get("SPECULATOR_DEPTH") or "3")), "provenance": "auto"}
     if family == "mimo_v2":

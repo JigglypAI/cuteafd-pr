@@ -75,6 +75,63 @@ pub enum DraftKv {
     Mla(MlaKvLayout),
 }
 
+/// Resolve Kimi's [`DraftKv`] from an actual resolved drafter snapshot's `config.json`, using
+/// [`cuteafd_core::resolve_active_mla_draft_kv`].
+///
+/// - Block dSpark snapshots refuse integer MLA `DRAFT_KV_CACHE` values
+///   ([`cuteafd_core::KvFormatError::MismatchedIntDraftKv`]) and return `Ok(DraftKv::Block)` for
+///   BF16/FP8.
+/// - MLA DFlash2 snapshots validate [`crate::formats::dflash::MlaDflashConfig`] and return
+///   `Ok(DraftKv::Mla(mla_draft_kv))`.
+/// - Checkpoints that are neither kind fail closed.
+pub fn resolve_draft_kv_from_snapshot(
+    drafter_snapshot: &std::path::Path,
+    mla_draft_kv: MlaKvLayout,
+) -> Result<DraftKv> {
+    let config_path = drafter_snapshot.join("config.json");
+    let raw: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&config_path).with_context(|| format!("reading {}", config_path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", config_path.display()))?;
+    if crate::families::glm5::draft_representation::is_dspark(&raw) {
+        cuteafd_core::resolve_active_mla_draft_kv(
+            "Kimi",
+            mla_draft_kv,
+            cuteafd_core::ResolvedMlaDrafter::NonMla {
+                kind: "block dSpark",
+                supported: "GQA planes (bf16, fp8)",
+            },
+        )?;
+        Ok(DraftKv::Block)
+    } else {
+        // Refuses a checkpoint that is neither block dSpark nor MLA DFlash2.
+        crate::formats::dflash::MlaDflashConfig::from_json(&raw)?;
+        let active = cuteafd_core::resolve_active_mla_draft_kv(
+            "Kimi",
+            mla_draft_kv,
+            cuteafd_core::ResolvedMlaDrafter::Mla,
+        )?
+        .expect("MLA drafter always yields Some");
+        Ok(DraftKv::Mla(active))
+    }
+}
+
+/// Launch geometry checked against the qualified Kimi integer-KV scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegerKvSetup {
+    /// Whether the checkpoint is Kimi K3.1 sparse DSA (`cfg.dsa.is_some()`).
+    pub is_k31: bool,
+    /// Whether the checkpoint uses a split/compact core (`core.has_split_core()`).
+    /// Inspected only for K3 dense (`!is_k31`); K3.1 `original` BF16 core is qualified.
+    pub has_split_core: bool,
+    /// Number of physical coordinator RTX GPUs (`1` or `2`).
+    pub gpus: usize,
+    /// Resolved attention placement (`resolve_attention(requested, gpus)`).
+    pub attention: crate::placement::AttentionPlacement,
+    /// Resolved decode/verify row budget (`DECODE_ROWS`).
+    pub decode_rows: usize,
+}
+
 /// What one launch stores. Made once, then planning, packing, module charges and loading all use
 /// this value, so they can't pick different programs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +156,72 @@ impl KvFormats {
     /// Whether the target or the MLA drafter stores an integer record.
     pub fn is_integer(self) -> bool {
         self.target.int().is_some() || matches!(self.draft, DraftKv::Mla(record) if record.int().is_some())
+    }
+
+    /// Names the selected integer KV format(s), e.g. `"MLA_KV_CACHE=i8"`, `"DRAFT_KV_CACHE=i8"`,
+    /// or `"MLA_KV_CACHE=i4, DRAFT_KV_CACHE=i8"`. Returns `None` for BF16/FP8-only launches.
+    pub fn integer_kv_label(self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.target.int().is_some() {
+            parts.push(format!("MLA_KV_CACHE={}", self.target));
+        }
+        if let DraftKv::Mla(record) = self.draft {
+            if record.int().is_some() {
+                parts.push(format!("DRAFT_KV_CACHE={record}"));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// Shared `DECODE_ROWS <= 64` cap check for Kimi integer KV (48 untested `_m128` programs).
+    /// Exposed separately so `serve-kimi` can surface the named integer-KV cap before generic
+    /// concurrency-demand errors, while keeping all refusal wording in one place.
+    pub fn require_qualified_decode_rows(self, decode_rows: usize) -> Result<()> {
+        let Some(kv) = self.integer_kv_label() else { return Ok(()); };
+        ensure!(
+            decode_rows <= 64,
+            "Kimi integer KV ({kv}) has not been tested with DECODE_ROWS={decode_rows} (max 64); \
+             use DECODE_ROWS=64 or fp8/bf16 KV"
+        );
+        Ok(())
+    }
+
+    /// Shared refusal contract for untested Kimi integer-KV setups.
+    ///
+    /// BF16 and FP8 launches are unaffected and return `Ok(())` immediately.
+    /// Called by launcher (`--resolve-settings-only`), `cuteafd plan`, `serve-kimi`, and `golden`
+    /// so every path enforces the exact same qualified scope and names both the refused setting
+    /// and the integer format.
+    pub fn require_qualified_setup(self, setup: IntegerKvSetup) -> Result<()> {
+        let Some(kv) = self.integer_kv_label() else { return Ok(()); };
+        // 1. DECODE_ROWS > 64 (48 untested _m128 integer-KV programs).
+        self.require_qualified_decode_rows(setup.decode_rows)?;
+        // 2. 2-RTX ATTENTION_PLACEMENT=heads or layers (24 untested m64/m4096 integer-KV programs).
+        if setup.gpus == 2 {
+            ensure!(
+                setup.attention == crate::placement::AttentionPlacement::Context,
+                "Kimi integer KV ({kv}) has not been tested on 2 RTX GPUs with ATTENTION_PLACEMENT={}; \
+                 use ATTENTION_PLACEMENT=auto or context, or fp8/bf16 KV",
+                setup.attention
+            );
+        }
+        // 3. K3 dense (non-K3.1) on 1 RTX (retired kimi-k3-min; 1-RTX integer KV is tested on K3.1 only).
+        if !setup.is_k31 && setup.gpus == 1 {
+            anyhow::bail!(
+                "Kimi integer KV ({kv}) has not been tested on 1 RTX GPU with Kimi K3 dense (RTX_GPUS=1); \
+                 use 2 RTX GPUs, Kimi K3.1, or fp8/bf16 KV"
+            );
+        }
+        // 4. K3 original BF16 core (has_split_core == false, e.g. Kimi-K3-EXL3-K2;
+        //    4 untested kimik3_mla_packed_rank_norm integer-KV programs).
+        if !setup.is_k31 && !setup.has_split_core {
+            anyhow::bail!(
+                "Kimi integer KV ({kv}) has not been tested with Kimi K3 original BF16 core \
+                 (has_split_core=false); use a Kimi K3 compact-core checkpoint (e.g. Core-K6), \
+                 Kimi K3.1, or fp8/bf16 KV"
+            );
+        }
+        Ok(())
     }
 
     /// This launch's own KV programs and their records: each kind's complete set, whatever the
@@ -409,5 +532,91 @@ mod tests {
                 > ProgramSet::from_manifest(&manifest, families).module_bytes(), "{families:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn require_qualified_setup_enforces_all_four_refusals_and_preserves_float_kv() {
+        use crate::placement::AttentionPlacement::{Context, Heads, Layers};
+        let k31_min = IntegerKvSetup { is_k31: true, has_split_core: true, gpus: 1, attention: Heads, decode_rows: 64 };
+        let k31_max = IntegerKvSetup { is_k31: true, has_split_core: false, gpus: 2, attention: Context, decode_rows: 64 };
+        let k3_max = IntegerKvSetup { is_k31: false, has_split_core: true, gpus: 2, attention: Context, decode_rows: 64 };
+        let refused_cases: [(&str, IntegerKvSetup, &str); 5] = [
+            ("decode_rows=128", IntegerKvSetup { decode_rows: 128, ..k31_max }, "DECODE_ROWS=128"),
+            ("2-rtx heads", IntegerKvSetup { attention: Heads, ..k31_max }, "ATTENTION_PLACEMENT=heads"),
+            ("2-rtx layers", IntegerKvSetup { attention: Layers, ..k3_max }, "ATTENTION_PLACEMENT=layers"),
+            ("1-rtx k3 dense", IntegerKvSetup { is_k31: false, has_split_core: true, gpus: 1, attention: Heads, decode_rows: 64 }, "RTX_GPUS=1"),
+            ("k3 original bf16 core", IntegerKvSetup { has_split_core: false, ..k3_max }, "original BF16 core"),
+        ];
+        // Every BF16/FP8-only launch passes all qualified and refused setups unchanged.
+        for formats in float_formats() {
+            assert!(formats.integer_kv_label().is_none(), "{formats:?}");
+            for setup in [k31_min, k31_max, k3_max] {
+                formats.require_qualified_setup(setup).unwrap();
+            }
+            for (name, setup, _) in &refused_cases {
+                formats.require_qualified_setup(*setup)
+                    .unwrap_or_else(|e| panic!("float {formats:?} should allow {name}: {e:#}"));
+            }
+        }
+        // Every integer launch (target i8/i8:i8/i4/i4:i8 and/or draft i8) allows the 3 qualified
+        // setups and refuses all 4 untested setups, naming both the setting and the integer format
+        // without claiming programs or formats are missing.
+        for formats in integer_formats() {
+            let label = formats.integer_kv_label().expect("integer kv label");
+            for (card, setup) in [("k31-mc-min", k31_min), ("k31-mc-max", k31_max), ("k3-max", k3_max)] {
+                formats.require_qualified_setup(setup)
+                    .unwrap_or_else(|e| panic!("{formats:?} should allow {card}: {e:#}"));
+            }
+            for (name, setup, setting_marker) in &refused_cases {
+                let err = format!("{:#}", formats.require_qualified_setup(*setup)
+                    .expect_err(&format!("{formats:?} must refuse {name}")));
+                assert!(err.contains("has not been tested"), "{formats:?} {name}: {err}");
+                assert!(err.contains(setting_marker), "{formats:?} {name}: missing {setting_marker} in {err}");
+                assert!(err.contains(&label), "{formats:?} {name}: missing {label} in {err}");
+                assert!(!err.contains("missing"), "{formats:?} {name}: must not say missing: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_draft_kv_from_snapshot_distinguishes_dspark_dflash2_and_unknown() {
+        let dspark = tempfile::tempdir().unwrap();
+        std::fs::write(dspark.path().join("config.json"), serde_json::json!({
+            "speculators_model_type": "dspark"
+        }).to_string()).unwrap();
+        assert_eq!(resolve_draft_kv_from_snapshot(dspark.path(), MlaKvLayout::Fp8).unwrap(), DraftKv::Block);
+        assert_eq!(resolve_draft_kv_from_snapshot(dspark.path(), MlaKvLayout::Bf16).unwrap(), DraftKv::Block);
+        let err = format!("{:#}", resolve_draft_kv_from_snapshot(dspark.path(), MlaKvLayout::I8).unwrap_err());
+        assert!(err.contains("block dSpark") && err.contains("DRAFT_KV_CACHE=i8"), "{err}");
+
+        let dflash = tempfile::tempdir().unwrap();
+        std::fs::write(dflash.path().join("config.json"), serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 7168, "intermediate_size": 14336,
+            "num_hidden_layers": 5, "num_attention_heads": 64, "num_key_value_heads": 64,
+            "q_lora_rank": 1536, "kv_lora_rank": 512, "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64, "v_head_dim": 128, "rms_norm_eps": 1e-5,
+            "vocab_size": 163840, "draft_vocab_size": 163840, "max_position_embeddings": 1048576,
+            "num_target_layers": 93,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "sliding_window": 4096, "use_sliding_window": true, "is_causal": false,
+            "mla_use_output_gate": false, "attention_bias": false, "hidden_act": "silu", "fc_norm": false,
+            "rope_parameters": {
+                "rope_type": "yarn", "rope_theta": 50000.0, "factor": 32.0,
+                "original_max_position_embeddings": 32768, "beta_fast": 32, "beta_slow": 1,
+                "mscale": 1.0, "mscale_all_dim": 1.0
+            },
+            "dflash_config": {
+                "attention_mode": "mla", "block_size": 8, "conv_kernel_size": 2, "conv_group_size": 16,
+                "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [0, 1], "mask_token_id": 163592
+            }
+        }).to_string()).unwrap();
+        for layout in [MlaKvLayout::Bf16, MlaKvLayout::Fp8, MlaKvLayout::I8] {
+            assert_eq!(resolve_draft_kv_from_snapshot(dflash.path(), layout).unwrap(), DraftKv::Mla(layout));
+        }
+
+        let unknown = tempfile::tempdir().unwrap();
+        std::fs::write(unknown.path().join("config.json"), "{}").unwrap();
+        assert!(resolve_draft_kv_from_snapshot(unknown.path(), MlaKvLayout::Fp8).is_err());
     }
 }

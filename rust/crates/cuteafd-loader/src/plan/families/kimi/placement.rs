@@ -93,6 +93,40 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     report.bytes_by_owner.insert("coordinator text weights".into(), embedding + head + residency.split + residency.replicated + mla_weights);
     report.bytes_by_owner.insert("routed expert weights".into(), experts);
     let slots = opts.resolved_state_slots("kimi_k3");
+    // The one choice of KV records: validate actual drafter config and the shared qualified
+    // integer-KV setup contract before manifest loading or context-program admission so untested
+    // setups and drafter/ring mismatches surface their named diagnostics first.
+    // When no drafter snapshot is present (drafter OFF), any supported DRAFT_KV_CACHE is ignored.
+    let formats = match (|| -> anyhow::Result<_> {
+        use crate::families::kimi_k3::records::{DraftKv, KvFormats, resolve_draft_kv_from_snapshot};
+        let draft = match opts.kimi_drafter_snapshot.as_deref() {
+            None => {
+                cuteafd_core::resolve_active_mla_draft_kv(
+                    "Kimi", opts.kimi_mla_draft_kv, cuteafd_core::ResolvedMlaDrafter::Absent)?;
+                DraftKv::Absent
+            }
+            Some(snapshot) => resolve_draft_kv_from_snapshot(snapshot, opts.kimi_mla_draft_kv)?,
+        };
+        KvFormats::new(opts.mla_kv, draft)
+    })() {
+        Ok(formats) => formats,
+        Err(error) => {
+            report.refuse_placement(format!("Kimi KV format refused: {error:#}"),
+                "Check MLA_KV_CACHE / DRAFT_KV_CACHE and the selected drafter checkpoint.");
+            return memory;
+        }
+    };
+    if let Err(error) = formats.require_qualified_setup(crate::families::kimi_k3::records::IntegerKvSetup {
+        is_k31: cfg.dsa.is_some(),
+        has_split_core: model.core.has_split_core(),
+        gpus,
+        attention,
+        decode_rows,
+    }) {
+        report.refuse_placement(format!("{error:#}"),
+            "Use a qualified Kimi integer KV setup (DECODE_ROWS<=64, 2-RTX auto/context attention, K3.1 or K3 compact core) or bf16/fp8 KV.");
+        return memory;
+    }
     let path = opts.workspace_manifest.as_deref().unwrap_or_else(||
         std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
     // Header-only diagnostics remain available without installed artifacts. An
@@ -107,6 +141,15 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         report.refuse_placement("Kimi explicit workspace manifest is missing".into(), "Supply the installed PROGRAMS.json.");
         return memory;
     } else { None };
+    if let Err(error) = match &manifest {
+        Some(manifest) => formats.require_installed(manifest),
+        None if formats.is_integer() => Err(anyhow::anyhow!("Kimi integer KV records need the installed PROGRAMS.json")),
+        None => Ok(()),
+    } {
+        report.refuse_placement(format!("Kimi KV programs refused: {error:#}"),
+            "Use a build that exports these records' Kimi programs, or BF16 or FP8 KV records.");
+        return memory;
+    }
     let context_layout = if context_split {
         let layout = (|| -> anyhow::Result<_> {
             let manifest = manifest.as_ref().context("Kimi context requires PROGRAMS.json")?;
@@ -164,34 +207,6 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             .into_iter().map(|layout| layout.with_final_attn_res(cfg, final_tap)).collect::<anyhow::Result<Vec<_>>>()) {
         Ok(value) => value, Err(error) => {
             report.refuse_placement(format!("Kimi packed global inventory refused: {error:#}"), "Check checkpoint global geometry."); return memory;
-        }
-    };
-    // The one choice of KV records: the drafter's checkpoint (read above) says which kind it is.
-    let formats = match (|| -> anyhow::Result<_> {
-        use crate::families::kimi_k3::records::{DraftKv, KvFormats};
-        let draft = match &opts.kimi_drafter_snapshot {
-            None => DraftKv::Absent,
-            Some(snapshot) => {
-                let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
-                if crate::families::glm5::draft_representation::is_dspark(&raw) { DraftKv::Block } else {
-                    // Refuses a checkpoint that is neither kind.
-                    crate::formats::dflash::MlaDflashConfig::from_json(&raw)?;
-                    DraftKv::Mla(opts.kimi_mla_draft_kv)
-                }
-            }
-        };
-        let formats = KvFormats::new(opts.mla_kv, draft)?;
-        match &manifest {
-            Some(manifest) => formats.require_installed(manifest)?,
-            None => anyhow::ensure!(!formats.is_integer(), "Kimi integer KV records need the installed PROGRAMS.json"),
-        }
-        Ok(formats)
-    })() {
-        Ok(formats) => formats,
-        Err(error) => {
-            report.refuse_placement(format!("Kimi KV programs refused: {error:#}"),
-                "Use a build that exports these records' Kimi programs, or BF16 or FP8 KV records.");
-            return memory;
         }
     };
     for gpu in 0..gpus as u8 {
@@ -325,9 +340,11 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             anyhow::ensure!(!opts.tp2_dflash,
                 "block dSpark uses physical GQA head splits, not TP2_DFLASH");
             // Its rings are GQA planes (`draft_kv_cache`); an integer DRAFT_KV_CACHE names MLA records.
-            anyhow::ensure!(opts.kimi_mla_draft_kv.int().is_none(),
-                "Kimi block dSpark rings are GQA planes (bf16, fp8): DRAFT_KV_CACHE={} names MLA drafter records",
-                opts.kimi_mla_draft_kv);
+            cuteafd_core::resolve_active_mla_draft_kv(
+                "Kimi",
+                opts.kimi_mla_draft_kv,
+                cuteafd_core::ResolvedMlaDrafter::NonMla { kind: "block dSpark", supported: "GQA planes (bf16, fp8)" },
+            )?;
             let representation=if opts.kimi_draft_fp8 { GlmDraftRepresentation::Fp8Only }
                 else { GlmDraftRepresentation::Bf16Only };
             if gpus==2 && opts.draft_context_window==0 && crate::formats::block_dspark::BlockDsparkConfig::from_json(&raw)?.window.is_some() {

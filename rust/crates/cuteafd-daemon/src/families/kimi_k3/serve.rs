@@ -125,12 +125,67 @@ impl ServeArgs {
         ensure!(self.max_context.is_none_or(|context| context == 0 || (1..=COMPILED_CONTEXT).contains(&context)),
             "Kimi context exceeds the compiled 1M extent");
         self.prefill()?;
+        // Surface the named integer-KV DECODE_ROWS cap before generic concurrency-demand checks.
+        if let Some(rows) = self.decode_rows.as_option().filter(|&rows| rows > 64) {
+            let formats = self.resolved_kv_formats()?;
+            formats.require_qualified_decode_rows(usize::try_from(rows)?)?;
+        }
         self.resolved_decode_rows()?;
         ensure!(self.prefix.prefix_partial == crate::shared::prefix::Toggle::Off,
             "Kimi serving requires exact prefix frontiers");
         ensure!(matches!(self.token_io.embed_placement, crate::shared::token_io::EmbedPlacement::Gpu),
             "Kimi serving admits GPU token embeddings only");
         Ok(())
+    }
+
+    fn resolved_kv_formats(&self) -> Result<cuteafd_loader::families::kimi_k3::records::KvFormats> {
+        use cuteafd_core::{MlaKvFormat, MlaKvLayout, PhysicalKvLayout, ResolvedMlaDrafter, resolve_active_mla_draft_kv};
+        use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
+        if self.draft.is_some() {
+            super::kv_programs::formats(self.kv_cache, self.draft_options().as_ref())
+        } else {
+            // Drafter OFF (no --draft): accept and ignore any supported DRAFT_KV_CACHE.
+            let draft_mla = MlaKvLayout::resolve(MlaKvFormat::content(self.draft_kv_cache))?;
+            resolve_active_mla_draft_kv("Kimi", draft_mla, ResolvedMlaDrafter::Absent)?;
+            KvFormats::new(self.kv_cache, DraftKv::Absent)
+        }
+    }
+
+    /// Enforce the shared Kimi integer-KV qualified-setup contract before loading native
+    /// libraries or weights. BF16 and FP8 launches are unaffected, and when `--draft` is omitted
+    /// a supported `--draft-kv-cache` (including `i8`) is accepted and ignored.
+    pub(crate) fn validate_integer_kv(
+        &self,
+        checkpoint: &cuteafd_loader::plan::Checkpoint,
+        cfg: &cuteafd_loader::families::kimi_k3::config::KimiK3Config,
+    ) -> Result<()> {
+        use cuteafd_loader::families::kimi_k3::records::IntegerKvSetup;
+        let formats = self.resolved_kv_formats()?;
+        if !formats.is_integer() { return Ok(()); }
+        let gpus = 1 + usize::from(self.split_device.is_some());
+        let requested = cuteafd_loader::placement::attention::parse(&self.attention_placement)
+            .map_err(anyhow::Error::msg)?;
+        let attention = cuteafd_loader::families::kimi_k3::resolve_attention(requested, gpus);
+        let decode_rows = match self.decode_rows.as_option() {
+            Some(rows) if rows > 64 => usize::try_from(rows)?,
+            _ => self.resolved_decode_rows()?,
+        };
+        let has_split_core = if cfg.dsa.is_some() {
+            true
+        } else if !checkpoint.tensors.is_empty() {
+            cuteafd_loader::plan::families::kimi::core_inventory(checkpoint)?.has_split_core()
+        } else if let Some(view) = checkpoint.view.as_ref() {
+            cuteafd_loader::families::kimi_k3::core::CoreInventory::view_has_split_core(view)?
+        } else {
+            false
+        };
+        formats.require_qualified_setup(IntegerKvSetup {
+            is_k31: cfg.dsa.is_some(),
+            has_split_core,
+            gpus,
+            attention,
+            decode_rows,
+        })
     }
 }
 
@@ -200,6 +255,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator_view(&view, false, false)?;
             let cfg = cuteafd_loader::families::kimi_k3::config::KimiK3Config::from_hf(&checkpoint.config)?;
             cfg.release_geometry()?;
+            worker_args.validate_integer_kv(&checkpoint, &cfg)?;
             cuteafd_bench::context::set_family(cfg.family_id());
             let view = checkpoint.view.as_ref()
                 .context("Kimi serving requires the immutable selected checkpoint view")?;
@@ -472,7 +528,7 @@ mod tests {
             assert!(args(&argv)?.validate().is_err());
         }
         assert!(args(&["--prefill-lanes", "3"]).is_err(), "removed alias stays removed");
-        assert!(args(&["--mla-kv-cache", "i4"]).is_err(), "Kimi MLA supports only BF16/FP8 records");
+        assert_eq!(args(&["--mla-kv-cache", "i4"])?.kv_cache, cuteafd_core::MlaKvLayout::I4);
         Ok(())
     }
 
@@ -490,7 +546,16 @@ mod tests {
         assert_eq!(args(&["--peers", peers, "--mla-kv-cache", "bf16"])?.kv_cache, cuteafd_core::MlaKvLayout::Bf16);
         assert_eq!(args(&["--peers", peers, "--mla-kv-cache", "fp8"])?.kv_cache, cuteafd_core::MlaKvLayout::Fp8);
         assert_eq!(args(&["--peers", peers, "--mla-kv-cache", "fp8:bf16"])?.kv_cache, cuteafd_core::MlaKvLayout::Fp8);
-        for value in ["int8", "i8", "i4", "fp8:i8", "fp8:fp8"] {
+        for (value, layout) in [
+            ("i8", cuteafd_core::MlaKvLayout::I8),
+            ("i8:bf16", cuteafd_core::MlaKvLayout::I8),
+            ("i8:i8", cuteafd_core::MlaKvLayout::I8RopeI8),
+            ("i4", cuteafd_core::MlaKvLayout::I4),
+            ("i4:i8", cuteafd_core::MlaKvLayout::I4RopeI8),
+        ] {
+            assert_eq!(args(&["--peers", peers, "--mla-kv-cache", value])?.kv_cache, layout, "{value}");
+        }
+        for value in ["int8", "fp8:i8", "fp8:fp8"] {
             assert!(args(&["--peers", peers, "--mla-kv-cache", value]).is_err(), "{value}");
         }
         assert!(args(&["--peers", peers, "--draft-kv-cache", "fp8:fp8"]).is_err());
@@ -533,6 +598,187 @@ mod tests {
         assert_eq!(args(&["--peers", peers, "--decode-rows", "128"])?.resolved_decode_rows()?, 128);
         assert_eq!(args(&["--peers", peers, "--split-device", "1", "--decode-rows", "128"])?.resolved_decode_rows()?, 128);
         assert!(args(&["--peers", peers, "--decode-rows", "129"])?.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_serve_kimi_enforces_shared_integer_kv_refusals_and_preserves_float_kv() -> Result<()> {
+        use cuteafd_loader::families::kimi_k3::config::KimiK3Config;
+        use cuteafd_loader::plan::{checkpoint::{CheckpointView, CoreView}, Checkpoint};
+
+        let k3_bf16_dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_kimi_snapshot(k3_bf16_dir.path(), false);
+        let k3_bf16_view = CheckpointView::select(k3_bf16_dir.path(), CoreView::Original)?;
+        let k3_bf16_cp = Checkpoint::coordinator_view(&k3_bf16_view, false, false)?;
+        let k3_cfg = KimiK3Config::from_hf(&k3_bf16_cp.config)?;
+
+        let k3_k6_dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_kimi_core_snapshot(k3_k6_dir.path(), false);
+        let k3_k6_view = CheckpointView::select(k3_k6_dir.path(), CoreView::Original)?;
+        let k3_k6_cp = Checkpoint::coordinator_view(&k3_k6_view, false, false)?;
+
+        let k31_dir = tempfile::tempdir()?;
+        let mut k31_json = cuteafd_loader::plan::testing::kimi_k3_config();
+        k31_json["model_type"] = serde_json::json!("kimi_k31");
+        k31_json["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
+        let full_layers = k31_json["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
+        k31_json["text_config"]["dsa_config"] = serde_json::json!({
+            "dsa_layers": full_layers,
+            "index_num_heads": 64,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "index_rope_dim": 0,
+            "index_k_norm_type": "layernorm",
+            "index_topk_freq": 1,
+            "index_skip_topk_offset": 1,
+        });
+        std::fs::write(k31_dir.path().join("config.json"), serde_json::to_vec(&k31_json)?)?;
+        let k31_view = CheckpointView::select(k31_dir.path(), CoreView::Original)?;
+        let k31_cp = Checkpoint { view: Some(k31_view), snapshot: k31_dir.path().to_path_buf(),
+            config: k31_json, quantize_config: None, weight_map: Default::default(),
+            tensors: vec![], missing_shards: vec![], shard_bytes: 0 };
+        let k31_cfg = KimiK3Config::from_hf(&k31_cp.config)?;
+
+        // Minimal DFlash2 drafter config directory for testing --draft + --draft-kv-cache i8.
+        let dflash_dir = tempfile::tempdir()?;
+        std::fs::write(dflash_dir.path().join("config.json"), serde_json::to_vec(&serde_json::json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 7168,
+            "intermediate_size": 14336,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 64,
+            "q_lora_rank": 1536,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 163840,
+            "draft_vocab_size": 163840,
+            "max_position_embeddings": 1048576,
+            "num_target_layers": 93,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "sliding_window": 4096,
+            "use_sliding_window": true,
+            "is_causal": false,
+            "mla_use_output_gate": false,
+            "attention_bias": false,
+            "hidden_act": "silu",
+            "fc_norm": false,
+            "rope_parameters": {
+                "rope_type": "yarn", "rope_theta": 50000.0, "factor": 32.0,
+                "original_max_position_embeddings": 32768, "beta_fast": 32, "beta_slow": 1,
+                "mscale": 1.0, "mscale_all_dim": 1.0
+            },
+            "dflash_config": {
+                "attention_mode": "mla",
+                "block_size": 8,
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "target_layer_ids": [0, 1],
+                "mask_token_id": 163592
+            }
+        }))?)?;
+        let dflash_path = dflash_dir.path().to_str().unwrap();
+        let dspark_dir = tempfile::tempdir()?;
+        std::fs::write(dspark_dir.path().join("config.json"), serde_json::json!({
+            "speculators_model_type": "dspark"
+        }).to_string())?;
+        let dspark_path = dspark_dir.path().to_str().unwrap();
+
+        let peers = "127.0.0.1:1,127.0.0.1:2,127.0.0.1:3,127.0.0.1:4,127.0.0.1:5,127.0.0.1:6";
+
+        // Qualified integer setups pass across all 4 target formats, draft i8, and draft_fp8 true|false.
+        for kv in ["i8", "i8:i8", "i4", "i4:i8"] {
+            args(&["--peers", peers, "--mla-kv-cache", kv])?.validate_integer_kv(&k31_cp, &k31_cfg)?;
+            args(&["--peers", peers, "--split-device", "1", "--mla-kv-cache", kv])?.validate_integer_kv(&k31_cp, &k31_cfg)?;
+            args(&["--peers", peers, "--split-device", "1", "--attention-placement", "context", "--mla-kv-cache", kv])?
+                .validate_integer_kv(&k3_k6_cp, &k3_cfg)?;
+            for draft_fp8 in ["true", "false"] {
+                args(&["--peers", peers, "--split-device", "1", "--mla-kv-cache", kv,
+                    "--draft", dflash_path, "--draft-kv-cache", "i8", "--draft-fp8", draft_fp8])?
+                    .validate_integer_kv(&k3_k6_cp, &k3_cfg)?;
+            }
+        }
+        // fp8 target + i8 draft passes on qualified setup with active DFlash2 drafter.
+        args(&["--peers", peers, "--split-device", "1", "--mla-kv-cache", "fp8",
+            "--draft", dflash_path, "--draft-kv-cache", "i8"])?.validate_integer_kv(&k3_k6_cp, &k3_cfg)?;
+
+        // No --draft (drafter OFF): supported --draft-kv-cache i8 is accepted and ignored on all setups.
+        let no_draft_i8 = args(&["--peers", peers, "--split-device", "1", "--decode-rows", "128",
+            "--mla-kv-cache", "fp8", "--draft-kv-cache", "i8"])?;
+        no_draft_i8.validate()?;
+        no_draft_i8.validate_integer_kv(&k3_bf16_cp, &k3_cfg)?;
+        // Block dSpark snapshot with --draft-kv-cache i8 refuses mismatched ring format.
+        let err = format!("{:#}", args(&["--peers", peers, "--split-device", "1",
+            "--mla-kv-cache", "fp8", "--draft", dspark_path, "--draft-kv-cache", "i8"])?
+            .validate_integer_kv(&k3_k6_cp, &k3_cfg).unwrap_err());
+        assert!(err.contains("block dSpark") && err.contains("DRAFT_KV_CACHE=i8"), "{err}");
+
+        // [NIT 1] --max-sequences 1 --decode-rows 128 --mla-kv-cache i8 surfaces the named integer
+        // cap in validate() before generic concurrency-demand checks.
+        let err = format!("{:#}", args(&["--peers", peers, "--split-device", "1",
+            "--max-sequences", "1", "--decode-rows", "128", "--mla-kv-cache", "i8"])?
+            .validate().unwrap_err());
+        assert!(err.contains("has not been tested") && err.contains("DECODE_ROWS=128")
+            && err.contains("MLA_KV_CACHE=i8"), "{err}");
+
+        // All 4 refusals on target integer formats AND on fp8 target + active DFlash2 i8 draft.
+        let kv_vectors: Vec<(Vec<&str>, &str)> = vec![
+            (vec!["--mla-kv-cache", "i8"], "MLA_KV_CACHE=i8"),
+            (vec!["--mla-kv-cache", "i8:i8"], "MLA_KV_CACHE=i8:i8"),
+            (vec!["--mla-kv-cache", "i4"], "MLA_KV_CACHE=i4"),
+            (vec!["--mla-kv-cache", "i4:i8"], "MLA_KV_CACHE=i4:i8"),
+            (vec!["--mla-kv-cache", "fp8", "--draft", dflash_path, "--draft-kv-cache", "i8"], "DRAFT_KV_CACHE=i8"),
+        ];
+        for (kv_flags, marker) in &kv_vectors {
+            let mut argv = vec!["--peers", peers, "--split-device", "1", "--decode-rows", "128"];
+            argv.extend_from_slice(kv_flags);
+            let err = format!("{:#}", args(&argv)?.validate_integer_kv(&k31_cp, &k31_cfg).unwrap_err());
+            assert!(err.contains("has not been tested") && err.contains("DECODE_ROWS=128") && err.contains(marker), "{err}");
+
+            for placement in ["heads", "layers"] {
+                let mut argv = vec!["--peers", peers, "--split-device", "1", "--attention-placement", placement];
+                argv.extend_from_slice(kv_flags);
+                let err = format!("{:#}", args(&argv)?.validate_integer_kv(&k31_cp, &k31_cfg).unwrap_err());
+                assert!(err.contains("has not been tested")
+                    && err.contains(&format!("ATTENTION_PLACEMENT={placement}")) && err.contains(marker), "{err}");
+            }
+
+            let mut argv = vec!["--peers", peers];
+            argv.extend_from_slice(kv_flags);
+            let err = format!("{:#}", args(&argv)?.validate_integer_kv(&k3_k6_cp, &k3_cfg).unwrap_err());
+            assert!(err.contains("has not been tested") && err.contains("RTX_GPUS=1") && err.contains(marker), "{err}");
+
+            let mut argv = vec!["--peers", peers, "--split-device", "1"];
+            argv.extend_from_slice(kv_flags);
+            let err = format!("{:#}", args(&argv)?.validate_integer_kv(&k3_bf16_cp, &k3_cfg).unwrap_err());
+            assert!(err.contains("has not been tested") && err.contains("original BF16 core") && err.contains(marker), "{err}");
+        }
+
+        // Verify env-var channels (`CUTEAFD_ATTENTION_PLACEMENT`, `CUTEAFD_CORE_VIEW`) bind to
+        // the exact fields checked by `validate_integer_kv`, so env vars cannot bypass refusals.
+        let cmd = <crate::cli::Cli as clap::CommandFactory>::command();
+        let serve_cmd = cmd.find_subcommand("serve-kimi").expect("serve-kimi subcommand");
+        assert_eq!(serve_cmd.get_arguments().find(|a| a.get_id() == "attention_placement")
+            .and_then(|a| a.get_env()).and_then(|s| s.to_str()), Some("CUTEAFD_ATTENTION_PLACEMENT"));
+        assert_eq!(serve_cmd.get_arguments().find(|a| a.get_id() == "core_view")
+            .and_then(|a| a.get_env()).and_then(|s| s.to_str()), Some("CUTEAFD_CORE_VIEW"));
+
+        // Float KV (fp8 and bf16) allows all 4 setups cleanly.
+        for kv in ["fp8", "bf16"] {
+            args(&["--peers", peers, "--split-device", "1", "--decode-rows", "128", "--mla-kv-cache", kv])?
+                .validate_integer_kv(&k31_cp, &k31_cfg)?;
+            for placement in ["heads", "layers"] {
+                args(&["--peers", peers, "--split-device", "1", "--attention-placement", placement, "--mla-kv-cache", kv])?
+                    .validate_integer_kv(&k31_cp, &k31_cfg)?;
+            }
+            args(&["--peers", peers, "--mla-kv-cache", kv])?.validate_integer_kv(&k3_k6_cp, &k3_cfg)?;
+            args(&["--peers", peers, "--split-device", "1", "--mla-kv-cache", kv])?.validate_integer_kv(&k3_bf16_cp, &k3_cfg)?;
+        }
         Ok(())
     }
 }

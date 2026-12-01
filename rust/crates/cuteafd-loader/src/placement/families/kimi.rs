@@ -1805,4 +1805,72 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Real 3 MiB unequal-GPU difference (the exact totals two RTX PRO 6000 cards in one host
+    /// reported in #68, plus a wider gap): `KimiRecipe` plans both `layers` (even and odd MLA
+    /// counts) and `context` cleanly across every MLA KV record without a page-domain error.
+    #[test]
+    fn unequal_gpus_plan_kimi_layers_and_context_cleanly() -> anyhow::Result<()> {
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        let (first, second) = (101_396_774_912u64, 101_393_629_184u64);
+        assert_eq!(first - second, 3 << 20);
+        for kv in MlaKvLayout::ALL.iter().copied() {
+            let record_bytes = kv.record_bytes() as u64;
+            for placement in [AttentionPlacement::Layers, AttentionPlacement::Context] {
+                for mla_layers in [23usize, 24] {
+                    for totals in [[first, second], [second, first], [96 << 30, 80 << 30], [80 << 30, 96 << 30]] {
+                        let label = format!("{kv} {placement} layers={mla_layers} totals={totals:?}");
+                        let mut r = recipe();
+                        r.gpus = 2;
+                        r.hop_spec.terminal = crate::placement::TerminalHome::Replicated;
+                        r.placement = placement;
+                        r.context = 262_144;
+                        r.maximum_pages = 2_097_152 / PAGE_ROWS;
+                        let mode = if placement == AttentionPlacement::Context {
+                            LayerMode::ContextSplit
+                        } else {
+                            LayerMode::Whole { gpu: 0, ffn: FfnMode::Split }
+                        };
+                        r.attention = vec![mode; mla_layers];
+                        r.layer_attention = vec![ModeBytes { whole: 512 << 20, split: [256 << 20; 2] }; mla_layers];
+                        let page_per_layer = PAGE_ROWS * record_bytes;
+                        if placement == AttentionPlacement::Context {
+                            r.records_per_page = vec![page_per_layer * mla_layers as u64 / 2; 2];
+                            r.records_by_layer = vec![[page_per_layer / 2, page_per_layer / 2]; mla_layers];
+                        } else {
+                            r.records_per_page = vec![page_per_layer; 2];
+                            r.records_by_layer = vec![[page_per_layer, 0]; mla_layers];
+                        }
+                        r.experts = None;
+                        r.arenas = vec![Arena { count: 0, peak: vec![0; 2], resident: vec![0; 2], weights: vec![0; 2] }];
+                        r.fixed = (0..2u8).map(|rank| FixedOwner {
+                            rank, category: Category::Runtime, group: "kimi fixed".into(),
+                            bytes: 32 << 30, weights: 16 << 30, lifetime: Lifetime::RESIDENT, basis: Basis::Exact,
+                        }).collect();
+                        let mut pool_facts = crate::placement::PoolFacts::new(r.context, None, PAGE_ROWS);
+                        pool_facts.memory = vec![crate::placement::PoolMemory {
+                            available_bytes: totals[0] + totals[1],
+                            bytes_per_unit: mla_layers as u64 * page_per_layer,
+                        }];
+                        r.pool = crate::placement::prepare_pool(pool_facts)?;
+                        r.maximum_pages = r.pool.maximum_tokens().div_ceil(PAGE_ROWS);
+                        toy_weight_owners(&mut r);
+                        let req = request(r.context, None, crate::placement::Onboard::Auto,
+                            r.prefill, Operation::Serving, ResidentWeights(u64::MAX), SparkReplyFormats::default());
+                        let gpu_budgets = budgets(&[(totals[0], totals[0]), (totals[1], totals[1])], 2 << 30, &[0; 2], &[])?;
+                        let admitted = r.admit(req, gpu_budgets)
+                            .map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
+                        assert!(admitted.placement.pool_tokens >= r.context, "{label}: pool {}", admitted.placement.pool_tokens);
+                        assert_eq!(admitted.placement.layers.len(), mla_layers, "{label}");
+                        if placement == AttentionPlacement::Context {
+                            assert!(admitted.placement.layers.iter().all(|l| l.mode == LayerMode::ContextSplit), "{label}");
+                        } else {
+                            assert!(admitted.placement.layers.iter().all(|l| matches!(l.mode, LayerMode::Whole { .. })), "{label}");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

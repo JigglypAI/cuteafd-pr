@@ -1782,14 +1782,17 @@ release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_
 # (the settings-only plan, the records in --config, --speculator off) now, before --restart
 # stops any service; a refusal names the kernels and stops nothing.
 release_kv_record_check() {
-  local dir config rc=0
+  local dir config rc=0 speculator_arg="${RELEASE_KV_CHECK_SPECULATOR:-off}"
+  local -a extra_args=()
+  [[ -z "${RELEASE_KV_CHECK_DRAFTER_SNAPSHOT:-}" ]] || extra_args+=(--drafter-snapshot "$RELEASE_KV_CHECK_DRAFTER_SNAPSHOT")
   dir="$(cuteafd_cache_root)/run-config"
   mkdir -p "$dir"
   config="$(mktemp "$dir/kv-check-XXXXXX.config")"
   printf '%s\n' "$@" >"$config"
   docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
     -v "$config:/run/cuteafd-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" --resolve-settings-only --speculator off --config /run/cuteafd-kv-check.config \
+    --checkpoint-model-id "$model" --resolve-settings-only --speculator "$speculator_arg" \
+    ${extra_args[@]+"${extra_args[@]}"} --config /run/cuteafd-kv-check.config \
     >/dev/null || rc=$?
   rm -f "$config"
   ((rc == 0)) || release_die "$*: refused by the plan above; nothing was stopped"
@@ -1799,15 +1802,11 @@ if [[ "$family" == kimi_k3 ]]; then
   [[ "$split" != off ]] || kimi_rtx=1
   release_kv_cache kv_cache MLA_KV_CACHE
   release_kv_cache kimi_draft_kv DRAFT_KV_CACHE
-  # Kimi serves BF16/FP8 records: an integer target record or MLA DFlash2 ring is checked by
-  # the plan's resolver (refused until cuteafd_core::KIMI_K2_MLA_KV_SERVING), so the plan and
-  # serve flags below, which parse BF16/FP8 only, only ever see served values.
-  if [[ "$kv_cache" != fp8 && "$kv_cache" != bf16 ]] || [[ "$kimi_draft_kv" != fp8 && "$kimi_draft_kv" != bf16 ]]; then
-    release_kv_record_check "MLA_KV_CACHE=$kv_cache" "DRAFT_KV_CACHE=$kimi_draft_kv"
-  fi
   kimi_defaults="$(docker run --rm --network none -e "HF_HOME=$container_hf_home" \
     "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" --rtx "$kimi_rtx" --core-view "$core_view" --mla-kv-cache "$kv_cache" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}" --resolve-settings-only)" || exit 2
+    --checkpoint-model-id "$model" --rtx "$kimi_rtx" --core-view "$core_view" --attention-placement "$attention_placement" \
+    --mla-kv-cache "$kv_cache" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}" --resolve-settings-only)" \
+    || release_die "Kimi launch settings refused by the plan above; nothing was stopped"
   speculator="$(jq -er '.speculator' <<<"$kimi_defaults")"
   if [[ "$speculator" == dspark ]]; then default_drafter="$(jq -er '.default_drafter' <<<"$kimi_defaults")"; fi
 fi
@@ -1982,6 +1981,28 @@ draft_length="$(get DRAFT_LENGTH)"
 if [[ -n "$draft_length" ]]; then
   [[ "$draft_length" =~ ^[1-9][0-9]*$ ]] || release_die "DRAFT_LENGTH must be a positive integer"
   draft_args+=(--draft-length "$draft_length")
+fi
+if [[ "$family" == kimi_k3 ]]; then
+  # Kimi serves BF16/FP8 records unconditionally, and opt-in integer records (i8, i8:i8,
+  # i4, i4:i8; active MLA DFlash2 i8) on qualified setups. Check against the FINAL resolved
+  # speculator and actual resolved drafter snapshot (including SPECULATOR_MODEL_ID overrides)
+  # before --restart stops any service. When speculator=off, a supported DRAFT_KV_CACHE is
+  # ignored (matching Muse).
+  if [[ "$kv_cache" != fp8 && "$kv_cache" != bf16 ]] || [[ "$speculator" != off && "$kimi_draft_kv" != fp8 && "$kimi_draft_kv" != bf16 ]]; then
+    kimi_kv_check=(
+      "MLA_KV_CACHE=$kv_cache"
+      "DRAFT_KV_CACHE=$kimi_draft_kv"
+      "RTX_GPUS=$kimi_rtx"
+      "CORE_VIEW=$core_view"
+      "ATTENTION_PLACEMENT=$attention_placement"
+    )
+    [[ -z "$decode_rows" ]] || kimi_kv_check+=("DECODE_ROWS=$decode_rows")
+    [[ -z "$(get CONCURRENCY)" ]] || kimi_kv_check+=("CONCURRENCY=$(get CONCURRENCY)")
+    [[ -z "$draft_length" ]] || kimi_kv_check+=("DRAFT_LENGTH=$draft_length")
+    RELEASE_KV_CHECK_SPECULATOR="$speculator" \
+      RELEASE_KV_CHECK_DRAFTER_SNAPSHOT="${draft_snapshot:-}" \
+      release_kv_record_check "${kimi_kv_check[@]}"
+  fi
 fi
 shared_draft_policy_args
 draft_args+=("${draft_policy_args[@]}")
@@ -2564,7 +2585,6 @@ audio_encoder_hash=""
   fi
   if [[ "$family" == kimi_k3 && ( "$speculator" == dflash2 || "$speculator" == dspark ) ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
-    plan_draft_args+=(--draft-kv-cache "$kimi_draft_kv")
   fi
   if [[ "$family:$speculator" == muse_spark:dflash2 || "$family:$speculator" == inkling2_mini:dflash2 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
@@ -2624,6 +2644,9 @@ audio_encoder_hash=""
   [[ "$family" != glm5_flash || -z "${prefix_marks:-}" ]] || plan_draft_args+=(--prefix-marks "$prefix_marks")
   if [[ "$family" == kimi_k3 ]]; then
     plan_draft_args+=(--mla-kv-cache "$kv_cache")
+    if [[ "$speculator" == dflash2 || "$speculator" == dspark ]]; then
+      plan_draft_args+=(--draft-kv-cache "$kimi_draft_kv")
+    fi
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
@@ -2814,8 +2837,22 @@ audio_encoder_hash=""
     family_args+=(--mtp "$(jq -er '.resolved_settings.native_mtp_layers.value' <<<"$deployment_json")")
   fi
   coordinator_weight_budget_gib="$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")"
-  if [[ "$family" == kimi_k3 && ( "$speculator" == dflash2 || "$speculator" == dspark ) ]]; then
-    draft_args+=(--draft-fp8 "$(jq -er '.resolved_settings.draft_fp8.value | tostring' <<<"$deployment_json")")
+  if [[ "$family" == kimi_k3 ]]; then
+    # Serve stores the records the plan sized, and only those (default fp8 plans name none;
+    # SPECULATOR=off sizes no drafter ring and ignores any supported DRAFT_KV_CACHE).
+    planned_mla_kv="$(jq -r '.resolved_settings.mla_kv_cache.value // "fp8"' <<<"$deployment_json")"
+    [[ "$planned_mla_kv" == "$kv_cache" ]] ||
+      release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$kv_cache"
+    if [[ "$speculator" == dflash2 || "$speculator" == dspark ]]; then
+      planned_draft_kv="$(jq -r '.resolved_settings.draft_kv_cache.value // "fp8"' <<<"$deployment_json")"
+      [[ "$planned_draft_kv" == "$kimi_draft_kv" ]] ||
+        release_die "the deployment plan sizes $planned_draft_kv drafter KV records, not DRAFT_KV_CACHE=$kimi_draft_kv"
+      draft_args+=(--draft-fp8 "$(jq -er '.resolved_settings.draft_fp8.value | tostring' <<<"$deployment_json")")
+    else
+      planned_draft_kv="$(jq -r '.resolved_settings.draft_kv_cache.value // ""' <<<"$deployment_json")"
+      [[ -z "$planned_draft_kv" ]] ||
+        release_die "the deployment plan sizes $planned_draft_kv drafter KV records with SPECULATOR=off"
+    fi
   fi
   if [[ "$family:$speculator" == mimo_v2:dflash2 ]]; then
     draft_args+=(--draft-fp8 "$(jq -er '.resolved_settings.draft_fp8.value | tostring' <<<"$deployment_json")")

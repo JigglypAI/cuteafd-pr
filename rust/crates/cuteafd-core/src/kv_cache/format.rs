@@ -100,7 +100,62 @@ pub enum KvFormatError {
     /// A record gated behind an unfinished K3/K4 serving phase (e.g. P3-D).
     #[error("{family} {key}={choice} needs K3/K4 integrated serving (#2942 {phase}); this build keeps its qualified records")]
     NeedsK3Serving { family: String, key: &'static str, choice: String, phase: &'static str },
+    /// An integer MLA `DRAFT_KV_CACHE` requested for a resolved drafter whose rings are not MLA
+    /// (for example Kimi block dSpark GQA planes).
+    #[error("{family} {actual_drafter} rings are {supported}: DRAFT_KV_CACHE={choice} names MLA drafter records")]
+    MismatchedIntDraftKv {
+        family: String,
+        actual_drafter: String,
+        choice: String,
+        supported: &'static str,
+    },
+}
 
+/// Final resolved drafter state for MLA families (Kimi, Hy4, Hy4-flash, GLM 5.3 / ML4) when
+/// resolving whether `DRAFT_KV_CACHE` is active and compatible with the selected drafter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedMlaDrafter<'a> {
+    /// Final resolved drafter is off (no drafter loaded or allocated).
+    Absent,
+    /// Active MLA drafter (e.g. Kimi MLA DFlash2, ML4 `mtp_dspark`, Hy4 DFly2) whose ring stores
+    /// an [`MlaKvLayout`].
+    Mla,
+    /// Active non-MLA drafter (e.g. Kimi block dSpark, GQA DFlash2) whose ring stores non-MLA
+    /// records (`supported` describes its accepted formats for diagnostics).
+    NonMla { kind: &'a str, supported: &'static str },
+}
+
+/// Resolve an already-parsed/supported MLA `DRAFT_KV_CACHE` against the final resolved drafter:
+/// - [`ResolvedMlaDrafter::Absent`]: returns `Ok(None)` — supported drafter formats (including
+///   integer ones) are ignored when the drafter is off so users can toggle `SPECULATOR=off`
+///   without clearing `DRAFT_KV_CACHE` (matching Muse). Unknown or family-unsupported formats
+///   must still be refused at parse/config resolution time.
+/// - [`ResolvedMlaDrafter::Mla`]: returns `Ok(Some(draft_kv))` — the active MLA drafter uses this
+///   record.
+/// - [`ResolvedMlaDrafter::NonMla`]: refuses integer MLA records with
+///   [`KvFormatError::MismatchedIntDraftKv`], and returns `Ok(None)` for BF16/FP8 (which the
+///   non-MLA drafter resolves through its own plane/row layout).
+pub fn resolve_active_mla_draft_kv(
+    family: &str,
+    draft_kv: MlaKvLayout,
+    drafter: ResolvedMlaDrafter<'_>,
+) -> Result<Option<MlaKvLayout>, KvFormatError> {
+    match drafter {
+        ResolvedMlaDrafter::Absent => Ok(None),
+        ResolvedMlaDrafter::Mla => Ok(Some(draft_kv)),
+        ResolvedMlaDrafter::NonMla { kind, supported } => {
+            if draft_kv.int().is_some() {
+                Err(KvFormatError::MismatchedIntDraftKv {
+                    family: family.into(),
+                    actual_drafter: kind.into(),
+                    choice: draft_kv.label().into(),
+                    supported,
+                })
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// Split `first[:second]`; a bare value is `None` for the second component.
@@ -366,17 +421,12 @@ pub const GLM_FLASH_K2_MLA_KV_SERVING: bool = true;
 
 /// Whether this build serves Kimi K3 / K3.1's v1 integer MLA records (`i8`, `i8:i8`, `i4`,
 /// `i4:i8`; #2942 K2/K4): the switch [`MlaKvLayout::kimi`] reads for the target MLA cache and
-/// the MLA DFlash2 drafters' rings (windowed, so no `i4` there). BF16 and FP8 serve today
-/// either way. While it is off, every integer record is refused at plan and launch with
-/// [`KvFormatError::NeedsK2Kernels`]. The K2/K4 Kimi kernels in the sparkinfer pin (Pin Bump
-/// #2: `kimi_mla`, `kimi_split`, `kimi_mla_prefill_int`, `kimi_dsa`, `context_split`) are
-/// necessary but not sufficient: flip it only together with the integrated serving path, which
-/// today runs BF16/FP8 records only. That path needs serve-kimi `--mla-kv-cache` /
-/// `--draft-kv-cache` taking the integer layouts (both parse BF16/FP8 today), the engine's
-/// cache, context-split partials/gather, prefix pages and program selection
-/// ([`MlaKvLayout::program_suffix`]) following `kv_cache`, the K2 Kimi exports, serve-side
-/// admission from the same layout, and a qualified fidelity/speed run.
-pub const KIMI_K2_MLA_KV_SERVING: bool = false;
+/// the MLA DFlash2 drafters' rings (windowed, so no `i4` there). BF16 and FP8 serve unconditionally
+/// (FP8 default). Integer records are opt-in on qualified Kimi setups; untested setups
+/// (`DECODE_ROWS > 64`, 2-RTX `ATTENTION_PLACEMENT=heads`/`layers`, 1-RTX K3 dense, and K3
+/// `original` BF16 core) are refused by the shared Kimi integer-KV contract before serving or
+/// stopping any service.
+pub const KIMI_K2_MLA_KV_SERVING: bool = true;
 
 /// Whether this build serves Hy4's v1 integer MLA records (`i8`, `i8:i8`, `i4`, `i4:i8`;
 /// #2942 K2/K4): the switch [`MlaKvLayout::hy4`] reads. The DSA cache, ContextSplit staging,
@@ -1533,5 +1583,25 @@ mod tests {
         assert_eq!(set.mimo_full(MimoKvLayout::Bf16.into()), Ok(MimoKvLayout::I8.into()));
         assert_eq!(set.mimo_swa(MimoKvLayout::I8), Ok(MimoKvLayout::Fp8));
         assert_eq!(KvFormatSet::default().gqa_rows(GqaRowKvLayout::Bf16), Ok(GqaRowKvLayout::Bf16));
+    }
+
+    #[test]
+    fn resolve_active_mla_draft_kv_handles_absent_mla_and_non_mla_drafters() {
+        let block = ResolvedMlaDrafter::NonMla { kind: "block dSpark", supported: "GQA planes (bf16, fp8)" };
+        for &layout in MlaKvLayout::ALL {
+            assert_eq!(resolve_active_mla_draft_kv("Kimi", layout, ResolvedMlaDrafter::Absent), Ok(None), "{layout}");
+            assert_eq!(resolve_active_mla_draft_kv("Kimi", layout, ResolvedMlaDrafter::Mla), Ok(Some(layout)), "{layout}");
+            let non_mla = resolve_active_mla_draft_kv("Kimi", layout, block);
+            if layout.int().is_some() {
+                let err = non_mla.unwrap_err();
+                assert!(matches!(err, KvFormatError::MismatchedIntDraftKv { .. }), "{layout}: {err}");
+                assert_eq!(
+                    err.to_string(),
+                    format!("Kimi block dSpark rings are GQA planes (bf16, fp8): DRAFT_KV_CACHE={layout} names MLA drafter records")
+                );
+            } else {
+                assert_eq!(non_mla, Ok(None), "{layout}");
+            }
+        }
     }
 }
