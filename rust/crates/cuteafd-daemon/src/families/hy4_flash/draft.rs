@@ -29,6 +29,7 @@ use cuteafd_ffi::programs::{Program, Programs, Scalar};
 use cuteafd_ffi::{Bf16Add, CuteafdDeviceBuffer as Buffer, F32Add};
 use cuteafd_loader::families::hy4_flash::{draft::{attention_scratch_bytes, matrix_split, trellis_id, Admission, RankAdmission, MAX_BATCH, MLP_WIDTH, PREFIX}, Hy4DflyConfig, Hy4FlashConfig};
 use cuteafd_core::MlaKvLayout;
+use cuteafd_loader::families::hy4_flash::records::draft_record_programs;
 use cuteafd_loader::formats::dense_trellis::TrellisSide;
 use cuteafd_loader::formats::trellis_core::CoreSplit;
 use cuteafd_loader::plan::Checkpoint;
@@ -277,19 +278,22 @@ impl<'a> DraftRank<'a> {
                 bound.insert(key, programs.program(&format!("hy4f_{suffix}"), args)?);
             }
         }
-        // DFly2 reads the target's BF16/FP8 records (integer programs wait for the Hy4 K2 lane).
-        let f = format.float()?.program_tag();
+        // DFly2 recalls DSA layers only, so it reads and extends the DSA record.
+        let f = format.program_tag();
+        let records = draft_record_programs(format, tp);
+        let record_program = |name: String, args: &[&str]|
+            crate::families::hy4_common::record_program(programs, &records, &name, args);
         bound.insert(
             "gather",
-            programs.program(
-                &format!("hy4f_draft_gather_{f}"),
+            record_program(
+                format!("hy4f_draft_gather_{f}"),
                 &["pool", "table", "staging"],
             )?,
         );
         bound.insert(
             "pack",
-            programs.program(
-                &format!("{prefix}_mla_rank_norm_pack_{f}"),
+            record_program(
+                format!("{prefix}_mla_rank_norm_pack_{f}"),
                 &[
                     "q_a",
                     "kv_a",
@@ -305,8 +309,8 @@ impl<'a> DraftRank<'a> {
         );
         bound.insert(
             "attention",
-            programs.program(
-                &format!("{prefix}_draft_attention_{f}"),
+            record_program(
+                format!("{prefix}_draft_attention_{f}"),
                 &[
                     "query",
                     "kv_cache",

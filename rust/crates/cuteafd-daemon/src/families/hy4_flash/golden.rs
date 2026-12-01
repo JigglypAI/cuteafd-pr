@@ -14,6 +14,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::families::hy4_flash::Hy4FlashConfig;
 use cuteafd_core::MlaKvLayout;
+use cuteafd_loader::families::hy4_flash::records::KvFormats;
 use cuteafd_loader::plan::checkpoint::{Checkpoint, CheckpointView};
 use cuteafd_loader::plan::families::hy4_flash as hy4_plan;
 use sha2::{Digest, Sha256};
@@ -24,8 +25,11 @@ pub(crate) struct GoldenArgs {
     #[command(flatten)]
     pub(crate) attention: crate::cli::CoreViewArgs,
     /// `MLA_KV_CACHE`: KV cache storage format (matches serving default `fp8`).
-    #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_float)]
+    #[arg(long = "mla-kv-cache", default_value = "fp8")]
     pub(crate) kv_cache: MlaKvLayout,
+    /// `SWA_KV_CACHE`: the SWA-512 rings' latent, as serve takes it; absent, the MLA record.
+    #[arg(long = "swa-kv-cache")]
+    pub(crate) swa_kv_cache: Option<cuteafd_core::KvPrecision>,
     /// Checkpoint snapshot directory (e.g. Hy4-flash-EXL3-K4-MC).
     #[arg(long)]
     pub(crate) snapshot: PathBuf,
@@ -156,6 +160,7 @@ fn check_headers_only(args: &GoldenArgs) -> Result<()> {
 }
 
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
+    let formats = KvFormats::launch(args.kv_cache, args.swa_kv_cache)?;
     if args.check_headers {
         return check_headers_only(&args);
     }
@@ -350,7 +355,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             None,
             &checkpoint,
             cfg.clone(),
-            args.kv_cache,
+            formats,
             attention,
             unit,
             decode_rows,
@@ -371,7 +376,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             &programs,
             &checkpoint,
             cfg.clone(),
-            args.kv_cache,
+            formats,
             attention,
             unit,
             decode_rows,
@@ -400,7 +405,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             &cfg,
             &config,
             &model.core,
-            args.kv_cache,
+            formats.dsa,
             2,
             decode_rows,
             draft_tp,
@@ -413,7 +418,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             &cfg,
             config,
             layout,
-            args.kv_cache,
+            formats.dsa,
             2,
             decode_rows,
         )?;

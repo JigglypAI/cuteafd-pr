@@ -17,6 +17,7 @@ use cuteafd_core::memory_layout::Category;
 use cuteafd_engine::prefix::PrefixFamily;
 use cuteafd_loader::{families::hy4_flash::{admission::{self, Coordinator, FactsRequest}, Hy4FlashConfig}, placement::{families::hy4_flash::{self as hy4_place, AdmittedHy4, Hy4Inputs}, planner::{ComponentKind, CoordinatorDevices, Lifetime, Location, Operation, PrefillShape, Phase, Receipt, Recipe, ResolvedPlan}, ArchContext, AttentionPlacement, Onboard}, plan::Checkpoint};
 use cuteafd_core::MlaKvLayout;
+use cuteafd_loader::families::hy4_flash::records::KvFormats;
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -48,10 +49,13 @@ pub(crate) struct ServeArgs {
     pub peers: Vec<SocketAddr>,
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    /// `MLA_KV_CACHE`: MLA latent records (`content[:rope]`; the RoPE key stays BF16). Sliding-window (SWA)
-    /// layers store the same latent today (`SWA_KV_CACHE` must match).
-    #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_float)]
+    /// `MLA_KV_CACHE`: the DSA layers' MLA records (`content[:rope]`).
+    #[arg(long = "mla-kv-cache", default_value = "fp8")]
     pub kv_format: MlaKvLayout,
+    /// `SWA_KV_CACHE`: the SWA-512 rings' latent (`bf16`, `i8`, or `fp8` with FP8 MLA records), with
+    /// the MLA records' RoPE key. Absent, the rings store the MLA record.
+    #[arg(long = "swa-kv-cache")]
+    pub swa_format: Option<cuteafd_core::KvPrecision>,
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<usize>)]
     pub max_context: Option<usize>,
     #[arg(long, default_value = "auto")]
@@ -108,6 +112,9 @@ pub(crate) struct ServeArgs {
 }
 
 impl ServeArgs {
+    /// The DSA and SWA records this launch stores; refused here before anything is loaded.
+    fn kv_formats(&self) -> Result<KvFormats> { KvFormats::launch(self.kv_format, self.swa_format) }
+
     fn resolved_decode_rows(&self, gpus: usize) -> Result<usize> {
         Ok(cuteafd_loader::plan::resolve_decode_rows(
             "hy4_flash",
@@ -243,6 +250,7 @@ fn publish_provenance(
             "onboard_layers": admitted.onboard,
             "prefill": admitted.solved.decisions.prefill,
             "kv_cache": format!("{:?}", args.kv_format),
+            "swa_kv_cache": format!("{:?}", args.kv_formats()?.swa),
             "decode_graphs": args.decode_graphs && graph_layout.is_some(),
             "graph_basis": {
                 "basis": "bytes",
@@ -401,6 +409,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
         args.peers.len() <= 6 && args.peers.iter().collect::<std::collections::BTreeSet<_>>().len() == args.peers.len(),
         "Hy4-flash supports 0..=6 distinct Spark peer endpoints"
     );
+    args.kv_formats()?;
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
     args.resolved_decode_rows(gpus)?;
     let (resolved_attention, attention_placement) =
@@ -515,9 +524,10 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
             // Load coordinator AOT programs inside the pre-weight sample window so their
             // module bytes are measured once and never double-charged.
             let context_split = attention_placement == AttentionPlacement::Context;
+            let formats = worker_args.kv_formats()?;
             let mut preloaded_programs: Vec<Hy4Programs<'_>> = Vec::with_capacity(gpus);
             let pre = RuntimeInventory::measure(&library, &device_ids, InventoryPhase::PreWeight, |_| {
-                preloaded_programs.push(Hy4Programs::load(&programs, gpus, worker_args.kv_format, context_split)?);
+                preloaded_programs.push(Hy4Programs::load(&programs, gpus, formats, context_split)?);
                 Ok(())
             })?;
 
@@ -556,9 +566,8 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 model_core: &model.core,
                 dfly2: worker_args.dfly2 == Some(true),
                 tp2_dflash: worker_args.tp2_dflash,
-                kv_format: worker_args.kv_format,
-                // The engine's SWA rings store the MLA record (one --mla-kv-cache).
-                swa_format: worker_args.kv_format,
+                kv_format: formats.dsa,
+                swa_format: formats.swa,
                 manifest_path: Some(&worker_args.manifest),
                 coordinator: Coordinator::Measured { samples, loaded_code },
                 attention: attention_placement,
@@ -757,7 +766,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 Some(preloaded_programs),
                 &checkpoint,
                 cfg.clone(),
-                worker_args.kv_format,
+                formats,
                 attention_placement,
                 unit_rows,
                 decode_rows,
@@ -784,7 +793,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                     &cfg,
                     config,
                     layout,
-                    worker_args.kv_format,
+                    formats.dsa,
                     worker_args.max_sequences,
                     decode_rows,
                 )?;

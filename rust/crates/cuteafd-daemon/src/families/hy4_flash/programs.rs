@@ -2,7 +2,8 @@
 use crate::shared::launch_grid::mla_wave_balanced_splits;
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::programs::{Program, Programs};
-use cuteafd_core::MlaKvLayout;
+use crate::families::hy4_common::record_program;
+use cuteafd_loader::families::{hy4_flash::records::{record_programs, KvFormats}, hy4_records::RecordScope};
 
 #[derive(Clone, Copy)]
 pub(super) struct MlaSplitPlan {
@@ -91,7 +92,7 @@ pub(crate) struct Hy4ContextPrograms<'a> {
 /// Resolved, ABI-validated Hy4-flash coordinator AOT programs for one GPU rank.
 pub(crate) struct Hy4Programs<'a> {
     pub(crate) tp: usize,
-    pub(crate) kv_format: MlaKvLayout,
+    pub(crate) formats: KvFormats,
     // iHC
     pub(crate) ihc_pre: Program<'a>,
     pub(crate) ihc_post: Program<'a>,
@@ -101,7 +102,9 @@ pub(crate) struct Hy4Programs<'a> {
     pub(crate) engram_head_norm: Program<'a>,
     pub(crate) engram_gate_add: Program<'a>,
     // Absorbed MLA
-    pub(crate) mla_rank_norm_pack: Program<'a>,
+    /// One writer per layer kind: DSA and SWA layers may store different records.
+    pub(crate) mla_rank_norm_pack_dsa: Program<'a>,
+    pub(crate) mla_rank_norm_pack_swa: Program<'a>,
     pub(crate) mla_q_absorb_dsa: Program<'a>,
     pub(crate) mla_q_absorb_swa: Program<'a>,
     pub(crate) mla_sink_gate_uv_dsa: Program<'a>,
@@ -150,22 +153,23 @@ impl<'a> Hy4Programs<'a> {
     pub(crate) fn load(
         programs: &'a Programs<'a>,
         tp: usize,
-        kv_format: MlaKvLayout,
+        formats: KvFormats,
         context_split: bool,
     ) -> Result<Self> {
         ensure!(matches!(tp, 1 | 2), "Hy4-flash programs support TP1 or TP2, got {tp}");
         ensure!(!context_split || tp == 2, "Hy4-flash ContextSplit programs require TP2");
         let prefix = if tp == 1 { "hy4f" } else { "hy4f2" };
-        // The engine serves BF16 and FP8 records; the K1 integer programs (K2 `hy4_mla` exports)
-        // load once cuteafd_core::HY4_FLASH_K2_MLA_KV_SERVING flips with the integrated serving path.
-        let kv = kv_format.float()?.program_tag();
+        let (kv, ring) = (formats.dsa.program_tag(), formats.swa.program_tag());
+        let records = record_programs(formats, RecordScope { gpus: tp, context_split, draft_tp: None });
         let load = |suffix: &str, ptrs: &[&str]| -> Result<Program<'a>> {
             let name = format!("{prefix}_{suffix}");
             programs.program(&name, ptrs)
         };
+        let load_kv = |suffix: &str, ptrs: &[&str]| record_program(programs, &records, &format!("{prefix}_{suffix}"), ptrs);
+        let pack_ptrs = &["q_a", "kv_a", "q_norm", "kv_norm", "slots", "positions", "inv_freq", "q_resid", "kv_cache"];
         let dsa_attn_name = format!("mla_dsa_decode_{kv}");
-        let swa_dec_name = format!("mla_swa_decode_{kv}");
-        let swa_ext_name = format!("mla_swa_extend_{kv}");
+        let swa_dec_name = format!("mla_swa_decode_{ring}");
+        let swa_ext_name = format!("mla_swa_extend_{ring}");
         let attn_ptrs = &[
             "query",
             "kv_cache",
@@ -183,7 +187,7 @@ impl<'a> Hy4Programs<'a> {
 
         Ok(Self {
             tp,
-            kv_format,
+            formats,
             ihc_pre: load("ihc_pre", &["residual", "fn", "scale", "base", "norm", "post_out", "y_out"])?,
             ihc_post: load("ihc_post", &["delta", "residual", "prev_post", "out"])?,
             ihc_post_pre: load(
@@ -207,17 +211,15 @@ impl<'a> Hy4Programs<'a> {
                     "masked",
                 ],
             )?,
-            mla_rank_norm_pack: load(
-                &format!("mla_rank_norm_pack_{kv}"),
-                &["q_a", "kv_a", "q_norm", "kv_norm", "slots", "positions", "inv_freq", "q_resid", "kv_cache"],
-            )?,
+            mla_rank_norm_pack_dsa: load_kv(&format!("mla_rank_norm_pack_{kv}"), pack_ptrs)?,
+            mla_rank_norm_pack_swa: load_kv(&format!("mla_rank_norm_pack_{ring}"), pack_ptrs)?,
             mla_q_absorb_dsa: load("mla_q_absorb_dsa", &["q_raw", "w_uk", "positions", "inv_freq", "query"])?,
             mla_q_absorb_swa: load("mla_q_absorb_swa", &["q_raw", "w_uk", "positions", "inv_freq", "query"])?,
             mla_sink_gate_uv_dsa: load("mla_sink_gate_uv_dsa", &["attn", "w_uv", "gate", "lse", "sink", "out"])?,
             mla_sink_gate_uv_swa: load("mla_sink_gate_uv_swa", &["attn", "w_uv", "gate", "lse", "sink", "out"])?,
-            mla_dsa_decode: load(&dsa_attn_name, attn_ptrs)?,
-            mla_swa_decode: load(&swa_dec_name, attn_ptrs)?,
-            mla_swa_extend: load(&swa_ext_name, attn_ptrs)?,
+            mla_dsa_decode: load_kv(&dsa_attn_name, attn_ptrs)?,
+            mla_swa_decode: load_kv(&swa_dec_name, attn_ptrs)?,
+            mla_swa_extend: load_kv(&swa_ext_name, attn_ptrs)?,
             indexer_query_rope: load(
                 "indexer_query_rope",
                 &["q_raw", "w_raw", "positions", "inv_freq", "q_out", "w_out"],
@@ -276,8 +278,8 @@ impl<'a> Hy4Programs<'a> {
                 ];
                 let gather_ptrs = &["pool", "table", "staging"];
                 Some(Hy4ContextPrograms {
-                    dsa_partial_h0: load(&format!("mla_dsa_partial_{kv}_h0"), partial_ptrs)?,
-                    dsa_partial_h16: load(&format!("mla_dsa_partial_{kv}_h16"), partial_ptrs)?,
+                    dsa_partial_h0: load_kv(&format!("mla_dsa_partial_{kv}_h0"), partial_ptrs)?,
+                    dsa_partial_h16: load_kv(&format!("mla_dsa_partial_{kv}_h16"), partial_ptrs)?,
                     lse_combine2: load("lse_combine2", &["o0", "l0", "o1", "l1", "sink", "out"])?,
                     mla_gate_uv_dsa: load("mla_gate_uv_dsa", &["attn", "w_uv", "gate", "out"])?,
                     indexer_scored_topk: load(
@@ -288,7 +290,7 @@ impl<'a> Hy4Programs<'a> {
                         "indexer_merge_expand_owned",
                         &["scores", "indices", "positions", "page_table", "local_slots", "local_lengths", "draft_slots"],
                     )?,
-                    paged_staging_gather_kv: load(&format!("paged_staging_gather_kv_{kv}"), gather_ptrs)?,
+                    paged_staging_gather_kv: load_kv(&format!("paged_staging_gather_kv_{kv}"), gather_ptrs)?,
                     paged_staging_gather_index: load("paged_staging_gather_index", gather_ptrs)?,
                 })
             } else {

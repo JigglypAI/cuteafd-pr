@@ -2163,8 +2163,8 @@ if [[ $family == inkling2_mini ]]; then
     family_args+=(--dspark=false)
   fi
 fi
-# Hy4 / Hy4-flash serve one BF16/FP8 record: an integer record, or a Hy4-flash SWA-512 ring
-# naming a latent other than the MLA layers' (its own record), is checked by the plan's
+# Hy4 and Hy4-flash serve BF16 or FP8 records: an integer record, or a Hy4-flash SWA-512 record
+# with a latent other than the MLA layers' (serve takes both), is checked by the plan's
 # resolver (refused until cuteafd_core::HY4_K2_MLA_KV_SERVING, or for Hy4-flash
 # HY4_FLASH_K2_MLA_KV_SERVING, serves it), so serve's --mla-kv-cache only
 # ever sees a served value.
@@ -2174,7 +2174,7 @@ if [[ $family == hy4_flash ]]; then
   if [[ "$hy4_kv" != fp8 && "$hy4_kv" != bf16 ]] || [[ "$hy4_swa_kv" != "$hy4_kv" ]]; then
     release_kv_record_check "MLA_KV_CACHE=$hy4_kv" "SWA_KV_CACHE=$hy4_swa_kv"
   fi
-  family_args+=(--mla-kv-cache "$hy4_kv")
+  family_args+=(--mla-kv-cache "$hy4_kv" --swa-kv-cache "$hy4_swa_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   if [[ "$speculator" == dfly2 ]]; then family_args+=(--dfly2); else family_args+=(--dfly2=false); fi
 fi

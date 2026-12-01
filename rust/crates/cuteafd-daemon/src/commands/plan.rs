@@ -469,30 +469,6 @@ fn fixed_kv<T: PartialEq + std::fmt::Display>(family: &str, key: &str, named: Op
     }
 }
 
-/// Hy4-flash's SWA-512 ring is an MLA record (`hy4_mla` `window_size=512` geometry, its own
-/// `kv_cache`): `SWA_KV_CACHE` names its latent and the RoPE key follows `MLA_KV_CACHE`'s RoPE
-/// component. The value set is `bf16` and `i8` (no `i4`); `fp8` only as the MLA layers' own FP8
-/// record. Until this build serves a separate SWA record (the Hy4 K2 lane), the ring stores the
-/// MLA record, so the two keys must name the same latent; its `i8` waits for that lane too.
-fn hy4_flash_swa(selected: cuteafd_core::KvPrecision, default: bool, mla: cuteafd_core::MlaKvLayout,
-    hy4_serving: bool) -> Result<cuteafd_core::MlaKvLayout> {
-    use cuteafd_core::{KvPrecision, MlaKvFormat, MlaKvLayout, PhysicalKvLayout};
-    let rope = mla.format().rope;
-    anyhow::ensure!(selected != KvPrecision::I4, "hy4_flash SWA-512 rings have no i4 record \
-        (SWA_KV_CACHE: bf16, i8; fp8 with MLA_KV_CACHE=fp8)");
-    let swa = MlaKvLayout::resolve(MlaKvFormat { content: selected, rope })
-        .with_context(|| format!("hy4_flash SWA_KV_CACHE={selected} keeps MLA_KV_CACHE={mla}'s {rope} RoPE key"))?
-        .k2_int_with("hy4_flash SWA-512", hy4_serving)?;
-    if swa != mla {
-        anyhow::ensure!(hy4_serving, "hy4_flash sliding-window layers store the {MLA_KV_CACHE} format today: \
-            SWA_KV_CACHE={selected}{} and {MLA_KV_CACHE}={} must match", if default { " (default)" } else { "" },
-            mla.format().content);
-        anyhow::ensure!(selected != KvPrecision::Fp8, "hy4_flash SWA_KV_CACHE=fp8 is only the MLA layers' own FP8 \
-            record (SWA rings take bf16 or i8 with MLA_KV_CACHE={mla})");
-    }
-    Ok(swa)
-}
-
 /// The per-lane K2 integer-record serving switches the KV resolver reads (the GLM families
 /// read `cuteafd_core::K2_MLA_KV_SERVING` through `MlaKvLayout::glm`); tests pass either side.
 #[derive(Debug, Clone, Copy)]
@@ -569,8 +545,9 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             "hy4" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.hy4)?,
             "hy4_flash" => {
                 let default = kv.mla.format().content;
-                kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.hy4_flash)?;
-                kv.hy4_swa = Some(hy4_flash_swa(set.swa.unwrap_or(default), set.swa.is_none(), kv.mla, serving.hy4_flash)?);
+                let formats = cuteafd_loader::families::hy4_flash::records::KvFormats::resolve(
+                    set.mla(kv.mla)?, set.swa.unwrap_or(default), set.swa.is_none(), serving.hy4_flash)?;
+                (kv.mla, kv.hy4_swa) = (formats.dsa, Some(formats.swa));
             }
             "qwen4" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.qwen),
             "qwen3_5" => kv.dense_qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.dense_qwen),
