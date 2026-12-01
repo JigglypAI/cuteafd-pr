@@ -186,6 +186,35 @@ def test_worklist_appends_kimi_and_hy4_records(exporter, monkeypatch, tmp_path):
     assert not [stem for _, stem in added if "_i4" in stem and ("mla_draft" in stem or "swa" in stem)]
 
 
+def test_default_families_mode_exports_hy4_and_hy4f_integer_records(exporter, monkeypatch, tmp_path):
+    monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
+    monkeypatch.setattr(exporter, "kimi_hy4_kv_kernels", lambda: True)
+    props = types.SimpleNamespace(major=12, minor=0)
+    geometries = ("hy4f", "hy4f2", "hy4", "hy42")
+    assert exporter.geometry_kv_caches("families", list(geometries), True) == dict.fromkeys(
+        geometries, ("fp8", "i8", "i8:i8", "i4", "i4:i8"))
+    argv = ["--output-dir", str(tmp_path), "--geometry", ",".join(geometries)]
+    _, fp8 = exporter.build_worklist(exporter.parse_args(argv + ["--mla-kv-caches", "fp8"]), props)
+    _, default = exporter.build_worklist(exporter.parse_args(argv), props)
+    names = lambda items: [(family, stem) for family, stem, *_ in items]
+    assert set(names(fp8)) <= set(names(default))
+    added = set(names(default)) - set(names(fp8))
+    expected_by_family = {
+        "hy4f": hy4_stems("hy4f", 1, ALL),
+        "hy4f2": hy4_stems("hy4f", 2, ALL),
+        "hy4": hy4_stems("hy4", 1, ALL),
+        "hy42": hy4_stems("hy4", 2, ALL),
+    }
+    assert {family: len(stems) for family, stems in expected_by_family.items()} == {
+        "hy4f": 20, "hy4f2": 28, "hy4": 16, "hy42": 24}
+    assert added == {(family, stem) for family, stems in expected_by_family.items() for stem in stems}
+    assert len(added) == 88
+    for tp1, tp2 in (("hy4f", "hy4f2"), ("hy4", "hy42")):
+        _, solo = exporter.build_worklist(exporter.parse_args(["--output-dir", str(tmp_path), "--geometry", tp2]), props)
+        assert {(tp1, f"{prefix}_{tag}") for tag, _ in INT.values()
+                for prefix in ("mla_rank_norm_pack", "draft_attention", "draft_gather")} <= set(names(solo))
+
+
 def test_kimi_hy4_records_fail_closed_without_the_k2_kernels(exporter, monkeypatch, tmp_path):
     monkeypatch.setattr(exporter, "mla_kv_kernels", lambda context_split: True)
     monkeypatch.setattr(exporter, "kimi_hy4_kv_kernels", lambda: False)
