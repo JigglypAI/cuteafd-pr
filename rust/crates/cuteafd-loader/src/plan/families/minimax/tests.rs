@@ -2453,15 +2453,21 @@ fn minimax_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() 
 
 
 #[test]
-fn staged_non_fp8_minimax_records_cannot_admit_the_fp8_engine() {
+fn minimax_admission_requires_the_selected_attention_export() {
+    use crate::placement::planner::Refusal;
+    use cuteafd_ffi::minimax_m3::{KvLayout, Mode};
     let mut inputs = recipe_inputs(1, 4);
     let request = crate::placement::families::minimax_m3::request(inputs.context, None,
         crate::placement::Onboard::Layers(0), inputs.prefill,
         crate::placement::planner::Operation::Serving, None, Default::default());
-    for layout in std::iter::once(cuteafd_ffi::minimax_m3::KvLayout::Bf16).chain(
-        cuteafd_core::GqaPlaneIntKvLayout::ALL.into_iter().map(cuteafd_ffi::minimax_m3::KvLayout::Integer)) {
+    // The recorded fixture has the FP8 readers and writer.
+    inputs.admit(request.clone()).unwrap();
+    for layout in std::iter::once(KvLayout::Bf16).chain(
+        cuteafd_core::GqaPlaneIntKvLayout::ALL.into_iter().map(KvLayout::Integer)) {
         inputs.kv_layout = layout;
         let error = inputs.admit(request.clone()).unwrap_err();
-        assert!(error.to_string().contains("needs K3/K4 integrated serving"), "{error}");
+        let expected = Mode::AttentionDecode.export_name(false, inputs.decode_rows, layout);
+        assert!(matches!(&error, Refusal::MissingExport { export, .. } if export == &expected),
+            "expected missing {expected}, got {error}");
     }
 }

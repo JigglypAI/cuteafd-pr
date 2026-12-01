@@ -382,25 +382,26 @@ def test_inkling_bundled_drafter_defaults_on_and_honors_off(tmp_path: Path, sett
     assert _flag(plan, "--speculator") == ("dspark" if enabled else "off")
 
 
-@pytest.mark.parametrize("cache", ["fp8", "bf16"])
-def test_inkling_bundled_drafter_matches_plan_and_serve(tmp_path: Path, cache: str) -> None:
+@pytest.mark.parametrize("cache,target", [("fp8", "fp8"), ("bf16", "fp8"), ("fp8", "i8")])
+def test_inkling_bundled_drafter_matches_plan_and_serve(tmp_path: Path, cache: str, target: str) -> None:
     config = {"model_type": "inkling2", "text_config": {"num_hidden_layers": 48}}
-    keys = (f"SPARK_COUNT=6\nRTX_GPUS=1\nSPECULATOR=dspark\nDRAFT_KV_CACHE={cache}\n"
+    keys = (f"SPARK_COUNT=6\nRTX_GPUS=1\nSPECULATOR=dspark\nDRAFT_KV_CACHE={cache}\nGQA_KV_CACHE={target}\n"
             "VISION=off\nAUDIO=off\n" + SIX)
     result = _family_launch_result(tmp_path, config, "thinkingmachines/Inkling-2-Small-MXFP8", keys,
         physical_gpus=(0,), extra_args=("--wip", "inkling"), encoder_plan=PLANNED)
+    assert result.returncode == 0
     serve = _line(result, "serve-inkling2 --snapshot")
     plan = _line(result, "cuteafd plan")
     assert "--dspark" in shlex.split(serve)
     assert _flag(plan, "--speculator") == "dspark"
     assert _flag(serve, "--draft-kv-cache") == _flag(plan, "--draft-kv-cache") == cache
+    assert _flag(serve, "--gqa-kv-cache") == _flag(plan, "--gqa-kv-cache") == target
     assert "--draft-fp8" not in shlex.split(serve)
 
 
 @pytest.mark.parametrize("setting, message", [
     ("DRAFT_KV_CACHE=fp16", "DRAFT_KV_CACHE=fp16 is not a inkling2 KV cache format (supported: fp8, bf16, i8)"),
     ("SWA_KV_CACHE=fp8", "SWA_KV_CACHE=fp8 is not a inkling2 KV cache format (supported: bf16, i8)"),
-    ("GQA_KV_CACHE=i8", "needs K3/K4 integrated serving"),
     ("MLA_KV_CACHE=fp8", "MLA_KV_CACHE does not apply to inkling2"),
     ("SPECULATOR_FP8=on", "Inkling SPECULATOR_FP8 must be auto or off"),
     ("SPECULATOR=dflash2", "SPECULATOR=dflash2 does not apply to inkling2"),

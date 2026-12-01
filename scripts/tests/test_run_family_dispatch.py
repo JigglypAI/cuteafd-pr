@@ -2239,11 +2239,14 @@ def test_mimo_small_card_profile_keeps_explicit_overrides(tmp_path, embedding):
     assert "--pool-tokens 131072" in launch
 
 
-@pytest.mark.parametrize("setting,expected", [("", "fp8"), ("bf16", "bf16"), ("fp8", "fp8"), ("bf16:bf16", "bf16")])
+@pytest.mark.parametrize("setting,expected", [
+    ("", "fp8"), ("bf16", "bf16"), ("fp8", "fp8"), ("bf16:bf16", "bf16"),
+    ("i8", "i8"), ("i8:i4", "i8:i4"), ("i4", "i4"),
+])
 def test_qwen_kv_cache_is_explicit_and_fp8_default(tmp_path, setting, expected):
     keys = "" if not setting else f"GQA_KV_CACHE={setting}\n"
     result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen", keys)
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0
     launch = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
     plans = [line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--resolve-settings-only" not in line]
     assert plans
@@ -2253,16 +2256,15 @@ def test_qwen_kv_cache_is_explicit_and_fp8_default(tmp_path, setting, expected):
     assert "--kv-format" not in result.stderr and "--kv-cache" not in result.stderr
 
 
-@pytest.mark.parametrize("setting", ["i8", "i4", "int8", "fp8:bf16"])
+@pytest.mark.parametrize("setting", ["int8", "fp8:bf16", "i4:i8"])
 def test_qwen_invalid_kv_cache_fails_before_launch(tmp_path, setting):
     result = _family_launch_result(tmp_path, SPLIT_CONFIGS["qwen4"], "test/qwen", f"GQA_KV_CACHE={setting}\n")
-    assert result.returncode == 2, result.stderr
-    if setting in ("i8", "i4"):
-        assert "needs K3/K4 integrated serving" in result.stderr
-    else:
-        assert f"GQA_KV_CACHE={setting} is not a qwen4 KV cache format (supported: fp8, bf16, i8, i8:i4, i4)" in result.stderr
-    assert "serve-qwen4 --snapshot" not in result.stderr
-    assert "docker run -d" not in result.stderr
+    assert result.returncode == 2
+    expected = f"GQA_KV_CACHE={setting} is not a qwen4 KV cache format (supported: fp8, bf16, i8, i8:i4, i4)"
+    refused = expected in result.stderr
+    launched = "serve-qwen4 --snapshot" in result.stderr or "docker run -d" in result.stderr
+    assert refused
+    assert not launched
 
 
 def _kv_flag(line: str, flag: str) -> str | None:
