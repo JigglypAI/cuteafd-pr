@@ -328,6 +328,20 @@ fn header_acceptance_is_independent_of_runtime_inventory() {
     let dir = tempfile::tempdir().unwrap();
     let path = installed_inventory(dir.path(), false);
     let mut inventory: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    // PROGRAMS.json must have the package's version: by path, and by the contents an integer launch checks.
+    let exl3 = dir.path().join("lib/exl3");
+    let check = |inventory: &Value| {
+        std::fs::write(&path, inventory.to_string()).unwrap();
+        [validate_expert_inventory(&path, &exl3.join("exl3-kimik3-k23")),
+            crate::families::kimi_k3::validate_selected_expert_inventory_in(inventory, &exl3, crate::Exl3Codebook::Mcg)]
+            .map(|checked| checked.map_err(|error| error.to_string()))
+    };
+    assert_eq!(check(&inventory), [Ok(()), Ok(())]);
+    let mut other = inventory.clone();
+    other["sparkinfer_revision"] = "1".repeat(40).into();
+    assert_ne!(other["sparkinfer_revision"], inventory["sparkinfer_revision"]);
+    let refused = || Err("Kimi K3 program/package revision mismatch".to_string());
+    assert_eq!(check(&other), [refused(), refused()]);
     inventory["programs"] = serde_json::json!([]);
     std::fs::write(&path, inventory.to_string()).unwrap();
     let package = dir.path().join("lib/exl3/exl3-kimik3-k23");
