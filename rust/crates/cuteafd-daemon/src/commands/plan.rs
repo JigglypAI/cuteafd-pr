@@ -318,6 +318,82 @@ fn check_hy4_flash_record(formats: cuteafd_loader::families::hy4_flash::records:
     Ok(())
 }
 
+/// What a Hy4 launch with an integer MLA KV record (`i8`, `i8:i8`, `i4`, `i4:i8`) needs whatever
+/// its memory: a qualified launch regime (1x RTX whole, or 2x RTX ContextSplit without
+/// `TP2_DFLASH=off`) and all of its target + DFly2 record programs in `PROGRAMS.json`.
+/// `run-family.sh` checks this (`--resolve-settings-only`) before stopping any running service.
+fn check_hy4_record(
+    args: &PlanArgs,
+    cfg: &std::collections::BTreeMap<String, String>,
+    checkpoint_config: &serde_json::Value,
+) -> Result<()> {
+    let record = args.kv.mla;
+    if record.int().is_none() {
+        return Ok(());
+    }
+    let gpus = args.rtx;
+    anyhow::ensure!(
+        matches!(gpus, 1 | 2),
+        "Hy4 needs one or two coordinator GPUs, not {gpus}"
+    );
+    let requested = cuteafd_loader::placement::attention::parse(&args.attention_placement)
+        .map_err(|reason| anyhow::anyhow!("ATTENTION_PLACEMENT: {reason}"))?;
+    let attention = cuteafd_loader::placement::families::hy4::HY4
+        .check_attention(requested, gpus, gpus == 2)
+        .map_err(|error| anyhow::anyhow!("Hy4 attention placement refused: {error}"))?;
+    let dfly2 = args.speculator == "dfly2";
+    if dfly2 {
+        anyhow::ensure!(
+            cuteafd_loader::families::hy4::Hy4DflyConfig::bundled(checkpoint_config),
+            "Hy4 SPECULATOR=dfly2 requires a bundled DFly2 drafter in config.json"
+        );
+        if let Ok(text) = cuteafd_loader::families::hy4::Hy4Config::from_hf(checkpoint_config) {
+            let dfly = cuteafd_loader::families::hy4::Hy4DflyConfig::from_hf(
+                checkpoint_config,
+                "Hy4",
+                text.layers,
+                text.vocab_size,
+            )?
+            .context("Hy4 SPECULATOR=dfly2 requires a bundled DFly2 config")?;
+            cuteafd_loader::families::hy4::draft::validate_serving(checkpoint_config, &text, &dfly)?;
+        }
+    }
+    let tp2_dflash = if let Some(explicit) = args.tp2_dflash {
+        explicit
+    } else {
+        match cfg.get("TP2_DFLASH").map(String::as_str) {
+            None | Some("") => gpus == 2 && dfly2,
+            Some("on") => true,
+            Some("off") => false,
+            Some(_) => anyhow::bail!("TP2_DFLASH must be on or off"),
+        }
+    };
+    if tp2_dflash && (!dfly2 || gpus != 2) {
+        anyhow::bail!("Hy4 TP2_DFLASH requires two coordinator GPUs and DFly2");
+    }
+    cuteafd_loader::families::hy4::admission::validate_kv_launch(
+        record, gpus, attention, dfly2, tp2_dflash,
+    )
+    .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
+    let context_split = gpus == 2 && attention == cuteafd_loader::placement::AttentionPlacement::Context;
+    let records = cuteafd_loader::families::hy4::records::record_programs(
+        record,
+        cuteafd_loader::families::hy4_records::RecordScope {
+            gpus,
+            context_split,
+            draft_tp: dfly2.then_some(if tp2_dflash { 2 } else { 1 }),
+        },
+    );
+    let default_manifest = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
+    let manifest = args
+        .workspace_manifest
+        .as_deref()
+        .or_else(|| default_manifest.is_file().then_some(default_manifest));
+    cuteafd_loader::families::hy4_records::require_installed("Hy4", manifest, &records)
+        .with_context(|| format!("Hy4 {record} records need their programs"))?;
+    Ok(())
+}
+
 fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<ResolvedSettings> {
     use cuteafd_core::launch_settings as defaults;
     use clap::ValueEnum;
@@ -375,6 +451,9 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
         if swa != cuteafd_core::KvPrecision::Fp8 {
             resolved.insert("swa_kv_cache".into(), setting(defaults::selected(Some(swa.label()), None, "", "")));
         }
+    }
+    if family == "hy4" && args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
+        resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
     }
     if family == "kimi_k3" {
         if args.draft_fp8.is_none() {
@@ -959,7 +1038,7 @@ fn tp2_dflash(args: &PlanArgs, family: &str,
         }
     } else { args.tp2_dflash.unwrap_or(configured) };
     anyhow::ensure!(!enabled || applicable,
-        "TP2_DFLASH requires GLM 5.3/MiMo/Kimi/GLM Flash/Muse with DFlash2, Mistral Large 4 with dSpark, or Hy4-flash with DFly2, --layout, and --rtx 2");
+        "TP2_DFLASH requires GLM 5.3/MiMo/Kimi/GLM Flash/Muse with DFlash2, Mistral Large 4 with dSpark, or Hy4/Hy4-flash with DFly2, --layout, and --rtx 2");
     anyhow::ensure!(!enabled || !matches!(family, "glm5" | "glm5_flash" | "mistral_large4") || args.drafter_gib == 0.0,
         "TP2 DFlash requires checkpoint-derived physical owners; --drafter-gib forces whole placement");
     Ok(enabled)
@@ -1113,6 +1192,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             });
             check_hy4_flash_record(formats, args.rtx, &args.attention_placement, draft_tp, args.workspace_manifest.as_deref())?;
         }
+        if family == "hy4" { check_hy4_record(&args, &cfg, &family_config)?; }
         let output = settings_only_output(family, &args, settings, &cfg, replay_explicit);
         println!("{}", serde_json::to_string(&output)?);
         return Ok(());
@@ -2730,10 +2810,19 @@ mod tests {
         assert!(refused("hy4_flash", &[("SWA_KV_CACHE", "i4")]).contains("no i4 record"));
         refused("kimi_k3", &[("MLA_KV_CACHE", "int8")]);
         refused("kimi_k3", &[("DRAFT_KV_CACHE", "int8")]);
-        for (family, key) in [("hy4", "MLA_KV_CACHE"),
+        for (family, key) in [
             ("qwen3_5", "DRAFT_KV_CACHE"), ("minimax_m3", "DRAFT_KV_CACHE"),
             ("glm5", "DRAFT_KV_CACHE")] {
             for value in ["i8", "i4", "int8"] { refused(family, &[(key, value)]); }
+        }
+        // Hy4 serves i8/i8:i8/i4/i4:i8 once HY4_K2_MLA_KV_SERVING is on, and still refuses `int8`.
+        refused("hy4", &[("MLA_KV_CACHE", "int8")]);
+        if cuteafd_core::HY4_K2_MLA_KV_SERVING {
+            for (value, expected) in [("i8", cuteafd_core::MlaKvLayout::I8), ("i8:bf16", cuteafd_core::MlaKvLayout::I8),
+                ("i8:i8", cuteafd_core::MlaKvLayout::I8RopeI8), ("i4", cuteafd_core::MlaKvLayout::I4),
+                ("i4:bf16", cuteafd_core::MlaKvLayout::I4), ("i4:i8", cuteafd_core::MlaKvLayout::I4RopeI8)] {
+                assert_eq!(resolved_kv("hy4", &[("MLA_KV_CACHE", value)]).unwrap().mla, expected, "{value}");
+            }
         }
         // P3-C windowed drafters and SWA rings accept i8 but still refuse i4 and invalid spellings.
         for family in ["mimo_v2", "muse_spark"] {
@@ -2926,7 +3015,24 @@ mod tests {
         for record in [Fp8, Bf16, I8, I4] {
             let mut request = args(std::path::Path::new("/model"), 0, false);
             request.kv.mla = record;
-            let named = resolve_settings(&mut request, "glm5_flash", &Default::default()).unwrap()
+        assert_eq!(
+            resolve_settings(&mut request, "glm5_flash", &Default::default()).unwrap()
+                .remove("mla_kv_cache").map(|setting| setting.value),
+            (record != Fp8).then(|| record.label().into()),
+            "{record}"
+        );
+        assert_eq!(options(&request).unwrap().layout.unwrap().mla_kv, record);
+        }
+    }
+
+    /// Hy4 plans also name their non-FP8 record so the launcher can assert plan == serve.
+    #[test]
+    fn a_hy4_plan_names_its_record_unless_it_is_fp8() {
+        use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
+        for record in [Fp8, Bf16, I8, I8RopeI8, I4, I4RopeI8] {
+            let mut request = args(std::path::Path::new("/model"), 0, false);
+            request.kv.mla = record;
+            let named = resolve_settings(&mut request, "hy4", &Default::default()).unwrap()
                 .remove("mla_kv_cache").map(|setting| setting.value);
             assert_eq!(named, (record != Fp8).then(|| record.label().into()), "{record}");
             assert_eq!(options(&request).unwrap().layout.unwrap().mla_kv, record);
@@ -3216,6 +3322,107 @@ mod tests {
         }
     }
 
+    /// Hy4's settings-only early check refuses the three untested 2x RTX integer regimes AND
+    /// missing/mismatched integer programs before `--restart` stops anything, while accepting
+    /// every qualified regime and never reading the manifest for BF16/FP8.
+    #[test]
+    fn the_early_check_refuses_hy4_integer_records_on_refused_regimes_or_missing_programs() {
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        use cuteafd_loader::families::hy4::records::record_programs;
+        use cuteafd_loader::families::hy4_records::RecordScope;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("PROGRAMS.json");
+        let empty = dir.path().join("empty.json");
+        std::fs::write(&empty, r#"{"programs":[]}"#).unwrap();
+
+        let mut entries = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for &layout in MlaKvLayout::ALL.iter().filter(|l| l.int().is_some()) {
+            for (gpus, context_split, draft_tp) in [(1, false, Some(1)), (2, true, Some(2))] {
+                for (name, fmt) in record_programs(layout, RecordScope { gpus, context_split, draft_tp }) {
+                    if !seen.insert(name.clone()) { continue; }
+                    let bytes = fmt.record_bytes();
+                    let geometry = if name.contains("_gather_") {
+                        serde_json::json!({"row_bytes": bytes, "page_bytes": bytes * 64})
+                    } else {
+                        serde_json::json!({"kv_cache": fmt.kernel_kv_cache(true)})
+                    };
+                    entries.push(serde_json::json!({"name": name, "geometry": geometry}));
+                }
+            }
+        }
+        assert_eq!(entries.len(), 40);
+        std::fs::write(&manifest, serde_json::json!({"programs": entries}).to_string()).unwrap();
+
+        let with_dfly = serde_json::json!({"model_type": "hy_v4_vl", "dfly_num_hidden_layers": 5});
+        let without_dfly = serde_json::json!({"model_type": "hy_v4_vl"});
+        let run_check = |record: MlaKvLayout, rtx: usize, att: &str, spec: &str, tp2: Option<&str>, man: Option<&PathBuf>, ckpt: &serde_json::Value| {
+            let mut request = args(dir.path(), 0, false);
+            request.rtx = rtx;
+            request.attention_placement = att.into();
+            request.speculator = spec.into();
+            request.kv.mla = record;
+            request.workspace_manifest = man.cloned();
+            let mut cfg = std::collections::BTreeMap::new();
+            if let Some(v) = tp2 { cfg.insert("TP2_DFLASH".into(), v.into()); }
+            check_hy4_record(&request, &cfg, ckpt).map_err(|e| format!("{e:#}"))
+        };
+
+        // BF16/FP8 never touch the manifest and allow heads/layers/TP2_DFLASH=off identically to dev.
+        for fmt in [MlaKvLayout::Fp8, MlaKvLayout::Bf16] {
+            for (rtx, att, spec, tp2) in [
+                (1, "auto", "dfly2", None),
+                (2, "heads", "dfly2", Some("on")),
+                (2, "layers", "off", None),
+                (2, "context", "dfly2", Some("off")),
+            ] {
+                assert_eq!(run_check(fmt, rtx, att, spec, tp2, None, &with_dfly), Ok(()), "{fmt} {rtx} {att} {spec} {tp2:?}");
+            }
+        }
+
+        // Target-only manifest (no drafter programs): proves SPECULATOR=off ignores drafter
+        // programs while SPECULATOR=dfly2 requires them before --restart stops anything.
+        let target_only_manifest = dir.path().join("target-only.json");
+        let target_only: Vec<_> = entries.iter()
+            .filter(|e| !e["name"].as_str().unwrap().contains("_draft_"))
+            .cloned()
+            .collect();
+        std::fs::write(&target_only_manifest, serde_json::json!({"programs": target_only}).to_string()).unwrap();
+
+        for &fmt in MlaKvLayout::ALL.iter().filter(|l| l.int().is_some()) {
+            // Qualified regimes succeed with complete manifest and refuse early without programs.
+            for (rtx, att, spec, tp2) in [
+                (1, "auto", "off", None),
+                (1, "auto", "dfly2", None),
+                (2, "auto", "off", None),
+                (2, "context", "dfly2", Some("on")),
+                (2, "auto", "dfly2", None),
+            ] {
+                assert_eq!(run_check(fmt, rtx, att, spec, tp2, Some(&manifest), &with_dfly), Ok(()), "{fmt} {rtx} {att} {spec}");
+                let missing = run_check(fmt, rtx, att, spec, tp2, Some(&empty), &with_dfly).unwrap_err();
+                assert!(missing.contains("no Hy4 programs"), "{fmt} {rtx} {att} {spec}: {missing}");
+                assert!(run_check(fmt, rtx, att, spec, tp2, None, &with_dfly).unwrap_err().contains("PROGRAMS.json"));
+            }
+            // Drafter OFF needs only target programs (succeeds without drafter programs).
+            assert_eq!(run_check(fmt, 2, "auto", "off", None, Some(&target_only_manifest), &without_dfly), Ok(()));
+            // Drafter ON refuses when drafter programs are missing OR bundled DFly2 config is absent.
+            assert!(run_check(fmt, 2, "auto", "dfly2", Some("on"), Some(&target_only_manifest), &with_dfly)
+                .unwrap_err().contains("draft_attention"));
+            assert!(run_check(fmt, 2, "auto", "dfly2", Some("on"), Some(&manifest), &without_dfly)
+                .unwrap_err().contains("bundled DFly2"));
+            // Refusal 1: 2x RTX heads + int KV (refused even without manifest).
+            let err1 = run_check(fmt, 2, "heads", "dfly2", Some("on"), Some(&manifest), &with_dfly).unwrap_err();
+            assert!(err1.contains("ATTENTION_PLACEMENT=heads") && err1.contains(&format!("MLA_KV_CACHE={fmt}")), "{err1}");
+            // Refusal 2: 2x RTX layers + int KV.
+            let err2 = run_check(fmt, 2, "layers", "off", None, Some(&manifest), &with_dfly).unwrap_err();
+            assert!(err2.contains("ATTENTION_PLACEMENT=layers") && err2.contains(&format!("MLA_KV_CACHE={fmt}")), "{err2}");
+            // Refusal 3: 2x RTX TP2_DFLASH=off + DFly2 + int KV.
+            let err3 = run_check(fmt, 2, "context", "dfly2", Some("off"), Some(&manifest), &with_dfly).unwrap_err();
+            assert!(err3.contains("TP2_DFLASH=off") && err3.contains(&format!("MLA_KV_CACHE={fmt}")), "{err3}");
+        }
+    }
+
     /// run-family.sh's early record check: the settings-only plan, --speculator off, the
     /// record in --config.
     fn settings_only_kv_check(dir: &std::path::Path, config: serde_json::Value, launch: &str, refused: bool) {
@@ -3247,7 +3454,6 @@ mod tests {
         let hy4_lane = cuteafd_core::HY4_K2_MLA_KV_SERVING;
         for (config, launch, refused) in [
             (cuteafd_loader::plan::testing::kimi_k3_config(), "MLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=fp8\n", false),
-            (hy4("hy_v4_vl"), "MLA_KV_CACHE=i4\n", !hy4_lane),
             (hy4("hy_v4_vl"), "MLA_KV_CACHE=bf16\n", false),
             (hy4("hy_v4_flash"), "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", false),
             (hy4("hy_v4_flash"), "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", false),
@@ -3255,6 +3461,9 @@ mod tests {
             (hy4("hy_v4_flash"), "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\nRTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", false),
         ] {
             settings_only_kv_check(dir.path(), config, launch, refused);
+        }
+        if !hy4_lane {
+            settings_only_kv_check(dir.path(), hy4("hy_v4_vl"), "MLA_KV_CACHE=i4\n", true);
         }
     }
 

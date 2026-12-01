@@ -224,8 +224,8 @@ def test_tp2_dflash_default_table_matches_supported_families():
                         if section == "Family support: option values" and header[0] == "Layout")
     assert header[1:] == [family for family in COLUMNS if MATRIX["TP2_DFLASH"][family]]
     assert rows == [
-        ["Two RTX with DFlash2 / DFly2", "`on`", "`on`", "`on`", "checkpoint geometry", "`on`", "`on`"],
-        ["One RTX or no DFlash2 / DFly2", "`off`", "`off`", "`off`", "`off`", "`off`", "`off`"],
+        ["Two RTX with DFlash2 / DFly2", "`on`", "`on`", "`on`", "checkpoint geometry", "`on`", "`on`", "`on`"],
+        ["One RTX or no DFlash2 / DFly2", "`off`", "`off`", "`off`", "`off`", "`off`", "`off`", "`off`"],
     ]
     assert DEFAULTS["TP2_DFLASH"] == "on"
 
@@ -451,13 +451,14 @@ def test_optional_levers_are_default_off_and_documented():
                 assert kv_caches("hy4_flash")["MLA_KV_CACHE"] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
                 assert kv_caches("hy4_flash")["SWA_KV_CACHE"] == ["fp8", "bf16", "i8"]
             elif key == "MLA_KV_CACHE":
-                # GLM Flash and Kimi K3 serve opt-in MLA records today.
-                assert lever["families"] == ["GLM Flash", "Kimi K3"]
+                # GLM Flash, Kimi K3, and Hy4 serve opt-in MLA records today.
+                assert lever["families"] == ["GLM Flash", "Kimi K3", "Hy4"]
                 assert default == "family default"
                 assert "`MLA_KV_CACHE=bf16`, `i8` or `i4`" in lever["enable"]
-                assert "`i8:i8`" in lever["enable"] and "`i4:i8`" in lever["enable"]
+                assert "`MLA_KV_CACHE=bf16`, `i8`, `i8:i8`, `i4` or `i4:i8`" in lever["enable"]
                 assert kv_caches("glm5_flash")[key] == ["fp8", "bf16", "i8", "i4"]
                 assert kv_caches("kimi_k3")[key] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
+                assert kv_caches("hy4")[key] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
             elif key == "DRAFT_KV_CACHE":
                 assert lever["families"] == ["Kimi K3"]
                 assert default == "family default"

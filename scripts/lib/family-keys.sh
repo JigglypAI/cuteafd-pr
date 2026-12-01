@@ -31,12 +31,11 @@ release_reject_unused_keys() {
 # families' MLA records other than fp8 (and ML4's non-fp8 mtp_dspark ring), and the
 # Kimi / Hy4 integer records (MLA, Kimi's MLA DFlash2 ring, Hy4-flash's SWA-512 ring),
 # are accepted here; run-family.sh then checks them with the plan's Rust resolver before
-# stopping any service. GLM Flash, Kimi, and Hy4-flash serve their qualified records (the check
-# still refuses Flash EXLR8, untested Kimi integer-KV setups, untested Hy4-flash mixed integer
-# pairs / 2-GPU heads with integer KV, and an image without the record's programs); the others
-# are refused until the build serves their lane (cuteafd_core::K2_MLA_KV_SERVING,
-# GLM_FLASH_K2_MLA_KV_SERVING, KIMI_K2_MLA_KV_SERVING, HY4_K2_MLA_KV_SERVING,
-# HY4_FLASH_K2_MLA_KV_SERVING).
+# stopping any service. GLM Flash, Kimi, Hy4, and Hy4-flash serve their qualified records (the
+# check still refuses Flash EXLR8, untested Kimi / Hy4 / Hy4-flash integer-KV regimes, and an
+# image without the record's programs); GLM 5.3 / ML4 are refused until the build serves their
+# lane (cuteafd_core::K2_MLA_KV_SERVING, GLM_FLASH_K2_MLA_KV_SERVING, KIMI_K2_MLA_KV_SERVING,
+# HY4_K2_MLA_KV_SERVING, HY4_FLASH_K2_MLA_KV_SERVING).
 family_kv_caches() {
   local family="$1" checkpoint_family="${2:-$1}"
   case "$family" in
@@ -280,7 +279,7 @@ EOF
     [[ "$1" != inkling2 ]] || printf '%s\n' SPECULATION_TRACE DRAFT_POLICY SPECULATOR_FP8 RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
     [[ "$1" != inkling2_mini ]] || printf '%s\n' SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE DRAFT_POLICY PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
     [[ "$1" != hy4_flash ]] || printf '%s\n' TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
-    [[ "$1" != hy4 ]] || printf '%s\n' SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
+    [[ "$1" != hy4 ]] || printf '%s\n' TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
     _spark_slot_keys HOST LANE_A
     return
   fi
