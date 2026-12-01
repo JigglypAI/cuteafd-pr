@@ -40,6 +40,11 @@ failover_cooldown_secs = 1800
 max_concurrent_wip_per_peer = 6
 max_pending_merges_before_throttle = 6
 max_queued_hw_before_throttle = 4
+# Closed-loop pacing-surplus scheduling poke (batch decisions in one turn, then settle 30m)
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+pacing_poke_max_candidates = 12
 
 [dashboard]
 # Auto-launched alongside the swarm (bound to 127.0.0.1 so Tailscale Serve exposes HTTPS on :7788)
@@ -59,10 +64,10 @@ external_gpu_db = "/var/lib/gpu-powerd-webui/gpu_monitor.db"
 host_aliases = { local = "raptor", oliver = "maxq" }
 primary_disk_paths = { raptor = "/mnt/fast8t", maxq = "/data" }
 alert_hosts = ["raptor"]
-# Zero-token GPU-idle alert to master when raptor GPUs stay idle with 0 hw locks while open items exist
-idle_alert_mins = 25
+# Zero-token GPU-idle scheduling poke when raptor GPUs stay idle with 0 GPU/hw locks (CPU builds ignored)
+idle_alert_mins = 15
 idle_util_threshold_pct = 10.0
-idle_alert_cooldown_mins = 60
+idle_alert_cooldown_mins = 30
 
 [summarizer]
 # Fast non-reasoning condenser for titles, comms, and Swarm Pulse (content-hash cached in SQLite).
