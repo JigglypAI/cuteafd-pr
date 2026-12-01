@@ -207,7 +207,7 @@ def test_base_comparison_does_not_mask_infrastructure_failures(tmp_path, monkeyp
             side['suites'][0].update(status='failed', failed=1, failing=['a::b'], exit=101)
     monkeypatch.setattr(gate, 'gate', lambda source, *a, **k: head if source == ROOT else base)
     monkeypatch.setattr(gate, 'checked', lambda *a, **k: '')
-    args = SimpleNamespace(task='test', source=ROOT, base='base', skip_live_planners=False)
+    args = SimpleNamespace(task='test', source=ROOT, base='base', skip_live_planners=False, cargo=True)
     code = gate.run_gate(args, tmp_path)
     assert code == (0 if problem == 'shared-test' else 1)
 
