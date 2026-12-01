@@ -530,19 +530,22 @@ pub fn prepare<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, mut pro
     let started = std::time::Instant::now();
     let alternate = process.alternate_resident.take();
     let alternate_arenas = std::mem::take(&mut process.alternate_target_arenas);
-    let mut prepared = prepare_fixed(i, sms, rtx_experts, process.clone())?;
-    if let Some(resident) = alternate {
+    let alternate = alternate.map(|resident| {
         if i.gpus.len() != 2 || i.attention.mode != AttentionPlacement::Layers || resident.len() != 2 {
             return Err(invalid("Flash alternate attention owner inventory"));
         }
         let mut input = i.clone();
         input.attention.first_owner ^= 1;
         input.resident = resident;
+        Ok(input)
+    }).transpose()?;
+    let mut prepared = prepare_fixed(i, sms, rtx_experts, process.clone(), alternate.as_ref())?;
+    if let Some(input) = alternate {
         if !process.target_arenas.is_empty() && alternate_arenas.is_empty() {
             return Err(invalid("Flash alternate attention arena inventory"));
         }
         process.target_arenas = alternate_arenas;
-        let alternate = prepare_fixed(&input, sms, rtx_experts, process)?;
+        let alternate = prepare_fixed(&input, sms, rtx_experts, process, Some(i))?;
         let first_mla = i.cfg.attention[..i.layers].iter().position(|kind| *kind == GlmNextAttention::Mla)
             .ok_or_else(|| invalid("Flash alternating ownership lacks MLA layer"))?;
         let selector = first_mla;
@@ -572,8 +575,19 @@ pub fn prepare<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, mut pro
     Ok(prepared)
 }
 
-fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, process: ProcessOwners)
-    -> Result<PreparedGlmf<'a>, p::Refusal> {
+/// One owner order's pool policy. Its extent bounds the page domain the solver
+/// searches; what fits is decided by charging every page to each GPU's budget.
+fn pool_policy(i: &GlmfInputs<'_>, facts: &GlmfFacts) -> Result<PoolPolicy, p::Refusal> {
+    let mut pool_facts = crate::placement::PoolFacts::new(i.context, i.requested_pool, 256);
+    pool_facts.memory = facts.geometry.ranks.iter().zip(&i.gpus).map(|(rank, &(available_bytes, _))|
+        crate::placement::PoolMemory { available_bytes, bytes_per_unit: rank.persistent_unit_bytes }).collect();
+    pool_facts.target = i.target_pool_tokens;
+    crate::placement::prepare_pool(pool_facts).map_err(|error| p::Refusal::InvalidFact(error.to_string()))
+}
+
+/// `other` is the opposite MLA owner order, when the solver chooses between the two.
+fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, process: ProcessOwners,
+    other: Option<&GlmfInputs<'_>>) -> Result<PreparedGlmf<'a>, p::Refusal> {
     let facts = facts(i).map_err(invalid)?;
     let gpus = i.gpus.len();
     let physical_sparks = i.spark_ranks.max(process.physical_sparks);
@@ -600,13 +614,14 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
             return Err(invalid("GLM Flash step inventory"));
         }
     }
-    let capacities = i.gpus.iter().map(|gpu| gpu.0).collect::<Vec<_>>();
-    let mut pool_facts = crate::placement::PoolFacts::new(i.context, i.requested_pool, 256);
-    pool_facts.memory = facts.geometry.ranks.iter().zip(&capacities).map(|(rank, &available_bytes)|
-        crate::placement::PoolMemory { available_bytes, bytes_per_unit: rank.persistent_unit_bytes }).collect();
-    pool_facts.target = i.target_pool_tokens;
-    let pool = crate::placement::prepare_pool(pool_facts)
-        .map_err(|error| p::Refusal::InvalidFact(error.to_string()))?;
+    let mut pool = pool_policy(i, &facts)?;
+    // Unequal GPUs give the two orders different bounds (an odd MLA layer sits on one GPU), but
+    // their components share one page domain. Use the larger bound: it loses neither order's
+    // pools, and above its own bound an order's KV alone exceeds a GPU's budget.
+    if let Some(other) = other {
+        let other = pool_policy(other, &super::facts(other).map_err(invalid)?)?;
+        if other.maximum_tokens() > pool.maximum_tokens() { pool = other; }
+    }
     let maximum = pool.maximum_tokens().div_ceil(256);
     let attention = modes(i);
     let routed: Vec<_> = (0..i.layers).filter(|&layer| !i.cfg.dense[layer]).collect();
@@ -1328,6 +1343,60 @@ mod tests {
             assert_eq!(owned.bytes, input.drafter_bytes - input.drafter_weights.0);
             assert_eq!(admitted.solved.facts.phase_order, p::PhaseOrder::TARGET_THEN_DRAFT);
         }
+        Ok(())
+    }
+
+    /// With an odd number of MLA layers, unequal GPUs bound the two owner orders' pools
+    /// differently. Both orders' components still share one page domain, the plan is exactly
+    /// the chosen order's own plan, and equal GPUs keep their own bound.
+    #[test]
+    fn unequal_gpus_plan_both_mla_owner_orders_over_one_page_domain() -> anyhow::Result<()> {
+        use cuteafd_core::MlaKvLayout;
+        // The totals two RTX PRO 6000 cards in one host reported (#68), then a wider gap.
+        let (first, second) = (101_396_774_912, 101_393_629_184);
+        let mut chosen = std::collections::BTreeSet::new();
+        for kv in [MlaKvLayout::Fp8, MlaKvLayout::Bf16, MlaKvLayout::I8, MlaKvLayout::I4] {
+            let cfg = GlmNextConfig::from_hf(&crate::plan::testing::glm5_flash_config(7))?.with_kv_cache(kv)?;
+            let mla = cfg.attention.iter().filter(|&&kind| kind == GlmNextAttention::Mla).count();
+            assert_eq!(mla % 2, 1);
+            for totals in [[first, second], [second, first], [96 << 30, 80 << 30], [80 << 30, 96 << 30], [first; 2]] {
+                let order = |first_owner: u8| {
+                    let mut input = super::super::tests::inputs(&cfg, 2, 96 << 30);
+                    input.attention.mode = AttentionPlacement::Layers;
+                    input.attention.first_owner = first_owner;
+                    for (gpu, total) in input.gpus.iter_mut().zip(totals) { gpu.0 = total; }
+                    input
+                };
+                let process = || measured_process((512 << 30, 512 << 30), 8 << 30);
+                let policies = [0, 1].map(|owner| {
+                    let input = order(owner);
+                    pool_policy(&input, &super::super::facts(&input).unwrap()).unwrap()
+                });
+                let equal = totals[0] == totals[1];
+                assert_eq!(policies[0] == policies[1], equal, "{kv:?} {totals:?}");
+                let shared = policies.into_iter().max_by_key(PoolPolicy::maximum_tokens).unwrap();
+                for requested_owner in [0, 1] {
+                    let label = format!("{kv:?} {totals:?} first owner {requested_owner}");
+                    let input = order(requested_owner);
+                    let mut both = process();
+                    both.alternate_resident = Some(order(requested_owner ^ 1).resident);
+                    let prepared = prepare(&input, 188, true, both)?;
+                    assert_eq!(prepared.pool, shared, "{label}");
+                    assert_eq!(prepared.recipe.contract.maximum_pages, shared.maximum_tokens().div_ceil(256), "{label}");
+                    let admitted = prepared.admit().map_err(|error| anyhow::anyhow!("{label}: {error}"))?;
+                    let owner = super::super::placed_attention(input.attention, &admitted.placement).first_owner;
+                    chosen.insert(owner);
+                    // Planned alone over its own bound, the chosen order gives the same plan.
+                    let alone = order(owner);
+                    let alone = prepare(&alone, 188, true, process())?.admit()?;
+                    assert_eq!(admitted.solved.pool_tokens, alone.solved.pool_tokens, "{label}");
+                    assert_eq!(admitted.solved.decisions.attention, alone.solved.decisions.attention, "{label}");
+                    assert_eq!(admitted.placement.onboard_layers, alone.placement.onboard_layers, "{label}");
+                    assert_eq!(admitted.solved.phases, alone.solved.phases, "{label}");
+                }
+            }
+        }
+        assert_eq!(chosen, [0, 1].into(), "the cases cover plans that choose each owner order");
         Ok(())
     }
 
