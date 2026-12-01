@@ -1821,8 +1821,9 @@ mod tests {
                         let label = format!("{record} {placement} {sparks} Sparks {totals:?}");
                         let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", snapshot.to_str().unwrap(),
                             "--layout", "--rtx", "2", "--attention-placement", placement, "--mla-kv-cache", record,
-                            "--vision", "auto", "--audio", "auto", "--speculator", "dflash2",
-                            "--workspace-manifest", manifest.to_str().unwrap()])?;
+                            "--vision", "auto", "--audio", "off", "--speculator", "dflash2", "--core-view", "original",
+                            "--concurrency", "16", "--prefix-cache-entries", "20", "--kda-fp8", "off",
+                            "--draft-kv-cache", "fp8", "--workspace-manifest", manifest.to_str().unwrap()])?;
                         let crate::cli::Commands::Plan(mut request) = cli.command else { panic!("plan") };
                         request.memory = cli.memory;
                         request.hf_home = Some(hf_home.clone());
@@ -1830,12 +1831,18 @@ mod tests {
                         resolve_family_config(&mut request, "glm5_flash", &config)?;
                         resolve_speculator(&mut request, &snapshot, "glm5_flash", &config)?;
                         resolve_settings(&mut request, "glm5_flash", &config)?;
+                        let view = request.attention.select(&snapshot)?;
                         let mut options = options(&request)?;
+                        options.vision = glm_flash_vision_view(&request, "glm5_flash", &view);
+                        let ownership = cuteafd_loader::plan::spec::DraftOwnership::selected("glm5_flash", &request.speculator);
+                        options.draft_ownership = Some(ownership);
                         let tp2_dflash = tp2_dflash(&request, "glm5_flash", &config)?;
                         let layout = options.layout.as_mut().unwrap();
                         layout.tp2_dflash = tp2_dflash;
+                        if !ownership.uses_checkpoint() { layout.native_mtp_layers = 0; }
                         layout.rtx_bytes = totals.to_vec();
-                        let report = cuteafd_loader::plan::plan_spark_count(&snapshot, &options, sparks, Some(sparks))?;
+                        let report = cuteafd_loader::plan::PlanInput::open_view(&view)?
+                            .plan_spark_count(&options, sparks, Some(sparks))?;
                         anyhow::ensure!(report.fits && report.placement_supported, "{label} refused: {:?}", report.hints);
                         let memory = report.memory_layout.as_ref().context("memory layout")?;
                         let placed = report.solver_placement.as_ref().context("placement")?;
@@ -2445,6 +2452,7 @@ mod tests {
 
     #[test]
     fn kv_cache_keys_refuse_wrong_kinds_fixed_formats_and_values_without_a_layout() {
+        use cuteafd_core::MlaKvLayout as Mla;
         let refused = |family: &str, config: &[(&str, &str)]| format!("{:#}", resolved_kv(family, config).unwrap_err());
         // A key for a kind of cache the family does not store names the family and its keys.
         for (family, key) in [("glm5", "GQA_KV_CACHE"), ("glm5", "SWA_KV_CACHE"), ("glm5_flash", "SWA_KV_CACHE"),
