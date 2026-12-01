@@ -580,6 +580,45 @@ mod draft_cli_tests {
         args
     }
 
+    /// The names and geometry are constructed.
+    #[test]
+    fn one_selection_takes_the_requested_precision_and_record() {
+        use cuteafd_core::{attention::AttentionPrecision, MlaKvLayout};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("PROGRAMS.json");
+        let (route, alternate) = ("glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_m64_bf16");
+        let raw = serde_json::json!({"programs": [{"name": route, "geometry": {"record_bytes": 528}},
+            {"name": alternate, "geometry": {"attention_precision": "bf16"}}]});
+        std::fs::write(&path, raw.to_string()).unwrap();
+        let manifest = path.to_str().unwrap();
+        let check = || for (value, precision) in [("bf16", AttentionPrecision::Bf16), ("fp8", AttentionPrecision::Fp8)] {
+            let args = parse(&["--manifest", manifest, "--attention-precision", value]);
+            let launch = select_launch(&args, MlaKvLayout::Fp8).unwrap();
+            assert_eq!((launch.launch().family, launch.launch().record, launch.launch().precision),
+                ("glm5_flash", MlaKvLayout::Fp8, precision));
+            let programs = launch.manifest()["programs"].as_array().unwrap();
+            assert_eq!((programs.len(), &programs[0]["name"]), (1, &serde_json::json!(route)), "{value}");
+            assert_eq!(programs[0]["geometry"]["attention_precision"] == "bf16", value == "bf16");
+            assert_eq!(launch.raw(), &raw, "{value}");
+        };
+        check();
+        // Without PROGRAMS.json, the old library's manifest is used.
+        std::fs::rename(&path, directory.path().join("DSV4_PROGRAMS.json")).unwrap();
+        check();
+        std::fs::remove_file(directory.path().join("DSV4_PROGRAMS.json")).unwrap();
+        let error = select_launch(&parse(&["--manifest", manifest]), MlaKvLayout::Fp8).unwrap_err();
+        assert!(format!("{error:#}").starts_with(&format!("reading {manifest}")), "{error:#}");
+        assert_eq!(parse(&[]).mla_kv_cache, MlaKvLayout::Fp8);
+        // Flash doesn't serve these yet. EXLR8 never takes them.
+        for (value, record) in [("bf16", MlaKvLayout::Bf16), ("i8", MlaKvLayout::I8), ("i4", MlaKvLayout::I4)] {
+            assert_eq!(parse(&["--mla-kv-cache", value]).mla_kv_cache, record);
+            assert!(record.glm("glm5_flash").is_err(), "{value}");
+            assert_eq!(check_native_record(record).unwrap_err().to_string(),
+                format!("EXLR8 GLM Flash stores fp8 latent records, not {value}"));
+        }
+        check_native_record(MlaKvLayout::Fp8).unwrap();
+    }
+
     #[test]
     fn plan_and_serve_auto_share_checkpoint_topology_resolution() {
         use clap::Parser;

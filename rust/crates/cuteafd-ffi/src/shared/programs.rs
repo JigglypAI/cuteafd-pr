@@ -2226,6 +2226,58 @@ void mock_sms(int count) {{ sms = count; }}
         }
     }
 
+    /// A launch plans and loads the precision it asks for. If a BF16 export is missing, it's refused
+    /// just as the old calls refuse it, and the FP8 one never runs in its place.
+    #[test]
+    fn a_launch_uses_the_precision_it_asks_for_or_is_refused() {
+        use cuteafd_core::attention::{sparse_mla_precision_stem, AttentionPrecision};
+        use cuteafd_core::coordinator_programs::launch::LaunchPrograms;
+        let fp8_launch = |precision| LaunchPrograms { family: "glm5_flash", record: cuteafd_core::MlaKvLayout::Fp8, precision };
+        let keep = |name: &str| RECORD_BASES.contains(&name);
+        let routes: Vec<&str> = RECORD_BASES.into_iter().filter(|base| sparse_mla_precision_stem(base).is_some()).collect();
+        assert_eq!(routes.len(), 4);
+        let entries = record_entries();
+        let mock = RecordMock::new(&entries);
+        let library = mock.library();
+        mock.set(&library, b"mock_sms", 188);
+        mock.set(&library, b"mock_fail", 0);
+        for precision in [AttentionPrecision::Bf16, AttentionPrecision::Fp8] {
+            let bf16 = precision == AttentionPrecision::Bf16;
+            let launch = selected(&mock.manifest, fp8_launch(precision));
+            let programs = library.programs().unwrap().for_launch(&launch, None, keep).unwrap();
+            for &route in &routes {
+                let export = if bf16 { format!("{route}_bf16") } else { route.to_owned() };
+                assert_eq!(programs.export_name(route), Some(export.as_str()), "{precision}");
+                assert!(!programs.contains(&format!("{route}_bf16")), "{route}, {precision}");
+                programs.program(route, &["p"]).unwrap();
+                assert_eq!(mock.last(&library, b"mock_loaded"), export, "{precision}");
+                let planned: Vec<_> = launch.manifest()["programs"].as_array().unwrap().iter()
+                    .filter(|entry| entry["name"] == route || entry["name"] == format!("{route}_bf16")).collect();
+                assert_eq!(planned.len(), 1, "{route}, {precision}");
+                assert_eq!(planned[0]["geometry"]["attention_precision"] == "bf16", bf16, "{route}, {precision}");
+            }
+        }
+        let missing = "glmf_sparse_mla_decode_m128_bf16";
+        let entries: Vec<_> = entries.into_iter().filter(|entry| entry["name"] != missing).collect();
+        let mock = RecordMock::new(&entries);
+        let library = mock.library();
+        mock.set(&library, b"mock_sms", 188);
+        let run = |precision| {
+            let launch = selected(&mock.manifest, fp8_launch(precision));
+            let old = library.programs().unwrap().with_manifest(&mock.manifest).unwrap().with_sparse_mla_precision(precision, keep);
+            [old, library.programs().unwrap().for_launch(&launch, None, keep)]
+        };
+        for result in run(AttentionPrecision::Bf16) {
+            let error = result.err().expect("BF16 was accepted without its export");
+            assert_eq!(format!("{error:#}"),
+                format!("ATTENTION_PRECISION=bf16 requires missing coordinator export {missing}"));
+        }
+        for result in run(AttentionPrecision::Fp8) {
+            let route = missing.strip_suffix("_bf16").unwrap();
+            assert_eq!(result.unwrap().export_name(route), Some(route));
+        }
+    }
+
     /// BF16 arithmetic runs another export under the normal name. The specs, and every error,
     /// must name the export at the index that is loaded and launched.
     #[test]
