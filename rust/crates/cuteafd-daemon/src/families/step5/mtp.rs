@@ -371,7 +371,7 @@ const STAGE_STATUS_OFFSET: usize = STAGE_BATCH_MAX * 4;
 /// earlier acquisitions if a later sequence is out of bounds, already busy, or
 /// duplicated in the batch.
 fn acquire_busy_slots(busy: &[std::cell::Cell<bool>], sequences: &[u64]) -> Result<()> {
-    let mut acquired = Vec::with_capacity(sequences.len());
+    let mut acquired: Vec<usize> = Vec::with_capacity(sequences.len());
     for &seq in sequences {
         let Some(slot) = usize::try_from(seq).ok().and_then(|idx| busy.get(idx)) else {
             for idx in acquired {
@@ -834,12 +834,12 @@ impl<'a> StageOwner<'a> {
         self.attention.project_on(total_rows, self.metadata[0].buffer, &stream)?;
         let projected = self.attention.predictor_projection()?;
         let projected = if let Some(compact) = &self.compact {
-            compact.enqueue(&stream, projected, total_rows, 64)?
+            compact.enqueue_format(&stream, projected, total_rows, 64, self.kv_format)?
         } else {
             projected
         };
 
-        let row_bytes = self.kv_format.plane_record_bytes(4, 192);
+        let row_bytes = self.kv_format.plane_record_bytes(4, 192)[0];
         let mut kv_copies = Vec::with_capacity(prepared.len() * 4);
         for &(item, _, components, start) in &prepared {
             for run in cache
