@@ -510,36 +510,28 @@ pub(crate) fn sm_peer_copy_for_stream(
 /// every source writer and destination reader/rewrite.
 pub(crate) unsafe fn copy_device_ordered(library: &NativeLibrary, destination: CuteafdDeviceBuffer,
     source: CuteafdDeviceBuffer, bytes: usize, stream: *mut c_void) -> Result<()> {
-    // SAFETY: forwarded from caller's identical single-region contract.
-    unsafe { copy_device_ordered_batch(library, &[(destination, source, bytes)], stream) }
+    ensure!(destination.device_id == source.device_id && bytes <= destination.bytes && bytes <= source.bytes,
+        "device-ordered copy exceeds admitted same-device buffers");
+    if bytes == 0 || destination.ptr == source.ptr { return Ok(()); }
+    if sm_peer_copy_for(true, bytes, DECODE_PEER_COPY_BYTES) {
+        // SAFETY: caller retains both regions; the issuing stream orders all readers.
+        unsafe { library.sm_copy_regions(&[(destination.ptr, source.ptr.cast_const(), bytes as u64)], stream) }
+    } else {
+        // SAFETY: caller retains both regions, as for the existing wide copy path.
+        unsafe { library.copy_d2d_async(destination, source, bytes, stream) }
+    }
 }
 
-/// Batched variant of [`copy_device_ordered`]: packs consecutive decode-sized
-/// same-device copies into up to [`cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS`]
-/// regions per `cuteafd_sm_copy_regions` launch while preserving exact stream order
-/// around wider copy-engine transfers.
-///
-/// # Safety
-/// Every admitted buffer and `stream` survive completion, stream order covers
-/// every source writer and destination reader/rewrite, and consecutive
-/// SM-eligible regions within the slice do not overlap each other.
-pub(crate) unsafe fn copy_device_ordered_batch(
-    library: &NativeLibrary,
+/// Pure routing helper for [`copy_device_ordered_batch`]: validates every entry
+/// up front (all-or-nothing on device/extent errors before any launch), skips
+/// zero-byte and same-pointer no-ops, batches SM-eligible entries up to
+/// [`cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS`], and flushes buffered SM
+/// regions before any wide copy-engine transfer and at slice end.
+fn dispatch_device_ordered_batch(
     copies: &[(CuteafdDeviceBuffer, CuteafdDeviceBuffer, usize)],
-    stream: *mut c_void,
+    mut flush_sm: impl FnMut(&[(*mut c_void, *const c_void, u64)]) -> Result<()>,
+    mut copy_wide: impl FnMut(CuteafdDeviceBuffer, CuteafdDeviceBuffer, usize) -> Result<()>,
 ) -> Result<()> {
-    const MAX_REGIONS: usize = cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS;
-    let mut pending = [(std::ptr::null_mut(), std::ptr::null(), 0u64); MAX_REGIONS];
-    let mut count = 0usize;
-    let flush = |pending: &mut [(*mut c_void, *const c_void, u64)], count: &mut usize| -> Result<()> {
-        if *count > 0 {
-            let n = *count;
-            *count = 0;
-            // SAFETY: caller guarantees every non-overlapping region stays live through stream drain.
-            unsafe { library.sm_copy_regions(&pending[..n], stream)?; }
-        }
-        Ok(())
-    };
     for &(destination, source, bytes) in copies {
         ensure!(
             destination.device_id == source.device_id
@@ -547,6 +539,11 @@ pub(crate) unsafe fn copy_device_ordered_batch(
                 && bytes <= source.bytes,
             "device-ordered copy exceeds admitted same-device buffers"
         );
+    }
+    const MAX_REGIONS: usize = cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS;
+    let mut pending = [(std::ptr::null_mut(), std::ptr::null(), 0u64); MAX_REGIONS];
+    let mut count = 0usize;
+    for &(destination, source, bytes) in copies {
         if bytes == 0 || destination.ptr == source.ptr {
             continue;
         }
@@ -554,15 +551,56 @@ pub(crate) unsafe fn copy_device_ordered_batch(
             pending[count] = (destination.ptr, source.ptr.cast_const(), bytes as u64);
             count += 1;
             if count == MAX_REGIONS {
-                flush(&mut pending, &mut count)?;
+                let n = count;
+                count = 0;
+                flush_sm(&pending[..n])?;
             }
         } else {
-            flush(&mut pending, &mut count)?;
-            // SAFETY: caller retains both regions, as for the existing wide copy path.
-            unsafe { library.copy_d2d_async(destination, source, bytes, stream)?; }
+            if count > 0 {
+                let n = count;
+                count = 0;
+                flush_sm(&pending[..n])?;
+            }
+            copy_wide(destination, source, bytes)?;
         }
     }
-    flush(&mut pending, &mut count)
+    if count > 0 {
+        flush_sm(&pending[..count])?;
+    }
+    Ok(())
+}
+
+/// Batched variant of [`copy_device_ordered`]: validates all entries up front,
+/// packs decode-sized same-device copies into up to
+/// [`cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS`] regions per
+/// `cuteafd_sm_copy_regions` launch, and preserves exact stream order around
+/// wider copy-engine transfers.
+///
+/// # Safety
+/// Every admitted buffer and `stream` survive completion, and stream order
+/// covers every upstream writer and downstream reader/rewrite. All SM-eligible
+/// regions buffered between flushes (up to `SM_COPY_MAX_REGIONS`, including
+/// entries separated in `copies` by skipped zero-byte or same-pointer no-ops)
+/// execute concurrently in one launch with no ordering between them: no
+/// destination may overlap any other entry's source or destination within a
+/// flush window, and only wide copy-engine transfers and the end of `copies`
+/// act as ordering points.
+pub(crate) unsafe fn copy_device_ordered_batch(
+    library: &NativeLibrary,
+    copies: &[(CuteafdDeviceBuffer, CuteafdDeviceBuffer, usize)],
+    stream: *mut c_void,
+) -> Result<()> {
+    dispatch_device_ordered_batch(
+        copies,
+        |regions| {
+            // SAFETY: caller guarantees every non-overlapping region stays live through stream drain.
+            unsafe { library.sm_copy_regions(regions, stream) }
+        },
+        |destination, source, bytes| {
+            // SAFETY: caller retains both regions, as for the existing wide copy path.
+            unsafe { library.copy_d2d_async(destination, source, bytes, stream) }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -602,11 +640,112 @@ mod peer_copy_choice_tests {
     }
 
     #[test]
-    fn copy_device_ordered_batch_rejects_device_or_extent_mismatch_before_launch() {
-        // Pure helper contract: verify chunk boundary and routing alignment with SM_COPY_MAX_REGIONS.
-        assert_eq!(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS, 64);
-        assert!(super::sm_peer_copy_for(true, 4 * 1024, super::DECODE_PEER_COPY_BYTES));
-        assert!(!super::sm_peer_copy_for(true, super::DECODE_PEER_COPY_BYTES + 1, super::DECODE_PEER_COPY_BYTES));
+    fn copy_device_ordered_batch_chunks_orders_skips_and_validates_all_or_nothing() -> anyhow::Result<()> {
+        use super::{dispatch_device_ordered_batch, DECODE_PEER_COPY_BYTES};
+        use cuteafd_ffi::CuteafdDeviceBuffer;
+        use std::ffi::c_void;
+
+        let buf = |addr: usize, bytes: usize, device_id: i32| CuteafdDeviceBuffer {
+            ptr: addr as *mut c_void,
+            bytes,
+            device_id,
+            flags: 0,
+        };
+        let max = cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS;
+        assert_eq!(max, 64);
+
+        // 1. Exact 64-region batch flushes in 1 SM launch; 65 regions flush as (64, 1).
+        for (total, expected_batches) in [(0usize, vec![]), (1, vec![1]), (64, vec![64]), (65, vec![64, 1]), (129, vec![64, 64, 1])] {
+            let copies: Vec<_> = (0..total)
+                .map(|i| (buf(0x10_0000 + i * 4096, 4096, 0), buf(0x20_0000 + i * 4096, 4096, 0), 4096))
+                .collect();
+            let mut sm_batches = Vec::new();
+            let mut wide_calls = 0usize;
+            dispatch_device_ordered_batch(
+                &copies,
+                |regions| {
+                    sm_batches.push(regions.len());
+                    Ok(())
+                },
+                |_, _, _| {
+                    wide_calls += 1;
+                    Ok(())
+                },
+            )?;
+            assert_eq!(sm_batches, expected_batches, "total={total}");
+            assert_eq!(wide_calls, 0);
+        }
+
+        // 2. Wide copy flushes buffered SM regions before executing, and zero-byte / same-ptr
+        //    no-ops are skipped without splitting surrounding SM regions.
+        #[derive(Debug, PartialEq, Eq)]
+        enum Op {
+            Sm(Vec<(usize, usize, u64)>),
+            Wide(usize, usize, usize),
+        }
+        let wide_bytes = DECODE_PEER_COPY_BYTES + 16;
+        let copies = vec![
+            (buf(0x1000, 4096, 0), buf(0x2000, 4096, 0), 1024),        // SM #1
+            (buf(0x3000, 4096, 0), buf(0x4000, 4096, 0), 0),           // zero-byte skip
+            (buf(0x5000, 4096, 0), buf(0x5000, 4096, 0), 512),         // same-pointer skip
+            (buf(0x6000, 4096, 0), buf(0x7000, 4096, 0), 2048),        // SM #2 (coalesced with #1)
+            (buf(0x100_0000, wide_bytes, 0), buf(0x200_0000, wide_bytes, 0), wide_bytes), // wide
+            (buf(0x8000, 4096, 0), buf(0x9000, 4096, 0), 256),         // SM #3 (after wide)
+        ];
+        let ops = std::cell::RefCell::new(Vec::new());
+        dispatch_device_ordered_batch(
+            &copies,
+            |regions| {
+                ops.borrow_mut().push(Op::Sm(
+                    regions.iter().map(|&(d, s, n)| (d as usize, s as usize, n)).collect(),
+                ));
+                Ok(())
+            },
+            |dst, src, n| {
+                ops.borrow_mut().push(Op::Wide(dst.ptr as usize, src.ptr as usize, n));
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            ops.into_inner(),
+            vec![
+                Op::Sm(vec![(0x1000, 0x2000, 1024), (0x6000, 0x7000, 2048)]),
+                Op::Wide(0x100_0000, 0x200_0000, wide_bytes),
+                Op::Sm(vec![(0x8000, 0x9000, 256)]),
+            ]
+        );
+
+        // 3. Only zero-byte and same-pointer entries emit zero launches.
+        let noop_calls = std::cell::Cell::new(0usize);
+        dispatch_device_ordered_batch(
+            &[
+                (buf(0x1000, 1024, 0), buf(0x2000, 1024, 0), 0),
+                (buf(0x3000, 1024, 0), buf(0x3000, 1024, 0), 512),
+            ],
+            |_| { noop_calls.set(noop_calls.get() + 1); Ok(()) },
+            |_, _, _| { noop_calls.set(noop_calls.get() + 1); Ok(()) },
+        )?;
+        assert_eq!(noop_calls.get(), 0);
+
+        // 4. Device mismatch and dst/src extent overflows fail closed up front with ZERO launches,
+        //    even when preceded by valid SM and wide entries.
+        let valid = (buf(0x1000, 4096, 0), buf(0x2000, 4096, 0), 1024);
+        let bad_cases = [
+            (buf(0x3000, 4096, 0), buf(0x4000, 4096, 1), 1024), // device mismatch
+            (buf(0x3000, 512, 0), buf(0x4000, 4096, 0), 1024),  // dst extent overflow
+            (buf(0x3000, 4096, 0), buf(0x4000, 512, 0), 1024),  // src extent overflow
+        ];
+        for bad in bad_cases {
+            let launches = std::cell::Cell::new(0usize);
+            let err = dispatch_device_ordered_batch(
+                &[valid, bad],
+                |_| { launches.set(launches.get() + 1); Ok(()) },
+                |_, _, _| { launches.set(launches.get() + 1); Ok(()) },
+            );
+            assert!(err.is_err());
+            assert_eq!(launches.get(), 0, "validation must be all-or-nothing before any launch");
+        }
+        Ok(())
     }
 }
 
