@@ -1007,6 +1007,40 @@ impl Drop for EndpointReservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    // Keep the exact loopback addresses bound until all test-owned seals have
+    // been removed. Scoped servers borrow the listeners; even an unwind joins
+    // them before this owner drops. Production seals remain immutable.
+    struct TestPeerOwner {
+        listeners: Vec<TcpListener>,
+        peers: Vec<SocketAddr>,
+    }
+    impl TestPeerOwner {
+        fn bind(count: usize) -> Result<Self> {
+            let listeners = (0..count).map(|_| TcpListener::bind("127.0.0.1:0"))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            Self::new(listeners)
+        }
+        fn new(listeners: Vec<TcpListener>) -> Result<Self> {
+            let peers = listeners.iter().map(TcpListener::local_addr)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let current = seals().lock().map_err(|_| anyhow::anyhow!("worker selection seals poisoned"))?;
+            ensure!(peers.iter().all(|peer| !current.contains_key(peer)), "test peer already has a seal");
+            drop(current);
+            Ok(Self { listeners, peers })
+        }
+    }
+    impl Drop for TestPeerOwner {
+        fn drop(&mut self) {
+            // An assertion while holding the mutex may have poisoned it; do
+            // not panic during an unwind or clear the poison for other users.
+            let mut current = seals().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for peer in &self.peers { current.remove(peer); }
+            // Drop runs before the listener fields are dropped.
+        }
+    }
+
     fn session(header: &crate::ExpertProtocolV2RequestHeader) -> crate::SparkSessionShape {
         crate::SparkSessionShape { row_count: header.row_count, hidden_dim: header.hidden_dim,
             hidden_dtype: header.hidden_dtype, route_count: header.route_count,
@@ -1016,6 +1050,86 @@ mod tests {
     fn identity() -> WorkerIdentity { WorkerIdentity { checkpoint: "0".repeat(64), manifest: None, geometry: [6144, 384, 8, 2048, 70], world: 2 } }
     pub(super) fn executions(decode: u32, prefill: u32, unit: u32, units: u8) -> SparkExecutions {
         SparkExecutions::admit(&[decode], prefill, unit, units, &cuteafd_core::EXL3_CAPACITIES).unwrap()
+    }
+
+    // Only the accept is nonblocking. The accepted stream retains normal
+    // blocking IO; receive_worker_selection sets its existing message limits.
+    fn accept_test_connection(listener: &TcpListener, timeout: Duration) -> Result<TcpStream> {
+        listener.set_nonblocking(true)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    ensure!(std::time::Instant::now() < deadline, "test admission accept timed out");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    #[test]
+    fn test_admission_accept_times_out_without_connection() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let error = accept_test_connection(&listener, Duration::from_millis(1)).unwrap_err();
+        assert_eq!(error.to_string(), "test admission accept timed out");
+        Ok(())
+    }
+
+    #[test]
+    fn test_peer_owner_cleans_seals_on_error_and_unwind() -> Result<()> {
+        // Keep both addresses bound across owner lifetimes, so this does not
+        // depend on the OS reusing an ephemeral port or on test scheduling.
+        let held = TcpListener::bind("127.0.0.1:0")?;
+        let peer = held.local_addr()?;
+        let other = TestPeerOwner::bind(1)?;
+        let other_peer = other.peers[0];
+        let selection = admission_selection();
+        let mut replacement = selection.clone();
+        replacement.identity.checkpoint = "b".repeat(64);
+        let digest = selection.digest()?;
+        let replacement_digest = replacement.digest()?;
+        assert_ne!(digest, replacement_digest);
+        let publish = |peer, selection: &WorkerSelection| -> Result<()> {
+            let installed = InstalledModelAdmission::new(0, selection.clone(), Some(admission_report(selection)))?;
+            let seal = PeerSeal { digest: selection.digest()?, admission: None,
+                endpoints: installed.endpoints.clone() };
+            let mut current = seals().lock().map_err(|_| anyhow::anyhow!("worker selection seals poisoned"))?;
+            ensure!(!current.contains_key(&peer), "test seal already present");
+            current.insert(peer, seal);
+            Ok(())
+        };
+        publish(other_peer, &selection)?;
+        // Refusing to construct a second owner must not remove the first seal.
+        assert!(TestPeerOwner::new(vec![other.listeners[0].try_clone()?]).is_err());
+        for unwind in [false, true] {
+            let result = std::panic::catch_unwind(|| -> Result<()> {
+                let owner = TestPeerOwner::new(vec![held.try_clone()?])?;
+                publish(owner.peers[0], &selection)?;
+                assert_eq!(peer_selection_digest(peer)?, Some(digest.clone()));
+                if unwind { panic!("test owner unwind"); }
+                anyhow::bail!("test owner early return")
+            });
+            if unwind {
+                assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"test owner unwind"));
+            } else {
+                assert_eq!(result.unwrap().unwrap_err().to_string(), "test owner early return");
+            }
+            assert!(peer_selection_digest(peer)?.is_none());
+            assert_eq!(peer_selection_digest(other_peer)?, Some(digest.clone()));
+            {
+                let owner = TestPeerOwner::new(vec![held.try_clone()?])?;
+                publish(owner.peers[0], &replacement)?;
+                assert_eq!(peer_selection_digest(peer)?, Some(replacement_digest.clone()));
+            }
+            assert!(peer_selection_digest(peer)?.is_none());
+            assert_eq!(peer_selection_digest(other_peer)?, Some(digest.clone()));
+        }
+        Ok(())
     }
 
     #[test]
@@ -1083,8 +1197,9 @@ mod tests {
             else { worker.manifest.as_mut().unwrap().name = "bit325".into(); }
             let selection = WorkerSelection::new(coordinator.clone(), &[13])?
                 .with_model(admission_selection().model().unwrap().clone())?;
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let peer = listener.local_addr()?;
+            let owner = TestPeerOwner::bind(1)?;
+            let listener = &owner.listeners[0];
+            let peer = owner.peers[0];
             let pending = start_model_admission(&[peer], &selection, Duration::from_secs(3))?;
             let (mut stream, _) = listener.accept()?;
             let received = receive_worker_selection(&stream, 0, Duration::from_secs(3))?;
@@ -1144,8 +1259,9 @@ mod tests {
         selection.validate_for(&worker)?;
         assert_eq!(selection.digest()?, WorkerSelection::new(worker.clone(), &[1])?.digest()?);
         let selection = selection.with_model(admission_selection().model().unwrap().clone())?;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let peer = listener.local_addr()?;
+        let owner = TestPeerOwner::bind(1)?;
+        let listener = &owner.listeners[0];
+        let peer = owner.peers[0];
         let pending = start_model_admission(&[peer], &selection, Duration::from_secs(3))?;
         let (mut stream, _) = listener.accept()?;
         let received = receive_worker_selection(&stream, 0, Duration::from_secs(3))?;
@@ -1241,15 +1357,11 @@ mod tests {
         model.endpoints = vec![endpoint, endpoint,
             cuteafd_core::SparkEndpoint { ring_depth: Some(2), ..endpoint }];
         let installed = InstalledModelAdmission::new(0, selection.clone(), Some(admission_report(&selection)))?;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let peer = listener.local_addr()?;
+        let owner = TestPeerOwner::bind(1)?;
+        let listener = &owner.listeners[0];
+        let peer = owner.peers[0];
         seals().lock().unwrap().insert(peer, PeerSeal { digest: selection.digest()?,
             admission: None, endpoints: installed.endpoints.clone() });
-        struct RemoveSeal(SocketAddr);
-        impl Drop for RemoveSeal {
-            fn drop(&mut self) { seals().lock().unwrap().remove(&self.0); }
-        }
-        let _seal = RemoveSeal(peer);
         let header = crate::ExpertProtocolV2RequestHeader {
             request_id: 1, placement_version: 1, layer_id: 13, row_count: 80,
             hidden_dim: 6144, hidden_dtype: crate::ExpertV2Dtype::Bf16,
@@ -1281,7 +1393,8 @@ mod tests {
         assert!(layer_free.validate_request(&invalid).is_err());
         drop(layer_free);
         drop(second);
-        drop(_seal);
+        let _bound = listener.try_clone()?;
+        drop(owner);
         assert!(reserve_peer_endpoint(peer, &session(&header), None, Some(2)).is_err());
         assert!(reserve_peer_endpoint(peer, &session(&header), None, None)?.is_none());
         Ok(())
@@ -1385,13 +1498,14 @@ mod tests {
     fn coordinator_endpoint_credit_survives_selection_replay() -> Result<()> {
         let selection = admission_selection();
         let report = admission_report(&selection);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let peer = listener.local_addr()?;
+        let owner = TestPeerOwner::bind(1)?;
+        let listener = &owner.listeners[0];
+        let peer = owner.peers[0];
         std::thread::scope(|scope| -> Result<()> {
-            scope.spawn(|| -> Result<()> {
+            let server = scope.spawn(|| -> Result<()> {
                 let installed = InstalledModelAdmission::new(0, selection.clone(), Some(report))?;
                 for _ in 0..2 {
-                    let (mut stream, _) = listener.accept()?;
+                    let mut stream = accept_test_connection(listener, Duration::from_secs(10))?;
                     let received = receive_worker_selection(&stream, 0, Duration::from_secs(3))?;
                     ensure!(received == selection);
                     installed.acknowledge(&mut stream)?;
@@ -1413,6 +1527,7 @@ mod tests {
             drop(lease);
             assert!(reserve_peer_endpoint(peer, &session(&header), Some(4096), None)?.is_some());
             assert!(reserve_peer_endpoint(peer, &session(&header), Some(4097), None).is_err());
+            server.join().unwrap()?;
             Ok(())
         })
     }
@@ -1448,39 +1563,27 @@ mod tests {
                 report.row_indices_bytes = 640 * 4;
                 reports.push(report);
             }
-            let listeners = (0..6).map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
-                .collect::<std::io::Result<Vec<_>>>()?;
-            let peers = listeners.iter().map(|l| l.local_addr()).collect::<std::io::Result<Vec<_>>>()?;
+            let owner = TestPeerOwner::bind(6)?;
+            let peers = &owner.peers;
             std::thread::scope(|scope| -> Result<()> {
                 let mut servers = Vec::new();
-                for (rank, (listener, report)) in listeners.into_iter().zip(reports).enumerate() {
+                for (rank, (listener, report)) in owner.listeners.iter().zip(reports).enumerate() {
                     let selection = selection.clone();
                     servers.push(scope.spawn(move || -> Result<()> {
                         let installed = InstalledModelAdmission::new(rank, selection.clone(), Some(report))?;
-                        listener.set_nonblocking(true)?;
                         for _ in 0..3 {
-                            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                            let mut stream = loop {
-                                match listener.accept() {
-                                    Ok((stream, _)) => break stream,
-                                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                        ensure!(std::time::Instant::now() < deadline, "test admission accept timed out");
-                                        std::thread::sleep(Duration::from_millis(10));
-                                    }
-                                    Err(error) => return Err(error.into()),
-                                }
-                            };
+                            let mut stream = accept_test_connection(listener, Duration::from_secs(10))?;
                             assert_eq!(receive_worker_selection(&stream, rank, Duration::from_secs(5))?, selection);
                             installed.acknowledge(&mut stream)?;
                         }
                         Ok(())
                     }));
                 }
-                select_model_admission(&peers, &selection, Duration::from_secs(5))?;
+                select_model_admission(peers, &selection, Duration::from_secs(5))?;
                 for required in [1, 2, 4] {
-                    assert_eq!(require_peer_clients(&peers, endpoint, required).is_ok(), clients >= required);
+                    assert_eq!(require_peer_clients(peers, endpoint, required).is_ok(), clients >= required);
                 }
-                for peer in &peers {
+                for peer in peers {
                     assert_eq!(seals().lock().unwrap()[peer].endpoints.used.load(Ordering::Acquire), 0);
                 }
                 let mut header = crate::ExpertProtocolV2RequestHeader {
@@ -1496,8 +1599,8 @@ mod tests {
                 // Rank0's layer3 wave has completed, but its persistent QPs live.
                 header.layer_id = 7;
                 header.request_id = 8;
-                select_model_admission(&peers, &selection, Duration::from_secs(5))?;
-                for &peer in &peers {
+                select_model_admission(peers, &selection, Duration::from_secs(5))?;
+                for &peer in peers {
                     let seals = seals().lock().unwrap();
                     let endpoints = &seals[&peer].endpoints;
                     assert_eq!(endpoints.used.load(Ordering::Acquire).count_ones(), 1);
@@ -1506,14 +1609,14 @@ mod tests {
                 let mut remaining = Vec::new();
                 for index in 1..clients {
                     header.request_id += 1;
-                    for &peer in &peers {
+                    for &peer in peers {
                         let lease = reserve_peer_endpoint(peer, &session(&header), None, None)?.expect("typed endpoint lease");
                         assert_eq!(lease.index(), u32::try_from(index)?);
                         remaining.push(lease);
                     }
                 }
-                select_model_admission(&peers, &selection, Duration::from_secs(5))?;
-                for &peer in &peers {
+                select_model_admission(peers, &selection, Duration::from_secs(5))?;
+                for &peer in peers {
                     assert_eq!(seals().lock().unwrap()[&peer].endpoints.used.load(Ordering::Acquire).count_ones(), clients as u32);
                     let error = reserve_peer_endpoint(peer, &session(&header), None, None).err().expect("endpoint exhaustion");
                     assert!(error.to_string().contains("has no free ModelAdmission endpoint for capacity None / Bf16"));
@@ -1521,12 +1624,11 @@ mod tests {
                 for server in servers { server.join().unwrap()?; }
                 drop(remaining);
                 drop(first);
-                for peer in peers {
+                for &peer in peers {
                     assert_eq!(seals().lock().unwrap()[&peer].endpoints.used.load(Ordering::Acquire), 0);
                     let lease = reserve_peer_endpoint(peer, &session(&header), None, None)?.expect("released endpoint reusable");
                     assert_eq!(lease.index(), 0);
                     drop(lease);
-                    seals().lock().unwrap().remove(&peer);
                 }
                 Ok(())
             })?;
@@ -1708,14 +1810,15 @@ mod tests {
     fn selection_send_overlaps_load_and_wait_seals_only_valid_replies() -> Result<()> {
         let selection = admission_selection();
         let report = admission_report(&selection);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let peer = listener.local_addr()?;
+        let owner = TestPeerOwner::bind(1)?;
+        let listener = &owner.listeners[0];
+        let peer = owner.peers[0];
         let (loaded_tx, loaded_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| -> Result<()> {
             let worker_selection = &selection;
             let worker_report = &report;
             let worker = scope.spawn(move || -> Result<()> {
-                let (mut stream, _) = listener.accept()?;
+                let mut stream = accept_test_connection(listener, Duration::from_secs(10))?;
                 let received = receive_worker_selection(&stream, 0, Duration::from_secs(3))?;
                 // The coordinator can finish an independent load before Ready.
                 ensure!(&received == worker_selection);
@@ -1735,8 +1838,9 @@ mod tests {
 
     #[test]
     fn abandoned_selection_closes_control_without_waiting_for_ready() -> Result<()> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let peer = listener.local_addr()?;
+        let owner = TestPeerOwner::bind(1)?;
+        let listener = &owner.listeners[0];
+        let peer = owner.peers[0];
         let pending = start_model_admission(&[peer], &admission_selection(), Duration::from_secs(3))?;
         let (mut stream, _) = listener.accept()?;
         receive_worker_selection(&stream, 0, Duration::from_secs(3))?;
@@ -1750,8 +1854,9 @@ mod tests {
     #[test]
     fn malformed_ready_never_publishes_peer_seal() -> Result<()> {
         let selection = admission_selection();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let peer = listener.local_addr()?;
+        let owner = TestPeerOwner::bind(1)?;
+        let listener = &owner.listeners[0];
+        let peer = owner.peers[0];
         let pending = start_model_admission(&[peer], &selection, Duration::from_secs(3))?;
         let (mut stream, _) = listener.accept()?;
         receive_worker_selection(&stream, 0, Duration::from_secs(3))?;
@@ -1772,8 +1877,9 @@ mod tests {
             SparkEndpoint { ring_depth: None, capacity: 640, ingress: SparkIngress::Bf16, partial_reply_bytes: None },
             selection.model().unwrap().rings, 2, executions(80, 640, 640, 1))?);
         for shrink_selection in [true, false] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let peer = listener.local_addr()?;
+            let owner = TestPeerOwner::bind(1)?;
+            let listener = &owner.listeners[0];
+            let peer = owner.peers[0];
             let pending = start_model_admission(&[peer], &selection, Duration::from_secs(3))?;
             let (mut stream, _) = listener.accept()?;
             receive_worker_selection(&stream, 0, Duration::from_secs(3))?;
@@ -1795,12 +1901,13 @@ mod tests {
     fn model_admission_returns_rank_reports_and_rejects_changed_reconnect() {
         let selection = admission_selection();
         let report = admission_report(&selection);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let peer = listener.local_addr().unwrap();
+        let owner = TestPeerOwner::bind(1).unwrap();
+        let listener = &owner.listeners[0];
+        let peer = owner.peers[0];
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for changed in [false, false, true] {
-                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut stream = accept_test_connection(listener, Duration::from_secs(10)).unwrap();
                     let received = receive_worker_selection(&stream, 0, Duration::from_secs(3)).unwrap();
                     let mut response = report.clone();
                     if changed { response.runtime.workspace_bytes += 1; }
