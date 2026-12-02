@@ -583,11 +583,12 @@ compressed pool, SWA-128 rings and compressor pending planes replicated;
 
 The planned eager admission uses one serialized prefill unit; bundled dSpark's
 tap owner bounds that unit to 128 rows. Explicit larger units or multiple
-waves are refused rather than silently reduced. For private eager memory
-projection select `DECODE_GRAPHS=off` and `HOST_CACHE_BYTES=0`; no graph reserve
-is fabricated before ARC measurement and no host cache is claimed. The family
-remains Planned until standard serving qualification.
-The hidden internal eager qualification command `serve-ernie55f` is loopback-only,
+waves are refused rather than silently reduced. For the host-off eager memory
+projection select `DECODE_GRAPHS=off` and `HOST_CACHE_BYTES=0`. Separate private
+graph and retained host calibration modes admit explicit owners with a fixed
+>=2M pool and explicit RTX expert layers, as described above; the modes cannot
+be enabled together. The family remains Planned until standard serving
+qualification. The hidden internal qualification command `serve-ernie55f` is loopback-only,
 requires `--gateway off`, and admits only 1 RTX + 2 Sparks or 2 RTX + 0 Sparks.
 Its min layout requires current per-rank Spark memory samples; it is not the
 public `serve` or `run.sh` family entry. Tool/media/schema requests are not
