@@ -6,9 +6,6 @@ import hashlib
 import json
 from pathlib import Path
 
-import transformers
-from transformers import AutoTokenizer
-
 from ergo.recipe import SOURCE_REPO, SOURCE_REVISION
 from panel_corpus import HeldoutLengthWitness, V3_PANEL, prepare_panel_corpus
 
@@ -24,9 +21,11 @@ LENGTH_WITNESS = HeldoutLengthWitness(
 
 
 def native_tokenizer(source):
+    import transformers
+
     if source.name != SOURCE_REVISION or transformers.__version__ != "5.25.0":
         raise ValueError("Ergo calibration requires its pinned source and Transformers 5.25.0")
-    tokenizer = AutoTokenizer.from_pretrained(source, local_files_only=True, trust_remote_code=False)
+    tokenizer = transformers.AutoTokenizer.from_pretrained(source, local_files_only=True, trust_remote_code=False)
     if (tokenizer.__class__.__name__ != "ErgoTokenizer" or len(tokenizer) != 262144
             or hashlib.sha256(tokenizer.chat_template.encode()).hexdigest() != TEMPLATE_SHA256):
         raise ValueError("Ergo vocabulary, tokenizer class or chat template differs from the source")

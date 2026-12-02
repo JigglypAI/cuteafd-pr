@@ -322,6 +322,19 @@ def _call_kwargs_for(fn, kwargs: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def check_long_context_length(meta, tokens, token_hash, max_context, heldout_length_witness):
+    """Check the native rendering against the pinned record and its model limit."""
+    rid = meta["id"]
+    low, high = LONG_CONTEXT_LENGTH_BOUNDS[meta["length_class"]]
+    witnessed = (heldout_length_witness is not None and meta["split"] == "heldout"
+                 and (rid, meta["length_class"], meta["content_sha256"], tokens, token_hash)
+                 == heldout_length_witness[3:])
+    if not low <= tokens <= high and not witnessed:
+        raise ValueError(f"{rid}: rendered length {tokens} outside declared {meta['length_class']!r} bounds [{low}, {high}]")
+    if max_context is not None and (type(max_context) is not int or max_context <= 0 or tokens > max_context):
+        raise ValueError(f"{rid}: rendered length {tokens} exceeds model max_context {max_context}")
+
+
 def render_long_context_record(
     record: Mapping[str, Any],
     tokenizer: Any,
@@ -365,15 +378,8 @@ def render_long_context_record(
     else:
         reasoning_stats = {"history_reasoning_preserved": None, "final_reasoning_preserved": None}
 
-    low, high = LONG_CONTEXT_LENGTH_BOUNDS[meta["length_class"]]
     token_hash = ids_sha256(raw)
-    witnessed = (heldout_length_witness is not None and meta["split"] == "heldout"
-                 and (rid, meta["length_class"], meta["content_sha256"], len(raw), token_hash)
-                 == heldout_length_witness[3:])
-    if not low <= len(raw) <= high and not witnessed:
-        raise ValueError(f"{rid}: rendered length {len(raw)} outside declared {meta['length_class']!r} bounds [{low}, {high}]")
-    if max_context is not None and (type(max_context) is not int or max_context <= 0 or len(raw) > max_context):
-        raise ValueError(f"{rid}: rendered length {len(raw)} exceeds model max_context {max_context}")
+    check_long_context_length(meta, len(raw), token_hash, max_context, heldout_length_witness)
 
     entry = dict(
         id=rid, component="long_context", split=meta["split"], length_class=meta["length_class"],

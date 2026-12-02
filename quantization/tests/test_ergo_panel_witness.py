@@ -28,3 +28,32 @@ def test_ergo_native_heldout_length_witness():
     with pytest.raises(ValueError, match="exceeds model max_context"):
         render_long_context_record(record, tokenizer, heldout_length_witness=LENGTH_WITNESS,
                                    max_context=LENGTH_WITNESS.tokens - 1)
+
+
+def test_offline_length_admission_checks_every_frozen_record_field():
+    from ergo.prepare_corpus import LENGTH_WITNESS
+    from panel_corpus import check_long_context_length
+
+    # The archived source/text and rendered-ID hashes are sufficient for the
+    # length decision; the separate test above checks the pinned native renderer.
+    w = LENGTH_WITNESS
+    meta = dict(id=w.record_id, split="heldout", length_class=w.length_class, content_sha256=w.content_sha256)
+
+    def check(record=meta, length=w.tokens, ids=w.input_ids_sha256, limit=w.tokens, witness=w):
+        check_long_context_length(record, length, ids, limit, witness)
+
+    check()
+    cases = [
+        dict(witness=None), dict(record=meta | {"id": "lc-32k-hold-01"}),
+        dict(record=meta | {"split": "calibration"}), dict(record=meta | {"length_class": "16k"}),
+        dict(record=meta | {"content_sha256": w.input_ids_sha256}),
+        dict(length=w.tokens - 1), dict(ids=w.content_sha256),
+    ]
+    for case in cases:
+        with pytest.raises(ValueError, match=r"rendered length 4558[01] outside declared"):
+            check(**case)
+    with pytest.raises(ValueError, match=r"45581 exceeds model max_context 45580"):
+        check(limit=w.tokens - 1)
+    check(length=44_236, witness=None)
+    with pytest.raises(ValueError, match=r"44237 outside declared '32k' bounds"):
+        check(length=44_237, witness=None)
