@@ -55,6 +55,21 @@ def test_metric_rejects_broken_gate_or_recovery(change):
         finish.check_metric(row | change)
 
 
+def test_down_evidence_requires_native_norm_and_measured_raw_error():
+    routed = k4() | dict(module='layers.1.feed_forward.experts.0.down_proj',
+                         heldout_objective=finish.norm_objective.GATE, heldout_raw_nmse=.02,
+                         hessian_route_gamma=True, hessian_row_weight=finish.norm_objective.SENSITIVITY)
+    shared = dict(module='layers.1.feed_forward.shared_down_proj', bits=8,
+                  heldout_passed=True, heldout_bar=.0001, heldout_nmse=.00001, heldout_rows=128,
+                  hessian_rows=1024, effective_bits_per_weight=8.01, heldout_raw_nmse=.00021,
+                  heldout_objective='native-shared-post-rmsnorm', hessian_objective='unit-route-inverse-native-rms')
+    for row, evidence in ((routed, 'hessian_route_gamma'), (shared, 'hessian_objective')):
+        finish.check_metric(row)
+        for change in ({evidence: None}, {'heldout_raw_nmse': float('nan')}, {'heldout_objective': 'raw'}):
+            with pytest.raises(ValueError, match='normalization evidence'):
+                finish.check_metric(row | change)
+
+
 def test_expected_inventory_requires_correct_width_and_layer(tmp_path, monkeypatch):
     monkeypatch.setattr(finish, 'BLOCKS', ['outer'])
     monkeypatch.setattr(finish, 'projections', lambda _: ({'output': {}}, {}))

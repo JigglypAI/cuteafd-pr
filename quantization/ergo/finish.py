@@ -19,7 +19,7 @@ from inkling2.handoff import native
 from inkling2.publish import LFS_ATTRIBUTES, publication_inventory, regular
 from kimi_k3.uniform_k2.storage import atomic_json, canonical, sha256_file
 from panel_corpus import V3_PANEL
-from . import recipe, transfer
+from . import norm_objective, recipe, transfer
 from .export import DirectMCWriter, Source, projections
 from .handoff import check_adoption
 from .publish import TARGET
@@ -54,6 +54,17 @@ def check_metric(row):
             or row.get('heldout_bar') != BARS[bits] or not 0 <= nmse <= BARS[bits]
             or not math.isfinite(bpw) or bpw < bits or row['heldout_rows'] < 1 or row['hessian_rows'] < 1):
         raise ValueError('failed or missing held-out fit evidence for ' + row['module'])
+    routed_down = bits == 4 and row['module'].endswith('.down_proj')
+    shared_down = row['module'].endswith('.shared_down_proj')
+    if routed_down or shared_down:
+        raw = row.get('heldout_raw_nmse')
+        if (not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw < 0
+                or (routed_down and (row.get('heldout_objective') != norm_objective.GATE
+                                     or row.get('hessian_row_weight') != norm_objective.SENSITIVITY
+                                     or row.get('hessian_route_gamma') is not True))
+                or (shared_down and (row.get('heldout_objective') != 'native-shared-post-rmsnorm'
+                                     or row.get('hessian_objective') != 'unit-route-inverse-native-rms'))):
+            raise ValueError('missing native down normalization evidence for ' + row['module'])
     if bits == 4:
         counts = [row[k] for k in ('natural_rows', 'augmented_rows', 'identity_rows')]
         ranks = row['augmented_rank_counts']
@@ -171,6 +182,8 @@ The encoder used the BF16 checkpoint at revision `{recipe.SOURCE_REVISION}`. Cal
 | Calibration tokens, in order | {counts} |
 | Low-row recovery | Natural top-8 routes, ranked candidates 9–16, then identity observations to reach 1,024 |
 | Held-out NMSE limits | K4 0.01, K6 0.001, K8 0.0001 |
+
+For routed down projections the calibration row weight is the native route coefficient divided by the RMS of the source down output, including the model epsilon. Shared down projections use the reciprocal RMS with a unit coefficient. This scalar sensitivity approximates the normalization during Hessian fitting. The held-out check applies the complete learned normalization to each source and reconstructed output, then weights routed errors by the native route coefficient. The CSV also reports raw down-projection NMSE.
 
 The per-module CSV records the measured error and scale-inclusive bits per weight for all {len(rows):,} encodes.
 

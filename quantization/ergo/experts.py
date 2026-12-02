@@ -1,4 +1,4 @@
-"""Fit and install serialized K4 Ergo experts in a single resident vendor layer."""
+"""Fit serialized K4 Ergo experts from a bounded source pair and routed input banks."""
 from __future__ import annotations
 
 import math
@@ -81,6 +81,15 @@ class ExpertFit:
             self.held = collect_routes(mlp, row_stream("heldout"), token_counts["heldout"], calibration=False)
         else:
             self.train, self.held = route_bank
+        # Each expert reuses the same device staging buffer for its up and down
+        # captures. Charge the largest actual selection in this layer, capped
+        # at the configured stream budget for exceptionally hot experts.
+        counts = [last - first for first, last in zip(self.train.bounds, self.train.bounds[1:])]
+        for expert, (added_rows, _, _) in self.train.recovery.items():
+            counts[expert] += len(added_rows)
+        largest = max(counts)
+        row_bytes = self.train.latent.shape[1] * self.train.latent.element_size()
+        stage_bytes = min(stage_bytes, max(chunk_rows, largest) * row_bytes)
         self.train_bank = HostExpertStaging(self.train.latent, device, chunk_rows, stage_bytes)
         chunk_bytes = chunk_rows * self.held.latent.size(1) * self.held.latent.element_size()
         self.held_bank = HostExpertStaging(self.held.latent, device, chunk_rows, chunk_bytes)
@@ -145,7 +154,6 @@ class ExpertFit:
         metrics = [up_metric, down_metric]
         self.score(expert, native, (up, down), metrics)
         return up_values | down_values, metrics
-
 
     def fit_down(self, name, native_down, up, rows, gamma, evidence, chunks):
         """Use only routed calibration rows and the native pre-norm down output."""

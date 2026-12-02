@@ -16,7 +16,7 @@ import uuid
 
 import torch
 
-from ergo import forward, recipe
+from ergo import forward, norm_objective, recipe
 from ergo.experts import fit_experts
 from ergo.dataflow import InputBank, ExpertSource, SlotReplay, load_core_layer
 from ergo.routing import collect_routes
@@ -79,6 +79,10 @@ def frozen_identity(args):
                 reference=forward.REFERENCE_FILES, preflight_sha256=sha256_file(args.preflight),
                 software=dict(torch=torch.__version__, cuda=torch.version.cuda, gpu=gate["gpu"]),
                 seed=787, sigma_reg=.025, codebook="mul1", codebook_multiplier=0x83DCD12D,
+                down_objective=dict(routed_calibration="native-route-gamma-times-inverse-native-rms",
+                                    shared_calibration="unit-route-times-inverse-native-rms",
+                                    routed_heldout=norm_objective.GATE, shared_heldout="native-shared-post-rmsnorm",
+                                    raw_nmse="diagnostic", limits={"4": .01, "6": .001, "8": .0001}),
                 upstream_activations="k8-compact", core_bits=[8, 6], expert_bits=4)
 
 
