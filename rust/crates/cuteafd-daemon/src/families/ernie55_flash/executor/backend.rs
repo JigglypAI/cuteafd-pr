@@ -438,14 +438,24 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
                     cycles.abandon();
                     return Err(error);
                 }
-                if first_touch {
+                let census = crate::shared::decode_graph::census::enabled()
+                    && target.ranks().iter().any(|rank| rank.graphs.needs_boundary());
+                if first_touch || census {
                     // Lazy native storage must be settled before a subsequent
-                    // key capture; no steady-state stream drain is added.
+                    // key capture. Opt-in private census also settles each
+                    // capture boundary (no performance claim from that arm).
                     let started = std::time::Instant::now();
                     for rank in target.ranks() { rank.stream.drain()?; }
                     cycles.record_drain(started.elapsed());
                     cycles.poll()?;
                     for rank in target.ranks() { rank.graphs.observed(); }
+                    if census {
+                        for snapshot in crate::shared::decode_graph::device::snapshots() {
+                            tracing::info!(device = snapshot.device, charged = snapshot.charged,
+                                completed = snapshot.epochs.completed[0], pending = snapshot.pending_capture,
+                                soft_margin = snapshot.soft.margin, "ERNIE graph census completed boundary");
+                        }
+                    }
                 }
             }
         }

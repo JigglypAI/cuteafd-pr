@@ -61,6 +61,7 @@ impl<'a> TargetGraphs<'a> {
         self.bank.borrow_mut().cache_cycle(cycle);
     }
     pub fn first_touch_pending(&self) -> bool { self.first_touch_pending.get() }
+    pub fn needs_boundary(&self) -> bool { self.bank.borrow().cache_needs_boundary() }
     pub fn observed(&self) { self.first_touch_pending.set(false); }
     pub fn tick(&self) { self.bank.borrow_mut().cache_tick(); }
     pub fn visit(&self, visit: &mut device::GraphVisitor<'_>) -> Result<()> {
@@ -173,6 +174,6 @@ mod tests {
             Key { section: Section::FfnLand, ..k }, Key { slot: 1, ..k },
             Key { flipped: false, ..k }];
         assert!(variants.into_iter().all(|other| other != k));
-        assert_eq!(HashSet::from_iter(variants.into_iter().chain([k])).len(), 6);
+        assert_eq!(HashSet::<Key>::from_iter(variants.into_iter().chain([k])).len(), 6);
     }
 }

@@ -372,9 +372,10 @@ impl FitRequest {
     }
 
     fn graph_item(&self, rank: usize) -> Option<Item> {
-        self.graph_reserve.get(rank).map(|policy| Item::new(Category::Runtime,
-            "ERNIE graph executable reserve", crate::placement::graph_reserve::source(&format!("ernie55_flash.graphs.{rank}")),
-            policy.bytes, Basis::Exact))
+        let budgets = self.graph_reserve.iter().map(|policy| policy.bytes).collect::<Vec<_>>();
+        // The shared inventory marks the lazy executable entitlement as
+        // post-ready growth, not bytes already allocated at readiness.
+        crate::placement::inventory::GraphSet::budget(&budgets).items(rank).into_iter().next()
     }
 
     fn validate_graph_reserve(&self) -> Result<()> {
@@ -1025,7 +1026,10 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         graph.pool.requested = Some(2 << 20);
         let result = graph.clone().for_eager_serving(&cfg, graph_opts)?;
         assert_eq!(result.graph_reserve, policies);
-        assert_eq!(result.graph_item(0).unwrap().bytes, 64 << 20);
+        let owner = result.graph_item(0).unwrap();
+        assert_eq!(owner.bytes, 64 << 20);
+        assert_eq!(owner.group, crate::placement::inventory::GRAPH_GROWTH);
+        assert_eq!(owner.lifetime, cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve);
         if gpus == 2 {
             assert_eq!(result.graph_item(1).unwrap().bytes, 96 << 20);
         }

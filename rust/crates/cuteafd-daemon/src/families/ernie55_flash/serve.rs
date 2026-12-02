@@ -189,7 +189,8 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
                         .value("mla-kv-cache", formats.mla.label()).value("draft-kv-cache", formats.draft.label())
                         .value("max-sequences", worker_args.max_sequences)
                         .value("decode-graphs", worker_args.decode_graphs)
-                        .value("gpu-graph-reserve", fit.graph_reserve.iter().map(|r| r.bytes.to_string()).collect::<Vec<_>>().join(","))
+                        .value("gpu-graph-reserve", if fit.graph_reserve.is_empty() { "0".into() }
+                            else { fit.graph_reserve.iter().map(|r| r.bytes.to_string()).collect::<Vec<_>>().join(",") })
                         .publish();
                     publish_drafter(fit, &rank_devices)?;
                     let draft_mode = if fit.draft_ranks.is_empty() { "no speculation".into() }
