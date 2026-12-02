@@ -1,5 +1,8 @@
 """Publish the numerically complete, independently sealed Ergo MC package via HTTP LFS."""
-from hub_requirements import use_http_lfs
+from pathlib import Path
+import sys
+
+from hub_requirements import HUB_VERSION, require_qualified_hub, use_http_lfs
 
 from hy4_flash.publish import run_cli, validate_mc
 from inkling2.publish import PublicationTarget
@@ -16,6 +19,15 @@ def validate(output, state, audit):
 TARGET = PublicationTarget(TARGET_REPO, 'ergo', 'Publish calibrated Ergo K4 multi-core checkpoint', validate)
 
 
-if __name__ == '__main__':
+def check_runtime():
+    import huggingface_hub
     use_http_lfs()
+    require_qualified_hub()
+    if (huggingface_hub.__version__ != HUB_VERSION
+            or not Path(huggingface_hub.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())):
+        raise ValueError('publication requires the qualified Hub SDK installed in this task venv')
+
+
+if __name__ == '__main__':
+    check_runtime()
     run_cli(TARGET, SOURCE_REVISION)

@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 from datetime import datetime, timezone
 from itertools import chain
@@ -24,6 +25,7 @@ from .handoff import check_adoption
 from .publish import TARGET
 
 BARS = {4: .01, 6: .001, 8: .0001}
+ADOPTION_ROOT = Path('/srv/sparknest/import-sources/ergo-mc-192')
 BLOCKS = [f'layer-{i:03}' for i in range(recipe.LAYERS)] + ['outer']
 
 
@@ -183,28 +185,68 @@ The checkpoint includes the upstream [Amazon Ergo Open-Weights License](LICENSE.
     return {file.name: file for file in (errors, attrs, card)}
 
 
-def finish(root, snapshot, remote_checkout, remote_root, host):
+def adoption_location(path, root, host):
+    if path != ADOPTION_ROOT or not path.parent.is_dir():
+        raise ValueError('expected the Ergo task leaf under the existing SparkNest import-sources directory')
+    if path == root or path in root.parents or root in path.parents:
+        raise ValueError('producer receipts and the SparkNest adoption leaf must be disjoint')
+    check_adoption(path / 'package', path / 'publication', path / 'hf-stage', native('disk', 'ls'), host)
+
+
+def claim_adoption(path, root, identity):
+    """Claim only the task leaf; interrupted claims may resume an empty directory."""
+    transfer.private(path)
+    stamp = dict(schema='ergo-sparknest-adoption-v1', production_root=str(root),
+                 identity_sha256=transfer.digest(identity))
+    with (path / '.claim.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        marker = path / 'owner.json'
+        if marker.exists():
+            if load(marker) != stamp:
+                raise ValueError('SparkNest adoption leaf belongs to a different production run')
+        elif set(path.iterdir()) == {path / '.claim.lock'}:
+            atomic_json(marker, stamp)
+        else:
+            raise ValueError('unowned contents in SparkNest adoption leaf')
+
+
+def finish(root, snapshot, remote_checkout, remote_root, host, adoption_root):
     root = root.resolve(strict=True)
-    output, receipts, stage = root / 'package', root / 'finish', root / 'hf-stage'
+    adoption_location(adoption_root, root, host)
+    output, publication = adoption_root / 'package', adoption_root / 'publication'
+    receipts = root / 'finish'
     receipts.mkdir(mode=0o700, exist_ok=True)
     with (receipts / 'finish.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         identity = load(root / 'identity.json')
         encoded = validate_completion(root, identity)
-        check_adoption(output, receipts, stage, native('disk', 'ls'), host)
         completed = receipts / 'numerical-complete.json'
         if completed.exists():
             proof = load(completed)
             if (proof.get('status') != 'passed' or proof['source_identity_sha256'] != transfer.digest(identity)
                     or proof['repository'] != recipe.TARGET_REPO or proof['output'] != str(output)
+                    or proof != load(publication / 'numerical-complete.json')
                     or proof['validation_sha256'] != sha256_file(output / 'package-validation.json')
                     or proof['identity'] != publication_inventory(output, target=TARGET)['identity']):
                 raise ValueError('completed numerical package no longer matches its receipts')
             return proof
         source = Source(snapshot)
-        writer = DirectMCWriter(output, source, identity)
         rows = metric_rows(root, source)
-        combine_writers(root, writer)
+        # Audit the existing producer states before creating any adoption data.
+        first = root / 'writers' / BLOCKS[0]
+        regular(first / 'direct-write-state.json')
+        rolling = DirectMCWriter(first, source, identity)
+        combine_writers(root, rolling)
+        required = sum(s['receipt']['file_identity']['bytes'] for g in rolling.state['groups'].values()
+                       for s in g['shards'] if not (output / s['filename']).is_file())
+        # restore_groups rechecks exact free space after reclaiming its own
+        # verified-directory partials on an interrupted restore.
+        if not output.exists() and shutil.disk_usage(adoption_root.parent).free < required:
+            raise ValueError('insufficient free bytes on the primary SparkNest adoption filesystem')
+        claim_adoption(adoption_root, root, identity)
+        transfer.private(publication)
+        writer = DirectMCWriter(output, source, identity)
+        writer.state['groups'] = rolling.state['groups']
         transfer.restore_groups(writer, remote_checkout=remote_checkout, remote_root=remote_root)
         result = writer.finalize(assets=assets(receipts / 'assets', rows, source.audit, identity))
         mapping = load(output / 'model.safetensors.index.json')['weight_map']
@@ -219,12 +261,13 @@ def finish(root, snapshot, remote_checkout, remote_root, host):
                         validation_sha256=sha256_file(output / 'package-validation.json'), plain_loader=discovery,
                         source_identity_sha256=encoded['identity_sha256'], encode_operations=len(rows),
                         completed_at=datetime.now(timezone.utc).isoformat())
+        atomic_json(publication / 'numerical-complete.json', complete)
         atomic_json(receipts / 'numerical-complete.json', complete)
         return complete
 
 
 def add_paths(parser):
-    for option in ('root', 'snapshot', 'remote-checkout', 'remote-root'):
+    for option in ('root', 'snapshot', 'remote-checkout', 'remote-root', 'adoption-root'):
         parser.add_argument('--' + option, type=Path, required=True)
 
 

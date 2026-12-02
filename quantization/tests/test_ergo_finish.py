@@ -86,7 +86,8 @@ def test_package_assets_record_measured_recipe(tmp_path):
 
 
 def test_detached_launch_forwards_explicit_maxq_paths_and_no_gpu(tmp_path, monkeypatch):
-    argv = ['finish_job', 'launch', '--producer-unit', 'peerswarm-job-123.service']
+    argv = ['finish_job', 'launch', '--producer-unit', 'peerswarm-job-123.service',
+            '--adoption-root', str(finish.ADOPTION_ROOT)]
     for key in ('root', 'snapshot', 'remote-root', 'remote-checkout', 'maxq-checkout'):
         argv.extend(['--' + key, str(tmp_path/key)])
     called = []
@@ -117,18 +118,24 @@ def test_wait_progress_uses_sealed_layer_timings(tmp_path):
     atomic_json(tmp_path/'frontier.json', dict(next_layer=2, phase='layers'))
     for i, elapsed in enumerate([300, 1800]):
         atomic_json(tmp_path/'timing'/f'layer-{i:03}.json',
-                    dict(elapsed_seconds=elapsed, encode_operations=8 if i == 0 else 520))
+                    dict(elapsed_seconds=elapsed, encode_operations=8 if i == 0 else 520,
+                         completed_at='2026-12-02T00:00:00+00:00'))
     report = finish_job.progress(tmp_path, 'numerics.service')
     assert report['completed_layer_encodes'] == 528
     assert report['remaining_decoder_seconds_at_median_moe_time'] == 62 * 1800
+    assert report['decoder_eta_asia_taipei'] == '2026-12-03T15:00:00+08:00'
 
 
 def test_lifecycle_retries_after_placement_before_cleanup(tmp_path, monkeypatch):
     identity = encoded(tmp_path)
     root = tmp_path
-    receipts, output = root/'finish', root/'package'
+    adoption = tmp_path/'import-sources'/'ergo-mc-192'
+    publication = adoption/'publication'
+    publication.mkdir(parents=True)
+    receipts, output = root/'finish', adoption/'package'
+    monkeypatch.setattr(finish_job, 'ADOPTION_ROOT', adoption)
     placed_id = dict(repo_id=recipe.TARGET_REPO, revision='1'*40, manifest_sha256=transfer.manifest_digest({}))
-    args = SimpleNamespace(root=root, snapshot=root/'source', remote_checkout=root/'remote',
+    args = SimpleNamespace(root=root, adoption_root=adoption, snapshot=root/'source', remote_checkout=root/'remote',
                            remote_root=root/'stage', token_file=root/'secret', producer_unit='test.service')
     args.token_file.write_text('local mock credential\n')
     events = []
@@ -139,17 +146,22 @@ def test_lifecycle_retries_after_placement_before_cleanup(tmp_path, monkeypatch)
         events.append('finish')
         output.mkdir()
         atomic_json(output/'package-validation.json', {'test': 1})
-        atomic_json(receipts/'numerical-complete.json',
-                    dict(status='passed', repository=recipe.TARGET_REPO, source_identity_sha256=transfer.digest(identity),
-                         plain_loader={'status':'passed'}, encode_operations=32770,
-                         validation_sha256=finish.sha256_file(output/'package-validation.json')))
+        proof = dict(status='passed', repository=recipe.TARGET_REPO, source_identity_sha256=transfer.digest(identity),
+                     output=str(output), plain_loader={'status':'passed'}, encode_operations=32770,
+                     validation_sha256=finish.sha256_file(output/'package-validation.json'))
+        for directory in (receipts, publication):
+            atomic_json(directory/'numerical-complete.json', proof)
 
     def upload(command, stdin, env, **kwargs):
-        first = not (receipts/'publication-complete.json').exists()
-        assert env['CUDA_VISIBLE_DEVICES'] == ''
+        first = not (publication/'publication-complete.json').exists()
+        assert command[command.index('--root') + 1] == str(publication)
+        assert command[command.index('--output') + 1] == str(output)
+        assert env['CUDA_VISIBLE_DEVICES'] == '' and env['PYTHONNOUSERSITE'] == '1'
+        assert env['PYTHONPATH'] == str(Path(finish.__file__).resolve().parents[1])
+        assert '-s' in command and '-P' in command
         assert stdin.read() == (b'local mock credential\n' if first else b'')
         events.append('publish-verify')
-        atomic_json(receipts/'publication-complete.json', dict(placed_id, files={}))
+        atomic_json(publication/'publication-complete.json', dict(placed_id, files={}))
 
     def place(*args, **kwargs):
         events.append('handoff')
@@ -181,7 +193,8 @@ def test_lifecycle_retries_after_placement_before_cleanup(tmp_path, monkeypatch)
 
 def test_no_publication_after_failed_numerics(tmp_path, monkeypatch):
     encoded(tmp_path)
-    args = SimpleNamespace(root=tmp_path, snapshot=tmp_path/'source', remote_checkout=tmp_path/'remote',
+    args = SimpleNamespace(root=tmp_path, adoption_root=finish.ADOPTION_ROOT, snapshot=tmp_path/'source',
+                           remote_checkout=tmp_path/'remote',
                            remote_root=tmp_path/'stage', producer_unit='test.service')
     monkeypatch.setattr(finish_job.socket, 'gethostname', lambda: 'maxq')
     monkeypatch.setattr(finish_job, 'producer_state', lambda _: 'stopped')
@@ -191,3 +204,43 @@ def test_no_publication_after_failed_numerics(tmp_path, monkeypatch):
     monkeypatch.setattr(finish_job.subprocess, 'run', lambda *a, **kw: pytest.fail('attempted publish'))
     with pytest.raises(ValueError, match='incomplete model'):
         finish_job.lifecycle(args)
+
+
+def test_adoption_claim_is_private_and_identity_bound(tmp_path):
+    leaf = tmp_path / 'ergo-mc-192'
+    finish.claim_adoption(leaf, tmp_path/'producer', {'run':1})
+    assert leaf.stat().st_mode & 0o077 == 0
+    finish.claim_adoption(leaf, tmp_path/'producer', {'run':1})
+    with pytest.raises(ValueError, match='different production'):
+        finish.claim_adoption(leaf, tmp_path/'producer', {'run':2})
+    foreign = tmp_path/'foreign'
+    foreign.mkdir(mode=0o700)
+    (foreign/'existing').touch()
+    with pytest.raises(ValueError, match='unowned'):
+        finish.claim_adoption(foreign, tmp_path/'producer', {'run':1})
+
+
+def test_adoption_preflight_is_readonly_and_requires_primary_device(tmp_path, monkeypatch):
+    parent = tmp_path/'import-sources'
+    parent.mkdir()
+    path = parent/'ergo-mc-192'
+    monkeypatch.setattr(finish, 'ADOPTION_ROOT', path)
+    def disks(store):
+        return {'hosts': [dict(host='maxq', disks=[dict(primary=True, healthy=True, path=store)])]}
+    monkeypatch.setattr(finish, 'native', lambda *args: disks(tmp_path))
+    finish.adoption_location(path, tmp_path/'producer', 'maxq')
+    assert not path.exists()
+    with pytest.raises(ValueError, match='task leaf'):
+        finish.adoption_location(parent/'other', tmp_path/'producer', 'maxq')
+    monkeypatch.setattr(finish, 'native', lambda *args: disks('/proc'))
+    with pytest.raises(ValueError, match='adoption filesystem'):
+        finish.adoption_location(path, tmp_path/'producer', 'maxq')
+    assert not path.exists()
+
+
+def test_reject_vendor_hub_before_token_read(monkeypatch):
+    import huggingface_hub
+    from ergo.publish import check_runtime
+    monkeypatch.setattr(huggingface_hub, '__version__', '2.4.0')
+    with pytest.raises(ValueError, match='qualified'):
+        check_runtime()

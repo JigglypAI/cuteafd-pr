@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import os
@@ -11,6 +11,7 @@ import re
 import shlex
 import socket
 from statistics import median
+from zoneinfo import ZoneInfo
 import subprocess
 import sys
 import time
@@ -18,7 +19,7 @@ import time
 from inkling2.publish import manifest_digest
 from kimi_k3.uniform_k2.storage import atomic_json, canonical, sha256_file
 from . import recipe, transfer
-from .finish import add_paths, finish, load, validate_completion
+from .finish import ADOPTION_ROOT, add_paths, finish, load, validate_completion
 from .handoff import handoff, layout, retire
 
 CACHE = Path('/home/tj/Developer/cuteafd/peerswarm.state/caches/ergo-mc-192')
@@ -55,6 +56,9 @@ def progress(root, unit):
             if count > 1 and count < recipe.LAYERS:
                 report['remaining_decoder_seconds_at_median_moe_time'] = round(
                     median(t['elapsed_seconds'] for t in timings[1:]) * (recipe.LAYERS - count))
+                last = datetime.fromisoformat(timings[-1]['completed_at'])
+                eta = last + timedelta(seconds=report['remaining_decoder_seconds_at_median_moe_time'])
+                report['decoder_eta_asia_taipei'] = eta.astimezone(ZoneInfo('Asia/Taipei')).isoformat()
     return report
 
 
@@ -89,12 +93,24 @@ def retire_received(checkout, root, published, placed):
         raise ValueError('raptor retirement does not match the published revision')
 
 
+def publisher_env():
+    # The numerical overlay pins a different Hub for Transformers. The
+    # publisher imports only the checkout and the task venv's qualified SDK.
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]), PYTHONNOUSERSITE='1',
+               CUDA_VISIBLE_DEVICES='', HF_HUB_DISABLE_XET='1', HF_HUB_OFFLINE='0')
+    env.pop('PYTHONHOME', None)
+    return env
+
+
 def lifecycle(args):
     host = socket.gethostname().split('.')[0].lower()
     if host != 'maxq':
         raise ValueError('run the postproduction job on MaxQ')
     root = args.root.resolve(strict=True)
-    receipts, output, stage = root / 'finish', root / 'package', root / 'hf-stage'
+    if args.adoption_root != ADOPTION_ROOT:
+        raise ValueError('expected the Ergo task leaf under SparkNest import-sources')
+    receipts = root / 'finish'
+    output, publication, stage = (args.adoption_root / n for n in ('package', 'publication', 'hf-stage'))
     wait(root, args.producer_unit)
     receipts.mkdir(mode=0o700, exist_ok=True)
     with (receipts / 'lifecycle.lock').open('a') as lock:
@@ -109,25 +125,27 @@ def lifecycle(args):
             return saved
         completed = receipts / 'numerical-complete.json'
         if not completed.exists():
-            finish(root, args.snapshot, args.remote_checkout, args.remote_root, host)
+            finish(root, args.snapshot, args.remote_checkout, args.remote_root, host, args.adoption_root)
         proof = load(completed)
-        if (proof.get('status') != 'passed' or proof['repository'] != recipe.TARGET_REPO
-                or proof['source_identity_sha256'] != transfer.digest(load(root / 'identity.json'))
+        if (proof.get('status') != 'passed' or proof['repository'] != recipe.TARGET_REPO or proof['output'] != str(output)
+                or proof != load(publication / 'numerical-complete.json') or proof['source_identity_sha256'] != transfer.digest(load(root / 'identity.json'))
                 or proof['plain_loader']['status'] != 'passed' or proof['encode_operations'] != 32770
                 or (output.exists() and proof['validation_sha256'] != sha256_file(output / 'package-validation.json'))):
             raise ValueError('numerical completion or validated package differs')
         token = args.token_file or Path.home() / '.cache/huggingface/token'
         # The SDK loads HTTP configuration on import. Use a fresh CPU process
         # and keep the token solely on stdin for the duration of this call.
-        with (open(os.devnull, 'rb') if (receipts / 'publication-complete.json').is_file() else token.open('rb')) as secret:
-            subprocess.run([sys.executable, '-m', 'ergo.publish', '--root', str(receipts), '--output', str(output)],
-                           stdin=secret, check=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES='',
-                                                             HF_HUB_DISABLE_XET='1', HF_HUB_OFFLINE='0'))
-        published = load(receipts / 'publication-complete.json')
+        with (open(os.devnull, 'rb') if (publication / 'publication-complete.json').is_file() else token.open('rb')) as secret:
+            subprocess.run([sys.executable, '-P', '-s', '-m', 'ergo.publish', '--root', str(publication),
+                            '--output', str(output)], stdin=secret, check=True, env=publisher_env())
+        published = load(publication / 'publication-complete.json')
+        atomic_json(receipts / 'publication-complete.json', published)
         placement = layout(host)
-        placed = handoff(receipts, output, stage, layout=placement)
+        placed = handoff(publication, output, stage, layout=placement)
+        atomic_json(receipts / 'handoff-complete.json', placed)
         retire_received(args.remote_checkout, args.remote_root, published, placed)
-        local = retire(receipts, output, layout=placement)
+        local = retire(publication, output, layout=placement)
+        atomic_json(receipts / 'handoff-cleanup-complete.json', local)
         identity = {k: published[k] for k in ('repo_id', 'revision', 'manifest_sha256')}
         if local['identity'] != identity or local['status'] != 'passed':
             raise ValueError('standalone task cleanup receipt differs')
@@ -160,15 +178,17 @@ def main():
         print(json.dumps(lifecycle(args)), flush=True)
     else:
         paths = (args.root, args.snapshot, args.remote_checkout, args.remote_root,
-                 args.maxq_checkout, args.maxq_python, args.vendor_site)
+                 args.maxq_checkout, args.maxq_python, args.vendor_site, args.adoption_root)
         if any(not p.is_absolute() for p in paths):
             parser.error('supply absolute host paths')
+        if args.adoption_root != ADOPTION_ROOT:
+            parser.error('expected --adoption-root ' + str(ADOPTION_ROOT))
         command = ['peerswarm', 'job', 'run', '--name', 'ergo192-finish', '--peer', 'codex', '--item', '192',
                    '--host', 'maxq', '--notify-master', '--workdir', str(args.maxq_checkout),
                    '--', 'env', 'CUDA_VISIBLE_DEVICES=', 'PYTHONDONTWRITEBYTECODE=1',
                    'PYTHONPATH=' + str(args.vendor_site) + ':' + str(args.maxq_checkout / 'quantization'),
                    str(args.maxq_python), '-m', 'ergo.finish_job', 'run', '--producer-unit', args.producer_unit]
-        for key in ('root', 'snapshot', 'remote_root', 'remote_checkout', 'token_file'):
+        for key in ('root', 'snapshot', 'remote_root', 'remote_checkout', 'adoption_root', 'token_file'):
             value = getattr(args, key)
             if value is not None:
                 command.extend(['--' + key.replace('_', '-'), str(value)])
