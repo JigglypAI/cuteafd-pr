@@ -119,18 +119,22 @@ def copy_shard(stream, target, shard, group):
     remaining = shard['receipt']['file_identity']['bytes']
     checksum = hashlib.sha256()
     with target.open('xb') as out:
-        while remaining:
-            data = stream.read(min(remaining, CHUNK))
-            if not data:
-                raise EOFError('interrupted sealed shard transfer')
-            out.write(data)
-            checksum.update(data)
-            remaining -= len(data)
-        if checksum.hexdigest() != shard['receipt']['sha256']:
-            raise ValueError('received shard SHA256 differs from producer receipt')
-        out.flush()
-        os.fsync(out.fileno())
-    check_header(target, shard, group)
+        try:
+            while remaining:
+                data = stream.read(min(remaining, CHUNK))
+                if not data:
+                    raise EOFError('interrupted sealed shard transfer')
+                out.write(data)
+                checksum.update(data)
+                remaining -= len(data)
+            if checksum.hexdigest() != shard['receipt']['sha256']:
+                raise ValueError('received shard SHA256 differs from producer receipt')
+            out.flush()
+            os.fsync(out.fileno())
+            check_header(target, shard, group)
+        except BaseException:
+            target.unlink()
+            raise
 
 
 def verified(directory, manifest):
@@ -153,39 +157,56 @@ def receive(root, stream, reply):
     final = run / label
     with (run / (label + '.lock')).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        pending = run / ('.' + label + '.pending.json')
+        seal = digest(manifest)
+        if pending.exists() and json.loads(regular(pending).read_bytes()) != seal:
+            raise ValueError('interrupted group belongs to a different seal')
         if final.exists():
-            send(reply, verified(final, manifest))
+            ack = verified(final, manifest)
+            if pending.exists():
+                pending.unlink()
+                fsync_directory(run)
+            send(reply, ack)
             return
         temp = private(run / ('.' + label + '.partial'))
         stamp = temp / 'group.json'
         if stamp.exists() and json.loads(regular(stamp).read_bytes()) != manifest:
             raise ValueError('interrupted group belongs to a different seal')
-        if not stamp.exists():
-            atomic_json(stamp, manifest)
-        # Existing partial files belong to this same seal and can be reused as
-        # space. No writer-side payload is retired on a storage refusal.
-        required = 0
-        for shard in group['shards']:
-            old = temp / shard['filename']
-            if old.exists():
-                regular(old).unlink()
-            required += shard['receipt']['file_identity']['bytes']
-        if shutil.disk_usage(temp).free < required:
-            raise ValueError('insufficient receiver space for sealed group')
-        send(reply, {'send': digest(manifest)})
-        files = {}
-        for shard in group['shards']:
-            name = shard['filename']
-            path = temp / name
-            copy_shard(stream, path, shard, group)
-            files[name] = file_identity(path)
-        if stream.read(1):
-            raise ValueError('trailing group payload')
-        ack = dict(manifest=digest(manifest), files=files)
-        atomic_json(temp / 'ack.json', ack)
-        temp.rename(final)
-        fsync_directory(run)
-        send(reply, ack)
+        if not pending.exists():
+            atomic_json(pending, seal)
+        paths = [temp / s['filename'] for s in group['shards']]
+        try:
+            if not stamp.exists():
+                atomic_json(stamp, manifest)
+            # Discard interrupted v1 partial bytes only after matching their seal.
+            for path in paths:
+                if path.exists():
+                    regular(path).unlink()
+            required = sum(s['receipt']['file_identity']['bytes'] for s in group['shards'])
+            if shutil.disk_usage(temp).free < required:
+                raise ValueError('insufficient receiver space for sealed group')
+            send(reply, {'send': seal})
+            files = {}
+            for shard, path in zip(group['shards'], paths, strict=True):
+                copy_shard(stream, path, shard, group)
+                files[path.name] = file_identity(path)
+            if stream.read(1):
+                raise ValueError('trailing group payload')
+            ack = dict(manifest=seal, files=files)
+            atomic_json(temp / 'ack.json', ack)
+            temp.rename(final)
+            fsync_directory(run)
+            pending.unlink()
+            fsync_directory(run)
+            send(reply, ack)
+        finally:
+            if temp.exists():
+                # The pending digest keeps the retry bound to this producer.
+                for path in [*paths, stamp, temp / 'ack.json']:
+                    if path.exists():
+                        regular(path).unlink()
+                temp.rmdir()
+                fsync_directory(run)
 
 
 def fetch(root, stream, reply):
@@ -207,13 +228,31 @@ def fetch(root, stream, reply):
             shutil.copyfileobj(source, reply, CHUNK)
 
 
+def peer_command(action, checkout, root):
+    python = ['env', 'PYTHONPATH=' + str(checkout / 'quantization'), 'python3']
+    if action == 'inspect':
+        # Existing v1 peers already have verified() and the original manifests.
+        # Inspect their committed metadata without changing the wire protocol.
+        code = '''from pathlib import Path
+import json, sys
+from ergo.transfer import regular, send, verified
+directory = Path(sys.argv[1])
+manifest = None
+if directory.exists():
+    manifest = json.loads(regular(directory / 'group.json').read_bytes())
+    verified(directory, manifest)
+send(sys.stdout.buffer, manifest)
+'''
+        return [*python, '-c', code, str(root)]
+    return [*python, '-m', 'ergo.transfer', action, str(root)]
+
+
 @contextmanager
 def remote(action, checkout, root):
     checkout, root = Path(checkout), Path(root)
     if not checkout.is_absolute() or not root.is_absolute():
         raise ValueError('remote checkout and stage root must be absolute')
-    command = ['env', 'PYTHONPATH=' + str(checkout / 'quantization'), 'python3', '-m',
-               'ergo.transfer', action, str(root)]
+    command = peer_command(action, checkout, root)
     ssh = ['ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oForwardAgent=no',
            'raptor', shlex.join(command)]
     with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
@@ -227,12 +266,46 @@ def remote(action, checkout, root):
                 process.kill()
 
 
+def remember(writer, manifest):
+    directory = private(writer.output / '.transfer-manifests')
+    path = directory / (manifest['label'] + '.json')
+    if path.exists():
+        if json.loads(regular(path).read_bytes()) != manifest:
+            raise ValueError('recorded producer seal differs')
+    else:
+        atomic_json(path, manifest)
+
+
+def producer_manifest(writer, label, remote_checkout, remote_root):
+    current = manifest_for(writer, label)
+    path = writer.output / '.transfer-manifests' / (label + '.json')
+    if path.exists():
+        original = json.loads(regular(path).read_bytes())
+    else:
+        directory = Path(remote_root) / digest(writer.identity) / label
+        with remote('inspect', remote_checkout, directory) as (_, reply):
+            original = read(reply)
+        if original is None:
+            return current  # First push. Pin this manifest once raptor acknowledges it.
+    validate_manifest(original)
+    if original != current:
+        expected = deepcopy(original)
+        for shard, local in zip(expected['group']['shards'], current['group']['shards'], strict=True):
+            shard['receipt'] = local_receipt(writer, original, shard, local['receipt']['file_identity'])
+        if expected != current:
+            raise ValueError('writer group content differs from the original producer seal')
+    if not path.exists():
+        remember(writer, original)
+    return original
+
+
 def push_group(writer, label, *, remote_checkout, remote_root):
     """Call after write_group. A retry checks raptor before retiring any remaining local shard."""
-    manifest = manifest_for(writer, label)
+    manifest = producer_manifest(writer, label, remote_checkout, remote_root)
     seal = digest(manifest)
     shards = manifest['group']['shards']
-    for shard in shards:
+    local_shards = writer.state['groups'][label]['shards']
+    for shard in local_shards:
         path = writer.output / shard['filename']
         sidecar = json.loads(regular(str(path) + '.receipt.json').read_bytes())
         if sidecar != shard['receipt']:
@@ -251,8 +324,9 @@ def push_group(writer, label, *, remote_checkout, remote_root):
         if (ack['manifest'] != seal or ack['files'].keys() != {s['filename'] for s in shards}
                 or any(ack['files'][s['filename']]['bytes'] != s['receipt']['file_identity']['bytes'] for s in shards)):
             raise ValueError('receiver did not acknowledge this complete group')
-    # The SSH process has exited successfully after the receiver fsynced its rename.
-    for shard in shards:
+    # Preserve the acknowledged producer manifest before unlinking any local inode.
+    remember(writer, manifest)
+    for shard in local_shards:
         path = writer.output / shard['filename']
         if path.exists():
             verify_receipt(regular(path), shard['receipt'])
@@ -261,9 +335,11 @@ def push_group(writer, label, *, remote_checkout, remote_root):
     return seal
 
 
-def rebound(writer, manifest, shard, destination):
+def local_receipt(writer, manifest, shard, identity):
     receipt = deepcopy(shard['receipt'])
-    receipt['file_identity'] = file_identity(destination)
+    if identity.keys() != receipt['file_identity'].keys() or identity['bytes'] != receipt['file_identity']['bytes']:
+        raise ValueError('local shard identity or size differs from producer seal')
+    receipt['file_identity'] = identity
     for name, proof in receipt.get('original_tensor_proofs', {}).items():
         location = writer.source_inventory['locations'][name]
         path = writer.source / location['shard']
@@ -274,6 +350,10 @@ def rebound(writer, manifest, shard, destination):
                 raise ValueError('pinned source LFS identity differs across hosts')
             proof.update(source_path=str(path.resolve()), source_file_identity=file_identity(path))
     return receipt
+
+
+def rebound(writer, manifest, shard, destination):
+    return local_receipt(writer, manifest, shard, file_identity(destination))
 
 
 def assemble(writer, remote_root):
@@ -287,6 +367,7 @@ def assemble(writer, remote_root):
         if manifest['identity'] != writer.identity or manifest['label'] != directory.name:
             raise ValueError('received group belongs to another producer')
         verified(directory, manifest)
+        remember(writer, manifest)
         group = deepcopy(manifest['group'])
         for shard in group['shards']:
             name = shard['filename']
@@ -319,8 +400,8 @@ def _restore_groups(writer, *, remote_checkout, remote_root):
     if shutil.disk_usage(writer.output).free < missing:
         raise ValueError('insufficient capacity to restore the complete package')
     for label in sorted(groups):
-        group = groups[label]
-        manifest = manifest_for(writer, label)
+        manifest = producer_manifest(writer, label, remote_checkout, remote_root)
+        group = manifest['group']
         updated = deepcopy(group)
         absent = {}
         for shard in updated['shards']:
