@@ -1527,6 +1527,9 @@ pub fn write_kimi_installed_inventory(root: &std::path::Path, spark: bool) -> st
             ("kda_fused_h96_m64", 17_330_176), ("kda_fused_h96_m4096", 1_182_153_728)] {
             programs.push(json!({"name":name,"scratch_bytes_at_capacity":{"scratch":bytes}}));
         }
+        for name in ["kda_output_h96", "kda_commit_h96", "kda_commit_h96_m128"] {
+            programs.push(json!({"name":name,"scratch_bytes_at_capacity":{}}));
+        }
         for (heads, suffix, producer, output, attention) in [(48,"",92_798_976,100_663_296,50_528_256),
             (96,"_h96",168_296_448,201_326_592,101_056_512)] {
             for rows in [64,4096] {

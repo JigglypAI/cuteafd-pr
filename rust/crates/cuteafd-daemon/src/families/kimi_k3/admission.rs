@@ -3382,9 +3382,13 @@ pub(super) mod tests {
 
         let arch = ArchContext::for_device("sm_120", PRO_TOTAL_BYTES);
         let selected = {
-            use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
-            KvFormats::new(cuteafd_core::MlaKvLayout::Fp8, DraftKv::Absent)?
-        }.launch_programs(ProgramSet::from_manifest(&manifest, &["kimik3", "kimik31"]));
+            use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats, ProgramChargeScope};
+            KvFormats::new(cuteafd_core::MlaKvLayout::Fp8, DraftKv::Absent)?.charged_programs_from_manifest(
+                &manifest,
+                ProgramChargeScope { is_k31: true, has_split_core: false, gpus: 1, decode_rows: 64 },
+                &[],
+            )?
+        };
         let code_allowance = loaded_code_allowance("kimik3", "exl3", false, 0, arch, Some(&selected));
 
         let try_prefix = |last_layer: usize, free_bytes: u64, graphs: bool, verify_rows: usize| -> Result<Admission> {

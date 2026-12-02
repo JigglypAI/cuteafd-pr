@@ -379,14 +379,17 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
             fixed.push(demand);
         }
     }
-    let program_families = match (full.dsa.is_some(), !core.projections.is_empty()) {
-        (false, false) => &["kimik3"][..],
-        (false, true) => &["kimik3", "kimi"][..],
-        (true, false) => &["kimik3", "kimik31"][..],
-        (true, true) => &["kimik3", "kimik31", "kimi"][..],
-    };
-    let selected = charged_programs(formats, program_families, programs.names(), &native_exports.programs,
-        core.has_split_core());
+    let selected = charged_programs(
+        formats,
+        programs.names(),
+        cuteafd_loader::families::kimi_k3::records::ProgramChargeScope {
+            is_k31: full.dsa.is_some(),
+            has_split_core: core.has_split_core(),
+            gpus: RANKS,
+            decode_rows,
+        },
+        &native_exports.programs,
+    )?;
     for (rank, sample) in inventory.gpus.iter().enumerate() {
         let pending = crate::shared::inventory::pending_code(library, sample.device, rank, RANKS == 2,
             "kimik3", "exl3", &selected)?;
@@ -622,16 +625,15 @@ fn admission_snapshot(admitted: &admission::Admission<'_>,
 }
 
 /// The programs a launch's module charge counts: its families' exports without the KV programs
-/// `formats` leaves out, with the compact-core writers it adds (the planner's rule), and its native ones.
-pub(super) fn charged_programs<'a>(formats: cuteafd_loader::families::kimi_k3::records::KvFormats,
-    families: &[&str], names: impl IntoIterator<Item = &'a str>, native: &[String], split_core: bool)
-    -> cuteafd_loader::placement::ProgramSet {
-    let mut selected = formats.charged_programs(
-        cuteafd_loader::placement::ProgramSet::from_names(families, names), split_core);
-    selected.names.extend(native.iter().cloned());
-    selected.names.sort();
-    selected.names.dedup();
-    selected
+/// `formats` leaves out, its exact per-launch unprefixed `kimi_split` programs for `scope`, and
+/// its resolved native attention programs (the shared offline planner rule).
+pub(super) fn charged_programs<'a>(
+    formats: cuteafd_loader::families::kimi_k3::records::KvFormats,
+    names: impl IntoIterator<Item = &'a str>,
+    scope: cuteafd_loader::families::kimi_k3::records::ProgramChargeScope,
+    native: &[String],
+) -> Result<cuteafd_loader::placement::ProgramSet> {
+    formats.charged_programs_from_names(names, scope, native)
 }
 
 fn check_attention(attention: Option<cuteafd_loader::placement::AttentionPlacement>, ranks: usize, graphs: bool) -> Result<()> {
@@ -662,24 +664,47 @@ mod tests {
 
     #[test]
     fn installed_launches_are_charged_for_no_integer_record_program() -> Result<()> {
+        use std::collections::BTreeSet;
+        use cuteafd_loader::families::kimi_k3::records::{ProgramChargeScope, program_families};
         let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
             .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
         let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&manifest);
-        let [published, full] = [&baseline, &full].map(|manifest| manifest["programs"].as_array().unwrap().iter()
+        let [published, full_names] = [&baseline, &full].map(|manifest| manifest["programs"].as_array().unwrap().iter()
             .map(|program| program["name"].as_str().expect("installed program name")).collect::<Vec<_>>());
         let formats = [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8].map(|target|
             KvFormats::new(target, DraftKv::Absent).unwrap());
-        for (families, formats) in [&["kimik3"][..], &["kimik3", "kimi"], &["kimik3", "kimik31"], &["kimik3", "kimik31", "kimi"]]
-            .into_iter().flat_map(|families| formats.map(|formats| (families, formats))) {
-            let mut today = cuteafd_loader::placement::ProgramSet::from_names(families, published.iter().copied());
-            today.names.sort();
-            for split_core in [false, true] {
-                let charged = charged_programs(formats, families, published.iter().copied(), &[], split_core);
-                assert_eq!(charged, today, "{families:?}: today's charged programs changed");
-                let mixed = charged_programs(formats, families, full.iter().copied(), &[], split_core);
-                assert_eq!(mixed.module_bytes(), charged.module_bytes(), "{families:?}: serve charges an integer record");
-                assert_eq!(mixed, charged, "{families:?}: serve counts an integer record");
+        for is_k31 in [false, true] {
+            let families = program_families(is_k31);
+            for has_split_core in [false, true] {
+                for gpus in [1usize, 2] {
+                    for decode_rows in [64usize, 128] {
+                        let scope = ProgramChargeScope { is_k31, has_split_core, gpus, decode_rows };
+                        for formats in formats {
+                            let launch = formats.launch_programs(
+                                cuteafd_loader::placement::ProgramSet::from_names(families, published.iter().copied()));
+                            let launch_set: BTreeSet<String> = launch.names.iter().cloned().collect();
+                            let split_set: BTreeSet<String> = formats.split_programs(scope)?.into_iter().collect();
+                            assert!(launch_set.is_disjoint(&split_set), "{scope:?} {formats:?}");
+
+                            let charged = charged_programs(formats, published.iter().copied(), scope, &[])?;
+                            let charged_set: BTreeSet<String> = charged.names.iter().cloned().collect();
+                            assert_eq!(charged.names.len(), charged_set.len(), "{scope:?} {formats:?}: duplicate");
+                            assert_eq!(charged_set.difference(&launch_set).cloned().collect::<BTreeSet<_>>(),
+                                split_set, "{scope:?} {formats:?}: exact set difference");
+
+                            // Baseline vs full published manifest parity: integer records never enter float launches.
+                            let mixed = charged_programs(formats, full_names.iter().copied(), scope, &[])?;
+                            assert_eq!(mixed.module_bytes(), charged.module_bytes(), "{scope:?}: serve charges an integer record");
+                            assert_eq!(mixed, charged, "{scope:?}: serve counts an integer record");
+
+                            // Offline planner manifest path must select the exact same names and module charge.
+                            let planned = formats.charged_programs_from_manifest(&full, scope, &[])?;
+                            assert_eq!(planned.names, mixed.names, "{scope:?} {formats:?}: planner vs startup");
+                            assert_eq!(planned.module_bytes(), mixed.module_bytes(), "{scope:?} {formats:?}");
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -891,8 +916,16 @@ mod tests {
         let mut lane = LaneLayout::for_ranks(&full, 4096, 4096, 1_048_576, scratch_1gpu, 1)?;
         *lane = (*lane).clone().with_dsa(&full, dsa_scratch)?;
         let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", PRO_TOTAL_BYTES);
-        let selected = KvFormats::new(cuteafd_core::MlaKvLayout::Fp8, DraftKv::Absent)?.launch_programs(
-            cuteafd_loader::placement::ProgramSet::from_manifest(&manifest, &["kimik3", "kimik31"]));
+        let selected = KvFormats::new(cuteafd_core::MlaKvLayout::Fp8, DraftKv::Absent)?.charged_programs_from_manifest(
+            &manifest,
+            cuteafd_loader::families::kimi_k3::records::ProgramChargeScope {
+                is_k31: true,
+                has_split_core: false,
+                gpus: 1,
+                decode_rows: 64,
+            },
+            &[],
+        )?;
         let pending = cuteafd_loader::placement::inventory::loaded_code_allowance(
             "kimik3", "exl3", false, 0, arch, Some(&selected),
         ).pending(arch.context_bytes, arch.context_bytes);

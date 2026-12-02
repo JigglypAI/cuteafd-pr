@@ -1893,9 +1893,12 @@ mod tests {
         let rows = 4096;
         let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", 96 << 30);
         let names = programs.iter().filter_map(|p| p["name"].as_str()).collect::<Vec<_>>();
-        use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
-        let selected = KvFormats::new(cuteafd_core::MlaKvLayout::Bf16, DraftKv::Absent)?.launch_programs(
-            cuteafd_loader::placement::ProgramSet::from_names(&["kimik3"], names));
+        use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats, ProgramChargeScope};
+        let selected = KvFormats::new(cuteafd_core::MlaKvLayout::Bf16, DraftKv::Absent)?.charged_programs_from_names(
+            names,
+            ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 2, decode_rows: 64 },
+            &[],
+        )?;
         let mut fixed = exchange_demands(rows, false)?;
         for rank in 0..2 {
             let code = cuteafd_loader::placement::inventory::loaded_code_allowance("kimik3", "exl3", true,

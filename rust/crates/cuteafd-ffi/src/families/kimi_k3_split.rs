@@ -30,6 +30,16 @@ impl<'a> KimiMlaSplit<'a> {
         format!("{prefix}mla_rank_norm_kv{kv_stride}{}_m{RANK_CAPACITY}", cache_format.program_suffix())
     }
 
+    pub fn query_program_name(k31: bool, heads: usize, rows: usize) -> String {
+        let prefix = if k31 { "kimik31_" } else { "" };
+        format!("{prefix}mla_query_h{heads}_m{rows}")
+    }
+
+    pub fn gate_output_program_name(k31: bool, heads: usize, rows: usize) -> String {
+        let prefix = if k31 { "kimik31_" } else { "" };
+        format!("{prefix}mla_gate_output_h{heads}_m{rows}")
+    }
+
     pub fn load(programs: &'a Programs<'a>, names: [&str; 3], heads: usize, rows: usize,
         kv_stride: usize, cache_format: MlaKvLayout) -> Result<Self> {
         Self::load_variant(programs, names, heads, rows, kv_stride, cache_format, false)
@@ -125,6 +135,10 @@ pub struct KimiKdaCoreBatch {
 }
 pub struct KimiKdaCore<'a> { program: Program<'a>, geometry: KimiKdaGeometry, rows: usize, decode: bool, scratch: usize }
 impl<'a> KimiKdaCore<'a> {
+    pub fn program_name(heads: usize, rows: usize) -> String {
+        format!("kda_core_h{heads}_m{rows}")
+    }
+
     pub fn load(programs: &'a Programs<'a>, name: &str, rows: usize, decode: bool) -> Result<Self> {
         let (geometry, scratch) = validate_kda(programs.spec(name)?, rows, decode)?;
         let program = programs.program(name, KDA)?;

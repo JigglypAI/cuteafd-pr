@@ -3003,11 +3003,35 @@ mod packing_inventory_tests {
         let catalogue = packing_inventory(None, &[])?;
         assert!(classify_packing_inventory(packing_programs(programs.names().chain(["kimik3_new_projection"]), false, fp8()),
             &catalogue).is_err(), "an unlisted program (labelled test data) must still stop a launch");
+        let mut charged = Vec::new();
+        for is_k31 in [false, true] {
+            for has_split_core in [false, true] {
+                for gpus in [1usize, 2] {
+                    for decode_rows in [64usize, 128] {
+                        let set = super::super::startup::charged_programs(
+                            fp8(),
+                            programs.names(),
+                            cuteafd_loader::families::kimi_k3::records::ProgramChargeScope {
+                                is_k31,
+                                has_split_core,
+                                gpus,
+                                decode_rows,
+                            },
+                            &[],
+                        )?;
+                        for name in &set.names {
+                            ensure!(programs.contains(name),
+                                "selected Kimi program {name} is absent from built library for is_k31={is_k31} split={has_split_core} gpus={gpus} rows={decode_rows}");
+                        }
+                        charged.push(set);
+                    }
+                }
+            }
+        }
         Ok(LibraryFacts {
             integer: programs.names().filter(|name| listed.contains(*name)).map(str::to_owned).collect(),
             packing_caps,
-            charged: [&["kimik3"][..], &["kimik3", "kimi"], &["kimik3", "kimik31"], &["kimik3", "kimik31", "kimi"]]
-                .map(|families| super::super::startup::charged_programs(fp8(), families, programs.names(), &[], false)).into(),
+            charged,
         })
     }
 

@@ -1199,16 +1199,24 @@ impl<'a> KimiKda<'a> {
         Self::load_variant(programs, rows, decode, heads, true)
     }
 
+    pub fn program_name(heads: usize, rows: usize, k31: bool) -> String {
+        if heads == 48 { format!("{}_kda_m{rows}", if k31 { "kimik31" } else { "kimik3" }) }
+        else { format!("kda_fused_h96_m{rows}") }
+    }
+
+    pub fn output_program_name(heads: usize) -> &'static str {
+        if heads == 48 { "kimik3_ffn_down_i6144" } else { "kda_output_h96" }
+    }
+
     fn load_variant(programs: &'a Programs<'a>, rows: usize, decode: bool, heads: usize, k31: bool) -> W8Result<Self> {
         let geometry = KimiKdaGeometry::new(heads)?;
         let pointers = ["x", "w_in", "w_fg", "conv_w", "a_log", "dt_bias", "o_norm", "w_o",
             "conv_state", "state", "slots", "seq_first", "out", "replay", "scratch"];
         let prefill = [&pointers[..13], &pointers[14..]].concat();
-        let name = if heads == 48 { format!("{}_kda_m{rows}", if k31 { "kimik31" } else { "kimik3" }) }
-            else { format!("kda_fused_h96_m{rows}") };
+        let name = Self::program_name(heads, rows, k31);
         let program = programs.program(&name, if decode { &pointers } else { &prefill })?;
         let scratch = validate_kda_manifest_heads(program.spec(), rows, decode, geometry)?;
-        let output_name = if heads == 48 { "kimik3_ffn_down_i6144" } else { "kda_output_h96" };
+        let output_name = Self::output_program_name(heads);
         let output = programs.program(output_name, &["x", "w", "out"])?;
         validate_projection_manifest(output.spec(), geometry.width(), 7168)?;
         if output.spec().capacity_rows < rows as u32 {
@@ -1289,15 +1297,19 @@ impl<'a> KimiKdaCommit<'a> {
         Self::load_variant(programs, heads, true, replay_rows)
     }
 
+    pub fn program_name(heads: usize, k31: bool, replay_rows: usize) -> String {
+        let base = if heads == 48 {
+            if k31 { "kimik31_kda_commit" } else { "kimik3_kda_commit" }
+        } else { "kda_commit_h96" };
+        if replay_rows == 64 { base.to_string() } else { format!("{base}_m{replay_rows}") }
+    }
+
     fn load_variant(programs: &'a Programs<'a>, heads: usize, k31: bool, replay_rows: usize) -> W8Result<Self> {
         if !matches!(replay_rows, 64 | 128) {
             return Err(KimiW8Error::Invalid("KDA commit replay rows"));
         }
         let geometry = KimiKdaGeometry::new(heads)?;
-        let base = if heads == 48 {
-            if k31 { "kimik31_kda_commit" } else { "kimik3_kda_commit" }
-        } else { "kda_commit_h96" };
-        let name = if replay_rows == 64 { base.to_string() } else { format!("{base}_m{replay_rows}") };
+        let name = Self::program_name(heads, k31, replay_rows);
         let program = programs.program(&name, &["state", "conv_state", "replay", "tables"])?;
         validate_kda_commit_manifest_rows(program.spec(), geometry, replay_rows)?;
         Ok(Self { program, geometry, replay_rows })

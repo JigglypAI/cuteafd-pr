@@ -15,13 +15,6 @@ const MODES: &[LayerMode] = &[LayerMode::HeadSplit, LayerMode::ContextSplit,
 /// Prefill lanes the Spark transport serves (one QP endpoint each).
 const LANES: u64 = 1;
 
-fn program_families(dsa: bool, projected: bool) -> &'static [&'static str] {
-    match (dsa, projected) {
-        (false, false) => &["kimik3"], (false, true) => &["kimik3", "kimi"],
-        (true, false) => &["kimik3", "kimik31"], (true, true) => &["kimik3", "kimik31", "kimi"],
-    }
-}
-
 pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut PlanReport, opts: &mut crate::plan::layout::LayoutOptions,
     requested: ExpertPlacement) -> MemoryLayout {
     if opts.host_embedding {
@@ -245,14 +238,18 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                     gpus, |_, _| true, |layer| cfg.attention[layer] == crate::families::kimi_k3::config::KimiAttention::Mla,
                     Some(context.decode()))?;
             }
-            let families = program_families(cfg.dsa.is_some(), !model.core.projections.is_empty());
             let native_manifest = input.programs_manifest(path)?;
             let native = model.core.native_programs(unit, gpus, Some(&native_manifest))?;
-            let mut programs = formats.charged_programs(ProgramSet::from_manifest(manifest, families),
-                model.core.has_split_core());
-            programs.names.extend(native.programs);
-            programs.names.sort();
-            programs.names.dedup();
+            let programs = formats.charged_programs_from_manifest(
+                manifest,
+                crate::families::kimi_k3::records::ProgramChargeScope {
+                    is_k31: cfg.dsa.is_some(),
+                    has_split_core: model.core.has_split_core(),
+                    gpus,
+                    decode_rows,
+                },
+                &native.programs,
+            )?;
             for rank in 0..gpus {
                 let arch = ArchContext::for_device("sm_120", opts.rtx_bytes[rank]);
                 let code = crate::placement::inventory::loaded_code_allowance("kimik3", "exl3", gpus == 2,
@@ -774,25 +771,59 @@ mod program_tests {
 
     #[test]
     fn k31_module_census_keeps_shared_and_native_numerics_in_every_core_view() {
-        let manifest = serde_json::json!({"programs": [
-            {"name":"kimik3_rmsnorm_h7168", "scratch_bytes_at_capacity":{"scratch":16}},
-            {"name":"kimik31_index_producer_m64", "scratch_bytes_at_capacity":{"scratch":32}},
-            {"name":"kimik31_sparse_mla_h96_m64", "scratch_bytes_at_capacity":{"scratch":64}},
-            {"name":"kimi_mla_rank_norm_kv576_m4096", "scratch_bytes_at_capacity":{"scratch":128}},
-            {"name":"glmf_index_topk_decode_m64", "scratch_bytes_at_capacity":{"scratch":256}}
-        ]});
-        for dsa in [false, true] { for projected in [false, true] {
-            let programs = ProgramSet::from_manifest(&manifest, program_families(dsa, projected));
-            assert!(programs.names.iter().any(|name| name == "kimik3_rmsnorm_h7168"));
-            for name in ["kimik31_index_producer_m64", "kimik31_sparse_mla_h96_m64"] {
-                assert_eq!(programs.names.iter().any(|selected| selected == name), dsa);
+        use crate::families::kimi_k3::records::{DraftKv, KvFormats, ProgramChargeScope, program_families};
+        let formats = KvFormats::new(cuteafd_core::MlaKvLayout::Fp8, DraftKv::Absent).unwrap();
+        let mut entries = vec![
+            serde_json::json!({"name":"kimik3_rmsnorm_h7168", "scratch_bytes_at_capacity":{"scratch":16}}),
+            serde_json::json!({"name":"kimik31_index_producer_m64", "scratch_bytes_at_capacity":{"scratch":32}}),
+            serde_json::json!({"name":"kimik31_sparse_mla_h96_m64", "scratch_bytes_at_capacity":{"scratch":64}}),
+            serde_json::json!({"name":"glmf_index_topk_decode_m64", "scratch_bytes_at_capacity":{"scratch":256}}),
+        ];
+        // Populate the exact unprefixed split programs for 1x/2x at 64 rows so manifest validation succeeds.
+        let mut split_seed = std::collections::BTreeSet::new();
+        for gpus in [1usize, 2] {
+            for is_k31 in [false, true] {
+                split_seed.extend(formats.split_programs(ProgramChargeScope {
+                    is_k31, has_split_core: true, gpus, decode_rows: 64,
+                }).unwrap());
             }
-            assert_eq!(programs.names.iter().any(|name| name == "kimi_mla_rank_norm_kv576_m4096"), projected);
-            assert!(!programs.names.iter().any(|name| name.starts_with("glmf_")));
-            assert_eq!(programs.names.len(), 1 + usize::from(dsa) * 2 + usize::from(projected));
-            assert_eq!(programs.scratch.iter().map(|(_, bytes)| bytes).sum::<u64>(),
-                16 + u64::from(dsa) * 96 + u64::from(projected) * 128);
-        } }
+        }
+        for name in split_seed {
+            entries.push(serde_json::json!({"name": name, "scratch_bytes_at_capacity": {}}));
+        }
+        let manifest = serde_json::json!({"programs": entries});
+        for dsa in [false, true] {
+            let base = ProgramSet::from_manifest(&manifest, program_families(dsa));
+            assert_eq!(base.names.len(), 1 + usize::from(dsa) * 2);
+            assert_eq!(base.scratch.iter().map(|(_, bytes)| bytes).sum::<u64>(), 16 + u64::from(dsa) * 96);
+            assert!(!base.names.iter().any(|name| name.starts_with("glmf_")));
+            for has_split_core in [false, true] {
+                for gpus in [1usize, 2] {
+                    let scope = ProgramChargeScope { is_k31: dsa, has_split_core, gpus, decode_rows: 64 };
+                    let expected_split = formats.split_programs(scope).unwrap().len();
+                    let programs = formats.charged_programs_from_manifest(&manifest, scope, &[]).unwrap();
+                    assert!(programs.names.iter().any(|name| name == "kimik3_rmsnorm_h7168"));
+                    for name in ["kimik31_index_producer_m64", "kimik31_sparse_mla_h96_m64"] {
+                        assert_eq!(programs.names.iter().any(|selected| selected == name), dsa);
+                    }
+                    assert_eq!(programs.names.iter().any(|name| name == "mla_rank_norm_kv576_fp8_m4096"),
+                        has_split_core && !dsa);
+                    assert_eq!(programs.names.iter().any(|name| name == "kda_fused_h96_m64"), gpus == 1);
+                    assert_eq!(programs.names.iter().any(|name| name == &format!("kda_core_h{}_m64", 96 / gpus)),
+                        has_split_core);
+                    assert!(!programs.names.iter().any(|name| name.starts_with("glmf_")));
+                    assert_eq!(programs.names.len(), 1 + usize::from(dsa) * 2 + expected_split);
+                }
+            }
+        }
+        // Dropping kda_output_h96 must fail closed for 1-GPU while keeping 2-GPU valid.
+        let mut without_out = manifest;
+        without_out["programs"].as_array_mut().unwrap().retain(|p| p["name"] != "kda_output_h96");
+        let err = formats.charged_programs_from_manifest(&without_out,
+            ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 1, decode_rows: 64 }, &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("kda_output_h96"), "{err:#}");
+        formats.charged_programs_from_manifest(&without_out,
+            ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 2, decode_rows: 64 }, &[]).unwrap();
     }
 }
 

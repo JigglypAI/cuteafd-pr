@@ -188,14 +188,14 @@ impl<'a> CorePrograms<'a> {
         if let Some(head) = &fp8_head { native_scratch = native_scratch.max(head.scratch_bytes()?); }
         let dense_situ = inventory.has_dense_fp8_ffn().then(|| KimiSitu::load(programs, cfg.dense_intermediate / ranks)).transpose()?;
         let heads=cfg.kda_heads/ranks;
-        let kda=[KimiKdaCore::load(programs,&format!("kda_core_h{heads}_m{decode_cap}"),decode_cap,true)?,
-            KimiKdaCore::load(programs,&format!("kda_core_h{heads}_m4096"),4096,false)?];
+        let kda=[KimiKdaCore::load(programs,&KimiKdaCore::program_name(heads,decode_cap),decode_cap,true)?,
+            KimiKdaCore::load(programs,&KimiKdaCore::program_name(heads,4096),4096,false)?];
         let mut mla=BTreeMap::new();
         let k31 = cfg.dsa.is_some();
-        let prefix = if k31 { "kimik31_" } else { "" };
         for heads in [48,96] {for stride in [576,640] {for capacity in [decode_cap,4096] {
             let names=[KimiMlaSplit::rank_program_name(k31,stride,cache_format),
-                format!("{prefix}mla_query_h{heads}_m{capacity}"),format!("{prefix}mla_gate_output_h{heads}_m{capacity}")];
+                KimiMlaSplit::query_program_name(k31,heads,capacity),
+                KimiMlaSplit::gate_output_program_name(k31,heads,capacity)];
             let load = if k31 { KimiMlaSplit::load_k31 } else { KimiMlaSplit::load };
             mla.insert((heads,stride,capacity),load(programs,
                 [&names[0],&names[1],&names[2]],heads,capacity,stride,cache_format)?);

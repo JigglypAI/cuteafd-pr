@@ -1012,9 +1012,15 @@ fn add_k6_program_inventory(model: &Model, manifest: &mut Value) {
     }
     manifest["families"] = serde_json::json!({"dense_trellis_k6":{"abi_version":1,
         "row_policies":policies.into_values().collect::<Vec<_>>()}});
-    for capacity in [64, 4096] {
-        manifest["programs"].as_array_mut().unwrap().push(
-            serde_json::json!({"name":format!("kda_core_h48_m{capacity}"),"scratch_bytes_at_capacity":{"scratch":256}}));
+    for heads in [48, 96] {
+        for capacity in [64, 4096] {
+            manifest["programs"].as_array_mut().unwrap().push(
+                serde_json::json!({"name":format!("kda_core_h{heads}_m{capacity}"),"scratch_bytes_at_capacity":{"scratch":256}}));
+            for op in ["query", "gate_output"] {
+                manifest["programs"].as_array_mut().unwrap().push(
+                    serde_json::json!({"name":format!("mla_{op}_h{heads}_m{capacity}"),"scratch_bytes_at_capacity":{}}));
+            }
+        }
     }
     for stride in [576, 640] { for cache in ["", "_fp8"] {
         manifest["programs"].as_array_mut().unwrap().push(serde_json::json!({
@@ -1436,5 +1442,113 @@ fn installed_manifest_plans_are_unchanged_by_integer_record_exports() -> Result<
             assert_eq!(plans[1].solver_placement, plans[0].solver_placement, "{record:?} {attention:?}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract() -> Result<()> {
+    use crate::families::kimi_k3::allocation::CODE_OWNER;
+    use crate::placement::{AttentionPlacement, OnboardSetting};
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use cuteafd_core::{memory_layout::DeviceKind, MlaKvLayout};
+    const MIB: u64 = 1 << 20;
+
+    let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
+    let plain = snapshot(true);
+    let split = tempfile::tempdir()?;
+    testing::write_kimi_core_snapshot(split.path(), true);
+
+    // Both plain K3 original and plain K3 Core-K6 open with CoreView::Original and refuse explicit
+    // compact views; only Core-K6 carries split core projections.
+    for (label, dir, expected_split) in [("K3 original", plain.path(), false), ("K3 Core-K6", split.path(), true)] {
+        let view = CheckpointView::select(dir, CoreView::Original)?;
+        assert_eq!(crate::families::kimi_k3::core::CoreInventory::view_has_split_core(&view)?, expected_split, "{label}");
+        let model = Model::open(&Checkpoint::open_view(&view)?)?;
+        assert_eq!(model.core.has_split_core(), expected_split, "{label}");
+        for compact in [CoreView::K6Compact, CoreView::K8Compact, CoreView::Fp8Compact] {
+            assert!(CheckpointView::select(dir, compact).is_err(),
+                "{label} must refuse explicit {compact} on a plain checkpoint");
+        }
+    }
+
+    let dflash_dir = tempfile::tempdir()?;
+    std::fs::write(dflash_dir.path().join("config.json"), serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_size": 7168, "intermediate_size": 14336,
+        "num_hidden_layers": 5, "num_attention_heads": 64, "num_key_value_heads": 64,
+        "q_lora_rank": 1536, "kv_lora_rank": 512, "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64, "v_head_dim": 128, "rms_norm_eps": 1e-5,
+        "vocab_size": 163840, "draft_vocab_size": 163840, "max_position_embeddings": 1048576,
+        "num_target_layers": 93,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        "sliding_window": 4096, "use_sliding_window": true, "is_causal": false,
+        "mla_use_output_gate": false, "attention_bias": false, "hidden_act": "silu", "fc_norm": false,
+        "rope_parameters": {
+            "rope_type": "yarn", "rope_theta": 50000.0, "factor": 32.0,
+            "original_max_position_embeddings": 32768, "beta_fast": 32, "beta_slow": 1,
+            "mscale": 1.0, "mscale_all_dim": 1.0
+        },
+        "dflash_config": {
+            "attention_mode": "mla", "block_size": 8, "conv_kernel_size": 2, "conv_group_size": 16,
+            "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [0, 1], "mask_token_id": 163592
+        }
+    }).to_string())?;
+
+    let code_bytes = |dir: &std::path::Path, mla_kv: MlaKvLayout, draft: Option<&std::path::Path>,
+                      draft_kv: MlaKvLayout| -> Result<Vec<u64>> {
+        let input = testing::BudgetedPlanInput::open(dir)?;
+        let mut options = with_layout(6, Some(192 << 30));
+        options.attention_placement = Some(AttentionPlacement::Context);
+        let layout = options.layout.as_mut().unwrap();
+        layout.pool_tokens = Some(262_144);
+        layout.prefix_slots = Some(1);
+        layout.workspace_manifest = Some(path.clone());
+        layout.mla_kv = mla_kv;
+        layout.kimi_drafter_snapshot = draft.map(std::path::Path::to_path_buf);
+        layout.kimi_mla_draft_kv = draft_kv;
+        layout.context_tokens = 262_144;
+        layout.onboard = Some(OnboardSetting::Layers(0));
+        let report = input.plan(&options)?;
+        assert!(report.solver_placement.is_some(), "{:?}", report.hints);
+        let memory = report.memory_layout.as_ref().context("memory layout")?;
+        Ok(memory.devices.iter().filter(|d| d.kind == DeviceKind::Rtx)
+            .map(|gpu| gpu.items.iter().filter(|item| item.group == CODE_OWNER).map(|i| i.bytes).sum())
+            .collect())
+    };
+
+    // 2-RTX K3 plain original: 138 names -> 50 MiB; 2-RTX K3 Core-K6 split: 150 names -> 52 MiB.
+    for kv in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
+        assert_eq!(code_bytes(plain.path(), kv, None, MlaKvLayout::Fp8)?, vec![50 * MIB, 50 * MIB], "plain {kv}");
+        assert_eq!(code_bytes(split.path(), kv, None, MlaKvLayout::Fp8)?, vec![52 * MIB, 52 * MIB], "split {kv}");
+        // Absent with requested i8 draft behaves identically to absent with fp8 draft.
+        assert_eq!(code_bytes(split.path(), kv, None, MlaKvLayout::I8)?, vec![52 * MIB, 52 * MIB], "split {kv} absent i8");
+        // Mixed float target + active MLA i8 draft on split K3: 124 names -> 48 MiB.
+        assert_eq!(code_bytes(split.path(), kv, Some(dflash_dir.path()), MlaKvLayout::I8)?,
+            vec![48 * MIB, 48 * MIB], "split {kv} + MLA i8");
+    }
+
+    // Removing a required 1-GPU split export (kda_output_h96) from an otherwise valid manifest
+    // must fail closed in the offline planner rather than charging a missing export and reporting fit.
+    let mut trimmed: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    trimmed["programs"].as_array_mut().unwrap()
+        .retain(|entry| entry["name"].as_str() != Some("kda_output_h96"));
+    let trimmed_dir = tempfile::tempdir()?;
+    let trimmed_path = trimmed_dir.path().join("PROGRAMS.json");
+    std::fs::write(&trimmed_path, trimmed.to_string())?;
+    let input = testing::BudgetedPlanInput::open(split.path())?;
+    let mut options = with_layout(6, Some(192 << 30));
+    options.attention_placement = None;
+    let layout = options.layout.as_mut().unwrap();
+    layout.rtx_bytes = vec![crate::placement::inventory::PRO_TOTAL_BYTES];
+    layout.pool_tokens = Some(262_144);
+    layout.prefix_slots = Some(1);
+    layout.workspace_manifest = Some(trimmed_path);
+    layout.mla_kv = MlaKvLayout::Bf16;
+    layout.context_tokens = 262_144;
+    layout.onboard = Some(OnboardSetting::Layers(0));
+    let refused = input.plan(&options)?;
+    assert!(!refused.placement_supported, "1-GPU plan without kda_output_h96 must refuse");
+    let hints = refused.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ");
+    assert!(hints.contains("missing required split program") && hints.contains("kda_output_h96"), "{hints}");
     Ok(())
 }

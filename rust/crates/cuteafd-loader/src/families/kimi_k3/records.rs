@@ -2,9 +2,34 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::{coordinator_programs::program_namespace, check_installed_programs, InstalledProgramErrors, MlaKvLayout, PhysicalKvLayout};
+use cuteafd_core::{check_installed_programs, InstalledProgramErrors, MlaKvLayout, PhysicalKvLayout};
 
 use crate::placement::ProgramSet;
+
+/// Program-manifest families for a Kimi launch.
+///
+/// K3 loads `kimik3_*`; K3.1 loads `kimik3_*` and `kimik31_*`. The unprefixed `kimi_split`
+/// exports (`kda_fused_h96_*`, `kda_output_h96`, `kda_commit_h96*`, `kda_core_h*`,
+/// `mla_query_h*`, `mla_gate_output_h*`, `mla_rank_norm_kv*`) are selected per launch by
+/// [`KvFormats::split_programs`] instead of a dead `"kimi"` namespace.
+pub fn program_families(is_k31: bool) -> &'static [&'static str] {
+    if is_k31 { &["kimik3", "kimik31"] } else { &["kimik3"] }
+}
+
+/// Per-launch geometry selecting the exact unprefixed Kimi `kimi_split` programs loaded on each
+/// coordinator GPU, matching `NativePrograms::load_resolved_rows` and
+/// `CorePrograms::load_for_ranks_rows`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramChargeScope {
+    /// Whether the checkpoint is Kimi K3.1 sparse DSA (`cfg.dsa.is_some()`).
+    pub is_k31: bool,
+    /// Whether the checkpoint uses a split/compact core (`core.has_split_core()`).
+    pub has_split_core: bool,
+    /// Number of physical coordinator RTX GPUs (`1` or `2`).
+    pub gpus: usize,
+    /// Resolved decode/verify row budget (`1..=128`, mapped via [`super::decode_capacity`]).
+    pub decode_rows: usize,
+}
 
 /// Every Kimi K3 / K3.1 program that reads or writes `record` pages, by full name: the target's
 /// and the MLA DFlash2 drafters'. A name has the record's [`MlaKvLayout::program_suffix`] in a
@@ -250,27 +275,119 @@ impl KvFormats {
         set
     }
 
-    /// The module charge of the planner and serve: [`Self::launch_programs`], and the integer
-    /// writers a K3 launch with a compact core (`split_core`) loads.
+    /// Exact unprefixed `kimi_split` program names loaded on each coordinator GPU for `scope`.
     ///
-    /// `set` takes programs by the family a name starts with, which misses K3's compact-core
-    /// writers (`mla_rank_norm_kv*`), so no BF16 or FP8 launch is charged for them: a separate
-    /// bug (item 126). Integer formats must not widen that gap. K3.1 loads its own
-    /// `kimik31_mla_rank_norm_kv*` instead, which its family takes.
-    pub fn charged_programs(self, set: ProgramSet, split_core: bool) -> ProgramSet {
-        let mut set = self.launch_programs(set);
-        if split_core && !set.families.iter().any(|family| family == "kimik31") {
-            for name in self.missed_integer_programs() {
-                if !set.names.contains(&name) { set.names.push(name); }
+    /// Matches the live loader calls in `KimiKda`, `KimiKdaCommit`, `KimiKdaCore`, and
+    /// `KimiMlaSplit`:
+    /// - 1 RTX (`gpus == 1`, 96 heads): `kda_fused_h96_m{decode_cap}`, `kda_fused_h96_m4096`,
+    ///   `kda_output_h96`, `kda_commit_h96[_m128]` (4 names, K3 and K3.1, original or split).
+    /// - `has_split_core`: `kda_core_h{96 / gpus}_m{decode_cap}` and `_m4096` (2 names, K3 and K3.1).
+    /// - `has_split_core && !is_k31`: the two target-format `mla_rank_norm_kv{576,640}{tag}_m4096`
+    ///   writers plus the eight `mla_{query,gate_output}_h{48,96}_m{decode_cap,4096}` exports
+    ///   (10 names). K3.1 loads its `kimik31_`-prefixed equivalents, already selected by
+    ///   [`program_families`].
+    ///
+    /// Never adds drafter programs (neither target nor drafter introduces unprefixed draft exports).
+    pub fn split_programs(self, scope: ProgramChargeScope) -> Result<Vec<String>> {
+        use cuteafd_ffi::{KimiKda, KimiKdaCommit, KimiKdaCore, KimiMlaSplit};
+        ensure!(matches!(scope.gpus, 1 | 2),
+            "Kimi program charge requires 1 or 2 coordinator GPUs, got {}", scope.gpus);
+        ensure!((1..=128).contains(&scope.decode_rows),
+            "Kimi program charge decode_rows outside 1..=128: {}", scope.decode_rows);
+        let decode_cap = super::decode_capacity(scope.decode_rows);
+        let mut names = Vec::with_capacity(16);
+        if scope.gpus == 1 {
+            let heads = 96;
+            names.push(KimiKda::program_name(heads, decode_cap, scope.is_k31));
+            names.push(KimiKda::program_name(heads, 4096, scope.is_k31));
+            names.push(KimiKda::output_program_name(heads).to_string());
+            names.push(KimiKdaCommit::program_name(heads, scope.is_k31, decode_cap));
+        }
+        if scope.has_split_core {
+            let kda_heads = 96 / scope.gpus;
+            names.push(KimiKdaCore::program_name(kda_heads, decode_cap));
+            names.push(KimiKdaCore::program_name(kda_heads, 4096));
+            if !scope.is_k31 {
+                for stride in [576, 640] {
+                    names.push(KimiMlaSplit::rank_program_name(false, stride, self.target));
+                }
+                for heads in [48, 96] {
+                    for capacity in [decode_cap, 4096] {
+                        names.push(KimiMlaSplit::query_program_name(false, heads, capacity));
+                        names.push(KimiMlaSplit::gate_output_program_name(false, heads, capacity));
+                    }
+                }
             }
         }
-        set
+        Ok(names)
     }
 
-    /// This launch's integer programs that no Kimi family's [`ProgramSet`] takes.
-    fn missed_integer_programs(self) -> impl Iterator<Item = String> {
-        self.programs().into_iter().filter(|(name, record)| record.int().is_some()
-            && !matches!(program_namespace(name), Some("kimik3" | "kimik31" | "kimi"))).map(|(name, _)| name)
+    fn ensure_split_programs_present(split: &[String], available: &BTreeSet<&str>, source: &str) -> Result<()> {
+        let missing: Vec<&str> = split.iter().map(String::as_str)
+            .filter(|name| !available.contains(name))
+            .collect();
+        ensure!(missing.is_empty(),
+            "Kimi {source} is missing required split program(s): {}",
+            missing.join(", "));
+        Ok(())
+    }
+
+    /// The module charge of the planner and serve: [`Self::launch_programs`], unioned once with
+    /// [`Self::split_programs`] for `scope` and any resolved `native` attention program names,
+    /// sorted and deduplicated.
+    pub fn charged_programs(self, set: ProgramSet, scope: ProgramChargeScope, native: &[String])
+        -> Result<ProgramSet> {
+        let split = self.split_programs(scope)?;
+        self.charged_programs_with_split(set, scope, split, native)
+    }
+
+    fn charged_programs_with_split(self, set: ProgramSet, scope: ProgramChargeScope,
+        split: Vec<String>, native: &[String]) -> Result<ProgramSet> {
+        ensure!(set.families.iter().any(|family| family == "kimik31") == scope.is_k31,
+            "Kimi program set families {:?} do not match is_k31={}", set.families, scope.is_k31);
+        let mut set = self.launch_programs(set);
+        set.names.extend(split);
+        set.names.extend(native.iter().cloned());
+        set.names.sort();
+        set.names.dedup();
+        Ok(set)
+    }
+
+    /// Offline planner entry point: selects [`program_families`] from `manifest`, validates that
+    /// every required [`Self::split_programs`] entry is exported by `manifest`, and unions once
+    /// with `native`.
+    pub fn charged_programs_from_manifest(self, manifest: &serde_json::Value,
+        scope: ProgramChargeScope, native: &[String]) -> Result<ProgramSet> {
+        let split = self.split_programs(scope)?;
+        let available: BTreeSet<&str> = manifest["programs"].as_array()
+            .context("Kimi program manifest has no programs")?
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        Self::ensure_split_programs_present(&split, &available, "program manifest")?;
+        self.charged_programs_with_split(
+            ProgramSet::from_manifest(manifest, program_families(scope.is_k31)),
+            scope,
+            split,
+            native,
+        )
+    }
+
+    /// Runtime startup entry point: selects [`program_families`] from loaded program names,
+    /// validates that every required [`Self::split_programs`] entry is present in `names`, and
+    /// unions once with `native`.
+    pub fn charged_programs_from_names<'a>(self, names: impl IntoIterator<Item = &'a str>,
+        scope: ProgramChargeScope, native: &[String]) -> Result<ProgramSet> {
+        let split = self.split_programs(scope)?;
+        let names: Vec<&'a str> = names.into_iter().collect();
+        let available: BTreeSet<&str> = names.iter().copied().collect();
+        Self::ensure_split_programs_present(&split, &available, "program table")?;
+        self.charged_programs_with_split(
+            ProgramSet::from_names(program_families(scope.is_k31), names),
+            scope,
+            split,
+            native,
+        )
     }
 
     /// Checks `manifest`'s entries for an integer launch's own KV programs, before a program table
@@ -345,13 +462,13 @@ mod tests {
             assert_eq!(formats.excluded_programs(), all.iter().filter(|name| !own.contains_key(*name)).cloned().collect(), "{formats:?}");
             assert_eq!(own.keys().filter(|name| name.contains("_mla_draft_")).count(),
                 if matches!(formats.draft(), DraftKv::Mla(_)) { 9 } else { 0 }, "{formats:?}");
-            let set = formats.launch_programs(ProgramSet::from_names(&["kimik3", "kimik31", "kimi"],
+            let set = formats.launch_programs(ProgramSet::from_names(program_families(true),
                 all.iter().map(String::as_str).chain(["kimik3_new_projection", "kimik3_router_scores"])));
             assert!(set.names.iter().any(|name| name == "kimik3_new_projection"), "an unknown program must stay visible");
             let kept = set.names.iter().filter(|name| all.contains(*name)).cloned().collect::<BTreeSet<_>>();
             assert!(kept.iter().all(|name| own.contains_key(name)), "{formats:?}");
-            // Item 126: the family rule misses the target's two K3 compact-core writers, and nothing
-            // else. Once it takes them, this fails: then delete this exception.
+            // Family-prefix selection alone omits the two unprefixed K3 split writers;
+            // `charged_programs` adds the exact per-launch split set (including those writers).
             let uncharged = own.into_keys().filter(|name| !kept.contains(name)).collect::<BTreeSet<_>>();
             let writers = [576, 640].map(|stride| format!("mla_rank_norm_kv{stride}{}_m4096", formats.target().program_suffix()));
             assert_eq!(uncharged, writers.into(), "{formats:?}");
@@ -361,50 +478,143 @@ mod tests {
         }
     }
 
+    fn all_formats() -> Vec<KvFormats> {
+        let mut out: Vec<KvFormats> = float_formats().collect();
+        out.extend(integer_formats());
+        out
+    }
+
+    fn all_scopes() -> impl Iterator<Item = ProgramChargeScope> {
+        [false, true].into_iter().flat_map(|is_k31|
+            [false, true].into_iter().flat_map(move |has_split_core|
+                [1usize, 2].into_iter().flat_map(move |gpus|
+                    [64usize, 128].into_iter().map(move |decode_rows|
+                        ProgramChargeScope { is_k31, has_split_core, gpus, decode_rows }))))
+    }
+
     #[test]
-    fn an_integer_launch_is_charged_for_the_writers_its_family_names_miss() {
-        use cuteafd_ffi::KimiMlaSplit;
-        let missed = |formats: KvFormats| formats.missed_integer_programs().collect::<BTreeSet<_>>();
+    fn exact_per_launch_split_programs_match_loader_constructors_and_deduplicate() -> Result<()> {
+        use cuteafd_ffi::{KimiKda, KimiKdaCommit, KimiKdaCore, KimiMlaSplit};
         let all = MlaKvLayout::ALL.iter().flat_map(|record| record_programs(*record)).collect::<BTreeSet<_>>();
-        // BF16 and FP8: the same set, whatever the core.
-        for (formats, families) in float_formats().into_iter().flat_map(|f| FAMILIES.map(|families| (f, families))) {
-            assert!(missed(formats).is_empty(), "{formats:?}");
-            let set = ProgramSet::from_names(families, all.iter().map(String::as_str));
-            for split_core in [false, true] {
-                assert_eq!(formats.charged_programs(set.clone(), split_core), formats.launch_programs(set.clone()), "{formats:?} {families:?}");
+        let expected_loader_split = |formats: KvFormats, scope: ProgramChargeScope| -> BTreeSet<String> {
+            let cap = super::super::decode_capacity(scope.decode_rows);
+            let mut out = BTreeSet::new();
+            if scope.gpus == 1 {
+                out.insert(KimiKda::program_name(96, cap, scope.is_k31));
+                out.insert(KimiKda::program_name(96, 4096, scope.is_k31));
+                out.insert(KimiKda::output_program_name(96).to_string());
+                out.insert(KimiKdaCommit::program_name(96, scope.is_k31, cap));
             }
-        }
-        let mut every = BTreeSet::new();
-        for formats in integer_formats() {
-            let own = missed(formats);
-            let target = formats.target();
-            // The names the loader asks for: K3's, and K3.1's own.
-            let loaded = |k31| [576, 640].map(|stride| KimiMlaSplit::rank_program_name(k31, stride, target));
-            assert_eq!(own, if target.int().is_some() { loaded(false).into() } else { [].into() }, "{formats:?}");
-            for (families, split_core) in FAMILIES.into_iter().flat_map(|families| [false, true].map(|core| (families, core))) {
-                let k31 = families.contains(&"kimik31");
-                let set = ProgramSet::from_names(families, all.iter().map(String::as_str));
-                let charged = formats.charged_programs(set.clone(), split_core);
-                let count = |set: &ProgramSet, name: &String| set.names.iter().filter(|kept| *kept == name).count();
-                for name in &own {
-                    assert_eq!(count(&charged, name), usize::from(split_core && !k31), "{formats:?} {families:?} {split_core} {name}");
+            if scope.has_split_core {
+                let heads = 96 / scope.gpus;
+                out.insert(KimiKdaCore::program_name(heads, cap));
+                out.insert(KimiKdaCore::program_name(heads, 4096));
+                if !scope.is_k31 {
+                    for stride in [576, 640] {
+                        out.insert(KimiMlaSplit::rank_program_name(false, stride, formats.target()));
+                    }
+                    for heads in [48, 96] {
+                        for c in [cap, 4096] {
+                            out.insert(KimiMlaSplit::query_program_name(false, heads, c));
+                            out.insert(KimiMlaSplit::gate_output_program_name(false, heads, c));
+                        }
+                    }
                 }
-                if k31 { for name in loaded(true) { assert_eq!(count(&charged, &name), 1, "{formats:?} {families:?} {name}"); } }
-                // Nothing else is added.
-                let mut rest = charged.clone();
-                rest.names.retain(|name| !own.contains(name));
-                assert_eq!(rest, formats.launch_programs(set.clone()), "{formats:?} {families:?} {split_core}");
-                // If the family rule takes them one day, they're still counted once.
-                let mut fixed = set;
-                fixed.names.extend(own.iter().cloned());
-                let fixed = formats.charged_programs(fixed, split_core);
-                for name in &own { assert_eq!(count(&fixed, name), 1, "{formats:?} {families:?} {split_core} {name} twice"); }
             }
-            every.extend(own);
+            out
+        };
+
+        for formats in all_formats() {
+            for scope in all_scopes() {
+                let split = formats.split_programs(scope)?;
+                let split_set: BTreeSet<String> = split.iter().cloned().collect();
+                assert_eq!(split.len(), split_set.len(), "{formats:?} {scope:?}: duplicate split names");
+                assert_eq!(split_set, expected_loader_split(formats, scope), "{formats:?} {scope:?}");
+
+                // Per-role counts and strict upper bound <= 16 (<= 2 MiB bucket shift).
+                let fused = split.iter().filter(|n| n.starts_with("kda_fused_") || n.as_str() == "kda_output_h96" || n.starts_with("kda_commit_")).count();
+                let kda_core = split.iter().filter(|n| n.starts_with("kda_core_")).count();
+                let writers = split.iter().filter(|n| n.starts_with("mla_rank_norm_")).count();
+                let mla_ops = split.iter().filter(|n| n.starts_with("mla_query_") || n.starts_with("mla_gate_output_")).count();
+                let draft_split = split.iter().filter(|n| n.contains("_draft_")).count();
+                assert_eq!(fused, if scope.gpus == 1 { 4 } else { 0 }, "{formats:?} {scope:?}");
+                assert_eq!(kda_core, if scope.has_split_core { 2 } else { 0 }, "{formats:?} {scope:?}");
+                assert_eq!(writers, if scope.has_split_core && !scope.is_k31 { 2 } else { 0 }, "{formats:?} {scope:?}");
+                assert_eq!(mla_ops, if scope.has_split_core && !scope.is_k31 { 8 } else { 0 }, "{formats:?} {scope:?}");
+                assert_eq!(draft_split, 0, "split_programs must never add draft names: {formats:?} {scope:?}");
+                assert_eq!(split.len(), fused + kda_core + writers + mla_ops);
+                assert!(split.len() <= 16, "{formats:?} {scope:?}: {}", split.len());
+
+                // Exact set difference charged \ launch == split_set, strict disjointness, single-count.
+                let families = program_families(scope.is_k31);
+                let base = ProgramSet::from_names(families, all.iter().map(String::as_str));
+                let launch = formats.launch_programs(base.clone());
+                let launch_set: BTreeSet<String> = launch.names.iter().cloned().collect();
+                assert!(launch_set.is_disjoint(&split_set), "{formats:?} {scope:?}: overlap");
+                let charged = formats.charged_programs(base.clone(), scope, &[])?;
+                let charged_set: BTreeSet<String> = charged.names.iter().cloned().collect();
+                assert_eq!(charged.names.len(), charged_set.len(), "{formats:?} {scope:?}: duplicate in charged");
+                let diff: BTreeSet<String> = charged_set.difference(&launch_set).cloned().collect();
+                assert_eq!(diff, split_set, "{formats:?} {scope:?}: charged \\ launch");
+                assert!(launch_set.is_subset(&charged_set));
+
+                // K3.1 keeps its kimik31_-prefixed writers from family selection; K3 split keeps unprefixed target writers.
+                if scope.is_k31 {
+                    for stride in [576, 640] {
+                        let name = KimiMlaSplit::rank_program_name(true, stride, formats.target());
+                        assert_eq!(charged.names.iter().filter(|n| *n == &name).count(), 1, "{formats:?} {scope:?} {name}");
+                    }
+                } else if scope.has_split_core {
+                    for stride in [576, 640] {
+                        let name = KimiMlaSplit::rank_program_name(false, stride, formats.target());
+                        assert_eq!(charged.names.iter().filter(|n| *n == &name).count(), 1, "{formats:?} {scope:?} {name}");
+                    }
+                }
+
+                // Seeding overlapping split/writer names and duplicate native names still counts each once.
+                let mut seeded = base;
+                seeded.names.extend(split.iter().cloned());
+                let native = vec![
+                    "native_attention_n128_k128_m4096".to_string(),
+                    "native_attention_n128_k128_m4096".to_string(),
+                    "native_attention_n256_k128_m64_f32".to_string(),
+                ];
+                let deduped = formats.charged_programs(seeded, scope, &native)?;
+                assert_eq!(deduped.names.len(), charged.names.len() + 2, "{formats:?} {scope:?}: dedup");
+                for name in split.iter().chain(["native_attention_n128_k128_m4096".to_string(),
+                    "native_attention_n256_k128_m64_f32".to_string()].iter()) {
+                    assert_eq!(deduped.names.iter().filter(|n| *n == name).count(), 1, "{formats:?} {scope:?} {name}");
+                }
+            }
         }
-        // All of them, out of the 161: every other name starts with a Kimi family.
-        assert_eq!(every.len(), 8);
-        assert_eq!(every, integer_record_programs().into_iter().filter(|name| name.starts_with("mla_")).collect());
+
+        // Mixed float target + i8 MLA draft on split K3: loads target's float writer pair, zero split draft names.
+        for target in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
+            let mixed = KvFormats::new(target, DraftKv::Mla(MlaKvLayout::I8))?;
+            let scope = ProgramChargeScope { is_k31: false, has_split_core: true, gpus: 2, decode_rows: 64 };
+            let split = mixed.split_programs(scope)?;
+            for stride in [576, 640] {
+                assert!(split.contains(&KimiMlaSplit::rank_program_name(false, stride, target)));
+                assert!(!split.contains(&KimiMlaSplit::rank_program_name(false, stride, MlaKvLayout::I8)));
+            }
+            assert!(split.iter().all(|n| !n.contains("_draft_")));
+        }
+
+        // Validation: invalid gpus, decode_rows, or mismatched families fail closed.
+        let fp8 = KvFormats::new(MlaKvLayout::Fp8, DraftKv::Absent)?;
+        for bad in [
+            ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 0, decode_rows: 64 },
+            ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 3, decode_rows: 64 },
+            ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 1, decode_rows: 0 },
+            ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 1, decode_rows: 129 },
+        ] {
+            assert!(fp8.split_programs(bad).is_err(), "{bad:?}");
+        }
+        let k3_set = ProgramSet::from_names(program_families(false), std::iter::empty());
+        assert!(fp8.charged_programs(k3_set, ProgramChargeScope { is_k31: true, has_split_core: false, gpus: 1, decode_rows: 64 }, &[]).is_err());
+        let k31_set = ProgramSet::from_names(program_families(true), std::iter::empty());
+        assert!(fp8.charged_programs(k31_set, ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 1, decode_rows: 64 }, &[]).is_err());
+        Ok(())
     }
 
     #[test]
@@ -476,9 +686,6 @@ mod tests {
         }
     }
 
-    const FAMILIES: [&[&str]; 4] = [&["kimik3"], &["kimik3", "kimi"], &["kimik3", "kimik31"],
-        &["kimik3", "kimik31", "kimi"]];
-
     #[test]
     fn installed_kimi_record_programs_are_exactly_the_listed_ones() -> Result<()> {
         let manifest = installed_manifest()?;
@@ -515,21 +722,223 @@ mod tests {
     #[test]
     fn installed_kimi_launches_are_charged_the_same_with_integer_records_added() -> Result<()> {
         let (manifest, mixed) = crate::plan::testing::kimi_record_manifests(&installed_manifest()?);
-        for (families, formats) in FAMILIES.into_iter().flat_map(|families| float_formats().map(move |formats| (families, formats))) {
-            let published = ProgramSet::from_manifest(&manifest, families);
-            assert_eq!(formats.launch_programs(published.clone()), published, "{families:?}: today's set changed");
-            let launch = formats.launch_programs(ProgramSet::from_manifest(&mixed, families));
-            assert_eq!(launch, published, "{families:?}: an integer record joined the set");
-            assert_eq!(launch.module_bytes(), published.module_bytes(), "{families:?}: module charge");
-            // Serve builds its set from the program table's names.
-            let names = mixed["programs"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap());
-            let serve = formats.launch_programs(ProgramSet::from_names(families, names));
-            assert_eq!(serve.names, launch.names, "{families:?}: planner and serve differ");
+        let mixed_names: Vec<&str> = mixed["programs"].as_array().unwrap().iter()
+            .map(|p| p["name"].as_str().unwrap()).collect();
+        for scope in all_scopes() {
+            let families = program_families(scope.is_k31);
+            for formats in float_formats() {
+                let published = ProgramSet::from_manifest(&manifest, families);
+                assert_eq!(formats.launch_programs(published.clone()), published, "{scope:?}: today's set changed");
+                let launch = formats.launch_programs(ProgramSet::from_manifest(&mixed, families));
+                assert_eq!(launch, published, "{scope:?}: an integer record joined launch_programs");
+                assert_eq!(launch.module_bytes(), published.module_bytes(), "{scope:?}: launch module charge");
+
+                // Exact per-launch charged set is also invariant to integer-record exports on baseline vs full.
+                let baseline_charged = formats.charged_programs_from_manifest(&manifest, scope, &[])?;
+                let full_charged = formats.charged_programs_from_manifest(&mixed, scope, &[])?;
+                assert_eq!(full_charged, baseline_charged, "{scope:?} {formats:?}: integer record changed charged set");
+                assert_eq!(full_charged.module_bytes(), baseline_charged.module_bytes(), "{scope:?} {formats:?}");
+
+                // Exact set difference charged \ launch == split_programs(scope).
+                let launch_set: BTreeSet<String> = launch.names.iter().cloned().collect();
+                let charged_set: BTreeSet<String> = full_charged.names.iter().cloned().collect();
+                let split_set: BTreeSet<String> = formats.split_programs(scope)?.into_iter().collect();
+                assert_eq!(charged_set.difference(&launch_set).cloned().collect::<BTreeSet<_>>(), split_set);
+
+                // Serve builds its set from the program table's names; must match planner exactly.
+                let serve = formats.charged_programs_from_names(mixed_names.iter().copied(), scope, &[])?;
+                assert_eq!(serve.names, full_charged.names, "{scope:?} {formats:?}: planner and serve differ");
+                assert_eq!(serve.module_bytes(), full_charged.module_bytes(), "{scope:?} {formats:?}");
+            }
         }
         // Unfiltered, the records do change the charge, so the filter is what keeps it.
-        for families in FAMILIES {
+        for is_k31 in [false, true] {
+            let families = program_families(is_k31);
             assert!(ProgramSet::from_manifest(&mixed, families).module_bytes()
-                > ProgramSet::from_manifest(&manifest, families).module_bytes(), "{families:?}");
+                > ProgramSet::from_manifest(&manifest, families).module_bytes(), "is_k31={is_k31}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn installed_kimi_split_programs_match_manifest_geometry_and_exact_mib_matrix() -> Result<()> {
+        const MIB: u64 = 1 << 20;
+        let manifest = installed_manifest()?;
+        let entries = manifest["programs"].as_array().context("installed program inventory")?;
+        let by_name: BTreeMap<&str, &serde_json::Value> = entries.iter()
+            .map(|p| (p["name"].as_str().expect("program name"), p)).collect();
+        assert_eq!(by_name.len(), entries.len(), "duplicate names in published PROGRAMS.json");
+        assert!(!by_name.keys().any(|name| name.starts_with("kimi_")), "literal kimi_ namespace must remain empty");
+
+        let kimi_split: Vec<&str> = entries.iter()
+            .filter(|p| p["family"].as_str() == Some("kimi_split"))
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(kimi_split.len(), 60, "published kimi_split count");
+        let k31_prefixed: BTreeSet<&str> = kimi_split.iter().copied()
+            .filter(|n| n.starts_with("kimik31_")).collect();
+        let unprefixed: BTreeSet<String> = kimi_split.iter().copied()
+            .filter(|n| !n.starts_with("kimik3_") && !n.starts_with("kimik31_"))
+            .map(str::to_string).collect();
+        assert_eq!(k31_prefixed.len(), 24);
+        assert_eq!(unprefixed.len(), 36);
+
+        // Independently classify all 36 unprefixed kimi_split programs from manifest ABI/geometry
+        // (not a second name generator) and verify exact equality across all 96 scope/target pairs.
+        let mut all_union = BTreeSet::new();
+        let mut qualified_union = BTreeSet::new();
+        for scope in all_scopes() {
+            let cap = super::super::decode_capacity(scope.decode_rows) as u64;
+            for &target in MlaKvLayout::ALL {
+                let formats = KvFormats::new(target, DraftKv::Absent)?;
+                let selected: BTreeSet<String> = formats.split_programs(scope)?.into_iter().collect();
+                let mut by_geometry = BTreeSet::new();
+                for name in &unprefixed {
+                    let p = by_name[name.as_str()];
+                    let geo = &p["geometry"];
+                    let c = p["capacity_rows"].as_u64().unwrap();
+                    let first = p["pointers"].as_array().unwrap()[0]["name"].as_str().unwrap();
+                    let keep = if geo.get("kv_stride").is_some() {
+                        scope.has_split_core && !scope.is_k31 && c == 4096
+                            && matches!(geo["kv_stride"].as_u64(), Some(576 | 640))
+                            && geo["kv_cache"].as_str() == Some(target.kernel_kv_cache(true))
+                    } else if geo.get("kda_heads").is_some() {
+                        scope.has_split_core
+                            && geo["kda_heads"].as_u64() == Some((96 / scope.gpus) as u64)
+                            && (c == cap || c == 4096)
+                    } else if geo.get("in_width").is_some() {
+                        scope.gpus == 1 && geo["heads"].as_u64() == Some(96) && (c == cap || c == 4096)
+                    } else if first == "state" && geo.get("replay_rows").is_some() {
+                        scope.gpus == 1 && geo["heads"].as_u64() == Some(96) && geo["replay_rows"].as_u64() == Some(cap)
+                    } else if geo.get("width").is_some() && geo["outputs"].as_u64() == Some(7168) {
+                        scope.gpus == 1 && geo["width"].as_u64() == Some(12288) && c == 4096
+                    } else {
+                        assert!(matches!(first, "q" | "attn") && geo["norm_eps"].as_f64() == Some(1e-6)
+                            && matches!(geo["heads"].as_u64(), Some(48 | 96)), "unexpected entry {name}: {p}");
+                        scope.has_split_core && !scope.is_k31 && (c == cap || c == 4096)
+                    };
+                    if keep { by_geometry.insert(name.clone()); }
+                }
+                assert_eq!(selected, by_geometry, "{scope:?} {target:?}");
+                all_union.extend(selected.iter().cloned());
+                let passes_int_scope = target.int().is_none()
+                    || (scope.decode_rows <= 64 && (scope.is_k31 || (scope.has_split_core && scope.gpus == 2)));
+                if passes_int_scope {
+                    qualified_union.extend(selected);
+                }
+            }
+        }
+        assert_eq!(all_union, unprefixed, "96-case union must equal all 36 unprefixed kimi_split programs");
+        assert_eq!(qualified_union, unprefixed, "integer-qualified union must still cover all 36");
+
+        // Exact per-launch counts and MiB estimates across the full float matrix from the pre-coding audit:
+        //   (label, is_k31, has_split_core, gpus, native_count, expected_names, expected_mib)
+        let native_tp1: Vec<String> = (0..10).map(|i| format!("native_attention_tp1_{i}")).collect();
+        let native_tp2: Vec<String> = (0..13).map(|i| format!("native_attention_tp2_{i}")).collect();
+        let float_matrix: [(&str, bool, bool, usize, &[String], usize, u64); 10] = [
+            ("K3 plain original, 1x", false, false, 1, &[], 142, 50),
+            ("K3 plain original, 2x", false, false, 2, &[], 138, 50),
+            ("K3 Core-K6 split, 1x", false, true, 1, &[], 154, 52),
+            ("K3 Core-K6 split, 2x", false, true, 2, &[], 150, 52),
+            ("K3.1 MC original, 1x", true, false, 1, &[], 216, 60),
+            ("K3.1 MC original, 2x", true, false, 2, &[], 212, 60),
+            ("K3.1 MC K6/K8, 1x", true, true, 1, &[], 218, 60),
+            ("K3.1 MC K6/K8, 2x", true, true, 2, &[], 214, 60),
+            ("K3.1 MC FP8-compact, 1x", true, true, 1, &native_tp1, 228, 62),
+            ("K3.1 MC FP8-compact, 2x", true, true, 2, &native_tp2, 227, 62),
+        ];
+        for (label, is_k31, has_split_core, gpus, native, expected_count, expected_mib) in float_matrix {
+            for decode_rows in [64usize, 128] {
+                let scope = ProgramChargeScope { is_k31, has_split_core, gpus, decode_rows };
+                for formats in float_formats() {
+                    let charged = formats.charged_programs_from_manifest(&manifest, scope, native)?;
+                    assert_eq!(charged.names.len(), expected_count, "{label} {decode_rows} {formats:?}");
+                    assert_eq!(charged.module_bytes(), expected_mib * MIB, "{label} {decode_rows} {formats:?}");
+                }
+            }
+        }
+
+        // Mixed float target + i8 MLA draft and integer target cases at 64 rows:
+        let k3_split_tp2 = ProgramChargeScope { is_k31: false, has_split_core: true, gpus: 2, decode_rows: 64 };
+        for target in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
+            let mixed = KvFormats::new(target, DraftKv::Mla(MlaKvLayout::I8))?;
+            let charged = mixed.charged_programs_from_manifest(&manifest, k3_split_tp2, &[])?;
+            assert_eq!(charged.names.len(), 124, "K3 Core-K6 TP2 {target} + MLA i8");
+            assert_eq!(charged.module_bytes(), 48 * MIB);
+            // Still loads the target's float writer pair even though i8 draft activates integer filtering.
+            for stride in [576, 640] {
+                assert!(charged.names.contains(&cuteafd_ffi::KimiMlaSplit::rank_program_name(false, stride, target)));
+            }
+        }
+        for target in [MlaKvLayout::I8, MlaKvLayout::I8RopeI8, MlaKvLayout::I4, MlaKvLayout::I4RopeI8] {
+            for draft in [DraftKv::Absent, DraftKv::Block] {
+                let formats = KvFormats::new(target, draft)?;
+                let charged = formats.charged_programs_from_manifest(&manifest, k3_split_tp2, &[])?;
+                assert_eq!(charged.names.len(), 118, "K3 Core-K6 TP2 {target} + {draft:?}");
+                assert_eq!(charged.module_bytes(), 48 * MIB);
+
+                let k31_tp1 = ProgramChargeScope { is_k31: true, has_split_core: true, gpus: 1, decode_rows: 64 };
+                let k31_tp2 = ProgramChargeScope { is_k31: true, has_split_core: true, gpus: 2, decode_rows: 64 };
+                let c1 = formats.charged_programs_from_manifest(&manifest, k31_tp1, &[])?;
+                let c2 = formats.charged_programs_from_manifest(&manifest, k31_tp2, &[])?;
+                assert_eq!((c1.names.len(), c1.module_bytes()), (164, 54 * MIB), "K3.1 K6/K8 TP1 {target} + {draft:?}");
+                assert_eq!((c2.names.len(), c2.module_bytes()), (160, 52 * MIB), "K3.1 K6/K8 TP2 {target} + {draft:?}");
+            }
+            for draft_kv in [MlaKvLayout::Bf16, MlaKvLayout::Fp8, MlaKvLayout::I8] {
+                let formats = KvFormats::new(target, DraftKv::Mla(draft_kv))?;
+                let charged = formats.charged_programs_from_manifest(&manifest, k3_split_tp2, &[])?;
+                assert_eq!(charged.names.len(), 124, "K3 Core-K6 TP2 {target} + MLA {draft_kv}");
+                assert_eq!(charged.module_bytes(), 48 * MIB);
+            }
+        }
+        // Verify fail-closed validation when a required split program is absent from the manifest or name table.
+        let remove_program = |base: &serde_json::Value, removed: &str| -> serde_json::Value {
+            let mut copy = base.clone();
+            copy["programs"].as_array_mut().unwrap()
+                .retain(|entry| entry["name"].as_str() != Some(removed));
+            copy
+        };
+        for (removed, req_scope, unaffected_scope, target) in [
+            (
+                "kda_output_h96",
+                ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 1, decode_rows: 64 },
+                ProgramChargeScope { is_k31: false, has_split_core: false, gpus: 2, decode_rows: 64 },
+                MlaKvLayout::Bf16,
+            ),
+            (
+                "kda_commit_h96_m128",
+                ProgramChargeScope { is_k31: true, has_split_core: false, gpus: 1, decode_rows: 128 },
+                ProgramChargeScope { is_k31: true, has_split_core: false, gpus: 1, decode_rows: 64 },
+                MlaKvLayout::Fp8,
+            ),
+            (
+                "mla_rank_norm_kv576_fp8_m4096",
+                ProgramChargeScope { is_k31: false, has_split_core: true, gpus: 2, decode_rows: 64 },
+                ProgramChargeScope { is_k31: true, has_split_core: true, gpus: 2, decode_rows: 64 },
+                MlaKvLayout::Fp8,
+            ),
+            (
+                "kda_core_h48_m64",
+                ProgramChargeScope { is_k31: true, has_split_core: true, gpus: 2, decode_rows: 64 },
+                ProgramChargeScope { is_k31: true, has_split_core: false, gpus: 2, decode_rows: 64 },
+                MlaKvLayout::Fp8,
+            ),
+        ] {
+            let trimmed = remove_program(&manifest, removed);
+            let trimmed_names: Vec<&str> = trimmed["programs"].as_array().unwrap().iter()
+                .map(|p| p["name"].as_str().unwrap()).collect();
+            let formats = KvFormats::new(target, DraftKv::Absent)?;
+            let err_manifest = format!("{:#}", formats.charged_programs_from_manifest(&trimmed, req_scope, &[])
+                .expect_err(&format!("manifest missing {removed} must fail closed")));
+            assert!(err_manifest.contains("missing required split program") && err_manifest.contains(removed),
+                "{removed}: {err_manifest}");
+            let err_names = format!("{:#}", formats.charged_programs_from_names(trimmed_names.iter().copied(), req_scope, &[])
+                .expect_err(&format!("name table missing {removed} must fail closed")));
+            assert!(err_names.contains("missing required split program") && err_names.contains(removed),
+                "{removed}: {err_names}");
+            // Unaffected scope that does not load `removed` still succeeds cleanly.
+            formats.charged_programs_from_manifest(&trimmed, unaffected_scope, &[])?;
+            formats.charged_programs_from_names(trimmed_names, unaffected_scope, &[])?;
         }
         Ok(())
     }
