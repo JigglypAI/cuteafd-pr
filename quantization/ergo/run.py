@@ -31,12 +31,12 @@ from panel_corpus import load_token_records
 
 
 REPO = Path(__file__).resolve().parents[2]
-CORPUS_SHA = "4685a1dd0f39d2de92e6d2288511a10d037f9fc56becb2daf394fa9381cbbba6"
+CORPUS_SHA = "0c7e3c09782f014ebddaf940c66d1596f69dfdd22729a248b19b57e63bbdf490"
 SPLITS = ("calibration", "heldout")
 NUMERICAL_FILES = [
     "quantization/ergo/" + f + ".py" for f in
     ("recipe", "forward", "preflight", "run", "routing", "experts", "production_core",
-     "prepare_corpus", "extension", "export", "transfer", "handoff", "publish", "dataflow", "norm_objective")
+     "prepare_corpus", "resplit", "extension", "export", "transfer", "handoff", "publish", "dataflow", "norm_objective")
 ] + ["quantization/" + f for f in (
     "panel_corpus.py", "inkling2/numerical.py", "hy4_flash/run.py", "hy4_flash/gates.py",
     "hy4_flash/storage.py", "ernie55_flash/routing.py", "kimi_k3/uniform_k2/storage.py",
@@ -56,7 +56,7 @@ def frozen_identity(args):
     corpus = read(args.corpus / "manifest.json")
     gate = read(args.preflight)
     expected = [(i, record, rows) for i in range(4) for record, rows in
-                (("hold-000", 545), ("lc-16k-hold-01/w00", 73))]
+                (("cal-001", 545), ("lc-16k-cal-01/w00", 73))]
     actual = [(r["layer"], r["record"], r["rows"]) for r in gate["checks"] if r.get("bitwise") is True]
     if (sha256_file(args.corpus / "manifest.json") != CORPUS_SHA or gate["corpus_sha256"] != CORPUS_SHA
             or gate["source"] != recipe.SOURCE_REPO or gate["revision"] != recipe.SOURCE_REVISION

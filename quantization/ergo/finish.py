@@ -185,6 +185,8 @@ The encoder used the BF16 checkpoint at revision `{recipe.SOURCE_REVISION}`. Cal
 
 For routed down projections the calibration row weight is the native route coefficient divided by the RMS of the source down output, including the model epsilon. Shared down projections use the reciprocal RMS with a unit coefficient. This scalar sensitivity approximates the normalization during Hessian fitting. The held-out check applies the complete learned normalization to each source and reconstructed output, then weights routed errors by the native route coefficient. The CSV also reports raw down-projection NMSE.
 
+The calibration and validation splits use an 80/20 assignment within agentic examples and within processed long-context windows. Some windows from the same source trace appear in both splits. The validation NMSE measures compression error on reserved processed examples. EXL3 standard tokens appear only in training.
+
 The per-module CSV records the measured error and scale-inclusive bits per weight for all {len(rows):,} encodes.
 
 ## Running it

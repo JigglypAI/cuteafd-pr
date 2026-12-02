@@ -46,20 +46,25 @@ def summary(rows):
 
 
 def long_summary(rows, old_info):
+    lengths = {}
+    for row in rows:
+        group = lengths.setdefault(row["length_class"], {"count": 0, "tokens": 0})
+        group["count"] += 1
+        group["tokens"] += row["tokens"]
     groups = {r["record_id"] for r in rows}
     original = {r["id"]: r for split in (old_info, old_info["heldout"]) for r in split["sources"]}
     sources = [dict(original[k], assigned_windows=[r["window"] for r in rows if r["record_id"] == k])
                for k in sorted(groups)]
     return dict(summary(rows), mode=old_info["mode"], window_tokens=old_info["window_tokens"],
                 min_tail_tokens=old_info["min_tail_tokens"], sources=sources,
-                length_classes={c: dict(count=len(group), tokens=sum(r["tokens"] for r in group))
-                                for c in sorted({r["length_class"] for r in rows})
-                                for group in [[r for r in rows if r["length_class"] == c]]})
+                length_classes=lengths)
 
 
 def prepare(parent, output):
     if sha256_file(parent / "manifest.json") != PARENT_SHA:
         raise ValueError("expected the exact frozen Ergo v3 tokenized corpus")
+    if sha256_file(parent / "exl3_standard.json") != "56e59e34076560669b61deb82e95736c465b4631d7d7c8cc612cabbbc0e913a4":
+        raise ValueError("standard EXL3 packing receipt differs")
     old = json.loads((parent / "manifest.json").read_bytes())
     manifest = deepcopy(old)
     pool = {c: [] for c in COMPONENT_ORDER}
@@ -122,6 +127,8 @@ def prepare(parent, output):
         atomic_json(stage / "manifest.json", manifest)
         for split in manifest["splits"]:
             load_token_records(stage, split, full=True)
+        if sha256_file(parent / "manifest.json") != PARENT_SHA:
+            raise ValueError("parent manifest changed during preparation")
         stage.rename(output)
         fsync_directory(output.parent)
     finally:

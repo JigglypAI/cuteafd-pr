@@ -18,8 +18,8 @@ if [[ $unit != peerswarm-cuteafd-ergo192-*.service ]]; then
 fi
 systemctl --user set-property --runtime "$unit" MemoryMax=80G MemorySwapMax=0
 exec "$root/venv/bin/python" -m ergo.run --snapshot "$snapshot" --reference "$root/reference" \
-    --corpus "$root/run/corpus" --preflight "$root/run/native-forward-preflight.json" \
+    --corpus "$root/run/resplit-8315/corpus-80-20" --preflight "$root/run/resplit-8315/native-forward-preflight.json" \
     --down-qualification "$root/run/native121-normfit-v1/receipt.json" \
-    --root "$root/run/production-stream-v2" --extension "$root/sm120-exl3/extension.json" \
-    --remote-root /home/tj/Developer/cuteafd/peerswarm.state/caches/codex-ergo192-stage-stream-v2 \
-    --remote-checkout /home/tj/Developer/cuteafd/peerswarm.state/peers/codex/tasks/ergo192-raptor-receiver "$@"
+    --root "$root/run/production-stream-80-20-v1" --extension "$root/sm120-exl3/extension.json" \
+    --remote-root /home/tj/Developer/cuteafd/peerswarm.state/caches/codex-ergo192-stage-80-20-v1 \
+    --remote-checkout /home/tj/Developer/cuteafd/peerswarm.state/peers/codex/tasks/ergo192-random-split "$@"
