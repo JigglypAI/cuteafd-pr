@@ -146,11 +146,20 @@ impl<'a> NativeTarget<'a> {
     /// device, and remain live through drain. Uploaded row metadata corresponds
     /// to the same contiguous spans and committed frontier as these projections.
     pub unsafe fn hca(&self, b: HcaOperands, rows: usize, table_stride: usize, stream: &Stream<'_>) -> Result<()> {
+        let per_row = cuteafd_loader::families::ernie55_flash::execution::hca_attention_scratch_per_row(64 / self.heads)?;
         ensure!(rows > 0 && rows <= self.capacity && table_stride > 0, "ERNIE HCA launch extent");
+        ensure!(
+            b.scratch.device_id == stream.device.id
+                && !b.scratch.ptr.is_null()
+                && (b.scratch.ptr as usize).is_multiple_of(16)
+                && b.scratch.bytes >= rows * per_row,
+            "ERNIE HCA scratch extent"
+        );
         let count = Scalar::I32(i32::try_from(rows)?);
         let stride = Scalar::I32(i32::try_from(table_stride)?);
         let attn = self.get(&format!("ernie55f_hca{}", self.heads))?;
         // SAFETY: buffers, extents and reader lifetimes are the caller's contract.
+        // dsv4_programs.cc injects device_sm_count for the trailing 's' scalar slot.
         unsafe {
             self.get("ernie55f_swa")?.launch(&[b.swa_projection.ptr, b.swa_norm.ptr, b.phase.ptr,
                 b.positions.ptr, b.swa_write_slots.ptr, b.swa_cache.ptr], &[count], stream.raw)?;
@@ -159,7 +168,7 @@ impl<'a> NativeTarget<'a> {
                 b.compressed_cache.ptr], &[count], stream.raw)?;
             attn.launch(&[b.query.ptr, b.positions.ptr, b.sequence_ids.ptr, b.compressed_pages.ptr,
                 b.compressed_cache.ptr, b.swa_read_slots.ptr, b.swa_cache.ptr, b.sink.ptr, b.out.ptr,
-                b.lse.ptr], &[count, stride], stream.raw)?;
+                b.lse.ptr, b.scratch.ptr], &[count, stride], stream.raw)?;
         }
         Ok(())
     }
@@ -219,6 +228,7 @@ pub(crate) struct HcaOperands {
     pub sink: Buffer,
     pub out: Buffer,
     pub lse: Buffer,
+    pub scratch: Buffer,
 }
 
 /// BF16 checkpoint weight and feature storage with the reference's F32

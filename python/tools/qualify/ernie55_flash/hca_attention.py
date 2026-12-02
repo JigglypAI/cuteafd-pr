@@ -140,8 +140,12 @@ def run(snapshot: Path, hca):
         wi = torch.stack([window_slots[i] for i in ids])
         out = torch.empty_like(qi)
         lse = torch.empty(qi.shape[:2], dtype=torch.float32, device=device)
+        extra = [torch.empty(size, dtype=torch.uint8, device=device) for size in hca.scratch_bytes(len(ids)).values()]
+        scalars = [len(ids), page_stride]
+        if any((s[0] if isinstance(s, (tuple, list)) else s.name) == "device_sm_count" for s in hca.scalars):
+            scalars.append(torch.cuda.get_device_properties(device).multi_processor_count)
         hca.launch(qi, pi, si, page_table, compressed_cache, wi, swa_cache, sink, out, lse,
-                   scalars=(len(ids), page_stride))
+                   *extra, scalars=tuple(scalars))
         return out, lse
 
     out, lse = launch(range(len(queries)))

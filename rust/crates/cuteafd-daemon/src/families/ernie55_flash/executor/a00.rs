@@ -635,8 +635,8 @@ fn published_min_max_private_graph_fit() -> Result<()> {
             // The offline context census and fixed physical pre-weight sample
             // differ by named owners. Both solutions are exact, not the same
             // pool by construction; the planner must equal the header solve.
-            let (header_pool, measured_pool) = if rtx == 1 { (2_376_960, 2_354_944) }
-                else { (5_983_232, 5_944_832) };
+            let (header_pool, measured_pool) = if rtx == 1 { (2_364_416, 2_342_656) }
+                else { (5_957_376, 5_918_976) };
             assert_eq!((header.pool_tokens, measured.pool_tokens), (header_pool, measured_pool));
             // A measured shape also accepts an explicit total while retaining
             // auto pool/onboard. Pin the *same* total and prove identical owners.

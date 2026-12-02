@@ -11,7 +11,7 @@ pub(super) const MLA: &[&[&str]] = &[
     &["q_c", "iq", "ik", "iw"], &["iq", "ik", "iw", "index_query", "index_weights"],
     &["index_query", "index_weights", "logits", "prefix", "values", "indices",
       "values_alt", "indices_alt", "selected", "lengths"],
-    &["query", "selected", "lengths", "latent", "lse"], &["latent", "uv"],
+    &["query", "selected", "lengths", "latent", "lse", "attn_scratch"], &["latent", "uv"],
     &["uv", "vha"], &["uv", "vha", "mixed"], &["q_c", "gate_logits"],
     &["mixed", "gate_logits", "gated"], &["gated"],
 ];
@@ -19,7 +19,7 @@ pub(super) const MLA: &[&[&str]] = &[
 pub(super) const HCA: &[&[&str]] = &[
     &["q_down"], &["q_down", "q_latent"], &["q_latent", "q_raw"], &["q_raw", "query"],
     &["kv"], &["compress_kv"], &["compress_gate"],
-    &["query", "kv", "compress_kv", "compress_gate", "attention", "lse"],
+    &["query", "kv", "compress_kv", "compress_gate", "attention", "lse", "attn_scratch"],
     &["attention", "vha_partial"],
     &["vha_partial", "vha_sum"],
     // TP1 reads the local partial directly, TP2 reads the complete sum.

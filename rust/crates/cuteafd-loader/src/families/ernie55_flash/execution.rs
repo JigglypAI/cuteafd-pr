@@ -366,6 +366,19 @@ pub const SELECTOR_SCRATCH: [(&str, usize); 6] = [
     ("indices", 2048 * 4), ("values_alt", 2048 * 4), ("indices_alt", 2048 * 4),
 ];
 
+/// Split-K scratch stride (bytes per row) for ERNIE 5.5 Flash MLA-DSA and HCA.
+pub const MLA_ATTENTION_SCRATCH_PER_ROW: usize = 528_384;
+pub const HCA_ATTENTION_SCRATCH_PER_ROW_TP1: usize = 264_192;
+pub const HCA_ATTENTION_SCRATCH_PER_ROW_TP2: usize = 132_096;
+
+pub fn hca_attention_scratch_per_row(ranks: usize) -> Result<usize> {
+    match ranks {
+        1 => Ok(HCA_ATTENTION_SCRATCH_PER_ROW_TP1),
+        2 => Ok(HCA_ATTENTION_SCRATCH_PER_ROW_TP2),
+        _ => anyhow::bail!("ERNIE HCA rank geometry"),
+    }
+}
+
 /// The ordinary rank executes MLA, HCA and FFN sections in sequence on one
 /// stream. TP2 fences both ranks at section boundaries. Each section owns a
 /// disjoint set of operands while running, at offset zero of the same backing.
@@ -391,14 +404,16 @@ impl SectionLayout {
             ("lse", fp(64)), ("uv", bf(64*256)), ("vha", fp(16*256)),
             ("mixed", bf(64*256)), ("gate_logits", bf(64*256)), ("gated", bf(64*256)),
             ("q_c", bf(1024)), ("query", bf(64*576)), ("selected", fp(2176)), ("lengths", fp(1)),
-            ("latent", bf(64*512)),
+            ("latent", bf(64*512)), ("attn_scratch", rows * MLA_ATTENTION_SCRATCH_PER_ROW),
         ].into_iter().chain(SELECTOR_SCRATCH.map(|(n, b)| (n, b * rows))), section_scratch::MLA)?;
         let local_heads = 64/ranks;
         let local_groups = 8/ranks;
+        let hca_scratch = rows * hca_attention_scratch_per_row(ranks)?;
         let hca = SectionScratch::new([
             ("q_down",bf(1024)),("q_latent",bf(1024)),("q_raw",bf(local_heads*512)),
             ("query",bf(local_heads*512)),("kv",bf(512)),("compress_kv",bf(512)),("compress_gate",bf(512)),
-            ("attention",bf(local_heads*512)),("lse",fp(local_heads)),("vha_partial",fp(16*512)),
+            ("attention",bf(local_heads*512)),("lse",fp(local_heads)),("attn_scratch", hca_scratch),
+            ("vha_partial",fp(16*512)),
             ("vha_sum",fp(16*512)),("mixed",bf(local_heads*512)),
             ("group_in",bf(4096)),("group_out",bf(1024)),("grouped",bf(local_groups*1024)),
             ("gate_logits",bf(local_groups*1024)),("gated",bf(local_groups*1024)),
@@ -482,14 +497,23 @@ fn mla_unit_has_fixed_selector_scratch() -> Result<()> {
         }
         let query = layout.mla_operand("query").unwrap();
         let latent = layout.mla_operand("latent").unwrap();
+        let attn_scratch = layout.mla_operand("attn_scratch").unwrap();
         assert!(query.end <= latent.start || latent.end <= query.start);
+        assert!(attn_scratch.end <= query.start || query.end <= attn_scratch.start);
         // Across the ordered attention boundary the same backing becomes the UV projection.
         let uv = layout.mla_operand("uv").unwrap();
-        assert!(query.start < uv.end && uv.start < query.end);
+        assert!(attn_scratch.start < uv.end && uv.start < attn_scratch.end);
         assert_eq!(total, rows * 40964);
         assert_eq!(target_phase_bytes(context), context * 64 * 4 * 2);
         assert_eq!(layout.mla_operand("kv_a").unwrap().len(), rows * 640 * 2);
         assert_eq!(layout.mla_operand("selected").unwrap().len(), rows * 2176 * 4);
+        assert_eq!(attn_scratch.len(), rows * MLA_ATTENTION_SCRATCH_PER_ROW);
+        let q_c = layout.mla_operand("q_c").unwrap();
+        assert!(q_c.end <= attn_scratch.start || attn_scratch.end <= q_c.start);
+        assert_eq!(layout.hca.view("attn_scratch").unwrap().len(), rows * hca_attention_scratch_per_row(2)?);
+        let q_latent = layout.hca.view("q_latent").unwrap();
+        let hca_scratch = layout.hca.view("attn_scratch").unwrap();
+        assert!(q_latent.end <= hca_scratch.start || hca_scratch.end <= q_latent.start);
     }
     Ok(())
 }

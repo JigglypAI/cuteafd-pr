@@ -254,7 +254,7 @@ impl<'w, 'a> Forward<'w, 'a> {
             ], rows, width, table_stride, stream)?;
             self.mla.attention([
                 b("query")?, kv, b("selected")?, b("lengths")?, t("core_attention.softmax_offset")?,
-                b("latent")?, b("lse")?,
+                b("latent")?, b("lse")?, b("attn_scratch")?,
             ], rows, stream)?;
             self.mla.row_launch("ernie55_mla_uv", [b("latent")?, t("kv_b_proj.uv")?, b("uv")?], rows, stream)?;
             self.native.vha_partial(true, b("uv")?, t("vha_postmix_U")?, b("vha")?, rows, stream)?;
@@ -325,6 +325,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         cache: &CacheRank<'_>,
         out: Buffer,
         lse: Buffer,
+        attn_scratch: Buffer,
         stream: &Stream<'_>,
     ) -> Result<()> {
         let a = format!("model.layers.{layer}.self_attn");
@@ -358,6 +359,7 @@ impl<'w, 'a> Forward<'w, 'a> {
                         .tensor(&format!("{a}.core_attention.attn_sink"))?,
                     out,
                     lse,
+                    scratch: attn_scratch,
                 },
                 rows,
                 batch.table_stride,
@@ -589,7 +591,7 @@ impl OrdinaryRank<'_, '_, '_> {
         let rows = batch.positions.len();
         unsafe {
             self.forward.hca_input(layer, rows, self.section.context(), b("normalized")?, &input, self.scratch, stream)?;
-            self.forward.hca_read(layer, hca_index, &input, &meta, batch, self.cache, b("attention")?, b("lse")?, stream)?;
+            self.forward.hca_read(layer, hca_index, &input, &meta, batch, self.cache, b("attention")?, b("lse")?, b("attn_scratch")?, stream)?;
             if immediate {
                 self.forward.commit_hca(layer, hca_index, [compress_kv, compress_gate], meta.compressor, rows,
                     &batch.swa_commit, self.cache, stream)?;

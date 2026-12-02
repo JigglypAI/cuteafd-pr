@@ -73,8 +73,10 @@ pub(crate) const TARGET_CONTRACTS: &[Contract] = &[
         pointers: &["logits", "ranges", "ts", "out"],
         scalars: b"i", geometry: r#"{"vocab_size":201216}"#, scratch_per_row: 0 },
     Contract { name: "ernie55f_hca64",
-        pointers: &["q", "positions", "sequence_ids", "compressed_pages", "compressed_cache", "swa_slots", "swa_cache", "sink", "out", "lse"],
-        scalars: b"ii", geometry: r#"{"heads":64,"compress_ratio":128,"window":128}"#, scratch_per_row: 0 },
+        pointers: &["q", "positions", "sequence_ids", "compressed_pages", "compressed_cache", "swa_slots", "swa_cache", "sink", "out", "lse", "scratch"],
+        scalars: b"ii",
+        geometry: r#"{"heads":64,"compress_ratio":128,"window":128,"max_splits":4,"split_chunk":64,"partial_fmt":"fp16","runtime_sm_count":true}"#,
+        scratch_per_row: cuteafd_loader::families::ernie55_flash::execution::HCA_ATTENTION_SCRATCH_PER_ROW_TP1 as u64 },
     Contract { name: "ernie55f_vha_partial_64_512",
         pointers: &["o", "u", "z"],
         scalars: b"i", geometry: r#"{"heads":64,"dim":512}"#, scratch_per_row: 0 },
@@ -88,8 +90,10 @@ pub(crate) const TARGET_CONTRACTS: &[Contract] = &[
         pointers: &["o", "v", "z", "out"],
         scalars: b"i", geometry: r#"{"heads":64,"dim":256}"#, scratch_per_row: 0 },
     Contract { name: "ernie55f_hca32",
-        pointers: &["q", "positions", "sequence_ids", "compressed_pages", "compressed_cache", "swa_slots", "swa_cache", "sink", "out", "lse"],
-        scalars: b"ii", geometry: r#"{"heads":32,"compress_ratio":128,"window":128}"#, scratch_per_row: 0 },
+        pointers: &["q", "positions", "sequence_ids", "compressed_pages", "compressed_cache", "swa_slots", "swa_cache", "sink", "out", "lse", "scratch"],
+        scalars: b"ii",
+        geometry: r#"{"heads":32,"compress_ratio":128,"window":128,"max_splits":4,"split_chunk":64,"partial_fmt":"fp16","runtime_sm_count":true}"#,
+        scratch_per_row: cuteafd_loader::families::ernie55_flash::execution::HCA_ATTENTION_SCRATCH_PER_ROW_TP2 as u64 },
     Contract { name: "ernie55f_vha_partial_32_512",
         pointers: &["o", "u", "z"],
         scalars: b"i", geometry: r#"{"heads":32,"dim":512}"#, scratch_per_row: 0 },
@@ -146,6 +150,36 @@ mod tests {
                 && c.pointers.contains(&"phase")));
             assert!(rank.iter().any(|c| c.name == "ernie55f_vha_apply_64_256"
                 && !c.pointers.contains(&"phase")));
+        }
+    }
+
+    #[test]
+    fn hca_contracts_require_split_scratch_and_runtime_sm_count() {
+        for (name, heads, per_row) in [("ernie55f_hca64", 64usize, 264_192u64), ("ernie55f_hca32", 32usize, 132_096u64)] {
+            let contract = TARGET_CONTRACTS.iter().copied().find(|c| c.name == name).unwrap();
+            let capacity = 128u32;
+            let mut spec = ProgramSpec {
+                name: name.into(),
+                pointers: contract.pointers.iter().map(|s| (*s).to_owned()).collect(),
+                scalar_kinds: b"ii".to_vec(),
+                scratch: [("scratch".into(), per_row * u64::from(capacity))].into(),
+                capacity_rows: capacity,
+                geometry: serde_json::json!({
+                    "heads": heads,
+                    "compress_ratio": 128,
+                    "window": 128,
+                    "max_splits": 4,
+                    "split_chunk": 64,
+                    "partial_fmt": "fp16",
+                    "runtime_sm_count": true,
+                }),
+            };
+            contract.validate(&spec, 64).unwrap();
+            spec.scratch.insert("scratch".into(), per_row * u64::from(capacity) - 1);
+            assert!(contract.validate(&spec, 64).is_err());
+            spec.scratch = [("scratch".into(), per_row * u64::from(capacity))].into();
+            spec.geometry["runtime_sm_count"] = serde_json::json!(false);
+            assert!(contract.validate(&spec, 64).is_err());
         }
     }
 

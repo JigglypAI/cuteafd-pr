@@ -30,9 +30,10 @@ fn contracts(format: MlaKvLayout, stride: usize) -> Vec<Contract> {
         },
         Contract {
             name: attention,
-            pointers: &["query","cache","selected","lengths","sink","latent","lse"],
+            pointers: &["query","cache","selected","lengths","sink","latent","lse","scratch"],
             geometry: serde_json::json!({"heads":64,"latent":512,"rope":64,"union":2176,"scale":0.0625,
-                "record_bytes":bytes,"kv_cache":record}),
+                "record_bytes":bytes,"kv_cache":record,"max_splits":8,"split_chunk":288,
+                "partial_fmt":"fp16","runtime_sm_count":true}),
         },
         Contract {
             name: "ernie55_mla_phase".into(),
@@ -97,6 +98,7 @@ fn contracts(format: MlaKvLayout, stride: usize) -> Vec<Contract> {
 impl Contract {
     fn validate(&self, spec: &ProgramSpec, rows: usize, context: usize) -> Result<()> {
         let selector = self.name == "ernie55_index_select";
+        let attention = self.name.starts_with("ernie55_mla_attention_");
         let phase = self.name == "ernie55_mla_phase";
         ensure!(
             spec.name == self.name
@@ -135,6 +137,14 @@ impl Contract {
                     && SELECTOR_SCRATCH.iter().all(|(n, b)| spec.scratch.get(*n)
                         == Some(&(*b as u64 * u64::from(spec.capacity_rows)))),
                 "ERNIE E3 selector capacity/scratch mismatch"
+            );
+        } else if attention {
+            let expected = cuteafd_loader::families::ernie55_flash::execution::MLA_ATTENTION_SCRATCH_PER_ROW as u64
+                * u64::from(spec.capacity_rows);
+            ensure!(
+                spec.scratch.len() == 1 && spec.scratch.get("scratch") == Some(&expected),
+                "{}: MLA-DSA attention scratch mismatch",
+                self.name
             );
         } else {
             ensure!(spec.scratch.is_empty(), "{}: unexpected scratch", self.name);
@@ -284,9 +294,20 @@ impl<'a> MlaNative<'a> {
 
     /// # Safety
     /// Cache and selected records use the same page mapping; output is latent
-    /// BF16 [rows,64,512] and LSE F32 [rows,64].
-    pub unsafe fn attention(&self, b: [Buffer; 7], rows: usize, stream: &Stream<'_>) -> Result<()> {
+    /// BF16 [rows,64,512], LSE F32 [rows,64], and `b[7]` holds nonaliasing
+    /// split-K scratch of at least `rows * MLA_ATTENTION_SCRATCH_PER_ROW` bytes.
+    pub unsafe fn attention(&self, b: [Buffer; 8], rows: usize, stream: &Stream<'_>) -> Result<()> {
+        let scratch = b[7];
+        ensure!(
+            !scratch.ptr.is_null()
+                && (scratch.ptr as usize).is_multiple_of(16)
+                && scratch.bytes
+                    >= rows
+                        * cuteafd_loader::families::ernie55_flash::execution::MLA_ATTENTION_SCRATCH_PER_ROW,
+            "ERNIE MLA attention scratch extent"
+        );
         unsafe {
+            // dsv4_programs.cc injects device_sm_count for the trailing 's' scalar slot.
             self.row_launch(
                 &self.attention,
                 b,
@@ -534,8 +555,14 @@ mod tests {
                         scalar_kinds: b"i".to_vec(), scratch: serde_json::from_value(p["scratch_bytes_at_capacity"].clone())?,
                         capacity_rows: rows as u32, geometry: p["geometry"].clone(),
                     };
-                    assert_eq!(p["abi"]["scalars"], serde_json::json!([["rows","int32"]]));
-                    assert_eq!(p["argument_count"], spec.pointers.len() + 2);
+                    let is_attn = c.name.starts_with("ernie55_mla_attention_");
+                    let expected_scalars = if is_attn {
+                        serde_json::json!([["rows", "int32"], ["device_sm_count", "int32"]])
+                    } else {
+                        serde_json::json!([["rows", "int32"]])
+                    };
+                    assert_eq!(p["abi"]["scalars"], expected_scalars);
+                    assert_eq!(p["argument_count"], spec.pointers.len() + expected_scalars.as_array().unwrap().len() + 1);
                     c.validate(&spec, rows, 1)?;
                     spec.geometry["record_bytes"] = serde_json::json!(format.record_bytes() + 1);
                     assert!(c.validate(&spec, rows, 1).is_err());
@@ -546,6 +573,44 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn mla_attention_contracts_require_split_scratch_and_runtime_sm_count() {
+        use cuteafd_core::PhysicalKvLayout;
+        let capacity = 128u32;
+        for &format in MlaKvLayout::ALL {
+            let contract = contracts(format, 640)
+                .into_iter()
+                .find(|c| c.name.starts_with("ernie55_mla_attention_"))
+                .unwrap();
+            let mut spec = ProgramSpec {
+                name: contract.name.clone(),
+                pointers: contract.pointers.iter().map(|s| (*s).to_owned()).collect(),
+                scalar_kinds: b"i".to_vec(),
+                scratch: [("scratch".into(), 528_384 * u64::from(capacity))].into(),
+                capacity_rows: capacity,
+                geometry: serde_json::json!({
+                    "heads": 64,
+                    "latent": 512,
+                    "rope": 64,
+                    "union": 2176,
+                    "scale": 0.0625,
+                    "record_bytes": format.record_bytes(),
+                    "kv_cache": format.kernel_kv_cache(true),
+                    "max_splits": 8,
+                    "split_chunk": 288,
+                    "partial_fmt": "fp16",
+                    "runtime_sm_count": true,
+                }),
+            };
+            contract.validate(&spec, 64, 4096).unwrap();
+            spec.scratch.clear();
+            assert!(contract.validate(&spec, 64, 4096).is_err());
+            spec.scratch.insert("scratch".into(), 528_384 * u64::from(capacity));
+            spec.geometry["max_splits"] = serde_json::json!(4);
+            assert!(contract.validate(&spec, 64, 4096).is_err());
+        }
     }
 
     // Raw wrapper names are manifest-linker inputs, not dynamic launch names.
