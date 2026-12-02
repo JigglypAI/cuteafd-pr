@@ -11,13 +11,12 @@ const WINDOW: usize = 128;
 
 pub(crate) fn prefix_layout(ranks: &[TargetCacheGeometry]) -> Result<FamilyLayout> {
     let first = ranks.first().context("ERNIE prefix needs a coordinator")?;
-    ensure!(ranks.iter().all(|r| r.pages == first.pages && r.slots == first.slots && r.marks == first.marks && r.kv.dspark_stages == first.kv.dspark_stages),
-        "ERNIE prefix geometry differs across coordinator ranks");
+    let host = TargetCacheGeometry::host_geometry_for_ranks(ranks)?;
     Ok(FamilyLayout {
-        page_rows: HCA_SOURCE_PAGE, pages: first.pages,
-        page_bytes: ranks.iter().map(|r| r.page_bytes() as usize).sum(),
-        mark_bytes: ranks.iter().map(|r| r.mark_bytes() as usize).sum(),
-        draft_bytes: ranks.iter().map(|r| r.draft_mark_bytes() as usize).sum(), draft_page_bytes: 0,
+        page_rows: usize::try_from(host.unit_rows)?, pages: first.pages,
+        page_bytes: usize::try_from(host.page_bytes)?,
+        mark_bytes: usize::try_from(host.mark_bytes)?,
+        draft_bytes: usize::try_from(host.draft_bytes)?, draft_page_bytes: 0,
         rule: ReuseRule::EXACT, mark_store: MarkStore::Arena,
         page_owners: PageOwners::Uniform,
     })

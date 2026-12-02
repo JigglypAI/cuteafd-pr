@@ -43,6 +43,37 @@ impl TargetCacheGeometry {
             + if draft { Self::DRAFT_CURSOR_BYTES as u64 } else { 0 }).sum()
     }
 
+    /// Exact four slab classes of the shared host tier. The MLA layers
+    /// partition across TP2; HCA records and all mark state are retained on
+    /// each rank. The draft cursor travels with its own three ring images,
+    /// not the target mark or an independently paged draft context.
+    pub fn host_geometry_for_ranks(ranks: &[Self]) -> Result<cuteafd_core::prefix::HostCacheGeometry> {
+        use anyhow::Context;
+        let first = ranks.first().context("ERNIE host geometry needs a coordinator")?;
+        ensure!(matches!(ranks.len(), 1 | 2) && ranks.iter().all(|r|
+            r.pages == first.pages && r.slots == first.slots && r.marks == first.marks
+            && r.kv.formats == first.kv.formats && r.kv.dspark_stages == first.kv.dspark_stages),
+            "ERNIE host snapshot rank geometry differs");
+        let sum = |bytes: fn(Self) -> u64| ranks.iter().try_fold(0u64, |n, &r|
+            n.checked_add(bytes(r))).context("ERNIE host snapshot slab bytes overflow");
+        Ok(cuteafd_core::prefix::HostCacheGeometry {
+            unit_rows: kv::UNIT_TOKENS,
+            page_bytes: sum(Self::page_bytes)?,
+            mark_bytes: sum(Self::mark_bytes)?,
+            draft_bytes: sum(Self::draft_mark_bytes)?,
+            draft_page_bytes: 0,
+        })
+    }
+
+    /// CPU-only layout from selected checkpoint and rank ownership; independent
+    /// of physical pool length. Runtime uses the same slab sum over real ranks.
+    pub fn host_geometry(cfg: &Ernie55FlashConfig, ranks: usize, draft: bool, formats: KvFormats)
+        -> Result<cuteafd_core::prefix::HostCacheGeometry> {
+        let owners = (0..ranks).map(|rank| Self::new(cfg, rank, ranks, 1, 1, 1, draft, formats))
+            .collect::<Result<Vec<_>>>()?;
+        Self::host_geometry_for_ranks(&owners)
+    }
+
     pub fn pool_bytes(self) -> u64 { self.pages as u64 * self.page_bytes() }
     pub fn live_state_bytes(self) -> u64 { self.slots as u64 * self.mark_bytes() }
     pub fn snapshot_bytes(self) -> u64 { self.marks as u64 * self.mark_bytes() }
@@ -70,6 +101,40 @@ impl TargetCacheGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_host_slabs_preserve_each_physical_rank_and_draft_state() -> Result<()> {
+        let cfg = Ernie55FlashConfig::from_hf(&serde_json::from_str(
+            include_str!("fixtures/config.json"))?)?;
+        for &mla in <cuteafd_core::MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
+            let formats = KvFormats { mla, ..KvFormats::DEFAULT };
+            for ranks in [1, 2] {
+                for draft in [false, true] {
+                    let actual = (0..ranks).map(|r| TargetCacheGeometry::new(
+                        &cfg, r, ranks, 8, 4, 7, draft, formats)).collect::<Result<Vec<_>>>()?;
+                    let host = TargetCacheGeometry::host_geometry(&cfg, ranks, draft, formats)?;
+                    assert_eq!(host, TargetCacheGeometry::host_geometry_for_ranks(&actual)?);
+                    assert_eq!(host.unit_rows, 256);
+                    // HCA has complete replicated pages, even though each rank
+                    // owns only its own HCA heads in compute.
+                    assert_eq!(host.page_bytes, 6 * (mla.record_bytes() as u64 + 132) * 256
+                        + ranks as u64 * 37 * 1728);
+                    assert_eq!(host.mark_bytes, actual.iter().map(|r| r.mark_bytes()).sum::<u64>());
+                    assert_eq!(host.draft_bytes, if draft { ranks as u64 * (202752 + 16) } else { 0 });
+                    assert_eq!(host.mark_bytes + host.draft_bytes,
+                        TargetCacheGeometry::total_mark_bytes(&cfg, ranks, draft, formats));
+                    assert_eq!(host.draft_page_bytes, 0);
+                    let chunk = host.chunk_bytes();
+                    assert!(host.required_bytes(32768, 8, chunk).is_some());
+                    assert_eq!(host.eviction_headroom_bytes(256).unwrap(),
+                        [host.page_bytes, host.mark_bytes, host.draft_bytes, 0]);
+                }
+            }
+        }
+        assert!(TargetCacheGeometry::host_geometry(&cfg, 0, false, KvFormats::DEFAULT).is_err());
+        assert!(TargetCacheGeometry::host_geometry(&cfg, 3, false, KvFormats::DEFAULT).is_err());
+        Ok(())
+    }
 
     #[test]
     fn target_pages_and_marks_match_admission() {
