@@ -16,7 +16,7 @@ pub(super) struct DraftLane<'a> {
 }
 impl<'a> DraftLane<'a> {
     pub fn load(target: &RankExecutor<'_, 'a>, programs: &'a Programs<'a>, input: &PlanInput,
-        package: &Path, admitted: &DraftRank, modules: Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>) -> Result<Self> {
+        package: &Path, admitted: &DraftRank, modules: super::super::experts::PreloadedExpertModules<'a>) -> Result<Self> {
         let stream = target.stream.clone();
         let context = DraftContext::new(stream.clone(), target.rank, &admitted.context, &admitted.rings,
             admitted.write_descriptor_pinned)?;

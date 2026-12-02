@@ -2,7 +2,7 @@
 use super::{experts, projections::RankProjections};
 use crate::shared::{
     dense_trellis::ProjectionScratch,
-    experts::{exl3::execution::Exl3Modules, rtx::exl3::{Exl3Tp2, Exl3Tp2Weights}},
+    experts::rtx::exl3::{Exl3Tp2, Exl3Tp2Weights},
     memory::device::Device,
 };
 use anyhow::{Context, Result, ensure};
@@ -28,7 +28,7 @@ pub(super) struct DraftWeights<'a> {
 
 impl<'a> DraftWeights<'a> {
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, input: &PlanInput, package: &Path,
-        rank: usize, ranks: usize, admitted: &DraftRank, modules: Vec<Exl3Modules<'a>>) -> Result<Self> {
+        rank: usize, ranks: usize, admitted: &DraftRank, modules: experts::PreloadedExpertModules<'a>) -> Result<Self> {
         let checkpoint = input.checkpoint();
         let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
         ensure!(cfg.dspark_taps == [40, 41, 42] && cfg.dspark_block == 7 && cfg.dspark_markov_rank == 256
@@ -41,6 +41,7 @@ impl<'a> DraftWeights<'a> {
         ensure!(plan.arena == admitted.arena, "ERNIE draft arena differs from checkpoint admission");
         let scratch_bytes = plan.projection_scratch(DRAFT_TAP_ROWS)?.map(|s| s.packed_bytes()).transpose()?.unwrap_or(0);
         ensure!(scratch_bytes == admitted.projection_scratch, "ERNIE draft scratch differs from admission");
+        let modules = modules.into_modules(device, package, DRAFT_EXPERT_ROWS, ranks)?;
         let io = super::wave::WaveIo::new(device, rank, admitted)?;
         let stages = super::stage::Stages::new(device, programs, &cfg, rank, ranks, admitted)?;
         let proposal = super::proposal::Proposal::load(device, programs, rank, ranks, &admitted.proposal)?;

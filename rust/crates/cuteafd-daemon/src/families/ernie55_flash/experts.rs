@@ -65,28 +65,51 @@ pub(super) fn reconcile_arena(lane: &Exl3Tp2<'_>, admission: &ResidentExpertRank
     Ok(())
 }
 
+/// Selected EXL3 code owner, retained from the measured pre-weight window
+/// through the exact allocating shape. The private fields prevent a caller
+/// substituting an unmeasured or differently sized module vector.
+pub(crate) struct PreloadedExpertModules<'a> {
+    device: i32,
+    package: std::path::PathBuf,
+    rows: usize,
+    ranks: usize,
+    modules: Vec<Exl3Modules<'a>>,
+}
+
+impl<'a> PreloadedExpertModules<'a> {
+    pub(crate) fn into_modules(self, device: Device<'a>, package: &Path,
+        rows: usize, ranks: usize) -> Result<Vec<Exl3Modules<'a>>> {
+        ensure!(self.device == device.id && self.package == package && self.rows == rows
+            && self.ranks == ranks && !self.modules.is_empty(),
+            "ERNIE measured EXL3 preweight module shape differs from the allocating owner");
+        Ok(self.modules)
+    }
+}
+
 /// Selected EXL3 code owners, loaded in the pre-weight measurement window and
 /// transferred to the exact target/draft execution lane. No weight payload.
 pub(crate) fn preload_local_modules<'a>(device: Device<'a>, package: &Path,
-    rows: usize, ranks: usize) -> Result<Vec<Exl3Modules<'a>>> {
+    rows: usize, ranks: usize) -> Result<PreloadedExpertModules<'a>> {
     let selection = RtxSelectionPolicy::CanonicalDecode;
-    match ranks {
-        1 => Exl3Tp2::preload_whole_modules(device, package, rows, ExpertGeometry::ERNIE55_FLASH, selection),
-        2 => Exl3Tp2::preload_tp2_modules(device, package, rows, ExpertGeometry::ERNIE55_FLASH, selection),
+    let modules = match ranks {
+        1 => Exl3Tp2::preload_whole_modules(device, package, rows, ExpertGeometry::ERNIE55_FLASH, selection)?,
+        2 => Exl3Tp2::preload_tp2_modules(device, package, rows, ExpertGeometry::ERNIE55_FLASH, selection)?,
         _ => anyhow::bail!("ERNIE resident EXL3 rank count"),
-    }
+    };
+    Ok(PreloadedExpertModules { device: device.id, package: package.to_path_buf(), rows, ranks, modules })
 }
 
 /// Whole resident routed layers use the existing EXL3 package/arena owner.
 /// The native producer consumes BF16 latent rows and writes FP32 token sums.
 /// Package and weight footprint verification happens before the lane is built.
 pub(crate) fn load_resident<'a>(device: Device<'a>, catalog: &OfficialV41Catalog,
-    package: &Path, admission: &ResidentExpertRank, modules: Vec<Exl3Modules<'a>>) -> Result<Exl3Tp2<'a>> {
+    package: &Path, admission: &ResidentExpertRank, modules: PreloadedExpertModules<'a>) -> Result<Exl3Tp2<'a>> {
     ensure!(cuteafd_core::expert_geometry() == ExpertGeometry::ERNIE55_FLASH
         && catalog.routed_experts().geometry()? == ExpertGeometry::ERNIE55_FLASH,
         "ERNIE resident expert geometry");
     ensure!((admission.rank, admission.ranks) == (0, 1), "ERNIE whole expert placement");
     let selection = RtxSelectionPolicy::CanonicalDecode;
+    let modules = modules.into_modules(device, package, admission.rows, 1)?;
     let weights = Exl3Tp2::load_whole_weights(device, catalog, package, admission.layers.clone(),
         admission.rows, admission.budget()?, selection)?;
     let lane = weights.execution_with_modules(Some(modules))?;
@@ -106,7 +129,7 @@ pub(crate) struct PreparedPairExperts<'a, 'p> {
 
 impl<'a, 'p> PreparedPairExperts<'a, 'p> {
     pub fn new(devices: [Device<'a>; 2], catalog: &'p OfficialV41Catalog,
-        packages: [&'p Path; 2], admissions: [&'p ResidentExpertRank; 2], modules: [Vec<Exl3Modules<'a>>; 2]) -> Result<Self> {
+        packages: [&'p Path; 2], admissions: [&'p ResidentExpertRank; 2], modules: [PreloadedExpertModules<'a>; 2]) -> Result<Self> {
         let geometry = ExpertGeometry::ERNIE55_FLASH;
         ensure!(cuteafd_core::expert_geometry() == geometry && catalog.routed_experts().geometry()? == geometry,
             "ERNIE TP2 resident expert geometry");
@@ -114,6 +137,9 @@ impl<'a, 'p> PreparedPairExperts<'a, 'p> {
         ensure!(devices[0].id != devices[1].id && std::ptr::eq(devices[0].library, devices[1].library)
             && (a.rank, b.rank, a.ranks, b.ranks) == (0, 1, 2, 2) && a.layers == b.layers && a.rows == b.rows,
             "ERNIE expert pair placement differs");
+        let [first, second] = modules;
+        let modules = [first.into_modules(devices[0], packages[0], a.rows, 2)?,
+            second.into_modules(devices[1], packages[1], b.rows, 2)?];
         Ok(Self { devices, catalog, packages, admissions, modules })
     }
 

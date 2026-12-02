@@ -40,14 +40,17 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         Err(error) => return refused(report, format!("ERNIE eager serving admission: {error}"),
             "Use the exact supported eager options; graph and host owners are not admitted yet."),
     };
-    if ranks > 0 && (opts.spark_reply_formats.prefill.is_some() || opts.spark_reply_formats.decode.is_some()) {
-        return refused(report, "ERNIE Spark replies require native FP32".into(), "Omit explicit Spark reply formats.");
-    }
-    let solved = match fit::solve(&model.cfg, input, &model.experts, &request, opts.workspace_manifest.as_deref()) {
+    let mut solved = match fit::solve(&model.cfg, input, &model.experts, &request, opts.workspace_manifest.as_deref()) {
         Ok(solved) => solved,
         Err(error) => return refused(report, format!("ERNIE 5.5 Flash placement refused: {error}"),
             "Native solver geometry is 2 RTX with 0 Sparks or 1 RTX with 2..8 Sparks; the checkpoint count policy still applies. A compact core view frees GPU memory."),
     };
+    if !fit::private_serving_topology(opts.rtx_bytes.len(), ranks) {
+        let note = format!("ERNIE {} RTX + {ranks} Sparks is projection-only: private serving is limited to 1 RTX + 2 Sparks or 2 RTX + 0 Sparks", opts.rtx_bytes.len());
+        solved.notes.push(note.clone());
+        report.hints.push(crate::plan::family::Hint { what: note,
+            how: "Use the initial min/max topology for private qualification.".into() });
+    }
     report.bytes_by_owner.insert("routed expert weights".into(), model.experts.target_bytes());
     report.bytes_by_owner.insert("dSpark expert weights".into(), model.experts.draft_bytes());
     let widest = solved.devices.iter().filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark)

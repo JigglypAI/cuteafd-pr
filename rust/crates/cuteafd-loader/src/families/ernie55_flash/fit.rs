@@ -297,10 +297,10 @@ impl Preweight {
         ensure!(self.modules <= occupied && occupied <= cap,
             "ERNIE pre-weight device occupancy exceeds ceiling or module delta");
         Ok((
-            Item::new(Category::Runtime, "pre-weight context and existing residency", "",
-                occupied - self.modules, Basis::Exact),
-            Item::new(Category::Runtime, "pre-weight program modules", "",
-                self.modules, Basis::Exact),
+            Item::new(Category::Runtime, "pre-weight context and existing residency", "live measured device occupancy",
+                occupied - self.modules, Basis::Calibrated),
+            Item::new(Category::Runtime, "pre-weight program modules", "live measured module delta",
+                self.modules, Basis::Calibrated),
         ))
     }
 }
@@ -316,6 +316,12 @@ pub fn serving_prefill_limits(drafter: bool) -> crate::serving_capacity::prefill
     } else {
         PrefillLimits { max_waves: 1, ..Default::default() }
     }
+}
+
+/// Only these two initial private deployment shapes have a serving adapter;
+/// the wider family solver may still be used for explicitly labelled projections.
+pub fn private_serving_topology(gpus: usize, sparks: usize) -> bool {
+    matches!((gpus, sparks), (1, 2) | (2, 0))
 }
 
 /// The common eager serving admission parameters, independent of CLI and
@@ -338,8 +344,10 @@ impl FitRequest {
         ensure!(options.device_sampling, "ERNIE serving requires device token selection");
         let gpus = self.gpu_bytes.len();
         let sparks = self.spark_bytes.len();
-        ensure!((gpus == 2 && sparks == 0) || (gpus == 1 && (1..=MAX_SPARKS).contains(&sparks)),
-            "ERNIE serving topology is one RTX plus Sparks or two resident RTX");
+        ensure!(matches!(gpus, 1 | 2) && sparks <= MAX_SPARKS,
+            "ERNIE needs one or two coordinator RTX and at most {MAX_SPARKS} Sparks");
+        ensure!(gpus != 2 || sparks == 0, "2 RTX + {sparks} Sparks has no ERNIE TP2-coordinator Spark executor plan");
+        ensure!(gpus != 1 || sparks > 0, "one RTX cannot hold all ERNIE routed experts; add Spark ranks or a second RTX");
         ensure!(self.decode_rows > 0 && self.decode_rows <= 64, "ERNIE decode row capacity");
         ensure!(options.concurrency > 0 && options.concurrency <= SLOT_CAPACITY
             && options.concurrency <= u64::from(self.decode_rows), "ERNIE serving sequence capacity");
