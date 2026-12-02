@@ -346,7 +346,7 @@ impl FitRequest {
         ensure!(options.decode_graphs == !self.graph_reserve.is_empty(),
             "ERNIE graphs require an admitted GPU_GRAPH_RESERVE for every rank");
         ensure!(!options.decode_graphs || !options.host_cache_enabled,
-            "ERNIE private graph and retained host calibration cannot be combined");
+            "ERNIE graphs and retained host cache cannot be combined; use DECODE_GRAPHS=off for host retention");
         self.validate_graph_reserve(cfg, view)?;
         self.host_cache_enabled = options.host_cache_enabled && options.prefix_entries > 0;
         ensure!(options.device_sampling, "ERNIE serving requires device token selection");
@@ -430,15 +430,17 @@ impl FitRequest {
             } else {
                 graph_reserve::current(rank, false, 0, 0)?
             };
-            ensure!(policy.bytes > 0 && (measured.is_some() || policy.source == "user total"),
+            ensure!(measured.is_some() || policy.source == "user total",
                 "ERNIE graph mode has no measured working set; set explicit per-rank GPU_GRAPH_RESERVE with fixed pool/layers or use DECODE_GRAPHS=off");
+            ensure!(policy.bytes > 0,
+                "ERNIE GPU_GRAPH_RESERVE must be a positive per-rank total; use DECODE_GRAPHS=off for eager mode");
             Ok(policy)
         }).collect()
     }
 
     fn validate_host_retention(&self, routed_layers: usize) -> Result<()> {
         if self.host_cache_enabled {
-            ensure!(self.graph_reserve.is_empty(), "ERNIE private graph and retained host calibration cannot be combined");
+            ensure!(self.graph_reserve.is_empty(), "ERNIE graphs and retained host cache cannot be combined; use DECODE_GRAPHS=off for host retention");
             ensure!(self.pool.requested.is_some_and(|tokens| tokens >= 2 << 20),
                 "ERNIE private retained host qualification requires an explicit pool of at least 2 Mi tokens");
             ensure!(matches!(self.onboard, Onboard::Layers(_)),
@@ -1131,6 +1133,14 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
                 .collect::<std::result::Result<_, _>>()?, ..graph.clone() };
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
         assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
+        let explicit = FitRequest {
+            graph_reserve: (0..gpus).map(|rank|
+                crate::placement::graph_reserve::resolve_working_set(
+                    Some("268435456"), None, None, rank, census))
+                .collect::<std::result::Result<_, _>>()?, ..measured.clone() };
+        let explicit = explicit.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
+        assert!(matches!(explicit.onboard, Onboard::Auto));
+        assert!(explicit.graph_reserve.iter().all(|r| r.source == "user total" && r.bytes == 256 << 20));
         for view in [CoreView::Original, CoreView::K6Compact, CoreView::Fp8Compact] {
             assert!(measured.clone().for_eager_serving(&cfg, view, graph_opts).is_err());
         }

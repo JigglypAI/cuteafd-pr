@@ -612,7 +612,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         let planned = report.memory_layout.as_ref().context("missing ERNIE graph planned fit")?;
         assert_eq!(serde_json::to_value(&planned.devices)?, serde_json::to_value(&header.devices)?);
         assert_eq!(report.runtime, Some(cuteafd_loader::plan::family::RuntimeStatus::Serving));
-        let measured = fit::solve(&cfg, &input, &inventory, &request.record_preweight(samples)?, Some(&manifest))
+        let measured = fit::solve(&cfg, &input, &inventory, &request.clone().record_preweight(samples.clone())?, Some(&manifest))
             .map_err(anyhow::Error::msg)?;
         for solved in [&header, &measured] {
             assert!(solved.pool_tokens >= 2 << 20);
@@ -620,7 +620,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
                 assert_eq!(solved.pool_tokens, 2 << 20);
                 assert_eq!(solved.onboarded, onboard);
             } else {
-                assert!(solved.onboarded >= onboard);
+                assert_eq!(solved.onboarded, onboard);
             }
             assert_eq!(solved.graph_reserve.len(), rtx);
             for device in solved.devices.iter().filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx) {
@@ -630,6 +630,30 @@ fn published_min_max_private_graph_fit() -> Result<()> {
                 assert_eq!(owners[0].lifetime, cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve);
                 assert!(device.used_bytes() <= device.capacity_bytes);
             }
+        }
+        if explicit_cap.is_none() {
+            // The offline context census and fixed physical pre-weight sample
+            // differ by named owners. Both solutions are exact, not the same
+            // pool by construction; the planner must equal the header solve.
+            let (header_pool, measured_pool) = if rtx == 1 { (2_376_960, 2_354_944) }
+                else { (5_983_232, 5_944_832) };
+            assert_eq!((header.pool_tokens, measured.pool_tokens), (header_pool, measured_pool));
+            // A measured shape also accepts an explicit total while retaining
+            // auto pool/onboard. Pin the *same* total and prove identical owners.
+            use cuteafd_loader::placement::graph_reserve::{WorkingSet, resolve_working_set};
+            let census = WorkingSet { w1: 84 << 20, step_growth: 14 << 20,
+                capture_growth: if rtx == 1 { 4 << 20 } else { 2 << 20 } };
+            let cap = (if rtx == 1 { 188u64 } else { 184 }) << 20;
+            let total = cap.to_string();
+            let mut explicit = request.clone();
+            explicit.graph_reserve = (0..rtx).map(|rank|
+                resolve_working_set(Some(&total), None, None, rank, census))
+                .collect::<std::result::Result<_, _>>()?;
+            let explicit = fit::solve(&cfg, &input, &inventory,
+                &explicit.record_preweight(samples)?, Some(&manifest)).map_err(anyhow::Error::msg)?;
+            assert_eq!((explicit.pool_tokens, explicit.onboarded), (measured_pool, onboard));
+            assert!(explicit.graph_reserve.iter().all(|r| r.source == "user total" && r.bytes == cap));
+            assert_eq!(serde_json::to_value(&explicit.devices)?, serde_json::to_value(&measured.devices)?);
         }
         println!("{}", json!({"rtx":rtx,"sparks":sparks,"pool_tokens":measured.pool_tokens,
             "onboarded":measured.onboarded,"graph_reserve":measured.graph_reserve,

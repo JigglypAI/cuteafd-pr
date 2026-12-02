@@ -68,12 +68,12 @@ impl ServeArgs {
         ensure!(self.prefix.prefix_partial == Toggle::Off,
             "ERNIE requires exact prefix");
         ensure!(!self.decode_graphs || !self.prefix.host_cache_bytes.enabled(),
-            "ERNIE private graph and retained host calibration cannot be combined");
+            "ERNIE graphs and retained host cache cannot be combined; pass --decode-graphs false to use --host-cache-bytes");
         if self.prefix.host_cache_bytes.enabled() && self.prefix.prefix_cache_entries > 0 {
             ensure!(self.pool_tokens.is_some_and(|tokens| tokens >= 2 << 20),
-                "ERNIE private retained host qualification requires --pool-tokens >= 2097152");
+                "ERNIE retained host cache requires --pool-tokens >= 2097152");
             ensure!(!matches!(self.rtx_expert_layers, cuteafd_loader::placement::OnboardSetting::Auto),
-                "ERNIE private retained host qualification requires explicit --rtx-expert-layers");
+                "ERNIE retained host cache requires explicit --rtx-expert-layers");
         }
         ensure!(self.draft_length.draft_context_window == 0, "ERNIE dSpark uses its native context ring");
         resolve_attention(&self.attention_placement)?;
@@ -262,7 +262,8 @@ mod tests {
 
     fn args(extra: &[&str]) -> Result<ServeArgs> {
         let mut argv = vec!["cuteafd", "serve-ernie55f", "--snapshot", "/fixture", "--native-lib", "/native",
-            "--gateway", "off", "--max-sequences", "8", "--prefix-partial", "off"];
+            "--gateway", "off", "--prefix-partial", "off"];
+        if !extra.contains(&"--max-sequences") { argv.extend(["--max-sequences", "8"]); }
         argv.extend(extra);
         let crate::cli::Commands::ServeErnie55f(args) = crate::cli::Cli::try_parse_from(argv)?.command
             else { anyhow::bail!("hidden ERNIE command was not parsed") };
@@ -386,6 +387,36 @@ mod tests {
     }
 
     #[test]
+    fn ernie_graph_default_refuses_unmeasured_k8_modes() -> Result<()> {
+        let cfg = cfg()?;
+        for bad in [
+            vec!["--dspark", "false"],
+            vec!["--mla-kv-cache", "bf16"],
+            vec!["--mla-kv-cache", "i8"],
+            vec!["--decode-rows", "32"],
+            vec!["--prefill-rows", "64"],
+            vec!["--max-sequences", "65"],
+            vec!["--max-sequences", "64", "--decode-rows", "32"],
+        ] {
+            let mut extra = vec!["--split-device", "1", "--core-view", "k8-compact"];
+            extra.extend(bad.iter().copied());
+            let args = args(&extra)?;
+            assert!(args.decode_graphs);
+            assert!(args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
+                vec![], Default::default()).is_err(), "{bad:?}");
+        }
+        // The C1 working set covers the same per-row keys at any valid sequence
+        // limit sharing the measured 64-row decode and one 128-row intake.
+        for c in ["8", "16"] {
+            let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c])?;
+            let (request, _) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
+                vec![], Default::default())?;
+            assert!(request.graph_reserve.iter().all(|r| r.bytes == 184 << 20));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ernie_launch_refuses_unqualified_settings() -> Result<()> {
         let cfg = cfg()?;
         for bad in [
@@ -406,10 +437,9 @@ mod tests {
             vec!["--split-device", "1", "--prefill-waves", "2"],
             vec!["--split-device", "1", "--prefill-rows", "256"],
         ] {
-            if let Ok(args) = args(&bad) {
-                assert!(args.request(&cfg, args.attention.core_view, vec![96 << 30; args.devices().len()],
-                    vec![115 << 30; args.peers.len()], Default::default()).is_err(), "{bad:?}");
-            }
+            let args = args(&bad)?;
+            assert!(args.request(&cfg, args.attention.core_view, vec![96 << 30; args.devices().len()],
+                vec![115 << 30; args.peers.len()], Default::default()).is_err(), "{bad:?}");
         }
         assert_eq!(cuteafd_loader::plan::families::ernie55_flash::ERNIE55_FLASH.runtime(), RuntimeStatus::Serving);
         assert!(crate::commands::family::FAMILIES.iter().any(|(id, _, _)| *id == "ernie55_flash"));

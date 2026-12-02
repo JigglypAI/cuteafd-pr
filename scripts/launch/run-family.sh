@@ -2750,12 +2750,12 @@ audio_encoder_hash=""
     fi
   done
   plan_draft_args+=(--host-cache-bytes "$plan_host_cache")
-    if [[ "$family" != ernie55_flash ]]; then
-  case "$(get EXPERT_USAGE on)" in
-    on) plan_draft_args+=(--expert-usage) ;;
-    off) plan_draft_args+=(--expert-usage=false) ;;
-  esac
-    fi
+  if [[ "$family" != ernie55_flash ]]; then
+    case "$(get EXPERT_USAGE on)" in
+      on) plan_draft_args+=(--expert-usage) ;;
+      off) plan_draft_args+=(--expert-usage=false) ;;
+    esac
+  fi
   if [[ "$family" == qwen4 && -n "$(get SPECULATOR_DEPTH)" ]]; then
     plan_draft_args+=(--native-mtp-layers "$(get SPECULATOR_DEPTH)")
   fi
