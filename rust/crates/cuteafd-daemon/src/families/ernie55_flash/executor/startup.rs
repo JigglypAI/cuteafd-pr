@@ -24,6 +24,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     program_manifest: &Path,
     session: impl FnOnce(&mut PairExecutor<'_, '_>, &fit::Fit) -> Result<T>,
 ) -> Result<T> {
+    super::super::native::require_target_route()?;
     ensure!(devices[0] >= 0 && devices[1] >= 0 && devices[0] != devices[1]
         && request.gpu_bytes.len() == 2 && request.spark_bytes.is_empty(),
         "ERNIE ordinary resident pair requires two distinct RTX devices and resident target placement");
@@ -236,6 +237,7 @@ pub(crate) unsafe fn serve_target(
 pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitRequest,
     gpu: i32, peers: &[std::net::SocketAddr], native_library: &Path, program_manifest: &Path,
     session: impl FnOnce(&mut super::spark::SparkExecutor<'_, '_>, &fit::Fit) -> Result<T>) -> Result<T> {
+    super::super::native::require_target_route()?;
     ensure!(gpu >= 0 && request.gpu_bytes.len() == 1 && request.spark_bytes.len() == peers.len()
         && (1..=8).contains(&peers.len()), "ERNIE eager Spark target topology");
     let manifest = serde_json::from_slice(&std::fs::read(program_manifest)?)?;

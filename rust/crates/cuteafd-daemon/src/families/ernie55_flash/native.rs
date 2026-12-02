@@ -231,8 +231,28 @@ pub(crate) struct TargetHead<'a> {
     capacity: usize,
 }
 
+/// ERNIE's measured pedantic GEMM route changes FP32 logits with live row
+/// count; it is not a valid target diagnostic under strict speculation.
+fn target_route(value: Option<&str>) -> Result<HeadRoute> {
+    let route = HeadRoute::parse(value)?;
+    ensure!(route == HeadRoute::Tensor,
+        "ERNIE requires TARGET_HEAD=tensor: CUTEAFD_TARGET_HEAD=exact is row-count dependent and violates strict spec==decode");
+    Ok(route)
+}
+
+/// Validate before checkpoint weights or native GPU owners are loaded.
+pub(super) fn require_target_route() -> Result<()> {
+    let value = match std::env::var("CUTEAFD_TARGET_HEAD") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("ERNIE CUTEAFD_TARGET_HEAD"),
+    };
+    target_route(value.as_deref()).map(|_| ())
+}
+
 impl<'a> TargetHead<'a> {
     pub fn new(device: Device<'a>, tp: usize, capacity: usize) -> Result<Self> {
+        require_target_route()?;
         ensure!(matches!(tp, 1 | 2) && capacity > 0, "ERNIE head geometry");
         let workspace = Allocation::new(device, VOCABULARY_HEAD_WORKSPACE, Tag::workspace("ernie55_flash/head"))?;
         // The target must use the same fixed reduction at M1 and every verify width.
@@ -270,5 +290,21 @@ impl<'a> TargetHead<'a> {
         // SAFETY: admitted BF16 input/weight, F32 output, retained workspace.
         unsafe { target_head::launch(self.route, &self.head, input.ptr, weight.ptr, logits.ptr.cast(),
             rows, stream.raw) }
+    }
+}
+
+
+#[cfg(test)]
+mod target_route_tests {
+    use super::*;
+
+    #[test]
+    fn ernie_target_requires_fixed_tensor_route() -> Result<()> {
+        assert_eq!(target_route(None)?, HeadRoute::Tensor);
+        assert_eq!(target_route(Some("tensor"))?, HeadRoute::Tensor);
+        let exact = target_route(Some("exact")).unwrap_err().to_string();
+        assert!(exact.contains("row-count dependent") && exact.contains("spec==decode"));
+        assert!(target_route(Some("invalid")).is_err());
+        Ok(())
     }
 }
