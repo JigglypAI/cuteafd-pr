@@ -1,0 +1,179 @@
+"""Launch the restartable CPU-only Ergo finalization job and wait for the producer unit."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+from statistics import median
+import subprocess
+import sys
+import time
+
+from inkling2.publish import manifest_digest
+from kimi_k3.uniform_k2.storage import atomic_json, canonical, sha256_file
+from . import recipe, transfer
+from .finish import add_paths, finish, load, validate_completion
+from .handoff import handoff, layout, retire
+
+CACHE = Path('/home/tj/Developer/cuteafd/peerswarm.state/caches/ergo-mc-192')
+
+
+def producer_state(unit):
+    if not re.fullmatch(r'[a-zA-Z0-9_@.-]+[.]service', unit) or unit.startswith('-'):
+        raise ValueError('an exact production service unit is required')
+    result = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'ActiveState', '-p', 'LoadState',
+                             '-p', 'Result'], capture_output=True, text=True)
+    fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+    if result.returncode and fields.get('LoadState') != 'not-found':
+        raise RuntimeError('cannot inspect the production service')
+    if fields.get('ActiveState') == 'failed' or fields.get('Result', '') not in ('', 'success'):
+        raise RuntimeError('production service reported failure')
+    if fields.get('ActiveState') in ('active', 'activating', 'deactivating', 'reloading'):
+        return 'running'
+    if fields.get('LoadState') == 'not-found' or fields.get('ActiveState') == 'inactive':
+        return 'stopped'
+    raise RuntimeError('unknown production service state')
+
+
+def progress(root, unit):
+    report = dict(status='waiting-for-production', unit=unit, time=datetime.now(timezone.utc).isoformat())
+    path = root / 'frontier.json'
+    if path.is_file():
+        frontier = load(path)
+        count = frontier['next_layer']
+        report.update(phase=frontier['phase'], completed_layers=count)
+        if count:
+            timings = [load(root / 'timing' / f'layer-{i:03}.json') for i in range(count)]
+            report['completed_layer_encodes'] = sum(t['encode_operations'] for t in timings)
+            report['last_layer_seconds'] = timings[-1]['elapsed_seconds']
+            if count > 1 and count < recipe.LAYERS:
+                report['remaining_decoder_seconds_at_median_moe_time'] = round(
+                    median(t['elapsed_seconds'] for t in timings[1:]) * (recipe.LAYERS - count))
+    return report
+
+
+def wait(root, unit):
+    last_notice = 0.0
+    while producer_state(unit) == 'running':
+        now = time.monotonic()
+        if not last_notice or now - last_notice >= 1800:
+            print(json.dumps(progress(root, unit)), flush=True)
+            last_notice = now
+        time.sleep(60)
+    identity = load(root / 'identity.json')
+    validate_completion(root, identity)
+    attempt = load(root / 'attempt.json')
+    if attempt.get('status') != 'closed' or attempt.get('identity_sha256') != transfer.digest(identity):
+        raise ValueError('numerical producer has not closed this attempt')
+
+
+def retire_received(checkout, root, published, placed):
+    # Only the verified public OIDs, sizes and placement receipt leave MaxQ.
+    trimmed = {k: published[k] for k in ('schema', 'status', 'identity', 'repo_id', 'revision', 'manifest_sha256')}
+    trimmed['files'] = {n: {k: r[k] for k in ('sha256', 'bytes', 'hub_oid')} for n, r in published['files'].items()}
+    ssh_command = ['env', 'PYTHONPATH=' + str(checkout / 'quantization'), 'python3', '-m',
+                   'ergo.finish_job', 'retire-received', str(root)]
+    data = canonical([trimmed, placed]).encode() + b'\n'
+    result = subprocess.run(['ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oForwardAgent=no',
+                             'raptor', shlex.join(ssh_command)], input=data, capture_output=True)
+    if result.returncode:
+        raise RuntimeError('raptor transfer retirement failed: ' + result.stderr.decode(errors='replace')[-2000:])
+    identity = {k: published[k] for k in ('repo_id', 'revision', 'manifest_sha256')}
+    if json.loads(result.stdout) != identity:
+        raise ValueError('raptor retirement does not match the published revision')
+
+
+def lifecycle(args):
+    host = socket.gethostname().split('.')[0].lower()
+    if host != 'maxq':
+        raise ValueError('run the postproduction job on MaxQ')
+    root = args.root.resolve(strict=True)
+    receipts, output, stage = root / 'finish', root / 'package', root / 'hf-stage'
+    wait(root, args.producer_unit)
+    receipts.mkdir(mode=0o700, exist_ok=True)
+    with (receipts / 'lifecycle.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (receipts / 'lifecycle-complete.json').exists():
+            saved = load(receipts / 'lifecycle-complete.json')
+            published = load(receipts / 'publication-complete.json')
+            if (saved['repo_id'] != recipe.TARGET_REPO or published['repo_id'] != saved['repo_id']
+                    or saved['revision'] != published['revision'] or saved['manifest_sha256'] != manifest_digest(published['files'])
+                    or load(receipts / 'handoff-cleanup-complete.json')['identity'] != saved):
+                raise ValueError('completed lifecycle receipts differ')
+            return saved
+        completed = receipts / 'numerical-complete.json'
+        if not completed.exists():
+            finish(root, args.snapshot, args.remote_checkout, args.remote_root, host)
+        proof = load(completed)
+        if (proof.get('status') != 'passed' or proof['repository'] != recipe.TARGET_REPO
+                or proof['source_identity_sha256'] != transfer.digest(load(root / 'identity.json'))
+                or proof['plain_loader']['status'] != 'passed' or proof['encode_operations'] != 32770
+                or (output.exists() and proof['validation_sha256'] != sha256_file(output / 'package-validation.json'))):
+            raise ValueError('numerical completion or validated package differs')
+        token = args.token_file or Path.home() / '.cache/huggingface/token'
+        # The SDK loads HTTP configuration on import. Use a fresh CPU process
+        # and keep the token solely on stdin for the duration of this call.
+        with (open(os.devnull, 'rb') if (receipts / 'publication-complete.json').is_file() else token.open('rb')) as secret:
+            subprocess.run([sys.executable, '-m', 'ergo.publish', '--root', str(receipts), '--output', str(output)],
+                           stdin=secret, check=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES='',
+                                                             HF_HUB_DISABLE_XET='1', HF_HUB_OFFLINE='0'))
+        published = load(receipts / 'publication-complete.json')
+        placement = layout(host)
+        placed = handoff(receipts, output, stage, layout=placement)
+        retire_received(args.remote_checkout, args.remote_root, published, placed)
+        local = retire(receipts, output, layout=placement)
+        identity = {k: published[k] for k in ('repo_id', 'revision', 'manifest_sha256')}
+        if local['identity'] != identity or local['status'] != 'passed':
+            raise ValueError('standalone task cleanup receipt differs')
+        atomic_json(receipts / 'lifecycle-complete.json', identity)
+        return identity
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='action', required=True)
+    for action in ('launch', 'run'):
+        p = sub.add_parser(action)
+        add_paths(p)
+        p.add_argument('--producer-unit', required=True)
+        p.add_argument('--token-file', type=Path)
+        if action == 'launch':
+            p.add_argument('--maxq-checkout', type=Path, required=True)
+            p.add_argument('--maxq-python', type=Path, default=CACHE / 'venv/bin/python')
+            p.add_argument('--vendor-site', type=Path, default=CACHE / 'vendor/site')
+    sub.add_parser('retire-received').add_argument('root', type=Path)
+    args = parser.parse_args()
+    if args.action == 'retire-received':
+        if socket.gethostname().split('.')[0].lower() != 'raptor':
+            parser.error('private staging cleanup belongs on raptor')
+        published, placed = transfer.read(sys.stdin.buffer)
+        print(json.dumps(transfer.clean_groups(args.root, published, placed)))
+    elif args.action == 'run':
+        os.umask(0o077)
+        os.environ['CUDA_VISIBLE_DEVICES'] = ''
+        print(json.dumps(lifecycle(args)), flush=True)
+    else:
+        paths = (args.root, args.snapshot, args.remote_checkout, args.remote_root,
+                 args.maxq_checkout, args.maxq_python, args.vendor_site)
+        if any(not p.is_absolute() for p in paths):
+            parser.error('supply absolute host paths')
+        command = ['peerswarm', 'job', 'run', '--name', 'ergo192-finish', '--peer', 'codex', '--item', '192',
+                   '--host', 'maxq', '--notify-master', '--workdir', str(args.maxq_checkout),
+                   '--', 'env', 'CUDA_VISIBLE_DEVICES=', 'PYTHONDONTWRITEBYTECODE=1',
+                   'PYTHONPATH=' + str(args.vendor_site) + ':' + str(args.maxq_checkout / 'quantization'),
+                   str(args.maxq_python), '-m', 'ergo.finish_job', 'run', '--producer-unit', args.producer_unit]
+        for key in ('root', 'snapshot', 'remote_root', 'remote_checkout', 'token_file'):
+            value = getattr(args, key)
+            if value is not None:
+                command.extend(['--' + key.replace('_', '-'), str(value)])
+        subprocess.run(command, check=True)
+
+
+if __name__ == '__main__':
+    main()

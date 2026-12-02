@@ -1,0 +1,240 @@
+"""Restore a complete MaxQ Ergo run, audit every fit and seal the three-view MC package."""
+from __future__ import annotations
+
+import argparse
+import csv
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import socket
+from datetime import datetime, timezone
+from itertools import chain
+
+from hy4_flash.export import verify_original_discovery
+from inkling2.handoff import native
+from inkling2.publish import LFS_ATTRIBUTES, publication_inventory, regular
+from kimi_k3.uniform_k2.storage import atomic_json, canonical, fsync_directory, sha256_file
+from panel_corpus import V3_PANEL
+from . import recipe, transfer
+from .export import DirectMCWriter, Source, projections
+from .handoff import check_adoption
+from .publish import TARGET
+
+BARS = {4: .01, 6: .001, 8: .0001}
+BLOCKS = [f'layer-{i:03}' for i in range(recipe.LAYERS)] + ['outer']
+
+
+def load(path):
+    return json.loads(regular(path).read_bytes())
+
+
+def validate_completion(root, identity):
+    key = transfer.digest(identity)
+    encoded = load(root / 'encoding-complete.json')
+    frontier = load(root / 'frontier.json')
+    if (encoded.get('status') != 'passed' or encoded.get('identity_sha256') != key
+            or encoded.get('source_revision') != recipe.SOURCE_REVISION
+            or encoded.get('layers') != recipe.LAYERS or encoded.get('encode_operations') != 32770
+            or frontier.get('identity_sha256') != key or frontier.get('phase') != 'encoded'
+            or frontier.get('next_layer') != recipe.LAYERS or frontier['stage'] is not None
+            or frontier.get('retire') != [] or any((root / 'stages').iterdir())):
+        raise ValueError('encoded frontier, completed operations or retired activation banks differ')
+    return encoded
+
+
+def check_metric(row):
+    bits = row['bits']
+    nmse, bpw = row['heldout_nmse'], row['effective_bits_per_weight']
+    if (type(bits) is not int or bits not in BARS or row.get('heldout_passed') is not True
+            or row.get('heldout_bar') != BARS[bits] or not 0 <= nmse <= BARS[bits]
+            or not math.isfinite(bpw) or bpw < bits or row['heldout_rows'] < 1 or row['hessian_rows'] < 1):
+        raise ValueError('failed or missing held-out fit evidence for ' + row['module'])
+    if bits == 4:
+        counts = [row[k] for k in ('natural_rows', 'augmented_rows', 'identity_rows')]
+        ranks = row['augmented_rank_counts']
+        if (any(type(n) is not int or n < 0 for n in counts + ranks) or len(ranks) != 8
+                or sum(ranks) != counts[1] or sum(counts) != row['effective_rows']
+                or sum(counts) != row['hessian_rows'] or sum(counts) != max(counts[0], 1024)
+                or not re.fullmatch('[0-9a-f]{32}', row['selection_xxh3_128'])):
+            raise ValueError('incomplete routed Hessian recovery evidence for ' + row['module'])
+
+
+def metric_rows(root, source):
+    rows = []
+    for i, label in enumerate(BLOCKS):
+        core, experts = projections(source.block(None if label == 'outer' else i))
+        expected = {(name, bits) for name in core for bits in (8, 6)} | {(name, 4) for name in experts}
+        block = load(root / 'metrics' / (label + '.json'))
+        keys = {(row['module'], row['bits']) for row in block}
+        if keys != expected or len(keys) != len(block):
+            raise ValueError('incomplete or duplicate metric inventory at ' + label)
+        for row in block:
+            check_metric(row)
+        rows.extend(block)
+    if len(rows) != source.audit['encode_operations']:
+        raise ValueError('audited module count differs from checkpoint')
+    return rows
+
+
+def combine_writers(root, writer):
+    groups, names = {}, set()
+    for label in BLOCKS:
+        directory = root / 'writers' / label
+        state = load(directory / 'direct-write-state.json')
+        if (any(state[k] != writer.state[k] for k in ('schema', 'identity', 'source_snapshot',
+                                                       'source_inventory', 'shard_target'))
+                or label not in state['groups'] or any(directory.glob('*.safetensors'))):
+            raise ValueError('rolling writer identity, source or sealed frontier differs for ' + label)
+        for key, group in state['groups'].items():
+            if (key in groups or (key != label and not key.startswith(label + '-experts-'))
+                    or not group.get('complete')):
+                raise ValueError('foreign, duplicate or partial writer group in ' + label)
+            manifest = dict(schema='cuteafd-ergo-sealed-group-v1', identity=writer.identity, label=key, group=group)
+            transfer.validate_manifest(manifest)
+            for shard in group['shards']:
+                name = shard['filename']
+                if name in names or load(directory / (name + '.receipt.json')) != shard['receipt']:
+                    raise ValueError('duplicate shard or altered rolling producer receipt')
+                names.add(name)
+            groups[key] = group
+    payload = sum(s['receipt']['payload_bytes'] for g in groups.values() for s in g['shards'])
+    if payload != writer.header.audit['package_payload_bytes']:
+        raise ValueError('sealed payload differs from complete audited checkpoint geometry')
+    writer.state['groups'] = groups
+
+
+def assets(directory, rows, audit, identity):
+    directory.mkdir(exist_ok=True)
+    errors = directory / 'per-module-errors.csv'
+    temporary = directory / 'per-module-errors.partial'
+    fields = ['module', 'bits'] + sorted(set(chain.from_iterable(rows)) - {'module', 'bits'})
+    with temporary.open('w', newline='') as f:
+        csv_writer = csv.DictWriter(f, fieldnames=fields)
+        csv_writer.writeheader()
+        for row in rows:
+            csv_writer.writerow({k: canonical(v) if isinstance(v, (dict, list, tuple)) else v for k, v in row.items()})
+        f.flush()
+        os.fsync(f.fileno())
+    temporary.replace(errors)
+    attrs, card = directory / '.gitattributes', directory / 'README.md'
+    attrs.write_bytes(LFS_ATTRIBUTES)
+    dataset = identity['dataset']
+    if dataset['repo_id'] != V3_PANEL.repo_id or dataset['revision'] != V3_PANEL.revision:
+        raise ValueError('calibration panel differs from the pinned recipe')
+    components = identity['components']
+    order = ('agentic', 'exl3_standard', 'long_context')
+    if set(components) != set(order) or tuple(identity['component_order']) != order:
+        raise ValueError('incomplete v3 calibration component evidence')
+    counts = ', '.join(f"{name} {components[name]['tokens']:,}" for name in order)
+    size = audit['indexed_payload_bytes']
+    card.write_text(f"""---
+library_name: cuteafd
+license: other
+license_name: amazon-ergo-open-weight-license
+license_link: LICENSE.md
+base_model: {recipe.SOURCE_REPO}
+datasets:
+- {V3_PANEL.repo_id}
+tags:
+- exl3
+- mixture-of-experts
+---
+
+# Amazon Ergo EXL3 K4 MC
+
+## What multi-core means
+
+Each view shares the same K4 routed experts and the source embeddings, routers, normalization and residual scales.
+
+| View | Indexed payload | Core |
+| --- | ---: | --- |
+| original | {size['original']/2**30:.2f} GiB | Source core weights |
+| k8-compact | {size['k8-compact']/2**30:.2f} GiB | K8 attention, dense and shared expert projections, and head |
+| k6-compact | {size['k6-compact']/2**30:.2f} GiB | K6 projections and head |
+
+## How it was made
+
+The encoder used the BF16 checkpoint at revision `{recipe.SOURCE_REVISION}`. Calibration covered real source code, worked mathematics, function-call schemas, multilingual text, ExLlamaV3 standard raw text, and 16K/32K multi-turn agentic traces and long-document QA in windows of up to 2,048 tokens.
+
+| Recipe | Value |
+| --- | --- |
+| Codebook | MUL1, 0x83DCD12D, whole projections, automatic output scales |
+| Bits | K4 routed experts, K8 and K6 core from the same Hessian |
+| Seed and regularization | 787 and sigma 0.025 |
+| Hessian accumulation | FP32 products of bounded row groups summed in FP64 |
+| Ordering | Causal layer order with K8 core and K4 expert replay |
+| Calibration tokens, in order | {counts} |
+| Low-row recovery | Natural top-8 routes, ranked candidates 9–16, then identity observations to reach 1,024 |
+| Held-out NMSE limits | K4 0.01, K6 0.001, K8 0.0001 |
+
+The per-module CSV records the measured error and scale-inclusive bits per weight for all {len(rows):,} encodes.
+
+## Running it
+
+Use an Ergo-aware loader with EXL3 MUL1 support. The default safetensors index selects the original core. The compact core indexes are identified in `cuteafd-mc.json`.
+
+## License
+
+The checkpoint includes the upstream [Amazon Ergo Open-Weights License](LICENSE.md).
+""")
+    return {file.name: file for file in (errors, attrs, card)}
+
+
+def finish(root, snapshot, remote_checkout, remote_root, host):
+    root = root.resolve(strict=True)
+    output, receipts, stage = root / 'package', root / 'finish', root / 'hf-stage'
+    receipts.mkdir(mode=0o700, exist_ok=True)
+    with (receipts / 'finish.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        identity = load(root / 'identity.json')
+        encoded = validate_completion(root, identity)
+        check_adoption(output, receipts, stage, native('disk', 'ls'), host)
+        completed = receipts / 'numerical-complete.json'
+        if completed.exists():
+            proof = load(completed)
+            if (proof.get('status') != 'passed' or proof['source_identity_sha256'] != transfer.digest(identity)
+                    or proof['repository'] != recipe.TARGET_REPO or proof['output'] != str(output)
+                    or proof['validation_sha256'] != sha256_file(output / 'package-validation.json')
+                    or proof['identity'] != publication_inventory(output, target=TARGET)['identity']):
+                raise ValueError('completed numerical package no longer matches its receipts')
+            return proof
+        source = Source(snapshot)
+        writer = DirectMCWriter(output, source, identity)
+        rows = metric_rows(root, source)
+        combine_writers(root, writer)
+        transfer.restore_groups(writer, remote_checkout=remote_checkout, remote_root=remote_root)
+        result = writer.finalize(assets=assets(receipts / 'assets', rows, source.audit, identity))
+        mapping = load(output / 'model.safetensors.index.json')['weight_map']
+        discovery = verify_original_discovery(output, mapping, model_type=source.config['model_type'],
+                                              reference_revision=recipe.SOURCE_REVISION)
+        plan = publication_inventory(output, target=TARGET)
+        if (result['status'] != 'validated-headers-and-byte-exactness' or result['identity'] != writer.identity
+                or plan['repo_id'] != recipe.TARGET_REPO):
+            raise ValueError('MC validation or publication inventory differs from the completed run')
+        complete = dict(status='passed', identity=writer.identity, output=str(output), repository=recipe.TARGET_REPO,
+                        revision=recipe.SOURCE_REVISION, package_validation=str(output / 'package-validation.json'),
+                        validation_sha256=sha256_file(output / 'package-validation.json'), plain_loader=discovery,
+                        source_identity_sha256=encoded['identity_sha256'], encode_operations=len(rows),
+                        completed_at=datetime.now(timezone.utc).isoformat())
+        atomic_json(receipts / 'numerical-complete.json', complete)
+        return complete
+
+
+def add_paths(parser):
+    for option in ('root', 'snapshot', 'remote-checkout', 'remote-root'):
+        parser.add_argument('--' + option, type=Path, required=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_paths(parser)
+    args = parser.parse_args()
+    host = socket.gethostname().split('.')[0].lower()
+    if host != 'maxq':
+        parser.error('restore and finalization must run on the MaxQ producer host')
+    os.umask(0o077)
+    os.environ['CUDA_VISIBLE_DEVICES'] = ''
+    print(json.dumps(finish(**vars(args), host=host), sort_keys=True))
