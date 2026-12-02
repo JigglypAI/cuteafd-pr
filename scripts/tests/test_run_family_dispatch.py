@@ -8230,8 +8230,8 @@ def test_inkling2_mini_tp1_launch_dispatch(tmp_path, extra, want_dspark, want_gr
     )
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-inkling2-mini" in line)
-    assert _kv_flag(serve, "--gqa-kv-cache") == "fp8"
-    assert _kv_flag(serve, "--swa-kv-cache") == "bf16"
+    assert _kv_flag(serve, "--gqa-kv-cache") == "i8"
+    assert _kv_flag(serve, "--swa-kv-cache") == "i8"
     assert f"--decode-graphs {want_graphs}" in serve
     assert "CUTEAFD_INKLING2_MINI_GRAPHS" not in result.stderr
     if want_dspark:

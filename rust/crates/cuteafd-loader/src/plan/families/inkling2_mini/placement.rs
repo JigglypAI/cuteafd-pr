@@ -122,7 +122,7 @@ pub(super) fn layout(
         checkpoint: input.checkpoint(),
         catalog,
         cfg,
-        kv_format: opts.inkling_mini_kv, swa_format: opts.inkling_mini_swa_kv,
+        kv_format: opts.inkling_kv, swa_format: opts.inkling_swa_kv,
         drafter,
         dflash: opts.inkling_mini_dflash.as_deref().map(|snapshot| (snapshot, Selection {
             kv_cache: opts.draft_kv_cache,
@@ -170,7 +170,7 @@ pub(super) fn layout(
         Err(error) => {
             report.refuse_placement(
                 format!("Inkling 2 Mini TP1 admission refused: {error}"),
-                "Check --gpu-memory-cap, --kv-min-tokens, --gqa-kv-cache fp8, or installed fp8-inkling2_mini-* packages.",
+                "Check --gpu-memory-cap, --kv-min-tokens, --gqa-kv-cache i8, or installed fp8-inkling2_mini-* packages.",
             );
             return empty(notes);
         }
@@ -193,7 +193,7 @@ pub(super) fn layout(
         inputs.target.execution_arena().map_or(0, |a| a.views().len()),
         cfg.global_cache_slots().len(),
         cfg.global_cache_slots(),
-        opts.inkling_mini_kv.label(),
+        opts.inkling_kv.label(),
         placed.pool_tokens,
         shape.rows,
         shape.waves,

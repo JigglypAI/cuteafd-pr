@@ -27,11 +27,11 @@ pub(crate) struct ServeArgs {
     pub device: i32,
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    /// `GQA_KV_CACHE`: global-layer records.
-    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = |value: &str| crate::families::inkling2::parse_global_kv("inkling2_mini", value))]
+    /// `GQA_KV_CACHE`: global-layer records (default `i8`).
+    #[arg(long = "gqa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_global_kv("inkling2_mini", value))]
     pub kv_format: GqaRowServingLayout,
-    /// Local sliding-window target record.
-    #[arg(long = "swa-kv-cache", default_value = "bf16", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2_mini", value))]
+    /// Local sliding-window target record (`SWA_KV_CACHE`, default `i8`).
+    #[arg(long = "swa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2_mini", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub dspark: bool,
@@ -325,6 +325,16 @@ mod tests {
             anyhow::bail!("Inkling 2 Mini command not parsed")
         };
         assert_eq!((args.max_context, args.max_sequences), (Some(0), 16));
+        assert_eq!(args.kv_format, GqaRowServingLayout::Fp8);
+        assert_eq!(args.swa_format, GqaRowServingLayout::I8);
+        assert_eq!(args.draft_kv_cache, cuteafd_core::GqaPlaneKvLayout::Fp8);
+        let crate::cli::Commands::ServeInkling2Mini(defaults) = crate::cli::Cli::try_parse_from([
+            "cuteafd", "serve-inkling2-mini", "--snapshot", "/model", "--native-lib", "/native.so",
+        ])?.command else {
+            anyhow::bail!("Inkling 2 Mini default command not parsed")
+        };
+        assert_eq!((defaults.kv_format, defaults.swa_format, defaults.draft_kv_cache),
+            (GqaRowServingLayout::I8, GqaRowServingLayout::I8, cuteafd_core::GqaPlaneKvLayout::Fp8));
         assert_eq!(args.prefill_packing, crate::shared::prefill_packing::PackingMode::Unrestricted);
         let mut exact = argv.to_vec();
         exact.extend(["--prefill-packing", "exact"]);

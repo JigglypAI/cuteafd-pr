@@ -22,11 +22,11 @@ pub(crate) struct GoldenArgs {
     pub native_lib: PathBuf,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
-    /// `GQA_KV_CACHE`: global-layer records.
-    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = |value: &str| crate::families::inkling2::parse_global_kv("inkling2_mini", value))]
+    /// `GQA_KV_CACHE`: global-layer records (default `i8`).
+    #[arg(long = "gqa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_global_kv("inkling2_mini", value))]
     pub kv_format: GqaRowServingLayout,
-    /// Local sliding-window target record.
-    #[arg(long = "swa-kv-cache", default_value = "bf16", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2_mini", value))]
+    /// Local sliding-window target record (`SWA_KV_CACHE`, default `i8`).
+    #[arg(long = "swa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2_mini", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
     /// JSON array of token ids.
     #[arg(long)]

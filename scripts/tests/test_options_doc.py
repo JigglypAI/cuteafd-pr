@@ -697,11 +697,10 @@ def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
     assert '[[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$muse_swa_kv")' in launcher
 
 
-def test_inkling_global_kv_precision_defaults_fp8_and_accepts_bf16():
-    assert kv_caches("inkling2") == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4"], "SWA_KV_CACHE": ["i8", "bf16"],
+def test_inkling_global_kv_precision_defaults_i8_and_accepts_bf16_and_fp8():
+    for family in ("inkling2", "inkling2_mini"):
+        assert kv_caches(family) == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4"], "SWA_KV_CACHE": ["i8", "bf16"],
                                      "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
-    assert kv_caches("inkling2_mini") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4"], "SWA_KV_CACHE": ["bf16", "i8"],
-                                          "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
     assert 'family_args+=(--gqa-kv-cache "$inkling_kv" --swa-kv-cache "$inkling_swa_kv")' in launcher
     assert 'plan_draft_args+=(--gqa-kv-cache "$inkling_kv")' in launcher

@@ -199,9 +199,7 @@ pub struct LayoutOptions {
     pub step5_kv: crate::serving_capacity::step5::Step5KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub inkling_swa_kv: cuteafd_core::GqaRowServingLayout,
-    pub inkling_mini_swa_kv: cuteafd_core::GqaRowServingLayout,
     pub inkling_kv: cuteafd_core::GqaRowServingLayout,
-    pub inkling_mini_kv: cuteafd_core::GqaRowServingLayout,
     /// Selected Qwen projection/head residency, matching serve-qwen4.
     pub qwen_representation: crate::families::qwen4::resident::Qwen4Representation,
     /// Qwen immutable attention scratch override.
@@ -399,9 +397,7 @@ impl Default for LayoutOptions {
             step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
             muse_kv: crate::families::muse_spark::cache::MuseKvFormats::DEFAULT,
             inkling_swa_kv: crate::families::inkling2::DEFAULT_SWA_KV,
-            inkling_mini_swa_kv: crate::families::inkling2::execution::RING_LAYOUT,
             inkling_kv: crate::families::inkling2::DEFAULT_KV,
-            inkling_mini_kv: cuteafd_core::GqaRowServingLayout::Fp8,
             qwen_representation: crate::families::qwen4::resident::Qwen4Representation {
                 fp8_projections: false, fp8_head: false },
             qwen_attention_plan_rows: None,

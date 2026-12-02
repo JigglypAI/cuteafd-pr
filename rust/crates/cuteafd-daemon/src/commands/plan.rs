@@ -61,8 +61,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 dense_qwen_kv: args.kv.dense_qwen,
                 qwen_kv: args.kv.qwen,
                 step5_kv: args.kv.step5,
-                inkling_swa_kv: args.kv.inkling_swa, inkling_mini_swa_kv: args.kv.inkling_mini_swa,
-                inkling_kv: args.kv.inkling, inkling_mini_kv: args.kv.inkling_mini,
+                inkling_swa_kv: args.kv.inkling_swa, inkling_kv: args.kv.inkling,
                 muse_kv: args.kv.muse,
                 mla_kv: args.kv.mla,
                 qwen_representation: cuteafd_loader::families::qwen4::resident::Qwen4Representation {
@@ -776,9 +775,7 @@ pub(crate) struct PlanKv {
     pub(crate) hy4_flash: cuteafd_loader::families::hy4_flash::records::KvFormats,
     pub(crate) step5: cuteafd_loader::serving_capacity::step5::Step5KvFormats,
     pub(crate) inkling_swa: cuteafd_core::GqaRowServingLayout,
-    pub(crate) inkling_mini_swa: cuteafd_core::GqaRowServingLayout,
     pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
-    pub(crate) inkling_mini: cuteafd_core::GqaRowServingLayout,
     pub(crate) muse: cuteafd_loader::families::muse_spark::cache::MuseKvFormats,
     pub(crate) windowed_draft: Option<cuteafd_core::WindowedPlaneKvLayout>,
     pub(crate) mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats,
@@ -791,8 +788,7 @@ impl Default for PlanKv {
             dense_qwen_draft: layout.dense_qwen_draft_kv, minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
             ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
             step5: layout.step5_kv,
-            inkling_swa: layout.inkling_swa_kv, inkling_mini_swa: layout.inkling_mini_swa_kv,
-            inkling: layout.inkling_kv, inkling_mini: layout.inkling_mini_kv, muse: layout.muse_kv,
+            inkling_swa: layout.inkling_swa_kv, inkling: layout.inkling_kv, muse: layout.muse_kv,
             windowed_draft: layout.windowed_draft_kv,
             mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
     }
@@ -954,16 +950,10 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 kv.muse = cuteafd_loader::families::muse_spark::cache::MuseKvFormats::resolve(
                     kv.muse, set.gqa, set.swa)?;
             }
-            "inkling2" => {
+            "inkling2" | "inkling2_mini" => {
                 kv.inkling = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.inkling);
                 if let Some(precision) = set.swa {
                     kv.inkling_swa = cuteafd_loader::families::inkling2::execution::swa_layout(precision)?;
-                }
-            }
-            "inkling2_mini" => {
-                kv.inkling_mini = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.inkling_mini);
-                if let Some(precision) = set.swa {
-                    kv.inkling_mini_swa = cuteafd_loader::families::inkling2::execution::swa_layout(precision)?;
                 }
             }
             "mimo_v2" => kv.mimo = cuteafd_loader::families::mimo_v2::MimoKvFormats {
@@ -2677,7 +2667,7 @@ mod tests {
         use cuteafd_core::{GqaKvFormat, KvPrecision};
         let mut args = args(std::path::Path::new("/model"), 6, false);
         assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, cuteafd_core::GqaRowServingLayout::I8);
-        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_mini_kv, cuteafd_core::GqaRowServingLayout::Fp8);
+        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_swa_kv, cuteafd_core::GqaRowServingLayout::I8);
         let config = [("GQA_KV_CACHE".into(), "fp8".into())].into_iter().collect();
         resolve_family_config(&mut args, "inkling2", &config).unwrap();
         assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, cuteafd_core::GqaRowServingLayout::Fp8);
@@ -2845,11 +2835,11 @@ mod tests {
     fn kv_cache_keys_resolve_each_family_kind_with_canonical_spellings() {
         use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowKvLayout as Row, GqaRowServingLayout as ServingRow, MimoKvLayout as Mimo, MlaKvLayout as Mla};
         let default = PlanKv::default();
-        // Muse, Hy4-flash, dense Qwen and Inkling 2 Small default to i8, MiMo to signed I8, Inkling 2 Mini to FP8/BF16, and the dense Qwen and MiniMax drafters to BF16.
+        // Muse, Hy4-flash, dense Qwen and Inkling (Small and Mini) default to i8, MiMo to signed I8, and the dense Qwen and MiniMax drafters to BF16.
         assert_eq!((default.mla, default.hy4_flash, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.minimax_draft, default.ml4_draft),
             (Mla::Fp8, cuteafd_loader::families::hy4_flash::records::DEFAULT_KV, ServingRow::Fp8, ServingRow::I8, Plane::Bf16, Plane::Bf16, Mla::Fp8));
-        assert_eq!((default.step5, default.inkling, default.inkling_swa, default.inkling_mini, default.inkling_mini_swa, default.muse, default.mimo.full, default.mimo.sliding),
-            (Plane::Fp8.into(), ServingRow::I8, ServingRow::I8, ServingRow::Fp8, ServingRow::Bf16, cuteafd_loader::families::muse_spark::cache::MuseKvFormats::DEFAULT, Mimo::I8.into(), Mimo::I8.into()));
+        assert_eq!((default.step5, default.inkling, default.inkling_swa, default.muse, default.mimo.full, default.mimo.sliding),
+            (Plane::Fp8.into(), ServingRow::I8, ServingRow::I8, cuteafd_loader::families::muse_spark::cache::MuseKvFormats::DEFAULT, Mimo::I8.into(), Mimo::I8.into()));
         assert_eq!(resolved_kv("deepseek_v41", &[]).unwrap(), default);
         for family in ["kimi_k3", "hy4"] {
             for value in ["bf16", "bf16:bf16"] {
@@ -2867,8 +2857,9 @@ mod tests {
         assert_eq!(resolved_kv("minimax_m3", &[("DRAFT_KV_CACHE", "bf16")]).unwrap().minimax_draft, Plane::Bf16);
         assert_eq!(resolved_kv("step5", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().step5, Plane::Bf16.into());
         assert_eq!(resolved_kv("muse_spark", &[("GQA_KV_CACHE", "fp8:fp8"), ("SWA_KV_CACHE", "fp8")]).unwrap().muse, Row::Fp8.into());
-        assert_eq!(resolved_kv("inkling2", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling, ServingRow::Bf16);
-        assert_eq!(resolved_kv("inkling2_mini", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling_mini, ServingRow::Bf16);
+        for family in ["inkling2", "inkling2_mini"] {
+            assert_eq!(resolved_kv(family, &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling, ServingRow::Bf16);
+        }
         let mimo = resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "fp8")]).unwrap().mimo;
         assert_eq!((mimo.full, mimo.sliding), (Mimo::Bf16.into(), Mimo::Fp8.into()));
         let mimo = resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i8"), ("SWA_KV_CACHE", "bf16")]).unwrap().mimo;
@@ -3052,7 +3043,6 @@ mod tests {
                     "qwen4" => kv.qwen.to_string(),
                     "qwen3_5" => kv.dense_qwen.to_string(),
                     "minimax_m3" => kv.minimax.format().to_string(),
-                    "inkling2_mini" => kv.inkling_mini.to_string(),
                     _ => kv.inkling.to_string(),
                 };
                 assert_eq!(selected, value, "{family}");
@@ -3061,17 +3051,13 @@ mod tests {
         }
         for family in ["inkling2", "inkling2_mini"] {
             let kv = resolved_kv(family, &[("GQA_KV_CACHE", "i8:i4"), ("SWA_KV_CACHE", "i8")]).unwrap();
-            let (global, swa) = if family == "inkling2" { (kv.inkling, kv.inkling_swa) } else { (kv.inkling_mini, kv.inkling_mini_swa) };
-            assert_eq!(swa.to_string(), "i8");
-            assert_eq!(global.to_string(), "i8:i4");
+            assert_eq!(kv.inkling_swa.to_string(), "i8");
+            assert_eq!(kv.inkling.to_string(), "i8:i4");
             assert!(resolved_kv(family, &[("SWA_KV_CACHE", "i4")]).is_err());
+            let default_kv = resolved_kv(family, &[]).unwrap();
+            assert_eq!((default_kv.inkling, default_kv.inkling_swa),
+                (cuteafd_core::GqaRowServingLayout::I8, cuteafd_core::GqaRowServingLayout::I8), "{family}");
         }
-        let small_default = resolved_kv("inkling2", &[]).unwrap();
-        assert_eq!((small_default.inkling, small_default.inkling_swa),
-            (cuteafd_core::GqaRowServingLayout::I8, cuteafd_core::GqaRowServingLayout::I8));
-        let mini_default = resolved_kv("inkling2_mini", &[]).unwrap();
-        assert_eq!((mini_default.inkling_mini, mini_default.inkling_mini_swa),
-            (cuteafd_core::GqaRowServingLayout::Fp8, cuteafd_core::GqaRowServingLayout::Bf16));
         for family in ["qwen3_5", "minimax_m3", "inkling2", "inkling2_mini"] {
             for draft in ["bf16", "fp8", "i8", "i4"] {
                 let config = [("GQA_KV_CACHE", "i8:i4"), ("DRAFT_KV_CACHE", draft)];

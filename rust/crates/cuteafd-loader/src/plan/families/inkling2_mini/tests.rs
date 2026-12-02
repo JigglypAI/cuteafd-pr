@@ -198,3 +198,43 @@ fn mini_plan_charges_key_space_scaled_graph_reserve_once() {
     assert_eq!(charge(64, 128), charge(64, DECODE_ROWS as u32));
     assert!(charge(64, 64).0 > charge(16, 64).0 && charge(16, 64).0 > charge(1, 64).0);
 }
+
+#[test]
+fn mini_default_i8_allows_bare_header_only_plan_while_manifest_and_non_default_int_fail_closed() {
+    use cuteafd_core::GqaRowServingLayout as Layout;
+
+    let (_cfg, dir, _checkpoint) = mini_test_checkpoint().unwrap();
+    let input = PlanInput::open(dir.path()).unwrap();
+
+    // Default bare header-only plan (no manifest) uses i8/i8 and admits cleanly.
+    let mut opts = PlanOptions::default();
+    opts.placement = ExpertPlacement::Local;
+    opts.vision = crate::plan::MediaMode::Off;
+    opts.layout = Some(crate::plan::layout::LayoutOptions::default());
+    let report = input.plan(&opts).unwrap();
+    assert!(report.fits && report.placement_supported, "hints={:?}", report.hints);
+    let layout = report.memory_layout.as_ref().expect("default i8/i8 TP1 layout");
+    assert!(layout.notes.iter().any(|note| note.contains(", i8)")), "notes={:?}", layout.notes);
+
+    // Non-default integer combinations without a manifest must still fail closed.
+    for (global, swa) in [(Layout::I8I4, Layout::I8), (Layout::I4, Layout::I8), (Layout::I8, Layout::Bf16), (Layout::Fp8, Layout::I8)] {
+        let mut non_default = opts.clone();
+        let lo = non_default.layout.as_mut().unwrap();
+        lo.inkling_kv = global;
+        lo.inkling_swa_kv = swa;
+        let refused = input.plan(&non_default).unwrap();
+        assert!(!refused.placement_supported, "expected fail-closed for {global}/{swa}");
+        assert!(refused.hints.iter().any(|h| h.what.contains("requires a native program manifest")),
+            "{global}/{swa}: {:?}", refused.hints);
+    }
+
+    // Manifest-backed planning with missing i8 exports must still fail closed even for default i8/i8.
+    let empty_manifest = dir.path().join("EMPTY_PROGRAMS.json");
+    std::fs::write(&empty_manifest, r#"{"programs":[]}"#).unwrap();
+    let mut with_manifest = opts.clone();
+    with_manifest.layout.as_mut().unwrap().workspace_manifest = Some(empty_manifest);
+    let refused = input.plan(&with_manifest).unwrap();
+    assert!(!refused.placement_supported, "expected manifest-backed default i8/i8 to fail closed");
+    assert!(refused.hints.iter().any(|h| h.what.contains("missing selected integer target export")),
+        "{:?}", refused.hints);
+}
