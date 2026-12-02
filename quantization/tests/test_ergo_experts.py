@@ -107,10 +107,9 @@ class SourceRouting(unittest.TestCase):
         # Exercise the gate with real operands whose intermediate/output widths differ.
         down = up.T.contiguous()
         fit = experts.ExpertFit.__new__(experts.ExpertFit)
-        fit.experts = SimpleNamespace(act_fn=lambda y: torch.relu(y).square())
+        fit.norm = SimpleNamespace(weight=x[:1].abs().float()+1, eps=1e-12)
+        fit.buffers = experts.ProjectionBuffers(1, x.shape[1], up.shape[1], "cpu")
         fit.held_bank = HostExpertStaging(x.float(), "cpu", 1, x.shape[1] * 4)
-        fit.gains = torch.empty((1, 1))
-        fit.energy = torch.empty((2, 2), dtype=torch.float64)
         for natural in (False, True):
             rows = torch.arange(len(x)) if natural else torch.empty(0, dtype=torch.long)
             fit.held = SimpleNamespace(latent=x.float(), expert=lambda _: (rows, torch.ones(len(rows))))

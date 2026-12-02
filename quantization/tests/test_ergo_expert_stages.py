@@ -30,12 +30,11 @@ def operands():
 
 def score(x, native, restored, rows, gamma):
     fit = experts.ExpertFit.__new__(experts.ExpertFit)
-    fit.experts = SimpleNamespace(act_fn=lambda y: y.relu().square())
+    fit.norm = SimpleNamespace(weight=torch.ones(1, x.shape[1]), eps=1e-12)
+    fit.buffers = experts.ProjectionBuffers(3, x.shape[1], native[0].shape[1], "cpu")
     # Small chunks force both the gain offset and the streamed-tail path.
     fit.held_bank = HostExpertStaging(x.float(), "cpu", 3, 3 * x.shape[1] * 4)
     fit.held = SimpleNamespace(latent=x, expert=lambda _: (rows, gamma))
-    fit.gains = torch.empty((3, 1))
-    fit.energy = torch.empty((2, 2), dtype=torch.float64)
     metrics = [dict(module=name) for name in ("up_proj", "down_proj")]
     fit.score(0, native, restored, metrics)
     return metrics
@@ -55,8 +54,10 @@ def test_score_tracks_weighted_energy_and_exact_tail(operands, natural):
     # energy directly from concatenated outputs and check the rank weights.
     pre = [chunk @ up for chunk in chosen.split(3)]
     active = [y.relu().square() for y in pre]
-    expect = torch.cat([a @ down for a in active]).double()
-    actual = torch.cat([a @ changed for a in active]).double()
+    def postnorm(weight):
+        values = torch.cat([a @ weight for a in active])
+        return torch.nn.functional.rms_norm(values.float(), (values.shape[-1],), eps=1e-12).bfloat16().double()
+    expect, actual = postnorm(down), postnorm(changed)
     if natural:
         assert gamma.unique().numel() > 1
         expect *= gamma[:, None]
@@ -81,16 +82,15 @@ def test_score_includes_exactly_one_percent(operands):
     eleven = unit * 11
     above = torch.nextafter(eleven, torch.full_like(eleven, float("inf")))
     rows, gamma = torch.arange(1), unit.flatten().float()
-    for index, module in enumerate(("up_proj", "down_proj")):
-        native = [unit, unit]
-        native[index] = ten
-        restored = native.copy()
-        restored[index] = eleven
-        metric = score(unit, native, restored, rows, gamma)[index]
-        assert metric["heldout_nmse"] == .01
-        restored[index] = above
-        with pytest.raises(ValueError, match=rf"^Ergo K4 held-out gate failed for {module}: error="):
-            score(unit, native, restored, rows, gamma)
+    native, restored = [ten, unit], [eleven, unit]
+    assert score(unit, native, restored, rows, gamma)[0]["heldout_nmse"] == .01
+    with pytest.raises(ValueError, match="^Ergo K4 held-out gate failed for up_proj: error="):
+        score(unit, native, [above, unit], rows, gamma)
+
+    # Positive radial down error changes the raw score, while the normalized
+    # route is identical and keeps the same independently measured .01 gate.
+    down = score(unit, [unit, ten], [unit, above], rows, gamma)[1]
+    assert down["heldout_nmse"] == 0 and down["heldout_raw_nmse"] > .01
 
 
 @pytest.mark.parametrize("problem", ["zero", "nan", "inf"])
@@ -196,7 +196,8 @@ def groups(operands, tmp_path, monkeypatch):
     native = torch.cat((operands, operands.T), dim=1)
     count = experts.GROUP_SIZE + 1
     up = native.repeat(count, 1, 1)
-    mlp = SimpleNamespace(experts=SimpleNamespace(up_proj=up, down_proj=up.transpose(1, 2).contiguous()))
+    mlp = SimpleNamespace(experts=SimpleNamespace(up_proj=up, down_proj=up.transpose(1, 2).contiguous(),
+                           post_expert_norm=SimpleNamespace(weight=up[:, 0, :], eps=1e-12)))
     identity = "expert-receipt-test"
     stages = Stages(tmp_path, identity)
     # Only the CUDA fitter and decoder are doubled here. Keep the production
@@ -218,7 +219,8 @@ def groups(operands, tmp_path, monkeypatch):
 
 
 def run_groups(mlp, stages, callback):
-    return experts.fit_experts(1, mlp, None, None, stages, callback)
+    return experts.fit_experts(1, mlp, None, None, stages, callback,
+                               expert_source=lambda e: (mlp.experts.up_proj[e], mlp.experts.down_proj[e]))
 
 
 def test_resume_mixed_and_fully_committed_groups(groups):
@@ -238,9 +240,9 @@ def test_resume_mixed_and_fully_committed_groups(groups):
     stage_names = run_groups(mlp, Stages(stages.root, stages.identity), lambda *args: resumed.append(args))
     assert stage_names == ["ergo-l01-experts-000", "ergo-l01-experts-008"]
     assert resumed[0] == transferred[0] and resumed[1][1:3] == (8, 9)
-    assert torch.equal(mlp.experts.up_proj[0], before)
+    assert torch.equal(mlp.experts.up_proj[0], -before)
     fitter.return_value.encode.assert_called_once_with(8, experts.module_names(1, 8))
-    assert decode.call_count == 16
+    assert decode.call_count == 0
     for _, start, stop, refs, metrics in resumed:
         assert len(metrics) == 2 * (stop - start) and len(refs) == 4 * len(metrics)
         for key, (path, record_key, offset, extent) in refs.items():
@@ -250,7 +252,7 @@ def test_resume_mixed_and_fully_committed_groups(groups):
     second = []
     assert run_groups(mlp, Stages(stages.root, stages.identity), lambda *args: second.append(args)) == stage_names
     fitter.assert_not_called()
-    assert decode.call_count == 18 and second == resumed
+    assert decode.call_count == 0 and second == resumed
 
 
 @pytest.mark.parametrize("damage", ["entry-count", "missing-suffix", "bitrate", "order", "bits", "failed", "above", "nan"])
@@ -270,17 +272,22 @@ def test_resume_rejects_corrupt_expert_before_transfer(groups, monkeypatch, dama
         stages = short
         error = f"incomplete Ergo expert group {stage}"
     elif damage in ("missing-suffix", "bitrate"):
-        read = stages.read_batch
-        def damaged_record(label, index):
-            values = read(label, index)
-            if damage == "missing-suffix":
-                del values[key + ".mul1"]
-            else:
-                values[key + ".trellis"] = values[key + ".trellis"][:, :, :-16]
-            return values
-        monkeypatch.setattr(stages, "read_batch", damaged_record)
-        error = (f"incomplete Ergo expert record at {stage}/0" if damage == "missing-suffix"
-                 else f"unexpected Ergo expert bitrate at {key}")
+        # Create a physically complete, checksum-valid stage with the wrong
+        # logical key/shape, as a failed producer might leave under the same label.
+        changed = Stages(stages.root / "changed", stages.identity)
+        records = []
+        for i in range(len(record["entries"])):
+            values = stages.read_batch(stage, i)
+            if i == 0:
+                key = next(k for k in values if k.endswith(".trellis"))
+                if damage == "missing-suffix":
+                    values.pop(key)
+                else:
+                    values[key] = values[key][..., :-1].contiguous()
+            records.append((i, values))
+        changed.write_batches(stage, records, record["metadata"])
+        stages = changed
+        error = "incomplete Ergo expert record" if damage == "missing-suffix" else "unexpected Ergo expert bitrate"
     else:
         metrics = record["metadata"]["metrics"]
         if damage == "order":
@@ -297,3 +304,21 @@ def test_resume_rejects_corrupt_expert_before_transfer(groups, monkeypatch, dama
     assert str(caught.value) == error
     transfer.assert_not_called()
     fitter.assert_not_called()
+
+
+def test_down_sensitivity_and_learned_scale_use_native_row_output(operands):
+    from ergo.norm_objective import RMSWorkspace, inverse_rms, normalized_output
+
+    y = operands[:13, :32].contiguous()
+    scale = operands[14, :32].abs().float() + .01
+    gamma = operands[15, :13].abs().float()[:, None] + .02
+    h = operands[:13, 32:64].contiguous()
+    ws = RMSWorkspace(len(y), y.shape[1], 'cpu')
+    inv = ws.inverse(y, 1e-12)
+    expected = torch.rsqrt(y.float().square().mean(1, keepdim=True) + 1e-12)
+    assert torch.equal(inv, expected)
+    assert torch.equal(inverse_rms(y, 1e-12), expected)
+    assert torch.equal(h.float() * (gamma * inv), h.float() * (gamma * expected))
+    want = (torch.nn.functional.rms_norm(y.float(), (32,), eps=1e-12) * scale).bfloat16()
+    assert torch.equal(ws.normalize_(y.clone(), scale, 1e-12), want)
+    assert torch.equal(normalized_output(y, scale, 1e-12), want)

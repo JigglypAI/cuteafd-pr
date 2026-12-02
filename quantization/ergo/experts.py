@@ -10,6 +10,7 @@ from ernie55_flash.routing import recovered_covariance
 from hy4_flash.storage import HostExpertStaging
 from inkling2 import numerical
 from .routing import collect_routes
+from . import norm_objective
 
 
 GROUP_SIZE = 8
@@ -40,17 +41,51 @@ def fit_projection(name, native, covariance, evidence):
     return {f"{name}.{k}": v for k, v in packed.items()}, decode(packed, native), metric
 
 
+class ProjectionBuffers:
+    """Single resident set of bounded GEMM, capture and gate buffers per expert pass."""
+    def __init__(self, rows, hidden, intermediate, device):
+        def new(width, dtype):
+            return torch.empty((rows, width), dtype=dtype, device=device)
+
+        self.inputs = new(hidden, torch.bfloat16)
+        self.reference_up = new(intermediate, torch.bfloat16)
+        self.quantized_up = new(intermediate, torch.bfloat16)
+        self.reference_down = new(hidden, torch.bfloat16)
+        self.quantized_down = new(hidden, torch.bfloat16)
+        self.observations = new(max(hidden, intermediate), torch.float32)
+        self.gain = new(1, torch.float32)
+        self.error = new(max(hidden, intermediate), torch.float64)
+        self.expected = torch.empty_like(self.error)
+        self.rms = norm_objective.RMSWorkspace(rows, hidden, device)
+        self.energy = torch.empty((3, 2), dtype=torch.float64, device=device)
+
+    def add_energy(self, index, actual, expected, gain=None):
+        n, width = expected.shape
+        diff = self.error[:n, :width].copy_(actual)
+        ref = self.expected[:n, :width].copy_(expected)
+        diff.sub_(ref)
+        if gain is not None:
+            diff.mul_(gain)
+            ref.mul_(gain)
+        self.energy[index, 0].add_(diff.square_().sum())
+        self.energy[index, 1].add_(ref.square_().sum())
+
+
 class ExpertFit:
-    def __init__(self, mlp, row_stream, token_counts, chunk_rows, stage_bytes):
-        self.experts = mlp.experts
-        device = self.experts.up_proj.device
-        self.train = collect_routes(mlp, row_stream("calibration"), token_counts["calibration"], calibration=True)
-        self.held = collect_routes(mlp, row_stream("heldout"), token_counts["heldout"], calibration=False)
+    def __init__(self, mlp, row_stream, token_counts, chunk_rows, stage_bytes, expert_source, route_bank=None):
+        self.source = expert_source
+        self.norm = mlp.experts.post_expert_norm
+        device = self.norm.weight.device
+        if route_bank is None:
+            self.train = collect_routes(mlp, row_stream("calibration"), token_counts["calibration"], calibration=True)
+            self.held = collect_routes(mlp, row_stream("heldout"), token_counts["heldout"], calibration=False)
+        else:
+            self.train, self.held = route_bank
         self.train_bank = HostExpertStaging(self.train.latent, device, chunk_rows, stage_bytes)
         chunk_bytes = chunk_rows * self.held.latent.size(1) * self.held.latent.element_size()
         self.held_bank = HostExpertStaging(self.held.latent, device, chunk_rows, chunk_bytes)
-        self.gains = torch.empty((chunk_rows, 1), device=device, dtype=torch.float32)
-        self.energy = torch.empty((2, 2), device=device, dtype=torch.float64)
+        _, hidden, intermediate = mlp.experts.up_proj.shape
+        self.buffers = ProjectionBuffers(chunk_rows, hidden, intermediate, device)
 
     def score(self, expert, native, restored, metrics):
         rows, gamma = self.held.expert(expert)
@@ -58,38 +93,50 @@ class ExpertFit:
         if not natural:
             end = len(self.held.latent)
             rows = torch.arange(max(0, end - 128), end)
-        self.energy.zero_()
+        buf = self.buffers
+        buf.energy.zero_()
         offset = 0
         for chunk in self.held_bank.select(rows)(len(rows)):
-            x = chunk.bfloat16()
-            ref_up = x @ native[0]
-            quant_up = x @ restored[0]
-            active = self.experts.act_fn(quant_up)
-            for i, (actual, expected) in enumerate(((quant_up, ref_up), (active @ restored[1], active @ native[1]))):
-                expected = expected.double()
-                diff = actual.double() - expected
-                if i == 1 and natural:
-                    gain = self.gains[:len(x)].copy_(gamma[offset:offset + len(x), None])
-                    diff.mul_(gain)
-                    expected.mul_(gain)
-                self.energy[i, 0].add_(diff.square().sum())
-                self.energy[i, 1].add_(expected.square().sum())
-            offset += len(x)
-        for metric, (error, energy) in zip(metrics, self.energy.tolist(), strict=True):
+            n = len(chunk)
+            x = buf.inputs[:n].copy_(chunk)
+            ref_up, quant_up = buf.reference_up[:n], buf.quantized_up[:n]
+            torch.mm(x, native[0], out=ref_up)
+            torch.mm(x, restored[0], out=quant_up)
+            buf.add_energy(0, quant_up, ref_up)
+            # The pinned Ergo branch applies ReLU then square in BF16.
+            active = quant_up.relu_().square_()
+            ref, quant = buf.reference_down[:n], buf.quantized_down[:n]
+            torch.mm(active, native[1], out=ref)
+            torch.mm(active, restored[1], out=quant)
+            gain = buf.gain[:n].copy_(gamma[offset:offset+n, None]) if natural else None
+            buf.add_energy(2, quant, ref, gain)
+            scale = self.norm.weight[expert]
+            buf.rms.normalize_(ref, scale, self.norm.eps)
+            buf.rms.normalize_(quant, scale, self.norm.eps)
+            buf.add_energy(1, quant, ref, gain)
+            offset += n
+        up_sum, down_sum, raw_sum = buf.energy.tolist()
+        for metric, (error, energy) in zip(metrics, (up_sum, down_sum), strict=True):
             if not (math.isfinite(error) and math.isfinite(energy) and energy > 0 and error / energy <= .01):
                 raise ValueError(f"Ergo K4 held-out gate failed for {metric['module']}: error={error}, energy={energy}")
             metric.update(heldout_nmse=error / energy, heldout_bar=.01, heldout_passed=True,
                           heldout_reference_energy=energy, heldout_rows=len(rows), heldout_natural_rows=natural,
                           heldout_selection="natural" if natural else "heldout-tail-no-natural-route")
+        raw_error, raw_energy = raw_sum
+        if not (math.isfinite(raw_error) and math.isfinite(raw_energy) and raw_energy > 0):
+            raise ValueError("invalid Ergo raw down-projection diagnostic")
+        metrics[1].update(heldout_objective=norm_objective.GATE, heldout_raw_nmse=raw_error/raw_energy,
+                          heldout_raw_error_energy=raw_error, heldout_raw_reference_energy=raw_energy)
 
     def encode(self, expert, names):
-        native = self.experts.up_proj[expert], self.experts.down_proj[expert]
+        native = self.source(expert)
         rows, gamma, evidence = self.train.calibration(expert)
         chunks = self.train_bank.select(rows)
+        buf = self.buffers
         acc = numerical.covariance_accumulator(native[0].shape[0], native[0].device)
         if len(rows):
-            for x in chunks(len(rows)):
-                acc.add(x)
+            for chunk in chunks(len(rows)):
+                acc.add(buf.observations[:len(chunk), :native[0].shape[0]].copy_(chunk))
         raw = recovered_covariance(acc, evidence)
         del acc
         up_values, up, up_metric = fit_projection(names[0], native[0], raw, evidence)
@@ -97,37 +144,44 @@ class ExpertFit:
         acc = numerical.covariance_accumulator(native[1].shape[0], native[1].device)
         offset = 0
         if len(rows):
-            for x in chunks(len(rows)):
-                active = self.experts.act_fn(x.bfloat16() @ up)
-                gain = self.gains[:len(x)].copy_(gamma[offset:offset + len(x), None])
-                acc.add(active.float().mul_(gain))
-                offset += len(x)
+            for chunk in chunks(len(rows)):
+                n = len(chunk)
+                x = buf.inputs[:n].copy_(chunk)
+                active = buf.quantized_up[:n]
+                torch.mm(x, up, out=active)
+                active.relu_().square_()
+                reference = buf.reference_down[:n]
+                torch.mm(active, native[1], out=reference)
+                gain = buf.gain[:n].copy_(gamma[offset:offset+n, None])
+                gain.mul_(buf.rms.inverse(reference, self.norm.eps))
+                obs = buf.observations[:n, :active.shape[1]].copy_(active)
+                acc.add(obs.mul_(gain))
+                offset += n
         raw = recovered_covariance(acc, evidence)
         del acc
         down_values, down, down_metric = fit_projection(names[1], native[1], raw, evidence)
         del raw
+        down_metric.update(hessian_row_weight=norm_objective.SENSITIVITY, hessian_route_gamma=True,
+                           post_expert_rms_eps=self.norm.eps)
         metrics = [up_metric, down_metric]
         self.score(expert, native, (up, down), metrics)
-        native[0].copy_(up)
-        native[1].copy_(down)
         return up_values | down_values, metrics
 
 
-def replay_group(stages, name, layer, mlp, start, stop):
-    for expert in range(start, stop):
-        values = stages.read_batch(name, expert - start)
-        names = module_names(layer, expert)
-        if values.keys() != {f"{key}.{s}" for key in names for s in SUFFIXES}:
-            raise ValueError(f"incomplete Ergo expert record at {name}/{expert}")
-        for key, native in zip(names, (mlp.experts.up_proj[expert], mlp.experts.down_proj[expert]), strict=True):
-            packed = {s: values[f"{key}.{s}"] for s in SUFFIXES}
-            if packed["trellis"].shape[-1] != 4 * 16:
-                raise ValueError(f"unexpected Ergo expert bitrate at {key}")
-            native.copy_(decode(packed, native))
+def validate_group(stages, stage, layer, start, stop):
+    manifest = stages.load(stage)
+    for offset, entry in enumerate(manifest["entries"]):
+        names = module_names(layer, start + offset)
+        specs = entry["tensors"]
+        if specs.keys() != {f"{name}.{s}" for name in names for s in SUFFIXES}:
+            raise ValueError(f"incomplete Ergo expert record at {stage}/{start + offset}")
+        for name in names:
+            if specs[name + ".trellis"]["shape"][-1] != 4 * 16:
+                raise ValueError(f"unexpected Ergo expert bitrate at {name}")
 
 
-@torch.inference_mode()
-def fit_experts(layer_id, mlp, row_stream, token_counts, stages, on_group, *, chunk_rows=2048, stage_bytes=8 << 30):
+def fit_experts(layer_id, mlp, row_stream, token_counts, stages, on_group, *, expert_source,
+                route_bank=None, chunk_rows=2048, stage_bytes=8 << 30):
     """Call on_group(layer_id, start, stop, packed_refs, metrics) after each group commits.
 
     Input iterators yield ordered (ordinal, [tokens, hidden] BF16) pairs. Native
@@ -147,7 +201,7 @@ def fit_experts(layer_id, mlp, row_stream, token_counts, stages, on_group, *, ch
         manifest = stages.load(stage, checksum=True)
         if manifest is None:
             if worker is None:
-                worker = ExpertFit(mlp, row_stream, token_counts, chunk_rows, stage_bytes)
+                worker = ExpertFit(mlp, row_stream, token_counts, chunk_rows, stage_bytes, expert_source, route_bank)
             metrics = []
             metadata = {"metrics": metrics}
 
@@ -156,17 +210,17 @@ def fit_experts(layer_id, mlp, row_stream, token_counts, stages, on_group, *, ch
                     values, pair = worker.encode(expert, module_names(layer_id, expert))
                     metrics.extend(pair)
                     yield expert - start, values
-                if up.is_cuda:
+                if mlp.experts.post_expert_norm.weight.is_cuda:
                     quant = sys.modules["gptqmodel.exllamav3.modules.quant.exl3_lib.quantize"]
-                    metadata.update(cuda_allocated_bytes=torch.cuda.memory_allocated(up.device),
-                                    cuda_reserved_bytes=torch.cuda.memory_reserved(up.device),
+                    metadata.update(cuda_allocated_bytes=torch.cuda.memory_allocated(mlp.experts.post_expert_norm.weight.device),
+                                    cuda_reserved_bytes=torch.cuda.memory_reserved(mlp.experts.post_expert_norm.weight.device),
                                     trellis_workspace_count=len(quant._workspace_buffers))
 
             manifest = stages.write_batches(stage, records(), metadata, segment_batches=GROUP_SIZE, segment_bytes=256 << 20)
         else:
             if len(manifest["entries"]) != stop - start:
                 raise ValueError(f"incomplete Ergo expert group {stage}")
-            replay_group(stages, stage, layer_id, mlp, start, stop)
+            validate_group(stages, stage, layer_id, start, stop)
         refs = {f"{key}.{s}": stages.reference(stage, expert - start, f"{key}.{s}")
                 for expert in range(start, stop) for key in module_names(layer_id, expert) for s in SUFFIXES}
         metrics = manifest["metadata"]["metrics"]
