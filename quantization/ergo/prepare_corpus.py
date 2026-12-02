@@ -10,10 +10,17 @@ import transformers
 from transformers import AutoTokenizer
 
 from ergo.recipe import SOURCE_REPO, SOURCE_REVISION
-from panel_corpus import V3_PANEL, prepare_panel_corpus
+from panel_corpus import HeldoutLengthWitness, V3_PANEL, prepare_panel_corpus
 
 
 TEMPLATE_SHA256 = "e97f1384e4a5379843a16a329a5eb049e1ee51d4018525bd96685cfe389e871a"
+
+
+LENGTH_WITNESS = HeldoutLengthWitness(
+    SOURCE_REPO, SOURCE_REVISION, V3_PANEL.revision, "lc-32k-hold-02", "32k",
+    "79581a199ef8a4fcacf08b3bcc99faf7e6aed404261ecb1f1eef756a363876d9",
+    45581, "c9f70f4cc09c64bd1672fc478eea6be39ee9febcb05ba004da266c1ea9735339",
+)
 
 
 def native_tokenizer(source):
@@ -36,6 +43,7 @@ def main():
     manifest = prepare_panel_corpus(
         args.source, args.panel, args.output, source_repo=SOURCE_REPO, source_revision=SOURCE_REVISION,
         panel_revision=V3_PANEL.revision, tokenizer=tokenizer, full=True, long_context_mode="windowed",
+        heldout_length_witness=LENGTH_WITNESS,
         chat_kwargs=dict(enable_thinking=True, date_string="2026-12-02", tokenize=True,
                          add_generation_prompt=True, return_dict=False, padding=False, truncation=False),
     )

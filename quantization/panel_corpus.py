@@ -53,6 +53,18 @@ class PanelPin(NamedTuple):
     components: tuple[str, ...]
 
 
+class HeldoutLengthWitness(NamedTuple):
+    """An exact model/panel-specific rendering outside a nominal length class."""
+    source_repo: str
+    source_revision: str
+    panel_revision: str
+    record_id: str
+    length_class: str
+    content_sha256: str
+    tokens: int
+    input_ids_sha256: str
+
+
 # Frozen past runs: two components only.
 V2_PANEL = PanelPin("wrldsuksgo2mars/agentic-quant-panel-v2", "54683731eb01c7c2fa5b801a0888e029a0e1b1c7",
                     "23f07f7dbe7b8248a09891b6ae2475371f4653e499a9b8f930e267ff3d5c6d57", BASE_COMPONENTS)
@@ -316,6 +328,7 @@ def render_long_context_record(
     *,
     chat_kwargs: Mapping[str, Any] | None = None,
     max_context: int | None = None,
+    heldout_length_witness: HeldoutLengthWitness | None = None,
 ) -> tuple[list[int], dict[str, Any]]:
     """Render one multi-turn ``long_context`` record in one pass; fail closed."""
     meta = validate_long_context_record(record)
@@ -353,14 +366,18 @@ def render_long_context_record(
         reasoning_stats = {"history_reasoning_preserved": None, "final_reasoning_preserved": None}
 
     low, high = LONG_CONTEXT_LENGTH_BOUNDS[meta["length_class"]]
-    if not low <= len(raw) <= high:
+    token_hash = ids_sha256(raw)
+    witnessed = (heldout_length_witness is not None and meta["split"] == "heldout"
+                 and (rid, meta["length_class"], meta["content_sha256"], len(raw), token_hash)
+                 == heldout_length_witness[3:])
+    if not low <= len(raw) <= high and not witnessed:
         raise ValueError(f"{rid}: rendered length {len(raw)} outside declared {meta['length_class']!r} bounds [{low}, {high}]")
     if max_context is not None and (type(max_context) is not int or max_context <= 0 or len(raw) > max_context):
         raise ValueError(f"{rid}: rendered length {len(raw)} exceeds model max_context {max_context}")
 
     entry = dict(
         id=rid, component="long_context", split=meta["split"], length_class=meta["length_class"],
-        tokens=len(raw), content_sha256=meta["content_sha256"], input_ids_sha256=ids_sha256(raw),
+        tokens=len(raw), content_sha256=meta["content_sha256"], input_ids_sha256=token_hash,
         has_tools=meta["has_tools"], has_tool_calls=meta["has_tool_calls"],
         has_reasoning=meta["has_reasoning"], **reasoning_stats,
     )
@@ -390,13 +407,15 @@ def tokenize_long_context_rows(
     chat_kwargs: Mapping[str, Any] | None = None,
     max_context: int | None = None,
     mode: LongContextMode = "windowed",
+    heldout_length_witness: HeldoutLengthWitness | None = None,
 ) -> tuple[array, list[int], dict[str, Any]]:
     """Render each record once; emit full records or their 2,048-token windows."""
     _check_long_context_mode(mode)
     flat, offsets, records, seqs, sources, seen = array("q"), [0], [], [], [], set()
     stream, by_class = hashlib.sha256(), {}
     for row in rows:
-        ids, entry = render_long_context_record(row, tokenizer, chat_kwargs=chat_kwargs, max_context=max_context)
+        ids, entry = render_long_context_record(row, tokenizer, chat_kwargs=chat_kwargs, max_context=max_context,
+                                               heldout_length_witness=heldout_length_witness)
         if entry["id"] in seen:
             raise ValueError(f"duplicate long_context record id: {entry['id']}")
         seen.add(entry["id"])
@@ -598,6 +617,7 @@ def prepare_panel_corpus(
     panel_sha256sums: str | None = None,
     tokenizer: Any = None,
     long_context_mode: LongContextMode = "windowed",
+    heldout_length_witness: HeldoutLengthWitness | None = None,
 ) -> dict[str, Any]:
     """Prepare and attest a 2- or 3-component calibration corpus on disk.
 
@@ -623,6 +643,10 @@ def prepare_panel_corpus(
     panel = read_panel(corpus, panel_revision=panel_revision, panel_sha256sums=panel_sha256sums,
                        components=components, full=full)
     active = panel["components"]
+    if heldout_length_witness is not None and (
+            heldout_length_witness[:3] != (source_repo, source_revision, panel["dataset"]["revision"])
+            or "long_context" not in active or long_context_mode != "windowed"):
+        raise ValueError("held-out length witness disagrees with the source, panel, or windowed mode")
     contract_dict = dict(contract) if contract is not None else dict(
         renderer="native-chat-template", raw_calibration=EXL3_STANDARD_CONTRACT,
         batch_size=1, packing=False, order="dataset", **dict(chat_kwargs),
@@ -630,6 +654,8 @@ def prepare_panel_corpus(
             **({"long_context_window_tokens": LONG_CONTEXT_WINDOW_TOKENS} if long_context_mode == "windowed" else {})}
            if "long_context" in active else {}),
     )
+    if heldout_length_witness is not None:
+        contract_dict["heldout_length_witness"] = heldout_length_witness._asdict()
     manifest: dict[str, Any] = dict(
         schema=schema, status="passed", contract=contract_dict, dataset=panel["dataset"],
         component_order=list(active), calibration_mode="full" if full else "subset", components={},
@@ -660,7 +686,7 @@ def prepare_panel_corpus(
             if "long_context" in active and split in LONG_CONTEXT_SPLITS:
                 lc_ids, lc_off, lc_rep = tokenize_long_context_rows(
                     panel["long_context_rows"][split], tokenizer, chat_kwargs=chat_kwargs, max_context=max_context,
-                    mode=long_context_mode)
+                    mode=long_context_mode, heldout_length_witness=heldout_length_witness)
                 lc_seqs = [lc_ids[lc_off[i]:lc_off[i + 1]].tolist() for i in range(len(lc_rep["records"]))]
                 _append_to_split(ids, offsets, report, lc_rep["records"], lc_seqs)
                 summary = {k: lc_rep[k] for k in (
