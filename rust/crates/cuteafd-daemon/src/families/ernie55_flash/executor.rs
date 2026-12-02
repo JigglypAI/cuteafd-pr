@@ -6,7 +6,7 @@ use super::{
     forward::{self, F32Meet, Forward, HeadPairBuffers, OrdinaryRank, OrdinaryUnit, RouteViews},
     mla::{AttentionUnit, TargetPhases},
     native::{NativeTarget, TargetHead},
-    projections::TargetProjections,
+    projections::RankProjections,
     request::{BatchLimits, DecodeAppend, PendingOrdinaryDecode, PrefillSubmission, UnitInput},
 };
 use crate::shared::{
@@ -25,7 +25,7 @@ use cuteafd_loader::{
     families::ernie55_flash::{
         Ernie55FlashConfig,
         execution::{self, PairTransportAdmission, TargetCacheGeometry, WorkspaceAdmission},
-        projections::TargetWeightPlan,
+        projections::WeightPlan,
     },
     plan::checkpoint::Checkpoint,
 };
@@ -34,7 +34,7 @@ use std::rc::Rc;
 /// Separate static owner: borrowed by the executor for its entire lifetime,
 /// including startup phase initialization and all ordinary requests.
 pub(crate) struct RankWeights<'a> {
-    projections: TargetProjections<'a>,
+    projections: RankProjections<'a>,
     native: NativeTarget<'a>,
     device: Device<'a>,
     rank: usize,
@@ -62,10 +62,10 @@ impl<'a> RankWeights<'a> {
                 && context as u64 <= cfg.max_position,
             "ERNIE target rank capacity"
         );
-        let plan = TargetWeightPlan::read(cfg, checkpoint, rank, ranks)?;
+        let plan = WeightPlan::target(cfg, checkpoint, rank, ranks)?;
         let native = device.run(|| NativeTarget::load(programs, ranks, rows, context))?;
         let projections =
-            TargetProjections::load(device, programs, checkpoint, &plan, rows, admitted)?;
+            RankProjections::load(device, programs, checkpoint, &plan, rows, admitted)?;
         Ok(Self {
             projections,
             native,
@@ -173,6 +173,7 @@ pub(crate) struct RankExecutor<'w, 'a> {
     head_rows: usize,
     stream: Rc<Stream<'a>>,
     stages: Vec<Stage>,
+    draft: Option<dspark::DraftLane<'a>>,
 }
 
 impl<'w, 'a> RankExecutor<'w, 'a> {
@@ -204,7 +205,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                     cfg,
                     rank,
                     ranks,
-                    false,
+                    geometry.kv.dspark_stages > 0,
                     geometry.kv.formats
                 ),
             "ERNIE rank cache ownership"
@@ -264,7 +265,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             rows,
             head_rows,
             stream,
-            stages: stages(cfg),
+            stages: stages(cfg), draft: None,
         })
     }
 
@@ -387,7 +388,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             input,
             at: 0,
             flipped: false,
-            head_count: 0,
+            head_count: 0, head_first: 0,
         };
         unit.embed()?;
         Ok(unit)
@@ -563,6 +564,7 @@ pub(crate) struct ActiveUnit<'r, 'w, 'a, 'i> {
     at: usize,
     flipped: bool,
     head_count: usize,
+    head_first: usize,
 }
 
 /// Decode borrows the append metadata while retaining its independent
@@ -645,15 +647,18 @@ impl ActiveUnit<'_, '_, '_, '_> {
     /// The batch was admitted/COWed and every earlier visible layer record
     /// is initialized (including the live pending and SWA state).
     pub unsafe fn attention(&mut self, layer: usize) -> Result<()> {
+        unsafe { self.attention_mode(layer, false) }
+    }
+
+    unsafe fn attention_mode(&mut self, layer: usize, deferred: bool) -> Result<()> {
         self.expect(Stage::Attention(layer))?;
-        unsafe {
-            forward::ordinary_attention(
-                self.owner.cfg,
-                layer,
-                &self.input.get().batch,
-                &[self.rank()?],
-                None,
-            )?;
+        let rank = self.rank()?;
+        if deferred {
+            let lane = self.owner.draft.as_ref().context("missing ERNIE deferred rank")?;
+            let mut buffer = lane.deferred.try_borrow_mut()?;
+            unsafe { forward::attention_with_commits(self.owner.cfg, layer, &self.input.get().batch, &[rank], None, Some(&mut [&mut buffer]))?; }
+        } else {
+            unsafe { forward::ordinary_attention(self.owner.cfg, layer, &self.input.get().batch, &[rank], None)?; }
         }
         self.advance_residual();
         Ok(())
@@ -710,7 +715,8 @@ impl ActiveUnit<'_, '_, '_, '_> {
 
     /// Project only the requested final rows, in scheduler order. An empty
     /// selection is an ordinary nonterminal prefill unit, not a fake head.
-    pub fn head(&mut self) -> Result<()> {
+    pub fn head(&mut self) -> Result<()> { self.head_at(0) }
+    fn head_at(&mut self, first: usize) -> Result<()> {
         self.expect(Stage::Head)?;
         let selected: Vec<_> = self
             .input
@@ -720,7 +726,7 @@ impl ActiveUnit<'_, '_, '_, '_> {
             .flat_map(|h| h.rows.clone())
             .collect();
         ensure!(
-            selected.len() <= self.owner.head_rows && selected.iter().all(|&r| r < self.rows()),
+            first.checked_add(selected.len()).is_some_and(|end| end <= self.owner.head_rows) && selected.iter().all(|&r| r < self.rows()),
             "ERNIE head selection"
         );
         let o = &self.owner;
@@ -737,10 +743,11 @@ impl ActiveUnit<'_, '_, '_, '_> {
                     stream,
                 )?;
                 o.forward
-                    .head_finish(selected.len(), b("logits")?, b("transformed")?, stream)
+                    .head_finish(selected.len(), b("logits")?, view(b("transformed")?, first * o.cfg.vocab * 4, selected.len() * o.cfg.vocab * 4)?, stream)
             })?;
         }
         self.head_count = selected.len();
+        self.head_first = first;
         self.at += 1;
         Ok(())
     }
@@ -755,7 +762,7 @@ impl ActiveUnit<'_, '_, '_, '_> {
         }
         let logits = self.owner.head_unit.buffer("transformed")?;
         let vocab = self.owner.cfg.vocab;
-        transformed_view(logits, self.head_count, vocab, &self.owner.stream).map(Some)
+        transformed_view(view(logits, self.head_first * vocab * 4, self.head_count * vocab * 4)?, self.head_count, vocab, &self.owner.stream).map(Some)
     }
 
     /// Packed prefill callbacks consume these contiguous member rows before
@@ -787,6 +794,7 @@ pub(crate) struct PairExecutor<'w, 'a> {
     prefix: TargetPrefix<'a>,
     terminal: bool,
     pending: Option<PendingOrdinaryDecode>,
+    speculative: Option<super::request::SpecVerify>,
 }
 
 impl<'w, 'a> PairExecutor<'w, 'a> {
@@ -815,7 +823,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             "ERNIE TP2 rank devices"
         );
         let required = PairTransportAdmission::new(
-            a.rows,
+            if a.draft.is_some() { a.rows.max(cuteafd_loader::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS) } else { a.rows },
             decode_rows,
             cuteafd_loader::serving_capacity::peer_wait_diagnostics(),
         )?;
@@ -823,7 +831,13 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             required == admitted,
             "ERNIE TP2 transport admission differs from native receive inventory"
         );
-        let prefix = TargetPrefix::new(ranks.iter().map(|r| r.cache()).collect())?;
+        let caches = ranks.iter().map(|r| r.cache()).collect();
+        let prefix = match (&a.draft, &b.draft) {
+            (None,None) => TargetPrefix::new(caches)?,
+            (Some(a),Some(b)) if a.view == b.view => TargetPrefix::with_draft(caches, a.view,
+                vec![a.context.clone(), b.context.clone()], None)?,
+            _ => anyhow::bail!("ERNIE pair draft ranks use different modes or core views"),
+        };
         let exchange = PeerExchange::new_abortable_sized(
             devices[0].library,
             ranks.each_ref().map(|r| RankDevice {
@@ -872,7 +886,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             experts,
             prefix,
             terminal: false,
-            pending: None,
+            pending: None, speculative: None,
         };
         pair.check_resident_experts()?;
         Ok(pair)
@@ -989,7 +1003,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         pool: &RefPagePool,
     ) -> Result<DeviceLogits> {
         self.require_live()?;
-        ensure!(self.pending.is_none(), "ERNIE score during pending verify");
+        ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE score during pending verify");
         let append = DecodeAppend::new_score(sequences, self.ranks[0].batch_limits(), pool)?;
         let logits = unsafe { self.execute_resident_unit(&append.input)? }
             .context("ERNIE decode produced no rank-0 logits")?;
@@ -1004,6 +1018,13 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
 
     pub fn cancel(&mut self) -> Result<()> {
         self.pending = None;
+        if self.speculative.take().is_some() {
+            for rank in &self.ranks {
+                let lane = rank.draft.as_ref().context("missing ERNIE cancelled draft rank")?;
+                lane.deferred.try_borrow_mut()?.cancel()?;
+                lane.context.try_borrow_mut()?.cancel_staging()?;
+            }
+        }
         self.prefix.drain_ranks()
     }
 
@@ -1032,6 +1053,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         &mut self,
         input: &UnitInput,
     ) -> Result<Option<DeviceLogits>> {
+        for rank in &self.ranks { rank.draft_begin(input.tokens.len(), false)?; }
         self.begin_resident(0, input)?;
         for layer in 0..self.ranks[0].cfg.layers {
             // SAFETY: the caller initialized the visible cache and retained
@@ -1039,8 +1061,12 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             unsafe {
                 self.attention_resident(0, input, layer)?;
                 self.ffn_resident(0, input.tokens.len(), layer)?;
+                if self.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
+                    for rank in &self.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, 0, input.tokens.len())?; }
+                }
             }
         }
+        self.commit_full_draft(&input.batch)?;
         self.finish_resident(0, input)
     }
 
@@ -1069,24 +1095,23 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     unsafe fn attention_resident(&mut self, slot: usize, input: &UnitInput, layer: usize) -> Result<()> {
         // Every complete layer writes the second residual in attention and
         // restores the first in its FFN. The head reads the first residual.
+        unsafe { self.attention_resident_mode(slot, input, layer, false) }
+    }
+
+    unsafe fn attention_resident_mode(&mut self, slot: usize, input: &UnitInput, layer: usize, deferred: bool) -> Result<()> {
         let cfg = self.ranks[0].cfg;
         let ranks = [
             self.ranks[0].rank_view(slot, false)?,
             self.ranks[1].rank_view(slot, false)?,
         ];
-        // SAFETY: same causal input/cache spans, serialized exclusive receive slots.
-        unsafe {
-            forward::ordinary_attention(
-                cfg,
-                layer,
-                &input.batch,
-                &ranks,
-                Some((
-                    &self.exchange,
-                    &self.meet,
-                    [PairTransportAdmission::VHA, PairTransportAdmission::OUTPUT],
-                )),
-            )?;
+        let exchange = Some((&self.exchange, &self.meet, [PairTransportAdmission::VHA, PairTransportAdmission::OUTPUT]));
+        // The ordinary and deferred paths share the identical compute call.
+        if deferred {
+            let mut a = self.ranks[0].draft.as_ref().context("ERNIE deferred lead owner")?.deferred.try_borrow_mut()?;
+            let mut b = self.ranks[1].draft.as_ref().context("ERNIE deferred peer owner")?.deferred.try_borrow_mut()?;
+            unsafe { forward::attention_with_commits(cfg, layer, &input.batch, &ranks, exchange, Some(&mut [&mut a, &mut b]))?; }
+        } else {
+            unsafe { forward::ordinary_attention(cfg, layer, &input.batch, &ranks, exchange)?; }
         }
         self.fence_section()
     }
@@ -1137,6 +1162,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     }
 
     fn finish_resident(&self, slot: usize, input: &UnitInput) -> Result<Option<DeviceLogits>> {
+        self.finish_resident_at(slot, input, 0)
+    }
+    fn finish_resident_at(&self, slot: usize, input: &UnitInput, first: usize) -> Result<Option<DeviceLogits>> {
         let cfg = self.ranks[0].cfg;
         let [a, b] = &self.ranks;
         let selected = input
@@ -1154,7 +1182,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 remote_features: b.head_unit.buffer("features")?,
                 shard: [a.head_unit.buffer("logits")?, b.head_unit.buffer("logits")?],
                 full: a.head_unit.buffer("full")?,
-                transformed: a.head_unit.buffer("transformed")?,
+                transformed: view(a.head_unit.buffer("transformed")?, first * cfg.vocab * 4, selected.len() * cfg.vocab * 4)?,
             };
             // SAFETY: persistent heads, feature and output arenas, same exclusive streams.
             unsafe {
@@ -1178,6 +1206,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     }
 }
 
+mod dspark;
 mod pair_prefill;
 pub(crate) mod spark;
 pub(crate) mod startup;
@@ -1206,7 +1235,7 @@ impl Drop for PairExecutor<'_, '_> {
 
 /// Both source halves are ready on the rank stream. Interleave columns
 /// byte-for-byte for every mHC copy, then the pair fences before slot reuse.
-fn join_embedding_halves(halves: [Buffer; 2], residual: Buffer, rows: usize, stream: &Stream<'_>) -> Result<()> {
+pub(super) fn join_embedding_halves(halves: [Buffer; 2], residual: Buffer, rows: usize, stream: &Stream<'_>) -> Result<()> {
     let columns = 2048 * 2;
     ensure!((1..=4096).contains(&rows) && residual.device_id == stream.device.id
         && residual.bytes >= rows * 4 * 2 * columns
@@ -1231,6 +1260,19 @@ fn transformed_view(buffer: Buffer, rows: usize, vocab: usize, stream: &Stream<'
         && buffer.device_id == stream.device.id, "ERNIE transformed logits owner or extent differs");
     Ok(DeviceLogits { ptr: buffer.ptr.cast_const(), rows, vocab, stride: vocab,
         stream: stream.raw, greedy: None })
+}
+
+/// Recover the one admitted logits view from its contiguous member slices.
+fn joined_logits(parts: &[DeviceLogits]) -> Result<DeviceLogits> {
+    let first = *parts.first().context("ERNIE missing Spark target logits")?;
+    let mut rows = 0usize;
+    for part in parts {
+        let offset = rows.checked_mul(first.stride).and_then(|n| n.checked_mul(4)).context("ERNIE logits offset")?;
+        ensure!(part.rows > 0 && part.stream == first.stream && part.vocab == first.vocab && part.stride == first.stride
+            && part.greedy.is_none() && part.ptr == first.ptr.wrapping_byte_add(offset), "ERNIE split head view mismatch");
+        rows = rows.checked_add(part.rows).context("ERNIE combined head rows")?;
+    }
+    Ok(DeviceLogits { rows, ..first })
 }
 
 fn member_logits(

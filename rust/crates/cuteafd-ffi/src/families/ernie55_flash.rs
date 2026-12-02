@@ -1,4 +1,6 @@
 //! Ordinary ERNIE target rowwise producer bindings (not MLA-DSA).
+pub mod dspark;
+pub mod draft_head;
 use crate::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use anyhow::{Result, ensure};
 use std::ffi::c_void;

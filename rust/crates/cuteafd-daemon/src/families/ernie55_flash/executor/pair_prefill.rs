@@ -56,8 +56,8 @@ impl PairExecutor<'_, '_> {
         consume: &mut dyn FnMut(&[(usize, DeviceLogits)]) -> Result<()>,
     ) -> Result<()> {
         self.require_live()?;
-        ensure!(self.pending.is_none(), "ERNIE prefill during pending verify");
-        let waves = self.ranks[0].ordinary.len();
+        ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE prefill during pending verify");
+        let waves = if self.ranks[0].draft.is_some() { 1 } else { self.ranks[0].ordinary.len() };
         let mut submission = PrefillSubmission::new(
             placements,
             sources,
@@ -86,17 +86,17 @@ impl PairExecutor<'_, '_> {
     }
 }
 
-struct MemberResults {
+pub(super) struct MemberResults {
     members: Vec<Result<()>>,
     outer: Option<anyhow::Error>,
 }
 
 impl MemberResults {
-    fn new(count: usize) -> Self {
+    pub(super) fn new(count: usize) -> Self {
         Self { members: (0..count).map(|_| Ok(())).collect(), outer: None }
     }
 
-    fn consume(&mut self, member: usize,
+    pub(super) fn consume(&mut self, member: usize,
         callback: impl FnOnce() -> crate::shared::prefill_packing::MemberOutcome) {
         if self.outer.is_none() && self.members[member].is_ok() {
             match callback() {
@@ -106,7 +106,7 @@ impl MemberResults {
         }
     }
 
-    fn finish(self) -> Result<Vec<Result<()>>> {
+    pub(super) fn finish(self) -> Result<Vec<Result<()>>> {
         match self.outer {
             Some(error) => Err(error),
             None => Ok(self.members),
@@ -162,6 +162,7 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         let slot = self.slots.get_mut(unit.slot).context("ERNIE pair prefill slot")?;
         ensure!(slot.is_none(), "ERNIE pair prefill slot in use");
         let input = self.submission.unit_input(unit)?;
+        for rank in &self.pair.ranks { rank.draft_begin(input.tokens.len(), false)?; }
         self.pair.begin_resident(unit.slot, &input)?;
         *slot = Some(ActiveInput { index: unit.index, input, ended: false });
         Ok(())
@@ -177,7 +178,13 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
     fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
         let rows = active_input(&self.slots, unit)?.tokens.len();
         // SAFETY: both resident halves and the pair are exclusively borrowed.
-        unsafe { self.pair.ffn_resident(unit.slot, rows, layer) }
+        unsafe {
+            self.pair.ffn_resident(unit.slot, rows, layer)?;
+            if self.pair.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
+                for rank in &self.pair.ranks { rank.tap_draft(layer, rank.slot(unit.slot)?.buffer("residual")?, 0, rows)?; }
+            }
+        }
+        Ok(())
     }
 
     fn send_experts(&mut self, _: usize, _: &Unit) -> Result<Self::Ticket> {
@@ -203,6 +210,7 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         // End and Commit can be separated by other units. Retain this slot's
         // residual until its commit, then finish and consume the shared head
         // before another unit can replace its logits.
+        self.pair.commit_full_draft(&active.input.batch)?;
         let logits = self.pair.finish_resident(unit.slot, &active.input)?;
         (self.consume)(&member_logits(&active.input.heads, logits))?;
         self.submission.complete_unit(unit)?;

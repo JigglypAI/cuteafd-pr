@@ -101,6 +101,33 @@ impl<'a> Exl3Tp2Weights<'a> {
             layers: vec![catalog.routed_experts().layers + stage], geometry, row_policy, selection,
             package: package.to_owned(), max_rows, workspace_bytes, weights: Rc::new(weights) })
     }
+    /// Bind all draft stages on one rank to one serialized EXL3 execution workspace.
+    /// Each stage's immutable planes live in its admitted view of the enclosing draft arena.
+    pub(crate) fn draft_regions(device: Device<'a>, catalog: &cuteafd_loader::OfficialV41Catalog,
+        package: &Path, rank: usize, ranks: usize, regions: &[String], max_rows: usize,
+        arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>) -> Result<Self> {
+        let geometry = catalog.routed_experts().geometry()?;
+        ensure!(geometry == expert_geometry() && matches!(ranks, 1 | 2) && rank < ranks && !regions.is_empty(),
+            "draft EXL3 rank or geometry mismatch");
+        let row_policy = Exl3RowPolicy::for_geometry(geometry);
+        let selection = RtxSelectionPolicy::CanonicalDecode;
+        let shard = if ranks == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
+        validate_shard_package(package, max_rows, row_policy, selection, geometry, u64::from(geometry.intermediate) / ranks as u64)?;
+        let workspace_bytes = Exl3Tp2::workspace_bytes_for_selection(package, geometry.hidden as usize,
+            max_rows, row_policy, selection, Exl3Tp2::input_format_for(geometry))?;
+        let weights = device.own(|| {
+            let mut weights = Vec::with_capacity(regions.len());
+            for (stage, region) in regions.iter().enumerate() {
+                let layer = if ranks == 1 { ExpertLayer::Dspark { stage } } else { ExpertLayer::DsparkTp2 { stage, rank } };
+                let bytes = arena.layout().view(region).context("draft expert stage requires an admitted region")?.bytes();
+                weights.push(Exl3Weights::load_named_region(device.library, catalog, layer, bytes, arena, region)?);
+            }
+            Ok(Rc::new(weights))
+        })?;
+        Ok(Self { device, rank: rank as u8, shard, layers: (0..regions.len()).collect(), geometry, row_policy,
+            selection, package: package.to_owned(), max_rows, workspace_bytes, weights: Rc::new(weights) })
+    }
+
     /// The same resident weights admitted at another row capacity: lanes built
     /// from it select packages, workspace and output at `max_rows`.
     pub(crate) fn with_max_rows(&self, max_rows: usize) -> Result<Self> {

@@ -115,7 +115,6 @@ fn resident_bytes(checkpoint: &Checkpoint, name: &str, bytes: u64) -> Result<u64
 pub struct CoordinatorWeights {
     pub embedding: u64,
     pub target: u64,
-    pub drafter: u64,
     /// Header-derived projected KV-A row stride for this rank.
     pub mla_stride: usize,
     pub projection_scratch: usize,
@@ -140,11 +139,11 @@ pub fn tensor_charges(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, name: &
 }
 
 /// Non-expert weights of each coordinator GPU.
-pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gpus: usize, drafter: bool, rows: usize)
+pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gpus: usize, rows: usize)
     -> Result<Vec<CoordinatorWeights>> {
     let mut out = vec![CoordinatorWeights::default(); gpus];
     for (rank, slot) in out.iter_mut().enumerate() {
-        let plan = super::projections::TargetWeightPlan::read(cfg, checkpoint, rank, gpus)?;
+        let plan = super::projections::WeightPlan::target(cfg, checkpoint, rank, gpus)?;
         slot.projection_scratch = plan.projection_scratch(rows)?.map(|s| s.packed_bytes()).transpose()?.unwrap_or(0);
         // Embedding is a view of this backing, not a second device allocation.
         slot.embedding = plan.tensors.get("model.embed_tokens.weight").map_or(0, |t| t.bytes() as u64);
@@ -156,16 +155,99 @@ pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gp
         ensure!(matches!(slot.mla_stride,576|640) && strides.all(|stride| stride == slot.mla_stride),
             "ERNIE target rank has inconsistent native KV-A stride");
     }
-    if drafter {
-        for tensor in &checkpoint.tensors {
-            let name = tensor.meta.name.as_str();
-            if !name.starts_with(super::weights::MTP_PREFIX) || expert_member(name).is_some() { continue; }
-            for (slot, bytes) in out.iter_mut().zip(tensor_charges(cfg, checkpoint, name, tensor.meta.byte_length, gpus)?) {
-                slot.drafter += bytes;
-            }
-        }
-    }
     Ok(out)
+}
+
+/// One fixed eight-member proposal wave. Tap projection also serves a full SWA-128 prefill tail.
+pub const DRAFT_EXPERT_ROWS: usize = 8 * 7;
+pub const DRAFT_TAP_ROWS: usize = 128;
+pub const DRAFT_VERIFY_ROWS: usize = 8 * 8;
+pub const VERIFY_META_BYTES: usize = DRAFT_VERIFY_ROWS * 5 * 4;
+
+pub fn deferred_hca_arena(rank: usize, layers: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    ensure!(layers == 37, "ERNIE deferred compressor layer count");
+    let bytes = DRAFT_VERIFY_ROWS * 512 * 2;
+    let mut planes = Vec::with_capacity(layers * 2 + 1);
+    for ordinal in 0..layers {
+        planes.push((format!("kv.{ordinal}"), bytes));
+        planes.push((format!("gate.{ordinal}"), bytes));
+    }
+    planes.push(("accepted".into(), VERIFY_META_BYTES));
+    crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.verify.hca.rank{rank}"), planes)
+}
+
+pub const WAVE_INPUT_BYTES: usize = 56 * 4 * 2 + 8 * 12 + 8 * 4;
+
+pub fn wave_pinned(rank: usize) -> usize {
+    WAVE_INPUT_BYTES + if rank == 0 { 8 * 8 * 4 + 8 * 7 * 4 } else { 0 }
+}
+
+/// One serialized tap projection and private BF16 KV windows for all three stages.
+pub fn draft_context_arena(rank: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    let rows = DRAFT_TAP_ROWS;
+    let mut planes = vec![("taps".to_owned(), rows * 3 * 4096 * 2), ("positions".into(), rows * 4),
+        ("projection".into(), rows * 4096 * 2), ("main_x".into(), rows * 4096 * 2),
+        ("kv_projection".into(), rows * 512 * 2),
+        ("write_descriptors".into(), cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)];
+    planes.extend((0..3).map(|stage| (format!("kv.{stage}"), rows * 512 * 2)));
+    crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.dspark.context.rank{rank}"), planes)
+}
+
+pub fn draft_ring_arena(rank: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    let bytes = SLOT_CAPACITY as usize * cuteafd_ffi::V41DsparkCache::SLOT_BYTES;
+    crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.dspark.rings.rank{rank}"),
+        (0..3).map(|stage| (format!("ring.{stage}"), bytes)))
+}
+
+/// Stable eager execution planes used in sequence by the three native draft stages.
+pub fn draft_stage_arena(cfg: &Ernie55FlashConfig, rank: usize, ranks: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    ensure!(matches!(ranks, 1 | 2) && rank < ranks, "ERNIE draft stage rank");
+    let rows = DRAFT_EXPERT_ROWS;
+    let bf = |width| rows * width * 2;
+    let fp = |width| rows * width * 4;
+    let local_heads = cfg.heads / ranks;
+    let groups = cfg.o_groups / ranks;
+    let shared = cfg.moe_intermediate * cfg.shared_experts / ranks;
+    let mut planes = vec![("wave", WAVE_INPUT_BYTES), ("attention_residual", bf(4 * 4096)), ("output_residual", bf(4 * 4096)),
+        ("normalized", bf(4096)), ("post", fp(4)), ("comb", fp(16)), ("mhc_scratch", fp(64 * 25)),
+        ("q_down", bf(1024)), ("q_latent", bf(1024)), ("q_raw", bf(local_heads * 512)), ("query", bf(local_heads * 512)),
+        ("kv_projection", bf(512)), ("kv", bf(512)), ("attention", bf(local_heads * 512)),
+        ("vha_partial", fp(16 * 512)), ("mixed", bf(local_heads * 512)), ("group_in", bf(4096)),
+        ("group_out", bf(1024)), ("grouped", bf(groups * 1024)), ("gate_logits", bf(groups * 1024)),
+        ("gated", bf(groups * 1024)), ("delta", bf(4096)), ("route_ids", fp(10)),
+        ("route_weights", fp(10)), ("router_scratch", rows * 4096), ("latent", bf(2048)), ("latent_sum", fp(2048)),
+        ("latent_norm", bf(2048)), ("latent_output", bf(4096)), ("shared_output", bf(4096)),
+        ("ffn_gate", bf(shared)), ("ffn_up", bf(shared)), ("ffn_activated", bf(shared))];
+    if ranks == 2 {
+        planes.extend([("vha_sum", fp(16 * 512)), ("partial", fp(4096)), ("sum", fp(4096)), ("latent_partial", fp(2048))]);
+    }
+    crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.dspark.stages.rank{rank}"),
+        planes.into_iter().map(|(name, bytes)| (name.to_owned(), bytes)))
+}
+
+pub fn proposal_arena(rank: usize, ranks: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    let shard = cuteafd_ffi::ernie55_flash::draft_head::HeadShard::new(rank, ranks)?;
+    let hidden_bytes = DRAFT_EXPERT_ROWS * 4096 * 2;
+    let extents = [("pre_norm", hidden_bytes), ("normed", hidden_bytes), ("logits", shard.logits()),
+        ("vocabulary_workspace", cuteafd_ffi::programs::VOCABULARY_HEAD_WORKSPACE),
+        ("tiles", shard.tiles()), ("choices", shard.choices()), ("ids", shard.ids()),
+        ("peer_choices", shard.peer_choices()), ("confidence", if rank == 0 { shard.probabilities() } else { 0 })];
+    crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.dspark.head.rank{rank}"),
+        extents.into_iter().filter(|(_, bytes)| *bytes > 0).map(|(name, bytes)| (name.to_owned(), bytes)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftRank {
+    pub arena: crate::serving_capacity::WeightArenaLayout,
+    pub projection_scratch: usize,
+    pub expert_workspace: Vec<(String, u64)>,
+    pub proposal: crate::serving_capacity::WeightArenaLayout,
+    pub context: crate::serving_capacity::WeightArenaLayout,
+    pub rings: crate::serving_capacity::WeightArenaLayout,
+    pub stages: crate::serving_capacity::WeightArenaLayout,
+    pub write_descriptor_pinned: usize,
+    pub wave_pinned: usize,
+    pub deferred: crate::serving_capacity::WeightArenaLayout,
 }
 
 /// A layout request.
@@ -245,6 +327,7 @@ pub struct Fit {
     pub spark_pinned: Vec<crate::placement::planner::Allocation>,
     pub selector: Vec<crate::placement::planner::Allocation>,
     pub target_ranks: Vec<TargetRank>,
+    pub draft_ranks: Vec<DraftRank>,
     pub transport: Option<super::execution::PairTransportAdmission>,
     pub resident_experts: Vec<ResidentExpertRank>,
     pub devices: Vec<DeviceLayout>,
@@ -254,6 +337,56 @@ pub struct Fit {
 }
 
 const GIB: f64 = (1u64 << 30) as f64;
+
+/// Ready-resident opaque BLAS owners on one RTX coordinator rank. The
+/// target always borrows the fixed Lt plan; the optional drafter borrows
+/// legacy GEMM on the same execution thread/device pool. Explicit vocabulary
+/// workspaces are priced separately by their arena layouts.
+fn coordinator_blas_items(rank: u8, drafter: bool) -> Result<Vec<Item>> {
+    use crate::placement::planner::{Activation, ComponentKind, Lifetime, Location, Phase, PhaseOrder,
+        serving::{blas_components, BlasOwners}};
+    let owner = |name: &str, gemm, lt, lifetime| BlasOwners {
+        name: name.into(), process: "coordinator".into(), thread: "ernie55_flash/blas/serve".into(),
+        location: Location::coordinator(rank), gemm, lt, lifetime, activation: Activation::always(),
+    };
+    let mut owners = vec![owner("target vocabulary", false, true, Lifetime::RESIDENT)];
+    if drafter {
+        owners.push(owner("draft vocabulary", true, false,
+            Lifetime { first: Phase::DraftLoad, last: Phase::Growth }));
+    }
+    let components = blas_components("sm_120", &owners, 1, PhaseOrder::TARGET_THEN_DRAFT)?;
+    Ok(components.into_iter().filter_map(|component| match component.kind {
+        ComponentKind::Allowance(a) if a.lifetime.first == Phase::Ready =>
+            Some(Item::new(Category::Runtime, a.source, "", a.bytes, Basis::Calibrated)),
+        _ => None,
+    }).collect())
+}
+
+#[cfg(test)]
+mod blas_admission_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_target_and_optional_draft_blas_are_charged_once_per_rank() -> Result<()> {
+        use crate::placement::planner::serving::{BLAS_INITIALIZATION_OWNER, CUBLAS_HANDLE_OWNER};
+        for rank in 0..2 {
+            for drafter in [false, true] {
+                let items = coordinator_blas_items(rank, drafter)?;
+                let initialization = items.iter().filter(|item| item.group.starts_with(BLAS_INITIALIZATION_OWNER))
+                    .collect::<Vec<_>>();
+                let gemm = items.iter().filter(|item| item.group.starts_with(CUBLAS_HANDLE_OWNER))
+                    .collect::<Vec<_>>();
+                assert_eq!(initialization.len(), 1);
+                assert_eq!(initialization[0].bytes, 2 << 20);
+                assert_eq!(gemm.len(), usize::from(drafter));
+                if drafter { assert_eq!(gemm[0].bytes, 64 << 20); }
+                assert_eq!(items.len(), 1 + usize::from(drafter));
+                assert_eq!(items.iter().map(|item| item.bytes).sum::<u64>(), (2 + 64 * u64::from(drafter)) << 20);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Solve one layout, or the reason it cannot be placed.
 pub fn solve(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts: &ExpertInventory, request: &FitRequest,
@@ -280,13 +413,31 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     ensure!(routed.iter().all(|layer| experts.target.contains_key(layer)) && experts.target.len() == routed.len(),
         "checkpoint routed-expert layers {:?} differ from the configured routed layers {}..{}",
         experts.target.keys().collect::<Vec<_>>(), cfg.first_dense, cfg.layers);
-    let intermediate = cfg.moe_intermediate;
 
-    let weights = coordinator_weights(cfg, checkpoint, gpus, request.drafter, request.stage_rows)?;
+    let weights = coordinator_weights(cfg, checkpoint, gpus, request.stage_rows)?;
     let kv: Vec<KvAdmission> = (0..gpus).map(|gpu| KvAdmission::new(cfg, gpu, gpus, request.drafter, request.formats)).collect();
     let mut devices = Vec::new();
     let mut target_ranks = Vec::with_capacity(gpus);
-    let transport = (gpus == 2).then(|| super::execution::PairTransportAdmission::new(request.stage_rows,
+    let mut draft_ranks = Vec::new();
+    if request.drafter {
+        let catalog = input.expert_catalog()?;
+        let exl3 = catalog.exl3().context("ERNIE dSpark needs RTX-resident EXL3 experts")?;
+        let expert_workspace = crate::placement::rtx_onboard::exl3_workspace(catalog, manifest,
+            DRAFT_EXPERT_ROWS as u64, gpus)?;
+        for rank in 0..gpus {
+            let plan = super::projections::WeightPlan::draft(cfg, checkpoint, rank, gpus, exl3)?;
+            let projection_scratch = plan.projection_scratch(DRAFT_TAP_ROWS)?
+                .map(|scratch| scratch.packed_bytes()).transpose()?.unwrap_or(0);
+            let rings = draft_ring_arena(rank)?;
+            ensure!(rings.bytes() as u64 == SLOT_CAPACITY * kv[rank].dspark_ring_bytes(), "ERNIE draft ring format differs from FP8 admission");
+            draft_ranks.push(DraftRank { context: draft_context_arena(rank)?, rings, stages: draft_stage_arena(cfg, rank, gpus)?,
+                deferred: deferred_hca_arena(rank, cfg.hca_layers().len())?,
+                write_descriptor_pinned: cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, wave_pinned: wave_pinned(rank), arena: plan.arena, projection_scratch, proposal: proposal_arena(rank, gpus)?,
+                expert_workspace: expert_workspace.clone() });
+        }
+    }
+    let transport = (gpus == 2).then(|| super::execution::PairTransportAdmission::new(
+        if request.drafter { request.stage_rows.max(DRAFT_EXPERT_ROWS) } else {request.stage_rows},
         request.decode_rows as usize, crate::serving_capacity::peer_wait_diagnostics())).transpose()?;
     use crate::placement::planner::{Lifetime, Location, serving::SelectorOwners};
     let selector = request.device_sampling.map(|device_sampling| SelectorOwners {
@@ -303,11 +454,6 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     for gpu in 0..gpus {
         let arch = crate::placement::ArchContext::coordinator(request.gpu_bytes[gpu], None);
         let w = weights[gpu];
-        let draft_experts: u64 = if !request.drafter { 0 } else if gpus == 1 {
-            experts.draft_bytes()
-        } else {
-            experts.draft.values().map(|l| l.rank_bytes(intermediate / 2, intermediate)).sum::<Result<u64>>()?
-        };
         let context = usize::try_from(if request.pool.context.required() == 0 {
             request.pool.context.maximum
         } else { request.pool.context.required() })?;
@@ -316,7 +462,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         let ordinary = (work.ordinary as u64).checked_mul(work.ordinary_slots as u64)
             .context("ERNIE ordinary slot extent overflow")?;
         let target_cache = super::execution::TargetCacheGeometry::new(cfg, gpu, gpus,
-            1, SLOT_CAPACITY as usize, request.prefix_mark_slots, request.formats)?;
+            1, SLOT_CAPACITY as usize, request.prefix_mark_slots, request.drafter, request.formats)?;
         target_ranks.push(TargetRank {
             static_weights: usize::try_from(w.target.checked_add(w.embedding).context("ERNIE target arena extent")?)?,
             context, cache: target_cache, workspace: work,
@@ -324,14 +470,12 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         let mut items = vec![
             Item::new(Category::Embedding, "embedding", "bf16", w.embedding, Basis::Exact),
             Item::new(Category::Weights, "target core", checkpoint.core_view().name(), w.target, Basis::Exact),
-            Item::new(Category::Drafter, "dSpark drafter core", checkpoint.core_view().name(), w.drafter, Basis::Exact),
-            Item::new(Category::Drafter, "dSpark drafter experts", "exl3-k45-mul1", draft_experts, Basis::Exact),
             Item::new(Category::Kv, "HCA SWA-128 rings", "584 B records", SLOT_CAPACITY * kv[gpu].swa_ring_bytes(), Basis::Formula),
             Item::new(Category::Kv, "HCA compressor pending planes", "f32", SLOT_CAPACITY * kv[gpu].pending_bytes(), Basis::Formula),
             Item::new(Category::Kv, "HCA SWA unit staging", "584 B records", target_cache.swa_stage_bytes(request.stage_rows), Basis::Formula),
             Item::new(Category::Kv, "exact prefix marks", "SWA + both pending planes", target_cache.snapshot_bytes(), Basis::Formula),
-            Item::new(Category::Kv, "dSpark context rings", request.formats.draft.label(), SLOT_CAPACITY * kv[gpu].dspark_ring_bytes(), Basis::Formula),
-            Item::new(Category::Runtime, "CUDA context + cuBLAS", "", arch.context_bytes + arch.cublas_bytes, Basis::Calibrated),
+            Item::new(Category::Drafter, "dSpark context rings", request.formats.draft.label(), SLOT_CAPACITY * kv[gpu].dspark_ring_bytes(), Basis::Formula),
+            Item::new(Category::Runtime, "CUDA context", "", arch.context_bytes, Basis::Calibrated),
             Item::new(Category::Workspace, "target section workspace", "serialized MLA/HCA/FFN + metadata", work.attention as u64, Basis::Exact),
             Item::new(Category::Workspace, "target phase tables", "plain MLA + target YaRN", work.phases as u64, Basis::Exact),
             Item::new(Category::Workspace, "target selected head rows", "rank-local packed features and logits", work.head as u64, Basis::Exact),
@@ -341,6 +485,29 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
             Item::new(Category::Runtime, "decode graphs (estimate)", "", DECODE_GRAPH_BYTES, Basis::Estimated)
                 .with_lifetime(ItemLifetime::PostReadyReserve),
         ];
+        items.extend(coordinator_blas_items(u8::try_from(gpu)?, request.drafter)?);
+        if let Some(draft) = draft_ranks.get(gpu) {
+            items.push(Item::new(Category::Drafter, "dSpark weight arena", "packed dense and K4 expert stages",
+                draft.arena.bytes() as u64, Basis::Exact));
+            if target_cache.marks > 0 {
+                items.push(Item::new(Category::Drafter, "dSpark prefix marks", "three physical rings and cursor image",
+                    target_cache.marks as u64 * target_cache.draft_mark_bytes(), Basis::Exact));
+            }
+            items.push(Item::new(Category::Workspace, "deferred HCA verify", "per-layer BF16 KV/gate and accepted metadata",
+                draft.deferred.bytes() as u64, Basis::Exact));
+            items.push(Item::new(Category::Drafter, "dSpark stage workspace", "rank-local HCA, mHC, latent MoE",
+                draft.stages.bytes() as u64, Basis::Exact));
+            items.push(Item::new(Category::Drafter, "dSpark tap and KV staging", "three committed target taps and three private stage windows",
+                draft.context.bytes() as u64, Basis::Exact));
+            items.push(Item::new(Category::Drafter, "dSpark proposal head", "packed fixed-wave features, logits and selection",
+                draft.proposal.bytes() as u64, Basis::Exact));
+            items.push(Item::new(Category::Drafter, "dSpark projection scratch", "SWA-128 tap or proposal",
+                draft.projection_scratch as u64, Basis::Exact));
+            for (name, bytes) in &draft.expert_workspace {
+                items.push(Item::new(Category::Workspace, format!("dSpark EXL3 {name}"),
+                    "dedicated draft execution workspace", *bytes, Basis::Exact));
+            }
+        }
         // The endpoint and receive envelope belong to coordinator rank 0.
         if let (Some(spark), 0) = (&spark, gpu) {
             let link = spark.link()?;
@@ -392,6 +559,8 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     // Onboarding reserves the pool the layout is sized for: an explicit pool, else the target.
     let sized = policy(memory(&fixed))?;
     let target = sized.requested().unwrap_or(sized.target());
+    // Resident TP2 always onboards every routed layer. Auto selection in
+    // the other arm is exclusively for the mandatory single RTX + Sparks.
     let onboarded = if ranks == 0 { routed.len() } else {
         match request.onboard {
             Onboard::Layers(n) => {
@@ -512,5 +681,5 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         }
         ensure!(!spark_pinned.is_empty(), "missing ERNIE pinned candidate");
     }
-    Ok(Fit { spark, spark_pinned, selector, target_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
+    Ok(Fit { spark, spark_pinned, selector, target_ranks, draft_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
 }

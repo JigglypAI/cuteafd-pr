@@ -82,6 +82,11 @@ fn tensor_roles_follow_the_reference_contract() {
     assert_eq!(weights::share(&cfg, "model.embed_tokens.weight", 2), Share::Split);
     assert_eq!(weights::core_split("model.embed_tokens"), crate::formats::trellis_core::CoreSplit::Input);
     assert_eq!(weights::share(&cfg, "lm_head.weight", 2), Share::Split);
+    assert_eq!(weights::share(&cfg, "model.mtp.markov_head.markov_w1.weight", 2), Share::Replicated);
+    assert_eq!(weights::share(&cfg, "model.mtp.markov_head.markov_w2.weight", 2), Share::Split);
+    for leaf in ["vha_postmix_U", "vha_postmix_V", "core_attention.attn_sink"] {
+        assert_eq!(weights::share(&cfg, &format!("model.mtp.0.self_attn.{leaf}"), 2), Share::Split);
+    }
     assert_eq!(weights::share(&cfg, "lm_head.weight", 1), Share::Owner(0));
 }
 
@@ -383,14 +388,84 @@ fn installed_ernie55_refuses_unplanned_layouts() {
 
 #[test]
 #[ignore = "requires the installed ERNIE MC snapshot (headers only)"]
-fn installed_target_catalog_selects_native_exl3_owners() -> Result<()> {
+fn installed_ernie55_catalog_selects_native_exl3_owners() -> Result<()> {
     for core in VIEWS {
         let view = CheckpointView::select(&snapshot(), core)?;
         let catalog = crate::read_expert_catalog_view(&view)?;
         assert_eq!(catalog.routed_experts().geometry()?, cuteafd_core::ExpertGeometry::ERNIE55_FLASH, "{core:?}");
         let manifest = catalog.exl3().expect("native EXL3 catalog");
         assert_eq!(manifest.package_name("ernie55f"), "exl3-ernie55f-k45-mul1");
-        assert_eq!(catalog.routed_experts().draft_stages, 0);
+        assert_eq!((manifest.experts.draft_stages, manifest.experts.draft_experts), (3, 512));
+        for stage in 0..3 {
+            let key = crate::V41Exl3Layer::Dspark(stage);
+            let pair = manifest.resident_arena_bytes_all_ranks(key, 2, false)?;
+            assert_eq!(pair.len(), 2);
+            assert!(pair[0] > 0 && pair[0] == pair[1]);
+            for leaf in ["w1", "w3", "w2"] {
+                let projection = &manifest.projections[&format!("model.mtp.{stage}.block_sparse_moe.experts.511.{leaf}")];
+                assert_eq!(projection.bits, 4);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "reads installed selected checkpoint headers and the measured RTX expert package"]
+fn installed_ernie55_draft_arena_and_workspace_owners() -> Result<()> {
+    use crate::families::ernie55_flash::projections::WeightPlan;
+    for view in VIEWS {
+        let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot(), view)?)?;
+        let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
+        let input = testing::BudgetedPlanInput::from_checkpoint(checkpoint);
+        let exl3 = input.expert_catalog()?.exl3().ok_or_else(|| anyhow::anyhow!("missing draft EXL3"))?;
+        for (ranks, sparks) in [(1, 2), (2, 0)] {
+            let mut options = testing::SimCluster::rtx_pro(ranks, sparks).host_gib(256, 256).plan_options();
+            let layout = options.layout.as_mut().unwrap();
+            layout.native_mtp_layers = 3;
+            layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
+            layout.host_cache_bytes = Some(0);
+            if ranks == 1 { layout.onboard = Some(crate::placement::OnboardSetting::Layers(0)); }
+            let report = input.plan(&options)?;
+            let solved = report.memory_layout.as_ref().ok_or_else(|| anyhow::anyhow!("draft layout"))?;
+            assert_eq!(report.onboard_layers, Some(if ranks == 1 { 0 } else { cfg.routed_layers().len() }),
+                "{view} TP{ranks} placement: {:?}", solved.notes);
+            for rank in 0..ranks {
+                let plan = WeightPlan::draft(&cfg, input.checkpoint(), rank, ranks, exl3)?;
+                let lookup = plan.markov_lookup_source.as_ref().unwrap();
+                assert_eq!(lookup.rows, 0..256);
+                assert_eq!(lookup.cols, 0..201216 * 2);
+                assert_eq!(plan.arena.view("model.mtp.markov_head.lookup").unwrap().bytes(), lookup.bytes());
+                assert_eq!(plan.tensors["model.mtp.markov_head.markov_w2.weight"].rows,
+                    rank * cfg.vocab / ranks..(rank + 1) * cfg.vocab / ranks);
+                assert_eq!(plan.mhc_scales.len(), 6);
+                let mut expert_end = 0;
+                for stage in 0..3 {
+                    let region = plan.arena.view(&format!("expert.{stage}")).unwrap();
+                    assert_eq!(region.offset(), expert_end);
+                    assert_eq!(region.bytes() as u64,
+                        exl3.resident_arena_bytes(crate::V41Exl3Layer::Dspark(stage), ranks, rank, false)?);
+                    expert_end += region.bytes();
+                }
+                let items = &solved.devices[rank].items;
+                let stages = crate::families::ernie55_flash::fit::draft_stage_arena(&cfg, rank, ranks)?;
+                assert_eq!(stages.view("query").unwrap().bytes(), 56 * 64 / ranks * 512 * 2);
+                assert_eq!(stages.view("ffn_gate").unwrap().bytes(), 56 * plan.linears["model.mtp.0.block_sparse_moe.shared_experts.w1"].shape[0] * 2);
+                assert_eq!(stages.view("latent_partial").is_some(), ranks == 2);
+                assert_eq!(items.iter().find(|i| i.group == "dSpark stage workspace").unwrap().bytes, stages.bytes() as u64);
+                let head = crate::families::ernie55_flash::fit::proposal_arena(rank, ranks)?;
+                assert_eq!(head.view("logits").unwrap().bytes(), 56 * 201216 / ranks * 4);
+                assert_eq!(head.view("confidence").is_some(), rank == 0);
+                assert_eq!(head.view("peer_choices").is_some(), ranks == 2 && rank == 0);
+                assert_eq!(items.iter().find(|i| i.group == "dSpark proposal head").unwrap().bytes, head.bytes() as u64);
+                let arena = items.iter().find(|i| i.group == "dSpark weight arena").unwrap().bytes;
+                assert_eq!(arena, plan.arena.bytes() as u64);
+                let workspace = items.iter().filter(|i| i.group.starts_with("dSpark EXL3 ")).map(|i| i.bytes).sum::<u64>();
+                assert!(workspace > 0);
+                assert_eq!(items.iter().any(|i| i.group == "dSpark projection scratch"), view.compact());
+                eprintln!("{view} TP{ranks} rank {rank}: draft arena {arena} expert regions {expert_end} expert workspace {workspace}");
+            }
+        }
     }
     Ok(())
 }
@@ -398,13 +473,13 @@ fn installed_target_catalog_selects_native_exl3_owners() -> Result<()> {
 #[test]
 #[ignore = "reads installed selected checkpoint headers only"]
 fn installed_target_projection_arenas_follow_all_four_views() -> Result<()> {
-    use crate::families::ernie55_flash::projections::{TargetWeightPlan, LinearStorage};
+    use crate::families::ernie55_flash::projections::{WeightPlan, LinearStorage};
     for view in VIEWS {
         let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot(), view)?)?;
         let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
         for ranks in [1,2] {
             for rank in 0..ranks {
-                let plan = TargetWeightPlan::read(&cfg,&checkpoint,rank,ranks)?;
+                let plan = WeightPlan::target(&cfg,&checkpoint,rank,ranks)?;
                 let groups = (0..8).filter(|g| g*ranks/8 == rank).collect::<Vec<_>>();
                 for g in 0..8 {
                     let stem = format!("model.layers.0.self_attn.linear_o_group_proj.groups.{g}");
@@ -436,7 +511,7 @@ fn installed_target_projection_arenas_follow_all_four_views() -> Result<()> {
                 assert_eq!(plan.mhc_scales.len(), 86);
                 let scales=&plan.mhc_scales["model.layers.0.self_attention_hyper_connection.scale"];
                 assert!(scales.iter().zip(["alpha_pre","alpha_post","alpha_res"]).all(|(t,s)| t.source.ends_with(s)&&t.bytes()==4));
-                let charges=crate::families::ernie55_flash::fit::coordinator_weights(&cfg,&checkpoint,ranks,false,4096)?;
+                let charges=crate::families::ernie55_flash::fit::coordinator_weights(&cfg,&checkpoint,ranks,4096)?;
                 assert_eq!(charges[rank].target+charges[rank].embedding,plan.arena.bytes() as u64);
                 let embedding = &plan.tensors["model.embed_tokens.weight"];
                 let columns = cfg.hidden * 2 / ranks;

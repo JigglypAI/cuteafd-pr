@@ -102,9 +102,9 @@ def flash_native_bf16_shapes():
 
 def append_ernie55_native_projections(work):
     """Share the coordinator BF16/block-FP8 ABIs with the selected core views."""
-    from export_b12x_dense_trellis_k6_aot import ERNIE55F_SHAPES
+    from export_b12x_dense_trellis_k6_aot import ERNIE55F_TARGET_SHAPES
     existing = {(family, suffix): i for i, (family, suffix, *_) in enumerate(work)}
-    for _, k, n, side in ERNIE55F_SHAPES:
+    for _, k, n, side in ERNIE55F_TARGET_SHAPES:
         output = "f32" if side == 2 else "bf16"
         logical_n = 576 if n == 640 else n
         suffix = f"k{k}_n{logical_n}" + ("_f32" if side == 2 else "")
@@ -126,6 +126,18 @@ def append_ernie55_native_projections(work):
                 existing[key] = len(work)
                 work.append((*key, "attention_projection", {"max_rows": capacity},
                              functools.partial(compile_native_attention_projection, n, k, capacity, output)))
+    # Original and fp8-compact keep the dSpark three-tap concatenation in
+    # BF16. The selected draft arena owns [4096,12288] on each RTX, not a
+    # target FP8 conversion or an input-split partial. Draft tap units are 128
+    # rows (ernie55_flash::fit::DRAFT_TAP_ROWS).
+    key = ("draft_bf16", "k12288_n4096")
+    if key not in existing:
+        work.append((*key, "bf16_projection", {"max_rows": 128},
+                     functools.partial(compile_draft_bf16_projection, 12288, 4096, "bf16")))
+    else:
+        i = existing[key]
+        family, suffix, op, params, factory = work[i]
+        work[i] = (family, suffix, op, {**params, "max_rows": max(128, params["max_rows"])}, factory)
 
 
 def native_attention_shapes():

@@ -56,7 +56,7 @@ impl Drop for InFlight<'_, '_> {
 }
 
 pub(crate) struct SparkExecutor<'w, 'a> {
-    rank: RankExecutor<'w, 'a>,
+    pub(super) rank: RankExecutor<'w, 'a>,
     local: Option<Exl3Tp2<'a>>,
     link: DeviceOwner<'a, SparkLink<'a>>,
     add: cuteafd_ffi::F32Add<'a>,
@@ -64,6 +64,7 @@ pub(crate) struct SparkExecutor<'w, 'a> {
     cancellation: SparkCancellation,
     released: bool,
     pending: Option<PendingOrdinaryDecode>,
+    speculative: Option<super::super::request::SpecVerify>,
 }
 
 impl<'w, 'a> SparkExecutor<'w, 'a> {
@@ -78,11 +79,38 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         }
         let add = device.run(|| device.library.f32_add())?;
         let cancellation = SparkCancellation::new(link.exchange()?.cancellation()?);
-        Ok(Self { rank, local, link, add, sequence: 0, cancellation, released: false, pending: None })
+        Ok(Self { rank, local, link, add, sequence: 0, cancellation, released: false, pending: None, speculative: None })
+    }
+
+    pub(super) fn propose_draft(&mut self, sequences: &mut [crate::shared::qwen::scheduler::DraftSeq<'_,
+        super::super::cache::Placement, super::dspark::Request>], timing: &mut crate::shared::qwen::scheduler::DraftTiming)
+        -> Result<Vec<Vec<u32>>> {
+        self.healthy()?;
+        ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE Spark propose during target verify");
+        let phase = self.rank.phases.mla.buffer;
+        let lane = self.rank.draft.as_mut().context("missing ERNIE Spark target drafter")?;
+        let ctx = lane.context.try_borrow()?;
+        let mut abort = || self.cancellation.cancel();
+        let result = super::dspark::propose(sequences, timing, phase.bytes / 256, |members| unsafe {
+            super::super::wave::one(&mut lane.weights, &self.rank.forward, &ctx, phase, &self.rank.stream, members, &mut abort)
+        });
+        drop(ctx);
+        self.finish(result)
     }
 
     fn healthy(&self) -> Result<()> {
         self.cancellation.check()
+    }
+
+    pub(super) fn cancel_verify(&mut self) -> Result<()> {
+        self.healthy()?;
+        self.pending = None;
+        if self.speculative.take().is_some() {
+            let lane = self.rank.draft.as_ref().context("ERNIE missing cancelled draft owner")?;
+            lane.deferred.try_borrow_mut()?.cancel()?;
+            lane.context.try_borrow_mut()?.cancel_staging()?;
+        }
+        self.rank.stream.drain()
     }
 
     /// Terminal teardown cannot reconnect an abandoned exchange. Mark the
@@ -91,6 +119,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         if self.released { return Ok(()); }
         self.cancellation.cancel();
         self.pending = None;
+        self.speculative = None;
         let device = self.link.device;
         device.run(|| self.link.terminal_quiesce())?;
         self.rank.stream.drain()?;
@@ -121,21 +150,26 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
     /// pass drains, and retires its placement on error.
     unsafe fn unit(&mut self, input: &UnitInput, kind: ExpertV2SourceKind,
         consume: &mut dyn FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {
+        unsafe { self.unit_mode(input, kind, None, consume) }
+    }
+
+    unsafe fn unit_mode(&mut self, input: &UnitInput, kind: ExpertV2SourceKind, first: Option<usize>,
+        consume: &mut dyn FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {
         self.healthy()?;
         let device = self.rank.stream.device;
         let _scope = device.enter()?;
+        if first.is_none() { self.rank.draft_begin(input.tokens.len(), false)?; }
         let mut active = self.rank.begin(input)?;
         let mut pass = InFlight { link: &mut self.link, cancellation: &self.cancellation, complete: false };
         let work = (|| -> Result<()> {
             while let Some(stage) = active.next() {
                 match stage {
-                    Stage::Attention(layer) => unsafe { active.attention(layer)? },
+                    Stage::Attention(layer) => unsafe { active.attention_mode(layer, first.is_some())? },
                     Stage::Dense(layer) => active.dense(layer)?,
                     Stage::Route(layer) => {
                         if let Some(local) = self.local.as_mut().filter(|lane| lane.layers().contains(&layer)) {
                             active.local_routed(layer, local)?;
-                            continue;
-                        }
+                        } else {
                         let route = active.route(layer)?;
                         let scratch = active.owner.section.ordinary_compute("latent_partial")
                             .unwrap_or_else(|| active.b("latent_partial"))?;
@@ -166,10 +200,24 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                             exchange.land_sum_f32(ticket, route.sum, scratch, &self.add, stream)?;
                             active.land(layer)?;
                         }
+                        }
                     }
                     Stage::Land(layer) => anyhow::bail!("ERNIE Spark layer {layer} lacks a producer"),
-                    Stage::Head => active.head()?,
+                    Stage::Head => active.head_at(first.unwrap_or(0))?,
                 }
+                if let Stage::Dense(layer) | Stage::Route(layer) = stage {
+                    if active.owner.draft.is_some() && (40..=42).contains(&layer) {
+                        unsafe { active.owner.tap_draft(layer, active.residual()?, first.unwrap_or(0), active.rows())?; }
+                    }
+                }
+            }
+            if let Some(lane) = active.owner.draft.as_ref().filter(|_| first.is_none()) {
+                let spans = super::dspark::full_spans(&input.batch)?;
+                unsafe { active.owner.project_draft()?; }
+                let mut ctx = lane.context.try_borrow_mut()?;
+                let write = ctx.prepare(&spans)?;
+                self.cancellation.check()?;
+                write.publish()?;
             }
             let members = active.complete_members()?;
             self.cancellation.check()?;
@@ -190,7 +238,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         mut consume: impl FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {
         let result = (|| {
             self.healthy()?;
-            ensure!(self.pending.is_none(), "ERNIE prefill during pending verify");
+            ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE prefill during pending verify");
             let mut submission = PrefillSubmission::new(placements, sources, logit_rows, units,
                 1, self.rank.batch_limits(), pool)?;
             for unit in units {
@@ -207,7 +255,10 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
 
     pub fn prefix(&self) -> Result<TargetPrefix<'a>> {
         self.healthy()?;
-        TargetPrefix::for_spark(self.rank.cache(), self.cancellation.clone())
+        match &self.rank.draft {
+            None => TargetPrefix::for_spark(self.rank.cache(), self.cancellation.clone()),
+            Some(lane) => TargetPrefix::with_draft(vec![self.rank.cache()], lane.view, vec![lane.context.clone()], Some(self.cancellation.clone())),
+        }
     }
 
     /// # Safety
@@ -216,7 +267,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         pool: &RefPagePool, mut consume: impl FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {
         let result = (|| {
             self.healthy()?;
-            ensure!(self.pending.is_none(), "ERNIE verify already pending");
+            ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE verify already pending");
             let pass = DecodeAppend::new_verify(sequences, self.rank.batch_limits(), pool)?;
             unsafe { self.unit(&pass.input, ExpertV2SourceKind::Decode, &mut consume)?; }
             self.pending = Some(pass.finish_verify(|| { self.rank.stream.drain()?; self.healthy() })?);
@@ -231,6 +282,47 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             self.rank.stream.drain()?;
             self.healthy()?;
             self.pending.take().context("ERNIE Spark accept without verify")?.accept(verified)
+        })();
+        self.finish(result)
+    }
+
+    pub(super) unsafe fn verify_draft(&mut self, seq: &mut [(&mut super::super::cache::Placement, &[u32])],
+        pool: &RefPagePool) -> Result<DeviceLogits> {
+        let result = (|| {
+            self.healthy()?;
+            ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE Spark verify already pending");
+            let pass = super::super::request::SpecVerify::new(seq, self.rank.batch_limits(), pool)?;
+            self.rank.draft_begin(pass.rows(), true)?;
+            for wave in pass.waves()? {
+                self.rank.draft.as_ref().context("ERNIE missing Spark coordinator draft")?.deferred.try_borrow_mut()?
+                    .start_wave(wave.first,wave.input.tokens.len())?;
+                unsafe { self.unit_mode(&wave.input, ExpertV2SourceKind::Decode, Some(wave.first), &mut |_,_| Ok(()))?; }
+            }
+            unsafe { self.rank.project_draft()?; }
+            self.rank.stream.drain()?;
+            self.healthy()?;
+            let logits = super::transformed_view(self.rank.head_unit.buffer("transformed")?, pass.rows(), self.rank.cfg.vocab, &self.rank.stream)?;
+            self.speculative = Some(pass);
+            Ok(logits)
+        })();
+        self.finish(result)
+    }
+
+    pub(super) fn accept_draft<H>(&mut self, verified: &mut [crate::shared::qwen::scheduler::Verified<'_,
+        super::super::cache::Placement, super::dspark::Request,H>]) -> Result<()> {
+        let result = (|| {
+            let pass = self.speculative.take().context("ERNIE Spark missing deferred receipt")?;
+            let lane = self.rank.draft.as_ref().context("ERNIE missing Spark coordinator draft")?;
+            pass.accept(verified, |accepted, windows| {
+                let mut ctx = lane.context.try_borrow_mut()?;
+                let write = ctx.prepare(windows)?;
+                let mut buffer = lane.deferred.try_borrow_mut()?;
+                unsafe { super::super::deferred::accept(&mut [(&mut buffer,&self.rank.forward,&self.rank.cache)], accepted, || self.healthy())?; }
+                write.publish()?;
+                self.healthy()
+            })?;
+            for v in verified { if let Some((_,next)) = v.kept { v.seq.advanced(v.placement.state_len,Some(next)); } }
+            Ok(())
         })();
         self.finish(result)
     }
@@ -258,7 +350,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         pool: &RefPagePool, mut consume: impl FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {
         let result = (|| {
             self.healthy()?;
-            ensure!(self.pending.is_none(), "ERNIE score during pending verify");
+            ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE score during pending verify");
             let pass = DecodeAppend::new_score(sequences, self.rank.batch_limits(), pool)?;
             unsafe { self.unit(&pass.input, ExpertV2SourceKind::Decode, &mut consume)?; }
             pass.publish_score(sequences, || { self.rank.stream.drain()?; self.healthy() })

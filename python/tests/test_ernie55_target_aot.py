@@ -26,8 +26,8 @@ def test_target_dense_inventory_is_native_mul1(monkeypatch):
     rows = dense["row_policies"](("ernie55f",))
     keys = {(p["input_features"], p["output_features"], p["sharded_side"], p.get("bits", 6)) for p in rows}
     expected = {item[1:4] for item in dense["ERNIE55F_SHAPES"]}
-    assert len(expected) == 17
-    assert len(keys) == len(rows) == 34
+    assert len(expected) == 18
+    assert len(keys) == len(rows) == 36
     assert keys == {(*shape, bits) for shape in expected for bits in (6, 8)}
     assert all(p["codebook"] == "mul1" for p in rows)
     assert all(k % 128 == n % 128 == 0 for k, n, _, _ in keys)
@@ -36,7 +36,7 @@ def test_target_dense_inventory_is_native_mul1(monkeypatch):
     assert (4096, 1024, 1) in expected  # each independent HCA output group
     assert (4096, 8192, 1) not in expected  # not one widened group
     assert (4096, 4096, 2) in expected  # input-sharded HCA output
-    assert all("draft" not in p["shape"] for p in rows)
+    assert (12288, 4096, 1) in expected  # three dSpark taps, projected on each RTX
     assert all(len(f"dense_trellis_k6_{p[member]}") < 64 for p in rows
                for member in ("native_program", "native_input", "output_program", "fused_program") if member in p)
     combined = dense["row_policies"](("kimik3", "glm", "glmf", "step5", "muse", "ml4",
@@ -66,7 +66,7 @@ def test_target_shapes_follow_published_storage(monkeypatch):
         metadata = json.loads((snapshot / f"quantize_config.k{bits}.json").read_text())["tensor_storage"]
         actual = set()
         for name, spec in metadata.items():
-            if not name.startswith("model.layers.") or ".experts." in name:
+            if not name.startswith(("model.layers.", "model.mtp.")) or ".experts." in name:
                 continue
             assert spec["bits_per_weight"] == bits
             assert spec["mul1_multiplier"] == 2212286765
@@ -230,8 +230,14 @@ def test_ordinary_native_projection_export_requirements(monkeypatch):
     exporter["append_ernie55_native_projections"](work)
     by_name = {(family, suffix): params for family, suffix, _, params, _ in work}
     assert len(by_name) == len(work)
-    shapes = {item[1:4] for item in dense["ERNIE55F_SHAPES"]}
-    assert len(by_name) == 3 * len(shapes)
+    shapes = {item[1:4] for item in dense["ERNIE55F_TARGET_SHAPES"]}
+    assert (12288, 4096) in exporter["flash_native_bf16_shapes"]()
+    assert ("native_attention", "n4096_k12288_m64") not in by_name
+    assert ("native_attention", "n4096_k12288_m4096") not in by_name
+    assert by_name[("draft_bf16", "k12288_n4096")]["max_rows"] == 128
+    feature = [entry for entry in work if entry[:2] == ("draft_bf16", "k12288_n4096")]
+    assert len(feature) == 1 and feature[0][4].args == (12288, 4096, "bf16")
+    assert len(by_name) == 3 * len(shapes) + 1
     for k, n, side in shapes:
         suffix = "_f32" if side == 2 else ""
         assert by_name[("draft_bf16", f"k{k}_n{576 if n == 640 else n}{suffix}")]["max_rows"] == 4096
@@ -240,3 +246,16 @@ def test_ordinary_native_projection_export_requirements(monkeypatch):
     assert work[0][4] is factory  # capacity upgrade preserves its shared implementation
     assert ("draft_bf16", "k4096_n640") not in by_name
     assert ("native_attention", "n576_k4096_m64") not in by_name
+
+
+def test_ernie55_draft_feature_projection_reuses_shared_capacity(monkeypatch):
+    dense_inventory(monkeypatch)
+    exporter = runpy.run_path(str(AOT / "export_b12x_dsv4_aot.py"))
+    factory = exporter["compile_draft_bf16_projection"]
+    for capacity in (64, 4096):
+        work = [("draft_bf16", "k12288_n4096", "bf16_projection", {"max_rows": capacity}, factory)]
+        exporter["append_ernie55_native_projections"](work)
+        exporter["append_ernie55_native_projections"](work)
+        feature = [entry for entry in work if entry[:2] == ("draft_bf16", "k12288_n4096")]
+        assert len(feature) == 1 and feature[0][3]["max_rows"] == max(128, capacity)
+        assert feature[0][4] is factory

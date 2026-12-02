@@ -11,13 +11,13 @@ const WINDOW: usize = 128;
 
 pub(crate) fn prefix_layout(ranks: &[TargetCacheGeometry]) -> Result<FamilyLayout> {
     let first = ranks.first().context("ERNIE prefix needs a coordinator")?;
-    ensure!(ranks.iter().all(|r| r.pages == first.pages && r.slots == first.slots && r.marks == first.marks),
+    ensure!(ranks.iter().all(|r| r.pages == first.pages && r.slots == first.slots && r.marks == first.marks && r.kv.dspark_stages == first.kv.dspark_stages),
         "ERNIE prefix geometry differs across coordinator ranks");
     Ok(FamilyLayout {
         page_rows: HCA_SOURCE_PAGE, pages: first.pages,
         page_bytes: ranks.iter().map(|r| r.page_bytes() as usize).sum(),
         mark_bytes: ranks.iter().map(|r| r.mark_bytes() as usize).sum(),
-        draft_bytes: 0, draft_page_bytes: 0,
+        draft_bytes: ranks.iter().map(|r| r.draft_mark_bytes() as usize).sum(), draft_page_bytes: 0,
         rule: ReuseRule::EXACT, mark_store: MarkStore::Arena,
         page_owners: PageOwners::Uniform,
     })
@@ -91,6 +91,25 @@ impl HcaBatch {
             Ok(Span { slot: p.slot, start: p.len, rows: tokens.len(), pages: &p.units })
         }).collect::<Result<Vec<_>>>()?;
         Self::new(&spans, state_slots, table_stride)
+    }
+
+    /// Crop complete request spans to an at-most-eight-member native wave.
+    /// Compressor source rows and sequence numbers are local to the launch;
+    /// transient SWA indices stay relative to the **whole** 64-row transaction.
+    pub(super) fn verify_wave(&self, members: std::ops::Range<usize>, rows: std::ops::Range<usize>) -> Result<Self> {
+        ensure!(!members.is_empty() && members.len() <= 8 && !rows.is_empty() && rows.end <= self.positions.len()
+            && self.positions.len() <= 64 && self.swa_commit.len() == self.positions.len()
+            && self.sequence_ids[rows.start] == members.start as i32 && self.sequence_ids[rows.end - 1] == members.end as i32 - 1
+            && self.compressor[rows.start][2] == rows.start as i32 && self.compressor[rows.end - 1][3] == rows.end as i32,
+            "ERNIE deferred physical wave span");
+        let tables = members.start * self.table_stride..members.end * self.table_stride;
+        Ok(Self { positions: self.positions[rows.clone()].to_vec(),
+            sequence_ids: self.sequence_ids[rows.clone()].iter().map(|seq| seq - members.start as i32).collect(),
+            compressed_pages: self.compressed_pages.get(tables).context("ERNIE verify wave page table")?.to_vec(),
+            table_stride: self.table_stride,
+            compressor: self.compressor[rows.clone()].iter().map(|r| [r[0], r[1], r[2]-rows.start as i32, r[3]-rows.start as i32, r[4]]).collect(),
+            swa_write_slots: self.swa_write_slots[rows.clone()].to_vec(),
+            swa_read_slots: self.swa_read_slots[rows.clone()].to_vec(), swa_commit: self.swa_commit[rows].to_vec() })
     }
 
     fn check_pages(units: &[u32], start: usize, rows: usize,
@@ -227,6 +246,33 @@ mod tests {
     }
 
     #[test]
+    fn draft_snapshot_registration_excludes_active_state_and_retains_each_rank() -> Result<()> {
+        use crate::shared::prefix::cuda_copy::SnapshotOwner;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, KvFormats};
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let config = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
+        )))?)?;
+        for id in 0..2 {
+            let device = crate::shared::memory::device::Device { library: &library, id };
+            let stream = Rc::new(Stream::new(device)?);
+            let geometry = TargetCacheGeometry::new(&config, id as usize, 2, 2, 1, 1, true, KvFormats::DEFAULT)?;
+            let rank = CacheRank::new(vec![stream], geometry, 128)?;
+            let registered = rank.snapshot_buffers()?;
+            let expected = [rank.mla.buffer, rank.index.buffer, rank.compressed.buffer,
+                rank.marks.as_ref().unwrap().buffer, rank.draft_marks.as_ref().unwrap().buffer];
+            assert!(registered.iter().map(|b| (b.ptr, b.bytes, b.device_id))
+                .eq(expected.iter().map(|b| (b.ptr, b.bytes, b.device_id))));
+            assert_eq!(registered[4].bytes as u64, geometry.draft_mark_bytes());
+            assert!(registered.iter().all(|b| b.device_id == id));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ordinary_prefix_restores_pending_planes_and_completed_hca_group() -> Result<()> {
         use crate::shared::prefix::CudaCopyEngine;
         use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, SnapshotKind};
@@ -243,9 +289,18 @@ mod tests {
         let config = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
             "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
         )))?)?;
-        let geometry = TargetCacheGeometry::new(&config, 0, 1, 8, 2, 2, KvFormats::DEFAULT)?;
+        let geometry = TargetCacheGeometry::new(&config, 0, 1, 8, 2, 2, false, KvFormats::DEFAULT)?;
         let rank = Rc::new(CacheRank::new(vec![stream], geometry, 256)?);
         let family = TargetPrefix::new(vec![rank.clone()])?;
+        let owners = family.snapshot_owners();
+        assert_eq!(owners.len(), 1);
+        let registered = owners[0].snapshot_buffers()?;
+        let expected = [rank.mla.buffer, rank.index.buffer, rank.compressed.buffer, rank.marks.as_ref().unwrap().buffer];
+        assert!(registered.iter().map(|b| (b.ptr, b.bytes, b.device_id))
+                .eq(expected.iter().map(|b| (b.ptr, b.bytes, b.device_id))));
+        assert_eq!(family.page_segments(0).iter().map(|s| s.bytes).sum::<usize>(), family.layout().page_bytes);
+        assert_eq!(family.mark_segments(MarkSlot(0)).iter().map(|s| s.bytes).sum::<usize>(), family.layout().mark_bytes);
+        assert!(family.draft_mark_segments(MarkSlot(0)).is_none());
         let mut cache: PrefixCache<CudaCopyEngine<'_>> = PrefixCache::new(family.layout(),
             PrefixConfig { entries: 2, mark_slots: 2, keep_logits: true, min_tokens: 1 }, None)?;
         let tokens: Vec<u32> = (1..=129).collect();
@@ -370,7 +425,9 @@ use crate::families::hy4_common::weights::slice_buf;
 use cuteafd_engine::prefix::{BoxError, MarkSlot, PrefixFamily, TailCopy};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader::families::ernie55_flash::kv::{hca_page_bytes, HCA_RECORD_BYTES, INDEXER_KEY_BYTES};
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
+use cuteafd_loader::plan::checkpoint::CoreView;
+use super::draft_context::DraftContext;
 
 const STATE_PLANE_BYTES: usize = 256 * 512 * 4;
 const RING_BYTES: usize = WINDOW * HCA_RECORD_BYTES;
@@ -389,6 +446,7 @@ pub(crate) struct CacheRank<'a> {
     pending_kv: Allocation<'a>,
     pending_score: Allocation<'a>,
     marks: Option<Allocation<'a>>,
+    draft_marks: Option<Allocation<'a>>,
 }
 
 impl<'a> CacheRank<'a> {
@@ -411,17 +469,22 @@ impl<'a> CacheRank<'a> {
         let marks = if geometry.marks > 0 {
             Some(Allocation::new(device, usize::try_from(geometry.snapshot_bytes())?, Tag::prefix("ernie55_flash/marks"))?)
         } else { None };
+        let draft_size = geometry.marks.checked_mul(usize::try_from(geometry.draft_mark_bytes())?)
+            .context("ERNIE draft mark arena size")?;
+        let draft_marks = if draft_size > 0 {
+            Some(Allocation::new(device, draft_size, Tag::prefix("ernie55_flash/dspark-marks"))?)
+        } else { None };
         let copies = PrefixCopies::new(device.library, vec![readers.iter()
             .map(|s| Reader { device: s.device.id, stream: s.raw }).collect()])?;
         copies.ordered(0, |stream| {
-            for a in [&mla, &index, &compressed, &swa, &pending_kv, &pending_score].into_iter().chain(marks.iter()) {
+            for a in [&mla, &index, &compressed, &swa, &pending_kv, &pending_score].into_iter().chain(marks.iter()).chain(draft_marks.iter()) {
                 // SAFETY: newly allocated owned device storage, ordered before reader use.
                 unsafe { device.library.cuda_zero_bytes_async(a.buffer, a.buffer.bytes, stream)? };
             }
             Ok(())
         })?;
         Ok(Self { copies, _readers: readers, geometry, stage_rows, mla, index, compressed,
-            swa, pending_kv, pending_score, marks })
+            swa, pending_kv, pending_score, marks, draft_marks })
     }
 
     pub fn state_slots(&self) -> usize { self.geometry.slots }
@@ -447,6 +510,11 @@ impl<'a> CacheRank<'a> {
         MlaBatch::from_hca(batch, self.geometry.pages, context)
     }
 
+    pub fn check_stage_rows(&self, rows: usize) -> Result<()> {
+        ensure!(rows > 0 && rows <= self.stage_rows, "ERNIE SWA unit exceeds staging capacity");
+        Ok(())
+    }
+
     pub fn swa_bank(&self, layer: usize) -> Result<Buffer> {
         ensure!(layer < self.geometry.kv.hca_layers, "ERNIE HCA layer");
         let bytes = self.geometry.slots * RING_BYTES + self.stage_rows * HCA_RECORD_BYTES;
@@ -456,11 +524,10 @@ impl<'a> CacheRank<'a> {
     /// Commit the latest ordinary rows only after their attention has read
     /// the staging area. No host wait, and the next unit on the same stream
     /// sees the resulting ring.
-    pub fn commit_swa(&self, layer: usize, batch: &HcaBatch, stream: &Stream<'_>) -> Result<()> {
+    pub fn commit_swa(&self, layer: usize, copies: &[(i32, i32)], stream: &Stream<'_>) -> Result<()> {
         let bank = self.swa_bank(layer)?;
-        ensure!(batch.positions.len() <= self.stage_rows, "ERNIE SWA unit exceeds staging capacity");
         let ring_records = self.geometry.slots * WINDOW;
-        let mut runs = batch.swa_commit.iter().peekable();
+        let mut runs = copies.iter().peekable();
         while let Some(&(from,to)) = runs.next() {
             let (from, to) = (usize::try_from(from)?, usize::try_from(to)?);
             let mut count = 1usize;
@@ -469,7 +536,7 @@ impl<'a> CacheRank<'a> {
                 runs.next();
                 count += 1;
             }
-            ensure!(from >= ring_records && to + count <= ring_records, "ERNIE SWA copy geometry");
+            ensure!(from >= ring_records && from + count <= ring_records + self.stage_rows && to + count <= ring_records, "ERNIE SWA copy geometry");
             let bytes = count * HCA_RECORD_BYTES;
             let src = slice_buf(bank, from * HCA_RECORD_BYTES, bytes)?;
             let dst = slice_buf(bank, to * HCA_RECORD_BYTES, bytes)?;
@@ -510,6 +577,12 @@ impl<'a> CacheRank<'a> {
         ensure!(slot < self.geometry.marks, "ERNIE snapshot slot");
         let bytes = usize::try_from(self.geometry.mark_bytes())?;
         slice_buf(self.marks.as_ref().context("ERNIE mark arena")?.buffer, slot * bytes, bytes)
+    }
+
+    fn draft_mark(&self, slot: usize) -> Result<Buffer> {
+        ensure!(slot < self.geometry.marks, "ERNIE draft snapshot slot");
+        let bytes = usize::try_from(self.geometry.draft_mark_bytes())?;
+        slice_buf(self.draft_marks.as_ref().context("ERNIE draft mark arena")?.buffer, slot * bytes, bytes)
     }
 
     fn reset(&self, slot: usize) -> Result<()> {
@@ -601,6 +674,7 @@ pub(crate) struct TargetPrefix<'a> {
     ranks: Vec<Rc<CacheRank<'a>>>,
     layout: FamilyLayout,
     spark: Option<super::executor::spark::SparkCancellation>,
+    draft: Option<(CoreView, Vec<Rc<RefCell<DraftContext<'a>>>>)>,
 }
 
 fn drain_ranks(ranks: impl Iterator<Item = Result<()>>) -> Result<()> {
@@ -621,18 +695,88 @@ fn cancelled_prefix_attempts_every_rank_and_propagates_any_failure() {
     }
 }
 
+// Keep exactly the immutable prefix-copy arenas alive while registered host
+// DMA drains. Active SWA, pending and temporary staging are never host slabs.
+impl crate::shared::prefix::cuda_copy::SnapshotOwner for CacheRank<'_> {
+    fn snapshot_buffers(&self) -> Result<Vec<Buffer>> {
+        let mut buffers = vec![self.mla.buffer, self.index.buffer, self.compressed.buffer];
+        buffers.extend(self.marks.iter().map(|mark| mark.buffer));
+        buffers.extend(self.draft_marks.iter().map(|mark| mark.buffer));
+        let actual = buffers.iter().try_fold(0u64, |bytes, buffer| {
+            bytes.checked_add(u64::try_from(buffer.bytes)?).context("ERNIE snapshot arena extent")
+        })?;
+        let expected = self.geometry.page_bytes().checked_mul(self.geometry.pages as u64)
+            .and_then(|pages| pages.checked_add(self.geometry.snapshot_bytes()))
+            .and_then(|bytes| self.geometry.draft_mark_bytes().checked_mul(self.geometry.marks as u64)
+                .and_then(|marks| bytes.checked_add(marks)))
+            .context("ERNIE registered prefix owner size overflow")?;
+        let device = self._readers[0].device.id;
+        ensure!(actual == expected && buffers.iter().all(|b| b.device_id == device
+            && b.bytes > 0 && !b.ptr.is_null()), "ERNIE retained prefix owner extent or device differs");
+        Ok(buffers)
+    }
+}
+
 impl<'a> TargetPrefix<'a> {
     pub fn new(ranks: Vec<Rc<CacheRank<'a>>>) -> Result<Self> {
+        Self::from_parts(ranks, None, None)
+    }
+
+    pub(super) fn with_draft(ranks: Vec<Rc<CacheRank<'a>>>, view: CoreView, contexts: Vec<Rc<RefCell<DraftContext<'a>>>>,
+        spark: Option<super::executor::spark::SparkCancellation>) -> Result<Self> {
+        Self::from_parts(ranks, Some((view, contexts)), spark)
+    }
+
+    fn from_parts(ranks: Vec<Rc<CacheRank<'a>>>, draft: Option<(CoreView, Vec<Rc<RefCell<DraftContext<'a>>>>)>,
+        spark: Option<super::executor::spark::SparkCancellation>) -> Result<Self> {
         let layout = prefix_layout(&ranks.iter().map(|r| r.geometry).collect::<Vec<_>>())?;
+        ensure!((layout.draft_bytes > 0) == draft.is_some(), "ERNIE prefix draft admission differs");
+        if let Some((_, contexts)) = &draft {
+            ensure!(contexts.len() == ranks.len(), "ERNIE prefix draft rank count");
+            for (context, rank) in contexts.iter().zip(&ranks) {
+                let ctx = context.try_borrow()?;
+                ensure!(ctx.device_id() == rank._readers[0].device.id && ctx.stream() == rank._readers[0].raw,
+                    "ERNIE prefix context requires the retained target stream");
+            }
+        }
         ensure!(matches!(ranks.len(), 1 | 2) && ranks.iter().all(|r| r.geometry.kv.formats == ranks[0].geometry.kv.formats),
             "ERNIE prefix requires matching rank formats");
-        Ok(Self { ranks, layout, spark: None })
+        Ok(Self { ranks, layout, spark, draft })
     }
 
     pub(super) fn for_spark(rank: Rc<CacheRank<'a>>, cancellation: super::executor::spark::SparkCancellation) -> Result<Self> {
         let mut prefix = Self::new(vec![rank])?;
         prefix.spark = Some(cancellation);
         Ok(prefix)
+    }
+
+    fn draft_committed(&self, slot: usize, len: usize) -> bool {
+        self.draft.as_ref().is_none_or(|(_, contexts)| contexts.iter().all(|c| {
+            match c.try_borrow().map_err(anyhow::Error::from).and_then(|ctx| ctx.frontier(slot)) {
+                Ok(frontier) => frontier == Some(len as u64),
+                Err(error) => {
+                    tracing::warn!(slot, len, %error, "ERNIE draft frontier unavailable; refusing prefix publication");
+                    false
+                }
+            }
+        }))
+    }
+
+    fn reset_slot(&self, slot: usize) -> Result<()> {
+        for rank in &self.ranks { rank.reset(slot)?; }
+        if let Some((_, contexts)) = &self.draft {
+            for ctx in contexts { ctx.try_borrow_mut()?.reset_slot(slot)?; }
+        }
+        Ok(())
+    }
+
+    fn transfer_draft(&self, slot: usize, mark: MarkSlot, len: usize, capture: bool) -> Result<()> {
+        if let Some((_, contexts)) = &self.draft {
+            for (rank, ctx) in self.ranks.iter().zip(contexts) {
+                ctx.try_borrow_mut()?.transfer_mark(slot, len as u64, rank.draft_mark(mark.0 as usize)?, capture)?;
+            }
+        }
+        Ok(())
     }
 
     fn spark_publication(&self) -> Result<()> {
@@ -642,6 +786,12 @@ impl<'a> TargetPrefix<'a> {
         }
         Ok(())
     }
+    pub(super) fn rank_count(&self) -> usize { self.ranks.len() }
+    pub(crate) fn snapshot_owners(&self) -> Vec<Rc<dyn crate::shared::prefix::cuda_copy::SnapshotOwner + 'a>> {
+        self.ranks.iter().cloned().map(|rank| rank as Rc<dyn crate::shared::prefix::cuda_copy::SnapshotOwner>).collect()
+    }
+
+
     pub(crate) fn drain_ranks(&self) -> Result<()> {
         // Attempt every stream even if an earlier one fails. The scheduler
         // quarantines the placement when any drain returns an error.
@@ -660,20 +810,31 @@ impl PrefixFamily for TargetPrefix<'_> {
     type Placement = Placement;
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
-        PrefixIdentity::new("ernie55_flash_hca_c128_v1", KvRecords::mla(self.ranks[0].geometry.kv.formats.mla))
-            .with_split(KvSplit::layers(self.ranks.len()))
+        let kv = KvRecords::mla(self.ranks[0].geometry.kv.formats.mla);
+        let split = KvSplit::layers(self.ranks.len());
+        match self.draft.as_ref().map(|(view, _)| view) {
+            None => PrefixIdentity::new("ernie55_flash_hca_c128_v1", kv).with_split(split),
+            Some(view) => {
+                use cuteafd_core::{DraftRecords, DraftSpecies};
+                let view_id = match view { CoreView::Original => 1, CoreView::K8Compact => 2,
+                    CoreView::K6Compact => 3, CoreView::Fp8Compact => 4 };
+                PrefixIdentity::new("ernie55_flash_hca_c128_dspark_v2", kv).with_split(split)
+                    .with_draft(Some(DraftRecords::new(DraftSpecies::BlockDspark, KvRecords::Native)))
+                    .with_geometry(&[view_id, 3, 128, 528, TargetCacheGeometry::DRAFT_CURSOR_BYTES as u64])
+            }
+        }
     }
     fn layout(&self) -> FamilyLayout { self.layout }
     fn pages<'p>(&self, p: &'p Placement) -> &'p [u32] { &p.units }
     fn bind(&self, p: &mut Placement) -> std::result::Result<(), BoxError> {
         self.validate(p, p.len)?;
-        for rank in &self.ranks { rank.reset(p.slot)?; }
+        self.reset_slot(p.slot)?;
         p.state_len = 0;
         p.pending = false;
         Ok(())
     }
     fn discard(&self, p: &mut Placement) -> std::result::Result<(), BoxError> {
-        for rank in &self.ranks { rank.reset(p.slot)?; }
+        self.reset_slot(p.slot)?;
         p.state_len = 0;
         p.pending = false;
         Ok(())
@@ -686,13 +847,14 @@ impl PrefixFamily for TargetPrefix<'_> {
         Ok(())
     }
     fn commit_point(&self, p: &Placement) -> usize {
-        if p.pending || self.spark.as_ref().is_some_and(|spark| spark.check().is_err()) { 0 } else { p.len.min(p.state_len) }
+        if p.pending || !self.draft_committed(p.slot, p.len) || self.spark.as_ref().is_some_and(|spark| spark.check().is_err()) { 0 } else { p.len.min(p.state_len) }
     }
     fn capture(&self, mark: MarkSlot, p: &Placement, len: usize) -> std::result::Result<(), BoxError> {
         self.spark_publication()?;
         self.validate(p, len)?;
-        if p.pending || len != p.len || len != p.state_len { return Err("ERNIE mark is not a committed frontier".into()); }
+        if p.pending || len != p.len || len != p.state_len || !self.draft_committed(p.slot, len) { return Err("ERNIE mark is not a committed frontier".into()); }
         for rank in &self.ranks { rank.state_copy(p.slot, mark.0 as usize, true)?; }
+        self.transfer_draft(p.slot, mark, len, true)?;
         self.spark_publication()?;
         Ok(())
     }
@@ -701,6 +863,7 @@ impl PrefixFamily for TargetPrefix<'_> {
         self.validate(p, len)?;
         let mark = mark.context("ERNIE exact prefix requires SWA and pending state")?;
         for rank in &self.ranks { rank.state_copy(p.slot, mark.0 as usize, false)?; }
+        self.transfer_draft(p.slot, mark, len, false)?;
         self.spark_publication()?;
         p.len = len;
         p.state_len = len;
@@ -717,12 +880,32 @@ impl PrefixFamily for TargetPrefix<'_> {
         Ok(())
     }
     fn page_segments(&self, page: u32) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
-        self.ranks.iter().flat_map(|rank| rank.page_views(page as usize).unwrap_or_default())
-            .map(crate::shared::prefix::cuda_copy::range).collect()
+        // PrefixFamily supplies validated admitted page/mark indices. A missing
+        // rank segment is an internal invariant violation, never a partial DMA.
+        let segments: Vec<_> = self.ranks.iter().flat_map(|rank|
+            rank.page_views(page as usize).expect("ERNIE admitted prefix page segments"))
+            .map(crate::shared::prefix::cuda_copy::range).collect();
+        assert_eq!(segments.iter().map(|s| s.bytes).sum::<usize>(), self.layout.page_bytes,
+            "ERNIE prefix page segments must cover every retained rank");
+        segments
+    }
+    fn draft_mark_segments(&self, mark: MarkSlot) -> Option<Vec<cuteafd_hostcache::copy::DeviceRange>> {
+        self.draft.as_ref().map(|_| {
+            let segments: Vec<_> = self.ranks.iter().map(|rank|
+                rank.draft_mark(mark.0 as usize).expect("ERNIE admitted draft mark segments"))
+                .map(crate::shared::prefix::cuda_copy::range).collect();
+            assert_eq!(segments.iter().map(|s| s.bytes).sum::<usize>(), self.layout.draft_bytes,
+                "ERNIE draft mark must cover every retained rank");
+            segments
+        })
     }
     fn mark_segments(&self, mark: MarkSlot) -> Vec<cuteafd_hostcache::copy::DeviceRange> {
-        self.ranks.iter().filter_map(|rank| rank.mark(mark.0 as usize).ok())
-            .map(crate::shared::prefix::cuda_copy::range).collect()
+        let segments: Vec<_> = self.ranks.iter().map(|rank|
+            rank.mark(mark.0 as usize).expect("ERNIE admitted target mark segments"))
+            .map(crate::shared::prefix::cuda_copy::range).collect();
+        assert_eq!(segments.iter().map(|s| s.bytes).sum::<usize>(), self.layout.mark_bytes,
+            "ERNIE target mark must cover every retained rank");
+        segments
     }
 }
 

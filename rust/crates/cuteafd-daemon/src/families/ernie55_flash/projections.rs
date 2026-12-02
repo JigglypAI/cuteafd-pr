@@ -1,4 +1,4 @@
-//! Rank-local ordinary target projection owner. No model registration: all
+//! Rank-local target or independently retired draft projection owner. No model registration: all
 //! selected program geometries must resolve before the static arena is loaded.
 use crate::shared::{
     dense_trellis::{
@@ -24,7 +24,7 @@ use cuteafd_ffi::{
 };
 use cuteafd_loader::{
     families::ernie55_flash::{
-        projections::{Linear, LinearStorage, NativeTensor, TargetWeightPlan},
+        projections::{Linear, LinearStorage, NativeTensor, WeightPlan},
         weights::fp8_role,
     },
     plan::checkpoint::{Checkpoint, CoreView, ProjectionStorage, SelectedProjection},
@@ -42,7 +42,7 @@ enum Resident<'a> {
     Trellis(CoreWeights<'a>),
 }
 
-pub(crate) struct TargetProjections<'a> {
+pub(crate) struct RankProjections<'a> {
     device: Device<'a>,
     rows: usize,
     programs: BTreeMap<String, LinearProgram<'a>>,
@@ -51,15 +51,15 @@ pub(crate) struct TargetProjections<'a> {
     bf16: [DraftProjections<'a>; 2],
     fp8: [Fp8Projections<'a>; 2],
     pub scratch_layout: ProjectionLayout,
-    _arena: DeviceWeightArena<'a>,
+    pub(super) arena: DeviceWeightArena<'a>,
 }
 
-impl<'a> TargetProjections<'a> {
+impl<'a> RankProjections<'a> {
     pub fn load(
         device: Device<'a>,
         programs: &'a Programs<'a>,
         checkpoint: &Checkpoint,
-        plan: &TargetWeightPlan,
+        plan: &WeightPlan,
         rows: usize,
         admitted_arena: usize,
     ) -> Result<Self> {
@@ -67,6 +67,7 @@ impl<'a> TargetProjections<'a> {
             plan.arena.bytes() == admitted_arena && rows > 0,
             "ERNIE target arena/capacity differs from admission"
         );
+        let draft = plan.markov_lookup_source.is_some();
         let shapes = |fp8: bool, partial: bool| {
             plan.linears
                 .values()
@@ -152,7 +153,8 @@ impl<'a> TargetProjections<'a> {
             let arena = DeviceWeightArena::new(
                 device,
                 plan.arena.clone(),
-                ArenaTag::weights("ernie55_flash/target"),
+                if draft { ArenaTag::drafter_weights("ernie55_flash/dspark") }
+                else { ArenaTag::weights("ernie55_flash/target") },
             )?;
             let dense = DenseLoad::mount(device.library);
             dense.admit_mount(cuteafd_loader::shared::dense_read::MountLoad::from_headers(
@@ -160,7 +162,7 @@ impl<'a> TargetProjections<'a> {
                     .tensors
                     .iter()
                     .filter(|t| {
-                        !t.meta.name.contains(".experts.") && !t.meta.name.starts_with("model.mtp.")
+                        !t.meta.name.contains(".experts.") && t.meta.name.starts_with("model.mtp.") == draft
                     })
                     .map(|t| &t.meta),
                 plan.ranks,
@@ -186,6 +188,14 @@ impl<'a> TargetProjections<'a> {
                 Ok(dest)
             };
             let mut tensors = BTreeMap::new();
+            if let Some(source) = &plan.markov_lookup_source {
+                let dest = arena.view("model.mtp.markov_head.lookup", source.bytes())?;
+                let rect = Rect::tensor(checkpoint, &source.source, Some(source.rows.clone()), Some(source.cols.clone()))?;
+                for step in markov_steps(rect, dest.buffer)? {
+                    dense.step(step, std::ptr::null_mut())?;
+                }
+                tensors.insert("model.mtp.markov_head.lookup".into(), dest);
+            }
             for (name, tensor) in &plan.tensors {
                 tensors.insert(name.clone(), raw(name, tensor)?);
             }
@@ -310,7 +320,7 @@ impl<'a> TargetProjections<'a> {
                 bf16,
                 fp8,
                 scratch_layout,
-                _arena: arena,
+                arena,
             })
         })
     }
@@ -341,7 +351,9 @@ impl<'a> TargetProjections<'a> {
         }
         Ok(Some(self.scratch_layout.allocate_packed(
             self.device,
-            Tag::workspace("ernie55_flash/projection"),
+            if self.arena.tag().kind == cuteafd_core::memory_layout::MemoryKind::DrafterWeights {
+                Tag::drafter_workspace("ernie55_flash/dspark-projection")
+            } else { Tag::workspace("ernie55_flash/projection") },
         )?))
     }
 
@@ -469,5 +481,51 @@ impl<'a> TargetProjections<'a> {
                     .cuda_f32_to_bf16_async(sum, output, rows * n, stream.raw)
             },
         })
+    }
+}
+
+fn markov_steps(rect: Rect, dst: Buffer) -> Result<Vec<Step>> {
+    ensure!(rect.rows == (0..256) && rect.cols == (0..201216 * 2) && rect.width() == rect.row_bytes
+        && rect.bytes() == dst.bytes, "ERNIE Markov W1 checkpoint/arena extent");
+    let rows_per_step = crate::shared::experts::rtx::dense::STEP_BYTES / rect.row_bytes;
+    ensure!(rows_per_step > 0, "ERNIE Markov row exceeds load window");
+    Ok((0..256).step_by(rows_per_step).map(|first| {
+        let rows = rows_per_step.min(256 - first);
+        Step { device: dst.device_id, rects: vec![Rect { rows: first..first + rows, ..rect.clone() }],
+            jobs: vec![Job::ErnieMarkov { first, rows, dst }] }
+    }).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader::shared::dense_read::{MountLoad, STEP_BYTES};
+
+    #[test]
+    #[ignore = "reads the selected ERNIE checkpoint headers"]
+    fn installed_draft_markov_windows_cover_each_checkpoint_word_once() -> Result<()> {
+        let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_ERNIE55_SNAPSHOT")?);
+        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
+            let selected = cuteafd_loader::plan::checkpoint::CheckpointView::select(&snapshot, view)?;
+            let checkpoint = Checkpoint::open_view(&selected)?;
+            let name = "model.mtp.markov_head.markov_w1.weight";
+            let rect = Rect::tensor(&checkpoint, name, None, None)?;
+            let header = &checkpoint.tensors.iter().find(|t| t.meta.name == name).context("Markov W1")?.meta;
+            let receipt = MountLoad::from_headers([header], 1)?;
+            let dst = Buffer { bytes: rect.bytes(), device_id: 1, ..Default::default() };
+            let mut next = 0;
+            for step in markov_steps(rect.clone(), dst)? {
+                receipt.validate(step.mount_load()?)?;
+                let [Job::ErnieMarkov { first, rows, dst: to }] = step.jobs.as_slice() else { anyhow::bail!("wrong transform") };
+                assert_eq!((*first, to.bytes, to.device_id), (next, 256 * 201216 * 2, 1));
+                next += rows;
+                assert_eq!(step.rects[0].rows, *first..next);
+                assert_eq!(step.rects[0].cols, 0..201216 * 2);
+                assert!(step.bytes() <= STEP_BYTES);
+            }
+            assert_eq!(next, 256);
+            assert!(markov_steps(Rect { rows: 0..255, ..rect }, dst).is_err());
+        }
+        Ok(())
     }
 }

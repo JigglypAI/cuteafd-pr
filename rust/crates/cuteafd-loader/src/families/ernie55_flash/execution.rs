@@ -19,11 +19,11 @@ pub struct TargetCacheGeometry {
 
 impl TargetCacheGeometry {
     pub fn new(cfg: &Ernie55FlashConfig, rank: usize, ranks: usize, pages: usize,
-        slots: usize, marks: usize, formats: KvFormats) -> Result<Self> {
+        slots: usize, marks: usize, draft: bool, formats: KvFormats) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2) && rank < ranks, "ERNIE target rank geometry");
         ensure!(pages > 0 && slots > 0 && slots <= kv::SLOT_CAPACITY as usize,
             "ERNIE target cache capacity");
-        Ok(Self { pages, slots, marks, kv: KvAdmission::new(cfg, rank, ranks, false, formats) })
+        Ok(Self { pages, slots, marks, kv: KvAdmission::new(cfg, rank, ranks, draft, formats) })
     }
 
     pub fn page_bytes(self) -> u64 { self.kv.unit_bytes() }
@@ -32,9 +32,15 @@ impl TargetCacheGeometry {
     /// 256 rows, not the 128 source rows in one compression group.
     pub fn mark_bytes(self) -> u64 { self.kv.swa_ring_bytes() + self.kv.pending_bytes() }
 
-    /// A single retained frontier holds the HCA state on every coordinator.
-    pub fn total_mark_bytes(cfg: &Ernie55FlashConfig, ranks: usize, formats: KvFormats) -> u64 {
-        (0..ranks).map(|rank| KvAdmission::new(cfg, rank, ranks, false, formats).slot_bytes()).sum()
+    /// Shared absolute end (u64), valid length and physical write cursor (u32 each).
+    pub const DRAFT_CURSOR_BYTES: usize = 16;
+    pub fn draft_mark_bytes(self) -> u64 {
+        self.kv.dspark_ring_bytes() + if self.kv.dspark_stages == 0 { 0 } else { Self::DRAFT_CURSOR_BYTES as u64 }
+    }
+    /// A single retained frontier holds the HCA and enabled draft state on every coordinator.
+    pub fn total_mark_bytes(cfg: &Ernie55FlashConfig, ranks: usize, draft: bool, formats: KvFormats) -> u64 {
+        (0..ranks).map(|rank| KvAdmission::new(cfg, rank, ranks, draft, formats).slot_bytes()
+            + if draft { Self::DRAFT_CURSOR_BYTES as u64 } else { 0 }).sum()
     }
 
     pub fn pool_bytes(self) -> u64 { self.pages as u64 * self.page_bytes() }
@@ -71,15 +77,19 @@ mod tests {
             include_str!("fixtures/config.json")).unwrap()).unwrap();
         for mla in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
             let formats = KvFormats { mla, ..KvFormats::DEFAULT };
-            let one = TargetCacheGeometry::new(&cfg, 0, 1, 1024, 64, 2, formats).unwrap();
+            let one = TargetCacheGeometry::new(&cfg, 0, 1, 1024, 64, 2, false, formats).unwrap();
             let pair = [0, 1].map(|rank|
-                TargetCacheGeometry::new(&cfg, rank, 2, 1024, 64, 2, formats).unwrap());
+                TargetCacheGeometry::new(&cfg, rank, 2, 1024, 64, 2, false, formats).unwrap());
             assert_eq!(pair[0].page_bytes(), pair[1].page_bytes());
             assert_eq!(pair[0].page_bytes() + pair[1].page_bytes(),
                 one.page_bytes() + one.kv.hca_bytes(kv::UNIT_TOKENS));
             assert_eq!(one.mark_bytes(), 37 * (128 * 584 + 2 * 256 * 512 * 4));
-            assert_eq!(TargetCacheGeometry::total_mark_bytes(&cfg, 2, formats),
+            assert_eq!(TargetCacheGeometry::total_mark_bytes(&cfg, 2, false, formats),
                 pair.iter().map(|rank| rank.mark_bytes()).sum::<u64>());
+            let draft = TargetCacheGeometry::new(&cfg, 0, 2, 1024, 64, 2, true, formats).unwrap();
+            assert_eq!(draft.draft_mark_bytes(), 202752 + 16);
+            assert_eq!(TargetCacheGeometry::total_mark_bytes(&cfg, 2, true, formats),
+                pair.iter().map(|r| r.mark_bytes()).sum::<u64>() + 2 * draft.draft_mark_bytes());
             assert_eq!(one.snapshot_bytes(), 2 * one.mark_bytes());
             assert_eq!(one.pool_bytes(), one.kv.pool_bytes(1024 * kv::UNIT_TOKENS));
         }

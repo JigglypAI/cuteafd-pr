@@ -488,6 +488,10 @@ pub trait PrefixFamily<M: Clone + Default = ()> {
     fn page_segments(&self, page: u32) -> Vec<DeviceRange>;
     /// Device ranges of one mark slot (host tier): GPU0's copy of a mark every GPU holds.
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange>;
+    /// Optional fixed-width draft state attached to an exact arena mark. The
+    /// host tier transfers it in the independent draft slab on store, full
+    /// promotion and mark-only promotion. Omitted for target-only families.
+    fn draft_mark_segments(&self, _slot: MarkSlot) -> Option<Vec<DeviceRange>> { None }
     /// The GPU that holds `page`'s partitioned rows: `None` under [`PageOwners::Uniform`], `Some(page
     /// & 1)` under [`PageOwners::Parity`] (the cache checks it before any host copy).
     fn page_device(&self, page: u32) -> Option<u8> {

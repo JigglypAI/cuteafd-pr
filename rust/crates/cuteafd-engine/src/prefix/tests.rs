@@ -125,6 +125,8 @@ struct Fake {
     markless: bool,
     /// Marks in pool pages (`MarkStore::Pool`) instead of the arena.
     pooled: bool,
+    /// Store the second half of an arena mark in the family's optional draft slab.
+    split_mark: bool,
     /// Leading pool pages never handed out (a pooled fake reserves page 0, the stand-in).
     reserved: usize,
     draft: RefCell<Option<DraftFixture>>,
@@ -140,7 +142,7 @@ impl Fake {
         let bytes = (pages * ROWS + rings * RING + slots * WINDOW) * ROW;
         let mem = Rc::new(RefCell::new(StubCopyEngine::new(CopyModel::default(), bytes, 1 << 26)));
         Self { mem, pages, rings, slots, writable_lag: 0, queue: RefCell::new(Vec::new()), fail_restore: Cell::new(false), fail_discard: Cell::new(false), fail_draft_admission: Cell::new(false), fail_copy: Cell::new(false), fail_drain: Cell::new(false), record_format: Cell::new(cuteafd_core::PrefixIdentity::NATIVE), epoch: Cell::new(0), drains: Cell::new(0),
-            rule: ReuseRule::EXACT, markless: false, pooled: false, reserved: 0, draft: RefCell::new(None) }
+            rule: ReuseRule::EXACT, markless: false, pooled: false, split_mark: false, reserved: 0, draft: RefCell::new(None) }
     }
     /// Marks in pool pages: no arena slot exists (any use of one panics). `pages` pages hand
     /// out, past the reserved page 0.
@@ -152,8 +154,9 @@ impl Fake {
         Self { pooled: true, ..Self::new(pages, rings, 0) }
     }
     fn layout(&self) -> FamilyLayout {
+        let draft_bytes = if self.split_mark { WINDOW * ROW / 2 } else { 0 };
         FamilyLayout { page_rows: ROWS, pages: self.pages, page_bytes: ROWS * ROW,
-            mark_bytes: if self.markless { 0 } else { WINDOW * ROW }, draft_bytes: 0, rule: self.rule,
+            mark_bytes: if self.markless { 0 } else { WINDOW * ROW - draft_bytes }, draft_bytes, rule: self.rule,
             mark_store: if self.pooled { MarkStore::Pool { pages: MARK_PAGES, reserved: self.reserved } }
                 else { MarkStore::Arena }, page_owners: Default::default(),
             draft_page_bytes: if self.draft.borrow().is_some() { DRAFT_PAGE_ROWS * ROW } else { 0 } }
@@ -405,7 +408,10 @@ impl PrefixFamily for Fake {
         vec![DeviceRange { addr: self.page_row(page, 0).addr, bytes: ROWS * ROW }]
     }
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
-        vec![DeviceRange { addr: self.slot_row(slot, 0).addr, bytes: WINDOW * ROW }]
+        vec![DeviceRange { addr: self.slot_row(slot, 0).addr, bytes: self.layout().mark_bytes }]
+    }
+    fn draft_mark_segments(&self, slot: MarkSlot) -> Option<Vec<DeviceRange>> {
+        self.split_mark.then(|| vec![DeviceRange { addr: self.slot_row(slot, WINDOW / 2).addr, bytes: WINDOW * ROW / 2 }])
     }
     fn host_tail(&self) -> Vec<DeviceRange> {
         if self.markless { vec![DeviceRange { addr: self.slot_row(MarkSlot(0), 0).addr, bytes: 1 }] } else { Vec::new() }
@@ -1990,6 +1996,36 @@ fn two_slot_host_working_set_retains_pages_and_promotes_only_marks_under_pressur
         assert_eq!(cache.stats().pages_retained, pages_before);
         assert_eq!((cache.stats().mark_promotions, cache.stats().host_promotions), (12, 0));
         assert_eq!((cache.stats().host_hits, cache.stats().device_hits), (12, 0));
+    }
+}
+
+#[test]
+fn split_draft_marks_roundtrip_host_promotions() {
+    let fake = Fake { split_mark: true, ..Fake::new(160, 4, 2) };
+    let mut cache = cache(&fake, 12, 1 << 20);
+    for i in 0..6 {
+        let (_, _, placement) = serve(&mut cache, &fake, 0, &seq(100 + i * 100, 13),
+            &seq(1000 + i * 100, 3), 20);
+        cache.release(&fake, &placement.pages).unwrap();
+    }
+    fake.mem.borrow_mut().advance(10_000_000);
+    cache.tick();
+    let mut next = seq(100, 13);
+    next.push(9999);
+    for (ring, full) in [(1, false), (2, true)] {
+        if full { cache.clear(&fake).unwrap(); }
+        assert_eq!(cache.stats().marks_in_use, 0);
+        for slot in 0..fake.slots {
+            let range = fake.draft_mark_segments(MarkSlot(slot as u32)).unwrap()[0];
+            fake.mem.borrow_mut().write_device(range, &[POISON; WINDOW * ROW / 2]);
+        }
+        let mut hit = cache.admit(&fake, &next, 20, false,
+            |pages| Placement { pages, ring, len: 0, ring_from: 0 }).unwrap();
+        assert_eq!(hit.resume, next.len() - 1);
+        assert!(hit.source.unwrap().host);
+        fake.forward(&mut hit.placement, &next).unwrap();
+        cache.release(&fake, &hit.placement.pages).unwrap();
+        assert_eq!((cache.stats().mark_promotions, cache.stats().host_promotions), (1, u64::from(full)));
     }
 }
 

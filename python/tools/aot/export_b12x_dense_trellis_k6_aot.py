@@ -221,9 +221,8 @@ HY4_SHAPES = (
 # Published 09ff8d43b2f compact target projections (K,N,rotation side).
 # MLA attention is whole on its owning rank; HCA groups are independent
 # 4096x1024 projections. KV-A already stores 640 columns (logical 576).
-# Include exact H128 TP2 HCA, dense FFN and shared expert slices; no draft,
-# LM head, absorbed KV-B, native router or indexer.
-ERNIE55F_SHAPES = (
+# Include H128 TP2 HCA, FFN slices, and the replicated dSpark tap projection.
+ERNIE55F_TARGET_SHAPES = (
     ("ernie55f_q_a_group", 4096, 1024, 1),
     ("ernie55f_kv_comp", 4096, 512, 1),
     ("ernie55f_kv_a_stored", 4096, 640, 1),
@@ -242,6 +241,7 @@ ERNIE55F_SHAPES = (
     ("ernie55f_dense_up_tp2", 4096, 7168, 1),
     ("ernie55f_dense_down_tp2", 7168, 4096, 2),
 )
+ERNIE55F_SHAPES = (*ERNIE55F_TARGET_SHAPES, ("ernie55f_draft_feature", 12288, 4096, 1))
 FAMILY_SHAPES = {"inkling2": INKLING_SHAPES, "kimik3": KIMI_SHAPES, "glm": GLM_SHAPES, "glmf": GLMF_SHAPES, "step5": STEP5_SHAPES, "muse": MUSE_SHAPES, "ml4": ML4_SHAPES, "hy4f": HY4F_SHAPES, "hy4": HY4_SHAPES, "ernie55f": ERNIE55F_SHAPES}
 F32_OUTPUTS = (163840, 154880, 128896, 202112, 204800, 201088, 100608, 100480, 120832, 60416)
 F32_GEOMETRIES = frozenset({(4096, 8192, 2), (2048, 8192, 2)})

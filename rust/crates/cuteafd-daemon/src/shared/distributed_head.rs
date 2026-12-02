@@ -22,6 +22,17 @@ impl<'a> Handoff<'a> {
             acquired: RefCell::new(Event::new(a)?), copy })
     }
 
+    pub fn streams(&self) -> [&Stream<'a>; 2] { [&self.lead, &self.peer] }
+
+    /// Both streams complete the current exchange reads before either reuses its receive slot.
+    pub fn barrier(&self) -> Result<()> {
+        self.ready.borrow_mut().record(&self.lead)?;
+        self.finished.borrow_mut().record(&self.peer)?;
+        // SAFETY: both event generations were recorded before either wait. The handoff retains their streams.
+        self.lead.device.run(|| unsafe { self.lead.device.library.cuda_stream_wait_event(self.lead.raw, self.finished.borrow().raw) })?;
+        self.peer.device.run(|| unsafe { self.peer.device.library.cuda_stream_wait_event(self.peer.raw, self.ready.borrow().raw) })
+    }
+
     /// Queue both projections against the same input, followed by a gather on
     /// the lead stream. Its next event also protects peer scratch from reuse.
     pub fn project(&self, input: Buffer, remote_input: Buffer, local: impl FnOnce() -> Result<()>,

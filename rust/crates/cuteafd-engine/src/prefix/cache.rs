@@ -1449,11 +1449,11 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             if !self.make_room_for(family, need, Some(keep))? { return Ok(None); }
             self.take_mark_pages()?
         };
-        let tail = match Self::mark_segments(family, mark.as_ref()) {
-            Ok(tail) => tail,
+        let (tail, draft_mark) = match Self::mark_segments(family, mark.as_ref()) {
+            Ok(parts) => parts,
             Err(error) => { self.give_back(family, mark)?; return Err(error); }
         };
-        let result = self.host.as_mut().expect("host enabled").restore_mark(key, tail);
+        let result = self.host.as_mut().expect("host enabled").restore_mark_with_draft(key, tail, draft_mark);
         if !matches!(result, RestoreOutcome::Done { .. }) {
             if let Err(error) = self.host.as_mut().unwrap().engine_mut().release_barrier(Stream::Restore) {
                 self.quarantine.push(Quarantined { _pages: Vec::new(), _mark: mark, _draft: None });
@@ -1603,13 +1603,24 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     }
 
     /// The device ranges of `mark` for the host tier (a mark-less family's stand-in tail).
-    fn mark_segments<F: PrefixFamily<M>>(family: &F, mark: Option<&Mark>) -> Result<Vec<DeviceRange>, PrefixError> {
-        Ok(match mark {
+    fn mark_segments<F: PrefixFamily<M>>(family: &F, mark: Option<&Mark>) -> Result<(Vec<DeviceRange>, Option<Vec<DeviceRange>>), PrefixError> {
+        let draft = match mark {
+            Some(&Mark::Slot(slot)) => family.draft_mark_segments(slot),
+            _ => None,
+        };
+        if let Some(parts) = &draft {
+            let bytes = parts.iter().try_fold(0usize, |n, r| n.checked_add(r.bytes));
+            if parts.is_empty() || parts.iter().any(|r| r.bytes == 0) || bytes != Some(family.layout().draft_bytes) {
+                return Err(PrefixError::Host("draft mark segments differ from the family slab".into()));
+            }
+        }
+        let tail = match mark {
             Some(&Mark::Slot(slot)) => family.mark_segments(slot),
             Some(Mark::Pages(pages)) => family.mark_page_segments(pages)
                 .map_err(|source| PrefixError::Family { what: "mark segments", source })?,
             None => family.host_tail(),
-        })
+        };
+        Ok((tail, draft))
     }
 
     /// Drop a device snapshot: its host copy finishes within budget first, then its storage goes
@@ -1739,11 +1750,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 segments: family.draft_page_segments(page),
             }).collect();
         }
+        let (tail, draft) = Self::mark_segments(family, entry.mark.as_ref())?;
         let snapshot = DeviceSnapshot {
-            meta: SnapshotMeta { kind: entry.kind, tokens: entry.tokens.clone(), end: entry.len() as u32, has_draft: false },
+            meta: SnapshotMeta { kind: entry.kind, tokens: entry.tokens.clone(), end: entry.len() as u32, has_draft: draft.is_some() },
             pages,
-            tail: Self::mark_segments(family, entry.mark.as_ref())?,
-            draft: None,
+            tail,
+            draft,
             scores: Vec::new(),
         };
         let payload = HostPayload { record_format: entry.identity, session: entry.session.clone(), after: entry.after.clone(), media: entry.media.clone(),
@@ -1883,8 +1895,8 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let ids = self.identities(family, &identity, &snapshot_tokens, &saved_media, &pages, approximate_from);
         let mut target_pages: [Vec<DevicePage>; cuteafd_hostcache::PAGE_BANKS] = Default::default();
         target_pages[0] = pages.iter().zip(ids).map(|(&page, id)| DevicePage { id, segments: family.page_segments(page) }).collect();
-        let tail = match Self::mark_segments(family, mark.as_ref()) {
-            Ok(tail) => tail,
+        let (tail, draft_mark) = match Self::mark_segments(family, mark.as_ref()) {
+            Ok(parts) => parts,
             Err(error) => {
                 self.release(family, &pages)?;
                 self.give_back(family, mark)?;
@@ -1910,7 +1922,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let target = RestoreTarget {
             pages: target_pages,
             tail,
-            draft: None,
+            draft: draft_mark,
             scores: Vec::new(),
         };
         let outcome = self.host.as_mut().expect("checked").restore(hit.key, &target);

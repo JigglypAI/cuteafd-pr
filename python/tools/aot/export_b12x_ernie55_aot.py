@@ -127,12 +127,16 @@ def main():
     }
     work = [("ernie55f", *item) for item in programs(args.max_rows, args.max_context)]
     if args.dense_trellis:
-        from export_b12x_dense_trellis_k6_aot import programs as dense, row_policies
+        from export_b12x_dense_trellis_k6_aot import ERNIE55F_TARGET_SHAPES, programs_for_shapes, row_policies, shapes_for
+        target_geometry = {shape[1:4] for shape in ERNIE55F_TARGET_SHAPES}
+        shapes = [shape for shape in shapes_for(("ernie55f",)) if shape[1:4] in target_geometry]
+        rows = [row for row in row_policies(("ernie55f",))
+                if (row["input_features"], row["output_features"], row["sharded_side"]) in target_geometry]
         manifest["families"]["dense_trellis_k6"] = {
             "abi_version": 1, "architectures": ["ernie55f"],
-            "row_policies": row_policies(("ernie55f",)), "measured_not_exported": ["tiled_mcg"],
+            "row_policies": rows, "measured_not_exported": ["tiled_mcg"],
         }
-        work += [("dense_trellis_k6", *item) for item in dense(families=("ernie55f",), input_dtype="bf16")]
+        work += [("dense_trellis_k6", *item) for item in programs_for_shapes(shapes, input_dtype="bf16")]
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
     includes, entries = [], []

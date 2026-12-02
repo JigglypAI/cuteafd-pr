@@ -297,7 +297,7 @@ impl<'a> RestorePlan<'a> {
             return None;
         }
         bytes += tail_total as u64;
-        let draft = match (if mark_only { None } else { snapshot.draft }, target.draft.as_deref()) {
+        let draft = match (if mark_only && target.draft.is_none() { None } else { snapshot.draft }, target.draft.as_deref()) {
             (None, None) | (None, Some([])) => None,
             (Some(slab), Some(segments)) => {
                 let total = segment_bytes(segments);
@@ -689,7 +689,13 @@ impl<E: CopyEngine, P> HostCache<E, P> {
     /// as `lookup_verified` does for a promotion. A restore that does not complete does
     /// neither. The full `restore` is unchanged: its lookup already did both.
     pub fn restore_mark(&mut self, key: Key, tail: Vec<DeviceRange>) -> RestoreOutcome {
-        let target = RestoreTarget { pages: Default::default(), tail, draft: None, scores: Vec::new() };
+        self.restore_mark_with_draft(key, tail, None)
+    }
+
+    /// Restore the target mark and, when requested, its retained draft ring
+    /// slab. Immutable pages and sampler scores remain owned by the caller.
+    pub fn restore_mark_with_draft(&mut self, key: Key, tail: Vec<DeviceRange>, draft: Option<Vec<DeviceRange>>) -> RestoreOutcome {
+        let target = RestoreTarget { pages: Default::default(), tail, draft, scores: Vec::new() };
         let outcome = self.restore_parts(key, &target, true);
         if matches!(outcome, RestoreOutcome::Done { .. }) {
             let now = self.engine.now_ns();

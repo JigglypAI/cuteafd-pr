@@ -122,7 +122,10 @@ fn residency_selection(layer: ExpertLayer) -> Result<(V41Exl3Layer, usize, usize
             (V41Exl3Layer::Backbone(layer), world, rank)
         }
         ExpertLayer::Dspark { stage } => (V41Exl3Layer::Dspark(stage), 1, 0),
-        ExpertLayer::DsparkTp2 { .. } => anyhow::bail!("TP2 dSpark EXL3 is not implemented"),
+        ExpertLayer::DsparkTp2 { stage, rank } => {
+            ensure!(rank < 2, "invalid TP2 dSpark EXL3 rank {rank}");
+            (V41Exl3Layer::Dspark(stage), 2, rank)
+        }
         // Native Spark TP shards are native-checkpoint only; EXL3 selects
         // `BackboneExl3Tp` before reaching here.
         ExpertLayer::BackboneSparkTp { .. } => anyhow::bail!(
@@ -427,6 +430,12 @@ impl<'a> Exl3Weights<'a> {
     pub(crate) fn load_into(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         layer: ExpertLayer, available_device_bytes: usize,
         arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>) -> Result<Self> {
+        Self::load_named_region(library, catalog, layer, available_device_bytes, arena, &super::weight_layout::name(layer, 0))
+    }
+
+    pub(crate) fn load_named_region(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
+        layer: ExpertLayer, available_device_bytes: usize,
+        arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'a>, region: &str) -> Result<Self> {
         let layout = planned_residency(catalog, layer)?;
         let budget = budget(catalog, &layout)?;
         ensure!(
@@ -435,7 +444,7 @@ impl<'a> Exl3Weights<'a> {
             budget.resident_bytes
         );
         let (offsets, bytes) = arena_layout(&layout)?;
-        let arena = DeviceAllocation::from_allocation(arena.view(&super::weight_layout::name(layer, 0), bytes)?);
+        let arena = DeviceAllocation::from_allocation(arena.view(region, bytes)?);
         let buffers: Vec<_> = layout.buffers.iter().zip(offsets).map(|(spec, offset)| {
             let mut buffer = arena.buffer;
             buffer.ptr = unsafe { buffer.ptr.cast::<u8>().add(offset).cast() };
@@ -696,6 +705,12 @@ mod tests {
         for world in [0, 9] {
             assert!(residency_selection(ExpertLayer::BackboneExl3Tp { layer: 7, rank: 0, world }).is_err());
         }
+        for rank in 0..2 {
+            let (layer, world, actual) = residency_selection(ExpertLayer::DsparkTp2 { stage: 2, rank })?;
+            assert!(matches!(layer, V41Exl3Layer::Dspark(2)));
+            assert_eq!((world, actual), (2, rank));
+        }
+        assert!(residency_selection(ExpertLayer::DsparkTp2 { stage: 2, rank: 2 }).is_err());
         assert!(matches!(residency_selection(ExpertLayer::BackboneTp2 { layer: 7, rank: 1 })?,
                          (V41Exl3Layer::Backbone(7), 2, 1)));
         assert!(matches!(residency_selection(ExpertLayer::Backbone { layer: 7, rank: 3 })?,

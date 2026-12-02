@@ -1,4 +1,4 @@
-//! Header-derived ordinary target weight plan. A group is an independent
+//! Header-derived target and independently retired draft weight arenas. A group is an independent
 //! matrix, not a dense projection across all attention heads.
 use super::{
     Ernie55FlashConfig,
@@ -49,7 +49,7 @@ pub struct Linear {
 }
 
 #[derive(Debug)]
-pub struct TargetWeightPlan {
+pub struct WeightPlan {
     pub rank: usize,
     pub ranks: usize,
     pub linears: BTreeMap<String, Linear>,
@@ -58,6 +58,8 @@ pub struct TargetWeightPlan {
     pub mhc_scales: BTreeMap<String, [NativeTensor; 3]>,
     /// Whole-owned native BF16 source, packed once into UK and UV.
     pub absorbed: BTreeMap<String, NativeTensor>,
+    /// Draft W1 source is [rank, vocabulary]. The arena lookup is [vocabulary, rank].
+    pub markov_lookup_source: Option<NativeTensor>,
     pub arena: WeightArenaLayout,
 }
 
@@ -114,7 +116,7 @@ fn rect(
     })
 }
 
-impl TargetWeightPlan {
+impl WeightPlan {
     /// Per-plane maxima for the programs that can execute on this rank's one
     /// serialized target stream. BF16 projections require no external scratch.
     pub fn projection_scratch(&self, rows: usize) -> Result<Option<crate::formats::trellis_core::ProjectionScratchLayout>> {
@@ -137,20 +139,37 @@ impl TargetWeightPlan {
         Ok(scratch)
     }
 
-    pub fn read(
+    pub fn target(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, rank: usize, ranks: usize) -> Result<Self> {
+        Self::read(cfg, checkpoint, rank, ranks, None)
+    }
+
+    /// Expert regions lead the same allocation as the selected dense draft weights.
+    pub fn draft(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, rank: usize, ranks: usize,
+        manifest: &crate::V41Exl3Manifest) -> Result<Self> {
+        ensure!(manifest.naming == crate::V41Exl3Naming::Ernie55Flash
+            && manifest.experts.draft_stages == cfg.dspark_stages() && manifest.experts.draft_experts == cfg.experts,
+            "ERNIE dSpark manifest geometry");
+        Self::read(cfg, checkpoint, rank, ranks, Some(manifest))
+    }
+
+    fn read(
         cfg: &Ernie55FlashConfig,
         checkpoint: &Checkpoint,
         rank: usize,
         ranks: usize,
+        draft: Option<&crate::V41Exl3Manifest>,
     ) -> Result<Self> {
         ensure!(
             matches!(ranks, 1 | 2) && rank < ranks,
             "ERNIE coordinator rank"
         );
-        let contract = weights::contract(cfg);
+        let is_draft = draft.is_some();
+        let selected = |name: &str| name.starts_with(weights::MTP_PREFIX) == is_draft;
+        let mut contract = weights::contract(cfg);
+        contract.retain(|name, _| selected(name));
         let mut expected: BTreeMap<String, Vec<usize>> = contract
             .iter()
-            .filter(|(n, e)| !n.starts_with(weights::MTP_PREFIX) && e.shape.len() == 2)
+            .filter(|(_, e)| e.shape.len() == 2)
             .map(|(n, e)| {
                 (
                     format!("{}.weight", n.strip_suffix(".weight").unwrap_or(n)),
@@ -160,7 +179,6 @@ impl TargetWeightPlan {
             .collect();
         for a in contract
             .keys()
-            .filter(|n| !n.starts_with(weights::MTP_PREFIX))
             .filter_map(|n| n.strip_suffix(".linear_o_group_proj"))
         {
             for (stem, shape) in weights::o_group_stems(cfg, a) {
@@ -170,12 +188,12 @@ impl TargetWeightPlan {
         let core = crate::formats::trellis_core::read_projections(
             checkpoint,
             &expected,
-            |name| !name.contains(".experts.") && !name.starts_with(weights::MTP_PREFIX),
+            |name| !name.contains(".experts.") && selected(name),
             weights::core_contract,
         )?;
         checkpoint.validate_fp8_roles_where(
-            "ERNIE target",
-            |n| !n.starts_with(weights::MTP_PREFIX),
+            "ERNIE dense weights",
+            selected,
             weights::fp8_role,
         )?;
         let mut linears = BTreeMap::new();
@@ -216,9 +234,6 @@ impl TargetWeightPlan {
             }
         }
         for (name, entry) in contract {
-            if name.starts_with(weights::MTP_PREFIX) {
-                continue;
-            }
             let stem = name.strip_suffix(".weight").unwrap_or(&name);
             if core.contains_key(stem) {
                 continue;
@@ -274,9 +289,11 @@ impl TargetWeightPlan {
             }
         }
         let mut mhc_scales = BTreeMap::new();
-        for layer in 0..cfg.layers {
+        let (prefix, blocks) = if is_draft { ("model.mtp", cfg.dspark_stages()) }
+            else { ("model.layers", cfg.layers) };
+        for layer in 0..blocks {
             for tag in ["self_attention_hyper_connection", "mlp_hyper_connection"] {
-                let stem = format!("model.layers.{layer}.{tag}");
+                let stem = format!("{prefix}.{layer}.{tag}");
                 let mut scales = Vec::new();
                 for alpha in ["alpha_pre", "alpha_post", "alpha_res"] {
                     scales.push(
@@ -311,6 +328,17 @@ impl TargetWeightPlan {
             }
         }
         let mut members = Vec::new();
+        let markov_lookup_source = if let Some(exl3) = draft {
+            for stage in 0..cfg.dspark_stages() {
+                let bytes = exl3.resident_arena_bytes_all_ranks(crate::V41Exl3Layer::Dspark(stage), ranks, false)?[rank];
+                members.push((format!("expert.{stage}"), usize::try_from(bytes)?));
+            }
+            let lookup = tensors.remove("model.mtp.markov_head.markov_w1.weight").context("ERNIE dSpark Markov W1")?;
+            ensure!(lookup.rows == (0..cfg.dspark_markov_rank) && lookup.cols == (0..cfg.vocab * 2),
+                "ERNIE Markov lookup source must be complete on each rank");
+            members.push(("model.mtp.markov_head.lookup".into(), lookup.bytes()));
+            Some(lookup)
+        } else { None };
         for stem in absorbed.keys() {
             members.push((
                 format!("{stem}.uk"),
@@ -338,7 +366,8 @@ impl TargetWeightPlan {
                 LinearStorage::Trellis(layout) => members.extend(layout.arena_tensors(stem)?),
             }
         }
-        let arena = WeightArenaLayout::new(format!("ernie55_flash.target.rank{rank}"), members)?;
+        let owner = if is_draft { "dspark" } else { "target" };
+        let arena = WeightArenaLayout::new(format!("ernie55_flash.{owner}.rank{rank}"), members)?;
         Ok(Self {
             rank,
             ranks,
@@ -346,6 +375,7 @@ impl TargetWeightPlan {
             tensors,
             mhc_scales,
             absorbed,
+            markov_lookup_source,
             arena,
         })
     }

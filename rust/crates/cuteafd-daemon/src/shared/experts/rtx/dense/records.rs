@@ -163,6 +163,8 @@ pub(crate) enum Job {
     /// quantized to FP8 into `target`.
     Quant { rows: Range<usize>, pitch: usize, col0: usize, cols: usize, layout: crate::shared::fp8_load_quant::Layout,
         rule: crate::shared::fp8_linear::Fp8Scales, target: Target },
+    /// Complete bounded BF16 source rows of ERNIE W1, transposed into its final lookup.
+    ErnieMarkov { first: usize, rows: usize, dst: CuteafdDeviceBuffer },
     /// The staged `kv_b` rows of `heads` heads absorbed into `uk`/`uv`.
     Absorb { heads: usize, nope: usize, v: usize, lat: usize, uk: CuteafdDeviceBuffer, uv: CuteafdDeviceBuffer },
     /// Absorb BF16 source into the reusable device staging backing, then apply
@@ -590,6 +592,14 @@ impl Step {
                 Job::Quant { ref rows, pitch, col0, cols, layout, rule, target } => {
                     load_timing::quantize(rows.len() * cols * 2, || kernels.quantize_from(staged, rows.clone(),
                         pitch, col0, cols, layout, rule, target, stream))?;
+                }
+                Job::ErnieMarkov { first, rows, dst } => {
+                    ensure!(dst.device_id == self.device, "ERNIE Markov lookup device");
+                    // SAFETY: the mounted staging is mapped pinned memory. Drain before reuse.
+                    unsafe {
+                        library.ernie_markov_transpose(staged.as_ptr(), self.bytes(), dst, first, rows, stream)?;
+                        library.cuda_stream_synchronize(stream)?;
+                    }
                 }
                 Job::Absorb { heads, nope, v, lat, uk, uv } => {
                     load_timing::quantize(heads * (nope + v) * lat * 2, || kernels.absorb_from(staged, heads, 0,

@@ -19,34 +19,77 @@ use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::families::ernie55_flash::fit::Fit;
 use std::{cell::RefCell, path::Path};
 
-#[derive(Default)]
-pub(crate) struct NoDraft;
-impl scheduler::DraftState for NoDraft {
-    fn pending_rows(&self) -> usize {
-        0
-    }
-    fn close(&mut self, _: u32) {}
+use super::dspark::Request as DraftRequest;
+
+enum Target<'e,'w,'a> {
+    Pair(&'e mut PairExecutor<'w,'a>),
+    Spark(&'e mut super::spark::SparkExecutor<'w,'a>),
 }
 
-pub(crate) struct ResidentBackend<'e, 'w, 'a> {
-    pair: RefCell<&'e mut PairExecutor<'w, 'a>>,
+impl<'w,'a> Target<'_,'w,'a> {
+    fn ranks(&self) -> &[super::RankExecutor<'w,'a>] {
+        match self { Self::Pair(pair) => &pair.ranks, Self::Spark(spark) => std::slice::from_ref(&spark.rank) }
+    }
+    fn prefix(&self) -> Result<TargetPrefix<'a>> {
+        match self { Self::Pair(pair) => Ok(pair.prefix()), Self::Spark(spark) => spark.prefix() }
+    }
+    fn require_live(&self) -> Result<()> {
+        match self { Self::Pair(pair) => pair.require_live(), Self::Spark(spark) => spark.cancellation().check() }
+    }
+    unsafe fn prefill_members(&mut self, placements: &mut [&mut Placement], sources: &[&[u32]],
+        heads: &[usize], units: &[Unit], pool: &RefPagePool, consume: &mut dyn FnMut(usize,DeviceLogits)->MemberOutcome)
+        -> Result<Vec<Result<()>>> {
+        match self {
+            Self::Pair(pair) => unsafe { pair.prefill_members(placements,sources,heads,units,pool,consume) },
+            Self::Spark(spark) => {
+                let mut outcomes = super::pair_prefill::MemberResults::new(placements.len());
+                unsafe { spark.prefill(placements,sources,heads,units,pool, |member, logits| {
+                    outcomes.consume(member, || consume(member, logits));
+                    Ok(())
+                })?; }
+                outcomes.finish()
+            }
+        }
+    }
+    unsafe fn prefill_direct(&mut self, p: &mut Placement, tokens: &[u32], rows: usize, units: &[Unit],
+        pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
+        ensure!(rows <= 1, "ERNIE direct prefill retains at most one head row");
+        let mut result = None;
+        for outcome in unsafe { self.prefill_members(&mut [p], &[tokens], &[rows], units, pool,
+            &mut |_, head| { result = Some(head); Ok(Ok(())) })? } { outcome?; }
+        Ok(result)
+    }
+
+    fn cancel(&mut self) -> Result<()> {
+        match self { Self::Pair(pair) => pair.cancel(), Self::Spark(spark) => spark.cancel_verify() }
+    }
+}
+
+pub(crate) struct TargetBackend<'e, 'w, 'a> {
+    target: RefCell<Target<'e, 'w, 'a>>,
     fit: &'e Fit,
     library: &'a NativeLibrary,
     profile: RefCell<[f64; 2]>,
 }
-impl<'e, 'w, 'a> ResidentBackend<'e, 'w, 'a> {
+impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
     pub(crate) fn new(pair: &'e mut PairExecutor<'w, 'a>, fit: &'e Fit) -> Self {
-        let library = pair.ranks[0].stream.device.library;
+        Self::from_target(Target::Pair(pair),fit)
+    }
+    pub(crate) fn for_spark(spark: &'e mut super::spark::SparkExecutor<'w,'a>, fit: &'e Fit) -> Self {
+        Self::from_target(Target::Spark(spark),fit)
+    }
+    fn from_target(target: Target<'e,'w,'a>, fit: &'e Fit) -> Self {
+        let library = target.ranks()[0].stream.device.library;
         Self {
-            pair: RefCell::new(pair),
+            target: RefCell::new(target),
             fit,
             library,
             profile: RefCell::default(),
         }
     }
     fn units(&self, span: usize, scoring: bool) -> Result<Vec<Unit>> {
-        let pair = self.pair.borrow();
-        let rank = &pair.ranks[0];
+        let pair = self.target.borrow();
+        let rank = &pair.ranks()[0];
         let limits = rank.batch_limits();
         // The selected-row plane is narrower than ordinary prefill staging.
         let width = if scoring {
@@ -54,6 +97,8 @@ impl<'e, 'w, 'a> ResidentBackend<'e, 'w, 'a> {
         } else {
             limits.rows
         };
+        let width = if rank.draft.is_some() { width.min(128) } else { width };
+        let waves = if rank.draft.is_some() || matches!(&*pair, Target::Spark(_)) { 1 } else { rank.ordinary.len() };
         if scoring && !width.is_multiple_of(64) {
             // Decode/head capacity may be as small as one row and need not
             // have the physical alignment of a prefill staging unit.
@@ -70,26 +115,28 @@ impl<'e, 'w, 'a> ResidentBackend<'e, 'w, 'a> {
                     segments: Vec::new(),
                     rows: start..span.min(start + width),
                     layers: 0..limits.layers,
-                    slot: index % rank.ordinary.len(),
+                    slot: index % waves,
                     barrier: false,
                 })
                 .collect());
         }
-        sequence_units(span, width, rank.ordinary.len(), limits.layers)
+        sequence_units(span, width, waves, limits.layers)
     }
     fn limits(&self) -> Limits {
         let geometry = self.geometry();
+        let taps = (!self.fit.draft_ranks.is_empty()).then_some(128);
+        let rows = geometry.prefill_rows.min(taps.unwrap_or(usize::MAX));
         Limits {
-            rows: geometry.prefill_rows,
-            chunk_rows: geometry.prefill_rows,
+            rows,
+            chunk_rows: rows,
             max_context: geometry.max_context,
-            taps: None,
+            taps,
         }
     }
 }
-impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
+impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     type Placement = Placement;
-    type Draft = NoDraft;
+    type Draft = DraftRequest;
     type History = ();
     type Coordinates = ();
     type Meta = ();
@@ -97,8 +144,8 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
     type Prefix = TargetPrefix<'a>;
 
     fn geometry(&self) -> scheduler::Geometry {
-        let pair = self.pair.borrow();
-        let limits = pair.ranks[0].batch_limits();
+        let pair = self.target.borrow();
+        let limits = pair.ranks()[0].batch_limits();
         scheduler::Geometry {
             family: "ernie55_flash",
             vocab_size: limits.vocab,
@@ -115,10 +162,10 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
         &self.profile
     }
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {
-        let pair = self.pair.borrow();
+        let pair = self.target.borrow();
         startup::selector_ready(
             selector,
-            &pair.ranks.each_ref().map(|r| r.stream.device.id),
+            &pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>(),
             &self.fit.selector,
         )
     }
@@ -135,11 +182,11 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
             !args.host_cache_bytes.enabled(),
             "ERNIE resident fit has no host prefix pool"
         );
-        let pair = self.pair.borrow();
+        let pair = self.target.borrow();
         Ok((
-            pair.prefix(),
+            pair.prefix()?,
             startup::serving_cache(
-                &pair,
+                &pair.prefix()?,
                 self.fit,
                 args.prefix_cache_entries,
                 args.prefix_cache_min_tokens,
@@ -155,7 +202,7 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
             job.media.is_empty() && job.image_groups.is_empty() && job.audio.is_empty(),
             "ERNIE resident target accepts text only"
         );
-        let cfg = self.pair.borrow().ranks[0].cfg;
+        let cfg = self.target.borrow().ranks()[0].cfg;
         let keys = MediaKeys::new(&tokens, u32::try_from(cfg.vocab)?, &[])?;
         let media = RequestMedia::new(vec![], cfg.hidden, tokens.len())?;
         Ok((scheduler::Prompt { job, tokens, keys }, media, vec![]))
@@ -205,7 +252,7 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
     }
     fn history(&self, _: &Placement) {}
     fn require_live(&self) -> Result<()> {
-        self.pair.borrow().require_live()
+        self.target.borrow().require_live()
     }
     fn log_table_stats(&self, _: &str) {}
     fn prefill_device(
@@ -218,7 +265,7 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
         let units = self.units(tokens.len(), false)?;
         // SAFETY: scheduler owns admitted pages and passes its post-COW pool.
         unsafe {
-            self.pair
+            self.target
                 .borrow_mut()
                 .prefill_direct(p, tokens, rows, &units, pool)
         }
@@ -245,7 +292,7 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
         let mut offset = 0;
         // SAFETY: scheduler owns the admitted placement. Each head is consumed on its rank stream.
         let outcomes = unsafe {
-            self.pair.borrow_mut().prefill_members(
+            self.target.borrow_mut().prefill_members(
                 &mut [p],
                 &[tokens],
                 &[rows],
@@ -273,7 +320,7 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
     }
     fn prefill_packed(
         &self,
-        sequences: &mut [scheduler::PrefillSeq<'_, Placement, NoDraft>],
+        sequences: &mut [scheduler::PrefillSeq<'_, Placement, DraftRequest>],
         pool: &RefPagePool,
         consume: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
@@ -293,7 +340,7 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
             sequence: 0,
             segments: Vec::new(),
             rows: 0..rows,
-            layers: 0..self.pair.borrow().ranks[0].cfg.layers,
+            layers: 0..self.target.borrow().ranks()[0].cfg.layers,
             slot: 0,
             barrier: false,
         };
@@ -301,7 +348,7 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
         let mut sources = Vec::new();
         for (i, (seq, segment)) in sequences.iter_mut().zip(segments).enumerate() {
             ensure!(
-                !seq.neural && seq.placement.len == seq.start,
+                (!seq.neural || !self.fit.draft_ranks.is_empty()) && seq.placement.len == seq.start,
                 "ERNIE packed ordinary frontier"
             );
             unit.segments.push(UnitSegment {
@@ -317,16 +364,11 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
         }
         let heads = vec![1; placements.len()];
         // SAFETY: scheduler supplies disjoint, bound placements after page admission/COW.
-        unsafe {
-            self.pair.borrow_mut().prefill_members(
-                &mut placements,
-                &sources,
-                &heads,
-                &[unit],
-                pool,
-                consume,
-            )
+        let outcomes = unsafe { self.target.borrow_mut().prefill_members(&mut placements, &sources, &heads, &[unit], pool, consume)? };
+        for (seq, outcome) in sequences.iter_mut().zip(&outcomes) {
+            if seq.neural && outcome.is_ok() { self.prefill_draft(seq.placement, seq.start, seq.tokens, seq.next, seq.draft)?; }
         }
+        Ok(outcomes)
     }
     fn verify_device(
         &self,
@@ -334,12 +376,18 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
         speculative: bool,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        ensure!(
-            !speculative,
-            "ERNIE resident verify supports ordinary decode"
-        );
-        // SAFETY: scheduler admitted each writable target slot and retains the receipt through accept.
-        unsafe { self.pair.borrow_mut().verify_resident(seq, pool).map(Some) }
+        let enabled = !self.fit.draft_ranks.is_empty();
+        ensure!(enabled || !speculative, "ERNIE target-only verify");
+        match &mut *self.target.borrow_mut() {
+            Target::Pair(pair) if enabled => unsafe { pair.verify_draft(seq,pool).map(Some) },
+            Target::Pair(pair) => unsafe { pair.verify_resident(seq,pool).map(Some) },
+            Target::Spark(spark) if enabled => unsafe { spark.verify_draft(seq,pool).map(Some) },
+            Target::Spark(spark) => {
+                let mut rows = Vec::new();
+                unsafe { spark.verify(seq,pool, |_,head| { rows.push(head); Ok(()) })?; }
+                super::joined_logits(&rows).map(Some)
+            }
+        }
     }
     fn score_device(
         &self,
@@ -347,7 +395,14 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
         // SAFETY: scheduler owns the admitted placements through publication.
-        unsafe { self.pair.borrow_mut().score_resident(seq, pool).map(Some) }
+        match &mut *self.target.borrow_mut() {
+            Target::Pair(pair) => unsafe { pair.score_resident(seq,pool).map(Some) },
+            Target::Spark(spark) => {
+                let mut rows = Vec::new();
+                unsafe { spark.score(seq,pool, |_,head| { rows.push(head); Ok(()) })?; }
+                super::joined_logits(&rows).map(Some)
+            }
+        }
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
         rows
@@ -361,36 +416,51 @@ impl<'a> Backend<'a> for ResidentBackend<'_, '_, 'a> {
             move || serde_json::json!({"kind":"ernie55_resident", "rows":rows}),
         )
     }
-    fn prefill_draft(
-        &self,
-        _: &Placement,
-        _: usize,
-        _: &[u32],
-        _: Option<u32>,
-        _: &mut NoDraft,
-    ) -> Result<()> {
-        anyhow::bail!("ERNIE resident target has no drafter")
+    fn restore_draft(&self, p: &Placement, frontier: usize, _: &[u32], state: &mut DraftRequest) -> Result<()> {
+        ensure!(p.len == frontier && !p.pending, "ERNIE restore draft frontier");
+        let pair = self.target.borrow();
+        for rank in pair.ranks() {
+            let lane = rank.draft.as_ref().context("ERNIE target-only rank lacks a draft restore")?;
+            ensure!(lane.context.try_borrow()?.frontier(p.slot)?.unwrap_or(0) == u64::try_from(frontier)?, "ERNIE restored ring frontier");
+        }
+        state.advanced(frontier,None);
+        Ok(())
     }
-    fn draft(
-        &self,
-        _: &mut [scheduler::DraftSeq<'_, Placement, NoDraft>],
-        _: &mut scheduler::DraftTiming,
-        _: &mut TokenSelector<'_>,
-    ) -> Result<Vec<Vec<u32>>> {
-        anyhow::bail!("ERNIE resident target has no drafter")
+    fn plan_draft_context(&self, p: &Placement, end: usize, points: &[usize]) -> Result<()> {
+        ensure!(end >= p.len && points.iter().all(|&pt| pt <= end), "ERNIE draft prefill frontier");
+        Ok(())
     }
-    fn accept(
-        &self,
-        verified: &mut [scheduler::Verified<'_, Placement, NoDraft, ()>],
-        speculative: bool,
-    ) -> Result<()> {
-        ensure!(
-            !speculative,
-            "ERNIE resident accept supports ordinary decode"
-        );
-        self.pair.borrow_mut().accept(verified)
+    fn prefill_draft(&self, p: &Placement, start: usize, chunk: &[u32], next: Option<u32>, state: &mut DraftRequest) -> Result<()> {
+        ensure!(start.checked_add(chunk.len()) == Some(p.len) && !p.pending, "ERNIE provisional draft prefill");
+        let pair = self.target.borrow();
+        for rank in pair.ranks() {
+            let lane = rank.draft.as_ref().context("ERNIE target-only rank lacks a drafter")?;
+            ensure!(lane.context.try_borrow()?.frontier(p.slot)? == Some(p.len as u64), "ERNIE target tap prefill frontier");
+        }
+        state.advanced(p.len, next);
+        Ok(())
+    }
+    fn draft(&self, seq: &mut [scheduler::DraftSeq<'_, Placement, DraftRequest>], timing: &mut scheduler::DraftTiming,
+        _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+        match &mut *self.target.borrow_mut() {
+            Target::Pair(pair) => pair.propose_draft(seq,timing), Target::Spark(spark) => spark.propose_draft(seq,timing),
+        }
+    }
+    fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
+        if self.fit.draft_ranks.is_empty() { cuteafd_core::HeadScore::None } else { cuteafd_core::HeadScore::Probability }
+    }
+    fn draft_head<'d>(&self, state: &'d DraftRequest) -> Option<&'d [f32]> { state.scores() }
+    fn accept(&self, verified: &mut [scheduler::Verified<'_, Placement, DraftRequest, ()>], speculative: bool) -> Result<()> {
+        let enabled = !self.fit.draft_ranks.is_empty();
+        ensure!(enabled || !speculative, "ERNIE target-only accept");
+        match &mut *self.target.borrow_mut() {
+            Target::Pair(pair) if enabled => pair.accept_draft(verified),
+            Target::Pair(pair) => pair.accept(verified),
+            Target::Spark(spark) if enabled => spark.accept_draft(verified),
+            Target::Spark(spark) => spark.accept(verified),
+        }
     }
     fn cancel(&self, _: &Placement) -> Result<()> {
-        self.pair.borrow_mut().cancel()
+        self.target.borrow_mut().cancel()
     }
 }

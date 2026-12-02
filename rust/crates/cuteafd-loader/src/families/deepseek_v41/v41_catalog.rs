@@ -929,7 +929,7 @@ fn read_expert_catalog_with_checkpoint(snapshot: &Path, config: &serde_json::Val
             "ERNIE target experts require native EXL3 MUL1");
         let shape = RoutedExpertShape { layers: cfg.layers, first_layer: cfg.first_dense,
             experts: cfg.experts, topk: cfg.topk, hidden: cfg.latent,
-            intermediate: cfg.moe_intermediate, draft_stages: 0, draft_experts: 0,
+            intermediate: cfg.moe_intermediate, draft_stages: cfg.dspark_stages(), draft_experts: cfg.experts,
             activation: cuteafd_core::ExpertActivation::Situ4_25 };
         let catalog = exl3_catalog_or_read(snapshot, shape, &[4, 5], checkpoint)?;
         ensure!(catalog.exl3().is_some_and(|m| m.codebook() == crate::formats::exl3_storage::Exl3Codebook::Mul1),
@@ -1558,7 +1558,8 @@ fn deepseek_v4_exl3_catalog_input(snapshot: &Path, weight_map: &BTreeMap<String,
                 let numbered = tensor.name.split_once(".experts.").is_some_and(|(_, tail)|
                     tail.split('.').next().is_some_and(|id| id.parse::<usize>().is_ok()));
                 ensure!(
-                    past_backbone || tensor.name.starts_with("model.mtp.") || !numbered,
+                    past_backbone || !numbered || (tensor.name.starts_with("model.mtp.")
+                        && manifest.naming != crate::V41Exl3Naming::Ernie55Flash),
                     "routed expert tensor {} is not in the EXL3 storage map",
                     tensor.name
                 );

@@ -2,9 +2,9 @@
 //! to the eventual rank executor; these calls preserve the E2 operand order.
 use super::programs::{rank_contracts};
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::{programs::{BoundProgram, Programs, Scalar, VocabularyHead, HeadMode,
+use cuteafd_ffi::{programs::{BoundProgram, Programs, Scalar, VocabularyHead,
     VOCABULARY_HEAD_WORKSPACE}, CuteafdDeviceBuffer as Buffer};
-use crate::shared::memory::{device::{Allocation, Device, Stream}, Tag};
+use crate::shared::{memory::{device::{Allocation, Device, Stream}, Tag}, target_head::{self, TargetHead as HeadRoute}};
 use std::collections::BTreeMap;
 
 pub(crate) struct NativeTarget<'a> {
@@ -16,7 +16,20 @@ pub(crate) struct NativeTarget<'a> {
 
 impl<'a> NativeTarget<'a> {
     pub fn load(programs: &Programs<'a>, tp: usize, rows: usize, context: usize) -> Result<Self> {
-        let contracts = rank_contracts(tp)?;
+        Self::load_contracts(programs, tp, rows, context, rank_contracts(tp)?)
+    }
+
+    pub(super) fn draft(programs: &Programs<'a>, tp: usize, rows: usize) -> Result<Self> {
+        let contracts = rank_contracts(tp)?.into_iter().filter(|c| {
+            matches!(c.name, "ernie55f_mhc_pre" | "ernie55f_mhc_post" | "ernie55f_router")
+                || (c.name.starts_with("ernie55f_vha_") && c.name.ends_with("_512"))
+                || c.name == format!("ernie55f_gate{}", 8192 / tp)
+        }).collect();
+        Self::load_contracts(programs, tp, rows, 0, contracts)
+    }
+
+    fn load_contracts(programs: &Programs<'a>, tp: usize, rows: usize, context: usize,
+        contracts: Vec<super::programs::Contract>) -> Result<Self> {
         // Preflight all names before loading any device module.
         for c in &contracts {
             c.validate(programs.spec(c.name)?, if c.name == "ernie55f_phase_target" { context } else { rows })?;
@@ -147,10 +160,17 @@ impl<'a> NativeTarget<'a> {
             attn.launch(&[b.query.ptr, b.positions.ptr, b.sequence_ids.ptr, b.compressed_pages.ptr,
                 b.compressed_cache.ptr, b.swa_read_slots.ptr, b.swa_cache.ptr, b.sink.ptr, b.out.ptr,
                 b.lse.ptr], &[count, stride], stream.raw)?;
-            self.get("ernie55f_commit")?.launch(&[b.compress_kv.ptr, b.compress_gate.ptr, b.ape.ptr,
-                b.meta.ptr, b.pending_kv.ptr, b.pending_score.ptr], &[count], stream.raw)?;
         }
         Ok(())
+    }
+
+    /// # Safety
+    /// All six E2 operands remain owned on this stream. Accepted row bounds
+    /// come from the same unpermuted projections that produced the pool.
+    pub unsafe fn commit_hca(&self, operands: [Buffer; 6], rows: usize, stream: &Stream<'_>) -> Result<()> {
+        ensure!(rows > 0 && rows <= self.capacity, "ERNIE HCA commit extent");
+        unsafe { self.get("ernie55f_commit")?.launch(&operands.map(|b| b.ptr),
+            &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
     /// mHC head collapse plus model RMSNorm, before the F32 vocabulary head.
@@ -205,6 +225,7 @@ pub(crate) struct HcaOperands {
 /// projection arithmetic. TP2 computes half the vocabulary per rank.
 pub(crate) struct TargetHead<'a> {
     head: VocabularyHead<'a>,
+    route: HeadRoute,
     _workspace: Allocation<'a>,
     vocab: usize,
     capacity: usize,
@@ -213,14 +234,29 @@ pub(crate) struct TargetHead<'a> {
 impl<'a> TargetHead<'a> {
     pub fn new(device: Device<'a>, tp: usize, capacity: usize) -> Result<Self> {
         ensure!(matches!(tp, 1 | 2) && capacity > 0, "ERNIE head geometry");
-        let vocab = 201216 / tp;
         let workspace = Allocation::new(device, VOCABULARY_HEAD_WORKSPACE, Tag::workspace("ernie55_flash/head"))?;
+        // The target must use the same fixed reduction at M1 and every verify width.
+        Self::from_workspace(device, tp, capacity, workspace, HeadRoute::Tensor)
+    }
+
+    /// The proposal head is not a target verifier; preserve its existing
+    /// pedantic GEMM route and packed drafter workspace.
+    pub(super) fn from_draft_workspace(device: Device<'a>, tp: usize, capacity: usize,
+        workspace: Allocation<'a>) -> Result<Self> {
+        Self::from_workspace(device, tp, capacity, workspace, HeadRoute::Exact)
+    }
+
+    fn from_workspace(device: Device<'a>, tp: usize, capacity: usize, workspace: Allocation<'a>,
+        route: HeadRoute) -> Result<Self> {
+        ensure!(matches!(tp, 1 | 2) && capacity > 0 && workspace.buffer.device_id == device.id
+            && workspace.buffer.bytes == VOCABULARY_HEAD_WORKSPACE, "ERNIE vocabulary owner differs from admission");
+        let vocab = 201216 / tp;
         let head = device.run(|| {
             // SAFETY: the workspace is retained behind the head and on its device.
             unsafe { device.library.vocabulary_head_rows(workspace.buffer.ptr, 4096,
-                u32::try_from(capacity)?, vocab as u32, HeadMode::Gemm) }
+                u32::try_from(capacity)?, vocab as u32, route.native_mode()) }
         })?;
-        Ok(Self { head, _workspace: workspace, vocab, capacity })
+        Ok(Self { head, route, _workspace: workspace, vocab, capacity })
     }
 
     /// # Safety
@@ -232,7 +268,7 @@ impl<'a> TargetHead<'a> {
             && weight.bytes >= self.vocab * 4096 * 2 && logits.bytes >= rows * self.vocab * 4,
             "ERNIE vocabulary projection extent");
         // SAFETY: admitted BF16 input/weight, F32 output, retained workspace.
-        unsafe { self.head.launch(input.ptr.cast(), weight.ptr.cast(), logits.ptr.cast(),
-            u32::try_from(rows)?, stream.raw) }
+        unsafe { target_head::launch(self.route, &self.head, input.ptr, weight.ptr, logits.ptr.cast(),
+            rows, stream.raw) }
     }
 }

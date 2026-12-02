@@ -1,0 +1,249 @@
+//! Private rank ownership and shared-scheduler proposal adapter.
+use super::{PairExecutor, RankExecutor};
+use super::super::{cache::Placement, deferred::DeferredHca, draft::DraftWeights, draft_context::DraftContext,
+    wave::{self, Member, Prediction}};
+use crate::shared::qwen::scheduler::{DraftSeq, DraftState, DraftTiming};
+use anyhow::{Context, Result, ensure};
+use cuteafd_ffi::{ernie55_flash::dspark::{MEMBERS, WIDTH}, programs::Programs};
+use cuteafd_loader::{families::ernie55_flash::fit::DraftRank, plan::{PlanInput, checkpoint::CoreView}};
+use std::{cell::RefCell, path::Path, rc::Rc, time::Instant};
+
+pub(super) struct DraftLane<'a> {
+    pub weights: DraftWeights<'a>,
+    pub context: Rc<RefCell<DraftContext<'a>>>,
+    pub deferred: RefCell<DeferredHca<'a>>,
+    pub view: CoreView,
+}
+impl<'a> DraftLane<'a> {
+    pub fn load(target: &RankExecutor<'_, 'a>, programs: &'a Programs<'a>, input: &PlanInput,
+        package: &Path, admitted: &DraftRank) -> Result<Self> {
+        let stream = target.stream.clone();
+        let context = DraftContext::new(stream.clone(), target.rank, &admitted.context, &admitted.rings,
+            admitted.write_descriptor_pinned)?;
+        let deferred = DeferredHca::new(stream.clone(), target.rank, target.cfg, admitted)?;
+        let weights = DraftWeights::load(stream.device, programs, input, package, target.rank, target.ranks, admitted)?;
+        Ok(Self { weights, context: Rc::new(RefCell::new(context)), deferred: RefCell::new(deferred), view: input.checkpoint().core_view() })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Request {
+    pub end: usize,
+    pub anchor: Option<u32>,
+    scores: Vec<f32>,
+}
+impl DraftState for Request {
+    fn pending_rows(&self) -> usize { usize::from(self.anchor.is_some()) }
+    fn close(&mut self, token: u32) { self.anchor = Some(token); }
+    fn restored(&mut self, frontier: usize) { self.end = frontier; self.anchor = None; self.scores.clear(); }
+}
+impl Request {
+    pub fn scores(&self) -> Option<&[f32]> { (!self.scores.is_empty()).then_some(&self.scores) }
+    pub fn advanced(&mut self, end: usize, next: Option<u32>) {
+        self.end = end;
+        self.anchor = next;
+        self.scores.clear();
+    }
+}
+
+/// The trained head scores each returned ID with a probability. The shared
+/// policy determines depth for every member. A full block needs seven phase
+/// positions; the final context tail continues through ordinary target rows.
+pub(super) fn propose(sequences: &mut [DraftSeq<'_, Placement, Request>], timing: &mut DraftTiming,
+    phase_rows: usize, mut run: impl FnMut(&[Member]) -> Result<Vec<Prediction>>) -> Result<Vec<Vec<u32>>> {
+    let start = Instant::now();
+    let mut eligible = Vec::new();
+    let mut seen = 0u64;
+    for (index, seq) in sequences.iter().enumerate() {
+        ensure!(seq.placement.slot < 64 && seq.depth <= WIDTH, "ERNIE scheduler draft extent");
+        let bit = 1u64 << seq.placement.slot;
+        ensure!(seen & bit == 0, "ERNIE repeated scheduler draft slot");
+        seen |= bit;
+        if seq.depth == 0 || seq.placement.len.checked_add(WIDTH).is_none_or(|end| end > phase_rows) { continue; }
+        ensure!(!seq.placement.pending && seq.placement.state_len == seq.placement.len && seq.seq.end == seq.placement.len,
+            "ERNIE target and draft frontiers differ");
+        eligible.push((index, Member { slot: seq.placement.slot, end: seq.seq.end as u64,
+            anchor: seq.seq.anchor.context("ERNIE scheduler draft lacks an anchor")? }));
+    }
+    let mut proposals = vec![Vec::new(); sequences.len()];
+    let mut scores = vec![Vec::new(); sequences.len()];
+    let mut calls = 0;
+    for group in eligible.chunks(MEMBERS) {
+        let members = group.iter().map(|(_, m)| *m).collect::<Vec<_>>();
+        let predictions = run(&members)?;
+        ensure!(predictions.len() == group.len(), "ERNIE draft result inventory");
+        for ((index, _), p) in group.iter().zip(predictions) {
+            let depth = sequences[*index].depth;
+            proposals[*index].extend_from_slice(&p.ids[..depth]);
+            scores[*index].extend_from_slice(&p.probabilities[..depth]);
+        }
+        calls += 1;
+    }
+    for (s, score) in sequences.iter_mut().zip(scores) { s.seq.scores = score; }
+    timing.steps += calls;
+    timing.seconds += start.elapsed().as_secs_f64();
+    Ok(proposals)
+}
+
+impl<'w, 'a> PairExecutor<'w, 'a> {
+    pub(super) fn propose_draft(&mut self, sequences: &mut [DraftSeq<'_, Placement, Request>], timing: &mut DraftTiming) -> Result<Vec<Vec<u32>>> {
+        self.require_live()?;
+        ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE propose during target verify");
+        let [left, right] = &mut self.ranks;
+        let phases = [left.phases.mla.buffer, right.phases.mla.buffer];
+        let [a,b] = [&mut left.draft, &mut right.draft].map(|lane| lane.as_mut());
+        let (a,b) = (a.context("missing ERNIE lead drafter")?, b.context("missing ERNIE peer drafter")?);
+        let ca = a.context.try_borrow()?;
+        let cb = b.context.try_borrow()?;
+        let exchange = &self.exchange;
+        let mut abort = || { let _ = exchange.publish_abort(); };
+        let result = propose(sequences, timing, phases[0].bytes / 256, |members| unsafe {
+            wave::pair([&mut a.weights,&mut b.weights], [&left.forward,&right.forward], [&ca,&cb], phases,
+                members, exchange, &self.meet, &self.head, &mut abort)
+        });
+        drop((ca,cb));
+        if result.is_err() { self.terminate(); }
+        result
+    }
+}
+
+
+impl<'w, 'a> RankExecutor<'w, 'a> {
+    pub(super) fn draft_begin(&self, rows: usize, verify: bool) -> Result<()> {
+        if let Some(lane) = &self.draft {
+            lane.context.try_borrow_mut()?.begin(rows)?;
+            if verify { lane.deferred.try_borrow_mut()?.begin(rows)?; }
+        }
+        Ok(())
+    }
+
+    /// Capture the target output after its FFN and mHC residual publication.
+    pub(super) unsafe fn tap_draft(&self, layer: usize, residual: cuteafd_ffi::CuteafdDeviceBuffer,
+        first: usize, rows: usize) -> Result<()> {
+        if let Some(lane) = self.draft.as_ref().filter(|_| (40..=42).contains(&layer)) {
+            unsafe { lane.context.try_borrow_mut()?.capture(layer, residual, self.section.buffer("positions")?, first, rows)?; }
+        }
+        Ok(())
+    }
+
+    pub(super) unsafe fn project_draft(&self) -> Result<()> {
+        if let Some(lane) = &self.draft {
+            unsafe { lane.context.try_borrow_mut()?.project(&lane.weights, self.phases.mla.buffer)?; }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn full_spans(batch: &super::super::cache::HcaBatch) -> Result<Vec<super::super::draft_context::Append>> {
+    let mut first = 0;
+    let mut spans = Vec::new();
+    while first < batch.compressor.len() {
+        let m = batch.compressor[first];
+        let last = usize::try_from(m[3])?;
+        ensure!(m[2] == first as i32 && last > first && last <= batch.compressor.len(), "ERNIE tap append span");
+        spans.push(super::super::draft_context::Append { slot: usize::try_from(m[1])?, start: u64::try_from(m[0])?,
+            first, rows: last-first });
+        first = last;
+    }
+    Ok(spans)
+}
+
+impl<'w,'a> PairExecutor<'w,'a> {
+    pub(super) fn commit_full_draft(&self, batch: &super::super::cache::HcaBatch) -> Result<()> {
+        let [a,b] = &self.ranks;
+        let Some(left) = &a.draft else { return Ok(()); };
+        let right = b.draft.as_ref().context("missing ERNIE peer draft")?;
+        let spans = full_spans(batch)?;
+        for rank in [a,b] { unsafe { rank.project_draft()?; } }
+        let mut ca = left.context.try_borrow_mut()?;
+        let mut cb = right.context.try_borrow_mut()?;
+        let (wa,wb) = (ca.prepare(&spans)?, cb.prepare(&spans)?);
+        self.require_live()?;
+        wa.publish()?;
+        wb.publish()?;
+        self.require_live()
+    }
+
+    pub(super) unsafe fn verify_draft(&mut self, sequences: &mut [(&mut Placement, &[u32])],
+        pool: &cuteafd_engine::prefix::RefPagePool) -> Result<crate::shared::token_io::DeviceLogits> {
+        use super::super::request::SpecVerify;
+        self.require_live()?;
+        ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE verify already pending");
+        let pass = SpecVerify::new(sequences, self.ranks[0].batch_limits(), pool)?;
+        let mut guard = super::PairSubmission { owner: self, complete: false };
+        let pair = &mut *guard.owner;
+        for rank in &pair.ranks { rank.draft_begin(pass.rows(), true)?; }
+        for wave in pass.waves()? {
+            let rows = wave.input.tokens.len();
+            for rank in &pair.ranks {
+                rank.draft.as_ref().context("ERNIE missing deferred rank")?.deferred.try_borrow_mut()?.start_wave(wave.first, rows)?;
+            }
+            pair.begin_resident(0, &wave.input)?;
+            for layer in 0..pair.ranks[0].cfg.layers {
+                unsafe {
+                    pair.attention_resident_mode(0, &wave.input, layer, true)?;
+                    pair.ffn_resident(0, rows, layer)?;
+                    for rank in &pair.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, wave.first, rows)?; }
+                }
+            }
+            pair.finish_resident_at(0, &wave.input, wave.first)?.context("ERNIE missing verify wave head")?;
+        }
+        for rank in &pair.ranks { unsafe { rank.project_draft()?; } }
+        let lead = &pair.ranks[0];
+        let logits = super::transformed_view(lead.head_unit.buffer("transformed")?, pass.rows(), lead.cfg.vocab, &lead.stream)?;
+        pair.require_live()?;
+        pair.speculative = Some(pass);
+        guard.complete = true;
+        Ok(logits)
+    }
+
+    pub(super) fn accept_draft<H>(&mut self, verified: &mut [crate::shared::qwen::scheduler::Verified<'_, Placement, Request,H>]) -> Result<()> {
+        let pass = self.speculative.take().context("ERNIE accept without a deferred receipt")?;
+        let mut guard = super::PairSubmission { owner: self, complete: false };
+        let pair = &mut *guard.owner;
+        let [r0,r1] = &pair.ranks;
+        let (a,b) = (r0.draft.as_ref().context("ERNIE missing lead draft")?,r1.draft.as_ref().context("ERNIE missing peer draft")?);
+        pass.accept(verified, |accepted, windows| {
+            let mut ca = a.context.try_borrow_mut()?;
+            let mut cb = b.context.try_borrow_mut()?;
+            let (wa,wb) = (ca.prepare(windows)?, cb.prepare(windows)?);
+            let mut da = a.deferred.try_borrow_mut()?;
+            let mut db = b.deferred.try_borrow_mut()?;
+            unsafe { super::super::deferred::accept(&mut [(&mut da,&r0.forward,&r0.cache),(&mut db,&r1.forward,&r1.cache)], accepted, || pair.require_live())?; }
+            wa.publish()?;
+            wb.publish()?;
+            pair.require_live()
+        })?;
+        for v in verified {
+            if let Some((_,next)) = v.kept { v.seq.advanced(v.placement.state_len, Some(next)); }
+        }
+        guard.complete = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ernie_scheduler_proposals_use_shared_depth_and_preserve_absolute_slot_order() -> Result<()> {
+        let placements = (0..64).map(|i| Placement { slot: 63-i, len: if i==0 {1023} else {127}, state_len: if i==0 {1023} else {127},
+            pending:false, units:Vec::new() }).collect::<Vec<_>>();
+        let mut requests = placements.iter().map(|p| Request { end:p.len, anchor: Some(p.slot as u32), scores:Vec::new() }).collect::<Vec<_>>();
+        let mut inputs = requests.iter_mut().zip(&placements).enumerate().map(|(i,(seq,placement))| DraftSeq {
+            placement, seq, depth:i%7+1 }).collect::<Vec<_>>();
+        let mut timing = DraftTiming::default();
+        let ids = propose(&mut inputs, &mut timing, 1024, |members| {
+            assert!(members.len() <= 8);
+            Ok(members.iter().map(|m| Prediction { ids:[m.anchor;WIDTH], probabilities:[0.5;WIDTH] }).collect())
+        })?;
+        assert!(ids[0].is_empty() && inputs[0].seq.scores().is_none());
+        for (i,result) in ids.iter().enumerate().skip(1) {
+            assert_eq!(result, &vec![placements[i].slot as u32; inputs[i].depth]);
+            assert_eq!(inputs[i].seq.scores().unwrap().len(), inputs[i].depth);
+        }
+        assert_eq!(timing.steps,8);
+        Ok(())
+    }
+}

@@ -107,3 +107,47 @@ fn a_full_restore_after_a_lookup_counts_one_hit() {
     let metrics = cache.metrics();
     assert_eq!((metrics.restores, metrics.host_hits), (1, 1));
 }
+
+#[test]
+fn draft_mark_promotion_selectively_restores_only_the_requested_slabs() {
+    use crate::common_hc_5::pattern;
+    let mut cache = default_cache(8 * CHUNK as u64, StoreMode::OnRetain);
+    let mut device = Device::new(DEVICE_BYTES);
+    let snapshot = snapshot(&mut device, SnapshotKind::Turn, &tokens(8), 2, true, 1);
+    write_snapshot(cache.engine_mut(), &snapshot);
+    store_resident(&mut cache, &snapshot, 7);
+    let key = cache.peek(&tokens(8)).unwrap().key;
+    let target = target(&mut device, &snapshot, 2);
+    let draft = target.draft.as_ref().unwrap();
+
+    // Existing mark-only callers leave the independent draft slab untouched.
+    for dst in draft { cache.engine_mut().write_device(*dst, &vec![0xa5; dst.bytes]); }
+    assert!(matches!(cache.restore_mark(key, target.tail.clone()), RestoreOutcome::Done { .. }));
+    for dst in draft { assert_eq!(cache.engine_mut().read_device(*dst), vec![0xa5; dst.bytes]); }
+
+    assert!(matches!(cache.restore_mark_with_draft(key, target.tail.clone(), Some(draft.clone())), RestoreOutcome::Done { .. }));
+    for (src, dst) in snapshot.tail.iter().zip(&target.tail)
+        .chain(snapshot.draft.as_ref().unwrap().iter().zip(draft)) {
+        assert_eq!(cache.engine_mut().read_device(*dst), pattern(*src));
+    }
+}
+
+#[test]
+fn missing_or_oversized_draft_mark_is_not_published_as_a_restore() {
+    use cuteafd_hostcache::pool::testing::layout;
+    for has_draft in [false, true] {
+        let mut cache = default_cache(8 * CHUNK as u64, StoreMode::OnRetain);
+        let mut device = Device::new(DEVICE_BYTES);
+        let snapshot = snapshot(&mut device, SnapshotKind::Turn, &tokens(8), 2, has_draft, 1);
+        write_snapshot(cache.engine_mut(), &snapshot);
+        store_resident(&mut cache, &snapshot, 7);
+        let key = cache.peek(&tokens(8)).unwrap().key;
+        let target = target(&mut device, &snapshot, 2);
+        let bytes = layout().draft + usize::from(has_draft);
+        let bad = device.range(bytes);
+        assert_eq!(cache.restore_mark_with_draft(key, target.tail, Some(vec![bad])), RestoreOutcome::Failed);
+        assert_eq!(cache.metrics().restores, 0);
+        assert_eq!(cache.metrics().host_hits, 0);
+        assert_eq!(cache.metrics().restore_failures, 1);
+    }
+}

@@ -39,7 +39,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let mut pool = crate::placement::PoolFacts::new(context, opts.pool_tokens, crate::families::ernie55_flash::kv::UNIT_TOKENS);
     pool.target = opts.target_pool_tokens.filter(|&t| t > 0);
     let routed = model.cfg.routed_layers().len();
-    let mark_bytes = TargetCacheGeometry::total_mark_bytes(&model.cfg, opts.rtx_bytes.len(), formats);
+    let mark_bytes = TargetCacheGeometry::total_mark_bytes(&model.cfg, opts.rtx_bytes.len(), opts.native_mtp_layers > 0, formats);
     let prefix_mark_slots = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
         opts.resolved_concurrency("ernie55_flash"), opts.prefix_entries("ernie55_flash"),
         mark_bytes, opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)));
@@ -71,6 +71,11 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         .map(|d| d.items.iter().filter(|item| item.category == cuteafd_core::memory_layout::Category::Experts)
             .map(|item| item.bytes).sum::<u64>()).max().unwrap_or(0);
     report.spark_rank_share = if model.experts.target_bytes() == 0 { 0.0 } else { widest as f64 / model.experts.target_bytes() as f64 };
+    for (rank, draft) in solved.draft_ranks.iter().enumerate() {
+        report.bytes_by_owner.insert(format!("dSpark rank {rank} pinned write descriptors"), draft.write_descriptor_pinned as u64);
+        report.bytes_by_owner.insert(format!("dSpark rank {rank} pinned HCA accept"), fit::VERIFY_META_BYTES as u64);
+        report.bytes_by_owner.insert(format!("dSpark rank {rank} pinned proposal wave"), draft.wave_pinned as u64);
+    }
     for owner in &solved.spark_pinned {
         report.bytes_by_owner.insert(owner.id.clone(), owner.bytes);
     }

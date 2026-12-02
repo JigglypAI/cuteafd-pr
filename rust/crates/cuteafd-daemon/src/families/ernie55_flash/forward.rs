@@ -4,7 +4,7 @@ use super::{
     cache::{CacheRank, HcaBatch},
     mla::{MlaNative, AttentionUnit},
     native::{HcaOperands, NativeTarget, TargetHead},
-    projections::TargetProjections,
+    projections::RankProjections,
 };
 use crate::shared::{
     dense_trellis::ProjectionScratch,
@@ -14,7 +14,7 @@ use crate::shared::{
 use anyhow::{Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::ErnieTargetOps};
 
-fn view(buffer: Buffer, offset: usize) -> Result<Buffer> {
+pub(super) fn view(buffer: Buffer, offset: usize) -> Result<Buffer> {
     ensure!(offset < buffer.bytes, "ERNIE row slice extent");
     Ok(Buffer {
         ptr: buffer.ptr.wrapping_byte_add(offset),
@@ -24,9 +24,9 @@ fn view(buffer: Buffer, offset: usize) -> Result<Buffer> {
 }
 
 /// Per-device ordinary producers. Projection scratch is lane-local and
-/// serialized; persistent rank weights live behind `TargetProjections`.
+/// serialized; persistent rank weights live behind `RankProjections`.
 pub(crate) struct Forward<'w, 'a> {
-    pub weights: &'w TargetProjections<'a>,
+    pub weights: &'w RankProjections<'a>,
     pub native: &'w NativeTarget<'a>,
     device: Device<'a>,
     rowwise: ErnieTargetOps<'a>,
@@ -77,7 +77,7 @@ pub(crate) struct FfnBuffers {
 
 impl<'w, 'a> Forward<'w, 'a> {
     pub fn new(
-        weights: &'w TargetProjections<'a>,
+        weights: &'w RankProjections<'a>,
         native: &'w NativeTarget<'a>,
         device: Device<'a>,
         rank: usize,
@@ -91,21 +91,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         let rowwise = device.run(|| device.library.ernie_target_ops())?;
         // Candidate E2 DSA worker owns the forward query producer too. This
         // resolves its real ABI, not a second local HCA implementation.
-        let heads = 64 / ranks;
-        let name = format!("ernie55_hca_query_h{heads}");
-        let pointers = ["raw", "positions", "phase", "query"];
-        let spec = programs.spec(&name)?;
-        ensure!(
-            spec.capacity_rows as usize >= rows
-                && spec.scalar_kinds == b"i"
-                && spec.scratch.is_empty()
-                && spec.geometry["heads"] == heads
-                && spec.geometry["dim"] == 512
-                && spec.geometry["eps"] == 1e-6
-                && spec.geometry["rope"] == 64,
-            "ERNIE candidate HCA query ABI"
-        );
-        let query = device.run(|| programs.bound(&name, &pointers))?;
+        let query = super::block::load_query(device, programs, ranks, rows)?;
         let add = device.run(|| device.library.bf16_add())?;
         let mut strides = cfg.mla_layers().into_iter()
             .filter(|&layer| cfg.mla_owner(layer, ranks) == Some(rank))
@@ -128,6 +114,11 @@ impl<'w, 'a> Forward<'w, 'a> {
             rank,
             ranks,
         })
+    }
+
+    fn target_block(&self) -> super::block::BlockOps<'_, 'a> {
+        super::block::BlockOps { weights: self.weights, native: self.native, device: self.device, rowwise: &self.rowwise,
+            add: &self.add, query: &self.query, rank: self.rank, ranks: self.ranks, rows: self.query_rows, namespace: "model.layers" }
     }
 
     /// # Safety
@@ -288,53 +279,9 @@ impl<'w, 'a> Forward<'w, 'a> {
         stream: &Stream<'_>,
     ) -> Result<()> {
         let a = format!("model.layers.{layer}.self_attn");
-        let norm = self.weights.tensor(&format!("{a}.q_layernorm.weight"))?;
-        ensure!(
-            self.weights
-                .layout(&format!("{a}.linear_q_down_proj"))?
-                .shape
-                == [1024, 4096],
-            "HCA query down shape"
-        );
         self.device.run(|| unsafe {
-            self.weights.project(
-                &format!("{a}.linear_q_down_proj"),
-                rows,
-                x,
-                b.q_down,
-                scratch,
-                stream,
-            )?;
-            self.device.library.cuda_ds4_rmsnorm_bf16_rne_async(
-                b.q_down,
-                norm,
-                b.q_latent,
-                rows as i32,
-                1024,
-                1e-6,
-                stream.raw,
-            )?;
-            self.weights.project(
-                &format!("{a}.linear_q_up_proj"),
-                rows,
-                b.q_latent,
-                b.q_raw,
-                scratch,
-                stream,
-            )?;
-            ensure!(
-                rows > 0
-                    && rows <= self.query_rows
-                    && b.positions.bytes >= rows * 4
-                    && b.phase.bytes >= context * 64 * 4
-                    && b.query.bytes >= rows * (64 / self.ranks) * 512 * 2,
-                "ERNIE HCA query extent"
-            );
-            self.query.launch(
-                &[b.q_raw.ptr, b.positions.ptr, b.phase.ptr, b.query.ptr],
-                &[cuteafd_ffi::programs::Scalar::I32(i32::try_from(rows)?)],
-                stream.raw,
-            )?;
+            self.target_block().query(layer, rows, context, x, b.q_down, b.q_latent, b.q_raw, b.query,
+                b.positions, b.phase, scratch, stream)?;
             // SWA E2 owns KV norm + rotation + native record packing. Compressor
             // E2 owns its independent norm and phase after pooling.
             self.weights.project(
@@ -384,6 +331,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         let cp = format!("{a}.core_attention.compressor");
         let (pending_kv, pending_score) = cache.pending_planes(hca_index)?;
         let rows = batch.positions.len();
+        cache.check_stage_rows(rows)?;
         self.device.run(|| unsafe {
             self.native.hca(
                 HcaOperands {
@@ -414,279 +362,23 @@ impl<'w, 'a> Forward<'w, 'a> {
                 rows,
                 batch.table_stride,
                 stream,
-            )?;
-            cache.commit_swa(hca_index, batch, stream)
-        })
-    }
-
-    /// # Safety
-    /// Caller retains admitted mHC buffers. Alpha weights are packed in the
-    /// exact E2 order during arena loading, not recomputed per row.
-    pub unsafe fn mhc_pre(
-        &self,
-        layer: usize,
-        ffn: bool,
-        rows: usize,
-        residual: Buffer,
-        post: Buffer,
-        comb: Buffer,
-        y: Buffer,
-        scratch: Buffer,
-        stream: &Stream<'_>,
-    ) -> Result<()> {
-        let tag = if ffn {
-            "mlp_hyper_connection"
-        } else {
-            "self_attention_hyper_connection"
-        };
-        let p = format!("model.layers.{layer}.{tag}");
-        let norm = format!(
-            "model.layers.{layer}.{}.weight",
-            if ffn {
-                "post_attention_layernorm"
-            } else {
-                "input_layernorm"
-            }
-        );
-        self.device.run(|| unsafe {
-            self.native.mhc_pre(
-                [
-                    residual,
-                    self.weights.tensor(&format!("{p}.mapping_proj.weight"))?,
-                    self.weights.tensor(&format!("{p}.scale"))?,
-                    self.weights.tensor(&format!("{p}.bias"))?,
-                    self.weights.tensor(&norm)?,
-                    post,
-                    comb,
-                    y,
-                    scratch,
-                ],
-                rows,
-                stream,
             )
         })
     }
 
     /// # Safety
-    /// Ordinary complete output, not a partial rank output. The existing E2
-    /// post mixer owns the residual combination arithmetic.
-    pub unsafe fn mhc_post(
-        &self,
-        rows: usize,
-        x: Buffer,
-        residual: Buffer,
-        post: Buffer,
-        comb: Buffer,
-        out: Buffer,
-        stream: &Stream<'_>,
-    ) -> Result<()> {
+    /// Projection views, metadata and cache are live on the rank's retained
+    /// stream. Ordinary decode calls immediately; speculative verify passes
+    /// the accepted per-span ends after all target readers finish.
+    pub(super) unsafe fn commit_hca(&self, layer: usize, ordinal: usize, projections: [Buffer;2],
+        meta: Buffer, rows: usize, swa: &[(i32,i32)], cache: &CacheRank<'_>, stream: &Stream<'_>) -> Result<()> {
+        let ape = self.weights.tensor(&format!("model.layers.{layer}.self_attn.core_attention.compressor.ape"))?;
+        let (kv, score) = cache.pending_planes(ordinal)?;
+        ensure!(stream.device.id == self.device.id && [projections[0], projections[1], meta, ape, kv, score].iter()
+            .all(|b| b.device_id == self.device.id), "ERNIE HCA commit rank");
         self.device.run(|| unsafe {
-            self.native
-                .mhc_post([x, residual, post, comb, out], rows, stream)
-        })
-    }
-
-    /// # Safety
-    /// The E2 low-rank output is F32 and remains owned through the TP2 meet.
-    pub unsafe fn hca_vha_partial(
-        &self,
-        layer: usize,
-        rows: usize,
-        o: Buffer,
-        z: Buffer,
-        stream: &Stream<'_>,
-    ) -> Result<()> {
-        let u = self
-            .weights
-            .tensor(&format!("model.layers.{layer}.self_attn.vha_postmix_U"))?;
-        self.device
-            .run(|| unsafe { self.native.vha_partial(false, o, u, z, rows, stream) })
-    }
-
-    /// # Safety
-    /// `z` is complete across all heads, with phase and position views retained.
-    pub unsafe fn hca_vha_apply(
-        &self,
-        layer: usize,
-        rows: usize,
-        o: Buffer,
-        z: Buffer,
-        positions: Buffer,
-        phase: Buffer,
-        out: Buffer,
-        stream: &Stream<'_>,
-    ) -> Result<()> {
-        let v = self
-            .weights
-            .tensor(&format!("model.layers.{layer}.self_attn.vha_postmix_V"))?;
-        self.device.run(|| unsafe {
-            self.native
-                .hca_vha_apply([o, v, z, positions, phase, out], rows, stream)
-        })
-    }
-
-    /// # Safety
-    /// `mixed` is the E2 HCA apply result with the complete FP32 VHA meet.
-    /// Group planes are independent, nonaliasing scratch; input/output rows
-    /// and lane storage survive until this stream drains.
-    pub unsafe fn hca_output(
-        &self,
-        layer: usize,
-        rows: usize,
-        b: &HcaOutput,
-        scratch: Option<&ProjectionScratch<'_>>,
-        stream: &Stream<'_>,
-    ) -> Result<()> {
-        let a = format!("model.layers.{layer}.self_attn");
-        let count = 8 / self.ranks;
-        ensure!(
-            rows > 0
-                && rows <= 4096
-                && stream.device.id == self.device.id
-                && b.mixed.bytes >= rows * count * 4096 * 2
-                && b.group_in.bytes >= rows * 4096 * 2
-                && b.group_out.bytes >= rows * 1024 * 2
-                && b.grouped.bytes >= rows * count * 1024 * 2,
-            "ERNIE HCA group views"
-        );
-        self.device.run(|| unsafe {
-            for local in 0..count {
-                let g = self.rank * count + local;
-                let stem = format!("{a}.linear_o_group_proj.groups.{g}");
-                ensure!(
-                    self.weights.layout(&stem)?.shape == [1024, 4096],
-                    "HCA group geometry"
-                );
-                self.device.library.copy_d2d_2d_async(
-                    b.group_in,
-                    8192,
-                    view(b.mixed, local * 8192)?,
-                    count * 8192,
-                    8192,
-                    rows,
-                    stream.raw,
-                )?;
-                self.weights
-                    .project(&stem, rows, b.group_in, b.group_out, scratch, stream)?;
-                self.device.library.copy_d2d_2d_async(
-                    view(b.grouped, local * 2048)?,
-                    count * 2048,
-                    b.group_out,
-                    2048,
-                    2048,
-                    rows,
-                    stream.raw,
-                )?;
-            }
-            self.weights.project(
-                &format!("{a}.gate_proj"),
-                rows,
-                b.q_latent,
-                b.gate_logits,
-                scratch,
-                stream,
-            )?;
-            self.native
-                .output_gate(false, [b.grouped, b.gate_logits, b.gated], rows, stream)?;
-            self.weights.project(
-                &format!("{a}.o_proj"),
-                rows,
-                b.gated,
-                b.output,
-                scratch,
-                stream,
-            )
-        })
-    }
-
-    /// # Safety
-    /// Scratch is lane-local and all views are retained; TP2 downstream
-    /// completes the F32 partial and applies one egress before residual use.
-    pub unsafe fn ffn(
-        &self,
-        layer: usize,
-        shared: bool,
-        rows: usize,
-        x: Buffer,
-        b: &FfnBuffers,
-        scratch: Option<&ProjectionScratch<'_>>,
-        stream: &Stream<'_>,
-    ) -> Result<()> {
-        let (base, gate, up, down) = if shared {
-            (
-                format!("model.layers.{layer}.block_sparse_moe.shared_experts"),
-                "w1",
-                "w3",
-                "w2",
-            )
-        } else {
-            (
-                format!("model.layers.{layer}.mlp"),
-                "gate_proj",
-                "up_proj",
-                "down_proj",
-            )
-        };
-        let width = self.weights.layout(&format!("{base}.{gate}"))?.shape[0];
-        self.device.run(|| unsafe {
-            self.weights
-                .project(&format!("{base}.{gate}"), rows, x, b.gate, scratch, stream)?;
-            self.weights
-                .project(&format!("{base}.{up}"), rows, x, b.up, scratch, stream)?;
-            self.rowwise
-                .situ(b.gate, b.up, b.activated, rows, width, stream.raw)?;
-            self.weights.project(
-                &format!("{base}.{down}"),
-                rows,
-                b.activated,
-                b.output,
-                scratch,
-                stream,
-            )
-        })
-    }
-
-    /// # Safety
-    /// The expert execution owner consumes the retained BF16 latent and route
-    /// views. Routing weights are F32 and only the E2 router selects IDs.
-    pub unsafe fn latent_route(
-        &self,
-        layer: usize,
-        rows: usize,
-        x: Buffer,
-        latent: Buffer,
-        ids: Buffer,
-        probs: Buffer,
-        router_scratch: Buffer,
-        scratch: Option<&ProjectionScratch<'_>>,
-        stream: &Stream<'_>,
-    ) -> Result<()> {
-        let p = format!("model.layers.{layer}.block_sparse_moe");
-        self.device.run(|| unsafe {
-            self.native.router(
-                [
-                    x,
-                    self.weights.tensor(&format!("{p}.gate.weight"))?,
-                    self.weights.tensor(&format!("{p}.gate.weight_1"))?,
-                    self.weights
-                        .tensor(&format!("{p}.e_score_correction_bias"))?,
-                    self.weights
-                        .tensor(&format!("{p}.gate.routed_scaling_factor_param"))?,
-                    ids,
-                    probs,
-                    router_scratch,
-                ],
-                rows,
-                stream,
-            )?;
-            self.weights.project(
-                &format!("{p}.fc1_latent_proj"),
-                rows,
-                x,
-                latent,
-                scratch,
-                stream,
-            )
+            self.native.commit_hca([projections[0], projections[1], ape, meta, kv, score], rows, stream)?;
+            cache.commit_swa(ordinal, swa, stream)
         })
     }
 
@@ -767,55 +459,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         })
     }
 
-    /// # Safety
-    /// Both outputs are complete (shared K-split egress and replicated latent
-    /// expansion), with disjoint output retained through the E2 mHC post.
-    pub unsafe fn join_moe(
-        &self,
-        rows: usize,
-        routed: Buffer,
-        shared: Buffer,
-        out: Buffer,
-        stream: &Stream<'_>,
-    ) -> Result<()> {
-        ensure!(
-            rows > 0 && rows <= 4096 && stream.device.id == self.device.id,
-            "ERNIE MoE join geometry"
-        );
-        self.device.run(|| unsafe {
-            self.add
-                .launch(routed, shared, out, rows * 4096, stream.raw)
-        })
-    }
 
-    /// # Safety
-    /// `routed_sum` is the complete F32 weighted sum across workers/devices.
-    /// In particular no rank-local `latent_norm` is allowed before the meet.
-    pub unsafe fn latent_finish(
-        &self,
-        layer: usize,
-        rows: usize,
-        routed_sum: Buffer,
-        normalized: Buffer,
-        output: Buffer,
-        scratch: Option<&ProjectionScratch<'_>>,
-        stream: &Stream<'_>,
-    ) -> Result<()> {
-        let p = format!("model.layers.{layer}.block_sparse_moe");
-        let weight = self.weights.tensor(&format!("{p}.latent_norm.weight"))?;
-        self.device.run(|| unsafe {
-            self.rowwise
-                .latent_norm(routed_sum, weight, normalized, rows, stream.raw)?;
-            self.weights.project(
-                &format!("{p}.fc2_latent_proj"),
-                rows,
-                normalized,
-                output,
-                scratch,
-                stream,
-            )
-        })
-    }
 }
 
 /// Ordinary layer executor inputs. Both prefill Units and decode appends
@@ -849,7 +493,7 @@ impl OrdinaryRank<'_, '_, '_> {
 
     unsafe fn pre(&self, layer: usize, rows: usize) -> Result<()> {
         self.validate_rows(rows)?;
-        unsafe { self.forward.mhc_pre(layer, false, rows, self.residual, self.b("post")?,
+        unsafe { self.forward.target_block().mhc_pre(layer, false, rows, self.residual, self.b("post")?,
             self.b("comb")?, self.b("normalized")?, self.b("mhc_scratch")?, self.section.stream()) }
     }
 
@@ -866,7 +510,7 @@ impl OrdinaryRank<'_, '_, '_> {
     }
 
     unsafe fn post(&self, rows: usize, delta: Buffer) -> Result<()> {
-        unsafe { self.forward.mhc_post(rows, delta, self.residual, self.b("post")?,
+        unsafe { self.forward.target_block().mhc_post(rows, delta, self.residual, self.b("post")?,
             self.b("comb")?, self.output, self.section.stream()) }
     }
 
@@ -883,11 +527,11 @@ impl OrdinaryRank<'_, '_, '_> {
             sum: b(if tp2 { "latent_partial" } else { "latent_sum" })?,
         };
         unsafe {
-            self.forward.mhc_pre(layer, true, rows, self.residual, b("post")?, b("comb")?,
+            self.forward.target_block().mhc_pre(layer, true, rows, self.residual, b("post")?, b("comb")?,
                 b("normalized")?, b("mhc_scratch")?, stream)?;
-            self.forward.latent_route(layer, rows, b("normalized")?, views.latent, views.ids,
+            self.forward.target_block().latent_route(layer, rows, b("normalized")?, views.latent, views.ids,
                 views.weights, b("router_scratch")?, self.scratch, stream)?;
-            self.forward.ffn(layer, true, rows, b("normalized")?, &FfnBuffers {
+            self.forward.target_block().ffn(layer, true, rows, b("normalized")?, &FfnBuffers {
                 gate: b("ffn_gate")?, up: b("ffn_up")?, activated: b("ffn_activated")?,
                 output: b(if tp2 { "partial" } else { "shared_output" })?,
             }, self.scratch, stream)?;
@@ -902,20 +546,26 @@ impl OrdinaryRank<'_, '_, '_> {
         let b = |name| self.b(name);
         let stream = self.section.stream();
         unsafe {
-            self.forward.latent_finish(layer, rows, b("latent_sum")?, b("latent_norm")?,
+            self.forward.target_block().latent_finish(layer, rows, b("latent_sum")?, b("latent_norm")?,
                 b("latent_output")?, self.scratch, stream)?;
-            self.forward.join_moe(rows, b("latent_output")?, b("shared_output")?, b("delta")?, stream)?;
+            self.forward.target_block().join_moe(rows, b("latent_output")?, b("shared_output")?, b("delta")?, stream)?;
             self.post(rows, b("delta")?)
         }
     }
 
-    unsafe fn hca_produce(&self, layer: usize, hca_index: usize, batch: &HcaBatch) -> Result<()> {
+    unsafe fn hca_produce(&self, layer: usize, hca_index: usize, batch: &HcaBatch,
+        deferred: Option<&mut super::deferred::DeferredHca<'_>>) -> Result<()> {
         self.section.upload_hca(batch)?;
         let b = |n| self.b(n);
+        let stream = self.section.stream();
+        let immediate = deferred.is_none();
+        let [compress_kv, compress_gate] = match deferred {
+            Some(owner) => owner.producer(hca_index, batch.positions.len(), stream)?,
+            None => [b("compress_kv")?, b("compress_gate")?],
+        };
         let input = HcaInput {
             q_down: b("q_down")?, q_latent: b("q_latent")?, q_raw: b("q_raw")?,
-            query: b("query")?, kv: b("kv")?, compress_kv: b("compress_kv")?,
-            compress_gate: b("compress_gate")?, positions: self.section.buffer("positions")?,
+            query: b("query")?, kv: b("kv")?, compress_kv, compress_gate, positions: self.section.buffer("positions")?,
             phase: self.phases.hca.buffer,
         };
         let meta = HcaMetadata {
@@ -926,11 +576,14 @@ impl OrdinaryRank<'_, '_, '_> {
             swa_read_slots: self.section.buffer("swa_read_slots")?,
         };
         let rows = batch.positions.len();
-        let stream = self.section.stream();
         unsafe {
             self.forward.hca_input(layer, rows, self.section.context(), b("normalized")?, &input, self.scratch, stream)?;
             self.forward.hca_read(layer, hca_index, &input, &meta, batch, self.cache, b("attention")?, b("lse")?, stream)?;
-            self.forward.hca_vha_partial(layer, rows, b("attention")?, b("vha_partial")?, stream)
+            if immediate {
+                self.forward.commit_hca(layer, hca_index, [compress_kv, compress_gate], meta.compressor, rows,
+                    &batch.swa_commit, self.cache, stream)?;
+            }
+            self.forward.target_block().hca_vha_partial(layer, rows, b("attention")?, b("vha_partial")?, stream)
         }
     }
 
@@ -938,9 +591,9 @@ impl OrdinaryRank<'_, '_, '_> {
         let b = |n| self.b(n);
         let stream = self.section.stream();
         unsafe {
-            self.forward.hca_vha_apply(layer, rows, b("attention")?, vha, self.section.buffer("positions")?,
+            self.forward.target_block().hca_vha_apply(layer, rows, b("attention")?, vha, self.section.buffer("positions")?,
                 self.phases.hca.buffer, b("mixed")?, stream)?;
-            self.forward.hca_output(layer, rows, &HcaOutput {
+            self.forward.target_block().hca_output(layer, rows, &HcaOutput {
                 mixed: b("mixed")?, q_latent: b("q_latent")?, group_in: b("group_in")?,
                 group_out: b("group_out")?, grouped: b("grouped")?, gate_logits: b("gate_logits")?,
                 gated: b("gated")?, output,
@@ -967,6 +620,19 @@ pub(crate) unsafe fn ordinary_attention(
     ranks: &[OrdinaryRank<'_, '_, '_>],
     exchange: Option<(&PeerExchange<'_>, &F32Meet<'_>, [usize; 2])>,
 ) -> Result<()> {
+    unsafe { attention_with_commits(cfg, layer, batch, ranks, exchange, None) }
+}
+
+/// # Safety
+/// Same contract as ordinary_attention. For a deferred wave the exclusive
+/// lanes retain all per-layer staging, across every layer and through accept.
+pub(super) unsafe fn attention_with_commits(
+    cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig, layer: usize,
+    batch: &HcaBatch, ranks: &[OrdinaryRank<'_, '_, '_>],
+    exchange: Option<(&PeerExchange<'_>, &F32Meet<'_>, [usize; 2])>,
+    mut deferred: Option<&mut [&mut super::deferred::DeferredHca<'_>]>,
+) -> Result<()> {
+    ensure!(deferred.as_ref().is_none_or(|d| d.len() == ranks.len()), "ERNIE deferred rank count");
     let rows = batch.positions.len();
     ensure!(!batch.positions.is_empty() && matches!(ranks.len(), 1|2)
         && ranks.iter().enumerate().all(|(i, r)| r.forward.rank == i && r.forward.ranks == ranks.len()),
@@ -1006,8 +672,9 @@ pub(crate) unsafe fn ordinary_attention(
     } else {
         let hca_index = cfg.hca_layers().iter().position(|&l| l == layer)
             .ok_or_else(|| anyhow::anyhow!("ERNIE HCA layer ordinal"))?;
-        for r in ranks {
-            unsafe { r.hca_produce(layer, hca_index, batch)?; }
+        for (index, r) in ranks.iter().enumerate() {
+            let owner = deferred.as_deref_mut().map(|owners| &mut *owners[index]);
+            unsafe { r.hca_produce(layer, hca_index, batch, owner)?; }
         }
         if ranks.len() == 1 {
             let r = &ranks[0];
@@ -1063,9 +730,9 @@ pub(crate) unsafe fn ordinary_local_ffn(
         r.validate_rows(rows)?;
         let stream = r.section.stream();
         unsafe {
-            r.forward.mhc_pre(layer, true, rows, r.residual, r.b("post")?,
+            r.forward.target_block().mhc_pre(layer, true, rows, r.residual, r.b("post")?,
                 r.b("comb")?, r.b("normalized")?, r.b("mhc_scratch")?, stream)?;
-            r.forward.ffn(layer, false, rows, r.b("normalized")?, &FfnBuffers {
+            r.forward.target_block().ffn(layer, false, rows, r.b("normalized")?, &FfnBuffers {
                 gate: r.b("ffn_gate")?, up: r.b("ffn_up")?, activated: r.b("ffn_activated")?,
                 output: r.b(if ranks.len() == 2 { "partial" } else { "delta" })?,
             }, r.scratch, stream)?;

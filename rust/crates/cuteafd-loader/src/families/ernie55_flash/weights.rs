@@ -248,7 +248,7 @@ pub fn share(cfg: &Ernie55FlashConfig, name: &str, gpus: usize) -> Share {
     if FLASHINDEXER_LEAVES.iter().any(|leaf| stem.ends_with(leaf)) { return Share::Optional; }
     if gpus < 2 { return Share::Owner(0); }
     if stem == EMBED_STEM { return Share::Split; }
-    if stem == HEAD_STEM || stem.starts_with("model.mtp.markov_head.") { return Share::Split; }
+    if stem == HEAD_STEM || stem == "model.mtp.markov_head.markov_w2" { return Share::Split; }
     let (layer, tail) = block_tail(stem);
     if let Some(layer) = layer.filter(|&l| cfg.attention.get(l) == Some(&LayerAttention::MlaDsa)) {
         if tail.starts_with("self_attn.") {
@@ -267,7 +267,7 @@ pub fn share(cfg: &Ernie55FlashConfig, name: &str, gpus: usize) -> Share {
         (CoreSplit::Output | CoreSplit::Input, _) => Share::Split,
         // The native o-group matrix is group-major rows: halves are whole groups.
         (CoreSplit::Whole, _) if tail == "self_attn.linear_o_group_proj"
-            || (!name.starts_with(MTP_PREFIX) && matches!(tail, "self_attn.vha_postmix_U" | "self_attn.vha_postmix_V" | "self_attn.core_attention.attn_sink")) => Share::Split,
+            || matches!(tail, "self_attn.vha_postmix_U" | "self_attn.vha_postmix_V" | "self_attn.core_attention.attn_sink") => Share::Split,
         (CoreSplit::Whole, _) => Share::Replicated,
     }
 }

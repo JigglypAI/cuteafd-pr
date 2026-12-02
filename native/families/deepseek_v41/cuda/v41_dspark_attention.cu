@@ -19,15 +19,28 @@ __device__ float warp_sum(float x) {
   for(int n=16;n;n>>=1)x=__fadd_rn(x,__shfl_xor_sync(0xffffffffu,x,n));
   return x;
 }
-template<int Width>
+static_assert(sizeof(cuteafd_ernie55_draft_window_t) == 12);
+
+__device__ bool valid(cuteafd_v41_attention_window_t w, int slots) {
+  return w.slot < unsigned(slots) && w.valid_rows <= 128;
+}
+__device__ bool valid(cuteafd_ernie55_draft_window_t w, int slots) {
+  return w.slot >= 0 && w.slot < slots && w.first_row < 128 && w.valid_rows <= 128;
+}
+__device__ int ring_row(cuteafd_v41_attention_window_t, int key) { return key; }
+__device__ int ring_row(cuteafd_ernie55_draft_window_t w, int key) {
+  return (w.first_row + key) % 128;
+}
+
+template<int Width, int Heads=64, class Window=cuteafd_v41_attention_window_t>
 __global__ void attend(const __nv_bfloat16* query, const uint8_t* ring,
     const __nv_bfloat16* draft, const float* sink,
-    const cuteafd_v41_attention_window_t* windows, __nv_bfloat16* output,int slots) {
+    const Window* windows, __nv_bfloat16* output,int slots) {
   const int row=blockIdx.x, group=blockIdx.y, request=row/Width;
   const int tid=threadIdx.x,warp=tid/32,lane=tid%32;
   const auto window=windows[request];
-  const uint64_t base=(uint64_t(row)*64+group*16)*512;
-  if(window.slot>=unsigned(slots)||window.valid_rows>128) {
+  const uint64_t base=(uint64_t(row)*Heads+group*16)*512;
+  if(!valid(window,slots)) {
     for(int i=tid;i<16*512;i+=128)output[base+i]=__float2bfloat16(0);
     return;
   }
@@ -52,7 +65,7 @@ __global__ void attend(const __nv_bfloat16* query, const uint8_t* ring,
       const int key=start+i/32,col=(i%32)*16;
       __align__(16) __nv_bfloat16 value[16];
       if(key<int(window.valid_rows)) {
-        const uint8_t* row=ring+(uint64_t(window.slot)*128+key)*CUTEAFD_V41_DSPARK_KV_ROW_BYTES;
+        const uint8_t* row=ring+(uint64_t(window.slot)*128+ring_row(window,key))*CUTEAFD_V41_DSPARK_KV_ROW_BYTES;
         __align__(16) uint8_t packed[16];
         if(vector_ring) *reinterpret_cast<uint4*>(packed)=*reinterpret_cast<const uint4*>(row+col);
         else for(int j=0;j<16;++j)packed[j]=row[col+j];
@@ -138,18 +151,18 @@ bool disjoint(const void* a,uint64_t n,const void* b,uint64_t m) {
 }
 }
 namespace {
-template<int Width>
+template<int Width, int Heads=64, class Window=cuteafd_v41_attention_window_t>
 int32_t launch_attention(const uint16_t* query,const uint8_t* ring,
-    const uint16_t* draft,const float* sink,const cuteafd_v41_attention_window_t* windows,
+    const uint16_t* draft,const float* sink,const Window* windows,
     uint16_t* output,int32_t requests,int32_t slots,void* stream) {
   if(requests<1||requests>CUTEAFD_V41_MAX_DRAFT_MEMBERS||slots<1||slots>CUTEAFD_V41_MAX_REQUESTS)return cudaErrorInvalidValue;
-  const uint64_t q=uint64_t(requests)*Width*64*512*2,
+  const uint64_t q=uint64_t(requests)*Width*Heads*512*2,
       r=uint64_t(slots)*128*CUTEAFD_V41_DSPARK_KV_ROW_BYTES,d=uint64_t(requests)*Width*512*2;
   if(!span(output,q,32))return cudaErrorInvalidValue;
-  const void* inputs[]={query,ring,draft,sink,windows};const uint64_t sizes[]={q,r,d,256,uint64_t(requests)*8};
+  const void* inputs[]={query,ring,draft,sink,windows};const uint64_t sizes[]={q,r,d,Heads*sizeof(float),uint64_t(requests)*sizeof(Window)};
   const uint32_t align[]={32,1,2,4,4};
   for(int i=0;i<5;++i)if(!span(inputs[i],sizes[i],align[i])||!disjoint(inputs[i],sizes[i],output,q))return cudaErrorInvalidValue;
-  attend<Width><<<dim3(requests*Width,4),128,kSharedBytes,reinterpret_cast<cudaStream_t>(stream)>>>(
+  attend<Width,Heads,Window><<<dim3(requests*Width,Heads/16),128,kSharedBytes,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(query),ring,
       reinterpret_cast<const __nv_bfloat16*>(draft),sink,windows,reinterpret_cast<__nv_bfloat16*>(output),slots);
   return cudaGetLastError();
@@ -174,4 +187,19 @@ extern "C" int32_t cuteafd_v41_dspark_attention_fp8(const uint16_t* query,const 
     const uint16_t* draft,const float* sink,const cuteafd_v41_attention_window_t* windows,
     uint16_t* output,int32_t requests,int32_t slots,void* stream) {
   return launch_attention<5>(query,ring,draft,sink,windows,output,requests,slots,stream);
+}
+
+extern "C" int32_t cuteafd_ernie55_draft_attention_initialize(int32_t heads) {
+  if (heads == 32) return cudaFuncSetAttribute(attend<7,32,cuteafd_ernie55_draft_window_t>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes);
+  if (heads == 64) return cudaFuncSetAttribute(attend<7,64,cuteafd_ernie55_draft_window_t>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes);
+  return cudaErrorInvalidValue;
+}
+extern "C" int32_t cuteafd_ernie55_draft_attention(const uint16_t* query, const uint8_t* ring,
+    const uint16_t* draft, const float* sink, const cuteafd_ernie55_draft_window_t* windows,
+    uint16_t* output, int32_t slots, int32_t heads, void* stream) {
+  if (heads == 32) return launch_attention<7,32>(query,ring,draft,sink,windows,output,8,slots,stream);
+  if (heads == 64) return launch_attention<7,64>(query,ring,draft,sink,windows,output,8,slots,stream);
+  return cudaErrorInvalidValue;
 }

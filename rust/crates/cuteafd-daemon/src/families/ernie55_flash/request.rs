@@ -467,6 +467,77 @@ impl DecodeAppend {
     }
 }
 
+/// One scheduler verify transaction. The ordinary append owner validates COW
+/// page references and marks every placement pending before any device launch.
+/// Each physical wave retains global source row offsets until a single accept.
+pub(super) struct SpecVerify { append: DecodeAppend }
+
+pub(super) struct VerifyWave {
+    pub first: usize,
+    pub input: UnitInput,
+}
+
+impl SpecVerify {
+    pub fn new(sequences: &mut [(&mut Placement, &[u32])], limits: BatchLimits, pool: &RefPagePool) -> Result<Self> {
+        ensure!(sequences.iter().all(|(_, s)| (1..=8).contains(&s.len()))
+            && sequences.iter().map(|(_,s)| s.len()).sum::<usize>() <= 64, "ERNIE draft verify exceeds admitted wave rows");
+        Ok(Self { append: DecodeAppend::new(sequences, limits, pool, true)? })
+    }
+
+    pub fn rows(&self) -> usize { self.append.input.tokens.len() }
+
+    pub fn waves(&self) -> Result<Vec<VerifyWave>> {
+        let input = &self.append.input;
+        let mut out = Vec::new();
+        for group in input.heads.chunks(8) {
+            let first = group[0].rows.start;
+            let last = group.last().context("ERNIE empty verify wave")?;
+            let rows = first..last.rows.end;
+            let members = group[0].sequence..last.sequence+1;
+            let heads = group.iter().enumerate().map(|(sequence, h)| HeadRows { sequence, rows: h.rows.start-first..h.rows.end-first }).collect();
+            out.push(VerifyWave { first, input: UnitInput { tokens: input.tokens[rows.clone()].to_vec(),
+                batch: input.batch.verify_wave(members, rows)?, heads } });
+        }
+        Ok(out)
+    }
+
+    /// The callback validates/drains *all* participating target and draft
+    /// ranks. Scheduler token selection owns RNG and the correction or bonus.
+    /// The verified input count alone advances the recurrent frontiers.
+    pub fn accept<D,H>(self, verified: &mut [Verified<'_,Placement,D,H>],
+        commit: impl FnOnce(&super::deferred::Accepted, &[super::draft_context::Append]) -> Result<()>) -> Result<()> {
+        let pass = self.append;
+        ensure!(verified.len() == pass.frontiers.len(), "ERNIE deferred verify member inventory");
+        let mut first = 0;
+        let mut counts = Vec::with_capacity(verified.len());
+        let mut windows = Vec::with_capacity(verified.len());
+        for ((v, f), sent) in verified.iter().zip(&pass.frontiers).zip(&pass.tokens) {
+            ensure!(v.start == f.initial.len && v.first_row == first && v.rows == sent, "ERNIE deferred verify receipt differs");
+            let keep = match v.kept {
+                Some((n, _)) => {
+                    ensure!((1..=sent.len()).contains(&n), "ERNIE deferred acceptance exceeds span");
+                    f.check(v.placement, f.initial.len + n)?;
+                    windows.push(super::draft_context::Append { slot: f.initial.slot, start: f.initial.len as u64, first, rows: n });
+                    n
+                }
+                None => {
+                    ensure!(v.finished && (f.initial.len..=f.end).contains(&v.placement.len), "ERNIE invalid deferred retirement");
+                    f.check(v.placement, v.placement.len)?;
+                    0
+                }
+            };
+            counts.push(keep);
+            first += sent.len();
+        }
+        let accepted = super::deferred::Accepted::new(&pass.input.batch, &counts)?;
+        commit(&accepted, &windows)?;
+        for (v, &n) in verified.iter_mut().zip(&counts) {
+            if n > 0 { v.placement.state_len = v.start + n; v.placement.pending = false; }
+        }
+        Ok(())
+    }
+}
+
 /// Must be consumed by ordinary accept or dropped with retirement of the
 /// corresponding requests. An unaccepted step cannot capture a prefix mark.
 pub(crate) struct PendingOrdinaryDecode {
@@ -529,6 +600,47 @@ mod tests {
             vocab: 201216,
             layers: 43,
         }
+    }
+
+    #[test]
+    fn ernie_verify_waves_retain_original_staging_rows_and_publish_after_accept() -> Result<()> {
+        for count in [1usize, 8, 32, 33, 64] {
+            let mut pool = RefPagePool::new(128, HCA_SOURCE_PAGE);
+            let mut placements = (0..count).map(|slot| Ok::<_, anyhow::Error>(Placement {
+                units: pool.alloc(2)?, slot: 63-slot, len: 254, state_len: 254, pending: false
+            })).collect::<Result<Vec<_>>>()?;
+            let tokens = (0..count).map(|i| vec![11+i as u32; if count <= 8 {8} else {1}]).collect::<Vec<_>>();
+            let mut seq = placements.iter_mut().zip(&tokens).map(|(p,t)| (p,t.as_slice())).collect::<Vec<_>>();
+            let pass = SpecVerify::new(&mut seq, BatchLimits {pages:128,slots:64,..limits()}, &pool)?;
+            let waves = pass.waves()?;
+            let mut checked = 0;
+            for wave in &waves {
+                assert_eq!(wave.first, checked);
+                assert!(wave.input.heads.len() <= 8);
+                assert_eq!(wave.input.batch.sequence_ids[0], 0);
+                assert_eq!(wave.input.batch.compressor[0][2], 0);
+                for (i, &src) in wave.input.batch.swa_write_slots.iter().enumerate() { assert_eq!(src as usize, 64*128+checked+i); }
+                checked += wave.input.tokens.len();
+            }
+            assert_eq!(checked, pass.rows());
+            let mut states = vec![();count];
+            let mut first = 0;
+            let mut verified = placements.iter_mut().zip(&tokens).zip(&mut states).map(|((p,t),seq)| {
+                let kept = t.len().min(2);
+                p.len += kept;
+                let v = Verified { placement: p, seq, start:254, history:(), rows:t, first_row:first,
+                    kept:Some((kept,42)), finished:false, neural:true };
+                first += t.len();
+                v
+            }).collect::<Vec<_>>();
+            pass.accept(&mut verified, |_, windows| {
+                assert_eq!(windows.len(), count);
+                assert!(windows.iter().zip(&tokens).all(|(w,t)| w.rows == t.len().min(2)));
+                Ok(())
+            })?;
+            assert!(placements.iter().all(|p| !p.pending && p.len == p.state_len));
+        }
+        Ok(())
     }
 
     #[test]

@@ -121,6 +121,8 @@ impl V41Exl3Projection {
 pub enum V41Exl3Naming {
     /// DeepSeek V4.1: `layers.{L}.ffn.experts.{E}.w1|w3|w2` and `mtp.{S}.ffn.experts...`.
     CheckpointNative,
+    /// ERNIE 5.5 numbered latent experts under model.layers and model.mtp.
+    Ernie55Flash,
     /// Hugging Face module names (DeepSeek V4 EXL3 publications):
     /// `model.layers.{L}.mlp.experts.{E}.gate_proj|up_proj|down_proj` and
     /// `mtp.{S}.mlp.experts...`.
@@ -142,14 +144,19 @@ impl V41Exl3Naming {
     /// The projection name (without the `.trellis`/`.suh`/... suffix).
     pub fn projection(&self, draft: bool, layer: usize, expert: usize, kind: V41Exl3ProjectionKind) -> String {
         match self {
-            Self::CheckpointNative => {
+            Self::CheckpointNative | Self::Ernie55Flash => {
                 let stem = match kind {
                     V41Exl3ProjectionKind::Gate => "w1",
                     V41Exl3ProjectionKind::Up => "w3",
                     V41Exl3ProjectionKind::Down => "w2",
                 };
-                let prefix = if draft { "mtp" } else { "layers" };
-                format!("{prefix}.{layer}.ffn.experts.{expert}.{stem}")
+                if matches!(self, Self::Ernie55Flash) {
+                    let prefix = if draft { "model.mtp" } else { "model.layers" };
+                    format!("{prefix}.{layer}.block_sparse_moe.experts.{expert}.{stem}")
+                } else {
+                    let prefix = if draft { "mtp" } else { "layers" };
+                    format!("{prefix}.{layer}.ffn.experts.{expert}.{stem}")
+                }
             }
             Self::HfMlp => {
                 let stem = match kind {
@@ -357,7 +364,8 @@ pub(crate) fn read_deepseek_v4_exl3_manifest_view<'a>(
     if compact.get("native_quantization_config").is_some() {
         crate::plan::families::mistral_large4::check_native_headers(snapshot, &config, &derived, &headers)?;
     }
-    let manifest = build_deepseek_v4_manifest(source, &derived, backbone, tiers)?;
+    let ernie = crate::families::ernie55_flash::Ernie55FlashConfig::detect(&config);
+    let manifest = build_deepseek_v4_manifest(source, &derived, backbone, tiers, ernie)?;
     if let Some(declared) = compact.get("codebook").and_then(Value::as_str) {
         if let Some(codebook) = crate::formats::exl3_storage::Exl3Codebook::from_marker(declared) {
             ensure!(
@@ -438,11 +446,12 @@ fn build_deepseek_v4_manifest(
     derived: &Exl3StorageMap,
     backbone: crate::RoutedExpertShape,
     tiers: &[usize],
+    ernie: bool,
 ) -> Result<V41Exl3Manifest> {
     // Header derivation and optional side-map equality validate every module.
     // Dense core and plain-HF appended MTP belong to coordinator loaders,
     // just as native FP8 MTP tensors do in the original GLM publication.
-    let coordinator_mtp = |name: &str| name.starts_with("model.mtp.") || name.strip_prefix("model.layers.")
+    let coordinator_mtp = |name: &str| (!ernie && name.starts_with("model.mtp.")) || name.strip_prefix("model.layers.")
         .and_then(|tail| tail.split('.').next()?.parse::<usize>().ok())
         .is_some_and(|layer| layer >= backbone.layers);
     let routed: BTreeMap<&str, &Exl3Module> = derived
@@ -453,7 +462,9 @@ fn build_deepseek_v4_manifest(
     ensure!(!routed.is_empty(), "the checkpoint has no routed EXL3 experts (*.mlp.experts.*.trellis)");
     let language_model = routed.keys().any(|name| name.starts_with("model.language_model.layers."));
     let mtp_layers = language_model && routed.keys().any(|name| name.starts_with("mtp.layers."));
-    let naming = if mtp_layers {
+    let naming = if ernie {
+        V41Exl3Naming::Ernie55Flash
+    } else if mtp_layers {
         V41Exl3Naming::HfLanguageModelMtp
     } else if language_model {
         V41Exl3Naming::HfLanguageModel { layers: backbone.layers }
@@ -474,11 +485,15 @@ fn build_deepseek_v4_manifest(
             name.strip_prefix("mtp.")?.split('.').next()?.parse().ok()
         }
     };
-    let draft_stages = routed.keys().filter_map(|name| stage_of(name)).max().map_or(0, |stage| stage + 1);
-    let draft_experts = routed
-        .keys()
-        .filter(|name| stage_of(name) == Some(0) && name.contains(".mlp.experts.") && name.ends_with(".gate_proj"))
-        .count();
+    let (draft_stages, draft_experts) = if ernie {
+        // The checkpoint config fixes both extents. A missing final stage or expert must fail.
+        (backbone.draft_stages, backbone.draft_experts)
+    } else {
+        let stages = routed.keys().filter_map(|name| stage_of(name)).max().map_or(0, |stage| stage + 1);
+        let experts = routed.keys().filter(|name| stage_of(name) == Some(0)
+            && name.contains(".mlp.experts.") && name.ends_with(".gate_proj")).count();
+        (stages, experts)
+    };
     let (hidden, intermediate) = (backbone.hidden, backbone.intermediate);
     let mut projections = BTreeMap::new();
     let mut routed_codebook = None;
@@ -495,6 +510,9 @@ fn build_deepseek_v4_manifest(
                 ] {
                     let name = naming.projection(draft, layer, expert, kind);
                     let module = routed.get(name.as_str()).with_context(|| format!("missing projection {name}"))?;
+                    if ernie {
+                        ensure!(module.bits == 4, "ERNIE routed projection {name} must use native EXL3 K4");
+                    }
                     let (input, output) = if kind == V41Exl3ProjectionKind::Down {
                         (intermediate, hidden)
                     } else {

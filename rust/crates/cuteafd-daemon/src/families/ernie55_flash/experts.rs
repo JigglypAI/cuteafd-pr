@@ -20,6 +20,13 @@ use cuteafd_loader::families::ernie55_flash::fit::ResidentExpertRank;
 /// Compare every physical expert allocation after startup. Shared buffers
 /// observed through additional capacity bindings are views of the first owner.
 fn reconcile(lane: &Exl3Tp2<'_>, admission: &ResidentExpertRank) -> Result<()> {
+    reconcile_arena(lane, admission, cuteafd_core::memory_layout::Category::Experts, admission.weights)
+}
+
+/// The draft arena also owns dense tensors. Its one physical backing is larger
+/// than the three expert regions retained by the execution lane.
+pub(super) fn reconcile_arena(lane: &Exl3Tp2<'_>, admission: &ResidentExpertRank,
+    category: cuteafd_core::memory_layout::Category, arena_bytes: u64) -> Result<()> {
     use std::collections::BTreeMap;
     use cuteafd_core::memory_layout::Category;
     use cuteafd_loader::placement::planner::{CoordinatorDevices, Lifetime};
@@ -45,14 +52,14 @@ fn reconcile(lane: &Exl3Tp2<'_>, admission: &ResidentExpertRank) -> Result<()> {
     let mut actual = BTreeMap::new();
     for receipt in inventory.receipts.into_iter().filter(|r| r.allocation.view.is_none()) {
         let a = receipt.allocation;
-        if a.group == "weight arena" && a.category == Category::Experts {
+        if a.group == "weight arena" && a.category == category {
             weights.push(a.bytes);
         } else {
             let name = a.id.strip_prefix("target.experts.").context("ERNIE unexpected expert backing")?;
             ensure!(actual.insert(name.to_owned(), a.bytes).is_none(), "ERNIE duplicate expert owner {name}");
         }
     }
-    ensure!(weights.as_slice() == [admission.weights] && lane.resident_bytes() as u64 == admission.weights,
+    ensure!(weights.as_slice() == [arena_bytes] && lane.resident_bytes() as u64 == admission.weights,
         "ERNIE rank {} expert weight arena differs: {weights:?} vs {}", admission.rank, admission.weights);
     ensure!(actual == expected, "ERNIE rank {} expert workspace differs: {actual:?} vs {expected:?}", admission.rank);
     Ok(())
@@ -117,7 +124,7 @@ impl<'a, 'p> PreparedPairExperts<'a, 'p> {
 }
 
 /// Validate the resident producer against the actual device/submodel shard.
-fn validate_resident(experts: &Exl3Tp2<'_>, layer: usize, rows: usize, route: &RouteViews,
+pub(super) fn validate_resident(experts: &Exl3Tp2<'_>, layer: usize, rows: usize, route: &RouteViews,
     stream: &Stream<'_>, shard: RtxShard) -> Result<()> {
     ensure!(experts.shard() == shard && !experts.uses_fp8_input()
         && experts.partial() == PartialDtype::F32
