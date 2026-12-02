@@ -49,7 +49,7 @@ pub(crate) struct EngineArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
     pub decode_lanes: u8,
     /// `DRAFT_KV_CACHE`: shared GQA drafter-ring storage (independent of weight precision).
-    #[arg(long, default_value = "fp8", value_parser = parse_draft_kv)]
+    #[arg(long, default_value = "i8", value_parser = parse_draft_kv)]
     pub draft_kv_cache: cuteafd_core::WindowedPlaneKvLayout,
     /// Checkpoint snapshot (XiaomiMiMo/MiMo-V2-Flash).
     #[arg(long)]
@@ -698,6 +698,7 @@ mod source_format_tests {
         let args = Command::try_parse_from(["mimo", "--snapshot", "/missing", "--native-lib", "/missing.so"])
             .unwrap().engine;
         assert_eq!(args.kv_formats(), MimoKvFormats::default());
+        assert_eq!(args.draft_kv_cache, cuteafd_core::WindowedPlaneKvLayout::I8);
         for (full, full_format) in [("bf16", MimoKvLayout::Bf16), ("i8", MimoKvLayout::I8), ("i8:i8", MimoKvLayout::I8)] {
             for (swa, sliding) in [("bf16", MimoKvLayout::Bf16), ("i8", MimoKvLayout::I8), ("fp8", MimoKvLayout::Fp8)] {
                 let args = Command::try_parse_from(["mimo", "--snapshot", "/missing", "--native-lib", "/missing.so",

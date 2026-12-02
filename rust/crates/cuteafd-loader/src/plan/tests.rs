@@ -5280,14 +5280,15 @@ fn all_family_concurrency_defaults_match_explicit_logical_capacity() {
 #[test]
 fn mimo_draft_prefix_ledger_is_opt_in_and_checked() {
         cuteafd_core::memory_policy::MemoryPolicy { kv_max: Some(2 << 20), ..Default::default() }.scoped(|| {
-        for (draft_kv_cache, plane_bytes) in [
-            (cuteafd_core::GqaPlaneKvLayout::Bf16, 2048),
-            (cuteafd_core::GqaPlaneKvLayout::Fp8, 1056),
+        for (mimo_draft_kv, plane_bytes) in [
+            (cuteafd_core::WindowedPlaneKvLayout::Bf16, 2048),
+            (cuteafd_core::WindowedPlaneKvLayout::Fp8, 1056),
+            (cuteafd_core::WindowedPlaneKvLayout::I8, 1072),
         ] {
             let dir = tempfile::tempdir().unwrap();
             write_snapshot(dir.path(), &mimo_pro_config(), &mimo_pro_tensors(), Some(8));
             let mut options = PlanOptions { layout: Some(layout::LayoutOptions { host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
-                concurrency: 16, draft_kv_cache, ..Default::default()
+                concurrency: 16, mimo_draft_kv, ..Default::default()
             }), ..sparks(4) };
             let base = plan(dir.path(), &options).unwrap().memory_layout.unwrap();
             assert!(!base.devices[0].items.iter().any(|i| i.group == "DFlash context marks"));

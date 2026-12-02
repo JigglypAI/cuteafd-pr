@@ -143,9 +143,10 @@ mod draft_prefix_tests {
             let cache = cuteafd_loader::serving_capacity::mimo_cache_geometry(
                 &cfg, cfg.layers, 1, MimoKvFormats::legacy(MimoKvLayout::I8, sliding), 0).unwrap();
             let target: u64 = cache.ranks.iter().map(|r| r.retained_mark_bytes).sum();
-            for draft_kv_cache in [cuteafd_core::GqaPlaneKvLayout::Bf16,
-                cuteafd_core::GqaPlaneKvLayout::Fp8] {
-                let draft = cuteafd_loader::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(5, 8, 128, draft_kv_cache.into()).unwrap();
+            for mimo_draft_kv in [cuteafd_core::WindowedPlaneKvLayout::Bf16,
+                cuteafd_core::WindowedPlaneKvLayout::Fp8,
+                cuteafd_core::WindowedPlaneKvLayout::I8] {
+                let draft = cuteafd_loader::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(5, 8, 128, mimo_draft_kv).unwrap();
                 for concurrency in [4, 16] {
                     for enabled in [false, true] {
                         // Include a budget-tight case to catch the concurrency floor and
@@ -156,7 +157,7 @@ mod draft_prefix_tests {
                                 aggregate_mark_bytes(target, draft, enabled).unwrap() as usize).unwrap() as u64;
                             let layout = plan(dir.path(), &PlanOptions {
                                 layout: Some(LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
-                                    concurrency: concurrency as u64, mimo_prefix_draft: enabled, draft_kv_cache,
+                                    concurrency: concurrency as u64, mimo_prefix_draft: enabled, mimo_draft_kv,
                                     mimo_swa_kv: sliding.into(),
                                     mimo_prefix_mark_bytes: mib << 20, host_cache_bytes: Some(0), ..Default::default()
                                 }), ..Default::default()

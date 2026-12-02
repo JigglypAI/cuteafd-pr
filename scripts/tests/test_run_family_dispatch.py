@@ -662,8 +662,29 @@ def test_dense_27b_native_mtp_needs_no_external_checkpoint(tmp_path, model, dept
     plan = shlex.split(next(line for line in result.stderr.splitlines() if "cuteafd plan " in line))
     assert launch[launch.index("--mtp") + 1] == str(depth or 1)
     assert plan[plan.index("--speculator") + 1] == "mtp"
+    assert launch[launch.index("--draft-kv-cache") + 1] == "bf16"
+    assert plan[plan.index("--draft-kv-cache") + 1] == "bf16"
     assert "--draft" not in launch and "--drafter-snapshot" not in plan
     assert "cuteafd expertd-native" not in result.stderr
+
+
+@pytest.mark.parametrize("draft_kv,expected", [(None, "i8"), ("bf16", "bf16"), ("fp8", "fp8"), ("i8", "i8")])
+def test_dense_27b_dspark_defaults_draft_kv_to_i8_and_preserves_explicit(tmp_path, draft_kv, expected):
+    config = {**DENSE_CONFIG, "text_config": {**DENSE_CONFIG["text_config"],
+        "hidden_size": 5120, "mtp_num_hidden_layers": 1}}
+    drafter = "RadixArk/Qwen3.8-27B-DSpark"
+    revision = "85ef153be924f17ce4bf62726954eeaa4a73e854"
+    (tmp_path / "hf" / "hub" / f"models--{drafter.replace('/', '--')}" / "snapshots" / revision).mkdir(parents=True)
+    keys = "SPARK_COUNT=0\nSPECULATOR=dspark\n" + (f"DRAFT_KV_CACHE={draft_kv}\n" if draft_kv else "")
+    result = _family_launch_result(tmp_path, config, "Qwen/Qwen3.8-27B-FP8", keys,
+        extra_args=("--wip", "dense-test"),
+        encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0})
+    assert result.returncode == 0, result.stderr
+    launch = shlex.split(next(line for line in result.stderr.splitlines() if "serve-qwen35 --snapshot" in line))
+    plan = shlex.split(next(line for line in result.stderr.splitlines()
+                            if "cuteafd plan " in line and "--resolve-settings-only" not in line))
+    assert launch[launch.index("--draft-kv-cache") + 1] == expected
+    assert plan[plan.index("--draft-kv-cache") + 1] == expected
 
 
 @pytest.mark.parametrize("cache_keys,entries,boundaries", [
@@ -4589,8 +4610,11 @@ def test_glm_drafter_quantization_is_explicit(tmp_path, family, selection, expec
         assert f"--draft-fp8 {expected}" in launch
 
 
-@pytest.mark.parametrize("family", ["glm5", "glm5_flash", "mimo_v2"])
-@pytest.mark.parametrize("selection, expected", [(None, "fp8"), ("bf16", "bf16"), ("fp8", "fp8")])
+@pytest.mark.parametrize("family,selection,expected", [
+    ("glm5", None, "fp8"), ("glm5", "bf16", "bf16"), ("glm5", "fp8", "fp8"),
+    ("glm5_flash", None, "fp8"), ("glm5_flash", "bf16", "bf16"), ("glm5_flash", "fp8", "fp8"),
+    ("mimo_v2", None, "i8"), ("mimo_v2", "bf16", "bf16"), ("mimo_v2", "fp8", "fp8"), ("mimo_v2", "i8", "i8"),
+])
 def test_drafter_kv_format_is_independent_of_target_kv(tmp_path, family, selection, expected):
     configs = {
         "glm5": {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
@@ -4603,7 +4627,10 @@ def test_drafter_kv_format_is_independent_of_target_kv(tmp_path, family, selecti
     result = _family_launch_result(tmp_path, configs[family], "test/model", keys)
     assert result.returncode == 0, result.stderr
     launch = next(line for line in result.stderr.splitlines() if "cuteafd serve-" in line)
+    plan = next(line for line in result.stderr.splitlines()
+                if "cuteafd plan " in line and "--resolve-settings-only" not in line)
     assert f"--draft-kv-cache {expected}" in launch
+    assert f"--draft-kv-cache {expected}" in plan
 
 
 @pytest.mark.parametrize("value", ["invalid", "i8", "i4", "fp8:fp8"])

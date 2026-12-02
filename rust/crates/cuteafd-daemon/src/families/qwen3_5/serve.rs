@@ -550,9 +550,10 @@ pub(crate) struct ServeArgs {
     /// `GQA_KV_CACHE`: full-attention KV storage only (default `i8`); GDN recurrence remains FP32.
     #[arg(long = "gqa-kv-cache", default_value = "i8", value_parser = crate::families::qwen3_5::parse_target_kv)]
     pub kv_cache: cuteafd_core::GqaRowServingLayout,
-    /// Drafter KV storage defaults to BF16. Both drafters support FP8, and external dSpark also supports i8.
-    #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
-    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// Drafter KV storage: defaults to i8 for external dSpark and bf16 for native MTP.
+    /// Both drafters support fp8 and bf16; external dSpark also supports i8.
+    #[arg(long, value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    pub draft_kv_cache: Option<cuteafd_core::GqaPlaneKvLayout>,
     /// Bound packed rows to the singleton arithmetic route for exact validation.
     #[arg(long, value_enum, default_value_t = crate::shared::prefill_packing::PackingMode::default())]
     pub prefill_packing: crate::shared::prefill_packing::PackingMode,
@@ -582,9 +583,20 @@ pub(crate) struct ServeArgs {
     pub api: crate::shared::api::ApiArgs,
 }
 
+impl ServeArgs {
+    pub(crate) fn resolved_draft_kv_cache(&self) -> cuteafd_core::GqaPlaneKvLayout {
+        self.draft_kv_cache.unwrap_or(if self.mtp > 0 {
+            cuteafd_core::GqaPlaneKvLayout::Bf16
+        } else {
+            cuteafd_core::GqaPlaneKvLayout::I8
+        })
+    }
+}
+
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
-    let mtp_kv = (args.mtp > 0).then(|| args.draft_kv_cache.qwen_mtp()).transpose()?;
+    let draft_kv_cache = args.resolved_draft_kv_cache();
+    let mtp_kv = (args.mtp > 0).then(|| draft_kv_cache.qwen_mtp()).transpose()?;
     args.draft_length.report_inactive(args.draft.is_some() || args.mtp > 0);
     cuteafd_core::concurrency::validate("qwen3_5", args.max_sequences as u64)?;
     args.prefix.resolve_entries(args.max_sequences as usize);
@@ -630,7 +642,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
                 block_dspark::check_checkpoint(snapshot, header.config.hidden, header.config.vocab, header.config.attention.len())?;
                 let config = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
                 super::engine::DrafterBytes::block_dspark(snapshot, &config, lanes, library.sm_count()? as u64,
-                    header.config.max_context, engine_args.draft_kv_cache)
+                    header.config.max_context, engine_args.resolved_draft_kv_cache())
             }).transpose()?;
             let startup_audit = crate::shared::inventory::startup_probe_enabled()
                 .then(cuteafd_ffi::memory_ledger::AllocationAudit::begin);
@@ -649,7 +661,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
                 let config = block_dspark::DsparkConfig::read(snapshot)?;
                 let mask = target.token_embedding().host_rows(&[config.mask_token])?;
                 let draft = Rc::new(super::dspark::load_drafter(&target, &programs, snapshot, lanes, mask,
-                    engine_args.draft_kv_cache)?);
+                    engine_args.resolved_draft_kv_cache())?);
                 draft.prepare_workspace()?;
                 let depth = config.drafts();
                 backend.drafter = Some(draft);
@@ -1008,7 +1020,17 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(parsed.kv_cache, cuteafd_core::GqaRowServingLayout::I8);
-        assert_eq!(parsed.draft_kv_cache, cuteafd_core::GqaPlaneKvLayout::Bf16);
+        assert_eq!(parsed.resolved_draft_kv_cache(), cuteafd_core::GqaPlaneKvLayout::I8);
+        let dspark = Cli::try_parse_from(["dense", "--snapshot", "checkpoint", "--native-lib", "native.so",
+            "--draft", "external"]).unwrap().serve;
+        assert_eq!(dspark.resolved_draft_kv_cache(), cuteafd_core::GqaPlaneKvLayout::I8);
+        let mtp = Cli::try_parse_from(["dense", "--snapshot", "checkpoint", "--native-lib", "native.so",
+            "--mtp", "1"]).unwrap().serve;
+        assert_eq!(mtp.resolved_draft_kv_cache(), cuteafd_core::GqaPlaneKvLayout::Bf16);
+        assert_eq!(mtp.resolved_draft_kv_cache().qwen_mtp().unwrap(), cuteafd_core::GqaRowKvLayout::Bf16);
+        let mtp_i8 = Cli::try_parse_from(["dense", "--snapshot", "checkpoint", "--native-lib", "native.so",
+            "--mtp", "1", "--draft-kv-cache", "i8"]).unwrap().serve;
+        assert!(mtp_i8.resolved_draft_kv_cache().qwen_mtp().is_err());
     }
 
     #[test]

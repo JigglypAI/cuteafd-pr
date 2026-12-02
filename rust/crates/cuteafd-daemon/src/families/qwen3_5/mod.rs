@@ -58,9 +58,9 @@ pub(crate) struct GoldenArgs {
     /// `GQA_KV_CACHE`: full-attention KV storage only (default `i8`); GDN recurrence remains FP32.
     #[arg(long = "gqa-kv-cache", default_value = "i8", value_parser = crate::families::qwen3_5::parse_target_kv)]
     pub kv_cache: cuteafd_core::GqaRowServingLayout,
-    /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format.
-    #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
-    pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// `DRAFT_KV_CACHE`: drafter (external dSpark defaults to `i8`, native MTP defaults to `bf16`) KV storage format.
+    #[arg(long, value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    pub draft_kv_cache: Option<cuteafd_core::GqaPlaneKvLayout>,
     /// Input chunk size, including serial decode-shaped qualification.
     #[arg(long, default_value_t = 4096)]
     pub prefill_chunk: usize,
@@ -95,10 +95,21 @@ pub(crate) struct GoldenArgs {
     pub nll_tolerance: f64,
 }
 
+impl GoldenArgs {
+    pub(crate) fn resolved_draft_kv_cache(&self) -> cuteafd_core::GqaPlaneKvLayout {
+        self.draft_kv_cache.unwrap_or(if self.packed_mtp || self.mtp_golden.is_some() {
+            cuteafd_core::GqaPlaneKvLayout::Bf16
+        } else {
+            cuteafd_core::GqaPlaneKvLayout::I8
+        })
+    }
+}
+
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
+    let draft_kv_cache = args.resolved_draft_kv_cache();
     let mtp_kv = (args.packed_mtp || args.mtp_golden.is_some())
-        .then(|| args.draft_kv_cache.qwen_mtp()).transpose()?;
+        .then(|| draft_kv_cache.qwen_mtp()).transpose()?;
     let header = Qwen35Checkpoint::read(&args.snapshot)?;
     let cfg = &header.config;
     tracing::info!(hidden = cfg.hidden, layers = cfg.attention.len(), intermediate = cfg.intermediate,
@@ -119,7 +130,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             let draft = crate::shared::speculation::block_dspark::DsparkConfig::read(snapshot)?;
             ensure!(draft.window.is_none(), "dense golden expects checkpoint-native full-context drafting");
             let record = DraftRecords::new(DraftSpecies::BlockDspark,
-                KvRecords::gqa_planes(args.draft_kv_cache, draft.kv_heads, draft.head_dim));
+                KvRecords::gqa_planes(draft_kv_cache, draft.kv_heads, draft.head_dim));
             (0..draft.layers).map(|layer| owner(0, "paged", layer, "whole", record)).collect()
         } else if let Some(fmt) = mtp_kv {
             let record = DraftRecords::new(DraftSpecies::NativeMtp, KvRecords::gqa_rows(fmt, cfg.kv_heads, cfg.head_dim));

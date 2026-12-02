@@ -56,12 +56,12 @@ family_kv_caches() {
     # MLA_KV_CACHE); non-integer launches match (fp8/fp8 or bf16/bf16).
     hy4_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8' 'SWA_KV_CACHE i8 bf16 fp8' ;;
     qwen4) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
-    qwen3_5) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'DRAFT_KV_CACHE bf16 fp8 i8' ;;
+    qwen3_5) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
     minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'DRAFT_KV_CACHE bf16 fp8' ;;
     step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE fp8 bf16 i8' ;;
     muse_spark) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     inkling2|inkling2_mini) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
-    mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
+    mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
   esac
 }
 # MLA records with no RoPE key (NoPE): MLA_KV_CACHE names no RoPE component.

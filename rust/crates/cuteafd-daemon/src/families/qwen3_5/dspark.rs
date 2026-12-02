@@ -163,8 +163,9 @@ pub(super) fn spec_decode<'a>(args: &GoldenArgs, library: &'a NativeLibrary, pro
         .context("dense draft context size overflow")?;
     ensure!(required <= cfg.max_context, "spec decode exceeds target checkpoint context");
     let config = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
+    let draft_kv_cache = args.resolved_draft_kv_cache();
     let demand = DrafterBytes::block_dspark(snapshot, &config, 1, library.sm_count()? as u64, cfg.max_context,
-        args.draft_kv_cache)?;
+        draft_kv_cache)?;
     let peer_device = args.split_device.map(|id| crate::shared::memory::device::Device { library, id });
     let peer_programs = peer_device.map(|device| device.run(|| library.programs()?.with_manifest(&args.manifest))).transpose()?;
     let mut engine = DenseEngine::with_owners(library, programs, checkpoint, cfg.clone(), args.pool_tokens,
@@ -196,7 +197,7 @@ pub(super) fn spec_decode<'a>(args: &GoldenArgs, library: &'a NativeLibrary, pro
     engine.warm_decode_graphs()?;
     let stream = engine.target_stream().raw;
     let mask = engine.token_embedding().host_rows(&[draft_cfg.mask_token])?;
-    let drafter = load_drafter(&engine, programs, snapshot, 1, mask, args.draft_kv_cache)?;
+    let drafter = load_drafter(&engine, programs, snapshot, 1, mask, draft_kv_cache)?;
     let kv_records = engine.golden_kv_records(drafter.golden_owners());
     ensure!(plain_records["target"] == kv_records["target"], "dense plain and speculative passes used different target KV owners");
     crate::shared::golden_kv::emit(&kv_records, cfg.vocab)?;

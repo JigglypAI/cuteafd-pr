@@ -108,7 +108,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 draft_sequences: args.draft_sequences,
                 draft_kv_cache: args.draft_kv_cache,
                 windowed_draft_kv: args.kv.windowed_draft,
-                dense_qwen_draft_kv: args.kv.dense_qwen_draft,
+                mimo_draft_kv: args.kv.mimo_draft,
+                dense_qwen_draft_kv: Some(args.kv.dense_qwen_draft),
                 minimax_kv: args.kv.minimax, minimax_draft_kv: args.kv.minimax_draft,
                 ml4_draft_kv: args.kv.ml4_draft,
                 kimi_mla_draft_kv: args.kv.kimi_mla_draft,
@@ -787,6 +788,7 @@ pub(crate) struct PlanKv {
     pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
     pub(crate) muse: cuteafd_loader::families::muse_spark::cache::MuseKvFormats,
     pub(crate) windowed_draft: Option<cuteafd_core::WindowedPlaneKvLayout>,
+    pub(crate) mimo_draft: cuteafd_core::WindowedPlaneKvLayout,
     pub(crate) mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats,
 }
 
@@ -794,11 +796,12 @@ impl Default for PlanKv {
     fn default() -> Self {
         let layout = cuteafd_loader::plan::layout::LayoutOptions::default();
         Self { mla: layout.mla_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
-            dense_qwen_draft: layout.dense_qwen_draft_kv, minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
+            dense_qwen_draft: layout.dense_qwen_draft_kv_format(), minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
             ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
             step5: layout.step5_kv,
             inkling_swa: layout.inkling_swa_kv, inkling: layout.inkling_kv, muse: layout.muse_kv,
             windowed_draft: layout.windowed_draft_kv,
+            mimo_draft: layout.mimo_draft_kv,
             mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
     }
 }
@@ -990,14 +993,26 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             resolve_draft_kv_config(args, family, cfg)?;
             if draft { fixed_kv(family, DRAFT_KV_CACHE, Some(args.draft_kv_cache), cuteafd_core::GqaPlaneKvLayout::Fp8)?; }
         }
-        // The generic CLI draft default is FP8. These families default to BF16 unless explicitly selected.
-        "qwen3_5" | "minimax_m3" => {
+        // Dense Qwen external dSpark defaults to i8 (native MTP overrides unset to bf16 in resolve_speculator).
+        "qwen3_5" => {
             resolve_draft_kv_config(args, family, cfg)?;
-            let layout = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::Bf16 };
-            if family == "qwen3_5" { args.kv.dense_qwen_draft = layout; }
-            else { args.kv.minimax_draft = layout; }
+            args.kv.dense_qwen_draft = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::I8 };
         }
-        "mimo_v2" | "muse_spark" => {
+        // MiniMax bundled dSpark keeps its BF16 default unless explicitly selected.
+        "minimax_m3" => {
+            resolve_draft_kv_config(args, family, cfg)?;
+            args.kv.minimax_draft = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::Bf16 };
+        }
+        "mimo_v2" => {
+            let layout = draft_choice.map(str::parse).transpose()?
+                .unwrap_or(cuteafd_core::WindowedPlaneKvLayout::I8);
+            args.kv.mimo_draft = layout;
+            args.kv.windowed_draft = Some(layout);
+            if layout != cuteafd_core::WindowedPlaneKvLayout::I8 {
+                resolve_draft_kv_config(args, family, cfg)?;
+            }
+        }
+        "muse_spark" => {
             args.kv.windowed_draft = draft_choice.map(str::parse).transpose()?;
             if args.kv.windowed_draft != Some(cuteafd_core::WindowedPlaneKvLayout::I8) {
                 resolve_draft_kv_config(args, family, cfg)?;
@@ -1448,7 +1463,10 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
                 .context("Inkling 2 Mini DFlash2 planning requires its checkpoint")?);
         }
         resolve_mimo_drafter(layout, &args.speculator);
-        if family == "qwen3_5" { layout.dense_qwen_mtp = args.speculator == "mtp"; }
+        if family == "qwen3_5" {
+            layout.dense_qwen_mtp = args.speculator == "mtp";
+            layout.dense_qwen_draft_kv = Some(args.kv.dense_qwen_draft);
+        }
         if family == "qwen3_5" && args.speculator == "dspark" {
             let resolved = file_args(args.clone(), &snapshot)?;
             layout.dense_qwen_drafter_snapshot = Some(resolved.drafter_snapshot
@@ -1866,6 +1884,9 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     };
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
     if family == "qwen3_5" && args.speculator == "mtp" {
+        if named_draft_kv(args, cfg).is_none() {
+            args.kv.dense_qwen_draft = cuteafd_core::GqaPlaneKvLayout::Bf16;
+        }
         args.kv.dense_qwen_draft.qwen_mtp()?;
     }
     if family == "ernie55_flash" && args.speculator == "dspark" {
@@ -2873,9 +2894,9 @@ mod tests {
     fn kv_cache_keys_resolve_each_family_kind_with_canonical_spellings() {
         use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowKvLayout as Row, GqaRowServingLayout as ServingRow, MimoKvLayout as Mimo, MlaKvLayout as Mla};
         let default = PlanKv::default();
-        // Muse, Hy4-flash, dense Qwen and Inkling (Small and Mini) default to i8, MiMo to signed I8, and the dense Qwen and MiniMax drafters to BF16.
-        assert_eq!((default.mla, default.hy4_flash, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.minimax_draft, default.ml4_draft),
-            (Mla::Fp8, cuteafd_loader::families::hy4_flash::records::DEFAULT_KV, ServingRow::Fp8, ServingRow::I8, Plane::Bf16, Plane::Bf16, Mla::Fp8));
+        // Muse, Hy4-flash, dense Qwen and Inkling (Small and Mini) default to i8, MiMo to signed I8 (DFlash2 draft i8), dense Qwen external dSpark to i8, and MiniMax drafter to BF16.
+        assert_eq!((default.mla, default.hy4_flash, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.mimo_draft, default.minimax_draft, default.ml4_draft),
+            (Mla::Fp8, cuteafd_loader::families::hy4_flash::records::DEFAULT_KV, ServingRow::Fp8, ServingRow::I8, Plane::I8, cuteafd_core::WindowedPlaneKvLayout::I8, Plane::Bf16, Mla::Fp8));
         assert_eq!((default.step5, default.inkling, default.inkling_swa, default.muse, default.mimo.full, default.mimo.sliding),
             (Plane::Fp8.into(), ServingRow::I8, ServingRow::I8, cuteafd_loader::families::muse_spark::cache::MuseKvFormats::DEFAULT, Mimo::I8.into(), Mimo::I8.into()));
         assert_eq!(resolved_kv("deepseek_v41", &[]).unwrap(), default);
@@ -4596,8 +4617,8 @@ mod tests {
         let model = std::path::Path::new("/model");
         // Default per-family drafter formats when DRAFT_KV_CACHE is unset (the test helper sets draft_kv_cache = Bf16).
         let defaults = options(&args(model, 6, false)).unwrap().layout.unwrap();
-        assert_eq!((defaults.draft_kv_cache, defaults.dense_qwen_draft_kv, defaults.minimax_draft_kv, defaults.ml4_draft_kv),
-            (GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16, MlaKvLayout::Fp8));
+        assert_eq!((defaults.draft_kv_cache, defaults.dense_qwen_draft_kv_format(), defaults.mimo_draft_kv, defaults.minimax_draft_kv, defaults.ml4_draft_kv),
+            (GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::I8, cuteafd_core::WindowedPlaneKvLayout::I8, GqaPlaneKvLayout::Bf16, MlaKvLayout::Fp8));
         let bf16 = [("DRAFT_KV_CACHE".into(), "bf16".into())].into_iter().collect();
         let fp8 = [("DRAFT_KV_CACHE".into(), "fp8".into())].into_iter().collect();
         for family in ["kimi_k3", "inkling2", "inkling2_mini", "glm5", "glm5_flash", "mimo_v2", "muse_spark"] {
@@ -4635,26 +4656,26 @@ mod tests {
                 assert!(resolve_family_config(&mut args(model, 6, false), family, &i8_cfg).is_err(), "{family} i8");
             }
         }
-        // Each dedicated draft owner defaults to BF16 and honors explicit FP8.
+        // Dense Qwen external dSpark defaults to i8 while MiniMax keeps BF16; both honor explicit FP8/BF16.
         for family in ["qwen3_5", "minimax_m3"] {
             let mut unset = args(model, 6, false);
             unset.draft_kv_cache = GqaPlaneKvLayout::Fp8;
             resolve_family_config(&mut unset, family, &Default::default()).unwrap();
             let layout = options(&unset).unwrap().layout.unwrap();
-            assert_eq!((layout.dense_qwen_draft_kv, layout.minimax_draft_kv),
-                (GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Bf16), "{family}");
+            assert_eq!((layout.dense_qwen_draft_kv_format(), layout.minimax_draft_kv),
+                (GqaPlaneKvLayout::I8, GqaPlaneKvLayout::Bf16), "{family}");
             let mut request = args(model, 6, false);
             resolve_family_config(&mut request, family, &bf16).unwrap();
             resolve_family_config(&mut request, family, &fp8).unwrap();
             let layout = options(&request).unwrap().layout.unwrap();
-            let selected = if family == "qwen3_5" { layout.dense_qwen_draft_kv } else { layout.minimax_draft_kv };
+            let selected = if family == "qwen3_5" { layout.dense_qwen_draft_kv_format() } else { layout.minimax_draft_kv };
             assert_eq!(selected, GqaPlaneKvLayout::Fp8, "{family}");
             let mut i8_request = args(model, 6, false);
             i8_request.requested_draft_kv = Some(cuteafd_core::KvPrecision::I8);
             let i8 = resolve_family_config(&mut i8_request, family, &bf16);
             if family == "qwen3_5" {
                 i8.unwrap();
-                assert_eq!(options(&i8_request).unwrap().layout.unwrap().dense_qwen_draft_kv, GqaPlaneKvLayout::I8);
+                assert_eq!(options(&i8_request).unwrap().layout.unwrap().dense_qwen_draft_kv_format(), GqaPlaneKvLayout::I8);
             } else {
                 assert!(i8.is_err());
             }
@@ -6225,6 +6246,103 @@ mod tests {
             resolve_family_config(&mut args, "qwen3_5", &Default::default()).unwrap();
             assert_eq!(options(&args).unwrap().layout.unwrap().dense_qwen_kv, expected);
         }
+    }
+
+    #[test]
+    fn dense_qwen_draft_kv_defaults_to_i8_for_dspark_and_bf16_for_mtp() {
+        use clap::Parser;
+        use cuteafd_core::GqaPlaneKvLayout;
+        use cuteafd_loader::plan::testing::*;
+        let target = tempfile::tempdir().unwrap();
+        write_snapshot(target.path(), &serde_json::json!({"model_type":"qwen3_5", "text_config": {
+            "model_type":"qwen3_5_text", "hidden_size":5120, "mtp_num_hidden_layers": 1}}),
+            &[t("unused.weight", "BF16", &[2])], None);
+        let parse = |extra: &[&str]| {
+            let cli = crate::cli::Cli::try_parse_from(
+                ["cuteafd", "plan", target.path().to_str().unwrap(), "--layout"]
+                    .into_iter().chain(extra.iter().copied())).unwrap();
+            let crate::cli::Commands::Plan(args) = cli.command else { panic!("plan") };
+            args
+        };
+        // External dSpark (default on 27B) defaults to i8 and accepts explicit bf16/fp8.
+        for (extra, cfg_pairs, expected) in [
+            (&[][..], &[][..], GqaPlaneKvLayout::I8),
+            (&["--speculator", "dspark"][..], &[][..], GqaPlaneKvLayout::I8),
+            (&["--draft-kv-cache", "bf16"][..], &[][..], GqaPlaneKvLayout::Bf16),
+            (&["--draft-kv-cache", "fp8"][..], &[][..], GqaPlaneKvLayout::Fp8),
+            (&[][..], &[("DRAFT_KV_CACHE", "bf16")][..], GqaPlaneKvLayout::Bf16),
+            (&[][..], &[("DRAFT_KV_CACHE", "fp8")][..], GqaPlaneKvLayout::Fp8),
+        ] {
+            let mut plan_args = parse(extra);
+            let cfg: std::collections::BTreeMap<String, String> = cfg_pairs.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            resolve_family_config(&mut plan_args, "qwen3_5", &cfg).unwrap();
+            resolve_speculator(&mut plan_args, target.path(), "qwen3_5", &cfg).unwrap();
+            assert_eq!(plan_args.speculator, "dspark");
+            assert_eq!(plan_args.kv.dense_qwen_draft, expected, "{extra:?} {cfg_pairs:?}");
+            assert_eq!(options(&plan_args).unwrap().layout.unwrap().dense_qwen_draft_kv_format(), expected);
+        }
+        // Native MTP defaults cleanly to bf16 when DRAFT_KV_CACHE is unset, accepts explicit bf16/fp8,
+        // and still fails closed on explicit i8 (CLI flag or config key).
+        for (extra, cfg_pairs, expected) in [
+            (&["--speculator", "mtp"][..], &[][..], GqaPlaneKvLayout::Bf16),
+            (&[][..], &[("SPECULATOR", "mtp")][..], GqaPlaneKvLayout::Bf16),
+            (&["--speculator", "mtp", "--draft-kv-cache", "fp8"][..], &[][..], GqaPlaneKvLayout::Fp8),
+            (&[][..], &[("SPECULATOR", "mtp"), ("DRAFT_KV_CACHE", "bf16")][..], GqaPlaneKvLayout::Bf16),
+        ] {
+            let mut plan_args = parse(extra);
+            let cfg: std::collections::BTreeMap<String, String> = cfg_pairs.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            resolve_family_config(&mut plan_args, "qwen3_5", &cfg).unwrap();
+            resolve_speculator(&mut plan_args, target.path(), "qwen3_5", &cfg).unwrap();
+            assert_eq!(plan_args.speculator, "mtp");
+            assert_eq!(plan_args.kv.dense_qwen_draft, expected, "{extra:?} {cfg_pairs:?}");
+            assert_eq!(options(&plan_args).unwrap().layout.unwrap().dense_qwen_draft_kv_format(), expected);
+        }
+        for (extra, cfg_pairs) in [
+            (&["--speculator", "mtp", "--draft-kv-cache", "i8"][..], &[][..]),
+            (&[][..], &[("SPECULATOR", "mtp"), ("DRAFT_KV_CACHE", "i8")][..]),
+            (&["--speculator", "mtp"][..], &[("DRAFT_KV_CACHE", "i8")][..]),
+        ] {
+            let mut plan_args = parse(extra);
+            let cfg: std::collections::BTreeMap<String, String> = cfg_pairs.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            resolve_family_config(&mut plan_args, "qwen3_5", &cfg).unwrap();
+            let err = resolve_speculator(&mut plan_args, target.path(), "qwen3_5", &cfg).unwrap_err();
+            assert!(format!("{err:#}").contains("i8"), "{extra:?} {cfg_pairs:?}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn mimo_draft_kv_defaults_to_i8_while_muse_stays_fp8() {
+        use clap::Parser;
+        use cuteafd_core::WindowedPlaneKvLayout;
+        let parse = |extra: &[&str]| {
+            let cli = crate::cli::Cli::try_parse_from(
+                ["cuteafd", "plan", "/not-read", "--layout"].into_iter().chain(extra.iter().copied())).unwrap();
+            let crate::cli::Commands::Plan(args) = cli.command else { panic!("plan") };
+            args
+        };
+        for (extra, cfg_pairs, expected) in [
+            (&[][..], &[][..], WindowedPlaneKvLayout::I8),
+            (&["--draft-kv-cache", "fp8"][..], &[][..], WindowedPlaneKvLayout::Fp8),
+            (&["--draft-kv-cache", "bf16"][..], &[][..], WindowedPlaneKvLayout::Bf16),
+            (&["--draft-kv-cache", "i8"][..], &[][..], WindowedPlaneKvLayout::I8),
+            (&[][..], &[("DRAFT_KV_CACHE", "fp8")][..], WindowedPlaneKvLayout::Fp8),
+            (&[][..], &[("DRAFT_KV_CACHE", "bf16")][..], WindowedPlaneKvLayout::Bf16),
+        ] {
+            let mut plan_args = parse(extra);
+            let cfg: std::collections::BTreeMap<String, String> = cfg_pairs.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            resolve_family_config(&mut plan_args, "mimo_v2", &cfg).unwrap();
+            let layout = options(&plan_args).unwrap().layout.unwrap();
+            assert_eq!(layout.mimo_draft_format(), expected, "{extra:?} {cfg_pairs:?}");
+        }
+        // Muse Spark keeps its fp8 default when DRAFT_KV_CACHE is unset.
+        let mut muse_args = parse(&[]);
+        resolve_family_config(&mut muse_args, "muse_spark", &Default::default()).unwrap();
+        let muse_layout = options(&muse_args).unwrap().layout.unwrap();
+        assert_eq!(muse_layout.windowed_draft_format(), WindowedPlaneKvLayout::Fp8);
     }
 
     #[test]

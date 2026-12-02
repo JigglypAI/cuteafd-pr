@@ -322,10 +322,10 @@ pub(super) fn profile(checkpoint: &super::super::Checkpoint, options: &LayoutOpt
         Some(draft_config::DflashConfig::read(&dir)?)
     } else { None };
     let draft_mark = if options.mimo_prefix_draft && mimo_dflash_dir(checkpoint, options).is_some() {
-        if let Some(draft) = &draft { draft.mark_bytes(if options.tp2_dflash { 2 } else { 1 }, options.windowed_draft_format())? }
+        if let Some(draft) = &draft { draft.mark_bytes(if options.tp2_dflash { 2 } else { 1 }, options.mimo_draft_format())? }
         else if dir.join("config.json").is_file() {
             let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-            super::mimo_draft_prefix_bytes_tp(&config, 1, rings, options.windowed_draft_format(), if options.tp2_dflash { 2 } else { 1 }).map_err(anyhow::Error::msg)?.0
+            super::mimo_draft_prefix_bytes_tp(&config, 1, rings, options.mimo_draft_format(), if options.tp2_dflash { 2 } else { 1 }).map_err(anyhow::Error::msg)?.0
         } else { 0 }
     } else { 0 };
     let mark = cache.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>() + draft_mark;
@@ -344,7 +344,7 @@ pub(super) fn profile(checkpoint: &super::super::Checkpoint, options: &LayoutOpt
                 let sequences = options.mimo_draft_sequences().max(concurrency);
                 let slots = draft_representation::mimo_draft_context_slots(sequences, rings, options.draft_context_slots);
                 let mut capacity = draft_representation::MimoDraftCapacity::new(slots as usize, sequences as usize, draft.block)?;
-                capacity.kv_cache = options.windowed_draft_format();
+                capacity.kv_cache = options.mimo_draft_format();
                 let headers = crate::read_safetensors_metadata(&dir.join("dflash_draft_model.safetensors"))?;
                 let costs = draft_rank_reservations_with(draft, &headers,
                     if options.mimo_draft_bf16 { draft_representation::MimoDraftRepresentation::Bf16Only }
@@ -403,7 +403,7 @@ fn offline_draft_packing(checkpoint: &super::super::Checkpoint, options: &Layout
     let sequences = options.mimo_draft_sequences().max(options.resolved_concurrency("mimo_v2"));
     let slots = draft_representation::mimo_draft_context_slots(sequences, options.mimo_rings(), options.draft_context_slots);
     let mut capacity = draft_representation::MimoDraftCapacity::new(slots as usize, sequences as usize, draft.block)?;
-    capacity.kv_cache = options.windowed_draft_format();
+    capacity.kv_cache = options.mimo_draft_format();
     let packing = draft_rank_reservations_with(&draft, &crate::read_safetensors_metadata(&dir.join("dflash_draft_model.safetensors"))?,
         if options.mimo_draft_bf16 { draft_representation::MimoDraftRepresentation::Bf16Only }
             else { draft_representation::MimoDraftRepresentation::Fp8Only }, capacity, 0,
@@ -422,7 +422,7 @@ fn offline_host(checkpoint: &super::super::Checkpoint, options: &LayoutOptions, 
     if let Some(dir) = mimo_dflash_dir(checkpoint, options).filter(|_| options.mimo_prefix_draft) {
         if dir.join("config.json").is_file() {
             let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-            mark_bytes += super::mimo_draft_prefix_bytes_tp(&config, 1, options.mimo_rings(), options.windowed_draft_format(), if options.tp2_dflash { 2 } else { 1 })
+            mark_bytes += super::mimo_draft_prefix_bytes_tp(&config, 1, options.mimo_rings(), options.mimo_draft_format(), if options.tp2_dflash { 2 } else { 1 })
                 .map_err(anyhow::Error::msg)?.0;
         }
     }

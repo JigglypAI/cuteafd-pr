@@ -193,7 +193,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
             DType::F8E4M3 => true,
             ref dtype => anyhow::bail!("unsupported dense MTP projection format {dtype:?}"),
         };
-        let mtp_kv = options.dense_qwen_draft_kv.qwen_mtp()?;
+        let mtp_kv = options.dense_qwen_draft_kv_format().qwen_mtp()?;
         let (mtp_scratch, _) = qwen3_5::validate_program_inventory(cfg, entries, prefix, mtp_kv.into(), mtp_fp8)?;
         let mut bytes = qwen3_5::DrafterBytes::native_mtp(input.checkpoint(), cfg, mtp_kv)?;
         bytes.shared_scratch = mtp_scratch;
@@ -234,7 +234,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
             ensure!(draft.hidden == cfg.hidden && draft.vocab == cfg.vocab && draft.taps.iter().all(|&layer| layer < cfg.attention.len()),
                 "dense dSpark checkpoint differs from target geometry");
             qwen3_5::DrafterBytes::block_dspark(snapshot, &config, slots, sms as u64, cfg.max_context,
-                options.dense_qwen_draft_kv)
+                options.dense_qwen_draft_kv_format())
         }).transpose()?
     };
     let host = crate::plan::layout::recipe_host_memory(options)?;

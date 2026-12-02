@@ -288,7 +288,7 @@ fn native_mtp_planner_validates_draft_kv_programs_and_shared_scratch() {
         let layout = options.layout.as_mut().unwrap();
         layout.dense_qwen_mtp = true;
         layout.dense_qwen_kv = GqaRowServingLayout::Bf16;
-        layout.dense_qwen_draft_kv = GqaPlaneKvLayout::Fp8;
+        layout.dense_qwen_draft_kv = Some(GqaPlaneKvLayout::Fp8);
     }
 
     // (a) Missing MTP program variant for draft_kv_format fails closed at plan time
@@ -320,10 +320,29 @@ fn native_mtp_planner_validates_draft_kv_programs_and_shared_scratch() {
     };
 
     // Matching target/MTP BF16 keeps target's 1024-byte scratch.
-    options.layout.as_mut().unwrap().dense_qwen_draft_kv = GqaPlaneKvLayout::Bf16;
+    options.layout.as_mut().unwrap().dense_qwen_draft_kv = Some(GqaPlaneKvLayout::Bf16);
     let bf16_mtp = plan::plan(dir.path(), &options).unwrap();
     assert!(bf16_mtp.fits && bf16_mtp.native_serving_admitted, "{:?}", bf16_mtp.hints);
     assert_eq!(scratch_group_bytes(&fp8_mtp) - scratch_group_bytes(&bf16_mtp), 65536 - 1024);
+
+    // Direct planner callers omitting dense_qwen_draft_kv resolve bf16 for native MTP (and i8 for
+    // external dSpark), while explicit Some(i8) with dense_qwen_mtp still fails closed.
+    let dspark_default = plan::layout::LayoutOptions::default();
+    assert_eq!(dspark_default.dense_qwen_draft_kv, None);
+    assert_eq!(dspark_default.dense_qwen_draft_kv_format(), GqaPlaneKvLayout::I8);
+    let mtp_default = plan::layout::LayoutOptions { dense_qwen_mtp: true, ..Default::default() };
+    assert_eq!(mtp_default.dense_qwen_draft_kv_format(), GqaPlaneKvLayout::Bf16);
+
+    options.layout.as_mut().unwrap().dense_qwen_draft_kv = None;
+    let implicit_bf16_mtp = plan::plan(dir.path(), &options).unwrap();
+    assert!(implicit_bf16_mtp.fits && implicit_bf16_mtp.native_serving_admitted, "{:?}", implicit_bf16_mtp.hints);
+    assert_eq!(scratch_group_bytes(&implicit_bf16_mtp), scratch_group_bytes(&bf16_mtp));
+
+    options.layout.as_mut().unwrap().dense_qwen_draft_kv = Some(GqaPlaneKvLayout::I8);
+    let refused_i8_mtp = plan::plan(dir.path(), &options).unwrap();
+    assert!(!refused_i8_mtp.fits && !refused_i8_mtp.native_serving_admitted, "{:?}", refused_i8_mtp.hints);
+    assert!(refused_i8_mtp.hints.iter().any(|hint| hint.what.contains("i8") || hint.how.contains("i8")),
+        "{:?}", refused_i8_mtp.hints);
 }
 
 #[test]

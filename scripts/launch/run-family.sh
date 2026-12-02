@@ -1609,6 +1609,9 @@ if [[ -n "$p3_check_phase" ]]; then
     release_kv_cache p3_check_value "$key"
     p3_check_settings+=("$key=$p3_check_value")
     [[ "$p3_check_value" == "$default" ]] || p3_candidate=1
+    if [[ "$family" == qwen3_5 && "$key" == DRAFT_KV_CACHE && "$(get SPECULATOR)" == mtp && "$p3_check_value" != bf16 ]]; then
+      p3_candidate=1
+    fi
   done < <(family_kv_caches "$family" "$checkpoint_family")
 fi
 if ((p3_candidate)); then
@@ -2113,7 +2116,11 @@ if [[ "$family" == muse_spark ]]; then
 fi
 if [[ "$family" == qwen3_5 ]]; then
   release_kv_cache dense_qwen_kv_cache GQA_KV_CACHE
-  release_kv_cache dense_qwen_draft_kv DRAFT_KV_CACHE
+  if [[ "$speculator" == mtp && -z "$(get DRAFT_KV_CACHE)" ]]; then
+    dense_qwen_draft_kv=bf16
+  else
+    release_kv_cache dense_qwen_draft_kv DRAFT_KV_CACHE
+  fi
   family_args+=(--gqa-kv-cache "$dense_qwen_kv_cache" --draft-kv-cache "$dense_qwen_draft_kv")
   [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
   # Qwen templates can remove old thinking; retain the exact frontier before

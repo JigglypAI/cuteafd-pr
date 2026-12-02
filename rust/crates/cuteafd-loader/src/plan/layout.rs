@@ -160,11 +160,22 @@ pub struct LayoutOptions {
     pub tp2_dflash: bool,
     pub glmf_draft_representation: crate::families::glm5::draft_representation::GlmDraftRepresentation,
     pub glmf_draft_fp8_mode: u8,
-    /// Shared GQA drafter rings, independent of target KV and weight precision.
+    /// Shared GQA drafter rings (`glm5`, `glm5_flash`, `inkling2`, `inkling2_mini`, Kimi block
+    /// dSpark, and `muse_spark` when `windowed_draft_kv` is `None`), independent of target KV and
+    /// weight precision. Family-specific fields below (`mimo_draft_kv`, `dense_qwen_draft_kv`,
+    /// `minimax_draft_kv`, `ml4_draft_kv`, `kimi_mla_draft_kv`) and explicit `windowed_draft_kv`
+    /// override this generic field for their respective families.
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// Explicit windowed drafter override (`mimo_v2`, `muse_spark`); takes precedence over
+    /// `mimo_draft_kv` (for MiMo) and `draft_kv_cache` (for Muse).
     pub windowed_draft_kv: Option<cuteafd_core::WindowedPlaneKvLayout>,
-    /// Dense Qwen (3.5/3.8) DSpark/MTP drafter KV format (shipping default BF16).
-    pub dense_qwen_draft_kv: cuteafd_core::GqaPlaneKvLayout,
+    /// MiMo DFlash2 drafter KV format (shipping default `i8`); overrides `draft_kv_cache` for
+    /// `mimo_v2` unless `windowed_draft_kv` is set.
+    pub mimo_draft_kv: cuteafd_core::WindowedPlaneKvLayout,
+    /// Dense Qwen (3.5/3.8) drafter KV override; `None` resolves via
+    /// [`Self::dense_qwen_draft_kv_format`] (`bf16` when `dense_qwen_mtp` is true, `i8` for
+    /// external dSpark). Overrides `draft_kv_cache` for `qwen3_5`.
+    pub dense_qwen_draft_kv: Option<cuteafd_core::GqaPlaneKvLayout>,
     /// MiniMax M3 bundled dSpark drafter KV format (shipping default BF16).
     pub minimax_draft_kv: cuteafd_core::GqaPlaneKvLayout,
     /// Mistral Large 4 bundled mtp_dspark drafter KV format (shipping default FP8).
@@ -222,6 +233,18 @@ pub struct LayoutOptions {
 impl LayoutOptions {
     pub fn windowed_draft_format(&self) -> cuteafd_core::WindowedPlaneKvLayout {
         self.windowed_draft_kv.unwrap_or_else(|| self.draft_kv_cache.into())
+    }
+
+    pub fn mimo_draft_format(&self) -> cuteafd_core::WindowedPlaneKvLayout {
+        self.windowed_draft_kv.unwrap_or(self.mimo_draft_kv)
+    }
+
+    pub fn dense_qwen_draft_kv_format(&self) -> cuteafd_core::GqaPlaneKvLayout {
+        self.dense_qwen_draft_kv.unwrap_or(if self.dense_qwen_mtp {
+            cuteafd_core::GqaPlaneKvLayout::Bf16
+        } else {
+            cuteafd_core::GqaPlaneKvLayout::I8
+        })
     }
 
     /// Offline coordinator class for this rank, unless the caller supplied a
@@ -377,7 +400,8 @@ impl Default for LayoutOptions {
             glmf_draft_fp8_mode: 0,
             windowed_draft_kv: None,
             draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8,
-            dense_qwen_draft_kv: cuteafd_core::GqaPlaneKvLayout::Bf16,
+            mimo_draft_kv: cuteafd_core::WindowedPlaneKvLayout::I8,
+            dense_qwen_draft_kv: None,
             minimax_draft_kv: cuteafd_core::GqaPlaneKvLayout::Bf16,
             ml4_draft_kv: cuteafd_core::MlaKvLayout::Fp8,
             kimi_mla_draft_kv: cuteafd_core::MlaKvLayout::Fp8,
@@ -1695,10 +1719,10 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
         .then(|| mimo::mimo_dflash_dir(checkpoint, options)).flatten() {
         let draft = if dir.join("dflash_draft_model.safetensors").is_file() {
             let cfg = crate::families::mimo_v2::draft_config::DflashConfig::read(&dir)?;
-            cfg.mark_bytes(if options.tp2_dflash { 2 } else { 1 }, options.windowed_draft_format())?
+            cfg.mark_bytes(if options.tp2_dflash { 2 } else { 1 }, options.mimo_draft_format())?
         } else if dir.join("config.json").is_file() {
             let config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-            mimo_draft_prefix_bytes_tp(&config, 1, options.mimo_rings(), options.windowed_draft_format(), if options.tp2_dflash { 2 } else { 1 })
+            mimo_draft_prefix_bytes_tp(&config, 1, options.mimo_rings(), options.mimo_draft_format(), if options.tp2_dflash { 2 } else { 1 })
                 .map_err(anyhow::Error::msg)?.0
         } else { 0 };
         mark_bytes = mark_bytes.checked_add(draft).context("MiMo draft mark overflow")?;

@@ -1130,32 +1130,52 @@ mod tests {
                 ["cuteafd", "plan", "/model"].into_iter().chain(flags.iter().copied()))
                 .unwrap().command else { panic!("expected plan"); };
             assert_eq!(args.requested_draft_kv.map_or(args.draft_kv_cache.label(), |p| p.label()), expected.label());
-            for command in ["serve-glm", "serve-glmf", "serve-mimo"] {
+            for command in ["serve-glm", "serve-glmf"] {
                 let parsed = super::Cli::try_parse_from(
                     ["cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so"]
                         .into_iter().chain(flags.iter().copied())).unwrap();
                 let actual = match parsed.command {
                     super::Commands::ServeGlm(args) => args.engine.draft_kv_cache.label(),
                     super::Commands::ServeGlmf(args) => args.engine.draft_kv_cache.label(),
-                    super::Commands::ServeMimo(args) => args.engine.draft_kv_cache.label(),
                     _ => panic!("expected retained-ring family"),
                 };
                 assert_eq!(actual, expected.label(), "{command}");
             }
         }
+        for (flags, expected) in [(vec![], cuteafd_core::WindowedPlaneKvLayout::I8),
+            (vec!["--draft-kv-cache", "bf16"], cuteafd_core::WindowedPlaneKvLayout::Bf16),
+            (vec!["--draft-kv-cache", "fp8"], cuteafd_core::WindowedPlaneKvLayout::Fp8),
+            (vec!["--draft-kv-cache", "i8"], cuteafd_core::WindowedPlaneKvLayout::I8)] {
+            let super::Commands::ServeMimo(args) = super::Cli::try_parse_from(
+                ["cuteafd", "serve-mimo", "--snapshot", "/model", "--native-lib", "/native.so"]
+                    .into_iter().chain(flags.iter().copied())).unwrap().command else {
+                panic!("expected serve-mimo");
+            };
+            assert_eq!(args.engine.draft_kv_cache, expected);
+        }
         for (flags, expected) in [(vec![], GqaPlaneKvLayout::Bf16), (vec!["--draft-kv-cache", "bf16"], GqaPlaneKvLayout::Bf16),
             (vec!["--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8)] {
-            for command in ["serve-qwen35", "serve-minimax"] {
-                let parsed = super::Cli::try_parse_from(
-                    ["cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so"]
-                        .into_iter().chain(flags.iter().copied())).unwrap();
-                let actual = match parsed.command {
-                    super::Commands::ServeQwen35(args) => args.draft_kv_cache,
-                    super::Commands::ServeMinimax(args) => args.draft_kv_cache,
-                    _ => panic!("expected dense/minimax serve command"),
-                };
-                assert_eq!(actual, expected, "{command}");
-            }
+            let super::Commands::ServeMinimax(args) = super::Cli::try_parse_from(
+                ["cuteafd", "serve-minimax", "--snapshot", "/model", "--native-lib", "/native.so"]
+                    .into_iter().chain(flags.iter().copied())).unwrap().command else {
+                panic!("expected serve-minimax");
+            };
+            assert_eq!(args.draft_kv_cache, expected);
+        }
+        for (flags, expected) in [(vec![], GqaPlaneKvLayout::I8),
+            (vec!["--draft", "/draft"], GqaPlaneKvLayout::I8),
+            (vec!["--mtp", "1"], GqaPlaneKvLayout::Bf16),
+            (vec!["--draft-kv-cache", "bf16"], GqaPlaneKvLayout::Bf16),
+            (vec!["--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8),
+            (vec!["--draft-kv-cache", "i8"], GqaPlaneKvLayout::I8),
+            (vec!["--mtp", "1", "--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8),
+            (vec!["--mtp", "1", "--draft-kv-cache", "i8"], GqaPlaneKvLayout::I8)] {
+            let super::Commands::ServeQwen35(args) = super::Cli::try_parse_from(
+                ["cuteafd", "serve-qwen35", "--snapshot", "/model", "--native-lib", "/native.so"]
+                    .into_iter().chain(flags.iter().copied())).unwrap().command else {
+                panic!("expected serve-qwen35");
+            };
+            assert_eq!(args.resolved_draft_kv_cache(), expected, "{flags:?}");
         }
         for command in ["serve-qwen35", "serve-minimax"] {
             assert!(super::Cli::try_parse_from([
@@ -1163,7 +1183,9 @@ mod tests {
                 "--draft-kv-cache", "i4"
             ]).is_err(), "{command} has no compiled i4 draft path");
         }
-        for (flags, expected) in [(vec![], GqaPlaneKvLayout::Bf16),
+        for (flags, expected) in [(vec![], GqaPlaneKvLayout::I8),
+            (vec!["--mtp-golden", "/ref"], GqaPlaneKvLayout::Bf16),
+            (vec!["--packed-check", "2", "--packed-mtp"], GqaPlaneKvLayout::Bf16),
             (vec!["--draft-kv-cache", "bf16"], GqaPlaneKvLayout::Bf16),
             (vec!["--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8),
             (vec!["--draft-kv-cache", "i8"], GqaPlaneKvLayout::I8)] {
@@ -1172,7 +1194,7 @@ mod tests {
                     .into_iter().chain(flags.iter().copied())).unwrap().command else {
                 panic!("expected qwen35-golden");
             };
-            assert_eq!(args.draft_kv_cache, expected);
+            assert_eq!(args.resolved_draft_kv_cache(), expected, "{flags:?}");
         }
         // ML4's drafter has an i8 ring, so GLM's serve and golden parse i8, then check it against
         // the model before they load any weights (families::glm5::check_records).
