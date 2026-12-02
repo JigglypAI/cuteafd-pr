@@ -3,7 +3,7 @@
 //!
 //! | Cache | Kind | Launch key | Bytes |
 //! |---|---|---|---|
-//! | MLA-DSA records (6 layers) | [`MlaKvLayout`] | `MLA_KV_CACHE` | 656 B FP8 / 1152 B BF16 per token per layer |
+//! | MLA-DSA records (6 layers) | [`MlaKvLayout`] | `MLA_KV_CACHE` | FP8 656 B, BF16 1152 B, integer 672/608/416/352 B per token per layer |
 //! | DSA indexer keys (6 layers) | fixed | none | 128 E4M3 + one FP32 scale = 132 B per token per layer |
 //! | HCA compressed pool (37 layers) | fixed | none | 584 B records (576 payload + 8 scale), 2 per 256-token page padded to 1,728 B |
 //! | HCA SWA-128 rings (37 layers) | fixed | none | 128 x 584 B per layer per slot |
@@ -58,9 +58,16 @@ impl KvFormats {
     /// and the dSpark rings from the drafter cache. A BF16 drafter ring has no
     /// layout (`v41_dspark_attention` reads FP8 only) and fails closed.
     pub fn resolve(set: &KvFormatSet) -> Result<Self, KvFormatError> {
-        // ERNIE's MLA-DSA programs read BF16/FP8 records; the K1 integer records are not wired here.
-        Ok(Self { mla: set.mla(Self::DEFAULT.mla)?.float()?, draft: set.dspark_ring(Self::DEFAULT.draft)? })
+        Ok(Self { mla: set.mla(Self::DEFAULT.mla)?, draft: set.dspark_ring(Self::DEFAULT.draft)? })
     }
+}
+
+/// Exported writer and reader for one resident MLA owner. The KV-A projection
+/// stride follows physical checkpoint storage independently of the cache record.
+pub fn mla_program_names(format: MlaKvLayout, stride: usize) -> [String; 2] {
+    let tag = format.program_tag();
+    let suffix = if stride == 640 { "_s640" } else { "" };
+    [format!("ernie55_mla_rank_pack_{tag}{suffix}"), format!("ernie55_mla_attention_{tag}")]
 }
 
 /// Exact KV bytes of one coordinator GPU.

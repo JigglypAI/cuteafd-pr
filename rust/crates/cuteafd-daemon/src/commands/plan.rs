@@ -914,10 +914,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             // GLM Flash records are NoPE: a RoPE component names a part they do not store.
             "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve))
                 .transpose()?.unwrap_or(cuteafd_core::MlaKvLayout::Fp8).glm_flash()?,
-            // ERNIE 5.5 Flash plans its FP8 MLA-DSA records; its HCA cache has no key.
-            "ernie55_flash" => fixed_kv(family, MLA_KV_CACHE, set.mla.map(|f| cuteafd_core::MlaKvLayout::resolve(f)
-                .and_then(cuteafd_core::MlaKvLayout::float)).transpose()?,
-                cuteafd_core::MlaKvLayout::Fp8)?,
+            // The six ERNIE MLA-DSA layers share this record. HCA has no format key.
+            "ernie55_flash" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
             // Kimi K3 / K3.1 and Hy4 serve BF16/FP8 records (FP8 default) and their opt-in K1
             // integer records (`i8`, `i8:i8`, `i4`, `i4:i8`) when their lane serving switch is on.
             "kimi_k3" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.kimi)?,
@@ -4457,15 +4455,16 @@ mod tests {
     }
 
     #[test]
-    fn ernie55_flash_kv_cache_keys_name_its_fixed_formats() {
-        // MLA_KV_CACHE (MLA-DSA records) and DRAFT_KV_CACHE (dSpark rings) are ERNIE's keys,
-        // both fixed FP8; its HCA cache has no key, and GQA/SWA name kinds it does not store.
-        for config in [&[("MLA_KV_CACHE", "fp8")][..], &[("MLA_KV_CACHE", "fp8:bf16")], &[("DRAFT_KV_CACHE", "fp8")]] {
-            resolved_kv("ernie55_flash", config).unwrap();
+    fn ernie55_flash_selects_only_the_mla_record() {
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        for &layout in MlaKvLayout::ALL {
+            for spelling in [layout.label(), layout.kernel_kv_cache(true)] {
+                let kv = resolved_kv("ernie55_flash", &[("MLA_KV_CACHE", spelling), ("DRAFT_KV_CACHE", "fp8")]).unwrap();
+                assert_eq!(kv.mla, layout);
+            }
         }
+        assert_eq!(resolved_kv("ernie55_flash", &[("MLA_KV_CACHE", "fp8:bf16")]).unwrap().mla, MlaKvLayout::Fp8);
         let refused = |config: &[(&str, &str)]| format!("{:#}", resolved_kv("ernie55_flash", config).unwrap_err());
-        assert!(refused(&[("MLA_KV_CACHE", "bf16")]).contains("stores fp8 only"));
-        assert!(refused(&[("MLA_KV_CACHE", "i8")]).contains("no i8 layout"));
         assert!(refused(&[("DRAFT_KV_CACHE", "bf16")]).contains("stores fp8 only"));
         for key in ["GQA_KV_CACHE", "SWA_KV_CACHE"] {
             assert!(refused(&[(key, "fp8")]).contains("(its KV cache keys: MLA_KV_CACHE, DRAFT_KV_CACHE)"), "{key}");
@@ -4493,6 +4492,7 @@ mod tests {
             MLA_KV_CACHE => label.parse::<cuteafd_core::MlaKvLayout>().is_ok() && match family {
                 "glm5" | "mistral_large4" => glm,
                 "glm5_flash" => cuteafd_core::GLM_FLASH_K2_MLA_KV_SERVING && !label.ends_with(":i8"),
+                "ernie55_flash" => true,
                 "kimi_k3" => kimi,
                 "hy4" => hy4,
                 _ => false,

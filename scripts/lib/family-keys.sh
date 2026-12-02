@@ -44,6 +44,7 @@ family_kv_caches() {
       # Mistral Large 4's bundled mtp_dspark is an MLA drafter with windowed rings (no i4).
       if [[ "$checkpoint_family" == mistral_large4 ]]; then echo 'DRAFT_KV_CACHE fp8 bf16 i8'; else echo 'DRAFT_KV_CACHE fp8 bf16'; fi
       ;;
+    ernie55_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8' ;;
     # NoPE records: no RoPE storage to name.
     glm5_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i4' 'DRAFT_KV_CACHE fp8 bf16' ;;
     # Kimi's DRAFT_KV_CACHE names the block dSpark's GQA planes (fp8, bf16) or the MLA

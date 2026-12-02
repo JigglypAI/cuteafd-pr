@@ -59,9 +59,9 @@ def mla_programs(max_rows, max_context):
 
     out = []
     for stride in (576, 640):
-        for kind in ("bf16", "fp8"):
+        for kind in mla.MLA_KV_CACHES:
             suffix = f"_s{stride}" if stride == 640 else ""
-            out.append(entry(f"mla_rank_pack_{kind}{suffix}", mla.compile_ernie55_mla_rank_pack_aot,
+            out.append(entry(f"mla_rank_pack_{mla.mla_kv_cache_tag(kind)}{suffix}", mla.compile_ernie55_mla_rank_pack_aot,
                              kind=kind, kv_a_stride=stride))
     out.extend([
         entry("mla_phase", mla.compile_ernie55_mla_phase_aot, capacity=max_context),
@@ -72,8 +72,8 @@ def mla_programs(max_rows, max_context):
          partial(mla.compile_ernie55_index_select_aot, max_rows=max_rows, max_context=max_context)),
         entry("mla_uv", mla.compile_ernie55_mla_uv_aot),
     ])
-    for kind in ("bf16", "fp8"):
-        out.append(entry(f"mla_attention_{kind}", mla.compile_ernie55_mla_attention_aot, kind=kind))
+    for kind in mla.MLA_KV_CACHES:
+        out.append(entry(f"mla_attention_{mla.mla_kv_cache_tag(kind)}", mla.compile_ernie55_mla_attention_aot, kind=kind))
     for heads in (32, 64):
         out.append(entry(f"hca_query_h{heads}", mla.compile_ernie55_hca_query_aot, heads=heads))
     return out

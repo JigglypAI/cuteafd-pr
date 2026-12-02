@@ -567,6 +567,12 @@ def kv_caches(family: str, checkpoint_family: str = "") -> dict[str, list[str]]:
     return {line.split()[0]: line.split()[1:] for line in result.stdout.splitlines()}
 
 
+def test_ernie_qualification_selects_only_its_six_mla_layers():
+    caches = kv_caches("ernie55_flash")
+    assert caches == {"MLA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"], "DRAFT_KV_CACHE": ["fp8"]}
+    assert "six MLA-DSA layers accept" in DOC.read_text()
+
+
 @pytest.mark.parametrize("column", COLUMNS)
 def test_kv_cache_key_table_matches_the_launcher_registry(column: str):
     family = FAMILIES[column]

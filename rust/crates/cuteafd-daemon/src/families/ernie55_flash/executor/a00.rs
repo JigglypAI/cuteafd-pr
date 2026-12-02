@@ -228,13 +228,35 @@ fn score_rows(
 #[test]
 #[ignore = "requires the exact E3 native seal, published a00 and an exclusive RTX pair"]
 fn original_resident_a00() -> Result<()> {
+    resident_a00(CoreView::Original, KvFormats::DEFAULT)
+}
+
+#[test]
+#[ignore = "requires a sealed K8 package, published a00 and an exclusive RTX pair"]
+fn k8_resident_kv_survey_a00() -> Result<()> {
+    let value = |key| -> Result<Option<String>> {
+        match std::env::var(key) {
+            Ok(s) => Ok(Some(s)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let formats = KvFormats::resolve(&cuteafd_core::KvFormatSet {
+        mla: value("MLA_KV_CACHE")?.as_deref().map(str::parse).transpose()?,
+        draft: value("DRAFT_KV_CACHE")?.as_deref().map(str::parse).transpose()?,
+        ..Default::default()
+    })?;
+    resident_a00(CoreView::K8Compact, formats)
+}
+
+fn resident_a00(view: CoreView, formats: KvFormats) -> Result<()> {
     let snapshot = path("CUTEAFD_SNAPSHOT")?;
     ensure!(
         snapshot.file_name().and_then(|p| p.to_str())
             == Some("09ff8d43b2f40f687082bb4b6e5eb316bc7ee423"),
         "pilot checkpoint revision"
     );
-    let input = PlanInput::open_view(&CheckpointView::select(&snapshot, CoreView::Original)?)?;
+    let input = PlanInput::open_view(&CheckpointView::select(&snapshot, view)?)?;
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let reference = load_published_reference(
         &path("ERNIE55_REFERENCE")?,
@@ -266,7 +288,8 @@ fn original_resident_a00() -> Result<()> {
         .run(|| Ok(library.cuda_memory_info()?.0))?;
         budgets.push(u64::try_from(free)?);
     }
-    let request = pilot_request(&cfg, budgets);
+    let mut request = pilot_request(&cfg, budgets);
+    request.formats = formats;
     let start = Instant::now();
     // SAFETY: native library and packages are sealed before the pilot; all head copies are drained.
     let rows = unsafe {
@@ -282,6 +305,7 @@ fn original_resident_a00() -> Result<()> {
             },
         )?
     };
+    ensure!(rows.iter().all(|(_, logits)| logits.iter().all(|v| v.is_finite())), "nonfinite ERNIE a00 logits");
     let score = score_window_direct_tail(window, &rows, cfg.vocab);
     ensure!(
         score.records.len() == 512 && score.missing == 0,
@@ -289,7 +313,7 @@ fn original_resident_a00() -> Result<()> {
     );
     let run = Run {
         schema: "cuteafd.fidelity.run/2".into(),
-        arm: "original".into(),
+        arm: view.name().into(),
         checkpoint: "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC".into(),
         family: Some("ernie55_flash".into()),
         set_sha256: reference.set_sha256.clone(),
@@ -305,7 +329,7 @@ fn original_resident_a00() -> Result<()> {
         reference_selection: None,
         standard_balance: None,
         engine: "ernie55-e3-resident-tp2".into(),
-        settings: json!({"window":"a00","prefill_rows":4096,"rank_devices":[0,1],"spark_count":0}),
+        settings: json!({"window":"a00","core_view":view.name(),"mla_kv_cache":formats.mla.label(),"mla_record_bytes":formats.mla.record_bytes(),"prefill_rows":4096,"rank_devices":[0,1],"spark_count":0}),
         seconds: start.elapsed().as_secs_f64(),
         score,
         floor_top1: reference.expect.top1_min,
@@ -335,7 +359,7 @@ fn original_resident_a00() -> Result<()> {
         }
     }
     ensure!(
-        decision.pass,
+        view == CoreView::K8Compact || decision.pass,
         "a00 generated-row verdict: {:?}",
         decision.reasons
     );

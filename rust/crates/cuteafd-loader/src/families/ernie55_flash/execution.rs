@@ -75,11 +75,13 @@ mod tests {
     fn target_pages_and_marks_match_admission() {
         let cfg = Ernie55FlashConfig::from_hf(&serde_json::from_str(
             include_str!("fixtures/config.json")).unwrap()).unwrap();
-        for mla in [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8] {
+        for &mla in <cuteafd_core::MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
             let formats = KvFormats { mla, ..KvFormats::DEFAULT };
             let one = TargetCacheGeometry::new(&cfg, 0, 1, 1024, 64, 2, false, formats).unwrap();
             let pair = [0, 1].map(|rank|
                 TargetCacheGeometry::new(&cfg, rank, 2, 1024, 64, 2, false, formats).unwrap());
+            assert_eq!(one.page_bytes(), 6 * (mla.record_bytes() as u64 + 132) * 256 + 37 * 1728);
+            assert_eq!(pair[0].page_bytes(), 3 * (mla.record_bytes() as u64 + 132) * 256 + 37 * 1728);
             assert_eq!(pair[0].page_bytes(), pair[1].page_bytes());
             assert_eq!(pair[0].page_bytes() + pair[1].page_bytes(),
                 one.page_bytes() + one.kv.hca_bytes(kv::UNIT_TOKENS));

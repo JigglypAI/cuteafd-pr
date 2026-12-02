@@ -8,148 +8,91 @@ use cuteafd_ffi::{
     CuteafdDeviceBuffer as Buffer,
     programs::{BoundProgram, ProgramSpec, Programs, Scalar},
 };
-use cuteafd_loader::families::ernie55_flash::execution::SELECTOR_SCRATCH;
+use cuteafd_loader::families::ernie55_flash::{execution::SELECTOR_SCRATCH, kv::mla_program_names};
 use std::collections::BTreeMap;
 
 struct Contract {
-    name: &'static str,
+    name: String,
     pointers: &'static [&'static str],
-    geometry: &'static str,
+    geometry: serde_json::Value,
 }
 
-const CONTRACTS: &[Contract] = &[
-    Contract {
-        name: "ernie55_mla_rank_pack_bf16",
-        pointers: &[
-            "q_a",
-            "kv_a",
-            "q_weight",
-            "kv_weight",
-            "positions",
-            "slots",
-            "phase",
-            "q_c",
-            "cache",
-        ],
-        geometry: r#"{"q_rank":1024,"kv_rank":512,"eps":1e-06,"record_bytes":1152,"kv_cache":"bf16","kv_a_stride":576}"#,
-    },
-    Contract {
-        name: "ernie55_mla_rank_pack_fp8",
-        pointers: &[
-            "q_a",
-            "kv_a",
-            "q_weight",
-            "kv_weight",
-            "positions",
-            "slots",
-            "phase",
-            "q_c",
-            "cache",
-        ],
-        geometry: r#"{"q_rank":1024,"kv_rank":512,"eps":1e-06,"record_bytes":656,"kv_cache":"fp8","kv_a_stride":576}"#,
-    },
-    Contract {
-        name: "ernie55_mla_rank_pack_bf16_s640",
-        pointers: &[
-            "q_a",
-            "kv_a",
-            "q_weight",
-            "kv_weight",
-            "positions",
-            "slots",
-            "phase",
-            "q_c",
-            "cache",
-        ],
-        geometry: r#"{"q_rank":1024,"kv_rank":512,"eps":1e-06,"record_bytes":1152,"kv_cache":"bf16","kv_a_stride":640}"#,
-    },
-    Contract {
-        name: "ernie55_mla_rank_pack_fp8_s640",
-        pointers: &[
-            "q_a",
-            "kv_a",
-            "q_weight",
-            "kv_weight",
-            "positions",
-            "slots",
-            "phase",
-            "q_c",
-            "cache",
-        ],
-        geometry: r#"{"q_rank":1024,"kv_rank":512,"eps":1e-06,"record_bytes":656,"kv_cache":"fp8","kv_a_stride":640}"#,
-    },
-    Contract {
-        name: "ernie55_mla_phase",
-        pointers: &["phase"],
-        geometry: r#"{"theta":8000000,"rope":64,"mode":"plain"}"#,
-    },
-    Contract {
-        name: "ernie55_mla_q_absorb",
-        pointers: &["q", "w_uk", "positions", "phase", "query"],
-        geometry: r#"{"heads":64,"nope":192,"rope":64,"latent":512}"#,
-    },
-    Contract {
-        name: "ernie55_index_project",
-        pointers: &["x", "q_c", "w_iq", "w_ik", "w_iw", "iq", "ik", "iw"],
-        geometry: r#"{"heads":64,"head_dim":128,"hidden":4096,"q_rank":1024}"#,
-    },
-    Contract {
-        name: "ernie55_index_post",
-        pointers: &[
-            "iq",
-            "ik",
-            "iw",
-            "k_weight",
-            "k_bias",
-            "positions",
-            "slots",
-            "phase",
-            "query",
-            "weights",
-            "cache",
-        ],
-        geometry: r#"{"heads":64,"head_dim":128,"rope":64,"eps":1e-06,"record_bytes":132,"page_rows":256}"#,
-    },
-    Contract {
-        name: "ernie55_index_select",
-        pointers: &[
-            "query",
-            "weights",
-            "cache",
-            "positions",
-            "sequence_ids",
-            "pages",
-            "logits",
-            "prefix",
-            "values",
-            "indices",
-            "values_alt",
-            "indices_alt",
-            "selected",
-            "lengths",
-        ],
-        geometry: r#"{"heads":64,"page_rows":256,"topk":2048,"window":128,"union":2176,"smem_candidates":8192,"score_chunk":2048,"deterministic":true,"carry_banks":2}"#,
-    },
-    Contract {
-        name: "ernie55_mla_attention_bf16",
-        pointers: &[
-            "query", "cache", "selected", "lengths", "sink", "latent", "lse",
-        ],
-        geometry: r#"{"heads":64,"latent":512,"rope":64,"union":2176,"scale":0.0625,"record_bytes":1152,"kv_cache":"bf16"}"#,
-    },
-    Contract {
-        name: "ernie55_mla_attention_fp8",
-        pointers: &[
-            "query", "cache", "selected", "lengths", "sink", "latent", "lse",
-        ],
-        geometry: r#"{"heads":64,"latent":512,"rope":64,"union":2176,"scale":0.0625,"record_bytes":656,"kv_cache":"fp8"}"#,
-    },
-    Contract {
-        name: "ernie55_mla_uv",
-        pointers: &["latent", "w_uv", "out"],
-        geometry: r#"{"heads":64,"latent":512,"value":256}"#,
-    },
-];
+fn contracts(format: MlaKvLayout, stride: usize) -> Vec<Contract> {
+    let [rank_pack, attention] = mla_program_names(format, stride);
+    let record = format.kernel_kv_cache(true);
+    let bytes = format.record_bytes();
+    vec![
+        Contract {
+            name: rank_pack,
+            pointers: &["q_a", "kv_a", "q_weight", "kv_weight", "positions", "slots", "phase", "q_c", "cache"],
+            geometry: serde_json::json!({"q_rank":1024,"kv_rank":512,"eps":1e-06,"record_bytes":bytes,
+                "kv_cache":record,"kv_a_stride":stride}),
+        },
+        Contract {
+            name: attention,
+            pointers: &["query","cache","selected","lengths","sink","latent","lse"],
+            geometry: serde_json::json!({"heads":64,"latent":512,"rope":64,"union":2176,"scale":0.0625,
+                "record_bytes":bytes,"kv_cache":record}),
+        },
+        Contract {
+            name: "ernie55_mla_phase".into(),
+            pointers: &["phase"],
+            geometry: serde_json::json!({"theta":8000000,"rope":64,"mode":"plain"}),
+        },
+        Contract {
+            name: "ernie55_mla_q_absorb".into(),
+            pointers: &["q", "w_uk", "positions", "phase", "query"],
+            geometry: serde_json::json!({"heads":64,"nope":192,"rope":64,"latent":512}),
+        },
+        Contract {
+            name: "ernie55_index_project".into(),
+            pointers: &["x", "q_c", "w_iq", "w_ik", "w_iw", "iq", "ik", "iw"],
+            geometry: serde_json::json!({"heads":64,"head_dim":128,"hidden":4096,"q_rank":1024}),
+        },
+        Contract {
+            name: "ernie55_index_post".into(),
+            pointers: &[
+                "iq",
+                "ik",
+                "iw",
+                "k_weight",
+                "k_bias",
+                "positions",
+                "slots",
+                "phase",
+                "query",
+                "weights",
+                "cache",
+            ],
+            geometry: serde_json::json!({"heads":64,"head_dim":128,"rope":64,"eps":1e-06,"record_bytes":132,"page_rows":256}),
+        },
+        Contract {
+            name: "ernie55_index_select".into(),
+            pointers: &[
+                "query",
+                "weights",
+                "cache",
+                "positions",
+                "sequence_ids",
+                "pages",
+                "logits",
+                "prefix",
+                "values",
+                "indices",
+                "values_alt",
+                "indices_alt",
+                "selected",
+                "lengths",
+            ],
+            geometry: serde_json::json!({"heads":64,"page_rows":256,"topk":2048,"window":128,"union":2176,"smem_candidates":8192,"score_chunk":2048,"deterministic":true,"carry_banks":2}),
+        },
+        Contract {
+            name: "ernie55_mla_uv".into(),
+            pointers: &["latent", "w_uv", "out"],
+            geometry: serde_json::json!({"heads":64,"latent":512,"value":256}),
+        },
+    ]
+}
 
 impl Contract {
     fn validate(&self, spec: &ProgramSpec, rows: usize, context: usize) -> Result<()> {
@@ -172,7 +115,7 @@ impl Contract {
             "{}: MLA-DSA ABI/capacity mismatch",
             self.name
         );
-        let geometry: serde_json::Value = serde_json::from_str(self.geometry)?;
+        let geometry = &self.geometry;
         ensure!(
             geometry
                 .as_object()
@@ -202,14 +145,18 @@ impl Contract {
 
 #[cfg(test)]
 pub(super) fn check_all_programs(programs: &Programs<'_>, rows: usize, context: usize) -> Result<()> {
-    for contract in CONTRACTS {
-        contract.validate(programs.spec(contract.name)?, rows, context)?;
+    use cuteafd_core::PhysicalKvLayout;
+    for contract in MlaKvLayout::ALL.iter().flat_map(|&format|
+        [576, 640].into_iter().flat_map(move |stride| contracts(format, stride))) {
+        contract.validate(programs.spec(&contract.name)?, rows, context)?;
     }
     Ok(())
 }
 
 pub(crate) struct MlaNative<'a> {
-    programs: BTreeMap<&'static str, BoundProgram<'a>>,
+    programs: BTreeMap<String, BoundProgram<'a>>,
+    rank_pack: String,
+    attention: String,
     rows: usize,
     context: usize,
     format: MlaKvLayout,
@@ -232,33 +179,17 @@ impl<'a> MlaNative<'a> {
                 && matches!(stride, 576 | 640),
             "ERNIE MLA binding geometry"
         );
-        let cache = format.label();
-        let rank_pack = format!(
-            "ernie55_mla_rank_pack_{cache}{}",
-            if stride == 640 { "_s640" } else { "" }
-        );
-        let attention = format!("ernie55_mla_attention_{cache}");
-        let contracts: Vec<_> = CONTRACTS
-            .iter()
-            .filter(|c| {
-                if c.name.starts_with("ernie55_mla_rank_pack_") {
-                    c.name == rank_pack
-                } else if c.name.starts_with("ernie55_mla_attention_") {
-                    c.name == attention
-                } else {
-                    true
-                }
-            })
-            .collect();
-        for c in &contracts {
-            c.validate(programs.spec(c.name)?, rows, context)?;
+        let mut loaded = BTreeMap::new();
+        let [rank_pack, attention] = mla_program_names(format, stride);
+        for c in contracts(format, stride) {
+            c.validate(programs.spec(&c.name)?, rows, context)?;
+            let program = programs.bound(&c.name, c.pointers)?;
+            loaded.insert(c.name, program);
         }
-        let loaded = contracts
-            .into_iter()
-            .map(|c| Ok((c.name, programs.bound(c.name, c.pointers)?)))
-            .collect::<Result<_>>()?;
         Ok(Self {
             programs: loaded,
+            rank_pack,
+            attention,
             rows,
             context,
             format,
@@ -297,12 +228,7 @@ impl<'a> MlaNative<'a> {
     /// Views are the named native ABI operands with valid visible records,
     /// initialized positions, and retained nonaliasing workspaces on this stream.
     pub unsafe fn rank_pack(&self, b: [Buffer; 9], rows: usize, stream: &Stream<'_>) -> Result<()> {
-        let name = format!(
-            "ernie55_mla_rank_pack_{}{}",
-            self.format.label(),
-            if self.stride == 640 { "_s640" } else { "" }
-        );
-        unsafe { self.row_launch(&name, b, rows, stream) }
+        unsafe { self.row_launch(&self.rank_pack, b, rows, stream) }
     }
 
     /// # Safety
@@ -362,7 +288,7 @@ impl<'a> MlaNative<'a> {
     pub unsafe fn attention(&self, b: [Buffer; 7], rows: usize, stream: &Stream<'_>) -> Result<()> {
         unsafe {
             self.row_launch(
-                &format!("ernie55_mla_attention_{}", self.format.label()),
+                &self.attention,
                 b,
                 rows,
                 stream,
@@ -594,6 +520,42 @@ impl Drop for AttentionUnit<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires an offline ERNIE native export receipt"]
+    fn exported_kv_programs_match_selected_record() -> Result<()> {
+        use cuteafd_core::PhysicalKvLayout;
+        let path = std::env::var("CUTEAFD_ERNIE_KV_RECEIPT")?;
+        let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let programs = receipt["programs"].as_array().context("ERNIE native programs")?;
+        let rows = receipt["rows"].as_u64().context("row capacity")? as usize;
+        for &format in MlaKvLayout::ALL {
+            for stride in [576, 640] {
+                let names = mla_program_names(format, stride);
+                for c in contracts(format, stride).into_iter().filter(|c| names.contains(&c.name)) {
+                    let matches: Vec<_> = programs.iter().filter(|p| p["name"] == c.name).collect();
+                    let [p] = matches[..] else { anyhow::bail!("expected one export for {}", c.name) };
+                    let mut spec = ProgramSpec {
+                        name: c.name.clone(),
+                        pointers: p["abi"]["pointers"].as_array().context("pointers")?.iter()
+                            .map(|v| v[0].as_str().map(String::from).context("pointer name"))
+                            .collect::<Result<_>>()?,
+                        scalar_kinds: b"i".to_vec(), scratch: serde_json::from_value(p["scratch_bytes_at_capacity"].clone())?,
+                        capacity_rows: rows as u32, geometry: p["geometry"].clone(),
+                    };
+                    assert_eq!(p["abi"]["scalars"], serde_json::json!([["rows","int32"]]));
+                    assert_eq!(p["argument_count"], spec.pointers.len() + 2);
+                    c.validate(&spec, rows, 1)?;
+                    spec.geometry["record_bytes"] = serde_json::json!(format.record_bytes() + 1);
+                    assert!(c.validate(&spec, rows, 1).is_err());
+                    spec.geometry = p["geometry"].clone();
+                    spec.geometry["kv_cache"] = serde_json::json!(if format == MlaKvLayout::Fp8 { "bf16" } else { "fp8" });
+                    assert!(c.validate(&spec, rows, 1).is_err());
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Raw wrapper names are manifest-linker inputs, not dynamic launch names.
     // Verify the archived exports before the master's combined package exists.
     const RECEIPTS: &[(&str, &str, &str)] = &[
@@ -678,14 +640,17 @@ mod tests {
                 let e3 = read("ernie55-e3-selector-fork")?;
                 let e2 = e2["programs"].as_array().context("E2 programs")?;
                 let e3 = e3["programs"].as_array().context("E3 programs")?;
-                for c in CONTRACTS {
+                let historical: BTreeMap<_, _> = [MlaKvLayout::Fp8, MlaKvLayout::Bf16]
+                    .into_iter().flat_map(|format| [576, 640].into_iter().flat_map(move |stride| contracts(format, stride)))
+                    .map(|c| (c.name.clone(), c)).collect();
+                for c in historical.values() {
                     let is_select = c.name == "ernie55_index_select";
                     let p = (if is_select { e3 } else { e2 })
                         .iter()
                         .find(|p| p["name"] == c.name)
-                        .context(c.name)?;
+                        .with_context(|| c.name.clone())?;
                     let (_, symbol, pointers) =
-                        RECEIPTS.iter().find(|r| r.0 == c.name).context(c.name)?;
+                        RECEIPTS.iter().find(|r| r.0 == c.name).with_context(|| c.name.clone())?;
                     assert_eq!(p["symbol"], *symbol);
                     assert_eq!(
                         p["abi"]["pointers"],
@@ -709,7 +674,7 @@ mod tests {
                         c.pointers.len() + scalars.as_array().unwrap().len() + 1
                     );
                     let spec = ProgramSpec {
-                        name: c.name.into(),
+                        name: c.name.clone(),
                         pointers: p["abi"]["pointers"]
                             .as_array()
                             .unwrap()

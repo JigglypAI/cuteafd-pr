@@ -24,8 +24,7 @@
 //! (`i8:bf16`). The GLM families (P3-A), Kimi K3 / K3.1 and Hy4 / Hy4-flash (P3-B) map
 //! their `MLA_KV_CACHE` to them and refuse them until the build serves that lane
 //! ([`MlaKvLayout::glm`](super::MlaKvLayout::glm),
-//! [`MlaKvLayout::k2_int_with`](super::MlaKvLayout::k2_int_with)); ERNIE keeps BF16/FP8
-//! ([`MlaKvLayout::float`](super::MlaKvLayout::float)).
+//! [`MlaKvLayout::k2_int_with`](super::MlaKvLayout::k2_int_with)). ERNIE uses them on its six MLA-DSA layers.
 //! The GQA, SWA and drafter-plane records are definitions only, and no family can
 //! select them yet: they parse from no launch value and deserialize from nothing, and
 //! every GQA [`KvFormatSet`](super::KvFormatSet) resolver returns one of the existing

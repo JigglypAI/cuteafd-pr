@@ -491,6 +491,17 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         experts.target.keys().collect::<Vec<_>>(), cfg.first_dense, cfg.layers);
 
     let weights = coordinator_weights(cfg, checkpoint, gpus, request.stage_rows)?;
+    if request.formats.mla != KvFormats::DEFAULT.mla {
+        let path = manifest.unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+        let installed: serde_json::Value = serde_json::from_reader(std::fs::File::open(path)
+            .with_context(|| format!("ERNIE {} MLA requires {}", request.formats.mla, path.display()))?)?;
+        let required = weights.iter().flat_map(|owner|
+            super::kv::mla_program_names(request.formats.mla, owner.mla_stride))
+            .map(|name| (name, request.formats.mla)).collect();
+        let errors = cuteafd_core::check_installed_programs(&installed, &required);
+        ensure!(errors.missing.is_empty() && errors.wrong.is_empty(),
+            "ERNIE {} MLA program selection: missing {:?}, incompatible {:?}", request.formats.mla, errors.missing, errors.wrong);
+    }
     let kv: Vec<KvAdmission> = (0..gpus).map(|gpu| KvAdmission::new(cfg, gpu, gpus, request.drafter, request.formats)).collect();
     let mut devices = Vec::new();
     let mut target_ranks = Vec::with_capacity(gpus);
