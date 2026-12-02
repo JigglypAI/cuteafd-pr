@@ -19,7 +19,7 @@ fn snapshot() -> std::path::PathBuf {
 fn ernie55_flash_family_descriptor() {
     let family = crate::plan::family::registry().iter().copied().find(|f| f.id() == "ernie55_flash")
         .expect("ernie55_flash is registered");
-    assert_eq!(family.runtime(), RuntimeStatus::Planned);
+    assert_eq!(family.runtime(), RuntimeStatus::Serving);
     assert!(matches!(family.decode_lanes(), crate::plan::decode_lanes::LaneSupport::One { .. }));
     assert_eq!(family.decode_rows().max_for_gpus(2), DECODE_ROWS);
     assert_eq!(family.decode_rows().native_draft_block, 7);
@@ -173,7 +173,7 @@ fn installed_ernie55_views_classify_every_tensor() {
 
         let report = input.plan(&PlanOptions::default()).unwrap();
         assert_eq!(report.family.as_deref(), Some("ernie55_flash"));
-        assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
+        assert_eq!(report.runtime, Some(RuntimeStatus::Serving));
         assert!(report.config_error.is_none(), "{view}: {:?}", report.config_error);
         assert!(report.unclassified.is_empty(), "{view}: {:?}", report.unclassified);
         for component in &report.components {
@@ -201,8 +201,7 @@ fn installed_ernie55_two_rtx_zero_sparks_fit_each_view() {
         }
         // RFC v2.1 §4: every view, original included, holds at least the 2M-token pool.
         if layout.pool_tokens < 2 << 20 { shortfalls.push((view, layout.pool_tokens)); }
-        // Planned: a layout, never a serving claim.
-        assert!(!report.fits && !report.placement_supported);
+        assert!(report.fits && report.placement_supported);
     }
     assert!(shortfalls.is_empty(), "2M pool shortfalls: {shortfalls:?}");
 }
@@ -218,6 +217,7 @@ fn installed_ernie55_one_rtx_one_to_eight_sparks_fit() {
         eprintln!("ernie55 1x RTX + {sparks} Sparks k8: pool {}, onboarded {:?}, {used:?}",
             layout.pool_tokens, report.onboard_layers);
         assert!(layout.pool_tokens >= 2 << 20);
+        assert_eq!(report.placement_supported, sparks == 2, "{sparks} Spark serving support");
         let ranks = layout.devices.iter().filter(|d| d.kind == DeviceKind::Spark).count();
         assert_eq!(ranks, sparks);
         let onboarded = report.onboard_layers.unwrap();

@@ -146,7 +146,7 @@ fn build_spec(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, expert_bits: us
 
 impl Family for Ernie55Flash {
     fn id(&self) -> &'static str { "ernie55_flash" }
-    fn runtime(&self) -> RuntimeStatus { RuntimeStatus::Planned }
+    fn runtime(&self) -> RuntimeStatus { RuntimeStatus::Serving }
     fn attention_precision(&self) -> crate::plan::attention_precision::PrecisionSupport {
         crate::plan::attention_precision::MLA_BF16_ONLY
     }
@@ -214,16 +214,6 @@ impl Family for Ernie55Flash {
             else if rest.starts_with("mlp.") { Component::DenseFfn }
             else { return None };
         Some(TensorRole::layer(component, layer))
-    }
-    fn component_hint(&self, component: Component) -> Option<Hint> {
-        let how = match component {
-            Component::Attention | Component::Compressor => "Export HCA dense-compressed + SWA-128 split-K attention over the b12x dsv4_compressor 584 B record at H=4096 C=128, and MLA-DSA top-2048 union SWA-128 over the 656 B MLA record (E2, item #25).",
-            Component::Indexer => "Export the exact 64-head DSA indexer (NeoX leading-64 RoPE, LayerNorm k_norm); FlashIndexer stays opt-in (E2).",
-            Component::RoutedExpert | Component::SpeculatorExpert => "Export ernie55f EXL3 K4 MUL1 experts (2048 latent x 2048 intermediate, E512 K10, SiTU 4/25) for RTX and Spark worlds 1..8 (E2).",
-            Component::Speculator => "Generalize native v41_dspark (H=4096, V=201216, taps 40..42, multimax after the Markov bias) for the 3-stage drafter (E4).",
-            _ => "Implement the ERNIE 5.5 Flash target runtime on the Hy4-flash shared-engine template (E3, item #26).",
-        };
-        Some(Hint { what: format!("ERNIE 5.5 Flash {} execution is planned (#23)", component.label()), how: how.into() })
     }
     fn optional(&self, component: Component) -> bool {
         matches!(component, Component::Speculator | Component::SpeculatorExpert)

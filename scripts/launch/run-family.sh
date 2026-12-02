@@ -493,7 +493,7 @@ if [[ "$graph_donor_cold_lag" =~ [1-9] ]]; then
   [[ "$graph_donor_always" == on ]] || release_die 'GRAPH_DONOR_COLD_LAG requires GRAPH_DONOR_ALWAYS=on when non-zero'
   graph_policy_args+=(--graph-donor-cold-lag "$graph_donor_cold_lag")
 fi
-if [[ "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5 || "$family" == glm5_flash || "$family" == qwen4 || "$family" == deepseek_v4 || "$family" == deepseek_v41 || "$family" == qwen3_5 || "$family" == muse_spark || "$family" == step5 || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 ]]; then
+if [[ "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5 || "$family" == glm5_flash || "$family" == qwen4 || "$family" == deepseek_v4 || "$family" == deepseek_v41 || "$family" == qwen3_5 || "$family" == muse_spark || "$family" == step5 || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash ]]; then
   local key graph_trace
   for key in GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP; do
     [[ -z "$(get "$key")" ]] || graph_census_args+=(-e "CUTEAFD_$key=$(get "$key")")
@@ -1370,7 +1370,7 @@ detected_family="$(release_config_family "$config" "$core_view")"
 core_view_args=(--core-view "$core_view")
 serve_core_view_args=()
 case "$family" in
-  glm5|glm5_flash|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4) serve_core_view_args=("${core_view_args[@]}") ;;
+  glm5|glm5_flash|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|ernie55_flash) serve_core_view_args=("${core_view_args[@]}") ;;
   *) [[ "$core_view" == original ]] || release_die "CORE_VIEW=$core_view is unsupported for $family" ;;
 esac
 
@@ -1464,13 +1464,14 @@ case "$family" in
   inkling2_mini) serve=serve-inkling2-mini ;;
   hy4_flash) serve=serve-hy4f ;;
   hy4) serve=serve-hy4 ;;
+  ernie55_flash) serve=serve-ernie55f ;;
   step5) serve=serve-step5 ;;
   muse_spark) serve=serve-muse ;;
   *) echo "run-family.sh serves DeepSeek V4, GLM 5.x, GLM 5.3 Flash, MiMo V2, Qwen 3.8, Kimi K3, Step-5, Muse Spark, Inkling, Inkling 2 Mini, Hy4-flash and Hy4 checkpoints, not $family (./run.sh serves DeepSeek V4.1)" >&2; exit 2 ;;
 esac
 # These commands own automatic context, pool and Spark budgets independently of media.
 standalone_family=0
-[[ "$family" != minimax_m3 && "$family" != kimi_k3 && "$family" != inkling2 && "$family" != inkling2_mini && "$family" != hy4_flash && "$family" != hy4 && "$family" != step5 && "$family" != muse_spark ]] || standalone_family=1
+[[ "$family" != minimax_m3 && "$family" != kimi_k3 && "$family" != inkling2 && "$family" != inkling2_mini && "$family" != hy4_flash && "$family" != hy4 && "$family" != step5 && "$family" != muse_spark && "$family" != ernie55_flash ]] || standalone_family=1
 if [[ "$family" == kimi_k3 || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == step5 ]]; then
   case "$audio" in auto|off) audio=off ;; *) release_die "$family has no bundled audio execution owner" ;; esac
 fi
@@ -1480,6 +1481,17 @@ if [[ "$family" == hy4_flash ]]; then
 fi
 if [[ "$family" == hy4 ]]; then
   case "$audio" in auto|off) audio=off ;; *) release_die "Hy4 has no bundled audio execution owner" ;; esac
+fi
+if [[ "$family" == ernie55_flash ]]; then
+  case "$vision:$audio" in
+    auto:auto|auto:off|off:auto|off:off) vision=off; audio=off ;;
+    *) release_die "ERNIE has no media execution owner" ;;
+  esac
+  [[ "$(get GATEWAY off)" == off ]] || release_die "ERNIE text serving requires GATEWAY=off"
+  cfg[GATEWAY]=off
+  [[ -n "$(get GRAPH_PREWARM)" ]] || cfg[GRAPH_PREWARM]=off
+  [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "ERNIE requires exact prefix frontiers (PREFIX_PARTIAL=off)"
+  [[ -z "$(get SPECULATOR_MODEL_ID)$(get SPECULATOR_MODEL_REVISION)" ]] || release_die "ERNIE uses only its bundled dSpark"
 fi
 if [[ "$family" == qwen3_5 ]]; then
   case "$vision:$audio" in
@@ -1537,6 +1549,10 @@ if [[ "$family" == qwen3_5 ]]; then
     release_die "dense Qwen has no Spark layout or dense-FFN offboarding"
   ranks=0
   backend=local
+fi
+if [[ "$family" == ernie55_flash ]]; then
+  [[ "$ranks" == 0 || "$ranks" == 2 ]] || release_die "ERNIE serves only 1 RTX + 2 Sparks or 2 RTX + 0 Sparks; select SPARK_COUNT=2 or EXPERT_BACKEND=local"
+  count_explicit=1
 fi
 coordinator_image="$(get COORDINATOR_DOCKER_INFERENCE)"
 # --wip SLOT serves a ./wip.sh slot: the development images run its artifacts, staged from
@@ -1696,6 +1712,9 @@ speculator="$(get SPECULATOR)"
 if [[ "$family" == kimi_k3 ]]; then kimi_requested_speculator="$speculator"; speculator=off; fi
 # MiniMax uses its bundled native drafter on whole, Layers and Heads placements.
 if [[ ( "$family" == minimax_m3 || "$family" == inkling2 ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
+if [[ "$family" == ernie55_flash && ( -z "$speculator" || "$speculator" == auto ) ]]; then
+  speculator=dspark
+fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 # Qwen resolves auto only after expert admission, not from configured inventory.
 if [[ "$family" == qwen4 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
@@ -1756,7 +1775,7 @@ if [[ -z "$speculator" ]]; then
 
 fi
 case "$family:$speculator" in
-  minimax_m3:dspark|inkling2:dspark|inkling2_mini:dspark|inkling2_mini:dflash2|hy4_flash:dfly2|hy4:dfly2) ;;
+  ernie55_flash:dspark|minimax_m3:dspark|inkling2:dspark|inkling2_mini:dspark|inkling2_mini:dflash2|hy4_flash:dfly2|hy4:dfly2) ;;
   qwen4:mtp|qwen4:auto) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
@@ -1784,6 +1803,9 @@ fi
 if [[ ( "$family" == inkling2 || "$family" == inkling2_mini ) && "$coordinator_gpu_count" == auto && "$explicit_coordinator_gpus" != *,* ]]; then
   # Preserve the one-card automatic layout. Explicit pairs use head splitting (inkling2 only).
   coordinator_gpu_count=1
+fi
+if [[ "$family" == ernie55_flash && "$coordinator_gpu_count" == auto && "$explicit_coordinator_gpus" != *,* ]]; then
+  if ((ranks == 0)); then coordinator_gpu_count=2; else coordinator_gpu_count=1; fi
 fi
 release_resolve_coordinator_gpus "$explicit_coordinator_gpus" "$coordinator_gpu_count"
 # Check KEY=VALUE records this build may not serve with the launch plan's own Rust resolver
@@ -1945,7 +1967,7 @@ case "$speculator" in
     drafter="$(get SPECULATOR_MODEL_ID)"
     [[ -n "$drafter" ]] || drafter="$default_drafter"
     [[ "$family:$speculator" != qwen3_5:dspark || -n "$drafter" ]] || drafter=RadixArk/Qwen3.8-27B-DSpark
-    if [[ "$speculator" == dspark && ( "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini ) ]]; then
+    if [[ "$speculator" == dspark && ( "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == ernie55_flash ) ]]; then
       : # Bundled native drafter; --dspark is supplied with family args.
     elif [[ $speculator == dspark && ( $family == deepseek_v4 || $checkpoint_family == mistral_large4 ) ]]; then
       dspark_args=(--dspark)
@@ -2030,10 +2052,12 @@ case $family in
   mimo_v2|glm5|glm5_flash|qwen4|qwen3_5|deepseek_v4|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4)
     family_args+=(--prefix-cache-entries "$effective_prefix_entries")
     [[ "$(get HOST_CACHE_BYTES auto)" == 0 ]] || family_args+=(--host-cache-bytes "$(get HOST_CACHE_BYTES auto)") ;;
+  ernie55_flash)
+    family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES 0)") ;;
 esac
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in
-  minimax_m3|inkling2|inkling2_mini|hy4_flash)
+  minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash)
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)") ;;
 esac
 if [[ $family == mimo_v2 || $family == glm5 ]]; then
@@ -2048,7 +2072,7 @@ case "$decode_graphs" in
   *) release_die "DECODE_GRAPHS must be on or off" ;;
 esac
 case $family in
-  glm5|glm5_flash|qwen4|qwen3_5|mimo_v2|step5|muse_spark|inkling2|inkling2_mini|deepseek_v4|kimi_k3|minimax_m3|hy4|hy4_flash)
+  glm5|glm5_flash|qwen4|qwen3_5|mimo_v2|step5|muse_spark|inkling2|inkling2_mini|deepseek_v4|kimi_k3|minimax_m3|hy4|hy4_flash|ernie55_flash)
     if [[ $decode_graphs == on ]]; then family_args+=(--decode-graphs true); else family_args+=(--decode-graphs false); fi ;;
 esac
 if [[ ( $family == mimo_v2 || $family == qwen4 || $family == glm5_flash || $family == inkling2 || $family == inkling2_mini || $family == step5 || $family == kimi_k3 || $family == muse_spark || $family == minimax_m3 || $family == hy4_flash || $family == hy4 || $checkpoint_family == mistral_large4 ) && $vision != off ]]; then
@@ -2091,7 +2115,7 @@ if [[ "$family" == qwen3_5 ]]; then
 fi
 prefill_packing="$(get PREFILL_PACKING)"
 if [[ -n "$prefill_packing" ]]; then
-  [[ "$family" == mimo_v2 || "$family" == glm5_flash || "$family" == step5 || "$family" == qwen4 || "$family" == qwen3_5 || "$family" == kimi_k3 || "$family" == deepseek_v4 || "$family" == glm5 || "$family" == deepseek_v41 || "$family" == muse_spark || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 ]] || { echo "PREFILL_PACKING is unsupported for $family" >&2; exit 2; }
+  [[ "$family" == mimo_v2 || "$family" == glm5_flash || "$family" == step5 || "$family" == qwen4 || "$family" == qwen3_5 || "$family" == kimi_k3 || "$family" == deepseek_v4 || "$family" == glm5 || "$family" == deepseek_v41 || "$family" == muse_spark || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash ]] || { echo "PREFILL_PACKING is unsupported for $family" >&2; exit 2; }
   case "$prefill_packing" in
     unrestricted|exact) family_args+=(--prefill-packing "$prefill_packing") ;;
     *) echo "PREFILL_PACKING must be unrestricted or exact" >&2; exit 2 ;;
@@ -2212,6 +2236,20 @@ if [[ $family == hy4 ]]; then
   family_args+=(--mla-kv-cache "$hy4_kv")
   family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
   if [[ "$speculator" == dfly2 ]]; then family_args+=(--dfly2); else family_args+=(--dfly2=false); fi
+fi
+if [[ $family == ernie55_flash ]]; then
+  release_kv_cache ernie_kv MLA_KV_CACHE
+  release_kv_cache ernie_draft_kv DRAFT_KV_CACHE
+  family_args+=(--mla-kv-cache "$ernie_kv" --draft-kv-cache "$ernie_draft_kv"
+    --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)" --prefix-partial off)
+  if [[ "$speculator" == dspark ]]; then family_args+=(--dspark=true); else family_args+=(--dspark=false); fi
+  [[ "$decode_graphs" == off || "$(get HOST_CACHE_BYTES 0)" == 0 ]] ||
+    release_die "ERNIE graphs and retained host cannot be combined; use HOST_CACHE_BYTES=0 or DECODE_GRAPHS=off"
+  if [[ "$decode_graphs" == on && -z "$(get GPU_GRAPH_RESERVE)" ]]; then
+    [[ "$core_view:$ernie_kv:$ernie_draft_kv:$speculator" == k8-compact:fp8:fp8:dspark &&
+       "$(get DECODE_ROWS auto)" =~ ^(auto|64)$ && "$(get PREFILL_ROWS 128)" == 128 ]] ||
+      release_die "ERNIE unmeasured graph mode requires explicit GPU_GRAPH_RESERVE or DECODE_GRAPHS=off"
+  fi
 fi
 if [[ $family == minimax_m3 ]]; then
   release_kv_cache minimax_kv GQA_KV_CACHE
@@ -2334,7 +2372,7 @@ shared_trace_args
 spark_image="$(get SPARK_EXPERT_DOCKER_INFERENCE)"
 [[ -z "$wip_slot" ]] || spark_image="$(get SPARK_EXPERT_DOCKER_DEV cuteafd-spark-expert-dev)"
 port="$(get EXPERT_PORT 19441)"
-addr="$(get ADDR 0.0.0.0:8000)"
+if [[ "$family" == ernie55_flash ]]; then addr="$(get ADDR 127.0.0.1:8000)"; else addr="$(get ADDR 0.0.0.0:8000)"; fi
 # Leave automatic weight/device budgets to the planner; an explicit
 # SPARK_MEMORY_CAP applies to the full device layout (plan and serve receive it
 # with the other memory policy flags) and is forwarded to every worker.
@@ -2357,7 +2395,7 @@ fi
 split_hint=""
 split_opt_in=""
 case "$family:$model_type" in
-  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*) ;;
+  deepseek_v4:*|glm5:*|glm5_flash:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*) ;;
   qwen4:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners.
   mimo_v2:*) split_hint="add MiMo head-split attention/projection kernels for $model_type" ;;
   *) split_hint="add coordinator head-split kernels for $model_type" ;;
@@ -2389,6 +2427,11 @@ if [[ -n "$second" && "$split" != off ]]; then
   elif [[ "$explicit_split" != 1 ]]; then
     echo "note: $family ($model_type) has no head split; auto selected GPU $gpu alone" >&2
   fi
+fi
+if [[ "$family" == ernie55_flash ]]; then
+  [[ "$head_split:$ranks" == 0:2 || "$head_split:$ranks" == 1:0 ]] ||
+    release_die "ERNIE serves only 1 RTX + 2 Sparks or 2 RTX + 0 Sparks"
+  [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "ERNIE supports one decode lane"
 fi
 [[ "$tp2_dflash" != on || "$head_split" == 1 ]] ||
   release_die "TP2_DFLASH requires an active two-GPU target split"
@@ -2636,7 +2679,7 @@ case "$family" in
   deepseek_v4)
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || lane_env_args+=(-e "CUTEAFD_PREFILL_SPAN_ROWS=$(get PREFILL_SPAN_ROWS)")
     ;;
-  glm5|glm5_flash|qwen4|qwen3_5|kimi_k3|step5|muse_spark|mimo_v2|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4) ;;
+  glm5|glm5_flash|qwen4|qwen3_5|kimi_k3|step5|muse_spark|mimo_v2|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|ernie55_flash) ;;
   *) echo "missing worker endpoint geometry for $family" >&2; exit 2 ;;
 esac
 if [[ -n "$expert_input" && "$expert_input" != fp8 && "$ranks" == 0 ]]; then
@@ -2768,6 +2811,14 @@ audio_encoder_hash=""
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
+  if [[ "$family" == ernie55_flash ]]; then
+    plan_draft_args+=(--mla-kv-cache "$ernie_kv" --draft-kv-cache "$ernie_draft_kv"
+      --prefix-cache-entries "$effective_prefix_entries")
+    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
+    [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
+    [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
+    [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || plan_draft_args+=(--prefill-span-rows "$(get PREFILL_SPAN_ROWS)")
+  fi
   if [[ "$family" == muse_spark ]]; then
     plan_draft_args+=(--gqa-kv-cache "$muse_kv_cache")
     [[ -z "$(get SWA_KV_CACHE)" ]] || plan_draft_args+=(--swa-kv-cache "$muse_swa_kv")
@@ -2853,7 +2904,7 @@ audio_encoder_hash=""
     done
     restart_stopped=1
   fi
-  if ((dry_run == 0 && ranks > 0)) && [[ "$backend" != local && -z "$(get SPARK_MEMORY_CAP)" ]]; then
+  if ((dry_run == 0 && ranks > 0)) && [[ "$backend" != local && ( -z "$(get SPARK_MEMORY_CAP)" || "$family" == ernie55_flash ) ]]; then
     sample_hosts=()
     for ((rank = 0; rank < ranks; rank++)); do sample_hosts+=("$(get "SPARK_${rank}_HOST")"); done
     spark_memory_samples="$(release_spark_memory_samples "${sample_hosts[@]}")" || exit 1
@@ -2892,7 +2943,7 @@ audio_encoder_hash=""
   # it neither needs nor creates PROFILE_DIR (shared_profile_args owns that, and
   # it still runs after the Spark profile validation below).
   plan_profile_env=()
-  if [[ "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5 || "$family" == glm5_flash || "$family" == qwen4 || "$family" == deepseek_v4 || "$family" == deepseek_v41 || "$family" == qwen3_5 || "$family" == muse_spark || "$family" == step5 || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 ]]; then
+  if [[ "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5 || "$family" == glm5_flash || "$family" == qwen4 || "$family" == deepseek_v4 || "$family" == deepseek_v41 || "$family" == qwen3_5 || "$family" == muse_spark || "$family" == step5 || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash ]]; then
     for key in GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP SPARK_GRAPH_RESERVE; do
       [[ "$family" != kimi_k3 || "$key" != SPARK_GRAPH_RESERVE ]] || continue
       [[ -z "$(get "$key")" ]] || plan_profile_env+=(-e "CUTEAFD_$key=$(get "$key")")
@@ -2936,7 +2987,17 @@ audio_encoder_hash=""
   if [[ "$family:$speculator" == qwen4:mtp ]]; then
     family_args+=(--mtp "$(jq -er '.resolved_settings.native_mtp_layers.value' <<<"$deployment_json")")
   fi
-  coordinator_weight_budget_gib="$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")"
+  weight_budget_args=()
+  if [[ "$family" == ernie55_flash ]]; then
+    [[ "$(jq -er '.resolved_settings.mla_kv_cache.value' <<<"$deployment_json")" == "$ernie_kv" ]] ||
+      release_die "ERNIE deployment MLA record differs from requested record"
+    if [[ "$speculator" == dspark ]]; then
+      [[ "$(jq -er '.resolved_settings.draft_kv_cache.value' <<<"$deployment_json")" == "$ernie_draft_kv" ]] ||
+        release_die "ERNIE deployment draft record differs from requested record"
+    fi
+  else
+    weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
+  fi
   if [[ "$family" == kimi_k3 ]]; then
     # Serve stores the records the plan sized, and only those (default fp8 plans name none;
     # SPECULATOR=off sizes no drafter ring and ignores any supported DRAFT_KV_CACHE).
@@ -3018,7 +3079,7 @@ audio_encoder_hash=""
     release_die "deployment does not name a supported verify-row budget"
   if [[ ( -n "$decode_rows" && "$decode_rows" != auto ) || "$resolved_decode_rows" != 64 ]]; then
     case "$family" in
-      glm5_flash|hy4_flash|hy4|minimax_m3|inkling2|inkling2_mini|kimi_k3|qwen4|muse_spark) family_args+=(--decode-rows "$resolved_decode_rows") ;;
+      glm5_flash|hy4_flash|hy4|minimax_m3|inkling2|inkling2_mini|kimi_k3|qwen4|muse_spark|ernie55_flash) family_args+=(--decode-rows "$resolved_decode_rows") ;;
     esac
   fi
   case "$(family_prefill_mode "$family")" in
@@ -3397,7 +3458,7 @@ docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator_name" --restart 
   "${bond_args[@]}" "${bench_nonce_env_args[@]}" "${tp2_env_args[@]}" "${graph_census_args[@]}" "${lane_env_args[@]}" "${thermal_args[@]}" \
   "${shared_env_args[@]:4}" ${coordinator_module_loading_args[@]+"${coordinator_module_loading_args[@]}"} -e "CUTEAFD_IMAGE=$coordinator_image" "${wip_mount_args[@]}" "${device_map_args[@]}" \
   "${generic_worker_mounts[@]}" -v "$bench_dir:/run/cuteafd/bench" -v "$fidelity_cache:/run/cuteafd/fidelity" -e CUTEAFD_FIDELITY_CACHE=/run/cuteafd/fidelity \
-  "${api_mount_args[@]}" "${chat_template_mounts[@]}" "${trace_args[@]}" "${probe_args[@]}" ${profile_args[@]+"${profile_args[@]}"} ${profile_wrapper_args[@]+"${profile_wrapper_args[@]}"} "$coordinator_image" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd "${graph_policy_args[@]}" "${memory_policy_args[@]}" $serve --snapshot "$snapshot" --coordinator-weight-budget-gib "$coordinator_weight_budget_gib" \
+  "${api_mount_args[@]}" "${chat_template_mounts[@]}" "${trace_args[@]}" "${probe_args[@]}" ${profile_args[@]+"${profile_args[@]}"} ${profile_wrapper_args[@]+"${profile_wrapper_args[@]}"} "$coordinator_image" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd "${graph_policy_args[@]}" "${memory_policy_args[@]}" $serve --snapshot "$snapshot" "${weight_budget_args[@]}" \
   --native-lib /opt/cuteafd/lib/libcuteafd_native.so "${peer_args[@]}" --listen "$addr" \
   --max-sequences "$effective_concurrency" "${context_args[@]}" \
   --max-output-tokens "$(get MAX_OUTPUT_TOKENS 131072)" "${kv_reserve_args[@]}" "${dspark_args[@]}" \

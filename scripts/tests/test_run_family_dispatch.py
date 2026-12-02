@@ -2121,7 +2121,7 @@ shared = family in {"step5", "kimi_k3", "glm5", "glm5_flash", "deepseek_v4", "qw
 waves = int(value("--prefill-waves", "0")) or (1 if not shared or ranks == 0 else 3)
 if family == "mimo_v2":
     waves = 3
-unit = int(value("--prefill-rows", "0")) or {1: 4096, 2: 4096, 3: 2752, 4: 2048}[waves]
+unit = int(value("--prefill-rows", "0")) or (128 if family == "ernie55_flash" and value("--speculator") == "dspark" else {1: 4096, 2: 4096, 3: 2752, 4: 2048}[waves])
 span = int(value("--prefill-span-rows", "0")) or (16384 if family == "mimo_v2" else unit * waves)
 default_lanes = ("2" if gpus >= 2 else "1") if family == "deepseek_v41" else "1"
 decode_lanes = int(value("--decode-lanes", default_lanes))
@@ -8300,3 +8300,40 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
     )
     assert result.returncode != 0
     assert "inkling2_mini_*_m256" in result.stderr
+
+
+@pytest.mark.parametrize("topology,rtx,sparks", [("min", 1, 2), ("max", 2, 0)])
+def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    example = ROOT / f"examples/configs/ernie55-flash-exl3-k4-mc-{topology}.config"
+    result = _family_launch_result(tmp_path, config, "test/ernie", _real_planner_keys(example.read_text()), root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-ernie55f --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    for flag, value in [("--core-view", "k8-compact"), ("--mla-kv-cache", "fp8"),
+                        ("--draft-kv-cache", "fp8"), ("--host-cache-bytes", "0")]:
+        assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value
+    assert "--decode-graphs true" in serve and "--decode-graphs on" in plan
+    assert "--dspark=true" in serve and "--speculator dspark" in plan
+    assert "--rtx-expert-layers auto" in serve and "--coordinator-weight-budget-gib" not in serve
+    assert "--gateway off" in serve and "--listen 127.0.0.1:8000" in serve
+    assert "--prefill-rows 128" in serve and "--prefill-waves 1" in serve
+    assert f"--rtx {rtx}" in plan and f"--spark-ranks {sparks}" in plan
+    assert ("--split-device 1" in serve) == (rtx == 2)
+    assert ("cuteafd expertd-native" in result.stderr) == (sparks > 0)
+
+
+@pytest.mark.parametrize("extra,message", [
+    ("HOST_CACHE_BYTES=auto\n", "graphs and retained host cannot be combined"),
+    ("ATTENTION_PLACEMENT=heads\n", "ERNIE attention placement"),
+    ("SPECULATOR_MODEL_ID=test/draft\n", "only its bundled dSpark"),
+    ("GATEWAY=on\n", "requires GATEWAY=off"),
+    ("SPARK_COUNT=3\n", "serves only 1 RTX + 2 Sparks"),
+    ("CORE_VIEW=original\n", "unmeasured graph mode"),
+])
+def test_ernie_public_launch_refuses_unqualified_settings(tmp_path, extra, message):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    result = _family_launch_result(tmp_path, config, "test/ernie",
+        "CORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
+    assert result.returncode == 2 and message in result.stderr, result.stderr
+    assert "cuteafd serve-ernie55f --snapshot" not in result.stderr

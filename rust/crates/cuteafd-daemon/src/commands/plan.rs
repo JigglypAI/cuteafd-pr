@@ -503,9 +503,18 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     use cuteafd_core::launch_settings as defaults;
     use clap::ValueEnum;
     let mut resolved = ResolvedSettings::new();
-    let budget = defaults::coordinator_weight_budget(args.coordinator_weight_budget_gib, None, coordinator_bytes(args));
-    args.coordinator_weight_budget_gib = Some(budget.value);
-    resolved.insert("coordinator_weight_budget_gib".into(), setting(budget));
+    if family == "ernie55_flash" {
+        anyhow::ensure!(args.coordinator_weight_budget_gib.is_none(),
+            "ERNIE uses the physical GPU ceiling, not a separate --coordinator-weight-budget-gib");
+        resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
+        if args.speculator == "dspark" {
+            resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some("fp8"), None, "", "")));
+        }
+    } else {
+        let budget = defaults::coordinator_weight_budget(args.coordinator_weight_budget_gib, None, coordinator_bytes(args));
+        args.coordinator_weight_budget_gib = Some(budget.value);
+        resolved.insert("coordinator_weight_budget_gib".into(), setting(budget));
+    }
     if family == "glm5" {
         if args.draft_fp8.is_none() {
             args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
@@ -1044,6 +1053,23 @@ fn resolve_draft_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collect
 
 fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     let get = |key: &str| cfg.get(key).filter(|v| !v.is_empty());
+    if family == "ernie55_flash" {
+        // Plan's shared auto default differs from the ERNIE runtime's host-off default.
+        // Preserve an explicitly configured auto or positive quota (graph admission refuses it).
+        if !args.explicit_settings.contains("host_cache_bytes") && get("HOST_CACHE_BYTES").is_none() {
+            args.host_cache_bytes = crate::shared::prefix::HostBudget::Bytes(0);
+        }
+        anyhow::ensure!(matches!(args.vision, cuteafd_loader::plan::MediaMode::Auto | cuteafd_loader::plan::MediaMode::Off)
+            && matches!(args.audio, cuteafd_loader::plan::MediaMode::Auto | cuteafd_loader::plan::MediaMode::Off),
+            "ERNIE has no media execution owner");
+        args.vision = cuteafd_loader::plan::MediaMode::Off;
+        args.audio = cuteafd_loader::plan::MediaMode::Off;
+        anyhow::ensure!(args.drafter_snapshot.is_none() && get("SPECULATOR_MODEL_ID").is_none()
+            && get("SPECULATOR_MODEL_REVISION").is_none(), "ERNIE uses only its bundled dSpark");
+        if !args.explicit_settings.contains("prefill_span_rows") {
+            if let Some(value) = get("PREFILL_SPAN_ROWS") { args.prefill_span_rows = value.parse().context("PREFILL_SPAN_ROWS")?; }
+        }
+    }
     if family == "deepseek_v41" { resolve_v41_audio(args, cfg)?; }
     resolve_kv_config(args, family, cfg)?;
     if family == "inkling2" {
@@ -1793,7 +1819,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         "qwen4" | "step5" if args.native_mtp_layers > 0 => "mtp",
         "deepseek_v4" | "deepseek_v41" if args.native_mtp_layers > 0 => "dspark",
         // The bundled 3-stage dSpark (width 7) is ERNIE's drafter; the planner charges its
-        // weights, experts and context rings. Its runtime is planned (E4).
+        // weights, experts and context rings.
         "ernie55_flash" if args.native_mtp_layers > 0
             && cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig::bundled_dspark(
                 &cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?) => "dspark",
@@ -1841,6 +1867,12 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
     if family == "qwen3_5" && args.speculator == "mtp" {
         args.kv.dense_qwen_draft.qwen_mtp()?;
+    }
+    if family == "ernie55_flash" && args.speculator == "dspark" {
+        let config = cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?;
+        let depth = config["dspark_target_layer_ids"].as_array().map_or(0, Vec::len);
+        anyhow::ensure!(depth > 0 && args.native_mtp_layers == depth,
+            "ERNIE bundled dSpark requires all {depth} checkpoint stages");
     }
     Ok(())
 }

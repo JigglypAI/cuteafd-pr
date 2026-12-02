@@ -233,7 +233,7 @@ EOF
   # Kimi K3, Step-5 and Muse Spark (WIP slots only): the shared serve contract
   # and Spark workers, no media or family modes yet; Step-5 takes an opt-in
   # MTP depth, Muse a DFlash2 drafter and its partial-reply format.
-  if [[ "$1" == kimi_k3 || "$1" == step5 || "$1" == muse_spark || "$1" == minimax_m3 || "$1" == inkling2 || "$1" == inkling2_mini || "$1" == hy4_flash || "$1" == hy4 ]]; then
+  if [[ "$1" == kimi_k3 || "$1" == step5 || "$1" == muse_spark || "$1" == minimax_m3 || "$1" == inkling2 || "$1" == inkling2_mini || "$1" == hy4_flash || "$1" == hy4 || "$1" == ernie55_flash ]]; then
     cat <<'EOF'
 ATTENTION_PLACEMENT
 SPARK_EXPERT_DOCKER_INFERENCE
@@ -282,6 +282,7 @@ EOF
     [[ "$1" != inkling2_mini ]] || printf '%s\n' SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE DRAFT_POLICY PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
     [[ "$1" != hy4_flash ]] || printf '%s\n' TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
     [[ "$1" != hy4 ]] || printf '%s\n' TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
+    [[ "$1" != ernie55_flash ]] || printf '%s\n' RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GRAPH_TRACE SPECULATION_TRACE
     _spark_slot_keys HOST LANE_A
     return
   fi
@@ -462,7 +463,7 @@ EOF
 family_prefill_mode() {
   case "$1" in
     step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|deepseek_v4|deepseek_v41) echo units ;;
-    glm5|glm5_flash|mimo_v2) echo units-span ;;
+    glm5|glm5_flash|mimo_v2|ernie55_flash) echo units-span ;;
     *) echo legacy ;;
   esac
 }

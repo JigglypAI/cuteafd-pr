@@ -168,6 +168,11 @@ fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader::plan::Med
     let selected = command_attention(command).map(|(_, attention)| {
         attention.selected_view.as_ref().context("media requires its selected checkpoint view")?.config()
     }).transpose()?;
+    if matches!(command, Commands::ServeErnie55f(_)) {
+        anyhow::ensure!(matches!(vision, MediaMode::Auto | MediaMode::Off) && matches!(audio, MediaMode::Auto | MediaMode::Off),
+            "ERNIE has no media execution owner; use --vision auto|off and --audio auto|off");
+        return Ok((MediaMode::Off, MediaMode::Off));
+    }
     if matches!(command, Commands::ServeQwen35(_)) {
         // No dense Qwen tower is qualified: automatic media serves text, explicit placement refuses.
         anyhow::ensure!(matches!(vision, MediaMode::Auto | MediaMode::Off) && matches!(audio, MediaMode::Auto | MediaMode::Off),
@@ -545,7 +550,7 @@ async fn run() -> Result<()> {
         args.coordinator_weight_budget_gib = weight_budget_gib;
     } else if let Some(gib) = weight_budget_gib {
         anyhow::ensure!(!matches!(&command, Commands::ServeErnie55f(_)),
-            "ERNIE private eager fit uses the physical GPU ceiling, not a separate resident-weight limit");
+            "ERNIE fit uses the physical GPU ceiling, not a separate resident-weight limit");
         let bytes = cuteafd_loader::plan::budget_bytes("--coordinator-weight-budget-gib", gib)?;
         shared::memory::budget::set_resident_weight_limit(cuteafd_loader::placement::ResidentWeights(bytes))?;
     }

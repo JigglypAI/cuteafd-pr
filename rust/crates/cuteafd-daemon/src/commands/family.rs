@@ -24,12 +24,13 @@ pub(crate) const FAMILIES: &[(&str, &str, Option<&str>)] = &[
     ("inkling2_mini", "serve-inkling2-mini", Some("inkling2-mini-golden")),
     ("hy4_flash", "serve-hy4f", Some("hy4f-golden")),
     ("hy4", "serve-hy4", Some("hy4-golden")),
+    ("ernie55_flash", "serve-ernie55f", None),
 ];
 
 #[derive(Debug, clap::Args)]
 #[command(disable_help_flag = true)]
 pub(crate) struct FamilyArgs {
-    /// Family id: deepseek_v41, deepseek_v4, glm5, glm5_flash, mimo_v2, qwen4, qwen3_5, kimi_k3, step5, muse_spark, minimax_m3 or inkling2.
+    /// Family id: deepseek_v41, deepseek_v4, glm5, glm5_flash, mimo_v2, qwen4, qwen3_5, kimi_k3, step5, muse_spark, minimax_m3, inkling2 or ernie55_flash.
     /// Detected from --snapshot's config.json when omitted.
     #[arg(long)]
     pub(crate) family: Option<String>,

@@ -126,3 +126,13 @@ parts, when their full payload fits the cap and available host memory. Smaller
 caps leave them mapped: there is no separate scale-only preload. `ENGRAM_WARM`
 warms the complete mapped interleaved table. The original
 checkpoint and its main release card remain unchanged.
+
+
+### ERNIE 5.5 Flash text-only WIP
+
+The K8/FP8 bundled dSpark starting configurations use the measured graph reserve
+and pool-first auto onboarding. Use an ERNIE-capable WIP slot pending release:
+[min: 1 RTX + 2 Sparks](ernie55-flash-exl3-k4-mc-min.config),
+[max: 2 RTX, 0 Sparks](ernie55-flash-exl3-k4-mc-max.config).
+The host tier is off; do not combine retained host with decode graphs. Replace
+the example Spark host/address values for the minimum layout.

@@ -42,6 +42,7 @@ FAMILIES = {
     "inkling2_loop": "inkling2_mini",
     "hy_v4_flash": "hy4_flash",
     "hy_v4_vl": "hy4",
+    "ernie5_5_moe": "ernie55_flash",
 }
 
 
@@ -100,7 +101,7 @@ def describe(config: dict) -> tuple[str, str, int, int]:
         raise SystemExit(f"unsupported model_type {kind!r}; known: {', '.join(sorted(FAMILIES))}")
     first, last = 0, -1
     if family in ("glm5", "glm5_flash", "mimo_v2", "qwen4", "qwen3_5", "kimi_k3", "muse_spark", "mistral_large4",
-                  "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4"):
+                  "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash"):
         layers = text.get("num_hidden_layers")
         if not isinstance(layers, int) or layers <= 0:
             raise SystemExit("config lacks num_hidden_layers")
@@ -128,6 +129,11 @@ def describe(config: dict) -> tuple[str, str, int, int]:
         if dense is None:
             dense = [layer == 0 for layer in range(layers)]
         first = dense.index(False) if False in dense else layers
+    elif family == "ernie55_flash":
+        first = text.get("first_k_dense_replace")
+        if type(first) is not int or not 0 <= first < layers:
+            raise SystemExit("ERNIE requires a dense prefix followed by routed layers")
+        last = layers - 1
     elif family == "kimi_k3":
         # Dense prefix first_k_dense_replace (layer 0), then every layer routed.
         first = text.get("first_k_dense_replace", 0)
@@ -204,7 +210,7 @@ def routed_layers(config: dict) -> int | None:
     if family == "glm5_flash":
         # Reuse the runtime-equivalent pattern checks, including agreement.
         describe(config)
-    if family in ("kimi_k3", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4"):
+    if family in ("kimi_k3", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash"):
         _, _, first, last = describe(config)
         return last - first + 1
     dense = _pattern(text, layers, {"mlp_layer_types": {"dense": True, "sparse": False},

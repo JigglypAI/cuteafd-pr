@@ -35,21 +35,22 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         Err(error) => return crate::plan::layout::unsupported_prefill(report, error),
     };
     report.prefill_reserve_rows = Some(prefill.span_rows);
-    let request = match fit::eager_request_from_layout(&model.cfg, opts, ranks, report.decode_rows, prefill, formats) {
+    let request = match fit::eager_request_from_layout(&model.cfg, input.checkpoint().core_view(), opts, ranks, report.decode_rows, prefill, formats) {
         Ok(request) => request,
         Err(error) => return refused(report, format!("ERNIE eager serving admission: {error}"),
-            "Use exact prefix. Private graph and retained host calibration are mutually exclusive; each requires a fixed >=2M pool and explicit RTX expert layers. Graphs require explicit per-rank GPU_GRAPH_RESERVE totals; host retention requires sufficient host quota."),
+            "Use exact prefix. Graphs and retained host are mutually exclusive. Unmeasured graphs require explicit per-rank GPU_GRAPH_RESERVE, fixed >=2M pool and explicit RTX expert layers; retained host requires those fixed placement settings and sufficient host quota."),
     };
     let mut solved = match fit::solve(&model.cfg, input, &model.experts, &request, opts.workspace_manifest.as_deref()) {
         Ok(solved) => solved,
         Err(error) => return refused(report, format!("ERNIE 5.5 Flash placement refused: {error}"),
-            "Native solver geometry is 2 RTX with 0 Sparks or 1 RTX with 2..8 Sparks; the checkpoint count policy still applies. A compact core view frees GPU memory."),
+            "Supported serving layouts are 2 RTX with 0 Sparks or 1 RTX with 2 Sparks. A compact core view frees GPU memory."),
     };
-    if !fit::private_serving_topology(opts.rtx_bytes.len(), ranks) {
-        let note = format!("ERNIE {} RTX + {ranks} Sparks is projection-only: private serving is limited to 1 RTX + 2 Sparks or 2 RTX + 0 Sparks", opts.rtx_bytes.len());
-        solved.notes.push(note.clone());
-        report.hints.push(crate::plan::family::Hint { what: note,
-            how: "Use the initial min/max topology for private qualification.".into() });
+    // Retain the useful CPU projection; explicitly refuse deployment on
+    // any topology without an executor, even if its projected bytes fit.
+    if !fit::serving_topology(opts.rtx_bytes.len(), ranks) {
+        let message = format!("ERNIE {} RTX + {ranks} Sparks is projection-only (no serving executor)", opts.rtx_bytes.len());
+        report.refuse_placement(message.clone(), "Use 1 RTX + 2 Sparks or 2 RTX + 0 Sparks.");
+        solved.notes.push(message);
     }
     report.bytes_by_owner.insert("routed expert weights".into(), model.experts.target_bytes());
     report.bytes_by_owner.insert("dSpark expert weights".into(), model.experts.draft_bytes());

@@ -536,13 +536,13 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
             layout.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
             layout.mimo_prefix_mark_bytes = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter), PrefillOverrides::default())?;
-            let request = fit::eager_request_from_layout(&cfg, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
-            let request = super::startup::prepare_eager_request(&cfg, request, 16, &mut prefix, SelectPlacement::Device, false)?;
+            let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
+            let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, false)?;
             let fit = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
             let report = input.plan(&options)?;
             let planned = report.memory_layout.as_ref().context("missing ERNIE planned fit")?;
-            ensure!(report.runtime == Some(cuteafd_loader::plan::family::RuntimeStatus::Planned)
-                && !report.fits && !report.placement_supported, "ERNIE must remain Planned");
+            ensure!(report.runtime == Some(cuteafd_loader::plan::family::RuntimeStatus::Serving)
+                && report.fits && report.placement_supported, "ERNIE supported topology must fit");
             assert_eq!(report.prefill_unit_rows, Some(prefill.unit_rows));
             assert_eq!(report.prefill_waves, Some(1));
             assert_eq!(planned.pool_tokens, fit.pool_tokens);
@@ -581,7 +581,8 @@ fn published_min_max_private_graph_fit() -> Result<()> {
     // This matched min/max calibration holds the same explicit scalar cap
     // chosen from the min headroom projection; the ordinary fit fixture
     // separately rejects missing ranks and covers unequal per-rank totals.
-    let gain_cap: u64 = std::env::var("ERNIE_EXPECT_GRAPH_RESERVE")?.parse()?;
+    let explicit_cap = std::env::var("ERNIE_EXPECT_GRAPH_RESERVE").ok()
+        .map(|value| value.parse::<u64>()).transpose()?;
     let rank0 = fit::Preweight { total: 101_973_491_712, free: 101_286_412_288, modules: 100_663_296 };
     let rank1 = fit::Preweight { total: 101_970_345_984, free: 101_274_877_952, modules: 100_663_296 };
     for (rtx, sparks, onboard, samples) in [(1, 2, 19, vec![rank1]), (2, 0, 42, vec![rank0, rank1])] {
@@ -595,32 +596,37 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         layout.native_mtp_layers = cfg.dspark_stages();
         layout.concurrency = 16;
         layout.context_tokens = 0;
-        layout.pool_tokens = Some(2 << 20);
+        layout.pool_tokens = explicit_cap.map(|_| 2 << 20);
         layout.target_pool_tokens = Some(2 << 20);
-        layout.onboard = Some(OnboardSetting::Layers(onboard));
+        layout.onboard = Some(if explicit_cap.is_some() { OnboardSetting::Layers(onboard) } else { OnboardSetting::Auto });
         layout.workspace_manifest = Some(manifest.clone());
         let mut prefix = args.prefix.clone();
         prefix.resolve_entries(16);
         layout.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
         layout.mimo_prefix_mark_bytes = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
         let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true), PrefillOverrides::default())?;
-        let request = fit::eager_request_from_layout(&cfg, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
-        let request = super::startup::prepare_eager_request(&cfg, request, 16, &mut prefix, SelectPlacement::Device, true)?;
+        let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
+        let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, true)?;
         let header = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
         let report = input.plan(&options)?;
         let planned = report.memory_layout.as_ref().context("missing ERNIE graph planned fit")?;
         assert_eq!(serde_json::to_value(&planned.devices)?, serde_json::to_value(&header.devices)?);
-        assert_eq!(report.runtime, Some(cuteafd_loader::plan::family::RuntimeStatus::Planned));
+        assert_eq!(report.runtime, Some(cuteafd_loader::plan::family::RuntimeStatus::Serving));
         let measured = fit::solve(&cfg, &input, &inventory, &request.record_preweight(samples)?, Some(&manifest))
             .map_err(anyhow::Error::msg)?;
         for solved in [&header, &measured] {
-            assert_eq!(solved.pool_tokens, 2 << 20);
-            assert_eq!(solved.onboarded, onboard);
+            assert!(solved.pool_tokens >= 2 << 20);
+            if explicit_cap.is_some() {
+                assert_eq!(solved.pool_tokens, 2 << 20);
+                assert_eq!(solved.onboarded, onboard);
+            } else {
+                assert!(solved.onboarded >= onboard);
+            }
             assert_eq!(solved.graph_reserve.len(), rtx);
             for device in solved.devices.iter().filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx) {
                 let owners: Vec<_> = device.items.iter().filter(|i| i.group == GRAPH_GROWTH).collect();
                 assert_eq!(owners.len(), 1);
-                assert_eq!(owners[0].bytes, gain_cap);
+                assert_eq!(owners[0].bytes, explicit_cap.unwrap_or(if rtx == 1 { 188 << 20 } else { 184 << 20 }));
                 assert_eq!(owners[0].lifetime, cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve);
                 assert!(device.used_bytes() <= device.capacity_bytes);
             }
@@ -670,13 +676,13 @@ fn published_min_max_private_host_fit() -> Result<()> {
         layout.mimo_prefix_entries=prefix.prefix_cache_entries as u64;
         layout.mimo_prefix_mark_bytes=prefix.prefix_cache_mark_mib as u64*(1<<20);
         let prefill=prefill_shape(sparks,fit::serving_prefill_limits(true),PrefillOverrides::default())?;
-        let request=fit::eager_request_from_layout(&cfg,layout,sparks,64,prefill,KvFormats::DEFAULT)?;
-        let request=super::startup::prepare_eager_request(&cfg,request,16,&mut prefix,SelectPlacement::Device,false)?;
+        let request=fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,layout,sparks,64,prefill,KvFormats::DEFAULT)?;
+        let request=super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,request,16,&mut prefix,SelectPlacement::Device,false)?;
         let header=fit::solve(&cfg,&input,&inventory,&request,Some(&manifest)).map_err(anyhow::Error::msg)?;
         let report=input.plan(&options)?;
         let planned=report.memory_layout.as_ref().context("missing ERNIE retained host planned fit")?;
         assert_eq!(serde_json::to_value(&planned.devices)?,serde_json::to_value(&header.devices)?);
-        assert_eq!(report.runtime,Some(cuteafd_loader::plan::family::RuntimeStatus::Planned));
+        assert_eq!(report.runtime,Some(cuteafd_loader::plan::family::RuntimeStatus::Serving));
         let host=report.host_ledger.as_ref().context("missing ERNIE offline host ledger")?;
         assert_eq!(host.host_budget_bytes,1<<30);
         assert_eq!(host.shortfall_bytes,0);

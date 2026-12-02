@@ -36,6 +36,7 @@ FAMILIES = {
     "Hy4-flash": "hy4_flash",
     "Hy4": "hy4",
     "MiniMax": "minimax_m3",
+    "ERNIE": "ernie55_flash",
 }
 COLUMNS = list(FAMILIES)
 
@@ -232,7 +233,7 @@ def test_tp2_dflash_default_table_matches_supported_families():
 
 def test_graph_reserve_keys_are_separate_and_bounded_cache_families_only():
     # Families on the bounded graph cache (#1627) take the reserve keys.
-    bounded = {"mimo_v2", "kimi_k3", "glm5", "glm5_flash", "qwen4", "deepseek_v4", "deepseek_v41", "qwen3_5", "muse_spark", "step5", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "minimax_m3"}
+    bounded = {"mimo_v2", "kimi_k3", "glm5", "glm5_flash", "qwen4", "deepseek_v4", "deepseek_v41", "qwen3_5", "muse_spark", "step5", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "minimax_m3", "ernie55_flash"}
     for family in FAMILIES.values():
         keys = family_keys(family)
         assert "GRAPH_RESERVE" not in keys

@@ -249,15 +249,15 @@ pub(crate) enum Topology<'p> { Pair([i32; 2]), Spark { coordinator: i32, peers: 
 
 /// The actual scheduler startup uses the same eager contract as the CPU
 /// placement adapter; testable without loading the native library.
-pub(crate) fn prepare_eager_request(cfg: &Ernie55FlashConfig, request: fit::FitRequest,
+pub(crate) fn prepare_eager_request(cfg: &Ernie55FlashConfig, view: cuteafd_loader::plan::checkpoint::CoreView, request: fit::FitRequest,
     max_sequences: usize, prefix: &mut crate::shared::prefix::PrefixArgs,
     select: crate::shared::token_io::SelectPlacement, decode_graphs: bool) -> Result<fit::FitRequest> {
     use crate::shared::{prefix::Toggle, token_io::SelectPlacement};
     ensure!(prefix.prefix_partial == Toggle::Off, "ERNIE requires exact prefix frontiers");
-    ensure!(fit::private_serving_topology(request.gpu_bytes.len(), request.spark_bytes.len()),
+    ensure!(fit::serving_topology(request.gpu_bytes.len(), request.spark_bytes.len()),
         "ERNIE private serving requires 1 RTX + 2 Sparks or 2 RTX + 0 Sparks");
     prefix.resolve_entries(max_sequences);
-    request.for_eager_serving(cfg, fit::EagerServing {
+    request.for_eager_serving(cfg, view, fit::EagerServing {
         concurrency: max_sequences as u64,
         prefix_entries: prefix.prefix_cache_entries as u64,
         prefix_mark_budget: (prefix.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
@@ -284,7 +284,7 @@ pub(crate) unsafe fn serve_target(
     use crate::shared::qwen::{Encoder, scheduler::{self, Backend}};
     use cuteafd_engine::media::{EmbeddingCache, MediaAdmission};
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
-    let request = prepare_eager_request(&cfg, request, max_sequences, &mut prefix, select, decode_graphs)?;
+    let request = prepare_eager_request(&cfg, input.checkpoint().core_view(), request, max_sequences, &mut prefix, select, decode_graphs)?;
     let prefix = prefix.with_scoring(request.decode_rows as usize, request.stage_rows, cfg.vocab)?;
     match &topology {
         Topology::Pair(devices) => ensure!(request.gpu_bytes.len() == 2 && request.spark_bytes.is_empty()
@@ -449,16 +449,16 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
             prefix_mark_slots: 0, host_cache_enabled: false, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None, graph_reserve: vec![] };
         let mut wider = raw.clone();
         wider.spark_bytes = vec![115 << 30; 4];
-        assert!(prepare_eager_request(&cfg, wider, 8, &mut prefix.clone(), SelectPlacement::Device, false).is_err());
-        assert!(prepare_eager_request(&cfg, raw.clone(), 8, &mut prefix.clone(), SelectPlacement::Device, true).is_err());
-        assert!(prepare_eager_request(&cfg, raw.clone(), 8, &mut prefix.clone(), SelectPlacement::Host, false).is_err());
+        assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, wider, 8, &mut prefix.clone(), SelectPlacement::Device, false).is_err());
+        assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut prefix.clone(), SelectPlacement::Device, true).is_err());
+        assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut prefix.clone(), SelectPlacement::Host, false).is_err());
         let mut partial = prefix.clone();
         partial.prefix_partial = crate::shared::prefix::Toggle::On;
-        assert!(prepare_eager_request(&cfg, raw.clone(), 8, &mut partial, SelectPlacement::Device, false).is_err());
+        assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut partial, SelectPlacement::Device, false).is_err());
         let measured = vec![fit::Preweight { total: 96 << 30, free: 95 << 30, modules: 64 << 20 }; gpus];
-        let planner = fit::eager_request_from_layout(&cfg, layout, sparks, decode_rows, prefill, KvFormats::DEFAULT)?
+        let planner = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, decode_rows, prefill, KvFormats::DEFAULT)?
             .record_preweight(measured.clone())?;
-        let scheduler = prepare_eager_request(&cfg, raw, 8, &mut prefix, SelectPlacement::Device, false)?
+        let scheduler = prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw, 8, &mut prefix, SelectPlacement::Device, false)?
             .record_preweight(measured)?;
         // Both are independently constructed from the user-facing settings,
         // including non-default rows, marks and fixed CPU-only budget fixtures.

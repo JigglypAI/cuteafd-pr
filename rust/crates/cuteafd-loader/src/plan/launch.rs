@@ -111,6 +111,10 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
             }
             ("hy4_flash", first, Some(cfg.layers - 1))
         }
+        "ernie5_5_moe" => {
+            let cfg = crate::families::ernie55_flash::Ernie55FlashConfig::from_hf(config)?;
+            ("ernie55_flash", cfg.first_dense, Some(cfg.layers - 1))
+        }
         other => bail!("unsupported model_type {other:?}"),
     };
     Ok(LaunchDescription { family, model_type, first_expert_layer: first, last_expert_layer: last })

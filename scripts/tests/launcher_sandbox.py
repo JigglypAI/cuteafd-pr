@@ -110,6 +110,11 @@ def fake_resolved_settings(args, family, sparks):
     shared = tp == 1 and int(value("--pool-tokens", "0") or 0) == 0 and int(sparks) > 0
     result = {"coordinator_weight_budget_gib": {
         "value": int(value("--gpu-memory-cap", str(96 << 30))) / 2**30, "provenance": "auto"}}
+    if family == "ernie55_flash":
+        result.pop("coordinator_weight_budget_gib")
+        result["mla_kv_cache"] = {"value": value("--mla-kv-cache", "fp8"), "provenance": "explicit"}
+        if value("--speculator", "off") == "dspark":
+            result["draft_kv_cache"] = {"value": "fp8", "provenance": "explicit"}
     if family == "kimi_k3":
         qualified = (config.get("MODEL_ID") == "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC"
             and value("--core-view", "original") in ("original", "k6-compact") and tp in (1, 2)

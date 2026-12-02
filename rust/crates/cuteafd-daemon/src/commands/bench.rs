@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(find("attention-placement").value.as_deref(), Some("layers"));
         assert_eq!(find("spark-decode-reply-format").value.as_deref(), Some("fp32"));
         assert_eq!(find("pool-tokens").source, "unresolved");
-        assert!(!crate::commands::family::FAMILIES.iter().any(|(id, _, _)| *id == "ernie55_flash"));
+        assert!(crate::commands::family::FAMILIES.iter().any(|(id, _, _)| *id == "ernie55_flash"));
     }
 
     #[test]

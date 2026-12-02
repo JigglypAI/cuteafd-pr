@@ -21,7 +21,7 @@ use super::config::Ernie55FlashConfig;
 use super::kv::{KvAdmission, KvFormats, SLOT_CAPACITY, UNIT_TOKENS};
 use super::weights::{fp8_role, share, Share};
 use crate::placement::Onboard;
-use crate::plan::checkpoint::Checkpoint;
+use crate::plan::checkpoint::{Checkpoint, CoreView};
 
 /// Routed-expert ownership unit: whole 128-row intermediate blocks.
 pub const EXPERT_BLOCK: usize = 128;
@@ -279,7 +279,7 @@ pub struct FitRequest {
     pub host_cache_enabled: bool,
     /// Named per-GPU reserve items (`FAMILY_RESERVE`, release padding).
     pub reserve: Vec<Item>,
-    /// Exact private per-rank graph executable budgets; empty means disabled.
+    /// Exact per-rank graph executable budgets; empty means disabled.
     pub graph_reserve: Vec<crate::placement::graph_reserve::Resolved>,
     /// Pre-weight physical occupancy on each rank, measured once at startup.
     /// Header-only plans use the architecture context census instead.
@@ -322,9 +322,9 @@ pub fn serving_prefill_limits(drafter: bool) -> crate::serving_capacity::prefill
     }
 }
 
-/// Only these two initial private deployment shapes have a serving adapter;
-/// the wider family solver may still be used for explicitly labelled projections.
-pub fn private_serving_topology(gpus: usize, sparks: usize) -> bool {
+/// Only these two deployment shapes have a serving adapter; the wider
+/// family solver may still be used internally for projections.
+pub fn serving_topology(gpus: usize, sparks: usize) -> bool {
     matches!((gpus, sparks), (1, 2) | (2, 0))
 }
 
@@ -342,12 +342,12 @@ pub struct EagerServing {
 }
 
 impl FitRequest {
-    pub fn for_eager_serving(mut self, cfg: &Ernie55FlashConfig, options: EagerServing) -> Result<Self> {
+    pub fn for_eager_serving(mut self, cfg: &Ernie55FlashConfig, view: CoreView, options: EagerServing) -> Result<Self> {
         ensure!(options.decode_graphs == !self.graph_reserve.is_empty(),
-            "ERNIE private graphs require explicit GPU_GRAPH_RESERVE totals on every rank");
+            "ERNIE graphs require an admitted GPU_GRAPH_RESERVE for every rank");
         ensure!(!options.decode_graphs || !options.host_cache_enabled,
             "ERNIE private graph and retained host calibration cannot be combined");
-        self.validate_graph_reserve()?;
+        self.validate_graph_reserve(cfg, view)?;
         self.host_cache_enabled = options.host_cache_enabled && options.prefix_entries > 0;
         ensure!(options.device_sampling, "ERNIE serving requires device token selection");
         let gpus = self.gpu_bytes.len();
@@ -383,19 +383,57 @@ impl FitRequest {
         crate::placement::inventory::GraphSet::budget(&budgets).items(rank).into_iter().next()
     }
 
-    fn validate_graph_reserve(&self) -> Result<()> {
-        use crate::placement::graph_reserve::GRAPH_CHUNK;
+    /// C-stage native graph census: #3323 max and #3380 min.
+    /// Both have all 672 section keys (42 layers x 8 widths x 2 sites).
+    /// Min single-capture growth was 4 MiB; max each rank 2 MiB.
+    fn graph_working_set(&self, cfg: &Ernie55FlashConfig, view: CoreView)
+        -> Option<crate::placement::graph_reserve::WorkingSet> {
+        let gpus = self.gpu_bytes.len();
+        if !serving_topology(gpus, self.spark_bytes.len())
+            || view != CoreView::K8Compact || self.formats != KvFormats::DEFAULT
+            || !self.drafter || self.decode_rows != 64 || self.stage_rows != 128
+            || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
+            return None;
+        }
+        Some(crate::placement::graph_reserve::WorkingSet {
+            w1: 84 << 20, step_growth: 14 << 20,
+            capture_growth: if gpus == 1 { 4 << 20 } else { 2 << 20 },
+        })
+    }
+
+    fn validate_graph_reserve(&self, cfg: &Ernie55FlashConfig, view: CoreView) -> Result<()> {
+        use crate::placement::graph_reserve::{GRAPH_CHUNK, resolve_working_set};
         if self.graph_reserve.is_empty() { return Ok(()); }
+        let measured = self.graph_working_set(cfg, view);
         ensure!(self.graph_reserve.len() == self.gpu_bytes.len()
-            && self.graph_reserve.iter().zip(&self.gpu_bytes).all(|(policy, &cap)|
-                policy.source == "user total" && policy.bytes > 0
-                && policy.bytes.is_multiple_of(GRAPH_CHUNK) && policy.bytes < cap),
-            "ERNIE private graph budget must be a positive, 2 MiB-aligned explicit total for each GPU");
-        ensure!(self.pool.requested.is_some_and(|tokens| tokens >= (2 << 20)),
-            "ERNIE graph calibration requires an explicit pool of at least 2 Mi tokens");
-        ensure!(matches!(self.onboard, Onboard::Layers(_)),
-            "ERNIE graph calibration requires an explicit RTX expert layer count; auto onboarding can change placement");
+            && self.graph_reserve.iter().zip(&self.gpu_bytes).enumerate().all(|(rank, (policy, &cap))|
+                policy.bytes > 0 && policy.bytes.is_multiple_of(GRAPH_CHUNK) && policy.bytes < cap
+                && (policy.source == "user total" || measured.is_some_and(|census|
+                    resolve_working_set(None, None, None, rank, census).is_ok_and(|expected| *policy == expected)))),
+            "ERNIE graph budget must be the exact measured working-set policy or a positive, 2 MiB-aligned explicit total per GPU");
+        if measured.is_none() {
+            ensure!(self.pool.requested.is_some_and(|tokens| tokens >= (2 << 20)),
+                "ERNIE unmeasured graph mode requires an explicit pool of at least 2 Mi tokens");
+            ensure!(matches!(self.onboard, Onboard::Layers(_)),
+                "ERNIE unmeasured graph mode requires explicit RTX expert layers");
+        }
         Ok(())
+    }
+
+    fn resolve_graph_reserve(&self, cfg: &Ernie55FlashConfig, view: CoreView)
+        -> Result<Vec<crate::placement::graph_reserve::Resolved>> {
+        use crate::placement::graph_reserve;
+        let measured = self.graph_working_set(cfg, view);
+        (0..self.gpu_bytes.len()).map(|rank| {
+            let policy = if let Some(census) = measured {
+                graph_reserve::current_working_set(rank, census)?
+            } else {
+                graph_reserve::current(rank, false, 0, 0)?
+            };
+            ensure!(policy.bytes > 0 && (measured.is_some() || policy.source == "user total"),
+                "ERNIE graph mode has no measured working set; set explicit per-rank GPU_GRAPH_RESERVE with fixed pool/layers or use DECODE_GRAPHS=off");
+            Ok(policy)
+        }).collect()
     }
 
     fn validate_host_retention(&self, routed_layers: usize) -> Result<()> {
@@ -428,7 +466,7 @@ impl FitRequest {
 
 /// Build the planner and private serve adapter's identical eager fit request
 /// from the resolved shared layout options and prefill shape.
-pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, opts: &crate::plan::layout::LayoutOptions,
+pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts: &crate::plan::layout::LayoutOptions,
     ranks: usize, decode_rows: u32, prefill: crate::serving_capacity::prefill_waves::PrefillPlan,
     formats: KvFormats) -> Result<FitRequest> {
     ensure!(!opts.host_embedding, "ERNIE serving requires GPU embedding");
@@ -444,7 +482,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, opts: &crate::plan::l
     pool.target = opts.target_pool_tokens.filter(|&t| t > 0);
     let routed = cfg.routed_layers().len();
 
-    let request = FitRequest {
+    let mut request = FitRequest {
         gpu_bytes: opts.rtx_bytes.clone(),
         spark_bytes: (0..ranks).map(|rank| opts.spark_capacity(rank)).collect(),
         drafter: opts.native_mtp_layers > 0,
@@ -459,11 +497,10 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, opts: &crate::plan::l
         host_cache_enabled: false,
         reserve: crate::placement::reserve::gpu_item("ernie55_flash"),
         preweight: None,
-        graph_reserve: if opts.decode_graphs {
-            explicit_graph_reserve(opts.rtx_bytes.len())?
-        } else { vec![] },
+        graph_reserve: vec![],
     };
-    let request = request.for_eager_serving(cfg, EagerServing {
+    if opts.decode_graphs { request.graph_reserve = request.resolve_graph_reserve(cfg, view)?; }
+    let request = request.for_eager_serving(cfg, view, EagerServing {
         concurrency: opts.resolved_concurrency("ernie55_flash"),
         prefix_entries: opts.prefix_entries("ernie55_flash"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,
@@ -480,17 +517,6 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, opts: &crate::plan::l
         }
     }
     Ok(request)
-}
-
-/// Private calibration accepts only the ordinary explicit GPU_GRAPH_RESERVE
-/// totals. The generic resolver's fallback estimate is never admitted here.
-fn explicit_graph_reserve(gpus: usize) -> Result<Vec<crate::placement::graph_reserve::Resolved>> {
-    (0..gpus).map(|rank| {
-        let policy = crate::placement::graph_reserve::current(rank, false, 0, 0)?;
-        ensure!(policy.source == "user total" && policy.bytes > 0,
-            "ERNIE private graphs require explicit GPU_GRAPH_RESERVE totals on every rank");
-        Ok(policy)
-    }).collect()
 }
 
 /// The startup contract for one locally resident native target expert lane.
@@ -692,7 +718,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     manifest: Option<&std::path::Path>)
     -> Result<Fit> {
     let checkpoint = input.checkpoint();
-    request.validate_graph_reserve()?;
+    request.validate_graph_reserve(cfg, checkpoint.core_view())?;
     request.validate_host_retention(cfg.routed_layers().len())?;
     let gpus = request.gpu_bytes.len();
     let ranks = request.spark_bytes.len();
@@ -709,6 +735,8 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         for (&cap, &sample) in request.gpu_bytes.iter().zip(samples) { sample.owners(cap)?; }
     }
     let routed = cfg.routed_layers();
+    ensure!(gpus != 2 || !matches!(request.onboard, Onboard::Layers(n) if n != routed.len()),
+        "ERNIE TP2 requires all {} routed layers on RTX", routed.len());
     ensure!(routed.iter().all(|layer| experts.target.contains_key(layer)) && experts.target.len() == routed.len(),
         "checkpoint routed-expert layers {:?} differ from the configured routed layers {}..{}",
         experts.target.keys().collect::<Vec<_>>(), cfg.first_dense, cfg.layers);
@@ -1036,7 +1064,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     };
     let opts = EagerServing { concurrency: 16, prefix_entries: 20, prefix_mark_budget: 2 << 30,
         explicit_mark_slots: None, host_cache_enabled: false, decode_graphs: false, device_sampling: true };
-    let admitted = request.clone().for_eager_serving(&cfg, opts)?;
+    let admitted = request.clone().for_eager_serving(&cfg, CoreView::Original, opts)?;
     assert_eq!(admitted.device_sampling, Some(true));
     assert!(admitted.prefix_mark_slots > 0);
     for wrong in [
@@ -1046,7 +1074,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         EagerServing { concurrency: 65, ..opts },
         EagerServing { explicit_mark_slots: Some(999), ..opts },
     ] {
-        assert!(request.clone().for_eager_serving(&cfg, wrong).is_err());
+        assert!(request.clone().for_eager_serving(&cfg, CoreView::Original, wrong).is_err());
     }
     for wrong in [
         FitRequest { spark_bytes: vec![], ..request.clone() },
@@ -1054,7 +1082,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         FitRequest { prefill_waves: 2, ..request.clone() },
         FitRequest { stage_rows: 256, ..request.clone() },
     ] {
-        assert!(wrong.for_eager_serving(&cfg, opts).is_err());
+        assert!(wrong.for_eager_serving(&cfg, CoreView::Original, opts).is_err());
     }
     assert!(request.clone().record_preweight(vec![]).is_err());
 
@@ -1071,7 +1099,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             graph_reserve: policies.clone(), onboard: Onboard::Layers(if gpus == 1 { 19 } else { 42 }),
             ..request.clone() };
         graph.pool.requested = Some(2 << 20);
-        let result = graph.clone().for_eager_serving(&cfg, graph_opts)?;
+        let result = graph.clone().for_eager_serving(&cfg, CoreView::Original, graph_opts)?;
         assert_eq!(result.graph_reserve, policies);
         let owner = result.graph_item(0).unwrap();
         assert_eq!(owner.bytes, 64 << 20);
@@ -1081,37 +1109,56 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             assert_eq!(result.graph_item(1).unwrap().bytes, 96 << 20);
         }
         assert!(result.graph_item(gpus).is_none());
-        assert!(graph.clone().for_eager_serving(&cfg, opts).is_err());
-        assert!(graph.clone().for_eager_serving(&cfg, EagerServing {
+        assert!(graph.clone().for_eager_serving(&cfg, CoreView::Original, opts).is_err());
+        assert!(graph.clone().for_eager_serving(&cfg, CoreView::Original, EagerServing {
             host_cache_enabled: true, ..graph_opts }).is_err());
         assert!(FitRequest { host_cache_enabled: true, prefix_mark_slots: 2,
             ..graph.clone() }.validate_host_retention(cfg.routed_layers().len()).is_err());
-        assert!(FitRequest { onboard: Onboard::Auto, ..graph.clone() }.for_eager_serving(&cfg, graph_opts).is_err());
+        assert!(FitRequest { onboard: Onboard::Auto, ..graph.clone() }.for_eager_serving(&cfg, CoreView::Original, graph_opts).is_err());
         for bad in [vec![], vec![resolve(None, 0, false, 64 << 20, 0)?; gpus],
             vec![resolve(Some("0"), 0, false, 0, 0)?; gpus],
             vec![resolve(Some("1048576"), 0, false, 0, 0)?; gpus],
             vec![resolve(Some("67108864"), 0, false, 0, 0)?; gpus + 1]] {
-            assert!(FitRequest { graph_reserve: bad, ..graph.clone() }.for_eager_serving(&cfg, graph_opts).is_err());
+            assert!(FitRequest { graph_reserve: bad, ..graph.clone() }.for_eager_serving(&cfg, CoreView::Original, graph_opts).is_err());
         }
+        // Measured K8/FP8 exact census permits auto placement, but the same
+        // policy cannot be attached to an unmeasured core or row geometry.
+        let census = graph.graph_working_set(&cfg, CoreView::K8Compact).unwrap();
+        let measured = FitRequest { onboard: Onboard::Auto,
+            pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
+            graph_reserve: (0..gpus).map(|rank|
+                crate::placement::graph_reserve::resolve_working_set(None, None, None, rank, census))
+                .collect::<std::result::Result<_, _>>()?, ..graph.clone() };
+        let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
+        assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 184 << 20 });
+        for view in [CoreView::Original, CoreView::K6Compact, CoreView::Fp8Compact] {
+            assert!(measured.clone().for_eager_serving(&cfg, view, graph_opts).is_err());
+        }
+        assert!(FitRequest { decode_rows: 32, ..measured.clone() }
+            .for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
+        assert!(FitRequest { drafter: false, ..measured.clone() }
+            .for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
+        assert!(measured.for_eager_serving(&cfg, CoreView::K8Compact,
+            EagerServing { host_cache_enabled: true, ..graph_opts }).is_err());
         graph.pool.requested = Some((2 << 20) - UNIT_TOKENS);
-        assert!(graph.for_eager_serving(&cfg, graph_opts).is_err());
+        assert!(graph.for_eager_serving(&cfg, CoreView::Original, graph_opts).is_err());
     }
     let mut host = request.clone();
     host.pool.requested = Some(2 << 20);
     host.onboard = Onboard::Layers(19);
     let host_opts = EagerServing { host_cache_enabled: true, ..opts };
-    let admitted = host.clone().for_eager_serving(&cfg, host_opts)?;
+    let admitted = host.clone().for_eager_serving(&cfg, CoreView::Original, host_opts)?;
     assert!(admitted.host_cache_enabled);
     assert_eq!(admitted.prefix_mark_slots as u64, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
-    assert!(FitRequest { onboard: Onboard::Auto, ..host.clone() }.for_eager_serving(&cfg, host_opts).is_err());
+    assert!(FitRequest { onboard: Onboard::Auto, ..host.clone() }.for_eager_serving(&cfg, CoreView::Original, host_opts).is_err());
     let pair = FitRequest { gpu_bytes: vec![100 << 30; 2], spark_bytes: vec![],
         onboard: Onboard::Layers(cfg.routed_layers().len()), ..host.clone() };
-    assert!(pair.clone().for_eager_serving(&cfg, host_opts)?.host_cache_enabled);
-    assert!(FitRequest { onboard: Onboard::Layers(19), ..pair }.for_eager_serving(&cfg, host_opts).is_err());
+    assert!(pair.clone().for_eager_serving(&cfg, CoreView::Original, host_opts)?.host_cache_enabled);
+    assert!(FitRequest { onboard: Onboard::Layers(19), ..pair }.for_eager_serving(&cfg, CoreView::Original, host_opts).is_err());
     let mut small = host.clone();
     small.pool.requested = Some((2 << 20) - UNIT_TOKENS);
-    assert!(small.for_eager_serving(&cfg, host_opts).is_err());
-    let disabled = host.for_eager_serving(&cfg, EagerServing { prefix_entries: 0, ..host_opts })?;
+    assert!(small.for_eager_serving(&cfg, CoreView::Original, host_opts).is_err());
+    let disabled = host.for_eager_serving(&cfg, CoreView::Original, EagerServing { prefix_entries: 0, ..host_opts })?;
     assert!(!disabled.host_cache_enabled);
     assert_eq!(disabled.prefix_mark_slots, 0);
     Ok(())
