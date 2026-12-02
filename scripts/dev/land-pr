@@ -31,16 +31,17 @@ any failure:
 4. every --host (default maxq) holds the same publication with the same bytes:
    a missing one is rsynced into STORE/.NAME.tmp-*, verified, then renamed.
 
-In PR mode it merges with `gh pr merge --merge --match-head-commit SHA` and
+In PR mode it sends a synchronous GitHub merge request pinned to the head SHA and
 checks the merge commit's parents are exactly (old dev, SHA). In --branch mode
 it attempts a best-effort GitHub PR (unless --no-pr; any gh failure/offline
 error logs a warning and never blocks landing), then atomically pushes
 HEAD:refs/heads/dev using --force-with-lease against the verified origin/dev
-base and re-verifies origin/dev == HEAD. If this run created the PR, it
-prints one `landing-record-file: PATH` line as it exits, for PeerSwarm's
-`merge set-status --landing-record PATH` (the PR then counts as already seen).
-The create request is sent once and never retried, and a missing record never
-changes the landing or its exit code.
+base and re-verifies origin/dev == HEAD. An eligible PR has a pre-push GitHub
+clock read (up to 5 s). Promotion runs immediately after push verification.
+Only then may the receipt collector spend up to 20 s on at most four closure
+probes, complete history, and confirmation. GitHub's server dates bound the
+async closure. A PR that cannot be proven stays unread. Staging, git transport
+and promotion have separate operation timeouts and depend on host count.
 
 Finally it flips `current` on this host and every --host (a temporary link
 renamed over it, as ln -sfn + mv -T), reads every link back, and exits 0 only
@@ -67,12 +68,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import time
 import uuid
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts/lib'))
 import cuteafd_paths  # noqa: E402
+import github_pr_proof as pr_proof  # noqa: E402
 REPOSITORY = 'tpurtell/cuteafd'
 BASE = 'dev'
 BUILDS = cuteafd_paths.builds_root(REPO)
@@ -242,8 +245,10 @@ class Plan:
     targets: list = field(default_factory=list)
     branch: str | None = None
     resume_promotion: bool = False
-    landing_record: dict | None = None  # set only when this run created the PR
-    notes: list = field(default_factory=list)  # (stream, line) about the record, printed as land-pr exits
+    merge_id: int | None = None
+    mutation: dict | None = None
+    mutation_started: str | None = None
+    mutation_finished: str | None = None
 
 
 def pr_view(number):
@@ -255,10 +260,14 @@ def pr_view(number):
 
 
 def pr_merge(number, head):
-    result = subprocess.run(['gh', 'pr', 'merge', str(number), '--repo', REPOSITORY, '--merge',
-                             '--match-head-commit', head], capture_output=True, text=True, timeout=600)
-    if result.returncode:
-        raise Refused(f'gh pr merge {number} failed: {(result.stderr or result.stdout).strip()[-300:]}')
+    try:
+        return pr_proof.mutation('PUT', f'repos/{REPOSITORY}/pulls/{number}/merge',
+                                 {'sha': head, 'merge_method': 'merge'}, 200, 600)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # A timeout, rejected race, or unreadable response may follow a real
+        # merge. The caller must verify both parents before any promotion.
+        log(f'warning: PR #{number} merge response unavailable; verifying origin/{BASE}')
+        return None
 
 
 def fetch(number):
@@ -297,126 +306,229 @@ def fetch_branch(branch, cleanup_refs):
     return base, head
 
 
-def landing_record(plan_, reply, title, body):
-    """The record of a PR this run created, or None unless the reply matches what was sent.
-
-    PeerSwarm's `merge set-status --landing-record` reads it, so its poll can tell our own PR from
-    the operator's activity. The hashes cover the exact title and body sent."""
-    number = reply.get('number')
-    if type(number) is not int or number <= 0:
-        return None
-    url, created = reply.get('html_url'), reply.get('created_at')
-    if not isinstance(url, str) or url.lower() != f'https://github.com/{REPOSITORY}/pull/{number}'.lower():
-        return None
-    if reply['state'] != 'open' or reply['draft'] is not False:
-        return None
-    if reply['base']['repo']['full_name'].lower() != REPOSITORY.lower() or reply['base']['ref'] != BASE:
-        return None
-    if reply['head']['repo']['full_name'].lower() != REPOSITORY.lower() or reply['head']['ref'] != plan_.branch:
-        return None
-    if reply['head']['sha'] != plan_.head:
-        return None
-    if datetime.strptime(created, RECORD_TIME).strftime(RECORD_TIME) != created:
-        return None
-    # PeerSwarm accepts only these fields, in this order, as compact JSON.
-    return {'v': 1, 'repo': REPOSITORY, 'pr': number, 'head_sha': plan_.head, 'created_at': created,
-            'title_sha256': hashlib.sha256(title.encode()).hexdigest(),
-            'body_sha256': hashlib.sha256(body.encode()).hexdigest()}
+def pr_operation_time():
+    return pr_proof.clock()
 
 
-def print_notes(notes):
-    """Print the lines about the landing record. Call this only when the landing is over and its
-    lock is released: a blocking pipe can still block a write that looked ready, which then only
-    delays the exit. A line that can't be finished in time has no newline, so it must not be used.
+def pr_number(url):
+    if not isinstance(url, str):
+        return None
+    match = re.fullmatch(r'https://github\.com/' + re.escape(REPOSITORY) + r'/pull/([1-9][0-9]*)', url)
+    return int(match[1]) if match else None
 
-    It skips Python's buffer: text left there by a failed write fails again at exit, and Python
-    then changes the exit code."""
-    if not notes:
+
+def swarm_env():
+    return {key: value for key, value in os.environ.items() if not key.startswith('PEERSWARM_')}
+
+
+def swarm_root():
+    """Find the main checkout's existing coordinator DB, never create a new one."""
+    if shutil.which('peerswarm') is None:
+        return None
+    try:
+        result = subprocess.run(['git', '-C', str(REPO), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                capture_output=True, text=True, timeout=10, env=swarm_env())
+        if result.returncode:
+            return None
+        common = Path(result.stdout.strip()).resolve(strict=True)
+        if common.name != '.git':
+            return None
+        root = common.parent
+        config = tomllib.loads((root / 'peerswarm.toml').read_text())
+        # CuteAFD's canonical state directory is explicit; never follow an
+        # unrelated configured or inherited state location for bookkeeping.
+        if config['project']['state_dir'] != 'peerswarm.state':
+            return None
+        db = root / 'peerswarm.state/work/peerswarm.db'
+        if not db.is_file():
+            return None
+        return root
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def known_merge_id(plan_, explicit=None):
+    """Only a unique locally tracked merge with the intended head may be inferred."""
+    try:
+        root = swarm_root()
+        if root is None:
+            return None
+        result = subprocess.run(['peerswarm', 'merge', '--root', str(root), 'list', '--json'],
+                                capture_output=True, text=True, timeout=10, env=swarm_env())
+        if result.returncode:
+            return None
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list):
+            return None
+        candidates = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sha = row.get('head_sha') or ''
+            # The queue permits abbreviated SHAs; a short identifier cannot be
+            # used to infer a different reviewed commit.
+            if not isinstance(sha, str) or len(sha) < 12 or not plan_.head.startswith(sha):
+                continue
+            if row.get('base_branch') != BASE or row.get('status') not in ('approved', 'testing', 'pending'):
+                continue
+            if plan_.branch is not None and row.get('branch') != plan_.branch:
+                continue
+            if plan_.pr is not None and row.get('gh_pr_number') != plan_.pr and explicit != row.get('id'):
+                continue
+            if explicit is not None and row.get('id') != explicit:
+                continue
+            if isinstance(row.get('id'), int) and row['id'] > 0:
+                candidates.append(row['id'])
+        if len(candidates) == 1:
+            return candidates[0]
+        if explicit is not None or len(candidates) > 1:
+            log('warning: no unique exact PeerSwarm merge association; PR operation receipt is best effort')
+    except Exception:
+        log('warning: could not resolve local PR merge association; continuing landing')
+    return None
+
+
+def read_pr_endpoint(number, endpoint, deadline):
+    remaining = deadline - time.monotonic()
+    pr_proof.require(remaining > 0, 'PR snapshot deadline expired')
+    headers, row = pr_proof.gh_response([f'repos/{REPOSITORY}/{endpoint}/{number}'], 200, min(15, remaining))
+    pr_proof.require(isinstance(row, dict) and row.get('number') == number, 'wrong PR snapshot')
+    return headers, row
+
+
+def github_pr_snapshot(number, deadline):
+    return tuple(read_pr_endpoint(number, endpoint, deadline)[1] for endpoint in ('pulls', 'issues'))
+
+
+def before_cas_push(number, prior):
+    """Obtain a GitHub-clock lower bound immediately before the verified push."""
+    expected, issue, _ = prior
+    try:
+        headers, pull = read_pr_endpoint(number, 'pulls', time.monotonic() + 5)
+        pr_proof.same_revision(pull, issue, expected, REPOSITORY, number)
+        pr_proof.require(pull['state'] == 'open' and pull['merged'] is False, 'PR changed before push')
+        return dict(server_at=pr_proof.server_date(headers).isoformat(), pull=pull)
+    except Exception:
+        return None
+
+
+def cas_readback(number, expected, prior_issue, merge_sha, deadline):
+    # Leave four seconds on the last probe for the bounded post/confirmation reads.
+    origin = deadline - pr_proof.CAS_OBSERVATION_SECONDS
+    for offset in (0, 2, 5, 16):
+        delay = origin + offset - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        _, pull = read_pr_endpoint(number, 'pulls', deadline)
+        if pull['state'] == 'open' and pull['merged'] is False:
+            # A changing open PR is not a pending clean closure. Stop on the
+            # first observed discrepancy, even if a subsequent GET would undo it.
+            pr_proof.same_revision(pull, prior_issue, expected, REPOSITORY, number)
+            continue
+        pr_proof.require(pull['state'] == 'closed' and pull['merged'] is True
+                         and pull['merge_commit_sha'] == merge_sha, 'unproven async closure')
+        _, issue = read_pr_endpoint(number, 'issues', deadline)
+        return pull, issue
+    raise ValueError('GitHub did not confirm CAS closure during observation')
+
+
+def expected_pr_before_merge(number, plan_):
+    if number is None:
+        return None
+    try:
+        if swarm_root() is None:
+            return None
+        deadline = time.monotonic() + 25
+        pull, issue = github_pr_snapshot(number, deadline)
+        expected = dict(title=pull['title'], body=pr_proof.body(pull), head_sha=plan_.head,
+                        head_ref=plan_.branch or pull['head']['ref'], base_ref=BASE, draft=pull['draft'])
+        pr_proof.same_revision(pull, issue, expected, REPOSITORY, number)
+        if pull['state'] != 'open' or pull['merged'] is not False:
+            return None
+    except Exception:
+        return None
+    # A verified PR/head association is useful even with unavailable history.
+    # No receipt is eligible until the entire history was collected and checked.
+    try:
+        before = pr_proof.history(REPOSITORY, number, pull, issue, deadline)
+        if (pr_proof.nodes(before, 'edits') or pr_proof.last_edit(before) is not None or
+                any(n['__typename'] != 'PullRequestCommit' for n in pr_proof.nodes(before, 'timeline'))):
+            before = None
+    except Exception:
+        before = None
+    return expected, issue, before
+
+
+def operation_receipt(number, operation, expected, started_at, finished_at, merge_sha, prior, mutation, observation=None):
+    if mutation['kind'] == 'cas_push':
+        observation_started_at, deadline = observation
+        pull, issue = cas_readback(number, expected, prior[0], merge_sha, deadline)
+    else:
+        deadline = time.monotonic() + 30
+        pull, issue = github_pr_snapshot(number, deadline)
+    # Close GitHub's second-resolution update window before reading history.
+    # The Date header on *every* post page must independently prove it closed.
+    delay = 1.05 - (pr_proof.timestamp(pr_operation_time()) - pr_proof.timestamp(issue['updated_at'])).total_seconds()
+    if 0 < delay <= 1.1:
+        pr_proof.require(time.monotonic() + delay < deadline, 'revision second outlasts observation budget')
+        time.sleep(delay)
+    after = pr_proof.history(REPOSITORY, number, pull, issue, deadline, post=True)
+    confirmed_pull, confirmed_issue = github_pr_snapshot(number, deadline)
+    confirmed = pr_proof.history(REPOSITORY, number, confirmed_pull, confirmed_issue, deadline, post=True)
+    before_issue, before = prior if prior else (None, None)
+    receipt = dict(operation=operation, started_at=started_at, finished_at=finished_at,
+                   pull=pull, issue=issue, expected=expected, merge_sha=merge_sha, before_issue=before_issue,
+                   proof=dict(before=before, after=after, confirmed_after=confirmed, confirmed_pull=confirmed_pull,
+                              confirmed_issue=confirmed_issue, operation=mutation))
+    if observation is not None:
+        receipt['proof']['observation_started_at'] = observation_started_at
+    pr_proof.validate_receipt(receipt, REPOSITORY, number)
+    pr_proof.require(time.monotonic() <= deadline, 'PR observation deadline expired')
+    return receipt
+
+
+def record_pr_operation(number, merge_id, operation=None, expected=None, started_at=None, finished_at=None,
+                        merge_sha=None, prior=None, mutation=None, observation=None):
+    """Send only a locally proven revision. Links are independent of read status."""
+    if number is None:
         return
     try:
-        sys.stdout.flush()  # normal output goes first, so none of it can complete an unfinished line
-    except Exception:
-        return  # what's left could still mix with a record line
-    deadline = time.monotonic() + NOTES_TIMEOUT
-    for stream, text in notes:
-        try:
-            fd, data = stream.fileno(), os.fsencode(f'{text}\n')
-            while data:
-                # Sleeps until the output is ready. It may also be nonblocking, or take only part.
-                if not select.select([], [fd], [], max(0, deadline - time.monotonic()))[1]:
-                    return
-                try:
-                    data = data[os.write(fd, data):]
-                except BlockingIOError:
-                    # Ready for a short line, but not for this one. Try again after a short wait.
-                    if time.monotonic() >= deadline:
-                        return
-                    time.sleep(0.05)
-        except Exception:
+        root = swarm_root()
+        if root is None:
             return
+        cmd = ['peerswarm', 'gh', '--root', str(root), 'record-pr-operation', '--repo', REPOSITORY,
+               '--number', str(number)]
+        if merge_id is not None:
+            cmd += ['--merge', str(merge_id)]
+        receipt = None
+        if mutation is not None:
+            try:
+                receipt = operation_receipt(number, operation, expected, started_at, finished_at, merge_sha,
+                                            prior, mutation, observation)
+            except Exception:
+                log(f'warning: PR #{number} lacks complete operation proof; activity stays unread')
+        def submit(args):
+            timeout = 15 if observation is None else min(15, observation[1] - time.monotonic())
+            # A verified link attempt has already run before the push in CAS mode.
+            if timeout > 0:
+                return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=swarm_env())
+            return None
 
-
-def write_landing_record(plan_):
-    """Write the record to a new private file and note its path. Never affects the landing."""
-    if plan_.landing_record is None:
-        return
-    path = None
-    try:
-        handle, path = tempfile.mkstemp(prefix='land-pr-record-', suffix='.json')  # new file, mode 0600
-        with os.fdopen(handle, 'w', encoding='ascii') as out:
-            json.dump(plan_.landing_record, out, separators=(',', ':'))
-        plan_.notes.append((sys.stdout, f'landing-record-file: {path}'))
-    except Exception as error:
-        try:
-            if path is not None:
-                os.unlink(path)
-        except OSError:
-            pass
-        plan_.notes.append((sys.stderr, f'land-pr: warning: no landing record ({type(error).__name__}); '
-                                        'the PR stays new in Inbound'))
-
-
-def create_pr_once(plan_, title, body):
-    """Send one create request and return the PR's URL, or None. Never sends it again: after a
-    timeout or an unclear reply the PR may exist, so the landing just continues without a record.
-
-    These are the settings `gh pr create` sends for the same title, body, base and head."""
-    request = {'title': title, 'body': body, 'head': plan_.branch, 'base': BASE,
-               'draft': False, 'maintainer_can_modify': True}
-    unclear = 'the result is unclear, so a PR may exist; not retrying'
-    try:
-        result = subprocess.run(
-            ['gh', 'api', '--include', '--method', 'POST', f'repos/{REPOSITORY}/pulls', '--input', '-'],
-            input=json.dumps(request).encode(), capture_output=True, timeout=CREATE_TIMEOUT,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        log(f'warning: best-effort GitHub PR creation failed ({type(error).__name__}): {unclear}; '
-            'continuing with direct local push')
-        return None
-    # Never print the reply: it repeats the title and body.
-    head, _, payload = result.stdout.replace(b'\r\n', b'\n').partition(b'\n\n')
-    status = re.match(rb'HTTP/[0-9.]+ ([0-9]{3})\b', head)
-    code = status[1].decode() if status else 'no status'
-    if result.returncode or code != '201':
-        detail = 'GitHub refused it' if code.startswith('4') and code != '408' else unclear
-        log(f'warning: best-effort GitHub PR skipped (create request: HTTP {code}, exit {result.returncode}): '
-            f'{detail}; continuing with direct local push')
-        return None
-    # GitHub created the PR. A bad reply can only cost the record or the URL in the output.
-    url = None
-    try:
-        reply = json.loads(payload)
-        if isinstance(reply.get('html_url'), str) and re.fullmatch(r'https://[!-~]+', reply['html_url']):
-            url = reply['html_url']
-        plan_.landing_record = landing_record(plan_, reply, title, body)
+        if receipt is not None:
+            BUILDS.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=BUILDS,
+                                             prefix='pr-operation-', suffix='.json') as receipt_file:
+                json.dump(receipt, receipt_file)
+                receipt_file.flush()
+                out = submit(cmd + ['--receipt-file', receipt_file.name])
+        elif merge_id is not None:
+            out = submit(cmd)
+        else:
+            return
+        if out is None or out.returncode:
+            log(f'warning: PeerSwarm PR #{number} bookkeeping not confirmed')
     except Exception:
-        plan_.landing_record = None
-    url = url or '(created)'
-    log(f'opened best-effort PR {url}')
-    if plan_.landing_record is None:
-        plan_.notes.append((sys.stderr, 'land-pr: warning: no landing record (the reply did not match the '
-                                        'request); the PR stays new in Inbound'))
-    return url
+        log(f'warning: PeerSwarm PR #{number} receipt unavailable; continuing landing')
 
 
 def ensure_best_effort_pr(plan_, title=None, body=None):
@@ -452,7 +564,7 @@ def ensure_best_effort_pr(plan_, title=None, body=None):
 
         listed = subprocess.run(
             ['gh', 'pr', 'list', '--repo', REPOSITORY, '--head', branch, '--base', BASE,
-             '--state', 'open', '--json', 'number,url'],
+             '--state', 'open', '--json', 'number,url,headRefOid,headRefName,baseRefName,headRepositoryOwner'],
             capture_output=True, text=True, timeout=30,
         )
         if listed.returncode:
@@ -471,12 +583,21 @@ def ensure_best_effort_pr(plan_, title=None, body=None):
                 log(f'warning: best-effort GitHub PR skipped (unexpected gh pr list entry type {type(first).__name__}); '
                     'continuing with direct local push')
                 return None
-            url = first.get('url') or (f'#{first["number"]}' if first.get('number') is not None else None)
+            number = first.get('number')
+            url = first.get('url') or (f'https://github.com/{REPOSITORY}/pull/{number}'
+                                       if isinstance(number, int) and number > 0 else None)
             if not url:
                 log('warning: best-effort GitHub PR skipped (gh pr list entry missing url/number); '
                     'continuing with direct local push')
                 return None
             log(f'reusing existing open PR {url} for {branch}')
+            owner = first.get('headRepositoryOwner')
+            if (plan_.merge_id is not None and pr_number(url) is not None
+                    and first.get('headRefOid') == plan_.head and first.get('headRefName') == branch
+                    and first.get('baseRefName') == BASE and isinstance(owner, dict)
+                    and isinstance(owner.get('login'), str)
+                    and owner['login'].lower() == REPOSITORY.split('/')[0].lower()):
+                record_pr_operation(pr_number(url), plan_.merge_id)
             return url
 
         pr_title = title
@@ -496,9 +617,30 @@ def ensure_best_effort_pr(plan_, title=None, body=None):
         else:
             pr_body = body
 
-        return create_pr_once(plan_, pr_title, pr_body)
+        expected = dict(title=pr_title, body=pr_body, head_sha=plan_.head, head_ref=branch,
+                        base_ref=BASE, draft=False)
+        # Capture immutable local commit IDs before creation. GitHub can use a
+        # different ordering on a nonlinear branch; that stays link-only.
+        try:
+            commits = git('rev-list', '--reverse', '--topo-order', f'{plan_.base}..{plan_.head}').splitlines()
+        except Refused:
+            commits = []
+        expected['commit_oids'] = commits
+        started_at = pr_operation_time()
+        response = pr_proof.mutation('POST', f'repos/{REPOSITORY}/pulls',
+                                     dict(base=BASE, head=branch, title=pr_title, body=pr_body), 201, 30)
+        finished_at = pr_operation_time()
+        url = response.get('html_url')
+        number = pr_number(url)
+        if number is None or response.get('number') != number:
+            log('warning: best-effort GitHub PR creation returned no verified PR number')
+            return None
+        log(f'opened best-effort PR {url}')
+        record_pr_operation(number, plan_.merge_id, 'create', expected, started_at, finished_at,
+                            None, None, dict(kind='api_create', response=response))
+        return url
     except (OSError, subprocess.SubprocessError, ValueError) as error:
-        log(f'warning: best-effort GitHub PR skipped ({error}); continuing with direct local push')
+        log(f'warning: best-effort GitHub PR skipped ({type(error).__name__}); continuing with direct local push')
         return None
 
 
@@ -507,17 +649,20 @@ def push_branch_to_dev(plan_):
     if subprocess.run(['git', '-C', str(REPO), 'merge-base', '--is-ancestor', plan_.base, plan_.head]).returncode:
         raise Refused(f'{plan_.head[:12]} does not contain origin/{BASE} {plan_.base[:12]}; refusing push')
     try:
+        plan_.mutation_started = pr_operation_time()
         result = subprocess.run(
-            ['git', '-C', str(REPO), 'push', '--quiet',
+            ['git', '-C', str(REPO), 'push', '--porcelain',
              f'--force-with-lease=refs/heads/{BASE}:{plan_.base}',
              'origin', f'{plan_.head}:refs/heads/{BASE}'],
             capture_output=True, text=True, timeout=600,
         )
+        plan_.mutation_finished = pr_operation_time()
     except subprocess.TimeoutExpired:
         raise PostPushError(f'git push to origin/{BASE} timed out; remote state is uncertain') from None
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()[-300:]
-        lowered = detail.lower()
+        # Porcelain writes per-ref rejection reasons to stdout.
+        lowered = (result.stdout + result.stderr).lower()
         if any(token in lowered for token in ('stale info', 'rejected', 'non-fast-forward', 'fetch first')):
             try:
                 git('fetch', '--quiet', 'origin', f'+refs/heads/{BASE}:refs/remotes/origin/{BASE}')
@@ -548,6 +693,10 @@ def push_branch_to_dev(plan_):
             f'origin/{BASE} is now {dev[:12]}, not {plan_.head[:12]}: '
             'another push landed concurrently after our push; current was NOT flipped. Check its inputs and rerun.'
         )
+    # Keep every raw per-ref status line. The transport banner can contain a private remote URL.
+    ref_updates = '\n'.join(line for line in result.stdout.splitlines() if '\t' in line)
+    plan_.mutation = dict(kind='cas_push', response=dict(old_base_sha=plan_.base, new_base_sha=dev,
+                                                        ref=f'refs/heads/{BASE}', porcelain=ref_updates))
     return dev
 
 
@@ -716,7 +865,11 @@ def stage(hosts, targets, dry_run):
 
 
 def merge(plan_, merge_pr=pr_merge):
-    merge_pr(plan_.pr, plan_.head)
+    plan_.mutation_started = pr_operation_time()
+    response = merge_pr(plan_.pr, plan_.head)
+    plan_.mutation_finished = pr_operation_time()
+    if isinstance(response, dict):
+        plan_.mutation = dict(kind='api_merge', response=response)
     git('fetch', '--quiet', 'origin', f'+refs/heads/{BASE}:refs/remotes/origin/{BASE}')
     dev = git('rev-parse', f'refs/remotes/origin/{BASE}')
     parents = git('rev-list', '--parents', '-n', '1', dev).split()[1:]
@@ -770,10 +923,10 @@ def hosts_for(args):
 
 
 def run(args, hosts, fingerprints=head_fingerprints, view=pr_view, merge_pr=pr_merge,
-        create_pr=ensure_best_effort_pr, push_dev=push_branch_to_dev, notes=None):
+        create_pr=ensure_best_effort_pr, push_dev=push_branch_to_dev):
     cleanup_refs = []
     try:
-        return land(args, hosts, fingerprints, view, merge_pr, create_pr, push_dev, cleanup_refs, notes)
+        return land(args, hosts, fingerprints, view, merge_pr, create_pr, push_dev, cleanup_refs)
     finally:
         if getattr(args, 'pr', None) is not None:
             cleanup_refs.append(f'refs/land-pr/{args.pr}')
@@ -797,12 +950,11 @@ def resume_command_hint(planned, args):
 
 
 def land(args, hosts, fingerprints, view, merge_pr,
-         create_pr=ensure_best_effort_pr, push_dev=push_branch_to_dev, cleanup_refs=None, notes=None):
+         create_pr=ensure_best_effort_pr, push_dev=push_branch_to_dev, cleanup_refs=None):
     pr_url = None
+    pending_receipt = None
     try:
         planned = plan(args, hosts[0], fingerprints, view, cleanup_refs=cleanup_refs)
-        if notes is not None:
-            planned.notes = notes
         for target in planned.targets:
             log(f'{STORES[target.kind]}: {target.name} ({"named" if target.named else "current, unchanged"}) '
                 f'INPUTS.json {target.inputs_sha256[:12]}')
@@ -830,6 +982,7 @@ def land(args, hosts, fingerprints, view, merge_pr,
                 print(f'dry run: PR #{planned.pr} at {planned.head} is ready to land; '
                       'remote refs and placement links unchanged (local fetch metadata updated)')
             return 0
+        planned.merge_id = known_merge_id(planned, getattr(args, 'merge_id', None))
         if planned.branch is not None:
             if planned.resume_promotion:
                 log(f'resuming promotion for already-landed {BASE} {planned.head}; skipping PR and push')
@@ -844,11 +997,26 @@ def land(args, hosts, fingerprints, view, merge_pr,
                 else:
                     pr_url = create_pr(planned, title=getattr(args, 'pr_title', None),
                                        body=getattr(args, 'pr_body', None))
+                number = pr_number(pr_url)
+                before = expected_pr_before_merge(number, planned)
+                if before is not None and planned.merge_id is not None:
+                    record_pr_operation(number, planned.merge_id)
+                anchor = before_cas_push(number, before) if before is not None and before[2] is not None else None
                 dev = push_dev(planned)
-                # dev is confirmed. Promotion can fail after this; the path is printed either way.
-                write_landing_record(planned)
+                if anchor is not None and planned.mutation is not None:
+                    planned.mutation['response']['before_push'] = anchor
+                    expected, before_issue, snapshot = before
+                    pending_receipt = (number, planned.merge_id, 'merge', expected, planned.mutation_started,
+                                       planned.mutation_finished, dev, (before_issue, snapshot), planned.mutation)
         else:
+            before = expected_pr_before_merge(planned.pr, planned)
+            if before is not None and planned.merge_id is not None:
+                record_pr_operation(planned.pr, planned.merge_id)
             dev = merge(planned, merge_pr)
+            if before is not None and before[2] is not None and planned.mutation is not None:
+                expected, before_issue, snapshot = before
+                pending_receipt = (planned.pr, planned.merge_id, 'merge', expected, planned.mutation_started,
+                                   planned.mutation_finished, dev, (before_issue, snapshot), planned.mutation)
     except PostPushError as error:
         cmd = resume_command_hint(planned, args)
         log(f'POST-PUSH ERROR (origin/{BASE} may already have moved to {planned.head}; current was NOT flipped): '
@@ -857,22 +1025,46 @@ def land(args, hosts, fingerprints, view, merge_pr,
     except Refused as error:
         log(f'REFUSED before merging: {error}')
         return 2
+    observation = None
     try:
-        links, problems = promote(hosts, planned.targets)
+        try:
+            links, problems = promote(hosts, planned.targets)
+        finally:
+            if pending_receipt is not None and pending_receipt[-1]['kind'] == 'cas_push':
+                deadline = time.monotonic() + pr_proof.CAS_OBSERVATION_SECONDS
+                observation = pr_operation_time(), deadline
+        return report_promotion(planned, args, pr_url, dev, links, problems)
+    except (KeyboardInterrupt, SystemExit):
+        pending_receipt = None
+        raise
     except Refused as error:
         hint = f' Rerun `{resume_command_hint(planned, args)}` to finish.' if planned.branch is not None else ''
         log(f'MERGED as {BASE} {dev} but promotion FAILED: {error}.{hint}')
         return 3
+    finally:
+        if pending_receipt is not None:
+            try:
+                if observation is None:
+                    record_pr_operation(*pending_receipt)
+                else:
+                    record_pr_operation(*pending_receipt, observation=observation)
+            except KeyboardInterrupt:
+                log('warning: PR receipt collection interrupted after promotion')
+            except Exception:
+                log('warning: PeerSwarm PR merge receipt unavailable after promotion')
+
+
+def report_promotion(planned, args, pr_url, dev, links, problems):
     if planned.branch is not None:
         if planned.resume_promotion:
-            print(f'resumed promotion for branch {planned.branch}: {BASE} {dev}')
+            print(f'resumed promotion for branch {planned.branch}: {BASE} {dev}', flush=True)
         else:
             pr_suffix = f' ({pr_url})' if pr_url else ''
-            print(f'landed branch {planned.branch}{pr_suffix}: {BASE} {dev}')
+            print(f'landed branch {planned.branch}{pr_suffix}: {BASE} {dev}', flush=True)
     else:
-        print(f'merged PR #{planned.pr}: {BASE} {dev}')
+        print(f'merged PR #{planned.pr}: {BASE} {dev}', flush=True)
     for line in links:
-        print(line)
+        print(line, flush=True)
     if problems:
         hint = f' Rerun `{resume_command_hint(planned, args)}` to finish.' if planned.branch is not None else ''
         log('MERGED but hosts disagree after promotion: ' + '; '.join(problems) + hint)
@@ -888,6 +1080,7 @@ def parse_args(argv=None):
     parser.add_argument('--match-head-commit', help='expected 40-hex head SHA (required in PR mode; alias for --sha)')
     parser.add_argument('--pr-title', help='optional title for best-effort GitHub PR in --branch mode')
     parser.add_argument('--pr-body', help='optional body for best-effort GitHub PR in --branch mode')
+    parser.add_argument('--merge-id', type=int, help='optional exact local PeerSwarm merge ID; auto-detects a unique matching active merge otherwise')
     parser.add_argument('--no-pr', action='store_true', help='skip best-effort GitHub PR creation in --branch mode')
     parser.add_argument('--resume-promotion', action='store_true',
                         help='resume staging/promotion in --branch mode when origin/dev is already at branch HEAD')
@@ -901,6 +1094,8 @@ def parse_args(argv=None):
                         help='check and report without modifying remote refs or placement links')
     args = parser.parse_args(argv)
     args.host = args.host if args.host is not None else ['maxq']
+    if args.merge_id is not None and args.merge_id <= 0:
+        parser.error('--merge-id must be positive')
 
     if args.pr is not None and args.branch is not None:
         parser.error('specify either a PR number or --branch, not both')
@@ -934,14 +1129,10 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    notes = []
-    try:
-        return locked_run(args, notes)
-    finally:
-        print_notes(notes)
+    return locked_run(args)
 
 
-def locked_run(args, notes):
+def locked_run(args):
     BUILDS.mkdir(parents=True, exist_ok=True)
     with open(BUILDS.parent / 'land-pr.lock', 'a') as guard:
         try:
@@ -954,7 +1145,7 @@ def locked_run(args, notes):
         except Refused as error:
             log(f'REFUSED before merging: {error}')
             return 2
-        return run(args, hosts, notes=notes)
+        return run(args, hosts)
 
 
 if __name__ == '__main__':
