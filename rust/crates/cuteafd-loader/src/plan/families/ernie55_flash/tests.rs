@@ -194,6 +194,10 @@ fn installed_ernie55_two_rtx_zero_sparks_fit_each_view() {
         eprintln!("ernie55 2x RTX + 0 Sparks {view}: pool {} tokens, {used:?}", layout.pool_tokens);
         assert_eq!(report.attention_placement, crate::placement::AttentionPlacement::Layers);
         assert_eq!(report.onboard_layers, Some(42));
+        assert!(report.spark_expert_layers().is_empty());
+        assert_eq!(report.spark_expert_world(), 0);
+        let opts = crate::plan::deployment::DeploymentOptions { rtx_gpus: 2, ..Default::default() };
+        assert!(crate::plan::deployment::DeploymentSpec::from_report(&report, &opts).unwrap().spark_roles.is_empty());
         for rank in &layout.devices {
             assert!(rank.items.iter().any(|i| i.group == "target EXL3 output" && i.bytes > 0));
             assert!(rank.items.iter().any(|i| i.group.starts_with("target EXL3 shared.")));
@@ -228,6 +232,13 @@ fn installed_ernie55_one_rtx_one_to_eight_sparks_fit() {
         let catalog = input.expert_catalog().unwrap();
         let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config).unwrap();
         let routed = cfg.routed_layers();
+        let remote = routed[onboarded..].iter().map(|&layer| layer as u32).collect::<Vec<_>>();
+        assert_eq!(report.spark_expert_layers(), remote);
+        assert_eq!(report.spark_expert_world(), sparks);
+        let opts = crate::plan::deployment::DeploymentOptions { rtx_gpus: 1, ..Default::default() };
+        let deployment = crate::plan::deployment::DeploymentSpec::from_report(&report, &opts).unwrap();
+        assert_eq!(deployment.spark_roles.len(), sparks);
+        assert!(deployment.spark_roles.iter().all(|role| role.experts && role.layers == remote));
         let working = crate::placement::SparkWorkingSet { spark_ranks: sparks,
             rtx_layers: routed[..onboarded].to_vec(), spark_layers: routed[onboarded..].to_vec(),
             prefill_lanes: 1 };

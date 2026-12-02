@@ -148,19 +148,21 @@ printf 'mount=%s\\n' "${count_mounts[@]}"
 
     def test_generic_planner_preserves_explicit_off(self) -> None:
         text = FAMILY.read_text()
-        start = text.index('  case "$(get EXPERT_USAGE on)" in', text.index('plan_draft_args+=(--host-cache-bytes'))
-        block = text[start:text.index('\n  esac', start) + len('\n  esac')]
-        for setting, expected in [('', '--expert-usage'), ('on', '--expert-usage'), ('off', '--expert-usage=false')]:
-            with self.subTest(setting=setting):
-                script = '''set -euo pipefail
-setting="$1"; plan_draft_args=()
+        start = text.index('  if [[ "$family" != ernie55_flash ]]; then',
+                           text.index('plan_draft_args+=(--host-cache-bytes'))
+        block = text[start:text.index('\n  fi', start) + len('\n  fi')]
+        for family in ('glm5', 'ernie55_flash'):
+            for setting, expected in [('', '--expert-usage'), ('on', '--expert-usage'), ('off', '--expert-usage=false')]:
+                with self.subTest(family=family, setting=setting):
+                    script = '''set -euo pipefail
+setting="$1"; family="$2"; plan_draft_args=()
 get() { printf '%s' "${setting:-$2}"; }
 '''
-                result = subprocess.run(['bash', '-c', script + block +
-                    '\nprintf \'%s\' "${plan_draft_args[*]}"', 'test', setting],
-                    cwd=ROOT, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, expected)
+                    result = subprocess.run(['bash', '-c', script + block +
+                        '\nprintf \'%s\' "${plan_draft_args[*]}"', 'test', setting, family],
+                        cwd=ROOT, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected if family != 'ernie55_flash' else '')
 
     def test_cuda_capacity_matches_uuid_not_cuda_ordinal_and_creates_no_context(self) -> None:
         import contextlib

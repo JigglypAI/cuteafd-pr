@@ -427,6 +427,10 @@ pub struct PlanReport {
     /// Offline solver result; runtime admission still samples live resources.
     #[serde(skip)]
     pub solver_placement: Option<crate::placement::Placement>,
+    /// Exact remote layers from a family-specific solver without a generic Placement.
+    /// None means no such solved ownership, not an empty expert set.
+    #[serde(skip)]
+    pub(crate) solved_spark_expert_layers: Option<Vec<u32>>,
     /// Resolved GLM Flash drafter placement, including automatic comparisons.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tp2_dflash: Option<bool>,
@@ -434,7 +438,9 @@ pub struct PlanReport {
 
 impl PlanReport {
     pub fn spark_expert_layers(&self) -> Vec<u32> {
-        if let Some(placement) = &self.solver_placement {
+        if let Some(layers) = &self.solved_spark_expert_layers {
+            layers.clone()
+        } else if let Some(placement) = &self.solver_placement {
             placement.layers.iter().enumerate().filter_map(|(layer, home)|
                 (home.experts == crate::placement::ExpertHome::Spark).then_some(layer as u32)).collect()
         } else if self.placement == ExpertPlacement::Local || self.spark_ranks == 0
@@ -1113,6 +1119,7 @@ pub(crate) fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::
         memory_layout: None,
         memory_policy_lines: Vec::new(),
         solver_placement: None,
+        solved_spark_expert_layers: None,
         tp2_dflash: None,
     })
 }

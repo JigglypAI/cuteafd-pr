@@ -337,8 +337,7 @@ fn serve_context(matches: &ArgMatches, memory: Option<crate::cli::MemoryArgs>)
         .unwrap_or_else(|| "auto".into());
     // Reject an unrunnable placement before loading CUDA or starting workers.
     let mode = core_view(family, sub, &requested)?;
-    let default = if family == "ernie55_flash" { cuteafd_loader::placement::AttentionPlacement::Layers }
-        else { placement_executor(family)?.attention_default() };
+    let default = placement_executor(family)?.attention_default();
     settings.retain(|setting| setting.name != "attention-placement");
     settings.push(Setting { name: "attention-placement".into(), value: Some(mode.to_string()),
         default: Some(default.to_string()), source: "resolved".into() });

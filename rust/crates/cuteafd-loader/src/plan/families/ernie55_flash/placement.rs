@@ -74,5 +74,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         report.bytes_by_owner.insert(owner.id.clone(), owner.bytes);
     }
     report.onboard_layers = Some(solved.onboarded);
+    report.solved_spark_expert_layers = Some(solved.spark.as_ref().map_or_else(Vec::new, |spark|
+        spark.working.spark_layers.iter().map(|&layer| u32::try_from(layer).expect("ERNIE layer fits u32")).collect()));
     MemoryLayout { devices: solved.devices, pool_tokens: solved.pool_tokens, waste: Vec::new(), notes: solved.notes }
 }
