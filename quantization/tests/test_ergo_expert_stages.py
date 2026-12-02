@@ -279,7 +279,7 @@ def test_resume_rejects_corrupt_expert_before_transfer(groups, monkeypatch, dama
         for i in range(len(record["entries"])):
             values = stages.read_batch(stage, i)
             if i == 0:
-                key = next(k for k in values if k.endswith(".trellis"))
+                key = experts.module_names(1, 0)[0] + ".trellis"
                 if damage == "missing-suffix":
                     values.pop(key)
                 else:
