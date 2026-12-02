@@ -587,7 +587,7 @@ impl UnitData<'_> {
     }
 }
 
-impl ActiveUnit<'_, '_, '_, '_> {
+impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
     fn embed(&self) -> Result<()> {
         self.owner.embed_tokens(0, &self.input.get().tokens, self.owner.slot(0)?.buffer("residual")?)
     }
@@ -632,7 +632,7 @@ impl ActiveUnit<'_, '_, '_, '_> {
             "residual_next"
         })
     }
-    fn rank(&self) -> Result<OrdinaryRank<'_, '_, '_>> {
+    fn rank(&self) -> Result<OrdinaryRank<'_, 'w, 'a>> {
         self.owner.rank_view(0, self.flipped)
     }
     pub fn stream(&self) -> &Stream<'_> {
