@@ -17,7 +17,7 @@ from itertools import chain
 from hy4_flash.export import verify_original_discovery
 from inkling2.handoff import native
 from inkling2.publish import LFS_ATTRIBUTES, publication_inventory, regular
-from kimi_k3.uniform_k2.storage import atomic_json, canonical, fsync_directory, sha256_file
+from kimi_k3.uniform_k2.storage import atomic_json, canonical, sha256_file
 from panel_corpus import V3_PANEL
 from . import recipe, transfer
 from .export import DirectMCWriter, Source, projections

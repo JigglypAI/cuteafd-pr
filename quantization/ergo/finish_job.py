@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import socket
+import stat
 from statistics import median
 from zoneinfo import ZoneInfo
 import subprocess
@@ -102,6 +103,21 @@ def publisher_env():
     return env
 
 
+def check_token_file(path):
+    if not path.is_absolute() or any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError('publication credential requires an absolute host-local regular file')
+    try:
+        info = path.stat()
+        private_parent = any(p.stat().st_uid == os.getuid() and p.stat().st_mode & 0o011 == 0
+                             for p in path.parents)
+    except OSError:
+        raise ValueError('publication credential file is unavailable') from None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or not info.st_mode & 0o400
+            or (info.st_mode & 0o077 and not private_parent)):
+        raise ValueError('publication credential requires an owner-readable private file or directory')
+    return info
+
+
 def lifecycle(args):
     host = socket.gethostname().split('.')[0].lower()
     if host != 'maxq':
@@ -111,6 +127,9 @@ def lifecycle(args):
         raise ValueError('expected the Ergo task leaf under SparkNest import-sources')
     receipts = root / 'finish'
     output, publication, stage = (args.adoption_root / n for n in ('package', 'publication', 'hf-stage'))
+    token = args.token_file or Path.home() / '.cache/huggingface/token'
+    if not (publication / 'publication-complete.json').is_file():
+        check_token_file(token)
     def verify_producer():
         provenance.verify(args.producer_checkout, root, args.producer_attestation,
                           args.attestation_sha256, args.producer_identity)
@@ -138,10 +157,13 @@ def lifecycle(args):
                 or proof['plain_loader']['status'] != 'passed' or proof['encode_operations'] != 32770
                 or (output.exists() and proof['validation_sha256'] != sha256_file(output / 'package-validation.json'))):
             raise ValueError('numerical completion or validated package differs')
-        token = args.token_file or Path.home() / '.cache/huggingface/token'
         # The SDK loads HTTP configuration on import. Use a fresh CPU process
         # and keep the token solely on stdin for the duration of this call.
-        with (open(os.devnull, 'rb') if (publication / 'publication-complete.json').is_file() else token.open('rb')) as secret:
+        token_stat = None if (publication / 'publication-complete.json').is_file() else check_token_file(token)
+        with (open(os.devnull, 'rb') if token_stat is None else open(
+                token, 'rb', opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW))) as secret:
+            if token_stat is not None and not os.path.samestat(token_stat, os.fstat(secret.fileno())):
+                raise ValueError('publication credential file changed before use')
             subprocess.run([sys.executable, '-P', '-s', '-m', 'ergo.publish', '--root', str(publication),
                             '--output', str(output)], stdin=secret, check=True, env=publisher_env())
         published = load(publication / 'publication-complete.json')
@@ -190,6 +212,8 @@ def main():
         paths = (args.root, args.snapshot, args.remote_checkout, args.remote_root,
                  args.maxq_checkout, args.maxq_python, args.vendor_site, args.adoption_root,
                  args.producer_checkout, args.producer_attestation)
+        if args.token_file is not None:
+            paths += (args.token_file,)
         if any(not p.is_absolute() for p in paths):
             parser.error('supply absolute host paths')
         if args.adoption_root != ADOPTION_ROOT:

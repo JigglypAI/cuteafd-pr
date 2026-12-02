@@ -207,6 +207,8 @@ def test_no_publication_after_failed_numerics(tmp_path, monkeypatch):
     monkeypatch.setattr(finish_job.provenance, 'verify', lambda *args: None)
     monkeypatch.setattr(finish_job.socket, 'gethostname', lambda: 'maxq')
     monkeypatch.setattr(finish_job, 'producer_state', lambda _: 'stopped')
+    args.token_file = tmp_path / 'credential'
+    args.token_file.touch(mode=0o600)
     def fail(*args):
         raise ValueError('incomplete model')
     monkeypatch.setattr(finish_job, 'finish', fail)
@@ -293,3 +295,27 @@ def test_attestation_detects_writer_edits_untracked_files_and_wrong_frozen_ident
         mutated.write('\n')
     with pytest.raises(ValueError, match='modified or untracked'):
         provenance.verify(checkout, root, manifest, sha, key)
+
+
+def test_token_path_rejected_at_launch_and_checked_on_adoption_host(tmp_path, monkeypatch):
+    argv = ['finish_job', 'launch', '--producer-unit', 'example.service', '--producer-identity', '4'*64,
+            '--attestation-sha256', 'a'*64, '--adoption-root', str(finish.ADOPTION_ROOT),
+            '--token-file', 'relative']
+    for key in ('root', 'snapshot', 'remote-root', 'remote-checkout', 'maxq-checkout',
+                'producer-checkout', 'producer-attestation'):
+        argv.extend(['--'+key, str(tmp_path / key)])
+    monkeypatch.setattr(sys, 'argv', argv)
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: pytest.fail('scheduled with a relative credential'))
+    with pytest.raises(SystemExit):
+        finish_job.main()
+    token = tmp_path / 'credential'
+    token.touch(mode=0o600)
+    assert finish_job.check_token_file(token).st_ino == token.stat().st_ino
+    token.chmod(0o644)
+    assert finish_job.check_token_file(token).st_ino == token.stat().st_ino
+    alias = tmp_path / 'alias'
+    alias.symlink_to(token)
+    with pytest.raises(ValueError, match='host-local regular file'):
+        finish_job.check_token_file(alias)
+    with pytest.raises(ValueError, match='private file or directory'):
+        finish_job.check_token_file(tmp_path)

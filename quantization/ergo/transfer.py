@@ -176,6 +176,11 @@ def receive(root, stream, reply):
             atomic_json(pending, seal)
         paths = [temp / s['filename'] for s in group['shards']]
         try:
+            # A terminated atomic_json may leave a tempfile in this locked,
+            # private group leaf. Remove its exact mkstemp pattern on retry.
+            for residue in temp.glob('.json-*'):
+                if re.fullmatch(r'[.]json-[a-z0-9_]{8}', residue.name):
+                    regular(residue).unlink()
             if not stamp.exists():
                 atomic_json(stamp, manifest)
             # Discard interrupted v1 partial bytes only after matching their seal.
