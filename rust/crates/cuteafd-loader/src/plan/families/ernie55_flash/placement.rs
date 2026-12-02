@@ -38,7 +38,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let request = match fit::eager_request_from_layout(&model.cfg, opts, ranks, report.decode_rows, prefill, formats) {
         Ok(request) => request,
         Err(error) => return refused(report, format!("ERNIE eager serving admission: {error}"),
-            "Use exact prefix, HOST_CACHE_BYTES=0 and DECODE_GRAPHS=off; private graph calibration alone accepts explicit per-rank GPU_GRAPH_RESERVE totals, a fixed >=2M pool and explicit RTX expert layers."),
+            "Use exact prefix. Private graph and retained host calibration are mutually exclusive; each requires a fixed >=2M pool and explicit RTX expert layers. Graphs require explicit per-rank GPU_GRAPH_RESERVE totals; host retention requires sufficient host quota."),
     };
     let mut solved = match fit::solve(&model.cfg, input, &model.experts, &request, opts.workspace_manifest.as_deref()) {
         Ok(solved) => solved,
@@ -57,10 +57,17 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         .map(|d| d.items.iter().filter(|item| item.category == cuteafd_core::memory_layout::Category::Experts)
             .map(|item| item.bytes).sum::<u64>()).max().unwrap_or(0);
     report.spark_rank_share = if model.experts.target_bytes() == 0 { 0.0 } else { widest as f64 / model.experts.target_bytes() as f64 };
+    for (rank, &bytes) in solved.target_pinned.iter().enumerate() {
+        report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.ordered_h2d"), bytes);
+    }
     for (rank, draft) in solved.draft_ranks.iter().enumerate() {
-        report.bytes_by_owner.insert(format!("dSpark rank {rank} pinned write descriptors"), draft.write_descriptor_pinned as u64);
-        report.bytes_by_owner.insert(format!("dSpark rank {rank} pinned HCA accept"), fit::VERIFY_META_BYTES as u64);
-        report.bytes_by_owner.insert(format!("dSpark rank {rank} pinned proposal wave"), draft.wave_pinned as u64);
+        report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.draft.write_descriptors"), draft.write_descriptor_pinned as u64);
+        report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.draft.hca_accept"), fit::VERIFY_META_BYTES as u64);
+        report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.draft.proposal_wave"), draft.wave_pinned as u64);
+    }
+    for owner in solved.selector.iter().filter(|owner|
+        owner.location == crate::placement::planner::Location::PINNED) {
+        report.bytes_by_owner.insert(format!("ernie55_flash.host.{}", owner.id), owner.bytes);
     }
     for owner in &solved.spark_pinned {
         report.bytes_by_owner.insert(owner.id.clone(), owner.bytes);

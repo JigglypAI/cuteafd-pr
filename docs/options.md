@@ -133,6 +133,20 @@ sections enter the shared ARC bank; prefill, scoring, collectives, experts,
 attention, and draft operations stay eager. This calibration is not public
 serving activation or a shipping graph default.
 
+### ERNIE private retained host calibration (Planned)
+
+The hidden loopback-only `serve-ernie55f` qualification path keeps host
+retention off by default. With exact prefix frontiers, opt-in
+`--host-cache-bytes` (positive size or `auto`) and nonzero prefix entries
+require explicit `--pool-tokens` of at least 2,097,152 and explicit
+`--rtx-expert-layers` (no automatic placement shrink). The shared retained
+host tier stores each rank's HCA pages/marks, layer-owned MLA/indexer pages,
+and a separate dSpark ring/cursor slab. Its two device staging marks and
+host quota are admitted from the same selected geometry; live pinned owners,
+future selector pins and deferred score bytes share one host admission.
+Graphs and host retention cannot be enabled together; that combination and
+public activation remain unqualified.
+
 ## Optional performance levers
 
 Optional levers that are off by default and trade precision or host resources

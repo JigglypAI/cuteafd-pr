@@ -275,6 +275,8 @@ pub struct FitRequest {
     pub stage_rows: usize,
     /// Device mark slots (the shared prefix cache controls retention).
     pub prefix_mark_slots: usize,
+    /// Retained host snapshots use exactly two staging marks when enabled.
+    pub host_cache_enabled: bool,
     /// Named per-GPU reserve items (`FAMILY_RESERVE`, release padding).
     pub reserve: Vec<Item>,
     /// Exact private per-rank graph executable budgets; empty means disabled.
@@ -327,7 +329,7 @@ pub fn private_serving_topology(gpus: usize, sparks: usize) -> bool {
 }
 
 /// The common eager serving admission parameters, independent of CLI and
-/// scheduler. Host snapshot ownership is still unsupported.
+/// scheduler. Graph and host calibration are mutually exclusive; host retention uses staged exact marks.
 #[derive(Debug, Clone, Copy)]
 pub struct EagerServing {
     pub concurrency: u64,
@@ -343,8 +345,10 @@ impl FitRequest {
     pub fn for_eager_serving(mut self, cfg: &Ernie55FlashConfig, options: EagerServing) -> Result<Self> {
         ensure!(options.decode_graphs == !self.graph_reserve.is_empty(),
             "ERNIE private graphs require explicit GPU_GRAPH_RESERVE totals on every rank");
+        ensure!(!options.decode_graphs || !options.host_cache_enabled,
+            "ERNIE private graph and retained host calibration cannot be combined");
         self.validate_graph_reserve()?;
-        ensure!(!options.host_cache_enabled, "ERNIE eager serving requires HOST_CACHE_BYTES=0 until host retention is admitted");
+        self.host_cache_enabled = options.host_cache_enabled && options.prefix_entries > 0;
         ensure!(options.device_sampling, "ERNIE serving requires device token selection");
         let gpus = self.gpu_bytes.len();
         let sparks = self.spark_bytes.len();
@@ -362,11 +366,12 @@ impl FitRequest {
         let mark_bytes = super::execution::TargetCacheGeometry::total_mark_bytes(
             cfg, self.gpu_bytes.len(), self.drafter, self.formats);
         let marks = cuteafd_core::prefix::mark_slots_with_host(options.concurrency,
-            options.prefix_entries, mark_bytes, options.prefix_mark_budget, false);
+            options.prefix_entries, mark_bytes, options.prefix_mark_budget, self.host_cache_enabled);
         if let Some(explicit) = options.explicit_mark_slots {
             ensure!(explicit == marks, "ERNIE explicit prefix slots {explicit} differ from the serving mark rule ({marks})");
         }
         self.prefix_mark_slots = usize::try_from(marks)?;
+        self.validate_host_retention()?;
         self.device_sampling = Some(options.device_sampling);
         Ok(self)
     }
@@ -390,6 +395,19 @@ impl FitRequest {
             "ERNIE graph calibration requires an explicit pool of at least 2 Mi tokens");
         ensure!(matches!(self.onboard, Onboard::Layers(_)),
             "ERNIE graph calibration requires an explicit RTX expert layer count; auto onboarding can change placement");
+        Ok(())
+    }
+
+    fn validate_host_retention(&self) -> Result<()> {
+        if self.host_cache_enabled {
+            ensure!(self.graph_reserve.is_empty(), "ERNIE private graph and retained host calibration cannot be combined");
+            ensure!(self.pool.requested.is_some_and(|tokens| tokens >= 2 << 20),
+                "ERNIE private retained host qualification requires an explicit pool of at least 2 Mi tokens");
+            ensure!(matches!(self.onboard, Onboard::Layers(_)),
+                "ERNIE private retained host qualification requires explicit RTX expert layers");
+            ensure!(self.prefix_mark_slots as u64 == cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS,
+                "ERNIE host retention requires the exact two staging marks");
+        }
         Ok(())
     }
 
@@ -434,13 +452,14 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, opts: &crate::plan::l
         prefill_waves: prefill.waves,
         stage_rows: prefill.unit_rows.max(u64::from(decode_rows)) as usize,
         prefix_mark_slots: 0,
+        host_cache_enabled: false,
         reserve: crate::placement::reserve::gpu_item("ernie55_flash"),
         preweight: None,
         graph_reserve: if opts.decode_graphs {
             explicit_graph_reserve(opts.rtx_bytes.len())?
         } else { vec![] },
     };
-    request.for_eager_serving(cfg, EagerServing {
+    let request = request.for_eager_serving(cfg, EagerServing {
         concurrency: opts.resolved_concurrency("ernie55_flash"),
         prefix_entries: opts.prefix_entries("ernie55_flash"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,
@@ -448,7 +467,15 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, opts: &crate::plan::l
         host_cache_enabled: opts.host_cache_bytes != Some(0),
         decode_graphs: opts.decode_graphs,
         device_sampling: true,
-    })
+    })?;
+    if request.host_cache_enabled {
+        if let Some(bytes) = opts.host_cache_bytes {
+            let geometry = super::execution::TargetCacheGeometry::host_geometry(
+                cfg, request.gpu_bytes.len(), request.drafter, request.formats)?;
+            super::execution::TargetCacheGeometry::validate_host_quota(geometry, bytes, geometry.unit_rows)?;
+        }
+    }
+    Ok(request)
 }
 
 /// Private calibration accepts only the ordinary explicit GPU_GRAPH_RESERVE
@@ -508,6 +535,11 @@ impl TargetSpark {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fit {
     pub graph_reserve: Vec<crate::placement::graph_reserve::Resolved>,
+    pub host_cache_enabled: bool,
+    pub host_geometry: cuteafd_core::prefix::HostCacheGeometry,
+    pub served_context: u64,
+    /// Exact rank-local retained pinned H2D requests (host accounting).
+    pub target_pinned: Vec<u64>,
     pub spark: Option<TargetSpark>,
     pub spark_pinned: Vec<crate::placement::planner::Allocation>,
     pub selector: Vec<crate::placement::planner::Allocation>,
@@ -657,6 +689,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     -> Result<Fit> {
     let checkpoint = input.checkpoint();
     request.validate_graph_reserve()?;
+    request.validate_host_retention()?;
     let gpus = request.gpu_bytes.len();
     let ranks = request.spark_bytes.len();
     ensure!(matches!(gpus, 1 | 2), "ERNIE 5.5 Flash needs one or two coordinator GPUs, not {gpus}");
@@ -724,6 +757,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         }, executions })
     };
     let mut fixed = Vec::new();
+    let mut target_pinned = Vec::with_capacity(gpus);
     for gpu in 0..gpus {
         let arch = crate::placement::ArchContext::coordinator(request.gpu_bytes[gpu], None);
         let w = weights[gpu];
@@ -732,6 +766,8 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         } else { request.pool.context.required() })?;
         let work = super::execution::WorkspaceAdmission::new(request.stage_rows, request.decode_rows as usize,
             gpu, gpus, context, w.mla_stride, w.projection_scratch, usize::try_from(request.prefill_waves)?)?;
+        target_pinned.push(super::execution::ordered_h2d_pinned_bytes(request.stage_rows, context,
+            w.mla_stride, gpus, work.ordinary_slots)?);
         let ordinary = (work.ordinary as u64).checked_mul(work.ordinary_slots as u64)
             .context("ERNIE ordinary slot extent overflow")?;
         let target_cache = super::execution::TargetCacheGeometry::new(cfg, gpu, gpus,
@@ -945,7 +981,11 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         }
         ensure!(!spark_pinned.is_empty(), "missing ERNIE pinned candidate");
     }
-    Ok(Fit { graph_reserve: request.graph_reserve.clone(), spark, spark_pinned, selector, target_ranks, draft_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
+    let host_geometry = super::execution::TargetCacheGeometry::host_geometry_for_ranks(
+        &target_ranks.iter().map(|rank| rank.cache).collect::<Vec<_>>())?;
+    let served_context = request.pool.context.served(pool_tokens);
+    Ok(Fit { graph_reserve: request.graph_reserve.clone(), host_cache_enabled: request.host_cache_enabled, host_geometry, served_context, target_pinned,
+        spark, spark_pinned, selector, target_ranks, draft_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
 }
 
 #[test]
@@ -988,7 +1028,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         drafter: true, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
-        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, reserve: vec![], preweight: None, graph_reserve: vec![],
+        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, reserve: vec![], preweight: None, graph_reserve: vec![],
     };
     let opts = EagerServing { concurrency: 16, prefix_entries: 20, prefix_mark_budget: 2 << 30,
         explicit_mark_slots: None, host_cache_enabled: false, decode_graphs: false, device_sampling: true };
@@ -1038,6 +1078,10 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         }
         assert!(result.graph_item(gpus).is_none());
         assert!(graph.clone().for_eager_serving(&cfg, opts).is_err());
+        assert!(graph.clone().for_eager_serving(&cfg, EagerServing {
+            host_cache_enabled: true, ..graph_opts }).is_err());
+        assert!(FitRequest { host_cache_enabled: true, prefix_mark_slots: 2,
+            ..graph.clone() }.validate_host_retention().is_err());
         assert!(FitRequest { onboard: Onboard::Auto, ..graph.clone() }.for_eager_serving(&cfg, graph_opts).is_err());
         for bad in [vec![], vec![resolve(None, 0, false, 64 << 20, 0)?; gpus],
             vec![resolve(Some("0"), 0, false, 0, 0)?; gpus],
@@ -1048,5 +1092,19 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         graph.pool.requested = Some((2 << 20) - UNIT_TOKENS);
         assert!(graph.for_eager_serving(&cfg, graph_opts).is_err());
     }
+    let mut host = request.clone();
+    host.pool.requested = Some(2 << 20);
+    host.onboard = Onboard::Layers(19);
+    let host_opts = EagerServing { host_cache_enabled: true, ..opts };
+    let admitted = host.clone().for_eager_serving(&cfg, host_opts)?;
+    assert!(admitted.host_cache_enabled);
+    assert_eq!(admitted.prefix_mark_slots as u64, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+    assert!(FitRequest { onboard: Onboard::Auto, ..host.clone() }.for_eager_serving(&cfg, host_opts).is_err());
+    let mut small = host.clone();
+    small.pool.requested = Some((2 << 20) - UNIT_TOKENS);
+    assert!(small.for_eager_serving(&cfg, host_opts).is_err());
+    let disabled = host.for_eager_serving(&cfg, EagerServing { prefix_entries: 0, ..host_opts })?;
+    assert!(!disabled.host_cache_enabled);
+    assert_eq!(disabled.prefix_mark_slots, 0);
     Ok(())
 }

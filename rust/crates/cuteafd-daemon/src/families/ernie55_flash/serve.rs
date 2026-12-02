@@ -1,7 +1,7 @@
 //! Private eager HTTP qualification through the ordinary shared scheduler.
 //! The public family registry remains Planned until the physical gates pass.
 use super::executor::startup::{self, Topology};
-use crate::shared::{prefix::{PrefixArgs, Toggle}, token_io::{EmbedPlacement, SelectPlacement, TokenIoArgs}};
+use crate::shared::{prefix::{HostBudget, PrefixArgs, Toggle}, token_io::{EmbedPlacement, SelectPlacement, TokenIoArgs}};
 use anyhow::{Context, Result, ensure};
 use cuteafd_loader::{
     families::ernie55_flash::{Ernie55FlashConfig, fit, kv::KvFormats},
@@ -65,13 +65,21 @@ impl ServeArgs {
         self.prefill_packing.require_unrestricted("ERNIE")?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu && self.token_io.token_select == SelectPlacement::Device,
             "ERNIE requires GPU embedding and device token selection");
-        ensure!(!self.prefix.host_cache_bytes.enabled() && self.prefix.prefix_partial == Toggle::Off,
-            "ERNIE private qualification requires host-cache-bytes=0, exact prefix");
+        ensure!(self.prefix.prefix_partial == Toggle::Off,
+            "ERNIE private qualification requires exact prefix");
+        ensure!(!self.decode_graphs || !self.prefix.host_cache_bytes.enabled(),
+            "ERNIE private graph and retained host calibration cannot be combined");
         if self.decode_graphs {
             ensure!(self.pool_tokens.is_some_and(|tokens| tokens >= 2 << 20),
                 "ERNIE private graph calibration requires --pool-tokens >= 2097152");
             ensure!(!matches!(self.rtx_expert_layers, cuteafd_loader::placement::OnboardSetting::Auto),
                 "ERNIE private graph calibration requires explicit --rtx-expert-layers");
+        }
+        if self.prefix.host_cache_bytes.enabled() && self.prefix.prefix_cache_entries > 0 {
+            ensure!(self.pool_tokens.is_some_and(|tokens| tokens >= 2 << 20),
+                "ERNIE private retained host qualification requires --pool-tokens >= 2097152");
+            ensure!(!matches!(self.rtx_expert_layers, cuteafd_loader::placement::OnboardSetting::Auto),
+                "ERNIE private retained host qualification requires explicit --rtx-expert-layers");
         }
         ensure!(self.draft_length.draft_context_window == 0, "ERNIE dSpark uses its native context ring");
         resolve_attention(&self.attention_placement)?;
@@ -104,7 +112,8 @@ impl ServeArgs {
         let mut prefix = self.prefix.clone();
         prefix.resolve_entries(self.max_sequences);
         let layout = LayoutOptions { rtx_bytes: gpu_bytes, spark_rank_bytes: spark_bytes,
-            spark_bytes: 0, spark_reply_formats: reply_formats, host_cache_bytes: Some(0),
+            spark_bytes: 0, spark_reply_formats: reply_formats,
+            host_cache_bytes: match prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) },
             native_mtp_layers: if self.dspark { cfg.dspark_stages() } else { 0 },
             decode_graphs: self.decode_graphs, concurrency: self.max_sequences as u64,
             mimo_prefix_entries: prefix.prefix_cache_entries as u64,
@@ -259,7 +268,7 @@ mod tests {
 
     fn args(extra: &[&str]) -> Result<ServeArgs> {
         let mut argv = vec!["cuteafd", "serve-ernie55f", "--snapshot", "/fixture", "--native-lib", "/native",
-            "--gateway", "off", "--max-sequences", "8", "--host-cache-bytes", "0", "--prefix-partial", "off"];
+            "--gateway", "off", "--max-sequences", "8", "--prefix-partial", "off"];
         argv.extend(extra);
         let crate::cli::Commands::ServeErnie55f(args) = crate::cli::Cli::try_parse_from(argv)?.command
             else { anyhow::bail!("hidden ERNIE command was not parsed") };
@@ -310,6 +319,38 @@ mod tests {
     }
 
     #[test]
+    fn ernie_private_retained_host_requires_fixed_placement_and_exact_marks() -> Result<()> {
+        use cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry;
+        use cuteafd_engine::prefix::{FamilyLayout,MarkStore,PageOwners};
+        let cfg=cfg()?;
+        for (topology,gpus,sparks,onboard) in [
+            (vec!["--peers","10.55.0.1:19000,10.55.0.2:19000"],1,2,"19"),
+            (vec!["--split-device","1"],2,0,"42"),
+        ] {
+            let mut base=topology.clone();
+            base.extend(["--pool-tokens","2097152","--rtx-expert-layers",onboard,
+                "--prefix-cache-entries","5","--host-cache-bytes","1GiB","--dspark","true"]);
+            let args=args(&base)?;
+            let (request,_)=args.request(&cfg,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?;
+            assert!(request.host_cache_enabled);
+            assert_eq!(request.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+            let geometry=TargetCacheGeometry::host_geometry(&cfg,gpus,true,KvFormats::DEFAULT)?;
+            let layout=FamilyLayout { page_rows:geometry.unit_rows as usize,pages:8192,
+                page_bytes:geometry.page_bytes as usize,mark_bytes:geometry.mark_bytes as usize,
+                draft_bytes:geometry.draft_bytes as usize,draft_page_bytes:0,
+                rule:cuteafd_core::prefix::ReuseRule::EXACT,mark_store:MarkStore::Arena,page_owners:PageOwners::Uniform };
+            // Explicit bytes do not sample the host; the same slab layout
+            // sizes the CPU projection and the actual retained adapter.
+            let runtime=args.prefix.resolve_host_config(layout,32768,8)?.context("host config missing")?;
+            assert_eq!(runtime.bytes,1<<30);
+            assert_eq!(runtime.chunk_bytes,geometry.chunk_bytes());
+            assert_eq!(runtime.bytes,geometry.resolve(Some(1<<30),32768,8,256<<30,geometry.chunk_bytes()).unwrap());
+            assert!(geometry.resolve(None,32768,8,256<<30,geometry.chunk_bytes()).unwrap()>=runtime.bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ernie_private_launch_preserves_selected_mla_format() -> Result<()> {
         let cfg = cfg()?;
         for format in ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"] {
@@ -331,6 +372,10 @@ mod tests {
             vec!["--split-device", "1", "--listen", "0.0.0.0:8000"],
             vec!["--split-device", "1", "--decode-graphs", "true"],
             vec!["--split-device", "1", "--decode-graphs", "true", "--pool-tokens", "2097152"],
+            vec!["--split-device", "1", "--host-cache-bytes", "1GiB"],
+            vec!["--split-device", "1", "--host-cache-bytes", "1GiB", "--pool-tokens", "2097152"],
+            vec!["--split-device", "1", "--host-cache-bytes", "1", "--pool-tokens", "2097152", "--rtx-expert-layers", "42"],
+            vec!["--split-device", "1", "--decode-graphs", "true", "--host-cache-bytes", "1GiB", "--pool-tokens", "2097152", "--rtx-expert-layers", "42"],
             vec!["--split-device", "1", "--embedding-placement", "host"],
             vec!["--split-device", "1", "--token-select", "host"],
             vec!["--split-device", "1", "--attention-placement", "heads"],

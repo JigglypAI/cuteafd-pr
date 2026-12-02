@@ -74,6 +74,17 @@ impl TargetCacheGeometry {
         Self::host_geometry_for_ranks(&owners)
     }
 
+    /// Fail closed before admitting a quota unable to retain even one
+    /// conversation (one target extent, two marks, optional draft ring).
+    /// The standard slab allocator supplies the exact chunk arithmetic.
+    pub fn validate_host_quota(geometry: cuteafd_core::prefix::HostCacheGeometry,
+        bytes: u64, min_tokens: u64) -> Result<()> {
+        ensure!(min_tokens > 0 && bytes > 0
+            && geometry.conversations(bytes, min_tokens, geometry.chunk_bytes().min(bytes)) >= 1,
+            "ERNIE host quota {bytes} B cannot retain its smallest exact conversation");
+        Ok(())
+    }
+
     pub fn pool_bytes(self) -> u64 { self.pages as u64 * self.page_bytes() }
     pub fn live_state_bytes(self) -> u64 { self.slots as u64 * self.mark_bytes() }
     pub fn snapshot_bytes(self) -> u64 { self.marks as u64 * self.mark_bytes() }
@@ -126,6 +137,8 @@ mod tests {
                     assert_eq!(host.draft_page_bytes, 0);
                     let chunk = host.chunk_bytes();
                     assert!(host.required_bytes(32768, 8, chunk).is_some());
+                    assert!(TargetCacheGeometry::validate_host_quota(host, 1, 256).is_err());
+                    TargetCacheGeometry::validate_host_quota(host, 4 * chunk, 256)?;
                     assert_eq!(host.eviction_headroom_bytes(256).unwrap(),
                         [host.page_bytes, host.mark_bytes, host.draft_bytes, 0]);
                 }

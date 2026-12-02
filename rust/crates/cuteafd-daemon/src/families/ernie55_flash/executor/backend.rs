@@ -198,26 +198,15 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     fn prefix_cache(
         &self,
         args: &PrefixArgs,
-        _: usize,
+        concurrency: usize,
     ) -> Result<(Self::Prefix, PrefixCache<CudaCopyEngine<'a>>)> {
         ensure!(
             args.prefix_partial == Toggle::Off,
             "ERNIE needs exact prefix frontiers"
         );
-        ensure!(
-            !args.host_cache_bytes.enabled(),
-            "ERNIE resident fit has no host prefix pool"
-        );
-        let pair = self.target.borrow();
-        Ok((
-            pair.prefix()?,
-            startup::serving_cache(
-                &pair.prefix()?,
-                self.fit,
-                args.prefix_cache_entries,
-                args.prefix_cache_min_tokens,
-            )?,
-        ))
+        let family = self.target.borrow().prefix()?;
+        let cache = startup::serving_cache(self.library, &family, self.fit, args, concurrency)?;
+        Ok((family, cache))
     }
     fn prepare(
         &self,

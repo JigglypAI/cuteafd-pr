@@ -1612,6 +1612,22 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
     use crate::serving_capacity::{CacheOptions, KvPlacement};
     let family = super::family::detect(checkpoint).context("missing host cache family")?;
     let id = family.id();
+    if id == "ernie55_flash" {
+        // MLA is layer-owned across both coordinators, HCA pages/marks are
+        // retained on each rank, and dSpark's ring is a separate slab.
+        // The generic head-split rank rule and folded marks are not valid.
+        use crate::families::ernie55_flash::{Ernie55FlashConfig, KvFormats, execution::TargetCacheGeometry};
+        let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
+        let pool = report.memory_layout.as_ref().context("ERNIE host snapshot needs a solved KV pool")?.pool_tokens;
+        let context = crate::placement::planner::Context::resolve(cfg.max_position,
+            (options.context_tokens > 0).then_some(options.context_tokens)).served(pool);
+        ensure!(pool > 0 && context > 0 && context <= pool, "ERNIE host snapshot context exceeds its pool");
+        ensure!(options.native_mtp_layers == 0 || options.native_mtp_layers == cfg.dspark_stages(),
+            "ERNIE host snapshot requires all bundled draft rings");
+        let geometry = TargetCacheGeometry::host_geometry(&cfg, options.rtx_bytes.len(),
+            options.native_mtp_layers > 0, KvFormats { mla: options.mla_kv, ..KvFormats::DEFAULT })?;
+        return Ok((geometry, context, options.resolved_concurrency("ernie55_flash")));
+    }
     let policy = ShapePolicy {
         context: if matches!(id, "mimo_v2" | "deepseek_v41") { ContextPolicy::Checkpoint }
             else { ContextPolicy::ManifestBounded },
@@ -1808,9 +1824,15 @@ pub(crate) fn charge_host(report: &mut PlanReport, options: &LayoutOptions, inpu
         items.push(Item::new(category, group, format, bytes, basis)
             .with_lifetime(ItemLifetime::PostReadyReserve));
     };
-        if ranks > 0 && family == "ernie55_flash" {
+        if family == "ernie55_flash" {
             for (id, &bytes) in report.bytes_by_owner.iter().filter(|(id, _)| id.starts_with("ernie55_flash.spark.")) {
-                push(Category::Transport, id, "pinned receive candidate", bytes, Basis::Formula);
+                push(Category::Transport, id, "pinned receive candidate", bytes, Basis::Exact);
+            }
+            for (id, &bytes) in report.bytes_by_owner.iter().filter(|(id, _)| id.starts_with("ernie55_flash.host.")) {
+                let category = if id.starts_with("ernie55_flash.host.selector.next.sampler.") {
+                    Category::Workspace
+                } else { Category::Staging };
+                push(category, id, "pinned", bytes, Basis::Exact);
             }
         } else if ranks > 0 && family == "muse_spark" {
             // Muse's sealed endpoint (partial-reply frames, waves + 1 deep) and its
@@ -1834,7 +1856,7 @@ pub(crate) fn charge_host(report: &mut PlanReport, options: &LayoutOptions, inpu
             push(Category::Transport, "spark-intake", "host-mode upper bound", host[2], Basis::Estimated);
         }
         let work_rows = unit_rows.checked_mul(lanes).and_then(|n| n.checked_add(64)).context("host workspace rows overflow")?;
-        if !matches!(family, "qwen4" | "muse_spark") {
+        if !matches!(family, "qwen4" | "muse_spark" | "ernie55_flash") {
             let router = work_rows.checked_mul(hidden.checked_mul(2).and_then(|n| n.checked_add(topk * 8))
                 .context("host routing stride overflow")?).context("host routing workspace overflow")?;
             push(Category::Workspace, "workspace/router", "BF16 upper bound", router, Basis::Estimated);
@@ -1859,7 +1881,7 @@ pub(crate) fn charge_host(report: &mut PlanReport, options: &LayoutOptions, inpu
             staging = prefill.capacity_bytes()?.checked_add(decode.capacity_bytes()?).and_then(|n| n.checked_add(separate_mtp))
                 .and_then(|n| n.checked_mul(options.rtx_bytes.len())).context("Qwen retained uploads overflow")? as u64;
         }
-        if family != "muse_spark" {
+        if !matches!(family, "muse_spark" | "ernie55_flash") {
             push(Category::Staging, "staging/tables-and-sync", "row metadata", staging,
                 if family == "qwen4" { Basis::Formula } else { Basis::Estimated });
         }
@@ -1903,8 +1925,12 @@ pub(crate) fn charge_host(report: &mut PlanReport, options: &LayoutOptions, inpu
                 Basis::Formula);
         }
     }
-    let score_rows = if family == "deepseek_v41" { rows.max(256) } else { 64 };
-    let logits = host_logits_bytes(score_rows, rows, spec.vocab as u64).context("host logits overflow")?;
+    let score_rows = if family == "deepseek_v41" { rows.max(256) }
+        else if family == "ernie55_flash" { u64::from(report.decode_rows) } else { 64 };
+    // ERNIE streams selected rows through one physical head; the allocating
+    // fit's stage extent covers at least this head capacity.
+    let score_lane_rows = if family == "ernie55_flash" { rows.max(score_rows) } else { rows };
+    let logits = host_logits_bytes(score_rows, score_lane_rows, spec.vocab as u64).context("host logits overflow")?;
     push(Category::Workspace, "scoring/full-logits", "FP32", logits, Basis::Formula);
     if family == "qwen4" {
         // Decode and prefill arenas coexist on each owner. A peer may need
@@ -1946,6 +1972,10 @@ pub(crate) fn charge_host(report: &mut PlanReport, options: &LayoutOptions, inpu
             let bytes = geometry.resolve(options.host_cache_bytes, context, concurrency, total, chunk)
                 .with_context(|| format!("invalid host snapshot geometry {geometry:?}, context {context}, concurrency {concurrency}"))?;
             ensure!(bytes > 0, "host prefix quota resolves to zero; use a positive quota or explicitly disable host retention");
+            if family == "ernie55_flash" {
+                crate::families::ernie55_flash::execution::TargetCacheGeometry::validate_host_quota(
+                    geometry, bytes, geometry.unit_rows.min(context))?;
+            }
             let max = geometry.conversations(bytes, context, chunk.min(bytes));
             let short = geometry.conversations(bytes, 50_000, chunk.min(bytes));
             if let Some(memory) = &mut report.memory_layout {

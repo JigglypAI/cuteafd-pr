@@ -81,6 +81,7 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats
         prefill_waves: 1,
         stage_rows: 4096,
         prefix_mark_slots: 0,
+        host_cache_enabled: false,
         reserve: reserve::gpu_item("ernie55_flash"),
         preweight: None,
         graph_reserve: vec![],
@@ -628,6 +629,89 @@ fn published_min_max_private_graph_fit() -> Result<()> {
             "onboarded":measured.onboarded,"graph_reserve":measured.graph_reserve,
             "header_devices":header.devices,"measured_preweight_devices":measured.devices,
             "planner_equals_header_solver":true,"projection_only":true}));
+    }
+    Ok(())
+}
+
+// Installed K8 headers and native manifest only. Prior A physical capacities
+// are fixed fixtures, not live host/GPU samples; no model payload.
+#[test]
+#[ignore = "reads installed sealed checkpoint headers and native workspace manifests only"]
+fn published_min_max_private_host_fit() -> Result<()> {
+    use crate::shared::{prefix::PrefixArgs, token_io::SelectPlacement};
+    use clap::Parser;
+    use cuteafd_loader::{families::ernie55_flash::fit,
+        placement::{OnboardSetting,planner::Location},plan::testing::SimCluster,
+        serving_capacity::prefill_waves::{prefill_shape,PrefillOverrides}};
+    #[derive(Parser)] struct Args { #[command(flatten)] prefix: PrefixArgs }
+    let args=Args::try_parse_from(["test","--host-cache-bytes","1GiB","--prefix-partial","off"])?;
+    let input=PlanInput::open_view(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?,CoreView::K8Compact)?)?;
+    let cfg=Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory=fit::ExpertInventory::read(input.checkpoint())?;
+    let manifest=path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
+    let rank0=fit::Preweight { total:101_973_491_712,free:101_286_412_288,modules:100_663_296 };
+    let rank1=fit::Preweight { total:101_970_345_984,free:101_274_877_952,modules:100_663_296 };
+    for (rtx,sparks,onboard,samples) in [(1,2,19,vec![rank1]),(2,0,42,vec![rank0,rank1])] {
+        let mut options=SimCluster::rtx_pro(rtx,sparks).host_gib(256,256).plan_options();
+        let layout=options.layout.as_mut().unwrap();
+        layout.rtx_bytes=samples.iter().map(|rank|rank.total).collect();
+        layout.spark_rank_bytes=if sparks==2 { vec![125_805_453_312,125_844_910_080] } else { vec![] };
+        layout.spark_bytes=0;
+        layout.host_cache_bytes=Some(1<<30);
+        layout.decode_graphs=false;
+        layout.native_mtp_layers=cfg.dspark_stages();
+        layout.concurrency=16;
+        layout.context_tokens=0;
+        layout.pool_tokens=Some(2<<20);
+        layout.target_pool_tokens=Some(2<<20);
+        layout.onboard=Some(OnboardSetting::Layers(onboard));
+        layout.workspace_manifest=Some(manifest.clone());
+        let mut prefix=args.prefix.clone(); prefix.resolve_entries(16);
+        layout.mimo_prefix_entries=prefix.prefix_cache_entries as u64;
+        layout.mimo_prefix_mark_bytes=prefix.prefix_cache_mark_mib as u64*(1<<20);
+        let prefill=prefill_shape(sparks,fit::serving_prefill_limits(true),PrefillOverrides::default())?;
+        let request=fit::eager_request_from_layout(&cfg,layout,sparks,64,prefill,KvFormats::DEFAULT)?;
+        let request=super::startup::prepare_eager_request(&cfg,request,16,&mut prefix,SelectPlacement::Device,false)?;
+        let header=fit::solve(&cfg,&input,&inventory,&request,Some(&manifest)).map_err(anyhow::Error::msg)?;
+        let report=input.plan(&options)?;
+        let planned=report.memory_layout.as_ref().context("missing ERNIE retained host planned fit")?;
+        assert_eq!(serde_json::to_value(&planned.devices)?,serde_json::to_value(&header.devices)?);
+        assert_eq!(report.runtime,Some(cuteafd_loader::plan::family::RuntimeStatus::Planned));
+        let host=report.host_ledger.as_ref().context("missing ERNIE offline host ledger")?;
+        assert_eq!(host.host_budget_bytes,1<<30);
+        assert_eq!(host.shortfall_bytes,0);
+        let owners:std::collections::BTreeMap<_,_>=host.items.iter()
+            .map(|item|(item.group.as_str(),item.bytes)).collect();
+        for (rank,&bytes) in header.target_pinned.iter().enumerate() {
+            assert_eq!(owners[format!("ernie55_flash.host.rank.{rank}.ordered_h2d").as_str()],bytes);
+        }
+        for owner in header.selector.iter().filter(|o|o.location==Location::PINNED) {
+            assert_eq!(owners[format!("ernie55_flash.host.{}",owner.id).as_str()],owner.bytes);
+        }
+        for owner in &header.spark_pinned { assert_eq!(owners[owner.id.as_str()],owner.bytes); }
+        for (rank,draft) in header.draft_ranks.iter().enumerate() {
+            assert_eq!(owners[format!("ernie55_flash.host.rank.{rank}.draft.write_descriptors").as_str()],draft.write_descriptor_pinned as u64);
+            assert_eq!(owners[format!("ernie55_flash.host.rank.{rank}.draft.hca_accept").as_str()],fit::VERIFY_META_BYTES as u64);
+            assert_eq!(owners[format!("ernie55_flash.host.rank.{rank}.draft.proposal_wave").as_str()],draft.wave_pinned as u64);
+        }
+        assert_eq!(owners["scoring/full-logits"],64*cfg.vocab as u64*4);
+        assert!(!owners.contains_key("workspace/router") && !owners.contains_key("staging/tables-and-sync"),
+            "ERNIE exact host owners must replace generic estimates");
+        let measured=fit::solve(&cfg,&input,&inventory,&request.record_preweight(samples)?,Some(&manifest))
+            .map_err(anyhow::Error::msg)?;
+        for solved in [&header,&measured] {
+            assert_eq!(solved.pool_tokens,2<<20);
+            assert_eq!(solved.onboarded,onboard);
+            assert!(solved.host_cache_enabled);
+            assert_eq!(solved.served_context,1048576);
+            assert!(solved.target_ranks.iter().all(|rank|rank.cache.marks==2));
+            assert_eq!(solved.host_geometry,header.host_geometry);
+            assert!(solved.devices.iter().all(|d|d.used_bytes()<=d.capacity_bytes));
+        }
+        println!("{}",json!({"rtx":rtx,"sparks":sparks,"pool_tokens":measured.pool_tokens,"onboarded":measured.onboarded,
+            "host_quota":host.host_budget_bytes,"target_mark_bytes":header.host_geometry.mark_bytes,
+            "draft_mark_bytes":header.host_geometry.draft_bytes,"page_bytes":header.host_geometry.page_bytes,
+            "exact_host_owners":host.items,"planner_equals_header_solver":true,"projection_only":true}));
     }
     Ok(())
 }

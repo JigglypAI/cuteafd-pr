@@ -382,6 +382,132 @@ mod tests {
     }
 
     #[test]
+    fn retained_host_roundtrip_restores_both_target_ranks_and_draft_cursor() -> Result<()> {
+        use crate::shared::{memory::device::{Allocation, Device}, prefix::CudaCopyEngine};
+        use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, SnapshotKind};
+        use cuteafd_ffi::{memory_ledger::Tag, native_library_lifetime_fixture::Fixture};
+        use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, KvFormats,
+            fit::{draft_context_arena, draft_ring_arena}};
+        // Physical copy fixture only: the published checkpoint config supplies
+        // distinct initialized bytes, not an invented model-output oracle.
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        for id in 0..2 { fixture.configure_memory(&library, id, 2 << 30)?; }
+        let seed = include_bytes!("../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json");
+        let config = Ernie55FlashConfig::from_hf(&serde_json::from_slice(seed)?)?;
+        let mut ranks = Vec::new();
+        let mut contexts = Vec::new();
+        for id in 0..2 {
+            let device = Device { library: &library, id };
+            let stream = Rc::new(Stream::new(device)?);
+            let geometry = TargetCacheGeometry::new(&config,id as usize,2,8,2,2,true,KvFormats::DEFAULT)?;
+            let rank = Rc::new(CacheRank::new(vec![stream.clone()],geometry,128)?);
+            let ctx = DraftContext::new(stream,id as usize,&draft_context_arena(id as usize)?,
+                &draft_ring_arena(id as usize)?,cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)?;
+            ranks.push(rank);
+            contexts.push(Rc::new(RefCell::new(ctx)));
+        }
+        let family = TargetPrefix::with_draft(ranks.clone(), CoreView::K8Compact, contexts.clone(), None)?;
+        let layout = family.layout();
+        assert_eq!(layout.host_geometry(), TargetCacheGeometry::host_geometry(&config,2,true,KvFormats::DEFAULT)?);
+        let copy = CudaCopyEngine::registered_retained(&library,vec![],family.snapshot_owners())?;
+        // Use a fixed, small-enough fixture chunk covering each real slab.
+        // Production quota/chunk resolution remains the shared Config path.
+        let chunk = layout.mark_bytes.max(layout.page_bytes).max(layout.draft_bytes) as u64;
+        let host = cuteafd_hostcache::config::Config { bytes: 4*chunk,chunk_bytes:chunk,min_tokens:1,
+            max_tokens:256,copy_budget_ns:0,restore_budget_ns:0,..Default::default() };
+        let mut cache = PrefixCache::new(layout,
+            PrefixConfig { entries:2,mark_slots:2,keep_logits:true,min_tokens:1 },Some((host,copy)))?;
+        let tokens: Vec<u32> = (1..=129).collect();
+        let mut source = cache.admit(&family,&tokens,256,false,|units| Placement {
+            units,slot:0,len:0,state_len:0,pending:false,
+        })?.placement;
+        family.drain_ranks()?;
+        let end = tokens.len() as u64;
+        let mut fixtures = Vec::new();
+        let pending_row = 128*512*4;
+        for (id,(rank,ctx)) in ranks.iter().zip(&contexts).enumerate() {
+            let device = Device { library:&library,id:id as i32 };
+            let (kv,gate)=rank.pending_planes(0)?;
+            let payload = (0.25f32 + id as f32*0.125).to_le_bytes().repeat(512);
+            let score = (0.125f32 + id as f32*0.125).to_le_bytes().repeat(512);
+            let hca = rank.compressed_bank(0)?;
+            let compressed = vec![0x3c + id as u8;448];
+            let (mla,index) = rank.mla_banks(0)?;
+            let token = source.units[0] as usize*256 + 128;
+            let mut record = vec![0x3c + id as u8;512];
+            record.extend(0.25f32.to_le_bytes().repeat(4));
+            record.extend(0x3e80u16.to_le_bytes().repeat(64));
+            let mut key = vec![0x3c + id as u8;128];
+            key.extend(0.5f32.to_le_bytes());
+            let mark = rank.draft_mark(0)?;
+            let mut ring = seed.iter().cycle().skip(id*29).take(mark.bytes-16).copied().collect::<Vec<_>>();
+            ring.extend(end.to_le_bytes());
+            ring.extend((end.min(128) as u32).to_le_bytes());
+            ring.extend(((end % 128) as u32).to_le_bytes());
+            device.run(|| {
+                library.copy_h2d(slice_buf(kv,pending_row,payload.len())?,&payload)?;
+                library.copy_h2d(slice_buf(gate,pending_row,score.len())?,&score)?;
+                library.copy_h2d(slice_buf(hca,source.units[0] as usize*hca_page_bytes(WINDOW),compressed.len())?,&compressed)?;
+                library.copy_h2d(slice_buf(mla,token*656,656)?,&record)?;
+                library.copy_h2d(slice_buf(index,token*132,132)?,&key)?;
+                library.copy_h2d(mark,&ring)
+            })?;
+            ctx.borrow_mut().transfer_mark(0,end,mark,false)?;
+            fixtures.push((payload,score,compressed,record,key,ring));
+        }
+        source.len=tokens.len();
+        source.state_len=tokens.len();
+        assert_eq!(family.commit_point(&source),tokens.len());
+        assert!(cache.capture(&family,SnapshotKind::Prompt,&tokens,&source,After::from_logits(&[1.0,0.0],true))?);
+        family.drain_ranks()?;
+        cache.tick();
+        cache.release(&family,&source.units)?;
+        // Evict ordinary resident snapshot pages/marks, but keep the exact
+        // shared host-tier snapshot. No approximate replay is permitted.
+        cache.clear(&family)?;
+        assert_eq!(cache.pool().free(),layout.pages);
+        let mut continuation=tokens.clone(); continuation.push(130);
+        let restored=cache.admit(&family,&continuation,256,false,|units| Placement {
+            units,slot:1,len:0,state_len:0,pending:false,
+        })?;
+        assert_eq!(restored.resume,129);
+        assert_eq!(restored.placement.state_len,129);
+        assert_eq!(cache.stats().host_hits,1);
+        assert_eq!(cache.stats().host_promotions,1);
+        family.drain_ranks()?;
+        for (id,((rank,ctx),(payload,score,compressed,record,key,ring))) in
+            ranks.iter().zip(&contexts).zip(&fixtures).enumerate() {
+            let device=Device { library:&library,id:id as i32 };
+            let (kv,gate)=rank.pending_planes(0)?;
+            let page=restored.placement.units[0] as usize;
+            let hca=rank.compressed_bank(0)?;
+            let (mla,index)=rank.mla_banks(0)?;
+            let token=page*256+128;
+            let read=|buffer,expected:&[u8]| -> Result<()> {
+                let mut actual=vec![0;expected.len()];
+                device.run(|| library.copy_d2h_quiescent(&mut actual,buffer))?;
+                assert_eq!(actual,expected);
+                Ok(())
+            };
+            read(slice_buf(kv,STATE_PLANE_BYTES+pending_row,payload.len())?,payload)?;
+            read(slice_buf(gate,STATE_PLANE_BYTES+pending_row,score.len())?,score)?;
+            read(slice_buf(hca,page*hca_page_bytes(WINDOW),compressed.len())?,compressed)?;
+            read(slice_buf(mla,token*656,656)?,record)?;
+            read(slice_buf(index,token*132,132)?,key)?;
+            assert_eq!(ctx.borrow().frontier(1)?,Some(end));
+            let mark=Allocation::new(device,ring.len(),Tag::prefix("ernie55_flash/test-host-draft-result"))?;
+            ctx.borrow_mut().transfer_mark(1,end,mark.buffer,true)?;
+            read(mark.buffer,ring)?;
+        }
+        cache.release(&family,&restored.placement.units)?;
+        cache.clear(&family)?;
+        assert_eq!(cache.pool().free(),layout.pages);
+        Ok(())
+    }
+
+    #[test]
     fn packed_shared_prefill_uses_absolute_segment_positions() -> Result<()> {
         use crate::shared::prefill_pipeline::{Unit, UnitSegment};
         let mut pool = cuteafd_engine::prefix::RefPagePool::new(16, HCA_SOURCE_PAGE);

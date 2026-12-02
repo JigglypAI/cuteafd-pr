@@ -146,16 +146,42 @@ pub(crate) fn selector_ready(
 }
 
 pub(crate) fn serving_cache<'a>(
-    family: &super::super::cache::TargetPrefix<'a>, fit: &fit::Fit, entries: usize, min_tokens: usize,
+    library: &'a NativeLibrary, family: &super::super::cache::TargetPrefix<'a>, fit: &fit::Fit,
+    args: &crate::shared::prefix::PrefixArgs, concurrency: usize,
 ) -> Result<cuteafd_engine::prefix::PrefixCache<crate::shared::prefix::cuda_copy::CudaCopyEngine<'a>>> {
     use cuteafd_engine::prefix::{PrefixCache, PrefixConfig, PrefixFamily};
+    use cuteafd_loader::{families::ernie55_flash::execution::TargetCacheGeometry, placement::planner::Location};
+    use crate::shared::prefix::cuda_copy::CudaCopyEngine;
     let layout = family.layout();
     let admitted = fit.target_ranks.first().context("missing ERNIE cache rank")?.cache;
     ensure!(fit.target_ranks.len() == family.rank_count() && fit.target_ranks.iter().all(|r|
-        r.cache.pages == layout.pages && r.cache.marks == admitted.marks),
+        r.cache.pages == layout.pages && r.cache.marks == admitted.marks)
+        && layout.host_geometry() == fit.host_geometry
+        && fit.host_cache_enabled == (args.prefix_cache_entries > 0 && args.host_cache_bytes.enabled()),
         "ERNIE scheduler cache differs from allocating fit");
-    Ok(PrefixCache::new(layout, PrefixConfig { entries, min_tokens,
-        mark_slots: admitted.marks, keep_logits: true }, None)?)
+    let host = if fit.host_cache_enabled {
+        let config = args.resolve_host_config(layout, usize::try_from(fit.served_context)?, concurrency)?
+            .context("ERNIE host tier enabled in fit without a resolved quota")?;
+        let min = u64::from(config.min_tokens).min(args.prefix_cache_min_tokens.max(1) as u64)
+            .max(1).max(layout.page_rows as u64).min(fit.served_context);
+        TargetCacheGeometry::validate_host_quota(fit.host_geometry, config.bytes, min)?;
+        // The scheduler constructs this cache before its retained selector.
+        // Already allocated target/draft/transport pins are sampled from the
+        // actual ledger; charge only the exact future selector pins and the
+        // deferred score-read extent again, in the one joint host admission.
+        let future = fit.selector.iter().filter(|owner| owner.location == Location::PINNED)
+            .map(|owner| (owner.id.as_str(), owner.bytes)).collect::<Vec<_>>();
+        ensure!(!future.is_empty(), "ERNIE host admission lacks future selector pins");
+        crate::shared::memory::budget::admit_host_memory(
+            config.bytes, &future, args.scoring_host_bytes, args.host_cache_headroom_bytes)?;
+        let copy = CudaCopyEngine::registered_retained(library, vec![], family.snapshot_owners())?;
+        Some((config, copy))
+    } else { None };
+    let cache = PrefixCache::new(layout, PrefixConfig { entries: args.prefix_cache_entries,
+        min_tokens: args.prefix_cache_min_tokens, mark_slots: admitted.marks, keep_logits: true }, host)?;
+    cuteafd_bench::context::set_resolved("host-cache-bytes",
+        &cache.host_config().map_or(0, |config| config.bytes).to_string());
+    Ok(cache)
 }
 
 /// Execute the scheduler session with its allocating fit and rank zero current.
@@ -259,6 +285,7 @@ pub(crate) unsafe fn serve_target(
     use cuteafd_engine::media::{EmbeddingCache, MediaAdmission};
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let request = prepare_eager_request(&cfg, request, max_sequences, &mut prefix, select, decode_graphs)?;
+    let prefix = prefix.with_scoring(request.decode_rows as usize, request.stage_rows, cfg.vocab)?;
     match &topology {
         Topology::Pair(devices) => ensure!(request.gpu_bytes.len() == 2 && request.spark_bytes.is_empty()
             && devices[0] >= 0 && devices[1] >= 0 && devices[0] != devices[1], "ERNIE private max topology"),
@@ -419,7 +446,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         let raw = fit::FitRequest { gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
             drafter, formats: KvFormats::DEFAULT, pool, onboard: Onboard::Auto, decode_rows,
             device_sampling: None, prefill_waves: 1, stage_rows: unit_rows as usize,
-            prefix_mark_slots: 0, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None, graph_reserve: vec![] };
+            prefix_mark_slots: 0, host_cache_enabled: false, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None, graph_reserve: vec![] };
         let mut wider = raw.clone();
         wider.spark_bytes = vec![115 << 30; 4];
         assert!(prepare_eager_request(&cfg, wider, 8, &mut prefix.clone(), SelectPlacement::Device, false).is_err());
