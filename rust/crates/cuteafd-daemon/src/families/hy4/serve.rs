@@ -760,7 +760,8 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                         cfg.hidden,
                         capacity_rows,
                         row_policy,
-                        RtxSelectionPolicy::CanonicalDecode, Exl3Tp2::input_format_for(cuteafd_core::ExpertGeometry::HY4),
+                        RtxSelectionPolicy::CanonicalDecode,
+                        Exl3Tp2::input_format_for(cuteafd_core::ExpertGeometry::HY4),
                     )?
                 };
                 let payload_budgets: Vec<usize> = peak_budgets

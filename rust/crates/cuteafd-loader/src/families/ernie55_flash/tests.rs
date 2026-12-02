@@ -162,3 +162,18 @@ fn spark_rank_sums_cover_every_block_once_for_two_to_eight_sparks() {
     assert_eq!(two, [68_042_096_640; 2]);
     assert!(spark_shard(&cfg, 1, 17, 0).is_err(), "17 ranks cannot own whole blocks of 16");
 }
+
+
+#[test]
+fn draft_stage_arena_refuses_nondivisible_rank_geometry() -> anyhow::Result<()> {
+    let valid = cfg();
+    assert!(super::fit::draft_stage_arena(&valid, 1, 2).is_ok());
+    for bad in [
+        Ernie55FlashConfig { heads: valid.heads + 1, ..valid.clone() },
+        Ernie55FlashConfig { o_groups: valid.o_groups + 1, ..valid.clone() },
+        Ernie55FlashConfig { moe_intermediate: valid.moe_intermediate + 1, shared_experts: 1, ..valid.clone() },
+    ] {
+        assert!(super::fit::draft_stage_arena(&bad, 1, 2).is_err());
+    }
+    Ok(())
+}

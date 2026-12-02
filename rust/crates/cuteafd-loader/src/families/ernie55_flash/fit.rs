@@ -205,9 +205,13 @@ pub fn draft_stage_arena(cfg: &Ernie55FlashConfig, rank: usize, ranks: usize) ->
     let rows = DRAFT_EXPERT_ROWS;
     let bf = |width| rows * width * 2;
     let fp = |width| rows * width * 4;
+    let shared_width = cfg.moe_intermediate.checked_mul(cfg.shared_experts)
+        .context("ERNIE draft shared width overflow")?;
+    ensure!(cfg.heads % ranks == 0 && cfg.o_groups % ranks == 0 && shared_width % ranks == 0,
+        "ERNIE draft stage geometry must divide exactly across ranks");
     let local_heads = cfg.heads / ranks;
     let groups = cfg.o_groups / ranks;
-    let shared = cfg.moe_intermediate * cfg.shared_experts / ranks;
+    let shared = shared_width / ranks;
     let mut planes = vec![("wave", WAVE_INPUT_BYTES), ("attention_residual", bf(4 * 4096)), ("output_residual", bf(4 * 4096)),
         ("normalized", bf(4096)), ("post", fp(4)), ("comb", fp(16)), ("mhc_scratch", fp(64 * 25)),
         ("q_down", bf(1024)), ("q_latent", bf(1024)), ("q_raw", bf(local_heads * 512)), ("query", bf(local_heads * 512)),
@@ -388,6 +392,78 @@ mod blas_admission_tests {
     }
 }
 
+/// Auto with one RTX + Sparks is sized for the requested pool, excluding
+/// the receive envelope until the remote topology is known. A fully
+/// resident TP1 target has no executor yet; refuse that topology instead of
+/// charging an unused link or advertising empty Spark devices.
+fn auto_spark_onboarded(available_after_pool: i128, workspace_bytes: u64, link_bytes: u64,
+    layer_bytes: impl Iterator<Item = u64>) -> Result<usize> {
+    let mut resident = available_after_pool - i128::from(workspace_bytes);
+    let mut remote = resident - i128::from(link_bytes);
+    let mut count = 0;
+    for bytes in layer_bytes {
+        resident -= i128::from(bytes);
+        remote -= i128::from(bytes);
+        if remote >= 0 { count += 1; }
+    }
+    ensure!(resident < 0, "ERNIE one RTX all-resident target has no executor plan; use resident TP2");
+    Ok(count)
+}
+
+fn explicit_spark_onboarded(n: usize, routed: usize) -> Result<usize> {
+    ensure!(n <= routed, "RTX_EXPERT_LAYERS={n} exceeds the {routed} routed layers");
+    ensure!(n < routed, "ERNIE one RTX all-resident target has no executor plan; use resident TP2");
+    Ok(n)
+}
+
+/// Native worker owners replace exactly one legacy intake owner. Refuse any
+/// drift in the shared charge rather than silently charging both.
+fn retire_legacy_intake(items: &mut Vec<Item>) -> Result<()> {
+    let mut intake = items.iter().enumerate().filter(|(_, item)| item.group == "expert intake");
+    let index = intake.next().context("ERNIE Spark missing legacy expert intake owner")?.0;
+    ensure!(intake.next().is_none(), "ERNIE Spark duplicate legacy expert intake owner");
+    items.remove(index);
+    Ok(())
+}
+
+#[cfg(test)]
+mod spark_link_admission_tests {
+    use super::*;
+
+    #[test]
+    fn auto_prices_link_only_for_supported_remote_layout() -> Result<()> {
+        let layers = [100, 100, 200];
+        // Workspace 50, link 20, two layers fit with the real remote charge.
+        assert_eq!(auto_spark_onboarded(400, 50, 20, layers.into_iter())?, 2);
+        // No link-free all-resident fit, but the envelope displaces one layer.
+        assert_eq!(auto_spark_onboarded(260, 50, 20, layers.into_iter())?, 1);
+        assert_eq!(auto_spark_onboarded(100, 50, 20, layers.into_iter())?, 0);
+        // At the link-free all-resident boundary do not return an unsupported
+        // TP1 resident plan or force an artificial Spark layer to keep the link.
+        assert!(auto_spark_onboarded(450, 50, 20, layers.into_iter()).is_err());
+        assert!(auto_spark_onboarded(470, 50, 20, layers.into_iter()).is_err());
+        assert_eq!(explicit_spark_onboarded(0, 3)?, 0);
+        assert_eq!(explicit_spark_onboarded(2, 3)?, 2);
+        assert!(explicit_spark_onboarded(3, 3).is_err());
+        assert!(explicit_spark_onboarded(4, 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replace_exactly_one_legacy_intake() -> Result<()> {
+        let make = |name| Item::new(Category::Workspace, name, "", 128, Basis::Exact);
+        let other = make("host expert exchange");
+        let legacy = make("expert intake");
+        let mut items = vec![other.clone(), legacy.clone()];
+        retire_legacy_intake(&mut items)?;
+        assert_eq!(items, vec![other]);
+        assert!(retire_legacy_intake(&mut items).is_err());
+        items.extend([legacy.clone(), legacy]);
+        assert!(retire_legacy_intake(&mut items).is_err());
+        Ok(())
+    }
+}
+
 /// Solve one layout, or the reason it cannot be placed.
 pub fn solve(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts: &ExpertInventory, request: &FitRequest,
     manifest: Option<&std::path::Path>)
@@ -508,14 +584,6 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
                     "dedicated draft execution workspace", *bytes, Basis::Exact));
             }
         }
-        // The endpoint and receive envelope belong to coordinator rank 0.
-        if let (Some(spark), 0) = (&spark, gpu) {
-            let link = spark.link()?;
-            let bytes = *link.envelope().get(&Location::coordinator(0))
-                .context("missing ERNIE SparkLink coordinator envelope")?;
-            items.push(Item::new(Category::Transport, "target SparkLink", "probed receive candidates",
-                bytes, Basis::Formula));
-        }
         if let Some(peer) = transport {
             items.push(Item::new(Category::Transport, "target TP2 peer exchange",
                 "three receive planes + abortable control", peer.bytes_per_rank() as u64, Basis::Exact));
@@ -557,42 +625,30 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         available_bytes: u64::try_from(free(gpu, fixed[gpu]).max(0)).unwrap_or(0),
         bytes_per_unit: kv[gpu].unit_bytes() }).collect::<Vec<_>>();
     // Onboarding reserves the pool the layout is sized for: an explicit pool, else the target.
+    // At this point fixed contains no SparkLink owner.
     let sized = policy(memory(&fixed))?;
     let target = sized.requested().unwrap_or(sized.target());
     // Resident TP2 always onboards every routed layer. Auto selection in
     // the other arm is exclusively for the mandatory single RTX + Sparks.
-    let onboarded = if ranks == 0 { routed.len() } else {
-        match request.onboard {
-            Onboard::Layers(n) => {
-                ensure!(n <= routed.len(), "RTX_EXPERT_LAYERS={n} exceeds the {} routed layers", routed.len());
-                n
-            }
-            Onboard::Auto => {
-                // The admission guard above refuses TP2 + Sparks; with Sparks
-                // there is exactly one coordinator. The resident TP2 case
-                // takes every layer and checks the pool floor on both devices.
-                let mut remaining = free(0, fixed[0] + kv[0].pool_bytes(target)) - i128::from(workspace_bytes);
-                resident.iter().take_while(|bytes| {
-                    remaining -= i128::from(bytes[0]);
-                    remaining >= 0
-                }).count()
-            }
-        }
-    };
-    if onboarded == routed.len() && spark.is_some() {
-        spark = None;
-        devices[0].items.retain(|item| {
-            if item.group == "target SparkLink" {
-                fixed[0] -= item.bytes;
-                false
-            } else { true }
-        });
-    }
-    if let Some(spark) = &mut spark {
-        let (local, remote) = routed.split_at(onboarded);
+    let onboarded = if let Some(spark) = &mut spark {
+        let link = spark.link()?;
+        let link_bytes = *link.envelope().get(&Location::coordinator(0))
+            .context("missing ERNIE SparkLink coordinator envelope")?;
+        let count = match request.onboard {
+            Onboard::Layers(n) => explicit_spark_onboarded(n, routed.len())?,
+            Onboard::Auto => auto_spark_onboarded(free(0, fixed[0] + kv[0].pool_bytes(target)),
+                workspace_bytes, link_bytes, resident.iter().map(|bytes| bytes[0]))?,
+        };
+        let (local, remote) = routed.split_at(count);
+        ensure!(!remote.is_empty(), "ERNIE Spark target requires remote routed layers");
         spark.working.rtx_layers.extend_from_slice(local);
         spark.working.spark_layers.extend_from_slice(remote);
-    }
+        // The supported remote layout owns exactly one endpoint envelope on rank 0.
+        fixed[0] = fixed[0].checked_add(link_bytes).context("ERNIE SparkLink fixed budget overflow")?;
+        devices[0].items.push(Item::new(Category::Transport, "target SparkLink", "probed receive candidates",
+            link_bytes, Basis::Formula));
+        count
+    } else { routed.len() };
     let mut resident_experts = Vec::new();
     if onboarded > 0 {
         for (gpu, device) in devices.iter_mut().enumerate() {
@@ -631,11 +687,11 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     }
 
     // Spark ranks: TP-N slices of every routed layer the coordinator does not hold.
-    for rank in 0..ranks {
-        let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32,
-            capacity_bytes: request.spark_bytes[rank], worker_budget_bytes: request.spark_bytes[rank],
-            kv_tokens: 0, items: Vec::new() };
-        if let Some(spark) = &spark {
+    if let Some(spark) = &spark {
+        for rank in 0..ranks {
+            let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32,
+                capacity_bytes: request.spark_bytes[rank], worker_budget_bytes: request.spark_bytes[rank],
+                kv_tokens: 0, items: Vec::new() };
             let catalog = input.expert_catalog()?;
             let regions = spark.working.spark_layers.iter().map(|&layer| -> Result<usize> {
                 Ok(usize::try_from(catalog.exl3_spark_arena_bytes(layer, ranks)?[rank])?)
@@ -648,11 +704,11 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
                 crate::plan::layout::spark_ring_geometry(1), 0)?;
             // The retained typed execution owners include worker input, route and output
             // buffers. The independent host exchange, rings and prefixes remain charged.
-            device.items.retain(|item| item.group != "expert intake");
+            retire_legacy_intake(&mut device.items)?;
             super::spark::charge_worker(&mut device, &spark.executions, ranks)?;
             device.items.retain(|item| item.bytes > 0);
+            devices.push(device);
         }
-        devices.push(device);
     }
 
     let mut notes = vec![format!(
