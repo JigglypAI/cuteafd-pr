@@ -282,62 +282,6 @@ def make_fake_gh(tmp_path, monkeypatch, body):
     return log_file
 
 
-def reply(world, **changes):
-    """GitHub's made-up reply to the create request. A change is keyed by its dotted path."""
-    value = {'number': 999, 'state': 'open', 'draft': False, 'created_at': '2026-12-01T03:00:00Z',
-             'html_url': 'https://github.com/tpurtell/cuteafd/pull/999', 'title': 'PRIVATE-REPLY-TEXT',
-             'base': {'ref': 'dev', 'repo': {'full_name': 'tpurtell/cuteafd'}},
-             'head': {'ref': 'work/agy/demo', 'sha': world.head, 'repo': {'full_name': 'tpurtell/cuteafd'}}}
-    for path, new in changes.items():
-        *parents, last = path.split('.')
-        target = value
-        for key in parents:
-            target = target[key]
-        if new is MISSING:
-            del target[last]
-        else:
-            target[last] = new
-    return value
-
-
-MISSING = object()
-
-
-def fake_create(tmp_path, monkeypatch, body, status='201 Created', exit_code=0, listed='[]', sleep=0):
-    """Fake gh: `pr list` prints `listed`; the create request is saved and gets this reply."""
-    raw = body if isinstance(body, str) else json.dumps(body)
-    (tmp_path / 'reply').write_text((f'HTTP/2.0 {status}\r\nX-Test: a\r\n\r\n' if status else '') + raw, newline='')
-    (tmp_path / 'listed').write_text(listed)
-    (tmp_path / 'sent').mkdir(exist_ok=True)
-    monkeypatch.setattr(land.tempfile, 'tempdir', str(tmp_path))
-    return make_fake_gh(tmp_path, monkeypatch, f'''
-if [ "$1 $2" = "pr list" ]; then cat "{tmp_path}/listed"; exit 0; fi
-if [ "$1" = "api" ]; then
-    cat > "{tmp_path}/sent/$$.json"
-    [ {sleep} = 0 ] || exec sleep {sleep}
-    cat "{tmp_path}/reply"
-    echo "PRIVATE-ERROR-TEXT" >&2
-    exit {exit_code}
-fi
-exit 1
-''')
-
-
-def sent(tmp_path):
-    return [json.loads(path.read_bytes()) for path in sorted((tmp_path / 'sent').iterdir())]
-
-
-def record_paths(out):
-    lines = [line for line in out.splitlines() if line.startswith('landing-record-file: ')]
-    return [Path(line.split(': ', 1)[1]) for line in lines]
-
-
-def landed(world, rc):
-    """Everything a landing does, whatever happened to the PR or its record."""
-    assert rc == 0 and git(world.origin, 'rev-parse', 'dev') == world.head
-    assert link(world.local) == link(world.remote) == world.head
-
-
 def branch_args(world, branch='work/agy/demo', **overrides):
     values = dict(
         pr=None, branch=branch, sha=world.head, match_head_commit=None,
