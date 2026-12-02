@@ -114,10 +114,16 @@ def test_placement_job_specs_match_what_the_exporters_derive():
             assert has_p3c_flag == expects_p3c, (kind, name, extra)
 
 
-def test_ernie55f_target_placement_is_opt_in_and_exact():
+def test_ernie55f_ordinary_and_target_candidate_placement_are_exact():
     publisher = _publisher()
-    for kind in ('all', 'v4'):
-        assert all('ernie55f' not in arg for _, _, extra in JOBS[kind] for arg in extra)
+    ordinary = {name: (exporter, args) for name, exporter, args in JOBS['all']}
+    args = ordinary['programs'][1]
+    assert 'ernie55f' in args[args.index('--geometry') + 1].split(',')
+    assert 'ernie55f' in args[args.index('--dense-trellis-families') + 1].split(',')
+    assert ordinary['exl3/exl3-ernie55f-k45-mul1'] == (
+        'package_exl3_aot.py', ['--geometry', 'ernie55f', '--bits', '4,5',
+        '--capacities', publisher.compare.EXL3_CAPACITIES, '--role', 'coordinator', '--codebook', 'mul1'])
+    assert all('ernie55f' not in arg for _, _, extra in JOBS['v4'] for arg in extra)
     assert publisher.export_jobs(ernie55f_target=True) == [
         ('programs', 'export_b12x_dsv4_aot.py', [
             '--geometry', 'ernie55f,dense_trellis_k6', '--max-context', '1048576',

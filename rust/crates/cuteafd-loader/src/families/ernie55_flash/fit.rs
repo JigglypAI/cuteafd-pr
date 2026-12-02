@@ -328,6 +328,18 @@ pub fn serving_topology(gpus: usize, sparks: usize) -> bool {
     matches!((gpus, sparks), (1, 2) | (2, 0))
 }
 
+/// Measured K8/FP8/bundled dSpark graph charge for the two qualified
+/// topologies only. The caller must also check the actual checkpoint and
+/// execution geometry, as FitRequest::graph_working_set does.
+pub(crate) fn measured_k8_graph_working_set(gpus: usize, sparks: usize)
+    -> Option<crate::placement::graph_reserve::WorkingSet> {
+    serving_topology(gpus, sparks).then_some(crate::placement::graph_reserve::WorkingSet {
+        w1: 84 << 20, step_growth: 14 << 20,
+        capture_growth: if gpus == 1 { 4 << 20 } else { 2 << 20 },
+    })
+}
+
+
 /// The common eager serving admission parameters, independent of CLI and
 /// scheduler. Graph and host calibration are mutually exclusive; host retention uses staged exact marks.
 #[derive(Debug, Clone, Copy)]
@@ -395,10 +407,7 @@ impl FitRequest {
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
             return None;
         }
-        Some(crate::placement::graph_reserve::WorkingSet {
-            w1: 84 << 20, step_growth: 14 << 20,
-            capture_growth: if gpus == 1 { 4 << 20 } else { 2 << 20 },
-        })
+        measured_k8_graph_working_set(gpus, self.spark_bytes.len())
     }
 
     fn validate_graph_reserve(&self, cfg: &Ernie55FlashConfig, view: CoreView) -> Result<()> {

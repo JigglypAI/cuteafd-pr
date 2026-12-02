@@ -16,7 +16,7 @@ fn family_of(name: &str) -> Option<GraphFamily> {
         "muse_spark" => Muse, "kimi_k3" => Kimi, "mimo_v2" => Mimo, "qwen3_5" => Qwen35, "step5" => Step5,
         "deepseek_v4" => V4, "deepseek_v41" => V41, "minimax_m3" => MiniMax, "glm5" => Glm5,
         "mistral_large4" => Ml4, "glm5_flash" => GlmFlash, "qwen4" => Qwen4, "hy4_flash" => Hy4Flash,
-        "hy4" => Hy4, "inkling2" => Inkling2, "inkling2_mini" => Inkling2Mini,
+        "hy4" => Hy4, "inkling2" => Inkling2, "inkling2_mini" => Inkling2Mini, "ernie55_flash" => Ernie55Flash,
         _ => return None,
     })
 }
@@ -28,7 +28,7 @@ fn model_family(model: &str) -> GraphFamily {
         ("minimax-m3", "minimax_m3"), ("glm-5.3-flash", "glm5_flash"), ("glm-5.3", "glm5"),
         ("mistral-large-4", "mistral_large4"), ("qwen3.8-flash-next", "qwen4"), ("qwen3.8-27b", "qwen3_5"),
         ("qwen3.5-", "qwen3_5"), ("hy4-flash", "hy4_flash"), ("hy4-", "hy4"), ("inkling-2-mini", "inkling2_mini"),
-        ("inkling-2-small", "inkling2")].into_iter()
+        ("inkling-2-small", "inkling2"), ("ernie-5.5-flash", "ernie55_flash")].into_iter()
         .find_map(|(prefix, family)| name.starts_with(prefix).then_some(family))
         .unwrap_or_else(|| panic!("example config MODEL_ID {model} has no graph family; add it here"));
     family_of(family).unwrap()
@@ -43,9 +43,14 @@ fn launchable() -> BTreeSet<(String, usize, bool)> {
         let family = cell["family"].as_str().unwrap();
         for (column, ranks) in [("1rtx", 1), ("2rtx", 2)] {
             if matches!(cell[column]["status"].as_str(), Some("current" | "pending")) {
-                // Matrix cells do not record Spark counts; cover both attachments.
-                out.insert((family.to_string(), ranks, true));
-                out.insert((family.to_string(), ranks, false));
+                // ERNIE qualifies exactly one attachment per coordinator rank
+                // count. Other matrix cells do not record Spark counts.
+                if family == "ernie55_flash" {
+                    out.insert((family.to_string(), ranks, ranks == 1));
+                } else {
+                    out.insert((family.to_string(), ranks, true));
+                    out.insert((family.to_string(), ranks, false));
+                }
             }
         }
     }
@@ -70,7 +75,7 @@ fn launchable() -> BTreeSet<(String, usize, bool)> {
 
 fn family_of_name(family: GraphFamily) -> &'static str {
     ["muse_spark", "kimi_k3", "mimo_v2", "qwen3_5", "step5", "deepseek_v4", "deepseek_v41", "minimax_m3", "glm5",
-        "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini"]
+        "mistral_large4", "glm5_flash", "qwen4", "hy4_flash", "hy4", "inkling2", "inkling2_mini", "ernie55_flash"]
         .into_iter().find(|name| family_of(name) == Some(family)).unwrap()
 }
 
@@ -80,6 +85,10 @@ fn every_launchable_family_rank_count_has_an_envelope_row() {
     assert!(launchable.len() > 20, "launch inventory unexpectedly small: {launchable:?}");
     for (name, ranks, sparks) in launchable {
         let family = family_of(&name).unwrap_or_else(|| panic!("matrix family {name} has no graph family"));
+        if family == GraphFamily::Ernie55Flash {
+            assert!(matches!((ranks, sparks), (1, true) | (2, false)),
+                "unmeasured ERNIE topology in deployment inventory: {ranks}x RTX (Sparks {sparks})");
+        }
         let row = ENVELOPES.iter().find(|(f, r, _)| *f == family && *r == ranks)
             .map(|(_, _, bytes)| *bytes)
             // Only Qwen 3.5 2x documents borrowing the 1x row.
@@ -159,6 +168,9 @@ fn measured_maxima() -> Vec<(GraphFamily, usize, Vec<u64>)> {
         let attention = if ranks == 1 { AttentionPlacement::Heads } else { AttentionPlacement::Context };
         let layout = crate::families::hy4::graph_reserve::Layout::resolve(ranks, if ranks == 1 { 4 } else { 6 }, attention);
         push(Hy4, (0..ranks).map(|rank| crate::families::hy4::graph_reserve::reserve_policy(layout, ranks, rank, true).unwrap().bytes).collect());
+        let sparks = if ranks == 1 { 2 } else { 0 };
+        let measured = crate::families::ernie55_flash::fit::measured_k8_graph_working_set(ranks, sparks).unwrap();
+        push(Ernie55Flash, vec![working(measured); ranks]);
         push(Inkling2, (0..ranks).map(|rank| crate::serving_capacity::inkling2_graphs::policy(rank, ranks, true).unwrap().bytes).collect());
     }
     for (gpus, attention, wire) in [(1, AttentionPlacement::Heads, None), (2, AttentionPlacement::Heads, None),

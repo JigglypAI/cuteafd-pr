@@ -1942,8 +1942,9 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
     assert {'exl3/exl3-glm-k45', 'exl3/exl3-glmf-k34', 'exl3/exl3-kimik3-k23',
             'exl3/exl3-step5-k46', 'exl3/exl3-muse-k45', 'exl3/exl3-ml4-k45',
             'exl3/exl3-qwen4-k45', 'exl3/exl3-hy4f-k45-mul1', 'exl3/exl3-hy4-k45-mul1',
+            'exl3/exl3-ernie55f-k45-mul1',
             'fp8/fp8-mimop', 'fp8/fp8-mimof'} <= names
-    for pkg in ('exl3/exl3-hy4f-k45-mul1', 'exl3/exl3-hy4-k45-mul1'):
+    for pkg in ('exl3/exl3-hy4f-k45-mul1', 'exl3/exl3-hy4-k45-mul1', 'exl3/exl3-ernie55f-k45-mul1'):
         job = next(extra for name, _, extra in jobs if name == pkg)
         assert job[job.index('--bits') + 1] == '4,5'
         assert job[job.index('--codebook') + 1] == 'mul1'
@@ -1967,9 +1968,9 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
     args = jobs[0][2]
     geometry = set(args[args.index('--geometry') + 1].split(','))
     assert {'flash', 'pro', 'glm', 'glmf', 'muse', 'ml4', 'hy4f', 'hy4f2', 'hy4', 'hy42', 'qwen35', 'qwen38',
-            'step5', 'kimik3', 'exlr8', 'exlr8_dense', 'dense_trellis_k6'} <= geometry
+            'step5', 'kimik3', 'exlr8', 'exlr8_dense', 'dense_trellis_k6', 'ernie55f'} <= geometry
     dense_fams = args[args.index('--dense-trellis-families') + 1].split(',')
-    assert 'hy4f' in dense_fams and 'hy4' in dense_fams
+    assert set(('hy4f', 'hy4', 'ernie55f')) <= set(dense_fams)
     assert args[args.index('--exlr8-role') + 1] == 'coordinator'
     assert len(names) == len(jobs)
 
@@ -1977,6 +1978,7 @@ def test_installed_placement_export_jobs_cover_live_native_families_and_packages
 @pytest.mark.parametrize('stem,package', [
     ('glm53-exl3-k4-mc', 'exl3/exl3-glm-k45'),
     ('step5-exl3-k4-mc', 'exl3/exl3-step5-k46'),
+    ('ernie55-flash-exl3-k4-mc', 'exl3/exl3-ernie55f-k45-mul1'),
 ])
 def test_mc_examples_keep_native_expert_placement_exports_live(monkeypatch, stem, package):
     publisher = compare_sm.load_file('test_mc_placement_jobs', ROOT / 'scripts/build/export-placement-inputs.py')
@@ -1989,7 +1991,7 @@ def test_mc_examples_keep_native_expert_placement_exports_live(monkeypatch, stem
     jobs = {name: (exporter, extra) for name, exporter, extra in publisher.export_jobs()}
     exporter, extra = jobs[package]
     assert exporter == 'package_exl3_aot.py'
-    assert extra[extra.index('--bits') + 1] == ('4,5' if stem.startswith('glm53') else '4,6')
+    assert extra[extra.index('--bits') + 1] == ('4,6' if stem.startswith('step5') else '4,5')
     assert extra[extra.index('--role') + 1] == 'coordinator'
 
 

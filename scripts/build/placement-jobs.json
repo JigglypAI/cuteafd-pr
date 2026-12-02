@@ -5,7 +5,7 @@
    "export_b12x_dsv4_aot.py",
    [
     "--geometry",
-    "flash,pro,flash2,pro2,glm,glm2,glmf,glmf2,mimo,mimo2,mimop,mimop2,mimof,mimof2,qwen4,qwen35,qwen38,step5,step52,kimik3,kimik31,muse,muse2,ml4,hy4f,hy4f2,hy4,hy42,dense_trellis_k6,kimi_split,expert_partial,expert_reply,glm_stage,glm2_stage,glmf_stage,glmf2_stage,exlr8,exlr8_dense,minimax,inkling2,inkling2_mini,native_experts",
+    "flash,pro,flash2,pro2,glm,glm2,glmf,glmf2,mimo,mimo2,mimop,mimop2,mimof,mimof2,qwen4,qwen35,qwen38,step5,step52,kimik3,kimik31,muse,muse2,ml4,hy4f,hy4f2,hy4,hy42,dense_trellis_k6,kimi_split,expert_partial,expert_reply,glm_stage,glm2_stage,glmf_stage,glmf2_stage,exlr8,exlr8_dense,minimax,inkling2,inkling2_mini,native_experts,ernie55f",
     "--max-context",
     "1048576",
     "--decode-rows",
@@ -16,7 +16,7 @@
     "on",
     "--p3c-k3-kv",
     "--dense-trellis-families",
-    "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4",
+    "kimik3,glm,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f",
     "--exlr8-family",
     "glm,glmf",
     "--exlr8-role",
@@ -35,6 +35,22 @@
     "1,16,80,256,1024,2048,2752,4096",
     "--role",
     "coordinator"
+   ]
+  ],
+  [
+   "exl3/exl3-ernie55f-k45-mul1",
+   "package_exl3_aot.py",
+   [
+    "--geometry",
+    "ernie55f",
+    "--bits",
+    "4,5",
+    "--capacities",
+    "1,16,80,256,1024,2048,2752,4096",
+    "--role",
+    "coordinator",
+    "--codebook",
+    "mul1"
    ]
   ],
   [

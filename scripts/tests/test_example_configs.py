@@ -1206,8 +1206,8 @@ def test_ernie_wip_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, s
         "RTX_GPUS": rtx, "SPARK_COUNT": sparks,
         "VISION": "off", "AUDIO": "off", "POOL_TOKENS": "auto",
         "HOST_CACHE_BYTES": "0", "GATEWAY": "off",
-        "COORDINATOR_DOCKER_INFERENCE": "cuteafd-coordinator-dev",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "cuteafd-spark-expert-dev",
+        "COORDINATOR_DOCKER_INFERENCE": keys(ROOT / "cuteafd.config")["COORDINATOR_DOCKER_INFERENCE"],
+        "SPARK_EXPERT_DOCKER_INFERENCE": keys(ROOT / "cuteafd.config")["SPARK_EXPERT_DOCKER_INFERENCE"],
     }
     if sparks == "2":
         for rank in range(2):

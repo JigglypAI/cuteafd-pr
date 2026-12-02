@@ -299,11 +299,10 @@ class SimCluster:
         return fake_gpus(self.gpus, total_mib=self.gpu_bytes >> 20)
 
 
-def seed_exl3_index(hf, model, revision="fixture", codebook="mcg"):
+def seed_exl3_index(hf, model, revision="fixture", codebook="mcg", stem="model.layers.1.mlp.experts.0.gate_proj"):
     root = Path(hf) / "hub" / ("models--" + model.replace("/", "--"))
     snapshot = root / "snapshots" / revision
     snapshot.mkdir(parents=True, exist_ok=True)
-    stem = "model.layers.1.mlp.experts.0.gate_proj"
     (snapshot / "model.safetensors.index.json").write_text(json.dumps({
         "weight_map": {
             f"{stem}.trellis": "model-00001-of-00001.safetensors",
@@ -354,12 +353,17 @@ def seed_checkpoint_metadata(hf):
             "num_hidden_layers": 78, "mlp_layer_types": ["dense"] + ["sparse"] * 77},
             "quantization_config": {"quant_method": "exl3"}},
     }
+    # The ERNIE build scope validates the published K4 metadata and native
+    # target-backbone tensor marker, not a model-name quantization guess.
+    repo = Path(__file__).resolve().parents[2]
+    aliases["wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"] = json.loads(
+        (repo / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
     checkpoints.update(copy.deepcopy(aliases))
     for name, config in checkpoints.items():
         config = copy.deepcopy(config)
         if "NVFP4" in name:
             config["quantization_config"] = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
-        if "EXL3" in name:
+        if "EXL3" in name and config.get("model_type") != "ernie5_5_moe":
             config["quantization_config"] = {"quant_method": "exl3"}
         if config.get("model_type") == "qwen3_5":
             wide = "3.8" in name
@@ -375,9 +379,13 @@ def seed_checkpoint_metadata(hf):
         (root / "refs").mkdir(exist_ok=True)
         (root / "refs/main").write_text("fixture")
         if "EXL3" in name or (config.get("quantization_config") or {}).get("quant_method") == "exl3":
-            codebook = "mul1" if (config.get("model_type") in ("hy_v4_flash", "hy_v4_vl") or "MUL1" in name) else "mcg"
-            seed_exl3_index(hf, name, revision="fixture", codebook=codebook)
-    repo = Path(__file__).resolve().parents[2]
+            ernie = config.get("model_type") == "ernie5_5_moe"
+            codebook = "mul1" if (config.get("model_type") in ("hy_v4_flash", "hy_v4_vl") or "MUL1" in name or ernie) else "mcg"
+            if ernie:
+                seed_exl3_index(hf, name, revision="fixture", codebook=codebook,
+                                stem="model.layers.1.block_sparse_moe.experts.0.w1")
+            else:
+                seed_exl3_index(hf, name, revision="fixture", codebook=codebook)
     for path in (repo / "examples/configs").glob("*.config"):
         values = dict(line.split("=", 1) for line in path.read_text().splitlines()
                       if line and not line.startswith("#") and "=" in line)
