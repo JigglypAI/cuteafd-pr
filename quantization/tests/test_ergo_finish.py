@@ -136,7 +136,8 @@ def test_lifecycle_retries_after_placement_before_cleanup(tmp_path, monkeypatch)
     monkeypatch.setattr(finish_job, 'ADOPTION_ROOT', adoption)
     placed_id = dict(repo_id=recipe.TARGET_REPO, revision='1'*40, manifest_sha256=transfer.manifest_digest({}))
     args = SimpleNamespace(root=root, adoption_root=adoption, snapshot=root/'source', remote_checkout=root/'remote',
-                           remote_root=root/'stage', token_file=root/'secret', producer_unit='test.service')
+                           remote_root=root/'stage', token_file=root/'secret', producer_unit='test.service',
+                           producer_identity=transfer.digest(identity))
     args.token_file.write_text('local mock credential\n')
     events = []
     monkeypatch.setattr(finish_job.socket, 'gethostname', lambda: 'maxq')
@@ -192,10 +193,10 @@ def test_lifecycle_retries_after_placement_before_cleanup(tmp_path, monkeypatch)
 
 
 def test_no_publication_after_failed_numerics(tmp_path, monkeypatch):
-    encoded(tmp_path)
+    identity = encoded(tmp_path)
     args = SimpleNamespace(root=tmp_path, adoption_root=finish.ADOPTION_ROOT, snapshot=tmp_path/'source',
                            remote_checkout=tmp_path/'remote',
-                           remote_root=tmp_path/'stage', producer_unit='test.service')
+                           remote_root=tmp_path/'stage', producer_unit='test.service', producer_identity=transfer.digest(identity))
     monkeypatch.setattr(finish_job.socket, 'gethostname', lambda: 'maxq')
     monkeypatch.setattr(finish_job, 'producer_state', lambda _: 'stopped')
     def fail(*args):

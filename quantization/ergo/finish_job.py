@@ -111,7 +111,11 @@ def lifecycle(args):
         raise ValueError('expected the Ergo task leaf under SparkNest import-sources')
     receipts = root / 'finish'
     output, publication, stage = (args.adoption_root / n for n in ('package', 'publication', 'hf-stage'))
+    if transfer.digest(load(root / 'identity.json')) != args.producer_identity:
+        raise ValueError('finish descriptor does not match the frozen production identity')
     wait(root, args.producer_unit)
+    if transfer.digest(load(root / 'identity.json')) != args.producer_identity:
+        raise ValueError('producer identity changed while awaiting completion')
     receipts.mkdir(mode=0o700, exist_ok=True)
     with (receipts / 'lifecycle.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -160,6 +164,7 @@ def main():
         p = sub.add_parser(action)
         add_paths(p)
         p.add_argument('--producer-unit', required=True)
+        p.add_argument('--producer-identity', required=True)
         p.add_argument('--token-file', type=Path)
         if action == 'launch':
             p.add_argument('--maxq-checkout', type=Path, required=True)
@@ -187,7 +192,8 @@ def main():
                    '--host', 'maxq', '--notify-master', '--workdir', str(args.maxq_checkout),
                    '--', 'env', 'CUDA_VISIBLE_DEVICES=', 'PYTHONDONTWRITEBYTECODE=1',
                    'PYTHONPATH=' + str(args.vendor_site) + ':' + str(args.maxq_checkout / 'quantization'),
-                   str(args.maxq_python), '-m', 'ergo.finish_job', 'run', '--producer-unit', args.producer_unit]
+                   str(args.maxq_python), '-m', 'ergo.finish_job', 'run', '--producer-unit', args.producer_unit,
+                   '--producer-identity', args.producer_identity]
         for key in ('root', 'snapshot', 'remote_root', 'remote_checkout', 'adoption_root', 'token_file'):
             value = getattr(args, key)
             if value is not None:
