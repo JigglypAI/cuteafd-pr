@@ -19,6 +19,7 @@ fi
 systemctl --user set-property --runtime "$unit" MemoryMax=80G MemorySwapMax=0
 exec "$root/venv/bin/python" -m ergo.run --snapshot "$snapshot" --reference "$root/reference" \
     --corpus "$root/run/corpus" --preflight "$root/run/native-forward-preflight.json" \
+    --down-qualification "$root/run/native121-normfit-v1/receipt.json" \
     --root "$root/run/production-stream-v2" --extension "$root/sm120-exl3/extension.json" \
     --remote-root /home/tj/Developer/cuteafd/peerswarm.state/caches/codex-ergo192-stage-stream-v2 \
     --remote-checkout "$repo" "$@"

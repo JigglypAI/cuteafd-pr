@@ -62,6 +62,9 @@ def frozen_identity(args):
             or gate["torch"] != torch.__version__ or gate["cuda"] != torch.version.cuda
             or gate["gpu"] != torch.cuda.get_device_name(0) or actual != expected or len(gate["checks"]) != 8):
         raise ValueError("production requires the exact official quant-toolchain forward qualification")
+    qualification = sha256_file(args.down_qualification)
+    if qualification != "008dac4899149896bbaae2fa77434bf07273b2d3e03acd7ca5505272ffd6f9da":
+        raise ValueError("Ergo native normalized down qualification receipt differs")
     fork = fork_identity(REPO)
     extension = read(args.extension)
     library = args.extension.parent / extension["library"]
@@ -77,6 +80,7 @@ def frozen_identity(args):
                         for s in ("calibration", "screening", "heldout")},
                 code=committed_files(REPO, *NUMERICAL_FILES), gptqmodel=fork, extension=extension,
                 reference=forward.REFERENCE_FILES, preflight_sha256=sha256_file(args.preflight),
+                down_qualification_sha256=qualification,
                 software=dict(torch=torch.__version__, cuda=torch.version.cuda, gpu=gate["gpu"]),
                 seed=787, sigma_reg=.025, codebook="mul1", codebook_multiplier=0x83DCD12D,
                 down_objective=dict(routed_calibration="native-route-gamma-times-inverse-native-rms",
@@ -402,7 +406,7 @@ class Wavefront:
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("snapshot", "reference", "corpus", "preflight", "root", "remote-root", "remote-checkout", "extension"):
+    for name in ("snapshot", "reference", "corpus", "preflight", "down-qualification", "root", "remote-root", "remote-checkout", "extension"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--diagnosis", type=Path)
     args = parser.parse_args()
