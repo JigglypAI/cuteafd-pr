@@ -72,9 +72,9 @@ impl ServeArgs {
         cuteafd_core::concurrency::validate("ernie55_flash", self.max_sequences as u64)?;
         let formats = KvFormats::resolve(&cuteafd_core::KvFormatSet { mla: Some(self.mla_kv_cache),
             draft: Some(self.draft_kv_cache), ..Default::default() })?;
-        // The present pin only physically qualifies FP8. #194 replaces this
-        // guard when its matched program roles and admission land.
-        ensure!(formats == KvFormats::DEFAULT, "ERNIE private serving on this pin requires FP8 KV");
+        // #194 owns the six selectable MLA record routes and fails closed
+        // on incompatible installed programs in the allocating fit. The
+        // bundled dSpark ring and HCA formats remain checkpoint-native.
         Ok(formats)
     }
 
@@ -293,6 +293,20 @@ mod tests {
     }
 
     #[test]
+    fn ernie_private_launch_preserves_selected_mla_format() -> Result<()> {
+        let cfg = cfg()?;
+        for format in ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"] {
+            let args = args(&["--split-device", "1", "--mla-kv-cache", format])?;
+            let (request, _) = args.request(&cfg, vec![96 << 30; 2], vec![], Default::default())?;
+            let expected = KvFormats::resolve(&cuteafd_core::KvFormatSet {
+                mla: Some(format.parse()?), ..Default::default()
+            })?;
+            assert_eq!(request.formats, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn ernie_private_launch_refuses_unqualified_settings_and_stays_planned() -> Result<()> {
         let cfg = cfg()?;
         for bad in [
@@ -303,7 +317,7 @@ mod tests {
             vec!["--split-device", "1", "--token-select", "host"],
             vec!["--split-device", "1", "--attention-placement", "heads"],
             vec!["--split-device", "1", "--draft-context-window", "64"],
-            vec!["--split-device", "1", "--mla-kv-cache", "bf16"],
+            vec!["--split-device", "1", "--draft-kv-cache", "bf16"],
             vec!["--split-device", "1", "--prefill-waves", "2"],
             vec!["--split-device", "1", "--prefill-rows", "256"],
         ] {
