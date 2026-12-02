@@ -371,7 +371,7 @@ impl FitRequest {
             ensure!(explicit == marks, "ERNIE explicit prefix slots {explicit} differ from the serving mark rule ({marks})");
         }
         self.prefix_mark_slots = usize::try_from(marks)?;
-        self.validate_host_retention()?;
+        self.validate_host_retention(cfg.routed_layers().len())?;
         self.device_sampling = Some(options.device_sampling);
         Ok(self)
     }
@@ -398,13 +398,17 @@ impl FitRequest {
         Ok(())
     }
 
-    fn validate_host_retention(&self) -> Result<()> {
+    fn validate_host_retention(&self, routed_layers: usize) -> Result<()> {
         if self.host_cache_enabled {
             ensure!(self.graph_reserve.is_empty(), "ERNIE private graph and retained host calibration cannot be combined");
             ensure!(self.pool.requested.is_some_and(|tokens| tokens >= 2 << 20),
                 "ERNIE private retained host qualification requires an explicit pool of at least 2 Mi tokens");
             ensure!(matches!(self.onboard, Onboard::Layers(_)),
                 "ERNIE private retained host qualification requires explicit RTX expert layers");
+            if self.gpu_bytes.len() == 2 {
+                ensure!(matches!(self.onboard, Onboard::Layers(n) if n == routed_layers),
+                    "ERNIE private retained host TP2 must explicitly keep all {routed_layers} routed layers");
+            }
             ensure!(self.prefix_mark_slots as u64 == cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS,
                 "ERNIE host retention requires the exact two staging marks");
         }
@@ -689,7 +693,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     -> Result<Fit> {
     let checkpoint = input.checkpoint();
     request.validate_graph_reserve()?;
-    request.validate_host_retention()?;
+    request.validate_host_retention(cfg.routed_layers().len())?;
     let gpus = request.gpu_bytes.len();
     let ranks = request.spark_bytes.len();
     ensure!(matches!(gpus, 1 | 2), "ERNIE 5.5 Flash needs one or two coordinator GPUs, not {gpus}");
@@ -1081,7 +1085,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         assert!(graph.clone().for_eager_serving(&cfg, EagerServing {
             host_cache_enabled: true, ..graph_opts }).is_err());
         assert!(FitRequest { host_cache_enabled: true, prefix_mark_slots: 2,
-            ..graph.clone() }.validate_host_retention().is_err());
+            ..graph.clone() }.validate_host_retention(cfg.routed_layers().len()).is_err());
         assert!(FitRequest { onboard: Onboard::Auto, ..graph.clone() }.for_eager_serving(&cfg, graph_opts).is_err());
         for bad in [vec![], vec![resolve(None, 0, false, 64 << 20, 0)?; gpus],
             vec![resolve(Some("0"), 0, false, 0, 0)?; gpus],
@@ -1100,6 +1104,10 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     assert!(admitted.host_cache_enabled);
     assert_eq!(admitted.prefix_mark_slots as u64, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
     assert!(FitRequest { onboard: Onboard::Auto, ..host.clone() }.for_eager_serving(&cfg, host_opts).is_err());
+    let pair = FitRequest { gpu_bytes: vec![100 << 30; 2], spark_bytes: vec![],
+        onboard: Onboard::Layers(cfg.routed_layers().len()), ..host.clone() };
+    assert!(pair.clone().for_eager_serving(&cfg, host_opts)?.host_cache_enabled);
+    assert!(FitRequest { onboard: Onboard::Layers(19), ..pair }.for_eager_serving(&cfg, host_opts).is_err());
     let mut small = host.clone();
     small.pool.requested = Some((2 << 20) - UNIT_TOKENS);
     assert!(small.for_eager_serving(&cfg, host_opts).is_err());

@@ -376,6 +376,7 @@ mod tests {
             vec!["--split-device", "1", "--host-cache-bytes", "1GiB", "--pool-tokens", "2097152"],
             vec!["--split-device", "1", "--host-cache-bytes", "1", "--pool-tokens", "2097152", "--rtx-expert-layers", "42"],
             vec!["--split-device", "1", "--decode-graphs", "true", "--host-cache-bytes", "1GiB", "--pool-tokens", "2097152", "--rtx-expert-layers", "42"],
+            vec!["--split-device", "1", "--host-cache-bytes", "1GiB", "--pool-tokens", "2097152", "--rtx-expert-layers", "19"],
             vec!["--split-device", "1", "--embedding-placement", "host"],
             vec!["--split-device", "1", "--token-select", "host"],
             vec!["--split-device", "1", "--attention-placement", "heads"],
