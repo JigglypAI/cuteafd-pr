@@ -61,7 +61,9 @@ pub fn expert_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&s
 pub fn expert_workspace_requests(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
     tp: usize, family: &str) -> Result<Vec<u64>> {
     ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX workspace geometry");
-    if catalog.exl3().is_some() { exl3_workspace(catalog, manifest, rows, tp) }
+    if catalog.exl3().is_some() {
+        Ok(exl3_workspace(catalog, manifest, rows, tp)?.into_iter().map(|(_, bytes)| bytes).collect())
+    }
     else { fp8_workspace(catalog, manifest, rows, tp, family) }
 }
 
@@ -103,14 +105,12 @@ pub fn fp8_workspace_requests(fp8: &crate::formats::fp8_experts::Fp8ExpertTensor
     Ok(requests)
 }
 
-/// The installed `exl3-<family>-k<tiers>/rtx-tp<tp>` arena at `rows`, plus the
-/// routed output (F32 for both whole and TP2 execution).
-fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
-    tp: usize) -> Result<Vec<u64>> {
+/// Resolve the exact rank package used for the workspace plan and the native loader.
+pub fn exl3_rank_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>,
+    tp: usize) -> Result<std::path::PathBuf> {
+    ensure!([1, 2].contains(&tp), "RTX EXL3 package topology");
     let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
-    let shape = catalog.routed_experts();
-    let geometry = shape.geometry()?;
-    let family = geometry.family().context("EXL3 routed geometry has no expert package family")?;
+    let family = catalog.routed_experts().geometry()?.family().context("EXL3 routed geometry has no expert package family")?;
     let stem = exl3.package_name(family);
     let lib = inventory::image_lib(manifest);
     let parent = manifest.unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")).parent()
@@ -123,18 +123,39 @@ fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::pa
             "{}",
             exl3.codebook().missing_package_detail(family, exl3.decoder_tiers(), &layout, &exl3_roots)
         ))?;
+    Ok(root.join(layout))
+}
+
+/// Physical workspace and F32 routed output of the selected RTX package.
+pub(crate) fn exl3_workspace(catalog: &crate::OfficialV41Catalog, manifest: Option<&std::path::Path>, rows: u64,
+    tp: usize) -> Result<Vec<(String, u64)>> {
+    ensure!([1, 2].contains(&tp) && (1..=4096).contains(&rows), "RTX EXL3 workspace geometry");
+    let exl3 = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?;
+    let shape = catalog.routed_experts();
+    let geometry = shape.geometry()?;
+    let root = exl3_rank_package(catalog, manifest, tp)?;
+    let bf16 = geometry == cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
     let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(usize::try_from(rows)?)?;
     let manifests = capacities.into_iter().map(|capacity| -> Result<serde_json::Value> {
         let value: serde_json::Value = serde_json::from_slice(&std::fs::read(
-            root.join(format!("rtx-tp{tp}/m{capacity}/v41_exl3.json")))?)?;
+            root.join(format!("m{capacity}/v41_exl3.json")))?)?;
         exl3.codebook().check_aot_manifest(&value)?;
         ensure!(value["hidden"].as_u64() == Some(shape.hidden as u64)
             && value["intermediate"].as_u64() == Some((shape.intermediate / tp) as u64)
-            && value["experts"].as_u64() == Some(shape.experts as u64), "{stem} package geometry mismatch");
+            && value["experts"].as_u64() == Some(shape.experts as u64), "{} package geometry mismatch", root.display());
+        if bf16 {
+            ensure!(value["capacity"].as_u64() == Some(u64::from(capacity))
+                && value.get("input_format").is_none_or(|v| v.as_str() == Some("bf16"))
+                && value["top_k"].as_u64() == Some(shape.topk as u64)
+                && value["activation"].as_str() == Some("situ")
+                && value["output_dtype"].as_str() == Some("fp32")
+                && value["bits"] == serde_json::json!(exl3.decoder_tiers()),
+                "{}/m{capacity} does not implement the selected ERNIE BF16/SiTU/FP32 decoder", root.display());
+        }
         Ok(value)
     }).collect::<Result<Vec<_>>>()?;
     let mut requests = crate::serving_capacity::Exl3WorkspaceLayout::from_manifests(
-        &manifests, true, Exl3Epilogue::Sum)?.owners.into_iter().map(|owner| owner.bytes).collect::<Vec<_>>();
-    requests.push(crate::serving_capacity::exl3_rtx_output_bytes(rows, shape.hidden as u64)?);
+        &manifests, !bf16, Exl3Epilogue::Sum)?.owners.into_iter().map(|owner| (owner.name, owner.bytes)).collect::<Vec<_>>();
+    requests.push(("output".into(), crate::serving_capacity::exl3_rtx_output_bytes(rows, shape.hidden as u64)?));
     Ok(requests)
 }

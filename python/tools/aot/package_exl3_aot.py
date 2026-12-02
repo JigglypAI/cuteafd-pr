@@ -103,7 +103,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             raise ValueError(f'EXL3 variant hidden size does not match the package geometry: {directory}')
         if manifest['geometry'] == 'ernie55f' and (
                 meta.get('activation') != 'situ' or meta.get('experts') != 512
-                or meta.get('top_k') != 10 or 4 not in meta['bits']):
+                or meta.get('top_k') != 10 or 4 not in meta['bits'] or meta.get('output_dtype') != 'fp32'):
             raise ValueError(f'ERNIE target EXL3 variant must preserve K4 SiTU and routing geometry: {directory}')
         for key in ('capacity', 'intermediate', 'experts', 'top_k', 'output_dtype', 'bits'):
             if meta[key] != variant[key]:
@@ -329,6 +329,7 @@ MUL1_ONLY_GEOMETRIES = frozenset({'hy4f', 'hy4', 'ernie55f'})
 # Geometries whose routed experts reply per-expert partials (per-expert output
 # norm): partial replies never merge waves (`Exl3Worker::segments_directory`).
 PARTIAL_REPLY_GEOMETRIES = frozenset({'muse'})
+FP32_REPLY_GEOMETRIES = frozenset({'ernie55f'})
 # SwiGLU clamp per geometry; None is the unclamped SwiGLU (b12x const-expr
 # elides the clamp). DeepSeek clamps at 10.
 SWIGLU_LIMITS = {'glm': None, 'qwen4': None, 'kimik3': None, 'step5': 7.0, 'muse': None, 'ml4': None, 'inkling2': None, 'ernie55f': None}
@@ -921,6 +922,7 @@ def shard_profiles(geometry: str, role: str) -> list[tuple]:
                 name = f'rtx-tp2-rank{rank}'
                 profiles.append((name, width, experts, topk, 'fp32', [name]))
         return profiles
+    output = 'fp32' if geometry in FP32_REPLY_GEOMETRIES else 'bf16'
     profiles = []
     # Every transport count with at least one whole rotation block per rank.
     # Qwen's five H128 blocks intentionally exclude TP6.
@@ -931,7 +933,7 @@ def shard_profiles(geometry: str, role: str) -> list[tuple]:
             width = (blocks // world + (rank < blocks % world)) * 128
             widths.setdefault(width, []).append(f'tp{world}-rank{rank}')
         for width, destinations in sorted(widths.items(), reverse=True):
-            profiles.append((f'tp{world}-width{width}', width, experts, topk, 'bf16', destinations))
+            profiles.append((f'tp{world}-width{width}', width, experts, topk, output, destinations))
     return profiles
 
 
@@ -959,9 +961,10 @@ def compact_profiles(geometry: str, profiles: list[tuple]) -> list[tuple]:
     """Own-maximum H128 pitch, shared by ranks of selected uneven worlds only."""
     _hidden, intermediate, experts, topk = GEOMETRIES[geometry]
     units = intermediate // 128
+    output = 'fp32' if geometry in FP32_REPLY_GEOMETRIES else 'bf16'
     worlds = sorted({int(entry[0].split('-')[0][2:]) for entry in profiles})
     return [(f'tp{world}-compact-width{((units + world - 1) // world) * 128}',
-             ((units + world - 1) // world) * 128, experts, topk, 'bf16',
+             ((units + world - 1) // world) * 128, experts, topk, output,
              [f'tp{world}-compact-rank{rank}' for rank in range(world)])
             for world in worlds if units % world]
 
@@ -1155,7 +1158,7 @@ def segment_export_options(geometry: str, role: str, width: int, *, compact: boo
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
     if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1':
         raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
-    if (geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES
+    if (geometry not in GEOMETRIES or geometry in PARTIAL_REPLY_GEOMETRIES or geometry in FP32_REPLY_GEOMETRIES
             or role != 'spark' or compact or GEOMETRIES[geometry][0] % 512
             or not any(warp_specialized(geometry, role, width, rows)
                        for rows in (256, 1024, 2048, 2752, 4096))):
@@ -1203,6 +1206,8 @@ def build(args: argparse.Namespace) -> None:
         raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
     hidden = GEOMETRIES[geometry][0]
     capacities = package_capacities(geometry, args.capacities)
+    if geometry in FP32_REPLY_GEOMETRIES and args.role == 'spark' and getattr(args, 'loopback', False):
+        raise ValueError('native ERNIE Spark packages require SM121')
     all_counts = getattr(args, 'all_spark_counts', False)
     if all_counts and args.role != 'spark':
         raise ValueError('--all-spark-counts requires a Spark role')

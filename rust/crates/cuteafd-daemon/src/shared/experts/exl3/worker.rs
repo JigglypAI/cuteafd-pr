@@ -116,6 +116,7 @@ pub(crate) struct Exl3Worker<'a> {
     worker_timing: Option<super::super::execution::timing::WorkerTiming<'a>>,
     executions: Vec<Exl3Execution<'a>>,
     row_policy: Exl3RowPolicy,
+    input_format: Exl3InputFormat,
     reduction_plan: Exl3ReductionPlan,
     capacity: usize,
     inputs: [DeviceAllocation<'a>; 3],
@@ -209,6 +210,15 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
     Ok(())
 }
 
+fn mapped_reply_fits(dtype: ExpertV2Dtype, device_response: bool, capacity: Option<usize>,
+    payload: usize) -> Result<bool> {
+    let required = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN.checked_add(payload).context("EXL3 reply size overflow")?;
+    let fits = device_response && capacity.is_some_and(|bytes| bytes >= required);
+    ensure!(fits || dtype != ExpertV2Dtype::F32,
+        "native FP32 reply requires a complete mapped send slot without checksum");
+    Ok(fits)
+}
+
 impl<'a> Exl3Worker<'a> {
     /// Serve flagged partial-reply requests with `epilogue` (resolved at startup).
     pub(crate) fn install_partial_epilogue(&mut self, epilogue: super::partial::PartialEpilogue<'a>) {
@@ -241,10 +251,28 @@ impl<'a> Exl3Worker<'a> {
         Ok(())
     }
 
-    /// FP8 E4M3 wire row: hidden values then hidden/32 UE8M0 K32 scales.
-    fn wire_row_bytes() -> usize {
+    /// All endpoints of an EXL3 owner use one input representation. A
+    /// BF16 endpoint loads BF16-input exports directly, not FP8 wire decoders.
+    pub(crate) fn input_format(model: Option<&cuteafd_transport::worker_selection::ModelAdmission>)
+        -> Result<Exl3InputFormat> {
+        use cuteafd_core::SparkIngress;
+        let Some(model) = model else { return Ok(Exl3InputFormat::Fp8K32); };
+        ensure!(!model.endpoints.is_empty(), "EXL3 needs a sealed input endpoint");
+        if model.endpoints.iter().all(|e| e.ingress == SparkIngress::Bf16) {
+            Ok(Exl3InputFormat::Bf16)
+        } else {
+            ensure!(model.endpoints.iter().all(|e| e.ingress == SparkIngress::Fp8K32),
+                "EXL3 endpoints must agree on BF16 or FP8 K32 ingress");
+            Ok(Exl3InputFormat::Fp8K32)
+        }
+    }
+
+    fn wire_row_bytes(format: Exl3InputFormat) -> usize {
         let hidden = cuteafd_core::expert_geometry().hidden as usize;
-        hidden + hidden / 32
+        match format {
+            Exl3InputFormat::Bf16 => hidden * 2,
+            Exl3InputFormat::Fp8K32 => hidden + hidden / 32,
+        }
     }
 
     fn topk() -> usize {
@@ -253,11 +281,16 @@ impl<'a> Exl3Worker<'a> {
 
     pub(crate) fn plan(directory: &Path, capacity: u32, schedule: Exl3Schedule,
         epilogue: Exl3Epilogue) -> Result<usize> {
+        Self::plan_for_input(directory, capacity, schedule, epilogue, Exl3InputFormat::Fp8K32)
+    }
+
+    pub(crate) fn plan_for_input(directory: &Path, capacity: u32, schedule: Exl3Schedule,
+        epilogue: Exl3Epilogue, format: Exl3InputFormat) -> Result<usize> {
         let directories: Vec<_> = Self::capacities(capacity)?.into_iter()
             .map(|c| schedule.directory(directory, c)).collect();
         Exl3ReductionPlan::new(&directories)?;
-        Exl3Workspace::plan(&directories, Exl3InputFormat::Fp8K32, epilogue)?
-            .checked_add(capacity as usize * (Self::wire_row_bytes() + Self::topk() * 8))
+        Exl3Workspace::plan(&directories, format, epilogue)?
+            .checked_add(capacity as usize * (Self::wire_row_bytes(format) + Self::topk() * 8))
             .context("EXL3 worker workspace budget overflow")
     }
 
@@ -304,18 +337,19 @@ impl<'a> Exl3Worker<'a> {
         schedule: Exl3Schedule,
         epilogue: Exl3Epilogue,
     ) -> Result<Self> {
-        Self::with_modules(library, weights, directory, capacity, available_bytes, schedule, epilogue, None)
+        Self::with_modules(library, weights, directory, capacity, available_bytes, schedule, epilogue, None, Exl3InputFormat::Fp8K32)
     }
 
     pub(crate) fn with_modules(
         library: &'a NativeLibrary, weights: Rc<Vec<Exl3Weights<'a>>>, directory: &Path,
         capacity: u32, available_bytes: usize, schedule: Exl3Schedule, epilogue: Exl3Epilogue,
         modules: Option<Vec<Exl3Modules<'a>>>,
+        input_format: Exl3InputFormat,
     ) -> Result<Self> {
         let first = weights.first().context("EXL3 worker has no layers")?;
         let layer_ids = Self::resident_layers(weights.iter().map(|weight| &weight.layout))?;
         let rank = first.layout.rank;
-        let budget = Self::plan(directory, capacity, schedule, epilogue)?;
+        let budget = Self::plan_for_input(directory, capacity, schedule, epilogue, input_format)?;
         ensure!(
             budget <= available_bytes,
             "EXL3 worker workspace exceeds device budget"
@@ -334,15 +368,15 @@ impl<'a> Exl3Worker<'a> {
             let module = match modules.as_mut() {
                 Some(modules) => modules.next().context("missing warmed EXL3 capacity")?,
                 // SAFETY: validated trusted packages on the current owner device.
-                None => unsafe { Exl3Modules::load(library, &schedule.directory(directory, c), Exl3InputFormat::Fp8K32)? },
+                None => unsafe { Exl3Modules::load(library, &schedule.directory(directory, c), input_format)? },
             };
             // SAFETY: this worker serializes all executions sharing the arena.
             let execution = unsafe {
                 Exl3Execution::with_modules(library, weights.clone(), module, epilogue, Some(arena.clone()))?
             };
             ensure!(
-                execution.capacity() == c as usize && execution.output_element_bytes() == 2,
-                "EXL3 Spark export must match planned capacity and BF16 response precision"
+                execution.capacity() == c as usize && execution.output_element_bytes() == if cuteafd_core::expert_geometry().fp32_combined_reply() { 4 } else { 2 },
+                "EXL3 Spark export must match planned capacity and admitted response precision"
             );
             executions.push(execution);
         }
@@ -355,7 +389,7 @@ impl<'a> Exl3Worker<'a> {
         let executor_id = cuteafd_transport::expert::SparkWorld::canonical(first.layout.world)?.topology().executor_id(rank)?;
         let route_dump = RouteDump::from_env(executor_id)?;
         let inputs = [
-            DeviceAllocation::new(library, capacity as usize * Self::wire_row_bytes(), crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/hidden"))?,
+            DeviceAllocation::new(library, capacity as usize * Self::wire_row_bytes(input_format), crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/hidden"))?,
             DeviceAllocation::new(library, capacity as usize * topk * 4, crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/routes"))?,
             DeviceAllocation::new(library, capacity as usize * topk * 4, crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/routes"))?,
         ];
@@ -387,6 +421,7 @@ impl<'a> Exl3Worker<'a> {
         };
         Ok(Self {
             row_policy,
+            input_format,
             reduction_plan,
             stream,
             timing,
@@ -405,8 +440,8 @@ impl<'a> Exl3Worker<'a> {
             deferred: false,
             pending: super::super::execution::timing::PendingUnits::new(library, 1)?,
             partial: None,
-            reply_fused: (epilogue == Exl3Epilogue::Sum).then(|| super::super::reply::Exl3Reply::load(library)).transpose()?,
-            segments_directory: Self::segments_directory(directory, epilogue),
+            reply_fused: (epilogue == Exl3Epilogue::Sum && !cuteafd_core::expert_geometry().fp32_combined_reply()).then(|| super::super::reply::Exl3Reply::load(library)).transpose()?,
+            segments_directory: Self::segments_directory_for_input(directory, epilogue, input_format),
             weights,
             waves: None,
             segments: None,
@@ -462,6 +497,13 @@ impl<'a> Exl3Worker<'a> {
             .filter(|path| path.join("v41_exl3.json").is_file())
     }
 
+    pub(crate) fn segments_directory_for_input(directory: &Path, epilogue: Exl3Epilogue,
+        format: Exl3InputFormat) -> Option<std::path::PathBuf> {
+        // Current row-addressed segment exports consume FP8 K32 wire rows.
+        // BF16 units use their own ordinary scalar-row package, never requantize.
+        if format == Exl3InputFormat::Bf16 { None } else { Self::segments_directory(directory, epilogue) }
+    }
+
     /// Device bytes a prefill owner's merged waves add (planner and worker
     /// share it): the row-addressed program's arena at the widest merged
     /// wave, the staged wire slices of every buffered unit, and the address
@@ -473,7 +515,7 @@ impl<'a> Exl3Worker<'a> {
         let arena = geometry.layout(rows).context("EXL3 merged rows exceed the segments program")?.1;
         let tables = super::super::execution::waves::WaveStaging::table_bytes(extent, Self::topk())
             .context("EXL3 wave table overflow")?;
-        Ok(usize::try_from(arena)? + staged as usize * Self::wire_row_bytes() + tables)
+        Ok(usize::try_from(arena)? + staged as usize * Self::wire_row_bytes(Exl3InputFormat::Fp8K32) + tables)
     }
 
     /// Allocate a prefill owner's merged-wave program and staging (after
@@ -487,7 +529,7 @@ impl<'a> Exl3Worker<'a> {
         // SAFETY: this worker serializes the segments program on its own stream.
         self.segments = Some(unsafe { Exl3Execution::with_segment_arena(self.library, self.weights.clone(),
             modules, rows as usize)? });
-        let row = Self::wire_row_bytes();
+        let row = Self::wire_row_bytes(Exl3InputFormat::Fp8K32);
         let plane = DeviceAllocation::new(self.library, staged as usize * row,
             crate::shared::memory::tag(crate::shared::memory::MemoryKind::Workspace, "experts/workspace/staged_units"))?;
         // EXL3 has no recipe floor: any prefill unit may join a wave.
@@ -614,6 +656,16 @@ impl<'a> Exl3Worker<'a> {
         Ok(())
     }
 
+    /// The two native reply planes and the two admitted compressed epilogues
+    /// are the only reply precisions EXL3 can write. Reject anything else
+    /// before staging or enqueueing device work.
+    fn validate_reply_dtype(dtype: ExpertV2Dtype) -> Result<()> {
+        ensure!(matches!(dtype, ExpertV2Dtype::Bf16 | ExpertV2Dtype::F32
+            | ExpertV2Dtype::Fp8E4m3Ue8m0K32 | ExpertV2Dtype::Nvfp4E2m1Fp8E4m3),
+            "unsupported EXL3 reply dtype {dtype:?}");
+        Ok(())
+    }
+
     fn execute(
         &mut self,
         request: &BackboneRequest<'_>,
@@ -631,7 +683,11 @@ impl<'a> Exl3Worker<'a> {
             request.rows() > 0 && request.rows() as usize <= self.capacity,
             "EXL3 request exceeds capacity"
         );
-        request.require_input_dtype(ExpertV2Dtype::Fp8E4m3Ue8m0K32 as u32)?;
+        request.require_input_dtype(match self.input_format {
+            Exl3InputFormat::Bf16 => ExpertV2Dtype::Bf16,
+            Exl3InputFormat::Fp8K32 => ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+        } as u32)?;
+        Self::validate_reply_dtype(request.output_dtype())?;
         if self.deferred {
             if let (Some(input), Some(output)) = (hidden_view, destination) {
                 if self.stage(request, input, output, executor_id)? { return Ok(()) }
@@ -722,7 +778,10 @@ impl<'a> Exl3Worker<'a> {
             unsafe { timing.record(0, self.stream.raw)?; }
         }
         let partial = request.partial_plan()?;
-        let compressed = partial.is_none() && request.output_dtype() != ExpertV2Dtype::Bf16;
+        let compressed = partial.is_none() && matches!(request.output_dtype(),
+            ExpertV2Dtype::Fp8E4m3Ue8m0K32 | ExpertV2Dtype::Nvfp4E2m1Fp8E4m3);
+        ensure!(request.output_dtype() != ExpertV2Dtype::F32 || destination.is_some(),
+            "native FP32 reply requires a mapped output");
         ensure!(!compressed || destination.is_some(), "compressed replies require a mapped response slot");
         let output = unsafe {
             match (destination, partial.as_ref()) {
@@ -835,7 +894,7 @@ impl<'a> Exl3Worker<'a> {
     ) -> Result<Option<ExpertProtocolV2DeviceResponseRef<'static>>> {
         let prefix = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
         let bytes = request.plane_bytes()?;
-        if !request.permits_device_response() || slot.bytes < prefix + bytes {
+        if !mapped_reply_fits(request.output_dtype(), request.permits_device_response(), Some(slot.bytes), bytes)? {
             return Ok(None);
         }
         ensure!(!slot.ptr.is_null(), "null EXL3 response slot");
@@ -854,15 +913,12 @@ impl<'a> Exl3Worker<'a> {
     pub(crate) unsafe fn execute_mapped_payload(&mut self, request: &BackboneRequest<'_>, executor_id: u64,
         exchange: &mut HostExpertExchange, mapped: cuteafd_transport::ProtocolV2RequestDevicePayload)
         -> Result<Option<ExpertProtocolV2DeviceResponseRef<'static>>> {
-        let Some(slot) = mapped.response_slot else { return Ok(None) };
-        let prefix = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN;
-        let bytes = request.plane_bytes()?;
-        if !request.permits_device_response() || slot.bytes < prefix + bytes { return Ok(None); }
-        // SAFETY: checked output extent stays inside the exclusively retained send frame.
-        let output = CuteafdDeviceBuffer { ptr: unsafe { slot.ptr.cast::<u8>().add(prefix).cast() }, bytes, ..slot };
-        let response = request.response_device(executor_id, output)?;
-        self.execute(request, executor_id, exchange, Some(output), Some(mapped.hidden_payload))?;
-        Ok(Some(response))
+        let Some(slot) = mapped.response_slot else {
+            mapped_reply_fits(request.output_dtype(), request.permits_device_response(), None, request.plane_bytes()?)?;
+            return Ok(None);
+        };
+        // SAFETY: transport retains the mapped request and reply through completion.
+        unsafe { self.execute_mapped_request(request, executor_id, exchange, slot, Some(mapped.hidden_payload)) }
     }
 
     pub(crate) fn execute_host_chunks<F>(
@@ -877,6 +933,7 @@ impl<'a> Exl3Worker<'a> {
     where
         F: FnMut(ExpertProtocolV2ResponseRef<'_>) -> Result<()>,
     {
+        ensure!(request.output_dtype() != ExpertV2Dtype::F32, "native FP32 replies require a mapped whole-plane response");
         ensure!(request.partial_plan()?.is_none(), "EXL3 per-expert partial replies require a mapped whole-plane response; host/debug-checksum fallback is unsupported");
         let chunk_rows = request.response_chunk_rows(max_frame_bytes)?;
         ensure!(

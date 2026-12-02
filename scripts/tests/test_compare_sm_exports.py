@@ -2182,8 +2182,9 @@ def test_opt_in_exl3_mul1_groups_stay_out_of_default_jobs_and_cover_all_geometri
                for _, exporter, args in opt_in)
 
     geometries = {args[args.index("--geometry") + 1] for _, _, args in opt_in}
-    assert geometries == {"dsv4p", "glm", "glmf", "qwen4", "kimik3", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4"}
-    assert {"exl3-compact-glmf-k34-mul1", "exl3-glmf-spark-mul1", "exl3-glm-k45-spark-mul1",
+    assert geometries == {"dsv4p", "glm", "glmf", "qwen4", "kimik3", "step5", "muse", "ml4", "inkling2", "hy4f", "hy4", "ernie55f"}
+    assert {"exl3-ernie55f-k45-mul1", "exl3-ernie55f-k45-spark-mul1", "exl3-compact-ernie55f-k45-mul1",
+            "exl3-compact-glmf-k34-mul1", "exl3-glmf-spark-mul1", "exl3-glm-k45-spark-mul1",
             "exl3-inkling2-k45-mul1", "exl3-inkling2-k45-spark-mul1",
             "exl3-hy4f-k45-spark-mul1", "exl3-hy4-k45-spark-mul1",
             "exl3-kimik3-k23-spark-mul1",

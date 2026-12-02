@@ -1167,7 +1167,7 @@ impl<'a> Engine<'a> {
                 Some(link) => {
                     let exchange = link.exchange()?;
                     ensure!(exchange.waves() == 1, "V4 decode bakes one return slot's planes into its graphs");
-                    Some(exchange.reduction(0))
+                    Some(exchange.reduction(0)?)
                 }
                 None if self.skip_routed || self.local_layers() == self.weights.layers.len() =>
                     None,

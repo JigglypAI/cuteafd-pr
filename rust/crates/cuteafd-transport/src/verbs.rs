@@ -4643,7 +4643,9 @@ pub(crate) fn verbs_host_expected_response_wire_bytes(request: &ExpertProtocolV2
             .context("verbs-host partial reply wire byte count overflow");
     }
     let hidden_dim = request.header.hidden_dim as usize;
-    let bf16_row_bytes = ExpertV2Dtype::Bf16.row_bytes(hidden_dim)?;
+    let reply_row_bytes = if cuteafd_core::expert_geometry().fp32_combined_reply() {
+        ExpertV2Dtype::F32.row_bytes(hidden_dim)?
+    } else { ExpertV2Dtype::Bf16.row_bytes(hidden_dim)? };
     let negotiated_row_bytes = if request.nvfp4_e2m1_fp8_e4m3_response_enabled() {
         ExpertV2Dtype::Nvfp4E2m1Fp8E4m3.row_bytes(hidden_dim)?
     } else if request.header.flags & crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32 != 0 {
@@ -4658,7 +4660,7 @@ pub(crate) fn verbs_host_expected_response_wire_bytes(request: &ExpertProtocolV2
     // any later completion slice.
     let output_row_bytes = negotiated_row_bytes
         .max(request.header.hidden_row_stride_bytes as usize)
-        .max(bf16_row_bytes);
+        .max(reply_row_bytes);
     let output_payload_bytes = (request.header.row_count as usize)
         .checked_mul(output_row_bytes)
         .context("verbs-host expected response payload byte count overflow")?;

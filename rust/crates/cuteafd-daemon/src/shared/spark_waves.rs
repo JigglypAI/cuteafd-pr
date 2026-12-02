@@ -95,7 +95,7 @@ use cuteafd_transport::{ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, Sta
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use crate::shared::memory::Tag;
 
@@ -160,6 +160,25 @@ impl ReplyReduction<'_> {
                 output, u32::try_from(rows)?, stream) }
         }
     }
+}
+
+/// The odd/even choice of the first output keeps each addition disjoint
+/// and leaves the final value in sum. The single-rank case preserves -0.
+fn sum_rank_planes<T: Copy>(mut planes: impl Iterator<Item = T>, ranks: usize, sum: T, scratch: T,
+    mut copy: impl FnMut(T, T) -> Result<()>, mut add: impl FnMut(T, T, T) -> Result<()>) -> Result<()> {
+    ensure!((1..=MAX_INTAKE_RANKS).contains(&ranks), "invalid FP32 plane count");
+    let mut previous = planes.next().context("Spark sum has no planes")?;
+    if ranks == 1 {
+        copy(sum, previous)?;
+    }
+    for rank in 1..ranks {
+        let plane = planes.next().context("Spark sum missing a rank")?;
+        let output = if (ranks - rank) % 2 == 1 { sum } else { scratch };
+        add(previous, plane, output)?;
+        previous = output;
+    }
+    ensure!(planes.next().is_none(), "Spark sum has surplus planes");
+    Ok(())
 }
 
 /// A wave handed to the worker; land it with [`Waves::land`], oldest first.
@@ -1214,13 +1233,14 @@ impl<'a> ExchangeStorage<'a> {
 fn combined_codec_enabled(_intake: &Intake, format: cuteafd_core::SparkReplyFormat) -> bool {
     (format != cuteafd_core::SparkReplyFormat::Bf16 || cuteafd_core::spark_reply::requested().can_compress())
         && !cuteafd_core::expert_geometry().partial_replies()
+        && !cuteafd_core::expert_geometry().fp32_combined_reply()
 }
 
 /// A link's persistent exchange: the engine side of the worker.
 pub(crate) struct Waves<'a> {
     library: &'a NativeLibrary,
     /// Dropped first: closing it ends the worker, joined in `Drop`.
-    jobs: Option<mpsc::Sender<Command>>,
+    jobs: Option<Arc<mpsc::Sender<Command>>>,
     worker: Option<std::thread::JoinHandle<(Box<dyn std::any::Any + Send>, Result<()>)>>,
     /// Also retained by SparkIntake until all consumer streams drained.
     _storage: std::rc::Rc<ExchangeStorage<'a>>,
@@ -1261,7 +1281,7 @@ fn native_initialize_before_waits(library: &NativeLibrary) -> Result<()> {
 impl<'a> Waves<'a> {
     /// Bounded, one-shot observation only; not called by send/land/reduce.
     pub(crate) fn worker_allocation_census(&self) -> cuteafd_transport::TransportAllocationCensus {
-        worker_census(self.jobs.as_ref(), Duration::from_secs(1))
+        worker_census(self.jobs.as_deref(), Duration::from_secs(1))
     }
 
     pub(crate) fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
@@ -1317,7 +1337,9 @@ impl<'a> Waves<'a> {
         tracing::info!(elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "native kernels loaded before Spark waits");
         library.peer_exchange_initialize()?;
-        warm_reducer(library, &intake)?;
+        if !cuteafd_core::expert_geometry().fp32_combined_reply() {
+            warm_reducer(library, &intake)?;
+        }
         let timeout = transport.timeout();
         let reply_format = intake.reply_format();
         ensure!(storage.reply_reduce.is_some() == combined_codec_enabled(&intake, reply_format),
@@ -1345,7 +1367,7 @@ impl<'a> Waves<'a> {
             let frames = native.frames();
             (Box::new((native.transport, frames)) as Box<dyn std::any::Any + Send>, result)
         })?;
-        Ok(Self { library, jobs: Some(jobs), worker: Some(worker), _storage: storage, words, arenas, arena_alias,
+        Ok(Self { library, jobs: Some(Arc::new(jobs)), worker: Some(worker), _storage: storage, words, arenas, arena_alias,
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
@@ -1553,15 +1575,38 @@ impl<'a> Waves<'a> {
     /// Opaque slot binding for a captured reduction. It exposes no BF16 view:
     /// the slot may carry packed wire bytes, decoded only inside the reduction.
     /// The owner must drain every graph using it before changing the slot cut.
-    pub(crate) fn reduction(&self, slot: usize) -> ReplyReduction<'a> {
+    pub(crate) fn reduction(&self, slot: usize) -> Result<ReplyReduction<'a>> {
+        ensure!(!cuteafd_core::expert_geometry().fp32_combined_reply(), "BF16 reducer cannot consume native FP32 planes");
         let mut planes = [std::ptr::null::<u16>(); MAX_INTAKE_RANKS];
         for (pointer, plane) in planes.iter_mut().zip(self.slot_planes(slot)) { *pointer = plane.ptr.cast(); }
-        ReplyReduction { planes, ranks: self.ranks as u32,
+        Ok(ReplyReduction { planes, ranks: self.ranks as u32,
             hidden: cuteafd_core::expert_geometry().hidden as usize, capacity: self.geometry.cut().rows,
             // Bind from immutable launch capability, not the last host-observed
             // wave: graph replays read each wave's device-visible mode word.
             fused: self._storage.reply_reduce.clone(),
-            mode: self.words.ptr(Counter::ReplyFormat(slot)) }
+            mode: self.words.ptr(Counter::ReplyFormat(slot)) })
+    }
+
+    /// Sum one landed FP32 rank plane per Spark in canonical rank order.
+    ///
+    /// # Safety
+    /// The ticket belongs to this link. Both distinct target buffers and
+    /// every intake plane remain live through the final queued consumption.
+    pub(crate) unsafe fn land_sum_f32(&mut self, ticket: WaveTicket, sum: CuteafdDeviceBuffer,
+        scratch: CuteafdDeviceBuffer, add: &cuteafd_ffi::F32Add<'_>, stream: *mut c_void) -> Result<()> {
+        let geometry = cuteafd_core::expert_geometry();
+        let (slot, rows) = (ticket.slot, ticket.rows);
+        ensure!(geometry.fp32_combined_reply() && ticket.payload_bytes == self.compact_payload(rows),
+            "invalid native FP32 Spark payload");
+        let count = rows.checked_mul(geometry.hidden as usize).context("Spark sum extent overflow")?;
+        let bytes = count.checked_mul(size_of::<f32>()).context("Spark sum byte extent overflow")?;
+        self.land(ticket, stream)?;
+        // SAFETY: the land precedes these reads on this same stream and the
+        // caller retains both disjoint output buffers through consumption.
+        sum_rank_planes(self.slot_planes(slot), self.ranks, sum, scratch,
+            |out, source| unsafe { self.library.copy_d2d_async(out, source, bytes, stream) },
+            |a, b, out| unsafe { add.launch(a, b, out, count, stream) })?;
+        self.consumed(slot, stream)
     }
 
     /// Byte addresses for Muse's separate partial-wire region tables, not a
@@ -1572,6 +1617,11 @@ impl<'a> Waves<'a> {
     }
 
     pub(crate) fn ranks(&self) -> usize { self.ranks }
+
+    /// A weak command channel cannot keep a terminal worker alive during join.
+    pub(crate) fn cancellation(&self) -> Result<std::sync::Weak<mpsc::Sender<Command>>> {
+        Ok(Arc::downgrade(self.jobs.as_ref().context("Spark exchange stopped")?))
+    }
 
     /// The counter words' base address (tests: diagnosis from the worker).
     #[cfg(test)]
@@ -1599,7 +1649,7 @@ impl<'a> Waves<'a> {
         stream: *mut c_void) -> Result<()> {
         // SAFETY: forwarded from this function's contract.
         unsafe {
-            self.reduction(slot).launch(self.library, shared, output, rows, stream)?;
+            self.reduction(slot)?.launch(self.library, shared, output, rows, stream)?;
         }
         self.consumed(slot, stream)
     }

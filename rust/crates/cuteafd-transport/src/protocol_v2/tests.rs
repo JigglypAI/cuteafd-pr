@@ -1963,3 +1963,19 @@ fn request_view_reads_and_validates_partial_regions() -> Result<()> {
     assert!(ExpertProtocolV2RequestView::parse(&stray).is_err());
     Ok(())
 }
+
+#[test]
+fn ernie_session_budgets_bf16_requests_and_indexed_f32_replies() -> Result<()> {
+    let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
+    for rows in [1, 1023, 1024, 2048, 2752, 4096] {
+        let shape = SparkSessionShape::for_geometry(rows, geometry, ExpertV2Dtype::Bf16)?;
+        let endpoint = cuteafd_core::SparkEndpoint { capacity: rows, ingress: cuteafd_core::SparkIngress::Bf16,
+            ring_depth: None, partial_reply_bytes: None };
+        assert_eq!(shape.hidden_row_stride_bytes, 4096);
+        assert_eq!(shape.response_wire_bytes, 96 + rows as usize * (8192 + 4));
+        assert_eq!(endpoint.wire_bytes(geometry), Some((shape.request_wire_bytes, shape.response_wire_bytes)));
+        assert!(SparkSessionShape::for_geometry(rows, geometry, ExpertV2Dtype::F32).is_err());
+        assert!(cuteafd_core::SparkEndpoint { partial_reply_bytes: Some(4), ..endpoint }.wire_bytes(geometry).is_none());
+    }
+    Ok(())
+}

@@ -118,7 +118,7 @@ impl<'a> GlmEngine<'a> {
                 (Some((transport, _)), None) => {
                     let waves = transport.exchange()?;
                     ensure!(waves.waves() == 1, "GLM decode graphs bake one return slot's planes");
-                    Some(waves.reduction(0))
+                    Some(waves.reduction(0)?)
                 }
                 (None, None) => None,
             };

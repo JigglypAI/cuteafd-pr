@@ -100,6 +100,34 @@ def flash_native_bf16_shapes():
             (4096, 2048), (4096, 1024), (2048, 4096), (1024, 4096)}
 
 
+def append_ernie55_native_projections(work):
+    """Share the coordinator BF16/block-FP8 ABIs with the selected core views."""
+    from export_b12x_dense_trellis_k6_aot import ERNIE55F_SHAPES
+    existing = {(family, suffix): i for i, (family, suffix, *_) in enumerate(work)}
+    for _, k, n, side in ERNIE55F_SHAPES:
+        output = "f32" if side == 2 else "bf16"
+        logical_n = 576 if n == 640 else n
+        suffix = f"k{k}_n{logical_n}" + ("_f32" if side == 2 else "")
+        key = ("draft_bf16", suffix)
+        if key not in existing:
+            existing[key] = len(work)
+            work.append((*key, "bf16_projection", {"max_rows": 4096},
+                         functools.partial(compile_draft_bf16_projection, k, logical_n, output)))
+        else:
+            # A shared draft-only entry may originally have a smaller
+            # row ceiling. ERNIE target units require the full 4096.
+            i = existing[key]
+            family, suffix, op, params, factory = work[i]
+            work[i] = (family, suffix, op, {**params, "max_rows": max(4096, params["max_rows"])}, factory)
+        for capacity in (64, 4096):
+            suffix = f"n{n}_k{k}_m{capacity}" + ("_f32" if side == 2 else "")
+            key = ("native_attention", suffix)
+            if key not in existing:
+                existing[key] = len(work)
+                work.append((*key, "attention_projection", {"max_rows": capacity},
+                             functools.partial(compile_native_attention_projection, n, k, capacity, output)))
+
+
 def native_attention_shapes():
     """Native core projection [N,K] shapes from the published tensor headers."""
     return {
@@ -3059,7 +3087,7 @@ def build_worklist(args, props):
         from export_b12x_p3d_k3 import programs as p3d_programs
         work += p3d_programs(p3d_geometries, args.decode_rows, args.prefill_rows)
     if "ernie55f" in geometries:
-        from export_b12x_ernie55_aot import programs as ernie55_programs
+        from export_b12x_ernie55_aot import mla_programs, programs as ernie55_programs
         extent = min(int(args.max_context), 1048576)
         rows = max(args.decode_rows, args.prefill_rows)
         if not 0 < rows <= 4096 or not 0 < extent <= 1048576:
@@ -3071,6 +3099,9 @@ def build_worklist(args, props):
         manifest["family_capacities"]["ernie55f"] = {"max_context": extent}
         work += [("ernie55f", *item) for item in ernie55_programs(
             rows, extent)]
+        work.extend(mla_programs(rows, extent))
+        if props.minor == 0:  # coordinator projections are SM120
+            append_ernie55_native_projections(work)
     return manifest, work
 
 

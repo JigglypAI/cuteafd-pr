@@ -534,6 +534,16 @@ def opt_in_jobs(scope="all"):
     result.append(("exl3-compact-hy4-k45-mul1", "package_exl3_aot.py",
                    ["--geometry", "hy4", "--capacities", EXL3_CAPACITIES,
                     "--bits", "4,5", "--compact-companions", "--codebook", "mul1"]))
+    result.append(("exl3-ernie55f-k45-mul1", "package_exl3_aot.py",
+                   ["--geometry", "ernie55f", "--capacities", EXL3_CAPACITIES,
+                    "--bits", "4,5", "--codebook", "mul1"]))
+    result.append(("exl3-ernie55f-k45-spark-mul1", "package_exl3_aot.py",
+                   ["--geometry", "ernie55f", "--capacities", EXL3_CAPACITIES,
+                    "--bits", "4,5", "--role", "spark", "--source-package-layouts",
+                    "--codebook", "mul1"]))
+    result.append(("exl3-compact-ernie55f-k45-mul1", "package_exl3_aot.py",
+                   ["--geometry", "ernie55f", "--capacities", EXL3_CAPACITIES,
+                    "--bits", "4,5", "--compact-companions", "--codebook", "mul1"]))
     return result
 
 

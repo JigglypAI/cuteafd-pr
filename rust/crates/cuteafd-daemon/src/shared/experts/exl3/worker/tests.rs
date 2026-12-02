@@ -377,3 +377,27 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     eprintln!("EXL3 merged waves with expert timing: {} spans for 5 singletons + 6 waves", samples.len());
     Ok(())
 }
+
+#[test]
+fn native_fp32_worker_requires_the_complete_mapped_frame() {
+    let payload = 8192 * 4096;
+    let frame = EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN + payload;
+    assert!(mapped_reply_fits(ExpertV2Dtype::F32, true, Some(frame), payload).unwrap());
+    for (device, capacity) in [(true, None), (true, Some(frame - 1)), (false, Some(frame))] {
+        assert!(mapped_reply_fits(ExpertV2Dtype::F32, device, capacity, payload).is_err());
+        assert!(!mapped_reply_fits(ExpertV2Dtype::Bf16, device, capacity, payload).unwrap());
+    }
+    assert!(mapped_reply_fits(ExpertV2Dtype::F32, true, Some(usize::MAX), usize::MAX).is_err());
+}
+
+#[test]
+fn exl3_worker_reply_dtype_matches_native_or_compressed_plane() -> Result<()> {
+    use cuteafd_transport::ExpertV2Dtype::*;
+    for dtype in [Bf16, F32, Fp8E4m3Ue8m0K32, Nvfp4E2m1Fp8E4m3] {
+        Exl3Worker::validate_reply_dtype(dtype)?;
+    }
+    for dtype in [F16, Fp8Debug, Fp8E4m3RowScaled, Nvfp4E2m1E4m3K16Amax] {
+        assert!(Exl3Worker::validate_reply_dtype(dtype).is_err(), "{dtype:?}");
+    }
+    Ok(())
+}

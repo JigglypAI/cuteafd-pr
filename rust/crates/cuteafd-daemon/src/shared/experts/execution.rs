@@ -790,7 +790,7 @@ impl HostExpertExchange {
         ensure!((1..=4096).contains(&capacity), "unsupported native host exchange capacity");
         let geometry = cuteafd_core::expert_geometry();
         let routes = capacity as usize * geometry.topk as usize;
-        let row_bytes = geometry.hidden as usize * 2;
+        let row_bytes = geometry.reply_row_bytes().context("Spark reply row overflow")?;
         routes.checked_mul(8)
             .and_then(|routes| routes.checked_add(capacity as usize * row_bytes))
             .context("native host exchange size overflow")

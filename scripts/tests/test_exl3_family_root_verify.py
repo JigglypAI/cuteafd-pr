@@ -253,7 +253,7 @@ def test_segments_follow_shipping_spark_layouts_and_native_ingress(geometry):
     codebook = 'mul1' if geometry in tool.MUL1_ONLY_GEOMETRIES else 'mcg'
     for profile, width, *_ in tool.build_profiles('spark', geometry):
         options = tool.segment_export_options(geometry, 'spark', width, codebook=codebook)
-        if geometry in tool.PARTIAL_REPLY_GEOMETRIES:
+        if geometry in tool.PARTIAL_REPLY_GEOMETRIES or geometry == 'ernie55f':
             assert options is None
             continue
         assert options['row_addresses'] and options['warp_specialized']
@@ -462,3 +462,12 @@ def test_mul1_fails_early_on_older_sparkinfer_pin_while_default_mcg_is_unaffecte
         for added in set(sys.modules) - before_modules:
             sys.modules.pop(added, None)
 
+
+def test_ernie_spark_profiles_return_native_fp32():
+    tool = load_tool()
+    ordinary = tool.shard_profiles('ernie55f', 'spark')
+    compact = tool.compact_profiles('ernie55f', ordinary)
+    assert ordinary and compact
+    for _, width, _, _, dtype, _ in ordinary + compact:
+        assert dtype == 'fp32'
+        assert tool.segment_export_options('ernie55f', 'spark', width, codebook='mul1') is None

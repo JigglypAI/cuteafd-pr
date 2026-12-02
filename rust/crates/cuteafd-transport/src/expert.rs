@@ -36,6 +36,10 @@ fn validate_frame_budget(capacity: u32, max_frame_bytes: usize) -> Result<()> {
         crate::EXPERT_PROTOCOL_V2_ROW_DESCRIPTOR_LEN,
         geometry.topk as usize * crate::EXPERT_PROTOCOL_V2_ROUTE_ENTRY_LEN)
         .context("native frame prefix overflow")? + geometry.hidden as usize * 2;
+    let minimum = if geometry.fp32_combined_reply() {
+        let (incoming, reply) = geometry.compact_wire_bytes(capacity, true).context("native FP32 frame geometry")?;
+        minimum.max(incoming).max(reply)
+    } else { minimum };
     let maximum = native_frame_budget(geometry, capacity)?;
     ensure!((minimum..=maximum).contains(&max_frame_bytes),
         "invalid native frame budget {max_frame_bytes}: expected {minimum}..={maximum} for capacity {capacity}");
@@ -73,7 +77,8 @@ const REPLY_FLAGS: u32 = EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16
     | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES | COMPRESSED_REPLY_FLAGS;
 
 fn combined_output_dtype(flags: u32) -> ExpertV2Dtype {
-    if flags & crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3 != 0 {
+    if cuteafd_core::expert_geometry().fp32_combined_reply() { ExpertV2Dtype::F32 }
+    else if flags & crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3 != 0 {
         ExpertV2Dtype::Nvfp4E2m1Fp8E4m3
     } else if flags & crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32 != 0 {
         ExpertV2Dtype::Fp8E4m3Ue8m0K32
@@ -146,22 +151,32 @@ fn validate_canonical_body(
     Ok(())
 }
 
+fn validate_reply_agreement(geometry: cuteafd_core::ExpertGeometry, ingress: ExpertV2Dtype, flags: u32) -> Result<()> {
+    let response = flags & (EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16
+        | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES);
+    ensure!(matches!(response, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16
+        | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES),
+        "native request requires exactly one compact BF16 or per-expert partial response agreement");
+    ensure!(flags & !(EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM | response | COMPRESSED_REPLY_FLAGS) == 0,
+        "native complete batches cannot use legacy reduction/compression or stream flags");
+    ensure!(geometry.partial_replies()
+        == (response == crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES),
+        "native response agreement differs from the worker geometry");
+    if geometry.fp32_combined_reply() {
+        ensure!(ingress == ExpertV2Dtype::Bf16 && flags &
+            (COMPRESSED_REPLY_FLAGS | EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM) == 0,
+            "native FP32 replies require BF16 ingress and a whole uncompressed mapped response");
+    }
+    Ok(())
+}
+
 fn validate_canonical(
     header: &crate::ExpertProtocolV2RequestHeader,
     max_rows: u32,
     row_at: impl Fn(usize) -> Result<crate::ExpertProtocolV2RowDescriptor>,
     route_at: impl FnMut(usize) -> Result<crate::ExpertProtocolV2RouteEntry>,
 ) -> Result<()> {
-    let response = header.flags & (EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16
-        | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES);
-    ensure!(matches!(response, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16
-        | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES),
-        "native request requires exactly one compact BF16 or per-expert partial response agreement");
-    ensure!(header.flags & !(EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM | response | COMPRESSED_REPLY_FLAGS) == 0,
-        "native complete batches cannot use legacy reduction/compression or stream flags");
-    ensure!(cuteafd_core::expert_geometry().partial_replies()
-        == (response == crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES),
-        "native response agreement differs from the worker geometry");
+    validate_reply_agreement(cuteafd_core::expert_geometry(), header.hidden_dtype, header.flags)?;
     validate_canonical_body(header, max_rows, row_at, route_at)
 }
 
@@ -497,6 +512,21 @@ pub(crate) fn test_request(rows: u32) -> crate::ExpertProtocolV2Request { tests:
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ernie_rejects_compression_regions_checksum_and_non_bf16_ingress() {
+        let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
+        let native = EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+        assert!(validate_reply_agreement(geometry, ExpertV2Dtype::Bf16, native).is_ok());
+        for flags in [crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES, EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM,
+            crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32,
+            crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3] {
+            assert!(validate_reply_agreement(geometry, ExpertV2Dtype::Bf16, native | flags).is_err());
+        }
+        for ingress in [ExpertV2Dtype::F32, ExpertV2Dtype::Fp8E4m3Ue8m0K32] {
+            assert!(validate_reply_agreement(geometry, ingress, native).is_err());
+        }
+    }
     use super::*;
     use crate::{
         EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32, ExpertProtocolV2Request,
@@ -826,7 +856,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         const CHILD: &str = "CUTEAFD_TEST_RESPONSE_CONTRACT";
         let Ok(family) = std::env::var(CHILD) else {
-            for family in ["v41", "glm", "muse"] {
+            for family in ["v41", "glm", "muse", "ernie"] {
                 let output = std::process::Command::new(std::env::current_exe()?)
                     .args(["--exact", "expert::tests::declared_response_contracts_and_compact_wire_bytes", "--nocapture"])
                     .env(CHILD, family).output()?;
@@ -835,6 +865,7 @@ mod tests {
             return Ok(());
         };
         let geometry = match family.as_str() {
+            "ernie" => cuteafd_core::ExpertGeometry::ERNIE55_FLASH,
             "muse" => cuteafd_core::ExpertGeometry::MUSE_SPARK,
             "glm" => cuteafd_core::ExpertGeometry::GLM5,
             _ => cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
@@ -850,6 +881,36 @@ mod tests {
                     row_index: r / geometry.topk, expert_id: r % geometry.topk, gate_weight: 0.125 }).collect(),
                 vec![0x5a; rows as usize * dtype.row_bytes(geometry.hidden as usize)?])
         };
+        if geometry.fp32_combined_reply() {
+            let mut owned = make(ExpertV2Dtype::Bf16)?;
+            owned.header.flags = EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            let frame = owned.encode()?;
+            let request = BackboneRequest::parse(&frame, 2)?;
+            assert_eq!(request.output_dtype(), ExpertV2Dtype::F32);
+            assert_eq!(request.output_row_bytes()?, 8192);
+            let payload = (-0.0f32).to_ne_bytes().repeat(request.plane_bytes()? / 4);
+            for ranks in 1..=8 {
+                let ids = (1..=ranks).collect::<Vec<u64>>();
+                let mut planes = V41Tp4Planes::new_ranks(&request, &ids)?;
+                let replies = ids.iter().map(|&id| request.response(id, &payload)?.to_owned()?.encode()).collect::<Result<Vec<_>>>()?;
+                for (rank, reply) in replies.iter().enumerate().rev() {
+                    assert_eq!(planes.insert(reply)?, rank);
+                    assert!(planes.insert(reply).is_err());
+                }
+                assert!(planes.complete());
+            }
+            let mut wrong = request.response(1, &payload)?.to_owned()?;
+            wrong.header.request_id += 1;
+            let stale = wrong.encode()?;
+            assert!(V41Tp4Planes::new_ranks(&request, &[1])?.insert(&stale).is_err());
+            wrong.header.request_id -= 1;
+            wrong.header.output_dtype = ExpertV2Dtype::Bf16;
+            let wrong_dtype = wrong.encode()?;
+            assert!(V41Tp4Planes::new_ranks(&request, &[1])?.insert(&wrong_dtype).is_err());
+            assert!(request.response(1, &payload[..payload.len() - 4]).is_err());
+            assert!(BackboneRequest::validate_owned(&owned.with_debug_checksum(), 2).is_err());
+            return Ok(());
+        }
         if family != "muse" {
             // Frozen revision-5 bytes before response admission changed: both
             // compact families retain BF16 and K32 ingress byte for byte.

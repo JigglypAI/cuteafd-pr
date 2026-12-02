@@ -105,7 +105,7 @@ impl<'a> Exl3Tp2Weights<'a> {
     /// from it select packages, workspace and output at `max_rows`.
     pub(crate) fn with_max_rows(&self, max_rows: usize) -> Result<Self> {
         let workspace_bytes = Exl3Tp2::workspace_bytes_for_selection(&self.package, self.geometry.hidden as usize,
-            max_rows, self.row_policy, self.selection)?;
+            max_rows, self.row_policy, self.selection, Exl3Tp2::input_format_for(self.geometry))?;
         Ok(Self { max_rows, workspace_bytes, ..self.clone() })
     }
     pub(crate) fn execution_with_modules(&self, modules: Option<Vec<Exl3Modules<'a>>>) -> Result<Exl3Tp2<'a>> {
@@ -254,7 +254,14 @@ fn validate_shard_package(package: &Path, rows: usize, policy: Exl3RowPolicy,
 impl<'a> Exl3Tp2<'a> {
     /// Preserve the native/V4.1 input quantization; missing manifest input_format
     /// means the package reconstructs BF16 from these FP8 K32 wire rows.
-    pub(crate) const INPUT_FORMAT: Exl3InputFormat = Exl3InputFormat::Fp8K32;
+    pub(crate) fn input_format_for(geometry: ExpertGeometry) -> Exl3InputFormat {
+        if geometry == ExpertGeometry::ERNIE55_FLASH {
+            // Target latent projection is BF16, and the routed sum must remain FP32.
+            Exl3InputFormat::Bf16
+        } else {
+            Exl3InputFormat::Fp8K32
+        }
+    }
     /// Shared max-sized scratch plus each unique capacity's private state/LUT
     /// and wire reconstruction, then one FP32 `[max_rows, hidden]` output.
     pub(crate) fn workspace_bytes_for(
@@ -277,6 +284,7 @@ impl<'a> Exl3Tp2<'a> {
             max_rows,
             row_policy,
             RtxSelectionPolicy::CanonicalDecode,
+            Self::input_format_for(expert_geometry()),
         )
     }
 
@@ -286,13 +294,14 @@ impl<'a> Exl3Tp2<'a> {
         max_rows: usize,
         row_policy: Exl3RowPolicy,
         selection: RtxSelectionPolicy,
+        format: Exl3InputFormat,
     ) -> Result<usize> {
-        let sizes = Self::allocation_sizes_for_selection(package, hidden, max_rows, row_policy, selection)?;
+        let sizes = Self::allocation_sizes_for_selection(package, hidden, max_rows, row_policy, selection, format)?;
         sizes[0].checked_add(sizes[1]).context("EXL3 TP2 workspace overflow")
     }
 
     pub(crate) fn allocation_sizes_for_selection(package: &Path, hidden: usize, max_rows: usize,
-        row_policy: Exl3RowPolicy, selection: RtxSelectionPolicy) -> Result<[usize; 2]> {
+        row_policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat) -> Result<[usize; 2]> {
         let paths = selected_directories(package, max_rows, row_policy, selection)?;
         for path in &paths {
             let metadata = path.join("v41_exl3.json");
@@ -313,7 +322,7 @@ impl<'a> Exl3Tp2<'a> {
         if selection == RtxSelectionPolicy::CanonicalDecode {
             Exl3ReductionPlan::new(&paths)?;
         }
-        Ok([Exl3Workspace::plan(&paths, Self::INPUT_FORMAT, Exl3Epilogue::Sum)?,
+        Ok([Exl3Workspace::plan(&paths, format, Exl3Epilogue::Sum)?,
             usize::try_from(cuteafd_loader::serving_capacity::exl3_rtx_output_bytes(
                 max_rows as u64, hidden as u64)?)?])
     }
@@ -441,6 +450,7 @@ impl<'a> Exl3Tp2<'a> {
                 max_rows,
                 row_policy,
                 selection,
+                Self::input_format_for(geometry),
             )?,
             Self::workspace_bytes_for_selection(
                 packages[1],
@@ -448,6 +458,7 @@ impl<'a> Exl3Tp2<'a> {
                 max_rows,
                 row_policy,
                 selection,
+                Self::input_format_for(geometry),
             )?,
         ];
         let mut remaining = [0; 2];
@@ -569,14 +580,14 @@ impl<'a> Exl3Tp2<'a> {
         let policy = Exl3RowPolicy::for_geometry(geometry);
         ensure!(geometry.intermediate % 2 == 0, "EXL3 TP2 intermediate is odd");
         validate_shard_package(package, rows, policy, selection, geometry, u64::from(geometry.intermediate / 2))?;
-        Self::preload_selected_modules(device, package, rows, policy, selection)
+        Self::preload_selected_modules(device, package, rows, policy, selection, Self::input_format_for(geometry))
     }
 
     fn preload_selected_modules(device: Device<'a>, package: &Path, rows: usize,
-        policy: Exl3RowPolicy, selection: RtxSelectionPolicy) -> Result<Vec<Exl3Modules<'a>>> {
+        policy: Exl3RowPolicy, selection: RtxSelectionPolicy, format: Exl3InputFormat) -> Result<Vec<Exl3Modules<'a>>> {
         device.run(|| selected_directories(package, rows, policy, selection)?.iter().map(|path| {
             // SAFETY: sealed modules remain retained until their execution owners retire.
-            unsafe { Exl3Modules::load(device.library, path, Self::INPUT_FORMAT) }
+            unsafe { Exl3Modules::load(device.library, path, format) }
         }).collect())
     }
 
@@ -585,7 +596,7 @@ impl<'a> Exl3Tp2<'a> {
         -> Result<Vec<Exl3Modules<'a>>> {
         let policy = Exl3RowPolicy::for_geometry(geometry);
         validate_whole_package(package, rows, policy, selection, geometry)?;
-        Self::preload_selected_modules(device, package, rows, policy, selection)
+        Self::preload_selected_modules(device, package, rows, policy, selection, Self::input_format_for(geometry))
     }
 
     pub(crate) fn whole_workspace_bytes(package: &Path, max_rows: usize,
@@ -593,7 +604,7 @@ impl<'a> Exl3Tp2<'a> {
         let policy = Exl3RowPolicy::for_geometry(geometry);
         validate_whole_package(package, max_rows, policy, selection, geometry)?;
         Self::workspace_bytes_for_selection(package, geometry.hidden as usize,
-            max_rows, policy, selection)
+            max_rows, policy, selection, Self::input_format_for(geometry))
     }
 
     /// Named physical requests for callers which reconcile each allocation.
@@ -605,27 +616,12 @@ impl<'a> Exl3Tp2<'a> {
         let manifests = directories.iter().map(|path| -> Result<serde_json::Value> {
             Ok(serde_json::from_slice(&crate::shared::experts::exl3::read_export_manifest_bytes(path, None)?)?)
         }).collect::<Result<Vec<_>>>()?;
-        let physical = Exl3WorkspaceLayout::from_manifests(&manifests, true, Exl3Epilogue::Sum)?;
+        let physical = Exl3WorkspaceLayout::from_manifests(&manifests, Self::input_format_for(geometry) == Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?;
         let capacities = selected_capacities(rows, policy, selection)?;
-        let mut next_storage = vec![0usize; capacities.len()];
-        let mut out = Vec::new();
-        for owner in physical.owners {
-            let name = if let Some(shared) = owner.name.strip_prefix("shared.") {
-                format!("execution.0.shared.{shared}.backing")
-            } else {
-                let (rows, kind) = owner.name.strip_prefix("capacity.").and_then(|n| n.split_once('.'))
-                    .context("EXL3 private allocation lacks capacity identity")?;
-                let index = capacities.iter().position(|&value| Some(value) == rows.parse().ok())
-                    .context("EXL3 private allocation capacity not selected")?;
-                if kind == "wire" { format!("execution.{index}.wire") }
-                else {
-                    let storage = next_storage[index];
-                    next_storage[index] += 1;
-                    format!("execution.{index}.storage.{storage}")
-                }
-            };
-            out.push((name, usize::try_from(owner.bytes)?));
-        }
+        let mut out = Exl3WorkspaceLayout::rtx_receipts(
+            physical.owners.iter().map(|owner| (owner.name.as_str(), owner.bytes)), &capacities)?
+            .into_iter().map(|(name, bytes)| Ok((name, usize::try_from(bytes)?)))
+            .collect::<Result<Vec<_>>>()?;
         out.push(("output".into(), output_bytes(geometry, rows)?));
         ensure!(out.iter().map(|(_, bytes)| bytes).sum::<usize>() ==
             Self::whole_workspace_bytes(package, rows, geometry, selection)?, "EXL3 named workspace total differs");
@@ -662,7 +658,7 @@ impl<'a> Exl3Tp2<'a> {
         let geometry = expert_geometry();
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
         let workspace_bytes = Self::workspace_bytes_for_selection(package,
-            geometry.hidden as usize, max_rows, row_policy, selection)?;
+            geometry.hidden as usize, max_rows, row_policy, selection, Self::input_format_for(geometry))?;
         validate_whole_package(package, max_rows, row_policy, selection, geometry)?;
         let plans = layers.iter().map(|&layer| Exl3Weights::plan(catalog,
             ExpertLayer::BackboneFull { layer })).collect::<Result<Vec<_>>>()?;
@@ -726,7 +722,7 @@ impl<'a> Exl3Tp2<'a> {
                 Some(modules) => modules,
                 None => paths.iter().map(|path| {
                     // SAFETY: these are the same trusted pinned packages used for binding.
-                    unsafe { Exl3Modules::load(self.device.library, path, Self::INPUT_FORMAT) }
+                    unsafe { Exl3Modules::load(self.device.library, path, Self::input_format_for(self.geometry)) }
                 }).collect::<Result<Vec<_>>>()?,
             };
             ensure!(modules.len() == paths.len(), "EXL3 TP2 preload capacity count differs");
@@ -852,6 +848,7 @@ impl Exl3Tp2<'_> {
     pub(crate) unsafe fn enqueue_partials(&mut self, layer: usize, rows: usize, wire: *mut c_void, routes: Routes,
         epilogue: &mut crate::shared::experts::exl3::partial::PartialEpilogue<'_>,
         plan: &cuteafd_transport::PartialReplyPlan, out: CuteafdDeviceBuffer, stream: *mut c_void) -> Result<()> {
+        ensure!(self.uses_fp8_input(), "EXL3 partial-reply path requires FP8 K32 input");
         ensure!(self.layers.contains(&layer) && (1..=self.max_rows).contains(&rows) && plan.regions.len() == rows,
             "EXL3 TP2 partial layer/rows not resident");
         ensure!(!wire.is_null() && !routes.ids.is_null() && !routes.weights.is_null(), "null EXL3 TP2 partial input");
@@ -895,7 +892,7 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
     fn partial(&self) -> PartialDtype {
         PartialDtype::F32
     }
-    fn uses_fp8_input(&self) -> bool { true }
+    fn uses_fp8_input(&self) -> bool { Self::input_format_for(self.geometry) == Exl3InputFormat::Fp8K32 }
     fn layers(&self) -> &[usize] {
         &self.layers
     }
@@ -938,16 +935,43 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
         stream: *mut c_void,
         abort: &mut dyn FnMut(),
     ) -> Result<()> {
+        let output = self.output.as_ref().expect("initialized EXL3 output").buffer;
+        // SAFETY: the trait contract retains inputs and our owned output.
+        unsafe { self.enqueue_sum_into(layer, rows, input, routes, output, stream, abort) }
+    }
+}
+
+impl Exl3Tp2<'_> {
+    /// Enqueue native FP32 token sums into the admitted caller-owned region;
+    /// the EXL3 epilogue writes it directly without a BF16 round trip.
+    ///
+    /// # Safety
+    /// The RtxExpertLayer enqueue contract applies. `output` is exclusive,
+    /// rank-local and retained through the issuing stream's completion.
+    pub(crate) unsafe fn enqueue_sum_into(
+        &mut self,
+        layer: usize,
+        rows: usize,
+        input: ExpertInput,
+        routes: Routes,
+        output: CuteafdDeviceBuffer,
+        stream: *mut c_void,
+        abort: &mut dyn FnMut(),
+    ) -> Result<()> {
         let result = (|| {
             ensure!(
                 self.layers.contains(&layer) && (1..=self.max_rows).contains(&rows),
                 "EXL3 TP2 layer/rows not resident"
             );
-            let ExpertInput::Fp8K32(wire) = input else {
-                bail!("Exl3Tp2 requires FP8 K32 input")
+            let (hidden, row_bytes) = match (Self::input_format_for(self.geometry), input) {
+                (Exl3InputFormat::Fp8K32, ExpertInput::Fp8K32(ptr)) =>
+                    (ptr, self.geometry.hidden as usize * 33 / 32),
+                (Exl3InputFormat::Bf16, ExpertInput::Bf16(ptr)) =>
+                    (ptr, self.geometry.hidden as usize * 2),
+                _ => bail!("EXL3 input differs from admitted expert geometry"),
             };
             ensure!(
-                !wire.is_null() && !routes.ids.is_null() && !routes.weights.is_null(),
+                !hidden.is_null() && !routes.ids.is_null() && !routes.weights.is_null(),
                 "null EXL3 TP2 input"
             );
             let buffer = |ptr, width| CuteafdDeviceBuffer {
@@ -957,7 +981,7 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
                 flags: 0,
             };
             let inputs = [
-                buffer(wire, self.geometry.hidden as usize * 33 / 32),
+                buffer(hidden, row_bytes),
                 buffer(routes.ids, self.geometry.topk as usize * 4),
                 buffer(routes.weights, self.geometry.topk as usize * 4),
             ];
@@ -972,10 +996,7 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
                         inputs,
                         rows,
                         stream,
-                        self.output
-                            .as_ref()
-                            .expect("initialized EXL3 output")
-                            .buffer,
+                        output,
                     )
                 }
             })
@@ -987,6 +1008,15 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ernie_latent_experts_keep_bf16_inputs_for_fp32_token_sum() {
+        assert!(Exl3Tp2::input_format_for(ExpertGeometry::ERNIE55_FLASH) == Exl3InputFormat::Bf16);
+        for geometry in [ExpertGeometry::DEEPSEEK_V41, ExpertGeometry::GLM5_FLASH,
+            ExpertGeometry::STEP5, ExpertGeometry::HY4, ExpertGeometry::MUSE_SPARK] {
+            assert!(Exl3Tp2::input_format_for(geometry) == Exl3InputFormat::Fp8K32);
+        }
+    }
+
     #[test]
     fn package_activation_matches_exporter_defaults_and_all_native_variants() -> Result<()> {
         let temp = tempfile::tempdir()?;

@@ -323,6 +323,10 @@ impl Manifest {
     fn validate_residency(&self, layout: &cuteafd_loader::V41Exl3Residency,
         geometry: cuteafd_core::ExpertGeometry) -> Result<()> {
         self.validate_native_contract()?;
+        if geometry.fp32_combined_reply() {
+            ensure!(self.output_dtype == "fp32" && !self.wire_input()? && !self.row_addresses,
+                "ERNIE EXL3 requires ordinary BF16 input and native FP32 output");
+        }
         let codebook = self.codebook()?;
         ensure!(codebook == layout.codebook,
             "EXL3 export codebook ({}) differs from checkpoint ({})",

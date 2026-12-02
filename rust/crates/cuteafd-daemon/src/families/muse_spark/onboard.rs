@@ -62,7 +62,7 @@ pub(crate) fn push_plan(cfg: &MuseSparkConfig, placement: &Placement, gpus: usiz
     let budgets = budgets(cfg, placement, gpus, rows)?;
     let workspace = Exl3Tp2::workspace_bytes_for_selection(package, cfg.expert_hidden, rows,
         crate::shared::experts::exl3::execution::Exl3RowPolicy::for_geometry(cuteafd_core::ExpertGeometry::MUSE_SPARK),
-        RtxSelectionPolicy::CanonicalDecode)?;
+        RtxSelectionPolicy::CanonicalDecode, Exl3Tp2::input_format_for(cuteafd_core::ExpertGeometry::MUSE_SPARK))?;
     let budgets = budgets.into_iter().map(|budget| budget.checked_sub(workspace)
         .context("Muse expert workspace exceeds admitted arena")).collect::<Result<Vec<_>>>()?;
     Ok(if gpus == 2 { CoordinatorExperts::Tp2 { layers: layers.to_vec(), budgets } }

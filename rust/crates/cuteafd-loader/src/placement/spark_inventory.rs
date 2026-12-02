@@ -233,11 +233,13 @@ impl SparkExecutionInventory {
         if physical_sms == 0 || manifests.len() != retained.len() {
             return Err(invalid("EXL3 manifest/retained state count mismatch"));
         }
+        let fp8_k32 = !geometry.fp32_combined_reply();
+        let output_dtype = if geometry.fp32_combined_reply() { "fp32" } else { "bf16" };
         let mut sources = Vec::new();
         let mut width = None;
         for (manifest, &rows) in manifests.iter().zip(retained) {
             let intermediate = number(manifest, "intermediate")?;
-            if manifest["schema"] != "cuteafd.v41-exl3-aot.v1" || manifest["output_dtype"] != "bf16"
+            if manifest["schema"] != "cuteafd.v41-exl3-aot.v1" || manifest["output_dtype"] != output_dtype
                 || number(manifest, "hidden")? != u64::from(geometry.hidden)
                 || number(manifest, "experts")? != u64::from(geometry.experts)
                 || number(manifest, "top_k")? != u64::from(geometry.topk) || number(manifest, "sms")? != physical_sms as u64
@@ -246,17 +248,23 @@ impl SparkExecutionInventory {
                 || width.is_some_and(|w| w != intermediate) {
                 return Err(invalid("EXL3 package geometry/capacity/physical SM mismatch"));
             }
+            if geometry.fp32_combined_reply()
+                && (manifest["activation"] != "situ" || manifest["bits"] != serde_json::json!([4, 5])
+                    || manifest["codebook"] != "mul1"
+                    || manifest.get("input_format").is_some_and(|v| v != "bf16")) {
+                return Err(invalid("EXL3 package is not the ERNIE BF16/SiTU/K45 MUL1 decoder"));
+            }
             width = Some(intermediate);
             sources.push(provenance(manifest, vec![rows], physical_sms)?);
         }
-        let arena = crate::serving_capacity::exl3_workspace_bytes(manifests, true, Exl3Epilogue::Sum)
+        let arena = crate::serving_capacity::exl3_workspace_bytes(manifests, fp8_k32, Exl3Epilogue::Sum)
             .map_err(|e| invalid(e.to_string()))?;
         Ok(Self { compiled_capacity: compiled, live_capacity: live, retained_capacities: retained.into(),
             physical_sms, logical_intermediate: width.unwrap() as u32, stored_intermediate: width.unwrap() as u32,
             manifests: sources, retained: SparkMemoryDomains {
                 device: vec![item(Category::Workspace, "exl3_retained_capacity_arenas", arena, Basis::Exact),
                     item(Category::Workspace, "expert_hidden", mul(&[live as u64,
-                        u64::from(geometry.hidden) + u64::from(geometry.hidden) / 32])?, Basis::Formula),
+                        if fp8_k32 { u64::from(geometry.hidden) + u64::from(geometry.hidden) / 32 } else { u64::from(geometry.hidden) * 2 }])?, Basis::Formula),
                     item(Category::Workspace, "expert_routes", mul(&[live as u64, u64::from(geometry.topk), 8])?, Basis::Formula)],
                 pinned: vec![item(Category::Workspace, "expert_route_staging", mul(&[live as u64, u64::from(geometry.topk), 8])?, Basis::Formula)],
                 host: vec![] }, load })
@@ -541,6 +549,33 @@ pub fn v41_spark_inventory(assignment: &SparkAssignment, execution: &SparkExecut
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ernie55_flash_inventory_requires_native_decoder_contract() -> anyhow::Result<()> {
+        let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
+        let census = crate::plan::layout::spark_slots::exl3_census();
+        for row in census.iter().filter(|r| r["family"] == "ernie55_flash") {
+            let manifests = row["manifests"].as_array().unwrap();
+            let retained = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(4096)?;
+            let make = |m: &[Value]| SparkExecutionInventory::exl3(m, geometry, 48, 4096, 4096, &retained, load());
+            let inventory = make(manifests)?;
+            let owners = inventory.retained().device();
+            assert_eq!(owners.iter().find(|i| i.group == "expert_hidden").unwrap().bytes, 4096 * 2048 * 2);
+            let mut explicit = manifests.clone();
+            explicit[0]["input_format"] = "bf16".into();
+            assert_eq!(make(&explicit)?.retained().device(), owners);
+            for (key, value) in [
+                ("output_dtype", json!("bf16")), ("activation", json!("silu")),
+                ("bits", json!([4])), ("codebook", json!("mcg")),
+                ("input_format", json!("e4m3_k32")), ("input_format", json!(null)),
+            ] {
+                let mut wrong = manifests.clone();
+                wrong[0][key] = value;
+                assert!(make(&wrong).is_err(), "{key}");
+            }
+        }
+        Ok(())
+    }
 
     fn load() -> SparkLoadInventory {
         SparkLoadInventory { device_staging_bytes: 100, pinned_staging_bytes: 200,

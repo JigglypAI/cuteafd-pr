@@ -1809,7 +1809,11 @@ pub(crate) fn charge_host(report: &mut PlanReport, options: &LayoutOptions, inpu
         items.push(Item::new(category, group, format, bytes, basis)
             .with_lifetime(ItemLifetime::PostReadyReserve));
     };
-        if ranks > 0 && family == "muse_spark" {
+        if ranks > 0 && family == "ernie55_flash" {
+            for (id, &bytes) in report.bytes_by_owner.iter().filter(|(id, _)| id.starts_with("ernie55_flash.spark.")) {
+                push(Category::Transport, id, "pinned receive candidate", bytes, Basis::Formula);
+            }
+        } else if ranks > 0 && family == "muse_spark" {
             // Muse's sealed endpoint (partial-reply frames, waves + 1 deep) and its
             // own wire width: the transport the link registers (`host_transport`).
             let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(&checkpoint.config)?;

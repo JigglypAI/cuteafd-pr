@@ -344,6 +344,16 @@ pub struct SparkSessionShape {
 
 impl SparkSessionShape {
     pub fn new(rows: u32, hidden: u32, topk: u32, dtype: ExpertV2Dtype) -> Result<Self> {
+        Self::with_reply_stride(rows, hidden, topk, dtype, hidden as usize * 2)
+    }
+
+    pub fn for_geometry(rows: u32, geometry: cuteafd_core::ExpertGeometry, dtype: ExpertV2Dtype) -> Result<Self> {
+        anyhow::ensure!(!geometry.fp32_combined_reply() || ((1..=4096).contains(&rows) && dtype == ExpertV2Dtype::Bf16), "invalid ERNIE Spark endpoint shape");
+        Self::with_reply_stride(rows, geometry.hidden, geometry.topk, dtype,
+            geometry.reply_row_bytes().context("Spark reply row overflow")?)
+    }
+
+    fn with_reply_stride(rows: u32, hidden: u32, topk: u32, dtype: ExpertV2Dtype, reply: usize) -> Result<Self> {
         anyhow::ensure!(rows > 0 && hidden > 0 && topk > 0, "invalid Spark session geometry");
         let stride = dtype.row_bytes(hidden as usize)?;
         let routes = rows.checked_mul(topk).context("Spark session route overflow")?;
@@ -351,7 +361,7 @@ impl SparkSessionShape {
         let request = cuteafd_core::expert_geometry::expert_request_payload_offset(
             EXPERT_PROTOCOL_V2_REQUEST_HEADER_LEN, rows as usize * EXPERT_PROTOCOL_V2_ROW_DESCRIPTOR_LEN,
             routes as usize * EXPERT_PROTOCOL_V2_ROUTE_ENTRY_LEN).context("Spark session prefix overflow")?;
-        let response = (rows as usize).checked_mul(stride.max(hidden as usize * 2) + 4)
+        let response = (rows as usize).checked_mul(stride.max(reply) + 4)
             .and_then(|n| n.checked_add(EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN))
             .context("Spark session response overflow")?;
         Ok(Self { row_count: rows, hidden_dim: hidden, hidden_dtype: dtype, route_count: routes,

@@ -144,7 +144,9 @@ fn landed_payload_bytes(request: &ExpertProtocolV2Request) -> Result<usize> {
             request.header.hidden_dim as usize)?.3);
     }
     let hidden = request.header.hidden_dim as usize;
-    let row_bytes = if request.nvfp4_e2m1_fp8_e4m3_response_enabled() {
+    let row_bytes = if cuteafd_core::expert_geometry().fp32_combined_reply() {
+        ExpertV2Dtype::F32.row_bytes(hidden)?
+    } else if request.nvfp4_e2m1_fp8_e4m3_response_enabled() {
         ExpertV2Dtype::Nvfp4E2m1Fp8E4m3.row_bytes(hidden)?
     } else if request.header.flags & crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32 != 0 {
         ExpertV2Dtype::Fp8E4m3Ue8m0K32.row_bytes(hidden)?

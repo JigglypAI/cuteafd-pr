@@ -50,6 +50,35 @@ def programs(max_rows, max_context):
     return out
 
 
+def mla_programs(max_rows, max_context):
+    """Published ERNIE MLA/DSA and HCA query ABIs consumed by the resident target."""
+    from b12x.integration.cuteafd import ernie55_mla_dsa as mla
+
+    def entry(name, factory, *, capacity=max_rows, **kwargs):
+        return "ernie55", name, name, dict(max_rows=capacity, **kwargs), partial(factory, **kwargs)
+
+    out = []
+    for stride in (576, 640):
+        for kind in ("bf16", "fp8"):
+            suffix = f"_s{stride}" if stride == 640 else ""
+            out.append(entry(f"mla_rank_pack_{kind}{suffix}", mla.compile_ernie55_mla_rank_pack_aot,
+                             kind=kind, kv_a_stride=stride))
+    out.extend([
+        entry("mla_phase", mla.compile_ernie55_mla_phase_aot, capacity=max_context),
+        entry("mla_q_absorb", mla.compile_ernie55_mla_q_absorb_aot),
+        entry("index_project", mla.compile_ernie55_index_project_aot),
+        entry("index_post", mla.compile_ernie55_index_post_aot),
+        ("ernie55", "index_select", "index_select", dict(max_rows=max_rows, max_context=max_context),
+         partial(mla.compile_ernie55_index_select_aot, max_rows=max_rows, max_context=max_context)),
+        entry("mla_uv", mla.compile_ernie55_mla_uv_aot),
+    ])
+    for kind in ("bf16", "fp8"):
+        out.append(entry(f"mla_attention_{kind}", mla.compile_ernie55_mla_attention_aot, kind=kind))
+    for heads in (32, 64):
+        out.append(entry(f"hca_query_h{heads}", mla.compile_ernie55_hca_query_aot, heads=heads))
+    return out
+
+
 def main():
     """Emit a standalone native-table package pending the serialized F4 merge.
 

@@ -256,7 +256,8 @@ impl SparkEndpoint {
     }
 
     pub fn wire_bytes(self, geometry: ExpertGeometry) -> Option<(usize, usize)> {
-        if !(1..=4096).contains(&self.capacity) { return None; }
+        if !(1..=4096).contains(&self.capacity) || geometry.fp32_combined_reply()
+            && (self.ingress != SparkIngress::Bf16 || self.partial_reply_bytes.is_some()) { return None; }
         let (request, response) = geometry.compact_wire_bytes_for(self.capacity,
             self.ingress.request_row_bytes(geometry.hidden as usize))?;
         let request = match self.ingress {
@@ -407,24 +408,30 @@ impl ExpertGeometry {
         self.hidden * 2
     }
 
-    /// FP8 K32 request and row-indexed compact BF16 response frame upper bounds.
+    pub fn fp32_combined_reply(&self) -> bool { self.same_shape(&Self::ERNIE55_FLASH) }
+
+    /// Bytes per row of the uncompressed rank reply, independent of ingress.
+    pub fn reply_row_bytes(&self) -> Option<usize> {
+        (self.hidden as usize).checked_mul(if self.fp32_combined_reply() { 4 } else { 2 })
+    }
+
+    /// Compact request and indexed native response frame upper bounds.
     pub fn compact_wire_bytes(&self, capacity: u32, bf16: bool) -> Option<(usize, usize)> {
         let hidden = self.hidden as usize;
         self.compact_wire_bytes_for(capacity, if bf16 { hidden * 2 } else { hidden + hidden / 32 })
     }
 
-    /// Request and compact BF16 response frame bounds for `row_bytes`-wide input rows.
+    /// Independent request and indexed response bounds for `row_bytes`-wide ingress.
     pub fn compact_wire_bytes_for(&self, capacity: u32, row_bytes: usize) -> Option<(usize, usize)> {
         let rows = capacity as usize;
-        let hidden = self.hidden as usize;
         let prefix = expert_request_payload_offset(96, rows.checked_mul(40)?,
             rows.checked_mul(self.topk as usize)?.checked_mul(12)?)?;
         let request = prefix.checked_add(rows.checked_mul(row_bytes)?)?;
-        let response = rows.checked_mul(4 + hidden * 2)?.checked_add(96)?;
+        let response = rows.checked_mul(4usize.checked_add(self.reply_row_bytes()?)?)?.checked_add(96)?;
         Some((request, response))
     }
 
-    /// Native frames include indexed BF16 replies and the largest partial plane.
+    /// Native frames include indexed combined replies and the largest partial plane.
     /// Keep the transport's ordinary 64 MiB frame floor.
     pub fn native_frame_budget(&self, capacity: u32) -> Option<usize> {
         let endpoint = SparkEndpoint { capacity, ingress: SparkIngress::Bf16,

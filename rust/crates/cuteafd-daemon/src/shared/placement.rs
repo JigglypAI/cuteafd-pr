@@ -21,6 +21,7 @@ fn admission_timeout(value: Option<&str>) -> Result<Duration> {
 pub(crate) struct SparkAdmission {
     selection: WorkerSelection,
     assignments: Vec<SparkAssignment>,
+    execution_owners: Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>,
     push_snapshot: Option<std::path::PathBuf>,
     push_manifest: Option<String>,
     view: cuteafd_loader::plan::checkpoint::CheckpointView,
@@ -112,13 +113,28 @@ impl SparkAdmission {
             Some(snapshot.to_path_buf())
         } else { None };
         let selection = if push_snapshot.is_some() { selection.with_push_weights() } else { selection };
-        Ok(Self { selection, assignments, push_snapshot, push_manifest: manifest.map(str::to_owned), view: view.clone() })
+        Ok(Self { selection, assignments, execution_owners: None, push_snapshot, push_manifest: manifest.map(str::to_owned), view: view.clone() })
+    }
+
+    pub(crate) fn with_execution_owners(mut self, owners: Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>) -> Result<Self> {
+        ensure!(owners.len() == self.assignments.len(), "Spark execution owner count differs from admitted ranks");
+        self.execution_owners = Some(owners);
+        Ok(self)
     }
 
     fn reconcile(&self, reports: &[ModelAdmissionResponse]) -> Result<()> {
         ensure!(reports.len() == self.assignments.len(), "Spark admission response count differs from launched peers");
         for (assignment, report) in self.assignments.iter().zip(reports) {
             assignment.validate(report)?;
+            if let Some(owners) = &self.execution_owners {
+                let expected = owners.get(assignment.rank as usize).copied().context("Spark rank outside admitted execution owners")?;
+                ensure!(report.runtime.sample.arch == "sm_121" && report.runtime.sample.sms == 48
+                    && report.runtime.workspace_bytes == expected.device_bytes
+                    && report.runtime.pinned_workspace_bytes == expected.pinned_bytes,
+                    "Spark rank {} SM121 workspace receipt ({}, {}) differs from admission ({}, {})",
+                    assignment.rank, report.runtime.workspace_bytes, report.runtime.pinned_workspace_bytes,
+                    expected.device_bytes, expected.pinned_bytes);
+            }
         }
         Ok(())
     }
@@ -824,6 +840,34 @@ mod tests {
         let mut reports = reports;
         reports.swap(0, 1);
         assert!(plan.reconcile(&reports).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ernie55_flash_reconciles_exact_execution_device_and_pinned_bytes() -> Result<()> {
+        use cuteafd_core::expert_geometry::SparkWorkspaceBytes;
+        let expected = SparkWorkspaceBytes { device_bytes: 16384, pinned_bytes: 320 };
+        assert!(idle_plan()?.with_execution_owners(vec![expected]).is_err());
+        let mut plan = idle_plan()?.with_execution_owners(vec![expected; 2])?;
+        let mut reports = [idle_report(0), idle_report(1)];
+        for report in &mut reports {
+            report.runtime.workspace_bytes = expected.device_bytes;
+            report.runtime.pinned_workspace_bytes = expected.pinned_bytes;
+        }
+        plan.reconcile(&reports)?;
+        for field in 0..4 {
+            let mut wrong = reports.clone();
+            match field {
+                0 => wrong[0].runtime.pinned_workspace_bytes += 4096,
+                1 => wrong[0].runtime.workspace_bytes -= 1,
+                2 => wrong[0].runtime.sample.sms -= 1,
+                _ => wrong[0].runtime.sample.arch = "sm_120".into(),
+            }
+            assert!(plan.reconcile(&wrong).is_err());
+        }
+        plan.assignments[1].rank = 2;
+        reports[1].rank = 2;
+        assert!(plan.reconcile(&reports).unwrap_err().to_string().contains("outside admitted"));
         Ok(())
     }
 

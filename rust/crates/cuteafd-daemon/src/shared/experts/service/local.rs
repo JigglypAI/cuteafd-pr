@@ -305,6 +305,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     catalog.select_draft(cuteafd_loader::plan::spec::DraftOwnership::None)?;
     crate::shared::spark_topology::require_wire(config.spark_world()?, &catalog)?;
     let geometry = catalog.routed_experts().geometry()?;
+    let skip_compute = std::env::var("CUTEAFD_EXPERTD_SKIP_COMPUTE").is_ok_and(|v| v == "1");
+    ensure!(!skip_compute || !geometry.fp32_combined_reply(), "ERNIE Spark requires native FP32 expert computation");
     config.native_spark_roles = super::NativeSparkRoles::of(&catalog);
     cuteafd_core::set_expert_geometry(geometry).map_err(|fixed| {
         anyhow::anyhow!("expert geometry is already {fixed:?}; the checkpoint needs {geometry:?}")
@@ -492,6 +494,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             budget = budget.checked_sub(used).context("Spark execution owners exceed admitted workspace")?;
             executions[index] = Some(execution);
         }
+        // Execution construction uploads the Trellis LUT through sync H2D staging.
+        library.release_sync_h2d_staging()?;
         executions.into_iter().map(|owner| owner.context("Spark execution owner was not constructed")).collect()
     })();
     let mut executions = match allocated {
@@ -505,7 +509,6 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let (mut exchange, mut row_indices) = worker_host_exchange(&config)?;
     // Transport benchmarks only: answer each request with its response slot
     // as it is, without running the experts.
-    let skip_compute = std::env::var("CUTEAFD_EXPERTD_SKIP_COMPUTE").is_ok_and(|v| v == "1");
     if skip_compute {
         tracing::warn!("CUTEAFD_EXPERTD_SKIP_COMPUTE=1: answering without running the experts");
     }

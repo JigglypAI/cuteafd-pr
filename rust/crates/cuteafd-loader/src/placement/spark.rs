@@ -203,11 +203,11 @@ impl SparkLinkOwners {
         use super::planner::{Allocation, Location, Refusal};
         use cuteafd_core::memory_layout::Category;
         let geometry = self.endpoints.geometry;
-        let bf16_row_bytes = u64::from(geometry.hidden).checked_mul(2)
+        let reply_row_bytes = geometry.reply_row_bytes().map(|bytes| bytes as u64)
             .ok_or(Refusal::Overflow("Spark reply row"))?;
         if prefix.is_empty() || self.intake.ranks != self.waves.ranks
             || self.intake.ranks != self.endpoints.ranks || self.intake.waves != self.waves.waves
-            || !geometry.partial_replies() && self.intake.row_bytes != bf16_row_bytes
+            || !geometry.partial_replies() && self.intake.row_bytes != reply_row_bytes
             || self.unused_egress_bytes.is_some_and(|bytes| bytes == 0
                 || matches!(self.waves.staging, SparkWaveStaging::Registered { .. })) {
             return Err(Refusal::InvalidFact("inconsistent Spark link owner geometry".into()));
@@ -305,7 +305,7 @@ impl PreparedSparkLink {
         };
         Self::new(prefix, SparkLinkOwners {
             intake: SparkIntakeOwners { gpu, ranks: endpoints.ranks, rows,
-                row_bytes: u64::from(geometry.hidden).checked_mul(2)
+                row_bytes: geometry.reply_row_bytes().map(|bytes| bytes as u64)
                     .ok_or(Refusal::Overflow("Spark reply row"))?, waves, mode: SparkIntakeMode::Gpu },
             waves: SparkWaveOwners { ranks: endpoints.ranks, waves, pinned: 0, staging },
             endpoints, spark_reply_format: reply, prefill, unused_egress_bytes,
@@ -362,6 +362,9 @@ impl PreparedSparkLink {
         let selected = self.selected(mode, pinned)?;
         let expected = owner_totals(&selected.owners)?;
         let actual = owner_totals(actual)?;
+        if self.geometry.endpoints.geometry.fp32_combined_reply() && actual != expected {
+            return Err(Refusal::InvalidFact(format!("ERNIE Spark construction receipts {actual:?} differ from selected {expected:?}")));
+        }
         if actual.keys().any(|location| !expected.contains_key(location)) {
             return Err(Refusal::InvalidFact("Spark construction used an unadmitted memory location".into()));
         }
@@ -568,7 +571,7 @@ impl SparkWorkingSet {
             .ok_or(PlacementError::Inventory("Spark ring geometry exceeds frame budget"))?;
         Ok(SparkIoBytes {
             intake: multiply(input + routes + hidden * 2)?,
-            host_exchange: multiply(routes + hidden * 2)?,
+            host_exchange: multiply(routes + geometry.reply_row_bytes().ok_or(PlacementError::Overflow("Spark reply row"))? as u64)?,
             row_indices: multiply(4)?,
             mapped_rings: mapped as u64,
             endpoint_staging: cuteafd_core::SparkEndpoint { ring_depth: None, capacity,

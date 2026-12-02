@@ -1,0 +1,212 @@
+//! Packed prefill on the resident pair's admitted ordinary slots.
+use super::{PairExecutor, PairSubmission, PrefillSubmission, UnitInput, member_logits};
+use crate::families::ernie55_flash::cache::Placement;
+use crate::shared::{
+    prefill_pipeline::{FfnRoute, PrefillHooks, Unit, run_prefill_units},
+    token_io::DeviceLogits,
+};
+use anyhow::{Context, Result, ensure};
+use cuteafd_engine::prefix::RefPagePool;
+
+impl PairExecutor<'_, '_> {
+    /// Queue member reads on each supplied view's producing stream. A
+    /// recoverable consumer failure must not abort the producer or its peers.
+    pub unsafe fn prefill_members(
+        &mut self,
+        placements: &mut [&mut Placement],
+        sources: &[&[u32]],
+        logit_rows: &[usize],
+        units: &[Unit],
+        pool: &RefPagePool,
+        consume: &mut dyn FnMut(usize, DeviceLogits) -> crate::shared::prefill_packing::MemberOutcome,
+    ) -> Result<Vec<Result<()>>> {
+        let mut outcomes = MemberResults::new(placements.len());
+        unsafe { self.prefill_resident(placements, sources, logit_rows, units, pool, &mut |heads| {
+            for &(member, head) in heads {
+                if head.rows != 0 { outcomes.consume(member, || consume(member, head)); }
+            }
+            Ok(())
+        })?; }
+        outcomes.finish()
+    }
+
+    pub unsafe fn prefill_direct(
+        &mut self, placement: &mut Placement, tokens: &[u32], rows: usize,
+        units: &[Unit], pool: &RefPagePool,
+    ) -> Result<Option<DeviceLogits>> {
+        ensure!(rows <= 1, "ERNIE direct prefill retains at most one head row");
+        let mut result = None;
+        let outcomes = unsafe { self.prefill_members(&mut [placement], &[tokens], &[rows],
+            units, pool, &mut |_, head| { result = Some(head); Ok(Ok(())) })? };
+        for outcome in outcomes { outcome?; }
+        Ok(result)
+    }
+
+    /// # Safety
+    /// Visible pages have been initialized and COWed, and all live cache state
+    /// matches the submitted frontiers. The callback completes all users of
+    /// the borrowed logits before returning. Retire placements on failure.
+    pub unsafe fn prefill_resident(
+        &mut self,
+        placements: &mut [&mut Placement],
+        sources: &[&[u32]],
+        logit_rows: &[usize],
+        units: &[Unit],
+        pool: &RefPagePool,
+        consume: &mut dyn FnMut(&[(usize, DeviceLogits)]) -> Result<()>,
+    ) -> Result<()> {
+        self.require_live()?;
+        ensure!(self.pending.is_none(), "ERNIE prefill during pending verify");
+        let waves = self.ranks[0].ordinary.len();
+        let mut submission = PrefillSubmission::new(
+            placements,
+            sources,
+            logit_rows,
+            units,
+            waves,
+            self.ranks[0].batch_limits(),
+            pool,
+        )?;
+        let mut guard = PairSubmission {
+            owner: self,
+            complete: false,
+        };
+        {
+            let mut hooks = PairPrefill {
+                pair: guard.owner,
+                submission: &mut submission,
+                consume,
+                slots: (0..waves).map(|_| None).collect(),
+            };
+            run_prefill_units(&mut hooks, units, waves)?;
+        }
+        submission.publish(placements, || guard.owner.require_live())?;
+        guard.complete = true;
+        Ok(())
+    }
+}
+
+struct MemberResults {
+    members: Vec<Result<()>>,
+    outer: Option<anyhow::Error>,
+}
+
+impl MemberResults {
+    fn new(count: usize) -> Self {
+        Self { members: (0..count).map(|_| Ok(())).collect(), outer: None }
+    }
+
+    fn consume(&mut self, member: usize,
+        callback: impl FnOnce() -> crate::shared::prefill_packing::MemberOutcome) {
+        if self.outer.is_none() && self.members[member].is_ok() {
+            match callback() {
+                Ok(outcome) => self.members[member] = outcome,
+                Err(error) => self.outer = Some(error),
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Vec<Result<()>>> {
+        match self.outer {
+            Some(error) => Err(error),
+            None => Ok(self.members),
+        }
+    }
+}
+
+#[test]
+fn packed_callbacks_preserve_member_failure_and_stop_after_outer_failure() -> Result<()> {
+    let mut members = MemberResults::new(2);
+    members.consume(0, || Ok(Err(anyhow::anyhow!("client left"))));
+    members.consume(0, || panic!("failed member called twice"));
+    members.consume(1, || Ok(Ok(())));
+    let results = members.finish()?;
+    assert_eq!(results[0].as_ref().unwrap_err().to_string(), "client left");
+    assert!(results[1].is_ok());
+
+    let mut members = MemberResults::new(2);
+    members.consume(0, || anyhow::bail!("selection failed"));
+    members.consume(1, || panic!("consumer called after outer failure"));
+    assert_eq!(members.finish().unwrap_err().to_string(), "selection failed");
+    Ok(())
+}
+
+struct PairPrefill<'r, 'w, 'a, 'p> {
+    pair: &'r mut PairExecutor<'w, 'a>,
+    submission: &'r mut PrefillSubmission<'p>,
+    consume: &'r mut dyn FnMut(&[(usize, DeviceLogits)]) -> Result<()>,
+    slots: Vec<Option<ActiveInput>>,
+}
+
+struct ActiveInput {
+    index: usize,
+    input: UnitInput,
+    ended: bool,
+}
+
+fn active_input<'a>(slots: &'a [Option<ActiveInput>], unit: &Unit) -> Result<&'a UnitInput> {
+    let active = slots.get(unit.slot).and_then(Option::as_ref)
+        .context("ERNIE pair prefill has no active unit")?;
+    ensure!(unit.index == active.index && !active.ended, "ERNIE pair prefill slot ownership");
+    Ok(&active.input)
+}
+
+impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
+    type Ticket = std::convert::Infallible;
+
+    fn route(&self, _: usize) -> FfnRoute {
+        FfnRoute::Local
+    }
+
+    fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
+        let slot = self.slots.get_mut(unit.slot).context("ERNIE pair prefill slot")?;
+        ensure!(slot.is_none(), "ERNIE pair prefill slot in use");
+        let input = self.submission.unit_input(unit)?;
+        self.pair.begin_resident(unit.slot, &input)?;
+        *slot = Some(ActiveInput { index: unit.index, input, ended: false });
+        Ok(())
+    }
+
+    fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        let input = active_input(&self.slots, unit)?;
+        // SAFETY: prefill_resident retains both ranks and requires initialized
+        // cache records. The shared scheduler orders every predecessor.
+        unsafe { self.pair.attention_resident(unit.slot, input, layer) }
+    }
+
+    fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        let rows = active_input(&self.slots, unit)?.tokens.len();
+        // SAFETY: both resident halves and the pair are exclusively borrowed.
+        unsafe { self.pair.ffn_resident(unit.slot, rows, layer) }
+    }
+
+    fn send_experts(&mut self, _: usize, _: &Unit) -> Result<Self::Ticket> {
+        anyhow::bail!("ERNIE resident pair has no Spark route")
+    }
+
+    fn land_experts(&mut self, _: usize, _: &Unit, ticket: Self::Ticket) -> Result<()> {
+        match ticket {}
+    }
+
+    fn end_unit(&mut self, unit: &Unit) -> Result<()> {
+        let active = self.slots.get_mut(unit.slot).and_then(Option::as_mut)
+            .context("ERNIE pair prefill ended a free slot")?;
+        ensure!(active.index == unit.index && !active.ended, "ERNIE pair prefill end order");
+        active.ended = true;
+        Ok(())
+    }
+
+    fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
+        let slot = self.slots.get_mut(unit.slot).context("ERNIE pair prefill slot")?;
+        let active = slot.as_ref().context("ERNIE pair prefill committed a free slot")?;
+        ensure!(active.index == unit.index && active.ended, "ERNIE pair prefill commit order");
+        // End and Commit can be separated by other units. Retain this slot's
+        // residual until its commit, then finish and consume the shared head
+        // before another unit can replace its logits.
+        let logits = self.pair.finish_resident(unit.slot, &active.input)?;
+        (self.consume)(&member_logits(&active.input.heads, logits))?;
+        self.submission.complete_unit(unit)?;
+        *slot = None;
+        Ok(())
+    }
+}

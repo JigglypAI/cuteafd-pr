@@ -152,9 +152,7 @@ pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &
     -> anyhow::Result<cuteafd_core::OwnerBytes> {
     if catalog.fp8().is_some() { return native_catalog_owner_bytes(catalog, family, working, rank, extent); }
     let geometry = catalog.routed_experts().geometry()?;
-    static RECORDED: std::sync::OnceLock<Vec<serde_json::Value>> = std::sync::OnceLock::new();
-    let rows = RECORDED.get_or_init(|| serde_json::from_str(include_str!("spark_slot_census.json"))
-        .expect("bundled Spark owner census is valid JSON"));
+    let rows = exl3_census();
     if !rows.iter().any(|row| row["family"] == family && row["format"] == "exl3" && row["width"].is_number()) {
         let segment_width = working.selected_ranks().contains(&rank)
             .then(|| exl3_segment_width(family, geometry, working.spark_ranks))
@@ -165,11 +163,13 @@ pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &
     let package_family = match family {
         "glm5" => "glm", "glm5_flash" => "glmf", "kimi_k3" | "kimi_k31" => "kimik3",
         "muse_spark" => "muse", "mistral_large4" => "ml4", "deepseek_v4" => "dsv4p",
-        "hy4_flash" => "hy4f",
+        "hy4_flash" => "hy4f", "ernie55_flash" => "ernie55f",
         other => other,
     };
     let exl3 = catalog.exl3().context("EXL3 worker needs its catalog")?;
     let tiers = exl3.decoder_tiers().iter().map(usize::to_string).collect::<String>();
+    // The ERNIE checkpoint uses K4 from its two-tier K4/K5 MUL1 package.
+    let tiers = if family == "ernie55_flash" && tiers == "4" { "45" } else { &tiers };
     let recipe = super::super::experts::spark_recipe(
         &format!("{package_family}:exl3-k{tiers}{}", exl3.codebook().package_suffix()),
         geometry.intermediate as usize, working.spark_ranks)?;
@@ -178,7 +178,13 @@ pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &
     recorded_exl3_owner_bytes(rows, family, geometry, width.try_into()?, compact, extent)
 }
 
-fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str,
+pub(crate) fn exl3_census() -> &'static [serde_json::Value] {
+    static RECORDED: std::sync::OnceLock<Vec<serde_json::Value>> = std::sync::OnceLock::new();
+    RECORDED.get_or_init(|| serde_json::from_str(include_str!("spark_slot_census.json"))
+        .expect("bundled Spark owner census is valid JSON"))
+}
+
+pub(crate) fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str,
     geometry: cuteafd_core::ExpertGeometry, width: u32, compact: bool, extent: cuteafd_core::OwnerExtent)
     -> anyhow::Result<cuteafd_core::OwnerBytes> {
     let row = rows.iter().find(|row| row["family"] == family && row["format"] == "exl3"
@@ -195,12 +201,22 @@ fn recorded_exl3_owner_bytes(rows: &[serde_json::Value], family: &str,
     anyhow::ensure!(manifests.iter().all(|manifest| manifest["hidden"].as_u64() == Some(u64::from(geometry.hidden))
         && manifest["experts"].as_u64() == Some(u64::from(geometry.experts))
         && manifest["top_k"].as_u64() == Some(u64::from(geometry.topk))), "EXL3 census/checkpoint geometry mismatch");
-    let scratch = crate::serving_capacity::exl3_workspace_bytes(&manifests, true, Exl3Epilogue::Sum)?;
-    let io = u64::from(extent.capacity).checked_mul(u64::from(geometry.hidden) * 33 / 32
+    let fp32_reply = geometry.fp32_combined_reply();
+    if fp32_reply {
+        anyhow::ensure!(manifests.iter().all(|m| m["compute"] == serde_json::json!([12, 1])
+            && m["physical_sms"] == 48 && m["sms"] == 48 && m["intermediate"] == width
+            && m["activation"] == "situ" && m["output_dtype"] == "fp32" && m["codebook"] == "mul1"
+            && m["bits"] == serde_json::json!([4, 5]) && m.get("input_format").is_none_or(|v| v == "bf16")
+            && (m["descriptor_rows"] == 7) == compact), "invalid ERNIE SM121 census");
+    }
+    let scratch = crate::serving_capacity::exl3_workspace_bytes(&manifests, !fp32_reply, Exl3Epilogue::Sum)?;
+    let hidden = u64::from(geometry.hidden);
+    let input_row = if fp32_reply { hidden * 2 } else { hidden * 33 / 32 };
+    let io = u64::from(extent.capacity).checked_mul(input_row
         + u64::from(geometry.topk) * 8).context("EXL3 owner I/O overflow")?;
     let mut bytes = cuteafd_core::OwnerBytes { scratch, io,
         pinned_staging: u64::from(extent.staging_rows) * u64::from(geometry.topk) * 8 };
-    if !compact && family != "muse_spark" && geometry.hidden % 512 == 0 {
+    if !fp32_reply && !compact && family != "muse_spark" && geometry.hidden % 512 == 0 {
         let waves = exl3_wave_bytes(geometry, width, extent).context("EXL3 merged-wave extent overflow")?;
         bytes.io += waves.0;
         bytes.pinned_staging += waves.1;

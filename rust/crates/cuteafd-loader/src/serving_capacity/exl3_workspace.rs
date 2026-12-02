@@ -44,6 +44,52 @@ fn invalid(name: &str, what: &str) -> CacheGeometryError {
 }
 
 impl Exl3WorkspaceLayout {
+    /// Translate manifest owner names into the RTX executor's stable inventory IDs.
+    /// Private native buffers are allocated in buffer-name order (runtime
+    /// `Manifest.buffers` is a BTreeMap), with the LUT last.
+    pub fn rtx_receipts<'a>(owners: impl IntoIterator<Item = (&'a str, u64)>,
+        capacities: &[u32]) -> Result<Vec<(String, u64)>, CacheGeometryError> {
+        let mut next_storage = vec![0usize; capacities.len()];
+        let mut last_storage = vec![None; capacities.len()];
+        let mut lut_seen = vec![false; capacities.len()];
+        owners.into_iter().map(|(owner, bytes)| {
+            let name = if owner == "output" {
+                owner.to_owned()
+            } else if let Some(shared) = owner.strip_prefix("shared.") {
+                format!("execution.0.shared.{shared}.backing")
+            } else {
+                let (rows, kind) = owner.strip_prefix("capacity.").and_then(|n| n.split_once('.'))
+                    .ok_or_else(|| invalid(owner, "RTX allocation lacks a capacity"))?;
+                let index = capacities.iter().position(|&value| Some(value) == rows.parse().ok())
+                    .ok_or_else(|| invalid(owner, "RTX capacity is not selected"))?;
+                match kind {
+                    "wire" => format!("execution.{index}.wire"),
+                    "trellis_lut" => {
+                        if lut_seen[index] {
+                            return Err(invalid(owner, "duplicate RTX LUT allocation"));
+                        }
+                        lut_seen[index] = true;
+                        let storage = next_storage[index];
+                        next_storage[index] += 1;
+                        format!("execution.{index}.storage.{storage}")
+                    }
+                    k if k.starts_with("storage.") => {
+                        let name = k.strip_prefix("storage.").expect("matched prefix");
+                        if name.is_empty() || lut_seen[index] || last_storage[index].is_some_and(|last| name <= last) {
+                            return Err(invalid(owner, "RTX private allocations must follow buffer-name order before the LUT"));
+                        }
+                        last_storage[index] = Some(name);
+                        let storage = next_storage[index];
+                        next_storage[index] += 1;
+                        format!("execution.{index}.storage.{storage}")
+                    }
+                    _ => return Err(invalid(owner, "RTX allocation kind is unknown")),
+                }
+            };
+            Ok((name, bytes))
+        }).collect()
+    }
+
     pub fn from_manifests(manifests: &[Value], fp8_k32: bool, epilogue: Exl3Epilogue) -> Result<Self, CacheGeometryError> {
         if manifests.is_empty() {
             return Err(invalid("manifests", "no capacity specializations"));
@@ -65,7 +111,10 @@ impl Exl3WorkspaceLayout {
                 .as_object()
                 .ok_or_else(|| invalid("buffers", "missing allocation map"))?;
             let mut state = BTreeMap::new();
-            for (name, spec) in buffers {
+            // serde_json preserves insertion order; the native executor parses
+            // Manifest.buffers into a BTreeMap. Use that same order for receipts.
+            let ordered = buffers.iter().collect::<BTreeMap<_, _>>();
+            for (name, spec) in ordered {
                 if name.is_empty() {
                     return Err(invalid("buffers", "empty buffer name"));
                 }
@@ -355,6 +404,42 @@ mod layout_tests {
             "alias": {"bytes": 32, "allocation": "scratch", "dtype": "f16", "zero_on_create": false},
             "state": {"bytes": 0, "allocation": "state", "dtype": "i32", "zero_on_create": true},
             "state_alias": {"bytes": 8, "allocation": "state", "dtype": "i32", "zero_on_create": false}}})
+    }
+
+    #[test]
+    fn rtx_receipts_match_native_order_and_reject_unknown_owners() {
+        // Insert another private buffer after state, but with an earlier
+        // name. Native allocation is lexicographic regardless of JSON order.
+        let mut first = manifest(1, 64);
+        first["buffers"]["a_state"] = json!({"bytes": 32, "allocation": "a_state",
+            "dtype": "i32", "zero_on_create": true});
+        let manifests = [first, manifest(16, 1024)];
+        let layout = Exl3WorkspaceLayout::from_manifests(&manifests, true, Exl3Epilogue::Sum).unwrap();
+        let receipts = Exl3WorkspaceLayout::rtx_receipts(
+            layout.owners.iter().map(|owner| (owner.name.as_str(), owner.bytes))
+                .chain([("output", 512)]), &[1, 16]).unwrap();
+        let expected = [
+            ("execution.0.storage.0", 32), // a_state
+            ("execution.0.storage.1", 16), // state
+            ("execution.0.storage.2", 16), // trellis_lut
+            ("execution.0.wire", 16),
+            ("execution.1.storage.0", 16),
+            ("execution.1.storage.1", 16),
+            ("execution.1.wire", 256),
+            ("execution.0.shared.scratch.backing", 1024),
+            ("output", 512),
+        ].map(|(name, bytes)| (name.to_owned(), bytes));
+        assert_eq!(receipts, expected);
+        for bad in ["capacity.1.other", "capacity.4.storage.state", "capacity.1.storage."] {
+            assert!(Exl3WorkspaceLayout::rtx_receipts([(bad, 32)], &[1, 16]).is_err(), "{bad}");
+        }
+        for bad in [
+            ["capacity.1.storage.z", "capacity.1.storage.a"],
+            ["capacity.1.trellis_lut", "capacity.1.storage.a"],
+            ["capacity.1.trellis_lut", "capacity.1.trellis_lut"],
+        ] {
+            assert!(Exl3WorkspaceLayout::rtx_receipts(bad.map(|name| (name, 32)), &[1, 16]).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

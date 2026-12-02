@@ -2074,7 +2074,7 @@ impl<'a> MimoEngine<'a> {
             Some(link) => {
                 let exchange = link.exchange()?;
                 ensure!(exchange.waves() == 1, "MiMo decode graphs bake one return slot's planes");
-                Some(exchange.reduction(0))
+                Some(exchange.reduction(0)?)
             }
             None => None,
         };

@@ -1,0 +1,1442 @@
+//! Persistent rank-local target owners and the ordinary forward stage order.
+//! Expert execution and multi-rank completion are supplied by the engine;
+//! this module does not create either a backend or an alternative model path.
+use super::{
+    cache::{CacheRank, TargetPrefix},
+    forward::{self, F32Meet, Forward, HeadPairBuffers, OrdinaryRank, OrdinaryUnit, RouteViews},
+    mla::{AttentionUnit, TargetPhases},
+    native::{NativeTarget, TargetHead},
+    projections::TargetProjections,
+    request::{BatchLimits, DecodeAppend, PendingOrdinaryDecode, PrefillSubmission, UnitInput},
+};
+use crate::shared::{
+    dense_trellis::ProjectionScratch,
+    distributed_head::Handoff,
+    memory::device::{Device, DeviceOwner, Event, Stream},
+    peer_split::{self, PeerExchange, RankDevice},
+    prefill_pipeline::{FfnRoute, PrefillHooks, Unit, run_prefill_units},
+    prefix::view,
+    token_io::DeviceLogits,
+};
+use anyhow::{Context, Result, ensure};
+use cuteafd_engine::prefix::RefPagePool;
+use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, programs::Programs};
+use cuteafd_loader::{
+    families::ernie55_flash::{
+        Ernie55FlashConfig,
+        execution::{self, PairTransportAdmission, TargetCacheGeometry, WorkspaceAdmission},
+        projections::TargetWeightPlan,
+    },
+    plan::checkpoint::Checkpoint,
+};
+use std::rc::Rc;
+
+/// Separate static owner: borrowed by the executor for its entire lifetime,
+/// including startup phase initialization and all ordinary requests.
+pub(crate) struct RankWeights<'a> {
+    projections: TargetProjections<'a>,
+    native: NativeTarget<'a>,
+    device: Device<'a>,
+    rank: usize,
+    ranks: usize,
+    rows: usize,
+}
+
+impl<'a> RankWeights<'a> {
+    pub fn load(
+        device: Device<'a>,
+        programs: &'a Programs<'a>,
+        checkpoint: &Checkpoint,
+        cfg: &Ernie55FlashConfig,
+        rank: usize,
+        ranks: usize,
+        rows: usize,
+        context: usize,
+        admitted: usize,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(ranks, 1 | 2)
+                && rank < ranks
+                && (1..=4096).contains(&rows)
+                && context > 0
+                && context as u64 <= cfg.max_position,
+            "ERNIE target rank capacity"
+        );
+        let plan = TargetWeightPlan::read(cfg, checkpoint, rank, ranks)?;
+        let native = device.run(|| NativeTarget::load(programs, ranks, rows, context))?;
+        let projections =
+            TargetProjections::load(device, programs, checkpoint, &plan, rows, admitted)?;
+        Ok(Self {
+            projections,
+            native,
+            device,
+            rank,
+            ranks,
+            rows,
+        })
+    }
+
+    /// Exact workspace demand for this bound rank and head-row capacity,
+    /// including alignment in packed projection scratch. The caller reconciles
+    /// these named demands with placement before constructing a live lane.
+    pub fn workspace_requirements(
+        &self,
+        cfg: &Ernie55FlashConfig,
+        head_rows: usize,
+        ordinary_slots: usize,
+    ) -> Result<WorkspaceAdmission> {
+        ensure!(
+            (1..=self.rows).contains(&head_rows),
+            "ERNIE selected head capacity"
+        );
+        let layer = cfg
+            .mla_layers()
+            .into_iter()
+            .find(|&layer| cfg.mla_owner(layer, self.ranks) == Some(self.rank))
+            .context("ERNIE rank has no MLA layer")?;
+        let stride = self
+            .projections
+            .layout(&format!(
+                "model.layers.{layer}.self_attn.kv_a_proj_with_mqa"
+            ))?
+            .shape[0];
+        let context = self.native.context();
+        WorkspaceAdmission::new(
+            self.rows,
+            head_rows,
+            self.rank,
+            self.ranks,
+            context,
+            stride,
+            self.projections.scratch_bytes()?,
+            ordinary_slots,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    Attention(usize),
+    Dense(usize),
+    Route(usize),
+    Land(usize),
+    Head,
+}
+
+pub(crate) fn stages(cfg: &Ernie55FlashConfig) -> Vec<Stage> {
+    let mut out = Vec::new();
+    for layer in 0..cfg.layers {
+        out.push(Stage::Attention(layer));
+        if layer < cfg.first_dense {
+            out.push(Stage::Dense(layer));
+        } else {
+            out.extend([Stage::Route(layer), Stage::Land(layer)]);
+        }
+    }
+    out.push(Stage::Head);
+    out
+}
+
+/// The actual routed-layer placement supplies its existing shared-engine
+/// route classification. Dense layers never require an expert ticket.
+/// This is the route inventory for `PrefillHooks::route`, not a private
+/// prefill scheduler or a decision about where experts should live.
+pub(crate) fn prefill_routes(
+    cfg: &Ernie55FlashConfig,
+    routed: &[FfnRoute],
+) -> Result<Vec<FfnRoute>> {
+    ensure!(
+        routed.len() == cfg.layers - cfg.first_dense,
+        "ERNIE prefill route inventory"
+    );
+    Ok(std::iter::repeat_n(FfnRoute::Local, cfg.first_dense)
+        .chain(routed.iter().copied())
+        .collect())
+}
+
+/// A single serialized lane. All workspaces are stable for its lifetime, and
+/// the cache registers this stream as a reader before allocating live state.
+/// The caller may retain the cache Rc for the shared exact prefix owner.
+pub(crate) struct RankExecutor<'w, 'a> {
+    forward: Forward<'w, 'a>,
+    cache: Rc<CacheRank<'a>>,
+    phases: TargetPhases<'a>,
+    section: AttentionUnit<'a>,
+    ordinary: Vec<OrdinaryUnit<'a>>,
+    scratch: Option<ProjectionScratch<'a>>,
+    head: DeviceOwner<'a, TargetHead<'a>>,
+    head_unit: OrdinaryUnit<'a>,
+    cfg: &'w Ernie55FlashConfig,
+    rank: usize,
+    ranks: usize,
+    rows: usize,
+    head_rows: usize,
+    stream: Rc<Stream<'a>>,
+    stages: Vec<Stage>,
+}
+
+impl<'w, 'a> RankExecutor<'w, 'a> {
+    pub fn new(
+        weights: &'w RankWeights<'a>,
+        programs: &Programs<'a>,
+        cfg: &'w Ernie55FlashConfig,
+        geometry: TargetCacheGeometry,
+        head_rows: usize,
+        admitted: WorkspaceAdmission,
+    ) -> Result<Self> {
+        let RankWeights {
+            projections,
+            native,
+            device,
+            rank,
+            ranks,
+            rows,
+        } = weights;
+        let (device, rank, ranks, rows) = (*device, *rank, *ranks, *rows);
+        let required = weights.workspace_requirements(cfg, head_rows, admitted.ordinary_slots)?;
+        ensure!(
+            admitted == required,
+            "ERNIE local workspace admission differs from native geometry: admitted {admitted:?}, required {required:?}"
+        );
+        ensure!(
+            geometry.kv
+                == cuteafd_loader::families::ernie55_flash::KvAdmission::new(
+                    cfg,
+                    rank,
+                    ranks,
+                    false,
+                    geometry.kv.formats
+                ),
+            "ERNIE rank cache ownership"
+        );
+        let forward = Forward::new(
+            projections,
+            native,
+            device,
+            rank,
+            ranks,
+            rows,
+            programs,
+            cfg,
+            geometry.kv.formats.mla,
+        )?;
+        let stream = Rc::new(Stream::new(device)?);
+        let ordinary_layout = execution::ordinary_unit_layout(rows, ranks)?;
+        let head_layout = execution::target_head_layout(head_rows, rank, ranks)?;
+        let mut ordinary = Vec::with_capacity(admitted.ordinary_slots);
+        for _ in 0..admitted.ordinary_slots {
+            let unit = OrdinaryUnit::allocate(device, ordinary_layout.clone(), admitted.ordinary,
+                "ernie55_flash/ordinary-unit")?;
+            device.run(|| unsafe {
+                // SAFETY: this slot retains its own token staging on the rank stream.
+                device.library.reserve_h2d_ordered(unit.buffer("tokens")?, stream.raw)
+            })?;
+            ordinary.push(unit);
+        }
+        let head_unit = OrdinaryUnit::allocate(
+            device,
+            head_layout,
+            admitted.head,
+            "ernie55_flash/head-unit",
+        )?;
+        let scratch = projections.scratch()?;
+        let section = AttentionUnit::new(
+            stream.clone(),
+            forward.mla_native(),
+            ranks,
+            admitted.attention,
+        )?;
+        let phases = TargetPhases::new(device, native, forward.mla_native(), &stream)?;
+        let head = device.own(|| TargetHead::new(device, ranks, head_rows))?;
+        let cache = Rc::new(CacheRank::new(vec![stream.clone()], geometry, rows)?);
+        Ok(Self {
+            forward,
+            cache,
+            phases,
+            section,
+            ordinary,
+            scratch,
+            head,
+            head_unit,
+            cfg,
+            rank,
+            ranks,
+            rows,
+            head_rows,
+            stream,
+            stages: stages(cfg),
+        })
+    }
+
+    pub fn cache(&self) -> Rc<CacheRank<'a>> {
+        self.cache.clone()
+    }
+
+    pub fn stream(&self) -> &Stream<'a> {
+        &self.stream
+    }
+
+    /// Rank-local retained operands for the already implemented ordinary
+    /// attention and dense-FFN adapters. A multi-rank owner must finish the
+    /// existing shared section before alternating residual views. This
+    /// exposes local ownership only, not a peer or expert execution path.
+    fn rank_view(&self, slot: usize, flipped: bool) -> Result<OrdinaryRank<'_, 'w, 'a>> {
+        let ordinary = self.slot(slot)?;
+        let current = if flipped { "residual_next" } else { "residual" };
+        let next = if flipped { "residual" } else { "residual_next" };
+        Ok(OrdinaryRank {
+            forward: &self.forward,
+            cache: &self.cache,
+            phases: &self.phases,
+            section: &self.section,
+            ordinary,
+            scratch: self.scratch.as_ref(),
+            residual: ordinary.buffer(current)?,
+            output: ordinary.buffer(next)?,
+        })
+    }
+
+    fn check_unit_input(&self, input: &UnitInput) -> Result<()> {
+        let UnitInput {
+            tokens,
+            batch,
+            heads,
+        } = input;
+        ensure!(
+            self.rank == 0
+                && !tokens.is_empty()
+                && tokens.len() <= self.rows
+                && tokens.len() == batch.positions.len()
+                && tokens.iter().all(|&t| (t as usize) < self.cfg.vocab)
+                && heads.iter().map(|h| h.rows.len()).sum::<usize>() <= self.head_rows
+                && heads
+                    .iter()
+                    .all(|h| !h.rows.is_empty() && h.rows.end <= tokens.len()),
+            "ERNIE local ordinary unit geometry"
+        );
+        Ok(())
+    }
+
+    fn check_input(&self, input: &UnitInput) -> Result<()> {
+        ensure!(self.ranks == 1, "ERNIE local unit is TP1 only");
+        self.check_unit_input(input)
+    }
+
+    fn slot(&self, index: usize) -> Result<&OrdinaryUnit<'a>> {
+        self.ordinary.get(index).context("ERNIE ordinary slot exceeds admitted inventory")
+    }
+
+    /// Gather local native columns into the selected ordinary residual bank.
+    fn embed_tokens(&self, slot: usize, tokens: &[u32], destination: Buffer) -> Result<()> {
+        let b = self.slot(slot)?.buffer("tokens")?;
+        let stream = &self.stream;
+        let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_ne_bytes()).collect();
+        stream.device.run(|| unsafe {
+            // SAFETY: retained staging, valid ids and same lane stream.
+            stream
+                .device
+                .library
+                .copy_h2d_reserved(b, &bytes, stream.raw)?;
+            self.forward
+                .embed(b, destination, tokens.len(), stream)
+        })
+    }
+
+    /// Rank-zero head features, compacting only genuinely selected rows.
+    fn prepare_head(&self, residual: Buffer, selected: &[usize]) -> Result<()> {
+        ensure!(
+            self.rank == 0 && !selected.is_empty() && selected.len() <= self.head_rows,
+            "ERNIE ordinary head selection capacity"
+        );
+        let b = |name| self.head_unit.buffer(name);
+        let stride = 4 * 4096 * 2;
+        let compact = b("residual")?;
+        let stream = &self.stream;
+        stream.device.run(|| unsafe {
+            // SAFETY: selected rows have passed ordinary input validation;
+            // both sources and destination survive the head on this stream.
+            for (dst, &src) in selected.iter().enumerate() {
+                stream.device.library.copy_d2d_async(
+                    view(compact, dst * stride, stride)?,
+                    view(residual, src * stride, stride)?,
+                    stride,
+                    stream.raw,
+                )?;
+            }
+            self.forward.head_features(
+                selected.len(),
+                compact,
+                b("collapsed")?,
+                b("features")?,
+                stream,
+            )
+        })
+    }
+
+    pub fn begin<'r, 'i>(&'r mut self, input: &'i UnitInput) -> Result<ActiveUnit<'r, 'w, 'a, 'i>> {
+        self.begin_input(UnitData::Borrowed(input))
+    }
+
+    fn begin_input<'r, 'i>(
+        &'r mut self,
+        input: UnitData<'i>,
+    ) -> Result<ActiveUnit<'r, 'w, 'a, 'i>> {
+        self.check_input(input.get())?;
+        let unit = ActiveUnit {
+            owner: self,
+            input,
+            at: 0,
+            flipped: false,
+            head_count: 0,
+        };
+        unit.embed()?;
+        Ok(unit)
+    }
+
+    fn check_local_experts(
+        &self,
+        experts: &crate::shared::experts::rtx::exl3::Exl3Tp2<'_>,
+    ) -> Result<()> {
+        use crate::shared::experts::rtx::{PartialDtype, RtxExpertLayer, RtxShard};
+        ensure!(
+            self.ranks == 1
+                && self.rank == 0
+                && experts.device() == self.stream.device.id
+                && experts.shard() == RtxShard::Whole
+                && !experts.uses_fp8_input()
+                && experts.partial() == PartialDtype::F32
+                && experts
+                    .layers()
+                    .iter()
+                    .copied()
+                    .eq(self.cfg.first_dense..self.cfg.layers),
+            "ERNIE ordinary local unit requires every complete native routed layer"
+        );
+        Ok(())
+    }
+
+    fn batch_limits(&self) -> BatchLimits {
+        BatchLimits {
+            rows: self.rows,
+            head_rows: self.head_rows,
+            pages: self.cache.page_count(),
+            context: self.section.context(),
+            slots: self.cache.state_slots(),
+            vocab: self.cfg.vocab,
+            layers: self.cfg.layers,
+        }
+    }
+
+    /// Execute the ordinary verify append and retain its single-use receipt
+    /// for the scheduler's subsequent `accept`. No speculative proposal or
+    /// rejected-row cache mutation is permitted by `DecodeAppend`.
+    ///
+    /// # Safety
+    /// The submitted pages and live state are initialized/admitted and COWed;
+    /// logits consumers obey `execute_local_unit`. On failure retire the
+    /// corresponding placements. The caller retains the returned receipt
+    /// until the scheduler accepts or retires the requests.
+    pub unsafe fn verify_local(
+        &mut self,
+        experts: &mut crate::shared::experts::rtx::exl3::Exl3Tp2<'_>,
+        sequences: &mut [(&mut super::cache::Placement, &[u32])],
+        pool: &RefPagePool,
+        consume: impl FnOnce(&[(usize, DeviceLogits)]) -> Result<()>,
+    ) -> Result<PendingOrdinaryDecode> {
+        self.check_local_experts(experts)?;
+        let append = DecodeAppend::new_verify(sequences, self.batch_limits(), pool)?;
+        unsafe {
+            self.execute_local_unit(&append.input, experts, consume)?;
+        }
+        append.finish_verify(|| self.stream.drain())
+    }
+
+    /// Execute and commit the complete ordinary teacher-forced span.
+    ///
+    /// # Safety
+    /// Same admitted/COW and initialized-state requirements as ordinary
+    /// verify; errors retire the submission without publishing a frontier.
+    pub unsafe fn score_local(
+        &mut self,
+        experts: &mut crate::shared::experts::rtx::exl3::Exl3Tp2<'_>,
+        sequences: &mut [(&mut super::cache::Placement, &[u32])],
+        pool: &RefPagePool,
+        consume: impl FnOnce(&[(usize, DeviceLogits)]) -> Result<()>,
+    ) -> Result<()> {
+        self.check_local_experts(experts)?;
+        let append = DecodeAppend::new_score(sequences, self.batch_limits(), pool)?;
+        unsafe {
+            self.execute_local_unit(&append.input, experts, consume)?;
+        }
+        append.publish_score(sequences, || self.stream.drain())
+    }
+
+    /// Resident TP1 prefill uses the shared scheduler with the one slot that
+    /// this executor actually owns. There is no spinning wait or alternate
+    /// layer path. The caller retains admitted COW pages and consumes each
+    /// member's logits before the next scheduled unit reuses its storage.
+    ///
+    /// # Safety
+    /// Previously visible cache and pending/ring state are initialized. On
+    /// any error, retire all submitted placements without capturing a prefix.
+    /// The callback completes every use of its borrowed logits before return.
+    pub unsafe fn prefill_local(
+        &mut self,
+        experts: &mut crate::shared::experts::rtx::exl3::Exl3Tp2<'_>,
+        placements: &mut [&mut super::cache::Placement],
+        sources: &[&[u32]],
+        logit_rows: &[usize],
+        units: &[Unit],
+        pool: &RefPagePool,
+        consume: &mut dyn FnMut(&[(usize, DeviceLogits)]) -> Result<()>,
+    ) -> Result<()> {
+        self.check_local_experts(experts)?;
+        let limits = self.batch_limits();
+        let mut submission =
+            PrefillSubmission::new(placements, sources, logit_rows, units, 1, limits, pool)?;
+        {
+            let first_dense = self.cfg.first_dense;
+            let mut hooks = LocalPrefill {
+                executor: Some(self),
+                active: None,
+                current: None,
+                experts,
+                submission: &mut submission,
+                consume,
+                first_dense,
+            };
+            run_prefill_units(&mut hooks, units, 1)?;
+        }
+        submission.publish(placements, || self.stream.drain())
+    }
+
+    /// Execute one admitted ordinary shared-scheduler unit with all routed
+    /// layers resident on this rank. The callback consumes its selected rows
+    /// before the lane's next unit can reuse the head workspace.
+    ///
+    /// # Safety
+    /// The caller has admitted and COWed the batch; preceding visible cache,
+    /// pending compressor and ring records are initialized. The callback
+    /// finishes all consumers of logits before returning and retains no
+    /// device views across another unit. An error never publishes a frontier.
+    pub unsafe fn execute_local_unit(
+        &mut self,
+        input: &UnitInput,
+        experts: &mut crate::shared::experts::rtx::exl3::Exl3Tp2<'_>,
+        consume: impl FnOnce(&[(usize, DeviceLogits)]) -> Result<()>,
+    ) -> Result<()> {
+        // Refuse missing layer owners before publishing any work.
+        self.check_local_experts(experts)?;
+        let mut active = self.begin(input)?;
+        while let Some(stage) = active.next() {
+            match stage {
+                // SAFETY: caller initialized every previous visible record,
+                // and this unit keeps each layer ordered on its retained stream.
+                Stage::Attention(layer) => unsafe { active.attention(layer)? },
+                Stage::Dense(layer) => active.dense(layer)?,
+                Stage::Route(layer) => active.local_routed(layer, experts)?,
+                Stage::Land(layer) => {
+                    anyhow::bail!("ERNIE routed layer {layer} has no completed producer")
+                }
+                Stage::Head => active.head()?,
+            }
+        }
+        let members = active.complete_members()?;
+        consume(&members)
+    }
+}
+
+impl Drop for RankExecutor<'_, '_> {
+    fn drop(&mut self) {
+        self.stream.drain_or_abort("ERNIE rank executor teardown");
+    }
+}
+
+/// Live unit borrows the exclusive lane. A dropped or failed unit drains
+/// queued local work before releasing scratch; dropping is not a commit of
+/// prefix state. The caller must discard/restore an incomplete request.
+/// Any separate expert owner must finish its uses before this unit is dropped;
+/// the local stream drain does not complete work submitted by that owner.
+pub(crate) struct ActiveUnit<'r, 'w, 'a, 'i> {
+    owner: &'r mut RankExecutor<'w, 'a>,
+    input: UnitData<'i>,
+    at: usize,
+    flipped: bool,
+    head_count: usize,
+}
+
+/// Decode borrows the append metadata while retaining its independent
+/// publication receipt. Prefill owns only the currently scheduled metadata;
+/// no self-referential borrow or full-submission device metadata staging.
+enum UnitData<'i> {
+    Borrowed(&'i UnitInput),
+    Owned(UnitInput),
+}
+
+impl UnitData<'_> {
+    fn get(&self) -> &UnitInput {
+        match self {
+            Self::Borrowed(input) => input,
+            Self::Owned(input) => input,
+        }
+    }
+}
+
+impl ActiveUnit<'_, '_, '_, '_> {
+    fn embed(&self) -> Result<()> {
+        self.owner.embed_tokens(0, &self.input.get().tokens, self.owner.slot(0)?.buffer("residual")?)
+    }
+
+    // Only the committing prefill hook calls this, after the preceding unit
+    // has drained and its callback relinquished the output views.
+    fn restart(&mut self, input: UnitInput) -> Result<()> {
+        ensure!(self.next().is_none(), "ERNIE previous unit is incomplete");
+        self.owner.check_input(&input)?;
+        self.input = UnitData::Owned(input);
+        self.at = 0;
+        self.flipped = false;
+        self.head_count = 0;
+        self.embed()
+    }
+
+    pub fn next(&self) -> Option<Stage> {
+        self.owner.stages.get(self.at).copied()
+    }
+    fn expect(&self, stage: Stage) -> Result<()> {
+        ensure!(
+            self.next() == Some(stage),
+            "ERNIE forward stage order: expected {:?}, got {stage:?}",
+            self.next()
+        );
+        Ok(())
+    }
+    fn b(&self, name: &str) -> Result<Buffer> {
+        self.owner.slot(0)?.buffer(name)
+    }
+    fn residual(&self) -> Result<Buffer> {
+        self.b(if self.flipped {
+            "residual_next"
+        } else {
+            "residual"
+        })
+    }
+    fn output(&self) -> Result<Buffer> {
+        self.b(if self.flipped {
+            "residual"
+        } else {
+            "residual_next"
+        })
+    }
+    fn rank(&self) -> Result<OrdinaryRank<'_, '_, '_>> {
+        self.owner.rank_view(0, self.flipped)
+    }
+    pub fn stream(&self) -> &Stream<'_> {
+        &self.owner.stream
+    }
+    pub fn rows(&self) -> usize {
+        self.input.get().batch.positions.len()
+    }
+    fn advance_residual(&mut self) {
+        self.at += 1;
+        self.flipped = !self.flipped;
+    }
+
+    /// # Safety
+    /// The batch was admitted/COWed and every earlier visible layer record
+    /// is initialized (including the live pending and SWA state).
+    pub unsafe fn attention(&mut self, layer: usize) -> Result<()> {
+        self.expect(Stage::Attention(layer))?;
+        unsafe {
+            forward::ordinary_attention(
+                self.owner.cfg,
+                layer,
+                &self.input.get().batch,
+                &[self.rank()?],
+                None,
+            )?;
+        }
+        self.advance_residual();
+        Ok(())
+    }
+
+    pub fn dense(&mut self, layer: usize) -> Result<()> {
+        self.expect(Stage::Dense(layer))?;
+        // SAFETY: the stage cursor orders attention before dense; all views
+        // belong to the exclusive lane and remain live until its drain.
+        unsafe {
+            forward::ordinary_local_ffn(self.owner.cfg, layer, self.rows(), &[self.rank()?], None)?;
+        }
+        self.advance_residual();
+        Ok(())
+    }
+
+    pub fn route(&mut self, layer: usize) -> Result<RouteViews> {
+        self.expect(Stage::Route(layer))?;
+        // SAFETY: this rank retains the routed operands until its land stage.
+        let views = unsafe { self.rank()?.route(layer, self.rows())? };
+        self.at += 1;
+        Ok(views)
+    }
+
+    /// Execute a full resident layer natively on the same exclusive stream.
+    /// No shared-expert contribution enters the routed latent sum.
+    pub fn local_routed(
+        &mut self,
+        layer: usize,
+        experts: &mut crate::shared::experts::rtx::exl3::Exl3Tp2<'_>,
+    ) -> Result<()> {
+        let route = self.route(layer)?;
+        // SAFETY: this lane owns the route views until landing and serializes
+        // the same-device expert producer with the target consumer.
+        unsafe {
+            super::experts::enqueue_resident(experts, layer, self.rows(), route, self.stream())?;
+            self.land(layer)
+        }
+    }
+
+    /// # Safety
+    /// The real expert owner completed `RouteViews::sum` for this exact
+    /// layer and batch, ordered before this lane consumes it. All route
+    /// consumers are finished before their views are reused.
+    pub unsafe fn land(&mut self, layer: usize) -> Result<()> {
+        self.expect(Stage::Land(layer))?;
+        // SAFETY: this is a complete sum and the same retained rank view.
+        unsafe {
+            self.rank()?.land(layer, self.rows())?;
+        }
+        self.advance_residual();
+        Ok(())
+    }
+
+    /// Project only the requested final rows, in scheduler order. An empty
+    /// selection is an ordinary nonterminal prefill unit, not a fake head.
+    pub fn head(&mut self) -> Result<()> {
+        self.expect(Stage::Head)?;
+        let selected: Vec<_> = self
+            .input
+            .get()
+            .heads
+            .iter()
+            .flat_map(|h| h.rows.clone())
+            .collect();
+        ensure!(
+            selected.len() <= self.owner.head_rows && selected.iter().all(|&r| r < self.rows()),
+            "ERNIE head selection"
+        );
+        let o = &self.owner;
+        if !selected.is_empty() {
+            let b = |name| o.head_unit.buffer(name);
+            o.prepare_head(self.residual()?, &selected)?;
+            let stream = &o.stream;
+            stream.device.run(|| unsafe {
+                o.forward.head_project(
+                    &o.head,
+                    selected.len(),
+                    b("features")?,
+                    b("logits")?,
+                    stream,
+                )?;
+                o.forward
+                    .head_finish(selected.len(), b("logits")?, b("transformed")?, stream)
+            })?;
+        }
+        self.head_count = selected.len();
+        self.at += 1;
+        Ok(())
+    }
+
+    /// Completion boundary for the scheduler; no frontier is advanced here.
+    /// Read logits only after the same stream has completed.
+    pub fn complete(&self) -> Result<Option<DeviceLogits>> {
+        ensure!(self.next().is_none(), "ERNIE unit has incomplete stages");
+        self.owner.stream.drain()?;
+        if self.head_count == 0 {
+            return Ok(None);
+        }
+        let logits = self.owner.head_unit.buffer("transformed")?;
+        let vocab = self.owner.cfg.vocab;
+        transformed_view(logits, self.head_count, vocab, &self.owner.stream).map(Some)
+    }
+
+    /// Packed prefill callbacks consume these contiguous member rows before
+    /// the next `begin` reuses the persistent head workspace.
+    pub fn complete_members(&self) -> Result<Vec<(usize, DeviceLogits)>> {
+        Ok(member_logits(&self.input.get().heads, self.complete()?))
+    }
+}
+
+impl Drop for ActiveUnit<'_, '_, '_, '_> {
+    fn drop(&mut self) {
+        self.owner
+            .stream
+            .drain_or_abort("ERNIE ordinary active unit teardown");
+    }
+}
+
+/// The serialized resident pair owns every peer-wait and head handoff for
+/// its two target streams. It does not establish a private serve loop, Spark
+/// routing or speculative rollback. A failed submission is terminal for both
+/// streams, not a retry with partly mutated cache state.
+pub(crate) struct PairExecutor<'w, 'a> {
+    exchange: PeerExchange<'a>,
+    meet: F32Meet<'a>,
+    head: Handoff<'a>,
+    fence: [Event<'a>; 2],
+    ranks: [RankExecutor<'w, 'a>; 2],
+    experts: [crate::shared::experts::rtx::exl3::Exl3Tp2<'a>; 2],
+    prefix: TargetPrefix<'a>,
+    terminal: bool,
+    pending: Option<PendingOrdinaryDecode>,
+}
+
+impl<'w, 'a> PairExecutor<'w, 'a> {
+    pub fn new(
+        ranks: [RankExecutor<'w, 'a>; 2],
+        experts: [crate::shared::experts::rtx::exl3::Exl3Tp2<'a>; 2],
+        decode_rows: usize,
+        admitted: PairTransportAdmission,
+    ) -> Result<Self> {
+        let [a, b] = &ranks;
+        ensure!(
+            a.rank == 0
+                && b.rank == 1
+                && a.ranks == 2
+                && b.ranks == 2
+                && a.ordinary.len() == b.ordinary.len()
+                && a.rows == b.rows
+                && a.head_rows == b.head_rows
+                && a.section.context() == b.section.context()
+                && std::ptr::eq(a.cfg, b.cfg),
+            "ERNIE TP2 persistent rank geometry"
+        );
+        let devices = [a.stream.device, b.stream.device];
+        ensure!(
+            devices[0].id != devices[1].id && std::ptr::eq(devices[0].library, devices[1].library),
+            "ERNIE TP2 rank devices"
+        );
+        let required = PairTransportAdmission::new(
+            a.rows,
+            decode_rows,
+            cuteafd_loader::serving_capacity::peer_wait_diagnostics(),
+        )?;
+        ensure!(
+            required == admitted,
+            "ERNIE TP2 transport admission differs from native receive inventory"
+        );
+        let prefix = TargetPrefix::new(ranks.iter().map(|r| r.cache()).collect())?;
+        let exchange = PeerExchange::new_abortable_sized(
+            devices[0].library,
+            ranks.each_ref().map(|r| RankDevice {
+                device: r.stream.device.id,
+                stream: r.stream.raw,
+            }),
+            &admitted.receive,
+            admitted.decode_lane_bytes,
+        )?;
+        exchange.trace_identity("ernie55_flash.tp2");
+        let mut remaining: [std::collections::BTreeMap<String, usize>; 2] =
+            std::array::from_fn(|_| {
+                let mut m = admitted
+                    .receive
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &bytes)| (format!("peer.recv.{i}"), bytes))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                m.insert("peer.control".into(), admitted.control);
+                m.insert("peer.abort".into(), admitted.abort);
+                if admitted.progress != 0 {
+                    m.insert("peer.progress".into(), admitted.progress);
+                }
+                m
+            });
+        for (rank, name, buffer) in exchange.allocation_buffers() {
+            ensure!(
+                buffer.device_id == devices[rank].id
+                    && remaining[rank].remove(&name) == Some(buffer.bytes),
+                "ERNIE TP2 peer allocation {name} differs from admitted owner"
+            );
+        }
+        ensure!(
+            remaining.iter().all(|m| m.is_empty()),
+            "ERNIE TP2 peer allocation inventory incomplete"
+        );
+        let meet = F32Meet::new(devices)?;
+        let head = Handoff::new(a.stream.clone(), b.stream.clone())?;
+        let fence = [Event::new(devices[0])?, Event::new(devices[1])?];
+        let pair = Self {
+            exchange,
+            meet,
+            head,
+            fence,
+            ranks,
+            experts,
+            prefix,
+            terminal: false,
+            pending: None,
+        };
+        pair.check_resident_experts()?;
+        Ok(pair)
+    }
+
+    pub fn prefix(&self) -> TargetPrefix<'a> {
+        self.prefix.clone()
+    }
+
+    /// Each rank records its own completed consumers before either cross-rank
+    /// wait is submitted. Device event waits capture that recorded generation;
+    /// the next section cannot overwrite a receive plane while the peer reads
+    /// it. No host synchronization or additional receive buffer is needed.
+    fn fence_section(&mut self) -> Result<()> {
+        for rank in 0..2 {
+            self.fence[rank].record(&self.ranks[rank].stream)?;
+        }
+        for rank in 0..2 {
+            let stream = &self.ranks[rank].stream;
+            let other = self.fence[1 - rank].raw;
+            stream.device.run(|| unsafe {
+                // SAFETY: both event generations were recorded before either
+                // wait; the pair retains their streams and event owners.
+                stream
+                    .device
+                    .library
+                    .cuda_stream_wait_event(stream.raw, other)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn require_live(&self) -> Result<()> {
+        ensure!(!self.terminal, "ERNIE TP2 target is terminal");
+        self.exchange.require_live()
+    }
+
+    fn terminate(&mut self) {
+        if self.terminal {
+            return;
+        }
+        self.terminal = true;
+        let result = peer_split::terminal_sequence(
+            &[&self.exchange],
+            || Ok(()),
+            || {
+                self.prefix.drain_ranks()
+            },
+        );
+        if result.is_err() {
+            self.ranks[0]
+                .stream
+                .device
+                .library
+                .quarantine_module_after_failed_drain();
+        }
+        crate::shared::decode_graph::fatal_drain(result, "ERNIE TP2 terminal owners");
+    }
+
+    /// Execute one real ordinary resident unit, with rank-ordered native
+    /// VHA and routed-expert meets. Head output survives only until the next
+    /// unit. Any failure publishes abort and drains both ranks before returning.
+    ///
+    /// # Safety
+    /// Caller has admitted/COWed all visible records and initialized live
+    /// pending/ring state. The expert owners must be the balanced native halves
+    /// for every routed layer. Queue reads on the producing rank-0 stream
+    /// before starting another unit.
+    /// On failure retire the corresponding placements; no frontier advances.
+    pub unsafe fn execute_resident_unit(
+        &mut self,
+        input: &UnitInput,
+    ) -> Result<Option<DeviceLogits>> {
+        let mut submission = PairSubmission {
+            owner: self,
+            complete: false,
+        };
+        submission.owner.require_live()?;
+        // SAFETY: method's initialized cache and expert ownership contract.
+        let logits = unsafe { submission.owner.execute_inner(input)? };
+        submission.complete = true;
+        Ok(logits)
+    }
+
+    /// Ordinary one-row verify retains a receipt until the shared scheduler
+    /// accepts the generated token. Speculation still requires E4 rollback.
+    ///
+    /// # Safety
+    /// Same admitted/COW and initialized-state requirements as the unit path.
+    /// The returned receipt is consumed by scheduler accept or retirement;
+    /// on error retire the submission without prefix capture.
+    pub unsafe fn verify_resident(
+        &mut self,
+        sequences: &mut [(&mut super::cache::Placement, &[u32])],
+        pool: &RefPagePool,
+    ) -> Result<DeviceLogits> {
+        ensure!(self.pending.is_none(), "ERNIE verify already pending");
+        self.require_live()?;
+        let append = DecodeAppend::new_verify(sequences, self.ranks[0].batch_limits(), pool)?;
+        let logits = unsafe { self.execute_resident_unit(&append.input)? }
+            .context("ERNIE decode produced no rank-0 logits")?;
+        self.pending = Some(append.finish_verify(|| self.require_live())?);
+        Ok(logits)
+    }
+
+    /// Teacher-forced ordinary pair scoring commits all submitted rows only
+    /// after both rank streams finish producing the original batch.
+    ///
+    /// # Safety
+    /// Same as ordinary pair verify; caller retires on failure.
+    pub unsafe fn score_resident(
+        &mut self,
+        sequences: &mut [(&mut super::cache::Placement, &[u32])],
+        pool: &RefPagePool,
+    ) -> Result<DeviceLogits> {
+        self.require_live()?;
+        ensure!(self.pending.is_none(), "ERNIE score during pending verify");
+        let append = DecodeAppend::new_score(sequences, self.ranks[0].batch_limits(), pool)?;
+        let logits = unsafe { self.execute_resident_unit(&append.input)? }
+            .context("ERNIE decode produced no rank-0 logits")?;
+        append.publish_score(sequences, || self.require_live())?;
+        Ok(logits)
+    }
+
+    pub fn accept<D, H>(&mut self, verified: &mut [crate::shared::qwen::scheduler::Verified<'_,
+        super::cache::Placement, D, H>]) -> Result<()> {
+        self.pending.take().context("ERNIE accept without a verify receipt")?.accept(verified)
+    }
+
+    pub fn cancel(&mut self) -> Result<()> {
+        self.pending = None;
+        self.prefix.drain_ranks()
+    }
+
+    fn check_resident_experts(&self) -> Result<()> {
+        use crate::shared::experts::rtx::{PartialDtype, RtxExpertLayer, RtxShard};
+        let cfg = self.ranks[0].cfg;
+        for rank in 0..2 {
+            let expert = &self.experts[rank];
+            ensure!(
+                expert.device() == self.ranks[rank].stream.device.id
+                    && expert.shard() == (RtxShard::Tp2 { rank: rank as u8 })
+                    && expert.partial() == PartialDtype::F32
+                    && !expert.uses_fp8_input()
+                    && expert
+                        .layers()
+                        .iter()
+                        .copied()
+                        .eq(cfg.first_dense..cfg.layers),
+                "ERNIE TP2 requires every resident routed half"
+            );
+        }
+        Ok(())
+    }
+
+    unsafe fn execute_inner(
+        &mut self,
+        input: &UnitInput,
+    ) -> Result<Option<DeviceLogits>> {
+        self.begin_resident(0, input)?;
+        for layer in 0..self.ranks[0].cfg.layers {
+            // SAFETY: the caller initialized the visible cache and retained
+            // both expert halves. The same pair stages serve packed prefill.
+            unsafe {
+                self.attention_resident(0, input, layer)?;
+                self.ffn_resident(0, input.tokens.len(), layer)?;
+            }
+        }
+        self.finish_resident(0, input)
+    }
+
+    fn begin_resident(&mut self, unit_slot: usize, input: &UnitInput) -> Result<()> {
+        self.ranks[0].check_unit_input(input)?;
+        let rows = input.tokens.len();
+        let slot = PairTransportAdmission::VHA;
+        // residual_next is dead until the first attention post. Use it as
+        // the packed local gather source; the peer receives its own copy.
+        for (rank, lane) in self.ranks.iter().enumerate() {
+            let local = lane.slot(unit_slot)?.buffer("residual_next")?;
+            lane.embed_tokens(unit_slot, &input.tokens, local)?;
+            self.exchange.push(rank, slot, local.ptr, rows * 4 * 2048 * 2)?;
+        }
+        for (rank, lane) in self.ranks.iter().enumerate() {
+            self.exchange.wait(rank, slot)?;
+            let peer = Buffer { ptr: self.exchange.recv(rank, slot)?, bytes: rows * 4 * 2048 * 2,
+                device_id: lane.stream.device.id, flags: 0 };
+            let local = lane.slot(unit_slot)?.buffer("residual_next")?;
+            let halves = if rank == 0 { [local, peer] } else { [peer, local] };
+            join_embedding_halves(halves, lane.slot(unit_slot)?.buffer("residual")?, rows, &lane.stream)?;
+        }
+        self.fence_section()
+    }
+
+    unsafe fn attention_resident(&mut self, slot: usize, input: &UnitInput, layer: usize) -> Result<()> {
+        // Every complete layer writes the second residual in attention and
+        // restores the first in its FFN. The head reads the first residual.
+        let cfg = self.ranks[0].cfg;
+        let ranks = [
+            self.ranks[0].rank_view(slot, false)?,
+            self.ranks[1].rank_view(slot, false)?,
+        ];
+        // SAFETY: same causal input/cache spans, serialized exclusive receive slots.
+        unsafe {
+            forward::ordinary_attention(
+                cfg,
+                layer,
+                &input.batch,
+                &ranks,
+                Some((
+                    &self.exchange,
+                    &self.meet,
+                    [PairTransportAdmission::VHA, PairTransportAdmission::OUTPUT],
+                )),
+            )?;
+        }
+        self.fence_section()
+    }
+
+    unsafe fn ffn_resident(
+        &mut self,
+        slot: usize,
+        rows: usize,
+        layer: usize,
+    ) -> Result<()> {
+        let cfg = self.ranks[0].cfg;
+        let ranks = [
+            self.ranks[0].rank_view(slot, true)?,
+            self.ranks[1].rank_view(slot, true)?,
+        ];
+        if layer < cfg.first_dense {
+            unsafe {
+                forward::ordinary_local_ffn(
+                    cfg,
+                    layer,
+                    rows,
+                    &ranks,
+                    Some((&self.exchange, &self.meet, PairTransportAdmission::OUTPUT)),
+                )?;
+            }
+        } else {
+            let mut abort = || {
+                let _ = self.exchange.publish_abort();
+            };
+            unsafe {
+                forward::ordinary_resident_pair_ffn(
+                    cfg,
+                    layer,
+                    rows,
+                    &ranks,
+                    &mut self.experts,
+                    &self.exchange,
+                    &self.meet,
+                    [
+                        PairTransportAdmission::OUTPUT,
+                        PairTransportAdmission::LATENT,
+                    ],
+                    &mut abort,
+                )?;
+            }
+        }
+        self.fence_section()
+    }
+
+    fn finish_resident(&self, slot: usize, input: &UnitInput) -> Result<Option<DeviceLogits>> {
+        let cfg = self.ranks[0].cfg;
+        let [a, b] = &self.ranks;
+        let selected = input
+            .heads
+            .iter()
+            .flat_map(|h| h.rows.clone())
+            .collect::<Vec<_>>();
+        let logits = if selected.is_empty() {
+            None
+        } else {
+            let rank = a.rank_view(slot, false)?;
+            a.prepare_head(rank.residual, &selected)?;
+            let buffers = HeadPairBuffers {
+                features: a.head_unit.buffer("features")?,
+                remote_features: b.head_unit.buffer("features")?,
+                shard: [a.head_unit.buffer("logits")?, b.head_unit.buffer("logits")?],
+                full: a.head_unit.buffer("full")?,
+                transformed: a.head_unit.buffer("transformed")?,
+            };
+            // SAFETY: persistent heads, feature and output arenas, same exclusive streams.
+            unsafe {
+                forward::head_pair(
+                    &a.forward,
+                    &b.forward,
+                    [&a.head, &b.head],
+                    [&a.stream, &b.stream],
+                    &self.head,
+                    selected.len(),
+                    &buffers,
+                )?;
+            }
+            Some(transformed_view(buffers.transformed, selected.len(), cfg.vocab, &a.stream)?)
+        };
+        for r in &self.ranks {
+            r.stream.drain()?;
+        }
+        self.require_live()?;
+        Ok(logits)
+    }
+}
+
+mod pair_prefill;
+pub(crate) mod spark;
+pub(crate) mod startup;
+pub(crate) mod backend;
+
+/// Unwinding through a partially queued pair is also terminal. The guard
+/// publishes and drains peer ownership before the caller can drop its expert
+/// owners, even if a head consumer panics rather than returning an error.
+struct PairSubmission<'r, 'w, 'a> {
+    owner: &'r mut PairExecutor<'w, 'a>,
+    complete: bool,
+}
+impl Drop for PairSubmission<'_, '_, '_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.owner.terminate();
+        }
+    }
+}
+
+impl Drop for PairExecutor<'_, '_> {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+/// Both source halves are ready on the rank stream. Interleave columns
+/// byte-for-byte for every mHC copy, then the pair fences before slot reuse.
+fn join_embedding_halves(halves: [Buffer; 2], residual: Buffer, rows: usize, stream: &Stream<'_>) -> Result<()> {
+    let columns = 2048 * 2;
+    ensure!((1..=4096).contains(&rows) && residual.device_id == stream.device.id
+        && residual.bytes >= rows * 4 * 2 * columns
+        && halves.iter().all(|h| h.device_id == stream.device.id && h.bytes >= rows * 4 * columns),
+        "ERNIE pair embedding row extent");
+    stream.device.run(|| {
+        for (rank, half) in halves.into_iter().enumerate() {
+            // SAFETY: retained disjoint source, destination and column stripes on the same device.
+            unsafe { stream.device.library.copy_d2d_2d_async(view(residual, rank * columns, residual.bytes - rank * columns)?,
+                2 * columns, half, columns, columns, rows * 4, stream.raw)?; }
+        }
+        Ok(())
+    })
+}
+
+/// Borrow the head owner's original contiguous plane through the next producing
+/// step. Rank-local and paired heads share this same-stream view contract.
+fn transformed_view(buffer: Buffer, rows: usize, vocab: usize, stream: &Stream<'_>) -> Result<DeviceLogits> {
+    let bytes = rows.checked_mul(vocab).and_then(|n| n.checked_mul(size_of::<f32>()))
+        .context("ERNIE transformed logits size overflow")?;
+    ensure!(bytes > 0 && bytes <= buffer.bytes && !buffer.ptr.is_null()
+        && buffer.device_id == stream.device.id, "ERNIE transformed logits owner or extent differs");
+    Ok(DeviceLogits { ptr: buffer.ptr.cast_const(), rows, vocab, stride: vocab,
+        stream: stream.raw, greedy: None })
+}
+
+fn member_logits(
+    heads: &[super::request::HeadRows],
+    logits: Option<DeviceLogits>,
+) -> Vec<(usize, DeviceLogits)> {
+    let Some(logits) = logits else {
+        return Vec::new();
+    };
+    let mut offset = 0;
+    heads
+        .iter()
+        .map(|head| {
+            let rows = head.rows.len();
+            let member = DeviceLogits {
+                ptr: logits.ptr.wrapping_byte_add(offset * logits.stride * 4),
+                rows,
+                ..logits
+            };
+            offset += rows;
+            (head.sequence, member)
+        })
+        .collect()
+}
+
+/// A single retained unit is sufficient for completely resident TP1. A
+/// successful commit releases the logical slot; the exclusive device lease
+/// stays held until the whole submission has drained. No expert ticket can
+/// be produced in this all-local route inventory.
+struct LocalPrefill<'e, 'w, 'a, 'p, 'x> {
+    executor: Option<&'e mut RankExecutor<'w, 'a>>,
+    active: Option<ActiveUnit<'e, 'w, 'a, 'static>>,
+    current: Option<usize>,
+    experts: &'e mut crate::shared::experts::rtx::exl3::Exl3Tp2<'x>,
+    submission: &'e mut PrefillSubmission<'p>,
+    consume: &'e mut dyn FnMut(&[(usize, DeviceLogits)]) -> Result<()>,
+    first_dense: usize,
+}
+
+impl<'e, 'w, 'a> LocalPrefill<'e, 'w, 'a, '_, '_> {
+    fn unit(&mut self, unit: &Unit) -> Result<&mut ActiveUnit<'e, 'w, 'a, 'static>> {
+        ensure!(
+            unit.slot == 0 && self.current == Some(unit.index),
+            "ERNIE local prefill slot ownership"
+        );
+        self.active
+            .as_mut()
+            .context("ERNIE local prefill has no active unit")
+    }
+}
+
+impl PrefillHooks for LocalPrefill<'_, '_, '_, '_, '_> {
+    type Ticket = std::convert::Infallible;
+
+    fn route(&self, _: usize) -> FfnRoute {
+        FfnRoute::Local
+    }
+
+    fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
+        ensure!(
+            unit.slot == 0 && self.current.is_none(),
+            "ERNIE local prefill slot is busy"
+        );
+        let input = self.submission.unit_input(unit)?;
+        if let Some(active) = self.active.as_mut() {
+            active.restart(input)?;
+        } else {
+            self.active = Some(
+                self.executor
+                    .take()
+                    .context("ERNIE local prefill owner")?
+                    .begin_input(UnitData::Owned(input))?,
+            );
+        }
+        self.current = Some(unit.index);
+        Ok(())
+    }
+
+    fn attention(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        // SAFETY: the enclosing submission requires admitted initialized
+        // cache state, and the shared schedule orders causal predecessors.
+        unsafe { self.unit(unit)?.attention(layer) }
+    }
+
+    fn local_ffn(&mut self, layer: usize, unit: &Unit) -> Result<()> {
+        if layer < self.first_dense {
+            self.unit(unit)?.dense(layer)
+        } else {
+            ensure!(
+                unit.slot == 0 && self.current == Some(unit.index),
+                "ERNIE local prefill slot ownership"
+            );
+            self.active
+                .as_mut()
+                .context("ERNIE local prefill has no active unit")?
+                .local_routed(layer, self.experts)
+        }
+    }
+
+    fn send_experts(&mut self, _: usize, _: &Unit) -> Result<Self::Ticket> {
+        anyhow::bail!("ERNIE resident prefill has no Spark route")
+    }
+
+    fn land_experts(&mut self, _: usize, _: &Unit, ticket: Self::Ticket) -> Result<()> {
+        match ticket {}
+    }
+
+    fn end_unit(&mut self, unit: &Unit) -> Result<()> {
+        self.unit(unit)?.head()
+    }
+
+    fn commit_unit(&mut self, unit: &Unit) -> Result<()> {
+        let members = self.unit(unit)?.complete_members()?;
+        (self.consume)(&members)?;
+        self.submission.complete_unit(unit)?;
+        self.current = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transformed_batch_read_is_ordered_before_head_reuse_after_consumer_error() -> Result<()> {
+        use crate::shared::memory::{Tag, device::Allocation};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.queued_experts(&library)?;
+        for physical in [&[1][..], &[1, 0][..]] {
+            let streams = physical.iter().map(|&id| Stream::new(Device { library: &library, id }))
+                .collect::<Result<Vec<_>>>()?;
+            let stream = &streams[0];
+            let device = stream.device;
+            for rows in [1, 64] {
+                let vocab = 3;
+                let bytes = rows * vocab * size_of::<f32>();
+                let plane = Allocation::new(device, bytes, Tag::workspace("test/ernie-head"))?;
+                let saved = Allocation::new(device, bytes, Tag::workspace("test/ernie-consumer"))?;
+                let initial = (0..rows * vocab).flat_map(|i| (i as f32).to_ne_bytes()).collect::<Vec<_>>();
+                let next = (0..rows * vocab).flat_map(|i| (-(i as f32) - 1.).to_ne_bytes()).collect::<Vec<_>>();
+                let view = transformed_view(plane.buffer, rows, vocab, stream)?;
+                assert_eq!((view.ptr, view.rows, view.stride, view.stream),
+                    (plane.buffer.ptr.cast_const(), rows, vocab, stream.raw));
+                if streams.len() == 2 {
+                    assert!(transformed_view(plane.buffer, rows, vocab, &streams[1]).is_err());
+                }
+                let src = Buffer { ptr: view.ptr.cast_mut(), ..plane.buffer };
+                // SAFETY: all host and device owners live through the final drain on the producing stream.
+                device.run(|| unsafe {
+                    library.copy_h2d_async(plane.buffer, &initial, stream.raw)?;
+                    let consumer = || -> Result<()> {
+                        library.copy_d2d_async(saved.buffer, src, bytes, view.stream)?;
+                        anyhow::bail!("later consumer enqueue failed")
+                    };
+                    assert!(consumer().is_err());
+                    library.copy_h2d_async(plane.buffer, &next, stream.raw)?;
+                    stream.drain()
+                })?;
+                let mut landed = vec![0; bytes];
+                stream.copy_d2h(&mut landed, saved.buffer)?;
+                assert_eq!(landed, initial);
+                stream.copy_d2h(&mut landed, plane.buffer)?;
+                assert_eq!(landed, next);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_stage_order_requires_each_routed_landing_before_next_attention() -> Result<()> {
+        let cfg = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
+        ))?)?;
+        let plan = stages(&cfg);
+        assert_eq!(plan[..2], [Stage::Attention(0), Stage::Dense(0)]);
+        for layer in 1..cfg.layers {
+            let at = 2 + (layer - 1) * 3;
+            assert_eq!(
+                plan[at..at + 3],
+                [
+                    Stage::Attention(layer),
+                    Stage::Route(layer),
+                    Stage::Land(layer)
+                ]
+            );
+        }
+        assert_eq!(plan.last(), Some(&Stage::Head));
+        // Pure schedule fixture: no expert owner is created or exercised.
+        use crate::shared::prefill_pipeline::{Step, prefill_schedule, sequence_units};
+        let routes = prefill_routes(&cfg, &vec![FfnRoute::Local; cfg.layers - cfg.first_dense])?;
+        let units = sequence_units(64, 64, 1, cfg.layers)?;
+        let scheduled = prefill_schedule(&routes, &units, 1)?;
+        let mut expected = vec![Step::Begin { unit: 0 }];
+        for layer in 0..cfg.layers {
+            expected.extend([
+                Step::Attention { layer, unit: 0 },
+                Step::Local { layer, unit: 0 },
+            ]);
+        }
+        expected.extend([Step::End { unit: 0 }, Step::Commit { unit: 0 }]);
+        assert_eq!(scheduled, expected);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod a00;

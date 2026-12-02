@@ -79,7 +79,8 @@ fn tensor_roles_follow_the_reference_contract() {
     assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.o_proj.suh", 2), Share::Split);
     assert_eq!(weights::share(&cfg, "model.layers.1.self_attn.o_proj.svh", 2), Share::Replicated);
     assert_eq!(weights::share(&cfg, "model.layers.7.self_attn.core_attention.indexer.linear_gate.weight", 2), Share::Optional);
-    assert_eq!(weights::share(&cfg, "model.embed_tokens.weight", 2), Share::Entry);
+    assert_eq!(weights::share(&cfg, "model.embed_tokens.weight", 2), Share::Split);
+    assert_eq!(weights::core_split("model.embed_tokens"), crate::formats::trellis_core::CoreSplit::Input);
     assert_eq!(weights::share(&cfg, "lm_head.weight", 2), Share::Split);
     assert_eq!(weights::share(&cfg, "lm_head.weight", 1), Share::Owner(0));
 }
@@ -94,6 +95,7 @@ fn plan_view_onboard(view: CoreView, rtx: usize, sparks: usize, onboard: Option<
     let input = testing::BudgetedPlanInput::from_checkpoint(Checkpoint::open_view(&selected).unwrap());
     let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
     let layout = options.layout.as_mut().unwrap();
+    layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
     layout.host_cache_bytes = Some(0);
     layout.onboard = onboard;
     input.plan(&options).unwrap()
@@ -177,6 +179,7 @@ fn installed_ernie55_views_classify_every_tensor() {
 #[test]
 #[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_ernie55_two_rtx_zero_sparks_fit_each_view() {
+    let mut shortfalls = Vec::new();
     for view in VIEWS {
         let report = plan_view(view, 2, 0);
         let layout = report.memory_layout.as_ref().unwrap();
@@ -185,11 +188,17 @@ fn installed_ernie55_two_rtx_zero_sparks_fit_each_view() {
         eprintln!("ernie55 2x RTX + 0 Sparks {view}: pool {} tokens, {used:?}", layout.pool_tokens);
         assert_eq!(report.attention_placement, crate::placement::AttentionPlacement::Layers);
         assert_eq!(report.onboard_layers, Some(42));
+        for rank in &layout.devices {
+            assert!(rank.items.iter().any(|i| i.group == "target EXL3 output" && i.bytes > 0));
+            assert!(rank.items.iter().any(|i| i.group.starts_with("target EXL3 shared.")));
+            assert!(!rank.items.iter().any(|i| i.group.ends_with(".wire")));
+        }
         // RFC v2.1 §4: every view, original included, holds at least the 2M-token pool.
-        assert!(layout.pool_tokens >= 2 << 20, "{view}: {}", layout.pool_tokens);
+        if layout.pool_tokens < 2 << 20 { shortfalls.push((view, layout.pool_tokens)); }
         // Planned: a layout, never a serving claim.
         assert!(!report.fits && !report.placement_supported);
     }
+    assert!(shortfalls.is_empty(), "2M pool shortfalls: {shortfalls:?}");
 }
 
 #[test]
@@ -208,13 +217,24 @@ fn installed_ernie55_one_rtx_one_to_eight_sparks_fit() {
         let onboarded = report.onboard_layers.unwrap();
         assert!(onboarded > 0 && onboarded < 42, "{onboarded}");
         // The Spark ranks hold exactly the slices of every layer the RTX does not.
-        let model = Model::open(&Checkpoint::open_view(&CheckpointView::select(&snapshot(), CoreView::K8Compact).unwrap()).unwrap()).unwrap();
-        let spark: u64 = layout.devices.iter().filter(|d| d.kind == DeviceKind::Spark)
-            .flat_map(|d| &d.items).filter(|i| i.category == cuteafd_core::memory_layout::Category::Experts)
-            .map(|i| i.bytes).sum();
-        let left: Vec<_> = model.cfg.routed_layers()[onboarded..].to_vec();
-        let expected: u64 = left.iter().map(|l| { let e = model.experts.target[l]; e.sliced + sparks as u64 * e.replicated }).sum();
-        assert_eq!(spark, expected, "{sparks} Sparks rank sum");
+        let selected = CheckpointView::select(&snapshot(), CoreView::K8Compact).unwrap();
+        let input = PlanInput::open_view(&selected).unwrap();
+        let catalog = input.expert_catalog().unwrap();
+        let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config).unwrap();
+        let routed = cfg.routed_layers();
+        let working = crate::placement::SparkWorkingSet { spark_ranks: sparks,
+            rtx_layers: routed[..onboarded].to_vec(), spark_layers: routed[onboarded..].to_vec(),
+            prefill_lanes: 1 };
+        for device in layout.devices.iter().filter(|device| device.kind == DeviceKind::Spark) {
+            let rank = device.index as usize;
+            let assigned = crate::placement::SparkAssignment::resident_from_catalog(catalog, &working,
+                rank, crate::placement::SparkResidentLayout::Exl3 { world: sparks, rank }).unwrap();
+            let experts: Vec<_> = device.items.iter().filter(|item|
+                item.category == cuteafd_core::memory_layout::Category::Experts).collect();
+            assert_eq!(experts.len(), 1);
+            assert_eq!(experts[0].bytes, assigned.resident_bytes, "TP{sparks} rank {rank}");
+            assert!(device.items.iter().any(|item| item.group == "rdma rings" && item.bytes > 0));
+        }
     }
 }
 
@@ -327,6 +347,7 @@ fn installed_ernie55_onboarding_reserves_a_pinned_pool() {
     let plan = |pool: Option<u64>| {
         let mut options = testing::SimCluster::rtx_pro(1, 2).host_gib(256, 256).plan_options();
         let layout = options.layout.as_mut().unwrap();
+        layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
         layout.host_cache_bytes = Some(0);
         layout.pool_tokens = pool;
         let report = input.plan(&options).unwrap();
@@ -358,4 +379,87 @@ fn installed_ernie55_refuses_unplanned_layouts() {
     let input = testing::BudgetedPlanInput::open(&snapshot()).unwrap();
     let report = input.plan(&options).unwrap();
     assert!(report.hints.iter().any(|h| h.what.contains("attention placement heads")), "{:?}", report.hints);
+}
+
+#[test]
+#[ignore = "requires the installed ERNIE MC snapshot (headers only)"]
+fn installed_target_catalog_selects_native_exl3_owners() -> Result<()> {
+    for core in VIEWS {
+        let view = CheckpointView::select(&snapshot(), core)?;
+        let catalog = crate::read_expert_catalog_view(&view)?;
+        assert_eq!(catalog.routed_experts().geometry()?, cuteafd_core::ExpertGeometry::ERNIE55_FLASH, "{core:?}");
+        let manifest = catalog.exl3().expect("native EXL3 catalog");
+        assert_eq!(manifest.package_name("ernie55f"), "exl3-ernie55f-k45-mul1");
+        assert_eq!(catalog.routed_experts().draft_stages, 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "reads installed selected checkpoint headers only"]
+fn installed_target_projection_arenas_follow_all_four_views() -> Result<()> {
+    use crate::families::ernie55_flash::projections::{TargetWeightPlan, LinearStorage};
+    for view in VIEWS {
+        let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot(), view)?)?;
+        let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
+        for ranks in [1,2] {
+            for rank in 0..ranks {
+                let plan = TargetWeightPlan::read(&cfg,&checkpoint,rank,ranks)?;
+                let groups = (0..8).filter(|g| g*ranks/8 == rank).collect::<Vec<_>>();
+                for g in 0..8 {
+                    let stem = format!("model.layers.0.self_attn.linear_o_group_proj.groups.{g}");
+                    assert_eq!(plan.linears.contains_key(&stem),groups.contains(&g));
+                    if let Some(p) = plan.linears.get(&stem) {
+                        assert_eq!(p.shape,[1024,4096]); assert!(!p.partial);
+                        if let LinearStorage::Bf16(t) = &p.storage { assert_eq!(t.rows,g*1024..(g+1)*1024); }
+                    }
+                }
+                for layer in cfg.mla_layers() {
+                    let stem = format!("model.layers.{layer}.self_attn.kv_a_proj_with_mqa");
+                    assert_eq!(plan.linears.contains_key(&stem), cfg.mla_owner(layer,ranks)==Some(rank));
+                    if let Some(p) = plan.linears.get(&stem) {
+                        assert_eq!(p.logical_outputs,576);
+                        assert_eq!(p.shape,[if view == CoreView::Original {576} else {640},4096]);
+                        assert!(!p.partial);
+                        let kvb=format!("model.layers.{layer}.self_attn.kv_b_proj");
+                        assert!(plan.absorbed.contains_key(&kvb));
+                        assert_eq!(plan.arena.view(&format!("{kvb}.uk")).unwrap().bytes(),64*512*192*2);
+                        assert_eq!(plan.arena.view(&format!("{kvb}.uv")).unwrap().bytes(),64*256*512*2);
+                    }
+                }
+                let p = &plan.linears["model.layers.0.self_attn.o_proj"];
+                assert_eq!(p.shape,[4096,8192/ranks]); assert_eq!(p.partial,ranks==2);
+                assert_eq!(plan.tensors["model.layers.0.self_attn.vha_postmix_U"].bytes(),64/ranks*16*2);
+                assert_eq!(plan.tensors["model.layers.0.self_attn.core_attention.attn_sink"].bytes(),64/ranks*4);
+                assert!(plan.linears.keys().chain(plan.tensors.keys()).all(|s| !s.starts_with("model.mtp.")));
+                assert!(plan.arena.views().values().all(|v| v.offset()%256==0));
+                assert_eq!(plan.mhc_scales.len(), 86);
+                let scales=&plan.mhc_scales["model.layers.0.self_attention_hyper_connection.scale"];
+                assert!(scales.iter().zip(["alpha_pre","alpha_post","alpha_res"]).all(|(t,s)| t.source.ends_with(s)&&t.bytes()==4));
+                let charges=crate::families::ernie55_flash::fit::coordinator_weights(&cfg,&checkpoint,ranks,false,4096)?;
+                assert_eq!(charges[rank].target+charges[rank].embedding,plan.arena.bytes() as u64);
+                let embedding = &plan.tensors["model.embed_tokens.weight"];
+                let columns = cfg.hidden * 2 / ranks;
+                assert_eq!(embedding.rows, 0..cfg.vocab);
+                assert_eq!(embedding.cols, rank * columns..(rank + 1) * columns);
+                if view.compact() {
+                    if let Ok(path)=std::env::var("CUTEAFD_ERNIE_E2_MANIFEST") {
+                        let manifest:serde_json::Value=serde_json::from_slice(&std::fs::read(path)?)?;
+                        let mut tested=std::collections::BTreeSet::new();
+                        for linear in plan.linears.values() {
+                            let LinearStorage::Trellis(w)=&linear.storage else {continue};
+                            let [n,k]=linear.shape;
+                            let side=if linear.partial {2}else{1};
+                            if tested.insert((k,n,side,w.bits)) {
+                                cuteafd_ffi::dense_trellis::validate_package_geometry_bits(&manifest,k,n,side,w.bits,"mul1",4096,
+                                    cuteafd_ffi::dense_trellis::TrellisDType::Bf16)?;
+                            }
+                        }
+                        assert!(!tested.is_empty());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

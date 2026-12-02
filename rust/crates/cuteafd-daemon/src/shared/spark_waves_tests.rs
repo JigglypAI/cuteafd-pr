@@ -1113,7 +1113,7 @@ fn gpu_decode_reduction_captured_before_first_wave_reads_replay_format() -> Resu
     let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
     let layout = RouteStaging::new(rows, 6, row_bytes)?;
     let exchange = Waves::start(&library, intake, echo, Vec::new(), vec![StagingArena::new(layout.bytes)?], false, storage)?;
-    let binding = exchange.reduction(0);
+    let binding = exchange.reduction(0)?;
     assert!(binding.fused.is_some(), "decode format is bound before any host-observed wave");
     let stream = crate::shared::spark_intake::WarmStream::new(library.as_ref())?;
     let output = DeviceAllocation::new(&library, rows * row_bytes, crate::shared::memory::TEST)?;
@@ -2109,5 +2109,33 @@ fn the_reply_pace_of_every_rank_reaches_the_exchange_counters() -> Result<()> {
     assert_eq!(units["units_total"], serde_json::json!([3, 0, 3, 0, 0, 0, 0, 0]));
     assert_eq!(units["busy_ns_total"], serde_json::json!([2_100_000, 0, 2_700_000, 0, 0, 0, 0, 0]));
     assert_eq!(units["idle_ns_total"], serde_json::json!([90_000, 0, 0, 0, 0, 0, 0, 0]));
+    Ok(())
+}
+
+#[test]
+fn fp32_rank_plane_order_and_final_destination_cover_every_spark_world() -> Result<()> {
+    const SUM: usize = 8;
+    const SCRATCH: usize = 9;
+    for ranks in 1..=8 {
+        let mut sequence = vec![Vec::<usize>::new(); 10];
+        for (rank, ids) in sequence.iter_mut().enumerate().take(ranks) {
+            ids.push(rank);
+        }
+        let sequence = std::cell::RefCell::new(sequence);
+        sum_rank_planes(0..ranks, ranks, SUM, SCRATCH, |dst, src| {
+            assert_eq!((ranks, dst, src), (1, SUM, 0));
+            let ids = sequence.borrow()[src].clone();
+            sequence.borrow_mut()[dst] = ids;
+            Ok(())
+        }, |a, b, out| {
+            assert_ne!(a, out);
+            assert_ne!(b, out);
+            let ids = [sequence.borrow()[a].as_slice(), &[b]].concat();
+            assert_eq!(ids, (0..=b).collect::<Vec<_>>());
+            sequence.borrow_mut()[out] = ids;
+            Ok(())
+        })?;
+        assert_eq!(sequence.borrow()[SUM], (0..ranks).collect::<Vec<_>>());
+    }
     Ok(())
 }

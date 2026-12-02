@@ -1,0 +1,474 @@
+//! Opt-in, cold, target-only original-view qualification on the resident pair.
+use super::{PairExecutor, startup::with_resident_pair};
+use crate::families::{
+    ernie55_flash::cache::Placement,
+    hy4_common::golden::{load_published_reference, score_window_direct_tail},
+};
+use crate::shared::{memory::device::Device, prefill_pipeline::Unit};
+use anyhow::{Context, Result, ensure};
+use cuteafd_bench::{
+    fidelity::{Run, verdict},
+    fidelity_dataset as dataset,
+    fidelity_precision::Precision,
+    reference::Window,
+};
+use cuteafd_engine::prefix::{PrefixFamily, RefPagePool};
+use cuteafd_ffi::NativeLibrary;
+use cuteafd_loader::{
+    families::ernie55_flash::{Ernie55FlashConfig, KvFormats, fit::FitRequest, kv::{HCA_SOURCE_PAGE, UNIT_TOKENS}},
+    placement::{Onboard, PoolFacts, reserve},
+    plan::{
+        PlanInput,
+        checkpoint::{CheckpointView, CoreView},
+    },
+};
+use serde_json::json;
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+fn path(key: &str) -> Result<PathBuf> {
+    std::env::var_os(key)
+        .map(Into::into)
+        .with_context(|| format!("missing {key}"))
+}
+
+fn check_window(w: &Window) -> Result<()> {
+    ensure!(
+        w.id == "a00"
+            && w.tokens.len() == 1855
+            && w.roles.len() == w.tokens.len()
+            && w.positions.len() == 512
+            && w.score_from == 1343,
+        "unexpected a00 extent"
+    );
+    ensure!(
+        w.positions
+            .iter()
+            .zip(1343..1855)
+            .all(|(p, i)| p.pos == i && p.next == w.tokens[i]),
+        "a00 target alignment"
+    );
+    ensure!(
+        w.roles[1343..]
+            .iter()
+            .filter(|r| r.as_str() == "gen")
+            .count()
+            == 68
+            && w.roles[1343..]
+                .iter()
+                .filter(|r| r.as_str() == "ctx")
+                .count()
+                == 444,
+        "a00 role mask"
+    );
+    Ok(())
+}
+
+fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>) -> FitRequest {
+    FitRequest {
+        device_sampling: None,
+        gpu_bytes: budgets,
+        spark_bytes: vec![],
+        drafter: false,
+        formats: KvFormats::DEFAULT,
+        pool: PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
+        onboard: Onboard::Auto,
+        decode_rows: 64,
+        prefill_waves: 1,
+        stage_rows: 4096,
+        prefix_mark_slots: 0,
+        reserve: reserve::gpu_item("ernie55_flash"),
+    }
+}
+
+#[test]
+#[ignore = "reads the sealed ERNIE reference and installed original checkpoint on CPU"]
+fn published_a00_inputs() -> Result<()> {
+    let input = PlanInput::open_view(&CheckpointView::select(
+        &path("CUTEAFD_SNAPSHOT")?,
+        CoreView::Original,
+    )?)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let reference = load_published_reference(
+        &path("ERNIE55_REFERENCE")?,
+        cfg.vocab,
+        dataset::ERNIE55_FLASH_CONFIG,
+        dataset::ERNIE55_FLASH_MANIFEST_SHA256,
+        "ERNIE E3",
+    )?;
+    let w = reference
+        .windows
+        .iter()
+        .find(|w| w.id == "a00")
+        .context("missing a00")?;
+    check_window(w)?;
+    let manifest = path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
+    let request = pilot_request(
+        &cfg,
+        vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
+    );
+    let inventory =
+        cuteafd_loader::families::ernie55_flash::fit::ExpertInventory::read(input.checkpoint())?;
+    let fit = cuteafd_loader::families::ernie55_flash::fit::solve(
+        &cfg,
+        &input,
+        &inventory,
+        &request,
+        Some(&manifest),
+    )
+    .map_err(anyhow::Error::msg)?;
+    ensure!(
+        fit.target_ranks.len() == 2
+            && fit.pool_tokens >= 2 * 1024 * 1024
+            && fit.onboarded == cfg.routed_layers().len(),
+        "a00 pilot admission"
+    );
+    Ok(())
+}
+
+fn write_failed_row(out: &Path, position: usize, row: &[f32]) -> Result<()> {
+    let mut file = std::io::BufWriter::new(fs::File::create_new(
+        out.join(format!("position-{position}.f32le")),
+    )?);
+    for value in row {
+        file.write_all(&value.to_le_bytes())?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+fn score_rows(
+    pair: &mut PairExecutor<'_, '_>,
+    pool: &mut RefPagePool,
+    w: &Window,
+    out: &Path,
+) -> Result<Vec<(usize, Vec<f32>)>> {
+    let first = w.score_from - 1;
+    let end = w.tokens.len() - 1;
+    ensure!(
+        pool.capacity() * pool.page_rows() >= 2 * 1024 * 1024,
+        "admitted pool below pilot floor"
+    );
+    let units = pool.alloc(end.div_ceil(pool.page_rows()))?;
+    let mut placement = Placement {
+        units,
+        slot: 0,
+        len: 0,
+        state_len: 0,
+        pending: false,
+    };
+    let prefix = pair.prefix();
+    prefix
+        .bind(&mut placement)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let rank = &pair.ranks[0];
+    let library = rank.stream.device.library;
+    let stream = rank.stream.raw;
+    let vocab = rank.cfg.vocab;
+    let width = rank.head_rows;
+    let unit = Unit {
+        index: 0,
+        sequence: 0,
+        segments: vec![],
+        rows: 0..first,
+        layers: 0..rank.cfg.layers,
+        slot: 0,
+        barrier: false,
+    };
+    // SAFETY: the pilot owns fresh pages and the reset sequence slot until the pair drains.
+    // It starts from no visible history. Every subsequent append starts at the committed frontier.
+    unsafe {
+        pair.prefill_resident(
+            &mut [&mut placement],
+            &[&w.tokens[..first]],
+            &[0],
+            &[unit],
+            pool,
+            &mut |heads| {
+                ensure!(
+                    heads.iter().all(|(_, h)| h.rows == 0),
+                    "unexpected prefix head"
+                );
+                Ok(())
+            },
+        )?;
+    }
+    let mut scored = Vec::with_capacity(w.positions.len());
+    for chunk in w.tokens[first..end].chunks(width) {
+        let position = placement.len + 1;
+        // SAFETY: the exclusive placement owns its entire writable tail. The pilot downloads
+        // borrowed heads synchronously on their producing stream before another unit can reuse them.
+        let h = unsafe { pair.score_resident(&mut [(&mut placement, chunk)], pool)? };
+        ensure!(
+            h.stream == stream && h.rows == chunk.len() && h.vocab == vocab,
+            "a00 rank-0 head geometry"
+        );
+        let batch = h.to_host(library)?;
+        for (i, row) in batch.chunks_exact(vocab).enumerate() {
+            if row.iter().any(|x| !x.is_finite()) {
+                write_failed_row(out, position + i, row)?;
+                anyhow::bail!("nonfinite logits at target position {}", position + i);
+            }
+            scored.push((position + i, row.to_vec()));
+        }
+    }
+    ensure!(
+        placement.state_len == end && scored.iter().map(|(p, _)| *p).eq(1343..1855),
+        "a00 scored coverage"
+    );
+    prefix.drain().map_err(|e| anyhow::anyhow!("{e}"))?;
+    pool.release(&placement.units);
+    Ok(scored)
+}
+
+#[test]
+#[ignore = "requires the exact E3 native seal, published a00 and an exclusive RTX pair"]
+fn original_resident_a00() -> Result<()> {
+    let snapshot = path("CUTEAFD_SNAPSHOT")?;
+    ensure!(
+        snapshot.file_name().and_then(|p| p.to_str())
+            == Some("09ff8d43b2f40f687082bb4b6e5eb316bc7ee423"),
+        "pilot checkpoint revision"
+    );
+    let input = PlanInput::open_view(&CheckpointView::select(&snapshot, CoreView::Original)?)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let reference = load_published_reference(
+        &path("ERNIE55_REFERENCE")?,
+        cfg.vocab,
+        dataset::ERNIE55_FLASH_CONFIG,
+        dataset::ERNIE55_FLASH_MANIFEST_SHA256,
+        "ERNIE E3",
+    )?;
+    let window = reference
+        .windows
+        .iter()
+        .find(|w| w.id == "a00")
+        .context("missing a00")?;
+    check_window(window)?;
+    let native = path("CUTEAFD_NATIVE_LIB")?;
+    let manifest = path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
+    let output = path("ERNIE55_PILOT_OUTPUT")?;
+    fs::create_dir(&output)?;
+    // SAFETY: this explicit hardware-only gate receives a source-verified native library.
+    let library = unsafe {
+        NativeLibrary::load_for_experts(&native, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)?
+    };
+    let mut budgets = Vec::new();
+    for id in [0, 1] {
+        let free = Device {
+            id,
+            library: &library,
+        }
+        .run(|| Ok(library.cuda_memory_info()?.0))?;
+        budgets.push(u64::try_from(free)?);
+    }
+    let request = pilot_request(&cfg, budgets);
+    let start = Instant::now();
+    // SAFETY: native library and packages are sealed before the pilot; all head copies are drained.
+    let rows = unsafe {
+        with_resident_pair(
+            &input,
+            &request,
+            [0, 1],
+            &native,
+            &manifest,
+            |pair, fit| {
+                let mut pool = RefPagePool::new(fit.target_ranks[0].cache.pages, HCA_SOURCE_PAGE);
+                score_rows(pair, &mut pool, window, &output)
+            },
+        )?
+    };
+    let score = score_window_direct_tail(window, &rows, cfg.vocab);
+    ensure!(
+        score.records.len() == 512 && score.missing == 0,
+        "incomplete a00 score"
+    );
+    let run = Run {
+        schema: "cuteafd.fidelity.run/2".into(),
+        arm: "original".into(),
+        checkpoint: "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC".into(),
+        family: Some("ernie55_flash".into()),
+        set_sha256: reference.set_sha256.clone(),
+        reference_sha256: dataset::ERNIE55_FLASH_MANIFEST_SHA256.into(),
+        tier: "a00-pilot".into(),
+        path_shape: "resident-pair-teacher-forced".into(),
+        kl_kind: "reference-top1024-plus-tail".into(),
+        verify_rows: Some(64),
+        dataset: Some(
+            json!({"repository":dataset::REPOSITORY,"revision":dataset::ERNIE55_FLASH_REVISION,
+            "config":dataset::ERNIE55_FLASH_CONFIG,"qualification":"reference"}),
+        ),
+        reference_selection: None,
+        standard_balance: None,
+        engine: "ernie55-e3-resident-tp2".into(),
+        settings: json!({"window":"a00","prefill_rows":4096,"rank_devices":[0,1],"spark_count":0}),
+        seconds: start.elapsed().as_secs_f64(),
+        score,
+        floor_top1: reference.expect.top1_min,
+        floor_kl: reference.expect.kl_max,
+        precision: Some(Precision::new(
+            4.,
+            "exl3",
+            false,
+            "published shared K4 MUL1 routed experts",
+        )?),
+        tripwire_expect: reference.expect.tripwires.clone(),
+    };
+    let decision = verdict(&run);
+    serde_json::to_writer_pretty(
+        fs::File::create_new(output.join("verdict.json"))?,
+        &json!({"run":run,"verdict":decision}),
+    )?;
+    if !decision.pass {
+        if let Some((r, (_, row))) = run
+            .score
+            .records
+            .iter()
+            .zip(&rows)
+            .find(|(r, _)| r.role == "gen" && (!r.agree || r.kl > decision.kl_max))
+        {
+            write_failed_row(&output, r.position, row)?;
+        }
+    }
+    ensure!(
+        decision.pass,
+        "a00 generated-row verdict: {:?}",
+        decision.reasons
+    );
+    Ok(())
+}
+
+// No public server or alternate scheduling path: submit ordinary NativeRequests
+// to the existing scheduler against the same a00 panel and allocating fit.
+#[test]
+#[ignore = "requires sealed native package, published a00 and exclusive GPU pair"]
+fn scheduler_resident_a00() -> Result<()> {
+    use crate::shared::{
+        loop_abort::LoopAbortConfig,
+        prefill_share::DecodeShareArgs, prefix::PrefixArgs,
+        token_io::SelectPlacement,
+    };
+    use clap::Parser;
+    use cuteafd_api::openai::{InferenceChunk, NativeRequest, probe::{Probe, ProbeRecord, ProbeSpec}};
+    use cuteafd_core::TargetSamplingParams;
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    #[derive(Parser)]
+    struct Args { #[command(flatten)] prefix: PrefixArgs }
+    let args = Args::try_parse_from(["test", "--prefix-cache-entries", "1",
+        "--host-cache-bytes", "0", "--prefix-partial", "off"])?;
+    let snapshot = path("CUTEAFD_SNAPSHOT")?;
+    ensure!(snapshot.file_name().and_then(|p| p.to_str()) ==
+        Some("09ff8d43b2f40f687082bb4b6e5eb316bc7ee423"), "checkpoint revision");
+    let input = PlanInput::open_view(&CheckpointView::select(&snapshot, CoreView::Original)?)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let reference = load_published_reference(&path("ERNIE55_REFERENCE")?, cfg.vocab,
+        dataset::ERNIE55_FLASH_CONFIG, dataset::ERNIE55_FLASH_MANIFEST_SHA256, "ERNIE scheduler")?;
+    let window = reference.windows.iter().find(|w| w.id == "a00").context("missing a00")?;
+    check_window(window)?;
+    let output = path("ERNIE55_PILOT_OUTPUT")?;
+    fs::create_dir(&output)?;
+    let dump = output.join("score-rows");
+    let native = path("CUTEAFD_NATIVE_LIB")?;
+    let manifest = path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
+    // SAFETY: the opt-in runner seals the native artifact and excludes other GPU jobs.
+    let library = unsafe { NativeLibrary::load_for_experts(&native, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? };
+    let budgets = [0, 1].into_iter().map(|id| Device { id, library: &library }
+        .run(|| Ok(u64::try_from(library.cuda_memory_info()?.0)?))).collect::<Result<Vec<_>>>()?;
+    let request = pilot_request(&cfg, budgets);
+    let start = Instant::now();
+    let stats = Mutex::new(serde_json::Value::Null);
+    let submit = |send: &mpsc::Sender<NativeRequest>, spec: ProbeSpec, sampling, max_tokens| -> Result<ProbeRecord> {
+        let probe = Probe::new(spec);
+        let (events, mut receive) = mpsc::unbounded_channel();
+        send.blocking_send(NativeRequest {
+            prompt: String::new(), literal_spans: vec![], constraint: None, images: vec![],
+            image_groups: vec![], media: vec![], audio: vec![], max_tokens, sampling,
+            stop_token_ids: vec![], events, probe: Some(probe.clone()), usage: None,
+            prefix_cache_source: Default::default(), finish_detail: Default::default(),
+        }).map_err(|_| anyhow::anyhow!("scheduler request channel closed"))?;
+        let mut finished = false;
+        while let Some(event) = receive.blocking_recv() {
+            if matches!(event?, InferenceChunk::Finish { .. }) { finished = true; }
+        }
+        let record = probe.record();
+        ensure!(finished && record.engine.as_deref() == Some("ernie55_flash") && record.error.is_none(),
+            "incomplete scheduler request: {:?}", record.error);
+        Ok(record)
+    };
+    let (scored, seed, restored) = std::thread::scope(|scope| {
+        let (send, mut receive) = mpsc::channel(1);
+        let client = scope.spawn(move || -> Result<_> {
+            let scored = submit(&send, ProbeSpec {
+                prompt_ids: Some(window.tokens.clone()), cold: true, no_speculation: true,
+                score_from: Some(window.score_from), score_path: Some("decode".into()),
+                verify_rows: Some(64), want: window.want(), dump_rows: Some(dump.clone()),
+                ..Default::default()
+            }, TargetSamplingParams::greedy(), 1)?;
+            // Non-greedy (seeded) full-vocabulary device selection at fresh prefill
+            // and decode; the warm request must restore its exact retained prompt.
+            let spec = ProbeSpec {
+                prompt_ids: Some(window.tokens[..window.score_from].to_vec()), no_speculation: true,
+                record_rows: 3, ..Default::default()
+            };
+            let sampling = TargetSamplingParams::new(0.75, 0.95, None, 0.0, 26)?;
+            let seed = submit(&send, spec.clone(), sampling, 3)?;
+            let restored = submit(&send, spec, sampling, 3)?;
+            Ok((scored, seed, restored))
+        });
+        // SAFETY: the opt-in runner verifies the native artifacts before loading.
+        let result = unsafe { super::startup::serve_resident(&input, request, [0, 1], &native,
+            &manifest, &mut receive, &stats, 1, vec![], DecodeShareArgs { decode_share: 0.2 },
+            args.prefix, LoopAbortConfig::default(), SelectPlacement::Device, || Ok(())) };
+        drop(receive);
+        let records = client.join().map_err(|_| anyhow::anyhow!("qualification client panicked"))?;
+        result?;
+        records
+    })?;
+    let stats = stats.into_inner().map_err(|_| anyhow::anyhow!("scheduler stats poisoned"))?;
+    serde_json::to_writer_pretty(fs::File::create_new(output.join("scheduler.json"))?,
+        &json!({"stats":stats,"score":scored,"seed":seed,"restored":restored}))?;
+    ensure!(scored.cached_tokens == 0 && scored.prompt_ids == window.tokens
+        && scored.score_path.as_deref() == Some("decode")
+        && scored.rows.iter().map(|r| r.position).eq(1343..1855)
+        && scored.rows.iter().all(|r| r.finite), "scored scheduler coverage");
+    let mut score = window.score(&scored.rows);
+    cuteafd_bench::fidelity_rows::score_compact(cfg.vocab, window, &output.join("score-rows"), &mut score)?;
+    let run = Run {
+        schema: "cuteafd.fidelity.run/2".into(), arm: "original".into(),
+        checkpoint: "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC".into(),
+        family: Some("ernie55_flash".into()), set_sha256: reference.set_sha256.clone(),
+        reference_sha256: dataset::ERNIE55_FLASH_MANIFEST_SHA256.into(),
+        tier: "a00-scheduler".into(), path_shape: "shared-scheduler-teacher-forced".into(),
+        kl_kind: "reference-top1024-plus-tail".into(), verify_rows: Some(64),
+        dataset: Some(json!({"repository":dataset::REPOSITORY,"revision":dataset::ERNIE55_FLASH_REVISION,
+            "config":dataset::ERNIE55_FLASH_CONFIG,"qualification":"reference"})),
+        reference_selection: None, standard_balance: None, engine: "ernie55-shared-scheduler-tp2".into(),
+        settings: json!({"window":"a00","prefill_rows":4096,"rank_devices":[0,1],"spark_count":0,"device_sampling":true}),
+        seconds: start.elapsed().as_secs_f64(), score,
+        floor_top1: reference.expect.top1_min, floor_kl: reference.expect.kl_max,
+        precision: Some(Precision::new(4., "exl3", false, "published shared K4 MUL1 routed experts")?),
+        tripwire_expect: reference.expect.tripwires.clone(),
+    };
+    let decision = verdict(&run);
+    serde_json::to_writer_pretty(fs::File::create_new(output.join("verdict.json"))?,
+        &json!({"run":run,"verdict":decision}))?;
+    ensure!(decision.pass, "scheduler generated-row verdict: {:?}", decision.reasons);
+    ensure!(seed.cached_tokens == 0 && restored.cached_tokens == window.score_from
+        && seed.prompt_ids == restored.prompt_ids && seed.generated.len() == 3
+        && seed.generated == restored.generated && seed.rows.len() == 3 && restored.rows.len() == 3
+        && seed.rows.iter().zip(&restored.rows).all(|(a,b)| a.finite && b.finite && a.position == b.position && a.hash == b.hash),
+        "exact restore did not reproduce seeded tokens and raw-logit hashes");
+    let cache = &stats["prefix_cache"];
+    ensure!(cache["pages"].as_u64().context("scheduler pages")? * HCA_SOURCE_PAGE as u64 >= 2 * 1024 * 1024
+        && cache["mark_slots"] == 4 && cache["exact_hits"] == 1 && cache["device_hits"] == 1
+        && cache["host_hits"] == 0 && cache["approximate_replay_hits"] == 0
+        && cache["restore_failures"] == 0 && stats["verify"]["rows"]["1"] == 4,
+        "scheduler prefix ownership/frontier or verify coverage: {stats}");
+    Ok(())
+}
