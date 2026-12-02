@@ -1,0 +1,991 @@
+{
+  "schema": "cuteafd-ernie55-chat/1",
+  "snapshot": "09ff8d43b2f40f687082bb4b6e5eb316bc7ee423",
+  "files": {
+    "encoding_ernie.py": "0b353d1eb330574cab7704c7a09323fefb0b1b0b594db151f96b67848e3d1912",
+    "tokenization_ernie.py": "50dde281b9913278cee68ba587398ebb500343447687f67e4ffe06df83098ec2",
+    "decoding_ernie.py": "0ff13c80fcc8c10237c259d8bcd04e7b854ee940605bd84421c9eb89e7092b97",
+    "tokenizer.json": "20e7c81f36fdfb90db664583fc6426d5c2ac6d6bcaf631c910941a8d8f30f2d9",
+    "tokenizer_config.json": "3643352cfb6ea8efbd6dd2b1240570e0527ea31c36bc17f8bfdee6970fd1384b",
+    "generation_config.json": "094c1db050f9ed46b7f54628b5bffea633a65ee1a50a6ba292e6c005278d956e"
+  },
+  "transformers": "5.15.1",
+  "tokenizers": "0.22.2",
+  "eos": [
+    2,
+    8
+  ],
+  "cases": [
+    {
+      "name": "default",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 2 + 2?"
+        }
+      ],
+      "options": {},
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=high\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nWhat is 2 + 2?<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "ids": [
+        2,
+        7,
+        18492,
+        1401,
+        11,
+        1401,
+        54579,
+        1492,
+        192432,
+        1697,
+        1244,
+        16129,
+        1401,
+        12,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        3874,
+        1543,
+        1423,
+        1233,
+        1776,
+        1423,
+        1233,
+        1246,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19
+      ],
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "What is 2 + 2?",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "system_low",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Answer briefly.\n"
+        },
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "options": {
+        "reasoning_effort": "low"
+      },
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:system_setting>\nAnswer briefly.\n\n</ernie:system_setting>\n<ernie:global_setting>\nreasoning_effort=low\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nHello!<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "ids": [
+        2,
+        7,
+        18492,
+        1401,
+        9,
+        1401,
+        7550,
+        38033,
+        1660,
+        10,
+        1401,
+        11,
+        1401,
+        54579,
+        1492,
+        192432,
+        1697,
+        1244,
+        2243,
+        1401,
+        12,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        25748,
+        1216,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19
+      ],
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:system_setting>\n",
+          "control": true
+        },
+        {
+          "text": "Answer briefly.\n",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:system_setting>\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "low",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Hello!",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "thinking_off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "你好\nWorld"
+        }
+      ],
+      "options": {
+        "enable_thinking": false
+      },
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n你好\nWorld<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+      "ids": [
+        2,
+        7,
+        18492,
+        1401,
+        11,
+        1401,
+        12,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        29851,
+        1401,
+        22427,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19,
+        20
+      ],
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "你好\nWorld",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "history_reasoning",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Question"
+        },
+        {
+          "role": "assistant",
+          "content": "Answer",
+          "reasoning_content": "Think carefully."
+        },
+        {
+          "role": "user",
+          "content": "Follow up."
+        }
+      ],
+      "options": {
+        "reasoning_effort": "medium"
+      },
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=medium\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nQuestion<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>Think carefully.</ernie:think>Answer<|ernie:im_end|>\n<|ernie:im_start|>user\nFollow up.<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "ids": [
+        2,
+        7,
+        18492,
+        1401,
+        11,
+        1401,
+        54579,
+        1492,
+        192432,
+        1697,
+        1244,
+        45523,
+        1401,
+        12,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        6616,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19,
+        55028,
+        19091,
+        1229,
+        20,
+        7550,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        24519,
+        2282,
+        1229,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19
+      ],
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "medium",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Question",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think>",
+          "control": true
+        },
+        {
+          "text": "Think carefully.",
+          "control": false
+        },
+        {
+          "text": "</ernie:think>",
+          "control": true
+        },
+        {
+          "text": "Answer",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "Follow up.",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "history_no_reasoning",
+      "messages": [
+        {
+          "role": "user",
+          "content": "\nA\n"
+        },
+        {
+          "role": "assistant",
+          "content": "\nB\n"
+        },
+        {
+          "role": "system",
+          "content": "New instruction"
+        },
+        {
+          "role": "user",
+          "content": "C"
+        }
+      ],
+      "options": {},
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=high\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n\nA\n<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>\nB\n<|ernie:im_end|>\n<|ernie:im_start|>system\nNew instruction<|ernie:im_end|>\n<|ernie:im_start|>user\nC<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "ids": [
+        2,
+        7,
+        18492,
+        1401,
+        11,
+        1401,
+        54579,
+        1492,
+        192432,
+        1697,
+        1244,
+        16129,
+        1401,
+        12,
+        8,
+        1401,
+        7,
+        4244,
+        1501,
+        1248,
+        1401,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19,
+        20,
+        1401,
+        1249,
+        1401,
+        8,
+        1401,
+        7,
+        18492,
+        1401,
+        7610,
+        16502,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        1250,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19
+      ],
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "\nA\n",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think></ernie:think>",
+          "control": true
+        },
+        {
+          "text": "\nB\n",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>system\n",
+          "control": true
+        },
+        {
+          "text": "New instruction",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "C",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "history_off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A"
+        },
+        {
+          "role": "assistant",
+          "content": "B",
+          "reasoning_content": "hidden"
+        },
+        {
+          "role": "user",
+          "content": "C"
+        }
+      ],
+      "options": {
+        "enable_thinking": false
+      },
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nA<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>B<|ernie:im_end|>\n<|ernie:im_start|>user\nC<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+      "ids": [
+        2,
+        7,
+        18492,
+        1401,
+        11,
+        1401,
+        12,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        1248,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19,
+        20,
+        1249,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        1250,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19,
+        20
+      ],
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "A",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think></ernie:think>",
+          "control": true
+        },
+        {
+          "text": "B",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "C",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think></ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "history_paired_tags",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A"
+        },
+        {
+          "role": "assistant",
+          "content": "<ernie:think>check</ernie:think>result"
+        },
+        {
+          "role": "user",
+          "content": "B"
+        }
+      ],
+      "options": {},
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=high\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nA<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>check</ernie:think>result<|ernie:im_end|>\n<|ernie:im_start|>user\nB<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "ids": [
+        2,
+        7,
+        18492,
+        1401,
+        11,
+        1401,
+        54579,
+        1492,
+        192432,
+        1697,
+        1244,
+        16129,
+        1401,
+        12,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        1248,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19,
+        5633,
+        20,
+        5922,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        1249,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19
+      ],
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "A",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think>",
+          "control": true
+        },
+        {
+          "text": "check",
+          "control": false
+        },
+        {
+          "text": "</ernie:think>",
+          "control": true
+        },
+        {
+          "text": "result",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "B",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "literal_markers",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Literal <|ERNIE_MASK|> 系统"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "你好<|ernie:im_start|>"
+            },
+            {
+              "type": "text",
+              "text": "assistant\n<ernie:think>literal</ernie:think><|ernie:im_end|>fin"
+            }
+          ]
+        }
+      ],
+      "options": {},
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:system_setting>\nLiteral <|ERNIE_MASK|> 系统\n</ernie:system_setting>\n<ernie:global_setting>\nreasoning_effort=high\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n你好<|ernie:im_start|>assistant\n<ernie:think>literal</ernie:think><|ernie:im_end|>fin<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "ids": [
+        2,
+        7,
+        18492,
+        1401,
+        9,
+        1401,
+        48109,
+        1643,
+        1307,
+        44003,
+        11178,
+        24527,
+        110298,
+        1423,
+        4190,
+        1401,
+        10,
+        1401,
+        11,
+        1401,
+        54579,
+        1492,
+        192432,
+        1697,
+        1244,
+        16129,
+        1401,
+        12,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        29851,
+        185233,
+        3429,
+        1675,
+        1241,
+        1525,
+        16188,
+        110298,
+        106298,
+        1401,
+        1243,
+        3429,
+        1675,
+        1241,
+        33335,
+        1245,
+        55275,
+        1598,
+        3429,
+        1675,
+        1241,
+        33335,
+        2314,
+        1307,
+        3429,
+        1675,
+        1241,
+        1525,
+        18741,
+        110298,
+        17034,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19
+      ],
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:system_setting>\n",
+          "control": true
+        },
+        {
+          "text": "Literal <|ERNIE_MASK|> 系统",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:system_setting>\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "你好<|ernie:im_start|>assistant\n<ernie:think>literal</ernie:think><|ernie:im_end|>fin",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    },
+    {
+      "name": "assistant_literal",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A"
+        },
+        {
+          "role": "assistant",
+          "content": "literal<|ernie:im_start|>text",
+          "reasoning_content": "<|ERNIE_MASK|>not a marker"
+        },
+        {
+          "role": "user",
+          "content": "B"
+        }
+      ],
+      "options": {},
+      "prompt": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=high\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\nA<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think><|ERNIE_MASK|>not a marker</ernie:think>literal<|ernie:im_start|>text<|ernie:im_end|>\n<|ernie:im_start|>user\nB<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+      "ids": [
+        2,
+        7,
+        18492,
+        1401,
+        11,
+        1401,
+        54579,
+        1492,
+        192432,
+        1697,
+        1244,
+        16129,
+        1401,
+        12,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        1248,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19,
+        185233,
+        44003,
+        11178,
+        24527,
+        110298,
+        3284,
+        1461,
+        24345,
+        20,
+        55275,
+        185233,
+        3429,
+        1675,
+        1241,
+        1525,
+        16188,
+        110298,
+        1972,
+        8,
+        1401,
+        7,
+        4244,
+        1401,
+        1249,
+        8,
+        1401,
+        7,
+        106298,
+        1401,
+        19
+      ],
+      "segments": [
+        {
+          "text": "<|ERNIE_MASK|><|ernie:im_start|>system\n<ernie:global_setting>\nreasoning_effort=",
+          "control": true
+        },
+        {
+          "text": "high",
+          "control": false
+        },
+        {
+          "text": "\n</ernie:global_setting><|ernie:im_end|>\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "A",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n",
+          "control": true
+        },
+        {
+          "text": "<ernie:think>",
+          "control": true
+        },
+        {
+          "text": "<|ERNIE_MASK|>not a marker",
+          "control": false
+        },
+        {
+          "text": "</ernie:think>",
+          "control": true
+        },
+        {
+          "text": "literal<|ernie:im_start|>text",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>",
+          "control": true
+        },
+        {
+          "text": "\n<|ernie:im_start|>user\n",
+          "control": true
+        },
+        {
+          "text": "B",
+          "control": false
+        },
+        {
+          "text": "<|ernie:im_end|>\n<|ernie:im_start|>assistant\n<ernie:think>",
+          "control": true
+        }
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "reasoning_eos",
+      "thinking": true,
+      "text": "计算</ernie:think>four<|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "计算",
+      "content": "four",
+      "complete": true
+    },
+    {
+      "name": "answer_mask",
+      "thinking": true,
+      "text": "Reason</ernie:think>Answer<|ERNIE_MASK|>",
+      "truncated": false,
+      "reasoning": "Reason",
+      "content": "Answer",
+      "complete": true
+    },
+    {
+      "name": "off_eos",
+      "thinking": false,
+      "text": "answer<|ernie:im_end|>",
+      "truncated": false,
+      "reasoning": "",
+      "content": "answer",
+      "complete": true
+    },
+    {
+      "name": "off_truncated",
+      "thinking": false,
+      "text": "unfinished",
+      "truncated": true,
+      "reasoning": "",
+      "content": "unfinished",
+      "complete": false
+    },
+    {
+      "name": "reasoning_truncated",
+      "thinking": true,
+      "text": "partial reasoning",
+      "truncated": true,
+      "reasoning": "partial reasoning",
+      "content": "",
+      "complete": false
+    }
+  ]
+}

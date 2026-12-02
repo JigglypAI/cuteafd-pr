@@ -62,6 +62,7 @@ pub enum ModelEncoding {
     Inkling(Arc<inkling2::InklingEncoding>),
     /// Hy4-flash: checkpoint chat template, `<think:opensource>` reasoning and `:opensource` XML tool calls.
     Hy4Flash(Arc<hy4_flash::Hy4Encoding>),
+    Ernie55Flash(Arc<ernie55_flash::ErnieEncoding>),
 }
 
 impl ModelEncoding {
@@ -88,6 +89,7 @@ impl ModelEncoding {
             Self::MiniMax(encoding) => encoding.tokens().eos.clone(),
             Self::Inkling(encoding) => encoding.tokens().eos.clone(),
             Self::Hy4Flash(encoding) => encoding.tokens().eos.clone(),
+            Self::Ernie55Flash(encoding) => encoding.eos_token_ids(),
         }
     }
 
@@ -99,6 +101,7 @@ impl ModelEncoding {
             Self::Kimi(_) | Self::Mistral(_) | Self::MiniMax(_) | Self::Inkling(_) => None,
             Self::Step5(encoding) => Some(encoding.tokens().think_close),
             Self::Hy4Flash(encoding) => Some(encoding.tokens().think_close),
+            Self::Ernie55Flash(encoding) => Some(encoding.think_close_token_id()),
             Self::Muse(_) => None,
         }
     }
@@ -251,6 +254,7 @@ impl ModelProfile {
                 ids
             }
             ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41 | ModelEncoding::Kimi(_) => self.eos_token_ids.clone(),
+            ModelEncoding::Ernie55Flash(encoding) => encoding.eos_token_ids(),
         }
     }
 }
@@ -267,7 +271,7 @@ mod admission;
 mod constraints;
 mod tools;
 pub mod chat;
-use chat::{deepseek, glm5, hy4_flash, inkling2, kimi, muse, mistral, minimax, qwen4, step5};
+use chat::{deepseek, ernie55_flash, glm5, hy4_flash, inkling2, kimi, muse, mistral, minimax, qwen4, step5};
 pub use constraints::NativeConstraint;
 mod images;
 pub mod media;
@@ -690,6 +694,7 @@ enum Templated {
     Inkling(Arc<inkling2::InklingEncoding>),
     /// Hy4-flash: checkpoint chat template, `<think:opensource>` reasoning and `:opensource` XML tool calls.
     Hy4Flash(Arc<hy4_flash::Hy4Encoding>),
+    Ernie55Flash(Arc<ernie55_flash::ErnieEncoding>),
 }
 
 impl Templated {
@@ -698,6 +703,7 @@ impl Templated {
     /// `reasoning_effort` from the request itself.
     fn thinking(&self, body: &Value) -> Result<glm5::GlmThinking, String> {
         match self {
+            Self::Ernie55Flash(_) => ernie55_flash::thinking(body),
             Self::Glm(encoding) => glm5::resolve_glm_thinking(body, encoding.thinking_off()),
             Self::Qwen(_) | Self::Kimi(_) => Ok(glm5::GlmThinking { enabled: glm5::resolve_thinking(body)?, effort: None }),
             Self::Step5(_) => {
@@ -727,6 +733,7 @@ impl Templated {
 
 /// The family's generated-text parser in front of the OpenAI chunk generator.
 enum OutputProcessor {
+    Ernie55Flash(glm5::GlmStreamProcessor<ChatGenerator, ernie55_flash::ErnieOutputParser>),
     Inkling(glm5::GlmStreamProcessor<ChatGenerator, inkling2::InklingOutputParser>),
     Hy4Flash(glm5::GlmStreamProcessor<ChatGenerator, hy4_flash::Hy4OutputParser>),
     Deepseek(glm5::GlmStreamProcessor<ChatGenerator, deepseek::parser::DeepseekOutputParser>),
@@ -742,6 +749,7 @@ enum OutputProcessor {
 impl OutputProcessor {
     fn process(self, input: impl futures::Stream<Item = InferenceChunk> + Send + 'static) -> ChatChunks {
         match self {
+            Self::Ernie55Flash(processor) => Box::pin(processor.process(input)),
             Self::Deepseek(processor) => Box::pin(processor.process(input)),
             Self::Glm(processor) => Box::pin(processor.process(input)),
             Self::Qwen(processor) => Box::pin(processor.process(input)),
@@ -833,6 +841,8 @@ impl Built {
 /// free of side effects except claiming a benchmark probe.
 pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, mut body: Value)
     -> Result<Built, Rejection> {
+    let ernie_text = matches!(profile.encoding, ModelEncoding::Ernie55Flash(_));
+    if ernie_text { ernie55_flash::validate_text_request(&body).map_err(Rejection::bad)?; }
     if matches!(profile.encoding, ModelEncoding::MiniMax(_)) {
         minimax::vision::validate_policy(&body).map_err(|message| Rejection {
             status:StatusCode::BAD_REQUEST,message:message.clone(),retry:false,
@@ -869,7 +879,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
         }
     }
     let mut shield = literals::Shield::new(&body);
-    if !matches!(profile.encoding, ModelEncoding::Kimi(_)) {
+    if !matches!(profile.encoding, ModelEncoding::Kimi(_) | ModelEncoding::Ernie55Flash(_)) {
         shield.messages(&mut body, &profile.literal_tokens);
     }
     let audio_sources = if profile.capabilities.audio {
@@ -905,6 +915,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     } else { media_sources };
     // Families rendered from the checkpoint's own chat template.
     let glm = match &profile.encoding {
+        ModelEncoding::Ernie55Flash(encoding) => Some(Templated::Ernie55Flash(encoding.clone())),
         ModelEncoding::Glm(encoding) => Some(Templated::Glm(encoding.clone())),
         ModelEncoding::Qwen(encoding) => Some(Templated::Qwen(encoding.clone())),
         ModelEncoding::Kimi(encoding) => Some(Templated::Kimi(encoding.clone())),
@@ -1030,21 +1041,25 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     };
     let max_tokens = limits.requested_output(converted.inference_options.max_tokens).map_err(Rejection::bad)?;
     let response_validator = constraints::response_validator(response_format.as_ref()).map_err(Rejection::bad)?;
-    let syntax = match &glm_request {
-        Some((Templated::Glm(_), _, _)) => tools::ToolSyntax::GlmXml,
-        Some((Templated::Qwen(_), _, _)) | Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml,
-        Some((Templated::Kimi(_), _, _)) => tools::ToolSyntax::KimiXtml,
-        Some((Templated::Muse(_), _, _)) => tools::ToolSyntax::MuseAtem,
-        Some((Templated::Mistral(_), _, _)) => tools::ToolSyntax::MistralCalls,
-        Some((Templated::MiniMax(_), _, _)) => tools::ToolSyntax::MiniMaxXml,
-        Some((Templated::Inkling(_), _, _)) => tools::ToolSyntax::InklingJson,
-        Some((Templated::Hy4Flash(_), _, _)) => tools::ToolSyntax::Hy4Xml,
-        None => tools::ToolSyntax::Dsml,
+    let tool_constraints = if ernie_text { None } else {
+        let syntax = match &glm_request {
+            Some((Templated::Glm(_), _, _)) => tools::ToolSyntax::GlmXml,
+            Some((Templated::Qwen(_), _, _)) | Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml,
+            Some((Templated::Kimi(_), _, _)) => tools::ToolSyntax::KimiXtml,
+            Some((Templated::Muse(_), _, _)) => tools::ToolSyntax::MuseAtem,
+            Some((Templated::Mistral(_), _, _)) => tools::ToolSyntax::MistralCalls,
+            Some((Templated::MiniMax(_), _, _)) => tools::ToolSyntax::MiniMaxXml,
+            Some((Templated::Inkling(_), _, _)) => tools::ToolSyntax::InklingJson,
+            Some((Templated::Hy4Flash(_), _, _)) => tools::ToolSyntax::Hy4Xml,
+            Some((Templated::Ernie55Flash(_), _, _)) => unreachable!("ERNIE text preflight"),
+            None => tools::ToolSyntax::Dsml,
+        };
+        tools::ToolConstraints::new(&converted.conversation.tools,
+            converted.conversation.tool_choice, selection.required, parallel,
+            assistance || response_format.as_ref().is_some_and(|v| v["type"] != "text"), syntax).map_err(Rejection::bad)?
     };
-    let tool_constraints = tools::ToolConstraints::new(&converted.conversation.tools,
-        converted.conversation.tool_choice, selection.required, parallel,
-        assistance || response_format.as_ref().is_some_and(|v| v["type"] != "text"), syntax).map_err(Rejection::bad)?;
     let constraint = match (&profile.encoding, profile.encoding.think_close_token_id()) {
+        (ModelEncoding::Ernie55Flash(_), _) => Ok(None),
         (ModelEncoding::Inkling(_), _) => constraints::inkling_response_constraint(response_format.clone(), tool_constraints.as_ref()),
         (ModelEncoding::Muse(_), _) if !converted.conversation.thinking_mode =>
             constraints::response_constraint(response_format.clone(), false, tool_constraints.as_ref(), 0),
@@ -1074,7 +1089,14 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     let generator = Tapped { inner: ChatCompletionRequest::chunk_generator(&converted, id.clone(), model.clone())
         .with_include_usage(!streaming || include_usage), tap: tap.clone() };
     let expanded_media_probe = probe.as_ref().is_some_and(|p| !p.spec.media.is_empty() || !p.spec.audio.is_empty());
+    let mut direct_literals = None;
     let (prompt, image_sources, processor) = match glm_request {
+        Some((Templated::Ernie55Flash(encoding), raw, thinking)) => {
+            let (prompt, spans) = encoding.render(&raw, &thinking).map_err(Rejection::bad)?;
+            direct_literals = Some(spans);
+            let parser = ernie55_flash::ErnieOutputParser::new(thinking.enabled, stop_sequences.clone());
+            (prompt, Vec::new(), OutputProcessor::Ernie55Flash(glm5::GlmStreamProcessor::new(generator, parser)))
+        }
         Some((Templated::Kimi(encoding), mut raw, thinking)) => {
             // Keep selected tools and the rendered declaration in agreement.
             if let Some(name) = selection.name() {
@@ -1239,7 +1261,8 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     if image_sources.len() > cuteafd_loader::V41_MAX_IMAGES {
         return Err(Rejection::bad("at most 16 images are supported"));
     }
-    let (prompt, literal_spans) = shield.finish(prompt, matches!(profile.encoding, ModelEncoding::DeepseekV41));
+    let (prompt, literal_spans) = if let Some(spans) = direct_literals { (prompt, spans) }
+        else { shield.finish(prompt, matches!(profile.encoding, ModelEncoding::DeepseekV41)) };
     Ok(Built { prompt, literal_spans, constraint, max_tokens, sampling, stop_token_ids, processor, validator,
         work: MediaWork { images: image_sources, media: media_sources, audio: audio_sources },
         probe, streaming, include_usage, id, model, stop_sequences, tap, finish_detail })
