@@ -141,7 +141,8 @@ def check_serving(path, kvq, groups):
         baseline = torch.cat([run(i, i + 1, "", False) for i in (0, 1)])
         for paged in (False, True):
             assert torch.equal(run(0, 2, "_i8", paged), baseline), (dim, paged, "mixed length")
-            assert torch.equal(run(0, 1, "_i8", paged), baseline[:1]), (dim, paged, "single")
+            assert torch.equal(run(0, 1, "_i8", paged), baseline[:1]), (dim, paged, "short singleton")
+            assert torch.equal(run(1, 2, "_i8", paged), baseline[1:]), (dim, paged, "long singleton")
         assert torch.all(scratch[size:] == 0xA5)
         print(f"PASS production i8 D{dim}: fused rotary, signed 32/64-bit slots, paged/ring mixed-length attention")
 

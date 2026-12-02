@@ -1035,7 +1035,7 @@ fn named_draft_kv<'a>(args: &PlanArgs, cfg: &'a std::collections::BTreeMap<Strin
 fn resolve_draft_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     if let Some(value) = named_draft_kv(args, cfg) {
         args.draft_kv_cache = match family {
-            "glm5" | "glm5_flash" => cuteafd_core::GqaPlaneKvLayout::parse_float_draft(value),
+            "glm5" | "glm5_flash" | "minimax_m3" => cuteafd_core::GqaPlaneKvLayout::parse_float_draft(value),
             _ => cuteafd_core::parse_single_kv(value),
         }.with_context(|| format!("{family} {DRAFT_KV_CACHE}={value}"))?;
     }

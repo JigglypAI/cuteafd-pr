@@ -5,11 +5,20 @@ use cuteafd_core::GqaPlaneKvLayout;
 use anyhow::{ensure, Context, Result};
 
 impl RecurrentBlockConfig {
+    fn cache_record_bytes(&self, format: GqaPlaneKvLayout, rank: usize, ranks: usize, lead: usize) -> Result<usize> {
+        let local = self.rank(rank, ranks, lead)?;
+        let dim = self.transformer.head_dim;
+        if format == GqaPlaneKvLayout::I8 {
+            ensure!(matches!(dim, 64 | 128) && (1..=4096).contains(&local.kv_heads),
+                "integer recurrent dSpark planes require 64- or 128-wide heads and 1..=4096 local KV heads");
+        }
+        format.plane_record_bytes(local.kv_heads, dim).checked_mul(2).context("recurrent draft record bytes overflow")
+    }
+
     /// Full-layer pages follow the admitted target token pool, not concurrency
     /// times max context. Window layers retain their own exact per-slot rings.
     pub fn cache_layout(&self, slots: usize, context: usize, target_tokens: usize,
         format: GqaPlaneKvLayout, rank: usize, ranks: usize, lead: usize) -> Result<DraftCacheLayout> {
-        let local = self.rank(rank, ranks, lead)?;
         ensure!(slots > 0 && super::super::supports_sequences(slots) && context > 0
             && context <= self.transformer.max_position && target_tokens > 0,
             "recurrent draft cache capacity exceeds checkpoint");
@@ -17,8 +26,7 @@ impl RecurrentBlockConfig {
         let pages = target_tokens.div_ceil(page_rows);
         let full_rows = pages.checked_mul(page_rows).context("recurrent draft page rows overflow")?;
         ensure!(full_rows <= i32::MAX as usize, "recurrent draft page indices exceed native extent");
-        let plane = format.plane_record_bytes(local.kv_heads, self.transformer.head_dim);
-        let record_bytes = plane.checked_mul(2).context("recurrent draft record bytes overflow")?;
+        let record_bytes = self.cache_record_bytes(format, rank, ranks, lead)?;
         let mut full_bytes = 0usize;
         let mut window_bytes = 0usize;
         let mut full_layers = 0;
@@ -49,10 +57,9 @@ impl RecurrentBlockConfig {
     /// One full-context draft page on `rank`: [`cuteafd_core::prefix::DRAFT_PAGE_ROWS`] rows of
     /// every full layer's K|V, as [`DraftCacheLayout::page_bytes`] of [`Self::cache_layout`].
     pub fn draft_page_bytes(&self, format: GqaPlaneKvLayout, rank: usize, ranks: usize, lead: usize) -> Result<usize> {
-        let local = self.rank(rank, ranks, lead)?;
+        let record = self.cache_record_bytes(format, rank, ranks, lead)?;
         let full = self.context.iter().filter(|policy| matches!(policy, ContextPolicy::Full)).count();
-        format.plane_record_bytes(local.kv_heads, self.transformer.head_dim).checked_mul(2)
-            .and_then(|record| record.checked_mul(full))
+        record.checked_mul(full)
             .and_then(|bytes| bytes.checked_mul(cuteafd_core::prefix::DRAFT_PAGE_ROWS as usize))
             .context("recurrent draft page bytes overflow")
     }
@@ -60,9 +67,7 @@ impl RecurrentBlockConfig {
     /// Only bounded local planes are snapshotted; full-context pages are retained
     /// through the shared prefix attachment/page pool, never copied into a ring.
     pub fn window_mark_bytes(&self, format: GqaPlaneKvLayout, rank: usize, ranks: usize, lead: usize) -> Result<usize> {
-        let local = self.rank(rank, ranks, lead)?;
-        let record = format.plane_record_bytes(local.kv_heads, self.transformer.head_dim)
-            .checked_mul(2).context("recurrent mark record overflow")?;
+        let record = self.cache_record_bytes(format, rank, ranks, lead)?;
         let feature=self.transformer.hidden.checked_mul(2).context("recurrent mark feature overflow")?;
         self.context.iter().try_fold(16usize.checked_add(feature).context("recurrent mark metadata overflow")?, |sum, policy| {
             let bytes = match policy { ContextPolicy::Full => 0,
@@ -125,6 +130,14 @@ mod tests {
                     assert_eq!(2*cache.window_bytes, wider.window_bytes);
                 }
             }
+        }
+        let mut unsupported = c.clone();
+        for dim in [96, 192] {
+            unsupported.transformer.head_dim = dim;
+            let kv = GqaPlaneKvLayout::I8;
+            assert!(unsupported.cache_layout(1, 1, 1, kv, 0, 1, 0).is_err());
+            assert!(unsupported.draft_page_bytes(kv, 0, 1, 0).is_err());
+            assert!(unsupported.window_mark_bytes(kv, 0, 1, 0).is_err());
         }
         assert!(c.cache_layout(0, 1, 1, GqaPlaneKvLayout::Fp8, 0, 1, 0).is_err());
         assert!(c.cache_layout(1, usize::MAX, 1, GqaPlaneKvLayout::Fp8, 0, 1, 0).is_err());
