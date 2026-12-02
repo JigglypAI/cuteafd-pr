@@ -1,5 +1,4 @@
 """scripts/dev/land-pr: verify, merge, then promote current on every host, fail-closed."""
-import fcntl
 import hashlib
 import copy
 from datetime import timedelta
@@ -10,10 +9,8 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import subprocess
 import sys
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -202,6 +199,23 @@ def test_failed_remote_copy_leaves_no_partial_publication_and_does_not_merge(wor
     assert run(world, hosts=hosts) == 2
     assert 'failed verification' in capsys.readouterr().err
     assert world.merged == [] and not list((world.remote / 'placement-inputs').glob(f'*{world.head}*'))
+
+
+@pytest.mark.parametrize('status', [405, 409, 422])
+def test_rejected_merge_retains_http_reason_without_false_concurrency(world, monkeypatch, capsys, status):
+    real_run = land.subprocess.run
+    def gh_or_git(args, **kwargs):
+        if args[:2] == ['gh', 'api']:
+            return SimpleNamespace(returncode=1, stdout=f'HTTP/2.0 {status} Rejected\n\n{{"message":"private reply"}}', stderr='private stderr')
+        return real_run(args, **kwargs)
+    monkeypatch.setattr(land.subprocess, 'run', gh_or_git)
+    plan = land.Plan(7, world.head, world.base)
+    with pytest.raises(land.Refused, match='merge request failed or was not confirmed'):
+        land.merge(plan)
+    err = capsys.readouterr().err
+    assert f'HTTP {status}' in err and 'another merge landed concurrently' not in err
+    assert 'private reply' not in err and 'private stderr' not in err
+    assert git(world.origin, 'rev-parse', 'dev') == world.base
 
 
 def test_concurrent_merge_is_detected_and_current_is_not_flipped(world, capsys):
@@ -908,6 +922,51 @@ def test_timeout_records_only_link(monkeypatch):
     monkeypatch.setattr(land.subprocess, 'run', lambda args, **kw: calls.append(args) or SimpleNamespace(returncode=0))
     land.record_pr_operation(19, 18, 'merge', {}, 'start', 'end', 'b'*40, None, {'kind':'api_merge'})
     assert len(calls) == 1 and '--merge' in calls[0] and '--receipt-file' not in calls[0]
+
+
+def test_cas_submission_has_separate_bounded_budget(monkeypatch, tmp_path):
+    monkeypatch.setattr(land, 'swarm_root', lambda: Path('/mock'))
+    monkeypatch.setattr(land, 'BUILDS', tmp_path)
+    elapsed = [0]
+    monkeypatch.setattr(land, 'time', SimpleNamespace(monotonic=lambda: elapsed[0]))
+    receipt = receipt_inputs('merge')
+    def late_proof(*args):
+        elapsed[0] = 20
+        return receipt
+    monkeypatch.setattr(land, 'operation_receipt', late_proof)
+    calls = []
+    def cli(args, **kwargs):
+        calls.append(kwargs['timeout'])
+        assert '--receipt-file' in args
+        assert json.loads(Path(args[args.index('--receipt-file')+1]).read_text()) == receipt
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(land.subprocess, 'run', cli)
+    land.record_pr_operation(19, 18, 'merge', receipt['expected'], receipt['started_at'], receipt['finished_at'],
+                             receipt['merge_sha'], None, receipt['proof']['operation'],
+                             (receipt['finished_at'], 20))
+    assert calls == [15]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize('status,expected', [
+    ('422 Unprocessable Entity', 'creation refused'),
+    ('500 Server Error', 'create result unclear'),
+])
+def test_create_rejection_or_uncertainty_logged_without_retry(world, tmp_path, monkeypatch, capfd, status, expected):
+    seed_local_branch(world)
+    gh_log = make_fake_gh(tmp_path, monkeypatch, f"""
+if [ "$1 $2" = "pr list" ]; then echo '[]'; exit 0; fi
+if [ "$1 $2 $3 $4" = "api --include --method POST" ]; then
+  printf 'HTTP/2.0 {status}\n\n%s\n' '{{"message":"private reply"}}'
+  exit 1
+fi
+exit 1
+""")
+    assert run_branch(world, pr_title='test', pr_body='private body') == 0
+    err = capfd.readouterr().err
+    assert expected in err and 'private reply' not in err and 'private body' not in err
+    assert gh_log.read_text().count('api --include --method POST') == 1
+    assert git(world.origin, 'rev-parse', 'dev') == world.head
 
 
 def test_cas_uses_real_changed_ref_response_and_rejects_noop(world):

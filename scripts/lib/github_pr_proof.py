@@ -47,13 +47,20 @@ def body(row):
     return '' if value is None else value
 
 
+class GithubRequestRefused(ValueError):
+    """An explicit HTTP 4xx response (never include the response body)."""
+
+
 def gh_response(args, status, timeout):
     """Use only the explicit HTTP status and body of the actual request."""
     out = subprocess.run(['gh', 'api', '--include', *args], capture_output=True, text=True, timeout=timeout)
-    if out.returncode:
-        raise ValueError('GitHub request failed')
     header, separator, raw = out.stdout.partition('\n\n')
     line, _, fields = header.partition('\n')
+    refused = re.fullmatch(r'HTTP/[\d.]+ (4\d\d)(?: .*)?', line)
+    if separator and refused:
+        raise GithubRequestRefused(f'GitHub refused request (HTTP {refused.group(1)})')
+    if out.returncode:
+        raise ValueError(f'GitHub request failed (gh exit {out.returncode}; result unclear)')
     require(separator and re.fullmatch(r'HTTP/[\d.]+ ' + str(status) + r'(?: .*)?', line),
             'ambiguous GitHub response status')
     return Parser().parsestr(fields), json.loads(raw)

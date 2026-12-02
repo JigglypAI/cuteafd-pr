@@ -54,7 +54,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
-from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -62,7 +61,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import select
 import shlex
 import shutil
 import subprocess
@@ -82,9 +80,6 @@ BUILDS = cuteafd_paths.builds_root(REPO)
 STORES = {'all': 'placement-inputs', 'v4': 'v4-placement-inputs'}
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 HEX = re.compile(r'[0-9a-f]{64}\Z')
-CREATE_TIMEOUT = 30  # seconds for the one PR create request
-NOTES_TIMEOUT = 5  # total seconds to wait for output that isn't ready for the record lines
-RECORD_TIME = '%Y-%m-%dT%H:%M:%SZ'
 FINGERPRINT = ('sparkinfer_revision', 'source_tree_sha256', 'engine_sources_sha256', 'selection_sources_sha256')
 
 # Executed with python3 on every host (locally too), reading arguments from argv
@@ -263,10 +258,11 @@ def pr_merge(number, head):
     try:
         return pr_proof.mutation('PUT', f'repos/{REPOSITORY}/pulls/{number}/merge',
                                  {'sha': head, 'merge_method': 'merge'}, 200, 600)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         # A timeout, rejected race, or unreadable response may follow a real
         # merge. The caller must verify both parents before any promotion.
-        log(f'warning: PR #{number} merge response unavailable; verifying origin/{BASE}')
+        detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+        log(f'warning: PR #{number} merge response unavailable ({detail}); verifying origin/{BASE}')
         return None
 
 
@@ -508,11 +504,9 @@ def record_pr_operation(number, merge_id, operation=None, expected=None, started
             except Exception:
                 log(f'warning: PR #{number} lacks complete operation proof; activity stays unread')
         def submit(args):
-            timeout = 15 if observation is None else min(15, observation[1] - time.monotonic())
-            # A verified link attempt has already run before the push in CAS mode.
-            if timeout > 0:
-                return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=swarm_env())
-            return None
+            # The finalized proof has already met the observation deadline.
+            # Local durable submission gets its own bounded budget.
+            return subprocess.run(args, capture_output=True, text=True, timeout=15, env=swarm_env())
 
         if receipt is not None:
             BUILDS.mkdir(parents=True, exist_ok=True)
@@ -627,8 +621,17 @@ def ensure_best_effort_pr(plan_, title=None, body=None):
             commits = []
         expected['commit_oids'] = commits
         started_at = pr_operation_time()
-        response = pr_proof.mutation('POST', f'repos/{REPOSITORY}/pulls',
-                                     dict(base=BASE, head=branch, title=pr_title, body=pr_body), 201, 30)
+        try:
+            response = pr_proof.mutation('POST', f'repos/{REPOSITORY}/pulls',
+                                         dict(base=BASE, head=branch, title=pr_title, body=pr_body), 201, 30)
+        except pr_proof.GithubRequestRefused as error:
+            log(f'warning: best-effort PR creation refused ({error}); continuing with direct local push')
+            return None
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            # Do not print the subprocess exception: it may contain the full
+            # request arguments, including the title/body.
+            log(f'warning: best-effort PR create result unclear ({type(error).__name__}); not retrying; continuing with direct local push')
+            return None
         finished_at = pr_operation_time()
         url = response.get('html_url')
         number = pr_number(url)
@@ -874,6 +877,8 @@ def merge(plan_, merge_pr=pr_merge):
     dev = git('rev-parse', f'refs/remotes/origin/{BASE}')
     parents = git('rev-list', '--parents', '-n', '1', dev).split()[1:]
     if parents != [plan_.base, plan_.head]:
+        if dev == plan_.base and (not isinstance(response, dict) or response.get('merged') is not True):
+            raise Refused(f'PR #{plan_.pr} merge request failed or was not confirmed; origin/{BASE} unchanged; current was NOT flipped.')
         raise Refused(f'origin/{BASE} {dev[:12]} has parents {parents}, not ({plan_.base[:12]}, {plan_.head[:12]}): '
                       'another merge landed concurrently; current was NOT flipped. Check its inputs and rerun the flip.')
     return dev
