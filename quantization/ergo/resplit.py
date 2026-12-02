@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 from array import array
-from collections import Counter
 from copy import deepcopy
 import hashlib
 import json
@@ -26,14 +25,14 @@ SPLITS = ("calibration", "heldout")
 
 
 def assign(rows, component):
-    """Select the nearest tenth of distinct examples by seeded independent hash rank."""
+    """Select the nearest fifth of distinct examples by seeded independent hash rank."""
     def key(row):
         token_hash = row["input_ids_sha256"]
         return hashlib.sha256(canonical([POLICY, SEED, component, token_hash])).digest(), token_hash
     ordered = sorted(rows, key=key)
-    count = (len(rows) + 5) // 10
+    count = (len(rows) + 2) // 5
     if not 0 < count < len(rows):
-        raise ValueError("component too small for a nonempty 90/10 split")
+        raise ValueError("component too small for a nonempty 80/20 split")
     return {r["input_ids_sha256"] for r in ordered[:count]}
 
 
@@ -93,7 +92,7 @@ def prepare(parent, output):
     if by_split["calibration"] & by_split["heldout"] or set.union(*by_split.values()) != owner.keys():
         raise ValueError("split ownership is incomplete or overlapping")
     traces = {s: {r["record_id"] for r in groups["long_context"]} for s, groups in assigned.items()}
-    audit = dict(policy=POLICY, seed=SEED, heldout_fraction="1/10 records rounded to nearest",
+    audit = dict(policy=POLICY, seed=SEED, heldout_fraction="1/5 records rounded to nearest",
                  parent_manifest_sha256=PARENT_SHA, removed_exact_duplicates=duplicates,
                  cross_split_exact_duplicates=0, shared_long_context_traces=sorted(set.intersection(*traces.values())),
                  screening_overlap={s: len(keys & screening_hashes) for s, keys in by_split.items()},
