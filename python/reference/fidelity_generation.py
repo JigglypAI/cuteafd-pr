@@ -571,8 +571,17 @@ def parse_qwen_response(text, tools, *, thinking_prefix=False):
 
 class HFClient(TextGenerator):
     def __init__(self, renderer, cache, *, checkpoint, family, snapshot, identity):
-        if family != "qwen3_5":
-            raise ValueError("local HF generation currently supports the dense Qwen reference only")
+        if family == "lfm3":
+            import torch
+            import transformers
+            from families.lfm3.model import CHECKPOINT, REVISION, SOURCE_HASHES
+            if checkpoint != CHECKPOINT or Path(snapshot).name != REVISION:
+                raise ValueError("LFM3 HF generation requires the pinned official BF16 checkpoint")
+            identity = {**identity, "source_pin": SOURCE_HASHES, "attention": "eager",
+                        "repetition_penalty": 1.0, "torch": torch.__version__, "cuda": torch.version.cuda,
+                        "transformers": transformers.__version__}
+        elif family != "qwen3_5":
+            raise ValueError("unsupported local HF generation family")
         self.snapshot, self.model = Path(snapshot), None
         super().__init__(renderer, cache, checkpoint=checkpoint, family=family,
                          identity={**identity, "text_source": "hf", "dtype": "bf16", "do_sample": False})
@@ -580,7 +589,12 @@ class HFClient(TextGenerator):
     def generate(self, body):
         import importlib.util
         import torch
-        if self.model is None:
+        if self.model is None and self.family == "lfm3":
+            from families.lfm3.model import load_model
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+            self.model = load_model(self.snapshot)
+        elif self.model is None:
             path = Path(__file__).resolve().parents[2] / "scripts/qualify/qwen3_5/reference.py"
             spec = importlib.util.spec_from_file_location("qwen35_generation_reference", path)
             module = importlib.util.module_from_spec(spec)
@@ -603,13 +617,32 @@ class HFClient(TextGenerator):
         ids = torch.tensor([prompt], dtype=torch.long, device="cuda:0")
         with torch.inference_mode():
             output = self.model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
-                                         do_sample=False, max_new_tokens=body["max_tokens"], use_cache=True)
+                                         do_sample=False, max_new_tokens=body["max_tokens"], use_cache=True,
+                                         **({"repetition_penalty": 1.0} if self.family == "lfm3" else {}))
         return {"generated": output[0, len(prompt):].tolist()}
 
     def __call__(self, body):
         record = self.cache.get(body, lambda: self.generate(body))
         generated = record["response"]["generated"]
         text = self.renderer.tokenizer.decode(generated, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+        if self.family == "lfm3":
+            # The checkpoint parser takes the pre-filled thinking prefix. Preserve generated
+            # IDs verbatim even if adjacent BPE pieces have a shorter canonical spelling.
+            message = self.renderer.tokenizer.parse_response(
+                text, prefix=self.renderer.render(body), tools=body.get("tools"))
+            calls = message.get("tool_calls") or []
+            if calls and generated[-1] == self.renderer.tokenizer.eos_token_id:
+                for i, call in enumerate(calls):
+                    call["id"] = f"call_{len(body['messages'])}_{i}"
+                    call["function"]["arguments"] = json.dumps(call["function"]["arguments"])
+            else:
+                calls = []
+            message["tool_calls"] = calls
+            return self.result(body, generated, message, {
+                **self.identity, "date": record["date"], "reasoning_content": message.get("reasoning_content", ""),
+                "content": message.get("content", ""), "tool_calls": calls,
+                "raw_response_sha256": hashlib.sha256(canonical(record["response"])).hexdigest(),
+                "retokenization": "none: native generated ids and checkpoint response_template"})
         if token_ids(self.renderer.tokenizer, text) != generated:
             raise ValueError("HF generated span does not re-tokenize losslessly")
         # The stop token is scored, but is not assistant content on the next fixture turn.

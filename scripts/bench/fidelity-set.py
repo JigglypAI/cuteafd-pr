@@ -28,7 +28,7 @@ from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_generation import token_ids
 
 FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "step5", "kimi_k3", "kimi_k31",
-            "muse_spark", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash")
+            "muse_spark", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3")
 REPO_FILES = ["rust/crates/cuteafd-api/src/openai/probe.rs", "scripts/bench/bench-agentic-session.py",
               "python/reference/families/deepseek_v41/golden.py", "rust/crates/cuteafd-bench/src/client.rs",
               "scripts/bench/make-fidelity-reference.py", "rust/crates/cuteafd-bench/src/reference.rs",
@@ -1155,8 +1155,8 @@ def main(argv=None):
                 probe = EngineClient(renderer, a.response_cache, checkpoint=a.checkpoint, family=a.family,
                                      base=a.engine_base, token=a.bench_token, identity=identity, timeout=a.timeout)
             else:
-                if a.family != "qwen3_5" or config.get("model_type") != "qwen3_5":
-                    p.error("HF backend requires the official dense Qwen3.5 reference")
+                if a.family not in ("qwen3_5", "lfm3") or config.get("model_type") != a.family:
+                    p.error("HF backend requires an official dense Qwen3.5 or LFM3 reference")
                 probe = HFClient(renderer, a.response_cache, checkpoint=a.checkpoint, family=a.family,
                                  snapshot=snapshot, identity=identity)
             arm = {"checkpoint": a.checkpoint, **probe.identity,

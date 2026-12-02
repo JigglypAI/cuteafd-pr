@@ -23,27 +23,8 @@ def lse(values):
     return peak + np.log(np.exp(values - peak).sum(dtype=np.float64))
 
 
-def validate_reference_only(root, *, seal=False):
-    """Validate an oracle dataset without implying engine parity or calibration."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'python/reference'))
-    from fidelity_windows import load_set, validate_qualification, canonical, validate_text_source
-    root = root.resolve()
-    golden = root / 'golden'
-    manifest = load_set(golden / 'windows.json')
-    validate_text_source(manifest)
-    meta = json.loads((golden / 'meta.json').read_text())
-    for key in ('family', 'checkpoint', 'set_sha256'):
-        if meta.get(key) != manifest[key]:
-            raise ValueError(f'golden/set {key} mismatch')
-    identity = meta['snapshot_identity']
-    snapshot = manifest.get('reference_snapshot', {
-        key: manifest['generation_arm'][key] for key in
-        ('checkpoint', 'snapshot_revision', 'config_sha256', 'tokenizer_sha256')
-        if key in manifest['generation_arm']})
-    if any(identity.get(key) != value for key, value in snapshot.items()):
-        raise ValueError('golden snapshot identity mismatch')
-    proof = meta.get('prefix_qualification')
-    validate_qualification(proof, manifest, identity)
+def verify_raw_prefix(golden, manifest, identity, proof):
+    from fidelity_windows import load_set
     probes = list(golden.glob('prefix-gate-*/meta.json'))
     if len(probes) != 1:
         raise ValueError('reference requires one raw prefix probe')
@@ -76,6 +57,33 @@ def validate_reference_only(root, *, seal=False):
     observed = prefix_comparison(*arrays)
     if not observed['passed'] or any(observed[k] != proof[k] for k in observed):
         raise ValueError('raw prefix qualification failed')
+
+
+def validate_reference_only(root, *, seal=False):
+    """Validate an oracle dataset without implying engine parity or calibration."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'python/reference'))
+    from fidelity_windows import load_set, validate_reference, canonical, validate_text_source
+    root = root.resolve()
+    golden = root / 'golden'
+    manifest = load_set(golden / 'windows.json')
+    validate_text_source(manifest)
+    meta = json.loads((golden / 'meta.json').read_text())
+    for key in ('family', 'checkpoint', 'set_sha256'):
+        if meta.get(key) != manifest[key]:
+            raise ValueError(f'golden/set {key} mismatch')
+    identity = meta['snapshot_identity']
+    snapshot = manifest.get('reference_snapshot', {
+        key: manifest['generation_arm'][key] for key in
+        ('checkpoint', 'snapshot_revision', 'config_sha256', 'tokenizer_sha256')
+        if key in manifest['generation_arm']})
+    if any(identity.get(key) != value for key, value in snapshot.items()):
+        raise ValueError('golden snapshot identity mismatch')
+    validate_reference(meta, manifest)
+    if meta.get('geometry') == 'official-full':
+        proof_key = 'official_full'
+    else:
+        proof_key = 'prefix_qualification'
+        verify_raw_prefix(golden, manifest, identity, meta[proof_key])
     if meta.get('mtp') is not False or meta.get('use_cache') is not False or meta.get('attention') != 'eager':
         raise ValueError('reference execution policy differs')
     entries = {w['id']: w for w in meta['windows']}
@@ -92,7 +100,8 @@ def validate_reference_only(root, *, seal=False):
             raise ValueError('converted reference identity mismatch')
     if (compact.get('quick_windows') != manifest['quick_windows']
             or compact.get('source', {}).get('snapshot_identity') != identity
-            or compact.get('source', {}).get('prefix_qualification') != proof):
+            or compact.get('source', {}).get(proof_key) != meta[proof_key]
+            or compact.get('source', {}).get('geometry', 'tiled') != meta.get('geometry', 'tiled')):
         raise ValueError('compact reference provenance mismatch')
     row_entries = {w['id']: w for w in rows['windows']}
     compact_entries = {w['id']: w for w in compact['windows']}
