@@ -215,6 +215,7 @@ impl Family for Ernie55Flash {
             else { return None };
         Some(TensorRole::layer(component, layer))
     }
+    fn component_hint(&self, _component: Component) -> Option<Hint> { None }
     fn optional(&self, component: Component) -> bool {
         matches!(component, Component::Speculator | Component::SpeculatorExpert)
     }

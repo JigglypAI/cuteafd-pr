@@ -1491,6 +1491,10 @@ if [[ "$family" == ernie55_flash ]]; then
   cfg[GATEWAY]=off
   [[ -n "$(get GRAPH_PREWARM)" ]] || cfg[GRAPH_PREWARM]=off
   [[ "$(get PREFIX_PARTIAL off)" == off ]] || release_die "ERNIE requires exact prefix frontiers (PREFIX_PARTIAL=off)"
+  [[ "$(get PREFILL_PACKING unrestricted)" == unrestricted ]] || release_die "ERNIE requires unrestricted prefill packing"
+  [[ "$(get PREFILL_WAVES 1)" == 1 ]] || release_die "ERNIE requires exactly one prefill wave"
+  [[ -z "$(get SPARK_PREFILL_REPLY_FORMAT)$(get SPARK_DECODE_REPLY_FORMAT)" ]] ||
+    release_die "ERNIE Spark replies require native FP32 (do not set a reply format override)"
   [[ -z "$(get SPECULATOR_MODEL_ID)$(get SPECULATOR_MODEL_REVISION)" ]] || release_die "ERNIE uses only its bundled dSpark"
 fi
 if [[ "$family" == qwen3_5 ]]; then
@@ -1713,7 +1717,10 @@ if [[ "$family" == kimi_k3 ]]; then kimi_requested_speculator="$speculator"; spe
 # MiniMax uses its bundled native drafter on whole, Layers and Heads placements.
 if [[ ( "$family" == minimax_m3 || "$family" == inkling2 ) && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dspark; fi
 if [[ "$family" == ernie55_flash && ( -z "$speculator" || "$speculator" == auto ) ]]; then
-  speculator=dspark
+  speculator=off
+  if python3 -c 'import json,sys; sys.exit(not bool(json.load(open(sys.argv[1])).get("dspark_target_layer_ids")))' "$snapshot/$selected_config"; then
+    speculator=dspark
+  fi
 fi
 if [[ "$family" == inkling2_mini && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=dflash2; fi
 # Qwen resolves auto only after expert admission, not from configured inventory.
@@ -2743,10 +2750,12 @@ audio_encoder_hash=""
     fi
   done
   plan_draft_args+=(--host-cache-bytes "$plan_host_cache")
+    if [[ "$family" != ernie55_flash ]]; then
   case "$(get EXPERT_USAGE on)" in
     on) plan_draft_args+=(--expert-usage) ;;
     off) plan_draft_args+=(--expert-usage=false) ;;
   esac
+    fi
   if [[ "$family" == qwen4 && -n "$(get SPECULATOR_DEPTH)" ]]; then
     plan_draft_args+=(--native-mtp-layers "$(get SPECULATOR_DEPTH)")
   fi

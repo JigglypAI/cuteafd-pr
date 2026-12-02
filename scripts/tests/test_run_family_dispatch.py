@@ -8308,11 +8308,12 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks):
     example = ROOT / f"examples/configs/ernie55-flash-exl3-k4-mc-{topology}.config"
     result = _family_launch_result(tmp_path, config, "test/ernie", _real_planner_keys(example.read_text()), root_launcher=True)
     assert result.returncode == 0, result.stderr
-    serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-ernie55f --snapshot" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     for flag, value in [("--core-view", "k8-compact"), ("--mla-kv-cache", "fp8"),
                         ("--draft-kv-cache", "fp8"), ("--host-cache-bytes", "0")]:
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value
+    assert "cuteafd --graph-no-prewarm serve-ernie55f --snapshot" in serve
     assert "--decode-graphs true" in serve and "--decode-graphs on" in plan
     assert "--dspark=true" in serve and "--speculator dspark" in plan
     assert "--rtx-expert-layers auto" in serve and "--coordinator-weight-budget-gib" not in serve
@@ -8336,4 +8337,4 @@ def test_ernie_public_launch_refuses_unqualified_settings(tmp_path, extra, messa
     result = _family_launch_result(tmp_path, config, "test/ernie",
         "CORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
     assert result.returncode == 2 and message in result.stderr, result.stderr
-    assert "cuteafd serve-ernie55f --snapshot" not in result.stderr
+    assert "serve-ernie55f --snapshot" not in result.stderr
