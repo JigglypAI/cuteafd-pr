@@ -124,7 +124,10 @@ def test_remote_cleanup_requires_positive_ack(monkeypatch, tmp_path):
     identity = dict(repo_id=recipe.TARGET_REPO, revision='b'*40, manifest_sha256='c'*64)
     published = dict(identity, schema='test', status='passed', identity={'schema':'test'},
                      files={'a': dict(sha256='f'*64, bytes=2, hub_oid='f'*64, path='private')})
-    def remote(cmd, input, **kwargs):
+    real_run = subprocess.run
+    def remote(cmd, input=None, **kwargs):
+        if cmd[0] != 'ssh':
+            return real_run(cmd, input=input, **kwargs)
         assert 'StrictHostKeyChecking=yes' in cmd[3] or '-oStrictHostKeyChecking=yes' in cmd
         assert b'private' not in input
         return SimpleNamespace(returncode=0, stdout=b'{}')
