@@ -29,6 +29,46 @@ fn official_ernie_render_and_source_segments() {
 }
 
 #[test]
+fn ernie_literal_text_and_renderer_controls_have_distinct_spans() {
+    // Ordinary user discussion of a printed protocol tag remains text;
+    // only renderer-sourced tags are controls. No model/weight fixture or
+    // handwritten IDs are needed to test this byte-boundary contract.
+    let body = json!({"messages":[{"role":"user","content":"The printed <ernie:think> tag is text."}]});
+    let tokens = LiteralTokens::new([MASK, START, END, THINK, THINK_END,
+        "<ernie:global_setting>", "</ernie:global_setting>"].into_iter().map(str::to_owned));
+    let (text, spans) = render_segments(&body, &thinking(&body).unwrap()).unwrap().prompt(&tokens);
+    let covered = |start, end| spans.iter().any(|span| span.start <= start && span.end >= end);
+    let literal = text.find("The printed ").unwrap();
+    let literal_end = literal + "The printed <ernie:think> tag is text.".len();
+    assert!(covered(literal, literal_end));
+    for (start, spelling) in text.match_indices(THINK) {
+        assert_eq!(covered(start, start + spelling.len()), (literal..literal_end).contains(&start));
+    }
+    for (start, spelling) in text.match_indices(START) {
+        assert!(!covered(start, start + spelling.len()));
+    }
+    assert!(spans.windows(2).all(|pair| pair[0].end < pair[1].start));
+    assert!(spans.iter().all(|span| text.get(span.clone()).is_some()));
+}
+
+#[test]
+fn ernie_reasoning_effort_keeps_pinned_spelling() {
+    for effort in [json!("none"), json!("HIGH"), json!("High"), json!("minimal"), json!(1)] {
+        for explicit_off in [false, true] {
+            let body = json!({"enable_thinking": !explicit_off, "reasoning_effort":effort});
+            assert!(thinking(&body).is_err());
+        }
+    }
+    for effort in ["low", "medium", "high"] {
+        let t = thinking(&json!({"reasoning_effort":effort})).unwrap();
+        assert!(t.enabled);
+        assert_eq!(t.effort.as_deref(), Some(effort));
+        let t = thinking(&json!({"enable_thinking":false, "reasoning_effort":effort})).unwrap();
+        assert!(!t.enabled && t.effort.is_none());
+    }
+}
+
+#[test]
 fn official_ernie_generated_text_all_split_boundaries() {
     for case in goldens()["outputs"].as_array().unwrap() {
         let text = case["text"].as_str().unwrap();
@@ -57,6 +97,10 @@ fn ernie_refuses_unqualified_surfaces_and_stops_only_on_answer() {
     for unsupported in [
         json!({"tools":[{"type":"function","function":{"name":"a"}}]}),
         json!({"response_format":{"type":"json_object"}}),
+        json!({"functions":[{"name":"legacy"}]}),
+        json!({"function_call":"auto"}),
+        json!({"continue_final_message":true}),
+        json!({"messages":[{"role":"assistant","content":"a","tool_calls":[{"id":"a"}]}]}),
         json!({"chat_template_kwargs":{"unsupported":true}}),
         json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}),
         json!({"messages":[{"role":"tool","content":"data"}]}),
@@ -83,6 +127,16 @@ fn installed_ernie_official_token_ids_match_api_build() -> Result<()> {
     let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_SNAPSHOT")?);
     let encoding = Arc::new(ErnieEncoding::from_snapshot(&snapshot)?);
     let profile = ModelProfile::new("ernie-test", ModelEncoding::Ernie55Flash(encoding.clone())).with_tokenizer(&snapshot)?;
+    for body in [
+        json!({"model":"ernie-test","messages":[{"role":"user","content":"A"}],"reasoning_effort":"none"}),
+        json!({"model":"ernie-test","messages":[{"role":"user","content":"A"}],"functions":[{"name":"legacy"}]}),
+    ] {
+        let error = match build(&profile, NativeLimits::default(), &axum::http::HeaderMap::new(), body) {
+            Ok(_) => anyhow::bail!("unsupported ERNIE request accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+    }
     let cases = goldens();
     assert_eq!(json!(encoding.eos_token_ids()), cases["eos"]);
     for case in cases["cases"].as_array().unwrap() {

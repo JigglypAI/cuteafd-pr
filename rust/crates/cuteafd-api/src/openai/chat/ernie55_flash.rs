@@ -80,6 +80,9 @@ pub(crate) fn validate_text_request(body: &Value) -> std::result::Result<(), Str
     if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
         if !tools.as_array().is_some_and(Vec::is_empty) { return refuse("tools"); }
     }
+    for key in ["functions", "function_call"] {
+        if body.get(key).is_some_and(|v| !v.is_null()) { return refuse(key); }
+    }
     if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
         if !matches!(choice.as_str(), Some("none" | "auto")) { return refuse("tool choice"); }
     }
@@ -111,12 +114,17 @@ pub(crate) fn validate_text_request(body: &Value) -> std::result::Result<(), Str
 }
 
 pub(crate) fn thinking(body: &Value) -> std::result::Result<GlmThinking, String> {
+    // Do not inherit GLM's lowercasing or its "none" effort alias. The
+    // checkpoint's effort vocabulary is exactly low/medium/high; use an
+    // explicit thinking switch to disable reasoning. Even an off request
+    // refuses an invalid explicit effort rather than silently normalizing it.
+    let effort = body.get("reasoning_effort").filter(|v| !v.is_null())
+        .or_else(|| body.get("chat_template_kwargs").and_then(|v| v.get("reasoning_effort")).filter(|v| !v.is_null()))
+        .map(|v| v.as_str().filter(|effort| matches!(*effort, "low" | "medium" | "high"))
+            .ok_or("ERNIE reasoning_effort must be exactly low, medium or high (use an explicit thinking switch to disable)"))
+        .transpose()?.unwrap_or("high");
     let enabled = super::glm5::resolve_thinking(body)?;
-    let effort = super::glm5::prompt::reasoning_effort(body)?.unwrap_or_else(|| "high".into());
-    if enabled && !matches!(effort.as_str(), "low" | "medium" | "high") {
-        return Err("ERNIE reasoning_effort must be low, medium or high (or disable thinking)".into());
-    }
-    Ok(GlmThinking { enabled, effort: enabled.then_some(effort) })
+    Ok(GlmThinking { enabled, effort: enabled.then(|| effort.to_owned()) })
 }
 
 fn text_content(value: &Value) -> std::result::Result<String, String> {
@@ -214,7 +222,7 @@ fn render_segments(body: &Value, thinking: &GlmThinking) -> std::result::Result<
                     (&content[start..first], &content[last..])
                 } else { ("", content.as_str()) };
             out.ctrl(THINK);
-            if thinking.enabled && !reasoning.trim().is_empty() { out.literal(reasoning); }
+            if thinking.enabled && !reasoning.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{001c}'..='\u{001f}')).is_empty() { out.literal(reasoning); }
             out.ctrl(THINK_END);
             out.literal(content);
         } else {
@@ -236,6 +244,9 @@ fn render_segments(body: &Value, thinking: &GlmThinking) -> std::result::Result<
 /// generated marker-looking strings have the same interpretation as the
 /// checkpoint's official string-completion parser (ID-source-preserving
 /// completion parsing is not claimed). Stop sequences apply to visible text.
+/// EOS markers received in reasoning are errors; if the engine strips EOS,
+/// a terminal reasoning-only string is indistinguishable from truncation at
+/// this text-parser boundary and is returned as incomplete reasoning.
 pub struct ErnieOutputParser {
     reasoning: bool,
     pending: String,

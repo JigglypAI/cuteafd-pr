@@ -60,6 +60,7 @@ def main():
     os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",CUDA_VISIBLE_DEVICES="")
     from transformers import __version__ as hf_version
     import tokenizers
+    assert hf_version == "5.15.1" and tokenizers.__version__ == "0.22.2"
     import importlib
     import sys
     import types
