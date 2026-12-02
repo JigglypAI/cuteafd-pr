@@ -118,7 +118,7 @@ class SourceRouting(unittest.TestCase):
             fit.score(0, (up, down), (up, down), metrics)
             self.assertEqual([m["heldout_nmse"] for m in metrics], [0, 0])
             self.assertEqual([m["heldout_natural_rows"] for m in metrics], [len(rows)] * 2)
-            with self.assertRaisesRegex(ValueError, "held-out gate failed"):
+            with self.assertRaisesRegex(ValueError, "^Ergo K4 held-out gate failed for down_proj: error="):
                 fit.score(0, (up, down), (up, -down), metrics)
 
 
