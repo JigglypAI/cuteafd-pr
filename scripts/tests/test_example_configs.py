@@ -1196,6 +1196,31 @@ def test_ml4_smoke_entries_use_published_examples_and_minimum_sparks() -> None:
         assert keys(ROOT / entry["config"])["SPECULATOR"] == "dspark"
 
 
+@pytest.mark.parametrize("profile,rtx,sparks", [("min", "1", "2"), ("max", "2", "0")])
+def test_ernie_wip_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, sparks):
+    name = f"ernie55-flash-exl3-k4-mc-{profile}.config"
+    expected = {
+        "MODEL_ID": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
+        "MODEL_REVISION": "09ff8d43b2f40f687082bb4b6e5eb316bc7ee423",
+        "CORE_VIEW": "k8-compact",
+        "RTX_GPUS": rtx, "SPARK_COUNT": sparks,
+        "VISION": "off", "AUDIO": "off", "POOL_TOKENS": "auto",
+        "HOST_CACHE_BYTES": "0", "GATEWAY": "off",
+        "COORDINATOR_DOCKER_INFERENCE": "cuteafd-coordinator-dev",
+        "SPARK_EXPERT_DOCKER_INFERENCE": "cuteafd-spark-expert-dev",
+    }
+    if sparks == "2":
+        for rank in range(2):
+            expected[f"SPARK_{rank}_HOST"] = f"REPLACE-ME-spark-{rank}"
+            expected[f"SPARK_{rank}_LANE_A"] = f"192.0.2.{rank+1}"
+    else:
+        expected["EXPERT_BACKEND"] = "local"
+    # Exact set: omitting KV/drafter/graph/onboard keys deliberately tests the
+    # public FP8/dSpark/measured graph/auto-onboarding defaults.
+    assert keys(EXAMPLES / name) == expected
+    assert name in QUALIFICATION
+
+
 def test_qualification_configs_exist_and_are_listed() -> None:
     assert QUALIFICATION <= {p.name for p in EXAMPLES.glob("*.config")}
     readme = (EXAMPLES / "README.md").read_text()
