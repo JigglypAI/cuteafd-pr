@@ -18,7 +18,7 @@ import time
 
 from inkling2.publish import manifest_digest
 from kimi_k3.uniform_k2.storage import atomic_json, canonical, sha256_file
-from . import recipe, transfer
+from . import provenance, recipe, transfer
 from .finish import ADOPTION_ROOT, add_paths, finish, load, validate_completion
 from .handoff import handoff, layout, retire
 
@@ -111,11 +111,13 @@ def lifecycle(args):
         raise ValueError('expected the Ergo task leaf under SparkNest import-sources')
     receipts = root / 'finish'
     output, publication, stage = (args.adoption_root / n for n in ('package', 'publication', 'hf-stage'))
-    if transfer.digest(load(root / 'identity.json')) != args.producer_identity:
-        raise ValueError('finish descriptor does not match the frozen production identity')
+    def verify_producer():
+        provenance.verify(args.producer_checkout, root, args.producer_attestation,
+                          args.attestation_sha256, args.producer_identity)
+
+    verify_producer()
     wait(root, args.producer_unit)
-    if transfer.digest(load(root / 'identity.json')) != args.producer_identity:
-        raise ValueError('producer identity changed while awaiting completion')
+    verify_producer()
     receipts.mkdir(mode=0o700, exist_ok=True)
     with (receipts / 'lifecycle.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -165,6 +167,9 @@ def main():
         add_paths(p)
         p.add_argument('--producer-unit', required=True)
         p.add_argument('--producer-identity', required=True)
+        p.add_argument('--producer-checkout', required=True, type=Path)
+        p.add_argument('--producer-attestation', required=True, type=Path)
+        p.add_argument('--attestation-sha256', required=True)
         p.add_argument('--token-file', type=Path)
         if action == 'launch':
             p.add_argument('--maxq-checkout', type=Path, required=True)
@@ -183,7 +188,8 @@ def main():
         print(json.dumps(lifecycle(args)), flush=True)
     else:
         paths = (args.root, args.snapshot, args.remote_checkout, args.remote_root,
-                 args.maxq_checkout, args.maxq_python, args.vendor_site, args.adoption_root)
+                 args.maxq_checkout, args.maxq_python, args.vendor_site, args.adoption_root,
+                 args.producer_checkout, args.producer_attestation)
         if any(not p.is_absolute() for p in paths):
             parser.error('supply absolute host paths')
         if args.adoption_root != ADOPTION_ROOT:
@@ -193,8 +199,9 @@ def main():
                    '--', 'env', 'CUDA_VISIBLE_DEVICES=', 'PYTHONDONTWRITEBYTECODE=1',
                    'PYTHONPATH=' + str(args.vendor_site) + ':' + str(args.maxq_checkout / 'quantization'),
                    str(args.maxq_python), '-m', 'ergo.finish_job', 'run', '--producer-unit', args.producer_unit,
-                   '--producer-identity', args.producer_identity]
-        for key in ('root', 'snapshot', 'remote_root', 'remote_checkout', 'adoption_root', 'token_file'):
+                   '--producer-identity', args.producer_identity, '--attestation-sha256', args.attestation_sha256]
+        for key in ('root', 'snapshot', 'remote_root', 'remote_checkout', 'adoption_root', 'token_file',
+                    'producer_checkout', 'producer_attestation'):
             value = getattr(args, key)
             if value is not None:
                 command.extend(['--' + key.replace('_', '-'), str(value)])

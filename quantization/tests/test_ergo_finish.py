@@ -87,8 +87,9 @@ def test_package_assets_record_measured_recipe(tmp_path):
 
 def test_detached_launch_forwards_explicit_maxq_paths_and_no_gpu(tmp_path, monkeypatch):
     argv = ['finish_job', 'launch', '--producer-unit', 'peerswarm-job-123.service',
-            '--adoption-root', str(finish.ADOPTION_ROOT)]
-    for key in ('root', 'snapshot', 'remote-root', 'remote-checkout', 'maxq-checkout'):
+            '--adoption-root', str(finish.ADOPTION_ROOT), '--producer-identity', '4' * 64,
+            '--attestation-sha256', 'a' * 64]
+    for key in ('root', 'snapshot', 'remote-root', 'remote-checkout', 'maxq-checkout', 'producer-checkout', 'producer-attestation'):
         argv.extend(['--' + key, str(tmp_path/key)])
     called = []
     monkeypatch.setattr(sys, 'argv', argv)
@@ -97,6 +98,9 @@ def test_detached_launch_forwards_explicit_maxq_paths_and_no_gpu(tmp_path, monke
     cmd, = called
     assert cmd[:3] == ['peerswarm','job','run']
     assert cmd[cmd.index('--host')+1] == 'maxq'
+    assert cmd[cmd.index('--producer-identity')+1] == '4' * 64
+    assert cmd[cmd.index('--attestation-sha256')+1] == 'a' * 64
+    assert cmd[cmd.index('--producer-attestation')+1] == str(tmp_path / 'producer-attestation')
     assert 'CUDA_VISIBLE_DEVICES=' in cmd and '--locks' not in cmd
     assert 'ergo.finish_job' in cmd and 'peerswarm-job-123.service' in cmd and '--notify-master' in cmd
 
@@ -137,9 +141,11 @@ def test_lifecycle_retries_after_placement_before_cleanup(tmp_path, monkeypatch)
     placed_id = dict(repo_id=recipe.TARGET_REPO, revision='1'*40, manifest_sha256=transfer.manifest_digest({}))
     args = SimpleNamespace(root=root, adoption_root=adoption, snapshot=root/'source', remote_checkout=root/'remote',
                            remote_root=root/'stage', token_file=root/'secret', producer_unit='test.service',
-                           producer_identity=transfer.digest(identity))
+                           producer_identity=transfer.digest(identity), producer_checkout=tmp_path,
+                           producer_attestation=tmp_path/'proof', attestation_sha256='a'*64)
     args.token_file.write_text('local mock credential\n')
     events = []
+    monkeypatch.setattr(finish_job.provenance, 'verify', lambda *args: None)
     monkeypatch.setattr(finish_job.socket, 'gethostname', lambda: 'maxq')
     monkeypatch.setattr(finish_job, 'producer_state', lambda _: 'stopped')
 
@@ -196,7 +202,9 @@ def test_no_publication_after_failed_numerics(tmp_path, monkeypatch):
     identity = encoded(tmp_path)
     args = SimpleNamespace(root=tmp_path, adoption_root=finish.ADOPTION_ROOT, snapshot=tmp_path/'source',
                            remote_checkout=tmp_path/'remote',
-                           remote_root=tmp_path/'stage', producer_unit='test.service', producer_identity=transfer.digest(identity))
+                           remote_root=tmp_path/'stage', producer_unit='test.service', producer_identity=transfer.digest(identity), producer_checkout=tmp_path,
+                           producer_attestation=tmp_path/'proof', attestation_sha256='a'*64)
+    monkeypatch.setattr(finish_job.provenance, 'verify', lambda *args: None)
     monkeypatch.setattr(finish_job.socket, 'gethostname', lambda: 'maxq')
     monkeypatch.setattr(finish_job, 'producer_state', lambda _: 'stopped')
     def fail(*args):
@@ -245,3 +253,43 @@ def test_reject_vendor_hub_before_token_read(monkeypatch):
     monkeypatch.setattr(huggingface_hub, '__version__', '2.4.0')
     with pytest.raises(ValueError, match='qualified'):
         check_runtime()
+
+
+def test_attestation_detects_writer_edits_untracked_files_and_wrong_frozen_identity(tmp_path):
+    import hashlib
+    import json
+    from ergo import provenance
+
+    checkout, root = tmp_path / 'checkout', tmp_path / 'run'
+    checkout.mkdir()
+    subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
+    source = Path(__file__).resolve().parents[2]
+    for name in ('quantization/ergo/run.py', 'quantization/ergo/transfer.py',
+                 'quantization/ergo/export.py', 'quantization/mc_package.py'):
+        target = checkout / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((source / name).read_bytes())
+    subprocess.run(['git', '-C', str(checkout), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(checkout), '-c', 'user.name=Test', '-c', 'user.email=test@localhost',
+                    'commit', '-qm', 'Capture producer files'], check=True)
+    rev = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
+    identity = dict(extension=dict(sha256='c'*64), preflight_sha256='b'*64)
+    atomic_json(root / 'identity.json', identity)
+    key = transfer.digest(identity)
+    manifest = tmp_path / 'attestation.json'
+    manifest.write_text(json.dumps(provenance.capture(checkout, root, rev, key)))
+    sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    provenance.verify(checkout, root, manifest, sha, key)
+    with pytest.raises(ValueError, match='frozen producer'):
+        provenance.verify(checkout, root, manifest, sha, 'd'*64)
+    with pytest.raises(ValueError, match='finish descriptor'):
+        provenance.verify(checkout, root, manifest, 'd'*64, key)
+    extra = checkout / 'quantization/ergo/extra.py'
+    extra.touch()
+    with pytest.raises(ValueError, match='modified or untracked'):
+        provenance.verify(checkout, root, manifest, sha, key)
+    extra.unlink()
+    with (checkout / 'quantization/ergo/export.py').open('a') as mutated:
+        mutated.write('\n')
+    with pytest.raises(ValueError, match='modified or untracked'):
+        provenance.verify(checkout, root, manifest, sha, key)
