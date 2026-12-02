@@ -410,6 +410,45 @@ impl SectionLayout {
 
 }
 
+/// The exact retained H2D staging destinations. Runtime reserves these same
+/// views on its exclusive rank stream; no generic row/hidden host estimate.
+pub const SECTION_H2D_PLANES: &[&str] = &[
+    "positions", "slots", "sequence_ids", "pages", "compressor",
+    "swa_write_slots", "swa_read_slots",
+];
+
+pub fn ordered_h2d_pinned_bytes(rows: usize, context: usize, mla_stride: usize,
+    ranks: usize, ordinary_slots: usize) -> Result<u64> {
+    use anyhow::Context;
+    let ordinary = ordinary_unit_layout(rows, ranks)?;
+    let token_bytes = ordinary.view("tokens").context("ERNIE token staging view")?.bytes()
+        .checked_mul(ordinary_slots).context("ERNIE ordinary token staging overflow")?;
+    let section = SectionLayout::new(rows, context, mla_stride, ranks)?;
+    let bytes = SECTION_H2D_PLANES.iter().try_fold(token_bytes, |sum, name| {
+        let bytes = section.backing.view(name).with_context(|| format!("ERNIE {name} staging view"))?.bytes();
+        sum.checked_add(bytes).context("ERNIE ordered H2D staging overflow")
+    })?;
+    Ok(u64::try_from(bytes)?)
+}
+
+#[test]
+fn ordered_h2d_pinned_inventory_uses_only_reserved_destinations() -> Result<()> {
+    for ranks in [1, 2] {
+        for rows in [64, 128, 4096] {
+            let context = 32768;
+            let bytes = |slots| ordered_h2d_pinned_bytes(rows, context, 576, ranks, slots);
+            let token_bytes = rows as u64 * 4;
+            // Three scalar row fields, 5 compressor words, 1 SWA slot,
+            // 128 SWA read slots and one fixed covering page table.
+            let section_bytes = rows as u64 * (3 + 5 + 1 + 128) * 4
+                + rows.min(kv::SLOT_CAPACITY as usize) as u64 * context.div_ceil(kv::HCA_SOURCE_PAGE) as u64 * 4;
+            assert_eq!(bytes(1)?, section_bytes + token_bytes);
+            assert_eq!(bytes(2)?, section_bytes + 2 * token_bytes);
+        }
+    }
+    Ok(())
+}
+
 pub fn target_phase_bytes(context: usize) -> usize { 2 * context * 64 * 4 }
 
 #[test]

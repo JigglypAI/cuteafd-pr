@@ -402,15 +402,7 @@ impl<'a> AttentionUnit<'a> {
             stream,
         };
         out.stream.device.run(|| {
-            for name in [
-                "positions",
-                "slots",
-                "sequence_ids",
-                "pages",
-                "compressor",
-                "swa_write_slots",
-                "swa_read_slots",
-            ] {
+            for &name in cuteafd_loader::families::ernie55_flash::execution::SECTION_H2D_PLANES {
                 // SAFETY: stable owned arena view on its exclusive stage stream.
                 unsafe {
                     out.stream
