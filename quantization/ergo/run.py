@@ -155,26 +155,49 @@ class Wavefront:
             f.write(json.dumps(fields, sort_keys=True) + "\n")
         print(json.dumps(fields, sort_keys=True), flush=True)
 
+    def memory(self):
+        encoder = sys.modules.get("gptqmodel.exllamav3.modules.quant.exl3_lib.quantize")
+        workspaces = getattr(encoder, "_workspace_buffers", {})
+        free, total = torch.cuda.mem_get_info()
+        result = dict(cuda_allocated_bytes=torch.cuda.memory_allocated(),
+                      cuda_reserved_bytes=torch.cuda.memory_reserved(),
+                      cuda_max_allocated_bytes=torch.cuda.max_memory_allocated(),
+                      cuda_max_reserved_bytes=torch.cuda.max_memory_reserved(),
+                      cuda_free_bytes=free, cuda_total_bytes=total,
+                      trellis_workspace_count=len(workspaces),
+                      trellis_workspace_bytes=sum(t.numel() * t.element_size()
+                                                  for pair in workspaces.values() for t in pair))
+        # The 80-GiB MaxQ cap includes reclaimable page cache. Keep anonymous,
+        # file and actual cgroup pressure separate from GPU reservations.
+        try:
+            status = Path("/proc/self/status").read_text().splitlines()
+            result["host_process_bytes"] = {
+                key: int(value.split()[0]) * 1024
+                for line in status if ":" in line for key, value in [line.split(":", 1)]
+                if key in ("VmRSS", "RssAnon", "RssFile", "VmHWM")}
+            relative = next(line.split("::", 1)[1] for line in Path("/proc/self/cgroup").read_text().splitlines()
+                            if line.startswith("0::"))
+            cgroup = Path("/sys/fs/cgroup") / relative.lstrip("/")
+            result["host_cgroup_bytes"] = {name: int((cgroup / name).read_text())
+                                           for name in ("memory.current", "memory.peak")}
+            for line in (cgroup / "memory.stat").read_text().splitlines():
+                key, value = line.split()
+                if key in ("anon", "file", "kernel", "shmem"):
+                    result["host_cgroup_bytes"][key] = int(value)
+        except (OSError, StopIteration, ValueError):
+            # Non-v2 test environments or unavailable counters are not zeros.
+            result["host_cgroup_counters_unavailable"] = True
+        return result
+
     def allocator(self, phase, *, release=False, **fields):
         """Retire idle phase slabs only after all current-stream work is done."""
         torch.cuda.synchronize()
-        encoder = sys.modules.get("gptqmodel.exllamav3.modules.quant.exl3_lib.quantize")
-        workspaces = getattr(encoder, "_workspace_buffers", {})
-        def memory():
-            free, total = torch.cuda.mem_get_info()
-            return dict(cuda_allocated_bytes=torch.cuda.memory_allocated(),
-                        cuda_reserved_bytes=torch.cuda.memory_reserved(),
-                        cuda_max_allocated_bytes=torch.cuda.max_memory_allocated(),
-                        cuda_max_reserved_bytes=torch.cuda.max_memory_reserved(),
-                        cuda_free_bytes=free, cuda_total_bytes=total)
-        self.event("memory_phase", phase=phase, release=release, **fields, **memory(),
-                   trellis_workspace_count=len(workspaces),
-                   trellis_workspace_bytes=sum(t.numel() * t.element_size() for pair in workspaces.values() for t in pair))
+        self.event("memory_phase", phase=phase, release=release, **fields, **self.memory())
         if release:
             # This is not a compiler/JIT cache clear. Release unowned PyTorch
             # allocator slabs once at an actual phase boundary, never per expert.
             torch.cuda.empty_cache()
-            self.event("memory_retired", phase=phase, **fields, **memory())
+            self.event("memory_retired", phase=phase, **fields, **self.memory())
             torch.cuda.reset_peak_memory_stats()
 
     def checkpoint(self, phase, next_layer, stage, retiring):
@@ -297,11 +320,7 @@ class Wavefront:
                 group = f"layer-{layer:03d}-experts-{start:03d}-{stop:03d}"
                 self.send(writer, group, lambda: writer.write_experts(layer, start, stop, packed))
                 metrics.extend(measured)
-                self.event("expert_group", layer=layer, first=start, stop=stop,
-                           cuda_allocated_bytes=torch.cuda.memory_allocated(),
-                           cuda_reserved_bytes=torch.cuda.memory_reserved(),
-                           cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated(),
-                           cuda_peak_reserved_bytes=torch.cuda.max_memory_reserved())
+                self.event("expert_group", layer=layer, first=start, stop=stop, **self.memory())
             with ExpertSource(self.family, index) as source:
                 expert_stages = fit_experts(index, mlp, ffn_inputs, self.tokens, self.stages,
                                             commit_experts, expert_source=source,
