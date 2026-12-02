@@ -804,23 +804,23 @@ def test_kimi_example_config_launches_through_run_family(tmp_path: Path) -> None
     assert _flag(serve, "--max-context-tokens") == "auto"
 
 
-@pytest.mark.parametrize("recipe", ["example", "release"])
-def test_kimi_min_recipe_launches_one_physical_owner_with_pinned_prefill_shape(tmp_path: Path, recipe: str) -> None:
+@pytest.mark.parametrize("recipe,gpu", [("example", 0), ("v4", 0), ("v5", 1)])
+@pytest.mark.parametrize("cap", [None, 110 << 30])
+def test_kimi_min_recipe_launches_one_physical_owner_with_pinned_prefill_shape(tmp_path: Path, recipe: str, gpu: int, cap: int | None) -> None:
     # The gate kit retired the K3 min card in v6 (K3 keeps its max card only).
     path = ROOT / "examples/configs/kimi-k3-exl3-k6-min.config"
     values = _keys(path)
     if recipe != "example":
-        matrix_path = ("scripts/bench/release-smoke-v4.json" if recipe == "release"
-                       else "scripts/bench/kits/gate/matrix-gate.json")
+        matrix_path = f"scripts/bench/release-smoke-{recipe}.json"
         matrix = json.loads((ROOT / matrix_path).read_text())
         entry = next(entry for entry in matrix["entries"] if entry["name"] == "kimi-k3-min")
         assert entry["config"] == str(path.relative_to(ROOT))
-        assert entry["family"] == "kimi_k3" and entry["gpus"] == [0]
+        assert entry["family"] == "kimi_k3" and entry["gpus"] == [gpu]
         assert len(entry["sparks"]) == 6
         values.update(matrix.get("defaults", {}).get("set", {}))
         values.update(entry["set"])
     assert (values["MODEL_ID"], values["MODEL_REVISION"]) == (KIMI_K6_ID, "1a28050d2954426a43a3db705e53ca120e5f2b47")
-    assert (values["RTX_GPUS"], values["COORDINATOR_GPUS"], values["SPARK_COUNT"]) == ("1", "0", "6")
+    assert (values["RTX_GPUS"], values["COORDINATOR_GPUS"], values["SPARK_COUNT"]) == ("1", str(gpu), "6")
     assert "SPARK_MEMORY_CAP" not in values
     assert values["POOL_TOKENS"] == "auto" and values["SPECULATOR"] == "dflash2"
     assert values["PREFILL_ROWS"] == "1024"
@@ -830,23 +830,26 @@ def test_kimi_min_recipe_launches_one_physical_owner_with_pinned_prefill_shape(t
     _snapshot(tmp_path / "hf", draft, {}, revision="e77935fb4804e17eb55085bffd045eae1d779769")
     config = "".join(f"{key}={value.replace('REPLACE-ME-spark-', 'spark-')}\n" for key, value in values.items()
                      if key not in ("MODEL_ID", "MODEL_REVISION"))
+    if cap is not None:
+        config += f"SPARK_MEMORY_CAP={cap}\n"
     result = _family_launch_result(tmp_path, KIMI, KIMI_K6_ID, config,
-                                   extra_args=("--wip", "k3"), physical_gpus=(0,),
-                                   encoder_plan=PLANNED)
+                                   extra_args=("--wip", "k3"), physical_gpus=(gpu,),
+                                   encoder_plan={**PLANNED, "spark_budget_bytes": cap or PLANNED["spark_budget_bytes"]})
     serve = _line(result, "serve-kimi --snapshot")
     plan = _line(result, "cuteafd plan")
-    assert _coordinator_gpus(serve) == [0] and _flag(serve, "--split-device") is None
+    assert _coordinator_gpus(serve) == [gpu] and _flag(serve, "--split-device") is None
     assert _flag(plan, "--rtx") == "1" and _flag(plan, "--spark-ranks") == "6"
     assert _flag(plan, "--speculator") == "dflash2" and _flag(serve, "--draft") is not None
-    assert _flag(plan, "--spark-memory-cap") is None
-    assert _flag(serve, "--spark-memory-cap") is None
+    assert _flag(plan, "--spark-memory-cap") == _flag(serve, "--spark-memory-cap") == (str(cap) if cap is not None else None)
     assert _flag(plan, "--prefill-rows") == _flag(serve, "--prefill-rows") == "1024"
     assert (_flag(plan, "--prefill-waves") or "3") == _flag(serve, "--prefill-waves") == "3"
     assert _flag(serve, "--rtx-expert-layers") == "auto"
     assert "--pool-tokens" not in serve.split()
     assert _flag(serve, "--max-context-tokens") == "auto"
     workers = [line for line in result.stderr.splitlines() if "expertd-native" in line]
-    assert len(workers) == 6 and all(f"--device-budget-bytes {108 << 30} " in worker for worker in workers)
+    assert len(workers) == 6
+    assert all(f"--device-budget-bytes {cap or PLANNED['spark_budget_bytes']} " in worker for worker in workers)
+    assert all(_flag(worker, "--spark-memory-cap") == (str(cap) if cap is not None else None) for worker in workers)
 
 
 # --- the gate card -------------------------------------------------------------
@@ -878,10 +881,7 @@ def test_kimi_gate_card_lists_and_generates_a_wip_launch(tmp_path: Path, stem: s
     assert values["COORDINATOR_GPUS"] == ",".join(map(str, gpus))
     if k3:
         assert values["SPECULATOR"] == "dflash2"
-        if size == "min":
-            assert values["SPARK_MEMORY_CAP"] == str(110 << 30)
-        else:
-            assert "SPARK_MEMORY_CAP" not in values
+        assert "SPARK_MEMORY_CAP" not in values
     else:
         # The shipped K3.1 config selects the checkpoint's block DSpark.
         assert values["SPECULATOR"] == "auto"

@@ -894,6 +894,10 @@ rearranged. Workers also check live allocatable memory before loading weights.
 `--spark-memory-samples` is the launcher's JSON measurement handoff to plan and
 serve, not a user policy knob. Explicit `SPARK_MEMORY_CAP` /
 `--spark-memory-cap` wins over measurements.
+The historical single-RTX Kimi K3 EXL3 K2 + Core-K6 six-Spark min recipe
+now leaves the cap unset and retains automatic pool sizing. A matched
+2026-12-01 run admitted 2,196,864 KV tokens versus 640,704 with the former
+110 GiB cap; the retired v5 card still records its original capped run.
 
 The coordinator charges the SM121 worker process census (1,596,606,464 B,
 moa/driver 580.178.04, 2026-11-07, #1454) inside `SPARK_MEMORY_CAP`:

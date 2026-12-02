@@ -404,7 +404,6 @@
         "COORDINATOR_GPUS": "1",
         "SPARK_COUNT": "6",
         "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v5-rc",
-        "SPARK_MEMORY_CAP": "118111600640",
         "MODEL_ID": "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6",
         "MODEL_REVISION": "1a28050d2954426a43a3db705e53ca120e5f2b47",
         "SPARK_0_HOST": "REPLACE-ME-spark-0",

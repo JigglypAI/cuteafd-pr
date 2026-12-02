@@ -1429,7 +1429,7 @@
       "config": "examples/configs/kimi-k3-exl3-k6-min.config",
       "report": "benchmarks/kimi_k3/2026-11-10-smoke-kimi-k3-exl3-k2-core-k6-1rtx-6spark-kimi-k3-min",
       "release": "v5.0.0",
-      "release_note": "Retired from the v6 card set (2026-11-18); Kimi K3.1 MC carries the family's 1x card."
+      "release_note": "Retired from the v6 card set (2026-11-18); Kimi K3.1 MC carries the family's 1x card. The archived result used a 110 GiB Spark cap; this recipe now uses measured budgets and an automatic pool."
     },
     {
       "name": "glm53-exlr8-max",
