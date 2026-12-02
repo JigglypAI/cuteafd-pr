@@ -232,10 +232,10 @@ mod tests {
     fn hybrid_warmup_placed_landing_matches_worker_reply_and_fallback() -> Result<()> {
         const CHILD: &str = "CUTEAFD_TEST_HYBRID_REPLY_LANDING";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "verbs::send_queue::tests::hybrid_warmup_placed_landing_matches_worker_reply_and_fallback", "--nocapture"])
-                .env(CHILD, "1").status()?;
-            anyhow::ensure!(status.success(), "GLM Flash hybrid landing child failed");
+                .env(CHILD, "1").output()?;
+            anyhow::ensure!(output.status.success(), "GLM Flash hybrid landing child failed; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return Ok(());
         }
         use crate::{ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,

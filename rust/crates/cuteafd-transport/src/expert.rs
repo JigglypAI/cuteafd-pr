@@ -543,10 +543,10 @@ mod tests {
         let Ok(family) = std::env::var(CHILD) else {
             // Geometry is process-wide; isolate both real constructor arms.
             for family in ["glm", "v41"] {
-                let status = std::process::Command::new(std::env::current_exe()?)
+                let output = std::process::Command::new(std::env::current_exe()?)
                     .args(["--exact", "expert::tests::native_frame_budget_constructor_boundaries_match_tcp_and_roce", "--nocapture"])
-                    .env(CHILD, family).status()?;
-                ensure!(status.success(), "{family} constructor boundary child failed");
+                    .env(CHILD, family).output()?;
+                ensure!(output.status.success(), "{family} constructor boundary child failed; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             }
             return Ok(());
         };
@@ -827,10 +827,10 @@ mod tests {
         const CHILD: &str = "CUTEAFD_TEST_RESPONSE_CONTRACT";
         let Ok(family) = std::env::var(CHILD) else {
             for family in ["v41", "glm", "muse"] {
-                let status = std::process::Command::new(std::env::current_exe()?)
+                let output = std::process::Command::new(std::env::current_exe()?)
                     .args(["--exact", "expert::tests::declared_response_contracts_and_compact_wire_bytes", "--nocapture"])
-                    .env(CHILD, family).status()?;
-                ensure!(status.success(), "{family} response contract child failed");
+                    .env(CHILD, family).output()?;
+                ensure!(output.status.success(), "{family} response contract child failed; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             }
             return Ok(());
         };

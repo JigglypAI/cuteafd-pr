@@ -55,8 +55,8 @@ mod tests {
             .arg(std::env::current_exe().unwrap())
             .args(["shared::decode_graph::owner::tests::failed_drop_drain_aborts_before_field_release", "--exact"])
             .env(CHILD, "1");
-        let status = command.status().unwrap();
-        assert_eq!(status.signal(), Some(libc::SIGABRT));
+        let output = command.output().unwrap();
+        assert_eq!(output.status.signal(), Some(libc::SIGABRT), "child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
 }
 

@@ -108,10 +108,10 @@ mod tests {
         const CHILD: &str = "CUTEAFD_DSPARK_DROP_CHILD";
         let Some(mode) = std::env::var_os(CHILD) else {
             for mode in ["recovered", "persistent"] {
-                let status = std::process::Command::new(std::env::current_exe()?)
+                let output = std::process::Command::new(std::env::current_exe()?)
                     .args(["--exact", "families::deepseek_v41::v41_dspark_cache::prefix::tests::poisoned_restore_cleanup_drains_or_retains_without_abort", "--nocapture"])
-                    .env(CHILD, mode).status()?;
-                ensure!(status.success(), "{mode} poisoned-window cleanup failed or aborted");
+                    .env(CHILD, mode).output()?;
+                ensure!(output.status.success(), "{mode} poisoned-window cleanup failed or aborted; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             }
             return Ok(());
         };

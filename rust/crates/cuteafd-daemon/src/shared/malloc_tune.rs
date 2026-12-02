@@ -152,10 +152,10 @@ mod tests {
     fn apply_pins_glibc_thresholds() {
         const CHILD: &str = "CUTEAFD_MALLOC_TUNE_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "shared::malloc_tune::tests::apply_pins_glibc_thresholds", "--test-threads=1"])
-                .env(CHILD, "1").status().unwrap();
-            assert!(status.success());
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return;
         }
         let applied = apply(Policy::default_pin());

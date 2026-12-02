@@ -4953,11 +4953,12 @@ mod tests {
     fn explicit_shutdown_upgrades_live_weak_controllers_and_joins_final_trace() {
         const CHILD: &str = "CUTEAFD_TRACE_WEAK_SHUTDOWN_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            assert!(std::process::Command::new("/usr/bin/timeout")
+            let output = std::process::Command::new("/usr/bin/timeout")
                 .args(["--signal=KILL", "30"])
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", "shared::decode_graph::device::tests::explicit_shutdown_upgrades_live_weak_controllers_and_joins_final_trace"])
-                .env(CHILD, "1").env_remove("CUTEAFD_GRAPH_TRACE").status().unwrap().success());
+                .env(CHILD, "1").env_remove("CUTEAFD_GRAPH_TRACE").output().unwrap();
+            assert!(output.status.success(), "child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return;
         }
         let directory = tempfile::tempdir().unwrap();

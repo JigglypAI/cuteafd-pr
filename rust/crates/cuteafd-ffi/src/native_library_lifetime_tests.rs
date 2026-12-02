@@ -500,11 +500,11 @@ fn coordinator_budget_refuses_before_allocating_and_checks_untracked_graphs() ->
     // The process-wide ceiling is immutable; isolate this test from the other
     // unit tests rather than changing production configuration back and forth.
     if std::env::var_os("CUTEAFD_BUDGET_FIXTURE_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe()?)
+        let output = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "native_library_lifetime::coordinator_budget_refuses_before_allocating_and_checks_untracked_graphs",
                 "--ignored", "--nocapture"])
-            .env("CUTEAFD_BUDGET_FIXTURE_CHILD", "1").status()?;
-        anyhow::ensure!(status.success(), "CPU budget fixture child failed");
+            .env("CUTEAFD_BUDGET_FIXTURE_CHILD", "1").output()?;
+        anyhow::ensure!(output.status.success(), "CPU budget fixture child failed; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         return Ok(());
     }
     let fixture = Fixture::build()?;

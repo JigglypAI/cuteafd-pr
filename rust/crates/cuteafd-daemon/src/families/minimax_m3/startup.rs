@@ -420,10 +420,10 @@ mod tests {
             return Ok(());
         }
         for order in ["prior", "after"] {
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "families::minimax_m3::startup::tests::process_geometry_refuses_a_conflicting_family_without_replacement", "--nocapture"])
-                .env(CHILD, order).status()?;
-            ensure!(status.success(), "MiniMax isolated geometry child failed: {order}");
+                .env(CHILD, order).output()?;
+            ensure!(output.status.success(), "MiniMax isolated geometry child failed: {order}; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         }
         let source = include_str!("startup.rs");
         let constructor = source.split("pub(crate) fn load<'a>").nth(1).unwrap().split("#[cfg(test)]").next().unwrap();

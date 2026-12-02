@@ -595,10 +595,10 @@ mod tests {
         std::fs::create_dir_all(&root)?;
         for path in ["head", "fence", "cancel"] {
             let evidence = root.join(format!("fatal-chain-{}-{path}", std::process::id()));
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "shared::memory::chain::tests::failed_chain_drops_abort_before_release", "--ignored"])
-                .env(CHILD, path).env("CUTEAFD_FATAL_CHAIN_EVIDENCE", &evidence).status()?;
-            assert_eq!(status.signal(), Some(libc::SIGABRT));
+                .env(CHILD, path).env("CUTEAFD_FATAL_CHAIN_EVIDENCE", &evidence).output()?;
+            assert_eq!(output.status.signal(), Some(libc::SIGABRT), "child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             let events = std::fs::read_to_string(std::fs::read_to_string(evidence)?)?;
             let expected = if path == "fence" { "DSS" } else { "DS" };
             assert_eq!(events, expected, "abort must precede any event/fence/storage release");

@@ -791,11 +791,11 @@ mod tests {
         const CHILD: &str = "CUTEAFD_DENSE_RECONCILIATION_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             // Admission inputs and reconciliation snapshots are process-global.
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "families::qwen3_5::serve::tests::reconciliation_reads_dense_admitted_owner_rows",
                     "--nocapture"])
-                .env(CHILD, "1").status()?;
-            ensure!(status.success(), "isolated dense reconciliation test failed");
+                .env(CHILD, "1").output()?;
+            ensure!(output.status.success(), "isolated dense reconciliation test failed; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return Ok(());
         }
         use cuteafd_loader::placement::{families::qwen3_5, planner};

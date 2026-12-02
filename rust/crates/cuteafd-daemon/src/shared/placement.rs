@@ -502,10 +502,10 @@ mod tests {
         }
         // Reply selections are process-global; isolate each phase/codec from parallel tests.
         for selection in ["prefill-fp8", "prefill-nvfp4", "decode-fp8", "decode-nvfp4"] {
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "shared::placement::tests::coordinator_only_plan_rejects_compressed_nvfp4_weight_replies_at_admission", "--nocapture"])
-                .env(CHILD, selection).status()?;
-            ensure!(status.success(), "coordinator admission child failed for {selection}");
+                .env(CHILD, selection).output()?;
+            ensure!(output.status.success(), "coordinator admission child failed for {selection}; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         }
         Ok(())
     }

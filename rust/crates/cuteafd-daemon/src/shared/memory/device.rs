@@ -305,10 +305,10 @@ mod allocation_lifetime_tests {
         let root = std::path::PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIFETIME_FIXTURE_DIR")?);
         std::fs::create_dir_all(&root)?;
         let evidence = root.join(format!("fatal-sync-{}-{path}", std::process::id()));
-        let status = std::process::Command::new(std::env::current_exe()?)
+        let output = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", &format!("shared::memory::device::allocation_lifetime_tests::{path}"), "--ignored"])
-            .env(CHILD, "1").env("CUTEAFD_FATAL_SYNC_EVIDENCE", &evidence).status()?;
-        assert_eq!(status.signal(), Some(libc::SIGABRT));
+            .env(CHILD, "1").env("CUTEAFD_FATAL_SYNC_EVIDENCE", &evidence).output()?;
+        assert_eq!(output.status.signal(), Some(libc::SIGABRT), "child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         let events = std::fs::read_to_string(std::fs::read_to_string(evidence)?)?;
         assert_eq!(events, "DS", "abort must precede cudaFree and module unload");
         Ok(())

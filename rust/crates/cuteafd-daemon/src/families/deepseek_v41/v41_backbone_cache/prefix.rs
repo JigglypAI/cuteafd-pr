@@ -512,10 +512,10 @@ mod rollback_tests {
     fn poisoned_backbone_marks_idle_health_unavailable_without_an_admission() -> Result<()> {
         const CHILD: &str = "CUTEAFD_V41_POISON_HEALTH_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "families::deepseek_v41::v41_backbone_cache::prefix::rollback_tests::poisoned_backbone_marks_idle_health_unavailable_without_an_admission", "--nocapture"])
-                .env(CHILD, "1").status()?;
-            ensure!(status.success(), "isolated poison/health regression failed");
+                .env(CHILD, "1").output()?;
+            ensure!(output.status.success(), "isolated poison/health regression failed; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return Ok(());
         }
         let fixture = Fixture::build_for_tests()?;

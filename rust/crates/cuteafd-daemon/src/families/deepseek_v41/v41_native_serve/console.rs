@@ -194,12 +194,12 @@ mod tests {
         // Isolate global lifetime counters from other threaded test fixtures.
         const CHILD: &str = "CUTEAFD_V41_DRAFT_TOTAL_FIXTURE_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new("/usr/bin/timeout")
+            let output = std::process::Command::new("/usr/bin/timeout")
                 .args(["--signal=KILL", "30"]).arg(std::env::current_exe().unwrap())
                 .args(["--exact", "families::deepseek_v41::v41_native_serve::console::tests::tally_derives_counts_from_round_shapes",
                     "--nocapture", "--test-threads=1"])
-                .env(CHILD, "1").status().unwrap();
-            assert!(status.success(), "isolated V4.1 tally fixture failed: {status}");
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "isolated V4.1 tally fixture failed: {}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return;
         }
         // Two requests: 5 drafted, 4 verified, 2 accepted; and an anchor-only row.

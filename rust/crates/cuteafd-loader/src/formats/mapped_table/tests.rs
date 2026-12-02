@@ -1076,10 +1076,10 @@ fn preload_read_failure_keeps_every_table_mapped() -> TestResult {
 fn fully_preloaded_tables_never_start_the_process_reactor() -> TestResult {
     const CHILD: &str = "CUTEAFD_TEST_PRELOADED_REACTOR_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe()?)
+        let output = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "formats::mapped_table::tests::fully_preloaded_tables_never_start_the_process_reactor", "--nocapture"])
-            .env(CHILD, "1").status()?;
-        assert!(status.success());
+            .env(CHILD, "1").output()?;
+        assert!(output.status.success(), "child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         return Ok(());
     }
     assert!(!table_reactor_started());

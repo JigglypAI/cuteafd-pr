@@ -5167,11 +5167,11 @@ mod tp2_tests {
         std::fs::create_dir_all(&root)?;
         for after in [0, 1] {
             let evidence = root.join(format!("glmf-fatal-ranks-{}-{after}", std::process::id()));
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "families::glm5_flash::engine::tp2_tests::failed_native_rank_drains_abort_before_any_storage_release",
                     "--ignored"])
-                .env(CHILD, after.to_string()).env("CUTEAFD_GLMF_FATAL_RANK_EVIDENCE", &evidence).status()?;
-            assert_eq!(status.signal(), Some(libc::SIGABRT));
+                .env(CHILD, after.to_string()).env("CUTEAFD_GLMF_FATAL_RANK_EVIDENCE", &evidence).output()?;
+            assert_eq!(output.status.signal(), Some(libc::SIGABRT), "child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             let events = std::fs::read_to_string(std::fs::read_to_string(evidence)?)?;
             assert_eq!(events, "DDSS", "both ranks must drain before fatal; neither storage nor module may release");
         }

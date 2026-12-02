@@ -261,12 +261,12 @@ mod tests {
             }
             return;
         }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "shared::decode_graph::census::tests::startup_eager_does_not_enable_census_timing"])
             .env(CHILD, "1").env("CUTEAFD_GRAPH_EAGER", "layer_row")
             .env_remove("CUTEAFD_GRAPH_CENSUS").env_remove("CUTEAFD_GRAPH_CENSUS_CONTROL")
-            .status().unwrap();
-        assert!(status.success());
+            .output().unwrap();
+        assert!(output.status.success(), "child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]
@@ -284,11 +284,11 @@ mod tests {
             super::capture_device_key("test", "decode", 0, 0, None, &Unformattable, std::ptr::null_mut());
             return;
         }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "shared::decode_graph::census::tests::disabled_capture_identity_does_not_format_its_key"])
             .env(CHILD, "1").env_remove("CUTEAFD_GRAPH_CENSUS")
-            .status().unwrap();
-        assert!(status.success());
+            .output().unwrap();
+        assert!(output.status.success(), "child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]

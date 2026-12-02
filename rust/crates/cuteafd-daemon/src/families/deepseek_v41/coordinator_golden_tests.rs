@@ -305,11 +305,11 @@ pub(crate) fn check(actual: &Digests, subset: bool) -> Result<()> {
 
 #[test]
 fn coordinator_oracle_head_mode_is_independent_of_environment() -> Result<()> {
-    let status = std::process::Command::new(std::env::current_exe()?)
+    let output = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", "families::deepseek_v41::coordinator_golden_tests::coordinator_oracle_head_mode_child",
             "--ignored"])
-        .env("CUTEAFD_V41_FP8_HEAD", "packed").status()?;
-    anyhow::ensure!(status.success(), "isolated coordinator head-mode check failed");
+        .env("CUTEAFD_V41_FP8_HEAD", "packed").output()?;
+    anyhow::ensure!(output.status.success(), "isolated coordinator head-mode check failed; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     Ok(())
 }
 

@@ -474,10 +474,10 @@ mod load_stream_lifetime_tests {
         std::fs::create_dir_all(&root)?;
         for path in ["drop", "cancel", "pair"] {
             let evidence = root.join(format!("fatal-load-stream-{}-{path}", std::process::id()));
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "shared::memory::load_stream_lifetime_tests::failed_load_stream_drains_abort_before_release", "--ignored"])
-                .env(CHILD, path).env("CUTEAFD_FATAL_LOAD_STREAM_EVIDENCE", &evidence).status()?;
-            assert_eq!(status.signal(), Some(libc::SIGABRT));
+                .env(CHILD, path).env("CUTEAFD_FATAL_LOAD_STREAM_EVIDENCE", &evidence).output()?;
+            assert_eq!(output.status.signal(), Some(libc::SIGABRT), "child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             let events = std::fs::read_to_string(std::fs::read_to_string(evidence)?)?;
             assert_eq!(events, if path == "pair" { "DDAASTS" } else { "DDAAS" },
                 "failed drain must abort before its stream destroy, pinned/device free or module unload");

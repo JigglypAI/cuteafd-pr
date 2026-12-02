@@ -869,7 +869,8 @@ mod tests {
                     .env_remove("CUTEAFD_GPU_GRAPH_RESERVE_EXTRA")
                     .env_remove("CUTEAFD_GPU_GRAPH_RESERVE_EXTRA_CAP");
                 if value != "default" { child.env("CUTEAFD_GPU_GRAPH_RESERVE", value); }
-                ensure!(child.status()?.success(), "Step-5 graph reserve child failed: {value}");
+                let output = child.output()?;
+                ensure!(output.status.success(), "Step-5 graph reserve child failed: {value}; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             }
             return Ok(());
         };

@@ -917,10 +917,10 @@ mod anchor_fallback_tests {
     fn failed_ring_restore_drain_rejects_readmission_and_idle_health() -> Result<()> {
         const CHILD: &str = "CUTEAFD_DRAFT_RESTORE_DRAIN_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe()?)
+            let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "families::deepseek_v41::v41_native_serve::speculative::anchor_fallback_tests::failed_ring_restore_drain_rejects_readmission_and_idle_health", "--nocapture"])
-                .env(CHILD, "1").status()?;
-            ensure!(status.success(), "isolated draft-drain regression failed");
+                .env(CHILD, "1").output()?;
+            ensure!(output.status.success(), "isolated draft-drain regression failed; child status={}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return Ok(());
         }
         let fixture = fixture()?;
