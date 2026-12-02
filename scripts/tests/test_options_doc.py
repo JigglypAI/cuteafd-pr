@@ -239,7 +239,10 @@ def test_graph_reserve_keys_are_separate_and_bounded_cache_families_only():
         assert "GRAPH_RESERVE" not in keys
         for key in ("GPU_GRAPH_RESERVE", "GPU_GRAPH_RESERVE_EXTRA", "GPU_GRAPH_RESERVE_EXTRA_CAP",
                     "GRAPH_TRACE"):
-            assert (key in keys) == (family in bounded), (family, key)
+            # ERNIE uses the measured working-set total, never extra/cap keys.
+            expected = family in bounded and not (family == "ernie55_flash"
+                and key in ("GPU_GRAPH_RESERVE_EXTRA", "GPU_GRAPH_RESERVE_EXTRA_CAP"))
+            assert (key in keys) == expected, (family, key)
         # Accepted worker keys do not imply an active worker graph owner.
         assert ("SPARK_GRAPH_RESERVE" in keys) == (family in {"mimo_v2", "glm5", "glm5_flash", "qwen4", "deepseek_v41"}), family
     assert "GRAPH_RESERVE" not in MATRIX
@@ -538,7 +541,11 @@ def test_embedding_value_support_and_expert_usage_adapters():
     text = DOC.read_text()
     section = text.split("Token embedding placement (`EMBEDDING`", 1)[1].split("Speculator", 1)[0]
     host = next(line for line in section.splitlines() if line.startswith("| `host` |"))
-    assert [cell.strip() for cell in host.split("|")[2:-1]] == ["✓"] * 7 + ["✗"] * 8
+    cells = [cell.strip() for cell in host.split("|")[2:-1]]
+    assert len(cells) == len(COLUMNS)
+    assert {family for family, cell in zip(COLUMNS, cells) if cell == "✓"} == {
+        "V4.1", "V4", "GLM 5.3 / ML4", "GLM Flash", "MiMo", "Qwen4", "Qwen dense"}
+    assert cells[COLUMNS.index("ERNIE")] == "✗"
     assert {family for family in COLUMNS if MATRIX["EXPERT_USAGE"][family]} == {
         "V4.1", "V4", "GLM 5.3 / ML4", "MiMo", "Kimi K3", "Hy4-flash", "Hy4", "MiniMax"}
 
