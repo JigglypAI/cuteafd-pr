@@ -19,7 +19,7 @@ from inkling2.handoff import native
 from inkling2.publish import LFS_ATTRIBUTES, publication_inventory, regular
 from kimi_k3.uniform_k2.storage import atomic_json, canonical, sha256_file
 from panel_corpus import V3_PANEL
-from . import norm_objective, recipe, transfer
+from . import recipe, transfer
 from .export import DirectMCWriter, Source, projections
 from .handoff import check_adoption
 from .publish import TARGET
@@ -59,8 +59,8 @@ def check_metric(row):
     if routed_down or shared_down:
         raw = row.get('heldout_raw_nmse')
         if (not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw < 0
-                or (routed_down and (row.get('heldout_objective') != norm_objective.GATE
-                                     or row.get('hessian_row_weight') != norm_objective.SENSITIVITY
+                or (routed_down and (row.get('heldout_objective') != recipe.DOWN_GATE
+                                     or row.get('hessian_row_weight') != recipe.DOWN_SENSITIVITY
                                      or row.get('hessian_route_gamma') is not True))
                 or (shared_down and (row.get('heldout_objective') != 'native-shared-post-rmsnorm'
                                      or row.get('hessian_objective') != 'unit-route-inverse-native-rms'))):

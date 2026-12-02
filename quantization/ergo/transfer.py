@@ -233,6 +233,34 @@ def fetch(root, stream, reply):
             shutil.copyfileobj(source, reply, CHUNK)
 
 
+def checked_receiver(checkout, revision, command):
+    """Run a receiver only from the clean revision shared with this sender."""
+    checkout = Path(checkout)
+    if not checkout.is_absolute():
+        raise ValueError('receiver checkout must be absolute')
+    # Verify before importing the receiver. GIT_OPTIONAL_LOCKS keeps concurrent
+    # read-only clean checks from touching the worktree index.
+    guard = """set -eu
+export GIT_OPTIONAL_LOCKS=0 PYTHONDONTWRITEBYTECODE=1
+cd "$1"
+test "$(pwd -P)" = "$1"
+head=$(git rev-parse HEAD)
+test "$head" = "$2"
+dirty=$(git status --porcelain --untracked-files=all)
+test -z "$dirty"
+shift 2
+exec "$@"
+"""
+    return ['sh', '-c', guard, 'ergo-receiver', str(checkout), revision, *command]
+
+
+def receiver_ssh(checkout, command):
+    local = Path(__file__).resolve().parents[2]
+    revision = subprocess.check_output(['git', '-C', str(local), 'rev-parse', 'HEAD'], text=True).strip()
+    return ['ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oForwardAgent=no',
+            'raptor', shlex.join(checked_receiver(checkout, revision, command))]
+
+
 def peer_command(action, checkout, root):
     python = ['env', 'PYTHONPATH=' + str(checkout / 'quantization'), 'python3']
     if action == 'inspect':
@@ -258,8 +286,7 @@ def remote(action, checkout, root):
     if not checkout.is_absolute() or not root.is_absolute():
         raise ValueError('remote checkout and stage root must be absolute')
     command = peer_command(action, checkout, root)
-    ssh = ['ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oForwardAgent=no',
-           'raptor', shlex.join(command)]
+    ssh = receiver_ssh(checkout, command)
     with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         try:
             yield process.stdin, process.stdout

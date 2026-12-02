@@ -386,3 +386,25 @@ def test_hard_killed_receiver_replays_only_its_original_seal(tmp_path, attempt):
     assert t.verified(run / label, manifest)['manifest'] == t.digest(manifest)
     assert (run / label / first).read_bytes() == original
     assert not partial.exists() and not (run / ('.' + label + '.pending.json')).exists()
+
+
+def test_checked_receiver_rejects_stale_dirty_and_untracked_worktree(tmp_path):
+    checkout = tmp_path / 'receiver'
+    subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(checkout), *args], text=True).strip()
+    recipe = checkout / 'recipe.py'
+    recipe.write_bytes((Path(t.__file__).parent / 'recipe.py').read_bytes())
+    git('add', 'recipe.py')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'Import actual receiver recipe')
+    revision = git('rev-parse', 'HEAD')
+    def attempt(expected):
+        return subprocess.run(t.checked_receiver(checkout, expected, ['printf', 'ready']),
+                              capture_output=True, text=True)
+    assert attempt(revision).stdout == 'ready'
+    assert attempt(revision[::-1]).returncode != 0
+    recipe.write_text(recipe.read_text() + '\n')
+    assert attempt(revision).returncode != 0
+    git('restore', 'recipe.py')
+    (checkout / 'foreign').touch()
+    assert attempt(revision).returncode != 0 and not attempt(revision).stdout

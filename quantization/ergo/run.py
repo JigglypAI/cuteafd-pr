@@ -10,19 +10,20 @@ import os
 from pathlib import Path
 import socket
 import shutil
+import subprocess
 import sys
 import time
 import uuid
 
 import torch
 
-from ergo import forward, norm_objective, recipe
+from ergo import forward, recipe
 from ergo.experts import fit_experts
 from ergo.dataflow import InputBank, ExpertSource, SlotReplay, load_core_layer
 from ergo.routing import collect_routes
 from ergo.export import DirectMCWriter, Source
 from ergo.production_core import fit_core
-from ergo.transfer import push_group
+from ergo.transfer import push_group, receiver_ssh
 from ernie55_flash.identity import SHARED_FILES, check_diagnosis, committed_files, digest, fork_identity, read
 from hy4_flash.storage import Stages
 from kimi_k3.uniform_k2.storage import atomic_json, sha256_file
@@ -85,7 +86,7 @@ def frozen_identity(args):
                 seed=787, sigma_reg=.025, codebook="mul1", codebook_multiplier=0x83DCD12D,
                 down_objective=dict(routed_calibration="native-route-gamma-times-inverse-native-rms",
                                     shared_calibration="unit-route-times-inverse-native-rms",
-                                    routed_heldout=norm_objective.GATE, shared_heldout="native-shared-post-rmsnorm",
+                                    routed_heldout=recipe.DOWN_GATE, shared_heldout="native-shared-post-rmsnorm",
                                     raw_nmse="diagnostic", limits={"4": .01, "6": .001, "8": .0001}),
                 upstream_activations="k8-compact", core_bits=[8, 6], expert_bits=4)
 
@@ -440,6 +441,7 @@ def main():
                         help="Seal the first dense and routed layers, retaining the resumable production frontier")
     parser.add_argument("--diagnosis", type=Path)
     args = parser.parse_args()
+    subprocess.run(receiver_ssh(args.remote_checkout, ['true']), check=True)
     identity = frozen_identity(args)
     with session(args, identity):
         runner = Wavefront(args, identity)

@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import socket
 import stat
 from statistics import median
@@ -85,8 +84,7 @@ def retire_received(checkout, root, published, placed):
     ssh_command = ['env', 'PYTHONPATH=' + str(checkout / 'quantization'), 'python3', '-m',
                    'ergo.finish_job', 'retire-received', str(root)]
     data = canonical([trimmed, placed]).encode() + b'\n'
-    result = subprocess.run(['ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oForwardAgent=no',
-                             'raptor', shlex.join(ssh_command)], input=data, capture_output=True)
+    result = subprocess.run(transfer.receiver_ssh(checkout, ssh_command), input=data, capture_output=True)
     if result.returncode:
         raise RuntimeError('raptor transfer retirement failed: ' + result.stderr.decode(errors='replace')[-2000:])
     identity = {k: published[k] for k in ('repo_id', 'revision', 'manifest_sha256')}

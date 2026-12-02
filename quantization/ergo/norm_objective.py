@@ -3,10 +3,6 @@ import torch
 import torch.nn.functional as F
 
 
-SENSITIVITY = "native-down-inverse-rms-per-token-v1"
-GATE = "native-learned-post-expert-rms-v1"
-
-
 def inverse_rms(native_output, eps):
     return torch.rsqrt(native_output.float().square().mean(dim=-1, keepdim=True) + eps)
 

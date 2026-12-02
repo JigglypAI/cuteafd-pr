@@ -10,7 +10,7 @@ from ernie55_flash.routing import recovered_covariance
 from hy4_flash.storage import HostExpertStaging
 from inkling2 import numerical
 from .routing import collect_routes
-from . import norm_objective
+from . import norm_objective, recipe
 
 
 GROUP_SIZE = 8
@@ -134,7 +134,7 @@ class ExpertFit:
         raw_error, raw_energy = raw_sum
         if not (math.isfinite(raw_error) and math.isfinite(raw_energy) and raw_energy > 0):
             raise ValueError("invalid Ergo raw down-projection diagnostic")
-        metrics[1].update(heldout_objective=norm_objective.GATE, heldout_raw_nmse=raw_error/raw_energy,
+        metrics[1].update(heldout_objective=recipe.DOWN_GATE, heldout_raw_nmse=raw_error/raw_energy,
                           heldout_raw_error_energy=raw_error, heldout_raw_reference_energy=raw_energy)
 
     def encode(self, expert, names):
@@ -178,7 +178,7 @@ class ExpertFit:
         del acc
         down_values, down, down_metric = fit_projection(name, native_down, raw, evidence)
         del raw
-        down_metric.update(hessian_row_weight=norm_objective.SENSITIVITY, hessian_route_gamma=True,
+        down_metric.update(hessian_row_weight=recipe.DOWN_SENSITIVITY, hessian_route_gamma=True,
                            post_expert_rms_eps=self.norm.eps)
         return down_values, down, down_metric
 
