@@ -13,6 +13,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ergo import recipe, routing
 from ergo.dataflow import ExpertSource, InputBank, SlotReplay, replay_owner_bytes
+from ergo.production_core import ProjectionGate
+from ergo.norm_objective import RMSWorkspace, normalized_output, inverse_rms
 from kimi_k3.uniform_k2.storage import read_header
 
 
@@ -77,6 +79,40 @@ class NativeDataflow(unittest.TestCase):
             self.assertEqual(reader.read_bytes, 128 << 20)
             with self.assertRaisesRegex(ValueError, "once"):
                 reader(121)
+
+    @torch.inference_mode()
+    def test_shared_projection_reuses_native_gemm_and_rms_workspace(self):
+        h = 32
+        x = torch.stack([self.span("tok_embeddings.weight", self.cfg[token] * recipe.HIDDEN,
+                                   h, torch.float32).bfloat16() for token in ("bos_token_id", "eos_token_id")])
+        prefix = "layers.1.feed_forward."
+        # Source shared down is input-major; use the real bounded transpose.
+        matrix = self.span(prefix + "shared_down_proj", 0, h * recipe.HIDDEN,
+                           torch.bfloat16).reshape(h, recipe.HIDDEN)[:, :h].T.contiguous()
+        scale = self.span(prefix + "shared_expert_output_norm.scale", 0, h, torch.float32)
+        norm = SimpleNamespace(weight=scale, eps=self.cfg["rms_norm_eps"])
+        candidate = matrix.clone()
+        candidate[0].neg_()  # deterministic perturbation of actual source weights, not a quality result
+        ref = torch.nn.functional.linear(x, matrix)
+        quant = torch.nn.functional.linear(x, candidate)
+
+        def nmse(a, b):
+            a, b = a.float(), b.float()
+            return (a - b).square().sum(dtype=torch.float64).item() / b.square().sum(dtype=torch.float64).item()
+
+        raw = nmse(quant, ref)
+        post = nmse(normalized_output(quant, scale, norm.eps), normalized_output(ref, scale, norm.eps))
+        gate = ProjectionGate(matrix, down_norm=norm)
+        owners = (gate.expected.data_ptr(), gate.actual.data_ptr(), gate.scratch.data_ptr(), gate.rms.work.data_ptr())
+        self.assertEqual(gate.evaluate(x, matrix, candidate, False, norm), [post, raw])
+        self.assertEqual(gate.evaluate(x, matrix, matrix, False, norm), [0, 0])
+        self.assertEqual(owners, (gate.expected.data_ptr(), gate.actual.data_ptr(),
+                                  gate.scratch.data_ptr(), gate.rms.work.data_ptr()))
+        self.assertEqual(ProjectionGate(matrix).evaluate(x, matrix, candidate, False), [raw])
+        rms = RMSWorkspace(len(x), h, x.device)
+        self.assertTrue(torch.equal(rms.inverse(ref, norm.eps), inverse_rms(ref, norm.eps)))
+        self.assertTrue(torch.equal(rms.normalize_(ref.clone(), scale, norm.eps),
+                                    normalized_output(ref, scale, norm.eps)))
 
     @torch.inference_mode()
     def test_native_bf16_bank_and_unsorted_slot_reduction(self):

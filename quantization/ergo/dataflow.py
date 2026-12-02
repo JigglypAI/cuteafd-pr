@@ -192,6 +192,7 @@ EXPERT_CHUNK_ROWS = 2048
 
 
 def replay_owner_bytes(tile_rows=REPLAY_ROWS, chunk_rows=EXPERT_CHUNK_ROWS):
+    """Named persistent allocations plus the single mandatory native RMS result."""
     h, i = recipe.HIDDEN, 4096
     return {
         "reconstructed_k4_bf16_layer": 2 * recipe.EXPERTS * h * i * 2,
@@ -203,6 +204,10 @@ def replay_owner_bytes(tile_rows=REPLAY_ROWS, chunk_rows=EXPERT_CHUNK_ROWS):
         "relu2_rows_bf16": chunk_rows * i * 2,
         "down_rows_bf16": chunk_rows * h * 2,
         "norm_input_fp32": chunk_rows * h * 4,
+        # Native torch.nn.functional.rms_norm has no out overload. Preserve
+        # the actual pinned operation, charge exactly one bounded result
+        # (the previous result is retired before the next chunk).
+        "native_rms_result_fp32_peak_transient": chunk_rows * h * 4,
         "weighted_rows_fp32": chunk_rows * h * 4,
         "slot_position_indices": chunk_rows * 2 * 8,
         "slot_coefficients": chunk_rows * 4,
@@ -302,6 +307,7 @@ class SlotReplay:
                 norm = rms_norm(norm_input, (projected.shape[-1],), eps=self.experts.post_expert_norm.eps)
                 norm.mul_(self.experts.post_expert_norm.weight[expert])
                 projected.copy_(norm)  # vendor normalizes in FP32, then casts BF16
+                del norm
                 torch.mul(projected, coefficients[:, None], out=weighted)
                 slots.index_copy_(0, position, weighted)
         torch.sum(self.slots[:len(inputs)], dim=1, out=self.summed[:len(inputs)])
