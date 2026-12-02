@@ -29,7 +29,9 @@ def main():
     # exercises an independent routing distribution. Keep their actual tails.
     selected = []
     for count, component in ((545, "agentic"), (73, "long_context")):
-        record = next(r for r in records if r["component"] == component and len(r["input_ids"]) >= count)
+        record = next((r for r in records if r["component"] == component and len(r["input_ids"]) >= count), None)
+        if record is None:
+            raise ValueError(f"no heldout {component} record with at least {count} tokens")
         selected.append((record["id"], record["input_ids"][-count:]))
     family = load_family(args.reference, args.snapshot, "cuda:0")
     hidden = [family.embed(ids) for _, ids in selected]

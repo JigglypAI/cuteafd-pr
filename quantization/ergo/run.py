@@ -20,7 +20,7 @@ from ergo.experts import fit_experts
 from ergo.export import DirectMCWriter, Source
 from ergo.production_core import fit_core
 from ergo.transfer import push_group
-from ernie55_flash.identity import check_diagnosis, committed_files, digest, fork_identity, read
+from ernie55_flash.identity import SHARED_FILES, check_diagnosis, committed_files, digest, fork_identity, read
 from hy4_flash.storage import Stages
 from kimi_k3.uniform_k2.storage import atomic_json, sha256_file
 from panel_corpus import load_token_records
@@ -31,11 +31,13 @@ CORPUS_SHA = "4685a1dd0f39d2de92e6d2288511a10d037f9fc56becb2daf394fa9381cbbba6"
 SPLITS = ("calibration", "heldout")
 NUMERICAL_FILES = [
     "quantization/ergo/" + f + ".py" for f in
-    ("recipe", "forward", "preflight", "run", "routing", "experts", "production_core", "prepare_corpus", "extension")
+    ("recipe", "forward", "preflight", "run", "routing", "experts", "production_core",
+     "prepare_corpus", "extension", "export", "transfer", "handoff", "publish")
 ] + ["quantization/" + f for f in (
     "panel_corpus.py", "inkling2/numerical.py", "hy4_flash/run.py", "hy4_flash/gates.py",
     "hy4_flash/storage.py", "ernie55_flash/routing.py", "kimi_k3/uniform_k2/storage.py",
-    "kimi_k3/core_k6/storage.py")]
+    "kimi_k3/core_k6/storage.py", "hy4_flash/handoff.py", "inkling2/handoff.py",
+    "ernie55_flash/identity.py")] + list(SHARED_FILES) + ["quantization/ergo/run-maxq.sh"]
 
 
 def now():
