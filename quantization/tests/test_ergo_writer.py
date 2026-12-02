@@ -1,6 +1,8 @@
 """Physical packed-input, native-header and recovery checks for the Ergo MC writer."""
 from pathlib import Path
+import json
 import os
+import shutil
 import struct
 import sys
 
@@ -35,8 +37,10 @@ def test_verify_complete_and_segmented_refs(tmp_path, packed):
     bounded = {name: (segment, key, len(record), len(record)) for name, (_, key) in refs.items()}
     export.verify_packed_refs(expected, bounded)
     name, (segment, key, offset, length) = next(iter(bounded.items()))
-    for extent in ((offset,), (offset, length + 1), (offset, length - 1)):
-        with pytest.raises(ValueError, match="extent|payload length"):
+    for extent, message in (((offset,), "invalid packed record extent"),
+                            ((offset, length + 1), "invalid safetensors record extent"),
+                            ((offset, length - 1), "safetensors payload length differs")):
+        with pytest.raises(ValueError, match=message):
             export.verify_packed_refs(expected, bounded | {name: (segment, key, *extent)})
 
 
@@ -104,11 +108,37 @@ def test_metadata_matches_pinned_rectangular_projection_headers(source, view):
         }
 
 
-def test_codebook_pins_and_expert_bounds(tmp_path, source):
+@pytest.fixture
+def guard_source(tmp_path):
+    # Only filename, asset and range guards are exercised with this source.
+    # Keep the checked-in fixture's physical header, payload and inventory.
+    fixture = ROOT / "rust/crates/cuteafd-daemon/src/families/muse_spark/fixtures/model.safetensors"
+
+    class FixtureSource(export.Source):
+        def __init__(self):
+            self.path = tmp_path / "guard-source"
+            self.path.mkdir()
+            shard = self.path / fixture.name
+            shutil.copyfile(fixture, shard)
+            header, _ = mc.read_header(shard)
+            specs = {name: spec for name, spec in header.items() if name != "__metadata__"}
+            size = sum(s["data_offsets"][1] - s["data_offsets"][0] for s in specs.values())
+            index = dict(metadata={"total_size": size}, weight_map=dict.fromkeys(specs, shard.name))
+            (self.path / "model.safetensors.index.json").write_text(json.dumps(index))
+            self.inventory = export.load_source_inventory(self.path, reviewed_payload_bytes=size,
+                                                          reviewed_tensor_count=len(specs))
+            self.roles = {name: recipe.TensorRole("native", tuple(s["shape"]), s["dtype"])
+                          for name, s in specs.items()}
+            self.config = {}
+
+    return FixtureSource()
+
+
+def test_codebook_pins_and_expert_bounds(tmp_path, guard_source):
     for identity in ({"codebook": "mcg"}, {"codebook_multiplier": mc.MCG}):
         with pytest.raises(ValueError, match="pinned MUL1 codebook"):
-            export.DirectMCWriter(tmp_path / "output", source, identity)
-    writer = export.DirectMCWriter(tmp_path / "output", source, {})
+            export.DirectMCWriter(tmp_path / "output", guard_source, identity)
+    writer = export.DirectMCWriter(tmp_path / "output", guard_source, {})
     for layer, start, stop in ((None, 0, 1), (0, 0, 1), (1, -1, 1), (1, 1, 1),
                               (1, 2, 1), (1, 0, recipe.EXPERTS + 1), (1, True, 2), (1, 0, 1.0)):
         with pytest.raises(ValueError, match="invalid Ergo expert batch"):
@@ -116,10 +146,8 @@ def test_codebook_pins_and_expert_bounds(tmp_path, source):
     assert writer.state["groups"] == {}
 
 
-def test_finalize_requires_assets_and_rejects_source_asset_replacement(tmp_path, source, monkeypatch):
-    # The guard runs after metadata generation. Keep one real layer for this check.
-    monkeypatch.setattr(source, "roles", source.block(0))
-    writer = export.DirectMCWriter(tmp_path / "output", source, {})
+def test_finalize_requires_assets_and_rejects_source_asset_replacement(tmp_path, guard_source):
+    writer = export.DirectMCWriter(tmp_path / "output", guard_source, {})
     required = {name: tmp_path / name for name in ("README.md", ".gitattributes", "per-module-errors.csv")}
     cases = [{k: v for k, v in required.items() if k != missing} for missing in required]
     for assets in [*cases, required | {"LICENSE.md": tmp_path / "replacement"}]:

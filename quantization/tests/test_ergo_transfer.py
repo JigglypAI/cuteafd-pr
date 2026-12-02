@@ -127,6 +127,7 @@ def test_unacknowledged_group_survives(tmp_path, failure, error, message):
     elif failure == 'wrong-bytes':
         data = data[:-1] + bytes([data[-1] ^ 1])
     else:
+        # Preserve the original bytes and SHA but declare a different tensor dtype.
         manifest['group']['specs']['shared'][manifest['group']['shards'][0]['names'][0]][0] = 'I64'
     root = tmp_path / 'stage'
     stream = BytesIO(t.canonical(manifest).encode() + b'\n' + data)
@@ -346,3 +347,38 @@ def test_original_source_proof_survives_remote_assembly_and_repush(tmp_path, mon
     assert t.push_group(dest, label, **kw) == seal
     t.restore_groups(dest, **kw)
     assert sha256_file(dest.output / filename) == receipt['sha256']
+
+
+@pytest.mark.parametrize('attempt', ('same', 'other-pending', 'other-stamp'))
+def test_hard_killed_receiver_replays_only_its_original_seal(tmp_path, attempt):
+    w, label = writer(tmp_path)
+    manifest = t.manifest_for(w, label)
+    root = t.private(tmp_path / 'stage')
+    run = t.private(root / t.digest(w.identity))
+    partial = t.private(run / ('.' + label + '.partial'))
+    first = manifest['group']['shards'][0]['filename']
+    original = (w.output / first).read_bytes()
+    t.atomic_json(partial / 'group.json', manifest)
+    t.atomic_json(run / ('.' + label + '.pending.json'), t.digest(manifest))
+    (partial / first).write_bytes(original[:len(original)//2])
+    payload = b''.join((w.output / s['filename']).read_bytes() for s in manifest['group']['shards'])
+    other = deepcopy(manifest)
+    other['group']['shards'][0]['receipt']['sha256'] = 'b'*64
+    if attempt == 'other-pending':
+        incoming = other
+    elif attempt == 'other-stamp':
+        # A matching pending seal alone cannot authorize replacement of the older stamp.
+        t.atomic_json(run / ('.' + label + '.pending.json'), t.digest(other))
+        incoming = other
+    else:
+        incoming = manifest
+    stream = BytesIO(t.canonical(incoming).encode() + b'\n' + payload)
+    if attempt != 'same':
+        with pytest.raises(ValueError, match='interrupted group belongs to a different seal'):
+            t.receive(root, stream, BytesIO())
+        assert not (run / label).exists() and (partial / first).read_bytes() == original[:len(original)//2]
+        return
+    t.receive(root, stream, BytesIO())
+    assert t.verified(run / label, manifest)['manifest'] == t.digest(manifest)
+    assert (run / label / first).read_bytes() == original
+    assert not partial.exists() and not (run / ('.' + label + '.pending.json')).exists()
