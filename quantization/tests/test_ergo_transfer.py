@@ -131,6 +131,10 @@ def test_unacknowledged_group_survives(tmp_path, failure, error, message):
         manifest['group']['specs']['shared'][manifest['group']['shards'][0]['names'][0]][0] = 'I64'
     root = tmp_path / 'stage'
     stream = BytesIO(t.canonical(manifest).encode() + b'\n' + data)
+    # Interrupted atomic_json(stamp/ack) leaves this bounded temporary.
+    run = t.private(t.private(root) / t.digest(w.identity))
+    temp = t.private(run / ('.' + label + '.partial'))
+    (temp / '.json-12ab34cd').write_bytes(b'interrupted atomic JSON')
     with pytest.raises(error, match=message):
         t.receive(root, stream, BytesIO())
     run = root / t.digest(w.identity)
