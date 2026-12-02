@@ -184,6 +184,12 @@ def load_core_layer(family, index):
         raise ValueError("Ergo core-only load differs from vendor state inventory")
     if not layer.mlp.experts.up_proj.is_meta or not layer.mlp.experts.down_proj.is_meta:
         raise ValueError("Ergo streamed fit must not allocate native expert matrices")
+    # The reference explicitly constructs modules with default FP32. Give the
+    # two omitted meta Parameters their checkpoint dtype without materializing
+    # either stack. All remaining tensors took their native dtype from state.
+    for name in ("up_proj", "down_proj"):
+        param = getattr(layer.mlp.experts, name)
+        setattr(layer.mlp.experts, name, torch.nn.Parameter(param.to(torch.bfloat16), requires_grad=False))
     return layer.eval()
 
 
