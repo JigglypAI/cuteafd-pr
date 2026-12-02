@@ -6,6 +6,7 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 snapshot=/mnt/sparknest/hf-home/hub/models--Amazon-FMR--Ergo-bf16/snapshots/f47e685ec4b5095a0880e05cc514a4026859f9ed
 export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
 export CUDA_HOME=/usr/local/cuda-13.4 TORCH_CUDA_ARCH_LIST=12.0
+export PYTORCH_ALLOC_CONF=expandable_segments:True PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export NVIDIA_TF32_OVERRIDE=0 TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0
 export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 MAX_JOBS=4
 export PATH="$root/venv/bin:$CUDA_HOME/bin:$PATH"
@@ -18,6 +19,6 @@ fi
 systemctl --user set-property --runtime "$unit" MemoryMax=80G MemorySwapMax=0
 exec "$root/venv/bin/python" -m ergo.run --snapshot "$snapshot" --reference "$root/reference" \
     --corpus "$root/run/corpus" --preflight "$root/run/native-forward-preflight.json" \
-    --root "$root/run/production" --extension "$root/sm120-exl3/extension.json" \
-    --remote-root /home/tj/Developer/cuteafd/peerswarm.state/caches/codex-ergo192-stage \
-    --remote-checkout /home/tj/Developer/cuteafd/peerswarm.state/peers/codex/tasks/ergo-mc-192 "$@"
+    --root "$root/run/production-stream-v2" --extension "$root/sm120-exl3/extension.json" \
+    --remote-root /home/tj/Developer/cuteafd/peerswarm.state/caches/codex-ergo192-stage-stream-v2 \
+    --remote-checkout "$repo" "$@"

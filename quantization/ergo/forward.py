@@ -66,6 +66,20 @@ def feed_forward_residual(module, residual):
     return module.feedforward_residual_gate(module.post_feedforward_layernorm(output.float()), residual)
 
 
+def feed_forward_from_inputs(module, residual, inputs, routed=None):
+    """Finish one original record with already normalized BF16 FFN input.
+
+    Routed is the vendor's summed slot output, already cast to BF16. The
+    shared branch and residual gate retain the original per-record shape.
+    """
+    x = inputs.reshape(*residual.shape[:-1], inputs.shape[-1])
+    if routed is None:
+        output = module.mlp(x)
+    else:
+        output = routed.reshape_as(x) + module.mlp.shared_experts(x)
+    return module.feedforward_residual_gate(module.post_feedforward_layernorm(output.float()), residual)
+
+
 def split_forward(family, module, index, hidden):
     pre_o = output_projection_input(family, module, index, hidden)
     post_attention = attention_residual(module, hidden, pre_o)

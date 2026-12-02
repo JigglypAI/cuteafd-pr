@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import socket
 import shutil
+import sys
 import time
 import uuid
 
@@ -17,6 +18,8 @@ import torch
 
 from ergo import forward, recipe
 from ergo.experts import fit_experts
+from ergo.dataflow import InputBank, ExpertSource, SlotReplay, load_core_layer
+from ergo.routing import collect_routes
 from ergo.export import DirectMCWriter, Source
 from ergo.production_core import fit_core
 from ergo.transfer import push_group
@@ -32,7 +35,7 @@ SPLITS = ("calibration", "heldout")
 NUMERICAL_FILES = [
     "quantization/ergo/" + f + ".py" for f in
     ("recipe", "forward", "preflight", "run", "routing", "experts", "production_core",
-     "prepare_corpus", "extension", "export", "transfer", "handoff", "publish")
+     "prepare_corpus", "extension", "export", "transfer", "handoff", "publish", "dataflow", "norm_objective")
 ] + ["quantization/" + f for f in (
     "panel_corpus.py", "inkling2/numerical.py", "hy4_flash/run.py", "hy4_flash/gates.py",
     "hy4_flash/storage.py", "ernie55_flash/routing.py", "kimi_k3/uniform_k2/storage.py",
@@ -152,6 +155,28 @@ class Wavefront:
             f.write(json.dumps(fields, sort_keys=True) + "\n")
         print(json.dumps(fields, sort_keys=True), flush=True)
 
+    def allocator(self, phase, *, release=False, **fields):
+        """Retire idle phase slabs only after all current-stream work is done."""
+        torch.cuda.synchronize()
+        encoder = sys.modules.get("gptqmodel.exllamav3.modules.quant.exl3_lib.quantize")
+        workspaces = getattr(encoder, "_workspace_buffers", {})
+        def memory():
+            free, total = torch.cuda.mem_get_info()
+            return dict(cuda_allocated_bytes=torch.cuda.memory_allocated(),
+                        cuda_reserved_bytes=torch.cuda.memory_reserved(),
+                        cuda_max_allocated_bytes=torch.cuda.max_memory_allocated(),
+                        cuda_max_reserved_bytes=torch.cuda.max_memory_reserved(),
+                        cuda_free_bytes=free, cuda_total_bytes=total)
+        self.event("memory_phase", phase=phase, release=release, **fields, **memory(),
+                   trellis_workspace_count=len(workspaces),
+                   trellis_workspace_bytes=sum(t.numel() * t.element_size() for pair in workspaces.values() for t in pair))
+        if release:
+            # This is not a compiler/JIT cache clear. Release unowned PyTorch
+            # allocator slabs once at an actual phase boundary, never per expert.
+            torch.cuda.empty_cache()
+            self.event("memory_retired", phase=phase, **fields, **memory())
+            torch.cuda.reset_peak_memory_stats()
+
     def checkpoint(self, phase, next_layer, stage, retiring):
         boundary = dict(phase=phase, next_layer=next_layer, stage=stage,
                         identity_sha256=self.key, retire=list(retiring))
@@ -185,6 +210,7 @@ class Wavefront:
                 yield ordinal, self.family.embed(self.rows[split][ordinal]["input_ids"])
         self.activate("boundary-000", embedded)
         self.family.release_outer()
+        self.allocator("embedding-retired", release=True)
         self.checkpoint("layers", 0, "boundary-000", [])
 
     def writer(self, label):
@@ -201,13 +227,14 @@ class Wavefront:
         started = time.monotonic()
         label = f"layer-{index:03d}"
         self.event("layer_started", layer=index)
-        module = self.family.load_layer(index)
+        module = load_core_layer(self.family, index)
         mlp = module.mlp
         data = f"layers.{index}."
         fitted, metrics, refs = [], [], {8: {}, 6: {}}
 
-        def fit(name, weight, stream):
-            stage, packed, measured = fit_core(self.stages, data + name, weight, stream)
+        def fit(name, weight, stream, *, down_norm=None):
+            stage, packed, measured = fit_core(self.stages, data + name, weight, stream,
+                                               heldout_count=self.counts["heldout"], down_norm=down_norm)
             fitted.append(stage)
             metrics.extend(measured)
             for width in refs:
@@ -236,20 +263,35 @@ class Wavefront:
                 yield ordinal, forward.attention_residual(module, state, x)
         fitted.extend(self.activate(residuals, post_attention))
 
-        def ffn_inputs(split):
+        # Read normalized FFN inputs once from the sealed residual boundary.
+        # BF16 is the native branch dtype; Hessian code widens it to FP32
+        # in its existing bounded products. Router slots remain token-major.
+        def normalized_rows(split):
             for ordinal, state in self.records(residuals, split):
                 yield ordinal, forward.feed_forward_input(module, state).reshape(-1, recipe.HIDDEN)
+        if index:
+            banks = {split: collect_routes(mlp, normalized_rows(split), self.tokens[split],
+                                         calibration=split == "calibration") for split in SPLITS}
+        else:
+            banks = {split: InputBank.collect(normalized_rows(split), self.tokens[split], recipe.HIDDEN)
+                     for split in SPLITS}
+        def ffn_inputs(split):
+            yield from banks[split].records(self.family.device)
+
         dense = mlp if index == 0 else mlp.shared_experts
         up = "feed_forward.up" if index == 0 else "feed_forward.shared_up_proj"
         down = "feed_forward.down" if index == 0 else "feed_forward.shared_down_proj"
         fit(up, dense.up_proj.weight, ffn_inputs)
         def activated(split):
             for ordinal, inputs in ffn_inputs(split):
-                # Restore [batch,sequence,width] used by the vendor Linear.
-                hidden = dense.act_fn(dense.up_proj(inputs.unsqueeze(0)))
-                yield ordinal, hidden
-        fit(down, dense.down_proj.weight, activated)
+                yield ordinal, dense.act_fn(dense.up_proj(inputs.unsqueeze(0)))
+        fit(down, dense.down_proj.weight, activated, down_norm=(dense.norm if index else None))
+        for bank in banks.values():
+            bank.release_transfer()
+        self.allocator("core-fit-retired", release=True, layer=index,
+                       host_input_bytes=sum(b.latent.numel() * b.latent.element_size() for b in banks.values()))
         writer = self.writer(label)
+        replay = None
         if index:
             def commit_experts(layer, start, stop, packed, measured):
                 group = f"layer-{layer:03d}-experts-{start:03d}-{stop:03d}"
@@ -257,14 +299,34 @@ class Wavefront:
                 metrics.extend(measured)
                 self.event("expert_group", layer=layer, first=start, stop=stop,
                            cuda_allocated_bytes=torch.cuda.memory_allocated(),
-                           cuda_reserved_bytes=torch.cuda.memory_reserved())
-            fitted.extend(fit_experts(index, mlp, ffn_inputs, self.tokens, self.stages, commit_experts))
+                           cuda_reserved_bytes=torch.cuda.memory_reserved(),
+                           cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                           cuda_peak_reserved_bytes=torch.cuda.max_memory_reserved())
+            with ExpertSource(self.family, index) as source:
+                expert_stages = fit_experts(index, mlp, ffn_inputs, self.tokens, self.stages,
+                                            commit_experts, expert_source=source,
+                                            route_bank=(banks["calibration"], banks["heldout"]))
+                self.event("native_expert_reads", layer=index, bytes=source.read_bytes)
+            fitted.extend(expert_stages)
+            # The entire source-native expert pair, Hessian work and training
+            # staging are out of scope before allocating the reconstructed
+            # replay-only arena. No 66-GiB full output bank is allocated.
+            self.allocator("expert-fit-retired", release=True, layer=index)
+            replay = SlotReplay(mlp.experts, self.stages, expert_stages, index, device=self.family.device)
+            self.allocator("replay-created", layer=index, replay_owners=replay.owners)
         self.send(writer, label, lambda: writer.write_block(index, k4={}, k8=refs[8], k6=refs[6]))
         following = f"boundary-{index+1:03d}"
         def next_hidden(split, first):
-            for ordinal, state in self.records(residuals, split, first):
-                yield ordinal, forward.feed_forward_residual(module, state)
+            bank = banks[split]
+            rows = (replay.records(bank, start=first) if replay is not None else
+                    ((ordinal, inputs, None) for ordinal, inputs in bank.records(self.family.device, start=first)))
+            for (ordinal, state), (other, inputs, routed) in zip(self.records(residuals, split, first), rows, strict=True):
+                if ordinal != other:
+                    raise ValueError("Ergo FFN input/replay record order changed")
+                yield ordinal, forward.feed_forward_from_inputs(module, state, inputs, routed)
         self.activate(following, next_hidden)
+        replay = None
+        banks.clear()
         self.family.release_layer(module)
         if len(metrics) != (8 if index == 0 else 520):
             raise ValueError(f"incorrect fitted projection count for {label}")
@@ -282,7 +344,8 @@ class Wavefront:
         def normalized(split):
             for ordinal, state in self.records(previous, split):
                 yield ordinal, norm(state).to(head.weight.dtype)
-        stage, refs, metrics = fit_core(self.stages, "output", head.weight, normalized, head=True)
+        stage, refs, metrics = fit_core(self.stages, "output", head.weight, normalized,
+                                        heldout_count=self.counts["heldout"], head=True)
         writer = self.writer("outer")
         self.send(writer, "outer", lambda: writer.write_block(None, k4={}, k8=refs[8], k6=refs[6]))
         atomic_json(self.args.root / "metrics/outer.json", metrics)
@@ -297,6 +360,7 @@ class Wavefront:
         self.cleanup(point)
         for index in range(point["next_layer"], recipe.LAYERS):
             self.layer(index, f"boundary-{index:03d}")
+            self.allocator("layer-retired", release=True, layer=index)
         point = read(self.frontier)
         if point["phase"] == "head":
             self.head(point["stage"])
