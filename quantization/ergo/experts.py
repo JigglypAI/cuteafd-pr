@@ -141,7 +141,16 @@ class ExpertFit:
         del acc
         up_values, up, up_metric = fit_projection(names[0], native[0], raw, evidence)
         del raw
-        acc = numerical.covariance_accumulator(native[1].shape[0], native[1].device)
+        down_values, down, down_metric = self.fit_down(names[1], native[1], up, rows, gamma, evidence, chunks)
+        metrics = [up_metric, down_metric]
+        self.score(expert, native, (up, down), metrics)
+        return up_values | down_values, metrics
+
+
+    def fit_down(self, name, native_down, up, rows, gamma, evidence, chunks):
+        """Use only routed calibration rows and the native pre-norm down output."""
+        buf = self.buffers
+        acc = numerical.covariance_accumulator(native_down.shape[0], native_down.device)
         offset = 0
         if len(rows):
             for chunk in chunks(len(rows)):
@@ -151,7 +160,7 @@ class ExpertFit:
                 torch.mm(x, up, out=active)
                 active.relu_().square_()
                 reference = buf.reference_down[:n]
-                torch.mm(active, native[1], out=reference)
+                torch.mm(active, native_down, out=reference)
                 gain = buf.gain[:n].copy_(gamma[offset:offset+n, None])
                 gain.mul_(buf.rms.inverse(reference, self.norm.eps))
                 obs = buf.observations[:n, :active.shape[1]].copy_(active)
@@ -159,16 +168,14 @@ class ExpertFit:
                 offset += n
         raw = recovered_covariance(acc, evidence)
         del acc
-        down_values, down, down_metric = fit_projection(names[1], native[1], raw, evidence)
+        down_values, down, down_metric = fit_projection(name, native_down, raw, evidence)
         del raw
         down_metric.update(hessian_row_weight=norm_objective.SENSITIVITY, hessian_route_gamma=True,
                            post_expert_rms_eps=self.norm.eps)
-        metrics = [up_metric, down_metric]
-        self.score(expert, native, (up, down), metrics)
-        return up_values | down_values, metrics
+        return down_values, down, down_metric
 
 
-def validate_group(stages, stage, layer, start, stop):
+def validate_group(stages, stage, layer, start):
     manifest = stages.load(stage)
     for offset, entry in enumerate(manifest["entries"]):
         names = module_names(layer, start + offset)
@@ -220,7 +227,7 @@ def fit_experts(layer_id, mlp, row_stream, token_counts, stages, on_group, *, ex
         else:
             if len(manifest["entries"]) != stop - start:
                 raise ValueError(f"incomplete Ergo expert group {stage}")
-            validate_group(stages, stage, layer_id, start, stop)
+            validate_group(stages, stage, layer_id, start)
         refs = {f"{key}.{s}": stages.reference(stage, expert - start, f"{key}.{s}")
                 for expert in range(start, stop) for key in module_names(layer_id, expert) for s in SUFFIXES}
         metrics = manifest["metadata"]["metrics"]

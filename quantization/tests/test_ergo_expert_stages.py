@@ -287,7 +287,8 @@ def test_resume_rejects_corrupt_expert_before_transfer(groups, monkeypatch, dama
             records.append((i, values))
         changed.write_batches(stage, records, record["metadata"])
         stages = changed
-        error = "incomplete Ergo expert record" if damage == "missing-suffix" else "unexpected Ergo expert bitrate"
+        error = (f"incomplete Ergo expert record at {stage}/0" if damage == "missing-suffix"
+                 else "unexpected Ergo expert bitrate at layers.1.feed_forward.experts.0.up_proj")
     else:
         metrics = record["metadata"]["metrics"]
         if damage == "order":
