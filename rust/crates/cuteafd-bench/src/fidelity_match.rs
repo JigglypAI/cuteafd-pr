@@ -169,6 +169,14 @@ fn walk(model: &str, snapshot: Option<&Path>, hub: &Path, depth: usize,
     ensure!(visited.insert(model.into()), "base_model cycle at {model}");
     let local = served_snapshot(hub, model, snapshot);
     let card = if let Some(path) = &local { check_kind(path)?; card(path)? } else { None };
+    // A pinned official scoring root terminates ancestry, whether served
+    // directly or reached through a quant's parent card. Its own pretraining
+    // relation is not the quant's relation to that root.
+    if official_root(model) == Some(model) {
+        let p = official(model).with_context(|| format!("no published fidelity dataset for official root {model}"))?;
+        visited.remove(model);
+        return Ok((p, vec![vec![model.into()]]));
+    }
     if let Some(relation) = card.as_ref().and_then(|c| c.base_model_relation.as_deref()) {
         ensure!(!matches!(relation, "adapter" | "finetune"), "{relation} relation for {model}");
         ensure!(matches!(relation, "quantized" | "merge"), "unsupported base_model relation {relation} for {model}");
@@ -178,7 +186,7 @@ fn walk(model: &str, snapshot: Option<&Path>, hub: &Path, depth: usize,
             bail!("no published fidelity dataset for official root {root}");
         }
     }
-    if let Some(p) = official(model).filter(|p| model == p.root || card.as_ref().is_none_or(|c| c.base_model.is_none())) {
+    if let Some(p) = official(model).filter(|_| card.as_ref().is_none_or(|c| c.base_model.is_none())) {
         visited.remove(model);
         let mut chain = vec![model.into()];
         if model != p.root { chain.push(p.root.into()); }
@@ -477,6 +485,38 @@ mod tests {
         }
         assert!(official_root("baidu/ERNIE-5.5-Flash-Preview-unverified").is_none());
         assert!(resolve_in("someone/ERNIE-5.5-Flash-Preview-unverified", None, tmp.path()).is_err());
+    }
+
+    #[test]
+    fn ernie_published_quant_stops_at_official_instruct_root_before_finetune_parent() {
+        // Pinned published card metadata, not inferred from model names:
+        // MC 09ff8d43 README sha256 71cb1b8e... names the BF16 scoring root;
+        // root 33a9925b README sha256 a214c8ec... names its pretraining base
+        // with relation finetune. Both config.json files name the same
+        // Ernie5_5_MoeForCausalLM kind.
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path();
+        let root = dataset::ERNIE55_FLASH_ROOT;
+        let model = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC";
+        let cfg = json!({"architectures":["Ernie5_5_MoeForCausalLM"], "model_type":"ernie5_5_moe"});
+        let root_path = snapshot(hub, root,
+            Some("base_model:\n- baidu/ERNIE-5.5-Flash-Base\nbase_model_relation: finetune"), cfg.clone());
+        let quant = snapshot(hub, model, Some("base_model: baidu/ERNIE-5.5-Flash-Preview-BF16"), cfg.clone());
+        let reference = resolve_in(model, Some(&quant), hub).unwrap();
+        assert_eq!((reference.reference_match.as_str(), reference.reference_root.as_str(), reference.revision.as_str(), reference.config.as_str()),
+            ("base_model", root, dataset::ERNIE55_FLASH_REVISION, dataset::ERNIE55_FLASH_CONFIG));
+        assert_eq!(reference.resolved_chain, vec![vec![model.to_string(), root.to_string()]]);
+        assert_eq!(resolve_in(root, Some(&root_path), hub).unwrap().resolved_chain, vec![vec![root.to_string()]]);
+
+        // A non-root finetune still cannot claim the root's reference.
+        let other = "test/ernie-finetune";
+        let tuned = snapshot(hub, other,
+            Some("base_model: baidu/ERNIE-5.5-Flash-Preview-BF16\nbase_model_relation: finetune"), cfg);
+        assert!(resolve_in(other, Some(&tuned), hub).unwrap_err().to_string().contains("finetune relation"));
+        // Even a published official root must have a valid local metadata
+        // card; recursive lookup does not skip the existing kind/card check.
+        std::fs::write(root_path.join("README.md"), "---\nbase_model: [\n---\n").unwrap();
+        assert!(resolve_in(model, Some(&quant), hub).unwrap_err().to_string().contains("malformed model-card YAML"));
     }
 
     #[test]
