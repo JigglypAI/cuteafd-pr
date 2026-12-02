@@ -38,8 +38,8 @@ def main():
     for i in range(4):
         block = family.load_layer(i)
         for j, state in enumerate(hidden):
-            checks.append(qualify_forward(family, block, i, state) | {"record": selected[j][0]})
-            hidden[j], _, _ = family.forward(block, i, state, {})
+            hidden[j], check = qualify_forward(family, block, i, state)
+            checks.append(check | {"record": selected[j][0]})
         family.release_layer(block)
         del block
     result = dict(source=SOURCE_REPO, revision=SOURCE_REVISION,

@@ -77,4 +77,4 @@ def qualify_forward(family, module, index, hidden):
     actual = split_forward(family, module, index, hidden)
     if not torch.equal(actual, expected) or not torch.isfinite(actual).all():
         raise ValueError(f"Ergo layer {index}: staged native forward diverged from the official decoder")
-    return dict(layer=index, rows=hidden.shape[1], dtype=str(actual.dtype), bitwise=True)
+    return actual, dict(layer=index, rows=hidden.shape[1], dtype=str(actual.dtype), bitwise=True)
