@@ -150,6 +150,9 @@ impl Family for Ernie55Flash {
     fn attention_precision(&self) -> crate::plan::attention_precision::PrecisionSupport {
         crate::plan::attention_precision::MLA_BF16_ONLY
     }
+    fn prefill_limits(&self) -> crate::serving_capacity::prefill_waves::PrefillLimits {
+        crate::families::ernie55_flash::fit::serving_prefill_limits(false)
+    }
     fn decode_lanes(&self) -> crate::plan::decode_lanes::LaneSupport {
         crate::plan::decode_lanes::LaneSupport::One {
             reason: "ERNIE 5.5 Flash starts on one decode lane like its Hy4-flash template; a second lane waits for a measured A/B",

@@ -1,8 +1,8 @@
 //! ERNIE 5.5 Flash `cuteafd plan --layout` over the family's CPU solver
 //! (`families::ernie55_flash::fit`).
 use super::Model;
-use crate::families::ernie55_flash::{execution::TargetCacheGeometry, fit, KvFormats};
-use crate::placement::{AttentionPlacement, Onboard};
+use crate::families::ernie55_flash::{fit, KvFormats};
+use crate::placement::AttentionPlacement;
 use crate::plan::{ExpertPlacement, PlanReport};
 use cuteafd_core::memory_layout::MemoryLayout;
 
@@ -28,34 +28,17 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     }
     // Target MLA uses the shared launch selector. E4's bundled ring is FP8 only.
     let formats = KvFormats { mla: opts.mla_kv, ..KvFormats::DEFAULT };
-    let limits = crate::plan::Family::prefill_limits(&super::ERNIE55_FLASH);
+    let drafter = opts.native_mtp_layers > 0;
+    let limits = fit::serving_prefill_limits(drafter);
     let prefill = match crate::plan::layout::resolve_prefill(input, report, opts, ranks, limits) {
         Ok(prefill) => prefill,
         Err(error) => return crate::plan::layout::unsupported_prefill(report, error),
     };
     report.prefill_reserve_rows = Some(prefill.span_rows);
-    let context = crate::placement::planner::Context::resolve(model.cfg.max_position,
-        (opts.context_tokens > 0).then_some(opts.context_tokens));
-    let mut pool = crate::placement::PoolFacts::new(context, opts.pool_tokens, crate::families::ernie55_flash::kv::UNIT_TOKENS);
-    pool.target = opts.target_pool_tokens.filter(|&t| t > 0);
-    let routed = model.cfg.routed_layers().len();
-    let mark_bytes = TargetCacheGeometry::total_mark_bytes(&model.cfg, opts.rtx_bytes.len(), opts.native_mtp_layers > 0, formats);
-    let prefix_mark_slots = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
-        opts.resolved_concurrency("ernie55_flash"), opts.prefix_entries("ernie55_flash"),
-        mark_bytes, opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)));
-    let request = fit::FitRequest {
-        gpu_bytes: opts.rtx_bytes.clone(),
-        spark_bytes: (0..ranks).map(|rank| opts.spark_capacity(rank)).collect(),
-        drafter: opts.native_mtp_layers > 0,
-        formats,
-        pool,
-        onboard: opts.resolve_onboard(routed).unwrap_or(Onboard::Auto),
-        decode_rows: report.decode_rows,
-        device_sampling: Some(true),
-        prefill_waves: prefill.waves,
-        stage_rows: prefill.unit_rows.max(u64::from(report.decode_rows)) as usize,
-        prefix_mark_slots: prefix_mark_slots as usize,
-        reserve: crate::placement::reserve::gpu_item("ernie55_flash"),
+    let request = match fit::eager_request_from_layout(&model.cfg, opts, ranks, report.decode_rows, prefill, formats) {
+        Ok(request) => request,
+        Err(error) => return refused(report, format!("ERNIE eager serving admission: {error}"),
+            "Use the exact supported eager options; graph and host owners are not admitted yet."),
     };
     if ranks > 0 && (opts.spark_reply_formats.prefill.is_some() || opts.spark_reply_formats.decode.is_some()) {
         return refused(report, "ERNIE Spark replies require native FP32".into(), "Omit explicit Spark reply formats.");

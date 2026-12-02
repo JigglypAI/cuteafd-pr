@@ -102,6 +102,7 @@ fn plan_view_onboard(view: CoreView, rtx: usize, sparks: usize, onboard: Option<
     let layout = options.layout.as_mut().unwrap();
     layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
     layout.host_cache_bytes = Some(0);
+    layout.decode_graphs = false;
     layout.onboard = onboard;
     input.plan(&options).unwrap()
 }
@@ -354,6 +355,7 @@ fn installed_ernie55_onboarding_reserves_a_pinned_pool() {
         let layout = options.layout.as_mut().unwrap();
         layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
         layout.host_cache_bytes = Some(0);
+        layout.decode_graphs = false;
         layout.pool_tokens = pool;
         let report = input.plan(&options).unwrap();
         let layout = report.memory_layout.clone().unwrap();
@@ -425,6 +427,7 @@ fn installed_ernie55_draft_arena_and_workspace_owners() -> Result<()> {
             layout.native_mtp_layers = 3;
             layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
             layout.host_cache_bytes = Some(0);
+            layout.decode_graphs = false;
             if ranks == 1 { layout.onboard = Some(crate::placement::OnboardSetting::Layers(0)); }
             let report = input.plan(&options)?;
             let solved = report.memory_layout.as_ref().ok_or_else(|| anyhow::anyhow!("draft layout"))?;

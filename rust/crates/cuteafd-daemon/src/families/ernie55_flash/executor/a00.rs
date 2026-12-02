@@ -68,13 +68,13 @@ fn check_window(w: &Window) -> Result<()> {
     Ok(())
 }
 
-fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>) -> FitRequest {
+fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats) -> FitRequest {
     FitRequest {
         device_sampling: None,
         gpu_bytes: budgets,
         spark_bytes: vec![],
         drafter: false,
-        formats: KvFormats::DEFAULT,
+        formats,
         pool: PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto,
         decode_rows: 64,
@@ -82,6 +82,7 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>) -> FitRequest {
         stage_rows: 4096,
         prefix_mark_slots: 0,
         reserve: reserve::gpu_item("ernie55_flash"),
+        preweight: None,
     }
 }
 
@@ -110,6 +111,7 @@ fn published_a00_inputs() -> Result<()> {
     let request = pilot_request(
         &cfg,
         vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
+        KvFormats::DEFAULT,
     );
     let inventory =
         cuteafd_loader::families::ernie55_flash::fit::ExpertInventory::read(input.checkpoint())?;
@@ -285,11 +287,10 @@ fn resident_a00(view: CoreView, formats: KvFormats) -> Result<()> {
             id,
             library: &library,
         }
-        .run(|| Ok(library.cuda_memory_info()?.0))?;
+        .run(|| Ok(library.cuda_memory_info()?.1))?;
         budgets.push(u64::try_from(free)?);
     }
-    let mut request = pilot_request(&cfg, budgets);
-    request.formats = formats;
+    let request = pilot_request(&cfg, budgets, formats);
     let start = Instant::now();
     // SAFETY: native library and packages are sealed before the pilot; all head copies are drained.
     let rows = unsafe {
@@ -403,8 +404,8 @@ fn scheduler_resident_a00() -> Result<()> {
     // SAFETY: the opt-in runner seals the native artifact and excludes other GPU jobs.
     let library = unsafe { NativeLibrary::load_for_experts(&native, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? };
     let budgets = [0, 1].into_iter().map(|id| Device { id, library: &library }
-        .run(|| Ok(u64::try_from(library.cuda_memory_info()?.0)?))).collect::<Result<Vec<_>>>()?;
-    let request = pilot_request(&cfg, budgets);
+        .run(|| Ok(u64::try_from(library.cuda_memory_info()?.1)?))).collect::<Result<Vec<_>>>()?;
+    let request = pilot_request(&cfg, budgets, KvFormats::DEFAULT);
     let start = Instant::now();
     let stats = Mutex::new(serde_json::Value::Null);
     let submit = |send: &mpsc::Sender<NativeRequest>, spec: ProbeSpec, sampling, max_tokens| -> Result<ProbeRecord> {
@@ -494,5 +495,65 @@ fn scheduler_resident_a00() -> Result<()> {
         && cache["host_hits"] == 0 && cache["approximate_replay_hits"] == 0
         && cache["restore_failures"] == 0 && stats["verify"]["rows"]["1"] == 4,
         "scheduler prefix ownership/frontier or verify coverage: {stats}");
+    Ok(())
+}
+
+// Installed, header-only proof of the actual serving adapter's fit contract.
+// The descriptor remains Planned; this is not a launchability or GPU verdict.
+#[test]
+#[ignore = "reads installed sealed checkpoint headers and native workspace manifests on CPU only"]
+fn published_min_max_eager_serving_fit() -> Result<()> {
+    use crate::shared::{prefix::PrefixArgs, token_io::SelectPlacement};
+    use clap::Parser;
+    use cuteafd_loader::{families::ernie55_flash::fit,
+        plan::testing::SimCluster,
+        serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides}};
+    #[derive(Parser)]
+    struct Args { #[command(flatten)] prefix: PrefixArgs }
+    let args = Args::try_parse_from(["test", "--host-cache-bytes", "0", "--prefix-partial", "off"])?;
+    let input = PlanInput::open_view(&CheckpointView::select(&path("CUTEAFD_SNAPSHOT")?, CoreView::K8Compact)?)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+    let manifest = path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
+    // Fixed device budgets from the prior private hardware receipt, not live host/GPU state.
+    for (rtx, sparks) in [(1, 2), (2, 0)] {
+        for drafter in [false, true] {
+            let mut options = SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+            let layout = options.layout.as_mut().unwrap();
+            layout.rtx_bytes = vec![101_375_541_248; rtx];
+            layout.spark_bytes = 123_651_461_120;
+            layout.spark_rank_bytes = vec![123_651_461_120; sparks];
+            layout.host_cache_bytes = Some(0);
+            layout.decode_graphs = false;
+            layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
+            layout.concurrency = 16;
+            layout.workspace_manifest = Some(manifest.clone());
+            // Resolve the same prefix mark policy used by the shared scheduler.
+            let mut prefix = args.prefix.clone();
+            prefix.resolve_entries(16);
+            layout.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
+            layout.mimo_prefix_mark_bytes = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
+            let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter), PrefillOverrides::default())?;
+            let request = fit::eager_request_from_layout(&cfg, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
+            let request = super::startup::prepare_eager_request(&cfg, request, 16, &mut prefix, SelectPlacement::Device, false)?;
+            let fit = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
+            let report = input.plan(&options)?;
+            let planned = report.memory_layout.as_ref().context("missing ERNIE planned fit")?;
+            ensure!(report.runtime == Some(cuteafd_loader::plan::family::RuntimeStatus::Planned)
+                && !report.fits && !report.placement_supported, "ERNIE must remain Planned");
+            assert_eq!(report.prefill_unit_rows, Some(prefill.unit_rows));
+            assert_eq!(report.prefill_waves, Some(1));
+            assert_eq!(planned.pool_tokens, fit.pool_tokens);
+            assert_eq!(report.onboard_layers, Some(fit.onboarded));
+            assert_eq!(serde_json::to_value(&planned.devices)?, serde_json::to_value(&fit.devices)?);
+            ensure!(fit.pool_tokens >= 2 << 20, "ERNIE {rtx}+{sparks} draft={drafter} pool shortfall");
+            ensure!(fit.devices.iter().all(|device| device.used_bytes() <= device.capacity_bytes), "fit over budget");
+            ensure!(fit.devices.iter().flat_map(|d| &d.items).all(|item| !item.group.contains("decode graphs")), "eager graph charge");
+            println!("{}", serde_json::json!({"rtx":rtx,"sparks":sparks,"drafter":drafter,
+                "pool_tokens":fit.pool_tokens,"onboarded":fit.onboarded,"prefill":prefill.unit_rows,
+                "waves":prefill.waves,"marks":request.prefix_mark_slots,"selector":fit.selector,
+                "devices":fit.devices,"projection_only":true,"planner_equals_scheduler":true}));
+        }
+    }
     Ok(())
 }

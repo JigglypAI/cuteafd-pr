@@ -16,12 +16,12 @@ pub(super) struct DraftLane<'a> {
 }
 impl<'a> DraftLane<'a> {
     pub fn load(target: &RankExecutor<'_, 'a>, programs: &'a Programs<'a>, input: &PlanInput,
-        package: &Path, admitted: &DraftRank) -> Result<Self> {
+        package: &Path, admitted: &DraftRank, modules: Vec<crate::shared::experts::exl3::execution::Exl3Modules<'a>>) -> Result<Self> {
         let stream = target.stream.clone();
         let context = DraftContext::new(stream.clone(), target.rank, &admitted.context, &admitted.rings,
             admitted.write_descriptor_pinned)?;
         let deferred = DeferredHca::new(stream.clone(), target.rank, target.cfg, admitted)?;
-        let weights = DraftWeights::load(stream.device, programs, input, package, target.rank, target.ranks, admitted)?;
+        let weights = DraftWeights::load(stream.device, programs, input, package, target.rank, target.ranks, admitted, modules)?;
         Ok(Self { weights, context: Rc::new(RefCell::new(context)), deferred: RefCell::new(deferred), view: input.checkpoint().core_view() })
     }
 }

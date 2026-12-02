@@ -553,6 +553,14 @@ GPU (records and indexer keys, three each) while HCA splits heads and keeps its
 compressed pool, SWA-128 rings and compressor pending planes replicated;
 `heads` and `context` are refused.
 
+The planned eager admission uses one serialized prefill unit; bundled dSpark's
+tap owner bounds that unit to 128 rows. Explicit larger units or multiple
+waves are refused rather than silently reduced. For private eager memory
+projection select `DECODE_GRAPHS=off` and `HOST_CACHE_BYTES=0`; no graph reserve
+is fabricated before ARC measurement and no host cache is claimed. The family
+remains Planned until standard serving qualification.
+
+
 KV caches. On the six MLA-DSA layers, `MLA_KV_CACHE` selects `fp8` (default,
 656 B/token/layer), `bf16` (1,152 B), `i8` (672 B), `i8:i8` (608 B),
 `i4` (416 B) or `i4:i8` (352 B). The planner accepts the same spellings

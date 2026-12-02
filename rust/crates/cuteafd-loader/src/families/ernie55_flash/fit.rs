@@ -12,9 +12,9 @@
 //! alternate GPUs) while HCA attention splits heads and keeps its compressed
 //! pool, SWA rings and pending planes replicated (attention placement
 //! `layers`). The selected checkpoint and native layouts determine target
-//! weights and workspaces. The decode graph allowance remains estimated.
+//! weights and workspaces. Eager serving has no graph allowance.
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, ItemLifetime};
+use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item};
 use cuteafd_core::tp_units::LayerShard;
 
 use super::config::Ernie55FlashConfig;
@@ -27,9 +27,6 @@ use crate::plan::checkpoint::Checkpoint;
 pub const EXPERT_BLOCK: usize = 128;
 /// Largest Spark world (`MAX_SPARK_WORLD`).
 pub const MAX_SPARKS: usize = cuteafd_core::MAX_SPARK_WORLD;
-/// Decode graph allowance per GPU (RFC v2.1 §4); an estimate until E3 measures
-/// its graph cache.
-pub const DECODE_GRAPH_BYTES: u64 = 5 << 29;
 
 /// Routed bytes of one layer: what TP slices and what every rank repeats.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -257,7 +254,7 @@ pub struct DraftRank {
 /// A layout request.
 #[derive(Debug, Clone)]
 pub struct FitRequest {
-    /// CUDA-reported bytes of each coordinator GPU (1 or 2).
+    /// Per-device total memory ceilings, not post-context free bytes.
     pub gpu_bytes: Vec<u64>,
     /// Allocation ceiling of each Spark rank (0 or 1..=8 ranks).
     pub spark_bytes: Vec<u64>,
@@ -280,6 +277,141 @@ pub struct FitRequest {
     pub prefix_mark_slots: usize,
     /// Named per-GPU reserve items (`FAMILY_RESERVE`, release padding).
     pub reserve: Vec<Item>,
+    /// Pre-weight physical occupancy on each rank, measured once at startup.
+    /// Header-only plans use the architecture context census instead.
+    pub preweight: Option<Vec<Preweight>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preweight {
+    pub total: u64,
+    pub free: u64,
+    pub modules: u64,
+}
+
+impl Preweight {
+    fn owners(self, cap: u64) -> Result<(Item, Item)> {
+        ensure!(cap > 0 && cap <= self.total && self.free <= self.total,
+            "ERNIE invalid pre-weight device ceiling/sample");
+        let occupied = self.total - self.free;
+        ensure!(self.modules <= occupied && occupied <= cap,
+            "ERNIE pre-weight device occupancy exceeds ceiling or module delta");
+        Ok((
+            Item::new(Category::Runtime, "pre-weight context and existing residency", "",
+                occupied - self.modules, Basis::Exact),
+            Item::new(Category::Runtime, "pre-weight program modules", "",
+                self.modules, Basis::Exact),
+        ))
+    }
+}
+
+/// The current target consumes one serialized unit slot. With the drafter
+/// enabled, target taps have exactly 128 rows. EXL3's covering package may
+/// be wider than a logical page-aligned unit (e.g. 128 -> m256).
+pub fn serving_prefill_limits(drafter: bool) -> crate::serving_capacity::prefill_waves::PrefillLimits {
+    use crate::serving_capacity::prefill_waves::PrefillLimits;
+    if drafter {
+        PrefillLimits { max_unit_rows: DRAFT_TAP_ROWS as u64, max_span_rows: DRAFT_TAP_ROWS as u64,
+            max_waves: 1, capacities: &[64, 128], ..Default::default() }
+    } else {
+        PrefillLimits { max_waves: 1, ..Default::default() }
+    }
+}
+
+/// The common eager serving admission parameters, independent of CLI and
+/// scheduler. No graph or host snapshot owner exists yet.
+#[derive(Debug, Clone, Copy)]
+pub struct EagerServing {
+    pub concurrency: u64,
+    pub prefix_entries: u64,
+    pub prefix_mark_budget: u64,
+    pub explicit_mark_slots: Option<u64>,
+    pub host_cache_enabled: bool,
+    pub decode_graphs: bool,
+    pub device_sampling: bool,
+}
+
+impl FitRequest {
+    pub fn for_eager_serving(mut self, cfg: &Ernie55FlashConfig, options: EagerServing) -> Result<Self> {
+        ensure!(!options.decode_graphs, "ERNIE graph admission requires a measured ARC working set; use DECODE_GRAPHS=off");
+        ensure!(!options.host_cache_enabled, "ERNIE eager serving requires HOST_CACHE_BYTES=0 until host retention is admitted");
+        ensure!(options.device_sampling, "ERNIE serving requires device token selection");
+        let gpus = self.gpu_bytes.len();
+        let sparks = self.spark_bytes.len();
+        ensure!((gpus == 2 && sparks == 0) || (gpus == 1 && (1..=MAX_SPARKS).contains(&sparks)),
+            "ERNIE serving topology is one RTX plus Sparks or two resident RTX");
+        ensure!(self.decode_rows > 0 && self.decode_rows <= 64, "ERNIE decode row capacity");
+        ensure!(options.concurrency > 0 && options.concurrency <= SLOT_CAPACITY
+            && options.concurrency <= u64::from(self.decode_rows), "ERNIE serving sequence capacity");
+        let limits = serving_prefill_limits(self.drafter);
+        ensure!(self.prefill_waves == 1 && self.stage_rows >= self.decode_rows as usize
+            && self.stage_rows.is_multiple_of(64) && self.stage_rows as u64 <= limits.max_unit_rows,
+            "ERNIE eager serving requires one page-aligned intake unit up to {} rows", limits.max_unit_rows);
+        let mark_bytes = super::execution::TargetCacheGeometry::total_mark_bytes(
+            cfg, self.gpu_bytes.len(), self.drafter, self.formats);
+        let marks = cuteafd_core::prefix::mark_slots_with_host(options.concurrency,
+            options.prefix_entries, mark_bytes, options.prefix_mark_budget, false);
+        if let Some(explicit) = options.explicit_mark_slots {
+            ensure!(explicit == marks, "ERNIE explicit prefix slots {explicit} differ from the serving mark rule ({marks})");
+        }
+        self.prefix_mark_slots = usize::try_from(marks)?;
+        self.device_sampling = Some(options.device_sampling);
+        Ok(self)
+    }
+
+    /// Bind the physical startup sample to the same total-cap request. The
+    /// sample replaces the calibrated context item rather than adding a
+    /// second module allowance to an already reduced free-memory budget.
+    pub fn record_preweight(mut self, samples: Vec<Preweight>) -> Result<Self> {
+        ensure!(samples.len() == self.gpu_bytes.len(), "ERNIE pre-weight rank count");
+        for (&cap, &sample) in self.gpu_bytes.iter().zip(&samples) { sample.owners(cap)?; }
+        self.preweight = Some(samples);
+        Ok(self)
+    }
+}
+
+/// Build the planner and private serve adapter's identical eager fit request
+/// from the resolved shared layout options and prefill shape.
+pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, opts: &crate::plan::layout::LayoutOptions,
+    ranks: usize, decode_rows: u32, prefill: crate::serving_capacity::prefill_waves::PrefillPlan,
+    formats: KvFormats) -> Result<FitRequest> {
+    ensure!(!opts.host_embedding, "ERNIE serving requires GPU embedding");
+    ensure!(ranks == 0 || (opts.spark_reply_formats.prefill.is_none() && opts.spark_reply_formats.decode.is_none()),
+        "ERNIE Spark replies require native FP32");
+    ensure!(opts.native_mtp_layers == 0 || opts.native_mtp_layers == cfg.dspark_stages(),
+        "ERNIE bundled dSpark must keep all checkpoint stages");
+    ensure!(prefill.waves == 1 && prefill.span_rows == prefill.unit_rows,
+        "ERNIE serving reserves exactly one intake unit");
+    let context = crate::placement::planner::Context::resolve(cfg.max_position,
+        (opts.context_tokens > 0).then_some(opts.context_tokens));
+    let mut pool = crate::placement::PoolFacts::new(context, opts.pool_tokens, UNIT_TOKENS);
+    pool.target = opts.target_pool_tokens.filter(|&t| t > 0);
+    let routed = cfg.routed_layers().len();
+
+    let request = FitRequest {
+        gpu_bytes: opts.rtx_bytes.clone(),
+        spark_bytes: (0..ranks).map(|rank| opts.spark_capacity(rank)).collect(),
+        drafter: opts.native_mtp_layers > 0,
+        formats,
+        pool,
+        onboard: opts.resolve_onboard(routed).unwrap_or(Onboard::Auto),
+        decode_rows,
+        device_sampling: None,
+        prefill_waves: prefill.waves,
+        stage_rows: prefill.unit_rows.max(u64::from(decode_rows)) as usize,
+        prefix_mark_slots: 0,
+        reserve: crate::placement::reserve::gpu_item("ernie55_flash"),
+        preweight: None,
+    };
+    request.for_eager_serving(cfg, EagerServing {
+        concurrency: opts.resolved_concurrency("ernie55_flash"),
+        prefix_entries: opts.prefix_entries("ernie55_flash"),
+        prefix_mark_budget: opts.mimo_prefix_mark_bytes,
+        explicit_mark_slots: opts.prefix_slots,
+        host_cache_enabled: opts.host_cache_bytes != Some(0),
+        decode_graphs: opts.decode_graphs,
+        device_sampling: true,
+    })
 }
 
 /// The startup contract for one locally resident native target expert lane.
@@ -485,6 +617,10 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     ensure!(gpus == 2 || ranks > 0,
         "one RTX cannot hold the {:.2} GiB of routed experts; add Spark ranks or a second RTX",
         experts.target_bytes() as f64 / GIB);
+    if let Some(samples) = &request.preweight {
+        ensure!(samples.len() == gpus, "ERNIE pre-weight rank count");
+        for (&cap, &sample) in request.gpu_bytes.iter().zip(samples) { sample.owners(cap)?; }
+    }
     let routed = cfg.routed_layers();
     ensure!(routed.iter().all(|layer| experts.target.contains_key(layer)) && experts.target.len() == routed.len(),
         "checkpoint routed-expert layers {:?} differ from the configured routed layers {}..{}",
@@ -562,16 +698,19 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
             Item::new(Category::Kv, "HCA SWA unit staging", "584 B records", target_cache.swa_stage_bytes(request.stage_rows), Basis::Formula),
             Item::new(Category::Kv, "exact prefix marks", "SWA + both pending planes", target_cache.snapshot_bytes(), Basis::Formula),
             Item::new(Category::Drafter, "dSpark context rings", request.formats.draft.label(), SLOT_CAPACITY * kv[gpu].dspark_ring_bytes(), Basis::Formula),
-            Item::new(Category::Runtime, "CUDA context", "", arch.context_bytes, Basis::Calibrated),
             Item::new(Category::Workspace, "target section workspace", "serialized MLA/HCA/FFN + metadata", work.attention as u64, Basis::Exact),
             Item::new(Category::Workspace, "target phase tables", "plain MLA + target YaRN", work.phases as u64, Basis::Exact),
             Item::new(Category::Workspace, "target selected head rows", "rank-local packed features and logits", work.head as u64, Basis::Exact),
             Item::new(Category::Workspace, "target vocabulary projection", "native head workspace", work.vocabulary_workspace as u64, Basis::Exact),
             Item::new(Category::Workspace, "target ordinary units", "rank-local packed activations per slot", ordinary, Basis::Exact),
             Item::new(Category::Workspace, "target projection scratch", "packed native route planes", work.projection as u64, Basis::Exact),
-            Item::new(Category::Runtime, "decode graphs (estimate)", "", DECODE_GRAPH_BYTES, Basis::Estimated)
-                .with_lifetime(ItemLifetime::PostReadyReserve),
         ];
+        if let Some(samples) = &request.preweight {
+            let (context, modules) = samples[gpu].owners(request.gpu_bytes[gpu])?;
+            items.extend([context, modules]);
+        } else {
+            items.push(Item::new(Category::Runtime, "CUDA context", "", arch.context_bytes, Basis::Calibrated));
+        }
         items.extend(coordinator_blas_items(u8::try_from(gpu)?, request.drafter)?);
         if let Some(draft) = draft_ranks.get(gpu) {
             items.push(Item::new(Category::Drafter, "dSpark weight arena", "packed dense and K4 expert stages",
@@ -717,6 +856,13 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
             // buffers. The independent host exchange, rings and prefixes remain charged.
             retire_legacy_intake(&mut device.items)?;
             super::spark::charge_worker(&mut device, &spark.executions, ranks)?;
+            // The shared finalizer is idempotent: include the calibrated
+            // process/driver arena owner in the allocating fit, not just the
+            // plan report emitted after the solver returns.
+            cuteafd_core::memory_layout::charge_spark_runtime(&mut device)
+                .context("ERNIE Spark arena reserve overflow")?;
+            ensure!(device.used_bytes() <= device.capacity_bytes,
+                "ERNIE Spark rank {rank} exceeds its measured capacity");
             device.items.retain(|item| item.bytes > 0);
             devices.push(device);
         }
@@ -749,4 +895,72 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         ensure!(!spark_pinned.is_empty(), "missing ERNIE pinned candidate");
     }
     Ok(Fit { spark, spark_pinned, selector, target_ranks, draft_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
+}
+
+#[test]
+fn eager_prefill_is_one_slot_and_draft_taps_are_the_cap() -> Result<()> {
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    for ranks in [0, 2] {
+        for drafter in [false, true] {
+            let limits = serving_prefill_limits(drafter);
+            let shape = prefill_shape(ranks, limits, Default::default())?;
+            assert_eq!((shape.waves, shape.unit_rows, shape.span_rows),
+                if drafter { (1, 128, 128) } else { (1, 4096, 4096) });
+            assert!(prefill_shape(ranks, limits, PrefillOverrides { waves: Some(2), ..Default::default() }).is_err());
+            if drafter {
+                assert!(prefill_shape(ranks, limits, PrefillOverrides { unit_rows: Some(256), ..Default::default() }).is_err());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn measured_preweight_replaces_not_duplicates_context_and_modules() -> Result<()> {
+    // Deterministic ownership arithmetic only, not a hardware measurement.
+    let sample = Preweight { total: 100, free: 70, modules: 12 };
+    let (context, modules) = sample.owners(90)?;
+    assert_eq!((context.bytes, modules.bytes), (18, 12));
+    assert_eq!(context.bytes + modules.bytes, sample.total - sample.free);
+    assert!(sample.owners(101).is_err());
+    assert!(sample.owners(29).is_err());
+    assert!(Preweight { total: 100, free: 101, modules: 0 }.owners(100).is_err());
+    assert!(Preweight { modules: 31, ..sample }.owners(100).is_err());
+    Ok(())
+}
+
+#[test]
+fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
+    let cfg = Ernie55FlashConfig::from_hf(&crate::families::ernie55_flash::tests::published())?;
+    let request = FitRequest {
+        gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
+        drafter: true, formats: KvFormats::DEFAULT,
+        pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
+        onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
+        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, reserve: vec![], preweight: None,
+    };
+    let opts = EagerServing { concurrency: 16, prefix_entries: 20, prefix_mark_budget: 2 << 30,
+        explicit_mark_slots: None, host_cache_enabled: false, decode_graphs: false, device_sampling: true };
+    let admitted = request.clone().for_eager_serving(&cfg, opts)?;
+    assert_eq!(admitted.device_sampling, Some(true));
+    assert!(admitted.prefix_mark_slots > 0);
+    for wrong in [
+        EagerServing { decode_graphs: true, ..opts },
+        EagerServing { host_cache_enabled: true, ..opts },
+        EagerServing { device_sampling: false, ..opts },
+        EagerServing { concurrency: 65, ..opts },
+        EagerServing { explicit_mark_slots: Some(999), ..opts },
+    ] {
+        assert!(request.clone().for_eager_serving(&cfg, wrong).is_err());
+    }
+    for wrong in [
+        FitRequest { spark_bytes: vec![], ..request.clone() },
+        FitRequest { gpu_bytes: vec![100 << 30; 2], ..request.clone() },
+        FitRequest { prefill_waves: 2, ..request.clone() },
+        FitRequest { stage_rows: 256, ..request.clone() },
+    ] {
+        assert!(wrong.for_eager_serving(&cfg, opts).is_err());
+    }
+    assert!(request.record_preweight(vec![]).is_err());
+    Ok(())
 }
