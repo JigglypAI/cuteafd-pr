@@ -8,6 +8,7 @@ use crate::shared::speculation::weights::{Load, Source, Weight, WeightAllocator}
 use crate::shared::memory::DeviceAllocation;
 use crate::shared::token_io::TokenEmbedding;
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::programs::{VocabularyHead, VOCABULARY_HEAD_WORKSPACE};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader::read_safetensors_metadata;
@@ -1245,18 +1246,18 @@ impl<'a> DsparkDrafter<'a> {
                                 }
                             }
                         }
-                        cuteafd_core::GqaPlaneKvLayout::Fp8 => {
-                            self.library.block_dspark_kv_pack_fp8(
+                        GqaPlaneKvLayout::Fp8 | GqaPlaneKvLayout::I8 => {
+                            self.library.block_dspark_kv_pack(
                                 native.gate.buffer.ptr, native.up.buffer.ptr, self.context_slots.buffer.ptr,
                                 layer.k_ring.buffer.ptr, layer.v_ring.buffer.ptr,
-                                n, self.cfg.kv_heads, self.cfg.head_dim, s)?;
+                                n, self.cfg.kv_heads, self.cfg.head_dim, self.kv_cache, s)?;
                         }
                     }
                 } else {
                     self.library.block_dspark_qk_rope(self.context_kv.buffer.ptr, layer.q_norm.buffer.ptr,
                         layer.k_norm.buffer.ptr, self.context_positions.buffer.ptr, self.context_slots.buffer.ptr,
                         self.inv_freq.as_ref().map_or(std::ptr::null(), |v| v.buffer.ptr.cast_const()), std::ptr::null_mut(), layer.k_ring.buffer.ptr, layer.v_ring.buffer.ptr, n, 0, self.cfg.kv_heads, self.cfg.head_dim,
-                        self.cfg.theta, self.cfg.rotary.as_ref().map_or(1.0, |p| p.attention_factor), self.cfg.eps, (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), s)?;
+                        self.cfg.theta, self.cfg.rotary.as_ref().map_or(1.0, |p| p.attention_factor), self.cfg.eps, self.kv_cache, s)?;
                 }
             }
         }
@@ -1656,12 +1657,12 @@ impl<'a> DsparkDrafter<'a> {
             self.library.block_dspark_qk_rope(w.qkv.buffer.ptr,layer.q_norm.buffer.ptr,layer.k_norm.buffer.ptr,
                 w.positions.buffer.ptr,std::ptr::null(),self.inv_freq.as_ref().map_or(std::ptr::null(),|v|v.buffer.ptr.cast_const()),
                 w.q.buffer.ptr,w.k.buffer.ptr,w.v.buffer.ptr,rows,c.heads,c.kv_heads,c.head_dim,c.theta,
-                c.rotary.as_ref().map_or(1.,|p|p.attention_factor),c.eps,false,self.stream)?;
+                c.rotary.as_ref().map_or(1.,|p|p.attention_factor),c.eps,GqaPlaneKvLayout::Bf16,self.stream)?;
             self.library.block_dspark_attention(w.q.buffer.ptr,w.k.buffer.ptr,w.v.buffer.ptr,layer.k_ring.buffer.ptr,
                 layer.v_ring.buffer.ptr,w.tables.buffer.ptr,at(&w.tables,sequences*4),at(&w.tables,sequences*8),
                 w.attn.buffer.ptr,w.attention_workspace.buffer.ptr,sequences,c.block,c.heads,c.kv_heads,self.context_capacity,
                 max_keys,c.window.unwrap_or(0),c.causal,c.head_dim,1./(c.head_dim as f32).sqrt(),
-                (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }),self.stream)?;
+                self.kv_cache,self.stream)?;
             self.linear(w.attn.buffer.ptr,&layer.o,0,w.delta.buffer.ptr,rows,c.q_width(),c.hidden)
         }
     }
@@ -1823,7 +1824,7 @@ impl<'a> DsparkDrafter<'a> {
                         w.positions.buffer.ptr, std::ptr::null(),
                         self.inv_freq.as_ref().map_or(std::ptr::null(), |v| v.buffer.ptr.cast_const()), w.q.buffer.ptr, w.k.buffer.ptr, w.v.buffer.ptr, rows,
                         c.heads, c.kv_heads, c.head_dim, c.theta,
-                        c.rotary.as_ref().map_or(1.0, |p| p.attention_factor), eps, false, s)?;
+                        c.rotary.as_ref().map_or(1.0, |p| p.attention_factor), eps, GqaPlaneKvLayout::Bf16, s)?;
                 }
                 if let Some(context) = &self.paged {
                     l.block_dspark_attention_paged(w.q.buffer.ptr, w.k.buffer.ptr, w.v.buffer.ptr,
@@ -1832,12 +1833,12 @@ impl<'a> DsparkDrafter<'a> {
                         w.attn.buffer.ptr, w.attention_workspace.buffer.ptr, s_count, block, c.heads,
                         c.kv_heads, self.context_capacity, max_keys, c.window.unwrap_or(0), c.causal, c.head_dim, table_width,
                         1.0 / (c.head_dim as f32).sqrt(),
-                        (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), s)?;
+                        self.kv_cache, s)?;
                 } else {
                     l.block_dspark_attention(w.q.buffer.ptr, w.k.buffer.ptr, w.v.buffer.ptr, layer.k_ring.buffer.ptr,
                         layer.v_ring.buffer.ptr, w.tables.buffer.ptr, at(&w.tables, s_count * 4), at(&w.tables, 2 * s_count * 4),
                         w.attn.buffer.ptr, w.attention_workspace.buffer.ptr, s_count, block, c.heads, c.kv_heads, self.context_capacity,
-                        max_keys, c.window.unwrap_or(0), c.causal, c.head_dim, 1.0 / (c.head_dim as f32).sqrt(), (match self.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }), s)?;
+                        max_keys, c.window.unwrap_or(0), c.causal, c.head_dim, 1.0 / (c.head_dim as f32).sqrt(), self.kv_cache, s)?;
                 }
                 self.linear(w.attn.buffer.ptr, &layer.o, 0, w.delta.buffer.ptr, rows, c.q_width(), h)?;
                 if let Some(native) = &self.native {
@@ -2154,22 +2155,24 @@ mod tests {
         fixture.quiet_events(&library, true)?;
         let device = Device { library: &library, id: 1 };
         let stream = Stream::new(device)?;
-        let planes = [Allocation::new(device, 128, TEST)?, Allocation::new(device, 256, TEST)?];
+        // K1 codes, FP16 scales, zero points and padding all pass through the same opaque mark copy.
+        let row_bytes = GqaPlaneKvLayout::I8.plane_record_bytes(1, 128);
+        let sizes = [8 * row_bytes, 16 * row_bytes];
+        let planes = [Allocation::new(device, sizes[0], TEST)?, Allocation::new(device, sizes[1], TEST)?];
         let live = planes.iter().map(|plane| plane.buffer).collect::<Vec<_>>();
-        let snapshots = WindowSnapshots::new(&stream, vec![128, 256], 2)?;
-        // A cold window after wrap, with deterministic BF16/FP8 payload bytes.
+        let snapshots = WindowSnapshots::new(&stream, sizes.to_vec(), 2)?;
         let cold = |frontier: usize, bytes: usize| {
-            let rows = bytes / 16;
+            let rows = bytes / row_bytes;
             let mut ring = vec![0u8; bytes];
             for position in 0..frontier {
-                let at = position % rows * 16;
-                for (column, value) in ring[at..at + 16].iter_mut().enumerate() {
+                let at = position % rows * row_bytes;
+                for (column, value) in ring[at..at + row_bytes].iter_mut().enumerate() {
                     *value = (position.wrapping_mul(37) + column * 11) as u8;
                 }
             }
             ring
         };
-        let expected = [cold(23, 128), cold(23, 256)];
+        let expected = sizes.map(|bytes| cold(23, bytes));
         for (plane, bytes) in live.iter().zip(&expected) {
             device.run(|| library.copy_h2d(*plane, bytes))?;
         }

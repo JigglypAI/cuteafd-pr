@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
+#include <string.h>
 
 namespace cuteafd::draft_kv {
 
@@ -166,7 +167,7 @@ __device__ __forceinline__ void store_int(void* plane, uint64_t row, int head,
 // Eight consecutive, aligned elements within a group64, returned in the same
 // BF16x8 vector shape as the native FP8 reader. K1 rounds (q-zp)*s once.
 template <int dim, int bits>
-__device__ __forceinline__ uint4 load8_int(const void* plane, uint64_t row, int head,
+__host__ __device__ __forceinline__ uint4 load8_int(const void* plane, uint64_t row, int head,
                                          int heads, int d) {
   using Layout = IntPlane<dim, bits>;
   const auto* record = static_cast<const uint8_t*>(plane) + row * Layout::record_bytes(heads);
@@ -178,21 +179,22 @@ __device__ __forceinline__ uint4 load8_int(const void* plane, uint64_t row, int 
   int zp;
   uint64_t packed;
   if constexpr (bits == 8) {
-    zp = zps[group];
+    zp = static_cast<int>(static_cast<uint8_t>(zps[group]));
     packed = *reinterpret_cast<const uint64_t*>(payload + d);
   } else {
     zp = (zps[group / 2] >> (4 * (group % 2))) & 15;
     packed = *reinterpret_cast<const uint32_t*>(payload + d / 2);
   }
-  uint4 result;
-  auto* pairs = reinterpret_cast<__nv_bfloat162*>(&result);
+  __nv_bfloat162 pairs[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const int q0 = int((packed >> (bits * (2 * j))) & Layout::qmax);
-    const int q1 = int((packed >> (bits * (2 * j + 1))) & Layout::qmax);
-    pairs[j] = __floats2bfloat162_rn(__fmul_rn(float(q0 - zp), scale),
-                                    __fmul_rn(float(q1 - zp), scale));
+    const int q0 = static_cast<int>((packed >> (bits * (2 * j))) & uint64_t(Layout::qmax));
+    const int q1 = static_cast<int>((packed >> (bits * (2 * j + 1))) & uint64_t(Layout::qmax));
+    // The product of an 8-bit difference and a widened FP16 scale is exact in FP32.
+    pairs[j] = __floats2bfloat162_rn(float(q0 - zp) * scale, float(q1 - zp) * scale);
   }
+  uint4 result;
+  memcpy(&result, pairs, sizeof(result));
   return result;
 }
 }  // namespace cuteafd::draft_kv

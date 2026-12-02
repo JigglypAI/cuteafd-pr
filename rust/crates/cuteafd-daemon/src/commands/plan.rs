@@ -978,12 +978,12 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
         }
         // ERNIE's dSpark context rings (`v41_dspark_attention` reads FP8 only) are fixed FP8.
         "ernie55_flash" => {
-            resolve_draft_kv_config(args, cfg)?;
+            resolve_draft_kv_config(args, family, cfg)?;
             if draft { fixed_kv(family, DRAFT_KV_CACHE, Some(args.draft_kv_cache), cuteafd_core::GqaPlaneKvLayout::Fp8)?; }
         }
         // The generic CLI draft default is FP8. These families default to BF16 unless explicitly selected.
         "qwen3_5" | "minimax_m3" => {
-            resolve_draft_kv_config(args, cfg)?;
+            resolve_draft_kv_config(args, family, cfg)?;
             let layout = if draft { args.draft_kv_cache } else { cuteafd_core::GqaPlaneKvLayout::Bf16 };
             if family == "qwen3_5" { args.kv.dense_qwen_draft = layout; }
             else { args.kv.minimax_draft = layout; }
@@ -991,11 +991,11 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
         "mimo_v2" | "muse_spark" => {
             args.kv.windowed_draft = draft_choice.map(str::parse).transpose()?;
             if args.kv.windowed_draft != Some(cuteafd_core::WindowedPlaneKvLayout::I8) {
-                resolve_draft_kv_config(args, cfg)?;
+                resolve_draft_kv_config(args, family, cfg)?;
             }
         }
         "kimi_k3" => resolve_kimi_draft_kv(args, cfg, serving.kimi)?,
-        _ if keys.contains(&DRAFT_KV_CACHE) => resolve_draft_kv_config(args, cfg)?,
+        _ if keys.contains(&DRAFT_KV_CACHE) => resolve_draft_kv_config(args, family, cfg)?,
         _ => {}
     }
     Ok(())
@@ -1013,7 +1013,7 @@ fn resolve_kimi_draft_kv(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<S
     let named = named_draft_kv(args, cfg);
     let context = || format!("kimi_k3 {DRAFT_KV_CACHE}={}", named.unwrap_or_default());
     let precision = named.map(str::parse::<cuteafd_core::KvPrecision>).transpose().with_context(context)?;
-    let default = match args.draft_kv_cache { GqaPlaneKvLayout::Bf16 => MlaKvLayout::Bf16, GqaPlaneKvLayout::Fp8 => MlaKvLayout::Fp8 };
+    let default = match args.draft_kv_cache { GqaPlaneKvLayout::Bf16 => MlaKvLayout::Bf16, GqaPlaneKvLayout::Fp8 => MlaKvLayout::Fp8, GqaPlaneKvLayout::I8 => MlaKvLayout::I8 };
     let mla = cuteafd_core::KvFormatSet { draft: precision, ..Default::default() }
         .draft_mla(default, cuteafd_core::DraftRing::Windowed)
         .and_then(|layout| layout.k2_int_with("kimi_k3 DFlash2", kimi_serving)).with_context(context)?;
@@ -1032,9 +1032,12 @@ fn named_draft_kv<'a>(args: &PlanArgs, cfg: &'a std::collections::BTreeMap<Strin
         .or_else(|| cfg.get(DRAFT_KV_CACHE).filter(|value| !value.is_empty()).map(String::as_str))
 }
 
-fn resolve_draft_kv_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
+fn resolve_draft_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     if let Some(value) = named_draft_kv(args, cfg) {
-        args.draft_kv_cache = cuteafd_core::parse_single_kv(value).with_context(|| format!("{DRAFT_KV_CACHE}={value}"))?;
+        args.draft_kv_cache = match family {
+            "glm5" | "glm5_flash" => cuteafd_core::GqaPlaneKvLayout::parse_float_draft(value),
+            _ => cuteafd_core::parse_single_kv(value),
+        }.with_context(|| format!("{family} {DRAFT_KV_CACHE}={value}"))?;
     }
     Ok(())
 }
@@ -1836,6 +1839,9 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         _ => false,
     };
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
+    if family == "qwen3_5" && args.speculator == "mtp" {
+        args.kv.dense_qwen_draft.qwen_mtp()?;
+    }
     Ok(())
 }
 
@@ -3005,7 +3011,7 @@ mod tests {
         refused("kimi_k3", &[("MLA_KV_CACHE", "int8")]);
         refused("kimi_k3", &[("DRAFT_KV_CACHE", "int8")]);
         for (family, key) in [
-            ("qwen3_5", "DRAFT_KV_CACHE"), ("minimax_m3", "DRAFT_KV_CACHE"),
+            ("glm5_flash", "DRAFT_KV_CACHE"), ("minimax_m3", "DRAFT_KV_CACHE"),
             ("glm5", "DRAFT_KV_CACHE")] {
             for value in ["i8", "i4", "int8"] { refused(family, &[(key, value)]); }
         }
@@ -3062,7 +3068,7 @@ mod tests {
             for draft in ["bf16", "fp8", "i8", "i4"] {
                 let config = [("GQA_KV_CACHE", "i8:i4"), ("DRAFT_KV_CACHE", draft)];
                 assert_eq!(resolved_kv(family, &config).is_ok(),
-                    matches!(draft, "bf16" | "fp8"), "{family} {draft}");
+                    matches!(draft, "bf16" | "fp8") || (draft == "i8" && family != "minimax_m3"), "{family} {draft}");
             }
         }
     }
@@ -4537,7 +4543,8 @@ mod tests {
                     let native_gqa = matches!(family, "qwen4" | "qwen3_5" | "minimax_m3" | "inkling2" | "inkling2_mini")
                         && key == GQA_KV_CACHE && label.parse::<cuteafd_core::GqaRowServingLayout>().is_ok();
                     let inkling_ring = matches!(family, "inkling2" | "inkling2_mini") && key == SWA_KV_CACHE && label == "i8";
-                    if native_gqa || inkling_ring || p3c_selects(family, key, label) {
+                    let draft_plane = matches!(family, "inkling2" | "inkling2_mini" | "qwen3_5") && key == DRAFT_KV_CACHE && label == "i8";
+                    if native_gqa || inkling_ring || draft_plane || p3c_selects(family, key, label) {
                         assert!(result.is_ok(), "{family} {key}={label}: {result:?}");
                     } else if k2_selects(family, key, label) {
                         let kv = result.unwrap();
@@ -4584,6 +4591,10 @@ mod tests {
                 let mut i8_req = args(model, 6, false);
                 resolve_family_config(&mut i8_req, family, &i8_cfg).unwrap();
                 assert_eq!(i8_req.kv.windowed_draft, Some(cuteafd_core::WindowedPlaneKvLayout::I8), "{family} i8");
+            } else if matches!(family, "inkling2" | "inkling2_mini") {
+                let mut request = args(model, 6, false);
+                resolve_family_config(&mut request, family, &i8_cfg).unwrap();
+                assert_eq!(options(&request).unwrap().layout.unwrap().draft_kv_cache, GqaPlaneKvLayout::I8);
             } else if family == "kimi_k3" && cuteafd_core::KIMI_K2_MLA_KV_SERVING {
                 let mut i8_req = args(model, 6, false);
                 resolve_family_config(&mut i8_req, family, &i8_cfg).unwrap();
@@ -4606,7 +4617,16 @@ mod tests {
             let layout = options(&request).unwrap().layout.unwrap();
             let selected = if family == "qwen3_5" { layout.dense_qwen_draft_kv } else { layout.minimax_draft_kv };
             assert_eq!(selected, GqaPlaneKvLayout::Fp8, "{family}");
-            for bad in ["int8", "i8", "i4", "fp8:fp8"] {
+            let mut i8_request = args(model, 6, false);
+            i8_request.requested_draft_kv = Some(cuteafd_core::KvPrecision::I8);
+            let i8 = resolve_family_config(&mut i8_request, family, &bf16);
+            if family == "qwen3_5" {
+                i8.unwrap();
+                assert_eq!(options(&i8_request).unwrap().layout.unwrap().dense_qwen_draft_kv, GqaPlaneKvLayout::I8);
+            } else {
+                assert!(i8.is_err());
+            }
+            for bad in ["int8", "i4", "fp8:fp8"] {
                 let unsupported = [("DRAFT_KV_CACHE".into(), bad.into())].into_iter().collect();
                 assert!(resolve_family_config(&mut args(model, 6, false), family, &unsupported).is_err(), "{family} {bad}");
             }

@@ -33,7 +33,7 @@
 //! layout only. Defaults are per family; no format here has a default.
 use serde::{Deserialize, Serialize};
 
-use super::int_format::{GqaPlaneIntKvLayout, GqaRowIntKvLayout, KvIntCode, MlaIntKvLayout, MlaIntRope, KV_INT_LAYOUT_VERSION};
+use super::int_format::{DraftIntKvLayout, GqaPlaneIntKvLayout, GqaRowIntKvLayout, KvIntCode, MlaIntKvLayout, MlaIntRope, KV_INT_LAYOUT_VERSION};
 
 /// Precision of one stored KV component, as a launch value names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -755,12 +755,10 @@ pub fn require_p3d_kv_serving(family: &str, set: &KvFormatSet, draft: Option<&st
         }
     }
     if let Some(draft) = draft {
-        let precision = draft.parse::<KvPrecision>()?;
-        // Qwen4's native MTP follows its target and exposes no independent draft key.
-        if family != "qwen4" && !matches!(precision, Fp8 | Bf16) {
-            return Err(KvFormatError::Unsupported {
-                cache: "DRAFT_KV_CACHE", choice: draft.to_owned(), supported: "bf16, fp8",
-            });
+        match family {
+            "qwen4" => { draft.parse::<KvPrecision>()?; }
+            "minimax_m3" => { GqaPlaneKvLayout::parse_float_draft(draft)?; }
+            _ => { parse_single_kv::<GqaPlaneKvLayout>(draft)?; }
         }
     }
     Ok(())
@@ -768,12 +766,14 @@ pub fn require_p3d_kv_serving(family: &str, set: &KvFormatSet, draft: Option<&st
 
 /// GQA records as separate K and V planes, one row per token. FP8 stores each
 /// row as the E4M3 codes of every KV head, then one FP32 descale per head, then
-/// zero padding to 16 B (version 1; `native/shared/cuda/draft_kv.cuh`, Step-5).
+/// zero padding to 16 B. I8 stores a version-1 K1 plane with a group64 FP16 scale
+/// and unsigned zero point, padded to the same alignment (`native/shared/cuda/draft_kv.cuh`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GqaPlaneKvLayout {
     Bf16,
     Fp8,
+    I8,
 }
 
 impl GqaPlaneKvLayout {
@@ -782,32 +782,56 @@ impl GqaPlaneKvLayout {
         match self {
             Self::Bf16 => kv_heads * head_dim * 2,
             Self::Fp8 => (kv_heads * (head_dim + 4)).div_ceil(16) * 16,
+            Self::I8 => DraftIntKvLayout::I8.plane(kv_heads, head_dim).record_bytes,
+        }
+    }
+
+    /// Single-valued drafter option for families whose kernels serve only floating-point planes.
+    pub fn parse_float_draft(value: &str) -> Result<Self, KvFormatError> {
+        match value.parse::<KvPrecision>()? {
+            KvPrecision::Bf16 => Ok(Self::Bf16),
+            KvPrecision::Fp8 => Ok(Self::Fp8),
+            _ => Err(KvFormatError::Unsupported {
+                cache: "DRAFT_KV_CACHE", choice: value.into(), supported: "bf16, fp8",
+            }),
+        }
+    }
+
+    /// Dense Qwen's native MTP uses a combined K/V row. External dSpark uses planes.
+    pub fn qwen_mtp(self) -> Result<GqaRowKvLayout, KvFormatError> {
+        match self {
+            Self::Bf16 => Ok(GqaRowKvLayout::Bf16),
+            Self::Fp8 => Ok(GqaRowKvLayout::Fp8),
+            Self::I8 => Err(KvFormatError::Unsupported {
+                cache: "dense Qwen MTP drafter", choice: self.label().into(), supported: "bf16, fp8",
+            }),
         }
     }
 
     pub const fn label(self) -> &'static str {
-        match self { Self::Bf16 => "bf16", Self::Fp8 => "fp8" }
+        match self { Self::Bf16 => "bf16", Self::Fp8 => "fp8", Self::I8 => "i8" }
     }
 }
 
 impl PhysicalKvLayout for GqaPlaneKvLayout {
     type Format = GqaKvFormat;
-    const ALL: &'static [Self] = &[Self::Bf16, Self::Fp8];
+    const ALL: &'static [Self] = &[Self::Bf16, Self::Fp8, Self::I8];
     const CACHE: &'static str = "GQA";
-    const SUPPORTED: &'static str = "bf16, fp8";
+    const SUPPORTED: &'static str = "bf16, fp8, i8";
     fn format(self) -> GqaKvFormat {
         match self {
             Self::Bf16 => GqaKvFormat::uniform(KvPrecision::Bf16),
             Self::Fp8 => GqaKvFormat::uniform(KvPrecision::Fp8),
+            Self::I8 => GqaKvFormat::uniform(KvPrecision::I8),
         }
     }
     fn label(self) -> &'static str { GqaPlaneKvLayout::label(self) }
-    fn version(self) -> u8 { match self { Self::Bf16 | Self::Fp8 => 1 } }
+    fn version(self) -> u8 { match self { Self::Bf16 | Self::Fp8 => 1, Self::I8 => KV_INT_LAYOUT_VERSION as u8 } }
 }
 parse_layout!(GqaPlaneKvLayout, GqaKvFormat);
 
 /// Independent physical K and V plane records supported by K3 target readers.
-/// Legacy-only draft/cache owners still accept only GqaPlaneKvLayout.
+/// Drafter rings use the same precision for both planes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GqaPlaneServingLayout {
@@ -858,7 +882,7 @@ impl GqaPlaneServingLayout {
 
 impl From<GqaPlaneKvLayout> for GqaPlaneServingLayout {
     fn from(layout: GqaPlaneKvLayout) -> Self {
-        match layout { GqaPlaneKvLayout::Bf16 => Self::Bf16, GqaPlaneKvLayout::Fp8 => Self::Fp8 }
+        match layout { GqaPlaneKvLayout::Bf16 => Self::Bf16, GqaPlaneKvLayout::Fp8 => Self::Fp8, GqaPlaneKvLayout::I8 => Self::I8 }
     }
 }
 
@@ -906,7 +930,7 @@ impl WindowedPlaneKvLayout {
 
 impl From<GqaPlaneKvLayout> for WindowedPlaneKvLayout {
     fn from(format: GqaPlaneKvLayout) -> Self {
-        match format { GqaPlaneKvLayout::Bf16 => Self::Bf16, GqaPlaneKvLayout::Fp8 => Self::Fp8 }
+        match format { GqaPlaneKvLayout::Bf16 => Self::Bf16, GqaPlaneKvLayout::Fp8 => Self::Fp8, GqaPlaneKvLayout::I8 => Self::I8 }
     }
 }
 
@@ -1448,6 +1472,8 @@ mod tests {
         assert_eq!(GqaPlaneKvLayout::Fp8.plane_record_bytes(4, 192), 784);
         assert_eq!(GqaPlaneKvLayout::Fp8.plane_record_bytes(8, 128), 1056);
         assert_eq!(GqaPlaneKvLayout::Bf16.plane_record_bytes(8, 128), 2048);
+        assert_eq!(GqaPlaneKvLayout::I8.plane_record_bytes(8, 128), 1072);
+        assert_eq!(GqaPlaneKvLayout::I8.plane_record_bytes(2, 128), 272);
         // MiniMax pages (sparkinfer `minimax_attention`): record (heads x 132) padded to 16 B,
         // descales after the page's 64 rows of codes at stride record - heads x 128.
         for heads in 1..=16 {
@@ -1473,6 +1499,7 @@ mod tests {
         json(MlaKvLayout::Fp8, "fp8");
         json(GqaPlaneKvLayout::Bf16, "bf16");
         json(GqaPlaneKvLayout::Fp8, "fp8");
+        json(GqaPlaneKvLayout::I8, "i8");
         json(GqaRowKvLayout::Bf16, "bf16");
         json(GqaRowKvLayout::Fp8, "fp8");
         json(GqaPagePlaneKvLayout::Fp8, "fp8");
@@ -1581,7 +1608,7 @@ mod tests {
             assert!(matches!(value.parse::<MlaKvLayout>(), Err(KvFormatError::Unsupported { cache: "MLA", .. })), "{value}");
         }
         for value in ["i8", "i4", "i8:i4", "fp8:bf16"] {
-            assert!(matches!(value.parse::<GqaPlaneKvLayout>(), Err(KvFormatError::Unsupported { .. })), "{value}");
+            assert_eq!(value.parse::<GqaPlaneKvLayout>().is_ok(), value == "i8", "{value}");
             assert!(matches!(value.parse::<GqaRowKvLayout>(), Err(KvFormatError::Unsupported { .. })), "{value}");
         }
         for value in ["i4", "i8:i4", "i8:bf16"] {
@@ -1599,9 +1626,9 @@ mod tests {
             gqa: Some(GqaKvFormat::uniform(KvPrecision::I8)), swa: Some(KvPrecision::Fp8), draft: Some(KvPrecision::I8) };
         assert_eq!(set.mla(MlaKvLayout::Fp8), Ok(MlaKvLayout::I8));
         assert!(set.mla(MlaKvLayout::Fp8).unwrap().float().is_err());
-        assert!(set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err());
+        assert_eq!(set.gqa_planes(GqaPlaneKvLayout::Fp8), Ok(GqaPlaneKvLayout::I8));
         assert!(set.gqa_rows(GqaRowKvLayout::Fp8).is_err());
-        assert!(set.draft_gqa_planes(GqaPlaneKvLayout::Fp8).is_err());
+        assert_eq!(set.draft_gqa_planes(GqaPlaneKvLayout::Fp8), Ok(GqaPlaneKvLayout::I8));
         assert!(set.draft_gqa_rows(GqaRowKvLayout::Fp8).is_err());
         assert_eq!(set.draft_mla(MlaKvLayout::Fp8, super::super::DraftRing::Windowed), Ok(MlaKvLayout::I8));
         let i4 = KvFormatSet { draft: Some(KvPrecision::I4), ..Default::default() };

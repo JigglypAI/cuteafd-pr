@@ -184,7 +184,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
         t.meta.name == "model.language_model.layers.0.mlp.gate_proj.weight" && t.meta.dtype == cuteafd_core::DType::F8E4M3);
     let (target_scratch, norm) = qwen3_5::validate_program_inventory(cfg, entries, prefix, options.dense_qwen_kv, fp8)?;
     let mtp_admission = if options.dense_qwen_mtp {
-        use cuteafd_core::{DType, PhysicalKvLayout};
+        use cuteafd_core::DType;
         let mtp_gate = input.checkpoint().tensors.iter()
             .find(|t| t.meta.name == "mtp.layers.0.mlp.gate_proj.weight")
             .context("dense MTP tensor missing: mtp.layers.0.mlp.gate_proj.weight")?;
@@ -193,7 +193,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
             DType::F8E4M3 => true,
             ref dtype => anyhow::bail!("unsupported dense MTP projection format {dtype:?}"),
         };
-        let mtp_kv = cuteafd_core::GqaRowKvLayout::resolve(options.dense_qwen_draft_kv.format())?;
+        let mtp_kv = options.dense_qwen_draft_kv.qwen_mtp()?;
         let (mtp_scratch, _) = qwen3_5::validate_program_inventory(cfg, entries, prefix, mtp_kv.into(), mtp_fp8)?;
         let mut bytes = qwen3_5::DrafterBytes::native_mtp(input.checkpoint(), cfg, mtp_kv)?;
         bytes.shared_scratch = mtp_scratch;

@@ -550,7 +550,7 @@ pub(crate) struct ServeArgs {
     /// `GQA_KV_CACHE`: full-attention KV storage only (default `i8`); GDN recurrence remains FP32.
     #[arg(long = "gqa-kv-cache", default_value = "i8", value_parser = crate::families::qwen3_5::parse_target_kv)]
     pub kv_cache: cuteafd_core::GqaRowServingLayout,
-    /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format (BF16 by default, or FP8).
+    /// Drafter KV storage defaults to BF16. Both drafters support FP8, and external dSpark also supports i8.
     #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// Bound packed rows to the singleton arithmetic route for exact validation.
@@ -584,6 +584,7 @@ pub(crate) struct ServeArgs {
 
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
+    let mtp_kv = (args.mtp > 0).then(|| args.draft_kv_cache.qwen_mtp()).transpose()?;
     args.draft_length.report_inactive(args.draft.is_some() || args.mtp > 0);
     cuteafd_core::concurrency::validate("qwen3_5", args.max_sequences as u64)?;
     args.prefix.resolve_entries(args.max_sequences as usize);
@@ -622,9 +623,7 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
             let lanes = usize::from(engine_args.max_sequences);
             let slots = cuteafd_core::concurrency::state_slots(lanes as u64) as usize;
             let reader = crate::shared::qwen::weights::WeightReader { library: &library, checkpoint: &checkpoint };
-            let mtp_admission = (engine_args.mtp > 0).then(|| {
-                let mtp_kv: cuteafd_core::GqaRowKvLayout = cuteafd_core::PhysicalKvLayout::resolve(
-                    cuteafd_core::PhysicalKvLayout::format(engine_args.draft_kv_cache))?;
+            let mtp_admission = mtp_kv.map(|mtp_kv| {
                 super::engine::mtp::Admission::new(&reader, &header.config, &programs, mtp_kv)
             }).transpose()?;
             let draft_config = engine_args.draft.as_ref().map(|snapshot| {

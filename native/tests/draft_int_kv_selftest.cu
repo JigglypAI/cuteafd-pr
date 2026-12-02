@@ -62,6 +62,17 @@ int dispatch(int bits, int rows, int heads, const void* src, void* dst,
   }
   return cudaErrorInvalidValue;
 }
+// Exercise the production unpacker against frozen records in CPU-only build gates.
+template <int dim>
+void unpack_i8_host(uint64_t first_row, int rows, int heads, const uint8_t* records, uint8_t* output) {
+  for (int row = 0; row < rows; ++row)
+    for (int head = 0; head < heads; ++head)
+      for (int d = 0; d < dim; d += 8) {
+        const auto values = load8_int<dim, 8>(records, first_row + row, head, heads, d);
+        const uint64_t at = ((uint64_t(row) * heads + head) * dim + d) * sizeof(__nv_bfloat16);
+        memcpy(output + at, &values, sizeof(values));
+      }
+}
 }  // namespace
 
 extern "C" int draft_int_kv_test(int dim, int bits, int rows, int heads,
@@ -72,6 +83,14 @@ extern "C" int draft_int_kv_test(int dim, int bits, int rows, int heads,
     case 128: return dispatch<128>(bits, rows, heads, src, dst, write, stream, geometry);
     case 192: return dispatch<192>(bits, rows, heads, src, dst, write, stream, geometry);
     case 256: return dispatch<256>(bits, rows, heads, src, dst, write, stream, geometry);
+    default: return cudaErrorInvalidValue;
+  }
+}
+
+extern "C" int draft_i8_unpack_host(int dim, uint64_t first_row, int rows, int heads, const uint8_t* records, uint8_t* output) {
+  switch (dim) {
+    case 64: unpack_i8_host<64>(first_row, rows, heads, records, output); return 0;
+    case 128: unpack_i8_host<128>(first_row, rows, heads, records, output); return 0;
     default: return cudaErrorInvalidValue;
   }
 }

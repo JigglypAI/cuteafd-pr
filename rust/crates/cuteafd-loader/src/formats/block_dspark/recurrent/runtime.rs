@@ -102,11 +102,15 @@ mod tests {
     #[test]
     fn recurrent_cache_preserves_one_full_layer_and_four_bounded_rings() -> Result<()> {
         let c = release();
-        for format in [GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::Bf16] {
+        for format in [GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::I8] {
             for ranks in [1, 2] {
                 for rank in 0..ranks {
                     let cache = c.cache_layout(16, 32768, 131072, format, rank, ranks, 0)?;
                     let record = 2*format.plane_record_bytes(8/ranks, 128);
+                    if format == GqaPlaneKvLayout::I8 {
+                        // Eight or four heads: 128 unsigned codes, 2 FP16 scales and 2 zero points per head.
+                        assert_eq!(record, if ranks == 1 { 2 * 1072 } else { 2 * 544 });
+                    }
                     assert_eq!(cache.record_bytes, record);
                     assert_eq!(cache.full_layers, 1);
                     assert_eq!(c.draft_page_bytes(format, rank, ranks, 0)?, cache.page_bytes());

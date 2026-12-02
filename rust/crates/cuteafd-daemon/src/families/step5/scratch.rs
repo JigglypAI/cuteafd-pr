@@ -266,7 +266,7 @@ mod tests {
             let selected = (0..3).map(|stage| view_layout(predictor, &metadata_sizes[4..],
                 core + stage * 256).map(|views| views[0])).collect::<Result<Vec<_>>>()?;
             assert_eq!(input_offset, attention_bytes + usize::try_from(native::ffn_region_bytes(rows, rows)?)?);
-            let compact = if (match kv_format { GqaPlaneKvLayout::Fp8 => true, GqaPlaneKvLayout::Bf16 => false }) {
+            let compact = if matches!(kv_format, GqaPlaneKvLayout::Fp8) {
                 view_layout(predictor, &native::mtp_compact_planes(rows, kv_format)?,
                     usize::try_from(native::mtp_compact_offset(rows)?)?)?
             } else { Vec::new() };

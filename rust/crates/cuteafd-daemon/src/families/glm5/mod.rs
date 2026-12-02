@@ -71,7 +71,7 @@ fn select_launch(args: &EngineArgs, cfg: &GlmDsaConfig, path: &std::path::Path)
 impl EngineArgs {
     /// GLM 5.3's DFlash2 ring planes.
     fn dflash_kv(&self) -> Result<cuteafd_core::GqaPlaneKvLayout> {
-        Ok(cuteafd_core::parse_single_kv(self.draft_kv_cache.label())?)
+        Ok(cuteafd_core::GqaPlaneKvLayout::parse_float_draft(self.draft_kv_cache.label())?)
     }
 }
 

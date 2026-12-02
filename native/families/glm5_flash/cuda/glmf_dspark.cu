@@ -19,6 +19,17 @@
 namespace {
 
 using bf16 = __nv_bfloat16;
+using cuteafd::draft_attention::RingFormat;
+
+template <int dim, RingFormat format>
+__device__ __forceinline__ void store_plane(void* plane, uint64_t row, int head, int heads,
+                                            const float (&values)[dim / 32]) {
+  static_assert(format == RingFormat::Fp8 || format == RingFormat::I8);
+  if constexpr (format == RingFormat::I8)
+    cuteafd::draft_kv::store_int<dim, 8>(plane, row, head, heads, values);
+  else
+    cuteafd::draft_kv::store<dim>(plane, row, head, heads, values);
+}
 
 __device__ __forceinline__ float f(bf16 v) { return __bfloat162float(v); }
 __device__ __forceinline__ float r(float v) { return __bfloat162float(__float2bfloat16(v)); }
@@ -29,7 +40,7 @@ constexpr int kHeadDim = 64;
 // rotate_half RoPE at the row's position (lane holds elements lane and
 // lane + 32, a rotation pair); k and v rows go to `slots[row]` (row when
 // null, skipped when negative) of the [slot, kv_heads, 64] caches.
-template <bool fp8>
+template <RingFormat format>
 __global__ void qk_rope_kernel(const bf16* qkv, const bf16* q_norm, const bf16* k_norm, const int64_t* positions,
                                const int32_t* slots, bf16* q_out, bf16* k_out, bf16* v_out, int rows, int heads,
                                int kv_heads, float theta, float eps) {
@@ -61,26 +72,26 @@ __global__ void qk_rope_kernel(const bf16* qkv, const bf16* q_norm, const bf16* 
     return;
   }
   const int kv = head - heads;
-  bf16* k = k_out + (uint64_t(slot) * kv_heads + kv) * kHeadDim;
-  bf16* v = v_out + (uint64_t(slot) * kv_heads + kv) * kHeadDim;
   const bf16* v_in = qkv + row * width + uint64_t(heads + kv_heads + kv) * kHeadDim;
-  if constexpr (fp8) {
+  if constexpr (format != RingFormat::Bf16) {
     const float keys[2] = {y0, y1};
     const float values[2] = {f(v_in[lane]), f(v_in[lane + 32])};
-    cuteafd::draft_kv::store<64>(k_out, slot, kv, kv_heads, keys);
-    cuteafd::draft_kv::store<64>(v_out, slot, kv, kv_heads, values);
+    store_plane<64, format>(k_out, slot, kv, kv_heads, keys);
+    store_plane<64, format>(v_out, slot, kv, kv_heads, values);
   } else {
-  k[lane] = __float2bfloat16(y0);
-  k[lane + 32] = __float2bfloat16(y1);
-  v[lane] = v_in[lane];
-  v[lane + 32] = v_in[lane + 32];
+    bf16* k = k_out + (uint64_t(slot) * kv_heads + kv) * kHeadDim;
+    bf16* v = v_out + (uint64_t(slot) * kv_heads + kv) * kHeadDim;
+    k[lane] = __float2bfloat16(y0);
+    k[lane + 32] = __float2bfloat16(y1);
+    v[lane] = v_in[lane];
+    v[lane + 32] = v_in[lane + 32];
   }
 }
 
 // Shared by GLM Flash and Kimi DSpark; preserve the legacy null-table route.
 // inv_freq contains the checkpoint's already-interpolated FP32 frequencies;
 // attention_factor scales cos/sin before their BF16 rounding (YaRN).
-template <int dim, bool fp8>
+template <int dim, RingFormat format>
 __global__ void qk_rope_table_kernel(const bf16* qkv, const bf16* q_norm, const bf16* k_norm,
                                   const int64_t* positions, const int32_t* slots, const float* inv_freq,
                                   bf16* q_out, bf16* k_out, bf16* v_out, int rows, int heads, int kv_heads,
@@ -122,12 +133,12 @@ __global__ void qk_rope_table_kernel(const bf16* qkv, const bf16* q_norm, const 
   } else {
     const int kv = head - heads;
     const bf16* source = qkv + row * width + uint64_t(heads + kv_heads + kv) * dim;
-    if constexpr (fp8) {
+    if constexpr (format != RingFormat::Bf16) {
       float values[dim / 32];
 #pragma unroll
       for (int i = 0; i < dim / 32; ++i) values[i] = f(source[lane + i * 32]);
-      cuteafd::draft_kv::store<dim>(k_out, slot, kv, kv_heads, keys);
-      cuteafd::draft_kv::store<dim>(v_out, slot, kv, kv_heads, values);
+      store_plane<dim, format>(k_out, slot, kv, kv_heads, keys);
+      store_plane<dim, format>(v_out, slot, kv, kv_heads, values);
     } else {
       bf16* k = k_out + (uint64_t(slot) * kv_heads + kv) * dim;
       bf16* v = v_out + (uint64_t(slot) * kv_heads + kv) * dim;
@@ -141,15 +152,15 @@ __global__ void qk_rope_table_kernel(const bf16* qkv, const bf16* q_norm, const 
 }
 
 // Scatter-pack already-rotated BF16 K/V rows [rows, kv_heads, dim] into planar
-// FP8 ring slots (`slots[row]`, skipped when negative) for native backbones
+// compact K/V slots (`slots[row]`, skipped when negative) for native backbones
 // whose RoPE/norm runs outside qk_rope_table_kernel (MiniMax M3 bundled dSpark).
-template <int dim>
-__global__ void kv_pack_fp8_kernel(const bf16* k_in, const bf16* v_in, const int32_t* slots,
+template <int dim, RingFormat format, typename Slot>
+__global__ void kv_pack_kernel(const bf16* k_in, const bf16* v_in, const Slot* slots,
                                    void* k_out, void* v_out, int rows, int kv_heads) {
   const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
   if (warp >= rows * kv_heads) return;
   const int row = warp / kv_heads, kv = warp % kv_heads;
-  const int slot = slots != nullptr ? slots[row] : row;
+  const Slot slot = slots != nullptr ? slots[row] : row;
   if (slot < 0) return;
   const uint64_t offset = (uint64_t(row) * kv_heads + kv) * dim;
   float keys[dim / 32], values[dim / 32];
@@ -158,8 +169,8 @@ __global__ void kv_pack_fp8_kernel(const bf16* k_in, const bf16* v_in, const int
     keys[i] = f(k_in[offset + lane + i * 32]);
     values[i] = f(v_in[offset + lane + i * 32]);
   }
-  cuteafd::draft_kv::store<dim>(k_out, uint64_t(slot), kv, kv_heads, keys);
-  cuteafd::draft_kv::store<dim>(v_out, uint64_t(slot), kv, kv_heads, values);
+  store_plane<dim, format>(k_out, uint64_t(slot), kv, kv_heads, keys);
+  store_plane<dim, format>(v_out, uint64_t(slot), kv, kv_heads, values);
 }
 
 // Block attention: every block row sees the sequence's last `ctx[s]` context
@@ -403,16 +414,56 @@ __global__ void confidence_kernel(const bf16* hidden, const bf16* w1, const bf16
 // qkv [rows, (heads + 2 kv_heads) * 64]: q heads -> q_out [rows, heads, 64]
 // (normed, roped); k (normed, roped) and v -> row slots[row] (or row when
 // slots is null; negative slots are skipped) of k_out/v_out [*, kv_heads, 64].
+template <RingFormat format>
+static int32_t glmf_dspark_qk_rope(const void* qkv, const void* q_norm, const void* k_norm,
+                                       const void* positions, const void* slots, void* q_out, void* k_out,
+                                       void* v_out, int32_t rows, int32_t heads, int32_t kv_heads,
+                                       float theta, float eps, void* stream) {
+  if (rows < 1 || kv_heads < 1 || heads < 0) return cudaErrorInvalidValue;
+  const int64_t warps = int64_t(rows) * (int64_t(heads) + kv_heads);
+  if (warps > INT32_MAX / 32) return cudaErrorInvalidValue;
+  qk_rope_kernel<format><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      static_cast<const bf16*>(qkv), static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
+      static_cast<const int64_t*>(positions), static_cast<const int32_t*>(slots), static_cast<bf16*>(q_out),
+      static_cast<bf16*>(k_out), static_cast<bf16*>(v_out), rows, heads, kv_heads, theta, eps);
+  return cudaGetLastError();
+}
+
 extern "C" int32_t cuteafd_glmf_dspark_qk_rope(const void* qkv, const void* q_norm, const void* k_norm,
                                                const void* positions, const void* slots, void* q_out, void* k_out,
                                                void* v_out, int32_t rows, int32_t heads, int32_t kv_heads,
                                                float theta, float eps, void* stream) {
-  if (rows < 1 || kv_heads < 1 || heads < 0) return cudaErrorInvalidValue;
-  const int warps = rows * (heads + kv_heads);
-  qk_rope_kernel<false><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-      static_cast<const bf16*>(qkv), static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
-      static_cast<const int64_t*>(positions), static_cast<const int32_t*>(slots), static_cast<bf16*>(q_out),
-      static_cast<bf16*>(k_out), static_cast<bf16*>(v_out), rows, heads, kv_heads, theta, eps);
+  return glmf_dspark_qk_rope<RingFormat::Bf16>(qkv, q_norm, k_norm, positions, slots, q_out, k_out, v_out, rows,
+      heads, kv_heads, theta, eps, stream);
+}
+
+template <RingFormat format>
+static int32_t block_dspark_qk_rope(const void* qkv, const void* q_norm, const void* k_norm,
+                                        const void* positions, const void* slots, const void* inv_freq,
+                                        void* q_out, void* k_out, void* v_out, int32_t rows,
+                                        int32_t heads, int32_t kv_heads, int32_t head_dim,
+                                        float theta, float attention_factor, float eps, void* stream) {
+  if (head_dim == 64 && inv_freq == nullptr && attention_factor == 1.0f)
+    return glmf_dspark_qk_rope<format>(qkv, q_norm, k_norm, positions, slots, q_out, k_out, v_out,
+                                     rows, heads, kv_heads, theta, eps, stream);
+  if ((head_dim != 64 && head_dim != 128) || inv_freq == nullptr || rows < 1 || kv_heads < 1 || heads < 0 ||
+      !isfinite(attention_factor) || attention_factor <= 0 || !isfinite(eps) || eps <= 0)
+    return cudaErrorInvalidValue;
+  const int64_t warps = int64_t(rows) * (int64_t(heads) + kv_heads);
+  if (warps > INT32_MAX / 32) return cudaErrorInvalidValue;
+  if (head_dim == 64) {
+    qk_rope_table_kernel<64, format><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(qkv), static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
+        static_cast<const int64_t*>(positions), static_cast<const int32_t*>(slots), static_cast<const float*>(inv_freq),
+        static_cast<bf16*>(q_out), static_cast<bf16*>(k_out), static_cast<bf16*>(v_out), rows, heads, kv_heads,
+        attention_factor, eps);
+  } else {
+    qk_rope_table_kernel<128, format><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(qkv), static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
+        static_cast<const int64_t*>(positions), static_cast<const int32_t*>(slots), static_cast<const float*>(inv_freq),
+        static_cast<bf16*>(q_out), static_cast<bf16*>(k_out), static_cast<bf16*>(v_out), rows, heads, kv_heads,
+        attention_factor, eps);
+  }
   return cudaGetLastError();
 }
 
@@ -421,28 +472,8 @@ extern "C" int32_t cuteafd_block_dspark_qk_rope(const void* qkv, const void* q_n
                                                 void* q_out, void* k_out, void* v_out, int32_t rows,
                                                 int32_t heads, int32_t kv_heads, int32_t head_dim,
                                                 float theta, float attention_factor, float eps, void* stream) {
-  if (head_dim == 64 && inv_freq == nullptr && attention_factor == 1.0f)
-    return cuteafd_glmf_dspark_qk_rope(qkv, q_norm, k_norm, positions, slots, q_out, k_out, v_out,
-                                     rows, heads, kv_heads, theta, eps, stream);
-  if ((head_dim != 64 && head_dim != 128) || inv_freq == nullptr || rows < 1 || kv_heads < 1 || heads < 0 ||
-      !isfinite(attention_factor) || attention_factor <= 0 || !isfinite(eps) || eps <= 0)
-    return cudaErrorInvalidValue;
-  const int64_t warps = int64_t(rows) * (int64_t(heads) + kv_heads);
-  if (warps > INT32_MAX / 32) return cudaErrorInvalidValue;
-  if (head_dim == 64) {
-    qk_rope_table_kernel<64, false><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const bf16*>(qkv), static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
-        static_cast<const int64_t*>(positions), static_cast<const int32_t*>(slots), static_cast<const float*>(inv_freq),
-        static_cast<bf16*>(q_out), static_cast<bf16*>(k_out), static_cast<bf16*>(v_out), rows, heads, kv_heads,
-        attention_factor, eps);
-  } else {
-    qk_rope_table_kernel<128, false><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const bf16*>(qkv), static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
-        static_cast<const int64_t*>(positions), static_cast<const int32_t*>(slots), static_cast<const float*>(inv_freq),
-        static_cast<bf16*>(q_out), static_cast<bf16*>(k_out), static_cast<bf16*>(v_out), rows, heads, kv_heads,
-        attention_factor, eps);
-  }
-  return cudaGetLastError();
+  return block_dspark_qk_rope<RingFormat::Bf16>(qkv, q_norm, k_norm, positions, slots, inv_freq, q_out, k_out,
+      v_out, rows, heads, kv_heads, head_dim, theta, attention_factor, eps, stream);
 }
 
 extern "C" uint64_t cuteafd_block_dspark_attention_workspace(int32_t sequences, int32_t heads,
@@ -455,6 +486,23 @@ extern "C" uint64_t cuteafd_block_dspark_attention_workspace(int32_t sequences, 
   return cuteafd::draft_attention::workspace(sequences, kv_heads, int((queries + 31) / 32), max_keys, head_dim);
 }
 
+template <RingFormat format>
+static int32_t block_dspark_attention(const void* q, const void* k_block, const void* v_block,
+                                        const void* k_context, const void* v_context, const void* seq_slots,
+                                        const void* ctx_lengths, const void* ctx_ends, void* out,
+                                        void* workspace, int32_t sequences, int32_t block_rows,
+                                        int32_t heads, int32_t kv_heads, int32_t capacity,
+                                        int32_t max_keys, int32_t window, int32_t causal, int32_t head_dim,
+                                        float scale, void* stream) {
+  if (heads < 1 || kv_heads < 1 || heads % kv_heads || block_rows < 1) return cudaErrorInvalidValue;
+  const int64_t queries = int64_t(heads / kv_heads) * block_rows;
+  if (queries > INT32_MAX - 31) return cudaErrorInvalidValue;
+  return cuteafd::draft_attention::launch(q, k_block, v_block, k_context, v_context, seq_slots,
+      ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
+      capacity, max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), format, scale,
+      static_cast<cudaStream_t>(stream));
+}
+
 extern "C" int32_t cuteafd_block_dspark_attention(const void* q, const void* k_block, const void* v_block,
                                                   const void* k_context, const void* v_context, const void* seq_slots,
                                                   const void* ctx_lengths, const void* ctx_ends, void* out,
@@ -462,13 +510,9 @@ extern "C" int32_t cuteafd_block_dspark_attention(const void* q, const void* k_b
                                                   int32_t heads, int32_t kv_heads, int32_t capacity,
                                                   int32_t max_keys, int32_t window, int32_t causal, int32_t head_dim,
                                                   float scale, void* stream) {
-  if (heads < 1 || kv_heads < 1 || heads % kv_heads || block_rows < 1) return cudaErrorInvalidValue;
-  const int64_t queries = int64_t(heads / kv_heads) * block_rows;
-  if (queries > INT32_MAX - 31) return cudaErrorInvalidValue;
-  return cuteafd::draft_attention::launch(q, k_block, v_block, k_context, v_context, seq_slots,
-      ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      capacity, max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), cuteafd::draft_attention::RingFormat::Bf16, scale,
-      static_cast<cudaStream_t>(stream));
+  return block_dspark_attention<RingFormat::Bf16>(q, k_block, v_block, k_context, v_context, seq_slots,
+      ctx_lengths, ctx_ends, out, workspace, sequences, block_rows, heads, kv_heads, capacity, max_keys, window,
+      causal, head_dim, scale, stream);
 }
 
 // Workspace bytes cuteafd_glmf_dspark_attention needs.
@@ -482,15 +526,27 @@ extern "C" uint64_t cuteafd_glmf_dspark_attention_workspace(int32_t sequences, i
 // rows (k_block/v_block [rows, kv_heads, 64]; with `causal`, row r sees block
 // rows 0..r). heads / kv_heads * block_rows must be at most 32; max_keys
 // bounds ctx_lengths + block_rows.
+template <RingFormat format>
+static int32_t glmf_dspark_attention(const void* q, const void* k_block, const void* v_block,
+                                        const void* k_ring, const void* v_ring, const void* seq_slots,
+                                        const void* ctx_lengths, const void* ctx_ends, void* out,
+                                        void* workspace, int32_t sequences, int32_t block_rows,
+                                        int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
+                                        int32_t window, int32_t causal, float scale, void* stream) {
+  return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
+      ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
+      ring, max_keys, window, causal != 0, kHeadDim, 1, format, scale, static_cast<cudaStream_t>(stream));
+}
+
 extern "C" int32_t cuteafd_glmf_dspark_attention(const void* q, const void* k_block, const void* v_block,
                                                  const void* k_ring, const void* v_ring, const void* seq_slots,
                                                  const void* ctx_lengths, const void* ctx_ends, void* out,
                                                  void* workspace, int32_t sequences, int32_t block_rows,
                                                  int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
                                                  int32_t window, int32_t causal, float scale, void* stream) {
-  return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
-      ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      ring, max_keys, window, causal != 0, kHeadDim, 1, cuteafd::draft_attention::RingFormat::Bf16, scale, static_cast<cudaStream_t>(stream));
+  return glmf_dspark_attention<RingFormat::Bf16>(q, k_block, v_block, k_ring, v_ring, seq_slots, ctx_lengths,
+      ctx_ends, out, workspace, sequences, block_rows, heads, kv_heads, ring, max_keys, window, causal, scale,
+      stream);
 }
 
 // residual_out = residual + delta (may alias residual), normalized = RMSNorm(residual_out) * w.
@@ -584,13 +640,16 @@ extern "C" int32_t cuteafd_glmf_dspark_qk_rope_fp8(const void* qkv, const void* 
                                                const void* positions, const void* slots, void* q_out, void* k_out,
                                                void* v_out, int32_t rows, int32_t heads, int32_t kv_heads,
                                                float theta, float eps, void* stream) {
-  if (rows < 1 || kv_heads < 1 || heads < 0) return cudaErrorInvalidValue;
-  const int warps = rows * (heads + kv_heads);
-  qk_rope_kernel<true><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-      static_cast<const bf16*>(qkv), static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
-      static_cast<const int64_t*>(positions), static_cast<const int32_t*>(slots), static_cast<bf16*>(q_out),
-      static_cast<bf16*>(k_out), static_cast<bf16*>(v_out), rows, heads, kv_heads, theta, eps);
-  return cudaGetLastError();
+  return glmf_dspark_qk_rope<RingFormat::Fp8>(qkv, q_norm, k_norm, positions, slots, q_out, k_out, v_out, rows,
+      heads, kv_heads, theta, eps, stream);
+}
+
+extern "C" int32_t cuteafd_glmf_dspark_qk_rope_i8(const void* qkv, const void* q_norm, const void* k_norm,
+                                               const void* positions, const void* slots, void* q_out, void* k_out,
+                                               void* v_out, int32_t rows, int32_t heads, int32_t kv_heads,
+                                               float theta, float eps, void* stream) {
+  return glmf_dspark_qk_rope<RingFormat::I8>(qkv, q_norm, k_norm, positions, slots, q_out, k_out, v_out, rows,
+      heads, kv_heads, theta, eps, stream);
 }
 
 extern "C" int32_t cuteafd_block_dspark_qk_rope_fp8(const void* qkv, const void* q_norm, const void* k_norm,
@@ -598,26 +657,36 @@ extern "C" int32_t cuteafd_block_dspark_qk_rope_fp8(const void* qkv, const void*
                                                 void* q_out, void* k_out, void* v_out, int32_t rows,
                                                 int32_t heads, int32_t kv_heads, int32_t head_dim,
                                                 float theta, float attention_factor, float eps, void* stream) {
-  if (head_dim == 64 && inv_freq == nullptr && attention_factor == 1.0f)
-    return cuteafd_glmf_dspark_qk_rope_fp8(qkv, q_norm, k_norm, positions, slots, q_out, k_out, v_out,
-                                     rows, heads, kv_heads, theta, eps, stream);
-  if ((head_dim != 64 && head_dim != 128) || inv_freq == nullptr || rows < 1 || kv_heads < 1 || heads < 0 ||
-      !isfinite(attention_factor) || attention_factor <= 0 || !isfinite(eps) || eps <= 0)
+  return block_dspark_qk_rope<RingFormat::Fp8>(qkv, q_norm, k_norm, positions, slots, inv_freq, q_out, k_out,
+      v_out, rows, heads, kv_heads, head_dim, theta, attention_factor, eps, stream);
+}
+
+extern "C" int32_t cuteafd_block_dspark_qk_rope_i8(const void* qkv, const void* q_norm, const void* k_norm,
+                                                const void* positions, const void* slots, const void* inv_freq,
+                                                void* q_out, void* k_out, void* v_out, int32_t rows,
+                                                int32_t heads, int32_t kv_heads, int32_t head_dim,
+                                                float theta, float attention_factor, float eps, void* stream) {
+  return block_dspark_qk_rope<RingFormat::I8>(qkv, q_norm, k_norm, positions, slots, inv_freq, q_out, k_out,
+      v_out, rows, heads, kv_heads, head_dim, theta, attention_factor, eps, stream);
+}
+
+template <RingFormat format, typename Slot>
+static int32_t block_dspark_kv_pack(const void* k_in, const void* v_in, const void* slots,
+                                        void* k_out, void* v_out, int32_t rows, int32_t kv_heads,
+                                        int32_t head_dim, void* stream) {
+  if ((head_dim != 64 && head_dim != 128) || rows < 1 || kv_heads < 1 ||
+      k_in == nullptr || v_in == nullptr || k_out == nullptr || v_out == nullptr)
     return cudaErrorInvalidValue;
-  const int64_t warps = int64_t(rows) * (int64_t(heads) + kv_heads);
+  const int64_t warps = int64_t(rows) * kv_heads;
   if (warps > INT32_MAX / 32) return cudaErrorInvalidValue;
   if (head_dim == 64) {
-    qk_rope_table_kernel<64, true><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const bf16*>(qkv), static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
-        static_cast<const int64_t*>(positions), static_cast<const int32_t*>(slots), static_cast<const float*>(inv_freq),
-        static_cast<bf16*>(q_out), static_cast<bf16*>(k_out), static_cast<bf16*>(v_out), rows, heads, kv_heads,
-        attention_factor, eps);
+    kv_pack_kernel<64, format, Slot><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(k_in), static_cast<const bf16*>(v_in), static_cast<const Slot*>(slots),
+        k_out, v_out, rows, kv_heads);
   } else {
-    qk_rope_table_kernel<128, true><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const bf16*>(qkv), static_cast<const bf16*>(q_norm), static_cast<const bf16*>(k_norm),
-        static_cast<const int64_t*>(positions), static_cast<const int32_t*>(slots), static_cast<const float*>(inv_freq),
-        static_cast<bf16*>(q_out), static_cast<bf16*>(k_out), static_cast<bf16*>(v_out), rows, heads, kv_heads,
-        attention_factor, eps);
+    kv_pack_kernel<128, format, Slot><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const bf16*>(k_in), static_cast<const bf16*>(v_in), static_cast<const Slot*>(slots),
+        k_out, v_out, rows, kv_heads);
   }
   return cudaGetLastError();
 }
@@ -625,21 +694,22 @@ extern "C" int32_t cuteafd_block_dspark_qk_rope_fp8(const void* qkv, const void*
 extern "C" int32_t cuteafd_block_dspark_kv_pack_fp8(const void* k_in, const void* v_in, const void* slots,
                                                     void* k_out, void* v_out, int32_t rows, int32_t kv_heads,
                                                     int32_t head_dim, void* stream) {
-  if ((head_dim != 64 && head_dim != 128) || rows < 1 || kv_heads < 1 ||
-      k_in == nullptr || v_in == nullptr || k_out == nullptr || v_out == nullptr)
-    return cudaErrorInvalidValue;
-  const int64_t warps = int64_t(rows) * kv_heads;
-  if (warps > INT32_MAX / 32) return cudaErrorInvalidValue;
-  if (head_dim == 64) {
-    kv_pack_fp8_kernel<64><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const bf16*>(k_in), static_cast<const bf16*>(v_in), static_cast<const int32_t*>(slots),
-        k_out, v_out, rows, kv_heads);
-  } else {
-    kv_pack_fp8_kernel<128><<<(warps * 32 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const bf16*>(k_in), static_cast<const bf16*>(v_in), static_cast<const int32_t*>(slots),
-        k_out, v_out, rows, kv_heads);
-  }
-  return cudaGetLastError();
+  return block_dspark_kv_pack<RingFormat::Fp8, int32_t>(k_in, v_in, slots, k_out, v_out, rows, kv_heads, head_dim,
+      stream);
+}
+
+extern "C" int32_t cuteafd_block_dspark_kv_pack_i8(const void* k_in, const void* v_in, const void* slots,
+                                                    void* k_out, void* v_out, int32_t rows, int32_t kv_heads,
+                                                    int32_t head_dim, void* stream) {
+  return block_dspark_kv_pack<RingFormat::I8, int32_t>(k_in, v_in, slots, k_out, v_out, rows, kv_heads, head_dim,
+      stream);
+}
+
+extern "C" int32_t cuteafd_block_dspark_kv_pack_i8_i64(const void* k_in, const void* v_in, const void* slots,
+                                                    void* k_out, void* v_out, int32_t rows, int32_t kv_heads,
+                                                    int32_t head_dim, void* stream) {
+  return block_dspark_kv_pack<RingFormat::I8, int64_t>(k_in, v_in, slots, k_out, v_out, rows, kv_heads, head_dim,
+      stream);
 }
 
 extern "C" int32_t cuteafd_block_dspark_attention_fp8(const void* q, const void* k_block, const void* v_block,
@@ -649,13 +719,21 @@ extern "C" int32_t cuteafd_block_dspark_attention_fp8(const void* q, const void*
                                                   int32_t heads, int32_t kv_heads, int32_t capacity,
                                                   int32_t max_keys, int32_t window, int32_t causal, int32_t head_dim,
                                                   float scale, void* stream) {
-  if (heads < 1 || kv_heads < 1 || heads % kv_heads || block_rows < 1) return cudaErrorInvalidValue;
-  const int64_t queries = int64_t(heads / kv_heads) * block_rows;
-  if (queries > INT32_MAX - 31) return cudaErrorInvalidValue;
-  return cuteafd::draft_attention::launch(q, k_block, v_block, k_context, v_context, seq_slots,
-      ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      capacity, max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), cuteafd::draft_attention::RingFormat::Fp8, scale,
-      static_cast<cudaStream_t>(stream));
+  return block_dspark_attention<RingFormat::Fp8>(q, k_block, v_block, k_context, v_context, seq_slots,
+      ctx_lengths, ctx_ends, out, workspace, sequences, block_rows, heads, kv_heads, capacity, max_keys, window,
+      causal, head_dim, scale, stream);
+}
+
+extern "C" int32_t cuteafd_block_dspark_attention_i8(const void* q, const void* k_block, const void* v_block,
+                                                  const void* k_context, const void* v_context, const void* seq_slots,
+                                                  const void* ctx_lengths, const void* ctx_ends, void* out,
+                                                  void* workspace, int32_t sequences, int32_t block_rows,
+                                                  int32_t heads, int32_t kv_heads, int32_t capacity,
+                                                  int32_t max_keys, int32_t window, int32_t causal, int32_t head_dim,
+                                                  float scale, void* stream) {
+  return block_dspark_attention<RingFormat::I8>(q, k_block, v_block, k_context, v_context, seq_slots, ctx_lengths,
+      ctx_ends, out, workspace, sequences, block_rows, heads, kv_heads, capacity, max_keys, window, causal,
+      head_dim, scale, stream);
 }
 
 extern "C" int32_t cuteafd_glmf_dspark_attention_fp8(const void* q, const void* k_block, const void* v_block,
@@ -664,25 +742,47 @@ extern "C" int32_t cuteafd_glmf_dspark_attention_fp8(const void* q, const void* 
                                                  void* workspace, int32_t sequences, int32_t block_rows,
                                                  int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
                                                  int32_t window, int32_t causal, float scale, void* stream) {
-  return cuteafd::draft_attention::launch(q, k_block, v_block, k_ring, v_ring, seq_slots,
-      ctx_lengths, ctx_ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads,
-      ring, max_keys, window, causal != 0, kHeadDim, 1, cuteafd::draft_attention::RingFormat::Fp8, scale, static_cast<cudaStream_t>(stream));
+  return glmf_dspark_attention<RingFormat::Fp8>(q, k_block, v_block, k_ring, v_ring, seq_slots, ctx_lengths,
+      ctx_ends, out, workspace, sequences, block_rows, heads, kv_heads, ring, max_keys, window, causal, scale,
+      stream);
+}
+
+extern "C" int32_t cuteafd_glmf_dspark_attention_i8(const void* q, const void* k_block, const void* v_block,
+                                                 const void* k_ring, const void* v_ring, const void* seq_slots,
+                                                 const void* ctx_lengths, const void* ctx_ends, void* out,
+                                                 void* workspace, int32_t sequences, int32_t block_rows,
+                                                 int32_t heads, int32_t kv_heads, int32_t ring, int32_t max_keys,
+                                                 int32_t window, int32_t causal, float scale, void* stream) {
+  return glmf_dspark_attention<RingFormat::I8>(q, k_block, v_block, k_ring, v_ring, seq_slots, ctx_lengths,
+      ctx_ends, out, workspace, sequences, block_rows, heads, kv_heads, ring, max_keys, window, causal, scale,
+      stream);
 }
 
 // Paged context positions are relative to the binding origin; RoPE remains absolute.
-extern "C" int32_t cuteafd_block_dspark_attention_paged(const void* q, const void* k_block,
-    const void* v_block, const void* k_context, const void* v_context, const void* slots,
-    const void* lengths, const void* ends, const void* pages, void* out, void* workspace,
-    int32_t sequences, int32_t block_rows, int32_t heads, int32_t kv_heads, int32_t capacity,
-    int32_t max_keys, int32_t window, int32_t causal, int32_t head_dim, int32_t table_width, float scale, void* stream) {
+template <RingFormat format>
+static int32_t block_dspark_attention_paged(const void* q, const void* k_block,
+                                        const void* v_block, const void* k_context, const void* v_context, const void* slots,
+                                        const void* lengths, const void* ends, const void* pages, void* out, void* workspace,
+                                        int32_t sequences, int32_t block_rows, int32_t heads, int32_t kv_heads, int32_t capacity,
+                                        int32_t max_keys, int32_t window, int32_t causal, int32_t head_dim, int32_t table_width, float scale, void* stream) {
   if (!pages || heads < 1 || kv_heads < 1 || heads % kv_heads || block_rows < 1)
     return cudaErrorInvalidValue;
   const int64_t queries = int64_t(heads / kv_heads) * block_rows;
   if (queries > INT32_MAX - 31) return cudaErrorInvalidValue;
   return cuteafd::draft_attention::launch(q, k_block, v_block, k_context, v_context, slots,
       lengths, ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads, capacity,
-      max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), cuteafd::draft_attention::RingFormat::Bf16, scale,
+      max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), format, scale,
       static_cast<cudaStream_t>(stream), static_cast<const int32_t*>(pages), table_width);
+}
+
+extern "C" int32_t cuteafd_block_dspark_attention_paged(const void* q, const void* k_block,
+    const void* v_block, const void* k_context, const void* v_context, const void* slots,
+    const void* lengths, const void* ends, const void* pages, void* out, void* workspace,
+    int32_t sequences, int32_t block_rows, int32_t heads, int32_t kv_heads, int32_t capacity,
+    int32_t max_keys, int32_t window, int32_t causal, int32_t head_dim, int32_t table_width, float scale, void* stream) {
+  return block_dspark_attention_paged<RingFormat::Bf16>(q, k_block, v_block, k_context, v_context, slots, lengths,
+      ends, pages, out, workspace, sequences, block_rows, heads, kv_heads, capacity, max_keys, window, causal,
+      head_dim, table_width, scale, stream);
 }
 
 // Paged context positions are relative to the binding origin; RoPE remains absolute.
@@ -691,12 +791,17 @@ extern "C" int32_t cuteafd_block_dspark_attention_paged_fp8(const void* q, const
     const void* lengths, const void* ends, const void* pages, void* out, void* workspace,
     int32_t sequences, int32_t block_rows, int32_t heads, int32_t kv_heads, int32_t capacity,
     int32_t max_keys, int32_t window, int32_t causal, int32_t head_dim, int32_t table_width, float scale, void* stream) {
-  if (!pages || heads < 1 || kv_heads < 1 || heads % kv_heads || block_rows < 1)
-    return cudaErrorInvalidValue;
-  const int64_t queries = int64_t(heads / kv_heads) * block_rows;
-  if (queries > INT32_MAX - 31) return cudaErrorInvalidValue;
-  return cuteafd::draft_attention::launch(q, k_block, v_block, k_context, v_context, slots,
-      lengths, ends, nullptr, out, workspace, sequences, block_rows, heads, kv_heads, capacity,
-      max_keys, window, causal != 0, head_dim, int((queries + 31) / 32), cuteafd::draft_attention::RingFormat::Fp8, scale,
-      static_cast<cudaStream_t>(stream), static_cast<const int32_t*>(pages), table_width);
+  return block_dspark_attention_paged<RingFormat::Fp8>(q, k_block, v_block, k_context, v_context, slots, lengths,
+      ends, pages, out, workspace, sequences, block_rows, heads, kv_heads, capacity, max_keys, window, causal,
+      head_dim, table_width, scale, stream);
+}
+
+extern "C" int32_t cuteafd_block_dspark_attention_paged_i8(const void* q, const void* k_block,
+    const void* v_block, const void* k_context, const void* v_context, const void* slots,
+    const void* lengths, const void* ends, const void* pages, void* out, void* workspace,
+    int32_t sequences, int32_t block_rows, int32_t heads, int32_t kv_heads, int32_t capacity,
+    int32_t max_keys, int32_t window, int32_t causal, int32_t head_dim, int32_t table_width, float scale, void* stream) {
+  return block_dspark_attention_paged<RingFormat::I8>(q, k_block, v_block, k_context, v_context, slots, lengths,
+      ends, pages, out, workspace, sequences, block_rows, heads, kv_heads, capacity, max_keys, window, causal,
+      head_dim, table_width, scale, stream);
 }

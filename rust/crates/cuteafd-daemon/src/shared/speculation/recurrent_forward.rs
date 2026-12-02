@@ -4,6 +4,7 @@ use super::recurrent_weights::{ProjectionWeight, Weights};
 use crate::shared::{dense_trellis::{Projection, ProjectionLayout, ProjectionScratch},
     memory::{device::{Allocation, Device, Stream}, Tag}};
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::GqaPlaneKvLayout;
 use cuteafd_ffi::{draft_projection::{DraftProjections, ProjectionOutput},
     dense_trellis::TrellisDType, programs::Programs, recurrent_draft::{Op, Primitive}, CuteafdDeviceBuffer as Buffer};
 use cuteafd_loader::formats::block_dspark::recurrent::{RecurrentBlockConfig,
@@ -21,8 +22,13 @@ pub(crate) struct ProgramsForRank<'a> {
     fp8: Option<(cuteafd_ffi::native_attention::Fp8Projections<'a>, Allocation<'a>)>,
     pub mix: Primitive<'a>, pub init: Primitive<'a>, pub residual_norm: Primitive<'a>,
     pub rotary: Primitive<'a>, pub context_rotary: Primitive<'a>, pub silu: Primitive<'a>,
-    pub store: Primitive<'a>,
+    pub store: ContextStore<'a>,
     pub head:Option<HeadPrograms<'a>>,
+}
+
+pub(crate) enum ContextStore<'a> {
+    Export(Primitive<'a>),
+    NativeI8,
 }
 
 pub(crate) struct HeadPrograms<'a> {
@@ -81,8 +87,12 @@ impl<'a> ProgramsForRank<'a> {
             rotary:Primitive::load(programs,Op::QkRope{query_heads:local.heads,kv_heads:local.kv_heads})?,
             context_rotary:Primitive::load(programs,Op::QkRope{query_heads:0,kv_heads:local.kv_heads})?,
             silu:Primitive::load(programs,Op::Silu{intermediate:local.intermediate})?,
-            store:Primitive::load(programs,Op::Store{kv_heads:local.kv_heads,
-                fp8:(match layout.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false })})?})
+            store:match layout.kv_cache {
+                GqaPlaneKvLayout::I8 => ContextStore::NativeI8,
+                format => ContextStore::Export(Primitive::load(programs, Op::Store {
+                    kv_heads: local.kv_heads, fp8: format == GqaPlaneKvLayout::Fp8,
+                })?),
+            }})
     }
 
     pub fn project(&self,name:&str,weights:&ProjectionWeight<'_>,input:Buffer,output:Buffer,
@@ -230,7 +240,6 @@ impl<'a> Rank<'a> {
         let ends=Buffer{ptr:tables.ptr.wrapping_byte_add(sequences*8),bytes:sequences*4,..tables};
         let key=self.buffer(&format!("cache.layer.{index}.k"))?;
         let value=self.buffer(&format!("cache.layer.{index}.v"))?;
-        let fp8=(match self.layout.kv_cache { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false });
         ensure!(matches!(self.config.context[index],cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full)
             || max_keys<=self.config.transformer.window+self.config.transformer.block,
             "local recurrent attention requires clamped committed lengths");
@@ -244,7 +253,7 @@ impl<'a> Rank<'a> {
                     self.buffer("step.value")?.ptr,key.ptr,value.ptr,tables.ptr,lengths.ptr,ends.ptr,
                     self.buffer("step.attention")?.ptr,self.buffer("step.attention_workspace")?.ptr,
                     sequences,c.block,rank.heads,rank.kv_heads,window,max_keys.min(window+c.block),0,false,
-                    c.head_dim,1./(c.head_dim as f32).sqrt(),fp8,self.stream.raw),
+                    c.head_dim,1./(c.head_dim as f32).sqrt(),self.layout.kv_cache,self.stream.raw),
             cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full=>
                 lib.block_dspark_attention_paged(self.buffer("step.query")?.ptr,self.buffer("step.key")?.ptr,
                     self.buffer("step.value")?.ptr,key.ptr,value.ptr,tables.ptr,lengths.ptr,ends.ptr,
@@ -252,7 +261,7 @@ impl<'a> Rank<'a> {
                     self.buffer("step.attention_workspace")?.ptr,sequences,c.block,rank.heads,rank.kv_heads,
                     self.layout.cache.pages*64,max_keys,0,false,c.head_dim,
                     self.layout.cache.page_table_bytes as usize/self.layout.slots/4,
-                    1./(c.head_dim as f32).sqrt(),fp8,self.stream.raw),
+                    1./(c.head_dim as f32).sqrt(),self.layout.kv_cache,self.stream.raw),
         }}
     }
     pub fn ffn_partial(&self,index:usize,sequences:usize,reduced:Buffer)->Result<()> {

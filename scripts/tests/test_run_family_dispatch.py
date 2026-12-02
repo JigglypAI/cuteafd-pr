@@ -627,13 +627,13 @@ def test_dense_27b_dspark_default_and_explicit_disable(tmp_path, model, selectio
     if revision:
         keys += f"SPECULATOR_MODEL_REVISION={revision}\n"
     if selection == "dspark":
-        keys += "DRAFT_LENGTH=3\n"
+        keys += "DRAFT_LENGTH=3\nDRAFT_KV_CACHE=i8\n"
     result = _family_launch_result(tmp_path, config, model, keys,
         extra_args=("--wip", "dense-test"),
         encoder_plan={"placement_supported": True, "fits": True, "spark_ranks": 0})
     assert result.returncode == 0, result.stderr
     launch = shlex.split(next(line for line in result.stderr.splitlines() if "serve-qwen35 --snapshot" in line))
-    plan = shlex.split(next(line for line in result.stderr.splitlines() if "cuteafd plan " in line))
+    plan = shlex.split(next(line for line in result.stderr.splitlines() if "cuteafd plan " in line and "--resolve-settings-only" not in line))
     assert ("--draft" in launch) == (selection != "off")
     assert ("--drafter-snapshot" in plan) == (selection != "off")
     if selection != "off":
@@ -642,6 +642,8 @@ def test_dense_27b_dspark_default_and_explicit_disable(tmp_path, model, selectio
         assert plan[plan.index("--drafter-snapshot") + 1] == snapshot
     if selection == "dspark":
         assert launch[launch.index("--draft-length") + 1] == "3"
+        for command in (launch, plan):
+            assert command[command.index("--draft-kv-cache") + 1] == "i8"
 
 
 @pytest.mark.parametrize("model", ["Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B-FP8"])
@@ -1838,7 +1840,8 @@ if "--resolve-settings-only" in args:
         named = dict(line.split("=", 1) for line in Path(source).read_text().splitlines() if "=" in line)
         model_type = checkpoint.get("model_type","")
         draft = named.get("DRAFT_KV_CACHE")
-        if draft in ("i8", "i4"):
+        drafter = args[args.index("--speculator") + 1]
+        if draft == "i4" or (draft == "i8" and drafter == "mtp"):
             print("Error: unsupported DRAFT_KV_CACHE",file=sys.stderr)
             sys.exit(2)
         print(json.dumps(dict(speculator="off")))
@@ -4835,13 +4838,11 @@ def test_p3c_optin_records_launch_without_settings_only_hop(tmp_path, family, ke
         assert _kv_flag(serve, flag) == value, (family, keys, flag, serve)
 
 
-@pytest.mark.parametrize("family,keys", [
-    *((family, f"DRAFT_KV_CACHE={record}\n") for family, records in [
-        ("qwen3_5", ("i8", "i4")), ("minimax_m3", ("i8",)),
-        ("inkling2", ("i8",)), ("inkling2_mini", ("i8",)),
-    ] for record in records),
+@pytest.mark.parametrize("family,record,mode", [
+    ("qwen3_5", "i8", "mtp"), ("qwen3_5", "i4", "off"), ("minimax_m3", "i8", "off"),
+    ("inkling2", "i4", "off"), ("inkling2_mini", "i4", "off"),
 ])
-def test_p3d_unserved_records_refuse_before_restart(tmp_path, family, keys):
+def test_p3d_unserved_records_refuse_before_restart(tmp_path, family, record, mode):
     configs = {
         "qwen4": SPLIT_CONFIGS["qwen4"], "qwen3_5": DENSE_CONFIG,
         "inkling2": {"model_type": "inkling2", "text_config": {"num_hidden_layers": 48}},
@@ -4853,11 +4854,14 @@ def test_p3d_unserved_records_refuse_before_restart(tmp_path, family, keys):
     model = "Qwen/Qwen3.5-9B" if family == "qwen3_5" else "test/model"
     topology = "SPARK_COUNT=0\n" if family == "qwen3_5" else ""
     result = _family_launch_result(tmp_path, config, model,
-                                   "SPECULATOR=off\nVISION=off\nAUDIO=off\n" + topology + keys, restart=True)
+                                   f"SPECULATOR={mode}\nVISION=off\nAUDIO=off\nDRAFT_KV_CACHE={record}\n" + topology, restart=True)
     assert result.returncode == 2, result.stderr
-    assert "unsupported DRAFT_KV_CACHE" in result.stderr and "nothing was stopped" in result.stderr
     actions = result.stderr.splitlines()
-    assert any("--resolve-settings-only" in line and "/run/cuteafd-p3d-kv-check.config" in line for line in actions)
+    if mode == "mtp":
+        assert "unsupported DRAFT_KV_CACHE" in result.stderr and "nothing was stopped" in result.stderr
+        assert any("--resolve-settings-only --speculator mtp" in line for line in actions)
+    else:
+        assert f"DRAFT_KV_CACHE={record} is not a {family} KV cache format" in result.stderr
     for line in actions:
         assert not line.startswith(("docker rm", "docker stop", "docker run -d")), line
         assert not (line.startswith("ssh ") and ("docker rm" in line or "docker stop" in line)), line
@@ -8255,14 +8259,15 @@ def test_inkling2_mini_refuses_non_heads_attention_placement(tmp_path):
     assert "inkling2_mini attention placement is TP1-only (heads)" in result.stderr
 
 
-def test_inkling2_mini_external_dflash_dispatch(tmp_path):
+@pytest.mark.parametrize("kv", ["bf16", "i8"])
+def test_inkling2_mini_external_dflash_dispatch(tmp_path, kv):
     config = {"model_type": "inkling2_loop", "text_config": {"num_hidden_layers": 24}}
     result = _family_launch_result(tmp_path, config, "thinkingmachines/Inkling-2-Mini",
         "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nVISION=off\nAUDIO=off\n"
-        "SPECULATOR=dflash2\nSPECULATOR_MODEL_ID=test/draft\nDRAFT_KV_CACHE=bf16\n")
+        f"SPECULATOR=dflash2\nSPECULATOR_MODEL_ID=test/draft\nDRAFT_KV_CACHE={kv}\n")
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "cuteafd serve-inkling2-mini" in line)
-    assert "--dspark=false" in serve and "--draft " in serve and "--draft-kv-cache bf16" in serve
+    assert "--dspark=false" in serve and "--draft " in serve and f"--draft-kv-cache {kv}" in serve
 
 
 @pytest.mark.parametrize("keys,expected_flag", [

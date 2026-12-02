@@ -467,6 +467,12 @@ def test_optional_levers_are_default_off_and_documented():
                 assert default == "family default"
                 assert "Mistral Large 4 only: `DRAFT_KV_CACHE=bf16` or `i8`" in lever["enable"]
                 assert kv_caches("glm5", "mistral_large4")[key] == ["fp8", "bf16", "i8"]
+            elif key == "DRAFT_KV_CACHE" and lever["families"] == ["Qwen dense", "Inkling", "Inkling Mini"]:
+                assert default == "family default"
+                assert "`DRAFT_KV_CACHE=i8`" in lever["enable"]
+                assert kv_caches("qwen3_5")[key] == ["bf16", "fp8", "i8"]
+                for family in ("inkling2", "inkling2_mini"):
+                    assert kv_caches(family)[key] == ["fp8", "bf16", "i8"]
             elif key == "DRAFT_KV_CACHE":
                 assert lever["families"] == ["Kimi K3"]
                 assert default == "family default"

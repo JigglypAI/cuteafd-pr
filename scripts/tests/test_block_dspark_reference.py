@@ -191,11 +191,16 @@ def test_lithos_parity_fixture_uses_native_config_and_explicit_context_only_wind
 
 def test_checkpoint_window_reaches_every_block_attention_entrypoint():
     source = (ROOT / "native/families/glm5_flash/cuda/glmf_dspark.cu").read_text()
-    launches = source.split("return cuteafd::draft_attention::launch(")[1:]
-    assert len(launches) == 6
-    for launch in launches:
-        arguments = launch.split(";", 1)[0]
-        assert "max_keys, window, causal != 0" in arguments
+    # All nine C ABI reader symbols must forward the checkpoint window to
+    # their shared implementation, which passes it through to native attention.
+    for reader in ("glmf_dspark_attention", "block_dspark_attention", "block_dspark_attention_paged"):
+        for suffix, layout in (("", "Bf16"), ("_fp8", "Fp8"), ("_i8", "I8")):
+            body = source.split(f'extern "C" int32_t cuteafd_{reader}{suffix}(', 1)[1].split("}", 1)[0]
+            args = body.split(f"return {reader}<RingFormat::{layout}>(", 1)[1]
+            assert "max_keys, window, causal" in " ".join(args.split())
+        implementation = source.split(f"static int32_t {reader}(", 1)[1].split("\n}", 1)[0]
+        args = implementation.split("return cuteafd::draft_attention::launch(", 1)[1]
+        assert "max_keys, window, causal != 0" in " ".join(args.split())
     runtime = (ROOT / "rust/crates/cuteafd-daemon/src/shared/speculation/block_dspark.rs").read_text()
     calls = runtime.split(".block_dspark_attention(")[1:] + runtime.split(".block_dspark_attention_paged(")[1:]
     assert len(calls) == 3  # TP2 partial, paged full, window ring

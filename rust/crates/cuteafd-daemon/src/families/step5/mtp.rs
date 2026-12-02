@@ -2232,7 +2232,7 @@ mod tests {
                         (e/n).sqrt()
                     }).fold(0f64, f64::max);
                     eprintln!("MTP pass={pass} stage={stage} {name} rel_l2={relative:.9e} max_abs={maximum:.9e} worst_row_rel_l2={worst:.9e}");
-                    if same_input && (match kv_format { GqaPlaneKvLayout::Bf16 => true, GqaPlaneKvLayout::Fp8 => false }) {
+                    if same_input && matches!(kv_format, GqaPlaneKvLayout::Bf16) {
                         agreement &= relative <= 0.01 && worst <= 0.01;
                     }
                 }

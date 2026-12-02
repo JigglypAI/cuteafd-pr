@@ -648,8 +648,7 @@ pub(crate) fn oracle<'a>(args: &super::super::GoldenArgs, library: &'a NativeLib
     let ref_best = payload.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>();
     let reader = WeightReader { library, checkpoint };
     let format = format(&reader)?;
-    let kv_cache: GqaRowKvLayout = cuteafd_core::PhysicalKvLayout::resolve(
-        cuteafd_core::PhysicalKvLayout::format(args.draft_kv_cache))?;
+    let kv_cache = args.draft_kv_cache.qwen_mtp()?;
     let admitted = DensePrograms::new(cfg, programs, kv_cache.into(), format)?;
     let fixed = fixed_bytes(&reader, cfg, format)?;
     // Target planes/scratch/head stay shared; each pooled page adds just one hidden sidecar.

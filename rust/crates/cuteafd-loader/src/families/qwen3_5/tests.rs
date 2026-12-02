@@ -195,6 +195,11 @@ fn qwen38_dspark_and_mtp_fp8_admission_savings_and_format_fail_closed() {
 
     let bf16 = DrafterBytes::block_dspark(draft.path(), &config, 16, 188, 262144, GqaPlaneKvLayout::Bf16).unwrap();
     let fp8 = DrafterBytes::block_dspark(draft.path(), &config, 16, 188, 262144, GqaPlaneKvLayout::Fp8).unwrap();
+    let i8 = DrafterBytes::block_dspark(draft.path(), &config, 16, 188, 262144, GqaPlaneKvLayout::I8).unwrap();
+    // One page in each K or V ring owns 64 aligned K1 records of eight 128-wide heads.
+    assert_eq!(i8.pools, vec![64 * 1072; 5 * 2]);
+    assert_eq!(i8.workspace_requests, fp8.workspace_requests);
+    assert_eq!(i8.weights, fp8.weights);
     let pages: u64 = 262144 / 64;
     let bf16_pool_bytes: u64 = bf16.pools.iter().sum::<u64>() * pages;
     let fp8_pool_bytes: u64 = fp8.pools.iter().sum::<u64>() * pages;
@@ -243,7 +248,9 @@ fn qwen38_dspark_and_mtp_fp8_admission_savings_and_format_fail_closed() {
     drop(mtp_dir);
 
     // Unsupported formats fail closed before reaching admission.
-    for bad in ["int8", "i8", "i4"] {
+    assert_eq!("i8".parse::<GqaPlaneKvLayout>().unwrap(), GqaPlaneKvLayout::I8);
+    assert!(GqaPlaneKvLayout::I8.qwen_mtp().is_err());
+    for bad in ["int8", "i4"] {
         assert!(bad.parse::<GqaPlaneKvLayout>().is_err(), "{bad} must fail closed");
         assert!(bad.parse::<GqaRowKvLayout>().is_err(), "{bad} must fail closed");
     }

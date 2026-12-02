@@ -1237,7 +1237,7 @@ mod tests {
                 for ring in ["draft.layer0.k_ring", "draft.layer0.v_ring"] {
                     let local_record = kv.plane_record_bytes(1, 128) as u64;
                     assert_eq!(bytes(&local.steady, ring), 20 * 1024 * local_record);
-                    if (match kv { GqaPlaneKvLayout::Bf16 => true, GqaPlaneKvLayout::Fp8 => false }) {
+                    if matches!(kv, GqaPlaneKvLayout::Bf16) {
                         assert_eq!(2 * bytes(&local.steady, ring), bytes(&whole.steady, ring));
                     }
                 }

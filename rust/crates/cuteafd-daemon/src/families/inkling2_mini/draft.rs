@@ -641,7 +641,7 @@ mod gpu_tests {
             out
         };
 
-        for kv in [GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::Bf16] {
+        for kv in [GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::I8] {
             let serial = make_drafter(kv)?;
             let batched = make_drafter(kv)?;
             let seq_lens: Vec<usize> = (0..64)

@@ -43,7 +43,7 @@ pub(crate) struct ServeArgs {
         num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub dspark: bool,
     /// `DRAFT_KV_CACHE`: bundled DSpark drafter KV ring format (BF16 by default, or FP8).
-    #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    #[arg(long, default_value = "bf16", value_parser = cuteafd_core::GqaPlaneKvLayout::parse_float_draft)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[command(flatten)] pub draft_length: crate::shared::draft::length::DraftLength,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,

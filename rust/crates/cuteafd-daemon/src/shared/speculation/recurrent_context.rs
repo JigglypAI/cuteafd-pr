@@ -1,6 +1,6 @@
 //! Context filling is shared by prefill, kept verification rows and replay.
 //! Separate context projections never read the drafter's self K/V weights.
-use super::recurrent_forward::Rank;
+use super::recurrent_forward::{ContextStore, Rank};
 use anyhow::{ensure,Result};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 
@@ -68,9 +68,18 @@ impl Rank<'_> {
             // SAFETY: host plan checked every slot against the layer's physical
             // capacity; typed store checks row sources and stream retains cache.
             unsafe{self.upload("context.destinations",bytes(active))?;
-                self.programs.store.launch(&[self.buffer("context.key")?,self.buffer("context.value")?,
-                    self.buffer("context.destinations")?,self.buffer(&format!("cache.layer.{index}.k"))?,
-                    self.buffer(&format!("cache.layer.{index}.v"))?],rows,c.rms_norm_eps as f32,0,stream)?;}
+                let key = self.buffer("context.key")?;
+                let value = self.buffer("context.value")?;
+                let slots = self.buffer("context.destinations")?;
+                let key_plane = self.buffer(&format!("cache.layer.{index}.k"))?;
+                let value_plane = self.buffer(&format!("cache.layer.{index}.v"))?;
+                match &self.programs.store {
+                    ContextStore::Export(program) => program.launch(&[key, value, slots, key_plane, value_plane],
+                        rows, c.rms_norm_eps as f32, 0, stream)?,
+                    ContextStore::NativeI8 => lib.block_dspark_kv_pack_i8_i64(key.ptr, value.ptr, slots.ptr,
+                        key_plane.ptr, value_plane.ptr, rows, rank.kv_heads, c.head_dim, stream)?,
+                }
+            }
         }
         Ok(())
     }

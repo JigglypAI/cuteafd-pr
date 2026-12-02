@@ -236,7 +236,7 @@ mod tests {
             cuteafd_core::GqaPlaneKvLayout::Fp8]
             .into_iter().map(move |format| (case, format))) {
             if std::env::var_os("CUTEAFD_TEST_STEP5_RECONCILIATION").is_some()
-                && !(context == 262_144 && (match kv_format { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false })) {
+                && !(context == 262_144 && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8)) {
                 continue;
             }
             let opts = LayoutOptions { host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost::raptor().host_ram),
@@ -258,7 +258,7 @@ mod tests {
                 },
             )?;
             let launchable = launchable
-                || (context > 262_144 && pool.is_none() && (match kv_format { cuteafd_core::GqaPlaneKvLayout::Fp8 => true, cuteafd_core::GqaPlaneKvLayout::Bf16 => false }));
+                || (context > 262_144 && pool.is_none() && matches!(kv_format, cuteafd_core::GqaPlaneKvLayout::Fp8));
             let retention_pressure = host == Some(0) && entries > 0;
             if !retention_pressure {
                 assert_eq!(report.wip_launchable(), launchable,

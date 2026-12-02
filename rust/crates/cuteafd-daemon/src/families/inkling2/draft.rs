@@ -313,11 +313,14 @@ mod tests{
         let device=Device{library:&library,id:0};let stream=Rc::new(Stream::new(device)?);
         let config=cuteafd_loader::formats::block_dspark::recurrent::RecurrentBlockConfig::from_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/inkling2/fixtures/config.json"))?)?;
+        let plane = cuteafd_core::GqaPlaneKvLayout::I8.plane_record_bytes(
+            config.transformer.kv_heads, config.transformer.head_dim);
+        let page_bytes = 64 * plane;
         let mut buffers=std::collections::BTreeMap::new();
         for (layer,policy) in config.context.iter().enumerate(){if matches!(policy,
             cuteafd_loader::formats::block_dspark::recurrent::ContextPolicy::Full){
             for plane in ["k","v"]{buffers.insert(format!("cache.layer.{layer}.{plane}"),
-                Allocation::new(device,2*64*32,Tag::drafter_kv("test/full-pages"))?);}
+                Allocation::new(device,2*page_bytes,Tag::drafter_kv("test/full-pages"))?);}
         }}
         let owner=Rc::new(SnapshotFixture{config,buffers,marks:WindowSnapshots::new(&stream,vec![256],2)?});
         let registered=owner.snapshot_buffers()?;
@@ -325,9 +328,10 @@ mod tests{
             && segment.ptr as usize+segment.bytes<=buffer.ptr as usize+buffer.bytes);
         let mut segments=(0..2).map(|slot|owner.marks.mark(slot)).collect::<Result<Vec<_>>>()?;
         for buffer in owner.buffers.values(){for page in 0..2{segments.push(Buffer{
-            ptr:buffer.buffer.ptr.wrapping_byte_add(page*64*32),bytes:64*32,..buffer.buffer});}}
+            ptr:buffer.buffer.ptr.wrapping_byte_add(page*page_bytes),bytes:page_bytes,..buffer.buffer});}}
         assert!(segments.iter().copied().all(contains));
-        let originals=segments.iter().enumerate().map(|(index,segment)|vec![index as u8+17;segment.bytes]).collect::<Vec<_>>();
+        let originals=segments.iter().enumerate().map(|(index,segment)| (0..segment.bytes)
+            .map(|offset| (offset + 17 * index) as u8).collect::<Vec<_>>()).collect::<Vec<_>>();
         for (segment,bytes) in segments.iter().zip(&originals){library.copy_h2d(*segment,bytes)?;}
         let mut engine=CudaCopyEngine::registered_retained(&library,vec![],vec![owner.clone()])?;
         let chunk=engine.allocate_chunk(segments.iter().map(|segment|segment.bytes).sum())?;

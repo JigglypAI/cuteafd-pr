@@ -97,6 +97,8 @@ pub(crate) struct GoldenArgs {
 
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
+    let mtp_kv = (args.packed_mtp || args.mtp_golden.is_some())
+        .then(|| args.draft_kv_cache.qwen_mtp()).transpose()?;
     let header = Qwen35Checkpoint::read(&args.snapshot)?;
     let cfg = &header.config;
     tracing::info!(hidden = cfg.hidden, layers = cfg.attention.len(), intermediate = cfg.intermediate,
@@ -119,8 +121,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
             let record = DraftRecords::new(DraftSpecies::BlockDspark,
                 KvRecords::gqa_planes(args.draft_kv_cache, draft.kv_heads, draft.head_dim));
             (0..draft.layers).map(|layer| owner(0, "paged", layer, "whole", record)).collect()
-        } else if args.packed_mtp || args.mtp_golden.is_some() {
-            let fmt = cuteafd_core::PhysicalKvLayout::resolve(cuteafd_core::PhysicalKvLayout::format(args.draft_kv_cache))?;
+        } else if let Some(fmt) = mtp_kv {
             let record = DraftRecords::new(DraftSpecies::NativeMtp, KvRecords::gqa_rows(fmt, cfg.kv_heads, cfg.head_dim));
             vec![owner(0, "mtp", 0, "whole", record)]
         } else { vec![] };
@@ -194,9 +195,7 @@ pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     let marks = args.prefix_check.then_some(crate::shared::prefix::MarkRule {
         lanes: slots, entries: 1, budget_bytes: 1 << 30, host: false });
     let reader = crate::shared::qwen::weights::WeightReader { library: &library, checkpoint: &checkpoint };
-    let mtp_admission = args.packed_mtp.then(|| {
-        let mtp_kv: cuteafd_core::GqaRowKvLayout = cuteafd_core::PhysicalKvLayout::resolve(
-            cuteafd_core::PhysicalKvLayout::format(args.draft_kv_cache))?;
+    let mtp_admission = mtp_kv.filter(|_| args.packed_mtp).map(|mtp_kv| {
         engine::mtp::Admission::new(&reader, cfg, &programs, mtp_kv)
     }).transpose()?;
     let mut engine = engine::DenseEngine::with_owners(&library, &programs, &checkpoint, cfg.clone(),

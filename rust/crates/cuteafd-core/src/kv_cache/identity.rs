@@ -49,7 +49,10 @@ impl KvRecords {
     }
 
     pub const fn gqa_planes(layout: GqaPlaneKvLayout, kv_heads: usize, head_dim: usize) -> Self {
-        Self::GqaPlanes { layout, kv_heads, head_dim }
+        match layout {
+            GqaPlaneKvLayout::I8 => Self::gqa_int_planes(GqaPlaneIntKvLayout::I8, kv_heads, head_dim),
+            _ => Self::GqaPlanes { layout, kv_heads, head_dim },
+        }
     }
 
     pub const fn gqa_serving_planes(layout: GqaPlaneServingLayout, kv_heads: usize, head_dim: usize) -> Self {
@@ -312,7 +315,7 @@ mod tests {
         for &l in MlaKvLayout::ALL {
             all.extend([KvRecords::mla(l), KvRecords::Mla { layout: l, latent: 512, rope: 0 }]);
         }
-        for &l in GqaPlaneKvLayout::ALL {
+        for l in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
             all.extend([KvRecords::gqa_planes(l, 8, 128), KvRecords::gqa_planes(l, 4, 128), KvRecords::gqa_planes(l, 8, 64)]);
         }
         for &l in GqaRowKvLayout::ALL { all.extend([KvRecords::gqa_rows(l, 8, 64), KvRecords::gqa_rows(l, 8, 128)]); }
@@ -402,6 +405,9 @@ mod tests {
         assert_eq!(KvRecords::mla(MlaKvLayout::Fp8).record_bytes(), Some(656));
         assert_eq!(KvRecords::Mla { layout: MlaKvLayout::Fp8, latent: 512, rope: 0 }.record_bytes(), Some(528));
         assert_eq!(KvRecords::gqa_planes(GqaPlaneKvLayout::Fp8, 4, 192).record_bytes(), Some(2 * 784));
+        let draft = KvRecords::gqa_planes(GqaPlaneKvLayout::I8, 8, 128);
+        assert_eq!(draft, KvRecords::gqa_int_planes(GqaPlaneIntKvLayout::I8, 8, 128));
+        assert_eq!(draft.record_bytes(), Some(2144));
         assert_eq!(KvRecords::gqa_rows(GqaRowKvLayout::Fp8, 2, 256).record_bytes(), Some(1040));
         // MiniMax: 64 rows of a two-head K or V page are the daemon's 17,408 B.
         assert_eq!(KvRecords::gqa_page_planes(GqaPagePlaneKvLayout::Fp8, 2, 128).record_bytes(), Some(2 * 272));

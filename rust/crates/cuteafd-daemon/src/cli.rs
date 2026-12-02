@@ -1165,7 +1165,8 @@ mod tests {
         }
         for (flags, expected) in [(vec![], GqaPlaneKvLayout::Bf16),
             (vec!["--draft-kv-cache", "bf16"], GqaPlaneKvLayout::Bf16),
-            (vec!["--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8)] {
+            (vec!["--draft-kv-cache", "fp8"], GqaPlaneKvLayout::Fp8),
+            (vec!["--draft-kv-cache", "i8"], GqaPlaneKvLayout::I8)] {
             let super::Commands::Qwen35Golden(args) = super::Cli::try_parse_from(
                 ["cuteafd", "qwen35-golden", "--snapshot", "/model", "--native-lib", "/native.so"]
                     .into_iter().chain(flags.iter().copied())).unwrap().command else {
@@ -1177,7 +1178,7 @@ mod tests {
         // the model before they load any weights (families::glm5::check_records).
         for command in ["serve-qwen35", "qwen35-golden", "serve-minimax", "serve-glm"] {
             for bad in ["int8", "i8", "i4", "fp8:fp8", "bf16:bf16"] {
-                if (command, bad) == ("serve-glm", "i8") { continue; }
+                if bad == "i8" && command != "serve-minimax" { continue; }
                 assert!(super::Cli::try_parse_from([
                     "cuteafd", command, "--snapshot", "/model", "--native-lib", "/native.so",
                     "--draft-kv-cache", bad

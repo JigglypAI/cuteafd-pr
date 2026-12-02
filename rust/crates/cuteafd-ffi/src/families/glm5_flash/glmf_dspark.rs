@@ -1,10 +1,10 @@
 //! dSpark drafter kernels for GLM 5.3 Flash
 //! (`native/families/glm5_flash/cuda/glmf_dspark.cu`). Every pointer is device
 //! memory of the documented shape on the stream's device; the stream orders them.
-//! With `fp8_kv`, retained K/V planes use `align16(kv_heads * (head_dim + 4))`
-//! bytes per row: E4M3 codes, FP32 head descales, zero alignment padding.
-//! Queries and speculative block K/V remain BF16 in either mode.
+//! Retained K/V row widths come from `GqaPlaneKvLayout::plane_record_bytes`.
+//! Queries and speculative block K/V are BF16.
 use crate::NativeLibrary;
+use cuteafd_core::GqaPlaneKvLayout;
 use anyhow::{ensure, Result};
 use std::ffi::c_void;
 
@@ -37,39 +37,64 @@ impl NativeLibrary {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn block_dspark_qk_rope(&self, qkv: P, q_norm: P, k_norm: P, positions: P, slots: P,
         inv_freq: P, q_out: M, k_out: M, v_out: M, rows: usize, heads: usize, kv_heads: usize,
-        head_dim: usize, theta: f32, factor: f32, eps: f32, fp8_kv: bool, stream: M) -> Result<()> {
+        head_dim: usize, theta: f32, factor: f32, eps: f32, layout: GqaPlaneKvLayout, stream: M) -> Result<()> {
         ensure!(rows > 0 && kv_heads > 0, "invalid block dSpark qk geometry");
         ensure!(supports_block_rope(head_dim,!inv_freq.is_null(),factor), "unsupported block dSpark RoPE");
         type F = unsafe extern "C" fn(P, P, P, P, P, P, M, M, M, i32, i32, i32, i32, f32, f32, f32, M) -> i32;
-        // SAFETY: the symbol has the native signature above.
-        let symbol: &[u8] = if fp8_kv { b"cuteafd_block_dspark_qk_rope_fp8" } else { b"cuteafd_block_dspark_qk_rope" };
-        // SAFETY: both format-specific symbols have the native signature above.
+        let symbol: &[u8] = match layout {
+            GqaPlaneKvLayout::Bf16 => b"cuteafd_block_dspark_qk_rope",
+            GqaPlaneKvLayout::Fp8 => b"cuteafd_block_dspark_qk_rope_fp8",
+            GqaPlaneKvLayout::I8 => b"cuteafd_block_dspark_qk_rope_i8",
+        };
+        // SAFETY: all format-specific symbols have the native signature above.
         let f = *unsafe { self.lib.get::<F>(symbol) }?;
-        // SAFETY: caller supplies the live device buffers described above.
         // SAFETY: the caller supplies live buffers in the selected record format.
         check(unsafe { f(qkv, q_norm, k_norm, positions, slots, inv_freq, q_out, k_out, v_out,
             i(rows)?, i(heads)?, i(kv_heads)?, i(head_dim)?, theta, factor, eps, stream) }, "block qk rope")
     }
 
     /// Scatter-pack rotated BF16 K/V rows `[rows, kv_heads, head_dim]` into
-    /// planar E4M3 ring slots (`slots[row]`, skipped when negative).
+    /// compact K/V slots (`slots[row]`, skipped when negative).
     ///
     /// # Safety
     /// `k_in`/`v_in` hold BF16 `[rows, kv_heads, head_dim]`, `slots` holds I32
     /// `[rows]` (or null for identity rows), and `k_out`/`v_out` cover every
-    /// non-negative slot in `align16(kv_heads * (head_dim + 4))`-byte records
+    /// non-negative slot in `layout.plane_record_bytes(kv_heads, head_dim)`-byte records
     /// on the stream's device until `stream` completes.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn block_dspark_kv_pack_fp8(&self, k_in: P, v_in: P, slots: P, k_out: M, v_out: M,
+    pub unsafe fn block_dspark_kv_pack(&self, k_in: P, v_in: P, slots: P, k_out: M, v_out: M,
+        rows: usize, kv_heads: usize, head_dim: usize, layout: GqaPlaneKvLayout, stream: M) -> Result<()> {
+        let symbol: &[u8] = match layout {
+            GqaPlaneKvLayout::Fp8 => b"cuteafd_block_dspark_kv_pack_fp8",
+            GqaPlaneKvLayout::I8 => b"cuteafd_block_dspark_kv_pack_i8",
+            GqaPlaneKvLayout::Bf16 => anyhow::bail!("block KV pack requires fp8 or i8 planes"),
+        };
+        // SAFETY: the caller supplies signed 32-bit slots for these two symbols.
+        unsafe { self.block_dspark_pack(symbol, k_in, v_in, slots, k_out, v_out, rows, kv_heads, head_dim, stream) }
+    }
+
+    /// Scatter-pack BF16 K/V rows into K1 i8 records using recurrent drafter destinations.
+    ///
+    /// # Safety
+    /// As [`Self::block_dspark_kv_pack`], with signed 64-bit row slots.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn block_dspark_kv_pack_i8_i64(&self, k_in: P, v_in: P, slots: P, k_out: M, v_out: M,
         rows: usize, kv_heads: usize, head_dim: usize, stream: M) -> Result<()> {
-        ensure!(rows > 0 && kv_heads > 0 && matches!(head_dim, 64 | 128),
-            "invalid block dSpark FP8 KV pack geometry");
+        // SAFETY: the caller supplies signed 64-bit slots for this symbol.
+        unsafe { self.block_dspark_pack(b"cuteafd_block_dspark_kv_pack_i8_i64", k_in, v_in, slots, k_out, v_out,
+            rows, kv_heads, head_dim, stream) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn block_dspark_pack(&self, symbol: &[u8], k_in: P, v_in: P, slots: P, k_out: M, v_out: M,
+        rows: usize, kv_heads: usize, head_dim: usize, stream: M) -> Result<()> {
+        ensure!(rows > 0 && kv_heads > 0 && matches!(head_dim, 64 | 128), "invalid block dSpark KV pack geometry");
         type F = unsafe extern "C" fn(P, P, P, M, M, i32, i32, i32, M) -> i32;
         // SAFETY: the symbol has the native signature above.
-        let f = *unsafe { self.lib.get::<F>(b"cuteafd_block_dspark_kv_pack_fp8") }?;
+        let f = *unsafe { self.lib.get::<F>(symbol) }?;
         // SAFETY: caller supplies live device buffers in the documented layouts.
         check(unsafe { f(k_in, v_in, slots, k_out, v_out, i(rows)?, i(kv_heads)?, i(head_dim)?, stream) },
-            "block kv pack fp8")
+            "block kv pack")
     }
 
     /// Shared block attention workspace, including all query slices for GQA.
@@ -96,14 +121,16 @@ impl NativeLibrary {
     pub unsafe fn block_dspark_attention(&self, q: P, k_block: P, v_block: P, k_context: P, v_context: P,
         slots: P, lengths: P, ends: P, out: M, workspace: M, sequences: usize, block: usize, heads: usize,
         kv_heads: usize, capacity: usize, max_keys: usize, window: usize, causal: bool, head_dim: usize, scale: f32,
-        fp8_kv: bool, stream: M) -> Result<()> {
+        layout: GqaPlaneKvLayout, stream: M) -> Result<()> {
         type F = unsafe extern "C" fn(P, P, P, P, P, P, P, P, M, M,
             i32, i32, i32, i32, i32, i32, i32, i32, i32, f32, M) -> i32;
-        // SAFETY: the symbol has the native signature above.
-        let symbol: &[u8] = if fp8_kv { b"cuteafd_block_dspark_attention_fp8" } else { b"cuteafd_block_dspark_attention" };
-        // SAFETY: both format-specific symbols have the native signature above.
+        let symbol: &[u8] = match layout {
+            GqaPlaneKvLayout::Bf16 => b"cuteafd_block_dspark_attention",
+            GqaPlaneKvLayout::Fp8 => b"cuteafd_block_dspark_attention_fp8",
+            GqaPlaneKvLayout::I8 => b"cuteafd_block_dspark_attention_i8",
+        };
+        // SAFETY: all format-specific symbols have the native signature above.
         let f = *unsafe { self.lib.get::<F>(symbol) }?;
-        // SAFETY: caller supplies live and correctly sized device buffers.
         // SAFETY: the caller supplies live buffers in the selected record format.
         check(unsafe { f(q, k_block, v_block, k_context, v_context, slots, lengths, ends, out, workspace,
             i(sequences)?, i(block)?, i(heads)?, i(kv_heads)?, i(capacity)?, i(max_keys)?, i(window)?,
@@ -121,12 +148,15 @@ impl NativeLibrary {
         k_context: P, v_context: P, slots: P, lengths: P, ends: P, pages: P,
         out: M, workspace: M, sequences: usize, block: usize, heads: usize,
         kv_heads: usize, capacity: usize, max_keys: usize, window: usize, causal: bool,
-        head_dim: usize, table_width: usize, scale: f32, fp8_kv: bool, stream: M) -> Result<()> {
+        head_dim: usize, table_width: usize, scale: f32, layout: GqaPlaneKvLayout, stream: M) -> Result<()> {
         type F = unsafe extern "C" fn(P, P, P, P, P, P, P, P, P, M, M,
             i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, f32, M) -> i32;
-        let symbol: &[u8] = if fp8_kv { b"cuteafd_block_dspark_attention_paged_fp8" }
-            else { b"cuteafd_block_dspark_attention_paged" };
-        // SAFETY: both format-specific symbols have the native signature above.
+        let symbol: &[u8] = match layout {
+            GqaPlaneKvLayout::Bf16 => b"cuteafd_block_dspark_attention_paged",
+            GqaPlaneKvLayout::Fp8 => b"cuteafd_block_dspark_attention_paged_fp8",
+            GqaPlaneKvLayout::I8 => b"cuteafd_block_dspark_attention_paged_i8",
+        };
+        // SAFETY: all format-specific symbols have the native signature above.
         let f = *unsafe { self.lib.get::<F>(symbol) }?;
         // SAFETY: caller retains all visible pages and workspaces on the owned stream.
         check(unsafe { f(q, k_block, v_block, k_context, v_context, slots, lengths,
@@ -142,11 +172,15 @@ impl NativeLibrary {
     /// Pointers are live device buffers of those shapes; `positions` I64 [rows], `slots` I32 [rows].
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn glmf_dspark_qk_rope(&self, qkv: P, q_norm: P, k_norm: P, positions: P, slots: P, q_out: M,
-        k_out: M, v_out: M, rows: usize, heads: usize, kv_heads: usize, theta: f32, eps: f32, fp8_kv: bool, stream: M)
+        k_out: M, v_out: M, rows: usize, heads: usize, kv_heads: usize, theta: f32, eps: f32, layout: GqaPlaneKvLayout, stream: M)
         -> Result<()> {
         type F = unsafe extern "C" fn(P, P, P, P, P, M, M, M, i32, i32, i32, f32, f32, M) -> i32;
-        let symbol: &[u8] = if fp8_kv { b"cuteafd_glmf_dspark_qk_rope_fp8" } else { b"cuteafd_glmf_dspark_qk_rope" };
-        // SAFETY: both format-specific symbols have the native signature above.
+        let symbol: &[u8] = match layout {
+            GqaPlaneKvLayout::Bf16 => b"cuteafd_glmf_dspark_qk_rope",
+            GqaPlaneKvLayout::Fp8 => b"cuteafd_glmf_dspark_qk_rope_fp8",
+            GqaPlaneKvLayout::I8 => b"cuteafd_glmf_dspark_qk_rope_i8",
+        };
+        // SAFETY: all format-specific symbols have the native signature above.
         let f = *unsafe { self.lib.get::<F>(symbol) }?;
         check(unsafe {
             f(qkv, q_norm, k_norm, positions, slots, q_out, k_out, v_out, i(rows)?, i(heads)?, i(kv_heads)?, theta,
@@ -169,10 +203,14 @@ impl NativeLibrary {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn glmf_dspark_attention(&self, q: P, k_block: P, v_block: P, k_ring: P, v_ring: P, seq_slots: P,
         ctx_lengths: P, ctx_ends: P, out: M, workspace: M, sequences: usize, block_rows: usize, heads: usize,
-        kv_heads: usize, ring: usize, max_keys: usize, window: usize, causal: bool, scale: f32, fp8_kv: bool, stream: M) -> Result<()> {
+        kv_heads: usize, ring: usize, max_keys: usize, window: usize, causal: bool, scale: f32, layout: GqaPlaneKvLayout, stream: M) -> Result<()> {
         type F = unsafe extern "C" fn(P, P, P, P, P, P, P, P, M, M, i32, i32, i32, i32, i32, i32, i32, i32, f32, M) -> i32;
-        let symbol: &[u8] = if fp8_kv { b"cuteafd_glmf_dspark_attention_fp8" } else { b"cuteafd_glmf_dspark_attention" };
-        // SAFETY: both format-specific symbols have the native signature above.
+        let symbol: &[u8] = match layout {
+            GqaPlaneKvLayout::Bf16 => b"cuteafd_glmf_dspark_attention",
+            GqaPlaneKvLayout::Fp8 => b"cuteafd_glmf_dspark_attention_fp8",
+            GqaPlaneKvLayout::I8 => b"cuteafd_glmf_dspark_attention_i8",
+        };
+        // SAFETY: all format-specific symbols have the native signature above.
         let f = *unsafe { self.lib.get::<F>(symbol) }?;
         check(unsafe {
             f(q, k_block, v_block, k_ring, v_ring, seq_slots, ctx_lengths, ctx_ends, out, workspace, i(sequences)?,

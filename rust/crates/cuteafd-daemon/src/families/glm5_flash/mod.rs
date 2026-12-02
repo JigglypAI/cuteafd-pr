@@ -70,7 +70,7 @@ pub(crate) struct EngineArgs {
     #[arg(long, value_enum)]
     pub prefill_packing: Option<crate::shared::prefill_packing::PackingMode>,
     /// `DRAFT_KV_CACHE`: shared GQA drafter-ring storage (independent of weight precision).
-    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
+    #[arg(long, default_value = "fp8", value_parser = cuteafd_core::GqaPlaneKvLayout::parse_float_draft)]
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     /// `MLA_KV_CACHE`: the target's latent KV records.
     #[arg(long, default_value = "fp8")]

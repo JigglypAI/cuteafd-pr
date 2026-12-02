@@ -51,6 +51,9 @@ __global__ void partial_kernel(const bf16* q, const bf16* k_block, const bf16* v
   const int local = t / 4, sub = t % 4, query = slice * queries_per_slice + local;
   const int group = heads / kv_heads, queries = group * block_rows;
   const int ctx = lengths[sequence], end = ends[sequence], slot = slots[sequence];
+  if constexpr (format == RingFormat::I8) {
+    if (queries <= scalar_queries && ctx <= scalar_context) return;
+  }
   // Partition each sequence from its own key length and the device capacity,
   // independent of batch size and other sequences' lengths, so every request's
   // WMMA/softmax reduction order is bitwise invariant across batch compositions.
@@ -211,6 +214,9 @@ __global__ void scalar_partial_kernel(const bf16* q, const bf16* k_block, const 
   const int group = heads / kv_heads, query = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int row = query / group, head = kvh * group + query % group;
   const int ctx = lengths[sequence], end = ends[sequence], slot = slots[sequence];
+  if constexpr (format == RingFormat::I8) {
+    if (ctx > scalar_context) return;
+  }
   constexpr bool original_layout = dim == 64 && !windowed && !has_sink;
   constexpr int partial_rows = original_layout ? queries_per_slice : scalar_queries;
   const int total = original_layout ? ctx + block_rows : min(ctx + block_rows, max_keys);
@@ -304,11 +310,18 @@ __global__ void scalar_partial_kernel(const bf16* q, const bf16* k_block, const 
   }
 }
 
-template <int dim, int query_rows = queries_per_slice, bool has_sink = true, bool sliced = true>
+template <int dim, int query_rows = queries_per_slice, bool has_sink = true, bool sliced = true, bool filter_context = false>
 __global__ void merge_kernel(const float* partial_o, const float* partial_ml, const bf16* sinks,
-    bf16* out, int heads, int kv_heads, int block_rows, int slices, int partitions) {
+    bf16* out, int heads, int kv_heads, int block_rows, int slices, int partitions,
+    const int32_t* lengths = nullptr) {
   const int query = blockIdx.x, kvh = blockIdx.y, sequence = blockIdx.z, d = threadIdx.x;
   const int group = heads / kv_heads, row = query / group, head = kvh * group + query % group;
+  if constexpr (filter_context) {
+    // Scalar and WMMA launches reuse scratch, in stream order. Each merge
+    // publishes only the rows its corresponding partial kernel computed.
+    const bool short_sequence = group * block_rows <= scalar_queries && lengths[sequence] <= scalar_context;
+    if (short_sequence == sliced) return;
+  }
   const int slice = sliced ? query / query_rows : 0, local = sliced ? query % query_rows : query;
   const uint64_t base = sliced
       ? ((uint64_t(sequence) * kv_heads + kvh) * slices + slice) * partitions
@@ -336,7 +349,7 @@ int dispatch_wmma(const void* q, const void* k_block, const void* v_block, const
     int max_keys, int window, bool causal, int slices, int sms, float scale, cudaStream_t stream, const int32_t* pages, int table_width) {
   const int max_partitions = (2 * sms + kv_heads * slices - 1) / (kv_heads * slices);
   int partitions = partition_capacity(kv_heads, slices, max_keys, sms);
-  if (sequences == 1) {
+  if (format != RingFormat::I8 && sequences == 1) {
     const int tiles = (max_keys + tile_keys - 1) / tile_keys;
     const int wanted = std::min(tiles, max_partitions);
     const int tpp = wanted > 0 ? (tiles + wanted - 1) / wanted : 1;
@@ -352,8 +365,9 @@ int dispatch_wmma(const void* q, const void* k_block, const void* v_block, const
   auto status = cudaGetLastError();
   if (status != cudaSuccess) return status;
   const int queries = heads / kv_heads * block_rows;
-  merge_kernel<dim><<<dim3(queries, kv_heads, sequences), dim, 0, stream>>>(partial_o, partial_ml,
-      static_cast<const bf16*>(sinks), static_cast<bf16*>(out), heads, kv_heads, block_rows, slices, partitions);
+  merge_kernel<dim, queries_per_slice, true, true, format == RingFormat::I8><<<dim3(queries, kv_heads, sequences), dim, 0, stream>>>(partial_o, partial_ml,
+      static_cast<const bf16*>(sinks), static_cast<bf16*>(out), heads, kv_heads, block_rows, slices, partitions,
+      static_cast<const int32_t*>(lengths));
   return cudaGetLastError();
 }
 template <int dim, bool windowed, bool has_sink, RingFormat format, bool paged>
@@ -373,9 +387,9 @@ int dispatch_scalar(const void* q, const void* k_block, const void* v_block, con
       heads, kv_heads, block_rows, ring, chunks, max_keys, window, causal, scale);
   auto status = cudaGetLastError();
   if (status != cudaSuccess) return status;
-  merge_kernel<dim, partial_rows, has_sink, false><<<dim3(queries, kv_heads, sequences), dim, 0, stream>>>(
+  merge_kernel<dim, partial_rows, has_sink, false, format == RingFormat::I8><<<dim3(queries, kv_heads, sequences), dim, 0, stream>>>(
       partial_o, partial_ml, static_cast<const bf16*>(sinks), static_cast<bf16*>(out),
-      heads, kv_heads, block_rows, 1, chunks);
+      heads, kv_heads, block_rows, 1, chunks, static_cast<const int32_t*>(lengths));
   return cudaGetLastError();
 }
 
@@ -386,11 +400,17 @@ int route(const void* q, const void* k_block, const void* v_block, const void* k
     int max_keys, int window, bool causal, int slices, int sms, float scale, cudaStream_t stream, const int32_t* pages, int table_width) {
   const int queries = heads / kv_heads * block_rows;
   // max_keys includes the new block; the boundary is resident context only.
-  if (queries <= scalar_queries && max_keys - block_rows <= scalar_context) {
+  if (queries <= scalar_queries &&
+      (format == RingFormat::I8 || max_keys - block_rows <= scalar_context)) {
+    // I8 routes each sequence by its own context length. A large batch bound
+    // can cover both sides of the threshold; the device masks the two passes.
+    const int scalar_max_keys = std::min(max_keys, scalar_context + block_rows);
 #define SCALAR(W, S) dispatch_scalar<dim, W, S, format, paged>(q, k_block, v_block, k_ring, v_ring, slots, lengths, ends, \
-    sinks, out, scratch, sequences, block_rows, heads, kv_heads, ring, max_keys, window, causal, scale, stream, pages, table_width)
-    if (window > 0) return sinks ? SCALAR(true, true) : SCALAR(true, false);
-    return sinks ? SCALAR(false, true) : SCALAR(false, false);
+    sinks, out, scratch, sequences, block_rows, heads, kv_heads, ring, scalar_max_keys, window, causal, scale, stream, pages, table_width)
+    int status;
+    if (window > 0) status = sinks ? SCALAR(true, true) : SCALAR(true, false);
+    else status = sinks ? SCALAR(false, true) : SCALAR(false, false);
+    if (status || max_keys == scalar_max_keys) return status;
 #undef SCALAR
   }
   return dispatch_wmma<dim, format, paged>(q, k_block, v_block, k_ring, v_ring, slots, lengths, ends, sinks,
@@ -427,6 +447,8 @@ int launch(const void* q, const void* k_block, const void* v_block, const void* 
     slices, sms, scale, stream, pages, table_width)
   if (pages) {
     if (table_width < (max_keys - block_rows + 63) / 64 || window != 0) return cudaErrorInvalidValue;
+    if (format == RingFormat::I8 && head_dim == 128) return ROUTE(128, RingFormat::I8, true);
+    if (format == RingFormat::I8 && head_dim == 64) return ROUTE(64, RingFormat::I8, true);
     if (format == RingFormat::Fp8 && head_dim == 128) return ROUTE(128, RingFormat::Fp8, true);
     if (format == RingFormat::Fp8 && head_dim == 64) return ROUTE(64, RingFormat::Fp8, true);
     if (format == RingFormat::Bf16 && head_dim == 128) return ROUTE(128, RingFormat::Bf16, true);

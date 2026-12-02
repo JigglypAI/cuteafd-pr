@@ -895,7 +895,7 @@ mod draft_prefix_tests {
     fn tp2_draft_prefix_counts_rank_local_padding_and_one_floor() {
         use cuteafd_core::GqaPlaneKvLayout;
         let config = serde_json::json!({"num_hidden_layers": 5, "num_key_value_heads": 2, "head_dim": 128});
-        for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
+        for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::I8] {
             let local = crate::families::mimo_v2::draft_representation::mimo_draft_mark_bytes(
                 5, 1, 128, format.into()).unwrap();
             let aggregate = (local - 8) * 2 + 8;
@@ -904,7 +904,7 @@ mod draft_prefix_tests {
             let whole = mimo_draft_prefix_bytes(&config, 1, 18, format).unwrap().0;
             match format {
                 GqaPlaneKvLayout::Bf16 => assert_eq!(aggregate, whole),
-                GqaPlaneKvLayout::Fp8 => assert!(aggregate > whole),
+                GqaPlaneKvLayout::Fp8 | GqaPlaneKvLayout::I8 => assert!(aggregate > whole),
             }
             assert!(mimo_draft_prefix_bytes_tp(&config, u64::MAX, 18, format.into(), 2).is_err());
         }

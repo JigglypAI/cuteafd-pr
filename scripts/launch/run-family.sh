@@ -1596,10 +1596,12 @@ if ((p3_candidate)); then
   mkdir -p "$kv_check_dir"
   kv_check_config="$(mktemp "$kv_check_dir/${p3_check_phase}-kv-check-XXXXXX.config")"
   printf '%s\n' "${p3_check_settings[@]}" >"$kv_check_config"
+  p3_check_speculator=off
+  if [[ "$family" == qwen3_5 && "$(get SPECULATOR)" == mtp ]]; then p3_check_speculator=mtp; fi
   kv_check_rc=0
   docker run --rm --network none -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" \
     -v "$kv_check_config:/run/cuteafd-${p3_check_phase}-kv-check.config:ro" "$coordinator_image" cuteafd plan "$snapshot" \
-    --checkpoint-model-id "$model" --resolve-settings-only --speculator off --config /run/cuteafd-${p3_check_phase}-kv-check.config \
+    --checkpoint-model-id "$model" --resolve-settings-only --speculator "$p3_check_speculator" --config /run/cuteafd-${p3_check_phase}-kv-check.config \
     >/dev/null || kv_check_rc=$?
   rm -f "$kv_check_config"
   ((kv_check_rc == 0)) || release_die "$p3_check_label KV cache selection refused by the plan above; nothing was stopped"

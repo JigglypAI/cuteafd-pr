@@ -652,6 +652,11 @@ impl BlockDsparkConfig {
         if slots == 0 || context == 0 || target_tokens == 0
             || context.checked_add(self.block).is_none_or(|n| n > i32::MAX as usize)
             || self.window.is_some_and(|window| window != context) { return Err(invalid()); }
+        if kv == cuteafd_core::GqaPlaneKvLayout::I8
+            && (!matches!(self.head_dim, 64 | 128) || !(1..=4096).contains(&self.kv_heads)) {
+            return Err(DsparkConfigError::Unsupported(
+                "integer dSpark planes require 64- or 128-wide heads and 1..=4096 KV heads".into()));
+        }
         let pages = target_tokens.div_ceil(64);
         let rows = pages.checked_mul(64).ok_or_else(invalid)?;
         if rows > i32::MAX as usize { return Err(invalid()); }
@@ -1396,16 +1401,23 @@ mod tests {
     fn shared_paged_inventory_is_token_budget_not_slot_context_product() {
         use cuteafd_core::GqaPlaneKvLayout;
         let cfg = BlockDsparkConfig::from_json(&qwen()).unwrap();
-        for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
+        for kv in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::I8] {
             let one = cfg.paged_cache_layout(1, 262144, 8193, kv).unwrap();
             let many = cfg.paged_cache_layout(16, 262144, 8193, kv).unwrap();
             assert_eq!(one.full_bytes, many.full_bytes);
             assert_eq!(one.pages, 129);
+            if kv == GqaPlaneKvLayout::I8 {
+                assert_eq!(one.record_bytes, 2 * 1072);
+            }
             assert_eq!(one.full_bytes, (129 * 64 * 2 * kv.plane_record_bytes(8, 128) * 5) as u64);
             assert_eq!(many.page_table_bytes, 16 * 4096 * 4);
             assert_eq!(many.window_bytes, 0);
             assert!(cfg.paged_cache_layout(16, 262144, 0, kv).is_err());
         }
+        // A malformed checkpoint must fail admission before the K1 whole-group layout is constructed.
+        let mut unsupported = cfg;
+        unsupported.head_dim = 96;
+        assert!(unsupported.paged_cache_layout(1, 8192, 8192, GqaPlaneKvLayout::I8).is_err());
     }
 
     #[test]

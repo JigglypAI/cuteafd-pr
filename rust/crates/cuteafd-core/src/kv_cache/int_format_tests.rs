@@ -374,11 +374,9 @@ fn value_sets_follow_2942() {
 }
 
 #[test]
-fn only_mla_resolves_an_integer_layout() {
-    // Every spelling of the new layouts is refused by every GQA layout kind, except MiMo's
-    // existing s8/g32 `i8` record (`i8`, `i8:i8`), a different layout. MLA resolves its v1
-    // records (`i8`, `i8:bf16`, `i8:i8`, `i4`, `i4:bf16`, `i4:i8`); which family serves them is
-    // that family's own resolution (`MlaKvLayout::glm`, `MlaKvLayout::float`).
+fn each_cache_resolves_its_native_integer_layouts() {
+    // The asymmetric i8 drafter plane and MiMo's signed per-32 record share the
+    // launch spelling. MLA records can additionally select RoPE storage.
     let spellings = MlaIntKvLayout::ALL.map(MlaIntKvLayout::label).into_iter()
         .chain(GqaRowIntKvLayout::ALL.map(GqaRowIntKvLayout::label))
         .chain(DraftIntKvLayout::ALL.map(DraftIntKvLayout::label))
@@ -393,7 +391,8 @@ fn only_mla_resolves_an_integer_layout() {
             assert!(layout.float().is_err(), "{label}");
         }
         assert!(label.parse::<GqaRowKvLayout>().is_err() && serde_json::from_str::<GqaRowKvLayout>(&json).is_err(), "{label}");
-        assert!(label.parse::<GqaPlaneKvLayout>().is_err() && serde_json::from_str::<GqaPlaneKvLayout>(&json).is_err(), "{label}");
+        assert_eq!(label.parse::<GqaPlaneKvLayout>().is_ok(), matches!(label, "i8" | "i8:i8"), "{label}");
+        assert_eq!(serde_json::from_str::<GqaPlaneKvLayout>(&json).is_ok(), label == "i8", "{label}");
         assert!(label.parse::<GqaPagePlaneKvLayout>().is_err(), "{label}");
         assert_eq!(label.parse::<MimoKvLayout>().is_ok(), mimo, "{label}");
         if let Ok(precision) = label.parse::<KvPrecision>() {
@@ -409,15 +408,15 @@ fn only_mla_resolves_an_integer_layout() {
         assert_eq!(layout.nope_record_bytes(), MlaIntKvLayout::new(int.content, MlaIntRope::NoPe).record_bytes());
     }
     // Every precision a launch value can name, through every GQA resolver a family uses: only
-    // the existing layouts come back, and MiMo is the only GQA cache storing an integer (i8).
+    // the existing layouts come back.
     for precision in KvPrecision::ALL {
         let set = KvFormatSet { mla: Some(MlaKvFormat::content(precision)), gqa: Some(GqaKvFormat::uniform(precision)),
             swa: Some(precision), draft: Some(precision) };
         let integer = matches!(precision, KvPrecision::I8 | KvPrecision::I4);
         assert_eq!(set.mla(MlaKvLayout::Fp8).unwrap().int().is_some(), integer, "{precision}");
         assert_eq!(set.gqa_rows(GqaRowKvLayout::Fp8).is_err(), integer, "{precision}");
-        assert_eq!(set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err(), integer, "{precision}");
-        assert_eq!(crate::kv_cache::parse_single_kv::<GqaPlaneKvLayout>(precision.label()).is_err(), integer, "{precision}");
+        assert_eq!(set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err(), precision == KvPrecision::I4, "{precision}");
+        assert_eq!(crate::kv_cache::parse_single_kv::<GqaPlaneKvLayout>(precision.label()).is_err(), precision == KvPrecision::I4, "{precision}");
         match set.mimo_swa(MimoKvLayout::Fp8) {
             Ok(layout) => assert_eq!(PhysicalKvLayout::format(layout), GqaKvFormat::uniform(precision)),
             Err(_) => assert_eq!(precision, KvPrecision::I4),

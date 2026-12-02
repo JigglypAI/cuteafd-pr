@@ -1081,7 +1081,8 @@ impl MlaDflashConfig {
     /// Every MLA drafter owns records independently of target KV storage.
     pub fn cache_format(&self, draft: cuteafd_core::GqaPlaneKvLayout) -> MlaKvLayout {
         match draft { cuteafd_core::GqaPlaneKvLayout::Bf16 => MlaKvLayout::Bf16,
-            cuteafd_core::GqaPlaneKvLayout::Fp8 => MlaKvLayout::Fp8 }
+            cuteafd_core::GqaPlaneKvLayout::Fp8 => MlaKvLayout::Fp8,
+            cuteafd_core::GqaPlaneKvLayout::I8 => MlaKvLayout::I8 }
     }
 
     /// Drafted tokens per proposal: DFlash2's block holds the anchor (block - 1);

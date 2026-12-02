@@ -95,6 +95,8 @@ pub fn selected_draft_program(name: &str, recurrent: Option<(cuteafd_core::GqaPl
     let Some((format, heads)) = recurrent else { return false; };
     if !name.starts_with("inkling_draft_") { return false; }
     if name.starts_with("inkling_draft_kv_store_") {
+        // The integer writer consumes the same BF16 projections directly in the native library.
+        if format == cuteafd_core::GqaPlaneKvLayout::I8 { return false; }
         return Op::Store { kv_heads: heads, fp8: format == cuteafd_core::GqaPlaneKvLayout::Fp8 }
             .name().is_ok_and(|selected| name == selected);
     }
@@ -176,12 +178,12 @@ mod program_selection_tests {
     #[test]
     fn recurrent_inventory_cannot_load_a_second_record_or_wrong_head_partition() {
         for heads in [4, 8] {
-            for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8] {
+            for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::I8] {
                 let keep = |name: &str| selected_draft_program(name, Some((format, heads)));
                 for candidate_heads in [4, 8] {
                     for candidate in ["bf16", "fp8", "i8", "i4"] {
                         let name = format!("inkling_draft_kv_store_k{candidate_heads}_{candidate}");
-                        assert_eq!(keep(&name), heads == candidate_heads && candidate == format.to_string());
+                        assert_eq!(keep(&name), format != GqaPlaneKvLayout::I8 && heads == candidate_heads && candidate == format.to_string());
                     }
                 }
                 assert!(keep("inkling_draft_recurrent_gate"));

@@ -143,21 +143,21 @@ def test_draft_attention_uses_one_shared_kernel_and_the_checked_timing_helper():
     shared = (native / 'shared/cuda/draft_attention.cu').read_text()
     assert 'constexpr int scalar_queries = 16;' in shared
     assert 'constexpr int scalar_context = 1024;' in shared
-    assert 'queries <= scalar_queries && max_keys - block_rows <= scalar_context' in shared
+    assert 'format == RingFormat::I8 || max_keys - block_rows <= scalar_context' in shared
+    assert 'if (queries <= scalar_queries && ctx <= scalar_context) return;' in shared
+    assert 'if (ctx > scalar_context) return;' in shared
     assert 'scalar_partial_kernel<dim, windowed, has_sink, format, paged>' in shared
     assert 'dispatch_wmma<dim, format, paged>' in shared
     assert 'template <int dim, bool windowed, bool has_sink, RingFormat format, bool paged>' in shared
     for dim in (64, 128):
-        for ring_format in ('Bf16', 'Fp8'):
+        for ring_format in ('Bf16', 'Fp8', 'I8'):
             for paged in ('false', 'true'):
                 assert f'return ROUTE({dim}, RingFormat::{ring_format}, {paged});' in shared
-        assert f'return ROUTE({dim}, RingFormat::I8, false);' in shared
-        assert f'return ROUTE({dim}, RingFormat::I8, true);' not in shared
     assert '#define ROUTE(D, F, P) route<D, F, P>(' in shared
     assert 'original_layout = dim == 64 && !windowed && !has_sink' in shared
     assert 'original_layout ? queries_per_slice : scalar_queries' in shared
     assert 'original_layout ? ctx + block_rows : min(ctx + block_rows, max_keys)' in shared
-    assert 'merge_kernel<dim, partial_rows, has_sink, false>' in shared
+    assert 'merge_kernel<dim, partial_rows, has_sink, false, format == RingFormat::I8>' in shared
     assert 'local = sliced ? query % query_rows : query' in shared
     assert 'head_dim == 64 ? queries_per_slice : scalar_queries' in shared
     assert 'query_rows == 16' not in shared and 'bool direct' not in shared
