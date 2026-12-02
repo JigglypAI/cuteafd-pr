@@ -299,6 +299,9 @@ pub(crate) enum Commands {
     /// Serve Inkling through the shared scheduler on one RTX and Spark experts.
     #[command(hide = true)]
     ServeInkling2(crate::families::inkling2::serve::ServeArgs),
+    /// Private ERNIE eager qualification; public family remains Planned.
+    #[command(hide = true, name = "serve-ernie55f")]
+    ServeErnie55f(crate::families::ernie55_flash::serve::ServeArgs),
     /// Serve Inkling 2 Mini TP1 locally on one RTX through the shared scheduler.
     #[command(hide = true)]
     ServeInkling2Mini(crate::families::inkling2_mini::serve::ServeArgs),

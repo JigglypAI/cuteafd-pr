@@ -204,6 +204,8 @@ fn placement_executor(family: &str) -> std::result::Result<cuteafd_loader::place
 
 /// Serve commands and their family ids.
 fn family_of(command: &str) -> Option<&'static str> {
+    // Internal HTTP qualification, not generic family dispatch.
+    if command == "serve-ernie55f" { return Some("ernie55_flash"); }
     crate::commands::family::FAMILIES.iter().find(|(_, serve, _)| *serve == command).map(|(id, _, _)| *id)
 }
 
@@ -226,10 +228,12 @@ pub(crate) fn capture(matches: &ArgMatches, memory: crate::cli::MemoryArgs, grap
 fn reply_settings(context: &mut cuteafd_bench::context::ServerContext,
     formats: cuteafd_core::spark_reply::SparkReplyFormats) -> (String, String) {
     let partial = context.command == "serve-muse";
-    let (prefill, decode) = (formats.prefill(partial).to_string(), formats.decode().to_string());
+    let native_ernie = context.command == "serve-ernie55f";
+    let (prefill, decode) = if native_ernie { ("fp32".to_owned(), "fp32".to_owned()) }
+        else { (formats.prefill(partial).to_string(), formats.decode().to_string()) };
     for (name, value, default) in [
-        ("spark-prefill-reply-format", prefill.clone(), cuteafd_core::spark_reply::SparkReplyFormats::default().prefill(partial).to_string()),
-        ("spark-decode-reply-format", decode.clone(), "bf16".to_owned()),
+        ("spark-prefill-reply-format", prefill.clone(), if native_ernie { "fp32".to_owned() } else { cuteafd_core::spark_reply::SparkReplyFormats::default().prefill(partial).to_string() }),
+        ("spark-decode-reply-format", decode.clone(), if native_ernie { "fp32" } else { "bf16" }.to_owned()),
         ("spark-prefill-reply-format-explicit", formats.prefill.is_some().to_string(), "false".to_owned()),
         ("spark-decode-reply-format-explicit", formats.decode.is_some().to_string(), "false".to_owned()),
     ] {
@@ -333,10 +337,11 @@ fn serve_context(matches: &ArgMatches, memory: Option<crate::cli::MemoryArgs>)
         .unwrap_or_else(|| "auto".into());
     // Reject an unrunnable placement before loading CUDA or starting workers.
     let mode = core_view(family, sub, &requested)?;
-    let executor = placement_executor(family)?;
+    let default = if family == "ernie55_flash" { cuteafd_loader::placement::AttentionPlacement::Layers }
+        else { placement_executor(family)?.attention_default() };
     settings.retain(|setting| setting.name != "attention-placement");
     settings.push(Setting { name: "attention-placement".into(), value: Some(mode.to_string()),
-        default: Some(executor.attention_default().to_string()), source: "resolved".into() });
+        default: Some(default.to_string()), source: "resolved".into() });
     settings.push(Setting { name: "per-layer-timing".into(),
         value: Some(if crate::shared::draft::timing_profile() { "on (perturbing)" } else { "off" }.into()),
         default: None, source: "resolved".into() });
@@ -352,6 +357,7 @@ fn serve_context(matches: &ArgMatches, memory: Option<crate::cli::MemoryArgs>)
 /// are generic serve's `--rtx-gpus 2` or a family's `--split-device`.
 fn core_view(family: &str, sub: &ArgMatches, requested: &str)
     -> Result<cuteafd_loader::placement::AttentionPlacement> {
+    if family == "ernie55_flash" { return crate::families::ernie55_flash::serve::resolve_attention(requested); }
     let requested = cuteafd_loader::placement::attention::parse(requested).map_err(anyhow::Error::msg)?;
     let executor = placement_executor(family)?;
     let peer = sub.try_get_one::<u32>("rtx_gpus").ok().flatten().is_some_and(|&gpus| gpus == 2)
@@ -431,6 +437,20 @@ mod tests {
         let bench = BenchArgs::from_arg_matches(parsed.subcommand().unwrap().1).unwrap();
         assert_eq!(bench.run.panel_config[0].0, "decode_content");
         assert_eq!(bench.run.panel_config[0].1["seed"], 42);
+    }
+
+    #[test]
+    fn ernie_private_bench_context_uses_native_layer_and_fp32_settings() {
+        let argv = ["cuteafd", "serve-ernie55f", "--snapshot", "/target", "--native-lib", "/native",
+            "--split-device", "1", "--gateway", "off"];
+        let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
+        let mut context = serve_context(&matches, None).unwrap().unwrap();
+        assert_eq!(reply_settings(&mut context, Default::default()), ("fp32".into(), "fp32".into()));
+        let find = |name: &str| context.settings.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(find("attention-placement").value.as_deref(), Some("layers"));
+        assert_eq!(find("spark-decode-reply-format").value.as_deref(), Some("fp32"));
+        assert_eq!(find("pool-tokens").source, "unresolved");
+        assert!(!crate::commands::family::FAMILIES.iter().any(|(id, _, _)| *id == "ernie55_flash"));
     }
 
     #[test]

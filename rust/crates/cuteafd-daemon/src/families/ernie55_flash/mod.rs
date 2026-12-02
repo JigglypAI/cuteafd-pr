@@ -35,5 +35,8 @@ pub(crate) mod executor;
 #[allow(dead_code)]
 pub(crate) mod request;
 
+// Hidden direct HTTP qualification only; no public family dispatch.
+pub(crate) mod serve;
+
 #[cfg(test)]
 mod catalog_tests;

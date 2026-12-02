@@ -216,7 +216,7 @@ pub(crate) unsafe fn serve_resident(
     select: crate::shared::token_io::SelectPlacement, initialized: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     unsafe { serve_target(input, request, Topology::Pair(devices), native_library, program_manifest, receive, stats,
-        max_sequences, eos, crate::shared::draft::length::DraftLength::default(), false, decode_share, prefix, loop_abort, select, initialized) }
+        max_sequences, eos, crate::shared::draft::length::DraftLength::default(), false, decode_share, prefix, loop_abort, select, |_| initialized()) }
 }
 
 pub(crate) enum Topology<'p> { Pair([i32; 2]), Spark { coordinator: i32, peers: &'p [std::net::SocketAddr] } }
@@ -253,9 +253,9 @@ pub(crate) unsafe fn serve_target(
     decode_graphs: bool,
     decode_share: crate::shared::prefill_share::DecodeShareArgs,
     mut prefix: crate::shared::prefix::PrefixArgs, loop_abort: crate::shared::loop_abort::LoopAbortConfig,
-    select: crate::shared::token_io::SelectPlacement, initialized: impl FnOnce() -> Result<()>,
+    select: crate::shared::token_io::SelectPlacement, initialized: impl FnOnce(&fit::Fit) -> Result<()>,
 ) -> Result<()> {
-    use crate::shared::qwen::{Encoder, scheduler};
+    use crate::shared::qwen::{Encoder, scheduler::{self, Backend}};
     use cuteafd_engine::media::{EmbeddingCache, MediaAdmission};
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let request = prepare_eager_request(&cfg, request, max_sequences, &mut prefix, select, decode_graphs)?;
@@ -268,12 +268,20 @@ pub(crate) unsafe fn serve_target(
     }
     // SAFETY: the caller supplies trusted artifacts. The blocking scheduler
     // releases the selector and all request placements before pair teardown.
+    let physical = match &topology { Topology::Pair(devices) => devices.to_vec(),
+        Topology::Spark { coordinator, .. } => vec![*coordinator] };
     let run = |engine: &super::backend::TargetBackend<'_, '_, '_>| {
         let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, max_sequences);
         let draft = if request.drafter { scheduler::Drafts::Neural { depth: cfg.dspark_block } } else { scheduler::Drafts::None };
         scheduler::schedule(engine, &input.checkpoint().snapshot, receive, stats, max_sequences,
             draft, draft_length, eos, decode_share, &prefix,
-            loop_abort, select, &mut media, None, initialized)
+            loop_abort, select, &mut media, None, || {
+                engine.require_live()?;
+                prefix.reserve.config(engine.geometry().max_context)?;
+                RuntimeInventory::measure(engine.library(), &physical, InventoryPhase::PostLoad, |_| Ok(()))?
+                    .record("ernie55-private-eager-loaded", &[]);
+                initialized(engine.admitted_fit())
+            })
     };
     match topology {
         Topology::Pair(devices) => unsafe { with_resident_backend(input, &request, devices, native_library, program_manifest, run) },

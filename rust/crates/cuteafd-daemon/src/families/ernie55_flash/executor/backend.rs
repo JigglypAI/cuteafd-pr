@@ -78,6 +78,7 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
     pub(crate) fn for_spark(spark: &'e mut super::spark::SparkExecutor<'w,'a>, fit: &'e Fit) -> Self {
         Self::from_target(Target::Spark(spark),fit)
     }
+    pub(crate) fn admitted_fit(&self) -> &Fit { self.fit }
     fn from_target(target: Target<'e,'w,'a>, fit: &'e Fit) -> Self {
         let library = target.ranks()[0].stream.device.library;
         Self {
@@ -155,6 +156,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             prefill_rows: limits.rows,
         }
     }
+    fn message_starts(&self) -> &[&str] { &["<|ernie:im_start|>"] }
     fn library(&self) -> &'a NativeLibrary {
         self.library
     }

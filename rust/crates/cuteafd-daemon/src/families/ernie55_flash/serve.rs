@@ -1,0 +1,319 @@
+//! Private eager HTTP qualification through the ordinary shared scheduler.
+//! The public family registry remains Planned until the physical gates pass.
+use super::executor::startup::{self, Topology};
+use crate::shared::{prefix::{PrefixArgs, Toggle}, token_io::{EmbedPlacement, SelectPlacement, TokenIoArgs}};
+use anyhow::{Context, Result, ensure};
+use cuteafd_loader::{
+    families::ernie55_flash::{Ernie55FlashConfig, fit, kv::KvFormats},
+    placement::AttentionPlacement,
+    plan::{PlanInput, layout::LayoutOptions},
+    serving_capacity::prefill_waves::{PrefillOverrides, PrefillPlan, prefill_shape},
+};
+use std::{net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}};
+
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct ServeArgs {
+    #[command(flatten)] pub attention: crate::cli::CoreViewArgs,
+    #[arg(long)] pub snapshot: PathBuf,
+    #[arg(long, env="CUTEAFD_NATIVE_LIB")] pub native_lib: PathBuf,
+    #[arg(long, default_value="/opt/cuteafd/share/PROGRAMS.json")] pub manifest: PathBuf,
+    #[arg(long, default_value_t=0)] pub device: i32,
+    #[arg(long)] pub split_device: Option<i32>,
+    #[arg(long, value_delimiter=',')] pub peers: Vec<SocketAddr>,
+    #[arg(long, default_value="auto", env="CUTEAFD_ATTENTION_PLACEMENT")] pub attention_placement: String,
+    #[arg(long)] pub pool_tokens: Option<u64>,
+    #[arg(long="max-context-tokens", value_parser=crate::shared::context::parse_tokens::<usize>)] pub max_context: Option<usize>,
+    #[arg(long, default_value="auto")] pub rtx_expert_layers: cuteafd_loader::placement::OnboardSetting,
+    #[arg(long, default_value_t=16)] pub max_sequences: usize,
+    #[arg(long, default_value_t=cuteafd_loader::plan::decode_rows::DecodeRowsSetting::AUTO)] pub decode_rows: cuteafd_loader::plan::decode_rows::DecodeRowsSetting,
+    #[arg(long)] pub prefill_rows: Option<usize>,
+    #[arg(long)] pub prefill_waves: Option<u8>,
+    #[arg(long)] pub prefill_span_rows: Option<usize>,
+    #[arg(long, value_enum, default_value="unrestricted")] pub prefill_packing: crate::shared::prefill_packing::PackingMode,
+    #[arg(long, default_value="fp8")] pub mla_kv_cache: cuteafd_core::MlaKvFormat,
+    #[arg(long, default_value="fp8")] pub draft_kv_cache: cuteafd_core::KvPrecision,
+    #[arg(long, default_value_t=true, action=clap::ArgAction::Set, num_args=0..=1,default_missing_value="true")] pub dspark: bool,
+    #[arg(long, default_value_t=false, action=clap::ArgAction::Set)] pub decode_graphs: bool,
+    #[arg(long, default_value="127.0.0.1:8000")] pub listen: SocketAddr,
+    #[arg(long)] pub model_id: Option<String>,
+    #[command(flatten)] pub prefix: PrefixArgs,
+    #[command(flatten)] pub draft_length: crate::shared::draft::length::DraftLength,
+    #[command(flatten)] pub decode_share: crate::shared::prefill_share::DecodeShareArgs,
+    #[command(flatten)] pub loop_abort: crate::shared::loop_abort::LoopAbortArgs,
+    #[command(flatten)] pub token_io: TokenIoArgs,
+    #[command(flatten)] pub api: crate::shared::api::ApiArgs,
+}
+
+pub(crate) fn resolve_attention(requested: &str) -> Result<AttentionPlacement> {
+    let mode = cuteafd_loader::placement::attention::parse(requested).map_err(anyhow::Error::msg)?;
+    ensure!(matches!(mode, None | Some(AttentionPlacement::Layers)),
+        "ERNIE MLA-DSA is owned per layer; use ATTENTION_PLACEMENT=auto or layers");
+    Ok(AttentionPlacement::Layers)
+}
+
+impl ServeArgs {
+    fn devices(&self) -> Vec<i32> { std::iter::once(self.device).chain(self.split_device).collect() }
+
+    fn validate(&self) -> Result<KvFormats> {
+        let devices = self.devices();
+        ensure!(fit::private_serving_topology(devices.len(), self.peers.len()),
+            "ERNIE private serving requires 1 RTX + 2 Sparks or 2 RTX + 0 Sparks");
+        ensure!(devices.iter().all(|&id| id >= 0) && (devices.len() == 1 || devices[0] != devices[1])
+            && (self.peers.is_empty() || self.peers[0] != self.peers[1]), "ERNIE duplicate or invalid physical rank");
+        ensure!(self.listen.ip().is_loopback(), "ERNIE private qualification binds loopback only");
+        ensure!(self.api.gateway == "off", "ERNIE private text qualification requires --gateway off");
+        self.prefill_packing.require_unrestricted("ERNIE")?;
+        ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu && self.token_io.token_select == SelectPlacement::Device,
+            "ERNIE requires GPU embedding and device token selection");
+        ensure!(!self.decode_graphs && !self.prefix.host_cache_bytes.enabled() && self.prefix.prefix_partial == Toggle::Off,
+            "ERNIE private eager qualification requires decode-graphs=false, host-cache-bytes=0, exact prefix");
+        ensure!(self.draft_length.draft_context_window == 0, "ERNIE dSpark uses its native context ring");
+        resolve_attention(&self.attention_placement)?;
+        cuteafd_core::concurrency::validate("ernie55_flash", self.max_sequences as u64)?;
+        let formats = KvFormats::resolve(&cuteafd_core::KvFormatSet { mla: Some(self.mla_kv_cache),
+            draft: Some(self.draft_kv_cache), ..Default::default() })?;
+        // The present pin only physically qualifies FP8. #194 replaces this
+        // guard when its matched program roles and admission land.
+        ensure!(formats == KvFormats::DEFAULT, "ERNIE private serving on this pin requires FP8 KV");
+        Ok(formats)
+    }
+
+    fn request(&self, cfg: &Ernie55FlashConfig, gpu_bytes: Vec<u64>, spark_bytes: Vec<u64>,
+        reply_formats: cuteafd_core::spark_reply::SparkReplyFormats) -> Result<(fit::FitRequest, PrefillPlan)> {
+        let formats = self.validate()?;
+        ensure!(gpu_bytes.len() == self.devices().len() && spark_bytes.len() == self.peers.len(),
+            "ERNIE physical rank budget count differs from launch");
+        ensure!(!self.dspark || cfg.dspark_stages() > 0, "ERNIE checkpoint has no bundled dSpark");
+        let prefill = prefill_shape(self.peers.len(), fit::serving_prefill_limits(self.dspark),
+            PrefillOverrides { unit_rows: self.prefill_rows.map(|n| n as u64),
+                waves: self.prefill_waves.map(u64::from), span_rows: self.prefill_span_rows.map(|n| n as u64),
+                reserve_rows: None })?;
+        let decode_rows = cuteafd_loader::plan::decode_rows::resolve(
+            &cuteafd_loader::plan::families::ernie55_flash::ERNIE55_FLASH,
+            cuteafd_loader::plan::decode_rows::DecodeRowsRequest {
+                requested: self.decode_rows.as_option(), concurrency: self.max_sequences as u64,
+                decode_lanes: 1, rtx_gpus: gpu_bytes.len(),
+                draft_length: self.draft_length.draft_length.map(|n| n as u32),
+            })?;
+        let mut prefix = self.prefix.clone();
+        prefix.resolve_entries(self.max_sequences);
+        let layout = LayoutOptions { rtx_bytes: gpu_bytes, spark_rank_bytes: spark_bytes,
+            spark_bytes: 0, spark_reply_formats: reply_formats, host_cache_bytes: Some(0),
+            native_mtp_layers: if self.dspark { cfg.dspark_stages() } else { 0 },
+            decode_graphs: self.decode_graphs, concurrency: self.max_sequences as u64,
+            mimo_prefix_entries: prefix.prefix_cache_entries as u64,
+            mimo_prefix_mark_bytes: (prefix.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
+            context_tokens: self.max_context.unwrap_or(0) as u64, pool_tokens: self.pool_tokens,
+            onboard: Some(self.rtx_expert_layers), ..Default::default() };
+        Ok((fit::eager_request_from_layout(cfg, &layout, self.peers.len(), decode_rows, prefill, formats)?, prefill))
+    }
+}
+
+fn device_budgets(args: &ServeArgs) -> Result<Vec<u64>> {
+    // Only device metadata, not allocation or weight/module preload. The
+    // allocating fit performs the actual context/module census in startup.
+    // SAFETY: private launch supplies the sealed native role.
+    let lib = unsafe { cuteafd_ffi::NativeLibrary::load_for_experts(&args.native_lib, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? };
+    let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+    args.devices().into_iter().map(|device|
+        Ok(policy.gpu_cap_bytes(lib.cuda_device_info(device)?.total_memory_bytes))).collect()
+}
+
+pub(crate) async fn run(args: ServeArgs) -> Result<()> {
+    use cuteafd_api::openai::{ModelEncoding, ModelProfile, NativeRequest, chat::ernie55_flash::ErnieEncoding};
+    args.validate()?;
+    let view = args.attention.selected_view.clone().map(Ok).unwrap_or_else(|| args.attention.select(&args.snapshot))?;
+    args.attention.validate_view(&view)?;
+    crate::cli::publish_core_view(&view);
+    let encoding = ModelEncoding::Ernie55Flash(Arc::new(ErnieEncoding::from_snapshot(&args.snapshot)?));
+    let eos = encoding.eos_token_ids();
+    let model = args.model_id.clone().or_else(|| cuteafd_api::openai::snapshot_model_id(&args.snapshot))
+        .context("ERNIE snapshot without HF identity requires --model-id")?;
+    let api = args.api.load()?;
+    let profile = ModelProfile::new(model, encoding);
+    let (queue, mut receive) = tokio::sync::mpsc::channel::<NativeRequest>(
+        cuteafd_core::concurrency::queue_depth(args.max_sequences as u64) as usize);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let worker_stats = stats.clone();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<usize>>();
+    let worker_args = args.clone();
+    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut ready = Some(ready_tx);
+        let result = (|| {
+            let input = PlanInput::open_view(&view)?;
+            let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+            cuteafd_bench::context::set_family("ernie55_flash");
+            cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::ERNIE55_FLASH)
+                .map_err(|previous| anyhow::anyhow!("ERNIE process geometry already fixed to {previous:?}"))?;
+            let gpu_bytes = device_budgets(&worker_args)?;
+            let spark_bytes = if worker_args.peers.is_empty() { Vec::new() } else {
+                use cuteafd_loader::serving_capacity::spark_memory;
+                let measured = spark_memory::live_bytes(worker_args.peers.len())?
+                    .context("ERNIE private min requires current --spark-memory-samples in peer order")?;
+                let cap = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap;
+                ensure!(cap.is_none_or(|cap| measured.iter().all(|&bytes| bytes >= cap)),
+                    "ERNIE Spark cap exceeds measured rank capacity");
+                spark_memory::runtime_bytes(&worker_args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?
+            };
+            let (request, prefill) = worker_args.request(&cfg, gpu_bytes, spark_bytes,
+                cuteafd_core::spark_reply::requested())?;
+            let topology = match worker_args.split_device {
+                Some(split) => Topology::Pair([worker_args.device, split]),
+                None => Topology::Spark { coordinator: worker_args.device, peers: &worker_args.peers },
+            };
+            let context = request.pool.context;
+            let rows = request.decode_rows;
+            let formats = request.formats;
+            let rank_devices = worker_args.devices();
+            // SAFETY: private launcher supplies matching native artifacts, the
+            // scheduler borrows allocating fit/owners and drains before release.
+            unsafe { startup::serve_target(&input, request, topology, &worker_args.native_lib,
+                &worker_args.manifest, &mut receive, &worker_stats, worker_args.max_sequences,
+                eos, worker_args.draft_length, worker_args.decode_graphs, worker_args.decode_share,
+                worker_args.prefix.clone(), worker_args.loop_abort.config(), worker_args.token_io.token_select, |fit| {
+                    let served = usize::try_from(context.served(fit.pool_tokens))?;
+                    worker_args.prefix.reserve.config(served)?;
+                    let layout = &fit.target_ranks;
+                    ensure!(!layout.is_empty() && layout.iter().all(|rank| rank.context >= served),
+                        "ERNIE allocating context shorter than served context");
+                    let mut prefix = worker_args.prefix.clone();
+                    prefix.resolve_entries(worker_args.max_sequences);
+                    use cuteafd_bench::context::ResolvedSettings;
+                    ResolvedSettings::prefill(prefill).value("decode-rows", rows)
+                        .value("max-context-tokens", served).value("pool-tokens", fit.pool_tokens)
+                        .value("rtx-expert-layers", fit.onboarded).value("prefix-cache-entries", prefix.prefix_cache_entries)
+                        .value("mla-kv-cache", formats.mla.label()).value("draft-kv-cache", formats.draft.label())
+                        .value("max-sequences", worker_args.max_sequences).publish();
+                    publish_drafter(fit, &rank_devices)?;
+                    let draft_mode = if fit.draft_ranks.is_empty() { "no speculation".into() }
+                        else { worker_args.draft_length.label(cfg.dspark_block) };
+                    cuteafd_bench::context::set_resolved("draft-mode", &draft_mode);
+                    tracing::info!(fit = %serde_json::to_string(&fit.devices)?, pool_tokens = fit.pool_tokens,
+                        onboarded = fit.onboarded, "ERNIE private eager allocating fit");
+                    let _ = ready.take().context("ERNIE duplicate readiness")?.send(Ok(served));
+                    Ok(())
+                }) }
+        })();
+        crate::shared::serve::forward_initialization(result, ready.is_some(), "ERNIE initialization failed", |error|
+            ready.take().expect("pending readiness").send(Err(error)).map_err(|result| match result {
+                Err(error) => error, Ok(_) => unreachable!("sent error") }))
+    });
+    let context = ready_rx.await.context("ERNIE worker exited before readiness")??;
+    let limits = args.prefix.reserve.limits(context)?;
+    let snapshot = args.snapshot;
+    let hub = crate::shared::console::hub(false, || Ok(crate::shared::console::Layout::new(
+        "ernie55_flash", profile.id.clone(), snapshot.clone())));
+    let router = cuteafd_api::openai::router_for_model(queue, limits, stats,
+        std::time::Duration::from_secs(25), hub.clone(), api.serve(profile, &snapshot)?);
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    cuteafd_bench::ready(&listener);
+    crate::shared::memory_report::log("ready");
+    let mut worker = Some(worker);
+    tokio::select! {
+        served = crate::shared::api::serve_http(listener, api.app(router, hub), "ernie55_flash") => served?,
+        _ = crate::shared::api::watch_scheduler(&mut worker) => unreachable!(),
+    }
+    crate::shared::api::finish_scheduler(&mut worker, "ernie55_flash").await?;
+    Ok(())
+}
+
+fn publish_drafter(fit: &fit::Fit, devices: &[i32]) -> Result<()> {
+    use cuteafd_bench::report::{DrafterKind, DrafterLayout, DrafterPlacement, DrafterRank};
+    if fit.draft_ranks.is_empty() {
+        cuteafd_bench::context::set_drafter(DrafterLayout::NONE);
+        return Ok(());
+    }
+    ensure!(fit.draft_ranks.len() == devices.len(), "ERNIE draft report rank count");
+    let ranks = devices.iter().copied().map(DrafterRank::CudaRank).collect::<Vec<_>>();
+    // Same named drafter allocation items as the allocating fit, with no guessed bytes.
+    let arena_bytes = fit.devices.iter().take(devices.len()).map(|device|
+        device.items.iter().filter(|item| item.category == cuteafd_core::memory_layout::Category::Drafter)
+            .map(|item| item.bytes).sum()).collect();
+    cuteafd_bench::context::set_drafter(DrafterLayout { kind: DrafterKind::Dspark, lead: ranks.first().copied(),
+        placement: Some(if ranks.len() == 1 { DrafterPlacement::Whole } else { DrafterPlacement::Split }),
+        ranks, arena_bytes, gpu_uuids: Default::default() });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use cuteafd_loader::{plan::{Family, family::RuntimeStatus, testing::SimCluster},
+        placement::OnboardSetting};
+
+    fn cfg() -> Result<Ernie55FlashConfig> {
+        Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json")))?)
+    }
+
+    fn args(extra: &[&str]) -> Result<ServeArgs> {
+        let mut argv = vec!["cuteafd", "serve-ernie55f", "--snapshot", "/fixture", "--native-lib", "/native",
+            "--gateway", "off", "--max-sequences", "8", "--host-cache-bytes", "0", "--prefix-partial", "off"];
+        argv.extend(extra);
+        let crate::cli::Commands::ServeErnie55f(args) = crate::cli::Cli::try_parse_from(argv)?.command
+            else { anyhow::bail!("hidden ERNIE command was not parsed") };
+        Ok(args)
+    }
+
+    #[test]
+    fn ernie_private_launch_settings_match_planner_fit_input() -> Result<()> {
+        let cfg = cfg()?;
+        for (shape, gpus, sparks) in [
+            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2),
+            (vec!["--split-device", "1"], 2, 0),
+        ] {
+            for drafter in [false, true] {
+                let rows = if drafter { "128" } else { "1024" };
+                let mut extra = shape.clone();
+                extra.extend(["--dspark", if drafter { "true" } else { "false" }, "--decode-rows", "32",
+                    "--prefill-rows", rows, "--prefill-waves", "1", "--prefix-cache-entries", "5",
+                    "--prefix-cache-mark-mib", "768", "--max-context-tokens", "32768",
+                    "--pool-tokens", "2097152", "--rtx-expert-layers", "auto", "--core-view", "k8-compact"]);
+                let args = args(&extra)?;
+                let caps = vec![96 << 30; gpus];
+                let remote_caps = vec![115 << 30; sparks];
+                let (served, prefill) = args.request(&cfg, caps.clone(), remote_caps.clone(), Default::default())?;
+                let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256,256).plan_options();
+                let layout = options.layout.as_mut().unwrap();
+                layout.rtx_bytes = caps; layout.spark_bytes = 0; layout.spark_rank_bytes = remote_caps;
+                layout.host_cache_bytes = Some(0); layout.decode_graphs = false;
+                layout.concurrency = 8; layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
+                layout.mimo_prefix_entries = 5; layout.mimo_prefix_mark_bytes = 768 << 20;
+                layout.context_tokens = 32768; layout.pool_tokens = Some(2097152);
+                layout.onboard = Some(OnboardSetting::Auto);
+                let plan = prefill_shape(sparks, fit::serving_prefill_limits(drafter), PrefillOverrides {
+                    unit_rows: Some(rows.parse()?), waves: Some(1), ..Default::default() })?;
+                assert_eq!(prefill, plan);
+                let expected = fit::eager_request_from_layout(&cfg, layout, sparks, 32, plan, KvFormats::DEFAULT)?;
+                assert_eq!(format!("{served:?}"), format!("{expected:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_private_launch_refuses_unqualified_settings_and_stays_planned() -> Result<()> {
+        let cfg = cfg()?;
+        for bad in [
+            vec!["--split-device", "0"], vec!["--peers", "10.55.0.1:19000"],
+            vec!["--split-device", "1", "--listen", "0.0.0.0:8000"],
+            vec!["--split-device", "1", "--decode-graphs", "true"],
+            vec!["--split-device", "1", "--embedding-placement", "host"],
+            vec!["--split-device", "1", "--token-select", "host"],
+            vec!["--split-device", "1", "--attention-placement", "heads"],
+            vec!["--split-device", "1", "--draft-context-window", "64"],
+            vec!["--split-device", "1", "--mla-kv-cache", "bf16"],
+            vec!["--split-device", "1", "--prefill-waves", "2"],
+            vec!["--split-device", "1", "--prefill-rows", "256"],
+        ] {
+            if let Ok(args) = args(&bad) {
+                assert!(args.request(&cfg, vec![96 << 30; args.devices().len()],
+                    vec![115 << 30; args.peers.len()], Default::default()).is_err(), "{bad:?}");
+            }
+        }
+        assert_eq!(cuteafd_loader::plan::families::ernie55_flash::ERNIE55_FLASH.runtime(), RuntimeStatus::Planned);
+        assert!(!crate::commands::family::FAMILIES.iter().any(|(id, _, _)| *id == "ernie55_flash"));
+        Ok(())
+    }
+}
