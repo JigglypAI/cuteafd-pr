@@ -578,6 +578,7 @@ class HFClient(TextGenerator):
             if checkpoint != CHECKPOINT or Path(snapshot).name != REVISION:
                 raise ValueError("LFM3 HF generation requires the pinned official BF16 checkpoint")
             identity = {**identity, "source_pin": SOURCE_HASHES, "attention": "eager",
+                        "greedy_driver": "vendor.forward(past_key_values=previous_output.past_key_values)",
                         "repetition_penalty": 1.0, "torch": torch.__version__, "cuda": torch.version.cuda,
                         "transformers": transformers.__version__}
         elif family != "qwen3_5":
@@ -614,11 +615,13 @@ class HFClient(TextGenerator):
             self.model, _ = module.load_reference(self.snapshot)
             self.model.eval()
         prompt = self.renderer.prompt(body)
+        if self.family == "lfm3":
+            from families.lfm3.model import greedy_ids
+            return {"generated": greedy_ids(self.model, prompt, body["max_tokens"])}
         ids = torch.tensor([prompt], dtype=torch.long, device="cuda:0")
         with torch.inference_mode():
             output = self.model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
-                                         do_sample=False, max_new_tokens=body["max_tokens"], use_cache=True,
-                                         **({"repetition_penalty": 1.0} if self.family == "lfm3" else {}))
+                                         do_sample=False, max_new_tokens=body["max_tokens"], use_cache=True)
         return {"generated": output[0, len(prompt):].tolist()}
 
     def __call__(self, body):

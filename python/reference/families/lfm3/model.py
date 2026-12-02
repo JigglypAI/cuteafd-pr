@@ -49,3 +49,28 @@ def load_model(snapshot: Path, device="cuda:0"):
     if any(p.dtype != torch.bfloat16 for p in model.parameters()):
         raise ValueError("expected all 286 source tensors to be BF16")
     return model
+
+
+def greedy_ids(model, prompt_ids, max_tokens):
+    """Use the checkpoint's past_key_values argument for each unpadded conversation."""
+    import torch
+
+    step = torch.tensor([prompt_ids], dtype=torch.long, device=model.device)
+    # The first decoder layer is recurrent. Its in-place convolution update does
+    # not advance DynamicCache.get_seq_length(0). Supply the true RoPE position.
+    positions = torch.arange(len(prompt_ids) + max_tokens, device=model.device).unsqueeze(0)
+    position_ids = positions[:, :len(prompt_ids)]
+    cache = None
+    generated = []
+    with torch.inference_mode():
+        for i in range(max_tokens):
+            output = model(input_ids=step, position_ids=position_ids, past_key_values=cache,
+                           use_cache=True, logits_to_keep=1)
+            cache = output.past_key_values
+            step = output.logits[:, -1].argmax(dim=-1, keepdim=True)
+            token = step.item()
+            generated.append(token)
+            if token == model.config.eos_token_id:
+                break
+            position_ids = positions[:, len(prompt_ids) + i:len(prompt_ids) + i + 1]
+    return generated
