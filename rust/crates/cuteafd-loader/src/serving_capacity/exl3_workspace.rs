@@ -45,8 +45,9 @@ fn invalid(name: &str, what: &str) -> CacheGeometryError {
 
 impl Exl3WorkspaceLayout {
     /// Translate manifest owner names into the RTX executor's stable inventory IDs.
-    /// Private native buffers are allocated in buffer-name order (runtime
-    /// `Manifest.buffers` is a BTreeMap), with the LUT last.
+    /// Private native buffers are allocated in buffer-name order, with the LUT
+    /// last: see cuteafd-daemon/src/shared/experts/exl3/execution.rs
+    /// (`Manifest.buffers: BTreeMap<String, Buffer>` and the allocation loop).
     pub fn rtx_receipts<'a>(owners: impl IntoIterator<Item = (&'a str, u64)>,
         capacities: &[u32]) -> Result<Vec<(String, u64)>, CacheGeometryError> {
         let mut next_storage = vec![0usize; capacities.len()];
