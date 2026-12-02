@@ -273,7 +273,14 @@ mod tests {
                 let args = args(&extra)?;
                 let caps = vec![96 << 30; gpus];
                 let remote_caps = vec![115 << 30; sparks];
-                let (served, prefill) = args.request(&cfg, caps.clone(), remote_caps.clone(), Default::default())?;
+                // The CPU request publishes the resolved prefix entry count.
+                // The other serving facts are deliberately withheld until
+                // allocating readiness, and the seam asserts that boundary.
+                let (served, prefill) = crate::commands::bench::assert_resolved_family_seam(
+                    "serve-ernie55f", &["attention-placement", "decode-rows", "max-context-tokens",
+                        "pool-tokens", "prefill-rows", "prefill-span-rows", "prefill-waves",
+                        "rtx-expert-layers"],
+                    || args.request(&cfg, caps.clone(), remote_caps.clone(), Default::default()))?;
                 let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256,256).plan_options();
                 let layout = options.layout.as_mut().unwrap();
                 layout.rtx_bytes = caps; layout.spark_bytes = 0; layout.spark_rank_bytes = remote_caps;
