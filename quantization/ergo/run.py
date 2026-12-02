@@ -133,6 +133,13 @@ class Wavefront:
         self.args = args
         self.identity = identity
         self.key = digest(identity)
+        # Bound the caching allocator to the physical budget observed after
+        # CUDA context creation, including already reserved process slabs.
+        free, total = torch.cuda.mem_get_info()
+        self.cuda_budget = min(total, free + torch.cuda.memory_reserved())
+        torch.cuda.set_per_process_memory_fraction(self.cuda_budget / total)
+        self.event("device_admission", torch_budget_bytes=self.cuda_budget,
+                   driver_available_bytes=free, driver_total_bytes=total)
         self.stages = Stages(args.root / "stages", self.key)
         self.family = forward.load_family(args.reference, args.snapshot, "cuda:0")
         self.source = Source(args.snapshot)
@@ -167,7 +174,12 @@ class Wavefront:
         encoder = sys.modules.get("gptqmodel.exllamav3.modules.quant.exl3_lib.quantize")
         workspaces = getattr(encoder, "_workspace_buffers", {})
         free, total = torch.cuda.mem_get_info()
+        allocator = torch.cuda.memory_stats()
         result = dict(cuda_allocated_bytes=torch.cuda.memory_allocated(),
+                      torch_budget_bytes=self.cuda_budget,
+                      inactive_split_bytes=allocator["inactive_split_bytes.all.current"],
+                      peak_inactive_split_bytes=allocator["inactive_split_bytes.all.peak"],
+                      allocator_retries=allocator["num_alloc_retries"], allocator_ooms=allocator["num_ooms"],
                       cuda_reserved_bytes=torch.cuda.memory_reserved(),
                       cuda_max_allocated_bytes=torch.cuda.max_memory_allocated(),
                       cuda_max_reserved_bytes=torch.cuda.max_memory_reserved(),
@@ -200,7 +212,10 @@ class Wavefront:
     def allocator(self, phase, *, release=False, **fields):
         """Retire idle phase slabs only after all current-stream work is done."""
         torch.cuda.synchronize()
-        self.event("memory_phase", phase=phase, release=release, **fields, **self.memory())
+        memory = self.memory()
+        self.event("memory_phase", phase=phase, release=release, **fields, **memory)
+        if memory["cuda_max_reserved_bytes"] > self.cuda_budget:
+            raise MemoryError(f"Ergo phase {phase} exceeded its measured physical device budget")
         if release:
             # This is not a compiler/JIT cache clear. Release unowned PyTorch
             # allocator slabs once at an actual phase boundary, never per expert.
@@ -270,6 +285,7 @@ class Wavefront:
             metrics.extend(measured)
             for width in refs:
                 refs[width].update(packed[width])
+            self.allocator("core-projection-retired", release=True, module=data + name)
             self.event("core_fit", module=data + name, elapsed_seconds=time.monotonic() - started)
 
         def source_rows(split):
@@ -385,10 +401,22 @@ class Wavefront:
             self.embed()
         point = read(self.frontier)
         self.cleanup(point)
-        for index in range(point["next_layer"], recipe.LAYERS):
+        end = 2 if self.args.qualify_first_two_layers else recipe.LAYERS
+        if self.args.qualify_first_two_layers and point["next_layer"] > end:
+            raise ValueError("qualification requires the initial production layers")
+        for index in range(point["next_layer"], end):
             self.layer(index, f"boundary-{index:03d}")
             self.allocator("layer-retired", release=True, layer=index)
         point = read(self.frontier)
+        if self.args.qualify_first_two_layers:
+            if (point["phase"] != "layers" or point["next_layer"] != 2 or point["stage"] != "boundary-002"
+                    or point["retire"] or point["identity_sha256"] != self.key):
+                raise ValueError("two-layer qualification lacks its durable causal boundary")
+            atomic_json(self.args.root / "initial-layers-complete.json", dict(
+                frontier=point, completed_at=now(), measured_operations=528,
+                torch_budget_bytes=self.cuda_budget))
+            self.event("initial_layers_complete", next_layer=2)
+            return
         if point["phase"] == "head":
             self.head(point["stage"])
         point = read(self.frontier)
@@ -408,11 +436,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("snapshot", "reference", "corpus", "preflight", "down-qualification", "root", "remote-root", "remote-checkout", "extension"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--qualify-first-two-layers", action="store_true",
+                        help="Seal the first dense and routed layers, retaining the resumable production frontier")
     parser.add_argument("--diagnosis", type=Path)
     args = parser.parse_args()
     identity = frozen_identity(args)
     with session(args, identity):
-        Wavefront(args, identity).run()
+        runner = Wavefront(args, identity)
+        try:
+            runner.run()
+        except Exception:
+            try:
+                runner.event("failure_memory", **runner.memory())
+            except (OSError, RuntimeError):
+                pass  # Keep the original numerical, CUDA or I/O failure.
+            raise
 
 
 if __name__ == "__main__":
