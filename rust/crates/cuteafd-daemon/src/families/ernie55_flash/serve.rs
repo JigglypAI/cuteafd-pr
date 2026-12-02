@@ -70,6 +70,8 @@ impl ServeArgs {
         if self.decode_graphs {
             ensure!(self.pool_tokens.is_some_and(|tokens| tokens >= 2 << 20),
                 "ERNIE private graph calibration requires --pool-tokens >= 2097152");
+            ensure!(!matches!(self.rtx_expert_layers, cuteafd_loader::placement::OnboardSetting::Auto),
+                "ERNIE private graph calibration requires explicit --rtx-expert-layers");
         }
         ensure!(self.draft_length.draft_context_window == 0, "ERNIE dSpark uses its native context ring");
         resolve_attention(&self.attention_placement)?;
@@ -328,6 +330,7 @@ mod tests {
             vec!["--split-device", "0"], vec!["--peers", "10.55.0.1:19000"],
             vec!["--split-device", "1", "--listen", "0.0.0.0:8000"],
             vec!["--split-device", "1", "--decode-graphs", "true"],
+            vec!["--split-device", "1", "--decode-graphs", "true", "--pool-tokens", "2097152"],
             vec!["--split-device", "1", "--embedding-placement", "host"],
             vec!["--split-device", "1", "--token-select", "host"],
             vec!["--split-device", "1", "--attention-placement", "heads"],

@@ -577,6 +577,9 @@ fn published_min_max_private_graph_fit() -> Result<()> {
     let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
     let inventory = fit::ExpertInventory::read(input.checkpoint())?;
     let manifest = path("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?;
+    // This matched min/max calibration holds the same explicit scalar cap
+    // chosen from the min headroom projection; the ordinary fit fixture
+    // separately rejects missing ranks and covers unequal per-rank totals.
     let gain_cap: u64 = std::env::var("ERNIE_EXPECT_GRAPH_RESERVE")?.parse()?;
     let rank0 = fit::Preweight { total: 101_973_491_712, free: 101_286_412_288, modules: 100_663_296 };
     let rank1 = fit::Preweight { total: 101_970_345_984, free: 101_274_877_952, modules: 100_663_296 };

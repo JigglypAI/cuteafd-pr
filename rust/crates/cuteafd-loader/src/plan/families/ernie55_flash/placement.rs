@@ -38,7 +38,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let request = match fit::eager_request_from_layout(&model.cfg, opts, ranks, report.decode_rows, prefill, formats) {
         Ok(request) => request,
         Err(error) => return refused(report, format!("ERNIE eager serving admission: {error}"),
-            "Use exact prefix, HOST_CACHE_BYTES=0 and DECODE_GRAPHS=off; private graph calibration alone accepts explicit per-rank GPU_GRAPH_RESERVE totals and a fixed >=2M pool."),
+            "Use exact prefix, HOST_CACHE_BYTES=0 and DECODE_GRAPHS=off; private graph calibration alone accepts explicit per-rank GPU_GRAPH_RESERVE totals, a fixed >=2M pool and explicit RTX expert layers."),
     };
     let mut solved = match fit::solve(&model.cfg, input, &model.experts, &request, opts.workspace_manifest.as_deref()) {
         Ok(solved) => solved,

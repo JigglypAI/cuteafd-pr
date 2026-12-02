@@ -265,7 +265,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             ranks,
             rows,
             head_rows,
-            graphs: super::graphs::TargetGraphs::new(stream.clone(), rank),
+            graphs: super::graphs::TargetGraphs::new(stream.clone(), rank, cfg.layers, head_rows, admitted.ordinary_slots),
             stream,
             stages: stages(cfg), draft: None,
         })

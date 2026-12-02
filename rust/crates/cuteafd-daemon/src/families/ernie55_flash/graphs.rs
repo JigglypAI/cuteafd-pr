@@ -29,24 +29,51 @@ pub(crate) struct Key {
     pub flipped: bool,
 }
 
+/// One serialized verify owns all rank banks. Any first-touch eager enqueue
+/// defers subsequent *new captures* across both ranks until the whole
+/// submission is drained and its shared EventCycles completion is observed.
+#[derive(Clone, Default)]
+pub(crate) struct FirstTouchGate(Rc<Cell<bool>>);
+impl FirstTouchGate {
+    fn mark(&self) { self.0.set(true); }
+    fn pending(&self) -> bool { self.0.get() }
+    fn observed(&self) { self.0.set(false); }
+}
+fn capture_cycle(cycle: Cycle) -> bool { matches!(cycle, Cycle::Decode | Cycle::Verify) }
+
+#[derive(Clone, Copy)]
+struct Limits { layers: usize, rows: usize, slots: usize }
+impl Limits {
+    fn validate(self, key: Key) -> Result<()> {
+        ensure!(key.rows > 0 && key.rows <= self.rows && key.layer < self.layers && key.slot < self.slots,
+            "ERNIE graph section geometry");
+        Ok(())
+    }
+}
+
 pub(crate) struct TargetGraphs<'a> {
     bank: RefCell<GraphBank<Key, GraphOwner<'a, ()>>>,
     stream: Rc<Stream<'a>>,
     touched: RefCell<HashSet<Key>>,
     eager: RefCell<HashSet<Key>>,
     cycle: Cell<Cycle>,
-    first_touch_pending: Cell<bool>,
+    first_touch: RefCell<FirstTouchGate>,
     rank: usize,
+    limits: Limits,
 }
 
 impl<'a> TargetGraphs<'a> {
-    pub fn new(stream: Rc<Stream<'a>>, rank: usize) -> Self {
+    pub fn new(stream: Rc<Stream<'a>>, rank: usize, layers: usize, rows: usize, slots: usize) -> Self {
         Self { bank: RefCell::new(GraphBank::with_family("ernie55_flash")),
             stream, touched: RefCell::new(HashSet::new()), eager: RefCell::new(HashSet::new()),
-            cycle: Cell::new(Cycle::Other), first_touch_pending: Cell::new(false), rank }
+            cycle: Cell::new(Cycle::Other), first_touch: RefCell::new(FirstTouchGate::default()), rank,
+            limits: Limits { layers, rows, slots } }
     }
 
-    pub fn attach(&self, policy: cuteafd_loader::placement::graph_reserve::Resolved) -> Result<()> {
+    pub fn attach(&self, policy: cuteafd_loader::placement::graph_reserve::Resolved, first_touch: FirstTouchGate) -> Result<()> {
+        ensure!(self.limits.slots == 1 && !self.bank.borrow().cache_attached(),
+            "ERNIE private graph bank requires one fresh serialized unit");
+        *self.first_touch.borrow_mut() = first_touch;
         let d = self.stream.device;
         self.bank.borrow_mut().attach_device(d.library, d.id, policy.bytes, Site {
             name: "ernie55_flash.target_section", cycle: Cycle::Other,
@@ -60,9 +87,9 @@ impl<'a> TargetGraphs<'a> {
         self.cycle.set(cycle);
         self.bank.borrow_mut().cache_cycle(cycle);
     }
-    pub fn first_touch_pending(&self) -> bool { self.first_touch_pending.get() }
+    pub fn first_touch_pending(&self) -> bool { self.first_touch.borrow().pending() }
     pub fn needs_boundary(&self) -> bool { self.bank.borrow().cache_needs_boundary() }
-    pub fn observed(&self) { self.first_touch_pending.set(false); }
+    pub fn observed(&self) { self.first_touch.borrow().observed(); }
     pub fn tick(&self) { self.bank.borrow_mut().cache_tick(); }
     pub fn visit(&self, visit: &mut device::GraphVisitor<'_>) -> Result<()> {
         visit(self.stream.device.id, "ernie55_flash.target_section", spans(), &mut *self.bank.borrow_mut())
@@ -79,15 +106,12 @@ impl<'a> TargetGraphs<'a> {
     pub unsafe fn run(&self, key: Key, mut work: impl FnMut() -> Result<()>) -> Result<()> {
         // Prefill/teacher scoring use the same retained buffers but never
         // change the decode bank or its first-touch state.
-        if !matches!(self.cycle.get(), Cycle::Decode | Cycle::Verify) { return work(); }
-        ensure!(key.rows > 0 && key.rows <= 64 && key.layer <= 43 && key.slot == 0,
-            "ERNIE graph section geometry");
+        if !capture_cycle(self.cycle.get()) || !self.bank.borrow().cache_attached() { return work(); }
+        self.limits.validate(key)?;
         let stream = &self.stream;
-        if !self.bank.borrow().cache_attached() || self.eager.borrow().contains(&key) {
-            return work();
-        }
+        if self.eager.borrow().contains(&key) { return work(); }
         if self.touched.borrow_mut().insert(key) {
-            self.first_touch_pending.set(true);
+            self.first_touch.borrow().mark();
             return work();
         }
         let cached = self.bank.borrow_mut().cached_launch(&key).map(|g| g.raw);
@@ -97,6 +121,10 @@ impl<'a> TargetGraphs<'a> {
                 decode_graph::launch(stream.device.library, raw, stream.raw, self.bank.borrow().launch_tally())
             });
         }
+        // Existing replays use already initialized storage. But a *new*
+        // capture must not follow another wave/rank's first-touch eager work
+        // before all rank streams have a completed boundary proof.
+        if self.first_touch_pending() { return work(); }
         let Some(mut ticket) = self.bank.borrow_mut().cache_ticket(&key, false, None) else {
             return work();
         };
@@ -165,6 +193,31 @@ mod tests {
     fn graph_site_is_rank_local_and_not_prewarmed() {
         decode_graph::sites::testing::assert_classified("ernie55_flash", SITES);
         assert!(!decode_graph::sites::testing::assert_off_transitions(SITES, "ernie55_flash.target_section", false));
+    }
+
+    #[test]
+    fn graph_cycles_and_geometry_are_fail_closed_before_capture() -> Result<()> {
+        for cycle in [Cycle::Decode, Cycle::Verify] { assert!(capture_cycle(cycle)); }
+        for cycle in [Cycle::Other, Cycle::Prefill, Cycle::Wave] { assert!(!capture_cycle(cycle)); }
+        let k = Key { layer: 4, rows: 7, section: Section::FfnRoute, slot: 0, flipped: true };
+        let limits = Limits { layers: 5, rows: 7, slots: 1 };
+        limits.validate(k)?;
+        for invalid in [Key { layer: 5, ..k }, Key { rows: 8, ..k }, Key { rows: 0, ..k },
+            Key { slot: 1, ..k }] {
+            assert!(limits.validate(invalid).is_err());
+        }
+        // A distinct rank or verify wave cannot issue a new capture after
+        // any earlier first touch until the shared drained boundary.
+        let lead = FirstTouchGate::default();
+        let peer = lead.clone();
+        assert!(!peer.pending());
+        lead.mark();
+        assert!(peer.pending());
+        peer.mark();
+        assert!(lead.pending());
+        lead.observed();
+        assert!(!peer.pending());
+        Ok(())
     }
 
     #[test]

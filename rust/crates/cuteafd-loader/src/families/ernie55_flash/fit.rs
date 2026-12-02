@@ -388,6 +388,8 @@ impl FitRequest {
             "ERNIE private graph budget must be a positive, 2 MiB-aligned explicit total for each GPU");
         ensure!(self.pool.requested.is_some_and(|tokens| tokens >= (2 << 20)),
             "ERNIE graph calibration requires an explicit pool of at least 2 Mi tokens");
+        ensure!(matches!(self.onboard, Onboard::Layers(_)),
+            "ERNIE graph calibration requires an explicit RTX expert layer count; auto onboarding can change placement");
         Ok(())
     }
 
@@ -1022,7 +1024,8 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             resolve(Some("gpu0=67108864,gpu1=100663296"), rank, false, 0, 0))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut graph = FitRequest { gpu_bytes: vec![100 << 30; gpus], spark_bytes: vec![120 << 30; sparks],
-            graph_reserve: policies.clone(), ..request.clone() };
+            graph_reserve: policies.clone(), onboard: Onboard::Layers(if gpus == 1 { 19 } else { 42 }),
+            ..request.clone() };
         graph.pool.requested = Some(2 << 20);
         let result = graph.clone().for_eager_serving(&cfg, graph_opts)?;
         assert_eq!(result.graph_reserve, policies);
@@ -1035,6 +1038,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         }
         assert!(result.graph_item(gpus).is_none());
         assert!(graph.clone().for_eager_serving(&cfg, opts).is_err());
+        assert!(FitRequest { onboard: Onboard::Auto, ..graph.clone() }.for_eager_serving(&cfg, graph_opts).is_err());
         for bad in [vec![], vec![resolve(None, 0, false, 64 << 20, 0)?; gpus],
             vec![resolve(Some("0"), 0, false, 0, 0)?; gpus],
             vec![resolve(Some("1048576"), 0, false, 0, 0)?; gpus],

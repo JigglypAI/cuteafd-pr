@@ -177,6 +177,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             let mut cycles = self.graph_cycles.borrow_mut();
             ensure!(cycles.is_none() && pair.ranks().len() == self.fit.graph_reserve.len(),
                 "ERNIE graph owner startup rank count/reattach");
+            let first_touch = super::super::graphs::FirstTouchGate::default();
             for (rank, &policy) in pair.ranks().iter().zip(&self.fit.graph_reserve) {
                 // The target, draft, peer/expert and selector owners are now
                 // allocated. The shared ARC physical floor remains active.
@@ -187,7 +188,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
                     policy.bytes, free, rank.stream.device.id);
                 tracing::info!(device = rank.stream.device.id, free, total, reserve = policy.bytes,
                     "ERNIE private graph post-owner admission");
-                rank.graphs.attach(policy)?;
+                rank.graphs.attach(policy, first_touch.clone())?;
             }
             let streams = pair.ranks().iter().map(|r| (r.stream.device.id, r.stream.raw)).collect::<Vec<_>>();
             *cycles = Some(EventCycles::new(self.library, &streams)?);
@@ -431,31 +432,41 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             if result.is_err() {
                 cycles.abandon();
             } else {
-                let first_touch = target.ranks().iter().any(|r| r.graphs.first_touch_pending());
-                for rank in target.ranks() { rank.graphs.tick(); }
-                // SAFETY: all graph-bearing rank streams completed submission.
-                if let Err(error) = unsafe { cycles.complete() } {
-                    cycles.abandon();
-                    return Err(error);
-                }
-                let census = crate::shared::decode_graph::census::enabled()
-                    && target.ranks().iter().any(|rank| rank.graphs.needs_boundary());
-                if first_touch || census {
-                    // Lazy native storage must be settled before a subsequent
-                    // key capture. Opt-in private census also settles each
-                    // capture boundary (no performance claim from that arm).
-                    let started = std::time::Instant::now();
-                    for rank in target.ranks() { rank.stream.drain()?; }
-                    cycles.record_drain(started.elapsed());
-                    cycles.poll()?;
-                    for rank in target.ranks() { rank.graphs.observed(); }
-                    if census {
-                        for snapshot in crate::shared::decode_graph::device::snapshots() {
-                            tracing::info!(device = snapshot.device, charged = snapshot.charged,
-                                completed = snapshot.epochs.completed[0], pending = snapshot.pending_capture,
-                                soft_margin = snapshot.soft.margin, "ERNIE graph census completed boundary");
+                let boundary = (|| -> Result<()> {
+                    let first_touch = target.ranks().iter().any(|r| r.graphs.first_touch_pending());
+                    for rank in target.ranks() { rank.graphs.tick(); }
+                    // SAFETY: all graph-bearing rank streams completed submission.
+                    unsafe { cycles.complete()?; }
+                    let census = crate::shared::decode_graph::census::enabled()
+                        && target.ranks().iter().any(|rank| rank.graphs.needs_boundary());
+                    if first_touch || census {
+                        // Lazy native storage must be settled before a subsequent
+                        // key capture. Opt-in private census also settles each
+                        // capture boundary (no performance claim from that arm).
+                        let started = std::time::Instant::now();
+                        for rank in target.ranks() { rank.stream.drain()?; }
+                        cycles.record_drain(started.elapsed());
+                        cycles.poll()?;
+                        for rank in target.ranks() { rank.graphs.observed(); }
+                        if census {
+                            for snapshot in crate::shared::decode_graph::device::snapshots() {
+                                tracing::info!(device = snapshot.device, charged = snapshot.charged,
+                                    completed = snapshot.epochs.completed[0], pending = snapshot.pending_capture,
+                                    soft_margin = snapshot.soft.margin, "ERNIE graph census completed boundary");
+                            }
                         }
                     }
+                    Ok(())
+                })();
+                if let Err(error) = boundary {
+                    cycles.abandon();
+                    // Verify succeeded and may already own speculative
+                    // staging. A later graph-boundary failure must not
+                    // leave it wedged/published as an accepted verify.
+                    if let Err(cancel) = target.cancel() {
+                        return Err(error.context(format!("ERNIE graph boundary cancellation failed: {cancel:#}")));
+                    }
+                    return Err(error);
                 }
             }
         }
