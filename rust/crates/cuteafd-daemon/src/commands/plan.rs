@@ -61,7 +61,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 dense_qwen_kv: args.kv.dense_qwen,
                 qwen_kv: args.kv.qwen,
                 step5_kv: args.kv.step5,
-                inkling_swa_kv: args.kv.inkling_swa, inkling_kv: args.kv.inkling,
+                inkling_swa_kv: args.kv.inkling_swa, inkling_mini_swa_kv: args.kv.inkling_mini_swa,
+                inkling_kv: args.kv.inkling, inkling_mini_kv: args.kv.inkling_mini,
                 muse_kv: args.kv.muse,
                 mla_kv: args.kv.mla,
                 qwen_representation: cuteafd_loader::families::qwen4::resident::Qwen4Representation {
@@ -112,7 +113,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 minimax_kv: args.kv.minimax, minimax_draft_kv: args.kv.minimax_draft,
                 ml4_draft_kv: args.kv.ml4_draft,
                 kimi_mla_draft_kv: args.kv.kimi_mla_draft,
-                hy4_swa_kv: args.kv.hy4_swa,
+                hy4_flash_kv: args.kv.hy4_flash,
                 draft_context_window: args.draft_context_window,
                 draft_context_slots: args.draft_context_slots,
                 decode_graphs: args.decode_graphs == "on",
@@ -321,10 +322,7 @@ fn check_hy4_flash_record(
     cfg: &std::collections::BTreeMap<String, String>,
     checkpoint_config: &serde_json::Value,
 ) -> Result<()> {
-    let formats = cuteafd_loader::families::hy4_flash::records::KvFormats {
-        dsa: args.kv.mla,
-        swa: args.kv.hy4_swa.unwrap_or(args.kv.mla),
-    };
+    let formats = args.kv.hy4_flash;
     formats.validate()?;
     let gpus = args.rtx;
     anyhow::ensure!(
@@ -561,11 +559,12 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     }
     if family == "hy4_flash" {
         use cuteafd_core::PhysicalKvLayout as _;
-        if args.kv.mla != cuteafd_core::MlaKvLayout::Fp8 {
-            resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
+        let default = cuteafd_loader::families::hy4_flash::records::DEFAULT_KV;
+        if args.kv.hy4_flash.dsa != default.dsa {
+            resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.hy4_flash.dsa.label()), None, "", "")));
         }
-        let swa = args.kv.hy4_swa.unwrap_or(args.kv.mla).format().content;
-        if swa != cuteafd_core::KvPrecision::Fp8 {
+        let swa = args.kv.hy4_flash.swa.format().content;
+        if swa != default.swa.format().content {
             resolved.insert("swa_kv_cache".into(), setting(defaults::selected(Some(swa.label()), None, "", "")));
         }
     }
@@ -774,10 +773,12 @@ pub(crate) struct PlanKv {
     pub(crate) minimax_draft: cuteafd_core::GqaPlaneKvLayout,
     pub(crate) ml4_draft: cuteafd_core::MlaKvLayout,
     pub(crate) kimi_mla_draft: cuteafd_core::MlaKvLayout,
-    pub(crate) hy4_swa: Option<cuteafd_core::MlaKvLayout>,
+    pub(crate) hy4_flash: cuteafd_loader::families::hy4_flash::records::KvFormats,
     pub(crate) step5: cuteafd_loader::serving_capacity::step5::Step5KvFormats,
     pub(crate) inkling_swa: cuteafd_core::GqaRowServingLayout,
+    pub(crate) inkling_mini_swa: cuteafd_core::GqaRowServingLayout,
     pub(crate) inkling: cuteafd_core::GqaRowServingLayout,
+    pub(crate) inkling_mini: cuteafd_core::GqaRowServingLayout,
     pub(crate) muse: cuteafd_loader::families::muse_spark::cache::MuseKvFormats,
     pub(crate) windowed_draft: Option<cuteafd_core::WindowedPlaneKvLayout>,
     pub(crate) mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats,
@@ -788,9 +789,10 @@ impl Default for PlanKv {
         let layout = cuteafd_loader::plan::layout::LayoutOptions::default();
         Self { mla: layout.mla_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
             dense_qwen_draft: layout.dense_qwen_draft_kv, minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
-            ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_swa: layout.hy4_swa_kv,
+            ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
             step5: layout.step5_kv,
-            inkling_swa: layout.inkling_swa_kv, inkling: layout.inkling_kv, muse: layout.muse_kv,
+            inkling_swa: layout.inkling_swa_kv, inkling_mini_swa: layout.inkling_mini_swa_kv,
+            inkling: layout.inkling_kv, inkling_mini: layout.inkling_mini_kv, muse: layout.muse_kv,
             windowed_draft: layout.windowed_draft_kv,
             mimo: cuteafd_loader::families::mimo_v2::MimoKvFormats { full: layout.mimo_full_kv, sliding: layout.mimo_swa_kv } }
     }
@@ -921,14 +923,25 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             "kimi_k3" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.kimi)?,
             "hy4" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.hy4)?,
             "hy4_flash" => {
-                let default = kv.mla.format().content;
+                let default_formats = if serving.hy4_flash {
+                    kv.hy4_flash
+                } else {
+                    cuteafd_loader::families::hy4_flash::records::KvFormats {
+                        dsa: cuteafd_core::MlaKvLayout::Fp8,
+                        swa: cuteafd_core::MlaKvLayout::Fp8,
+                    }
+                };
                 let formats = cuteafd_loader::families::hy4_flash::records::KvFormats::resolve(
-                    set.mla(kv.mla)?, set.swa.unwrap_or(default), set.swa.is_none(), serving.hy4_flash)?;
+                    set.mla(default_formats.dsa)?,
+                    set.swa.unwrap_or(default_formats.swa.format().content),
+                    set.swa.is_none(),
+                    serving.hy4_flash,
+                )?;
                 if let Some(attention) = cuteafd_loader::placement::attention::parse(&effective_attention)
                     .map_err(|reason| anyhow::anyhow!("ATTENTION_PLACEMENT={effective_attention}: {reason}"))? {
                     formats.check_attention_placement(effective_rtx, attention)?;
                 }
-                (kv.mla, kv.hy4_swa) = (formats.dsa, Some(formats.swa));
+                kv.hy4_flash = formats;
             }
             "qwen4" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.qwen),
             "qwen3_5" => kv.dense_qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.dense_qwen),
@@ -941,10 +954,16 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 kv.muse = cuteafd_loader::families::muse_spark::cache::MuseKvFormats::resolve(
                     kv.muse, set.gqa, set.swa)?;
             }
-            "inkling2" | "inkling2_mini" => {
+            "inkling2" => {
                 kv.inkling = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.inkling);
                 if let Some(precision) = set.swa {
                     kv.inkling_swa = cuteafd_loader::families::inkling2::execution::swa_layout(precision)?;
+                }
+            }
+            "inkling2_mini" => {
+                kv.inkling_mini = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.inkling_mini);
+                if let Some(precision) = set.swa {
+                    kv.inkling_mini_swa = cuteafd_loader::families::inkling2::execution::swa_layout(precision)?;
                 }
             }
             "mimo_v2" => kv.mimo = cuteafd_loader::families::mimo_v2::MimoKvFormats {
@@ -2636,11 +2655,15 @@ mod tests {
     }
 
     #[test]
-    fn muse_plan_preserves_bf16_until_fp8_quality_qualification() {
-        use cuteafd_core::{GqaKvFormat, GqaRowKvLayout, KvPrecision};
+    fn muse_plan_defaults_to_i8_and_preserves_explicit_formats() {
+        use cuteafd_core::{GqaKvFormat, GqaRowKvLayout, GqaRowServingLayout, KvPrecision};
         let mut args = args(std::path::Path::new("/model"), 6, false);
         resolve_family_config(&mut args, "muse_spark", &Default::default()).unwrap();
-        assert_eq!(options(&args).unwrap().layout.unwrap().muse_kv, GqaRowKvLayout::Bf16.into());
+        assert_eq!(options(&args).unwrap().layout.unwrap().muse_kv,
+            cuteafd_loader::families::muse_spark::cache::MuseKvFormats {
+                full: GqaRowServingLayout::I8,
+                sliding: GqaRowServingLayout::I8,
+            });
         for (selected, format) in [(KvPrecision::Bf16, GqaRowKvLayout::Bf16), (KvPrecision::Fp8, GqaRowKvLayout::Fp8)] {
             args.gqa_kv_cache = Some(GqaKvFormat::uniform(selected));
             args.swa_kv_cache = Some(selected);
@@ -2653,7 +2676,8 @@ mod tests {
     fn inkling_plan_and_config_preserve_selected_global_kv() {
         use cuteafd_core::{GqaKvFormat, KvPrecision};
         let mut args = args(std::path::Path::new("/model"), 6, false);
-        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, cuteafd_core::GqaRowServingLayout::Fp8);
+        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, cuteafd_core::GqaRowServingLayout::I8);
+        assert_eq!(options(&args).unwrap().layout.unwrap().inkling_mini_kv, cuteafd_core::GqaRowServingLayout::Fp8);
         let config = [("GQA_KV_CACHE".into(), "fp8".into())].into_iter().collect();
         resolve_family_config(&mut args, "inkling2", &config).unwrap();
         assert_eq!(options(&args).unwrap().layout.unwrap().inkling_kv, cuteafd_core::GqaRowServingLayout::Fp8);
@@ -2779,10 +2803,10 @@ mod tests {
             ("i4", "i8", (Mla::I4, Mla::I8)), ("i4:i8", "i8", (Mla::I4RopeI8, Mla::I8RopeI8)),
             ("i8:i8", "i8", (Mla::I8RopeI8, Mla::I8RopeI8))] {
             let kv = resolved_kv_with("hy4_flash", &[("MLA_KV_CACHE", mla), ("SWA_KV_CACHE", swa)], on).unwrap().kv;
-            assert_eq!((kv.mla, kv.hy4_swa), (layouts.0, Some(layouts.1)), "MLA {mla} SWA {swa}");
+            assert_eq!((kv.hy4_flash.dsa, kv.hy4_flash.swa), layouts, "MLA {mla} SWA {swa}");
             if layouts.0 == layouts.1 && layouts.0.int().is_none() {
-                assert_eq!(resolved_kv_with("hy4_flash", &[("MLA_KV_CACHE", mla), ("SWA_KV_CACHE", swa)], off).unwrap().kv.hy4_swa,
-                    Some(layouts.1));
+                assert_eq!(resolved_kv_with("hy4_flash", &[("MLA_KV_CACHE", mla), ("SWA_KV_CACHE", swa)], off).unwrap().kv.hy4_flash.swa,
+                    layouts.1);
             } else {
                 let refused = error("hy4_flash", &[("MLA_KV_CACHE", mla), ("SWA_KV_CACHE", swa)], off);
                 assert!(refused.contains("needs the K2 kernels") || refused.contains("must match"), "MLA {mla} SWA {swa}: {refused}");
@@ -2791,8 +2815,9 @@ mod tests {
         for (config, message) in [
             (&[("MLA_KV_CACHE", "i4"), ("SWA_KV_CACHE", "i4")][..], "no i4 record"),
             (&[("MLA_KV_CACHE", "fp8"), ("SWA_KV_CACHE", "bf16")], "non-integer sliding-window layers must match"),
-            (&[("SWA_KV_CACHE", "bf16")], "non-integer sliding-window layers must match"),
-            (&[("MLA_KV_CACHE", "i8")], "only the MLA layers' own FP8"),
+            (&[("SWA_KV_CACHE", "bf16")], "requires integer records on both MLA and SWA layers"),
+            (&[("MLA_KV_CACHE", "fp8")], "requires integer records on both MLA and SWA layers"),
+            (&[("SWA_KV_CACHE", "fp8")], "only the MLA layers' own FP8"),
             (&[("MLA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "fp8")], "only the MLA layers' own FP8"),
             (&[("MLA_KV_CACHE", "i8:i8"), ("SWA_KV_CACHE", "bf16")], "no bf16:i8 layout"),
             (&[("MLA_KV_CACHE", "i4:i8"), ("SWA_KV_CACHE", "fp8")], "no fp8:i8 layout"),
@@ -2820,10 +2845,11 @@ mod tests {
     fn kv_cache_keys_resolve_each_family_kind_with_canonical_spellings() {
         use cuteafd_core::{GqaPlaneKvLayout as Plane, GqaRowKvLayout as Row, GqaRowServingLayout as ServingRow, MimoKvLayout as Mimo, MlaKvLayout as Mla};
         let default = PlanKv::default();
-        // Muse defaults to BF16, MiMo to signed I8, and the dense Qwen and MiniMax drafters to BF16.
-        assert_eq!((default.mla, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.minimax_draft,
-            default.ml4_draft, default.step5, default.inkling, default.muse, default.mimo.full, default.mimo.sliding),
-            (Mla::Fp8, ServingRow::Fp8, ServingRow::Fp8, Plane::Bf16, Plane::Bf16, Mla::Fp8, Plane::Fp8.into(), ServingRow::Fp8, Row::Bf16.into(), Mimo::I8.into(), Mimo::I8.into()));
+        // Muse, Hy4-flash, dense Qwen and Inkling 2 Small default to i8, MiMo to signed I8, Inkling 2 Mini to FP8/BF16, and the dense Qwen and MiniMax drafters to BF16.
+        assert_eq!((default.mla, default.hy4_flash, default.qwen, default.dense_qwen, default.dense_qwen_draft, default.minimax_draft, default.ml4_draft),
+            (Mla::Fp8, cuteafd_loader::families::hy4_flash::records::DEFAULT_KV, ServingRow::Fp8, ServingRow::I8, Plane::Bf16, Plane::Bf16, Mla::Fp8));
+        assert_eq!((default.step5, default.inkling, default.inkling_swa, default.inkling_mini, default.inkling_mini_swa, default.muse, default.mimo.full, default.mimo.sliding),
+            (Plane::Fp8.into(), ServingRow::I8, ServingRow::I8, ServingRow::Fp8, ServingRow::Bf16, cuteafd_loader::families::muse_spark::cache::MuseKvFormats::DEFAULT, Mimo::I8.into(), Mimo::I8.into()));
         assert_eq!(resolved_kv("deepseek_v41", &[]).unwrap(), default);
         for family in ["kimi_k3", "hy4"] {
             for value in ["bf16", "bf16:bf16"] {
@@ -2831,17 +2857,18 @@ mod tests {
             }
             assert_eq!(resolved_kv(family, &[("MLA_KV_CACHE", "fp8:bf16")]).unwrap().mla, Mla::Fp8, "{family}");
         }
-        assert_eq!(resolved_kv("hy4_flash", &[("MLA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().mla, Mla::Bf16);
-        assert_eq!(resolved_kv("hy4_flash", &[("SWA_KV_CACHE", "fp8")]).unwrap().mla, Mla::Fp8);
+        assert_eq!(resolved_kv("hy4_flash", &[]).unwrap().hy4_flash, cuteafd_loader::families::hy4_flash::records::DEFAULT_KV);
+        assert_eq!(resolved_kv("hy4_flash", &[("MLA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().hy4_flash.dsa, Mla::Bf16);
+        assert_eq!(resolved_kv("hy4_flash", &[("MLA_KV_CACHE", "fp8"), ("SWA_KV_CACHE", "fp8")]).unwrap().hy4_flash.dsa, Mla::Fp8);
+        assert_eq!(resolved_kv("hy4_flash", &[("SWA_KV_CACHE", "i8")]).unwrap().hy4_flash.dsa, Mla::I8);
         assert_eq!(resolved_kv("qwen4", &[("GQA_KV_CACHE", "bf16")]).unwrap().qwen, ServingRow::Bf16);
         assert_eq!(resolved_kv("qwen3_5", &[("GQA_KV_CACHE", "bf16:bf16")]).unwrap().dense_qwen, ServingRow::Bf16);
         assert_eq!(resolved_kv("qwen3_5", &[("DRAFT_KV_CACHE", "bf16")]).unwrap().dense_qwen_draft, Plane::Bf16);
         assert_eq!(resolved_kv("minimax_m3", &[("DRAFT_KV_CACHE", "bf16")]).unwrap().minimax_draft, Plane::Bf16);
         assert_eq!(resolved_kv("step5", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().step5, Plane::Bf16.into());
         assert_eq!(resolved_kv("muse_spark", &[("GQA_KV_CACHE", "fp8:fp8"), ("SWA_KV_CACHE", "fp8")]).unwrap().muse, Row::Fp8.into());
-        for family in ["inkling2", "inkling2_mini"] {
-            assert_eq!(resolved_kv(family, &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling, ServingRow::Bf16);
-        }
+        assert_eq!(resolved_kv("inkling2", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling, ServingRow::Bf16);
+        assert_eq!(resolved_kv("inkling2_mini", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "bf16")]).unwrap().inkling_mini, ServingRow::Bf16);
         let mimo = resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "bf16"), ("SWA_KV_CACHE", "fp8")]).unwrap().mimo;
         assert_eq!((mimo.full, mimo.sliding), (Mimo::Bf16.into(), Mimo::Fp8.into()));
         let mimo = resolved_kv("mimo_v2", &[("GQA_KV_CACHE", "i8:i8"), ("SWA_KV_CACHE", "bf16")]).unwrap().mimo;
@@ -2947,14 +2974,15 @@ mod tests {
         for family in ["kimi_k3", "hy4", "glm5", "mistral_large4"] {
             assert!(refused(family, &[("MLA_KV_CACHE", "fp8:i8")]).contains("no fp8:i8 layout"), "{family}");
         }
-        // Hy4-flash serves matched fp8/fp8, bf16/bf16, and its 4 qualified integer pairs; fp8 SWA
-        // still pairs only with fp8 MLA, and unqualified mixed float (fp8/bf16) and mixed
-        // integer/non-integer pairs fail closed.
-        assert!(refused("hy4_flash", &[("MLA_KV_CACHE", "bf16")]).contains("only the MLA layers' own FP8"));
-        assert!(refused("hy4_flash", &[("SWA_KV_CACHE", "bf16")]).contains("non-integer sliding-window layers must match"));
+        // Hy4-flash defaults to i8/i8 and serves matched fp8/fp8, bf16/bf16, and its 4 qualified
+        // integer pairs; fp8 SWA still pairs only with fp8 MLA, and unqualified mixed float
+        // (fp8/bf16) and mixed integer/non-integer pairs fail closed.
+        assert!(refused("hy4_flash", &[("MLA_KV_CACHE", "bf16")]).contains("requires integer records on both MLA and SWA layers"));
+        assert!(refused("hy4_flash", &[("MLA_KV_CACHE", "fp8")]).contains("requires integer records on both MLA and SWA layers"));
+        assert!(refused("hy4_flash", &[("SWA_KV_CACHE", "bf16")]).contains("requires integer records on both MLA and SWA layers"));
+        assert!(refused("hy4_flash", &[("SWA_KV_CACHE", "fp8")]).contains("only the MLA layers' own FP8"));
         assert!(refused("hy4_flash", &[("MLA_KV_CACHE", "fp8"), ("SWA_KV_CACHE", "bf16")])
             .contains("non-integer sliding-window layers must match"));
-        assert!(refused("hy4_flash", &[("SWA_KV_CACHE", "i8")]).contains("requires integer records on both MLA and SWA layers"));
         // Kimi serves FP8 (default), BF16 and the K1 integer records (`KIMI_K2_MLA_KV_SERVING`);
         // Hy4-flash serves its 4 qualified integer pairs with SWA_KV_CACHE=i8 (`HY4_FLASH_K2_MLA_KV_SERVING`);
         // Hy4 waits for its K2 lane (`HY4_K2_MLA_KV_SERVING`); `int8` is not a spelling.
@@ -2974,7 +3002,7 @@ mod tests {
             }
             if cuteafd_core::HY4_FLASH_K2_MLA_KV_SERVING {
                 let kv = resolved_kv("hy4_flash", &[("MLA_KV_CACHE", value), ("SWA_KV_CACHE", "i8")]).unwrap();
-                assert_eq!((kv.mla, kv.hy4_swa), (dsa, Some(swa)), "hy4_flash {value}");
+                assert_eq!((kv.hy4_flash.dsa, kv.hy4_flash.swa), (dsa, swa), "hy4_flash {value}");
             } else {
                 k2("hy4_flash", &[("MLA_KV_CACHE", value), ("SWA_KV_CACHE", "i8")]);
             }
@@ -3024,6 +3052,7 @@ mod tests {
                     "qwen4" => kv.qwen.to_string(),
                     "qwen3_5" => kv.dense_qwen.to_string(),
                     "minimax_m3" => kv.minimax.format().to_string(),
+                    "inkling2_mini" => kv.inkling_mini.to_string(),
                     _ => kv.inkling.to_string(),
                 };
                 assert_eq!(selected, value, "{family}");
@@ -3032,10 +3061,17 @@ mod tests {
         }
         for family in ["inkling2", "inkling2_mini"] {
             let kv = resolved_kv(family, &[("GQA_KV_CACHE", "i8:i4"), ("SWA_KV_CACHE", "i8")]).unwrap();
-            assert_eq!(kv.inkling_swa.to_string(), "i8");
-            assert_eq!(kv.inkling.to_string(), "i8:i4");
+            let (global, swa) = if family == "inkling2" { (kv.inkling, kv.inkling_swa) } else { (kv.inkling_mini, kv.inkling_mini_swa) };
+            assert_eq!(swa.to_string(), "i8");
+            assert_eq!(global.to_string(), "i8:i4");
             assert!(resolved_kv(family, &[("SWA_KV_CACHE", "i4")]).is_err());
         }
+        let small_default = resolved_kv("inkling2", &[]).unwrap();
+        assert_eq!((small_default.inkling, small_default.inkling_swa),
+            (cuteafd_core::GqaRowServingLayout::I8, cuteafd_core::GqaRowServingLayout::I8));
+        let mini_default = resolved_kv("inkling2_mini", &[]).unwrap();
+        assert_eq!((mini_default.inkling_mini, mini_default.inkling_mini_swa),
+            (cuteafd_core::GqaRowServingLayout::Fp8, cuteafd_core::GqaRowServingLayout::Bf16));
         for family in ["qwen3_5", "minimax_m3", "inkling2", "inkling2_mini"] {
             for draft in ["bf16", "fp8", "i8", "i4"] {
                 let config = [("GQA_KV_CACHE", "i8:i4"), ("DRAFT_KV_CACHE", draft)];
@@ -3063,7 +3099,7 @@ mod tests {
         );
         assert_eq!(
             resolved_kv("muse_spark", &[]).unwrap().muse,
-            cuteafd_core::GqaRowKvLayout::Bf16.into()
+            cuteafd_loader::families::muse_spark::cache::MuseKvFormats::DEFAULT
         );
         // Opt-in P3-C formats resolve cleanly.
         assert_eq!(
@@ -3110,7 +3146,7 @@ mod tests {
     #[test]
     fn p3c_independent_swa_resolves_distinct_layouts_and_refuses_windowed_i4() {
         for (family, default, other) in [
-            ("step5", "fp8", "bf16"), ("muse_spark", "bf16", "fp8"),
+            ("step5", "fp8", "bf16"), ("muse_spark", "i8", "fp8"),
         ] {
             for config in [
                 vec![("GQA_KV_CACHE", other)],
@@ -4019,24 +4055,24 @@ mod tests {
     }
 
     #[test]
-    fn a_hy4_flash_plan_names_its_records_unless_they_are_fp8() {
+    fn a_hy4_flash_plan_names_its_records_unless_they_are_default_i8() {
         use cuteafd_core::MlaKvLayout::{Bf16, Fp8, I4, I4RopeI8, I8, I8RopeI8};
+        use cuteafd_loader::families::hy4_flash::records::KvFormats;
         for (dsa, swa, exp_mla, exp_swa) in [
-            (Fp8, Fp8, None, None),
+            (I8, I8, None, None),
+            (Fp8, Fp8, Some("fp8"), Some("fp8")),
             (Bf16, Bf16, Some("bf16"), Some("bf16")),
-            (I8, I8, Some("i8"), Some("i8")),
-            (I8RopeI8, I8RopeI8, Some("i8:i8"), Some("i8")),
-            (I4, I8, Some("i4"), Some("i8")),
-            (I4RopeI8, I8RopeI8, Some("i4:i8"), Some("i8")),
+            (I8RopeI8, I8RopeI8, Some("i8:i8"), None),
+            (I4, I8, Some("i4"), None),
+            (I4RopeI8, I8RopeI8, Some("i4:i8"), None),
         ] {
             let mut request = args(std::path::Path::new("/model"), 0, false);
-            request.kv.mla = dsa;
-            request.kv.hy4_swa = Some(swa);
+            request.kv.hy4_flash = KvFormats { dsa, swa };
             let mut resolved = resolve_settings(&mut request, "hy4_flash", &Default::default()).unwrap();
             assert_eq!(resolved.remove("mla_kv_cache").map(|s| s.value), exp_mla.map(Into::into), "{dsa}/{swa}");
             assert_eq!(resolved.remove("swa_kv_cache").map(|s| s.value), exp_swa.map(Into::into), "{dsa}/{swa}");
             let layout = options(&request).unwrap().layout.unwrap();
-            assert_eq!((layout.mla_kv, layout.hy4_swa_kv), (dsa, Some(swa)));
+            assert_eq!(layout.hy4_flash_kv, KvFormats { dsa, swa });
         }
     }
 
@@ -4056,8 +4092,7 @@ mod tests {
             request.rtx = gpus;
             request.attention_placement = attention.into();
             request.speculator = spec.into();
-            request.kv.mla = formats.dsa;
-            request.kv.hy4_swa = Some(formats.swa);
+            request.kv.hy4_flash = formats;
             request.decode_rows = cuteafd_loader::plan::decode_rows::DecodeRowsSetting(decode_rows);
             request.workspace_manifest = m.map(std::path::Path::to_path_buf);
             let mut cfg = std::collections::BTreeMap::new();
@@ -4370,7 +4405,7 @@ mod tests {
                         ("SWA_KV_CACHE".into(), swa.into()),
                     ].into_iter().collect();
                     let plan_res = resolve_family_config(&mut plan_req, "hy4_flash", &cfg)
-                        .map(|()| KvFormats { dsa: plan_req.kv.mla, swa: plan_req.kv.hy4_swa.unwrap() });
+                        .map(|()| plan_req.kv.hy4_flash);
 
                     let mut argv = vec![
                         "cuteafd", "serve-hy4f", "--snapshot", "/s", "--native-lib", "/l",
@@ -4483,11 +4518,10 @@ mod tests {
             .chain(cuteafd_core::GqaRowIntKvLayout::ALL.map(cuteafd_core::GqaRowIntKvLayout::label));
         // Once each lane serves its K2 records: GLM-family MLA records (NoPE GLM Flash names no
         // RoPE storage) and ML4's windowed mtp_dspark i8 ring; Kimi and Hy4 MLA records and Kimi's
-        // windowed MLA DFlash2 i8 ring. Hy4-flash integer KV requires integer records on both MLA
-        // and SWA layers, so setting a single integer key alone (against the other's fp8 default)
-        // stays refused fail-closed.
-        let (glm, kimi, hy4) = (cuteafd_core::K2_MLA_KV_SERVING, cuteafd_core::KIMI_K2_MLA_KV_SERVING,
-            cuteafd_core::HY4_K2_MLA_KV_SERVING);
+        // windowed MLA DFlash2 i8 ring; Hy4-flash defaults to i8/i8, so an integer MLA record
+        // pairs with the i8 SWA default and SWA_KV_CACHE=i8 pairs with the i8 MLA default.
+        let (glm, kimi, hy4, hy4_flash) = (cuteafd_core::K2_MLA_KV_SERVING, cuteafd_core::KIMI_K2_MLA_KV_SERVING,
+            cuteafd_core::HY4_K2_MLA_KV_SERVING, cuteafd_core::HY4_FLASH_K2_MLA_KV_SERVING);
         let k2_selects = |family: &str, key: &str, label: &str| match key {
             MLA_KV_CACHE => label.parse::<cuteafd_core::MlaKvLayout>().is_ok() && match family {
                 "glm5" | "mistral_large4" => glm,
@@ -4495,8 +4529,10 @@ mod tests {
                 "ernie55_flash" => true,
                 "kimi_k3" => kimi,
                 "hy4" => hy4,
+                "hy4_flash" => hy4_flash,
                 _ => false,
             },
+            SWA_KV_CACHE => label == "i8" && hy4_flash && family == "hy4_flash",
             DRAFT_KV_CACHE => label == "i8" && ((glm && family == "mistral_large4") || (kimi && family == "kimi_k3")),
             _ => false,
         };
@@ -4520,7 +4556,7 @@ mod tests {
                     } else if k2_selects(family, key, label) {
                         let kv = result.unwrap();
                         assert!(kv.mla.int().is_some() || kv.ml4_draft.int().is_some() || kv.kimi_mla_draft.int().is_some()
-                            || kv.hy4_swa.is_some_and(|swa| swa.int().is_some()), "{family} {key}={label}");
+                            || kv.hy4_flash.has_int(), "{family} {key}={label}");
                     } else {
                         assert!(result.is_err(), "{family} {key}={label} must fail closed");
                     }
@@ -6138,12 +6174,13 @@ mod tests {
     }
 
     #[test]
-    fn dense_kv_defaults_to_fp8_and_preserves_explicit_formats() {
+    fn dense_kv_defaults_to_i8_and_preserves_explicit_formats() {
         use clap::Parser;
         use cuteafd_core::GqaRowServingLayout;
-        for (extra, expected) in [(&[][..], GqaRowServingLayout::Fp8),
+        for (extra, expected) in [(&[][..], GqaRowServingLayout::I8),
             (&["--gqa-kv-cache", "bf16"][..], GqaRowServingLayout::Bf16),
-            (&["--gqa-kv-cache", "fp8"][..], GqaRowServingLayout::Fp8)] {
+            (&["--gqa-kv-cache", "fp8"][..], GqaRowServingLayout::Fp8),
+            (&["--gqa-kv-cache", "i8"][..], GqaRowServingLayout::I8)] {
             let cli = crate::cli::Cli::try_parse_from(
                 ["cuteafd", "plan", "/not-read", "--layout"].into_iter().chain(extra.iter().copied())).unwrap();
             let crate::cli::Commands::Plan(mut args) = cli.command else { panic!("plan") };

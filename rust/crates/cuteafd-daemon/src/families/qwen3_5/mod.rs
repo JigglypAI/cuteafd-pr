@@ -55,8 +55,8 @@ pub(crate) struct GoldenArgs {
     /// Strict explicit KV pool, otherwise the shared pool-first policy applies.
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    /// `GQA_KV_CACHE`: full-attention KV storage only; GDN recurrence remains FP32.
-    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = crate::families::qwen3_5::parse_target_kv)]
+    /// `GQA_KV_CACHE`: full-attention KV storage only (default `i8`); GDN recurrence remains FP32.
+    #[arg(long = "gqa-kv-cache", default_value = "i8", value_parser = crate::families::qwen3_5::parse_target_kv)]
     pub kv_cache: cuteafd_core::GqaRowServingLayout,
     /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format.
     #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
@@ -525,7 +525,7 @@ mod tests {
         assert_eq!(args.max_sequences, 8);
         assert_eq!(args.pool_tokens.filter(|&tokens| tokens > 0), None);
         assert_eq!(args.prefix.prefix_cache_entries, 4);
-        assert_eq!(args.kv_cache, cuteafd_core::GqaRowServingLayout::Fp8);
+        assert_eq!(args.kv_cache, cuteafd_core::GqaRowServingLayout::I8);
     }
 
     #[test]
@@ -544,6 +544,6 @@ mod tests {
         let cli = crate::cli::Cli::try_parse_from(["cuteafd", "qwen35-golden", "--snapshot", "/m", "--check-headers"]).unwrap();
         let crate::cli::Commands::Qwen35Golden(args) = cli.command else { panic!("dense golden not registered") };
         assert_eq!(args.nll_tolerance, 0.01);
-        assert_eq!(args.kv_cache, cuteafd_core::GqaRowServingLayout::Fp8);
+        assert_eq!(args.kv_cache, cuteafd_core::GqaRowServingLayout::I8);
     }
 }

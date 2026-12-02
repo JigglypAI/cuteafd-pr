@@ -9,8 +9,10 @@ pub mod conv;
 pub mod draft;
 pub use config::{Inkling2Config, Inkling2MtpConfig, Inkling2VisionConfig};
 
-/// Global KV records when a launch names none.
-pub const DEFAULT_KV: cuteafd_core::GqaRowServingLayout = cuteafd_core::GqaRowServingLayout::Fp8;
+/// Global KV records for Inkling 2 Small when a launch names none (`GQA_KV_CACHE=i8`).
+pub const DEFAULT_KV: cuteafd_core::GqaRowServingLayout = cuteafd_core::GqaRowServingLayout::I8;
+/// Sliding-window ring records for Inkling 2 Small when a launch names none (`SWA_KV_CACHE=i8`).
+pub const DEFAULT_SWA_KV: cuteafd_core::GqaRowServingLayout = cuteafd_core::GqaRowServingLayout::I8;
 
 /// Record-dependent target exports must agree with the selected global
 /// format, independently selected local ring, head partition and bound decode capacities.

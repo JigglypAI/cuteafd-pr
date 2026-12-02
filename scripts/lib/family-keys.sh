@@ -51,16 +51,17 @@ family_kv_caches() {
     # DFlash2 drafters' windowed MLA records (also i8; no i4).
     kimi_k3) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     hy4) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
-    # The SWA-512 ring is an MLA record of its own: non-integer launches match (fp8/fp8 or
-    # bf16/bf16); integer launches pair MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8
-    # (the ring's RoPE key follows MLA_KV_CACHE).
-    hy4_flash) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' 'SWA_KV_CACHE fp8 bf16 i8' ;;
+    # The SWA-512 ring is an MLA record of its own: integer launches default to i8/i8 (and
+    # pair MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8; the ring's RoPE key follows
+    # MLA_KV_CACHE); non-integer launches match (fp8/fp8 or bf16/bf16).
+    hy4_flash) printf '%s\n' 'MLA_KV_CACHE i8 bf16 fp8 i8:i8 i4 i4:i8' 'SWA_KV_CACHE i8 bf16 fp8' ;;
     qwen4) echo 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' ;;
-    qwen3_5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'DRAFT_KV_CACHE bf16 fp8 i8 i4' ;;
+    qwen3_5) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'DRAFT_KV_CACHE bf16 fp8 i8 i4' ;;
     minimax_m3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'DRAFT_KV_CACHE bf16 fp8 i8' ;;
     step5) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE fp8 bf16 i8' ;;
-    muse_spark) printf '%s\n' 'GQA_KV_CACHE bf16 fp8 i8 i8:i4 i4' 'SWA_KV_CACHE bf16 fp8 i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
-    inkling2|inkling2_mini) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE bf16 i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
+    muse_spark) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
+    inkling2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
+    inkling2_mini) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4' 'SWA_KV_CACHE bf16 i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
   esac
 }

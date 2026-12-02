@@ -11,7 +11,8 @@ use std::path::Path;
 /// Every program a coordinator layout binds is in the image's manifest, before
 /// any module load or device query.
 pub(crate) fn preflight(manifest: &Path, gpus: usize) -> Result<serde_json::Value> {
-    preflight_with_format(manifest, gpus, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV)
+    let default = cuteafd_loader::families::muse_spark::cache::DEFAULT_KV;
+    preflight_with_formats(manifest, gpus, default, default)
 }
 
 pub(crate) fn preflight_with_format(manifest: &Path, gpus: usize,
@@ -146,8 +147,15 @@ mod tests {
     }
 
     fn manifest(gpus: usize) -> serde_json::Value {
-        let programs = programs::required(gpus).unwrap().into_iter().map(|(name, _)| name)
-            .chain([programs::ROPE_TABLES.to_string()])
+        use cuteafd_core::GqaRowServingLayout as Layout;
+        let mut names = std::collections::BTreeSet::new();
+        for format in [cuteafd_loader::families::muse_spark::cache::DEFAULT_KV, Layout::Bf16, Layout::Fp8] {
+            for (name, _) in programs::required_with_formats(gpus, format, format).unwrap() {
+                names.insert(name);
+            }
+        }
+        names.insert(programs::ROPE_TABLES.to_string());
+        let programs = names.into_iter()
             .map(|name| serde_json::json!({"name": name, "capacity_rows": 4096})).collect::<Vec<_>>();
         serde_json::json!({"schema": 1, "programs": programs})
     }
@@ -161,12 +169,12 @@ mod tests {
             preflight(&path, gpus)?;
         }
         let mut partial = manifest(2);
-        partial["programs"].as_array_mut().unwrap().retain(|p| p["name"] != "muse2_attention_swa_decode");
+        partial["programs"].as_array_mut().unwrap().retain(|p| p["name"] != "muse2_attention_swa_decode_kv_i8");
         std::fs::write(&path, serde_json::to_vec(&partial)?)?;
         let error = preflight(&path, 2).unwrap_err().to_string();
-        assert!(error.contains("muse2_attention_swa_decode"), "{error}");
+        assert!(error.contains("muse2_attention_swa_decode_kv_i8"), "{error}");
         // A pair image carries only the head-split programs; one RTX needs the whole-head set.
-        assert!(preflight(&path, 1).unwrap_err().to_string().contains("muse_attention_swa_decode"));
+        assert!(preflight(&path, 1).unwrap_err().to_string().contains("muse_attention_swa_decode_kv_i8"));
         assert!(preflight(&dir.path().join("absent.json"), 1).is_err());
         assert!(preflight(&path, 3).is_err());
         Ok(())
@@ -298,7 +306,7 @@ mod tests {
                 admit(Options { decode_graphs: true, full_format: target_kv.into(), sliding_format: target_kv.into(), host: shared::HostInput { total: 256 << 30, available: 256 << 30,
                 reserve: 8 << 30, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                 media_bytes: opts.media_cache_bytes, device_sampling: true }, cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
-                manifest: &preflight(&path, gpus)?,
+                manifest: &preflight_with_formats(&path, gpus, target_kv.into(), target_kv.into())?,
                 projections: cuteafd_loader::families::muse_spark::weight_layout::projections(&cfg, &core,
                     gpus, prefill.unit_rows as usize)?,
                 measured: vec![Measured { total_bytes: total, free_bytes: total - arch.context_bytes,
@@ -364,14 +372,18 @@ mod tests {
         let core = CoreInventory::from_checkpoint(&cfg, checkpoint)?;
         let mut refused = 0;
         let mut reduced_pools = 0;
-        for (gpus, sparks) in [(2, 4), (1, 4)] {
+        for (gpus, sparks, kv) in [
+            (2, 4, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV),
+            (1, 4, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV),
+            (1, 4, cuteafd_core::GqaRowServingLayout::Bf16),
+        ] {
             // A complete image: the program manifest with the coordinator EXL3 package beside it.
-            let image = dir.path().join(format!("image-{gpus}"));
+            let image = dir.path().join(format!("image-{gpus}-{kv:?}"));
             let path = testing::write_muse_exl3_capacities(&image);
             std::fs::write(&path, serde_json::to_vec(&manifest(gpus))?)?;
             let total = cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES;
             let opts = LayoutOptions { context_tokens: 634304, host_memory: Some(cuteafd_loader::plan::testing::SimulatedHost { host_ram: (256 << 30, 256 << 30), ..cuteafd_loader::plan::testing::SimulatedHost::raptor() }.host_ram), rtx_bytes: vec![total; gpus],
-                head_split: gpus == 2, host_cache_bytes: Some(0), workspace_manifest: Some(path.clone()),
+                head_split: gpus == 2, muse_kv: cuteafd_loader::families::muse_spark::cache::MuseKvFormats { full: kv, sliding: kv }, host_cache_bytes: Some(0), workspace_manifest: Some(path.clone()),
                 ..Default::default() };
             let vision = cuteafd_loader::plan::MediaMode::Spark(None);
             let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks), vision,
@@ -384,8 +396,8 @@ mod tests {
                 Default::default())?;
             assert_eq!((report.prefill_unit_rows, report.prefill_waves), (Some(prefill.unit_rows), Some(prefill.waves)));
             let arch = cuteafd_loader::placement::ArchContext::for_device("sm_120", total);
-            let inventory = preflight(&path, gpus)?;
-            let live = admit(Options { decode_graphs: true, full_format: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), sliding_format: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), host: shared::HostInput { total: 256 << 30, available: 256 << 30,
+            let inventory = preflight_with_formats(&path, gpus, kv, kv)?;
+            let live = admit(Options { decode_graphs: true, full_format: kv, sliding_format: kv, host: shared::HostInput { total: 256 << 30, available: 256 << 30,
                 reserve: 8 << 30, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                 media_bytes: opts.media_cache_bytes, device_sampling: true }, cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
                 manifest: &inventory,
@@ -396,7 +408,7 @@ mod tests {
 
                 headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill, slots: 16, decode_rows: 64,
                 mark_slots: cuteafd_core::prefix::mark_slots_with_host(16, opts.mimo_prefix_entries,
-                    shared::mark_bytes(&cfg, 1), opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)),
+                    shared::mark_bytes_with_sliding(&cfg, 1, kv), opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)),
                 max_context: Some(opts.context_tokens),
                 pool_tokens: None, onboard: Onboard::Auto,
 
@@ -433,7 +445,7 @@ mod tests {
                 std::fs::remove_dir_all(image.join("share/exl3"))?;
                 let local = shared::local_workspace(input.expert_catalog()?, Some(&path), gpus, prefill.unit_rows)?;
                 assert!(matches!(local, shared::LocalPackage::Missing(_)));
-                let error = admit(Options { decode_graphs: true, full_format: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), sliding_format: cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.into(), host: shared::HostInput { total: 256 << 30, available: 256 << 30,
+                let error = admit(Options { decode_graphs: true, full_format: kv, sliding_format: kv, host: shared::HostInput { total: 256 << 30, available: 256 << 30,
                     reserve: 8 << 30, prefix_bytes: Some(0), prefix_entries: opts.mimo_prefix_entries,
                     media_bytes: opts.media_cache_bytes, device_sampling: true }, cfg: &cfg, core: &core, catalog: input.expert_catalog()?,
                     manifest: &inventory,
@@ -444,7 +456,7 @@ mod tests {
 
                     headroom_bytes: cuteafd_loader::placement::reserve::gpu("muse_spark"), spark_ranks: sparks, prefill, slots: 16, decode_rows: 64,
                     mark_slots: cuteafd_core::prefix::mark_slots_with_host(16, opts.mimo_prefix_entries,
-                        shared::mark_bytes(&cfg, 1), opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)),
+                        shared::mark_bytes_with_sliding(&cfg, 1, kv), opts.mimo_prefix_mark_bytes, opts.host_cache_bytes != Some(0)),
                     max_context: Some(opts.context_tokens), pool_tokens: None, onboard: Onboard::Auto,
 
                 spark_rank_bytes: cuteafd_loader::serving_capacity::spark_memory::serving_bytes(),

@@ -79,7 +79,8 @@ def test_hy4_flash_launcher_composes_0spark_and_spark_argv(tmp_path: Path) -> No
     assert _flag(marked_serve, "--decode-rows") == _flag(marked_plan, "--decode-rows") == "32"
     assert (_flag(serve_max, "--device"), _flag(serve_max, "--split-device")) == ("0", "1")
     assert _flag(serve_max, "--core-view") == "original"
-    assert _flag(serve_max, "--mla-kv-cache") == "fp8"
+    assert _flag(serve_max, "--mla-kv-cache") == "i8"
+    assert _flag(serve_max, "--swa-kv-cache") == "i8"
     assert _flag(serve_max, "--rtx-expert-layers") == "auto"
     assert "--peers" not in shlex.split(serve_max)
     # 1x RTX + 4 Sparks k6-compact
@@ -316,6 +317,7 @@ def test_hy4_tp2_dflash_defaults_on_for_dual_rtx_dfly2_and_honors_off(
               "mlp_layer_types": ["dense"] + ["sparse"] * 41}
     keys = (
         "SPARK_COUNT=0\nRTX_GPUS=2\nEXPERT_BACKEND=local\nATTENTION_PLACEMENT=heads\n"
+        "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\n"
         f"SPECULATOR={speculator}\nVISION=off\nAUDIO=off\nDECODE_ROWS=32\n"
     )
     if setting is not None:
@@ -396,12 +398,13 @@ def test_inkling_bundled_drafter_matches_plan_and_serve(tmp_path: Path, cache: s
     assert _flag(plan, "--speculator") == "dspark"
     assert _flag(serve, "--draft-kv-cache") == _flag(plan, "--draft-kv-cache") == cache
     assert _flag(serve, "--gqa-kv-cache") == _flag(plan, "--gqa-kv-cache") == target
+    assert _flag(serve, "--swa-kv-cache") == "i8"
     assert "--draft-fp8" not in shlex.split(serve)
 
 
 @pytest.mark.parametrize("setting, message", [
     ("DRAFT_KV_CACHE=fp16", "DRAFT_KV_CACHE=fp16 is not a inkling2 KV cache format (supported: fp8, bf16, i8)"),
-    ("SWA_KV_CACHE=fp8", "SWA_KV_CACHE=fp8 is not a inkling2 KV cache format (supported: bf16, i8)"),
+    ("SWA_KV_CACHE=fp8", "SWA_KV_CACHE=fp8 is not a inkling2 KV cache format (supported: i8, bf16)"),
     ("MLA_KV_CACHE=fp8", "MLA_KV_CACHE does not apply to inkling2"),
     ("SPECULATOR_FP8=on", "Inkling SPECULATOR_FP8 must be auto or off"),
     ("SPECULATOR=dflash2", "SPECULATOR=dflash2 does not apply to inkling2"),
@@ -1156,7 +1159,8 @@ def test_muse_dispatches_to_serve_muse_with_its_own_defaults(tmp_path: Path) -> 
     assert _flag(serve, "--prefix-cache-entries") == "20"
     assert _flag(serve, "--vision") == _flag(serve, "--audio") == "off"
     assert _flag(serve, "--max-context-tokens") == "auto"
-    assert _flag(serve, "--gqa-kv-cache") == "bf16"
+    assert _flag(serve, "--gqa-kv-cache") == "i8"
+    assert _flag(serve, "--swa-kv-cache") == "i8"
     for absent in ("--pool-tokens", "--draft", "--mtp",
                    "--prefill-packing", "--expert-partial-bf16-max-rows", "--spark-prefill-reply-format", "--spark-decode-reply-format"):
         assert absent not in serve.split(), absent
@@ -1171,9 +1175,8 @@ def test_muse_dispatches_to_serve_muse_with_its_own_defaults(tmp_path: Path) -> 
     assert lines[probe].endswith("serve-muse --help ")
 
 
-@pytest.mark.parametrize("selection,expected", [("", "bf16"), ("bf16", "bf16"), ("fp8", "fp8"), ("fp8:fp8", "fp8")])
+@pytest.mark.parametrize("selection,expected", [("", "i8"), ("i8", "i8"), ("bf16", "bf16"), ("fp8", "fp8"), ("fp8:fp8", "fp8")])
 def test_muse_target_kv_reaches_plan_and_serve(tmp_path: Path, selection: str, expected: str) -> None:
-    # Until separate layouts serve, qualified equal-format pairs remain usable.
     keys = f"GQA_KV_CACHE={selection}\nSWA_KV_CACHE={expected}\n" if selection else ""
     result = _muse(tmp_path, keys)
     serve, plan = _line(result, "serve-muse --snapshot"), _line(result, "cuteafd plan")
@@ -1192,8 +1195,8 @@ def test_muse_plan_and_serve_share_graph_reserve_and_media_cache(tmp_path: Path)
 
 @pytest.mark.parametrize("keys,expected_gqa,expected_swa", [
     ("GQA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "i8", "i8"),
-    ("GQA_KV_CACHE=fp8\n", "fp8", "bf16"),
-    ("SWA_KV_CACHE=fp8\n", "bf16", "fp8"),
+    ("GQA_KV_CACHE=fp8\n", "fp8", "i8"),
+    ("SWA_KV_CACHE=fp8\n", "i8", "fp8"),
     ("GQA_KV_CACHE=i8:i4\nSWA_KV_CACHE=fp8\n", "i8:i4", "fp8"),
     ("GQA_KV_CACHE=i4\nSWA_KV_CACHE=bf16\n", "i4", "bf16"),
 ])

@@ -2192,11 +2192,12 @@ if [[ $family == inkling2_mini ]]; then
   fi
 fi
 # Hy4 serves fp8 (default), bf16, and opt-in integer records (i8, i8:i8, i4, i4:i8;
-# cuteafd_core::HY4_K2_MLA_KV_SERVING). Hy4-flash serves matched fp8/fp8 (default),
-# bf16/bf16, and the 4 GPU-qualified integer pairs (MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with
-# SWA_KV_CACHE=i8; HY4_FLASH_K2_MLA_KV_SERVING). Both families validate launch regime
-# (placement, decode width, bundled DFly2 / TP2_DFLASH, and installed PROGRAMS.json coverage)
-# below once coordinator split is resolved, before --restart stops any running service.
+# cuteafd_core::HY4_K2_MLA_KV_SERVING). Hy4-flash defaults to i8/i8 and serves the 4
+# GPU-qualified integer pairs (MLA_KV_CACHE=i8|i8:i8|i4|i4:i8 with SWA_KV_CACHE=i8;
+# HY4_FLASH_K2_MLA_KV_SERVING) plus matched fp8/fp8 and bf16/bf16. Both families validate
+# launch regime (placement, decode width, bundled DFly2 / TP2_DFLASH, and installed
+# PROGRAMS.json coverage) below once coordinator split is resolved, before --restart stops
+# any running service.
 if [[ $family == hy4_flash ]]; then
   release_kv_cache hy4_kv MLA_KV_CACHE
   release_kv_cache hy4_swa_kv SWA_KV_CACHE
@@ -2952,10 +2953,10 @@ audio_encoder_hash=""
     fi
   fi
   if [[ "$family" == hy4_flash ]]; then
-    planned_mla_kv="$(jq -r '.resolved_settings.mla_kv_cache.value // "fp8"' <<<"$deployment_json")"
+    planned_mla_kv="$(jq -r '.resolved_settings.mla_kv_cache.value // "i8"' <<<"$deployment_json")"
     [[ "$planned_mla_kv" == "$hy4_kv" ]] ||
       release_die "the deployment plan sizes $planned_mla_kv MLA KV records, not MLA_KV_CACHE=$hy4_kv"
-    planned_swa_kv="$(jq -r '.resolved_settings.swa_kv_cache.value // "fp8"' <<<"$deployment_json")"
+    planned_swa_kv="$(jq -r '.resolved_settings.swa_kv_cache.value // "i8"' <<<"$deployment_json")"
     [[ "$planned_swa_kv" == "$hy4_swa_kv" ]] ||
       release_die "the deployment plan sizes $planned_swa_kv SWA KV records, not SWA_KV_CACHE=$hy4_swa_kv"
   fi

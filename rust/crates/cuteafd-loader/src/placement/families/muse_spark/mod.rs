@@ -115,7 +115,7 @@ pub fn ring_rows(cfg: &MuseSparkConfig) -> Result<u64> {
 
 /// Bytes of one retained mark on one rank: each sliding layer's visible window.
 pub fn mark_bytes(cfg: &MuseSparkConfig, ranks: usize) -> u64 {
-    mark_bytes_with_format(cfg, ranks, cuteafd_core::GqaRowKvLayout::Bf16)
+    mark_bytes_with_sliding(cfg, ranks, crate::families::muse_spark::cache::DEFAULT_KV)
 }
 
 pub fn mark_bytes_with_format(cfg: &MuseSparkConfig, ranks: usize,

@@ -172,9 +172,8 @@ pub struct LayoutOptions {
     /// Kimi MLA DFlash2 drafter ring records (`DRAFT_KV_CACHE`; its block dSpark takes
     /// `draft_kv_cache` planes), independent of the target's `mla_kv`.
     pub kimi_mla_draft_kv: cuteafd_core::MlaKvLayout,
-    /// Hy4-flash SWA-512 ring records (`SWA_KV_CACHE` latent, `mla_kv`'s RoPE key); `None`
-    /// stores the `mla_kv` record.
-    pub hy4_swa_kv: Option<cuteafd_core::MlaKvLayout>,
+    /// Hy4-flash DSA and SWA-512 ring records (`MLA_KV_CACHE` and `SWA_KV_CACHE`, default `i8`/`i8`).
+    pub hy4_flash_kv: crate::families::hy4_flash::records::KvFormats,
     pub draft_context_window: usize,
     /// Explicit MiMo DFlash context arena; does not widen its draft batch.
     pub draft_context_slots: Option<u64>,
@@ -200,7 +199,9 @@ pub struct LayoutOptions {
     pub step5_kv: crate::serving_capacity::step5::Step5KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub inkling_swa_kv: cuteafd_core::GqaRowServingLayout,
+    pub inkling_mini_swa_kv: cuteafd_core::GqaRowServingLayout,
     pub inkling_kv: cuteafd_core::GqaRowServingLayout,
+    pub inkling_mini_kv: cuteafd_core::GqaRowServingLayout,
     /// Selected Qwen projection/head residency, matching serve-qwen4.
     pub qwen_representation: crate::families::qwen4::resident::Qwen4Representation,
     /// Qwen immutable attention scratch override.
@@ -382,7 +383,7 @@ impl Default for LayoutOptions {
             minimax_draft_kv: cuteafd_core::GqaPlaneKvLayout::Bf16,
             ml4_draft_kv: cuteafd_core::MlaKvLayout::Fp8,
             kimi_mla_draft_kv: cuteafd_core::MlaKvLayout::Fp8,
-            hy4_swa_kv: None,
+            hy4_flash_kv: crate::families::hy4_flash::records::DEFAULT_KV,
             draft_context_window: 0,
             draft_context_slots: None,
             decode_graphs: true,
@@ -393,12 +394,14 @@ impl Default for LayoutOptions {
             context_tokens: 0,
             native_mtp_layers: 3,
             minimax_kv: cuteafd_ffi::minimax_m3::KvLayout::Fp8,
-            dense_qwen_kv: cuteafd_core::GqaRowServingLayout::Fp8,
+            dense_qwen_kv: cuteafd_core::GqaRowServingLayout::I8,
             qwen_kv: cuteafd_core::GqaRowServingLayout::Fp8,
             step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
-            muse_kv: crate::families::muse_spark::cache::DEFAULT_KV.into(),
-            inkling_swa_kv: crate::families::inkling2::execution::RING_LAYOUT,
+            muse_kv: crate::families::muse_spark::cache::MuseKvFormats::DEFAULT,
+            inkling_swa_kv: crate::families::inkling2::DEFAULT_SWA_KV,
+            inkling_mini_swa_kv: crate::families::inkling2::execution::RING_LAYOUT,
             inkling_kv: crate::families::inkling2::DEFAULT_KV,
+            inkling_mini_kv: cuteafd_core::GqaRowServingLayout::Fp8,
             qwen_representation: crate::families::qwen4::resident::Qwen4Representation {
                 fp8_projections: false, fp8_head: false },
             qwen_attention_plan_rows: None,
@@ -1628,7 +1631,7 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
         native_mtp_layers: if matches!(id, "deepseek_v4" | "qwen4") { shape.native_layers } else { 0 },
         mimo_kv: crate::families::mimo_v2::MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv },
         minimax_kv: options.minimax_kv, dense_qwen_kv: options.dense_qwen_kv, qwen_kv: options.qwen_kv, mla_kv: options.mla_kv,
-        hy4_swa_kv: options.hy4_swa_kv, step5_kv: options.step5_kv, muse_kv: options.muse_kv,
+        hy4_flash_kv: options.hy4_flash_kv, step5_kv: options.step5_kv, muse_kv: options.muse_kv,
         prefill_rows: report.prefill_unit_rows.unwrap_or(admitted_rows.unwrap_or(shape.prefill_rows)),
         prefill_span_rows: admitted_rows.unwrap_or(0),
         glmf_index: options.glmf_index, kda_state_bytes: options.glmf_kda_state.bytes(),

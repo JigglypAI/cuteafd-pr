@@ -146,9 +146,9 @@ def fake_resolved_settings(args, family, sparks):
         if value("--mla-kv-cache", "fp8") != "fp8":
             result["mla_kv_cache"] = {"value": value("--mla-kv-cache"), "provenance": "explicit"}
     if family == "hy4_flash":
-        if value("--mla-kv-cache", "fp8") != "fp8":
+        if value("--mla-kv-cache", "i8") != "i8":
             result["mla_kv_cache"] = {"value": value("--mla-kv-cache"), "provenance": "explicit"}
-        if value("--swa-kv-cache", "fp8") != "fp8":
+        if value("--swa-kv-cache", "i8") != "i8":
             result["swa_kv_cache"] = {"value": value("--swa-kv-cache"), "provenance": "explicit"}
     if family == "hy4" and value("--mla-kv-cache", "fp8") != "fp8":
         result["mla_kv_cache"] = {"value": value("--mla-kv-cache"), "provenance": "explicit"}

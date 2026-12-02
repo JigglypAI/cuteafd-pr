@@ -115,7 +115,7 @@ impl LanePlanes {
     pub const SPAN: [&'static str; 5] = ["hidden", "residual", "route_ids", "route_weights", "expert_wire"];
 
     pub fn with_waves(cfg: &MuseSparkConfig, ranks: usize, rows: usize, waves: usize) -> Result<Self> {
-        Self::with_format(cfg, ranks, rows, waves, cuteafd_core::GqaRowKvLayout::Bf16)
+        Self::with_sliding_format(cfg, ranks, rows, waves, super::cache::DEFAULT_KV)
     }
 
     pub fn with_format(cfg: &MuseSparkConfig, ranks: usize, rows: usize, waves: usize,
@@ -216,7 +216,7 @@ mod tests {
         let pair = LanePlanes::new(&cfg, 2, 2752)?;
         assert_eq!(whole.planes["q"], 2752 * 8192 * 2);
         assert_eq!(pair.planes["q"] * 2, whole.planes["q"]);
-        assert_eq!(pair.planes["kv_step"], 2752 * 8 * 64 * 2 * 2);
+        assert_eq!(pair.planes["kv_step"], 2752 * crate::families::muse_spark::cache::DEFAULT_KV.record_bytes(8, 64));
         assert_eq!(whole.planes["expert_wire"], 2752 * 4224);
         assert!(!whole.planes.contains_key("o_core") && !whole.planes.contains_key("o_reduced"));
         assert_eq!((pair.planes["o_core"], pair.planes["o_reduced"]), (2752 * 8192 * 4, 2752 * 8192 * 4));

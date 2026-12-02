@@ -438,8 +438,8 @@ fn layout_picks_its_spark_range_and_onboards_by_default() { plan_matrix(2); }
 #[test]
 fn layout_plans_every_spark_world_on_one_rtx() { plan_matrix(1); }
 
-/// Automatic context follows the admitted pool; an explicit 1M pin still
-/// reports the typed capacity shortfall on one RTX.
+/// Automatic context follows the admitted pool (default `i8` reaches 1M on one
+/// RTX); an explicit 1M pin under BF16 still reports the typed capacity shortfall.
 #[test]
 fn automatic_context_fits_one_rtx_and_full_context_pin_reports_shortfall() {
     let dir = snapshot(&all_layers());
@@ -449,8 +449,16 @@ fn automatic_context_fits_one_rtx_and_full_context_pin_reports_shortfall() {
     let report = input.plan(&options).unwrap();
     assert!(report.fits && report.wip_launchable(), "{:?}", report.hints);
     let pool = report.memory_layout.as_ref().unwrap().pool_tokens;
-    assert!((262144..1 << 20).contains(&pool));
-    assert_eq!(report.phase_ledger.as_ref().unwrap().served_context_tokens, pool);
+    assert!(pool >= 1 << 20, "default i8 pool on 1 RTX + 4 Sparks: {pool}");
+    assert_eq!(report.phase_ledger.as_ref().unwrap().served_context_tokens, 1 << 20);
+    // BF16 on one RTX is fit-capped below 1M: automatic context clamps to the pool
+    // and an explicit 1M pin reports the typed shortfall.
+    options.layout.as_mut().unwrap().muse_kv = cuteafd_core::GqaRowKvLayout::Bf16.into();
+    let bf16_report = input.plan(&options).unwrap();
+    assert!(bf16_report.fits && bf16_report.wip_launchable(), "{:?}", bf16_report.hints);
+    let bf16_pool = bf16_report.memory_layout.as_ref().unwrap().pool_tokens;
+    assert!((262144..1 << 20).contains(&bf16_pool));
+    assert_eq!(bf16_report.phase_ledger.as_ref().unwrap().served_context_tokens, bf16_pool);
     options.layout.as_mut().unwrap().context_tokens = 1 << 20;
     let report = input.plan(&options).unwrap();
     assert!(!report.fits && !report.wip_launchable(), "{:?}", report.hints);
@@ -508,7 +516,8 @@ fn plan_matrix(column: usize) {
             // grows into the memory the admitted layout leaves.
             assert!(memory.pool_tokens >= if rtx == 1 { MIN_CARD_CONTEXT } else { 2 << 20 });
             if rtx == 2 { assert!(memory.pool_tokens >= 2 << 20, "the pool grows beyond the target into memory"); }
-            else { assert!(memory.pool_tokens < 1 << 20, "one RTX is fit-capped below the compiled context"); }
+            else { assert!(memory.pool_tokens >= 1 << 20 && memory.pool_tokens < 2 << 20,
+                "one RTX with default i8 KV exceeds 1M context and stays below the 2M target: {}", memory.pool_tokens); }
         }
         if (rtx, ranks) == (2, 6) {
             assert!(report.fits && report.placement_supported, "{:?}", report.hints);
@@ -850,7 +859,8 @@ fn drafter_is_charged_on_the_head_gpu_and_must_match_the_target_head() {
         .filter(|item| item.group != "full-layer KV (paged K+V records)").map(|item| item.bytes).sum::<u64>();
     assert_eq!(fixed(draft_device) - fixed(device), charged);
     let page_rows = crate::families::muse_spark::cache::PAGE_ROWS;
-    let page_bytes = (cfg.kv_record_bytes() * cfg.full_layers()) as u64 * page_rows;
+    let record_bytes = crate::families::muse_spark::cache::DEFAULT_KV.record_bytes(cfg.kv_heads, cfg.head_dim);
+    let page_bytes = (record_bytes * cfg.full_layers()) as u64 * page_rows;
     let context = crate::placement::ArchContext::for_device("sm_120", device.capacity_bytes).context_bytes;
     let available = device.capacity_bytes - context - fixed(device);
     assert_eq!(memory.pool_tokens, available / page_bytes * page_rows);
@@ -916,6 +926,7 @@ fn media_auto_off_disables_component_bytes() {
     options.vision = MediaMode::Off;
     options.audio = MediaMode::Off;
     let opts = options.layout.as_mut().unwrap();
+    opts.concurrency = 16;
     opts.context_tokens = 4096;
     opts.pool_tokens = Some(4096);
     opts.onboard = Some(crate::placement::OnboardSetting::Layers(0));

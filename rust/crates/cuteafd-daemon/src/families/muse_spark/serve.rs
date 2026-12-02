@@ -60,8 +60,8 @@ pub(crate) struct ServeArgs {
     /// Fixed draft depth; absent lets the shared policy choose up to the drafter's block.
     #[command(flatten)]
     pub draft_length: crate::shared::draft::length::DraftLength,
-    /// Target full-attention page record. BF16 is the qualified default.
-    #[arg(long = "gqa-kv-cache", default_value = "bf16", value_parser = parse_target_kv)]
+    /// Target full-attention page record (`GQA_KV_CACHE`, default `i8`).
+    #[arg(long = "gqa-kv-cache", default_value = "i8", value_parser = parse_target_kv)]
     pub kv_cache: cuteafd_core::GqaRowServingLayout,
     /// Sliding target ring. A direct legacy command that names only the full
     /// format retains its old uniform record on both layer kinds.
@@ -131,9 +131,9 @@ impl ServeArgs {
 
     fn kv_formats(&self) -> Result<cuteafd_loader::families::muse_spark::cache::MuseKvFormats> {
         use cuteafd_core::PhysicalKvLayout;
-        use cuteafd_loader::families::muse_spark::cache::{MuseKvFormats, DEFAULT_KV};
+        use cuteafd_loader::families::muse_spark::cache::MuseKvFormats;
         let sliding = self.swa_kv_cache.or_else(|| self.kv_cache.legacy().map(|layout| layout.format().k));
-        Ok(MuseKvFormats::resolve(DEFAULT_KV.into(), Some(self.kv_cache.format()), sliding)?)
+        Ok(MuseKvFormats::resolve(MuseKvFormats::DEFAULT, Some(self.kv_cache.format()), sliding)?)
     }
 
     pub(super) fn validate(&self) -> Result<()> {
@@ -681,7 +681,9 @@ mod tests {
     #[test]
     fn target_kv_selection_does_not_change_the_drafter() -> Result<()> {
         use cuteafd_core::{GqaRowKvLayout, GqaRowServingLayout, WindowedPlaneKvLayout};
-        assert_eq!(args(&[])?.kv_cache, GqaRowKvLayout::Bf16.into());
+        assert_eq!(args(&[])?.kv_cache, GqaRowServingLayout::I8);
+        assert_eq!(args(&[])?.kv_formats()?, cuteafd_loader::families::muse_spark::cache::MuseKvFormats::DEFAULT);
+        assert_eq!(args(&[])?.draft_kv_cache, WindowedPlaneKvLayout::Fp8);
         let selected = args(&["--gqa-kv-cache", "fp8"])?;
         assert_eq!(selected.kv_cache, GqaRowKvLayout::Fp8.into());
         assert_eq!(selected.draft_kv_cache, WindowedPlaneKvLayout::Fp8);

@@ -316,8 +316,13 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
     let routed = (0..cfg.layers).collect::<Vec<_>>();
     let placement = if gpus == 1 { crate::placement::AttentionPlacement::Heads } else { request.attention };
     let parts = if placement == crate::placement::AttentionPlacement::Layers { 1 } else { gpus };
-    super::validate_integer_target_records(request.manifest.as_deref(), false, parts, decode_rows as usize,
-        request.kv_format, request.swa_format).map_err(|e| refused(e.to_string(), "Install matching Inkling integer KV exports."))?;
+    let bare_default_plan = matches!(request.coordinator, Coordinator::Planned { .. })
+        && request.manifest.is_none()
+        && (request.kv_format, request.swa_format) == (super::DEFAULT_KV, super::DEFAULT_SWA_KV);
+    if !bare_default_plan {
+        super::validate_integer_target_records(request.manifest.as_deref(), false, parts, decode_rows as usize,
+            request.kv_format, request.swa_format).map_err(|e| refused(e.to_string(), "Install matching Inkling integer KV exports."))?;
+    }
     let body_rows = shape.rows.max(u64::from(decode_rows)) as usize;
     let program_sets = match (&request.coordinator, request.manifest.as_deref()) {
         (Coordinator::Planned { .. }, Some(manifest)) => (0..gpus).map(|rank| {

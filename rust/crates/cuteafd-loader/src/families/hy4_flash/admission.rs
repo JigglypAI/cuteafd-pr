@@ -628,12 +628,17 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             draft_tp: request.dfly2.then_some(if request.tp2_dflash { 2 } else { 1 }),
         },
     );
-    crate::families::hy4_records::require_installed("Hy4-flash", request.manifest_path, &records).map_err(|error| {
-        refused(
-            format!("{error:#}"),
-            "Use a build that exports these records' Hy4-flash programs, or BF16 or FP8 KV records.",
-        )
-    })?;
+    let bare_default_plan = matches!(request.coordinator, Coordinator::Planned { .. })
+        && request.manifest_path.is_none()
+        && super::records::KvFormats { dsa: request.kv_format, swa: request.swa_format } == super::records::DEFAULT_KV;
+    if !bare_default_plan {
+        crate::families::hy4_records::require_installed("Hy4-flash", request.manifest_path, &records).map_err(|error| {
+            refused(
+                format!("{error:#}"),
+                "Use a build that exports these records' Hy4-flash programs, or BF16 or FP8 KV records.",
+            )
+        })?;
+    }
     let draft = request.dfly2.then(|| {
         use super::{draft, Hy4DflyConfig};
         let checkpoint = request.checkpoint;

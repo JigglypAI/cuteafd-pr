@@ -567,8 +567,8 @@ fn automatic_spark_count_retains_native_wip_zero_spark_candidate() {
 #[test]
 fn dense_default_kv_is_compact_in_planner_and_cache_geometry() {
     use cuteafd_core::GqaRowServingLayout;
-    assert_eq!(plan::layout::LayoutOptions::default().dense_qwen_kv, GqaRowServingLayout::Fp8);
-    assert_eq!(crate::serving_capacity::CacheOptions::default().dense_qwen_kv, GqaRowServingLayout::Fp8);
+    assert_eq!(plan::layout::LayoutOptions::default().dense_qwen_kv, GqaRowServingLayout::I8);
+    assert_eq!(crate::serving_capacity::CacheOptions::default().dense_qwen_kv, GqaRowServingLayout::I8);
 }
 
 #[test]

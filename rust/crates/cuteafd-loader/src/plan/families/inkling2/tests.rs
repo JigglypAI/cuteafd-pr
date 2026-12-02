@@ -427,28 +427,28 @@ fn installed_native_measured_five_sparks_fit_with_exact_ledgers() -> anyhow::Res
     // into the memory the admitted layout leaves.
     let pool = report.memory_layout.as_ref().unwrap().pool_tokens;
     assert!(pool >= 2_097_152, "pool {pool} grew into the memory bound");
-    let mut fp8_options = options.clone();
-    fp8_options.layout.as_mut().unwrap().inkling_kv = crate::families::inkling2::DEFAULT_KV;
-    assert_eq!(fp8_options.layout.as_ref().unwrap().inkling_kv,
-        cuteafd_core::GqaRowServingLayout::Fp8);
-    let fp8 = input.plan(&fp8_options)?;
-    assert!(fp8.fits && fp8.placement_supported && fp8.native_serving_admitted, "{:?}", fp8.hints);
-    let fp8_pool = fp8.memory_layout.as_ref().unwrap().pool_tokens;
-    assert!(fp8_pool >= 2_097_152, "fp8 pool {fp8_pool} grew into the memory bound");
-    println!("Inkling native 1RTX+6S pool {pool}->{fp8_pool}: BF16->FP8 onboard {:?}->{:?}, global KV 64GiB->33GiB",
-        report.onboard_layers, fp8.onboard_layers);
-    assert!(fp8.onboard_layers > report.onboard_layers, "freed global KV must admit more native expert layers");
-    let five = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(5), ..fp8_options.clone() })?;
+    let mut default_options = options.clone();
+    default_options.layout.as_mut().unwrap().inkling_kv = crate::families::inkling2::DEFAULT_KV;
+    assert_eq!(default_options.layout.as_ref().unwrap().inkling_kv,
+        cuteafd_core::GqaRowServingLayout::I8);
+    let compact = input.plan(&default_options)?;
+    assert!(compact.fits && compact.placement_supported && compact.native_serving_admitted, "{:?}", compact.hints);
+    let compact_pool = compact.memory_layout.as_ref().unwrap().pool_tokens;
+    assert!(compact_pool >= 2_097_152, "compact pool {compact_pool} grew into the memory bound");
+    println!("Inkling native 1RTX+6S pool {pool}->{compact_pool}: BF16->I8 onboard {:?}->{:?}",
+        report.onboard_layers, compact.onboard_layers);
+    assert!(compact.onboard_layers > report.onboard_layers, "freed global KV must admit more native expert layers");
+    let five = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(5), ..default_options.clone() })?;
     assert!(five.fits && five.placement_supported && five.native_serving_admitted, "{:?}", five.hints);
     for device in five.memory_layout.as_ref().unwrap().devices.iter()
         .filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Spark) {
         assert_eq!(device.capacity_bytes, crate::serving_capacity::spark_memory::serving_bytes()[device.index as usize]);
         assert!(device.used_bytes() <= device.capacity_bytes);
-        println!("Inkling native default FP8 five-Spark rank {}: used={} capacity={} headroom={}",
+        println!("Inkling native default I8 five-Spark rank {}: used={} capacity={} headroom={}",
             device.index, device.used_bytes(), device.capacity_bytes, device.capacity_bytes - device.used_bytes());
     }
-    let refused = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(4), ..fp8_options })?;
-    println!("Inkling native default FP8 four-Spark fit={} supported={}: {:?}",
+    let refused = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(4), ..default_options })?;
+    println!("Inkling native default I8 four-Spark fit={} supported={}: {:?}",
         refused.fits, refused.placement_supported, refused.hints);
     assert!(!refused.fits && !refused.placement_supported);
     assert!(refused.hints.iter().any(|hint| hint.what.contains("joint admission refused")), "{:?}", refused.hints);

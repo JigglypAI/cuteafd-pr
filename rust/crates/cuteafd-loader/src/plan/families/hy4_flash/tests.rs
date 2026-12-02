@@ -493,7 +493,18 @@ pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::Pa
     }
     let manifest = dir.path().join("share/PROGRAMS.json");
     std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
-    std::fs::write(&manifest, r#"{"programs":[]}"#).unwrap();
+    let mut default_programs = std::collections::BTreeMap::new();
+    for scope in [
+        crate::families::hy4_records::RecordScope { gpus: 1, context_split: false, draft_tp: Some(1) },
+        crate::families::hy4_records::RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) },
+    ] {
+        default_programs.extend(crate::families::hy4_flash::records::record_programs(
+            crate::families::hy4_flash::records::DEFAULT_KV,
+            scope,
+        ));
+    }
+    let default_manifest = crate::families::hy4_records::exported_manifest(&default_programs);
+    std::fs::write(&manifest, default_manifest.to_string()).unwrap();
     for (tp, intermediate) in [(1usize, 1536usize), (2, 768)] {
         let root = dir.path().join(format!("lib/exl3/exl3-hy4f-k45-mul1/rtx-tp{tp}"));
         for capacity in crate::placement::inventory::exl3_capacities(4096) {
@@ -585,10 +596,18 @@ fn installed_hy4_flash_plan_across_all_mc_views_and_two_cards() {
 
     // 3. Verify 2x RTX + 2 Sparks plans cleanly with real SM121 Spark census, non-replicated 2-GPU
     //    default attention, and real MappedPlacement host Engram (61.47 GiB on host, 0 on GPU/Spark).
+    let no_local_pkg = tempfile::tempdir().expect("tempdir");
+    let no_local_manifest = no_local_pkg.path().join("PROGRAMS.json");
+    let default_records = crate::families::hy4_flash::records::record_programs(
+        crate::families::hy4_flash::records::DEFAULT_KV,
+        crate::families::hy4_records::RecordScope { gpus: 2, context_split: true, draft_tp: Some(2) },
+    );
+    std::fs::write(&no_local_manifest, crate::families::hy4_records::exported_manifest(&default_records).to_string())
+        .expect("write default Hy4-flash manifest");
     let mut layout = LayoutOptions::default();
     layout.rtx_bytes = vec![96u64 << 30, 96u64 << 30];
     layout.host_memory = Some((512 << 30, 400 << 30));
-    layout.workspace_manifest = Some(std::path::PathBuf::from("/nonexistent/PROGRAMS.json"));
+    layout.workspace_manifest = Some(no_local_manifest);
     let mut opts = PlanOptions::default();
     opts.placement = ExpertPlacement::Sparks { ranks: 2 };
     opts.layout = Some(layout);
@@ -883,9 +902,10 @@ fn hy4_flash_cache_geometry_sizes_dsa_pages_and_swa_rings_from_their_own_records
     let pending = dsa * (cfg.indexer_compress_ratio - 1) * cfg.indexer_head_dim * 4;
     for (mla, ring) in [(Fp8, None), (Bf16, None), (Fp8, Some(I8)), (Fp8, Some(Bf16)), (I8, Some(I8)), (I4, Some(I8)),
         (I4RopeI8, Some(I8RopeI8)), (I8RopeI8, Some(I8RopeI8)), (I4, Some(Bf16)), (I4, None)] {
-        let one = model.cache_geometry(CacheOptions { coordinator_ranks: 1, mla_kv: mla, hy4_swa_kv: ring,
-            ..CacheOptions::default() })?.expect("1-GPU cache geometry");
         let ring = ring.unwrap_or(mla);
+        let one = model.cache_geometry(CacheOptions { coordinator_ranks: 1,
+            hy4_flash_kv: crate::families::hy4_flash::records::KvFormats { dsa: mla, swa: ring },
+            ..CacheOptions::default() })?.expect("1-GPU cache geometry");
         let layout = CacheLayout::for_unit(cfg, mla, ring, 1, dsa, swa, 4096)?;
         assert_eq!(one.ranks[0].persistent_unit_bytes,
             (dsa * (64 * mla.record_bytes() + 64 / cfg.indexer_compress_ratio * INDEX_GROUP_RECORD_BYTES)) as u64, "{mla} {ring}");
@@ -1173,7 +1193,7 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
         host.gpu_count = gpus;
         let mut layout = host.layout();
         layout.workspace_manifest = Some(manifest.clone());
-        (layout.mla_kv, layout.hy4_swa_kv) = (formats.dsa, Some(formats.swa));
+        layout.hy4_flash_kv = formats;
         let opts = PlanOptions { coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::Local,
             attention_placement: attention, vision: crate::plan::MediaMode::Off, layout: Some(layout), ..Default::default() };
         let report = input.plan(&opts).unwrap();
@@ -1321,7 +1341,7 @@ fn hy4_flash_integer_plans_admit_unequal_2x_rtx_gpus() {
             let mut layout = host.layout();
             layout.rtx_bytes = totals.to_vec();
             layout.workspace_manifest = Some(manifest.clone());
-            (layout.mla_kv, layout.hy4_swa_kv) = (formats.dsa, Some(formats.swa));
+            layout.hy4_flash_kv = formats;
             let opts = PlanOptions {
                 coordinator_budget_bytes: totals[0].min(totals[1]),
                 placement: ExpertPlacement::Local,
@@ -1427,7 +1447,7 @@ fn hy4_flash_bf16_and_fp8_plans_reserve_nothing_for_integer_record_programs() {
         host.gpu_count = gpus;
         let mut layout = host.layout();
         layout.workspace_manifest = Some(manifest.clone());
-        (layout.mla_kv, layout.hy4_swa_kv) = (record, Some(record));
+        layout.hy4_flash_kv = crate::families::hy4_flash::records::KvFormats { dsa: record, swa: record };
         let opts = PlanOptions { coordinator_budget_bytes: host.gpu_bytes, placement: ExpertPlacement::Local,
             vision: crate::plan::MediaMode::Off, layout: Some(layout), ..Default::default() };
         let report = input.plan(&opts).unwrap();

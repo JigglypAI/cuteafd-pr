@@ -440,16 +440,16 @@ def test_optional_levers_are_default_off_and_documented():
                 assert lever["families"] == ["Kimi K3"]
                 assert 'draft_context_window="$(get DRAFT_CONTEXT_WINDOW 0)"' in (ROOT / "scripts/launch/run-family.sh").read_text()
             elif key in ("GQA_KV_CACHE", "SWA_KV_CACHE") and lever["families"] == ["Muse"]:
-                # Muse FP8 stores full and sliding layers alike: both keys name it.
+                # Muse defaults to i8/i8; FP8 stores full and sliding layers alike: both keys name it.
                 assert default == "family default"
                 assert "`GQA_KV_CACHE=fp8` with `SWA_KV_CACHE=fp8`" in lever["enable"]
-                assert kv_caches("muse_spark")[key][:2] == ["bf16", "fp8"]
+                assert kv_caches("muse_spark")[key][:3] == ["i8", "bf16", "fp8"]
             elif key in ("MLA_KV_CACHE", "SWA_KV_CACHE") and lever["families"] == ["Hy4-flash"]:
-                # Hy4-flash integer KV pairs MLA i8/i8:i8/i4/i4:i8 with SWA i8; fp8 stays default.
+                # Hy4-flash defaults to i8/i8; opt-in integer MLA records pair with SWA i8.
                 assert default == "family default"
-                assert "`MLA_KV_CACHE=i8`, `i8:i8`, `i4` or `i4:i8` with `SWA_KV_CACHE=i8`" in lever["enable"]
-                assert kv_caches("hy4_flash")["MLA_KV_CACHE"] == ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"]
-                assert kv_caches("hy4_flash")["SWA_KV_CACHE"] == ["fp8", "bf16", "i8"]
+                assert "`MLA_KV_CACHE=i8:i8`, `i4` or `i4:i8` with `SWA_KV_CACHE=i8`" in lever["enable"]
+                assert kv_caches("hy4_flash")["MLA_KV_CACHE"] == ["i8", "bf16", "fp8", "i8:i8", "i4", "i4:i8"]
+                assert kv_caches("hy4_flash")["SWA_KV_CACHE"] == ["i8", "bf16", "fp8"]
             elif key == "MLA_KV_CACHE" and lever["families"] == ["GLM 5.3 / ML4"]:
                 assert default == "family default"
                 assert "`MLA_KV_CACHE=bf16`, `i8`, `i8:i8`, `i4` or `i4:i8`" in lever["enable"]
@@ -686,9 +686,9 @@ def test_removed_kv_cache_spellings_are_unknown():
 
 
 def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
-    assert KV_CACHES["GQA_KV_CACHE"]["Muse"].startswith("`bf16` (default), `fp8` (opt-in),")
-    assert kv_caches("muse_spark") == {"GQA_KV_CACHE": ["bf16", "fp8", "i8", "i8:i4", "i4"],
-                                       "SWA_KV_CACHE": ["bf16", "fp8", "i8"],
+    assert KV_CACHES["GQA_KV_CACHE"]["Muse"].startswith("`i8` (default), `bf16`, `fp8` (opt-in),")
+    assert kv_caches("muse_spark") == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4"],
+                                       "SWA_KV_CACHE": ["i8", "bf16", "fp8"],
                                        "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     assert "distinct GQA/SWA" in KV_CACHES["SWA_KV_CACHE"]["Muse"]
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
@@ -698,9 +698,10 @@ def test_muse_target_kv_precision_is_opt_in_and_draft_is_independent():
 
 
 def test_inkling_global_kv_precision_defaults_fp8_and_accepts_bf16():
-    for family in ("inkling2", "inkling2_mini"):
-        assert kv_caches(family) == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4"], "SWA_KV_CACHE": ["bf16", "i8"],
+    assert kv_caches("inkling2") == {"GQA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i4", "i4"], "SWA_KV_CACHE": ["i8", "bf16"],
                                      "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
+    assert kv_caches("inkling2_mini") == {"GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4"], "SWA_KV_CACHE": ["bf16", "i8"],
+                                          "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"]}
     launcher = (ROOT / "scripts/launch/run-family.sh").read_text()
     assert 'family_args+=(--gqa-kv-cache "$inkling_kv" --swa-kv-cache "$inkling_swa_kv")' in launcher
     assert 'plan_draft_args+=(--gqa-kv-cache "$inkling_kv")' in launcher

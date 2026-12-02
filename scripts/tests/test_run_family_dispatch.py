@@ -1941,8 +1941,8 @@ if "--resolve-settings-only" in args:
                 print(f"Error: selecting CORE_VIEW={view_name}: {cfg_file} missing", file=sys.stderr)
                 sys.exit(2)
         if family == "hy4_flash":
-            mla = named.get("MLA_KV_CACHE", "fp8")
-            swa = named.get("SWA_KV_CACHE", "fp8")
+            mla = named.get("MLA_KV_CACHE", "i8")
+            swa = named.get("SWA_KV_CACHE", "i8")
             mla_int = mla in ("i8", "i8:i8", "i4", "i4:i8")
             swa_int = swa == "i8"
             if swa == "fp8" and mla != "fp8":
@@ -4502,8 +4502,8 @@ def test_inkling_decode_rows_are_forwarded_from_global_key(tmp_path, keys, expec
     assert result.returncode == 0, result.stderr
     lines = result.stderr.splitlines()
     launch = next(line for line in lines if "serve-inkling2" in line and "--snapshot" in line)
-    assert _kv_flag(launch, "--gqa-kv-cache") == "fp8"
-    assert _kv_flag(launch, "--swa-kv-cache") == "bf16"
+    assert _kv_flag(launch, "--gqa-kv-cache") == "i8"
+    assert _kv_flag(launch, "--swa-kv-cache") == "i8"
     if expected_flag is None:
         assert "--decode-rows" not in launch, launch
     else:
@@ -4819,8 +4819,8 @@ def test_ml4_drafter_record_reaches_the_plan_and_serve(tmp_path, value):
     ("step5", "GQA_KV_CACHE=i8:i4\nSWA_KV_CACHE=bf16\n", {"--gqa-kv-cache": "i8:i4", "--swa-kv-cache": "bf16"}),
     ("muse_spark", "GQA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", {"--gqa-kv-cache": "fp8", "--swa-kv-cache": "bf16"}),
     ("muse_spark", "GQA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n", {"--gqa-kv-cache": "i4", "--swa-kv-cache": "i8"}),
-    ("muse_spark", "SWA_KV_CACHE=i8\n", {"--gqa-kv-cache": "bf16", "--swa-kv-cache": "i8"}),
-    ("muse_spark", "DRAFT_KV_CACHE=i8\n", {"--gqa-kv-cache": "bf16", "--swa-kv-cache": "bf16"}),
+    ("muse_spark", "SWA_KV_CACHE=i8\n", {"--gqa-kv-cache": "i8", "--swa-kv-cache": "i8"}),
+    ("muse_spark", "DRAFT_KV_CACHE=i8\n", {"--gqa-kv-cache": "i8", "--swa-kv-cache": "i8"}),
 ])
 def test_p3c_optin_records_launch_without_settings_only_hop(tmp_path, family, keys, expected_flags):
     from test_serve_launch_new_families import STEP5, MUSE
@@ -4913,10 +4913,12 @@ def _kv_lane_launch(tmp_path, family, keys, **kwargs):
 
 @pytest.mark.parametrize("family, keys, served, checked", [
     ("kimi_k3", "", "fp8", False), ("kimi_k3", "MLA_KV_CACHE=bf16\nDRAFT_KV_CACHE=bf16\n", "bf16", False),
-    ("hy4", "MLA_KV_CACHE=bf16:bf16\n", "bf16", False), ("hy4_flash", "", "fp8", False),
+    ("hy4", "MLA_KV_CACHE=bf16:bf16\n", "bf16", False),
+    ("hy4_flash", "MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\n", "fp8", False),
     ("hy4_flash", "MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", "bf16", False),
     # Kimi, Hy4, and Hy4-flash all serve their qualified integer records directly without STUB_K2_KERNELS.
     ("hy4", "MLA_KV_CACHE=i4:i8\n", "i4:i8", True),
+    ("hy4_flash", "", "i8", True),
     ("hy4_flash", "MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", "i8", True),
     ("hy4_flash", "MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=i8\n", "i8:i8", True),
     ("hy4_flash", "MLA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n", "i4", True),
@@ -4931,7 +4933,7 @@ def test_kimi_and_hy4_served_records_skip_the_early_check(tmp_path, family, keys
                              if any(f"{name} --snapshot" in line for name in ("serve-kimi", "serve-hy4", "serve-hy4f"))))
     assert serve[serve.index("--mla-kv-cache") + 1] == served
     if family == "hy4_flash":
-        swa = dict(line.split("=", 1) for line in keys.splitlines()).get("SWA_KV_CACHE", "fp8")
+        swa = dict(line.split("=", 1) for line in keys.splitlines()).get("SWA_KV_CACHE", "i8")
         assert serve[serve.index("--swa-kv-cache") + 1] == swa
     else:
         assert "--swa-kv-cache" not in serve
@@ -5269,11 +5271,12 @@ def test_kimi_fp8_and_bf16_keep_all_four_setups_working(tmp_path, kv, card, extr
 
 
 @pytest.mark.parametrize("keys, rtx, placement, exp_mla, exp_swa", [
-    ("", 1, "auto", "fp8", "fp8"),
-    ("", 1, "heads", "fp8", "fp8"),
-    ("", 2, "auto", "fp8", "fp8"),
-    ("", 2, "context", "fp8", "fp8"),
-    ("", 2, "heads", "fp8", "fp8"),
+    ("", 1, "auto", "i8", "i8"),
+    ("", 1, "heads", "i8", "i8"),
+    ("", 2, "auto", "i8", "i8"),
+    ("", 2, "context", "i8", "i8"),
+    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\n", 1, "auto", "fp8", "fp8"),
+    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\n", 2, "heads", "fp8", "fp8"),
     ("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=bf16\n", 2, "heads", "bf16", "bf16"),
     ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", 1, "auto", "i8", "i8"),
     ("MLA_KV_CACHE=i8:bf16\nSWA_KV_CACHE=i8\n", 1, "heads", "i8", "i8"),
@@ -5310,26 +5313,27 @@ def test_hy4_flash_accepted_kv_pairs_and_placements_reach_plan_and_serve(tmp_pat
 
 
 @pytest.mark.parametrize("keys, rtx, placement, refusal", [
-    # Refusal A: 2-GPU ATTENTION_PLACEMENT=heads with every integer KV pair.
+    # Refusal A: 2-GPU ATTENTION_PLACEMENT=heads with default i8/i8 and every integer KV pair.
+    ("", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
     ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
     ("MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
     ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
     ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\n", 2, "heads", "2-GPU ATTENTION_PLACEMENT=heads"),
     # Refusal B: unqualified mixed float (fp8/bf16), mixed integer/non-integer pairs, fp8 SWA without fp8 MLA, SWA=i4.
     ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=bf16\n", 1, "auto", "non-integer sliding-window layers must match"),
-    ("SWA_KV_CACHE=bf16\n", 2, "context", "non-integer sliding-window layers must match"),
+    ("SWA_KV_CACHE=bf16\n", 2, "context", "requires integer records on both MLA and SWA layers"),
     ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=bf16\n", 1, "auto", "requires integer records on both MLA and SWA layers"),
     ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=bf16\n", 2, "context", "requires integer records on both MLA and SWA layers"),
     ("MLA_KV_CACHE=i8:i8\nSWA_KV_CACHE=bf16\n", 2, "context", "requires integer records on both MLA and SWA layers"),
     ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=bf16\n", 2, "context", "requires integer records on both MLA and SWA layers"),
     ("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=i8\n", 1, "auto", "requires integer records on both MLA and SWA layers"),
     ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=i8\n", 2, "context", "requires integer records on both MLA and SWA layers"),
-    ("SWA_KV_CACHE=i8\n", 2, "context", "requires integer records on both MLA and SWA layers"),
-    ("MLA_KV_CACHE=i8\n", 1, "auto", "only the MLA layers' own FP8"),
+    ("MLA_KV_CACHE=fp8\n", 2, "context", "requires integer records on both MLA and SWA layers"),
+    ("MLA_KV_CACHE=bf16\n", 2, "context", "requires integer records on both MLA and SWA layers"),
+    ("SWA_KV_CACHE=fp8\n", 1, "auto", "only the MLA layers' own FP8"),
     ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=fp8\n", 2, "context", "only the MLA layers' own FP8"),
     ("MLA_KV_CACHE=i4\nSWA_KV_CACHE=fp8\n", 1, "auto", "only the MLA layers' own FP8"),
     ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=fp8\n", 2, "context", "only the MLA layers' own FP8"),
-    ("MLA_KV_CACHE=bf16\n", 2, "context", "only the MLA layers' own FP8"),
     ("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=fp8\n", 1, "auto", "only the MLA layers' own FP8"),
     ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=i4\n", 1, "auto", "is not a hy4_flash KV cache format"),
     ("MLA_KV_CACHE=bf16\nSWA_KV_CACHE=i4\n", 1, "auto", "is not a hy4_flash KV cache format"),
@@ -5550,12 +5554,17 @@ def test_hy4_flash_early_kv_check_passes_resolved_speculator(tmp_path, speculato
 
 
 @pytest.mark.parametrize("extra,resolved_settings,expected_error", [
-    ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n",
+    ("MLA_KV_CACHE=fp8\nSWA_KV_CACHE=fp8\n",
      {"coordinator_weight_budget_gib": {"value": 96.0, "provenance": "auto"}},
+     "the deployment plan sizes i8 MLA KV records, not MLA_KV_CACHE=fp8"),
+    ("MLA_KV_CACHE=i8\nSWA_KV_CACHE=i8\n",
+     {"coordinator_weight_budget_gib": {"value": 96.0, "provenance": "auto"},
+      "mla_kv_cache": {"value": "fp8", "provenance": "explicit"}},
      "the deployment plan sizes fp8 MLA KV records, not MLA_KV_CACHE=i8"),
     ("MLA_KV_CACHE=i4:i8\nSWA_KV_CACHE=i8\n",
      {"coordinator_weight_budget_gib": {"value": 96.0, "provenance": "auto"},
-      "mla_kv_cache": {"value": "i4:i8", "provenance": "explicit"}},
+      "mla_kv_cache": {"value": "i4:i8", "provenance": "explicit"},
+      "swa_kv_cache": {"value": "fp8", "provenance": "explicit"}},
      "the deployment plan sizes fp8 SWA KV records, not SWA_KV_CACHE=i8"),
 ])
 def test_hy4_flash_serve_never_starts_with_a_record_its_plan_did_not_size(tmp_path, extra, resolved_settings, expected_error):
@@ -7475,13 +7484,13 @@ def test_dense_prefill_scoring_needs_no_launch_option(tmp_path, kv):
     launch = next(line for line in result.stderr.splitlines() if "serve-qwen35 --snapshot" in line)
     plans = [line for line in result.stderr.splitlines() if "cuteafd plan " in line]
     preflights = [line for line in plans if "--resolve-settings-only" in line]
-    assert len(preflights) == (1 if kv not in (None, "fp8") else 0)
+    assert len(preflights) == (1 if kv not in (None, "i8") else 0)
     if preflights:
         assert "/run/cuteafd-p3d-kv-check.config" in preflights[0]
     plan = next(line for line in plans if "--resolve-settings-only" not in line)
     assert "--full-prefill-logits" not in launch
     assert "--full-prefill-logits" not in plan
-    expected_kv = kv or "fp8"
+    expected_kv = kv or "i8"
     assert f"--gqa-kv-cache {expected_kv}" in launch
     assert f"--gqa-kv-cache {expected_kv}" in plan
 

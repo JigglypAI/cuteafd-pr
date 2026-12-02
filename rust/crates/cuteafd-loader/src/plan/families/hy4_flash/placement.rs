@@ -78,7 +78,7 @@ pub(super) fn layout(
     };
     report.attention_placement = attention;
 
-    let kv_format = opts.mla_kv;
+    let kv_format = opts.hy4_flash_kv.dsa;
     let sequences = opts.resolved_concurrency("hy4_flash");
     let manifest_path = opts.workspace_manifest.clone().or_else(|| {
         let path = std::path::PathBuf::from("/opt/cuteafd/share/PROGRAMS.json");
@@ -117,7 +117,7 @@ pub(super) fn layout(
         dfly2: opts.hy4_dfly2,
         tp2_dflash,
         kv_format,
-        swa_format: opts.hy4_swa_kv.unwrap_or(kv_format),
+        swa_format: opts.hy4_flash_kv.swa,
         manifest_path: manifest_path.as_deref(),
         coordinator: Coordinator::Planned { rtx_bytes: opts.rtx_bytes.clone() },
         attention,

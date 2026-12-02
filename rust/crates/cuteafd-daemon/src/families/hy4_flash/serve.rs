@@ -49,8 +49,8 @@ pub(crate) struct ServeArgs {
     pub peers: Vec<SocketAddr>,
     #[arg(long)]
     pub pool_tokens: Option<u64>,
-    /// `MLA_KV_CACHE`: the DSA layers' MLA records (`content[:rope]`).
-    #[arg(long = "mla-kv-cache", default_value = "fp8")]
+    /// `MLA_KV_CACHE`: the DSA layers' MLA records (`content[:rope]`, default `i8`).
+    #[arg(long = "mla-kv-cache", default_value = "i8")]
     pub kv_format: MlaKvLayout,
     /// `SWA_KV_CACHE`: the SWA-512 rings' latent (`bf16`, `i8`, or `fp8` with FP8 MLA records), with
     /// the MLA records' RoPE key. Absent, the rings store the MLA record.
@@ -1025,8 +1025,8 @@ mod tests {
     #[tokio::test]
     async fn serve_hy4f_refuses_wide_decode_before_opening_checkpoint() -> anyhow::Result<()> {
         let base = ["cuteafd", "serve-hy4f", "--snapshot", "/not-opened", "--native-lib", "/not-opened.so",
-            "--decode-rows", "128", "--attention-placement", "heads"];
-        for extra in [&[][..], &["--split-device", "1"][..]] {
+            "--decode-rows", "128"];
+        for extra in [&["--attention-placement", "heads"][..], &["--split-device", "1", "--attention-placement", "context"][..]] {
             let crate::cli::Commands::ServeHy4f(args) = crate::cli::Cli::try_parse_from(base.iter().chain(extra))?.command
                 else { anyhow::bail!("not serve-hy4f") };
             let error = super::run(args).await.unwrap_err();
@@ -1485,8 +1485,8 @@ mod tests {
             }
         }
 
-        // Default serve-hy4f (no KV flags) keeps fp8/fp8.
-        assert_eq!(parse(&[])?, (KvFormats { dsa: Mla::Fp8, swa: Mla::Fp8 }, "whole", Place::Heads));
+        // Default serve-hy4f (no KV flags) selects i8/i8.
+        assert_eq!(parse(&[])?, (KvFormats { dsa: Mla::I8, swa: Mla::I8 }, "whole", Place::Heads));
 
         // Refusal B: unqualified mixed float (fp8/bf16), mixed integer/non-integer pairs, SWA=i4, and invalid fp8 pairs fail closed.
         for (mla, swa) in [

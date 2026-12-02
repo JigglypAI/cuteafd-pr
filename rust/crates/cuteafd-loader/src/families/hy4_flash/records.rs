@@ -13,6 +13,13 @@ pub struct KvFormats {
     pub swa: MlaKvLayout,
 }
 
+/// Shipping KV default for Hy4-flash (`MLA_KV_CACHE=i8`, `SWA_KV_CACHE=i8`).
+pub const DEFAULT_KV: KvFormats = KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 };
+
+impl Default for KvFormats {
+    fn default() -> Self { DEFAULT_KV }
+}
+
 impl KvFormats {
     /// Whether either layer kind stores a v1 integer MLA record.
     pub const fn has_int(self) -> bool {

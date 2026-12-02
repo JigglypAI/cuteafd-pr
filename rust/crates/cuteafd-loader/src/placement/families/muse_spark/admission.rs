@@ -129,7 +129,10 @@ impl HostInput {
     }
 
     pub fn quotas(self, cfg: &MuseSparkConfig, context: u64, slots: u64) -> Result<HostAdmission, Refusal> {
-        self.quotas_with_format(cfg, context, slots, cuteafd_core::GqaRowKvLayout::Bf16)
+        let default = crate::families::muse_spark::cache::DEFAULT_KV;
+        let cache = crate::families::muse_spark::cache::MuseCacheLayout::with_formats(cfg, 1, default, default)
+            .map_err(|error| invalid(&error.to_string()))?;
+        self.quotas_for_layout(cfg, context, slots, &cache)
     }
 
     pub fn quotas_with_format(self, cfg: &MuseSparkConfig, context: u64, slots: u64,

@@ -18,10 +18,10 @@ pub(crate) struct ServeArgs {
     #[arg(long)] pub split_device: Option<i32>,
     #[arg(long, value_delimiter=',')] pub peers: Vec<SocketAddr>,
     #[arg(long)] pub pool_tokens: Option<u64>,
-    /// `GQA_KV_CACHE`: global-layer records.
-    #[arg(long="gqa-kv-cache", default_value="fp8", value_parser=|value: &str| crate::families::inkling2::parse_global_kv("inkling2", value))] pub kv_format: cuteafd_core::GqaRowServingLayout,
-    /// Local sliding-window target record.
-    #[arg(long = "swa-kv-cache", default_value = "bf16", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2", value))]
+    /// `GQA_KV_CACHE`: global-layer records (default `i8`).
+    #[arg(long="gqa-kv-cache", default_value="i8", value_parser=|value: &str| crate::families::inkling2::parse_global_kv("inkling2", value))] pub kv_format: cuteafd_core::GqaRowServingLayout,
+    /// Local sliding-window target record (`SWA_KV_CACHE`, default `i8`).
+    #[arg(long = "swa-kv-cache", default_value = "i8", value_parser = |value: &str| crate::families::inkling2::parse_swa_kv("inkling2", value))]
     pub swa_format: cuteafd_core::GqaRowServingLayout,
     #[arg(long,default_value_t=true,action=clap::ArgAction::Set,num_args=0..=1,default_missing_value="true")] pub dspark:bool,
     #[arg(long,default_value="fp8",value_parser=cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)] pub draft_kv_cache:cuteafd_core::GqaPlaneKvLayout,

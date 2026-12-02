@@ -9,8 +9,8 @@ the pool then grows into remaining admitted memory, within native encoding
 limits. `KV_MAX_TOKENS` is unset by default and can explicitly cap growth.
 See [memory policy](../options.md#memory-and-pools).
 
-Full-attention layers accept `GQA_KV_CACHE=bf16` (default), `fp8`, `i8`, `i8:i4` or `i4`.
-Sliding-window layers accept `SWA_KV_CACHE=bf16` (default), `fp8` or `i8`, chosen
+Full-attention layers accept `GQA_KV_CACHE=i8` (default), `bf16`, `fp8`, `i8:i4` or `i4`.
+Sliding-window layers accept `SWA_KV_CACHE=i8` (default), `bf16` or `fp8`, chosen
 independently. FP8 stores native E4M3 K/V plus independent FP32 amax/448
 scales for every token and KV head, for full and sliding attention. One aligned
 record contains K, V, K scales and V scales: 2176 B/token/layer on one RTX or

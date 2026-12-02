@@ -745,7 +745,8 @@ mod tests {
                 ("q_raw", hq * d * 2), ("k_raw", hkv * d * 2), ("q", hq * d * 2),
                 // v (H_kv) then the attention output (H_q) share the attention plane.
                 ("attention", (hq * d * 2).max(hkv * d * 2)),
-                ("gate", hq * d * 2), ("gated", hq * d * 2), ("kv_step", hkv * 128 * 2),
+                ("gate", hq * d * 2), ("gated", hq * d * 2),
+                ("kv_step", cuteafd_loader::families::muse_spark::cache::DEFAULT_KV.record_bytes(hkv, d)),
                 ("attended", h * 2), ("hidden", h * 2), ("normed", h * 2), ("residual", h * 2),
                 ("router_logits", cfg.experts * 4), ("route_ids", cfg.topk * 4), ("route_weights", cfg.topk * 4),
                 // pre_expert_proj stages in `combined` (E wide) before the experts land there.

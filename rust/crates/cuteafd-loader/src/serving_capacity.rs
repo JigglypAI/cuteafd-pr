@@ -165,8 +165,8 @@ pub struct CacheOptions {
     pub step5_kv: step5::Step5KvFormats,
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub mla_kv: cuteafd_core::MlaKvLayout,
-    /// Hy4-flash SWA-512 ring records; `None` stores the `mla_kv` record.
-    pub hy4_swa_kv: Option<cuteafd_core::MlaKvLayout>,
+    /// Hy4-flash DSA and SWA-512 ring records (`MLA_KV_CACHE` and `SWA_KV_CACHE`, default `i8`/`i8`).
+    pub hy4_flash_kv: crate::families::hy4_flash::records::KvFormats,
     /// One staged prefill unit (one wave's rows): the largest step a shared
     /// prefill kernel reads at once. Rings sized by the whole multi-wave span
     /// are oversized ([`cuteafd_core::prefix::swa_ring`]).
@@ -191,12 +191,12 @@ impl Default for CacheOptions {
             native_mtp_layers: 0,
             mimo_kv: MimoKvFormats::default(),
             minimax_kv: cuteafd_ffi::minimax_m3::KvLayout::Fp8,
-            dense_qwen_kv: cuteafd_core::GqaRowServingLayout::Fp8,
+            dense_qwen_kv: cuteafd_core::GqaRowServingLayout::I8,
             qwen_kv: GqaRowServingLayout::Fp8,
             step5_kv: crate::plan::families::step5::DEFAULT_KV.into(),
-            muse_kv: crate::families::muse_spark::cache::DEFAULT_KV.into(),
+            muse_kv: crate::families::muse_spark::cache::MuseKvFormats::DEFAULT,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
-            hy4_swa_kv: None,
+            hy4_flash_kv: crate::families::hy4_flash::records::DEFAULT_KV,
             prefill_rows: 4096,
             prefill_span_rows: 0,
             glmf_index: GlmfIndexCache::Keys,

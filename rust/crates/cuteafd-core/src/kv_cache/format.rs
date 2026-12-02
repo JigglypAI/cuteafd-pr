@@ -444,7 +444,7 @@ pub const HY4_K2_MLA_KV_SERVING: bool = true;
 /// no windowed `i4`). The switch [`MlaKvLayout::hy4_flash`] reads. Untested mixed float
 /// (`fp8`/`bf16`), mixed integer/non-integer pairs, 2-GPU `ATTENTION_PLACEMENT=heads`, and
 /// 2-GPU DFly2 with `TP2_DFLASH=off` for integer KV stay refused fail-closed; matched
-/// `fp8`/`fp8` and `bf16`/`bf16` serve either way, and `fp8` stays the default.
+/// `fp8`/`fp8` and `bf16`/`bf16` serve either way, and `i8`/`i8` is the default.
 pub const HY4_FLASH_K2_MLA_KV_SERVING: bool = true;
 
 impl MlaKvLayout {

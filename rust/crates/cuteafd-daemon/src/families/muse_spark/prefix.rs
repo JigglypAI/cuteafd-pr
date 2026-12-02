@@ -51,7 +51,7 @@ impl crate::shared::qwen::scheduler::Placement for Placement {
 
 /// Bytes of one mark summed over the coordinator ranks (each keeps its KV heads).
 pub(crate) fn mark_bytes(cfg: &MuseSparkConfig, ranks: usize) -> Result<usize> {
-    mark_bytes_with_format(cfg, ranks, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV)
+    mark_bytes_with_sliding_format(cfg, ranks, cuteafd_loader::families::muse_spark::cache::DEFAULT_KV)
 }
 
 pub(crate) fn mark_bytes_with_format(cfg: &MuseSparkConfig, ranks: usize,

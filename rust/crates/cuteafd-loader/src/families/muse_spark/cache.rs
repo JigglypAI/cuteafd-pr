@@ -18,6 +18,8 @@ impl From<GqaRowKvLayout> for MuseKvFormats {
 }
 
 impl MuseKvFormats {
+    pub const DEFAULT: Self = Self { full: DEFAULT_KV, sliding: DEFAULT_KV };
+
     pub fn resolve(defaults: Self, full: Option<cuteafd_core::GqaKvFormat>,
         sliding: Option<cuteafd_core::KvPrecision>) -> Result<Self, cuteafd_core::KvFormatError> {
         use cuteafd_core::{GqaKvFormat, PhysicalKvLayout};
@@ -30,6 +32,10 @@ impl MuseKvFormats {
         }
         Ok(Self { full, sliding })
     }
+}
+
+impl Default for MuseKvFormats {
+    fn default() -> Self { Self::DEFAULT }
 }
 
 pub const PAGE_ROWS: u64 = 64;
@@ -55,8 +61,8 @@ fn invalid(what: &'static str) -> CacheGeometryError {
     CacheGeometryError::Unsupported { family: "muse_spark", what }
 }
 
-/// Target KV records when a launch names none: BF16 until paired quality qualifies FP8.
-pub const DEFAULT_KV: GqaRowKvLayout = GqaRowKvLayout::Bf16;
+/// Target KV records when a launch names none (`GQA_KV_CACHE=i8`, `SWA_KV_CACHE=i8`).
+pub const DEFAULT_KV: GqaRowServingLayout = GqaRowServingLayout::I8;
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +81,7 @@ pub struct MuseCacheLayout {
 
 impl MuseCacheLayout {
     pub fn new(cfg: &MuseSparkConfig, ranks: usize) -> Result<Self, CacheGeometryError> {
-        Self::with_format(cfg, ranks, DEFAULT_KV)
+        Self::with_formats(cfg, ranks, DEFAULT_KV, DEFAULT_KV)
     }
 
     pub fn with_format(cfg: &MuseSparkConfig, ranks: usize, format: GqaRowKvLayout) -> Result<Self, CacheGeometryError> {
@@ -251,7 +257,8 @@ mod tests {
     #[test]
     fn scaled_records_charge_payload_and_scale_alias_once() {
         let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config()).unwrap();
-        assert_eq!(DEFAULT_KV, GqaRowKvLayout::Bf16, "quality gates precede default changes");
+        assert_eq!(DEFAULT_KV, GqaRowServingLayout::I8);
+        assert_eq!(MuseKvFormats::DEFAULT, MuseKvFormats { full: GqaRowServingLayout::I8, sliding: GqaRowServingLayout::I8 });
         let identity = |ranks, format| MuseCacheLayout::with_format(&cfg, ranks, format).unwrap().prefix_identity(&cfg);
         assert_ne!(identity(1, GqaRowKvLayout::Bf16), identity(1, GqaRowKvLayout::Fp8));
         assert_ne!(identity(1, GqaRowKvLayout::Fp8), identity(2, GqaRowKvLayout::Fp8));
@@ -276,15 +283,20 @@ mod tests {
     fn release_records_rings_and_marks() {
         let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config()).unwrap();
         let whole = MuseCacheLayout::new(&cfg, 1).unwrap();
-        // 16 KV heads x 64 x (K+V) x BF16 per full layer; 16 full layers per 64-row page.
-        assert_eq!(whole.record_bytes, 4096);
-        assert_eq!(whole.geometry.ranks[0].persistent_unit_bytes, 16 * 4096 * 64);
+        // Default i8: 16 KV heads x 64 x (K+V) + per-64 FP16 scales and u8 zero points = 2144 B/tok.
+        assert_eq!(whole.record_bytes, 2144);
+        assert_eq!(whole.geometry.ranks[0].persistent_unit_bytes, 16 * 2144 * 64);
         // Ring: window 2048 + the 64-row verify step, page-aligned.
         assert_eq!(whole.ring.rows, 2112);
-        assert_eq!(whole.geometry.ranks[0].retained_mark_bytes, 46 * 2048 * 4096 + 16);
+        assert_eq!(whole.geometry.ranks[0].retained_mark_bytes, 46 * 2048 * 2144 + 16);
         let split = MuseCacheLayout::new(&cfg, 2).unwrap();
         assert_eq!(split.record_bytes * 2, whole.record_bytes);
         assert_eq!(split.geometry.placement, KvPlacement::PartitionedHeads);
+        // Explicit BF16 retains 4096 B/tok on 1 rank.
+        let bf16 = MuseCacheLayout::with_format(&cfg, 1, GqaRowKvLayout::Bf16).unwrap();
+        assert_eq!(bf16.record_bytes, 4096);
+        assert_eq!(bf16.geometry.ranks[0].persistent_unit_bytes, 16 * 4096 * 64);
+        assert_eq!(bf16.geometry.ranks[0].retained_mark_bytes, 46 * 2048 * 4096 + 16);
         assert!(MuseCacheLayout::new(&cfg, 3).is_err());
     }
 

@@ -547,8 +547,8 @@ pub(crate) struct ServeArgs {
     /// Served context: auto fits the admitted pool; a positive count pins it.
     #[arg(long = "max-context-tokens", value_parser = crate::shared::context::parse_tokens::<u64>)]
     pub max_context: Option<u64>,
-    /// `GQA_KV_CACHE`: full-attention KV storage only; GDN recurrence remains FP32.
-    #[arg(long = "gqa-kv-cache", default_value = "fp8", value_parser = crate::families::qwen3_5::parse_target_kv)]
+    /// `GQA_KV_CACHE`: full-attention KV storage only (default `i8`); GDN recurrence remains FP32.
+    #[arg(long = "gqa-kv-cache", default_value = "i8", value_parser = crate::families::qwen3_5::parse_target_kv)]
     pub kv_cache: cuteafd_core::GqaRowServingLayout,
     /// `DRAFT_KV_CACHE`: drafter (external dSpark or native MTP) KV storage format (BF16 by default, or FP8).
     #[arg(long, default_value = "bf16", value_parser = cuteafd_core::parse_single_kv::<cuteafd_core::GqaPlaneKvLayout>)]
@@ -1008,7 +1008,8 @@ mod tests {
             parsed.prefix.resolve_entries(parsed.max_sequences as usize);
             Ok(())
         }).unwrap();
-        assert_eq!(parsed.kv_cache, cuteafd_core::GqaRowServingLayout::Fp8);
+        assert_eq!(parsed.kv_cache, cuteafd_core::GqaRowServingLayout::I8);
+        assert_eq!(parsed.draft_kv_cache, cuteafd_core::GqaPlaneKvLayout::Bf16);
     }
 
     #[test]
