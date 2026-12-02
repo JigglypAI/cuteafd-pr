@@ -419,7 +419,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         let raw = fit::FitRequest { gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
             drafter, formats: KvFormats::DEFAULT, pool, onboard: Onboard::Auto, decode_rows,
             device_sampling: None, prefill_waves: 1, stage_rows: unit_rows as usize,
-            prefix_mark_slots: 0, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None };
+            prefix_mark_slots: 0, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None, graph_reserve: vec![] };
         let mut wider = raw.clone();
         wider.spark_bytes = vec![115 << 30; 4];
         assert!(prepare_eager_request(&cfg, wider, 8, &mut prefix.clone(), SelectPlacement::Device, false).is_err());

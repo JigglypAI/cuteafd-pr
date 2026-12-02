@@ -65,8 +65,12 @@ impl ServeArgs {
         self.prefill_packing.require_unrestricted("ERNIE")?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu && self.token_io.token_select == SelectPlacement::Device,
             "ERNIE requires GPU embedding and device token selection");
-        ensure!(!self.decode_graphs && !self.prefix.host_cache_bytes.enabled() && self.prefix.prefix_partial == Toggle::Off,
-            "ERNIE private eager qualification requires decode-graphs=false, host-cache-bytes=0, exact prefix");
+        ensure!(!self.prefix.host_cache_bytes.enabled() && self.prefix.prefix_partial == Toggle::Off,
+            "ERNIE private qualification requires host-cache-bytes=0, exact prefix");
+        if self.decode_graphs {
+            ensure!(self.pool_tokens.is_some_and(|tokens| tokens >= 2 << 20),
+                "ERNIE private graph calibration requires --pool-tokens >= 2097152");
+        }
         ensure!(self.draft_length.draft_context_window == 0, "ERNIE dSpark uses its native context ring");
         resolve_attention(&self.attention_placement)?;
         cuteafd_core::concurrency::validate("ernie55_flash", self.max_sequences as u64)?;
@@ -183,7 +187,10 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
                         .value("max-context-tokens", served).value("pool-tokens", fit.pool_tokens)
                         .value("rtx-expert-layers", fit.onboarded).value("prefix-cache-entries", prefix.prefix_cache_entries)
                         .value("mla-kv-cache", formats.mla.label()).value("draft-kv-cache", formats.draft.label())
-                        .value("max-sequences", worker_args.max_sequences).publish();
+                        .value("max-sequences", worker_args.max_sequences)
+                        .value("decode-graphs", worker_args.decode_graphs)
+                        .value("gpu-graph-reserve", fit.graph_reserve.iter().map(|r| r.bytes.to_string()).collect::<Vec<_>>().join(","))
+                        .publish();
                     publish_drafter(fit, &rank_devices)?;
                     let draft_mode = if fit.draft_ranks.is_empty() { "no speculation".into() }
                         else { worker_args.draft_length.label(cfg.dspark_block) };

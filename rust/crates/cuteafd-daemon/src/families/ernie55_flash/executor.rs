@@ -172,6 +172,7 @@ pub(crate) struct RankExecutor<'w, 'a> {
     rows: usize,
     head_rows: usize,
     stream: Rc<Stream<'a>>,
+    graphs: super::graphs::TargetGraphs<'a>,
     stages: Vec<Stage>,
     draft: Option<dspark::DraftLane<'a>>,
 }
@@ -264,6 +265,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             ranks,
             rows,
             head_rows,
+            graphs: super::graphs::TargetGraphs::new(stream.clone(), rank),
             stream,
             stages: stages(cfg), draft: None,
         })
@@ -294,6 +296,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             scratch: self.scratch.as_ref(),
             residual: ordinary.buffer(current)?,
             output: ordinary.buffer(next)?,
+            graphs: &self.graphs, slot, flipped,
         })
     }
 
@@ -549,7 +552,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
 
 impl Drop for RankExecutor<'_, '_> {
     fn drop(&mut self) {
-        self.stream.drain_or_abort("ERNIE rank executor teardown");
+        crate::shared::decode_graph::fatal_drain(self.graphs.drain(), "ERNIE rank graph teardown before owners");
     }
 }
 

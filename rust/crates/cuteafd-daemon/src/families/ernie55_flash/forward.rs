@@ -475,6 +475,9 @@ pub(crate) struct OrdinaryRank<'r, 'w, 'a> {
     pub scratch: Option<&'r ProjectionScratch<'a>>,
     pub residual: Buffer,
     pub output: Buffer,
+    pub graphs: &'r super::graphs::TargetGraphs<'a>,
+    pub slot: usize,
+    pub flipped: bool,
 }
 
 /// Native routed operands; TP1 emits the complete F32 sum directly, while
@@ -526,7 +529,11 @@ impl OrdinaryRank<'_, '_, '_> {
             latent: b("latent")?, ids: b("route_ids")?, weights: b("route_weights")?,
             sum: b(if tp2 { "latent_partial" } else { "latent_sum" })?,
         };
-        unsafe {
+        let key = super::graphs::Key { layer, rows, section: super::graphs::Section::FfnRoute,
+            slot: self.slot, flipped: self.flipped };
+        // SAFETY: all closure operands are rank-local stable unit/section
+        // views. The returned route views are reconstructed even on replay.
+        unsafe { self.graphs.run(key, || {
             self.forward.target_block().mhc_pre(layer, true, rows, self.residual, b("post")?, b("comb")?,
                 b("normalized")?, b("mhc_scratch")?, stream)?;
             self.forward.target_block().latent_route(layer, rows, b("normalized")?, views.latent, views.ids,
@@ -534,8 +541,8 @@ impl OrdinaryRank<'_, '_, '_> {
             self.forward.target_block().ffn(layer, true, rows, b("normalized")?, &FfnBuffers {
                 gate: b("ffn_gate")?, up: b("ffn_up")?, activated: b("ffn_activated")?,
                 output: b(if tp2 { "partial" } else { "shared_output" })?,
-            }, self.scratch, stream)?;
-        }
+            }, self.scratch, stream)
+        })?; }
         Ok(views)
     }
 
@@ -545,12 +552,16 @@ impl OrdinaryRank<'_, '_, '_> {
     pub(super) unsafe fn land(&self, layer: usize, rows: usize) -> Result<()> {
         let b = |name| self.b(name);
         let stream = self.section.stream();
-        unsafe {
+        let key = super::graphs::Key { layer, rows, section: super::graphs::Section::FfnLand,
+            slot: self.slot, flipped: self.flipped };
+        // SAFETY: the completed expert sum and all other operands retain
+        // identity; exchange/expert work was issued before this section.
+        unsafe { self.graphs.run(key, || {
             self.forward.target_block().latent_finish(layer, rows, b("latent_sum")?, b("latent_norm")?,
                 b("latent_output")?, self.scratch, stream)?;
             self.forward.target_block().join_moe(rows, b("latent_output")?, b("shared_output")?, b("delta")?, stream)?;
             self.post(rows, b("delta")?)
-        }
+        }) }
     }
 
     unsafe fn hca_produce(&self, layer: usize, hca_index: usize, batch: &HcaBatch,

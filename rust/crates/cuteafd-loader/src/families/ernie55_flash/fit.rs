@@ -277,6 +277,8 @@ pub struct FitRequest {
     pub prefix_mark_slots: usize,
     /// Named per-GPU reserve items (`FAMILY_RESERVE`, release padding).
     pub reserve: Vec<Item>,
+    /// Exact private per-rank graph executable budgets; empty means disabled.
+    pub graph_reserve: Vec<crate::placement::graph_reserve::Resolved>,
     /// Pre-weight physical occupancy on each rank, measured once at startup.
     /// Header-only plans use the architecture context census instead.
     pub preweight: Option<Vec<Preweight>>,
@@ -325,7 +327,7 @@ pub fn private_serving_topology(gpus: usize, sparks: usize) -> bool {
 }
 
 /// The common eager serving admission parameters, independent of CLI and
-/// scheduler. No graph or host snapshot owner exists yet.
+/// scheduler. Host snapshot ownership is still unsupported.
 #[derive(Debug, Clone, Copy)]
 pub struct EagerServing {
     pub concurrency: u64,
@@ -339,7 +341,9 @@ pub struct EagerServing {
 
 impl FitRequest {
     pub fn for_eager_serving(mut self, cfg: &Ernie55FlashConfig, options: EagerServing) -> Result<Self> {
-        ensure!(!options.decode_graphs, "ERNIE graph admission requires a measured ARC working set; use DECODE_GRAPHS=off");
+        ensure!(options.decode_graphs == !self.graph_reserve.is_empty(),
+            "ERNIE private graphs require explicit GPU_GRAPH_RESERVE totals on every rank");
+        self.validate_graph_reserve()?;
         ensure!(!options.host_cache_enabled, "ERNIE eager serving requires HOST_CACHE_BYTES=0 until host retention is admitted");
         ensure!(options.device_sampling, "ERNIE serving requires device token selection");
         let gpus = self.gpu_bytes.len();
@@ -365,6 +369,25 @@ impl FitRequest {
         self.prefix_mark_slots = usize::try_from(marks)?;
         self.device_sampling = Some(options.device_sampling);
         Ok(self)
+    }
+
+    fn graph_item(&self, rank: usize) -> Option<Item> {
+        self.graph_reserve.get(rank).map(|policy| Item::new(Category::Runtime,
+            "ERNIE graph executable reserve", crate::placement::graph_reserve::source(&format!("ernie55_flash.graphs.{rank}")),
+            policy.bytes, Basis::Exact))
+    }
+
+    fn validate_graph_reserve(&self) -> Result<()> {
+        use crate::placement::graph_reserve::GRAPH_CHUNK;
+        if self.graph_reserve.is_empty() { return Ok(()); }
+        ensure!(self.graph_reserve.len() == self.gpu_bytes.len()
+            && self.graph_reserve.iter().zip(&self.gpu_bytes).all(|(policy, &cap)|
+                policy.source == "user total" && policy.bytes > 0
+                && policy.bytes.is_multiple_of(GRAPH_CHUNK) && policy.bytes < cap),
+            "ERNIE private graph budget must be a positive, 2 MiB-aligned explicit total for each GPU");
+        ensure!(self.pool.requested.is_some_and(|tokens| tokens >= (2 << 20)),
+            "ERNIE graph calibration requires an explicit pool of at least 2 Mi tokens");
+        Ok(())
     }
 
     /// Bind the physical startup sample to the same total-cap request. The
@@ -410,6 +433,9 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, opts: &crate::plan::l
         prefix_mark_slots: 0,
         reserve: crate::placement::reserve::gpu_item("ernie55_flash"),
         preweight: None,
+        graph_reserve: if opts.decode_graphs {
+            explicit_graph_reserve(opts.rtx_bytes.len())?
+        } else { vec![] },
     };
     request.for_eager_serving(cfg, EagerServing {
         concurrency: opts.resolved_concurrency("ernie55_flash"),
@@ -420,6 +446,17 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, opts: &crate::plan::l
         decode_graphs: opts.decode_graphs,
         device_sampling: true,
     })
+}
+
+/// Private calibration accepts only the ordinary explicit GPU_GRAPH_RESERVE
+/// totals. The generic resolver's fallback estimate is never admitted here.
+fn explicit_graph_reserve(gpus: usize) -> Result<Vec<crate::placement::graph_reserve::Resolved>> {
+    (0..gpus).map(|rank| {
+        let policy = crate::placement::graph_reserve::current(rank, false, 0, 0)?;
+        ensure!(policy.source == "user total" && policy.bytes > 0,
+            "ERNIE private graphs require explicit GPU_GRAPH_RESERVE totals on every rank");
+        Ok(policy)
+    }).collect()
 }
 
 /// The startup contract for one locally resident native target expert lane.
@@ -467,6 +504,7 @@ impl TargetSpark {
 /// A solved layout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fit {
+    pub graph_reserve: Vec<crate::placement::graph_reserve::Resolved>,
     pub spark: Option<TargetSpark>,
     pub spark_pinned: Vec<crate::placement::planner::Allocation>,
     pub selector: Vec<crate::placement::planner::Allocation>,
@@ -615,6 +653,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     manifest: Option<&std::path::Path>)
     -> Result<Fit> {
     let checkpoint = input.checkpoint();
+    request.validate_graph_reserve()?;
     let gpus = request.gpu_bytes.len();
     let ranks = request.spark_bytes.len();
     ensure!(matches!(gpus, 1 | 2), "ERNIE 5.5 Flash needs one or two coordinator GPUs, not {gpus}");
@@ -751,6 +790,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
                 items.push(Item::new(owner.category, &owner.id, "", owner.bytes, Basis::Exact));
             }
         }
+        items.extend(request.graph_item(gpu));
         items.extend(request.reserve.iter().cloned());
         items.retain(|item| item.bytes > 0);
         fixed.push(items.iter().map(|i| i.bytes).sum::<u64>());
@@ -902,7 +942,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         }
         ensure!(!spark_pinned.is_empty(), "missing ERNIE pinned candidate");
     }
-    Ok(Fit { spark, spark_pinned, selector, target_ranks, draft_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
+    Ok(Fit { graph_reserve: request.graph_reserve.clone(), spark, spark_pinned, selector, target_ranks, draft_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
 }
 
 #[test]
@@ -945,7 +985,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         drafter: true, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
-        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, reserve: vec![], preweight: None,
+        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, reserve: vec![], preweight: None, graph_reserve: vec![],
     };
     let opts = EagerServing { concurrency: 16, prefix_entries: 20, prefix_mark_budget: 2 << 30,
         explicit_mark_slots: None, host_cache_enabled: false, decode_graphs: false, device_sampling: true };
@@ -969,6 +1009,36 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     ] {
         assert!(wrong.for_eager_serving(&cfg, opts).is_err());
     }
-    assert!(request.record_preweight(vec![]).is_err());
+    assert!(request.clone().record_preweight(vec![]).is_err());
+
+    // Both exact serving topologies use one rank-local reserve owner; graph
+    // policy must be explicitly supplied even if the generic resolver could
+    // invent an envelope. No environment mutation, no live host state.
+    use crate::placement::graph_reserve::resolve;
+    let graph_opts = EagerServing { decode_graphs: true, ..opts };
+    for (gpus, sparks) in [(1, 2), (2, 0)] {
+        let policies = (0..gpus).map(|rank|
+            resolve(Some("gpu0=67108864,gpu1=100663296"), rank, false, 0, 0))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut graph = FitRequest { gpu_bytes: vec![100 << 30; gpus], spark_bytes: vec![120 << 30; sparks],
+            graph_reserve: policies.clone(), ..request.clone() };
+        graph.pool.requested = Some(2 << 20);
+        let result = graph.clone().for_eager_serving(&cfg, graph_opts)?;
+        assert_eq!(result.graph_reserve, policies);
+        assert_eq!(result.graph_item(0).unwrap().bytes, 64 << 20);
+        if gpus == 2 {
+            assert_eq!(result.graph_item(1).unwrap().bytes, 96 << 20);
+        }
+        assert!(result.graph_item(gpus).is_none());
+        assert!(graph.clone().for_eager_serving(&cfg, opts).is_err());
+        for bad in [vec![], vec![resolve(None, 0, false, 64 << 20, 0)?; gpus],
+            vec![resolve(Some("0"), 0, false, 0, 0)?; gpus],
+            vec![resolve(Some("1048576"), 0, false, 0, 0)?; gpus],
+            vec![resolve(Some("67108864"), 0, false, 0, 0)?; gpus + 1]] {
+            assert!(FitRequest { graph_reserve: bad, ..graph.clone() }.for_eager_serving(&cfg, graph_opts).is_err());
+        }
+        graph.pool.requested = Some((2 << 20) - UNIT_TOKENS);
+        assert!(graph.for_eager_serving(&cfg, graph_opts).is_err());
+    }
     Ok(())
 }

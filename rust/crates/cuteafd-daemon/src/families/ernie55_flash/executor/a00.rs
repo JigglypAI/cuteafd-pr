@@ -83,6 +83,7 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats
         prefix_mark_slots: 0,
         reserve: reserve::gpu_item("ernie55_flash"),
         preweight: None,
+        graph_reserve: vec![],
     }
 }
 

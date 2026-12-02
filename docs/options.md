@@ -119,6 +119,19 @@ passes occurred. Never substitute `verification_rounds` (batch steps, including
 anchor-only decode) as its denominator. Existing rates remain available on old
 servers. Greedy and sampled figures must be compared separately.
 
+### ERNIE private graph calibration (Planned)
+
+The hidden loopback-only `serve-ernie55f` qualification path remains eager by
+default. Its opt-in `--decode-graphs true` requires a positive 2 MiB-aligned
+explicit `GPU_GRAPH_RESERVE` total for each coordinator rank (native environment
+`CUTEAFD_GPU_GRAPH_RESERVE`) and explicit `--pool-tokens` of at least
+2,097,152. Those bytes are charged once before KV growth/onboarding and checked
+against actual post-owner device free memory; no default census or family
+envelope is borrowed. Only the target's rank-local FFN route/land decode/verify
+sections enter the shared ARC bank; prefill, scoring, collectives, experts,
+attention, and draft operations stay eager. This calibration is not public
+serving activation or a shipping graph default.
+
 ## Optional performance levers
 
 Optional levers that are off by default and trade precision or host resources

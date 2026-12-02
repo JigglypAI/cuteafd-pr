@@ -2,6 +2,7 @@
 use super::super::cache::{Placement, TargetPrefix};
 use super::{PairExecutor, startup};
 use crate::shared::{
+    decode_graph::device::{Cycle, EventCycles},
     prefill_packing::{self, Limits, MemberOutcome},
     prefill_pipeline::{Unit, UnitSegment, sequence_units},
     prefix::{CudaCopyEngine, PrefixArgs, Toggle},
@@ -70,6 +71,7 @@ pub(crate) struct TargetBackend<'e, 'w, 'a> {
     fit: &'e Fit,
     library: &'a NativeLibrary,
     profile: RefCell<[f64; 2]>,
+    graph_cycles: RefCell<Option<EventCycles<'a>>>,
 }
 impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
     pub(crate) fn new(pair: &'e mut PairExecutor<'w, 'a>, fit: &'e Fit) -> Self {
@@ -86,6 +88,7 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
             fit,
             library,
             profile: RefCell::default(),
+            graph_cycles: RefCell::new(None),
         }
     }
     fn units(&self, span: usize, scoring: bool) -> Result<Vec<Unit>> {
@@ -169,7 +172,27 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             selector,
             &pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>(),
             &self.fit.selector,
-        )
+        )?;
+        if !self.fit.graph_reserve.is_empty() {
+            let mut cycles = self.graph_cycles.borrow_mut();
+            ensure!(cycles.is_none() && pair.ranks().len() == self.fit.graph_reserve.len(),
+                "ERNIE graph owner startup rank count/reattach");
+            for (rank, &policy) in pair.ranks().iter().zip(&self.fit.graph_reserve) {
+                // The target, draft, peer/expert and selector owners are now
+                // allocated. The shared ARC physical floor remains active.
+                rank.stream.drain()?;
+                let (free, total) = rank.stream.device.run(|| self.library.cuda_physical_memory_info())?;
+                ensure!(policy.bytes <= free as u64,
+                    "ERNIE graph budget {} exceeds post-owner physical free {} on device {}",
+                    policy.bytes, free, rank.stream.device.id);
+                tracing::info!(device = rank.stream.device.id, free, total, reserve = policy.bytes,
+                    "ERNIE private graph post-owner admission");
+                rank.graphs.attach(policy)?;
+            }
+            let streams = pair.ranks().iter().map(|r| (r.stream.device.id, r.stream.raw)).collect::<Vec<_>>();
+            *cycles = Some(EventCycles::new(self.library, &streams)?);
+        }
+        Ok(())
     }
     fn prefix_cache(
         &self,
@@ -380,7 +403,19 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     ) -> Result<Option<DeviceLogits>> {
         let enabled = !self.fit.draft_ranks.is_empty();
         ensure!(enabled || !speculative, "ERNIE target-only verify");
-        match &mut *self.target.borrow_mut() {
+        let mut target = self.target.borrow_mut();
+        let mut cycles = self.graph_cycles.borrow_mut();
+        if let Some(cycles) = cycles.as_mut() {
+            // SAFETY: this backend's one serialized lane owns the permanent
+            // section buffers and provides the only bank visitor.
+            unsafe { cycles.begin_persistent(|visit| {
+                for rank in target.ranks() { rank.graphs.visit(visit)?; }
+                Ok(())
+            })?; }
+            let cycle = if speculative { Cycle::Verify } else { Cycle::Decode };
+            for rank in target.ranks() { rank.graphs.cycle(cycle); }
+        }
+        let result = (|| match &mut *target {
             Target::Pair(pair) if enabled => unsafe { pair.verify_draft(seq,pool).map(Some) },
             Target::Pair(pair) => unsafe { pair.verify_resident(seq,pool).map(Some) },
             Target::Spark(spark) if enabled => unsafe { spark.verify_draft(seq,pool).map(Some) },
@@ -389,7 +424,32 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
                 unsafe { spark.verify(seq,pool, |_,head| { rows.push(head); Ok(()) })?; }
                 super::joined_logits(&rows).map(Some)
             }
+        })();
+        if let Some(cycles) = cycles.as_mut() {
+            // Always return to eager outside the verify call, even on error.
+            for rank in target.ranks() { rank.graphs.cycle(Cycle::Other); }
+            if result.is_err() {
+                cycles.abandon();
+            } else {
+                let first_touch = target.ranks().iter().any(|r| r.graphs.first_touch_pending());
+                for rank in target.ranks() { rank.graphs.tick(); }
+                // SAFETY: all graph-bearing rank streams completed submission.
+                if let Err(error) = unsafe { cycles.complete() } {
+                    cycles.abandon();
+                    return Err(error);
+                }
+                if first_touch {
+                    // Lazy native storage must be settled before a subsequent
+                    // key capture; no steady-state stream drain is added.
+                    let started = std::time::Instant::now();
+                    for rank in target.ranks() { rank.stream.drain()?; }
+                    cycles.record_drain(started.elapsed());
+                    cycles.poll()?;
+                    for rank in target.ranks() { rank.graphs.observed(); }
+                }
+            }
         }
+        result
     }
     fn score_device(
         &self,
