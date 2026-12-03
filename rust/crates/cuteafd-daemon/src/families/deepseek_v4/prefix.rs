@@ -101,7 +101,8 @@ fn layer_buffers(engine: &Engine<'_>) -> Result<Vec<LayerBuffers>> {
 }
 
 impl<'e, 'a> Dsv4Prefix<'e, 'a> {
-    /// The family over `engine`'s buffers with a device arena of `slots(mark_bytes)` marks.
+    /// The family over `engine`'s buffers. The slot rule counts one complete
+    /// mark replica; each rank allocates its own physical mark arena.
     pub fn new(engine: &'e Engine<'a>, slots: impl FnOnce(usize) -> usize) -> Result<Self> {
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("prefix");
         let layers = layer_buffers(engine)?;
@@ -113,11 +114,10 @@ impl<'e, 'a> Dsv4Prefix<'e, 'a> {
                 ensure!(buffer.bytes >= units * compressed_page_bytes(ratio), "C{ratio} pool smaller than the units");
             }
         }
-        let rank_mark_bytes: Vec<usize> = (0..engine.ranks()).map(|rank| layers.iter().filter(|l| l.rank == rank)
-            .map(Self::layer_mark_bytes).sum()).collect();
+        let rank_mark_bytes = Self::rank_mark_bytes(&layers, engine.ranks());
         Self::mirror_prefix(&layers)?;
         let mark_bytes = rank_mark_bytes.iter().sum();
-        let slots = slots(mark_bytes);
+        let slots = slots(rank_mark_bytes.iter().copied().max().unwrap_or(0));
         let arenas = if slots > 0 {
             rank_mark_bytes.iter().enumerate().map(|(rank, &bytes)| {
                 engine.on(rank, || DeviceAllocation::new(engine.library, (slots * bytes).max(256), PREFIX_MARKS))
@@ -148,17 +148,22 @@ impl<'e, 'a> Dsv4Prefix<'e, 'a> {
         WINDOW_MARK_BYTES + layer.states.iter().map(|&(_, stride)| stride).sum::<usize>()
     }
 
-    /// Bytes of one mark for `engine` (window rows and compressor state of every layer, on every GPU).
-    pub fn mark_bytes_of(engine: &Engine<'_>) -> Result<usize> {
-        Ok(layer_buffers(engine)?.iter().map(Self::layer_mark_bytes).sum())
+    fn rank_mark_bytes(layers: &[LayerBuffers], ranks: usize) -> Vec<usize> {
+        (0..ranks).map(|rank| layers.iter().filter(|l| l.rank == rank)
+            .map(Self::layer_mark_bytes).sum()).collect()
+    }
+
+    /// Budget bytes (one complete replica) and total physical bytes of one mark.
+    pub fn mark_geometry_of(engine: &Engine<'_>) -> Result<(usize, usize)> {
+        let ranks = Self::rank_mark_bytes(&layer_buffers(engine)?, engine.ranks());
+        Ok((ranks.iter().copied().max().unwrap_or(0), ranks.iter().sum()))
     }
 
     /// Snapshot geometry before allocating any retained marks or host tables.
     pub fn layout_of(engine: &Engine<'_>) -> Result<FamilyLayout> {
         let layers = layer_buffers(engine)?;
         Self::mirror_prefix(&layers)?;
-        let rank_marks: Vec<_> = (0..engine.ranks()).map(|rank| layers.iter().filter(|l| l.rank == rank)
-            .map(Self::layer_mark_bytes).sum()).collect();
+        let rank_marks = Self::rank_mark_bytes(&layers, engine.ranks());
         let page_bytes = layers.iter().filter(|l| l.rank == 0).map(Self::layer_page_bytes).sum();
         Ok(snapshot_layout(engine.shape.units, page_bytes, &rank_marks, engine.context_kv()))
     }

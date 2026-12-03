@@ -94,8 +94,8 @@ pub(crate) enum ArenaMarks {
 }
 
 impl ArenaMarks {
-    /// Slots for marks of `mark_bytes` (every rank's part of one mark). `prefix_cache` sizes the
-    /// arena with this from the engine's own slot regions.
+    /// Slots for marks of `mark_bytes` (distinct retained state, no replicated tails).
+    /// `prefix_cache` sizes the arena from the engine's own slot regions.
     pub fn slots(self, mark_bytes: usize) -> usize {
         match self {
             Self::None => 0,
@@ -111,26 +111,17 @@ impl ArenaMarks {
     /// the engine's slot regions, and this count is the arena `prefix_cache` allocates.
     pub fn slots_on(self, cfg: &cuteafd_loader::families::glm5_flash::GlmNextConfig, layers: usize,
         index_cache: IndexCache, kda_state: KdaState) -> Result<usize> {
-        self.slots_placed(cfg, layers, index_cache, kda_state, false)
-    }
-
-    /// [`Self::slots_on`] for an engine whose head split runs context attention (`context`): each
-    /// GPU's part of a mark is its KDA heads' state and every (replicated) index tail.
-    pub fn slots_placed(self, cfg: &cuteafd_loader::families::glm5_flash::GlmNextConfig, layers: usize,
-        index_cache: IndexCache, kda_state: KdaState, context: bool) -> Result<usize> {
         let Self::Rule(_) = self else { return Ok(self.slots(0)) };
-        let geometry = if context {
-            cuteafd_loader::serving_capacity::glm_flash_placed_cache_geometry_rows(cfg, layers, 2, index_cache.into(),
-                kda_state.bytes() as u64, super::engine::DECODE_ROWS as u64,
-                cuteafd_loader::placement::AttentionPlacement::Context, 0)?
-        } else {
-            cuteafd_loader::serving_capacity::glm_flash_rank_cache_geometry(cfg, layers, 1, index_cache.into(),
-                kda_state.bytes() as u64)?
-        };
-        let mark: u64 = geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum();
+        let mark = cuteafd_loader::serving_capacity::glm_flash_budget_mark_bytes(cfg, layers,
+            index_cache.into(), kda_state.bytes() as u64)?;
         ensure!(mark > 0, "GLM 5.3 Flash cache geometry without a rank");
         Ok(self.slots(usize::try_from(mark)?))
     }
+}
+
+fn budget_mark_bytes(physical: usize, replica_tails: usize) -> Result<usize> {
+    let replicas = replica_tails.checked_mul(super::engine::TAIL_BYTES).context("GLM Flash replica mark overflow")?;
+    physical.checked_sub(replicas).context("GLM Flash replica tails exceed physical mark")
 }
 
 pub(crate) struct GlmfPrefix<'e, 'a> {
@@ -179,7 +170,16 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
                 .map(|rank| engine.pool_mark_unit(rank, 0).map(|b| b.map_or(0, |b| b.bytes)))
                 .collect::<Result<Vec<_>>>()?.into_iter().sum::<usize>();
         let (slots, mark_units) = match marks {
-            PrefixMarks::Arena => (slots(mark_bytes), 0),
+            PrefixMarks::Arena => {
+                // Under context attention both ranks retain the same compact
+                // index tails. Budget them once, but keep both physical arenas
+                // and both host payloads for exact restoration.
+                let replica_tails = if engine.context_kv() && engine.index_cache == IndexCache::Compact {
+                    paged.iter().filter(|(rank, _)| *rank != 0).count()
+                } else { 0 };
+                let budget_mark = budget_mark_bytes(mark_bytes, replica_tails)?;
+                (slots(budget_mark), 0)
+            },
             // Every rank's part fills whole units of its own copy of the pool.
             PrefixMarks::Pool => (0, parts.iter().enumerate().map(|(rank, &part)| -> Result<usize> {
                 if part == 0 { return Ok(0); }
@@ -1221,11 +1221,47 @@ mod tests {
                 let budget = 14 * total as u64;
                 let arena = super::ArenaMarks::Rule(crate::shared::prefix::MarkRule {
                     lanes: 5, entries: 20, budget_bytes: budget, host: false });
-                assert_eq!(arena.slots_placed(&cfg, cfg.layers, index, KdaState::F32, false).unwrap(),
+                assert_eq!(arena.slots_on(&cfg, cfg.layers, index, KdaState::F32).unwrap(),
                     arena.slots(total));
                 assert_eq!(arena.slots(total), 14);
             }
         }
+        }
+    }
+
+    #[test]
+    fn context_marks_count_one_index_tail_but_reserve_both_physical_replicas() {
+        use super::super::engine::{self, IndexCache, KdaState};
+        use cuteafd_loader::families::glm5_flash::GlmNextAttention;
+        use cuteafd_loader::placement::AttentionPlacement;
+        use cuteafd_loader::serving_capacity::glm_flash_placed_cache_geometry_rows;
+        let cfg = glm53_flash();
+        let tails = cfg.attention.iter().filter(|&&kind| kind == GlmNextAttention::Mla).count();
+        assert!(tails > 0);
+        for state in [KdaState::F32, KdaState::Bf16] {
+            let (parts, physical) = engine_mark(&cfg, 2, IndexCache::Compact, state);
+            let (_, whole) = engine_mark(&cfg, 1, IndexCache::Compact, state);
+            assert_eq!(physical, whole + tails * engine::TAIL_BYTES);
+            let geometry = glm_flash_placed_cache_geometry_rows(&cfg, cfg.layers, 2,
+                IndexCache::Compact.into(), state.bytes() as u64, engine::DECODE_ROWS as u64,
+                AttentionPlacement::Context, 0).unwrap();
+            let logical = super::budget_mark_bytes(physical, tails).unwrap();
+            assert_eq!(logical, whole);
+            let budget = 14 * whole as u64;
+            for (entries, host, expected) in [(20, false, 14), (20, true, 2), (0, false, 0)] {
+                let arena = super::ArenaMarks::Rule(crate::shared::prefix::MarkRule {
+                    lanes: 5, entries, budget_bytes: budget, host });
+                let planned = arena.slots_on(&cfg, cfg.layers, IndexCache::Compact, state).unwrap();
+                assert_eq!(planned, expected);
+                assert_eq!(planned, arena.slots(logical));
+                if !host && entries > 0 {
+                    assert_eq!(arena.slots(physical), expected - 1, "old replica sum lost one frontier");
+                }
+                for (rank, part) in geometry.ranks.iter().zip(&parts) {
+                    assert_eq!(rank.retained_mark_bytes, *part as u64);
+                    assert_eq!(planned as u64 * rank.retained_mark_bytes, (planned * part) as u64);
+                }
+            }
         }
     }
 

@@ -628,6 +628,15 @@ pub fn glm_flash_rank_cache_geometry(
     glm_flash_rank_cache_geometry_rows(cfg, layers, ranks, index, state_bytes, GLMF_DECODE_ROWS)
 }
 
+/// Logical retained frontier bytes for the device mark-slot budget. KDA heads
+/// partition across ranks; context attention replicates the compact MLA index
+/// tails, whereas layer ownership partitions them. Count each tail once.
+/// Physical cache/mark arena charges still use the placed geometry.
+pub fn glm_flash_budget_mark_bytes(cfg: &GlmNextConfig, layers: usize, index: GlmfIndexCache,
+    state_bytes: u64) -> Result<u64, CacheGeometryError> {
+    Ok(glm_flash_rank_cache_geometry(cfg, layers, 1, index, state_bytes)?.ranks[0].retained_mark_bytes)
+}
+
 /// [`glm_flash_rank_cache_geometry`] for decode and verify steps of up to `decode_rows` rows
 /// (`--decode-rows`: the 64-row programs' 64, or 128 with the wide `_m128` programs): every KDA
 /// layer's speculative replay record, the compact index cache's key | gate records and the commit

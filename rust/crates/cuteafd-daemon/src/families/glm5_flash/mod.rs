@@ -2474,8 +2474,7 @@ impl Opened {
         let started = Instant::now();
         // The prefix mark arena on the layout this engine serves, its index cache resolved above:
         // both admissions reserve these marks, and `prefix_cache` allocates as many.
-        let mark_slots = args.mark_arena.slots_placed(&self.cfg, layers, index_cache, args.kda_state,
-            context_mode.is_some())?;
+        let mark_slots = args.mark_arena.slots_on(&self.cfg, layers, index_cache, args.kda_state)?;
         let loader = weights::GlmfLoader { arenas: Default::default(), library: &self.library, checkpoint: &self.checkpoint, stream,
             kda_fp8: args.kda_fp8, kda_output_shard: args.kda_output_shard,
             // A packed head lands as BF16 and packs once every operand has landed (below).

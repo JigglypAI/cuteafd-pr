@@ -64,12 +64,18 @@ impl RecurrentBlockConfig {
             .context("recurrent draft page bytes overflow")
     }
 
+    /// The origin/frontier header and last BF16 feature vector retained on
+    /// every rank of a recurrent head split.
+    pub(crate) fn window_mark_metadata_bytes(&self) -> Result<usize> {
+        self.transformer.hidden.checked_mul(2).and_then(|bytes| bytes.checked_add(16))
+            .context("recurrent mark metadata overflow")
+    }
+
     /// Only bounded local planes are snapshotted; full-context pages are retained
     /// through the shared prefix attachment/page pool, never copied into a ring.
     pub fn window_mark_bytes(&self, format: GqaPlaneKvLayout, rank: usize, ranks: usize, lead: usize) -> Result<usize> {
         let record = self.cache_record_bytes(format, rank, ranks, lead)?;
-        let feature=self.transformer.hidden.checked_mul(2).context("recurrent mark feature overflow")?;
-        self.context.iter().try_fold(16usize.checked_add(feature).context("recurrent mark metadata overflow")?, |sum, policy| {
+        self.context.iter().try_fold(self.window_mark_metadata_bytes()?, |sum, policy| {
             let bytes = match policy { ContextPolicy::Full => 0,
                 ContextPolicy::BlockAnchoredWindow(window) => window.checked_mul(record).context("recurrent mark plane overflow")? };
             sum.checked_add(bytes).context("recurrent mark bytes overflow")

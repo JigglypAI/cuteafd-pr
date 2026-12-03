@@ -181,11 +181,10 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
         let experts = if let Some((_, metadata)) = exlr8 {
             crate::plan::exlr8::routed_expert_costs(metadata, &(shape.first_layer..cfg.layers).collect::<Vec<_>>())?
         } else { glmf::expert_costs(&catalog, ranks == 2 && available.is_some())? };
-        let geometry = crate::serving_capacity::glm_flash_placed_cache_geometry_rows(&cfg, cfg.layers, ranks,
-            index, state.bytes(), decode_rows, attention.mode, 0)?;
+        let mark_budget_bytes = crate::serving_capacity::glm_flash_budget_mark_bytes(&cfg, cfg.layers, index, state.bytes())?;
         let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
             options.glmf_mark_lanes.unwrap_or(sequences), options.prefix_entries("glm5_flash"),
-            geometry.ranks.iter().map(|r| r.retained_mark_bytes).sum(), options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
+            mark_budget_bytes, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
         let shared_replay = options.glmf_shared_replay
             || (options.glmf_auto_replay && cuteafd_core::launch_settings::glmf_replay_records(None, None, ranks, options.pool_tokens.filter(|&n| n > 0).is_none(), expert_world > 0).value == "shared");
         let shared = if shared_replay { crate::serving_capacity::glm_flash_kda_replay_bytes_rows(&cfg, cfg.layers, ranks, decode_rows)? } else { 0 };

@@ -194,8 +194,8 @@ fn serve_loop(
     let mut ready = Some(ready);
     // The mark arena is allocated before local experts fill the device.
     let arena = |engine: &super::engine::Engine<'_>| -> Result<usize> {
-        let mark = Dsv4Prefix::mark_bytes_of(engine)?;
-        Ok(mark_slots(engine, &prefix, mark) * mark)
+        let (budget_mark, physical_mark) = Dsv4Prefix::mark_geometry_of(engine)?;
+        Ok(mark_slots(engine, &prefix, budget_mark) * physical_mark)
     };
     let result = with_engine(&loaded, &args, Some(&prefix), arena, |engine, transports, runtime, host_config| {
         if engine.skip_routed {

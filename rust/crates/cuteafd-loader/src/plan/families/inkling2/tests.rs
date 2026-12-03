@@ -158,6 +158,46 @@ fn serving_pair_selects_heads_and_refuses_unimplemented_attention() {
 }
 
 #[test]
+fn inkling_placed_prefix_mark_budget_keeps_replica_independent_slots() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use crate::families::inkling2::execution::CacheLayout;
+    use crate::placement::AttentionPlacement;
+    use cuteafd_core::{GqaRowServingLayout as Kv, memory_layout::Category};
+    let (dir, config, _) = fixture_with_experts(Fixture::Mxfp8, 384, 8);
+    let cfg = Inkling2Config::from_hf(&config)?;
+    let mark = CacheLayout::with_formats(&cfg, 5, 1, Kv::Bf16, Kv::Bf16, 1)?.sequence_bytes as u64;
+    let budget = 12 * mark;
+    let half = CacheLayout::with_formats(&cfg, 5, 1, Kv::Bf16, Kv::Bf16, 2)?.sequence_bytes as u64;
+    assert!(2 * half > mark, "split marks replicate hidden-stream FIR lags");
+    assert!(cuteafd_core::prefix::mark_slots_for(5, 20, 2 * half, budget) < 12);
+    for (ranks, bytes) in [(1, mark), (2, half)] {
+        for (entries, slots) in [(0, 0), (20, 12)] {
+            let report = plan::plan(dir.path(), &PlanOptions {
+                placement: plan::ExpertPlacement::from_spark_ranks(4),
+                attention_placement: Some(AttentionPlacement::Heads),
+                draft_ownership: Some(crate::plan::spec::DraftOwnership::None),
+                vision: plan::MediaMode::Off, audio: plan::MediaMode::Off,
+                layout: Some(plan::layout::LayoutOptions {
+                    host_memory: Some(testing::SimulatedHost::raptor().host_ram),
+                    rtx_bytes: vec![96 << 30; ranks], concurrency: 5,
+                    inkling_kv: Kv::Bf16, inkling_swa_kv: Kv::Bf16,
+                    mimo_prefix_entries: entries, mimo_prefix_mark_bytes: budget,
+                    host_cache_bytes: Some(0), ..Default::default()
+                }), ..Default::default()
+            })?;
+            assert!(report.executable(), "{:?}", report.hints);
+            let memory = report.memory_layout.as_ref().context("missing admitted Inkling layout")?;
+            for device in memory.devices.iter().take(ranks) {
+                let physical = device.items.iter().filter(|item| item.category == Category::Prefix)
+                    .map(|item| item.bytes).sum::<u64>();
+                assert_eq!(physical, slots * bytes, "rank count {ranks}, entries {entries}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn inkling_mxfp8_inventory_is_serving_without_checkpoint_allowlist() {
     let (dir, _, _) = fixture(Fixture::Mxfp8);
     let report = plan::plan(dir.path(), &PlanOptions {

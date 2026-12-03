@@ -89,6 +89,51 @@ pub struct FactsRequest<'a> {
     pub resident_weight_limit: ResidentWeights,
 }
 
+/// Slot selection counts distinct retained state; the host slabs and device
+/// arenas still contain all physical parts, including replicated state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MarkInventory {
+    physical: u64,
+    budget: u64,
+}
+
+impl MarkInventory {
+    fn add(&mut self, bytes: usize, replicas: usize) -> anyhow::Result<()> {
+        self.physical = self.physical.checked_add(u64::try_from(bytes)?).context("Inkling physical mark overflow")?;
+        self.budget = self.budget.checked_add(u64::try_from(bytes.checked_sub(replicas)
+            .context("Inkling mark replicas exceed physical bytes")?)?).context("Inkling mark budget overflow")?;
+        Ok(())
+    }
+}
+
+fn target_marks(cfg: &Inkling2Config, modes: &[crate::placement::LayerMode],
+    swa: cuteafd_core::GqaRowServingLayout) -> anyhow::Result<MarkInventory> {
+    use crate::placement::LayerMode;
+    anyhow::ensure!(modes.len() == cfg.layers && cfg.local.len() == modes.len(), "Inkling mark layer count");
+    let mut marks = MarkInventory::default();
+    for (layer, mode) in modes.iter().enumerate() {
+        let parts = if matches!(mode, LayerMode::Whole { .. }) { 1 } else { 2 };
+        let layout = super::execution::SequenceLayout::with_swa(cfg, cfg.local[layer], parts, swa)?;
+        let replicas = (layout.field("attn_conv_history")?.len() + layout.field("mlp_conv_history")?.len()) * (parts - 1);
+        let physical = layout.bytes.checked_mul(parts).context("Inkling rank mark bytes overflow")?;
+        marks.add(physical, replicas)?;
+    }
+    Ok(marks)
+}
+
+fn draft_marks(cfg: &crate::formats::block_dspark::recurrent::RecurrentBlockConfig,
+    format: cuteafd_core::GqaPlaneKvLayout, ranks: usize, head: usize) -> anyhow::Result<MarkInventory> {
+    let metadata = cfg.window_mark_metadata_bytes()?;
+    let mut marks = MarkInventory::default();
+    for rank in 0..ranks {
+        let bytes = cfg.window_mark_bytes(format, rank, ranks, head)?;
+        // Keep the actual K/V shard extent and alignment padding in the
+        // budget; only the duplicate header and last feature are removed.
+        marks.add(bytes, if rank == head { 0 } else { metadata })?;
+    }
+    Ok(marks)
+}
+
 /// Shared installed executor owners, never a family scratch estimate. Each
 /// independently retained native backend owns its scratch/output once.
 pub fn local_package(catalog: &crate::OfficialV41Catalog, manifest: Option<&Path>,
@@ -404,15 +449,12 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
     // conv lags of every layer (byte-identical restores).
     let page_bytes = pool_memory(cfg, request.kv_format, &modes, page_rows, &vec![0; gpus])
         .iter().map(|rank| rank.bytes_per_unit).sum::<u64>();
-    let mark_bytes = modes.iter().enumerate().map(|(layer, mode)| {
-        let parts = if matches!(mode, crate::placement::LayerMode::Whole { .. }) { 1 } else { 2 };
-        super::execution::SequenceLayout::with_swa(cfg, cfg.local[layer], parts, request.swa_format)
-            .map(|layout| (layout.bytes * parts) as u64)
-    }).sum::<anyhow::Result<u64>>()
+    let mark = target_marks(cfg, &modes, request.swa_format)
         .map_err(|error| refused(format!("Inkling 2 sequence state refused: {error}"), "Check the window geometry."))?;
     let draft_mark = request.drafter.zip(drafter.as_ref()).map(|(selection, (config, _, _))|
-        (0..gpus).map(|rank| config.window_mark_bytes(selection.kv_cache, rank, gpus, head))
-            .sum::<anyhow::Result<usize>>()).transpose().map_err(|error|refused(format!("drafter mark inventory refused: {error:#}"),"Check bundled MTP config."))?.unwrap_or(0) as u64;
+        draft_marks(config, selection.kv_cache, gpus, head)).transpose()
+        .map_err(|error| refused(format!("drafter mark inventory refused: {error:#}"), "Check bundled MTP config."))?
+        .unwrap_or_default();
     // Full-context draft pages ride the host tier's own slab class, every rank's segment of a page.
     let draft_page = request.drafter.zip(drafter.as_ref()).map(|(selection, (config, _, _))|
         (0..gpus).map(|rank| config.draft_page_bytes(selection.kv_cache, rank, gpus, head))
@@ -421,7 +463,8 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }
     } else {
         let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: page_rows,
-            page_bytes, mark_bytes:mark_bytes+draft_mark,
+            page_bytes, mark_bytes:mark.physical.checked_add(draft_mark.physical)
+                .ok_or_else(|| refused("Inkling host marks overflow", "Check combined mark extent."))?,
             draft_bytes: 0, draft_page_bytes: draft_page };
         let quota = geometry.resolve(request.host_cache_bytes, context, request.sequences, host_total,
             geometry.chunk_bytes()).unwrap_or(0);
@@ -450,7 +493,7 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         request.vision, request.vision_replicas, &budgets, request.media_cache_bytes.unwrap_or(256 << 20))
         .map_err(|error| refused(format!("Inkling vision inventory refused: {error:#}"), "Provide the bundled PE tensors."))?;
     let prefix_mark_slots=super::draft::prefix_mark_slots(request.sequences,request.prefix_entries,
-        mark_bytes,draft_mark,request.prefix_mark_budget,host_prefix.quota_bytes>0)
+        mark.budget,draft_mark.budget,request.prefix_mark_budget,host_prefix.quota_bytes>0)
         .map_err(|error|refused(format!("Inkling prefix slots refused: {error:#}"),"Check combined mark extent."))?;
     let drafter=request.drafter.zip(drafter).map(|(selection, (config, weights, _))| {
         super::draft::DraftLayout::from_weights_for_decode_rows(config,weights,usize::try_from(request.sequences)?,
@@ -468,4 +511,68 @@ pub fn gather_with_weights(request: &FactsRequest<'_>, weights: SelectedWeights)
         expert_usage: request.expert_usage.then(|| cuteafd_core::expert_usage::Geometry { layers: cfg.layers,
             experts: cfg.experts, topk: cfg.topk, routed_layers: routed }),
         resident_weight_limit: Some(request.resident_weight_limit), mount, push_required })
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+    use crate::formats::block_dspark::recurrent::RecurrentBlockConfig;
+    use crate::placement::{AttentionPlacement, LayerMode};
+    use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout};
+
+    #[test]
+    fn combined_mark_budget_counts_hidden_replicas_once_and_keeps_shards() -> anyhow::Result<()> {
+        let root = super::super::config::tests::release_config();
+        let cfg = Inkling2Config::from_hf(&root)?;
+        let draft = RecurrentBlockConfig::from_hf(&root)?;
+        for swa in [GqaRowServingLayout::Bf16, GqaRowServingLayout::I8] {
+            for (ranks, placement) in [(1, AttentionPlacement::Heads), (2, AttentionPlacement::Heads),
+                (2, AttentionPlacement::Context), (2, AttentionPlacement::Layers)] {
+                let modes = shared::layer_modes(&cfg, ranks, placement);
+                let target = target_marks(&cfg, &modes, swa)?;
+                let mut per_rank = vec![0u64; ranks];
+                let mut duplicated = 0;
+                for (layer, mode) in modes.iter().enumerate() {
+                    let parts = if matches!(mode, LayerMode::Whole { .. }) { 1 } else { 2 };
+                    let bytes = super::super::execution::SequenceLayout::with_swa(&cfg, cfg.local[layer], parts, swa)?.bytes as u64;
+                    if let LayerMode::Whole { gpu, .. } = mode {
+                        per_rank[*gpu as usize] += bytes;
+                    } else {
+                        per_rank.iter_mut().for_each(|rank| *rank += bytes);
+                        duplicated += (2 * (cfg.sconv_kernel - 1) * cfg.hidden * 4) as u64;
+                    }
+                }
+                assert_eq!(target.physical, per_rank.iter().sum::<u64>());
+                assert_eq!(target.budget, target.physical - duplicated);
+                for format in [GqaPlaneKvLayout::Bf16, GqaPlaneKvLayout::Fp8, GqaPlaneKvLayout::I8] {
+                    let head = ranks - 1;
+                    let draft_mark = draft_marks(&draft, format, ranks, head)?;
+                    let draft_parts = (0..ranks).map(|rank| draft.window_mark_bytes(format, rank, ranks, head))
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    assert_eq!(draft_mark.physical, draft_parts.iter().sum::<usize>() as u64);
+                    assert_eq!(draft_mark.budget, draft_mark.physical - (ranks as u64 - 1) * (16 + 2 * cfg.hidden as u64));
+                    for (marks, parts) in [(MarkInventory::default(), vec![0; ranks]), (draft_mark, draft_parts)] {
+                        let budget = 16 * (target.budget + marks.budget);
+                        for (entries, host, slots) in [(20, false, 16), (20, true, 2), (0, false, 0)] {
+                            let selected = super::super::draft::prefix_mark_slots(5, entries, target.budget,
+                                marks.budget, budget, host)?;
+                            assert_eq!(selected, slots);
+                            if !host && entries > 0 {
+                                let old = super::super::draft::prefix_mark_slots(5, entries, target.physical,
+                                    marks.physical, budget, false)?;
+                                if target.budget + marks.budget < target.physical + marks.physical {
+                                    assert!(old < slots);
+                                } else { assert_eq!(old, slots); }
+                                // Each rank's actual target and draft arena fits
+                                // even when their physical aggregate includes the replicas.
+                                assert!(per_rank.iter().zip(&parts).all(|(&t, &d)|
+                                    selected as u64 * (t + d as u64) <= budget));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

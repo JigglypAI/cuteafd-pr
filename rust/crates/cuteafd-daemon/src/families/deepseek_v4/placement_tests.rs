@@ -338,7 +338,7 @@ fn planner_equals_runtime_prefix_marks_with_host_and_replicated_heads() {
                 assert!(supported, "{hints:?}");
                 let runtime = runtime_with_host(&shared, &case, &layout, true, false, host).unwrap();
                 let geometry = cuteafd_loader::serving_capacity::deepseek_v4_cache_geometry(&cfg, rtx, 4096, 0).unwrap();
-                let mark = geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum();
+                let mark = geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).max().unwrap();
                 // Heads replicas cannot both be restored through the single-owner host copy path.
                 let effective = v4::host_marks_enabled(rtx, attention == AttentionPlacement::Context, host);
                 assert_eq!(effective, host && (rtx == 1 || attention == AttentionPlacement::Context));

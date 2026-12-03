@@ -188,12 +188,13 @@ pub fn startup_peak_live_streams(host_tier: bool, spark_links: bool) -> u64 {
     serving + if host_tier { 4 } else { 0 }
 }
 
-/// Prefix mark slots over every rank's mark, 0 without prefix entries.
+/// Prefix mark slots over one complete replica (including the lead's draft
+/// stages). The physical arenas are still charged on every rank.
 pub fn mark_slots(cfg: &DeepseekV4Config, gpus: usize, prefill_rows: u64, cache_stages: usize, sequences: u64,
     entries: u64, budget_bytes: u64, host: bool) -> Result<u64, PlacementError> {
     let geometry = deepseek_v4_cache_geometry(cfg, gpus, prefill_rows, cache_stages)
         .map_err(|_| PlacementError::Inventory("V4 cache geometry"))?;
-    let mark: u64 = geometry.ranks.iter().map(|r| r.retained_mark_bytes).sum();
+    let mark = geometry.ranks.iter().map(|r| r.retained_mark_bytes).max().unwrap_or(0);
     Ok(cuteafd_core::prefix::mark_slots_with_host(sequences, entries, mark, budget_bytes, host))
 }
 
@@ -434,6 +435,35 @@ mod default_tests {
         let prepared = prepare(input)?;
         let request = production_request(input);
         prepared.admit(request).map(|admitted| admitted.placement)
+    }
+
+    #[test]
+    fn replicated_v4_marks_keep_single_rank_slots_and_charge_every_arena() {
+        let mut cfg = context_cfg();
+        cfg.n_mtp_layers = 3;
+        for stages in [0, 3] {
+            let one = deepseek_v4_cache_geometry(&cfg, 1, 4096, stages).unwrap().ranks[0].retained_mark_bytes;
+            let mut input = plan_inputs(&cfg);
+            input.cache_stages = stages;
+            let two = deepseek_v4_cache_geometry(&cfg, 2, 4096, stages).unwrap();
+            assert_eq!(two.ranks[0].retained_mark_bytes, one);
+            assert_eq!(two.ranks[1].retained_mark_bytes, one - stages as u64 * 128 * 584);
+            // Binding budget below the requested 42 slots; summing replicas
+            // previously afforded only ~17 of these 34 complete frontiers.
+            let budget = 34 * one;
+            for (entries, host, expected) in [(20, false, 34), (20, true, 2), (0, false, 0)] {
+                for gpus in [1, 2] {
+                    assert_eq!(mark_slots(&cfg, gpus, 4096, stages, 16, entries, budget, host).unwrap(), expected);
+                }
+                input.mark_slots = expected;
+                let (demands, _) = fixed_demands(&input).unwrap();
+                for (rank, cache) in two.ranks.iter().enumerate() {
+                    let charged = demands.iter().filter(|d| d.gpu == rank as u8 && d.category == Category::Prefix)
+                        .map(|d| d.bytes).sum::<u64>();
+                    assert_eq!(charged, expected * cache.retained_mark_bytes);
+                }
+            }
+        }
     }
 
     #[test]
