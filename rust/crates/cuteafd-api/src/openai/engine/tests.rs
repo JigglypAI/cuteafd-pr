@@ -426,7 +426,12 @@ fn structured_gateway_body_uses_native_constraints_for_every_supported_encoding(
     use crate::gateway::turn::{Reasoning, ToolSpec};
     for profile in structured_profiles() {
         assert!(profile.encoding.supports_structured_outputs(), "{}", profile.id);
-        for tools in [false, true] {
+        for (choice, parallel) in [
+            (None, true),
+            (Some(ToolChoice::Auto), true),
+            (Some(ToolChoice::Required), true),
+            (Some(ToolChoice::Named { name: "weather".into() }), false),
+        ] {
             let schema = strict_schema();
             let mut turn = TurnRequest {
                 items: vec![Item::Message { role: Role::User, content: vec![Part::text("Report the city Taipei.")] }],
@@ -437,22 +442,29 @@ fn structured_gateway_body_uses_native_constraints_for_every_supported_encoding(
             turn.reasoning = Reasoning::default();
             let mut native = json!({"model":profile.id,"messages":[{"role":"user","content":"Report the city Taipei."}],
                 "stream":true,"stream_options":{"include_usage":true}});
-            if tools {
+            if let Some(choice) = choice.clone() {
                 turn.tools.push(ToolSpec { name: "weather".into(), description: None, parameters: schema.clone(), strict: true });
-                turn.tool_choice = ToolChoice::Required;
+                turn.tool_choice = choice.clone();
+                turn.parallel_tool_calls = Some(parallel);
                 native["tools"] = json!([{"type":"function","function":{"name":"weather","parameters":schema,"strict":true}}]);
-                native["tool_choice"] = json!("required");
+                native["tool_choice"] = match choice {
+                    ToolChoice::Auto => json!("auto"),
+                    ToolChoice::Required => json!("required"),
+                    ToolChoice::Named { name } => json!({"type":"function","function":{"name":name}}),
+                    ToolChoice::None => unreachable!("declaration cases"),
+                };
+                native["parallel_tool_calls"] = json!(parallel);
             } else {
                 turn.response_format = Some(json!({"type":"json_schema","name":"weather","schema":schema,"strict":true}));
                 native["response_format"] = json!({"type":"json_schema","json_schema":{"name":"weather","schema":schema,"strict":true}});
             }
             let build = |body| crate::openai::build(&profile, NativeLimits::default(), &HeaderMap::new(), body)
-                .unwrap_or_else(|e| panic!("{} tools={tools}: {}", profile.id, e.message));
+                .unwrap_or_else(|e| panic!("{} choice={choice:?}: {}", profile.id, e.message));
             let direct = build(native);
             let mapped = build(chat_body(&turn, &profile).unwrap());
-            assert!(direct.constraint.is_some() && direct.validator.enabled(), "{} tools={tools}", profile.id);
-            assert_eq!(direct.constraint, mapped.constraint, "{} tools={tools}", profile.id);
-            assert!(mapped.validator.enabled(), "{} tools={tools}", profile.id);
+            assert!(direct.constraint.is_some() && direct.validator.enabled(), "{} choice={choice:?}", profile.id);
+            assert_eq!(direct.constraint, mapped.constraint, "{} choice={choice:?}", profile.id);
+            assert!(mapped.validator.enabled(), "{} choice={choice:?}", profile.id);
         }
     }
 }
@@ -530,6 +542,84 @@ async fn strict_structured_answers_and_tools_reach_native_engine_on_all_three_ro
             assert_eq!(constraints[0], constraints[1]);
             assert_eq!(constraints[0], constraints[2]);
         }
+    }
+}
+
+/// Ordinary Messages and Responses structured requests with the same schema.
+fn strict_gateway_requests(model: &str, schema: &Value, tools: bool, streaming: bool) -> [(&'static str, Value); 2] {
+    let mut messages = json!({"model":model,"messages":[{"role":"user","content":"Report the city Taipei."}],
+        "max_tokens":64,"thinking":{"type":"disabled"},"stream":streaming});
+    let mut responses = json!({"model":model,"input":"Report the city Taipei.",
+        "reasoning":{"effort":"none"},"store":false,"stream":streaming});
+    if tools {
+        messages["tools"] = json!([{"name":"weather","input_schema":schema,"strict":true}]);
+        messages["tool_choice"] = json!({"type":"any"});
+        responses["tools"] = json!([{"type":"function","name":"weather","parameters":schema,"strict":true}]);
+        responses["tool_choice"] = json!("required");
+    } else {
+        let format = json!({"type":"json_schema","name":"weather","schema":schema,"strict":true});
+        messages["output_config"] = json!({"format":format});
+        responses["text"] = json!({"format":format});
+    }
+    [("/v1/messages", messages), ("/v1/responses", responses)]
+}
+
+#[tokio::test]
+async fn gateway_reports_schema_mismatches_as_output_errors() {
+    // Scripted workers are deliberately not grammar matchers. Verify that
+    // ordinary wrong-type output is rejected by native completion validation,
+    // not reported as a successful structured answer or tool call.
+    let schema = strict_schema();
+    for streaming in [false, true] {
+        for tools in [false, true] {
+            let (encoding, reply, expected) = if tools {
+                (ModelEncoding::Inkling(Arc::new(crate::openai::chat::inkling2::fixtures::encoding())),
+                    r#"<|message_model|>weather<|content_invoke_tool_json|>{"name":"weather","args":{"city":42}}<|end_message|>"#,
+                    "native arguments do not satisfy the schema for tool weather")
+            } else {
+                (ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())), r#"{"city":42}"#,
+                    "native response does not satisfy the requested JSON schema")
+            };
+            let (app, worker) = serve(ModelProfile::new("test-weather", encoding), None, vec![reply; 2], false);
+            for (path, body) in strict_gateway_requests("test-weather", &schema, tools, streaming) {
+                let (status, text) = post(&app, path, body).await;
+                assert!(text.contains(expected), "{path}, tools={tools}, streaming={streaming}: {text}");
+                if streaming && status == StatusCode::OK {
+                    let events = sse_events(&text);
+                    assert!(events.iter().any(|e| e["type"] == "error"), "{path}: {text}");
+                    if path == "/v1/messages" {
+                        assert_eq!(events.last().unwrap()["type"], "error");
+                        assert!(!events.iter().any(|e| e["type"] == "message_stop"), "{text}");
+                    } else {
+                        assert_eq!(events.last().unwrap()["type"], "response.failed");
+                        assert!(!events.iter().any(|e| e["type"] == "response.completed"), "{text}");
+                    }
+                } else {
+                    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {text}");
+                }
+            }
+            let constraints = worker.constraints.lock().unwrap();
+            assert_eq!(constraints.len(), 2);
+            assert!(constraints[0].is_some());
+            assert_eq!(constraints[0], constraints[1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateway_refuses_incomplete_strict_schema_before_engine_submission() {
+    let profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
+    for missing in ["additionalProperties", "required"] {
+        let mut schema = strict_schema();
+        schema.as_object_mut().unwrap().remove(missing);
+        let (app, worker) = serve(profile.clone(), None, vec![], false);
+        for (path, body) in strict_gateway_requests("test-qwen", &schema, false, false) {
+            let (status, text) = post(&app, path, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {text}");
+            assert!(text.contains(missing), "{path}: {text}");
+        }
+        assert!(worker.prompts.lock().unwrap().is_empty());
+        assert!(worker.constraints.lock().unwrap().is_empty());
     }
 }
 

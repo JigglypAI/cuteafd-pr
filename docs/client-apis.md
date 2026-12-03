@@ -25,9 +25,14 @@ they can run against your own model with no proxy in between.
 Every serving family mounts these routes beside `/v1/chat/completions`, over
 the same engine: a Messages or Responses turn renders through the model's own
 chat template, tool syntax and grammar, exactly as the chat route would. Turn
-them off with `--gateway off` (launchers: `GATEWAY=off`). Structured output
-(`json_schema`, strict tools) answers unsupported until a per-model probe has
-passed; `json_object` works. `count_tokens` is exact (the checkpoint's
+them off with `--gateway off` (launchers: `GATEWAY=off`). Messages and
+Responses use the same native structured-output constraints and completion
+validation as Chat Completions, including `json_schema`, `json_object` and
+strict tools where the served encoding supports them. Check
+`capabilities.json_schema` and `capabilities.strict_tools` in `/v1/models`;
+these describe path availability, not a claim that every schema compiles or
+a generated-output quality probe passed. Realtime does not expose JSON-schema
+answers or strict tool schemas. `count_tokens` is exact (the checkpoint's
 tokenizer) for text turns.
 
 **Chat speculation usage.** When speculation proposes tokens, Chat Completions
