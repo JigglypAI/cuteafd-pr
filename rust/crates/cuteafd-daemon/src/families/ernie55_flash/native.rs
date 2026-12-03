@@ -1,6 +1,6 @@
 //! Composable native target operations. The projections and collectives belong
 //! to the eventual rank executor; these calls preserve the E2 operand order.
-use super::programs::{rank_contracts};
+use super::programs::{draft_contracts, load_contract, rank_contracts};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::{BoundProgram, Programs, Scalar, VocabularyHead,
     VOCABULARY_HEAD_WORKSPACE}, CuteafdDeviceBuffer as Buffer};
@@ -20,11 +20,7 @@ impl<'a> NativeTarget<'a> {
     }
 
     pub(super) fn draft(programs: &Programs<'a>, tp: usize, rows: usize) -> Result<Self> {
-        let contracts = rank_contracts(tp)?.into_iter().filter(|c| {
-            matches!(c.name, "ernie55f_mhc_pre" | "ernie55f_mhc_post" | "ernie55f_router")
-                || (c.name.starts_with("ernie55f_vha_") && c.name.ends_with("_512"))
-                || c.name == format!("ernie55f_gate{}", 8192 / tp)
-        }).collect();
+        let contracts = draft_contracts(tp)?;
         Self::load_contracts(programs, tp, rows, 0, contracts)
     }
 
@@ -36,7 +32,7 @@ impl<'a> NativeTarget<'a> {
         }
         let mut loaded = BTreeMap::new();
         for c in contracts {
-            loaded.insert(c.name, c.load(programs, if c.name == "ernie55f_phase_target" { context } else { rows })?);
+            loaded.insert(c.name, load_contract(c, programs, if c.name == "ernie55f_phase_target" { context } else { rows })?);
         }
         Ok(Self { programs: loaded, capacity: rows, heads: 64 / tp, context })
     }

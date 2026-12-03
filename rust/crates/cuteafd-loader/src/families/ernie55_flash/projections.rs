@@ -139,6 +139,60 @@ impl WeightPlan {
         Ok(scratch)
     }
 
+    pub fn mla_stride(&self) -> Result<usize> {
+        let mut strides = self.linears.iter()
+            .filter(|(name, _)| name.ends_with(".self_attn.kv_a_proj_with_mqa"))
+            .map(|(_, l)| l.shape[0]);
+        let stride = strides.next().context("ERNIE target rank lacks MLA KV-A")?;
+        ensure!(matches!(stride, 576 | 640) && strides.all(|n| n == stride),
+            "ERNIE target rank has inconsistent native KV-A stride");
+        Ok(stride)
+    }
+
+    /// The same stored shapes, output kinds and capacity selection as
+    /// RankProjections::load; shared validators return actual exported names
+    /// (including dense-trellis aliases), never namespace guesses.
+    pub fn selected_projection_programs(&self, manifest: &serde_json::Value, rows: usize)
+        -> Result<std::collections::BTreeSet<String>> {
+        use cuteafd_ffi::{draft_projection::{ProjectionOutput, validate_package_geometry_with_output},
+            dense_trellis::{TrellisDType, validate_package_geometry_bits},
+            native_attention::validate_package_geometry as validate_fp8};
+        use std::collections::BTreeSet;
+        let mut names = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for (stem, linear) in &self.linears {
+            let [n,k] = linear.shape;
+            let output = if linear.partial { ProjectionOutput::F32 } else { ProjectionOutput::Bf16 };
+            // A single native contract is shared by repeated layers.
+            match &linear.storage {
+                LinearStorage::Bf16(_) => {
+                    if seen.insert((0, k, n, linear.partial, 0)) {
+                        names.insert(validate_package_geometry_with_output(manifest, k, n, rows, output)
+                            .with_context(|| format!("ERNIE BF16 projection {stem}"))?);
+                    }
+                }
+                LinearStorage::Fp8 { .. } => {
+                    if seen.insert((1, k, n, linear.partial, 0)) {
+                        let (name, bytes) = validate_fp8(manifest, k, n, rows, output)
+                            .with_context(|| format!("ERNIE FP8 projection {stem}"))?;
+                        ensure!(bytes == 256, "ERNIE FP8 scratch differs for {stem}");
+                        names.insert(name);
+                    }
+                }
+                LinearStorage::Trellis(weight) => {
+                    ensure!(weight.codebook == crate::formats::exl3_storage::Exl3Codebook::Mul1,
+                        "{stem}: ERNIE target expects MUL1");
+                    if seen.insert((2, weight.shape[1], weight.shape[0], linear.partial, weight.bits)) {
+                        names.extend(validate_package_geometry_bits(manifest, weight.shape[1], weight.shape[0],
+                            if linear.partial { 2 } else { 1 }, weight.bits, "mul1", rows, TrellisDType::Bf16)
+                            .with_context(|| format!("ERNIE trellis projection {stem}"))?);
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
+
     pub fn target(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, rank: usize, ranks: usize) -> Result<Self> {
         Self::read(cfg, checkpoint, rank, ranks, None)
     }

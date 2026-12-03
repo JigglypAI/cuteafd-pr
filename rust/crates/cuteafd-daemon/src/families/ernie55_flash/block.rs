@@ -5,21 +5,9 @@ use anyhow::{Result, ensure};
 use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::ErnieTargetOps, programs::{BoundProgram, Programs}};
 
 pub(super) fn load_query<'a>(device: Device<'a>, programs: &Programs<'a>, ranks: usize, rows: usize) -> Result<BoundProgram<'a>> {
-        let heads = 64 / ranks;
-        let name = format!("ernie55_hca_query_h{heads}");
-        let pointers = ["raw", "positions", "phase", "query"];
-        let spec = programs.spec(&name)?;
-        ensure!(
-            spec.capacity_rows as usize >= rows
-                && spec.scalar_kinds == b"i"
-                && spec.scratch.is_empty()
-                && spec.geometry["heads"] == heads
-                && spec.geometry["dim"] == 512
-                && spec.geometry["eps"] == 1e-6
-                && spec.geometry["rope"] == 64,
-            "ERNIE candidate HCA query ABI"
-        );
-        device.run(|| programs.bound(&name, &pointers))
+    let contract = cuteafd_loader::families::ernie55_flash::programs::hca_query_contract(ranks)?;
+    contract.validate(programs.spec(&contract.name)?, rows, 0)?;
+    device.run(|| programs.bound(&contract.name, contract.pointers))
 }
 
 pub(super) struct BlockOps<'r, 'a> {

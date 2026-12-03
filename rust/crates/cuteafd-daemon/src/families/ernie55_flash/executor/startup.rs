@@ -13,17 +13,6 @@ use cuteafd_loader::{
 };
 use std::path::Path;
 
-/// Private qualification uses an exact family-scoped WIP program role. A
-/// union-role loader will need a selected-program inventory before activation;
-/// do not silently charge code for unrelated families.
-fn require_private_program_scope(manifest: &serde_json::Value) -> Result<()> {
-    let families = manifest["families"].as_object().context("ERNIE program family inventory")?;
-    ensure!(families.contains_key("ernie55f") && families.keys().all(|name|
-        matches!(name.as_str(), "ernie55f" | "dense_trellis_k6" | "expert_reply")),
-        "ERNIE private serving requires a family-scoped native program role");
-    Ok(())
-}
-
 fn measured_request(request: &fit::FitRequest, inventory: &RuntimeInventory) -> Result<fit::FitRequest> {
     let samples = inventory.gpus.iter().map(|sample| fit::Preweight {
         total: sample.total_bytes, free: sample.free_bytes, modules: sample.module_bytes,
@@ -47,12 +36,9 @@ pub(crate) unsafe fn with_resident_pair<T>(
     ensure!(devices[0] >= 0 && devices[1] >= 0 && devices[0] != devices[1]
         && request.gpu_bytes.len() == 2 && request.spark_bytes.is_empty(),
         "ERNIE ordinary resident pair requires two distinct RTX devices and resident target placement");
-    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(program_manifest)
-        .with_context(|| format!("reading ERNIE coordinator manifest {}", program_manifest.display()))?)?;
-    crate::families::ernie55_flash::programs::validate_coordinator_source(&manifest)?;
-    require_private_program_scope(&manifest)?;
     let checkpoint = input.checkpoint();
     let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
+    let active = cuteafd_loader::families::ernie55_flash::programs::active_programs(&cfg, input, request, Some(program_manifest))?;
     let catalog = input.expert_catalog()?;
     let inventory = fit::ExpertInventory::read(checkpoint)?;
     let package = exl3_rank_package(catalog, Some(program_manifest), 2)?;
@@ -60,14 +46,15 @@ pub(crate) unsafe fn with_resident_pair<T>(
     let library = unsafe { NativeLibrary::load_for_experts(native_library, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? };
     let devices = devices.map(|id| Device { id, library: &library });
     let programs = [
-        devices[0].run(|| library.programs()?.with_manifest_value(manifest.clone()))?,
-        devices[1].run(|| library.programs()?.with_manifest_value(manifest))?,
+        devices[0].run(|| library.programs()?.with_selected_manifest_value((*active.manifest).clone(), &active.ranks[0].names))?,
+        devices[1].run(|| library.programs()?.with_selected_manifest_value((*active.manifest).clone(), &active.ranks[1].names))?,
     ];
     let mut target_modules: [Option<experts::PreloadedExpertModules<'_>>; 2] = [None, None];
     let mut draft_modules: [Option<experts::PreloadedExpertModules<'_>>; 2] = [None, None];
     let measured = RuntimeInventory::measure(&library, &[devices[0].id, devices[1].id], InventoryPhase::PreWeight, |id| {
         let rank = usize::from(id == devices[1].id);
-        programs[rank].load_all()?;
+        let (loaded, skipped) = programs[rank].load_matching(|name| active.ranks[rank].names.iter().any(|n| n == name))?;
+        ensure!(loaded == active.ranks[rank].names.len() && skipped == 0, "ERNIE active rank {rank} preload inventory differs");
         target_modules[rank] = Some(experts::preload_local_modules(devices[rank], &package, request.stage_rows, 2)?);
         if request.drafter {
             draft_modules[rank] = Some(experts::preload_local_modules(devices[rank], &package, fit::DRAFT_EXPERT_ROWS, 2)?);
@@ -77,6 +64,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     let request = measured_request(request, &measured)?;
     let solved = fit::solve(&cfg, input, &inventory, &request, Some(program_manifest))
         .map_err(anyhow::Error::msg)?;
+    ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
     let [left, right] = solved.target_ranks.as_slice() else {
         anyhow::bail!("ERNIE resident fit must describe both target ranks");
     };
@@ -331,22 +319,21 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     super::super::native::require_target_route()?;
     ensure!(gpu >= 0 && request.gpu_bytes.len() == 1 && request.spark_bytes.len() == peers.len()
         && (1..=8).contains(&peers.len()), "ERNIE eager Spark target topology");
-    let manifest = serde_json::from_slice(&std::fs::read(program_manifest)?)?;
-    crate::families::ernie55_flash::programs::validate_coordinator_source(&manifest)?;
-    require_private_program_scope(&manifest)?;
     let checkpoint = input.checkpoint();
     let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
+    let active = cuteafd_loader::families::ernie55_flash::programs::active_programs(&cfg, input, request, Some(program_manifest))?;
     let inventory = fit::ExpertInventory::read(checkpoint)?;
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load_for_experts(native_library,
         cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? });
     let device = Device { id: gpu, library: &library };
-    let programs = device.run(|| library.programs()?.with_manifest_value(manifest))?;
+    let programs = device.run(|| library.programs()?.with_selected_manifest_value((*active.manifest).clone(), &active.ranks[0].names))?;
     let catalog = input.expert_catalog()?;
     let package = exl3_rank_package(catalog, Some(program_manifest), 1)?;
     let mut target_modules = None;
     let mut draft_modules = None;
     let measured = RuntimeInventory::measure(&library, &[gpu], InventoryPhase::PreWeight, |_| {
-        programs.load_all()?;
+        let (loaded, skipped) = programs.load_matching(|name| active.ranks[0].names.iter().any(|n| n == name))?;
+        ensure!(loaded == active.ranks[0].names.len() && skipped == 0, "ERNIE active preload inventory differs");
         // Auto onboarding needs the local producer's code before the solver can
         // charge its full physical footprint. Even if no layer is selected,
         // these measured modules stay retained for the session.
@@ -360,6 +347,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     })?;
     let request = measured_request(request, &measured)?;
     let solved = fit::solve(&cfg, input, &inventory, &request, Some(program_manifest)).map_err(anyhow::Error::msg)?;
+    ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
     let [target] = solved.target_ranks.as_slice() else { anyhow::bail!("ERNIE Spark target rank count") };
     let remote = &solved.spark.as_ref().context("ERNIE fit requires remote experts")?.working.spark_layers;
     let link = experts::open(&library, gpu, peers, input, &solved)?;
@@ -392,7 +380,7 @@ fn ernie55_flash_measures_native_preload_before_admitting_workers() {
         .split_once("#[test]").unwrap().0;
     let mut next = startup;
     for stage in ["NativeLibrary::load_for_experts", "Device { id: gpu", "RuntimeInventory::measure",
-        "&[gpu], InventoryPhase::PreWeight", "programs.load_all()", "preload_local_modules",
+        "&[gpu], InventoryPhase::PreWeight", "programs.load_matching(", "preload_local_modules",
         "measured_request(request, &measured)", "fit::solve(", "experts::open(", "RankWeights::load("] {
         next = next.split_once(stage).unwrap_or_else(|| panic!("missing or out-of-order Spark startup step {stage}")).1;
     }

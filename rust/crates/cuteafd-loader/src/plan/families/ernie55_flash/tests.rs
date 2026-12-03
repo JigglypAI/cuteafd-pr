@@ -552,3 +552,46 @@ fn installed_target_projection_arenas_follow_all_four_views() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "reads installed ERNIE checkpoint headers and matching union AOT manifest only"]
+fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
+    use crate::families::ernie55_flash::{fit, programs::active_programs, projections::WeightPlan};
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    use crate::families::ernie55_flash::KvFormats;
+    let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").unwrap());
+    for view in VIEWS {
+        let input = PlanInput::open_view(&CheckpointView::select(&snapshot(), view).unwrap()).unwrap();
+        let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config).unwrap();
+        for (rtx, sparks) in [(1,2), (2,0)] {
+            let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+            let layout = options.layout.as_mut().unwrap();
+            layout.host_cache_bytes = Some(0);
+            layout.decode_graphs = false;
+            layout.native_mtp_layers = cfg.dspark_stages();
+            let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true), PrefillOverrides::default()).unwrap();
+            let mut request = fit::eager_request_from_layout(&cfg, view, layout, sparks, 64, prefill, KvFormats::DEFAULT).unwrap();
+            let selected = active_programs(&cfg, &input, &request, Some(&manifest)).unwrap();
+            assert_eq!(selected.ranks.len(), rtx);
+            assert!(selected.manifest["programs"].as_array().unwrap().len() > selected.ranks[0].names.len());
+            request.drafter = false;
+            let target = active_programs(&cfg, &input, &request, Some(&manifest)).unwrap();
+            for (rank, set) in selected.ranks.iter().enumerate() {
+                let names = &set.names;
+                let has = |name: &str| names.iter().any(|n| n == name);
+                let heads = 64 / rtx;
+                assert!(has(&format!("ernie55f_hca{heads}")));
+                assert!(!has(&format!("ernie55f_hca{}", 96-heads)));
+                let plan = WeightPlan::target(&cfg, input.checkpoint(), rank, rtx).unwrap();
+                for name in crate::families::ernie55_flash::kv::mla_program_names(request.formats.mla, plan.mla_stride().unwrap()) {
+                    assert!(has(&name), "{view}, {rtx}/{rank}, missing {name}");
+                }
+                assert!(target.ranks[rank].names.iter().all(|n| has(n)));
+                assert!(names.len() > target.ranks[rank].names.len(), "{view}, {rtx}/{rank}: draft selection must add projections");
+                assert!(!names.iter().any(|n| n.starts_with("glm") || n.starts_with("qwen")));
+                assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+                eprintln!("{view} {rtx}/{rank} {} programs (target {}), estimated module bytes {}", names.len(), target.ranks[rank].names.len(), set.module_bytes());
+            }
+        }
+    }
+}

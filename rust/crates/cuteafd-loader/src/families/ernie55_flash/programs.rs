@@ -1,0 +1,375 @@
+//! Header-derived active coordinator program contracts: a union image is not
+//! a runtime inventory. The exact same rank/format/weight selectors drive
+//! pre-weight module loading and the offline placement forecast.
+use anyhow::{Context, Result, ensure};
+use cuteafd_core::MlaKvLayout;
+use cuteafd_ffi::programs::ProgramSpec;
+use super::{execution::SELECTOR_SCRATCH, kv::mla_program_names};
+use std::collections::BTreeSet;
+
+/// The native core table and the native expert modules must match the engine's
+/// pinned source. Family and shape checks follow during individual binding.
+pub fn validate_coordinator_source(manifest: &serde_json::Value) -> Result<()> {
+    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json")))?;
+    ensure!(manifest["sparkinfer_revision"] == lock["revision"], "ERNIE program/source mismatch");
+    ensure!(manifest["capability"] == serde_json::json!([12, 0]), "ERNIE coordinator programs require SM120");
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct Contract {
+    pub name: &'static str,
+    pub pointers: &'static [&'static str],
+    pub scalars: &'static [u8],
+    pub geometry: &'static str,
+    pub scratch_per_row: u64,
+}
+
+impl Contract {
+    pub fn validate(self, spec: &ProgramSpec, rows: usize) -> Result<()> {
+        ensure!(spec.name == self.name && spec.pointers.iter().map(String::as_str).eq(self.pointers.iter().copied())
+            && spec.scalar_kinds == self.scalars && rows > 0 && rows <= spec.capacity_rows as usize,
+            "{}: target program ABI/capacity differs from E2", self.name);
+        let expected: serde_json::Value = serde_json::from_str(self.geometry)?;
+        ensure!(expected.as_object().unwrap().iter().all(|(key, value)| &spec.geometry[key] == value),
+            "{}: target program geometry differs from E2", self.name);
+        let scratch = self.scratch_per_row * u64::from(spec.capacity_rows);
+        ensure!(if scratch == 0 { spec.scratch.is_empty() } else {
+            spec.scratch.len() == 1 && spec.scratch.get("scratch") == Some(&scratch)
+        }, "{}: target program scratch differs from E2", self.name);
+        Ok(())
+    }
+}
+
+pub const TARGET_CONTRACTS: &[Contract] = &[
+    Contract { name: "ernie55f_mhc_pre",
+        pointers: &["residual", "fn", "scale", "base", "norm", "post", "comb", "y", "scratch"],
+        scalars: b"i", geometry: r#"{"hidden":4096,"eps_outside_sqrt":true,"eps":1e-06,"sinkhorn_iters":20}"#, scratch_per_row: 6400 },
+    Contract { name: "ernie55f_mhc_post",
+        pointers: &["x", "residual", "prev_post", "prev_comb", "out"],
+        scalars: b"i", geometry: r#"{"hidden":4096}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_mhc_head",
+        pointers: &["residual", "fn", "scale", "base", "norm", "collapsed", "out"],
+        scalars: b"i", geometry: r#"{"hidden":4096,"eps_outside_sqrt":false,"eps":1e-06}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_swa",
+        pointers: &["kv", "norm", "phase", "positions", "slots", "records"],
+        scalars: b"i", geometry: r#"{"width":512,"ratio":128}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_pool",
+        pointers: &["kv", "gate", "ape", "norm", "phase", "meta", "kv_state", "score_state", "records"],
+        scalars: b"i", geometry: r#"{"width":512,"ratio":128}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_commit",
+        pointers: &["kv", "gate", "ape", "meta", "kv_state", "score_state"],
+        scalars: b"i", geometry: r#"{"width":512,"ratio":128}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_phase_target",
+        pointers: &["phase"],
+        scalars: b"i", geometry: r#"{"mode":"target"}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_router",
+        pointers: &["x", "w0", "w1", "bias", "scale", "ids", "weights", "scratch"],
+        scalars: b"i", geometry: r#"{"experts":512,"topk":10}"#, scratch_per_row: 4096 },
+    Contract { name: "ernie55f_multimax",
+        pointers: &["logits", "ranges", "ts", "out"],
+        scalars: b"i", geometry: r#"{"vocab_size":201216}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_hca64",
+        pointers: &["q", "positions", "sequence_ids", "compressed_pages", "compressed_cache", "swa_slots", "swa_cache", "sink", "out", "lse", "scratch"],
+        scalars: b"ii",
+        geometry: r#"{"heads":64,"compress_ratio":128,"window":128,"max_splits":4,"split_chunk":64,"partial_fmt":"fp16","runtime_sm_count":true}"#,
+        scratch_per_row: super::execution::HCA_ATTENTION_SCRATCH_PER_ROW_TP1 as u64 },
+    Contract { name: "ernie55f_vha_partial_64_512",
+        pointers: &["o", "u", "z"],
+        scalars: b"i", geometry: r#"{"heads":64,"dim":512}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_vha_apply_64_512",
+        pointers: &["o", "v", "z", "positions", "phase", "out"],
+        scalars: b"i", geometry: r#"{"heads":64,"dim":512}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_vha_partial_64_256",
+        pointers: &["o", "u", "z"],
+        scalars: b"i", geometry: r#"{"heads":64,"dim":256}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_vha_apply_64_256",
+        pointers: &["o", "v", "z", "out"],
+        scalars: b"i", geometry: r#"{"heads":64,"dim":256}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_hca32",
+        pointers: &["q", "positions", "sequence_ids", "compressed_pages", "compressed_cache", "swa_slots", "swa_cache", "sink", "out", "lse", "scratch"],
+        scalars: b"ii",
+        geometry: r#"{"heads":32,"compress_ratio":128,"window":128,"max_splits":4,"split_chunk":64,"partial_fmt":"fp16","runtime_sm_count":true}"#,
+        scratch_per_row: super::execution::HCA_ATTENTION_SCRATCH_PER_ROW_TP2 as u64 },
+    Contract { name: "ernie55f_vha_partial_32_512",
+        pointers: &["o", "u", "z"],
+        scalars: b"i", geometry: r#"{"heads":32,"dim":512}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_vha_apply_32_512",
+        pointers: &["o", "v", "z", "positions", "phase", "out"],
+        scalars: b"i", geometry: r#"{"heads":32,"dim":512}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_vha_partial_32_256",
+        pointers: &["o", "u", "z"],
+        scalars: b"i", geometry: r#"{"heads":32,"dim":256}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_vha_apply_32_256",
+        pointers: &["o", "v", "z", "out"],
+        scalars: b"i", geometry: r#"{"heads":32,"dim":256}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_gate4096",
+        pointers: &["z", "logits", "out"],
+        scalars: b"i", geometry: r#"{"width":4096}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_gate8192",
+        pointers: &["z", "logits", "out"],
+        scalars: b"i", geometry: r#"{"width":8192}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_gate16384",
+        pointers: &["z", "logits", "out"],
+        scalars: b"i", geometry: r#"{"width":16384}"#, scratch_per_row: 0 },
+];
+
+/// Select only the actual head geometries of this rank. MLA layers are whole
+/// owned on TP2, so their VHA uses 64 heads and never the 32-head variant.
+pub fn rank_contracts(tp: usize) -> Result<Vec<Contract>> {
+    ensure!(matches!(tp, 1 | 2), "ERNIE target requires TP1 or TP2");
+    let heads = 64 / tp;
+    Ok(TARGET_CONTRACTS.iter().copied().filter(|c| {
+        let name = c.name;
+        if name.starts_with("ernie55f_hca") { return name == format!("ernie55f_hca{heads}"); }
+        if name.starts_with("ernie55f_vha_") {
+            return name.ends_with(&format!("_{heads}_512")) || name.ends_with("_64_256");
+        }
+        // HCA group output is 8192/TP, MLA output is 16384.
+        if name.starts_with("ernie55f_gate") {
+            return name == format!("ernie55f_gate{}", 8192 / tp) || name == "ernie55f_gate16384";
+        }
+        true
+    }).collect())
+}
+
+/// Draft stages reuse a subset of the target rank's program names.
+pub fn draft_contracts(tp: usize) -> Result<Vec<Contract>> {
+    Ok(rank_contracts(tp)?.into_iter().filter(|c| {
+        matches!(c.name, "ernie55f_mhc_pre" | "ernie55f_mhc_post" | "ernie55f_router")
+            || (c.name.starts_with("ernie55f_vha_") && c.name.ends_with("_512"))
+            || c.name == format!("ernie55f_gate{}", 8192 / tp)
+    }).collect())
+}
+
+pub struct MlaContract {
+    pub name: String,
+    pub pointers: &'static [&'static str],
+    pub geometry: serde_json::Value,
+}
+
+pub fn mla_contracts(format: MlaKvLayout, stride: usize) -> Vec<MlaContract> {
+    let [rank_pack, attention] = mla_program_names(format, stride);
+    let record = format.kernel_kv_cache(true);
+    let bytes = format.record_bytes();
+    vec![
+        MlaContract {
+            name: rank_pack,
+            pointers: &["q_a", "kv_a", "q_weight", "kv_weight", "positions", "slots", "phase", "q_c", "cache"],
+            geometry: serde_json::json!({"q_rank":1024,"kv_rank":512,"eps":1e-06,"record_bytes":bytes,
+                "kv_cache":record,"kv_a_stride":stride}),
+        },
+        MlaContract {
+            name: attention,
+            pointers: &["query","cache","selected","lengths","sink","latent","lse","scratch"],
+            geometry: serde_json::json!({"heads":64,"latent":512,"rope":64,"union":2176,"scale":0.0625,
+                "record_bytes":bytes,"kv_cache":record,"max_splits":8,"split_chunk":288,
+                "partial_fmt":"fp16","runtime_sm_count":true}),
+        },
+        MlaContract {
+            name: "ernie55_mla_phase".into(),
+            pointers: &["phase"],
+            geometry: serde_json::json!({"theta":8000000,"rope":64,"mode":"plain"}),
+        },
+        MlaContract {
+            name: "ernie55_mla_q_absorb".into(),
+            pointers: &["q", "w_uk", "positions", "phase", "query"],
+            geometry: serde_json::json!({"heads":64,"nope":192,"rope":64,"latent":512}),
+        },
+        MlaContract {
+            name: "ernie55_index_project".into(),
+            pointers: &["x", "q_c", "w_iq", "w_ik", "w_iw", "iq", "ik", "iw"],
+            geometry: serde_json::json!({"heads":64,"head_dim":128,"hidden":4096,"q_rank":1024}),
+        },
+        MlaContract {
+            name: "ernie55_index_post".into(),
+            pointers: &[
+                "iq",
+                "ik",
+                "iw",
+                "k_weight",
+                "k_bias",
+                "positions",
+                "slots",
+                "phase",
+                "query",
+                "weights",
+                "cache",
+            ],
+            geometry: serde_json::json!({"heads":64,"head_dim":128,"rope":64,"eps":1e-06,"record_bytes":132,"page_rows":256}),
+        },
+        MlaContract {
+            name: "ernie55_index_select".into(),
+            pointers: &[
+                "query",
+                "weights",
+                "cache",
+                "positions",
+                "sequence_ids",
+                "pages",
+                "logits",
+                "prefix",
+                "values",
+                "indices",
+                "values_alt",
+                "indices_alt",
+                "selected",
+                "lengths",
+            ],
+            geometry: serde_json::json!({"heads":64,"page_rows":256,"topk":2048,"window":128,"union":2176,"smem_candidates":8192,"score_chunk":2048,"deterministic":true,"carry_banks":2}),
+        },
+        MlaContract {
+            name: "ernie55_mla_uv".into(),
+            pointers: &["latent", "w_uv", "out"],
+            geometry: serde_json::json!({"heads":64,"latent":512,"value":256}),
+        },
+    ]
+}
+
+impl MlaContract {
+    pub fn validate(&self, spec: &ProgramSpec, rows: usize, context: usize) -> Result<()> {
+        let selector = self.name == "ernie55_index_select";
+        let attention = self.name.starts_with("ernie55_mla_attention_");
+        let phase = self.name == "ernie55_mla_phase";
+        ensure!(
+            spec.name == self.name
+                && spec
+                    .pointers
+                    .iter()
+                    .map(String::as_str)
+                    .eq(self.pointers.iter().copied())
+                && spec.scalar_kinds
+                    == if selector {
+                        b"iii".as_slice()
+                    } else {
+                        b"i".as_slice()
+                    }
+                && spec.capacity_rows as usize >= if phase { context } else { rows },
+            "{}: MLA-DSA ABI/capacity mismatch",
+            self.name
+        );
+        let geometry = &self.geometry;
+        ensure!(
+            geometry
+                .as_object()
+                .unwrap()
+                .iter()
+                .all(|(key, value)| spec.geometry.get(key) == Some(value)),
+            "{}: MLA-DSA geometry mismatch",
+            self.name
+        );
+        if selector {
+            ensure!(
+                spec.geometry["max_rows"] == spec.capacity_rows
+                    && spec.geometry["max_context"]
+                        .as_u64()
+                        .is_some_and(|c| c >= context as u64)
+                    && spec.scratch.len() == SELECTOR_SCRATCH.len()
+                    && SELECTOR_SCRATCH.iter().all(|(n, b)| spec.scratch.get(*n)
+                        == Some(&(*b as u64 * u64::from(spec.capacity_rows)))),
+                "ERNIE E3 selector capacity/scratch mismatch"
+            );
+        } else if attention {
+            let expected = super::execution::MLA_ATTENTION_SCRATCH_PER_ROW as u64
+                * u64::from(spec.capacity_rows);
+            ensure!(
+                spec.scratch.len() == 1 && spec.scratch.get("scratch") == Some(&expected),
+                "{}: MLA-DSA attention scratch mismatch",
+                self.name
+            );
+        } else {
+            ensure!(spec.scratch.is_empty(), "{}: unexpected scratch", self.name);
+        }
+        Ok(())
+    }
+}
+
+/// The HCA query is selected by the local head split, not the MLA owner.
+pub fn hca_query_contract(ranks: usize) -> Result<MlaContract> {
+    ensure!(matches!(ranks,1|2), "ERNIE HCA query rank count");
+    let heads = 64 / ranks;
+    Ok(MlaContract {
+        name: format!("ernie55_hca_query_h{heads}"),
+        pointers: &["raw", "positions", "phase", "query"],
+        geometry: serde_json::json!({"heads":heads,"dim":512,"eps":1e-6,"rope":64}),
+    })
+}
+
+/// Resolve only a selected entry, including its ABI; unrelated union programs
+/// are not interpreted. The runtime also checks the complete linked name table.
+fn selected_spec(manifest: &serde_json::Value, name: &str) -> Result<ProgramSpec> {
+    let entries = manifest["programs"].as_array().context("ERNIE program inventory")?;
+    let mut matches = entries.iter().filter(|entry| entry["name"] == name);
+    let entry = matches.next().with_context(|| format!("missing ERNIE program {name}"))?;
+    ensure!(matches.next().is_none(), "duplicate ERNIE program {name}");
+    Ok(crate::placement::inventory::ProgramEntry::from_manifest(entry)
+        .with_context(|| format!("ERNIE selected program {name}"))?.spec)
+}
+
+fn add_target(manifest: &serde_json::Value, names: &mut BTreeSet<String>, rank: usize,
+    ranks: usize, rows: usize, context: usize, format: MlaKvLayout,
+    plan: &super::projections::WeightPlan) -> Result<()> {
+    for contract in rank_contracts(ranks)? {
+        contract.validate(&selected_spec(manifest, contract.name)?, if contract.name == "ernie55f_phase_target" { context } else { rows })?;
+        names.insert(contract.name.into());
+    }
+    let stride = plan.mla_stride().with_context(|| format!("ERNIE rank {rank} MLA geometry"))?;
+    for contract in mla_contracts(format, stride).into_iter().chain([hca_query_contract(ranks)?]) {
+        contract.validate(&selected_spec(manifest, &contract.name)?, rows, context)?;
+        names.insert(contract.name);
+    }
+    names.extend(plan.selected_projection_programs(manifest, rows)?);
+    Ok(())
+}
+
+fn add_draft(manifest: &serde_json::Value, names: &mut BTreeSet<String>,
+    ranks: usize, plan: &super::projections::WeightPlan) -> Result<()> {
+    use super::fit::{DRAFT_EXPERT_ROWS, DRAFT_TAP_ROWS};
+    // The draft's mHC head is bound by Proposal, while stages use the
+    // shared native subset. Their names also exist in the target inventory.
+    let head = TARGET_CONTRACTS.iter().copied().find(|c| c.name == "ernie55f_mhc_head").unwrap();
+    for contract in draft_contracts(ranks)?.into_iter().chain([head]) {
+        contract.validate(&selected_spec(manifest, contract.name)?, DRAFT_EXPERT_ROWS)?;
+        names.insert(contract.name.into());
+    }
+    let query = hca_query_contract(ranks)?;
+    query.validate(&selected_spec(manifest, &query.name)?, DRAFT_EXPERT_ROWS, 0)?;
+    names.insert(query.name);
+    names.extend(plan.selected_projection_programs(manifest, DRAFT_TAP_ROWS)?);
+    Ok(())
+}
+
+/// Header-only rank selection reused by offline placement and native startup.
+pub struct ActivePrograms {
+    pub manifest: std::sync::Arc<serde_json::Value>,
+    pub ranks: Vec<crate::placement::inventory::ProgramSet>,
+}
+
+pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::PlanInput,
+    request: &super::fit::FitRequest, path: Option<&std::path::Path>) -> Result<ActivePrograms> {
+    let path = path.unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
+    let manifest = input.manifest(path).with_context(|| format!("ERNIE active program manifest {}", path.display()))?;
+    validate_coordinator_source(&manifest)?;
+    let checkpoint = input.checkpoint();
+    let ranks = request.gpu_bytes.len();
+    let context = request.program_context()?;
+    let draft = if request.drafter { Some(input.expert_catalog()?.exl3()
+        .context("ERNIE dSpark requires EXL3 expert inventory")?) } else { None };
+    let mut selected = Vec::with_capacity(ranks);
+    for rank in 0..ranks {
+        let target = super::projections::WeightPlan::target(cfg, checkpoint, rank, ranks)?;
+        let mut names = BTreeSet::new();
+        add_target(&manifest, &mut names, rank, ranks, request.stage_rows, context, request.formats.mla, &target)?;
+        if let Some(draft) = draft {
+            let plan = super::projections::WeightPlan::draft(cfg, checkpoint, rank, ranks, draft)?;
+            add_draft(&manifest, &mut names, ranks, &plan)?;
+        }
+        // Scratch is already priced by exact target/draft workspace owners.
+        // ProgramSet provides only the shared estimated module residency here.
+        selected.push(crate::placement::inventory::ProgramSet {
+            families: vec!["ernie55_flash".into()], names: names.into_iter().collect(), scratch: Vec::new(),
+        });
+    }
+    Ok(ActivePrograms { manifest, ranks: selected })
+}

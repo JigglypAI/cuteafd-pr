@@ -37,8 +37,9 @@ impl<'a> Proposal<'a> {
             let view = |name: &str| -> Result<Buffer> {
                 Ok(workspace.view(name, layout.view(name).context("ERNIE proposal owner")?.bytes())?.buffer)
             };
-            let collapse = super::programs::TARGET_CONTRACTS.iter().find(|c| c.name == "ernie55f_mhc_head")
-                .context("ERNIE mHC head contract")?.load(programs, DRAFT_EXPERT_ROWS)?;
+            let contract = super::programs::TARGET_CONTRACTS.iter().copied().find(|c| c.name == "ernie55f_mhc_head")
+                .context("ERNIE mHC head contract")?;
+            let collapse = super::programs::load_contract(contract, programs, DRAFT_EXPERT_ROWS)?;
             let vocabulary = TargetHead::from_draft_workspace(device, ranks, DRAFT_EXPERT_ROWS,
                 workspace.view("vocabulary_workspace", VOCABULARY_HEAD_WORKSPACE)?)?;
             Ok(Self { device, native, collapse, vocabulary, pre_norm: view("pre_norm")?, normed: view("normed")?, logits: view("logits")?,

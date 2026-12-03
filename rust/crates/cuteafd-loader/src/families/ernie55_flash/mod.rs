@@ -8,6 +8,7 @@ pub mod execution;
 pub mod fit;
 pub mod kv;
 pub mod projections;
+pub mod programs;
 pub mod spark;
 pub mod weights;
 

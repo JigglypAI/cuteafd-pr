@@ -145,12 +145,7 @@ pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gp
         // Embedding is a view of this backing, not a second device allocation.
         slot.embedding = plan.tensors.get("model.embed_tokens.weight").map_or(0, |t| t.bytes() as u64);
         slot.target = plan.arena.bytes() as u64 - slot.embedding;
-        let mut strides = plan.linears.iter()
-            .filter(|(name, _)| name.ends_with(".self_attn.kv_a_proj_with_mqa"))
-            .map(|(_, l)| l.shape[0]);
-        slot.mla_stride = strides.next().context("ERNIE target rank lacks MLA KV-A")?;
-        ensure!(matches!(slot.mla_stride,576|640) && strides.all(|stride| stride == slot.mla_stride),
-            "ERNIE target rank has inconsistent native KV-A stride");
+        slot.mla_stride = plan.mla_stride()?;
     }
     Ok(out)
 }
@@ -464,6 +459,13 @@ impl FitRequest {
         Ok(())
     }
 
+    /// Extent of the native phase/selector contracts before the pool solve.
+    pub(crate) fn program_context(&self) -> Result<usize> {
+        Ok(usize::try_from(if self.pool.context.required() == 0 {
+            self.pool.context.maximum
+        } else { self.pool.context.required() })?)
+    }
+
     /// Bind the physical startup sample to the same total-cap request. The
     /// sample replaces the calibrated context item rather than adding a
     /// second module allowance to an already reduced free-memory budget.
@@ -584,6 +586,8 @@ pub struct Fit {
     pub spark: Option<TargetSpark>,
     pub spark_pinned: Vec<crate::placement::planner::Allocation>,
     pub selector: Vec<crate::placement::planner::Allocation>,
+    /// Exact selected coordinator export names, shared with preweight preload.
+    pub programs: Vec<crate::placement::inventory::ProgramSet>,
     pub target_ranks: Vec<TargetRank>,
     pub draft_ranks: Vec<DraftRank>,
     pub transport: Option<super::execution::PairTransportAdmission>,
@@ -753,17 +757,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         experts.target.keys().collect::<Vec<_>>(), cfg.first_dense, cfg.layers);
 
     let weights = coordinator_weights(cfg, checkpoint, gpus, request.stage_rows)?;
-    if request.formats.mla != KvFormats::DEFAULT.mla {
-        let path = manifest.unwrap_or(std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
-        let installed: serde_json::Value = serde_json::from_reader(std::fs::File::open(path)
-            .with_context(|| format!("ERNIE {} MLA requires {}", request.formats.mla, path.display()))?)?;
-        let required = weights.iter().flat_map(|owner|
-            super::kv::mla_program_names(request.formats.mla, owner.mla_stride))
-            .map(|name| (name, request.formats.mla)).collect();
-        let errors = cuteafd_core::check_installed_programs(&installed, &required);
-        ensure!(errors.missing.is_empty() && errors.wrong.is_empty(),
-            "ERNIE {} MLA program selection: missing {:?}, incompatible {:?}", request.formats.mla, errors.missing, errors.wrong);
-    }
+    let programs = super::programs::active_programs(cfg, input, request, manifest)?.ranks;
     let kv: Vec<KvAdmission> = (0..gpus).map(|gpu| KvAdmission::new(cfg, gpu, gpus, request.drafter, request.formats)).collect();
     let mut devices = Vec::new();
     let mut target_ranks = Vec::with_capacity(gpus);
@@ -804,9 +798,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     for gpu in 0..gpus {
         let arch = crate::placement::ArchContext::coordinator(request.gpu_bytes[gpu], None);
         let w = weights[gpu];
-        let context = usize::try_from(if request.pool.context.required() == 0 {
-            request.pool.context.maximum
-        } else { request.pool.context.required() })?;
+        let context = request.program_context()?;
         let work = super::execution::WorkspaceAdmission::new(request.stage_rows, request.decode_rows as usize,
             gpu, gpus, context, w.mla_stride, w.projection_scratch, usize::try_from(request.prefill_waves)?)?;
         target_pinned.push(super::execution::ordered_h2d_pinned_bytes(request.stage_rows, context,
@@ -839,6 +831,9 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
             items.extend([context, modules]);
         } else {
             items.push(Item::new(Category::Runtime, "CUDA context", "", arch.context_bytes, Basis::Calibrated));
+            items.push(Item::new(Category::Runtime, "selected program modules",
+                "shared selected-program code estimate; startup measures all retained modules",
+                programs[gpu].module_bytes(), Basis::Estimated));
         }
         items.extend(coordinator_blas_items(u8::try_from(gpu)?, request.drafter)?);
         if let Some(draft) = draft_ranks.get(gpu) {
@@ -1028,7 +1023,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         &target_ranks.iter().map(|rank| rank.cache).collect::<Vec<_>>())?;
     let served_context = request.pool.context.served(pool_tokens);
     Ok(Fit { graph_reserve: request.graph_reserve.clone(), host_cache_enabled: request.host_cache_enabled, host_geometry, served_context, target_pinned,
-        spark, spark_pinned, selector, target_ranks, draft_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
+        spark, spark_pinned, selector, programs, target_ranks, draft_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
 }
 
 #[test]

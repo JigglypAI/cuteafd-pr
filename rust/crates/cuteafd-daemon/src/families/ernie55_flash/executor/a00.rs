@@ -631,13 +631,39 @@ fn published_min_max_private_graph_fit() -> Result<()> {
                 assert!(device.used_bytes() <= device.capacity_bytes);
             }
         }
+        assert_eq!(header.programs, measured.programs);
+        // Header admission prices only the selected program set. Physical
+        // admission replaces both estimated runtime owners with the complete
+        // measured delta exactly once, independent of the rest of the union.
+        let mut forecast = Vec::new();
+        for (rank, sample) in samples.iter().enumerate() {
+            let planned = &header.devices[rank];
+            let actual = &measured.devices[rank];
+            let owner = |device: &cuteafd_core::memory_layout::DeviceLayout, group: &str| {
+                let items: Vec<_> = device.items.iter().filter(|item| item.group == group).collect();
+                assert_eq!(items.len(), 1, "rank {rank}: {group}");
+                items[0].clone()
+            };
+            let context = owner(planned, "CUDA context").bytes;
+            let modules = owner(planned, "selected program modules");
+            assert_eq!(modules.bytes, header.programs[rank].module_bytes());
+            assert_eq!(modules.basis, cuteafd_core::memory_layout::Basis::Estimated);
+            assert_eq!(owner(actual, "pre-weight context and existing residency").bytes,
+                sample.total - sample.free - sample.modules);
+            assert_eq!(owner(actual, "pre-weight program modules").bytes, sample.modules);
+            assert!(!actual.items.iter().any(|item| matches!(item.group.as_str(), "CUDA context" | "selected program modules")));
+            forecast.push(fit::Preweight { total: sample.total, free: sample.total - context - modules.bytes,
+                modules: modules.bytes });
+        }
+        let equivalent = fit::solve(&cfg, &input, &inventory, &request.clone().record_preweight(forecast)?, Some(&manifest))
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!((header.pool_tokens, header.onboarded), (equivalent.pool_tokens, equivalent.onboarded));
+        assert!(header.devices.iter().zip(&equivalent.devices).all(|(a,b)| a.used_bytes() == b.used_bytes()));
         if explicit_cap.is_none() {
-            // The offline context census and fixed physical pre-weight sample
-            // differ by named owners. Both solutions are exact, not the same
-            // pool by construction; the planner must equal the header solve.
-            let (header_pool, measured_pool) = if rtx == 1 { (2_364_416, 2_342_656) }
-                else { (5_957_376, 5_918_976) };
-            assert_eq!((header.pool_tokens, measured.pool_tokens), (header_pool, measured_pool));
+            // Existing fixed physical sample is unaffected by the offline
+            // estimate; its prior independently qualified pool must be exact.
+            let measured_pool = if rtx == 1 { 2_342_656 } else { 5_918_976 };
+            assert_eq!(measured.pool_tokens, measured_pool);
             // A measured shape also accepts an explicit total while retaining
             // auto pool/onboard. Pin the *same* total and prove identical owners.
             use cuteafd_loader::placement::graph_reserve::{WorkingSet, resolve_working_set};

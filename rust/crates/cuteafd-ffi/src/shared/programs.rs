@@ -300,6 +300,43 @@ impl<'a> Programs<'a> {
         self.attach(manifest, None)
     }
 
+    /// Attach only an already header-admitted, exact active program inventory.
+    /// The union manifest must still describe the linked native table's complete
+    /// name set; unrelated metadata is not selected or interpreted. Retaining
+    /// native indices but dropping every inactive lookup also prevents a late
+    /// lazy module load from escaping the pre-weight residency measurement.
+    pub fn with_selected_manifest_value(mut self, mut manifest: serde_json::Value,
+        selected: &[String]) -> Result<Self> {
+        self.can_attach()?;
+        ensure!(self.programs.len() == self.native_entries as usize,
+            "the native table lists {} programs under only {} names", self.native_entries, self.programs.len());
+        let entries = manifest["programs"].as_array_mut().context("manifest has no programs")?;
+        ensure!(entries.len() == self.programs.len(), "manifest lists {} programs, the library {}",
+            entries.len(), self.programs.len());
+        let mut seen = HashSet::with_capacity(entries.len());
+        for entry in entries.iter() {
+            let name = entry["name"].as_str().context("program without a name")?;
+            ensure!(seen.insert(name), "manifest lists repeated program {name}");
+            ensure!(self.programs.contains_key(name), "manifest program {name} is not in the library");
+        }
+        let keep: HashSet<&str> = selected.iter().map(String::as_str).collect();
+        ensure!(!keep.is_empty() && keep.len() == selected.len(), "empty or duplicate active program set");
+        ensure!(keep.iter().all(|name| seen.contains(name)), "active program missing from manifest/native table");
+        for entry in entries.iter().filter(|entry| keep.contains(entry["name"].as_str().unwrap())) {
+            let name = entry["name"].as_str().unwrap();
+            let kinds = entry["scalars"].as_array().context("selected program scalars")?
+                .iter().map(|scalar| match scalar["type"].as_str() {
+                    Some("int32") => Ok(b'i'), Some("int64") => Ok(b'l'), Some("float32") => Ok(b'f'),
+                    _ => anyhow::bail!("{name}: unsupported selected scalar kind"),
+                }).collect::<Result<Vec<_>>>()?;
+            ensure!(kinds == self.programs[name].1.scalar_kinds,
+                "{name}: selected manifest and library disagree on scalars");
+        }
+        entries.retain(|entry| keep.contains(entry["name"].as_str().unwrap()));
+        self.programs.retain(|name, _| keep.contains(name.as_str()));
+        self.attach(manifest, None)
+    }
+
     /// [`Self::with_manifest`] resolving card plans for an explicit runtime SM count
     /// instead of the current device's: build-time checks run in CPU-only containers
     /// with no GPU, and validate every card plan rather than the installed card's.
@@ -1262,6 +1299,42 @@ void mock_sms(int count) {{ sms = count; }}
             let error = load().with_mla_record(&select("glm5_flash", I8), &raw).unwrap().with_sparse_mla_precision(precision, |_| true).err().unwrap();
             assert!(error.to_string().contains("precision selection does not apply"), "{error}");
         }
+    }
+
+    #[test]
+    fn selected_union_attach_keeps_native_indices_and_refuses_inactive_lookup() {
+        let path = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let entries = raw["programs"].as_array().unwrap();
+        // The producer has one static scalar, no card plans, and no unrelated
+        // selected contract. Use the actual published native program table.
+        let name = "ernie55f_mhc_head";
+        let selected = vec![name.to_owned()];
+        let index = entries.iter().position(|entry| entry["name"] == name).unwrap() as u32;
+        let inactive = entries.iter().find(|entry| entry["name"] != name).unwrap()["name"].as_str().unwrap();
+        let mock = RecordMock::new(entries);
+        let library = mock.library();
+        let mut unrelated = raw.clone();
+        unrelated["programs"].as_array_mut().unwrap().iter_mut()
+            .find(|entry| entry["name"] == inactive).unwrap()["pointers"] = serde_json::Value::Null;
+        let active = library.programs().unwrap().with_selected_manifest_value(unrelated, &selected).unwrap();
+        assert_eq!(active.names().collect::<Vec<_>>(), [name]);
+        assert_eq!(active.programs[name].0, index);
+        assert!(active.spec(inactive).is_err());
+        assert_eq!(active.load_matching(|_| true).unwrap(), (1, 0));
+        assert_eq!(mock.last(&library, b"mock_loaded"), name);
+        let mut mismatched = raw.clone();
+        mismatched["programs"].as_array_mut().unwrap().iter_mut()
+            .find(|entry| entry["name"] == name).unwrap()["scalars"][0]["type"] = "float32".into();
+        assert!(library.programs().unwrap().with_selected_manifest_value(mismatched, &selected).is_err());
+        let mut bad = raw.clone();
+        bad["programs"].as_array_mut().unwrap().iter_mut()
+            .find(|entry| entry["name"] == name).unwrap()["pointers"] = serde_json::Value::Null;
+        assert!(library.programs().unwrap().with_selected_manifest_value(bad, &selected).is_err());
+        let mut missing = raw.clone();
+        missing["programs"].as_array_mut().unwrap().pop();
+        assert!(library.programs().unwrap().with_selected_manifest_value(missing, &selected).is_err());
+        assert!(library.programs().unwrap().with_selected_manifest_value(raw, &["absent".into()]).is_err());
     }
 
     /// A loaded set's programs, with their native indices, and every card's specs.
