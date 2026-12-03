@@ -662,7 +662,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         if explicit_cap.is_none() {
             // Existing fixed physical sample is unaffected by the offline
             // estimate. The landed per-rank mark budget retains 42 slots
-            // instead of 25 on TP2 (#157); prove its pool reduction follows
+            // instead of 25 on TP2; prove its pool reduction follows
             // precisely from removing the old seventeen-mark byte delta.
             let measured_pool = if rtx == 1 { 2_342_656 } else { 5_647_104 };
             assert_eq!(measured.pool_tokens, measured_pool);
