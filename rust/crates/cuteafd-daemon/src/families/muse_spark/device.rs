@@ -66,6 +66,8 @@ pub(crate) struct RankPrograms<'a> {
     full_format: cuteafd_core::GqaRowServingLayout,
     sliding_format: cuteafd_core::GqaRowServingLayout,
     exact_cap: usize,
+    full_decode_splits: programs::AttentionSplitContract,
+    swa_decode_splits: programs::AttentionSplitContract,
 }
 
 impl<'a> RankPrograms<'a> {
@@ -84,11 +86,23 @@ impl<'a> RankPrograms<'a> {
             } else { ProgramRows::PackedRows };
             (name.as_str(), role)
         }), usize::MAX)?;
+        let prefix = programs::prefix(ranks)?;
+        let validate_split = |stem: &str| -> Result<programs::AttentionSplitContract> {
+            let name = programs::name_for_formats(prefix, stem, full, sliding)
+                .with_context(|| format!("unknown Muse attention stem {stem}"))?;
+            programs::validate_attention_splits(&name, stem, &programs.spec(&name)?.geometry)
+        };
+        let full_decode_splits = validate_split("attention_full_decode")?;
+        let swa_decode_splits = validate_split("attention_swa_decode")?;
+        validate_split("attention_full_prefill")?;
+        validate_split("attention_swa_prefill")?;
         Ok(Self { bound: programs::bind_with_formats(programs, ranks, full, sliding)?.into_iter().collect(),
-            prefix: programs::prefix(ranks)?, full_format: full, sliding_format: sliding, exact_cap })
+            prefix, full_format: full, sliding_format: sliding, exact_cap, full_decode_splits, swa_decode_splits })
     }
 
     pub(crate) fn packed_cap(&self) -> usize { self.exact_cap }
+    pub(crate) fn full_decode_splits(&self) -> programs::AttentionSplitContract { self.full_decode_splits }
+    pub(crate) fn swa_decode_splits(&self) -> programs::AttentionSplitContract { self.swa_decode_splits }
 
     /// A geometry-free (`muse_`) or per-heads (`muse_`/`muse2_`) program.
     fn get(&self, stem: &str) -> Result<&Program<'a>> {
@@ -117,6 +131,8 @@ pub(crate) struct RankDevice<'a, 'w> {
     pub core: &'w CorePrograms<'a>,
     pub layers: &'w [LayerWeights<'a>],
     pub lane: &'w LaneViews,
+    /// Dedicated per-rank attention split-K scratch sized by `decode_rows`.
+    pub attention_scratch: Buffer,
     /// The shared half-width rotary table (cos, sin) [positions, 32].
     pub rope: (Buffer, Buffer),
     pub kv: &'w [LayerKv],
@@ -280,10 +296,22 @@ impl RankDevice<'_, '_> {
                 self.rope.0, self.rope.1, slots, q, kv_dst], &[rows_i32(rows)?], self.stream)?;
         }
         let out = lane.rows("attention", rows)?;
-        let scratch = lane.plane("router_logits")?;
+        let scratch = self.attention_scratch;
         let route = if step.prefill { "prefill" } else { "decode" };
+        let full_splits = self.programs.full_decode_splits();
+        let swa_splits = self.programs.swa_decode_splits();
         let segments = if step.segments.is_empty() { vec![(0..rows, Vec::new())] } else { step.segments.clone() };
         for (range, table) in &segments {
+            let required_scratch = if step.prefill {
+                1024
+            } else {
+                let splits = if full { full_splits.max_splits } else { swa_splits.max_splits };
+                cuteafd_loader::families::muse_spark::lane::attention_scratch_bytes(
+                    self.cfg.heads / self.ranks, range.len(), splits)?
+            };
+            ensure!(!scratch.ptr.is_null() && scratch.bytes >= required_scratch,
+                "Muse attention scratch {} B below required {} B ({route}, rows={})",
+                scratch.bytes, required_scratch, range.len());
             let slice = |buffer: Buffer, stride: usize| Buffer {
                 ptr: buffer.ptr.cast::<u8>().wrapping_add(range.start * stride).cast(),
                 bytes: range.len() * stride, ..buffer };
@@ -301,7 +329,9 @@ impl RankDevice<'_, '_> {
                 match self.kv[layer] {
                     LayerKv::Paged { cache } => {
                         let mut scalars = vec![rows_i32(range.len())?, Scalar::I32(i32::try_from(step.table_stride)?)];
-                        if !step.prefill { scalars.push(Scalar::I32(1)); }
+                        // Pass exact compiled grid depth (`max_splits`) so captured graphs and eager
+                        // decode launches never launch shallower than any row's split count (which writes NaN).
+                        if !step.prefill { scalars.push(Scalar::I32(i32::try_from(full_splits.max_splits)?)); }
                         self.programs.launch(&format!("attention_full_{route}"), &[q, cache, positions,
                             step.page_table, out, scratch], &scalars, self.stream)?;
                     }
@@ -763,8 +793,15 @@ mod tests {
             for (plane, needed) in [("hidden", h * 2)] {
                 assert!(row(plane) >= needed, "rank layout {ranks}: plane {plane} {} < {needed}", row(plane));
             }
-            // The 1 KiB attention scratch borrows the router plane at a single row.
-            assert!(planes.planes["router_logits"] >= 1024 || planes.rows == 1);
+            // Dedicated attention split scratch covers full decode (max_splits=32), SWA decode (2 splits),
+            // and prefill placeholder (1 KiB) at admitted decode row budgets without sizing to prefill rows.
+            for decode_rows in [64usize, 128] {
+                let scratch = cuteafd_loader::families::muse_spark::lane::attention_scratch_for_rank(
+                    &cfg, ranks, decode_rows, cuteafd_loader::families::muse_spark::lane::ATTENTION_DECODE_MAX_SPLITS)?;
+                assert!(scratch >= cuteafd_loader::families::muse_spark::lane::attention_scratch_bytes(hq, decode_rows, 32)?);
+                assert!(scratch >= cuteafd_loader::families::muse_spark::lane::attention_scratch_bytes(hq, decode_rows, 2)?);
+                assert!(scratch >= 1024);
+            }
         }
         Ok(())
     }

@@ -868,3 +868,46 @@ fn public_plan_and_runtime_share_resolved_pool_with_optional_target_and_growth()
         }
     }
 }
+
+#[test]
+fn split_decode_full_gqa_scratch_is_admitted_and_undersized_fails_closed() {
+    let (dir, options, _, exports) = native_planner_fixture();
+    let cfg = Qwen35Config::from_hf(&config(4096, 12288, 16, 32, 4)).unwrap();
+    let manifest = options.layout.as_ref().unwrap().workspace_manifest.clone().unwrap();
+    let required_scratch = crate::placement::families::qwen3_5::full_attention_scratch_bytes(&cfg, 64, 32).unwrap();
+    assert_eq!(required_scratch, 33_554_432 + 131_072);
+
+    let baseline = plan::plan(dir.path(), &options).unwrap();
+    assert!(baseline.executable(), "{:?}", baseline.hints);
+    let scratch_group = |report: &plan::PlanReport| -> u64 {
+        report.memory_layout.as_ref().unwrap().devices[0].items.iter()
+            .filter(|item| item.group == "native step planes and scratch")
+            .map(|item| item.bytes).sum()
+    };
+
+    // Enabling 32-split per-row decode charges the exact split scratch inside `planes.6`.
+    let mut split = exports.clone();
+    for entry in split["programs"].as_array_mut().unwrap() {
+        if entry["name"] == "qwen35_full_gqa_m64" {
+            entry["geometry"]["max_splits"] = json!(32);
+            entry["geometry"]["split_chunk"] = json!(512);
+            entry["geometry"]["per_row_splits"] = json!(true);
+            entry["scratch_bytes_at_capacity"] = json!({"scratch": required_scratch});
+        }
+    }
+    std::fs::write(&manifest, serde_json::to_vec(&split).unwrap()).unwrap();
+    let admitted = plan::plan(dir.path(), &options).unwrap();
+    assert!(admitted.executable(), "{:?}", admitted.hints);
+    assert_eq!(scratch_group(&admitted) - scratch_group(&baseline), required_scratch - 1024);
+
+    // Undersized split scratch fails closed at admission.
+    let mut undersized = split.clone();
+    for entry in undersized["programs"].as_array_mut().unwrap() {
+        if entry["name"] == "qwen35_full_gqa_m64" {
+            entry["scratch_bytes_at_capacity"] = json!({"scratch": required_scratch - 1024});
+        }
+    }
+    std::fs::write(&manifest, serde_json::to_vec(&undersized).unwrap()).unwrap();
+    let refused = plan::plan(dir.path(), &options).unwrap();
+    assert!(!refused.executable() && !refused.native_serving_admitted, "{:?}", refused.hints);
+}

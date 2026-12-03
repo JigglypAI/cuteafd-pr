@@ -43,6 +43,8 @@ pub(crate) struct RankResources<'a> {
     pub layers: Vec<LayerWeights<'a>>,
     pub kv: RankKv<'a>,
     pub lane: Lane<'a>,
+    /// Dedicated per-rank attention split-K scratch sized by `decode_rows`.
+    pub attention_scratch: Allocation<'a>,
     rope: Rc<Table<'a>>,
     _rotary: RotaryTables<'a>,
     pub tp2: Option<Tp2Ops<'a>>,
@@ -148,6 +150,17 @@ impl<'a> RankResources<'a> {
         let rotary = RotaryTables::load(device, programs, plan, "muse_", u64::MAX, &[])?;
         let rope = rotary.get(recipe)?;
         let lane = Lane::allocate(device, &LanePlanes::with_sliding_format(cfg, ranks, unit_rows, waves, built.cache.sliding_format)?)?;
+        let attention_scratch_bytes = cuteafd_loader::families::muse_spark::lane::attention_scratch_for_formats(
+            cfg, ranks, decode_rows, built.cache.full_format, built.cache.sliding_format)?;
+        let required_full_scratch = cuteafd_loader::families::muse_spark::lane::attention_scratch_bytes(
+            cfg.heads / ranks, decode_rows, bound.full_decode_splits().max_splits)?;
+        let required_swa_scratch = cuteafd_loader::families::muse_spark::lane::attention_scratch_bytes(
+            cfg.heads / ranks, decode_rows, bound.swa_decode_splits().max_splits)?;
+        ensure!(attention_scratch_bytes >= required_full_scratch.max(required_swa_scratch),
+            "Muse attention scratch {attention_scratch_bytes} B below bound decode requirement {}",
+            required_full_scratch.max(required_swa_scratch));
+        let attention_scratch = Allocation::new(device, attention_scratch_bytes,
+            Tag::workspace("muse/attention-scratch"))?;
         let tp2 = (ranks == 2).then(|| -> Result<Tp2Ops<'a>> {
             Ok(Tp2Ops { narrow: library.f32_bf16_narrow()? })
         }).transpose()?;
@@ -171,7 +184,7 @@ impl<'a> RankResources<'a> {
         })).transpose()?;
 
         let wire_grid = crate::shared::launch_grid::Fp8QuantizeGrid::new(device.run(|| library.sm_count())?, None)?;
-        Ok(Self { device, programs: bound, core, layers, kv, lane, rope, _rotary: rotary, tp2, ranks, rank, wire_grid, step,
+        Ok(Self { device, programs: bound, core, layers, kv, lane, attention_scratch, rope, _rotary: rotary, tp2, ranks, rank, wire_grid, step,
             globals, head, decode_rows, native_head, _head_workspace: head_workspace, head_stream: stream })
     }
 
@@ -188,7 +201,7 @@ impl<'a> RankResources<'a> {
     pub(crate) fn device_with<'w>(&'w self, cfg: &'w MuseSparkConfig, stream: *mut c_void, lane: &'w super::lane::LaneViews)
         -> RankDevice<'a, 'w> {
         RankDevice { library: self.device.library, cfg, programs: &self.programs, core: &self.core,
-            layers: &self.layers, lane, rope: self.rope.buffers(), kv: &self.kv.layers,
+            layers: &self.layers, lane, attention_scratch: self.attention_scratch.buffer, rope: self.rope.buffers(), kv: &self.kv.layers,
             ranks: self.ranks, rank: self.rank, tp2: self.tp2.as_ref(), wire_grid: self.wire_grid, stream, graphs: None }
     }
 }

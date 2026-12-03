@@ -215,6 +215,91 @@ pub fn host_prefix_geometry(cfg: &Qwen35Config, record_bytes: u64, mark_bytes: u
 pub const PREFILL_ROWS: usize = 4096;
 pub const VERIFY_ROWS: usize = 64;
 pub const HEAD_WORKSPACE: usize = 4 << 20;
+/// Compiled per-row split-K cap and chunk size for dense Qwen decode (`max_rows <= 64`).
+pub const DECODE_MAX_SPLITS: usize = 32;
+pub const DECODE_SPLIT_CHUNK: usize = 512;
+
+/// Validated per-row split-K contract read from a `full_gqa` program's geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullGqaSplits {
+    pub max_splits: usize,
+    pub split_chunk: usize,
+}
+
+/// Exact `full_attention_scratch_bytes` from `qwen_dense.py`, 1024-byte aligned.
+pub fn full_attention_scratch_bytes(cfg: &Qwen35Config, rows: usize, max_splits: usize) -> Result<u64> {
+    ensure!(rows > 0 && (1..=DECODE_MAX_SPLITS).contains(&max_splits),
+        "dense full GQA scratch geometry invalid (rows={rows}, max_splits={max_splits})");
+    let align = |n: u64| n.checked_add(1023).map(|v| v / 1024 * 1024);
+    let partials = (rows as u64)
+        .checked_mul(max_splits as u64)
+        .and_then(|n| n.checked_mul(cfg.heads as u64))
+        .and_then(|n| n.checked_mul(cfg.head_dim as u64))
+        .and_then(|n| n.checked_mul(4))
+        .and_then(align)
+        .ok_or_else(|| anyhow::anyhow!("dense full GQA partial scratch overflow"))?;
+    let lse = (rows as u64)
+        .checked_mul(max_splits as u64)
+        .and_then(|n| n.checked_mul(cfg.heads as u64))
+        .and_then(|n| n.checked_mul(4))
+        .and_then(align)
+        .ok_or_else(|| anyhow::anyhow!("dense full GQA LSE scratch overflow"))?;
+    partials.checked_add(lse).ok_or_else(|| anyhow::anyhow!("dense full GQA scratch overflow"))
+}
+
+/// Validate and extract `max_splits` / `split_chunk` from a `full_gqa` program's geometry.
+pub fn full_gqa_splits(rows: usize, spec: &NativeProgram) -> Result<FullGqaSplits> {
+    let max_splits = spec.geometry["max_splits"].as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| anyhow::anyhow!("{}: geometry.max_splits must be a positive integer", spec.name))?;
+    let split_chunk = match spec.geometry.get("split_chunk") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(value) => value.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("{}: geometry.split_chunk must be a non-negative integer", spec.name))?,
+    };
+    let per_row = match spec.geometry.get("per_row_splits") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(other) => anyhow::bail!("{}: geometry.per_row_splits must be boolean, found {other}", spec.name),
+    };
+    if rows > VERIFY_ROWS {
+        ensure!(max_splits == 1 && split_chunk == 0 && !per_row,
+            "{}: prefill full_gqa must be single-split (max_splits={max_splits}, split_chunk={split_chunk}, per_row_splits={per_row})",
+            spec.name);
+    } else if max_splits == 1 {
+        ensure!(split_chunk == 0 && !per_row,
+            "{}: single-split full_gqa cannot enable per-row split chunking", spec.name);
+    } else {
+        ensure!((2..=DECODE_MAX_SPLITS).contains(&max_splits) && split_chunk > 0 && per_row,
+            "{}: split decode full_gqa requires max_splits in 2..={DECODE_MAX_SPLITS}, split_chunk > 0, and per_row_splits=true (found max_splits={max_splits}, split_chunk={split_chunk}, per_row_splits={per_row})",
+            spec.name);
+    }
+    Ok(FullGqaSplits { max_splits, split_chunk })
+}
+
+/// Whether a dense Qwen execution capacity uses the decode/verify split-K path.
+/// Shared by `Step::validate` and `DensePrograms::splits_for_capacity` so both
+/// enforce one exact bound.
+pub fn capacity_allows_decode_splits(capacity: usize) -> bool {
+    capacity == VERIFY_ROWS
+}
+
+/// Validate `full_gqa` split geometry and ensure declared scratch covers the
+/// split partial+LSE buffers when `max_splits > 1`. Shared by offline planning
+/// (`validate_program_inventory`) and startup binding (`DensePrograms::new`).
+pub fn validate_full_gqa_splits_and_scratch(cfg: &Qwen35Config, rows: usize,
+    spec: &NativeProgram) -> Result<FullGqaSplits> {
+    let splits = full_gqa_splits(rows, spec)?;
+    if splits.max_splits > 1 {
+        let required = full_attention_scratch_bytes(cfg, rows, splits.max_splits)?;
+        let declared = spec.scratch.get("scratch").copied().unwrap_or(0);
+        ensure!(declared >= required,
+            "{}: split full_gqa scratch {declared} B below required {required} B for rows={rows}, max_splits={}",
+            spec.name, splits.max_splits);
+    }
+    Ok(splits)
+}
 
 /// Exact allocation recipe, excluding checkpoint weights and the KV pool.
 /// The separately admitted driver graph reserve is not a native allocation.
@@ -486,7 +571,7 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
                 number(spec, "rope_theta", cfg.rope_theta)?;
             } else {
                 integer(spec, "page_rows", 64)?;
-                integer(spec, "max_splits", 1)?;
+                full_gqa_splits(rows, spec)?;
                 ensure!(spec.geometry["causal"] == true && spec.geometry["empty_rows_zero"] == true,
                     "{}: dense attention requires causal traversal and zero inactive rows", spec.name);
             }
@@ -564,6 +649,9 @@ pub fn validate_program_inventory(cfg: &Qwen35Config, entries: &[serde_json::Val
         validate_projection_format(op, fp8, &spec)?;
         validate(cfg, op, rows, kv, &spec)?;
         validate_abi(op, rows, &spec)?;
+        if op == "full_gqa" {
+            validate_full_gqa_splits_and_scratch(cfg, rows, &spec)?;
+        }
         scratch = scratch.max(spec.scratch.values().copied().max().unwrap_or(0));
         if op == "gdn" {
             let dtype = norm_dtype(&spec)?;
@@ -724,6 +812,48 @@ mod tests {
                 validate_projection_format(op, false, &spec)?;
                 assert!(validate_projection_format(op, true, &spec).is_err());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_full_gqa_split_contract_and_scratch_accounting_match_export_policy() -> Result<()> {
+        let cfg9b = cfg();
+        let cfg27b = Qwen35Config { hidden: 5120, intermediate: 17408, heads: 24,
+            gdn: GdnGeometry { key_heads: 16, value_heads: 48, ..cfg9b.gdn }, ..cfg9b.clone() };
+        // Dense Qwen 3.8 27B (24 heads, head_dim 256, max_splits 32): 789,504 B/row (~0.753 MiB/row).
+        assert_eq!(full_attention_scratch_bytes(&cfg27b, 1, 32)?, 786_432 + 3_072);
+        assert_eq!(full_attention_scratch_bytes(&cfg27b, 64, 32)?, 64 * 789_504);
+        assert_eq!(full_attention_scratch_bytes(&cfg9b, 64, 32)?, 33_554_432 + 131_072);
+        let mk = |rows: usize, geo: serde_json::Value| NativeProgram {
+            name: format!("qwen38_full_gqa_m{rows}"), geometry: geo, capacity_rows: rows as u64,
+            pointers: vec![], scalar_kinds: vec![], scratch: Default::default(),
+        };
+        let split_decode = mk(64, serde_json::json!({
+            "max_rows": 64, "heads": 24, "kv_heads": 4, "head_dim": 256,
+            "record_bytes": 4096, "kv_format": "bf16", "indexed": false,
+            "page_rows": 64, "max_splits": 32, "split_chunk": 512, "per_row_splits": true,
+            "causal": true, "empty_rows_zero": true
+        }));
+        validate(&cfg27b, "full_gqa", 64, cuteafd_core::GqaRowServingLayout::Bf16, &split_decode)?;
+        assert_eq!(full_gqa_splits(64, &split_decode)?, FullGqaSplits { max_splits: 32, split_chunk: 512 });
+        // Prefill must remain single-split.
+        let split_prefill = mk(4096, serde_json::json!({
+            "max_rows": 4096, "heads": 24, "kv_heads": 4, "head_dim": 256,
+            "record_bytes": 4096, "kv_format": "bf16", "indexed": false,
+            "page_rows": 64, "max_splits": 32, "split_chunk": 512, "per_row_splits": true,
+            "causal": true, "empty_rows_zero": true
+        }));
+        assert!(validate(&cfg27b, "full_gqa", 4096, cuteafd_core::GqaRowServingLayout::Bf16, &split_prefill).is_err());
+        // Missing split_chunk or per_row_splits fails closed.
+        for bad in [
+            serde_json::json!({"max_splits": 32, "split_chunk": 0, "per_row_splits": true}),
+            serde_json::json!({"max_splits": 32, "split_chunk": 512, "per_row_splits": false}),
+            serde_json::json!({"max_splits": 33, "split_chunk": 512, "per_row_splits": true}),
+            serde_json::json!({"max_splits": 0, "split_chunk": 0, "per_row_splits": false}),
+            serde_json::json!({"max_splits": 1, "split_chunk": 512, "per_row_splits": true}),
+        ] {
+            assert!(full_gqa_splits(64, &mk(64, bad.clone())).is_err(), "{bad}");
         }
         Ok(())
     }

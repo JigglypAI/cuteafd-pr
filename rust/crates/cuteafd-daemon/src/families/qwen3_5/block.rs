@@ -54,9 +54,16 @@ impl Step {
         ensure!(matches!(self.capacity, 64 | 4096) && self.rows > 0 && self.rows <= self.capacity,
             "dense step rows exceed native export capacity");
         ensure!(!self.speculative || self.capacity == REPLAY_ROWS, "dense verify requires replay export");
-        ensure!(self.splits == 1, "dense attention requires the single-split native export");
+        let max_splits = if cuteafd_loader::placement::families::qwen3_5::capacity_allows_decode_splits(self.capacity) {
+            cuteafd_loader::placement::families::qwen3_5::DECODE_MAX_SPLITS
+        } else {
+            1
+        };
+        ensure!((1..=max_splits).contains(&self.splits),
+            "dense attention splits {} outside 1..={max_splits} for capacity {}", self.splits, self.capacity);
         i32::try_from(self.rows)?;
         i32::try_from(self.table_stride)?;
+        i32::try_from(self.splits)?;
         Ok(())
     }
 }
@@ -92,6 +99,10 @@ impl Blocks<'_, '_> {
     pub(crate) fn attention(&self, index: usize, layer: &DenseLayer<'_>, p: Planes,
         kv: Option<CuteafdDeviceBuffer>, step: &Step) -> Result<()> {
         step.validate()?;
+        let expected_splits = self.admitted.splits_for_capacity(step.capacity);
+        ensure!(step.splits == expected_splits,
+            "dense attention split depth {} differs from bound program max_splits {expected_splits} at capacity {}",
+            step.splits, step.capacity);
         ensure!(self.cfg.attention.get(index) == Some(&layer.attention), "dense layer/checkpoint type mismatch");
         let home = self.homes.layers.get(index).ok_or_else(|| anyhow::anyhow!("dense layer has no state owner"))?;
         ensure!(home.owner < self.homes.gdn_layers.len(), "dense block has no admitted state owner");
@@ -202,9 +213,21 @@ mod tests {
     use super::*;
     #[test]
     fn replay_and_causal_attention_capacities_fail_before_launch() {
-        for (rows, capacity, speculative, splits, valid) in [(64,64,true,1,true), (65,64,false,1,false),
-            (4096,4096,false,1,true), (4096,4096,false,2,false), (64,64,false,2,false), (1,4096,true,1,false), (1,64,false,33,false), (0,64,false,1,false)] {
-            assert_eq!(Step { rows, capacity, speculative, splits, table_stride: 4096 }.validate().is_ok(), valid);
+        for (rows, capacity, speculative, splits, valid) in [
+            (64, 64, true, 1, true),
+            (64, 64, true, 32, true),
+            (64, 64, false, 2, true),
+            (64, 64, false, 32, true),
+            (64, 64, false, 0, false),
+            (65, 64, false, 1, false),
+            (4096, 4096, false, 1, true),
+            (4096, 4096, false, 2, false),
+            (1, 4096, true, 1, false),
+            (1, 64, false, 33, false),
+            (0, 64, false, 1, false),
+        ] {
+            assert_eq!(Step { rows, capacity, speculative, splits, table_stride: 4096 }.validate().is_ok(), valid,
+                "rows={rows} capacity={capacity} speculative={speculative} splits={splits}");
         }
     }
 }

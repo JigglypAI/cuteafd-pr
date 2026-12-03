@@ -537,8 +537,10 @@ def test_muse_scoped_exports_cover_every_startup_program(ranks, monkeypatch):
     # are stubbed. No static list duplicates the exporter's scope decisions.
     source = ROOT / 'python/tools/aot/export_b12x_muse_aot.py'
     module = ast.parse(source.read_text())
-    body = [node for node in module.body if isinstance(node, ast.FunctionDef)]
-    scope = {'partial': partial, 'EXPERT_WIDTH': 4096, 'WINDOW': 2048, 'SWA_RING_STEP': 64}
+    body = [node for node in module.body
+            if isinstance(node, ast.FunctionDef)
+            or (isinstance(node, ast.Assign) and all(isinstance(t, ast.Name) for t in node.targets))]
+    scope = {'partial': partial}
     exec(compile(ast.Module(body=body, type_ignores=[]), str(source), 'exec'), scope)
 
     muse_source = (ROOT / 'third_party/sparkinfer/b12x/integration/cuteafd/muse.py').read_text()

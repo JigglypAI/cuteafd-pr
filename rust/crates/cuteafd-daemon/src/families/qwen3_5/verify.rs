@@ -418,7 +418,8 @@ impl<'a> DenseEngine<'a> {
         if !tokens.is_empty() {
             self.row_tables(&plan)?;
             self.embedding.embed(tokens, self.ids.buffer, 1, self.planes.residual, self.stream.raw)?;
-            let step = Step { rows: tokens.len(), capacity: REPLAY_ROWS, table_stride: plan.stride, splits: 1, speculative };
+            let step = Step { rows: tokens.len(), capacity: REPLAY_ROWS, table_stride: plan.stride,
+                splits: self.admitted.splits_for_capacity(REPLAY_ROWS), speculative };
             for index in 0..self.weights.layers.len() {
                 self.graph_layer(index, &step)?;
                 if let Some(tap) = layers.iter().position(|&layer| layer == TapSite::LayerExit(index)) {

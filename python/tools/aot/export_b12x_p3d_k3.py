@@ -34,7 +34,7 @@ def require_p3d_k3(geometries):
             ok = ok and all(g.kv_record_bytes(fmt) > 0 for g in owners for fmt in INTEGER_FORMATS)
             ok = ok and "kv_format" in inspect.signature(dense.compile_qwen_dense_post_aot).parameters
             reader = inspect.signature(dense.compile_qwen_dense_full_gqa_aot).parameters
-            ok = ok and {"kv_format", "max_splits"}.issubset(reader)
+            ok = ok and {"kv_format", "max_splits", "split_chunk"}.issubset(reader)
         if selected.intersection(("inkling2", "inkling2_mini")):
             from b12x.integration.cuteafd.inkling2_attention import record_bytes
             owners = (getattr(c, symbol) for name, symbol in
@@ -88,11 +88,15 @@ def programs(geometries, decode_rows, prefill_rows):
                 tag = fmt.replace(":", "_")
                 add(family, f"attn_post_kv_{tag}", "attn_post", dense.compile_qwen_dense_post_aot,
                     dict(max_rows=prefill_rows, kv_format=fmt), g)
-                # Dense serving has the existing m64/m4096, one split ABI.
+                # Enable per-row split-K only for hardware-qualified Qwen 3.8 27B i8 decode
+                # (rows <= 64); 9B (qwen35), non-i8 KV formats, and prefill stay single-split.
                 for rows in dict.fromkeys((decode_rows, prefill_rows)):
+                    params = (dict(max_rows=rows, max_splits=32, split_chunk=512, kv_format=fmt)
+                              if family == "qwen38" and fmt == "i8" and rows <= 64
+                              else dict(max_rows=rows, max_splits=1, kv_format=fmt))
                     add(family, f"full_gqa_kv_{tag}_m{rows}", "full_gqa",
                         dense.compile_qwen_dense_full_gqa_aot,
-                        dict(max_rows=rows, max_splits=1, kv_format=fmt), g)
+                        params, g)
         elif family in ("inkling2", "inkling2_mini"):
             import torch
             from b12x.integration.cuteafd.inkling2_attention import compile_inkling2_attention_aot

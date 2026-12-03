@@ -211,7 +211,8 @@ impl<'a> Mtp<'a> {
         let blocks = Blocks { programs: engine.programs, admitted: &self.programs, cfg: &self.cfg,
             homes: &self.homes, bank: &engine.bank, stream: engine.stream.raw };
         blocks.run(0, &self.layer, p, Some(self.kv.buffer), &Step {
-            rows, capacity: HEAD_ROWS, table_stride: 0, splits: 1, speculative: false })?;
+            rows, capacity: HEAD_ROWS, table_stride: 0,
+            splits: self.programs.splits_for_capacity(HEAD_ROWS), speculative: false })?;
         self.norm(engine, p.residual, self.norm.buffer, p.norm, rows)?;
         engine.target_head(p.norm, self.logits.buffer, rows)
     }

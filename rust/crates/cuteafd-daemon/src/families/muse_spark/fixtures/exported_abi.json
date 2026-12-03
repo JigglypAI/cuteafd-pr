@@ -9,6 +9,22 @@
     "bfloat16",
     "uint8"
    ],
+   "geometry": {
+    "head_dim": 64,
+    "heads": 64,
+    "kind": "full",
+    "kv_cache": "bf16",
+    "kv_heads": 8,
+    "max_rows": 4096,
+    "max_splits": 32,
+    "per_row_splits": true,
+    "record_bytes": 2048,
+    "ring_rows": 2112,
+    "route": "decode",
+    "rows_per_cta": 1,
+    "split_chunk": 1024,
+    "window": 0
+   },
    "pointers": [
     "q",
     "kv_cache",
@@ -32,6 +48,22 @@
     "bfloat16",
     "uint8"
    ],
+   "geometry": {
+    "head_dim": 64,
+    "heads": 64,
+    "kind": "full",
+    "kv_cache": "bf16",
+    "kv_heads": 8,
+    "max_rows": 4096,
+    "max_splits": 1,
+    "per_row_splits": false,
+    "record_bytes": 2048,
+    "ring_rows": 2112,
+    "route": "prefill",
+    "rows_per_cta": 1,
+    "split_chunk": 0,
+    "window": 0
+   },
    "pointers": [
     "q",
     "kv_cache",
@@ -51,6 +83,11 @@
     "bfloat16",
     "bfloat16"
    ],
+   "geometry": {
+    "eps": 1e-05,
+    "head_dim": 64,
+    "heads": 64
+   },
    "pointers": [
     "attn",
     "gate",
@@ -71,6 +108,22 @@
     "bfloat16",
     "uint8"
    ],
+   "geometry": {
+    "head_dim": 64,
+    "heads": 64,
+    "kind": "swa",
+    "kv_cache": "bf16",
+    "kv_heads": 8,
+    "max_rows": 4096,
+    "max_splits": 2,
+    "per_row_splits": true,
+    "record_bytes": 2048,
+    "ring_rows": 2112,
+    "route": "decode",
+    "rows_per_cta": 1,
+    "split_chunk": 1024,
+    "window": 2048
+   },
    "pointers": [
     "q",
     "kv_step",
@@ -96,6 +149,22 @@
     "bfloat16",
     "uint8"
    ],
+   "geometry": {
+    "head_dim": 64,
+    "heads": 64,
+    "kind": "swa",
+    "kv_cache": "bf16",
+    "kv_heads": 8,
+    "max_rows": 4096,
+    "max_splits": 1,
+    "per_row_splits": false,
+    "record_bytes": 2048,
+    "ring_rows": 2112,
+    "route": "prefill",
+    "rows_per_cta": 1,
+    "split_chunk": 0,
+    "window": 2048
+   },
    "pointers": [
     "q",
     "kv_step",
@@ -388,6 +457,22 @@
     "bfloat16",
     "uint8"
    ],
+   "geometry": {
+    "head_dim": 64,
+    "heads": 128,
+    "kind": "full",
+    "kv_cache": "bf16",
+    "kv_heads": 16,
+    "max_rows": 4096,
+    "max_splits": 32,
+    "per_row_splits": true,
+    "record_bytes": 4096,
+    "ring_rows": 2112,
+    "route": "decode",
+    "rows_per_cta": 1,
+    "split_chunk": 1024,
+    "window": 0
+   },
    "pointers": [
     "q",
     "kv_cache",
@@ -411,6 +496,22 @@
     "bfloat16",
     "uint8"
    ],
+   "geometry": {
+    "head_dim": 64,
+    "heads": 128,
+    "kind": "full",
+    "kv_cache": "bf16",
+    "kv_heads": 16,
+    "max_rows": 4096,
+    "max_splits": 1,
+    "per_row_splits": false,
+    "record_bytes": 4096,
+    "ring_rows": 2112,
+    "route": "prefill",
+    "rows_per_cta": 1,
+    "split_chunk": 0,
+    "window": 0
+   },
    "pointers": [
     "q",
     "kv_cache",
@@ -430,6 +531,11 @@
     "bfloat16",
     "bfloat16"
    ],
+   "geometry": {
+    "eps": 1e-05,
+    "head_dim": 64,
+    "heads": 128
+   },
    "pointers": [
     "attn",
     "gate",
@@ -450,6 +556,22 @@
     "bfloat16",
     "uint8"
    ],
+   "geometry": {
+    "head_dim": 64,
+    "heads": 128,
+    "kind": "swa",
+    "kv_cache": "bf16",
+    "kv_heads": 16,
+    "max_rows": 4096,
+    "max_splits": 2,
+    "per_row_splits": true,
+    "record_bytes": 4096,
+    "ring_rows": 2112,
+    "route": "decode",
+    "rows_per_cta": 1,
+    "split_chunk": 1024,
+    "window": 2048
+   },
    "pointers": [
     "q",
     "kv_step",
@@ -475,6 +597,22 @@
     "bfloat16",
     "uint8"
    ],
+   "geometry": {
+    "head_dim": 64,
+    "heads": 128,
+    "kind": "swa",
+    "kv_cache": "bf16",
+    "kv_heads": 16,
+    "max_rows": 4096,
+    "max_splits": 1,
+    "per_row_splits": false,
+    "record_bytes": 4096,
+    "ring_rows": 2112,
+    "route": "prefill",
+    "rows_per_cta": 1,
+    "split_chunk": 0,
+    "window": 2048
+   },
    "pointers": [
     "q",
     "kv_step",
@@ -822,5 +960,5 @@
    ]
   }
  },
- "source": "compare-sm-exports.py --sms 188 at f2849a995 (pin bc500b11), muse coordinator groups"
+ "source": "PROGRAMS.json at sparkinfer pin 54c8f281ca0b, muse coordinator groups"
 }

@@ -1105,6 +1105,16 @@ fn decode_rows_128_prices_wider_head_selector_and_spark_decode_owner() {
         let head_bytes = |p: &crate::placement::Placement| p.items[head].iter()
             .find(|item| item.group == "Muse head logits").unwrap().bytes;
         assert_eq!(head_bytes(p128), head_bytes(p64) * 2, "{gpus}+{sparks}: head logits double at 128");
+        let cfg = crate::families::muse_spark::MuseSparkConfig::from_hf(&testing::muse_spark_config()).unwrap();
+        for rank in 0..gpus {
+            let attn_bytes = |p: &crate::placement::Placement| p.items[rank].iter()
+                .find(|item| item.group == "Muse attention split scratch").unwrap().bytes;
+            let expected64 = crate::families::muse_spark::lane::attention_scratch_for_formats(
+                &cfg, gpus, 64, crate::families::muse_spark::cache::DEFAULT_KV,
+                crate::families::muse_spark::cache::DEFAULT_KV).unwrap() as u64;
+            assert_eq!(attn_bytes(p64), expected64, "{gpus}+{sparks} rank {rank}: 64-row split scratch");
+            assert_eq!(attn_bytes(p128), expected64 * 2, "{gpus}+{sparks} rank {rank}: 128-row split scratch doubles");
+        }
         let spark_owners = |r: &PlanReport| r.memory_layout.as_ref().unwrap().devices.iter()
             .find(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark).unwrap()
             .items.iter().filter(|i| i.group == "execution owners").map(|i| i.bytes).sum::<u64>();

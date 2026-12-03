@@ -57,8 +57,8 @@ def fake_compilers(monkeypatch):
     def muse_post(*, heads, kind, kv_cache="bf16"):
         return (heads, kind, kv_cache)
 
-    def muse_attention(*, heads, kind, route, max_rows, ring_rows, kv_cache="bf16"):
-        return (heads, kind, route, max_rows, ring_rows, kv_cache)
+    def muse_attention(*, heads, kind, route, max_rows, ring_rows, kv_cache="bf16", max_splits=1, split_chunk=0):
+        return (heads, kind, route, max_rows, ring_rows, kv_cache, max_splits, split_chunk)
 
     def muse_commit(*, heads, max_rows, ring_rows, kv_cache="bf16"):
         return (heads, max_rows, ring_rows, kv_cache)
@@ -143,7 +143,8 @@ def expected(family):
                 producer = "qk_norm_nope_full" if kind == "full" else "qk_norm_rope_swa"
                 out[producer + tag] = (heads, kind, kv)
                 for route in ("decode", "prefill"):
-                    out[f"attention_{kind}_{route}{tag}"] = (heads, kind, route, 64, 2112, kv)
+                    splits = (32, 1024) if route == "decode" and kv == "i8" else (1, 0)
+                    out[f"attention_{kind}_{route}{tag}"] = (heads, kind, route, 64, 2112, kv, *splits)
         out["swa_commit_kv_i8"] = (heads, 64, 2112, "i8")
     else:
         heads = 32 if family == "step52" else 64
@@ -194,3 +195,31 @@ def test_old_pin_rejected_before_worklist(exporter, monkeypatch, missing):
     worklist(m, ",".join(FAMILIES), False)
     with pytest.raises(SystemExit, match="--p3c-k3-kv needs the K3 kernels"):
         worklist(m, ",".join(FAMILIES), True)
+
+
+@pytest.mark.parametrize("family", ("muse", "muse2"))
+def test_muse_decode_splits_restricted_to_bf16_and_i8(exporter, family):
+    m, _ = exporter
+    heads = 64 if family == "muse2" else 128
+    _, entries = worklist(m, family, True)
+    by_name = {name: (meta, build) for _, name, _, meta, build in entries}
+    for kind in ("full", "swa"):
+        # BF16 and i8 decode enable per-row split-K (32 splits, chunk 1024).
+        for suffix, kv in (("", "bf16"), ("_kv_i8", "i8")):
+            name = f"attention_{kind}_decode{suffix}"
+            meta, build = by_name[name]
+            assert meta["max_splits"] == 32 and meta["split_chunk"] == 1024
+            assert build() == (heads, kind, "decode", 64, 2112, kv, 32, 1024)
+        # FP8 decode and all prefill paths stay single-split.
+        fp8_meta, fp8_build = by_name[f"attention_{kind}_decode_kv_fp8"]
+        assert "max_splits" not in fp8_meta and "split_chunk" not in fp8_meta
+        assert fp8_build() == (heads, kind, "decode", 64, 2112, "fp8", 1, 0)
+        for suffix, kv in (("", "bf16"), ("_kv_fp8", "fp8"), ("_kv_i8", "i8")):
+            pre_meta, pre_build = by_name[f"attention_{kind}_prefill{suffix}"]
+            assert "max_splits" not in pre_meta and "split_chunk" not in pre_meta
+            assert pre_build() == (heads, kind, "prefill", 64, 2112, kv, 1, 0)
+    # Unqualified integer full-attention formats (i8:i4, i4) stay single-split.
+    for suffix, kv in (("_kv_i8_i4", "i8:i4"), ("_kv_i4", "i4")):
+        meta, build = by_name[f"attention_full_decode{suffix}"]
+        assert "max_splits" not in meta and "split_chunk" not in meta
+        assert build() == (heads, "full", "decode", 64, 2112, kv, 1, 0)

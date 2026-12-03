@@ -16,6 +16,19 @@ WINDOW = 2048
 # Ring rows beyond the window: the widest rollback step (decode/verify). The
 # cache (`cache.rs` swa_ring) uses the same formula; a Rust test pins it.
 SWA_RING_STEP = 64
+# Per-row split-K policy for Muse decode attention (SWA window=2048 clamps
+# compiled max_splits to ceil(2048 / 1024) = 2 inside compile_attention_aot).
+# Restricted to the hardware-qualified KV formats (bf16, i8); fp8, i4, and
+# i8:i4 remain single-split until qualified independently.
+DECODE_MAX_SPLITS = 32
+DECODE_SPLIT_CHUNK = 1024
+DECODE_SPLIT_KV_FORMATS = ("bf16", "i8")
+
+
+def _decode_split_params(route: str, kv_cache: str = "bf16") -> dict[str, int]:
+    if route == "decode" and kv_cache in DECODE_SPLIT_KV_FORMATS:
+        return {"max_splits": DECODE_MAX_SPLITS, "split_chunk": DECODE_SPLIT_CHUNK}
+    return {}
 
 
 def compile_expert_input_quant_aot():
@@ -71,12 +84,14 @@ def builders(heads=128, group="pointwise", max_rows=4096):
         from b12x.integration.cuteafd import _muse_attention as a
         ring_rows = ((WINDOW + SWA_RING_STEP + 64 - 1) // 64) * 64
         result = {f"attention_{kind}_{route}": partial(a.compile_attention_aot,
-                      heads=heads, kind=kind, route=route, max_rows=max_rows, ring_rows=ring_rows)
+                      heads=heads, kind=kind, route=route, max_rows=max_rows, ring_rows=ring_rows,
+                      **_decode_split_params(route, "bf16"))
                   for kind in ("full", "swa") for route in ("prefill", "decode")}
         result["swa_commit"] = partial(a.compile_swa_commit_aot, heads=heads,
                                       max_rows=max_rows, ring_rows=ring_rows)
         result.update({f"attention_{kind}_{route}_kv_fp8": partial(a.compile_attention_aot,
-            heads=heads, kind=kind, route=route, max_rows=max_rows, ring_rows=ring_rows, kv_cache="fp8")
+            heads=heads, kind=kind, route=route, max_rows=max_rows, ring_rows=ring_rows, kv_cache="fp8",
+            **_decode_split_params(route, "fp8"))
             for kind in ("full", "swa") for route in ("prefill", "decode")})
         result["swa_commit_kv_fp8"] = partial(a.compile_swa_commit_aot, heads=heads,
             max_rows=max_rows, ring_rows=ring_rows, kv_cache="fp8")
@@ -98,9 +113,10 @@ def k3_kv_programs(heads, max_rows):
                         partial(m.compile_qk_norm_rope_aot, heads=heads, kind=kind, kv_cache=kv)))
             for route in ("prefill", "decode"):
                 name = f"attention_{kind}_{route}{suffix}"
-                out.append((name, name, {"max_rows": max_rows, "kv_cache": kv},
+                split_params = _decode_split_params(route, kv)
+                out.append((name, name, {"max_rows": max_rows, "kv_cache": kv, **split_params},
                     partial(a.compile_attention_aot, heads=heads, kind=kind, route=route,
-                            max_rows=max_rows, ring_rows=ring_rows, kv_cache=kv)))
+                            max_rows=max_rows, ring_rows=ring_rows, kv_cache=kv, **split_params)))
     out.append(("swa_commit_kv_i8", "swa_commit_kv_i8", {"max_rows": max_rows, "kv_cache": "i8"},
                 partial(a.compile_swa_commit_aot, heads=heads, max_rows=max_rows, ring_rows=ring_rows, kv_cache="i8")))
     return out
@@ -110,7 +126,11 @@ def programs(heads=128, max_rows=4096, *, p3c_k3_kv=False):
     groups = ("pointwise", "projections", "attention")
     if heads == 128:
         groups += ("tp-combine",)
-    out = [(name, name, {"max_rows": max_rows}, build)
+    out = [(name, name,
+            {"max_rows": max_rows,
+             **(_decode_split_params("decode", "bf16")
+                if name in ("attention_full_decode", "attention_swa_decode") else {})},
+            build)
             for group in groups
             for name, build in builders(heads, group, max_rows).items()]
     return out + k3_kv_programs(heads, max_rows) if p3c_k3_kv else out

@@ -53,8 +53,8 @@ def modules(monkeypatch):
     def qwen_sparse(g, *, max_rows, kv_format, route):
         return (g.name, max_rows, kv_format, route)
 
-    def dense_reader(g, *, max_rows, max_splits, kv_format):
-        return (g.name, max_rows, max_splits, kv_format)
+    def dense_reader(g, *, max_rows, max_splits, kv_format, split_chunk=0):
+        return (g.name, max_rows, max_splits, split_chunk, kv_format)
 
     def inkling_attn(g, *, kind, route, max_rows, kv_format):
         return (g.name, g.heads, g.kv_heads, kind, route, max_rows, kv_format)
@@ -134,7 +134,8 @@ def test_p3d_exact_candidate_matrix(modules):
         for family in ("qwen35", "qwen38"):
             expected[f"{family}_attn_post_kv_{tag}"] = (family, 4096, fmt)
             for rows in (64, 4096):
-                expected[f"{family}_full_gqa_kv_{tag}_m{rows}"] = (family, rows, 1, fmt)
+                splits = (32, 512) if family == "qwen38" and fmt == "i8" and rows <= 64 else (1, 0)
+                expected[f"{family}_full_gqa_kv_{tag}_m{rows}"] = (family, rows, *splits, fmt)
         for family, name, heads, kv_heads, suffix in (
             ("inkling2", "inkling2", 48, 8, ""), ("inkling2", "inkling2", 24, 4, "_tp2"),
             ("inkling2_mini", "mini", 24, 8, ""),

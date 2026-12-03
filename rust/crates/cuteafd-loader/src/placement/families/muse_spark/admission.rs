@@ -394,6 +394,9 @@ impl<'a> ProductionInput<'a> {
         let combine = combine_tables_bytes(unit_rows) as u64 * prefill.waves;
         let rope = rope_tables(cfg, context).map_err(anyhow_refusal)?.allocation_bytes;
         let decode_rows_usize = usize::try_from(decode_rows).map_err(|_| Refusal::Overflow("Muse decode rows"))?;
+        let attention_scratch = crate::families::muse_spark::lane::attention_scratch_for_formats(
+            cfg, gpus, decode_rows_usize, full_format, sliding_format)
+            .map_err(anyhow_refusal)? as u64;
         let (stored, trimmed) = crate::families::muse_spark::lane::head_planes_for_rows(
             decode_rows_usize, global.stored_head_outputs(cfg.vocab_size), cfg.vocab_size)
             .map_err(anyhow_refusal)?;
@@ -477,6 +480,8 @@ impl<'a> ProductionInput<'a> {
             }
             components.extend(buffer(format!("muse.lane_planes.{gpu}"), location, lane, Lifetime::RESIDENT,
                 Category::Workspace, "Muse lane planes", maximum_pages));
+            components.extend(buffer(format!("muse.attention_scratch.{gpu}"), location, attention_scratch,
+                Lifetime::RESIDENT, Category::Workspace, "Muse attention split scratch", maximum_pages));
             components.extend(buffer(format!("muse.step_tables.{gpu}"), location, tables, Lifetime::RESIDENT,
                 Category::Workspace, "Muse step metadata", maximum_pages));
             if let Some(scratch) = &projections[gpu].scratch {
@@ -1144,6 +1149,54 @@ mod contract_tests {
                 }
                 assert_eq!(read(&format!("muse.lane_planes.{rank}")),
                     crate::families::muse_spark::lane::LanePlanes::with_sliding_format(&cfg, ranks, 64, 1, sliding)?.bytes()? as u64);
+                // Unsplit pair (i8:i4 full + fp8 sliding) charges only the 1 KiB placeholder.
+                assert_eq!(read(&format!("muse.attention_scratch.{rank}")), 1024);
+                assert_eq!(read(&format!("muse.attention_scratch.{rank}")),
+                    crate::families::muse_spark::lane::attention_scratch_for_formats(
+                        &cfg, ranks, 64, full, sliding)? as u64);
+            }
+        }
+        // Verify split-format (i8+i8 -> 32 splits) and mixed SWA-split (i8:i4+i8 -> 2 splits)
+        // planner items match the exact runtime startup sizing formula byte-for-byte.
+        for (full, sliding, expected_splits) in [
+            (GqaRowServingLayout::I8, GqaRowServingLayout::I8, 32usize),
+            (GqaRowServingLayout::I8I4, GqaRowServingLayout::I8, 2usize),
+            (GqaRowServingLayout::Fp8, GqaRowServingLayout::Fp8, 1usize),
+        ] {
+            for ranks in [1, 2] {
+                let cache = MuseCacheLayout::with_formats(&cfg, ranks, full, sliding)?;
+                let cards = vec![96 << 30; ranks];
+                let mut budgets = cards.iter().enumerate().map(|(rank, &bytes)|
+                    planned_budget(rank as u8, bytes, bytes, 0, 0)).collect::<Vec<_>>();
+                budgets.extend((0..6).map(|rank| spark_budget(rank, 120 << 30)));
+                let units = cache.geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).collect::<Vec<_>>();
+                let pool = crate::placement::prepare_pool(testing::pool_facts(&cards, 64, Some(64), PAGE_ROWS, &units))?;
+                let prepared = ProductionInput {
+                    full_format: full, sliding_format: sliding, cfg: &cfg, core: &core,
+                    projections: projections(&cfg, &core, ranks, 64)?, catalog: model.expert_catalog()?, budgets,
+                    host: HostInput { total: 256 << 30, available: 256 << 30, reserve: 0, prefix_bytes: Some(0),
+                        prefix_entries: 0, media_bytes: None, device_sampling: true },
+                    prefill: PrefillPlan { unit_rows: 64, waves: 1, span_rows: 64 }, bf16_target_head: serving::BlasHead::TensorLt,
+                    slots: 2, decode_rows: crate::plan::decode_rows::DEFAULT_DECODE_ROWS, mark_slots: 3, context: 64, pool,
+                    partial_bf16_max_rows: crate::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
+                    partial_reply_formats: Default::default(), local: LocalPackage::Unknown,
+                    drafter: None, fixed: vec![], media: MediaOptions::from_checkpoint(checkpoint, MediaMode::Off, MediaMode::Off, ranks)?,
+                    decode_graphs: true,
+                }.prepare()?;
+                let request = production_request(64, Some(64), crate::placement::Onboard::Auto,
+                    PrefillShape { rows: 64, waves: 1 }, Operation::Serving, None, Default::default());
+                let contract = prepared.recipe.prepare(&request)?;
+                let facts = contract.facts(&vec![0; contract.variables.len()], 1)?;
+                for rank in 0..ranks {
+                    let planned = facts.allocations.iter()
+                        .find(|owner| owner.id == format!("muse.attention_scratch.{rank}")).unwrap().bytes;
+                    let startup = crate::families::muse_spark::lane::attention_scratch_for_formats(
+                        &cfg, ranks, 64, prepared.cache.full_format, prepared.cache.sliding_format)? as u64;
+                    let direct = crate::families::muse_spark::lane::attention_scratch_for_rank(
+                        &cfg, ranks, 64, expected_splits)? as u64;
+                    assert_eq!(planned, startup, "TP{ranks} {full:?}/{sliding:?}: planner == startup");
+                    assert_eq!(planned, direct, "TP{ranks} {full:?}/{sliding:?}: expected {expected_splits} splits");
+                }
             }
         }
         Ok(())

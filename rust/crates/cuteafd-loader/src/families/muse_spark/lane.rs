@@ -67,6 +67,66 @@ impl StepTables {
 pub const HEAD_ROWS: usize = 64;
 /// Widest admitted decode/verify row budget for Muse Spark (`DECODE_ROWS`).
 pub const MAX_DECODE_ROWS: usize = 128;
+/// Compiled per-row split-K cap and chunk size for Muse decode attention
+/// (`export_b12x_muse_aot.py`).
+pub const ATTENTION_DECODE_MAX_SPLITS: usize = 32;
+pub const ATTENTION_DECODE_SPLIT_CHUNK: usize = 1024;
+
+/// Exact per-rank attention split-K scratch bytes (`_muse_attention.attention_scratch_bytes`),
+/// 1024-byte aligned. Single-split programs (`max_splits == 1`) take a 1 KiB placeholder.
+pub fn attention_scratch_bytes(heads: usize, rows: usize, max_splits: usize) -> Result<usize> {
+    ensure!(heads > 0 && rows > 0 && (1..=ATTENTION_DECODE_MAX_SPLITS).contains(&max_splits),
+        "Muse attention scratch geometry outside bounds (heads={heads}, rows={rows}, max_splits={max_splits})");
+    if max_splits == 1 {
+        return Ok(1024);
+    }
+    let align = |n: usize| n.checked_add(1023).map(|v| v / 1024 * 1024);
+    let partials = rows.checked_mul(max_splits)
+        .and_then(|n| n.checked_mul(heads))
+        .and_then(|n| n.checked_mul(64 * 4))
+        .and_then(align)
+        .context("Muse attention partial scratch overflow")?;
+    let lse = rows.checked_mul(max_splits)
+        .and_then(|n| n.checked_mul(heads))
+        .and_then(|n| n.checked_mul(4))
+        .and_then(align)
+        .context("Muse attention LSE scratch overflow")?;
+    partials.checked_add(lse).context("Muse attention scratch overflow")
+}
+
+/// Dedicated per-rank attention split-K scratch sized to `decode_rows`
+/// (never prefill `unit_rows`) and the compiled decode `max_splits`.
+pub fn attention_scratch_for_rank(cfg: &MuseSparkConfig, ranks: usize, decode_rows: usize,
+    max_splits: usize) -> Result<usize> {
+    ensure!(matches!(ranks, 1 | 2) && (1..=MAX_DECODE_ROWS).contains(&decode_rows),
+        "Muse attention scratch rank {ranks} or decode_rows {decode_rows} outside bounds");
+    ensure!(cfg.head_dim == 64 && cfg.heads % ranks == 0, "Muse attention head geometry");
+    attention_scratch_bytes(cfg.heads / ranks, decode_rows, max_splits)
+}
+
+/// Effective decode split cap for `(full, sliding)` KV formats, matching
+/// `export_b12x_muse_aot.py` (`DECODE_SPLIT_KV_FORMATS = ("bf16", "i8")`).
+/// Unqualified formats (`fp8`, `i4`, `i8:i4`) remain single-split so the planner
+/// and startup allocate only the 1 KiB placeholder unless a qualified split path
+/// is active.
+pub fn attention_decode_max_splits(cfg: &MuseSparkConfig, full: cuteafd_core::GqaRowServingLayout,
+    sliding: cuteafd_core::GqaRowServingLayout) -> usize {
+    use cuteafd_core::GqaRowServingLayout::{Bf16, I8};
+    let full_splits = if matches!(full, Bf16 | I8) { ATTENTION_DECODE_MAX_SPLITS } else { 1 };
+    let swa_splits = if matches!(sliding, Bf16 | I8) {
+        cfg.window.div_ceil(ATTENTION_DECODE_SPLIT_CHUNK).clamp(1, ATTENTION_DECODE_MAX_SPLITS)
+    } else {
+        1
+    };
+    full_splits.max(swa_splits)
+}
+
+/// Dedicated per-rank attention split-K scratch sized to the active KV formats'
+/// decode split policy (shared by offline planning and startup allocation).
+pub fn attention_scratch_for_formats(cfg: &MuseSparkConfig, ranks: usize, decode_rows: usize,
+    full: cuteafd_core::GqaRowServingLayout, sliding: cuteafd_core::GqaRowServingLayout) -> Result<usize> {
+    attention_scratch_for_rank(cfg, ranks, decode_rows, attention_decode_max_splits(cfg, full, sliding))
+}
 
 /// The head rank's logits planes for `rows` decode/verify rows: the head's F32
 /// output at its stored (N128-padded) width, and the softcapped logits trimmed
@@ -230,6 +290,45 @@ mod tests {
         assert_eq!(span.planes["hidden"], 3 * pair.planes["hidden"]);
         assert_eq!(span.planes["expert_wire"], 3 * pair.planes["expert_wire"]);
         assert_eq!(span.planes["q"], pair.planes["q"]);
+        Ok(())
+    }
+
+    #[test]
+    fn attention_scratch_matches_decode_capacity_and_split_contract() -> Result<()> {
+        let cfg = MuseSparkConfig::from_hf(&crate::plan::testing::muse_spark_config())?;
+        // Single-split keeps the 1 KiB placeholder regardless of row count.
+        assert_eq!(attention_scratch_bytes(128, 1, 1)?, 1024);
+        assert_eq!(attention_scratch_bytes(128, 4096, 1)?, 1024);
+        // Full decode (max_splits=32): 1,064,960 B/row on 1 GPU, half on TP2.
+        assert_eq!(attention_scratch_for_rank(&cfg, 1, 1, 32)?, 1_048_576 + 16_384);
+        assert_eq!(attention_scratch_for_rank(&cfg, 1, 64, 32)?, 64 * 1_064_960);
+        assert_eq!(attention_scratch_for_rank(&cfg, 1, 128, 32)?, 128 * 1_064_960);
+        assert_eq!(attention_scratch_for_rank(&cfg, 2, 64, 32)?, 64 * 532_480);
+        assert_eq!(attention_scratch_for_rank(&cfg, 2, 128, 32)?, 128 * 532_480);
+        // SWA window=2048 -> 2 splits (66,560 B/row), window=4096 -> 4 splits (133,120 B/row).
+        assert_eq!(attention_scratch_for_rank(&cfg, 1, 1, 2)?, 65_536 + 1_024);
+        assert_eq!(attention_scratch_for_rank(&cfg, 1, 1, 4)?, 131_072 + 2_048);
+        assert!(attention_scratch_for_rank(&cfg, 1, 64, 32)? >= attention_scratch_for_rank(&cfg, 1, 64, 2)?);
+        // Format-aware decode split sizing: bf16/i8 split up to 32 (full) or 2 (SWA);
+        // fp8 and unqualified integer formats stay single-split (1 KiB placeholder).
+        use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I4, I8, I8I4};
+        assert_eq!(attention_decode_max_splits(&cfg, I8, I8), 32);
+        assert_eq!(attention_decode_max_splits(&cfg, Bf16, Bf16), 32);
+        assert_eq!(attention_decode_max_splits(&cfg, Fp8, Fp8), 1);
+        assert_eq!(attention_decode_max_splits(&cfg, I8I4, Fp8), 1);
+        assert_eq!(attention_decode_max_splits(&cfg, I4, Fp8), 1);
+        assert_eq!(attention_decode_max_splits(&cfg, I8I4, I8), 2);
+        assert_eq!(attention_decode_max_splits(&cfg, I4, Bf16), 2);
+        assert_eq!(attention_scratch_for_formats(&cfg, 1, 64, Fp8, Fp8)?, 1024);
+        assert_eq!(attention_scratch_for_formats(&cfg, 1, 64, I8I4, Fp8)?, 1024);
+        assert_eq!(attention_scratch_for_formats(&cfg, 1, 64, I8I4, I8)?, 64 * 66_560);
+        assert_eq!(attention_scratch_for_formats(&cfg, 1, 64, I8, I8)?, 64 * 1_064_960);
+        assert_eq!(attention_scratch_for_formats(&cfg, 2, 64, Bf16, Bf16)?, 64 * 532_480);
+        assert!(attention_scratch_for_rank(&cfg, 1, 0, 32).is_err());
+        assert!(attention_scratch_for_rank(&cfg, 1, 129, 32).is_err());
+        assert!(attention_scratch_for_rank(&cfg, 1, 64, 0).is_err());
+        assert!(attention_scratch_for_rank(&cfg, 1, 64, 33).is_err());
+        assert!(attention_scratch_for_rank(&cfg, 3, 64, 32).is_err());
         Ok(())
     }
 }

@@ -99,6 +99,64 @@ pub(crate) fn name_for_formats(prefix: &str, stem: &str, full: GqaRowServingLayo
     } else { None }
 }
 
+/// Per-row split-K geometry read from a Muse attention program's manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttentionSplitContract {
+    pub max_splits: usize,
+    pub split_chunk: usize,
+}
+
+impl Default for AttentionSplitContract {
+    fn default() -> Self { Self { max_splits: 1, split_chunk: 0 } }
+}
+
+/// Validate and extract the per-row split-K contract from a Muse attention
+/// program's exported `geometry`. Prefill stays single-split; decode allows
+/// `max_splits == 1` (unsplit) or `2..=32` with positive `split_chunk` and
+/// `per_row_splits == true` (clamped to `ceil(window / split_chunk)` for SWA).
+pub(crate) fn validate_attention_splits(name: &str, stem: &str, geometry: &serde_json::Value)
+    -> Result<AttentionSplitContract> {
+    use cuteafd_loader::families::muse_spark::lane::ATTENTION_DECODE_MAX_SPLITS;
+    let max_splits = match geometry.get("max_splits") {
+        None | Some(serde_json::Value::Null) => 1usize,
+        Some(value) => value.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("{name}: geometry.max_splits must be a positive integer"))?,
+    };
+    let split_chunk = match geometry.get("split_chunk") {
+        None | Some(serde_json::Value::Null) => 0usize,
+        Some(value) => value.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("{name}: geometry.split_chunk must be a non-negative integer"))?,
+    };
+    let per_row = match geometry.get("per_row_splits") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(other) => anyhow::bail!("{name}: geometry.per_row_splits must be boolean, found {other}"),
+    };
+    let is_decode = matches!(stem, "attention_full_decode" | "attention_swa_decode");
+    if !is_decode {
+        ensure!(max_splits == 1 && split_chunk == 0 && !per_row,
+            "{name}: Muse prefill attention must stay single-split (max_splits={max_splits}, split_chunk={split_chunk}, per_row_splits={per_row})");
+        return Ok(AttentionSplitContract::default());
+    }
+    if max_splits == 1 {
+        ensure!(split_chunk == 0 && !per_row,
+            "{name}: single-split Muse decode attention cannot set split_chunk={split_chunk} or per_row_splits={per_row}");
+        return Ok(AttentionSplitContract::default());
+    }
+    ensure!((2..=ATTENTION_DECODE_MAX_SPLITS).contains(&max_splits) && split_chunk > 0 && per_row,
+        "{name}: split Muse decode attention requires max_splits in 2..={ATTENTION_DECODE_MAX_SPLITS}, split_chunk > 0, and per_row_splits=true (found max_splits={max_splits}, split_chunk={split_chunk}, per_row_splits={per_row})");
+    if stem == "attention_swa_decode" {
+        if let Some(window) = geometry.get("window").and_then(serde_json::Value::as_u64).filter(|&w| w > 0) {
+            let cap = usize::try_from(window)?.div_ceil(split_chunk);
+            ensure!(max_splits <= cap,
+                "{name}: Muse SWA decode max_splits={max_splits} exceeds ceil(window={window} / split_chunk={split_chunk})={cap}");
+        }
+    }
+    Ok(AttentionSplitContract { max_splits, split_chunk })
+}
+
 /// Resolve every required program on the current device: a missing program or
 /// a drifted pointer order fails startup before any allocation.
 pub(crate) fn bind<'a>(programs: &'a Programs<'a>, ranks: usize) -> Result<Vec<(String, Program<'a>)>> {
@@ -251,8 +309,8 @@ mod tests {
         }
     }
 
-    /// The pinned SM188 fixture remains the BF16 ABI; scaled programs keep
-    /// identical pointer order and use distinct names until the next export.
+    /// The pinned fixture matches pin `54c8f281ca0b` BF16 ABI and attention split
+    /// geometry; scaled programs keep identical pointer order under distinct names.
     #[test]
     fn bound_pointers_match_the_exported_manifests() {
         let abi = exported();
@@ -262,6 +320,17 @@ mod tests {
                 assert!(program.is_object(), "{name} was not exported");
                 let names: Vec<&str> = program["pointers"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
                 assert_eq!(names, pointers, "{name} pointer order");
+                let stem = name.split_once('_').map(|(_, s)| s).unwrap_or_default();
+                if matches!(stem, "attention_full_decode" | "attention_full_prefill"
+                    | "attention_swa_decode" | "attention_swa_prefill") {
+                    let splits = validate_attention_splits(&name, stem, &program["geometry"]).unwrap();
+                    let expected = match stem {
+                        "attention_full_decode" => AttentionSplitContract { max_splits: 32, split_chunk: 1024 },
+                        "attention_swa_decode" => AttentionSplitContract { max_splits: 2, split_chunk: 1024 },
+                        _ => AttentionSplitContract { max_splits: 1, split_chunk: 0 },
+                    };
+                    assert_eq!(splits, expected, "{name} split contract");
+                }
             }
         }
     }
@@ -290,5 +359,41 @@ mod tests {
         assert!(required(2).unwrap().iter().any(|(name, _)| name == "muse2_attention_swa_decode"));
         assert!(required(2).unwrap().iter().any(|(name, _)| name == "muse_route_select"));
         assert!(prefix(3).is_err());
+    }
+
+    #[test]
+    fn attention_split_geometry_contract_enforces_decode_bounds_and_rejects_prefill_splits() -> Result<()> {
+        use serde_json::json;
+        // Legacy/unsplit geometry remains valid with defaults.
+        assert_eq!(validate_attention_splits("muse_attention_full_decode", "attention_full_decode", &json!({}))?,
+            AttentionSplitContract { max_splits: 1, split_chunk: 0 });
+        // Split full decode (32 splits, chunk 1024).
+        assert_eq!(validate_attention_splits("muse_attention_full_decode", "attention_full_decode",
+            &json!({"max_splits": 32, "split_chunk": 1024, "per_row_splits": true}))?,
+            AttentionSplitContract { max_splits: 32, split_chunk: 1024 });
+        // SWA window=2048 -> 2 splits, window=4096 -> 4 splits, window=512 -> 1 split.
+        assert_eq!(validate_attention_splits("muse_attention_swa_decode", "attention_swa_decode",
+            &json!({"window": 2048, "max_splits": 2, "split_chunk": 1024, "per_row_splits": true}))?,
+            AttentionSplitContract { max_splits: 2, split_chunk: 1024 });
+        assert_eq!(validate_attention_splits("muse_attention_swa_decode", "attention_swa_decode",
+            &json!({"window": 4096, "max_splits": 4, "split_chunk": 1024, "per_row_splits": true}))?,
+            AttentionSplitContract { max_splits: 4, split_chunk: 1024 });
+        assert_eq!(validate_attention_splits("muse_attention_swa_decode", "attention_swa_decode",
+            &json!({"window": 512, "max_splits": 1, "split_chunk": 0, "per_row_splits": false}))?,
+            AttentionSplitContract { max_splits: 1, split_chunk: 0 });
+        // Fail-closed cases: prefill splits, missing per_row_splits/chunk, out-of-range splits, SWA > ceil(window/chunk).
+        for (stem, geo) in [
+            ("attention_full_prefill", json!({"max_splits": 2, "split_chunk": 1024, "per_row_splits": true})),
+            ("attention_swa_prefill", json!({"max_splits": 2, "split_chunk": 1024, "per_row_splits": true})),
+            ("attention_full_decode", json!({"max_splits": 0, "split_chunk": 0, "per_row_splits": false})),
+            ("attention_full_decode", json!({"max_splits": 33, "split_chunk": 1024, "per_row_splits": true})),
+            ("attention_full_decode", json!({"max_splits": 32, "split_chunk": 0, "per_row_splits": true})),
+            ("attention_full_decode", json!({"max_splits": 32, "split_chunk": 1024, "per_row_splits": false})),
+            ("attention_full_decode", json!({"max_splits": 1, "split_chunk": 1024, "per_row_splits": true})),
+            ("attention_swa_decode", json!({"window": 2048, "max_splits": 3, "split_chunk": 1024, "per_row_splits": true})),
+        ] {
+            assert!(validate_attention_splits("test_prog", stem, &geo).is_err(), "{stem} {geo}");
+        }
+        Ok(())
     }
 }

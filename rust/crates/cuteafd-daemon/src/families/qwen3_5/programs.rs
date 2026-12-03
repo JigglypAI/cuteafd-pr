@@ -11,6 +11,7 @@ pub(crate) struct DensePrograms {
     pub(crate) format: DenseFormat,
     pub(crate) norm_dtype: DType,
     pub(crate) scratch_bytes: usize,
+    pub(crate) decode_splits: cuteafd_loader::placement::families::qwen3_5::FullGqaSplits,
     pub(crate) required_names: Vec<String>,
 }
 
@@ -45,12 +46,14 @@ impl DensePrograms {
             "dense Qwen exports require GDN128 and conv4");
         let mut scratch_bytes = 0;
         let mut norm = None;
+        let mut decode_splits = None;
         let mut required_names = Vec::new();
         for (op, rows) in cuteafd_loader::placement::families::qwen3_5::native_program_inventory(format.fp8()) {
             let name = cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix, op, rows, kv_format, format.fp8());
             required_names.push(name.clone());
             let spec = programs.spec(&name)?;
-            cuteafd_loader::placement::families::qwen3_5::validate_projection_format(op, format.fp8(), &native(spec))?;
+            let native_spec = native(spec);
+            cuteafd_loader::placement::families::qwen3_5::validate_projection_format(op, format.fp8(), &native_spec)?;
             validate(cfg, op, rows, kv_format, spec)?;
             validate_abi(op, rows, spec)?;
             if op == "gdn" {
@@ -58,11 +61,28 @@ impl DensePrograms {
                 ensure!(norm.as_ref().is_none_or(|previous| *previous == dtype), "decode/prefill GDN norm dtype differs");
                 norm = Some(dtype);
             }
+            if op == "full_gqa" {
+                let splits = cuteafd_loader::placement::families::qwen3_5::validate_full_gqa_splits_and_scratch(
+                    cfg, rows, &native_spec)?;
+                if cuteafd_loader::placement::families::qwen3_5::capacity_allows_decode_splits(rows) {
+                    decode_splits = Some(splits);
+                }
+            }
             for &bytes in spec.scratch.values() {
                 scratch_bytes = scratch_bytes.max(usize::try_from(bytes).context("dense Qwen scratch exceeds usize")?);
             }
         }
-        Ok(Self { prefix, kv_format, format, norm_dtype: norm.context("dense Qwen GDN norm ABI missing")?, scratch_bytes, required_names })
+        Ok(Self { prefix, kv_format, format, norm_dtype: norm.context("dense Qwen GDN norm ABI missing")?,
+            scratch_bytes, decode_splits: decode_splits.context("dense Qwen decode full_gqa split ABI missing")?,
+            required_names })
+    }
+
+    pub(crate) fn splits_for_capacity(&self, capacity: usize) -> usize {
+        if cuteafd_loader::placement::families::qwen3_5::capacity_allows_decode_splits(capacity) {
+            self.decode_splits.max_splits
+        } else {
+            1
+        }
     }
 }
 

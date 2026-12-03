@@ -526,8 +526,9 @@ impl<'a> DenseEngine<'a> {
         self.healthy = false;
         self.row_tables(&table)?;
         self.embedding.embed(tokens, self.ids.buffer, 1, self.planes.residual, self.stream.raw)?;
-        let step = Step { rows: tokens.len(), capacity: if tokens.len() <= HEAD_ROWS { HEAD_ROWS } else { ROWS },
-            table_stride: 0, splits: 1, speculative: false };
+        let capacity = if tokens.len() <= HEAD_ROWS { HEAD_ROWS } else { ROWS };
+        let step = Step { rows: tokens.len(), capacity,
+            table_stride: 0, splits: self.admitted.splits_for_capacity(capacity), speculative: false };
         for (index, layer) in self.weights.layers.iter().enumerate() {
             self.enter_layer(index, step.rows)?;
             let rank = self.homes.layers[index].owner;
@@ -642,14 +643,16 @@ impl<'a> DenseEngine<'a> {
                 planes.rope_positions = view(base.rope_positions, s.first * 12, s.rows * 12)?;
                 planes.kv_slots = view(base.kv_slots, s.first * 8, s.rows * 8)?;
                 planes.page_table = view(base.page_table, page_offset * 4, table.pages.len() * 4)?;
+                let seg_cap = if s.rows <= HEAD_ROWS { HEAD_ROWS } else { ROWS };
                 blocks.attention(index, layer, planes,
                     self.kv[index].as_ref().map(|v| v.buffer), &Step { rows: s.rows,
-                        capacity: if s.rows <= HEAD_ROWS { HEAD_ROWS } else { ROWS },
-                        table_stride: 0, splits: 1, speculative: false })?;
+                        capacity: seg_cap,
+                        table_stride: 0, splits: self.admitted.splits_for_capacity(seg_cap), speculative: false })?;
             }
+            let ffn_cap = if tokens.len() <= HEAD_ROWS { HEAD_ROWS } else { ROWS };
             blocks.ffn(layer, base, &Step { rows: tokens.len(),
-                capacity: if tokens.len() <= HEAD_ROWS { HEAD_ROWS } else { ROWS },
-                table_stride: 0, splits: 1, speculative: false })?;
+                capacity: ffn_cap,
+                table_stride: 0, splits: self.admitted.splits_for_capacity(ffn_cap), speculative: false })?;
             drop(_owner);
             if self.tap_layers.as_ref().is_none_or(|layers| layers.contains(&index)) {
                 hook(index, self.primary_tap(index, tokens.len())?, tokens.len())?;
@@ -713,8 +716,9 @@ impl<'a> DenseEngine<'a> {
         self.healthy = false;
         self.tables(tokens.len())?;
         self.embedding.embed(tokens, self.ids.buffer, 1, self.planes.residual, self.stream.raw)?;
-        let step = Step { rows: tokens.len(), capacity: if tokens.len() <= 64 { 64 } else { ROWS },
-            table_stride: 0, splits: 1, speculative: false };
+        let capacity = if tokens.len() <= 64 { 64 } else { ROWS };
+        let step = Step { rows: tokens.len(), capacity,
+            table_stride: 0, splits: self.admitted.splits_for_capacity(capacity), speculative: false };
         for (index, layer) in self.weights.layers.iter().enumerate() {
             self.enter_layer(index, step.rows)?;
             let rank = self.homes.layers[index].owner;
