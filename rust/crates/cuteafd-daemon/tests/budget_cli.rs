@@ -987,7 +987,8 @@ fn installed_mimo_min_onboarding_is_eligible() {
         "published native package must not silently disable MiMo onboarding: {deployment}");
 }
 
-fn installed_launcher_memory_args(root: &std::path::Path, configured_cap: &str) -> Vec<String> {
+fn installed_launcher_memory_args(root: &std::path::Path, configured_cap: &str,
+    family: &str) -> Vec<String> {
     // Use the launcher's resolver and GiB conversion, not the direct CLI's 80 GiB default.
     let output = test_command("timeout").args(["10", "bash", "-c", r#"
 repo_root="$1"
@@ -1002,8 +1003,13 @@ printf '%s %s' "$cap" "$(release_gib "$cap")"
     let values = String::from_utf8(output.stdout).unwrap().split_whitespace()
         .map(str::to_owned).collect::<Vec<_>>();
     assert_eq!(values.len(), 2, "launcher memory profile must return cap bytes and GiB");
-    vec!["--gpu-memory-cap".into(), values[0].clone(),
-        "--coordinator-weight-budget-gib".into(), values[1].clone()]
+    let mut args = vec!["--gpu-memory-cap".into(), values[0].clone()];
+    // ERNIE admits against the physical ceiling directly. Its launcher
+    // omits the separate coordinator weight budget; the CLI rejects it.
+    if family != "ernie55_flash" {
+        args.extend(["--coordinator-weight-budget-gib".into(), values[1].clone()]);
+    }
+    args
 }
 
 #[test]
@@ -1011,9 +1017,11 @@ fn installed_example_memory_args_share_launcher_profile_and_weight_budget() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let physical = cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES;
     for (configured, expected) in [("", physical), ("32GiB", 32u64 << 30), ("128GiB", physical)] {
-        let args = installed_launcher_memory_args(&root, configured);
+        let args = installed_launcher_memory_args(&root, configured, "glm5");
         assert_eq!(args[1].parse::<u64>().unwrap(), expected);
         assert_eq!(args[3].parse::<f64>().unwrap(), expected as f64 / (1u64 << 30) as f64);
+        let ernie = installed_launcher_memory_args(&root, configured, "ernie55_flash");
+        assert_eq!(ernie, args[..2], "ERNIE must receive only the physical ceiling");
     }
 }
 
@@ -1156,7 +1164,8 @@ if args[1].name == "qwen38-exl3-min.config":
             if let Some(value) = config.get(key) { command.args([flag, value]); }
         }
         command.arg("--workspace-manifest").arg(&programs)
-            .args(installed_launcher_memory_args(root, config.get("GPU_MEMORY_CAP").copied().unwrap_or("")));
+            .args(installed_launcher_memory_args(root, config.get("GPU_MEMORY_CAP").copied().unwrap_or(""),
+                installed_checkpoint_family(&snapshot)));
         let start = std::time::Instant::now();
         let output = command.output().unwrap();
         let elapsed = start.elapsed();
@@ -1195,9 +1204,19 @@ fn installed_example_deployments_publish_executable_prefill_shapes() {
         &root);
 }
 
+fn installed_checkpoint_family(snapshot: &std::path::Path) -> &'static str {
+    use cuteafd_loader::plan::{family, Checkpoint};
+
+    // Family detection is configuration-only; never read model payloads here.
+    let checkpoint = Checkpoint { view: None, config: serde_json::from_slice(
+        &std::fs::read(snapshot.join("config.json")).unwrap()).unwrap(), snapshot: snapshot.to_owned(),
+        quantize_config: None, weight_map: Default::default(), tensors: Vec::new(),
+        missing_shards: Vec::new(), shard_bytes: 0 };
+    family::detect(&checkpoint).expect("installed checkpoint family").id()
+}
+
 #[test]
 fn installed_release_and_example_families_match_dev_d6aecfcb7() {
-    use cuteafd_loader::plan::{family, Checkpoint};
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
         .or_else(|| std::env::var_os("HF_HOME")).map(std::path::PathBuf::from)
@@ -1246,12 +1265,7 @@ fn installed_release_and_example_families_match_dev_d6aecfcb7() {
             continue;
         }
         let snapshot = snapshot.unwrap_or_else(|| panic!("live checkpoint missing: {model}@{revision}"));
-        // Family detection is configuration-only; never read model payloads here.
-        let checkpoint = Checkpoint { view: None, config: serde_json::from_slice(
-            &std::fs::read(snapshot.join("config.json")).unwrap()).unwrap(), snapshot,
-            quantize_config: None, weight_map: Default::default(), tensors: Vec::new(),
-            missing_shards: Vec::new(), shard_bytes: 0 };
-        let detected = family::detect(&checkpoint).expect("installed checkpoint family").id();
+        let detected = installed_checkpoint_family(&snapshot);
         let pinned = expected.get(&(model.as_str(), revision.as_str()))
             .unwrap_or_else(|| panic!("add verified baseline family for {model}@{revision}"));
         assert_eq!(detected, *pinned, "{model}@{revision}: changed from devd6aecfcb7");
@@ -1272,7 +1286,7 @@ fn installed_release_and_example_families_match_dev_d6aecfcb7() {
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(installed, expected_installed);
     assert_eq!(tested, expected_installed.len(), "installed checkpoint revision set changed");
-    eprintln!("family detection baseline d6aecfcb7 plus deliberate MiniMax (#2081), Muse MC, Kimi K3.1 MC, repaired MC, three live Inkling entries, Hy4-flash MC, Hy4 MC and Inkling 2 Mini: {tested} installed checkpoint revisions verified");
+    eprintln!("family detection baseline d6aecfcb7 plus deliberate MiniMax (#2081), Muse MC, Kimi K3.1 MC, repaired MC, three live Inkling entries, Hy4-flash MC, Hy4 MC, Inkling 2 Mini and ERNIE MC: {tested} installed checkpoint revisions verified");
 }
 
 fn retired_configs(matrix: &serde_json::Value) -> std::collections::BTreeSet<String> {

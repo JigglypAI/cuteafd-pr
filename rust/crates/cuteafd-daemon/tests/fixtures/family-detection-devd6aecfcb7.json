@@ -200,6 +200,11 @@
       "model": "thinkingmachines/Inkling-2-Mini",
       "revision": "7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6",
       "family": "inkling2_mini"
+    },
+    {
+      "model": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
+      "revision": "09ff8d43b2f40f687082bb4b6e5eb316bc7ee423",
+      "family": "ernie55_flash"
     }
   ],
   "not_installed": [
