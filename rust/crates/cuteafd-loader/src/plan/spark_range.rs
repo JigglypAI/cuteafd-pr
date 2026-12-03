@@ -10,7 +10,7 @@ pub const EXPERT_BYTES_PER_SPARK: u64 = 16 << 30;
 pub const MIN_COLUMNS_PER_SPARK: usize = 256;
 
 /// Qualified release counts are compatibility floors, independent of installation.
-/// A current package may also explicitly declare its serving-world floor.
+/// A current package may also explicitly declare its serving-world maximum.
 /// Merely exporting a width class does not otherwise relax count policy.
 pub fn shipped_worlds(package: &str) -> Vec<usize> {
     static FLOOR: OnceLock<BTreeMap<String, Vec<usize>>> = OnceLock::new();
@@ -26,11 +26,11 @@ pub fn shipped_worlds(package: &str) -> Vec<usize> {
     let mut worlds = floor.get(&key).or_else(|| floor.get(&format!("{family}:*")))
         .cloned().unwrap_or_default();
     if let Some(entry) = ranges["entries"].get(&key) {
-        if let Some(maximum) = entry.get("serving_world_floor").and_then(serde_json::Value::as_u64) {
+        if let Some(maximum) = entry.get("serving_world_maximum").and_then(serde_json::Value::as_u64) {
             let declared = entry["worlds"].as_array().expect("declared package worlds");
             assert!(maximum <= MAX_SPARKS as u64 && maximum > 0
                 && declared.iter().any(|world| world.as_u64() == Some(maximum)),
-                "invalid serving floor for {key}");
+                "invalid serving maximum for {key}");
             worlds.extend(declared.iter().map(|world| world.as_u64().expect("package world"))
                 .filter(|&world| world <= maximum).map(|world| world as usize));
             worlds.sort_unstable();
@@ -41,7 +41,7 @@ pub fn shipped_worlds(package: &str) -> Vec<usize> {
 }
 
 #[test]
-fn ernie_current_package_floor_preserves_eight_spark_worlds() {
+fn ernie_current_package_coverage_preserves_eight_spark_worlds() {
     let worlds = shipped_worlds("ernie55f:exl3-k45-mul1");
     assert_eq!(worlds, (1..=8).collect::<Vec<_>>());
     let policy = SparkRange::new(1, 135_820_210_176, 2048, 128, *worlds.last().unwrap()).unwrap();

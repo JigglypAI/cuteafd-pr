@@ -1842,6 +1842,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         let ranks = [self.ranks[0].rank_view(slot, true)?, self.ranks[1].rank_view(slot, true)?];
         let [a, b] = &ranks;
         let route = unsafe { a.route(layer, rows)? };
+        // Rank 1 uses the same frontend for its mHC state and shared FFN
+        // partial; its routed IDs/latent are intentionally not sent.
         unsafe { b.route(layer, rows)?; }
         let ticket = unsafe { self.remote.as_mut().context("ERNIE missing pair Spark link")?
             .send(layer, input, route, &self.ranks[0].stream, kind)? };

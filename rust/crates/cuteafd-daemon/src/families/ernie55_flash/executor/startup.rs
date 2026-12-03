@@ -443,6 +443,9 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         // The shared depth on min, with and without the drafter.
         (1, 2, true, 64, 2752, 3, 5, 512),
         (1, 2, false, 64, 2752, 3, 5, 512),
+        (1, 4, true, 64, 2752, 3, 5, 512),
+        (2, 4, true, 64, 2752, 3, 5, 512),
+        (2, 4, true, 32, 128, 1, 5, 512),
     ].into_iter().flat_map(|row| ["0", "auto", "4GiB"].map(|host| (row, host))) {
         let mut prefix = Args::try_parse_from(["test", "--host-cache-bytes", host, "--prefix-partial", "off",
             "--prefix-cache-entries", &entries.to_string(), "--prefix-cache-mark-mib", &mark_mib.to_string()])?.prefix;
@@ -454,7 +457,9 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         layout.host_cache_bytes = match host { "0" => Some(0), "4GiB" => Some(4 << 30), _ => None };
         layout.decode_graphs = false;
         layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
-        layout.tp2_dflash = drafter && gpus == 2;
+        let draft_tp2 = drafter && gpus == 2 && !(sparks == 4 && waves == 1);
+        layout.tp2_dflash = draft_tp2;
+        if gpus == 2 && sparks > 0 { layout.onboard = Some(cuteafd_loader::placement::OnboardSetting::Layers(12)); }
         layout.concurrency = 8;
         layout.mimo_prefix_entries = entries;
         layout.mimo_prefix_mark_bytes = mark_mib << 20;
@@ -467,7 +472,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         let mut pool = PoolFacts::new(Context::resolve(cfg.max_position, Some(32768)), Some(2 << 20), UNIT_TOKENS);
         pool.target = Some(3 << 20);
         let raw = fit::FitRequest { gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
-            drafter, draft_tp2: drafter && gpus == 2, formats: KvFormats::DEFAULT, pool, onboard: Onboard::Auto, decode_rows,
+            drafter, draft_tp2, formats: KvFormats::DEFAULT, pool, onboard: if gpus == 2 && sparks > 0 { Onboard::Layers(12) } else { Onboard::Auto }, decode_rows,
             device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,
             prefix_mark_slots: 0, host_cache_enabled: false, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None, graph_reserve: vec![] };
         let mut wider = raw.clone();
@@ -478,6 +483,18 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         let mut partial = prefix.clone();
         partial.prefix_partial = crate::shared::prefix::Toggle::On;
         assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut partial, SelectPlacement::Device, false).is_err());
+        if gpus == 2 && sparks > 0 {
+            let mut refused = raw.clone();
+            refused.onboard = Onboard::Layers(42);
+            let error = prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,
+                refused, 8, &mut prefix.clone(), SelectPlacement::Device, false).unwrap_err();
+            assert!(error.to_string().contains("SPARK_COUNT=0"));
+            let mut refused_layout = layout.clone();
+            refused_layout.onboard = Some(cuteafd_loader::placement::OnboardSetting::Layers(42));
+            let error = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,
+                &refused_layout, sparks, decode_rows, prefill, KvFormats::DEFAULT).unwrap_err();
+            assert!(error.to_string().contains("SPARK_COUNT=0"));
+        }
         let measured = vec![fit::Preweight { total: 96 << 30, free: 95 << 30, modules: 64 << 20 }; gpus];
         let planner = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, decode_rows, prefill, KvFormats::DEFAULT)?
             .record_preweight(measured.clone())?;

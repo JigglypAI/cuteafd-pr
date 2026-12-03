@@ -296,11 +296,8 @@ fn installed_ernie55_two_rtx_with_sparks_has_one_lead_link_and_balanced_local_ha
     }
     let resident = plan_view_onboard(CoreView::K8Compact, 2, 4,
         Some(crate::placement::OnboardSetting::Layers(42)));
-    assert!(resident.fits && resident.placement_supported);
-    assert!(resident.spark_expert_layers().is_empty());
-    assert_eq!(resident.spark_expert_world(), 0);
-    assert!(resident.memory_layout.unwrap().devices.iter().all(|d| d.kind == DeviceKind::Rtx
-        && !d.items.iter().any(|item| item.group == "target SparkLink")));
+    assert!(!resident.fits || !resident.placement_supported, "all-local TP2 with requested Sparks must refuse");
+    assert!(format!("{:?}", resident.hints).contains("SPARK_COUNT=0"));
 }
 
 /// The published manifest's original core minus the dSpark drafter: what fp8-compact converts.
@@ -738,11 +735,13 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
     let group = |device: &cuteafd_core::memory_layout::DeviceLayout, name: &str|
         device.items.iter().filter(|i| i.group == name).map(|i| i.bytes).sum::<u64>();
     // (rtx, sparks, drafter, pinned shape, expected shape)
-    let arms: [(usize, usize, bool, Option<(u64, u64)>, (u64, u64)); 8] = [
+    let arms: [(usize, usize, bool, Option<(u64, u64)>, (u64, u64)); 11] = [
         (1, 2, true, Some((128, 1)), (128, 1)), (1, 2, true, Some((2752, 1)), (2752, 1)),
         (1, 2, true, None, (2752, 3)), (1, 2, false, None, (2752, 3)),
         (1, 2, true, Some((128, 3)), (128, 3)), (1, 2, true, Some((2048, 4)), (2048, 4)),
         (2, 0, true, None, (1024, 1)), (2, 0, false, None, (4096, 1)),
+        (1, 4, true, None, (2752, 3)), (2, 4, true, None, (2752, 3)),
+        (2, 4, true, Some((128, 1)), (128, 1)),
     ];
     for (rtx, sparks, drafter, pinned, expected) in arms {
         let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
@@ -751,6 +750,8 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
         layout.host_cache_bytes = Some(0);
         layout.decode_graphs = false;
         layout.native_mtp_layers = if drafter { 3 } else { 0 };
+        layout.tp2_dflash = drafter && rtx == 2 && !(sparks == 4 && pinned.is_some());
+        if rtx == 2 && sparks > 0 { layout.onboard = Some(crate::placement::OnboardSetting::Layers(12)); }
         // Fixed budgets and serving settings, so the planner and the request agree by construction only.
         layout.rtx_bytes = vec![101_375_541_248; rtx];
         layout.spark_bytes = 0;
@@ -791,13 +792,12 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
             assert_eq!(group(device, "target section workspace"), work.attention as u64);
             assert_eq!(solved.target_pinned[rank], execution::ordered_h2d_pinned_bytes(rows, target.context,
                 fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows)?[rank].mla_stride, rtx, waves)?);
-            if drafter {
-                let draft = &solved.draft_ranks[rank];
+            if let Some(draft) = solved.draft_ranks.get(rank) {
                 assert_eq!((draft.tap_rows, draft.tap_slots), (rows.max(fit::DRAFT_TAP_ROWS), waves));
                 assert_eq!(draft.context, fit::draft_context_arena(rank, draft.tap_rows, waves)?);
                 assert_eq!(group(device, "dSpark tap and KV staging"), draft.context.bytes() as u64);
             } else {
-                assert!(solved.draft_ranks.is_empty() && group(device, "dSpark tap and KV staging") == 0);
+                assert_eq!(group(device, "dSpark tap and KV staging"), 0);
             }
         }
         match &solved.spark {

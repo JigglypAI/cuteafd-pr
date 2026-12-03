@@ -975,10 +975,12 @@ impl PrefixFamily for TargetPrefix<'_> {
                 use cuteafd_core::{DraftRecords, DraftSpecies};
                 let view_id = match view { CoreView::Original => 1, CoreView::K8Compact => 2,
                     CoreView::K6Compact => 3, CoreView::Fp8Compact => 4 };
-                PrefixIdentity::new("ernie55_flash_hca_c128_dspark_v2", kv).with_split(split)
+                let name = if self.ranks.len() == 2 && self.ranks[1].geometry.kv.dspark_stages == 0 {
+                    "ernie55_flash_hca_c128_dspark_whole_lead_v2"
+                } else { "ernie55_flash_hca_c128_dspark_v2" };
+                PrefixIdentity::new(name, kv).with_split(split)
                     .with_draft(Some(DraftRecords::new(DraftSpecies::BlockDspark, KvRecords::Native)))
-                    .with_geometry(&[view_id, 3, 128, 528, TargetCacheGeometry::DRAFT_CURSOR_BYTES as u64,
-                        self.ranks.iter().filter(|r| r.geometry.kv.dspark_stages > 0).count() as u64])
+                    .with_geometry(&[view_id, 3, 128, 528, TargetCacheGeometry::DRAFT_CURSOR_BYTES as u64])
             }
         }
     }

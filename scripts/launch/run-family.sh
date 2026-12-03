@@ -2075,7 +2075,17 @@ if [[ $family == mimo_v2 || $family == glm5 ]]; then
 fi
 # Coordinator decode/verify graphs: one typed engine flag, default on. The plan
 # below admits the same setting.
-decode_graphs="$(get DECODE_GRAPHS on)"
+decode_graphs_default=on
+if [[ "$family" == ernie55_flash ]]; then
+  if [[ ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 1 && "$ranks" != 2 ) ||
+        ( ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && ( "$ranks" != 0 || ( "$speculator" == dspark && "$tp2_dflash" != on ) ) ) ]]; then
+    decode_graphs_default=off
+  fi
+fi
+decode_graphs="$(get DECODE_GRAPHS "$decode_graphs_default")"
+if [[ "$family" == ernie55_flash && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && "$ranks" != 0 && "$decode_graphs" == on ]]; then
+  release_die "ERNIE mixed TP2 + Sparks requires DECODE_GRAPHS=off until mixed target graphs are qualified"
+fi
 case "$decode_graphs" in
   on|off) ;;
   *) release_die "DECODE_GRAPHS must be on or off" ;;

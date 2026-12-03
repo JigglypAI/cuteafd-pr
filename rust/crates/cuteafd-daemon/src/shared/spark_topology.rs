@@ -196,22 +196,20 @@ mod tests {
                     "{key}: wrong refusal: {:?}", report.hints);
             }
             if key == "ernie55f:exl3" {
-                // Exportable kernel worlds and checkpoint count policy are
-                // independent. The pinned K4 target has <128 GiB routed bytes:
-                // TP8 has a real layout, but the Size policy refuses N8.
+                // ERNIE serving explicitly enables all packaged serving worlds.
+                // The published K4 inventory still derives its exact fit from headers.
                 let published = &data["entries"][key]["checkpoints"][0];
                 assert_eq!(published["revision"], "09ff8d43b2f40f687082bb4b6e5eb316bc7ee423");
                 assert_eq!(published["routed_expert_bytes"], ERNIE_ROUTED_BYTES);
                 check_ernie_native_layout(&report, &spark_rank_bytes)?;
-                check_ernie_projection_report(&report, &spark_rank_bytes)?;
+                check_ernie_serving_report(&report, &spark_rank_bytes)?;
                 let mut seven = options.clone();
                 seven.placement = ExpertPlacement::from_spark_ranks(7);
                 seven.layout.as_mut().unwrap().spark_rank_bytes.truncate(7);
                 let report7 = testing::BudgetedPlanInput::open(&snapshot)?.plan(&seven)?;
-                check_ernie_projection_report(&report7, &spark_rank_bytes[..7])?;
+                check_ernie_serving_report(&report7, &spark_rank_bytes[..7])?;
                 check_ernie_topology_negative_controls(&report, &report7, &spark_rank_bytes);
-                // Native export worlds and serving topology are different contracts.
-                // Verify the actual qualified two-Spark layout on the same headers.
+                // Keep the shipping two-Spark layout as a control.
                 let mut two = options.clone();
                 two.placement = ExpertPlacement::from_spark_ranks(2);
                 two.layout.as_mut().unwrap().spark_rank_bytes.truncate(2);
@@ -219,10 +217,10 @@ mod tests {
                 check_ernie_native_layout(&report2, &spark_rank_bytes[..2])?;
                 assert!(report2.fits && report2.placement_supported, "{:?}", report2.hints);
                 for (projected, count) in [(&report, 8), (&report7, 7)] {
-                    let refused = DeploymentOptions { rtx_gpus: 1,
+                    let deployment = DeploymentOptions { rtx_gpus: 1,
                         peers: (0..count).map(|rank| format!("192.0.2.{}:9100", rank + 1)).collect(),
                         speculator: "off".into(), ..Default::default() };
-                    assert!(!DeploymentSpec::from_report(projected, &refused)?.executable);
+                    assert!(DeploymentSpec::from_report(projected, &deployment)?.executable);
                 }
                 tested.push(key.clone());
                 continue;
@@ -578,57 +576,35 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
         Ok(())
     }
 
-    fn check_ernie_projection_report(report: &cuteafd_loader::plan::PlanReport, budgets: &[u64]) -> Result<()> {
-        use cuteafd_loader::plan::{RuntimeStatus, spark_range::{BindingCap, RangeRefusal}};
+    fn check_ernie_serving_report(report: &cuteafd_loader::plan::PlanReport, budgets: &[u64]) -> Result<()> {
+        use cuteafd_loader::plan::RuntimeStatus;
         check_ernie_native_layout(report, budgets)?;
-        // Wider layouts are useful projections, never serving admission.
-        ensure!(report.runtime == Some(RuntimeStatus::Serving) && !report.fits && !report.placement_supported &&
-            !report.executable() && !report.wip_launchable(), "ERNIE topology guard");
-        let expected = match budgets.len() {
-            8 => Some(RangeRefusal::Unsupported { requested: 8, minimum: 0, maximum: 7, binding: vec![BindingCap::Size] }),
-            7 => None,
-            _ => anyhow::bail!("ERNIE unexpected test rank count"),
-        };
-        ensure!(report.spark_range_refusal == expected, "ERNIE exact N{} range refusal: {:?}", budgets.len(), report.spark_range_refusal);
-        let size = expected.as_ref().map(ToString::to_string);
-        let projection = format!("ERNIE 1 RTX + {} Sparks is projection-only (no serving executor)", budgets.len());
-        ensure!(report.hints.iter().filter(|h| h.what == projection).count() == 1,
-            "ERNIE missing/duplicate topology hint");
-        if let Some(size) = &size {
-            ensure!(report.hints.iter().filter(|h| &h.what == size).count() == 1, "ERNIE missing/duplicate typed Size hint");
-        }
-        ensure!(report.hints.iter().all(|h| h.what == projection || size.as_ref() == Some(&h.what)),
-            "ERNIE unexpected planner hint: {:?}", report.hints);
+        ensure!(report.spark_range_refusal.is_none(), "ERNIE unexpected N{} range refusal", budgets.len());
+        ensure!(report.runtime == Some(RuntimeStatus::Serving) && report.fits && report.placement_supported
+            && report.executable() && report.wip_launchable(), "ERNIE topology guard");
+        ensure!(report.hints.is_empty(), "ERNIE unexpected planner hint: {:?}", report.hints);
         Ok(())
     }
 
-    /// Report-level fault controls on clones of the two genuine planner results.
-    /// No fake checkpoint, runtime change, planner bypass or additional launch.
+    /// Fault controls on the two genuine planner results. With all packaged
+    /// worlds enabled, refusing a packaged world is itself the regression.
     fn check_ernie_topology_negative_controls(n8: &cuteafd_loader::plan::PlanReport,
         n7: &cuteafd_loader::plan::PlanReport, budgets: &[u64]) {
         use cuteafd_core::memory_layout::{Category, DeviceKind};
         use cuteafd_loader::plan::{Hint, RuntimeStatus, spark_range::{BindingCap, RangeRefusal}};
         let size = |requested, maximum| RangeRefusal::Unsupported { requested, minimum: 0, maximum, binding: vec![BindingCap::Size] };
         let reject = |name: &str, report: &cuteafd_loader::plan::PlanReport, ranks: &[u64], expected: &str| {
-            let error = check_ernie_projection_report(report, ranks).expect_err(name).to_string();
+            let error = check_ernie_serving_report(report, ranks).expect_err(name).to_string();
             assert!(error.starts_with(expected), "ERNIE control {name}: expected {expected}, got {error}");
         };
-        for max in [6, 8] {
+        for max in [6, 7, 8] {
             let mut bad = n8.clone();
             bad.spark_range_refusal = Some(size(8, max));
-            reject("changed Size limit", &bad, budgets, "ERNIE exact N8 range refusal");
+            reject("unexpected Size refusal", &bad, budgets, "ERNIE unexpected N8 range refusal");
         }
         let mut bad = n8.clone();
-        bad.spark_range_refusal = None;
-        reject("missing typed Size", &bad, budgets, "ERNIE exact N8 range refusal");
         bad.spark_range_refusal = Some(RangeRefusal::Geometry("wrong kind".into()));
-        reject("wrong refusal type", &bad, budgets, "ERNIE exact N8 range refusal");
-        bad.spark_range_refusal = Some(RangeRefusal::Unsupported { requested: 8, minimum: 0, maximum: 7, binding: vec![BindingCap::Width] });
-        reject("wrong binding", &bad, budgets, "ERNIE exact N8 range refusal");
-        bad.spark_range_refusal = Some(size(7, 7));
-        reject("wrong requested count", &bad, budgets, "ERNIE exact N8 range refusal");
-        bad.spark_range_refusal = Some(RangeRefusal::Unsupported { requested: 8, minimum: 1, maximum: 7, binding: vec![BindingCap::Size] });
-        reject("wrong minimum", &bad, budgets, "ERNIE exact N8 range refusal");
+        reject("wrong refusal type", &bad, budgets, "ERNIE unexpected N8 range refusal");
         let mut bad = n8.clone();
         bad.experts.as_mut().unwrap().spark_worlds.retain(|n| *n != 8);
         reject("recipe limited to N7", &bad, budgets, "ERNIE native recipe/world");
@@ -641,23 +617,14 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
         reject("missing N8 expert owner", &bad, budgets, "ERNIE rank 7 missing native expert owner");
         let mut bad = n7.clone();
         bad.spark_range_refusal = Some(size(7, 6));
-        reject("N7 refused", &bad, &budgets[..7], "ERNIE exact N7 range refusal");
+        reject("N7 refused", &bad, &budgets[..7], "ERNIE unexpected N7 range refusal");
         let mut bad = n8.clone();
         bad.hints.push(Hint { what: "unexpected geometry refusal".into(), how: "test control".into() });
         reject("extra hint", &bad, budgets, "ERNIE unexpected planner hint");
-        bad.hints.pop();
-        bad.hints.push(Hint { what: "ERNIE 5.5 Flash geometry execution is planned (#23)".into(), how: "test control".into() });
-        reject("fake component Planned hint", &bad, budgets, "ERNIE unexpected planner hint");
         let mut bad = n8.clone();
-        bad.hints.retain(|h| h.what != size(8, 7).to_string());
-        reject("missing Size hint", &bad, budgets, "ERNIE missing/duplicate typed Size hint");
-        let mut bad = n8.clone();
-        bad.hints.retain(|h| !h.what.contains("projection-only"));
-        reject("missing topology hint", &bad, budgets, "ERNIE missing/duplicate topology hint");
-        let mut bad = n8.clone();
-        bad.fits = true;
-        bad.placement_supported = true;
-        reject("topology guard cleared", &bad, budgets, "ERNIE topology guard");
+        bad.fits = false;
+        bad.placement_supported = false;
+        reject("topology guard regressed", &bad, budgets, "ERNIE topology guard");
         let mut bad = n8.clone();
         bad.runtime = Some(RuntimeStatus::Planned);
         reject("runtime status regressed", &bad, budgets, "ERNIE topology guard");

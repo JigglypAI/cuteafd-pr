@@ -34,7 +34,7 @@ pub(crate) struct ServeArgs {
     #[arg(long, default_value="fp8")] pub draft_kv_cache: cuteafd_core::KvPrecision,
     #[arg(long, default_value_t=true, action=clap::ArgAction::Set, num_args=0..=1,default_missing_value="true")] pub dspark: bool,
     #[arg(long, action=clap::ArgAction::Set)] pub tp2_dflash: Option<bool>,
-    #[arg(long, default_value_t=true, action=clap::ArgAction::Set)] pub decode_graphs: bool,
+    #[arg(long, action=clap::ArgAction::Set)] pub decode_graphs: Option<bool>,
     #[arg(long, default_value="127.0.0.1:8000")] pub listen: SocketAddr,
     #[arg(long)] pub model_id: Option<String>,
     #[command(flatten)] pub prefix: PrefixArgs,
@@ -57,6 +57,10 @@ impl ServeArgs {
 
     fn split_draft(&self) -> bool {
         self.tp2_dflash.unwrap_or(self.split_device.is_some() && self.dspark)
+    }
+
+    fn decode_graphs(&self) -> bool {
+        self.decode_graphs.unwrap_or_else(|| fit::default_decode_graphs(self.devices().len(), self.peers.len(), self.dspark, self.split_draft()))
     }
 
     fn validate(&self) -> Result<KvFormats> {
@@ -109,7 +113,7 @@ impl ServeArgs {
             host_cache_bytes: match prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) },
             native_mtp_layers: if self.dspark { cfg.dspark_stages() } else { 0 },
             tp2_dflash: self.split_draft(),
-            decode_graphs: self.decode_graphs, concurrency: self.max_sequences as u64,
+            decode_graphs: self.decode_graphs(), concurrency: self.max_sequences as u64,
             mimo_prefix_entries: prefix.prefix_cache_entries as u64,
             mimo_prefix_mark_bytes: (prefix.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
             context_tokens: self.max_context.unwrap_or(0) as u64, pool_tokens: self.pool_tokens,
@@ -178,7 +182,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
             // scheduler borrows allocating fit/owners and drains before release.
             unsafe { startup::serve_target(&input, request, topology, &worker_args.native_lib,
                 &worker_args.manifest, &mut receive, &worker_stats, worker_args.max_sequences,
-                eos, worker_args.draft_length, worker_args.decode_graphs, worker_args.decode_share,
+                eos, worker_args.draft_length, worker_args.decode_graphs(), worker_args.decode_share,
                 worker_args.prefix.clone(), worker_args.loop_abort.config(), worker_args.token_io.token_select, |fit| {
                     let served = usize::try_from(context.served(fit.pool_tokens))?;
                     worker_args.prefix.reserve.config(served)?;
@@ -193,7 +197,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
                         .value("rtx-expert-layers", fit.onboarded).value("prefix-cache-entries", prefix.prefix_cache_entries)
                         .value("mla-kv-cache", formats.mla.label()).value("draft-kv-cache", formats.draft.label())
                         .value("max-sequences", worker_args.max_sequences)
-                        .value("decode-graphs", worker_args.decode_graphs)
+                        .value("decode-graphs", worker_args.decode_graphs())
                         .value("gpu-graph-reserve", if fit.graph_reserve.is_empty() { "0".into() }
                             else { fit.graph_reserve.iter().map(|r| r.bytes.to_string()).collect::<Vec<_>>().join(",") })
                         .publish();
@@ -378,7 +382,7 @@ mod tests {
                 let (off,_)=off.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?;
                 extra.extend(["--host-cache-bytes","auto"]);
                 let args=args(&extra)?;
-                assert!(args.decode_graphs);
+                assert!(args.decode_graphs());
                 let (request,_)=args.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?;
                 assert!(request.host_cache_enabled && request.pool.requested.is_none());
                 assert!(matches!(request.onboard,cuteafd_loader::placement::Onboard::Auto));
@@ -410,6 +414,24 @@ mod tests {
     }
 
     #[test]
+    fn new_topology_and_whole_lead_graph_defaults_are_eager() -> Result<()> {
+        let cfg = cfg()?;
+        let peers = "10.55.0.1:19000,10.55.0.2:19000,10.55.0.3:19000,10.55.0.4:19000";
+        for argv in [vec!["--peers", peers],
+            vec!["--split-device", "1", "--peers", peers, "--rtx-expert-layers", "12"],
+            vec!["--split-device", "1", "--tp2-dflash", "false"]] {
+            let parsed = args(&argv)?;
+            assert!(!parsed.decode_graphs());
+            let (request, _) = parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; parsed.devices().len()],
+                vec![115 << 30; parsed.peers.len()], Default::default())?;
+            assert!(request.graph_reserve.is_empty());
+        }
+        let mixed = args(&["--split-device", "1", "--peers", peers, "--rtx-expert-layers", "12", "--decode-graphs", "true"])?;
+        assert!(mixed.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2], vec![115 << 30; 4], Default::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn ernie_measured_default_graph_admission_is_topology_specific() -> Result<()> {
         let cfg = cfg()?;
         for (shape, gpus, sparks, expected) in [
@@ -421,7 +443,7 @@ mod tests {
             let parsed = args(&extra)?;
             let (request, _) = parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
-            assert!(parsed.decode_graphs && request.pool.requested.is_none());
+            assert!(parsed.decode_graphs() && request.pool.requested.is_none());
             assert!(matches!(request.onboard, cuteafd_loader::placement::Onboard::Auto));
             assert_eq!(request.graph_reserve.len(), gpus);
             for (policy, &(soft_mib, hard_mib)) in request.graph_reserve.iter().zip(&expected) {
@@ -481,7 +503,7 @@ mod tests {
             let mut argv = vec!["--split-device", "1"];
             argv.extend(extra.iter().copied());
             let parsed = args(&argv)?;
-            assert!(parsed.decode_graphs);
+            assert!(parsed.decode_graphs());
             let (request, _) = parsed.request(&cfg, parsed.attention.core_view, vec![96 << 30; 2],
                 vec![], Default::default())?;
             assert!(request.pool.requested.is_none());

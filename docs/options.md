@@ -149,9 +149,13 @@ unsupported for ERNIE (direct `CUTEAFD_GPU_GRAPH_RESERVE_EXTRA`/`_CAP` apply
 only in envelope fallback). `DECODE_GRAPHS=off` disables graphs with zero
 charge. Retained host (two device staging marks) charges the same reserve:
 decode and verify graphs capture no host offload, so graphs and retained
-host combine with automatic pool and expert layers. Mixed TP2 + Spark
-target steps use the eager shared route/land path (the independent drafter
-can still capture); the resident-only TP2 graph path is not reused there.
+host combine with automatic pool and expert layers. New Spark counts (other than one RTX + two Sparks), mixed TP2 + Spark,
+and whole-lead dSpark default to `DECODE_GRAPHS=off` pending a census.
+Mixed TP2 + Spark requires graphs off because its target uses the eager
+shared route/land path. Explicit graph opt-in on other unmeasured layouts
+uses the envelope above. If TP2 fits all routed layers while Sparks are
+requested, the plan refuses: use `SPARK_COUNT=0` or explicitly select
+`RTX_EXPERT_LAYERS` below 42 to keep the requested Spark topology active.
 
 With Sparks (1–8 Sparks, one or two RTX) prefill runs the shared contract: three units
 cut from the reserve (`PREFILL_ROWS` 2752, `PREFILL_WAVES` 3), with or without

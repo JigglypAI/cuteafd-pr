@@ -1448,6 +1448,10 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     if let Some(layout) = &mut options.layout {
         layout.tp2_dspark_experts = tp2_dspark_experts;
         layout.tp2_dflash = tp2_dflash;
+        if family == "ernie55_flash" && !args.explicit_settings.contains("decode_graphs") && cfg.get("DECODE_GRAPHS").is_none() {
+            layout.decode_graphs = !args.spark_range && cuteafd_loader::families::ernie55_flash::fit::default_decode_graphs(
+                args.rtx, args.spark_ranks.unwrap_or(args.available_sparks), args.speculator == "dspark", tp2_dflash);
+        }
         if !options.qwen_auto_mtp && !options.draft_ownership.unwrap().uses_checkpoint() { layout.native_mtp_layers = 0; }
         layout.glmf_drafter_disabled = args.speculator == "off";
         layout.glm5_drafter_disabled = args.speculator == "off";

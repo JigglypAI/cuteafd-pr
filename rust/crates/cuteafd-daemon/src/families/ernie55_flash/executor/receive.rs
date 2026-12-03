@@ -438,6 +438,10 @@ mod tests {
         in_order(body(executor, "unsafe fn ffn_resident("), &[
             "self.enter(if layer < cfg.first_dense { receive::Shape::DENSE } else { receive::Shape::ROUTED })?",
             "let ranks = [", "receive::DENSE_SLOT", "receive::ROUTED_SLOTS"]);
+        in_order(body(executor, "unsafe fn send_remote("), &[
+            "self.enter(receive::Shape::REMOTE_ROUTE)?", "let ranks = [", "ordinary_pair_shared_ffn", "receive::ROUTED_SLOTS[0]"]);
+        in_order(body(executor, "unsafe fn land_remote("), &[
+            "self.enter(receive::Shape::REMOTE_LAND)?", "let ranks = [", "self.exchange.push(0", "self.exchange.wait(1", "self.exchange.recv(1"]);
         // The modeled sections name planes only through the ledger's constants.
         for modeled in ["fn begin_resident(", "unsafe fn attention_resident_mode(", "unsafe fn ffn_resident("] {
             assert!(!body(executor, modeled).contains("PairTransportAdmission::VHA"), "{modeled}");

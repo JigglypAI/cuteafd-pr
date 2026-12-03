@@ -362,6 +362,12 @@ pub fn serving_prefill_limits(drafter: bool, sparks: usize) -> crate::serving_ca
     }
 }
 
+/// Only previously qualified layouts enable graphs by default. Other
+/// view/format modes within those layouts retain the shared envelope policy.
+pub fn default_decode_graphs(gpus: usize, sparks: usize, drafter: bool, draft_tp2: bool) -> bool {
+    (gpus == 1 && sparks == 2) || (gpus == 2 && sparks == 0 && (!drafter || draft_tp2))
+}
+
 /// Target executor support, independent of whether a particular checkpoint
 /// and physical per-rank budget can fit.
 pub fn serving_topology(gpus: usize, sparks: usize) -> bool {
@@ -396,10 +402,14 @@ impl FitRequest {
         ensure!(options.device_sampling, "ERNIE serving requires device token selection");
         let gpus = self.gpu_bytes.len();
         let sparks = self.spark_bytes.len();
+        ensure!(gpus != 2 || sparks == 0 || !options.decode_graphs,
+            "ERNIE mixed TP2 + Sparks requires DECODE_GRAPHS=off until mixed target graphs are qualified");
         ensure!(!self.draft_tp2 || (self.drafter && gpus == 2), "ERNIE split dSpark requires two target ranks");
         ensure!(matches!(gpus, 1 | 2) && sparks <= MAX_SPARKS,
             "ERNIE needs one or two coordinator RTX and at most {MAX_SPARKS} Sparks");
         ensure!(gpus != 1 || sparks > 0, "one RTX cannot hold all ERNIE routed experts; add Spark ranks or a second RTX");
+        ensure!(sparks == 0 || !matches!(self.onboard, Onboard::Layers(n) if n == cfg.routed_layers().len()),
+            "ERNIE all routed layers resident with requested Sparks; use SPARK_COUNT=0 or explicit RTX_EXPERT_LAYERS below {}", cfg.routed_layers().len());
         ensure!(sparks != 0 || !matches!(self.onboard, Onboard::Layers(n) if n != cfg.routed_layers().len()),
             "ERNIE TP2 requires all {} routed layers on RTX", cfg.routed_layers().len());
         ensure!(self.decode_rows > 0 && self.decode_rows <= 64, "ERNIE decode row capacity");
@@ -453,6 +463,8 @@ impl FitRequest {
         use crate::placement::graph_reserve::{GRAPH_CHUNK, GraphFamily, envelope_bytes, resolve_envelope, resolve_working_set};
         use crate::serving_capacity::ernie55_graphs;
         if self.graph_reserve.is_empty() { return Ok(()); }
+        ensure!(self.gpu_bytes.len() != 2 || self.spark_bytes.is_empty(),
+            "ERNIE mixed TP2 + Sparks requires DECODE_GRAPHS=off until mixed target graphs are qualified");
         let gpus = self.gpu_bytes.len();
         let layout = self.graph_layout(cfg, view);
         ensure!(self.graph_reserve.len() == gpus
@@ -992,8 +1004,9 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
                 auto_spark_onboarded(&remaining, workspace_bytes, link_bytes, resident.iter().cloned())?
             }
         };
-        if count != routed.len() {
-            // No remote layers means no SparkLink or worker ownership.
+        ensure!(count < routed.len(), "ERNIE TP2 fit has all routed layers resident; use SPARK_COUNT=0 or explicit RTX_EXPERT_LAYERS below {} to keep Sparks active", routed.len());
+        {
+            // A requested Spark topology must retain a remote producer; never silently change the prefill shape.
             let (local, remote) = routed.split_at(count);
             spark.working.rtx_layers.extend_from_slice(local);
             spark.working.spark_layers.extend_from_slice(remote);
@@ -1003,7 +1016,6 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         }
         count
     } else { routed.len() };
-    if onboarded == routed.len() { spark = None; }
     let mut resident_experts = Vec::new();
     if onboarded > 0 {
         for (gpu, device) in devices.iter_mut().enumerate() {

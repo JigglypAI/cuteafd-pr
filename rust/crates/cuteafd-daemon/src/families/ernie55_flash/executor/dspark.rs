@@ -16,6 +16,9 @@ pub(super) struct DraftLane<'a> {
 impl<'a> DraftLane<'a> {
     pub fn load(target: &RankExecutor<'_, 'a>, programs: &'a Programs<'a>, input: &PlanInput,
         package: &Path, admitted: &DraftRank, modules: super::super::experts::PreloadedExpertModules<'a>) -> Result<Self> {
+        ensure!((admitted.ranks == target.ranks && !admitted.whole_outer) ||
+            (target.ranks == 2 && target.rank == 0 && admitted.ranks == 1 && admitted.whole_outer),
+            "ERNIE draft ownership differs from target placement");
         let stream = target.stream.clone();
         let context = DraftContext::new(stream.clone(), target.rank, &admitted.context, &admitted.rings,
             admitted.write_descriptor_pinned)?;
