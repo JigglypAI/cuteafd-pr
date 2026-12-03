@@ -50,8 +50,10 @@ __global__ void moe_post(const B* routed, const B* shared, const B* residual,
     comb += row * C * C;
     #pragma unroll
     for (int j = 0; j < C; ++j) {
-        float y = __fmul_rn(post[j], x);
-        y = __fmaf_rn(comb[j], r0, y);
+        // The stock AOT contracts post*x into the rounded residual0
+        // product, not residual0 into the rounded post*x product.
+        float y = __fmul_rn(comb[j], r0);
+        y = __fmaf_rn(post[j], x, y);
         y = __fmaf_rn(comb[C + j], r1, y);
         y = __fmaf_rn(comb[2 * C + j], r2, y);
         y = __fmaf_rn(comb[3 * C + j], r3, y);
