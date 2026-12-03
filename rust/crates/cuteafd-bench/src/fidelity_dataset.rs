@@ -75,6 +75,12 @@ pub const ERNIE55_FLASH_MANIFEST_SHA256: &str = "f428474964b4f33bc25c879b97452dc
 pub const LFM3_REVISION: &str = "cd191c884b71b2804956a8ac31238dc059a3ea4c";
 pub const LFM3_CONFIG: &str = "lfm3-1.7b-v2_20261202_own-text-bf16-full";
 pub const LFM3_MANIFEST_SHA256: &str = "4bb17a61e7f05753f36024919eb995cf20fc6c569aa67582d7664345887a1e8c";
+pub const ERGO_REVISION: &str = "76bdd92f086c5a1ab1b740d5e28385eb681b2fed";
+pub const ERGO_CONFIG: &str = "ergo-bf16-v1_20261202_own-text";
+pub const ERGO_MANIFEST_SHA256: &str = "1683c7089de430a5d53afab5f52d6317698e92749b99369e4c5abeae161212cb";
+const ERGO_SET_SHA256: &str = "2f794ce3b1a3ecab2a9e72ac373bbb8d49283c5697b38e1b3d1180db49128a63";
+const ERGO_QUALIFICATION_SHA256: &str = "67e9fd2e023b62e8055d12be8feb0e52d5a00678c91aa40079fd83f2bab95a1f";
+const ERGO_ROOT: &str = "Amazon-FMR/Ergo-bf16";
 
 /// Sealed bench subset v1: agentic A at three context lengths, human code C,
 /// structured/tool D, plain E and the frozen context anchor. Never resample.
@@ -370,6 +376,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (HY4_FULL_REVISION, HY4_FULL_CONFIG) => Some(HY4_FULL_MANIFEST_SHA256),
         (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG) => Some(ERNIE55_FLASH_MANIFEST_SHA256),
         (LFM3_REVISION, LFM3_CONFIG) => Some(LFM3_MANIFEST_SHA256),
+        (ERGO_REVISION, ERGO_CONFIG) => Some(ERGO_MANIFEST_SHA256),
         (MIMO_PRO_MEDIA_REVISION, MIMO_PRO_MEDIA_CONFIG) => Some(MIMO_PRO_MEDIA_MANIFEST_SHA256),
         (GLM_REVISION, GLM_CONFIG) => Some("cc973cec8df82119ccd53367d014c73b271808a561f81d3629b06093de3b00e0"),
         (V4PRO_REVISION, V4PRO_CONFIG) => Some("7b4fd7b51670ff03fbfab6a21b72d999163ddee9bd3eec34c89f1d6c2f83488f"),
@@ -485,6 +492,12 @@ fn floats(bytes: &[u8]) -> Vec<f64> {
 }
 
 pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
+    // Ergo's independent-window proof is qualified for the sealed publication
+    // only; even local callers must use its exact immutable manifest.
+    if is_ergo_reference(manifest) {
+        let pinned: Value = serde_json::from_slice(&checked(root, "manifest.json", ERGO_MANIFEST_SHA256)?)?;
+        ensure!(&pinned == manifest, "Ergo pinned manifest identity differs");
+    }
     ensure!(manifest["schema"] == "cuteafd.fidelity.dataset/1" && manifest["top_k"] == 1024
         && manifest["kind"] == "reference-top1024-plus-tail", "unsupported dataset format");
     let panel: Value = serde_json::from_slice(&checked(root, "windows.json", manifest["windows_sha256"].as_str().context("windows hash")?)?)?;
@@ -516,6 +529,13 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
             ensure!(proof["tokens"] == json!(window.tokens.len())
                 && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?),
                 "LFM3 official-full token proof differs: {}", window.id);
+        }
+        if is_ergo_reference(manifest) {
+            let proof = &qualification["independent_windows"]["windows"][window.id.as_str()];
+            ensure!(proof["tokens"] == json!(window.tokens.len())
+                && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?)
+                && proof["query_heads_per_call"] == json!(if window.tokens.len() <= 8448 { 64 } else { 8 }),
+                "Ergo independent-window token or attention geometry differs: {}", window.id);
         }
         let bytes = checked(root, entry["path"].as_str().context("tensor path")?, entry["sha256"].as_str().context("tensor hash")?)?;
         ensure!(entry["bytes"].as_u64() == Some(bytes.len() as u64), "tensor byte length differs");
@@ -810,9 +830,63 @@ fn lfm3_official_full_qualification(qualification: &Value, manifest: &Value) -> 
     Ok(())
 }
 
+fn is_ergo_reference(manifest: &Value) -> bool {
+    manifest["family"] == "ergo" || manifest["checkpoint"] == ERGO_ROOT
+        || manifest["root_checkpoint"]["id"] == ERGO_ROOT || manifest["config"] == ERGO_CONFIG
+}
+
+/// Admit the exact publication whose independent windows were qualified by
+/// the native head-group and independent full-vocabulary head checks. The
+/// pinned manifest binds the qualification, tokens and every tensor file.
+fn ergo_independent_qualification(qualification: &Value, manifest: &Value) -> Result<()> {
+    let proof = &qualification["independent_windows"];
+    let validation = &qualification["reference_validation"];
+    let provenance = &qualification["reference_provenance"];
+    ensure!(manifest["family"] == "ergo" && manifest["checkpoint"] == ERGO_ROOT
+        && manifest["root_checkpoint"] == json!({"id":ERGO_ROOT,"revision":"f47e685ec4b5095a0880e05cc514a4026859f9ed"})
+        && manifest["config"] == ERGO_CONFIG && manifest["set_sha256"] == ERGO_SET_SHA256
+        && manifest["qualification_sha256"] == ERGO_QUALIFICATION_SHA256
+        && manifest["vocab"] == 262144 && manifest["reference_sha256"] == "4ce927e41bdbfa7ce06f082380ff666995f76c78f5c523e6c2efbc39684f3731"
+        && qualification["kind"] == "reference" && qualification["schema"] == "cuteafd.fidelity.qualification/1"
+        && qualification["engine_parity"] == false && qualification["geometry"] == "independent-windows"
+        && qualification.get("prefix_qualification").is_none() && qualification.get("official_full").is_none()
+        && qualification["scored_tokens"] == 32768 && qualification["scored_tokens_gen"] == 21695
+        && validation["passed"] == true && validation["engine_parity"] == false
+        && validation["set_sha256"] == ERGO_SET_SHA256 && validation["scored_tokens"] == 32768
+        && validation["full_seal_sha256"] == "e9dfbd937b503b2de53afcebc5cdc35fd31704a88b808017b7e257eb298813b4"
+        && validation["golden_seal_sha256"] == "031eddc530ff3939cab4c6c3035e7090a2ed561850f278019c11f46893b4a330",
+        "invalid pinned Ergo reference identity or validation");
+    ensure!(proof["schema"] == "cuteafd.ergo.independent-windows/1"
+        && proof["completed_layers"] == 64 && proof["set_sha256"] == ERGO_SET_SHA256
+        && proof["cross_shape_prefix_invariance"] == false && proof["cross_window_state_reuse"] == false
+        && proof["native_full_length_head"] == true
+        && proof["snapshot_identity"] == provenance["snapshot_identity"]
+        && provenance["snapshot_identity"]["checkpoint"] == ERGO_ROOT
+        && provenance["snapshot_identity"]["snapshot_revision"] == manifest["root_checkpoint"]["revision"]
+        && proof["attention_qualification"]["cpu_smoke"] == false
+        && proof["attention_qualification"]["capability"] == json!([12,1])
+        && proof["attention_qualification"]["evidence"].as_array().is_some_and(|a| a.len() == 6)
+        && proof["attention_qualification"]["source_pin"] == provenance["source_pin"]
+        && proof["official_anchor"]["original_hidden_sha256"] == proof["official_anchor"]["actual_hidden_sha256"]
+        && proof["official_anchor"]["recomputed_logits_sha256"] == proof["official_anchor"]["actual_logits_sha256"]
+        && proof["official_anchor"]["head_rows"] == 512,
+        "invalid Ergo independent-window qualification");
+    let windows = proof["windows"].as_object().context("Ergo independent-window proof")?;
+    let files = manifest["files"].as_array().context("Ergo tensor files")?;
+    let ids: Option<std::collections::BTreeSet<_>> = files.iter().map(|f| f["window"].as_str()).collect();
+    ensure!(files.len() == 64 && windows.len() == files.len()
+        && ids.is_some_and(|ids| ids.len() == files.len() && ids.iter().all(|id| windows.contains_key(*id))),
+        "incomplete Ergo independent-window coverage");
+    Ok(())
+}
+
 fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'static str> {
     ensure!(qualification["set_sha256"] == manifest["set_sha256"] && qualification["qualifies"] == true,
         "unqualified or mismatched dataset set");
+    if is_ergo_reference(manifest) {
+        ergo_independent_qualification(qualification, manifest)?;
+        return Ok("reference");
+    }
     // This family has only the new official-full reference contract. Refuse
     // the legacy reference_only spelling and paired/null kinds, rather than
     // allowing a second path to skip its per-window token proof.
@@ -1969,6 +2043,31 @@ mod tests {
             let (_, _, identity) = download(&ureq::Agent::new(), cache.path(), "owner/repo", &revision, config).unwrap();
             assert_eq!(identity["qualification"], expected);
         }
+    }
+
+    #[test]
+    #[ignore = "requires locally staged sealed Ergo independent-window reference"]
+    fn prepared_ergo_independent_windows() {
+        let root = PathBuf::from(std::env::var_os("CUTEAFD_ERGO_REFERENCE_CONFIG").unwrap());
+        let manifest: Value = serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
+        assert_eq!(pinned_manifest_sha256(REPOSITORY, ERGO_REVISION, ERGO_CONFIG), Some(ERGO_MANIFEST_SHA256));
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        let reference = load(&root, &manifest).unwrap();
+        assert_eq!(reference.windows.len(), 64);
+        assert_eq!(reference.windows.iter().map(|w| w.positions.len()).sum::<usize>(), 32768);
+        for key in ["cross_shape_prefix_invariance", "cross_window_state_reuse", "completed_layers", "native_full_length_head"] {
+            let mut bad = qualification.clone();
+            bad["independent_windows"][key] = Value::Null;
+            assert!(qualification_label(&bad, &manifest).is_err(), "{key}");
+        }
+        let mut paired = qualification.clone();
+        paired["kind"] = json!("paired");
+        assert!(qualification_label(&paired, &manifest).is_err());
+        let mut renamed = manifest.clone();
+        renamed["family"] = json!("other");
+        assert!(qualification_label(&qualification, &renamed).is_err());
+        assert!(load(&root, &renamed).is_err());
     }
 
     #[test]

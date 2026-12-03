@@ -62,7 +62,7 @@ def verify_raw_prefix(golden, manifest, identity, proof):
 def validate_reference_only(root, *, seal=False):
     """Validate an oracle dataset without implying engine parity or calibration."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'python/reference'))
-    from fidelity_windows import load_set, validate_reference, canonical, validate_text_source
+    from fidelity_windows import load_set, validated_text_geometry, canonical, validate_text_source
     root = root.resolve()
     golden = root / 'golden'
     manifest = load_set(golden / 'windows.json')
@@ -78,12 +78,20 @@ def validate_reference_only(root, *, seal=False):
         if key in manifest['generation_arm']})
     if any(identity.get(key) != value for key, value in snapshot.items()):
         raise ValueError('golden snapshot identity mismatch')
-    validate_reference(meta, manifest)
-    if meta.get('geometry') == 'official-full':
-        proof_key = 'official_full'
-    else:
-        proof_key = 'prefix_qualification'
-        verify_raw_prefix(golden, manifest, identity, meta[proof_key])
+    _, geometry = validated_text_geometry(meta, manifest)
+    if "independent_windows" in geometry:
+        evidence = geometry["independent_windows"]
+        for name, key in (("attention-qualification.json", "attention_qualification"),
+                          ("official-anchor.json", "official_anchor")):
+            if json.loads((golden / name).read_bytes()) != evidence[key]:
+                raise ValueError("raw independent-window evidence differs")
+        for name, field, width in (("original-hidden", "original_hidden", 8192), ("actual-hidden", "actual_hidden", 8192),
+                                   ("recomputed-logits", "recomputed_logits", 262144), ("actual-logits", "actual_logits", 262144)):
+            blob = golden / "native-anchor" / (name + ".bin")
+            if blob.stat().st_size != 512 * width * 4 or digest(blob) != evidence["official_anchor"][field + "_sha256"]:
+                raise ValueError("raw independent-window anchor differs")
+    elif "prefix_qualification" in geometry:
+        verify_raw_prefix(golden, manifest, identity, geometry["prefix_qualification"])
     if meta.get('mtp') is not False or meta.get('use_cache') is not False or meta.get('attention') != 'eager':
         raise ValueError('reference execution policy differs')
     entries = {w['id']: w for w in meta['windows']}
@@ -100,7 +108,7 @@ def validate_reference_only(root, *, seal=False):
             raise ValueError('converted reference identity mismatch')
     if (compact.get('quick_windows') != manifest['quick_windows']
             or compact.get('source', {}).get('snapshot_identity') != identity
-            or compact.get('source', {}).get(proof_key) != meta[proof_key]
+            or any(compact.get('source', {}).get(k) != v for k, v in geometry.items())
             or compact.get('source', {}).get('geometry', 'tiled') != meta.get('geometry', 'tiled')):
         raise ValueError('compact reference provenance mismatch')
     row_entries = {w['id']: w for w in rows['windows']}

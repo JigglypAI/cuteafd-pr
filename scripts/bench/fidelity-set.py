@@ -28,7 +28,7 @@ from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_generation import token_ids
 
 FAMILIES = ("deepseek_v41", "mimo_v2", "qwen4", "qwen3_5", "glm5_flash", "deepseek_v4", "glm5", "step5", "kimi_k3", "kimi_k31",
-            "muse_spark", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3")
+            "muse_spark", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "lfm3", "ergo")
 REPO_FILES = ["rust/crates/cuteafd-api/src/openai/probe.rs", "scripts/bench/bench-agentic-session.py",
               "python/reference/families/deepseek_v41/golden.py", "rust/crates/cuteafd-bench/src/client.rs",
               "scripts/bench/make-fidelity-reference.py", "rust/crates/cuteafd-bench/src/reference.rs",
@@ -1144,7 +1144,11 @@ def main(argv=None):
             if a.backend == "api":
                 if not all((a.api_base, a.api_model, a.api_key_file)):
                     p.error("API backend requires --api-base, --api-model and --api-key-file")
-                probe = APIClient(renderer, a.response_cache, checkpoint=a.checkpoint, family=a.family,
+                client_class = APIClient
+                if a.family == "ergo":
+                    from families.ergo.text import MorphTextClient
+                    client_class = MorphTextClient
+                probe = client_class(renderer, a.response_cache, checkpoint=a.checkpoint, family=a.family,
                     base=a.api_base, model=a.api_model, key_file=a.api_key_file, timeout=a.timeout,
                     extra_body=json.loads(a.api_options.read_text()) if a.api_options else None, identity=identity,
                     wire_order=a.api_wire_order)

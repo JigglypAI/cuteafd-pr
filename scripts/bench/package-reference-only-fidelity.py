@@ -307,6 +307,7 @@ ROOT_PRECISIONS = [
     (lambda: KIMI_K31_F32_ROOT, KIMI_F32_PRECISION),
     (lambda: V41_ROOT, V41_PRECISION),
     (lambda: golden_root('muse_spark'), 'BF16 checkpoint (F32 computation)'),
+    (lambda: golden_root('ergo'), 'BF16 checkpoint (native mixed BF16/F32 computation)'),
     (hy4_root, 'BF16 checkpoint (F32 computation; native Engram FP8 round-trip)'),
     (hy4_full_root, 'BF16 checkpoint (F32 computation)'),
     (ernie55_flash_root, 'BF16 checkpoint (F32 computation)'),
@@ -369,6 +370,18 @@ def validate_runtime_platform(runtime):
         raise ValueError('invalid reference runtime identity')
     validate_public_metadata(runtime)
     return copy.deepcopy(runtime)
+
+
+def sealed_runtime(source, inventory):
+    # finish_golden writes identical runtime metadata beside and inside golden/.
+    # A private conversion may transfer just the sealed golden/ tree.
+    names = [name for name in ('platform.json', 'golden/platform.json') if name in inventory]
+    if not names or len({inventory[name]['sha256'] for name in names}) != 1:
+        raise ValueError('missing or inconsistent sealed runtime provenance')
+    for name in names:
+        if digest(contained(source, name)) != inventory[name]['sha256']:
+            raise ValueError('sealed runtime provenance differs')
+    return validate_runtime_platform(json.loads(contained(source, names[0]).read_bytes()))
 
 
 def public_panel(panel):
@@ -459,6 +472,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             and meta['mtp'] is False and meta['use_cache'] is False and meta['attention'] == 'eager'):
         raise ValueError('unsealed or mismatched oracle evidence')
     inventory = {e['path']: e for e in seal['files']}
+    runtime = sealed_runtime(source, inventory)
     for name in ('golden/meta.json', 'golden/windows.json', 'full/rows.json'):
         if digest(source / name) != inventory[name]['sha256']:
             raise ValueError('sealed metadata differs')
@@ -476,16 +490,29 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                 or validate_reference(meta, panel) != rows['vocab'] or rows['vocab'] != 128000):
             raise ValueError('invalid LFM3 official-full reference identity')
         validate_source_pins(meta['source_pin'], SOURCE_HASHES)
-        proof_key = 'official_full'
+        geometry_evidence = {"official_full": meta["official_full"]}
+        qualification_scope = "official full-sequence reference logits and storage"
+        geometry_note = ("All 64 official full-sequence forward windows completed every layer and full-length head. "
+                         "No fixed-tile prefix invariance or engine parity is claimed.\n")
+    elif meta.get("geometry") == "independent-windows" or "independent_windows" in meta:
+        from fidelity_windows import validated_text_geometry
+        _, geometry_evidence = validated_text_geometry(meta, panel)
+        qualification_scope = "reference logits, storage and independent native-window arithmetic"
+        geometry_note = ("Each window was scored independently with the checkpoint's native router, expert matrices "
+                         "and full-length vocabulary head. Long windows use qualified GQA head groups. "
+                         "Cross-window prefix equivalence is unqualified.\n")
+        validate_source_pins(meta['source_pin'], expected_source_pins)
     else:
-        proof_key = 'prefix_qualification'
-        proof = meta[proof_key]
+        proof = meta['prefix_qualification']
         if (proof.get('passed') is not True or proof.get('finite') is not True or proof.get('rows') != 512
                 or proof.get('different_rows') != [] or proof.get('argmax_disagreements') != 0
                 or proof.get('lengths') != [576, 640] or proof.get('score_from') != 64
                 or proof.get('fixed_rows') != 128 or proof.get('set_sha256') != set_id
                 or proof.get('snapshot_identity') != meta['snapshot_identity']):
             raise ValueError('invalid reference prefix qualification')
+        geometry_evidence = {"prefix_qualification": proof}
+        qualification_scope = "reference logits, storage and prefix invariance"
+        geometry_note = "The 576/640-token prefix probes have 512 byte-identical common F32 rows and zero argmax disagreements.\n"
         validate_source_pins(meta['source_pin'], expected_source_pins)
     if meta['source_pin'].get('checkpoint', meta['checkpoint']) != meta['checkpoint']:
         raise ValueError('source pin checkpoint differs')
@@ -531,10 +558,7 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                           sha256=digest(target), shape=[512, 1024], source_full_sha256=entry['sha256']))
         print(f'packaged {config}/{wid}', flush=True)
     provenance = reference_provenance(meta, panel)
-    if digest(source / 'platform.json') != inventory['platform.json']['sha256']:
-        raise ValueError('sealed runtime provenance differs')
-    runtime = read('platform.json')
-    provenance['runtime'] = validate_runtime_platform(runtime)
+    provenance['runtime'] = runtime
     equivalence = identity_note(identity, set_id) if identity else None
     if equivalence:
         provenance['equivalent_set'] = equivalence
@@ -553,12 +577,10 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     provider_provenance = load_text_source_provenance(text_source_provenance) if text_source_provenance else None
     qualification = dict(schema='cuteafd.fidelity.qualification/1', kind='reference', qualifies=True,
                          **role_metrics, standard_generated_rows=generated_rows,
-                         engine_parity=False, qualification_scope=('official full-sequence reference logits and storage'
-                             if official_full else 'reference logits, storage and prefix invariance'),
+                         engine_parity=False, qualification_scope=qualification_scope,
                          set_sha256=set_id, nll=meta['nll'], scored_tokens=meta['scored_tokens'],
-                         reference_validation=validation,
+                         **geometry_evidence, reference_validation=validation,
                          reference_provenance=provenance, panel_caveat=caveat)
-    qualification[proof_key] = meta[proof_key]
     if provider_provenance is not None:
         qualification['text_source_provenance'] = provider_provenance
     validate_public_metadata(qualification)
@@ -597,15 +619,12 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             f'Official {precision}: `{snapshot["checkpoint"]}` at `{snapshot["snapshot_revision"]}`.\n'
             f'{text_description}'
             f'{panel_description}'
-            'The bench quick subset is legacy,a00,a04,a08,a20,c00,d00,e00 (4,096 rows).\n\n'
+            f'The bench quick subset is {",".join(panel["quick_windows"])} ({512 * len(panel["quick_windows"]):,} rows).\n\n'
             '## Qualification\n\n'
             f'{meta["scored_tokens"]:,} scored positions; reference NLL {meta["nll"]:.15f} nat/token.\n'
             f'{reference_role_note(role_metrics, provider_limitation=provider_limitation)}'
             f'{standard_generated_note(generated_rows)}'
-            + ('All 64 official full-sequence forward windows completed every layer and full-length head. '
-               'No fixed-tile prefix invariance or engine parity is claimed.\n' if official_full else
-               'The 576/640-token prefix probes have 512 byte-identical common F32 rows and zero argmax disagreements.\n')
-            +
+            f'{geometry_note}'
             f'{arithmetic_note(meta, arithmetic)}\n'
             f'{official_forward_note(meta)}'
             f'{launch_note}'

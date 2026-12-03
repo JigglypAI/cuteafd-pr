@@ -206,6 +206,10 @@ def reference_geometry(a, family, manifest):
         topk = getattr(family.config, "index_topk", None)
         geometry = ("official-full" if topk is not None and any(
             w.get("media") and window_tokens(w) > topk for w in manifest["windows"]) else "tiled")
+    if geometry == "independent-windows" and family.name == "ergo":
+        if getattr(a, "prefix_only", False) or getattr(a, "_prefix_probe", False):
+            raise ValueError("independent windows do not use tiled qualification")
+        return geometry
     if geometry not in ("tiled", "official-full"):
         raise ValueError("unsupported reference geometry")
     if geometry == "official-full" and (getattr(a, "prefix_only", False) or getattr(a, "_prefix_probe", False)):
@@ -297,6 +301,10 @@ def run(a, family, *, extras_root=None, media_adapter=None):
     if media_present:
         media_adapter.validate_spans(manifest, a.snapshot)
     snapshot = verify_snapshot(manifest, a.snapshot)
+    independent = None
+    if geometry == "independent-windows":
+        from families.ergo.window_reference import IndependentWindows, independent_geometry
+        independent = IndependentWindows(a, family, manifest, snapshot)
     # Header-only preflight for every layer already downloaded; the rest are
     # checked right after their shards complete, before any of their bytes load.
     present = [i for i in range(family.layers) if not pending_shards(family, i)]
@@ -307,7 +315,7 @@ def run(a, family, *, extras_root=None, media_adapter=None):
     if media_present:
         pins = {**pins, "media": media_adapter.provenance(a, manifest)}
     marker = a.out / "qualified-gate.json"
-    if official_full or pilot_layers is not None:
+    if official_full or independent or pilot_layers is not None:
         proof = None
     elif not checking and marker.exists():
         # Resume: the prefix proof and official arm already passed for this exact binding.
@@ -331,6 +339,8 @@ def run(a, family, *, extras_root=None, media_adapter=None):
         print("prefix qualification only; no full panel", flush=True)
         return proof
     windows = copy.deepcopy(manifest["windows"])
+    if independent:
+        windows.append(independent.anchor)
     if checking:
         # Independent unmodified-geometry arm on a short official window.
         source = copy.deepcopy(windows[0])
@@ -346,7 +356,8 @@ def run(a, family, *, extras_root=None, media_adapter=None):
                "compute_capability": list(torch.cuda.get_device_capability()) if DEVICE == "cuda" else [],
                "image_sha256": os.environ.get("CUTEAFD_REFERENCE_IMAGE_SHA256", ""),
                "arithmetic": arithmetic, "state_dtype": "float32",
-               **({"geometry": geometry} if official_full else {}),
+               **({"geometry": geometry} if official_full or independent else {}),
+               **(independent.bindings if independent else {}),
                "state_bytes_per_layer": sum(family.state_bytes(window_tokens(w)) for w in windows),
                "windows": {w["id"]: hashlib.sha256(canonical(w["tokens"])).hexdigest() for w in windows}}
     state = LayerState(state_root, binding)
@@ -377,7 +388,9 @@ def run(a, family, *, extras_root=None, media_adapter=None):
             if DEVICE == "cuda":
                 tokens = max(window_tokens(w) for w in windows)
                 work = family.work_bytes(tokens)
-                if official_full:
+                if independent:
+                    work = max(independent.work_bytes(family, window_tokens(w)) for w in windows)
+                elif official_full:
                     # Conservative live bound: eager attention and DSA score buffers.
                     heads = family.config.num_attention_heads
                     index_heads = getattr(family.config, "index_n_heads", 0)
@@ -394,6 +407,8 @@ def run(a, family, *, extras_root=None, media_adapter=None):
                 hidden = values.pop("hidden")
                 official = official_full or wid == "official_short"
                 context = family.official_geometry() if official else family.geometry()
+                if independent:
+                    context = independent_geometry(family.vendor, window_tokens(window))
                 with context, family.observe(module, index) as observed:
                     hidden, carry, reuse = family.forward(module, index, hidden, values)
                 state.save(pending, wid, {"hidden": hidden, **carry}, reuse=reuse)
@@ -442,9 +457,13 @@ def run(a, family, *, extras_root=None, media_adapter=None):
         for window in windows:
             wid = window["id"]
             hidden = state.load(wid)["hidden"]
+            if independent and wid == independent.anchor_id:
+                native_anchor = independent.compare_anchor(family, hidden, state, a.out / "native-anchor")
+                del hidden
+                continue
             start = window["score_from"]
             selected = hidden[0, start - 1:len(window["tokens"]) - 1]
-            if official_full:
+            if official_full or independent:
                 full_logits = family.official_final(hidden[0]).float().cpu().numpy()
                 logits = full_logits[start - 1:len(window["tokens"]) - 1].copy()
                 if equality is not None:
@@ -470,7 +489,7 @@ def run(a, family, *, extras_root=None, media_adapter=None):
                 total_rows += entry["scored_tokens"]
             del hidden, selected, logits
         family.release_final()
-    if official_full:
+    if official_full or independent:
         comparison = None
     elif checking:
         comparison = official_check(a.out, short_logits, state.latest["checks"])
@@ -489,7 +508,12 @@ def run(a, family, *, extras_root=None, media_adapter=None):
             "tokens_sha256": hashlib.sha256(canonical(w["tokens"])).hexdigest()} for w in windows}}}
         if official_full else {"prefix_qualification": proof, "fixed_rows": 128, "official_forward": comparison})
     golden_meta = family.golden_meta()
-    if official_full:
+    if independent:
+        geometry_meta = {"geometry":geometry, "independent_windows":independent.proof(state.latest["layer"] + 1, native_anchor)}
+        atomic_json(a.out / "attention-qualification.json", independent.receipt)
+        atomic_json(a.out / "official-anchor.json", native_anchor)
+        golden_meta["reference"] = "Independent checkpoint-native BF16 windows with full-length router, expert and vocabulary-head arithmetic"
+    elif official_full:
         golden_meta["reference"] = "official-full: unchanged official decoder layers and full-length head; layer-streamed weights"
         golden_meta["root_arithmetic"] = {**golden_meta["root_arithmetic"], "geometry": "official-full",
             "arithmetic": arithmetic, "tiling": False}
@@ -591,7 +615,7 @@ def official_check(out, logits, per_layer):
               "top1": top1, "kl": kl, "relative_logit_l2": relative,
               "max_abs_logit_difference": float(np.abs(native - adapted).max()),
               "comparison": "independent streams: official eager attention, official linears, official indexer "
-                            "versus fixed-M128 linears and 128-row causal tiles; same exact checkpoint weights, F32",
+                            "versus fixed-M128 linears and 128-row causal tiles; same checkpoint weights and family arithmetic",
               "passed": top1 >= .99 and kl <= 1e-4 and relative <= .01,
               "limits": {"top1_min": .99, "kl_max": 1e-4, "relative_logit_l2_max": .01},
               "layers": per_layer}

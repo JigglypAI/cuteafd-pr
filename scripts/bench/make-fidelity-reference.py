@@ -20,7 +20,7 @@ import numpy as np
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "python/reference"))
-from fidelity_windows import canonical, load_set, validate_qualification, validate_reference
+from fidelity_windows import canonical, load_set, validated_text_geometry
 
 
 def tail_log_mass(logp, order):
@@ -36,7 +36,7 @@ def convert_windows(args) -> None:
     if (meta.get("set_sha256") != manifest["set_sha256"] or meta.get("checkpoint") != manifest["checkpoint"]
             or meta.get("family") != manifest["family"]):
         raise ValueError("golden/set checkpoint or set hash mismatch")
-    qualified_vocab = validate_reference(meta, manifest)
+    qualified_vocab, geometry = validated_text_geometry(meta, manifest)
     entries = {entry["id"]: entry for entry in meta["windows"]}
     if len(entries) != len(meta["windows"]) or set(entries) != {w["id"] for w in manifest["windows"]}:
         raise ValueError("golden must contain exactly the set's windows")
@@ -106,8 +106,7 @@ def convert_windows(args) -> None:
         "source": {"golden": args.golden.name, "snapshot": meta.get("snapshot"),
                    "reference": meta.get("reference"), "experts_snapshot": meta.get("experts_snapshot"),
                    "snapshot_identity": meta.get("snapshot_identity"),
-                   **({"geometry": "official-full", "official_full": meta["official_full"]}
-                      if meta.get("geometry") == "official-full" else {"prefix_qualification": meta["prefix_qualification"]})},
+                   **geometry},
         "expect": {"kl_max": args.kl_max if args.kl_max is not None else 0.06,
                    "top1_min": args.top1_min if args.top1_min is not None else 0.90},
         "quick_windows": manifest["quick_windows"], "windows": windows}
@@ -164,7 +163,7 @@ def main() -> None:
         if (meta.get("set_sha256") != manifest["set_sha256"] or meta.get("checkpoint") != manifest["checkpoint"]
                 or meta.get("family") != manifest["family"]):
             raise ValueError("golden/set checkpoint or set hash mismatch")
-        validate_qualification(meta.get("prefix_qualification"), manifest, meta.get("snapshot_identity"))
+        qualified_vocab, geometry = validated_text_geometry(meta, manifest)
         windows = [w for w in manifest["windows"] if w["id"] == args.legacy_window]
         entries = [w for w in meta["windows"] if w["id"] == args.legacy_window]
         if len(windows) != 1 or len(entries) != 1:
@@ -181,7 +180,7 @@ def main() -> None:
         if tokens.tolist() != window["tokens"]:
             raise ValueError("golden tokens differ from the pinned set")
         vocab = entry["vocab"]
-        if vocab != meta["prefix_qualification"]["vocab"]:
+        if vocab != qualified_vocab:
             raise ValueError("prefix qualification vocabulary differs from golden")
         logits = np.memmap(folder / "logits.bin", dtype="<f4", mode="r")
         if logits.size != len(positions) * vocab:
@@ -252,7 +251,7 @@ def main() -> None:
     }
     if args.legacy_window:
         reference["source"].update(window=args.legacy_window, set_sha256=manifest["set_sha256"],
-            snapshot_identity=meta["snapshot_identity"], prefix_qualification=meta["prefix_qualification"])
+            snapshot_identity=meta["snapshot_identity"], **geometry)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(reference, separators=(",", ":")) + "\n")
     print(f"{args.out}: {end - args.start} positions, top-{args.top_k}, ref NLL {reference['nll']:.4f}, "

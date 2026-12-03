@@ -248,6 +248,21 @@ def test_public_text_keeps_credentials_keys_and_personal_data_blocked(text):
         validate_public_text(text, scored_text=True)
 
 
+def test_scored_source_can_read_a_key_from_a_file():
+    from fidelity_windows import validate_public_text
+    statement = "api_key = args.api_key_file.read_text().strip()"
+    validate_public_text(statement, scored_text=True)
+    with pytest.raises(ValueError, match="publication blocker"):
+        validate_public_text(statement)
+    for text in (statement + "; password=" + "a" * 24,
+                 statement + ' or "' + "a" * 24 + '"',
+                 "api_key=" + "a" * 24 + ".read_text()",
+                 'api_key="args.api_key_file.read_text()"',
+                 "api_key=args.api_key_file.read_text", "api_key=" + "hf_" + "a" * 24 + ".read_text()"):
+        with pytest.raises(ValueError, match="publication blocker"):
+            validate_public_text(text, scored_text=True)
+
+
 def test_dataset_finalizer_requires_reference_not_engine_evidence(tmp_path):
     command = [sys.executable, str(ROOT / "scripts/bench/finalize-fidelity-dataset.py")]
     for name in ("source", "out", "tokenizer", "license"):

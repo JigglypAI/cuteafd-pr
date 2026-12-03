@@ -24,12 +24,16 @@ MAX_TOKENS = 16384
 
 def validate_public_text(text: str, *, scored_text: bool = False) -> None:
     """Reject publication blockers without changing text or blocking public fabric names."""
+    # An unquoted Path.read_text() in scored source code refers to an external
+    # file. Check the remainder normally, including literals later on the line.
+    path_read = (r"(?![a-z_]\w*(?:\.[a-z_]\w*)*\.[a-z_]\w*_file"
+                 r"\.read_text\(\)(?:\.strip\(\))?[ \t]*\r?$)" if scored_text else "")
     credentials = re.compile(
         r"\bhf_[A-Za-z0-9]{20,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b"
         r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bsk-[A-Za-z0-9_-]{20,}\b"
         r"|-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|OPENSSH PRIVATE KEY)-----"
         r"|\b(?:api[_-]?key|access[_-]?token|authorization|password|secret)"
-        r"\s*[=:]\s*[\"']?[A-Za-z0-9_+/.-]{20,}", re.I)
+        r"\s*[=:]\s*" + path_read + r"[\"']?[A-Za-z0-9_+/.-]{20,}", re.I | re.M)
     if credentials.search(text):
         raise ValueError("credential or private-key publication blocker")
     if re.search(r"\b(?:tj|tpurtell)\b", text, re.I):
@@ -565,6 +569,18 @@ def validate_reference(meta: dict, manifest: dict) -> int:
     if len(vocabularies) != 1 or not all(type(v) is int and v > 0 for v in vocabularies):
         raise ValueError("official-full vocabulary differs")
     return vocabularies.pop()
+
+
+def validated_text_geometry(meta, manifest):
+    """Bind standard text rows to their actual reference arithmetic and evidence."""
+    if meta.get("geometry") == "independent-windows" or "independent_windows" in meta:
+        from families.ergo.window_proof import validate_reference as validate_ergo_windows
+        vocab = validate_ergo_windows(meta, manifest)
+        return vocab, {"geometry": "independent-windows", "independent_windows": meta["independent_windows"]}
+    vocab = validate_reference(meta, manifest)
+    if meta.get("geometry") == "official-full":
+        return vocab, {"geometry": "official-full", "official_full": meta["official_full"]}
+    return vocab, {"prefix_qualification": meta["prefix_qualification"]}
 
 
 def scored_logits_nll(logits: np.ndarray, tokens, positions, *, chunk_rows: int = 32) -> dict:

@@ -76,6 +76,14 @@ def test_golden_runtime_producer_passes_packager_validator(tmp_path, monkeypatch
     finish_golden(out, dict(set_sha256='test', family='test', checkpoint='test'), [])
     assert packager.validate_runtime_platform(json.loads((tmp_path / 'platform.json').read_text())) == runtime
     assert (out / 'platform.json').read_bytes() == (tmp_path / 'platform.json').read_bytes()
+    sealed = {name: {'sha256': packager.digest(tmp_path / name)} for name in ('platform.json', 'golden/platform.json')}
+    assert packager.sealed_runtime(tmp_path, sealed) == runtime
+    (tmp_path / 'platform.json').unlink()
+    only_golden = {'golden/platform.json': sealed['golden/platform.json']}
+    assert packager.sealed_runtime(tmp_path, only_golden) == runtime
+    (out / 'platform.json').write_bytes(b'{}')
+    with pytest.raises(ValueError, match='sealed runtime provenance'):
+        packager.sealed_runtime(tmp_path, only_golden)
     with pytest.raises(ValueError, match='schema'):
         packager.validate_runtime_platform({**runtime, 'tokenizers_wheel_sha256': 'c' * 64})
     (tmp_path / 'tokenizers/fake.so').write_bytes(b'tampered')
