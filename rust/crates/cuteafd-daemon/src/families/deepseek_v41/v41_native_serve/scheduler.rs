@@ -280,6 +280,11 @@ fn serving_stats<C: cuteafd_engine::media::EncoderClient>(prefixes: &PrefixCache
         // L2 rows read from the local table). All zero with CUTEAFD_ENGRAM_RDMA off.
         "engram": cuteafd_loader::engram_counters_snapshot(),
     });
+    // Exported only while nonzero, so the stats schema is
+    // unchanged with `ENGRAM_POST_INFLIGHT` off.
+    let mut stats = stats;
+    let posts_inflight = crate::shared::spark_waves::ENGRAM_POSTS_INFLIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    if posts_inflight > 0 { stats["engram_posts_inflight"] = posts_inflight.into(); }
     stats
 }
 

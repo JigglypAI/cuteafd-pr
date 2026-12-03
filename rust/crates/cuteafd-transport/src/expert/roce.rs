@@ -66,6 +66,10 @@ pub struct SparkExperts {
     /// `clients` keep their GPU landing, so enabling Engram RDMA no longer
     /// strips GPUDirect from every MoE link.
     engram_clients: Option<LocalTp4Client>,
+    /// `ENGRAM_POST_INFLIGHT`: a fetch may be posted while
+    /// MoE waves are in flight, on the dedicated Engram session set only
+    /// ([`engram_wave_gate`]). Off: fetches wait for the wave boundary.
+    engram_post_inflight: bool,
     executors: Vec<u64>,
     capacity: u32,
     max_frame_bytes: usize,
@@ -156,6 +160,7 @@ impl SparkExperts {
         Ok(Self {
             clients,
             engram_clients: None,
+            engram_post_inflight: false,
             executors: executors.to_vec(),
             capacity,
             max_frame_bytes: config.max_frame_bytes,
@@ -293,13 +298,20 @@ impl SparkExperts {
     /// host-landing session with a free reply slot); also reaps stale fetch
     /// entries (`LocalTp4Client::reap_engram`).
     pub fn engram_rank_free(&mut self, rank: usize) -> bool {
-        self.open_waves.is_empty() && self.engram().engram_rank_free(rank)
+        self.engram_gate_open() && self.engram().engram_rank_free(rank)
+    }
+    /// Allow (or stop allowing) fetch posts while MoE waves
+    /// are in flight. It only ever takes effect with the dedicated Engram
+    /// session set ([`Self::has_engram_host_landing`]).
+    pub fn set_engram_post_inflight(&mut self, on: bool) { self.engram_post_inflight = on; }
+    fn engram_gate_open(&self) -> bool {
+        engram_wave_gate(self.open_waves.is_empty(), self.engram_post_inflight, self.engram_clients.is_some())
     }
 
     /// The reply-ring slots `rank` has free for a
     /// drain batch (0 with a wave in flight).
     pub fn engram_rank_slots(&mut self, rank: usize) -> usize {
-        if !self.open_waves.is_empty() { return 0; }
+        if !self.engram_gate_open() { return 0; }
         self.engram().engram_rank_slots(rank)
     }
 
@@ -742,10 +754,53 @@ impl Drop for SparkExpertPending<'_, '_> {
     }
 }
 
+/// `ENGRAM_POST_INFLIGHT`: whether a kind-5 fetch may be
+/// posted now. With no wave in flight: always (the wave boundary, today's
+/// rule). With waves in flight: only when the key is on AND the fetch rides
+/// the dedicated host-landing Engram session set. That set is its own
+/// connection per rank and has its own receive ring, so the wave's replies
+/// (which leave the MoE connection in connection order and may land in GPU
+/// slots) and the fetch's reply never share a connection, a ring or a slot;
+/// the fetch's ring is still bounded by `engram_rank_slots` on that set.
+/// Without the dedicated set a fetch shares the wave's connection, and the
+/// wave-boundary rule stays whatever the key says.
+pub(crate) fn engram_wave_gate(no_wave_in_flight: bool, post_inflight: bool, dedicated_set: bool) -> bool {
+    no_wave_in_flight || (post_inflight && dedicated_set)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{VerbsHostProtocolV2ResponseChunk, VerbsHostProtocolV2ResponsePayload};
+
+    /// With a wave in flight a fetch may be posted only with
+    /// the key on and the dedicated Engram session set; off (the default) and
+    /// the shared-connection case keep the wave-boundary rule. Both transport
+    /// checks the drain asks go through the one gate. No QP can be opened in
+    /// this container, so the ring itself needs a window.
+    #[test]
+    fn a_fetch_posts_beside_a_wave_only_with_the_key_on_and_the_dedicated_engram_set() -> Result<()> {
+        for post_inflight in [false, true] {
+            for dedicated in [false, true] {
+                assert!(engram_wave_gate(true, post_inflight, dedicated), "the wave boundary always posts");
+                assert_eq!(engram_wave_gate(false, post_inflight, dedicated), post_inflight && dedicated,
+                    "wave in flight: key {post_inflight}, dedicated set {dedicated}");
+            }
+        }
+        let peers = ["127.0.0.1:19443".parse()?, "127.0.0.1:19444".parse()?];
+        let config = TcpTransportConfig { timing: false,
+            timeout: std::time::Duration::from_secs(1), max_frame_bytes: 200_000 };
+        let mut experts = SparkExperts::new_world(SparkWorld::canonical(2)?, &peers, 2, config, 0)?;
+        assert!(!experts.engram_post_inflight, "off by default");
+        experts.set_engram_post_inflight(true);
+        assert!(experts.engram_post_inflight && experts.engram_gate_open(), "no wave in flight: open");
+        let source = include_str!("roce.rs");
+        let source = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(source.contains("self.engram_gate_open() && self.engram().engram_rank_free(rank)"));
+        assert!(source.contains("if !self.engram_gate_open() { return 0; }"));
+        assert_eq!(source.matches("self.open_waves.is_empty(), self.engram_post_inflight, self.engram_clients.is_some()").count(), 1);
+        Ok(())
+    }
 
     /// The dedicated Engram session set keeps host
     /// landing while the MoE client keeps its GPU landing, and the kind-5 path

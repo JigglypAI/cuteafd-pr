@@ -42,7 +42,7 @@ pub use families::deepseek_v41::engram_lookahead::{
     EngramRdmaConfig, EngramRemote, EngramRemoteError, EngramRowSource, EngramTierCounters, QueueEngramRows,
     RemoteEngramRows, RemoteEngramSource, RemoteRowRead, SharedRemoteRows, SingleShardRows,
     ENGRAM_BREAKER_COOLDOWN_ENV, ENGRAM_BREAKER_FAILURES_ENV, ENGRAM_COLUMN_MAP_ENV, ENGRAM_FETCH_DEADLINE_ENV,
-    ENGRAM_FETCH_QUEUE_DEPTH_ENV, ENGRAM_FETCH_REQUEST_ID_BASE, ENGRAM_FRAME_ROWS_ENV, ENGRAM_IDLE_POLL_ENV,
+    ENGRAM_FETCH_QUEUE_DEPTH_ENV, ENGRAM_FETCH_REQUEST_ID_BASE, ENGRAM_FRAME_ROWS_ENV, ENGRAM_IDLE_POLL_ENV, ENGRAM_POST_INFLIGHT_ENV,
     ENGRAM_QUEUE_WAIT_ENV, ENGRAM_RDMA_ENV,
 };
 pub use formats::mapped_table::lookahead::{LookaheadHandle, UnitPlan as TableUnitPlan};

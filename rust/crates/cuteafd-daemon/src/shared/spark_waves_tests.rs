@@ -1321,6 +1321,9 @@ struct Ring {
     /// Replies held back while `engram_reply_gate` is closed, delivered on
     /// `poll_engram_batch` once the gate opens.
     engram_held: Vec<(tokio::sync::oneshot::Sender<Result<Vec<u8>>>, Vec<u8>)>,
+    /// This fake claims a dedicated host-landing Engram
+    /// session set (`has_engram_host_landing`).
+    engram_host_landing: bool,
 }
 struct RingFrame { address: usize, bytes: usize, capacity: usize, free: Arc<Mutex<Vec<(usize, usize)>>> }
 impl ReplyFrame for RingFrame {
@@ -1347,7 +1350,7 @@ impl Ring {
         Self { ranks, depth, rows, row_bytes, free, posted: Arc::new(AtomicUsize::new(0)), _buffers: buffers,
             fail_poll_after: None, hold_polls: 0, payload_bytes: None, request_bytes: None, landing_slices: Vec::new(), abandoned: Arc::new(AtomicUsize::new(0)),
             cancelled: Arc::new(AtomicUsize::new(0)), engram_fetches: Arc::new(AtomicUsize::new(0)),
-            engram_reply_gate: None, engram_held: Vec::new() }
+            engram_reply_gate: None, engram_held: Vec::new(), engram_host_landing: false }
     }
 }
 
@@ -1421,6 +1424,7 @@ impl Transport for Ring {
     }
     fn engram_rank_free(&mut self, rank: usize) -> bool { rank < self.ranks }
     fn engram_rank_slots(&mut self, rank: usize) -> usize { if rank < self.ranks { self.depth } else { 0 } }
+    fn has_engram_host_landing(&self) -> bool { self.engram_host_landing }
     fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {
         cuteafd_transport::ensure_engram_frame_fits(frame_rows, self.rows * self.row_bytes)
     }
@@ -2300,6 +2304,73 @@ fn a_fetch_is_never_posted_while_a_wave_is_pending_on_the_link() {
     // fetch was never posted); it must not hang.
     assert!(submitter.join().unwrap().is_err(), "an unposted fetch is a queue-wait miss, not a served batch");
     assert_eq!(fetches.load(Ordering::SeqCst), 0, "still no kind-5 post after the worker stopped");
+}
+
+/// `ENGRAM_POST_INFLIGHT=on`: with a wave in flight and a
+/// reply-ring slot free, a queued fetch is posted and served while that wave
+/// is still pending (today, and with the key off, it waits for the boundary:
+/// `a_fetch_is_never_posted_while_a_wave_is_pending_on_the_link` above). The
+/// drain is the same `post_engram`, so each owner stays bounded by its free
+/// slots. On a transport without the dedicated Engram session set the key
+/// changes nothing: the fetch still waits (the connection-order rule holds on a shared connection).
+#[test]
+fn with_post_inflight_a_queued_fetch_is_posted_while_a_wave_is_in_flight() {
+    // (key, dedicated Engram set) -> the fetch is posted while the wave is pending.
+    for (post_inflight, dedicated, expect_posted) in [(true, true, true), (true, false, false), (false, true, false)] {
+        let counters = cuteafd_loader::EngramCounters::new();
+        let mut config = engram_config(2);
+        config.post_inflight = post_inflight;
+        let remote = cuteafd_loader::EngramRemote::new(config, counters.clone());
+        let mut ring = Ring::new(2, 2, 4, 1024);
+        ring.hold_polls = usize::MAX / 2; // the wave never lands inside the test
+        ring.engram_host_landing = dedicated;
+        let posted = ring.posted.clone();
+        let fetches = ring.engram_fetches.clone();
+        let (mut backend, _control, _pulls) = ring_backend(ring, 2);
+        backend.engram = Some(EngramDrain::new(&remote, 2).unwrap());
+        assert!(!backend.engram_post_inflight_due(), "nothing queued: the drain is not due");
+        let (jobs, inbox) = mpsc::channel::<Command>();
+        let (first, _) = cuteafd_core::engram_column_range(0, 0).unwrap();
+        let ids = [first as u32];
+        let rows = remote.rows();
+        let before = super::ENGRAM_POSTS_INFLIGHT.load(Ordering::SeqCst);
+        let case = format!("key {post_inflight}, dedicated set {dedicated}");
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || run_worker(&mut backend, &inbox, Duration::from_secs(5), false));
+            jobs.send(Command::Wave(built_job(1, 0, 4, &[0, 0], Vec::new()))).unwrap();
+            let started = Instant::now();
+            while posted.load(Ordering::SeqCst) == 0 {
+                assert!(started.elapsed() < Duration::from_secs(5), "{case}: the wave was never posted");
+                std::thread::yield_now();
+            }
+            // The wave is pending on the link from here on; only now is the fetch queued.
+            let submitter = std::thread::spawn(move || rows.lock().unwrap().fetch_rows(&ids, 1));
+            if expect_posted {
+                let fetched = submitter.join().unwrap().expect("the fetch is served while the wave is in flight");
+                assert_eq!(fetched, vec![engram_row(1, u64::from(ids[0]))], "{case}: the row, byte-exact");
+                assert_eq!(fetches.load(Ordering::SeqCst), 1, "{case}: one kind-5 post, beside the pending wave");
+                assert!(super::ENGRAM_POSTS_INFLIGHT.load(Ordering::SeqCst) > before, "{case}: the in-flight post is counted");
+            } else {
+                let window = Instant::now();
+                while window.elapsed() < Duration::from_millis(300) {
+                    assert_eq!(fetches.load(Ordering::SeqCst), 0, "{case}: the fetch must wait for the wave boundary");
+                    std::thread::yield_now();
+                }
+                std::mem::drop(submitter); // it gives up on its queue wait; nothing here waits for it
+            }
+            assert_eq!(posted.load(Ordering::SeqCst), 1, "{case}: the wave is still the only wave, still pending");
+            jobs.send(Command::Cancel).unwrap();
+            assert_eq!(worker.join().unwrap().0.unwrap(), Stop::Cancelled);
+        });
+    }
+    // The wiring: the boundary drain is unchanged and first; the in-flight drain is its `else`.
+    let source = include_str!("spark_waves.rs");
+    let boundary = source.find("if inflight.is_empty() && backend.post_engram() > 0").expect("the boundary drain");
+    let beside = source.find("else if !inflight.is_empty() && backend.engram_post_inflight_due() && backend.post_engram() > 0")
+        .expect("the in-flight drain");
+    assert!(boundary < beside);
+    assert!(source.contains("if drain.post_inflight { transport.set_engram_post_inflight(true); }"),
+        "Waves::start must tell the transport");
 }
 
 /// The drain bounds its pops per owner to the

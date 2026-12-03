@@ -183,6 +183,11 @@ pub const ENGRAM_BREAKER_FAILURES_ENV: &str = "CUTEAFD_ENGRAM_BREAKER_FAILURES";
 pub const ENGRAM_BREAKER_COOLDOWN_ENV: &str = "CUTEAFD_ENGRAM_BREAKER_COOLDOWN_MS";
 /// The serving loop's idle wake to drain the queue (us); read here, used by the daemon.
 pub const ENGRAM_IDLE_POLL_ENV: &str = "CUTEAFD_ENGRAM_IDLE_POLL_US";
+/// `ENGRAM_POST_INFLIGHT`: `1` lets the exchange worker post
+/// ready fetches while MoE waves are in flight on the link (only on a transport
+/// with the dedicated host-landing Engram session set). Optional: unset or `0`
+/// is off, today's wave-boundary-only drain.
+pub const ENGRAM_POST_INFLIGHT_ENV: &str = "CUTEAFD_ENGRAM_POST_INFLIGHT";
 
 /// The first request id an Engram fetch may use.
 ///
@@ -207,6 +212,9 @@ pub struct EngramRdmaConfig {
     pub breaker_failures: u32,
     pub breaker_cooldown: Duration,
     pub idle_poll: Duration,
+    /// Post fetches alongside in-flight MoE waves
+    /// ([`ENGRAM_POST_INFLIGHT_ENV`]; off unless set to `1`).
+    pub post_inflight: bool,
 }
 
 impl EngramRdmaConfig {
@@ -245,8 +253,14 @@ impl EngramRdmaConfig {
         let idle_poll = Duration::from_micros(positive(ENGRAM_IDLE_POLL_ENV)?);
         let map = required(ENGRAM_COLUMN_MAP_ENV)?;
         let column_map = EngramColumnMap::parse(&map).with_context(|| format!("{ENGRAM_COLUMN_MAP_ENV}={map}"))?;
+        // The one optional key (off = today's behaviour).
+        let post_inflight = match get(ENGRAM_POST_INFLIGHT_ENV).as_deref().map(str::trim) {
+            None | Some("") | Some("0") => false,
+            Some("1") => true,
+            Some(other) => bail!("{ENGRAM_POST_INFLIGHT_ENV}={other} is neither on (1) nor off (0)"),
+        };
         Ok(Some(Self { column_map, fetch_deadline, queue_wait, queue_depth, frame_rows, breaker_failures,
-            breaker_cooldown, idle_poll }))
+            breaker_cooldown, idle_poll, post_inflight }))
     }
 }
 
@@ -1154,7 +1168,7 @@ mod tests {
     fn config(map: &str, deadline: Duration, queue_wait: Duration, depth: usize, frame_rows: usize) -> EngramRdmaConfig {
         EngramRdmaConfig { column_map: EngramColumnMap::parse(map).unwrap(), fetch_deadline: deadline, queue_wait,
             queue_depth: depth, frame_rows, breaker_failures: 4, breaker_cooldown: Duration::from_millis(250),
-            idle_poll: Duration::from_millis(1) }
+            idle_poll: Duration::from_millis(1), post_inflight: false }
     }
 
     fn row_bytes(row: u64) -> Vec<u8> { [vec![(row % 251) as u8; 256], vec![(row % 13) as u8; 8]].concat() }
@@ -1204,6 +1218,23 @@ mod tests {
         let table = table(0, &[1, 2, 3])?;
         assert!(table.start_read_window_remote(&[1, 2, 3], 1, None)?.is_none());
         Ok(())
+    }
+
+    /// `CUTEAFD_ENGRAM_POST_INFLIGHT` is the one optional
+    /// key: unset or 0 is off (today's drain), 1 is on, anything else refuses.
+    #[test]
+    fn the_post_inflight_key_is_optional_and_off_unless_one() {
+        let with = |value: Option<&'static str>| EngramRdmaConfig::from_lookup(|key| match key {
+            ENGRAM_POST_INFLIGHT_ENV => value.map(str::to_owned),
+            ENGRAM_RDMA_ENV => Some("1".into()),
+            ENGRAM_COLUMN_MAP_ENV => Some("even:2".into()),
+            _ => Some("1000".into()),
+        });
+        assert!(!with(None).unwrap().expect("knob on").post_inflight, "unset is off");
+        assert!(!with(Some("0")).unwrap().expect("knob on").post_inflight);
+        assert!(with(Some("1")).unwrap().expect("knob on").post_inflight);
+        let error = format!("{:#}", with(Some("on")).unwrap_err());
+        assert!(error.contains(ENGRAM_POST_INFLIGHT_ENV), "{error}");
     }
 
     #[test]

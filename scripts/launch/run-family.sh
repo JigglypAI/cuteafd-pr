@@ -331,6 +331,35 @@ shared_worker_env_args=(-e "HF_HOME=$container_hf_home" -e "CUTEAFD_FP8_PREFILL=
 if [[ -n "${CUTEAFD_PUSH_SOCKET:-}" ]]; then
   shared_worker_env_args+=(-e "CUTEAFD_PUSH_SOCKET=$CUTEAFD_PUSH_SOCKET")
 fi
+# ENGRAM_RDMA (on|off; default off) turns on coordinator
+# kind-5 Engram fetches over the dedicated host-landing QP (no SPARK_INTAKE=pinned prerequisite).
+# ENGRAM_SHARD (on|off; default off) loads each Spark rank's shard into RAM from ENGRAM_COLUMN_MAP.
+engram_rdma="$(get ENGRAM_RDMA off)"
+case "$engram_rdma" in on|off) ;; *) release_die "ENGRAM_RDMA must be on or off" ;; esac
+engram_shard="$(get ENGRAM_SHARD off)"
+case "$engram_shard" in on|off) ;; *) release_die "ENGRAM_SHARD must be on or off" ;; esac
+engram_column_map="$(get ENGRAM_COLUMN_MAP "")"
+if [[ $engram_rdma == on ]]; then
+  shared_env_args+=(-e CUTEAFD_ENGRAM_RDMA=1)
+  for engram_key in COLUMN_MAP FETCH_DEADLINE_US QUEUE_WAIT_US FETCH_QUEUE_DEPTH FRAME_ROWS BREAKER_FAILURES \
+    BREAKER_COOLDOWN_MS IDLE_POLL_US; do
+    engram_value="$(get "ENGRAM_$engram_key" "")"
+    [[ -n $engram_value ]] || release_die "ENGRAM_RDMA=on requires ENGRAM_$engram_key (no default)"
+    shared_env_args+=(-e "CUTEAFD_ENGRAM_$engram_key=$engram_value")
+  done
+fi
+# ENGRAM_POST_INFLIGHT (on|off; default off) lets the coordinator post Engram
+# fetches while MoE waves are in flight on the link. Off (unset) passes nothing. Needs ENGRAM_RDMA=on.
+engram_post_inflight="$(get ENGRAM_POST_INFLIGHT off)"
+case "$engram_post_inflight" in on|off) ;; *) release_die "ENGRAM_POST_INFLIGHT must be on or off" ;; esac
+if [[ $engram_post_inflight == on ]]; then
+  [[ $engram_rdma == on ]] || release_die "ENGRAM_POST_INFLIGHT=on requires ENGRAM_RDMA=on"
+  shared_env_args+=(-e CUTEAFD_ENGRAM_POST_INFLIGHT=1)
+fi
+if [[ $engram_shard == on ]]; then
+  [[ -n $engram_column_map ]] || release_die "ENGRAM_SHARD=on requires ENGRAM_COLUMN_MAP"
+  shared_worker_env_args+=(-e CUTEAFD_ENGRAM_SHARD=1 -e "CUTEAFD_ENGRAM_COLUMN_MAP=$engram_column_map")
+fi
 }
 shared_bench_nonce_args() {
 bench_nonce_env_args=()

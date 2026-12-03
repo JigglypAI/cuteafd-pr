@@ -488,7 +488,18 @@ pub(crate) trait Backend {
     /// again: `Some` only with an Engram drain installed (knob on), `None`
     /// keeps today's blocking `recv`.
     fn engram_idle_poll(&self) -> Option<Duration> { None }
+    /// `ENGRAM_POST_INFLIGHT`: whether the worker should
+    /// run the drain now although MoE waves are in flight: the key is on, the
+    /// transport posts fetches on its dedicated Engram session set, and a
+    /// fetch is queued. `false` (always, with the key off) keeps the drain at
+    /// the wave boundary.
+    fn engram_post_inflight_due(&self) -> bool { false }
 }
+
+/// `ENGRAM_POST_INFLIGHT`: worker passes that posted
+/// Engram fetches while MoE waves were in flight. `/v1/stats` exports it as
+/// `engram_posts_inflight` only while nonzero (absent = off or never engaged).
+pub(crate) static ENGRAM_POSTS_INFLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The knob-on Engram drain a link's worker owns. Built only
 /// from `EngramRemote::from_env()` = `Some` (`CUTEAFD_ENGRAM_RDMA` on); with the
@@ -500,6 +511,8 @@ pub(crate) struct EngramDrain {
     /// `CUTEAFD_ENGRAM_FRAME_ROWS`: checked against every rank's reply slot
     /// when the worker starts ([`cuteafd_transport::ensure_engram_frame_fits`]).
     frame_rows: usize,
+    /// `CUTEAFD_ENGRAM_POST_INFLIGHT` (off unless `1`).
+    post_inflight: bool,
 }
 
 impl EngramDrain {
@@ -514,7 +527,7 @@ impl EngramDrain {
             "{}: the column map names {} hosts but the link has {ranks} Spark ranks (host index = rank)",
             cuteafd_loader::ENGRAM_COLUMN_MAP_ENV, config.column_map.hosts());
         Ok(Self { queue: std::sync::Arc::clone(remote.queue()), idle_poll: config.idle_poll,
-            frame_rows: config.frame_rows })
+            frame_rows: config.frame_rows, post_inflight: config.post_inflight })
     }
 }
 
@@ -700,6 +713,16 @@ pub(crate) fn run_worker<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Com
             // immediately without spinning; replies are reaped on later passes
             // by `poll_engram()`.
             if inflight.is_empty() && backend.post_engram() > 0 { progressed = true; }
+            // `ENGRAM_POST_INFLIGHT=on`: with waves in
+            // flight, post the queued fetches now instead of at the boundary.
+            // The transport bounds each owner to its free reply-ring slots
+            // (`engram_rank_slots`, as at the boundary) and admits this only on
+            // its dedicated Engram session set, so the connection-order rule
+            // on the wave's connection is untouched.
+            else if !inflight.is_empty() && backend.engram_post_inflight_due() && backend.post_engram() > 0 {
+                ENGRAM_POSTS_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                progressed = true;
+            }
             let empty = queued.is_empty() && inflight.is_empty();
             if closed {
                 // The link closed the channel: at rest, or unwinding with
@@ -868,6 +891,9 @@ pub(crate) trait Transport: Send + 'static {
     /// How many fetches `rank` can take in one
     /// drain batch (its free reply-ring slots). 0 = this transport cannot say.
     fn engram_rank_slots(&mut self, _rank: usize) -> usize { 0 }
+    /// Tell the transport fetches may be posted while its
+    /// waves are in flight (it honours this only on a dedicated Engram set).
+    fn set_engram_post_inflight(&mut self, _on: bool) {}
     /// The check that one frame of `frame_rows` row ids fits every rank's reply slot.
     fn ensure_engram_frame_fits(&self, _frame_rows: usize) -> Result<()> {
         anyhow::bail!("this transport cannot serve an Engram fetch")
@@ -912,6 +938,7 @@ impl Transport for SparkExperts {
     }
     fn engram_rank_free(&mut self, rank: usize) -> bool { SparkExperts::engram_rank_free(self, rank) }
     fn engram_rank_slots(&mut self, rank: usize) -> usize { SparkExperts::engram_rank_slots(self, rank) }
+    fn set_engram_post_inflight(&mut self, on: bool) { SparkExperts::set_engram_post_inflight(self, on) }
     fn ensure_engram_frame_fits(&self, frame_rows: usize) -> Result<()> {
         SparkExperts::ensure_engram_frame_fits(self, frame_rows)
     }
@@ -1110,6 +1137,11 @@ impl<T: Transport> Backend for Native<T> {
     fn has_engram_in_flight(&self) -> bool { !self.pending_engram.is_empty() }
 
     fn engram_idle_poll(&self) -> Option<Duration> { self.engram.as_ref().map(|engram| engram.idle_poll) }
+
+    fn engram_post_inflight_due(&self) -> bool {
+        self.engram.as_ref().is_some_and(|engram| engram.post_inflight && !engram.queue.is_empty())
+            && self.transport.has_engram_host_landing()
+    }
 
     fn allocation_census(&self) -> cuteafd_transport::TransportAllocationCensus {
         let mut census = self.transport.allocation_census();
@@ -1525,9 +1557,12 @@ impl<'a> Waves<'a> {
         // session set is exempt — its fetches never touch a wave's device slot,
         // so the MoE links keep GPUDirect.
         engram_start_guard(intake.landing, &transport, engram.as_ref())?;
+        let mut transport = transport;
         if let Some(drain) = &engram {
             transport.ensure_engram_frame_fits(drain.frame_rows)
                 .with_context(|| format!("{}={}", cuteafd_loader::ENGRAM_FRAME_ROWS_ENV, drain.frame_rows))?;
+            // Off unless `CUTEAFD_ENGRAM_POST_INFLIGHT=1`.
+            if drain.post_inflight { transport.set_engram_post_inflight(true); }
         }
         let slots = intake.geometry.slots();
         let range_bytes = intake.geometry.reserve_rows() * intake.row_bytes;
