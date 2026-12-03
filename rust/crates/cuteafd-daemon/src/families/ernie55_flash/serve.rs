@@ -435,10 +435,11 @@ mod tests {
                 }
             }
         }
-        // The automatic shapes (max 1024 x 1, min 2752 x 3) take the same measured reserve.
+        // The automatic shapes (max 1024 x 1, min 2752 x 3) take the layout's working set:
+        // 188 MiB on 1 RTX + 2 Sparks, 282/280 MiB on the ranks of 2 RTX.
         for (shape, gpus, sparks, hard_mib, unit, waves) in [
-            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, 188, 2752, 3),
-            (vec!["--split-device", "1"], 2, 0, 184, 1024, 1),
+            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, vec![188u64], 2752, 3),
+            (vec!["--split-device", "1"], 2, 0, vec![282, 280], 1024, 1),
         ] {
             let mut extra = shape;
             extra.extend(["--core-view", "k8-compact", "--decode-rows", "64"]);
@@ -446,8 +447,8 @@ mod tests {
             let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
             assert_eq!((prefill.unit_rows, prefill.waves), (unit, waves));
-            assert!(request.graph_reserve.iter().all(|policy| policy.source == "working-set reserve"
-                && policy.bytes == hard_mib << 20));
+            assert_eq!(request.graph_reserve.iter().map(|policy| (policy.source, policy.bytes)).collect::<Vec<_>>(),
+                hard_mib.iter().map(|mib| ("working-set reserve", mib << 20)).collect::<Vec<_>>());
         }
         Ok(())
     }

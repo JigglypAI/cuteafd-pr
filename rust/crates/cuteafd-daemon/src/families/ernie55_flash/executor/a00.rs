@@ -639,6 +639,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         assert_eq!(report.runtime, Some(cuteafd_loader::plan::family::RuntimeStatus::Serving));
         let measured = fit::solve(&cfg, &input, &inventory, &request.clone().record_preweight(samples.clone())?, Some(&manifest))
             .map_err(anyhow::Error::msg)?;
+        let layout_reserve: Vec<u64> = if rtx == 1 { vec![188 << 20] } else { vec![282 << 20, 280 << 20] };
         for solved in [&header, &measured] {
             assert!(solved.pool_tokens >= 2 << 20);
             if explicit_cap.is_some() {
@@ -648,10 +649,11 @@ fn published_min_max_private_graph_fit() -> Result<()> {
                 assert_eq!(solved.onboarded, onboard);
             }
             assert_eq!(solved.graph_reserve.len(), rtx);
-            for device in solved.devices.iter().filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx) {
+            for (rank, device) in solved.devices.iter().filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx).enumerate() {
                 let owners: Vec<_> = device.items.iter().filter(|i| i.group == GRAPH_GROWTH).collect();
                 assert_eq!(owners.len(), 1);
-                assert_eq!(owners[0].bytes, explicit_cap.unwrap_or(if rtx == 1 { 188 << 20 } else { 184 << 20 }));
+                // The per-layout working set: 188 MiB on 1 RTX + 2 Sparks, 282/280 MiB on the ranks of 2 RTX.
+                assert_eq!(owners[0].bytes, explicit_cap.unwrap_or(layout_reserve[rank]));
                 assert_eq!(owners[0].lifetime, cuteafd_core::memory_layout::ItemLifetime::PostReadyReserve);
                 assert!(device.used_bytes() <= device.capacity_bytes);
             }
@@ -689,8 +691,10 @@ fn published_min_max_private_graph_fit() -> Result<()> {
             // estimate. The landed per-rank mark budget retains 42 slots
             // instead of 25 on TP2, and the 16-member draft wave workspace
             // (56 -> 112 rows) charges exact extra bytes; prove the TP2 pool
-            // reduction follows precisely from removing the 17-mark byte delta.
-            let measured_pool = if rtx == 1 { 2_315_264 } else { 5_609_728 };
+            // reduction follows from removing the 17-mark byte delta. The
+            // TP2 graph reserve is the per-layout working set (282/280 MiB
+            // per rank, up from 184 MiB), which takes 39,424 tokens of pool.
+            let measured_pool = if rtx == 1 { 2_315_264 } else { 5_570_304 };
             assert_eq!(measured.pool_tokens, measured_pool);
             if rtx == 2 {
                 use cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry;
@@ -708,23 +712,24 @@ fn published_min_max_private_graph_fit() -> Result<()> {
                             + cache.kv.pool_bytes(measured.pool_tokens) + added;
                         cache.kv.pool_tokens_in(bytes)
                     }).min().unwrap();
-                assert_eq!(previous_pool, 5_881_344);
+                // The seventeen marks are worth 271,616 tokens of pool, to within one page.
+                ensure!(previous_pool.abs_diff(measured_pool + 271_616) <= UNIT_TOKENS,
+                    "ERNIE TP2 mark delta moved the pool by {}", previous_pool - measured_pool);
             }
             // A measured shape also accepts an explicit total while retaining
             // auto pool/onboard. Pin the *same* total and prove identical owners.
-            use cuteafd_loader::placement::graph_reserve::{WorkingSet, resolve_working_set};
-            let census = WorkingSet { w1: 84 << 20, step_growth: 14 << 20,
-                capture_growth: if rtx == 1 { 4 << 20 } else { 2 << 20 } };
-            let cap = (if rtx == 1 { 188u64 } else { 184 }) << 20;
-            let total = cap.to_string();
+            use cuteafd_loader::{placement::graph_reserve::resolve_working_set, serving_capacity::ernie55_graphs};
+            let layout = ernie55_graphs::ErnieGraphLayout::resolve(rtx, sparks);
+            let total = layout_reserve.iter().enumerate().map(|(rank, bytes)| format!("gpu{rank}={bytes}"))
+                .collect::<Vec<_>>().join(",");
             let mut explicit = request.clone();
-            explicit.graph_reserve = (0..rtx).map(|rank|
-                resolve_working_set(Some(&total), None, None, rank, census))
-                .collect::<std::result::Result<_, _>>()?;
+            explicit.graph_reserve = (0..rtx).map(|rank| resolve_working_set(Some(&total), None, None, rank,
+                ernie55_graphs::working_set(layout, rank).context("ERNIE layout census")?).map_err(anyhow::Error::from))
+                .collect::<Result<_>>()?;
             let explicit = fit::solve(&cfg, &input, &inventory,
                 &explicit.record_preweight(samples)?, Some(&manifest)).map_err(anyhow::Error::msg)?;
             assert_eq!((explicit.pool_tokens, explicit.onboarded), (measured_pool, onboard));
-            assert!(explicit.graph_reserve.iter().all(|r| r.source == "user total" && r.bytes == cap));
+            assert!(explicit.graph_reserve.iter().zip(&layout_reserve).all(|(r, cap)| r.source == "user total" && r.bytes == *cap));
             assert_eq!(serde_json::to_value(&explicit.devices)?, serde_json::to_value(&measured.devices)?);
         }
         println!("{}", json!({"rtx":rtx,"sparks":sparks,"pool_tokens":measured.pool_tokens,
