@@ -705,7 +705,9 @@ def test_release_all_includes_ernie_export_only_until_cards_are_ready():
     assert all(entry['programs'] == ['dense_trellis_k6', 'ernie55f']
                and entry['experts'] == ['ernie55f:exl3-k45-mul1'] for entry in wanted)
     min_entry = next(e for e in wanted if e['spark_count'])
-    assert min_entry['spark_layouts'] == {'ernie55f:exl3-k45-mul1': ['tp2-compact-rank0', 'tp2-compact-rank1']}
+    # The native intermediate width 2048 has sixteen 128-row blocks, so
+    # TP2 splits evenly; compact uneven-tail packages are for e.g. TP3.
+    assert min_entry['spark_layouts'] == {'ernie55f:exl3-k45-mul1': ['tp2-rank0', 'tp2-rank1']}
     scoped, _ = SCOPE.derive(REPO, matrix, 'mistral_large4', {})
     assert scoped[P + 'ERNIE55F_AOT'] == 'OFF'
 
