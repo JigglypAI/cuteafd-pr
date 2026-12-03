@@ -72,6 +72,9 @@ pub const HY4_FULL_MANIFEST_SHA256: &str = "5b7a2ab20bb152393566ea23a5a4734c374f
 pub const ERNIE55_FLASH_REVISION: &str = "9a56c66355e8927559a4f8ffde912ab6354157bf";
 pub const ERNIE55_FLASH_CONFIG: &str = "ernie55-flash-v1_20261126_own-text-bf16-f32";
 pub const ERNIE55_FLASH_MANIFEST_SHA256: &str = "f428474964b4f33bc25c879b97452dc3a548da810e85169f4e51d216f0fc7560";
+pub const LFM3_REVISION: &str = "cd191c884b71b2804956a8ac31238dc059a3ea4c";
+pub const LFM3_CONFIG: &str = "lfm3-1.7b-v2_20261202_own-text-bf16-full";
+pub const LFM3_MANIFEST_SHA256: &str = "4bb17a61e7f05753f36024919eb995cf20fc6c569aa67582d7664345887a1e8c";
 
 /// Sealed bench subset v1: agentic A at three context lengths, human code C,
 /// structured/tool D, plain E and the frozen context anchor. Never resample.
@@ -366,6 +369,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (HY4_REVISION, HY4_CONFIG) => Some(HY4_MANIFEST_SHA256),
         (HY4_FULL_REVISION, HY4_FULL_CONFIG) => Some(HY4_FULL_MANIFEST_SHA256),
         (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG) => Some(ERNIE55_FLASH_MANIFEST_SHA256),
+        (LFM3_REVISION, LFM3_CONFIG) => Some(LFM3_MANIFEST_SHA256),
         (MIMO_PRO_MEDIA_REVISION, MIMO_PRO_MEDIA_CONFIG) => Some(MIMO_PRO_MEDIA_MANIFEST_SHA256),
         (GLM_REVISION, GLM_CONFIG) => Some("cc973cec8df82119ccd53367d014c73b271808a561f81d3629b06093de3b00e0"),
         (V4PRO_REVISION, V4PRO_CONFIG) => Some("7b4fd7b51670ff03fbfab6a21b72d999163ddee9bd3eec34c89f1d6c2f83488f"),
