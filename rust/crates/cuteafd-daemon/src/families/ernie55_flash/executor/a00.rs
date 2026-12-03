@@ -712,9 +712,10 @@ fn published_min_max_private_graph_fit() -> Result<()> {
                             + cache.kv.pool_bytes(measured.pool_tokens) + added;
                         cache.kv.pool_tokens_in(bytes)
                     }).min().unwrap();
-                // The seventeen marks are worth 271,616 tokens of pool, to within one page.
-                ensure!(previous_pool.abs_diff(measured_pool + 271_616) <= UNIT_TOKENS,
-                    "ERNIE TP2 mark delta moved the pool by {}", previous_pool - measured_pool);
+                // The seventeen marks are worth exactly 271,616 tokens of pool,
+                // the same delta as before the larger graph reserve.
+                assert_eq!(previous_pool, 5_841_920);
+                assert_eq!(previous_pool - measured_pool, 271_616);
             }
             // A measured shape also accepts an explicit total while retaining
             // auto pool/onboard. Pin the *same* total and prove identical owners.
