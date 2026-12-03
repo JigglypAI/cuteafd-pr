@@ -26,6 +26,23 @@ pub enum V41Exl3ProjectionKind {
     Down,
 }
 
+impl V41Exl3ProjectionKind {
+    pub const ALL: [Self; 3] = [Self::Gate, Self::Up, Self::Down];
+    pub const UNGATED: [Self; 2] = [Self::Up, Self::Down];
+
+    pub const fn for_gated(gated: bool) -> &'static [Self] {
+        if gated { &Self::ALL } else { &Self::UNGATED }
+    }
+
+    pub const fn slot(self) -> usize {
+        match self {
+            Self::Gate => 0,
+            Self::Up => 1,
+            Self::Down => 2,
+        }
+    }
+}
+
 /// One projection's on-disk contract, before conversion into native kernel tiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V41Exl3Projection {
@@ -138,12 +155,15 @@ pub enum V41Exl3Naming {
     /// Prefix, routed module (empty for Mistral's `layers.L.experts.E.w1`) and
     /// gate/up/down stems discovered from tensor names.
     HeaderDerived { prefix: String, module: String, stems: [String; 3] },
+    /// Prefix, routed module, and up/down stems for 2-projection ungated MoE (`ReLU^2`).
+    HeaderDerivedUngated { prefix: String, module: String, stems: [String; 2] },
 }
 
 impl V41Exl3Naming {
-    /// The projection name (without the `.trellis`/`.suh`/... suffix).
-    pub fn projection(&self, draft: bool, layer: usize, expert: usize, kind: V41Exl3ProjectionKind) -> String {
-        match self {
+    /// The projection name (without the `.trellis`/`.suh`/... suffix), or `None`
+    /// when an ungated naming scheme is queried for `V41Exl3ProjectionKind::Gate`.
+    pub fn projection(&self, draft: bool, layer: usize, expert: usize, kind: V41Exl3ProjectionKind) -> Option<String> {
+        Some(match self {
             Self::CheckpointNative | Self::Ernie55Flash => {
                 let stem = match kind {
                     V41Exl3ProjectionKind::Gate => "w1",
@@ -186,17 +206,23 @@ impl V41Exl3Naming {
                 format!("{prefix}.layers.{layer}.mlp.experts.{expert}.{stem}")
             }
             Self::HeaderDerived { prefix, module, stems } => {
-                let stem = &stems[match kind {
-                    V41Exl3ProjectionKind::Gate => 0,
-                    V41Exl3ProjectionKind::Up => 1,
-                    V41Exl3ProjectionKind::Down => 2,
-                }];
+                let stem = &stems[kind.slot()];
                 let prefix = if draft { "mtp" } else { prefix.as_str() };
                 // Mistral consolidated naming has no module segment (`layers.L.experts.E.w1`).
                 if module.is_empty() { format!("{prefix}.{layer}.experts.{expert}.{stem}") }
                 else { format!("{prefix}.{layer}.{module}.experts.{expert}.{stem}") }
             }
-        }
+            Self::HeaderDerivedUngated { prefix, module, stems } => {
+                let stem = match kind {
+                    V41Exl3ProjectionKind::Up => &stems[0],
+                    V41Exl3ProjectionKind::Down => &stems[1],
+                    V41Exl3ProjectionKind::Gate => return None,
+                };
+                let prefix = if draft { "mtp" } else { prefix.as_str() };
+                if module.is_empty() { format!("{prefix}.{layer}.experts.{expert}.{stem}") }
+                else { format!("{prefix}.{layer}.{module}.experts.{expert}.{stem}") }
+            }
+        })
     }
 }
 
@@ -298,7 +324,7 @@ fn is_routed_module(name: &str) -> bool {
         tail.split_once('.').is_some_and(|(expert, _)| expert.parse::<usize>().is_ok()))
 }
 
-fn header_naming(routed: &BTreeMap<&str, &Exl3Module>) -> Result<V41Exl3Naming> {
+fn header_naming(routed: &BTreeMap<&str, &Exl3Module>, gated: bool) -> Result<V41Exl3Naming> {
     let mut layouts = BTreeSet::new();
     let mut stems = BTreeSet::new();
     for name in routed.keys().filter(|name| !name.starts_with("mtp.")) {
@@ -315,11 +341,17 @@ fn header_naming(routed: &BTreeMap<&str, &Exl3Module>) -> Result<V41Exl3Naming> 
         stems.insert(name.rsplit_once('.').context("EXL3 projection stem absent")?.1);
     }
     ensure!(layouts.len() == 1, "EXL3 headers must identify one backbone layer prefix/module: {layouts:?}");
+    let (prefix, module) = layouts.into_iter().next().unwrap();
+    if !gated {
+        let roles = [["up_proj", "down_proj"], ["w3", "w2"]]
+            .into_iter().find(|roles| roles.iter().copied().collect::<BTreeSet<_>>() == stems)
+            .with_context(|| format!("EXL3 headers have unsupported or mixed ungated projection stems: {stems:?}"))?;
+        return Ok(V41Exl3Naming::HeaderDerivedUngated { prefix, module, stems: roles.map(str::to_owned) });
+    }
     // Gate and up have identical shapes; their standard naming convention fixes the roles.
     let roles = [["gate_proj", "up_proj", "down_proj"], ["w1", "w3", "w2"]]
         .into_iter().find(|roles| roles.iter().copied().collect::<BTreeSet<_>>() == stems)
         .with_context(|| format!("EXL3 headers have unsupported or mixed projection stems: {stems:?}"))?;
-    let (prefix, module) = layouts.into_iter().next().unwrap();
     Ok(V41Exl3Naming::HeaderDerived { prefix, module, stems: roles.map(str::to_owned) })
 }
 
@@ -350,6 +382,25 @@ pub(crate) fn read_deepseek_v4_exl3_manifest_view<'a>(
     headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
     tiers: &[usize],
 ) -> Result<V41Exl3Manifest> {
+    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, false)
+}
+
+pub(crate) fn read_deepseek_v4_exl3_spark_manifest_view<'a>(
+    view: &crate::plan::checkpoint::CheckpointView,
+    backbone: crate::RoutedExpertShape,
+    headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
+    tiers: &[usize],
+) -> Result<V41Exl3Manifest> {
+    read_deepseek_v4_exl3_manifest_view_with_role(view, backbone, headers, tiers, true)
+}
+
+fn read_deepseek_v4_exl3_manifest_view_with_role<'a>(
+    view: &crate::plan::checkpoint::CheckpointView,
+    backbone: crate::RoutedExpertShape,
+    headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
+    tiers: &[usize],
+    routed_only: bool,
+) -> Result<V41Exl3Manifest> {
     let snapshot = view.snapshot();
     let config = view.config()?;
     let headers = headers.into_iter().collect::<Vec<_>>();
@@ -358,7 +409,7 @@ pub(crate) fn read_deepseek_v4_exl3_manifest_view<'a>(
     // (Step-5's last target layer is dense).
     let target_layers = config.get("text_config").unwrap_or(&config)["num_hidden_layers"].as_u64()
         .map_or(backbone.layers, |layers| (layers as usize).max(backbone.layers));
-    let source = check_storage_maps_view(view, &config, &derived, target_layers, &headers)?;
+    let source = check_storage_maps_view(view, &config, &derived, target_layers, &headers, routed_only)?;
     let compact = &config["quantization_config"];
     crate::formats::exl3_contract::check_native_quantization_config(compact)?;
     if compact.get("native_quantization_config").is_some() {
@@ -383,7 +434,7 @@ pub(crate) fn read_deepseek_v4_exl3_manifest_view<'a>(
 /// copy), an exllamav3 `quantization_config.json`, or none (the compact
 /// `config.json` block alone).
 fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, config: &Value,
-    derived: &Exl3StorageMap, backbone_layers: usize, headers: &[&SafetensorsTensorMetadata])
+    derived: &Exl3StorageMap, backbone_layers: usize, headers: &[&SafetensorsTensorMetadata], routed_only: bool)
     -> Result<Exl3StorageSource> {
     let compact = config.get("quantization_config").context("config.json has no quantization_config")?;
     use sha2::{Digest, Sha256};
@@ -405,13 +456,22 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, confi
     }
     if let Some(path) = present.first() {
         let file = path.file_name().unwrap().to_string_lossy();
-        let mut manifest = crate::formats::exl3_storage::parse_storage_metadata(
-            path, first.as_ref().unwrap(), Some(derived))?;
+        let bytes = first.as_ref().unwrap();
+        let mut manifest = if routed_only {
+            crate::formats::exl3_storage::parse_routed_storage_metadata(path, bytes, derived)?
+        } else {
+            crate::formats::exl3_storage::parse_storage_metadata(path, bytes, Some(derived))?
+        };
         normalize_legacy_names(&mut manifest);
         let flavor = if manifest.get("checkpoint_format").is_some() {
-            check_gptqmodel_manifest(compact, &manifest, derived, backbone_layers).with_context(|| format!("checking {file}"))?;
-            crate::formats::exl3_contract::check_retained_native_tensors(&manifest, derived, headers)
-                .with_context(|| format!("checking {file}"))?;
+            if routed_only {
+                crate::formats::exl3_contract::check_routed_gptqmodel_manifest(compact, &manifest, derived, backbone_layers)
+                    .with_context(|| format!("checking {file}"))?;
+            } else {
+                check_gptqmodel_manifest(compact, &manifest, derived, backbone_layers).with_context(|| format!("checking {file}"))?;
+                crate::formats::exl3_contract::check_retained_native_tensors(&manifest, derived, headers)
+                    .with_context(|| format!("checking {file}"))?;
+            }
             Exl3StorageSource::GptqModel
         } else {
             check_exllamav3_manifest(compact, &manifest).with_context(|| format!("checking {file}"))?;
@@ -419,7 +479,11 @@ fn check_storage_maps_view(view: &crate::plan::checkpoint::CheckpointView, confi
         };
         source.get_or_insert(flavor);
     }
-    check_header_widths(compact, derived, backbone_layers)?;
+    if routed_only {
+        crate::formats::exl3_contract::check_routed_header_widths(compact, derived, backbone_layers)?;
+    } else {
+        check_header_widths(compact, derived, backbone_layers)?;
+    }
     match source {
         Some(source) => Ok(source),
         None => {
@@ -462,17 +526,18 @@ fn build_deepseek_v4_manifest(
     ensure!(!routed.is_empty(), "the checkpoint has no routed EXL3 experts (*.mlp.experts.*.trellis)");
     let language_model = routed.keys().any(|name| name.starts_with("model.language_model.layers."));
     let mtp_layers = language_model && routed.keys().any(|name| name.starts_with("mtp.layers."));
+    let gated = backbone.activation.is_gated();
     let naming = if ernie {
         V41Exl3Naming::Ernie55Flash
     } else if mtp_layers {
         V41Exl3Naming::HfLanguageModelMtp
     } else if language_model {
         V41Exl3Naming::HfLanguageModel { layers: backbone.layers }
-    } else if routed.keys().filter(|name| !name.starts_with("mtp."))
+    } else if gated && routed.keys().filter(|name| !name.starts_with("mtp."))
         .all(|name| name.starts_with("model.layers.") && name.contains(".mlp.experts.")) {
         V41Exl3Naming::HfMlp
     } else {
-        header_naming(&routed)?
+        header_naming(&routed, gated)?
     };
     // Draft stages use a separate MTP prefix or layers past the backbone.
     let stage_of = |name: &str| -> Option<usize> {
@@ -490,8 +555,9 @@ fn build_deepseek_v4_manifest(
         (backbone.draft_stages, backbone.draft_experts)
     } else {
         let stages = routed.keys().filter_map(|name| stage_of(name)).max().map_or(0, |stage| stage + 1);
+        let first_suffix = if gated { ".gate_proj" } else { ".up_proj" };
         let experts = routed.keys().filter(|name| stage_of(name) == Some(0)
-            && name.contains(".mlp.experts.") && name.ends_with(".gate_proj")).count();
+            && name.contains(".mlp.experts.") && name.ends_with(first_suffix)).count();
         (stages, experts)
     };
     let (hidden, intermediate) = (backbone.hidden, backbone.intermediate);
@@ -503,12 +569,9 @@ fn build_deepseek_v4_manifest(
     ] {
         for layer in layers {
             for expert in 0..experts {
-                for kind in [
-                    V41Exl3ProjectionKind::Gate,
-                    V41Exl3ProjectionKind::Up,
-                    V41Exl3ProjectionKind::Down,
-                ] {
-                    let name = naming.projection(draft, layer, expert, kind);
+                for &kind in V41Exl3ProjectionKind::for_gated(gated) {
+                    let name = naming.projection(draft, layer, expert, kind)
+                        .with_context(|| format!("missing {kind:?} projection naming for layer {layer} expert {expert}"))?;
                     let module = routed.get(name.as_str()).with_context(|| format!("missing projection {name}"))?;
                     if ernie {
                         ensure!(module.bits == 4, "ERNIE routed projection {name} must use native EXL3 K4");
@@ -725,7 +788,7 @@ mod tests {
             for layer in 0..layers {
                 for expert in 0..3 {
                     for kind in [V41Exl3ProjectionKind::Gate, V41Exl3ProjectionKind::Up, V41Exl3ProjectionKind::Down] {
-                        let name = V41Exl3Naming::HfMlp.projection(draft, layer, expert, kind);
+                        let name = V41Exl3Naming::HfMlp.projection(draft, layer, expert, kind).unwrap();
                         let k = bits(&name);
                         let (input, output) = if kind == V41Exl3ProjectionKind::Down { (384, 256) } else { (256, 384) };
                         let tensors = serde_json::json!({
@@ -1388,9 +1451,26 @@ mod qwen_naming_tests {
     #[test]
     fn qwen_mtp_experts_live_under_mtp_layers() {
         let naming = V41Exl3Naming::HfLanguageModelMtp;
-        assert_eq!(naming.projection(false, 47, 511, V41Exl3ProjectionKind::Down),
-            "model.language_model.layers.47.mlp.experts.511.down_proj");
-        assert_eq!(naming.projection(true, 0, 3, V41Exl3ProjectionKind::Gate), "mtp.layers.0.mlp.experts.3.gate_proj");
+        assert_eq!(naming.projection(false, 47, 511, V41Exl3ProjectionKind::Down).as_deref(),
+            Some("model.language_model.layers.47.mlp.experts.511.down_proj"));
+        assert_eq!(naming.projection(true, 0, 3, V41Exl3ProjectionKind::Gate).as_deref(),
+            Some("mtp.layers.0.mlp.experts.3.gate_proj"));
+    }
+
+    #[test]
+    fn ungated_naming_returns_none_for_gate_without_panicking() {
+        let ungated = V41Exl3Naming::HeaderDerivedUngated {
+            prefix: "layers".into(),
+            module: "feed_forward".into(),
+            stems: ["up_proj".into(), "down_proj".into()],
+        };
+        let resolved: Vec<_> = V41Exl3ProjectionKind::ALL
+            .into_iter()
+            .map(|kind| (kind, ungated.projection(false, 1, 5, kind)))
+            .collect();
+        assert_eq!(resolved[0], (V41Exl3ProjectionKind::Gate, None));
+        assert_eq!(resolved[1], (V41Exl3ProjectionKind::Up, Some("layers.1.feed_forward.experts.5.up_proj".into())));
+        assert_eq!(resolved[2], (V41Exl3ProjectionKind::Down, Some("layers.1.feed_forward.experts.5.down_proj".into())));
     }
 
     fn k6_core_storage() -> Exl3StorageMap {

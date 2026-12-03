@@ -1,5 +1,5 @@
 mod families;
-pub use families::{ernie55_flash, inkling2, inkling2_mini, minimax_m3, qwen4, qwen_dense};
+pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, minimax_m3, qwen4, qwen_dense};
 pub use families::glm5::glm_mla::MlaPrefillKernel;
 mod shared;
 pub use shared::{fir_strided, fir_replay, fir_history, recurrent_draft, audio, pcm_audio, dense_trellis, draft_projection, exlr8, fp8_moe, glm_stage, mla_draft, native_attention, native_dense, native_dense_glue, peer_exchange, programs, projected_index, projected_kda, index_cache, vision};
@@ -2662,6 +2662,18 @@ impl NativeLibrary {
         let mut device = -1;
         self.status_to_result("cuteafd_cuda_get_device", unsafe { call(&mut device) })?;
         Ok(device)
+    }
+
+    /// Queries the current CUDA device when `cuteafd_cuda_get_device` is exported,
+    /// returning `Ok(None)` when the optional symbol is absent while propagating
+    /// driver/runtime failures from a supported query.
+    pub fn try_cuda_get_device(&self) -> Result<Option<i32>> {
+        let Ok(call) = self.cuteafd_cuda_get_device() else {
+            return Ok(None);
+        };
+        let mut device = -1;
+        self.status_to_result("cuteafd_cuda_get_device", unsafe { call(&mut device) })?;
+        Ok(Some(device))
     }
 
     /// Owning device of a live stream, independent of the host thread's device.

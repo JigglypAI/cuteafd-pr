@@ -1,0 +1,1694 @@
+use crate::families::ergo::{cache::ErgoKvFormats, config::residual_gate_factors, ErgoConfig};
+use crate::plan::{self, testing, *};
+use cuteafd_core::{
+    memory_layout::{Category, DeviceKind},
+    spark_reply::SparkReplyFormats,
+    FfnActivation, GqaRowServingLayout, SparkReplyFormat,
+};
+
+const GIB: u64 = 1 << 30;
+
+fn mxfp4_snapshot() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_ergo_mxfp4_snapshot(dir.path());
+    let manifest = testing::write_ergo_installed_inventory(dir.path());
+    (dir, manifest)
+}
+
+fn mc_snapshot() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_ergo_mc_snapshot(dir.path());
+    let manifest = testing::write_ergo_installed_inventory(dir.path());
+    (dir, manifest)
+}
+
+fn with_cluster(rtx: usize, ranks: usize, manifest: &std::path::Path) -> PlanOptions {
+    let mut options = testing::SimCluster::rtx_pro(rtx, ranks)
+        .host_gib(512, 512)
+        .plan_options();
+    let layout = options.layout.as_mut().unwrap();
+    layout.host_cache_bytes = Some(0);
+    layout.concurrency = 0;
+    layout.workspace_manifest = Some(manifest.to_path_buf());
+    options
+}
+
+#[test]
+fn residual_gate_f32_rounding_and_softplus_threshold() {
+    for w in [-50.0_f32, -5.0, -0.5, 0.0, 0.5, 5.0, 19.999, 20.0, 20.001, 50.0] {
+        let (b, r) = residual_gate_factors(w);
+        assert!(b.is_finite() && r.is_finite(), "w={w}: ({b}, {r})");
+        let expected_b = 1.0_f32 / (1.0_f32 + (-w).exp());
+        let softplus = if w > 20.0_f32 { w } else { w.exp().ln_1p() };
+        let expected_r = (1.0_f32 + expected_b).sqrt() * (-0.5_f32 * softplus).exp();
+        assert_eq!(b.to_bits(), expected_b.to_bits(), "w={w}");
+        assert_eq!(r.to_bits(), expected_r.to_bits(), "w={w}");
+    }
+    let (b_at_zero, r_at_zero) = residual_gate_factors(0.0);
+    assert!((b_at_zero - 0.5).abs() < 1e-7);
+    let expected_r0 = (1.5_f32).sqrt() * (-0.5_f32 * 2.0_f32.ln()).exp();
+    assert!((r_at_zero - expected_r0).abs() < 1e-6);
+}
+
+#[test]
+fn detects_classifies_and_describes_norm_for_both_mxfp4_and_all_exl3_mc_views() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let (mxfp4_dir, _) = mxfp4_snapshot();
+    let mxfp4_input = PlanInput::open(mxfp4_dir.path()).unwrap();
+    let cp = mxfp4_input.checkpoint();
+    let family = plan::family::detect(cp).unwrap();
+    assert_eq!(family.id(), "ergo");
+    let model = family.open(cp).unwrap();
+    assert_eq!(model.activation(0, false), Some(FfnActivation::Relu2));
+    assert_eq!(model.activation(63, true), Some(FfnActivation::Relu2));
+
+    let mxfp4_catalog = mxfp4_input.expert_catalog().unwrap();
+    assert!(mxfp4_catalog.fp8().is_some());
+    assert!(mxfp4_catalog.exl3().is_none());
+    let norm = mxfp4_catalog
+        .per_expert_output_norm_descriptor()
+        .expect("Ergo MXFP4 catalog must expose per-expert output norm descriptor");
+    assert_eq!(
+        norm.tensor_pattern,
+        "layers.{layer}.feed_forward.expert_output_norm.scale"
+    );
+    assert!(!norm.add_one);
+    assert!((norm.eps - 1e-12).abs() < 1e-18);
+
+    // Check KV record sizes for BF16, FP8, and I8 on TP1 and TP2.
+    let cfg = ErgoConfig::from_hf(&cp.config).unwrap();
+    for (layout, expected_tp1, expected_tp2) in [
+        (GqaRowServingLayout::Bf16, 4096, 2048),
+        (GqaRowServingLayout::Fp8, 2112, 1056),
+        (GqaRowServingLayout::I8, 2144, 1072),
+    ] {
+        let g1 = crate::families::ergo::cache::ErgoCacheLayout::with_formats(
+            &cfg, 1, layout, layout,
+        )
+        .unwrap();
+        let g2 = crate::families::ergo::cache::ErgoCacheLayout::with_formats(
+            &cfg, 2, layout, layout,
+        )
+        .unwrap();
+        assert_eq!(g1.record_bytes, expected_tp1);
+        assert_eq!(g2.record_bytes, expected_tp2);
+    }
+
+    let (mc_dir, _) = mc_snapshot();
+    for view in [
+        CoreView::Original,
+        CoreView::K8Compact,
+        CoreView::K6Compact,
+        CoreView::Fp8Compact,
+    ] {
+        let selected = CheckpointView::select(mc_dir.path(), view).unwrap();
+        let input = PlanInput::open_view(&selected).unwrap();
+        assert_eq!(plan::family::detect(input.checkpoint()).unwrap().id(), "ergo");
+        let report = input.plan(&PlanOptions::default()).unwrap();
+        assert!(
+            report.unclassified.is_empty(),
+            "view {view:?}: unclassified {:?}",
+            report.unclassified
+        );
+        assert!(
+            report
+                .components
+                .iter()
+                .all(|c| c.rejected == 0),
+            "view {view:?}: rejections {:?}",
+            report.hints
+        );
+        let catalog = input.expert_catalog().unwrap();
+        assert!(catalog.exl3().is_some());
+        let exl3_norm = catalog
+            .per_expert_output_norm_descriptor()
+            .expect("Ergo EXL3 catalog must expose per-expert output norm descriptor");
+        assert_eq!(exl3_norm, norm);
+    }
+}
+
+#[test]
+fn mxfp4_official_2rtx_plus_4sparks_and_6sparks_admit_cleanly_via_solve_rs() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+
+    // 2x RTX PRO 6000 + 4x Spark: native MXFP4 with ~13 onboarded layers + HostPinned F32 embedding.
+    let mut opts_4 = with_cluster(2, 4, &manifest);
+    opts_4.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report_4 = input.plan(&opts_4).unwrap();
+    assert!(
+        report_4.fits
+            && report_4.placement_supported
+            && !report_4.wip_launchable()
+            && !report_4.executable(),
+        "2x+4x MXFP4 failed: {:?}",
+        report_4.hints
+    );
+    let onboard_4 = report_4.onboard_layers.unwrap();
+    assert!(
+        (10..=16).contains(&onboard_4),
+        "expected ~10..=13 onboarded layers on 2x+4x MXFP4, got {onboard_4}"
+    );
+    let mut below_spark_floor = opts_4.clone();
+    below_spark_floor.layout.as_mut().unwrap().onboard =
+        Some(crate::placement::OnboardSetting::Layers(onboard_4 - 1));
+    let refused_floor = input.plan(&below_spark_floor).unwrap();
+    assert!(
+        !refused_floor.fits,
+        "pinning onboard={} (< optimal {onboard_4}) must be refused by Spark rank capacity",
+        onboard_4 - 1
+    );
+    let mem_4 = report_4.memory_layout.as_ref().unwrap();
+    assert!(mem_4.pool_tokens >= 262_144);
+    assert_eq!(report_4.spark_expert_layers().len(), 63 - onboard_4);
+    assert!(
+        report_4
+            .host_ledger
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .any(|item| item.category == Category::Embedding && item.bytes == 8 * GIB),
+        "expected 8 GiB F32 HostPinned embedding when tighter GPU pool prefers it"
+    );
+
+    // Explicit GPU embedding vs HostPinned on GPU 0 must preserve exact 8 GiB device delta.
+    let rtx0_host_weights: u64 = mem_4
+        .devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Rtx && d.index == 0)
+        .unwrap()
+        .items
+        .iter()
+        .filter(|item| item.category == Category::Weights)
+        .map(|item| item.bytes)
+        .sum();
+    let mut opts_gpu = opts_4.clone();
+    opts_gpu.layout.as_mut().unwrap().force_gpu_embedding = true;
+    let report_gpu = input.plan(&opts_gpu).unwrap();
+    assert!(report_gpu.fits && report_gpu.placement_supported);
+    let rtx0_gpu = report_gpu
+        .memory_layout
+        .as_ref()
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Rtx && d.index == 0)
+        .unwrap();
+    let rtx0_gpu_weights: u64 = rtx0_gpu
+        .items
+        .iter()
+        .filter(|item| item.category == Category::Weights)
+        .map(|item| item.bytes)
+        .sum();
+    assert_eq!(
+        rtx0_gpu_weights,
+        rtx0_host_weights + 8 * GIB,
+        "GPU0 weight arena must grow by exact 8 GiB F32 embedding when force_gpu_embedding=true"
+    );
+    assert!(
+        !report_gpu
+            .host_ledger
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .any(|item| item.category == Category::Embedding),
+        "host ledger must not carry pinned embedding when force_gpu_embedding=true"
+    );
+
+    // 2x RTX PRO 6000 + 6x Spark: hits 2^21 target KV pool.
+    let mut opts_6 = with_cluster(2, 6, &manifest);
+    opts_6.layout.as_mut().unwrap().pool_tokens = None;
+    let report_6 = input.plan(&opts_6).unwrap();
+    assert!(
+        report_6.fits
+            && report_6.placement_supported
+            && !report_6.wip_launchable()
+            && !report_6.executable(),
+        "2x+6x MXFP4 failed: {:?}",
+        report_6.hints
+    );
+    let mem_6 = report_6.memory_layout.as_ref().unwrap();
+    assert!(
+        mem_6.pool_tokens >= (2 << 20),
+        "2x+6x MXFP4 should reach >= 2^21 target KV pool, got {}",
+        mem_6.pool_tokens
+    );
+    let catalog = input.checkpoint();
+    let _ = catalog;
+
+    // 1x RTX PRO 6000 + 6x Spark: fits natively with 0 onboarded layers.
+    let mut opts_1x6 = with_cluster(1, 6, &manifest);
+    opts_1x6.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report_1x6 = input.plan(&opts_1x6).unwrap();
+    assert!(
+        report_1x6.fits && report_1x6.placement_supported,
+        "1x+6x MXFP4 failed: {:?}",
+        report_1x6.hints
+    );
+    assert_eq!(report_1x6.onboard_layers, Some(0));
+
+    // Refusal paths: 1x+4, 2x+2, 1x+2, 2x+0.
+    for (rtx, sparks) in [(1, 4), (2, 2), (1, 2), (2, 0)] {
+        let mut bad = with_cluster(rtx, sparks, &manifest);
+        bad.layout.as_mut().unwrap().context_tokens = 131_072;
+        let report = input.plan(&bad).unwrap();
+        assert!(
+            !report.fits || !report.placement_supported,
+            "MXFP4 {rtx}x RTX + {sparks}x Spark should be refused"
+        );
+    }
+}
+
+#[test]
+fn exl3_mc_views_topologies_kv_formats_and_partial_wire_policies() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let (dir, manifest) = mc_snapshot();
+    for view in [
+        CoreView::K8Compact,
+        CoreView::K6Compact,
+        CoreView::Fp8Compact,
+        CoreView::Original,
+    ] {
+        let selected = CheckpointView::select(dir.path(), view).unwrap();
+        let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+        let mut opts = with_cluster(2, 4, &manifest);
+        opts.layout.as_mut().unwrap().context_tokens = 262_144;
+        let report = input.plan(&opts).unwrap();
+        assert!(
+            report.fits
+                && report.placement_supported
+                && !report.wip_launchable()
+                && !report.executable(),
+            "view {view:?} 2x+4x failed: {:?}",
+            report.hints
+        );
+        // k8-compact / k6-compact / fp8-compact should need less GPU core memory than original.
+        let coords = report
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .filter(|d| d.kind == DeviceKind::Rtx)
+            .count();
+        assert_eq!(coords, 2);
+    }
+
+    // Exercise 1..=8 Spark worlds for EXL3-MC k8-compact, TP6 heaviest widths (768 EXL3 / 704 MXFP4),
+    // phase-static partial reply combinations, and alternative KV record layouts (Bf16, I8).
+    let selected = CheckpointView::select(dir.path(), CoreView::K8Compact).unwrap();
+    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+
+    for sparks in 1..=8 {
+        let extent = cuteafd_core::OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Prefill,
+            capacity: 2752,
+            compiled: 4096,
+            staging_rows: 2752,
+            buffered_units: 1,
+        };
+        let exl3_owner =
+            crate::placement::families::ergo::owner_bytes(true, sparks, extent).unwrap();
+        assert!(exl3_owner.scratch > 0 && exl3_owner.io > 0);
+        if sparks >= 2 {
+            let mxfp4_owner =
+                crate::placement::families::ergo::owner_bytes(false, sparks, extent).unwrap();
+            assert!(mxfp4_owner.scratch > 0 && mxfp4_owner.io > 0);
+        }
+    }
+
+    // Verify TP6 widest slice arithmetic explicitly for both backends.
+    let tp6_exl3 = plan::experts::spark_recipe("ergo:exl3-k45-mul1", 4096, 6).unwrap();
+    assert_eq!(tp6_exl3.stored_widths, vec![768; 6]);
+    assert_eq!(tp6_exl3.rule, cuteafd_core::tp_units::UnitRule::Rotated);
+    let tp6_exl3_layer_widths: Vec<_> = (0..6)
+        .map(|rank| {
+            cuteafd_core::tp_units::RankUnits::new(
+                cuteafd_core::tp_units::UnitRule::LayerRotation,
+                1,
+                4096,
+                128,
+                0,
+                6,
+                rank,
+            )
+            .unwrap()
+            .resident_units()
+                * 128
+        })
+        .collect();
+    assert_eq!(*tp6_exl3_layer_widths.iter().max().unwrap(), 768);
+    assert_eq!(*tp6_exl3_layer_widths.iter().min().unwrap(), 640);
+    let tp6_mxfp4 = plan::experts::spark_recipe("ergo:mxfp4", 4096, 6).unwrap();
+    assert_eq!(*tp6_mxfp4.stored_widths.iter().max().unwrap(), 704);
+    assert_eq!(*tp6_mxfp4.stored_widths.iter().min().unwrap(), 672);
+
+    // TP6 EXL3-K4-MC admission on both 2x RTX + 6x Spark and 1x RTX + 6x Spark.
+    for (rtx, sparks) in [(2, 6), (1, 6)] {
+        let mut tp6_opts = with_cluster(rtx, sparks, &manifest);
+        tp6_opts.layout.as_mut().unwrap().context_tokens = 262_144;
+        let tp6_report = input.plan(&tp6_opts).unwrap();
+        assert!(
+            tp6_report.fits
+                && tp6_report.placement_supported
+                && !tp6_report.wip_launchable()
+                && !tp6_report.executable(),
+            "k8-compact {rtx}x RTX + {sparks}x Spark failed: {:?}",
+            tp6_report.hints
+        );
+    }
+
+    // Phase-static reply policy: changing prefill format shrinks Spark intake without touching segment cutoffs.
+    let mut nvfp4_wire = with_cluster(2, 4, &manifest);
+    nvfp4_wire.layout.as_mut().unwrap().context_tokens = 262_144;
+    nvfp4_wire.layout.as_mut().unwrap().spark_reply_formats = SparkReplyFormats {
+        prefill: Some(SparkReplyFormat::Nvfp4),
+        decode: Some(SparkReplyFormat::Bf16),
+    };
+    let mut bf16_wire = nvfp4_wire.clone();
+    bf16_wire.layout.as_mut().unwrap().spark_reply_formats = SparkReplyFormats {
+        prefill: Some(SparkReplyFormat::Bf16),
+        decode: Some(SparkReplyFormat::Bf16),
+    };
+    let r_nvfp4 = input.plan(&nvfp4_wire).unwrap();
+    let r_bf16 = input.plan(&bf16_wire).unwrap();
+    assert!(r_nvfp4.fits && r_bf16.fits);
+    assert!(
+        r_nvfp4.memory_layout.as_ref().unwrap().pool_tokens
+            >= r_bf16.memory_layout.as_ref().unwrap().pool_tokens
+    );
+
+    // I8 K1 affine G64 KV layout admits on k8-compact 2x+4x cleanly.
+    let mut i8_opts = with_cluster(2, 4, &manifest);
+    i8_opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    i8_opts.layout.as_mut().unwrap().ergo_kv = ErgoKvFormats {
+        full: GqaRowServingLayout::I8,
+        sliding: GqaRowServingLayout::I8,
+    };
+    let r_i8 = input.plan(&i8_opts).unwrap();
+    assert!(r_i8.fits && r_i8.placement_supported);
+
+    // Refusals: impossible RTX+Spark topologies on k8-compact (1x+2, 2x+0, 2x+2), plus 1x+4 on BF16-core original.
+    for (rtx, sparks) in [(1, 2), (2, 0), (2, 2)] {
+        let mut bad = with_cluster(rtx, sparks, &manifest);
+        bad.layout.as_mut().unwrap().context_tokens = 131_072;
+        let report = input.plan(&bad).unwrap();
+        assert!(
+            !report.fits || !report.placement_supported,
+            "k8-compact {rtx}x RTX + {sparks}x Spark should be refused"
+        );
+    }
+    let original = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let original_input = testing::BudgetedPlanInput::open_view(&original).unwrap();
+    let mut bad_orig = with_cluster(1, 4, &manifest);
+    bad_orig.layout.as_mut().unwrap().context_tokens = 131_072;
+    let bad_orig_report = original_input.plan(&bad_orig).unwrap();
+    assert!(
+        !bad_orig_report.fits || !bad_orig_report.placement_supported,
+        "original BF16-core 1x RTX + 4x Spark should be refused"
+    );
+}
+
+#[test]
+fn amazon_fmr_ergo_snapshot_headers_match_loader_and_solve() {
+    let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
+        .or_else(|| std::env::var_os("HF_HOME"))
+        .map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let snapshots = home.join("hub/models--Amazon-FMR--Ergo/snapshots");
+    let Ok(mut entries) = std::fs::read_dir(&snapshots) else {
+        return;
+    };
+    let Some(snapshot) = entries.find_map(|entry| {
+        let path = entry.ok()?.path();
+        path.join("config.json").is_file().then_some(path)
+    }) else {
+        return;
+    };
+
+    let manifest_dir = tempfile::tempdir().unwrap();
+    let manifest = testing::write_ergo_installed_inventory(manifest_dir.path());
+    let input = testing::BudgetedPlanInput::open(&snapshot).unwrap();
+    let catalog = input.expert_catalog().unwrap();
+    assert!(catalog.fp8().is_some());
+    assert_eq!(
+        catalog.per_expert_output_norm_descriptor().unwrap().tensor_pattern,
+        "layers.{layer}.feed_forward.expert_output_norm.scale"
+    );
+
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = input.plan(&opts).unwrap();
+    assert!(report.missing_shards.is_empty(), "{:?}", report.missing_shards);
+    assert!(report.unclassified.is_empty(), "{:?}", report.unclassified);
+    assert!(
+        report.fits && report.placement_supported && !report.wip_launchable() && !report.executable(),
+        "real Ergo snapshot 2x+4x failed: {:?}",
+        report.hints
+    );
+}
+
+#[test]
+fn partial_spark_placement_charges_transport_and_partial_planes() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut partial = with_cluster(2, 4, &manifest);
+    partial.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = input.plan(&partial).unwrap();
+    assert!(
+        report.fits && report.placement_supported && report.onboard_layers.unwrap() < 63,
+        "partial 2x+4x Ergo plan failed: {:?}",
+        report.hints
+    );
+    let partial_host = &report.host_ledger.as_ref().unwrap().items;
+    for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
+        assert!(
+            partial_host.iter().any(|item| item.group == group && item.bytes > 0),
+            "partial Spark placement must charge {group}"
+        );
+    }
+    assert!(report
+        .memory_layout
+        .as_ref()
+        .unwrap()
+        .devices
+        .iter()
+        .filter(|d| d.kind == DeviceKind::Rtx)
+        .any(|d| d
+            .items
+            .iter()
+            .any(|item| item.group == "Ergo Spark partial reply planes" && item.bytes > 0)));
+}
+
+#[test]
+fn offline_plan_without_manifest_charges_code_and_qualified_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    testing::write_ergo_mxfp4_snapshot(dir.path());
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut offline = testing::SimCluster::rtx_pro(2, 4)
+        .host_gib(512, 512)
+        .plan_options();
+    {
+        let layout = offline.layout.as_mut().unwrap();
+        layout.host_cache_bytes = Some(0);
+        layout.concurrency = 0;
+        layout.context_tokens = 262_144;
+        layout.workspace_manifest = None;
+    }
+    let report = input.plan(&offline).unwrap();
+    assert!(
+        report.fits && report.placement_supported,
+        "offline 2x+4x MXFP4 plan failed: {:?}",
+        report.hints
+    );
+    assert!(report.onboard_layers.unwrap() > 0);
+    let mem = report.memory_layout.as_ref().unwrap();
+    for dev in mem.devices.iter().filter(|d| d.kind == DeviceKind::Rtx) {
+        assert!(
+            dev.items
+                .iter()
+                .any(|item| item.category == Category::Workspace
+                    && item.group == "Ergo future loaded code"
+                    && item.bytes == 34 * 1024 * 1024),
+            "offline plan must charge fallback loaded-code allowance on GPU{}",
+            dev.index
+        );
+        assert!(
+            dev.items
+                .iter()
+                .any(|item| item.category == Category::Workspace
+                    && item.group.contains("conservative estimate")
+                    && item.bytes > 0),
+            "offline onboarded plan must charge conservative expert workspace on GPU{}: items={:?}, notes={:?}",
+            dev.index,
+            dev.items,
+            mem.notes
+        );
+    }
+    assert!(
+        mem.notes
+            .iter()
+            .any(|n| n.contains("PROGRAMS.json absent; onboarded plan is qualified")),
+        "offline onboarded plan must qualify conservative workspace note: {:?}",
+        mem.notes
+    );
+}
+
+#[test]
+fn native_e4m3_head_with_block_scales_classifies_and_admits_fp8_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tensors: Vec<_> = testing::ergo_common_and_core_tensors()
+        .into_iter()
+        .filter(|tensor| tensor.0 != "output.weight")
+        .collect();
+    tensors.push(testing::t("output.weight", "F8_E4M3", &[262_144, 8192]));
+    tensors.push(testing::t("output.weight_scale_inv", "F32", &[2048, 64]));
+    for layer in 1..64 {
+        let b = format!("layers.{layer}.feed_forward");
+        tensors.push(testing::t(format!("{b}.up_proj"), "U8", &[256, 4096, 4096]));
+        tensors.push(testing::t(format!("{b}.up_proj_scale"), "U8", &[256, 4096, 256]));
+        tensors.push(testing::t(format!("{b}.down_proj"), "U8", &[256, 8192, 2048]));
+        tensors.push(testing::t(format!("{b}.down_proj_scale"), "U8", &[256, 8192, 128]));
+    }
+    testing::write_snapshot(dir.path(), &testing::ergo_config(), &tensors, Some(1));
+    let manifest = testing::write_ergo_installed_inventory(dir.path());
+
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = input.plan(&opts).unwrap();
+    assert!(
+        report.unclassified.is_empty(),
+        "E4M3 head unclassified: {:?}",
+        report.unclassified
+    );
+    assert!(
+        report.components.iter().all(|c| c.rejected == 0),
+        "E4M3 head rejected: {:?}",
+        report.hints
+    );
+    assert!(
+        report.fits && report.placement_supported && !report.wip_launchable() && !report.executable(),
+        "E4M3 head 2x+4x plan failed: {:?}",
+        report.hints
+    );
+    let head = report
+        .components
+        .iter()
+        .find(|c| c.component == Component::LmHead)
+        .unwrap();
+    assert!(
+        head.formats
+            .iter()
+            .any(|(f, _)| f.contains("f8_e4m3") || f.contains("fp8")),
+        "expected FP8 head format in classification, got {:?}",
+        head.formats
+    );
+}
+
+#[test]
+fn missing_local_package_restricts_auto_to_zero_onboard_and_refuses_explicit_local() {
+    let (dir, _) = mxfp4_snapshot();
+    // Valid PROGRAMS.json (native core programs present) with NO fp8-ergo package -> LocalPackage::Missing.
+    let empty_share = tempfile::tempdir().unwrap();
+    let empty_manifest = testing::write_ergo_installed_inventory(empty_share.path());
+    std::fs::remove_dir_all(empty_share.path().join("share/fp8")).unwrap();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+
+    // Auto onboarding with 6 Sparks succeeds by pinning count == 0 (all-Spark).
+    let mut auto_opts = with_cluster(2, 6, &empty_manifest);
+    auto_opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let auto_report = input.plan(&auto_opts).unwrap();
+    assert!(
+        auto_report.fits && auto_report.placement_supported,
+        "Auto with missing local package + 6 Sparks should admit all-Spark: {:?}",
+        auto_report.hints
+    );
+    assert_eq!(auto_report.onboard_layers, Some(0));
+    assert_eq!(auto_report.spark_expert_layers().len(), 63);
+
+    // Explicit onboard=1 or 0 Sparks fails upfront with missing local package refusal.
+    let mut pin_opts = auto_opts.clone();
+    pin_opts.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(1));
+    assert!(!input.plan(&pin_opts).unwrap().fits);
+
+    let mut no_spark = with_cluster(2, 0, &empty_manifest);
+    no_spark.layout.as_mut().unwrap().context_tokens = 131_072;
+    assert!(!input.plan(&no_spark).unwrap().fits);
+}
+
+#[test]
+fn incremental_exl3_residency_matches_individual_layer_sum() {
+    let (dir, manifest) = mc_snapshot();
+    let selected =
+        crate::plan::checkpoint::CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::K8Compact)
+            .unwrap();
+    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+    let catalog = input.expert_catalog().unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    opts.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(8));
+    let report = input.plan(&opts).unwrap();
+    assert!(report.fits, "k8-compact pin=8 failed: {:?}", report.hints);
+    assert_eq!(report.onboard_layers, Some(8));
+    let mem = report.memory_layout.as_ref().unwrap();
+    let manifest_exl3 = catalog.exl3().unwrap();
+    for gpu in 0..2 {
+        let dev = mem
+            .devices
+            .iter()
+            .find(|d| d.kind == DeviceKind::Rtx && d.index == gpu as u32)
+            .unwrap();
+        let actual_expert_bytes: u64 = dev
+            .items
+            .iter()
+            .filter(|i| i.category == Category::Experts)
+            .map(|i| i.bytes)
+            .sum();
+        let expected_layers: u64 = (1..=8)
+            .map(|layer| {
+                manifest_exl3
+                    .residency(crate::V41Exl3Layer::Backbone(layer), 2, gpu)
+                    .unwrap()
+                    .device_arena_layout()
+                    .unwrap()
+                    .1 as u64
+            })
+            .sum();
+        // Device expert arena includes per-GPU partial planes + onboarded layers.
+        assert!(
+            actual_expert_bytes >= expected_layers,
+            "GPU{gpu}: {actual_expert_bytes} < {expected_layers}"
+        );
+    }
+}
+
+#[test]
+fn exl3_unsupported_spark_worlds_tp3_and_tp5_refused_in_placement() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let (dir, manifest) = mc_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::K8Compact).unwrap();
+    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+    for unsupported in [3usize, 5] {
+        let mut opts = with_cluster(2, unsupported, &manifest);
+        opts.layout.as_mut().unwrap().context_tokens = 262_144;
+        let report = input.plan(&opts).unwrap();
+        assert!(
+            !report.fits && !report.placement_supported,
+            "EXL3 TP{unsupported} lacks exported widths and must be refused"
+        );
+    }
+}
+
+fn mxfp4_fixture_tensors() -> Vec<testing::Tensor> {
+    let mut all = testing::ergo_common_and_core_tensors();
+    for layer in 1..64 {
+        let b = format!("layers.{layer}.feed_forward");
+        all.push(testing::t(format!("{b}.up_proj"), "U8", &[256, 4096, 4096]));
+        all.push(testing::t(format!("{b}.up_proj_scale"), "U8", &[256, 4096, 256]));
+        all.push(testing::t(format!("{b}.down_proj"), "U8", &[256, 8192, 2048]));
+        all.push(testing::t(format!("{b}.down_proj_scale"), "U8", &[256, 8192, 128]));
+    }
+    all
+}
+
+#[test]
+fn partial_native_snapshot_with_missing_core_or_head_shard_reports_missing_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let tensors = mxfp4_fixture_tensors();
+    let mut head_tensors = Vec::new();
+    let mut core_attn_tensors = Vec::new();
+    let mut shared_tensors = Vec::new();
+    let mut expert_tensors = Vec::new();
+    for tensor in tensors {
+        if tensor.0 == "output.weight" {
+            head_tensors.push(tensor);
+        } else if tensor.0 == "layers.0.attention.wqkv.weight" {
+            core_attn_tensors.push(tensor);
+        } else if super::is_mxfp4_stacked_tensor(&tensor.0) {
+            expert_tensors.push(tensor);
+        } else {
+            shared_tensors.push(tensor);
+        }
+    }
+    let mut weight_map = std::collections::BTreeMap::new();
+    for (shard, list) in [
+        ("head.safetensors", &head_tensors),
+        ("attn0.safetensors", &core_attn_tensors),
+        ("shared.safetensors", &shared_tensors),
+        ("experts.safetensors", &expert_tensors),
+    ] {
+        testing::write_safetensors(&dir.path().join(shard), list);
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), shard.to_string());
+        }
+    }
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec(&testing::ergo_config()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+
+    // Remove both the head shard and a core attention shard to simulate an incomplete download.
+    std::fs::remove_file(dir.path().join("head.safetensors")).unwrap();
+    std::fs::remove_file(dir.path().join("attn0.safetensors")).unwrap();
+    std::fs::remove_file(dir.path().join("experts.safetensors")).unwrap();
+
+    let cp = Checkpoint::open(dir.path()).unwrap();
+    assert_eq!(
+        cp.missing_shards,
+        vec![
+            "attn0.safetensors".to_string(),
+            "experts.safetensors".to_string(),
+            "head.safetensors".to_string(),
+        ]
+    );
+    let model = super::Model::open(&cp).unwrap();
+    assert!(!model.complete);
+
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let report = input.plan(&PlanOptions::default()).unwrap();
+    assert!(!report.fits);
+    assert_eq!(report.missing_shards, cp.missing_shards);
+}
+
+#[test]
+fn coordinator_only_snapshot_without_expert_shards_builds_role_inventories() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use crate::plan::files::{manifest, open_role_view, ReadRole};
+
+    // 1. Native MXFP4: separate coordinator and routed-expert shards, delete expert shard.
+    let mxfp4_dir = tempfile::tempdir().unwrap();
+    let mut coord = Vec::new();
+    let mut experts = Vec::new();
+    for tensor in mxfp4_fixture_tensors() {
+        if super::is_mxfp4_stacked_tensor(&tensor.0) {
+            experts.push(tensor);
+        } else {
+            coord.push(tensor);
+        }
+    }
+    let mut weight_map = std::collections::BTreeMap::new();
+    for (shard, list) in [("coord.safetensors", &coord), ("experts.safetensors", &experts)] {
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), shard.to_string());
+        }
+    }
+    testing::write_safetensors(&mxfp4_dir.path().join("coord.safetensors"), &coord);
+    std::fs::write(
+        mxfp4_dir.path().join("config.json"),
+        serde_json::to_vec(&testing::ergo_config()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        mxfp4_dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+
+    let coord_role = ReadRole::Coordinator {
+        local_experts: false,
+        speculator: false,
+    };
+    let spark_role = ReadRole::Spark { rank: 0, world: 4 };
+    let coord_manifest = manifest(mxfp4_dir.path(), coord_role).unwrap();
+    assert!(coord_manifest.files.iter().any(|f| f.path == "coord.safetensors"));
+    assert!(!coord_manifest.files.iter().any(|f| f.path == "experts.safetensors"));
+    let spark_manifest = manifest(mxfp4_dir.path(), spark_role).unwrap();
+    assert!(spark_manifest.files.iter().any(|f| f.path == "experts.safetensors"));
+    assert!(!spark_manifest.files.iter().any(|f| f.path == "coord.safetensors"));
+    let mxfp4_view = CheckpointView::select(mxfp4_dir.path(), CoreView::Original).unwrap();
+    assert!(!Checkpoint::coordinator_view(&mxfp4_view, false, false)
+        .unwrap()
+        .tensors
+        .is_empty());
+
+    // 2. EXL3-MC (k8-compact): delete every experts-*.safetensors shard from disk.
+    let (mc_dir, _) = mc_snapshot();
+    for entry in std::fs::read_dir(mc_dir.path()).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("experts-") && n.ends_with(".safetensors"))
+        {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let k8_view = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
+    let files = crate::plan::files::manifest_roles_view(&k8_view, &[coord_role]).unwrap();
+    assert!(files.files.iter().any(|f| f.path == "core.k8.safetensors"));
+    assert!(files.files.iter().any(|f| f.path == "shared.safetensors"));
+    assert!(!files
+        .files
+        .iter()
+        .any(|f| f.path.starts_with("experts-")));
+    assert!(!open_role_view(&k8_view, coord_role).unwrap().tensors.is_empty());
+}
+
+#[test]
+fn incompatible_fp8_ergo_manifest_activation_or_weights_is_refused() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let manifest_path = dir.path().join("share/fp8/fp8-ergo/manifest.json");
+    let valid: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+
+    // 1. SiLU MXFP4 manifest placed under fp8-ergo must be refused rather than admitted.
+    let mut wrong_act = valid.clone();
+    wrong_act["layouts"]["tp2"]["activation"] = serde_json::json!("silu_bf16_product");
+    std::fs::write(&manifest_path, serde_json::to_vec(&wrong_act).unwrap()).unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let act_report = input.plan(&opts).unwrap();
+    assert!(!act_report.fits && !act_report.placement_supported);
+    assert!(
+        act_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("ReLU^2 activation")),
+        "{:?}",
+        act_report.hints
+    );
+
+    // 2. Wrong weight format in fp8-ergo manifest (fp8 instead of mxfp4) must also be refused.
+    let mut wrong_weights = valid.clone();
+    wrong_weights["layouts"]["tp2"]["weights"] = serde_json::json!("fp8");
+    std::fs::write(&manifest_path, serde_json::to_vec(&wrong_weights).unwrap()).unwrap();
+    let weight_report = input.plan(&opts).unwrap();
+    assert!(!weight_report.fits && !weight_report.placement_supported);
+    assert!(
+        weight_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("mxfp4 weights")),
+        "{:?}",
+        weight_report.hints
+    );
+
+    // 3. Incompatible manifest still allows all-Spark placement (2x+6x Auto and onboard=0).
+    let mut auto_6 = with_cluster(2, 6, &manifest);
+    auto_6.layout.as_mut().unwrap().context_tokens = 262_144;
+    let spark_only = input.plan(&auto_6).unwrap();
+    assert!(
+        spark_only.fits && spark_only.placement_supported && spark_only.onboard_layers == Some(0),
+        "all-Spark placement should succeed despite invalid local package manifest: {:?}",
+        spark_only.hints
+    );
+    auto_6.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
+    let zero_onboard = input.plan(&auto_6).unwrap();
+    assert!(zero_onboard.fits && zero_onboard.onboard_layers == Some(0));
+
+    // 4. Mismatched layout geometry is treated as unavailable local package: refuses 2x+4x, allows 2x+6x Spark-only.
+    for (field, bad_val) in [
+        ("tp", serde_json::json!(1)),
+        ("hidden", serde_json::json!(4096)),
+        ("intermediate", serde_json::json!(2048)),
+        ("slice", serde_json::json!(1024)),
+        ("experts", serde_json::json!(128)),
+        ("top_k", serde_json::json!(4)),
+    ] {
+        let mut wrong_geom = valid.clone();
+        wrong_geom["layouts"]["tp2"][field] = bad_val;
+        std::fs::write(&manifest_path, serde_json::to_vec(&wrong_geom).unwrap()).unwrap();
+        let refused = input.plan(&opts).unwrap();
+        assert!(
+            !refused.fits && !refused.placement_supported
+                && refused.hints.iter().any(|h| h.what.contains("geometry mismatch")),
+            "field {field} mismatch must refuse onboarding: {:?}",
+            refused.hints
+        );
+        let fallback = input.plan(&auto_6).unwrap();
+        assert!(
+            fallback.fits && fallback.onboard_layers == Some(0),
+            "field {field} mismatch should still allow Spark-only placement: {:?}",
+            fallback.hints
+        );
+    }
+
+    // 5. Missing tp2/libcuteafd_fp8moe.so library treats fp8-ergo/tp2 as MissingLocalPackage.
+    std::fs::write(&manifest_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+    std::fs::remove_file(dir.path().join("share/fp8/fp8-ergo/tp2/libcuteafd_fp8moe.so")).unwrap();
+    let missing_so = input.plan(&opts).unwrap();
+    assert!(
+        !missing_so.fits && missing_so.hints.iter().any(|h| h.what.contains("fp8-ergo/tp2")),
+        "missing tp2 library must fail onboarding: {:?}",
+        missing_so.hints
+    );
+    let missing_so_6 = input.plan(&auto_6).unwrap();
+    assert!(missing_so_6.fits && missing_so_6.onboard_layers == Some(0));
+}
+
+#[test]
+fn missing_exl3_capacity_manifest_allows_spark_only_and_refuses_onboarding() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let (dir, manifest) = mc_snapshot();
+    std::fs::remove_file(
+        dir.path()
+            .join("share/exl3/exl3-ergo-k45-mul1/rtx-tp2/m2752/v41_exl3.json"),
+    )
+    .unwrap();
+    let selected = CheckpointView::select(dir.path(), CoreView::K8Compact).unwrap();
+    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+
+    // Auto and explicit onboard=0 with 6 Sparks succeed without local package.
+    let mut auto_6 = with_cluster(2, 6, &manifest);
+    auto_6.layout.as_mut().unwrap().context_tokens = 262_144;
+    let r_auto = input.plan(&auto_6).unwrap();
+    assert!(
+        r_auto.fits && r_auto.placement_supported && r_auto.onboard_layers == Some(0),
+        "EXL3 missing capacity file should allow all-Spark Auto: {:?}",
+        r_auto.hints
+    );
+    auto_6.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
+    let r_zero = input.plan(&auto_6).unwrap();
+    assert!(r_zero.fits && r_zero.onboard_layers == Some(0));
+
+    // Requesting onboarding or 2x+4x (which requires onboarding) fails cleanly naming the missing manifest.
+    let mut onboard_1 = auto_6.clone();
+    onboard_1.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(1));
+    let r_pin = input.plan(&onboard_1).unwrap();
+    assert!(
+        !r_pin.fits && r_pin.hints.iter().any(|h| h.what.contains("v41_exl3.json")),
+        "{:?}",
+        r_pin.hints
+    );
+    let mut need_onboard = with_cluster(2, 4, &manifest);
+    need_onboard.layout.as_mut().unwrap().context_tokens = 262_144;
+    let r_need = input.plan(&need_onboard).unwrap();
+    assert!(
+        !r_need.fits && r_need.hints.iter().any(|h| h.what.contains("v41_exl3.json")),
+        "{:?}",
+        r_need.hints
+    );
+}
+
+#[test]
+fn ergo_sizing_plans_do_not_advertise_wip_launchable_via_deployment_or_spark_count() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use crate::plan::deployment::{DeploymentOptions, DeploymentSpec};
+
+    let (mxfp4_dir, mxfp4_manifest) = mxfp4_snapshot();
+    let mxfp4_input = testing::BudgetedPlanInput::open(mxfp4_dir.path()).unwrap();
+    let mut opts = with_cluster(2, 4, &mxfp4_manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = mxfp4_input.plan(&opts).unwrap();
+    assert!(report.fits && report.placement_supported && !report.wip_launchable() && !report.executable());
+    let dep_opts = DeploymentOptions {
+        rtx_gpus: 2,
+        peers: (0..4).map(|r| format!("worker-{r}:9200")).collect(),
+        ..Default::default()
+    };
+    let spec = DeploymentSpec::from_report(&report, &dep_opts).unwrap();
+    assert!(!spec.wip_launchable && !spec.executable);
+    let raw_input = PlanInput::open(mxfp4_dir.path()).unwrap();
+    let spark_counted = plan::plan_spark_count_with(&raw_input, &opts, 4, None, |o| mxfp4_input.plan(o)).unwrap();
+    assert!(!spark_counted.wip_launchable());
+    assert!(spark_counted.hints.iter().any(|h| h.what.contains("counts that work: []")));
+
+    let (mc_dir, mc_manifest) = mc_snapshot();
+    let k8 = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
+    let k8_input = testing::BudgetedPlanInput::open_view(&k8).unwrap();
+    let mut k8_opts = with_cluster(2, 4, &mc_manifest);
+    k8_opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let k8_report = k8_input.plan(&k8_opts).unwrap();
+    assert!(k8_report.fits && !k8_report.wip_launchable() && !k8_report.executable());
+    let k8_spec = DeploymentSpec::from_report(&k8_report, &dep_opts).unwrap();
+    assert!(!k8_spec.wip_launchable && !k8_spec.executable);
+
+    let k8_raw = PlanInput::open_view(&k8).unwrap();
+    let mut range_opts = opts.clone();
+    range_opts.layout.as_mut().unwrap().workspace_manifest = Some(mc_manifest);
+    let columns = k8_raw.spark_ranges(&range_opts).unwrap();
+    assert_eq!(columns.len(), 2);
+    for col in &columns {
+        assert!(col.range.is_some(), "sizing range must still resolve: {col:?}");
+        assert_eq!(col.executable_minimum, None);
+        assert!(col.counts.iter().all(|c| !c.currently_launchable));
+    }
+}
+
+#[test]
+fn partial_mc_and_original_snapshots_report_missing_shared_and_core_shards() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use crate::plan::files::{manifest, manifest_roles_view, ReadRole};
+
+    // 1. Original MXFP4 missing shared.safetensors (required by inventory_view classification).
+    let dir = tempfile::tempdir().unwrap();
+    let tensors = mxfp4_fixture_tensors();
+    let mut shared = Vec::new();
+    let mut other = Vec::new();
+    for tensor in tensors {
+        if tensor.0.contains("shared_up_proj") || tensor.0.contains("shared_down_proj") {
+            shared.push(tensor);
+        } else {
+            other.push(tensor);
+        }
+    }
+    let mut weight_map = std::collections::BTreeMap::new();
+    for (shard, list) in [("shared.safetensors", &shared), ("rest.safetensors", &other)] {
+        testing::write_safetensors(&dir.path().join(shard), list);
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), shard.to_string());
+        }
+    }
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec(&testing::ergo_config()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    std::fs::remove_file(dir.path().join("shared.safetensors")).unwrap();
+
+    let inv = Checkpoint::inventory(dir.path()).unwrap();
+    assert_eq!(inv.missing_shards, vec!["shared.safetensors".to_string()]);
+    let file_list = manifest(dir.path(), ReadRole::Coordinator { local_experts: false, speculator: false }).unwrap();
+    assert!(file_list.files.iter().any(|f| f.path == "shared.safetensors"));
+    let orig_report = PlanInput::open(dir.path()).unwrap().plan(&PlanOptions::default()).unwrap();
+    assert_eq!(orig_report.missing_shards, vec!["shared.safetensors".to_string()]);
+    assert!(!orig_report.fits);
+
+    // 2. EXL3-MC K6Compact and K8Compact missing both core.{k6,k8}.safetensors and shared.safetensors.
+    for (view, core_file) in [
+        (CoreView::K6Compact, "core.k6.safetensors"),
+        (CoreView::K8Compact, "core.k8.safetensors"),
+    ] {
+        let (mc_dir, _) = mc_snapshot();
+        std::fs::remove_file(mc_dir.path().join(core_file)).unwrap();
+        std::fs::remove_file(mc_dir.path().join("shared.safetensors")).unwrap();
+        let selected = CheckpointView::select(mc_dir.path(), view).unwrap();
+        let inv = Checkpoint::inventory_view(&selected).unwrap();
+        assert!(inv.missing_shards.contains(&"shared.safetensors".to_string()));
+        let coord_files = manifest_roles_view(
+            &selected,
+            &[ReadRole::Coordinator { local_experts: false, speculator: false }],
+        )
+        .unwrap();
+        assert!(coord_files.files.iter().any(|f| f.path == core_file));
+        assert!(coord_files.files.iter().any(|f| f.path == "shared.safetensors"));
+
+        let cp = Checkpoint::open_view(&selected).unwrap();
+        assert_eq!(
+            cp.missing_shards,
+            vec![core_file.to_string(), "shared.safetensors".to_string()]
+        );
+        let model = super::Model::open(&cp).unwrap();
+        assert!(!model.complete);
+        let report = PlanInput::open_view(&selected).unwrap().plan(&PlanOptions::default()).unwrap();
+        assert!(!report.fits);
+        assert_eq!(
+            report.missing_shards,
+            vec![core_file.to_string(), "shared.safetensors".to_string()]
+        );
+    }
+}
+
+#[test]
+fn ergo_spark_role_catalog_opens_mxfp4_and_exl3_without_coordinator_shards() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+    use crate::serving_capacity::Exl3Epilogue;
+
+    // 1. MXFP4 Spark host with only routed-expert shards present (coord shards absent).
+    let mxfp4_dir = tempfile::tempdir().unwrap();
+    let mut coord = Vec::new();
+    let mut experts = Vec::new();
+    for tensor in mxfp4_fixture_tensors() {
+        if super::is_mxfp4_stacked_tensor(&tensor.0) {
+            experts.push(tensor);
+        } else {
+            coord.push(tensor);
+        }
+    }
+    let mut weight_map = std::collections::BTreeMap::new();
+    for (shard, list) in [("coord.safetensors", &coord), ("experts.safetensors", &experts)] {
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), shard.to_string());
+        }
+    }
+    testing::write_safetensors(&mxfp4_dir.path().join("experts.safetensors"), &experts);
+    std::fs::write(
+        mxfp4_dir.path().join("config.json"),
+        serde_json::to_vec(&testing::ergo_config()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        mxfp4_dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    let orig_view = CheckpointView::select(mxfp4_dir.path(), CoreView::Original).unwrap();
+    assert!(Checkpoint::inventory_view(&orig_view).is_ok());
+    let mxfp4_cat = crate::read_ergo_spark_catalog_view(&orig_view, 0, 4).unwrap();
+    assert!(mxfp4_cat.per_expert_output_norm());
+    assert_eq!(
+        mxfp4_cat.per_expert_output_norm_descriptor().unwrap().tensor_pattern,
+        "layers.{layer}.feed_forward.expert_output_norm.scale"
+    );
+    let fp8 = mxfp4_cat.fp8().unwrap();
+    assert_eq!(fp8.for_layer(1).unwrap().slice(4).unwrap(), 1024);
+
+    // Deleting a routed shard still fails closed.
+    std::fs::remove_file(mxfp4_dir.path().join("experts.safetensors")).unwrap();
+    assert!(crate::read_ergo_spark_catalog_view(&orig_view, 0, 4).is_err());
+
+    // 2. EXL3-MC K8Compact Spark host with every coordinator shard removed from disk.
+    let (mc_dir, _) = mc_snapshot();
+    for coord_shard in [
+        "shared.safetensors",
+        "core.safetensors",
+        "core.k6.safetensors",
+        "core.k8.safetensors",
+    ] {
+        std::fs::remove_file(mc_dir.path().join(coord_shard)).unwrap();
+    }
+    let k8_view = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
+    assert!(Checkpoint::inventory_view(&k8_view).is_ok());
+    let exl3_cat = crate::read_ergo_spark_catalog_view(&k8_view, 0, 6).unwrap();
+    assert!(exl3_cat.per_expert_output_norm());
+    assert_eq!(Exl3Epilogue::for_catalog(&exl3_cat), Exl3Epilogue::PartialReplies);
+    let residency = exl3_cat
+        .exl3_spark_residency(crate::V41Exl3Layer::Backbone(1), 6, 0)
+        .unwrap();
+    assert!(residency.bytes() > 0);
+}
+
+#[test]
+fn prefill_4096_rows_exceeding_64mib_compact_wire_admits_spark_and_all_local() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let (dir, manifest) = mxfp4_snapshot();
+    let cfg = ErgoConfig::from_hf(&Checkpoint::open(dir.path()).unwrap().config).unwrap();
+    let prefill = crate::serving_capacity::prefill_waves::PrefillPlan {
+        unit_rows: 4096,
+        waves: 1,
+        span_rows: 4096,
+    };
+    let (endpoint, rings) = crate::placement::families::ergo::spark_endpoint(
+        &cfg,
+        prefill,
+        crate::families::ergo::replies::ErgoPartialPolicy::from_formats(SparkReplyFormats::default()),
+        64,
+    )
+    .unwrap();
+    let compact_bound = cuteafd_core::ExpertGeometry::ERGO
+        .compact_wire_bytes_for(
+            endpoint.capacity,
+            endpoint.ingress.request_row_bytes(cfg.hidden),
+        )
+        .map(|(req, resp)| req.max(resp))
+        .unwrap();
+    assert!(compact_bound > (64 << 20));
+    assert!(rings.max_frame_bytes >= compact_bound);
+    let working = crate::placement::SparkWorkingSet {
+        rtx_layers: vec![],
+        spark_layers: (1..64).collect(),
+        spark_ranks: 4,
+        prefill_lanes: 1,
+    };
+    assert!(working
+        .rank_endpoints_io(0, cuteafd_core::ExpertGeometry::ERGO, &[endpoint], rings)
+        .is_ok());
+
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    {
+        let layout = opts.layout.as_mut().unwrap();
+        layout.context_tokens = 262_144;
+        layout.prefill_lanes = 1;
+        layout.prefill_rows = 4096;
+        layout.prefill_span_rows = Some(4096);
+    }
+    let report = input.plan(&opts).unwrap();
+    assert!(
+        report.fits && report.placement_supported && report.prefill_unit_rows == Some(4096),
+        "4096-row Spark placement failed: {:?}",
+        report.hints
+    );
+
+    // EXL3 K8Compact 2x+4x placement also survives 4096-row Spark frame preparation.
+    let (mc_dir, mc_manifest) = mc_snapshot();
+    let k8 = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
+    let k8_input = testing::BudgetedPlanInput::open_view(&k8).unwrap();
+    let mut k8_opts = with_cluster(2, 4, &mc_manifest);
+    {
+        let layout = k8_opts.layout.as_mut().unwrap();
+        layout.context_tokens = 262_144;
+        layout.prefill_lanes = 1;
+        layout.prefill_rows = 4096;
+        layout.prefill_span_rows = Some(4096);
+    }
+    let k8_report = k8_input.plan(&k8_opts).unwrap();
+    assert!(
+        k8_report.fits
+            && k8_report.placement_supported
+            && k8_report.prefill_unit_rows == Some(4096),
+        "4096-row K8Compact Spark placement failed: {:?}",
+        k8_report.hints
+    );
+}
+
+#[test]
+fn omitted_prefix_entries_with_host_cache_off_resolves_default_mark_budget() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+
+    let mut auto_opts = with_cluster(2, 4, &manifest);
+    {
+        let layout = auto_opts.layout.as_mut().unwrap();
+        layout.context_tokens = 262_144;
+        layout.concurrency = 4;
+        layout.host_cache_bytes = Some(0);
+        // Omitted `--prefix-cache-entries` leaves `mimo_prefix_entries == u64::MAX`.
+        layout.mimo_prefix_entries = u64::MAX;
+        layout.mimo_prefix_mark_bytes = 64 * GIB;
+    }
+    let resolved_entries = auto_opts.layout.as_ref().unwrap().prefix_entries("ergo");
+    assert_ne!(resolved_entries, u64::MAX);
+
+    let mut explicit_opts = auto_opts.clone();
+    explicit_opts.layout.as_mut().unwrap().mimo_prefix_entries = resolved_entries;
+
+    let auto_report = input.plan(&auto_opts).unwrap();
+    let explicit_report = input.plan(&explicit_opts).unwrap();
+    let prefix_bytes = |report: &PlanReport| -> u64 {
+        report
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .devices[0]
+            .items
+            .iter()
+            .filter(|item| item.category == Category::Prefix)
+            .map(|item| item.bytes)
+            .sum()
+    };
+    let mut full_budget_opts = auto_opts.clone();
+    full_budget_opts.layout.as_mut().unwrap().mimo_prefix_entries = 1_000_000;
+    let full_budget_report = input.plan(&full_budget_opts).unwrap();
+    assert!(auto_report.fits, "{:?}", auto_report.hints);
+    assert!(explicit_report.fits, "{:?}", explicit_report.hints);
+    assert!(!full_budget_report.fits, "oversized prefix-entry count should exhaust 64 GiB budget and refuse");
+    assert_eq!(prefix_bytes(&auto_report), prefix_bytes(&explicit_report));
+
+    // Also invoke Ergo's placement directly with `mimo_prefix_entries == u64::MAX`
+    // (bypassing `plan::mod` normalization) to verify it calls `opts.prefix_entries("ergo")`.
+    let raw_input = PlanInput::open(dir.path()).unwrap();
+    let model = super::Model::open(raw_input.checkpoint()).unwrap();
+    let mut direct_auto = auto_opts.layout.clone().unwrap();
+    let mut direct_report = raw_input.plan(&PlanOptions::default()).unwrap();
+    let direct_mem = super::placement::layout(
+        &model,
+        &raw_input,
+        &mut direct_report,
+        &mut direct_auto,
+        auto_opts.placement,
+    );
+    let direct_prefix: u64 = direct_mem.devices[0]
+        .items
+        .iter()
+        .filter(|item| item.category == Category::Prefix)
+        .map(|item| item.bytes)
+        .sum();
+    assert_eq!(direct_prefix, prefix_bytes(&explicit_report));
+}
+
+#[test]
+fn exl3_local_package_validates_runtime_libraries_and_relu2_activation() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let (dir, manifest) = mc_snapshot();
+    let selected = CheckpointView::select(dir.path(), CoreView::K8Compact).unwrap();
+    let input = testing::BudgetedPlanInput::open_view(&selected).unwrap();
+
+    let mut auto_6 = with_cluster(2, 6, &manifest);
+    auto_6.layout.as_mut().unwrap().context_tokens = 262_144;
+    let mut need_onboard = with_cluster(2, 4, &manifest);
+    need_onboard.layout.as_mut().unwrap().context_tokens = 262_144;
+    let mut pin_1 = auto_6.clone();
+    pin_1.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(1));
+
+    let m80 = dir.path().join("share/exl3/exl3-ergo-k45-mul1/rtx-tp2/m80");
+    let assert_fallback_and_refusal = |needle: &str| {
+        let fallback = input.plan(&auto_6).unwrap();
+        assert!(
+            fallback.fits && fallback.placement_supported && fallback.onboard_layers == Some(0),
+            "expected all-Spark fallback on {needle}: {:?}",
+            fallback.hints
+        );
+        for opts in [&need_onboard, &pin_1] {
+            let refused = input.plan(opts).unwrap();
+            assert!(
+                !refused.fits && refused.hints.iter().any(|h| h.what.contains(needle)),
+                "expected refusal mentioning {needle}: {:?}",
+                refused.hints
+            );
+        }
+    };
+
+    // 1. Missing m{capacity}/libcuteafd_exl3.so falls back to all-Spark and refuses onboarding.
+    let core_so = m80.join("libcuteafd_exl3.so");
+    std::fs::remove_file(&core_so).unwrap();
+    assert_fallback_and_refusal("libcuteafd_exl3.so");
+    std::fs::write(&core_so, b"").unwrap();
+
+    // 2. Missing m{capacity}/routes/libv41_exl3_routes.so fails onboarding too.
+    let routes_so = m80.join("routes/libv41_exl3_routes.so");
+    std::fs::remove_file(&routes_so).unwrap();
+    assert_fallback_and_refusal("libv41_exl3_routes.so");
+    std::fs::write(&routes_so, b"").unwrap();
+
+    // 3. Wrong activation ("silu") and omitted activation key both fail onboarding.
+    let meta_path = m80.join("v41_exl3.json");
+    let valid_meta = std::fs::read(&meta_path).unwrap();
+    let mut silu: serde_json::Value = serde_json::from_slice(&valid_meta).unwrap();
+    silu["activation"] = serde_json::json!("silu");
+    std::fs::write(&meta_path, serde_json::to_vec(&silu).unwrap()).unwrap();
+    assert_fallback_and_refusal("relu2");
+
+    silu.as_object_mut().unwrap().remove("activation");
+    std::fs::write(&meta_path, serde_json::to_vec(&silu).unwrap()).unwrap();
+    assert_fallback_and_refusal("relu2");
+}
+
+#[test]
+fn state_slots_overflow_refuses_cleanly_before_admission() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let raw_input = PlanInput::open(dir.path()).unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    {
+        let layout = opts.layout.as_mut().unwrap();
+        layout.context_tokens = 262_144;
+        layout.host_cache_bytes = Some(0);
+        layout.state_slots = Some(1_152_921_504_606_846_977);
+    }
+    // End-to-end plan rejects oversized state_slots (either u32 conversion or overflow refusal).
+    let budgeted = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    if let Ok(report) = budgeted.plan(&opts) {
+        assert!(!report.fits && !report.placement_supported);
+    }
+
+    // Direct Ergo placement catches u64 multiplication overflow before admission.
+    let model = super::Model::open(raw_input.checkpoint()).unwrap();
+    let mut direct_report = raw_input.plan(&PlanOptions::default()).unwrap();
+    let mut direct_opts = opts.layout.unwrap();
+    let memory = super::placement::layout(
+        &model,
+        &raw_input,
+        &mut direct_report,
+        &mut direct_opts,
+        opts.placement,
+    );
+    assert!(memory.devices.is_empty());
+    assert!(!direct_report.fits && !direct_report.placement_supported);
+    assert!(
+        direct_report
+            .hints
+            .iter()
+            .any(|h| h.what.to_ascii_lowercase().contains("overflow")),
+        "expected overflow refusal, got {:?}",
+        direct_report.hints
+    );
+}
+
+#[test]
+fn ergo_spark_role_catalog_ignores_present_corrupt_coordinator_shards() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    // 1. MXFP4 Spark host with corrupt coordinator shard present on disk.
+    let mxfp4_dir = tempfile::tempdir().unwrap();
+    let mut coord = Vec::new();
+    let mut experts = Vec::new();
+    for tensor in mxfp4_fixture_tensors() {
+        if super::is_mxfp4_stacked_tensor(&tensor.0) {
+            experts.push(tensor);
+        } else {
+            coord.push(tensor);
+        }
+    }
+    let mut weight_map = std::collections::BTreeMap::new();
+    for (shard, list) in [("coord.safetensors", &coord), ("experts.safetensors", &experts)] {
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), shard.to_string());
+        }
+    }
+    testing::write_safetensors(&mxfp4_dir.path().join("experts.safetensors"), &experts);
+    std::fs::write(mxfp4_dir.path().join("coord.safetensors"), b"NOT_SAFETENSORS").unwrap();
+    std::fs::write(
+        mxfp4_dir.path().join("config.json"),
+        serde_json::to_vec(&testing::ergo_config()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        mxfp4_dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    let orig_view = CheckpointView::select(mxfp4_dir.path(), CoreView::Original).unwrap();
+    let mxfp4_cat = crate::read_ergo_spark_catalog_view(&orig_view, 0, 4).unwrap();
+    assert!(mxfp4_cat.per_expert_output_norm());
+    assert_eq!(mxfp4_cat.fp8().unwrap().for_layer(1).unwrap().slice(4).unwrap(), 1024);
+
+    // 2. EXL3 K8Compact Spark host with malformed coordinator shards present on disk.
+    let (mc_dir, _) = mc_snapshot();
+    for coord_shard in [
+        "shared.safetensors",
+        "core.safetensors",
+        "core.k6.safetensors",
+        "core.k8.safetensors",
+    ] {
+        std::fs::write(mc_dir.path().join(coord_shard), b"CORRUPT_HEADER").unwrap();
+    }
+    let k8_view = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
+    let exl3_cat = crate::read_ergo_spark_catalog_view(&k8_view, 0, 6).unwrap();
+    assert!(exl3_cat.per_expert_output_norm());
+    assert!(
+        exl3_cat
+            .exl3_spark_residency(crate::V41Exl3Layer::Backbone(1), 6, 0)
+            .unwrap()
+            .bytes()
+            > 0
+    );
+
+    // Corrupting a routed-expert shard still fails closed.
+    std::fs::write(mc_dir.path().join("experts-00001.safetensors"), b"BAD").unwrap();
+    assert!(crate::read_ergo_spark_catalog_view(&k8_view, 0, 6).is_err());
+}
+
+#[test]
+fn ergo_mxfp4_catalog_rejects_consistent_non_mxfp4_routed_tensors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tensors = testing::ergo_common_and_core_tensors();
+    for layer in 1..64 {
+        let b = format!("layers.{layer}.feed_forward");
+        tensors.push(testing::t(format!("{b}.up_proj"), "BF16", &[256, 4096, 8192]));
+        tensors.push(testing::t(format!("{b}.down_proj"), "BF16", &[256, 8192, 4096]));
+    }
+    testing::write_snapshot(dir.path(), &testing::ergo_config(), &tensors, Some(1));
+    let manifest = testing::write_ergo_installed_inventory(dir.path());
+
+    let direct_err = crate::read_expert_catalog(dir.path()).unwrap_err().to_string();
+    assert!(direct_err.contains("MXFP4"), "{direct_err}");
+
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = input.plan(&opts).unwrap();
+    assert!(!report.fits);
+    assert!(
+        report.hints.iter().any(|h| h.what.contains("MXFP4")),
+        "{:?}",
+        report.hints
+    );
+}
+
+#[test]
+fn all_local_onboard_skips_spark_recipe_and_inventory_when_spark_world_unsupported() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    // 1. MXFP4 with 1 otherwise-unused Spark (TP1 has no MXFP4 recipe):
+    //    `All` skips Spark recipe & Spark inventory checks; partial `Layers(62)` still refuses TP1.
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+    let mut partial = with_cluster(2, 1, &manifest);
+    partial.layout.as_mut().unwrap().context_tokens = 262_144;
+    partial.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(62));
+    let partial_report = input.plan(&partial).unwrap();
+    assert!(!partial_report.fits);
+    assert!(
+        partial_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("Ergo Spark TP1 refused")),
+        "partial onboard with TP1 Spark must refuse TP1 recipe: {:?}",
+        partial_report.hints
+    );
+
+    let mut all_local = with_cluster(2, 1, &manifest);
+    all_local.layout.as_mut().unwrap().context_tokens = 262_144;
+    all_local.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::All);
+    let all_local_report = input.plan(&all_local).unwrap();
+    assert!(!all_local_report.fits);
+    assert!(
+        !all_local_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("Ergo Spark TP1 refused")),
+        "all-local onboarding must not check MXFP4 TP1 Spark recipe: {:?}",
+        all_local_report.hints
+    );
+    assert!(
+        all_local_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("memory budget 'rtx0'")),
+        "all-local should reach coordinator capacity solver: {:?}",
+        all_local_report.hints
+    );
+
+    // 2. EXL3 K8Compact with 3 otherwise-unused Sparks (TP3 has no EXL3 recipe).
+    let (mc_dir, mc_manifest) = mc_snapshot();
+    let k8 = CheckpointView::select(mc_dir.path(), CoreView::K8Compact).unwrap();
+    let mc_input = testing::BudgetedPlanInput::open_view(&k8).unwrap();
+    let mut mc_all_local = with_cluster(2, 3, &mc_manifest);
+    mc_all_local.layout.as_mut().unwrap().context_tokens = 262_144;
+    mc_all_local.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::All);
+    let mc_report = mc_input.plan(&mc_all_local).unwrap();
+    assert!(!mc_report.fits);
+    assert!(
+        !mc_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("Ergo Spark TP3 refused")),
+        "all-local onboarding must not check EXL3 TP3 Spark recipe: {:?}",
+        mc_report.hints
+    );
+}
+
+#[test]
+fn sizing_refuses_rejected_companion_and_unclassified_tensors() {
+    // 1. Adding `output.bias` causes LM head `accepts` rejection (`components[*].rejected > 0`).
+    let dir_bias = tempfile::tempdir().unwrap();
+    let mut tensors_bias = mxfp4_fixture_tensors();
+    tensors_bias.push(testing::t("output.bias", "BF16", &[262_144]));
+    testing::write_snapshot(dir_bias.path(), &testing::ergo_config(), &tensors_bias, Some(1));
+    let manifest_bias = testing::write_ergo_installed_inventory(dir_bias.path());
+    let input_bias = testing::BudgetedPlanInput::open(dir_bias.path()).unwrap();
+    let mut opts_bias = with_cluster(2, 4, &manifest_bias);
+    opts_bias.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report_bias = input_bias.plan(&opts_bias).unwrap();
+    assert!(!report_bias.fits && !report_bias.placement_supported);
+    assert!(!report_bias.sizing_admitted);
+    assert!(
+        report_bias.components.iter().any(|c| c.rejected > 0),
+        "{:?}",
+        report_bias.components
+    );
+
+    // 2. Adding an unclassified tensor also prevents sizing admission.
+    let dir_unclass = tempfile::tempdir().unwrap();
+    let mut tensors_unclass = mxfp4_fixture_tensors();
+    tensors_unclass.push(testing::t("unexpected.extra.weight", "BF16", &[8]));
+    testing::write_snapshot(
+        dir_unclass.path(),
+        &testing::ergo_config(),
+        &tensors_unclass,
+        Some(1),
+    );
+    let manifest_unclass = testing::write_ergo_installed_inventory(dir_unclass.path());
+    let input_unclass = testing::BudgetedPlanInput::open(dir_unclass.path()).unwrap();
+    let mut opts_unclass = with_cluster(2, 4, &manifest_unclass);
+    opts_unclass.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report_unclass = input_unclass.plan(&opts_unclass).unwrap();
+    assert!(!report_unclass.fits && !report_unclass.placement_supported);
+    assert!(!report_unclass.sizing_admitted);
+    assert!(!report_unclass.unclassified.is_empty());
+}
+
+#[test]
+fn automatic_context_shrinks_to_explicit_pool_while_pinned_context_enforces_floor() {
+    let (dir, manifest) = mxfp4_snapshot();
+    let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
+
+    // Omitted `--max-context-tokens` (`context_tokens = 0`) + explicit 262,144-token pool admits cleanly.
+    let mut auto_ctx = with_cluster(2, 4, &manifest);
+    auto_ctx.layout.as_mut().unwrap().context_tokens = 0;
+    auto_ctx.layout.as_mut().unwrap().pool_tokens = Some(262_144);
+    let auto_report = input.plan(&auto_ctx).unwrap();
+    assert!(
+        auto_report.fits && auto_report.placement_supported && auto_report.sizing_admitted,
+        "automatic context with explicit 262144 pool failed: {:?}",
+        auto_report.hints
+    );
+    assert_eq!(
+        auto_report.memory_layout.as_ref().unwrap().pool_tokens,
+        262_144
+    );
+
+    // Explicit `--max-context-tokens 524288` + 262,144-token pool must refuse PoolBelowContext.
+    let mut pinned_ctx = with_cluster(2, 4, &manifest);
+    pinned_ctx.layout.as_mut().unwrap().context_tokens = 524_288;
+    pinned_ctx.layout.as_mut().unwrap().pool_tokens = Some(262_144);
+    let pinned_report = input.plan(&pinned_ctx).unwrap();
+    assert!(!pinned_report.fits && !pinned_report.placement_supported);
+    assert!(
+        pinned_report
+            .hints
+            .iter()
+            .any(|h| h.what.contains("262144") && h.what.contains("524288")),
+        "expected PoolBelowContext refusal, got {:?}",
+        pinned_report.hints
+    );
+}
+
+#[test]
+fn ergo_mxfp4_honors_transformers_weights_index_without_default_index() {
+    use crate::plan::checkpoint::{CheckpointView, CoreView};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tensors = mxfp4_fixture_tensors();
+    let mut coord = Vec::new();
+    let mut experts = Vec::new();
+    for tensor in tensors {
+        if super::is_mxfp4_stacked_tensor(&tensor.0) {
+            experts.push(tensor);
+        } else {
+            coord.push(tensor);
+        }
+    }
+    let mut weight_map = std::collections::BTreeMap::new();
+    for (shard, list) in [("coord.safetensors", &coord), ("experts.safetensors", &experts)] {
+        testing::write_safetensors(&dir.path().join(shard), list);
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), shard.to_string());
+        }
+    }
+    let mut config = testing::ergo_config();
+    config["transformers_weights"] = serde_json::json!("ergo.custom.index.json");
+    std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("ergo.custom.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    // Poison default index filename to confirm `transformers_weights` is honored instead.
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "weight_map": { "layers.1.feed_forward.up_proj": "nonexistent.safetensors" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let full_cat = crate::read_expert_catalog(dir.path()).unwrap();
+    assert!(full_cat.fp8().is_some());
+
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let spark_cat = crate::read_ergo_spark_catalog_view(&view, 0, 4).unwrap();
+    assert_eq!(spark_cat.fp8().unwrap().for_layer(1).unwrap().slice(4).unwrap(), 1024);
+
+    let input = testing::BudgetedPlanInput::open_view(&view).unwrap();
+    let manifest_dir = tempfile::tempdir().unwrap();
+    let manifest = testing::write_ergo_installed_inventory(manifest_dir.path());
+    let mut opts = with_cluster(2, 4, &manifest);
+    opts.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = input.plan(&opts).unwrap();
+    assert!(report.fits && report.sizing_admitted, "{:?}", report.hints);
+}

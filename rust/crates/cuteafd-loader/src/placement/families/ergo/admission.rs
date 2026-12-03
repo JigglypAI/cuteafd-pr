@@ -1,0 +1,1851 @@
+//! Ergo physical owners for the shared contract planner (`solve.rs`).
+//!
+//! Models both native MXFP4 (`Amazon-FMR/Ergo`) and EXL3-K4-MC (`original`,
+//! `k8-compact`, `k6-compact`, `fp8-compact`) via one shared recipe.
+use super::{
+    combine_tables_bytes, executor, host_transport, intake, ring_rows, rope_tables,
+    spark_endpoint, spark_reserve_bytes_for_rows, step_tables, tp2_exchange_bytes,
+    tp2_partial_bytes, LocalPackage, ERGO, LANES, PAGE_ROWS,
+};
+use crate::families::ergo::{
+    core::CoreInventory,
+    replies::ErgoPartialPolicy,
+    weight_layout::{GlobalLayout, LayerLayout},
+    ErgoAttention, ErgoConfig,
+};
+use crate::placement::planner::*;
+use crate::placement::{
+    plan_hops, residual_homes, AttentionClass, AttentionPlacement, Demand, ExpertHome, ExpertRange,
+    HopSpec, HopStorage, LayerAssignment, LayerMode, Onboard, Placement, PoolLimits, PoolPolicy,
+    ResidentWeights, SparkBudgetInventory, SparkWorkingSet, TerminalHome, Tp2Range,
+};
+use crate::serving_capacity::prefill_waves::PrefillPlan;
+use anyhow::Context as _;
+use cuteafd_core::memory_layout::Category;
+use cuteafd_core::spark_reply::SparkReplyFormats;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    Onboard(usize),
+    Embedding(EmbeddingHome),
+}
+
+#[derive(Debug, Clone)]
+pub struct Case<T> {
+    pub when: Vec<When>,
+    pub value: T,
+}
+
+fn invalid(detail: &str) -> Refusal {
+    Refusal::InvalidFact(format!("Ergo component contract: {detail}"))
+}
+
+fn anyhow_refusal(error: anyhow::Error) -> Refusal {
+    invalid(&format!("{error:#}"))
+}
+
+pub fn planned_budget(
+    gpu: u8,
+    physical_bytes: u64,
+    capacity_bytes: u64,
+    headroom_bytes: u64,
+    context_bytes: u64,
+) -> Budget {
+    Budget {
+        id: format!("rtx{gpu}"),
+        locations: vec![Location::coordinator(gpu)],
+        physical_bytes,
+        logical_bytes: capacity_bytes,
+        headroom: headroom_bytes,
+        baseline: Baseline::Forecast {
+            occupied: context_bytes,
+            source: "CUDA context and modules on the coordinator GPU".into(),
+            assumed: false,
+        },
+    }
+}
+
+pub fn measured_budget(
+    gpu: u8,
+    physical_bytes: u64,
+    capacity_bytes: u64,
+    headroom_bytes: u64,
+    free_bytes: u64,
+) -> Budget {
+    Budget {
+        id: format!("rtx{gpu}"),
+        locations: vec![Location::coordinator(gpu)],
+        physical_bytes,
+        logical_bytes: capacity_bytes,
+        headroom: headroom_bytes,
+        baseline: Baseline::Sampled {
+            free: free_bytes,
+            phase: Phase::Load,
+            source: "coordinator free memory at admission".into(),
+        },
+    }
+}
+
+pub fn spark_budget(rank: u8, bytes: u64) -> Budget {
+    Budget {
+        id: format!("spark{rank}"),
+        locations: vec![Location {
+            device: Device::Spark(rank),
+            domain: Domain::Managed,
+        }],
+        physical_bytes: bytes,
+        logical_bytes: bytes,
+        headroom: 0,
+        baseline: Baseline::Forecast {
+            occupied: 0,
+            source: "Spark worker arena owned by the serving process".into(),
+            assumed: false,
+        },
+    }
+}
+
+pub fn production_request(
+    context: impl Into<crate::placement::planner::Context>,
+    pool: Option<u64>,
+    onboard: Onboard,
+    prefill: PrefillShape,
+    operation: Operation,
+    resident_weight_limit: Option<ResidentWeights>,
+    spark_reply_formats: SparkReplyFormats,
+) -> Request {
+    Request {
+        context: context.into(),
+        pool: PoolPolicy::normalize_request(pool).map_or(Pin::Auto, Pin::Exact),
+        onboard: match onboard {
+            Onboard::Auto => Pin::Auto,
+            Onboard::Layers(n) => Pin::Exact(n as u64),
+        },
+        prefill: Pin::Exact(prefill),
+        operation,
+        resident_weight_limit,
+        spark_reply_formats,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HostInput {
+    pub total: u64,
+    pub available: u64,
+    pub reserve: u64,
+    pub prefix_bytes: Option<u64>,
+    pub prefix_entries: u64,
+    pub device_sampling: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HostAdmission {
+    pub prefix_bytes: u64,
+    pub prefix_chunk: u64,
+}
+
+/// Conservative host ordinary runtime estimate before hardware calibration.
+pub const HOST_RUNTIME: crate::placement::inventory::MemoryFigure =
+    crate::placement::inventory::MemoryFigure {
+        bytes: 1536 << 20,
+        attribution: crate::placement::inventory::FigureAttribution::Estimated {
+            derivation: "1.5 GiB ordinary coordinator RSS budget before runtime measurement",
+        },
+        evidence: "Muse-templated coordinator ordinary RSS bound prior to Ergo runtime probe",
+        producing_commit: "unmeasured",
+        identity: crate::placement::inventory::FigureIdentity {
+            declared_graphs: "Ergo serving",
+            programs_sha256: "unmeasured",
+            native_sha256: "unmeasured",
+            toolchain: "unmeasured",
+            gpu_class: "sm120",
+            driver: "unmeasured",
+            layout: "Ergo host ordinary residual",
+        },
+    };
+
+pub fn startup_peak_live_streams() -> u64 {
+    1 + crate::push_load::COPY_STREAMS as u64 + 1
+}
+
+impl HostInput {
+    pub fn budget(self) -> Budget {
+        Budget {
+            id: "host".into(),
+            locations: vec![Location::HOST, Location::PINNED],
+            physical_bytes: self.total,
+            logical_bytes: self.total,
+            headroom: self.reserve.max(self.total / 10),
+            baseline: Baseline::Sampled {
+                free: self.available,
+                phase: Phase::Load,
+                source: "coordinator MemAvailable/cgroup working set before admission".into(),
+            },
+        }
+    }
+
+    pub fn quotas_for_layout(
+        self,
+        cfg: &ErgoConfig,
+        context: u64,
+        slots: u64,
+        cache: &crate::families::ergo::cache::ErgoCacheLayout,
+    ) -> Result<HostAdmission, Refusal> {
+        let state = crate::families::ergo::cache::ErgoStateLayout::new(cfg, cache, slots)
+            .map_err(state_geometry_refusal)?;
+        let mark_bytes = state
+            .mark_bytes()
+            .and_then(|bytes| {
+                bytes
+                    .checked_mul(cache.ranks as u64)
+                    .ok_or(crate::serving_capacity::CacheGeometryError::Overflow(
+                        "Ergo host marks",
+                    ))
+            })
+            .map_err(state_geometry_refusal)?;
+        let geometry = cuteafd_core::prefix::HostCacheGeometry {
+            unit_rows: PAGE_ROWS,
+            page_bytes: cache
+                .geometry
+                .ranks
+                .iter()
+                .map(|rank| rank.persistent_unit_bytes)
+                .sum(),
+            mark_bytes,
+            draft_bytes: 0,
+            draft_page_bytes: 0,
+        };
+        let prefix_bytes = if self.prefix_entries == 0 {
+            0
+        } else {
+            geometry
+                .resolve(
+                    self.prefix_bytes,
+                    context,
+                    slots,
+                    self.total,
+                    geometry.chunk_bytes(),
+                )
+                .ok_or_else(|| invalid("host prefix quota geometry overflow"))?
+        };
+        if self.prefix_entries > 0 && self.prefix_bytes != Some(0) && prefix_bytes == 0 {
+            return Err(invalid(
+                "host prefix quota resolves to zero; disable explicitly or provide a positive quota",
+            ));
+        }
+        Ok(HostAdmission {
+            prefix_bytes,
+            prefix_chunk: geometry.chunk_bytes().min(prefix_bytes),
+        })
+    }
+}
+
+pub struct ProductionInput<'a> {
+    pub full_format: cuteafd_core::GqaRowServingLayout,
+    pub sliding_format: cuteafd_core::GqaRowServingLayout,
+    pub cfg: &'a ErgoConfig,
+    pub core: &'a CoreInventory,
+    pub projections: Vec<crate::families::ergo::weight_layout::RankProjections>,
+    pub catalog: &'a crate::OfficialV41Catalog,
+    pub budgets: Vec<Budget>,
+    pub host: HostInput,
+    pub prefill: PrefillPlan,
+    pub bf16_target_head: serving::BlasHead,
+    pub embedding_homes: Vec<EmbeddingHome>,
+    pub slots: u64,
+    pub decode_rows: u32,
+    pub mark_slots: u64,
+    pub context: u64,
+    pub pool: PoolPolicy,
+    pub partial_reply_formats: SparkReplyFormats,
+    pub local: LocalPackage,
+    pub fixed: Vec<Demand>,
+    pub decode_graphs: bool,
+}
+
+pub struct PreparedErgo<'a> {
+    pub pool: PoolPolicy,
+    pub cache: crate::families::ergo::cache::ErgoCacheLayout,
+    pub recipe: ErgoRecipe<'a>,
+    budgets: Vec<Budget>,
+    local: LocalPackage,
+    layouts: Vec<Vec<LayerLayout>>,
+    global: GlobalLayout,
+    projections: Vec<crate::families::ergo::weight_layout::RankProjections>,
+    spark_budget: SparkBudgetInventory,
+    host: HostAdmission,
+}
+
+pub struct AdmittedErgo {
+    pub cache: crate::families::ergo::cache::ErgoCacheLayout,
+    pub placement: Placement,
+    pub spark: SparkWorkingSet,
+    pub solved: ResolvedPlan,
+    pub local: LocalPackage,
+    pub embedding: EmbeddingHome,
+    pub layouts: Vec<Vec<LayerLayout>>,
+    pub global: GlobalLayout,
+    pub projections: Vec<crate::families::ergo::weight_layout::RankProjections>,
+    pub spark_budget: SparkBudgetInventory,
+    pub solve_us: u64,
+    pub host: HostAdmission,
+}
+
+impl AdmittedErgo {
+    pub fn layer_bytes(&self, gpu: usize) -> anyhow::Result<u64> {
+        self.layouts.iter().try_fold(0u64, |sum, ranks| {
+            let bytes = ranks.get(gpu).context("Ergo layout rank")?.bytes()? as u64;
+            sum.checked_add(bytes).context("Ergo layer bytes overflow")
+        })
+    }
+}
+
+pub struct ErgoRecipe<'a> {
+    pub cfg: &'a ErgoConfig,
+    pub first_routed: usize,
+    pub routed_count: usize,
+    pub context: u64,
+    pub gpus: usize,
+    pub maximum_pages: u64,
+    pub prefill: PrefillShape,
+    pub attention: Vec<LayerMode>,
+    pub spark_ranks: usize,
+    pub embedding_homes: Vec<EmbeddingHome>,
+    pub partial_reply_policy: ErgoPartialPolicy,
+    pub cases: Vec<Case<Vec<Component>>>,
+    pub peaks: Vec<[u64; 2]>,
+    pub local: LocalPackage,
+    pub head_backend: serving::BlasHead,
+}
+
+fn state_geometry_refusal(error: crate::serving_capacity::CacheGeometryError) -> Refusal {
+    match error {
+        crate::serving_capacity::CacheGeometryError::Overflow(what) => Refusal::Overflow(what),
+        other => invalid(&other.to_string()),
+    }
+}
+
+fn buffer(
+    id: String,
+    location: Location,
+    bytes: u64,
+    lifetime: Lifetime,
+    category: Category,
+    group: &str,
+    maximum: u64,
+) -> Option<Component> {
+    (bytes > 0).then(|| {
+        Component::allocation(
+            Allocation::buffer(id, location, bytes, lifetime, category, group),
+            ByteCurve::fixed(bytes, maximum),
+            false,
+            maximum,
+        )
+    })
+}
+
+fn weights(
+    id: String,
+    location: Location,
+    bytes: u64,
+    resident: u64,
+    category: Category,
+    group: &str,
+    maximum: u64,
+) -> Result<Vec<Component>, Refusal> {
+    if resident > bytes {
+        return Err(invalid("resident weights exceed their backing allocation"));
+    }
+    let mut out = buffer(
+        id.clone(),
+        location,
+        bytes,
+        Lifetime::RESIDENT,
+        category,
+        group,
+        maximum,
+    )
+    .into_iter()
+    .collect::<Vec<_>>();
+    if resident > 0 {
+        out.push(Component::resident_weight(
+            ResidentWeight {
+                id,
+                location,
+                weights: ResidentWeights(resident),
+            },
+            ByteCurve::fixed(resident, maximum),
+        ));
+    }
+    Ok(out)
+}
+
+fn scale_alias(
+    id: String,
+    backing: String,
+    location: Location,
+    lifetime: Lifetime,
+    payload: u64,
+    record: u64,
+    heads: usize,
+    bytes: ByteCurve,
+    rows: ByteCurve,
+    maximum: u64,
+) -> Component {
+    let mut owner = Allocation::buffer(
+        id,
+        location,
+        bytes.at(1).expect("validated scale extent"),
+        lifetime,
+        Category::Kv,
+        format!("Ergo KV FP32 scale plane (record stride {record} B)"),
+    );
+    owner.view = Some(View {
+        backing,
+        offset: payload,
+    });
+    owner.dtype = "f32".into();
+    owner.alignment = 16;
+    owner.shape = vec![1, 2, heads as u64];
+    let mut component = Component::allocation(owner, bytes, false, maximum);
+    if let ComponentKind::Allocation { shape, .. } = &mut component.kind {
+        *shape = vec![
+            rows,
+            ByteCurve::fixed(2, maximum),
+            ByteCurve::fixed(heads as u64, maximum),
+        ];
+    }
+    component
+}
+
+fn coordinator_expert_cost(
+    catalog: &crate::OfficialV41Catalog,
+    layer: usize,
+    tp: usize,
+    rank: usize,
+) -> Result<u64, Refusal> {
+    if let Some(exl3) = catalog.exl3() {
+        let residency = exl3
+            .residency(crate::V41Exl3Layer::Backbone(layer), tp, rank)
+            .map_err(anyhow_refusal)?;
+        let (_, bytes) = residency
+            .device_arena_layout()
+            .map_err(|error| invalid(&format!("Ergo EXL3 expert arena: {error}")))?;
+        return Ok(bytes as u64);
+    }
+    if let Some(fp8) = catalog.fp8() {
+        use crate::formats::fp8_experts::Slicing;
+        let shape = catalog.routed_experts();
+        let coordinator = fp8.for_coordinator();
+        let view = coordinator
+            .for_layer_metadata(layer)
+            .map_err(anyhow_refusal)?;
+        let resident = view
+            .projections()
+            .iter()
+            .try_fold(0u64, |sum, &proj| {
+                let (w, _) = view
+                    .slice_bytes_with(proj, tp, rank, Slicing::Blocks(128))
+                    .map_err(anyhow_refusal)?;
+                let scales = view
+                    .scale_region_bytes_with(proj, tp, rank, Slicing::Blocks(128))
+                    .map_err(anyhow_refusal)?;
+                Ok::<u64, Refusal>(
+                    sum + (shape.experts * w).max(256) as u64 + scales.max(256) as u64,
+                )
+            })?;
+        return Ok(resident);
+    }
+    Err(invalid(
+        "Ergo routed experts need MXFP4 or EXL3 MUL1 headers",
+    ))
+}
+
+impl<'a> ProductionInput<'a> {
+    pub fn prepare(self) -> Result<PreparedErgo<'a>, Refusal> {
+        let ProductionInput {
+            full_format,
+            sliding_format,
+            cfg,
+            core,
+            projections,
+            catalog,
+            mut budgets,
+            host,
+            prefill,
+            bf16_target_head,
+            embedding_homes,
+            slots,
+            decode_rows,
+            mark_slots,
+            context,
+            pool,
+            partial_reply_formats,
+            local,
+            fixed,
+            decode_graphs,
+        } = self;
+        let coordinator = budgets
+            .iter()
+            .filter(|budget| {
+                budget
+                    .locations
+                    .iter()
+                    .any(|location| matches!(location.device, Device::Coordinator(_)))
+            })
+            .count();
+        let spark_ranks = budgets
+            .iter()
+            .filter(|budget| {
+                budget
+                    .locations
+                    .iter()
+                    .any(|location| matches!(location.device, Device::Spark(_)))
+            })
+            .count();
+        if !(1..=2).contains(&coordinator) || spark_ranks > 8 {
+            return Err(invalid(
+                "Ergo runs on one or two RTX with at most eight Spark ranks",
+            ));
+        }
+        let maximum_pool_tokens = pool.maximum_tokens();
+        if slots == 0 || context == 0 || context > cfg.max_position as u64 {
+            return Err(invalid(&format!(
+                "slots {slots} / context {context} outside 1..={}",
+                cfg.max_position
+            )));
+        }
+        if !catalog.per_expert_output_norm() {
+            return Err(invalid(
+                "Ergo Spark experts must carry their per-expert output norm scale",
+            ));
+        }
+        if embedding_homes.is_empty()
+            || embedding_homes.iter().any(|home| {
+                !matches!(home, EmbeddingHome::Device(0) | EmbeddingHome::HostPinned)
+            })
+        {
+            return Err(invalid(
+                "Ergo embedding domain allows only coordinator GPU 0 or HostPinned",
+            ));
+        }
+        let first_routed = cfg
+            .dense
+            .iter()
+            .position(|dense| !dense)
+            .ok_or_else(|| invalid("Ergo has no routed MoE layers"))?;
+        if cfg.dense[first_routed..].iter().any(|dense| *dense) {
+            return Err(invalid("Ergo routed layers must follow the dense prefix"));
+        }
+        let routed_count = cfg.layers - first_routed;
+        let gpus = coordinator;
+        let cache = crate::families::ergo::cache::ErgoCacheLayout::with_formats(
+            cfg,
+            gpus,
+            full_format,
+            sliding_format,
+        )
+        .map_err(|error| invalid(&error.to_string()))?;
+        let state = crate::families::ergo::cache::ErgoStateLayout::new(cfg, &cache, slots)
+            .map_err(state_geometry_refusal)?;
+        let host_quotas = host.quotas_for_layout(cfg, context, slots, &cache)?;
+        budgets.push(host.budget());
+
+        let pair = gpus == 2;
+        let (_, modes) = executor(gpus).map_err(anyhow_refusal)?;
+        let attention = vec![modes[0]; cfg.layers];
+        let layouts = (0..cfg.layers)
+            .map(|layer| LayerLayout::ranks(cfg, layer, gpus, core))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(anyhow_refusal)?;
+        let global = GlobalLayout::new(cfg, core).map_err(anyhow_refusal)?;
+        let maximum_pages = maximum_pool_tokens.div_ceil(PAGE_ROWS);
+        let slots_usize = usize::try_from(slots).map_err(|_| Refusal::Overflow("Ergo slots"))?;
+        let unit_rows =
+            usize::try_from(prefill.unit_rows).map_err(|_| Refusal::Overflow("Ergo prefill rows"))?;
+        let waves =
+            usize::try_from(prefill.waves).map_err(|_| Refusal::Overflow("Ergo prefill waves"))?;
+        let decode_rows_usize =
+            usize::try_from(decode_rows).map_err(|_| Refusal::Overflow("Ergo decode rows"))?;
+
+        let rings = state.active_bytes().map_err(state_geometry_refusal)?;
+        let marks = state.mark_bytes().map_err(state_geometry_refusal)?;
+        let lane = crate::families::ergo::lane::LanePlanes::with_sliding_format(
+            cfg,
+            gpus,
+            unit_rows,
+            waves,
+            sliding_format,
+        )
+        .and_then(|planes| planes.bytes())
+        .map_err(anyhow_refusal)? as u64;
+        let tables =
+            step_tables(unit_rows, slots_usize, context, waves)
+                .map_err(anyhow_refusal)?
+                .bytes() as u64;
+        if projections.len() != gpus {
+            return Err(invalid("projection rank count differs from budgets"));
+        }
+        for (gpu, admitted) in projections.iter().enumerate() {
+            let actual = layouts
+                .iter()
+                .flat_map(|ranks| {
+                    ranks[gpu]
+                        .native
+                        .values()
+                        .cloned()
+                        .map(crate::families::ergo::weight_layout::NativeRequest::new)
+                })
+                .collect::<Vec<_>>();
+            admitted.validate_native_owners(&actual, unit_rows)?;
+        }
+        let exchange = if pair {
+            Some(tp2_exchange_bytes(cfg, unit_rows).map_err(anyhow_refusal)? as u64)
+        } else {
+            None
+        };
+        let combine = combine_tables_bytes(unit_rows) as u64 * prefill.waves;
+        let rope = rope_tables(cfg, context)
+            .map_err(anyhow_refusal)?
+            .allocation_bytes;
+        let attention_scratch =
+            crate::families::ergo::lane::ATTENTION_SCRATCH_BYTES as u64;
+        let (stored, trimmed) = crate::families::ergo::lane::head_planes_for_rows(
+            decode_rows_usize,
+            global.stored_head_outputs(cfg.vocab_size),
+            cfg.vocab_size,
+        )
+        .map_err(anyhow_refusal)?;
+
+        let partial_policy = ErgoPartialPolicy::from_formats(partial_reply_formats);
+        let (_, planes) =
+            intake(cfg, prefill, partial_policy, decode_rows_usize, spark_ranks)
+                .map_err(anyhow_refusal)?;
+        let transport = if spark_ranks > 0 {
+            Some(
+                host_transport(cfg, prefill, partial_policy, decode_rows_usize, spark_ranks)
+                    .map_err(anyhow_refusal)?,
+            )
+        } else {
+            None
+        };
+        let head_gpu = u8::try_from(gpus - 1).map_err(|_| Refusal::Overflow("Ergo GPUs"))?;
+
+        let mut components = crate::placement::planner::serving::ServingOwners {
+            selector: crate::placement::planner::serving::SelectorOwners {
+                location: Location::coordinator(head_gpu),
+                capacity: decode_rows_usize,
+                vocab: cfg.vocab_size,
+                device_sampling: host.device_sampling,
+            },
+            prefix: crate::placement::planner::serving::HostPrefixOwners {
+                quota_bytes: host_quotas.prefix_bytes,
+                chunk_bytes: host_quotas.prefix_chunk,
+            },
+        }
+        .components(maximum_pages)?;
+
+        components.push(Component {
+            activation: Activation::always(),
+            bytes: ByteCurve::fixed(HOST_RUNTIME.bytes, maximum_pages),
+            kind: ComponentKind::Allowance(Allowance {
+                location: Location::HOST,
+                bytes: HOST_RUNTIME.bytes,
+                lifetime: Lifetime::RESIDENT,
+                source: HOST_RUNTIME.evidence.into(),
+                assumed: true,
+            }),
+        });
+
+        for gpu in 0..gpus {
+            let location = Location::coordinator(gpu as u8);
+            let peak = startup_peak_live_streams();
+            let slab = cuda_stream_slab_bytes(peak)?;
+            components.push(Component {
+                activation: Activation::always(),
+                bytes: ByteCurve::fixed(slab, maximum_pages),
+                kind: ComponentKind::Allowance(Allowance {
+                    location,
+                    bytes: slab,
+                    lifetime: Lifetime::RESIDENT,
+                    assumed: false,
+                    source: format!(
+                        "ergo/driver-stream-slabs/gpu{gpu} ({peak} peak live streams)"
+                    ),
+                }),
+            });
+
+            let rank_layers = layouts.iter().map(|ranks| &ranks[gpu]).collect::<Vec<_>>();
+            if (gpu + 1 == gpus && global.head.is_some())
+                || rank_layers.iter().any(|layer| !layer.core.is_empty())
+            {
+                components.push(crate::shared::dense_read::trellis_device_staging(
+                    gpu as u8,
+                    maximum_pages,
+                ));
+            }
+            let mount = crate::families::ergo::weight_layout::native_mount_load(
+                layouts
+                    .iter()
+                    .flat_map(|ranks| ranks[gpu].native.values())
+                    .chain((gpu + 1 == gpus).then_some(global.head_native.as_ref()).flatten()),
+            )
+            .map_err(anyhow_refusal)?;
+            for owner in mount.allocations(&format!("ergo.native.load.{gpu}")) {
+                let bytes = ByteCurve::fixed(owner.bytes, maximum_pages);
+                components.push(Component::allocation(owner, bytes, false, maximum_pages));
+            }
+
+            components.extend(buffer(
+                format!("ergo.rings.{gpu}"),
+                location,
+                rings,
+                Lifetime::RESIDENT,
+                Category::Kv,
+                &format!(
+                    "sliding rings, {slots} sequences x {} layers",
+                    cfg.sliding_layers()
+                ),
+                maximum_pages,
+            ));
+            if let cuteafd_core::GqaRowServingLayout::Fp8 = sliding_format {
+                let payload = cuteafd_core::GqaRowKvLayout::Fp8
+                    .payload_bytes(cfg.kv_heads / gpus, cfg.head_dim) as u64;
+                let rank_record = cache.sliding_record_bytes;
+                let rows = (cfg.sliding_layers() as u64)
+                    .checked_mul(ring_rows(cfg).map_err(anyhow_refusal)?)
+                    .and_then(|layers_rows| layers_rows.checked_mul(slots))
+                    .ok_or(Refusal::Overflow("Ergo sliding ring rows"))?;
+                let total_bytes = rows
+                    .checked_mul(rank_record)
+                    .and_then(|bytes| bytes.checked_sub(payload))
+                    .ok_or(Refusal::Overflow("Ergo sliding ring scale plane"))?;
+                components.push(scale_alias(
+                    format!("ergo.rings.{gpu}.scales"),
+                    format!("ergo.rings.{gpu}"),
+                    location,
+                    Lifetime::RESIDENT,
+                    payload,
+                    rank_record,
+                    cfg.kv_heads / gpus,
+                    ByteCurve::fixed(total_bytes, maximum_pages),
+                    ByteCurve::fixed(rows, maximum_pages),
+                    maximum_pages,
+                ));
+            }
+            if mark_slots > 0 {
+                let total_marks = marks
+                    .checked_mul(mark_slots)
+                    .ok_or(Refusal::Overflow("Ergo prefix marks"))?;
+                components.extend(buffer(
+                    format!("ergo.marks.{gpu}"),
+                    location,
+                    total_marks,
+                    Lifetime::RESIDENT,
+                    Category::Prefix,
+                    &format!("Ergo exact sliding marks, {mark_slots} slots"),
+                    maximum_pages,
+                ));
+            }
+            components.extend(buffer(
+                format!("ergo.lane_planes.{gpu}"),
+                location,
+                lane,
+                Lifetime::RESIDENT,
+                Category::Workspace,
+                "Ergo lane planes",
+                maximum_pages,
+            ));
+            components.extend(buffer(
+                format!("ergo.attention_scratch.{gpu}"),
+                location,
+                attention_scratch,
+                Lifetime::RESIDENT,
+                Category::Workspace,
+                "Ergo attention scratch",
+                maximum_pages,
+            ));
+            components.extend(buffer(
+                format!("ergo.step_tables.{gpu}"),
+                location,
+                tables,
+                Lifetime::RESIDENT,
+                Category::Workspace,
+                "Ergo step metadata",
+                maximum_pages,
+            ));
+            if let Some(scratch) = &projections[gpu].scratch {
+                let bytes = scratch.bytes().map_err(anyhow_refusal)? as u64;
+                components.extend(buffer(
+                    format!("ergo.projections.{gpu}"),
+                    location,
+                    bytes,
+                    Lifetime::RESIDENT,
+                    Category::Workspace,
+                    "Ergo EXL3 core projection scratch",
+                    maximum_pages,
+                ));
+            }
+            let native = &projections[gpu].native_programs;
+            if native.fp8_scratch_bytes > 0 {
+                let group = if native.resolution
+                    == crate::placement::planner::native_attention::NativeResolution::Assumed
+                {
+                    "Ergo native FP8 projection scratch (assumed; program manifest absent)"
+                } else {
+                    "Ergo native FP8 projection scratch"
+                };
+                let owner = Allocation::buffer(
+                    format!("ergo.native.scratch.{gpu}"),
+                    location,
+                    native.fp8_scratch_bytes,
+                    Lifetime::RESIDENT,
+                    Category::Workspace,
+                    group,
+                );
+                components.push(Component::allocation(
+                    owner,
+                    ByteCurve::fixed(native.fp8_scratch_bytes, maximum_pages),
+                    false,
+                    maximum_pages,
+                ));
+            }
+            if let Some(exchange) = exchange {
+                components.extend(buffer(
+                    format!("ergo.tp2_exchange.{gpu}"),
+                    location,
+                    exchange,
+                    Lifetime::RESIDENT,
+                    Category::Transport,
+                    "Ergo TP2 exchange slots",
+                    maximum_pages,
+                ));
+            }
+            components.extend(buffer(
+                format!("ergo.rope.{gpu}"),
+                location,
+                rope,
+                Lifetime::RESIDENT,
+                Category::Workspace,
+                "Ergo RoPE tables",
+                maximum_pages,
+            ));
+            let slope = cache
+                .record_bytes
+                .checked_mul(PAGE_ROWS)
+                .ok_or(Refusal::Overflow("Ergo full-layer KV"))?;
+            for layer in 0..cfg.layers {
+                if cfg.attention[layer] != ErgoAttention::Full {
+                    continue;
+                }
+                components.push(Component::allocation(
+                    Allocation::buffer(
+                        format!("ergo.kv.{gpu}.{layer}"),
+                        location,
+                        slope,
+                        Lifetime::TARGET,
+                        Category::Kv,
+                        "full-layer KV (paged K+V records)",
+                    ),
+                    ByteCurve::linear(slope, slope, maximum_pages),
+                    false,
+                    maximum_pages,
+                ));
+                if let cuteafd_core::GqaRowServingLayout::Fp8 = full_format {
+                    let payload = cuteafd_core::GqaRowKvLayout::Fp8
+                        .payload_bytes(cfg.kv_heads / gpus, cfg.head_dim) as u64;
+                    let rank_record = cache.record_bytes;
+                    components.push(scale_alias(
+                        format!("ergo.kv.{gpu}.{layer}.scales"),
+                        format!("ergo.kv.{gpu}.{layer}"),
+                        location,
+                        Lifetime::TARGET,
+                        payload,
+                        rank_record,
+                        cfg.kv_heads / gpus,
+                        ByteCurve::linear(slope - payload, slope, maximum_pages),
+                        ByteCurve::linear(PAGE_ROWS, PAGE_ROWS, maximum_pages),
+                        maximum_pages,
+                    ));
+                }
+            }
+        }
+        components.extend(buffer(
+            "ergo.combine".into(),
+            Location::coordinator(0),
+            combine,
+            Lifetime::RESIDENT,
+            Category::Workspace,
+            "Ergo Spark combine tables",
+            maximum_pages,
+        ));
+        components.extend(buffer(
+            "ergo.head_logits".into(),
+            Location::coordinator(head_gpu),
+            (stored + trimmed) as u64,
+            Lifetime::RESIDENT,
+            Category::Workspace,
+            "Ergo head logits",
+            maximum_pages,
+        ));
+        if global.head.is_none() {
+            components.extend(buffer(
+                "ergo.head_workspace".into(),
+                Location::coordinator(head_gpu),
+                crate::serving_capacity::GLMF_HEAD_WORKSPACE,
+                Lifetime::RESIDENT,
+                Category::Workspace,
+                "Ergo native target head workspace",
+                maximum_pages,
+            ));
+        }
+        for (index, demand) in fixed.iter().enumerate() {
+            if demand.bytes == 0 {
+                continue;
+            }
+            components.extend(weights(
+                format!("ergo.fixed.{index}"),
+                Location::coordinator(demand.gpu),
+                demand.bytes,
+                demand.resident_weights.0,
+                demand.category,
+                &demand.group,
+                maximum_pages,
+            )?);
+        }
+
+        let mut cases = vec![Case {
+            when: vec![],
+            value: components,
+        }];
+
+        // Embedding home variants: GPU 0 resident vs F32 HostPinned (+ GPU 0 H2D lookup staging).
+        for &home in &embedding_homes {
+            let mut value = Vec::new();
+            for gpu in 0..gpus {
+                let rank_layers = layouts.iter().map(|ranks| &ranks[gpu]).collect::<Vec<_>>();
+                let arena = crate::families::ergo::weight_layout::coordinator_arena(
+                    gpu,
+                    gpus,
+                    &global,
+                    &rank_layers,
+                    home,
+                )
+                .map_err(anyhow_refusal)?;
+                value.extend(weight_arena_components(
+                    &arena,
+                    Location::coordinator(gpu as u8),
+                    Lifetime::RESIDENT,
+                    maximum_pages,
+                    cuteafd_core::memory_layout::MemoryKind::Weights,
+                )?);
+            }
+            if home == EmbeddingHome::HostPinned {
+                value.extend(buffer(
+                    "ergo.host.embedding".into(),
+                    Location::PINNED,
+                    global.embedding as u64,
+                    Lifetime::RESIDENT,
+                    Category::Embedding,
+                    "Ergo F32 host-pinned token embedding",
+                    maximum_pages,
+                ));
+                value.extend(buffer(
+                    "ergo.embedding_staging.0".into(),
+                    Location::coordinator(0),
+                    (unit_rows * cfg.hidden * 4) as u64,
+                    Lifetime::RESIDENT,
+                    Category::Staging,
+                    "Ergo F32 embedding H2D lookup staging",
+                    maximum_pages,
+                ));
+            }
+            cases.push(Case {
+                when: vec![When::Embedding(home)],
+                value,
+            });
+        }
+
+        // Spark inventory + coordinator expert arena cases per onboard count `0..=routed_count`.
+        let is_exl3 = catalog.exl3().is_some();
+        let tp2_partial = tp2_partial_bytes(cfg, unit_rows) as u64;
+        let partial_base = if pair { [tp2_partial; 2] } else { [tp2_partial / 2, 0] };
+        let workspace_base = if pair {
+            [local.workspace(); 2]
+        } else {
+            [local.workspace(), 0]
+        };
+        let workspace_assumed = local.is_unknown();
+        let working = SparkWorkingSet {
+            rtx_layers: vec![],
+            spark_layers: (first_routed..cfg.layers).collect(),
+            spark_ranks,
+            prefill_lanes: LANES,
+        };
+        let (endpoint, spark_rings) =
+            spark_endpoint(cfg, prefill, partial_policy, decode_rows_usize)
+                .map_err(anyhow_refusal)?;
+        let spark_bytes = budgets
+            .iter()
+            .find(|budget| {
+                budget
+                    .locations
+                    .iter()
+                    .any(|location| matches!(location.device, Device::Spark(0)))
+            })
+            .map_or(0, |budget| budget.physical_bytes);
+        let spark_budget = if spark_ranks == 0 {
+            SparkBudgetInventory {
+                rank_budgets: Vec::new(),
+                layers: working.spark_layers.clone(),
+                resident: vec![],
+                overhead: vec![],
+                budget: 0,
+            }
+        } else {
+            let reserve = spark_reserve_bytes_for_rows(
+                is_exl3,
+                spark_ranks,
+                prefill.waves,
+                prefill.unit_rows,
+                decode_rows,
+            )
+            .map_err(anyhow_refusal)?;
+            if is_exl3 {
+                SparkBudgetInventory::exl3(
+                    catalog,
+                    &working,
+                    &[endpoint],
+                    spark_rings,
+                    spark_bytes,
+                    reserve,
+                )
+                .map_err(anyhow_refusal)?
+            } else {
+                SparkBudgetInventory::mxfp4(
+                    catalog,
+                    &working,
+                    &[endpoint],
+                    spark_rings,
+                    spark_bytes,
+                    reserve,
+                )
+                .map_err(anyhow_refusal)?
+            }
+        };
+
+        let mut peaks = vec![[0u64; 2]; routed_count + 1];
+        let max_case_count = if local.is_unavailable() {
+            0
+        } else {
+            routed_count
+        };
+        let mut sum = [0u64; 2];
+        for count in 0..=max_case_count {
+            if count > 0 {
+                let layer = first_routed + count - 1;
+                for gpu in 0..gpus {
+                    let bytes = coordinator_expert_cost(catalog, layer, gpus, gpu)?;
+                    sum[gpu] = sum[gpu]
+                        .checked_add(bytes)
+                        .ok_or(Refusal::Overflow("Ergo expert arena"))?;
+                }
+            }
+            let mut expert_components = Vec::new();
+            for gpu in 0..gpus {
+                let graph = if decode_graphs {
+                    crate::placement::graph_reserve::current_envelope(
+                        crate::placement::graph_reserve::GraphFamily::Muse,
+                        gpus,
+                        gpu,
+                    )
+                    .map_err(|error| anyhow_refusal(error.into()))?
+                } else {
+                    crate::placement::graph_reserve::disabled(gpu)
+                };
+                expert_components.push(Component {
+                    activation: Activation::always(),
+                    bytes: ByteCurve::fixed(graph.bytes, maximum_pages),
+                    kind: ComponentKind::Allowance(Allowance {
+                        location: Location::coordinator(gpu as u8),
+                        bytes: graph.bytes,
+                        lifetime: Lifetime::RESIDENT,
+                        assumed: false,
+                        source: crate::placement::graph_reserve::source(&format!(
+                            "ergo.graphs.{gpu}"
+                        )),
+                    }),
+                });
+                let expert_arena = if count == 0 {
+                    0
+                } else {
+                    partial_base[gpu]
+                        .checked_add(sum[gpu])
+                        .ok_or(Refusal::Overflow("Ergo expert arena"))?
+                };
+                let workspace_bytes = if count == 0 { 0 } else { workspace_base[gpu] };
+                peaks[count][gpu] = expert_arena
+                    .checked_add(workspace_bytes)
+                    .ok_or(Refusal::Overflow("Ergo expert arena"))?;
+                let end = first_routed + count;
+                let group = if pair {
+                    format!("TP2 expert layer halves {first_routed}..{end}")
+                } else {
+                    format!("resident routed layers {first_routed}..{end}")
+                };
+                expert_components.extend(weights(
+                    format!("ergo.experts.{gpu}.{count}"),
+                    Location::coordinator(gpu as u8),
+                    expert_arena,
+                    sum[gpu],
+                    Category::Experts,
+                    &group,
+                    maximum_pages,
+                )?);
+                if workspace_bytes > 0 {
+                    let owner = Allocation::buffer(
+                        format!("ergo.experts.workspace.{gpu}.{count}"),
+                        Location::coordinator(gpu as u8),
+                        workspace_bytes,
+                        Lifetime::RESIDENT,
+                        Category::Workspace,
+                        if workspace_assumed {
+                            "Ergo coordinator expert workspace (conservative estimate; PROGRAMS.json absent)"
+                        } else {
+                            "Ergo coordinator expert workspace"
+                        },
+                    );
+                    expert_components.push(Component::allocation(
+                        owner,
+                        ByteCurve::fixed(workspace_bytes, maximum_pages),
+                        false,
+                        maximum_pages,
+                    ));
+                }
+            }
+            if let Some(transport) = transport.filter(|_| spark_ranks > 0 && count < routed_count) {
+                for (id, group, bytes) in [
+                    ("rings", "transport/rdma-rings", transport.rings),
+                    ("egress", "transport/egress", transport.egress),
+                    ("intake", "spark-intake", transport.intake),
+                ] {
+                    expert_components.extend(buffer(
+                        format!("ergo.host.{id}.{count}"),
+                        Location::PINNED,
+                        bytes,
+                        Lifetime::RESIDENT,
+                        Category::Staging,
+                        group,
+                        maximum_pages,
+                    ));
+                }
+                expert_components.extend(buffer(
+                    format!("ergo.partial_planes.{count}"),
+                    Location::coordinator(0),
+                    planes,
+                    Lifetime::RESIDENT,
+                    Category::Transport,
+                    "Ergo Spark partial reply planes",
+                    maximum_pages,
+                ));
+            }
+            for rank in 0..spark_ranks {
+                let location = Location {
+                    device: Device::Spark(rank as u8),
+                    domain: Domain::Managed,
+                };
+                if let Some(costs) = spark_budget
+                    .resident
+                    .get(rank)
+                    .and_then(|costs| costs.get(count..))
+                {
+                    expert_components.extend(buffer(
+                        format!("ergo.spark.experts.{rank}.{count}"),
+                        location,
+                        costs.iter().sum::<u64>(),
+                        Lifetime::RESIDENT,
+                        Category::Experts,
+                        "routed experts (intermediate slices)",
+                        maximum_pages,
+                    ));
+                }
+                if count < routed_count {
+                    let runtime = cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0)
+                        .ok_or(Refusal::Overflow("Ergo Spark reserve"))?;
+                    let owners = spark_budget
+                        .overhead
+                        .get(rank)
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_sub(runtime)
+                        .ok_or(Refusal::Overflow("Ergo Spark owner decomposition"))?;
+                    expert_components.extend(buffer(
+                        format!("ergo.spark.io.{rank}.{count}"),
+                        location,
+                        owners,
+                        Lifetime::RESIDENT,
+                        Category::Workspace,
+                        "Spark I/O and execution owners",
+                        maximum_pages,
+                    ));
+                    expert_components.extend(buffer(
+                        format!("ergo.spark.startup.{rank}.{count}"),
+                        location,
+                        runtime,
+                        Lifetime::RESIDENT,
+                        Category::Runtime,
+                        cuteafd_core::memory_layout::spark_runtime_reserve_group(),
+                        maximum_pages,
+                    ));
+                    let resident = spark_budget.resident[rank][count..].iter().sum();
+                    if resident != 0 {
+                        expert_components.push(Component {
+                            activation: Activation::always(),
+                            bytes: ByteCurve::fixed(resident, maximum_pages),
+                            kind: ComponentKind::DriverPageTables {
+                                model: DriverPageTableModel::Sm121Arena,
+                                location,
+                                lifetime: Lifetime::RESIDENT,
+                                backing: format!("ergo.spark.experts.{rank}.{count}"),
+                            },
+                        });
+                    }
+                }
+            }
+            cases.push(Case {
+                when: vec![When::Onboard(count)],
+                value: expert_components,
+            });
+        }
+
+        let recipe = ErgoRecipe {
+            cfg,
+            first_routed,
+            routed_count,
+            context,
+            gpus,
+            maximum_pages,
+            prefill: PrefillShape {
+                rows: prefill.unit_rows,
+                waves: prefill.waves,
+            },
+            attention,
+            spark_ranks,
+            embedding_homes,
+            partial_reply_policy: partial_policy,
+            cases,
+            peaks,
+            local: local.clone(),
+            head_backend: if global.head.is_none() && global.head_native.is_none() {
+                bf16_target_head
+            } else {
+                serving::BlasHead::Native
+            },
+        };
+        Ok(PreparedErgo {
+            pool,
+            cache,
+            recipe,
+            budgets,
+            local,
+            layouts,
+            global,
+            projections,
+            spark_budget,
+            host: host_quotas,
+        })
+    }
+}
+
+struct Domains<'a> {
+    onboard_counts: &'a [usize],
+    embedding_homes: &'a [EmbeddingHome],
+}
+
+impl Domains<'_> {
+    fn activation(
+        &self,
+        when: &[When],
+        onboard: usize,
+        embedding: usize,
+    ) -> Result<Activation, Refusal> {
+        let mut domains =
+            std::collections::BTreeMap::<usize, std::collections::BTreeSet<usize>>::new();
+        for condition in when {
+            let (variable, options): (usize, Vec<usize>) = match condition {
+                When::Onboard(count) => {
+                    let option = self
+                        .onboard_counts
+                        .iter()
+                        .position(|c| c == count)
+                        .ok_or_else(|| invalid("onboarding condition outside the routed domain"))?;
+                    (onboard, vec![option])
+                }
+                When::Embedding(home) => {
+                    let option = self
+                        .embedding_homes
+                        .iter()
+                        .position(|h| h == home)
+                        .ok_or_else(|| invalid("embedding condition outside domain"))?;
+                    (embedding, vec![option])
+                }
+            };
+            match domains.get_mut(&variable) {
+                Some(existing) => {
+                    existing.retain(|option| options.contains(option));
+                    if existing.is_empty() {
+                        return Err(invalid("contradictory component conditions"));
+                    }
+                }
+                None => {
+                    domains.insert(variable, options.into_iter().collect());
+                }
+            }
+        }
+        let mut clauses = vec![vec![]];
+        for (variable, options) in domains {
+            clauses = clauses
+                .into_iter()
+                .flat_map(|clause| {
+                    options.iter().map(move |&option| {
+                        let mut clause = clause.clone();
+                        clause.push(Choice { variable, option });
+                        clause
+                    })
+                })
+                .collect();
+        }
+        Ok(Activation { clauses })
+    }
+}
+
+impl ErgoRecipe<'_> {
+    pub fn execution(&self, solved: &ResolvedPlan) -> Result<(Placement, SparkWorkingSet), Refusal> {
+        if solved.decisions.attention != self.attention {
+            return Err(invalid("resolved layer modes differ from the contract"));
+        }
+        let local: Vec<usize> = solved
+            .decisions
+            .onboard_layers
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let count = local.len();
+        if count > self.routed_count
+            || local
+                .iter()
+                .copied()
+                .ne(self.first_routed..self.first_routed + count)
+        {
+            return Err(invalid(
+                "resolved onboarding is not the declared ordered routed prefix",
+            ));
+        }
+        let peak = *self
+            .peaks
+            .get(count)
+            .ok_or_else(|| invalid("resolved count outside the peaks"))?;
+        let pair = self.gpus == 2;
+        let assignments = (0..self.cfg.layers)
+            .map(|layer| {
+                let experts = if layer < self.first_routed {
+                    ExpertHome::Dense
+                } else if layer >= self.first_routed + count {
+                    ExpertHome::Spark
+                } else if pair {
+                    ExpertHome::RtxTp2
+                } else {
+                    ExpertHome::RtxWhole { gpu: 0 }
+                };
+                LayerAssignment {
+                    mode: self.attention[layer],
+                    experts,
+                }
+            })
+            .collect();
+        let tp2 = (!local.is_empty() && pair).then(|| Tp2Range {
+            first: local[0],
+            layers: count,
+            peak_bytes: peak,
+        });
+        let ranges = (0..self.gpus)
+            .map(|gpu| {
+                if tp2.is_some() || local.is_empty() {
+                    ExpertRange {
+                        first: 0,
+                        layers: 0,
+                        peak_bytes: 0,
+                    }
+                } else {
+                    ExpertRange {
+                        first: local[0],
+                        layers: count,
+                        peak_bytes: peak[gpu],
+                    }
+                }
+            })
+            .collect();
+        let hop_spec = HopSpec {
+            storage: HopStorage::ReceiveSlots,
+            row_bytes: (self.cfg.hidden as u64)
+                .checked_mul(4)
+                .ok_or(Refusal::Overflow("Ergo hop rows"))?,
+            rows: 0,
+            lanes: 0,
+            entry_gpu: 0,
+            head_gpu: u8::try_from(self.gpus - 1).map_err(|_| Refusal::Overflow("Ergo GPUs"))?,
+            terminal: if pair {
+                TerminalHome::Replicated
+            } else {
+                TerminalHome::AttentionOwner
+            },
+        };
+        let residual =
+            residual_homes(&self.attention, &hop_spec).map_err(|error| invalid(&error.to_string()))?;
+        let hops =
+            plan_hops(&self.attention, &hop_spec).map_err(|error| invalid(&error.to_string()))?;
+        let placement = Placement {
+            pool_tokens: solved.pool_tokens,
+            pool_limits: PoolLimits(vec![]),
+            attention_placement: AttentionPlacement::Heads,
+            attention_by_kind: vec![
+                (AttentionClass::Gqa, AttentionPlacement::Heads),
+                (AttentionClass::Swa, AttentionPlacement::Heads),
+            ],
+            peer_row_bytes: 0,
+            onboard_layers: count,
+            max_pool_tokens_no_onboard: None,
+            layers: assignments,
+            movables: Vec::new(),
+            expert_ranges: ranges,
+            residual,
+            hops,
+            tp2,
+            items: (0..self.gpus)
+                .map(|gpu| solved.items(Location::coordinator(gpu as u8)))
+                .collect::<Result<_, _>>()?,
+        };
+        ERGO.check(&placement)
+            .map_err(|error| invalid(&error.to_string()))?;
+        self.local.check(&placement).map_err(anyhow_refusal)?;
+        let working = SparkWorkingSet {
+            rtx_layers: local,
+            spark_layers: (self.first_routed + count..self.cfg.layers).collect(),
+            spark_ranks: if count == self.routed_count {
+                0
+            } else {
+                self.spark_ranks
+            },
+            prefill_lanes: LANES,
+        };
+        Ok((placement, working))
+    }
+}
+
+impl Recipe for ErgoRecipe<'_> {
+    fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        let missing_package = self.local.is_unavailable();
+        if let Some(reason) = self.local.refusal_message() {
+            if self.spark_ranks == 0 {
+                return Err(invalid(&format!(
+                    "{reason}; all-local placement requires a valid installed coordinator package"
+                )));
+            }
+            if let Pin::Exact(n) = request.onboard {
+                if n > 0 {
+                    return Err(invalid(&format!(
+                        "{reason}; an explicit {n} RTX expert layers was requested"
+                    )));
+                }
+            }
+        }
+        if !(1..=2).contains(&self.gpus)
+            || self.cfg.layers == 0
+            || self.routed_count == 0
+            || self.context == 0
+            || request.context.maximum != self.context
+            || self.maximum_pages == 0
+            || self.maximum_pages == u64::MAX
+            || self.prefill.rows == 0
+            || self.prefill.waves == 0
+            || self.attention.len() != self.cfg.layers
+            || self.spark_ranks > 8
+            || self.embedding_homes.is_empty()
+            || self.peaks.len() != self.routed_count + 1
+        {
+            return Err(invalid("invalid extent or empty domain"));
+        }
+        if self.attention.iter().any(|mode| match mode {
+            LayerMode::HeadSplit => self.gpus != 2,
+            LayerMode::Whole { gpu, .. } => usize::from(*gpu) >= self.gpus,
+            _ => true,
+        }) {
+            return Err(invalid("layer mode outside the Ergo executor"));
+        }
+        let mut contract = Contract {
+            resident_weight_limit: request.resident_weight_limit,
+            phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+            spark_reply_formats: Some(SparkReplyFormats {
+                prefill: Some(self.partial_reply_policy.prefill_format_core()),
+                decode: Some(self.partial_reply_policy.decode_format_core()),
+            }),
+            page_rows: PAGE_ROWS,
+            pool_page_multiple: 1,
+            maximum_pages: self.maximum_pages,
+            gpus: self.gpus,
+            variables: self
+                .attention
+                .iter()
+                .enumerate()
+                .map(|(layer, &mode)| Variable::Attention {
+                    layer,
+                    values: vec![mode],
+                })
+                .collect(),
+            requires: vec![],
+            components: vec![],
+        };
+        contract
+            .variables
+            .push(Variable::Prefill(vec![self.prefill]));
+        contract.variables.push(Variable::Lanes(vec![LANES]));
+        let embedding = contract.variables.len();
+        contract
+            .variables
+            .push(Variable::Embedding(self.embedding_homes.clone()));
+        let onboard = contract.variables.len();
+        let onboard_counts: Vec<usize> = if missing_package {
+            vec![0]
+        } else {
+            (0..=self.routed_count).collect()
+        };
+        contract.variables.push(Variable::Onboard {
+            layers: (self.first_routed..self.cfg.layers).collect(),
+            destination: (0..self.gpus as u8).collect(),
+            counts: onboard_counts.clone(),
+        });
+        if self.spark_ranks == 0 && !missing_package {
+            for option in 0..self.routed_count {
+                contract.requires.push(Requires {
+                    when: Choice {
+                        variable: onboard,
+                        option,
+                    },
+                    any_of: vec![],
+                });
+            }
+        }
+        let mut blas = Vec::new();
+        if self.head_backend.bf16() {
+            blas.push(serving::BlasOwners {
+                name: "Ergo target head".into(),
+                process: "coordinator".into(),
+                thread: "ergo/blas/serve".into(),
+                location: Location::coordinator((self.gpus - 1) as u8),
+                gemm: self.head_backend.gemm(),
+                lt: self.head_backend.lt(),
+                lifetime: Lifetime::RESIDENT,
+                activation: Activation::always(),
+            });
+        }
+        contract.components.extend(serving::blas_components(
+            "sm_120",
+            &blas,
+            self.maximum_pages,
+            contract.phase_order,
+        )?);
+
+        let domains = Domains {
+            onboard_counts: &onboard_counts,
+            embedding_homes: &self.embedding_homes,
+        };
+        for case in &self.cases {
+            let activation = domains.activation(&case.when, onboard, embedding)?;
+            for mut component in case.value.iter().cloned() {
+                if component.activation != Activation::always() {
+                    return Err(invalid("subrecipe supplied a private activation"));
+                }
+                component.activation = activation.clone();
+                contract.components.push(component);
+            }
+        }
+        Ok(contract)
+    }
+}
+
+fn solve_sampled(
+    request: Request,
+    mut budgets: Vec<Budget>,
+    recipe: &ErgoRecipe<'_>,
+    pool: &PoolPolicy,
+) -> Result<ResolvedPlan, Refusal> {
+    let mut contract = recipe.prepare(&request)?;
+    for budget in &mut budgets {
+        let [location] = budget.locations.as_slice() else {
+            continue;
+        };
+        if !matches!(location.device, Device::Coordinator(_)) || location.domain != Domain::Device
+        {
+            continue;
+        }
+        let Baseline::Sampled { free, source, .. } = &budget.baseline else {
+            continue;
+        };
+        let occupied = budget
+            .physical_bytes
+            .checked_sub(*free)
+            .ok_or_else(|| invalid("sample exceeds physical capacity"))?;
+        if occupied > 0 {
+            contract.components.push(Component {
+                activation: Activation::always(),
+                bytes: ByteCurve::fixed(occupied, contract.maximum_pages),
+                kind: ComponentKind::Allowance(Allowance {
+                    location: *location,
+                    bytes: occupied,
+                    lifetime: Lifetime::RESIDENT,
+                    assumed: false,
+                    source: crate::placement::sampled_baseline::source(&format!(
+                        "Ergo context and selected modules; {occupied} B occupied at the \
+                        {free} B free sample of {} B; {source}",
+                        budget.physical_bytes
+                    )),
+                }),
+            });
+        }
+        budget.baseline = Baseline::Forecast {
+            occupied: 0,
+            assumed: false,
+            source: "physical capacity; pre-weight occupancy charged once in recipe".into(),
+        };
+    }
+    struct Prepared(Contract);
+    impl Recipe for Prepared {
+        fn prepare(&self, _: &Request) -> Result<Contract, Refusal> {
+            Ok(self.0.clone())
+        }
+    }
+    solve_prepared(request, budgets, &Prepared(contract), pool)
+}
+
+impl PreparedErgo<'_> {
+    pub fn admit(self, request: Request) -> Result<AdmittedErgo, Refusal> {
+        let maximum_pool_tokens = self.pool.maximum_tokens();
+        if maximum_pool_tokens < request.context.required() {
+            return Err(Refusal::PoolBelowContext {
+                tokens: maximum_pool_tokens,
+                context: request.context.required(),
+            });
+        }
+        let PreparedErgo {
+            pool,
+            cache,
+            recipe,
+            budgets,
+            local,
+            layouts,
+            global,
+            projections,
+            spark_budget,
+            host,
+        } = self;
+        let started = std::time::Instant::now();
+        let solved = match solve_sampled(request, budgets, &recipe, &pool) {
+            Ok(solved) => solved,
+            Err(error) => {
+                if let Some(reason) = local.refusal_message() {
+                    let detail = error.to_string();
+                    if !detail.contains(&reason) {
+                        return Err(invalid(&format!(
+                            "{reason}; all-Spark fallback refused: {error}"
+                        )));
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let solve_us = started.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+        let (placement, spark) = recipe.execution(&solved)?;
+        let embedding = solved.decisions.embedding.unwrap_or(EmbeddingHome::Device(0));
+        Ok(AdmittedErgo {
+            cache,
+            placement,
+            spark,
+            solved,
+            local,
+            embedding,
+            layouts,
+            global,
+            projections,
+            spark_budget,
+            solve_us,
+            host,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{testing, PlanInput};
+
+    #[test]
+    fn all_local_placement_charges_zero_spark_transport_and_partial_planes() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        testing::write_ergo_mxfp4_snapshot(dir.path());
+        let input = PlanInput::open(dir.path()).unwrap();
+        let cp = input.checkpoint();
+        let cfg = ErgoConfig::from_hf(&cp.config).unwrap();
+        let core = CoreInventory::from_checkpoint(&cfg, cp).unwrap();
+        let catalog = input.expert_catalog().unwrap();
+        let cache = crate::families::ergo::cache::ErgoCacheLayout::new(&cfg, 2).unwrap();
+        let context = 262_144u64;
+        let mut pool_facts = crate::placement::PoolFacts::new(
+            Context::resolve(context, Some(context)),
+            None,
+            PAGE_ROWS,
+        );
+        pool_facts.memory = cache
+            .geometry
+            .ranks
+            .iter()
+            .map(|r| crate::placement::PoolMemory {
+                available_bytes: 512 * GIB,
+                bytes_per_unit: r.persistent_unit_bytes,
+            })
+            .collect();
+        let pool = crate::placement::prepare_pool(pool_facts).unwrap();
+        let host = HostInput {
+            total: 512 * GIB,
+            available: 512 * GIB,
+            reserve: 8 << 30,
+            prefix_bytes: Some(0),
+            prefix_entries: 0,
+            device_sampling: true,
+        };
+        let spark_cap = 115 * GIB;
+        let make_budgets = || {
+            let mut b = (0..2)
+                .map(|gpu| {
+                    planned_budget(
+                        gpu,
+                        512 * GIB,
+                        512 * GIB,
+                        crate::placement::reserve::gpu("ergo"),
+                        crate::placement::ArchContext::for_device(
+                            "sm_120",
+                            crate::placement::inventory::PRO_TOTAL_BYTES,
+                        )
+                        .context_bytes,
+                    )
+                })
+                .collect::<Vec<_>>();
+            b.extend((0..4).map(|rank| spark_budget(rank, spark_cap)));
+            b
+        };
+        let run_case = |unit_rows: u64, onboard: Onboard| {
+            let prefill = PrefillPlan {
+                unit_rows,
+                waves: 1,
+                span_rows: unit_rows,
+            };
+            let projections = crate::families::ergo::weight_layout::projections_with_manifest(
+                &cfg,
+                &core,
+                2,
+                prefill.unit_rows as usize,
+                None,
+            )
+            .unwrap();
+            let prepared = ProductionInput {
+                full_format: cache.full_format,
+                sliding_format: cache.sliding_format,
+                cfg: &cfg,
+                core: &core,
+                projections,
+                catalog,
+                budgets: make_budgets(),
+                host,
+                prefill,
+                bf16_target_head: serving::BlasHead::Gemm,
+                embedding_homes: vec![EmbeddingHome::Device(0), EmbeddingHome::HostPinned],
+                slots: 16,
+                decode_rows: 64,
+                mark_slots: 0,
+                context,
+                pool: pool.clone(),
+                partial_reply_formats: SparkReplyFormats::default(),
+                local: LocalPackage::Installed(134_283_968),
+                fixed: Vec::new(),
+                decode_graphs: true,
+            }
+            .prepare()
+            .unwrap();
+            prepared
+                .admit(production_request(
+                    Context::resolve(context, Some(context)),
+                    None,
+                    onboard,
+                    PrefillShape {
+                        rows: prefill.unit_rows,
+                        waves: prefill.waves,
+                    },
+                    Operation::Serving,
+                    Some(ResidentWeights(512 * GIB)),
+                    SparkReplyFormats::default(),
+                ))
+                .unwrap()
+        };
+
+        // Even with 4 Sparks attached, onboarding all 63 routed layers leaves zero active Sparks
+        // and charges zero Spark transport or partial-reply planes (including 4096-row >64 MiB frames).
+        for unit_rows in [1024u64, 4096u64] {
+            let local_only = run_case(unit_rows, Onboard::Auto);
+            assert_eq!(local_only.placement.onboard_layers, 63);
+            assert_eq!(local_only.spark.spark_ranks, 0);
+            assert!(local_only.spark.spark_layers.is_empty());
+            for loc in [Location::HOST, Location::PINNED] {
+                let host_items = local_only.solved.items(loc).unwrap();
+                for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
+                    assert!(
+                        !host_items.iter().any(|item| item.group == group),
+                        "all-local placement at {unit_rows} rows must not charge {group}"
+                    );
+                }
+            }
+            assert!(
+                !local_only
+                    .solved
+                    .items(Location::coordinator(0))
+                    .unwrap()
+                    .iter()
+                    .any(|item| item.group == "Ergo Spark partial reply planes"),
+                "all-local placement at {unit_rows} rows must not charge Spark partial reply planes"
+            );
+        }
+
+        // Contrasting partial Spark placement (12 local, 51 on Sparks) charges transport + partials.
+        let partial = run_case(1024, Onboard::Layers(12));
+        assert_eq!(partial.placement.onboard_layers, 12);
+        assert_eq!(partial.spark.spark_ranks, 4);
+        assert_eq!(partial.spark.spark_layers.len(), 51);
+        let pinned_items = partial.solved.items(Location::PINNED).unwrap();
+        for group in ["transport/rdma-rings", "transport/egress", "spark-intake"] {
+            assert!(
+                pinned_items.iter().any(|item| item.group == group && item.bytes > 0),
+                "partial Spark placement must charge {group}"
+            );
+        }
+        assert!(
+            partial
+                .solved
+                .items(Location::coordinator(0))
+                .unwrap()
+                .iter()
+                .any(|item| item.group == "Ergo Spark partial reply planes" && item.bytes > 0),
+            "partial Spark placement must charge Spark partial reply planes"
+        );
+    }
+}

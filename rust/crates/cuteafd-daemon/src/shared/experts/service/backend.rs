@@ -698,7 +698,7 @@ pub(super) fn native_slot_io_bytes(info: &cuteafd_ffi::fp8_moe::Fp8MoeInfo,
 pub(super) fn validate_fp8_recipe(package: &str, intermediate: usize, world: usize,
     directory: &std::path::Path, rank: usize,
     slicing: cuteafd_loader::formats::fp8_experts::Slicing, width: usize) -> Result<()> {
-    let recipe = cuteafd_loader::plan::experts::spark_recipe(package, intermediate, world)?;
+    let recipe = cuteafd_loader::plan::experts::spark_serving_recipe(package, intermediate, world)?;
     let root = directory.parent().context("Spark package layout has no package root")?;
     recipe.validate_installed(root, rank, slicing, width)
         .context("installed Spark packages do not match the planner recipe; padded fallback cannot widen rank storage")
@@ -713,6 +713,10 @@ pub(super) fn load_fp8<'a>(
     mut groups: Vec<super::modules::Fp8Group>,
     push: Option<&mut std::net::TcpStream>,
 ) -> Result<(Weights<'a>, usize)> {
+    ensure!(
+        !catalog.per_expert_output_norm() && !cuteafd_core::expert_geometry().partial_replies(),
+        "FP8/MXFP4 Spark worker lacks per-expert partial-reply execution; partial replies require EXL3 or a partial-producing MXFP4 epilogue"
+    );
     ensure!(!groups.is_empty(), "native expert worker has no resident groups");
     for group in &groups {
         super::super::fp8::validate_reply_formats(group.tensors.format(), cuteafd_core::spark_reply::requested())?;

@@ -448,6 +448,8 @@ impl<'a> Programs<'a> {
                 validator.validate(spec, entry)?;
             } else if name.starts_with("minimax_") {
                 crate::minimax_m3::validate_entry(spec, entry)?;
+            } else if name.starts_with("ergo_") {
+                crate::ergo::validate_entry(spec, entry)?;
             }
         }
         self.attached = true;
@@ -707,13 +709,15 @@ impl<'a> Programs<'a> {
             }
         }
         // SAFETY: loading reads the program table and loads a CUDA library on
-        // the caller's current device.
+        // the caller's current device. Propagate device-query errors whenever
+        // `cuteafd_cuda_get_device` is exported rather than disabling validation.
+        let loaded_device = self.library.try_cuda_get_device()?;
         let status = unsafe { (self.load)(*index) };
         ensure!(status != -12001,
             "loading {export} refused: insufficient resident SMs for its fused diagnostic CTA barrier");
         if status != 0 { return Err(crate::memory_ledger::capture_failure(anyhow::anyhow!("loading {export} failed with CUDA status {status}"))); }
         let spec = self.spec(name)?;
-        Ok(Program { programs: self, index: *index, spec })
+        Ok(Program { programs: self, index: *index, spec, loaded_device })
     }
 
     pub fn bound(&self, name: &str, pointers: &[&str]) -> Result<BoundProgram<'a>> {
@@ -731,6 +735,7 @@ pub struct Program<'a> {
     programs: &'a Programs<'a>,
     index: u32,
     spec: &'a ProgramSpec,
+    loaded_device: Option<i32>,
 }
 
 /// A preloaded program whose native library, rather than the manifest reader,
@@ -763,6 +768,18 @@ impl<'a> Program<'a> {
     }
     pub fn spec(&self) -> &ProgramSpec {
         self.spec
+    }
+
+    /// CUDA device ordinal where this program was loaded, when the library exports `cuda_get_device`.
+    pub fn loaded_device_id(&self) -> Option<i32> {
+        self.loaded_device
+    }
+
+    /// Current active CUDA device ordinal when the library supports device queries.
+    pub fn current_device_id(&self) -> Result<Option<i32>> {
+        self.loaded_device
+            .map(|_| self.programs.library.cuda_get_device())
+            .transpose()
     }
 
     /// # Safety
@@ -2586,6 +2603,52 @@ void mock_sms(int count) {{ sms = count; }}
         }
         assert!(ProgramCapacities { max_context: Some(131072), ..Default::default() }
             .require_context("qwen4", 0).is_err());
+    }
+
+    #[test]
+    fn program_load_distinguishes_absent_device_symbol_from_failed_device_query() {
+        let entry = serde_json::json!({
+            "name": "probe_prog",
+            "pointers": [{"name": "p"}],
+            "scalars": []
+        });
+        // Minimal mock without `cuteafd_cuda_get_device` yields `Ok(None)`.
+        let absent = RecordMock::new(std::slice::from_ref(&entry));
+        let absent_lib = absent.library();
+        let absent_programs = absent_lib.programs().unwrap().with_manifest(&absent.manifest).unwrap();
+        let prog = absent_programs.program("probe_prog", &["p"]).unwrap();
+        assert_eq!(prog.loaded_device_id(), None);
+        assert_eq!(prog.current_device_id().unwrap(), None);
+
+        // Library exporting `cuteafd_cuda_get_device` that fails must propagate the error.
+        let parent = std::path::PathBuf::from(std::env::var_os("TMPDIR").expect("test TMPDIR"));
+        let dir = tempfile::tempdir_in(parent).unwrap();
+        let source = dir.path().join("fail_dev.c");
+        let shared = dir.path().join("fail_dev.so");
+        let manifest = dir.path().join("PROGRAMS.json");
+        std::fs::write(&source, r#"
+#include <stdint.h>
+#include <string.h>
+struct Info { char name[64]; uint32_t pointers, scalars; char kinds[16]; };
+int cuteafd_rdma_rc_endpoint_try_poll(void) { return 0; }
+int cuteafd_set_expert_hidden(unsigned hidden) { return 0; }
+int cuteafd_cuda_get_device(int *device) { *device = -1; return 77; }
+unsigned cuteafd_dsv4_program_count(void) { return 1; }
+int cuteafd_dsv4_program_info(unsigned i, struct Info *p) {
+  (void)i; memset(p, 0, sizeof(*p)); strcpy(p->name, "probe_prog"); p->pointers = 1; return 0;
+}
+int cuteafd_dsv4_program_load(unsigned i) { (void)i; return 0; }
+int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *st) { (void)i;(void)p;(void)s;(void)st; return 0; }
+"#).unwrap();
+        let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
+            .arg(&source).arg("-o").arg(&shared).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs": [entry]})).unwrap()).unwrap();
+        // SAFETY: self-contained CPU-only mock library above.
+        let failing_lib = unsafe { NativeLibrary::load(&shared).unwrap() };
+        let failing_programs = failing_lib.programs().unwrap().with_manifest(&manifest).unwrap();
+        let err = failing_programs.program("probe_prog", &["p"]).err().unwrap();
+        assert!(format!("{err:#}").contains("cuteafd_cuda_get_device"), "{err:#}");
     }
 }
 

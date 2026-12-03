@@ -29,6 +29,8 @@ pub struct SparkRecipe {
     pub rule: cuteafd_core::tp_units::UnitRule,
     pub required_layouts: Vec<String>,
     pub native_artifacts: Vec<cuteafd_core::tp_units::NativeArtifact>,
+    /// True when the package entry is backed by `scripts/build/spark-package-ranges.json`.
+    pub exported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -173,7 +175,7 @@ pub fn checkpoint_spark_recipe(checkpoint: &super::Checkpoint, world: usize, lay
             .with_context(|| format!("Spark admission tensor {stem}"))?;
         let contract = model.experts(&operand)
             .with_context(|| format!("Spark admission tensor {stem}: no package for {}", operand.label()))?;
-        let recipe = spark_recipe(&contract.package, intermediate, world)
+        let recipe = spark_serving_recipe(&contract.package, intermediate, world)
             .with_context(|| format!("Spark admission tensor {stem}"))?;
         ensure!(selected.as_ref().is_none_or(|(previous_pkg, previous)| {
             previous.same_ownership(&recipe)
@@ -186,6 +188,55 @@ pub fn checkpoint_spark_recipe(checkpoint: &super::Checkpoint, world: usize, lay
 
 use cuteafd_core::tp_units::package_width_keys;
 
+/// Central pre-export Spark slicing/world contract for Ergo (`ergo:mxfp4` TP2..=8 K32,
+/// `ergo:exl3` TP1/2/4/6/7/8 K128 matching the exported `ergo_exl3_rank` widths) used
+/// only when `spark-package-ranges.json` does not yet carry an exported Ergo entry.
+/// Shared with header-only exact slicing in `formats::fp8_experts`.
+pub(crate) fn pre_export_ergo_policy(mxfp4: bool) -> (cuteafd_core::tp_units::NativeLayout, Vec<usize>, usize) {
+    let unit = if mxfp4 { 32 } else { 128 };
+    let exact_worlds = if mxfp4 { vec![2, 3, 4, 5, 6, 7, 8] } else { vec![1, 2, 4, 6, 7, 8] };
+    let policy = cuteafd_core::tp_units::NativeLayout {
+        unit_columns: unit,
+        legacy_unit_columns: unit,
+        coverage_unit_columns: unit,
+        storage_alignment: unit,
+        exact_worlds: exact_worlds.clone(),
+    };
+    (policy, exact_worlds, 4096)
+}
+
+/// Whether `package` (`family:format`) is backed by an exported entry in
+/// `scripts/build/spark-package-ranges.json` rather than a pre-export layout policy.
+pub fn has_exported_spark_package(package: &str) -> bool {
+    let key = package.split_whitespace().next().unwrap_or(package);
+    let Some((family, format)) = key.split_once(':') else { return false; };
+    let normalized = if format.starts_with("exl3-") { "exl3" } else if format == "nvfp4a4" { "nvfp4" } else { format };
+    !cuteafd_core::tp_units::spark_package_entry(&format!("{family}:{normalized}"))["native_layout"].is_null()
+}
+
+/// Exported recipes admitted for Spark serving execution. Unlike `spark_recipe`,
+/// provisional pre-export sizing policies are refused until package exports land.
+pub fn spark_serving_recipe(package: &str, intermediate: usize, world: usize) -> Result<SparkRecipe, SparkRecipeRefusal> {
+    if package.contains(" + ") {
+        let mut packages = package.split(" + ");
+        let first_key = packages.next().expect("nonempty package list");
+        let first = spark_serving_recipe(first_key, intermediate, world)?;
+        for key in packages {
+            let other = spark_serving_recipe(key, intermediate, world)?;
+            if !first.same_ownership(&other) || (first_key.contains(":exl3-") && key != first_key) {
+                return Err(SparkRecipeRefusal::IncompatiblePackages { package: package.into(), world });
+            }
+        }
+        return Ok(first);
+    }
+    let recipe = spark_recipe(package, intermediate, world)?;
+    if !recipe.exported {
+        let key = package.split_whitespace().next().unwrap_or(package);
+        return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+    }
+    Ok(recipe)
+}
+
 /// Registered recipes only: optional installation checks cannot widen this set.
 /// Step-5 TP6 geometry is registered for qualification; its hardware gate is pending.
 /// Package availability is separate from the CPU-qualified transport range.
@@ -194,12 +245,13 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     if package.contains(" + ") {
         let mut packages = package.split(" + ");
         let first_key = packages.next().expect("nonempty package list");
-        let first = spark_recipe(first_key, intermediate, world)?;
+        let mut first = spark_recipe(first_key, intermediate, world)?;
         for key in packages {
             let other = spark_recipe(key, intermediate, world)?;
             if !first.same_ownership(&other) || (first_key.contains(":exl3-") && key != first_key) {
                 return Err(SparkRecipeRefusal::IncompatiblePackages { package: package.into(), world });
             }
+            first.exported &= other.exported;
         }
         return Ok(first);
     }
@@ -214,34 +266,43 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
             || (matches!(family, "hy4f" | "hy4") && format.ends_with("-mul1"))
             // K4 checkpoint uses the two-tier K4/K5 MUL1 AOT package.
             // This is placement-only, not a serving-readiness switch.
-            || (family == "ernie55f" && format == "exl3-k45-mul1"));
+            || (family == "ernie55f" && format == "exl3-k45-mul1")
+            || (family == "ergo" && matches!(format, "exl3-k45-mul1" | "exl3-k4-mul1")));
     let nvfp4 = (matches!(format, "nvfp4" | "nvfp4a4") && matches!(family, "v41" | "glm" | "glmf" | "qwen4" | "minimax" | "inkling2"))
         || (family == "step5" && format == "nvfp4");
     // Inkling 2 MXFP8 experts (E4M3 + UE8M0 K32, W8A8) are an FP8-family package with a K32 wire.
     let mxfp8 = format == "mxfp8" && family == "inkling2";
-    let mxfp4 = (format == "mxfp4" && native) || (format == "fp8" && matches!(family, "mimof" | "mimop"));
+    let mxfp4 = (format == "mxfp4" && (native || family == "ergo")) || (format == "fp8" && matches!(family, "mimof" | "mimop"));
     let fp8 = format == "fp8" && matches!(family, "mimo" | "glm" | "glmf" | "qwen4" | "step5");
     let bf16 = family == "step5" && format == "bf16";
     if !(exl3 || nvfp4 || mxfp4 || fp8 || bf16 || mxfp8) {
         return Err(SparkRecipeRefusal::UnknownPackage(package.into()));
     }
-    let policy = cuteafd_core::tp_units::native_layout(family, format);
+    let coverage_key = format!("{family}:{}", if exl3 { "exl3" } else if nvfp4 { "nvfp4" } else { format });
+    let coverage = cuteafd_core::tp_units::spark_package_entry(&coverage_key);
+    let exported = !coverage["native_layout"].is_null();
+    let (policy, worlds, packaged_intermediate) = if exported {
+        let policy = cuteafd_core::tp_units::native_layout(family, format);
+        let worlds = coverage["worlds"].as_array().map(|values| values.iter()
+            .filter_map(|value| value.as_u64().map(|value| value as usize)).collect::<Vec<_>>()).unwrap_or_default();
+        let packaged_intermediate = coverage["intermediate"].as_u64().unwrap_or(0) as usize;
+        (policy, worlds, packaged_intermediate)
+    } else if family == "ergo" {
+        pre_export_ergo_policy(mxfp4)
+    } else {
+        return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
+    };
     let block = if native && mxfp4 {
         cuteafd_core::mxfp4_layouts::ownership_unit(intermediate, world)
     } else { policy.ownership_unit(intermediate, world) };
     if !(1..=8).contains(&world) || intermediate == 0 || intermediate % block != 0 || intermediate / block < world {
         return Err(SparkRecipeRefusal::GeometryInvalid { intermediate, world, block });
     }
-    let coverage_key = format!("{family}:{}", if exl3 { "exl3" } else if nvfp4 { "nvfp4" } else { format });
-    let coverage = cuteafd_core::tp_units::spark_package_entry(&coverage_key);
-    let worlds = coverage["worlds"].as_array().map(|values| values.iter()
-        .filter_map(|value| value.as_u64().map(|value| value as usize)).collect::<Vec<_>>()).unwrap_or_default();
     // Retired packages cannot acquire new aliases without a rebuild. Their
     // exported worlds, not historical fidelity/card admission, remain usable.
     if coverage["deprecated"].as_bool() == Some(true) && !worlds.contains(&world) {
         return Err(SparkRecipeRefusal::MissingPackage { package: key.into(), world });
     }
-    let packaged_intermediate = coverage["intermediate"].as_u64().unwrap_or(0) as usize;
     let required = package_width_keys(intermediate, block, world, exl3, native, nvfp4 && !policy.exact_storage(world));
     let available = worlds.iter().flat_map(|&count|
         package_width_keys(packaged_intermediate, if native && mxfp4 { block } else { policy.ownership_unit(packaged_intermediate, count) },
@@ -275,7 +336,11 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         if !native_artifacts.is_empty() {
             native_artifacts.iter().find(|artifact| artifact.logical == logical).expect("derived artifact").stored
         } else if mxfp4 {
-            let hidden = if family == "mimop" { 6144 } else { 4096 };
+            let hidden = match family {
+                "mimop" => 6144,
+                "ergo" => 8192,
+                _ => 4096,
+            };
             cuteafd_core::mxfp4_layouts::generic_stored_width(hidden, logical)
         } else { logical }
     }).collect();
@@ -289,7 +354,7 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
         let mut unique = stored_widths.clone(); unique.sort_unstable_by(|a, b| b.cmp(a)); unique.dedup();
         unique.into_iter().map(|width| format!("tp{world}-w{width}")).collect()
     } else { vec![format!("tp{world}")] };
-    Ok(SparkRecipe { slicing: if exact { Slicing::Blocks(block) } else { Slicing::Padded }, widths, stored_widths, rule, required_layouts, native_artifacts })
+    Ok(SparkRecipe { slicing: if exact { Slicing::Blocks(block) } else { Slicing::Padded }, widths, stored_widths, rule, required_layouts, native_artifacts, exported })
 }
 
 #[cfg(test)]
@@ -318,6 +383,78 @@ mod tests {
             assert!(matches!(spark_recipe(wrong, 2048, 8), Err(SparkRecipeRefusal::UnknownPackage(_))));
         }
         assert!(spark_recipe(package, 2048, 9).is_err());
+    }
+
+    #[test]
+    fn ergo_pre_export_policy_stays_explicit_and_shared_without_claiming_exported_registry() {
+        use crate::formats::fp8_experts::Slicing;
+        assert!(!has_exported_spark_package("ergo:mxfp4"));
+        assert!(!has_exported_spark_package("ergo:exl3-k45-mul1"));
+        assert!(has_exported_spark_package("muse:exl3-k45"));
+        let muse = spark_recipe("muse:exl3-k45", 4096, 4).unwrap();
+        assert!(muse.exported);
+        assert_eq!(spark_serving_recipe("muse:exl3-k45", 4096, 4).unwrap(), muse);
+
+        let (mxfp4_policy, mxfp4_worlds, intermediate) = pre_export_ergo_policy(true);
+        assert_eq!(intermediate, 4096);
+        assert_eq!(mxfp4_worlds, vec![2, 3, 4, 5, 6, 7, 8]);
+        assert!(spark_recipe("ergo:mxfp4", 4096, 1).is_err());
+        for world in mxfp4_worlds {
+            assert!(mxfp4_policy.exact_storage(world));
+            let recipe = spark_recipe("ergo:mxfp4", 4096, world).unwrap();
+            assert_eq!(recipe.slicing, Slicing::Blocks(32));
+            assert!(!recipe.exported);
+            assert!(matches!(
+                spark_serving_recipe("ergo:mxfp4", 4096, world),
+                Err(SparkRecipeRefusal::MissingPackage { .. })
+            ));
+        }
+
+        let (exl3_policy, exl3_worlds, _) = pre_export_ergo_policy(false);
+        assert_eq!(exl3_worlds, vec![1, 2, 4, 6, 7, 8]);
+        for world in [3, 5] {
+            assert!(!exl3_policy.exact_storage(world));
+            assert!(matches!(
+                spark_recipe("ergo:exl3-k45-mul1", 4096, world),
+                Err(SparkRecipeRefusal::MissingPackage { .. })
+            ));
+        }
+        let exported_widths = [512, 640, 768, 1024, 2048, 4096];
+        for world in exl3_worlds {
+            assert!(exl3_policy.exact_storage(world));
+            let recipe = spark_recipe("ergo:exl3-k45-mul1", 4096, world).unwrap();
+            assert_eq!(recipe.slicing, Slicing::Blocks(128));
+            assert!(!recipe.exported);
+            assert!(matches!(
+                spark_serving_recipe("ergo:exl3-k45-mul1", 4096, world),
+                Err(SparkRecipeRefusal::MissingPackage { .. })
+            ));
+            assert!(recipe.widths.iter().all(|w| exported_widths.contains(w)));
+            assert!(recipe.stored_widths.iter().all(|w| exported_widths.contains(w)));
+        }
+
+        // Checkpoint/worker serving admission must also reject unexported Ergo packages.
+        for (is_exl3, world, pkg) in [
+            (false, 4, "ergo:mxfp4"),
+            (true, 6, "ergo:exl3-k45-mul1"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            if is_exl3 {
+                crate::plan::testing::write_ergo_mc_snapshot(dir.path());
+            } else {
+                crate::plan::testing::write_ergo_mxfp4_snapshot(dir.path());
+            }
+            let headers = crate::plan::files::open_role(
+                dir.path(),
+                crate::plan::files::ReadRole::Spark { rank: 0, world },
+            )
+            .unwrap();
+            let err = format!(
+                "{:#}",
+                super::checkpoint_spark_recipe(&headers, world, &[1]).unwrap_err()
+            );
+            assert!(err.contains(pkg), "expected {pkg} refusal, got {err}");
+        }
     }
 
     #[test]

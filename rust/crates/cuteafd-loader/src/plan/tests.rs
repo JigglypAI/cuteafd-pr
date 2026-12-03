@@ -785,11 +785,18 @@ fn check_concurrency_plan_cell(
         assert_eq!(u64::from(cache.state_slots), cuteafd_core::concurrency::state_slots(c));
         let status = report.runtime.expect("planned shape must report its runtime qualification");
         if status == family::RuntimeStatus::Planned && !report.native_serving_admitted {
-            assert!(!report.fits && !report.placement_supported && !report.wip_launchable(),
+            assert!(!report.wip_launchable() && !report.executable(),
                 "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
-            assert!(report.hints.iter().any(|hint|
-                hint.what == "planned family has no executable serving admission in this build"),
-                "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
+            if report.sizing_admitted {
+                assert!(report.fits && report.placement_supported && report.solver_placement.is_some(),
+                    "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
+            } else {
+                assert!(!report.fits && !report.placement_supported,
+                    "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
+                assert!(report.hints.iter().any(|hint|
+                    hint.what == "planned family has no executable serving admission in this build"),
+                    "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
+            }
         } else {
             assert!(report.fits && report.placement_supported,
                 "{label} C{c} GPUs={gpus} Sparks={ranks}: {}", render(&report));
@@ -876,6 +883,18 @@ fn boot_concurrency_full_plan_matrix() {
             write_muse_spark_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
             let manifest = write_muse_exl3_capacities(dir.path());
             Case { family: "muse_spark", label: "muse_spark", dir, topologies: &[(1, 4), (2, 4)], concurrencies: &[128], manifest: Some(manifest), base_options: None }
+        }),
+        Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_ergo_mxfp4_snapshot(dir.path());
+            let manifest = write_ergo_installed_inventory(dir.path());
+            Case { family: "ergo", label: "ergo_mxfp4", dir, topologies: &[(2, 4)], concurrencies: ALL_CONCURRENCIES, manifest: Some(manifest), base_options: None }
+        }),
+        Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            write_ergo_mc_snapshot(dir.path());
+            let manifest = write_ergo_installed_inventory(dir.path());
+            Case { family: "ergo", label: "ergo_exl3_mc", dir, topologies: &[(2, 4)], concurrencies: ALL_CONCURRENCIES, manifest: Some(manifest), base_options: None }
         }),
         Box::new(|| {
             let dir = tempfile::tempdir().unwrap();
@@ -1011,7 +1030,7 @@ fn boot_concurrency_full_plan_matrix() {
     });
     let seen = seen.into_inner().unwrap();
     for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mimo_v2",
-        "qwen4", "qwen3_5", "kimi_k3", "step5", "muse_spark", "mistral_large4", "minimax_m3"] {
+        "qwen4", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3"] {
         assert!(seen.contains(family), "missing concurrency family {family}");
     }
     for entry in family::registry() {
@@ -1094,16 +1113,19 @@ fn pool_max_grows_after_onboarding_in_every_family_planner() {
     options.layout.as_mut().unwrap().workspace_manifest = Some(manifest);
     assert_pool_max_growth(&BudgetedPlanInput::open(dir.path()).unwrap(), &options);
 
-    for family in ["kimi_k3", "muse_spark"] {
+    for family in ["kimi_k3", "muse_spark", "ergo"] {
         let dir = tempfile::tempdir().unwrap();
         let manifest = if family == "kimi_k3" {
             write_kimi_snapshot(dir.path(), true);
             write_kimi_installed_inventory(dir.path(), false)
+        } else if family == "ergo" {
+            write_ergo_mxfp4_snapshot(dir.path());
+            write_ergo_installed_inventory(dir.path())
         } else {
             write_muse_spark_snapshot(dir.path(), &(0..62).collect::<Vec<_>>());
             write_muse_exl3_capacities(dir.path())
         };
-        let mut options = wave_plan_options(dir.path(), if family == "kimi_k3" { 6 } else { 4 });
+        let mut options = wave_plan_options(dir.path(), if matches!(family, "kimi_k3" | "ergo") { 6 } else { 4 });
         options.vision = MediaMode::Off;
         let layout = options.layout.as_mut().unwrap();
         layout.pool_tokens = None;
