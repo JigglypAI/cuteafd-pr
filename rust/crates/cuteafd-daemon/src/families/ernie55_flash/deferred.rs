@@ -63,10 +63,14 @@ impl Progress {
         self.next_layer = 0;
         Ok(())
     }
-    fn project(&mut self, ordinal: usize, rows: usize, layers: usize) -> Result<usize> {
-        ensure!(rows > 0 && self.wave_rows == rows && ordinal == self.next_layer && ordinal < layers,
+    fn project(&mut self, ordinal: usize, rows: usize, buf_rows: usize, layers: usize) -> Result<usize> {
+        ensure!(rows > 0 && buf_rows >= rows && self.wave_rows == rows && ordinal == self.next_layer && ordinal < layers,
             "ERNIE deferred wave layer order");
         let first = self.next_row;
+        ensure!(
+            first.checked_add(buf_rows).is_some_and(|end| end <= MAX_ROWS),
+            "ERNIE deferred HCA bucket exceeds wave capacity"
+        );
         self.next_layer += 1;
         if self.next_layer == layers {
             self.next_row += rows;
@@ -118,11 +122,38 @@ impl<'a> DeferredHca<'a> {
     }
 
     pub fn producer(&mut self, ordinal: usize, rows: usize, stream: &Stream<'_>) -> Result<[Buffer; 2]> {
-        ensure!(!self.poisoned && self.stream.device.id == stream.device.id && self.stream.raw == stream.raw,
-            "ERNIE deferred HCA producer stream");
+        self.advance_producer(ordinal, rows, rows, stream)
+    }
+
+    /// Advance host wave cursor using `actual_rows` while returning backing
+    /// plane slices wide enough for `buf_rows` (`>= actual_rows`). Calling this
+    /// outside graph capture ensures capture retries and graph replays never
+    /// double-advance or skip `Progress`.
+    pub fn advance_producer(
+        &mut self,
+        ordinal: usize,
+        actual_rows: usize,
+        buf_rows: usize,
+        stream: &Stream<'_>,
+    ) -> Result<[Buffer; 2]> {
+        ensure!(
+            !self.poisoned
+                && self.stream.device.id == stream.device.id
+                && self.stream.raw == stream.raw
+                && buf_rows >= actual_rows,
+            "ERNIE deferred HCA producer stream"
+        );
         let planes = self.planes(ordinal)?;
-        let first = self.active.as_mut().context("ERNIE missing deferred transaction")?.project(ordinal, rows, self.layers.len())?;
-        Ok(planes.map(|b| Buffer { ptr: b.ptr.wrapping_byte_add(first * 512 * 2), bytes: rows * 512 * 2, ..b }))
+        let first = self
+            .active
+            .as_mut()
+            .context("ERNIE missing deferred transaction")?
+            .project(ordinal, actual_rows, buf_rows, self.layers.len())?;
+        Ok(planes.map(|b| Buffer {
+            ptr: b.ptr.wrapping_byte_add(first * 512 * 2),
+            bytes: buf_rows * 512 * 2,
+            ..b
+        }))
     }
 
     fn check_accept(&self, accepted: &Accepted) -> Result<()> {
@@ -229,6 +260,31 @@ mod tests {
                 assert!(Accepted::new(&batch, invalid).is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_deferred_progress_rejects_overflowing_bucket_without_mutating_cursor() -> Result<()> {
+        let mut p = Progress { rows: 64, ..Progress::default() };
+        // First wave at offset 0 allows padded buckets up to MAX_ROWS (graphed paths require first == 0).
+        p.start(0, 40)?;
+        assert_eq!(p.project(0, 40, 64, 2)?, 0);
+        assert_eq!(p.project(1, 40, 64, 2)?, 0);
+        assert_eq!(p.next_row, 40);
+        assert_eq!(p.wave_rows, 0);
+
+        // Trailing wave at first=40 with actual=24 cannot fit a 32-row padded bucket (40+32=72 > 64).
+        // Rejection must leave next_layer and next_row completely unchanged.
+        p.start(40, 24)?;
+        assert!(p.project(0, 24, 32, 2).is_err());
+        assert_eq!(p.next_row, 40);
+        assert_eq!(p.next_layer, 0);
+        assert_eq!(p.wave_rows, 24);
+
+        // Exact eager rows (buf_rows == actual_rows == 24) still complete cleanly.
+        assert_eq!(p.project(0, 24, 24, 2)?, 40);
+        assert_eq!(p.project(1, 24, 24, 2)?, 40);
+        assert!(p.complete(64));
         Ok(())
     }
 }

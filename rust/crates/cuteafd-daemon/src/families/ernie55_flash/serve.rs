@@ -362,56 +362,93 @@ mod tests {
     #[test]
     fn ernie_measured_default_graph_admission_is_topology_specific() -> Result<()> {
         let cfg = cfg()?;
-        for (shape, gpus, sparks, hard_mib) in [
-            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, 188),
-            (vec!["--split-device", "1"], 2, 0, 184),
+        for (shape, gpus, sparks, expected) in [
+            (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, vec![(180u64, 188u64)]),
+            (vec!["--split-device", "1"], 2, 0, vec![(234u64, 282u64), (232u64, 280u64)]),
         ] {
-            let mut extra = shape;
+            let mut extra = shape.clone();
             extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128"]);
-            let args = args(&extra)?;
-            let (request, _) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
+            let parsed = args(&extra)?;
+            let (request, _) = parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
-            assert!(args.decode_graphs && request.pool.requested.is_none());
+            assert!(parsed.decode_graphs && request.pool.requested.is_none());
             assert!(matches!(request.onboard, cuteafd_loader::placement::Onboard::Auto));
             assert_eq!(request.graph_reserve.len(), gpus);
-            for policy in request.graph_reserve {
+            for (policy, &(soft_mib, hard_mib)) in request.graph_reserve.iter().zip(&expected) {
                 assert_eq!(policy.source, "working-set reserve");
-                assert_eq!(policy.base_bytes, 180 << 20);
+                assert_eq!(policy.base_bytes, soft_mib << 20);
                 assert_eq!(policy.bytes, hard_mib << 20);
             }
-            // A different core view must not inherit this measured reserve.
-            assert!(args.request(&cfg, CoreView::Original, vec![96 << 30; gpus],
-                vec![115 << 30; sparks], Default::default()).is_err());
+            // Other core views fall back to the topology's family envelope.
+            for view in ["original", "k6-compact", "fp8-compact"] {
+                let mut fallback_extra = shape.clone();
+                fallback_extra.extend(["--core-view", view, "--decode-rows", "64", "--prefill-rows", "128"]);
+                let fallback_args = args(&fallback_extra)?;
+                let parsed_view = view.parse()?;
+                let (fallback_req, _) = fallback_args.request(&cfg, parsed_view, vec![96 << 30; gpus],
+                    vec![115 << 30; sparks], Default::default())?;
+                assert!(fallback_req.pool.requested.is_none());
+                assert!(matches!(fallback_req.onboard, cuteafd_loader::placement::Onboard::Auto));
+                for (policy, &(_, hard_mib)) in fallback_req.graph_reserve.iter().zip(&expected) {
+                    assert_eq!(policy.source, "family × ranks envelope");
+                    assert_eq!(policy.bytes, hard_mib << 20);
+                }
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn ernie_graph_default_refuses_unmeasured_k8_modes() -> Result<()> {
+    fn ernie_unmeasured_modes_fall_back_to_envelope_with_auto_fit() -> Result<()> {
         let cfg = cfg()?;
+        for extra in [
+            vec!["--core-view", "original"],
+            vec!["--core-view", "k6-compact"],
+            vec!["--core-view", "fp8-compact"],
+            vec!["--core-view", "k8-compact", "--dspark", "false"],
+            vec!["--core-view", "k8-compact", "--mla-kv-cache", "bf16"],
+            vec!["--core-view", "k8-compact", "--mla-kv-cache", "i8"],
+            vec!["--core-view", "k8-compact", "--mla-kv-cache", "i8:i8"],
+            vec!["--core-view", "k8-compact", "--mla-kv-cache", "i4"],
+            vec!["--core-view", "k8-compact", "--mla-kv-cache", "i4:i8"],
+            vec!["--core-view", "k8-compact", "--decode-rows", "32"],
+            vec!["--core-view", "k8-compact", "--prefill-rows", "64"],
+        ] {
+            let mut argv = vec!["--split-device", "1"];
+            argv.extend(extra.iter().copied());
+            let parsed = args(&argv)?;
+            assert!(parsed.decode_graphs);
+            let (request, _) = parsed.request(&cfg, parsed.attention.core_view, vec![96 << 30; 2],
+                vec![], Default::default())?;
+            assert!(request.pool.requested.is_none());
+            assert!(matches!(request.onboard, cuteafd_loader::placement::Onboard::Auto));
+            assert_eq!(
+                request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
+                vec![("family × ranks envelope", 282 << 20), ("family × ranks envelope", 280 << 20)],
+                "{extra:?}",
+            );
+        }
+        // Invalid sequence/row combinations still fail even with envelope fallback.
         for bad in [
-            vec!["--dspark", "false"],
-            vec!["--mla-kv-cache", "bf16"],
-            vec!["--mla-kv-cache", "i8"],
-            vec!["--decode-rows", "32"],
-            vec!["--prefill-rows", "64"],
             vec!["--max-sequences", "65"],
             vec!["--max-sequences", "64", "--decode-rows", "32"],
         ] {
-            let mut extra = vec!["--split-device", "1", "--core-view", "k8-compact"];
-            extra.extend(bad.iter().copied());
-            let args = args(&extra)?;
-            assert!(args.decode_graphs);
-            assert!(args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
+            let mut argv = vec!["--split-device", "1", "--core-view", "k8-compact"];
+            argv.extend(bad.iter().copied());
+            let parsed = args(&argv)?;
+            assert!(parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
                 vec![], Default::default()).is_err(), "{bad:?}");
         }
-        // The C1 working set covers the same per-row keys at any valid sequence
+        // The measured working set covers the same per-row keys at any valid sequence
         // limit sharing the measured 64-row decode and one 128-row intake.
         for c in ["8", "16"] {
             let args = args(&["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c])?;
             let (request, _) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
                 vec![], Default::default())?;
-            assert!(request.graph_reserve.iter().all(|r| r.bytes == 184 << 20));
+            assert_eq!(
+                request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
+                vec![("working-set reserve", 282 << 20), ("working-set reserve", 280 << 20)],
+            );
         }
         Ok(())
     }
@@ -422,8 +459,6 @@ mod tests {
         for bad in [
             vec!["--split-device", "0"], vec!["--peers", "10.55.0.1:19000"],
             vec!["--split-device", "1", "--listen", "0.0.0.0:8000"],
-            vec!["--split-device", "1", "--decode-graphs", "true"],
-            vec!["--split-device", "1", "--decode-graphs", "true", "--pool-tokens", "2097152"],
             vec!["--split-device", "1", "--decode-graphs", "false", "--host-cache-bytes", "1GiB"],
             vec!["--split-device", "1", "--decode-graphs", "false", "--host-cache-bytes", "1GiB", "--pool-tokens", "2097152"],
             vec!["--split-device", "1", "--decode-graphs", "false", "--host-cache-bytes", "1", "--pool-tokens", "2097152", "--rtx-expert-layers", "42"],

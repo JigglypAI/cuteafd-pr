@@ -97,8 +97,8 @@ const MIB: u64 = 1 << 20;
 /// - Inkling 2 lag-8 working sets plus margin; Inkling 2 Mini at its measured
 ///   boot-C64 speculating key space (128 keys).
 /// - ERNIE 5.5 Flash: exact K8/FP8/bundled dSpark census (1x+2 Sparks and
-///   2x+0 Sparks). Its family resolver refuses unmeasured modes instead of
-///   borrowing this envelope; these rows record measured coverage.
+///   2x+0 Sparks); unmeasured checkpoints, KV formats, or options fall back to
+///   this envelope.
 pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Muse, 1, &[1_559_061_760]),
     (GraphFamily::Muse, 2, &[1_789_748_480, 1_804_428_544]),
@@ -131,7 +131,7 @@ pub const ENVELOPES: &[(GraphFamily, usize, &[u64])] = &[
     (GraphFamily::Inkling2, 2, &[454 * MIB, 240 * MIB]),
     (GraphFamily::Inkling2Mini, 1, &[1_238 * MIB]),
     (GraphFamily::Ernie55Flash, 1, &[188 * MIB]),
-    (GraphFamily::Ernie55Flash, 2, &[184 * MIB, 184 * MIB]),
+    (GraphFamily::Ernie55Flash, 2, &[282 * MIB, 280 * MIB]),
 ];
 
 /// The envelope for `rank` of a `ranks`-GPU layout: the same rank count's row,
