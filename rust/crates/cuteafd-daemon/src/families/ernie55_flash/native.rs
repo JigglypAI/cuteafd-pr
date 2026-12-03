@@ -293,11 +293,17 @@ impl<'a> TargetHead<'a> {
         ensure!(matches!(tp, 1 | 2) && capacity > 0 && workspace.buffer.device_id == device.id
             && workspace.buffer.bytes == VOCABULARY_HEAD_WORKSPACE, "ERNIE vocabulary owner differs from admission");
         let vocab = 201216 / tp;
-        let head = device.run(|| {
+        let site = match route {
+            HeadRoute::Tensor => super::attribution::Site::TargetVocabularyHandle,
+            HeadRoute::Exact => super::attribution::Site::DraftVocabularyHandle,
+        };
+        // The explicit workspace was already allocated; this narrower nested
+        // window observes opaque native/BLAS initialization without charging it.
+        let head = super::attribution::observe(device.library, &[device.id], site, || device.run(|| {
             // SAFETY: the workspace is retained behind the head and on its device.
             unsafe { device.library.vocabulary_head_rows(workspace.buffer.ptr, 4096,
                 u32::try_from(capacity)?, vocab as u32, route.native_mode()) }
-        })?;
+        }))?;
         Ok(Self { head, route, _workspace: workspace, vocab, capacity })
     }
 

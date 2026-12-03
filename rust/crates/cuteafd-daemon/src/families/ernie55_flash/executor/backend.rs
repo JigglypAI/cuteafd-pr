@@ -77,6 +77,7 @@ pub(crate) struct TargetBackend<'e, 'w, 'a> {
     fit: &'e Fit,
     preweight: cuteafd_ffi::memory_ledger::Snapshot,
     slabs: RefCell<Option<crate::shared::prefix::cuda_copy::StagedChunks>>,
+    after_cache: RefCell<Option<super::super::attribution::PhaseSample>>,
     library: &'a NativeLibrary,
     profile: RefCell<[f64; 2]>,
     graph_cycles: RefCell<Option<EventCycles<'a>>>,
@@ -106,6 +107,7 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
             fit,
             preweight: owners.preweight,
             slabs: RefCell::new(owners.slabs),
+            after_cache: RefCell::new(None),
             library,
             profile: RefCell::default(),
             graph_cycles: RefCell::new(None),
@@ -277,11 +279,16 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     }
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {
         let pair = self.target.borrow();
-        startup::selector_ready(
-            selector,
-            &pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>(),
-            &self.fit.selector,
-        )?;
+        let physical = pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>();
+        startup::selector_ready(selector, &physical, &self.fit.selector)?;
+        // The shared scheduler has constructed the sole selector, tokenizer
+        // and request setup since the cache phase. This mixed interval gives
+        // raw landing/staging costs, not a new measured owner.
+        if let Some(before) = self.after_cache.borrow_mut().take() {
+            use super::super::attribution::{self, Site};
+            let after = attribution::PhaseSample::capture(self.library, &physical);
+            attribution::emit(Site::SelectorAndRequestSetup, &before, &after, true);
+        }
         // Verify the retained mapping against its allocation-time measurement
         // before attaching the rank-local graph budgets.
         startup::physical_ready_receipt(self.fit,
@@ -317,8 +324,12 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             args.prefix_partial == Toggle::Off,
             "ERNIE needs exact prefix frontiers"
         );
+        use super::super::attribution::{self, Site};
         let family = self.target.borrow().prefix()?;
-        let cache = startup::serving_cache(self.library, &family, self.fit, args, concurrency, self.slabs.take())?;
+        let physical = self.target.borrow().ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>();
+        let (cache, after) = attribution::observe_capture(self.library, &physical, Site::RetainedPrefix, ||
+            startup::serving_cache(self.library, &family, self.fit, args, concurrency, self.slabs.take()))?;
+        *self.after_cache.borrow_mut() = Some(after);
         Ok((family, cache))
     }
     fn prepare(
