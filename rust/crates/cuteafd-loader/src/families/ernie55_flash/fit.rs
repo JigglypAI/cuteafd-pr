@@ -1705,7 +1705,9 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         ] {
             assert!(unmeasured.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
         }
-        assert!(envelope.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
+        assert!(envelope.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
+        let stock_graph_opts = EagerServing { concurrency: 64, ..graph_opts };
+        assert!(envelope.clone().for_eager_serving(&cfg, CoreView::K8Compact, stock_graph_opts).is_err());
         for bad in [vec![], vec![resolve(None, 0, false, 64 << 20, 0)?; gpus],
             vec![resolve(Some("0"), 0, false, 0, 0)?; gpus],
             vec![resolve(Some("1048576"), 0, false, 0, 0)?; gpus],
@@ -1722,6 +1724,8 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
                 let census = crate::serving_capacity::ernie55_graphs::working_set(layout, rank).unwrap();
                 crate::placement::graph_reserve::resolve_working_set(None, None, None, rank, census)
             }).collect::<std::result::Result<_, _>>()?, ..graph.clone() };
+        assert!(measured.clone().for_eager_serving(&cfg, CoreView::K8Compact,
+            EagerServing { concurrency: 16, ..graph_opts }).is_err());
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
         assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 282 << 20 });
         if gpus == 2 {

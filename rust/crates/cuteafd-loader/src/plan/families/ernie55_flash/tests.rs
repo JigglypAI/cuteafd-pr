@@ -894,10 +894,13 @@ fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     layout.rtx_bytes = vec![101_970_345_984];
     layout.spark_rank_bytes = vec![123_651_461_120; 4];
     layout.host_memory = Some((197_356_040_192, 155_091_763_200));
-    layout.host_cache_bytes = None;
+    // The measured stock C16 launch used a fixed 64-slot physical bank and
+    // resolved a 32 GiB host quota. Retain those physical inputs for this
+    // replay; C16's new state-bank fit is a separate unmeasured layout.
+    layout.host_cache_bytes = Some(32 << 30);
     layout.native_mtp_layers = 3;
     layout.decode_graphs = false;
-    layout.concurrency = 16;
+    layout.concurrency = 64;
     layout.workspace_manifest = Some(manifest.clone());
     let prefill = prefill_shape(4, fit::serving_prefill_limits(true, 4), PrefillOverrides::default())?;
     let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT)?
@@ -918,6 +921,16 @@ fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     assert!(rtx.used_bytes() <= rtx.capacity_bytes);
     eprintln!("ERNIE physical fit: pool {} onboard={} map={} granularity={} used={} cap={}",
         solved.pool_tokens, solved.onboarded, mapping[0].bytes, tail[0].bytes, rtx.used_bytes(), rtx.capacity_bytes);
+    layout.concurrency = 16;
+    let sized = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT)?
+        .record_preweight(request.preweight.clone().unwrap())?;
+    let sized_fit = fit::solve(&cfg, &input, &inventory, &sized, Some(&manifest)).map_err(anyhow::Error::msg)?;
+    assert_eq!(sized_fit.target_ranks[0].cache.slots, 16);
+    assert_eq!(sized_fit.host_cache_bytes, solved.host_cache_bytes);
+    assert!(sized_fit.pool_tokens >= solved.pool_tokens);
+    assert!(sized_fit.devices[0].used_bytes() <= sized_fit.devices[0].capacity_bytes);
+    eprintln!("ERNIE sized-bank modeled fit: pool {} onboard={} used={} (not live)",
+        sized_fit.pool_tokens, sized_fit.onboarded, sized_fit.devices[0].used_bytes());
     Ok(())
 }
 
