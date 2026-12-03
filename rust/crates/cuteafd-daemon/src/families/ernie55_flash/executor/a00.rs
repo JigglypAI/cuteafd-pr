@@ -621,14 +621,21 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         layout.decode_graphs = true;
         layout.native_mtp_layers = cfg.dspark_stages();
         layout.tp2_dflash = rtx == 2;
-        layout.concurrency = 16;
+        // Replay the measured stock ABI (64 physical slots, even though
+        // the live stock scheduler used C16). Keep exactly its 42 marks.
+        // The new C16 graph geometry is deliberately not assigned this census.
+        layout.concurrency = 64;
         layout.context_tokens = 0;
         layout.pool_tokens = explicit_cap.map(|_| 2 << 20);
         layout.target_pool_tokens = Some(2 << 20);
         layout.onboard = Some(if explicit_cap.is_some() { OnboardSetting::Layers(onboard) } else { OnboardSetting::Auto });
         layout.workspace_manifest = Some(manifest.clone());
         let mut prefix = args.prefix.clone();
-        prefix.resolve_entries(16);
+        prefix.resolve_entries(64);
+        let original_mark_budget = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
+        let one_mark = cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry::budget_mark_bytes(
+            &cfg, rtx, true, KvFormats::DEFAULT);
+        prefix.prefix_cache_mark_mib = usize::try_from((42 * one_mark).div_ceil(1 << 20))?;
         layout.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
         layout.mimo_prefix_mark_bytes = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
         // The graph census was measured at one 128-row intake unit: pin that shape on both topologies.
@@ -637,7 +644,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks),
             PrefillOverrides { unit_rows: Some(128), waves: Some(1), ..Default::default() })?;
         let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
-        let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, true)?;
+        let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 64, &mut prefix, SelectPlacement::Device, true)?;
         let header = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
         let report = input.plan(&options)?;
         let planned = report.memory_layout.as_ref().context("missing ERNIE graph planned fit")?;
@@ -707,7 +714,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
                 let previous_slots = cuteafd_core::prefix::mark_slots_with_host(16,
                     prefix.prefix_cache_entries as u64,
                     TargetCacheGeometry::total_mark_bytes(&cfg, rtx, true, request.formats),
-                    prefix.prefix_cache_mark_mib as u64 * (1 << 20), false);
+                    original_mark_budget, false);
                 assert_eq!((previous_slots, request.prefix_mark_slots), (25, 42));
                 let previous_pool = measured.devices.iter().zip(&measured.target_ranks)
                     .map(|(device, rank)| {
