@@ -551,7 +551,7 @@ mod tests {
             // decode and verify graphs capture neither prefill intake nor host offload.
             for unit in [vec![],vec!["--prefill-rows","128","--prefill-waves","1"]] {
                 let mut extra=shape.clone();
-                extra.extend(["--core-view","k8-compact","--decode-rows","64"]);
+                extra.extend(["--core-view","k8-compact","--decode-rows","64","--max-sequences","64"]);
                 extra.extend(unit);
                 let off=args(&[extra.clone(),vec!["--host-cache-bytes","0"]].concat())?;
                 let (off,_)=off.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?;
@@ -614,7 +614,7 @@ mod tests {
             (vec!["--split-device", "1"], 2, 0, vec![(234u64, 282u64), (232u64, 280u64)]),
         ] {
             let mut extra = shape.clone();
-            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128"]);
+            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128", "--max-sequences", "64"]);
             let parsed = args(&extra)?;
             let (request, _) = parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
@@ -649,7 +649,7 @@ mod tests {
             (vec!["--split-device", "1"], 2, 0, vec![282, 280], 1024, 1),
         ] {
             let mut extra = shape;
-            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64"]);
+            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--max-sequences", "64"]);
             let args = args(&extra)?;
             let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
@@ -700,10 +700,9 @@ mod tests {
             assert!(parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
                 vec![], Default::default()).is_err(), "{bad:?}");
         }
-        // The measured working set covers the same per-row keys at any valid sequence
-        // limit sharing the measured 64-row decode; graphs capture only decode
-        // and verify sections, so any admitted single intake unit keeps it.
-        for c in ["8", "16"] {
+        // Smaller state banks change captured pointers/extents; they require a new census.
+        // Until measured, use the existing unmeasured-family envelope.
+        for c in ["1", "4", "16", "17", "32"] {
             // The automatic 1024-row unit and explicit ones alike.
             for rows in [None, Some("64"), Some("128"), Some("4096")] {
                 let mut extra = vec!["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c];
@@ -714,7 +713,7 @@ mod tests {
                 assert_eq!(prefill.unit_rows, rows.map_or(Ok(1024), str::parse::<u64>)?);
                 assert_eq!(
                     request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
-                    vec![("working-set reserve", 282 << 20), ("working-set reserve", 280 << 20)],
+                    vec![("family × ranks envelope", 282 << 20), ("family × ranks envelope", 280 << 20)],
                 );
             }
         }

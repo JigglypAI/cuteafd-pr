@@ -84,6 +84,7 @@ impl<'a> RankWeights<'a> {
         cfg: &Ernie55FlashConfig,
         head_rows: usize,
         ordinary_slots: usize,
+        state_slots: usize,
     ) -> Result<WorkspaceAdmission> {
         ensure!(
             (1..=self.rows).contains(&head_rows),
@@ -110,6 +111,7 @@ impl<'a> RankWeights<'a> {
             stride,
             self.projections.scratch_bytes()?,
             ordinary_slots,
+            state_slots,
         )
     }
 }
@@ -198,7 +200,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             rows,
         } = weights;
         let (device, rank, ranks, rows) = (*device, *rank, *ranks, *rows);
-        let required = weights.workspace_requirements(cfg, head_rows, admitted.ordinary_slots)?;
+        let required = weights.workspace_requirements(cfg, head_rows, admitted.ordinary_slots, geometry.slots)?;
         ensure!(
             admitted == required,
             "ERNIE local workspace admission differs from native geometry: admitted {admitted:?}, required {required:?}"
@@ -250,6 +252,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             forward.mla_native(),
             ranks,
             admitted.attention,
+            geometry.slots,
         )?;
         let phases = TargetPhases::new(device, native, forward.mla_native(), &stream)?;
         let head = device.own(|| TargetHead::new(device, ranks, head_rows))?;

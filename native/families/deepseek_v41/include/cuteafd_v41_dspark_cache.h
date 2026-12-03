@@ -11,7 +11,7 @@ typedef struct {
 /* Input is normalized, RoPE-applied BF16 [source_rows,512]; output is the
  * packed ring [slots,128,528]: 512 E4M3 bytes then 16 E8M0 K32 scales.
  * Attention reconstructs the reference BF16 values in shared memory.
- * Exactly 16 device descriptors; token_count=0 disables a descriptor.
+ * Exactly slots device descriptors; token_count=0 disables a descriptor.
  * Active descriptors must have distinct slots, valid source spans, and no
  * position+token_count overflow. Invalid device descriptors do not write.
  * Source, descriptors and ring are disjoint and live through completion.

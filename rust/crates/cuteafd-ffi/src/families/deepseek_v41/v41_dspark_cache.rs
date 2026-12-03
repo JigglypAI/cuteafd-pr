@@ -29,6 +29,11 @@ impl V41DsparkCache<'_> {
     /// E4M3 values followed by one E8M0 scale per 32 coordinates.
     pub const ROW_BYTES: usize = 528;
     pub const SLOT_BYTES: usize = 128 * Self::ROW_BYTES;
+    /// One native 24-byte write record per physical request slot.
+    pub fn descriptor_bytes(slots: usize) -> Result<usize> {
+        ensure!((1..=cuteafd_core::V41_MAX_REQUESTS).contains(&slots), "invalid dSpark descriptor slots");
+        Ok(slots * std::mem::size_of::<V41KvWrite>())
+    }
     /// # Safety
     /// Source is normalized and rotated finite BF16 KV. All compiled request-bank
     /// descriptors have valid source spans, unique active slots, and positions
@@ -49,7 +54,7 @@ impl V41DsparkCache<'_> {
         );
         for (buffer, bytes) in [
             (source, source_rows as usize * 1024),
-            (writes, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES),
+            (writes, Self::descriptor_bytes(slots as usize)?),
             (ring, slots as usize * Self::SLOT_BYTES),
         ] {
             ensure!(

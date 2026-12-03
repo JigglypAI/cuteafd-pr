@@ -7,7 +7,6 @@ use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, V41DsparkCache, V41KvWrite};
 use cuteafd_loader::serving_capacity::WeightArenaLayout;
 use std::{ops::Range, rc::Rc};
 
-const SLOTS: usize = 64;
 const STAGES: usize = 3;
 /// Rows each physical ring keeps per slot (the drafter's SWA window).
 const WINDOW: usize = 128;
@@ -21,20 +20,22 @@ pub(super) struct Append {
 }
 
 struct Writes {
-    descriptors: [V41KvWrite; SLOTS],
-    next: [Option<u64>; SLOTS],
+    descriptors: Vec<V41KvWrite>,
+    next: Vec<Option<u64>>,
 }
 impl Writes {
     /// A span continues its slot's frontier, or (cold) starts at zero or
     /// covers at least one full window; the writer keeps each span's last 128.
-    fn plan(frontiers: &[Option<u64>; SLOTS], capacity: usize, source_rows: usize, appends: &[Append]) -> Result<Self> {
-        ensure!((1..=capacity).contains(&source_rows) && appends.len() <= SLOTS, "ERNIE tap write extent");
-        let mut next = *frontiers;
-        let mut descriptors = [V41KvWrite::default(); SLOTS];
+    fn plan(frontiers: &[Option<u64>], capacity: usize, source_rows: usize, appends: &[Append]) -> Result<Self> {
+        let slots = frontiers.len();
+        V41DsparkCache::descriptor_bytes(slots)?;
+        ensure!((1..=capacity).contains(&source_rows) && appends.len() <= slots, "ERNIE tap write extent");
+        let mut next = frontiers.to_vec();
+        let mut descriptors = vec![V41KvWrite::default(); slots];
         let mut seen = 0u64;
         let mut source_end = 0;
         for a in appends {
-            ensure!(a.slot < SLOTS && a.rows > 0 && a.first >= source_end
+            ensure!(a.slot < slots && a.rows > 0 && a.first >= source_end
                 && a.first.checked_add(a.rows).is_some_and(|end| end <= source_rows), "ERNIE tap write interval");
             let bit = 1u64 << a.slot;
             ensure!(seen & bit == 0, "ERNIE duplicate draft slot");
@@ -49,7 +50,7 @@ impl Writes {
         Ok(Self { descriptors, next })
     }
     fn encode(&self, out: &mut [u8]) -> Result<()> {
-        ensure!(out.len() == cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, "ERNIE write descriptor bank extent");
+        ensure!(out.len() == V41DsparkCache::descriptor_bytes(self.descriptors.len())?, "ERNIE write descriptor bank extent");
         for (w, dst) in self.descriptors.iter().zip(out.chunks_exact_mut(24)) {
             dst[..8].copy_from_slice(&w.position.to_ne_bytes());
             for (field, bytes) in [w.source_row, w.token_count, w.slot, w.reserved].into_iter().zip(dst[8..].chunks_exact_mut(4)) {
@@ -69,7 +70,7 @@ pub(super) struct DraftContext<'a> {
     capacity: usize,
     write_host: HostAllocation<'a>,
     writer: V41DsparkCache<'a>,
-    frontiers: [Option<u64>; SLOTS],
+    frontiers: Vec<Option<u64>>,
     poisoned: bool,
     flights: Flights,
     /// Ring writes queued by an ordered commit whose completion has not been observed.
@@ -161,21 +162,21 @@ fn cursor_image(end: u64) -> [u8; 16] {
 }
 
 impl<'a> DraftContext<'a> {
-    pub fn new(stream: Rc<Stream<'a>>, rank: usize, context: &WeightArenaLayout, ring_layout: &WeightArenaLayout, descriptors: usize) -> Result<Self> {
+    pub fn new(stream: Rc<Stream<'a>>, rank: usize, context: &WeightArenaLayout, ring_layout: &WeightArenaLayout, descriptors: usize, state_slots: usize) -> Result<Self> {
         use cuteafd_loader::families::ernie55_flash::fit::{draft_context_arena, draft_ring_arena};
         let device = stream.device;
         let capacity = context.view("positions.0").context("ERNIE tap positions plane")?.bytes() / 4;
         let slots = (0..).take_while(|slot| context.view(&format!("positions.{slot}")).is_some()).count();
-        ensure!(*ring_layout == draft_ring_arena(rank)? && *context == draft_context_arena(rank, capacity, slots)?,
+        ensure!(*ring_layout == draft_ring_arena(rank, state_slots)? && *context == draft_context_arena(rank, capacity, slots, state_slots)?,
             "ERNIE tap/ring admission differs from its physical plan");
         let upload_fence = super::UploadFence::new(device)?;
         device.run(|| {
             let scratch = workspace_arena(device.library, context.clone(), ArenaTag::drafter_workspace("ernie55_flash/dspark-taps"))?;
             let rings = DeviceArena::new(device, ring_layout.clone(), ArenaTag::drafter_kv("ernie55_flash/dspark-rings"))?;
             let writer = device.library.v41_dspark_cache()?;
-            ensure!(descriptors == cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, "ERNIE pinned descriptor size");
+            ensure!(descriptors == V41DsparkCache::descriptor_bytes(state_slots)?, "ERNIE pinned descriptor size");
             let write_host = HostAllocation::new(device.library, descriptors, Tag::staging("ernie55_flash/dspark-write-descriptors"))?;
-            let mut out = Self { device, stream, scratch, rings, capacity, write_host, writer, frontiers: [None; SLOTS], poisoned: false,
+            let mut out = Self { device, stream, scratch, rings, capacity, write_host, writer, frontiers: vec![None; state_slots], poisoned: false,
                 flights: Flights::new(slots), unsettled: false, upload_fence };
             for stage in 0..STAGES {
                 let ring = out.ring(stage)?;
@@ -187,16 +188,17 @@ impl<'a> DraftContext<'a> {
             Ok(out)
         })
     }
+    pub fn state_slots(&self) -> usize { self.frontiers.len() }
     pub fn stream(&self) -> *mut std::ffi::c_void { self.stream.raw }
     pub fn ring(&self, stage: usize) -> Result<Buffer> {
         ensure!(!self.poisoned && stage < STAGES, "ERNIE draft ring unavailable");
-        Ok(self.rings.view(&format!("ring.{stage}"), SLOTS * V41DsparkCache::SLOT_BYTES)?.buffer)
+        Ok(self.rings.view(&format!("ring.{stage}"), self.state_slots() * V41DsparkCache::SLOT_BYTES)?.buffer)
     }
     fn plane(&self, name: &str) -> Result<Buffer> {
         Ok(self.scratch.view(name, self.scratch.layout().view(name).context("ERNIE tap operand")?.bytes())?.buffer)
     }
     pub fn frontier(&self, slot: usize) -> Result<Option<u64>> {
-        ensure!(!self.poisoned && slot < SLOTS, "ERNIE draft slot unavailable");
+        ensure!(!self.poisoned && slot < self.state_slots(), "ERNIE draft slot unavailable");
         Ok(self.frontiers[slot])
     }
     pub fn device_id(&self) -> i32 { self.device.id }
@@ -220,7 +222,7 @@ impl<'a> DraftContext<'a> {
 
     fn slot_image(&self, stage: usize, slot: usize) -> Result<Buffer> {
         let width = V41DsparkCache::SLOT_BYTES;
-        ensure!(slot < SLOTS, "ERNIE physical ring slot");
+        ensure!(slot < self.state_slots(), "ERNIE physical ring slot");
         subview(self.ring(stage)?, slot * width..(slot + 1) * width)
     }
 
@@ -410,7 +412,7 @@ impl Commit<'_, '_> {
                     ctx.upload_fence.record(&ctx.stream)?;
                     for stage in 0..STAGES {
                         ctx.writer.launch(ctx.plane(&format!("kv.{stage}"))?, descriptors, ctx.ring(stage)?,
-                            self.rows as u32, SLOTS as u32, ctx.stream.raw)?;
+                            self.rows as u32, ctx.state_slots() as u32, ctx.stream.raw)?;
                     }
                 }
                 Ok(())
@@ -434,6 +436,7 @@ impl Drop for DraftContext<'_> {
 
 #[cfg(test)]
 mod tests {
+    const SLOTS: usize = 64;
     use super::*;
 
     #[test]
@@ -444,8 +447,8 @@ mod tests {
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
         let device = Device { id: 0, library: &library };
-        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1)?,
-            &draft_ring_arena(0)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)?;
+        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1, SLOTS)?,
+            &draft_ring_arena(0, SLOTS)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, SLOTS)?;
         let payload = STAGES * V41DsparkCache::SLOT_BYTES;
         let source = Allocation::new(device, payload + 16, Tag::prefix("ernie55_flash/test-ring-source"))?;
         let captured = Allocation::new(device, payload + 16, Tag::prefix("ernie55_flash/test-ring-result"))?;
@@ -477,8 +480,27 @@ mod tests {
     }
 
     #[test]
+    fn sized_descriptor_banks_cover_last_live_slot_and_reject_outside() -> Result<()> {
+        for slots in [1, 4, 16, 17, 32, 64] {
+            let frontiers = vec![None; slots];
+            let append = Append { slot: slots - 1, start: 0, first: 0, rows: 1 };
+            let writes = Writes::plan(&frontiers, 128, 1, &[append])?;
+            assert_eq!(writes.next.len(), slots);
+            assert_eq!(writes.next[slots - 1], Some(1));
+            let mut image = vec![0; V41DsparkCache::descriptor_bytes(slots)?];
+            writes.encode(&mut image)?;
+            assert_eq!(image.len(), slots * 24);
+            assert_eq!(u32::from_ne_bytes(image[(slots-1)*24+16..(slots-1)*24+20].try_into()?), (slots-1) as u32);
+            assert!(Writes::plan(&frontiers, 128, 1, &[Append { slot: slots, ..append }]).is_err());
+            assert!(writes.encode(&mut vec![0; image.len()+24]).is_err());
+        }
+        for slots in [0,65] { assert!(Writes::plan(&vec![None; slots], 128, 1, &[]).is_err()); }
+        Ok(())
+    }
+
+    #[test]
     fn accepted_draft_windows_keep_private_suffixes_out_of_all_three_rings() -> Result<()> {
-        let mut frontiers = [None; SLOTS];
+        let mut frontiers = vec![None; SLOTS];
         frontiers[63] = Some(126);
         frontiers[2] = Some(254);
         let spans = [Append { slot: 63, start: 126, first: 0, rows: 2 },
@@ -576,7 +598,7 @@ mod tests {
         let early = Writes::plan(&frontiers, 2752, 2688, &[units[2]])?.next;
         assert!(Writes::plan(&early, 2752, 2752, &[units[1]]).is_err());
         assert!(Writes::plan(&early, 2752, 2752, &[units[0]]).is_err());
-        let mut next = frontiers;
+        let mut next = frontiers.to_vec();
         for (unit, rows) in units.iter().zip([2752, 2752, 2688]) {
             next = Writes::plan(&next, 2752, rows, &[*unit])?.next;
         }
@@ -605,7 +627,7 @@ mod tests {
     /// writer keeps only the final window, and a cold span needs a full window.
     #[test]
     fn wide_units_continue_frontiers_and_keep_the_final_window() -> Result<()> {
-        let mut frontiers = [None; SLOTS];
+        let mut frontiers = vec![None; SLOTS];
         frontiers[5] = Some(1024);
         let spans = [Append { slot: 0, start: 0, first: 0, rows: 1500 },
             Append { slot: 5, start: 1024, first: 1500, rows: 548 }];
@@ -613,7 +635,7 @@ mod tests {
         assert_eq!((w.next[0], w.next[5]), (Some(1500), Some(1572)));
         assert_eq!((w.descriptors[0].token_count, w.descriptors[5].source_row), (1500, 1500));
         // The same prompt cut in 128-row units reaches the same frontiers.
-        let mut narrow = [None; SLOTS];
+        let mut narrow = vec![None; SLOTS];
         narrow[5] = Some(1024);
         for unit in (0..2048).step_by(128) {
             let appends = spans.iter().filter_map(|a| {
@@ -639,8 +661,8 @@ mod tests {
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
         let device = Device { id: 0, library: &library };
-        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1)?,
-            &draft_ring_arena(0)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)?;
+        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1, SLOTS)?,
+            &draft_ring_arena(0, SLOTS)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, SLOTS)?;
         let before_s = fixture.events()?.matches('S').count();
         let before_l = fixture.events()?.matches('L').count();
         for step in 0..2u64 {
@@ -750,8 +772,8 @@ mod tests {
             (vec![(11, 5000, 300)], vec![]),                                    // cold mid-sequence, >= one window
             (vec![(12, 777, 128)], vec![]),                                     // cold exactly one window
         ];
-        let run = |members: &[(usize, u64, usize)], live: &[(usize, u64)], width: usize| -> Result<(Vec<u8>, [Option<u64>; SLOTS])> {
-            let mut frontiers = [None; SLOTS];
+        let run = |members: &[(usize, u64, usize)], live: &[(usize, u64)], width: usize| -> Result<(Vec<u8>, Vec<Option<u64>>)> {
+            let mut frontiers = vec![None; SLOTS];
             for &(slot, end) in live { frontiers[slot] = Some(end); }
             library.copy_h2d(ring.buffer, &vec![0u8; ring_bytes])?;
             for appends in cut(members, width) {
@@ -787,7 +809,7 @@ mod tests {
             eprintln!("ring proof {members:?}: equal at 128/256/512/1024/2048/2752/4096");
         }
         // Live gaps are refused before any write, at every width.
-        let mut frontiers = [None; SLOTS];
+        let mut frontiers = vec![None; SLOTS];
         frontiers[3] = Some(1000);
         for width in [128, 4096] {
             assert!(Writes::plan(&frontiers, width, 128, &[Append { slot: 3, start: 1001, first: 0, rows: 128 }]).is_err());

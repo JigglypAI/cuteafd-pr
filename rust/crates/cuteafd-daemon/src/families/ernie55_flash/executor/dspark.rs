@@ -19,9 +19,10 @@ impl<'a> DraftLane<'a> {
         ensure!((admitted.ranks == target.ranks && !admitted.whole_outer) ||
             (target.ranks == 2 && target.rank == 0 && admitted.ranks == 1 && admitted.whole_outer),
             "ERNIE draft ownership differs from target placement");
+        ensure!(admitted.state_slots == target.cache.state_slots(), "ERNIE target/draft state slots differ");
         let stream = target.stream.clone();
         let context = DraftContext::new(stream.clone(), target.rank, &admitted.context, &admitted.rings,
-            admitted.write_descriptor_pinned)?;
+            admitted.write_descriptor_pinned, admitted.state_slots)?;
         let weights = DraftWeights::load(stream.device, programs, input, package, target.rank, admitted.ranks, admitted, modules)?;
         Ok(Self { weights, context: Rc::new(RefCell::new(context)), view: input.checkpoint().core_view() })
     }
@@ -51,12 +52,13 @@ impl Request {
 /// policy determines depth for every member. A full block needs seven phase
 /// positions; the final context tail continues through ordinary target rows.
 pub(super) fn propose(sequences: &mut [DraftSeq<'_, Placement, Request>], timing: &mut DraftTiming,
-    phase_rows: usize, mut run: impl FnMut(&[Member]) -> Result<Vec<Prediction>>) -> Result<Vec<Vec<u32>>> {
+    phase_rows: usize, state_slots: usize, mut run: impl FnMut(&[Member]) -> Result<Vec<Prediction>>) -> Result<Vec<Vec<u32>>> {
+    ensure!((1..=64).contains(&state_slots), "ERNIE scheduler draft slots");
     let start = Instant::now();
     let mut eligible = Vec::new();
     let mut seen = 0u64;
     for (index, seq) in sequences.iter().enumerate() {
-        ensure!(seq.placement.slot < 64 && seq.depth <= WIDTH, "ERNIE scheduler draft extent");
+        ensure!(seq.placement.slot < state_slots && seq.depth <= WIDTH, "ERNIE scheduler draft extent");
         let bit = 1u64 << seq.placement.slot;
         ensure!(seen & bit == 0, "ERNIE repeated scheduler draft slot");
         seen |= bit;
@@ -100,7 +102,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             ensure!(a.weights.whole_outer, "ERNIE whole lead draft must own full outer weights");
             let ca = a.context.try_borrow()?;
             let mut abort = || { let _ = self.exchange.publish_abort(); };
-            let result = propose(sequences, timing, phases[0].bytes / 256, |members| unsafe {
+            let result = propose(sequences, timing, phases[0].bytes / 256, ca.state_slots(), |members| unsafe {
                 wave::one(&mut a.weights, &left.forward, &ca, phases[0], &left.stream, members, &left.graphs, &mut abort)
             });
             drop(ca);
@@ -112,7 +114,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         let cb = b.context.try_borrow()?;
         let exchange = &self.exchange;
         let mut abort = || { let _ = exchange.publish_abort(); };
-        let result = propose(sequences, timing, phases[0].bytes / 256, |members| unsafe {
+        let result = propose(sequences, timing, phases[0].bytes / 256, ca.state_slots(), |members| unsafe {
             wave::pair([&mut a.weights,&mut b.weights], [&left.forward,&right.forward], [&ca,&cb], phases,
                 members, exchange, &self.meet, &self.head, [&left.graphs, &right.graphs], &mut abort)
         });
@@ -294,7 +296,7 @@ mod tests {
         let mut inputs = requests.iter_mut().zip(&placements).enumerate().map(|(i,(seq,placement))| DraftSeq {
             placement, seq, depth:i%7+1 }).collect::<Vec<_>>();
         let mut timing = DraftTiming::default();
-        let ids = propose(&mut inputs, &mut timing, 1024, |members| {
+        let ids = propose(&mut inputs, &mut timing, 1024, 64, |members| {
             assert!(members.len() <= MEMBERS);
             Ok(members.iter().map(|m| Prediction { ids:[m.anchor;WIDTH], probabilities:[0.5;WIDTH] }).collect())
         })?;
@@ -319,7 +321,7 @@ mod tests {
             placement, seq, depth: i % WIDTH + 1,
         }).collect::<Vec<_>>();
         let mut timing = DraftTiming::default();
-        let ids = propose(&mut inputs, &mut timing, 1024, |members| {
+        let ids = propose(&mut inputs, &mut timing, 1024, 64, |members| {
             assert_eq!(members.len(), 16);
             Ok(members.iter().map(|m| Prediction { ids: [m.anchor; WIDTH], probabilities: [0.75; WIDTH] }).collect())
         })?;

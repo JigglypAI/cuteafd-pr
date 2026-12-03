@@ -79,6 +79,7 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats
         pool: PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto,
         decode_rows: 64,
+        state_slots: 64,
         prefill_waves: 1,
         stage_rows: 4096,
         prefix_mark_slots: 0,
@@ -561,7 +562,7 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
             assert_eq!(group("target ordinary units"), (rank0.workspace.ordinary * waves) as u64);
             if let Some(draft) = fit.draft_ranks.first() {
                 assert_eq!((draft.tap_rows, draft.tap_slots), (request.stage_rows.max(128), waves));
-                assert_eq!(draft.context, fit::draft_context_arena(0, draft.tap_rows, waves)?);
+                assert_eq!(draft.context, fit::draft_context_arena(0, draft.tap_rows, waves, draft.state_slots)?);
                 assert_eq!(group("dSpark tap and KV staging"), draft.context.bytes() as u64);
             }
             if let Some(spark) = &fit.spark {

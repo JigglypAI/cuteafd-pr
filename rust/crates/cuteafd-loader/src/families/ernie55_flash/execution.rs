@@ -225,14 +225,14 @@ pub struct WorkspaceAdmission {
 
 impl WorkspaceAdmission {
     pub fn new(rows: usize, head_rows: usize, rank: usize, ranks: usize, context: usize,
-        mla_stride: usize, projection: usize, ordinary_slots: usize) -> Result<Self> {
+        mla_stride: usize, projection: usize, ordinary_slots: usize, state_slots: usize) -> Result<Self> {
         ensure!((1..=rows).contains(&head_rows), "ERNIE selected head capacity");
         ensure!((1..=crate::serving_capacity::prefill_waves::MAX_WAVES as usize).contains(&ordinary_slots),
             "ERNIE ordinary prefill slot count");
         Ok(Self {
             ordinary_slots,
             ordinary: ordinary_unit_layout(rows, ranks)?.bytes(),
-            attention: SectionLayout::new(rows, context, mla_stride, ranks)?.backing.bytes(),
+            attention: SectionLayout::new(rows, context, mla_stride, ranks, state_slots)?.backing.bytes(),
             projection,
             phases: target_phase_bytes(context),
             head: target_head_layout(head_rows, rank, ranks)?.bytes(),
@@ -243,7 +243,7 @@ impl WorkspaceAdmission {
 
 #[test]
 fn admitted_waves_only_replicate_ordinary_slot_storage() -> Result<()> {
-    let workspace = |slots| WorkspaceAdmission::new(64, 16, 0, 2, 4096, 576, 0, slots);
+    let workspace = |slots| WorkspaceAdmission::new(64, 16, 0, 2, 4096, 576, 0, slots, 64);
     let mut baseline = workspace(1)?;
     let max = crate::serving_capacity::prefill_waves::MAX_WAVES as usize;
     for waves in 1..=max {
@@ -279,7 +279,7 @@ fn ordinary_unit_views_match_target_geometry() -> Result<()> {
     for rows in [1,64,2752,4096] {
         for ranks in [1,2] {
             let plan=ordinary_unit_layout(rows,ranks)?;
-            let section = SectionLayout::new(rows, 4096, 640, ranks)?;
+            let section = SectionLayout::new(rows, 4096, 640, ranks, 64)?;
             assert_eq!(section.hca.view("vha_partial").unwrap().len(),rows*16*512*4);
             assert_eq!(section.hca.view("query").unwrap().len(),rows*64/ranks*512*2);
             assert_eq!(section.hca.view("group_in").unwrap().len(),rows*4096*2);
@@ -370,7 +370,7 @@ fn ordinary_pair_transport_owns_each_receive_plane_once() -> Result<()> {
         let p = PairTransportAdmission::new(rows, 64, false)?;
         let ordinary = ordinary_unit_layout(rows, 2)?;
         assert_eq!(p.receive[PairTransportAdmission::VHA], ordinary.view("residual").unwrap().bytes());
-        assert_eq!(p.receive[PairTransportAdmission::VHA], SectionLayout::new(rows, 4096, 640, 2)?.hca.view("vha_partial").unwrap().len());
+        assert_eq!(p.receive[PairTransportAdmission::VHA], SectionLayout::new(rows, 4096, 640, 2, 64)?.hca.view("vha_partial").unwrap().len());
         assert_eq!(p.receive[PairTransportAdmission::OUTPUT], ordinary.view("partial").unwrap().bytes());
         assert_eq!(p.receive[PairTransportAdmission::LATENT], ordinary.view("latent_partial").unwrap().bytes());
         assert_eq!(p.bytes_per_rank(), rows * (32768 + 16384 + 8192) + 512);
@@ -413,9 +413,10 @@ pub struct SectionLayout {
 }
 
 impl SectionLayout {
-    pub fn new(rows: usize, context: usize, kv_a_stride: usize, ranks: usize) -> Result<Self> {
+    pub fn new(rows: usize, context: usize, kv_a_stride: usize, ranks: usize, state_slots: usize) -> Result<Self> {
         ensure!((1..=4096).contains(&rows) && (1..=1048576).contains(&context)
             && matches!(kv_a_stride,576|640) && matches!(ranks, 1|2), "ERNIE section geometry");
+        super::fit::validate_state_slots(state_slots)?;
         let layout = |id, planes: Vec<(&str, usize)>| WeightArenaLayout::new(id,
             planes.into_iter().map(|(name, bytes)| (String::from(name), bytes)));
         let bf = |width: usize| rows * width * 2;
@@ -449,7 +450,7 @@ impl SectionLayout {
             ("compute", mla.bytes().max(hca.bytes()).max(ffn.bytes())),
             ("positions", fp(1)), ("slots", fp(1)), ("sequence_ids", fp(1)),
             ("compressor", fp(5)), ("swa_write_slots", fp(1)), ("swa_read_slots", fp(128)),
-            ("pages", rows.min(kv::SLOT_CAPACITY as usize) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4),
+            ("pages", rows.min(state_slots) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4),
         ])?;
         Ok(Self { backing, mla, hca, ffn })
     }
@@ -469,12 +470,12 @@ pub const SECTION_H2D_PLANES: &[&str] = &[
 ];
 
 pub fn ordered_h2d_pinned_bytes(rows: usize, context: usize, mla_stride: usize,
-    ranks: usize, ordinary_slots: usize) -> Result<u64> {
+    ranks: usize, ordinary_slots: usize, state_slots: usize) -> Result<u64> {
     use anyhow::Context;
     let ordinary = ordinary_unit_layout(rows, ranks)?;
     let token_bytes = ordinary.view("tokens").context("ERNIE token staging view")?.bytes()
         .checked_mul(ordinary_slots).context("ERNIE ordinary token staging overflow")?;
-    let section = SectionLayout::new(rows, context, mla_stride, ranks)?;
+    let section = SectionLayout::new(rows, context, mla_stride, ranks, state_slots)?;
     let bytes = SECTION_H2D_PLANES.iter().try_fold(token_bytes, |sum, name| {
         let bytes = section.backing.view(name).with_context(|| format!("ERNIE {name} staging view"))?.bytes();
         sum.checked_add(bytes).context("ERNIE ordered H2D staging overflow")
@@ -483,16 +484,37 @@ pub fn ordered_h2d_pinned_bytes(rows: usize, context: usize, mla_stride: usize,
 }
 
 #[test]
+fn state_slots_size_only_section_page_table_and_staging() -> Result<()> {
+    let rows = 128;
+    let context = 32768;
+    let base = SectionLayout::new(rows, context, 576, 2, 64)?;
+    let old_pinned = ordered_h2d_pinned_bytes(rows, context, 576, 2, 3, 64)?;
+    for slots in [1,4,16,17,32,64] {
+        let section = SectionLayout::new(rows, context, 576, 2, slots)?;
+        let delta = (64-slots) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4;
+        assert_eq!(base.backing.bytes() - section.backing.bytes(), delta);
+        assert_eq!(old_pinned - ordered_h2d_pinned_bytes(rows, context, 576, 2, 3, slots)?, delta as u64);
+        assert_eq!(section.backing.view("pages").unwrap().bytes(), slots * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4);
+        for name in SECTION_H2D_PLANES.iter().copied().filter(|&name| name != "pages") {
+            assert_eq!(base.backing.view(name), section.backing.view(name));
+        }
+    }
+    for slots in [0,65] { assert!(SectionLayout::new(rows, context, 576, 2, slots).is_err()); }
+    Ok(())
+}
+
+#[test]
 fn ordered_h2d_pinned_inventory_uses_only_reserved_destinations() -> Result<()> {
     for ranks in [1, 2] {
         for rows in [64, 128, 4096] {
             let context = 32768;
-            let bytes = |slots| ordered_h2d_pinned_bytes(rows, context, 576, ranks, slots);
+            let state_slots = 64;
+            let bytes = |slots| ordered_h2d_pinned_bytes(rows, context, 576, ranks, slots, state_slots);
             let token_bytes = rows as u64 * 4;
             // Three scalar row fields, 5 compressor words, 1 SWA slot,
             // 128 SWA read slots and one fixed covering page table.
             let section_bytes = rows as u64 * (3 + 5 + 1 + 128) * 4
-                + rows.min(kv::SLOT_CAPACITY as usize) as u64 * context.div_ceil(kv::HCA_SOURCE_PAGE) as u64 * 4;
+                + rows.min(state_slots) as u64 * context.div_ceil(kv::HCA_SOURCE_PAGE) as u64 * 4;
             assert_eq!(bytes(1)?, section_bytes + token_bytes);
             assert_eq!(bytes(2)?, section_bytes + 2 * token_bytes);
         }
@@ -505,9 +527,9 @@ pub fn target_phase_bytes(context: usize) -> usize { 2 * context * 64 * 4 }
 #[test]
 fn mla_unit_has_fixed_selector_scratch() -> Result<()> {
     for (rows, context) in [(1,4096), (64,8192)] {
-        let layout = SectionLayout::new(rows, context, 640, 2)?;
-        let wider = SectionLayout::new(rows, context*2, 640, 2)?;
-        let original = SectionLayout::new(rows, context, 576, 2)?;
+        let layout = SectionLayout::new(rows, context, 640, 2, 64)?;
+        let wider = SectionLayout::new(rows, context*2, 640, 2, 64)?;
+        let original = SectionLayout::new(rows, context, 576, 2, 64)?;
         assert_eq!(original.mla_operand("kv_a").unwrap().len(), rows * 576 * 2);
         let mut total = 0;
 

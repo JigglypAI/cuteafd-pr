@@ -691,7 +691,7 @@ fn installed_ernie55_wide_dspark_units_fit_and_refuse() -> Result<()> {
             let used = device_fit(layout);
             for rank in 0..rtx {
                 assert_eq!(item(layout, rank, "dSpark tap and KV staging"),
-                    crate::families::ernie55_flash::fit::draft_context_arena(rank, rows as usize, 1)?.bytes() as u64);
+                    crate::families::ernie55_flash::fit::draft_context_arena(rank, rows as usize, 1, 16)?.bytes() as u64);
             }
             eprintln!("ernie55 {rtx}x RTX + {sparks} Sparks k8 dSpark unit {rows}: pool {} onboarded {:?} taps {} swa {} {used:?}",
                 layout.pool_tokens, report.onboard_layers, item(layout, 0, "dSpark tap and KV staging"),
@@ -791,10 +791,10 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
             assert_eq!(group(device, "target ordinary units"), (work.ordinary * waves) as u64);
             assert_eq!(group(device, "target section workspace"), work.attention as u64);
             assert_eq!(solved.target_pinned[rank], execution::ordered_h2d_pinned_bytes(rows, target.context,
-                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows)?[rank].mla_stride, rtx, waves)?);
+                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows)?[rank].mla_stride, rtx, waves, target.cache.slots)?);
             if let Some(draft) = solved.draft_ranks.get(rank) {
                 assert_eq!((draft.tap_rows, draft.tap_slots), (rows.max(fit::DRAFT_TAP_ROWS), waves));
-                assert_eq!(draft.context, fit::draft_context_arena(rank, draft.tap_rows, waves)?);
+                assert_eq!(draft.context, fit::draft_context_arena(rank, draft.tap_rows, waves, draft.state_slots)?);
                 assert_eq!(group(device, "dSpark tap and KV staging"), draft.context.bytes() as u64);
             } else {
                 assert_eq!(group(device, "dSpark tap and KV staging"), 0);
