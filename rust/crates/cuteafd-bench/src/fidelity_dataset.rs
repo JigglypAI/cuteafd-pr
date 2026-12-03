@@ -504,10 +504,17 @@ pub fn load(root: &Path, manifest: &Value) -> Result<Reference> {
         let matches: Vec<_> = files.iter().filter(|e| e["window"] == raw["id"]).collect();
         ensure!(matches.len() == 1, "missing or duplicate tensor window");
         let entry = matches[0];
-        let bytes = checked(root, entry["path"].as_str().context("tensor path")?, entry["sha256"].as_str().context("tensor hash")?)?;
-        ensure!(entry["bytes"].as_u64() == Some(bytes.len() as u64), "tensor byte length differs");
         let mut value = raw.clone(); value["positions"] = json!([]); value["top_k"] = json!(1024);
         let mut window: Window = serde_json::from_value(value)?;
+        if manifest["family"] == "lfm3" {
+            // qualification_label has required the official-full reference kind.
+            let proof = &qualification["official_full"]["windows"][window.id.as_str()];
+            ensure!(proof["tokens"] == json!(window.tokens.len())
+                && proof["tokens_sha256"] == digest(&serde_json::to_vec(&window.tokens)?),
+                "LFM3 official-full token proof differs: {}", window.id);
+        }
+        let bytes = checked(root, entry["path"].as_str().context("tensor path")?, entry["sha256"].as_str().context("tensor hash")?)?;
+        ensure!(entry["bytes"].as_u64() == Some(bytes.len() as u64), "tensor byte length differs");
         let n = window.tokens.len().checked_sub(window.score_from).context("invalid score start")?;
         ensure!(n == 512 && entry["shape"] == json!([n,1024]), "dataset scored row count differs");
         let positions = u32s(tensor(&bytes, "positions", "U32", &[n])?);
@@ -730,9 +737,92 @@ fn ernie55_flash_reference_sources(provenance: &Value, manifest: &Value) -> bool
         && ERNIE55_FLASH_SGLANG_FILES.iter().all(|(path, digest)| source["sglang_files"][*path] == *digest)
 }
 
+/// LFM3's official full-sequence forward is a distinct reference contract,
+/// not evidence of fixed-tile prefix invariance. Keep its exact source pins.
+fn lfm3_official_full_qualification(qualification: &Value, manifest: &Value) -> Result<()> {
+    let provenance = &qualification["reference_provenance"];
+    let identity = &provenance["snapshot_identity"];
+    let source = &provenance["source_pin"];
+    let proof = &qualification["official_full"];
+    let validation = &qualification["reference_validation"];
+    let runtime = &provenance["runtime"];
+    let hash = |v: &Value, n: usize| v.as_str().is_some_and(|s| s.len() == n
+        && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    let pins = [
+        ("configuration_lfm3.py", "176cced35657aedfea7d7002221360582d1c05fcaca882c21508bc3a73b282e5"),
+        ("modeling_lfm3.py", "e8cd5254ea99ce6bd731b57b10908c2e8b5010ce8315341f895a38484885eeab"),
+        ("lfm3_conv.py", "80d4a985382a22774212759248a6b4c737bfbf9c2a47b3dd7f797dda748e4bb4"),
+        ("config.json", "8c6ae8b8f6d88c87cfb98cf4b5e34e943d0ee07e24215c4121b3159a46e1399d"),
+        ("chat_template.jinja", "f45005c50cd2a97329722bf3a2dee9f16c04cdf825a589b280fb7e99e6827818"),
+        ("tokenizer_config.json", "bf028f813efc6137bc07ed045cafe71820df9a5e26a38e39954706ed1e30a457"),
+        ("generation_config.json", "0095ba7158e938b1e2d3082d412f00d8be85e42cbbd7608b63866f7a081cf270"),
+        ("special_tokens_map.json", "7946f864cbfb62a1b041bda937244210a1a87f4a6cab3a48b791131b2cd57f88"),
+        ("tokenizer.json", "7e226e34bface23ccf6e495d157bf77186c1c30a7659880e1a8994db528c3701"),
+        ("model.safetensors", "135922caef64e81e52af88ede8b7c3ddaa9d6da220a9737fb3065275dbfb4330"),
+    ];
+    ensure!(manifest["family"] == "lfm3"
+        && manifest["checkpoint"] == "LiquidAI/LFM3-1.7B"
+        && manifest["root_checkpoint"]["id"] == manifest["checkpoint"]
+        && manifest["root_checkpoint"]["revision"] == "1da06bec6a819da10b54c67e5c90972b46d81871"
+        && manifest["vocab"] == 128000 && hash(&manifest["set_sha256"], 64)
+        && manifest["reference_execution"] == json!({"geometry":"official-full","tiling":false,"head":"full-length"})
+        && qualification.get("prefix_qualification").is_none()
+        && provenance["geometry"] == "official-full" && provenance["dtype"] == "bf16"
+        && provenance["transformers"] == "5.25.0"
+        && provenance["attention"] == "eager" && provenance["mtp"] == false && provenance["use_cache"] == false
+        && identity["checkpoint"] == manifest["checkpoint"]
+        && identity["snapshot_revision"] == manifest["root_checkpoint"]["revision"]
+        && identity["config_sha256"] == source["config.json"] && identity["tokenizer_sha256"] == source["tokenizer.json"]
+        && source.as_object().is_some_and(|m| m.len() == pins.len())
+        && pins.iter().all(|(name, value)| source[*name] == *value)
+        && proof["schema"] == "cuteafd.reference.official-full/1" && proof["family"] == manifest["family"]
+        && proof["set_sha256"] == manifest["set_sha256"] && proof["snapshot_identity"] == *identity
+        && proof["tiling"] == false && proof["head"] == "full-length"
+        && proof["layers"] == 24 && proof["completed_layers"] == 24
+        && validation["schema"] == "cuteafd.fidelity.reference-validation/1"
+        && hash(&validation["golden_seal_sha256"], 64) && hash(&validation["full_seal_sha256"], 64)
+        && runtime["schema"] == "cuteafd.fidelity.platform/1"
+        && runtime["image"].as_str().is_some_and(|s| !s.is_empty())
+        && runtime["compute_capability"].as_array().is_some_and(|v|
+            v.len() == 2 && v.iter().all(|n| n.as_u64().is_some()))
+        && runtime["tokenizers_hash_kind"] == "sha256 of canonical RECORD-verified installed file inventory"
+        && runtime["dependency_install"].as_str().is_some_and(|s| !s.is_empty())
+        && ["image_sha256","tokenizers_dist_sha256","tokenizers_native_sha256","tokenizers_record_sha256"]
+            .iter().all(|k| hash(&runtime[*k], 64))
+        && validation["scored_tokens"] == qualification["scored_tokens"]
+        && qualification["scored_tokens"] == 32768
+        && qualification["nll"].as_f64().zip(validation["nll"].as_f64())
+            .is_some_and(|(a,b)| a.is_finite() && a >= 0.0 && (a-b).abs() <= 1e-8),
+        "incomplete LFM3 official-full provenance");
+    let files = manifest["files"].as_array().context("LFM3 official-full files")?;
+    let windows = proof["windows"].as_object().context("LFM3 official-full window proof")?;
+    let ids: Option<std::collections::BTreeSet<_>> =
+        files.iter().map(|f| f["window"].as_str()).collect();
+    ensure!(files.len() == 64 && windows.len() == files.len()
+        && ids.is_some_and(|ids| ids.len() == files.len()
+            && ids.iter().all(|id| windows.get(*id).is_some_and(|w|
+                w["tokens"].as_u64().is_some_and(|n| n > 512) && hash(&w["tokens_sha256"], 64)))),
+        "incomplete LFM3 official-full window coverage");
+    Ok(())
+}
+
 fn qualification_label(qualification: &Value, manifest: &Value) -> Result<&'static str> {
     ensure!(qualification["set_sha256"] == manifest["set_sha256"] && qualification["qualifies"] == true,
         "unqualified or mismatched dataset set");
+    // This family has only the new official-full reference contract. Refuse
+    // the legacy reference_only spelling and paired/null kinds, rather than
+    // allowing a second path to skip its per-window token proof.
+    if manifest["family"] == "lfm3" || manifest["checkpoint"] == "LiquidAI/LFM3-1.7B"
+        || manifest["root_checkpoint"]["id"] == "LiquidAI/LFM3-1.7B" {
+        ensure!(qualification["kind"] == "reference", "LFM3 requires official-full reference qualification");
+        ensure!(qualification["schema"] == "cuteafd.fidelity.qualification/1"
+            && qualification["engine_parity"] == false && qualification["reference_validation"]["passed"] == true
+            && qualification["reference_validation"]["engine_parity"] == false
+            && qualification["reference_validation"]["set_sha256"] == manifest["set_sha256"],
+            "invalid LFM3 official-full validation");
+        lfm3_official_full_qualification(qualification, manifest)?;
+        return Ok("reference");
+    }
     if matches!(qualification["kind"].as_str(), Some("reference" | "reference_only")) {
         let proof = &qualification["prefix_qualification"];
         let provenance = &qualification["reference_provenance"];
@@ -1874,6 +1964,66 @@ mod tests {
                 "path":format!("{config}/manifest.json"), "sha256":digest(&manifest_bytes)}]})).unwrap()).unwrap();
             let (_, _, identity) = download(&ureq::Agent::new(), cache.path(), "owner/repo", &revision, config).unwrap();
             assert_eq!(identity["qualification"], expected);
+        }
+    }
+
+    #[test]
+    fn lfm3_requires_the_official_full_kind_even_for_paired_or_legacy_labels() {
+        let manifest = json!({"family":"lfm3", "set_sha256":"set"});
+        for kind in [json!("reference_only"), json!("paired"), Value::Null] {
+            let q = json!({"kind":kind, "set_sha256":"set", "qualifies":true});
+            assert!(qualification_label(&q, &manifest).unwrap_err().to_string()
+                .contains("LFM3 requires official-full reference qualification"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires locally staged sealed LFM3 official-full reference config"]
+    fn prepared_lfm3_official_full_rejects_mutated_actual_proof() {
+        let root = PathBuf::from(std::env::var_os("CUTEAFD_LFM3_REFERENCE_CONFIG").unwrap());
+        let manifest: Value = serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
+        let panel: Value = serde_json::from_slice(&std::fs::read(root.join("windows.json")).unwrap()).unwrap();
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        assert_eq!(manifest["family"], "lfm3");
+        for path in ["/reference_provenance/source_pin/modeling_lfm3.py",
+            "/reference_provenance/runtime/tokenizers_native_sha256", "/reference_validation/full_seal_sha256",
+            "/official_full/completed_layers", "/official_full/head", "/official_full/set_sha256"] {
+            let mut bad = qualification.clone();
+            *bad.pointer_mut(path).unwrap() = Value::Null;
+            assert!(qualification_label(&bad, &manifest).is_err(), "{path}");
+        }
+        let mut bad = qualification.clone();
+        bad["prefix_qualification"] = Value::Null;
+        assert!(qualification_label(&bad, &manifest).is_err(), "no fabricated prefix proof, even null");
+        let first = panel["windows"][0]["id"].as_str().unwrap();
+        let mut missing = qualification.clone();
+        missing["official_full"]["windows"].as_object_mut().unwrap().remove(first);
+        assert!(qualification_label(&missing, &manifest).is_err());
+        let mut duplicate = manifest.clone();
+        duplicate["files"][1]["window"] = duplicate["files"][0]["window"].clone();
+        assert!(qualification_label(&qualification, &duplicate).is_err());
+        let mut renamed = manifest.clone();
+        renamed["family"] = json!("other");
+        assert!(qualification_label(&qualification, &renamed).is_err(), "pinned root may not bypass family proof");
+
+        // Rehash deliberately altered proof metadata, so rejection is from
+        // token coverage rather than the outer file checksum. No numerical
+        // data are generated; the original sealed windows remain unchanged.
+        let temporary = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(root.join("windows.json"), temporary.path().join("windows.json")).unwrap();
+        for field in ["tokens", "tokens_sha256"] {
+            let mut bad = qualification.clone();
+            bad["official_full"]["windows"][first][field] = if field == "tokens" {
+                json!(bad["official_full"]["windows"][first]["tokens"].as_u64().unwrap() + 1)
+            } else { json!("0".repeat(64)) };
+            let mut manifest = manifest.clone();
+            let bytes = serde_json::to_vec(&bad).unwrap();
+            manifest["qualification_sha256"] = json!(digest(&bytes));
+            std::fs::write(temporary.path().join("qualification.json"), bytes).unwrap();
+            assert!(qualification_label(&bad, &manifest).is_ok(), "shape-valid proof mutation");
+            let error = load(temporary.path(), &manifest).unwrap_err().to_string();
+            assert!(error.contains("LFM3 official-full token proof differs"), "{field}: {error}");
         }
     }
 
