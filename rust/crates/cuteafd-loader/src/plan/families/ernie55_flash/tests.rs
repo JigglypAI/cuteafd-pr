@@ -574,6 +574,30 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
             let selected = active_programs(&cfg, &input, &request, Some(&manifest)).unwrap();
             assert_eq!(selected.ranks.len(), rtx);
             assert!(selected.manifest["programs"].as_array().unwrap().len() > selected.ranks[0].names.len());
+            if view == CoreView::K8Compact && rtx == 1 {
+                use crate::families::ernie55_flash::kv::mla_program_names;
+                use std::collections::BTreeSet;
+                let stride = WeightPlan::target(&cfg, input.checkpoint(), 0, rtx).unwrap().mla_stride().unwrap();
+                let defaults: BTreeSet<_> = mla_program_names(request.formats.mla, stride).into();
+                let original: BTreeSet<_> = selected.ranks[0].names.iter().cloned().collect();
+                for &format in cuteafd_core::MlaKvLayout::ALL {
+                    let mut alternate = request.clone();
+                    alternate.formats.mla = format;
+                    let chosen = active_programs(&cfg, &input, &alternate, Some(&manifest)).unwrap();
+                    let new: BTreeSet<_> = mla_program_names(format, stride).into();
+                    let expected: BTreeSet<_> = original.difference(&defaults).cloned().chain(new).collect();
+                    assert_eq!(chosen.ranks[0].names.iter().cloned().collect::<BTreeSet<_>>(), expected, "{format}");
+                }
+                // A selected malformed ABI fails during CPU admission, not
+                // only after the engine has loaded its code and weights.
+                let mut malformed = (*selected.manifest).clone();
+                malformed["programs"].as_array_mut().unwrap().iter_mut()
+                    .find(|entry| entry["name"] == "ernie55f_mhc_head").unwrap()["geometry"]["hidden"] = 0.into();
+                let mut file = tempfile::NamedTempFile::new().unwrap();
+                serde_json::to_writer(file.as_file_mut(), &malformed).unwrap();
+                let error = active_programs(&cfg, &input, &request, Some(file.path())).err().unwrap();
+                assert!(error.to_string().contains("ernie55f_mhc_head"), "{error:#}");
+            }
             request.drafter = false;
             let target = active_programs(&cfg, &input, &request, Some(&manifest)).unwrap();
             for (rank, set) in selected.ranks.iter().enumerate() {

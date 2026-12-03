@@ -661,9 +661,29 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         assert!(header.devices.iter().zip(&equivalent.devices).all(|(a,b)| a.used_bytes() == b.used_bytes()));
         if explicit_cap.is_none() {
             // Existing fixed physical sample is unaffected by the offline
-            // estimate; its prior independently qualified pool must be exact.
-            let measured_pool = if rtx == 1 { 2_342_656 } else { 5_918_976 };
+            // estimate. The landed per-rank mark budget retains 42 slots
+            // instead of 25 on TP2 (#157); prove its pool reduction follows
+            // precisely from removing the old seventeen-mark byte delta.
+            let measured_pool = if rtx == 1 { 2_342_656 } else { 5_647_104 };
             assert_eq!(measured.pool_tokens, measured_pool);
+            if rtx == 2 {
+                use cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry;
+                let previous_slots = cuteafd_core::prefix::mark_slots_with_host(16,
+                    prefix.prefix_cache_entries as u64,
+                    TargetCacheGeometry::total_mark_bytes(&cfg, rtx, true, request.formats),
+                    prefix.prefix_cache_mark_mib as u64 * (1 << 20), false);
+                assert_eq!((previous_slots, request.prefix_mark_slots), (25, 42));
+                let previous_pool = measured.devices.iter().zip(&measured.target_ranks)
+                    .map(|(device, rank)| {
+                        let cache = rank.cache;
+                        let added = (request.prefix_mark_slots as u64 - previous_slots)
+                            * (cache.mark_bytes() + cache.draft_mark_bytes());
+                        let bytes = device.capacity_bytes - device.used_bytes()
+                            + cache.kv.pool_bytes(measured.pool_tokens) + added;
+                        cache.kv.pool_tokens_in(bytes)
+                    }).min().unwrap();
+                assert_eq!(previous_pool, 5_918_976);
+            }
             // A measured shape also accepts an explicit total while retaining
             // auto pool/onboard. Pin the *same* total and prove identical owners.
             use cuteafd_loader::placement::graph_reserve::{WorkingSet, resolve_working_set};
