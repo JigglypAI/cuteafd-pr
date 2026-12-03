@@ -63,7 +63,9 @@ def test_malformed_windows_are_not_silently_skipped(tmp_path, tokens, roles):
 def test_config_inventory_is_pinned_and_excludes_media_and_retired():
     registry = ROOT / "rust/crates/cuteafd-bench/src/fidelity_dataset.rs"
     configs = list(harness.registered_configs(registry))
-    assert len(configs) == 22
+    assert len(configs) == 23
+    assert ("lfm3-1.7b-v2_20261202_own-text-bf16-full",
+            "cd191c884b71b2804956a8ac31238dc059a3ea4c") in configs
     assert ("ernie55-flash-v1_20261126_own-text-bf16-f32",
             "9a56c66355e8927559a4f8ffde912ab6354157bf") in configs
     assert ("inkling2-mini-v1_20261124_own-text-native",

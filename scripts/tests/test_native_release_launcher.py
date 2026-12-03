@@ -1052,8 +1052,14 @@ class V10BuildTargetTest(unittest.TestCase):
         for path in examples:
             with self.subTest(example=path.name):
                 text = path.read_text()
-                self.assertIn(f"COORDINATOR_DOCKER_INFERENCE={coordinator}", text)
                 values = dict(line.split("=", 1) for line in self.assignments(path))
+                if path.name in {"ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-mc-max.config"}:
+                    # ERNIE inherits the promoted pair from cuteafd.config;
+                    # no stale previous-release pin is allowed in either recipe.
+                    self.assertNotIn("COORDINATOR_DOCKER_INFERENCE", values)
+                    self.assertNotIn("SPARK_EXPERT_DOCKER_INFERENCE", values)
+                    continue
+                self.assertIn(f"COORDINATOR_DOCKER_INFERENCE={coordinator}", text)
                 # RTX-only launchers need no expert image and may reject its key.
                 if "SPARK_EXPERT_DOCKER_INFERENCE" not in values:
                     self.assertEqual(values.get("SPARK_COUNT"), "0")
