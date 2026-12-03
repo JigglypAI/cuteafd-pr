@@ -412,7 +412,8 @@ mod guard_tests {
             }
             let response = app.oneshot(Request::get("/v1/models").body(Body::empty()).unwrap()).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-            assert_eq!(body["data"][0]["capabilities"], json!({"vision":false,"audio":false}));
+            assert_eq!(body["data"][0]["capabilities"],
+                json!({"vision":false,"audio":false,"json_schema":true,"strict_tools":true}));
         }
         let v41 = ModelProfile::default();
         assert!(v41.capabilities.vision);
