@@ -109,6 +109,7 @@ impl ServeArgs {
         let mut prefix = self.prefix.clone();
         prefix.resolve_entries(self.max_sequences);
         let layout = LayoutOptions { rtx_bytes: gpu_bytes, spark_rank_bytes: spark_bytes,
+            #[cfg(test)] host_memory: Some((256 << 30, 256 << 30)),
             spark_bytes: 0, spark_reply_formats: reply_formats,
             host_cache_bytes: match prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) },
             native_mtp_layers: if self.dspark { cfg.dspark_stages() } else { 0 },

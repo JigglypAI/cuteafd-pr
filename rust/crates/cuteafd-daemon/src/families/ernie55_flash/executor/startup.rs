@@ -169,8 +169,9 @@ pub(crate) fn serving_cache<'a>(
         && fit.host_cache_enabled == (args.prefix_cache_entries > 0 && args.host_cache_bytes.enabled()),
         "ERNIE scheduler cache differs from allocating fit");
     let host = if fit.host_cache_enabled {
-        let config = args.resolve_host_config(layout, usize::try_from(fit.served_context)?, concurrency)?
-            .context("ERNIE host tier enabled in fit without a resolved quota")?;
+        let config = args.host_config_for(layout, usize::try_from(fit.served_context)?, fit.host_cache_bytes)?;
+        tracing::info!(resolved_bytes = config.bytes, chunk_bytes = config.chunk_bytes,
+            served_context = fit.served_context, "retained-prefix host quota from allocating fit");
         let min = u64::from(config.min_tokens).min(args.prefix_cache_min_tokens.max(1) as u64)
             .max(1).max(layout.page_rows as u64).min(fit.served_context);
         TargetCacheGeometry::validate_host_quota(fit.host_geometry, config.bytes, min)?;
@@ -474,7 +475,10 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         let raw = fit::FitRequest { gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
             drafter, draft_tp2, formats: KvFormats::DEFAULT, pool, onboard: if gpus == 2 && sparks > 0 { Onboard::Layers(12) } else { Onboard::Auto }, decode_rows,
             device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,
-            prefix_mark_slots: 0, host_cache_enabled: false, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None, graph_reserve: vec![] };
+            prefix_mark_slots: 0, host_cache_enabled: false, host_quota: if host == "0" { None } else {
+                Some(fit::HostQuota { explicit: (host == "4GiB").then_some(4 << 30),
+                    host_total: if host == "auto" { 256 << 30 } else { 0 }, concurrency: 8 })
+            }, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None, graph_reserve: vec![] };
         let mut wider = raw.clone();
         wider.spark_bytes = vec![115 << 30; 9];
         assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, wider, 8, &mut prefix.clone(), SelectPlacement::Device, false).is_err());

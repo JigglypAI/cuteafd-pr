@@ -283,6 +283,44 @@ pub struct DraftRank {
     pub wave_pinned: usize,
 }
 
+/// Retained host quota facts sampled once before the allocating fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostQuota {
+    pub explicit: Option<u64>,
+    pub host_total: u64,
+    pub concurrency: u64,
+}
+impl HostQuota {
+    fn bytes(self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64) -> Result<u64> {
+        geometry.resolve(self.explicit, context, self.concurrency, self.host_total, geometry.chunk_bytes())
+            .context("ERNIE retained host quota geometry")
+    }
+
+    fn mapping_bytes(self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64) -> Result<u64> {
+        let bytes = self.bytes(geometry, context)?;
+        let chunk = geometry.chunk_bytes().min(bytes);
+        ensure!(chunk > 0, "ERNIE retained host quota resolves to zero");
+        // SlabPool allocates quota/chunk independent Portable|Mapped chunks.
+        Ok((bytes / chunk) * crate::placement::planner::driver_page_table_bytes(chunk))
+    }
+}
+
+/// Charge independently backed SM120 requests, not logical views or
+/// aggregate groups. Smaller requests share driver blocks; no artificial
+/// per-owner small-allocation padding is introduced.
+fn independent_tail(requests: impl IntoIterator<Item = u64>) -> Result<u64> {
+    Ok(crate::placement::planner::independent_backing_slack(requests)?)
+}
+
+fn pool_tail(kv: &KvAdmission, tokens: u64) -> Result<u64> {
+    independent_tail([kv.mla_bytes(tokens), kv.indexer_bytes(tokens), kv.hca_bytes(tokens)])
+}
+
+fn granularity_item(bytes: u64) -> Item {
+    Item::new(Category::Runtime, crate::placement::planner::ALLOCATION_GRANULARITY_GROUP,
+        "SM120 independent cudaMalloc backings", bytes, Basis::Calibrated)
+}
+
 /// A layout request.
 #[derive(Debug, Clone)]
 pub struct FitRequest {
@@ -311,6 +349,7 @@ pub struct FitRequest {
     /// Retained host snapshots use exactly two staging marks when enabled.
     /// Graph mode charges the same per-layout working set either way.
     pub host_cache_enabled: bool,
+    pub host_quota: Option<HostQuota>,
     /// Named per-GPU reserve items (`FAMILY_RESERVE`, release padding).
     pub reserve: Vec<Item>,
     /// Exact per-rank graph executable budgets; empty means disabled.
@@ -572,13 +611,14 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         stage_rows: prefill.unit_rows.max(u64::from(decode_rows)) as usize,
         prefix_mark_slots: 0,
         host_cache_enabled: opts.host_cache_bytes != Some(0) && opts.prefix_entries("ernie55_flash") > 0,
+        host_quota: None,
         reserve: crate::placement::reserve::gpu_item("ernie55_flash"),
         preweight: None,
         graph_reserve: vec![],
     };
     // The host shape selects the graph census before the reserve resolves.
     if opts.decode_graphs { request.graph_reserve = request.resolve_graph_reserve(cfg, view)?; }
-    let request = request.for_eager_serving(cfg, view, EagerServing {
+    let mut request = request.for_eager_serving(cfg, view, EagerServing {
         concurrency: opts.resolved_concurrency("ernie55_flash"),
         prefix_entries: opts.prefix_entries("ernie55_flash"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,
@@ -588,6 +628,11 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         device_sampling: true,
     })?;
     if request.host_cache_enabled {
+        let host_total = if opts.host_cache_bytes.is_none() {
+            crate::plan::layout::planner_host_memory(opts.host_memory, crate::plan::layout::HostMemorySample::Raw)?.0
+        } else { 0 };
+        request.host_quota = Some(HostQuota { explicit: opts.host_cache_bytes, host_total,
+            concurrency: opts.resolved_concurrency("ernie55_flash") });
         if let Some(bytes) = opts.host_cache_bytes {
             let geometry = super::execution::TargetCacheGeometry::host_geometry_with_draft_world(
                 cfg, request.gpu_bytes.len(), request.draft_world(), request.formats)?;
@@ -644,6 +689,7 @@ impl TargetSpark {
 pub struct Fit {
     pub graph_reserve: Vec<crate::placement::graph_reserve::Resolved>,
     pub host_cache_enabled: bool,
+    pub host_cache_bytes: u64,
     pub host_geometry: cuteafd_core::prefix::HostCacheGeometry,
     pub served_context: u64,
     /// Exact rank-local retained pinned H2D requests (host accounting).
@@ -841,6 +887,13 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     let draft_world = request.draft_world();
     ensure!(draft_world <= gpus, "ERNIE dSpark rank count");
     let whole_outer = gpus == 2 && draft_world == 1;
+    ensure!(request.host_cache_enabled == request.host_quota.is_some(), "ERNIE retained host quota facts differ from fit");
+    let host_geometry = super::execution::TargetCacheGeometry::host_geometry_with_draft_world(
+        cfg, gpus, draft_world, request.formats)?;
+    let host_mapping = |tokens| -> Result<u64> {
+        request.host_quota.map(|quota| quota.mapping_bytes(host_geometry, request.pool.context.served(tokens)))
+            .transpose().map(|bytes| bytes.unwrap_or(0))
+    };
     let kv: Vec<KvAdmission> = (0..gpus).map(|gpu| KvAdmission::new(cfg, gpu, gpus, gpu < draft_world, request.formats)).collect();
     let deferred_ranks = if request.drafter {
         (0..gpus).map(|rank| deferred_hca_arena(rank, cfg.hca_layers().len())).collect::<Result<Vec<_>>>()?
@@ -957,6 +1010,33 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
                 items.push(Item::new(owner.category, &owner.id, "", owner.bytes, Basis::Exact));
             }
         }
+        let mut backings = vec![
+            target_ranks[gpu].static_weights as u64,
+            SLOT_CAPACITY * kv[gpu].swa_ring_bytes() + target_cache.swa_stage_bytes(request.stage_rows),
+            SLOT_CAPACITY * kv[gpu].pending_bytes() / 2,
+            SLOT_CAPACITY * kv[gpu].pending_bytes() / 2,
+            target_cache.snapshot_bytes(),
+            target_cache.marks as u64 * target_cache.draft_mark_bytes(),
+            work.attention as u64, work.phases as u64 / 2, work.phases as u64 / 2,
+            work.head as u64, work.vocabulary_workspace as u64, work.projection as u64,
+        ];
+        backings.extend(std::iter::repeat_n(work.ordinary as u64, work.ordinary_slots));
+        if let Some(deferred) = deferred_ranks.get(gpu) { backings.push(deferred.bytes() as u64); }
+        if let Some(draft) = draft_ranks.get(gpu) {
+            backings.extend([draft.arena.bytes() as u64, draft.rings.bytes() as u64,
+                draft.stages.bytes() as u64, draft.context.bytes() as u64, draft.proposal.bytes() as u64,
+                draft.projection_scratch as u64]);
+            backings.extend(draft.expert_workspace.iter().map(|(_, bytes)| *bytes));
+        }
+        if let Some(peer) = transport {
+            backings.extend(peer.receive.map(|n| n as u64));
+            backings.extend([peer.control as u64, peer.progress as u64, peer.abort as u64]);
+        }
+        if gpu == 0 {
+            backings.extend(selector.iter().filter(|owner| owner.location == Location::coordinator(0) && owner.view.is_none())
+                .map(|owner| owner.bytes));
+        }
+        items.push(granularity_item(independent_tail(backings)?));
         items.extend(request.graph_item(gpu));
         items.extend(request.reserve.iter().cloned());
         items.retain(|item| item.bytes > 0);
@@ -981,6 +1061,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         (resident, workspace)
     } else { (Vec::new(), Vec::new()) };
     let workspace_bytes = expert_workspace.iter().map(|(_, bytes)| *bytes).sum::<u64>();
+    let expert_tail = independent_tail(expert_workspace.iter().map(|(_, bytes)| *bytes))?;
     let free = |gpu: usize, used: u64| request.gpu_bytes[gpu] as i128 - used as i128;
     // The one shared pool policy (`placement::prepare_pool`) over each GPU's free bytes.
     let policy = |memory: Vec<crate::placement::PoolMemory>| crate::placement::prepare_pool(
@@ -997,11 +1078,23 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         let link = spark.link()?;
         let link_bytes = *link.envelope().get(&Location::coordinator(0))
             .context("missing ERNIE SparkLink coordinator envelope")?;
+        // The probed candidate envelope must include independently rounded
+        // allocations on the same backing inventory, not each logical row.
+        let physical_link = link.candidates().iter().map(|candidate| -> Result<u64> {
+            let backings = candidate.owners.iter().filter(|a| a.location == Location::coordinator(0) && a.view.is_none())
+                .map(|a| a.bytes).collect::<Vec<_>>();
+            Ok(backings.iter().sum::<u64>() + independent_tail(backings)?)
+        }).collect::<Result<Vec<_>>>()?.into_iter().max().context("ERNIE SparkLink candidates")?;
+        let link_tail = physical_link.checked_sub(link_bytes).context("ERNIE SparkLink physical envelope")?;
+
         let count = match request.onboard {
             Onboard::Layers(n) => explicit_spark_onboarded(n, routed.len(), gpus)?,
             Onboard::Auto => {
-                let remaining = (0..gpus).map(|gpu| free(gpu, fixed[gpu] + kv[gpu].pool_bytes(target))).collect::<Vec<_>>();
-                auto_spark_onboarded(&remaining, workspace_bytes, link_bytes, resident.iter().cloned())?
+                let mapping = host_mapping(target)?;
+                let remaining = (0..gpus).map(|gpu| -> Result<i128> {
+                    Ok(free(gpu, fixed[gpu] + kv[gpu].pool_bytes(target) + pool_tail(&kv[gpu], target)? + mapping))
+                }).collect::<Result<Vec<_>>>()?;
+                auto_spark_onboarded(&remaining, workspace_bytes + expert_tail, link_bytes + link_tail, resident.iter().cloned())?
             }
         };
         ensure!(count < routed.len(), "ERNIE TP2 fit has all routed layers resident; use SPARK_COUNT=0 or explicit RTX_EXPERT_LAYERS below {} to keep Sparks active", routed.len());
@@ -1010,7 +1103,8 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
             let (local, remote) = routed.split_at(count);
             spark.working.rtx_layers.extend_from_slice(local);
             spark.working.spark_layers.extend_from_slice(remote);
-            fixed[0] = fixed[0].checked_add(link_bytes).context("ERNIE SparkLink fixed budget overflow")?;
+            fixed[0] = fixed[0].checked_add(physical_link).context("ERNIE SparkLink fixed budget overflow")?;
+            if link_tail > 0 { devices[0].items.push(granularity_item(link_tail)); }
             devices[0].items.push(Item::new(Category::Transport, "target SparkLink", "probed receive candidates",
                 link_bytes, Basis::Formula));
         }
@@ -1024,7 +1118,8 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
                 rank: gpu, ranks: gpus, rows: request.stage_rows, layers: routed[..onboarded].to_vec(),
                 weights, workspace: expert_workspace.clone(),
             });
-            fixed[gpu] += weights + workspace_bytes;
+            fixed[gpu] += weights + workspace_bytes + expert_tail;
+            if expert_tail > 0 { device.items.push(granularity_item(expert_tail)); }
             device.items.push(Item::new(Category::Experts, format!("routed experts ({onboarded} layers{})",
                 if gpus == 2 { ", TP2" } else { "" }), "EXL3 K4 MUL1 weight arena", weights, Basis::Exact));
             for (name, bytes) in &expert_workspace {
@@ -1035,7 +1130,21 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     }
     // The pool grows into what the fixed layout leaves, up to the policy maximum.
     let pool = policy(memory(&fixed))?;
-    let available = pool.ceiling();
+    let upper = pool.ceiling() / UNIT_TOKENS;
+    let mut low = 0;
+    let mut high = upper;
+    while low < high {
+        let mid = low + (high - low) / 2 + 1;
+        let tokens = mid * UNIT_TOKENS;
+        let mapping = host_mapping(tokens)?;
+        let mut fits = true;
+        for gpu in 0..gpus {
+            let physical = fixed[gpu] + kv[gpu].pool_bytes(tokens) + pool_tail(&kv[gpu], tokens)? + mapping;
+            fits &= physical <= request.gpu_bytes[gpu];
+        }
+        if fits { low = mid; } else { high = mid - 1; }
+    }
+    let available = low * UNIT_TOKENS;
     let pool_tokens = pool.max().map_or(available, |max| available.min(max));
     ensure!(pool.floor() <= pool_tokens,
         "{} holds a {available}-token pool after weights, {onboarded} onboarded routed layers and reserves; \
@@ -1046,10 +1155,18 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     for (gpu, device) in devices.iter_mut().enumerate() {
         target_ranks[gpu].cache.pages = usize::try_from(pool_tokens / UNIT_TOKENS)?;
         let k = &kv[gpu];
+        let mapping = host_mapping(pool_tokens)?;
+        if mapping > 0 { device.items.push(Item::new(Category::Runtime, "retained host mapping page tables",
+            "SM120 Portable|Mapped retained-prefix slab chunks", mapping, Basis::Calibrated)); }
+        let tail = pool_tail(k, pool_tokens)?;
+        if tail > 0 { device.items.push(granularity_item(tail)); }
         device.items.push(Item::new(Category::Kv, "MLA-DSA records", request.formats.mla.label(), k.mla_bytes(pool_tokens), Basis::Formula));
         device.items.push(Item::new(Category::Kv, "DSA indexer keys", "fp8 132 B", k.indexer_bytes(pool_tokens), Basis::Formula));
         device.items.push(Item::new(Category::Kv, "HCA compressed pages", "1,728 B / 256 tokens", k.hca_bytes(pool_tokens), Basis::Formula));
-        device.items.retain(|item| item.bytes > 0);
+        let tail = device.items.iter().filter(|item| item.group == crate::placement::planner::ALLOCATION_GRANULARITY_GROUP)
+            .map(|item| item.bytes).sum::<u64>();
+        device.items.retain(|item| item.bytes > 0 && item.group != crate::placement::planner::ALLOCATION_GRANULARITY_GROUP);
+        if tail > 0 { device.items.push(granularity_item(tail)); }
         device.kv_tokens = pool_tokens;
     }
 
@@ -1111,11 +1228,25 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         }
         ensure!(!spark_pinned.is_empty(), "missing ERNIE pinned candidate");
     }
-    let host_geometry = super::execution::TargetCacheGeometry::host_geometry_for_ranks(
-        &target_ranks.iter().map(|rank| rank.cache).collect::<Vec<_>>())?;
+    ensure!(host_geometry == super::execution::TargetCacheGeometry::host_geometry_for_ranks(
+        &target_ranks.iter().map(|rank| rank.cache).collect::<Vec<_>>())?, "ERNIE retained host geometry changed");
     let served_context = request.pool.context.served(pool_tokens);
-    Ok(Fit { graph_reserve: request.graph_reserve.clone(), host_cache_enabled: request.host_cache_enabled, host_geometry, served_context, target_pinned,
+    let host_cache_bytes = request.host_quota.map(|quota| quota.bytes(host_geometry, served_context))
+        .transpose()?.unwrap_or(0);
+    Ok(Fit { graph_reserve: request.graph_reserve.clone(), host_cache_enabled: request.host_cache_enabled, host_cache_bytes, host_geometry, served_context, target_pinned,
         spark, spark_pinned, selector, programs, target_ranks, draft_ranks, deferred_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
+}
+
+#[test]
+fn retained_host_mapping_counts_only_allocated_chunks() -> Result<()> {
+    let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: 256, page_bytes: 1 << 20,
+        mark_bytes: 1 << 20, draft_bytes: 0, draft_page_bytes: 0 };
+    let q = HostQuota { explicit: Some((32 << 30) + 123), host_total: 0, concurrency: 16 };
+    assert_eq!(q.mapping_bytes(geometry, 131072)?, 64 << 20);
+    let small = HostQuota { explicit: Some((128 << 20) + 1), ..q };
+    assert_eq!(small.mapping_bytes(geometry, 131072)?, (256 << 10) + 1);
+    assert_eq!(independent_tail([1 << 20, (1 << 20) + 1, 2 << 20])?, (1 << 20) - 1);
+    Ok(())
 }
 
 #[test]
@@ -1210,7 +1341,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
         drafter: true, draft_tp2: false, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
-        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, reserve: vec![], preweight: None, graph_reserve: vec![],
+        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], preweight: None, graph_reserve: vec![],
     };
     let max = FitRequest { gpu_bytes: vec![100 << 30; 2], spark_bytes: vec![], draft_tp2: true, ..min.clone() };
     let one = TargetCacheGeometry::budget_mark_bytes(&cfg, 1, true, KvFormats::DEFAULT);
@@ -1242,7 +1373,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         drafter: true, draft_tp2: false, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
-        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, reserve: vec![], preweight: None, graph_reserve: vec![],
+        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], preweight: None, graph_reserve: vec![],
     };
     let opts = EagerServing { concurrency: 16, prefix_entries: 20, prefix_mark_budget: 2 << 30,
         explicit_mark_slots: None, host_cache_enabled: false, decode_graphs: false, device_sampling: true };

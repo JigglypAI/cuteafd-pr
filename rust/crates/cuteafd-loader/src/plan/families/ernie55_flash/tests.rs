@@ -880,3 +880,43 @@ fn installed_ernie55_whole_lead_dspark_has_full_outer_and_two_rollback_owners() 
     assert!(solved.devices.iter().all(|d| d.used_bytes() <= d.capacity_bytes));
     Ok(())
 }
+
+#[test]
+#[ignore = "reads the installed ERNIE MC checkpoint and native manifest; replays measured startup preweight"]
+fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
+    use crate::families::ernie55_flash::{fit, KvFormats};
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    let input = PlanInput::open_view(&CheckpointView::select(&snapshot(), CoreView::K8Compact)?)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").unwrap());
+    let mut options = testing::SimCluster::rtx_pro(1, 4).host_gib(256, 256).plan_options();
+    let layout = options.layout.as_mut().unwrap();
+    layout.rtx_bytes = vec![101_970_345_984];
+    layout.spark_rank_bytes = vec![123_651_461_120; 4];
+    layout.host_memory = Some((197_356_040_192, 155_091_763_200));
+    layout.host_cache_bytes = None;
+    layout.native_mtp_layers = 3;
+    layout.decode_graphs = false;
+    layout.concurrency = 16;
+    layout.workspace_manifest = Some(manifest.clone());
+    let prefill = prefill_shape(4, fit::serving_prefill_limits(true, 4), PrefillOverrides::default())?;
+    let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT)?
+        .record_preweight(vec![fit::Preweight { total: 101_970_345_984, free: 101_970_345_984 - 687_079_424,
+            modules: 92_274_688 }])?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+    let solved = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
+    let rtx = &solved.devices[0];
+    assert_eq!(solved.host_cache_bytes, 32 << 30);
+    let owner = |group: &str| rtx.items.iter().filter(|item| item.group == group).collect::<Vec<_>>();
+    let mapping = owner("retained host mapping page tables");
+    assert_eq!(mapping.len(), 1);
+    assert_eq!(mapping[0].bytes, 64 << 20);
+    let tail = owner(crate::placement::planner::ALLOCATION_GRANULARITY_GROUP);
+    assert_eq!(tail.len(), 1);
+    assert!(tail[0].bytes > 0);
+    assert!(solved.pool_tokens < 2_322_688, "old uncharged pool {}", solved.pool_tokens);
+    assert!(rtx.used_bytes() <= rtx.capacity_bytes);
+    eprintln!("ERNIE physical fit: pool {} onboard={} map={} granularity={} used={} cap={}",
+        solved.pool_tokens, solved.onboarded, mapping[0].bytes, tail[0].bytes, rtx.used_bytes(), rtx.capacity_bytes);
+    Ok(())
+}
