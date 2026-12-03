@@ -160,6 +160,13 @@ mod tests {
                     std::fs::write(&path, testing::glm_k6_programs(&cfg, &core)?.to_string())?;
                     Some(path)
                 }
+                else if family == "ernie55f" {
+                    // The header-only fixture needs the same real coordinator
+                    // program inventory as the allocating planner. The CPU
+                    // gate supplies the attested union; never use live /opt.
+                    Some(std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
+                        .ok_or_else(|| anyhow::anyhow!("ERNIE N8 test requires gate placement PROGRAMS.json"))?))
+                }
                 else { None };
             let options = PlanOptions {
                 // This topology fixture publishes owned-MLA programs, not Context kernels.
@@ -564,7 +571,7 @@ print(json.dumps(capture_real_eight_rank_launch(*map(Path, sys.argv[2:]))))
             && experts.spark_worlds.contains(&budgets.len()), "ERNIE native recipe/world: {experts:?}");
         let layout = report.memory_layout.as_ref().ok_or_else(|| anyhow::anyhow!("ERNIE missing native layout"))?;
         ensure!(layout.pool_tokens > 0 && layout.devices.iter().all(|d| d.used_bytes() <= d.capacity_bytes),
-            "ERNIE native layout pool/device capacity");
+            "ERNIE native layout pool/device capacity: {:?}", report.hints);
         let spark: Vec<_> = layout.devices.iter().filter(|d| d.kind == DeviceKind::Spark).collect();
         ensure!(spark.iter().map(|d| d.index).collect::<Vec<_>>() == (0..budgets.len() as u32).collect::<Vec<_>>(),
             "ERNIE native layout rank identities");
