@@ -83,6 +83,15 @@ impl ModelEncoding {
         !matches!(self, Self::Ernie55Flash(_))
     }
 
+    /// Native chat supports JSON-schema answers and strict tool schemas on
+    /// every tool-capable encoding: the shared builder constructs constraints
+    /// and validates complete outputs. Text-only encodings refuse both.
+    /// This is path availability, not a claim that every schema compiles or
+    /// that a model has passed a generated-output quality probe.
+    pub fn supports_structured_outputs(&self) -> bool {
+        self.supports_tools()
+    }
+
     /// The checkpoint's end-of-sequence token ids.
     pub fn eos_token_ids(&self) -> Vec<u32> {
         match self {
@@ -169,7 +178,6 @@ pub struct GatewayMount {
     pub models: crate::gateway::ModelMap,
     /// Tokenizer snapshot for exact `count_tokens`.
     pub snapshot: Option<std::path::PathBuf>,
-    pub options: engine::EngineOptions,
     pub search: Option<Arc<dyn crate::gateway::SearchProvider>>,
     /// Refuses gateway turns while the in-server benchmark owns the engine.
     pub gate: Option<crate::gateway::TurnGate>,
@@ -180,7 +188,7 @@ pub struct GatewayMount {
 impl std::fmt::Debug for GatewayMount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GatewayMount").field("models", &self.models).field("snapshot", &self.snapshot)
-            .field("options", &self.options).field("search", &self.search.as_ref().map(|s| s.name().to_owned()))
+            .field("search", &self.search.as_ref().map(|s| s.name().to_owned()))
             .field("gate", &self.gate.is_some()).finish()
     }
 }
@@ -495,7 +503,7 @@ pub fn router_for_model(queue: mpsc::Sender<NativeRequest>, limits: NativeLimits
     if mount.is_none() { routes = routes.route("/v1/models", get(models)); }
     let mut router = routes.layer(body_limit).with_state(state.clone()).merge(console_routes).merge(expert_routes).merge(memory_routes);
     if let Some(mount) = mount {
-        let backend = engine::backend(state.clone(), mount.snapshot.clone(), mount.options);
+        let backend = engine::backend(state.clone(), mount.snapshot.clone());
         let mut gateway = crate::gateway::Gateway::new(backend, mount.models.clone());
         if let Some(search) = &mount.search { gateway = gateway.with_search(search.clone()); }
         gateway.gate = mount.gate.clone();
@@ -512,6 +520,9 @@ pub(crate) fn model_record(state: &NativeState) -> Value {
         "supports_thinking_off":state.profile.encoding.supports_thinking_off(),
         "supports_tools":state.profile.encoding.supports_tools(),
         "capabilities":state.profile.capabilities,"max_context_tokens":state.limits.context(),"max_output_tokens":state.limits.output()});
+    let structured = json!(state.profile.encoding.supports_structured_outputs());
+    model["capabilities"]["json_schema"] = structured.clone();
+    model["capabilities"]["strict_tools"] = structured;
     if let ModelEncoding::Glm(encoding) = &state.profile.encoding {
         if let Some(provenance) = encoding.template_provenance() {
             model["chat_template"] = json!(provenance);

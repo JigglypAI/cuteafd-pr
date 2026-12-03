@@ -35,7 +35,12 @@ fn families() -> Vec<Family> {
 
 /// One scripted engine: records each job's prompt and answers with `reply`.
 #[derive(Clone, Default)]
-struct Worker { prompts: Arc<Mutex<Vec<String>>>, closed: Arc<Mutex<Vec<bool>>>, token_ids: Arc<Mutex<Vec<Vec<u32>>>> }
+struct Worker {
+    prompts: Arc<Mutex<Vec<String>>>,
+    closed: Arc<Mutex<Vec<bool>>>,
+    token_ids: Arc<Mutex<Vec<Vec<u32>>>>,
+    constraints: Arc<Mutex<Vec<Option<crate::openai::NativeConstraint>>>>,
+}
 
 fn serve(profile: ModelProfile, snapshot: Option<std::path::PathBuf>, replies: Vec<&'static str>, hold: bool)
     -> (axum::Router, Worker) {
@@ -49,7 +54,7 @@ fn serve_with_gateway(mut profile: ModelProfile, snapshot: Option<std::path::Pat
     let tokenizer = snapshot.as_ref().map(|snapshot| cuteafd_loader::cached_tokenizer(snapshot).unwrap());
     if gateway {
         profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(profile.id.clone()),
-            snapshot, options: EngineOptions::default(), search: None, gate: None, origins: Default::default() }));
+            snapshot, search: None, gate: None, origins: Default::default() }));
     }
     let (tx, mut rx) = mpsc::channel::<NativeRequest>(4);
     let worker = Worker::default();
@@ -58,6 +63,7 @@ fn serve_with_gateway(mut profile: ModelProfile, snapshot: Option<std::path::Pat
         let mut replies = replies.into_iter();
         while let Some(job) = rx.recv().await {
             seen.prompts.lock().unwrap().push(job.prompt.clone());
+            seen.constraints.lock().unwrap().push(job.constraint.clone());
             if let Some(tokenizer) = &tokenizer {
                 seen.token_ids.lock().unwrap().push(job.encode_prompt(tokenizer).unwrap());
             }
@@ -392,23 +398,158 @@ async fn dropping_the_gateway_stream_cancels_the_engine_request() {
     assert_eq!(*worker.closed.lock().unwrap(), vec![true], "the engine saw the request cancelled");
 }
 
+/// All native encodings with structured-output support build the same
+/// constraints irrespective of the gateway mapping. Existing repository
+/// fixtures carry the actual family template and token conventions.
+fn structured_profiles() -> Vec<ModelProfile> {
+    use crate::openai::chat::{hy4_flash, inkling2, kimi, minimax, mistral, muse, step5};
+    let mut profiles: Vec<_> = families().into_iter().map(|f| f.profile).collect();
+    profiles.extend([
+        ModelProfile::new("test-step5", ModelEncoding::Step5(Arc::new(step5::fixtures::encoding()))),
+        ModelProfile::new("test-kimi", ModelEncoding::Kimi(Arc::new(kimi::fixture_encoding()))),
+        ModelProfile::new("test-muse", ModelEncoding::Muse(Arc::new(muse::fixtures::encoding()))),
+        ModelProfile::new("test-mistral", ModelEncoding::Mistral(Arc::new(mistral::fixtures::encoding()))),
+        ModelProfile::new("test-minimax", ModelEncoding::MiniMax(Arc::new(minimax::fixtures::encoding()))),
+        ModelProfile::new("test-inkling", ModelEncoding::Inkling(Arc::new(inkling2::fixtures::encoding()))),
+        ModelProfile::new("test-hy4", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::fixtures::encoding()))),
+    ]);
+    profiles
+}
+
+fn strict_schema() -> Value {
+    json!({"type":"object","properties":{"city":{"type":"string"}},
+        "required":["city"],"additionalProperties":false})
+}
+
+#[test]
+fn structured_gateway_body_uses_native_constraints_for_every_supported_encoding() {
+    use crate::gateway::turn::{Reasoning, ToolSpec};
+    for profile in structured_profiles() {
+        assert!(profile.encoding.supports_structured_outputs(), "{}", profile.id);
+        for tools in [false, true] {
+            let schema = strict_schema();
+            let mut turn = TurnRequest {
+                items: vec![Item::Message { role: Role::User, content: vec![Part::text("Report the city Taipei.")] }],
+                ..Default::default()
+            };
+            // Keep the family's native thinking default; Muse, for example,
+            // cannot disable thinking. Both routes must use the same setting.
+            turn.reasoning = Reasoning::default();
+            let mut native = json!({"model":profile.id,"messages":[{"role":"user","content":"Report the city Taipei."}],
+                "stream":true,"stream_options":{"include_usage":true}});
+            if tools {
+                turn.tools.push(ToolSpec { name: "weather".into(), description: None, parameters: schema.clone(), strict: true });
+                turn.tool_choice = ToolChoice::Required;
+                native["tools"] = json!([{"type":"function","function":{"name":"weather","parameters":schema,"strict":true}}]);
+                native["tool_choice"] = json!("required");
+            } else {
+                turn.response_format = Some(json!({"type":"json_schema","name":"weather","schema":schema,"strict":true}));
+                native["response_format"] = json!({"type":"json_schema","json_schema":{"name":"weather","schema":schema,"strict":true}});
+            }
+            let build = |body| crate::openai::build(&profile, NativeLimits::default(), &HeaderMap::new(), body)
+                .unwrap_or_else(|e| panic!("{} tools={tools}: {}", profile.id, e.message));
+            let direct = build(native);
+            let mapped = build(chat_body(&turn, &profile).unwrap());
+            assert!(direct.constraint.is_some() && direct.validator.enabled(), "{} tools={tools}", profile.id);
+            assert_eq!(direct.constraint, mapped.constraint, "{} tools={tools}", profile.id);
+            assert!(mapped.validator.enabled(), "{} tools={tools}", profile.id);
+        }
+    }
+}
+
 #[tokio::test]
-async fn json_schema_is_refused_until_a_probe_passes_and_models_list_aliases() {
+async fn strict_structured_answers_and_tools_reach_native_engine_on_all_three_routes() {
     let profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
-    let (app, worker) = serve(profile, None, vec![], false);
-    let body = json!({"model":"gpt-6.1-sol","input":"x","stream":false,"store":false,
-        "text":{"format":{"type":"json_schema","name":"a","schema":{"type":"object"},"strict":true}}});
-    let (status, text) = post(&app, "/v1/responses", body).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
-    assert!(text.contains("json_schema"), "{text}");
-    assert!(worker.prompts.lock().unwrap().is_empty());
-    let response = app.clone().oneshot(axum::http::Request::get("/v1/models").body(Body::empty()).unwrap()).await.unwrap();
+    let schema = strict_schema();
+    let answer = r#"{"city":"Taipei"}"#;
+    let tool = "<tool_call>\n<function=weather>\n<parameter=city>\nTaipei\n</parameter>\n</function>\n</tool_call>";
+    for streaming in [false, true] {
+        for tools in [false, true] {
+            let (app, worker) = serve(profile.clone(), None, vec![if tools { tool } else { answer }; 3], false);
+            let mut chat = json!({"model":profile.id,"messages":[{"role":"user","content":"Report the city Taipei."}],
+                "thinking":{"type":"disabled"},"stream":streaming});
+            let mut messages = json!({"model":"claude-sonnet-5","messages":[{"role":"user","content":"Report the city Taipei."}],
+                "max_tokens":64,"thinking":{"type":"disabled"},"stream":streaming});
+            let mut responses = json!({"model":"gpt-6.1-sol","input":"Report the city Taipei.",
+                "reasoning":{"effort":"none"},"store":false,"stream":streaming});
+            if tools {
+                chat["tools"] = json!([{"type":"function","function":{"name":"weather","parameters":schema,"strict":true}}]);
+                chat["tool_choice"] = json!("required");
+                messages["tools"] = json!([{"name":"weather","input_schema":schema,"strict":true}]);
+                messages["tool_choice"] = json!({"type":"any"});
+                responses["tools"] = json!([{"type":"function","name":"weather","parameters":schema,"strict":true}]);
+                responses["tool_choice"] = json!("required");
+            } else {
+                chat["response_format"] = json!({"type":"json_schema","json_schema":{"name":"weather","schema":schema,"strict":true}});
+                messages["output_config"] = json!({"format":{"type":"json_schema","name":"weather","schema":schema,"strict":true}});
+                responses["text"] = json!({"format":{"type":"json_schema","name":"weather","schema":schema,"strict":true}});
+            }
+            for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages", messages), ("/v1/responses", responses)] {
+                let (status, text) = post(&app, path, body).await;
+                assert_eq!(status, StatusCode::OK, "{path}: {text}");
+                if streaming {
+                    let events = sse_events(&text);
+                    let finished = match path {
+                        "/v1/chat/completions" => events.iter().any(|e| e["choices"][0]["finish_reason"] == if tools { "tool_calls" } else { "stop" }),
+                        "/v1/messages" => events.iter().any(|e| e["type"] == "message_delta" && e["delta"]["stop_reason"] == if tools { "tool_use" } else { "end_turn" }),
+                        _ => events.iter().any(|e| e["type"] == "response.completed"),
+                    };
+                    assert!(finished, "{path}: {text}");
+                } else {
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    if tools {
+                        let (name, args) = match path {
+                            "/v1/chat/completions" => {
+                                let call = &value["choices"][0]["message"]["tool_calls"][0]["function"];
+                                (call["name"].clone(), serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap())
+                            }
+                            "/v1/messages" => {
+                                let call = value["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+                                (call["name"].clone(), call["input"].clone())
+                            }
+                            _ => {
+                                let call = value["output"].as_array().unwrap().iter().find(|c| c["type"] == "function_call").unwrap();
+                                (call["name"].clone(), serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap())
+                            }
+                        };
+                        assert_eq!(name, "weather");
+                        assert_eq!(args, json!({"city":"Taipei"}));
+                    } else {
+                        let content = match path {
+                            "/v1/chat/completions" => &value["choices"][0]["message"]["content"],
+                            "/v1/messages" => &value["content"][0]["text"],
+                            _ => &value["output"][0]["content"][0]["text"],
+                        };
+                        assert_eq!(serde_json::from_str::<Value>(content.as_str().unwrap()).unwrap(), json!({"city":"Taipei"}));
+                    }
+                }
+            }
+            let constraints = worker.constraints.lock().unwrap();
+            assert_eq!(constraints.len(), 3);
+            assert!(constraints[0].is_some(), "strict request must reach native sampling with a constraint");
+            assert_eq!(constraints[0], constraints[1]);
+            assert_eq!(constraints[0], constraints[2]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn models_advertise_native_structured_output_support_and_list_aliases() {
+    let profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
+    let (app, _) = serve(profile.clone(), None, vec![], false);
+    let response = app.oneshot(axum::http::Request::get("/v1/models").body(Body::empty()).unwrap()).await.unwrap();
     let listing: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
     let data = listing["data"].as_array().unwrap();
     assert_eq!(data[0]["id"], "test-qwen", "the served model is listed first");
     assert_eq!(data[0]["capabilities"]["vision"], false);
+    assert_eq!(data[0]["capabilities"]["json_schema"], true);
+    assert_eq!(data[0]["capabilities"]["strict_tools"], true);
     assert!(data[0]["max_context_tokens"].as_u64().is_some(), "chat-route fields survive");
     assert!(data.iter().any(|m| m["id"] == "claude-sonnet-5") && data.iter().any(|m| m["id"] == "gpt-6.1-sol"));
+    let (app, _) = serve_with_gateway(profile, None, vec![], false, false);
+    let response = app.oneshot(axum::http::Request::get("/v1/models").body(Body::empty()).unwrap()).await.unwrap();
+    let listing: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(listing["data"][0]["capabilities"], data[0]["capabilities"]);
 }
 
 #[test]
@@ -773,7 +914,7 @@ async fn chat_accepts_listed_aliases_only_with_the_gateway_mounted() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     let mut strict = profile.clone();
     strict.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::single("test-qwen"), snapshot: None,
-        options: EngineOptions::default(), search: None, gate: None, origins: Default::default() }));
+        search: None, gate: None, origins: Default::default() }));
     let (tx, _rx) = mpsc::channel::<NativeRequest>(1);
     let strict = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
         std::time::Duration::from_secs(1), ConsoleHub::disabled(), strict);
@@ -887,7 +1028,7 @@ async fn truncated_parallel_calls_obey_policy_in_gateway_streams() {
             let mut profile = ModelProfile::new("ds-fixture", ModelEncoding::DeepseekV41);
             profile.gateway = Some(Arc::new(GatewayMount {
                 models: crate::gateway::ModelMap::single("ds-fixture"), snapshot: None,
-                options: EngineOptions::default(), search: None, gate: None, origins: Default::default(),
+                search: None, gate: None, origins: Default::default(),
             }));
             let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
             let reply = reply.clone();
@@ -1068,6 +1209,47 @@ async fn installed_ernie_gateway_off_bench_count_is_the_served_8k_encode() {
     eprintln!("ERNIE gateway-off bench count {counted}, served encode {served}");
     assert!((7000..10000).contains(&counted), "about 8K tokens: {counted}");
     assert_eq!(counted, served);
+}
+
+/// The installed ERNIE adapter starts as text-only; after its native API
+/// port provides structured outputs the gateway follows that capability.
+#[tokio::test]
+#[ignore = "requires the installed pinned ERNIE tokenizer/chat snapshot (CUTEAFD_SNAPSHOT)"]
+async fn installed_ernie_structured_gateway_matches_native_api_surface() {
+    use crate::openai::chat::ernie55_flash::ErnieEncoding;
+    let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_SNAPSHOT").unwrap());
+    let encoding = ModelEncoding::Ernie55Flash(Arc::new(ErnieEncoding::from_snapshot(&snapshot).unwrap()));
+    let supported = encoding.supports_structured_outputs();
+    let profile = ModelProfile::new("ernie-test", encoding);
+    let schema = strict_schema();
+    let format = json!({"type":"json_schema","name":"weather","schema":schema,"strict":true});
+    let answer = r#"{"city":"Taipei"}"#;
+    let (app, worker) = serve(profile, None, vec![answer; 3], false);
+    let response = app.clone().oneshot(axum::http::Request::get("/v1/models").body(Body::empty()).unwrap()).await.unwrap();
+    let data: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(data["data"][0]["capabilities"]["json_schema"], supported);
+    assert_eq!(data["data"][0]["capabilities"]["strict_tools"], supported);
+    let expected = if supported { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+    for (path, body) in [
+        ("/v1/chat/completions", json!({"model":"ernie-test","messages":[{"role":"user","content":"Report the city Taipei."}],
+            "thinking":{"type":"disabled"},"response_format":{"type":"json_schema","json_schema":{"name":"weather","schema":schema,"strict":true}}})),
+        ("/v1/messages", json!({"model":"ernie-test","messages":[{"role":"user","content":"Report the city Taipei."}],
+            "max_tokens":64,"output_config":{"format":format}})),
+        ("/v1/responses", json!({"model":"ernie-test","input":"Report the city Taipei.","reasoning":{"effort":"none"},
+            "store":false,"text":{"format":format}})),
+    ] {
+        let (status, text) = post(&app, path, body).await;
+        assert_eq!(status, expected, "{path}: {text}");
+    }
+    let constraints = worker.constraints.lock().unwrap();
+    if supported {
+        assert_eq!(constraints.len(), 3);
+        assert!(constraints[0].is_some());
+        assert_eq!(constraints[0], constraints[1]);
+        assert_eq!(constraints[0], constraints[2]);
+    } else {
+        assert!(constraints.is_empty(), "unsupported requests never reach inference");
+    }
 }
 
 /// `/v1/models` declares tool support, so the benchmark need not infer it.

@@ -49,25 +49,11 @@ use crate::gateway::{
     turn::{ImageSource, Item, Part, Role, StopReason, ToolChoice, TurnEvent, TurnRequest, Usage},
 };
 
-/// Serving options the gateway engine backend reads at startup.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct EngineOptions {
-    /// Advertise `json_schema` / strict tools. Off until a per-model probe
-    /// passed (PLAN phase B decision); set by [`probe_json_schema`] callers.
-    pub json_schema: bool,
-}
-
-/// Probe hook for the per-model `json_schema` capability: returns whether the
-/// served model followed a strict schema. No probe campaign runs yet; serving
-/// keeps the capability off until one passes for the checkpoint.
-pub fn probe_json_schema(_profile: &ModelProfile) -> bool { false }
-
 /// The serving engine as a gateway [`Backend`].
 #[derive(Clone)]
 pub struct Engine {
     state: NativeState,
     snapshot: Option<std::path::PathBuf>,
-    options: EngineOptions,
     systems: SystemPlacement,
 }
 
@@ -107,9 +93,9 @@ pub(crate) fn system_placement(profile: &ModelProfile) -> SystemPlacement {
 
 impl Engine {
     /// `snapshot` holds the tokenizer used for exact `count_tokens`.
-    pub(crate) fn new(state: NativeState, snapshot: Option<std::path::PathBuf>, options: EngineOptions) -> Self {
+    pub(crate) fn new(state: NativeState, snapshot: Option<std::path::PathBuf>) -> Self {
         let systems = system_placement(&state.profile);
-        Self { state, snapshot, options, systems }
+        Self { state, snapshot, systems }
     }
     fn profile(&self) -> &ModelProfile { &self.state.profile }
     fn submitter(&self) -> Submitter { self.state.submitter() }
@@ -460,23 +446,9 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
 }
 
 impl Engine {
-    fn check(&self, turn: &TurnRequest) -> Result<(), GatewayError> {
-        let caps = self.capabilities();
-        if !caps.json_schema {
-            if turn.response_format.as_ref().is_some_and(|f| f["type"] == "json_schema" || f.get("schema").is_some()) {
-                return Err(GatewayError::unsupported("response_format json_schema is not enabled for this model (no structured-output probe has passed); json_object is supported")
-                    .with_param("response_format"));
-            }
-            if turn.tools.iter().any(|t| t.strict) {
-                return Err(GatewayError::unsupported("strict function tools are not enabled for this model (no structured-output probe has passed)")
-                    .with_param("tools"));
-            }
-        }
-        Ok(())
-    }
-
     fn built(&self, turn: &TurnRequest, names: &ToolNames) -> Result<super::Built, GatewayError> {
-        self.check(turn)?;
+        // The native chat builder is the authority for supported formats,
+        // schema validity, tool selection and per-request grammar construction.
         let body = chat_body_with(turn, self.profile(), names, self.systems)?;
         super::build(self.profile(), self.limits(), &HeaderMap::new(), body).map_err(rejection)
     }
@@ -487,13 +459,14 @@ impl Backend for Engine {
 
     fn capabilities(&self) -> BackendCapabilities {
         let media = self.profile().capabilities;
+        let structured = self.profile().encoding.supports_structured_outputs();
         BackendCapabilities {
             vision: media.vision,
             audio_in: media.audio,
             audio_out: false,
             reasoning: true,
-            json_schema: self.options.json_schema,
-            strict_tools: self.options.json_schema,
+            json_schema: structured,
+            strict_tools: structured,
             exact_token_count: self.snapshot.is_some(),
             kv_hooks: false,
         }
@@ -506,9 +479,7 @@ impl Backend for Engine {
     }
 
     fn model_metadata(&self) -> Option<Value> {
-        let mut record = super::model_record(&self.state);
-        record["capabilities"]["json_schema"] = json!(self.options.json_schema);
-        Some(record)
+        Some(super::model_record(&self.state))
     }
 
     fn start(&self, turn: TurnRequest) -> BoxFuture<'static, Result<TurnStream, GatewayError>> {
@@ -624,8 +595,8 @@ fn events(running: Running, names: ToolNames, stops: Vec<String>) -> TurnStream 
 }
 
 /// The gateway engine backend for a serving router's state.
-pub(crate) fn backend(state: NativeState, snapshot: Option<std::path::PathBuf>, options: EngineOptions) -> Arc<Engine> {
-    Arc::new(Engine::new(state, snapshot, options))
+pub(crate) fn backend(state: NativeState, snapshot: Option<std::path::PathBuf>) -> Arc<Engine> {
+    Arc::new(Engine::new(state, snapshot))
 }
 
 #[cfg(test)]

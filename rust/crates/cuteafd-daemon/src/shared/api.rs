@@ -131,8 +131,6 @@ impl ApiPolicy {
             if let Some(text) = &policy.names_file { models.apply_names_file(text).map_err(anyhow::Error::msg)?; }
             let snapshot = Some(snapshot.to_path_buf());
             profile.gateway = Some(Arc::new(cuteafd_api::openai::GatewayMount { models, snapshot,
-                options: cuteafd_api::openai::engine::EngineOptions {
-                    json_schema: cuteafd_api::openai::engine::probe_json_schema(&profile) },
                 search: policy.search.clone(),
                 gate: self.bench.then(|| cuteafd_bench::http::gate(cuteafd_bench::Bench::global())),
                 origins: cuteafd_api::gateway::OriginPolicy { key: self.key.clone(), allowed: policy.allowed_origins.clone() } }));

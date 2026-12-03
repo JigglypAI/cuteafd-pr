@@ -653,7 +653,7 @@ async fn malformed_object_envelopes_fail_chat_and_gateway_streams() {
                     ModelEncoding::Kimi(Arc::new(KimiEncoding { eos: vec![163586] })));
                 profile.gateway = Some(Arc::new(GatewayMount {
                     models: crate::gateway::ModelMap::single("kimi-fixture"), snapshot: None,
-                    options: engine::EngineOptions::default(), search: None, gate: None, origins: Default::default(),
+                    search: None, gate: None, origins: Default::default(),
                 }));
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
                 let wire = wire.clone();
