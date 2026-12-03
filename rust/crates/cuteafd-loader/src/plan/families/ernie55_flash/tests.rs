@@ -576,6 +576,7 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
             assert!(selected.manifest["programs"].as_array().unwrap().len() > selected.ranks[0].names.len());
             if view == CoreView::K8Compact && rtx == 1 {
                 use crate::families::ernie55_flash::kv::mla_program_names;
+                use cuteafd_core::PhysicalKvLayout;
                 use std::collections::BTreeSet;
                 let stride = WeightPlan::target(&cfg, input.checkpoint(), 0, rtx).unwrap().mla_stride().unwrap();
                 let defaults: BTreeSet<_> = mla_program_names(request.formats.mla, stride).into();
