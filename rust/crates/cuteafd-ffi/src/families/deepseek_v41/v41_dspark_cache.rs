@@ -16,12 +16,24 @@ type Launch =
 pub struct V41DsparkCache<'a> {
     _library: &'a NativeLibrary,
     launch: Launch,
+    sized_bank: bool,
 }
 impl NativeLibrary {
     pub fn v41_dspark_cache(&self) -> Result<V41DsparkCache<'_>> {
         Ok(V41DsparkCache {
             _library: self,
             launch: unsafe { *self.lib.get(b"cuteafd_v41_dspark_cache_write_fp8")? },
+            sized_bank: false,
+        })
+    }
+
+    /// ERNIE's bank and launch grid contain exactly the admitted live slots.
+    /// V4.1 retains its independently sized fixed descriptor bank.
+    pub fn ernie_dspark_cache(&self) -> Result<V41DsparkCache<'_>> {
+        Ok(V41DsparkCache {
+            _library: self,
+            launch: unsafe { *self.lib.get(b"cuteafd_ernie55_dspark_cache_write_fp8")? },
+            sized_bank: true,
         })
     }
 }
@@ -54,7 +66,8 @@ impl V41DsparkCache<'_> {
         );
         for (buffer, bytes) in [
             (source, source_rows as usize * 1024),
-            (writes, Self::descriptor_bytes(slots as usize)?),
+            (writes, if self.sized_bank { Self::descriptor_bytes(slots as usize)? }
+                else { cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES }),
             (ring, slots as usize * Self::SLOT_BYTES),
         ] {
             ensure!(

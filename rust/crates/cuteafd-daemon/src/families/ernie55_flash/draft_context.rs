@@ -173,7 +173,7 @@ impl<'a> DraftContext<'a> {
         device.run(|| {
             let scratch = workspace_arena(device.library, context.clone(), ArenaTag::drafter_workspace("ernie55_flash/dspark-taps"))?;
             let rings = DeviceArena::new(device, ring_layout.clone(), ArenaTag::drafter_kv("ernie55_flash/dspark-rings"))?;
-            let writer = device.library.v41_dspark_cache()?;
+            let writer = device.library.ernie_dspark_cache()?;
             ensure!(descriptors == V41DsparkCache::descriptor_bytes(state_slots)?, "ERNIE pinned descriptor size");
             let write_host = HostAllocation::new(device.library, descriptors, Tag::staging("ernie55_flash/dspark-write-descriptors"))?;
             let mut out = Self { device, stream, scratch, rings, capacity, write_host, writer, frontiers: vec![None; state_slots], poisoned: false,
@@ -758,7 +758,7 @@ mod tests {
         let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let device = Device { id: 0, library: &library };
         let stream = Stream::new(device)?;
-        let writer = device.run(|| library.v41_dspark_cache())?;
+        let writer = device.run(|| library.ernie_dspark_cache())?;
         let ring_bytes = SLOTS * V41DsparkCache::SLOT_BYTES;
         let source = Allocation::new(device, 4096 * 1024, Tag::prefix("ernie55_flash/test-ring-proof-source"))?;
         let descriptors = Allocation::new(device, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::prefix("ernie55_flash/test-ring-proof-writes"))?;

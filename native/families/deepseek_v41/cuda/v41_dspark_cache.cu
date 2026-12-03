@@ -40,17 +40,29 @@ bool separate(const void* a, uint64_t an, const void* b, uint64_t bn) {
   return x + an <= y || y + bn <= x;
 }
 }
-extern "C" int32_t cuteafd_v41_dspark_cache_write_fp8(const uint16_t* source,
+namespace {
+int32_t launch_write_fp8(const uint16_t* source,
     const cuteafd_v41_kv_write_t* writes, uint8_t* ring, int32_t source_rows,
-    int32_t slots, void* stream) {
-  if (source_rows < 1 || source_rows > 4096 || slots < 1 || slots > CUTEAFD_V41_MAX_REQUESTS) return cudaErrorInvalidValue;
+    int32_t slots, int32_t descriptor_slots, void* stream) {
+  if (source_rows < 1 || source_rows > 4096 || slots < 1 || slots > descriptor_slots || descriptor_slots > CUTEAFD_V41_MAX_REQUESTS) return cudaErrorInvalidValue;
   const uint64_t input_bytes = uint64_t(source_rows) * 1024, ring_bytes = uint64_t(slots) * 128 * CUTEAFD_V41_DSPARK_KV_ROW_BYTES;
-  const uint64_t descriptor_bytes = uint64_t(slots) * sizeof(cuteafd_v41_kv_write_t);
+  const uint64_t descriptor_bytes = uint64_t(descriptor_slots) * sizeof(cuteafd_v41_kv_write_t);
   if (!span(source,input_bytes,2) || !span(writes,descriptor_bytes,8) || !span(ring,ring_bytes,1) ||
       !separate(source,input_bytes,writes,descriptor_bytes) || !separate(source,input_bytes,ring,ring_bytes) ||
       !separate(writes,descriptor_bytes,ring,ring_bytes)) return cudaErrorInvalidValue;
-  write_window<<<dim3(128,slots),512,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+  write_window<<<dim3(128,descriptor_slots),512,0,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(source), writes,
       ring,source_rows,slots);
   return cudaGetLastError();
+}
+}
+extern "C" int32_t cuteafd_v41_dspark_cache_write_fp8(const uint16_t* source,
+    const cuteafd_v41_kv_write_t* writes, uint8_t* ring, int32_t source_rows,
+    int32_t slots, void* stream) {
+  return launch_write_fp8(source,writes,ring,source_rows,slots,CUTEAFD_V41_MAX_REQUESTS,stream);
+}
+extern "C" int32_t cuteafd_ernie55_dspark_cache_write_fp8(const uint16_t* source,
+    const cuteafd_v41_kv_write_t* writes, uint8_t* ring, int32_t source_rows,
+    int32_t slots, void* stream) {
+  return launch_write_fp8(source,writes,ring,source_rows,slots,slots,stream);
 }

@@ -619,6 +619,7 @@ impl FitRequest {
         } else {
             self.state_slots = state_slots(options.concurrency)?;
         }
+        ensure!(self.state_slots <= self.decode_rows as usize, "ERNIE serving sequence capacity");
         if resolve_graphs && options.decode_graphs {
             self.graph_reserve = self.resolve_graph_reserve(cfg, view)?;
         }
@@ -815,6 +816,10 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         decode_graphs: opts.decode_graphs,
         device_sampling: true,
     }, true)?;
+    if let Some(explicit) = opts.state_slots {
+        ensure!(explicit == request.state_slots as u64,
+            "ERNIE explicit state slots {explicit} differ from concurrency-sized state bank ({})", request.state_slots);
+    }
     if request.host_cache_enabled {
         let host_total = if opts.host_cache_bytes.is_none() {
             crate::plan::layout::planner_host_memory(opts.host_memory, crate::plan::layout::HostMemorySample::Raw)?.0
@@ -1573,6 +1578,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     for wrong in [
         EagerServing { decode_graphs: true, ..opts },
         EagerServing { device_sampling: false, ..opts },
+        EagerServing { concurrency: 0, ..opts },
         EagerServing { concurrency: 65, ..opts },
         EagerServing { explicit_mark_slots: Some(999), ..opts },
     ] {
