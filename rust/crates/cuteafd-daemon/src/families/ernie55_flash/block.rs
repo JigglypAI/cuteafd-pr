@@ -57,7 +57,6 @@ pub(super) struct BlockOps<'r, 'a> {
     pub native: &'r NativeTarget<'a>,
     pub device: Device<'a>,
     pub rowwise: &'r ErnieTargetOps<'a>,
-    pub add: &'r cuteafd_ffi::Bf16Add<'a>,
     pub query: &'r BoundProgram<'a>,
     pub rank: usize,
     pub ranks: usize,
@@ -387,22 +386,25 @@ impl BlockOps<'_, '_> {
 
     /// # Safety
     /// Both outputs are complete (shared K-split egress and replicated latent
-    /// expansion), with disjoint output retained through the E2 mHC post.
-    pub unsafe fn join_moe(
+    /// expansion), and all residual/mixing views remain live on this stream.
+    /// The fused kernel preserves the BF16 round at the expert-output join.
+    pub unsafe fn moe_post(
         &self,
         rows: usize,
         routed: Buffer,
         shared: Buffer,
+        residual: Buffer,
+        post: Buffer,
+        comb: Buffer,
         out: Buffer,
         stream: &Stream<'_>,
     ) -> Result<()> {
         ensure!(
-            rows > 0 && rows <= 4096 && stream.device.id == self.device.id,
-            "ERNIE MoE join geometry"
+            rows <= self.rows && out.device_id == self.device.id && stream.device.id == self.device.id,
+            "ERNIE MoE post geometry"
         );
         self.device.run(|| unsafe {
-            self.add
-                .launch(routed, shared, out, rows * 4096, stream.raw)
+            self.rowwise.moe_post(routed, shared, residual, post, comb, out, rows, stream.raw)
         })
     }
 

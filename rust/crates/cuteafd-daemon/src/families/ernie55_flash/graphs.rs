@@ -58,7 +58,7 @@ pub(crate) enum Section {
     MlaPostSpark,
     /// TP2 MLA owner post-select (`mla.attention..o_proj`) before `peer.push`.
     MlaPost,
-    /// Unfused post-FFN completion (`[w2 egress] + latent_finish + join_moe + mhc_post`).
+    /// Post-FFN completion (`[w2 egress] + latent_finish + moe_post`).
     FfnLand,
     /// Terminal head (`prev_ffn? + copy + head_features [+ head_project + head_finish]`).
     Tail,

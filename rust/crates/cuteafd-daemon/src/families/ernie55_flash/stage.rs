@@ -5,7 +5,7 @@ use crate::shared::{dense_trellis::ProjectionScratch, experts::rtx::{ExpertInput
     memory::{device::{Device, Stream}, weight_arena::{DeviceArena, workspace_arena}}, peer_split::PeerExchange};
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
-use cuteafd_ffi::{Bf16Add, CuteafdDeviceBuffer as Buffer, ernie55_flash::{ErnieTargetOps,
+use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, ernie55_flash::{ErnieTargetOps,
     dspark::{DraftAttention, MEMBERS, WIDTH}}, programs::{BoundProgram, Programs}};
 use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, execution::PairTransportAdmission as Pair,
     fit::{DRAFT_EXPERT_ROWS as CAPACITY_ROWS, DraftRank, draft_stage_arena}};
@@ -15,7 +15,6 @@ pub(super) struct Stages<'a> {
     device: Device<'a>,
     native: NativeTarget<'a>,
     rowwise: ErnieTargetOps<'a>,
-    add: Bf16Add<'a>,
     query: BoundProgram<'a>,
     rank: usize,
     ranks: usize,
@@ -38,9 +37,8 @@ impl<'a> Stages<'a> {
             let native = NativeTarget::draft(programs, ranks, CAPACITY_ROWS)?;
             let query = block::load_query(device, programs, ranks, CAPACITY_ROWS)?;
             let rowwise = device.library.ernie_target_ops()?;
-            let add = device.library.bf16_add()?;
             let arena = workspace_arena(device.library, admitted.stages.clone(), ArenaTag::drafter_workspace("ernie55_flash/dspark-stages"))?;
-            Ok(Self { arena, device, native, rowwise, add, query, rank, ranks })
+            Ok(Self { arena, device, native, rowwise, query, rank, ranks })
         })
     }
     pub(super) fn b(&self, name: &str) -> Result<Buffer> {
@@ -48,7 +46,7 @@ impl<'a> Stages<'a> {
     }
     fn block<'r>(&'r self, w: &'r RankProjections<'a>) -> BlockOps<'r, 'a> {
         BlockOps { weights: w, native: &self.native, device: self.device, rowwise: &self.rowwise,
-            add: &self.add, query: &self.query, rank: self.rank, ranks: self.ranks, rows: CAPACITY_ROWS, namespace: "model.mtp" }
+            query: &self.query, rank: self.rank, ranks: self.ranks, rows: CAPACITY_ROWS, namespace: "model.mtp" }
     }
 
     unsafe fn attend(&self, stage: usize, members: usize, w: &RankProjections<'a>, attention: &DraftAttention<'a>,
@@ -112,8 +110,8 @@ impl<'a> Stages<'a> {
                 w.egress(&format!("model.mtp.{stage}.block_sparse_moe.shared_experts.w2"), rows, b("sum")?, b("shared_output")?, stream)?;
             }
             ops.latent_finish(stage, rows, b("latent_sum")?, b("latent_norm")?, b("latent_output")?, scratch, stream)?;
-            ops.join_moe(rows, b("latent_output")?, b("shared_output")?, b("delta")?, stream)?;
-            ops.mhc_post(rows, b("delta")?, b("attention_residual")?, b("post")?, b("comb")?, out, stream)?;
+            ops.moe_post(rows, b("latent_output")?, b("shared_output")?, b("attention_residual")?,
+                b("post")?, b("comb")?, out, stream)?;
         }
         Ok(out)
     }

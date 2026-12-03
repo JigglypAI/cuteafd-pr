@@ -30,6 +30,35 @@ __global__ void situ(const B* gate, const B* up, B* out, size_t count) {
     out[i] = __float2bfloat16_rn(a*b);
 }
 
+// Keep the original join's explicit BF16 round before the post mix. The
+// standalone ernie55f_mhc_post AOT uses one FMUL and four FFMA in this
+// source-lane order, then BF16 RNE. It is independent of the launch's rows.
+__global__ void moe_post(const B* routed, const B* shared, const B* residual,
+    const float* post, const float* comb, B* out) {
+    constexpr int H = 4096, C = 4;
+    const int row = blockIdx.y;
+    const int h = blockIdx.x * Threads + threadIdx.x;
+    const size_t input_at = size_t(row) * H + h;
+    const size_t residual_at = size_t(row) * C * H + h;
+    const float x = __bfloat162float(__float2bfloat16_rn(
+        __fadd_rn(__bfloat162float(routed[input_at]), __bfloat162float(shared[input_at]))));
+    const float r0 = __bfloat162float(residual[residual_at]);
+    const float r1 = __bfloat162float(residual[residual_at + H]);
+    const float r2 = __bfloat162float(residual[residual_at + 2 * H]);
+    const float r3 = __bfloat162float(residual[residual_at + 3 * H]);
+    post += row * C;
+    comb += row * C * C;
+    #pragma unroll
+    for (int j = 0; j < C; ++j) {
+        float y = __fmul_rn(post[j], x);
+        y = __fmaf_rn(comb[j], r0, y);
+        y = __fmaf_rn(comb[C + j], r1, y);
+        y = __fmaf_rn(comb[2 * C + j], r2, y);
+        y = __fmaf_rn(comb[3 * C + j], r3, y);
+        out[residual_at + j * H] = __float2bfloat16_rn(y);
+    }
+}
+
 // The routed weighted sum is F32 through the full rank meet. Normalize it
 // before narrowing; never apply this to an individual rank or expert result.
 __global__ void latent_norm(const float* x, const B* weight, B* y) {
@@ -56,5 +85,13 @@ extern "C" int32_t cuteafd_ernie55_target_latent_norm(const float* x, const B* w
     B* out, int rows, void* stream) {
     if (!x || !weight || !out || rows<1 || rows>4096) return cudaErrorInvalidValue;
     latent_norm<<<rows,Threads,0,static_cast<cudaStream_t>(stream)>>>(x,weight,out);
+    return cudaGetLastError();
+}
+extern "C" int32_t cuteafd_ernie55_target_moe_post(const B* routed, const B* shared,
+    const B* residual, const float* post, const float* comb, B* out, int rows, void* stream) {
+    if (!routed || !shared || !residual || !post || !comb || !out || rows < 1 || rows > 4096)
+        return cudaErrorInvalidValue;
+    moe_post<<<dim3(4096 / Threads, rows), Threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        routed, shared, residual, post, comb, out);
     return cudaGetLastError();
 }

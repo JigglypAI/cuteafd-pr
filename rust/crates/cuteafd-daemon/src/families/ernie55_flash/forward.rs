@@ -33,7 +33,6 @@ pub(crate) struct Forward<'w, 'a> {
     query: cuteafd_ffi::programs::BoundProgram<'a>,
     query_rows: usize,
     mla: MlaNative<'a>,
-    add: cuteafd_ffi::Bf16Add<'a>,
     rank: usize,
     ranks: usize,
 }
@@ -92,7 +91,6 @@ impl<'w, 'a> Forward<'w, 'a> {
         // Candidate E2 DSA worker owns the forward query producer too. This
         // resolves its real ABI, not a second local HCA implementation.
         let query = super::block::load_query(device, programs, ranks, rows)?;
-        let add = device.run(|| device.library.bf16_add())?;
         let mut strides = cfg.mla_layers().into_iter()
             .filter(|&layer| cfg.mla_owner(layer, ranks) == Some(rank))
             .map(|layer| weights.layout(&format!("model.layers.{layer}.self_attn.kv_a_proj_with_mqa"))
@@ -110,7 +108,6 @@ impl<'w, 'a> Forward<'w, 'a> {
             query,
             query_rows: rows,
             mla,
-            add,
             rank,
             ranks,
         })
@@ -118,7 +115,7 @@ impl<'w, 'a> Forward<'w, 'a> {
 
     fn target_block(&self) -> super::block::BlockOps<'_, 'a> {
         super::block::BlockOps { weights: self.weights, native: self.native, device: self.device, rowwise: &self.rowwise,
-            add: &self.add, query: &self.query, rank: self.rank, ranks: self.ranks, rows: self.query_rows, namespace: "model.layers" }
+            query: &self.query, rank: self.rank, ranks: self.ranks, rows: self.query_rows, namespace: "model.layers" }
     }
 
     /// # Safety
@@ -662,15 +659,15 @@ impl OrdinaryRank<'_, '_, '_> {
         Ok(())
     }
 
-    /// Pure rank-local post-FFN completion (`latent_finish + join_moe + mhc_post`).
+    /// Pure rank-local post-FFN completion (`latent_finish + moe_post`).
     pub(super) unsafe fn land_local(&self, layer: usize, rows: usize) -> Result<()> {
         let b = |name| self.b(name);
         let stream = self.section.stream();
         unsafe {
             self.forward.target_block().latent_finish(layer, rows, b("latent_sum")?, b("latent_norm")?,
                 b("latent_output")?, self.scratch, stream)?;
-            self.forward.target_block().join_moe(rows, b("latent_output")?, b("shared_output")?, b("delta")?, stream)?;
-            self.post(rows, b("delta")?)
+            self.forward.target_block().moe_post(rows, b("latent_output")?, b("shared_output")?,
+                self.residual, b("post")?, b("comb")?, self.output, stream)
         }
     }
 
