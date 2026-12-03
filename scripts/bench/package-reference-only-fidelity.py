@@ -15,7 +15,7 @@ from safetensors.numpy import save_file
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'python/reference'))
-from fidelity_windows import canonical, validate_public_metadata, validate_public_text, validate_text_source
+from fidelity_windows import canonical, validate_public_metadata, validate_public_text, validate_text_source, validate_reference
 from checkpoint_tokenizer import load_tokenizer, tokenizer_identity
 from fidelity_split import standard_layout
 
@@ -332,6 +332,10 @@ def root_description(meta, panel):
     source). A golden that records its reference arithmetic (V4.1: official
     FP8/MXFP4 root, no BF16 master) states the root precision from the set
     manifest's reference snapshot; dense BF16 goldens keep their wording."""
+    if panel.get('family') == 'lfm3' and meta.get('geometry') == 'official-full':
+        return ('BF16 root', 'Unmodified pinned LiquidAI full-sequence BF16 forward, full-length vocabulary '
+                'head, eager attention, TF32/MTP/cache off; no tiled or prefix-equality claim.',
+                'LiquidAI pinned Transformers checkpoint code')
     root = meta.get('root_arithmetic')
     if root is None:
         return ('BF16 root', 'Checkpoint-native BF16/F32 tensors and family activation arithmetic, bounded attention, '
@@ -399,6 +403,9 @@ def identity_note(path, set_id):
 
 
 def reference_provenance(meta, panel):
+    if panel.get('family') == 'lfm3' and meta.get('geometry') == 'official-full':
+        return {k: meta[k] for k in ('snapshot_identity', 'source_pin', 'geometry', 'reference',
+                                      'dtype', 'torch', 'transformers', 'cuda', 'attention', 'mtp', 'use_cache')}
     provenance = {k: meta[k] for k in ('snapshot_identity', 'source_pin', 'platform', 'tokenizers', 'torch',
                                       'transformers', 'attention', 'mtp', 'use_cache')}
     if meta.get('source_identity_provider'):
@@ -455,14 +462,31 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     for name in ('golden/meta.json', 'golden/windows.json', 'full/rows.json'):
         if digest(source / name) != inventory[name]['sha256']:
             raise ValueError('sealed metadata differs')
-    proof = meta['prefix_qualification']
-    if (proof.get('passed') is not True or proof.get('finite') is not True or proof.get('rows') != 512
-            or proof.get('different_rows') != [] or proof.get('argmax_disagreements') != 0
-            or proof.get('lengths') != [576, 640] or proof.get('score_from') != 64
-            or proof.get('fixed_rows') != 128 or proof.get('set_sha256') != set_id
-            or proof.get('snapshot_identity') != meta['snapshot_identity']):
-        raise ValueError('invalid reference prefix qualification')
-    validate_source_pins(meta['source_pin'], expected_source_pins)
+    official_full = meta.get('geometry') == 'official-full'
+    if official_full:
+        # This explicit family contract is distinct from the tiled reference proof.
+        from families.lfm3.model import CHECKPOINT, REVISION, SOURCE_HASHES
+        if (panel['family'] != 'lfm3' or meta['checkpoint'] != CHECKPOINT
+                or meta['snapshot_identity']['checkpoint'] != CHECKPOINT
+                or meta['snapshot_identity']['snapshot_revision'] != REVISION
+                or meta['snapshot_identity']['config_sha256'] != SOURCE_HASHES['config.json']
+                or meta['snapshot_identity']['tokenizer_sha256'] != SOURCE_HASHES['tokenizer.json']
+                or meta['official_full']['layers'] != 24 or meta['dtype'] != 'bf16'
+                or meta['transformers'] != '5.25.0'
+                or validate_reference(meta, panel) != rows['vocab'] or rows['vocab'] != 128000):
+            raise ValueError('invalid LFM3 official-full reference identity')
+        validate_source_pins(meta['source_pin'], SOURCE_HASHES)
+        proof_key = 'official_full'
+    else:
+        proof_key = 'prefix_qualification'
+        proof = meta[proof_key]
+        if (proof.get('passed') is not True or proof.get('finite') is not True or proof.get('rows') != 512
+                or proof.get('different_rows') != [] or proof.get('argmax_disagreements') != 0
+                or proof.get('lengths') != [576, 640] or proof.get('score_from') != 64
+                or proof.get('fixed_rows') != 128 or proof.get('set_sha256') != set_id
+                or proof.get('snapshot_identity') != meta['snapshot_identity']):
+            raise ValueError('invalid reference prefix qualification')
+        validate_source_pins(meta['source_pin'], expected_source_pins)
     if meta['source_pin'].get('checkpoint', meta['checkpoint']) != meta['checkpoint']:
         raise ValueError('source pin checkpoint differs')
     if rows['dtype'] != '<f2' or rows['kind'] != 'log_softmax':
@@ -519,6 +543,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     role_metrics = reference_role_metrics(validation)
     expect = copy.deepcopy(POLICY_EXPECT)
     expect_provenance = 'declared policy floors; independent of engine measurements'
+    if official_full:
+        expect.update(top1_min=.93, kl_max=.05)
     if panel['family'] == 'inkling2_mini':
         # This pinned root mixes 20 NVFP4 and 4 MXFP8 equally sized expert banks.
         # Both payload (4.667) and payload plus block scales (5.125) are mid-tier.
@@ -527,10 +553,12 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
     provider_provenance = load_text_source_provenance(text_source_provenance) if text_source_provenance else None
     qualification = dict(schema='cuteafd.fidelity.qualification/1', kind='reference', qualifies=True,
                          **role_metrics, standard_generated_rows=generated_rows,
-                         engine_parity=False, qualification_scope='reference logits, storage and prefix invariance',
+                         engine_parity=False, qualification_scope=('official full-sequence reference logits and storage'
+                             if official_full else 'reference logits, storage and prefix invariance'),
                          set_sha256=set_id, nll=meta['nll'], scored_tokens=meta['scored_tokens'],
-                         prefix_qualification=meta['prefix_qualification'], reference_validation=validation,
+                         reference_validation=validation,
                          reference_provenance=provenance, panel_caveat=caveat)
+    qualification[proof_key] = meta[proof_key]
     if provider_provenance is not None:
         qualification['text_source_provenance'] = provider_provenance
     validate_public_metadata(qualification)
@@ -546,6 +574,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
                     packaging_source_sha256=digest(Path(__file__)),
                     publication_status='REFERENCE',
                     text_checkpoint=panel['generation_arm']['checkpoint'], panel_caveat=caveat)
+    if official_full:
+        manifest['reference_execution'] = dict(geometry='official-full', tiling=False, head='full-length')
     if launch_note:
         manifest['reference_execution'] = dict(sparse_attention_launch=meta['sparse_attention_launch'])
     manifest['reference_sha256'] = hashlib.sha256(canonical(manifest)).hexdigest()
@@ -572,7 +602,10 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
             f'{meta["scored_tokens"]:,} scored positions; reference NLL {meta["nll"]:.15f} nat/token.\n'
             f'{reference_role_note(role_metrics, provider_limitation=provider_limitation)}'
             f'{standard_generated_note(generated_rows)}'
-            'The 576/640-token prefix probes have 512 byte-identical common F32 rows and zero argmax disagreements.\n'
+            + ('All 64 official full-sequence forward windows completed every layer and full-length head. '
+               'No fixed-tile prefix invariance or engine parity is claimed.\n' if official_full else
+               'The 576/640-token prefix probes have 512 byte-identical common F32 rows and zero argmax disagreements.\n')
+            +
             f'{arithmetic_note(meta, arithmetic)}\n'
             f'{official_forward_note(meta)}'
             f'{launch_note}'
