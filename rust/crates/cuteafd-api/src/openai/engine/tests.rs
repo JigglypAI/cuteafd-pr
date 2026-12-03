@@ -1223,32 +1223,73 @@ async fn installed_ernie_structured_gateway_matches_native_api_surface() {
     let profile = ModelProfile::new("ernie-test", encoding);
     let schema = strict_schema();
     let format = json!({"type":"json_schema","name":"weather","schema":schema,"strict":true});
-    let answer = r#"{"city":"Taipei"}"#;
-    let (app, worker) = serve(profile, None, vec![answer; 3], false);
-    let response = app.clone().oneshot(axum::http::Request::get("/v1/models").body(Body::empty()).unwrap()).await.unwrap();
-    let data: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
-    assert_eq!(data["data"][0]["capabilities"]["json_schema"], supported);
-    assert_eq!(data["data"][0]["capabilities"]["strict_tools"], supported);
     let expected = if supported { StatusCode::OK } else { StatusCode::BAD_REQUEST };
-    for (path, body) in [
-        ("/v1/chat/completions", json!({"model":"ernie-test","messages":[{"role":"user","content":"Report the city Taipei."}],
-            "thinking":{"type":"disabled"},"response_format":{"type":"json_schema","json_schema":{"name":"weather","schema":schema,"strict":true}}})),
-        ("/v1/messages", json!({"model":"ernie-test","messages":[{"role":"user","content":"Report the city Taipei."}],
-            "max_tokens":64,"output_config":{"format":format}})),
-        ("/v1/responses", json!({"model":"ernie-test","input":"Report the city Taipei.","reasoning":{"effort":"none"},
-            "store":false,"text":{"format":format}})),
-    ] {
-        let (status, text) = post(&app, path, body).await;
-        assert_eq!(status, expected, "{path}: {text}");
-    }
-    let constraints = worker.constraints.lock().unwrap();
-    if supported {
-        assert_eq!(constraints.len(), 3);
-        assert!(constraints[0].is_some());
-        assert_eq!(constraints[0], constraints[1]);
-        assert_eq!(constraints[0], constraints[2]);
-    } else {
-        assert!(constraints.is_empty(), "unsupported requests never reach inference");
+    for tools in [false, true] {
+        let answer = r#"{"city":"Taipei"}"#;
+        let call = "<ernie:tool_call>\n<invoke name=\"weather\"><parameter name=\"city\">Taipei</parameter></invoke>\n</ernie:tool_call>";
+        let (app, worker) = serve(profile.clone(), None, vec![if tools { call } else { answer }; 3], false);
+        let response = app.clone().oneshot(axum::http::Request::get("/v1/models").body(Body::empty()).unwrap()).await.unwrap();
+        let data: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(data["data"][0]["capabilities"]["json_schema"], supported);
+        assert_eq!(data["data"][0]["capabilities"]["strict_tools"], supported);
+        let mut chat = json!({"model":"ernie-test","messages":[{"role":"user","content":"Report the city Taipei."}],
+            "thinking":{"type":"disabled"}});
+        let mut messages = json!({"model":"ernie-test","messages":[{"role":"user","content":"Report the city Taipei."}],"max_tokens":64});
+        let mut responses = json!({"model":"ernie-test","input":"Report the city Taipei.","reasoning":{"effort":"none"},"store":false});
+        if tools {
+            chat["tools"] = json!([{"type":"function","function":{"name":"weather","parameters":schema,"strict":true}}]);
+            chat["tool_choice"] = json!("required");
+            messages["tools"] = json!([{"name":"weather","input_schema":schema,"strict":true}]);
+            messages["tool_choice"] = json!({"type":"any"});
+            responses["tools"] = json!([{"type":"function","name":"weather","parameters":schema,"strict":true}]);
+            responses["tool_choice"] = json!("required");
+        } else {
+            chat["response_format"] = json!({"type":"json_schema","json_schema":{"name":"weather","schema":schema,"strict":true}});
+            messages["output_config"] = json!({"format":format});
+            responses["text"] = json!({"format":format});
+        }
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages", messages), ("/v1/responses", responses)] {
+            let (status, text) = post(&app, path, body).await;
+            assert_eq!(status, expected, "{path} tools={tools}: {text}");
+            if supported {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                let output = if tools {
+                    let (name, args) = match path {
+                        "/v1/chat/completions" => {
+                            let call = &value["choices"][0]["message"]["tool_calls"][0]["function"];
+                            (call["name"].clone(), serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap())
+                        }
+                        "/v1/messages" => {
+                            let call = value["content"].as_array().unwrap().iter().find(|c| c["type"] == "tool_use").unwrap();
+                            (call["name"].clone(), call["input"].clone())
+                        }
+                        _ => {
+                            let call = value["output"].as_array().unwrap().iter().find(|c| c["type"] == "function_call").unwrap();
+                            (call["name"].clone(), serde_json::from_str(call["arguments"].as_str().unwrap()).unwrap())
+                        }
+                    };
+                    assert_eq!(name, "weather");
+                    args
+                } else {
+                    let content = match path {
+                        "/v1/chat/completions" => &value["choices"][0]["message"]["content"],
+                        "/v1/messages" => &value["content"][0]["text"],
+                        _ => &value["output"][0]["content"][0]["text"],
+                    };
+                    serde_json::from_str(content.as_str().unwrap()).unwrap()
+                };
+                assert_eq!(output, json!({"city":"Taipei"}), "{path} tools={tools}");
+            }
+        }
+        let constraints = worker.constraints.lock().unwrap();
+        if supported {
+            assert_eq!(constraints.len(), 3);
+            assert!(constraints[0].is_some());
+            assert_eq!(constraints[0], constraints[1]);
+            assert_eq!(constraints[0], constraints[2]);
+        } else {
+            assert!(constraints.is_empty(), "unsupported requests never reach inference");
+        }
     }
 }
 
