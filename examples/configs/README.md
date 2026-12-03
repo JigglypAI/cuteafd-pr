@@ -128,10 +128,11 @@ warms the complete mapped interleaved table. The original
 checkpoint and its main release card remain unchanged.
 
 
-### ERNIE 5.5 Flash text-only WIP
+### ERNIE 5.5 Flash text serving
 
 The K8/FP8 bundled dSpark starting configurations use the measured graph reserve
-and pool-first auto onboarding. Use an ERNIE-capable WIP slot pending release:
+and pool-first auto onboarding. Use the checkout’s matching release image pair
+(or an ERNIE-capable WIP slot before the release is published):
 [min: 1 RTX + 2 Sparks](ernie55-flash-exl3-k4-mc-min.config),
 [max: 2 RTX, 0 Sparks](ernie55-flash-exl3-k4-mc-max.config).
 The host tier is off; do not combine retained host with decode graphs. Replace

@@ -102,8 +102,16 @@ def entries_for(repo, matrix, scope):
         return {**defaults, **raw, 'set': {**defaults.get('set', {}), **raw.get('set', {})}}
 
     entries = [effective(raw, defaults) for raw in payload['entries']]
-    if not entries or len({e['name'] for e in entries}) != len(entries):
+    if not entries:
         raise ValueError('release matrix must contain nonempty, uniquely named entries')
+    # Newly enabled families need complete exports before the final timed
+    # cards exist. These recipes affect export/inventory only, never smoke or
+    # published card selection. A final release matrix may replace them with
+    # the measured card entries; historical matrices without this field retain
+    # their exact previous export requirements.
+    entries += [effective(raw, {}) for raw in payload.get('export_only_entries', [])]
+    if len({e['name'] for e in entries}) != len(entries):
+        raise ValueError('release matrix and export-only recipes must have unique names')
     if scope == 'explicit':
         return []
     if scope == 'all':
@@ -290,7 +298,7 @@ def requirements(repo, matrix, scope):
         elif family == 'hy4':
             programs = {'hy4', 'dense_trellis_k6'} | ({'hy42'} if dual else set())
         elif family == 'ernie55_flash':
-            # Both HCA head geometries already share this target-only table.
+            # Both HCA head geometries share the ERNIE target/drafter table.
             programs = {'ernie55f', 'dense_trellis_k6'}
         elif family == 'muse_spark':
             programs = {'muse', 'dense_trellis_k6', 'expert_partial'} | ({'muse2'} if dual else set())

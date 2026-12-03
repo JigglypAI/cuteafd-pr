@@ -10,6 +10,18 @@
     },
     "fabric": true
   },
+  "export_only_entries": [
+    {
+      "name": "ernie55-flash-export-min",
+      "family": "ernie55_flash",
+      "config": "examples/configs/ernie55-flash-exl3-k4-mc-min.config"
+    },
+    {
+      "name": "ernie55-flash-export-max",
+      "family": "ernie55_flash",
+      "config": "examples/configs/ernie55-flash-exl3-k4-mc-max.config"
+    }
+  ],
   "entries": [
     {
       "name": "v41-flash-strided-min",

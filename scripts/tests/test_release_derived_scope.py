@@ -691,6 +691,25 @@ def test_release_matrix_showcases_both_compressed_v41_reply_formats(matrix):
         assert config["SPARK_EXPERT_DOCKER_INFERENCE"].startswith("ghcr.io/")
 
 
+def test_release_all_includes_ernie_export_only_until_cards_are_ready():
+    matrix = REPO / SCOPE.DEFAULT_MATRIX
+    result, entries = SCOPE.derive(REPO, matrix, 'all', {})
+    assert result[P + 'ERNIE55F_AOT'] == 'ON'
+    assert 'ernie55f:exl3-k45-mul1' in result[P + 'EXPERT_FAMILIES'].split(';')
+    names = {e['name'] for e in entries if e['family'] == 'ernie55_flash'}
+    assert names == {'ernie55-flash-export-min', 'ernie55-flash-export-max'}
+    smoke = json.loads(matrix.read_text())
+    assert not any(e['family'] == 'ernie55_flash' for e in smoke['entries'])
+    wanted = SCOPE.requirements(REPO, matrix, 'ernie55_flash')
+    assert {(entry['spark_count'], entry['dual']) for entry in wanted} == {(2, False), (0, True)}
+    assert all(entry['programs'] == ['dense_trellis_k6', 'ernie55f']
+               and entry['experts'] == ['ernie55f:exl3-k45-mul1'] for entry in wanted)
+    min_entry = next(e for e in wanted if e['spark_count'])
+    assert min_entry['spark_layouts'] == {'ernie55f:exl3-k45-mul1': ['tp2-compact-rank0', 'tp2-compact-rank1']}
+    scoped, _ = SCOPE.derive(REPO, matrix, 'mistral_large4', {})
+    assert scoped[P + 'ERNIE55F_AOT'] == 'OFF'
+
+
 def test_release_all_includes_ml4_min_compact_and_max():
     matrix = REPO / SCOPE.DEFAULT_MATRIX
     result, _ = SCOPE.derive(REPO, matrix, 'all', {})

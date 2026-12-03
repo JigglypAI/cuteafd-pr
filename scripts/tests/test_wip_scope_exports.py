@@ -83,8 +83,8 @@ def test_release_all_scope_is_unchanged_by_wip_only_switches():
     spec.loader.exec_module(module)
     derived, _ = module.derive(ROOT, ROOT / module.DEFAULT_MATRIX, 'all', {})
     assert not any(key.endswith(('_V41_AOT', '_VISION_ATTENTION_AOT')) for key in derived)
-    assert derived['CUTEAFD_RELEASE_ERNIE55F_AOT'] == 'OFF'
-    assert 'ernie55f:' not in derived['CUTEAFD_RELEASE_EXPERT_FAMILIES']
+    assert derived['CUTEAFD_RELEASE_ERNIE55F_AOT'] == 'ON'
+    assert 'ernie55f:exl3-k45-mul1' in derived['CUTEAFD_RELEASE_EXPERT_FAMILIES'].split(';')
     # The release builder keeps both always on.
     release = (ROOT / 'scripts/build/build-release-artifacts.sh').read_text()
     assert '-DCUTEAFD_ENABLE_V41_EXPERT_AOT=ON \\' in release

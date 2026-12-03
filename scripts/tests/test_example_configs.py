@@ -1197,7 +1197,7 @@ def test_ml4_smoke_entries_use_published_examples_and_minimum_sparks() -> None:
 
 
 @pytest.mark.parametrize("profile,rtx,sparks", [("min", "1", "2"), ("max", "2", "0")])
-def test_ernie_wip_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, sparks):
+def test_ernie_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, sparks):
     name = f"ernie55-flash-exl3-k4-mc-{profile}.config"
     expected = {
         "MODEL_ID": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
@@ -1206,8 +1206,6 @@ def test_ernie_wip_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, s
         "RTX_GPUS": rtx, "SPARK_COUNT": sparks,
         "VISION": "off", "AUDIO": "off", "POOL_TOKENS": "auto",
         "HOST_CACHE_BYTES": "0", "GATEWAY": "off",
-        "COORDINATOR_DOCKER_INFERENCE": keys(ROOT / "cuteafd.config")["COORDINATOR_DOCKER_INFERENCE"],
-        "SPARK_EXPERT_DOCKER_INFERENCE": keys(ROOT / "cuteafd.config")["SPARK_EXPERT_DOCKER_INFERENCE"],
     }
     if sparks == "2":
         for rank in range(2):
