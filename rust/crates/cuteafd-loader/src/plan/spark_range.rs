@@ -10,15 +10,44 @@ pub const EXPERT_BYTES_PER_SPARK: u64 = 16 << 30;
 pub const MIN_COLUMNS_PER_SPARK: usize = 256;
 
 /// Qualified release counts are compatibility floors, independent of installation.
+/// A current package may also explicitly declare its serving-world floor.
+/// Merely exporting a width class does not otherwise relax count policy.
 pub fn shipped_worlds(package: &str) -> Vec<usize> {
     static FLOOR: OnceLock<BTreeMap<String, Vec<usize>>> = OnceLock::new();
+    static RANGES: OnceLock<serde_json::Value> = OnceLock::new();
     let floor = FLOOR.get_or_init(|| serde_json::from_str(include_str!(
         "../../../../../scripts/build/spark-release-floor.json")).expect("checked release floor"));
+    let ranges = RANGES.get_or_init(|| serde_json::from_str(include_str!(
+        "../../../../../scripts/build/spark-package-ranges.json")).expect("checked package ranges"));
     let key = package.split_whitespace().next().unwrap_or(package);
     let Some((family, format)) = key.split_once(':') else { return vec![]; };
     let format = if format.starts_with("exl3") { "exl3" } else { format };
-    floor.get(&format!("{family}:{format}")).or_else(|| floor.get(&format!("{family}:*")))
-        .cloned().unwrap_or_default()
+    let key = format!("{family}:{format}");
+    let mut worlds = floor.get(&key).or_else(|| floor.get(&format!("{family}:*")))
+        .cloned().unwrap_or_default();
+    if let Some(entry) = ranges["entries"].get(&key) {
+        if let Some(maximum) = entry.get("serving_world_floor").and_then(serde_json::Value::as_u64) {
+            let declared = entry["worlds"].as_array().expect("declared package worlds");
+            assert!(maximum <= MAX_SPARKS as u64 && maximum > 0
+                && declared.iter().any(|world| world.as_u64() == Some(maximum)),
+                "invalid serving floor for {key}");
+            worlds.extend(declared.iter().map(|world| world.as_u64().expect("package world"))
+                .filter(|&world| world <= maximum).map(|world| world as usize));
+            worlds.sort_unstable();
+            worlds.dedup();
+        }
+    }
+    worlds
+}
+
+#[test]
+fn ernie_current_package_floor_preserves_eight_spark_worlds() {
+    let worlds = shipped_worlds("ernie55f:exl3-k45-mul1");
+    assert_eq!(worlds, (1..=8).collect::<Vec<_>>());
+    let policy = SparkRange::new(1, 135_820_210_176, 2048, 128, *worlds.last().unwrap()).unwrap();
+    assert_eq!(policy.formula_maximum, 7);
+    assert!(policy.admit(8).is_ok());
+    assert!(policy.admit(9).is_err());
 }
 pub const MIN_SIZE_CAP: usize = 4;
 

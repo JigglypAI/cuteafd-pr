@@ -23,6 +23,22 @@ pub(super) fn view(buffer: Buffer, offset: usize) -> Result<Buffer> {
     })
 }
 
+/// Gather four mHC copies from either a target shard or the whole lead's
+/// independently admitted draft table.
+pub(super) unsafe fn embed_table(table: Buffer, width: usize, tokens: Buffer, residual: Buffer,
+    rows: usize, stream: &Stream<'_>) -> Result<()> {
+    ensure!(matches!(width, 2048 | 4096) && (1..=4096).contains(&rows)
+        && table.bytes == 201216 * width * 2 && tokens.bytes >= rows * 4
+        && residual.bytes >= rows * 4 * width * 2
+        && [table, tokens, residual].iter().all(|b| b.device_id == stream.device.id),
+        "ERNIE embedding table extent/device");
+    stream.device.run(|| unsafe {
+        stream.device.library.cuda_embed_gather_bf16_async(
+            table.ptr, 201216, width, tokens.ptr, std::ptr::null(), rows, 4,
+            std::ptr::null(), residual.ptr, stream.raw)
+    })
+}
+
 /// Per-device ordinary producers. Projection scratch is lane-local and
 /// serialized; persistent rank weights live behind `RankProjections`.
 pub(crate) struct Forward<'w, 'a> {
@@ -143,21 +159,8 @@ impl<'w, 'a> Forward<'w, 'a> {
         let table = self.weights.tensor("model.embed_tokens.weight")?;
         let width = 4096 / self.ranks;
         ensure!(table.bytes == 201216 * width * 2, "ERNIE native embedding shard extent");
-        // SAFETY: caller retains the local table, valid IDs and four output copies.
-        self.device.run(|| unsafe {
-            self.device.library.cuda_embed_gather_bf16_async(
-                table.ptr,
-                201216,
-                width,
-                tokens.ptr,
-                std::ptr::null(),
-                rows,
-                4,
-                std::ptr::null(),
-                residual.ptr,
-                stream.raw,
-            )
-        })
+        // SAFETY: same retained table, valid IDs and four output copies.
+        unsafe { embed_table(table, width, tokens, residual, rows, stream) }
     }
 
     /// Native MLA KV-A is projected with its physical stride (576 BF16
@@ -1047,6 +1050,23 @@ pub(crate) unsafe fn ordinary_resident_pair_ffn(
         for (rank, r) in ranks.iter().enumerate() {
             meet.land(peer, rank, latent_slot, rows * 2048, latent[rank], r.b("latent_sum")?)?;
             r.land(layer, rows)?;
+        }
+    }
+    Ok(())
+}
+
+/// Finish the TP2 shared expert after both rank-local route producers.
+/// The complete shared output remains in each in-flight slot until land.
+pub(super) unsafe fn ordinary_pair_shared_ffn(layer: usize, rows: usize,
+    ranks: &[OrdinaryRank<'_, '_, '_>; 2], peer: &PeerExchange<'_>,
+    meet: &F32Meet<'_>, slot: usize) -> Result<()> {
+    let [a, b] = ranks;
+    unsafe {
+        meet.sum(peer, slot, rows * 4096, [a.b("partial")?, b.b("partial")?],
+            [a.b("sum")?, b.b("sum")?])?;
+        for r in ranks {
+            r.forward.weights.egress(&format!("model.layers.{layer}.block_sparse_moe.shared_experts.w2"),
+                rows, r.b("sum")?, r.b("shared_output")?, r.section.stream())?;
         }
     }
     Ok(())

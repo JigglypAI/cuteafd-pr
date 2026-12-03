@@ -8401,7 +8401,7 @@ def test_ernie_public_retained_host_dispatch(tmp_path, topology, rtx, sparks, la
 @pytest.mark.parametrize("extra,message", [
     ("ATTENTION_PLACEMENT=heads\n", "ERNIE attention placement"),
     ("SPECULATOR_MODEL_ID=test/draft\n", "only its bundled dSpark"),
-    ("SPARK_COUNT=3\n", "serves only 1 RTX + 2 Sparks"),
+    ("SPARK_COUNT=9\n", "ERNIE supports 0–8 Spark ranks"),
     ("PREFILL_WAVES=5\nDECODE_GRAPHS=off\n", "PREFILL_WAVES must be 1 to 4"),
 ])
 def test_ernie_public_launch_refuses_unqualified_settings(tmp_path, extra, message):
@@ -8428,3 +8428,42 @@ def test_ernie_public_launch_admits_envelope_fallback_without_explicit_reserve(t
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     assert "--decode-graphs true" in serve
+
+
+@pytest.mark.parametrize("sparks", [1, 3, 4, 6, 8])
+def test_ernie_extra_tp1_spark_worlds(tmp_path, sparks):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    result = _family_launch_result(tmp_path, config, "test/ernie",
+        f"CORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT={sparks}\nDECODE_GRAPHS=off\n")
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    assert f"--spark-ranks {sparks}" in plan and "--rtx 1" in plan
+    assert _kv_flag(serve, "--peers").count(",") == sparks - 1
+
+
+
+@pytest.mark.parametrize("sparks", [1, 4, 8])
+def test_ernie_tp2_with_spark_worlds(tmp_path, sparks):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    result = _family_launch_result(tmp_path, config, "test/ernie",
+        f"CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT={sparks}\nRTX_EXPERT_LAYERS=19\nDECODE_GRAPHS=off\n")
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    assert f"--spark-ranks {sparks}" in plan and "--rtx 2" in plan
+    assert "--split-device 1" in serve
+    assert _kv_flag(serve, "--peers").count(",") == sparks - 1
+
+
+@pytest.mark.parametrize("placement,flag", [("on", "true"), ("off", "false")])
+def test_ernie_whole_draft_placement_forwarded_to_both_paths(tmp_path, placement, flag):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    result = _family_launch_result(tmp_path, config, "test/ernie",
+        "CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=4\nDECODE_GRAPHS=off\n"
+        f"TP2_DFLASH={placement}\n")
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    assert "--dspark=true" in serve
+    assert _kv_flag(plan, "--tp2-dflash") == _kv_flag(serve, "--tp2-dflash") == flag

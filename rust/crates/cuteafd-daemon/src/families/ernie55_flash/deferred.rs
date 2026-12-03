@@ -7,7 +7,7 @@ use crate::shared::memory::{HostAllocation, Tag, device::Stream, weight_arena::{
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, fit::{self, DRAFT_VERIFY_ROWS as MAX_ROWS, DraftRank}};
+use cuteafd_loader::families::ernie55_flash::{Ernie55FlashConfig, fit::{self, DRAFT_VERIFY_ROWS as MAX_ROWS}};
 use std::rc::Rc;
 
 pub(super) struct Accepted {
@@ -92,12 +92,12 @@ pub(super) struct DeferredHca<'a> {
 }
 
 impl<'a> DeferredHca<'a> {
-    pub fn new(stream: Rc<Stream<'a>>, rank: usize, cfg: &Ernie55FlashConfig, admitted: &DraftRank) -> Result<Self> {
+    pub fn new(stream: Rc<Stream<'a>>, rank: usize, cfg: &Ernie55FlashConfig, admitted: &cuteafd_loader::serving_capacity::WeightArenaLayout) -> Result<Self> {
         let layers = cfg.hca_layers();
-        ensure!(admitted.deferred == fit::deferred_hca_arena(rank, layers.len())?, "ERNIE deferred HCA admission");
+        ensure!(*admitted == fit::deferred_hca_arena(rank, layers.len())?, "ERNIE deferred HCA admission");
         let device = stream.device;
         device.run(|| {
-            let arena = workspace_arena(device.library, admitted.deferred.clone(),
+            let arena = workspace_arena(device.library, admitted.clone(),
                 ArenaTag::drafter_workspace("ernie55_flash/verify-hca"))?;
             let upload = HostAllocation::new(device.library, fit::VERIFY_META_BYTES, Tag::staging("ernie55_flash/verify-hca"))?;
             let upload_fence = super::UploadFence::new(device)?;

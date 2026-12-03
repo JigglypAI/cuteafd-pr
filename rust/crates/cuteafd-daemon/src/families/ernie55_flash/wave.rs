@@ -148,9 +148,15 @@ pub(super) unsafe fn one<'a>(weights: &mut DraftWeights<'a>, target: &Forward<'_
         let (tokens, anchors, wave) = weights.io.upload(&packed, weights.stages.b("wave")?, phase, stream)?;
         let input = weights.stages.b("output_residual")?;
         graphs.draft_run(0, count, super::graphs::Section::DraftOne, false, || {
-            target.embed(tokens, input, rows, stream)?;
+            if weights.whole_outer {
+                super::forward::embed_table(weights.projections.tensor("model.embed_tokens.weight")?, 4096,
+                    tokens, input, rows, stream)?;
+            } else {
+                target.embed(tokens, input, rows, stream)?;
+            }
             let residual = stage::run_one(weights, ctx, wave, count, input, stream, abort)?;
-            proposal::propose_one(weights, target.weights, residual, anchors, count, stream)
+            let outer = if weights.whole_outer { &weights.projections } else { target.weights };
+            proposal::propose_one(weights, outer, residual, anchors, count, stream)
         })?;
         weights.io.collect(members, weights.proposal.ids, weights.proposal.confidence.context("ERNIE lead confidence")?, stream)
     })();
@@ -257,7 +263,7 @@ mod tests {
     fn ernie_wave_io_uploads_fences_and_collects_active_member_slices() -> Result<()> {
         use crate::shared::memory::device::Allocation;
         use cuteafd_ffi::ernie55_flash::draft_head::HeadShard;
-        use cuteafd_loader::families::ernie55_flash::fit::{DraftRank, deferred_hca_arena, draft_context_arena,
+        use cuteafd_loader::families::ernie55_flash::fit::{DraftRank, draft_context_arena,
             draft_ring_arena, draft_stage_arena, proposal_arena, wave_pinned};
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -267,12 +273,11 @@ mod tests {
         let cfg = ErnieConfig::from_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)?;
         let dummy = draft_context_arena(0, 128, 1)?;
-        let admitted = DraftRank {
+        let admitted = DraftRank { ranks: 1, whole_outer: false,
             tap_rows: 128, tap_slots: 1,
             context: dummy.clone(),
             rings: draft_ring_arena(0)?,
             stages: draft_stage_arena(&cfg, 0, 1)?,
-            deferred: deferred_hca_arena(0, cfg.hca_layers().len())?,
             write_descriptor_pinned: cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES,
             wave_pinned: wave_pinned(0),
             arena: dummy,

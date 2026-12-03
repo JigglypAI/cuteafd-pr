@@ -361,9 +361,10 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
         let target = super::projections::WeightPlan::target(cfg, checkpoint, rank, ranks)?;
         let mut names = BTreeSet::new();
         add_target(&manifest, &mut names, rank, ranks, request.stage_rows, context, request.formats.mla, &target)?;
-        if let Some(draft) = draft {
-            let plan = super::projections::WeightPlan::draft(cfg, checkpoint, rank, ranks, draft)?;
-            add_draft(&manifest, &mut names, ranks, &plan)?;
+        if let Some(draft) = draft.filter(|_| rank < request.draft_world()) {
+            let world = request.draft_world();
+            let plan = super::projections::WeightPlan::draft_with_outer(cfg, checkpoint, rank, world, draft, ranks == 2 && world == 1)?;
+            add_draft(&manifest, &mut names, world, &plan)?;
         }
         // Scratch is already priced by exact target/draft workspace owners.
         // ProgramSet provides only the shared estimated module residency here.

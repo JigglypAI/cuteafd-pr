@@ -806,6 +806,7 @@
       "maximum": 8,
       "basis": "lower_bound",
       "worlds": [1, 2, 3, 4, 5, 6, 7, 8],
+      "serving_world_floor": 8,
       "checkpoints": [
         {
           "model": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
@@ -813,7 +814,7 @@
           "routed_expert_bytes": 135820210176
         }
       ],
-      "provenance_note": "Target-only published index and headers: 42 layers (1..42) x 512 experts x three 2048x2048 K4 MUL1 projections; 64,512 MUL1 markers, no MCG. TP1 export coverage is not a Spark-only fit claim.",
+      "provenance_note": "Target-only published index and headers: 42 layers (1..42) x 512 experts x three 2048x2048 K4 MUL1 projections; 64,512 MUL1 markers, no MCG. TP1 export coverage is not a Spark-only fit claim. The operator explicitly enables all packaged worlds for ERNIE serving; the floor bounds count policy only, not per-rank memory admission.",
       "native_layout": {
         "unit_columns": 128,
         "storage_alignment": 1,

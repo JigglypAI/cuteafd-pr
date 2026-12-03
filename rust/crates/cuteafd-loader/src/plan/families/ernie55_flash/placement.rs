@@ -29,6 +29,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     // Target MLA uses the shared launch selector. E4's bundled ring is FP8 only.
     let formats = KvFormats { mla: opts.mla_kv, ..KvFormats::DEFAULT };
     let drafter = opts.native_mtp_layers > 0;
+    report.tp2_dflash = Some(drafter && opts.rtx_bytes.len() == 2 && opts.tp2_dflash);
     let limits = fit::serving_prefill_limits(drafter, ranks);
     let prefill = match crate::plan::layout::resolve_prefill(input, report, opts, ranks, limits) {
         Ok(prefill) => prefill,
@@ -43,13 +44,13 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     let mut solved = match fit::solve(&model.cfg, input, &model.experts, &request, opts.workspace_manifest.as_deref()) {
         Ok(solved) => solved,
         Err(error) => return refused(report, format!("ERNIE 5.5 Flash placement refused: {error}"),
-            "Supported serving layouts are 2 RTX with 0 Sparks or 1 RTX with 2 Sparks. A compact core view frees GPU memory."),
+            "Supported serving layouts are 2 RTX with 0–8 Sparks or 1 RTX with 1–8 Sparks. A compact core view frees GPU memory."),
     };
     // Retain the useful CPU projection; explicitly refuse deployment on
     // any topology without an executor, even if its projected bytes fit.
     if !fit::serving_topology(opts.rtx_bytes.len(), ranks) {
         let message = format!("ERNIE {} RTX + {ranks} Sparks is projection-only (no serving executor)", opts.rtx_bytes.len());
-        report.refuse_placement(message.clone(), "Use 1 RTX + 2 Sparks or 2 RTX + 0 Sparks.");
+        report.refuse_placement(message.clone(), "Use 1 RTX + 1–8 Sparks or 2 RTX + 0–8 Sparks.");
         solved.notes.push(message);
     }
     report.bytes_by_owner.insert("routed expert weights".into(), model.experts.target_bytes());
@@ -63,8 +64,10 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
     }
     for (rank, draft) in solved.draft_ranks.iter().enumerate() {
         report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.draft.write_descriptors"), draft.write_descriptor_pinned as u64);
-        report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.draft.hca_accept"), fit::VERIFY_META_BYTES as u64);
         report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.draft.proposal_wave"), draft.wave_pinned as u64);
+    }
+    for rank in 0..solved.deferred_ranks.len() {
+        report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.draft.hca_accept"), fit::VERIFY_META_BYTES as u64);
     }
     for owner in solved.selector.iter().filter(|owner|
         owner.location == crate::placement::planner::Location::PINNED) {

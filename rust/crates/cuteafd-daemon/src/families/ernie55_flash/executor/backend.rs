@@ -535,8 +535,8 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     fn restore_draft(&self, p: &Placement, frontier: usize, _: &[u32], state: &mut DraftRequest) -> Result<()> {
         ensure!(p.len == frontier && !p.pending, "ERNIE restore draft frontier");
         let pair = self.target.borrow();
-        for rank in pair.ranks() {
-            let lane = rank.draft.as_ref().context("ERNIE target-only rank lacks a draft restore")?;
+        ensure!(!self.fit.draft_ranks.is_empty(), "ERNIE target-only draft restore");
+        for lane in pair.ranks().iter().filter_map(|rank| rank.draft.as_ref()) {
             ensure!(lane.context.try_borrow()?.frontier(p.slot)?.unwrap_or(0) == u64::try_from(frontier)?, "ERNIE restored ring frontier");
         }
         state.advanced(frontier,None);
@@ -549,8 +549,8 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
     fn prefill_draft(&self, p: &Placement, start: usize, chunk: &[u32], next: Option<u32>, state: &mut DraftRequest) -> Result<()> {
         ensure!(start.checked_add(chunk.len()) == Some(p.len) && !p.pending, "ERNIE provisional draft prefill");
         let pair = self.target.borrow();
-        for rank in pair.ranks() {
-            let lane = rank.draft.as_ref().context("ERNIE target-only rank lacks a drafter")?;
+        ensure!(!self.fit.draft_ranks.is_empty(), "ERNIE target-only draft prefill");
+        for lane in pair.ranks().iter().filter_map(|rank| rank.draft.as_ref()) {
             ensure!(lane.context.try_borrow()?.frontier(p.slot)? == Some(p.len as u64), "ERNIE target tap prefill frontier");
         }
         state.advanced(p.len, next);

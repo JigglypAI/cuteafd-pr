@@ -74,6 +74,7 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats
         gpu_bytes: budgets,
         spark_bytes: vec![],
         drafter: false,
+        draft_tp2: false,
         formats,
         pool: PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto,
@@ -300,6 +301,7 @@ fn resident_a00(view: CoreView, formats: KvFormats) -> Result<()> {
             &input,
             &request,
             [0, 1],
+            &[],
             &native,
             &manifest,
             |pair, fit| {
@@ -528,6 +530,7 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
             layout.host_cache_bytes = Some(0);
             layout.decode_graphs = false;
             layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
+            layout.tp2_dflash = drafter && rtx == 2;
             layout.concurrency = 16;
             layout.workspace_manifest = Some(manifest.clone());
             // Resolve the same prefix mark policy used by the shared scheduler.
@@ -615,6 +618,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         layout.host_cache_bytes = Some(0);
         layout.decode_graphs = true;
         layout.native_mtp_layers = cfg.dspark_stages();
+        layout.tp2_dflash = rtx == 2;
         layout.concurrency = 16;
         layout.context_tokens = 0;
         layout.pool_tokens = explicit_cap.map(|_| 2 << 20);
@@ -768,6 +772,7 @@ fn published_min_max_private_host_fit() -> Result<()> {
         layout.host_cache_bytes=Some(1<<30);
         layout.decode_graphs=false;
         layout.native_mtp_layers=cfg.dspark_stages();
+        layout.tp2_dflash=rtx==2;
         layout.concurrency=16;
         layout.context_tokens=0;
         layout.pool_tokens=Some(2<<20);

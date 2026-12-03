@@ -160,7 +160,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         self.pending = None;
         if self.speculative.take().is_some() {
             let lane = self.rank.draft.as_ref().context("ERNIE missing cancelled draft owner")?;
-            lane.deferred.try_borrow_mut()?.cancel()?;
+            self.rank.deferred.as_ref().context("ERNIE missing Spark deferred owner")?.try_borrow_mut()?.cancel()?;
             lane.context.try_borrow_mut()?.cancel_staging()?;
         }
         self.rank.stream.drain()
@@ -406,8 +406,8 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
                     let prev = prev_ffn.take();
                     if deferred {
                         let compress = {
-                            let lane = rank.draft.as_ref().context("ERNIE Spark deferred rank missing")?;
-                            lane.deferred.try_borrow_mut()?.advance_producer(
+                            let deferred = rank.deferred.as_ref().context("ERNIE Spark deferred rank missing")?;
+                            deferred.try_borrow_mut()?.advance_producer(
                                 hca_index,
                                 actual_rows,
                                 bucket_rows,
@@ -670,7 +670,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             let pass = super::super::request::SpecVerify::new(seq, self.rank.batch_limits(), pool)?;
             self.rank.draft_begin(0, pass.rows(), true)?;
             for wave in pass.waves()? {
-                self.rank.draft.as_ref().context("ERNIE missing Spark coordinator draft")?.deferred.try_borrow_mut()?
+                self.rank.deferred.as_ref().context("ERNIE missing Spark deferred owner")?.try_borrow_mut()?
                     .start_wave(wave.first,wave.input.tokens.len())?;
                 unsafe { self.unit_mode(&wave.input, ExpertV2SourceKind::Decode, Some(wave.first), &mut |_,_| Ok(()))?; }
             }
@@ -691,7 +691,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
             pass.accept(verified, |accepted, windows| {
                 let mut ctx = lane.context.try_borrow_mut()?;
                 let write = ctx.prepare(0, windows)?;
-                let mut buffer = lane.deferred.try_borrow_mut()?;
+                let mut buffer = self.rank.deferred.as_ref().context("ERNIE missing Spark deferred owner")?.try_borrow_mut()?;
                 unsafe { super::super::deferred::accept(&mut [(&mut buffer,&self.rank.forward,&self.rank.cache)], accepted, || self.healthy())?; }
                 write.publish()?;
                 self.healthy()

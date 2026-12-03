@@ -177,6 +177,7 @@ pub(crate) struct RankExecutor<'w, 'a> {
     graphs: super::graphs::TargetGraphs<'a>,
     stages: Vec<Stage>,
     draft: Option<dspark::DraftLane<'a>>,
+    deferred: Option<std::cell::RefCell<super::deferred::DeferredHca<'a>>>,
 }
 
 impl<'w, 'a> RankExecutor<'w, 'a> {
@@ -283,7 +284,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             head_rows,
             graphs,
             stream,
-            stages: stages(cfg), draft: None,
+            stages: stages(cfg), draft: None, deferred: None,
         })
     }
 
@@ -858,8 +859,7 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
         self.expect(Stage::Attention(layer))?;
         let rank = self.rank()?;
         if deferred {
-            let lane = self.owner.draft.as_ref().context("missing ERNIE deferred rank")?;
-            let mut buffer = lane.deferred.try_borrow_mut()?;
+            let mut buffer = self.owner.deferred.as_ref().context("ERNIE missing target deferred owner")?.try_borrow_mut()?;
             unsafe { forward::attention_with_commits(self.owner.cfg, layer, &self.input.get().batch, &[rank], None, Some(&mut [&mut buffer]))?; }
         } else {
             unsafe { forward::ordinary_attention(self.owner.cfg, layer, &self.input.get().batch, &[rank], None)?; }
@@ -1021,7 +1021,8 @@ pub(crate) struct PairExecutor<'w, 'a> {
     fence: [Event<'a>; 2],
     ledger: receive::Ledger,
     ranks: [RankExecutor<'w, 'a>; 2],
-    experts: [crate::shared::experts::rtx::exl3::Exl3Tp2<'a>; 2],
+    experts: Option<[crate::shared::experts::rtx::exl3::Exl3Tp2<'a>; 2]>,
+    remote: Option<pair_remote::PairRemote<'a>>,
     prefix: TargetPrefix<'a>,
     terminal: bool,
     pending: Option<PendingOrdinaryDecode>,
@@ -1031,7 +1032,8 @@ pub(crate) struct PairExecutor<'w, 'a> {
 impl<'w, 'a> PairExecutor<'w, 'a> {
     pub fn new(
         ranks: [RankExecutor<'w, 'a>; 2],
-        experts: [crate::shared::experts::rtx::exl3::Exl3Tp2<'a>; 2],
+        experts: Option<[crate::shared::experts::rtx::exl3::Exl3Tp2<'a>; 2]>,
+        remote: Option<pair_remote::PairRemote<'a>>,
         decode_rows: usize,
         admitted: PairTransportAdmission,
     ) -> Result<Self> {
@@ -1054,7 +1056,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             "ERNIE TP2 rank devices"
         );
         let required = PairTransportAdmission::new(
-            if a.draft.is_some() { a.rows.max(cuteafd_loader::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS) } else { a.rows },
+            if b.draft.is_some() { a.rows.max(cuteafd_loader::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS) } else { a.rows },
             decode_rows,
             cuteafd_loader::serving_capacity::peer_wait_diagnostics(),
         )?;
@@ -1063,10 +1065,16 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             "ERNIE TP2 transport admission differs from native receive inventory"
         );
         let caches = ranks.iter().map(|r| r.cache()).collect();
+        let cancellation = remote.as_ref().map(|remote| remote.cancellation());
         let prefix = match (&a.draft, &b.draft) {
-            (None,None) => TargetPrefix::new(caches)?,
+            (None,None) => match cancellation {
+                Some(cancellation) => TargetPrefix::with_spark(caches, cancellation)?,
+                None => TargetPrefix::new(caches)?,
+            },
+            (Some(a),None) if a.weights.whole_outer => TargetPrefix::with_draft(caches, a.view,
+                vec![a.context.clone()], cancellation)?,
             (Some(a),Some(b)) if a.view == b.view => TargetPrefix::with_draft(caches, a.view,
-                vec![a.context.clone(), b.context.clone()], None)?,
+                vec![a.context.clone(), b.context.clone()], cancellation)?,
             _ => anyhow::bail!("ERNIE pair draft ranks use different modes or core views"),
         };
         let exchange = PeerExchange::new_abortable_sized(
@@ -1116,6 +1124,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             ledger: receive::Ledger::new(),
             ranks,
             experts,
+            remote,
             prefix,
             terminal: false,
             pending: None, speculative: None,
@@ -1174,7 +1183,9 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
 
     fn require_live(&self) -> Result<()> {
         ensure!(!self.terminal, "ERNIE TP2 target is terminal");
-        self.exchange.require_live()
+        self.exchange.require_live()?;
+        if let Some(remote) = &self.remote { remote.healthy()?; }
+        Ok(())
     }
 
     fn terminate(&mut self) {
@@ -1182,11 +1193,17 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             return;
         }
         self.terminal = true;
+        let remote = std::cell::RefCell::new(self.remote.as_mut());
         let result = peer_split::terminal_sequence(
             &[&self.exchange],
-            || Ok(()),
             || {
-                self.prefix.drain_ranks()
+                if let Some(remote) = remote.borrow_mut().as_deref_mut() { remote.quiesce()?; }
+                Ok(())
+            },
+            || {
+                self.prefix.drain_ranks()?;
+                if let Some(remote) = remote.borrow_mut().as_deref_mut() { remote.release()?; }
+                Ok(())
             },
         );
         if result.is_err() {
@@ -1219,7 +1236,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         };
         submission.owner.require_live()?;
         // SAFETY: method's initialized cache and expert ownership contract.
-        let logits = if submission.owner.ranks[0].graphs.active()
+        let logits = if submission.owner.remote.is_none() && submission.owner.ranks[0].graphs.active()
             && contiguous_head_rows(&input.heads, input.tokens.len())
         {
             unsafe { submission.owner.execute_resident_graphed(0, input, false)? }
@@ -1284,9 +1301,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         self.pending = None;
         if self.speculative.take().is_some() {
             for rank in &self.ranks {
-                let lane = rank.draft.as_ref().context("missing ERNIE cancelled draft rank")?;
-                lane.deferred.try_borrow_mut()?.cancel()?;
-                lane.context.try_borrow_mut()?.cancel_staging()?;
+                rank.deferred.as_ref().context("missing ERNIE cancelled rollback rank")?.try_borrow_mut()?.cancel()?;
+                if let Some(lane) = &rank.draft { lane.context.try_borrow_mut()?.cancel_staging()?; }
             }
         }
         self.prefix.drain_ranks()
@@ -1295,20 +1311,22 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     fn check_resident_experts(&self) -> Result<()> {
         use crate::shared::experts::rtx::{PartialDtype, RtxExpertLayer, RtxShard};
         let cfg = self.ranks[0].cfg;
-        for rank in 0..2 {
-            let expert = &self.experts[rank];
-            ensure!(
-                expert.device() == self.ranks[rank].stream.device.id
+        if let Some(remote) = &self.remote {
+            ensure!(remote.device() == self.ranks[0].stream.device.id,
+                "ERNIE pair Spark endpoint must live on the lead rank");
+        }
+        if let Some(experts) = &self.experts {
+            for (rank, expert) in experts.iter().enumerate() {
+                ensure!(expert.device() == self.ranks[rank].stream.device.id
                     && expert.shard() == (RtxShard::Tp2 { rank: rank as u8 })
-                    && expert.partial() == PartialDtype::F32
-                    && !expert.uses_fp8_input()
-                    && expert
-                        .layers()
-                        .iter()
-                        .copied()
-                        .eq(cfg.first_dense..cfg.layers),
-                "ERNIE TP2 requires every resident routed half"
-            );
+                    && expert.partial() == PartialDtype::F32 && !expert.uses_fp8_input()
+                    && experts[0].layers() == expert.layers(), "ERNIE balanced resident routed halves");
+            }
+        }
+        for layer in cfg.routed_layers() {
+            let resident = self.experts.as_ref().is_some_and(|experts| experts[0].layers().contains(&layer));
+            ensure!(resident != self.remote.as_ref().is_some_and(|remote| remote.contains(layer)),
+                "ERNIE pair routed layer {layer} requires exactly one producer");
         }
         Ok(())
     }
@@ -1427,6 +1445,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 };
                 {
                     let PairExecutor { ranks, experts, exchange, .. } = self;
+                    let experts = experts.as_mut().context("ERNIE missing resident graph experts")?;
                     let mut abort = || {
                         let _ = exchange.publish_abort();
                     };
@@ -1484,8 +1503,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 let prev = prev_ffn.take();
                 for r in 0..2 {
                     let compress = if deferred {
-                        let lane = self.ranks[r].draft.as_ref().context("ERNIE deferred rank owner")?;
-                        Some(lane.deferred.try_borrow_mut()?.advance_producer(
+                        let deferred = self.ranks[r].deferred.as_ref().context("ERNIE deferred rank owner")?;
+                        Some(deferred.try_borrow_mut()?.advance_producer(
                             hca_index,
                             actual_rows,
                             bucket_rows,
@@ -1562,6 +1581,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 self.fence_section()?;
                 {
                     let PairExecutor { ranks, experts, exchange, .. } = self;
+                    let experts = experts.as_mut().context("ERNIE missing resident graph experts")?;
                     let mut abort = || {
                         let _ = exchange.publish_abort();
                     };
@@ -1687,6 +1707,10 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         Ok(Some(logits))
     }
 
+    fn remote_layer(&self, layer: usize) -> bool {
+        self.remote.as_ref().is_some_and(|remote| remote.contains(layer))
+    }
+
     unsafe fn execute_inner(
         &mut self,
         input: &UnitInput,
@@ -1698,7 +1722,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             // both expert halves. The same pair stages serve packed prefill.
             unsafe {
                 self.attention_resident(0, input, layer)?;
-                self.ffn_resident(0, input.tokens.len(), layer)?;
+                self.ffn_unit(0, input, layer, cuteafd_transport::ExpertV2SourceKind::Decode)?;
                 if self.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
                     for rank in &self.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, 0, input.tokens.len())?; }
                 }
@@ -1756,8 +1780,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         let exchange = Some((&self.exchange, &self.meet, receive::ATTENTION_SLOTS));
         // The ordinary and deferred paths share the identical compute call.
         if deferred {
-            let mut a = self.ranks[0].draft.as_ref().context("ERNIE deferred lead owner")?.deferred.try_borrow_mut()?;
-            let mut b = self.ranks[1].draft.as_ref().context("ERNIE deferred peer owner")?.deferred.try_borrow_mut()?;
+            let mut a = self.ranks[0].deferred.as_ref().context("ERNIE deferred lead owner")?.try_borrow_mut()?;
+            let mut b = self.ranks[1].deferred.as_ref().context("ERNIE deferred peer owner")?.try_borrow_mut()?;
             unsafe { forward::attention_with_commits(cfg, layer, &input.batch, &ranks, exchange, Some(&mut [&mut a, &mut b]))?; }
         } else {
             unsafe { forward::ordinary_attention(cfg, layer, &input.batch, &ranks, exchange)?; }
@@ -1797,7 +1821,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                     layer,
                     rows,
                     &ranks,
-                    &mut self.experts,
+                    self.experts.as_mut().context("ERNIE missing resident routed halves")?,
                     &self.exchange,
                     &self.meet,
                     receive::ROUTED_SLOTS,
@@ -1806,6 +1830,58 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             }
         }
         Ok(())
+    }
+
+    /// Queue a remote FFN through the same target section and shared
+    /// Spark exchange. The unit's slot owns routing and shared output
+    /// until its ticket is landed by the shared prefill schedule.
+    unsafe fn send_remote(&mut self, slot: usize, input: &UnitInput, layer: usize,
+        kind: cuteafd_transport::ExpertV2SourceKind) -> Result<crate::shared::spark_waves::WaveTicket> {
+        self.enter(receive::Shape::REMOTE_ROUTE)?;
+        let rows = input.tokens.len();
+        let ranks = [self.ranks[0].rank_view(slot, true)?, self.ranks[1].rank_view(slot, true)?];
+        let [a, b] = &ranks;
+        let route = unsafe { a.route(layer, rows)? };
+        unsafe { b.route(layer, rows)?; }
+        let ticket = unsafe { self.remote.as_mut().context("ERNIE missing pair Spark link")?
+            .send(layer, input, route, &self.ranks[0].stream, kind)? };
+        unsafe {
+            forward::ordinary_pair_shared_ffn(layer, rows, &ranks, &self.exchange, &self.meet, receive::ROUTED_SLOTS[0])?;
+        }
+        Ok(ticket)
+    }
+
+    unsafe fn land_remote(&mut self, slot: usize, layer: usize, rows: usize,
+        ticket: crate::shared::spark_waves::WaveTicket) -> Result<()> {
+        self.enter(receive::Shape::REMOTE_LAND)?;
+        let ranks = [self.ranks[0].rank_view(slot, true)?, self.ranks[1].rank_view(slot, true)?];
+        let [a, b] = &ranks;
+        let (lead, peer) = (a.b("latent_sum")?, b.b("latent_sum")?);
+        let bytes = rows.checked_mul(2048 * 4).context("ERNIE pair Spark sum extent")?;
+        unsafe {
+            self.remote.as_mut().context("ERNIE missing pair Spark link")?
+                .land(ticket, lead, a.b("latent_partial")?, &self.ranks[0].stream)?;
+        }
+        // Broadcasting the full FP32 result byte-for-byte preserves the
+        // Spark rank summation order (even negative zero); no second add.
+        self.exchange.push(0, PairTransportAdmission::LATENT, lead.ptr, bytes)?;
+        self.exchange.wait(1, PairTransportAdmission::LATENT)?;
+        let src = Buffer { ptr: self.exchange.recv(1, PairTransportAdmission::LATENT)?,
+            bytes, device_id: self.ranks[1].stream.device.id, flags: 0 };
+        let stream = &self.ranks[1].stream;
+        stream.device.run(|| unsafe { stream.device.library.copy_d2d_async(peer, src, bytes, stream.raw) })?;
+        for r in &ranks { unsafe { r.land(layer, rows)?; } }
+        self.require_live()
+    }
+
+    unsafe fn ffn_unit(&mut self, slot: usize, input: &UnitInput, layer: usize,
+        kind: cuteafd_transport::ExpertV2SourceKind) -> Result<()> {
+        if self.remote_layer(layer) {
+            let ticket = unsafe { self.send_remote(slot, input, layer, kind)? };
+            unsafe { self.land_remote(slot, layer, input.tokens.len(), ticket) }
+        } else {
+            unsafe { self.ffn_resident(slot, input.tokens.len(), layer) }
+        }
     }
 
     fn finish_resident(&self, slot: usize, input: &UnitInput) -> Result<Option<DeviceLogits>> {
@@ -1901,6 +1977,7 @@ pub(super) fn contiguous_head_rows(
 mod dspark;
 mod pair_prefill;
 mod receive;
+mod pair_remote;
 pub(crate) mod spark;
 pub(crate) mod startup;
 pub(crate) mod backend;

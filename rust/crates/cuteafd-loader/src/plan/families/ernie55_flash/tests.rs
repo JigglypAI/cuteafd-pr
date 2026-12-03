@@ -221,7 +221,7 @@ fn installed_ernie55_one_rtx_one_to_eight_sparks_fit() {
         eprintln!("ernie55 1x RTX + {sparks} Sparks k8: pool {}, onboarded {:?}, {used:?}",
             layout.pool_tokens, report.onboard_layers);
         assert!(layout.pool_tokens >= 2 << 20);
-        assert_eq!(report.placement_supported, sparks == 2, "{sparks} Spark serving support");
+        assert!(report.placement_supported, "{sparks} Spark serving support");
         let ranks = layout.devices.iter().filter(|d| d.kind == DeviceKind::Spark).count();
         assert_eq!(ranks, sparks);
         let onboarded = report.onboard_layers.unwrap();
@@ -262,15 +262,45 @@ fn installed_ernie55_spark_only_experts_need_two_sparks() {
     // RTX_EXPERT_LAYERS=0: every routed layer on the Sparks (Spark-scaling cards).
     let zero = Some(crate::placement::OnboardSetting::Layers(0));
     let one = plan_view_onboard(CoreView::K8Compact, 1, 1, zero);
-    let layout = one.memory_layout.as_ref().unwrap();
-    assert!(layout.devices.iter().any(|d| d.kind == DeviceKind::Spark && d.used_bytes() > d.capacity_bytes),
-        "126.49 GiB of routed experts cannot fit one Spark");
+    assert!(!one.fits, "126.49 GiB of routed experts cannot fit one Spark");
+    assert!(one.hints.iter().any(|h| h.what.contains("Spark rank 0 exceeds")), "{:?}", one.hints);
     for sparks in 2..=8 {
         let report = plan_view_onboard(CoreView::K8Compact, 1, sparks, zero);
         let used = device_fit(report.memory_layout.as_ref().unwrap());
         eprintln!("ernie55 1x RTX + {sparks} Sparks k8, RTX_EXPERT_LAYERS=0: {used:?}");
         assert_eq!(report.onboard_layers, Some(0));
     }
+}
+
+#[test]
+#[ignore = "reads installed selected checkpoint headers and the measured RTX expert package"]
+fn installed_ernie55_two_rtx_with_sparks_has_one_lead_link_and_balanced_local_halves() {
+    for sparks in [2, 4, 6, 8] {
+        for onboard in [0, 7] {
+            let report = plan_view_onboard(CoreView::K8Compact, 2, sparks,
+                Some(crate::placement::OnboardSetting::Layers(onboard)));
+            let layout = report.memory_layout.as_ref().unwrap();
+            assert!(report.fits && report.placement_supported, "{sparks} {onboard}: {:?}", report.hints);
+            device_fit(layout);
+            assert_eq!(report.onboard_layers, Some(onboard));
+            assert_eq!(report.spark_expert_layers(), (1+onboard as u32..43).collect::<Vec<_>>());
+            assert_eq!(report.spark_expert_world(), sparks);
+            let rtx: Vec<_> = layout.devices.iter().filter(|d| d.kind == DeviceKind::Rtx).collect();
+            assert!(rtx[0].items.iter().any(|item| item.group == "target SparkLink"));
+            assert!(!rtx[1].items.iter().any(|item| item.group == "target SparkLink"));
+            let bytes = |d: &cuteafd_core::memory_layout::DeviceLayout| d.items.iter()
+                .filter(|item| item.group.starts_with("routed experts (")).map(|item| item.bytes).sum::<u64>();
+            assert_eq!(bytes(rtx[0]), bytes(rtx[1]));
+            assert_eq!(bytes(rtx[0]) > 0, onboard > 0);
+        }
+    }
+    let resident = plan_view_onboard(CoreView::K8Compact, 2, 4,
+        Some(crate::placement::OnboardSetting::Layers(42)));
+    assert!(resident.fits && resident.placement_supported);
+    assert!(resident.spark_expert_layers().is_empty());
+    assert_eq!(resident.spark_expert_world(), 0);
+    assert!(resident.memory_layout.unwrap().devices.iter().all(|d| d.kind == DeviceKind::Rtx
+        && !d.items.iter().any(|item| item.group == "target SparkLink")));
 }
 
 /// The published manifest's original core minus the dSpark drafter: what fp8-compact converts.
@@ -388,7 +418,7 @@ fn installed_ernie55_onboarding_reserves_a_pinned_pool() {
 #[test]
 #[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_ernie55_refuses_unplanned_layouts() {
-    for (rtx, sparks, needle) in [(1, 0, "one RTX cannot hold"), (2, 2, "2 RTX + 2 Sparks")] {
+    for (rtx, sparks, needle) in [(1, 0, "one RTX cannot hold")] {
         let report = plan_view(CoreView::K8Compact, rtx, sparks);
         assert!(report.memory_layout.as_ref().unwrap().devices.is_empty());
         assert!(report.hints.iter().any(|h| h.what.contains(needle)), "{rtx}x{sparks}: {:?}", report.hints);
@@ -437,6 +467,7 @@ fn installed_ernie55_draft_arena_and_workspace_owners() -> Result<()> {
             let mut options = testing::SimCluster::rtx_pro(ranks, sparks).host_gib(256, 256).plan_options();
             let layout = options.layout.as_mut().unwrap();
             layout.native_mtp_layers = 3;
+            layout.tp2_dflash = ranks == 2;
             layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
             layout.host_cache_bytes = Some(0);
             layout.decode_graphs = false;
@@ -571,6 +602,7 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
             layout.host_cache_bytes = Some(0);
             layout.decode_graphs = false;
             layout.native_mtp_layers = cfg.dspark_stages();
+            layout.tp2_dflash = rtx == 2;
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks), PrefillOverrides::default()).unwrap();
             let mut request = fit::eager_request_from_layout(&cfg, view, layout, sparks, 64, prefill, KvFormats::DEFAULT).unwrap();
             let selected = active_programs(&cfg, &input, &request, Some(&manifest)).unwrap();
@@ -806,5 +838,45 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
             || report.memory_layout.as_ref().is_none_or(|layout| layout.devices.is_empty()),
             "{rtx}x{sparks} {rows}x{waves} was planned");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the installed ERNIE MC snapshot and native manifest, headers only"]
+fn installed_ernie55_whole_lead_dspark_has_full_outer_and_two_rollback_owners() -> anyhow::Result<()> {
+    use crate::families::ernie55_flash::{fit, KvFormats, projections::WeightPlan};
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    let input = PlanInput::open_view(&CheckpointView::select(&snapshot(), CoreView::K8Compact)?)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").unwrap());
+    let catalog = input.expert_catalog()?.exl3().unwrap();
+    let outer = WeightPlan::draft_with_outer(&cfg, input.checkpoint(), 0, 1, catalog, true)?;
+    let shared = WeightPlan::draft(&cfg, input.checkpoint(), 0, 1, catalog)?;
+    for name in ["model.embed_tokens.weight", "lm_head.weight"] {
+        assert_eq!(outer.tensors[name].bytes(), cfg.vocab * cfg.hidden * 2);
+        assert!(shared.tensors.get(name).is_none());
+        assert_eq!(outer.arena.view(name).unwrap().bytes(), cfg.vocab * cfg.hidden * 2);
+    }
+    let mut options = testing::SimCluster::rtx_pro(2, 4).host_gib(256, 256).plan_options();
+    let layout = options.layout.as_mut().unwrap();
+    layout.native_mtp_layers = cfg.dspark_stages();
+    layout.tp2_dflash = false;
+    layout.host_cache_bytes = Some(0);
+    layout.decode_graphs = false;
+    layout.onboard = Some(crate::placement::OnboardSetting::Layers(12));
+    layout.workspace_manifest = Some(manifest.clone());
+    let prefill = prefill_shape(4, fit::serving_prefill_limits(true, 4), PrefillOverrides::default())?;
+    let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+    let solved = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
+    assert_eq!(solved.draft_ranks.len(), 1);
+    assert!(solved.draft_ranks[0].whole_outer);
+    assert_eq!(solved.draft_ranks[0].arena, outer.arena);
+    assert_eq!(solved.deferred_ranks.len(), 2);
+    assert_eq!(solved.target_ranks[0].cache.kv.dspark_stages, 3);
+    assert_eq!(solved.target_ranks[1].cache.kv.dspark_stages, 0);
+    assert!(solved.devices[1].items.iter().any(|item| item.group == "deferred HCA verify"));
+    assert!(!solved.devices[1].items.iter().any(|item| item.category == cuteafd_core::memory_layout::Category::Drafter));
+    assert!(solved.devices.iter().all(|d| d.used_bytes() <= d.capacity_bytes));
     Ok(())
 }

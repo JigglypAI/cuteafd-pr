@@ -1554,7 +1554,7 @@ if [[ "$family" == qwen3_5 ]]; then
   backend=local
 fi
 if [[ "$family" == ernie55_flash ]]; then
-  [[ "$ranks" == 0 || "$ranks" == 2 ]] || release_die "ERNIE serves only 1 RTX + 2 Sparks or 2 RTX + 0 Sparks; select SPARK_COUNT=2 or EXPERT_BACKEND=local"
+  [[ "$ranks" =~ ^[0-8]$ ]] || release_die "ERNIE supports 0–8 Spark ranks"
   count_explicit=1
 fi
 coordinator_image="$(get COORDINATOR_DOCKER_INFERENCE)"
@@ -1894,7 +1894,7 @@ if [[ ( "$family" == hy4_flash || "$family" == hy4 ) && "$speculator" == dfly2 ]
   tp2_dflash_supported=1
 elif [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark ) && "$speculator" == dflash2 ]]; then
   tp2_dflash_supported=1
-elif [[ "$family" == glm5 && "$speculator" == dspark ]]; then
+elif [[ ( "$family" == glm5 || "$family" == ernie55_flash ) && "$speculator" == dspark ]]; then
   tp2_dflash_supported=1
 fi
 if [[ "$tp2_dflash_supported" == 1 && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 && "$split" != off ]]; then
@@ -1904,8 +1904,8 @@ fi
 tp2_dflash="$(get TP2_DFLASH "$tp2_dflash_default")"
 case "$tp2_dflash" in on|off) ;; auto) [[ "$family" == kimi_k3 && -z "$(get TP2_DFLASH)" ]] || release_die "TP2_DFLASH must be on or off" ;; *) release_die "TP2_DFLASH must be on or off" ;; esac
 [[ "$tp2_dflash" != on || ( "$tp2_dflash_supported" == 1 && ${#RELEASE_COORDINATOR_GPU_INDICES[@]} == 2 ) ]] ||
-  release_die "TP2_DFLASH requires GLM 5.3/MiMo/Kimi/GLM Flash/Muse with DFlash2, Mistral Large 4 with dSpark, or Hy4/Hy4-flash with DFly2 and two selected RTX GPUs"
-if [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark || "$family" == hy4_flash || "$family" == hy4 ) && "$tp2_dflash" != auto ]]; then
+  release_die "TP2_DFLASH requires GLM 5.3/MiMo/Kimi/GLM Flash/Muse with DFlash2, Mistral Large 4/ERNIE with dSpark, or Hy4/Hy4-flash with DFly2 and two selected RTX GPUs"
+if [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash ) && "$tp2_dflash" != auto ]]; then
   # Forward false as well: an explicit off must survive future default changes.
   tp2_dflash_bool="$([[ "$tp2_dflash" == on ]] && echo true || echo false)"
   family_args+=(--tp2-dflash "$tp2_dflash_bool")
@@ -2435,8 +2435,8 @@ if [[ -n "$second" && "$split" != off ]]; then
   fi
 fi
 if [[ "$family" == ernie55_flash ]]; then
-  [[ "$head_split:$ranks" == 0:2 || "$head_split:$ranks" == 1:0 ]] ||
-    release_die "ERNIE serves only 1 RTX + 2 Sparks or 2 RTX + 0 Sparks"
+  [[ ( "$head_split" == 0 && "$ranks" -ge 1 && "$ranks" -le 8 ) || "$head_split" == 1 ]] ||
+    release_die "ERNIE requires 1 RTX + 1–8 Sparks or 2 RTX + 0–8 Sparks"
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "ERNIE supports one decode lane"
 fi
 [[ "$tp2_dflash" != on || "$head_split" == 1 ]] ||
@@ -2722,7 +2722,7 @@ audio_encoder_hash=""
     plan_cap="$(python3 -c 'import sys;f,t,b=map(int,sys.argv[1:]);print(max(1,b-(t-f)*2**20))' "$free_mib" "$total_mib" "$profile_cap")"
   fi
   plan_draft_args=(--draft-context-window "$draft_context_window" --concurrency "$effective_concurrency" --mapped-scale-preload-gib "$(get MAPPED_SCALE_PRELOAD_GIB 0)")
-  if [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark || "$family" == hy4_flash || "$family" == hy4 ) && "$tp2_dflash" != auto ]]; then
+  if [[ ( "$family" == glm5 || "$family" == mimo_v2 || "$family" == kimi_k3 || "$family" == glm5_flash || "$family" == muse_spark || "$family" == hy4_flash || "$family" == hy4 || "$family" == ernie55_flash ) && "$tp2_dflash" != auto ]]; then
     plan_draft_args+=(--tp2-dflash "$tp2_dflash_bool")
   fi
   [[ -z "$decode_lanes" ]] || plan_draft_args+=(--decode-lanes "$decode_lanes")

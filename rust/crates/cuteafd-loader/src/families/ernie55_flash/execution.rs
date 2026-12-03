@@ -66,7 +66,8 @@ impl TargetCacheGeometry {
         let first = ranks.first().context("ERNIE host geometry needs a coordinator")?;
         ensure!(matches!(ranks.len(), 1 | 2) && ranks.iter().all(|r|
             r.pages == first.pages && r.slots == first.slots && r.marks == first.marks
-            && r.kv.formats == first.kv.formats && r.kv.dspark_stages == first.kv.dspark_stages),
+            && r.kv.formats == first.kv.formats
+            && (r.kv.dspark_stages == 0 || r.kv.dspark_stages == first.kv.dspark_stages)),
             "ERNIE host snapshot rank geometry differs");
         let sum = |bytes: fn(Self) -> u64| ranks.iter().try_fold(0u64, |n, &r|
             n.checked_add(bytes(r))).context("ERNIE host snapshot slab bytes overflow");
@@ -83,7 +84,13 @@ impl TargetCacheGeometry {
     /// of physical pool length. Runtime uses the same slab sum over real ranks.
     pub fn host_geometry(cfg: &Ernie55FlashConfig, ranks: usize, draft: bool, formats: KvFormats)
         -> Result<cuteafd_core::prefix::HostCacheGeometry> {
-        let owners = (0..ranks).map(|rank| Self::new(cfg, rank, ranks, 1, 1, 1, draft, formats))
+        Self::host_geometry_with_draft_world(cfg, ranks, if draft { ranks } else { 0 }, formats)
+    }
+
+    pub fn host_geometry_with_draft_world(cfg: &Ernie55FlashConfig, ranks: usize, draft_world: usize, formats: KvFormats)
+        -> Result<cuteafd_core::prefix::HostCacheGeometry> {
+        ensure!(draft_world <= ranks, "ERNIE draft host geometry");
+        let owners = (0..ranks).map(|rank| Self::new(cfg, rank, ranks, 1, 1, 1, rank < draft_world, formats))
             .collect::<Result<Vec<_>>>()?;
         Self::host_geometry_for_ranks(&owners)
     }
@@ -561,5 +568,17 @@ fn target_head_workspace_tracks_selected_rows_and_rank_ownership() -> Result<()>
     assert!(one.view("full").is_none());
     assert!(peer.view("transformed").is_none());
     assert!(peer.view("residual").is_none());
+    Ok(())
+}
+
+#[test]
+fn whole_lead_draft_has_one_ring_mark_with_both_target_marks() -> Result<()> {
+    let cfg = Ernie55FlashConfig::from_hf(&super::tests::published())?;
+    let whole = TargetCacheGeometry::host_geometry_with_draft_world(&cfg, 2, 1, KvFormats::DEFAULT)?;
+    let split = TargetCacheGeometry::host_geometry_with_draft_world(&cfg, 2, 2, KvFormats::DEFAULT)?;
+    assert_eq!(whole.page_bytes, split.page_bytes);
+    assert_eq!(whole.mark_bytes, split.mark_bytes);
+    assert_eq!(whole.draft_bytes * 2, split.draft_bytes);
+    assert!(whole.draft_bytes > 0);
     Ok(())
 }

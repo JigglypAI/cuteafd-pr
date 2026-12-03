@@ -224,8 +224,8 @@ pub(crate) fn admit(view: &CheckpointView, catalog: &OfficialV41Catalog,
     let spark = fit.spark.as_ref().context("ERNIE fit has no Spark workers")?;
     let working = &spark.working;
     let geometry = ExpertGeometry::ERNIE55_FLASH;
-    ensure!(catalog.routed_experts().geometry()? == geometry && fit.target_ranks.len() == 1
-        && !working.spark_layers.is_empty(), "ERNIE Spark target requires one coordinator and remote experts");
+    ensure!(catalog.routed_experts().geometry()? == geometry && matches!(fit.target_ranks.len(), 1 | 2)
+        && !working.spark_layers.is_empty(), "ERNIE Spark target requires one or two coordinators and remote experts");
     ensure!(fit.devices.iter().all(|device| device.used_bytes() <= device.capacity_bytes),
         "ERNIE Spark placement exceeds a device budget");
     let world = crate::shared::spark_topology::world(working.spark_ranks)?;

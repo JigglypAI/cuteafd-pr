@@ -158,10 +158,10 @@ fn active_input<'a>(slots: &'a [Option<ActiveInput>], unit: &Unit) -> Result<&'a
 }
 
 impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
-    type Ticket = std::convert::Infallible;
+    type Ticket = crate::shared::spark_waves::WaveTicket;
 
-    fn route(&self, _: usize) -> FfnRoute {
-        FfnRoute::Local
+    fn route(&self, layer: usize) -> FfnRoute {
+        if self.pair.remote_layer(layer) { FfnRoute::Spark } else { FfnRoute::Local }
     }
 
     fn begin_unit(&mut self, unit: &Unit) -> Result<()> {
@@ -200,12 +200,22 @@ impl PrefillHooks for PairPrefill<'_, '_, '_, '_> {
         Ok(())
     }
 
-    fn send_experts(&mut self, _: usize, _: &Unit) -> Result<Self::Ticket> {
-        anyhow::bail!("ERNIE resident pair has no Spark route")
+    fn send_experts(&mut self, layer: usize, unit: &Unit) -> Result<Self::Ticket> {
+        let input = active_input(&self.slots, unit)?;
+        // SAFETY: the shared schedule retains the paired ordinary slots
+        // and every consumer until land, or pair terminal cleanup.
+        unsafe { self.pair.send_remote(unit.slot, input, layer, cuteafd_transport::ExpertV2SourceKind::Prefill) }
     }
 
-    fn land_experts(&mut self, _: usize, _: &Unit, ticket: Self::Ticket) -> Result<()> {
-        match ticket {}
+    fn land_experts(&mut self, layer: usize, unit: &Unit, ticket: Self::Ticket) -> Result<()> {
+        let rows = active_input(&self.slots, unit)?.tokens.len();
+        unsafe {
+            self.pair.land_remote(unit.slot, layer, rows, ticket)?;
+            if self.pair.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
+                for rank in &self.pair.ranks { rank.tap_residual(unit.slot, layer, rank.slot(unit.slot)?.buffer("residual")?, 0, rows)?; }
+            }
+        }
+        Ok(())
     }
 
     fn end_unit(&mut self, unit: &Unit) -> Result<()> {

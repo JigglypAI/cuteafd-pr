@@ -1173,8 +1173,8 @@ fn tp2_dspark_experts(args: &PlanArgs, family: &str,
 fn tp2_dflash(args: &PlanArgs, family: &str,
     cfg: &std::collections::BTreeMap<String, String>) -> Result<bool> {
     // Spark-range plans price both GPU counts; its one-GPU column clears TP2.
-    let split = args.rtx == 2 || (matches!(family, "glm5" | "glm5_flash" | "mistral_large4") && args.spark_range);
-    let applicable = if family == "mistral_large4" {
+    let split = args.rtx == 2 || (matches!(family, "glm5" | "glm5_flash" | "mistral_large4" | "ernie55_flash") && args.spark_range);
+    let applicable = if matches!(family, "mistral_large4" | "ernie55_flash") {
         args.layout && split && args.speculator == "dspark"
     } else {
         let draft_compatible = if matches!(family, "hy4" | "hy4_flash") {
@@ -1200,7 +1200,7 @@ fn tp2_dflash(args: &PlanArgs, family: &str,
         }
     } else { args.tp2_dflash.unwrap_or(configured) };
     anyhow::ensure!(!enabled || applicable,
-        "TP2_DFLASH requires GLM 5.3/MiMo/Kimi/GLM Flash/Muse with DFlash2, Mistral Large 4 with dSpark, or Hy4/Hy4-flash with DFly2, --layout, and --rtx 2");
+        "TP2_DFLASH requires GLM 5.3/MiMo/Kimi/GLM Flash/Muse with DFlash2, Mistral Large 4/ERNIE with dSpark, or Hy4/Hy4-flash with DFly2, --layout, and --rtx 2");
     anyhow::ensure!(!enabled || !matches!(family, "glm5" | "glm5_flash" | "mistral_large4") || args.drafter_gib == 0.0,
         "TP2 DFlash requires checkpoint-derived physical owners; --drafter-gib forces whole placement");
     Ok(enabled)

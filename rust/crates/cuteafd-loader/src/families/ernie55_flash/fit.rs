@@ -265,6 +265,9 @@ pub fn proposal_arena(rank: usize, ranks: usize) -> Result<crate::serving_capaci
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftRank {
+    pub ranks: usize,
+    /// The lead owns a full outer embedding and head for a whole draft on a split target.
+    pub whole_outer: bool,
     pub arena: crate::serving_capacity::WeightArenaLayout,
     /// Target tap rows staged per intake unit (`draft_tap_rows`).
     pub tap_rows: usize,
@@ -278,7 +281,6 @@ pub struct DraftRank {
     pub stages: crate::serving_capacity::WeightArenaLayout,
     pub write_descriptor_pinned: usize,
     pub wave_pinned: usize,
-    pub deferred: crate::serving_capacity::WeightArenaLayout,
 }
 
 /// A layout request.
@@ -289,6 +291,7 @@ pub struct FitRequest {
     /// Allocation ceiling of each Spark rank (0 or 1..=8 ranks).
     pub spark_bytes: Vec<u64>,
     pub drafter: bool,
+    pub draft_tp2: bool,
     pub formats: KvFormats,
     /// Context and operator pool inputs (`POOL_TOKENS`, `KV_*_TOKENS`); the
     /// solver supplies each GPU's memory to the shared pool policy.
@@ -359,10 +362,10 @@ pub fn serving_prefill_limits(drafter: bool, sparks: usize) -> crate::serving_ca
     }
 }
 
-/// Only these two deployment shapes have a serving adapter; the wider
-/// family solver may still be used internally for projections.
+/// Target executor support, independent of whether a particular checkpoint
+/// and physical per-rank budget can fit.
 pub fn serving_topology(gpus: usize, sparks: usize) -> bool {
-    matches!((gpus, sparks), (1, 2) | (2, 0))
+    matches!((gpus, sparks), (1, 1..=MAX_SPARKS) | (2, 0..=MAX_SPARKS))
 }
 
 
@@ -380,6 +383,10 @@ pub struct EagerServing {
 }
 
 impl FitRequest {
+    pub fn draft_world(&self) -> usize {
+        if !self.drafter { 0 } else if self.draft_tp2 { 2 } else { 1 }
+    }
+
     pub fn for_eager_serving(mut self, cfg: &Ernie55FlashConfig, view: CoreView, options: EagerServing) -> Result<Self> {
         ensure!(options.decode_graphs == !self.graph_reserve.is_empty(),
             "ERNIE graphs require an admitted GPU_GRAPH_RESERVE for every rank");
@@ -389,11 +396,11 @@ impl FitRequest {
         ensure!(options.device_sampling, "ERNIE serving requires device token selection");
         let gpus = self.gpu_bytes.len();
         let sparks = self.spark_bytes.len();
+        ensure!(!self.draft_tp2 || (self.drafter && gpus == 2), "ERNIE split dSpark requires two target ranks");
         ensure!(matches!(gpus, 1 | 2) && sparks <= MAX_SPARKS,
             "ERNIE needs one or two coordinator RTX and at most {MAX_SPARKS} Sparks");
-        ensure!(gpus != 2 || sparks == 0, "2 RTX + {sparks} Sparks has no ERNIE TP2-coordinator Spark executor plan");
         ensure!(gpus != 1 || sparks > 0, "one RTX cannot hold all ERNIE routed experts; add Spark ranks or a second RTX");
-        ensure!(gpus != 2 || !matches!(self.onboard, Onboard::Layers(n) if n != cfg.routed_layers().len()),
+        ensure!(sparks != 0 || !matches!(self.onboard, Onboard::Layers(n) if n != cfg.routed_layers().len()),
             "ERNIE TP2 requires all {} routed layers on RTX", cfg.routed_layers().len());
         ensure!(self.decode_rows > 0 && self.decode_rows <= 64, "ERNIE decode row capacity");
         ensure!(options.concurrency > 0 && options.concurrency <= SLOT_CAPACITY
@@ -432,7 +439,7 @@ impl FitRequest {
     pub(crate) fn graph_layout(&self, cfg: &Ernie55FlashConfig, view: CoreView)
         -> Option<crate::serving_capacity::ernie55_graphs::ErnieGraphLayout> {
         if view != CoreView::K8Compact || self.formats != KvFormats::DEFAULT
-            || !self.drafter || self.decode_rows != 64
+            || !self.drafter || (self.gpu_bytes.len() == 2 && !self.draft_tp2) || self.decode_rows != 64
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
             return None;
         }
@@ -543,6 +550,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         gpu_bytes: opts.rtx_bytes.clone(),
         spark_bytes: (0..ranks).map(|rank| opts.spark_capacity(rank)).collect(),
         drafter: opts.native_mtp_layers > 0,
+        draft_tp2: opts.native_mtp_layers > 0 && opts.rtx_bytes.len() == 2 && opts.tp2_dflash,
         formats,
         pool,
         onboard: opts.resolve_onboard(routed).unwrap_or(Onboard::Auto),
@@ -569,8 +577,8 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
     })?;
     if request.host_cache_enabled {
         if let Some(bytes) = opts.host_cache_bytes {
-            let geometry = super::execution::TargetCacheGeometry::host_geometry(
-                cfg, request.gpu_bytes.len(), request.drafter, request.formats)?;
+            let geometry = super::execution::TargetCacheGeometry::host_geometry_with_draft_world(
+                cfg, request.gpu_bytes.len(), request.draft_world(), request.formats)?;
             super::execution::TargetCacheGeometry::validate_host_quota(geometry, bytes, geometry.unit_rows)?;
         }
     }
@@ -635,6 +643,8 @@ pub struct Fit {
     pub programs: Vec<crate::placement::inventory::ProgramSet>,
     pub target_ranks: Vec<TargetRank>,
     pub draft_ranks: Vec<DraftRank>,
+    /// Target verify rollback scratch exists on all target ranks even for a whole lead draft.
+    pub deferred_ranks: Vec<crate::serving_capacity::WeightArenaLayout>,
     pub transport: Option<super::execution::PairTransportAdmission>,
     pub resident_experts: Vec<ResidentExpertRank>,
     pub devices: Vec<DeviceLayout>,
@@ -695,27 +705,35 @@ mod blas_admission_tests {
     }
 }
 
-/// Auto with one RTX + Sparks is sized for the requested pool, excluding
-/// the receive envelope until the remote topology is known. A fully
-/// resident TP1 target has no executor yet; refuse that topology instead of
-/// charging an unused link or advertising empty Spark devices.
-fn auto_spark_onboarded(available_after_pool: i128, workspace_bytes: u64, link_bytes: u64,
-    layer_bytes: impl Iterator<Item = u64>) -> Result<usize> {
-    let mut resident = available_after_pool - i128::from(workspace_bytes);
-    let mut remote = resident - i128::from(link_bytes);
+/// Fit complete routed layers against the target pool on every coordinator.
+/// The Spark endpoint lives on rank zero only. Retire it entirely when a
+/// TP2 layout can keep every layer; TP1 all-resident is not supported.
+fn auto_spark_onboarded(available_after_pool: &[i128], workspace_bytes: u64, link_bytes: u64,
+    layer_bytes: impl Iterator<Item = Vec<u64>>) -> Result<usize> {
+    let mut resident = available_after_pool.iter().map(|bytes| bytes - i128::from(workspace_bytes)).collect::<Vec<_>>();
+    let mut remote = resident.clone();
+    remote[0] -= i128::from(link_bytes);
     let mut count = 0;
+    let mut total = 0;
     for bytes in layer_bytes {
-        resident -= i128::from(bytes);
-        remote -= i128::from(bytes);
-        if remote >= 0 { count += 1; }
+        ensure!(bytes.len() == resident.len(), "ERNIE resident shard count");
+        for ((r, s), bytes) in resident.iter_mut().zip(&mut remote).zip(bytes) {
+            *r -= i128::from(bytes);
+            *s -= i128::from(bytes);
+        }
+        total += 1;
+        if remote.iter().all(|&bytes| bytes >= 0) { count += 1; }
     }
-    ensure!(resident < 0, "ERNIE one RTX all-resident target has no executor plan; use resident TP2");
+    if resident.iter().all(|&bytes| bytes >= 0) {
+        ensure!(resident.len() == 2, "ERNIE one RTX all-resident target has no executor plan; use resident TP2");
+        return Ok(total);
+    }
     Ok(count)
 }
 
-fn explicit_spark_onboarded(n: usize, routed: usize) -> Result<usize> {
+fn explicit_spark_onboarded(n: usize, routed: usize, gpus: usize) -> Result<usize> {
     ensure!(n <= routed, "RTX_EXPERT_LAYERS={n} exceeds the {routed} routed layers");
-    ensure!(n < routed, "ERNIE one RTX all-resident target has no executor plan; use resident TP2");
+    ensure!(n < routed || gpus == 2, "ERNIE one RTX all-resident target has no executor plan; use resident TP2");
     Ok(n)
 }
 
@@ -736,19 +754,27 @@ mod spark_link_admission_tests {
     #[test]
     fn auto_prices_link_only_for_supported_remote_layout() -> Result<()> {
         let layers = [100, 100, 200];
+        let regions = || layers.into_iter().map(|bytes| vec![bytes]);
         // Workspace 50, link 20, two layers fit with the real remote charge.
-        assert_eq!(auto_spark_onboarded(400, 50, 20, layers.into_iter())?, 2);
+        assert_eq!(auto_spark_onboarded(&[400], 50, 20, regions())?, 2);
         // No link-free all-resident fit, but the envelope displaces one layer.
-        assert_eq!(auto_spark_onboarded(260, 50, 20, layers.into_iter())?, 1);
-        assert_eq!(auto_spark_onboarded(100, 50, 20, layers.into_iter())?, 0);
+        assert_eq!(auto_spark_onboarded(&[260], 50, 20, regions())?, 1);
+        assert_eq!(auto_spark_onboarded(&[100], 50, 20, regions())?, 0);
         // At the link-free all-resident boundary do not return an unsupported
         // TP1 resident plan or force an artificial Spark layer to keep the link.
-        assert!(auto_spark_onboarded(450, 50, 20, layers.into_iter()).is_err());
-        assert!(auto_spark_onboarded(470, 50, 20, layers.into_iter()).is_err());
-        assert_eq!(explicit_spark_onboarded(0, 3)?, 0);
-        assert_eq!(explicit_spark_onboarded(2, 3)?, 2);
-        assert!(explicit_spark_onboarded(3, 3).is_err());
-        assert!(explicit_spark_onboarded(4, 3).is_err());
+        assert!(auto_spark_onboarded(&[450], 50, 20, regions()).is_err());
+        assert!(auto_spark_onboarded(&[470], 50, 20, regions()).is_err());
+        assert_eq!(explicit_spark_onboarded(0, 3, 1)?, 0);
+        assert_eq!(explicit_spark_onboarded(2, 3, 1)?, 2);
+        assert!(explicit_spark_onboarded(3, 3, 1).is_err());
+        assert!(explicit_spark_onboarded(4, 3, 1).is_err());
+        assert_eq!(explicit_spark_onboarded(3, 3, 2)?, 3);
+        // Balance both physical owners; GPU0 owns the link but GPU1 may
+        // have the smaller post-pool capacity. All-resident retires link.
+        let pair = || [vec![100, 100], vec![100, 100], vec![200, 200]].into_iter();
+        assert_eq!(auto_spark_onboarded(&[470, 260], 50, 20, pair())?, 2);
+        assert_eq!(auto_spark_onboarded(&[260, 470], 50, 20, pair())?, 1);
+        assert_eq!(auto_spark_onboarded(&[450, 450], 50, 20, pair())?, 3);
         Ok(())
     }
 
@@ -784,9 +810,6 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     let ranks = request.spark_bytes.len();
     ensure!(matches!(gpus, 1 | 2), "ERNIE 5.5 Flash needs one or two coordinator GPUs, not {gpus}");
     ensure!(ranks <= MAX_SPARKS, "ERNIE 5.5 Flash solver geometry supports at most {MAX_SPARKS} Spark ranks, not {ranks}");
-    ensure!(!(gpus == 2 && ranks > 0),
-        "ERNIE 5.5 Flash layouts are 2 RTX with every routed layer on the pair (0 Sparks) or 1 RTX + Sparks; \
-         2 RTX + {ranks} Sparks has no TP2-coordinator Spark executor plan yet");
     ensure!(gpus == 2 || ranks > 0,
         "one RTX cannot hold the {:.2} GiB of routed experts; add Spark ranks or a second RTX",
         experts.target_bytes() as f64 / GIB);
@@ -795,7 +818,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         for (&cap, &sample) in request.gpu_bytes.iter().zip(samples) { sample.owners(cap)?; }
     }
     let routed = cfg.routed_layers();
-    ensure!(gpus != 2 || !matches!(request.onboard, Onboard::Layers(n) if n != routed.len()),
+    ensure!(ranks != 0 || !matches!(request.onboard, Onboard::Layers(n) if n != routed.len()),
         "ERNIE TP2 requires all {} routed layers on RTX", routed.len());
     ensure!(routed.iter().all(|layer| experts.target.contains_key(layer)) && experts.target.len() == routed.len(),
         "checkpoint routed-expert layers {:?} differ from the configured routed layers {}..{}",
@@ -803,7 +826,13 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
 
     let weights = coordinator_weights(cfg, checkpoint, gpus, request.stage_rows)?;
     let programs = super::programs::active_programs(cfg, input, request, manifest)?.ranks;
-    let kv: Vec<KvAdmission> = (0..gpus).map(|gpu| KvAdmission::new(cfg, gpu, gpus, request.drafter, request.formats)).collect();
+    let draft_world = request.draft_world();
+    ensure!(draft_world <= gpus, "ERNIE dSpark rank count");
+    let whole_outer = gpus == 2 && draft_world == 1;
+    let kv: Vec<KvAdmission> = (0..gpus).map(|gpu| KvAdmission::new(cfg, gpu, gpus, gpu < draft_world, request.formats)).collect();
+    let deferred_ranks = if request.drafter {
+        (0..gpus).map(|rank| deferred_hca_arena(rank, cfg.hca_layers().len())).collect::<Result<Vec<_>>>()?
+    } else { Vec::new() };
     let mut devices = Vec::new();
     let mut target_ranks = Vec::with_capacity(gpus);
     let mut draft_ranks = Vec::new();
@@ -811,23 +840,23 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         let catalog = input.expert_catalog()?;
         let exl3 = catalog.exl3().context("ERNIE dSpark needs RTX-resident EXL3 experts")?;
         let expert_workspace = crate::placement::rtx_onboard::exl3_workspace(catalog, manifest,
-            DRAFT_EXPERT_ROWS as u64, gpus)?;
-        for rank in 0..gpus {
-            let plan = super::projections::WeightPlan::draft(cfg, checkpoint, rank, gpus, exl3)?;
+            DRAFT_EXPERT_ROWS as u64, draft_world)?;
+        for rank in 0..draft_world {
+            let plan = super::projections::WeightPlan::draft_with_outer(cfg, checkpoint, rank, draft_world, exl3, whole_outer)?;
             let tap_rows = draft_tap_rows(request.stage_rows)?;
             let tap_slots = usize::try_from(request.prefill_waves)?;
             let projection_scratch = plan.projection_scratch(tap_rows)?
                 .map(|scratch| scratch.packed_bytes()).transpose()?.unwrap_or(0);
             let rings = draft_ring_arena(rank)?;
             ensure!(rings.bytes() as u64 == SLOT_CAPACITY * kv[rank].dspark_ring_bytes(), "ERNIE draft ring format differs from FP8 admission");
-            draft_ranks.push(DraftRank { tap_rows, tap_slots, context: draft_context_arena(rank, tap_rows, tap_slots)?, rings, stages: draft_stage_arena(cfg, rank, gpus)?,
-                deferred: deferred_hca_arena(rank, cfg.hca_layers().len())?,
-                write_descriptor_pinned: cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, wave_pinned: wave_pinned(rank), arena: plan.arena, projection_scratch, proposal: proposal_arena(rank, gpus)?,
+            draft_ranks.push(DraftRank { ranks: draft_world, whole_outer, tap_rows, tap_slots, context: draft_context_arena(rank, tap_rows, tap_slots)?, rings,
+                stages: draft_stage_arena(cfg, rank, draft_world)?,
+                write_descriptor_pinned: cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, wave_pinned: wave_pinned(rank), arena: plan.arena, projection_scratch, proposal: proposal_arena(rank, draft_world)?,
                 expert_workspace: expert_workspace.clone() });
         }
     }
     let transport = (gpus == 2).then(|| super::execution::PairTransportAdmission::new(
-        if request.drafter { request.stage_rows.max(DRAFT_EXPERT_ROWS) } else {request.stage_rows},
+        if request.draft_tp2 { request.stage_rows.max(DRAFT_EXPERT_ROWS) } else {request.stage_rows},
         request.decode_rows as usize, crate::serving_capacity::peer_wait_diagnostics())).transpose()?;
     use crate::placement::planner::{Lifetime, Location, serving::SelectorOwners};
     let selector = request.device_sampling.map(|device_sampling| SelectorOwners {
@@ -853,7 +882,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         let ordinary = (work.ordinary as u64).checked_mul(work.ordinary_slots as u64)
             .context("ERNIE ordinary slot extent overflow")?;
         let target_cache = super::execution::TargetCacheGeometry::new(cfg, gpu, gpus,
-            1, SLOT_CAPACITY as usize, request.prefix_mark_slots, request.drafter, request.formats)?;
+            1, SLOT_CAPACITY as usize, request.prefix_mark_slots, gpu < draft_world, request.formats)?;
         target_ranks.push(TargetRank {
             static_weights: usize::try_from(w.target.checked_add(w.embedding).context("ERNIE target arena extent")?)?,
             context, cache: target_cache, workspace: work,
@@ -882,7 +911,11 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
                 "shared selected-program code estimate; startup measures all retained modules",
                 programs[gpu].module_bytes(), Basis::Estimated));
         }
-        items.extend(coordinator_blas_items(u8::try_from(gpu)?, request.drafter)?);
+        items.extend(coordinator_blas_items(u8::try_from(gpu)?, gpu < draft_world)?);
+        if let Some(deferred) = deferred_ranks.get(gpu) {
+            items.push(Item::new(Category::Workspace, "deferred HCA verify", "per-layer BF16 KV/gate and accepted metadata",
+                deferred.bytes() as u64, Basis::Exact));
+        }
         if let Some(draft) = draft_ranks.get(gpu) {
             items.push(Item::new(Category::Drafter, "dSpark weight arena", "packed dense and K4 expert stages",
                 draft.arena.bytes() as u64, Basis::Exact));
@@ -890,8 +923,6 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
                 items.push(Item::new(Category::Drafter, "dSpark prefix marks", "three physical rings and cursor image",
                     target_cache.marks as u64 * target_cache.draft_mark_bytes(), Basis::Exact));
             }
-            items.push(Item::new(Category::Workspace, "deferred HCA verify", "per-layer BF16 KV/gate and accepted metadata",
-                draft.deferred.bytes() as u64, Basis::Exact));
             items.push(Item::new(Category::Drafter, "dSpark stage workspace", "rank-local HCA, mHC, latent MoE",
                 draft.stages.bytes() as u64, Basis::Exact));
             items.push(Item::new(Category::Drafter, "dSpark tap and KV staging", "three target taps per unit slot and three private stage windows",
@@ -950,27 +981,29 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     // At this point fixed contains no SparkLink owner.
     let sized = policy(memory(&fixed))?;
     let target = sized.requested().unwrap_or(sized.target());
-    // Resident TP2 always onboards every routed layer. Auto selection in
-    // the other arm is exclusively for the mandatory single RTX + Sparks.
     let onboarded = if let Some(spark) = &mut spark {
         let link = spark.link()?;
         let link_bytes = *link.envelope().get(&Location::coordinator(0))
             .context("missing ERNIE SparkLink coordinator envelope")?;
         let count = match request.onboard {
-            Onboard::Layers(n) => explicit_spark_onboarded(n, routed.len())?,
-            Onboard::Auto => auto_spark_onboarded(free(0, fixed[0] + kv[0].pool_bytes(target)),
-                workspace_bytes, link_bytes, resident.iter().map(|bytes| bytes[0]))?,
+            Onboard::Layers(n) => explicit_spark_onboarded(n, routed.len(), gpus)?,
+            Onboard::Auto => {
+                let remaining = (0..gpus).map(|gpu| free(gpu, fixed[gpu] + kv[gpu].pool_bytes(target))).collect::<Vec<_>>();
+                auto_spark_onboarded(&remaining, workspace_bytes, link_bytes, resident.iter().cloned())?
+            }
         };
-        let (local, remote) = routed.split_at(count);
-        ensure!(!remote.is_empty(), "ERNIE Spark target requires remote routed layers");
-        spark.working.rtx_layers.extend_from_slice(local);
-        spark.working.spark_layers.extend_from_slice(remote);
-        // The supported remote layout owns exactly one endpoint envelope on rank 0.
-        fixed[0] = fixed[0].checked_add(link_bytes).context("ERNIE SparkLink fixed budget overflow")?;
-        devices[0].items.push(Item::new(Category::Transport, "target SparkLink", "probed receive candidates",
-            link_bytes, Basis::Formula));
+        if count != routed.len() {
+            // No remote layers means no SparkLink or worker ownership.
+            let (local, remote) = routed.split_at(count);
+            spark.working.rtx_layers.extend_from_slice(local);
+            spark.working.spark_layers.extend_from_slice(remote);
+            fixed[0] = fixed[0].checked_add(link_bytes).context("ERNIE SparkLink fixed budget overflow")?;
+            devices[0].items.push(Item::new(Category::Transport, "target SparkLink", "probed receive candidates",
+                link_bytes, Basis::Formula));
+        }
         count
     } else { routed.len() };
+    if onboarded == routed.len() { spark = None; }
     let mut resident_experts = Vec::new();
     if onboarded > 0 {
         for (gpu, device) in devices.iter_mut().enumerate() {
@@ -1070,7 +1103,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         &target_ranks.iter().map(|rank| rank.cache).collect::<Vec<_>>())?;
     let served_context = request.pool.context.served(pool_tokens);
     Ok(Fit { graph_reserve: request.graph_reserve.clone(), host_cache_enabled: request.host_cache_enabled, host_geometry, served_context, target_pinned,
-        spark, spark_pinned, selector, programs, target_ranks, draft_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
+        spark, spark_pinned, selector, programs, target_ranks, draft_ranks, deferred_ranks, transport, resident_experts, devices, pool_tokens, onboarded, notes })
 }
 
 #[test]
@@ -1162,12 +1195,12 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
     let cfg = Ernie55FlashConfig::from_hf(&crate::families::ernie55_flash::tests::published())?;
     let min = FitRequest {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
-        drafter: true, formats: KvFormats::DEFAULT,
+        drafter: true, draft_tp2: false, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, reserve: vec![], preweight: None, graph_reserve: vec![],
     };
-    let max = FitRequest { gpu_bytes: vec![100 << 30; 2], spark_bytes: vec![], ..min.clone() };
+    let max = FitRequest { gpu_bytes: vec![100 << 30; 2], spark_bytes: vec![], draft_tp2: true, ..min.clone() };
     let one = TargetCacheGeometry::budget_mark_bytes(&cfg, 1, true, KvFormats::DEFAULT);
     assert_eq!(TargetCacheGeometry::budget_mark_bytes(&cfg, 2, true, KvFormats::DEFAULT), one);
     assert_eq!(TargetCacheGeometry::total_mark_bytes(&cfg, 2, true, KvFormats::DEFAULT), 2 * one);
@@ -1194,7 +1227,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     let cfg = Ernie55FlashConfig::from_hf(&crate::families::ernie55_flash::tests::published())?;
     let request = FitRequest {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
-        drafter: true, formats: KvFormats::DEFAULT,
+        drafter: true, draft_tp2: false, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, reserve: vec![], preweight: None, graph_reserve: vec![],
@@ -1214,7 +1247,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     }
     for wrong in [
         FitRequest { spark_bytes: vec![], ..request.clone() },
-        FitRequest { gpu_bytes: vec![100 << 30; 2], ..request.clone() },
+        FitRequest { gpu_bytes: vec![100 << 30; 3], ..request.clone() },
         FitRequest { prefill_waves: 0, ..request.clone() },
         FitRequest { prefill_waves: 5, ..request.clone() },
         // Three 4096-row units exceed the shared live-slot reserve.
@@ -1249,7 +1282,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             resolve(Some("gpu0=67108864,gpu1=100663296"), rank, false, 0, 0))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut graph = FitRequest { gpu_bytes: vec![100 << 30; gpus], spark_bytes: vec![120 << 30; sparks],
-            graph_reserve: policies.clone(), onboard: Onboard::Layers(if gpus == 1 { 19 } else { 42 }),
+            graph_reserve: policies.clone(), onboard: Onboard::Layers(if gpus == 1 { 19 } else { 42 }), draft_tp2: gpus == 2,
             ..request.clone() };
         graph.pool.requested = Some(2 << 20);
         let result = graph.clone().for_eager_serving(&cfg, CoreView::Original, graph_opts)?;
@@ -1327,7 +1360,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         }
         for unmeasured in [
             FitRequest { decode_rows: 32, ..envelope.clone() },
-            FitRequest { drafter: false, ..envelope.clone() },
+            FitRequest { drafter: false, draft_tp2: false, ..envelope.clone() },
         ] {
             assert!(unmeasured.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
         }

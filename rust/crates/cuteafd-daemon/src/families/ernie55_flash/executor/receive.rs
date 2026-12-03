@@ -57,6 +57,10 @@ const ROUTED_OPS: &[Op] = &[
     Push(ROUTED_SLOTS[1]), Wait(ROUTED_SLOTS[1]), Read(ROUTED_SLOTS[1]),
 ];
 
+const REMOTE_ROUTE_OPS: &[Op] = &[Push(ROUTED_SLOTS[0]), Wait(ROUTED_SLOTS[0]), Read(ROUTED_SLOTS[0])];
+const REMOTE_LEAD_OPS: &[Op] = &[Push(ROUTED_SLOTS[1])];
+const REMOTE_PEER_OPS: &[Op] = &[Wait(ROUTED_SLOTS[1]), Read(ROUTED_SLOTS[1])];
+
 impl Shape {
     /// `begin_resident`: both ranks swap their embedding column halves.
     pub const BEGIN: Self = Self { ranks: [BEGIN_OPS; 2] };
@@ -66,6 +70,10 @@ impl Shape {
     pub const DENSE: Self = Self { ranks: [DENSE_OPS; 2] };
     /// `ordinary_resident_pair_ffn`: shared meet, then latent meet.
     pub const ROUTED: Self = Self { ranks: [ROUTED_OPS; 2] };
+
+    /// Remote routed FFN shared meet and separate full latent broadcast.
+    pub const REMOTE_ROUTE: Self = Self { ranks: [REMOTE_ROUTE_OPS; 2] };
+    pub const REMOTE_LAND: Self = Self { ranks: [REMOTE_LEAD_OPS, REMOTE_PEER_OPS] };
 
     /// `ordinary_attention` on an MLA layer: only the owner publishes its
     /// BF16 delta; the peer waits and its mHC post reads the plane in place.
@@ -297,7 +305,7 @@ mod tests {
     #[test]
     fn every_pair_section_shape_is_matched() -> Result<()> {
         let cfg = cfg()?;
-        for shape in [Shape::BEGIN, Shape::HCA, Shape::DENSE, Shape::ROUTED, Shape::mla(0)?, Shape::mla(1)?] {
+        for shape in [Shape::BEGIN, Shape::HCA, Shape::DENSE, Shape::ROUTED, Shape::REMOTE_ROUTE, Shape::REMOTE_LAND, Shape::mla(0)?, Shape::mla(1)?] {
             shape.validate()?;
         }
         assert!(Shape::mla(2).is_err());
@@ -364,6 +372,32 @@ mod tests {
             assert_eq!(hazards(&events), Vec::<String>::new(), "span {span} rows {rows} waves {waves}");
             assert!(fences <= 2 * units.len(), "span {span}: {fences} fences for {} units", units.len());
             assert!(fences < sections.len() / 10);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_pair_prefill_and_decode_receive_planes_are_ordered() -> Result<()> {
+        let cfg = cfg()?;
+        for resident in [0, 7, 19, 42] {
+            let routes = (0..cfg.layers).map(|layer| if layer <= resident {
+                FfnRoute::Local
+            } else { FfnRoute::Spark }).collect::<Vec<_>>();
+            for (span, rows, waves) in [(128, 128, 1), (8192, 2752, 3), (8192, 128, 4)] {
+                let units = sequence_units(span, rows, waves, cfg.layers)?;
+                let steps = prefill_schedule(&routes, &units, waves)?;
+                let sections = steps.iter().filter_map(|step| match *step {
+                    Step::Begin { .. } => Some(Ok(Some(Shape::BEGIN))),
+                    Step::Attention { layer, .. } => Some(attention(&cfg, layer).map(Some)),
+                    Step::Local { layer, .. } => Some(Ok(Some(ffn(&cfg, layer)))),
+                    Step::Send { .. } => Some(Ok(Some(Shape::REMOTE_ROUTE))),
+                    Step::Land { .. } => Some(Ok(Some(Shape::REMOTE_LAND))),
+                    _ => None,
+                }).collect::<Result<Vec<_>>>()?;
+                let mut ledger = Ledger::new();
+                let (events, _) = with_ledger(&mut ledger, sections)?;
+                assert!(hazards(&events).is_empty(), "resident {resident}, rows {rows}, waves {waves}");
+            }
         }
         Ok(())
     }
@@ -491,7 +525,7 @@ mod tests {
         graphed_step(&cfg, &mut events)?;
         assert_eq!(hazards(&events), Vec::<String>::new());
         // Whatever modeled section comes first after an unmodeled owner, it fences.
-        for shape in [Shape::BEGIN, Shape::HCA, Shape::DENSE, Shape::ROUTED, Shape::mla(0)?, Shape::mla(1)?] {
+        for shape in [Shape::BEGIN, Shape::HCA, Shape::DENSE, Shape::ROUTED, Shape::REMOTE_ROUTE, Shape::REMOTE_LAND, Shape::mla(0)?, Shape::mla(1)?] {
             let mut ledger = Ledger::new();
             ledger.enter(&Shape::BEGIN)?;
             ledger.forget();

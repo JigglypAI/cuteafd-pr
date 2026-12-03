@@ -125,7 +125,7 @@ servers. Greedy and sampled figures must be compared separately.
 ERNIE K8 compact core, FP8 MLA and drafter, bundled dSpark, 64 decode rows
 use the measured working-set census (`ernie55_graphs`), at any admitted prefill unit
 and wave count (graphs hold only decode and verify sections),
-for the two supported topologies: `1 RTX + 2 Sparks` (`84 MiB` live graph heap,
+for the two measured topologies: `1 RTX + 2 Sparks` (`84 MiB` live graph heap,
 `14 MiB` step growth, `4 MiB` capture growth -> soft `180 MiB`, hard `188 MiB`)
 and `2 RTX + 0 Sparks` (`138/136 MiB` live graph heap on ranks 0/1 across all
 bucketed target + dSpark shapes, `24 MiB` single-step capture burst -> soft
@@ -140,8 +140,8 @@ gate). Prefill, scoring, pre-layer H2D metadata uploads, token embeds,
 non-deferred `commit_hca`, `mla_select`, `tap`/`project`/`prepare`/`publish`,
 `WaveIo` staging/collect, TP2 `PeerExchange`/`F32Meet`/`Handoff`, and Spark
 exchange `send`/`land` stay eager outside capture. Donors start at soft cap.
-Unmeasured core views, KV formats, `--dspark false`, or non-default row
-capacities fall back to the shared `family × ranks` envelope (`188 MiB` on
+Unmeasured topologies, whole-lead dSpark, core views, KV formats,
+`--dspark false`, or non-default row capacities fall back to the shared `family × ranks` envelope (`188 MiB` on
 1 RTX, `282/280 MiB` on ranks 0/1 of 2 RTX) and still support `POOL_TOKENS=auto` and
 `RTX_EXPERT_LAYERS=auto`. `GPU_GRAPH_RESERVE` overrides the per-rank reserve; the
 launcher keeps `GPU_GRAPH_RESERVE_EXTRA` and `GPU_GRAPH_RESERVE_EXTRA_CAP`
@@ -149,9 +149,11 @@ unsupported for ERNIE (direct `CUTEAFD_GPU_GRAPH_RESERVE_EXTRA`/`_CAP` apply
 only in envelope fallback). `DECODE_GRAPHS=off` disables graphs with zero
 charge. Retained host (two device staging marks) charges the same reserve:
 decode and verify graphs capture no host offload, so graphs and retained
-host combine with automatic pool and expert layers.
+host combine with automatic pool and expert layers. Mixed TP2 + Spark
+target steps use the eager shared route/land path (the independent drafter
+can still capture); the resident-only TP2 graph path is not reused there.
 
-With Sparks (1 RTX + 2 Sparks) prefill runs the shared contract: three units
+With Sparks (1–8 Sparks, one or two RTX) prefill runs the shared contract: three units
 cut from the reserve (`PREFILL_ROWS` 2752, `PREFILL_WAVES` 3), with or without
 dSpark; each wave holds an ordinary unit slot, a Spark return slot and a dSpark
 tap slot, all charged by the planner. `PREFILL_WAVES` 1-4 and `PREFILL_ROWS`
@@ -596,11 +598,14 @@ compact views. `kv_b_proj`, embeddings, `lm_head`, routers, indexers, mHC, VHA U
 and every vector stay native BF16/F32 in all four views. Routed experts are EXL3 K4
 MUL1 (`ernie55f`, 2048 latent x 2048 intermediate, top-10 of 512, SiTU 4/25).
 
-Serving layouts: 2 RTX with every routed layer TP2-split (0 Sparks), or
-1 RTX + 2 Sparks with whole RTX-onboarded layers and TP2 remote expert slices.
-`RTX_EXPERT_LAYERS=auto` onboards after the 2M KV pool target; a TP2
-explicit count must keep all 42 routed layers. Other solver projections
-are non-executable, regardless of exported Spark worlds or memory fit.
+Serving layouts: 1 RTX + 1–8 Sparks (whole RTX-onboarded layers) or 2 RTX
++ 0–8 Sparks (balanced TP2 RTX-onboarded layers). Remote expert slices use
+the selected Spark world; only rank 0 opens the Spark endpoint in TP2, then
+broadcasts the complete FP32 sum to rank 1. `RTX_EXPERT_LAYERS=auto` onboards
+after the 2M KV pool target. Spark-free TP2 keeps all 42 routed layers and
+does not allocate a Spark endpoint. Each physical rank must fit its own
+admitted shard; non-fitting configurations refuse admission. New layouts
+are not measured card results.
 `ATTENTION_PLACEMENT=auto|layers`: on a pair the six MLA-DSA layers are owned per
 GPU (records and indexer keys, three each) while HCA splits heads and keeps its
 compressed pool, SWA-128 rings and compressor pending planes replicated;
@@ -608,6 +613,12 @@ compressed pool, SWA-128 rings and compressor pending planes replicated;
 
 Prefill shapes are described under ERNIE graph admission. `SPECULATOR=auto` selects
 the checkpoint's bundled dSpark; `off` disables it, no external drafter.
+On a pair, `TP2_DFLASH=on` (default) shards the bundled drafter. Explicit
+`off` keeps one independent whole draft on rank 0, including full BF16
+embedding and vocabulary head owners; both target ranks retain their
+deferred verify rollback buffers. This avoids cross-rank proposal
+handoffs but may reduce the admitted pool or resident routed layers.
+The whole-lead mode remains an opt-in until measured.
 The measured K8/default FP8 graph reserve admits auto onboarding and the
 2M KV target. Other graph modes fall back to the shared family × ranks
 envelope (188 MiB per rank on 1 RTX, 282/280 MiB on ranks 0/1 of 2 RTX) as above.
@@ -1278,7 +1289,7 @@ Keys here that are optional and off by default are also listed under
 | `GLM5_FLASH_TARGET_HEAD` | `auto` | `auto`, `tensor`, `exact` | GLM Flash's `TARGET_HEAD` spelling. |
 | `TP2_ATTENTION`, `TP2_QUERY_PROJECTION`, `TP2_OUTPUT_PROJECTION` | `off` | `on`, `off` | V4.1 TP2 projections on the RTX pair. |
 | `TP2_DSPARK_EXPERTS` | `on` with dual RTX + dSpark, otherwise `off` | `on`, `off` | V4/V4.1 TP2 draft experts; requires two RTX GPUs and dSpark. Explicit `off` retains GPU0-only draft experts. |
-| `TP2_DFLASH` | GLM 5.3/GLM Flash/MiMo/Muse dual-RTX DFlash2, Mistral Large 4 dual-RTX dSpark and Hy4/Hy4-flash dual-RTX DFly2: `on`; Kimi: checkpoint geometry; otherwise: `off` | `on`, `off` | Drafter tensor parallelism on an active two-RTX split with DFlash2, Mistral Large 4 `mtp_dspark` (`SPECULATOR=dspark`), or Hy4/Hy4-flash DFly2. GLM 5.3 defaults to `on` with two RTX GPUs and DFlash2 (explicit `off` keeps the whole movable drafter; `--drafter-gib` forces whole placement): query/KV heads and MLP neurons split across both GPUs over the target peer exchange, residual/convolution/norm owners stay replicated, and selector weights and vocabulary head stay on GPU0. Mistral Large 4 defaults to `on` with two RTX GPUs and bundled `dspark` (explicit `off` keeps the whole movable drafter; `--drafter-gib` forces whole placement): 32 MLA heads and half dense FFN intermediate per rank over the target peer exchange, replicated context projection/norms/656-byte FP8 window cache, and RNN Markov head/masks on GPU0. Muse defaults to `on` with dual-RTX DFlash2 (`off` remains available): rank-local query/KV heads and MLP neurons use the existing target peer exchange; selector and vocabulary head stay on GPU1. Hy4 and Hy4-flash default to `on` with dual-RTX DFly2 (`off` retains the whole GPU0 drafter for `fp8`/`bf16`, and is refused on Hy4 and Hy4-flash with integer `MLA_KV_CACHE`): attention heads and MLP neurons split across both GPUs using the existing target `PeerExchange`, each rank gathers target DSA KV following the active target placement (local+peer parity under ContextSplit, local under Heads), norms and small projections replicate, and `mtp_fusion`, `hidden_correction`, `final_norm`, and argmax stay on GPU0. GLM Flash defaults to the head split with two RTX GPUs and DFlash2, regardless of admitted KV pool size; explicit `off` keeps the whole drafter on GPU0. `--drafter-gib` forces whole placement because TP2 requires checkpoint-derived physical owners. GLM Flash selector weights and head-only workspace stay on GPU0. Plan accepts `--draft-fp8 true|false` (omission defaults to FP8 for GLM 5.3 and GLM Flash) and `--draft-linear w8a16|wide|w8a8` and charges the same representation and scratch as serve. GLM 5.3, MiMo and GLM Flash split query/KV heads and MLP neurons, retaining replicated residual/convolution owners. Kimi derives Context support from checkpoint geometry: noncausal h64 defaults to split cache/attention with producer weights and FFN on GPU1; causal h96 defaults to the admitted whole-drafter home because its Context partial kernel is absent. Explicit `on` for h96 names the missing kernel and refuses before allocation. CLI false overrides config on. |
+| `TP2_DFLASH` | GLM 5.3/GLM Flash/MiMo/Muse dual-RTX DFlash2, Mistral Large 4/ERNIE dual-RTX dSpark and Hy4/Hy4-flash dual-RTX DFly2: `on`; Kimi: checkpoint geometry; otherwise: `off` | `on`, `off` | Drafter tensor parallelism on an active two-RTX split with DFlash2, Mistral Large 4/ERNIE bundled dSpark (`SPECULATOR=dspark`), or Hy4/Hy4-flash DFly2. ERNIE explicit `off` admits a full rank-0 draft arena and head (including full outer weights), not a target-only rank's partial head; both target ranks retain exact rollback owners. GLM 5.3 defaults to `on` with two RTX GPUs and DFlash2 (explicit `off` keeps the whole movable drafter; `--drafter-gib` forces whole placement): query/KV heads and MLP neurons split across both GPUs over the target peer exchange, residual/convolution/norm owners stay replicated, and selector weights and vocabulary head stay on GPU0. Mistral Large 4 defaults to `on` with two RTX GPUs and bundled `dspark` (explicit `off` keeps the whole movable drafter; `--drafter-gib` forces whole placement): 32 MLA heads and half dense FFN intermediate per rank over the target peer exchange, replicated context projection/norms/656-byte FP8 window cache, and RNN Markov head/masks on GPU0. Muse defaults to `on` with dual-RTX DFlash2 (`off` remains available): rank-local query/KV heads and MLP neurons use the existing target peer exchange; selector and vocabulary head stay on GPU1. Hy4 and Hy4-flash default to `on` with dual-RTX DFly2 (`off` retains the whole GPU0 drafter for `fp8`/`bf16`, and is refused on Hy4 and Hy4-flash with integer `MLA_KV_CACHE`): attention heads and MLP neurons split across both GPUs using the existing target `PeerExchange`, each rank gathers target DSA KV following the active target placement (local+peer parity under ContextSplit, local under Heads), norms and small projections replicate, and `mtp_fusion`, `hidden_correction`, `final_norm`, and argmax stay on GPU0. GLM Flash defaults to the head split with two RTX GPUs and DFlash2, regardless of admitted KV pool size; explicit `off` keeps the whole drafter on GPU0. `--drafter-gib` forces whole placement because TP2 requires checkpoint-derived physical owners. GLM Flash selector weights and head-only workspace stay on GPU0. Plan accepts `--draft-fp8 true|false` (omission defaults to FP8 for GLM 5.3 and GLM Flash) and `--draft-linear w8a16|wide|w8a8` and charges the same representation and scratch as serve. GLM 5.3, MiMo and GLM Flash split query/KV heads and MLP neurons, retaining replicated residual/convolution owners. Kimi derives Context support from checkpoint geometry: noncausal h64 defaults to split cache/attention with producer weights and FFN on GPU1; causal h96 defaults to the admitted whole-drafter home because its Context partial kernel is absent. Explicit `on` for h96 names the missing kernel and refuses before allocation. CLI false overrides config on. |
 
 Benchmark cards report the resolved drafter placement, process CUDA owner and lead ranks, and admitted bytes per owner, not just the requested launch settings. The JSON report also records the physical GPU UUIDs when the launcher supplies them.
 
@@ -1473,12 +1484,12 @@ With no speculator chosen, direct `cuteafd plan` also defaults MiMo to DFlash2 w
 default drafter is missing, the launch is refused instead: GLM 5.3, GLM Flash,
 dense Qwen with hidden size 5120, Kimi K3.1, Muse and Inkling Mini.
 
-Drafter tensor parallelism (`TP2_DFLASH`) on active two-RTX DFlash2 / Hy4 / Hy4-flash DFly2 layouts:
+Drafter tensor parallelism (`TP2_DFLASH`) on active two-RTX DFlash2 / DFly2 / bundled ERNIE dSpark layouts:
 
-| Layout | GLM 5.3 / ML4 | GLM Flash | MiMo | Kimi K3 | Muse | Hy4-flash | Hy4 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Two RTX with DFlash2 / DFly2 | `on` | `on` | `on` | checkpoint geometry | `on` | `on` | `on` |
-| One RTX or no DFlash2 / DFly2 | `off` | `off` | `off` | `off` | `off` | `off` | `off` |
+| Layout | GLM 5.3 / ML4 | GLM Flash | MiMo | Kimi K3 | Muse | Hy4-flash | Hy4 | ERNIE |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Two RTX with DFlash2 / DFly2 / dSpark | `on` | `on` | `on` | checkpoint geometry | `on` | `on` | `on` | `on` |
+| One RTX or no compatible drafter | `off` | `off` | `off` | `off` | `off` | `off` | `off` | `off` |
 
 Qwen4 unset/`auto` selects native MTP whenever the checkpoint declares its MTP
 layer, independent of expert quantization, core view, repository revision or
@@ -1716,7 +1727,7 @@ original core is already FP8, not an MC publication.
 | `TP2_QUERY_PROJECTION` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `TP2_OUTPUT_PROJECTION` | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `TP2_DSPARK_EXPERTS` | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| `TP2_DFLASH` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ |
+| `TP2_DFLASH` | ✗ | ✗ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✓ | ✗ | ✓ |
 | **Concurrency and serving** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | `ADDR` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `CONCURRENCY` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |

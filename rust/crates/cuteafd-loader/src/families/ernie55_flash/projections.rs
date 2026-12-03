@@ -194,16 +194,24 @@ impl WeightPlan {
     }
 
     pub fn target(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, rank: usize, ranks: usize) -> Result<Self> {
-        Self::read(cfg, checkpoint, rank, ranks, None)
+        Self::read(cfg, checkpoint, rank, ranks, None, false)
     }
 
     /// Expert regions lead the same allocation as the selected dense draft weights.
     pub fn draft(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, rank: usize, ranks: usize,
         manifest: &crate::V41Exl3Manifest) -> Result<Self> {
+        Self::draft_with_outer(cfg, checkpoint, rank, ranks, manifest, false)
+    }
+
+    /// A whole lead draft on a split target needs its own full checkpoint
+    /// embedding and vocabulary head, since the target owns only a shard.
+    pub fn draft_with_outer(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, rank: usize, ranks: usize,
+        manifest: &crate::V41Exl3Manifest, whole_outer: bool) -> Result<Self> {
+        ensure!(!whole_outer || (rank == 0 && ranks == 1), "ERNIE shared outer weights require whole lead draft");
         ensure!(manifest.naming == crate::V41Exl3Naming::Ernie55Flash
             && manifest.experts.draft_stages == cfg.dspark_stages() && manifest.experts.draft_experts == cfg.experts,
             "ERNIE dSpark manifest geometry");
-        Self::read(cfg, checkpoint, rank, ranks, Some(manifest))
+        Self::read(cfg, checkpoint, rank, ranks, Some(manifest), whole_outer)
     }
 
     fn read(
@@ -212,13 +220,16 @@ impl WeightPlan {
         rank: usize,
         ranks: usize,
         draft: Option<&crate::V41Exl3Manifest>,
+        whole_outer: bool,
     ) -> Result<Self> {
         ensure!(
             matches!(ranks, 1 | 2) && rank < ranks,
             "ERNIE coordinator rank"
         );
         let is_draft = draft.is_some();
-        let selected = |name: &str| name.starts_with(weights::MTP_PREFIX) == is_draft;
+        let selected = |name: &str| name.starts_with(weights::MTP_PREFIX) == is_draft
+            || (whole_outer && matches!(name, "model.embed_tokens.weight" | "lm_head.weight"
+                | "model.lm_head.multimax_ranges" | "model.lm_head.multimax_ts"));
         let mut contract = weights::contract(cfg);
         contract.retain(|name, _| selected(name));
         let mut expected: BTreeMap<String, Vec<usize>> = contract

@@ -886,8 +886,9 @@ impl<'a> TargetPrefix<'a> {
         let layout = prefix_layout(&ranks.iter().map(|r| r.geometry).collect::<Vec<_>>())?;
         ensure!((layout.draft_bytes > 0) == draft.is_some(), "ERNIE prefix draft admission differs");
         if let Some((_, contexts)) = &draft {
-            ensure!(contexts.len() == ranks.len(), "ERNIE prefix draft rank count");
-            for (context, rank) in contexts.iter().zip(&ranks) {
+            let draft_ranks = ranks.iter().filter(|r| r.geometry.kv.dspark_stages > 0);
+            ensure!(contexts.len() == draft_ranks.clone().count(), "ERNIE prefix draft rank count");
+            for (context, rank) in contexts.iter().zip(draft_ranks) {
                 let ctx = context.try_borrow()?;
                 ensure!(ctx.device_id() == rank._readers[0].device.id && ctx.stream() == rank._readers[0].raw,
                     "ERNIE prefix context requires the retained target stream");
@@ -899,9 +900,11 @@ impl<'a> TargetPrefix<'a> {
     }
 
     pub(super) fn for_spark(rank: Rc<CacheRank<'a>>, cancellation: super::executor::spark::SparkCancellation) -> Result<Self> {
-        let mut prefix = Self::new(vec![rank])?;
-        prefix.spark = Some(cancellation);
-        Ok(prefix)
+        Self::with_spark(vec![rank], cancellation)
+    }
+
+    pub(super) fn with_spark(ranks: Vec<Rc<CacheRank<'a>>>, cancellation: super::executor::spark::SparkCancellation) -> Result<Self> {
+        Self::from_parts(ranks, None, Some(cancellation))
     }
 
     fn draft_committed(&self, slot: usize, len: usize) -> bool {
@@ -926,7 +929,7 @@ impl<'a> TargetPrefix<'a> {
 
     fn transfer_draft(&self, slot: usize, mark: MarkSlot, len: usize, capture: bool) -> Result<()> {
         if let Some((_, contexts)) = &self.draft {
-            for (rank, ctx) in self.ranks.iter().zip(contexts) {
+            for (rank, ctx) in self.ranks.iter().filter(|r| r.geometry.kv.dspark_stages > 0).zip(contexts) {
                 ctx.try_borrow_mut()?.transfer_mark(slot, len as u64, rank.draft_mark(mark.0 as usize)?, capture)?;
             }
         }
@@ -974,7 +977,8 @@ impl PrefixFamily for TargetPrefix<'_> {
                     CoreView::K6Compact => 3, CoreView::Fp8Compact => 4 };
                 PrefixIdentity::new("ernie55_flash_hca_c128_dspark_v2", kv).with_split(split)
                     .with_draft(Some(DraftRecords::new(DraftSpecies::BlockDspark, KvRecords::Native)))
-                    .with_geometry(&[view_id, 3, 128, 528, TargetCacheGeometry::DRAFT_CURSOR_BYTES as u64])
+                    .with_geometry(&[view_id, 3, 128, 528, TargetCacheGeometry::DRAFT_CURSOR_BYTES as u64,
+                        self.ranks.iter().filter(|r| r.geometry.kv.dspark_stages > 0).count() as u64])
             }
         }
     }
@@ -1045,7 +1049,7 @@ impl PrefixFamily for TargetPrefix<'_> {
     }
     fn draft_mark_segments(&self, mark: MarkSlot) -> Option<Vec<cuteafd_hostcache::copy::DeviceRange>> {
         self.draft.as_ref().map(|_| {
-            let segments: Vec<_> = self.ranks.iter().map(|rank|
+            let segments: Vec<_> = self.ranks.iter().filter(|r| r.geometry.kv.dspark_stages > 0).map(|rank|
                 rank.draft_mark(mark.0 as usize).expect("ERNIE admitted draft mark segments"))
                 .map(crate::shared::prefix::cuda_copy::range).collect();
             assert_eq!(segments.iter().map(|s| s.bytes).sum::<usize>(), self.layout.draft_bytes,

@@ -33,6 +33,7 @@ pub(crate) struct ServeArgs {
     #[arg(long, default_value="fp8")] pub mla_kv_cache: cuteafd_core::MlaKvFormat,
     #[arg(long, default_value="fp8")] pub draft_kv_cache: cuteafd_core::KvPrecision,
     #[arg(long, default_value_t=true, action=clap::ArgAction::Set, num_args=0..=1,default_missing_value="true")] pub dspark: bool,
+    #[arg(long, action=clap::ArgAction::Set)] pub tp2_dflash: Option<bool>,
     #[arg(long, default_value_t=true, action=clap::ArgAction::Set)] pub decode_graphs: bool,
     #[arg(long, default_value="127.0.0.1:8000")] pub listen: SocketAddr,
     #[arg(long)] pub model_id: Option<String>,
@@ -54,12 +55,18 @@ pub(crate) fn resolve_attention(requested: &str) -> Result<AttentionPlacement> {
 impl ServeArgs {
     fn devices(&self) -> Vec<i32> { std::iter::once(self.device).chain(self.split_device).collect() }
 
+    fn split_draft(&self) -> bool {
+        self.tp2_dflash.unwrap_or(self.split_device.is_some() && self.dspark)
+    }
+
     fn validate(&self) -> Result<KvFormats> {
         let devices = self.devices();
+        ensure!(!self.split_draft() || (self.dspark && devices.len() == 2),
+            "ERNIE TP2_DFLASH=on requires bundled dSpark and two target ranks");
         ensure!(fit::serving_topology(devices.len(), self.peers.len()),
-            "ERNIE serving requires 1 RTX + 2 Sparks or 2 RTX + 0 Sparks");
+            "ERNIE serving requires 1 RTX + 1–8 Sparks or 2 RTX + 0–8 Sparks");
         ensure!(devices.iter().all(|&id| id >= 0) && (devices.len() == 1 || devices[0] != devices[1])
-            && (self.peers.is_empty() || self.peers[0] != self.peers[1]), "ERNIE duplicate or invalid physical rank");
+            && self.peers.iter().copied().collect::<std::collections::BTreeSet<_>>().len() == self.peers.len(), "ERNIE duplicate or invalid physical rank");
         ensure!(self.listen.ip().is_loopback() || self.api.api_key_file.is_some(),
             "ERNIE non-loopback serving requires --api-key-file");
         self.prefill_packing.require_unrestricted("ERNIE")?;
@@ -101,6 +108,7 @@ impl ServeArgs {
             spark_bytes: 0, spark_reply_formats: reply_formats,
             host_cache_bytes: match prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) },
             native_mtp_layers: if self.dspark { cfg.dspark_stages() } else { 0 },
+            tp2_dflash: self.split_draft(),
             decode_graphs: self.decode_graphs, concurrency: self.max_sequences as u64,
             mimo_prefix_entries: prefix.prefix_cache_entries as u64,
             mimo_prefix_mark_bytes: (prefix.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
@@ -150,7 +158,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
             let spark_bytes = if worker_args.peers.is_empty() { Vec::new() } else {
                 use cuteafd_loader::serving_capacity::spark_memory;
                 let measured = spark_memory::live_bytes(worker_args.peers.len())?
-                    .context("ERNIE min requires current --spark-memory-samples in peer order")?;
+                    .context("ERNIE requires current --spark-memory-samples in peer order")?;
                 let cap = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap;
                 ensure!(cap.is_none_or(|cap| measured.iter().all(|&bytes| bytes >= cap)),
                     "ERNIE Spark cap exceeds measured rank capacity");
@@ -159,7 +167,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
             let (request, prefill) = worker_args.request(&cfg, input.checkpoint().core_view(), gpu_bytes, spark_bytes,
                 cuteafd_core::spark_reply::requested())?;
             let topology = match worker_args.split_device {
-                Some(split) => Topology::Pair([worker_args.device, split]),
+                Some(split) => Topology::Pair([worker_args.device, split], &worker_args.peers),
                 None => Topology::Spark { coordinator: worker_args.device, peers: &worker_args.peers },
             };
             let context = request.pool.context;
@@ -189,6 +197,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
                         .value("gpu-graph-reserve", if fit.graph_reserve.is_empty() { "0".into() }
                             else { fit.graph_reserve.iter().map(|r| r.bytes.to_string()).collect::<Vec<_>>().join(",") })
                         .publish();
+                    cuteafd_bench::context::set_resolved("tp2-dflash", if fit.draft_ranks.len() == 2 { "true" } else { "false" });
                     publish_drafter(fit, &rank_devices)?;
                     let draft_mode = if fit.draft_ranks.is_empty() { "no speculation".into() }
                         else { worker_args.draft_length.label(cfg.dspark_block) };
@@ -228,10 +237,10 @@ fn publish_drafter(fit: &fit::Fit, devices: &[i32]) -> Result<()> {
         cuteafd_bench::context::set_drafter(DrafterLayout::NONE);
         return Ok(());
     }
-    ensure!(fit.draft_ranks.len() == devices.len(), "ERNIE draft report rank count");
-    let ranks = devices.iter().copied().map(DrafterRank::CudaRank).collect::<Vec<_>>();
+    ensure!(fit.draft_ranks.len() <= devices.len(), "ERNIE draft report rank count");
+    let ranks = devices.iter().take(fit.draft_ranks.len()).copied().map(DrafterRank::CudaRank).collect::<Vec<_>>();
     // Same named drafter allocation items as the allocating fit, with no guessed bytes.
-    let arena_bytes = fit.devices.iter().take(devices.len()).map(|device|
+    let arena_bytes = fit.devices.iter().take(ranks.len()).map(|device|
         device.items.iter().filter(|item| item.category == cuteafd_core::memory_layout::Category::Drafter)
             .map(|item| item.bytes).sum()).collect();
     cuteafd_bench::context::set_drafter(DrafterLayout { kind: DrafterKind::Dspark, lead: ranks.first().copied(),
@@ -300,6 +309,7 @@ mod tests {
                 layout.host_cache_bytes = match host { "0" => Some(0), "1GiB" => Some(1 << 30), _ => None };
                 layout.decode_graphs = false;
                 layout.concurrency = 8; layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
+                layout.tp2_dflash = drafter && gpus == 2;
                 layout.mimo_prefix_entries = 5; layout.mimo_prefix_mark_bytes = 768 << 20;
                 layout.context_tokens = 32768; layout.pool_tokens = Some(2097152);
                 layout.onboard = Some(OnboardSetting::Auto);
@@ -527,7 +537,7 @@ mod tests {
     fn ernie_launch_refuses_unqualified_settings() -> Result<()> {
         let cfg = cfg()?;
         for bad in [
-            vec!["--split-device", "0"], vec!["--peers", "10.55.0.1:19000"],
+            vec!["--split-device", "0"], vec!["--peers", "10.55.0.1:19000,10.55.0.1:19000"],
             vec!["--split-device", "1", "--listen", "0.0.0.0:8000"],
             vec!["--split-device", "1", "--decode-graphs", "false", "--host-cache-bytes", "1", "--pool-tokens", "2097152", "--rtx-expert-layers", "42"],
             vec!["--split-device", "1", "--decode-graphs", "false", "--host-cache-bytes", "1GiB", "--pool-tokens", "2097152", "--rtx-expert-layers", "19"],

@@ -1,6 +1,6 @@
 //! Private rank ownership and shared-scheduler proposal adapter.
 use super::{PairExecutor, RankExecutor};
-use super::super::{cache::Placement, deferred::DeferredHca, draft::DraftWeights, draft_context::DraftContext,
+use super::super::{cache::Placement, draft::DraftWeights, draft_context::DraftContext,
     wave::{self, Member, Prediction}};
 use crate::shared::qwen::scheduler::{DraftSeq, DraftState, DraftTiming};
 use anyhow::{Context, Result, ensure};
@@ -11,7 +11,6 @@ use std::{cell::RefCell, path::Path, rc::Rc, time::Instant};
 pub(super) struct DraftLane<'a> {
     pub weights: DraftWeights<'a>,
     pub context: Rc<RefCell<DraftContext<'a>>>,
-    pub deferred: RefCell<DeferredHca<'a>>,
     pub view: CoreView,
 }
 impl<'a> DraftLane<'a> {
@@ -20,9 +19,8 @@ impl<'a> DraftLane<'a> {
         let stream = target.stream.clone();
         let context = DraftContext::new(stream.clone(), target.rank, &admitted.context, &admitted.rings,
             admitted.write_descriptor_pinned)?;
-        let deferred = DeferredHca::new(stream.clone(), target.rank, target.cfg, admitted)?;
-        let weights = DraftWeights::load(stream.device, programs, input, package, target.rank, target.ranks, admitted, modules)?;
-        Ok(Self { weights, context: Rc::new(RefCell::new(context)), deferred: RefCell::new(deferred), view: input.checkpoint().core_view() })
+        let weights = DraftWeights::load(stream.device, programs, input, package, target.rank, admitted.ranks, admitted, modules)?;
+        Ok(Self { weights, context: Rc::new(RefCell::new(context)), view: input.checkpoint().core_view() })
     }
 }
 
@@ -90,11 +88,23 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         self.require_live()?;
         ensure!(self.pending.is_none() && self.speculative.is_none(), "ERNIE propose during target verify");
         // The wave reuses the VHA plane and its own meets outside the ledger.
-        self.enter_external()?;
+        if self.ranks[1].draft.is_some() { self.enter_external()?; }
         let [left, right] = &mut self.ranks;
         let phases = [left.phases.mla.buffer, right.phases.mla.buffer];
         let [a,b] = [&mut left.draft, &mut right.draft].map(|lane| lane.as_mut());
-        let (a,b) = (a.context("missing ERNIE lead drafter")?, b.context("missing ERNIE peer drafter")?);
+        let a = a.context("missing ERNIE lead drafter")?;
+        if b.is_none() {
+            ensure!(a.weights.whole_outer, "ERNIE whole lead draft must own full outer weights");
+            let ca = a.context.try_borrow()?;
+            let mut abort = || { let _ = self.exchange.publish_abort(); };
+            let result = propose(sequences, timing, phases[0].bytes / 256, |members| unsafe {
+                wave::one(&mut a.weights, &left.forward, &ca, phases[0], &left.stream, members, &left.graphs, &mut abort)
+            });
+            drop(ca);
+            if result.is_err() { self.terminate(); }
+            return result;
+        }
+        let b = b.unwrap();
         let ca = a.context.try_borrow()?;
         let cb = b.context.try_borrow()?;
         let exchange = &self.exchange;
@@ -115,7 +125,9 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
     pub(super) fn draft_begin(&self, slot: usize, rows: usize, verify: bool) -> Result<()> {
         if let Some(lane) = &self.draft {
             lane.context.try_borrow_mut()?.begin(slot, rows)?;
-            if verify { lane.deferred.try_borrow_mut()?.begin(rows)?; }
+        }
+        if verify {
+            self.deferred.as_ref().context("ERNIE missing target deferred owner")?.try_borrow_mut()?.begin(rows)?;
         }
         Ok(())
     }
@@ -177,15 +189,20 @@ impl<'w,'a> PairExecutor<'w,'a> {
     pub(super) fn commit_full_draft(&self, slot: usize, batch: &super::super::cache::HcaBatch) -> Result<()> {
         let [a,b] = &self.ranks;
         let Some(left) = &a.draft else { return Ok(()); };
-        let right = b.draft.as_ref().context("missing ERNIE peer draft")?;
         let spans = full_spans(batch)?;
         for rank in [a,b] { unsafe { rank.project_draft(slot)?; } }
         let mut ca = left.context.try_borrow_mut()?;
-        let mut cb = right.context.try_borrow_mut()?;
-        let (wa,wb) = (ca.prepare(slot, &spans)?, cb.prepare(slot, &spans)?);
-        self.require_live()?;
-        wa.publish()?;
-        wb.publish()?;
+        let wa = ca.prepare(slot, &spans)?;
+        if let Some(right) = &b.draft {
+            let mut cb = right.context.try_borrow_mut()?;
+            let wb = cb.prepare(slot, &spans)?;
+            self.require_live()?;
+            wa.publish()?;
+            wb.publish()?;
+        } else {
+            self.require_live()?;
+            wa.publish()?;
+        }
         self.require_live()
     }
 
@@ -199,11 +216,11 @@ impl<'w,'a> PairExecutor<'w,'a> {
         let pair = &mut *guard.owner;
         for rank in &pair.ranks { rank.draft_begin(0, pass.rows(), true)?; }
         let waves = pass.waves()?;
-        if pair.ranks[0].graphs.active() && waves.len() == 1 && waves[0].first == 0 {
+        if pair.remote.is_none() && pair.ranks[0].graphs.active() && waves.len() == 1 && waves[0].first == 0 {
             let wave = &waves[0];
             let rows = wave.input.tokens.len();
             for rank in &pair.ranks {
-                rank.draft.as_ref().context("ERNIE missing deferred rank")?.deferred.try_borrow_mut()?.start_wave(wave.first, rows)?;
+                rank.deferred.as_ref().context("ERNIE missing deferred rank")?.try_borrow_mut()?.start_wave(wave.first, rows)?;
             }
             unsafe {
                 pair.execute_resident_graphed(0, &wave.input, true)?
@@ -213,13 +230,13 @@ impl<'w,'a> PairExecutor<'w,'a> {
             for wave in waves {
                 let rows = wave.input.tokens.len();
                 for rank in &pair.ranks {
-                    rank.draft.as_ref().context("ERNIE missing deferred rank")?.deferred.try_borrow_mut()?.start_wave(wave.first, rows)?;
+                    rank.deferred.as_ref().context("ERNIE missing deferred rank")?.try_borrow_mut()?.start_wave(wave.first, rows)?;
                 }
                 pair.begin_resident(0, &wave.input)?;
                 for layer in 0..pair.ranks[0].cfg.layers {
                     unsafe {
                         pair.attention_resident_mode(0, &wave.input, layer, true)?;
-                        pair.ffn_resident(0, rows, layer)?;
+                        pair.ffn_unit(0, &wave.input, layer, cuteafd_transport::ExpertV2SourceKind::Decode)?;
                         for rank in &pair.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, wave.first, rows)?; }
                     }
                 }
@@ -240,16 +257,18 @@ impl<'w,'a> PairExecutor<'w,'a> {
         let mut guard = super::PairSubmission { owner: self, complete: false };
         let pair = &mut *guard.owner;
         let [r0,r1] = &pair.ranks;
-        let (a,b) = (r0.draft.as_ref().context("ERNIE missing lead draft")?,r1.draft.as_ref().context("ERNIE missing peer draft")?);
+        let a = r0.draft.as_ref().context("ERNIE missing lead draft")?;
+        let b = r1.draft.as_ref();
         pass.accept(verified, |accepted, windows| {
             let mut ca = a.context.try_borrow_mut()?;
-            let mut cb = b.context.try_borrow_mut()?;
-            let (wa,wb) = (ca.prepare(0, windows)?, cb.prepare(0, windows)?);
-            let mut da = a.deferred.try_borrow_mut()?;
-            let mut db = b.deferred.try_borrow_mut()?;
+            let wa = ca.prepare(0, windows)?;
+            let mut cb = b.map(|lane| lane.context.try_borrow_mut()).transpose()?;
+            let wb = cb.as_mut().map(|ctx| ctx.prepare(0, windows)).transpose()?;
+            let mut da = r0.deferred.as_ref().context("ERNIE missing lead rollback")?.try_borrow_mut()?;
+            let mut db = r1.deferred.as_ref().context("ERNIE missing peer rollback")?.try_borrow_mut()?;
             unsafe { super::super::deferred::accept(&mut [(&mut da,&r0.forward,&r0.cache),(&mut db,&r1.forward,&r1.cache)], accepted, || pair.require_live())?; }
             wa.publish()?;
-            wb.publish()?;
+            if let Some(wb) = wb { wb.publish()?; }
             pair.require_live()
         })?;
         for v in verified {

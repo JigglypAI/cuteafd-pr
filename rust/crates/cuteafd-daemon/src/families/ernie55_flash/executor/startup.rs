@@ -28,22 +28,24 @@ pub(crate) unsafe fn with_resident_pair<T>(
     input: &PlanInput,
     request: &fit::FitRequest,
     devices: [i32; 2],
+    peers: &[std::net::SocketAddr],
     native_library: &Path,
     program_manifest: &Path,
     session: impl FnOnce(&mut PairExecutor<'_, '_>, &fit::Fit) -> Result<T>,
 ) -> Result<T> {
     super::super::native::require_target_route()?;
     ensure!(devices[0] >= 0 && devices[1] >= 0 && devices[0] != devices[1]
-        && request.gpu_bytes.len() == 2 && request.spark_bytes.is_empty(),
-        "ERNIE ordinary resident pair requires two distinct RTX devices and resident target placement");
+        && request.gpu_bytes.len() == 2 && request.spark_bytes.len() == peers.len(),
+        "ERNIE ordinary pair requires two distinct RTX devices and admitted Spark peers");
     let checkpoint = input.checkpoint();
     let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
     let active = cuteafd_loader::families::ernie55_flash::programs::active_programs(&cfg, input, request, Some(program_manifest))?;
     let catalog = input.expert_catalog()?;
     let inventory = fit::ExpertInventory::read(checkpoint)?;
     let package = exl3_rank_package(catalog, Some(program_manifest), 2)?;
+    let draft_package = request.drafter.then(|| exl3_rank_package(catalog, Some(program_manifest), request.draft_world())).transpose()?;
     // SAFETY: the caller supplies trusted native artifacts and the family fixes the expert geometry.
-    let library = unsafe { NativeLibrary::load_for_experts(native_library, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? };
+    let library = std::sync::Arc::new(unsafe { NativeLibrary::load_for_experts(native_library, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? });
     let devices = devices.map(|id| Device { id, library: &library });
     let programs = [
         devices[0].run(|| library.programs()?.with_selected_manifest_value((*active.manifest).clone(), &active.ranks[0].names))?,
@@ -55,9 +57,12 @@ pub(crate) unsafe fn with_resident_pair<T>(
         let rank = usize::from(id == devices[1].id);
         let (loaded, skipped) = programs[rank].load_matching(|name| active.ranks[rank].names.iter().any(|n| n == name))?;
         ensure!(loaded == active.ranks[rank].names.len() && skipped == 0, "ERNIE active rank {rank} preload inventory differs");
-        target_modules[rank] = Some(experts::preload_local_modules(devices[rank], &package, request.stage_rows, 2)?);
-        if request.drafter {
-            draft_modules[rank] = Some(experts::preload_local_modules(devices[rank], &package, fit::DRAFT_EXPERT_ROWS, 2)?);
+        if request.spark_bytes.is_empty() || request.onboard != cuteafd_loader::placement::Onboard::Layers(0) {
+            target_modules[rank] = Some(experts::preload_local_modules(devices[rank], &package, request.stage_rows, 2)?);
+        }
+        if rank < request.draft_world() {
+            draft_modules[rank] = Some(experts::preload_local_modules(devices[rank],
+                draft_package.as_ref().context("missing ERNIE draft package")?, fit::DRAFT_EXPERT_ROWS, request.draft_world())?);
         }
         Ok(())
     })?;
@@ -68,18 +73,26 @@ pub(crate) unsafe fn with_resident_pair<T>(
     let [left, right] = solved.target_ranks.as_slice() else {
         anyhow::bail!("ERNIE resident fit must describe both target ranks");
     };
-    let [expert_left, expert_right] = solved.resident_experts.as_slice() else {
-        anyhow::bail!("ERNIE resident fit must describe both expert halves");
-    };
-    ensure!(left.cache.pages == right.cache.pages && solved.onboarded == cfg.routed_layers().len(),
-        "ERNIE resident fit requires a shared logical page pool and all routed layers");
-    let transport = solved.transport.context("ERNIE resident fit has no peer ownership")?;
+    ensure!(left.cache.pages == right.cache.pages, "ERNIE pair requires a shared logical page pool");
+    let transport = solved.transport.context("ERNIE pair fit has no peer ownership")?;
     let rows = request.stage_rows;
     let head_rows = request.decode_rows as usize;
-    let [first, second] = target_modules;
-    let target_modules = [first.context("missing measured ERNIE target modules for rank 0")?,
-        second.context("missing measured ERNIE target modules for rank 1")?];
-    let expert_modules = experts::PreparedPairExperts::new(devices, catalog, [&package; 2], [expert_left, expert_right], target_modules)?;
+    let expert_modules = match solved.resident_experts.as_slice() {
+        [] => None,
+        [expert_left, expert_right] => {
+            let [first, second] = &mut target_modules;
+            let modules = [first.take().context("missing measured ERNIE target modules for rank 0")?,
+                second.take().context("missing measured ERNIE target modules for rank 1")?];
+            Some(experts::PreparedPairExperts::new(devices, catalog, [&package; 2], [expert_left, expert_right], modules)?)
+        },
+        _ => anyhow::bail!("ERNIE pair resident expert owner count"),
+    };
+    // Rank zero is the only local Spark client. Do not open any transport
+    // when auto chooses an entirely resident target.
+    let remote = solved.spark.as_ref().map(|spark| -> Result<_> {
+        let link = experts::open(&library, devices[0].id, peers, input, &solved)?;
+        super::pair_remote::PairRemote::new(link, spark.working.spark_layers.clone())
+    }).transpose()?;
     let weights = [
         RankWeights::load(devices[0], &programs[0], checkpoint, &cfg, 0, 2, rows, left.context, left.static_weights)?,
         RankWeights::load(devices[1], &programs[1], checkpoint, &cfg, 1, 2, rows, right.context, right.static_weights)?,
@@ -89,14 +102,21 @@ pub(crate) unsafe fn with_resident_pair<T>(
         RankExecutor::new(&weights[1], &programs[1], &cfg, right.cache, head_rows, right.workspace)?,
     ];
     if request.drafter {
-        ensure!(solved.draft_ranks.len() == 2, "ERNIE resident draft rank count");
+        ensure!(solved.draft_ranks.len() == request.draft_world() && solved.deferred_ranks.len() == 2,
+            "ERNIE pair draft and deferred target ownership");
         for (i, rank) in ranks.iter_mut().enumerate() {
-            rank.draft = Some(super::dspark::DraftLane::load(rank, &programs[i], input, &package, &solved.draft_ranks[i], draft_modules[i].take().context("missing measured ERNIE draft modules")?)?);
-            rank.configure_draft_graphs()?;
+            rank.deferred = Some(std::cell::RefCell::new(super::super::deferred::DeferredHca::new(
+                rank.stream.clone(), i, rank.cfg, &solved.deferred_ranks[i])?));
+            if let Some(admitted) = solved.draft_ranks.get(i) {
+                rank.draft = Some(super::dspark::DraftLane::load(rank, &programs[i], input,
+                    draft_package.as_ref().context("missing ERNIE draft package")?, admitted,
+                    draft_modules[i].take().context("missing measured ERNIE draft modules")?)?);
+                rank.configure_draft_graphs()?;
+            }
         }
     }
-    let lanes = expert_modules.load()?;
-    let mut pair = PairExecutor::new(ranks, lanes, head_rows, transport)?;
+    let lanes = expert_modules.map(|modules| modules.load()).transpose()?;
+    let mut pair = PairExecutor::new(ranks, lanes, remote, head_rows, transport)?;
     session(&mut pair, &solved)
 }
 
@@ -179,14 +199,14 @@ pub(crate) fn serving_cache<'a>(
 /// # Safety
 /// The library, manifest and expert payloads must be trusted and compatible.
 pub(crate) unsafe fn with_resident_backend<T>(
-    input: &PlanInput, request: &fit::FitRequest, devices: [i32; 2],
+    input: &PlanInput, request: &fit::FitRequest, devices: [i32; 2], peers: &[std::net::SocketAddr],
     native_library: &Path, program_manifest: &Path,
     session: impl FnOnce(&super::backend::TargetBackend<'_, '_, '_>) -> Result<T>,
 ) -> Result<T> {
     ensure!(request.device_sampling.is_some(), "ERNIE scheduler requires selection admission");
     // SAFETY: caller supplies trusted packages. The backend and rank guard
     // drop before the executor drains and releases any device storage.
-    unsafe { with_resident_pair(input, request, devices, native_library, program_manifest, |pair, fit| {
+    unsafe { with_resident_pair(input, request, devices, peers, native_library, program_manifest, |pair, fit| {
         let device = pair.ranks[0].stream.device;
         let _current = device.enter()?;
         session(&super::backend::TargetBackend::new(pair, fit))
@@ -230,11 +250,11 @@ pub(crate) unsafe fn serve_resident(
     prefix: crate::shared::prefix::PrefixArgs, loop_abort: crate::shared::loop_abort::LoopAbortConfig,
     select: crate::shared::token_io::SelectPlacement, initialized: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    unsafe { serve_target(input, request, Topology::Pair(devices), native_library, program_manifest, receive, stats,
+    unsafe { serve_target(input, request, Topology::Pair(devices, &[]), native_library, program_manifest, receive, stats,
         max_sequences, eos, crate::shared::draft::length::DraftLength::default(), false, decode_share, prefix, loop_abort, select, |_| initialized()) }
 }
 
-pub(crate) enum Topology<'p> { Pair([i32; 2]), Spark { coordinator: i32, peers: &'p [std::net::SocketAddr] } }
+pub(crate) enum Topology<'p> { Pair([i32; 2], &'p [std::net::SocketAddr]), Spark { coordinator: i32, peers: &'p [std::net::SocketAddr] } }
 
 /// The actual scheduler startup uses the same eager contract as the CPU
 /// placement adapter; testable without loading the native library.
@@ -244,7 +264,7 @@ pub(crate) fn prepare_eager_request(cfg: &Ernie55FlashConfig, view: cuteafd_load
     use crate::shared::{prefix::Toggle, token_io::SelectPlacement};
     ensure!(prefix.prefix_partial == Toggle::Off, "ERNIE requires exact prefix frontiers");
     ensure!(fit::serving_topology(request.gpu_bytes.len(), request.spark_bytes.len()),
-        "ERNIE private serving requires 1 RTX + 2 Sparks or 2 RTX + 0 Sparks");
+        "ERNIE serving requires 1 RTX + 1–8 Sparks or 2 RTX + 0–8 Sparks");
     prefix.resolve_entries(max_sequences);
     request.for_eager_serving(cfg, view, fit::EagerServing {
         concurrency: max_sequences as u64,
@@ -276,15 +296,17 @@ pub(crate) unsafe fn serve_target(
     let request = prepare_eager_request(&cfg, input.checkpoint().core_view(), request, max_sequences, &mut prefix, select, decode_graphs)?;
     let prefix = prefix.with_scoring(request.decode_rows as usize, request.stage_rows, cfg.vocab)?;
     match &topology {
-        Topology::Pair(devices) => ensure!(request.gpu_bytes.len() == 2 && request.spark_bytes.is_empty()
+        Topology::Pair(devices, peers) => ensure!(request.gpu_bytes.len() == 2 && request.spark_bytes.len() == peers.len()
+            && peers.len() <= 8 && peers.iter().copied().collect::<std::collections::BTreeSet<_>>().len() == peers.len()
             && devices[0] >= 0 && devices[1] >= 0 && devices[0] != devices[1], "ERNIE private max topology"),
         Topology::Spark { coordinator, peers } => ensure!(*coordinator >= 0
-            && request.gpu_bytes.len() == 1 && request.spark_bytes.len() == 2 && peers.len() == 2 && peers[0] != peers[1],
-            "ERNIE private min requires one RTX and two distinct Sparks"),
+            && request.gpu_bytes.len() == 1 && request.spark_bytes.len() == peers.len() && (1..=8).contains(&peers.len())
+            && peers.iter().copied().collect::<std::collections::BTreeSet<_>>().len() == peers.len(),
+            "ERNIE requires one RTX and 1–8 distinct Sparks"),
     }
     // SAFETY: the caller supplies trusted artifacts. The blocking scheduler
     // releases the selector and all request placements before pair teardown.
-    let physical = match &topology { Topology::Pair(devices) => devices.to_vec(),
+    let physical = match &topology { Topology::Pair(devices, _) => devices.to_vec(),
         Topology::Spark { coordinator, .. } => vec![*coordinator] };
     let run = |engine: &super::backend::TargetBackend<'_, '_, '_>| {
         let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, max_sequences);
@@ -300,7 +322,7 @@ pub(crate) unsafe fn serve_target(
             })
     };
     match topology {
-        Topology::Pair(devices) => unsafe { with_resident_backend(input, &request, devices, native_library, program_manifest, run) },
+        Topology::Pair(devices, peers) => unsafe { with_resident_backend(input, &request, devices, peers, native_library, program_manifest, run) },
         Topology::Spark { coordinator, peers } => unsafe {
             with_spark_target(input, &request, coordinator, peers, native_library, program_manifest, |spark, fit| {
                 let device = spark.rank.stream.device;
@@ -357,6 +379,9 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     let mut rank = RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace)?;
     if request.drafter {
         let [admitted] = solved.draft_ranks.as_slice() else { anyhow::bail!("ERNIE Spark draft rank count") };
+        let [deferred] = solved.deferred_ranks.as_slice() else { anyhow::bail!("ERNIE Spark deferred rank count") };
+        rank.deferred = Some(std::cell::RefCell::new(super::super::deferred::DeferredHca::new(
+            rank.stream.clone(), 0, rank.cfg, deferred)?));
         rank.draft = Some(super::dspark::DraftLane::load(&rank, &programs, input, &package, admitted, draft_modules.context("missing measured ERNIE Spark draft modules")?)?);
         rank.configure_draft_graphs()?;
     }
@@ -429,6 +454,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         layout.host_cache_bytes = match host { "0" => Some(0), "4GiB" => Some(4 << 30), _ => None };
         layout.decode_graphs = false;
         layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
+        layout.tp2_dflash = drafter && gpus == 2;
         layout.concurrency = 8;
         layout.mimo_prefix_entries = entries;
         layout.mimo_prefix_mark_bytes = mark_mib << 20;
@@ -441,11 +467,11 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         let mut pool = PoolFacts::new(Context::resolve(cfg.max_position, Some(32768)), Some(2 << 20), UNIT_TOKENS);
         pool.target = Some(3 << 20);
         let raw = fit::FitRequest { gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
-            drafter, formats: KvFormats::DEFAULT, pool, onboard: Onboard::Auto, decode_rows,
+            drafter, draft_tp2: drafter && gpus == 2, formats: KvFormats::DEFAULT, pool, onboard: Onboard::Auto, decode_rows,
             device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,
             prefix_mark_slots: 0, host_cache_enabled: false, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None, graph_reserve: vec![] };
         let mut wider = raw.clone();
-        wider.spark_bytes = vec![115 << 30; 4];
+        wider.spark_bytes = vec![115 << 30; 9];
         assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, wider, 8, &mut prefix.clone(), SelectPlacement::Device, false).is_err());
         assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut prefix.clone(), SelectPlacement::Device, true).is_err());
         assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw.clone(), 8, &mut prefix.clone(), SelectPlacement::Host, false).is_err());

@@ -16,6 +16,7 @@ use cuteafd_loader::{
 use std::path::Path;
 
 pub(super) struct DraftWeights<'a> {
+    pub whole_outer: bool,
     pub projections: RankProjections<'a>,
     pub stages: super::stage::Stages<'a>,
     pub io: super::wave::WaveIo<'a>,
@@ -29,6 +30,8 @@ pub(super) struct DraftWeights<'a> {
 impl<'a> DraftWeights<'a> {
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, input: &PlanInput, package: &Path,
         rank: usize, ranks: usize, admitted: &DraftRank, modules: experts::PreloadedExpertModules<'a>) -> Result<Self> {
+        ensure!(ranks == admitted.ranks && (!admitted.whole_outer || ranks == 1),
+            "ERNIE draft placement differs from admission");
         let checkpoint = input.checkpoint();
         let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
         ensure!(cfg.dspark_taps == [40, 41, 42] && cfg.dspark_block == 7 && cfg.dspark_markov_rank == 256
@@ -37,7 +40,7 @@ impl<'a> DraftWeights<'a> {
         ensure!(noise == 1024, "ERNIE dSpark noise token differs from checkpoint contract");
         let catalog = input.expert_catalog()?;
         let manifest = catalog.exl3().context("ERNIE dSpark requires its native EXL3 package")?;
-        let plan = WeightPlan::draft(&cfg, checkpoint, rank, ranks, manifest)?;
+        let plan = WeightPlan::draft_with_outer(&cfg, checkpoint, rank, ranks, manifest, admitted.whole_outer)?;
         ensure!(plan.arena == admitted.arena, "ERNIE draft arena differs from checkpoint admission");
         let scratch_bytes = plan.projection_scratch(admitted.tap_rows)?.map(|s| s.packed_bytes()).transpose()?.unwrap_or(0);
         ensure!(scratch_bytes == admitted.projection_scratch, "ERNIE draft scratch differs from admission");
@@ -57,6 +60,6 @@ impl<'a> DraftWeights<'a> {
         experts::reconcile_arena(&experts, &admission, Category::Drafter, admitted.arena.bytes() as u64)?;
         ensure!(projections.scratch_bytes()? == scratch_bytes, "ERNIE draft bound scratch differs from admission");
         let projection_scratch = projections.scratch()?;
-        Ok(Self { projections, attention, experts, proposal, stages, io, noise, projection_scratch })
+        Ok(Self { whole_outer: admitted.whole_outer, projections, attention, experts, proposal, stages, io, noise, projection_scratch })
     }
 }
