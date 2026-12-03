@@ -447,35 +447,41 @@ mod tests {
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
         let device = Device { id: 0, library: &library };
-        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1, SLOTS)?,
-            &draft_ring_arena(0, SLOTS)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, SLOTS)?;
-        let payload = STAGES * V41DsparkCache::SLOT_BYTES;
-        let source = Allocation::new(device, payload + 16, Tag::prefix("ernie55_flash/test-ring-source"))?;
-        let captured = Allocation::new(device, payload + 16, Tag::prefix("ernie55_flash/test-ring-result"))?;
-        // The checkpoint config supplies distinct bytes for this copy test; it does not exercise attention.
-        let seed = include_bytes!("../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json");
-        for end in [126,127,128,254,255,256] {
-            let mut bytes = seed.iter().cycle().skip(end as usize).take(payload).copied().collect::<Vec<_>>();
-            bytes.extend(cursor_image(end));
-            library.copy_h2d(source.buffer, &bytes)?;
-            ctx.reset_slot(63)?;
-            ctx.transfer_mark(63, end, source.buffer, false)?;
-            assert_eq!(ctx.frontier(63)?, Some(end));
-            ctx.transfer_mark(63, end, captured.buffer, true)?;
-            let mut actual = vec![0; bytes.len()];
-            library.copy_d2h_quiescent(&mut actual, captured.buffer)?;
-            assert_eq!(actual, bytes);
+        for slots in [1, 4, 16, 17, 32, SLOTS] {
+            let last = slots - 1;
+            let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1, slots)?,
+                &draft_ring_arena(0, slots)?, V41DsparkCache::descriptor_bytes(slots)?, slots)?;
+            let payload = STAGES * V41DsparkCache::SLOT_BYTES;
+            let source = Allocation::new(device, payload + 16, Tag::prefix("ernie55_flash/test-ring-source"))?;
+            let captured = Allocation::new(device, payload + 16, Tag::prefix("ernie55_flash/test-ring-result"))?;
+            // The checkpoint config supplies distinct bytes for this copy test; it does not exercise attention.
+            let seed = include_bytes!("../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json");
+            for end in [126,127,128,254,255,256] {
+                let mut bytes = seed.iter().cycle().skip(end as usize).take(payload).copied().collect::<Vec<_>>();
+                bytes.extend(cursor_image(end));
+                library.copy_h2d(source.buffer, &bytes)?;
+                ctx.reset_slot(last)?;
+                ctx.transfer_mark(last, end, source.buffer, false)?;
+                assert_eq!(ctx.frontier(last)?, Some(end));
+                ctx.transfer_mark(last, end, captured.buffer, true)?;
+                let mut actual = vec![0; bytes.len()];
+                library.copy_d2h_quiescent(&mut actual, captured.buffer)?;
+                assert_eq!(actual, bytes);
+            }
+            if slots > 1 {
+                ctx.reset_slot(last-1)?;
+                ctx.transfer_mark(last-1, 256, source.buffer, false)?;
+            }
+            ctx.reset_slot(last)?;
+            assert!(ctx.transfer_mark(last, 257, source.buffer, false).is_err());
+            assert_eq!(ctx.frontier(last)?, None);
+            if slots > 1 { assert_eq!(ctx.frontier(last-1)?, Some(256)); }
+            assert!(ctx.frontier(slots).is_err());
+            // The same rank accepts the genuine saved cursor immediately after a
+            // stale one. No other live slot was quarantined by the read-only error.
+            ctx.transfer_mark(last, 256, source.buffer, false)?;
+            assert_eq!(ctx.frontier(last)?, Some(256));
         }
-        ctx.reset_slot(62)?;
-        ctx.transfer_mark(62, 256, source.buffer, false)?;
-        ctx.reset_slot(63)?;
-        assert!(ctx.transfer_mark(63, 257, source.buffer, false).is_err());
-        assert_eq!(ctx.frontier(63)?, None);
-        assert_eq!(ctx.frontier(62)?, Some(256));
-        // The same rank accepts the genuine saved cursor immediately after a
-        // stale one. No other live slot was quarantined by the read-only error.
-        ctx.transfer_mark(63, 256, source.buffer, false)?;
-        assert_eq!(ctx.frontier(63)?, Some(256));
         Ok(())
     }
 

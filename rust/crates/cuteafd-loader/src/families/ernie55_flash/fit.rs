@@ -673,6 +673,8 @@ impl FitRequest {
     /// Graphs capture only decode/verify sections (at most `decode_rows`
     /// wide) and no host offload, so the layout's census holds for any
     /// admitted prefill unit and wave count, with retained host off or on.
+    /// The stock measured ABI allocated all 64 physical state slots. Smaller
+    /// banks change captured descriptors/offsets and need a separate census.
     pub(crate) fn graph_layout(&self, cfg: &Ernie55FlashConfig, view: CoreView)
         -> Option<crate::serving_capacity::ernie55_graphs::ErnieGraphLayout> {
         if view != CoreView::K8Compact || self.formats != KvFormats::DEFAULT
