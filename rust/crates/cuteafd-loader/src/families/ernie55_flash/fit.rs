@@ -1042,7 +1042,8 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
             gpu, gpus, context, w.mla_stride, w.projection_scratch, usize::try_from(request.prefill_waves)?, request.state_slots,
             (request.attention == crate::placement::AttentionPlacement::Context).then_some(request.formats.mla))?;
         target_pinned.push(super::execution::ordered_h2d_pinned_bytes(request.stage_rows, context,
-            w.mla_stride, gpus, work.ordinary_slots, request.state_slots)?);
+            w.mla_stride, gpus, work.ordinary_slots, request.state_slots)? +
+            if request.attention == crate::placement::AttentionPlacement::Context { (context.div_ceil(256)*4) as u64 } else { 0 });
         let ordinary = (work.ordinary as u64).checked_mul(work.ordinary_slots as u64)
             .context("ERNIE ordinary slot extent overflow")?;
         let target_cache = super::execution::TargetCacheGeometry::for_rank(cfg, gpu, gpus,

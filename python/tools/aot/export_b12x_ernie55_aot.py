@@ -53,6 +53,7 @@ def programs(max_rows, max_context):
 def mla_programs(max_rows, max_context):
     """Published ERNIE MLA/DSA and HCA query ABIs consumed by the resident target."""
     from b12x.integration.cuteafd import ernie55_mla_dsa as mla
+    from b12x.integration.cuteafd import ernie55_context as context
 
     def entry(name, factory, *, capacity=max_rows, **kwargs):
         return "ernie55", name, name, dict(max_rows=capacity, **kwargs), partial(factory, **kwargs)
@@ -74,6 +75,12 @@ def mla_programs(max_rows, max_context):
     ])
     for kind in mla.MLA_KV_CACHES:
         out.append(entry(f"mla_attention_{mla.mla_kv_cache_tag(kind)}", mla.compile_ernie55_mla_attention_aot, kind=kind))
+    for op in ("scatter", "score", "fold", "partition", "gather", "combine"):
+        capacity = max_rows if op in ("scatter", "gather") else min(64, max_rows)
+        out.append(entry(f"context_{op}", getattr(context, f"compile_ernie55_context_{op}_aot"), capacity=capacity))
+    for kind in mla.MLA_KV_CACHES:
+        out.append(entry(f"context_partial_{mla.mla_kv_cache_tag(kind)}", context.compile_ernie55_context_partial_aot,
+                         capacity=min(64, max_rows), kind=kind))
     for heads in (32, 64):
         out.append(entry(f"hca_query_h{heads}", mla.compile_ernie55_hca_query_aot, heads=heads))
     return out

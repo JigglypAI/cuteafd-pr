@@ -2,6 +2,7 @@
 //! target attention inventory and shared scheduler backend are available.
 #[allow(dead_code)]
 pub(crate) mod cache;
+mod context;
 #[allow(dead_code)]
 pub(crate) mod experts;
 #[allow(dead_code)]

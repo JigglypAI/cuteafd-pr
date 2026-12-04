@@ -23,9 +23,8 @@ pub(super) const CONTEXT_MLA: &[&[&str]] = &[
     MLA[0], MLA[1], &["q_a", "kv_a", "q_c", "packed_mla"], MLA[3], MLA[4], MLA[5],
     &["iq", "ik", "iw", "index_query", "index_weights", "packed_index"],
     &["packed_mla", "packed_index"], &["query", "index_query", "index_weights"],
-    MLA[7], &["selected", "lengths", "local_selected", "local_lengths"],
-    &["query", "local_selected", "local_lengths", "latent", "lse", "attn_scratch"],
-    &["latent", "lse", "merged"], &["merged", "uv"],
+    MLA[7], &["query", "index_query", "index_weights", "selected", "lengths", "latent", "lse", "attn_scratch"],
+    &["uv"],
     MLA[10], MLA[11], MLA[12], MLA[13], MLA[14],
 ];
 

@@ -259,6 +259,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             ranks,
             admitted.attention,
             geometry.slots,
+            head_rows,
         )?;
         let phases = TargetPhases::new(device, native, forward.mla_native(), &stream)?;
         let head = device.own(|| TargetHead::new(device, ranks, head_rows))?;
@@ -1392,7 +1393,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 None => receive::Shape::HCA,
             })?;
             if let Some(owner) = cfg.mla_owner(layer, 2) {
-                let owned_layer = mla_ordinals[owner];
+                let context = self.ranks[owner].cache.context_rank().is_some();
+                let owned_layer = if context { mla_ordinals.iter().sum() } else { mla_ordinals[owner] };
                 mla_ordinals[owner] += 1;
                 let other = 1 - owner;
                 let prev = prev_ffn.take();
@@ -1429,22 +1431,17 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                         unsafe { attn.pre(layer, bucket_rows)?; }
                     }
                 }
-                unsafe {
-                    self.ranks[owner].rank_view(unit_slot, false)?.mla_select(
-                        owned_layer,
-                        bucket_rows,
-                        step.mla_width,
-                        step.table_stride,
-                    )?;
-                }
-                let local_delta = {
+                let local_delta = if context {
+                    let ranks = [self.ranks[0].rank_view(unit_slot, false)?, self.ranks[1].rank_view(unit_slot, false)?];
+                    unsafe { super::context::attend(layer, owned_layer, owner, &ranks, &self.exchange,
+                        bucket_rows, step.mla_width, step.table_stride, None, true)? }
+                } else {
                     let attn = self.ranks[owner].rank_view(unit_slot, false)?;
                     let delta = attn.b("delta")?;
                     unsafe {
-                        self.ranks[owner].graphs.run(
-                            Key::new(layer, bucket_rows, Section::MlaPost, false),
-                            || attn.mla_post(layer, owned_layer, bucket_rows, delta),
-                        )?;
+                        attn.mla_select(owned_layer, bucket_rows, step.mla_width, step.table_stride)?;
+                        self.ranks[owner].graphs.run(Key::new(layer, bucket_rows, Section::MlaPost, false),
+                            || attn.mla_post(layer, owned_layer, bucket_rows, delta))?;
                     }
                     delta
                 };
@@ -1739,7 +1736,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             // SAFETY: the caller initialized the visible cache and retained
             // both expert halves. The same pair stages serve packed prefill.
             unsafe {
-                self.attention_resident(0, input, layer)?;
+                self.attention_resident_mode(0, input, layer, false, false)?;
                 self.ffn_unit(0, input, layer, cuteafd_transport::ExpertV2SourceKind::Decode)?;
                 if self.ranks[0].draft.is_some() && (40..=42).contains(&layer) {
                     for rank in &self.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, 0, input.tokens.len())?; }
@@ -1782,10 +1779,10 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
     unsafe fn attention_resident(&mut self, slot: usize, input: &UnitInput, layer: usize) -> Result<()> {
         // Every complete layer writes the second residual in attention and
         // restores the first in its FFN. The head reads the first residual.
-        unsafe { self.attention_resident_mode(slot, input, layer, false) }
+        unsafe { self.attention_resident_mode(slot, input, layer, false, true) }
     }
 
-    unsafe fn attention_resident_mode(&mut self, slot: usize, input: &UnitInput, layer: usize, deferred: bool) -> Result<()> {
+    unsafe fn attention_resident_mode(&mut self, slot: usize, input: &UnitInput, layer: usize, deferred: bool, prefill: bool) -> Result<()> {
         let cfg = self.ranks[0].cfg;
         self.enter(match cfg.mla_owner(layer, 2) {
             Some(owner) => receive::Shape::mla(owner)?,
@@ -1795,6 +1792,28 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             self.ranks[0].rank_view(slot, false)?,
             self.ranks[1].rank_view(slot, false)?,
         ];
+        if let Some(owner) = cfg.mla_owner(layer, 2).filter(|_| ranks[0].cache.context_rank().is_some()) {
+            let ordinal = cfg.mla_layers().iter().position(|&l| l == layer).context("ERNIE context layer ordinal")?;
+            let mla = ranks[owner].cache.mla_batch(&input.batch, ranks[owner].section.context())?;
+            let rows = mla.positions.len();
+            for r in &ranks {
+                r.section.upload(&mla)?;
+                unsafe { r.pre(layer, rows)?; }
+            }
+            let delta = unsafe {
+                ranks[owner].mla_pre(layer, ordinal, rows)?;
+                super::context::attend(layer, ordinal, owner, &ranks, &self.exchange, rows, mla.width,
+                    mla.table_stride, prefill.then_some(&mla), false)?
+            };
+            let other = 1-owner;
+            let output = receive::ATTENTION_SLOTS[1];
+            let bytes = rows * 4096 * 2;
+            self.exchange.push(owner, output, delta.ptr, bytes)?;
+            self.exchange.wait(other, output)?;
+            let remote = Buffer { ptr: self.exchange.recv(other, output)?, bytes, device_id: self.exchange.device(other), flags: 0 };
+            unsafe { ranks[other].post(rows, remote)?; ranks[owner].post(rows, delta)?; }
+            return Ok(());
+        }
         let exchange = Some((&self.exchange, &self.meet, receive::ATTENTION_SLOTS));
         // The ordinary and deferred paths share the identical compute call.
         if deferred {

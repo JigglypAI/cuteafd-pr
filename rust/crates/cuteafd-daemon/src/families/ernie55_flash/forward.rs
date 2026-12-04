@@ -243,7 +243,12 @@ impl<'w, 'a> Forward<'w, 'a> {
         let a = format!("model.layers.{layer}.self_attn");
         let i = format!("{a}.core_attention.indexer");
         let b = |name| unit.buffer(name);
-        let (kv, index) = cache.mla_banks(owned_layer)?;
+        let (slots, kv, index) = if cache.context_rank().is_some() {
+            (b("pack_slots")?, b("packed_mla")?, b("packed_index")?)
+        } else {
+            let (kv, index) = cache.mla_banks(owned_layer)?;
+            (b("slots")?, kv, index)
+        };
         ensure!(cache.mla_format() == self.mla.format() && unit.context() == self.mla.context()
             && stream.device.id == self.device.id && rows > 0 && rows <= self.query_rows
             && phase.bytes >= self.mla.context() * 64 * 4, "ERNIE MLA rank geometry");
@@ -255,7 +260,7 @@ impl<'w, 'a> Forward<'w, 'a> {
             self.mla_kv_a(layer, rows, x, b("kv_a")?, scratch, stream)?;
             self.mla.rank_pack([
                 b("q_a")?, b("kv_a")?, t("q_a_layernorm.weight")?, t("kv_a_layernorm.weight")?,
-                b("positions")?, b("slots")?, phase, b("q_c")?, kv,
+                b("positions")?, slots, phase, b("q_c")?, kv,
             ], rows, stream)?;
             self.weights.project(&format!("{a}.q_b_proj"), rows, b("q_c")?, b("q_b")?, scratch, stream)?;
             self.mla.row_launch("ernie55_mla_q_absorb", [
@@ -270,7 +275,7 @@ impl<'w, 'a> Forward<'w, 'a> {
             self.mla.row_launch("ernie55_index_post", [
                 b("iq")?, b("ik")?, b("iw")?, self.weights.tensor(&format!("{i}.k_norm.weight"))?,
                 self.weights.tensor(&format!("{i}.k_norm.bias"))?,
-                b("positions")?, b("slots")?, phase, b("index_query")?, b("index_weights")?, index,
+                b("positions")?, slots, phase, b("index_query")?, b("index_weights")?, index,
             ], rows, stream)
         })
     }
@@ -288,9 +293,14 @@ impl<'w, 'a> Forward<'w, 'a> {
         cache: &CacheRank<'_>,
         unit: &AttentionUnit<'_>,
     ) -> Result<()> {
+        let (_, index) = cache.mla_banks(owned_layer)?;
+        unsafe { self.mla_select_from(index, rows, width, table_stride, unit) }
+    }
+
+    pub(super) unsafe fn mla_select_from(&self, index: Buffer, rows: usize, width: usize,
+        table_stride: usize, unit: &AttentionUnit<'_>) -> Result<()> {
         let stream = unit.stream();
         let b = |name| unit.buffer(name);
-        let (_, index) = cache.mla_banks(owned_layer)?;
         self.device.run(|| unsafe {
             self.mla.select([
                 b("index_query")?, b("index_weights")?, index, b("positions")?, b("sequence_ids")?,
@@ -314,17 +324,32 @@ impl<'w, 'a> Forward<'w, 'a> {
         unit: &AttentionUnit<'_>,
         scratch: Option<&ProjectionScratch<'_>>,
     ) -> Result<()> {
+        let (kv, _) = cache.mla_banks(owned_layer)?;
+        unsafe {
+            self.mla_attend_from(layer, kv, rows, unit)?;
+            self.mla_finish(layer, rows, unit.buffer("latent")?, output, unit, scratch)
+        }
+    }
+
+    pub(super) unsafe fn mla_attend_from(&self, layer: usize, kv: Buffer, rows: usize,
+        unit: &AttentionUnit<'_>) -> Result<()> {
+        let stream = unit.stream();
+        let b = |name| unit.buffer(name);
+        let sink = self.weights.tensor(&format!("model.layers.{layer}.self_attn.core_attention.softmax_offset"))?;
+        self.device.run(|| unsafe {
+            self.mla.attention([b("query")?, kv, b("selected")?, b("lengths")?, sink,
+                b("latent")?, b("lse")?, b("attn_scratch")?], rows, stream)
+        })
+    }
+
+    pub(super) unsafe fn mla_finish(&self, layer: usize, rows: usize, latent: Buffer, output: Buffer,
+        unit: &AttentionUnit<'_>, scratch: Option<&ProjectionScratch<'_>>) -> Result<()> {
         let stream = unit.stream();
         let a = format!("model.layers.{layer}.self_attn");
         let b = |name| unit.buffer(name);
-        let (kv, _) = cache.mla_banks(owned_layer)?;
         let t = |suffix: &str| self.weights.tensor(&format!("{a}.{suffix}"));
         self.device.run(|| unsafe {
-            self.mla.attention([
-                b("query")?, kv, b("selected")?, b("lengths")?, t("core_attention.softmax_offset")?,
-                b("latent")?, b("lse")?, b("attn_scratch")?,
-            ], rows, stream)?;
-            self.mla.row_launch("ernie55_mla_uv", [b("latent")?, t("kv_b_proj.uv")?, b("uv")?], rows, stream)?;
+            self.mla.row_launch("ernie55_mla_uv", [latent, t("kv_b_proj.uv")?, b("uv")?], rows, stream)?;
             self.native.vha_partial(true, b("uv")?, t("vha_postmix_U")?, b("vha")?, rows, stream)?;
             self.native.mla_vha_apply([b("uv")?, t("vha_postmix_V")?, b("vha")?, b("mixed")?], rows, stream)?;
             self.weights.project(&format!("{a}.gate_proj"), rows, b("q_c")?, b("gate_logits")?, scratch, stream)?;

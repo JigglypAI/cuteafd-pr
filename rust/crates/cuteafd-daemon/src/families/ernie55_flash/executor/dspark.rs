@@ -240,7 +240,7 @@ impl<'w,'a> PairExecutor<'w,'a> {
                 pair.begin_resident(0, &wave.input)?;
                 for layer in 0..pair.ranks[0].cfg.layers {
                     unsafe {
-                        pair.attention_resident_mode(0, &wave.input, layer, true)?;
+                        pair.attention_resident_mode(0, &wave.input, layer, true, false)?;
                         pair.ffn_unit(0, &wave.input, layer, cuteafd_transport::ExpertV2SourceKind::Decode)?;
                         for rank in &pair.ranks { rank.tap_draft(layer, rank.slot(0)?.buffer("residual")?, wave.first, rows)?; }
                     }

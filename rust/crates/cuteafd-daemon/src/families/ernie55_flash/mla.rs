@@ -27,6 +27,8 @@ pub(super) fn check_all_programs(programs: &Programs<'_>, rows: usize, context: 
 
 pub(crate) struct MlaNative<'a> {
     programs: BTreeMap<String, BoundProgram<'a>>,
+    context_split: bool,
+    pub(super) partial_name: String,
     rank_pack: String,
     attention: String,
     rows: usize,
@@ -44,6 +46,7 @@ impl<'a> MlaNative<'a> {
         context: usize,
         format: MlaKvLayout,
         stride: usize,
+        context_split: bool,
     ) -> Result<Self> {
         ensure!(
             (1..=4096).contains(&rows)
@@ -53,7 +56,8 @@ impl<'a> MlaNative<'a> {
         );
         let mut loaded = BTreeMap::new();
         let [rank_pack, attention] = mla_program_names(format, stride);
-        for c in contracts(format, stride) {
+        let extra = context_split.then(|| cuteafd_loader::families::ernie55_flash::programs::context_contracts(format));
+        for c in contracts(format, stride).into_iter().chain(extra.into_iter().flatten()) {
             c.validate(programs.spec(&c.name)?, rows, context)?;
             let program = programs.bound(&c.name, c.pointers)?;
             loaded.insert(c.name, program);
@@ -61,6 +65,8 @@ impl<'a> MlaNative<'a> {
         Ok(Self {
             programs: loaded,
             rank_pack,
+            context_split,
+            partial_name: format!("ernie55_context_partial_{}", format.program_tag()),
             attention,
             rows,
             context,
@@ -179,6 +185,18 @@ impl<'a> MlaNative<'a> {
         }
     }
 
+    /// # Safety
+    /// All operands may be accessed from this stream through the enabled TP2
+    /// peer mapping. The caller orders producers and all remote consumers.
+    pub(super) unsafe fn launch_context<const N: usize, const M: usize>(
+        &self, name: &str, buffers: [Buffer; N], scalars: &[i32; M], stream: &Stream<'_>,
+    ) -> Result<()> {
+        ensure!(self.context_split && buffers.iter().all(|b| !b.ptr.is_null()), "ERNIE context operands");
+        let program = self.programs.get(name).with_context(|| format!("missing ERNIE program {name}"))?;
+        let values = scalars.map(Scalar::I32);
+        stream.device.run(|| unsafe { program.launch(&buffers.map(|b| b.ptr), &values, stream.raw) })
+    }
+
     unsafe fn launch<const N: usize>(
         &self,
         name: &str,
@@ -286,10 +304,11 @@ impl<'a> AttentionUnit<'a> {
         ranks: usize,
         admitted: usize,
         state_slots: usize,
+        decode_rows: usize,
     ) -> Result<Self> {
         let (rows, context) = (native.rows, native.context);
-        let layout = cuteafd_loader::families::ernie55_flash::execution::SectionLayout::new(
-            rows, context, native.stride, ranks, state_slots,
+        let layout = cuteafd_loader::families::ernie55_flash::execution::SectionLayout::for_placement(
+            rows, context, native.stride, ranks, state_slots, native.context_split.then_some((native.format, decode_rows)),
         )?;
         ensure!(layout.backing.bytes() == admitted, "ERNIE section workspace admission");
         let arena = stream.device.run(|| {
@@ -307,7 +326,12 @@ impl<'a> AttentionUnit<'a> {
             stream,
         };
         out.stream.device.run(|| {
-            for &name in cuteafd_loader::families::ernie55_flash::execution::SECTION_H2D_PLANES {
+            if native.context_split {
+                let slots: Vec<i32> = (0..i32::try_from(rows)?).collect();
+                out.stream.device.library.copy_h2d(out.buffer("pack_slots")?, word_bytes(&slots))?;
+            }
+            for name in cuteafd_loader::families::ernie55_flash::execution::SECTION_H2D_PLANES.iter().copied()
+                .chain(native.context_split.then_some("gather_pages")) {
                 // SAFETY: stable owned arena view on its exclusive stage stream.
                 unsafe {
                     out.stream
@@ -345,6 +369,13 @@ impl<'a> AttentionUnit<'a> {
     }
     pub fn context(&self) -> usize {
         self.context
+    }
+
+    pub(super) fn upload_context_table(&self, name: &str, table: &[i32]) -> Result<()> {
+        ensure!(matches!(name, "gather_pages" | "pages"), "ERNIE prefill context table");
+        self.stream.device.run(|| unsafe {
+            self.stream.device.library.copy_h2d_reserved(self.buffer(name)?, word_bytes(table), self.stream.raw)
+        })
     }
 
     /// Stage the ordinary HCA metadata before the section.
@@ -477,6 +508,34 @@ mod tests {
                     spec.geometry["kv_cache"] = serde_json::json!(if format == MlaKvLayout::Fp8 { "bf16" } else { "fp8" });
                     assert!(c.validate(&spec, rows, 1).is_err());
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the native ERNIE Context AOT receipt"]
+    fn exported_context_programs_match_runtime_and_fit() -> Result<()> {
+        use cuteafd_core::PhysicalKvLayout;
+        use cuteafd_loader::families::ernie55_flash::programs::context_contracts;
+        let path = std::env::var("CUTEAFD_ERNIE_CONTEXT_RECEIPT")?;
+        let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let rows = receipt["rows"].as_u64().context("ERNIE receipt row capacity")? as usize;
+        let programs = receipt["programs"].as_array().context("ERNIE receipt entries")?;
+        for &format in MlaKvLayout::ALL {
+            for c in context_contracts(format) {
+                let p = programs.iter().find(|p| p["name"] == c.name).context("missing Context export")?;
+                let abi = &p["abi"];
+                let pointers = abi["pointers"].as_array().context("Context pointers")?.iter()
+                    .map(|v| v[0].as_str().map(String::from).context("Context pointer name")).collect::<Result<Vec<_>>>()?;
+                let scalars = abi["scalars"].as_array().context("Context scalars")?;
+                assert!(scalars.iter().all(|s| s[1] == "int32"));
+                let hidden = p["geometry"]["runtime_sm_count"] == true;
+                if hidden { assert_eq!(scalars.last().unwrap()[0], "device_sm_count"); }
+                let spec = ProgramSpec { name: c.name.clone(), pointers,
+                    scalar_kinds: vec![b'i'; scalars.len() - usize::from(hidden)], capacity_rows: rows.try_into()?,
+                    scratch: serde_json::from_value(p["scratch_bytes_at_capacity"].clone())?, geometry: p["geometry"].clone() };
+                c.validate(&spec, rows, receipt["context"].as_u64().context("receipt context")? as usize)?;
             }
         }
         Ok(())

@@ -227,11 +227,40 @@ pub fn mla_contracts(format: MlaKvLayout, stride: usize) -> Vec<MlaContract> {
     ]
 }
 
+pub fn context_contracts(format: MlaKvLayout) -> Vec<MlaContract> {
+    let op = |name: &str, pointers: &'static [&'static str], geometry| MlaContract {
+        name: format!("ernie55_context_{name}"), pointers, geometry,
+    };
+    use serde_json::json;
+    vec![
+        op("scatter", &["packed_mla", "packed_index", "slots", "mla0", "mla1", "idx0", "idx1"], json!({"page_rows":256, "index_record_bytes":132})),
+        op("score", &["query", "weights", "local_cache", "positions", "sequence_ids", "pages",
+            "logits", "tile_bounds", "values_alt", "indices_alt", "selected", "prefix"], json!({"page_rows":256,"heads":64,"super_chunk":8192,"index_record_bytes":132})),
+        op("fold", &["query", "weights", "cache0", "cache1", "positions", "sequence_ids", "pages",
+            "logits", "tile_bounds", "prefix", "values", "indices", "values_alt", "indices_alt", "selected", "lengths"], json!({"page_rows":256,"heads":64,"super_chunk":8192,"index_record_bytes":132})),
+        op("partition", &["selected", "lengths", "selected0", "lengths0", "selected1", "lengths1"], json!({"page_rows":256,"union":2176})),
+        op("gather", &["mla0", "mla1", "idx0", "idx1", "pages", "staged_mla", "staged_index"], json!({"page_rows":256, "index_record_bytes":132})),
+        op("combine", &["o0", "l0", "o1", "l1", "sink", "out"], json!({"heads":64,"has_sink":true})),
+        op(&format!("partial_{}", format.program_tag()),
+            &["query","cache","selected","lengths","latent","lse","scratch"],
+            json!({"record_bytes": format.record_bytes(), "heads":64, "lse_base":2, "has_sink":false, "runtime_sm_count":true, "max_rows":64})),
+    ]
+}
+
 impl MlaContract {
     pub fn validate(&self, spec: &ProgramSpec, rows: usize, context: usize) -> Result<()> {
         let selector = self.name == "ernie55_index_select";
-        let attention = self.name.starts_with("ernie55_mla_attention_");
+        let attention = self.name.starts_with("ernie55_mla_attention_") || self.name.starts_with("ernie55_context_partial_");
         let phase = self.name == "ernie55_mla_phase";
+        let scalars: &[u8] = match self.name.as_str() {
+            "ernie55_context_score" => b"iiiii",
+            "ernie55_context_fold" => b"iiii",
+            "ernie55_context_scatter" | "ernie55_context_gather" => b"ii",
+            "ernie55_index_select" => b"iii",
+            _ => b"i",
+        };
+        let capacity = if phase { context } else if self.name.starts_with("ernie55_context_")
+            && !matches!(self.name.as_str(), "ernie55_context_scatter" | "ernie55_context_gather") { rows.min(64) } else { rows };
         ensure!(
             spec.name == self.name
                 && spec
@@ -240,12 +269,8 @@ impl MlaContract {
                     .map(String::as_str)
                     .eq(self.pointers.iter().copied())
                 && spec.scalar_kinds
-                    == if selector {
-                        b"iii".as_slice()
-                    } else {
-                        b"i".as_slice()
-                    }
-                && spec.capacity_rows as usize >= if phase { context } else { rows },
+                    == scalars
+                && spec.capacity_rows as usize >= capacity,
             "{}: MLA-DSA ABI/capacity mismatch",
             self.name
         );
@@ -361,6 +386,12 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
         let target = super::projections::WeightPlan::target(cfg, checkpoint, rank, ranks, request.attention)?;
         let mut names = BTreeSet::new();
         add_target(&manifest, &mut names, rank, ranks, request.stage_rows, context, request.formats.mla, &target)?;
+        if request.attention == crate::placement::AttentionPlacement::Context {
+            for contract in context_contracts(request.formats.mla) {
+                contract.validate(&selected_spec(&manifest, &contract.name)?, request.stage_rows, context)?;
+                names.insert(contract.name);
+            }
+        }
         if let Some(draft) = draft.filter(|_| rank < request.draft_world()) {
             let world = request.draft_world();
             let plan = super::projections::WeightPlan::draft_with_outer(cfg, checkpoint, rank, world, draft, ranks == 2 && world == 1)?;

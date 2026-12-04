@@ -281,7 +281,7 @@ impl WorkspaceAdmission {
         Ok(Self {
             ordinary_slots,
             ordinary: ordinary_unit_layout(rows, ranks)?.bytes(),
-            attention: SectionLayout::for_placement(rows, context, mla_stride, ranks, state_slots, context_mla)?.backing.bytes(),
+            attention: SectionLayout::for_placement(rows, context, mla_stride, ranks, state_slots, context_mla.map(|format| (format, head_rows)))?.backing.bytes(),
             projection,
             phases: target_phase_bytes(context),
             head: target_head_layout(head_rows, rank, ranks)?.bytes(),
@@ -467,8 +467,8 @@ impl SectionLayout {
     }
 
     pub fn for_placement(rows: usize, context: usize, kv_a_stride: usize, ranks: usize,
-        state_slots: usize, context_mla: Option<cuteafd_core::MlaKvLayout>) -> Result<Self> {
-        ensure!(context_mla.is_none() || ranks == 2, "ERNIE context scratch requires TP2");
+        state_slots: usize, context_mla: Option<(cuteafd_core::MlaKvLayout, usize)>) -> Result<Self> {
+        ensure!(context_mla.is_none_or(|(_, decode)| ranks == 2 && (1..=64).contains(&decode) && decode <= rows), "ERNIE context scratch requires TP2");
         ensure!((1..=4096).contains(&rows) && (1..=1048576).contains(&context)
             && matches!(kv_a_stride,576|640) && matches!(ranks, 1|2), "ERNIE section geometry");
         super::fit::validate_state_slots(state_slots)?;
@@ -485,10 +485,9 @@ impl SectionLayout {
             ("q_c", bf(1024)), ("query", bf(64*576)), ("selected", fp(2176)), ("lengths", fp(1)),
             ("latent", bf(64*512)), ("attn_scratch", rows * MLA_ATTENTION_SCRATCH_PER_ROW),
         ].into_iter().chain(SELECTOR_SCRATCH.map(|(n, b)| (n, b * rows)));
-        let mla = if let Some(format) = context_mla {
+        let mla = if let Some((format, _)) = context_mla {
             SectionScratch::new(mla_planes.chain([
                 ("packed_mla", rows * format.record_bytes()), ("packed_index", rows * kv::INDEXER_KEY_BYTES),
-                ("local_selected", fp(2176)), ("local_lengths", fp(1)), ("merged", bf(64*512)),
             ]), section_scratch::CONTEXT_MLA)?
         } else {
             SectionScratch::new(mla_planes, section_scratch::MLA)?
@@ -515,8 +514,19 @@ impl SectionLayout {
             ("compressor", fp(5)), ("swa_write_slots", fp(1)), ("swa_read_slots", fp(128)),
             ("pages", rows.min(state_slots) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4),
         ];
-        if context_mla.is_some() {
-            backing_planes.extend([("pack_slots", fp(1)), ("no_sink", 64 * 2)]);
+        if let Some((format, decode)) = context_mla {
+            let stage_pages = context.div_ceil(kv::HCA_SOURCE_PAGE);
+            let stage_tokens = stage_pages * kv::HCA_SOURCE_PAGE;
+            backing_planes.extend([
+                ("pack_slots", fp(1)), ("gather_pages", stage_pages * 4),
+                ("staged_mla", stage_tokens * format.record_bytes()),
+                ("staged_index", stage_tokens * kv::INDEXER_KEY_BYTES),
+                ("merged", bf(64*512)),
+                ("peer_query", decode*64*576*2), ("peer_index_query", decode*64*128*2),
+                ("peer_index_weights", decode*64*4), ("local_selected", decode*2176*4),
+                ("local_lengths", decode*4), ("peer_latent", decode*64*512*2),
+                ("peer_lse", decode*64*4), ("tile_bounds", decode*128*4),
+            ]);
         }
         let backing = layout("ernie55_flash.section", backing_planes)?;
         Ok(Self { backing, mla, hca, ffn })
