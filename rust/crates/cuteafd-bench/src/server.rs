@@ -187,10 +187,52 @@ pub(crate) fn speculator(family: Option<&str>, settings: &[Setting]) -> Option<S
     None
 }
 
+/// How a numeric `split-device` divides attention across the RTX pair, named
+/// after the resolved `attention-placement` (a mixed placement names each
+/// attention kind). A report without that setting keeps the earlier rule: a
+/// numeric `split-device` is a head split.
+fn split_label(settings: &[Setting]) -> Option<String> {
+    use cuteafd_loader::placement::AttentionPlacement;
+    setting(settings, &["split-device"])?.parse::<usize>().ok()?;
+    let name = |mode: &str| mode.parse::<AttentionPlacement>().ok().map(|mode| match mode {
+        AttentionPlacement::Heads => "head split",
+        AttentionPlacement::Context => "context split",
+        AttentionPlacement::Layers => "layer split",
+    });
+    let resolved = settings.iter().filter(|s| s.name == "attention-placement")
+        .max_by_key(|s| s.source == "resolved").and_then(|s| s.value.as_deref());
+    let Some(placement) = resolved else { return Some("head split".into()) };
+    if let Some(label) = name(placement) {
+        return Some(label.into());
+    }
+    let mixed = placement.strip_prefix("mixed (").and_then(|kinds| kinds.strip_suffix(')')).and_then(|kinds|
+        kinds.split(", ").map(|kind| kind.split_once('=').and_then(|(kind, mode)| Some(format!("{kind} {}", name(mode)?))))
+            .collect::<Option<Vec<_>>>());
+    // An unresolved value (`auto`) says nothing new: keep the earlier rule.
+    Some(mixed.map_or_else(|| "head split".into(), |kinds| kinds.join(", ")))
+}
+
+/// Re-derives the split named in a saved report's layout from its recorded
+/// settings, so a re-rendered export labels the split under the rule in force now.
+/// Only the `N RTX (…)` segment changes; the rest of the stored layout is kept.
+pub fn relabel_layout(configuration: &mut Configuration) {
+    let Some(layout) = configuration.layout.as_deref() else { return };
+    let (first, rest) = layout.split_once(" · ").map_or((layout, None), |(first, rest)| (first, Some(rest)));
+    let gpus = first.split_once(" (").map_or(first, |(gpus, _)| gpus);
+    if !gpus.ends_with(" RTX") {
+        return;
+    }
+    let mut head = gpus.to_string();
+    if let Some(split) = split_label(&configuration.settings) {
+        head.push_str(&format!(" ({split})"));
+    }
+    configuration.layout = Some(rest.map_or_else(|| head.clone(), |rest| format!("{head} · {rest}")));
+}
+
 fn layout(hardware: &Hardware, settings: &[Setting]) -> String {
     let mut parts = vec![format!("{} RTX", hardware.used_gpus())];
-    if setting(settings, &["split-device"]).is_some_and(|value| value.parse::<usize>().is_ok()) {
-        parts[0].push_str(" (head split)");
+    if let Some(split) = split_label(settings) {
+        parts[0].push_str(&format!(" ({split})"));
     }
     match hardware.sparks.len() {
         0 => parts.push("experts on the coordinator".into()),
@@ -366,8 +408,46 @@ mod tests {
     #[test]
     fn resolved_absent_split_is_not_a_head_split() {
         let hardware = Hardware::default();
-        assert!(!layout(&hardware, &[s("split-device", "none", None, "resolved")]).contains("head split"));
-        assert!(layout(&hardware, &[s("split-device", "1", None, "resolved")]).contains("head split"));
+        assert!(!layout(&hardware, &[s("split-device", "none", None, "resolved")]).contains("split"));
+        assert!(!layout(&hardware, &[s("split-device", "none", None, "resolved"),
+            s("attention-placement", "heads", Some("heads"), "resolved")]).contains("split"));
+        // Reports without a resolved attention placement keep the split-device rule.
+        assert!(layout(&hardware, &[s("split-device", "1", None, "resolved")]).contains("(head split)"));
+        assert!(layout(&hardware, &[s("split-device", "1", None, "cli"),
+            s("attention-placement", "heads", Some("heads"), "resolved")]).contains("(head split)"));
+    }
+
+    #[test]
+    fn split_label_follows_the_resolved_attention_placement() {
+        let hardware = Hardware::default();
+        let split = |placement: &str| layout(&hardware, &[s("split-device", "1", None, "cli"),
+            s("attention-placement", "auto", Some("auto"), "env"),
+            s("attention-placement", placement, Some("layers"), "resolved")]);
+        assert!(split("layers").contains("(layer split)"), "{}", split("layers"));
+        assert!(!split("layers").contains("head split"));
+        assert!(split("context").contains("(context split)"));
+        assert!(split("heads").contains("(head split)"));
+        assert!(split("mixed (Dsa=context, Kda=heads)").contains("(Dsa context split, Kda head split)"));
+    }
+
+    #[test]
+    fn relabel_layout_rewrites_only_the_split_of_a_saved_layout() {
+        let mut configuration = Configuration { layout: Some("2 RTX (head split) · experts on the coordinator".into()),
+            settings: vec![s("split-device", "1", None, "cli"), s("attention-placement", "layers", Some("layers"), "resolved")],
+            ..Configuration::default() };
+        relabel_layout(&mut configuration);
+        assert_eq!(configuration.layout.as_deref(), Some("2 RTX (layer split) · experts on the coordinator"));
+        configuration.settings[1].value = Some("heads".into());
+        relabel_layout(&mut configuration);
+        assert_eq!(configuration.layout.as_deref(), Some("2 RTX (head split) · experts on the coordinator"));
+        let mut single = Configuration { layout: Some("1 RTX · experts TP2 over 2 Sparks".into()),
+            settings: vec![s("attention-placement", "layers", Some("layers"), "resolved")], ..Configuration::default() };
+        relabel_layout(&mut single);
+        assert_eq!(single.layout.as_deref(), Some("1 RTX · experts TP2 over 2 Sparks"));
+        let mut planner = Configuration { layout: Some("planner-only: 1 capped coordinator + 6 Sparks".into()),
+            settings: vec![s("split-device", "1", None, "cli")], ..Configuration::default() };
+        relabel_layout(&mut planner);
+        assert_eq!(planner.layout.as_deref(), Some("planner-only: 1 capped coordinator + 6 Sparks"));
     }
 
     #[test]

@@ -160,10 +160,12 @@ pub(crate) fn run(args: BenchArgs) -> Result<()> {
             Ok(())
         }
         Some(BenchAction::Export { json, out, root, export }) => {
-            let report: cuteafd_bench::report::Report = serde_json::from_str(&std::fs::read_to_string(&json)?)?;
+            let mut report: cuteafd_bench::report::Report = serde_json::from_str(&std::fs::read_to_string(&json)?)?;
             // The exports re-render under the rule in force now (an nvidia NVFP4
             // card's absolute fidelity is informational, not a gate), so the
-            // report is not reconciled here.
+            // report is not reconciled here. The layout's split label is derived
+            // from the recorded settings, so it follows the current rule too.
+            cuteafd_bench::server::relabel_layout(&mut report.server.configuration);
             let out = out.unwrap_or_else(|| cuteafd_bench::cli::default_dir(&root, &report));
             for path in cuteafd_bench::cli::write_exports(&report, &out, &export)? {
                 eprintln!("wrote {}", path.display());
