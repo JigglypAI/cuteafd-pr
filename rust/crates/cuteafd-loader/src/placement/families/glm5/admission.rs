@@ -1712,7 +1712,7 @@ fn ordinary_heap_subset(component: &Component) -> bool {
             && !matches!(template.id.as_str(), "glm.media.cache" | "glm.scoring.host_logits"),
         ComponentKind::Sequential(group) => !group.members.is_empty()
             && group.members.iter().all(|owner| owner.location == Location::HOST),
-        ComponentKind::Allowance(allowance) => allowance.location == Location::HOST,
+        ComponentKind::Allowance(allowance) | ComponentKind::PhysicalAllowance(allowance) => allowance.location == Location::HOST,
         ComponentKind::Reservation(_) | ComponentKind::ResidentWeight(_)
             | ComponentKind::DriverPageTables { .. } | ComponentKind::AllocationGranularity(_) => false,
     }

@@ -1170,7 +1170,7 @@ fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
                 }
                 if c == 64 {
                     baseline = Some(solved.target_ranks.iter().enumerate().map(|(rank, target)| {
-                        let stride = fit::coordinator_weights(&cfg, input.checkpoint(), rtx, 128).unwrap()[rank].mla_stride;
+                        let stride = fit::coordinator_weights(&cfg, input.checkpoint(), rtx, 128, request.attention).unwrap()[rank].mla_stride;
                         let section = execution::SectionLayout::new(128, target.context, stride, rtx, 64).unwrap();
                         (64*target.cache.kv.slot_bytes(), section.backing.view("pages").unwrap().bytes() as u64,
                             solved.draft_ranks.get(rank).map_or(0, |d| d.context.bytes() as u64), target.workspace.ordinary, target.cache.marks)
