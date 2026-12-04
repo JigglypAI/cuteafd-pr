@@ -53,6 +53,7 @@ impl<'a> RankWeights<'a> {
         rows: usize,
         context: usize,
         admitted: usize,
+        attention: cuteafd_loader::placement::AttentionPlacement,
     ) -> Result<Self> {
         ensure!(
             matches!(ranks, 1 | 2)
@@ -62,7 +63,7 @@ impl<'a> RankWeights<'a> {
                 && context as u64 <= cfg.max_position,
             "ERNIE target rank capacity"
         );
-        let plan = WeightPlan::target(cfg, checkpoint, rank, ranks)?;
+        let plan = WeightPlan::target(cfg, checkpoint, rank, ranks, attention)?;
         let native = device.run(|| NativeTarget::load(programs, ranks, rows, context))?;
         let projections =
             RankProjections::load(device, programs, checkpoint, &plan, rows, admitted)?;

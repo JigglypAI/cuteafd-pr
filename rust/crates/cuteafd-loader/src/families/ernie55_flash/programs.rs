@@ -358,7 +358,7 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
         .context("ERNIE dSpark requires EXL3 expert inventory")?) } else { None };
     let mut selected = Vec::with_capacity(ranks);
     for rank in 0..ranks {
-        let target = super::projections::WeightPlan::target(cfg, checkpoint, rank, ranks)?;
+        let target = super::projections::WeightPlan::target(cfg, checkpoint, rank, ranks, request.attention)?;
         let mut names = BTreeSet::new();
         add_target(&manifest, &mut names, rank, ranks, request.stage_rows, context, request.formats.mla, &target)?;
         if let Some(draft) = draft.filter(|_| rank < request.draft_world()) {

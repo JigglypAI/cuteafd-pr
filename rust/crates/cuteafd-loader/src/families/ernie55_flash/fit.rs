@@ -136,11 +136,11 @@ pub fn tensor_charges(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, name: &
 }
 
 /// Non-expert weights of each coordinator GPU.
-pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gpus: usize, rows: usize)
+pub fn coordinator_weights(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, gpus: usize, rows: usize, attention: AttentionPlacement)
     -> Result<Vec<CoordinatorWeights>> {
     let mut out = vec![CoordinatorWeights::default(); gpus];
     for (rank, slot) in out.iter_mut().enumerate() {
-        let plan = super::projections::WeightPlan::target(cfg, checkpoint, rank, gpus)?;
+        let plan = super::projections::WeightPlan::target(cfg, checkpoint, rank, gpus, attention)?;
         slot.projection_scratch = plan.projection_scratch(rows)?.map(|s| s.packed_bytes()).transpose()?.unwrap_or(0);
         // Embedding is a view of this backing, not a second device allocation.
         slot.embedding = plan.tensors.get("model.embed_tokens.weight").map_or(0, |t| t.bytes() as u64);
@@ -959,7 +959,7 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         "checkpoint routed-expert layers {:?} differ from the configured routed layers {}..{}",
         experts.target.keys().collect::<Vec<_>>(), cfg.first_dense, cfg.layers);
 
-    let weights = coordinator_weights(cfg, checkpoint, gpus, request.stage_rows)?;
+    let weights = coordinator_weights(cfg, checkpoint, gpus, request.stage_rows, request.attention)?;
     let programs = super::programs::active_programs(cfg, input, request, manifest)?.ranks;
     let draft_world = request.draft_world();
     ensure!(draft_world <= gpus, "ERNIE dSpark rank count");

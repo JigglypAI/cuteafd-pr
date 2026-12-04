@@ -197,7 +197,21 @@ impl<'a> RankProjections<'a> {
                 tensors.insert("model.mtp.markov_head.lookup".into(), dest);
             }
             for (name, tensor) in &plan.tensors {
-                tensors.insert(name.clone(), raw(name, tensor)?);
+                if !plan.context_sinks.contains(name) {
+                    tensors.insert(name.clone(), raw(name, tensor)?);
+                    continue;
+                }
+                let bytes = tensor.bytes();
+                let wide_name = format!("{name}.f32");
+                let bf16 = arena.view(name, bytes)?;
+                let f32 = arena.view(&wide_name, bytes * 2)?;
+                let rect = Rect::tensor(checkpoint, &tensor.source, Some(tensor.rows.clone()), Some(tensor.cols.clone()))?;
+                dense.step(Step { device: device.id, rects: vec![rect], jobs: vec![
+                    Job::Upload { at: 0, bytes, dst: bf16.buffer },
+                    Job::Widen { at: 0, bytes, dst: f32.buffer },
+                ] }, std::ptr::null_mut())?;
+                tensors.insert(name.clone(), bf16);
+                tensors.insert(wide_name, f32);
             }
             for (name, scales) in &plan.mhc_scales {
                 let dest = arena.view(name, 12)?;

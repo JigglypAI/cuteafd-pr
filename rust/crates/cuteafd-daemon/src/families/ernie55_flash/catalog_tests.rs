@@ -98,7 +98,7 @@ fn linked_catalog_admits_every_installed_target_view_and_rank() -> Result<()> {
         let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snapshot, view)?)?;
         let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
         for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
-            let plan = WeightPlan::target(&cfg, &checkpoint, rank, ranks)?;
+            let plan = WeightPlan::target(&cfg, &checkpoint, rank, ranks, cuteafd_loader::placement::AttentionPlacement::Layers)?;
             let mut shapes = BTreeSet::new();
             for linear in plan.linears.values() {
                 let [n, k] = linear.shape;

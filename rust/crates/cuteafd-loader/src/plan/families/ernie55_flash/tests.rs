@@ -225,6 +225,7 @@ fn installed_ernie55_context_admission() -> Result<()> {
         layout.decode_graphs = true;
         layout.native_mtp_layers = 3;
         layout.tp2_dflash = true;
+        let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
         for mode in [AttentionPlacement::Layers, AttentionPlacement::Context] {
             options.attention_placement = Some(mode);
             let report = input.plan(&options)?;
@@ -242,7 +243,16 @@ fn installed_ernie55_context_admission() -> Result<()> {
             assert_eq!(amount(0, "MLA-DSA records") + amount(1, "MLA-DSA records"), 6 * memory.pool_tokens * record);
             assert_eq!(amount(0, "DSA indexer keys") + amount(1, "DSA indexer keys"), 6 * memory.pool_tokens * 132);
             assert_eq!(amount(0, "HCA compressed pages"), amount(1, "HCA compressed pages"));
-            for device in &memory.devices {
+            for (rank, device) in memory.devices.iter().enumerate() {
+                let weights = crate::families::ernie55_flash::projections::WeightPlan::target(
+                    &cfg, input.checkpoint(), rank, 2, mode)?;
+                for layer in cfg.mla_layers() {
+                    let name = format!("model.layers.{layer}.self_attn.core_attention.softmax_offset");
+                    let local = cfg.mla_owner(layer, 2) == Some(rank);
+                    assert_eq!(weights.arena.view(&name).map(|v| v.bytes()), local.then_some(128));
+                    assert_eq!(weights.arena.view(&format!("{name}.f32")).map(|v| v.bytes()),
+                        (local && mode == AttentionPlacement::Context).then_some(256));
+                }
                 assert_eq!(device.items.iter().filter(|i| i.group == crate::placement::inventory::GRAPH_GROWTH).count(), 1);
             }
         }
@@ -563,7 +573,7 @@ fn installed_target_projection_arenas_follow_all_four_views() -> Result<()> {
         let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
         for ranks in [1,2] {
             for rank in 0..ranks {
-                let plan = WeightPlan::target(&cfg,&checkpoint,rank,ranks)?;
+                let plan = WeightPlan::target(&cfg,&checkpoint,rank,ranks,crate::placement::AttentionPlacement::Layers)?;
                 let groups = (0..8).filter(|g| g*ranks/8 == rank).collect::<Vec<_>>();
                 for g in 0..8 {
                     let stem = format!("model.layers.0.self_attn.linear_o_group_proj.groups.{g}");
@@ -595,7 +605,7 @@ fn installed_target_projection_arenas_follow_all_four_views() -> Result<()> {
                 assert_eq!(plan.mhc_scales.len(), 86);
                 let scales=&plan.mhc_scales["model.layers.0.self_attention_hyper_connection.scale"];
                 assert!(scales.iter().zip(["alpha_pre","alpha_post","alpha_res"]).all(|(t,s)| t.source.ends_with(s)&&t.bytes()==4));
-                let charges=crate::families::ernie55_flash::fit::coordinator_weights(&cfg,&checkpoint,ranks,4096)?;
+                let charges=crate::families::ernie55_flash::fit::coordinator_weights(&cfg,&checkpoint,ranks,4096,crate::placement::AttentionPlacement::Layers)?;
                 assert_eq!(charges[rank].target+charges[rank].embedding,plan.arena.bytes() as u64);
                 let embedding = &plan.tensors["model.embed_tokens.weight"];
                 let columns = cfg.hidden * 2 / ranks;
@@ -649,7 +659,7 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
                 use crate::families::ernie55_flash::kv::mla_program_names;
                 use cuteafd_core::PhysicalKvLayout;
                 use std::collections::BTreeSet;
-                let stride = WeightPlan::target(&cfg, input.checkpoint(), 0, rtx).unwrap().mla_stride().unwrap();
+                let stride = WeightPlan::target(&cfg, input.checkpoint(), 0, rtx, request.attention).unwrap().mla_stride().unwrap();
                 let defaults: BTreeSet<_> = mla_program_names(request.formats.mla, stride).into();
                 let original: BTreeSet<_> = selected.ranks[0].names.iter().cloned().collect();
                 for &format in cuteafd_core::MlaKvLayout::ALL {
@@ -678,7 +688,7 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
                 let heads = 64 / rtx;
                 assert!(has(&format!("ernie55f_hca{heads}")));
                 assert!(!has(&format!("ernie55f_hca{}", 96-heads)));
-                let plan = WeightPlan::target(&cfg, input.checkpoint(), rank, rtx).unwrap();
+                let plan = WeightPlan::target(&cfg, input.checkpoint(), rank, rtx, request.attention).unwrap();
                 for name in crate::families::ernie55_flash::kv::mla_program_names(request.formats.mla, plan.mla_stride().unwrap()) {
                     assert!(has(&name), "{view}, {rtx}/{rank}, missing {name}");
                 }
@@ -831,7 +841,7 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
             assert_eq!(group(device, "target ordinary units"), (work.ordinary * waves) as u64);
             assert_eq!(group(device, "target section workspace"), work.attention as u64);
             assert_eq!(solved.target_pinned[rank], execution::ordered_h2d_pinned_bytes(rows, target.context,
-                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows)?[rank].mla_stride, rtx, waves)?);
+                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows, request.attention)?[rank].mla_stride, rtx, waves)?);
             if let Some(draft) = solved.draft_ranks.get(rank) {
                 assert_eq!((draft.tap_rows, draft.tap_slots), (rows.max(fit::DRAFT_TAP_ROWS), waves));
                 assert_eq!(draft.context, fit::draft_context_arena(rank, draft.tap_rows, waves)?);

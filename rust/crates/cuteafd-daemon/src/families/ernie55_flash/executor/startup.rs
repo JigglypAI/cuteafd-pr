@@ -167,8 +167,8 @@ pub(crate) unsafe fn with_resident_pair<T>(
         super::pair_remote::PairRemote::new(link, spark.working.spark_layers.clone())
     }).transpose()?;
     let weights = [
-        RankWeights::load(devices[0], &programs[0], checkpoint, &cfg, 0, 2, rows, left.context, left.static_weights)?,
-        RankWeights::load(devices[1], &programs[1], checkpoint, &cfg, 1, 2, rows, right.context, right.static_weights)?,
+        RankWeights::load(devices[0], &programs[0], checkpoint, &cfg, 0, 2, rows, left.context, left.static_weights, request.attention)?,
+        RankWeights::load(devices[1], &programs[1], checkpoint, &cfg, 1, 2, rows, right.context, right.static_weights, request.attention)?,
     ];
     let mut ranks = [
         RankExecutor::new(&weights[0], &programs[0], &cfg, left.cache, head_rows, left.workspace)?,
@@ -520,7 +520,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     let remote = &solved.spark.as_ref().context("ERNIE fit requires remote experts")?.working.spark_layers;
     let link = experts::open(&library, gpu, peers, input, &solved)?;
     let weights = RankWeights::load(device, &programs, checkpoint, &cfg, 0, 1, request.stage_rows,
-        target.context, target.static_weights)?;
+        target.context, target.static_weights, request.attention)?;
     let mut rank = RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace)?;
     if request.drafter {
         let [admitted] = solved.draft_ranks.as_slice() else { anyhow::bail!("ERNIE Spark draft rank count") };
