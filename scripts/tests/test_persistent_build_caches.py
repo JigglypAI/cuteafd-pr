@@ -201,6 +201,49 @@ def test_docker_mounts_reach_each_entrypoint(tmp_path, entry, enabled):
         assert any(value.endswith(':/wip') for value in pairs(argv, '-v'))
 
 
+def test_remote_release_export_without_build_root_uses_the_hosts_cache_root(tmp_path):
+    """The Spark release leg with no CUTEAFD_RELEASE_BUILD_ROOT (the default release
+    config) runs only what its heredoc sets up, inside the staged source tree (which
+    carries its own peerswarm.toml) on a host with no outer checkout: the
+    release-cache-fallback must resolve under the host's canonical cache root (the
+    caller's release_remote_cache_root argument), never /builds (the v8.0.0-rc1
+    failure) and never inside the staging tree."""
+    env = fixture(tmp_path)
+    env.pop("PEERSWARM_CACHES", None)
+    env.pop("PEERSWARM_ROOT", None)
+    text = (ROOT / "build.sh").read_text()
+    call, body = text.split('build_spark_release_leg() {', 1)[1].split("<<'REMOTE'\n", 1)
+    body = body.split('\nREMOTE', 1)[0]
+    assert call.rstrip().endswith('"$(release_remote_cache_root)"')
+    caches = Path(env["HOME"]) / REMOTE_CACHES
+    staged = caches / "builds/release-source-test"
+    for relative in ("scripts/build/build-caches.sh", "scripts/build/build-cache-plan.py",
+                     "scripts/build/assert-build-filesystem.py", "scripts/build/kache-max-size.py",
+                     "scripts/build/dev-toolchain.py", "scripts/build/install-dev-cache-tools.sh",
+                     "scripts/build/install-nsys.sh", "scripts/lib/cuteafd_paths.py",
+                     "docker/Dockerfile.dev", "docker/entrypoint.sh", "peerswarm.toml"):
+        (staged / relative).parent.mkdir(parents=True, exist_ok=True)
+        (staged / relative).write_bytes((ROOT / relative).read_bytes())
+    begin = body.index('container_home=/tmp/cuteafd-home')
+    setup = [line for line in body[:begin].splitlines()
+             if line.startswith('source scripts/') or line.startswith('export CUTEAFD_CACHE_ROOT=')]
+    assert any(line == 'export CUTEAFD_CACHE_ROOT="${23:?}"' for line in setup), setup
+    script = 'set -euo pipefail\n' + f'cd "{staged}"\n' + '\n'.join(setup) + '\ncuteafd_build_cache_defaults\n'
+    script += f'release_build_root=; remote_dir="{staged}"; export_container=test; dev_image=image\n'
+    script += 'compiler_cache_args=(); native_build_env_args=(); release_build_root_args=(); spark_tp_roles=; expert_families=; bf16_families=; audio_aot=OFF\n'
+    script += body[begin:body.index('(( spark_export_status == 0 ))')] + '\n'
+    args = ['__legacy__'] * 22 + [str(caches)]
+    result = subprocess.run(['bash', '-c', script, 'remote', *args], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    argv = next(tokens for tokens in (json.loads(line) for line in Path(env["DOCKER_LOG"]).read_text().splitlines())
+                if tokens[0] == 'run')
+    sources = [dict(part.split("=", 1) for part in value.split(",") if "=" in part)["src"]
+               for value in pairs(argv, '--mount')]
+    assert sources and all(Path(source).is_relative_to(caches) for source in sources), sources
+    assert not any(Path(source).is_relative_to(staged) for source in sources), sources
+    assert any("/builds/release-cache-fallback/" in source for source in sources), sources
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_staged_spark_helpers_use_the_wip_hosts_cache_root(tmp_path, enabled):
     """The Spark leg runs the remote heredoc against only the helpers wip.sh stages

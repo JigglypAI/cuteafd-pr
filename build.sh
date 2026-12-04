@@ -790,7 +790,7 @@ build_spark_release_leg() {
   "$(printf '%q' "${CUTEAFD_KACHE_SPARK:-__legacy__}")" \
   "$(printf '%q' "${CUTEAFD_KACHE_REMOTE:-__legacy__}")" \
   "$(printf '%q' "${CUTEAFD_KACHE_SPARK_CACHE_DIR:-__legacy__}")" "${CUTEAFD_SCCACHE_CUDA:-0}" "${release_dev_image_source:-registry}" "$audio_aot" "${CUTEAFD_BUILD_CACHES:-on}" \
-  "$(printf '%s' "$release_scope_exports" | base64 -w0)" <<'REMOTE'
+  "$(printf '%s' "$release_scope_exports" | base64 -w0)" "$(release_remote_cache_root)" <<'REMOTE'
 set -euo pipefail
 remote_dir="$1"
 dev_image="$2"
@@ -844,6 +844,11 @@ release_matrix_sha256="$CUTEAFD_RELEASE_MATRIX_SHA256"
 [[ "${17:-__legacy__}" == __legacy__ ]] || export CUTEAFD_KACHE_CACHE_DIR="${17}"
 export CUTEAFD_SCCACHE_CUDA="${18:-1}"
 source scripts/build/build-caches.sh
+# This shell sources no release-common.sh (no cuteafd_cache_root). Pin this host's
+# canonical cache root (release_remote_cache_root, expanded from this host's $HOME,
+# as the WIP Spark legs do): the staged tree carries its own peerswarm.toml, so a
+# repository walk could resolve a root inside the staging tree.
+export CUTEAFD_CACHE_ROOT="${23:?}"
 cuteafd_build_cache_defaults
 phase="${12:?}"
 # The audio tower switch reaches the remote leg as its own argument (ON/OFF).
@@ -895,7 +900,7 @@ mkdir -p .cuteafd-release-image
 # passed explicitly; the artifact compiler creates them before Cargo runs.
 container_home=/tmp/cuteafd-home
 [[ -z "$release_build_root" ]] || container_home="$release_build_root/container-home"
-cache_plan="$(cuteafd_build_cache_docker_args "${release_build_root:-$(cuteafd_cache_root)/builds/release-cache-fallback}" "$container_home" "$(python3 scripts/build/dev-toolchain.py)")" || exit 2
+cache_plan="$(cuteafd_build_cache_docker_args "${release_build_root:-$CUTEAFD_CACHE_ROOT/builds/release-cache-fallback}" "$container_home" "$(python3 scripts/build/dev-toolchain.py)")" || exit 2
 mapfile -t compiler_cache_args <<<"$cache_plan"
 mapfile -t export_cache_args < <(cuteafd_export_cache_docker_args "$dev_image" /output/EXPORT_CACHE_STATS.jsonl)
 spark_export_status=0

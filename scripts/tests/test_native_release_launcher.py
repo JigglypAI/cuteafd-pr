@@ -706,6 +706,7 @@ RTX_EXPERT_LAYERS=auto
 timeout() {{ [[ $1 != --foreground ]] || shift; shift 1; "$@"; }}
 ssh() {{ shift 1; bash -c "$*"; }}
 release_ssh_opts=()
+release_remote_cache_root() {{ printf '%s\\n' /fixture/caches; }}
 export_timeout=60
 export_container=fixture-export
 phase=export
