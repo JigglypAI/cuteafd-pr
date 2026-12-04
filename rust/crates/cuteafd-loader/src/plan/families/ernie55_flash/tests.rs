@@ -1103,7 +1103,10 @@ fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
                 layout.concurrency = c;
                 let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout,
                     sparks, 64, prefill, KvFormats::DEFAULT)?;
-                assert_eq!(request.state_slots as u32, request.pool.capacity_policy(u32::try_from(c)?).state_slots()?);
+                let capacity = cuteafd_core::serving_capacity::CapacityPolicy {
+                    concurrency: u32::try_from(c)?, ..Default::default()
+                };
+                assert_eq!(request.state_slots as u32, capacity.state_slots()?);
                 let mut mismatched = layout.clone();
                 mismatched.state_slots = Some(if c == 64 { 1 } else { 64 });
                 assert!(fit::eager_request_from_layout(&cfg, CoreView::K8Compact, &mismatched,

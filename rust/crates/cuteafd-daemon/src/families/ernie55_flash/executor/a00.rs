@@ -69,7 +69,7 @@ fn check_window(w: &Window) -> Result<()> {
 }
 
 fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats, concurrency: u32) -> Result<FitRequest> {
-    let pool = PoolFacts::new(cfg.max_position, None, UNIT_TOKENS);
+    let capacity = cuteafd_core::serving_capacity::CapacityPolicy { concurrency, ..Default::default() };
     Ok(FitRequest {
         device_sampling: None,
         gpu_bytes: budgets,
@@ -78,8 +78,8 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats
         drafter: false,
         draft_tp2: false,
         formats,
-        state_slots: usize::try_from(pool.capacity_policy(concurrency).state_slots()?)?,
-        pool,
+        state_slots: usize::try_from(capacity.state_slots()?)?,
+        pool: PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto,
         decode_rows: 64,
         prefill_waves: 1,

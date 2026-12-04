@@ -532,7 +532,10 @@ impl FitRequest {
         // The graph census depends on the host shape, so resolve it first.
         self.host_cache_enabled = options.host_cache_enabled && options.prefix_entries > 0;
         cuteafd_core::concurrency::validate("ernie55_flash", options.concurrency)?;
-        let slots = self.pool.capacity_policy(u32::try_from(options.concurrency)?).state_slots()?;
+        let capacity = cuteafd_core::serving_capacity::CapacityPolicy {
+            concurrency: u32::try_from(options.concurrency)?, ..Default::default()
+        };
+        let slots = capacity.state_slots()?;
         ensure!(self.state_slots == usize::try_from(slots)?, "ERNIE scheduler state slots differ from admitted fit");
         ensure!(slots <= self.decode_rows, "ERNIE serving sequence capacity");
         if resolve_graphs && options.decode_graphs {
