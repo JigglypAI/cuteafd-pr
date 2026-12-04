@@ -51,8 +51,14 @@ fn admitting_fit(
         staged.retain_compatible(shape.0, shape.1)?;
         let owners = selected.pinned_owners();
         let future = owners.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect::<Vec<_>>();
-        crate::shared::memory::budget::admit_host_memory(
-            payload.saturating_sub(staged.bytes()), &future, prefix.scoring_host_bytes, prefix.host_cache_headroom_bytes)?;
+        let host = crate::shared::memory::budget::admit_host_memory(
+            0, &future, prefix.scoring_host_bytes, prefix.host_cache_headroom_bytes)?;
+        let available = staged.bytes().checked_add(host.headroom_bytes).context("prefix host headroom overflow")?;
+        if payload > available {
+            request.host_mapping.limit_host_payload(available)?;
+            selected = solve(request)?;
+            continue;
+        }
         if complete {
             ensure!(selected.measured_host_mapping.as_ref() == Some(&costs), "shared fit omitted the live host mapping");
             staged.seal(&costs)?;
@@ -365,6 +371,7 @@ pub(crate) fn serving_cache<'a>(
         && layout.host_geometry() == fit.host_geometry
         && fit.host_cache_enabled == (args.prefix_cache_entries > 0 && args.host_cache_bytes.enabled()),
         "ERNIE scheduler cache differs from allocating fit");
+    ensure!(slabs.is_some() == fit.measured_host_mapping.is_some(), "missing or unexpected live prefix slabs");
     let host = if fit.host_cache_enabled {
         let config = args.host_config_for(layout, usize::try_from(fit.served_context)?, fit.host_cache_bytes)?;
         tracing::info!(resolved_bytes = config.bytes, chunk_bytes = config.chunk_bytes,

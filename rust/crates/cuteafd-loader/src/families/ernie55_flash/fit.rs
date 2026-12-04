@@ -307,6 +307,13 @@ impl HostQuota {
             .context("ERNIE retained host quota geometry")
     }
 
+    pub(crate) fn payload(self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64) -> Result<u64> {
+        let bytes = self.bytes(geometry, context)?;
+        let chunk = geometry.chunk_bytes().min(bytes);
+        ensure!(chunk > 0, "empty ERNIE retained host quota");
+        Ok(bytes / chunk * chunk)
+    }
+
     pub(crate) fn mapping_bytes(self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64) -> Result<u64> {
         let bytes = self.bytes(geometry, context)?;
         let chunk = geometry.chunk_bytes().min(bytes);
@@ -324,10 +331,20 @@ pub struct HostMapping {
     samples: std::collections::BTreeMap<u64, Vec<u64>>,
     discover: bool,
     live_payload: Option<u64>,
+    pub(crate) host_capacity: Option<u64>,
 }
 
 impl HostMapping {
     pub fn for_staging() -> Self { Self { discover: true, ..Default::default() } }
+
+    /// Host budget available for physical slabs after all remaining host owners
+    /// and headroom. A full allocation can be infeasible while a smaller pool fits.
+    pub fn limit_host_payload(&mut self, bytes: u64) -> Result<()> {
+        ensure!(self.discover && bytes > 0, "no host headroom available for retained prefix slabs");
+        ensure!(self.host_capacity.is_none_or(|cap| bytes < cap), "host mapping budget failed to constrain selected extent");
+        self.host_capacity = Some(bytes);
+        Ok(())
+    }
 
     pub fn record(&mut self, payload: u64, ranks: Vec<u64>) -> Result<()> {
         ensure!(self.discover && payload > 0 && !ranks.is_empty(), "invalid staged host mapping sample");
@@ -356,10 +373,7 @@ impl HostMapping {
 impl FitRequest {
     pub(crate) fn host_mapping_bytes(&self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64, rank: usize) -> Result<u64> {
         let Some(quota) = self.host_quota else { return Ok(0) };
-        let bytes = quota.bytes(geometry, context)?;
-        let chunk = geometry.chunk_bytes().min(bytes);
-        ensure!(chunk > 0, "empty ERNIE host mapping geometry");
-        self.host_mapping.bytes(bytes / chunk * chunk, rank, quota.mapping_bytes(geometry, context)?)
+        self.host_mapping.bytes(quota.payload(geometry, context)?, rank, quota.mapping_bytes(geometry, context)?)
     }
 }
 

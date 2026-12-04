@@ -68,7 +68,11 @@ fn mapping_curve(
     maximum: u64,
 ) -> Result<Option<ByteCurve>> {
     if source.host_quota.is_none() { return Ok(None); }
-    let bytes = |pages| source.host_mapping_bytes(prepared.host_geometry, source.pool.context.served(pages * rows), rank);
+    Ok(Some(step_curve(maximum, |pages| source.host_mapping_bytes(
+        prepared.host_geometry, source.pool.context.served(pages * rows), rank))?))
+}
+
+fn step_curve(maximum: u64, bytes: impl Fn(u64) -> Result<u64>) -> Result<ByteCurve> {
     let mut pieces = Vec::new();
     let mut first = 1;
     let final_cost = bytes(maximum)?;
@@ -96,7 +100,7 @@ fn mapping_curve(
         });
         first = last + 1;
     }
-    Ok(Some(ByteCurve(pieces)))
+    Ok(ByteCurve(pieces))
 }
 
 fn allocation(
@@ -349,6 +353,18 @@ pub(crate) fn admit(
     }
     let mut workers =
         spark_suffixes(input, source, prepared.spark.as_ref(), routed, &counts, &mut contract, &mut budgets)?;
+    if let Some(available) = source.host_mapping.host_capacity {
+        let quota = source.host_quota.context("missing staged host quota")?;
+        let payload = step_curve(maximum, |pages| quota.payload(prepared.host_geometry,
+            source.pool.context.served(pages * rows)))?;
+        contract.components.push(physical(Location::PINNED, "retained prefix host slabs", payload, Lifetime::RESIDENT)?);
+        budgets.push(Budget {
+            id: "retained prefix host slabs".into(), locations: vec![Location::PINNED],
+            physical_bytes: available, logical_bytes: available, headroom: 0,
+            baseline: Baseline::Sampled { free: available, phase: Phase::Load,
+                source: "host headroom after retained and future pinned owners".into() },
+        });
+    }
     let solved = solve_prepared(request, budgets, &NativeContract(contract), &policy)?;
     let local = &solved.decisions.onboard_layers[0];
     let onboarded = local.len();
