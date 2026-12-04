@@ -686,7 +686,7 @@ fn whole_lead_draft_has_one_ring_mark_with_both_target_marks() -> Result<()> {
 #[test]
 fn context_staging_and_exchange_match_their_live_geometry() -> Result<()> {
     let (rows, decode, context) = (4096, 32, 65537usize);
-    let layout = SectionLayout::for_placement(rows, context, 640, 2, Some((cuteafd_core::MlaKvLayout::Fp8, decode)))?;
+    let layout = SectionLayout::for_placement(rows, context, 640, 2, 16, Some((cuteafd_core::MlaKvLayout::Fp8, decode)))?;
     let required = |name: &str| layout.backing.view(name).unwrap().bytes();
     let stage_tokens = context.div_ceil(kv::HCA_SOURCE_PAGE) * kv::HCA_SOURCE_PAGE;
     assert_eq!(required("staged_mla"), stage_tokens * 656);

@@ -31,7 +31,7 @@ fn modes(cfg: &Ernie55FlashConfig, source: &FitRequest) -> Vec<LayerMode> {
 fn link_cost(spark: Option<&TargetSpark>) -> Result<(u64, u64)> {
     let Some(spark) = spark else { return Ok((0, 0)); };
     let link = spark.link()?;
-    let logical = link.envelope()[&Location::coordinator(0)];
+    let logical = *link.envelope().get(&Location::coordinator(0)).context("missing ERNIE SparkLink coordinator envelope")?;
     let mut physical = 0;
     for candidate in link.candidates() {
         let requests = fit::link_backings(candidate).into_iter().flat_map(|owner| owner.requests);
@@ -113,6 +113,10 @@ pub(crate) fn admit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput,
         prefill: Pin::Exact(prefill), operation: if source.device_sampling.is_some() { Operation::Serving } else { Operation::Scoring },
         resident_weight_limit: Some(source.resident_weight_limit), spark_reply_formats: Default::default() };
     let routed = &prepared.routed;
+    ensure!(prepared.resident.is_empty() || prepared.resident.len() == routed.len()
+        && prepared.resident.iter().all(|layer| layer.len() == gpus
+            && layer.iter().all(|bytes| bytes.is_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES))),
+        "ERNIE routed arenas must provide one aligned native region per layer and coordinator");
     let counts: Vec<usize> = if sparks == 0 { vec![routed.len()] }
         else if prepared.resident.is_empty() { vec![0] }
         else { (0..routed.len()).collect() };
@@ -136,15 +140,20 @@ pub(crate) fn admit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput,
         budgets.push(Budget { id: device.name(), locations: vec![location], physical_bytes: source.preweight.as_ref()
             .map_or(device.capacity_bytes, |samples| samples[rank].total), logical_bytes: device.capacity_bytes,
             headroom: source.reserve.iter().map(|item| item.bytes).sum(), baseline });
+        let mut fixed_weights = ResidentWeights(0);
         for item in &device.items {
             if source.reserve.contains(item) || source.preweight.is_some() && matches!(item.group.as_str(),
                 "pre-weight context and existing residency" | "pre-weight program modules") { continue; }
             let id = format!("ernie.gpu{rank}.{}", item.group);
             contract.components.push(item_owner(location, item, &id, maximum)?);
             if matches!(item.group.as_str(), "embedding" | "target core" | "dSpark weight arena") {
+                fixed_weights = fixed_weights.checked_add(ResidentWeights(item.bytes))?;
                 contract.components.push(weight(location, id, item.bytes, maximum));
             }
         }
+        let draft_bytes = prepared.draft_ranks.get(rank).map_or(0, |draft| draft.arena.bytes() as u64);
+        ensure!(Some(fixed_weights.0) == (prepared.target_ranks[rank].static_weights as u64).checked_add(draft_bytes),
+            "ERNIE static target and draft rank {rank} differ from their resident-weight owners");
         if rank == 0 && sparks > 0 {
             contract.components.push(allocation(location, "ernie.spark.link", Category::Transport, "target SparkLink", fixed(link.0), maximum)?);
             contract.components.push(physical(location, "SparkLink independent backing slack", fixed(link.1), Lifetime::RESIDENT)?);

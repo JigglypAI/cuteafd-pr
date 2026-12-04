@@ -1182,12 +1182,13 @@ fn spark_device_selection_requires_a_remote_suffix_for_positive_ranks() {
 pub(crate) fn spark_devices(request: &FitRequest, spark: &TargetSpark, regions: &[Vec<u64>]) -> Result<Vec<DeviceLayout>> {
     let ranks = request.spark_bytes.len();
     validate_spark_device_selection(ranks, &spark.working)?;
+    ensure!(regions.len() == spark.working.spark_layers.len() && regions.iter().all(|layer| layer.len() == ranks),
+        "ERNIE Spark arena region dimensions differ from the requested suffix and worker count");
     let mut devices = Vec::new();
     for rank in 0..ranks {
         let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32,
             capacity_bytes: request.spark_bytes[rank], worker_budget_bytes: request.spark_bytes[rank],
             kv_tokens: 0, items: Vec::new() };
-        ensure!(regions.len() == spark.working.spark_layers.len(), "ERNIE Spark arena suffix extent");
         let sizes = regions.iter().map(|layer| usize::try_from(layer[rank])).collect::<Result<Vec<_>, _>>()?;
         let bytes = crate::serving_capacity::PackedWeightRegions::new(sizes)?.bytes;
         device.items.push(Item::new(Category::Experts, format!("routed experts TP{ranks} rank {rank}"),
