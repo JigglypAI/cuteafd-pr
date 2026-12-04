@@ -440,8 +440,9 @@ pub const SELECTOR_SCRATCH: [(&str, usize); 6] = [
 
 /// Split-K scratch stride (bytes per row) for ERNIE 5.5 Flash MLA-DSA and HCA.
 pub const MLA_ATTENTION_SCRATCH_PER_ROW: usize = 528_384;
-pub const HCA_ATTENTION_SCRATCH_PER_ROW_TP1: usize = 264_192;
-pub const HCA_ATTENTION_SCRATCH_PER_ROW_TP2: usize = 132_096;
+/// Four splits per head, each storing 512 FP32 accumulators and two FP32 softmax statistics.
+pub const HCA_ATTENTION_SCRATCH_PER_ROW_TP1: usize = 526_336;
+pub const HCA_ATTENTION_SCRATCH_PER_ROW_TP2: usize = 263_168;
 
 pub fn hca_attention_scratch_per_row(ranks: usize) -> Result<usize> {
     match ranks {

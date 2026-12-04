@@ -33,7 +33,7 @@ mod tests {
 
     #[test]
     fn hca_contracts_require_split_scratch_and_runtime_sm_count() {
-        for (name, heads, per_row) in [("ernie55f_hca64", 64usize, 264_192u64), ("ernie55f_hca32", 32usize, 132_096u64)] {
+        for (name, heads, per_row) in [("ernie55f_hca64", 64usize, 526_336u64), ("ernie55f_hca32", 32usize, 263_168u64)] {
             let contract = TARGET_CONTRACTS.iter().copied().find(|c| c.name == name).unwrap();
             let capacity = 128u32;
             let mut spec = ProgramSpec {
@@ -48,7 +48,7 @@ mod tests {
                     "window": 128,
                     "max_splits": 4,
                     "split_chunk": 64,
-                    "partial_fmt": "fp16",
+                    "partial_fmt": "fp32",
                     "runtime_sm_count": true,
                 }),
             };
