@@ -1530,10 +1530,11 @@ has):
 Unset keys take the family default (there is no `auto`); a fixed cache accepts
 its own value spelled out and refuses any other. A value is exactly one of the listed
 tokens. `KV_CACHE` is an unknown key: the launcher and `cuteafd plan --config`
-refuse it. `i8` and `i4` have no layout
-outside MiMo's existing `i8` (symmetric, FP32 scale per 32 dims) and the MLA
-records (K1 v1), and are refused until their kernels land, as are split K:V pairs
-and non-`bf16` RoPE components of `bf16`/`fp8` MLA content. GLM Flash serves its
+refuse it. GQA `i8`, `i8:i4` and `i4` are served for the families the table
+lists (MiMo's `i8` is its older symmetric record, FP32 scale per 32 dims; the rest
+are K1 v1 per-64 records). A GQA K:V split other than `i8:i4`, `i4` in any windowed
+ring (`SWA_KV_CACHE`, windowed `DRAFT_KV_CACHE`) and a non-`bf16` RoPE component of
+`bf16`/`fp8` MLA content are refused. GLM Flash serves its
 `bf16`, `i8` and `i4` records, Kimi K3 / K3.1 serves opt-in `i8`, `i8:i8`, `i4`,
 `i4:i8` and MLA DFlash2 `i8` on qualified setups (refusing `DECODE_ROWS > 64`, 2-RTX
 `ATTENTION_PLACEMENT=heads`/`layers`, 1-RTX K3 dense, and K3 `original` BF16 core),
