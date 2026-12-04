@@ -432,8 +432,8 @@ mod tests {
             let stream = Rc::new(Stream::new(device)?);
             let geometry = TargetCacheGeometry::new(&config,id as usize,2,8,2,2,true,KvFormats::DEFAULT)?;
             let rank = Rc::new(CacheRank::new(vec![stream.clone()],geometry,128)?);
-            let ctx = DraftContext::new(stream,id as usize,&draft_context_arena(id as usize, 128, 1)?,
-                &draft_ring_arena(id as usize)?,cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)?;
+            let ctx = DraftContext::new(stream,id as usize,&draft_context_arena(id as usize, 128, 1, geometry.slots)?,
+                &draft_ring_arena(id as usize, geometry.slots)?,cuteafd_ffi::V41DsparkCache::descriptor_bytes(geometry.slots)?,geometry.slots)?;
             ranks.push(rank);
             contexts.push(Rc::new(RefCell::new(ctx)));
         }

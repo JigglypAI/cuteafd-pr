@@ -741,7 +741,7 @@ fn installed_ernie55_wide_dspark_units_fit_and_refuse() -> Result<()> {
             let used = device_fit(layout);
             for rank in 0..rtx {
                 assert_eq!(item(layout, rank, "dSpark tap and KV staging"),
-                    crate::families::ernie55_flash::fit::draft_context_arena(rank, rows as usize, 1)?.bytes() as u64);
+                    crate::families::ernie55_flash::fit::draft_context_arena(rank, rows as usize, 1, 16)?.bytes() as u64);
             }
             eprintln!("ernie55 {rtx}x RTX + {sparks} Sparks k8 dSpark unit {rows}: pool {} onboarded {:?} taps {} swa {} {used:?}",
                 layout.pool_tokens, report.onboard_layers, item(layout, 0, "dSpark tap and KV staging"),
@@ -841,10 +841,10 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
             assert_eq!(group(device, "target ordinary units"), (work.ordinary * waves) as u64);
             assert_eq!(group(device, "target section workspace"), work.attention as u64);
             assert_eq!(solved.target_pinned[rank], execution::ordered_h2d_pinned_bytes(rows, target.context,
-                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows, request.attention)?[rank].mla_stride, rtx, waves)?);
+                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows, request.attention)?[rank].mla_stride, rtx, waves, target.cache.slots)?);
             if let Some(draft) = solved.draft_ranks.get(rank) {
                 assert_eq!((draft.tap_rows, draft.tap_slots), (rows.max(fit::DRAFT_TAP_ROWS), waves));
-                assert_eq!(draft.context, fit::draft_context_arena(rank, draft.tap_rows, waves)?);
+                assert_eq!(draft.context, fit::draft_context_arena(rank, draft.tap_rows, waves, draft.state_slots)?);
                 assert_eq!(group(device, "dSpark tap and KV staging"), draft.context.bytes() as u64);
             } else {
                 assert_eq!(group(device, "dSpark tap and KV staging"), 0);
@@ -944,10 +944,13 @@ fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     layout.rtx_bytes = vec![101_970_345_984];
     layout.spark_rank_bytes = vec![123_651_461_120; 4];
     layout.host_memory = Some((197_356_040_192, 155_091_763_200));
-    layout.host_cache_bytes = None;
+    // The measured stock C16 launch used a fixed 64-slot physical bank and
+    // resolved a 32 GiB host quota. Retain those physical inputs for this
+    // replay; C16's new state-bank fit is a separate unmeasured layout.
+    layout.host_cache_bytes = Some(32 << 30);
     layout.native_mtp_layers = 3;
     layout.decode_graphs = false;
-    layout.concurrency = 16;
+    layout.concurrency = 64;
     layout.workspace_manifest = Some(manifest.clone());
     let prefill = prefill_shape(4, fit::serving_prefill_limits(true, 4), PrefillOverrides::default())?;
     let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?
@@ -968,5 +971,124 @@ fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     assert!(rtx.used_bytes() <= rtx.capacity_bytes);
     eprintln!("ERNIE physical fit: pool {} onboard={} map={} granularity={} used={} cap={}",
         solved.pool_tokens, solved.onboarded, mapping[0].bytes, tail[0].bytes, rtx.used_bytes(), rtx.capacity_bytes);
+    layout.concurrency = 16;
+    let sized = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT)?
+        .record_preweight(request.preweight.clone().unwrap())?;
+    let sized_fit = fit::solve(&cfg, &input, &inventory, &sized, Some(&manifest)).map_err(anyhow::Error::msg)?;
+    assert_eq!(sized_fit.target_ranks[0].cache.slots, 16);
+    assert_eq!(sized_fit.host_cache_bytes, solved.host_cache_bytes);
+    assert!(sized_fit.pool_tokens >= solved.pool_tokens);
+    assert!(sized_fit.devices[0].used_bytes() <= sized_fit.devices[0].capacity_bytes);
+    eprintln!("ERNIE sized-bank modeled fit: pool {} onboard={} used={} (not live)",
+        sized_fit.pool_tokens, sized_fit.onboarded, sized_fit.devices[0].used_bytes());
+    Ok(())
+}
+
+/// Real checkpoint headers, fixed pool/onboarding/rows and the same allocating
+/// fit; measure logical owner extents, not CUDA physical consumption.
+#[test]
+#[ignore = "reads installed ERNIE K8 headers and native program manifest"]
+fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
+    use crate::families::ernie55_flash::{execution, fit, KvFormats};
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    use crate::placement::OnboardSetting;
+    let selected = CheckpointView::select(&snapshot(), CoreView::K8Compact)?;
+    let input = PlanInput::open_view(&selected)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+    let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").unwrap());
+    let group = |device: &cuteafd_core::memory_layout::DeviceLayout, name: &str|
+        device.items.iter().filter(|i| i.group == name).map(|i| i.bytes).sum::<u64>();
+    for (rtx, sparks, draft_world, layers) in [(1,4,1,12), (2,0,2,42), (2,4,1,12), (2,4,0,12)] {
+        let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+        let layout = options.layout.as_mut().unwrap();
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.native_mtp_layers = if draft_world > 0 { 3 } else { 0 };
+        layout.tp2_dflash = draft_world == 2;
+        layout.decode_graphs = false;
+        layout.onboard = Some(OnboardSetting::Layers(layers));
+        layout.pool_tokens = Some(2 << 20);
+        layout.context_tokens = 32768;
+        layout.prefill_rows = 128;
+        layout.prefill_lanes = 1;
+        layout.mimo_prefix_entries = 20;
+        layout.mimo_prefix_mark_bytes = 2 << 30;
+        let prefill = prefill_shape(sparks, fit::serving_prefill_limits(draft_world > 0, sparks),
+            PrefillOverrides { unit_rows: Some(128), waves: Some(1), ..Default::default() })?;
+        for host in [0, 4 << 30] {
+            layout.host_cache_bytes = Some(host);
+            let mut baseline = None;
+            for c in [64, 32, 17, 16, 4, 1] {
+                layout.concurrency = c;
+                let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout,
+                    sparks, 64, prefill, KvFormats::DEFAULT)?;
+                assert_eq!(request.state_slots as u32, request.pool.capacity_policy(u32::try_from(c)?).state_slots()?);
+                let mut mismatched = layout.clone();
+                mismatched.state_slots = Some(if c == 64 { 1 } else { 64 });
+                assert!(fit::eager_request_from_layout(&cfg, CoreView::K8Compact, &mismatched,
+                    sparks, 64, prefill, KvFormats::DEFAULT).is_err());
+                assert_eq!(request.draft_world(), draft_world);
+                assert_eq!((request.decode_rows, request.stage_rows, request.prefill_waves), (64, 128, 1));
+                let solved = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
+                assert_eq!(solved.draft_ranks.len(), draft_world);
+                assert_eq!(solved.deferred_ranks.len(), if draft_world > 0 { rtx } else { 0 });
+                assert_eq!((solved.pool_tokens, solved.onboarded), (2 << 20, layers));
+                for (rank, target) in solved.target_ranks.iter().enumerate() {
+                    let cache = target.cache;
+                    let device = &solved.devices[rank];
+                    assert_eq!(cache.slots, c as usize);
+                    assert_eq!(cache.marks, request.prefix_mark_slots);
+                    if host > 0 { assert_eq!(cache.marks, 2); }
+                    let k = cache.kv;
+                    assert_eq!(group(device, "HCA SWA-128 rings"), c*k.swa_ring_bytes());
+                    assert_eq!(group(device, "HCA compressor pending planes"), c*k.pending_bytes());
+                    assert_eq!(group(device, "dSpark context rings"), c*k.dspark_ring_bytes());
+                    assert_eq!(group(device, "exact prefix marks"), cache.snapshot_bytes());
+                    let stride = fit::coordinator_weights(&cfg, input.checkpoint(), rtx, 128)?[rank].mla_stride;
+                    let section = execution::SectionLayout::new(128, target.context, stride, rtx, c as usize)?;
+                    let old_section = execution::SectionLayout::new(128, target.context, stride, rtx, 64)?;
+                    assert_eq!(target.workspace.attention, section.backing.bytes());
+                    let page_delta = old_section.backing.bytes() - section.backing.bytes();
+                    assert_eq!(page_delta, (64-c as usize)*target.context.div_ceil(256)*4);
+                    assert_eq!(solved.target_pinned[rank], execution::ordered_h2d_pinned_bytes(
+                        128, target.context, stride, rtx, 1, c as usize)?);
+                    assert_eq!(target.workspace.ordinary_slots, 1);
+                    if let Some(draft) = solved.draft_ranks.get(rank) {
+                        assert_eq!(draft.state_slots, c as usize);
+                        assert_eq!(draft.tap_slots, 1);
+                        assert_eq!(draft.rings.bytes() as u64, c*k.dspark_ring_bytes());
+                        assert_eq!(draft.write_descriptor_pinned, c as usize*24);
+                        assert_eq!(draft.context.view("write_descriptors").unwrap().bytes(), c as usize*24);
+                        assert_eq!(draft.context, fit::draft_context_arena(rank, 128, 1, c as usize)?);
+                        assert_eq!(draft.whole_outer, rtx == 2 && draft_world == 1);
+                    }
+                    let state = c*k.slot_bytes();
+                    let page = section.backing.view("pages").unwrap().bytes() as u64;
+                    let desc = solved.draft_ranks.get(rank).map_or(0, |d| d.context.bytes() as u64);
+                    let current = (state, page, desc, target.workspace.ordinary, cache.marks);
+                    if let Some(old) = baseline.as_ref().map(|v: &Vec<_>| v[rank]) {
+                        let (old_state, old_page, old_desc, old_ordinary, _old_marks) = old;
+                        assert_eq!(old_state-state, (64-c)*k.slot_bytes());
+                        assert_eq!(old_page-page, page_delta as u64);
+                        assert_eq!(old_ordinary, current.3);
+                        if let Some(draft) = solved.draft_ranks.get(rank) {
+                            let old_context = fit::draft_context_arena(rank, 128, 1, 64)?;
+                            assert_eq!(old_desc-desc, (old_context.bytes()-draft.context.bytes()) as u64);
+                        }
+                    }
+                    eprintln!("slots={c} RTX={rtx} Sparks={sparks} draft_world={draft_world} host={host} rank={rank} state={state} pages={page} draft_context={desc} marks={} ordinary={} total={}",
+                        cache.marks, current.3, device.used_bytes());
+                }
+                if c == 64 {
+                    baseline = Some(solved.target_ranks.iter().enumerate().map(|(rank, target)| {
+                        let stride = fit::coordinator_weights(&cfg, input.checkpoint(), rtx, 128).unwrap()[rank].mla_stride;
+                        let section = execution::SectionLayout::new(128, target.context, stride, rtx, 64).unwrap();
+                        (64*target.cache.kv.slot_bytes(), section.backing.view("pages").unwrap().bytes() as u64,
+                            solved.draft_ranks.get(rank).map_or(0, |d| d.context.bytes() as u64), target.workspace.ordinary, target.cache.marks)
+                    }).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
     Ok(())
 }

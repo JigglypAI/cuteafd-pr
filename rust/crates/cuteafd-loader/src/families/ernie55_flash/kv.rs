@@ -34,7 +34,7 @@ pub const PENDING_PLANES: usize = 2;
 pub const UNIT_TOKENS: u64 = HCA_SOURCE_PAGE as u64;
 /// Rows of one dSpark stage's committed context ring (`v41_dspark_attention`).
 pub const DSPARK_RING_ROWS: usize = 128;
-/// State slots the decode program admits; per-slot state is allocated for each.
+/// Maximum admitted live state slots; serving allocates the concurrency-sized subset.
 pub const SLOT_CAPACITY: u64 = cuteafd_core::concurrency::MAX_CONCURRENCY;
 
 /// One padded HCA page: `ceil(rows x 584 / 576) x 576` over `256 / ratio` records.

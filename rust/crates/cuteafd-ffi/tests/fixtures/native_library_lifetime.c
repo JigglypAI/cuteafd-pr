@@ -1437,6 +1437,10 @@ int cuteafd_v41_dspark_cache_write_fp8(const uint16_t *src, const void *writes,
     (void)src; (void)writes; (void)ring; (void)rows; (void)slots; (void)stream;
     return 0;
 }
+int cuteafd_ernie55_dspark_cache_write_fp8(const uint16_t *src, const void *writes,
+        uint8_t *ring, int rows, int slots, void *stream) {
+    return cuteafd_v41_dspark_cache_write_fp8(src, writes, ring, rows, slots, stream);
+}
 int cuteafd_cuda_graph_begin_capture(void *stream) {
     if ((hc_fixture || compressor_fixture) && capture_status == 12) return 1;
     if (hc_fixture || compressor_fixture) { hc_recording = 1; hc_capture_stream = stream; }

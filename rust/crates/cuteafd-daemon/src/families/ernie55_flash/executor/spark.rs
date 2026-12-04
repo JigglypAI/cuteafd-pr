@@ -148,7 +148,7 @@ impl<'w, 'a> SparkExecutor<'w, 'a> {
         let lane = self.rank.draft.as_mut().context("missing ERNIE Spark target drafter")?;
         let ctx = lane.context.try_borrow()?;
         let mut abort = || self.cancellation.cancel();
-        let result = super::dspark::propose(sequences, timing, phase.bytes / 256, |members| unsafe {
+        let result = super::dspark::propose(sequences, timing, phase.bytes / 256, ctx.state_slots(), |members| unsafe {
             super::super::wave::one(&mut lane.weights, &self.rank.forward, &ctx, phase, &self.rank.stream, members, &self.rank.graphs, &mut abort)
         });
         drop(ctx);

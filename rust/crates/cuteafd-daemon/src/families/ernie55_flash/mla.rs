@@ -285,10 +285,11 @@ impl<'a> AttentionUnit<'a> {
         native: &MlaNative<'_>,
         ranks: usize,
         admitted: usize,
+        state_slots: usize,
     ) -> Result<Self> {
         let (rows, context) = (native.rows, native.context);
         let layout = cuteafd_loader::families::ernie55_flash::execution::SectionLayout::new(
-            rows, context, native.stride, ranks,
+            rows, context, native.stride, ranks, state_slots,
         )?;
         ensure!(layout.backing.bytes() == admitted, "ERNIE section workspace admission");
         let arena = stream.device.run(|| {

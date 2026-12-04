@@ -16,12 +16,24 @@ type Launch =
 pub struct V41DsparkCache<'a> {
     _library: &'a NativeLibrary,
     launch: Launch,
+    sized_bank: bool,
 }
 impl NativeLibrary {
     pub fn v41_dspark_cache(&self) -> Result<V41DsparkCache<'_>> {
         Ok(V41DsparkCache {
             _library: self,
             launch: unsafe { *self.lib.get(b"cuteafd_v41_dspark_cache_write_fp8")? },
+            sized_bank: false,
+        })
+    }
+
+    /// ERNIE's bank and launch grid contain exactly the admitted live slots.
+    /// V4.1 retains its independently sized fixed descriptor bank.
+    pub fn ernie_dspark_cache(&self) -> Result<V41DsparkCache<'_>> {
+        Ok(V41DsparkCache {
+            _library: self,
+            launch: unsafe { *self.lib.get(b"cuteafd_ernie55_dspark_cache_write_fp8")? },
+            sized_bank: true,
         })
     }
 }
@@ -29,6 +41,11 @@ impl V41DsparkCache<'_> {
     /// E4M3 values followed by one E8M0 scale per 32 coordinates.
     pub const ROW_BYTES: usize = 528;
     pub const SLOT_BYTES: usize = 128 * Self::ROW_BYTES;
+    /// One native 24-byte write record per physical request slot.
+    pub fn descriptor_bytes(slots: usize) -> Result<usize> {
+        ensure!((1..=cuteafd_core::V41_MAX_REQUESTS).contains(&slots), "invalid dSpark descriptor slots");
+        Ok(slots * std::mem::size_of::<V41KvWrite>())
+    }
     /// # Safety
     /// Source is normalized and rotated finite BF16 KV. All compiled request-bank
     /// descriptors have valid source spans, unique active slots, and positions
@@ -49,7 +66,8 @@ impl V41DsparkCache<'_> {
         );
         for (buffer, bytes) in [
             (source, source_rows as usize * 1024),
-            (writes, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES),
+            (writes, if self.sized_bank { Self::descriptor_bytes(slots as usize)? }
+                else { cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES }),
             (ring, slots as usize * Self::SLOT_BYTES),
         ] {
             ensure!(

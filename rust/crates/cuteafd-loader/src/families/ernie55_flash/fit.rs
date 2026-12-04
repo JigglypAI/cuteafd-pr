@@ -201,7 +201,7 @@ pub fn draft_tap_rows(stage_rows: usize) -> Result<usize> {
 /// one serialized tap projection and private BF16 KV windows for all three
 /// stages: a unit's taps wait in its slot from capture to its ordered commit,
 /// which alone uses the projection and KV staging.
-pub fn draft_context_arena(rank: usize, rows: usize, slots: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+pub fn draft_context_arena(rank: usize, rows: usize, slots: usize, state_slots: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
     ensure!(rows >= DRAFT_TAP_ROWS && rows <= MAX_UNIT_ROWS && rows.is_multiple_of(64), "ERNIE dSpark tap rows");
     ensure!((1..=crate::serving_capacity::prefill_waves::MAX_WAVES as usize).contains(&slots), "ERNIE dSpark tap slots");
     let mut planes = Vec::with_capacity(2 * slots + 7);
@@ -211,13 +211,14 @@ pub fn draft_context_arena(rank: usize, rows: usize, slots: usize) -> Result<cra
     }
     planes.extend([("projection".to_owned(), rows * 4096 * 2), ("main_x".into(), rows * 4096 * 2),
         ("kv_projection".into(), rows * 512 * 2),
-        ("write_descriptors".into(), cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)]);
+        ("write_descriptors".into(), cuteafd_ffi::V41DsparkCache::descriptor_bytes(state_slots)?)]);
     planes.extend((0..3).map(|stage| (format!("kv.{stage}"), rows * 512 * 2)));
     crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.dspark.context.rank{rank}"), planes)
 }
 
-pub fn draft_ring_arena(rank: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
-    let bytes = SLOT_CAPACITY as usize * cuteafd_ffi::V41DsparkCache::SLOT_BYTES;
+pub fn draft_ring_arena(rank: usize, state_slots: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+    validate_state_slots(state_slots)?;
+    let bytes = state_slots * cuteafd_ffi::V41DsparkCache::SLOT_BYTES;
     crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.dspark.rings.rank{rank}"),
         (0..3).map(|stage| (format!("ring.{stage}"), bytes)))
 }
@@ -273,6 +274,7 @@ pub struct DraftRank {
     pub tap_rows: usize,
     /// Tap slots: one per admitted prefill wave.
     pub tap_slots: usize,
+    pub state_slots: usize,
     pub projection_scratch: usize,
     pub expert_workspace: Vec<(String, u64)>,
     pub proposal: crate::serving_capacity::WeightArenaLayout,
@@ -410,6 +412,8 @@ pub struct FitRequest {
     pub onboard: Onboard,
     /// Verify rows the F32 head scores per step.
     pub decode_rows: u32,
+    /// Live sequence slots, independent of verify rows, marks and intake waves.
+    pub state_slots: usize,
     /// None for the standalone scoring pilot, otherwise the serving selection policy.
     pub device_sampling: Option<bool>,
     /// Simultaneously held ordinary unit slots. Compute scratch is serialized.
@@ -510,16 +514,32 @@ pub fn resolve_attention(requested: Option<AttentionPlacement>, gpus: usize) -> 
     }
 }
 
+pub(super) fn validate_state_slots(slots: usize) -> Result<()> {
+    cuteafd_core::concurrency::validate("ernie55_flash", slots as u64)?;
+    Ok(())
+}
+
 impl FitRequest {
     pub fn draft_world(&self) -> usize {
         if !self.drafter { 0 } else if self.draft_tp2 { 2 } else { 1 }
     }
 
-    pub fn for_eager_serving(mut self, cfg: &Ernie55FlashConfig, view: CoreView, options: EagerServing) -> Result<Self> {
-        ensure!(options.decode_graphs == !self.graph_reserve.is_empty(),
-            "ERNIE graphs require an admitted GPU_GRAPH_RESERVE for every rank");
+    pub fn for_eager_serving(self, cfg: &Ernie55FlashConfig, view: CoreView, options: EagerServing) -> Result<Self> {
+        self.resolve_eager(cfg, view, options, false)
+    }
+
+    fn resolve_eager(mut self, cfg: &Ernie55FlashConfig, view: CoreView, options: EagerServing, resolve_graphs: bool) -> Result<Self> {
         // The graph census depends on the host shape, so resolve it first.
         self.host_cache_enabled = options.host_cache_enabled && options.prefix_entries > 0;
+        cuteafd_core::concurrency::validate("ernie55_flash", options.concurrency)?;
+        let slots = self.pool.capacity_policy(u32::try_from(options.concurrency)?).state_slots()?;
+        ensure!(self.state_slots == usize::try_from(slots)?, "ERNIE scheduler state slots differ from admitted fit");
+        ensure!(slots <= self.decode_rows, "ERNIE serving sequence capacity");
+        if resolve_graphs && options.decode_graphs {
+            self.graph_reserve = self.resolve_graph_reserve(cfg, view)?;
+        }
+        ensure!(options.decode_graphs == !self.graph_reserve.is_empty(),
+            "ERNIE graphs require an admitted GPU_GRAPH_RESERVE for every rank");
         self.validate_graph_reserve(cfg, view)?;
         ensure!(options.device_sampling, "ERNIE serving requires device token selection");
         let gpus = self.gpu_bytes.len();
@@ -535,8 +555,6 @@ impl FitRequest {
         ensure!(sparks != 0 || !matches!(self.onboard, Onboard::Layers(n) if n != cfg.routed_layers().len()),
             "ERNIE TP2 requires all {} routed layers on RTX", cfg.routed_layers().len());
         ensure!(self.decode_rows > 0 && self.decode_rows <= 64, "ERNIE decode row capacity");
-        ensure!(options.concurrency > 0 && options.concurrency <= SLOT_CAPACITY
-            && options.concurrency <= u64::from(self.decode_rows), "ERNIE serving sequence capacity");
         let limits = serving_prefill_limits(self.drafter, sparks);
         ensure!(self.stage_rows >= self.decode_rows as usize && self.stage_rows.is_multiple_of(64),
             "ERNIE eager serving requires page-aligned intake units covering the decode rows");
@@ -568,10 +586,13 @@ impl FitRequest {
     /// Graphs capture only decode/verify sections (at most `decode_rows`
     /// wide) and no host offload, so the layout's census holds for any
     /// admitted prefill unit and wave count, with retained host off or on.
+    /// The stock measured ABI allocated all 64 physical state slots. Smaller
+    /// banks change captured descriptors/offsets and need a separate census.
     pub(crate) fn graph_layout(&self, cfg: &Ernie55FlashConfig, view: CoreView)
         -> Option<crate::serving_capacity::ernie55_graphs::ErnieGraphLayout> {
         if view != CoreView::K8Compact || self.formats != KvFormats::DEFAULT
             || !self.drafter || (self.gpu_bytes.len() == 2 && !self.draft_tp2) || self.decode_rows != 64
+            || self.state_slots != SLOT_CAPACITY as usize
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
             return None;
         }
@@ -681,7 +702,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
     pool.target = opts.target_pool_tokens.filter(|&t| t > 0);
     let routed = cfg.routed_layers().len();
 
-    let mut request = FitRequest {
+    let request = FitRequest {
         gpu_bytes: opts.rtx_bytes.clone(),
         resident_weight_limit: crate::placement::ResidentWeights(opts.weight_budget_bytes),
         spark_bytes: (0..ranks).map(|rank| opts.spark_capacity(rank)).collect(),
@@ -692,6 +713,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         pool,
         onboard: opts.resolve_onboard(routed).unwrap_or(Onboard::Auto),
         decode_rows,
+        state_slots: usize::try_from(opts.resolved_state_slots("ernie55_flash"))?,
         device_sampling: None,
         prefill_waves: prefill.waves,
         stage_rows: prefill.unit_rows.max(u64::from(decode_rows)) as usize,
@@ -702,9 +724,8 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         preweight: None,
         graph_reserve: vec![],
     };
-    // The host shape selects the graph census before the reserve resolves.
-    if opts.decode_graphs { request.graph_reserve = request.resolve_graph_reserve(cfg, view)?; }
-    let mut request = request.for_eager_serving(cfg, view, EagerServing {
+    // Resolve state/host shape before selecting the graph census.
+    let mut request = request.resolve_eager(cfg, view, EagerServing {
         concurrency: opts.resolved_concurrency("ernie55_flash"),
         prefix_entries: opts.prefix_entries("ernie55_flash"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,
@@ -712,7 +733,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         host_cache_enabled: opts.host_cache_bytes != Some(0),
         decode_graphs: opts.decode_graphs,
         device_sampling: true,
-    })?;
+    }, true)?;
     if request.host_cache_enabled {
         let host_total = if opts.host_cache_bytes.is_none() {
             crate::plan::layout::planner_host_memory(opts.host_memory, crate::plan::layout::HostMemorySample::Raw)?.0
@@ -938,6 +959,8 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
     experts: &ExpertInventory, request: &FitRequest, manifest: Option<&std::path::Path>)
     -> Result<PreparedFit> {
     let checkpoint = input.checkpoint();
+    validate_state_slots(request.state_slots)?;
+    ensure!(request.state_slots <= request.decode_rows as usize, "ERNIE state slots exceed decode rows");
     request.validate_graph_reserve(cfg, checkpoint.core_view())?;
     request.validate_host_retention()?;
     let gpus = request.gpu_bytes.len();
@@ -985,11 +1008,11 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
             let tap_slots = usize::try_from(request.prefill_waves)?;
             let projection_scratch = plan.projection_scratch(tap_rows)?
                 .map(|scratch| scratch.packed_bytes()).transpose()?.unwrap_or(0);
-            let rings = draft_ring_arena(rank)?;
-            ensure!(rings.bytes() as u64 == SLOT_CAPACITY * kv[rank].dspark_ring_bytes(), "ERNIE draft ring format differs from FP8 admission");
-            draft_ranks.push(DraftRank { ranks: draft_world, whole_outer, tap_rows, tap_slots, context: draft_context_arena(rank, tap_rows, tap_slots)?, rings,
+            let rings = draft_ring_arena(rank, request.state_slots)?;
+            ensure!(rings.bytes() as u64 == request.state_slots as u64 * kv[rank].dspark_ring_bytes(), "ERNIE draft ring format differs from FP8 admission");
+            draft_ranks.push(DraftRank { ranks: draft_world, whole_outer, tap_rows, tap_slots, state_slots: request.state_slots, context: draft_context_arena(rank, tap_rows, tap_slots, request.state_slots)?, rings,
                 stages: draft_stage_arena(cfg, rank, draft_world)?,
-                write_descriptor_pinned: cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, wave_pinned: wave_pinned(rank), arena: plan.arena, projection_scratch, proposal: proposal_arena(rank, draft_world)?,
+                write_descriptor_pinned: cuteafd_ffi::V41DsparkCache::descriptor_bytes(request.state_slots)?, wave_pinned: wave_pinned(rank), arena: plan.arena, projection_scratch, proposal: proposal_arena(rank, draft_world)?,
                 expert_workspace: expert_workspace.clone() });
         }
     }
@@ -1015,13 +1038,13 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         let w = weights[gpu];
         let context = request.program_context()?;
         let work = super::execution::WorkspaceAdmission::new(request.stage_rows, request.decode_rows as usize,
-            gpu, gpus, context, w.mla_stride, w.projection_scratch, usize::try_from(request.prefill_waves)?)?;
+            gpu, gpus, context, w.mla_stride, w.projection_scratch, usize::try_from(request.prefill_waves)?, request.state_slots)?;
         target_pinned.push(super::execution::ordered_h2d_pinned_bytes(request.stage_rows, context,
-            w.mla_stride, gpus, work.ordinary_slots)?);
+            w.mla_stride, gpus, work.ordinary_slots, request.state_slots)?);
         let ordinary = (work.ordinary as u64).checked_mul(work.ordinary_slots as u64)
             .context("ERNIE ordinary slot extent overflow")?;
         let target_cache = super::execution::TargetCacheGeometry::for_rank(cfg, gpu, gpus,
-            1, SLOT_CAPACITY as usize, request.prefix_mark_slots, gpu < draft_world, request.formats, context_split)?;
+            1, request.state_slots, request.prefix_mark_slots, gpu < draft_world, request.formats, context_split)?;
         target_ranks.push(TargetRank {
             static_weights: usize::try_from(w.target.checked_add(w.embedding).context("ERNIE target arena extent")?)?,
             context, cache: target_cache, workspace: work,
@@ -1029,11 +1052,11 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         let mut items = vec![
             Item::new(Category::Embedding, "embedding", "bf16", w.embedding, Basis::Exact),
             Item::new(Category::Weights, "target core", checkpoint.core_view().name(), w.target, Basis::Exact),
-            Item::new(Category::Kv, "HCA SWA-128 rings", "584 B records", SLOT_CAPACITY * kv[gpu].swa_ring_bytes(), Basis::Formula),
-            Item::new(Category::Kv, "HCA compressor pending planes", "f32", SLOT_CAPACITY * kv[gpu].pending_bytes(), Basis::Formula),
+            Item::new(Category::Kv, "HCA SWA-128 rings", "584 B records", request.state_slots as u64 * kv[gpu].swa_ring_bytes(), Basis::Formula),
+            Item::new(Category::Kv, "HCA compressor pending planes", "f32", request.state_slots as u64 * kv[gpu].pending_bytes(), Basis::Formula),
             Item::new(Category::Kv, "HCA SWA unit staging", "584 B records", target_cache.swa_stage_bytes(request.stage_rows), Basis::Formula),
             Item::new(Category::Kv, "exact prefix marks", "SWA + both pending planes", target_cache.snapshot_bytes(), Basis::Formula),
-            Item::new(Category::Drafter, "dSpark context rings", request.formats.draft.label(), SLOT_CAPACITY * kv[gpu].dspark_ring_bytes(), Basis::Formula),
+            Item::new(Category::Drafter, "dSpark context rings", request.formats.draft.label(), request.state_slots as u64 * kv[gpu].dspark_ring_bytes(), Basis::Formula),
             Item::new(Category::Workspace, "target section workspace", "serialized MLA/HCA/FFN + metadata", work.attention as u64, Basis::Exact),
             Item::new(Category::Workspace, "target phase tables", "plain MLA + target YaRN", work.phases as u64, Basis::Exact),
             Item::new(Category::Workspace, "target selected head rows", "rank-local packed features and logits", work.head as u64, Basis::Exact),
@@ -1268,9 +1291,9 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     }
     let mut notes = vec![format!(
         "ERNIE 5.5 Flash {}: {} GPU{} + {ranks} Spark{}; pool {pool_tokens} tokens ({} MLA_KV, HCA fixed, DRAFT_KV {}); \
-         {onboarded} of {} routed layers on RTX; per-slot state charged for {SLOT_CAPACITY} slots",
+         {onboarded} of {} routed layers on RTX; per-slot state charged for {} slots",
         checkpoint.core_view(), gpus, if gpus == 1 { "" } else { "s" }, if ranks == 1 { "" } else { "s" },
-        request.formats.mla.label(), request.formats.draft.label(), routed.len())];
+        request.formats.mla.label(), request.formats.draft.label(), routed.len(), request.state_slots)];
     if gpus == 2 {
         let mla = if request.attention == AttentionPlacement::Context { "MLA-DSA records and indexer keys partitioned by 256-token page parity" }
             else { "MLA-DSA records and indexer keys owned per layer (3 per GPU)" };
@@ -1354,7 +1377,7 @@ fn prefill_is_three_waves_with_sparks_and_draft_taps_are_per_slot() -> Result<()
     for (stage, taps) in [(64, 128), (128, 128), (512, 512), (2752, 2752), (4096, 4096)] {
         assert_eq!(draft_tap_rows(stage)?, taps);
         for slots in 1..=MAX_WAVES as usize {
-            let arena = draft_context_arena(0, taps, slots)?;
+            let arena = draft_context_arena(0, taps, slots, 64)?;
             for slot in 0..slots {
                 assert_eq!(arena.view(&format!("positions.{slot}")).unwrap().bytes(), taps * 4);
                 assert_eq!(arena.view(&format!("taps.{slot}")).unwrap().bytes(), taps * 3 * 4096 * 2);
@@ -1367,14 +1390,14 @@ fn prefill_is_three_waves_with_sparks_and_draft_taps_are_per_slot() -> Result<()
             assert_eq!(arena.view("projection").unwrap().bytes(), taps * 4096 * 2);
         }
         let per_slot = (taps * (3 * 4096 * 2 + 4)) as u64;
-        let (one, three) = (draft_context_arena(0, taps, 1)?.bytes() as u64, draft_context_arena(0, taps, 3)?.bytes() as u64);
+        let (one, three) = (draft_context_arena(0, taps, 1, 64)?.bytes() as u64, draft_context_arena(0, taps, 3, 64)?.bytes() as u64);
         // Two more slots, up to arena alignment of each added plane.
         assert!(three >= one + 2 * per_slot && three < one + 2 * per_slot + (4 << 21), "{taps}: {one} {three}");
     }
-    assert!(draft_context_arena(0, 2048, 1)?.bytes() > draft_context_arena(0, 128, 1)?.bytes() * 15);
+    assert!(draft_context_arena(0, 2048, 1, 64)?.bytes() > draft_context_arena(0, 128, 1, 64)?.bytes() * 15);
     for bad in [0, 96, 4160] { assert!(draft_tap_rows(bad).is_err(), "{bad}"); }
-    for bad in [64, 160, 4160] { assert!(draft_context_arena(0, bad, 1).is_err(), "{bad}"); }
-    for bad in [0, MAX_WAVES as usize + 1] { assert!(draft_context_arena(0, 128, bad).is_err(), "{bad}"); }
+    for bad in [64, 160, 4160] { assert!(draft_context_arena(0, bad, 1, 64).is_err(), "{bad}"); }
+    for bad in [0, MAX_WAVES as usize + 1] { assert!(draft_context_arena(0, 128, bad, 64).is_err(), "{bad}"); }
     Ok(())
 }
 
@@ -1406,7 +1429,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
-        onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
+        onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], preweight: None, graph_reserve: vec![],
     };
     let max = FitRequest { gpu_bytes: vec![100 << 30; 2], spark_bytes: vec![], draft_tp2: true, ..min.clone() };
@@ -1439,7 +1462,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
-        onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
+        onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], preweight: None, graph_reserve: vec![],
     };
     let opts = EagerServing { concurrency: 16, prefix_entries: 20, prefix_mark_budget: 2 << 30,
@@ -1450,12 +1473,14 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     for wrong in [
         EagerServing { decode_graphs: true, ..opts },
         EagerServing { device_sampling: false, ..opts },
+        EagerServing { concurrency: 0, ..opts },
         EagerServing { concurrency: 65, ..opts },
         EagerServing { explicit_mark_slots: Some(999), ..opts },
     ] {
         assert!(request.clone().for_eager_serving(&cfg, CoreView::Original, wrong).is_err());
     }
     for wrong in [
+        FitRequest { state_slots: 64, ..request.clone() },
         FitRequest { spark_bytes: vec![], ..request.clone() },
         FitRequest { gpu_bytes: vec![100 << 30; 3], ..request.clone() },
         FitRequest { prefill_waves: 0, ..request.clone() },
@@ -1574,7 +1599,10 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         ] {
             assert!(unmeasured.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
         }
-        assert!(envelope.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
+        assert!(envelope.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
+        let stock_graph_opts = EagerServing { concurrency: 64, ..graph_opts };
+        assert!(FitRequest { state_slots: 64, ..envelope.clone() }
+            .for_eager_serving(&cfg, CoreView::K8Compact, stock_graph_opts).is_err());
         for bad in [vec![], vec![resolve(None, 0, false, 64 << 20, 0)?; gpus],
             vec![resolve(Some("0"), 0, false, 0, 0)?; gpus],
             vec![resolve(Some("1048576"), 0, false, 0, 0)?; gpus],
@@ -1583,13 +1611,17 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         }
         // Measured K8/FP8 exact census permits auto placement, but the same
         // working-set policy object cannot be attached to an unmeasured core or row geometry.
+        let graph = FitRequest { state_slots: 64, ..graph };
         let layout = graph.graph_layout(&cfg, CoreView::K8Compact);
+        let graph_opts = EagerServing { concurrency: 64, ..graph_opts };
         let measured = FitRequest { onboard: Onboard::Auto,
             pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
             graph_reserve: (0..gpus).map(|rank| {
                 let census = crate::serving_capacity::ernie55_graphs::working_set(layout, rank).unwrap();
                 crate::placement::graph_reserve::resolve_working_set(None, None, None, rank, census)
             }).collect::<std::result::Result<_, _>>()?, ..graph.clone() };
+        assert!(FitRequest { state_slots: 16, ..measured.clone() }.for_eager_serving(&cfg, CoreView::K8Compact,
+            EagerServing { concurrency: 16, ..graph_opts }).is_err());
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
         assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 282 << 20 });
         if gpus == 2 {
