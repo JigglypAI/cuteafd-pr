@@ -521,7 +521,7 @@ mod cuda_tests {
     fn adopts_the_held_slab_handles_and_excludes_between_operation_allocations() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use std::sync::Arc;
-        let fixture = Fixture::build()?;
+        let fixture = Fixture::build_for_tests()?;
         let library = Arc::new(fixture.load()?);
         for id in [0, 1] { fixture.configure_memory(&library, id, 1 << 20)?; }
         let rank = |id| Device { library: &library, id };
