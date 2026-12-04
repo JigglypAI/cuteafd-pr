@@ -1,12 +1,6 @@
-//! ERNIE 5.5 Flash CPU placement: what each coordinator GPU and Spark rank
-//! holds for a layout, from the selected view's own headers and the KV
-//! admission terms.
-//!
-//! Layouts: two coordinator GPUs with every routed layer TP2-split on them
-//! (0 Sparks), or one GPU with N Spark ranks (TP-N slices of every routed
-//! layer the GPU does not onboard, the Hy4-flash convention). The pool target
-//! is reserved first; onboarding takes whole routed layers from what is left;
-//! the pool grows into the remainder up to the policy maximum.
+//! Native ERNIE coordinator and Spark ownership, prepared from checkpoint headers.
+//! The shared placement contract selects an executable routed prefix and KV pool.
+//! This module materializes its selected arenas, workspaces, transport and caches.
 //!
 //! On a pair, each MLA layer owns its projections. Its KV and index banks
 //! live on that rank (`layers`) or partition pages by parity (`context`).
@@ -686,7 +680,7 @@ impl FitRequest {
     }
 }
 
-/// Build the planner and private serve adapter's identical eager fit request
+/// Build the offline planner and serving runtime's identical eager fit request
 /// from the resolved shared layout options and prefill shape.
 pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts: &crate::plan::layout::LayoutOptions,
     ranks: usize, decode_rows: u32, prefill: crate::serving_capacity::prefill_waves::PrefillPlan,

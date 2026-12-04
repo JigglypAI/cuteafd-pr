@@ -1053,11 +1053,18 @@ fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     let tail = owner(crate::placement::planner::ALLOCATION_GRANULARITY_GROUP);
     assert_eq!(tail.len(), 1);
     assert!(tail[0].bytes > 0);
-    assert!(solved.pool_tokens < 2_322_688, "old uncharged pool {}", solved.pool_tokens);
+    assert!(solved.pool_tokens >= 2 << 20);
+    // A different prefix can fit a different pool. Hold the admitted owners
+    // fixed and ask the shared planner for the very next physical unit.
+    let mut next = request.clone();
+    next.onboard = crate::placement::Onboard::Layers(solved.onboarded);
+    next.pool.requested = Some(solved.pool_tokens + solved.target_ranks[0].cache.kv.pool_unit_tokens());
+    assert!(fit::solve(&cfg, &input, &inventory, &next, Some(&manifest)).is_err());
     assert!(rtx.used_bytes() <= rtx.capacity_bytes);
     eprintln!("ERNIE physical fit: pool {} onboard={} map={} granularity={} used={} cap={}",
         solved.pool_tokens, solved.onboarded, mapping[0].bytes, tail[0].bytes, rtx.used_bytes(), rtx.capacity_bytes);
     layout.concurrency = 16;
+    layout.onboard = Some(crate::placement::OnboardSetting::Layers(solved.onboarded));
     let sized = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?
         .record_preweight(request.preweight.clone().unwrap())?;
     let sized_fit = fit::solve(&cfg, &input, &inventory, &sized, Some(&manifest)).map_err(anyhow::Error::msg)?;

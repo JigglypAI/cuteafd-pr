@@ -1,5 +1,4 @@
-//! ERNIE 5.5 Flash `cuteafd plan --layout` over the family's CPU solver
-//! (`families::ernie55_flash::fit`).
+//! Project the shared planner's admitted ERNIE execution owners into the layout report.
 use super::Model;
 use crate::families::ernie55_flash::{fit, KvFormats};
 use crate::plan::{ExpertPlacement, PlanReport};
