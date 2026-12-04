@@ -316,8 +316,9 @@ impl HostQuota {
     }
 }
 
-/// Measured device page-table bytes for retained pinned payloads actually staged
-/// by the runtime. Other shapes use the offline model bounded by measured neighbors.
+/// Offline plans use the portable mapping projection. During startup the solver
+/// discovers candidate shapes using measured costs or the last measured lower
+/// extent. Only the currently held extent can become the allocating fit.
 #[derive(Debug, Clone, Default)]
 pub struct HostMapping {
     samples: std::collections::BTreeMap<u64, Vec<u64>>,
@@ -346,12 +347,9 @@ impl HostMapping {
     }
 
     fn bytes(&self, payload: u64, rank: usize, forecast: u64) -> Result<u64> {
-        let read = |costs: &Vec<u64>| costs.get(rank).copied().context("missing host mapping rank");
-        if let Some(costs) = self.samples.get(&payload) { return read(costs); }
-        let lower = self.samples.range(..payload).next_back().map(|(_, v)| read(v)).transpose()?.unwrap_or(0);
-        let upper = self.samples.range(payload..).next().map(|(_, v)| read(v)).transpose()?.unwrap_or(u64::MAX);
-        ensure!(lower <= upper, "nonmonotonic measured prefix host mapping");
-        Ok(if self.discover { lower } else { forecast.clamp(lower, upper) })
+        if !self.discover { return Ok(forecast); }
+        let Some((_, costs)) = self.samples.range(..=payload).next_back() else { return Ok(0); };
+        costs.get(rank).copied().context("missing host mapping rank")
     }
 }
 

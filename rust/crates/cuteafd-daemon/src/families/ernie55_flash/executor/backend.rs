@@ -282,8 +282,8 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             &pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>(),
             &self.fit.selector,
         )?;
-        // Reconcile retained owners before attaching graphs. A
-        // measured discrepancy into a new fit margin or a readiness refusal.
+        // Verify the retained mapping against its allocation-time measurement
+        // before attaching the rank-local graph budgets.
         startup::physical_ready_receipt(self.fit,
             &pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>(),
             pair.selected_admission(), &self.preweight)?;

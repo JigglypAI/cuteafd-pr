@@ -307,6 +307,7 @@ pub(crate) fn physical_ready_receipt(fit: &fit::Fit, physical: &[i32],
     let mapping_owner = MeasuredOwner::PinnedHostMapping { chunks };
     for (rank, &device) in physical.iter().enumerate() {
         let Some(backings) = fit.physical_backings.get(rank) else {
+            ensure!(fit.measured_host_mapping.is_none(), "ERNIE Ready physical inventory lacks rank {rank}");
             tracing::warn!(rank, device, "ERNIE Ready physical inventory lacks rank");
             continue;
         };
@@ -317,6 +318,7 @@ pub(crate) fn physical_ready_receipt(fit: &fit::Fit, physical: &[i32],
         let named_tails = match named_tails {
             Ok(tails) => tails,
             Err(error) => {
+                if fit.measured_host_mapping.is_some() { return Err(error); }
                 tracing::warn!(rank, device, %error, "ERNIE Ready physical tail calculation failed");
                 continue;
             }
