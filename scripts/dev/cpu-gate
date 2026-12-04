@@ -232,6 +232,7 @@ INSTALLED_PLANNERS = (
     'installed_example_deployments_publish_executable_prefill_shapes',
     'installed_release_matrix_recipe_ids_parse_from_checkpoint_headers',
     'installed_k31_plans_are_unchanged_by_integer_record_exports',
+    'installed_glm_and_ml4_plans_are_unchanged_by_other_record_exports',
 )
 MERGE_INSTALLED_PLANNERS = (
     'installed_mimo_min_onboarding_is_eligible',
