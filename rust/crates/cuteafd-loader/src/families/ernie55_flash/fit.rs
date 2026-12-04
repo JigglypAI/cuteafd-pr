@@ -597,11 +597,6 @@ pub(super) fn validate_state_slots(slots: usize) -> Result<()> {
     Ok(())
 }
 
-fn state_slots(concurrency: u64) -> Result<usize> {
-    cuteafd_core::concurrency::validate("ernie55_flash", concurrency)?;
-    Ok(usize::try_from(cuteafd_core::concurrency::state_slots(concurrency))?)
-}
-
 impl FitRequest {
     pub fn draft_world(&self) -> usize {
         if !self.drafter { 0 } else if self.draft_tp2 { 2 } else { 1 }
@@ -614,12 +609,10 @@ impl FitRequest {
     fn resolve_eager(mut self, cfg: &Ernie55FlashConfig, view: CoreView, options: EagerServing, resolve_graphs: bool) -> Result<Self> {
         // The graph census depends on the host shape, so resolve it first.
         self.host_cache_enabled = options.host_cache_enabled && options.prefix_entries > 0;
-        if self.device_sampling.is_some() {
-            ensure!(self.state_slots as u64 == options.concurrency, "ERNIE scheduler state slots differ from admitted fit");
-        } else {
-            self.state_slots = state_slots(options.concurrency)?;
-        }
-        ensure!(self.state_slots <= self.decode_rows as usize, "ERNIE serving sequence capacity");
+        cuteafd_core::concurrency::validate("ernie55_flash", options.concurrency)?;
+        let slots = self.pool.capacity_policy(u32::try_from(options.concurrency)?).state_slots()?;
+        ensure!(self.state_slots == usize::try_from(slots)?, "ERNIE scheduler state slots differ from admitted fit");
+        ensure!(slots <= self.decode_rows, "ERNIE serving sequence capacity");
         if resolve_graphs && options.decode_graphs {
             self.graph_reserve = self.resolve_graph_reserve(cfg, view)?;
         }
@@ -640,8 +633,6 @@ impl FitRequest {
         ensure!(sparks != 0 || !matches!(self.onboard, Onboard::Layers(n) if n != cfg.routed_layers().len()),
             "ERNIE TP2 requires all {} routed layers on RTX", cfg.routed_layers().len());
         ensure!(self.decode_rows > 0 && self.decode_rows <= 64, "ERNIE decode row capacity");
-        ensure!(options.concurrency > 0 && options.concurrency <= SLOT_CAPACITY
-            && options.concurrency <= u64::from(self.decode_rows), "ERNIE serving sequence capacity");
         let limits = serving_prefill_limits(self.drafter, sparks);
         ensure!(self.stage_rows >= self.decode_rows as usize && self.stage_rows.is_multiple_of(64),
             "ERNIE eager serving requires page-aligned intake units covering the decode rows");
@@ -797,7 +788,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         pool,
         onboard: opts.resolve_onboard(routed).unwrap_or(Onboard::Auto),
         decode_rows,
-        state_slots: SLOT_CAPACITY as usize,
+        state_slots: usize::try_from(opts.resolved_state_slots("ernie55_flash"))?,
         device_sampling: None,
         prefill_waves: prefill.waves,
         stage_rows: prefill.unit_rows.max(u64::from(decode_rows)) as usize,
@@ -818,10 +809,6 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         decode_graphs: opts.decode_graphs,
         device_sampling: true,
     }, true)?;
-    if let Some(explicit) = opts.state_slots {
-        ensure!(explicit == request.state_slots as u64,
-            "ERNIE explicit state slots {explicit} differ from concurrency-sized state bank ({})", request.state_slots);
-    }
     if request.host_cache_enabled {
         let host_total = if opts.host_cache_bytes.is_none() {
             crate::plan::layout::planner_host_memory(opts.host_memory, crate::plan::layout::HostMemorySample::Raw)?.0
@@ -1537,7 +1524,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
-        onboard: Onboard::Auto, decode_rows: 64, state_slots: 64, device_sampling: None,
+        onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], preweight: None, graph_reserve: vec![],
     };
     let max = FitRequest { gpu_bytes: vec![100 << 30; 2], spark_bytes: vec![], draft_tp2: true, ..min.clone() };
@@ -1569,7 +1556,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
-        onboard: Onboard::Auto, decode_rows: 64, state_slots: 64, device_sampling: None,
+        onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], preweight: None, graph_reserve: vec![],
     };
     let opts = EagerServing { concurrency: 16, prefix_entries: 20, prefix_mark_budget: 2 << 30,
@@ -1587,6 +1574,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         assert!(request.clone().for_eager_serving(&cfg, CoreView::Original, wrong).is_err());
     }
     for wrong in [
+        FitRequest { state_slots: 64, ..request.clone() },
         FitRequest { spark_bytes: vec![], ..request.clone() },
         FitRequest { gpu_bytes: vec![100 << 30; 3], ..request.clone() },
         FitRequest { prefill_waves: 0, ..request.clone() },
@@ -1707,7 +1695,8 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         }
         assert!(envelope.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
         let stock_graph_opts = EagerServing { concurrency: 64, ..graph_opts };
-        assert!(envelope.clone().for_eager_serving(&cfg, CoreView::K8Compact, stock_graph_opts).is_err());
+        assert!(FitRequest { state_slots: 64, ..envelope.clone() }
+            .for_eager_serving(&cfg, CoreView::K8Compact, stock_graph_opts).is_err());
         for bad in [vec![], vec![resolve(None, 0, false, 64 << 20, 0)?; gpus],
             vec![resolve(Some("0"), 0, false, 0, 0)?; gpus],
             vec![resolve(Some("1048576"), 0, false, 0, 0)?; gpus],
@@ -1716,6 +1705,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         }
         // Measured K8/FP8 exact census permits auto placement, but the same
         // working-set policy object cannot be attached to an unmeasured core or row geometry.
+        let graph = FitRequest { state_slots: 64, ..graph };
         let layout = graph.graph_layout(&cfg, CoreView::K8Compact);
         let graph_opts = EagerServing { concurrency: 64, ..graph_opts };
         let measured = FitRequest { onboard: Onboard::Auto,
@@ -1724,7 +1714,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
                 let census = crate::serving_capacity::ernie55_graphs::working_set(layout, rank).unwrap();
                 crate::placement::graph_reserve::resolve_working_set(None, None, None, rank, census)
             }).collect::<std::result::Result<_, _>>()?, ..graph.clone() };
-        assert!(measured.clone().for_eager_serving(&cfg, CoreView::K8Compact,
+        assert!(FitRequest { state_slots: 16, ..measured.clone() }.for_eager_serving(&cfg, CoreView::K8Compact,
             EagerServing { concurrency: 16, ..graph_opts }).is_err());
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
         assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 282 << 20 });

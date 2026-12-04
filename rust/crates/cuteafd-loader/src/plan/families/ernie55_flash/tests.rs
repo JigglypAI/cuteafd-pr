@@ -972,7 +972,11 @@ fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
                 layout.concurrency = c;
                 let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout,
                     sparks, 64, prefill, KvFormats::DEFAULT)?;
-                assert_eq!(request.state_slots, c as usize);
+                assert_eq!(request.state_slots as u32, request.pool.capacity_policy(u32::try_from(c)?).state_slots()?);
+                let mut mismatched = layout.clone();
+                mismatched.state_slots = Some(if c == 64 { 1 } else { 64 });
+                assert!(fit::eager_request_from_layout(&cfg, CoreView::K8Compact, &mismatched,
+                    sparks, 64, prefill, KvFormats::DEFAULT).is_err());
                 assert_eq!(request.draft_world(), draft_world);
                 assert_eq!((request.decode_rows, request.stage_rows, request.prefill_waves), (64, 128, 1));
                 let solved = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;

@@ -68,18 +68,19 @@ fn check_window(w: &Window) -> Result<()> {
     Ok(())
 }
 
-fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats) -> FitRequest {
-    FitRequest {
+fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats, concurrency: u32) -> Result<FitRequest> {
+    let pool = PoolFacts::new(cfg.max_position, None, UNIT_TOKENS);
+    Ok(FitRequest {
         device_sampling: None,
         gpu_bytes: budgets,
         spark_bytes: vec![],
         drafter: false,
         draft_tp2: false,
         formats,
-        pool: PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
+        state_slots: usize::try_from(pool.capacity_policy(concurrency).state_slots()?)?,
+        pool,
         onboard: Onboard::Auto,
         decode_rows: 64,
-        state_slots: 64,
         prefill_waves: 1,
         stage_rows: 4096,
         prefix_mark_slots: 0,
@@ -88,7 +89,7 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats
         reserve: reserve::gpu_item("ernie55_flash"),
         preweight: None,
         graph_reserve: vec![],
-    }
+    })
 }
 
 #[test]
@@ -116,8 +117,8 @@ fn published_a00_inputs() -> Result<()> {
     let request = pilot_request(
         &cfg,
         vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
-        KvFormats::DEFAULT,
-    );
+        KvFormats::DEFAULT, 64,
+    )?;
     let inventory =
         cuteafd_loader::families::ernie55_flash::fit::ExpertInventory::read(input.checkpoint())?;
     let fit = cuteafd_loader::families::ernie55_flash::fit::solve(
@@ -295,7 +296,7 @@ fn resident_a00(view: CoreView, formats: KvFormats) -> Result<()> {
         .run(|| Ok(library.cuda_memory_info()?.1))?;
         budgets.push(u64::try_from(free)?);
     }
-    let request = pilot_request(&cfg, budgets, formats);
+    let request = pilot_request(&cfg, budgets, formats, 64)?;
     let start = Instant::now();
     // SAFETY: native library and packages are sealed before the pilot; all head copies are drained.
     let rows = unsafe {
@@ -411,7 +412,7 @@ fn scheduler_resident_a00() -> Result<()> {
     let library = unsafe { NativeLibrary::load_for_experts(&native, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? };
     let budgets = [0, 1].into_iter().map(|id| Device { id, library: &library }
         .run(|| Ok(u64::try_from(library.cuda_memory_info()?.1)?))).collect::<Result<Vec<_>>>()?;
-    let request = pilot_request(&cfg, budgets, KvFormats::DEFAULT);
+    let request = pilot_request(&cfg, budgets, KvFormats::DEFAULT, 1)?;
     let start = Instant::now();
     let stats = Mutex::new(serde_json::Value::Null);
     let submit = |send: &mpsc::Sender<NativeRequest>, spec: ProbeSpec, sampling, max_tokens| -> Result<ProbeRecord> {
