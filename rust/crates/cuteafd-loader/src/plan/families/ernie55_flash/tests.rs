@@ -21,7 +21,7 @@ fn snapshot() -> std::path::PathBuf {
 #[ignore = "reads the published ERNIE MC checkpoint headers and native program manifest"]
 fn installed_ernie55_shared_resident_cap_and_pool_target() -> Result<()> {
     use crate::families::ernie55_flash::projections::WeightPlan;
-    use crate::placement::{OnboardSetting, PlacementError};
+    use crate::placement::{AttentionPlacement, OnboardSetting, PlacementError};
 
     let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
         .expect("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS is required"));
@@ -31,12 +31,15 @@ fn installed_ernie55_shared_resident_cap_and_pool_target() -> Result<()> {
         let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
         let routed = cfg.routed_layers();
         let catalog = input.expert_catalog()?.exl3().expect("published K4 expert catalog");
-        for (gpus, sparks, draft_world, concurrency, local) in [
-            (1, 4, 0, 1, 5), (2, 4, 1, 16, 5), (2, 0, 2, 16, routed.len()),
+        for (gpus, sparks, draft_world, concurrency, local, attention) in [
+            (1, 4, 0, 1, 5, AttentionPlacement::Layers),
+            (2, 4, 1, 16, 5, AttentionPlacement::Layers),
+            (2, 0, 2, 16, routed.len(), AttentionPlacement::Layers),
+            (2, 0, 2, 16, routed.len(), AttentionPlacement::Context),
         ] {
             let mut weights = Vec::with_capacity(gpus);
             for rank in 0..gpus {
-                let mut bytes = WeightPlan::target(&cfg, checkpoint, rank, gpus)?.arena.bytes() as u64;
+                let mut bytes = WeightPlan::target(&cfg, checkpoint, rank, gpus, attention)?.arena.bytes() as u64;
                 if rank < draft_world {
                     bytes += WeightPlan::draft_with_outer(&cfg, checkpoint, rank, draft_world, catalog,
                         draft_world < gpus)?.arena.bytes() as u64;
@@ -50,6 +53,7 @@ fn installed_ernie55_shared_resident_cap_and_pool_target() -> Result<()> {
             let limit = *weights.iter().max().unwrap();
             let mut options = testing::SimCluster::rtx_pro(gpus, sparks).host_gib(256, 256)
                 .concurrency(concurrency).manifest(&manifest).plan_options();
+            options.attention_placement = Some(attention);
             options.draft_ownership = Some(if draft_world > 0 { DraftOwnership::BundledDspark } else { DraftOwnership::None });
             let layout = options.layout.as_mut().unwrap();
             layout.native_mtp_layers = if draft_world > 0 { cfg.dspark_stages() } else { 0 };
@@ -65,6 +69,7 @@ fn installed_ernie55_shared_resident_cap_and_pool_target() -> Result<()> {
             let pinned = plan(limit, OnboardSetting::Layers(local))?;
             assert!(pinned.fits && pinned.placement_supported, "{view} {gpus}/{sparks}: {:?}", pinned.hints);
             assert_eq!(pinned.onboard_layers, Some(local));
+            assert_eq!(pinned.attention_placement, attention);
             let memory = pinned.memory_layout.as_ref().unwrap();
             device_fit(memory);
             assert!(memory.pool_tokens >= 2 << 20, "{view} {gpus}/{sparks}: {} tokens", memory.pool_tokens);
@@ -88,7 +93,7 @@ fn installed_ernie55_shared_resident_cap_and_pool_target() -> Result<()> {
                 device_fit(memory);
                 assert!(memory.pool_tokens >= 2 << 20);
             }
-            eprintln!("{view} {gpus} RTX/{sparks} Sparks C{concurrency} draft TP{draft_world}: \
+            eprintln!("{view} {gpus} RTX/{sparks} Sparks {attention} C{concurrency} draft TP{draft_world}: \
                 {local} local layers, {weights:?} resident bytes, {} pool tokens, auto at cap-1 {:?}",
                 memory.pool_tokens, auto.onboard_layers);
         }
