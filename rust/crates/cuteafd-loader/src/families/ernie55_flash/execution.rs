@@ -681,3 +681,21 @@ fn whole_lead_draft_has_one_ring_mark_with_both_target_marks() -> Result<()> {
     assert!(whole.draft_bytes > 0);
     Ok(())
 }
+
+
+#[test]
+fn context_staging_and_exchange_match_their_live_geometry() -> Result<()> {
+    let (rows, decode, context) = (4096, 32, 65537usize);
+    let layout = SectionLayout::for_placement(rows, context, 640, 2, Some((cuteafd_core::MlaKvLayout::Fp8, decode)))?;
+    let required = |name: &str| layout.backing.view(name).unwrap().bytes();
+    let stage_tokens = context.div_ceil(kv::HCA_SOURCE_PAGE) * kv::HCA_SOURCE_PAGE;
+    assert_eq!(required("staged_mla"), stage_tokens * 656);
+    assert_eq!(required("staged_index"), stage_tokens * kv::INDEXER_KEY_BYTES);
+    assert_eq!(required("peer_query"), decode*64*576*2);
+    assert_eq!(required("peer_latent"), decode*64*512*2);
+    assert_eq!(required("tile_bounds"), decode*128*4);
+    let latent = layout.mla_operand("latent").unwrap();
+    let uv = layout.mla_operand("uv").unwrap();
+    assert!(latent.end <= uv.start || uv.end <= latent.start, "single-group prefill UV reads latent while writing its output");
+    Ok(())
+}

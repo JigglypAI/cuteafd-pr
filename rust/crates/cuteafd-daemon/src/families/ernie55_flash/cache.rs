@@ -510,6 +510,17 @@ mod tests {
         // shared host-tier snapshot. No approximate replay is permitted.
         cache.clear(&family)?;
         assert_eq!(cache.pool().free(),layout.pages);
+        // Remove every resident page/mark byte after host eviction. A stale
+        // slot at the same physical address must not satisfy the restore test.
+        for rank in &ranks {
+            let device = rank._readers[0].device;
+            device.run(|| {
+                for buffer in crate::shared::prefix::cuda_copy::SnapshotOwner::snapshot_buffers(&**rank)? {
+                    library.cuda_zero_bytes(buffer, buffer.bytes)?;
+                }
+                Ok(())
+            })?;
+        }
         let mut continuation=tokens.clone(); continuation.push(386);
         let restored=cache.admit(&family,&continuation,512,false,|units| Placement {
             units,slot:1,len:0,state_len:0,pending:false,
@@ -629,9 +640,8 @@ impl<'a> CacheRank<'a> {
         let k = geometry.kv;
         let allocate = |bytes: u64, name| Allocation::new(device, usize::try_from(bytes)?, Tag::kv(name));
         let tokens = geometry.pages as u64 * HCA_SOURCE_PAGE as u64;
-        let mla_tokens = geometry.mla_pages() as u64 * HCA_SOURCE_PAGE as u64;
-        let mla = allocate(k.mla_bytes(mla_tokens), "ernie55_flash/mla")?;
-        let index = allocate(k.indexer_bytes(mla_tokens), "ernie55_flash/index")?;
+        let mla = allocate(k.mla_bytes(tokens), "ernie55_flash/mla")?;
+        let index = allocate(k.indexer_bytes(tokens), "ernie55_flash/index")?;
         let compressed = allocate(k.hca_bytes(tokens), "ernie55_flash/hca")?;
         let swa = allocate(k.swa_ring_bytes() * geometry.slots as u64
             + geometry.swa_stage_bytes(stage_rows), "ernie55_flash/swa")?;
