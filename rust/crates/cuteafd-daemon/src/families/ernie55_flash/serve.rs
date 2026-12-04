@@ -46,11 +46,9 @@ pub(crate) struct ServeArgs {
     #[command(flatten)] pub console: console::ConsoleArgs,
 }
 
-pub(crate) fn resolve_attention(requested: &str) -> Result<AttentionPlacement> {
+pub(crate) fn resolve_attention(requested: &str, ranks: usize) -> Result<AttentionPlacement> {
     let mode = cuteafd_loader::placement::attention::parse(requested).map_err(anyhow::Error::msg)?;
-    ensure!(matches!(mode, None | Some(AttentionPlacement::Layers)),
-        "ERNIE MLA-DSA is owned per layer; use ATTENTION_PLACEMENT=auto or layers");
-    Ok(AttentionPlacement::Layers)
+    fit::resolve_attention(mode, ranks)
 }
 
 impl ServeArgs {
@@ -80,7 +78,7 @@ impl ServeArgs {
         ensure!(self.prefix.prefix_partial == Toggle::Off,
             "ERNIE requires exact prefix");
         ensure!(self.draft_length.draft_context_window == 0, "ERNIE dSpark uses its native context ring");
-        resolve_attention(&self.attention_placement)?;
+        resolve_attention(&self.attention_placement, devices.len())?;
         cuteafd_core::concurrency::validate("ernie55_flash", self.max_sequences as u64)?;
         let formats = KvFormats::resolve(&cuteafd_core::KvFormatSet { mla: Some(self.mla_kv_cache),
             draft: Some(self.draft_kv_cache), ..Default::default() })?;
@@ -109,6 +107,7 @@ impl ServeArgs {
             })?;
         let mut prefix = self.prefix.clone();
         prefix.resolve_entries(self.max_sequences);
+        let attention = resolve_attention(&self.attention_placement, gpu_bytes.len())?;
         let layout = LayoutOptions { rtx_bytes: gpu_bytes, spark_rank_bytes: spark_bytes,
             weight_budget_bytes: crate::shared::memory::budget::resident_weight_limit().0,
             #[cfg(test)] host_memory: Some((256 << 30, 256 << 30)),
@@ -121,7 +120,7 @@ impl ServeArgs {
             mimo_prefix_mark_bytes: (prefix.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
             context_tokens: self.max_context.unwrap_or(0) as u64, pool_tokens: self.pool_tokens,
             onboard: Some(self.rtx_expert_layers), ..Default::default() };
-        Ok((fit::eager_request_from_layout(cfg, view, &layout, self.peers.len(), decode_rows, prefill, formats)?, prefill))
+        Ok((fit::eager_request_from_layout(cfg, view, &layout, self.peers.len(), decode_rows, prefill, formats, attention)?, prefill))
     }
 }
 
@@ -497,7 +496,7 @@ mod tests {
                 let plan = prefill_shape(sparks, fit::serving_prefill_limits(drafter, sparks), PrefillOverrides {
                     unit_rows: Some(rows.parse()?), waves: Some(waves.parse()?), ..Default::default() })?;
                 assert_eq!(prefill, plan);
-                let expected = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 32, plan, KvFormats::DEFAULT)?;
+                let expected = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 32, plan, KvFormats::DEFAULT, AttentionPlacement::Layers)?;
                 assert_eq!(format!("{served:?}"), format!("{expected:?}"));
                 assert_eq!(served.host_cache_enabled, host != "0");
             }
@@ -565,7 +564,7 @@ mod tests {
                 assert!(matches!(request.onboard,cuteafd_loader::placement::Onboard::Auto));
                 assert_eq!(request.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
                 assert_eq!(request.graph_reserve,off.graph_reserve);
-                let layout=cuteafd_loader::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(gpus,sparks);
+                let layout=cuteafd_loader::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(gpus,sparks, AttentionPlacement::Layers);
                 for (rank,policy) in request.graph_reserve.iter().enumerate() {
                     let census=cuteafd_loader::serving_capacity::ernie55_graphs::working_set(layout,rank).context("layout census")?;
                     assert_eq!(*policy,cuteafd_loader::placement::graph_reserve::resolve_working_set(

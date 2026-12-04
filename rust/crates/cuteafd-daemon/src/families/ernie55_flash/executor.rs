@@ -86,6 +86,7 @@ impl<'a> RankWeights<'a> {
         head_rows: usize,
         ordinary_slots: usize,
         state_slots: usize,
+        context_mla: Option<cuteafd_core::MlaKvLayout>,
     ) -> Result<WorkspaceAdmission> {
         ensure!(
             (1..=self.rows).contains(&head_rows),
@@ -113,6 +114,7 @@ impl<'a> RankWeights<'a> {
             self.projections.scratch_bytes()?,
             ordinary_slots,
             state_slots,
+            context_mla,
         )
     }
 }
@@ -201,19 +203,21 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             rows,
         } = weights;
         let (device, rank, ranks, rows) = (*device, *rank, *ranks, *rows);
-        let required = weights.workspace_requirements(cfg, head_rows, admitted.ordinary_slots, geometry.slots)?;
+        let context_mla = geometry.kv.context_rank.map(|_| geometry.kv.formats.mla);
+        let required = weights.workspace_requirements(cfg, head_rows, admitted.ordinary_slots, geometry.slots, context_mla)?;
         ensure!(
             admitted == required,
             "ERNIE local workspace admission differs from native geometry: admitted {admitted:?}, required {required:?}"
         );
         ensure!(
             geometry.kv
-                == cuteafd_loader::families::ernie55_flash::KvAdmission::new(
+                == cuteafd_loader::families::ernie55_flash::KvAdmission::for_rank(
                     cfg,
                     rank,
                     ranks,
                     geometry.kv.dspark_stages > 0,
-                    geometry.kv.formats
+                    geometry.kv.formats,
+                    context_mla.is_some(),
                 ),
             "ERNIE rank cache ownership"
         );
@@ -227,6 +231,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             programs,
             cfg,
             geometry.kv.formats.mla,
+            context_mla.is_some(),
         )?;
         let stream = Rc::new(Stream::new(device)?);
         let ordinary_layout = execution::ordinary_unit_layout(rows, ranks)?;
@@ -536,6 +541,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             rows: self.rows,
             head_rows: self.head_rows,
             pages: self.cache.page_count(),
+            parity: self.cache.context_rank().is_some(),
             context: self.section.context(),
             slots: self.cache.state_slots(),
             vocab: self.cfg.vocab,

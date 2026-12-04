@@ -101,6 +101,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         programs: &cuteafd_ffi::programs::Programs<'a>,
         cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig,
         format: cuteafd_core::MlaKvLayout,
+        context_split: bool,
     ) -> Result<Self> {
         ensure!(matches!(ranks, 1 | 2) && rank < ranks, "ERNIE forward rank");
         let rowwise = device.run(|| device.library.ernie_target_ops())?;
@@ -115,7 +116,7 @@ impl<'w, 'a> Forward<'w, 'a> {
         for other in strides {
             ensure!(other? == stride, "ERNIE MLA checkpoint stride must be uniform on the rank");
         }
-        let mla = device.run(|| MlaNative::load(programs, rows, native.context(), format, stride))?;
+        let mla = device.run(|| MlaNative::load(programs, rows, native.context(), format, stride, context_split))?;
         Ok(Self {
             weights,
             native,

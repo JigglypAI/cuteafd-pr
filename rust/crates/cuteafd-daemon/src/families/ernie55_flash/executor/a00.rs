@@ -71,6 +71,7 @@ fn check_window(w: &Window) -> Result<()> {
 fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats, concurrency: u32) -> Result<FitRequest> {
     let capacity = cuteafd_core::serving_capacity::CapacityPolicy { concurrency, ..Default::default() };
     Ok(FitRequest {
+        attention: cuteafd_loader::placement::AttentionPlacement::Layers,
         device_sampling: None,
         gpu_bytes: budgets,
         resident_weight_limit: crate::shared::memory::budget::resident_weight_limit(),
@@ -547,7 +548,7 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter, sparks), PrefillOverrides::default())?;
             assert_eq!((prefill.unit_rows, prefill.waves), match (sparks, drafter) {
                 (0, true) => (fit::TP2_DRAFT_UNIT_ROWS as u64, 1), (0, false) => (4096, 1), _ => (2752, 3) });
-            let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
+            let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers)?;
             let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, false)?;
             let fit = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
             let report = input.plan(&options)?;
@@ -645,7 +646,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         layout.prefill_lanes = 1;
         let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks),
             PrefillOverrides { unit_rows: Some(128), waves: Some(1), ..Default::default() })?;
-        let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
+        let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers)?;
         let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 64, &mut prefix, SelectPlacement::Device, true)?;
         let header = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
         let report = input.plan(&options)?;
@@ -735,7 +736,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
             // A measured shape also accepts an explicit total while retaining
             // auto pool/onboard. Pin the *same* total and prove identical owners.
             use cuteafd_loader::{placement::graph_reserve::resolve_working_set, serving_capacity::ernie55_graphs};
-            let layout = ernie55_graphs::ErnieGraphLayout::resolve(rtx, sparks);
+            let layout = ernie55_graphs::ErnieGraphLayout::resolve(rtx, sparks, cuteafd_loader::placement::AttentionPlacement::Layers);
             let total = layout_reserve.iter().enumerate().map(|(rank, bytes)| format!("gpu{rank}={bytes}"))
                 .collect::<Vec<_>>().join(",");
             let mut explicit = request.clone();
@@ -798,7 +799,7 @@ fn published_min_max_private_host_fit() -> Result<()> {
         layout.prefill_lanes=1;
         let prefill=prefill_shape(sparks,fit::serving_prefill_limits(true,sparks),
             PrefillOverrides { unit_rows:Some(128),waves:Some(1),..Default::default() })?;
-        let request=fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,layout,sparks,64,prefill,KvFormats::DEFAULT)?;
+        let request=fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,layout,sparks,64,prefill,KvFormats::DEFAULT,cuteafd_loader::placement::AttentionPlacement::Layers)?;
         let request=super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,request,16,&mut prefix,SelectPlacement::Device,false)?;
         let header=fit::solve(&cfg,&input,&inventory,&request,Some(&manifest)).map_err(anyhow::Error::msg)?;
         let report=input.plan(&options)?;
@@ -898,7 +899,7 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
             layout.prefill_lanes = waves;
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks),
                 PrefillOverrides { unit_rows: Some(unit_rows), waves: Some(waves), ..Default::default() })?;
-            let built = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT);
+            let built = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers);
             let report = input.plan(&options)?;
             let host_on = host != "0";
             // Graphs are admitted at every shape with retained host off or on:

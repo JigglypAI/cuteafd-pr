@@ -1039,7 +1039,8 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         let w = weights[gpu];
         let context = request.program_context()?;
         let work = super::execution::WorkspaceAdmission::new(request.stage_rows, request.decode_rows as usize,
-            gpu, gpus, context, w.mla_stride, w.projection_scratch, usize::try_from(request.prefill_waves)?, request.state_slots)?;
+            gpu, gpus, context, w.mla_stride, w.projection_scratch, usize::try_from(request.prefill_waves)?, request.state_slots,
+            (request.attention == crate::placement::AttentionPlacement::Context).then_some(request.formats.mla))?;
         target_pinned.push(super::execution::ordered_h2d_pinned_bytes(request.stage_rows, context,
             w.mla_stride, gpus, work.ordinary_slots, request.state_slots)?);
         let ordinary = (work.ordinary as u64).checked_mul(work.ordinary_slots as u64)

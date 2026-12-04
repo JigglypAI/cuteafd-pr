@@ -681,7 +681,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         })?;
         let mut pool = PoolFacts::new(Context::resolve(cfg.max_position, Some(32768)), Some(2 << 20), UNIT_TOKENS);
         pool.target = Some(3 << 20);
-        let raw = fit::FitRequest { gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
+        let raw = fit::FitRequest { attention: cuteafd_loader::placement::AttentionPlacement::Layers, gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
             resident_weight_limit: cuteafd_loader::placement::ResidentWeights(73 << 30),
             drafter, draft_tp2, formats: KvFormats::DEFAULT, pool, onboard: if gpus == 2 && sparks > 0 { Onboard::Layers(12) } else { Onboard::Auto }, decode_rows,
             state_slots: 8, device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,
@@ -706,11 +706,11 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
             let mut refused_layout = layout.clone();
             refused_layout.onboard = Some(cuteafd_loader::placement::OnboardSetting::Layers(42));
             let error = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,
-                &refused_layout, sparks, decode_rows, prefill, KvFormats::DEFAULT).unwrap_err();
+                &refused_layout, sparks, decode_rows, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers).unwrap_err();
             assert!(error.to_string().contains("SPARK_COUNT=0"));
         }
         let measured = vec![fit::Preweight { total: 96 << 30, free: 95 << 30, modules: 64 << 20 }; gpus];
-        let planner = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, decode_rows, prefill, KvFormats::DEFAULT)?
+        let planner = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, decode_rows, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers)?
             .record_preweight(measured.clone())?;
         let scheduler = prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw, 8, &mut prefix, SelectPlacement::Device, false)?
             .record_preweight(measured)?;

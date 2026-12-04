@@ -274,14 +274,14 @@ pub struct WorkspaceAdmission {
 
 impl WorkspaceAdmission {
     pub fn new(rows: usize, head_rows: usize, rank: usize, ranks: usize, context: usize,
-        mla_stride: usize, projection: usize, ordinary_slots: usize, state_slots: usize) -> Result<Self> {
+        mla_stride: usize, projection: usize, ordinary_slots: usize, state_slots: usize, context_mla: Option<cuteafd_core::MlaKvLayout>) -> Result<Self> {
         ensure!((1..=rows).contains(&head_rows), "ERNIE selected head capacity");
         ensure!((1..=crate::serving_capacity::prefill_waves::MAX_WAVES as usize).contains(&ordinary_slots),
             "ERNIE ordinary prefill slot count");
         Ok(Self {
             ordinary_slots,
             ordinary: ordinary_unit_layout(rows, ranks)?.bytes(),
-            attention: SectionLayout::new(rows, context, mla_stride, ranks, state_slots)?.backing.bytes(),
+            attention: SectionLayout::for_placement(rows, context, mla_stride, ranks, state_slots, context_mla)?.backing.bytes(),
             projection,
             phases: target_phase_bytes(context),
             head: target_head_layout(head_rows, rank, ranks)?.bytes(),
@@ -292,7 +292,7 @@ impl WorkspaceAdmission {
 
 #[test]
 fn admitted_waves_only_replicate_ordinary_slot_storage() -> Result<()> {
-    let workspace = |slots| WorkspaceAdmission::new(64, 16, 0, 2, 4096, 576, 0, slots, 64);
+    let workspace = |slots| WorkspaceAdmission::new(64, 16, 0, 2, 4096, 576, 0, slots, 64, None);
     let mut baseline = workspace(1)?;
     let max = crate::serving_capacity::prefill_waves::MAX_WAVES as usize;
     for waves in 1..=max {
@@ -463,6 +463,12 @@ pub struct SectionLayout {
 
 impl SectionLayout {
     pub fn new(rows: usize, context: usize, kv_a_stride: usize, ranks: usize, state_slots: usize) -> Result<Self> {
+        Self::for_placement(rows, context, kv_a_stride, ranks, state_slots, None)
+    }
+
+    pub fn for_placement(rows: usize, context: usize, kv_a_stride: usize, ranks: usize,
+        state_slots: usize, context_mla: Option<cuteafd_core::MlaKvLayout>) -> Result<Self> {
+        ensure!(context_mla.is_none() || ranks == 2, "ERNIE context scratch requires TP2");
         ensure!((1..=4096).contains(&rows) && (1..=1048576).contains(&context)
             && matches!(kv_a_stride,576|640) && matches!(ranks, 1|2), "ERNIE section geometry");
         super::fit::validate_state_slots(state_slots)?;
@@ -470,7 +476,7 @@ impl SectionLayout {
             planes.into_iter().map(|(name, bytes)| (String::from(name), bytes)));
         let bf = |width: usize| rows * width * 2;
         let fp = |width: usize| rows * width * 4;
-        let mla = SectionScratch::new([
+        let mla_planes = [
             ("q_a", bf(1024)), ("kv_a", bf(kv_a_stride)), ("q_b", bf(64*256)),
             ("iq", bf(64*128)), ("ik", bf(128)), ("iw", bf(64)),
             ("index_query", bf(64*128)), ("index_weights", fp(64)),
@@ -478,7 +484,15 @@ impl SectionLayout {
             ("mixed", bf(64*256)), ("gate_logits", bf(64*256)), ("gated", bf(64*256)),
             ("q_c", bf(1024)), ("query", bf(64*576)), ("selected", fp(2176)), ("lengths", fp(1)),
             ("latent", bf(64*512)), ("attn_scratch", rows * MLA_ATTENTION_SCRATCH_PER_ROW),
-        ].into_iter().chain(SELECTOR_SCRATCH.map(|(n, b)| (n, b * rows))), section_scratch::MLA)?;
+        ].into_iter().chain(SELECTOR_SCRATCH.map(|(n, b)| (n, b * rows)));
+        let mla = if let Some(format) = context_mla {
+            SectionScratch::new(mla_planes.chain([
+                ("packed_mla", rows * format.record_bytes()), ("packed_index", rows * kv::INDEXER_KEY_BYTES),
+                ("local_selected", fp(2176)), ("local_lengths", fp(1)), ("merged", bf(64*512)),
+            ]), section_scratch::CONTEXT_MLA)?
+        } else {
+            SectionScratch::new(mla_planes, section_scratch::MLA)?
+        };
         let local_heads = 64/ranks;
         let local_groups = 8/ranks;
         let hca_scratch = rows * hca_attention_scratch_per_row(ranks)?;
@@ -495,12 +509,16 @@ impl SectionLayout {
             ("ffn_gate",bf(14336/ranks)),("ffn_up",bf(14336/ranks)),("ffn_activated",bf(14336/ranks)),
         ])?;
         // Metadata survives across section dispatches and has reserved H2D staging.
-        let backing = layout("ernie55_flash.section", vec![
+        let mut backing_planes = vec![
             ("compute", mla.bytes().max(hca.bytes()).max(ffn.bytes())),
             ("positions", fp(1)), ("slots", fp(1)), ("sequence_ids", fp(1)),
             ("compressor", fp(5)), ("swa_write_slots", fp(1)), ("swa_read_slots", fp(128)),
             ("pages", rows.min(state_slots) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4),
-        ])?;
+        ];
+        if context_mla.is_some() {
+            backing_planes.extend([("pack_slots", fp(1)), ("no_sink", 64 * 2)]);
+        }
+        let backing = layout("ernie55_flash.section", backing_planes)?;
         Ok(Self { backing, mla, hca, ffn })
     }
 

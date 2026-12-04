@@ -16,6 +16,19 @@ pub(super) const MLA: &[&[&str]] = &[
     &["mixed", "gate_logits", "gated"], &["gated"],
 ];
 
+// Both ranks use the same arena plan. During the global fold peer score CTAs
+// write disjoint cells in the owner's banks. The partition and combine each
+// require separate live input and output, including when the owner is rank 1.
+pub(super) const CONTEXT_MLA: &[&[&str]] = &[
+    MLA[0], MLA[1], &["q_a", "kv_a", "q_c", "packed_mla"], MLA[3], MLA[4], MLA[5],
+    &["iq", "ik", "iw", "index_query", "index_weights", "packed_index"],
+    &["packed_mla", "packed_index"], &["query", "index_query", "index_weights"],
+    MLA[7], &["selected", "lengths", "local_selected", "local_lengths"],
+    &["query", "local_selected", "local_lengths", "latent", "lse", "attn_scratch"],
+    &["latent", "lse", "merged"], &["merged", "uv"],
+    MLA[10], MLA[11], MLA[12], MLA[13], MLA[14],
+];
+
 pub(super) const HCA: &[&[&str]] = &[
     &["q_down"], &["q_down", "q_latent"], &["q_latent", "q_raw"], &["q_raw", "query"],
     &["kv"], &["compress_kv"], &["compress_gate"],
