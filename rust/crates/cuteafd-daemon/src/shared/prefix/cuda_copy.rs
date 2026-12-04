@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use crate::shared::memory::Tag;
 
 mod regions;
+mod staged;
+pub(crate) use staged::StagedChunks;
 use regions::Regions;
 use crate::shared::memory::device::{Allocation, Device};
 use std::rc::Rc;
@@ -115,6 +117,7 @@ pub(crate) struct CudaCopyEngine<'a> {
     /// Two logical queues, with one physical queue per registered device.
     streams: Vec<[StreamState<'a>; 2]>,
     mapping: Option<HostMapping>,
+    staged: Option<StagedChunks>,
     next_event: u64,
     started: Instant,
     runtime: Option<CudaRuntime>,
@@ -201,7 +204,7 @@ impl<'a> CudaCopyEngine<'a> {
         tracing::info!(target: "cuteafd::host_cache", mechanism = mechanism.name(), devices = streams.len(),
             runtime_version = runtime.as_ref().map(CudaRuntime::version).unwrap_or(0),
             "host snapshot cache copy mechanism");
-        Ok(Self { library, template, regions, chunks: Vec::new(), streams, mapping: None, next_event: 0,
+        Ok(Self { library, template, regions, chunks: Vec::new(), streams, mapping: None, staged: None, next_event: 0,
             started: Instant::now(), runtime, submissions: 0, batch_dsts: Vec::new(),
             batch_srcs: Vec::new(), batch_sizes: Vec::new(), ordered: Vec::new(), routed: Vec::new(), owners: Vec::new(), retained: Vec::new() })
     }
@@ -316,6 +319,12 @@ impl<'a> CudaCopyEngine<'a> {
 }
 impl PinnedMemory for CudaCopyEngine<'_> {
     fn allocate_chunk(&mut self, bytes: usize) -> Result<HostChunk> {
+        if let Some(staged) = &mut self.staged {
+            ensure!(staged.chunk_bytes == bytes, "staged host slab size differs from cache");
+            let buffer = staged.buffers.pop_front().context("cache requests more slabs than admitted")?;
+            self.chunks.push(Some(buffer));
+            return Ok(HostChunk { id: (self.chunks.len() - 1) as u32, bytes });
+        }
         if self.mapping.is_none() {
             self.mapping = Some(HostMapping { before: self.mapped_free(), owner: None });
         }
@@ -334,6 +343,11 @@ impl PinnedMemory for CudaCopyEngine<'_> {
     /// measured owner, so the graph level and the ledger residual stop treating
     /// page-table bytes as unclaimed growth.
     fn chunks_reserved(&mut self, count: usize) -> Result<()> {
+        if let Some(mut staged) = self.staged.take() {
+            ensure!(staged.buffers.is_empty() && count == self.chunks.len(), "cache adopted fewer host slabs than admitted");
+            self.mapping = staged.mapping.take();
+            return Ok(());
+        }
         let Some(mapping) = self.mapping.take() else { return Ok(()) };
         let after = self.mapped_free();
         let owner = MeasuredOwner::PinnedHostMapping { chunks: count };

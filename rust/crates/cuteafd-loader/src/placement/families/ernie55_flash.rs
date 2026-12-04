@@ -61,13 +61,14 @@ fn link_cost(spark: Option<&TargetSpark>) -> Result<(u64, u64)> {
 
 /// The retained host quota grows in whole chunks and stops at its host ceiling.
 fn mapping_curve(
+    rank: usize,
     source: &FitRequest,
     prepared: &PreparedFit,
     rows: u64,
     maximum: u64,
 ) -> Result<Option<ByteCurve>> {
-    let Some(quota) = source.host_quota else { return Ok(None) };
-    let bytes = |pages| quota.mapping_bytes(prepared.host_geometry, source.pool.context.served(pages * rows));
+    if source.host_quota.is_none() { return Ok(None); }
+    let bytes = |pages| source.host_mapping_bytes(prepared.host_geometry, source.pool.context.served(pages * rows), rank);
     let mut pieces = Vec::new();
     let mut first = 1;
     let final_cost = bytes(maximum)?;
@@ -159,7 +160,6 @@ pub(crate) fn admit(
         .collect();
     let policy = prepare_pool(PoolFacts { memory, unit_rows: rows, ..source.pool.clone() })?;
     let maximum = (policy.ceiling() / rows).max(1);
-    let mapping = mapping_curve(source, prepared, rows, maximum)?;
     let prefill = PrefillShape { rows: source.stage_rows as u64, waves: source.prefill_waves };
     let request = Request {
         context: source.pool.context,
@@ -306,11 +306,11 @@ pub(crate) fn admit(
                 maximum,
             )?);
         }
-        if let Some(curve) = &mapping {
+        if let Some(curve) = mapping_curve(rank, source, prepared, rows, maximum)? {
             contract.components.push(physical(
                 location,
                 "retained host mapping page tables",
-                curve.clone(),
+                curve,
                 Lifetime::RESIDENT,
             )?);
         }

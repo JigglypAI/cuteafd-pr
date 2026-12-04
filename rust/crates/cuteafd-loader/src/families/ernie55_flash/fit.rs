@@ -316,6 +316,55 @@ impl HostQuota {
     }
 }
 
+/// Measured device page-table bytes for retained pinned payloads actually staged
+/// by the runtime. Other shapes use the offline model bounded by measured neighbors.
+#[derive(Debug, Clone, Default)]
+pub struct HostMapping {
+    samples: std::collections::BTreeMap<u64, Vec<u64>>,
+    discover: bool,
+    live_payload: Option<u64>,
+}
+
+impl HostMapping {
+    pub fn for_staging() -> Self { Self { discover: true, ..Default::default() } }
+
+    pub fn record(&mut self, payload: u64, ranks: Vec<u64>) -> Result<()> {
+        ensure!(payload > 0 && !ranks.is_empty(), "empty host mapping sample");
+        // Samples for a released suffix can guide another candidate. Its physical
+        // allocation must still be staged again before the runtime can accept it.
+        for (_, upper) in self.samples.range_mut((std::ops::Bound::Excluded(payload), std::ops::Bound::Unbounded)) {
+            ensure!(upper.len() == ranks.len(), "missing host mapping rank");
+            for (forecast, &actual) in upper.iter_mut().zip(&ranks) { *forecast = (*forecast).max(actual); }
+        }
+        if let Some((_, lower)) = self.samples.range(..payload).next_back() {
+            ensure!(lower.len() == ranks.len() && lower.iter().zip(&ranks).all(|(a, b)| a <= b),
+                "nonmonotonic device mapping while staging retained prefix slabs");
+        }
+        self.samples.insert(payload, ranks);
+        self.live_payload = Some(payload);
+        Ok(())
+    }
+
+    fn bytes(&self, payload: u64, rank: usize, forecast: u64) -> Result<u64> {
+        let read = |costs: &Vec<u64>| costs.get(rank).copied().context("missing host mapping rank");
+        if let Some(costs) = self.samples.get(&payload) { return read(costs); }
+        let lower = self.samples.range(..payload).next_back().map(|(_, v)| read(v)).transpose()?.unwrap_or(0);
+        let upper = self.samples.range(payload..).next().map(|(_, v)| read(v)).transpose()?.unwrap_or(u64::MAX);
+        ensure!(lower <= upper, "nonmonotonic measured prefix host mapping");
+        Ok(if self.discover { lower } else { forecast.clamp(lower, upper) })
+    }
+}
+
+impl FitRequest {
+    pub(crate) fn host_mapping_bytes(&self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64, rank: usize) -> Result<u64> {
+        let Some(quota) = self.host_quota else { return Ok(0) };
+        let bytes = quota.bytes(geometry, context)?;
+        let chunk = geometry.chunk_bytes().min(bytes);
+        ensure!(chunk > 0, "empty ERNIE host mapping geometry");
+        self.host_mapping.bytes(bytes / chunk * chunk, rank, quota.mapping_bytes(geometry, context)?)
+    }
+}
+
 /// One logical owner and its actual independent requests, excluding views.
 fn backing(name: impl Into<String>, requests: impl IntoIterator<Item = u64>) -> GranularityBacking {
     GranularityBacking { backing: name.into(), requests: requests.into_iter().filter(|&n| n > 0).collect() }
@@ -421,6 +470,7 @@ pub struct FitRequest {
     /// Graph mode charges the same per-layout working set either way.
     pub host_cache_enabled: bool,
     pub host_quota: Option<HostQuota>,
+    pub host_mapping: HostMapping,
     /// Named per-GPU reserve items (`FAMILY_RESERVE`, release padding).
     pub reserve: Vec<Item>,
     /// Exact per-rank graph executable budgets; empty means disabled.
@@ -721,7 +771,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         host_cache_enabled: opts.host_cache_bytes != Some(0) && opts.prefix_entries("ernie55_flash") > 0,
         host_quota: None,
         reserve: crate::placement::reserve::gpu_item("ernie55_flash"),
-        preweight: None,
+        host_mapping: Default::default(), preweight: None,
         graph_reserve: vec![],
     };
     // Resolve state/host shape before selecting the graph census.
@@ -824,6 +874,7 @@ pub struct Fit {
     pub host_cache_enabled: bool,
     pub host_cache_bytes: u64,
     pub host_geometry: cuteafd_core::prefix::HostCacheGeometry,
+    pub measured_host_mapping: Option<Vec<u64>>,
     pub served_context: u64,
     /// Exact rank-local retained pinned H2D requests (host accounting).
     pub target_pinned: Vec<u64>,
@@ -844,6 +895,31 @@ pub struct Fit {
     pub pool_tokens: u64,
     pub onboarded: usize,
     pub notes: Vec<String>,
+}
+
+impl Fit {
+    /// Coordinator pinned backings for host admission before target and transport allocation.
+    pub fn pinned_owners(&self) -> std::collections::BTreeMap<String, u64> {
+        let mut owners = std::collections::BTreeMap::new();
+        for (rank, &bytes) in self.target_pinned.iter().enumerate() {
+            owners.insert(format!("ernie55_flash.host.rank.{rank}.ordered_h2d"), bytes);
+        }
+        for (rank, draft) in self.draft_ranks.iter().enumerate() {
+            owners.insert(format!("ernie55_flash.host.rank.{rank}.draft.write_descriptors"), draft.write_descriptor_pinned as u64);
+            owners.insert(format!("ernie55_flash.host.rank.{rank}.draft.proposal_wave"), draft.wave_pinned as u64);
+        }
+        for rank in 0..self.deferred_ranks.len() {
+            owners.insert(format!("ernie55_flash.host.rank.{rank}.draft.hca_accept"), VERIFY_META_BYTES as u64);
+        }
+        for owner in self.selector.iter().filter(|owner|
+            owner.location == crate::placement::planner::Location::PINNED) {
+            owners.insert(format!("ernie55_flash.host.{}", owner.id), owner.bytes);
+        }
+        for owner in &self.spark_pinned {
+            owners.insert(owner.id.clone(), owner.bytes);
+        }
+        owners
+    }
 }
 
 const GIB: f64 = (1u64 << 30) as f64;
@@ -1261,10 +1337,17 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         target_ranks[gpu].cache.pages = usize::try_from(pool_tokens / UNIT_TOKENS)?;
         let k = &kv[gpu];
         physical_backings[gpu].extend(pool_backings(k, pool_tokens));
-        let mapping = request.host_quota.map(|quota| quota.mapping_bytes(host_geometry,
-            request.pool.context.served(pool_tokens))).transpose()?.unwrap_or(0);
-        if mapping > 0 { device.items.push(Item::new(Category::Runtime, "retained host mapping page tables",
-            "SM120 Portable|Mapped retained-prefix slab chunks", mapping, Basis::Calibrated)); }
+        let mapping = request.host_mapping_bytes(host_geometry, request.pool.context.served(pool_tokens), gpu)?;
+        if mapping > 0 {
+            let quota = request.host_quota.context("missing retained host quota")?;
+            let bytes = quota.bytes(host_geometry, request.pool.context.served(pool_tokens))?;
+            let chunk = host_geometry.chunk_bytes().min(bytes);
+            let measured = request.host_mapping.live_payload == Some(bytes / chunk * chunk);
+            let (source, basis) = if measured {
+                ("measured CUDA mapping of retained prefix slabs", Basis::Exact)
+            } else { ("SM120 Portable|Mapped retained-prefix slab chunks", Basis::Calibrated) };
+            device.items.push(Item::new(Category::Runtime, "retained host mapping page tables", source, mapping, basis));
+        }
         let tail = pool_tail(k, pool_tokens)?;
         if tail > 0 { device.items.push(granularity_item(tail)); }
         device.items.push(Item::new(Category::Kv, "MLA-DSA records", request.formats.mla.label(), k.mla_bytes(pool_tokens), Basis::Formula));
@@ -1321,7 +1404,11 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     let served_context = request.pool.context.served(pool_tokens);
     let host_cache_bytes = request.host_quota.map(|quota| quota.bytes(host_geometry, served_context))
         .transpose()?.unwrap_or(0);
-    Ok(Fit { graph_reserve: request.graph_reserve.clone(), host_cache_enabled: request.host_cache_enabled, host_cache_bytes, host_geometry, served_context, target_pinned,
+    let measured_host_mapping = request.host_mapping.live_payload.filter(|&live| {
+        let chunk = host_geometry.chunk_bytes().min(host_cache_bytes);
+        chunk > 0 && live == host_cache_bytes / chunk * chunk
+    }).and_then(|payload| request.host_mapping.samples.get(&payload)).cloned();
+    Ok(Fit { measured_host_mapping, graph_reserve: request.graph_reserve.clone(), host_cache_enabled: request.host_cache_enabled, host_cache_bytes, host_geometry, served_context, target_pinned,
         spark, spark_pinned, selector, programs, target_ranks, draft_ranks, deferred_ranks, transport, resident_experts, devices, physical_backings, pool_tokens, onboarded, notes })
 }
 
@@ -1402,6 +1489,27 @@ fn prefill_is_three_waves_with_sparks_and_draft_taps_are_per_slot() -> Result<()
 }
 
 #[test]
+fn staged_host_mapping_resolves_rank_local_charge_at_the_selected_extent() -> Result<()> {
+    const CHUNK: u64 = 256 << 20;
+    const TABLE: u64 = 2 << 20;
+    let mut mapping = HostMapping::for_staging();
+    assert_eq!(mapping.bytes(CHUNK, 0, CHUNK / 512)?, 0);
+    // Both outcomes occurred with 128 chunks in the Ready receipts.
+    mapping.record(128 * CHUNK, vec![32 * TABLE, 33 * TABLE])?;
+    for (rank, expected) in [32 * TABLE, 33 * TABLE].into_iter().enumerate() {
+        assert_eq!(mapping.bytes(128 * CHUNK, rank, 128 * CHUNK / 512)?, expected);
+    }
+    mapping.record(108 * CHUNK, vec![28 * TABLE, 28 * TABLE])?;
+    assert_eq!(mapping.bytes(108 * CHUNK, 1, 27 * TABLE)?, 28 * TABLE);
+    assert_eq!(mapping.live_payload, Some(108 * CHUNK));
+    assert_eq!(mapping.bytes(128 * CHUNK, 1, 32 * TABLE)?, 33 * TABLE);
+    mapping.record(CHUNK, vec![0, TABLE])?;
+    assert_eq!(mapping.bytes(CHUNK, 0, CHUNK / 512)?, 0);
+    assert!(mapping.bytes(CHUNK, 2, CHUNK / 512).is_err());
+    Ok(())
+}
+
+#[test]
 fn measured_preweight_replaces_not_duplicates_context_and_modules() -> Result<()> {
     // Deterministic ownership arithmetic only, not a hardware measurement.
     let sample = Preweight { total: 100, free: 70, modules: 12 };
@@ -1430,7 +1538,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
-        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], preweight: None, graph_reserve: vec![],
+        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], host_mapping: Default::default(), preweight: None, graph_reserve: vec![],
     };
     let max = FitRequest { gpu_bytes: vec![100 << 30; 2], spark_bytes: vec![], draft_tp2: true, ..min.clone() };
     let one = TargetCacheGeometry::budget_mark_bytes(&cfg, 1, true, KvFormats::DEFAULT);
@@ -1463,7 +1571,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
-        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], preweight: None, graph_reserve: vec![],
+        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], host_mapping: Default::default(), preweight: None, graph_reserve: vec![],
     };
     let opts = EagerServing { concurrency: 16, prefix_entries: 20, prefix_mark_budget: 2 << 30,
         explicit_mark_slots: None, host_cache_enabled: false, decode_graphs: false, device_sampling: true };

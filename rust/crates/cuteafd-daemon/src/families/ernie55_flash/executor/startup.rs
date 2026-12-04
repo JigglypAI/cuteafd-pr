@@ -20,6 +20,50 @@ fn measured_request(request: &fit::FitRequest, inventory: &RuntimeInventory) -> 
     request.clone().record_preweight(samples)
 }
 
+use crate::shared::prefix::cuda_copy::StagedChunks;
+
+pub(crate) struct StartupOwners {
+    pub preweight: cuteafd_ffi::memory_ledger::Snapshot,
+    pub slabs: Option<StagedChunks>,
+}
+
+/// Every candidate comes from the shared solver. Only the prefix backings are
+/// staged here; target, expert and transport allocations follow the final fit.
+fn admitting_fit(
+    cfg: &Ernie55FlashConfig, input: &PlanInput, experts: &fit::ExpertInventory,
+    request: &mut fit::FitRequest, manifest: &Path, library: &std::sync::Arc<NativeLibrary>, devices: &[i32],
+    prefix: Option<&crate::shared::prefix::PrefixArgs>,
+) -> Result<(fit::Fit, Option<StagedChunks>)> {
+    let solve = |request: &fit::FitRequest| fit::solve(cfg, input, experts, request, Some(manifest)).map_err(anyhow::Error::msg);
+    let Some(prefix) = prefix.filter(|_| request.host_cache_enabled) else { return Ok((solve(request)?, None)); };
+    request.host_mapping = fit::HostMapping::for_staging();
+    let mut selected = solve(request)?;
+    let mut staged = StagedChunks::new(library.clone(), devices)?;
+    let mut costs = Vec::new();
+    let mut inspected = std::collections::BTreeSet::new();
+    loop {
+        let chunk = selected.host_geometry.chunk_bytes().min(selected.host_cache_bytes);
+        ensure!(chunk > 0, "empty retained prefix geometry for staged admission");
+        let count = selected.host_cache_bytes / chunk;
+        let payload = chunk * count;
+        let owners = selected.pinned_owners();
+        let future = owners.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect::<Vec<_>>();
+        crate::shared::memory::budget::admit_host_memory(
+            payload.saturating_sub(staged.bytes()), &future, prefix.scoring_host_bytes, prefix.host_cache_headroom_bytes)?;
+        if staged.bytes() == payload {
+            ensure!(selected.measured_host_mapping.as_ref() == Some(&costs), "shared fit omitted the live host mapping");
+            staged.seal(&costs)?;
+            return Ok((selected, Some(staged)));
+        }
+        for (extent, sample) in staged.resize(usize::try_from(chunk)?, usize::try_from(count)?)? {
+            if extent == payload { costs.clone_from(&sample); }
+            request.host_mapping.record(extent, sample)?;
+        }
+        ensure!(inspected.insert((payload, costs.clone())), "prefix mapping costs did not converge for {payload} staged bytes");
+        selected = solve(request)?;
+    }
+}
+
 /// Hash only the two selected artifacts, not paths, arbitrary launch
 /// arguments, or environment. Provenance is diagnostic: a failed hash is
 /// explicitly unknown and must not change an otherwise admitted launch.
@@ -100,7 +144,8 @@ pub(crate) unsafe fn with_resident_pair<T>(
     peers: &[std::net::SocketAddr],
     native_library: &Path,
     program_manifest: &Path,
-    session: impl FnOnce(&mut PairExecutor<'_, '_>, &fit::Fit, cuteafd_ffi::memory_ledger::Snapshot) -> Result<T>,
+    prefix: Option<&crate::shared::prefix::PrefixArgs>,
+    session: impl FnOnce(&mut PairExecutor<'_, '_>, &fit::Fit, StartupOwners) -> Result<T>,
 ) -> Result<T> {
     super::super::native::require_target_route()?;
     ensure!(devices[0] >= 0 && devices[1] >= 0 && devices[0] != devices[1]
@@ -136,9 +181,8 @@ pub(crate) unsafe fn with_resident_pair<T>(
         Ok(())
     })?;
     let preweight = cuteafd_ffi::memory_ledger::snapshot();
-    let request = measured_request(request, &measured)?;
-    let solved = fit::solve(&cfg, input, &inventory, &request, Some(program_manifest))
-        .map_err(anyhow::Error::msg)?;
+    let mut request = measured_request(request, &measured)?;
+    let (solved, slabs) = admitting_fit(&cfg, input, &inventory, &mut request, program_manifest, &library, &devices.map(|device| device.id), prefix)?;
     ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
     if request.device_sampling.is_some() {
         publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), &library, program_manifest);
@@ -190,7 +234,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     }
     let lanes = expert_modules.map(|modules| modules.load()).transpose()?;
     let mut pair = PairExecutor::new(ranks, lanes, remote, head_rows, transport)?;
-    session(&mut pair, &solved, preweight)
+    session(&mut pair, &solved, StartupOwners { preweight, slabs })
 }
 
 /// Compare the shared scheduler's selector with the allocating fit before it
@@ -232,7 +276,7 @@ pub(crate) fn selector_ready(
 /// calculated from the actual ledger requests, not measured driver deltas.
 pub(crate) fn physical_ready_receipt(fit: &fit::Fit, physical: &[i32],
     selected: Option<(cuteafd_loader::placement::SparkIntakeMode, bool)>,
-    preweight: &cuteafd_ffi::memory_ledger::Snapshot) {
+    preweight: &cuteafd_ffi::memory_ledger::Snapshot) -> Result<()> {
     use cuteafd_ffi::memory_ledger::{self, MeasuredOwner, Snapshot, Space};
     use cuteafd_loader::placement::planner::independent_backing_slack;
     let snapshot = memory_ledger::snapshot();
@@ -282,6 +326,13 @@ pub(crate) fn physical_ready_receipt(fit: &fit::Fit, physical: &[i32],
         let actual_map = if chunks == 0 { Some(0) } else {
             observed_mapping(&snapshot).map(|bytes| bytes as i128 - observed_mapping(preweight).unwrap_or(0) as i128)
         };
+        let actual_map = actual_map.or_else(|| {
+            (fit.measured_host_mapping.as_ref().and_then(|costs| costs.get(rank)) == Some(&0)).then_some(0)
+        });
+        if fit.measured_host_mapping.is_some() {
+            ensure!(actual_map == Some(i128::from(expected_map)),
+                "live retained prefix mapping differs on device {device}: admitted {expected_map}, ledger {actual_map:?}");
+        }
         if i128::from(expected_tail) != actual_tail || actual_map != Some(i128::from(expected_map)) {
             tracing::warn!(rank, device, ?selected, chunks, expected_tail, actual_tail,
                 expected_map, ?actual_map, ?named_tails,
@@ -291,11 +342,12 @@ pub(crate) fn physical_ready_receipt(fit: &fit::Fit, physical: &[i32],
                 "ERNIE Ready physical receipt matches");
         }
     }
+    Ok(())
 }
 
 pub(crate) fn serving_cache<'a>(
     library: &'a NativeLibrary, family: &super::super::cache::TargetPrefix<'a>, fit: &fit::Fit,
-    args: &crate::shared::prefix::PrefixArgs, concurrency: usize,
+    args: &crate::shared::prefix::PrefixArgs, concurrency: usize, slabs: Option<StagedChunks>,
 ) -> Result<cuteafd_engine::prefix::PrefixCache<crate::shared::prefix::cuda_copy::CudaCopyEngine<'a>>> {
     use cuteafd_engine::prefix::{PrefixCache, PrefixConfig, PrefixFamily};
     use cuteafd_loader::{families::ernie55_flash::execution::TargetCacheGeometry, placement::planner::Location};
@@ -321,9 +373,10 @@ pub(crate) fn serving_cache<'a>(
         let future = fit.selector.iter().filter(|owner| owner.location == Location::PINNED)
             .map(|owner| (owner.id.as_str(), owner.bytes)).collect::<Vec<_>>();
         ensure!(!future.is_empty(), "ERNIE host admission lacks future selector pins");
+        let mut copy = CudaCopyEngine::registered_retained(library, vec![], family.snapshot_owners())?;
+        let additional = if let Some(staged) = slabs { copy.adopt(staged)?; 0 } else { config.bytes };
         crate::shared::memory::budget::admit_host_memory(
-            config.bytes, &future, args.scoring_host_bytes, args.host_cache_headroom_bytes)?;
-        let copy = CudaCopyEngine::registered_retained(library, vec![], family.snapshot_owners())?;
+            additional, &future, args.scoring_host_bytes, args.host_cache_headroom_bytes)?;
         Some((config, copy))
     } else { None };
     let cache = PrefixCache::new(layout, PrefixConfig { entries: args.prefix_cache_entries,
@@ -340,13 +393,13 @@ pub(crate) fn serving_cache<'a>(
 /// The library, manifest and expert payloads must be trusted and compatible.
 pub(crate) unsafe fn with_resident_backend<T>(
     input: &PlanInput, request: &fit::FitRequest, devices: [i32; 2], peers: &[std::net::SocketAddr],
-    native_library: &Path, program_manifest: &Path,
+    native_library: &Path, program_manifest: &Path, prefix: &crate::shared::prefix::PrefixArgs,
     session: impl FnOnce(&super::backend::TargetBackend<'_, '_, '_>) -> Result<T>,
 ) -> Result<T> {
     ensure!(request.device_sampling.is_some(), "ERNIE scheduler requires selection admission");
     // SAFETY: caller supplies trusted packages. The backend and rank guard
     // drop before the executor drains and releases any device storage.
-    unsafe { with_resident_pair(input, request, devices, peers, native_library, program_manifest, |pair, fit, preweight| {
+    unsafe { with_resident_pair(input, request, devices, peers, native_library, program_manifest, Some(prefix), |pair, fit, preweight| {
         let device = pair.ranks[0].stream.device;
         let _current = device.enter()?;
         session(&super::backend::TargetBackend::new(pair, fit, preweight))
@@ -463,9 +516,9 @@ pub(crate) unsafe fn serve_target(
             })
     };
     match topology {
-        Topology::Pair(devices, peers) => unsafe { with_resident_backend(input, &request, devices, peers, native_library, program_manifest, run) },
+        Topology::Pair(devices, peers) => unsafe { with_resident_backend(input, &request, devices, peers, native_library, program_manifest, &prefix, run) },
         Topology::Spark { coordinator, peers } => unsafe {
-            with_spark_target(input, &request, coordinator, peers, native_library, program_manifest, |spark, fit, preweight| {
+            with_spark_target(input, &request, coordinator, peers, native_library, program_manifest, &prefix, |spark, fit, preweight| {
                 let device = spark.rank.stream.device;
                 let _current = device.enter()?;
                 run(&super::backend::TargetBackend::for_spark(spark, fit, preweight))
@@ -478,8 +531,8 @@ pub(crate) unsafe fn serve_target(
 /// The caller supplies trusted private artifacts and retains the session's
 /// borrowed cache and GPU consumers until each pass has drained.
 pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitRequest,
-    gpu: i32, peers: &[std::net::SocketAddr], native_library: &Path, program_manifest: &Path,
-    session: impl FnOnce(&mut super::spark::SparkExecutor<'_, '_>, &fit::Fit, cuteafd_ffi::memory_ledger::Snapshot) -> Result<T>) -> Result<T> {
+    gpu: i32, peers: &[std::net::SocketAddr], native_library: &Path, program_manifest: &Path, prefix: &crate::shared::prefix::PrefixArgs,
+    session: impl FnOnce(&mut super::spark::SparkExecutor<'_, '_>, &fit::Fit, StartupOwners) -> Result<T>) -> Result<T> {
     super::super::native::require_target_route()?;
     ensure!(gpu >= 0 && request.gpu_bytes.len() == 1 && request.spark_bytes.len() == peers.len()
         && (1..=8).contains(&peers.len()), "ERNIE eager Spark target topology");
@@ -510,8 +563,8 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
         Ok(())
     })?;
     let preweight = cuteafd_ffi::memory_ledger::snapshot();
-    let request = measured_request(request, &measured)?;
-    let solved = fit::solve(&cfg, input, &inventory, &request, Some(program_manifest)).map_err(anyhow::Error::msg)?;
+    let mut request = measured_request(request, &measured)?;
+    let (solved, slabs) = admitting_fit(&cfg, input, &inventory, &mut request, program_manifest, &library, &[gpu], Some(prefix))?;
     ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
     if request.device_sampling.is_some() {
         publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), &library, program_manifest);
@@ -538,7 +591,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
         _ => anyhow::bail!("ERNIE Spark target resident expert count"),
     };
     let mut executor = super::spark::SparkExecutor::new(rank, local, link, remote)?;
-    let result = session(&mut executor, &solved, preweight);
+    let result = session(&mut executor, &solved, StartupOwners { preweight, slabs });
     drop(executor);
     drop(target_modules);
     result
@@ -688,7 +741,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
             prefix_mark_slots: 0, host_cache_enabled: false, host_quota: if host == "0" { None } else {
                 Some(fit::HostQuota { explicit: (host == "4GiB").then_some(4 << 30),
                     host_total: if host == "auto" { 256 << 30 } else { 0 }, concurrency: 8 })
-            }, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), preweight: None, graph_reserve: vec![] };
+            }, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), host_mapping: Default::default(), preweight: None, graph_reserve: vec![] };
         let mut wider = raw.clone();
         wider.spark_bytes = vec![115 << 30; 9];
         assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, wider, 8, &mut prefix.clone(), SelectPlacement::Device, false).is_err());

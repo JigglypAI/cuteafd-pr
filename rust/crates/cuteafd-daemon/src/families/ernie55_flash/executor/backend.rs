@@ -76,16 +76,17 @@ pub(crate) struct TargetBackend<'e, 'w, 'a> {
     target: RefCell<Target<'e, 'w, 'a>>,
     fit: &'e Fit,
     preweight: cuteafd_ffi::memory_ledger::Snapshot,
+    slabs: RefCell<Option<crate::shared::prefix::cuda_copy::StagedChunks>>,
     library: &'a NativeLibrary,
     profile: RefCell<[f64; 2]>,
     graph_cycles: RefCell<Option<EventCycles<'a>>>,
 }
 impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
-    pub(crate) fn new(pair: &'e mut PairExecutor<'w, 'a>, fit: &'e Fit, preweight: cuteafd_ffi::memory_ledger::Snapshot) -> Self {
-        Self::from_target(Target::Pair(pair),fit,preweight)
+    pub(crate) fn new(pair: &'e mut PairExecutor<'w, 'a>, fit: &'e Fit, owners: startup::StartupOwners) -> Self {
+        Self::from_target(Target::Pair(pair),fit,owners)
     }
-    pub(crate) fn for_spark(spark: &'e mut super::spark::SparkExecutor<'w,'a>, fit: &'e Fit, preweight: cuteafd_ffi::memory_ledger::Snapshot) -> Self {
-        Self::from_target(Target::Spark(spark),fit,preweight)
+    pub(crate) fn for_spark(spark: &'e mut super::spark::SparkExecutor<'w,'a>, fit: &'e Fit, owners: startup::StartupOwners) -> Self {
+        Self::from_target(Target::Spark(spark),fit,owners)
     }
     /// Initialization alone owns this drain, including the graph-disabled
     /// path. The scheduler has not admitted any API request at this point.
@@ -98,12 +99,13 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
         Ok(())
     }
     pub(crate) fn admitted_fit(&self) -> &Fit { self.fit }
-    fn from_target(target: Target<'e,'w,'a>, fit: &'e Fit, preweight: cuteafd_ffi::memory_ledger::Snapshot) -> Self {
+    fn from_target(target: Target<'e,'w,'a>, fit: &'e Fit, owners: startup::StartupOwners) -> Self {
         let library = target.ranks()[0].stream.device.library;
         Self {
             target: RefCell::new(target),
             fit,
-            preweight,
+            preweight: owners.preweight,
+            slabs: RefCell::new(owners.slabs),
             library,
             profile: RefCell::default(),
             graph_cycles: RefCell::new(None),
@@ -284,7 +286,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
         // measured discrepancy into a new fit margin or a readiness refusal.
         startup::physical_ready_receipt(self.fit,
             &pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>(),
-            pair.selected_admission(), &self.preweight);
+            pair.selected_admission(), &self.preweight)?;
         if !self.fit.graph_reserve.is_empty() {
             let mut cycles = self.graph_cycles.borrow_mut();
             ensure!(cycles.is_none() && pair.ranks().len() == self.fit.graph_reserve.len(),
@@ -316,7 +318,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             "ERNIE needs exact prefix frontiers"
         );
         let family = self.target.borrow().prefix()?;
-        let cache = startup::serving_cache(self.library, &family, self.fit, args, concurrency)?;
+        let cache = startup::serving_cache(self.library, &family, self.fit, args, concurrency, self.slabs.take())?;
         Ok((family, cache))
     }
     fn prepare(

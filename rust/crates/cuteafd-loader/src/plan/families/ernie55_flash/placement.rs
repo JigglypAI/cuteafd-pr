@@ -55,23 +55,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         .map(|d| d.items.iter().filter(|item| item.category == cuteafd_core::memory_layout::Category::Experts)
             .map(|item| item.bytes).sum::<u64>()).max().unwrap_or(0);
     report.spark_rank_share = if model.experts.target_bytes() == 0 { 0.0 } else { widest as f64 / model.experts.target_bytes() as f64 };
-    for (rank, &bytes) in solved.target_pinned.iter().enumerate() {
-        report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.ordered_h2d"), bytes);
-    }
-    for (rank, draft) in solved.draft_ranks.iter().enumerate() {
-        report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.draft.write_descriptors"), draft.write_descriptor_pinned as u64);
-        report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.draft.proposal_wave"), draft.wave_pinned as u64);
-    }
-    for rank in 0..solved.deferred_ranks.len() {
-        report.bytes_by_owner.insert(format!("ernie55_flash.host.rank.{rank}.draft.hca_accept"), fit::VERIFY_META_BYTES as u64);
-    }
-    for owner in solved.selector.iter().filter(|owner|
-        owner.location == crate::placement::planner::Location::PINNED) {
-        report.bytes_by_owner.insert(format!("ernie55_flash.host.{}", owner.id), owner.bytes);
-    }
-    for owner in &solved.spark_pinned {
-        report.bytes_by_owner.insert(owner.id.clone(), owner.bytes);
-    }
+    report.bytes_by_owner.extend(solved.pinned_owners());
     report.onboard_layers = Some(solved.onboarded);
     report.solved_spark_expert_layers = Some(solved.spark.as_ref().map_or_else(Vec::new, |spark|
         spark.working.spark_layers.iter().map(|&layer| u32::try_from(layer).expect("ERNIE layer fits u32")).collect()));
