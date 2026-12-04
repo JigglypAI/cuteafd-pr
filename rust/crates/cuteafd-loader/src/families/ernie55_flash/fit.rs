@@ -311,7 +311,7 @@ impl HostQuota {
             .context("ERNIE retained host quota geometry")
     }
 
-    fn mapping_bytes(self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64) -> Result<u64> {
+    pub(crate) fn mapping_bytes(self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64) -> Result<u64> {
         let bytes = self.bytes(geometry, context)?;
         let chunk = geometry.chunk_bytes().min(bytes);
         ensure!(chunk > 0, "ERNIE retained host quota resolves to zero");
@@ -357,119 +357,10 @@ fn pool_tail(kv: &KvAdmission, tokens: u64) -> Result<u64> {
     independent_tail(pool_requests(kv, tokens))
 }
 
-/// Immutable post-onboarding rank costs. The same evaluator is used by
-/// bisection and the measured, checkpoint-independent replay below.
-#[derive(Debug, Clone, Copy)]
-struct PhysicalPoolRank {
-    fixed: u64,
-    capacity: u64,
-    kv: KvAdmission,
-}
-
-impl PhysicalPoolRank {
-    fn cost(self, tokens: u64, mapping: u64) -> Result<u64> {
-        let tail = pool_tail(&self.kv, tokens)?;
-        self.fixed.checked_add(self.kv.pool_bytes(tokens))
-            .and_then(|bytes| bytes.checked_add(mapping))
-            .and_then(|bytes| bytes.checked_add(tail))
-            .context("ERNIE physical pool extent overflow")
-    }
-}
-
-/// Largest whole-page pool under all rank budgets. The retained-host mapping
-/// is monotone in served context, but need not be linear in pool size.
-fn maximal_physical_pool(ranks: &[PhysicalPoolRank], ceiling: u64,
-    host_mapping: impl Fn(u64) -> Result<u64>) -> Result<u64> {
-    let mut low = 0;
-    // The prefix allocator creates two equal half pools for page-parity placement.
-    let unit_rows = ranks.first().context("ERNIE pool needs a coordinator")?.kv.pool_unit_tokens();
-    let mut high = ceiling / unit_rows;
-    while low < high {
-        let mid = low + (high - low) / 2 + 1;
-        let tokens = mid * unit_rows;
-        let mapping = host_mapping(tokens)?;
-        let mut fits = true;
-        for &rank in ranks {
-            fits &= rank.cost(tokens, mapping)? <= rank.capacity;
-        }
-        if fits { low = mid; } else { high = mid - 1; }
-    }
-    Ok(low * unit_rows)
-}
-
-fn admitted_physical_pool(ranks: &[PhysicalPoolRank], ceiling: u64, max: Option<u64>,
-    floor: u64, onboarded: usize, host_mapping: impl Fn(u64) -> Result<u64>) -> Result<u64> {
-    let available = maximal_physical_pool(ranks, ceiling, host_mapping)?;
-    let tokens = max.map_or(available, |max| available.min(max));
-    ensure!(floor <= tokens,
-        "{} holds a {available}-token pool after weights, {onboarded} onboarded routed layers and reserves; \
-         the layout needs at least {}",
-        if ranks.len() == 2 { "each coordinator GPU" } else { "the coordinator GPU" }, floor);
-    ensure!(tokens > 0 && tokens % UNIT_TOKENS == 0, "ERNIE target pool needs complete pages");
-    Ok(tokens)
-}
-
 #[cfg(test)]
 mod physical_pool_tests {
     use super::*;
     use crate::placement::planner::Context as PoolContext;
-
-    #[test]
-    fn context_pool_uses_complete_parity_pairs_at_a_tight_budget() -> Result<()> {
-        let cfg = Ernie55FlashConfig::from_hf(&super::super::tests::published())?;
-        let ranks = (0..2).map(|rank| {
-            let kv = KvAdmission::for_rank(&cfg, rank, 2, true, KvFormats::DEFAULT, true);
-            let mut physical = PhysicalPoolRank { fixed: 0, capacity: 0, kv };
-            physical.capacity = physical.cost(3 * UNIT_TOKENS, 0)?;
-            Ok(physical)
-        }).collect::<Result<Vec<_>>>()?;
-        let fitted = maximal_physical_pool(&ranks, 4 * UNIT_TOKENS, |_| Ok(0))?;
-        assert_eq!(fitted, 2 * UNIT_TOKENS);
-        assert_eq!(resolve_attention(None, 2)?, AttentionPlacement::Layers);
-        assert!(resolve_attention(Some(AttentionPlacement::Context), 1).is_err());
-        assert!(resolve_attention(Some(AttentionPlacement::Heads), 2).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn four_spark_measured_maximal_pool() -> Result<()> {
-        // Measured 1 RTX / 4 Sparks, K8 dSpark; diagnostic census records
-        // runtime_fit_reconstructed=101970206672 at 2322688 tokens. Remove
-        // that logical pool and add the 28767792 independent nonpool tail
-        // from the pre-unwind census (including the failed bitmap request).
-        // Header replay then observed 18 onboarded and 2302720 tokens.
-        let cfg = Ernie55FlashConfig::from_hf(&super::super::tests::published())?;
-        let kv = KvAdmission::new(&cfg, 0, 1, true, KvFormats::DEFAULT);
-        assert_eq!(kv.pool_bytes(2_322_688), 11_561_760_192);
-        let rank = PhysicalPoolRank {
-            fixed: 101_970_206_672 - kv.pool_bytes(2_322_688) + 28_767_792,
-            capacity: 101_970_345_984,
-            kv,
-        };
-        assert_eq!(rank.fixed, 90_437_214_272);
-        let geometry = super::super::execution::TargetCacheGeometry::host_geometry(
-            &cfg, 1, true, KvFormats::DEFAULT)?;
-        let quota = HostQuota { explicit: None, host_total: 197_356_040_192, concurrency: 16 };
-        let context = PoolContext::automatic(cfg.max_position);
-        let mapping = |tokens| quota.mapping_bytes(geometry, context.served(tokens));
-        let ceiling = (rank.capacity - rank.fixed) / kv.unit_bytes() * UNIT_TOKENS;
-        let pool = admitted_physical_pool(&[rank], ceiling, None, UNIT_TOKENS, 18, mapping)?;
-        assert_eq!(pool, 2_302_720);
-        assert_eq!(quota.bytes(geometry, context.served(pool))?, 32 << 30);
-        assert_eq!(mapping(pool)?, 67_108_864);
-        assert_eq!(rank.cost(pool, mapping(pool)?)?, 101_969_453_120);
-        assert_eq!(backing_tail(&pool_backings(&kv, pool))?, 2_765_504);
-        let next = pool + UNIT_TOKENS;
-        assert_eq!(rank.cost(next, mapping(next)?)? - rank.capacity, 1_204_288);
-        assert!(admitted_physical_pool(&[rank], next, Some(next), next, 18, mapping).is_err());
-        assert_eq!(admitted_physical_pool(&[rank], pool, Some(pool), pool, 18, mapping)?, pool);
-        // A peer with the same frozen physical cost but one additional page
-        // of room may not grow a shared pool beyond the bottleneck rank.
-        let peer = PhysicalPoolRank { capacity: rank.capacity + (2 << 20), ..rank };
-        assert_eq!(maximal_physical_pool(&[peer, rank], ceiling, mapping)?, pool);
-        assert_eq!(maximal_physical_pool(&[rank, peer], ceiling, mapping)?, pool);
-        Ok(())
-    }
 
     #[test]
     fn retained_mapping_uses_actual_whole_chunks_and_served_context() -> Result<()> {
@@ -506,6 +397,7 @@ fn granularity_item(bytes: u64) -> Item {
 pub struct FitRequest {
     /// Per-device total memory ceilings, not post-context free bytes.
     pub gpu_bytes: Vec<u64>,
+    pub resident_weight_limit: crate::placement::ResidentWeights,
     /// Allocation ceiling of each Spark rank (0 or 1..=8 ranks).
     pub spark_bytes: Vec<u64>,
     pub drafter: bool,
@@ -791,6 +683,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
 
     let mut request = FitRequest {
         gpu_bytes: opts.rtx_bytes.clone(),
+        resident_weight_limit: crate::placement::ResidentWeights(opts.weight_budget_bytes),
         spark_bytes: (0..ranks).map(|rank| opts.spark_capacity(rank)).collect(),
         drafter: opts.native_mtp_layers > 0,
         draft_tp2: opts.native_mtp_layers > 0 && opts.rtx_bytes.len() == 2 && opts.tp2_dflash,
@@ -984,38 +877,6 @@ mod blas_admission_tests {
     }
 }
 
-/// Fit complete routed layers against the target pool on every coordinator.
-/// The Spark endpoint lives on rank zero only. Retire it entirely when a
-/// TP2 layout can keep every layer; TP1 all-resident is not supported.
-fn auto_spark_onboarded(available_after_pool: &[i128], workspace_bytes: u64, link_bytes: u64,
-    layer_bytes: impl Iterator<Item = Vec<u64>>) -> Result<usize> {
-    let mut resident = available_after_pool.iter().map(|bytes| bytes - i128::from(workspace_bytes)).collect::<Vec<_>>();
-    let mut remote = resident.clone();
-    remote[0] -= i128::from(link_bytes);
-    let mut count = 0;
-    let mut total = 0;
-    for bytes in layer_bytes {
-        ensure!(bytes.len() == resident.len(), "ERNIE resident shard count");
-        for ((r, s), bytes) in resident.iter_mut().zip(&mut remote).zip(bytes) {
-            *r -= i128::from(bytes);
-            *s -= i128::from(bytes);
-        }
-        total += 1;
-        if remote.iter().all(|&bytes| bytes >= 0) { count += 1; }
-    }
-    if resident.iter().all(|&bytes| bytes >= 0) {
-        ensure!(resident.len() == 2, "ERNIE one RTX all-resident target has no executor plan; use resident TP2");
-        return Ok(total);
-    }
-    Ok(count)
-}
-
-fn explicit_spark_onboarded(n: usize, routed: usize, gpus: usize) -> Result<usize> {
-    ensure!(n <= routed, "RTX_EXPERT_LAYERS={n} exceeds the {routed} routed layers");
-    ensure!(n < routed || gpus == 2, "ERNIE one RTX all-resident target has no executor plan; use resident TP2");
-    Ok(n)
-}
-
 /// Native worker owners replace exactly one legacy intake owner. Refuse any
 /// drift in the shared charge rather than silently charging both.
 fn retire_legacy_intake(items: &mut Vec<Item>) -> Result<()> {
@@ -1029,33 +890,6 @@ fn retire_legacy_intake(items: &mut Vec<Item>) -> Result<()> {
 #[cfg(test)]
 mod spark_link_admission_tests {
     use super::*;
-
-    #[test]
-    fn auto_prices_link_only_for_supported_remote_layout() -> Result<()> {
-        let layers = [100, 100, 200];
-        let regions = || layers.into_iter().map(|bytes| vec![bytes]);
-        // Workspace 50, link 20, two layers fit with the real remote charge.
-        assert_eq!(auto_spark_onboarded(&[400], 50, 20, regions())?, 2);
-        // No link-free all-resident fit, but the envelope displaces one layer.
-        assert_eq!(auto_spark_onboarded(&[260], 50, 20, regions())?, 1);
-        assert_eq!(auto_spark_onboarded(&[100], 50, 20, regions())?, 0);
-        // At the link-free all-resident boundary do not return an unsupported
-        // TP1 resident plan or force an artificial Spark layer to keep the link.
-        assert!(auto_spark_onboarded(&[450], 50, 20, regions()).is_err());
-        assert!(auto_spark_onboarded(&[470], 50, 20, regions()).is_err());
-        assert_eq!(explicit_spark_onboarded(0, 3, 1)?, 0);
-        assert_eq!(explicit_spark_onboarded(2, 3, 1)?, 2);
-        assert!(explicit_spark_onboarded(3, 3, 1).is_err());
-        assert!(explicit_spark_onboarded(4, 3, 1).is_err());
-        assert_eq!(explicit_spark_onboarded(3, 3, 2)?, 3);
-        // Balance both physical owners; GPU0 owns the link but GPU1 may
-        // have the smaller post-pool capacity. All-resident retires link.
-        let pair = || [vec![100, 100], vec![100, 100], vec![200, 200]].into_iter();
-        assert_eq!(auto_spark_onboarded(&[470, 260], 50, 20, pair())?, 2);
-        assert_eq!(auto_spark_onboarded(&[260, 470], 50, 20, pair())?, 1);
-        assert_eq!(auto_spark_onboarded(&[450, 450], 50, 20, pair())?, 3);
-        Ok(())
-    }
 
     #[test]
     fn replace_exactly_one_legacy_intake() -> Result<()> {
@@ -1079,9 +913,7 @@ pub fn solve(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts: 
     solve_inner(cfg, input, experts, request, manifest).map_err(|error| format!("{error:#}"))
 }
 
-/// Immutable owner and native-package inventory, before a pool or expert
-/// prefix is selected. The legacy Fit consumes this same preparation; the
-/// non-allocating shadow can inspect it even when allocating Fit would refuse.
+/// Native owners and packages available to the shared placement contract.
 pub(crate) struct PreparedFit {
     pub(crate) routed: Vec<usize>,
     pub(crate) programs: Vec<crate::placement::inventory::ProgramSet>,
@@ -1327,10 +1159,8 @@ fn spark_device_selection_requires_a_remote_suffix_for_positive_ranks() {
     assert!(validate_spark_device_selection(0, &working).is_ok());
 }
 
-/// Exact worker owner census for a selected remote suffix. Used by legacy
-/// Fit and its pre-Fit shadow; neither can bypass the actual capacity guard.
-pub(crate) fn spark_devices(input: &crate::plan::PlanInput, request: &FitRequest,
-    spark: &TargetSpark) -> Result<Vec<DeviceLayout>> {
+/// Exact worker owners for one legal remote suffix, before shared capacity admission.
+pub(crate) fn spark_devices(request: &FitRequest, spark: &TargetSpark, regions: &[Vec<u64>]) -> Result<Vec<DeviceLayout>> {
     let ranks = request.spark_bytes.len();
     validate_spark_device_selection(ranks, &spark.working)?;
     let mut devices = Vec::new();
@@ -1338,11 +1168,9 @@ pub(crate) fn spark_devices(input: &crate::plan::PlanInput, request: &FitRequest
         let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32,
             capacity_bytes: request.spark_bytes[rank], worker_budget_bytes: request.spark_bytes[rank],
             kv_tokens: 0, items: Vec::new() };
-        let catalog = input.expert_catalog()?;
-        let regions = spark.working.spark_layers.iter().map(|&layer| -> Result<usize> {
-            Ok(usize::try_from(catalog.exl3_spark_arena_bytes(layer, ranks)?[rank])?)
-        }).collect::<Result<Vec<_>>>()?;
-        let bytes = crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes;
+        ensure!(regions.len() == spark.working.spark_layers.len(), "ERNIE Spark arena suffix extent");
+        let sizes = regions.iter().map(|layer| usize::try_from(layer[rank])).collect::<Result<Vec<_>, _>>()?;
+        let bytes = crate::serving_capacity::PackedWeightRegions::new(sizes)?.bytes;
         device.items.push(Item::new(Category::Experts, format!("routed experts TP{ranks} rank {rank}"),
             "exl3-k45-mul1", u64::try_from(bytes)?, Basis::Exact));
         crate::plan::layout::charge_spark_io(&mut device, &spark.working,
@@ -1357,8 +1185,6 @@ pub(crate) fn spark_devices(input: &crate::plan::PlanInput, request: &FitRequest
         // plan report emitted after the solver returns.
         cuteafd_core::memory_layout::charge_spark_runtime(&mut device)
             .context("ERNIE Spark arena reserve overflow")?;
-        ensure!(device.used_bytes() <= device.capacity_bytes,
-            "ERNIE Spark rank {rank} exceeds its measured capacity");
         device.items.retain(|item| item.bytes > 0);
         devices.push(device);
     }
@@ -1371,68 +1197,23 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     let checkpoint = input.checkpoint();
     let gpus = request.gpu_bytes.len();
     let ranks = request.spark_bytes.len();
+    let prepared = prepare_fit(cfg, input, experts, request, manifest)?;
+    let decision = crate::placement::families::ernie55_flash::admit(cfg, input, request, &prepared)?;
     let PreparedFit { routed, programs, host_geometry, kv, deferred_ranks,
         mut devices, mut target_ranks, draft_ranks, transport, selector, mut spark,
-        mut fixed, mut physical_backings, target_pinned, resident, expert_workspace } =
-        prepare_fit(cfg, input, experts, request, manifest)?;
-    let host_mapping = |tokens| -> Result<u64> {
-        request.host_quota.map(|quota| quota.mapping_bytes(host_geometry, request.pool.context.served(tokens)))
-            .transpose().map(|bytes| bytes.unwrap_or(0))
-    };
-    use crate::placement::planner::Location;
-    let workspace_bytes = expert_workspace.iter().map(|(_, bytes)| *bytes).sum::<u64>();
+        mut physical_backings, target_pinned, resident, expert_workspace, .. } = prepared;
+    let onboarded = decision.onboarded;
+    let pool_tokens = decision.solved.pool_tokens;
     let expert_tail = independent_tail(expert_workspace.iter().map(|(_, bytes)| *bytes))?;
-    let free = |gpu: usize, used: u64| request.gpu_bytes[gpu] as i128 - used as i128;
-    // The one shared pool policy (`placement::prepare_pool`) over each GPU's free bytes.
-    // The shared parity allocator needs an even number of physical pages.
-    // A pair costs one full MLA/index page and two HCA pages on each rank.
-    let unit_rows = kv[0].pool_unit_tokens();
-    let policy = |fixed: &[u64]| {
-        let memory = (0..gpus).map(|gpu| crate::placement::PoolMemory {
-            available_bytes: free(gpu, fixed[gpu]).max(0) as u64,
-            bytes_per_unit: kv[gpu].pool_bytes(unit_rows),
-        }).collect();
-        crate::placement::prepare_pool(crate::placement::PoolFacts {
-            memory, unit_rows, ..request.pool.clone()
-        }).map_err(|error| anyhow::anyhow!("KV pool policy: {error}"))
-    };
-    let sized = policy(&fixed)?;
-    let target = sized.requested().unwrap_or(sized.target());
-    let onboarded = if let Some(spark) = &mut spark {
-        let link = spark.link()?;
-        let link_bytes = *link.envelope().get(&Location::coordinator(0))
-            .context("missing ERNIE SparkLink coordinator envelope")?;
-        // The probed candidate envelope must include independently rounded
-        // allocations on the same backing inventory, not each logical row.
-        let physical_link = link.candidates().iter().map(|candidate| -> Result<u64> {
-            let backings = link_backings(candidate);
-            Ok(backings.iter().flat_map(|owner| owner.requests.iter()).sum::<u64>() + backing_tail(&backings)?)
-        }).collect::<Result<Vec<_>>>()?.into_iter().max().context("ERNIE SparkLink candidates")?;
-        let link_tail = physical_link.checked_sub(link_bytes).context("ERNIE SparkLink physical envelope")?;
-
-        let count = match request.onboard {
-            Onboard::Layers(n) => explicit_spark_onboarded(n, routed.len(), gpus)?,
-            Onboard::Auto => {
-                let mapping = host_mapping(target)?;
-                let remaining = (0..gpus).map(|gpu| -> Result<i128> {
-                    Ok(free(gpu, fixed[gpu] + kv[gpu].pool_bytes(target) + pool_tail(&kv[gpu], target)? + mapping))
-                }).collect::<Result<Vec<_>>>()?;
-                auto_spark_onboarded(&remaining, workspace_bytes + expert_tail, link_bytes + link_tail, resident.iter().cloned())?
-            }
-        };
-        ensure!(count < routed.len(), "ERNIE TP2 fit has all routed layers resident; use SPARK_COUNT=0 or explicit RTX_EXPERT_LAYERS below {} to keep Sparks active", routed.len());
-        {
-            // A requested Spark topology must retain a remote producer; never silently change the prefill shape.
-            let (local, remote) = routed.split_at(count);
-            spark.working.rtx_layers.extend_from_slice(local);
-            spark.working.spark_layers.extend_from_slice(remote);
-            fixed[0] = fixed[0].checked_add(physical_link).context("ERNIE SparkLink fixed budget overflow")?;
-            if link_tail > 0 { devices[0].items.push(granularity_item(link_tail)); }
-            devices[0].items.push(Item::new(Category::Transport, "target SparkLink", "probed receive candidates",
-                link_bytes, Basis::Formula));
-        }
-        count
-    } else { routed.len() };
+    use crate::placement::planner::Location;
+    if let Some(spark) = &mut spark {
+        let (local, remote) = routed.split_at(onboarded);
+        spark.working.rtx_layers.extend_from_slice(local);
+        spark.working.spark_layers.extend_from_slice(remote);
+        let (bytes, tail) = decision.link;
+        if tail > 0 { devices[0].items.push(granularity_item(tail)); }
+        devices[0].items.push(Item::new(Category::Transport, "target SparkLink", "probed receive candidates", bytes, Basis::Formula));
+    }
     let mut resident_experts = Vec::new();
     if onboarded > 0 {
         for (gpu, device) in devices.iter_mut().enumerate() {
@@ -1444,7 +1225,6 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
             // Native resident arena is already aligned; record it once, not each layer.
             physical_backings[gpu].push(backing("target routed expert arena", [weights]));
             physical_backings[gpu].extend(expert_workspace.iter().map(|(name, bytes)| backing(format!("target EXL3 {name}"), [*bytes])));
-            fixed[gpu] += weights + workspace_bytes + expert_tail;
             if expert_tail > 0 { device.items.push(granularity_item(expert_tail)); }
             device.items.push(Item::new(Category::Experts, format!("routed experts ({onboarded} layers{})",
                 if gpus == 2 { ", TP2" } else { "" }), "EXL3 K4 MUL1 weight arena", weights, Basis::Exact));
@@ -1454,18 +1234,12 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
             }
         }
     }
-    // The pool grows into what the fixed layout leaves, up to the policy maximum.
-    let pool = policy(&fixed)?;
-    let physical_ranks = (0..gpus).map(|gpu| PhysicalPoolRank {
-        fixed: fixed[gpu], capacity: request.gpu_bytes[gpu], kv: kv[gpu],
-    }).collect::<Vec<_>>();
-    let pool_tokens = admitted_physical_pool(&physical_ranks, pool.ceiling(), pool.max(),
-        pool.floor(), onboarded, host_mapping)?;
     for (gpu, device) in devices.iter_mut().enumerate() {
         target_ranks[gpu].cache.pages = usize::try_from(pool_tokens / UNIT_TOKENS)?;
         let k = &kv[gpu];
         physical_backings[gpu].extend(pool_backings(k, pool_tokens));
-        let mapping = host_mapping(pool_tokens)?;
+        let mapping = request.host_quota.map(|quota| quota.mapping_bytes(host_geometry,
+            request.pool.context.served(pool_tokens))).transpose()?.unwrap_or(0);
         if mapping > 0 { device.items.push(Item::new(Category::Runtime, "retained host mapping page tables",
             "SM120 Portable|Mapped retained-prefix slab chunks", mapping, Basis::Calibrated)); }
         let tail = pool_tail(k, pool_tokens)?;
@@ -1480,11 +1254,18 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         device.kv_tokens = pool_tokens;
     }
 
-    // Spark ranks: TP-N slices of every routed layer the coordinator does not hold.
-    if let Some(spark) = &spark {
-        devices.extend(spark_devices(input, request, spark)?);
+    devices.extend(decision.spark_devices);
+    // Every executor row must be covered exactly once by the selected contract.
+    for (budget, device) in decision.solved.budgets.iter().zip(&devices) {
+        let growth = decision.solved.phases.iter().find(|phase| phase.budget == budget.id
+            && phase.phase == crate::placement::planner::Phase::Growth).context("ERNIE missing growth budget")?;
+        let charged = device.capacity_bytes.checked_sub(growth.available)
+            .and_then(|n| n.checked_add(growth.owned)).and_then(|n| n.checked_add(growth.opaque))
+            .context("ERNIE physical owner total overflow")?;
+        ensure!(charged == device.used_bytes() && charged <= device.capacity_bytes,
+            "ERNIE {} shared planner charges {charged}, executor charges {} of {}",
+            budget.id, device.used_bytes(), device.capacity_bytes);
     }
-
     let mut notes = vec![format!(
         "ERNIE 5.5 Flash {}: {} GPU{} + {ranks} Spark{}; pool {pool_tokens} tokens ({} MLA_KV, HCA fixed, DRAFT_KV {}); \
          {onboarded} of {} routed layers on RTX; per-slot state charged for {SLOT_CAPACITY} slots",
@@ -1621,6 +1402,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
     use super::execution::TargetCacheGeometry;
     let cfg = Ernie55FlashConfig::from_hf(&crate::families::ernie55_flash::tests::published())?;
     let min = FitRequest {
+        resident_weight_limit: crate::placement::ResidentWeights(u64::MAX),
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
@@ -1653,6 +1435,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
 fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     let cfg = Ernie55FlashConfig::from_hf(&crate::families::ernie55_flash::tests::published())?;
     let request = FitRequest {
+        resident_weight_limit: crate::placement::ResidentWeights(u64::MAX),
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
