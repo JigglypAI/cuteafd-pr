@@ -15,6 +15,87 @@ fn snapshot() -> std::path::PathBuf {
     snap
 }
 
+/// Derive the per-rank ceiling from the packed weight arenas startup would allocate
+/// for this prefix. Scratch, KV, graph reserves and CUDA rounding are separate owners.
+#[test]
+#[ignore = "reads the published ERNIE MC checkpoint headers and native program manifest"]
+fn installed_ernie55_shared_resident_cap_and_pool_target() -> Result<()> {
+    use crate::families::ernie55_flash::projections::WeightPlan;
+    use crate::placement::{OnboardSetting, PlacementError};
+
+    let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
+        .expect("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS is required"));
+    for view in VIEWS {
+        let input = PlanInput::open_view(&CheckpointView::select(&snapshot(), view)?)?;
+        let checkpoint = input.checkpoint();
+        let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
+        let routed = cfg.routed_layers();
+        let catalog = input.expert_catalog()?.exl3().expect("published K4 expert catalog");
+        for (gpus, sparks, draft_world, concurrency, local) in [
+            (1, 4, 0, 1, 5), (2, 4, 1, 16, 5), (2, 0, 2, 16, routed.len()),
+        ] {
+            let mut weights = Vec::with_capacity(gpus);
+            for rank in 0..gpus {
+                let mut bytes = WeightPlan::target(&cfg, checkpoint, rank, gpus)?.arena.bytes() as u64;
+                if rank < draft_world {
+                    bytes += WeightPlan::draft_with_outer(&cfg, checkpoint, rank, draft_world, catalog,
+                        draft_world < gpus)?.arena.bytes() as u64;
+                }
+                weights.push(bytes);
+            }
+            for &layer in &routed[..local] {
+                let packed = catalog.resident_arena_bytes_all_ranks(crate::V41Exl3Layer::Backbone(layer), gpus, false)?;
+                for (used, added) in weights.iter_mut().zip(packed) { *used += added; }
+            }
+            let limit = *weights.iter().max().unwrap();
+            let mut options = testing::SimCluster::rtx_pro(gpus, sparks).host_gib(256, 256)
+                .concurrency(concurrency).manifest(&manifest).plan_options();
+            options.draft_ownership = Some(if draft_world > 0 { DraftOwnership::BundledDspark } else { DraftOwnership::None });
+            let layout = options.layout.as_mut().unwrap();
+            layout.native_mtp_layers = if draft_world > 0 { cfg.dspark_stages() } else { 0 };
+            layout.tp2_dflash = draft_world == 2;
+            layout.host_cache_bytes = Some(0);
+            layout.decode_graphs = false;
+            let plan = |cap, onboard| {
+                let mut options = options.clone();
+                options.coordinator_budget_bytes = cap;
+                options.layout.as_mut().unwrap().onboard = Some(onboard);
+                input.plan(&options)
+            };
+            let pinned = plan(limit, OnboardSetting::Layers(local))?;
+            assert!(pinned.fits && pinned.placement_supported, "{view} {gpus}/{sparks}: {:?}", pinned.hints);
+            assert_eq!(pinned.onboard_layers, Some(local));
+            let memory = pinned.memory_layout.as_ref().unwrap();
+            device_fit(memory);
+            assert!(memory.pool_tokens >= 2 << 20, "{view} {gpus}/{sparks}: {} tokens", memory.pool_tokens);
+            assert_eq!(pinned.spark_expert_layers(), routed[local..].iter().map(|&l| l as u32).collect::<Vec<_>>());
+            assert!(memory.devices[..gpus].iter().zip(&weights).all(|(device, &charged)| device.used_bytes() > charged));
+
+            let low = plan(limit - 1, OnboardSetting::Layers(local))?;
+            assert!(!low.fits && !low.placement_supported, "{view} {gpus}/{sparks}: admitted below the pinned ceiling");
+            assert!(weights.iter().enumerate().any(|(rank, &required)| {
+                let reason = PlacementError::ResidentWeightLimit { gpu: rank as u8, required, limit: limit - 1 }.to_string();
+                required == limit && low.hints.iter().any(|hint| hint.what.contains(&reason))
+            }), "{view} {gpus}/{sparks}: {:?}", low.hints);
+
+            let auto = plan(limit - 1, OnboardSetting::Auto)?;
+            if sparks == 0 {
+                assert!(!auto.fits && !auto.placement_supported, "all routed weights require an RTX owner");
+            } else {
+                assert!(auto.fits && auto.placement_supported, "{view} {gpus}/{sparks}: {:?}", auto.hints);
+                assert!(auto.onboard_layers.unwrap() < local);
+                let memory = auto.memory_layout.as_ref().unwrap();
+                device_fit(memory);
+                assert!(memory.pool_tokens >= 2 << 20);
+            }
+            eprintln!("{view} {gpus} RTX/{sparks} Sparks C{concurrency} draft TP{draft_world}: \
+                {local} local layers, {weights:?} resident bytes, {} pool tokens, auto at cap-1 {:?}",
+                memory.pool_tokens, auto.onboard_layers);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn ernie55_flash_family_descriptor() {
     let family = crate::plan::family::registry().iter().copied().find(|f| f.id() == "ernie55_flash")

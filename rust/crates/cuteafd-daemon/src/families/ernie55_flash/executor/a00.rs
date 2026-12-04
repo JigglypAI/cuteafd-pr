@@ -73,6 +73,7 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats
     Ok(FitRequest {
         device_sampling: None,
         gpu_bytes: budgets,
+        resident_weight_limit: crate::shared::memory::budget::resident_weight_limit(),
         spark_bytes: vec![],
         drafter: false,
         draft_tp2: false,

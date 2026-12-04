@@ -661,6 +661,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256, 256).plan_options();
         let layout = options.layout.as_mut().unwrap();
         layout.rtx_bytes = vec![96 << 30; gpus];
+        layout.weight_budget_bytes = 73 << 30;
         layout.spark_bytes = 115 << 30;
         layout.spark_rank_bytes = vec![115 << 30; sparks];
         layout.host_cache_bytes = match host { "0" => Some(0), "4GiB" => Some(4 << 30), _ => None };
@@ -681,6 +682,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         let mut pool = PoolFacts::new(Context::resolve(cfg.max_position, Some(32768)), Some(2 << 20), UNIT_TOKENS);
         pool.target = Some(3 << 20);
         let raw = fit::FitRequest { gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
+            resident_weight_limit: cuteafd_loader::placement::ResidentWeights(73 << 30),
             drafter, draft_tp2, formats: KvFormats::DEFAULT, pool, onboard: if gpus == 2 && sparks > 0 { Onboard::Layers(12) } else { Onboard::Auto }, decode_rows,
             state_slots: 8, device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,
             prefix_mark_slots: 0, host_cache_enabled: false, host_quota: if host == "0" { None } else {

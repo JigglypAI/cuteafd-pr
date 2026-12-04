@@ -110,6 +110,7 @@ impl ServeArgs {
         let mut prefix = self.prefix.clone();
         prefix.resolve_entries(self.max_sequences);
         let layout = LayoutOptions { rtx_bytes: gpu_bytes, spark_rank_bytes: spark_bytes,
+            weight_budget_bytes: crate::shared::memory::budget::resident_weight_limit().0,
             #[cfg(test)] host_memory: Some((256 << 30, 256 << 30)),
             spark_bytes: 0, spark_reply_formats: reply_formats,
             host_cache_bytes: match prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) },
@@ -485,6 +486,7 @@ mod tests {
                 let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256,256).plan_options();
                 let layout = options.layout.as_mut().unwrap();
                 layout.rtx_bytes = caps; layout.spark_bytes = 0; layout.spark_rank_bytes = remote_caps;
+                layout.weight_budget_bytes = cuteafd_loader::placement::ResidentWeights::DEFAULT_LIMIT.0;
                 layout.host_cache_bytes = match host { "0" => Some(0), "1GiB" => Some(1 << 30), _ => None };
                 layout.decode_graphs = false;
                 layout.concurrency = 8; layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };

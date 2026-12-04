@@ -1796,7 +1796,10 @@ config or auto-rule provenance, plus `planning_inputs` identifying simulated or
 explicit device capacity and estimated runtime owners. The plan
 `--coordinator-weight-budget-gib` default follows this capacity (including
 `--gpu-memory-cap`); the launcher passes Qwen occupancy as an explicit adjusted
-capacity. Explicit weight ceilings override that derivation.
+capacity. Explicit weight ceilings override that derivation. For ERNIE this
+per-RTX limit covers packed target, dSpark and locally resident expert weights.
+The shared planner reserves the KV pool before selecting optional expert layers.
+An explicit layer count that exceeds the weight limit refuses placement.
 
 Kimi DFlash2 planning resolves the configured external drafter snapshot and
 defaults its weights to FP8, as the launcher does. MiMo defaults to DFlash2 when

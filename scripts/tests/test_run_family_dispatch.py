@@ -8367,7 +8367,9 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
     flags = ("true", "on") if graphs else ("false", "off")
     assert f"--decode-graphs {flags[0]}" in serve and f"--decode-graphs {flags[1]}" in plan
     assert "--dspark=true" in serve and "--speculator dspark" in plan
-    assert "--rtx-expert-layers auto" in serve and "--coordinator-weight-budget-gib" not in serve
+    assert "--rtx-expert-layers auto" in serve
+    capacity = int(_kv_flag(plan, "--gpu-memory-cap")) if "--gpu-memory-cap" in plan else 96 << 30
+    assert float(_kv_flag(serve, "--coordinator-weight-budget-gib")) * 2**30 == capacity
     assert "--gateway" not in serve and "--listen 0.0.0.0:8000" in serve
     assert "--api-key-file /run/cuteafd-api-key" in serve
     # The serve command takes the planner's admitted unit and waves.
