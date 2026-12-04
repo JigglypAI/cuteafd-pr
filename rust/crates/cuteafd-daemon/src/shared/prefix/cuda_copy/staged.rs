@@ -20,7 +20,12 @@ impl StagedChunks {
 
     pub(crate) fn bytes(&self) -> u64 { (self.buffers.len() * self.chunk_bytes) as u64 }
 
-    pub(crate) fn resize(&mut self, chunk_bytes: usize, count: usize) -> Result<Vec<(u64, Vec<u64>)>> {
+    pub(crate) fn matches(&self, chunk_bytes: usize, count: usize) -> bool {
+        self.chunk_bytes == chunk_bytes && self.buffers.len() == count
+    }
+
+    /// Release an unused suffix before host admission counts the remaining physical backings.
+    pub(crate) fn retain_compatible(&mut self, chunk_bytes: usize, count: usize) -> Result<()> {
         ensure!(chunk_bytes > 0 && count > 0 && self.mapping.is_none(), "invalid staged prefix extent");
         // Reuse every compatible backing. A sub-chunk explicit quota has exactly one chunk.
         let keep = if self.chunk_bytes == chunk_bytes { count } else { 0 };
@@ -30,6 +35,12 @@ impl StagedChunks {
             self.buffers.pop_back();
         }
         self.chunk_bytes = chunk_bytes;
+        Ok(())
+    }
+
+    pub(crate) fn fill(&mut self, count: usize) -> Result<Vec<(u64, Vec<u64>)>> {
+        let chunk_bytes = self.chunk_bytes;
+        ensure!(self.mapping.is_none() && chunk_bytes > 0 && count >= self.buffers.len(), "invalid staged prefix growth");
         let mut costs = Vec::new();
         while self.buffers.len() < count {
             let buffer = self.library.alloc_host_buffer(chunk_bytes, Tag::prefix("shared/prefix-host"))?;

@@ -282,7 +282,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             &pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>(),
             &self.fit.selector,
         )?;
-        // Passive reconciliation before graph attachment; never turns a
+        // Reconcile retained owners before attaching graphs. A
         // measured discrepancy into a new fit margin or a readiness refusal.
         startup::physical_ready_receipt(self.fit,
             &pair.ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>(),

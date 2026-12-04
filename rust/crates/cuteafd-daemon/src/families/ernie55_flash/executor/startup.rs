@@ -46,16 +46,19 @@ fn admitting_fit(
         ensure!(chunk > 0, "empty retained prefix geometry for staged admission");
         let count = selected.host_cache_bytes / chunk;
         let payload = chunk * count;
+        let shape = (usize::try_from(chunk)?, usize::try_from(count)?);
+        let complete = staged.matches(shape.0, shape.1);
+        staged.retain_compatible(shape.0, shape.1)?;
         let owners = selected.pinned_owners();
         let future = owners.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect::<Vec<_>>();
         crate::shared::memory::budget::admit_host_memory(
             payload.saturating_sub(staged.bytes()), &future, prefix.scoring_host_bytes, prefix.host_cache_headroom_bytes)?;
-        if staged.bytes() == payload {
+        if complete {
             ensure!(selected.measured_host_mapping.as_ref() == Some(&costs), "shared fit omitted the live host mapping");
             staged.seal(&costs)?;
             return Ok((selected, Some(staged)));
         }
-        for (extent, sample) in staged.resize(usize::try_from(chunk)?, usize::try_from(count)?)? {
+        for (extent, sample) in staged.fill(shape.1)? {
             if extent == payload { costs.clone_from(&sample); }
             request.host_mapping.record(extent, sample)?;
         }
@@ -295,7 +298,8 @@ pub(crate) fn physical_ready_receipt(fit: &fit::Fit, physical: &[i32],
         Ok(owners) => owners,
         Err(error) => {
             tracing::warn!(%error, ?selected, "ERNIE Ready physical receipt incomplete");
-            return;
+            if fit.measured_host_mapping.is_some() { return Err(error); }
+            return Ok(());
         }
     };
     let host_chunk = fit.host_geometry.chunk_bytes().min(fit.host_cache_bytes).max(1);
