@@ -105,6 +105,27 @@ pub(crate) fn admit_host_memory(cache: u64, tables: &[(&str, u64)], deferred_log
 pub(crate) fn admit_host_memory_with_resident_formulas(cache: u64, tables: &[(&str, u64)],
     formulas: &[(&str, u64)], deferred_logits: u64, headroom: u64)
     -> Result<cuteafd_core::memory_layout::HostLayout> {
+    let ledger = require_host_capacity(sample_host_layout(cache, tables, formulas, deferred_logits, headroom)?)?;
+    cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({"host_admission": ledger}));
+    tracing::info!(host_budget_bytes = cache, host_ledger = %serde_json::to_string(&ledger)?,
+        "coordinator host memory admitted");
+    Ok(ledger)
+}
+
+/// During preallocation a held slab suffix is still releasable. A shortfall
+/// reduces the payload that can be kept, while all other reservations stand.
+pub(crate) fn retained_host_capacity(held: u64, tables: &[(&str, u64)], deferred_logits: u64, headroom: u64) -> Result<u64> {
+    let ledger = sample_host_layout(0, tables, &[], deferred_logits, headroom)?;
+    releasable_capacity(held, &ledger)
+}
+
+fn releasable_capacity(held: u64, ledger: &cuteafd_core::memory_layout::HostLayout) -> Result<u64> {
+    held.saturating_sub(ledger.shortfall_bytes).checked_add(ledger.headroom_bytes)
+        .context("retained host capacity overflow")
+}
+
+fn sample_host_layout(cache: u64, tables: &[(&str, u64)], formulas: &[(&str, u64)], deferred_logits: u64, headroom: u64)
+    -> Result<cuteafd_core::memory_layout::HostLayout> {
     let memory = cuteafd_loader::formats::mapped_preload::host_memory()?;
     let snapshot = cuteafd_ffi::memory_ledger::snapshot();
     let mut resident = host_resident_items(pinned_by_label(&snapshot), formulas);
@@ -112,11 +133,7 @@ pub(crate) fn admit_host_memory_with_resident_formulas(cache: u64, tables: &[(&s
     // Its reusable buffers are lazy, so retain the full future reservation.
     append_table_reactor(&mut resident, usize::from(
         cuteafd_loader::formats::mapped_table::table_reactor_started()));
-    let ledger = host_admission(memory, resident, cache, tables, deferred_logits, headroom)?;
-    cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({"host_admission": ledger}));
-    tracing::info!(host_budget_bytes = cache, host_ledger = %serde_json::to_string(&ledger)?,
-        "coordinator host memory admitted");
-    Ok(ledger)
+    host_layout(memory, resident, cache, tables, deferred_logits, headroom)
 }
 
 /// Pinned bytes by ledger label, each with its kind's planner category: the
@@ -154,7 +171,7 @@ fn host_resident_items(pinned: std::collections::BTreeMap<&'static str, (cuteafd
     items
 }
 
-fn host_admission((total, available): (u64, u64),
+fn host_layout((total, available): (u64, u64),
     mut resident: Vec<cuteafd_core::memory_layout::Item>, cache: u64,
     tables: &[(&str, u64)], deferred_logits: u64, headroom: u64)
     -> Result<cuteafd_core::memory_layout::HostLayout> {
@@ -164,11 +181,14 @@ fn host_admission((total, available): (u64, u64),
     resident.extend(tables.iter().map(|&(name, bytes)| host_table_item(name, bytes)));
     resident.push(Item::new(Category::Workspace, "scoring/full-logits", "FP32", deferred_logits, Basis::Formula)
         .with_lifetime(ItemLifetime::PostReadyReserve));
-    let ledger = HostLayout::new(total, available, headroom.max(total / 10), cache, resident)
-        .context("host admission byte count overflow")?;
+    HostLayout::new(total, available, headroom.max(total / 10), cache, resident)
+        .context("host admission byte count overflow")
+}
+
+fn require_host_capacity(ledger: cuteafd_core::memory_layout::HostLayout) -> Result<cuteafd_core::memory_layout::HostLayout> {
     ensure!(ledger.shortfall_bytes == 0,
         "coordinator host memory cannot admit host cache {} plus deferred consumers {} and reserve {}: available {}, total {}, resident {}, shortfall {} bytes",
-        cache, ledger.deferred_bytes, ledger.reserve_bytes, available, total,
+        ledger.host_budget_bytes, ledger.deferred_bytes, ledger.reserve_bytes, ledger.available_bytes, ledger.total_bytes,
         ledger.resident_bytes, ledger.shortfall_bytes);
     Ok(ledger)
 }
@@ -177,6 +197,21 @@ fn host_admission((total, available): (u64, u64),
 mod tests {
     use super::*;
     use cuteafd_core::memory_layout::{Basis, Category, Item, ItemLifetime};
+
+    fn host_admission(memory: (u64, u64), resident: Vec<Item>, cache: u64,
+        tables: &[(&str, u64)], logits: u64, headroom: u64) -> Result<cuteafd_core::memory_layout::HostLayout> {
+        require_host_capacity(host_layout(memory, resident, cache, tables, logits, headroom)?)
+    }
+
+    #[test]
+    fn held_slabs_can_restore_the_required_host_reserve() -> Result<()> {
+        let layout = host_layout((1000, 95), vec![], 0, &[], 10, 100)?;
+        assert_eq!(layout.shortfall_bytes, 15);
+        assert_eq!(releasable_capacity(70, &layout)?, 55);
+        assert_eq!(releasable_capacity(14, &layout)?, 0);
+        assert!(require_host_capacity(layout).is_err());
+        Ok(())
+    }
 
     #[test]
     fn boot_concurrency_uses_logical_capacity_only_when_unset() -> Result<()> {

@@ -51,9 +51,8 @@ fn admitting_fit(
         staged.retain_compatible(shape.0, shape.1)?;
         let owners = selected.pinned_owners();
         let future = owners.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect::<Vec<_>>();
-        let host = crate::shared::memory::budget::admit_host_memory(
-            0, &future, prefix.scoring_host_bytes, prefix.host_cache_headroom_bytes)?;
-        let available = staged.bytes().checked_add(host.headroom_bytes).context("prefix host headroom overflow")?;
+        let available = crate::shared::memory::budget::retained_host_capacity(
+            staged.bytes(), &future, prefix.scoring_host_bytes, prefix.host_cache_headroom_bytes)?;
         if payload > available {
             request.host_mapping.limit_host_payload(available)?;
             selected = solve(request)?;
