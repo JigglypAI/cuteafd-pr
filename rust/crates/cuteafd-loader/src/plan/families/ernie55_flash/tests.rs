@@ -1073,6 +1073,23 @@ fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     next.onboard = crate::placement::Onboard::Layers(solved.onboarded);
     next.pool.requested = Some(solved.pool_tokens + solved.target_ranks[0].cache.kv.pool_unit_tokens());
     assert!(fit::solve(&cfg, &input, &inventory, &next, Some(&manifest)).is_err());
+    // A logical cap below the sampled physical total must still count the
+    // actual CUDA occupancy, host mapping, native workspaces and backing tails.
+    // Pin both decisions, remove only policy headroom, and cross by one byte.
+    cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }.scoped(|| -> Result<()> {
+        let mut exact = request.clone();
+        exact.pool.requested = Some(solved.pool_tokens);
+        exact.onboard = crate::placement::Onboard::Layers(solved.onboarded);
+        let headroom = exact.reserve.iter().map(|item| item.bytes).sum::<u64>();
+        exact.reserve = crate::placement::reserve::gpu_item("ernie55_flash");
+        exact.gpu_bytes[0] = rtx.used_bytes() - headroom;
+        assert!(exact.gpu_bytes[0] < exact.preweight.as_ref().unwrap()[0].total);
+        let at = fit::solve(&cfg, &input, &inventory, &exact, Some(&manifest)).map_err(anyhow::Error::msg)?;
+        assert_eq!(at.devices[0].used_bytes(), exact.gpu_bytes[0]);
+        exact.gpu_bytes[0] -= 1;
+        assert!(fit::solve(&cfg, &input, &inventory, &exact, Some(&manifest)).is_err());
+        Ok(())
+    })?;
     assert!(rtx.used_bytes() <= rtx.capacity_bytes);
     eprintln!("ERNIE physical fit: pool {} onboard={} map={} granularity={} used={} cap={}",
         solved.pool_tokens, solved.onboarded, mapping[0].bytes, tail[0].bytes, rtx.used_bytes(), rtx.capacity_bytes);
