@@ -60,9 +60,10 @@ head-split for BF16/FP8 KV; single-GPU layouts keep whole layers, and `layers` i
 | 2 RTX PRO 6000 + 6 Sparks (`k6-compact`) | [Max (K6)](../../examples/configs/hy4-exl3-k4-mc-k6-max.config) | 2,104,320 tokens, 10/77 layers onboarded TP2 (51.56 GiB/Spark) |
 | 2 RTX PRO 6000 + 6 Sparks (`fp8-compact`) | [Max (FP8)](../../examples/configs/hy4-exl3-k4-mc-fp8-max.config) | 2,112,128 tokens, 8/77 layers onboarded TP2 (53.10 GiB/Spark) |
 
-The [MC comparison](../../scripts/bench/release-smoke-v7-mc-compact.json) runs
+The v7 [MC comparison](../../scripts/bench/release-smoke-v7-mc-compact.json) ran
 `original`, `k6-compact` and `fp8-compact` on the same two-RTX + six-Spark
-layout as the K8 base. README's multi-core views table links its cards. Quality comparisons are pending.
+layout as the K8 base. That comparison is retired (TJ 2026-12-05); its last
+cards stay in the [benchmarks index](../../benchmarks/README.md#hy4).
 
 See [Hy4 Serving](../options.md#hy4-serving) for accepted launch keys, KV
 defaults (`MLA_KV_CACHE=fp8`, opt-in `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`),

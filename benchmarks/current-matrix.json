@@ -244,46 +244,6 @@
   ],
   "mc_views": [
     {
-      "family": "glm5_flash",
-      "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC",
-      "views": {
-        "k8-compact": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max",
-        "original": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-original-max",
-        "k6-compact": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k6-compact-max",
-        "fp8-compact": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-fp8-compact-max"
-      }
-    },
-    {
-      "family": "glm5_flash",
-      "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1",
-      "views": {
-        "k8-compact": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-max",
-        "original": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-view-max",
-        "k6-compact": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-compact-max",
-        "fp8-compact": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-fp8-compact-max"
-      }
-    },
-    {
-      "family": "hy4_flash",
-      "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
-      "views": {
-        "k8-compact": "benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-exl3-max",
-        "original": "benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-original-max",
-        "k6-compact": "benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-k6-compact-max",
-        "fp8-compact": "benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-fp8-compact-max"
-      }
-    },
-    {
-      "family": "hy4",
-      "checkpoint": "wrldsuksgo2mars/Hy4-EXL3-K4-MC",
-      "views": {
-        "k8-compact": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max",
-        "original": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-original-max",
-        "k6-compact": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-k6-compact-max",
-        "fp8-compact": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-fp8-compact-max"
-      }
-    },
-    {
       "family": "ernie55_flash",
       "checkpoint": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
       "views": {

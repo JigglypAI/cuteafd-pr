@@ -948,22 +948,9 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
         assert entry["name"].split("-mc-")[1].removesuffix("-max") == settings["core-view"]
         assert keys(ROOT / entry["config"])["MODEL_ID"] not in V7_COMPARED
     assert len(compact["retired"]) == 18
-    studies = [study for study in published["mc_views"] if (study["family"], study["checkpoint"]) not in POST_V7]
-    assert {(study["family"], study["checkpoint"]) for study in studies} == kept
-    for study in studies:
-        assert set(study["views"]) == compare | {"k8-compact"}
-        row = next(row for row in published["cells"] if row["checkpoint"] == study["checkpoint"])
-        assert study["views"]["k8-compact"] == row["2rtx"].get("report")
-        base = bases[(study["family"], study["checkpoint"])]
-        revision = _effective(base, main)["MODEL_REVISION"]
-        for view, directory in study["views"].items():
-            if directory is not None:
-                report = json.loads((ROOT / directory / "report.json").read_text())
-                snapshot = Path(report["server"]["configuration"]["snapshot"])
-                assert snapshot.name == revision, (study["checkpoint"], view, snapshot.name, revision)
-        # v7.0.0: every compared view of every kept MC study has its own Release smoke card.
-        assert all(study["views"].values()), (study["checkpoint"], study["views"])
-        assert len(set(study["views"].values())) == len(study["views"]), study["checkpoint"]
+    # TJ 2026-12-05: the v7 studies are retired from the published matrix; ERNIE's
+    # post-v7 study is the only current core-view comparison.
+    assert all((study["family"], study["checkpoint"]) in POST_V7 for study in published["mc_views"])
 
 
 def test_ernie_cards_pin_the_k8_main_cards_and_every_core_view():

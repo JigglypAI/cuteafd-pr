@@ -20,9 +20,10 @@ layers for BF16/FP8 KV; single-GPU layouts keep whole layers.
 | 1 RTX PRO 6000 + 1 Spark | [One Spark](../../examples/configs/hy4-flash-exl3-k4-mc-1rtx-1spark.config) |
 | 1 RTX PRO 6000 + 4 Sparks | [Four Sparks](../../examples/configs/hy4-flash-exl3-k4-mc-1rtx-4spark.config) |
 
-The [MC comparison](../../scripts/bench/release-smoke-v7-mc-compact.json)
-runs `original`, `k6-compact` and `fp8-compact` on the same two-RTX
-layout as the K8 base. README's multi-core views table links its cards. Quality comparisons are pending.
+The v7 [MC comparison](../../scripts/bench/release-smoke-v7-mc-compact.json)
+ran `original`, `k6-compact` and `fp8-compact` on the same two-RTX layout as
+the K8 base. That comparison is retired (TJ 2026-12-05); its last cards stay in
+the [benchmarks index](../../benchmarks/README.md#hy4-flash).
 
 ## Vision
 

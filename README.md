@@ -119,34 +119,6 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <table>
 <tr><th>Model · quant</th><th>k8-compact</th><th>original</th><th>k6-compact</th><th>fp8-compact</th></tr>
 <tr>
-<td width="20%" valign="top"><b>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC</b><br><sub>2× RTX</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC (k8-compact) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-original-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-original-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC (original) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k6-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC (k6-compact) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-fp8-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC (fp8-compact) on 2× RTX"></a></td>
-</tr>
-<tr>
-<td width="20%" valign="top"><b>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1</b><br><sub>2× RTX</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1 (k8-compact) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-view-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-view-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1 (original) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1 (k6-compact) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-fp8-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1 (fp8-compact) on 2× RTX"></a></td>
-</tr>
-<tr>
-<td width="20%" valign="top"><b>wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC</b><br><sub>2× RTX</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-exl3-max/card.svg"><img src="benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-exl3-max/card.svg" alt="wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC (k8-compact) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-original-max/card.svg"><img src="benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-original-max/card.svg" alt="wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC (original) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-k6-compact-max/card.svg"><img src="benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC (k6-compact) on 2× RTX"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-fp8-compact-max/card.svg"><img src="benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC (fp8-compact) on 2× RTX"></a></td>
-</tr>
-<tr>
-<td width="20%" valign="top"><b>wrldsuksgo2mars/Hy4-EXL3-K4-MC</b><br><sub>2× RTX + 6× Spark</sub></td>
-<td width="20%" valign="top"><a href="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/card.svg"><img src="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC (k8-compact) on 2× RTX + 6× Spark"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-original-max/card.svg"><img src="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-original-max/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC (original) on 2× RTX + 6× Spark"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-k6-compact-max/card.svg"><img src="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC (k6-compact) on 2× RTX + 6× Spark"></a></td>
-<td width="20%" valign="top"><a href="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-fp8-compact-max/card.svg"><img src="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC (fp8-compact) on 2× RTX + 6× Spark"></a></td>
-</tr>
-<tr>
 <td width="20%" valign="top"><b>wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC</b><br><sub>2× RTX</sub></td>
 <td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (k8-compact) on 2× RTX"></a></td>
 <td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (original) on 2× RTX"></a></td>
