@@ -29,7 +29,8 @@ impl StagedChunks {
     /// Release an unused suffix before host admission counts the remaining physical backings.
     pub(crate) fn retain_compatible(&mut self, chunk_bytes: usize, count: usize) -> Result<()> {
         ensure!(chunk_bytes > 0 && count > 0 && self.mapping.is_none(), "invalid staged prefix extent");
-        let _lead = Device { library: &self.library, id: self.before[0].0 }.enter()?;
+        let library = self.library.clone();
+        let _lead = Device { library: &library, id: self.before[0].0 }.enter()?;
         // Reuse every compatible backing. A sub-chunk explicit quota has exactly one chunk.
         let keep = if self.chunk_bytes == chunk_bytes { count } else { 0 };
         while self.buffers.len() > keep {
@@ -44,7 +45,8 @@ impl StagedChunks {
     }
 
     pub(crate) fn fill(&mut self, count: usize) -> Result<Vec<(u64, Vec<u64>)>> {
-        let _lead = Device { library: &self.library, id: self.before[0].0 }.enter()?;
+        let library = self.library.clone();
+        let _lead = Device { library: &library, id: self.before[0].0 }.enter()?;
         let chunk_bytes = self.chunk_bytes;
         ensure!(self.mapping.is_none() && chunk_bytes > 0 && count >= self.buffers.len(), "invalid staged prefix growth");
         let mut costs = Vec::new();
