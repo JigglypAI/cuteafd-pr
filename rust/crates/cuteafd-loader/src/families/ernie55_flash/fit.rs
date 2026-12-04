@@ -1752,7 +1752,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         tampered_effective.graph_reserve[0].effective_extra_bytes = 128 << 20;
         tampered_effective.graph_reserve[0].bytes = tampered_effective.graph_reserve[0].base_bytes + (128 << 20);
         assert!(tampered_effective.for_eager_serving(&cfg, CoreView::Original, graph_opts).is_err());
-        // Unmeasured non-default MLA KV, non-64 decode rows, and no-drafter all admit with envelope + auto fit.
+        // Unmeasured MLA KV (including the i8 default), non-64 decode rows, and no-drafter admit with envelope + auto fit.
         for format in ["bf16", "i8", "i8:i8", "i4", "i4:i8"] {
             let unmeasured = FitRequest {
                 formats: KvFormats { mla: format.parse()?, ..KvFormats::DEFAULT },
@@ -1769,6 +1769,10 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         assert!(envelope.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
         let stock_graph_opts = EagerServing { concurrency: 64, ..graph_opts };
         assert!(FitRequest { state_slots: 64, ..envelope.clone() }
+            .for_eager_serving(&cfg, CoreView::K8Compact, stock_graph_opts).is_ok());
+        let fp8 = KvFormats { mla: cuteafd_core::MlaKvLayout::Fp8, ..KvFormats::DEFAULT };
+        // A measured FP8 shape must not substitute the unmeasured envelope.
+        assert!(FitRequest { state_slots: 64, formats: fp8, ..envelope.clone() }
             .for_eager_serving(&cfg, CoreView::K8Compact, stock_graph_opts).is_err());
         for bad in [vec![], vec![resolve(None, 0, false, 64 << 20, 0)?; gpus],
             vec![resolve(Some("0"), 0, false, 0, 0)?; gpus],
@@ -1778,8 +1782,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         }
         // Measured K8/FP8 exact census permits auto placement, but the same
         // working-set policy object cannot be attached to an unmeasured core or row geometry.
-        let graph = FitRequest { state_slots: 64,
-            formats: KvFormats { mla: cuteafd_core::MlaKvLayout::Fp8, ..KvFormats::DEFAULT }, ..graph };
+        let graph = FitRequest { state_slots: 64, formats: fp8, ..graph };
         let layout = graph.graph_layout(&cfg, CoreView::K8Compact);
         let graph_opts = EagerServing { concurrency: 64, ..graph_opts };
         let measured = FitRequest { onboard: Onboard::Auto,
@@ -1835,6 +1838,8 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             assert!(measured.clone().for_eager_serving(&cfg, view, graph_opts).is_err());
         }
         assert!(FitRequest { decode_rows: 32, ..measured.clone() }
+            .for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
+        assert!(FitRequest { formats: KvFormats::DEFAULT, ..measured.clone() }
             .for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
         assert!(FitRequest { drafter: false, ..measured.clone() }
             .for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
