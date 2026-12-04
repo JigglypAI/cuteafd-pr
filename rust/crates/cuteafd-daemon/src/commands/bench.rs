@@ -511,13 +511,25 @@ mod tests {
 
     #[test]
     fn every_serve_family_command_has_a_placement_executor() {
+        use cuteafd_loader::plan::RuntimeStatus;
         let families = crate::commands::family::FAMILIES.iter()
             .map(|&(family, _, _)| family).collect::<std::collections::BTreeSet<_>>();
         let executors = cuteafd_loader::placement::families::EXECUTORS.iter()
             .map(|executor| executor.family).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(families.len(), crate::commands::family::FAMILIES.len(), "duplicate serve family");
         assert_eq!(executors.len(), cuteafd_loader::placement::families::EXECUTORS.len(), "duplicate executor family");
-        assert_eq!(families, executors, "serve and placement registries must agree");
+        let missing_executors = families.difference(&executors).copied().collect::<Vec<_>>();
+        assert!(missing_executors.is_empty(),
+            "serve families missing placement executor: {missing_executors:?}");
+        // Planned families may register placement executors ahead of their serve command;
+        // every serving executor (and any non-planned executor) must register in FAMILIES.
+        for family in executors.difference(&families).copied() {
+            let entry = cuteafd_loader::plan::family::registry().iter().copied()
+                .find(|entry| entry.id() == family)
+                .unwrap_or_else(|| panic!("placement executor {family} has no family registry entry"));
+            assert_eq!(entry.runtime(), RuntimeStatus::Planned,
+                "serving placement executor {family} must be registered in commands::family::FAMILIES");
+        }
     }
 
     #[test]

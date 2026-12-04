@@ -938,6 +938,17 @@ fn boot_concurrency_full_plan_matrix() {
             options.attention_placement = None;
             Case { family: "hy4", label: "hy4", dir, topologies: &[(1, 4), (2, 6)], concurrencies: ALL_CONCURRENCIES, manifest: Some(manifest), base_options: Some(options) }
         }),
+        Box::new(|| {
+            let (dir, manifest) = families::ernie55_flash::tests::concurrency_matrix_snapshot();
+            let mut options = wave_plan_options(dir.path(), 0);
+            options.attention_placement = None;
+            options.draft_ownership = Some(spec::DraftOwnership::None);
+            let layout = options.layout.as_mut().unwrap();
+            layout.native_mtp_layers = 0;
+            layout.decode_graphs = false;
+            layout.prefix_slots = None;
+            Case { family: "ernie55_flash", label: "ernie55_flash", dir, topologies: &[(2, 0), (1, 2)], concurrencies: ALL_CONCURRENCIES, manifest: Some(manifest), base_options: Some(options) }
+        }),
     ];
 
     let queue = std::sync::Mutex::new(builders.into_iter());
@@ -1030,7 +1041,8 @@ fn boot_concurrency_full_plan_matrix() {
     });
     let seen = seen.into_inner().unwrap();
     for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mimo_v2",
-        "qwen4", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3"] {
+        "qwen4", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3",
+        "ernie55_flash"] {
         assert!(seen.contains(family), "missing concurrency family {family}");
     }
     for entry in family::registry() {

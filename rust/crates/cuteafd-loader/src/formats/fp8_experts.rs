@@ -464,7 +464,7 @@ impl Fp8ExpertTensors {
             "language_model.model."
         } else if weight_map.keys().any(|name| name.starts_with("model.language_model.layers.")) {
             "model.language_model."
-        } else if weight_map.keys().any(|name| name.starts_with("layers.") && name.contains(".feed_forward.")) {
+        } else if weight_map.keys().any(|name| stacked_projection(name, "").is_some()) {
             ""
         } else {
             "model."
@@ -2714,5 +2714,28 @@ mod tests {
         let (w, s) = tensors.slice_bytes_with(Fp8Projection::Down, 6, 5, exact).unwrap();
         assert_eq!((w, s), (6144 * 256 / 2, 6144 * 256 / 32));
         assert!(tensors.rank_range_with(6, 0, Slicing::Blocks(48)).is_err());
+    }
+
+    #[test]
+    fn non_stacked_feed_forward_tensors_do_not_override_model_expert_prefix() -> Result<()> {
+        use crate::plan::testing::{fp8, t, write_snapshot};
+        let dir = tempfile::tempdir()?;
+        let shape = RoutedExpertShape {
+            layers: 2, first_layer: 1, experts: 1, topk: 1, hidden: 128, intermediate: 128,
+            draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped,
+        };
+        let mut headers = vec![
+            // Mistral-style dense FFN tensor must not hijack prefix detection away from model.layers.*.mlp.experts.*.
+            t("layers.0.feed_forward.w1.weight", "BF16", &[128, 128]),
+        ];
+        for (proj, n, k) in [("gate", 128, 128), ("up", 128, 128), ("down", 128, 128)] {
+            headers.extend(fp8(&format!("model.layers.1.mlp.experts.0.{proj}_proj"), n, k, None));
+        }
+        write_snapshot(dir.path(), &serde_json::json!({}), &headers, None);
+        let tensors = Fp8ExpertTensors::read(dir.path(), shape)?;
+        assert_eq!(tensors.prefix, "model.");
+        assert!(tensors.has_layer(1));
+        tensors.validate_layer(1)?;
+        Ok(())
     }
 }

@@ -25,7 +25,7 @@ use crate::plan::{
 
 mod placement;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub struct Ernie55Flash;
 pub static ERNIE55_FLASH: Ernie55Flash = Ernie55Flash;
@@ -223,6 +223,59 @@ impl Family for Ernie55Flash {
 
 impl FamilyModel for Model {
     fn spec(&self) -> &ModelSpec { &self.spec }
+    fn cache_geometry(
+        &self,
+        options: crate::serving_capacity::CacheOptions,
+    ) -> Result<Option<crate::serving_capacity::FamilyCacheGeometry>, crate::serving_capacity::CacheGeometryError> {
+        use crate::families::ernie55_flash::{fit, kv::{KvAdmission, KvFormats, UNIT_TOKENS}};
+        use crate::placement::AttentionPlacement;
+        use crate::serving_capacity::{
+            CacheGeometryError, FamilyCacheGeometry, KvPlacement, RankCacheGeometry,
+        };
+        let gpus = options.coordinator_ranks;
+        if !matches!(gpus, 1 | 2) {
+            return Err(CacheGeometryError::Unsupported {
+                family: "ernie55_flash",
+                what: "requires one or two coordinator GPUs",
+            });
+        }
+        if options.native_mtp_layers != 0 && options.native_mtp_layers != self.cfg.dspark_stages() {
+            return Err(CacheGeometryError::Unsupported {
+                family: "ernie55_flash",
+                what: "requires zero or all bundled dSpark stages",
+            });
+        }
+        let attention = fit::resolve_attention(options.attention_placement, gpus).map_err(|_| {
+            CacheGeometryError::Unsupported {
+                family: "ernie55_flash",
+                what: "unsupported attention placement",
+            }
+        })?;
+        let context = attention == AttentionPlacement::Context;
+        let formats = KvFormats { mla: options.mla_kv, ..KvFormats::DEFAULT };
+        let drafter = options.native_mtp_layers > 0;
+        let logical_unit_rows = if context { 2 * UNIT_TOKENS } else { UNIT_TOKENS };
+        let placement = if gpus == 1 {
+            KvPlacement::SingleDevice
+        } else if context {
+            KvPlacement::PartitionedContext
+        } else {
+            KvPlacement::PartitionedLayers
+        };
+        let ranks = (0..gpus)
+            .map(|gpu| {
+                let kv = KvAdmission::for_rank(&self.cfg, gpu, gpus, drafter, formats, context);
+                let mark_bytes = kv.swa_ring_bytes() + kv.pending_bytes();
+                RankCacheGeometry {
+                    persistent_unit_bytes: kv.pool_bytes(logical_unit_rows),
+                    active_state_per_sequence_bytes: kv.slot_bytes(),
+                    retained_mark_bytes: mark_bytes,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Ok(Some(FamilyCacheGeometry { logical_unit_rows, placement, ranks }))
+    }
     fn activation(&self, layer: usize, _shared: bool) -> Option<cuteafd_core::FfnActivation> {
         (layer < self.cfg.layers).then_some(cuteafd_core::FfnActivation::Situ { beta: 4.0, linear_beta: Some(25.0) })
     }

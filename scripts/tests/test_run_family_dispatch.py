@@ -2420,6 +2420,10 @@ def capture_resolver_config_parity(snapshot: Path, example: Path, binary: Path,
             if source.is_dir() and not (hub / cache).exists():
                 (hub / cache).symlink_to(source.resolve(), target_is_directory=True)
     keys = _real_planner_keys(raw)
+    if "API_KEY_FILE" not in config and "ADDR" not in config:
+        key = temporary / "api-key"
+        key.write_text("fixture-key\n")
+        keys += f"API_KEY_FILE={key}\n"
     output = temporary / "resolver-deployment.json"
     identity = config.get("MODEL_ID", "test/resolver-parity")
     result = _family_launch_result(temporary, json.loads((snapshot / "config.json").read_text()),

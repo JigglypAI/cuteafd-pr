@@ -15,6 +15,201 @@ fn snapshot() -> std::path::PathBuf {
     snap
 }
 
+/// Offline synthetic ERNIE 5.5 Flash snapshot and manifest for the boot-concurrency plan matrix.
+pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::PathBuf) {
+    use crate::families::ernie55_flash::{execution, programs, projections::WeightPlan, weights::{self, Storage}};
+    use crate::placement::AttentionPlacement;
+    use crate::plan::testing::{t, write_snapshot, Tensor};
+    use cuteafd_core::{ExpertGeometry, Exl3RowPolicy, MlaKvLayout};
+    use cuteafd_ffi::draft_projection::ProjectionOutput;
+
+    let config = crate::families::ernie55_flash::tests::published();
+    let cfg = Ernie55FlashConfig::from_hf(&config).unwrap();
+    let contract = weights::contract(&cfg);
+    let mut tensors: Vec<Tensor> = Vec::with_capacity(
+        contract.len() + (cfg.routed_layers().len() + cfg.dspark_stages()) * cfg.experts * 3 * 4,
+    );
+    for (name, entry) in &contract {
+        let dtype = match entry.storage { Storage::Bf16 => "BF16", Storage::F32 => "F32" };
+        tensors.push(t(name.clone(), dtype, &entry.shape));
+    }
+    let mut add_experts = |prefix: String| {
+        for expert in 0..cfg.experts {
+            for (proj, n, k) in [
+                ("w1", cfg.moe_intermediate, cfg.latent),
+                ("w2", cfg.latent, cfg.moe_intermediate),
+                ("w3", cfg.moe_intermediate, cfg.latent),
+            ] {
+                let stem = format!("{prefix}.block_sparse_moe.experts.{expert}.{proj}");
+                tensors.push(t(format!("{stem}.trellis"), "I16", &[k / 16, n / 16, 16 * 4]));
+                tensors.push(t(format!("{stem}.suh"), "F16", &[k]));
+                tensors.push(t(format!("{stem}.svh"), "F16", &[n]));
+                tensors.push(t(format!("{stem}.mul1"), "I32", &[]));
+            }
+        }
+    };
+    for layer in cfg.routed_layers() {
+        add_experts(format!("model.layers.{layer}"));
+    }
+    for stage in 0..cfg.dspark_stages() {
+        add_experts(format!("model.mtp.{stage}"));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    write_snapshot(dir.path(), &config, &tensors, None);
+
+    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json"
+    ))).unwrap();
+    let ptrs = |names: &[&str]| names.iter().map(|&n| serde_json::json!({"name": n})).collect::<Vec<_>>();
+    let scalars = |kinds: &[u8]| kinds.iter().map(|&k| serde_json::json!({
+        "type": match k { b'i' => "int32", b'l' => "int64", b'f' => "float32", _ => unreachable!() }
+    })).collect::<Vec<_>>();
+
+    let mut manifest_programs = Vec::new();
+    for contract in programs::TARGET_CONTRACTS {
+        let cap: u64 = if contract.name == "ernie55f_phase_target" { 1_048_576 } else { 4096 };
+        let scratch = if contract.scratch_per_row > 0 {
+            serde_json::json!({"scratch": contract.scratch_per_row * cap})
+        } else { serde_json::json!({}) };
+        manifest_programs.push(serde_json::json!({
+            "name": contract.name,
+            "pointers": ptrs(contract.pointers),
+            "scalars": scalars(contract.scalars),
+            "scratch_bytes_at_capacity": scratch,
+            "capacity_rows": cap,
+            "geometry": serde_json::from_str::<serde_json::Value>(contract.geometry).unwrap(),
+        }));
+    }
+    let mla_stride = cfg.mla_kv_lora_rank + cfg.mla_qk_rope_dim;
+    for mla in programs::mla_contracts(MlaKvLayout::Fp8, mla_stride).into_iter()
+        .chain([programs::hca_query_contract(1).unwrap(), programs::hca_query_contract(2).unwrap()])
+    {
+        let cap: u64 = if mla.name == "ernie55_mla_phase" { 1_048_576 } else { 4096 };
+        let sk: &[u8] = if mla.name == "ernie55_index_select" { b"iii" } else { b"i" };
+        let mut geometry = mla.geometry;
+        let scratch = if mla.name == "ernie55_index_select" {
+            geometry["max_rows"] = serde_json::json!(cap);
+            geometry["max_context"] = serde_json::json!(1_048_576);
+            let mut map = serde_json::Map::new();
+            for (name, per_row) in execution::SELECTOR_SCRATCH {
+                map.insert(name.into(), serde_json::json!(per_row as u64 * cap));
+            }
+            serde_json::Value::Object(map)
+        } else if mla.name.starts_with("ernie55_mla_attention_") {
+            serde_json::json!({"scratch": execution::MLA_ATTENTION_SCRATCH_PER_ROW as u64 * cap})
+        } else { serde_json::json!({}) };
+        manifest_programs.push(serde_json::json!({
+            "name": mla.name,
+            "pointers": ptrs(mla.pointers),
+            "scalars": scalars(sk),
+            "scratch_bytes_at_capacity": scratch,
+            "capacity_rows": cap,
+            "geometry": geometry,
+        }));
+    }
+    let cp = crate::plan::Checkpoint::open(dir.path()).unwrap();
+    let mut bf16_geometries = std::collections::BTreeSet::new();
+    for ranks in [1usize, 2] {
+        for rank in 0..ranks {
+            let plan = WeightPlan::target(&cfg, &cp, rank, ranks, AttentionPlacement::Layers).unwrap();
+            for linear in plan.linears.values() {
+                let [n, k] = linear.shape;
+                bf16_geometries.insert((k, n, linear.partial));
+            }
+        }
+    }
+    for (k, n, partial) in bf16_geometries {
+        let output = if partial { ProjectionOutput::F32 } else { ProjectionOutput::Bf16 };
+        manifest_programs.push(serde_json::json!({
+            "name": output.program_name(k, n),
+            "pointers": ptrs(&["x", "w", "out"]),
+            "scalars": scalars(b"i"),
+            "scratch_bytes_at_capacity": {},
+            "capacity_rows": 4096,
+            "geometry": {
+                "width": k,
+                "outputs": n,
+                "output_dtype": output.torch_dtype(),
+                "reduction": "ordered_k16",
+                "tiles_by_rows": [[16, 1, 4, 16, 64, 6]],
+            },
+        }));
+    }
+    let manifest = dir.path().join("share/PROGRAMS.json");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({
+        "sparkinfer_revision": lock["revision"],
+        "capability": [12, 0],
+        "programs": manifest_programs,
+    })).unwrap()).unwrap();
+
+    for (tp, intermediate) in [(1usize, cfg.moe_intermediate), (2, cfg.moe_intermediate / 2)] {
+        let root = dir.path().join(format!("lib/exl3/exl3-ernie55f-k45-mul1/rtx-tp{tp}"));
+        for capacity in Exl3RowPolicy::for_geometry(ExpertGeometry::ERNIE55_FLASH).capacities(4096).unwrap() {
+            let path = root.join(format!("m{capacity}"));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
+                "capacity": capacity, "hidden": cfg.latent, "experts": cfg.experts,
+                "intermediate": intermediate, "top_k": cfg.topk,
+                "bits": [4, 5], "codebook": "mul1", "activation": "situ",
+                "output_dtype": "fp32", "input_format": "bf16",
+                "trellis_lut": {"bytes": 4096}, "buffers": {
+                    "scratch": {"allocation": "scratch", "dtype": "f32", "bytes": capacity as u64 * 64, "zero_on_create": false}
+                }
+            })).unwrap()).unwrap();
+        }
+    }
+    (dir, manifest)
+}
+
+#[test]
+fn ernie55_flash_cache_geometry_matches_kv_admission() {
+    use crate::placement::AttentionPlacement;
+    use crate::serving_capacity::{CacheOptions, KvPlacement};
+
+    let (dir, _manifest) = concurrency_matrix_snapshot();
+    let input = PlanInput::open(dir.path()).unwrap();
+    let model = Model::open(input.checkpoint()).unwrap();
+
+    let report = input.plan(&PlanOptions::default()).unwrap();
+    let cache = report.cache_requirements.as_ref().expect("ERNIE cache requirements");
+    assert_eq!(cache.checkpoint_max_context_tokens, Some(1_048_576));
+    assert_eq!(cache.target_only_layouts.len(), 2);
+    assert!(cache.unavailable_layouts.is_empty());
+
+    let one = &cache.target_only_layouts[0];
+    assert_eq!(one.logical_unit_rows, 256);
+    assert_eq!(one.placement, KvPlacement::SingleDevice);
+    assert_eq!(one.ranks.len(), 1);
+    assert_eq!(one.ranks[0].persistent_unit_bytes, 6 * 788 * 256 + 37 * 1_728);
+
+    let two = &cache.target_only_layouts[1];
+    assert_eq!(two.logical_unit_rows, 256);
+    assert_eq!(two.placement, KvPlacement::PartitionedLayers);
+    assert_eq!(two.ranks.len(), 2);
+    assert_eq!(two.ranks[0].persistent_unit_bytes, 3 * 788 * 256 + 37 * 1_728);
+    assert_eq!(two.ranks[1].persistent_unit_bytes, 3 * 788 * 256 + 37 * 1_728);
+
+    let ctx = model.cache_geometry(CacheOptions {
+        coordinator_ranks: 2,
+        attention_placement: Some(AttentionPlacement::Context),
+        ..Default::default()
+    }).unwrap().unwrap();
+    assert_eq!(ctx.logical_unit_rows, 512);
+    assert_eq!(ctx.placement, KvPlacement::PartitionedContext);
+    assert_eq!(ctx.ranks[0].persistent_unit_bytes, 6 * 788 * 256 + 2 * 37 * 1_728);
+    assert_eq!(ctx.ranks[1].persistent_unit_bytes, 6 * 788 * 256 + 2 * 37 * 1_728);
+
+    assert!(model.cache_geometry(CacheOptions {
+        coordinator_ranks: 2,
+        attention_placement: Some(AttentionPlacement::Heads),
+        ..Default::default()
+    }).is_err());
+    assert!(model.cache_geometry(CacheOptions { coordinator_ranks: 3, ..Default::default() }).is_err());
+    assert!(model.cache_geometry(CacheOptions { native_mtp_layers: 1, ..Default::default() }).is_err());
+}
+
 #[test]
 #[ignore = "reads the published ERNIE MC checkpoint headers and native program manifest"]
 fn installed_ernie55_shared_resident_cap_and_pool_target() -> Result<()> {
