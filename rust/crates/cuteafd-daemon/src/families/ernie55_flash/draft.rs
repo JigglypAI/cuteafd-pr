@@ -30,7 +30,7 @@ pub(super) struct DraftWeights<'a> {
 impl<'a> DraftWeights<'a> {
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, input: &PlanInput, package: &Path,
         rank: usize, ranks: usize, admitted: &DraftRank, modules: experts::PreloadedExpertModules<'a>,
-        initialized: &crate::shared::inventory::InitializedDevices) -> Result<Self> {
+        diagnostics: &super::attribution::StartupAttribution) -> Result<Self> {
         ensure!(ranks == admitted.ranks && (!admitted.whole_outer || ranks == 1),
             "ERNIE draft placement differs from admission");
         let checkpoint = input.checkpoint();
@@ -48,7 +48,7 @@ impl<'a> DraftWeights<'a> {
         let modules = modules.into_modules(device, package, DRAFT_EXPERT_ROWS, ranks)?;
         let io = super::wave::WaveIo::new(device, rank, admitted)?;
         let stages = super::stage::Stages::new(device, programs, &cfg, rank, ranks, admitted)?;
-        let proposal = super::proposal::Proposal::load(device, programs, rank, ranks, &admitted.proposal, initialized)?;
+        let proposal = super::proposal::Proposal::load(device, programs, rank, ranks, &admitted.proposal, diagnostics)?;
         let attention = device.run(|| device.library.ernie_draft_attention(64 / ranks, admitted.ring_layout))?;
         let projections = RankProjections::load(device, programs, checkpoint, &plan, admitted.tap_rows, admitted.arena.bytes())?;
         let regions: Vec<_> = (0..cfg.dspark_stages()).map(|stage| format!("expert.{stage}")).collect();

@@ -1332,7 +1332,7 @@ Benchmark cards report the resolved drafter placement, process CUDA owner and le
 
 | Key | Default | Values | Notes |
 | --- | --- | --- | --- |
-| `PROFILE` | unset | comma list of `census`, `transport-timing`, `expert-timing`, `expert-routes`, `draft-timing`, `nsys`, `ncu` | Wraps the coordinator for one launch; nsys and ncu are exclusive. |
+| `PROFILE` | unset | comma list of `census`, `ernie-startup-attribution`, `transport-timing`, `expert-timing`, `expert-routes`, `draft-timing`, `nsys`, `ncu` | Enables profiling for one launch; nsys and ncu are exclusive. `ernie-startup-attribution` is an explicit default-off ERNIE startup diagnostic (additional phase-scoped ledger snapshots and native memory queries on preweight-witnessed coordinator devices; logs raw deltas, not new owners). It is independent of `census` and intended for untimed diagnosis, not performance-card runs. |
 | `PROFILE_DIR` | unset | absolute dir | Report destination; also runner-owned for `wip-cards --probe memory` without a profiler. |
 | `PROFILE_NCU_KERNEL` | unset | kernel regex | Required by `PROFILE=ncu`; each match is replayed. |
 | `PROFILE_NCU_COUNT`, `PROFILE_NCU_SET`, `PROFILE_NCU_SKIP` | 1, `full`, 0 | 1–9999 / section set / integer | ncu replay count, section set, warm-up matches skipped. |

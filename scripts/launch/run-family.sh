@@ -363,6 +363,9 @@ done
 #                     native per-capture records go to
 #                     PROFILE_DIR/graph-census-captures-HOST.jsonl (without it,
 #                     /tmp/cuteafd-graph-census-captures.jsonl in the container).
+#   ernie-startup-attribution  CUTEAFD_ERNIE_STARTUP_ATTRIBUTION=1 (ERNIE-only
+#                     phase-scoped native memory diagnostic, independently
+#                     opt-in; even census alone leaves it off).
 #   transport-timing  CUTEAFD_PROTOCOL_V2_TCP_TIMING=1 (expert exchange timing)
 #   expert-timing     CUTEAFD_EXPERT_TIMING=1 (Spark worker expert compute timing)
 #   expert-routes     CUTEAFD_EXPERT_ROUTES=1 (needs PROFILE_DIR): the coordinator logs every

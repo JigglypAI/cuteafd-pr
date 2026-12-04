@@ -77,8 +77,8 @@ pub(crate) struct TargetBackend<'e, 'w, 'a> {
     fit: &'e Fit,
     preweight: cuteafd_ffi::memory_ledger::Snapshot,
     slabs: RefCell<Option<crate::shared::prefix::cuda_copy::StagedChunks>>,
-    after_cache: RefCell<Option<super::super::attribution::PhaseSample>>,
-    initialized: crate::shared::inventory::InitializedDevices,
+    after_cache: RefCell<super::super::attribution::SelectorBaseline>,
+    diagnostics: super::super::attribution::StartupAttribution,
     library: &'a NativeLibrary,
     profile: RefCell<[f64; 2]>,
     graph_cycles: RefCell<Option<EventCycles<'a>>>,
@@ -108,8 +108,8 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
             fit,
             preweight: owners.preweight,
             slabs: RefCell::new(owners.slabs),
-            after_cache: RefCell::new(None),
-            initialized: owners.initialized,
+            after_cache: RefCell::default(),
+            diagnostics: owners.diagnostics,
             library,
             profile: RefCell::default(),
             graph_cycles: RefCell::new(None),
@@ -287,9 +287,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
         // and request setup since the cache phase. This mixed interval gives
         // raw landing/staging costs, not a new measured owner.
         if let Some(before) = self.after_cache.borrow_mut().take() {
-            use super::super::attribution::{self, Site};
-            let after = attribution::PhaseSample::capture(&self.initialized, &physical);
-            attribution::emit(Site::SelectorAndRequestSetup, &before, &after, true);
+            self.diagnostics.finish_selector(before, &physical);
         }
         // Verify the retained mapping against its allocation-time measurement
         // before attaching the rank-local graph budgets.
@@ -326,12 +324,12 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             args.prefix_partial == Toggle::Off,
             "ERNIE needs exact prefix frontiers"
         );
-        use super::super::attribution::{self, Site};
+        use super::super::attribution::Site;
         let family = self.target.borrow().prefix()?;
         let physical = self.target.borrow().ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>();
-        let (cache, after) = attribution::observe_capture(&self.initialized, &physical, Site::RetainedPrefix, ||
+        let (cache, after) = self.diagnostics.observe_capture(&physical, Site::RetainedPrefix, ||
             startup::serving_cache(self.library, &family, self.fit, args, concurrency, self.slabs.take()))?;
-        *self.after_cache.borrow_mut() = Some(after);
+        self.after_cache.borrow_mut().record(after)?;
         Ok((family, cache))
     }
     fn prepare(

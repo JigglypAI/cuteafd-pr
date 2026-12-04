@@ -2,13 +2,89 @@
 //! inputs or additional ledger rows. A raw CUDA delta can include driver
 //! state, other processes and asynchronous work; never turn its unexplained
 //! remainder into a named allocation or a reserve.
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use crate::shared::inventory::InitializedDevices;
 use cuteafd_ffi::memory_ledger::{self, Granularity, Snapshot, Space};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ffi::OsStr};
 
 type Owners = BTreeMap<&'static str, usize>;
+
+/// Explicit, per-startup diagnostic control. Default off: no phase ledger
+/// snapshots, native sampling or receipt construction/logging. Ordinary
+/// admission inventory and Ready receipts remain unconditional.
+pub(crate) struct StartupAttribution {
+    initialized: Option<InitializedDevices>,
+}
+
+impl StartupAttribution {
+    pub(super) fn from_env(initialized: InitializedDevices) -> Self {
+        Self::with_setting(initialized,
+            std::env::var_os("CUTEAFD_ERNIE_STARTUP_ATTRIBUTION").as_deref())
+    }
+
+    fn with_setting(initialized: InitializedDevices, setting: Option<&OsStr>) -> Self {
+        Self { initialized: (setting == Some(OsStr::new("1"))).then_some(initialized) }
+    }
+
+    pub(super) fn preweight(&self, inventory: &crate::shared::inventory::RuntimeInventory, ledger: &Snapshot) {
+        if self.initialized.is_some() {
+            preweight(inventory, ledger);
+        }
+    }
+
+    pub(super) fn observe<T>(&self, devices: &[i32], site: Site, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.observe_capture(devices, site, work).map(|(value, _)| value)
+    }
+
+    pub(super) fn observe_capture<T>(
+        &self, devices: &[i32], site: Site, work: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, Option<PhaseSample>)> {
+        let Some(initialized) = &self.initialized else {
+            return work().map(|value| (value, None));
+        };
+        observe_capture(initialized, devices, site, work).map(|(value, after)| (value, Some(after)))
+    }
+
+    /// Only a retained cache's one opt-in baseline can reach this final
+    /// selector sample. No extra snapshots on the ordinary startup path.
+    pub(super) fn finish_selector(&self, before: PhaseSample, devices: &[i32]) {
+        if let Some(initialized) = &self.initialized {
+            let after = PhaseSample::capture(initialized, devices);
+            emit(Site::SelectorAndRequestSetup, &before, &after, true);
+        }
+    }
+}
+
+/// Exactly one startup cache phase can produce the selector baseline. A
+/// repeated opt-in capture is an invalid witness, never a replacement of
+/// the original. If startup stops before selector readiness the receipt
+/// remains incomplete. Default off never installs a baseline.
+#[derive(Default)]
+pub(super) enum SelectorBaseline {
+    #[default]
+    Unseen,
+    Pending(PhaseSample),
+    Consumed,
+}
+
+impl SelectorBaseline {
+    pub(super) fn record(&mut self, sample: Option<PhaseSample>) -> Result<()> {
+        if let Some(sample) = sample {
+            ensure!(matches!(self, Self::Unseen), "ERNIE startup attribution cache baseline must be recorded once");
+            *self = Self::Pending(sample);
+        }
+        Ok(())
+    }
+
+    pub(super) fn take(&mut self) -> Option<PhaseSample> {
+        match std::mem::replace(self, Self::Consumed) {
+            Self::Pending(sample) => Some(sample),
+            _ => None,
+        }
+    }
+}
+
 
 /// A subphase is contained within an outer startup phase (not additive).
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -150,7 +226,7 @@ impl PhaseSample {
     /// Missing/wrong-device witnesses are unknown observations. The witness
     /// refuses to select or restore an ordinal outside successful PreWeight
     /// inventory; no drain, lazy allocation, or new context is authorized.
-    pub(super) fn capture(initialized: &InitializedDevices, devices: &[i32]) -> Self {
+    fn capture(initialized: &InitializedDevices, devices: &[i32]) -> Self {
         let ledger = memory_ledger::snapshot();
         let samples = devices.iter().map(|&id| (id, initialized.physical_sample(id)));
         Self::from_snapshot(&ledger, samples)
@@ -221,7 +297,7 @@ fn device_delta(before: &DeviceSample, after: &DeviceSample) -> DeviceDelta {
     }
 }
 
-pub(super) fn emit(site: Site, before: &PhaseSample, after: &PhaseSample, succeeded: bool) {
+fn emit(site: Site, before: &PhaseSample, after: &PhaseSample, succeeded: bool) {
     // Do not pair mismatched ranks or invent zeros for unavailable samples.
     let deltas: Vec<_> = after
         .ranks
@@ -250,7 +326,7 @@ pub(super) fn emit(site: Site, before: &PhaseSample, after: &PhaseSample, succee
 /// remain incomparable, not corrected by guesswork. Live witness must run
 /// without an external CUDA observer or logical cap. Module bytes use the
 /// existing measured window, not a second sample.
-pub(super) fn preweight(inventory: &crate::shared::inventory::RuntimeInventory, ledger: &Snapshot) {
+fn preweight(inventory: &crate::shared::inventory::RuntimeInventory, ledger: &Snapshot) {
     let samples = inventory.gpus.iter().map(|g| {
         (
             g.device,
@@ -265,16 +341,7 @@ pub(super) fn preweight(inventory: &crate::shared::inventory::RuntimeInventory, 
     }), "ERNIE startup physical attribution baseline");
 }
 
-pub(super) fn observe<T>(
-    initialized: &InitializedDevices,
-    devices: &[i32],
-    site: Site,
-    work: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    observe_capture(initialized, devices, site, work).map(|(value, _)| value)
-}
-
-pub(super) fn observe_capture<T>(
+fn observe_capture<T>(
     initialized: &InitializedDevices,
     devices: &[i32],
     site: Site,
@@ -457,6 +524,87 @@ mod tests {
         assert_eq!(fixture.memory_queries(&library)?, after);
         assert_eq!(library.cuda_get_device()?, 2);
         library.cuda_set_device(0)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_startup_attribution_default_off_and_explicit_opt_in() -> Result<()> {
+        use crate::shared::inventory::RuntimeInventory;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Output(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        fixture.configure_memory(&library, 3, 96 << 30)?;
+        library.cuda_set_device(3)?;
+
+        // Exercise the same per-startup setting parser without process-global
+        // environment mutation. Only exact "1" enables phase observation.
+        for setting in [None, Some(OsStr::new("0")), Some(OsStr::new("1"))] {
+            let (inventory, initialized) =
+                RuntimeInventory::measure_preweight_initialized(&library, &[3], |_| Ok(()))?;
+            let diagnostic = StartupAttribution::with_setting(initialized, setting);
+            let ledger = memory_ledger::snapshot(); // existing admission baseline
+            let before = fixture.memory_queries(&library)?;
+            let output = Output(Arc::new(Mutex::new(Vec::new())));
+            let writer = output.clone();
+            let subscriber = tracing_subscriber::fmt().with_ansi(false).without_time()
+                .with_writer(move || writer.clone()).finish();
+            let mut calls = 0;
+            let enabled = setting == Some(OsStr::new("1"));
+            tracing::subscriber::with_default(subscriber, || -> Result<()> {
+                diagnostic.preweight(&inventory, &ledger);
+                let (value, after) = diagnostic.observe_capture(&[3], Site::RetainedPrefix, || {
+                    calls += 1;
+                    Ok(17)
+                })?;
+                assert_eq!((value, calls), (17, 1));
+                assert_eq!(after.is_some(), enabled);
+                let mut baseline = SelectorBaseline::default();
+                if let Some(sample) = &after {
+                    assert!(sample.ranks[0].raw.is_some());
+                    baseline.record(Some(sample.clone()))?;
+                    assert!(baseline.record(Some(sample.clone())).is_err(), "duplicate cannot overwrite pending baseline");
+                    diagnostic.finish_selector(baseline.take().unwrap(), &[3]);
+                    assert!(baseline.take().is_none(), "selector consumes its baseline once");
+                    assert!(baseline.record(Some(sample.clone())).is_err(), "consumed baseline cannot be reused");
+                } else {
+                    baseline.record(None)?;
+                    assert!(baseline.take().is_none());
+                }
+                // The off route propagates the original work error as-is.
+                // Opt-in records only the before sample on a failed phase.
+                let error = diagnostic.observe(&[3], Site::SparkTransport, || -> Result<()> {
+                    calls += 1;
+                    anyhow::bail!("original phase error")
+                }).unwrap_err();
+                assert_eq!(error.to_string(), "original phase error");
+                assert_eq!(calls, 2);
+                Ok(())
+            })?;
+            let after = fixture.memory_queries(&library)?;
+            let log = String::from_utf8(output.0.lock().unwrap().clone())?;
+            if enabled {
+                assert!(after > before, "opt-in samples physical memory");
+                assert!(log.contains("ERNIE startup physical attribution baseline"));
+                assert!(log.contains("retained_prefix") && log.contains("selector_and_request_setup"));
+                assert!(log.contains("ERNIE startup physical attribution incomplete"));
+            } else {
+                assert_eq!(after, before, "default/off diagnostics must not query memory");
+                assert!(log.is_empty(), "default/off diagnostics must not emit receipts: {log}");
+            }
+            assert_eq!(library.cuda_get_device()?, 3);
+        }
         Ok(())
     }
 

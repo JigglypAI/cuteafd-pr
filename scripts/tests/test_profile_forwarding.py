@@ -2,13 +2,14 @@
 Spark worker in every family (run-family.sh) and on the V4.1 path (run.sh)."""
 import shutil
 import os
+import json
 import socket
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from test_run_family_dispatch import GLMF_TWO_LAYER, _family_launch_result
+from test_run_family_dispatch import GLMF_TWO_LAYER, _family_launch_result, _real_planner_keys
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = 'coordinator-test'
@@ -83,6 +84,37 @@ def test_census_carries_the_startup_memory_probe_and_nothing_else_does():
         assert out.returncode == 0, out.stderr
         assert 'CUTEAFD_STARTUP_MEMORY_PROBE' not in out.stdout
     assert _helper('', '', 'kiwi').stdout == '\n'
+
+
+def test_ernie_attribution_switch_is_independent_of_census():
+    for profile in ('', 'census', 'transport-timing'):
+        out = _helper(profile, '' if not profile else '/data/prof', 'raptor')
+        assert out.returncode == 0, out.stderr
+        assert 'CUTEAFD_ERNIE_STARTUP_ATTRIBUTION' not in out.stdout
+    out = _helper('ernie-startup-attribution', '', 'raptor')
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.splitlines() == [
+        '-e', 'CUTEAFD_ERNIE_STARTUP_ATTRIBUTION=1', '-e', 'CUTEAFD_PROFILE_HOST=raptor']
+    out, wrapper, docker = _wrapper('ernie-startup-attribution', '/data/prof', 'raptor', 'coordinator')
+    assert out.returncode == 0, out.stderr
+    assert wrapper == [] and docker == []
+
+
+@pytest.mark.parametrize('profile,enabled', [('', False), ('census', False), ('census,ernie-startup-attribution', True)])
+def test_ernie_attribution_profile_reaches_plan_and_server_only_when_explicit(tmp_path, profile, enabled):
+    cfg = json.loads((ROOT / 'rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json').read_text())
+    example = ROOT / 'examples/configs/ernie55-flash-exl3-k4-mc-max.config'
+    key = tmp_path / 'api-key'
+    key.write_text('fixture-key\n')
+    keys = _real_planner_keys(example.read_text()) + f'API_KEY_FILE={key}\n'
+    if profile:
+        keys += f'PROFILE={profile}\nPROFILE_DIR={tmp_path / "prof"}\n'
+    result = _family_launch_result(tmp_path, cfg, 'test/ernie', keys, root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if 'cuteafd plan' in line and '--deployment' in line)
+    serve = next(line for line in result.stderr.splitlines() if 'serve-ernie55f --snapshot' in line)
+    for command in (plan, serve):
+        assert ('CUTEAFD_ERNIE_STARTUP_ATTRIBUTION=1' in command) == enabled
 
 
 def test_family_launch_census_probe_reaches_coordinator_and_workers_only_when_asked(tmp_path):
