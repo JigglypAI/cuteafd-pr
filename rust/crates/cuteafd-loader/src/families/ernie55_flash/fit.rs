@@ -308,10 +308,7 @@ impl HostQuota {
     }
 
     pub(crate) fn payload(self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64) -> Result<u64> {
-        let bytes = self.bytes(geometry, context)?;
-        let chunk = geometry.chunk_bytes().min(bytes);
-        ensure!(chunk > 0, "empty ERNIE retained host quota");
-        Ok(bytes / chunk * chunk)
+        whole_chunk_payload(geometry, self.bytes(geometry, context)?)
     }
 
     pub(crate) fn mapping_bytes(self, geometry: cuteafd_core::prefix::HostCacheGeometry, context: u64) -> Result<u64> {
@@ -323,14 +320,21 @@ impl HostQuota {
     }
 }
 
+fn whole_chunk_payload(geometry: cuteafd_core::prefix::HostCacheGeometry, bytes: u64) -> Result<u64> {
+    let chunk = geometry.chunk_bytes().min(bytes);
+    ensure!(chunk > 0, "empty retained host quota");
+    Ok(bytes / chunk * chunk)
+}
+
 /// Offline plans use the portable mapping projection. During startup the solver
 /// discovers candidate shapes using measured costs or the last measured lower
 /// extent. Only the currently held extent can become the allocating fit.
 #[derive(Debug, Clone, Default)]
 pub struct HostMapping {
-    samples: std::collections::BTreeMap<u64, Vec<u64>>,
+    observations: Vec<(u64, Vec<u64>)>,
+    estimates: std::collections::BTreeMap<u64, Vec<u64>>,
     discover: bool,
-    live_payload: Option<u64>,
+    held: Option<usize>,
     pub(crate) host_capacity: Option<u64>,
 }
 
@@ -348,24 +352,36 @@ impl HostMapping {
 
     pub fn record(&mut self, payload: u64, ranks: Vec<u64>) -> Result<()> {
         ensure!(self.discover && payload > 0 && !ranks.is_empty(), "invalid staged host mapping sample");
-        // Samples for a released suffix can guide another candidate. Its physical
-        // allocation must still be staged again before the runtime can accept it.
-        for (_, upper) in self.samples.range_mut((std::ops::Bound::Excluded(payload), std::ops::Bound::Unbounded)) {
-            ensure!(upper.len() == ranks.len(), "missing host mapping rank");
-            for (forecast, &actual) in upper.iter_mut().zip(&ranks) { *forecast = (*forecast).max(actual); }
+        ensure!(self.observations.first().is_none_or(|(_, costs)| costs.len() == ranks.len()),
+            "missing host mapping rank");
+        // Only the candidate estimates are adjusted. Observations stay tied to
+        // their native allocation and accept no edits after recording.
+        for (&extent, estimate) in &mut self.estimates {
+            for (cost, &actual) in estimate.iter_mut().zip(&ranks) {
+                if extent < payload { *cost = (*cost).min(actual); }
+                if extent > payload { *cost = (*cost).max(actual); }
+            }
         }
-        if let Some((_, lower)) = self.samples.range(..payload).next_back() {
-            ensure!(lower.len() == ranks.len() && lower.iter().zip(&ranks).all(|(a, b)| a <= b),
-                "nonmonotonic device mapping while staging retained prefix slabs");
-        }
-        self.samples.insert(payload, ranks);
-        self.live_payload = Some(payload);
+        self.estimates.insert(payload, ranks.clone());
+        self.observations.push((payload, ranks));
         Ok(())
+    }
+
+    pub fn hold(&mut self, payload: u64) -> Result<()> {
+        let index = self.observations.iter().rposition(|(extent, _)| *extent == payload)
+            .context("held host mapping extent has no physical measurement")?;
+        self.held = Some(index);
+        Ok(())
+    }
+
+    fn measured(&self, payload: u64) -> Option<&Vec<u64>> {
+        self.held.and_then(|index| self.observations.get(index))
+            .filter(|(extent, _)| *extent == payload).map(|(_, costs)| costs)
     }
 
     fn bytes(&self, payload: u64, rank: usize, forecast: u64) -> Result<u64> {
         if !self.discover { return Ok(forecast); }
-        let Some((_, costs)) = self.samples.range(..=payload).next_back() else { return Ok(0); };
+        let Some((_, costs)) = self.estimates.range(..=payload).next_back() else { return Ok(0); };
         costs.get(rank).copied().context("missing host mapping rank")
     }
 }
@@ -783,7 +799,8 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         host_cache_enabled: opts.host_cache_bytes != Some(0) && opts.prefix_entries("ernie55_flash") > 0,
         host_quota: None,
         reserve: crate::placement::reserve::gpu_item("ernie55_flash"),
-        host_mapping: Default::default(), preweight: None,
+        host_mapping: Default::default(),
+        preweight: None,
         graph_reserve: vec![],
     };
     // Resolve state/host shape before selecting the graph census.
@@ -1352,11 +1369,11 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         let mapping = request.host_mapping_bytes(host_geometry, request.pool.context.served(pool_tokens), gpu)?;
         if mapping > 0 {
             let quota = request.host_quota.context("missing retained host quota")?;
-            let bytes = quota.bytes(host_geometry, request.pool.context.served(pool_tokens))?;
-            let chunk = host_geometry.chunk_bytes().min(bytes);
-            let measured = request.host_mapping.live_payload == Some(bytes / chunk * chunk);
-            let (source, basis) = if measured {
+            let extent = quota.payload(host_geometry, request.pool.context.served(pool_tokens))?;
+            let (source, basis) = if request.host_mapping.measured(extent).is_some() {
                 ("measured CUDA mapping of retained prefix slabs", Basis::Exact)
+            } else if request.host_mapping.discover {
+                ("candidate retained prefix mapping before final staging", Basis::Estimated)
             } else { ("SM120 Portable|Mapped retained-prefix slab chunks", Basis::Calibrated) };
             device.items.push(Item::new(Category::Runtime, "retained host mapping page tables", source, mapping, basis));
         }
@@ -1416,10 +1433,9 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     let served_context = request.pool.context.served(pool_tokens);
     let host_cache_bytes = request.host_quota.map(|quota| quota.bytes(host_geometry, served_context))
         .transpose()?.unwrap_or(0);
-    let measured_host_mapping = request.host_mapping.live_payload.filter(|&live| {
-        let chunk = host_geometry.chunk_bytes().min(host_cache_bytes);
-        chunk > 0 && live == host_cache_bytes / chunk * chunk
-    }).and_then(|payload| request.host_mapping.samples.get(&payload)).cloned();
+    let measured_host_mapping = if host_cache_bytes == 0 { None } else {
+        request.host_mapping.measured(whole_chunk_payload(host_geometry, host_cache_bytes)?).cloned()
+    };
     Ok(Fit { measured_host_mapping, graph_reserve: request.graph_reserve.clone(), host_cache_enabled: request.host_cache_enabled, host_cache_bytes, host_geometry, served_context, target_pinned,
         spark, spark_pinned, selector, programs, target_ranks, draft_ranks, deferred_ranks, transport, resident_experts, devices, physical_backings, pool_tokens, onboarded, notes })
 }
@@ -1513,7 +1529,15 @@ fn staged_host_mapping_resolves_rank_local_charge_at_the_selected_extent() -> Re
     }
     mapping.record(108 * CHUNK, vec![28 * TABLE, 28 * TABLE])?;
     assert_eq!(mapping.bytes(108 * CHUNK, 1, 27 * TABLE)?, 28 * TABLE);
-    assert_eq!(mapping.live_payload, Some(108 * CHUNK));
+    assert!(mapping.measured(108 * CHUNK).is_none());
+    mapping.hold(108 * CHUNK)?;
+    assert_eq!(mapping.measured(108 * CHUNK), Some(&vec![28 * TABLE, 28 * TABLE]));
+    assert_eq!(mapping.bytes(129 * CHUNK, 1, 0)?, 33 * TABLE);
+    assert!(mapping.hold(129 * CHUNK).is_err());
+    assert!(mapping.measured(129 * CHUNK).is_none());
+    let recorded = mapping.observations.clone();
+    assert!(mapping.record(109 * CHUNK, vec![0]).is_err());
+    assert_eq!(mapping.observations, recorded);
     assert_eq!(mapping.bytes(128 * CHUNK, 1, 32 * TABLE)?, 33 * TABLE);
     mapping.record(CHUNK, vec![0, TABLE])?;
     assert_eq!(mapping.bytes(CHUNK, 0, CHUNK / 512)?, 0);
@@ -1550,7 +1574,8 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
-        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], host_mapping: Default::default(), preweight: None, graph_reserve: vec![],
+        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], host_mapping: Default::default(),
+        preweight: None, graph_reserve: vec![],
     };
     let max = FitRequest { gpu_bytes: vec![100 << 30; 2], spark_bytes: vec![], draft_tp2: true, ..min.clone() };
     let one = TargetCacheGeometry::budget_mark_bytes(&cfg, 1, true, KvFormats::DEFAULT);
@@ -1583,7 +1608,8 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, state_slots: 16, device_sampling: None,
-        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], host_mapping: Default::default(), preweight: None, graph_reserve: vec![],
+        prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], host_mapping: Default::default(),
+        preweight: None, graph_reserve: vec![],
     };
     let opts = EagerServing { concurrency: 16, prefix_entries: 20, prefix_mark_budget: 2 << 30,
         explicit_mark_slots: None, host_cache_enabled: false, decode_graphs: false, device_sampling: true };

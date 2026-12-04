@@ -54,6 +54,8 @@ impl StagedChunks {
         Ok(costs)
     }
 
+    /// These samples decide physical placement. A missing ordinal or rising
+    /// free count cannot establish the slab's cost, so admission must stop.
     fn mapping_bytes(&self) -> Result<Vec<u64>> {
         self.before.iter().map(|&(id, before)| {
             let now = Device { library: &self.library, id }.run(|| self.library.cuda_physical_memory_info())?.0;
@@ -95,6 +97,9 @@ impl CudaCopyEngine<'_> {
         ensure!(staged.mapping.is_some() && self.chunks.is_empty() && self.mapping.is_none()
             && self.staged.is_none() && std::ptr::eq(self.library, staged.library.as_ref()),
             "prefix slab adoption requires a fresh copy engine on the allocating library");
+        let registered = self.streams.iter().map(|rank| rank[0].device.id).collect::<std::collections::BTreeSet<_>>();
+        let sampled = staged.before.iter().map(|(device, _)| *device).collect::<std::collections::BTreeSet<_>>();
+        ensure!(sampled == registered, "staged host mapping and cache devices differ");
         self.staged = Some(staged);
         Ok(())
     }

@@ -68,6 +68,7 @@ fn admitting_fit(
             if extent == payload { costs.clone_from(&sample); }
             request.host_mapping.record(extent, sample)?;
         }
+        request.host_mapping.hold(staged.bytes())?;
         ensure!(inspected.insert((payload, costs.clone())), "prefix mapping costs did not converge for {payload} staged bytes");
         selected = solve(request)?;
     }
@@ -630,7 +631,7 @@ fn ernie_publication_precedes_allocation_and_reuses_shared_ready_and_first() {
     let admission = source.split_once("fn admitting_fit(").unwrap().1.split_once("fn artifact_hash(").unwrap().0;
     let mut steps = admission;
     for step in ["fit::solve(", "HostMapping::for_staging()", "let mut selected = solve(request)?",
-        "staged.fill(", "request.host_mapping.record(", "selected = solve(request)?"] {
+        "staged.fill(", "request.host_mapping.record(", "request.host_mapping.hold(staged.bytes())?", "selected = solve(request)?"] {
         steps = steps.split_once(step).unwrap_or_else(|| panic!("missing or out-of-order mapping admission step {step}")).1;
     }
     assert!(admission.contains("selected.measured_host_mapping.as_ref() == Some(&costs)"));
@@ -764,7 +765,8 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
             prefix_mark_slots: 0, host_cache_enabled: false, host_quota: if host == "0" { None } else {
                 Some(fit::HostQuota { explicit: (host == "4GiB").then_some(4 << 30),
                     host_total: if host == "auto" { 256 << 30 } else { 0 }, concurrency: 8 })
-            }, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), host_mapping: Default::default(), preweight: None, graph_reserve: vec![] };
+            }, reserve: cuteafd_loader::placement::reserve::gpu_item("ernie55_flash"), host_mapping: Default::default(),
+                preweight: None, graph_reserve: vec![] };
         let mut wider = raw.clone();
         wider.spark_bytes = vec![115 << 30; 9];
         assert!(prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, wider, 8, &mut prefix.clone(), SelectPlacement::Device, false).is_err());
