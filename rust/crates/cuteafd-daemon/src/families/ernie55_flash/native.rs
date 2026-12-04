@@ -273,23 +273,24 @@ pub(super) fn require_target_route() -> Result<()> {
 }
 
 impl<'a> TargetHead<'a> {
-    pub fn new(device: Device<'a>, tp: usize, capacity: usize) -> Result<Self> {
+    pub fn new(device: Device<'a>, tp: usize, capacity: usize,
+        initialized: &crate::shared::inventory::InitializedDevices) -> Result<Self> {
         require_target_route()?;
         ensure!(matches!(tp, 1 | 2) && capacity > 0, "ERNIE head geometry");
         let workspace = Allocation::new(device, VOCABULARY_HEAD_WORKSPACE, Tag::workspace("ernie55_flash/head"))?;
         // The target must use the same fixed reduction at M1 and every verify width.
-        Self::from_workspace(device, tp, capacity, workspace, HeadRoute::Tensor)
+        Self::from_workspace(device, tp, capacity, workspace, HeadRoute::Tensor, initialized)
     }
 
     /// The proposal head is not a target verifier; preserve its existing
     /// pedantic GEMM route and packed drafter workspace.
     pub(super) fn from_draft_workspace(device: Device<'a>, tp: usize, capacity: usize,
-        workspace: Allocation<'a>) -> Result<Self> {
-        Self::from_workspace(device, tp, capacity, workspace, HeadRoute::Exact)
+        workspace: Allocation<'a>, initialized: &crate::shared::inventory::InitializedDevices) -> Result<Self> {
+        Self::from_workspace(device, tp, capacity, workspace, HeadRoute::Exact, initialized)
     }
 
     fn from_workspace(device: Device<'a>, tp: usize, capacity: usize, workspace: Allocation<'a>,
-        route: HeadRoute) -> Result<Self> {
+        route: HeadRoute, initialized: &crate::shared::inventory::InitializedDevices) -> Result<Self> {
         ensure!(matches!(tp, 1 | 2) && capacity > 0 && workspace.buffer.device_id == device.id
             && workspace.buffer.bytes == VOCABULARY_HEAD_WORKSPACE, "ERNIE vocabulary owner differs from admission");
         let vocab = 201216 / tp;
@@ -299,7 +300,7 @@ impl<'a> TargetHead<'a> {
         };
         // The explicit workspace was already allocated; this narrower nested
         // window observes opaque native/BLAS initialization without charging it.
-        let head = super::attribution::observe(device.library, &[device.id], site, || device.run(|| {
+        let head = super::attribution::observe(initialized, &[device.id], site, || device.run(|| {
             // SAFETY: the workspace is retained behind the head and on its device.
             unsafe { device.library.vocabulary_head_rows(workspace.buffer.ptr, 4096,
                 u32::try_from(capacity)?, vocab as u32, route.native_mode()) }

@@ -3,10 +3,8 @@
 //! state, other processes and asynchronous work; never turn its unexplained
 //! remainder into a named allocation or a reserve.
 use anyhow::Result;
-use cuteafd_ffi::{
-    NativeLibrary,
-    memory_ledger::{self, Granularity, Snapshot, Space},
-};
+use crate::shared::inventory::InitializedDevices;
+use cuteafd_ffi::memory_ledger::{self, Granularity, Snapshot, Space};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -66,8 +64,7 @@ struct Tails {
 fn tails(g: Granularity) -> Option<Tails> {
     // Match the ledger's shared small backing (one rounding per device, not
     // one per small request). These are ledger-derived, not measured deltas.
-    let page = 2 << 20;
-    let pooled_small = (page - g.small_bytes % page) % page;
+    let pooled_small = g.pooled_small_tail();
     Some(Tails {
         independent: g.tail.checked_sub(pooled_small)?,
         pooled_small,
@@ -150,18 +147,12 @@ impl PhaseSample {
         }
     }
 
-    /// Call only on already-initialized coordinator devices, never probing a
-    /// new context. Do not drain a stream or force lazy allocations.
-    pub(super) fn capture(library: &NativeLibrary, devices: &[i32]) -> Self {
+    /// Missing/wrong-device witnesses are unknown observations. The witness
+    /// refuses to select or restore an ordinal outside successful PreWeight
+    /// inventory; no drain, lazy allocation, or new context is authorized.
+    pub(super) fn capture(initialized: &InitializedDevices, devices: &[i32]) -> Self {
         let ledger = memory_ledger::snapshot();
-        let query = library.physical_memory_query();
-        let samples = devices.iter().map(|&id| {
-            let sample = match &query {
-                Ok(query) => query.sample(id),
-                Err(error) => Err(anyhow::anyhow!("physical reader unavailable: {error}")),
-            };
-            (id, sample)
-        });
+        let samples = devices.iter().map(|&id| (id, initialized.physical_sample(id)));
         Self::from_snapshot(&ledger, samples)
     }
 }
@@ -275,27 +266,27 @@ pub(super) fn preweight(inventory: &crate::shared::inventory::RuntimeInventory, 
 }
 
 pub(super) fn observe<T>(
-    library: &NativeLibrary,
+    initialized: &InitializedDevices,
     devices: &[i32],
     site: Site,
     work: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    observe_capture(library, devices, site, work).map(|(value, _)| value)
+    observe_capture(initialized, devices, site, work).map(|(value, _)| value)
 }
 
 pub(super) fn observe_capture<T>(
-    library: &NativeLibrary,
+    initialized: &InitializedDevices,
     devices: &[i32],
     site: Site,
     work: impl FnOnce() -> Result<T>,
 ) -> Result<(T, PhaseSample)> {
-    let before = PhaseSample::capture(library, devices);
+    let before = PhaseSample::capture(initialized, devices);
     let result = work();
     // After an allocation error CUDA may no longer be live. Preserve the
     // original Err without sampling/creating a context during unwind.
     match result {
         Ok(value) => {
-            let after = PhaseSample::capture(library, devices);
+            let after = PhaseSample::capture(initialized, devices);
             emit(site, &before, &after, true);
             Ok((value, after))
         }
@@ -425,6 +416,48 @@ mod tests {
             delta.unknown_untracked_delta.unwrap() - 69_206_016,
             4_194_304
         );
+    }
+
+    #[test]
+    fn ernie_attribution_witness_never_queries_unmeasured_device_or_restore() -> Result<()> {
+        use crate::shared::inventory::RuntimeInventory;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use std::sync::Arc;
+
+        // CPU-only private native ABI fixture, not a hardware memory reference.
+        let fixture = Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        for device in [0, 1, 2] {
+            fixture.configure_memory(&library, device, 96 << 30)?;
+        }
+        library.cuda_set_device(0)?;
+        let (inventory, initialized) =
+            RuntimeInventory::measure_preweight_initialized(&library, &[0, 1], |_| Ok(()))?;
+        assert_eq!(inventory.gpus.iter().map(|s| s.device).collect::<Vec<_>>(), [0, 1]);
+        let before = fixture.memory_queries(&library)?;
+        assert!(PhaseSample::capture(&initialized, &[1]).ranks[0].raw.is_some());
+        assert_eq!(library.cuda_get_device()?, 0);
+        let after = fixture.memory_queries(&library)?;
+        assert!(after > before);
+
+        // A configured but unmeasured destination is not an initialized
+        // witness. The error is reported as unknown, before any native query.
+        let denied = PhaseSample::capture(&initialized, &[2]);
+        assert!(denied.ranks[0].raw.is_none());
+        assert!(denied.ranks[0].query_error.as_ref().unwrap().contains("no successful preweight"));
+        assert_eq!(fixture.memory_queries(&library)?, after);
+        assert_eq!(library.cuda_get_device()?, 0);
+
+        // Likewise never switch away and attempt restoring an unwitnessed
+        // current device. Explicitly change only this hermetic fixture here.
+        library.cuda_set_device(2)?;
+        let denied = PhaseSample::capture(&initialized, &[0]);
+        assert!(denied.ranks[0].raw.is_none());
+        assert!(denied.ranks[0].query_error.as_ref().unwrap().contains("cannot restore device 2"));
+        assert_eq!(fixture.memory_queries(&library)?, after);
+        assert_eq!(library.cuda_get_device()?, 2);
+        library.cuda_set_device(0)?;
+        Ok(())
     }
 
     #[test]

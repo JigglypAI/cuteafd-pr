@@ -78,6 +78,7 @@ pub(crate) struct TargetBackend<'e, 'w, 'a> {
     preweight: cuteafd_ffi::memory_ledger::Snapshot,
     slabs: RefCell<Option<crate::shared::prefix::cuda_copy::StagedChunks>>,
     after_cache: RefCell<Option<super::super::attribution::PhaseSample>>,
+    initialized: crate::shared::inventory::InitializedDevices,
     library: &'a NativeLibrary,
     profile: RefCell<[f64; 2]>,
     graph_cycles: RefCell<Option<EventCycles<'a>>>,
@@ -108,6 +109,7 @@ impl<'e, 'w, 'a> TargetBackend<'e, 'w, 'a> {
             preweight: owners.preweight,
             slabs: RefCell::new(owners.slabs),
             after_cache: RefCell::new(None),
+            initialized: owners.initialized,
             library,
             profile: RefCell::default(),
             graph_cycles: RefCell::new(None),
@@ -286,7 +288,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
         // raw landing/staging costs, not a new measured owner.
         if let Some(before) = self.after_cache.borrow_mut().take() {
             use super::super::attribution::{self, Site};
-            let after = attribution::PhaseSample::capture(self.library, &physical);
+            let after = attribution::PhaseSample::capture(&self.initialized, &physical);
             attribution::emit(Site::SelectorAndRequestSetup, &before, &after, true);
         }
         // Verify the retained mapping against its allocation-time measurement
@@ -327,7 +329,7 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
         use super::super::attribution::{self, Site};
         let family = self.target.borrow().prefix()?;
         let physical = self.target.borrow().ranks().iter().map(|r| r.stream.device.id).collect::<Vec<_>>();
-        let (cache, after) = attribution::observe_capture(self.library, &physical, Site::RetainedPrefix, ||
+        let (cache, after) = attribution::observe_capture(&self.initialized, &physical, Site::RetainedPrefix, ||
             startup::serving_cache(self.library, &family, self.fit, args, concurrency, self.slabs.take()))?;
         *self.after_cache.borrow_mut() = Some(after);
         Ok((family, cache))

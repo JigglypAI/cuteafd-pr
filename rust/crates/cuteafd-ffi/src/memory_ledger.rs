@@ -637,6 +637,15 @@ pub struct Granularity {
 const GRANULARITY_PAGE: usize = 2 << 20;
 const GRANULARITY_SMALL: usize = 1 << 20;
 
+impl Granularity {
+    /// The shared small-request group's single rounding to the ledger's
+    /// device granule. Exposed so diagnostics split the already counted tail
+    /// without independently inventing a page size or a per-request charge.
+    pub fn pooled_small_tail(self) -> usize {
+        round_to_granule(self.small_bytes) - self.small_bytes
+    }
+}
+
 fn round_to_granule(bytes: usize) -> usize {
     bytes.div_ceil(GRANULARITY_PAGE) * GRANULARITY_PAGE
 }
@@ -737,7 +746,7 @@ pub fn snapshot() -> Snapshot {
         }
     }
     for entry in granularity.values_mut() {
-        entry.tail += round_to_granule(entry.small_bytes) - entry.small_bytes;
+        entry.tail += entry.pooled_small_tail();
     }
     Snapshot {
         rows: state.totals.iter().map(|(&key, &(bytes, allocations))| Row { key, bytes, allocations }).collect(),

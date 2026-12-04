@@ -2,7 +2,7 @@
 //! the exact fit. The caller's session borrows it while every owner is alive.
 use super::{PairExecutor, RankExecutor, RankWeights};
 use crate::families::ernie55_flash::{attribution::{self, Site}, experts};
-use crate::shared::{inventory::{InventoryPhase, RuntimeInventory},
+use crate::shared::{inventory::{InitializedDevices, InventoryPhase, RuntimeInventory},
     memory::device::Device};
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::NativeLibrary;
@@ -25,6 +25,7 @@ use crate::shared::prefix::cuda_copy::StagedChunks;
 pub(crate) struct StartupOwners {
     pub preweight: cuteafd_ffi::memory_ledger::Snapshot,
     pub slabs: Option<StagedChunks>,
+    pub initialized: InitializedDevices,
 }
 
 /// Every candidate comes from the shared solver. Only the prefix backings are
@@ -177,7 +178,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     ];
     let mut target_modules: [Option<experts::PreloadedExpertModules<'_>>; 2] = [None, None];
     let mut draft_modules: [Option<experts::PreloadedExpertModules<'_>>; 2] = [None, None];
-    let measured = RuntimeInventory::measure(&library, &[devices[0].id, devices[1].id], InventoryPhase::PreWeight, |id| {
+    let (measured, initialized) = RuntimeInventory::measure_preweight_initialized(&library, &[devices[0].id, devices[1].id], |id| {
         let rank = usize::from(id == devices[1].id);
         let (loaded, skipped) = programs[rank].load_matching(|name| active.ranks[rank].names.iter().any(|n| n == name))?;
         ensure!(loaded == active.ranks[rank].names.len() && skipped == 0, "ERNIE active rank {rank} preload inventory differs");
@@ -195,7 +196,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     let mut request = measured_request(request, &measured)?;
     // The live prefix map is already measured per pin/free by StagedChunks.
     // This outer window observes the entire admission, never adds a charge.
-    let (solved, slabs) = attribution::observe(&library, &devices.map(|device| device.id), Site::RetainedSlabAdmission, ||
+    let (solved, slabs) = attribution::observe(&initialized, &devices.map(|device| device.id), Site::RetainedSlabAdmission, ||
         admitting_fit(&cfg, input, &inventory, &mut request, program_manifest, &library, &devices.map(|device| device.id), prefix))?;
     ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
     if request.device_sampling.is_some() {
@@ -221,45 +222,45 @@ pub(crate) unsafe fn with_resident_pair<T>(
     // Rank zero is the only local Spark client. Do not open any transport
     // when auto chooses an entirely resident target.
     let physical = devices.map(|d| d.id);
-    let remote = attribution::observe(&library, &physical, Site::SparkTransport, ||
+    let remote = attribution::observe(&initialized, &physical, Site::SparkTransport, ||
         solved.spark.as_ref().map(|spark| -> Result<_> {
             let link = experts::open(&library, devices[0].id, peers, input, &solved)?;
             super::pair_remote::PairRemote::new(link, spark.working.spark_layers.clone())
         }).transpose())?;
     let weights = [
-        attribution::observe(&library, &physical, Site::TargetWeights { rank: 0 }, ||
+        attribution::observe(&initialized, &physical, Site::TargetWeights { rank: 0 }, ||
             RankWeights::load(devices[0], &programs[0], checkpoint, &cfg, 0, 2, rows, left.context, left.static_weights, request.attention))?,
-        attribution::observe(&library, &physical, Site::TargetWeights { rank: 1 }, ||
+        attribution::observe(&initialized, &physical, Site::TargetWeights { rank: 1 }, ||
             RankWeights::load(devices[1], &programs[1], checkpoint, &cfg, 1, 2, rows, right.context, right.static_weights, request.attention))?,
     ];
     let mut ranks = [
-        attribution::observe(&library, &physical, Site::TargetExecution { rank: 0 }, ||
-            RankExecutor::new(&weights[0], &programs[0], &cfg, left.cache, head_rows, left.workspace))?,
-        attribution::observe(&library, &physical, Site::TargetExecution { rank: 1 }, ||
-            RankExecutor::new(&weights[1], &programs[1], &cfg, right.cache, head_rows, right.workspace))?,
+        attribution::observe(&initialized, &physical, Site::TargetExecution { rank: 0 }, ||
+            RankExecutor::new(&weights[0], &programs[0], &cfg, left.cache, head_rows, left.workspace, &initialized))?,
+        attribution::observe(&initialized, &physical, Site::TargetExecution { rank: 1 }, ||
+            RankExecutor::new(&weights[1], &programs[1], &cfg, right.cache, head_rows, right.workspace, &initialized))?,
     ];
     if request.drafter {
         ensure!(solved.draft_ranks.len() == request.draft_world() && solved.deferred_ranks.len() == 2,
             "ERNIE pair draft and deferred target ownership");
         for (i, rank) in ranks.iter_mut().enumerate() {
-            attribution::observe(&library, &physical, Site::DraftExecution { rank: i }, || {
+            attribution::observe(&initialized, &physical, Site::DraftExecution { rank: i }, || {
                 rank.deferred = Some(std::cell::RefCell::new(super::super::deferred::DeferredHca::new(
                     rank.stream.clone(), i, rank.cfg, &solved.deferred_ranks[i])?));
                 if let Some(admitted) = solved.draft_ranks.get(i) {
                     rank.draft = Some(super::dspark::DraftLane::load(rank, &programs[i], input,
                         draft_package.as_ref().context("missing ERNIE draft package")?, admitted,
-                        draft_modules[i].take().context("missing measured ERNIE draft modules")?)?);
+                        draft_modules[i].take().context("missing measured ERNIE draft modules")?, &initialized)?);
                     rank.configure_draft_graphs()?;
                 }
                 Ok(())
             })?;
         }
     }
-    let lanes = attribution::observe(&library, &physical, Site::ResidentExperts, ||
+    let lanes = attribution::observe(&initialized, &physical, Site::ResidentExperts, ||
         expert_modules.map(|modules| modules.load()).transpose())?;
-    let mut pair = attribution::observe(&library, &physical, Site::PairPeerExchange, ||
+    let mut pair = attribution::observe(&initialized, &physical, Site::PairPeerExchange, ||
         PairExecutor::new(ranks, lanes, remote, head_rows, transport))?;
-    session(&mut pair, &solved, StartupOwners { preweight, slabs })
+    session(&mut pair, &solved, StartupOwners { preweight, slabs, initialized })
 }
 
 /// Compare the shared scheduler's selector with the allocating fit before it
@@ -578,7 +579,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     let package = exl3_rank_package(catalog, Some(program_manifest), 1)?;
     let mut target_modules = None;
     let mut draft_modules = None;
-    let measured = RuntimeInventory::measure(&library, &[gpu], InventoryPhase::PreWeight, |_| {
+    let (measured, initialized) = RuntimeInventory::measure_preweight_initialized(&library, &[gpu], |_| {
         let (loaded, skipped) = programs.load_matching(|name| active.ranks[0].names.iter().any(|n| n == name))?;
         ensure!(loaded == active.ranks[0].names.len() && skipped == 0, "ERNIE active preload inventory differs");
         // Auto onboarding needs the local producer's code before the solver can
@@ -597,7 +598,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     let mut request = measured_request(request, &measured)?;
     // The live prefix map is already measured per pin/free by StagedChunks.
     // This outer window observes the entire admission, never adds a charge.
-    let (solved, slabs) = attribution::observe(&library, &[gpu], Site::RetainedSlabAdmission, ||
+    let (solved, slabs) = attribution::observe(&initialized, &[gpu], Site::RetainedSlabAdmission, ||
         admitting_fit(&cfg, input, &inventory, &mut request, program_manifest, &library, &[gpu], Some(prefix)))?;
     ensure!(solved.programs == active.ranks, "ERNIE rank program admission differs from measured preload");
     if request.device_sampling.is_some() {
@@ -605,24 +606,24 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     }
     let [target] = solved.target_ranks.as_slice() else { anyhow::bail!("ERNIE Spark target rank count") };
     let remote = &solved.spark.as_ref().context("ERNIE fit requires remote experts")?.working.spark_layers;
-    let link = attribution::observe(&library, &[gpu], Site::SparkTransport, ||
+    let link = attribution::observe(&initialized, &[gpu], Site::SparkTransport, ||
         experts::open(&library, gpu, peers, input, &solved))?;
-    let weights = attribution::observe(&library, &[gpu], Site::TargetWeights { rank: 0 }, ||
+    let weights = attribution::observe(&initialized, &[gpu], Site::TargetWeights { rank: 0 }, ||
         RankWeights::load(device, &programs, checkpoint, &cfg, 0, 1, request.stage_rows,
             target.context, target.static_weights, request.attention))?;
-    let mut rank = attribution::observe(&library, &[gpu], Site::TargetExecution { rank: 0 }, ||
-        RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace))?;
+    let mut rank = attribution::observe(&initialized, &[gpu], Site::TargetExecution { rank: 0 }, ||
+        RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace, &initialized))?;
     if request.drafter {
         let [admitted] = solved.draft_ranks.as_slice() else { anyhow::bail!("ERNIE Spark draft rank count") };
         let [deferred] = solved.deferred_ranks.as_slice() else { anyhow::bail!("ERNIE Spark deferred rank count") };
-        attribution::observe(&library, &[gpu], Site::DraftExecution { rank: 0 }, || {
+        attribution::observe(&initialized, &[gpu], Site::DraftExecution { rank: 0 }, || {
             rank.deferred = Some(std::cell::RefCell::new(super::super::deferred::DeferredHca::new(
                 rank.stream.clone(), 0, rank.cfg, deferred)?));
-            rank.draft = Some(super::dspark::DraftLane::load(&rank, &programs, input, &package, admitted, draft_modules.context("missing measured ERNIE Spark draft modules")?)?);
+            rank.draft = Some(super::dspark::DraftLane::load(&rank, &programs, input, &package, admitted, draft_modules.context("missing measured ERNIE Spark draft modules")?, &initialized)?);
             rank.configure_draft_graphs()
         })?;
     }
-    let local = attribution::observe(&library, &[gpu], Site::ResidentExperts, || {
+    let local = attribution::observe(&initialized, &[gpu], Site::ResidentExperts, || {
         Ok(match solved.resident_experts.as_slice() {
             [] => None,
             [owner] => {
@@ -631,9 +632,9 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
             _ => anyhow::bail!("ERNIE Spark target resident expert count"),
         })
     })?;
-    let mut executor = attribution::observe(&library, &[gpu], Site::SparkExecutor, ||
+    let mut executor = attribution::observe(&initialized, &[gpu], Site::SparkExecutor, ||
         super::spark::SparkExecutor::new(rank, local, link, remote))?;
-    let result = session(&mut executor, &solved, StartupOwners { preweight, slabs });
+    let result = session(&mut executor, &solved, StartupOwners { preweight, slabs, initialized });
     drop(executor);
     drop(target_modules);
     result
@@ -646,7 +647,7 @@ fn ernie_publication_precedes_allocation_and_reuses_shared_ready_and_first() {
         ("pub(crate) unsafe fn with_spark_target<", "#[test]")] {
         let body = source.split_once(name).unwrap().1.split_once(next).unwrap().0;
         let publish = body.find("publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), &library, program_manifest)").unwrap();
-        assert!(body.find("RuntimeInventory::measure(").unwrap() < publish);
+        assert!(body.find("RuntimeInventory::measure_preweight_initialized(").unwrap() < publish);
         let measure = body.find("measured_request(request, &measured)").unwrap();
         let admission = body.find("admitting_fit(&cfg, input, &inventory").unwrap();
         assert!(measure < admission && admission < publish);
@@ -720,12 +721,12 @@ fn ernie55_flash_measures_native_preload_before_admitting_workers() {
     let startup = include_str!("startup.rs").split_once("pub(crate) unsafe fn with_spark_target<").unwrap().1
         .split_once("#[test]").unwrap().0;
     let mut next = startup;
-    for stage in ["NativeLibrary::load_for_experts", "Device { id: gpu", "RuntimeInventory::measure",
-        "&[gpu], InventoryPhase::PreWeight", "programs.load_matching(", "preload_local_modules",
+    for stage in ["NativeLibrary::load_for_experts", "Device { id: gpu", "RuntimeInventory::measure_preweight_initialized",
+        "&[gpu], |_|", "programs.load_matching(", "preload_local_modules",
         "measured_request(request, &measured)", "admitting_fit(&cfg, input, &inventory", "experts::open(", "RankWeights::load("] {
         next = next.split_once(stage).unwrap_or_else(|| panic!("missing or out-of-order Spark startup step {stage}")).1;
     }
-    assert_eq!(startup.matches("RuntimeInventory::measure").count(), 1);
+    assert_eq!(startup.matches("RuntimeInventory::measure_preweight_initialized").count(), 1);
     assert_eq!(startup.matches("measured_request(request, &measured)").count(), 1);
     let inventory = include_str!("../../../shared/inventory.rs");
     assert!(inventory.contains("if phase == InventoryPhase::PreWeight { preload_native_modules(library)?; }"));

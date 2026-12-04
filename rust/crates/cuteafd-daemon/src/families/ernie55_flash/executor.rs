@@ -193,6 +193,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         geometry: TargetCacheGeometry,
         head_rows: usize,
         admitted: WorkspaceAdmission,
+        initialized: &crate::shared::inventory::InitializedDevices,
     ) -> Result<Self> {
         let RankWeights {
             projections,
@@ -262,7 +263,7 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
             head_rows,
         )?;
         let phases = TargetPhases::new(device, native, forward.mla_native(), &stream)?;
-        let head = device.own(|| TargetHead::new(device, ranks, head_rows))?;
+        let head = device.own(|| TargetHead::new(device, ranks, head_rows, initialized))?;
         let cache = Rc::new(CacheRank::new(vec![stream.clone()], geometry, rows)?);
         let linear_thresholds = projections.decode_route_thresholds(head_rows)?;
         let buckets = super::graphs::validate_target_buckets(

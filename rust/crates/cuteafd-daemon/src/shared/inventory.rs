@@ -2,9 +2,10 @@
 //! The runtime side of `cuteafd_loader::placement::inventory`: coordinator
 //! admission uses pre-weight samples ([`RuntimeInventory::baselines`]); loaded
 //! workers report their own architecture and retained memory after loading.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader::placement::{Baseline, RuntimeSample};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InventoryPhase {
@@ -33,7 +34,45 @@ pub(crate) struct RuntimeInventory {
     pub gpus: Vec<RuntimeSample>,
 }
 
+/// Successful preweight inventory is the only constructor of this witness.
+/// Keep the same native library alive and permit raw diagnostic queries only
+/// to ordinals it initialized. The startup owner must not reset those contexts
+/// between inventory and sampling (none of the diagnostic APIs creates one).
+pub(crate) struct InitializedDevices {
+    library: Arc<NativeLibrary>,
+    devices: Vec<i32>,
+}
+
+impl InitializedDevices {
+    /// Never select an unwitnessed destination or restore an unwitnessed
+    /// current device. A missing/failed sample remains a diagnostic error,
+    /// not permission to activate extra CUDA contexts.
+    pub(crate) fn physical_sample(&self, device: i32) -> Result<(usize, usize)> {
+        ensure!(self.devices.contains(&device),
+            "device {device} has no successful preweight inventory witness");
+        let current = self.library.cuda_get_device()?;
+        ensure!(self.devices.contains(&current),
+            "cannot restore device {current}: no successful preweight inventory witness");
+        self.library.physical_memory_query()?.sample(device)
+    }
+}
+
 impl RuntimeInventory {
+    /// Opt-in witness for passive diagnostics on precisely this library's
+    /// initialized coordinator devices. Only return it after the entire
+    /// existing PreWeight module load and sample succeed.
+    pub(crate) fn measure_preweight_initialized(
+        library: &Arc<NativeLibrary>, devices: &[i32],
+        load_modules: impl FnMut(i32) -> Result<()>,
+    ) -> Result<(Self, InitializedDevices)> {
+        let inventory = Self::measure(library, devices, InventoryPhase::PreWeight, load_modules)?;
+        let initialized = InitializedDevices {
+            library: library.clone(),
+            devices: inventory.gpus.iter().map(|sample| sample.device).collect(),
+        };
+        Ok((inventory, initialized))
+    }
+
     /// Samples `devices` (lead first), restoring the calling thread's device.
     /// Pre-weight callbacks load program modules between samples; post-load
     /// callbacks only synchronize/sample retained owners and do not attribute

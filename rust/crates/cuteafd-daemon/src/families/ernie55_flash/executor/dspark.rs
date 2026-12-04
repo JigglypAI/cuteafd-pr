@@ -15,7 +15,8 @@ pub(super) struct DraftLane<'a> {
 }
 impl<'a> DraftLane<'a> {
     pub fn load(target: &RankExecutor<'_, 'a>, programs: &'a Programs<'a>, input: &PlanInput,
-        package: &Path, admitted: &DraftRank, modules: super::super::experts::PreloadedExpertModules<'a>) -> Result<Self> {
+        package: &Path, admitted: &DraftRank, modules: super::super::experts::PreloadedExpertModules<'a>,
+        initialized: &crate::shared::inventory::InitializedDevices) -> Result<Self> {
         ensure!((admitted.ranks == target.ranks && !admitted.whole_outer) ||
             (target.ranks == 2 && target.rank == 0 && admitted.ranks == 1 && admitted.whole_outer),
             "ERNIE draft ownership differs from target placement");
@@ -23,7 +24,7 @@ impl<'a> DraftLane<'a> {
         let stream = target.stream.clone();
         let context = DraftContext::new(stream.clone(), target.rank, &admitted.context, &admitted.rings, admitted.ring_layout,
             admitted.write_descriptor_pinned, admitted.state_slots)?;
-        let weights = DraftWeights::load(stream.device, programs, input, package, target.rank, admitted.ranks, admitted, modules)?;
+        let weights = DraftWeights::load(stream.device, programs, input, package, target.rank, admitted.ranks, admitted, modules, initialized)?;
         Ok(Self { weights, context: Rc::new(RefCell::new(context)), view: input.checkpoint().core_view() })
     }
 }

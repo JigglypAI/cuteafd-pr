@@ -26,7 +26,8 @@ pub(super) struct Proposal<'a> {
 }
 
 impl<'a> Proposal<'a> {
-    pub fn load(device: Device<'a>, programs: &Programs<'a>, rank: usize, ranks: usize, layout: &WeightArenaLayout) -> Result<Self> {
+    pub fn load(device: Device<'a>, programs: &Programs<'a>, rank: usize, ranks: usize, layout: &WeightArenaLayout,
+        initialized: &crate::shared::inventory::InitializedDevices) -> Result<Self> {
         let shard = HeadShard::new(rank, ranks)?;
         ensure!(*layout == cuteafd_loader::families::ernie55_flash::fit::proposal_arena(rank, ranks)?,
             "ERNIE proposal workspace differs from admission");
@@ -41,7 +42,7 @@ impl<'a> Proposal<'a> {
                 .context("ERNIE mHC head contract")?;
             let collapse = super::programs::load_contract(contract, programs, DRAFT_EXPERT_ROWS)?;
             let vocabulary = TargetHead::from_draft_workspace(device, ranks, DRAFT_EXPERT_ROWS,
-                workspace.view("vocabulary_workspace", VOCABULARY_HEAD_WORKSPACE)?)?;
+                workspace.view("vocabulary_workspace", VOCABULARY_HEAD_WORKSPACE)?, initialized)?;
             Ok(Self { device, native, collapse, vocabulary, pre_norm: view("pre_norm")?, normed: view("normed")?, logits: view("logits")?,
                 ids: view("ids")?, tiles: view("tiles")?, choices: view("choices")?,
                 peer_choices: (shard.peer_choices() > 0).then(|| view("peer_choices")).transpose()?,
