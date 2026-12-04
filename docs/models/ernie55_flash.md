@@ -1,0 +1,44 @@
+# ERNIE 5.5 Flash
+
+The v8 card checkpoint is `wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC`
+(revision `09ff8d43b2f40f687082bb4b6e5eb316bc7ee423`) with EXL3 K4 MUL1 routed
+experts (top-10 of 512) and four dense-core views. The cards use
+`CORE_VIEW=k8-compact`, automatic KV sizing, the default `MLA_KV_CACHE=i8` on
+the six MLA-DSA layers, `DRAFT_KV_CACHE=fp8` for the bundled dSpark drafter and
+`HOST_CACHE_BYTES=auto`. Serving is text only.
+
+On two RTX GPUs, `ATTENTION_PLACEMENT=auto` (default) resolves to `layers`:
+each GPU owns the records and indexer keys of three MLA-DSA layers, and HCA
+splits heads. `GRAPH_PREWARM` defaults to `off` for ERNIE, so rank-local decode
+and verify graph sites capture on first use. Options and limits:
+[ERNIE 5.5 Flash](../options.md#ernie-55-flash).
+
+| Layout | Starting config |
+|---|---|
+| 1 RTX PRO 6000 + 2 Sparks | [Min](../../examples/configs/ernie55-flash-exl3-k4-mc-min.config) |
+| 2 RTX PRO 6000, no Sparks | [Max](../../examples/configs/ernie55-flash-exl3-k4-mc-max.config) |
+
+## Core-view comparison
+
+The max card also ran with `CORE_VIEW=original`, `k6-compact` and
+`fp8-compact` on the same two-RTX layout, changing only the view. README's
+multi-core views table links the cards. Each view is one launch, not
+interleaved, so the table shows where each view lands, not an A/B verdict. Some C8 and C16 cells ran under the shared 850 W power budget (about
+425 W per GPU). `original` and `fp8-compact` ran on dev `b22f45ad`, which lets
+the bundled drafter's BF16 projection admit the full prefill unit; on
+`0ca07cb2` both views stopped at startup.
+
+Each cell is the card's value: C1 code decode / C16 aggregate decode / 8K
+prefill (tok/s), generated-row KL and top-1, admitted KV pool and readiness.
+
+| Core view | Build | C1 / C16 / 8K tok/s | KL, top-1 | KV pool tokens | Readiness |
+| --- | --- | --- | --- | ---: | ---: |
+| `k8-compact` (card) | `0ca07cb2` | 308.5 / 735.3 / 5,059 | 0.0147, 97.50% | 6,365,184 | 47.3 s |
+| `original` | `b22f45ad` | 271.6 / 739.8 / 5,212 | 0.0162, 97.73% | 4,827,648 | 49.5 s |
+| `k6-compact` | `0ca07cb2` | 298.4 / 634.7 / 4,970 | 0.0163, 97.68% | 6,777,088 | 44.8 s |
+| `fp8-compact` | `b22f45ad` | 302.2 / 617.8 / 4,805 | 0.0234, 97.15% | 6,347,520 | 89.2 s |
+
+All four views pass the quality gate, speculation lossless and the template
+and tool-call checks. The `original` view admits a smaller pool because its
+BF16 core is larger. The `fp8-compact` readiness is a single launch; its cause
+is not known.

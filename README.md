@@ -146,6 +146,13 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="20%" valign="top"><a href="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-k6-compact-max/card.svg"><img src="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC (k6-compact) on 2× RTX + 6× Spark"></a></td>
 <td width="20%" valign="top"><a href="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-fp8-compact-max/card.svg"><img src="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC (fp8-compact) on 2× RTX + 6× Spark"></a></td>
 </tr>
+<tr>
+<td width="20%" valign="top"><b>wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC</b><br><sub>2× RTX</sub></td>
+<td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (k8-compact) on 2× RTX"></a></td>
+<td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (original) on 2× RTX"></a></td>
+<td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (k6-compact) on 2× RTX"></a></td>
+<td width="20%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC (fp8-compact) on 2× RTX"></a></td>
+</tr>
 </table>
 
 <table>
@@ -244,6 +251,11 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <td width="19%" valign="top"><a href="docs/models/hy4.md"><b>Hy4</b></a><br><sub>wrldsuksgo2mars/Hy4-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min/card.svg"><img src="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 450 W (425–600) + 4× DGX Spark"></a><br><sub>1× RTX + 4× Spark</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/card.svg"><img src="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (250–525) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/ernie55_flash.md"><b>ERNIE 5.5 Flash</b></a><br><sub>wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 445 W (395–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg"><img src="benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/420 W (350–495)"></a><br><sub>2× RTX</sub></td>
 </tr>
 </table>
 

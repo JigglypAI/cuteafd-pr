@@ -244,6 +244,14 @@ historical recipe; new release launches use the v7 matrix.
 - 2026-10-02 · Release smoke · deepseek-ai/DeepSeek-V4.1-Flash · 1× RTX PRO 6000 @ 325 W + 4× DGX Spark · build v0.1.0 · [report](deepseek_v41/2026-10-02-smoke-deepseek-v4-1-flash-1rtx-4spark/report.svg)
 - 2026-10-02 · Release smoke · deepseek-ai/DeepSeek-V4.1-Flash · 2× RTX PRO 6000 @ 325 W + 4× DGX Spark · build v0.1.0 · [report](deepseek_v41/2026-10-02-smoke-deepseek-v4-1-flash-2rtx-4spark/report.svg)
 
+## ERNIE 5.5 Flash
+
+- 2026-12-04 · Release smoke · wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 420/420 W (250–525) · build b22f45ad932c · [report](ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max/report.svg)
+- 2026-12-04 · Release smoke · wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/420 W (250–525) · build b22f45ad932c · [report](ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max/report.svg)
+- 2026-12-04 · Release smoke · wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/420 W (250–525) · build 0ca07cb24716 · [report](ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max/report.svg)
+- 2026-12-04 · Release smoke · wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 425/420 W (350–495) · build 0ca07cb24716 · [report](ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/report.svg)
+- 2026-12-04 · Release smoke · wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 445 W (395–600) + 2× DGX Spark · build 0ca07cb24716 · [report](ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min/report.svg)
+
 ## GLM 5.3
 
 - 2026-11-28 · Release smoke · wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC · 2× RTX PRO 6000 @ gpu-powerd 420/425 W (250–525) + 6× DGX Spark · build v7.0.0-rc1 · [report](glm5/2026-11-28-smoke-glm-5-3-exl3-k4-mc-2rtx-6spark-glm53-mc-k8-compact-max/report.svg)

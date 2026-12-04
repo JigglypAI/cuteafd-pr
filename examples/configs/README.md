@@ -137,3 +137,5 @@ and pool-first auto onboarding. Use the checkout’s matching release image pair
 [max: 2 RTX, 0 Sparks](ernie55-flash-exl3-k4-mc-max.config).
 The retained host tier is on (`HOST_CACHE_BYTES=auto`) alongside decode graphs.
 Replace the example Spark host/address values for the minimum layout.
+Their cards and the max-card core-view comparison are on the
+[ERNIE 5.5 Flash page](../../docs/models/ernie55_flash.md).

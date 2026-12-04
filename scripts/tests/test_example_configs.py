@@ -834,6 +834,9 @@ GLMF_MUL1 = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1"
 V7_MC = MC_CHECKPOINTS | {HY4_MC, HY4_FULL_MC, GLMF_MUL1}
 # TJ 2026-11-28: the v7 compact comparison set keeps only these four checkpoints.
 V7_COMPARED = {"wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC", GLMF_MUL1, HY4_MC, HY4_FULL_MC}
+ERNIE_MC = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"
+# Published after v7 from their own card runs; the v7 smoke matrices do not schedule them.
+POST_V7 = {("ernie55_flash", ERNIE_MC)}
 
 
 def test_v7_release_cards_match_live_and_retired_inventory():
@@ -883,6 +886,7 @@ def test_v7_release_cards_match_live_and_retired_inventory():
     }
     primary = {(f, m, g) for f, m, g, n in cards if m != HY4_MC or n == 0}
     assert primary == {(row["family"], row["checkpoint"], g) for row in published["cells"]
+                       if (row["family"], row["checkpoint"]) not in POST_V7
                        for g in (1, 2) if row[f"{g}rtx"]["status"] != "na"}
     assert {(row["family"], row["checkpoint"], row["spark_ranks"], row["1rtx"]["status"])
             for row in published["supplemental"]} == {("hy4_flash", HY4_MC, n, "current") for n in (1, 4)}
@@ -944,8 +948,9 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
         assert entry["name"].split("-mc-")[1].removesuffix("-max") == settings["core-view"]
         assert keys(ROOT / entry["config"])["MODEL_ID"] not in V7_COMPARED
     assert len(compact["retired"]) == 18
-    assert {(study["family"], study["checkpoint"]) for study in published["mc_views"]} == kept
-    for study in published["mc_views"]:
+    studies = [study for study in published["mc_views"] if (study["family"], study["checkpoint"]) not in POST_V7]
+    assert {(study["family"], study["checkpoint"]) for study in studies} == kept
+    for study in studies:
         assert set(study["views"]) == compare | {"k8-compact"}
         row = next(row for row in published["cells"] if row["checkpoint"] == study["checkpoint"])
         assert study["views"]["k8-compact"] == row["2rtx"].get("report")
@@ -959,6 +964,36 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
         # v7.0.0: every compared view of every kept MC study has its own Release smoke card.
         assert all(study["views"].values()), (study["checkpoint"], study["views"])
         assert len(set(study["views"].values())) == len(study["views"]), study["checkpoint"]
+
+
+def test_ernie_cards_pin_the_k8_main_cards_and_every_core_view():
+    published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
+    row, = [row for row in published["cells"] if (row["family"], row["checkpoint"]) == ("ernie55_flash", ERNIE_MC)]
+    study, = [study for study in published["mc_views"] if study["checkpoint"] == ERNIE_MC]
+    assert study["family"] == "ernie55_flash"
+    assert set(study["views"]) == {"k8-compact", "original", "k6-compact", "fp8-compact"}
+    assert study["views"]["k8-compact"] == row["2rtx"]["report"]
+    assert len(set(study["views"].values())) == 4
+    layouts = {"1rtx": ("min", 1, 2), "2rtx": ("max", 2, 0)}
+    reports = {(column, "k8-compact"): row[column]["report"] for column in layouts}
+    reports.update({("2rtx", view): directory for view, directory in study["views"].items()})
+    for (column, view), directory in reports.items():
+        assert row[column]["status"] == "current"
+        size, gpus, sparks = layouts[column]
+        config = keys(EXAMPLES / f"ernie55-flash-exl3-k4-mc-{size}.config")
+        report = json.loads((ROOT / directory / "report.json").read_text())
+        server = report["server"]
+        settings = {s["name"]: s.get("value") for s in server["configuration"]["settings"]}
+        assert report["profile"] == "smoke" and report["baseline"]["quality"]["status"] == "pass"
+        assert Path(server["configuration"]["snapshot"]).name == config["MODEL_REVISION"]
+        assert settings["core-view"] == view, directory
+        assert (settings["mla-kv-cache"], settings["attention-placement"]) == ("i8", "layers")
+        assert sum(gpu.get("used", False) for gpu in server["hardware"]["gpus"]) == gpus
+        assert len(server["hardware"]["sparks"]) == sparks
+        assert directory.endswith(f"-ernie55f-mc-{view}-{size}")
+        # The split label follows the resolved attention placement, not split-device.
+        layout = server["configuration"]["layout"]
+        assert "head split" not in layout and ("(layer split)" in layout) == (gpus == 2)
 
 
 @pytest.mark.parametrize("path", starting_configs(), ids=lambda p: p.name)

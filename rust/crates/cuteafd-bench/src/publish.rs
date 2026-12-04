@@ -44,6 +44,7 @@ pub fn family_title(family: &str) -> &str {
         "inkling2" => "Inkling 2 Small",
         "inkling2_mini" => "Inkling 2 Mini",
         "minimax_m3" => "MiniMax M3.1 Flash",
+        "ernie55_flash" => "ERNIE 5.5 Flash",
         other => other,
     }
 }
@@ -614,8 +615,9 @@ fn link(dir: &Path, file: &str) -> String {
 }
 
 /// Family display order.
-const FAMILIES: [&str; 16] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mistral_large4",
-    "mimo_v2", "qwen4", "kimi_k3", "step5", "muse_spark", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3", "hy4_flash", "hy4"];
+const FAMILIES: [&str; 17] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mistral_large4",
+    "mimo_v2", "qwen4", "kimi_k3", "step5", "muse_spark", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3", "hy4_flash", "hy4",
+    "ernie55_flash"];
 
 fn without_release_candidate(name: &str) -> &str {
     name.rsplit_once("-rc").filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1132,6 +1134,14 @@ mod tests {
     fn mistral_large4_is_named_and_published() {
         assert_eq!(super::family_title("mistral_large4"), "Mistral Large 4");
         assert!(super::FAMILIES.contains(&"mistral_large4"));
+    }
+
+    #[test]
+    fn ernie55_flash_is_named_and_has_its_publication_page() {
+        assert_eq!(super::family_title("ernie55_flash"), "ERNIE 5.5 Flash");
+        assert!(super::FAMILIES.contains(&"ernie55_flash"));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        assert!(root.join("docs/models/ernie55_flash.md").is_file());
     }
 
     use super::*;

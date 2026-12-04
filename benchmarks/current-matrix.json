@@ -228,6 +228,18 @@
         "status": "current",
         "report": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max"
       }
+    },
+    {
+      "family": "ernie55_flash",
+      "checkpoint": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
+      "1rtx": {
+        "status": "current",
+        "report": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min"
+      },
+      "2rtx": {
+        "status": "current",
+        "report": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max"
+      }
     }
   ],
   "mc_views": [
@@ -269,6 +281,16 @@
         "original": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-original-max",
         "k6-compact": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-k6-compact-max",
         "fp8-compact": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-fp8-compact-max"
+      }
+    },
+    {
+      "family": "ernie55_flash",
+      "checkpoint": "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC",
+      "views": {
+        "k8-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max",
+        "original": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-original-max",
+        "k6-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k6-compact-max",
+        "fp8-compact": "benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-fp8-compact-max"
       }
     }
   ],
