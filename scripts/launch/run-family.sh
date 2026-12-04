@@ -2447,6 +2447,8 @@ fi
 if [[ "$family" == ernie55_flash ]]; then
   [[ ( "$head_split" == 0 && "$ranks" -ge 1 && "$ranks" -le 8 ) || "$head_split" == 1 ]] ||
     release_die "ERNIE requires 1 RTX + 1–8 Sparks or 2 RTX + 0–8 Sparks"
+  [[ "$attention_placement" != context || "$head_split" == 1 ]] ||
+    release_die "ERNIE attention placement context requires two RTX GPUs"
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "ERNIE supports one decode lane"
 fi
 [[ "$tp2_dflash" != on || "$head_split" == 1 ]] ||

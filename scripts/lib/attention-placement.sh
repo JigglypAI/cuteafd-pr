@@ -21,8 +21,8 @@ release_check_attention_placement() {
   # carries its programs); the planner and the server resolve it. Explicit modes run only where an
   # executor exists.
   case "$attention_placement:$family" in
-    auto:ernie55_flash|layers:ernie55_flash) ;;
-    *:ernie55_flash) release_die "ERNIE attention placement is auto or layers; heads and context are unsupported" ;;
+    auto:ernie55_flash|layers:ernie55_flash|context:ernie55_flash) ;;
+    *:ernie55_flash) release_die "ERNIE attention placement is auto, layers or two-RTX context" ;;
     auto:kimi_k3|heads:kimi_k3|context:kimi_k3|layers:kimi_k3) ;;
     # These executors have one concrete attention ownership mode.
     heads:qwen3_5|context:qwen3_5)

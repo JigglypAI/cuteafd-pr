@@ -1,5 +1,6 @@
 //! Measured ERNIE 5.5 Flash rank-local decode graph working sets and envelope fallback.
 
+use crate::placement::AttentionPlacement;
 use crate::placement::graph_reserve::{self, Error, GraphFamily, Resolved, WorkingSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,10 +10,10 @@ pub enum ErnieGraphLayout {
 }
 
 impl ErnieGraphLayout {
-    pub fn resolve(ranks: usize, sparks: usize) -> Option<Self> {
-        match (ranks, sparks) {
-            (1, 2) => Some(Self::OneRtxTwoSparks),
-            (2, 0) => Some(Self::TwoRtxResident),
+    pub fn resolve(ranks: usize, sparks: usize, attention: AttentionPlacement) -> Option<Self> {
+        match (ranks, sparks, attention) {
+            (1, 2, AttentionPlacement::Layers) => Some(Self::OneRtxTwoSparks),
+            (2, 0, AttentionPlacement::Layers) => Some(Self::TwoRtxResident),
             _ => None,
         }
     }
@@ -102,7 +103,8 @@ mod tests {
     fn unmeasured_layouts_fall_back_to_nonzero_family_envelope() {
         cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
             for (gpus, sparks) in [(1, 2), (2, 0), (1, 0), (2, 2)] {
-                let measured_layout = ErnieGraphLayout::resolve(gpus, sparks);
+                let measured_layout = ErnieGraphLayout::resolve(gpus, sparks, AttentionPlacement::Layers);
+                assert!(ErnieGraphLayout::resolve(gpus, sparks, AttentionPlacement::Context).is_none());
                 for rank in 0..gpus {
                     let measured = reserve_policy(measured_layout, gpus, rank, true).unwrap();
                     assert!(measured.bytes > 0);

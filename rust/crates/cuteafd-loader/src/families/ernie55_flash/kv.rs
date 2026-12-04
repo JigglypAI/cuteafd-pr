@@ -73,7 +73,9 @@ pub fn mla_program_names(format: MlaKvLayout, stride: usize) -> [String; 2] {
 /// Exact KV bytes of one coordinator GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvAdmission {
-    /// MLA-DSA layers whose records and indexer keys this GPU owns.
+    /// Rank owning every second 256-token MLA/index page. Layer placement uses whole pages.
+    pub context_rank: Option<usize>,
+    /// MLA-DSA layers with a physical cache bank on this GPU.
     pub owned_mla_layers: usize,
     /// HCA layers (replicated on every coordinator GPU).
     pub hca_layers: usize,
@@ -87,8 +89,16 @@ pub struct KvAdmission {
 
 impl KvAdmission {
     pub fn new(cfg: &Ernie55FlashConfig, gpu: usize, gpus: usize, drafter: bool, formats: KvFormats) -> Self {
+        Self::for_rank(cfg, gpu, gpus, drafter, formats, false)
+    }
+
+    pub fn for_rank(cfg: &Ernie55FlashConfig, gpu: usize, gpus: usize, drafter: bool,
+        formats: KvFormats, context: bool) -> Self {
+        let context_rank = context.then_some(gpu);
         Self {
-            owned_mla_layers: cfg.mla_layers().into_iter().filter(|&l| cfg.mla_owner(l, gpus) == Some(gpu)).count(),
+            context_rank,
+            owned_mla_layers: cfg.mla_layers().into_iter()
+                .filter(|&layer| context || cfg.mla_owner(layer, gpus) == Some(gpu)).count(),
             hca_layers: cfg.hca_layers().len(),
             hca_ratio: super::config::HCA_RATIO as usize,
             sliding_window: cfg.sliding_window,
@@ -98,14 +108,21 @@ impl KvAdmission {
         }
     }
 
+    /// Tokens from a global physical extent that have a record on this rank.
+    fn mla_tokens(&self, tokens: u64) -> u64 {
+        let Some(rank) = self.context_rank else { return tokens };
+        let (pairs, tail) = (tokens / (2 * UNIT_TOKENS), tokens % (2 * UNIT_TOKENS));
+        pairs * UNIT_TOKENS + tail.saturating_sub(rank as u64 * UNIT_TOKENS).min(UNIT_TOKENS)
+    }
+
     /// MLA-DSA records over `tokens`.
     pub fn mla_bytes(&self, tokens: u64) -> u64 {
-        self.owned_mla_layers as u64 * self.formats.mla.record_bytes() as u64 * tokens
+        self.owned_mla_layers as u64 * self.formats.mla.record_bytes() as u64 * self.mla_tokens(tokens)
     }
 
     /// DSA indexer keys over `tokens`.
     pub fn indexer_bytes(&self, tokens: u64) -> u64 {
-        self.owned_mla_layers as u64 * INDEXER_KEY_BYTES as u64 * tokens
+        self.owned_mla_layers as u64 * INDEXER_KEY_BYTES as u64 * self.mla_tokens(tokens)
     }
 
     /// Padded HCA pages over `tokens` (whole pages).
@@ -113,16 +130,34 @@ impl KvAdmission {
         self.hca_layers as u64 * hca_page_bytes(self.hca_ratio) as u64 * tokens.div_ceil(HCA_SOURCE_PAGE as u64)
     }
 
-    /// Pool bytes per [`UNIT_TOKENS`].
-    pub fn unit_bytes(&self) -> u64 {
-        self.mla_bytes(UNIT_TOKENS) + self.indexer_bytes(UNIT_TOKENS) + self.hca_bytes(UNIT_TOKENS)
+    /// Physical bytes of one global page on this rank.
+    pub fn page_bytes(&self, page: usize) -> u64 {
+        let hca = self.hca_bytes(UNIT_TOKENS);
+        if self.context_rank.is_some_and(|rank| rank != page % 2) { return hca; }
+        hca + self.owned_mla_layers as u64 * UNIT_TOKENS
+            * (self.formats.mla.record_bytes() + INDEXER_KEY_BYTES) as u64
     }
 
-    /// Pool bytes for `tokens`, rounded up to whole units.
-    pub fn pool_bytes(&self, tokens: u64) -> u64 { tokens.div_ceil(UNIT_TOKENS) * self.unit_bytes() }
+    /// Admission grows both parity halves together; the logical prefix page is always 256 tokens.
+    pub fn pool_unit_tokens(&self) -> u64 {
+        if self.context_rank.is_some() { 2 * UNIT_TOKENS } else { UNIT_TOKENS }
+    }
 
-    /// The largest whole-unit pool fitting `bytes`.
-    pub fn pool_tokens_in(&self, bytes: u64) -> u64 { bytes / self.unit_bytes() * UNIT_TOKENS }
+    /// Average bytes per page over a complete parity pair.
+    pub fn unit_bytes(&self) -> u64 { (self.page_bytes(0) + self.page_bytes(1)) / 2 }
+
+    /// Pool bytes for the entire global extent, including an odd last page.
+    pub fn pool_bytes(&self, tokens: u64) -> u64 {
+        let tokens = tokens.div_ceil(UNIT_TOKENS) * UNIT_TOKENS;
+        self.mla_bytes(tokens) + self.indexer_bytes(tokens) + self.hca_bytes(tokens)
+    }
+
+    /// The largest whole-page pool fitting this rank, before allocator rounding.
+    pub fn pool_tokens_in(&self, bytes: u64) -> u64 {
+        let pair = self.page_bytes(0) + self.page_bytes(1);
+        let pages = 2 * (bytes / pair) + u64::from(bytes % pair >= self.page_bytes(0));
+        pages * UNIT_TOKENS
+    }
 
     /// HCA SWA ring bytes per slot.
     pub fn swa_ring_bytes(&self) -> u64 {

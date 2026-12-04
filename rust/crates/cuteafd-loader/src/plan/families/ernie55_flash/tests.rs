@@ -211,6 +211,46 @@ fn installed_ernie55_two_rtx_zero_sparks_fit_each_view() {
 }
 
 #[test]
+#[ignore = "reads the installed ERNIE MC headers and SM120 program manifest"]
+fn installed_ernie55_context_admission() -> Result<()> {
+    use crate::families::ernie55_flash::KvFormats;
+    use crate::placement::AttentionPlacement;
+    for view in VIEWS {
+        let selected = CheckpointView::select(&snapshot(), view)?;
+        let input = testing::BudgetedPlanInput::from_checkpoint(Checkpoint::open_view(&selected)?);
+        let mut options = testing::SimCluster::rtx_pro(2, 0).host_gib(256, 256).plan_options();
+        let layout = options.layout.as_mut().unwrap();
+        layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
+        layout.host_cache_bytes = Some(32 << 30);
+        layout.decode_graphs = true;
+        layout.native_mtp_layers = 3;
+        layout.tp2_dflash = true;
+        for mode in [AttentionPlacement::Layers, AttentionPlacement::Context] {
+            options.attention_placement = Some(mode);
+            let report = input.plan(&options)?;
+            let memory = report.memory_layout.as_ref().unwrap();
+            assert!(report.fits && report.placement_supported, "{view} {mode}: {:?}", report.hints);
+            assert_eq!(report.attention_placement, mode);
+            assert_eq!(report.onboard_layers, Some(42));
+            assert!(memory.pool_tokens >= 2 << 20, "{view} {mode}: {}", memory.pool_tokens);
+            if mode == AttentionPlacement::Context { assert_eq!(memory.pool_tokens % 512, 0); }
+            let used = device_fit(memory);
+            eprintln!("ERNIE {view} TP2 {mode}: {} tokens, {used:?}", memory.pool_tokens);
+            let amount = |rank: usize, group: &str| memory.devices[rank].items.iter()
+                .find(|item| item.group == group).unwrap().bytes;
+            let record = KvFormats::DEFAULT.mla.record_bytes() as u64;
+            assert_eq!(amount(0, "MLA-DSA records") + amount(1, "MLA-DSA records"), 6 * memory.pool_tokens * record);
+            assert_eq!(amount(0, "DSA indexer keys") + amount(1, "DSA indexer keys"), 6 * memory.pool_tokens * 132);
+            assert_eq!(amount(0, "HCA compressed pages"), amount(1, "HCA compressed pages"));
+            for device in &memory.devices {
+                assert_eq!(device.items.iter().filter(|i| i.group == crate::placement::inventory::GRAPH_GROWTH).count(), 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_ernie55_one_rtx_one_to_eight_sparks_fit() {
     for sparks in 1..=8 {
@@ -601,7 +641,7 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
             layout.native_mtp_layers = cfg.dspark_stages();
             layout.tp2_dflash = rtx == 2;
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks), PrefillOverrides::default()).unwrap();
-            let mut request = fit::eager_request_from_layout(&cfg, view, layout, sparks, 64, prefill, KvFormats::DEFAULT).unwrap();
+            let mut request = fit::eager_request_from_layout(&cfg, view, layout, sparks, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers).unwrap();
             let selected = active_programs(&cfg, &input, &request, Some(&manifest)).unwrap();
             assert_eq!(selected.ranks.len(), rtx);
             assert!(selected.manifest["programs"].as_array().unwrap().len() > selected.ranks[0].names.len());
@@ -774,7 +814,7 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
         assert_eq!((report.prefill_unit_rows, report.prefill_waves, report.prefill_span_rows),
             (Some(prefill.unit_rows), Some(prefill.waves), Some(prefill.span_rows)));
         let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, options.layout.as_ref().unwrap(),
-            sparks, report.decode_rows, prefill, KvFormats::DEFAULT)?;
+            sparks, report.decode_rows, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?;
         assert_eq!((request.prefill_waves, request.stage_rows as u64), (prefill.waves, prefill.unit_rows.max(u64::from(report.decode_rows))));
         let solved = fit::solve(&cfg, &startup, &inventory, &request, manifest.as_deref()).map_err(anyhow::Error::msg)?;
         // Planner == startup solve, every device and item.
@@ -866,7 +906,7 @@ fn installed_ernie55_whole_lead_dspark_has_full_outer_and_two_rollback_owners() 
     layout.onboard = Some(crate::placement::OnboardSetting::Layers(12));
     layout.workspace_manifest = Some(manifest.clone());
     let prefill = prefill_shape(4, fit::serving_prefill_limits(true, 4), PrefillOverrides::default())?;
-    let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT)?;
+    let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?;
     let inventory = fit::ExpertInventory::read(input.checkpoint())?;
     let solved = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
     assert_eq!(solved.draft_ranks.len(), 1);
@@ -900,7 +940,7 @@ fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     layout.concurrency = 16;
     layout.workspace_manifest = Some(manifest.clone());
     let prefill = prefill_shape(4, fit::serving_prefill_limits(true, 4), PrefillOverrides::default())?;
-    let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT)?
+    let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?
         .record_preweight(vec![fit::Preweight { total: 101_970_345_984, free: 101_970_345_984 - 687_079_424,
             modules: 92_274_688 }])?;
     let inventory = fit::ExpertInventory::read(input.checkpoint())?;

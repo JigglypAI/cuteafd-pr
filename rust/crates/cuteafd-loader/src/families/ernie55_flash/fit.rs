@@ -8,10 +8,10 @@
 //! is reserved first; onboarding takes whole routed layers from what is left;
 //! the pool grows into the remainder up to the policy maximum.
 //!
-//! On a pair, MLA-DSA attention and indexer layers are whole-owned (they
-//! alternate GPUs) while HCA attention splits heads and keeps its compressed
-//! pool, SWA rings and pending planes replicated (attention placement
-//! `layers`). The selected checkpoint and native layouts determine target
+//! On a pair, each MLA layer owns its projections. Its KV and index banks
+//! live on that rank (`layers`) or partition pages by parity (`context`).
+//! HCA splits heads and replicates its compressed pool, SWA rings and pending
+//! planes. The selected checkpoint and native layouts determine target
 //! weights and workspaces. Eager serving has no graph allowance.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item};
@@ -20,7 +20,7 @@ use cuteafd_core::tp_units::LayerShard;
 use super::config::Ernie55FlashConfig;
 use super::kv::{KvAdmission, KvFormats, SLOT_CAPACITY, UNIT_TOKENS};
 use super::weights::{fp8_role, share, Share};
-use crate::placement::{Onboard, planner::GranularityBacking};
+use crate::placement::{AttentionPlacement, Onboard, planner::GranularityBacking};
 use crate::plan::checkpoint::{Checkpoint, CoreView};
 
 /// Routed-expert ownership unit: whole 128-row intermediate blocks.
@@ -381,10 +381,12 @@ impl PhysicalPoolRank {
 fn maximal_physical_pool(ranks: &[PhysicalPoolRank], ceiling: u64,
     host_mapping: impl Fn(u64) -> Result<u64>) -> Result<u64> {
     let mut low = 0;
-    let mut high = ceiling / UNIT_TOKENS;
+    // The prefix allocator creates two equal half pools for page-parity placement.
+    let unit_rows = ranks.first().context("ERNIE pool needs a coordinator")?.kv.pool_unit_tokens();
+    let mut high = ceiling / unit_rows;
     while low < high {
         let mid = low + (high - low) / 2 + 1;
-        let tokens = mid * UNIT_TOKENS;
+        let tokens = mid * unit_rows;
         let mapping = host_mapping(tokens)?;
         let mut fits = true;
         for &rank in ranks {
@@ -392,7 +394,7 @@ fn maximal_physical_pool(ranks: &[PhysicalPoolRank], ceiling: u64,
         }
         if fits { low = mid; } else { high = mid - 1; }
     }
-    Ok(low * UNIT_TOKENS)
+    Ok(low * unit_rows)
 }
 
 fn admitted_physical_pool(ranks: &[PhysicalPoolRank], ceiling: u64, max: Option<u64>,
@@ -411,6 +413,23 @@ fn admitted_physical_pool(ranks: &[PhysicalPoolRank], ceiling: u64, max: Option<
 mod physical_pool_tests {
     use super::*;
     use crate::placement::planner::Context as PoolContext;
+
+    #[test]
+    fn context_pool_uses_complete_parity_pairs_at_a_tight_budget() -> Result<()> {
+        let cfg = Ernie55FlashConfig::from_hf(&super::super::tests::published())?;
+        let ranks = (0..2).map(|rank| {
+            let kv = KvAdmission::for_rank(&cfg, rank, 2, true, KvFormats::DEFAULT, true);
+            let mut physical = PhysicalPoolRank { fixed: 0, capacity: 0, kv };
+            physical.capacity = physical.cost(3 * UNIT_TOKENS, 0)?;
+            Ok(physical)
+        }).collect::<Result<Vec<_>>>()?;
+        let fitted = maximal_physical_pool(&ranks, 4 * UNIT_TOKENS, |_| Ok(0))?;
+        assert_eq!(fitted, 2 * UNIT_TOKENS);
+        assert_eq!(resolve_attention(None, 2)?, AttentionPlacement::Layers);
+        assert!(resolve_attention(Some(AttentionPlacement::Context), 1).is_err());
+        assert!(resolve_attention(Some(AttentionPlacement::Heads), 2).is_err());
+        Ok(())
+    }
 
     #[test]
     fn four_spark_measured_maximal_pool() -> Result<()> {
@@ -491,6 +510,7 @@ pub struct FitRequest {
     pub spark_bytes: Vec<u64>,
     pub drafter: bool,
     pub draft_tp2: bool,
+    pub attention: AttentionPlacement,
     pub formats: KvFormats,
     /// Context and operator pool inputs (`POOL_TOKENS`, `KV_*_TOKENS`); the
     /// solver supplies each GPU's memory to the shared pool policy.
@@ -588,6 +608,16 @@ pub struct EagerServing {
     pub device_sampling: bool,
 }
 
+/// Resolve the same attention topology for plan and serve.
+pub fn resolve_attention(requested: Option<AttentionPlacement>, gpus: usize) -> Result<AttentionPlacement> {
+    match requested.unwrap_or(AttentionPlacement::Layers) {
+        AttentionPlacement::Layers => Ok(AttentionPlacement::Layers),
+        AttentionPlacement::Context if gpus == 2 => Ok(AttentionPlacement::Context),
+        AttentionPlacement::Context => anyhow::bail!("ERNIE attention placement context requires two RTX GPUs"),
+        AttentionPlacement::Heads => anyhow::bail!("ERNIE attention placement heads has no executor"),
+    }
+}
+
 impl FitRequest {
     pub fn draft_world(&self) -> usize {
         if !self.drafter { 0 } else if self.draft_tp2 { 2 } else { 1 }
@@ -656,6 +686,7 @@ impl FitRequest {
         crate::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(
             self.gpu_bytes.len(),
             self.spark_bytes.len(),
+            self.attention,
         )
     }
 
@@ -743,7 +774,7 @@ impl FitRequest {
 /// from the resolved shared layout options and prefill shape.
 pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts: &crate::plan::layout::LayoutOptions,
     ranks: usize, decode_rows: u32, prefill: crate::serving_capacity::prefill_waves::PrefillPlan,
-    formats: KvFormats) -> Result<FitRequest> {
+    formats: KvFormats, attention: AttentionPlacement) -> Result<FitRequest> {
     ensure!(!opts.host_embedding, "ERNIE serving requires GPU embedding");
     ensure!(ranks == 0 || (opts.spark_reply_formats.prefill.is_none() && opts.spark_reply_formats.decode.is_none()),
         "ERNIE Spark replies require native FP32");
@@ -763,6 +794,7 @@ pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts:
         spark_bytes: (0..ranks).map(|rank| opts.spark_capacity(rank)).collect(),
         drafter: opts.native_mtp_layers > 0,
         draft_tp2: opts.native_mtp_layers > 0 && opts.rtx_bytes.len() == 2 && opts.tp2_dflash,
+        attention: resolve_attention(Some(attention), opts.rtx_bytes.len())?,
         formats,
         pool,
         onboard: opts.resolve_onboard(routed).unwrap_or(Onboard::Auto),
@@ -1078,6 +1110,7 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
     request.validate_host_retention()?;
     let gpus = request.gpu_bytes.len();
     let ranks = request.spark_bytes.len();
+    let context_split = resolve_attention(Some(request.attention), gpus)? == AttentionPlacement::Context;
     ensure!(matches!(gpus, 1 | 2), "ERNIE 5.5 Flash needs one or two coordinator GPUs, not {gpus}");
     ensure!(ranks <= MAX_SPARKS, "ERNIE 5.5 Flash solver geometry supports at most {MAX_SPARKS} Spark ranks, not {ranks}");
     ensure!(gpus == 2 || ranks > 0,
@@ -1102,7 +1135,7 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
     ensure!(request.host_cache_enabled == request.host_quota.is_some(), "ERNIE retained host quota facts differ from fit");
     let host_geometry = super::execution::TargetCacheGeometry::host_geometry_with_draft_world(
         cfg, gpus, draft_world, request.formats)?;
-    let kv: Vec<KvAdmission> = (0..gpus).map(|gpu| KvAdmission::new(cfg, gpu, gpus, gpu < draft_world, request.formats)).collect();
+    let kv: Vec<KvAdmission> = (0..gpus).map(|gpu| KvAdmission::for_rank(cfg, gpu, gpus, gpu < draft_world, request.formats, context_split)).collect();
     let deferred_ranks = if request.drafter {
         (0..gpus).map(|rank| deferred_hca_arena(rank, cfg.hca_layers().len())).collect::<Result<Vec<_>>>()?
     } else { Vec::new() };
@@ -1155,8 +1188,8 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
             w.mla_stride, gpus, work.ordinary_slots)?);
         let ordinary = (work.ordinary as u64).checked_mul(work.ordinary_slots as u64)
             .context("ERNIE ordinary slot extent overflow")?;
-        let target_cache = super::execution::TargetCacheGeometry::new(cfg, gpu, gpus,
-            1, SLOT_CAPACITY as usize, request.prefix_mark_slots, gpu < draft_world, request.formats)?;
+        let target_cache = super::execution::TargetCacheGeometry::for_rank(cfg, gpu, gpus,
+            1, SLOT_CAPACITY as usize, request.prefix_mark_slots, gpu < draft_world, request.formats, context_split)?;
         target_ranks.push(TargetRank {
             static_weights: usize::try_from(w.target.checked_add(w.embedding).context("ERNIE target arena extent")?)?,
             context, cache: target_cache, workspace: work,
@@ -1351,15 +1384,19 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     let expert_tail = independent_tail(expert_workspace.iter().map(|(_, bytes)| *bytes))?;
     let free = |gpu: usize, used: u64| request.gpu_bytes[gpu] as i128 - used as i128;
     // The one shared pool policy (`placement::prepare_pool`) over each GPU's free bytes.
-    let policy = |memory: Vec<crate::placement::PoolMemory>| crate::placement::prepare_pool(
-        crate::placement::PoolFacts { memory, unit_rows: UNIT_TOKENS, ..request.pool.clone() })
-        .map_err(|error| anyhow::anyhow!("KV pool policy: {error}"));
-    let memory = |fixed: &[u64]| (0..gpus).map(|gpu| crate::placement::PoolMemory {
-        available_bytes: u64::try_from(free(gpu, fixed[gpu]).max(0)).unwrap_or(0),
-        bytes_per_unit: kv[gpu].unit_bytes() }).collect::<Vec<_>>();
-    // Onboarding reserves the pool the layout is sized for: an explicit pool, else the target.
-    // At this point fixed contains no SparkLink owner.
-    let sized = policy(memory(&fixed))?;
+    // The shared parity allocator needs an even number of physical pages.
+    // A pair costs one full MLA/index page and two HCA pages on each rank.
+    let unit_rows = kv[0].pool_unit_tokens();
+    let policy = |fixed: &[u64]| {
+        let memory = (0..gpus).map(|gpu| crate::placement::PoolMemory {
+            available_bytes: free(gpu, fixed[gpu]).max(0) as u64,
+            bytes_per_unit: kv[gpu].pool_bytes(unit_rows),
+        }).collect();
+        crate::placement::prepare_pool(crate::placement::PoolFacts {
+            memory, unit_rows, ..request.pool.clone()
+        }).map_err(|error| anyhow::anyhow!("KV pool policy: {error}"))
+    };
+    let sized = policy(&fixed)?;
     let target = sized.requested().unwrap_or(sized.target());
     let onboarded = if let Some(spark) = &mut spark {
         let link = spark.link()?;
@@ -1418,7 +1455,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         }
     }
     // The pool grows into what the fixed layout leaves, up to the policy maximum.
-    let pool = policy(memory(&fixed))?;
+    let pool = policy(&fixed)?;
     let physical_ranks = (0..gpus).map(|gpu| PhysicalPoolRank {
         fixed: fixed[gpu], capacity: request.gpu_bytes[gpu], kv: kv[gpu],
     }).collect::<Vec<_>>();
@@ -1454,8 +1491,9 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         checkpoint.core_view(), gpus, if gpus == 1 { "" } else { "s" }, if ranks == 1 { "" } else { "s" },
         request.formats.mla.label(), request.formats.draft.label(), routed.len())];
     if gpus == 2 {
-        notes.push("attention layers: MLA-DSA records and indexer keys owned per layer (3 per GPU), \
-            HCA heads split with replicated compressed pages, SWA rings and pending planes".into());
+        let mla = if request.attention == AttentionPlacement::Context { "MLA-DSA records and indexer keys partitioned by 256-token page parity" }
+            else { "MLA-DSA records and indexer keys owned per layer (3 per GPU)" };
+        notes.push(format!("attention {}: {mla}; HCA heads split with replicated compressed pages, SWA rings and pending planes", request.attention));
     }
     for device in &devices {
         notes.push(format!("{}: {:.2} GiB of {:.2} GiB", device.name(), device.used_bytes() as f64 / GIB,
@@ -1584,7 +1622,7 @@ fn two_rank_marks_keep_one_rank_retention_within_the_budget() -> Result<()> {
     let cfg = Ernie55FlashConfig::from_hf(&crate::families::ernie55_flash::tests::published())?;
     let min = FitRequest {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
-        drafter: true, draft_tp2: false, formats: KvFormats::DEFAULT,
+        drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], preweight: None, graph_reserve: vec![],
@@ -1616,7 +1654,7 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
     let cfg = Ernie55FlashConfig::from_hf(&crate::families::ernie55_flash::tests::published())?;
     let request = FitRequest {
         gpu_bytes: vec![100 << 30], spark_bytes: vec![120 << 30; 2],
-        drafter: true, draft_tp2: false, formats: KvFormats::DEFAULT,
+        drafter: true, draft_tp2: false, attention: AttentionPlacement::Layers, formats: KvFormats::DEFAULT,
         pool: crate::placement::PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto, decode_rows: 64, device_sampling: None,
         prefill_waves: 1, stage_rows: 128, prefix_mark_slots: 0, host_cache_enabled: false, host_quota: None, reserve: vec![], preweight: None, graph_reserve: vec![],
@@ -1773,6 +1811,11 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 282 << 20 });
         if gpus == 2 {
             assert_eq!(admitted.graph_item(1).unwrap().bytes, 280 << 20);
+            let context = FitRequest { attention: AttentionPlacement::Context, ..measured.clone() };
+            assert!(context.graph_layout(&cfg, CoreView::K8Compact).is_none());
+            assert!(context.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
+            let context = FitRequest { attention: AttentionPlacement::Context, ..envelope.clone() };
+            assert!(context.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
         }
         // Graphs capture only decode/verify sections: a wider intake unit keeps the census.
         for rows in [512, 1024, 2048, 4096] {
