@@ -111,7 +111,7 @@ def fake_resolved_settings(args, family, sparks):
     result = {"coordinator_weight_budget_gib": {
         "value": int(value("--gpu-memory-cap", str(96 << 30))) / 2**30, "provenance": "auto"}}
     if family == "ernie55_flash":
-        result["mla_kv_cache"] = {"value": value("--mla-kv-cache", "fp8"), "provenance": "explicit"}
+        result["mla_kv_cache"] = {"value": value("--mla-kv-cache", "i8"), "provenance": "explicit"}
         if value("--speculator", "off") == "dspark":
             result["draft_kv_cache"] = {"value": "fp8", "provenance": "explicit"}
     if family == "kimi_k3":

@@ -50,7 +50,7 @@ fn config_refuses_what_the_runtime_cannot_run() {
 #[test]
 fn kv_formats_resolve_mla_and_refuse_a_bf16_drafter_ring() {
     assert_eq!(KvFormats::resolve(&KvFormatSet::default()), Ok(KvFormats::DEFAULT));
-    assert_eq!(KvFormats::DEFAULT, KvFormats { mla: MlaKvLayout::Fp8, draft: DsparkRingKvLayout::Fp8 });
+    assert_eq!(KvFormats::DEFAULT, KvFormats { mla: MlaKvLayout::I8, draft: DsparkRingKvLayout::Fp8 });
     let bf16_mla = KvFormatSet { mla: Some(MlaKvFormat::content(KvPrecision::Bf16)), ..Default::default() };
     assert_eq!(KvFormats::resolve(&bf16_mla).unwrap().mla, MlaKvLayout::Bf16);
     // v41_dspark_attention reads FP8 rings only.
@@ -77,20 +77,20 @@ fn kv_admission_terms_match_the_rfc() {
     assert_eq!(UNIT_TOKENS, 256);
     assert_eq!(SLOT_CAPACITY, 64);
 
-    // One GPU owns all six MLA layers: 6 x 788 + 37 x 6.75 = 4,977.75 B/token.
+    // One GPU owns all six MLA layers: 6 x 804 + 37 x 6.75 = 5,073.75 B/token.
     let one = KvAdmission::new(&cfg, 0, 1, true, KvFormats::DEFAULT);
     assert_eq!((one.owned_mla_layers, one.hca_layers, one.dspark_stages), (6, 37, 3));
-    assert_eq!(one.unit_bytes(), 6 * 788 * 256 + 37 * 1_728);
-    assert_eq!(one.unit_bytes() as f64 / 256.0, 4_977.75);
-    assert_eq!(one.pool_bytes(POOL_2M), 10_439_098_368); // 9.72 GiB
-    assert_eq!(one.mla_bytes(POOL_2M) + one.indexer_bytes(POOL_2M), 9_915_334_656);
+    assert_eq!(one.unit_bytes(), 6 * 804 * 256 + 37 * 1_728);
+    assert_eq!(one.unit_bytes() as f64 / 256.0, 5_073.75);
+    assert_eq!(one.pool_bytes(POOL_2M), 10_640_424_960); // 9.91 GiB
+    assert_eq!(one.mla_bytes(POOL_2M) + one.indexer_bytes(POOL_2M), 10_116_661_248);
     assert_eq!(one.hca_bytes(POOL_2M), 523_763_712);
 
-    // A pair owns three MLA layers each and replicates HCA: 5.105 GiB per GPU at 2M.
+    // A pair owns three MLA layers each and replicates HCA: 5.199 GiB per GPU at 2M.
     for gpu in 0..2 {
         let pair = KvAdmission::new(&cfg, gpu, 2, true, KvFormats::DEFAULT);
         assert_eq!((pair.owned_mla_layers, pair.hca_layers), (3, 37));
-        assert_eq!(pair.pool_bytes(POOL_2M), 5_481_431_040);
+        assert_eq!(pair.pool_bytes(POOL_2M), 5_582_094_336);
         assert_eq!(pair.hca_bytes(POOL_2M), one.hca_bytes(POOL_2M));
     }
 
@@ -102,9 +102,13 @@ fn kv_admission_terms_match_the_rfc() {
     assert_eq!(SLOT_CAPACITY * one.slot_bytes(), 2_673_016_832); // 2.49 GiB
     assert_eq!(KvAdmission::new(&cfg, 0, 1, false, KvFormats::DEFAULT).dspark_ring_bytes(), 0);
 
-    // BF16 MLA records change only the MLA term.
+    // Explicit FP8 and BF16 MLA records change only the MLA term.
+    let fp8 = KvAdmission::new(&cfg, 0, 1, true, KvFormats { mla: MlaKvLayout::Fp8, ..KvFormats::DEFAULT });
+    assert_eq!(one.mla_bytes(POOL_2M) - fp8.mla_bytes(POOL_2M), 6 * 16 * POOL_2M);
+    assert_eq!(one.hca_bytes(POOL_2M), fp8.hca_bytes(POOL_2M));
+    assert_eq!(one.dspark_ring_bytes(), fp8.dspark_ring_bytes());
     let bf16 = KvAdmission::new(&cfg, 0, 1, true, KvFormats { mla: MlaKvLayout::Bf16, ..KvFormats::DEFAULT });
-    assert_eq!(bf16.mla_bytes(POOL_2M) - one.mla_bytes(POOL_2M), 6 * (1152 - 656) * POOL_2M);
+    assert_eq!(bf16.mla_bytes(POOL_2M) - one.mla_bytes(POOL_2M), 6 * (1152 - 672) * POOL_2M);
     assert_eq!(bf16.hca_bytes(POOL_2M), one.hca_bytes(POOL_2M));
     assert_eq!(one.pool_tokens_in(one.pool_bytes(POOL_2M)), POOL_2M);
 }

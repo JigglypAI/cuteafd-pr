@@ -131,6 +131,8 @@ pub struct LayoutOptions {
     pub muse_partial_bf16_max_rows: usize,
     pub kimi_draft_fp8: bool,
     pub mla_kv: cuteafd_core::MlaKvLayout,
+    /// ERNIE MLA-DSA record; independent of other MLA families (default i8).
+    pub ernie_mla_kv: cuteafd_core::MlaKvLayout,
     /// Concurrent sequences; automatic active state slots equal concurrency.
     pub concurrency: u64,
     /// Exact diagnostic engine slots when they differ from active concurrency.
@@ -383,6 +385,7 @@ impl Default for LayoutOptions {
             muse_partial_bf16_max_rows: crate::families::muse_spark::replies::DEFAULT_BF16_MAX_ROWS,
             kimi_draft_fp8: false,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
+            ernie_mla_kv: crate::families::ernie55_flash::KvFormats::DEFAULT.mla,
             concurrency: 0,
             state_slots: None,
             glmf_mark_lanes: None,
@@ -1653,7 +1656,7 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
         let ranks = options.rtx_bytes.len();
         let draft_world = if options.native_mtp_layers == 0 { 0 }
             else if ranks == 2 && options.tp2_dflash { 2 } else { 1 };
-        let geometry = TargetCacheGeometry::host_geometry_with_draft_world(&cfg, ranks, draft_world, KvFormats { mla: options.mla_kv, ..KvFormats::DEFAULT })?;
+        let geometry = TargetCacheGeometry::host_geometry_with_draft_world(&cfg, ranks, draft_world, KvFormats { mla: options.ernie_mla_kv, ..KvFormats::DEFAULT })?;
         return Ok((geometry, context, options.resolved_concurrency("ernie55_flash")));
     }
     let policy = ShapePolicy {

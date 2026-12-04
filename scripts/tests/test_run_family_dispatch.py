@@ -8360,7 +8360,7 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
-    for flag, value in [("--core-view", "k8-compact"), ("--mla-kv-cache", "fp8"),
+    for flag, value in [("--core-view", "k8-compact"), ("--mla-kv-cache", "i8"),
                         ("--draft-kv-cache", "fp8"),
                         ("--host-cache-bytes", "0" if "HOST_CACHE_BYTES=0" in extra else "auto")]:
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value
@@ -8443,6 +8443,22 @@ def test_ernie_public_launch_admits_envelope_fallback_without_explicit_reserve(t
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
     assert "--decode-graphs true" in serve
+
+
+@pytest.mark.parametrize("setting,record", [
+    ("", "i8"), ("fp8", "fp8"), ("bf16", "bf16"), ("i8:bf16", "i8"),
+    ("i4", "i4"), ("i8:i8", "i8:i8"), ("i4:i8", "i4:i8"),
+])
+def test_ernie_mla_default_and_explicit_records_reach_plan_and_serve(tmp_path, setting, record):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    extra = f"MLA_KV_CACHE={setting}\n" if setting else ""
+    result = _family_launch_result(tmp_path, config, "test/ernie",
+        "ADDR=127.0.0.1:8000\nCORE_VIEW=k8-compact\nRTX_GPUS=1\nSPARK_COUNT=2\n" + extra)
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(serve, "--mla-kv-cache") == _kv_flag(plan, "--mla-kv-cache") == record
+    assert _kv_flag(serve, "--draft-kv-cache") == _kv_flag(plan, "--draft-kv-cache") == "fp8"
 
 
 @pytest.mark.parametrize("sparks", [1, 3, 4, 6, 8])

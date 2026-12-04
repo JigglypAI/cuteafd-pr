@@ -587,7 +587,7 @@ def kv_caches(family: str, checkpoint_family: str = "") -> dict[str, list[str]]:
 
 def test_ernie_qualification_selects_only_its_six_mla_layers():
     caches = kv_caches("ernie55_flash")
-    assert caches == {"MLA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"], "DRAFT_KV_CACHE": ["fp8"]}
+    assert caches == {"MLA_KV_CACHE": ["i8", "bf16", "fp8", "i8:i8", "i4", "i4:i8"], "DRAFT_KV_CACHE": ["fp8"]}
     assert "six MLA-DSA layers accept" in DOC.read_text()
 
 

@@ -23,7 +23,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             "Use layers on one or two RTX GPUs, or context on two RTX GPUs."),
     };
     // Target MLA uses the shared launch selector. E4's bundled ring is FP8 only.
-    let formats = KvFormats { mla: opts.mla_kv, ..KvFormats::DEFAULT };
+    let formats = KvFormats { mla: opts.ernie_mla_kv, ..KvFormats::DEFAULT };
     let drafter = opts.native_mtp_layers > 0;
     report.tp2_dflash = Some(drafter && opts.rtx_bytes.len() == 2 && opts.tp2_dflash);
     let limits = fit::serving_prefill_limits(drafter, ranks);

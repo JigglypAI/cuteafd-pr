@@ -17,10 +17,10 @@ fn snapshot() -> std::path::PathBuf {
 
 /// Offline synthetic ERNIE 5.5 Flash snapshot and manifest for the boot-concurrency plan matrix.
 pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::PathBuf) {
-    use crate::families::ernie55_flash::{execution, programs, projections::WeightPlan, weights::{self, Storage}};
+    use crate::families::ernie55_flash::{execution, programs, projections::WeightPlan, weights::{self, Storage}, KvFormats};
     use crate::placement::AttentionPlacement;
     use crate::plan::testing::{t, write_snapshot, Tensor};
-    use cuteafd_core::{ExpertGeometry, Exl3RowPolicy, MlaKvLayout};
+    use cuteafd_core::{ExpertGeometry, Exl3RowPolicy};
     use cuteafd_ffi::draft_projection::ProjectionOutput;
 
     let config = crate::families::ernie55_flash::tests::published();
@@ -82,7 +82,7 @@ pub(crate) fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::Pa
         }));
     }
     let mla_stride = cfg.mla_kv_lora_rank + cfg.mla_qk_rope_dim;
-    for mla in programs::mla_contracts(MlaKvLayout::Fp8, mla_stride).into_iter()
+    for mla in programs::mla_contracts(KvFormats::DEFAULT.mla, mla_stride).into_iter()
         .chain([programs::hca_query_contract(1).unwrap(), programs::hca_query_contract(2).unwrap()])
     {
         let cap: u64 = if mla.name == "ernie55_mla_phase" { 1_048_576 } else { 4096 };
@@ -182,14 +182,14 @@ fn ernie55_flash_cache_geometry_matches_kv_admission() {
     assert_eq!(one.logical_unit_rows, 256);
     assert_eq!(one.placement, KvPlacement::SingleDevice);
     assert_eq!(one.ranks.len(), 1);
-    assert_eq!(one.ranks[0].persistent_unit_bytes, 6 * 788 * 256 + 37 * 1_728);
+    assert_eq!(one.ranks[0].persistent_unit_bytes, 6 * 804 * 256 + 37 * 1_728);
 
     let two = &cache.target_only_layouts[1];
     assert_eq!(two.logical_unit_rows, 256);
     assert_eq!(two.placement, KvPlacement::PartitionedLayers);
     assert_eq!(two.ranks.len(), 2);
-    assert_eq!(two.ranks[0].persistent_unit_bytes, 3 * 788 * 256 + 37 * 1_728);
-    assert_eq!(two.ranks[1].persistent_unit_bytes, 3 * 788 * 256 + 37 * 1_728);
+    assert_eq!(two.ranks[0].persistent_unit_bytes, 3 * 804 * 256 + 37 * 1_728);
+    assert_eq!(two.ranks[1].persistent_unit_bytes, 3 * 804 * 256 + 37 * 1_728);
 
     let ctx = model.cache_geometry(CacheOptions {
         coordinator_ranks: 2,
@@ -198,8 +198,8 @@ fn ernie55_flash_cache_geometry_matches_kv_admission() {
     }).unwrap().unwrap();
     assert_eq!(ctx.logical_unit_rows, 512);
     assert_eq!(ctx.placement, KvPlacement::PartitionedContext);
-    assert_eq!(ctx.ranks[0].persistent_unit_bytes, 6 * 788 * 256 + 2 * 37 * 1_728);
-    assert_eq!(ctx.ranks[1].persistent_unit_bytes, 6 * 788 * 256 + 2 * 37 * 1_728);
+    assert_eq!(ctx.ranks[0].persistent_unit_bytes, 6 * 804 * 256 + 2 * 37 * 1_728);
+    assert_eq!(ctx.ranks[1].persistent_unit_bytes, 6 * 804 * 256 + 2 * 37 * 1_728);
 
     assert!(model.cache_geometry(CacheOptions {
         coordinator_ranks: 2,

@@ -252,7 +252,7 @@ impl FamilyModel for Model {
             }
         })?;
         let context = attention == AttentionPlacement::Context;
-        let formats = KvFormats { mla: options.mla_kv, ..KvFormats::DEFAULT };
+        let formats = KvFormats { mla: options.ernie_mla_kv, ..KvFormats::DEFAULT };
         let drafter = options.native_mtp_layers > 0;
         let logical_unit_rows = if context { 2 * UNIT_TOKENS } else { UNIT_TOKENS };
         let placement = if gpus == 1 {

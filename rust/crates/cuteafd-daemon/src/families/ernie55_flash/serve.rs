@@ -30,7 +30,7 @@ pub(crate) struct ServeArgs {
     #[arg(long)] pub prefill_waves: Option<u8>,
     #[arg(long)] pub prefill_span_rows: Option<usize>,
     #[arg(long, value_enum, default_value="unrestricted")] pub prefill_packing: crate::shared::prefill_packing::PackingMode,
-    #[arg(long, default_value="fp8")] pub mla_kv_cache: cuteafd_core::MlaKvFormat,
+    #[arg(long, default_value=KvFormats::DEFAULT.mla.label())] pub mla_kv_cache: cuteafd_core::MlaKvFormat,
     #[arg(long, default_value="fp8")] pub draft_kv_cache: cuteafd_core::KvPrecision,
     #[arg(long, default_value_t=true, action=clap::ArgAction::Set, num_args=0..=1,default_missing_value="true")] pub dspark: bool,
     #[arg(long, action=clap::ArgAction::Set)] pub tp2_dflash: Option<bool>,
@@ -552,7 +552,7 @@ mod tests {
             // decode and verify graphs capture neither prefill intake nor host offload.
             for unit in [vec![],vec!["--prefill-rows","128","--prefill-waves","1"]] {
                 let mut extra=shape.clone();
-                extra.extend(["--core-view","k8-compact","--decode-rows","64","--max-sequences","64"]);
+                extra.extend(["--core-view","k8-compact","--decode-rows","64","--max-sequences","64","--mla-kv-cache","fp8"]);
                 extra.extend(unit);
                 let off=args(&[extra.clone(),vec!["--host-cache-bytes","0"]].concat())?;
                 let (off,_)=off.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?;
@@ -578,6 +578,9 @@ mod tests {
     #[test]
     fn ernie_private_launch_preserves_selected_mla_format() -> Result<()> {
         let cfg = cfg()?;
+        let omitted = args(&["--split-device", "1"])?;
+        assert_eq!(omitted.validate()?, KvFormats::DEFAULT);
+        assert_eq!(omitted.validate()?.mla, cuteafd_core::MlaKvLayout::I8);
         for format in ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"] {
             let args = args(&["--split-device", "1", "--decode-graphs", "false", "--mla-kv-cache", format])?;
             let (request, _) = args.request(&cfg, args.attention.core_view, vec![96 << 30; 2], vec![], Default::default())?;
@@ -608,14 +611,14 @@ mod tests {
     }
 
     #[test]
-    fn ernie_measured_default_graph_admission_is_topology_specific() -> Result<()> {
+    fn ernie_measured_fp8_graph_admission_is_topology_specific() -> Result<()> {
         let cfg = cfg()?;
         for (shape, gpus, sparks, expected) in [
             (vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"], 1, 2, vec![(180u64, 188u64)]),
             (vec!["--split-device", "1"], 2, 0, vec![(234u64, 282u64), (232u64, 280u64)]),
         ] {
             let mut extra = shape.clone();
-            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128", "--max-sequences", "64"]);
+            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128", "--max-sequences", "64", "--mla-kv-cache", "fp8"]);
             let parsed = args(&extra)?;
             let (request, _) = parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
@@ -650,7 +653,7 @@ mod tests {
             (vec!["--split-device", "1"], 2, 0, vec![282, 280], 1024, 1),
         ] {
             let mut extra = shape;
-            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--max-sequences", "64"]);
+            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--max-sequences", "64", "--mla-kv-cache", "fp8"]);
             let args = args(&extra)?;
             let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
@@ -670,6 +673,7 @@ mod tests {
             vec!["--core-view", "fp8-compact"],
             vec!["--core-view", "k8-compact", "--dspark", "false"],
             vec!["--core-view", "k8-compact", "--mla-kv-cache", "bf16"],
+            vec!["--core-view", "k8-compact"],
             vec!["--core-view", "k8-compact", "--mla-kv-cache", "i8"],
             vec!["--core-view", "k8-compact", "--mla-kv-cache", "i8:i8"],
             vec!["--core-view", "k8-compact", "--mla-kv-cache", "i4"],

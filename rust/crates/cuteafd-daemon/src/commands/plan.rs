@@ -65,6 +65,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 muse_kv: args.kv.muse,
                 ergo_kv: args.kv.ergo,
                 mla_kv: args.kv.mla,
+                ernie_mla_kv: args.kv.ernie_mla,
                 qwen_representation: cuteafd_loader::families::qwen4::resident::Qwen4Representation {
                     fp8_projections: args.fp8_decode, fp8_head: args.mtp_fp8_head },
                 qwen_attention_plan_rows: args.attention_plan_rows,
@@ -509,7 +510,7 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     args.coordinator_weight_budget_gib = Some(budget.value);
     resolved.insert("coordinator_weight_budget_gib".into(), setting(budget));
     if family == "ernie55_flash" {
-        resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
+        resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.ernie_mla.label()), None, "", "")));
         if args.speculator == "dspark" {
             resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some("fp8"), None, "", "")));
         }
@@ -773,6 +774,7 @@ fn resolve_plan_audio_config(args: &mut PlanArgs, cfg: &std::collections::BTreeM
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlanKv {
     pub(crate) mla: cuteafd_core::MlaKvLayout,
+    pub(crate) ernie_mla: cuteafd_core::MlaKvLayout,
     pub(crate) qwen: cuteafd_core::GqaRowServingLayout,
     pub(crate) dense_qwen: cuteafd_core::GqaRowServingLayout,
     pub(crate) dense_qwen_draft: cuteafd_core::GqaPlaneKvLayout,
@@ -794,7 +796,7 @@ pub(crate) struct PlanKv {
 impl Default for PlanKv {
     fn default() -> Self {
         let layout = cuteafd_loader::plan::layout::LayoutOptions::default();
-        Self { mla: layout.mla_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
+        Self { mla: layout.mla_kv, ernie_mla: layout.ernie_mla_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
             dense_qwen_draft: layout.dense_qwen_draft_kv_format(), minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
             ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
             step5: layout.step5_kv,
@@ -925,7 +927,7 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             "glm5_flash" => kv.mla = set.mla.map(|f| f.nope().and_then(cuteafd_core::MlaKvLayout::resolve))
                 .transpose()?.unwrap_or(cuteafd_core::MlaKvLayout::Fp8).glm_flash()?,
             // The six ERNIE MLA-DSA layers share this record. HCA has no format key.
-            "ernie55_flash" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
+            "ernie55_flash" => kv.ernie_mla = cuteafd_loader::families::ernie55_flash::KvFormats::resolve(&set)?.mla,
             // Kimi K3 / K3.1 and Hy4 serve BF16/FP8 records (FP8 default) and their opt-in K1
             // integer records (`i8`, `i8:i8`, `i4`, `i4:i8`) when their lane serving switch is on.
             "kimi_k3" => kv.mla = set.mla(kv.mla)?.k2_int_with(family, serving.kimi)?,
@@ -4559,13 +4561,25 @@ mod tests {
     #[test]
     fn ernie55_flash_selects_only_the_mla_record() {
         use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        let omitted = resolved_kv("ernie55_flash", &[]).unwrap();
+        assert_eq!(omitted.ernie_mla, MlaKvLayout::I8);
+        assert_eq!(omitted.mla, MlaKvLayout::Fp8);
+        let mut request = args(std::path::Path::new("/model"), 2, false);
+        request.mla_kv_cache = Some("fp8".parse().unwrap());
+        let config = [("MLA_KV_CACHE".into(), "i4".into())].into_iter().collect();
+        resolve_kv_config(&mut request, "ernie55_flash", &config).unwrap();
+        let layout = options(&request).unwrap().layout.unwrap();
+        assert_eq!(layout.ernie_mla_kv, MlaKvLayout::Fp8);
+        request.mla_kv_cache = None;
+        resolve_kv_config(&mut request, "ernie55_flash", &config).unwrap();
+        assert_eq!(options(&request).unwrap().layout.unwrap().ernie_mla_kv, MlaKvLayout::I4);
         for &layout in MlaKvLayout::ALL {
             for spelling in [layout.label(), layout.kernel_kv_cache(true)] {
                 let kv = resolved_kv("ernie55_flash", &[("MLA_KV_CACHE", spelling), ("DRAFT_KV_CACHE", "fp8")]).unwrap();
-                assert_eq!(kv.mla, layout);
+                assert_eq!(kv.ernie_mla, layout);
             }
         }
-        assert_eq!(resolved_kv("ernie55_flash", &[("MLA_KV_CACHE", "fp8:bf16")]).unwrap().mla, MlaKvLayout::Fp8);
+        assert_eq!(resolved_kv("ernie55_flash", &[("MLA_KV_CACHE", "fp8:bf16")]).unwrap().ernie_mla, MlaKvLayout::Fp8);
         let refused = |config: &[(&str, &str)]| format!("{:#}", resolved_kv("ernie55_flash", config).unwrap_err());
         assert!(refused(&[("DRAFT_KV_CACHE", "bf16")]).contains("stores fp8 only"));
         for key in ["GQA_KV_CACHE", "SWA_KV_CACHE"] {
@@ -4624,7 +4638,7 @@ mod tests {
                         assert!(result.is_ok(), "{family} {key}={label}: {result:?}");
                     } else if k2_selects(family, key, label) {
                         let kv = result.unwrap();
-                        assert!(kv.mla.int().is_some() || kv.ml4_draft.int().is_some() || kv.kimi_mla_draft.int().is_some()
+                        assert!((family == "ernie55_flash" && kv.ernie_mla.int().is_some()) || kv.mla.int().is_some() || kv.ml4_draft.int().is_some() || kv.kimi_mla_draft.int().is_some()
                             || kv.hy4_flash.has_int(), "{family} {key}={label}");
                     } else {
                         assert!(result.is_err(), "{family} {key}={label} must fail closed");

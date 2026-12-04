@@ -51,8 +51,8 @@ pub struct KvFormats {
 }
 
 impl KvFormats {
-    /// Family defaults: FP8 MLA records and FP8 dSpark rings.
-    pub const DEFAULT: Self = Self { mla: MlaKvLayout::Fp8, draft: DsparkRingKvLayout::Fp8 };
+    /// Family defaults: i8 MLA records (BF16 RoPE) and FP8 dSpark rings.
+    pub const DEFAULT: Self = Self { mla: MlaKvLayout::I8, draft: DsparkRingKvLayout::Fp8 };
 
     /// Resolve a launch's logical choices: the MLA latent from the MLA cache
     /// and the dSpark rings from the drafter cache. A BF16 drafter ring has no

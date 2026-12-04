@@ -318,7 +318,8 @@ mod tests {
         let config = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
             "/../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"
         )))?)?;
-        let geometry = TargetCacheGeometry::new(&config, 0, 1, 8, 2, 2, false, KvFormats::DEFAULT)?;
+        let formats = KvFormats { mla: cuteafd_core::MlaKvLayout::Fp8, ..KvFormats::DEFAULT };
+        let geometry = TargetCacheGeometry::new(&config, 0, 1, 8, 2, 2, false, formats)?;
         let rank = Rc::new(CacheRank::new(vec![stream], geometry, 256)?);
         let family = TargetPrefix::new(vec![rank.clone()])?;
         let owners = family.snapshot_owners();
@@ -433,12 +434,13 @@ mod tests {
         for id in 0..2 { fixture.configure_memory(&library, id, 2 << 30)?; }
         let seed = include_bytes!("../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json");
         let config = Ernie55FlashConfig::from_hf(&serde_json::from_slice(seed)?)?;
+        let formats = KvFormats { mla: cuteafd_core::MlaKvLayout::Fp8, ..KvFormats::DEFAULT };
         let mut ranks = Vec::new();
         let mut contexts = Vec::new();
         for id in 0..2 {
             let device = Device { library: &library, id };
             let stream = Rc::new(Stream::new(device)?);
-            let geometry = TargetCacheGeometry::for_rank(&config,id as usize,2,8,2,2,true,KvFormats::DEFAULT,context)?;
+            let geometry = TargetCacheGeometry::for_rank(&config,id as usize,2,8,2,2,true,formats,context)?;
             let rank = Rc::new(CacheRank::new(vec![stream.clone()],geometry,128)?);
             let ctx = DraftContext::new(stream,id as usize,&draft_context_arena(id as usize, 128, 1, geometry.slots)?,
                 &draft_ring_arena(id as usize, geometry.slots)?,cuteafd_ffi::V41DsparkCache::descriptor_bytes(geometry.slots)?,geometry.slots)?;
@@ -447,7 +449,7 @@ mod tests {
         }
         let family = TargetPrefix::with_draft(ranks.clone(), CoreView::K8Compact, contexts.clone(), None)?;
         let layout = family.layout();
-        assert_eq!(layout.host_geometry(), TargetCacheGeometry::host_geometry(&config,2,true,KvFormats::DEFAULT)?);
+        assert_eq!(layout.host_geometry(), TargetCacheGeometry::host_geometry(&config,2,true,formats)?);
         assert_eq!(layout.page_owners, if context { PageOwners::Parity } else { PageOwners::Uniform });
         let copy = CudaCopyEngine::registered_retained(&library,vec![],family.snapshot_owners())?;
         // Use a fixed, small-enough fixture chunk covering each real slab.

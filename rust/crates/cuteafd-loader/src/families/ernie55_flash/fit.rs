@@ -664,11 +664,12 @@ impl FitRequest {
     /// Graphs capture only decode/verify sections (at most `decode_rows`
     /// wide) and no host offload, so the layout's census holds for any
     /// admitted prefill unit and wave count, with retained host off or on.
+    /// The census was measured with FP8 MLA, not the release i8 default.
     /// The stock measured ABI allocated all 64 physical state slots. Smaller
     /// banks change captured descriptors/offsets and need a separate census.
     pub(crate) fn graph_layout(&self, cfg: &Ernie55FlashConfig, view: CoreView)
         -> Option<crate::serving_capacity::ernie55_graphs::ErnieGraphLayout> {
-        if view != CoreView::K8Compact || self.formats != KvFormats::DEFAULT
+        if view != CoreView::K8Compact || self.formats.mla != cuteafd_core::MlaKvLayout::Fp8
             || !self.drafter || (self.gpu_bytes.len() == 2 && !self.draft_tp2) || self.decode_rows != 64
             || self.state_slots != SLOT_CAPACITY as usize
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
@@ -1777,7 +1778,8 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         }
         // Measured K8/FP8 exact census permits auto placement, but the same
         // working-set policy object cannot be attached to an unmeasured core or row geometry.
-        let graph = FitRequest { state_slots: 64, ..graph };
+        let graph = FitRequest { state_slots: 64,
+            formats: KvFormats { mla: cuteafd_core::MlaKvLayout::Fp8, ..KvFormats::DEFAULT }, ..graph };
         let layout = graph.graph_layout(&cfg, CoreView::K8Compact);
         let graph_opts = EagerServing { concurrency: 64, ..graph_opts };
         let measured = FitRequest { onboard: Onboard::Auto,

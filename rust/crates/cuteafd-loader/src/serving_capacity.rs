@@ -167,6 +167,8 @@ pub struct CacheOptions {
     pub muse_kv: crate::families::muse_spark::cache::MuseKvFormats,
     pub ergo_kv: crate::families::ergo::cache::ErgoKvFormats,
     pub mla_kv: cuteafd_core::MlaKvLayout,
+    /// ERNIE MLA-DSA record; independent of other MLA families (default i8).
+    pub ernie_mla_kv: cuteafd_core::MlaKvLayout,
     /// Hy4-flash DSA and SWA-512 ring records (`MLA_KV_CACHE` and `SWA_KV_CACHE`, default `i8`/`i8`).
     pub hy4_flash_kv: crate::families::hy4_flash::records::KvFormats,
     /// One staged prefill unit (one wave's rows): the largest step a shared
@@ -199,6 +201,7 @@ impl Default for CacheOptions {
             muse_kv: crate::families::muse_spark::cache::MuseKvFormats::DEFAULT,
             ergo_kv: crate::families::ergo::cache::ErgoKvFormats::DEFAULT,
             mla_kv: cuteafd_core::MlaKvLayout::Fp8,
+            ernie_mla_kv: crate::families::ernie55_flash::KvFormats::DEFAULT.mla,
             hy4_flash_kv: crate::families::hy4_flash::records::DEFAULT_KV,
             prefill_rows: 4096,
             prefill_span_rows: 0,
