@@ -42,3 +42,9 @@ All four views pass the quality gate, speculation lossless and the template
 and tool-call checks. The `original` view admits a smaller pool because its
 BF16 core is larger. The `fp8-compact` readiness is a single launch; its cause
 is not known.
+
+## Changelog
+
+| Version | Date | Change | Basic eval |
+| --- | --- | --- | --- |
+| v8 | 2026-12-04 | Published benchmarks | <a href="../../benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min/report.svg"><img src="../../benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-1rtx-2spark-ernie55f-mc-k8-compact-min/card.svg" width="360" alt="ERNIE-5.5-Flash-Preview-EXL3-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/report.svg"><img src="../../benchmarks/ernie55_flash/2026-12-04-smoke-ernie-5-5-flash-preview-exl3-k4-mc-2rtx-ernie55f-mc-k8-compact-max/card.svg" width="360" alt="ERNIE-5.5-Flash-Preview-EXL3-K4-MC (exl3-k4) (2× RTX)"></a> |
