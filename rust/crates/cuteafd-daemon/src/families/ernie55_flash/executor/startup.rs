@@ -611,13 +611,23 @@ fn ernie_publication_precedes_allocation_and_reuses_shared_ready_and_first() {
         let body = source.split_once(name).unwrap().1.split_once(next).unwrap().0;
         let publish = body.find("publish_allocating_fit(&solved, &request, &measured, checkpoint.core_view(), &library, program_manifest)").unwrap();
         assert!(body.find("RuntimeInventory::measure(").unwrap() < publish);
-        assert!(body.find("fit::solve(").unwrap() < publish);
+        let measure = body.find("measured_request(request, &measured)").unwrap();
+        let admission = body.find("admitting_fit(&cfg, input, &inventory").unwrap();
+        assert!(measure < admission && admission < publish);
         assert!(publish < body.find("experts::open(").unwrap());
         assert!(publish < body.find("RankWeights::load(").unwrap());
         if let Some(local) = body.find("PreparedPairExperts::new(") {
             assert!(publish < local);
         }
     }
+    let admission = source.split_once("fn admitting_fit(").unwrap().1.split_once("fn artifact_hash(").unwrap().0;
+    let mut steps = admission;
+    for step in ["fit::solve(", "HostMapping::for_staging()", "let mut selected = solve(request)?",
+        "staged.fill(", "request.host_mapping.record(", "selected = solve(request)?"] {
+        steps = steps.split_once(step).unwrap_or_else(|| panic!("missing or out-of-order mapping admission step {step}")).1;
+    }
+    assert!(admission.contains("selected.measured_host_mapping.as_ref() == Some(&costs)"));
+    assert!(admission.contains("staged.seal(&costs)?;"));
     assert!(source.contains(r#""native_sha256": artifact_hash(library.loaded_path(), "native")"#));
     let serve = source.split_once("pub(crate) unsafe fn serve_target(").unwrap().1
         .split_once("pub(crate) unsafe fn with_spark_target<").unwrap().0;
@@ -676,7 +686,7 @@ fn ernie55_flash_measures_native_preload_before_admitting_workers() {
     let mut next = startup;
     for stage in ["NativeLibrary::load_for_experts", "Device { id: gpu", "RuntimeInventory::measure",
         "&[gpu], InventoryPhase::PreWeight", "programs.load_matching(", "preload_local_modules",
-        "measured_request(request, &measured)", "fit::solve(", "experts::open(", "RankWeights::load("] {
+        "measured_request(request, &measured)", "admitting_fit(&cfg, input, &inventory", "experts::open(", "RankWeights::load("] {
         next = next.split_once(stage).unwrap_or_else(|| panic!("missing or out-of-order Spark startup step {stage}")).1;
     }
     assert_eq!(startup.matches("RuntimeInventory::measure").count(), 1);

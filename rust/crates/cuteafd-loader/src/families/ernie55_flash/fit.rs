@@ -330,7 +330,7 @@ impl HostMapping {
     pub fn for_staging() -> Self { Self { discover: true, ..Default::default() } }
 
     pub fn record(&mut self, payload: u64, ranks: Vec<u64>) -> Result<()> {
-        ensure!(payload > 0 && !ranks.is_empty(), "empty host mapping sample");
+        ensure!(self.discover && payload > 0 && !ranks.is_empty(), "invalid staged host mapping sample");
         // Samples for a released suffix can guide another candidate. Its physical
         // allocation must still be staged again before the runtime can accept it.
         for (_, upper) in self.samples.range_mut((std::ops::Bound::Excluded(payload), std::ops::Bound::Unbounded)) {
