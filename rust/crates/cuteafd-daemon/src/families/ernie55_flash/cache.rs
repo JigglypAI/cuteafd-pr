@@ -1075,11 +1075,14 @@ impl PrefixFamily for TargetPrefix<'_> {
         p.pending = false;
         Ok(())
     }
-    fn copy_rows(&self, copy: TailCopy) -> std::result::Result<(), BoxError> {
-        let owner = match self.layout.page_owners {
-            PageOwners::Parity => Some((copy.from & 1) as u8),
+    fn page_device(&self, page: u32) -> Option<u8> {
+        match self.layout.page_owners {
+            PageOwners::Parity => Some((page & 1) as u8),
             PageOwners::Uniform => None,
-        };
+        }
+    }
+    fn copy_rows(&self, copy: TailCopy) -> std::result::Result<(), BoxError> {
+        let owner = self.page_device(copy.from);
         if copy.owner != owner || (owner.is_some() && copy.from % 2 != copy.to % 2) {
             return Err("ERNIE COW owner and page parity differ".into());
         }
