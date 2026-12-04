@@ -165,7 +165,7 @@ pub fn mla_contracts(format: MlaKvLayout, stride: usize) -> Vec<MlaContract> {
             pointers: &["query","cache","selected","lengths","sink","latent","lse","scratch"],
             geometry: serde_json::json!({"heads":64,"latent":512,"rope":64,"union":2176,"scale":0.0625,
                 "record_bytes":bytes,"kv_cache":record,"max_splits":8,"split_chunk":288,
-                "partial_fmt":"fp16","runtime_sm_count":true}),
+                "partial_fmt":"bf16","runtime_sm_count":true}),
         },
         MlaContract {
             name: "ernie55_mla_phase".into(),
@@ -243,7 +243,8 @@ pub fn context_contracts(format: MlaKvLayout) -> Vec<MlaContract> {
         op("combine", &["o0", "l0", "o1", "l1", "sink", "out"], json!({"heads":64,"has_sink":true})),
         op(&format!("partial_{}", format.program_tag()),
             &["query","cache","selected","lengths","latent","lse","scratch"],
-            json!({"record_bytes": format.record_bytes(), "heads":64, "lse_base":2, "has_sink":false, "runtime_sm_count":true, "max_rows":64})),
+            json!({"record_bytes": format.record_bytes(), "heads":64, "lse_base":2, "has_sink":false, "runtime_sm_count":true, "max_rows":64,
+                "partial_fmt":"bf16", "kv_cache":format.kernel_kv_cache(true), "max_splits":8, "split_chunk":288})),
     ]
 }
 

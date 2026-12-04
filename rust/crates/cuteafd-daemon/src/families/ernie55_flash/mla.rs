@@ -566,11 +566,14 @@ mod tests {
                     "kv_cache": format.kernel_kv_cache(true),
                     "max_splits": 8,
                     "split_chunk": 288,
-                    "partial_fmt": "fp16",
+                    "partial_fmt": "bf16",
                     "runtime_sm_count": true,
                 }),
             };
             contract.validate(&spec, 64, 4096).unwrap();
+            spec.geometry["partial_fmt"] = serde_json::json!("fp16");
+            assert!(contract.validate(&spec, 64, 4096).is_err());
+            spec.geometry["partial_fmt"] = serde_json::json!("bf16");
             spec.scratch.clear();
             assert!(contract.validate(&spec, 64, 4096).is_err());
             spec.scratch.insert("scratch".into(), 528_384 * u64::from(capacity));
