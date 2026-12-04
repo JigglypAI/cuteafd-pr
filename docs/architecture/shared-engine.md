@@ -143,12 +143,12 @@ All of this is in [daemon/shared/serve/lanes.rs](../../rust/crates/cuteafd-daemo
 - **`try_map(setup)`** (`:36`) constructs each lane's owners with the lease
   that later runs the lane, so lane index = owner identity end to end. For
   example, V4.1 opens its Spark endpoint per lane with `lane.index()`
-  ([v41_native_serve.rs:453](../../rust/crates/cuteafd-daemon/src/families/deepseek_v41/v41_native_serve.rs#L453)).
+  ([v41_native_serve.rs:589](../../rust/crates/cuteafd-daemon/src/families/deepseek_v41/v41_native_serve.rs#L589)).
   The Spark worker then routes decode rows of endpoint lane *n* to decode owner
-  *n* (`execution_owner`, [transport/worker_selection.rs:84](../../rust/crates/cuteafd-transport/src/worker_selection.rs#L84)).
+  *n* (`execution_owner`, [transport/worker_selection.rs:88](../../rust/crates/cuteafd-transport/src/worker_selection.rs#L88)).
   A second lane's bytes are a planner charge made before allocation and
   labelled per lane: see the `lane {lane} …` demands in
-  [loader/placement/families/deepseek_v41/owners.rs:179](../../rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/owners.rs#L179).
+  [loader/placement/families/deepseek_v41/owners.rs:494](../../rust/crates/cuteafd-loader/src/placement/families/deepseek_v41/owners.rs#L494).
 - **`LaneCommit` + `lanes::commit`** (`:122`, `:136`) end every round. A
   round's commit runs in four steps:
   1. `begin` enqueues both halves: the target's cache or state commit, and the
