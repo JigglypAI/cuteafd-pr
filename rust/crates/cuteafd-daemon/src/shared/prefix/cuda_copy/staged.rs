@@ -100,6 +100,7 @@ impl CudaCopyEngine<'_> {
         let registered = self.streams.iter().map(|rank| rank[0].device.id).collect::<std::collections::BTreeSet<_>>();
         let sampled = staged.before.iter().map(|(device, _)| *device).collect::<std::collections::BTreeSet<_>>();
         ensure!(sampled == registered, "staged host mapping and cache devices differ");
+        self.staged_device = Some(Device { library: self.library, id: staged.before[0].0 });
         self.staged = Some(staged);
         Ok(())
     }

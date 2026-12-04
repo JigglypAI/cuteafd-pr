@@ -1226,6 +1226,43 @@ fn installed_ernie55_whole_lead_dspark_has_full_outer_and_two_rollback_owners() 
 }
 
 #[test]
+#[ignore = "reads the installed ERNIE MC checkpoint and native manifest"]
+fn installed_ernie55_staged_host_headroom_constrains_auto_context() -> Result<()> {
+    use crate::families::ernie55_flash::{fit, KvFormats};
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    let input = PlanInput::open_view(&CheckpointView::select(&snapshot(), CoreView::K8Compact)?)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+    let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").unwrap());
+    let mut options = testing::SimCluster::rtx_pro(2, 0).host_gib(256, 256).plan_options();
+    let layout = options.layout.as_mut().unwrap();
+    layout.rtx_bytes = vec![96 << 30; 2];
+    layout.host_cache_bytes = None;
+    layout.concurrency = 1;
+    layout.native_mtp_layers = 3;
+    layout.tp2_dflash = true;
+    layout.decode_graphs = false;
+    let prefill = prefill_shape(0, fit::serving_prefill_limits(true, 0), PrefillOverrides::default())?;
+    let mut request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 0, 1, prefill,
+        KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?;
+    request.host_mapping = fit::HostMapping::for_staging();
+    cuteafd_core::memory_policy::MemoryPolicy { kv_min: Some(256), ..Default::default() }.scoped(|| -> Result<()> {
+        let solve = |r: &fit::FitRequest| fit::solve(&cfg, &input, &inventory, r, Some(&manifest)).map_err(anyhow::Error::msg);
+        let initial = solve(&request)?;
+        let budget = initial.host_cache_bytes - initial.host_geometry.chunk_bytes();
+        request.host_mapping.limit_host_payload(budget)?;
+        let bounded = solve(&request)?;
+        assert!(bounded.served_context < initial.served_context && bounded.host_cache_bytes <= budget);
+        assert!(bounded.measured_host_mapping.is_none());
+        request.pool.context = crate::placement::planner::Context::pinned(initial.served_context);
+        assert!(solve(&request).is_err(), "an explicit context must pay for its full host payload");
+        eprintln!("retained host headroom {budget} B: context {} -> {}, payload {} -> {}",
+            initial.served_context, bounded.served_context, initial.host_cache_bytes, bounded.host_cache_bytes);
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "reads the installed ERNIE MC checkpoint and native manifest; replays measured startup preweight"]
 fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     use crate::families::ernie55_flash::{fit, KvFormats};

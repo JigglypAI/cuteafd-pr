@@ -118,6 +118,7 @@ pub(crate) struct CudaCopyEngine<'a> {
     streams: Vec<[StreamState<'a>; 2]>,
     mapping: Option<HostMapping>,
     staged: Option<StagedChunks>,
+    staged_device: Option<Device<'a>>,
     next_event: u64,
     started: Instant,
     runtime: Option<CudaRuntime>,
@@ -204,7 +205,7 @@ impl<'a> CudaCopyEngine<'a> {
         tracing::info!(target: "cuteafd::host_cache", mechanism = mechanism.name(), devices = streams.len(),
             runtime_version = runtime.as_ref().map(CudaRuntime::version).unwrap_or(0),
             "host snapshot cache copy mechanism");
-        Ok(Self { library, template, regions, chunks: Vec::new(), streams, mapping: None, staged: None, next_event: 0,
+        Ok(Self { library, template, regions, chunks: Vec::new(), streams, mapping: None, staged: None, staged_device: None, next_event: 0,
             started: Instant::now(), runtime, submissions: 0, batch_dsts: Vec::new(),
             batch_srcs: Vec::new(), batch_sizes: Vec::new(), ordered: Vec::new(), routed: Vec::new(), owners: Vec::new(), retained: Vec::new() })
     }
@@ -335,6 +336,7 @@ impl PinnedMemory for CudaCopyEngine<'_> {
     fn release_chunk(&mut self, chunk: HostChunk) -> Result<()> {
         self.synchronize(Stream::Store)?;
         self.synchronize(Stream::Restore)?;
+        let _lead = self.staged_device.map(|device| device.enter()).transpose()?;
         let mut buffer = self.chunks.get_mut(chunk.id as usize).and_then(Option::take)
             .context("host cache chunk already released")?;
         self.library.free_host_buffer(&mut buffer)
@@ -439,6 +441,10 @@ impl Drop for CudaCopyEngine<'_> {
             tracing::error!(%error, "host cache drain failed; retaining pinned and device copy storage");
             return;
         }
+        let _lead = match self.staged_device.map(|device| device.enter()).transpose() {
+            Ok(guard) => guard,
+            Err(error) => { tracing::error!(%error, "cannot enter staged device to free prefix slabs"); return; }
+        };
         for buffer in self.chunks.iter_mut().flatten() {
             let _ = self.library.free_host_buffer(buffer);
         }
