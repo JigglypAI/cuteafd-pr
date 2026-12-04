@@ -167,8 +167,8 @@ pub(crate) unsafe fn with_resident_pair<T>(
         super::pair_remote::PairRemote::new(link, spark.working.spark_layers.clone())
     }).transpose()?;
     let weights = [
-        RankWeights::load(devices[0], &programs[0], checkpoint, &cfg, 0, 2, rows, left.context, left.static_weights)?,
-        RankWeights::load(devices[1], &programs[1], checkpoint, &cfg, 1, 2, rows, right.context, right.static_weights)?,
+        RankWeights::load(devices[0], &programs[0], checkpoint, &cfg, 0, 2, rows, left.context, left.static_weights, request.attention)?,
+        RankWeights::load(devices[1], &programs[1], checkpoint, &cfg, 1, 2, rows, right.context, right.static_weights, request.attention)?,
     ];
     let mut ranks = [
         RankExecutor::new(&weights[0], &programs[0], &cfg, left.cache, head_rows, left.workspace)?,
@@ -520,7 +520,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     let remote = &solved.spark.as_ref().context("ERNIE fit requires remote experts")?.working.spark_layers;
     let link = experts::open(&library, gpu, peers, input, &solved)?;
     let weights = RankWeights::load(device, &programs, checkpoint, &cfg, 0, 1, request.stage_rows,
-        target.context, target.static_weights)?;
+        target.context, target.static_weights, request.attention)?;
     let mut rank = RankExecutor::new(&weights, &programs, &cfg, target.cache, request.decode_rows as usize, target.workspace)?;
     if request.drafter {
         let [admitted] = solved.draft_ranks.as_slice() else { anyhow::bail!("ERNIE Spark draft rank count") };
@@ -661,6 +661,7 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256, 256).plan_options();
         let layout = options.layout.as_mut().unwrap();
         layout.rtx_bytes = vec![96 << 30; gpus];
+        layout.weight_budget_bytes = 73 << 30;
         layout.spark_bytes = 115 << 30;
         layout.spark_rank_bytes = vec![115 << 30; sparks];
         layout.host_cache_bytes = match host { "0" => Some(0), "4GiB" => Some(4 << 30), _ => None };
@@ -680,9 +681,10 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
         })?;
         let mut pool = PoolFacts::new(Context::resolve(cfg.max_position, Some(32768)), Some(2 << 20), UNIT_TOKENS);
         pool.target = Some(3 << 20);
-        let raw = fit::FitRequest { gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
+        let raw = fit::FitRequest { attention: cuteafd_loader::placement::AttentionPlacement::Layers, gpu_bytes: vec![96 << 30; gpus], spark_bytes: vec![115 << 30; sparks],
+            resident_weight_limit: cuteafd_loader::placement::ResidentWeights(73 << 30),
             drafter, draft_tp2, formats: KvFormats::DEFAULT, pool, onboard: if gpus == 2 && sparks > 0 { Onboard::Layers(12) } else { Onboard::Auto }, decode_rows,
-            device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,
+            state_slots: 8, device_sampling: None, prefill_waves: waves, stage_rows: unit_rows as usize,
             prefix_mark_slots: 0, host_cache_enabled: false, host_quota: if host == "0" { None } else {
                 Some(fit::HostQuota { explicit: (host == "4GiB").then_some(4 << 30),
                     host_total: if host == "auto" { 256 << 30 } else { 0 }, concurrency: 8 })
@@ -704,11 +706,11 @@ fn eager_request_matches_independent_scheduler_inputs() -> Result<()> {
             let mut refused_layout = layout.clone();
             refused_layout.onboard = Some(cuteafd_loader::placement::OnboardSetting::Layers(42));
             let error = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,
-                &refused_layout, sparks, decode_rows, prefill, KvFormats::DEFAULT).unwrap_err();
+                &refused_layout, sparks, decode_rows, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers).unwrap_err();
             assert!(error.to_string().contains("SPARK_COUNT=0"));
         }
         let measured = vec![fit::Preweight { total: 96 << 30, free: 95 << 30, modules: 64 << 20 }; gpus];
-        let planner = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, decode_rows, prefill, KvFormats::DEFAULT)?
+        let planner = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, decode_rows, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers)?
             .record_preweight(measured.clone())?;
         let scheduler = prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, raw, 8, &mut prefix, SelectPlacement::Device, false)?
             .record_preweight(measured)?;

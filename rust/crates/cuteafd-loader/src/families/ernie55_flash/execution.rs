@@ -7,8 +7,8 @@ use super::{kv, Ernie55FlashConfig, KvAdmission, KvFormats};
 use anyhow::{ensure, Result};
 use crate::serving_capacity::WeightArenaLayout;
 
-/// One logical prefix page is shared by every coordinator rank. MLA layers are
-/// owned per layer, whereas each rank holds a copy of every HCA page.
+/// One prefix page spans all coordinator ranks. MLA records partition by
+/// layer or by physical page parity; each rank retains every HCA page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetCacheGeometry {
     pub pages: usize,
@@ -20,13 +20,26 @@ pub struct TargetCacheGeometry {
 impl TargetCacheGeometry {
     pub fn new(cfg: &Ernie55FlashConfig, rank: usize, ranks: usize, pages: usize,
         slots: usize, marks: usize, draft: bool, formats: KvFormats) -> Result<Self> {
-        ensure!(matches!(ranks, 1 | 2) && rank < ranks, "ERNIE target rank geometry");
-        ensure!(pages > 0 && slots > 0 && slots <= kv::SLOT_CAPACITY as usize,
-            "ERNIE target cache capacity");
-        Ok(Self { pages, slots, marks, kv: KvAdmission::new(cfg, rank, ranks, draft, formats) })
+        Self::for_rank(cfg, rank, ranks, pages, slots, marks, draft, formats, false)
     }
 
-    pub fn page_bytes(self) -> u64 { self.kv.unit_bytes() }
+    pub fn for_rank(cfg: &Ernie55FlashConfig, rank: usize, ranks: usize, pages: usize,
+        slots: usize, marks: usize, draft: bool, formats: KvFormats, context: bool) -> Result<Self> {
+        ensure!(matches!(ranks, 1 | 2) && rank < ranks && (!context || ranks == 2), "ERNIE target rank geometry");
+        ensure!(pages > 0 && slots > 0 && slots <= kv::SLOT_CAPACITY as usize,
+            "ERNIE target cache capacity");
+        Ok(Self { pages, slots, marks, kv: KvAdmission::for_rank(cfg, rank, ranks, draft, formats, context) })
+    }
+
+    pub fn mla_pages(self) -> usize {
+        match self.kv.context_rank {
+            Some(0) => self.pages.div_ceil(2),
+            Some(_) => self.pages / 2,
+            None => self.pages,
+        }
+    }
+
+    pub fn page_bytes_for(self, page: usize) -> u64 { self.kv.page_bytes(page) }
 
     /// Both complete pending planes are preserved: E2's circular state has
     /// 256 rows, not the 128 source rows in one compression group.
@@ -71,9 +84,15 @@ impl TargetCacheGeometry {
             "ERNIE host snapshot rank geometry differs");
         let sum = |bytes: fn(Self) -> u64| ranks.iter().try_fold(0u64, |n, &r|
             n.checked_add(bytes(r))).context("ERNIE host snapshot slab bytes overflow");
+        let context = first.kv.context_rank.is_some();
+        ensure!(ranks.iter().enumerate().all(|(i, rank)| rank.kv.context_rank == context.then_some(i))
+            && (!context || ranks.len() == 2), "ERNIE retained host MLA rank ownership differs");
+        let page_bytes = ranks.iter().map(|r| r.page_bytes_for(0)).sum();
+        ensure!(ranks.iter().map(|r| r.page_bytes_for(1)).sum::<u64>() == page_bytes,
+            "ERNIE retained host page bytes depend on parity");
         Ok(cuteafd_core::prefix::HostCacheGeometry {
             unit_rows: kv::UNIT_TOKENS,
-            page_bytes: sum(Self::page_bytes)?,
+            page_bytes,
             mark_bytes: sum(Self::mark_bytes)?,
             draft_bytes: sum(Self::draft_mark_bytes)?,
             draft_page_bytes: 0,
@@ -106,7 +125,7 @@ impl TargetCacheGeometry {
         Ok(())
     }
 
-    pub fn pool_bytes(self) -> u64 { self.pages as u64 * self.page_bytes() }
+    pub fn pool_bytes(self) -> u64 { self.kv.pool_bytes(self.pages as u64 * kv::UNIT_TOKENS) }
     pub fn live_state_bytes(self) -> u64 { self.slots as u64 * self.mark_bytes() }
     pub fn snapshot_bytes(self) -> u64 { self.marks as u64 * self.mark_bytes() }
 
@@ -133,6 +152,36 @@ impl TargetCacheGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_pages_partition_mla_and_preserve_complete_host_slabs() -> Result<()> {
+        let cfg = Ernie55FlashConfig::from_hf(&super::super::tests::published())?;
+        for &mla in <cuteafd_core::MlaKvLayout as cuteafd_core::PhysicalKvLayout>::ALL {
+            let formats = KvFormats { mla, ..KvFormats::DEFAULT };
+            for pages in [1, 2, 3, 8192, 8193] {
+                let make = |context| (0..2).map(|rank|
+                    TargetCacheGeometry::for_rank(&cfg, rank, 2, pages, 4, 2, rank == 0, formats, context)
+                ).collect::<Result<Vec<_>>>();
+                let (layers, split) = (make(false)?, make(true)?);
+                assert_eq!(TargetCacheGeometry::host_geometry_for_ranks(&split)?, TargetCacheGeometry::host_geometry_for_ranks(&layers)?);
+                assert_eq!(split[0].mla_pages() + split[1].mla_pages(), pages);
+                let tokens = pages as u64 * kv::UNIT_TOKENS;
+                let bytes = |ranks: &[TargetCacheGeometry]| ranks.iter().map(|r| r.pool_bytes()).sum::<u64>();
+                assert_eq!(bytes(&split), bytes(&layers));
+                for (rank, geometry) in split.iter().enumerate() {
+                    let k = geometry.kv;
+                    let rows = geometry.mla_pages() as u64 * kv::UNIT_TOKENS;
+                    assert_eq!(k.owned_mla_layers, 6);
+                    assert_eq!(k.mla_bytes(tokens), 6 * rows * mla.record_bytes() as u64);
+                    assert_eq!(k.indexer_bytes(tokens), 6 * rows * kv::INDEXER_KEY_BYTES as u64);
+                    assert_eq!(k.hca_bytes(tokens), layers[rank].kv.hca_bytes(tokens));
+                    assert_eq!(k.pool_tokens_in(k.pool_bytes(tokens)), tokens);
+                    assert_eq!(k.pool_tokens_in(k.pool_bytes(tokens) - 1), tokens - kv::UNIT_TOKENS);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn retained_host_slabs_preserve_each_physical_rank_and_draft_state() -> Result<()> {
@@ -179,11 +228,11 @@ mod tests {
             let one = TargetCacheGeometry::new(&cfg, 0, 1, 1024, 64, 2, false, formats).unwrap();
             let pair = [0, 1].map(|rank|
                 TargetCacheGeometry::new(&cfg, rank, 2, 1024, 64, 2, false, formats).unwrap());
-            assert_eq!(one.page_bytes(), 6 * (mla.record_bytes() as u64 + 132) * 256 + 37 * 1728);
-            assert_eq!(pair[0].page_bytes(), 3 * (mla.record_bytes() as u64 + 132) * 256 + 37 * 1728);
-            assert_eq!(pair[0].page_bytes(), pair[1].page_bytes());
-            assert_eq!(pair[0].page_bytes() + pair[1].page_bytes(),
-                one.page_bytes() + one.kv.hca_bytes(kv::UNIT_TOKENS));
+            assert_eq!(one.page_bytes_for(0), 6 * (mla.record_bytes() as u64 + 132) * 256 + 37 * 1728);
+            assert_eq!(pair[0].page_bytes_for(0), 3 * (mla.record_bytes() as u64 + 132) * 256 + 37 * 1728);
+            assert_eq!(pair[0].page_bytes_for(0), pair[1].page_bytes_for(0));
+            assert_eq!(pair[0].page_bytes_for(0) + pair[1].page_bytes_for(0),
+                one.page_bytes_for(0) + one.kv.hca_bytes(kv::UNIT_TOKENS));
             assert_eq!(one.mark_bytes(), 37 * (128 * 584 + 2 * 256 * 512 * 4));
             assert_eq!(TargetCacheGeometry::total_mark_bytes(&cfg, 2, false, formats),
                 pair.iter().map(|rank| rank.mark_bytes()).sum::<u64>());
@@ -225,14 +274,14 @@ pub struct WorkspaceAdmission {
 
 impl WorkspaceAdmission {
     pub fn new(rows: usize, head_rows: usize, rank: usize, ranks: usize, context: usize,
-        mla_stride: usize, projection: usize, ordinary_slots: usize) -> Result<Self> {
+        mla_stride: usize, projection: usize, ordinary_slots: usize, state_slots: usize, context_mla: Option<cuteafd_core::MlaKvLayout>) -> Result<Self> {
         ensure!((1..=rows).contains(&head_rows), "ERNIE selected head capacity");
         ensure!((1..=crate::serving_capacity::prefill_waves::MAX_WAVES as usize).contains(&ordinary_slots),
             "ERNIE ordinary prefill slot count");
         Ok(Self {
             ordinary_slots,
             ordinary: ordinary_unit_layout(rows, ranks)?.bytes(),
-            attention: SectionLayout::new(rows, context, mla_stride, ranks)?.backing.bytes(),
+            attention: SectionLayout::for_placement(rows, context, mla_stride, ranks, state_slots, context_mla.map(|format| (format, head_rows)))?.backing.bytes(),
             projection,
             phases: target_phase_bytes(context),
             head: target_head_layout(head_rows, rank, ranks)?.bytes(),
@@ -243,7 +292,7 @@ impl WorkspaceAdmission {
 
 #[test]
 fn admitted_waves_only_replicate_ordinary_slot_storage() -> Result<()> {
-    let workspace = |slots| WorkspaceAdmission::new(64, 16, 0, 2, 4096, 576, 0, slots);
+    let workspace = |slots| WorkspaceAdmission::new(64, 16, 0, 2, 4096, 576, 0, slots, 64, None);
     let mut baseline = workspace(1)?;
     let max = crate::serving_capacity::prefill_waves::MAX_WAVES as usize;
     for waves in 1..=max {
@@ -279,7 +328,7 @@ fn ordinary_unit_views_match_target_geometry() -> Result<()> {
     for rows in [1,64,2752,4096] {
         for ranks in [1,2] {
             let plan=ordinary_unit_layout(rows,ranks)?;
-            let section = SectionLayout::new(rows, 4096, 640, ranks)?;
+            let section = SectionLayout::new(rows, 4096, 640, ranks, 64)?;
             assert_eq!(section.hca.view("vha_partial").unwrap().len(),rows*16*512*4);
             assert_eq!(section.hca.view("query").unwrap().len(),rows*64/ranks*512*2);
             assert_eq!(section.hca.view("group_in").unwrap().len(),rows*4096*2);
@@ -370,7 +419,7 @@ fn ordinary_pair_transport_owns_each_receive_plane_once() -> Result<()> {
         let p = PairTransportAdmission::new(rows, 64, false)?;
         let ordinary = ordinary_unit_layout(rows, 2)?;
         assert_eq!(p.receive[PairTransportAdmission::VHA], ordinary.view("residual").unwrap().bytes());
-        assert_eq!(p.receive[PairTransportAdmission::VHA], SectionLayout::new(rows, 4096, 640, 2)?.hca.view("vha_partial").unwrap().len());
+        assert_eq!(p.receive[PairTransportAdmission::VHA], SectionLayout::new(rows, 4096, 640, 2, 64)?.hca.view("vha_partial").unwrap().len());
         assert_eq!(p.receive[PairTransportAdmission::OUTPUT], ordinary.view("partial").unwrap().bytes());
         assert_eq!(p.receive[PairTransportAdmission::LATENT], ordinary.view("latent_partial").unwrap().bytes());
         assert_eq!(p.bytes_per_rank(), rows * (32768 + 16384 + 8192) + 512);
@@ -391,8 +440,9 @@ pub const SELECTOR_SCRATCH: [(&str, usize); 6] = [
 
 /// Split-K scratch stride (bytes per row) for ERNIE 5.5 Flash MLA-DSA and HCA.
 pub const MLA_ATTENTION_SCRATCH_PER_ROW: usize = 528_384;
-pub const HCA_ATTENTION_SCRATCH_PER_ROW_TP1: usize = 264_192;
-pub const HCA_ATTENTION_SCRATCH_PER_ROW_TP2: usize = 132_096;
+/// Four splits per head, each storing 512 FP32 accumulators and two FP32 softmax statistics.
+pub const HCA_ATTENTION_SCRATCH_PER_ROW_TP1: usize = 526_336;
+pub const HCA_ATTENTION_SCRATCH_PER_ROW_TP2: usize = 263_168;
 
 pub fn hca_attention_scratch_per_row(ranks: usize) -> Result<usize> {
     match ranks {
@@ -413,14 +463,21 @@ pub struct SectionLayout {
 }
 
 impl SectionLayout {
-    pub fn new(rows: usize, context: usize, kv_a_stride: usize, ranks: usize) -> Result<Self> {
+    pub fn new(rows: usize, context: usize, kv_a_stride: usize, ranks: usize, state_slots: usize) -> Result<Self> {
+        Self::for_placement(rows, context, kv_a_stride, ranks, state_slots, None)
+    }
+
+    pub fn for_placement(rows: usize, context: usize, kv_a_stride: usize, ranks: usize,
+        state_slots: usize, context_mla: Option<(cuteafd_core::MlaKvLayout, usize)>) -> Result<Self> {
+        ensure!(context_mla.is_none_or(|(_, decode)| ranks == 2 && (1..=64).contains(&decode) && decode <= rows), "ERNIE context scratch requires TP2");
         ensure!((1..=4096).contains(&rows) && (1..=1048576).contains(&context)
             && matches!(kv_a_stride,576|640) && matches!(ranks, 1|2), "ERNIE section geometry");
+        super::fit::validate_state_slots(state_slots)?;
         let layout = |id, planes: Vec<(&str, usize)>| WeightArenaLayout::new(id,
             planes.into_iter().map(|(name, bytes)| (String::from(name), bytes)));
         let bf = |width: usize| rows * width * 2;
         let fp = |width: usize| rows * width * 4;
-        let mla = SectionScratch::new([
+        let mla_planes = [
             ("q_a", bf(1024)), ("kv_a", bf(kv_a_stride)), ("q_b", bf(64*256)),
             ("iq", bf(64*128)), ("ik", bf(128)), ("iw", bf(64)),
             ("index_query", bf(64*128)), ("index_weights", fp(64)),
@@ -428,7 +485,14 @@ impl SectionLayout {
             ("mixed", bf(64*256)), ("gate_logits", bf(64*256)), ("gated", bf(64*256)),
             ("q_c", bf(1024)), ("query", bf(64*576)), ("selected", fp(2176)), ("lengths", fp(1)),
             ("latent", bf(64*512)), ("attn_scratch", rows * MLA_ATTENTION_SCRATCH_PER_ROW),
-        ].into_iter().chain(SELECTOR_SCRATCH.map(|(n, b)| (n, b * rows))), section_scratch::MLA)?;
+        ].into_iter().chain(SELECTOR_SCRATCH.map(|(n, b)| (n, b * rows)));
+        let mla = if let Some((format, _)) = context_mla {
+            SectionScratch::new(mla_planes.chain([
+                ("packed_mla", rows * format.record_bytes()), ("packed_index", rows * kv::INDEXER_KEY_BYTES),
+            ]), section_scratch::CONTEXT_MLA)?
+        } else {
+            SectionScratch::new(mla_planes, section_scratch::MLA)?
+        };
         let local_heads = 64/ranks;
         let local_groups = 8/ranks;
         let hca_scratch = rows * hca_attention_scratch_per_row(ranks)?;
@@ -445,12 +509,27 @@ impl SectionLayout {
             ("ffn_gate",bf(14336/ranks)),("ffn_up",bf(14336/ranks)),("ffn_activated",bf(14336/ranks)),
         ])?;
         // Metadata survives across section dispatches and has reserved H2D staging.
-        let backing = layout("ernie55_flash.section", vec![
+        let mut backing_planes = vec![
             ("compute", mla.bytes().max(hca.bytes()).max(ffn.bytes())),
             ("positions", fp(1)), ("slots", fp(1)), ("sequence_ids", fp(1)),
             ("compressor", fp(5)), ("swa_write_slots", fp(1)), ("swa_read_slots", fp(128)),
-            ("pages", rows.min(kv::SLOT_CAPACITY as usize) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4),
-        ])?;
+            ("pages", rows.min(state_slots) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4),
+        ];
+        if let Some((format, decode)) = context_mla {
+            let stage_pages = context.div_ceil(kv::HCA_SOURCE_PAGE);
+            let stage_tokens = stage_pages * kv::HCA_SOURCE_PAGE;
+            backing_planes.extend([
+                ("pack_slots", fp(1)), ("gather_pages", stage_pages * 4),
+                ("staged_mla", stage_tokens * format.record_bytes()),
+                ("staged_index", stage_tokens * kv::INDEXER_KEY_BYTES),
+                ("merged", bf(64*512)),
+                ("peer_query", decode*64*576*2), ("peer_index_query", decode*64*128*2),
+                ("peer_index_weights", decode*64*4), ("local_selected", decode*2176*4),
+                ("local_lengths", decode*4), ("peer_latent", decode*64*512*2),
+                ("peer_lse", decode*64*4), ("tile_bounds", decode*128*4),
+            ]);
+        }
+        let backing = layout("ernie55_flash.section", backing_planes)?;
         Ok(Self { backing, mla, hca, ffn })
     }
 
@@ -469,12 +548,12 @@ pub const SECTION_H2D_PLANES: &[&str] = &[
 ];
 
 pub fn ordered_h2d_pinned_bytes(rows: usize, context: usize, mla_stride: usize,
-    ranks: usize, ordinary_slots: usize) -> Result<u64> {
+    ranks: usize, ordinary_slots: usize, state_slots: usize) -> Result<u64> {
     use anyhow::Context;
     let ordinary = ordinary_unit_layout(rows, ranks)?;
     let token_bytes = ordinary.view("tokens").context("ERNIE token staging view")?.bytes()
         .checked_mul(ordinary_slots).context("ERNIE ordinary token staging overflow")?;
-    let section = SectionLayout::new(rows, context, mla_stride, ranks)?;
+    let section = SectionLayout::new(rows, context, mla_stride, ranks, state_slots)?;
     let bytes = SECTION_H2D_PLANES.iter().try_fold(token_bytes, |sum, name| {
         let bytes = section.backing.view(name).with_context(|| format!("ERNIE {name} staging view"))?.bytes();
         sum.checked_add(bytes).context("ERNIE ordered H2D staging overflow")
@@ -483,16 +562,37 @@ pub fn ordered_h2d_pinned_bytes(rows: usize, context: usize, mla_stride: usize,
 }
 
 #[test]
+fn state_slots_size_only_section_page_table_and_staging() -> Result<()> {
+    let rows = 128;
+    let context = 32768;
+    let base = SectionLayout::new(rows, context, 576, 2, 64)?;
+    let old_pinned = ordered_h2d_pinned_bytes(rows, context, 576, 2, 3, 64)?;
+    for slots in [1,4,16,17,32,64] {
+        let section = SectionLayout::new(rows, context, 576, 2, slots)?;
+        let delta = (64-slots) * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4;
+        assert_eq!(base.backing.bytes() - section.backing.bytes(), delta);
+        assert_eq!(old_pinned - ordered_h2d_pinned_bytes(rows, context, 576, 2, 3, slots)?, delta as u64);
+        assert_eq!(section.backing.view("pages").unwrap().bytes(), slots * context.div_ceil(kv::HCA_SOURCE_PAGE) * 4);
+        for name in SECTION_H2D_PLANES.iter().copied().filter(|&name| name != "pages") {
+            assert_eq!(base.backing.view(name), section.backing.view(name));
+        }
+    }
+    for slots in [0,65] { assert!(SectionLayout::new(rows, context, 576, 2, slots).is_err()); }
+    Ok(())
+}
+
+#[test]
 fn ordered_h2d_pinned_inventory_uses_only_reserved_destinations() -> Result<()> {
     for ranks in [1, 2] {
         for rows in [64, 128, 4096] {
             let context = 32768;
-            let bytes = |slots| ordered_h2d_pinned_bytes(rows, context, 576, ranks, slots);
+            let state_slots = 64;
+            let bytes = |slots| ordered_h2d_pinned_bytes(rows, context, 576, ranks, slots, state_slots);
             let token_bytes = rows as u64 * 4;
             // Three scalar row fields, 5 compressor words, 1 SWA slot,
             // 128 SWA read slots and one fixed covering page table.
             let section_bytes = rows as u64 * (3 + 5 + 1 + 128) * 4
-                + rows.min(kv::SLOT_CAPACITY as usize) as u64 * context.div_ceil(kv::HCA_SOURCE_PAGE) as u64 * 4;
+                + rows.min(state_slots) as u64 * context.div_ceil(kv::HCA_SOURCE_PAGE) as u64 * 4;
             assert_eq!(bytes(1)?, section_bytes + token_bytes);
             assert_eq!(bytes(2)?, section_bytes + 2 * token_bytes);
         }
@@ -505,9 +605,9 @@ pub fn target_phase_bytes(context: usize) -> usize { 2 * context * 64 * 4 }
 #[test]
 fn mla_unit_has_fixed_selector_scratch() -> Result<()> {
     for (rows, context) in [(1,4096), (64,8192)] {
-        let layout = SectionLayout::new(rows, context, 640, 2)?;
-        let wider = SectionLayout::new(rows, context*2, 640, 2)?;
-        let original = SectionLayout::new(rows, context, 576, 2)?;
+        let layout = SectionLayout::new(rows, context, 640, 2, 64)?;
+        let wider = SectionLayout::new(rows, context*2, 640, 2, 64)?;
+        let original = SectionLayout::new(rows, context, 576, 2, 64)?;
         assert_eq!(original.mla_operand("kv_a").unwrap().len(), rows * 576 * 2);
         let mut total = 0;
 
@@ -580,5 +680,23 @@ fn whole_lead_draft_has_one_ring_mark_with_both_target_marks() -> Result<()> {
     assert_eq!(whole.mark_bytes, split.mark_bytes);
     assert_eq!(whole.draft_bytes * 2, split.draft_bytes);
     assert!(whole.draft_bytes > 0);
+    Ok(())
+}
+
+
+#[test]
+fn context_staging_and_exchange_match_their_live_geometry() -> Result<()> {
+    let (rows, decode, context) = (4096, 32, 65537usize);
+    let layout = SectionLayout::for_placement(rows, context, 640, 2, 16, Some((cuteafd_core::MlaKvLayout::Fp8, decode)))?;
+    let required = |name: &str| layout.backing.view(name).unwrap().bytes();
+    let stage_tokens = context.div_ceil(kv::HCA_SOURCE_PAGE) * kv::HCA_SOURCE_PAGE;
+    assert_eq!(required("staged_mla"), stage_tokens * 656);
+    assert_eq!(required("staged_index"), stage_tokens * kv::INDEXER_KEY_BYTES);
+    assert_eq!(required("peer_query"), decode*64*576*2);
+    assert_eq!(required("peer_latent"), decode*64*512*2);
+    assert_eq!(required("tile_bounds"), decode*128*4);
+    let latent = layout.mla_operand("latent").unwrap();
+    let uv = layout.mla_operand("uv").unwrap();
+    assert!(latent.end <= uv.start || uv.end <= latent.start, "single-group prefill UV reads latent while writing its output");
     Ok(())
 }

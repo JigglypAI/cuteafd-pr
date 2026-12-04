@@ -16,6 +16,102 @@ fn snapshot() -> std::path::PathBuf {
 }
 
 #[test]
+#[ignore = "reads the published ERNIE MC checkpoint headers and native program manifest"]
+fn installed_ernie55_shared_resident_cap_and_pool_target() -> Result<()> {
+    shared_resident_cap_and_pool_target(crate::placement::AttentionPlacement::Layers)
+}
+
+#[test]
+#[ignore = "requires the published ERNIE MC headers and a native program manifest with Context exports"]
+fn installed_ernie55_shared_context_resident_cap_and_pool_target() -> Result<()> {
+    shared_resident_cap_and_pool_target(crate::placement::AttentionPlacement::Context)
+}
+
+/// Derive the per-rank ceiling from the packed weight arenas startup would allocate
+/// for this prefix. Scratch, KV, graph reserves and CUDA rounding are separate owners.
+fn shared_resident_cap_and_pool_target(attention: crate::placement::AttentionPlacement) -> Result<()> {
+    use crate::families::ernie55_flash::projections::WeightPlan;
+    use crate::placement::{AttentionPlacement, OnboardSetting, PlacementError};
+
+    let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")
+        .expect("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS is required"));
+    for view in VIEWS {
+        let input = PlanInput::open_view(&CheckpointView::select(&snapshot(), view)?)?;
+        let checkpoint = input.checkpoint();
+        let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
+        let routed = cfg.routed_layers();
+        let catalog = input.expert_catalog()?.exl3().expect("published K4 expert catalog");
+        let layouts: &[_] = match attention {
+            AttentionPlacement::Layers => &[(1, 4, 0, 1, 5), (2, 4, 1, 16, 5), (2, 0, 2, 16, routed.len())],
+            AttentionPlacement::Context => &[(2, 0, 2, 16, routed.len())],
+            AttentionPlacement::Heads => unreachable!("ERNIE has no heads executor"),
+        };
+        for &(gpus, sparks, draft_world, concurrency, local) in layouts {
+            let mut weights = Vec::with_capacity(gpus);
+            for rank in 0..gpus {
+                let mut bytes = WeightPlan::target(&cfg, checkpoint, rank, gpus, attention)?.arena.bytes() as u64;
+                if rank < draft_world {
+                    bytes += WeightPlan::draft_with_outer(&cfg, checkpoint, rank, draft_world, catalog,
+                        draft_world < gpus)?.arena.bytes() as u64;
+                }
+                weights.push(bytes);
+            }
+            for &layer in &routed[..local] {
+                let packed = catalog.resident_arena_bytes_all_ranks(crate::V41Exl3Layer::Backbone(layer), gpus, false)?;
+                for (used, added) in weights.iter_mut().zip(packed) { *used += added; }
+            }
+            let limit = *weights.iter().max().unwrap();
+            let mut options = testing::SimCluster::rtx_pro(gpus, sparks).host_gib(256, 256)
+                .concurrency(concurrency).manifest(&manifest).plan_options();
+            options.attention_placement = Some(attention);
+            options.draft_ownership = Some(if draft_world > 0 { DraftOwnership::BundledDspark } else { DraftOwnership::None });
+            let layout = options.layout.as_mut().unwrap();
+            layout.native_mtp_layers = if draft_world > 0 { cfg.dspark_stages() } else { 0 };
+            layout.tp2_dflash = draft_world == 2;
+            layout.host_cache_bytes = Some(0);
+            layout.decode_graphs = false;
+            let plan = |cap, onboard| {
+                let mut options = options.clone();
+                options.coordinator_budget_bytes = cap;
+                options.layout.as_mut().unwrap().onboard = Some(onboard);
+                input.plan(&options)
+            };
+            let pinned = plan(limit, OnboardSetting::Layers(local))?;
+            assert!(pinned.fits && pinned.placement_supported, "{view} {gpus}/{sparks}: {:?}", pinned.hints);
+            assert_eq!(pinned.onboard_layers, Some(local));
+            assert_eq!(pinned.attention_placement, attention);
+            let memory = pinned.memory_layout.as_ref().unwrap();
+            device_fit(memory);
+            assert!(memory.pool_tokens >= 2 << 20, "{view} {gpus}/{sparks}: {} tokens", memory.pool_tokens);
+            assert_eq!(pinned.spark_expert_layers(), routed[local..].iter().map(|&l| l as u32).collect::<Vec<_>>());
+            assert!(memory.devices[..gpus].iter().zip(&weights).all(|(device, &charged)| device.used_bytes() > charged));
+
+            let low = plan(limit - 1, OnboardSetting::Layers(local))?;
+            assert!(!low.fits && !low.placement_supported, "{view} {gpus}/{sparks}: admitted below the pinned ceiling");
+            assert!(weights.iter().enumerate().any(|(rank, &required)| {
+                let reason = PlacementError::ResidentWeightLimit { gpu: rank as u8, required, limit: limit - 1 }.to_string();
+                required == limit && low.hints.iter().any(|hint| hint.what.contains(&reason))
+            }), "{view} {gpus}/{sparks}: {:?}", low.hints);
+
+            let auto = plan(limit - 1, OnboardSetting::Auto)?;
+            if sparks == 0 {
+                assert!(!auto.fits && !auto.placement_supported, "all routed weights require an RTX owner");
+            } else {
+                assert!(auto.fits && auto.placement_supported, "{view} {gpus}/{sparks}: {:?}", auto.hints);
+                assert!(auto.onboard_layers.unwrap() < local);
+                let memory = auto.memory_layout.as_ref().unwrap();
+                device_fit(memory);
+                assert!(memory.pool_tokens >= 2 << 20);
+            }
+            eprintln!("{view} {gpus} RTX/{sparks} Sparks {attention} C{concurrency} draft TP{draft_world}: \
+                {local} local layers, {weights:?} resident bytes, {} pool tokens, auto at cap-1 {:?}",
+                memory.pool_tokens, auto.onboard_layers);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn ernie55_flash_family_descriptor() {
     let family = crate::plan::family::registry().iter().copied().find(|f| f.id() == "ernie55_flash")
         .expect("ernie55_flash is registered");
@@ -100,6 +196,8 @@ fn plan_view_onboard(view: CoreView, rtx: usize, sparks: usize, onboard: Option<
     let input = testing::BudgetedPlanInput::from_checkpoint(Checkpoint::open_view(&selected).unwrap());
     let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
     let layout = options.layout.as_mut().unwrap();
+    options.coordinator_budget_bytes = layout.rtx_bytes[0];
+    layout.tp2_dflash = rtx == 2;
     layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
     layout.host_cache_bytes = Some(0);
     layout.decode_graphs = false;
@@ -211,6 +309,56 @@ fn installed_ernie55_two_rtx_zero_sparks_fit_each_view() {
 }
 
 #[test]
+#[ignore = "reads the installed ERNIE MC headers and SM120 program manifest"]
+fn installed_ernie55_context_admission() -> Result<()> {
+    use crate::families::ernie55_flash::KvFormats;
+    use crate::placement::AttentionPlacement;
+    for view in VIEWS {
+        let selected = CheckpointView::select(&snapshot(), view)?;
+        let input = testing::BudgetedPlanInput::from_checkpoint(Checkpoint::open_view(&selected)?);
+        let mut options = testing::SimCluster::rtx_pro(2, 0).host_gib(256, 256).plan_options();
+        let layout = options.layout.as_mut().unwrap();
+        layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
+        layout.host_cache_bytes = Some(32 << 30);
+        layout.decode_graphs = true;
+        layout.native_mtp_layers = 3;
+        layout.tp2_dflash = true;
+        let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+        for mode in [AttentionPlacement::Layers, AttentionPlacement::Context] {
+            options.attention_placement = Some(mode);
+            let report = input.plan(&options)?;
+            let memory = report.memory_layout.as_ref().unwrap();
+            assert!(report.fits && report.placement_supported, "{view} {mode}: {:?}", report.hints);
+            assert_eq!(report.attention_placement, mode);
+            assert_eq!(report.onboard_layers, Some(42));
+            assert!(memory.pool_tokens >= 2 << 20, "{view} {mode}: {}", memory.pool_tokens);
+            if mode == AttentionPlacement::Context { assert_eq!(memory.pool_tokens % 512, 0); }
+            let used = device_fit(memory);
+            eprintln!("ERNIE {view} TP2 {mode}: {} tokens, {used:?}", memory.pool_tokens);
+            let amount = |rank: usize, group: &str| memory.devices[rank].items.iter()
+                .find(|item| item.group == group).unwrap().bytes;
+            let record = KvFormats::DEFAULT.mla.record_bytes() as u64;
+            assert_eq!(amount(0, "MLA-DSA records") + amount(1, "MLA-DSA records"), 6 * memory.pool_tokens * record);
+            assert_eq!(amount(0, "DSA indexer keys") + amount(1, "DSA indexer keys"), 6 * memory.pool_tokens * 132);
+            assert_eq!(amount(0, "HCA compressed pages"), amount(1, "HCA compressed pages"));
+            for (rank, device) in memory.devices.iter().enumerate() {
+                let weights = crate::families::ernie55_flash::projections::WeightPlan::target(
+                    &cfg, input.checkpoint(), rank, 2, mode)?;
+                for layer in cfg.mla_layers() {
+                    let name = format!("model.layers.{layer}.self_attn.core_attention.softmax_offset");
+                    let local = cfg.mla_owner(layer, 2) == Some(rank);
+                    assert_eq!(weights.arena.view(&name).map(|v| v.bytes()), local.then_some(128));
+                    assert_eq!(weights.arena.view(&format!("{name}.f32")).map(|v| v.bytes()),
+                        (local && mode == AttentionPlacement::Context).then_some(256));
+                }
+                assert_eq!(device.items.iter().filter(|i| i.group == crate::placement::inventory::GRAPH_GROWTH).count(), 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "reads the installed wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_ernie55_one_rtx_one_to_eight_sparks_fit() {
     for sparks in 1..=8 {
@@ -263,7 +411,8 @@ fn installed_ernie55_spark_only_experts_need_two_sparks() {
     let zero = Some(crate::placement::OnboardSetting::Layers(0));
     let one = plan_view_onboard(CoreView::K8Compact, 1, 1, zero);
     assert!(!one.fits, "126.49 GiB of routed experts cannot fit one Spark");
-    assert!(one.hints.iter().any(|h| h.what.contains("Spark rank 0 exceeds")), "{:?}", one.hints);
+    assert!(one.hints.iter().any(|hint| hint.what.contains("memory budget 'spark0'")
+        && hint.what.contains("bytes available")), "{:?}", one.hints);
     for sparks in 2..=8 {
         let report = plan_view_onboard(CoreView::K8Compact, 1, sparks, zero);
         let used = device_fit(report.memory_layout.as_ref().unwrap());
@@ -523,7 +672,7 @@ fn installed_target_projection_arenas_follow_all_four_views() -> Result<()> {
         let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
         for ranks in [1,2] {
             for rank in 0..ranks {
-                let plan = WeightPlan::target(&cfg,&checkpoint,rank,ranks)?;
+                let plan = WeightPlan::target(&cfg,&checkpoint,rank,ranks,crate::placement::AttentionPlacement::Layers)?;
                 let groups = (0..8).filter(|g| g*ranks/8 == rank).collect::<Vec<_>>();
                 for g in 0..8 {
                     let stem = format!("model.layers.0.self_attn.linear_o_group_proj.groups.{g}");
@@ -555,7 +704,7 @@ fn installed_target_projection_arenas_follow_all_four_views() -> Result<()> {
                 assert_eq!(plan.mhc_scales.len(), 86);
                 let scales=&plan.mhc_scales["model.layers.0.self_attention_hyper_connection.scale"];
                 assert!(scales.iter().zip(["alpha_pre","alpha_post","alpha_res"]).all(|(t,s)| t.source.ends_with(s)&&t.bytes()==4));
-                let charges=crate::families::ernie55_flash::fit::coordinator_weights(&cfg,&checkpoint,ranks,4096)?;
+                let charges=crate::families::ernie55_flash::fit::coordinator_weights(&cfg,&checkpoint,ranks,4096,crate::placement::AttentionPlacement::Layers)?;
                 assert_eq!(charges[rank].target+charges[rank].embedding,plan.arena.bytes() as u64);
                 let embedding = &plan.tensors["model.embed_tokens.weight"];
                 let columns = cfg.hidden * 2 / ranks;
@@ -601,7 +750,7 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
             layout.native_mtp_layers = cfg.dspark_stages();
             layout.tp2_dflash = rtx == 2;
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks), PrefillOverrides::default()).unwrap();
-            let mut request = fit::eager_request_from_layout(&cfg, view, layout, sparks, 64, prefill, KvFormats::DEFAULT).unwrap();
+            let mut request = fit::eager_request_from_layout(&cfg, view, layout, sparks, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers).unwrap();
             let selected = active_programs(&cfg, &input, &request, Some(&manifest)).unwrap();
             assert_eq!(selected.ranks.len(), rtx);
             assert!(selected.manifest["programs"].as_array().unwrap().len() > selected.ranks[0].names.len());
@@ -609,7 +758,7 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
                 use crate::families::ernie55_flash::kv::mla_program_names;
                 use cuteafd_core::PhysicalKvLayout;
                 use std::collections::BTreeSet;
-                let stride = WeightPlan::target(&cfg, input.checkpoint(), 0, rtx).unwrap().mla_stride().unwrap();
+                let stride = WeightPlan::target(&cfg, input.checkpoint(), 0, rtx, request.attention).unwrap().mla_stride().unwrap();
                 let defaults: BTreeSet<_> = mla_program_names(request.formats.mla, stride).into();
                 let original: BTreeSet<_> = selected.ranks[0].names.iter().cloned().collect();
                 for &format in cuteafd_core::MlaKvLayout::ALL {
@@ -638,7 +787,7 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
                 let heads = 64 / rtx;
                 assert!(has(&format!("ernie55f_hca{heads}")));
                 assert!(!has(&format!("ernie55f_hca{}", 96-heads)));
-                let plan = WeightPlan::target(&cfg, input.checkpoint(), rank, rtx).unwrap();
+                let plan = WeightPlan::target(&cfg, input.checkpoint(), rank, rtx, request.attention).unwrap();
                 for name in crate::families::ernie55_flash::kv::mla_program_names(request.formats.mla, plan.mla_stride().unwrap()) {
                     assert!(has(&name), "{view}, {rtx}/{rank}, missing {name}");
                 }
@@ -691,7 +840,7 @@ fn installed_ernie55_wide_dspark_units_fit_and_refuse() -> Result<()> {
             let used = device_fit(layout);
             for rank in 0..rtx {
                 assert_eq!(item(layout, rank, "dSpark tap and KV staging"),
-                    crate::families::ernie55_flash::fit::draft_context_arena(rank, rows as usize, 1)?.bytes() as u64);
+                    crate::families::ernie55_flash::fit::draft_context_arena(rank, rows as usize, 1, 16)?.bytes() as u64);
             }
             eprintln!("ernie55 {rtx}x RTX + {sparks} Sparks k8 dSpark unit {rows}: pool {} onboarded {:?} taps {} swa {} {used:?}",
                 layout.pool_tokens, report.onboard_layers, item(layout, 0, "dSpark tap and KV staging"),
@@ -774,7 +923,7 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
         assert_eq!((report.prefill_unit_rows, report.prefill_waves, report.prefill_span_rows),
             (Some(prefill.unit_rows), Some(prefill.waves), Some(prefill.span_rows)));
         let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, options.layout.as_ref().unwrap(),
-            sparks, report.decode_rows, prefill, KvFormats::DEFAULT)?;
+            sparks, report.decode_rows, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?;
         assert_eq!((request.prefill_waves, request.stage_rows as u64), (prefill.waves, prefill.unit_rows.max(u64::from(report.decode_rows))));
         let solved = fit::solve(&cfg, &startup, &inventory, &request, manifest.as_deref()).map_err(anyhow::Error::msg)?;
         // Planner == startup solve, every device and item.
@@ -791,10 +940,10 @@ fn installed_ernie55_min_three_waves_planner_equals_startup_owners() -> Result<(
             assert_eq!(group(device, "target ordinary units"), (work.ordinary * waves) as u64);
             assert_eq!(group(device, "target section workspace"), work.attention as u64);
             assert_eq!(solved.target_pinned[rank], execution::ordered_h2d_pinned_bytes(rows, target.context,
-                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows)?[rank].mla_stride, rtx, waves)?);
+                fit::coordinator_weights(&cfg, startup.checkpoint(), rtx, rows, request.attention)?[rank].mla_stride, rtx, waves, target.cache.slots)?);
             if let Some(draft) = solved.draft_ranks.get(rank) {
                 assert_eq!((draft.tap_rows, draft.tap_slots), (rows.max(fit::DRAFT_TAP_ROWS), waves));
-                assert_eq!(draft.context, fit::draft_context_arena(rank, draft.tap_rows, waves)?);
+                assert_eq!(draft.context, fit::draft_context_arena(rank, draft.tap_rows, waves, draft.state_slots)?);
                 assert_eq!(group(device, "dSpark tap and KV staging"), draft.context.bytes() as u64);
             } else {
                 assert_eq!(group(device, "dSpark tap and KV staging"), 0);
@@ -866,7 +1015,7 @@ fn installed_ernie55_whole_lead_dspark_has_full_outer_and_two_rollback_owners() 
     layout.onboard = Some(crate::placement::OnboardSetting::Layers(12));
     layout.workspace_manifest = Some(manifest.clone());
     let prefill = prefill_shape(4, fit::serving_prefill_limits(true, 4), PrefillOverrides::default())?;
-    let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT)?;
+    let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?;
     let inventory = fit::ExpertInventory::read(input.checkpoint())?;
     let solved = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
     assert_eq!(solved.draft_ranks.len(), 1);
@@ -894,13 +1043,16 @@ fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     layout.rtx_bytes = vec![101_970_345_984];
     layout.spark_rank_bytes = vec![123_651_461_120; 4];
     layout.host_memory = Some((197_356_040_192, 155_091_763_200));
-    layout.host_cache_bytes = None;
+    // The measured stock C16 launch used a fixed 64-slot physical bank and
+    // resolved a 32 GiB host quota. Retain those physical inputs for this
+    // replay; C16's new state-bank fit is a separate unmeasured layout.
+    layout.host_cache_bytes = Some(32 << 30);
     layout.native_mtp_layers = 3;
     layout.decode_graphs = false;
-    layout.concurrency = 16;
+    layout.concurrency = 64;
     layout.workspace_manifest = Some(manifest.clone());
     let prefill = prefill_shape(4, fit::serving_prefill_limits(true, 4), PrefillOverrides::default())?;
-    let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT)?
+    let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?
         .record_preweight(vec![fit::Preweight { total: 101_970_345_984, free: 101_970_345_984 - 687_079_424,
             modules: 92_274_688 }])?;
     let inventory = fit::ExpertInventory::read(input.checkpoint())?;
@@ -914,9 +1066,155 @@ fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     let tail = owner(crate::placement::planner::ALLOCATION_GRANULARITY_GROUP);
     assert_eq!(tail.len(), 1);
     assert!(tail[0].bytes > 0);
-    assert!(solved.pool_tokens < 2_322_688, "old uncharged pool {}", solved.pool_tokens);
+    assert!(solved.pool_tokens >= 2 << 20);
+    // A different prefix can fit a different pool. Hold the admitted owners
+    // fixed and ask the shared planner for the very next physical unit.
+    let mut next = request.clone();
+    next.onboard = crate::placement::Onboard::Layers(solved.onboarded);
+    next.pool.requested = Some(solved.pool_tokens + solved.target_ranks[0].cache.kv.pool_unit_tokens());
+    assert!(fit::solve(&cfg, &input, &inventory, &next, Some(&manifest)).is_err());
+    // A logical cap below the sampled physical total must still count the
+    // actual CUDA occupancy, host mapping, native workspaces and backing tails.
+    // Pin both decisions, remove only policy headroom, and cross by one byte.
+    cuteafd_core::memory_policy::MemoryPolicy { gpu_reserve: Some(0), ..Default::default() }.scoped(|| -> Result<()> {
+        let mut exact = request.clone();
+        exact.pool.requested = Some(solved.pool_tokens);
+        exact.onboard = crate::placement::Onboard::Layers(solved.onboarded);
+        let headroom = exact.reserve.iter().map(|item| item.bytes).sum::<u64>();
+        exact.reserve = crate::placement::reserve::gpu_item("ernie55_flash");
+        exact.gpu_bytes[0] = rtx.used_bytes() - headroom;
+        assert!(exact.gpu_bytes[0] < exact.preweight.as_ref().unwrap()[0].total);
+        let at = fit::solve(&cfg, &input, &inventory, &exact, Some(&manifest)).map_err(anyhow::Error::msg)?;
+        assert_eq!(at.devices[0].used_bytes(), exact.gpu_bytes[0]);
+        exact.gpu_bytes[0] -= 1;
+        assert!(fit::solve(&cfg, &input, &inventory, &exact, Some(&manifest)).is_err());
+        Ok(())
+    })?;
     assert!(rtx.used_bytes() <= rtx.capacity_bytes);
     eprintln!("ERNIE physical fit: pool {} onboard={} map={} granularity={} used={} cap={}",
         solved.pool_tokens, solved.onboarded, mapping[0].bytes, tail[0].bytes, rtx.used_bytes(), rtx.capacity_bytes);
+    layout.concurrency = 16;
+    layout.onboard = Some(crate::placement::OnboardSetting::Layers(solved.onboarded));
+    let sized = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?
+        .record_preweight(request.preweight.clone().unwrap())?;
+    let sized_fit = fit::solve(&cfg, &input, &inventory, &sized, Some(&manifest)).map_err(anyhow::Error::msg)?;
+    assert_eq!(sized_fit.target_ranks[0].cache.slots, 16);
+    assert_eq!(sized_fit.host_cache_bytes, solved.host_cache_bytes);
+    assert!(sized_fit.pool_tokens >= solved.pool_tokens);
+    assert!(sized_fit.devices[0].used_bytes() <= sized_fit.devices[0].capacity_bytes);
+    eprintln!("ERNIE sized-bank modeled fit: pool {} onboard={} used={} (not live)",
+        sized_fit.pool_tokens, sized_fit.onboarded, sized_fit.devices[0].used_bytes());
+    Ok(())
+}
+
+/// Real checkpoint headers, fixed pool/onboarding/rows and the same allocating
+/// fit; measure logical owner extents, not CUDA physical consumption.
+#[test]
+#[ignore = "reads installed ERNIE K8 headers and native program manifest"]
+fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
+    use crate::families::ernie55_flash::{execution, fit, KvFormats};
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    use crate::placement::OnboardSetting;
+    let selected = CheckpointView::select(&snapshot(), CoreView::K8Compact)?;
+    let input = PlanInput::open_view(&selected)?;
+    let cfg = Ernie55FlashConfig::from_hf(&input.checkpoint().config)?;
+    let inventory = fit::ExpertInventory::read(input.checkpoint())?;
+    let manifest = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").unwrap());
+    let group = |device: &cuteafd_core::memory_layout::DeviceLayout, name: &str|
+        device.items.iter().filter(|i| i.group == name).map(|i| i.bytes).sum::<u64>();
+    for (rtx, sparks, draft_world, layers) in [(1,4,1,12), (2,0,2,42), (2,4,1,12), (2,4,0,12)] {
+        let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
+        let layout = options.layout.as_mut().unwrap();
+        layout.workspace_manifest = Some(manifest.clone());
+        layout.native_mtp_layers = if draft_world > 0 { 3 } else { 0 };
+        layout.tp2_dflash = draft_world == 2;
+        layout.decode_graphs = false;
+        layout.onboard = Some(OnboardSetting::Layers(layers));
+        layout.pool_tokens = Some(2 << 20);
+        layout.context_tokens = 32768;
+        layout.prefill_rows = 128;
+        layout.prefill_lanes = 1;
+        layout.mimo_prefix_entries = 20;
+        layout.mimo_prefix_mark_bytes = 2 << 30;
+        let prefill = prefill_shape(sparks, fit::serving_prefill_limits(draft_world > 0, sparks),
+            PrefillOverrides { unit_rows: Some(128), waves: Some(1), ..Default::default() })?;
+        for host in [0, 4 << 30] {
+            layout.host_cache_bytes = Some(host);
+            let mut baseline = None;
+            for c in [64, 32, 17, 16, 4, 1] {
+                layout.concurrency = c;
+                let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout,
+                    sparks, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?;
+                let capacity = cuteafd_core::serving_capacity::CapacityPolicy {
+                    concurrency: u32::try_from(c)?, ..Default::default()
+                };
+                assert_eq!(request.state_slots as u32, capacity.state_slots()?);
+                let mut mismatched = layout.clone();
+                mismatched.state_slots = Some(if c == 64 { 1 } else { 64 });
+                assert!(fit::eager_request_from_layout(&cfg, CoreView::K8Compact, &mismatched,
+                    sparks, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers).is_err());
+                assert_eq!(request.draft_world(), draft_world);
+                assert_eq!((request.decode_rows, request.stage_rows, request.prefill_waves), (64, 128, 1));
+                let solved = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
+                assert_eq!(solved.draft_ranks.len(), draft_world);
+                assert_eq!(solved.deferred_ranks.len(), if draft_world > 0 { rtx } else { 0 });
+                assert_eq!((solved.pool_tokens, solved.onboarded), (2 << 20, layers));
+                for (rank, target) in solved.target_ranks.iter().enumerate() {
+                    let cache = target.cache;
+                    let device = &solved.devices[rank];
+                    assert_eq!(cache.slots, c as usize);
+                    assert_eq!(cache.marks, request.prefix_mark_slots);
+                    if host > 0 { assert_eq!(cache.marks, 2); }
+                    let k = cache.kv;
+                    assert_eq!(group(device, "HCA SWA-128 rings"), c*k.swa_ring_bytes());
+                    assert_eq!(group(device, "HCA compressor pending planes"), c*k.pending_bytes());
+                    assert_eq!(group(device, "dSpark context rings"), c*k.dspark_ring_bytes());
+                    assert_eq!(group(device, "exact prefix marks"), cache.snapshot_bytes());
+                    let stride = fit::coordinator_weights(&cfg, input.checkpoint(), rtx, 128, request.attention)?[rank].mla_stride;
+                    let section = execution::SectionLayout::new(128, target.context, stride, rtx, c as usize)?;
+                    let old_section = execution::SectionLayout::new(128, target.context, stride, rtx, 64)?;
+                    assert_eq!(target.workspace.attention, section.backing.bytes());
+                    let page_delta = old_section.backing.bytes() - section.backing.bytes();
+                    assert_eq!(page_delta, (64-c as usize)*target.context.div_ceil(256)*4);
+                    assert_eq!(solved.target_pinned[rank], execution::ordered_h2d_pinned_bytes(
+                        128, target.context, stride, rtx, 1, c as usize)?);
+                    assert_eq!(target.workspace.ordinary_slots, 1);
+                    if let Some(draft) = solved.draft_ranks.get(rank) {
+                        assert_eq!(draft.state_slots, c as usize);
+                        assert_eq!(draft.tap_slots, 1);
+                        assert_eq!(draft.rings.bytes() as u64, c*k.dspark_ring_bytes());
+                        assert_eq!(draft.write_descriptor_pinned, c as usize*24);
+                        assert_eq!(draft.context.view("write_descriptors").unwrap().bytes(), c as usize*24);
+                        assert_eq!(draft.context, fit::draft_context_arena(rank, 128, 1, c as usize)?);
+                        assert_eq!(draft.whole_outer, rtx == 2 && draft_world == 1);
+                    }
+                    let state = c*k.slot_bytes();
+                    let page = section.backing.view("pages").unwrap().bytes() as u64;
+                    let desc = solved.draft_ranks.get(rank).map_or(0, |d| d.context.bytes() as u64);
+                    let current = (state, page, desc, target.workspace.ordinary, cache.marks);
+                    if let Some(old) = baseline.as_ref().map(|v: &Vec<_>| v[rank]) {
+                        let (old_state, old_page, old_desc, old_ordinary, _old_marks) = old;
+                        assert_eq!(old_state-state, (64-c)*k.slot_bytes());
+                        assert_eq!(old_page-page, page_delta as u64);
+                        assert_eq!(old_ordinary, current.3);
+                        if let Some(draft) = solved.draft_ranks.get(rank) {
+                            let old_context = fit::draft_context_arena(rank, 128, 1, 64)?;
+                            assert_eq!(old_desc-desc, (old_context.bytes()-draft.context.bytes()) as u64);
+                        }
+                    }
+                    eprintln!("slots={c} RTX={rtx} Sparks={sparks} draft_world={draft_world} host={host} rank={rank} state={state} pages={page} draft_context={desc} marks={} ordinary={} total={}",
+                        cache.marks, current.3, device.used_bytes());
+                }
+                if c == 64 {
+                    baseline = Some(solved.target_ranks.iter().enumerate().map(|(rank, target)| {
+                        let stride = fit::coordinator_weights(&cfg, input.checkpoint(), rtx, 128, request.attention).unwrap()[rank].mla_stride;
+                        let section = execution::SectionLayout::new(128, target.context, stride, rtx, 64).unwrap();
+                        (64*target.cache.kv.slot_bytes(), section.backing.view("pages").unwrap().bytes() as u64,
+                            solved.draft_ranks.get(rank).map_or(0, |d| d.context.bytes() as u64), target.workspace.ordinary, target.cache.marks)
+                    }).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
     Ok(())
 }

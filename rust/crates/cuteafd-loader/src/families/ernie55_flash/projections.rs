@@ -54,6 +54,8 @@ pub struct WeightPlan {
     pub ranks: usize,
     pub linears: BTreeMap<String, Linear>,
     pub tensors: BTreeMap<String, NativeTensor>,
+    /// Projection owners retain the BF16 sink for prefill and widen it for the F32 context merge.
+    pub context_sinks: std::collections::BTreeSet<String>,
     /// E2 ABI packs three separately published F32 alpha scalars.
     pub mhc_scales: BTreeMap<String, [NativeTensor; 3]>,
     /// Whole-owned native BF16 source, packed once into UK and UV.
@@ -193,8 +195,10 @@ impl WeightPlan {
         Ok(names)
     }
 
-    pub fn target(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, rank: usize, ranks: usize) -> Result<Self> {
-        Self::read(cfg, checkpoint, rank, ranks, None, false)
+    pub fn target(cfg: &Ernie55FlashConfig, checkpoint: &Checkpoint, rank: usize, ranks: usize,
+        attention: crate::placement::AttentionPlacement) -> Result<Self> {
+        let context = super::fit::resolve_attention(Some(attention), ranks)? == crate::placement::AttentionPlacement::Context;
+        Self::read(cfg, checkpoint, rank, ranks, None, false, context)
     }
 
     /// Expert regions lead the same allocation as the selected dense draft weights.
@@ -211,7 +215,7 @@ impl WeightPlan {
         ensure!(manifest.naming == crate::V41Exl3Naming::Ernie55Flash
             && manifest.experts.draft_stages == cfg.dspark_stages() && manifest.experts.draft_experts == cfg.experts,
             "ERNIE dSpark manifest geometry");
-        Self::read(cfg, checkpoint, rank, ranks, Some(manifest), whole_outer)
+        Self::read(cfg, checkpoint, rank, ranks, Some(manifest), whole_outer, false)
     }
 
     fn read(
@@ -221,6 +225,7 @@ impl WeightPlan {
         ranks: usize,
         draft: Option<&crate::V41Exl3Manifest>,
         whole_outer: bool,
+        context: bool,
     ) -> Result<Self> {
         ensure!(
             matches!(ranks, 1 | 2) && rank < ranks,
@@ -392,6 +397,15 @@ impl WeightPlan {
                 absorbed.insert(stem, tensor);
             }
         }
+        let mut context_sinks = std::collections::BTreeSet::new();
+        if context {
+            for layer in cfg.mla_layers().into_iter().filter(|&l| cfg.mla_owner(l, ranks) == Some(rank)) {
+                let name = format!("model.layers.{layer}.self_attn.core_attention.softmax_offset");
+                let sink = tensors.get(&name).with_context(|| format!("missing MLA sink {name}"))?;
+                ensure!(sink.bytes() == cfg.mla_heads * 2, "{name}: expected one BF16 sink per MLA head");
+                context_sinks.insert(name);
+            }
+        }
         let mut members = Vec::new();
         let markov_lookup_source = if let Some(exl3) = draft {
             for stage in 0..cfg.dspark_stages() {
@@ -414,6 +428,7 @@ impl WeightPlan {
                 cfg.mla_heads * cfg.mla_v_head_dim * cfg.mla_kv_lora_rank * 2,
             ));
         }
+        members.extend(context_sinks.iter().map(|name| (format!("{name}.f32"), cfg.mla_heads * 4)));
         members.extend(mhc_scales.keys().map(|n| (n.clone(), 12)));
         for (name, tensor) in &tensors {
             members.push((name.clone(), tensor.bytes()));
@@ -439,6 +454,7 @@ impl WeightPlan {
             linears,
             tensors,
             mhc_scales,
+            context_sinks,
             absorbed,
             markov_lookup_source,
             arena,

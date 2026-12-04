@@ -8334,6 +8334,7 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
 # (max 1024 x 1, min three 2752-row reserve units) and explicit pins, host tier off or on.
 @pytest.mark.parametrize("topology,rtx,sparks,extra,rows,waves,graphs", [
     ("max", 2, 0, "", 1024, 1, True),
+    ("max", 2, 0, "ATTENTION_PLACEMENT=context\n", 1024, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=128\nHOST_CACHE_BYTES=0\nCONSOLE_TEXT=off\n", 128, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=2048\n", 2048, 1, True),
     ("max", 2, 0, "PREFILL_ROWS=2048\nDECODE_GRAPHS=off\n", 2048, 1, False),
@@ -8359,11 +8360,16 @@ def test_ernie_public_k8_dispatch(tmp_path, topology, rtx, sparks, extra, rows, 
                         ("--draft-kv-cache", "fp8"),
                         ("--host-cache-bytes", "0" if "HOST_CACHE_BYTES=0" in extra else "auto")]:
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value
+    mode = "context" if "ATTENTION_PLACEMENT=context" in extra else "auto"
+    assert _kv_flag(plan, "--attention-placement") == mode
+    assert f"CUTEAFD_ATTENTION_PLACEMENT={mode}" in serve
     assert "cuteafd --graph-no-prewarm serve-ernie55f --snapshot" in serve
     flags = ("true", "on") if graphs else ("false", "off")
     assert f"--decode-graphs {flags[0]}" in serve and f"--decode-graphs {flags[1]}" in plan
     assert "--dspark=true" in serve and "--speculator dspark" in plan
-    assert "--rtx-expert-layers auto" in serve and "--coordinator-weight-budget-gib" not in serve
+    assert "--rtx-expert-layers auto" in serve
+    capacity = int(_kv_flag(plan, "--gpu-memory-cap")) if "--gpu-memory-cap" in plan else 96 << 30
+    assert float(_kv_flag(serve, "--coordinator-weight-budget-gib")) * 2**30 == capacity
     assert "--gateway" not in serve and "--listen 0.0.0.0:8000" in serve
     assert "--api-key-file /run/cuteafd-api-key" in serve
     # The serve command takes the planner's admitted unit and waves.
@@ -8404,6 +8410,7 @@ def test_ernie_public_retained_host_dispatch(tmp_path, topology, rtx, sparks, la
 
 @pytest.mark.parametrize("extra,message", [
     ("ATTENTION_PLACEMENT=heads\n", "ERNIE attention placement"),
+    ("ATTENTION_PLACEMENT=context\n", "ERNIE attention placement context requires two RTX GPUs"),
     ("SPECULATOR_MODEL_ID=test/draft\n", "only its bundled dSpark"),
     ("SPARK_COUNT=9\n", "ERNIE supports 0–8 Spark ranks"),
     ("PREFILL_WAVES=5\nDECODE_GRAPHS=off\n", "PREFILL_WAVES must be 1 to 4"),

@@ -37,23 +37,23 @@ fn spans() -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Section {
-    /// TP1 deferred-HCA whole layer (dense Layer 0, local EXL3, or Spark-routed frontend).
+    /// TP1 deferred-HCA whole layer (`prev_ffn?` + attention + `mhc_post_pre` + dense/route [+ EXL3]).
     HcaLocal,
     HcaSpark,
-    /// TP1/TP2 non-deferred HCA pre-commit (`prev_ffn? + mhc_pre + hca_input + hca_read`).
+    /// TP1/TP2 non-deferred HCA pre-commit (`prev_ffn?` -> `mhc_post_pre`/`mhc_pre` + `hca_input` + `hca_read`).
     HcaPre,
-    /// TP1 non-deferred HCA post-commit (`vha_partial..o_proj + mhc_post + dense/route [+ EXL3]`).
+    /// TP1 non-deferred HCA post-commit (`vha_partial..o_proj` + `mhc_post_pre` + dense/route [+ EXL3]).
     HcaPostLocal,
     HcaPostSpark,
-    /// TP2 deferred-HCA producer (`prev_ffn? + mhc_pre + hca_input + hca_read + vha_partial`).
+    /// TP2 deferred-HCA producer (`prev_ffn?` -> `mhc_post_pre`/`mhc_pre` + `hca_input` + `hca_read` + `vha_partial`).
     HcaProduce,
     /// TP2 HCA post-VHA reduce (`hca_vha_apply + hca_output`).
     HcaFinish,
-    /// TP2 post-attention FFN frontend (`[o_proj egress] + mhc_post + dense/route [+ EXL3]`).
+    /// TP2 post-attention FFN frontend (`[o_proj egress]` + `mhc_post_pre` + dense/route [+ EXL3]).
     HcaPostAndRoute,
-    /// MLA attention pre-select (`prev_ffn? + mhc_pre + owner projections/pack/absorb/indexer`).
+    /// MLA attention pre-select (`prev_ffn?` -> `mhc_post_pre`/`mhc_pre` + owner projections/pack/absorb/indexer).
     MlaPre,
-    /// TP1 MLA attention post-select fused with FFN frontend.
+    /// TP1 MLA attention post-select fused with `mhc_post_pre` and FFN frontend.
     MlaPostLocal,
     MlaPostSpark,
     /// TP2 MLA owner post-select (`mla.attention..o_proj`) before `peer.push`.

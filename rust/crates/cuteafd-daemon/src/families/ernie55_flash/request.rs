@@ -13,6 +13,7 @@ pub(crate) struct BatchLimits {
     pub rows: usize,
     pub head_rows: usize,
     pub pages: usize,
+    pub parity: bool,
     pub context: usize,
     pub slots: usize,
     pub vocab: usize,
@@ -31,7 +32,7 @@ impl BatchLimits {
                 && self.slots > 0
                 && self.layers > 0
                 && pool.page_rows() == HCA_SOURCE_PAGE
-                && !pool.is_parity(),
+                && pool.is_parity() == self.parity,
             "ERNIE request geometry"
         );
         ensure!(
@@ -606,6 +607,7 @@ mod tests {
 
     fn limits() -> BatchLimits {
         BatchLimits {
+            parity: false,
             rows: 64,
             head_rows: 64,
             pages: 8,

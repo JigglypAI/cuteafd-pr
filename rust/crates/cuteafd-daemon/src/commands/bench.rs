@@ -356,12 +356,15 @@ fn serve_context(matches: &ArgMatches, memory: Option<crate::cli::MemoryArgs>)
 /// are generic serve's `--rtx-gpus 2` or a family's `--split-device`.
 fn core_view(family: &str, sub: &ArgMatches, requested: &str)
     -> Result<cuteafd_loader::placement::AttentionPlacement> {
-    if family == "ernie55_flash" { return crate::families::ernie55_flash::serve::resolve_attention(requested); }
     let requested = cuteafd_loader::placement::attention::parse(requested).map_err(anyhow::Error::msg)?;
     let executor = placement_executor(family)?;
     let peer = sub.try_get_one::<u32>("rtx_gpus").ok().flatten().is_some_and(|&gpus| gpus == 2)
         || sub.try_get_one::<i32>("split_device").ok().flatten().is_some();
-    Ok(executor.check_attention(requested, if peer { 2 } else { 1 }, peer)?)
+    let ranks = if peer { 2 } else { 1 };
+    if family == "ernie55_flash" {
+        return cuteafd_loader::families::ernie55_flash::fit::resolve_attention(requested, ranks);
+    }
+    Ok(executor.check_attention(requested, ranks, peer)?)
 }
 
 #[cfg(test)]

@@ -1639,7 +1639,7 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
     let family = super::family::detect(checkpoint).context("missing host cache family")?;
     let id = family.id();
     if id == "ernie55_flash" {
-        // MLA is layer-owned across both coordinators, HCA pages/marks are
+        // The coordinators retain one copy of each MLA/index record. HCA pages/marks are
         // retained on each rank, and dSpark's ring is a separate slab.
         // The generic head-split rank rule and folded marks are not valid.
         use crate::families::ernie55_flash::{Ernie55FlashConfig, KvFormats, execution::TargetCacheGeometry};
@@ -1650,8 +1650,10 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
         ensure!(pool > 0 && context > 0 && context <= pool, "ERNIE host snapshot context exceeds its pool");
         ensure!(options.native_mtp_layers == 0 || options.native_mtp_layers == cfg.dspark_stages(),
             "ERNIE host snapshot requires all bundled draft rings");
-        let geometry = TargetCacheGeometry::host_geometry(&cfg, options.rtx_bytes.len(),
-            options.native_mtp_layers > 0, KvFormats { mla: options.mla_kv, ..KvFormats::DEFAULT })?;
+        let ranks = options.rtx_bytes.len();
+        let draft_world = if options.native_mtp_layers == 0 { 0 }
+            else if ranks == 2 && options.tp2_dflash { 2 } else { 1 };
+        let geometry = TargetCacheGeometry::host_geometry_with_draft_world(&cfg, ranks, draft_world, KvFormats { mla: options.mla_kv, ..KvFormats::DEFAULT })?;
         return Ok((geometry, context, options.resolved_concurrency("ernie55_flash")));
     }
     let policy = ShapePolicy {

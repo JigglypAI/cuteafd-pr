@@ -68,14 +68,18 @@ fn check_window(w: &Window) -> Result<()> {
     Ok(())
 }
 
-fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats) -> FitRequest {
-    FitRequest {
+fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats, concurrency: u32) -> Result<FitRequest> {
+    let capacity = cuteafd_core::serving_capacity::CapacityPolicy { concurrency, ..Default::default() };
+    Ok(FitRequest {
+        attention: cuteafd_loader::placement::AttentionPlacement::Layers,
         device_sampling: None,
         gpu_bytes: budgets,
+        resident_weight_limit: crate::shared::memory::budget::resident_weight_limit(),
         spark_bytes: vec![],
         drafter: false,
         draft_tp2: false,
         formats,
+        state_slots: usize::try_from(capacity.state_slots()?)?,
         pool: PoolFacts::new(cfg.max_position, None, UNIT_TOKENS),
         onboard: Onboard::Auto,
         decode_rows: 64,
@@ -87,7 +91,7 @@ fn pilot_request(cfg: &Ernie55FlashConfig, budgets: Vec<u64>, formats: KvFormats
         reserve: reserve::gpu_item("ernie55_flash"),
         preweight: None,
         graph_reserve: vec![],
-    }
+    })
 }
 
 #[test]
@@ -115,8 +119,8 @@ fn published_a00_inputs() -> Result<()> {
     let request = pilot_request(
         &cfg,
         vec![cuteafd_loader::placement::inventory::PRO_TOTAL_BYTES; 2],
-        KvFormats::DEFAULT,
-    );
+        KvFormats::DEFAULT, 64,
+    )?;
     let inventory =
         cuteafd_loader::families::ernie55_flash::fit::ExpertInventory::read(input.checkpoint())?;
     let fit = cuteafd_loader::families::ernie55_flash::fit::solve(
@@ -294,7 +298,7 @@ fn resident_a00(view: CoreView, formats: KvFormats) -> Result<()> {
         .run(|| Ok(library.cuda_memory_info()?.1))?;
         budgets.push(u64::try_from(free)?);
     }
-    let request = pilot_request(&cfg, budgets, formats);
+    let request = pilot_request(&cfg, budgets, formats, 64)?;
     let start = Instant::now();
     // SAFETY: native library and packages are sealed before the pilot; all head copies are drained.
     let rows = unsafe {
@@ -410,7 +414,7 @@ fn scheduler_resident_a00() -> Result<()> {
     let library = unsafe { NativeLibrary::load_for_experts(&native, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? };
     let budgets = [0, 1].into_iter().map(|id| Device { id, library: &library }
         .run(|| Ok(u64::try_from(library.cuda_memory_info()?.1)?))).collect::<Result<Vec<_>>>()?;
-    let request = pilot_request(&cfg, budgets, KvFormats::DEFAULT);
+    let request = pilot_request(&cfg, budgets, KvFormats::DEFAULT, 1)?;
     let start = Instant::now();
     let stats = Mutex::new(serde_json::Value::Null);
     let submit = |send: &mpsc::Sender<NativeRequest>, spec: ProbeSpec, sampling, max_tokens| -> Result<ProbeRecord> {
@@ -544,7 +548,7 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(drafter, sparks), PrefillOverrides::default())?;
             assert_eq!((prefill.unit_rows, prefill.waves), match (sparks, drafter) {
                 (0, true) => (fit::TP2_DRAFT_UNIT_ROWS as u64, 1), (0, false) => (4096, 1), _ => (2752, 3) });
-            let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
+            let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers)?;
             let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, false)?;
             let fit = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
             let report = input.plan(&options)?;
@@ -561,7 +565,7 @@ fn published_min_max_eager_serving_fit() -> Result<()> {
             assert_eq!(group("target ordinary units"), (rank0.workspace.ordinary * waves) as u64);
             if let Some(draft) = fit.draft_ranks.first() {
                 assert_eq!((draft.tap_rows, draft.tap_slots), (request.stage_rows.max(128), waves));
-                assert_eq!(draft.context, fit::draft_context_arena(0, draft.tap_rows, waves)?);
+                assert_eq!(draft.context, fit::draft_context_arena(0, draft.tap_rows, waves, draft.state_slots)?);
                 assert_eq!(group("dSpark tap and KV staging"), draft.context.bytes() as u64);
             }
             if let Some(spark) = &fit.spark {
@@ -620,14 +624,21 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         layout.decode_graphs = true;
         layout.native_mtp_layers = cfg.dspark_stages();
         layout.tp2_dflash = rtx == 2;
-        layout.concurrency = 16;
+        // Replay the measured stock ABI (64 physical slots, even though
+        // the live stock scheduler used C16). Keep exactly its 42 marks.
+        // The new C16 graph geometry is deliberately not assigned this census.
+        layout.concurrency = 64;
         layout.context_tokens = 0;
         layout.pool_tokens = explicit_cap.map(|_| 2 << 20);
         layout.target_pool_tokens = Some(2 << 20);
         layout.onboard = Some(if explicit_cap.is_some() { OnboardSetting::Layers(onboard) } else { OnboardSetting::Auto });
         layout.workspace_manifest = Some(manifest.clone());
         let mut prefix = args.prefix.clone();
-        prefix.resolve_entries(16);
+        prefix.resolve_entries(64);
+        let original_mark_budget = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
+        let one_mark = cuteafd_loader::families::ernie55_flash::execution::TargetCacheGeometry::budget_mark_bytes(
+            &cfg, rtx, true, KvFormats::DEFAULT);
+        prefix.prefix_cache_mark_mib = usize::try_from((42 * one_mark).div_ceil(1 << 20))?;
         layout.mimo_prefix_entries = prefix.prefix_cache_entries as u64;
         layout.mimo_prefix_mark_bytes = prefix.prefix_cache_mark_mib as u64 * (1 << 20);
         // The graph census was measured at one 128-row intake unit: pin that shape on both topologies.
@@ -635,8 +646,8 @@ fn published_min_max_private_graph_fit() -> Result<()> {
         layout.prefill_lanes = 1;
         let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks),
             PrefillOverrides { unit_rows: Some(128), waves: Some(1), ..Default::default() })?;
-        let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT)?;
-        let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 16, &mut prefix, SelectPlacement::Device, true)?;
+        let request = fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers)?;
+        let request = super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact, request, 64, &mut prefix, SelectPlacement::Device, true)?;
         let header = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
         let report = input.plan(&options)?;
         let planned = report.memory_layout.as_ref().context("missing ERNIE graph planned fit")?;
@@ -706,7 +717,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
                 let previous_slots = cuteafd_core::prefix::mark_slots_with_host(16,
                     prefix.prefix_cache_entries as u64,
                     TargetCacheGeometry::total_mark_bytes(&cfg, rtx, true, request.formats),
-                    prefix.prefix_cache_mark_mib as u64 * (1 << 20), false);
+                    original_mark_budget, false);
                 assert_eq!((previous_slots, request.prefix_mark_slots), (25, 42));
                 let previous_pool = measured.devices.iter().zip(&measured.target_ranks)
                     .map(|(device, rank)| {
@@ -725,7 +736,7 @@ fn published_min_max_private_graph_fit() -> Result<()> {
             // A measured shape also accepts an explicit total while retaining
             // auto pool/onboard. Pin the *same* total and prove identical owners.
             use cuteafd_loader::{placement::graph_reserve::resolve_working_set, serving_capacity::ernie55_graphs};
-            let layout = ernie55_graphs::ErnieGraphLayout::resolve(rtx, sparks);
+            let layout = ernie55_graphs::ErnieGraphLayout::resolve(rtx, sparks, cuteafd_loader::placement::AttentionPlacement::Layers);
             let total = layout_reserve.iter().enumerate().map(|(rank, bytes)| format!("gpu{rank}={bytes}"))
                 .collect::<Vec<_>>().join(",");
             let mut explicit = request.clone();
@@ -788,7 +799,7 @@ fn published_min_max_private_host_fit() -> Result<()> {
         layout.prefill_lanes=1;
         let prefill=prefill_shape(sparks,fit::serving_prefill_limits(true,sparks),
             PrefillOverrides { unit_rows:Some(128),waves:Some(1),..Default::default() })?;
-        let request=fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,layout,sparks,64,prefill,KvFormats::DEFAULT)?;
+        let request=fit::eager_request_from_layout(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,layout,sparks,64,prefill,KvFormats::DEFAULT,cuteafd_loader::placement::AttentionPlacement::Layers)?;
         let request=super::startup::prepare_eager_request(&cfg, cuteafd_loader::plan::checkpoint::CoreView::K8Compact,request,16,&mut prefix,SelectPlacement::Device,false)?;
         let header=fit::solve(&cfg,&input,&inventory,&request,Some(&manifest)).map_err(anyhow::Error::msg)?;
         let report=input.plan(&options)?;
@@ -888,7 +899,7 @@ fn published_min_max_host_graph_auto_fit() -> Result<()> {
             layout.prefill_lanes = waves;
             let prefill = prefill_shape(sparks, fit::serving_prefill_limits(true, sparks),
                 PrefillOverrides { unit_rows: Some(unit_rows), waves: Some(waves), ..Default::default() })?;
-            let built = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT);
+            let built = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 64, prefill, KvFormats::DEFAULT, cuteafd_loader::placement::AttentionPlacement::Layers);
             let report = input.plan(&options)?;
             let host_on = host != "0";
             // Graphs are admitted at every shape with retained host off or on:

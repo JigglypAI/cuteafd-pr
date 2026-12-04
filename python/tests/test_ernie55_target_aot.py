@@ -97,8 +97,8 @@ def test_target_manifest_matches_qualified_components():
     programs = {p["name"].removeprefix("ernie55f_"): p for p in manifest["programs"]
                 if p["family"] == "ernie55f"}
     qualified = {p.stem for p in prior.glob("*.json")} - {"phase_draft"}
-    assert set(programs) == qualified | {"mhc_post"}
-    assert len(programs) == 22
+    assert set(programs) == qualified | {"mhc_post", "mhc_post_pre"}
+    assert len(programs) == 23
     assert manifest["families"]["ernie55f"] == {
         "hidden": 4096, "local_heads": [64, 32], "hca_dim": 512,
         "mla_value_dim": 256, "target_only": True,
@@ -107,7 +107,7 @@ def test_target_manifest_matches_qualified_components():
     # combined release or the bundled dSpark runtime.
     coordinator = manifest["capability"] == [12, 0]
     assert set(manifest["families"]) == ({"ernie55f", "dense_trellis_k6"} if coordinator else {"ernie55f"})
-    assert len(manifest["programs"]) == (90 if coordinator else 22)
+    assert len(manifest["programs"]) == (91 if coordinator else 23)
     assert len({p["name"] for p in manifest["programs"]}) == len(manifest["programs"])
     package = runpy.run_path(str(AOT / "package_exl3_aot.py"))
     for program in manifest["programs"]:
@@ -143,8 +143,27 @@ def test_target_manifest_matches_qualified_components():
     ]
     assert [s["name"] for s in post["scalars"]] == ["rows"]
     assert not any(post["scratch_bytes_at_capacity"].values())
+    post_pre = programs["mhc_post_pre"]
+    assert post_pre["geometry"] == {"hidden": 4096, "eps_outside_sqrt": True, "eps": 1e-6, "sinkhorn_iters": 20}
+    assert [(p["name"], p["dtype"], p["role"], p["shape"]) for p in post_pre["pointers"]] == [
+        ("x", "bfloat16", "in", "[rows,4096]"),
+        ("residual", "bfloat16", "in", "[rows,4,4096]"),
+        ("prev_post", "float32", "in", "[rows,4]"),
+        ("prev_comb", "float32", "in", "[rows,4,4]"),
+        ("fn", "float32", "in", "[16384,24]"),
+        ("scale", "float32", "in", "[3]"),
+        ("base", "float32", "in", "[24]"),
+        ("norm", "bfloat16", "in", "[4096]"),
+        ("residual_out", "bfloat16", "out", "[rows,4,4096]"),
+        ("post", "float32", "out", "[rows,4]"),
+        ("comb", "float32", "out", "[rows,4,4]"),
+        ("y", "bfloat16", "out", "[rows,4096]"),
+        ("scratch", "float32", "scratch", "[rows,64,25]"),
+    ]
+    assert [s["name"] for s in post_pre["scalars"]] == ["rows"]
+    assert post_pre["scratch_bytes_at_capacity"] == {"scratch": post_pre["capacity_rows"] * 6400}
     for name, program in programs.items():
-        if name == "mhc_post":
+        if name in ("mhc_post", "mhc_post_pre"):
             continue
         receipt = json.loads((prior / f"{name}.json").read_text())
         assert program["geometry"] == receipt["geometry"]
@@ -259,3 +278,74 @@ def test_ernie55_draft_feature_projection_reuses_shared_capacity(monkeypatch):
         feature = [entry for entry in work if entry[:2] == ("draft_bf16", "k12288_n4096")]
         assert len(feature) == 1 and feature[0][3]["max_rows"] == max(128, capacity)
         assert feature[0][4] is factory
+
+
+def test_ernie55_target_programs_export_mhc_post_pre_alongside_mhc_post(monkeypatch):
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setitem(sys.modules, "b12x", ModuleType("b12x"))
+    monkeypatch.setitem(sys.modules, "b12x.integration", ModuleType("b12x.integration"))
+    cuteafd = ModuleType("b12x.integration.cuteafd")
+    common = ModuleType("b12x.integration.cuteafd._common")
+    common.FLASH = "flash_stub"
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd", cuteafd)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd._common", common)
+
+    class Fn:
+        def __init__(self, target):
+            self.target = target
+
+        def __call__(self, *args, **kwargs):
+            return (self.target, args, kwargs)
+
+    class Stub:
+        def __init__(self, prefix):
+            self._prefix = prefix
+
+        def __getattr__(self, name):
+            return Fn(f"{self._prefix}.{name}")
+
+    for mod in ("dsv4_mhc", "ernie55_compressor", "ernie55_hca", "ernie55_mhc", "ernie55_output", "ernie55_router"):
+        monkeypatch.setitem(sys.modules, f"b12x.integration.cuteafd.{mod}", Stub(mod))
+
+    exporter = runpy.run_path(str(AOT / "export_b12x_ernie55_aot.py"))
+    items = exporter["programs"](4096, 1048576)
+    by_name = {name: (op, params, factory) for name, op, params, factory in items}
+    assert len(items) == len(by_name) == 23
+    assert by_name["mhc_pre"][0] == "mhc_pre" and by_name["mhc_pre"][2].func.target == "ernie55_mhc.compile_ernie55_mhc_pre_aot"
+    assert by_name["mhc_post"][0] == "mhc_post"
+    assert by_name["mhc_post_pre"][0] == "mhc_post_pre"
+    assert by_name["mhc_post_pre"][1] == {"max_rows": 4096}
+    assert by_name["mhc_post_pre"][2].func.target == "ernie55_mhc.compile_ernie55_mhc_post_pre_aot"
+
+
+def test_ernie55_target_manifest_ok_requires_mhc_post_and_mhc_post_pre():
+    scopes = runpy.run_path(str(ROOT / "scripts/lib/wip_aot_scopes.py"))
+    required_shapes = {
+        (4096, 1024, 1), (4096, 512, 1), (4096, 640, 1),
+        (1024, 32768, 1), (1024, 16384, 1), (1024, 8192, 1), (1024, 4096, 1),
+        (8192, 4096, 1), (4096, 4096, 2), (16384, 4096, 1),
+        (4096, 2048, 1), (2048, 4096, 1), (1024, 4096, 2),
+        (4096, 14336, 1), (14336, 4096, 1), (4096, 7168, 1), (7168, 4096, 2),
+    }
+    stems = ["mhc_pre", "mhc_post", "mhc_post_pre", "mhc_head", "swa", "pool", "commit",
+             "phase_target", "router", "multimax", "hca64", "hca32", "gate4096", "gate8192", "gate16384",
+             *(f"vha_{op}_{heads}_{dim}" for op in ("partial", "apply") for heads in (64, 32) for dim in (512, 256))]
+    programs = [{"name": f"ernie55f_{stem}", "family": "ernie55f"} for stem in stems]
+    policies = []
+    for k, n, side in sorted(required_shapes):
+        for bits in (6, 8):
+            tag = f"k{k}_n{n}_s{side}_b{bits}"
+            policies.append({
+                "input_features": k, "output_features": n, "sharded_side": side, "bits": bits, "codebook": "mul1",
+                "native_program": tag, "native_input": tag, "output_program": tag,
+            })
+            programs.append({"name": f"dense_trellis_k6_{tag}", "family": "dense_trellis_k6"})
+    manifest = {
+        "families": {"ernie55f": {"target_only": True}, "dense_trellis_k6": {"architectures": ["ernie55f"], "row_policies": policies}},
+        "programs": programs,
+    }
+    assert scopes["ernie55_target_manifest_ok"](manifest) is True
+    for dropped in ("ernie55f_mhc_post_pre", "ernie55f_mhc_post"):
+        without = {**manifest, "programs": [p for p in programs if p["name"] != dropped]}
+        assert scopes["ernie55_target_manifest_ok"](without) is False

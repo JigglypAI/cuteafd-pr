@@ -9,6 +9,7 @@
 pub mod deepseek_v4;
 pub mod deepseek_v41;
 pub mod ergo;
+pub mod ernie55_flash;
 pub mod glm5;
 pub mod glm5_flash;
 pub mod hy4;
@@ -82,12 +83,11 @@ pub const KIMI_K3: ExecutorModes = ExecutorModes { family: "kimi_k3",
 pub const STEP5: ExecutorModes = ExecutorModes { family: "step5", modes: &[WHOLE0, WHOLE1, LayerMode::HeadSplit],
     hops: true, attention: AttentionPlacement::Layers };
 
-/// ERNIE: per-layer MLA ownership with TP2 split FFNs, HCA heads
-/// split with replicated cache, and one-rank whole layers on the min topology.
-/// The ERNIE family solver enforces the mixed layer geometry and the two
-/// qualified topologies (1 RTX + 2 Sparks, or 2 RTX + 0 Sparks).
+/// ERNIE keeps MLA projections on the layer owner. On a pair its MLA records
+/// and indexer keys can also split by page parity. HCA splits heads and retains
+/// a full compressed cache on each rank.
 pub const ERNIE55_FLASH: ExecutorModes = ExecutorModes { family: "ernie55_flash",
-    modes: &[WHOLE0, LayerMode::HeadSplit,
+    modes: &[WHOLE0, LayerMode::HeadSplit, LayerMode::ContextSplit,
         LayerMode::Whole { gpu: 0, ffn: FfnMode::Split },
         LayerMode::Whole { gpu: 1, ffn: FfnMode::Split }],
     hops: true, attention: AttentionPlacement::Layers };

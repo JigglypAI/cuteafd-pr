@@ -300,6 +300,8 @@ pub enum ComponentKind {
     Sequential(Sequential),
     Reservation(Reservation),
     Allowance(Allowance),
+    /// Named physical occupancy that persists under a policy reserve override.
+    PhysicalAllowance(Allowance),
     /// `bytes` is the physical backing extent, not its driver residency.
     DriverPageTables { model: DriverPageTableModel, location: Location, lifetime: Lifetime, backing: String },
     /// Weight residency can outlive or precede the future allocation ledger.
@@ -375,7 +377,7 @@ impl Component {
                 .first()
                 .map(|a| (a.location, a.lifetime, false)),
             ComponentKind::Reservation(r) => Some((r.location, r.lifetime, false)),
-            ComponentKind::Allowance(a) => Some((a.location, a.lifetime, true)),
+            ComponentKind::Allowance(a) | ComponentKind::PhysicalAllowance(a) => Some((a.location, a.lifetime, true)),
             ComponentKind::DriverPageTables { location, lifetime, .. } => Some((*location, *lifetime, true)),
             ComponentKind::ResidentWeight(_) => None,
             ComponentKind::AllocationGranularity(owner) => Some((owner.location, owner.lifetime, true)),
@@ -558,7 +560,7 @@ impl Contract {
                     reservation.bytes = bytes;
                     result.reservations.push(reservation);
                 }
-                ComponentKind::Allowance(template) => {
+                ComponentKind::Allowance(template) | ComponentKind::PhysicalAllowance(template) => {
                     let mut allowance = template.clone();
                     allowance.bytes = bytes;
                     result.allowances.push(allowance);

@@ -505,17 +505,14 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     use cuteafd_core::launch_settings as defaults;
     use clap::ValueEnum;
     let mut resolved = ResolvedSettings::new();
+    let budget = defaults::coordinator_weight_budget(args.coordinator_weight_budget_gib, None, coordinator_bytes(args));
+    args.coordinator_weight_budget_gib = Some(budget.value);
+    resolved.insert("coordinator_weight_budget_gib".into(), setting(budget));
     if family == "ernie55_flash" {
-        anyhow::ensure!(args.coordinator_weight_budget_gib.is_none(),
-            "ERNIE uses the physical GPU ceiling, not a separate --coordinator-weight-budget-gib");
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.mla.label()), None, "", "")));
         if args.speculator == "dspark" {
             resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some("fp8"), None, "", "")));
         }
-    } else {
-        let budget = defaults::coordinator_weight_budget(args.coordinator_weight_budget_gib, None, coordinator_bytes(args));
-        args.coordinator_weight_budget_gib = Some(budget.value);
-        resolved.insert("coordinator_weight_budget_gib".into(), setting(budget));
     }
     if family == "glm5" {
         if args.draft_fp8.is_none() {
@@ -2761,6 +2758,21 @@ mod tests {
         assert_eq!(options(&args).unwrap().layout.unwrap().draft_kv_cache, GqaPlaneKvLayout::Bf16);
         args.draft_fp8 = Some(true);
         assert!(resolve_family_config(&mut args, "inkling2", &config).is_err());
+    }
+
+    #[test]
+    fn ernie55_flash_resolves_the_shared_resident_weight_budget() {
+        for cap in [None, Some(72.5)] {
+            let mut request = args(std::path::Path::new("/not-read"), 2, false);
+            request.coordinator_weight_budget_gib = cap;
+            let physical = coordinator_bytes(&request);
+            let resolved = resolve_settings(&mut request, "ernie55_flash", &Default::default()).unwrap();
+            let gib = cap.unwrap_or(physical as f64 / (1u64 << 30) as f64);
+            assert_eq!(resolved["coordinator_weight_budget_gib"].value, serde_json::json!(gib));
+            let options = options(&request).unwrap();
+            assert_eq!(options.coordinator_budget_bytes, (gib * (1u64 << 30) as f64) as u64);
+            assert_eq!(options.coordinator_gpu_budget_bytes, physical);
+        }
     }
 
     #[test]

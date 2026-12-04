@@ -18,7 +18,7 @@ pub(crate) fn prefix_layout(ranks: &[TargetCacheGeometry]) -> Result<FamilyLayou
         mark_bytes: usize::try_from(host.mark_bytes)?,
         draft_bytes: usize::try_from(host.draft_bytes)?, draft_page_bytes: 0,
         rule: ReuseRule::EXACT, mark_store: MarkStore::Arena,
-        page_owners: PageOwners::Uniform,
+        page_owners: if first.kv.context_rank.is_some() { PageOwners::Parity } else { PageOwners::Uniform },
     })
 }
 
@@ -114,11 +114,12 @@ impl HcaBatch {
 
     fn check_pages(units: &[u32], start: usize, rows: usize,
         pool: &cuteafd_engine::prefix::RefPagePool) -> Result<()> {
-        ensure!(!pool.is_parity() && rows > 0, "ERNIE uses uniform ordinary prefix pages");
+        ensure!(rows > 0, "ERNIE empty ordinary append");
         let end = start.checked_add(rows).context("ERNIE append extent")?;
         let pages = end.div_ceil(HCA_SOURCE_PAGE);
         ensure!(pages <= units.len(), "ERNIE append page table");
-        for &page in &units[..pages] {
+        for (logical, &page) in units[..pages].iter().enumerate() {
+            ensure!(!pool.is_parity() || page as usize % 2 == logical % 2, "ERNIE MLA context page parity");
             ensure!((page as usize) < pool.capacity() + pool.reserved() && pool.refs(page) > 0,
                 "ERNIE visible page ownership");
         }
@@ -412,6 +413,13 @@ mod tests {
 
     #[test]
     fn retained_host_roundtrip_restores_both_target_ranks_and_draft_cursor() -> Result<()> {
+        for context in [false, true] {
+            retained_host_roundtrip(context)?;
+        }
+        Ok(())
+    }
+
+    fn retained_host_roundtrip(context: bool) -> Result<()> {
         use crate::shared::{memory::device::{Allocation, Device}, prefix::CudaCopyEngine};
         use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, SnapshotKind};
         use cuteafd_ffi::{memory_ledger::Tag, native_library_lifetime_fixture::Fixture};
@@ -430,26 +438,27 @@ mod tests {
         for id in 0..2 {
             let device = Device { library: &library, id };
             let stream = Rc::new(Stream::new(device)?);
-            let geometry = TargetCacheGeometry::new(&config,id as usize,2,8,2,2,true,KvFormats::DEFAULT)?;
+            let geometry = TargetCacheGeometry::for_rank(&config,id as usize,2,8,2,2,true,KvFormats::DEFAULT,context)?;
             let rank = Rc::new(CacheRank::new(vec![stream.clone()],geometry,128)?);
-            let ctx = DraftContext::new(stream,id as usize,&draft_context_arena(id as usize, 128, 1)?,
-                &draft_ring_arena(id as usize)?,cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES)?;
+            let ctx = DraftContext::new(stream,id as usize,&draft_context_arena(id as usize, 128, 1, geometry.slots)?,
+                &draft_ring_arena(id as usize, geometry.slots)?,cuteafd_ffi::V41DsparkCache::descriptor_bytes(geometry.slots)?,geometry.slots)?;
             ranks.push(rank);
             contexts.push(Rc::new(RefCell::new(ctx)));
         }
         let family = TargetPrefix::with_draft(ranks.clone(), CoreView::K8Compact, contexts.clone(), None)?;
         let layout = family.layout();
         assert_eq!(layout.host_geometry(), TargetCacheGeometry::host_geometry(&config,2,true,KvFormats::DEFAULT)?);
+        assert_eq!(layout.page_owners, if context { PageOwners::Parity } else { PageOwners::Uniform });
         let copy = CudaCopyEngine::registered_retained(&library,vec![],family.snapshot_owners())?;
         // Use a fixed, small-enough fixture chunk covering each real slab.
         // Production quota/chunk resolution remains the shared Config path.
         let chunk = layout.mark_bytes.max(layout.page_bytes).max(layout.draft_bytes) as u64;
         let host = cuteafd_hostcache::config::Config { bytes: 4*chunk,chunk_bytes:chunk,min_tokens:1,
-            max_tokens:256,copy_budget_ns:0,restore_budget_ns:0,..Default::default() };
+            max_tokens:512,copy_budget_ns:0,restore_budget_ns:0,..Default::default() };
         let mut cache = PrefixCache::new(layout,
             PrefixConfig { entries:2,mark_slots:2,keep_logits:true,min_tokens:1 },Some((host,copy)))?;
-        let tokens: Vec<u32> = (1..=129).collect();
-        let mut source = cache.admit(&family,&tokens,256,false,|units| Placement {
+        let tokens: Vec<u32> = (1..=385).collect();
+        let mut source = cache.admit(&family,&tokens,512,false,|units| Placement {
             units,slot:0,len:0,state_len:0,pending:false,
         })?.placement;
         family.drain_ranks()?;
@@ -464,7 +473,11 @@ mod tests {
             let hca = rank.compressed_bank(0)?;
             let compressed = vec![0x3c + id as u8;448];
             let (mla,index) = rank.mla_banks(0)?;
-            let token = source.units[0] as usize*256 + 128;
+            let page = source.units[if context { id } else { 0 }] as usize;
+            let token = if context {
+                assert_eq!(page % 2, id);
+                (page / 2) * HCA_SOURCE_PAGE + 128
+            } else { page * HCA_SOURCE_PAGE + 128 };
             let mut record = vec![0x3c + id as u8;512];
             record.extend(0.25f32.to_le_bytes().repeat(4));
             record.extend(0x3e80u16.to_le_bytes().repeat(64));
@@ -497,12 +510,23 @@ mod tests {
         // shared host-tier snapshot. No approximate replay is permitted.
         cache.clear(&family)?;
         assert_eq!(cache.pool().free(),layout.pages);
-        let mut continuation=tokens.clone(); continuation.push(130);
-        let restored=cache.admit(&family,&continuation,256,false,|units| Placement {
+        // Remove every resident page/mark byte after host eviction. A stale
+        // slot at the same physical address must not satisfy the restore test.
+        for rank in &ranks {
+            let device = rank._readers[0].device;
+            device.run(|| {
+                for buffer in crate::shared::prefix::cuda_copy::SnapshotOwner::snapshot_buffers(&**rank)? {
+                    library.cuda_zero_bytes(buffer, buffer.bytes)?;
+                }
+                Ok(())
+            })?;
+        }
+        let mut continuation=tokens.clone(); continuation.push(386);
+        let restored=cache.admit(&family,&continuation,512,false,|units| Placement {
             units,slot:1,len:0,state_len:0,pending:false,
         })?;
-        assert_eq!(restored.resume,129);
-        assert_eq!(restored.placement.state_len,129);
+        assert_eq!(restored.resume,385);
+        assert_eq!(restored.placement.state_len,385);
         assert_eq!(cache.stats().host_hits,1);
         assert_eq!(cache.stats().host_promotions,1);
         family.drain_ranks()?;
@@ -513,7 +537,11 @@ mod tests {
             let page=restored.placement.units[0] as usize;
             let hca=rank.compressed_bank(0)?;
             let (mla,index)=rank.mla_banks(0)?;
-            let token=page*256+128;
+            let mla_page = restored.placement.units[if context { id } else { 0 }] as usize;
+            let token = if context {
+                assert_eq!(mla_page % 2, id);
+                (mla_page / 2) * HCA_SOURCE_PAGE + 128
+            } else { mla_page * HCA_SOURCE_PAGE + 128 };
             let read=|buffer,expected:&[u8]| -> Result<()> {
                 let mut actual=vec![0;expected.len()];
                 device.run(|| library.copy_d2h_quiescent(&mut actual,buffer))?;
@@ -645,6 +673,8 @@ impl<'a> CacheRank<'a> {
 
     pub fn page_count(&self) -> usize { self.geometry.pages }
 
+    pub fn context_rank(&self) -> Option<usize> { self.geometry.kv.context_rank }
+
     pub fn drain(&self) -> Result<()> { self.copies.drain() }
 
     pub fn mla_format(&self) -> cuteafd_core::MlaKvLayout { self.geometry.kv.formats.mla }
@@ -653,7 +683,7 @@ impl<'a> CacheRank<'a> {
     /// in both banks and in ordinary prefix snapshots/tail copies.
     pub fn mla_banks(&self, owned_layer: usize) -> Result<(Buffer, Buffer)> {
         ensure!(owned_layer < self.geometry.kv.owned_mla_layers, "ERNIE owned MLA layer");
-        let tokens = self.geometry.pages * HCA_SOURCE_PAGE;
+        let tokens = self.geometry.mla_pages() * HCA_SOURCE_PAGE;
         let mla = tokens * self.geometry.kv.formats.mla.record_bytes();
         let index = tokens * INDEXER_KEY_BYTES;
         Ok((slice_buf(self.mla.buffer, owned_layer * mla, mla)?,
@@ -770,10 +800,13 @@ impl<'a> CacheRank<'a> {
     fn page_views(&self, page: usize) -> Result<Vec<Buffer>> {
         ensure!(page < self.geometry.pages, "ERNIE cache page");
         let mut views = Vec::new();
-        for layer in 0..self.geometry.kv.owned_mla_layers {
-            for (bank, bytes) in [(self.mla.buffer, HCA_SOURCE_PAGE * self.geometry.kv.formats.mla.record_bytes()),
-                (self.index.buffer, HCA_SOURCE_PAGE * INDEXER_KEY_BYTES)] {
-                views.push(slice_buf(bank, (layer * self.geometry.pages + page) * bytes, bytes)?);
+        if let Some(local_page) = self.local_mla_page(page) {
+            for layer in 0..self.geometry.kv.owned_mla_layers {
+                let (mla, index) = self.mla_banks(layer)?;
+                for (bank, bytes) in [(mla, HCA_SOURCE_PAGE * self.geometry.kv.formats.mla.record_bytes()),
+                    (index, HCA_SOURCE_PAGE * INDEXER_KEY_BYTES)] {
+                    views.push(slice_buf(bank, local_page * bytes, bytes)?);
+                }
             }
         }
         for layer in 0..self.geometry.kv.hca_layers {
@@ -783,11 +816,21 @@ impl<'a> CacheRank<'a> {
         Ok(views)
     }
 
+    fn local_mla_page(&self, page: usize) -> Option<usize> {
+        match self.geometry.kv.context_rank {
+            Some(rank) => (page % 2 == rank).then_some(page / 2),
+            None => Some(page),
+        }
+    }
+
     fn copy_tail(&self, from: usize, to: usize, rows: usize) -> Result<()> {
         ensure!(from != to && (1..=HCA_SOURCE_PAGE).contains(&rows), "ERNIE prefix tail geometry");
+        let owns_mla = self.local_mla_page(from).is_some();
+        ensure!(owns_mla == self.local_mla_page(to).is_some(), "ERNIE COW page parity");
+        let mla_segments = if owns_mla { 2 * self.geometry.kv.owned_mla_layers } else { 0 };
         let mut copies = Vec::new();
         for (index, (src, dst)) in self.page_views(from)?.into_iter().zip(self.page_views(to)?).enumerate() {
-            let segments = if index < 2 * self.geometry.kv.owned_mla_layers {
+            let segments = if index < mla_segments {
                 vec![(0, rows * (src.bytes / HCA_SOURCE_PAGE))]
             } else {
                 TargetCacheGeometry::hca_tail_segments(rows).into_iter().collect()
@@ -859,8 +902,7 @@ impl crate::shared::prefix::cuda_copy::SnapshotOwner for CacheRank<'_> {
         let actual = buffers.iter().try_fold(0u64, |bytes, buffer| {
             bytes.checked_add(u64::try_from(buffer.bytes)?).context("ERNIE snapshot arena extent")
         })?;
-        let expected = self.geometry.page_bytes().checked_mul(self.geometry.pages as u64)
-            .and_then(|pages| pages.checked_add(self.geometry.snapshot_bytes()))
+        let expected = self.geometry.pool_bytes().checked_add(self.geometry.snapshot_bytes())
             .and_then(|bytes| self.geometry.draft_mark_bytes().checked_mul(self.geometry.marks as u64)
                 .and_then(|marks| bytes.checked_add(marks)))
             .context("ERNIE registered prefix owner size overflow")?;
@@ -968,7 +1010,10 @@ impl PrefixFamily for TargetPrefix<'_> {
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
         let kv = KvRecords::mla(self.ranks[0].geometry.kv.formats.mla);
-        let split = KvSplit::layers(self.ranks.len());
+        let split = match self.layout.page_owners {
+            PageOwners::Parity => KvSplit::Tokens { ranks: self.ranks.len() },
+            PageOwners::Uniform => KvSplit::layers(self.ranks.len()),
+        };
         match self.draft.as_ref().map(|(view, _)| view) {
             None => PrefixIdentity::new("ernie55_flash_hca_c128_v1", kv).with_split(split),
             Some(view) => {
@@ -1030,8 +1075,17 @@ impl PrefixFamily for TargetPrefix<'_> {
         p.pending = false;
         Ok(())
     }
+    fn page_device(&self, page: u32) -> Option<u8> {
+        match self.layout.page_owners {
+            PageOwners::Parity => Some((page & 1) as u8),
+            PageOwners::Uniform => None,
+        }
+    }
     fn copy_rows(&self, copy: TailCopy) -> std::result::Result<(), BoxError> {
-        if copy.owner.is_some() { return Err("ERNIE pages are uniform across ranks".into()); }
+        let owner = self.page_device(copy.from);
+        if copy.owner != owner || (owner.is_some() && copy.from % 2 != copy.to % 2) {
+            return Err("ERNIE COW owner and page parity differ".into());
+        }
         for rank in &self.ranks { rank.copy_tail(copy.from as usize, copy.to as usize, copy.rows)?; }
         Ok(())
     }

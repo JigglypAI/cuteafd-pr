@@ -2462,6 +2462,8 @@ fi
 if [[ "$family" == ernie55_flash ]]; then
   [[ ( "$head_split" == 0 && "$ranks" -ge 1 && "$ranks" -le 8 ) || "$head_split" == 1 ]] ||
     release_die "ERNIE requires 1 RTX + 1–8 Sparks or 2 RTX + 0–8 Sparks"
+  [[ "$attention_placement" != context || "$head_split" == 1 ]] ||
+    release_die "ERNIE attention placement context requires two RTX GPUs"
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "ERNIE supports one decode lane"
 fi
 [[ "$tp2_dflash" != on || "$head_split" == 1 ]] ||
@@ -3020,7 +3022,7 @@ audio_encoder_hash=""
   if [[ "$family:$speculator" == qwen4:mtp ]]; then
     family_args+=(--mtp "$(jq -er '.resolved_settings.native_mtp_layers.value' <<<"$deployment_json")")
   fi
-  weight_budget_args=()
+  weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   if [[ "$family" == ernie55_flash ]]; then
     [[ "$(jq -er '.resolved_settings.mla_kv_cache.value' <<<"$deployment_json")" == "$ernie_kv" ]] ||
       release_die "ERNIE deployment MLA record differs from requested record"
@@ -3028,8 +3030,6 @@ audio_encoder_hash=""
       [[ "$(jq -er '.resolved_settings.draft_kv_cache.value' <<<"$deployment_json")" == "$ernie_draft_kv" ]] ||
         release_die "ERNIE deployment draft record differs from requested record"
     fi
-  else
-    weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   fi
   if [[ "$family" == kimi_k3 ]]; then
     # Serve stores the records the plan sized, and only those (default fp8 plans name none;

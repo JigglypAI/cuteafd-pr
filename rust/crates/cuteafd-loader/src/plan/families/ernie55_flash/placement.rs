@@ -1,8 +1,6 @@
-//! ERNIE 5.5 Flash `cuteafd plan --layout` over the family's CPU solver
-//! (`families::ernie55_flash::fit`).
+//! Project the shared planner's admitted ERNIE execution owners into the layout report.
 use super::Model;
 use crate::families::ernie55_flash::{fit, KvFormats};
-use crate::placement::AttentionPlacement;
 use crate::plan::{ExpertPlacement, PlanReport};
 use cuteafd_core::memory_layout::MemoryLayout;
 
@@ -19,13 +17,11 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         return refused(report, "ERNIE 5.5 Flash keeps embed_tokens on the coordinator GPU; --embedding-placement host is unsupported".into(),
             "Use --embedding-placement gpu.");
     }
-    // MLA-DSA layers are owned per layer; HCA stays replicated (no context or heads executor).
-    match report.requested_attention {
-        None | Some(AttentionPlacement::Layers) => report.attention_placement = AttentionPlacement::Layers,
-        Some(other) => return refused(report,
-            format!("ERNIE 5.5 Flash attention placement {other} is not planned: MLA-DSA layers are owned per layer \
-                and HCA pages stay replicated"), "Use ATTENTION_PLACEMENT=auto or layers."),
-    }
+    report.attention_placement = match fit::resolve_attention(report.requested_attention, opts.rtx_bytes.len()) {
+        Ok(attention) => attention,
+        Err(error) => return refused(report, error.to_string(),
+            "Use layers on one or two RTX GPUs, or context on two RTX GPUs."),
+    };
     // Target MLA uses the shared launch selector. E4's bundled ring is FP8 only.
     let formats = KvFormats { mla: opts.mla_kv, ..KvFormats::DEFAULT };
     let drafter = opts.native_mtp_layers > 0;
@@ -36,7 +32,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         Err(error) => return crate::plan::layout::unsupported_prefill(report, error),
     };
     report.prefill_reserve_rows = Some(prefill.span_rows);
-    let request = match fit::eager_request_from_layout(&model.cfg, input.checkpoint().core_view(), opts, ranks, report.decode_rows, prefill, formats) {
+    let request = match fit::eager_request_from_layout(&model.cfg, input.checkpoint().core_view(), opts, ranks, report.decode_rows, prefill, formats, report.attention_placement) {
         Ok(request) => request,
         Err(error) => return refused(report, format!("ERNIE eager serving admission: {error}"),
             "Use exact prefix. Retained host needs a quota that holds one exact conversation."),

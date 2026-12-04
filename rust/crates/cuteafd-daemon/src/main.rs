@@ -549,8 +549,6 @@ async fn run() -> Result<()> {
     if let Commands::Plan(args) = &mut command {
         args.coordinator_weight_budget_gib = weight_budget_gib;
     } else if let Some(gib) = weight_budget_gib {
-        anyhow::ensure!(!matches!(&command, Commands::ServeErnie55f(_)),
-            "ERNIE fit uses the physical GPU ceiling, not a separate resident-weight limit");
         let bytes = cuteafd_loader::plan::budget_bytes("--coordinator-weight-budget-gib", gib)?;
         shared::memory::budget::set_resident_weight_limit(cuteafd_loader::placement::ResidentWeights(bytes))?;
     }

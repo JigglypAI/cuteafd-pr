@@ -52,6 +52,20 @@ fn grouped_projection(rows: usize, count: usize, b: &HcaOutput,
     Ok(())
 }
 
+pub(super) fn mhc_weight_keys(namespace: &str, layer: usize, ffn: bool) -> (String, String) {
+    let tag = if ffn {
+        "mlp_hyper_connection"
+    } else {
+        "self_attention_hyper_connection"
+    };
+    let norm = if ffn {
+        "post_attention_layernorm"
+    } else {
+        "input_layernorm"
+    };
+    (format!("{namespace}.{layer}.{tag}"), format!("{namespace}.{layer}.{norm}.weight"))
+}
+
 pub(super) struct BlockOps<'r, 'a> {
     pub weights: &'r RankProjections<'a>,
     pub native: &'r NativeTarget<'a>,
@@ -122,6 +136,10 @@ impl BlockOps<'_, '_> {
             Ok(())
         })
     }
+    fn mhc_weight_keys(&self, layer: usize, ffn: bool) -> (String, String) {
+        mhc_weight_keys(self.namespace, layer, ffn)
+    }
+
     /// # Safety
     /// Caller retains admitted mHC buffers. Alpha weights are packed in the
     /// exact E2 order during arena loading, not recomputed per row.
@@ -137,21 +155,7 @@ impl BlockOps<'_, '_> {
         scratch: Buffer,
         stream: &Stream<'_>,
     ) -> Result<()> {
-        let namespace = self.namespace;
-        let tag = if ffn {
-            "mlp_hyper_connection"
-        } else {
-            "self_attention_hyper_connection"
-        };
-        let p = format!("{namespace}.{layer}.{tag}");
-        let norm = format!(
-            "{namespace}.{layer}.{}.weight",
-            if ffn {
-                "post_attention_layernorm"
-            } else {
-                "input_layernorm"
-            }
-        );
+        let (p, norm) = self.mhc_weight_keys(layer, ffn);
         self.device.run(|| unsafe {
             self.native.mhc_pre(
                 [
@@ -160,6 +164,52 @@ impl BlockOps<'_, '_> {
                     self.weights.tensor(&format!("{p}.scale"))?,
                     self.weights.tensor(&format!("{p}.bias"))?,
                     self.weights.tensor(&norm)?,
+                    post,
+                    comb,
+                    y,
+                    scratch,
+                ],
+                rows,
+                stream,
+            )
+        })
+    }
+
+    /// Fused post-mix of a sublayer update into `residual -> out` plus next
+    /// sublayer mHC-pre/RMSNorm into `(post, comb, y)`, updating `post`/`comb`
+    /// in place.
+    ///
+    /// # Safety
+    /// `residual` and `out` must be disjoint; all buffers and stream remain
+    /// live through execution or graph replay.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn mhc_post_pre(
+        &self,
+        layer: usize,
+        ffn: bool,
+        rows: usize,
+        x: Buffer,
+        residual: Buffer,
+        post: Buffer,
+        comb: Buffer,
+        out: Buffer,
+        y: Buffer,
+        scratch: Buffer,
+        stream: &Stream<'_>,
+    ) -> Result<()> {
+        let (p, norm) = self.mhc_weight_keys(layer, ffn);
+        self.device.run(|| unsafe {
+            self.native.mhc_post_pre(
+                [
+                    x,
+                    residual,
+                    post,
+                    comb,
+                    self.weights.tensor(&format!("{p}.mapping_proj.weight"))?,
+                    self.weights.tensor(&format!("{p}.scale"))?,
+                    self.weights.tensor(&format!("{p}.bias"))?,
+                    self.weights.tensor(&norm)?,
+                    out,
                     post,
                     comb,
                     y,
@@ -442,6 +492,31 @@ impl BlockOps<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mhc_weight_keys_match_target_and_draft_checkpoint_contract() {
+        assert_eq!(
+            mhc_weight_keys("model.layers", 0, false),
+            (
+                "model.layers.0.self_attention_hyper_connection".into(),
+                "model.layers.0.input_layernorm.weight".into()
+            )
+        );
+        assert_eq!(
+            mhc_weight_keys("model.layers", 0, true),
+            (
+                "model.layers.0.mlp_hyper_connection".into(),
+                "model.layers.0.post_attention_layernorm.weight".into()
+            )
+        );
+        assert_eq!(
+            mhc_weight_keys("model.mtp", 2, true),
+            (
+                "model.mtp.2.mlp_hyper_connection".into(),
+                "model.mtp.2.post_attention_layernorm.weight".into()
+            )
+        );
+    }
 
     fn host(words: &mut [u16]) -> Buffer {
         Buffer { ptr: words.as_mut_ptr().cast(), bytes: words.len() * 2, device_id: 0, flags: 0 }

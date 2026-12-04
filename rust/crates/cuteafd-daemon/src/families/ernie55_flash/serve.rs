@@ -46,11 +46,9 @@ pub(crate) struct ServeArgs {
     #[command(flatten)] pub console: console::ConsoleArgs,
 }
 
-pub(crate) fn resolve_attention(requested: &str) -> Result<AttentionPlacement> {
+pub(crate) fn resolve_attention(requested: &str, ranks: usize) -> Result<AttentionPlacement> {
     let mode = cuteafd_loader::placement::attention::parse(requested).map_err(anyhow::Error::msg)?;
-    ensure!(matches!(mode, None | Some(AttentionPlacement::Layers)),
-        "ERNIE MLA-DSA is owned per layer; use ATTENTION_PLACEMENT=auto or layers");
-    Ok(AttentionPlacement::Layers)
+    fit::resolve_attention(mode, ranks)
 }
 
 impl ServeArgs {
@@ -80,7 +78,7 @@ impl ServeArgs {
         ensure!(self.prefix.prefix_partial == Toggle::Off,
             "ERNIE requires exact prefix");
         ensure!(self.draft_length.draft_context_window == 0, "ERNIE dSpark uses its native context ring");
-        resolve_attention(&self.attention_placement)?;
+        resolve_attention(&self.attention_placement, devices.len())?;
         cuteafd_core::concurrency::validate("ernie55_flash", self.max_sequences as u64)?;
         let formats = KvFormats::resolve(&cuteafd_core::KvFormatSet { mla: Some(self.mla_kv_cache),
             draft: Some(self.draft_kv_cache), ..Default::default() })?;
@@ -109,7 +107,9 @@ impl ServeArgs {
             })?;
         let mut prefix = self.prefix.clone();
         prefix.resolve_entries(self.max_sequences);
+        let attention = resolve_attention(&self.attention_placement, gpu_bytes.len())?;
         let layout = LayoutOptions { rtx_bytes: gpu_bytes, spark_rank_bytes: spark_bytes,
+            weight_budget_bytes: crate::shared::memory::budget::resident_weight_limit().0,
             #[cfg(test)] host_memory: Some((256 << 30, 256 << 30)),
             spark_bytes: 0, spark_reply_formats: reply_formats,
             host_cache_bytes: match prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) },
@@ -120,7 +120,7 @@ impl ServeArgs {
             mimo_prefix_mark_bytes: (prefix.prefix_cache_mark_mib as u64).saturating_mul(1 << 20),
             context_tokens: self.max_context.unwrap_or(0) as u64, pool_tokens: self.pool_tokens,
             onboard: Some(self.rtx_expert_layers), ..Default::default() };
-        Ok((fit::eager_request_from_layout(cfg, view, &layout, self.peers.len(), decode_rows, prefill, formats)?, prefill))
+        Ok((fit::eager_request_from_layout(cfg, view, &layout, self.peers.len(), decode_rows, prefill, formats, attention)?, prefill))
     }
 }
 
@@ -485,6 +485,7 @@ mod tests {
                 let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256,256).plan_options();
                 let layout = options.layout.as_mut().unwrap();
                 layout.rtx_bytes = caps; layout.spark_bytes = 0; layout.spark_rank_bytes = remote_caps;
+                layout.weight_budget_bytes = cuteafd_loader::placement::ResidentWeights::DEFAULT_LIMIT.0;
                 layout.host_cache_bytes = match host { "0" => Some(0), "1GiB" => Some(1 << 30), _ => None };
                 layout.decode_graphs = false;
                 layout.concurrency = 8; layout.native_mtp_layers = if drafter { cfg.dspark_stages() } else { 0 };
@@ -495,7 +496,7 @@ mod tests {
                 let plan = prefill_shape(sparks, fit::serving_prefill_limits(drafter, sparks), PrefillOverrides {
                     unit_rows: Some(rows.parse()?), waves: Some(waves.parse()?), ..Default::default() })?;
                 assert_eq!(prefill, plan);
-                let expected = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 32, plan, KvFormats::DEFAULT)?;
+                let expected = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 32, plan, KvFormats::DEFAULT, AttentionPlacement::Layers)?;
                 assert_eq!(format!("{served:?}"), format!("{expected:?}"));
                 assert_eq!(served.host_cache_enabled, host != "0");
             }
@@ -551,7 +552,7 @@ mod tests {
             // decode and verify graphs capture neither prefill intake nor host offload.
             for unit in [vec![],vec!["--prefill-rows","128","--prefill-waves","1"]] {
                 let mut extra=shape.clone();
-                extra.extend(["--core-view","k8-compact","--decode-rows","64"]);
+                extra.extend(["--core-view","k8-compact","--decode-rows","64","--max-sequences","64"]);
                 extra.extend(unit);
                 let off=args(&[extra.clone(),vec!["--host-cache-bytes","0"]].concat())?;
                 let (off,_)=off.request(&cfg,CoreView::K8Compact,vec![96<<30;gpus],vec![115<<30;sparks],Default::default())?;
@@ -563,7 +564,7 @@ mod tests {
                 assert!(matches!(request.onboard,cuteafd_loader::placement::Onboard::Auto));
                 assert_eq!(request.prefix_mark_slots as u64,cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
                 assert_eq!(request.graph_reserve,off.graph_reserve);
-                let layout=cuteafd_loader::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(gpus,sparks);
+                let layout=cuteafd_loader::serving_capacity::ernie55_graphs::ErnieGraphLayout::resolve(gpus,sparks, AttentionPlacement::Layers);
                 for (rank,policy) in request.graph_reserve.iter().enumerate() {
                     let census=cuteafd_loader::serving_capacity::ernie55_graphs::working_set(layout,rank).context("layout census")?;
                     assert_eq!(*policy,cuteafd_loader::placement::graph_reserve::resolve_working_set(
@@ -614,7 +615,7 @@ mod tests {
             (vec!["--split-device", "1"], 2, 0, vec![(234u64, 282u64), (232u64, 280u64)]),
         ] {
             let mut extra = shape.clone();
-            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128"]);
+            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--prefill-rows", "128", "--max-sequences", "64"]);
             let parsed = args(&extra)?;
             let (request, _) = parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
@@ -649,7 +650,7 @@ mod tests {
             (vec!["--split-device", "1"], 2, 0, vec![282, 280], 1024, 1),
         ] {
             let mut extra = shape;
-            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64"]);
+            extra.extend(["--core-view", "k8-compact", "--decode-rows", "64", "--max-sequences", "64"]);
             let args = args(&extra)?;
             let (request, prefill) = args.request(&cfg, CoreView::K8Compact, vec![96 << 30; gpus],
                 vec![115 << 30; sparks], Default::default())?;
@@ -700,10 +701,9 @@ mod tests {
             assert!(parsed.request(&cfg, CoreView::K8Compact, vec![96 << 30; 2],
                 vec![], Default::default()).is_err(), "{bad:?}");
         }
-        // The measured working set covers the same per-row keys at any valid sequence
-        // limit sharing the measured 64-row decode; graphs capture only decode
-        // and verify sections, so any admitted single intake unit keeps it.
-        for c in ["8", "16"] {
+        // Smaller state banks change captured pointers/extents; they require a new census.
+        // Until measured, use the existing unmeasured-family envelope.
+        for c in ["1", "4", "16", "17", "32"] {
             // The automatic 1024-row unit and explicit ones alike.
             for rows in [None, Some("64"), Some("128"), Some("4096")] {
                 let mut extra = vec!["--split-device", "1", "--core-view", "k8-compact", "--max-sequences", c];
@@ -714,7 +714,7 @@ mod tests {
                 assert_eq!(prefill.unit_rows, rows.map_or(Ok(1024), str::parse::<u64>)?);
                 assert_eq!(
                     request.graph_reserve.iter().map(|r| (r.source, r.bytes)).collect::<Vec<_>>(),
-                    vec![("working-set reserve", 282 << 20), ("working-set reserve", 280 << 20)],
+                    vec![("family × ranks envelope", 282 << 20), ("family × ranks envelope", 280 << 20)],
                 );
             }
         }
