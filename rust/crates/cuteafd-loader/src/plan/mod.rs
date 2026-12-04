@@ -1281,7 +1281,23 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     report.numerics_deviations = numerics_deviations(family.id(), &report.module_numerics);
     // Dense native admission owns geometry-specific missing-export hints and
     // chooses its contiguous cut with the phase solver, not this legacy gate.
-    if let Some(executor) = crate::placement::families::executor(family.id()).filter(|_| family.id() != "qwen3_5") {
+    if family.id() == "ernie55_flash" {
+        let gpus = options.layout.as_ref().map_or(1, |layout| layout.rtx_bytes.len());
+        let resolved = crate::families::ernie55_flash::fit::resolve_attention(options.attention_placement, gpus)
+            .and_then(|mode| {
+                anyhow::ensure!(gpus != 2 || options.layout.as_ref().is_some_and(|layout| layout.head_split),
+                    "ERNIE TP2 requires coordinator peer access");
+                Ok(mode)
+            });
+        match resolved {
+            Ok(mode) => report.attention_placement = mode,
+            Err(error) => {
+                report.config_error = Some(error.to_string());
+                report.refuse_placement(error.to_string(), "Use layers on one or two RTX GPUs, or context on a peer-connected pair.");
+                return Ok(report);
+            }
+        }
+    } else if let Some(executor) = crate::placement::families::executor(family.id()).filter(|_| family.id() != "qwen3_5") {
         let gpus = options.layout.as_ref().map_or(1, |layout| layout.rtx_bytes.len());
         let peer = options.layout.as_ref().is_some_and(|layout| layout.head_split);
         match executor.check_attention(options.attention_placement, gpus, peer) {
