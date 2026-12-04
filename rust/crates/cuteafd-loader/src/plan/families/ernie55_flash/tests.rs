@@ -15,11 +15,21 @@ fn snapshot() -> std::path::PathBuf {
     snap
 }
 
-/// Derive the per-rank ceiling from the packed weight arenas startup would allocate
-/// for this prefix. Scratch, KV, graph reserves and CUDA rounding are separate owners.
 #[test]
 #[ignore = "reads the published ERNIE MC checkpoint headers and native program manifest"]
 fn installed_ernie55_shared_resident_cap_and_pool_target() -> Result<()> {
+    shared_resident_cap_and_pool_target(crate::placement::AttentionPlacement::Layers)
+}
+
+#[test]
+#[ignore = "requires the published ERNIE MC headers and a native program manifest with Context exports"]
+fn installed_ernie55_shared_context_resident_cap_and_pool_target() -> Result<()> {
+    shared_resident_cap_and_pool_target(crate::placement::AttentionPlacement::Context)
+}
+
+/// Derive the per-rank ceiling from the packed weight arenas startup would allocate
+/// for this prefix. Scratch, KV, graph reserves and CUDA rounding are separate owners.
+fn shared_resident_cap_and_pool_target(attention: crate::placement::AttentionPlacement) -> Result<()> {
     use crate::families::ernie55_flash::projections::WeightPlan;
     use crate::placement::{AttentionPlacement, OnboardSetting, PlacementError};
 
@@ -31,12 +41,12 @@ fn installed_ernie55_shared_resident_cap_and_pool_target() -> Result<()> {
         let cfg = Ernie55FlashConfig::from_hf(&checkpoint.config)?;
         let routed = cfg.routed_layers();
         let catalog = input.expert_catalog()?.exl3().expect("published K4 expert catalog");
-        for (gpus, sparks, draft_world, concurrency, local, attention) in [
-            (1, 4, 0, 1, 5, AttentionPlacement::Layers),
-            (2, 4, 1, 16, 5, AttentionPlacement::Layers),
-            (2, 0, 2, 16, routed.len(), AttentionPlacement::Layers),
-            (2, 0, 2, 16, routed.len(), AttentionPlacement::Context),
-        ] {
+        let layouts: &[_] = match attention {
+            AttentionPlacement::Layers => &[(1, 4, 0, 1, 5), (2, 4, 1, 16, 5), (2, 0, 2, 16, routed.len())],
+            AttentionPlacement::Context => &[(2, 0, 2, 16, routed.len())],
+            AttentionPlacement::Heads => unreachable!("ERNIE has no heads executor"),
+        };
+        for &(gpus, sparks, draft_world, concurrency, local) in layouts {
             let mut weights = Vec::with_capacity(gpus);
             for rank in 0..gpus {
                 let mut bytes = WeightPlan::target(&cfg, checkpoint, rank, gpus, attention)?.arena.bytes() as u64;
@@ -186,6 +196,8 @@ fn plan_view_onboard(view: CoreView, rtx: usize, sparks: usize, onboard: Option<
     let input = testing::BudgetedPlanInput::from_checkpoint(Checkpoint::open_view(&selected).unwrap());
     let mut options = testing::SimCluster::rtx_pro(rtx, sparks).host_gib(256, 256).plan_options();
     let layout = options.layout.as_mut().unwrap();
+    options.coordinator_budget_bytes = layout.rtx_bytes[0];
+    layout.tp2_dflash = rtx == 2;
     layout.workspace_manifest = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS").map(Into::into);
     layout.host_cache_bytes = Some(0);
     layout.decode_graphs = false;
@@ -399,7 +411,8 @@ fn installed_ernie55_spark_only_experts_need_two_sparks() {
     let zero = Some(crate::placement::OnboardSetting::Layers(0));
     let one = plan_view_onboard(CoreView::K8Compact, 1, 1, zero);
     assert!(!one.fits, "126.49 GiB of routed experts cannot fit one Spark");
-    assert!(one.hints.iter().any(|h| h.what.contains("Spark rank 0 exceeds")), "{:?}", one.hints);
+    assert!(one.hints.iter().any(|hint| hint.what.contains("memory budget 'spark0'")
+        && hint.what.contains("bytes available")), "{:?}", one.hints);
     for sparks in 2..=8 {
         let report = plan_view_onboard(CoreView::K8Compact, 1, sparks, zero);
         let used = device_fit(report.memory_layout.as_ref().unwrap());
