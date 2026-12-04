@@ -1047,9 +1047,32 @@ pub fn solve(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts: 
     solve_inner(cfg, input, experts, request, manifest).map_err(|error| format!("{error:#}"))
 }
 
-fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts: &ExpertInventory, request: &FitRequest,
-    manifest: Option<&std::path::Path>)
-    -> Result<Fit> {
+/// Immutable owner and native-package inventory, before a pool or expert
+/// prefix is selected. The legacy Fit consumes this same preparation; the
+/// non-allocating shadow can inspect it even when allocating Fit would refuse.
+pub(crate) struct PreparedFit {
+    pub(crate) routed: Vec<usize>,
+    pub(crate) programs: Vec<crate::placement::inventory::ProgramSet>,
+    pub(crate) host_geometry: cuteafd_core::prefix::HostCacheGeometry,
+    pub(crate) kv: Vec<KvAdmission>,
+    pub(crate) deferred_ranks: Vec<crate::serving_capacity::WeightArenaLayout>,
+    pub(crate) devices: Vec<DeviceLayout>,
+    pub(crate) target_ranks: Vec<TargetRank>,
+    pub(crate) draft_ranks: Vec<DraftRank>,
+    pub(crate) transport: Option<super::execution::PairTransportAdmission>,
+    pub(crate) selector: Vec<crate::placement::planner::Allocation>,
+    pub(crate) spark: Option<TargetSpark>,
+    pub(crate) fixed: Vec<u64>,
+    pub(crate) physical_backings: Vec<Vec<GranularityBacking>>,
+    pub(crate) target_pinned: Vec<u64>,
+    /// Empty only when a requested remote-only prefix needs no RTX package.
+    pub(crate) resident: Vec<Vec<u64>>,
+    pub(crate) expert_workspace: Vec<(String, u64)>,
+}
+
+pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput,
+    experts: &ExpertInventory, request: &FitRequest, manifest: Option<&std::path::Path>)
+    -> Result<PreparedFit> {
     let checkpoint = input.checkpoint();
     request.validate_graph_reserve(cfg, checkpoint.core_view())?;
     request.validate_host_retention()?;
@@ -1079,10 +1102,6 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
     ensure!(request.host_cache_enabled == request.host_quota.is_some(), "ERNIE retained host quota facts differ from fit");
     let host_geometry = super::execution::TargetCacheGeometry::host_geometry_with_draft_world(
         cfg, gpus, draft_world, request.formats)?;
-    let host_mapping = |tokens| -> Result<u64> {
-        request.host_quota.map(|quota| quota.mapping_bytes(host_geometry, request.pool.context.served(tokens)))
-            .transpose().map(|bytes| bytes.unwrap_or(0))
-    };
     let kv: Vec<KvAdmission> = (0..gpus).map(|gpu| KvAdmission::new(cfg, gpu, gpus, gpu < draft_world, request.formats)).collect();
     let deferred_ranks = if request.drafter {
         (0..gpus).map(|rank| deferred_hca_arena(rank, cfg.hca_layers().len())).collect::<Result<Vec<_>>>()?
@@ -1117,7 +1136,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
         location: Location::coordinator(0), capacity: request.decode_rows as usize,
         vocab: cfg.vocab, device_sampling,
     }.allocations("selector.next", Lifetime::RESIDENT)).transpose()?.unwrap_or_default();
-    let mut spark = if ranks == 0 { None } else {
+    let spark = if ranks == 0 { None } else {
         let executions = super::spark::admit_executions(request.decode_rows, request.stage_rows as u64, request.prefill_waves)?;
         Some(TargetSpark { working: crate::placement::SparkWorkingSet {
             spark_ranks: ranks, prefill_lanes: request.prefill_waves, ..Default::default()
@@ -1235,6 +1254,99 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
             request.stage_rows as u64, gpus)?;
         (resident, workspace)
     } else { (Vec::new(), Vec::new()) };
+    Ok(PreparedFit { routed, programs, host_geometry, kv, deferred_ranks, devices,
+        target_ranks, draft_ranks, transport, selector, spark, fixed, physical_backings,
+        target_pinned, resident, expert_workspace })
+}
+
+/// A prepared-but-unselected Spark endpoint must not price a zero-weight
+/// worker arena. Zero ranks are legal only without a remote suffix.
+fn validate_spark_device_selection(ranks: usize, working: &crate::placement::SparkWorkingSet)
+    -> Result<()> {
+    ensure!(ranks <= MAX_SPARKS && ranks == working.spark_ranks,
+        "ERNIE Spark device layout rank count differs from the selected work");
+    if ranks == 0 {
+        ensure!(working.spark_layers.is_empty(), "ERNIE local-only layout has remote routed layers");
+    } else {
+        ensure!(!working.spark_layers.is_empty(),
+            "ERNIE Spark device layout requires at least one remote routed layer");
+    }
+    Ok(())
+}
+
+#[test]
+fn spark_device_selection_requires_a_remote_suffix_for_positive_ranks() {
+    use crate::placement::SparkWorkingSet;
+    let mut working = SparkWorkingSet { spark_ranks: 4, ..Default::default() };
+    assert!(validate_spark_device_selection(4, &working).unwrap_err().to_string()
+        .contains("requires at least one remote routed layer"));
+    working.rtx_layers = vec![1, 2];
+    assert!(validate_spark_device_selection(4, &working).is_err());
+    working.spark_layers = vec![3];
+    assert!(validate_spark_device_selection(4, &working).is_ok());
+    working.rtx_layers.clear();
+    assert!(validate_spark_device_selection(4, &working).is_ok());
+    assert!(validate_spark_device_selection(3, &working).is_err());
+    working.spark_ranks = 0;
+    assert!(validate_spark_device_selection(0, &working).is_err());
+    working.spark_layers.clear();
+    working.rtx_layers = vec![1, 2, 3];
+    assert!(validate_spark_device_selection(0, &working).is_ok());
+}
+
+/// Exact worker owner census for a selected remote suffix. Used by legacy
+/// Fit and its pre-Fit shadow; neither can bypass the actual capacity guard.
+pub(crate) fn spark_devices(input: &crate::plan::PlanInput, request: &FitRequest,
+    spark: &TargetSpark) -> Result<Vec<DeviceLayout>> {
+    let ranks = request.spark_bytes.len();
+    validate_spark_device_selection(ranks, &spark.working)?;
+    let mut devices = Vec::new();
+    for rank in 0..ranks {
+        let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32,
+            capacity_bytes: request.spark_bytes[rank], worker_budget_bytes: request.spark_bytes[rank],
+            kv_tokens: 0, items: Vec::new() };
+        let catalog = input.expert_catalog()?;
+        let regions = spark.working.spark_layers.iter().map(|&layer| -> Result<usize> {
+            Ok(usize::try_from(catalog.exl3_spark_arena_bytes(layer, ranks)?[rank])?)
+        }).collect::<Result<Vec<_>>>()?;
+        let bytes = crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes;
+        device.items.push(Item::new(Category::Experts, format!("routed experts TP{ranks} rank {rank}"),
+            "exl3-k45-mul1", u64::try_from(bytes)?, Basis::Exact));
+        crate::plan::layout::charge_spark_io(&mut device, &spark.working,
+            cuteafd_core::ExpertGeometry::ERNIE55_FLASH, spark.executions.capacity(), true,
+            crate::plan::layout::spark_ring_geometry(1), 0)?;
+        // The retained typed execution owners include worker input, route and output
+        // buffers. The independent host exchange, rings and prefixes remain charged.
+        retire_legacy_intake(&mut device.items)?;
+        super::spark::charge_worker(&mut device, &spark.executions, ranks)?;
+        // The shared finalizer is idempotent: include the calibrated
+        // process/driver arena owner in the allocating fit, not just the
+        // plan report emitted after the solver returns.
+        cuteafd_core::memory_layout::charge_spark_runtime(&mut device)
+            .context("ERNIE Spark arena reserve overflow")?;
+        ensure!(device.used_bytes() <= device.capacity_bytes,
+            "ERNIE Spark rank {rank} exceeds its measured capacity");
+        device.items.retain(|item| item.bytes > 0);
+        devices.push(device);
+    }
+    Ok(devices)
+}
+
+fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts: &ExpertInventory, request: &FitRequest,
+    manifest: Option<&std::path::Path>)
+    -> Result<Fit> {
+    let checkpoint = input.checkpoint();
+    let gpus = request.gpu_bytes.len();
+    let ranks = request.spark_bytes.len();
+    let PreparedFit { routed, programs, host_geometry, kv, deferred_ranks,
+        mut devices, mut target_ranks, draft_ranks, transport, selector, mut spark,
+        mut fixed, mut physical_backings, target_pinned, resident, expert_workspace } =
+        prepare_fit(cfg, input, experts, request, manifest)?;
+    let host_mapping = |tokens| -> Result<u64> {
+        request.host_quota.map(|quota| quota.mapping_bytes(host_geometry, request.pool.context.served(tokens)))
+            .transpose().map(|bytes| bytes.unwrap_or(0))
+    };
+    use crate::placement::planner::Location;
     let workspace_bytes = expert_workspace.iter().map(|(_, bytes)| *bytes).sum::<u64>();
     let expert_tail = independent_tail(expert_workspace.iter().map(|(_, bytes)| *bytes))?;
     let free = |gpu: usize, used: u64| request.gpu_bytes[gpu] as i128 - used as i128;
@@ -1333,34 +1445,7 @@ fn solve_inner(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInput, experts
 
     // Spark ranks: TP-N slices of every routed layer the coordinator does not hold.
     if let Some(spark) = &spark {
-        for rank in 0..ranks {
-            let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32,
-                capacity_bytes: request.spark_bytes[rank], worker_budget_bytes: request.spark_bytes[rank],
-                kv_tokens: 0, items: Vec::new() };
-            let catalog = input.expert_catalog()?;
-            let regions = spark.working.spark_layers.iter().map(|&layer| -> Result<usize> {
-                Ok(usize::try_from(catalog.exl3_spark_arena_bytes(layer, ranks)?[rank])?)
-            }).collect::<Result<Vec<_>>>()?;
-            let bytes = crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes;
-            device.items.push(Item::new(Category::Experts, format!("routed experts TP{ranks} rank {rank}"),
-                "exl3-k45-mul1", u64::try_from(bytes)?, Basis::Exact));
-            crate::plan::layout::charge_spark_io(&mut device, &spark.working,
-                cuteafd_core::ExpertGeometry::ERNIE55_FLASH, spark.executions.capacity(), true,
-                crate::plan::layout::spark_ring_geometry(1), 0)?;
-            // The retained typed execution owners include worker input, route and output
-            // buffers. The independent host exchange, rings and prefixes remain charged.
-            retire_legacy_intake(&mut device.items)?;
-            super::spark::charge_worker(&mut device, &spark.executions, ranks)?;
-            // The shared finalizer is idempotent: include the calibrated
-            // process/driver arena owner in the allocating fit, not just the
-            // plan report emitted after the solver returns.
-            cuteafd_core::memory_layout::charge_spark_runtime(&mut device)
-                .context("ERNIE Spark arena reserve overflow")?;
-            ensure!(device.used_bytes() <= device.capacity_bytes,
-                "ERNIE Spark rank {rank} exceeds its measured capacity");
-            device.items.retain(|item| item.bytes > 0);
-            devices.push(device);
-        }
+        devices.extend(spark_devices(input, request, spark)?);
     }
 
     let mut notes = vec![format!(
