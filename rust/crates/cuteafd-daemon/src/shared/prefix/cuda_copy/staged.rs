@@ -5,6 +5,7 @@ use std::sync::Arc;
 pub(crate) struct StagedChunks {
     library: Arc<NativeLibrary>,
     before: Vec<(i32, usize)>,
+    costs: Vec<u64>,
     pub(super) buffers: VecDeque<CuteafdHostBuffer>,
     pub(super) chunk_bytes: usize,
     pub(super) mapping: Option<HostMapping>,
@@ -16,7 +17,7 @@ impl StagedChunks {
         let before = devices.iter().map(|&id| {
             Device { library: &library, id }.run(|| Ok((id, library.cuda_physical_memory_info()?.0)))
         }).collect::<Result<_>>()?;
-        Ok(Self { library, before, buffers: VecDeque::new(), chunk_bytes: 0, mapping: None })
+        Ok(Self { library, before, costs: vec![0; devices.len()], buffers: VecDeque::new(), chunk_bytes: 0, mapping: None })
     }
 
     pub(crate) fn bytes(&self) -> u64 { (self.buffers.len() * self.chunk_bytes) as u64 }
@@ -32,9 +33,11 @@ impl StagedChunks {
         // Reuse every compatible backing. A sub-chunk explicit quota has exactly one chunk.
         let keep = if self.chunk_bytes == chunk_bytes { count } else { 0 };
         while self.buffers.len() > keep {
+            let before = self.free_bytes()?;
             let buffer = self.buffers.back_mut().context("missing staged prefix backing")?;
             self.library.free_host_buffer(buffer)?;
             self.buffers.pop_back();
+            self.update_costs(before, false)?;
         }
         self.chunk_bytes = chunk_bytes;
         Ok(())
@@ -46,27 +49,42 @@ impl StagedChunks {
         ensure!(self.mapping.is_none() && chunk_bytes > 0 && count >= self.buffers.len(), "invalid staged prefix growth");
         let mut costs = Vec::new();
         while self.buffers.len() < count {
+            let before = self.free_bytes()?;
             let buffer = self.library.alloc_host_buffer(chunk_bytes, Tag::prefix("shared/prefix-host"))?;
             self.buffers.push_back(buffer);
-            costs.push((self.bytes(), self.mapping_bytes()?));
+            self.update_costs(before, true)?;
+            costs.push((self.bytes(), self.costs.clone()));
         }
-        if costs.is_empty() { costs.push((self.bytes(), self.mapping_bytes()?)); }
+        if costs.is_empty() { costs.push((self.bytes(), self.costs.clone())); }
         Ok(costs)
     }
 
-    /// These samples decide physical placement. A missing ordinal or rising
-    /// free count cannot establish the slab's cost, so admission must stop.
-    fn mapping_bytes(&self) -> Result<Vec<u64>> {
-        self.before.iter().map(|&(id, before)| {
-            let now = Device { library: &self.library, id }.run(|| self.library.cuda_physical_memory_info())?.0;
-            u64::try_from(before.checked_sub(now).context("device free increased during pinned mapping measurement")?)
-                .context("prefix mapping size overflow")
+    fn free_bytes(&self) -> Result<Vec<usize>> {
+        self.before.iter().map(|&(id, _)| {
+            Device { library: &self.library, id }.run(|| Ok(self.library.cuda_physical_memory_info()?.0))
         }).collect()
+    }
+
+    /// Bracket each individual native pin/free. CUDA reports device-wide free
+    /// memory, so exclude time spent solving, host admission, and other slabs.
+    /// Unexpected opposite-direction movement cannot establish this cost.
+    fn update_costs(&mut self, before: Vec<usize>, allocating: bool) -> Result<()> {
+        let after = self.free_bytes()?;
+        for ((cost, before), after) in self.costs.iter_mut().zip(before).zip(after) {
+            *cost = if allocating {
+                let change = before.checked_sub(after).context("device free increased during prefix pin")?;
+                cost.checked_add(u64::try_from(change)?).context("prefix mapping size overflow")?
+            } else {
+                let change = after.checked_sub(before).context("device free decreased during prefix unpin")?;
+                cost.checked_sub(u64::try_from(change)?).context("released prefix mapping exceeds its owner")?
+            };
+        }
+        Ok(())
     }
 
     pub(crate) fn seal(&mut self, costs: &[u64]) -> Result<()> {
         let count = self.buffers.len();
-        ensure!(count > 0 && self.mapping.is_none() && costs.len() == self.before.len(), "invalid prefix mapping sample");
+        ensure!(count > 0 && self.mapping.is_none() && costs == self.costs, "prefix mapping sample differs from held slab ownership");
         let bytes = costs.iter().copied().map(usize::try_from).collect::<Result<Vec<_>, _>>()?;
         let owner = MeasuredOwner::PinnedHostMapping { chunks: count };
         for (&(device, _), bytes) in self.before.iter().zip(bytes) {

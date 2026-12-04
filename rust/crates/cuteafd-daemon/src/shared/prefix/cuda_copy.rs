@@ -443,7 +443,12 @@ impl Drop for CudaCopyEngine<'_> {
         }
         let _lead = match self.staged_device.map(|device| device.enter()).transpose() {
             Ok(guard) => guard,
-            Err(error) => { tracing::error!(%error, "cannot enter staged device to free prefix slabs"); return; }
+            Err(error) => {
+                // The allocating CUDA context is unavailable. Retain its native
+                // handles until process teardown rather than free on another GPU.
+                tracing::error!(%error, "retaining prefix slabs after staged device entry failed");
+                return;
+            }
         };
         for buffer in self.chunks.iter_mut().flatten() {
             let _ = self.library.free_host_buffer(buffer);
@@ -509,6 +514,38 @@ mod cuda_tests {
         assert!(weak.upgrade().is_some());
         drop(engine);
         assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn adopts_the_held_slab_handles_and_excludes_between_operation_allocations() -> Result<()> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use std::sync::Arc;
+        let fixture = Fixture::build()?;
+        let library = Arc::new(fixture.load()?);
+        for id in [0, 1] { fixture.configure_memory(&library, id, 1 << 20)?; }
+        let rank = |id| Device { library: &library, id };
+        let owners = [Allocation::new(rank(1), 256, crate::shared::memory::TEST)?,
+            Allocation::new(rank(0), 256, crate::shared::memory::TEST)?];
+        let mut staged = StagedChunks::new(library.clone(), &[1, 0])?;
+        staged.retain_compatible(128, 1)?;
+        assert_eq!(staged.fill(1)?, vec![(128, vec![0, 0])]);
+        let unrelated = Allocation::new(rank(0), 256, crate::shared::memory::TEST)?;
+        staged.retain_compatible(128, 2)?;
+        assert_eq!(staged.fill(2)?, vec![(256, vec![0, 0])]);
+        drop(unrelated);
+        staged.retain_compatible(128, 1)?;
+        assert_eq!(staged.fill(1)?, vec![(128, vec![0, 0])]);
+        assert!(staged.seal(&[0, 256]).is_err());
+        staged.seal(&[0, 0])?;
+        let pointer = staged.buffers[0].ptr;
+        let mut engine = CudaCopyEngine::registered(&library, &[owners[0].buffer, owners[1].buffer])?;
+        engine.adopt(staged)?;
+        let handle = engine.allocate_chunk(128)?;
+        engine.chunks_reserved(1)?;
+        assert_eq!(engine.chunks[handle.id as usize].unwrap().ptr, pointer);
+        assert_eq!(engine.staged_device.unwrap().id, 1);
+        engine.release_chunk(handle)?;
         Ok(())
     }
 

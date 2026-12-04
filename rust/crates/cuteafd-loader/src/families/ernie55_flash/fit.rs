@@ -381,7 +381,10 @@ impl HostMapping {
 
     fn bytes(&self, payload: u64, rank: usize, forecast: u64) -> Result<u64> {
         if !self.discover { return Ok(forecast); }
-        let Some((_, costs)) = self.estimates.range(..=payload).next_back() else { return Ok(0); };
+        if let Some(costs) = self.measured(payload) {
+            return costs.get(rank).copied().context("missing held host mapping rank");
+        }
+        let Some((_, costs)) = self.estimates.range(..=payload).next_back() else { return Ok(forecast); };
         costs.get(rank).copied().context("missing host mapping rank")
     }
 }
@@ -1521,7 +1524,7 @@ fn staged_host_mapping_resolves_rank_local_charge_at_the_selected_extent() -> Re
     const CHUNK: u64 = 256 << 20;
     const TABLE: u64 = 2 << 20;
     let mut mapping = HostMapping::for_staging();
-    assert_eq!(mapping.bytes(CHUNK, 0, CHUNK / 512)?, 0);
+    assert_eq!(mapping.bytes(CHUNK, 0, CHUNK / 512)?, CHUNK / 512);
     // Both outcomes occurred with 128 chunks in the Ready receipts.
     mapping.record(128 * CHUNK, vec![32 * TABLE, 33 * TABLE])?;
     for (rank, expected) in [32 * TABLE, 33 * TABLE].into_iter().enumerate() {
@@ -1539,6 +1542,9 @@ fn staged_host_mapping_resolves_rank_local_charge_at_the_selected_extent() -> Re
     assert!(mapping.record(109 * CHUNK, vec![0]).is_err());
     assert_eq!(mapping.observations, recorded);
     assert_eq!(mapping.bytes(128 * CHUNK, 1, 32 * TABLE)?, 33 * TABLE);
+    mapping.record(128 * CHUNK, vec![20 * TABLE, 20 * TABLE])?;
+    assert_eq!(mapping.bytes(108 * CHUNK, 1, 27 * TABLE)?, 28 * TABLE);
+    assert_eq!(mapping.bytes(CHUNK, 0, CHUNK / 512)?, CHUNK / 512);
     mapping.record(CHUNK, vec![0, TABLE])?;
     assert_eq!(mapping.bytes(CHUNK, 0, CHUNK / 512)?, 0);
     assert!(mapping.bytes(CHUNK, 2, CHUNK / 512).is_err());
