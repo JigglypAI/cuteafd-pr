@@ -1053,7 +1053,7 @@ fn installed_ernie55_four_spark_exact_physical_fit() -> Result<()> {
     eprintln!("ERNIE physical fit: pool {} onboard={} map={} granularity={} used={} cap={}",
         solved.pool_tokens, solved.onboarded, mapping[0].bytes, tail[0].bytes, rtx.used_bytes(), rtx.capacity_bytes);
     layout.concurrency = 16;
-    let sized = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT)?
+    let sized = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, 4, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?
         .record_preweight(request.preweight.clone().unwrap())?;
     let sized_fit = fit::solve(&cfg, &input, &inventory, &sized, Some(&manifest)).map_err(anyhow::Error::msg)?;
     assert_eq!(sized_fit.target_ranks[0].cache.slots, 16);
@@ -1102,7 +1102,7 @@ fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
             for c in [64, 32, 17, 16, 4, 1] {
                 layout.concurrency = c;
                 let request = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout,
-                    sparks, 64, prefill, KvFormats::DEFAULT)?;
+                    sparks, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers)?;
                 let capacity = cuteafd_core::serving_capacity::CapacityPolicy {
                     concurrency: u32::try_from(c)?, ..Default::default()
                 };
@@ -1110,7 +1110,7 @@ fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
                 let mut mismatched = layout.clone();
                 mismatched.state_slots = Some(if c == 64 { 1 } else { 64 });
                 assert!(fit::eager_request_from_layout(&cfg, CoreView::K8Compact, &mismatched,
-                    sparks, 64, prefill, KvFormats::DEFAULT).is_err());
+                    sparks, 64, prefill, KvFormats::DEFAULT, crate::placement::AttentionPlacement::Layers).is_err());
                 assert_eq!(request.draft_world(), draft_world);
                 assert_eq!((request.decode_rows, request.stage_rows, request.prefill_waves), (64, 128, 1));
                 let solved = fit::solve(&cfg, &input, &inventory, &request, Some(&manifest)).map_err(anyhow::Error::msg)?;
@@ -1128,7 +1128,7 @@ fn installed_ernie55_sized_state_slot_owner_matrix() -> Result<()> {
                     assert_eq!(group(device, "HCA compressor pending planes"), c*k.pending_bytes());
                     assert_eq!(group(device, "dSpark context rings"), c*k.dspark_ring_bytes());
                     assert_eq!(group(device, "exact prefix marks"), cache.snapshot_bytes());
-                    let stride = fit::coordinator_weights(&cfg, input.checkpoint(), rtx, 128)?[rank].mla_stride;
+                    let stride = fit::coordinator_weights(&cfg, input.checkpoint(), rtx, 128, request.attention)?[rank].mla_stride;
                     let section = execution::SectionLayout::new(128, target.context, stride, rtx, c as usize)?;
                     let old_section = execution::SectionLayout::new(128, target.context, stride, rtx, 64)?;
                     assert_eq!(target.workspace.attention, section.backing.bytes());

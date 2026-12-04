@@ -950,7 +950,6 @@ pub(crate) struct PreparedFit {
     pub(crate) transport: Option<super::execution::PairTransportAdmission>,
     pub(crate) selector: Vec<crate::placement::planner::Allocation>,
     pub(crate) spark: Option<TargetSpark>,
-    pub(crate) fixed: Vec<u64>,
     pub(crate) physical_backings: Vec<Vec<GranularityBacking>>,
     pub(crate) target_pinned: Vec<u64>,
     /// Empty only when a requested remote-only prefix needs no RTX package.
@@ -1033,7 +1032,6 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
             spark_ranks: ranks, prefill_lanes: request.prefill_waves, ..Default::default()
         }, executions })
     };
-    let mut fixed = Vec::new();
     let mut physical_backings = Vec::with_capacity(gpus);
     let mut target_pinned = Vec::with_capacity(gpus);
     for gpu in 0..gpus {
@@ -1125,7 +1123,6 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         items.extend(request.graph_item(gpu));
         items.extend(request.reserve.iter().cloned());
         items.retain(|item| item.bytes > 0);
-        fixed.push(items.iter().map(|i| i.bytes).sum::<u64>());
         devices.push(DeviceLayout { kind: DeviceKind::Rtx, index: gpu as u32, capacity_bytes: request.gpu_bytes[gpu],
             worker_budget_bytes: 0, items, kv_tokens: 0 });
     }
@@ -1146,7 +1143,7 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
         (resident, workspace)
     } else { (Vec::new(), Vec::new()) };
     Ok(PreparedFit { routed, programs, host_geometry, kv, deferred_ranks, devices,
-        target_ranks, draft_ranks, transport, selector, spark, fixed, physical_backings,
+        target_ranks, draft_ranks, transport, selector, spark, physical_backings,
         target_pinned, resident, expert_workspace })
 }
 
