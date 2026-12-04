@@ -669,12 +669,15 @@ impl FitRequest {
         } else { self.pool.context.required() })?)
     }
 
-    /// Bind the physical startup sample to the same total-cap request. The
-    /// sample replaces the calibrated context item rather than adding a
-    /// second module allowance to an already reduced free-memory budget.
+    /// Intersect each requested ceiling with the measured allocatable total.
+    /// External observers can reserve physical capacity before startup. The
+    /// sample's occupied bytes include the program modules exactly once.
     pub fn record_preweight(mut self, samples: Vec<Preweight>) -> Result<Self> {
         ensure!(samples.len() == self.gpu_bytes.len(), "ERNIE pre-weight rank count");
-        for (&cap, &sample) in self.gpu_bytes.iter().zip(&samples) { sample.owners(cap)?; }
+        for (capacity, &sample) in self.gpu_bytes.iter_mut().zip(&samples) {
+            *capacity = (*capacity).min(sample.total);
+            sample.owners(*capacity)?;
+        }
         self.preweight = Some(samples);
         Ok(self)
     }
@@ -1503,6 +1506,20 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
         assert_eq!((waved.prefill_waves, waved.stage_rows), (waves, rows));
     }
     assert!(request.clone().record_preweight(vec![]).is_err());
+
+    // The first rank has fewer allocatable bytes than its initial device cap.
+    // The second rank retains its lower explicit cap and its own module sample.
+    let samples = vec![
+        Preweight { total: 101_396_774_912, free: 100_697_767_936, modules: 92_274_688 },
+        Preweight { total: 101_393_629_184, free: 100_686_233_600, modules: 92_274_688 },
+    ];
+    let observed = FitRequest { gpu_bytes: vec![100 << 30, 90 << 30], ..request.clone() }
+        .record_preweight(samples.clone())?;
+    assert_eq!(observed.gpu_bytes, vec![samples[0].total, 90 << 30]);
+    for (&sample, &capacity) in samples.iter().zip(&observed.gpu_bytes) {
+        let (context, modules) = sample.owners(capacity)?;
+        assert_eq!(context.bytes + modules.bytes, sample.total - sample.free);
+    }
 
     // Both exact serving topologies use one rank-local reserve owner; graph
     // reserve resolves through working-set census or family envelope fallback,
