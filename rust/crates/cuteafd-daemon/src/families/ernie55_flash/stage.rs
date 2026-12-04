@@ -92,8 +92,8 @@ impl<'a> Stages<'a> {
             if self.ranks == 2 {
                 w.egress(&format!("model.mtp.{stage}.self_attn.o_proj"), rows, b("sum")?, b("delta")?, stream)?;
             }
-            ops.mhc_post(rows, b("delta")?, input, b("post")?, b("comb")?, b("attention_residual")?, stream)?;
-            ops.mhc_pre(stage, true, rows, b("attention_residual")?, b("post")?, b("comb")?, b("normalized")?, b("mhc_scratch")?, stream)?;
+            ops.mhc_post_pre(stage, true, rows, b("delta")?, input, b("post")?, b("comb")?,
+                b("attention_residual")?, b("normalized")?, b("mhc_scratch")?, stream)?;
             ops.latent_route(stage, rows, b("normalized")?, route.latent, route.ids, route.weights, b("router_scratch")?, scratch, stream)?;
             ops.ffn(stage, true, rows, b("normalized")?, &FfnBuffers { gate: b("ffn_gate")?, up: b("ffn_up")?,
                 activated: b("ffn_activated")?, output: b(if self.ranks == 1 {"shared_output"} else {"partial"})? }, scratch, stream)?;

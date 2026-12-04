@@ -16,10 +16,12 @@
 //! - Every push, wait, meet add and fence is an eager launch between graph
 //!   launches, never captured, so a replay issues exactly what the first run
 //!   did, and the ledger's decisions depend only on the section order.
-//! - The only captured reader of a receive plane is the MLA non-owner's
-//!   post (in its `HcaPostAndRoute` launch), which reads the OUTPUT plane
-//!   after the eager wait. Its pointer is baked at capture and is the plane
-//!   the MLA shape names; the FFN section enters after that launch.
+//! - Every reader of a receive plane consumes it inside its modeled section.
+//!   On MLA, the non-owner's captured post+pre (in `HcaPostAndRoute`) reads
+//!   the OUTPUT plane directly after the eager wait, while the eager/prefill
+//!   path copies the BF16 delta out into its slot buffer before leaving
+//!   `Shape::mla`. Both keep the read on OUTPUT inside the MLA section, and
+//!   the FFN section enters afterwards.
 //! - Captured launches that merge the previous FFN's finish into the next
 //!   attention (`MlaPre`, `HcaPre`, `HcaProduce`, `Tail`) read rank-local
 //!   sums written by eager meet adds, never a receive plane.
@@ -467,10 +469,13 @@ mod tests {
             assert!(!body(executor, modeled).contains("PairTransportAdmission::VHA"), "{modeled}");
         }
         let attention = body(forward, "pub(super) unsafe fn attention_with_commits(");
-        // MLA: the owner publishes on the output slot; the other rank waits and reads it.
+        // MLA: the owner publishes on the output slot; the other rank waits and
+        // copies its delta out of the plane before leaving Shape::mla.
         in_order(attention, &["if let Some(owner) = cfg.mla_owner(layer, ranks.len())",
             "let (peer, _, [_, slot]) = exchange.unwrap();", "peer.push(owner, slot,", "peer.wait(other, slot)?",
-            "peer.recv(other, slot)?", "ranks[other].post(rows, remote)"]);
+            "peer.recv(other, slot)?", "ranks[other].receive_remote_delta(remote, bytes)?"]);
+        in_order(body(forward, "pub(super) unsafe fn receive_remote_delta("),
+            &["self.b(\"delta\")?", "copy_d2d_async(delta, remote, bytes,"]);
         // HCA: VHA meet, then output meet.
         in_order(attention, &["let (peer, meet, [vha_slot, output_slot]) = exchange.unwrap();",
             "meet.sum(peer, vha_slot,", "meet.sum(peer, output_slot,"]);
@@ -597,7 +602,7 @@ mod tests {
             // and its captured post reads the plane; then the routed FFN.
             "if let Some(owner) = cfg.mla_owner(layer, 2) {", "let slot = receive::ATTENTION_SLOTS[1];",
             "self.exchange.push(owner, slot,", "self.exchange.wait(other, slot)?", "self.exchange.recv(other, slot)?",
-            "Section::HcaPostAndRoute", "attn.post(bucket_rows, delta)?", "self.enter(receive::Shape::ROUTED)?",
+            "Section::HcaPostAndRoute", "attn.post_pre(layer, true, bucket_rows, delta)?", "self.enter(receive::Shape::ROUTED)?",
             "self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[0],", "self.meet.sum(&self.exchange, receive::ROUTED_SLOTS[1],",
             // HCA: VHA meet, captured finish, output meet, then the FFN.
             "} else {", "self.meet.sum(&self.exchange, receive::ATTENTION_SLOTS[0],", "Section::HcaFinish",

@@ -49,6 +49,9 @@ pub const TARGET_CONTRACTS: &[Contract] = &[
     Contract { name: "ernie55f_mhc_post",
         pointers: &["x", "residual", "prev_post", "prev_comb", "out"],
         scalars: b"i", geometry: r#"{"hidden":4096}"#, scratch_per_row: 0 },
+    Contract { name: "ernie55f_mhc_post_pre",
+        pointers: &["x", "residual", "prev_post", "prev_comb", "fn", "scale", "base", "norm", "residual_out", "post", "comb", "y", "scratch"],
+        scalars: b"i", geometry: r#"{"hidden":4096,"eps_outside_sqrt":true,"eps":1e-06,"sinkhorn_iters":20}"#, scratch_per_row: 6400 },
     Contract { name: "ernie55f_mhc_head",
         pointers: &["residual", "fn", "scale", "base", "norm", "collapsed", "out"],
         scalars: b"i", geometry: r#"{"hidden":4096,"eps_outside_sqrt":false,"eps":1e-06}"#, scratch_per_row: 0 },
@@ -137,7 +140,7 @@ pub fn rank_contracts(tp: usize) -> Result<Vec<Contract>> {
 /// Draft stages reuse a subset of the target rank's program names.
 pub fn draft_contracts(tp: usize) -> Result<Vec<Contract>> {
     Ok(rank_contracts(tp)?.into_iter().filter(|c| {
-        matches!(c.name, "ernie55f_mhc_pre" | "ernie55f_mhc_post" | "ernie55f_router")
+        matches!(c.name, "ernie55f_mhc_pre" | "ernie55f_mhc_post_pre" | "ernie55f_router")
             || (c.name.starts_with("ernie55f_vha_") && c.name.ends_with("_512"))
             || c.name == format!("ernie55f_gate{}", 8192 / tp)
     }).collect())
@@ -405,4 +408,77 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
         });
     }
     Ok(ActivePrograms { manifest, ranks: selected })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mhc_post_pre_contract_matches_abi_and_belongs_to_target_and_draft_ranks() {
+        let contract = TARGET_CONTRACTS
+            .iter()
+            .copied()
+            .find(|c| c.name == "ernie55f_mhc_post_pre")
+            .expect("ernie55f_mhc_post_pre contract registered");
+        assert_eq!(
+            contract.pointers,
+            &[
+                "x",
+                "residual",
+                "prev_post",
+                "prev_comb",
+                "fn",
+                "scale",
+                "base",
+                "norm",
+                "residual_out",
+                "post",
+                "comb",
+                "y",
+                "scratch"
+            ]
+        );
+        assert_eq!(contract.scalars, b"i");
+        assert_eq!(contract.scratch_per_row, 6400);
+
+        for tp in [1, 2] {
+            let target = rank_contracts(tp).unwrap();
+            assert!(target.iter().any(|c| c.name == "ernie55f_mhc_post_pre"));
+            assert!(target.iter().any(|c| c.name == "ernie55f_mhc_post"));
+            assert!(target.iter().any(|c| c.name == "ernie55f_mhc_pre"));
+            let draft = draft_contracts(tp).unwrap();
+            assert!(draft.iter().any(|c| c.name == "ernie55f_mhc_post_pre"));
+            assert!(draft.iter().any(|c| c.name == "ernie55f_mhc_pre"));
+            assert!(!draft.iter().any(|c| c.name == "ernie55f_mhc_post"));
+        }
+
+        let capacity = 4096u32;
+        let valid = ProgramSpec {
+            name: "ernie55f_mhc_post_pre".into(),
+            pointers: contract.pointers.iter().map(|&s| s.to_owned()).collect(),
+            scalar_kinds: b"i".to_vec(),
+            scratch: [("scratch".into(), 6400 * u64::from(capacity))].into(),
+            capacity_rows: capacity,
+            geometry: serde_json::json!({
+                "hidden": 4096,
+                "eps_outside_sqrt": true,
+                "eps": 1e-6,
+                "sinkhorn_iters": 20,
+            }),
+        };
+        assert!(contract.validate(&valid, 2752).is_ok());
+
+        let mut bad_scratch = valid.clone();
+        bad_scratch.scratch.insert("scratch".into(), 6400 * u64::from(capacity) - 4);
+        assert!(contract.validate(&bad_scratch, 64).is_err());
+
+        let mut bad_eps = valid.clone();
+        bad_eps.geometry["eps_outside_sqrt"] = serde_json::json!(false);
+        assert!(contract.validate(&bad_eps, 64).is_err());
+
+        let mut swapped = valid.clone();
+        swapped.pointers.swap(0, 1);
+        assert!(contract.validate(&swapped, 64).is_err());
+    }
 }

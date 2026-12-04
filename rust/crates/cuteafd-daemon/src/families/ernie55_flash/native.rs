@@ -72,6 +72,22 @@ impl<'a> NativeTarget<'a> {
             &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
     }
 
+    /// Fused post-residual update + next-sublayer mHC-pre + RMSNorm.
+    ///
+    /// `residual` and `residual_out` must be disjoint; `prev_post == post` and
+    /// `prev_comb == comb` may alias identically in place.
+    ///
+    /// # Safety
+    /// Operands are the E2 mHC post+pre views in ABI order: x, residual,
+    /// prev_post, prev_comb, fn, scale, base, norm, residual_out, post, comb,
+    /// y, scratch. All views stay live on `stream` through completion/replay.
+    pub unsafe fn mhc_post_pre(&self, operands: [Buffer; 13], rows: usize, stream: &Stream<'_>) -> Result<()> {
+        check_mhc_post_pre(self.capacity, stream.device.id, &operands, rows)?;
+        // SAFETY: validated operand extents, alignments, and aliasing on one device.
+        unsafe { self.get("ernie55f_mhc_post_pre")?.launch(&operands.map(|b| b.ptr),
+            &[Scalar::I32(i32::try_from(rows)?)], stream.raw) }
+    }
+
     /// F32 router: selection bias is used for IDs only; gather uncorrected
     /// scores, renormalize, then apply each selected expert's learned scale.
     ///
@@ -300,6 +316,59 @@ impl<'a> TargetHead<'a> {
 }
 
 
+fn check_mhc_post_pre(capacity: usize, device_id: i32, operands: &[Buffer; 13], rows: usize) -> Result<()> {
+    ensure!(rows > 0 && rows <= capacity, "ERNIE mHC post+pre extent");
+    let vec_bf16 = rows.checked_mul(4096 * 2).context("ERNIE mHC bf16 vector bytes")?;
+    let residual = rows.checked_mul(4 * 4096 * 2).context("ERNIE mHC residual bytes")?;
+    let post = rows.checked_mul(4 * 4).context("ERNIE mHC post bytes")?;
+    let comb = rows.checked_mul(16 * 4).context("ERNIE mHC comb bytes")?;
+    let scratch = rows.checked_mul(6400).context("ERNIE mHC scratch bytes")?;
+    let expected: [(usize, usize); 13] = [
+        (vec_bf16, 16),          // x
+        (residual, 16),          // residual
+        (post, 4),               // prev_post
+        (comb, 4),               // prev_comb
+        (16384 * 24 * 4, 4),     // fn
+        (3 * 4, 4),              // scale
+        (24 * 4, 4),             // base
+        (4096 * 2, 16),          // norm
+        (residual, 16),          // residual_out
+        (post, 4),               // post
+        (comb, 4),               // comb
+        (vec_bf16, 16),          // y
+        (scratch, 4),            // scratch
+    ];
+    let mut spans = [(0usize, 0usize); 13];
+    for (idx, (&buf, &(bytes, align))) in operands.iter().zip(&expected).enumerate() {
+        ensure!(
+            !buf.ptr.is_null()
+                && buf.device_id == device_id
+                && buf.bytes >= bytes
+                && (buf.ptr as usize).is_multiple_of(align),
+            "ERNIE mHC post+pre operand {idx} extent, device, or alignment"
+        );
+        let start = buf.ptr as usize;
+        let end = start.checked_add(bytes).context("ERNIE mHC operand address wrap")?;
+        spans[idx] = (start, end);
+    }
+    let disjoint = |a: (usize, usize), b: (usize, usize)| a.1 <= b.0 || b.1 <= a.0;
+    for i in 8..13 {
+        for j in (i + 1)..13 {
+            ensure!(disjoint(spans[i], spans[j]), "ERNIE mHC post+pre overlapping outputs ({i}, {j})");
+        }
+    }
+    for i in 0..8 {
+        for j in 8..13 {
+            let exact_inplace = matches!((i, j), (2, 9) | (3, 10)) && operands[i].ptr == operands[j].ptr;
+            ensure!(
+                exact_inplace || disjoint(spans[i], spans[j]),
+                "ERNIE mHC post+pre unsafe alias ({i}, {j})"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod target_route_tests {
     use super::*;
@@ -312,5 +381,79 @@ mod target_route_tests {
         assert!(exact.contains("row-count dependent") && exact.contains("spec==decode"));
         assert!(target_route(Some("invalid")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn mhc_post_pre_validates_alignment_extents_and_disjoint_residuals() {
+        let rows = 2usize;
+        let vec_bf16 = rows * 4096 * 2;
+        let res = rows * 4 * 4096 * 2;
+        let post_bytes = rows * 4 * 4;
+        let comb_bytes = rows * 16 * 4;
+        let fn_bytes = 16384 * 24 * 4;
+        let scale_bytes = 12usize;
+        let base_bytes = 96usize;
+        let norm_bytes = 4096 * 2;
+        let scratch_bytes = rows * 6400;
+
+        let spans = [
+            vec_bf16, res, post_bytes, comb_bytes, fn_bytes, scale_bytes, base_bytes, norm_bytes,
+            res, post_bytes, comb_bytes, vec_bf16, scratch_bytes,
+        ];
+        // Pack all buffers with 256-byte stride so every base slice is >=16B aligned.
+        let mut offsets = [0usize; 13];
+        let mut cursor = 0usize;
+        for (i, &size) in spans.iter().enumerate() {
+            offsets[i] = cursor;
+            cursor += (size + 255) & !255;
+        }
+        let mut backing = vec![0u128; (cursor + 256) / 16];
+        let base_ptr = backing.as_mut_ptr().cast::<u8>();
+        let align_pad = (16 - (base_ptr as usize % 16)) % 16;
+        let b = |off: usize, bytes: usize| Buffer {
+            ptr: base_ptr.wrapping_add(align_pad + off).cast(),
+            bytes,
+            device_id: 0,
+            flags: 0,
+        };
+        let distinct: [Buffer; 13] = std::array::from_fn(|i| b(offsets[i], spans[i]));
+        assert!(check_mhc_post_pre(64, 0, &distinct, rows).is_ok());
+
+        // Exact in-place post/comb reuse is permitted across layers.
+        let mut inplace = distinct;
+        inplace[2] = inplace[9];
+        inplace[3] = inplace[10];
+        assert!(check_mhc_post_pre(64, 0, &inplace, rows).is_ok());
+
+        // Row bounds & capacity rejections.
+        assert!(check_mhc_post_pre(64, 0, &distinct, 0).is_err());
+        assert!(check_mhc_post_pre(1, 0, &distinct, rows).is_err());
+
+        // Device mismatch and truncated extent rejections.
+        let mut bad_dev = distinct;
+        bad_dev[0].device_id = 1;
+        assert!(check_mhc_post_pre(64, 0, &bad_dev, rows).is_err());
+        let mut short_res = distinct;
+        short_res[8].bytes -= 2;
+        assert!(check_mhc_post_pre(64, 0, &short_res, rows).is_err());
+
+        // Misaligned BF16 (2B off) and F32 (2B off) rejections.
+        let mut bad_align = distinct;
+        bad_align[0].ptr = bad_align[0].ptr.wrapping_byte_add(2);
+        assert!(check_mhc_post_pre(64, 0, &bad_align, rows).is_err());
+        let mut bad_post_align = distinct;
+        bad_post_align[9].ptr = bad_post_align[9].ptr.wrapping_byte_add(2);
+        assert!(check_mhc_post_pre(64, 0, &bad_post_align, rows).is_err());
+
+        // Residual aliasing & partial shifted overlap on post/comb must fail.
+        let mut same_res = distinct;
+        same_res[8] = same_res[1];
+        assert!(check_mhc_post_pre(64, 0, &same_res, rows).is_err());
+        let mut shifted_post = inplace;
+        shifted_post[2] = b(offsets[9] + 4, post_bytes);
+        assert!(check_mhc_post_pre(64, 0, &shifted_post, rows).is_err());
+        let mut overlapping_out = distinct;
+        overlapping_out[11] = overlapping_out[8];
+        assert!(check_mhc_post_pre(64, 0, &overlapping_out, rows).is_err());
     }
 }

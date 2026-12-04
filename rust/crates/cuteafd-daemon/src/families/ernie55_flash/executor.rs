@@ -700,26 +700,33 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
         let step = PreparedStep::new(input, bucket_rows, self.cache.page_count(), self.section.context())?;
         self.upload_step_metadata(&step)?;
         self.embed_tokens(0, &step.tokens, self.slot(0)?.buffer("residual")?)?;
+        let mut prev_ffn: Option<(usize, bool)> = None;
         let mut hca_ordinal = 0usize;
         let mut mla_ordinal = 0usize;
         for layer in 0..self.cfg.layers {
+            let dense = layer < self.cfg.first_dense;
             let attn = self.rank_view(0, false)?;
             let ffn = self.rank_view(0, true)?;
+            let prev = prev_ffn.take();
             if self.cfg.mla_owner(layer, 1).is_some() {
                 let owned_layer = mla_ordinal;
                 mla_ordinal += 1;
                 unsafe {
-                    self.graphs.run(Key::new(layer, bucket_rows, Section::MlaPre, false), || {
-                        attn.pre(layer, bucket_rows)?;
+                    self.graphs.run(Key::new(layer, bucket_rows, Section::MlaPre, prev.is_some()), || {
+                        ffn.finish_deferred_ffn_before_attn(prev, layer, bucket_rows, &attn)?;
                         attn.mla_pre(layer, owned_layer, bucket_rows)
                     })?;
                     attn.mla_select(owned_layer, bucket_rows, step.mla_width, step.table_stride)?;
                     self.graphs.run(Key::new(layer, bucket_rows, Section::MlaPostLocal, false), || {
                         attn.mla_post(layer, owned_layer, bucket_rows, attn.b("delta")?)?;
-                        attn.post(bucket_rows, attn.b("delta")?)?;
-                        let route = ffn.route_local(layer, bucket_rows)?;
-                        super::experts::enqueue_resident(experts, layer, bucket_rows, route, &self.stream)?;
-                        ffn.land_local(layer, bucket_rows)
+                        attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
+                        if dense {
+                            ffn.dense_ffn_after_pre(layer, bucket_rows)
+                        } else {
+                            let route = ffn.route_after_pre(layer, bucket_rows)?;
+                            super::experts::enqueue_resident(experts, layer, bucket_rows, route, &self.stream)?;
+                            ffn.land_local(layer, bucket_rows)
+                        }
                     })?;
                 }
             } else {
@@ -727,28 +734,31 @@ impl<'w, 'a> RankExecutor<'w, 'a> {
                 hca_ordinal += 1;
                 let compress = [attn.b("compress_kv")?, attn.b("compress_gate")?];
                 unsafe {
-                    self.graphs.run(Key::new(layer, bucket_rows, Section::HcaPre, false), || {
-                        attn.pre(layer, bucket_rows)?;
+                    self.graphs.run(Key::new(layer, bucket_rows, Section::HcaPre, prev.is_some()), || {
+                        ffn.finish_deferred_ffn_before_attn(prev, layer, bucket_rows, &attn)?;
                         attn.hca_pre_commit(layer, hca_index, compress, bucket_rows, step.table_stride)
                     })?;
                     attn.hca_commit(layer, hca_index, compress, step.actual_rows, &input.batch.swa_commit)?;
                     self.graphs.run(Key::new(layer, bucket_rows, Section::HcaPostLocal, false), || {
                         attn.hca_vha_partial_local(layer, bucket_rows)?;
                         attn.hca_finish_local(layer, bucket_rows, attn.b("vha_partial")?, attn.b("delta")?)?;
-                        attn.post(bucket_rows, attn.b("delta")?)?;
-                        if layer < self.cfg.first_dense {
-                            ffn.dense_ffn_local(layer, bucket_rows)
+                        attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
+                        if dense {
+                            ffn.dense_ffn_after_pre(layer, bucket_rows)
                         } else {
-                            let route = ffn.route_local(layer, bucket_rows)?;
+                            let route = ffn.route_after_pre(layer, bucket_rows)?;
                             super::experts::enqueue_resident(experts, layer, bucket_rows, route, &self.stream)?;
                             ffn.land_local(layer, bucket_rows)
                         }
                     })?;
                 }
             }
+            if dense {
+                prev_ffn = Some((layer, true));
+            }
         }
         let final_residual = self.rank_view(0, false)?.residual;
-        unsafe { self.finish_tail_tp1(None, final_residual, bucket_rows)?; }
+        unsafe { self.finish_tail_tp1(prev_ffn.take(), final_residual, bucket_rows)?; }
         self.stream.drain()?;
         let logits = transformed_view(
             view(self.head_unit.buffer("transformed")?, 0, actual_rows * self.cfg.vocab * 4)?,
@@ -875,16 +885,19 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
         } else {
             unsafe { forward::ordinary_attention(self.owner.cfg, layer, &self.input.get().batch, &[rank], None)?; }
         }
-        self.advance_residual();
+        self.at += 1;
+        self.flipped = false;
         Ok(())
     }
 
     pub fn dense(&mut self, layer: usize) -> Result<()> {
         self.expect(Stage::Dense(layer))?;
+        ensure!(!self.flipped, "ERNIE dense expects unflipped view after attention");
         // SAFETY: the stage cursor orders attention before dense; all views
         // belong to the exclusive lane and remain live until its drain.
         unsafe {
-            forward::ordinary_local_ffn(self.owner.cfg, layer, self.rows(), &[self.rank()?], None)?;
+            forward::ordinary_local_ffn(self.owner.cfg, layer, self.rows(),
+                &[self.owner.rank_view(self.slot, true)?], None)?;
         }
         self.advance_residual();
         Ok(())
@@ -892,9 +905,10 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
 
     pub fn route(&mut self, layer: usize) -> Result<RouteViews> {
         self.expect(Stage::Route(layer))?;
+        ensure!(!self.flipped, "ERNIE route expects unflipped view after attention");
         // SAFETY: this rank retains the routed operands until its land stage.
-        let views = unsafe { self.rank()?.route(layer, self.rows())? };
-        self.at += 1;
+        let views = unsafe { self.owner.rank_view(self.slot, true)?.route(layer, self.rows())? };
+        self.advance_residual();
         Ok(views)
     }
 
@@ -933,6 +947,11 @@ impl<'r, 'w, 'a, 'i> ActiveUnit<'r, 'w, 'a, 'i> {
     pub fn head(&mut self) -> Result<()> { self.head_at(0) }
     fn head_at(&mut self, first: usize) -> Result<()> {
         self.expect(Stage::Head)?;
+        if self.flipped {
+            // Only reached when the final model layer itself is dense.
+            unsafe { self.rank()?.post(self.rows(), self.b("delta")?)?; }
+            self.flipped = false;
+        }
         let selected: Vec<_> = self
             .input
             .get()
@@ -1405,10 +1424,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                         self.ranks[owner].graphs.run(
                             Key::new(layer, bucket_rows, Section::MlaPre, prev.is_some()),
                             || {
-                                if let Some((p_layer, p_dense)) = prev {
-                                    ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows)?;
-                                }
-                                attn.pre(layer, bucket_rows)?;
+                                ffn.finish_deferred_ffn_before_attn(prev, layer, bucket_rows, &attn)?;
                                 attn.mla_pre(layer, owned_layer, bucket_rows)
                             },
                         )?;
@@ -1417,14 +1433,11 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                 {
                     let attn = self.ranks[other].rank_view(unit_slot, false)?;
                     let ffn = self.ranks[other].rank_view(unit_slot, true)?;
-                    if let Some((p_layer, p_dense)) = prev {
+                    if prev.is_some() {
                         unsafe {
                             self.ranks[other].graphs.run(
                                 Key::new(layer, bucket_rows, Section::MlaPre, true),
-                                || {
-                                    ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows)?;
-                                    attn.pre(layer, bucket_rows)
-                                },
+                                || ffn.finish_deferred_ffn_before_attn(prev, layer, bucket_rows, &attn),
                             )?;
                         }
                     } else {
@@ -1469,8 +1482,8 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                             ranks[r].graphs.run(
                                 Key::new(layer, bucket_rows, Section::HcaPostAndRoute, false),
                                 || {
-                                    attn.post(bucket_rows, delta)?;
-                                    let route = ffn.route_local(layer, bucket_rows)?;
+                                    attn.post_pre(layer, true, bucket_rows, delta)?;
+                                    let route = ffn.route_after_pre(layer, bucket_rows)?;
                                     super::experts::enqueue_resident_half(
                                         &mut experts[r],
                                         r,
@@ -1534,10 +1547,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                             self.ranks[r].graphs.run(
                                 Key::new(layer, bucket_rows, Section::HcaProduce, prev.is_some()),
                                 || {
-                                    if let Some((p_layer, p_dense)) = prev {
-                                        ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows)?;
-                                    }
-                                    attn.pre(layer, bucket_rows)?;
+                                    ffn.finish_deferred_ffn_before_attn(prev, layer, bucket_rows, &attn)?;
                                     attn.hca_pre_commit(layer, hca_index, compress_bufs, bucket_rows, step.table_stride)?;
                                     attn.hca_vha_partial_local(layer, bucket_rows)
                                 },
@@ -1548,10 +1558,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                             self.ranks[r].graphs.run(
                                 Key::new(layer, bucket_rows, Section::HcaPre, prev.is_some()),
                                 || {
-                                    if let Some((p_layer, p_dense)) = prev {
-                                        ffn.finish_deferred_ffn(p_layer, p_dense, bucket_rows)?;
-                                    }
-                                    attn.pre(layer, bucket_rows)?;
+                                    ffn.finish_deferred_ffn_before_attn(prev, layer, bucket_rows, &attn)?;
                                     attn.hca_pre_commit(layer, hca_index, compress_bufs, bucket_rows, step.table_stride)
                                 },
                             )?;
@@ -1608,11 +1615,11 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
                                 Key::new(layer, bucket_rows, Section::HcaPostAndRoute, false),
                                 || {
                                     attn.tp2_o_proj_egress(layer, bucket_rows)?;
-                                    attn.post(bucket_rows, attn.b("delta")?)?;
+                                    attn.post_pre(layer, true, bucket_rows, attn.b("delta")?)?;
                                     if dense {
-                                        ffn.dense_ffn_local(layer, bucket_rows)
+                                        ffn.dense_ffn_after_pre(layer, bucket_rows)
                                     } else {
-                                        let route = ffn.route_local(layer, bucket_rows)?;
+                                        let route = ffn.route_after_pre(layer, bucket_rows)?;
                                         super::experts::enqueue_resident_half(
                                             &mut experts[r],
                                             r,
@@ -1788,9 +1795,10 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             Some(owner) => receive::Shape::mla(owner)?,
             None => receive::Shape::HCA,
         })?;
+        let prev_dense = layer > 0 && layer - 1 < cfg.first_dense;
         let ranks = [
-            self.ranks[0].rank_view(slot, false)?,
-            self.ranks[1].rank_view(slot, false)?,
+            self.ranks[0].rank_view(slot, prev_dense)?,
+            self.ranks[1].rank_view(slot, prev_dense)?,
         ];
         if let Some(owner) = cfg.mla_owner(layer, 2).filter(|_| ranks[0].cache.context_rank().is_some()) {
             let ordinal = cfg.mla_layers().iter().position(|&l| l == layer).context("ERNIE context layer ordinal")?;
@@ -1798,7 +1806,13 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             let rows = mla.positions.len();
             for r in &ranks {
                 r.section.upload(&mla)?;
-                unsafe { r.pre(layer, rows)?; }
+                unsafe {
+                    if r.flipped {
+                        r.post_pre(layer, false, rows, r.b("delta")?)?;
+                    } else {
+                        r.pre(layer, rows)?;
+                    }
+                }
             }
             let delta = unsafe {
                 ranks[owner].mla_pre(layer, ordinal, rows)?;
@@ -1811,7 +1825,7 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
             self.exchange.push(owner, output, delta.ptr, bytes)?;
             self.exchange.wait(other, output)?;
             let remote = Buffer { ptr: self.exchange.recv(other, output)?, bytes, device_id: self.exchange.device(other), flags: 0 };
-            unsafe { ranks[other].post(rows, remote)?; ranks[owner].post(rows, delta)?; }
+            unsafe { ranks[other].receive_remote_delta(remote, bytes)?; }
             return Ok(());
         }
         let exchange = Some((&self.exchange, &self.meet, receive::ATTENTION_SLOTS));
@@ -1941,6 +1955,10 @@ impl<'w, 'a> PairExecutor<'w, 'a> {
         let logits = if selected.is_empty() {
             None
         } else {
+            if cfg.layers > 0 && cfg.layers - 1 < cfg.first_dense {
+                let ffn = a.rank_view(slot, true)?;
+                unsafe { ffn.post(input.tokens.len(), ffn.b("delta")?)?; }
+            }
             let rank = a.rank_view(slot, false)?;
             a.prepare_head(rank.residual, &selected)?;
             let buffers = HeadPairBuffers {

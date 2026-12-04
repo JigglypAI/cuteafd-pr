@@ -640,13 +640,50 @@ impl OrdinaryRank<'_, '_, '_> {
         Ok(())
     }
 
+    fn opposite(&self) -> Self {
+        Self {
+            residual: self.output,
+            output: self.residual,
+            flipped: !self.flipped,
+            ..*self
+        }
+    }
+
     pub(super) unsafe fn post(&self, rows: usize, delta: Buffer) -> Result<()> {
         unsafe { self.forward.target_block().mhc_post(rows, delta, self.residual, self.b("post")?,
             self.b("comb")?, self.output, self.section.stream()) }
     }
 
-    /// Pure rank-local FFN routing frontend (`mhc_pre + latent_route + shared_ffn`).
-    pub(super) unsafe fn route_local(&self, layer: usize, rows: usize) -> Result<RouteViews> {
+    pub(super) unsafe fn receive_remote_delta(&self, remote: Buffer, bytes: usize) -> Result<()> {
+        let delta = self.b("delta")?;
+        let stream = self.section.stream();
+        stream.device.run(|| unsafe {
+            stream.device.library.copy_d2d_async(delta, remote, bytes, stream.raw)
+        })
+    }
+
+    pub(super) unsafe fn post_pre(&self, layer: usize, ffn: bool, rows: usize, delta: Buffer) -> Result<()> {
+        self.validate_rows(rows)?;
+        unsafe {
+            self.forward.target_block().mhc_post_pre(
+                layer,
+                ffn,
+                rows,
+                delta,
+                self.residual,
+                self.b("post")?,
+                self.b("comb")?,
+                self.output,
+                self.b("normalized")?,
+                self.b("mhc_scratch")?,
+                self.section.stream(),
+            )
+        }
+    }
+
+    /// Pure rank-local FFN routing frontend consuming an already-populated
+    /// `normalized` buffer (`latent_route + shared_ffn`).
+    pub(super) unsafe fn route_after_pre(&self, layer: usize, rows: usize) -> Result<RouteViews> {
         self.validate_rows(rows)?;
         let b = |name| self.b(name);
         let tp2 = self.forward.ranks == 2;
@@ -656,8 +693,6 @@ impl OrdinaryRank<'_, '_, '_> {
             sum: b(if tp2 { "latent_partial" } else { "latent_sum" })?,
         };
         unsafe {
-            self.forward.target_block().mhc_pre(layer, true, rows, self.residual, b("post")?, b("comb")?,
-                b("normalized")?, b("mhc_scratch")?, stream)?;
             self.forward.target_block().latent_route(layer, rows, b("normalized")?, views.latent, views.ids,
                 views.weights, b("router_scratch")?, self.scratch, stream)?;
             self.forward.target_block().ffn(layer, true, rows, b("normalized")?, &FfnBuffers {
@@ -668,24 +703,20 @@ impl OrdinaryRank<'_, '_, '_> {
         Ok(views)
     }
 
-    /// Pure rank-local dense FFN (`mhc_pre + dense_ffn [+ mhc_post on TP1]`).
-    pub(super) unsafe fn dense_ffn_local(&self, layer: usize, rows: usize) -> Result<()> {
+    /// Pure rank-local dense FFN compute consuming an already-populated
+    /// `normalized` buffer (`gate + up + situ + down`), leaving post-mix
+    /// deferred into the next sublayer's `mhc_post_pre` or terminal `Tail`.
+    pub(super) unsafe fn dense_ffn_after_pre(&self, layer: usize, rows: usize) -> Result<()> {
         self.validate_rows(rows)?;
         let b = |name| self.b(name);
         let tp2 = self.forward.ranks == 2;
         let stream = self.section.stream();
         unsafe {
-            self.forward.target_block().mhc_pre(layer, true, rows, self.residual, b("post")?, b("comb")?,
-                b("normalized")?, b("mhc_scratch")?, stream)?;
             self.forward.target_block().ffn(layer, false, rows, b("normalized")?, &FfnBuffers {
                 gate: b("ffn_gate")?, up: b("ffn_up")?, activated: b("ffn_activated")?,
                 output: b(if tp2 { "partial" } else { "delta" })?,
-            }, self.scratch, stream)?;
-            if !tp2 {
-                self.post(rows, b("delta")?)?;
-            }
+            }, self.scratch, stream)
         }
-        Ok(())
     }
 
     /// Pure rank-local post-FFN completion (`latent_finish + moe_post`).
@@ -697,6 +728,38 @@ impl OrdinaryRank<'_, '_, '_> {
                 b("latent_output")?, self.scratch, stream)?;
             self.forward.target_block().moe_post(rows, b("latent_output")?, b("shared_output")?,
                 self.residual, b("post")?, b("comb")?, self.output, stream)
+        }
+    }
+
+    /// Begin attention for `next_layer`, completing any preceding deferred FFN
+    /// (`residual_next -> residual`). Fuses deferred dense FFN post-mix with
+    /// `next_layer` attention pre-norm via `mhc_post_pre`.
+    pub(super) unsafe fn finish_deferred_ffn_before_attn(
+        &self,
+        prev: Option<(usize, bool)>,
+        next_layer: usize,
+        rows: usize,
+        attn: &Self,
+    ) -> Result<()> {
+        match prev {
+            Some((p_layer, true)) => {
+                debug_assert!(self.flipped, "ERNIE finish_deferred_ffn_before_attn requires flipped == true");
+                if self.forward.ranks == 2 {
+                    self.forward.weights.egress(
+                        &format!("model.layers.{p_layer}.mlp.down_proj"),
+                        rows,
+                        self.b("sum")?,
+                        self.b("delta")?,
+                        self.section.stream(),
+                    )?;
+                }
+                unsafe { self.post_pre(next_layer, false, rows, self.b("delta")?) }
+            }
+            Some((p_layer, false)) => unsafe {
+                self.finish_deferred_ffn(p_layer, false, rows)?;
+                attn.pre(next_layer, rows)
+            },
+            None => unsafe { attn.pre(next_layer, rows) },
         }
     }
 
@@ -811,10 +874,14 @@ impl OrdinaryRank<'_, '_, '_> {
     }
 
     /// # Safety
-    /// Attention has completed for this residual, and this unit's retained
-    /// routing operands survive until the expert producer and landing.
+    /// Attention has completed into `delta` for the unflipped residual, and
+    /// this unit's retained routing operands survive through landing.
     pub(super) unsafe fn route(&self, layer: usize, rows: usize) -> Result<RouteViews> {
-        unsafe { self.route_local(layer, rows) }
+        debug_assert!(self.flipped, "ERNIE route expects flipped FFN view after attention");
+        unsafe {
+            self.opposite().post_pre(layer, true, rows, self.b("delta")?)?;
+            self.route_after_pre(layer, rows)
+        }
     }
 
     /// # Safety
@@ -915,7 +982,13 @@ pub(super) unsafe fn attention_with_commits(
             && peer.stream(i) == r.section.stream().raw), "ERNIE attention exchange stream");
     }
     for r in ranks {
-        unsafe { r.pre(layer, rows)?; }
+        unsafe {
+            if r.flipped {
+                r.post_pre(layer, false, rows, r.b("delta")?)?;
+            } else {
+                r.pre(layer, rows)?;
+            }
+        }
     }
     if let Some(owner) = cfg.mla_owner(layer, ranks.len()) {
         let ordinal = cfg.mla_layers().iter().position(|&l| l == layer)
@@ -932,14 +1005,14 @@ pub(super) unsafe fn attention_with_commits(
             let (peer, _, [_, slot]) = exchange.unwrap();
             let bytes = rows * 4096 * 2;
             let other = 1 - owner;
-            // Only the layer owner publishes; peer consumes the BF16 delta
-            // after the matching shared wait, without an extra reduction.
+            // Only the layer owner publishes; the peer copies its BF16 delta
+            // out of the OUTPUT receive plane before leaving Shape::mla so the
+            // FFN section can fuse mhc_post + mhc_pre in slot order.
             peer.push(owner, slot, delta.ptr, bytes)?;
             peer.wait(other, slot)?;
             let remote = Buffer { ptr: peer.recv(other, slot)?, bytes, device_id: peer.device(other), flags: 0 };
-            unsafe { ranks[other].post(rows, remote)?; }
+            unsafe { ranks[other].receive_remote_delta(remote, bytes)?; }
         }
-        unsafe { r.post(rows, delta)?; }
     } else {
         let hca_index = cfg.hca_layers().iter().position(|&l| l == layer)
             .ok_or_else(|| anyhow::anyhow!("ERNIE HCA layer ordinal"))?;
@@ -951,7 +1024,6 @@ pub(super) unsafe fn attention_with_commits(
             let r = &ranks[0];
             unsafe {
                 r.hca_finish(layer, rows, r.b("vha_partial")?, r.b("delta")?)?;
-                r.post(rows, r.b("delta")?)?;
             }
         } else {
             let (peer, meet, [vha_slot, output_slot]) = exchange.unwrap();
@@ -966,7 +1038,6 @@ pub(super) unsafe fn attention_with_commits(
                 for r in ranks {
                     r.forward.weights.egress(&format!("model.layers.{layer}.self_attn.o_proj"), rows,
                         r.b("sum")?, r.b("delta")?, r.section.stream())?;
-                    r.post(rows, r.b("delta")?)?;
                 }
             }
         }
@@ -975,13 +1046,14 @@ pub(super) unsafe fn attention_with_commits(
 }
 
 /// Dense layers use the same ordinary mHC/FFN buffers and rank-ordered
-/// exchange as routed layers will use for their shared expert. This is a
-/// complete local FFN section, not a substitute for routed experts.
+/// exchange as routed layers will use for their shared expert. Fuses the
+/// preceding attention post-mix with this dense FFN's mhc_pre and defers its
+/// output residual mix into the next attention layer (or terminal head).
 ///
 /// # Safety
-/// The caller orders this section after attention, with residual/output
-/// supplied from the unit's alternating residual views. The exchange slot
-/// must be exclusive until both rank consumers complete.
+/// Attention left pre-attention state in `residual` and its output in `delta`.
+/// `ranks` carry the flipped FFN view (`residual_next` / `residual`). The
+/// exchange slot must be exclusive until both rank consumers complete.
 pub(crate) unsafe fn ordinary_local_ffn(
     cfg: &cuteafd_loader::families::ernie55_flash::Ernie55FlashConfig,
     layer: usize,
@@ -998,15 +1070,11 @@ pub(crate) unsafe fn ordinary_local_ffn(
             && peer.stream(i) == r.section.stream().raw), "ERNIE dense FFN exchange stream");
     }
     for r in ranks {
+        ensure!(r.flipped, "ERNIE dense FFN expects flipped view");
         r.validate_rows(rows)?;
-        let stream = r.section.stream();
         unsafe {
-            r.forward.target_block().mhc_pre(layer, true, rows, r.residual, r.b("post")?,
-                r.b("comb")?, r.b("normalized")?, r.b("mhc_scratch")?, stream)?;
-            r.forward.target_block().ffn(layer, false, rows, r.b("normalized")?, &FfnBuffers {
-                gate: r.b("ffn_gate")?, up: r.b("ffn_up")?, activated: r.b("ffn_activated")?,
-                output: r.b(if ranks.len() == 2 { "partial" } else { "delta" })?,
-            }, r.scratch, stream)?;
+            r.opposite().post_pre(layer, true, rows, r.b("delta")?)?;
+            r.dense_ffn_after_pre(layer, rows)?;
         }
     }
     if ranks.len() == 2 {
@@ -1020,7 +1088,6 @@ pub(crate) unsafe fn ordinary_local_ffn(
             }
         }
     }
-    for r in ranks { unsafe { r.post(rows, r.b("delta")?)?; } }
     Ok(())
 }
 
@@ -1311,6 +1378,59 @@ impl<'a> OrdinaryUnit<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ernie55_fuses_consecutive_local_mhc_post_pre_and_preserves_entry_and_tail_fallbacks() {
+        let block = include_str!("block.rs").split("#[cfg(test)]").next().unwrap();
+        let stage = include_str!("stage.rs").split("#[cfg(test)]").next().unwrap();
+        let forward = include_str!("forward.rs").split("#[cfg(test)]").next().unwrap();
+        let executor = include_str!("executor.rs").split("#[cfg(test)]").next().unwrap();
+        let spark = include_str!("executor/spark.rs").split("#[cfg(test)]").next().unwrap();
+
+        // Layer 0 entry and routed post-MoE boundaries keep standalone mhc_pre and moe_post;
+        // terminal dense fallback preserves standalone mhc_post.
+        assert!(block.contains("pub unsafe fn mhc_pre(") && block.contains("pub unsafe fn mhc_post_pre(")
+            && block.contains("pub unsafe fn mhc_post("));
+        assert!(forward.contains("pub(super) unsafe fn finish_deferred_ffn("));
+        assert!(forward.contains("self.post(rows, self.b(\"delta\")?)"));
+
+        // dSpark stages fuse attention post + FFN pre in Stages::route while keeping entry mhc_pre
+        // and final moe_post.
+        let stage_route = stage.split("unsafe fn route(").nth(1).unwrap().split("unsafe fn finish(").next().unwrap();
+        assert!(stage_route.contains("ops.mhc_post_pre("));
+        assert!(!stage_route.contains("ops.mhc_post("));
+        assert!(!stage_route.contains("ops.mhc_pre("));
+        assert!(stage.contains("ops.mhc_pre(") && stage.contains("ops.moe_post("));
+
+        // Eager/prefill ordinary attention + dense FFN + routed FFN defer mhc_post to the next
+        // sublayer's mhc_post_pre.
+        let attn = forward.split("pub(super) unsafe fn attention_with_commits(").nth(1).unwrap()
+            .split("pub(crate) unsafe fn ordinary_local_ffn(").next().unwrap();
+        assert!(attn.contains("r.post_pre(layer, false,") && attn.contains("r.pre(layer, rows)"));
+        assert!(!attn.contains(".post("));
+        let dense = forward.split("pub(crate) unsafe fn ordinary_local_ffn(").nth(1).unwrap()
+            .split("pub(crate) unsafe fn ordinary_resident_pair_ffn(").next().unwrap();
+        assert!(dense.contains("r.opposite().post_pre(layer, true,") && dense.contains("r.dense_ffn_after_pre("));
+        assert!(!dense.contains(".post(") && !dense.contains("mhc_pre("));
+        let pair_attn = executor.split("unsafe fn attention_resident_mode(").nth(1).unwrap()
+            .split("unsafe fn ffn_resident(").next().unwrap();
+        assert!(pair_attn.contains("let prev_dense = layer > 0 && layer - 1 < cfg.first_dense;"));
+        assert!(pair_attn.contains("r.post_pre(layer, false,") && !pair_attn.contains(".post("));
+
+        // Graphed TP1, TP2, and Spark paths use post_pre across attn->ffn and dense(0)->attn(1).
+        for (label, section) in [
+            ("execute_local_unit_graphed", executor.split("unsafe fn execute_local_unit_graphed(").nth(1).unwrap()
+                .split("impl Drop for RankExecutor").next().unwrap()),
+            ("execute_resident_graphed", executor.split("unsafe fn execute_resident_graphed(").nth(1).unwrap()
+                .split("fn remote_layer(").next().unwrap()),
+            ("spark::unit_graphed", spark.split("unsafe fn unit_graphed(").nth(1).unwrap()
+                .split("pub unsafe fn prefill(").next().unwrap()),
+        ] {
+            assert!(section.contains("finish_deferred_ffn_before_attn("), "{label}");
+            assert!(section.contains("attn.post_pre(layer, true,"), "{label}");
+            assert!(!section.contains("attn.post("), "{label}");
+        }
+    }
+
     #[test]
     #[ignore = "reads the separately compiled DSA candidate receipt; no CUDA launch"]
     fn hca_query_matches_candidate_receipt() -> anyhow::Result<()> {

@@ -29,6 +29,7 @@ def programs(max_rows, max_context):
     out = [
         entry("mhc_pre", "mhc_pre", mhc.compile_ernie55_mhc_pre_aot),
         entry("mhc_post", "mhc_post", partial(dsv4_mhc.compile_dsv4_mhc_post_aot, FLASH)),
+        entry("mhc_post_pre", "mhc_post_pre", mhc.compile_ernie55_mhc_post_pre_aot),
         entry("mhc_head", "mhc_head", mhc.compile_ernie55_mhc_head_aot),
         entry("swa", "swa_write", compressor.compile_ernie55_swa_write_aot),
         entry("pool", "compressor_pool", compressor.compile_ernie55_compressor_pool_aot),
