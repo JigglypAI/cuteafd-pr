@@ -1099,6 +1099,7 @@ release_known_key() {
     DRAFT_POLICY) return 0 ;;
     CUDA_MODULE_LOADING) return 0 ;; # V4.1 and GLM Flash coordinator CUDA module loading (LAZY or EAGER).
     MAPPED_SCALE_PRELOAD_GIB|ENGRAM_WARM|PREFIX_CACHE_MARK_MIB|PREFIX_POINT_BOUNDARIES|API_KEY_FILE|ENABLE_BENCH|CONSOLE_ASSETS|USAGE|EXPERT_USAGE|GATEWAY) return 0 ;;
+    SPARK_EXPERT_CPUSET|SPARK_EXPERT_MEMORY_LOW) return 0 ;; # Expert CPU pin + cgroup memory.low (see release_spark_expert_*).
     GLM5_FLASH_KDA_FP8|GLM5_FLASH_FP8_HEAD|GLM5_FLASH_KDA_SPLIT|GLM5_FLASH_PREFILL_LANES|GLM5_FLASH_PREFILL_LANE_ROWS|GLM5_FLASH_EXL3_WORKER_PATH|GLM5_FLASH_EXL3_ROUTE_DUMP|GLM5_FLASH_EXL3_ROUTE_DUMP_CALLS|GLM5_FLASH_INDEX_CACHE) return 0 ;;
     MIMO_PREFIX_DRAFT|MIMO_PREFILL_CHUNK_S|MIMO_SNAPSHOT_WAIT) return 0 ;;
     MIMO_WEIGHT_POLICY|MIMO_FP8_HEAD|MIMO_FP8_O_PROJ|QWEN_FP8_DECODE|QWEN_FP8_HEAD|POOL_TOKENS|PREFIX_PARTIAL|KV_CACHE|SWA_KV_CACHE|DECODE_GRAPHS|EXPERT_INPUT|DECODE_SHARE|L2_PREFETCH|FP8_SCALES|DRAFT_CONTEXT_WINDOW|DRAFT_CONTEXT_SLOTS|DRAFT_SEQUENCES|DRAFT_KV_CACHE|SERVED_MODEL_ID|COORDINATOR_GPUS|COORDINATOR_SPLIT|INSTANCE|WIP_INSTANCE|WIP_ROOT|FP8_PREFILL|SPARK_INTAKE|CONSOLE_TEXT|THERMAL|EXPERT_BACKEND) return 0 ;;
@@ -2303,4 +2304,34 @@ release_kv_reserve_args() {
   [[ -z "${KV_RESERVE_DRAIN_BUFFER:-}" ]] || release_kv_out+=(--kv-reserve-drain-buffer "$KV_RESERVE_DRAIN_BUFFER")
   [[ -z "${KV_EARLY_TERMINATION_MIN_OUTPUT_TOKENS:-}" ]] ||
     release_kv_out+=(--kv-early-termination-min-output-tokens "$KV_EARLY_TERMINATION_MIN_OUTPUT_TOKENS")
+}
+# ---- the expert's CPU pin and memory.low ----------
+# The build/test containers on a serving Spark take the 10 Cortex-A725 (2.8 GHz) cores
+# 0-4,10-14 (v2/cuteafd/shard-confine.sh). The expert keeps the 10 Cortex-X925 (3.9 GHz)
+# cores 5-9,15-19, so a build can never schedule on the cores the engine's tokio-rt-worker
+# (CPU 19) needs. SPARK_EXPERT_CPUSET=off|0|empty removes the pin (all 20 cores).
+release_spark_expert_cpuset() { # VALUE -> the --cpuset-cpus flag, or nothing when off
+  case "${1-5-9,15-19}" in
+    off|0|'') return 0 ;;
+    *) printf '%s' "--cpuset-cpus=$1" ;;
+  esac
+}
+
+# Persist memory.low on the expert container's cgroup at launch, so the live 10:4x setting
+# survives a restart. The cgroup is root-owned; the launcher writes it with `sudo -n` (the
+# Sparks grant the service user passwordless sudo). A host without it logs a warning and the launch
+# continues: memory.low is a protection, never a launch gate.
+release_spark_expert_memory_low() { # NAME LOW -> write LOW to the container's cgroup memory.low
+  local name=$1 low=$2 id cg
+  case "${low-40G}" in off|0|'') return 0 ;; esac
+  id="$(docker inspect -f '{{.Id}}' "$name" 2>/dev/null)" || return 0
+  [[ -n "$id" ]] || return 0
+  cg="${RELEASE_CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-$id.scope/memory.low"
+  if [[ -w "$cg" ]]; then
+    printf '%s' "$low" > "$cg" 2>/dev/null && return 0
+  elif printf '%s' "$low" | sudo -n tee "$cg" >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "warning: could not set memory.low=$low on $name ($cg)" >&2
+  return 0
 }

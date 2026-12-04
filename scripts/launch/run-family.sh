@@ -899,9 +899,15 @@ expert_capacity="$(release_v41_expert_capacity "$PREFILL_BATCH_TOKENS")" ||
   release_die "cannot resolve expert row capacity"
 mapfile -t hosts < <(release_spark_values HOST)
 mapfile -t lanes < <(release_spark_values LANE_A)
+# The expert keeps the 10 Cortex-X925 (3.9 GHz) cores
+# 5-9,15-19; the build/test containers take the 10 Cortex-A725 (2.8 GHz) cores 0-4,10-14
+# (v2/cuteafd/shard-confine.sh). memory.low is persisted on the container's cgroup at launch so
+# the live 10:4x setting survives a restart. Both keys are off-switchable (off|0|empty).
+spark_expert_cpuset="$(get SPARK_EXPERT_CPUSET 5-9,15-19)"
+spark_expert_memory_low="$(get SPARK_EXPERT_MEMORY_LOW 40G)"
 for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"
-  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${WIP_ROOT:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" <<'REMOTE'
+  spark_manifest="$(release_ssh -o ConnectTimeout=10 "$host" bash -s -- "$SPARK_EXPERT_DOCKER_INFERENCE" "$engine_commit" "$sparkinfer_commit" "$snapshot_rel" "$host" "${wip_slot:-__none__}" "${wip_spark_container:-__none__}" "${WIP_LAYOUT_SLOT:-__none__}" "${WIP_ROOT:-__default__}" "${WIP_INSTANCE:-__none__}" "$namespace_root" "$hf_home" "$spark_expert_cpuset" "$spark_expert_memory_low" <<'REMOTE'
 set -euo pipefail
 image="$1"; engine="$2"; sparkinfer="$3"; snapshot_rel="$4"; host="$5"
 wip_slot="${6:-__none__}"
@@ -910,6 +916,22 @@ wip_layout_slot="${8:-$wip_slot}"
 wip_root_arg="${9:-__default__}"; wip_instance_arg="${10:-__none__}"
 namespace_root="${11:-/mnt/sparknest}"
 hf_home="${12:?missing HF_HOME}"
+expert_cpuset="${13:-5-9,15-19}"
+expert_memory_low="${14:-40G}"
+# Persist memory.low on the expert's cgroup (root-owned; sudo -n on the
+# Sparks). A host without passwordless sudo logs a warning and the launch continues.
+set_memory_low() { # NAME LOW
+  local name=$1 low=$2 id cg
+  case "${low:-40G}" in off|0|'') return 0 ;; esac
+  id="$(docker inspect -f '{{.Id}}' "$name" 2>/dev/null)" || return 0
+  [[ -n "$id" ]] || return 0
+  cg="/sys/fs/cgroup/system.slice/docker-$id.scope/memory.low"
+  if [[ -w "$cg" ]]; then printf '%s' "$low" > "$cg" 2>/dev/null && return 0
+  elif printf '%s' "$low" | sudo -n tee "$cg" >/dev/null 2>&1; then return 0
+  fi
+  echo "warning: could not set memory.low=$low on $name ($cg)" >&2
+  return 0
+}
 [[ "$wip_instance_arg" != __none__ ]] || wip_instance_arg=
 [[ "$wip_root_arg" != __default__ ]] || wip_root_arg="$HOME/.cache/cuteafd/builds/wip${wip_instance_arg:+-$wip_instance_arg}"
 wip_cp() { # slot files come from the container when it exists, else from the WIP root
@@ -1314,7 +1336,8 @@ release_serving_docker_args
 cuteafd_cdi_gpu_args all || exit 2
 expert_args=(--rank "$rank" --device-budget-bytes "$budget")
 [[ "${17}" != 1 ]] || expert_args=(--rank "$rank" --world "$world" --device-budget-bytes "$budget" --listen "0.0.0.0:$port")
-docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$name" --restart no "${CUTEAFD_CDI_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband -e "CUTEAFD_RELEASE_CONFIG_SHA256=$fingerprint" -e "RUST_LOG=$rust_log" "${rdma_args[@]}" "${wip_args[@]}" ${profile_args[@]+"${profile_args[@]}"} "${worker_mounts[@]}" "$image" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd ${memory_args[@]+"${memory_args[@]}"} expertd-native --snapshot "$worker_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so "${expert_args[@]}" "${encoder_args[@]}" >/dev/null
+docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$name" --restart no ${expert_cpuset:+--cpuset-cpus=$expert_cpuset} "${CUTEAFD_CDI_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband -e "CUTEAFD_RELEASE_CONFIG_SHA256=$fingerprint" -e "RUST_LOG=$rust_log" "${rdma_args[@]}" "${wip_args[@]}" ${profile_args[@]+"${profile_args[@]}"} "${worker_mounts[@]}" "$image" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd ${memory_args[@]+"${memory_args[@]}"} expertd-native --snapshot "$worker_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so "${expert_args[@]}" "${encoder_args[@]}" >/dev/null
+set_memory_low "$name" "$expert_memory_low"
 REMOTE
   pids+=("$!")
 done
@@ -3058,11 +3081,11 @@ for rank in "${spark_worker_ranks[@]}"; do
   ((${#RELEASE_PROFILE_ARGS[@]} == 0)) || worker_profile=" $(printf '%q ' "${RELEASE_PROFILE_ARGS[@]}")"
   ((${#spark_profile_wrapper[@]} == 0)) || worker_wrapper="$(printf '%q ' "${spark_profile_wrapper[@]}")"
   [[ -z "$(get PROFILE_DIR)" ]] || worker_prep="mkdir -p $(printf '%q' "$(get PROFILE_DIR)") && release_require_writable_state $(printf '%q' "$(get PROFILE_DIR)") && "
-  ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; ${worker_prep}docker run -d --name cuteafd-spark-expert-$host-$port --restart no \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
+  ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args release_spark_expert_memory_low); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; ${worker_prep}docker run -d --name cuteafd-spark-expert-$host-$port --restart no $(release_spark_expert_cpuset "$spark_expert_cpuset") \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
     --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $wip_worker_args $device_map_env$worker_profile \
     \"\${RELEASE_HUB_MOUNTS[@]}\" '$spark_image' \
     ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$RELEASE_HUB_SNAPSHOT\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so \
-    $expert_args $encoder_args >/dev/null" &
+    $expert_args $encoder_args >/dev/null; release_spark_expert_memory_low cuteafd-spark-expert-$host-$port $(printf %q "$spark_expert_memory_low")" &
   worker_pids+=("$!")
 done
 for pid in "${worker_pids[@]}"; do wait "$pid"; done

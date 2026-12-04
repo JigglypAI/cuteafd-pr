@@ -415,10 +415,34 @@ impl Drop for MappedSegment {
     }
 }
 
+/// `ENGRAM_SHARD_MLOCK` (default ON): lock the shard's file-backed pages in RAM after
+/// `MADV_POPULATE_READ`, so global reclaim cannot evict them. Measured:
+/// an unconfined `--gpus all` cargo test on a worker reclaimed 20.2 GB of page cache and
+/// evicted the 31.6 GiB shard, so rank 5 page-faulted from the local table past the 20 ms deadline.
+/// `0`/`off`/`false`/`no` turns it off (the off-switch is tested). A refused `mlock` is
+/// logged and the shard still serves: protection, never a launch gate.
+pub const ENGRAM_SHARD_MLOCK_ENV: &str = "ENGRAM_SHARD_MLOCK";
+
+fn shard_mlock_enabled_from_lookup(get: impl Fn(&str) -> Option<String>) -> bool {
+    match get(ENGRAM_SHARD_MLOCK_ENV).as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") => true,
+        Some("0") | Some("off") | Some("false") | Some("no") => false,
+        Some(_) => true,
+    }
+}
+
+fn shard_mlock_enabled() -> bool {
+    shard_mlock_enabled_from_lookup(|key| std::env::var(key).ok())
+}
+
 /// Map `[offset, offset + len)` read-only at a 2 MiB-aligned address and file
 /// offset so the kernel can back it with huge pages. Returns `(base,
 /// data_offset, mapped_len, map_offset)`.
 fn map_aligned(file: &std::fs::File, offset: u64, len: u64) -> Result<(std::ptr::NonNull<u8>, usize, usize, u64)> {
+    map_aligned_with(file, offset, len, shard_mlock_enabled())
+}
+
+fn map_aligned_with(file: &std::fs::File, offset: u64, len: u64, mlock: bool) -> Result<(std::ptr::NonNull<u8>, usize, usize, u64)> {
     use std::os::fd::AsRawFd;
     let map_offset = offset / HUGE_PAGE_BYTES * HUGE_PAGE_BYTES;
     let data_offset = usize::try_from(offset - map_offset).context("engram mapping offset overflow")?;
@@ -486,6 +510,17 @@ fn map_aligned(file: &std::fs::File, offset: u64, len: u64) -> Result<(std::ptr:
                 let error = std::io::Error::last_os_error();
                 libc::munmap(base.as_ptr().cast(), mapped_len);
                 return Err(error).context("populating engram shard mapping");
+            }
+            // Lock the populated pages so global reclaim cannot evict
+            // them. A refusal (RLIMIT_MEMLOCK, a cgroup limit) is logged, never fatal: the shard
+            // still serves, it is just reclaimable again.
+            if mlock {
+                let rc = libc::mlock(base.as_ptr().cast(), backed);
+                if rc != 0 {
+                    let error = std::io::Error::last_os_error();
+                    tracing::warn!(target: "cuteafd::engram", %error, bytes = backed,
+                        "mlock of the Engram shard was refused; the shard stays reclaimable");
+                }
             }
         }
         libc::madvise(base.as_ptr().cast(), mapped_len, libc::MADV_HUGEPAGE);
@@ -864,8 +899,13 @@ mod tests {
         statm.split_whitespace().nth(1).and_then(|value| value.parse().ok()).expect("statm resident field")
     }
 
+    /// Serializes the tests that measure process-wide RSS/VmLck: a concurrent mapping in another
+    /// test would move the number between the before/after reads.
+    static MAPPING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_mapped_segment_is_populated_at_open_so_serving_takes_no_major_faults() -> Result<()> {
+        let _serial = MAPPING_TEST_LOCK.lock().unwrap();
         // Without MADV_POPULATE_READ the mapping was
         // empty after startup and the first serve_rows took a major fault per
         // 4 KiB page on the Spark's single-threaded expert loop.
@@ -889,6 +929,68 @@ mod tests {
         assert!(grew >= len,
             "the mapping must be resident at open: RSS grew {grew} B, expected at least {len} B");
         Ok(())
+    }
+
+    /// Locked pages of this process (`/proc/self/status` `VmLck`, in kB).
+    fn locked_kib() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+        status.lines().find(|line| line.starts_with("VmLck:"))
+            .and_then(|line| line.split_whitespace().nth(1)).and_then(|value| value.parse().ok())
+            .expect("VmLck field")
+    }
+
+    #[test]
+    fn a_mapped_segment_is_mlocked_at_open() -> Result<()> {
+        let _serial = MAPPING_TEST_LOCK.lock().unwrap();
+        // After MADV_POPULATE_READ the backed range is mlocked, so global
+        // reclaim cannot evict the shard. VmLck is the direct proof:
+        // it counts exactly the pages mlock pinned. 4 MiB fits the build container's default
+        // 8 MiB RLIMIT_MEMLOCK; the production container sets memlock=-1.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rows.bin");
+        let len = 4u64 << 20; // exactly 2 MiB-aligned: no padding past EOF
+        std::fs::write(&path, vec![0x5au8; len as usize])?;
+        let file = std::fs::File::open(&path)?;
+        let before = locked_kib();
+        let (base, _data_offset, mapped_len, _map_offset) = map_aligned(&file, 0, len)?;
+        let after = locked_kib();
+        // SAFETY: the mapping this test created.
+        unsafe { libc::munmap(base.as_ptr().cast(), mapped_len); }
+        let grew = after.saturating_sub(before);
+        assert!(grew >= len / 1024,
+            "the mapping must be mlocked at open: VmLck grew {grew} kB, expected at least {} kB", len / 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn the_mlock_off_switch_leaves_the_mapping_unlocked() -> Result<()> {
+        let _serial = MAPPING_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rows.bin");
+        let len = 4u64 << 20;
+        std::fs::write(&path, vec![0x5au8; len as usize])?;
+        let file = std::fs::File::open(&path)?;
+        let before = locked_kib();
+        let (base, _data_offset, mapped_len, _map_offset) = map_aligned_with(&file, 0, len, false)?;
+        let after = locked_kib();
+        // SAFETY: the mapping this test created.
+        unsafe { libc::munmap(base.as_ptr().cast(), mapped_len); }
+        let grew = after.saturating_sub(before);
+        assert!(grew < len / 1024,
+            "the off-switch must leave the mapping unlocked: VmLck grew {grew} kB");
+        Ok(())
+    }
+
+    #[test]
+    fn the_mlock_key_defaults_on_and_accepts_off() {
+        // ENGRAM_SHARD_MLOCK: unset/empty = ON (the ship default); 0/off/false/no = OFF.
+        assert!(shard_mlock_enabled_from_lookup(|_| None));
+        assert!(shard_mlock_enabled_from_lookup(|_| Some(String::new())));
+        assert!(shard_mlock_enabled_from_lookup(|_| Some("1".into())));
+        assert!(shard_mlock_enabled_from_lookup(|_| Some("on".into())));
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert!(!shard_mlock_enabled_from_lookup(|_| Some(off.into())), "{off} must be off");
+        }
     }
 
     #[test]
