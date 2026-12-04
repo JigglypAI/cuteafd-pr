@@ -974,6 +974,21 @@ fn installed_ernie55_union_active_programs_match_rank_view_and_format() {
                 let error = active_programs(&cfg, &input, &request, Some(file.path())).err().unwrap();
                 assert!(error.to_string().contains("ernie55f_mhc_head"), "{error:#}");
             }
+            if matches!(view, CoreView::Original | CoreView::Fp8Compact) && rtx == 2 {
+                // Original and FP8 compact retain the BF16 three-tap FC.
+                // A stale 128-row export must fail CPU admission for the
+                // actual wide draft intake, rather than later in Ready.
+                assert_eq!(request.stage_rows, fit::TP2_DRAFT_UNIT_ROWS);
+                let mut stale = (*selected.manifest).clone();
+                let entry = stale["programs"].as_array_mut().unwrap().iter_mut()
+                    .find(|entry| entry["name"] == "draft_bf16_k12288_n4096").unwrap();
+                assert_eq!(entry["capacity_rows"], fit::MAX_UNIT_ROWS);
+                entry["capacity_rows"] = fit::DRAFT_TAP_ROWS.into();
+                let mut file = tempfile::NamedTempFile::new().unwrap();
+                serde_json::to_writer(file.as_file_mut(), &stale).unwrap();
+                let error = active_programs(&cfg, &input, &request, Some(file.path())).err().unwrap();
+                assert!(format!("{error:#}").contains("startup requires 1024 rows, exported max_rows=128"), "{error:#}");
+            }
             request.drafter = false;
             let target = active_programs(&cfg, &input, &request, Some(&manifest)).unwrap();
             for (rank, set) in selected.ranks.iter().enumerate() {

@@ -128,16 +128,16 @@ def append_ernie55_native_projections(work):
                              functools.partial(compile_native_attention_projection, n, k, capacity, output)))
     # Original and fp8-compact keep the dSpark three-tap concatenation in
     # BF16. The selected draft arena owns [4096,12288] on each RTX, not a
-    # target FP8 conversion or an input-split partial. Draft tap units are 128
-    # rows (ernie55_flash::fit::DRAFT_TAP_ROWS).
+    # target FP8 conversion or an input-split partial. Tap staging covers the
+    # admitted prefill unit (128 minimum, 1024 automatic TP2, up to 4096).
     key = ("draft_bf16", "k12288_n4096")
     if key not in existing:
-        work.append((*key, "bf16_projection", {"max_rows": 128},
+        work.append((*key, "bf16_projection", {"max_rows": 4096},
                      functools.partial(compile_draft_bf16_projection, 12288, 4096, "bf16")))
     else:
         i = existing[key]
         family, suffix, op, params, factory = work[i]
-        work[i] = (family, suffix, op, {**params, "max_rows": max(128, params["max_rows"])}, factory)
+        work[i] = (family, suffix, op, {**params, "max_rows": max(4096, params["max_rows"])}, factory)
 
 
 def native_attention_shapes():

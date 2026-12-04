@@ -253,7 +253,7 @@ def test_ordinary_native_projection_export_requirements(monkeypatch):
     assert (12288, 4096) in exporter["flash_native_bf16_shapes"]()
     assert ("native_attention", "n4096_k12288_m64") not in by_name
     assert ("native_attention", "n4096_k12288_m4096") not in by_name
-    assert by_name[("draft_bf16", "k12288_n4096")]["max_rows"] == 128
+    assert by_name[("draft_bf16", "k12288_n4096")]["max_rows"] == 4096
     feature = [entry for entry in work if entry[:2] == ("draft_bf16", "k12288_n4096")]
     assert len(feature) == 1 and feature[0][4].args == (12288, 4096, "bf16")
     assert len(by_name) == 3 * len(shapes) + 1
@@ -271,12 +271,12 @@ def test_ernie55_draft_feature_projection_reuses_shared_capacity(monkeypatch):
     dense_inventory(monkeypatch)
     exporter = runpy.run_path(str(AOT / "export_b12x_dsv4_aot.py"))
     factory = exporter["compile_draft_bf16_projection"]
-    for capacity in (64, 4096):
+    for capacity in (64, 128, 1024, 4096):
         work = [("draft_bf16", "k12288_n4096", "bf16_projection", {"max_rows": capacity}, factory)]
         exporter["append_ernie55_native_projections"](work)
         exporter["append_ernie55_native_projections"](work)
         feature = [entry for entry in work if entry[:2] == ("draft_bf16", "k12288_n4096")]
-        assert len(feature) == 1 and feature[0][3]["max_rows"] == max(128, capacity)
+        assert len(feature) == 1 and feature[0][3]["max_rows"] == max(4096, capacity)
         assert feature[0][4] is factory
 
 

@@ -353,8 +353,8 @@ fn add_target(manifest: &serde_json::Value, names: &mut BTreeSet<String>, rank: 
 }
 
 fn add_draft(manifest: &serde_json::Value, names: &mut BTreeSet<String>,
-    ranks: usize, plan: &super::projections::WeightPlan) -> Result<()> {
-    use super::fit::{DRAFT_EXPERT_ROWS, DRAFT_TAP_ROWS};
+    ranks: usize, plan: &super::projections::WeightPlan, stage_rows: usize) -> Result<()> {
+    use super::fit::{DRAFT_EXPERT_ROWS, draft_tap_rows};
     // The draft's mHC head is bound by Proposal, while stages use the
     // shared native subset. Their names also exist in the target inventory.
     let head = TARGET_CONTRACTS.iter().copied().find(|c| c.name == "ernie55f_mhc_head").unwrap();
@@ -365,7 +365,7 @@ fn add_draft(manifest: &serde_json::Value, names: &mut BTreeSet<String>,
     let query = hca_query_contract(ranks)?;
     query.validate(&selected_spec(manifest, &query.name)?, DRAFT_EXPERT_ROWS, 0)?;
     names.insert(query.name);
-    names.extend(plan.selected_projection_programs(manifest, DRAFT_TAP_ROWS)?);
+    names.extend(plan.selected_projection_programs(manifest, draft_tap_rows(stage_rows)?)?);
     Ok(())
 }
 
@@ -399,7 +399,7 @@ pub fn active_programs(cfg: &super::Ernie55FlashConfig, input: &crate::plan::Pla
         if let Some(draft) = draft.filter(|_| rank < request.draft_world()) {
             let world = request.draft_world();
             let plan = super::projections::WeightPlan::draft_with_outer(cfg, checkpoint, rank, world, draft, ranks == 2 && world == 1)?;
-            add_draft(&manifest, &mut names, world, &plan)?;
+            add_draft(&manifest, &mut names, world, &plan, request.stage_rows)?;
         }
         // Scratch is already priced by exact target/draft workspace owners.
         // ProgramSet provides only the shared estimated module residency here.
