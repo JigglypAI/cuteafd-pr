@@ -1632,7 +1632,9 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             assert!(context.graph_layout(&cfg, CoreView::K8Compact).is_none());
             assert!(context.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err());
             let context = FitRequest { attention: AttentionPlacement::Context, ..envelope.clone() };
-            assert!(context.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_ok());
+            context.for_eager_serving(&cfg, CoreView::K8Compact, EagerServing {
+                concurrency: envelope.state_slots as u64, ..graph_opts
+            })?;
         }
         // Graphs capture only decode/verify sections: a wider intake unit keeps the census.
         for rows in [512, 1024, 2048, 4096] {
