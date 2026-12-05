@@ -83,6 +83,7 @@ Current entries:
 | Kimi K3 | One (predicted loss) | MeasuredWaves k3 @ 6 |
 | Step-5 | One (needs its own decode link) | MeasuredWaves k4 @ 6, initial unit 2048 |
 | Qwen4, dense Qwen | One (no Spark round trip) | Unmeasured, `max_waves: 2` |
+| Qwen4 MoE (`qwen4_moe`, Planned) | One (one retained 64-row decode slot; second slot schedule unmeasured, #744) | One wave (`max_waves: 1`), max unit 4096, capacities 64/128/4096; multi-wave qualification pending #326 |
 
 ### What a family must not do
 
@@ -328,7 +329,7 @@ comes from `family_prefill_mode`:
 
 | Mode | Families | Serve flags |
 |---|---|---|
-| `units` | step5, kimi_k3, qwen4, deepseek_v4, deepseek_v41 | `--prefill-rows` (V4.1 `--prefill-batch-tokens`), `--prefill-waves` (V4.1 also `--prefill-reserve-rows`) |
+| `units` | step5, kimi_k3, qwen4, qwen4_moe, deepseek_v4, deepseek_v41 | `--prefill-rows` (V4.1 `--prefill-batch-tokens`), `--prefill-waves` (V4.1 also `--prefill-reserve-rows`) |
 | `units-span` | glm5, glm5_flash, mimo_v2 | the above plus `--prefill-span-rows`: unit × waves |
 
 A new family opts in here once its serve CLI accepts the shape. Each slot's

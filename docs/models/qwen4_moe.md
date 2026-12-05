@@ -1,0 +1,62 @@
+# Qwen4-35B-A3B MoE
+
+`qwen4_moe` (`Qwen4MoeForConditionalGeneration`) is a distinct family
+from [Qwen 3.8 Flash Next](qwen4.md), although both use the shared Qwen
+engine and scheduler.
+
+**Status: Planned; private v9 qualification only.** The checkpoint under
+qualification is `Qwen/Qwen4-35B-A3B-FP8`, revision
+`7e689cc8aa1658cac9c3186dacd502852f312385`. It has BF16 core weights
+and individual E4M3 FP8 routed expert projections with FP32 128×128 block
+scales; experts execute native W8A8. Only the original core view has
+qualification evidence; compact core views are not a serving commitment.
+
+## Engineering summary
+
+- 40 layers, Gated DeltaNet recurrence and indexed GQA full attention
+  every fourth layer; hyper-connections and a PLE n-gram embedding table.
+- Hidden width 2048, 256 routed experts, top-8, intermediate width 512
+  and SiLU activation, plus a shared expert. Checkpoint geometry and
+  quantization are derived from the config and tensor headers, not
+  Flash Next's fused expert layout.
+- Shared projection, prefill, scheduler, prefix-cache and API infrastructure;
+  one retained decode slot (64 rows), one prefill wave, distinct retained
+  decode and prefill workspaces. Compiled capacities are 64, 128 and 4096
+  rows; available capacity is not a qualified configuration.
+- Native Qwen4 MoE chat/tokenizer protocol accepts thinking off, low, high
+  and xhigh, with the matching output parser. Bench/probe family metadata
+  is distinct from Flash Next.
+
+## Qualification and limits
+
+Private bring-up (#267, job #6139) reached Ready, generated output, and
+passed one generated-row fidelity window against the official reference:
+1× RTX PRO 6000, 0 Sparks, all-local FP8 experts, FP8 GQA KV, C1,
+8192-token context, 32768-token pool, 128 prefill rows, one wave,
+MTP/vision/decode graphs off. This is one measured shape, not a release
+card or a general quality or performance claim.
+
+Phase 2A (#269) is landed: shared prefill-unit execution at one wave,
+coordinator expert-slot accounting, Spark pre-weight rendezvous,
+wave-merge and guarded MTP/media plumbing. Implementation is not
+qualification. In particular, the graph census, additional KV
+formats, multi-wave prefill, MTP, bundled vision, exact prefix restores
+and broader fidelity/benchmark gates remain required before release.
+
+**v9 release intent (#327):** 1× RTX and 2× RTX, both with zero Sparks.
+The [min](../../examples/configs/qwen4-35b-a3b-fp8-min.config) and
+[max](../../examples/configs/qwen4-35b-a3b-fp8-max.config) configurations
+are WIP qualification recipes; the two-RTX executor and measurements
+are not yet qualified. Both explicitly set `DECODE_GRAPHS=off` pending
+#324; admission and package checks remain fail-closed. The
+[1 RTX + 6 Sparks](../../examples/configs/qwen4-35b-a3b-fp8-1rtx-6spark.config)
+recipe is a separate wide-TP experiment, not a v9 card target. No
+configuration here bypasses the Planned runtime status or the normal
+readiness/placement checks.
+
+## Changelog
+
+| Engine version | Date | Change | Published benchmarks |
+| --- | --- | --- | --- |
+
+_No released benchmark cards yet._
