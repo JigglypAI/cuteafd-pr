@@ -1039,9 +1039,15 @@ fn boot_concurrency_full_plan_matrix() {
             });
         }
     });
-    let seen = seen.into_inner().unwrap();
+    let mut seen = seen.into_inner().unwrap();
+    // Qwen4 MoE has a declared boot concurrency contract but no generic
+    // cache geometry or stock ProgramKit. Exercise the real planned report
+    // at the same matrix concurrencies (plus its invalid upper bound),
+    // without manufacturing a complete owner inventory or launchable fit.
+    assert_planned_qwen4_moe_concurrency_matrix();
+    seen.insert("qwen4_moe");
     for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mimo_v2",
-        "qwen4", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3",
+        "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3",
         "ernie55_flash"] {
         assert!(seen.contains(family), "missing concurrency family {family}");
     }
@@ -1049,6 +1055,59 @@ fn boot_concurrency_full_plan_matrix() {
         let id = entry.id();
         if cuteafd_core::concurrency::validate(id, 0).unwrap_err().cause != "boot-time concurrency" {
             assert!(seen.contains(id), "missing declared concurrency family {id}");
+        }
+    }
+}
+
+fn assert_planned_qwen4_moe_concurrency_matrix() {
+    let mut config: Value = serde_json::from_str(
+        include_str!("../../tests/fixtures/qwen4_moe_text_config.json")).unwrap();
+    let excerpt: Value = serde_json::from_str(
+        include_str!("../../tests/fixtures/qwen4_moe_fp8_first_expert.json")).unwrap();
+    config["vision_config"] = excerpt["vision_config"].clone();
+    config["quantization_config"] = excerpt["quantization_config"].clone();
+    // Reuse the six actual official first-expert headers and the repo's
+    // header-only fixture generator; never an invented full checkpoint/kit.
+    let tensors = excerpt["headers"].as_array().unwrap().iter()
+        .filter(|header| header[0].as_str().unwrap().contains(".layers.0.mlp.experts.0."))
+        .map(|header| {
+            let dtype = match header[1].as_str().unwrap() {
+                "F8_E4M3" => "F8_E4M3", "F32" => "F32", other => panic!("unexpected header dtype {other}"),
+            };
+            let shape = header[2].as_array().unwrap().iter()
+                .map(|d| usize::try_from(d.as_u64().unwrap()).unwrap()).collect::<Vec<_>>();
+            t(header[0].as_str().unwrap(), dtype, &shape)
+        }).collect::<Vec<_>>();
+    assert_eq!(tensors.len(), 6);
+    let dir = snapshot(config, &tensors);
+    let input = PlanInput::open(dir.path()).unwrap();
+    for c in [16, 17, 64, 65] {
+        let mut options = wave_plan_options(dir.path(), 0);
+        options.vision = MediaMode::Off;
+        options.audio = MediaMode::Off;
+        options.attention_placement = Some(AttentionPlacement::Layers);
+        options.draft_ownership = Some(spec::DraftOwnership::None);
+        let layout = options.layout.as_mut().unwrap();
+        layout.native_mtp_layers = 0;
+        layout.concurrency = c;
+        layout.state_slots = None;
+        layout.prefill_rows = 128;
+        let report = within_cpu_limit(PLAN_CPU_LIMIT, &format!("qwen4_moe planned C{c}"),
+            || input.plan(&options)).unwrap();
+        assert_eq!(report.family.as_deref(), Some("qwen4_moe"));
+        assert_eq!(report.runtime, Some(family::RuntimeStatus::Planned));
+        assert!(!report.native_serving_admitted && !report.sizing_admitted);
+        assert!(!report.fits && !report.placement_supported && !report.executable() && !report.wip_launchable());
+        match cuteafd_core::concurrency::validate("qwen4_moe", c) {
+            Ok(()) => {
+                assert!(report.hints.iter().any(|hint|
+                    hint.what.contains("planned family has no executable serving admission")),
+                    "{}", render(&report));
+                assert!(report.cache_requirements.is_none(),
+                    "no generic cache geometry is declared by this scoped family");
+            }
+            Err(error) => assert!(report.hints.iter().any(|hint| hint.what.contains(&error.to_string())),
+                "{}", render(&report)),
         }
     }
 }
@@ -1558,8 +1617,20 @@ fn shared_prefill_family_estimates_match_runtime_and_pins_keep_hard_limits() {
             let daemon = prefill_shape(6, limits, PrefillOverrides {
                 unit_rows: (unit != 0).then_some(unit), waves: (waves != 0).then_some(waves), span_rows: None,
                 reserve_rows: None,
-            }).unwrap();
-            let shape = layout::resolve_prefill(&input, &mut report, &mut options, 6, limits).unwrap();
+            });
+            let planned = layout::resolve_prefill(&input, &mut report, &mut options, 6, limits);
+            let daemon = match daemon {
+                Ok(shape) => shape,
+                Err(error) => {
+                    // Qwen4 MoE retains one wave only. Both shared paths must
+                    // reject a two-wave pin with the identical capacity error.
+                    assert_eq!(family.id(), "qwen4_moe");
+                    assert!(matches!(error, PrefillError::ExecutorCapacity { max_waves: 1, .. }));
+                    assert_eq!(planned.unwrap_err().downcast_ref::<PrefillError>(), Some(&error));
+                    continue;
+                }
+            };
+            let shape = planned.unwrap();
             assert_eq!(shape, daemon, "planner/daemon prefill mismatch: {}", family.id());
             let expected = daemon.unit_rows;
             assert_eq!((options.prefill_rows, options.spark_capacity_rows), (expected, expected));
@@ -1569,7 +1640,7 @@ fn shared_prefill_family_estimates_match_runtime_and_pins_keep_hard_limits() {
         let mut options = wave_plan_options(dir.path(), 6).layout.unwrap();
         options.workspace_manifest = Some(manifest.clone());
         options.prefill_rows = 2048;
-        options.prefill_lanes = 2;
+        options.prefill_lanes = 2.min(limits.max_waves);
         let error = layout::resolve_prefill(&input, &mut report, &mut options, 6, limits).unwrap_err();
         assert!(matches!(error.downcast_ref::<PrefillError>(),
             Some(PrefillError::ExecutorCapacity { max_unit_rows: 1024, .. })), "{}: {error}", family.id());

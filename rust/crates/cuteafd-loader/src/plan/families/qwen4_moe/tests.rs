@@ -132,3 +132,24 @@ fn offline_layout_threads_all_five_kv_formats_and_keeps_forecast_budgets() {
         }
     }
 }
+
+
+#[test]
+fn planned_concurrency_matrix_preserves_qwen_owner_state_slots() {
+    use crate::plan::{layout::LayoutOptions, MediaMode};
+    let cfg = Qwen4MoeFp8::configuration(&official()).unwrap();
+    for c in [16, 17, 64] {
+        assert!(cuteafd_core::concurrency::validate("qwen4_moe", c).is_ok());
+        let mut opts = LayoutOptions::default();
+        opts.rtx_bytes = vec![96 << 30];
+        opts.concurrency = c;
+        opts.state_slots = None;
+        opts.native_mtp_layers = 0;
+        let shape = placement::build_shape(&cfg, &opts, 0, 128, MediaMode::Off);
+        assert_eq!(u64::from(shape.sequences), cuteafd_core::concurrency::state_slots(c));
+        assert_eq!((shape.rtx, shape.sparks, shape.prefill_rows, shape.decode_rows), (1, 0, 128, 64));
+        assert!(shape.separate_prefill_slot && !shape.mtp && !shape.vision);
+    }
+    assert!(cuteafd_core::concurrency::validate("qwen4_moe", 65).is_err());
+    assert_eq!(QWEN4_MOE.runtime(), RuntimeStatus::Planned);
+}
