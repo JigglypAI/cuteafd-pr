@@ -628,7 +628,8 @@ fn step_planes(
         let shape = UnitPrefillShape { unit_rows: rows, waves: waves as u64 };
         qwen_unit_workspace_bytes(cfg, shape, terminal_rows, 1, mapped_ple_row_bytes, general, index)
     } else {
-        qwen_workspace_bytes(cfg, rows, decode, if decode { rows } else { 1 }, terminal_rows, mapped_ple_row_bytes, general, index)
+        qwen_workspace_bytes(cfg, rows, decode, if decode { rows } else { 1 }, 0, mapped_ple_row_bytes, general, index)
+            + terminal_rows * 4 * cfg.hidden as u64 * 2
     };
     total
         - general.max(STEP_BUFFER_MINIMUM)
@@ -4817,6 +4818,21 @@ mod tests {
                 find_bytes(&format!("qwen4moe.rtx0.{slot_name}.activation-and-auxiliary-planes")),
                 Some(expected_act_aux),
                 "slot={slot_name} must charge retained MTP terminal planes even when separate_prefill_slot=false"
+            );
+            let baseline_no_terminal = activation_and_auxiliary_planes(
+                cfg,
+                prefill_rows,
+                if decode { 1 } else { prefill_waves },
+                decode,
+                0,
+                mapped,
+                general,
+                index,
+            );
+            assert_eq!(
+                expected_act_aux - baseline_no_terminal,
+                s.prefill_span_rows() as u64 * 4 * cfg.hidden as u64 * 2,
+                "slot={slot_name} retained MTP terminal delta must equal span_rows * 4 * hidden * 2"
             );
             assert!(
                 find_bytes("qwen4moe.rtx0.mtp.prefill-step-workspace").is_some_and(|b| b > 0),
