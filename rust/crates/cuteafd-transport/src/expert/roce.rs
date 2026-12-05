@@ -269,7 +269,7 @@ impl SparkExperts {
     /// worker calls it at its wave boundary, the one place that holds.
     pub fn fetch_engram(&mut self, owner_rank: usize, request: &ExpertProtocolV2Request,
         deadline: std::time::Duration) -> Result<Vec<u8>> {
-        ensure!(self.open_waves.is_empty(), "an engram fetch needs the connection with no wave in flight");
+        ensure!(self.engram_gate_open(), "an engram fetch needs the connection with no wave in flight");
         self.engram().fetch_single_rank(owner_rank, request, deadline)
     }
 
@@ -279,7 +279,7 @@ impl SparkExperts {
     /// [`Self::poll_engram_batch`].
     pub fn post_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)],
         deadline: std::time::Duration) -> crate::EngramFetchBatch {
-        if !self.open_waves.is_empty() {
+        if !self.engram_gate_open() {
             return crate::EngramFetchBatch::failed(jobs.len(),
                 "an engram fetch needs the connection with no wave in flight", deadline);
         }
@@ -799,6 +799,52 @@ mod tests {
         assert!(source.contains("self.engram_gate_open() && self.engram().engram_rank_free(rank)"));
         assert!(source.contains("if !self.engram_gate_open() { return 0; }"));
         assert_eq!(source.matches("self.open_waves.is_empty(), self.engram_post_inflight, self.engram_clients.is_some()").count(), 1);
+        Ok(())
+    }
+
+    /// `post_engram_batch` must gate on
+    /// `engram_gate_open()`, not the raw `open_waves` queue, so a fetch posted
+    /// while a MoE wave is in flight is accepted when the key is on and the
+    /// dedicated Engram session set exists. Failing-first before this change: the
+    /// stale `if !self.open_waves.is_empty()` guard returns the wave-boundary
+    /// error, so the first assertion fails (an assertion, not a compile error).
+    #[test]
+    fn post_engram_batch_uses_engram_gate_when_wave_is_in_flight() -> Result<()> {
+        let peers = ["127.0.0.1:19443".parse()?, "127.0.0.1:19444".parse()?];
+        let config = TcpTransportConfig { timing: false,
+            timeout: std::time::Duration::from_secs(1), max_frame_bytes: 200_000 };
+        let request = super::super::tests::request(2);
+        let deadline = std::time::Duration::from_millis(50);
+        let wave_boundary = "an engram fetch needs the connection with no wave in flight";
+        let refused = |batch: &mut crate::EngramFetchBatch| {
+            batch.poll_ready().iter().any(|(_, result)| result.as_ref().err()
+                .is_some_and(|error| format!("{error:#}").contains(wave_boundary)))
+        };
+        // Key on + dedicated set + a wave in flight: the gate is open, so the
+        // wave-boundary refusal must NOT be returned.
+        let mut experts = SparkExperts::new_world(SparkWorld::canonical(2)?, &peers, 2, config.clone(), 0)?;
+        experts.enable_engram_host_landing()?;
+        experts.set_engram_post_inflight(true);
+        experts.open_waves.push_back(1);
+        let mut batch = experts.post_engram_batch(&[(0, request.clone())], deadline);
+        assert!(!refused(&mut batch), "the gate is open: no wave-boundary refusal");
+        // Key off: the wave-boundary rule still holds.
+        let mut experts = SparkExperts::new_world(SparkWorld::canonical(2)?, &peers, 2, config.clone(), 0)?;
+        experts.enable_engram_host_landing()?;
+        experts.open_waves.push_back(1);
+        let mut batch = experts.post_engram_batch(&[(0, request.clone())], deadline);
+        assert!(refused(&mut batch), "key off: the wave-boundary refusal");
+        // No dedicated set: the wave-boundary rule still holds even with the key on.
+        let mut experts = SparkExperts::new_world(SparkWorld::canonical(2)?, &peers, 2, config, 0)?;
+        experts.set_engram_post_inflight(true);
+        experts.open_waves.push_back(1);
+        let mut batch = experts.post_engram_batch(&[(0, request)], deadline);
+        assert!(refused(&mut batch), "no dedicated set: the wave-boundary refusal");
+        // The wiring: both transport checks go through the one gate.
+        let source = include_str!("roce.rs");
+        let source = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(source.contains("if !self.engram_gate_open()"), "post_engram_batch gates on engram_gate_open()");
+        assert!(source.contains("ensure!(self.engram_gate_open()"), "fetch_engram gates on engram_gate_open()");
         Ok(())
     }
 

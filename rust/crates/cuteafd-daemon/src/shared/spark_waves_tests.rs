@@ -1324,6 +1324,12 @@ struct Ring {
     /// This fake claims a dedicated host-landing Engram
     /// session set (`has_engram_host_landing`).
     engram_host_landing: bool,
+    /// The transport's own wave queue depth
+    /// (the real `SparkExperts::open_waves`); a non-zero value means a MoE wave
+    /// is in flight on the transport, so the gate decides whether a fetch posts.
+    open_waves: usize,
+    /// The `ENGRAM_POST_INFLIGHT` key.
+    engram_post_inflight: bool,
 }
 struct RingFrame { address: usize, bytes: usize, capacity: usize, free: Arc<Mutex<Vec<(usize, usize)>>> }
 impl ReplyFrame for RingFrame {
@@ -1350,7 +1356,8 @@ impl Ring {
         Self { ranks, depth, rows, row_bytes, free, posted: Arc::new(AtomicUsize::new(0)), _buffers: buffers,
             fail_poll_after: None, hold_polls: 0, payload_bytes: None, request_bytes: None, landing_slices: Vec::new(), abandoned: Arc::new(AtomicUsize::new(0)),
             cancelled: Arc::new(AtomicUsize::new(0)), engram_fetches: Arc::new(AtomicUsize::new(0)),
-            engram_reply_gate: None, engram_held: Vec::new(), engram_host_landing: false }
+            engram_reply_gate: None, engram_held: Vec::new(), engram_host_landing: false,
+            open_waves: 0, engram_post_inflight: false }
     }
 }
 
@@ -1393,6 +1400,13 @@ impl Transport for Ring {
     /// expires inside `EngramFetchBatch::poll_ready`).
     fn post_engram_batch(&mut self, jobs: &[(usize, ExpertProtocolV2Request)], deadline: Duration)
         -> cuteafd_transport::EngramFetchBatch {
+        // Mirror `SparkExperts`'s gate — a
+        // fetch posts beside a wave only with the key on and the dedicated set.
+        let gate_open = self.open_waves == 0 || (self.engram_post_inflight && self.engram_host_landing);
+        if !gate_open {
+            return cuteafd_transport::EngramFetchBatch::failed(jobs.len(),
+                "an engram fetch needs the connection with no wave in flight", deadline);
+        }
         let mut entries = Vec::with_capacity(jobs.len());
         for (index, (rank, request)) in jobs.iter().enumerate() {
             if *rank >= self.ranks || !cuteafd_transport::is_engram_fetch(request) {
@@ -2371,6 +2385,74 @@ fn with_post_inflight_a_queued_fetch_is_posted_while_a_wave_is_in_flight() {
     assert!(boundary < beside);
     assert!(source.contains("if drain.post_inflight { transport.set_engram_post_inflight(true); }"),
         "Waves::start must tell the transport");
+}
+
+/// With `ENGRAM_POST_INFLIGHT=on` and the
+/// dedicated Engram session set, a multi-owner batch posted while a MoE wave is
+/// in flight is accepted by the transport's gate and records ZERO protocol
+/// failures; a wave-rejected post (key off, or no dedicated set) records one
+/// `failed_protocol` per job. Failing-first before this change: the real
+/// `SparkExperts::post_engram_batch` still checks `open_waves.is_empty()`, so
+/// the source assertion below fails (the fake mirrors the fixed gate).
+#[test]
+fn the_exchange_worker_inflight_engram_post_records_zero_protocol_failures() {
+    // The real transport's post path must use the gate, not the raw wave queue.
+    let source = include_str!("../../../cuteafd-transport/src/expert/roce.rs");
+    let post = source.split("pub fn post_engram_batch").nth(1).expect("post_engram_batch");
+    let body = &post[..post.find("self.engram().post_engram_batch").expect("the post call")];
+    assert!(body.contains("if !self.engram_gate_open()"), "post_engram_batch must gate on engram_gate_open()");
+    assert!(!body.contains("if !self.open_waves.is_empty()"), "post_engram_batch must not gate on the raw wave queue");
+    let fetch = source.split("pub fn fetch_engram").nth(1).expect("fetch_engram");
+    let fetch_body = &fetch[..fetch.find("self.engram().fetch_single_rank").expect("the fetch call")];
+    assert!(fetch_body.contains("ensure!(self.engram_gate_open()"), "fetch_engram must gate on engram_gate_open()");
+
+    // Behavioural: the worker records zero protocol failures when the gate is open.
+    for (post_inflight, dedicated, expect_zero) in [(true, true, true), (false, true, false), (true, false, false)] {
+        let counters = cuteafd_loader::EngramCounters::new();
+        let mut config = engram_config(2);
+        config.post_inflight = post_inflight;
+        let remote = cuteafd_loader::EngramRemote::new(config, counters.clone());
+        let mut ring = Ring::new(2, 2, 4, 1024);
+        ring.open_waves = 1; // a MoE wave is in flight on the transport
+        ring.engram_post_inflight = post_inflight;
+        ring.engram_host_landing = dedicated;
+        let (mut backend, _control, _pulls) = ring_backend(ring, 2);
+        backend.engram = Some(EngramDrain::new(&remote, 2).unwrap());
+        let (first, _) = cuteafd_core::engram_column_range(0, 0).unwrap();
+        let ids = [first as u32];
+        let rows = remote.rows();
+        let case = format!("key {post_inflight}, dedicated set {dedicated}");
+        // Queue a fetch, then post it through the worker's `post_engram`.
+        let submitter = std::thread::spawn(move || rows.lock().unwrap().fetch_rows(&ids, 1));
+        let started = Instant::now();
+        while counters.snapshot().submitted == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "{case}: the fetch was never submitted");
+            std::thread::yield_now();
+        }
+        // `submitted` is counted before the job is pushed under the queue lock, so
+        // retry the post until the job is actually popped (the worker loops too).
+        let started = Instant::now();
+        let posted = loop {
+            let n = backend.post_engram();
+            if n > 0 { break n; }
+            assert!(started.elapsed() < Duration::from_secs(5), "{case}: the job was never posted");
+            std::thread::yield_now();
+        };
+        assert_eq!(posted, 1, "{case}: one job posted");
+        backend.poll_engram(); // immediate failures are returned on the first poll
+        // Join the submitter BEFORE the snapshot: `wait` records the outcome
+        // (served / failed_protocol) on the submitter's thread.
+        let result = submitter.join().unwrap();
+        let s = counters.snapshot();
+        if expect_zero {
+            assert_eq!((s.failed_protocol, s.failed), (0, 0), "{case}: the gate is open, zero protocol failures");
+            assert_eq!(result.unwrap(), vec![engram_row(1, u64::from(ids[0]))], "{case}: the row, byte-exact");
+        } else {
+            assert_eq!(s.failed_protocol, 1, "{case}: a wave-rejected post is one protocol failure");
+            assert_eq!(s.failed, 1, "{case}: one failed job");
+            assert!(result.is_err(), "{case}: the rejected fetch is an error");
+        }
+    }
 }
 
 /// The drain bounds its pops per owner to the
