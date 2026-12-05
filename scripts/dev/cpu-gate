@@ -1134,7 +1134,7 @@ def _parse_nested_lock_detail(text):
             return f'{holder} holds {", ".join(held)} and does not hold {", ".join(missing)}', NESTED_LOCK_GUIDANCE
         if held:
             return f'{holder} holds {", ".join(held)} and does not hold build', NESTED_LOCK_GUIDANCE
-        if job or ticket:
+        if job or ticket or missing:
             missing_text = ', '.join(missing) if missing else 'build'
             return f'{holder} does not hold {missing_text}', NESTED_LOCK_GUIDANCE
     return None, NESTED_LOCK_GUIDANCE
@@ -1175,25 +1175,33 @@ def gate_lease(directory=None, slots=None, timeout=GATE_LEASE_WAIT):
     if directory is not None:
         os.environ['PEERSWARM_STATE_DIR'] = str(directory)
     try:
-        with HWLOCK.hold(
+        hold_cm = HWLOCK.hold(
             ['cpu-gate'],
             wait=timeout,
             owner=f'cpu-gate:{platform.node()}',
             cancelled=lambda: STOPPING.is_set(),
             exclusive=(effective_slots == 1),
-        ) as grant:
+        )
+        try:
+            grant = hold_cm.__enter__()
+        except HWLOCK.Cancelled as exc:
+            raise KeyboardInterrupt('terminated while waiting for gate lease') from exc
+        except ValueError as exc:
+            if 'nested lock acquisition refused' in str(exc):
+                raise NestedLockRefused(nested_lock_message(missing=('cpu-gate',))) from None
+            raise
+        try:
             wait_s = round(time.monotonic() - started, 3)
             allocated = (grant or {}).get('slots', {}).get('cpu-gate', [0])
             slot = int(allocated[0]) if allocated else 0
             ticket = int((grant or {}).get('ticket_seq') or 0)
             log(f'gate lease {slot}/{effective_slots} acquired after {wait_s:.1f}s (ticket #{ticket})')
             yield dict(slot=slot, slots=effective_slots, ticket=ticket, wait_s=wait_s)
-    except HWLOCK.Cancelled as exc:
-        raise KeyboardInterrupt('terminated while waiting for gate lease') from exc
-    except ValueError as exc:
-        if 'nested lock acquisition refused' in str(exc):
-            raise NestedLockRefused(nested_lock_message(missing=('cpu-gate',))) from None
-        raise
+        except BaseException:
+            if not hold_cm.__exit__(*sys.exc_info()):
+                raise
+        else:
+            hold_cm.__exit__(None, None, None)
     finally:
         if directory is not None:
             if prev_state is None:

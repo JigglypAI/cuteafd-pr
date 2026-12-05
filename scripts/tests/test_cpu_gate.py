@@ -1724,6 +1724,8 @@ def test_compile_failure_exit_77_explains_nested_lock_refusal(tmp_path, monkeypa
          'this command already runs inside ticket #20 on ["build"] held by job #8 \'shared\' (PID 9), '
          'a shared (non-exclusive) lease.\n',
          'nested-lock-refused: outer job #8 (ticket #20) is a shared (non-exclusive) lease on build.'),
+        ('peerswarm resource: refusing nested lock acquisition for ["cpu-gate"]\n',
+         'nested-lock-refused: outer PeerSwarm lease does not hold cpu-gate.'),
     ):
         refusal_log.write_text(text)
         out = gate.compile_failure(refusal_log, 77)
@@ -1758,6 +1760,24 @@ def test_gate_lease_nested_refusal_reports_exit_77_receipt(tmp_path, monkeypatch
     receipt = json.loads((tmp_path / 'builds/lease-77/cpu-gate.json').read_text())
     assert receipt['verdict'] == 'failed' and receipt['exit'] == gate.HWLOCK.NESTED_EXIT
     assert receipt['error'].startswith('nested-lock-refused:') and 'does not hold cpu-gate' in receipt['error']
+
+
+def test_gate_lease_does_not_reclassify_post_acquisition_value_error(monkeypatch):
+    """A matching ValueError raised inside the body after gate_lease acquires must propagate unchanged."""
+    exited = []
+
+    @contextlib.contextmanager
+    def ok_hold(*a, **k):
+        try:
+            yield {'slots': {'cpu-gate': [1]}, 'ticket_seq': 42}
+        finally:
+            exited.append(True)
+
+    monkeypatch.setattr(gate.HWLOCK, 'hold', ok_hold)
+    with pytest.raises(ValueError, match='nested lock acquisition refused inside body'):
+        with gate.gate_lease():
+            raise ValueError('nested lock acquisition refused inside body')
+    assert exited == [True]
 
 
 def test_subprocess_startup_refuses_nested_lease_through_restart_clean(tmp_path):
