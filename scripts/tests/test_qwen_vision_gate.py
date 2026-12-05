@@ -416,7 +416,7 @@ def test_qwen_graph_cache_precedes_ready_and_diagnostics_bypass_capture():
     assert "if !self.graph_capture.get() || !self.graph_warmed.get() {" in replay
     assert "self.miss_graph(key);" in replay
     assert "let Some(mut ticket) = ticket else {" in replay
-    assert 'crate::shared::decode_graph::note_eager("qwen4", &variant' in engine
+    assert 'crate::shared::decode_graph::note_eager(self.cfg.family_id(), &variant' in engine
     assert "segment()?;\n            return self.ple_consumed(&key);" in replay
     graphed = engine[engine.index("    fn decode_graphed("):engine.index("    fn replay(")]
     assert "real_row_moe" not in graphed

@@ -43,7 +43,8 @@ fn qwen4_moe_descriptor_is_registered_and_detected_alone() {
     assert_eq!((limits.max_waves, limits.max_unit_rows, limits.capacities), (1, 4096, &CAPACITIES[..]));
     assert!(family.optional(Component::Speculator) && family.optional(Component::Vision));
     assert!(!family.optional(Component::RoutedExpert));
-    assert!(family.media_cache_headroom());
+    // Bundled media execution & encoder admission in `plan` stay unqualified until Phase 2B (#779).
+    assert!(!family.media_cache_headroom());
 }
 
 #[test]

@@ -53,9 +53,6 @@ impl Family for Qwen4Moe {
     fn id(&self) -> &'static str {
         "qwen4_moe"
     }
-    fn media_cache_headroom(&self) -> bool {
-        true
-    }
     fn runtime(&self) -> RuntimeStatus {
         RuntimeStatus::Planned
     }

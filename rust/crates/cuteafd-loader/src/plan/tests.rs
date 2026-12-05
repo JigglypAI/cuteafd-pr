@@ -1040,10 +1040,10 @@ fn boot_concurrency_full_plan_matrix() {
         }
     });
     let mut seen = seen.into_inner().unwrap();
-    // Qwen4 MoE has a declared boot concurrency contract but no generic
-    // cache geometry or stock ProgramKit. Exercise the real planned report
-    // at the same matrix concurrencies (plus its invalid upper bound),
-    // without manufacturing a complete owner inventory or launchable fit.
+    // Qwen4 MoE declares a boot concurrency contract and cache geometry, but has
+    // no stock ProgramKit or qualified serving admission. Exercise the real
+    // planned report at the same matrix concurrencies (plus its invalid upper
+    // bound) without manufacturing a complete owner inventory or launchable fit.
     assert_planned_qwen4_moe_concurrency_matrix();
     seen.insert("qwen4_moe");
     for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mimo_v2",
@@ -1106,8 +1106,12 @@ fn assert_planned_qwen4_moe_concurrency_matrix() {
                 assert!(report.hints.iter().any(|hint|
                     hint.what.contains("planned family has no executable serving admission")),
                     "{}", render(&report));
-                assert!(report.cache_requirements.is_none(),
-                    "no generic cache geometry is declared by this scoped family");
+                let cache = report.cache_requirements.as_ref().unwrap_or_else(|| panic!(
+                    "qwen4_moe C{c}: expected declared cache requirements: {}", render(&report)));
+                assert_eq!(u64::from(cache.concurrency), c);
+                assert_eq!(u64::from(cache.state_slots), cuteafd_core::concurrency::state_slots(c));
+                assert_eq!(cache.target_only_layouts.len(), 2);
+                assert!(cache.unavailable_layouts.is_empty());
             }
             Err(error) => assert!(report.hints.iter().any(|hint| hint.what.contains(&error.to_string())),
                 "{}", render(&report)),
