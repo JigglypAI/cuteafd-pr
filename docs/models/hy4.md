@@ -53,7 +53,6 @@ head-split for BF16/FP8 KV; single-GPU layouts keep whole layers, and `layers` i
 
 | Layout | Starting config | Planned pool / onboarding (DFly2 + ViT on `spark:0`) |
 | --- | --- | --- |
-| v7 | 2026-11-28 | Published benchmarks | <a href="../../benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min/report.svg"><img src="../../benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min/card.svg" width="360" alt="Hy4-EXL3-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/report.svg"><img src="../../benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/card.svg" width="360" alt="Hy4-EXL3-K4-MC (exl3-k4) (2× RTX)"></a> |
 | 1 RTX PRO 6000 + 4 Sparks (`k8-compact`) | [Min](../../examples/configs/hy4-exl3-k4-mc-min.config) | 1,189,056 tokens, 0/77 layers onboarded (88.13 GiB/Spark) |
 | 2 RTX PRO 6000 + 6 Sparks (`k8-compact`) | [Max (K8)](../../examples/configs/hy4-exl3-k4-mc-k8-max.config) | 2,155,776 tokens, 8/77 layers onboarded TP2 (53.10 GiB/Spark) |
 | 2 RTX PRO 6000 + 6 Sparks (`original`) | [Max (original)](../../examples/configs/hy4-exl3-k4-mc-max.config) | 2,105,088 tokens, 3/77 layers onboarded TP2 (56.95 GiB/Spark) |
@@ -74,3 +73,5 @@ defaults (`MLA_KV_CACHE=fp8`, opt-in `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`),
 
 | Release | Date | Changes | Basic eval |
 | --- | --- | --- | --- |
+| v8 | 2026-12-05 | Published benchmarks | <a href="../../benchmarks/hy4/2026-12-05-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/report.svg"><img src="../../benchmarks/hy4/2026-12-05-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/card.svg" width="360" alt="Hy4-EXL3-K4-MC (exl3-k4) (2× RTX)"></a> |
+| v7 | 2026-11-28 | Published benchmarks | <a href="../../benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min/report.svg"><img src="../../benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min/card.svg" width="360" alt="Hy4-EXL3-K4-MC (exl3-k4) (1× RTX)"></a> <a href="../../benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/report.svg"><img src="../../benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/card.svg" width="360" alt="Hy4-EXL3-K4-MC (exl3-k4) (2× RTX)"></a> |

@@ -6,11 +6,11 @@
       "checkpoint": "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/deepseek_v41/2026-11-28-smoke-deepseek-v4-1-flash-1017-stridedple-1rtx-3spark-v41-flash-strided-min"
+        "report": "benchmarks/deepseek_v41/2026-12-05-smoke-deepseek-v4-1-flash-1017-stridedple-1rtx-3spark-v41-flash-strided-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/deepseek_v41/2026-11-28-smoke-deepseek-v4-1-flash-1017-stridedple-2rtx-6spark-v41-flash-strided-max"
+        "report": "benchmarks/deepseek_v41/2026-12-04-smoke-deepseek-v4-1-flash-1017-stridedple-2rtx-6spark-v41-flash-strided-max"
       }
     },
     {
@@ -22,7 +22,7 @@
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/deepseek_v4/2026-11-28-smoke-deepseek-v4-pro-0813-exl3-k2-calibrated-v1-2rtx-6spark-v4-pro-exl3-max"
+        "report": "benchmarks/deepseek_v4/2026-12-04-smoke-deepseek-v4-pro-0813-exl3-k2-calibrated-v1-2rtx-6spark-v4-pro-exl3-max"
       }
     },
     {
@@ -34,7 +34,7 @@
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/kimi_k3/2026-11-28-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max"
+        "report": "benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max"
       }
     },
     {
@@ -42,11 +42,11 @@
       "checkpoint": "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/kimi_k3/2026-11-28-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k8-compact-min"
+        "report": "benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k8-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/kimi_k3/2026-11-28-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k8-compact-max"
+        "report": "benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k8-compact-max"
       }
     },
     {
@@ -54,11 +54,11 @@
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/glm5/2026-11-28-smoke-glm-5-3-exl3-k4-mc-1rtx-4spark-glm53-mc-k8-compact-min"
+        "report": "benchmarks/glm5/2026-12-05-smoke-glm-5-3-exl3-k4-mc-1rtx-4spark-glm53-mc-k8-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/glm5/2026-11-28-smoke-glm-5-3-exl3-k4-mc-2rtx-6spark-glm53-mc-k8-compact-max"
+        "report": "benchmarks/glm5/2026-12-05-smoke-glm-5-3-exl3-k4-mc-2rtx-6spark-glm53-mc-k8-compact-max"
       }
     },
     {
@@ -66,7 +66,7 @@
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min"
+        "report": "benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min"
       },
       "2rtx": {
         "status": "current",
@@ -78,7 +78,7 @@
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-original-min"
+        "report": "benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-original-min"
       },
       "2rtx": {
         "status": "current",
@@ -90,7 +90,7 @@
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min"
+        "report": "benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min"
       },
       "2rtx": {
         "status": "current",
@@ -138,11 +138,11 @@
       "checkpoint": "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/mistral_large4/2026-11-28-smoke-mistral-large-4-exl3-k4-1rtx-5spark-ml4-exl3-min"
+        "report": "benchmarks/mistral_large4/2026-12-05-smoke-mistral-large-4-exl3-k4-1rtx-5spark-ml4-exl3-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/mistral_large4/2026-11-28-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max"
+        "report": "benchmarks/mistral_large4/2026-12-05-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max"
       }
     },
     {
@@ -162,11 +162,11 @@
       "checkpoint": "wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/step5/2026-11-28-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k8-compact-min"
+        "report": "benchmarks/step5/2026-12-05-smoke-step-5-preview-exl3-k4-mc-1rtx-3spark-step5-mc-k8-compact-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/step5/2026-11-28-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k8-compact-max"
+        "report": "benchmarks/step5/2026-12-05-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-k8-compact-max"
       }
     },
     {
@@ -174,11 +174,11 @@
       "checkpoint": "MiniMaxAI/MiniMax-M3.1-Flash",
       "1rtx": {
         "status": "current",
-        "report": "benchmarks/minimax_m3/2026-11-28-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min"
+        "report": "benchmarks/minimax_m3/2026-12-05-smoke-minimax-m3-1-flash-1rtx-3spark-minimax-m31-flash-min"
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/minimax_m3/2026-11-28-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max"
+        "report": "benchmarks/minimax_m3/2026-12-05-smoke-minimax-m3-1-flash-2rtx-6spark-minimax-m31-flash-max"
       }
     },
     {
@@ -226,7 +226,7 @@
       },
       "2rtx": {
         "status": "current",
-        "report": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max"
+        "report": "benchmarks/hy4/2026-12-05-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max"
       }
     },
     {
