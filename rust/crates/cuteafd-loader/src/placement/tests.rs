@@ -714,7 +714,14 @@ fn attention_selectors_follow_declared_executor_capabilities() {
         // Auto is the recorded default on two peer GPUs (GLM 5.3: context, K3; GLM Flash: context,
         // #57; V4: context, #58), heads on one.
         let recorded = executor.attention_default();
-        assert_eq!(executor.check_attention(None, 2, true).unwrap(), recorded);
+        if executor == families::QWEN4_MOE {
+            // The family records layers, but only has a local GPU0 executor:
+            // auto on an explicit peer pair must refuse, never promote it.
+            assert!(matches!(executor.check_attention(None, 2, true),
+                Err(PlacementError::AttentionPlacement { family: "qwen4_moe", mode: AttentionPlacement::Layers, .. })));
+        } else {
+            assert_eq!(executor.check_attention(None, 2, true).unwrap(), recorded);
+        }
         assert_eq!(executor.check_attention(None, 1, false).unwrap(), AttentionPlacement::Heads);
         for mode in [AttentionPlacement::Context, AttentionPlacement::Layers] {
             let supported = match mode {
@@ -1067,6 +1074,33 @@ fn context_pool_rounding_never_crosses_floor_and_explicit_units_are_even() {
 
 
 #[test]
+fn qwen4_moe_executor_is_local_only_and_planned() {
+    let executor = families::executor("qwen4_moe").unwrap();
+    assert_eq!(executor.modes, &[W0]);
+    assert_eq!(executor.attention_default(), AttentionPlacement::Layers);
+    assert!(!executor.hops);
+    for mode in [W1, S0, S1, LayerMode::HeadSplit, LayerMode::ContextSplit] {
+        assert!(!executor.runs(mode), "{mode:?}");
+    }
+    let family = crate::plan::family::registry().iter().copied()
+        .find(|entry| entry.id() == executor.family).unwrap();
+    assert_eq!(family.runtime(), crate::plan::RuntimeStatus::Planned);
+
+    let mut req = request(1, 20 * GIB, 2, 0, Onboard::Auto);
+    req.executor = executor;
+    let local = solve(&req).unwrap();
+    assert!(local.layers.iter().all(|layer| layer.mode == W0));
+    assert!(local.hops.is_empty());
+    executor.check(&local).unwrap();
+    for mode in [W1, S0, S1, LayerMode::HeadSplit, LayerMode::ContextSplit] {
+        let mut unsupported = local.clone();
+        unsupported.layers[0].mode = mode;
+        assert!(matches!(executor.check(&unsupported),
+            Err(PlacementError::UnsupportedMode { family: "qwen4_moe", layer: 0, mode: refused }) if refused == mode));
+    }
+}
+
+#[test]
 fn auto_cannot_flip_to_an_unqualified_executor_mode() {
     for executor in families::EXECUTORS {
         let mut req = request(2, 20 * GIB, 2, 4, Onboard::Auto);
@@ -1082,6 +1116,11 @@ fn auto_cannot_flip_to_an_unqualified_executor_mode() {
             layer.kv_unit = KvDemand { unit_bytes_whole: UNIT, unit_bytes_split: [UNIT; 2], unit_bytes_context: Some([UNIT / 2; 2]) };
         }
         req.pool_overhead = vec![0; 2];
+        if executor == families::QWEN4_MOE {
+            assert!(matches!(solve(&req),
+                Err(PlacementError::AttentionPlacement { family: "qwen4_moe", mode: AttentionPlacement::Layers, .. })));
+            continue;
+        }
         let auto = solve(&req).unwrap();
         req.attention_placement = Some(AttentionPlacement::Heads);
         req.hops.terminal = terminal(AttentionPlacement::Heads);
