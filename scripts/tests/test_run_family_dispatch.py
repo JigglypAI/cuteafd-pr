@@ -8917,6 +8917,10 @@ def test_qwen4_moe_draft_example_configs_launch_through_shared_sandbox(
     assert result.returncode == 0, result.stderr
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
     serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    # Sweep every draft profile through the actual launcher preflight argv.
+    # This tests option forwarding, not admission of unqualified topologies.
+    assert _kv_flag(plan, "--decode-graphs") == "off"
+    assert _kv_flag(serve, "--decode-graphs") == "false"
     assert f"--rtx {expect_rtx}" in plan
     assert ("--split-device 1" in serve) == (expect_rtx == 2)
     assert ("--local-experts" in serve) == (expect_sparks == 0)

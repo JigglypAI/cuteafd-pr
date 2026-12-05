@@ -1342,6 +1342,7 @@ def test_qwen4_moe_draft_configs_are_private_v9_and_unlisted_in_matrix() -> None
         assert values["MODEL_REVISION"] == "7e689cc8aa1658cac9c3186dacd502852f312385"
         assert values["CORE_VIEW"] == "original"
         assert values["GQA_KV_CACHE"] == "fp8"
+        assert values["DECODE_GRAPHS"] == "off"
         assert values["SPECULATOR"] == "off"
         assert values["VISION"] == "off" and values["AUDIO"] == "off"
         assert values["EMBEDDING"] == "gpu"
