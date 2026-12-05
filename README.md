@@ -162,17 +162,17 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 <tr>
 <td width="19%" valign="top"><a href="docs/models/glm5_flash.md"><b>GLM 5.3 Flash</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min/card.svg"><img src="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-1rtx-2spark-glmf-mc-k8-compact-min/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 460 W (425–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (250–525)"></a><br><sub>2× RTX</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-2rtx-glmf-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/420 W (250–525)"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/glm5_flash.md"><b>GLM 5.3 Flash</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-original-min/card.svg"><img src="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-original-min/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1 on 1× RTX PRO 6000 @ gpu-powerd 435 W (425–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (250–525)"></a><br><sub>2× RTX</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-max/card.svg"><img src="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (365–480)"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/glm5_flash.md"><b>GLM 5.3 Flash</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC</sub><br><sub>exl3-k3+exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min/card.svg"><img src="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k3-25-mc-1rtx-2spark-glm53f-k325-mc-min/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC on 1× RTX PRO 6000 @ gpu-powerd 445 W (425–600) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max/card.svg"><img src="benchmarks/glm5_flash/2026-12-05-smoke-glm-5-3-flash-exl3-k3-25-mc-2rtx-glmf-k325-mc-k8-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC on 2× RTX PRO 6000 @ gpu-powerd 420/415 W (250–525)"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/mimo_v2.md"><b>MiMo V2</b></a><br><sub>XiaomiMiMo/MiMo-V2.6-Flash-MOPD</sub><br><sub>mxfp4-g32</sub></td>
@@ -186,7 +186,7 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/qwen4.md"><b>Qwen 3.8</b></a><br><sub>wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1</sub><br><sub>exl3-k4+exl3-k5</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/qwen4/2026-11-28-smoke-qwen3-8-flash-next-exl3-k4-25-ple-fp8-v1-1rtx-qwen38-exl3-min/card.svg"><img src="benchmarks/qwen4/2026-11-28-smoke-qwen3-8-flash-next-exl3-k4-25-ple-fp8-v1-1rtx-qwen38-exl3-min/card.svg" alt="wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1 on 1× RTX PRO 6000 @ gpu-powerd 500 W (425–600)"></a><br><sub>1× RTX</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/qwen4/2026-12-05-smoke-qwen3-8-flash-next-exl3-k4-25-ple-fp8-v1-1rtx-qwen38-exl3-min/card.svg"><img src="benchmarks/qwen4/2026-12-05-smoke-qwen3-8-flash-next-exl3-k4-25-ple-fp8-v1-1rtx-qwen38-exl3-min/card.svg" alt="wrldsuksgo2mars/Qwen3.8-Flash-Next-EXL3-K4.25-PLE-FP8-v1 on 1× RTX PRO 6000 @ gpu-powerd 470 W (425–600)"></a><br><sub>1× RTX</sub></td>
 <td width="27%" valign="top">n/a<br><sub>—</sub></td>
 </tr>
 <tr>
@@ -226,7 +226,7 @@ Each multi-core checkpoint shares one set of routed experts across four core pre
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/hy4.md"><b>Hy4</b></a><br><sub>wrldsuksgo2mars/Hy4-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min/card.svg"><img src="benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 450 W (425–600) + 4× DGX Spark"></a><br><sub>1× RTX + 4× Spark</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/hy4/2026-12-05-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min/card.svg"><img src="benchmarks/hy4/2026-12-05-smoke-hy4-exl3-k4-mc-1rtx-4spark-hy4-exl3-min/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 450 W (425–600) + 4× DGX Spark"></a><br><sub>1× RTX + 4× Spark</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/hy4/2026-12-05-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/card.svg"><img src="benchmarks/hy4/2026-12-05-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-exl3-max/card.svg" alt="wrldsuksgo2mars/Hy4-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (250–525) + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
 </tr>
 <tr>
