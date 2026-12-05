@@ -115,6 +115,15 @@ impl V41Unit {
     }
 }
 
+/// Whether a finishing encoder unit runs its `DecoderReplay` inline in the
+/// same call. A `Single` unit that reaches the prompt's end does; a `Stream`'s
+/// last call and a `ReplayChunk` keep the queued replay, so the big cold
+/// prefills are unchanged. Basis: a 1-unit `>= 128`-token cached suffix paid a
+/// whole second `PrefillQueue` rotation (+3.4-5.4 s TTFT) for a ~74 ms replay.
+pub(crate) fn single_finalizes_inline(work: &V41Unit, next: usize, tokens: usize) -> bool {
+    matches!(work, V41Unit::Single(_)) && next == tokens
+}
+
 /// Critical-path microseconds per row, retained across requests by the scheduler.
 #[derive(Default)]
 pub(crate) struct V41PrefillTimes {
@@ -434,28 +443,7 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41PrefillStep<'_, '_, 'a, P, 
                 *next = span.end;
             }
             (V41Unit::DecoderReplay, PrefillState::Replay { suffix } | PrefillState::Encoder { suffix, .. }) => {
-                // Every encoder unit committed: a drained boundary.
-                ensure!(!self.job.events.is_closed(), super::ClientGone);
-                let start = self.requests.begin_decoder_replay(self.lease)?;
-                let rows = (self.tokens.len() as u64 - start) as u32;
-                let mut batch = self.requests.prepare_replay(&[CacheWork { lease: self.lease, tokens: rows, kind: ExpertV2SourceKind::Prefill }])?;
-                let started = Instant::now();
-                let (pass, transport) = self.prefill.slot0();
-                let result = (|| -> Result<RetainedScores> {
-                    // SAFETY: all encoder rows committed and the retained suffix matches this replay.
-                    let bytes = self.runtime.block_on(unsafe { pass.prefill_logits(self.lib, self.requests,
-                        &mut batch, transport, &[rows as usize - 1], Some(suffix)) })?;
-                    let scores = RetainedScores::new(scores::VOCAB, bytes)?;
-                    self.runtime.block_on(pass.commit_prefill(self.requests, &mut batch, self.draft.as_deref_mut(), rows))?;
-                    Ok(scores)
-                })();
-                if result.is_err() { pass.discard(&mut batch)?; }
-                console::Prefill::done(console::PrefillKind::Replay, 0, 0, 1, rows as usize, started);
-                tracing::debug!(target: "cuteafd::timing", rows, total_us=started.elapsed().as_micros() as u64, "target decoder replay");
-                let scores = result?;
-                // Committed: a client that left during the replay is answered
-                // here, at a drained boundary, rather than admitted.
-                ensure!(!self.job.events.is_closed(), super::ClientGone);
+                let scores = self.run_decoder_replay(suffix)?;
                 cursor.state = PrefillState::Done;
                 return Ok(Some(scores));
             }
@@ -474,10 +462,50 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41PrefillStep<'_, '_, 'a, P, 
         }
         if matches!(cursor.state, PrefillState::Encoder { next, .. } if next == self.tokens.len()) {
             if let PrefillState::Encoder { suffix, .. } = std::mem::replace(&mut cursor.state, PrefillState::Done) {
+                // A `Single` unit that finishes the encoder runs its
+                // `DecoderReplay` in this same call instead of returning
+                // `Ok(None)` and rotating to the back of the queue for a second
+                // turn (+3.4-5.4 s TTFT for a ~74 ms replay behind 51k-97k cold
+                // prefills). A `Stream`'s last call and a `ReplayChunk` keep the
+                // queued replay, so the big cold prefills are unchanged.
+                if single_finalizes_inline(&unit.work, self.tokens.len(), self.tokens.len()) {
+                    let scores = self.run_decoder_replay(&suffix)?;
+                    cursor.state = PrefillState::Done;
+                    return Ok(Some(scores));
+                }
                 cursor.state = PrefillState::Replay { suffix };
             }
         }
         Ok(None)
+    }
+
+    /// The `DecoderReplay` unit's body, shared by the queued arm and the inline
+    /// path a finishing `Single` takes: every encoder unit committed, so this is
+    /// a drained boundary.
+    fn run_decoder_replay(&mut self, suffix: &P::Suffix) -> Result<RetainedScores> {
+        use crate::families::deepseek_v41::v41_backbone_cache::CacheWork;
+        ensure!(!self.job.events.is_closed(), super::ClientGone);
+        let start = self.requests.begin_decoder_replay(self.lease)?;
+        let rows = (self.tokens.len() as u64 - start) as u32;
+        let mut batch = self.requests.prepare_replay(&[CacheWork { lease: self.lease, tokens: rows, kind: ExpertV2SourceKind::Prefill }])?;
+        let started = Instant::now();
+        let (pass, transport) = self.prefill.slot0();
+        let result = (|| -> Result<RetainedScores> {
+            // SAFETY: all encoder rows committed and the retained suffix matches this replay.
+            let bytes = self.runtime.block_on(unsafe { pass.prefill_logits(self.lib, self.requests,
+                &mut batch, transport, &[rows as usize - 1], Some(suffix)) })?;
+            let scores = RetainedScores::new(scores::VOCAB, bytes)?;
+            self.runtime.block_on(pass.commit_prefill(self.requests, &mut batch, self.draft.as_deref_mut(), rows))?;
+            Ok(scores)
+        })();
+        if result.is_err() { pass.discard(&mut batch)?; }
+        console::Prefill::done(console::PrefillKind::Replay, 0, 0, 1, rows as usize, started);
+        tracing::debug!(target: "cuteafd::timing", rows, total_us=started.elapsed().as_micros() as u64, "target decoder replay");
+        let scores = result?;
+        // Committed: a client that left during the replay is answered here, at
+        // a drained boundary, rather than admitted.
+        ensure!(!self.job.events.is_closed(), super::ClientGone);
+        Ok(scores)
     }
 
 }
@@ -862,6 +890,137 @@ mod prefill_tests {
         times.observe(2, 0, Duration::from_secs(1));
         assert_eq!(times.estimate(2, 100), Duration::from_micros(120));
         assert_eq!(times.estimate(3, 100), Duration::from_millis(10));
+    }
+
+    /// A driver that mirrors `V41PrefillStep`'s call plan and its
+    /// `Single`→`DecoderReplay` decision without an engine, so the real
+    /// `PrefillQueue` turn count can be asserted. `execute` follows
+    /// `execute_unit`'s `Single`/`DecoderReplay`/`Continuation` arms and calls
+    /// the real [`single_finalizes_inline`].
+    struct QueueDriver { tokens: usize, cached: usize, chunk_rows: usize, waves: usize,
+        continuation: bool }
+    impl PrefillDriver for QueueDriver {
+        type Cursor = V41Prefill<()>;
+        type Unit = V41Unit;
+        type Output = ();
+        fn plan(&self, cursor: &V41Prefill<()>, budget: ChunkBudget) -> Result<PrefillUnit<V41Unit>> {
+            let times = V41PrefillTimes::default();
+            let work = match &cursor.state {
+                PrefillState::Start if self.continuation => V41Unit::Continuation(self.cached..self.tokens),
+                PrefillState::Start => {
+                    let streamed = (self.tokens - self.cached).div_ceil(self.chunk_rows) > 1;
+                    times.encoder_unit(self.tokens, self.chunk_rows, self.waves, self.cached, self.cached, streamed, budget)
+                }
+                PrefillState::Encoder { next, replay_end, streamed, .. } =>
+                    times.encoder_unit(self.tokens, self.chunk_rows, self.waves, *next, *replay_end, *streamed, budget),
+                PrefillState::Replay { .. } => V41Unit::DecoderReplay,
+                PrefillState::Continuation { next } => V41Unit::Continuation(*next..self.tokens),
+                PrefillState::Done => anyhow::bail!("prefill already finished"),
+            };
+            let rows = match &work {
+                V41Unit::ReplayChunk(r) | V41Unit::Single(r) | V41Unit::Continuation(r) => r.len(),
+                V41Unit::Stream(chunks) => chunks.iter().map(|r| r.len()).sum(),
+                V41Unit::DecoderReplay => self.tokens.min(128),
+            };
+            let finalizes = matches!(&work, V41Unit::DecoderReplay);
+            Ok(PrefillUnit { work, rows, estimate: Duration::ZERO, finalizes })
+        }
+        fn execute(&mut self, cursor: &mut V41Prefill<()>, unit: &PrefillUnit<V41Unit>) -> Result<Option<()>> {
+            // The real `initialize` transitions `Start` before the first unit.
+            if matches!(cursor.state, PrefillState::Start) {
+                if self.continuation {
+                    cursor.state = PrefillState::Continuation { next: self.cached };
+                } else {
+                    let streamed = (self.tokens - self.cached).div_ceil(self.chunk_rows) > 1;
+                    cursor.state = PrefillState::Encoder { suffix: (), next: self.cached, replay_end: self.cached, streamed };
+                }
+            }
+            match (&unit.work, &mut cursor.state) {
+                (V41Unit::Continuation(range), PrefillState::Continuation { next }) => {
+                    *next = range.end;
+                    if range.end == self.tokens { cursor.state = PrefillState::Done; return Ok(Some(())); }
+                }
+                (V41Unit::Single(range), PrefillState::Encoder { next, .. }) => {
+                    *next = range.end;
+                    if single_finalizes_inline(&unit.work, *next, self.tokens) {
+                        cursor.state = PrefillState::Done;
+                        return Ok(Some(()));
+                    }
+                }
+                (V41Unit::ReplayChunk(range), PrefillState::Encoder { next, .. }) => {
+                    *next = range.end;
+                }
+                (V41Unit::Stream(ranges), PrefillState::Encoder { next, .. }) => {
+                    *next = ranges.last().context("empty stream units")?.end;
+                }
+                (V41Unit::DecoderReplay, PrefillState::Replay { .. }) => {
+                    cursor.state = PrefillState::Done;
+                    return Ok(Some(()));
+                }
+                _ => anyhow::bail!("unexpected unit"),
+            }
+            if matches!(cursor.state, PrefillState::Encoder { next, .. } if next == self.tokens) {
+                if let PrefillState::Encoder { .. } = std::mem::replace(&mut cursor.state, PrefillState::Done) {
+                    cursor.state = PrefillState::Replay { suffix: () };
+                }
+            }
+            Ok(None)
+        }
+        fn observe(&mut self, _: &PrefillUnit<V41Unit>, _: Duration) {}
+        fn abort_and_drain(&mut self, _: &mut V41Prefill<()>) -> Result<()> { Ok(()) }
+    }
+
+    struct QueuePrompt { driver: QueueDriver, cursor: V41Prefill<()> }
+
+    /// Run a queue of `(tokens, cached, continuation)` prompts to empty and
+    /// return the round each prompt finished in, keyed by its index.
+    fn queue_finish_rounds(prompts: &[(usize, usize, bool)]) -> Vec<Option<usize>> {
+        use crate::shared::prefill_share::{run_unit, Chunk, PrefillQueue};
+        let mut queue: PrefillQueue<QueuePrompt> = PrefillQueue::new(0.2);
+        for &(tokens, cached, continuation) in prompts {
+            queue.push(QueuePrompt {
+                driver: QueueDriver { tokens, cached, chunk_rows: 2752, waves: 3, continuation },
+                cursor: V41Prefill::new(),
+            });
+        }
+        let mut done = vec![None; prompts.len()];
+        let mut rounds = 0;
+        while !queue.is_empty() {
+            rounds += 1;
+            let finished = queue.round(|prompt| match run_unit(&mut prompt.driver, &mut prompt.cursor, ONE_CALL)? {
+                Some(()) => Ok(Chunk::Done),
+                None => Ok(Chunk::More),
+            });
+            for (prompt, result) in &finished {
+                result.as_ref().unwrap();
+                let index = prompts.iter().position(|&(tokens, cached, _)| tokens == prompt.driver.tokens && cached == prompt.driver.cached).unwrap();
+                done[index] = Some(rounds);
+            }
+            queue.settle(false);
+        }
+        done
+    }
+
+    /// A 1-unit `>= 128`-token cached suffix (one `Single` encoder pass)
+    /// finalizes in ONE `PrefillQueue` turn with a large cold prompt queued
+    /// ahead of it, instead of rotating to the back for a second turn to run
+    /// its `DecoderReplay`. Basis: a 220-token hit paid +3.4-5.4 s TTFT behind
+    /// 51k-97k cold prefills.
+    #[test]
+    fn a_single_unit_finishing_the_encoder_finalizes_in_one_queue_turn() {
+        // The large cold prompt is queued first; the 220-uncached-token hit is
+        // one `Single` (chunk_rows 2752).
+        let done = queue_finish_rounds(&[(20_000, 0, false), (127_139, 126_919, false)]);
+        assert_eq!(done[1], Some(1),
+            "a 1-unit >=128-token cached suffix must finalize in its first queue turn, not rotate behind the cold prompt");
+    }
+
+    /// A `< 128`-token hit stays a 1-pass `Continuation` (unchanged): it
+    /// finalizes in its first queue turn.
+    #[test]
+    fn a_short_cache_hit_stays_a_one_pass_continuation() {
+        let done = queue_finish_rounds(&[(20_000, 0, false), (149_992, 149_920, true)]);
+        assert_eq!(done[1], Some(1), "a <128-token hit is a 1-pass Continuation and finalizes in its first turn");
     }
 }
 
