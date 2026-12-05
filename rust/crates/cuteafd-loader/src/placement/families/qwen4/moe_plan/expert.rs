@@ -14,8 +14,8 @@ use std::{
 /// Widened 52-program union physical role inventory (`1` + `{64,128,2048,2752,4096} x 10` + `8192`).
 pub(crate) const WIDENED_ROLE_PROGRAMS: usize = 52;
 
-pub(crate) const KIT_SCHEMA_V2: &str = "qwen4moe.program-kit.v2";
-pub(crate) const ROLE_RECEIPT_SCHEMA_V2: &str = "qwen4moe.union-role-receipt.v2";
+pub(crate) const KIT_SCHEMA_V3: &str = "qwen4moe.program-kit.v3";
+pub(crate) const ROLE_RECEIPT_SCHEMA_V3: &str = "qwen4moe.union-role-receipt.v3";
 
 /// Exact 52 widened `(max_rows, units_per_expert, owned_units)` geometries required per SM role:
 /// 1 single-row full-unit geometry + 5 capacities (64, 128, 2048, 2752, 4096) x 10 world-1..8 slices
@@ -130,9 +130,13 @@ fn parse_union_role_receipt(
 ) -> Result<(RoleIdentity, Vec<UnionProgramRecord>)> {
     let receipt_sha = format!("{:x}", Sha256::digest(receipt_bytes));
     let doc: Value = serde_json::from_slice(receipt_bytes).with_context(|| format!("{expected_role}: parse role receipt"))?;
+    let found_schema = doc["schema"].as_str();
     ensure!(
-        doc["schema"] == ROLE_RECEIPT_SCHEMA_V2
-            && doc["package"] == "qwen4moe:fp8"
+        found_schema == Some(ROLE_RECEIPT_SCHEMA_V3),
+        "{expected_role}: unsupported union role receipt schema {found_schema:?}; expected {ROLE_RECEIPT_SCHEMA_V3} ({WIDENED_ROLE_PROGRAMS}-program multi-wave inventory) — rebuild/repackage the union kit via ./wip.sh or scripts/build/package-qwen4moe-program-kit.py"
+    );
+    ensure!(
+        doc["package"] == "qwen4moe:fp8"
             && doc["role"] == expected_role
             && doc["host"] == expected_host
             && doc["sm"] == expected_sm
@@ -280,9 +284,13 @@ impl ExpertPrograms {
         kit: &Value,
         spark: bool,
     ) -> Result<Self> {
+        let found_schema = kit["schema"].as_str();
         ensure!(
-            kit["schema"] == KIT_SCHEMA_V2
-                && kit["package"] == "qwen4moe:fp8"
+            found_schema == Some(KIT_SCHEMA_V3),
+            "unsupported Qwen4 MoE union ProgramKit schema {found_schema:?}; expected {KIT_SCHEMA_V3} ({WIDENED_ROLE_PROGRAMS}-program multi-wave inventory) — rebuild/repackage the union kit via ./wip.sh or scripts/build/package-qwen4moe-program-kit.py"
+        );
+        ensure!(
+            kit["package"] == "qwen4moe:fp8"
                 && kit["role"] == "coordinator"
                 && kit["host"] == "x86_64"
                 && kit["sm"] == 120

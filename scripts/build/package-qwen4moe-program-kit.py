@@ -20,8 +20,8 @@ import struct
 import sys
 import tempfile
 
-KIT_SCHEMA = "qwen4moe.program-kit.v2"
-ROLE_RECEIPT_SCHEMA = "qwen4moe.union-role-receipt.v2"
+KIT_SCHEMA = "qwen4moe.program-kit.v3"
+ROLE_RECEIPT_SCHEMA = "qwen4moe.union-role-receipt.v3"
 CORE_RECEIPT_SCHEMA = "qwen4moe.union-core-receipt.v2"
 PACKAGE = "qwen4moe:fp8"
 ROUTED_PREFIX = "qwen4moe_fp8_"
@@ -435,8 +435,12 @@ def validate_role_receipt_doc(
     role_key = normalize_role(expected_role)
     spec = ROLES[role_key]
     require(isinstance(receipt, dict), f"{role_key}: role receipt must be a JSON object")
-    require(receipt.get("schema") == ROLE_RECEIPT_SCHEMA,
-            f"{role_key}: unsupported role receipt schema {receipt.get('schema')!r}")
+    require(
+        receipt.get("schema") == ROLE_RECEIPT_SCHEMA,
+        f"{role_key}: unsupported role receipt schema {receipt.get('schema')!r}; "
+        f"expected {ROLE_RECEIPT_SCHEMA!r} ({EXPECTED_ROUTED_PROGRAMS}-program multi-wave inventory) — "
+        "rebuild/repackage the union kit via ./wip.sh or scripts/build/package-qwen4moe-program-kit.py",
+    )
     require(receipt.get("package") == PACKAGE, f"{role_key}: unexpected package {receipt.get('package')!r}")
     require(receipt.get("role") == role_key, f"{role_key}: role mismatch {receipt.get('role')!r}")
     require(receipt.get("host") == spec["host"], f"{role_key}: host mismatch {receipt.get('host')!r}")
@@ -687,7 +691,12 @@ def verify_kit(
     require(kit_path.is_file(), f"missing {kit_path}")
     kit = json.loads(kit_path.read_text(encoding="utf-8"))
     require(isinstance(kit, dict), f"{kit_path}: expected JSON object")
-    require(kit.get("schema") == KIT_SCHEMA, f"{kit_path}: unsupported schema {kit.get('schema')!r}")
+    require(
+        kit.get("schema") == KIT_SCHEMA,
+        f"{kit_path}: unsupported schema {kit.get('schema')!r}; "
+        f"expected {KIT_SCHEMA!r} ({EXPECTED_ROUTED_PROGRAMS}-program multi-wave inventory) — "
+        "rebuild/repackage the union kit via ./wip.sh or scripts/build/package-qwen4moe-program-kit.py",
+    )
     require(kit.get("package") == PACKAGE, f"{kit_path}: unexpected package {kit.get('package')!r}")
     require(kit.get("role") == role_key, f"{kit_path}: role mismatch (expected {role_key}, got {kit.get('role')!r})")
     require(kit.get("host") == spec["host"], f"{kit_path}: host mismatch")

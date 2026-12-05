@@ -2542,7 +2542,7 @@ mod tests {
         })
     }
 
-    /// Build a fresh union-role `ProgramKit` (v2 schema, non-historical SHAs!) beside `PROGRAMS.json`
+    /// Build a fresh union-role `ProgramKit` (v3 schema, non-historical SHAs!) beside `PROGRAMS.json`
     /// and a valid ELF64 `ET_DYN` `libcuteafd_native.so` on disk.
     fn build_union_program_kit(dir: &Path, attach_spark: bool) -> Result<(PathBuf, PathBuf)> {
         let mut coord_lib = vec![0u8; 64];
@@ -2677,7 +2677,7 @@ mod tests {
         fs::create_dir_all(kit_dir.join("roles/coordinator"))?;
         fs::create_dir_all(kit_dir.join("core"))?;
         let coord_receipt_bytes = serde_json::to_vec_pretty(&json!({
-            "schema": expert::ROLE_RECEIPT_SCHEMA_V2,
+            "schema": expert::ROLE_RECEIPT_SCHEMA_V3,
             "package": "qwen4moe:fp8",
             "role": "coordinator",
             "host": "x86_64",
@@ -2727,7 +2727,7 @@ mod tests {
             }
             fs::create_dir_all(kit_dir.join("roles/spark"))?;
             let spark_receipt_bytes = serde_json::to_vec_pretty(&json!({
-                "schema": expert::ROLE_RECEIPT_SCHEMA_V2,
+                "schema": expert::ROLE_RECEIPT_SCHEMA_V3,
                 "package": "qwen4moe:fp8",
                 "role": "spark",
                 "host": "aarch64",
@@ -2754,7 +2754,7 @@ mod tests {
             });
         }
         let kit_doc = json!({
-            "schema": expert::KIT_SCHEMA_V2,
+            "schema": expert::KIT_SCHEMA_V3,
             "package": "qwen4moe:fp8",
             "role": "coordinator",
             "host": "x86_64",
@@ -4724,6 +4724,29 @@ mod tests {
         assert!(mismatch.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
         assert!(mismatch.into_admission().is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn union_program_kit_rejects_stale_v2_schema_with_explicit_v3_migration_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (manifest_path, lib_path) = build_union_program_kit(dir.path(), false)?;
+        let kit_path = dir.path().join("qwen4moe/kit.json");
+        let mut kit_doc: Value = serde_json::from_slice(&fs::read(&kit_path)?)?;
+        kit_doc["schema"] = json!("qwen4moe.program-kit.v2");
+        fs::write(&kit_path, serde_json::to_vec_pretty(&kit_doc)?)?;
+
+        let err = match ProgramKit::beside(&manifest_path)
+            .context("fixture kit")?
+            .open_with_native_lib(false, Some(&lib_path))
+        {
+            Ok(_) => anyhow::bail!("expected stale v2 ProgramKit schema to be rejected"),
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("qwen4moe.program-kit.v2"), "unexpected error: {msg}");
+        assert!(msg.contains(expert::KIT_SCHEMA_V3), "unexpected error: {msg}");
+        assert!(msg.contains("52-program"), "unexpected error: {msg}");
         Ok(())
     }
 }

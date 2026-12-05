@@ -994,3 +994,23 @@ def test_qwen4moe_aot_exporter_requests_2048_and_2752_matching_kit_geometries():
     )
     assert geoms == kit_mod.WIDENED_GEOMETRIES
     assert len(geoms) == 52
+    assert kit_mod.KIT_SCHEMA == "qwen4moe.program-kit.v3"
+    assert kit_mod.ROLE_RECEIPT_SCHEMA == "qwen4moe.union-role-receipt.v3"
+
+
+def test_qwen4moe_program_kit_rejects_stale_v2_schema_with_explicit_v3_diagnostic(tmp_path):
+    kit_spec = importlib.util.spec_from_file_location(
+        'qwen4moe_kit_schema_v3', ROOT / 'scripts/build/package-qwen4moe-program-kit.py'
+    )
+    kit_mod = importlib.util.module_from_spec(kit_spec)
+    kit_spec.loader.exec_module(kit_mod)
+
+    manifest_path = tmp_path / "PROGRAMS.json"
+    manifest_path.write_text('{"schema": 1, "programs": []}\n', encoding="utf-8")
+    kit_dir = tmp_path / "qwen4moe"
+    kit_dir.mkdir()
+    (kit_dir / "kit.json").write_text('{"schema": "qwen4moe.program-kit.v2"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"qwen4moe\.program-kit\.v3.*52-program"):
+        kit_mod.verify_kit(role="coordinator", manifest_path=manifest_path, kit_dir=kit_dir)
+    with pytest.raises(ValueError, match=r"qwen4moe\.union-role-receipt\.v3.*52-program"):
+        kit_mod.validate_role_receipt_doc({"schema": "qwen4moe.union-role-receipt.v2"}, "coordinator")
