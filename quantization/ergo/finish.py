@@ -19,7 +19,7 @@ from inkling2.handoff import native
 from inkling2.publish import LFS_ATTRIBUTES, publication_inventory, regular
 from kimi_k3.uniform_k2.storage import atomic_json, canonical, sha256_file
 from panel_corpus import V3_PANEL
-from . import recipe, transfer
+from . import lineage, recipe, transfer
 from .export import DirectMCWriter, Source, projections
 from .handoff import check_adoption
 from .publish import TARGET
@@ -34,16 +34,34 @@ def load(path):
 
 
 def validate_completion(root, identity):
+    root = Path(root)
     key = transfer.digest(identity)
+    run_lineage = lineage.load_lineage(root)
+    if run_lineage is None:
+        expected_key = key
+        accepted_keys = frozenset((key,))
+    else:
+        if key not in run_lineage.accepted_keys:
+            raise ValueError('encoded frontier, completed operations or retired activation banks differ')
+        expected_key = run_lineage.active_key
+        accepted_keys = run_lineage.accepted_keys
     encoded = load(root / 'encoding-complete.json')
     frontier = load(root / 'frontier.json')
-    if (encoded.get('status') != 'passed' or encoded.get('identity_sha256') != key
+    if (encoded.get('status') != 'passed' or encoded.get('identity_sha256') != expected_key
             or encoded.get('source_revision') != recipe.SOURCE_REVISION
             or encoded.get('layers') != recipe.LAYERS or encoded.get('encode_operations') != 32770
-            or frontier.get('identity_sha256') != key or frontier.get('phase') != 'encoded'
+            or frontier.get('identity_sha256') not in accepted_keys or frontier.get('phase') != 'encoded'
             or frontier.get('next_layer') != recipe.LAYERS or frontier['stage'] is not None
             or frontier.get('retire') != [] or any((root / 'stages').iterdir())):
         raise ValueError('encoded frontier, completed operations or retired activation banks differ')
+    events_path = root / 'events.jsonl'
+    if events_path.exists():
+        for raw_line in regular(events_path).read_text().splitlines():
+            if not raw_line.strip():
+                continue
+            event = json.loads(raw_line)
+            if not isinstance(event, dict) or event.get('identity_sha256') not in accepted_keys:
+                raise ValueError('event log contains unattested producer identity')
     return encoded
 
 
@@ -92,27 +110,55 @@ def metric_rows(root, source):
     return rows
 
 
-def combine_writers(root, writer):
+def combine_writers(root, writer, *, run_lineage=None):
     groups, names = {}, set()
+    writers_root = Path(root) / 'writers'
+    if run_lineage is None:
+        allowed_wids = {transfer.digest(writer.identity): writer.identity}
+        allow_lineage_dirs = False
+    else:
+        allowed_wids = run_lineage.writer_identities_by_digest
+        allow_lineage_dirs = True
+    owned_dirs = set()
     for label in BLOCKS:
-        directory = root / 'writers' / label
-        state = load(directory / 'direct-write-state.json')
-        if (any(state[k] != writer.state[k] for k in ('schema', 'identity', 'source_snapshot',
-                                                       'source_inventory', 'shard_target'))
-                or label not in state['groups'] or any(directory.glob('*.safetensors'))):
+        dirs = lineage.block_writer_dirs(writers_root, label, allow_lineage=allow_lineage_dirs)
+        if not dirs:
             raise ValueError('rolling writer identity, source or sealed frontier differs for ' + label)
-        for key, group in state['groups'].items():
-            if (key in groups or (key != label and not key.startswith(label + '-experts-'))
-                    or not group.get('complete')):
-                raise ValueError('foreign, duplicate or partial writer group in ' + label)
-            manifest = dict(schema='cuteafd-ergo-sealed-group-v1', identity=writer.identity, label=key, group=group)
-            transfer.validate_manifest(manifest)
-            for shard in group['shards']:
-                name = shard['filename']
-                if name in names or load(directory / (name + '.receipt.json')) != shard['receipt']:
-                    raise ValueError('duplicate shard or altered rolling producer receipt')
-                names.add(name)
-            groups[key] = group
+        block_groups = set()
+        for directory in dirs:
+            owned_dirs.add(directory.name)
+            state = load(directory / 'direct-write-state.json')
+            wid = state.get('identity')
+            wkey = transfer.digest(wid) if isinstance(wid, dict) else None
+            if (any(state[k] != writer.state[k] for k in ('schema', 'source_snapshot',
+                                                           'source_inventory', 'shard_target'))
+                    or wkey not in allowed_wids or wid != allowed_wids[wkey]
+                    or not state.get('groups') or any(directory.glob('*.safetensors'))):
+                raise ValueError('rolling writer identity, source or sealed frontier differs for ' + label)
+            for key, group in state['groups'].items():
+                if (key in groups or (key != label and not key.startswith(label + '-experts-'))
+                        or not group.get('complete')):
+                    raise ValueError('foreign, duplicate or partial writer group in ' + label)
+                manifest = dict(schema='cuteafd-ergo-sealed-group-v1', identity=wid, label=key, group=group)
+                transfer.validate_manifest(manifest)
+                recorded_manifest = directory / '.transfer-manifests' / (key + '.json')
+                if recorded_manifest.exists():
+                    saved_manifest = load(recorded_manifest)
+                    if (saved_manifest.get('identity') != wid or saved_manifest.get('label') != key
+                            or [s['filename'] for s in saved_manifest.get('group', {}).get('shards', [])]
+                            != [s['filename'] for s in group['shards']]):
+                        raise ValueError('recorded transfer manifest differs for ' + key)
+                for shard in group['shards']:
+                    name = shard['filename']
+                    if name in names or load(directory / (name + '.receipt.json')) != shard['receipt']:
+                        raise ValueError('duplicate shard or altered rolling producer receipt')
+                    names.add(name)
+                groups[key] = group
+                block_groups.add(key)
+        if label not in block_groups:
+            raise ValueError('rolling writer identity, source or sealed frontier differs for ' + label)
+    if {entry.name for entry in writers_root.iterdir()} != owned_dirs:
+        raise ValueError('unexpected foreign writer directory in production root')
     payload = sum(s['receipt']['payload_bytes'] for g in groups.values() for s in g['shards'])
     if payload != writer.header.audit['package_payload_bytes']:
         raise ValueError('sealed payload differs from complete audited checkpoint geometry')
@@ -233,12 +279,12 @@ def finish(root, snapshot, remote_checkout, remote_root, host, adoption_root):
     receipts.mkdir(mode=0o700, exist_ok=True)
     with (receipts / 'finish.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        identity = load(root / 'identity.json')
+        identity, active_key, run_lineage = lineage.active_identity_for_root(root)
         encoded = validate_completion(root, identity)
         completed = receipts / 'numerical-complete.json'
         if completed.exists():
             proof = load(completed)
-            if (proof.get('status') != 'passed' or proof['source_identity_sha256'] != transfer.digest(identity)
+            if (proof.get('status') != 'passed' or proof['source_identity_sha256'] != active_key
                     or proof['repository'] != recipe.TARGET_REPO or proof['output'] != str(output)
                     or proof != load(publication / 'numerical-complete.json')
                     or proof['validation_sha256'] != sha256_file(output / 'package-validation.json')
@@ -249,9 +295,21 @@ def finish(root, snapshot, remote_checkout, remote_root, host, adoption_root):
         rows = metric_rows(root, source)
         # Audit the existing producer states before creating any adoption data.
         first = root / 'writers' / BLOCKS[0]
-        regular(first / 'direct-write-state.json')
-        rolling = DirectMCWriter(first, source, identity)
-        combine_writers(root, rolling)
+        first_state = load(first / 'direct-write-state.json')
+        if run_lineage is None:
+            first_identity = identity
+        else:
+            wid_to_identity = {
+                transfer.digest(lineage.writer_identity(ident)): ident
+                for ident in run_lineage.identities.values()
+            }
+            first_wid = first_state.get('identity')
+            first_wkey = transfer.digest(first_wid) if isinstance(first_wid, dict) else None
+            if first_wkey not in wid_to_identity:
+                raise ValueError('rolling writer identity, source or sealed frontier differs for ' + BLOCKS[0])
+            first_identity = wid_to_identity[first_wkey]
+        rolling = DirectMCWriter(first, source, first_identity)
+        combine_writers(root, rolling, run_lineage=run_lineage)
         required = sum(s['receipt']['file_identity']['bytes'] for g in rolling.state['groups'].values()
                        for s in g['shards'] if not (output / s['filename']).is_file())
         # restore_groups rechecks exact free space after reclaiming its own
@@ -262,8 +320,13 @@ def finish(root, snapshot, remote_checkout, remote_root, host, adoption_root):
         transfer.private(publication)
         writer = DirectMCWriter(output, source, identity)
         writer.state['groups'] = rolling.state['groups']
-        transfer.restore_groups(writer, remote_checkout=remote_checkout, remote_root=remote_root)
-        result = writer.finalize(assets=assets(receipts / 'assets', rows, source.audit, identity))
+        allowed_identities = run_lineage.writer_identity_list if run_lineage is not None else None
+        transfer.restore_groups(writer, remote_checkout=remote_checkout, remote_root=remote_root,
+                                allowed_identities=allowed_identities)
+        package_assets = assets(receipts / 'assets', rows, source.audit, identity)
+        if run_lineage is not None:
+            package_assets['producer-lineage.json'] = regular(root / 'lineage.json')
+        result = writer.finalize(assets=package_assets)
         mapping = load(output / 'model.safetensors.index.json')['weight_map']
         discovery = verify_original_discovery(output, mapping, model_type=source.config['model_type'],
                                               reference_revision=recipe.SOURCE_REVISION)

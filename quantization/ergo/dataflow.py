@@ -142,6 +142,28 @@ def _fadvise_dontneed(fd: int, offset: int = 0, length: int = 0) -> None:
         pass
 
 
+def _fadvise_stage_files(stages, stage: str, manifest) -> None:
+    """Advise the kernel to drop committed StageStore segment pages from page cache."""
+    if not isinstance(manifest, dict):
+        return
+    directory_fn = getattr(stages, "directory", None)
+    if directory_fn is None:
+        return
+    try:
+        stage_dir = directory_fn(stage)
+    except (OSError, ValueError):
+        return
+    for fname in sorted({e["filename"] for e in manifest.get("entries", ()) if "filename" in e}):
+        try:
+            fd = os.open(stage_dir / fname, os.O_RDONLY)
+            try:
+                _fadvise_dontneed(fd, 0, 0)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
 class InputBank:
     """One CPU BF16 bank, immutable ordered record boundaries, reusable transfer."""
 
@@ -252,12 +274,22 @@ class ExpertSource:
                     raise ValueError(f"invalid Ergo native expert extent {key}")
                 fd = os.open(checkpoint.snapshot / shard, os.O_RDONLY)
                 self.extents.append((fd, checkpoint.header_offsets[shard] + first, nbytes))
-                self.host.append(torch.empty(shape, dtype=torch.bfloat16, device="cpu",
-                                             pin_memory=self.device.type == "cuda"))
-                self.gpu.append(torch.empty(shape, dtype=torch.bfloat16, device=self.device))
         except BaseException:
             self.close()
             raise
+
+    def _ensure_direct_buffers(self):
+        if not self.host:
+            pin = self.device.type == "cuda"
+            self.host = [
+                torch.empty(shape, dtype=torch.bfloat16, device="cpu", pin_memory=pin)
+                for shape in self.shapes
+            ]
+        if not self.gpu:
+            self.gpu = [
+                torch.empty(shape, dtype=torch.bfloat16, device=self.device)
+                for shape in self.shapes
+            ]
 
     def _pread_pair(self, expert, host_pair):
         if not self.last < expert < recipe.EXPERTS:
@@ -272,6 +304,7 @@ class ExpertSource:
                 if length <= 0:
                     raise OSError("truncated Ergo native expert")
                 read += length
+            _fadvise_dontneed(fd, start, nbytes)
             self.read_bytes += nbytes
         self.last = expert
 
@@ -283,6 +316,7 @@ class ExpertSource:
 
     def __call__(self, expert):
         with self._lock:
+            self._ensure_direct_buffers()
             self._pread_pair(expert, self.host)
             for host, gpu in zip(self.host, self.gpu, strict=True):
                 gpu.copy_(host)
@@ -729,16 +763,7 @@ def async_write_activations(stages, name, produce, count, *,
                 segment_bytes=segment_bytes, segment_batches=segment_batches,
             )
             # Advise the kernel to drop committed segment pages from cgroup cache.
-            stage_dir = stages.directory(name)
-            for fname in sorted({e["filename"] for e in res["entries"]}):
-                try:
-                    fd = os.open(stage_dir / fname, os.O_RDONLY)
-                    try:
-                        _fadvise_dontneed(fd, 0, 0)
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    pass
+            _fadvise_stage_files(stages, name, res)
             result_box.append(res)
         except BaseException as exc:
             writer_error.append(exc)

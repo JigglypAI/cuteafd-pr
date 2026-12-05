@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import ctypes
+import ctypes.util
 from datetime import datetime, timezone
+import faulthandler
 import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import shutil
 import subprocess
@@ -18,7 +22,7 @@ import uuid
 
 import torch
 
-from ergo import forward, recipe, down_qualification
+from ergo import forward, lineage, recipe, down_qualification
 from ergo.experts import fit_experts
 from ergo.dataflow import (
     ExpertSource,
@@ -38,7 +42,6 @@ from ergo.production_core import fit_core
 from ergo.transfer import push_group, receiver_ssh
 from ernie55_flash.identity import SHARED_FILES, check_diagnosis, committed_files, digest, fork_identity, read
 from hy4_flash.run import raw as core_raw
-from hy4_flash.storage import Stages
 from kimi_k3.uniform_k2.storage import atomic_json, sha256_file
 from panel_corpus import load_token_records
 
@@ -50,29 +53,184 @@ NUMERICAL_FILES = [
     "quantization/ergo/" + f + ".py" for f in
     ("recipe", "forward", "preflight", "run", "routing", "experts", "production_core",
      "prepare_corpus", "resplit", "extension", "export", "transfer", "handoff", "publish",
-     "dataflow", "norm_objective", "hessian", "down_qualification")
+     "dataflow", "norm_objective", "hessian", "down_qualification", "lineage")
 ] + ["quantization/" + f for f in (
     "panel_corpus.py", "inkling2/numerical.py", "hy4_flash/run.py", "hy4_flash/gates.py",
     "hy4_flash/storage.py", "ernie55_flash/routing.py", "kimi_k3/uniform_k2/storage.py",
     "kimi_k3/core_k6/storage.py", "hy4_flash/handoff.py", "inkling2/handoff.py",
     "ernie55_flash/identity.py")] + list(SHARED_FILES) + ["quantization/ergo/run-maxq.sh"]
 
+CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC = 0x04
+CUDA_ERROR_SET_ON_ACTIVE_PROCESS_CODES = frozenset((36, 708))
+_WSL2_TOTAL_HEADROOM_BYTES = 6 << 30
+_WSL2_AVAILABLE_HEADROOM_BYTES = 4 << 30
+
 
 def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def _watch_residual_spill(spill, boundary_holder, spill_gate):
-    """Release boundary_gpu and enable W=4 slots only when ResidualSpill succeeds."""
+def _is_wsl2() -> bool:
+    """Return True when running under WSL2 (Microsoft kernel release or /dev/dxg)."""
+    try:
+        if "microsoft" in os.uname().release.lower():
+            return True
+    except (AttributeError, OSError):
+        pass
+    return os.path.exists("/dev/dxg")
+
+
+def _compute_cuda_budget(free: int, total: int, reserved: int, *, wsl2: bool) -> int:
+    """Compute PyTorch caching-allocator budget, preserving WDDM headroom on WSL2."""
+    base = min(total, free + reserved)
+    if not wsl2:
+        return base
+    if total <= 0 or base <= 0:
+        return max(0, base)
+    # Leave ~6 GiB below total and ~4 GiB below free+reserved on large GPUs so
+    # PyTorch's caching allocator reclaims slabs before WDDM hits 0 free VRAM,
+    # clamped proportionally so small test GPUs keep a sane positive fraction.
+    total_headroom = min(_WSL2_TOTAL_HEADROOM_BYTES, total // 8)
+    avail_headroom = min(_WSL2_AVAILABLE_HEADROOM_BYTES, base // 10)
+    return max(1, min(total - total_headroom, base - avail_headroom))
+
+
+def _enable_faulthandler() -> dict:
+    """Enable traceback dumps on fatal signals and SIGUSR1 across all threads."""
+    status = {"enabled": False, "sigusr1_registered": False}
+    try:
+        faulthandler.enable()
+        status["enabled"] = True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    register = getattr(faulthandler, "register", None)
+    if sigusr1 is not None and register is not None:
+        try:
+            register(sigusr1, all_threads=True)
+            status["sigusr1_registered"] = True
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return status
+
+
+def _load_libcudart():
+    """Attempt to load libcudart via ctypes without initializing PyTorch CUDA state."""
+    candidates = []
+    found = ctypes.util.find_library("cudart")
+    if found:
+        candidates.append(found)
+    cuda_home = os.environ.get("CUDA_HOME")
+    if cuda_home:
+        candidates.append(str(Path(cuda_home) / "lib64" / "libcudart.so"))
+    torch_lib = Path(torch.__file__).resolve().parent / "lib"
+    if torch_lib.is_dir():
+        for p in sorted(torch_lib.glob("libcudart*.so*")):
+            candidates.append(str(p))
+    candidates.extend(("libcudart.so", "libcudart.so.13", "libcudart.so.12"))
+    seen = set()
+    for name in candidates:
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        try:
+            lib = ctypes.CDLL(name)
+            if hasattr(lib, "cudaSetDeviceFlags"):
+                return lib, name
+        except OSError:
+            continue
+    return None, None
+
+
+def _configure_wsl2_cuda_blocking_sync(*, wsl2: bool | None = None) -> dict:
+    """Request cudaDeviceScheduleBlockingSync before CUDA init on WSL2 so sync sleeps instead of spinning."""
+    is_wsl = _is_wsl2() if wsl2 is None else bool(wsl2)
+    if not is_wsl:
+        return {"wsl2": False, "status": "skipped_non_wsl2"}
+    lib, lib_name = _load_libcudart()
+    if lib is None:
+        return {"wsl2": True, "status": "libcudart_unavailable"}
+    try:
+        set_flags = lib.cudaSetDeviceFlags
+        set_flags.argtypes = [ctypes.c_uint]
+        set_flags.restype = ctypes.c_int
+        rc = int(set_flags(CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC))
+    except (AttributeError, OSError, ctypes.ArgumentError) as exc:
+        return {"wsl2": True, "status": "error", "library": lib_name, "detail": str(exc)}
+    if rc == 0:
+        return {
+            "wsl2": True,
+            "status": "applied",
+            "library": lib_name,
+            "flags": CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC,
+        }
+    # Clear the thread-local sticky CUDA runtime error slot so subsequent PyTorch calls stay clean.
+    get_last_error = getattr(lib, "cudaGetLastError", None)
+    if get_last_error is not None:
+        try:
+            get_last_error.argtypes = []
+            get_last_error.restype = ctypes.c_int
+            get_last_error()
+        except (OSError, ctypes.ArgumentError):
+            pass
+    if rc in CUDA_ERROR_SET_ON_ACTIVE_PROCESS_CODES:
+        return {"wsl2": True, "status": "already_active", "library": lib_name, "cuda_error": rc}
+    return {"wsl2": True, "status": "error", "library": lib_name, "cuda_error": rc}
+
+
+def _watch_residual_spill(spill, boundary_holder, spill_gate, device=None):
+    """Release boundary_gpu, reclaim cached VRAM, and enable W=4 slots only when ResidualSpill succeeds."""
     try:
         spill.wait()
+        target = device
+        if target is None:
+            if boundary_holder and hasattr(boundary_holder[0], "device"):
+                target = boundary_holder[0].device
+            else:
+                target = getattr(spill, "_device", None)
+        target_device = torch.device(target) if target is not None else None
+        boundary_holder.clear()
+        if target_device is not None and target_device.type == "cuda":
+            torch.cuda.set_device(target_device)
+            torch.cuda.empty_cache()
     except BaseException as exc:
-        # Never enable extra worker slots or drop boundary_holder on spill failure;
+        # Never enable extra worker slots on spill or cache-reclaim failure;
         # propagate the error immediately so fit_experts aborts and layer() cleans up.
         spill_gate.fail(exc)
         return
-    boundary_holder.clear()
     spill_gate.set()
+
+
+def _git_head_or_none(repo: Path) -> str | None:
+    try:
+        head = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return head if lineage.HEX40.fullmatch(head) else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+class _LineageWriter:
+    """Route already-sealed predecessor groups to their immutable writer; seal new work under active identity."""
+
+    def __init__(self, current, predecessors):
+        self.current = current
+        self.predecessors = tuple(predecessors)
+
+    def owner_for(self, label):
+        owners = [w for w in (self.current, *self.predecessors) if label in w.state["groups"]]
+        if len(owners) > 1:
+            raise ValueError(f"duplicate sealed group {label} across lineage writers")
+        return owners[0] if owners else self.current
+
+    def write_experts(self, layer, start, stop, packed_refs):
+        return self.current.write_experts(layer, start, stop, packed_refs)
+
+    def write_block(self, layer, *, k4, k8, k6):
+        return self.current.write_block(layer, k4=k4, k8=k8, k6=k6)
 
 
 def frozen_identity(args):
@@ -110,9 +268,26 @@ def frozen_identity(args):
             or sha256_file(args.snapshot / "config.json") != recipe.CONFIG_SHA256
             or sha256_file(args.snapshot / "model.safetensors.index.json") != recipe.INDEX_SHA256):
         raise ValueError("Ergo source configuration differs from qualification")
-    qualification = down_qualification.validate_receipt(
-        args.down_qualification, args.down_qualification_sha256, bound,
-        norm_eps=read(args.snapshot / "config.json")["rms_norm_eps"])
+    norm_eps = read(args.snapshot / "config.json")["rms_norm_eps"]
+    try:
+        qualification = down_qualification.validate_receipt(
+            args.down_qualification, args.down_qualification_sha256, bound,
+            norm_eps=norm_eps)
+    except ValueError:
+        resume_from = getattr(args, "resume_from_identity", None)
+        if not resume_from and not (args.root / "lineage.json").exists():
+            raise
+        qualification = lineage.validate_orchestration_upgrade_qualification(
+            root=args.root,
+            resume_from_identity=resume_from,
+            receipt_path=args.down_qualification,
+            expected_sha=args.down_qualification_sha256,
+            current_bound=bound,
+            current_code=code,
+            current_fork=fork,
+            current_extension=extension,
+            norm_eps=norm_eps,
+        )
     torch.ops.load_library(str(library))
     return dict(source_repo=recipe.SOURCE_REPO, source_revision=recipe.SOURCE_REVISION,
                 corpus_sha256=CORPUS_SHA, dataset=corpus["dataset"], components=corpus["components"],
@@ -135,31 +310,109 @@ def frozen_identity(args):
 def session(args, identity):
     root = args.root
     root.mkdir(parents=True, exist_ok=True)
+    resume_from = getattr(args, "resume_from_identity", None)
     with (root / "producer.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         frozen = root / "identity.json"
+        attempt = root / "attempt.json"
+        key = digest(identity)
+        new_transition = None
         if frozen.exists():
-            if read(frozen) != identity:
-                raise ValueError("refusing to resume after producer identity changed")
+            run_lineage = lineage.load_lineage(root)
+            active_identity = run_lineage.active_identity if run_lineage is not None else read(frozen)
+            active_key = run_lineage.active_key if run_lineage is not None else digest(active_identity)
+            if resume_from is not None:
+                if (root / "encoding-complete.json").exists():
+                    raise ValueError("this production run has already completed")
+                if not isinstance(resume_from, str) or not lineage.HEX64.fullmatch(resume_from) or resume_from != active_key:
+                    raise ValueError("requested --resume-from-identity differs from the active recorded identity")
+                if key == active_key:
+                    raise ValueError("--resume-from-identity matches the active identity; omit it for same-identity resume")
+                if args.diagnosis is None:
+                    raise ValueError("orchestration upgrade requires --diagnosis explaining the transition")
+                if not attempt.exists():
+                    raise ValueError("orchestration upgrade requires a prior production attempt")
+                prior = read(attempt)
+                if prior.get("identity_sha256") != active_key:
+                    raise ValueError("unrelated production attempt")
+                diag_path = Path(args.diagnosis)
+                diag = read(diag_path)
+                parent_head = diag.get("parent_head")
+                if parent_head is None and run_lineage is not None:
+                    parent_head = run_lineage.transitions[-1].get("child_head")
+                run_lineage = lineage.record_transition(
+                    root,
+                    parent_identity=active_identity,
+                    child_identity=identity,
+                    prior_attempt=prior,
+                    diagnosis_path=diag_path,
+                    diagnosis=diag,
+                    parent_head=parent_head,
+                    child_head=_git_head_or_none(REPO),
+                )
+                if prior["status"] in ("running", "failed"):
+                    atomic_json(root / "failures" / (digest(prior) + ".json"), prior)
+                new_transition = run_lineage.transitions[-1]
+            else:
+                if active_identity != identity:
+                    raise ValueError("refusing to resume after producer identity changed")
+                if (root / "encoding-complete.json").exists():
+                    raise ValueError("this production run has already completed")
+                if attempt.exists():
+                    prior = read(attempt)
+                    prior_key = prior.get("identity_sha256")
+                    if prior_key != key:
+                        # Recover cleanly if a prior orchestration upgrade crashed right after
+                        # committing lineage.json and before updating attempt.json.
+                        last_tr = run_lineage.transitions[-1] if run_lineage is not None else None
+                        if (last_tr is not None
+                                and last_tr["child_identity_sha256"] == key
+                                and prior_key == last_tr["parent_identity_sha256"]
+                                and digest(prior) == last_tr["failure_sha256"]):
+                            if prior["status"] in ("running", "failed"):
+                                atomic_json(root / "failures" / (digest(prior) + ".json"), prior)
+                            new_transition = last_tr
+                        else:
+                            raise ValueError("unrelated production attempt")
+                    elif prior["status"] in ("running", "failed"):
+                        if args.diagnosis is None:
+                            raise ValueError("resume needs the root cause and resolution for this interrupted attempt")
+                        check_diagnosis(prior, read(args.diagnosis), key)
+                        atomic_json(root / "failures" / (digest(prior) + ".json"), prior)
         else:
+            if resume_from is not None:
+                raise ValueError("--resume-from-identity requires an existing production root with identity.json")
             if set(root.iterdir()) != {root / "producer.lock"}:
                 raise ValueError("unidentified state exists under a new production root")
             atomic_json(frozen, identity)
-        if (root / "encoding-complete.json").exists():
-            raise ValueError("this production run has already completed")
-        attempt = root / "attempt.json"
-        key = digest(identity)
-        if attempt.exists():
-            prior = read(attempt)
-            if prior.get("identity_sha256") != key:
-                raise ValueError("unrelated production attempt")
-            if prior["status"] in ("running", "failed"):
-                if args.diagnosis is None:
-                    raise ValueError("resume needs the root cause and resolution for this interrupted attempt")
-                check_diagnosis(prior, read(args.diagnosis), key)
-                atomic_json(root / "failures" / (digest(prior) + ".json"), prior)
+            if (root / "encoding-complete.json").exists():
+                raise ValueError("this production run has already completed")
         current = dict(identity_sha256=key, started_at=now(), id=uuid.uuid4().hex, status="running")
+        if new_transition is not None:
+            current["resume_lineage"] = {
+                "parent_identity_sha256": new_transition["parent_identity_sha256"],
+                "parent_head": new_transition["parent_head"],
+                "child_identity_sha256": new_transition["child_identity_sha256"],
+                "child_head": new_transition["child_head"],
+                "diagnosis_sha256": new_transition["diagnosis_sha256"],
+                "reason": new_transition["reason"],
+            }
         atomic_json(attempt, current)
+        if new_transition is not None:
+            event_row = dict(
+                event="resume_lineage",
+                time=now(),
+                identity_sha256=key,
+                parent_identity_sha256=new_transition["parent_identity_sha256"],
+                parent_head=new_transition["parent_head"],
+                child_identity_sha256=new_transition["child_identity_sha256"],
+                child_head=new_transition["child_head"],
+                diagnosis_sha256=new_transition["diagnosis_sha256"],
+                reason=new_transition["reason"],
+            )
+            with (root / "events.jsonl").open("a") as f:
+                f.write(json.dumps(event_row, sort_keys=True) + "\n")
+            print(json.dumps(event_row, sort_keys=True), flush=True)
         try:
             yield
         except BaseException as exc:
@@ -170,18 +423,36 @@ def session(args, identity):
 
 
 class Wavefront:
-    def __init__(self, args, identity):
+    def __init__(self, args, identity, *, runtime_diagnostics=None):
         self.args = args
         self.identity = identity
         self.key = digest(identity)
+        self.lineage = lineage.load_lineage(args.root)
+        if self.lineage is not None:
+            if self.lineage.active_key != self.key or self.lineage.active_identity != self.identity:
+                raise ValueError("Wavefront producer identity differs from active lineage")
+            self.accepted_identities = self.lineage.accepted_keys
+            predecessor_keys = self.lineage.predecessor_keys
+        else:
+            self.accepted_identities = frozenset((self.key,))
+            predecessor_keys = ()
         # Bound the caching allocator to the physical budget observed after
-        # CUDA context creation, including already reserved process slabs.
+        # CUDA context creation, leaving explicit WDDM headroom on WSL2.
         free, total = torch.cuda.mem_get_info()
-        self.cuda_budget = min(total, free + torch.cuda.memory_reserved())
+        reserved = torch.cuda.memory_reserved()
+        wsl2 = _is_wsl2()
+        self.cuda_budget = _compute_cuda_budget(free, total, reserved, wsl2=wsl2)
         torch.cuda.set_per_process_memory_fraction(self.cuda_budget / total)
-        self.event("device_admission", torch_budget_bytes=self.cuda_budget,
-                   driver_available_bytes=free, driver_total_bytes=total)
-        self.stages = Stages(args.root / "stages", self.key)
+        admission_fields = dict(
+            torch_budget_bytes=self.cuda_budget,
+            driver_available_bytes=free,
+            driver_total_bytes=total,
+            wsl2=wsl2,
+        )
+        if runtime_diagnostics is not None:
+            admission_fields["runtime_hardening"] = runtime_diagnostics
+        self.event("device_admission", **admission_fields)
+        self.stages = lineage.ErgoStages(args.root / "stages", self.key, predecessor_identities=predecessor_keys)
         self.family = forward.load_family(args.reference, args.snapshot, "cuda:0")
         self.source = Source(args.snapshot)
         self.rows = {s: load_token_records(args.corpus, s, full=True) for s in SPLITS}
@@ -271,7 +542,8 @@ class Wavefront:
         self.cleanup(boundary)
 
     def cleanup(self, boundary):
-        if boundary["identity_sha256"] != self.key:
+        accepted = getattr(self, "accepted_identities", frozenset((self.key,)))
+        if boundary["identity_sha256"] not in accepted:
             raise ValueError("frontier does not belong to this run")
         if boundary["retire"]:
             self.stages.retire(*boundary["retire"])
@@ -299,14 +571,53 @@ class Wavefront:
         self.checkpoint("layers", 0, "boundary-000", [])
 
     def writer(self, label):
-        return DirectMCWriter(self.args.root / "writers" / label, self.source, self.identity)
+        writers_root = self.args.root / "writers"
+        primary = writers_root / label
+        run_lineage = getattr(self, "lineage", None)
+        if run_lineage is None:
+            return DirectMCWriter(primary, self.source, self.identity)
+        existing_dirs = lineage.block_writer_dirs(writers_root, label, allow_lineage=True)
+        if not existing_dirs:
+            return DirectMCWriter(primary, self.source, self.identity)
+        current_wid = lineage.writer_identity(self.identity)
+        if len(existing_dirs) == 1:
+            primary_state = read(existing_dirs[0] / "direct-write-state.json")
+            if primary_state.get("identity") == current_wid:
+                return DirectMCWriter(primary, self.source, self.identity)
+        wid_to_identity = {
+            digest(lineage.writer_identity(ident)): ident
+            for ident in run_lineage.identities.values()
+        }
+        predecessors = []
+        current_writer = None
+        for path in existing_dirs:
+            state = read(path / "direct-write-state.json")
+            wid = state.get("identity")
+            wkey = digest(wid) if isinstance(wid, dict) else None
+            if wkey not in wid_to_identity:
+                raise ValueError(f"existing writer {path.name} belongs to an unattested producer identity")
+            opened = DirectMCWriter(path, self.source, wid_to_identity[wkey])
+            if wid == current_wid:
+                if current_writer is not None:
+                    raise ValueError(f"duplicate active lineage writer for {label}")
+                current_writer = opened
+            else:
+                predecessors.append(opened)
+        if current_writer is None:
+            current_path = writers_root / f"{label}.lineage-{self.key[:12]}"
+            current_writer = DirectMCWriter(current_path, self.source, self.identity)
+        return _LineageWriter(current_writer, predecessors)
 
     def send(self, writer, label, build):
         # A remotely sealed group can have no local payload after a prior crash.
         # The durable transfer protocol verifies its exact receipt before retiring files.
-        if label not in writer.state["groups"] or not writer.state["groups"][label].get("complete"):
+        target = writer.owner_for(label) if isinstance(writer, _LineageWriter) else writer
+        if isinstance(writer, _LineageWriter) and target is not writer.current:
+            if not target.state["groups"][label].get("complete"):
+                raise ValueError(f"predecessor writer contains incomplete group {label}")
+        elif label not in target.state["groups"] or not target.state["groups"][label].get("complete"):
             build()
-        push_group(writer, label, remote_root=self.args.remote_root, remote_checkout=self.args.remote_checkout)
+        push_group(target, label, remote_root=self.args.remote_root, remote_checkout=self.args.remote_checkout)
 
     def _prepare_layer_gpu_boundary(self, index, label, previous, module, fit):
         """Eliminate intra-layer o-input/residual disk thrash via GPU-resident boundary reuse."""
@@ -642,7 +953,7 @@ class Wavefront:
                     spill_gate = SpillGate()
                     spill_watcher = threading.Thread(
                         target=_watch_residual_spill,
-                        args=(spill, boundary_holder, spill_gate),
+                        args=(spill, boundary_holder, spill_gate, self.family.device),
                         name="ergo-spill-watch",
                         daemon=True,
                     )
@@ -757,8 +1068,9 @@ class Wavefront:
             self.allocator("layer-retired", release=True, layer=index)
         point = read(self.frontier)
         if self.args.qualify_first_two_layers:
+            accepted = getattr(self, "accepted_identities", frozenset((self.key,)))
             if (point["phase"] != "layers" or point["next_layer"] != 2 or point["stage"] != "boundary-002"
-                    or point["retire"] or point["identity_sha256"] != self.key):
+                    or point["retire"] or point["identity_sha256"] not in accepted):
                 raise ValueError("two-layer qualification lacks its durable causal boundary")
             atomic_json(self.args.root / "initial-layers-complete.json", dict(
                 frontier=point, completed_at=now(), measured_operations=528,
@@ -789,11 +1101,17 @@ def main():
     parser.add_argument("--qualify-first-two-layers", action="store_true",
                         help="Seal the first dense and routed layers, retaining the resumable production frontier")
     parser.add_argument("--diagnosis", type=Path)
+    parser.add_argument("--resume-from-identity", default=None,
+                        help="Explicit parent identity_sha256 for an audited orchestration-upgrade continuation (requires --diagnosis)")
     args = parser.parse_args()
+    runtime_diagnostics = {
+        "faulthandler": _enable_faulthandler(),
+        "cuda_blocking_sync": _configure_wsl2_cuda_blocking_sync(),
+    }
     subprocess.run(receiver_ssh(args.remote_checkout, ['true']), check=True)
     identity = frozen_identity(args)
     with session(args, identity):
-        runner = Wavefront(args, identity)
+        runner = Wavefront(args, identity, runtime_diagnostics=runtime_diagnostics)
         try:
             runner.run()
         except Exception:

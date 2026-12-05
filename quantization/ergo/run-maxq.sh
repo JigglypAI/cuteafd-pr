@@ -4,11 +4,12 @@ if [[ $(hostname -s) != maxq ]]; then exit 2; fi
 root=/home/tj/Developer/cuteafd/peerswarm.state/caches/ergo-mc-192
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 snapshot=/mnt/sparknest/hf-home/hub/models--Amazon-FMR--Ergo-bf16/snapshots/f47e685ec4b5095a0880e05cc514a4026859f9ed
-export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
+export CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONFAULTHANDLER=1
 export CUDA_HOME=/usr/local/cuda-13.4 TORCH_CUDA_ARCH_LIST=12.0
-export PYTORCH_ALLOC_CONF=expandable_segments:True PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export PYTORCH_ALLOC_CONF=expandable_segments:False,garbage_collection_threshold:0.88,max_split_size_mb:512
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False,garbage_collection_threshold:0.88,max_split_size_mb:512
 export NVIDIA_TF32_OVERRIDE=0 TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0
-export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 MAX_JOBS=4
+export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MAX_JOBS=4
 export PATH="$root/venv/bin:$CUDA_HOME/bin:$PATH"
 export PYTHONPATH="$root/vendor/site:$repo/quantization"
 unit=$(basename "$(cut -d: -f3- /proc/self/cgroup | head -1)")

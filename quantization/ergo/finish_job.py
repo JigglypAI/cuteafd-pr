@@ -18,7 +18,7 @@ import time
 
 from inkling2.publish import manifest_digest
 from kimi_k3.uniform_k2.storage import atomic_json, canonical, sha256_file
-from . import provenance, recipe, transfer
+from . import lineage, provenance, recipe, transfer
 from .finish import ADOPTION_ROOT, add_paths, finish, load, validate_completion
 from .handoff import handoff, layout, retire
 
@@ -70,16 +70,18 @@ def wait(root, unit):
             print(json.dumps(progress(root, unit)), flush=True)
             last_notice = now
         time.sleep(60)
-    identity = load(root / 'identity.json')
+    identity, active_key, _ = lineage.active_identity_for_root(root)
     validate_completion(root, identity)
     attempt = load(root / 'attempt.json')
-    if attempt.get('status') != 'closed' or attempt.get('identity_sha256') != transfer.digest(identity):
+    if attempt.get('status') != 'closed' or attempt.get('identity_sha256') != active_key:
         raise ValueError('numerical producer has not closed this attempt')
 
 
-def retire_received(checkout, root, published, placed):
+def retire_received(checkout, root, published, placed, *, lineage_identities=None):
     # Only the verified public OIDs, sizes and placement receipt leave MaxQ.
     trimmed = {k: published[k] for k in ('schema', 'status', 'identity', 'repo_id', 'revision', 'manifest_sha256')}
+    if lineage_identities is not None:
+        trimmed['lineage_identities'] = lineage_identities
     trimmed['files'] = {n: {k: r[k] for k in ('sha256', 'bytes', 'hub_oid')} for n, r in published['files'].items()}
     ssh_command = ['env', 'PYTHONPATH=' + str(checkout / 'quantization'), 'python3', '-m',
                    'ergo.finish_job', 'retire-received', str(root)]
@@ -149,9 +151,10 @@ def lifecycle(args):
         completed = receipts / 'numerical-complete.json'
         if not completed.exists():
             finish(root, args.snapshot, args.remote_checkout, args.remote_root, host, args.adoption_root)
+        _, active_key, run_lineage = lineage.active_identity_for_root(root)
         proof = load(completed)
         if (proof.get('status') != 'passed' or proof['repository'] != recipe.TARGET_REPO or proof['output'] != str(output)
-                or proof != load(publication / 'numerical-complete.json') or proof['source_identity_sha256'] != transfer.digest(load(root / 'identity.json'))
+                or proof != load(publication / 'numerical-complete.json') or proof['source_identity_sha256'] != active_key
                 or proof['plain_loader']['status'] != 'passed' or proof['encode_operations'] != 32770
                 or (output.exists() and proof['validation_sha256'] != sha256_file(output / 'package-validation.json'))):
             raise ValueError('numerical completion or validated package differs')
@@ -169,7 +172,11 @@ def lifecycle(args):
         placement = layout(host)
         placed = handoff(publication, output, stage, layout=placement)
         atomic_json(receipts / 'handoff-complete.json', placed)
-        retire_received(args.remote_checkout, args.remote_root, published, placed)
+        if run_lineage is not None:
+            retire_received(args.remote_checkout, args.remote_root, published, placed,
+                            lineage_identities=run_lineage.writer_identity_list)
+        else:
+            retire_received(args.remote_checkout, args.remote_root, published, placed)
         local = retire(publication, output, layout=placement)
         atomic_json(receipts / 'handoff-cleanup-complete.json', local)
         identity = {k: published[k] for k in ('repo_id', 'revision', 'manifest_sha256')}

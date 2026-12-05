@@ -86,9 +86,33 @@ def source_oid(snapshot, filename):
     return match[1]
 
 
-def manifest_for(writer, label):
+def _group_producer_identity(writer, label, allowed_identities=None):
+    if allowed_identities is None:
+        return writer.identity
+    allowed_by_digest = {digest(ident): ident for ident in allowed_identities}
     group = writer.state['groups'][label]
-    manifest = dict(schema='cuteafd-ergo-sealed-group-v1', identity=writer.identity, label=label,
+    shards = group.get('shards') or []
+    if not shards:
+        raise ValueError('incomplete group has no shards')
+    producers = []
+    for shard in shards:
+        prod = shard.get('receipt', {}).get('identity', {}).get('producer')
+        if not isinstance(prod, dict):
+            raise ValueError('sealed shard missing producer identity')
+        producers.append(prod)
+    first = producers[0]
+    if any(p != first for p in producers):
+        raise ValueError('shards within a single group have mixed producer identities')
+    key = digest(first)
+    if key not in allowed_by_digest or allowed_by_digest[key] != first:
+        raise ValueError('sealed group belongs to an unattested producer identity')
+    return first
+
+
+def manifest_for(writer, label, *, identity=None):
+    group = writer.state['groups'][label]
+    producer = writer.identity if identity is None else identity
+    manifest = dict(schema='cuteafd-ergo-sealed-group-v1', identity=producer, label=label,
                     group=group, source_oids={})
     validate_manifest(manifest)
     for shard in group['shards']:
@@ -308,18 +332,21 @@ def remember(writer, manifest):
         atomic_json(path, manifest)
 
 
-def producer_manifest(writer, label, remote_checkout, remote_root):
-    current = manifest_for(writer, label)
+def producer_manifest(writer, label, remote_checkout, remote_root, *, allowed_identities=None):
+    producer = _group_producer_identity(writer, label, allowed_identities)
+    current = manifest_for(writer, label, identity=producer)
     path = writer.output / '.transfer-manifests' / (label + '.json')
     if path.exists():
         original = json.loads(regular(path).read_bytes())
     else:
-        directory = Path(remote_root) / digest(writer.identity) / label
+        directory = Path(remote_root) / digest(producer) / label
         with remote('inspect', remote_checkout, directory) as (_, reply):
             original = read(reply)
         if original is None:
             return current  # First push. Pin this manifest once raptor acknowledges it.
     validate_manifest(original)
+    if original['identity'] != producer:
+        raise ValueError('recorded producer seal identity differs from group producer')
     if original != current:
         expected = deepcopy(original)
         for shard, local in zip(expected['group']['shards'], current['group']['shards'], strict=True):
@@ -388,37 +415,43 @@ def rebound(writer, manifest, shard, destination):
     return local_receipt(writer, manifest, shard, file_identity(destination))
 
 
-def assemble(writer, remote_root):
+def assemble(writer, remote_root, *, allowed_identities=None):
     """On raptor, link verified groups into a fresh writer on the staging filesystem."""
-    run = private(private(remote_root) / digest(writer.identity))
-    for directory in sorted(run.iterdir()):
-        if not re.fullmatch(LABEL, directory.name):
-            continue
-        manifest = json.loads(regular(directory / 'group.json').read_bytes())
-        validate_manifest(manifest)
-        if manifest['identity'] != writer.identity or manifest['label'] != directory.name:
-            raise ValueError('received group belongs to another producer')
-        verified(directory, manifest)
-        remember(writer, manifest)
-        group = deepcopy(manifest['group'])
-        for shard in group['shards']:
-            name = shard['filename']
-            source, target = regular(directory / name), writer.output / name
-            if target.exists():
-                if not regular(target).samefile(source):
-                    raise ValueError('unowned assembled output exists')
-            else:
-                os.link(source, target)
-            shard['receipt'] = rebound(writer, manifest, shard, target)
-            atomic_json(str(target) + '.receipt.json', shard['receipt'])
-        old = writer.state['groups'].get(directory.name)
-        if old is not None and old != group:
-            raise ValueError('existing assembled writer group differs')
-        writer.state['groups'][directory.name] = group
+    identities = [writer.identity] if allowed_identities is None else list(allowed_identities)
+    seen_labels = set()
+    for ident in identities:
+        run = private(private(remote_root) / digest(ident))
+        for directory in sorted(run.iterdir()):
+            if not re.fullmatch(LABEL, directory.name):
+                continue
+            if directory.name in seen_labels:
+                raise ValueError('duplicate group label across lineage transfer directories')
+            manifest = json.loads(regular(directory / 'group.json').read_bytes())
+            validate_manifest(manifest)
+            if manifest['identity'] != ident or manifest['label'] != directory.name:
+                raise ValueError('received group belongs to another producer')
+            seen_labels.add(directory.name)
+            verified(directory, manifest)
+            remember(writer, manifest)
+            group = deepcopy(manifest['group'])
+            for shard in group['shards']:
+                name = shard['filename']
+                source, target = regular(directory / name), writer.output / name
+                if target.exists():
+                    if not regular(target).samefile(source):
+                        raise ValueError('unowned assembled output exists')
+                else:
+                    os.link(source, target)
+                shard['receipt'] = rebound(writer, manifest, shard, target)
+                atomic_json(str(target) + '.receipt.json', shard['receipt'])
+            old = writer.state['groups'].get(directory.name)
+            if old is not None and old != group:
+                raise ValueError('existing assembled writer group differs')
+            writer.state['groups'][directory.name] = group
     atomic_json(writer.state_path, writer.state)
 
 
-def _restore_groups(writer, *, remote_checkout, remote_root):
+def _restore_groups(writer, *, remote_checkout, remote_root, allowed_identities=None):
     groups = writer.state['groups']
     missing = 0
     for group in groups.values():
@@ -432,7 +465,8 @@ def _restore_groups(writer, *, remote_checkout, remote_root):
     if shutil.disk_usage(writer.output).free < missing:
         raise ValueError('insufficient capacity to restore the complete package')
     for label in sorted(groups):
-        manifest = producer_manifest(writer, label, remote_checkout, remote_root)
+        manifest = producer_manifest(writer, label, remote_checkout, remote_root,
+                                     allowed_identities=allowed_identities)
         group = manifest['group']
         updated = deepcopy(group)
         absent = {}
@@ -448,7 +482,7 @@ def _restore_groups(writer, *, remote_checkout, remote_root):
         if absent:
             with remote('fetch', remote_checkout, remote_root) as (stream, reply):
                 seal = digest(manifest)
-                send(stream, dict(run=digest(writer.identity), label=label, seal=seal, files=list(absent)))
+                send(stream, dict(run=digest(manifest['identity']), label=label, seal=seal, files=list(absent)))
                 stream.close()
                 if read(reply) != {'seal': seal}:
                     raise ValueError('remote restore seal differs')
@@ -469,11 +503,12 @@ def _restore_groups(writer, *, remote_checkout, remote_root):
     atomic_json(writer.state_path, writer.state)
 
 
-def restore_groups(writer, *, remote_checkout, remote_root):
+def restore_groups(writer, *, remote_checkout, remote_root, allowed_identities=None):
     """On MaxQ, recover retired shards after freeing activation banks, before finalization."""
     with (writer.output / '.restore.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _restore_groups(writer, remote_checkout=remote_checkout, remote_root=remote_root)
+        _restore_groups(writer, remote_checkout=remote_checkout, remote_root=remote_root,
+                        allowed_identities=allowed_identities)
 
 
 def clean_groups(root, publication, handoff):
@@ -486,44 +521,65 @@ def clean_groups(root, publication, handoff):
             or handoff.get('schema') != 'cuteafd-ergo-handoff-complete-v2' or handoff.get('status') != 'passed'
             or handoff.get('identity') != identity or handoff.get('one_fabric_copy_per_file') is not True):
         raise ValueError('matching Ergo publication and verified placement required for scratch retirement')
-    run = private(private(root) / digest(publication['identity']))
-    directories = sorted(d for d in run.iterdir() if re.fullmatch(LABEL, d.name))
+    lineage_identities = publication.get('lineage_identities')
+    if lineage_identities is None:
+        identities = [publication['identity']]
+    else:
+        if (not isinstance(lineage_identities, list) or not lineage_identities
+                or any(not isinstance(item, dict) for item in lineage_identities)
+                or publication['identity'] not in lineage_identities
+                or len({digest(item) for item in lineage_identities}) != len(lineage_identities)):
+            raise ValueError('invalid lineage identities for transfer retirement')
+        identities = lineage_identities
     weights = {n: r for n, r in publication['files'].items() if n.endswith('.safetensors')}
     seen = set()
-    pending = []
-    for directory in directories:
-        manifest = json.loads(regular(directory / 'group.json').read_bytes())
-        validate_manifest(manifest)
-        if manifest['identity'] != publication['identity'] or manifest['label'] != directory.name:
-            raise ValueError('unowned group in transfer staging')
-        ack = json.loads(regular(directory / 'ack.json').read_bytes())
-        if ack['manifest'] != digest(manifest):
-            raise ValueError('transfer receipt differs')
-        for shard in manifest['group']['shards']:
-            name, receipt = shard['filename'], shard['receipt']
-            row = weights.get(name)
-            if (row is None or name in seen or row['hub_oid'] != receipt['sha256'] or row['sha256'] != receipt['sha256']
-                    or row['bytes'] != receipt['file_identity']['bytes']):
-                raise ValueError('transfer payload differs from published weight')
-            seen.add(name)
-            pending.append((directory / name, ack['files'][name]))
+    seen_labels = set()
+    runs = []
+    all_directories = []
+    for prod_identity in identities:
+        run = private(private(root) / digest(prod_identity))
+        directories = sorted(d for d in run.iterdir() if re.fullmatch(LABEL, d.name))
+        pending = []
+        for directory in directories:
+            if directory.name in seen_labels:
+                raise ValueError('duplicate group in lineage transfer staging')
+            manifest = json.loads(regular(directory / 'group.json').read_bytes())
+            validate_manifest(manifest)
+            if manifest['identity'] != prod_identity or manifest['label'] != directory.name:
+                raise ValueError('unowned group in transfer staging')
+            ack = json.loads(regular(directory / 'ack.json').read_bytes())
+            if ack['manifest'] != digest(manifest):
+                raise ValueError('transfer receipt differs')
+            seen_labels.add(directory.name)
+            for shard in manifest['group']['shards']:
+                name, receipt = shard['filename'], shard['receipt']
+                row = weights.get(name)
+                if (row is None or name in seen or row['hub_oid'] != receipt['sha256'] or row['sha256'] != receipt['sha256']
+                        or row['bytes'] != receipt['file_identity']['bytes']):
+                    raise ValueError('transfer payload differs from published weight')
+                seen.add(name)
+                pending.append((directory / name, ack['files'][name]))
+        runs.append((run, pending))
+        all_directories.extend(directories)
     if not seen or seen != weights.keys():
         raise ValueError('staged and published weight inventories differ')
-    marker = run / 'retirement.json'
-    if marker.exists():
-        if json.loads(regular(marker).read_bytes()) != identity:
-            raise ValueError('retirement belongs to another publication')
-    else:
+    for run, pending in runs:
+        marker = run / 'retirement.json'
+        if marker.exists():
+            if json.loads(regular(marker).read_bytes()) != identity:
+                raise ValueError('retirement belongs to another publication')
+        else:
+            for path, expected in pending:
+                if file_identity(regular(path)) != expected:
+                    raise ValueError('staged payload changed before retirement')
+            atomic_json(marker, identity)
+    for _, pending in runs:
         for path, expected in pending:
-            if file_identity(regular(path)) != expected:
-                raise ValueError('staged payload changed before retirement')
-        atomic_json(marker, identity)
-    for path, expected in pending:
-        if path.exists():
-            if file_identity(regular(path)) != expected:
-                raise ValueError('refusing to retire replaced payload')
-            path.unlink()
-    for directory in directories:
+            if path.exists():
+                if file_identity(regular(path)) != expected:
+                    raise ValueError('refusing to retire replaced payload')
+                path.unlink()
+    for directory in all_directories:
         fsync_directory(directory)
     return identity
 

@@ -11,7 +11,7 @@ import torch
 from ernie55_flash.routing import recovered_covariance
 from hy4_flash.storage import HostExpertStaging
 from inkling2 import numerical
-from .dataflow import ExpertPrefetcher, ExpertSource, SpillGate
+from .dataflow import ExpertPrefetcher, ExpertSource, SpillGate, _fadvise_stage_files
 from .hessian import DEFAULT_BLOCK_ROWS, FastHessianAccumulator
 from .production_core import _warmup_exl3_caches, is_slot_done, run_on_slot, slot_error, wait_slot
 from .routing import collect_routes
@@ -209,7 +209,7 @@ class ExpertFit:
             end = len(self.held.latent)
             rows = torch.arange(max(0, end - 128), end)
         dev = native[0].device
-        gamma_dev = gamma.to(dev, non_blocking=dev.type == "cuda") if natural else None
+        gamma_dev = gamma.to(dev, non_blocking=dev.type == "cuda" and gamma.is_pinned()) if natural else None
         buf.energy.zero_()
         offset = 0
         for chunk in held_bank.select(rows)(len(rows)):
@@ -254,7 +254,7 @@ class ExpertFit:
         offset = 0
         if len(rows):
             dev = native_down.device
-            gamma_dev = gamma.to(dev, non_blocking=dev.type == "cuda")
+            gamma_dev = gamma.to(dev, non_blocking=dev.type == "cuda" and gamma.is_pinned())
             for chunk in chunks(len(rows)):
                 n = len(chunk)
                 x = buf.inputs[:n].copy_(chunk)
@@ -380,7 +380,10 @@ class GroupCommitter:
                     stage, records, metadata,
                     segment_batches=GROUP_SIZE, segment_bytes=256 << 20,
                 )
-                _validate_and_deliver_group(self._stages, stage, self._layer_id, start, stop, manifest, self._on_group)
+                try:
+                    _validate_and_deliver_group(self._stages, stage, self._layer_id, start, stop, manifest, self._on_group)
+                finally:
+                    _fadvise_stage_files(self._stages, stage, manifest)
         except BaseException as exc:
             self._error = exc
             self._failed.set()
@@ -733,7 +736,10 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
                     stage, group_records, metadata,
                     segment_batches=GROUP_SIZE, segment_bytes=256 << 20,
                 )
-                _validate_and_deliver_group(stages, stage, layer_id, start, stop, manifest, on_group)
+                try:
+                    _validate_and_deliver_group(stages, stage, layer_id, start, stop, manifest, on_group)
+                finally:
+                    _fadvise_stage_files(stages, stage, manifest)
         _spill_gate_check_error(spill_gate)
     except BaseException:
         stop_all.set()
@@ -810,7 +816,10 @@ def fit_experts(layer_id, mlp, row_stream, token_counts, stages, on_group, *, ex
 
                 manifest = stages.write_batches(stage, records(), metadata,
                                                 segment_batches=GROUP_SIZE, segment_bytes=256 << 20)
-                _validate_and_deliver_group(stages, stage, layer_id, start, stop, manifest, on_group)
+                try:
+                    _validate_and_deliver_group(stages, stage, layer_id, start, stop, manifest, on_group)
+                finally:
+                    _fadvise_stage_files(stages, stage, manifest)
                 completed.append(stage)
         else:
             _run_uncommitted_span(
