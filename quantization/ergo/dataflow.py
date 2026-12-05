@@ -8,13 +8,28 @@ No unsummed output is written to disk.
 """
 from __future__ import annotations
 
+import importlib
 import math
 import os
-import importlib
+from pathlib import Path
+import queue
+import threading
 
 import torch
 
 from . import recipe
+
+
+def _fadvise_dontneed(fd: int, offset: int = 0, length: int = 0) -> None:
+    """Advise the kernel to drop streamed scratch pages to protect cgroup caps."""
+    fadvise = getattr(os, "posix_fadvise", None)
+    flag = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or flag is None:
+        return
+    try:
+        fadvise(fd, offset, length, flag)
+    except OSError:
+        pass
 
 
 class InputBank:
@@ -111,10 +126,12 @@ class ExpertSource:
         self.extents = []
         self.host = []
         self.gpu = []
+        self.shapes = ((recipe.HIDDEN, 4096), (4096, recipe.HIDDEN))
         self.read_bytes = 0
         self.last = -1
+        self._lock = threading.Lock()
         try:
-            for leaf, shape in (("up_proj", (recipe.HIDDEN, 4096)), ("down_proj", (4096, recipe.HIDDEN))):
+            for leaf, shape in (("up_proj", self.shapes[0]), ("down_proj", self.shapes[1])):
                 key = f"layers.{index}.feed_forward.{leaf}"
                 desc = checkpoint.descriptor(key)
                 shard = checkpoint.index[key]
@@ -132,10 +149,10 @@ class ExpertSource:
             self.close()
             raise
 
-    def __call__(self, expert):
+    def _pread_pair(self, expert, host_pair):
         if not self.last < expert < recipe.EXPERTS:
             raise ValueError("native experts must be read once, in ascending order")
-        for (fd, base, nbytes), host, gpu in zip(self.extents, self.host, self.gpu, strict=True):
+        for (fd, base, nbytes), host in zip(self.extents, host_pair, strict=True):
             buffer = memoryview(host.view(torch.uint8).numpy()).cast("B")
             start = base + expert * nbytes
             read = 0
@@ -145,9 +162,20 @@ class ExpertSource:
                 if length <= 0:
                     raise OSError("truncated Ergo native expert")
                 read += length
-            gpu.copy_(host)
             self.read_bytes += nbytes
         self.last = expert
+
+    def read_host(self, expert, host_pair):
+        """Read one native expert pair into caller-owned host tensors in ascending order."""
+        with self._lock:
+            self._pread_pair(expert, host_pair)
+        return host_pair
+
+    def __call__(self, expert):
+        with self._lock:
+            self._pread_pair(expert, self.host)
+            for host, gpu in zip(self.host, self.gpu, strict=True):
+                gpu.copy_(host)
         return tuple(self.gpu)
 
     def close(self):
@@ -162,6 +190,519 @@ class ExpertSource:
 
     def __exit__(self, *_):
         self.close()
+
+
+class ExpertPrefetcher:
+    """Read native experts sequentially on a background thread into reusable pinned slots."""
+
+    def __init__(self, source, expert_ids, *, slots=5):
+        self.source = source
+        self.expert_ids = list(expert_ids)
+        self.device = torch.device(source.device)
+        pin = self.device.type == "cuda"
+        self._slots = max(1, min(int(slots), max(1, len(self.expert_ids))))
+        self._free = queue.Queue()
+        self._ready = queue.Queue()
+        self._stop = threading.Event()
+        self._error = None
+        for _ in range(self._slots):
+            pair = tuple(
+                torch.empty(shape, dtype=torch.bfloat16, device="cpu", pin_memory=pin)
+                for shape in source.shapes
+            )
+            self._free.put((pair, None))
+        self._thread = threading.Thread(target=self._run, name="ergo-expert-prefetch", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            for expert in self.expert_ids:
+                while not self._stop.is_set():
+                    try:
+                        host_pair, event = self._free.get(timeout=0.05)
+                        break
+                    except queue.Empty:
+                        continue
+                else:
+                    return
+                if event is not None:
+                    event.synchronize()
+                if self._stop.is_set():
+                    return
+                self.source.read_host(expert, host_pair)
+                self._ready.put((expert, host_pair))
+        except BaseException as exc:
+            self._error = exc
+            self._ready.put(exc)
+        finally:
+            self._ready.put(None)
+
+    def next_expert(self):
+        """Return (expert, host_pair) or None when exhausted; re-raises reader errors."""
+        item = self._ready.get()
+        if item is None:
+            self._ready.put(None)
+            return None
+        if isinstance(item, BaseException):
+            self._ready.put(item)
+            raise item
+        return item
+
+    def release(self, host_pair, event=None):
+        """Return host_pair to the free pool once H2D copy event completes."""
+        self._free.put((host_pair, event))
+
+    def close(self):
+        self._stop.set()
+        self._thread.join()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class ResidualSpill:
+    """Async GPU-to-raw-disk spill and prefetched reader for intra-layer FP32 residuals.
+
+    Eliminates per-256MB fsync stalls, safetensors re-encoding, and page-cache
+    bloat for transient within-layer residuals while preserving exact FP32 bits.
+    Layer-boundary crash recovery still rests on atomic StageStore boundaries.
+    """
+
+    def __init__(self, directory, tensor, offsets_by_split, *, chunk_rows=2048):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path = self.directory / "residual.raw"
+        self.width = tensor.shape[1]
+        self.total_rows = tensor.shape[0]
+        self.dtype = tensor.dtype
+        self.element_size = tensor.element_size()
+        self.offsets_by_split = {s: list(off) for s, off in offsets_by_split.items()}
+        self._device = tensor.device
+        self._tensor = tensor
+        self._chunk_rows = int(chunk_rows)
+        self._done = threading.Event()
+        self._error = None
+        self._ready_event = (
+            torch.cuda.Event() if self._device.type == "cuda" else None
+        )
+        if self._ready_event is not None:
+            self._ready_event.record(torch.cuda.current_stream(self._device))
+        self._thread = threading.Thread(target=self._write, name="ergo-residual-spill", daemon=True)
+        self._thread.start()
+
+    def _write(self):
+        fd = None
+        try:
+            is_cuda = self._device.type == "cuda"
+            if is_cuda:
+                torch.cuda.set_device(self._device)
+                copy_stream = torch.cuda.Stream(device=self._device)
+                copy_stream.wait_event(self._ready_event)
+            else:
+                copy_stream = None
+            host_bufs = [
+                torch.empty((self._chunk_rows, self.width), dtype=self.dtype,
+                            device="cpu", pin_memory=is_cuda)
+                for _ in range(2)
+            ]
+            events = [torch.cuda.Event() if is_cuda else None for _ in range(2)]
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            written = 0
+            advised = 0
+            advise_stride = 256 << 20
+            pending = None
+
+            def write_buf(buf, rows):
+                nonlocal written, advised
+                nbytes = rows * self.width * self.element_size
+                view = memoryview(buf[:rows].view(torch.uint8).numpy()).cast("B")
+                pos = 0
+                while pos < nbytes:
+                    n = os.write(fd, view[pos:pos + min(16 << 20, nbytes - pos)])
+                    if n <= 0:
+                        raise OSError("short write in Ergo residual spill")
+                    pos += n
+                written += nbytes
+                if written - advised >= advise_stride:
+                    _fadvise_dontneed(fd, advised, written - advised)
+                    advised = written
+
+            slot = 0
+            for start in range(0, self.total_rows, self._chunk_rows):
+                stop = min(start + self._chunk_rows, self.total_rows)
+                rows = stop - start
+                if is_cuda:
+                    with torch.cuda.stream(copy_stream):
+                        host_bufs[slot][:rows].copy_(self._tensor[start:stop], non_blocking=True)
+                        events[slot].record(copy_stream)
+                else:
+                    host_bufs[slot][:rows].copy_(self._tensor[start:stop])
+                if pending is not None:
+                    prev_slot, prev_rows = pending
+                    if is_cuda:
+                        events[prev_slot].synchronize()
+                    write_buf(host_bufs[prev_slot], prev_rows)
+                pending = (slot, rows)
+                slot ^= 1
+            if pending is not None:
+                prev_slot, prev_rows = pending
+                if is_cuda:
+                    events[prev_slot].synchronize()
+                write_buf(host_bufs[prev_slot], prev_rows)
+            if written > advised:
+                _fadvise_dontneed(fd, advised, written - advised)
+            expected = self.total_rows * self.width * self.element_size
+            if written != expected:
+                raise OSError(f"incomplete Ergo residual spill: {written} != {expected}")
+        except BaseException as exc:
+            self._error = exc
+        finally:
+            if fd is not None:
+                os.close(fd)
+            # Drop GPU tensor reference as soon as spill finishes so caller can release VRAM.
+            self._tensor = None
+            self._done.set()
+
+    def is_done(self) -> bool:
+        return self._done.is_set()
+
+    def wait(self) -> None:
+        self._done.wait()
+        if self._error is not None:
+            raise self._error
+
+    def records(self, split: str, device, *, start: int = 0):
+        """Stream FP32 [1, L, HIDDEN] records for split with background pinned prefetch."""
+        self.wait()
+        dev = torch.device(device)
+        is_cuda = dev.type == "cuda"
+        offsets = self.offsets_by_split[split]
+        count = len(offsets) - 1
+        if start >= count:
+            return
+        max_rows = max(offsets[i + 1] - offsets[i] for i in range(start, count))
+        row_bytes = self.width * self.element_size
+        free_q = queue.Queue()
+        ready_q = queue.Queue()
+        stop = threading.Event()
+        for _ in range(2):
+            buf = torch.empty((max_rows, self.width), dtype=self.dtype, device="cpu", pin_memory=is_cuda)
+            free_q.put((buf, None))
+
+        def reader():
+            fd = None
+            try:
+                fd = os.open(self.path, os.O_RDONLY)
+                advised = offsets[start] * row_bytes
+                advise_stride = 256 << 20
+                for ordinal in range(start, count):
+                    while not stop.is_set():
+                        try:
+                            buf, event = free_q.get(timeout=0.05)
+                            break
+                        except queue.Empty:
+                            continue
+                    else:
+                        return
+                    if event is not None:
+                        event.synchronize()
+                    if stop.is_set():
+                        return
+                    lo, hi = offsets[ordinal], offsets[ordinal + 1]
+                    rows = hi - lo
+                    nbytes = rows * row_bytes
+                    file_pos = lo * row_bytes
+                    view = memoryview(buf[:rows].view(torch.uint8).numpy()).cast("B")
+                    got = 0
+                    while got < nbytes:
+                        end = min(got + (16 << 20), nbytes)
+                        n = os.preadv(fd, [view[got:end]], file_pos + got)
+                        if n <= 0:
+                            raise OSError("truncated Ergo residual spill read")
+                        got += n
+                    end_pos = file_pos + nbytes
+                    if end_pos - advised >= advise_stride:
+                        _fadvise_dontneed(fd, advised, end_pos - advised)
+                        advised = end_pos
+                    ready_q.put((ordinal, rows, buf))
+            except BaseException as exc:
+                ready_q.put(exc)
+            finally:
+                if fd is not None:
+                    _fadvise_dontneed(fd, 0, 0)
+                    os.close(fd)
+                ready_q.put(None)
+
+        thread = threading.Thread(target=reader, name="ergo-residual-read", daemon=True)
+        thread.start()
+        copy_stream = torch.cuda.Stream(device=dev) if is_cuda else None
+        gpu_bufs = (
+            [torch.empty((max_rows, self.width), dtype=self.dtype, device=dev) for _ in range(2)]
+            if is_cuda else None
+        )
+        gslot = 0
+        try:
+            while True:
+                item = ready_q.get()
+                if item is None:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                ordinal, rows, host_buf = item
+                if is_cuda:
+                    target = gpu_bufs[gslot][:rows]
+                    gslot ^= 1
+                    copy_stream.wait_stream(torch.cuda.current_stream(dev))
+                    with torch.cuda.stream(copy_stream):
+                        target.copy_(host_buf[:rows], non_blocking=True)
+                        done_ev = torch.cuda.Event()
+                        done_ev.record(copy_stream)
+                    torch.cuda.current_stream(dev).wait_stream(copy_stream)
+                    free_q.put((host_buf, done_ev))
+                    yield ordinal, target.unsqueeze(0)
+                else:
+                    out = host_buf[:rows].clone().unsqueeze(0)
+                    free_q.put((host_buf, None))
+                    yield ordinal, out
+        finally:
+            stop.set()
+            thread.join()
+
+    def cleanup(self):
+        self.wait()
+        if self.path.exists():
+            self.path.unlink()
+        if self.directory.exists():
+            try:
+                self.directory.rmdir()
+            except OSError:
+                pass
+
+
+def prefetch_stage_records(stages, stage_name, device, *, start=0, depth=2):
+    """Stream StageStore activation records with background read-ahead and page-cache eviction."""
+    manifest = stages.load(stage_name)
+    if manifest is None:
+        raise ValueError(f"Ergo stage is missing: {stage_name}")
+    entries = manifest["entries"]
+    total = len(entries)
+    if start >= total:
+        return
+    dev = torch.device(device)
+    is_cuda = dev.type == "cuda"
+    ready_q = queue.Queue(maxsize=max(1, int(depth)))
+    stop = threading.Event()
+    stage_dir = stages.directory(stage_name)
+
+    def reader():
+        last_file = None
+        try:
+            for index in range(start, total):
+                if stop.is_set():
+                    return
+                entry = entries[index]
+                filename = entry["filename"]
+                if last_file is not None and filename != last_file:
+                    try:
+                        fd = os.open(stage_dir / last_file, os.O_RDONLY)
+                        try:
+                            _fadvise_dontneed(fd, 0, 0)
+                        finally:
+                            os.close(fd)
+                    except OSError:
+                        pass
+                last_file = filename
+                payload = stages.read_batch(stage_name, index, device="cpu")
+                state = payload["state"]
+                while not stop.is_set():
+                    try:
+                        ready_q.put((index, state), timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+            if last_file is not None:
+                try:
+                    fd = os.open(stage_dir / last_file, os.O_RDONLY)
+                    try:
+                        _fadvise_dontneed(fd, 0, 0)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
+        except BaseException as exc:
+            ready_q.put(exc)
+        finally:
+            ready_q.put(None)
+
+    thread = threading.Thread(target=reader, name="ergo-stage-prefetch", daemon=True)
+    thread.start()
+    try:
+        while True:
+            item = ready_q.get()
+            if item is None:
+                break
+            if isinstance(item, BaseException):
+                raise item
+            index, state = item
+            yield index, state.to(dev, non_blocking=is_cuda)
+    finally:
+        stop.set()
+        while True:
+            try:
+                ready_q.get_nowait()
+            except queue.Empty:
+                break
+        thread.join()
+
+
+def async_write_activations(stages, name, produce, count, *,
+                            segment_bytes=1 << 30, segment_batches=128, depth=2):
+    """Overlap GPU activation production with background StageStore serialization & fsync.
+
+    Strictly fail-closed: any producer or writer exception aborts immediately and
+    re-raises on the caller thread before returning.
+    """
+    prior = stages.load(name)
+    if prior is not None:
+        if len(prior["entries"]) != count:
+            raise ValueError("committed activation count differs from the frozen prompt count")
+        return prior
+
+    item_q = queue.Queue(maxsize=max(1, int(depth)))
+    free_q = queue.Queue()
+    start_ready = threading.Event()
+    writer_error = []
+    start_box = []
+    result_box = []
+    stop = threading.Event()
+
+    def writer():
+        def consumer(first):
+            start_box.append(first)
+            start_ready.set()
+            while True:
+                item = item_q.get()
+                if item is None:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                index, cpu_state, ev, buf, fin_cpu = item
+                if ev is not None:
+                    ev.synchronize()
+                if fin_cpu is not None and not bool(fin_cpu.item()):
+                    if buf is not None:
+                        free_q.put(buf)
+                    raise ValueError(f"non-finite Ergo activation in {name}/{index}")
+                try:
+                    yield index, {"state": cpu_state}
+                finally:
+                    if buf is not None:
+                        free_q.put(buf)
+
+        try:
+            res = stages.write_activations(
+                name, consumer, count,
+                segment_bytes=segment_bytes, segment_batches=segment_batches,
+            )
+            # Advise the kernel to drop committed segment pages from cgroup cache.
+            stage_dir = stages.directory(name)
+            for fname in sorted({e["filename"] for e in res["entries"]}):
+                try:
+                    fd = os.open(stage_dir / fname, os.O_RDONLY)
+                    try:
+                        _fadvise_dontneed(fd, 0, 0)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
+            result_box.append(res)
+        except BaseException as exc:
+            writer_error.append(exc)
+            start_ready.set()
+            stop.set()
+
+    thread = threading.Thread(target=writer, name="ergo-stage-writer", daemon=True)
+    thread.start()
+    start_ready.wait()
+    if writer_error:
+        thread.join()
+        raise writer_error[0]
+    first = start_box[0] if start_box else count
+
+    copy_stream = None
+    pool_initialized = False
+    pool_slots = max(2, int(depth) + 1)
+    try:
+        if first < count:
+            for index, state in produce(first):
+                if stop.is_set():
+                    break
+                if state.is_cuda:
+                    if copy_stream is None:
+                        copy_stream = torch.cuda.Stream(device=state.device)
+                    if not pool_initialized:
+                        # Reuse a bounded pool of pinned host buffers (max 2048 tokens)
+                        # to avoid per-record cudaHostAlloc syscalls.
+                        cap = max(2048, state.shape[-2] if state.ndim >= 2 else state.numel())
+                        width = state.shape[-1]
+                        for _ in range(pool_slots):
+                            free_q.put((
+                                torch.empty((cap, width), dtype=state.dtype, device="cpu", pin_memory=True),
+                                torch.empty((), dtype=torch.bool, device="cpu", pin_memory=True),
+                            ))
+                        pool_initialized = True
+                    while not stop.is_set():
+                        try:
+                            buf = free_q.get(timeout=0.05)
+                            break
+                        except queue.Empty:
+                            continue
+                    else:
+                        break
+                    host_tensor, fin_cpu = buf
+                    flat = state.reshape(-1, state.shape[-1])
+                    if len(flat) > len(host_tensor):
+                        host_tensor = torch.empty((len(flat), state.shape[-1]), dtype=state.dtype,
+                                                  device="cpu", pin_memory=True)
+                        buf = (host_tensor, fin_cpu)
+                    fin_gpu = torch.isfinite(state).all()
+                    state.record_stream(copy_stream)
+                    fin_gpu.record_stream(copy_stream)
+                    copy_stream.wait_stream(torch.cuda.current_stream(state.device))
+                    with torch.cuda.stream(copy_stream):
+                        cpu_view = host_tensor[:len(flat)].reshape(state.shape)
+                        cpu_view.copy_(state, non_blocking=True)
+                        fin_cpu.copy_(fin_gpu, non_blocking=True)
+                        ev = torch.cuda.Event()
+                        ev.record(copy_stream)
+                    payload = (index, cpu_view, ev, buf, fin_cpu)
+                else:
+                    if not torch.isfinite(state).all().item():
+                        raise ValueError(f"non-finite Ergo activation in {name}/{index}")
+                    payload = (index, state.detach().cpu().contiguous(), None, None, None)
+                while not stop.is_set():
+                    try:
+                        item_q.put(payload, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+            if not stop.is_set():
+                item_q.put(None)
+    except BaseException as exc:
+        stop.set()
+        try:
+            item_q.put(exc, timeout=1.0)
+        except queue.Full:
+            pass
+        thread.join()
+        raise
+    thread.join()
+    if writer_error:
+        raise writer_error[0]
+    return result_box[0]
 
 
 def load_core_layer(family, index):
@@ -246,9 +787,60 @@ class SlotReplay:
                 raise MemoryError(f"Ergo replay needs {need} named resident bytes, device free={free}, total={total}")
         self.up = torch.empty((recipe.EXPERTS, h, i), dtype=torch.bfloat16, device=device)
         self.down = torch.empty((recipe.EXPERTS, i, h), dtype=torch.bfloat16, device=device)
-        for start, name in zip(range(0, recipe.EXPERTS, GROUP_SIZE), names, strict=True):
-            for e in range(start, min(start + GROUP_SIZE, recipe.EXPERTS)):
-                values = stages.read_batch(name, e - start)
+        # Pipeline stage disk reads ahead of GPU EXL3 Hadamard reconstruction.
+        items = [
+            (name, e - start, e)
+            for start, name in zip(range(0, recipe.EXPERTS, GROUP_SIZE), names, strict=True)
+            for e in range(start, min(start + GROUP_SIZE, recipe.EXPERTS))
+        ]
+        if self.device.type == "cuda":
+            read_q = queue.Queue(maxsize=4)
+            stop = threading.Event()
+
+            def _reader():
+                try:
+                    for name, offset, e in items:
+                        if stop.is_set():
+                            return
+                        values = stages.read_batch(name, offset)
+                        while not stop.is_set():
+                            try:
+                                read_q.put((name, e, values), timeout=0.05)
+                                break
+                            except queue.Full:
+                                continue
+                except BaseException as exc:
+                    read_q.put(exc)
+                finally:
+                    read_q.put(None)
+
+            reader = threading.Thread(target=_reader, name="ergo-replay-load", daemon=True)
+            reader.start()
+            try:
+                while True:
+                    item = read_q.get()
+                    if item is None:
+                        break
+                    if isinstance(item, BaseException):
+                        raise item
+                    name, e, values = item
+                    keys = module_names(layer, e)
+                    if values.keys() != {f"{k}.{s}" for k in keys for s in SUFFIXES}:
+                        raise ValueError(f"invalid Ergo replay record {name}/{e}")
+                    for key, target in zip(keys, (self.up[e], self.down[e]), strict=True):
+                        packed = {suffix: values[f"{key}.{suffix}"] for suffix in SUFFIXES}
+                        target.copy_(decode(packed, target))
+            finally:
+                stop.set()
+                while True:
+                    try:
+                        read_q.get_nowait()
+                    except queue.Empty:
+                        break
+                reader.join()
+        else:
+            for name, offset, e in items:
+                values = stages.read_batch(name, offset)
                 keys = module_names(layer, e)
                 if values.keys() != {f"{k}.{s}" for k in keys for s in SUFFIXES}:
                     raise ValueError(f"invalid Ergo replay record {name}/{e}")
@@ -281,6 +873,42 @@ class SlotReplay:
             raise ValueError("invalid Ergo native slot tile")
         # Each flattened slot is written exactly once; stable argsort groups
         # native slot positions by expert without changing the reduction order.
+        if self.device.type == "cuda":
+            flat = ids.to(self.device, non_blocking=True).flatten()
+            weights = gamma.to(self.device, non_blocking=True).flatten()
+            order = torch.argsort(flat, stable=True)
+            counts = torch.bincount(flat, minlength=self.up.shape[0]).tolist()
+            if len(counts) != self.up.shape[0]:
+                raise ValueError("invalid Ergo expert id in slot tile")
+            slots = self.slots[:len(inputs)].flatten(0, 1)
+            offset = 0
+            for expert, count in enumerate(counts):
+                if not count:
+                    continue
+                positions = order[offset:offset + count]
+                offset += count
+                for part in positions.split(self.chunk_rows):
+                    n = len(part)
+                    rows, coefficients = self.rows[:n], self.coefficients[:n]
+                    torch.div(part, 8, rounding_mode="floor", out=rows)
+                    torch.index_select(weights, 0, part, out=coefficients)
+                    x, lift = self.selected[:n], self.lifted[:n]
+                    projected, weighted = self.projected[:n], self.weighted[:n]
+                    torch.index_select(inputs, 0, rows, out=x)
+                    torch.mm(x, self.up[expert], out=lift)
+                    lift.relu_().square_()
+                    torch.mm(lift, self.down[expert], out=projected)
+                    norm_input = self.norm_input[:n]
+                    norm_input.copy_(projected)
+                    norm = rms_norm(norm_input, (projected.shape[-1],), eps=self.experts.post_expert_norm.eps)
+                    norm.mul_(self.experts.post_expert_norm.weight[expert])
+                    projected.copy_(norm)
+                    del norm
+                    torch.mul(projected, coefficients[:, None], out=weighted)
+                    slots.index_copy_(0, part, weighted)
+            torch.sum(self.slots[:len(inputs)], dim=1, out=self.summed[:len(inputs)])
+            self.output[:len(inputs)].copy_(self.summed[:len(inputs)])
+            return self.output[:len(inputs)]
         flat = ids.flatten()
         order = torch.argsort(flat, stable=True)
         counts = torch.bincount(flat, minlength=self.up.shape[0]).tolist()

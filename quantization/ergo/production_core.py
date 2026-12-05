@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import math
+import queue
+import threading
 import torch
+from .hessian import FastHessianAccumulator
 from .norm_objective import RMSWorkspace
 
 from hy4_flash.run import encode, raw
@@ -11,6 +14,109 @@ from inkling2 import numerical
 
 SUFFIXES = ("trellis", "suh", "svh", "mul1")
 BARS = {8: 1e-4, 6: 1e-3}
+
+
+class _PinnedSlotWorker:
+    """One persistent daemon thread so quantize.py's TLS CUDA stream is reused across layers."""
+
+    def __init__(self, slot: int):
+        self.slot = slot
+        self._tasks = queue.Queue()
+        self._thread = threading.Thread(
+            target=self._run, name=f"ergo-cuda-slot-{slot}", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self):
+        while True:
+            fn, args, done, box = self._tasks.get()
+            try:
+                box["result"] = fn(*args)
+            except BaseException as exc:
+                box["error"] = exc
+            finally:
+                done.set()
+
+    def submit(self, fn, *args):
+        done = threading.Event()
+        box = {}
+        self._tasks.put((fn, args, done, box))
+        return done, box
+
+
+_SLOT_LOCK = threading.Lock()
+_SLOT_WORKERS: dict[int, _PinnedSlotWorker] = {}
+
+
+def run_on_slot(slot: int, fn, *args):
+    """Dispatch fn(*args) onto persistent worker thread `slot` and return a handle."""
+    with _SLOT_LOCK:
+        worker = _SLOT_WORKERS.get(slot)
+        if worker is None:
+            worker = _SLOT_WORKERS[slot] = _PinnedSlotWorker(slot)
+    return worker.submit(fn, *args)
+
+
+def wait_slot(handle):
+    done, box = handle
+    done.wait()
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
+def _warmup_exl3_caches(device):
+    """Populate module-level Hadamard and permutation LRU caches on the main thread."""
+    dev = torch.device(device)
+    quant = numerical.fork_module("exllamav3.modules.quant.exl3_lib.quantize")
+    hadamard = numerical.fork_module("exllamav3.util.hadamard")
+    scale = 1.0 / math.sqrt(128)
+    for dt in (torch.float32, torch.float64):
+        hadamard.get_hadamard_dt(128, dev, dt, scale)
+    quant.tensor_core_perm(dev)
+    quant.tensor_core_perm_i(dev)
+    return quant
+
+
+def encode_dual_width(name, weight, covariance, widths, device, metrics):
+    """Encode dual widths (e.g. K8 + K6) concurrently on two persistent CUDA streams."""
+    dev = torch.device(device)
+    if (dev.type != "cuda" or len(widths) != 2 or weight.shape[1] > 16384):
+        return encode(name, weight, covariance, widths, device, metrics)
+    free, _ = torch.cuda.mem_get_info(dev)
+    # Require >= 16 GiB free VRAM so two concurrent 8192/10240 LDLQ streams never pressure budget.
+    if free < (16 << 30):
+        return encode(name, weight, covariance, widths, device, metrics)
+    quant = _warmup_exl3_caches(dev)
+    ready = torch.cuda.Event()
+    ready.record(torch.cuda.current_stream(dev))
+
+    def worker(bits):
+        torch.cuda.set_device(dev)
+        stream = quant.get_quant_stream(dev)
+        stream.wait_event(ready)
+        with torch.inference_mode(), torch.cuda.stream(stream):
+            local_metrics = []
+            values = encode(name, weight, covariance, (bits,), dev, local_metrics)
+        stream.synchronize()
+        return values, local_metrics
+
+    handles = [run_on_slot(i, worker, w) for i, w in enumerate(widths)]
+    results = []
+    first_err = None
+    for h in handles:
+        try:
+            results.append(wait_slot(h))
+        except BaseException as exc:
+            if first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
+    packed = {}
+    for vals, local_m in results:
+        packed.update(vals)
+        metrics.extend(local_m)
+    return packed
 
 
 def restore(values, module, bits, weight):
@@ -74,55 +180,64 @@ class ProjectionGate:
 
 
 @torch.inference_mode()
-def fit_core(stages, name, weight, row_stream, *, heldout_count, head=False, down_norm=None):
+def fit_core(stages, name, weight, row_stream, *, heldout_count, head=False, down_norm=None,
+             precomputed=None, hessian_block_rows=None):
     """row_stream(split) yields (ordinal, native projection input) in corpus order."""
     stage = "fit-" + name.replace(".", "-")
     manifest = stages.load(stage)
     if manifest is None:
-        acc = numerical.covariance_accumulator(weight.shape[1], weight.device)
-        scaling = None
-        native_output = rms = None
-        if down_norm is not None:
-            scaling = torch.empty((2048, weight.shape[1]), dtype=torch.float32, device=weight.device)
-            native_output = torch.empty((2048, weight.shape[0]), dtype=weight.dtype, device=weight.device)
-            rms = RMSWorkspace(2048, weight.shape[0], weight.device)
-        for _, inputs in row_stream("calibration"):
-            if down_norm is None:
-                acc.add(inputs)
-            else:
-                flat = inputs.reshape(-1, weight.shape[1])
-                # Unit route coefficient for the shared branch. Native output
-                # norm is evaluated before either core encode from the same H.
-                if len(flat) > len(scaling) or flat.dtype != weight.dtype:
-                    raise ValueError("Ergo shared input exceeds frozen record width or dtype")
-                n = len(flat)
-                torch.mm(flat, weight.T, out=native_output[:n])
-                scaled = scaling[:n]
-                scaled.copy_(flat).mul_(rms.inverse(native_output[:n], down_norm.eps))
-                acc.add(scaled)
-                del scaled  # no view may retain the retired capture allocation
-        covariance = raw(acc)
-        del acc, scaling, native_output, rms
-        if heldout_count <= 0:
-            raise ValueError(f"{name}: no held-out rows")
-        # Same last-16 witnesses and order, one allocation rather than a GPU
-        # list plus duplicate cat. The final short slice is still evaluated.
-        witness = torch.empty((heldout_count * 16, weight.shape[1]),
-                              dtype=weight.dtype, device=weight.device)
-        used = 0
-        count = 0
-        for ordinal, x in row_stream("heldout"):
-            if ordinal != count or count >= heldout_count:
-                raise ValueError("Ergo held-out witness record order changed")
-            tail = x.reshape(-1, weight.shape[1])[-16:]
-            witness[used:used + len(tail)].copy_(tail)
-            used += len(tail)
-            count += 1
-        if count != heldout_count or not used:
-            raise ValueError("incomplete Ergo held-out witness")
-        witness = witness[:used]
+        if precomputed is not None:
+            covariance, witness = precomputed
+            if len(witness) == 0:
+                raise ValueError("incomplete Ergo held-out witness")
+        else:
+            block_rows = hessian_block_rows
+            if block_rows is None and weight.device.type == "cuda" and weight.shape[1] > 16384:
+                block_rows = 1024
+            acc = FastHessianAccumulator(weight.shape[1], weight.device, block_rows=block_rows)
+            scaling = None
+            native_output = rms = None
+            if down_norm is not None:
+                scaling = torch.empty((2048, weight.shape[1]), dtype=torch.float32, device=weight.device)
+                native_output = torch.empty((2048, weight.shape[0]), dtype=weight.dtype, device=weight.device)
+                rms = RMSWorkspace(2048, weight.shape[0], weight.device)
+            for _, inputs in row_stream("calibration"):
+                if down_norm is None:
+                    acc.add(inputs)
+                else:
+                    flat = inputs.reshape(-1, weight.shape[1])
+                    # Unit route coefficient for the shared branch. Native output
+                    # norm is evaluated before either core encode from the same H.
+                    if len(flat) > len(scaling) or flat.dtype != weight.dtype:
+                        raise ValueError("Ergo shared input exceeds frozen record width or dtype")
+                    n = len(flat)
+                    torch.mm(flat, weight.T, out=native_output[:n])
+                    scaled = scaling[:n]
+                    scaled.copy_(flat).mul_(rms.inverse(native_output[:n], down_norm.eps))
+                    acc.add(scaled)
+                    del scaled  # no view may retain the retired capture allocation
+            covariance = raw(acc)
+            del acc, scaling, native_output, rms
+            if heldout_count <= 0:
+                raise ValueError(f"{name}: no held-out rows")
+            # Same last-16 witnesses and order, one allocation rather than a GPU
+            # list plus duplicate cat. The final short slice is still evaluated.
+            witness = torch.empty((heldout_count * 16, weight.shape[1]),
+                                  dtype=weight.dtype, device=weight.device)
+            used = 0
+            count = 0
+            for ordinal, x in row_stream("heldout"):
+                if ordinal != count or count >= heldout_count:
+                    raise ValueError("Ergo held-out witness record order changed")
+                tail = x.reshape(-1, weight.shape[1])[-16:]
+                witness[used:used + len(tail)].copy_(tail)
+                used += len(tail)
+                count += 1
+            if count != heldout_count or not used:
+                raise ValueError("incomplete Ergo held-out witness")
+            witness = witness[:used]
         metrics = []
-        packed = encode(name, weight, covariance, (8, 6), weight.device, metrics)
+        packed = encode_dual_width(name, weight, covariance, (8, 6), weight.device, metrics)
         del covariance
         gate = ProjectionGate(weight, head=head, down_norm=down_norm)
         for row in metrics:

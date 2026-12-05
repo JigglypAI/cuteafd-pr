@@ -37,6 +37,92 @@ class _ReachedProjection(Exception):
     pass
 
 
+class AttentionContext:
+    """Precomputed layer causal mask and RoPE cache for exact pre-o_proj attention.
+
+    Eliminates per-record causal mask construction, FP64 RoPE recomputation,
+    forward pre-hook registration, and exception dispatch while preserving
+    bitwise equivalence with the pinned official eager decoder path.
+    """
+
+    def __init__(self, family, index: int, max_len: int, *, attn_impl: str = "eager"):
+        from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        if attn_impl not in ("eager", "sdpa"):
+            raise ValueError(f"unsupported Ergo attention implementation: {attn_impl}")
+        self.family = family
+        self.index = index
+        self.max_len = int(max_len)
+        self.attn_impl = attn_impl
+        self.kind = family.config.layer_types[index]
+        self.apply_rotary_pos_emb = family.vendor.apply_rotary_pos_emb
+        self.eager_attention_forward = family.vendor.eager_attention_forward
+        self.attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+            attn_impl, self.eager_attention_forward
+        )
+        positions = torch.arange(self.max_len, device=family.device).unsqueeze(0)
+        dummy = torch.empty((1, self.max_len, 1), dtype=torch.float32, device=family.device)
+        mask_fn = create_causal_mask if self.kind == "full_attention" else create_sliding_window_causal_mask
+        prev_impl = family.config._attn_implementation
+        try:
+            family.config._attn_implementation = attn_impl
+            self.mask = mask_fn(
+                config=family.config,
+                inputs_embeds=dummy,
+                attention_mask=None,
+                cache=None,
+                position_ids=positions,
+            )
+        finally:
+            family.config._attn_implementation = prev_impl
+        self.rope = (
+            family.rotary(dummy, positions, self.kind)
+            if self.kind in family.rotary.rope_type
+            else None
+        )
+
+    def pre_o(self, module, hidden: torch.Tensor) -> torch.Tensor:
+        """Compute the exact input tensor to self_attn.o_proj for one record."""
+        seq_len = hidden.shape[1]
+        if seq_len > self.max_len:
+            raise ValueError(f"Ergo sequence length {seq_len} exceeds AttentionContext max_len {self.max_len}")
+        attn = module.self_attn
+        branch_dtype = attn.o_proj.weight.dtype
+        hidden_states = module.input_layernorm(hidden).to(branch_dtype)
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, attn.head_dim)
+        qkv_states = attn.qkv_proj(hidden_states).view(hidden_shape)
+        num_kv_heads = attn.config.num_key_value_heads
+        query_states, key_states, value_states = qkv_states.split(
+            (attn.config.num_attention_heads, num_kv_heads, num_kv_heads), dim=-2
+        )
+        query_states = attn.q_norm(query_states).transpose(1, 2)
+        key_states = attn.k_norm(key_states).transpose(1, 2)
+        value_states = value_states.transpose(1, 2)
+        if self.rope is not None:
+            cos, sin = self.rope
+            query_states, key_states = self.apply_rotary_pos_emb(
+                query_states, key_states, cos[:, :seq_len], sin[:, :seq_len]
+            )
+        if attn.qk_scale is not None:
+            qk_scale = attn.qk_scale.to(query_states.dtype)
+            query_states = query_states * qk_scale
+            key_states = key_states * qk_scale
+        mask = None if self.mask is None else self.mask[:, :, :seq_len, :seq_len]
+        attn_output, _ = self.attention_interface(
+            attn,
+            query_states,
+            key_states,
+            value_states,
+            mask,
+            dropout=0.0,
+            scaling=attn.scaling,
+            sliding_window=attn.sliding_window,
+        )
+        return attn_output.reshape(*input_shape, -1).contiguous()
+
+
 def output_projection_input(family, module, index, hidden):
     """Stop the pinned vendor execution immediately before its output projection."""
     def reached(_projection, inputs):

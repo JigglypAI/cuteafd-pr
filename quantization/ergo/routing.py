@@ -69,6 +69,47 @@ class ErgoRoutes(Routes):
         if bool(((self.rows[1:] == self.rows[:-1]) & (sorted_ids[1:] == sorted_ids[:-1])).any()):
             raise ValueError("Ergo router assigned the same expert twice for a token")
 
+    @classmethod
+    def from_bank(cls, bank, choices, weights, experts, *, neighbors=None, candidate_weights=None):
+        """Build an ErgoRoutes view directly over an already-sealed host InputBank."""
+        tokens = len(bank.latent)
+        if (bank.latent.device.type != "cpu" or bank.latent.dtype != torch.bfloat16
+                or bank.offsets[-1] != tokens):
+            raise ValueError("ErgoRoutes.from_bank requires a sealed host BF16 InputBank")
+        if (choices.shape != (tokens, 8) or weights.shape != (tokens, 8)
+                or choices.dtype != torch.int64 or weights.dtype != torch.float32
+                or bool((choices < 0).any()) or bool((choices >= experts).any())
+                or not bool(torch.isfinite(weights).all())):
+            raise ValueError("invalid native Ergo route record")
+        recover = neighbors is not None
+        if recover:
+            if (candidate_weights is None or neighbors.shape != choices.shape
+                    or candidate_weights.shape != choices.shape
+                    or neighbors.dtype != torch.int32 or candidate_weights.dtype != torch.float32
+                    or bool((neighbors < 0).any()) or bool((neighbors >= experts).any())
+                    or bool((candidate_weights < 0).any())
+                    or not bool(torch.isfinite(candidate_weights).all())):
+                raise ValueError("invalid Ergo recovery routes")
+            all_ids = torch.cat((choices, neighbors), dim=1).sort(dim=1).values
+            if bool((all_ids[:, :-1] == all_ids[:, 1:]).any()):
+                raise ValueError("duplicate Ergo native or candidate route")
+        obj = cls.__new__(cls)
+        obj.bank = bank
+        obj.latent, obj.offsets = bank.latent, bank.offsets
+        obj.ids, obj.weights = choices, weights
+        obj.top_k = 8
+        flat = choices.flatten()
+        counts = torch.bincount(flat, minlength=experts)
+        obj.bounds = [0] + counts.cumsum(0).tolist()
+        obj.recovery = select_recovery(neighbors, candidate_weights, counts, 9, MINIMUM_EXPERT_ROWS) if recover else None
+        order = torch.argsort(flat, stable=True)
+        obj.rows = order.div(8, rounding_mode="floor")
+        obj.gamma = weights.flatten()[order]
+        sorted_ids = flat[order]
+        if bool(((obj.rows[1:] == obj.rows[:-1]) & (sorted_ids[1:] == sorted_ids[:-1])).any()):
+            raise ValueError("Ergo router assigned the same expert twice for a token")
+        return obj
+
     def records(self, device, *, start=0):
         yield from self.bank.records(device, start=start)
 
