@@ -18,7 +18,7 @@ import uuid
 
 import torch
 
-from ergo import forward, recipe
+from ergo import forward, recipe, down_qualification
 from ergo.experts import fit_experts
 from ergo.dataflow import (
     ExpertSource,
@@ -50,7 +50,7 @@ NUMERICAL_FILES = [
     "quantization/ergo/" + f + ".py" for f in
     ("recipe", "forward", "preflight", "run", "routing", "experts", "production_core",
      "prepare_corpus", "resplit", "extension", "export", "transfer", "handoff", "publish",
-     "dataflow", "norm_objective", "hessian")
+     "dataflow", "norm_objective", "hessian", "down_qualification")
 ] + ["quantization/" + f for f in (
     "panel_corpus.py", "inkling2/numerical.py", "hy4_flash/run.py", "hy4_flash/gates.py",
     "hy4_flash/storage.py", "ernie55_flash/routing.py", "kimi_k3/uniform_k2/storage.py",
@@ -90,26 +90,39 @@ def frozen_identity(args):
             or gate["torch"] != torch.__version__ or gate["cuda"] != torch.version.cuda
             or gate["gpu"] != torch.cuda.get_device_name(0) or actual != expected or len(gate["checks"]) != 8):
         raise ValueError("production requires the exact official quant-toolchain forward qualification")
-    qualification = sha256_file(args.down_qualification)
-    if qualification != "008dac4899149896bbaae2fa77434bf07273b2d3e03acd7ca5505272ffd6f9da":
-        raise ValueError("Ergo native normalized down qualification receipt differs")
     fork = fork_identity(REPO)
+    subprocess.run(["git", "-C", str(REPO / "third_party/gptqmodel"), "merge-base",
+                    "--is-ancestor", down_qualification.NUM_FIX_R2, "HEAD"], check=True)
     extension = read(args.extension)
     library = args.extension.parent / extension["library"]
     if (library.parent != args.extension.parent or extension["torch"] != torch.__version__
             or extension["cuda"] != torch.version.cuda or extension["architecture"] != "12.0"
             or extension["fork"] != fork["revision"] or sha256_file(library) != extension["sha256"]):
         raise ValueError("prebuilt EXL3 library differs from the committed fork, runtime or SM120 target")
+    code = committed_files(REPO, *NUMERICAL_FILES)
+    software = dict(torch=torch.__version__, cuda=torch.version.cuda, gpu=gate["gpu"])
+    producer_revision = subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip()
+    bound = down_qualification.binding(
+        producer_revision=producer_revision, fork=fork, extension=extension,
+        extension_receipt_sha256=sha256_file(args.extension), code=code,
+        reference=forward.REFERENCE_FILES, software=software)
+    if (args.snapshot.name != recipe.SOURCE_REVISION
+            or sha256_file(args.snapshot / "config.json") != recipe.CONFIG_SHA256
+            or sha256_file(args.snapshot / "model.safetensors.index.json") != recipe.INDEX_SHA256):
+        raise ValueError("Ergo source configuration differs from qualification")
+    qualification = down_qualification.validate_receipt(
+        args.down_qualification, args.down_qualification_sha256, bound,
+        norm_eps=read(args.snapshot / "config.json")["rms_norm_eps"])
     torch.ops.load_library(str(library))
     return dict(source_repo=recipe.SOURCE_REPO, source_revision=recipe.SOURCE_REVISION,
                 corpus_sha256=CORPUS_SHA, dataset=corpus["dataset"], components=corpus["components"],
                 component_order=corpus["component_order"], contract=corpus["contract"],
                 splits={s: {k: corpus["splits"][s][k] for k in ("count", "tokens", "token_stream_sha256")}
                         for s in ("calibration", "screening", "heldout")},
-                code=committed_files(REPO, *NUMERICAL_FILES), gptqmodel=fork, extension=extension,
+                code=code, gptqmodel=fork, extension=extension,
                 reference=forward.REFERENCE_FILES, preflight_sha256=sha256_file(args.preflight),
                 down_qualification_sha256=qualification,
-                software=dict(torch=torch.__version__, cuda=torch.version.cuda, gpu=gate["gpu"]),
+                software=software,
                 seed=787, sigma_reg=.025, codebook="mul1", codebook_multiplier=0x83DCD12D,
                 down_objective=dict(routed_calibration="native-route-gamma-times-inverse-native-rms",
                                     shared_calibration="unit-route-times-inverse-native-rms",
@@ -771,6 +784,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("snapshot", "reference", "corpus", "preflight", "down-qualification", "root", "remote-root", "remote-checkout", "extension"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--down-qualification-sha256", required=True,
+                        help="Externally approved exact raw SHA of the fresh source-bound receipt")
     parser.add_argument("--qualify-first-two-layers", action="store_true",
                         help="Seal the first dense and routed layers, retaining the resumable production frontier")
     parser.add_argument("--diagnosis", type=Path)
