@@ -43,7 +43,7 @@ CuteAFD is developed by a multi-vendor **PeerSwarm** of native CLI coordinators 
   - `benchmarks/current-matrix.json` is test input—run `scripts/tests/test_example_configs.py` and `scripts/tests/test_options_doc.py` before merging card/matrix updates.
   - Card columns: `1× RTX` and `2× RTX` (0 Sparks when GPUs hold the model; MC main card = K8; retiring a card never disables serving).
   - Any launch key, `./run.sh` option, default, or default-off perf lever updates `docs/options.md` (and [Optional performance levers](docs/options.md#optional-performance-levers)) in the same PR.
-  - Releases tag `vN.N.N` on `main` (fast-forwarded from `dev`) only with operator approval; release notes list features only.
+  - Releases: build local `vN.N.N-rc1` release images with `./build.sh` first and run the full current release card matrix on that release build (never a dev-build partial card subset ahead of `./build.sh`); tag `vN.N.N` on `main` (fast-forwarded from `dev`) and push release images only with operator approval; release notes list features only.
 
 ## Build, Resource Scheduling & Storage Hygiene
 
