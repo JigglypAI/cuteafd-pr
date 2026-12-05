@@ -763,6 +763,20 @@ mod tests {
 
     #[test]
     fn qwen4_physical_sample_preserves_pending_native_failure_token() -> anyhow::Result<()> {
+        // The service preopens a bounded process-global spool pool. This
+        // test emits four native failures; unrelated tests must not spend its
+        // slots first. Use the same exact-test child pattern as the module-
+        // retirement and shutdown tests, without changing production limits.
+        const CHILD: &str = "CUTEAFD_TEST_QWEN4_RAW_SAMPLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "memory_ledger::fault::tests::qwen4_physical_sample_preserves_pending_native_failure_token", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            assert!(output.status.success(), "{:?}\n{}\n{}", output.status,
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            return Ok(());
+        }
         let _guard = super::super::test_guard();
         setup();
         clear_failure();

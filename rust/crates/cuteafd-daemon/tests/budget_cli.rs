@@ -544,7 +544,8 @@ fn require_installed_snapshot(scope: &str, model_id: &str, revision: Option<&str
 /// Program families that only a Planned family's opt-in AOT scope exports
 /// (`CUTEAFD_ENABLE_<FAMILY>_AOT`, off in the stock roles).
 const OPT_IN_PLANNED_PROGRAMS: &[(&str, &[&str])] =
-    &[("ergo", &["ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp"]), ("lfm3", &["lfm3"])];
+    &[("ergo", &["ergo_attention", "ergo_exl3", "ergo_mxfp4", "ergo_tp"]), ("lfm3", &["lfm3"]),
+        ("qwen4_moe", &["qwen4moe"])];
 
 /// Why the installed sweeps cannot exercise an example config yet, if they cannot:
 /// - it pins no `MODEL_REVISION` (an unpublished draft) and no snapshot is installed;
@@ -580,6 +581,31 @@ fn draft_config_exemption_covers_only_unpinned_absent_and_planned_without_progra
     // A pinned checkpoint that is missing stays a failure, never an exemption.
     assert!(draft_config_exemption(&config(&[("MODEL_ID", "test/live"), ("MODEL_REVISION", "abc")]),
         home.path(), None).is_none());
+}
+
+#[test]
+fn planned_qwen4_moe_exemption_requires_missing_opt_in_programs() {
+    let home = tempfile::tempdir().unwrap();
+    let model = "Qwen/Qwen4-35B-A3B-FP8";
+    let revision = "7e689cc8aa1658cac9c3186dacd502852f312385";
+    let config = [("MODEL_ID", model), ("MODEL_REVISION", revision)]
+        .into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    let snapshot = cuteafd_loader::model_cache_dir(home.path(), model).join("snapshots").join(revision);
+    // A pinned missing checkpoint must not be exempt.
+    assert!(draft_config_exemption(&config, home.path(), None).is_none());
+    std::fs::create_dir_all(&snapshot).unwrap();
+    // This is only the existing official config fixture, not a model/role receipt.
+    std::fs::write(snapshot.join("config.json"),
+        include_str!("../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json")).unwrap();
+    assert!(draft_config_exemption(&config, home.path(), None).is_none());
+    let manifest = home.path().join("PROGRAMS.json");
+    std::fs::write(&manifest, r#"{"programs":[{"family":"qwen4"}]}"#).unwrap();
+    let reason = draft_config_exemption(&config, home.path(), Some(&manifest)).unwrap();
+    assert!(reason.contains("Planned qwen4_moe") && reason.contains("qwen4moe"));
+    // Presence only removes the exemption; the actual installed sweep still
+    // validates the bound ProgramKit and all runtime/placement contracts.
+    std::fs::write(&manifest, r#"{"programs":[{"family":"qwen4moe"}]}"#).unwrap();
+    assert!(draft_config_exemption(&config, home.path(), Some(&manifest)).is_none());
 }
 
 fn run_installed_glm_exlr8_worker_budget(hf_home: Option<std::ffi::OsString>,
