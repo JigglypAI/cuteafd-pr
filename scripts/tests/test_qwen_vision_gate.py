@@ -60,7 +60,7 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
     # C1 is FP8_GEMV_ROWS, the capacity a multi-tile GEMV over the same warps/groups covers is
     # FP8_DECODE_ROWS, and the registered arithmetic crossover is that capacity (not the tile).
     assert int(re.search(r"FP8_DECODE_ROWS = (\d+)", fp8).group(1)) == rust("FP8_PROJECTION_SKINNY_ROWS")
-    assert "self.inner = glm_projection(n, k)" in fp8
+    assert "self.inner = TmaBf16Projection(n, k, tiles_by_rows=()) if fixed_tma else glm_projection(n, k)" in fp8
     fp8_ast = ast.parse(fp8)
     projection_class = next(n for n in fp8_ast.body if isinstance(n, ast.ClassDef) and n.name == "Fp8Projection")
     init = next(n for n in projection_class.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
@@ -69,20 +69,29 @@ def test_qwen_bucket_projection_registry_matches_pinned_fork():
     assert defaults["gemv_rows"] == int(re.search(r"FP8_GEMV_ROWS = (\d+)", fp8).group(1))
     assert defaults["wide_rows"] == 0
     for filename, contracts in {
-        "qwen4_gdn.py": ("self.in_proj = projection(p, g.hidden, self.fp8)", "self.o_proj = projection(g.hidden, v, self.fp8)"),
+        "qwen4_gdn.py": ("fixed = isinstance(g, Qwen4MoeGeometry)",
+                         "self.in_proj = projection(p, g.hidden, self.fp8, fixed_bf16=fixed)",
+                         "self.o_proj = projection(g.hidden, v, self.fp8, fixed_bf16=fixed)"),
         "qwen4_attention.py": ("self.proj = projection(g.attn_in_width, g.hidden, self.fp8)",
-                               "self.o_proj = projection(g.hidden, g.heads * g.head_dim, self.fp8)"),
+                               "self.proj = projection(g.attn_in_width, g.hidden, fp8, fixed_bf16=isinstance(g, Qwen4MoeGeometry))",
+                               "self.o_proj = projection(g.hidden, g.heads * g.head_dim, self.fp8, fixed_bf16=isinstance(g, Qwen4MoeGeometry))"),
         "glmf.py": ("self.proj = RoutedBf16Projection(e, h, out_dtype=cutlass.Float32)",),
     }.items():
         source = (fork / "integration/cuteafd" / filename).read_text()
         for contract in contracts:
             assert contract in source
     qwen = (fork / "integration/cuteafd/qwen4.py").read_text()
-    for contract in ("if (k // 8) % 32:", "return TmaBf16Projection(n, k, out_dtype=out_dtype)",
+    for contract in ("if isinstance(geometry, Qwen4MoeGeometry):",
+                     "return TmaBf16Projection(n, k, out_dtype=out_dtype, tiles_by_rows=())",
+                     "if (k // 8) % 32:", "return TmaBf16Projection(n, k, out_dtype=out_dtype)",
                      "return RoutedBf16Projection(n, k, out_dtype=out_dtype)",
-                     "self.kv = _projection(c + h, g.ple_dim)", "self.di = _projection(self.d_width, c)",
-                     "self.up = _projection(c, r)", "self.gate_up = _projection(SHARED_ROWS, g.hidden)",
-                     "self.down = _projection(g.hidden, i)", "self.fc = _projection(g.hidden, g.hidden)"):
+                     "self.kv = _projection(c + h, g.ple_dim, geometry=g)",
+                     "self.di = _projection(self.d_width, c, geometry=g)",
+                     "self.up = _projection(c, r, geometry=g)",
+                     "self.rows = _shared_rows(g)",
+                     "self.gate_up = _projection(self.rows, g.hidden, geometry=g)",
+                     "self.down = _projection(g.hidden, i, geometry=g)",
+                     "self.fc = _projection(g.hidden, g.hidden, geometry=g)"):
         assert contract in qwen
     assert "QWEN_PLAIN_BUCKETS" not in engine and "QWEN_SPEC_BUCKETS" not in engine
     assert "pad_decode_tables" not in engine
