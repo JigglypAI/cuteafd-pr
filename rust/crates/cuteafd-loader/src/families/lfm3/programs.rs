@@ -418,7 +418,7 @@ pub fn inventory(manifest: &Value, world: usize, formats: KvFormats) -> Result<I
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cuteafd_core::{GqaKvFormat, GqaRowServingLayout, KvPrecision, PhysicalKvLayout};
     use std::collections::HashSet;
@@ -432,7 +432,7 @@ mod tests {
     }
 
     /// Complete 50-program SM120 fused LFM3 manifest matching sparkinfer @ 94d7f416 + modelopt FFN.
-    fn synthetic_fused_manifest(decode_rows: usize, prefill_rows: usize) -> Value {
+    pub(crate) fn synthetic_fused_manifest(decode_rows: usize, prefill_rows: usize) -> Value {
         let cap = decode_rows.max(prefill_rows);
         let mut programs = vec![
             json!({

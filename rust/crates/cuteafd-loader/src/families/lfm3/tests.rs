@@ -19,8 +19,7 @@ fn physical_records_preserve_independent_full_and_sliding_choices() -> Result<()
     Ok(())
 }
 
-#[test]
-fn qkvg_weight_packing_preserves_exact_payload_and_tp_slices() -> Result<()> {
+fn synthetic_checkpoint() -> Checkpoint {
     use crate::catalog::SafetensorsTensorMetadata;
     use crate::plan::checkpoint::CheckpointTensor;
     use cuteafd_core::DType;
@@ -134,7 +133,7 @@ fn qkvg_weight_packing_preserves_exact_payload_and_tp_slices() -> Result<()> {
         }
     }
     tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-    let checkpoint = Checkpoint {
+    Checkpoint {
         view: None,
         snapshot: PathBuf::from("/synthetic/lfm3"),
         config,
@@ -143,7 +142,12 @@ fn qkvg_weight_packing_preserves_exact_payload_and_tp_slices() -> Result<()> {
         tensors,
         missing_shards: Vec::new(),
         shard_bytes: offset,
-    };
+    }
+}
+
+#[test]
+fn qkvg_weight_packing_preserves_exact_payload_and_tp_slices() -> Result<()> {
+    let checkpoint = synthetic_checkpoint();
     let cfg = Config::parse(&checkpoint)?;
     let weight_map = ModelWeights::open(&cfg, &checkpoint)?;
     assert_eq!(checkpoint.tensors.len(), 502);
@@ -187,6 +191,90 @@ fn qkvg_weight_packing_preserves_exact_payload_and_tp_slices() -> Result<()> {
             tp2.slices["model.layers.2.self_attn.gate_proj.weight"][0].rows,
             rank * 8..(rank + 1) * 8
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn planned_lfm3_admits_wip_deployments_only_with_native_layout() -> Result<()> {
+    use crate::placement::AttentionPlacement;
+    use crate::plan::{
+        deployment::{DeploymentOptions, DeploymentSpec},
+        layout::LayoutOptions,
+        testing::BudgetedPlanInput,
+        ExpertPlacement, PlanOptions,
+    };
+
+    assert_eq!(LFM3.runtime(), RuntimeStatus::Planned);
+    assert_eq!(
+        crate::placement::families::executor("lfm3"),
+        Some(admission::EXECUTOR)
+    );
+
+    let dir = tempfile::tempdir()?;
+    let manifest_path = dir.path().join("PROGRAMS.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec(&programs::tests::synthetic_fused_manifest(64, 4096))?,
+    )?;
+
+    let input = BudgetedPlanInput::from_checkpoint(synthetic_checkpoint());
+    let inventory_only = input.plan(&PlanOptions {
+        placement: ExpertPlacement::Local,
+        ..Default::default()
+    })?;
+    assert_eq!(inventory_only.runtime, Some(RuntimeStatus::Planned));
+    assert!(!inventory_only.native_serving_admitted);
+    assert!(!inventory_only.executable());
+    assert!(!inventory_only.wip_launchable());
+
+    for ranks in [1usize, 2] {
+        let report = input.plan(&PlanOptions {
+            placement: ExpertPlacement::Local,
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![32 << 30; ranks],
+                head_split: ranks == 2,
+                host_memory: Some((128 << 30, 96 << 30)),
+                concurrency: 16,
+                workspace_manifest: Some(manifest_path.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert_eq!(report.runtime, Some(RuntimeStatus::Planned));
+        assert!(report.native_serving_admitted, "ranks={ranks}: {:?}", report.hints);
+        assert!(report.fits && report.placement_supported, "ranks={ranks}: {:?}", report.hints);
+        assert!(!report.executable(), "Planned family must stay non-executable for release");
+        assert!(report.wip_launchable(), "Planned family with admitted layout must be WIP-launchable");
+        assert_eq!(report.attention_placement, AttentionPlacement::Heads);
+
+        let deploy_opts = DeploymentOptions {
+            rtx_gpus: ranks,
+            speculator: "off".into(),
+            ..Default::default()
+        };
+        let deployment = DeploymentSpec::from_report(&report, &deploy_opts)?;
+        assert!(!deployment.executable);
+        assert!(deployment.wip_launchable);
+        assert_eq!(deployment.prefill_unit_rows, 4096);
+        assert_eq!(deployment.prefill_waves, 1);
+    }
+
+    for unsupported in [AttentionPlacement::Layers, AttentionPlacement::Context] {
+        let refused = input.plan(&PlanOptions {
+            placement: ExpertPlacement::Local,
+            attention_placement: Some(unsupported),
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![32 << 30; 2],
+                head_split: true,
+                host_memory: Some((128 << 30, 96 << 30)),
+                workspace_manifest: Some(manifest_path.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert!(!refused.fits && !refused.placement_supported);
+        assert!(!refused.wip_launchable());
     }
     Ok(())
 }

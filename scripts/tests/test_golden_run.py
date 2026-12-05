@@ -216,6 +216,11 @@ def test_minimax_golden_uses_shared_runner_subcommand():
         'minimax-golden', '--snapshot', '{snapshot}', '--nll']
 
 
+def test_lfm3_golden_uses_shared_runner_subcommand():
+    assert golden.golden_args('lfm3', ['--snapshot', '{snapshot}', '--golden', '/g', '--window', 'a00']) == [
+        'lfm3-golden', '--snapshot', '{snapshot}', '--golden', '/g', '--window', 'a00']
+
+
 @pytest.mark.parametrize('family,sub', sorted(golden.SUBCOMMANDS.items()))
 def test_argv_per_family_passes_args_verbatim(family, sub):
     args = ['--snapshot', '{snapshot}', '--golden', '/g', '--resume-at', '100,256', '--save-logits', '{out}/l']

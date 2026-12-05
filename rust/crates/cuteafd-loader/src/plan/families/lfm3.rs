@@ -158,6 +158,9 @@ impl FamilyModel for Model {
     fn contract_admission(&self) -> bool {
         true
     }
+    fn native_serving_admission(&self) -> bool {
+        true
+    }
     fn placement(
         &self,
         input: &crate::plan::PlanInput,

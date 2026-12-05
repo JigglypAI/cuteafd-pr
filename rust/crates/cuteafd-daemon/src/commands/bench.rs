@@ -200,17 +200,14 @@ struct MissingPlacementExecutor {
 }
 
 fn placement_executor(family: &str) -> std::result::Result<cuteafd_loader::placement::ExecutorModes, MissingPlacementExecutor> {
-    if family == "lfm3" {
-        return Ok(cuteafd_loader::families::lfm3::admission::EXECUTOR);
-    }
     cuteafd_loader::placement::families::executor(family)
         .ok_or_else(|| MissingPlacementExecutor { family: family.to_owned() })
 }
 
 /// Serve commands and their family ids.
 fn family_of(command: &str) -> Option<&'static str> {
-    // Internal HTTP qualification, not generic family dispatch.
-    if matches!(command, "serve-lfm3" | "lfm3-serve") { return Some("lfm3"); }
+    // Hidden compatibility alias; canonical `serve-lfm3` resolves via `FAMILIES`.
+    if command == "lfm3-serve" { return Some("lfm3"); }
     if command == "serve-ernie55f" { return Some("ernie55_flash"); }
     crate::commands::family::FAMILIES.iter().find(|(_, serve, _)| *serve == command).map(|(id, _, _)| *id)
 }
@@ -462,7 +459,8 @@ mod tests {
                 }
             }
         }
-        assert!(!crate::commands::family::FAMILIES.iter().any(|(id, _, _)| *id == "lfm3"));
+        assert!(crate::commands::family::FAMILIES.iter().any(|(id, serve, golden)|
+            *id == "lfm3" && *serve == "serve-lfm3" && *golden == Some("lfm3-golden")));
     }
 
     #[test]
