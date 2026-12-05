@@ -2046,6 +2046,15 @@ mod serve_cli_tests {
         assert!(source.contains("let finished = if engine.packs_prefill()"));
     }
 
+    #[test]
+    fn decode_graph_buckets_defaults_to_auto_and_accepts_off_escape_hatch() {
+        assert_eq!(parse(&[]).unwrap().engine.decode_graph_buckets, super::super::engine::DecodeGraphBuckets::Auto);
+        assert_eq!(
+            parse(&["--decode-graph-buckets", "off"]).unwrap().engine.decode_graph_buckets,
+            super::super::engine::DecodeGraphBuckets::Off,
+        );
+    }
+
 }
 
 #[cfg(test)]

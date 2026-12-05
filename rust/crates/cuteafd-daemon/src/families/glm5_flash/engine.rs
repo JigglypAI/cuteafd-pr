@@ -209,11 +209,12 @@ pub(crate) const TAIL_BYTES: usize = 16 + 3 * KEY_BYTES;
 /// Zero-waste `*d_live_rows` bucketed decode/verify graph mode (`--decode-graph-buckets`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum DecodeGraphBuckets {
-    /// Disable bucketing and keep exact-row decode graphs (default until Phase 2 GPU qualification passes).
-    #[default]
+    /// Disable bucketing and keep exact-row decode graphs (explicit escape hatch / A/B baseline).
     Off,
-    /// Enable zero-waste buckets automatically when the build provides all required `*_live`
-    /// programs and native ABI symbols and thresholds align; otherwise stay on exact-row graphs.
+    /// Default: enable zero-waste buckets automatically when the build provides all required
+    /// `*_live` programs and native ABI symbols and thresholds align; otherwise stay on
+    /// exact-row graphs.
+    #[default]
     Auto,
     /// Require zero-waste bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`, plus `[96, 128]`
     /// for wide decode); fail closed at startup if `--decode-graphs false`, any `*_live` program
@@ -425,6 +426,24 @@ fn collect_layer_live_decode_requirements(
     }
 }
 
+/// Chains local shard layers with optional peer shard layers for whole-engine capability checks.
+fn shard_layers<'a, 'b>(
+    local: &'b [GlmfLayer<'a>],
+    peer: Option<&'b [GlmfLayer<'a>]>,
+) -> impl Iterator<Item = &'b GlmfLayer<'a>> + Clone {
+    local.iter().chain(peer.into_iter().flatten())
+}
+
+/// Evaluates checkpoint eligibility and missing `*_live` program/ABI requirements for
+/// zero-waste bucketed decode graphs (`DECODE_GRAPH_BUCKETS=auto|on`).
+///
+/// `layers` intentionally spans all shard layers (`all_layers` = local `weights.layers`
+/// chained with `peer.layers`): in a multi-peer TP2 topology, peer MoE layers execute
+/// against the same shared [`Programs`] catalog (`self.programs`) and dispatch
+/// `glmf_router_scores_live` / `glmf_expert_input_quant_live` when bucketed decode is active.
+/// Checking MoE presence (`!l.dense`) across all layers ensures an all-dense local shard
+/// paired with a peer holding MoE layers still requires both MoE `*_live` programs and fails
+/// closed (`on`) or disables bucketing (`auto`) if either is absent.
 fn evaluate_live_decode_requirements<'a, 'b>(
     caps: &LiveDecodeCaps,
     layers: impl IntoIterator<Item = &'b GlmfLayer<'a>> + Clone,
@@ -2058,7 +2077,7 @@ impl<'a> GlmfEngine<'a> {
             prefill_slots: RefCell::new(Vec::new()),
             experts: None, packed_row_cap: Cell::new(None), packed_programs: Default::default(), tp2: None, local: None, expert_routing: None, dense_nvfp4: None, profile: RefCell::new([0.0; 3]), graphs: RefCell::new(GraphBank::with_family("glm5_flash")),
             use_graphs: true,
-            decode_graph_buckets: DecodeGraphBuckets::Off,
+            decode_graph_buckets: DecodeGraphBuckets::Auto,
             decode_buckets_active: Cell::new(false),
             active_live_rows_ptr: [Cell::new(std::ptr::null()), Cell::new(std::ptr::null())],
             graph_cycles: RefCell::new(None),
@@ -2144,8 +2163,10 @@ impl<'a> GlmfEngine<'a> {
             index_cache: self.index_cache,
             context_split: self.context.is_some(),
         };
-        let all_layers = self.weights.layers.iter()
-            .chain(self.peer.iter().flat_map(|p| p.layers.iter()));
+        let all_layers = shard_layers(
+            &self.weights.layers,
+            self.peer.as_ref().map(|p| p.layers.as_slice()),
+        );
         evaluate_live_decode_requirements(
             &caps,
             all_layers,
@@ -6407,6 +6428,7 @@ mod decode_extent_tests {
 
     #[test]
     fn decode_graph_buckets_gates_threshold_checks_and_use_graphs_contract() -> Result<()> {
+        assert_eq!(DecodeGraphBuckets::default(), DecodeGraphBuckets::Auto);
         let buckets = zero_waste_row_buckets(64);
         let ok_elig = BucketEligibility { use_graphs: true, layer_execution: false, native: false };
         let no_graphs = BucketEligibility { use_graphs: false, layer_execution: false, native: false };
@@ -6647,6 +6669,117 @@ mod decode_extent_tests {
             "dense_trellis_k6_fused_k8_missing_live",
             "libcuteafd_native.so:*_live_abi",
         ]);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_peer_all_dense_local_with_peer_moe_requires_moe_live_programs() -> Result<()> {
+        use crate::shared::placement::layers::AttentionShare;
+        use serde_json::json;
+        use std::collections::{BTreeMap, HashMap};
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+
+        let dummy_entry = |name: &str| json!({
+            "name": name, "capacity_rows": 64,
+            "pointers": [{"name": "x"}, {"name": "live_rows_ptr"}],
+            "scalars": [{"type": "int32"}],
+            "scratch_bytes_at_capacity": {},
+            "geometry": {"live_rows": true},
+        });
+        let dense_entries = vec![
+            dummy_entry("glmf_mhc_pre_live"),
+            dummy_entry("glmf_mhc_post_live"),
+            dummy_entry("glmf_mhc_post_pre_m64_live"),
+            dummy_entry("glmf_head_live"),
+            dummy_entry("glmf_add_live"),
+            dummy_entry("glmf2_kda_m64_live"),
+            dummy_entry("glmf2_ffn_i6144_m64_live"),
+            dummy_entry("glmf2_ffn_i1024_m64_live"),
+        ];
+        fixture.register_programs(&library, &dense_entries)?;
+        let dense_programs = library.programs()?.with_manifest_value(json!({"programs": dense_entries}))?;
+
+        let caps = LiveDecodeCaps {
+            has_live_decode_abi: true,
+            decode_rows: 64,
+            ranks: 2,
+            dense_intermediate: 12288,
+            moe_intermediate: 2048,
+            kda_state: KdaState::F32,
+            kda_output_shard: false,
+            kda_fp32_partials: false,
+            index_cache: IndexCache::Keys,
+            context_split: false,
+        };
+        let local_layers = vec![GlmfLayer::for_live_admission_test(
+            GlmNextAttention::Kda, true, true, AttentionShare::Split, HashMap::new(), BTreeMap::new(),
+        )];
+        let peer_layers = vec![GlmfLayer::for_live_admission_test(
+            GlmNextAttention::Kda, false, true, AttentionShare::Split, HashMap::new(), BTreeMap::new(),
+        )];
+
+        let ok_elig = BucketEligibility { use_graphs: true, layer_execution: false, native: false };
+        let buckets = zero_waste_row_buckets(64);
+        let aligned = |b: &[usize]| check_bucket_thresholds(b, &glmf_projection_thresholds());
+
+        // All-dense local shard alone does not require MoE *_live programs.
+        let local_only = evaluate_live_decode_requirements(
+            &caps, shard_layers(&local_layers, None), &dense_programs, [],
+        );
+        assert!(local_only.ineligible.is_empty(), "{:?}", local_only.ineligible);
+        assert!(local_only.missing.is_empty(), "{:?}", local_only.missing);
+
+        // With a peer holding MoE layers over the shared Programs catalog, both MoE *_live
+        // programs are required and reported missing when absent.
+        let multi_peer = evaluate_live_decode_requirements(
+            &caps, shard_layers(&local_layers, Some(&peer_layers)), &dense_programs, [],
+        );
+        assert!(multi_peer.ineligible.is_empty(), "{:?}", multi_peer.ineligible);
+        assert_eq!(multi_peer.missing, vec![
+            "glmf_expert_input_quant_live",
+            "glmf_router_scores_live",
+        ]);
+        assert!(!resolve_decode_graph_buckets(
+            DecodeGraphBuckets::Auto,
+            ok_elig,
+            buckets,
+            || evaluate_live_decode_requirements(
+                &caps, shard_layers(&local_layers, Some(&peer_layers)), &dense_programs, [],
+            ),
+            aligned,
+        )?);
+        let err = resolve_decode_graph_buckets(
+            DecodeGraphBuckets::On,
+            ok_elig,
+            buckets,
+            || evaluate_live_decode_requirements(
+                &caps, shard_layers(&local_layers, Some(&peer_layers)), &dense_programs, [],
+            ),
+            aligned,
+        ).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("glmf_expert_input_quant_live") && msg.contains("glmf_router_scores_live"), "{msg}");
+
+        // Once both MoE *_live programs exist in the shared catalog, multi-peer evaluation succeeds.
+        let mut full_entries = dense_entries;
+        full_entries.push(dummy_entry("glmf_router_scores_live"));
+        full_entries.push(dummy_entry("glmf_expert_input_quant_live"));
+        fixture.register_programs(&library, &full_entries)?;
+        let full_programs = library.programs()?.with_manifest_value(json!({"programs": full_entries}))?;
+        let ready = evaluate_live_decode_requirements(
+            &caps, shard_layers(&local_layers, Some(&peer_layers)), &full_programs, [],
+        );
+        assert!(ready.ineligible.is_empty(), "{:?}", ready.ineligible);
+        assert!(ready.missing.is_empty(), "{:?}", ready.missing);
+        assert!(resolve_decode_graph_buckets(
+            DecodeGraphBuckets::Auto, ok_elig, buckets,
+            || evaluate_live_decode_requirements(
+                &caps, shard_layers(&local_layers, Some(&peer_layers)), &full_programs, [],
+            ),
+            aligned,
+        )?);
         Ok(())
     }
 }

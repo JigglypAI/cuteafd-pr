@@ -200,7 +200,8 @@ def test_glm_text_cold_replay_uses_serving_decode_not_eager_scoring():
     assert "self.prefill_units_draft_end(" in prefill and "false, true, media" in prefill
     engine = (ROOT / "rust/crates/cuteafd-daemon/src/families/glm5_flash/engine.rs").read_text()
     scoring = engine.split("pub fn verify_media_device(", 1)[1].split("fn decode_step(", 1)[0]
-    assert "Some(media), true)" in scoring, "teacher-forced scoring remains eager"
+    assert "let has_media = !media.spans().is_empty();" in scoring
+    assert "has_media.then_some(media), has_media)" in scoring, "media teacher-forced scoring remains eager"
 
 
 def test_glm_serving_admits_and_precreates_all_reachable_workspaces():

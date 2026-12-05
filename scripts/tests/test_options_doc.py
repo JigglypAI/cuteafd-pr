@@ -517,6 +517,14 @@ def test_glmf_documents_lazy_exact_rows_and_working_set_reserve():
     assert "twice the largest measured single-capture growth" in text
 
 
+def test_glmf_decode_graph_buckets_defaults_to_auto():
+    assert all("DECODE_GRAPH_BUCKETS" not in lever["keys"] for lever in LEVERS)
+    assert DEFAULTS["DECODE_GRAPH_BUCKETS"] == "auto"
+    assert MATRIX["DECODE_GRAPH_BUCKETS"] == {column: column == "GLM Flash" for column in COLUMNS}
+    assert "DECODE_GRAPH_BUCKETS" in family_keys("glm5_flash")
+    assert "`DECODE_GRAPH_BUCKETS=off`" in DOC.read_text()
+
+
 def test_minimax_bundled_dspark_is_a_family_default_not_an_optional_lever():
     assert all("MiniMax" not in lever["families"] for lever in LEVERS if "SPECULATOR" in lever["keys"])
     assert "SPECULATOR" in family_keys("minimax_m3")

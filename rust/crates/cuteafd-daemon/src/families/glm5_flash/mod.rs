@@ -66,9 +66,9 @@ pub(crate) struct EngineArgs {
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
-    /// Zero-waste `*d_live_rows` decode/verify graph buckets (`off`, `auto`, `on`):
+    /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto` default, `on`, `off`):
     /// bucket ladder `[1, 4, 8, 16, 32, 48, 64]` (plus `[96, 128]` for wide decode).
-    #[arg(long, value_enum, default_value_t = engine::DecodeGraphBuckets::Off)]
+    #[arg(long, value_enum, default_value_t = engine::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: engine::DecodeGraphBuckets,
     /// Packed prefill arithmetic policy. Unset: unrestricted serving, exact --packed-check.
     #[arg(long, value_enum)]
@@ -749,8 +749,8 @@ mod draft_cli_tests {
     }
 
     #[test]
-    fn decode_graph_buckets_defaults_to_off_and_rejects_on_without_graphs() {
-        assert_eq!(parse(&[]).decode_graph_buckets, engine::DecodeGraphBuckets::Off);
+    fn decode_graph_buckets_defaults_to_auto_and_rejects_on_without_graphs() {
+        assert_eq!(parse(&[]).decode_graph_buckets, engine::DecodeGraphBuckets::Auto);
         for (value, expected) in [
             ("off", engine::DecodeGraphBuckets::Off),
             ("auto", engine::DecodeGraphBuckets::Auto),
