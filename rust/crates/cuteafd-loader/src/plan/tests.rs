@@ -1085,7 +1085,7 @@ fn assert_planned_qwen4_moe_concurrency_matrix() {
         let mut options = wave_plan_options(dir.path(), 0);
         options.vision = MediaMode::Off;
         options.audio = MediaMode::Off;
-        options.attention_placement = Some(AttentionPlacement::Layers);
+        options.attention_placement = None; // actual local default; explicit layers is the generic peer-pair selector
         options.draft_ownership = Some(spec::DraftOwnership::None);
         let layout = options.layout.as_mut().unwrap();
         layout.native_mtp_layers = 0;
@@ -1100,6 +1100,9 @@ fn assert_planned_qwen4_moe_concurrency_matrix() {
         assert!(!report.fits && !report.placement_supported && !report.executable() && !report.wip_launchable());
         match cuteafd_core::concurrency::validate("qwen4_moe", c) {
             Ok(()) => {
+                assert_eq!(report.attention_placement, AttentionPlacement::Layers);
+                assert!(report.config_error.is_none());
+                assert!(report.hints.iter().any(|hint| hint.what.contains("sealed qwen4moe program kit")));
                 assert!(report.hints.iter().any(|hint|
                     hint.what.contains("planned family has no executable serving admission")),
                     "{}", render(&report));
