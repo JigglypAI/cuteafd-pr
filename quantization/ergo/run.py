@@ -26,6 +26,7 @@ from ergo.dataflow import (
     ResidualSpill,
     RowTransfer,
     SlotReplay,
+    SpillGate,
     async_write_activations,
     load_core_layer,
     prefetch_stage_records,
@@ -59,6 +60,19 @@ NUMERICAL_FILES = [
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _watch_residual_spill(spill, boundary_holder, spill_gate):
+    """Release boundary_gpu and enable W=4 slots only when ResidualSpill succeeds."""
+    try:
+        spill.wait()
+    except BaseException as exc:
+        # Never enable extra worker slots or drop boundary_holder on spill failure;
+        # propagate the error immediately so fit_experts aborts and layer() cleans up.
+        spill_gate.fail(exc)
+        return
+    boundary_holder.clear()
+    spill_gate.set()
 
 
 def frozen_identity(args):
@@ -401,99 +415,106 @@ class Wavefront:
                 target_bank.append(ord_idx, pin_bufs[slot][:n_rows])
                 pending_copy = None
 
-            for split in SPLITS:
-                offsets = offsets_by_split[split]
-                target_bank = o_bank[split]
-                for ordinal in range(self.counts[split]):
-                    lo, hi = offsets[ordinal], offsets[ordinal + 1]
-                    state = boundary_gpu[lo:hi].unsqueeze(0)
-                    o_in = attn_ctx.pre_o(module, state)
-                    finite_flag.logical_and_(torch.isfinite(o_in).all())
-                    flat_o = o_in.reshape(-1, recipe.HIDDEN)
-                    if split == "calibration":
-                        wo_acc.add(flat_o)
-                    else:
-                        tail = flat_o[-16:]
-                        wo_witness[wo_used:wo_used + len(tail)].copy_(tail)
-                        wo_used += len(tail)
-                    n = len(flat_o)
-                    flat_o.record_stream(copy_stream)
-                    copy_stream.wait_stream(torch.cuda.current_stream(device))
-                    with torch.cuda.stream(copy_stream):
-                        pin_bufs[pslot][:n].copy_(flat_o, non_blocking=True)
-                        pin_events[pslot].record(copy_stream)
+            try:
+                for split in SPLITS:
+                    offsets = offsets_by_split[split]
+                    target_bank = o_bank[split]
+                    for ordinal in range(self.counts[split]):
+                        lo, hi = offsets[ordinal], offsets[ordinal + 1]
+                        state = boundary_gpu[lo:hi].unsqueeze(0)
+                        o_in = attn_ctx.pre_o(module, state)
+                        finite_flag.logical_and_(torch.isfinite(o_in).all())
+                        flat_o = o_in.reshape(-1, recipe.HIDDEN)
+                        if split == "calibration":
+                            wo_acc.add(flat_o)
+                        else:
+                            tail = flat_o[-16:]
+                            wo_witness[wo_used:wo_used + len(tail)].copy_(tail)
+                            wo_used += len(tail)
+                        n = len(flat_o)
+                        flat_o.record_stream(copy_stream)
+                        copy_stream.wait_stream(torch.cuda.current_stream(device))
+                        with torch.cuda.stream(copy_stream):
+                            pin_bufs[pslot][:n].copy_(flat_o, non_blocking=True)
+                            pin_events[pslot].record(copy_stream)
+                        drain_o_copy()
+                        pending_copy = (pslot, target_bank, ordinal, n)
+                        pslot ^= 1
                     drain_o_copy()
-                    pending_copy = (pslot, target_bank, ordinal, n)
-                    pslot ^= 1
-                drain_o_copy()
-                target_bank.seal()
-            if not finite_flag.item():
-                raise ValueError(f"non-finite Ergo activation in {label}-o-input")
-            wo_pre = (core_raw(wo_acc), wo_witness[:wo_used])
-            del wo_acc, wo_witness
-            fit("attention.wo", module.self_attn.o_proj.weight, None, precomputed=wo_pre, release=False)
-            del wo_pre
+                    target_bank.seal()
+                if not finite_flag.item():
+                    raise ValueError(f"non-finite Ergo activation in {label}-o-input")
+                wo_pre = (core_raw(wo_acc), wo_witness[:wo_used])
+                del wo_acc, wo_witness
+                fit("attention.wo", module.self_attn.o_proj.weight, None, precomputed=wo_pre, release=False)
+                del wo_pre
 
-            # Pass 3: ZERO disk I/O! In-place residual over boundary_gpu + in-place ffn_in over o_bank.
-            transfer = RowTransfer(max_len, recipe.HIDDEN, device)
-            for split in SPLITS:
-                offsets = offsets_by_split[split]
-                bank = o_bank[split]
-                is_cal = split == "calibration"
-                if index:
-                    choices = torch.empty((self.tokens[split], 8), dtype=torch.int64)
-                    weights = torch.empty((self.tokens[split], 8), dtype=torch.float32)
-                    neighbors = torch.empty((self.tokens[split], 8), dtype=torch.int32) if is_cal else None
-                    cand_weights = torch.empty((self.tokens[split], 8), dtype=torch.float32) if is_cal else None
-                pending_ffn = None
-
-                def drain_ffn_copy():
-                    nonlocal pending_ffn
-                    if pending_ffn is None:
-                        return
-                    slot, l_lo, l_hi = pending_ffn
-                    pin_events[slot].synchronize()
-                    bank.latent[l_lo:l_hi].copy_(pin_bufs[slot][:l_hi - l_lo])
+                # Pass 3: ZERO disk I/O! In-place residual over boundary_gpu + in-place ffn_in over o_bank.
+                transfer = RowTransfer(max_len, recipe.HIDDEN, device)
+                for split in SPLITS:
+                    offsets = offsets_by_split[split]
+                    bank = o_bank[split]
+                    is_cal = split == "calibration"
+                    if index:
+                        choices = torch.empty((self.tokens[split], 8), dtype=torch.int64)
+                        weights = torch.empty((self.tokens[split], 8), dtype=torch.float32)
+                        neighbors = torch.empty((self.tokens[split], 8), dtype=torch.int32) if is_cal else None
+                        cand_weights = torch.empty((self.tokens[split], 8), dtype=torch.float32) if is_cal else None
                     pending_ffn = None
 
-                for ordinal in range(self.counts[split]):
-                    gpu_lo, gpu_hi = offsets[ordinal], offsets[ordinal + 1]
-                    l_lo, l_hi = bank.offsets[ordinal], bank.offsets[ordinal + 1]
-                    o_gpu = transfer.copy(bank.latent[l_lo:l_hi]).unsqueeze(0)
-                    state = boundary_gpu[gpu_lo:gpu_hi].unsqueeze(0)
-                    res = forward.attention_residual(module, state, o_gpu)
-                    boundary_gpu[gpu_lo:gpu_hi].copy_(res.squeeze(0))
-                    ffn_in = forward.feed_forward_input(module, res).reshape(-1, recipe.HIDDEN)
-                    finite_flag.logical_and_(torch.isfinite(res).all() & torch.isfinite(ffn_in).all())
-                    if index:
-                        logits, gamma, ids = mlp.gate(ffn_in)
-                        if logits.dtype != torch.float32 or ids.shape != (len(ffn_in), mlp.gate.top_k):
-                            raise ValueError("invalid native Ergo routing outputs")
-                        finite_flag.logical_and_(torch.isfinite(logits).all())
-                        choices[l_lo:l_hi].copy_(ids, non_blocking=False)
-                        weights[l_lo:l_hi].copy_(gamma, non_blocking=False)
-                        if is_cal:
-                            near, nweights = candidates(mlp.gate, logits, ids, ffn_in.dtype)
-                            neighbors[l_lo:l_hi].copy_(near, non_blocking=False)
-                            cand_weights[l_lo:l_hi].copy_(nweights, non_blocking=False)
-                    n = l_hi - l_lo
-                    ffn_in.record_stream(copy_stream)
-                    copy_stream.wait_stream(torch.cuda.current_stream(device))
-                    with torch.cuda.stream(copy_stream):
-                        pin_bufs[pslot][:n].copy_(ffn_in, non_blocking=True)
-                        pin_events[pslot].record(copy_stream)
+                    def drain_ffn_copy():
+                        nonlocal pending_ffn
+                        if pending_ffn is None:
+                            return
+                        slot, l_lo, l_hi = pending_ffn
+                        pin_events[slot].synchronize()
+                        bank.latent[l_lo:l_hi].copy_(pin_bufs[slot][:l_hi - l_lo])
+                        pending_ffn = None
+
+                    for ordinal in range(self.counts[split]):
+                        gpu_lo, gpu_hi = offsets[ordinal], offsets[ordinal + 1]
+                        l_lo, l_hi = bank.offsets[ordinal], bank.offsets[ordinal + 1]
+                        o_gpu = transfer.copy(bank.latent[l_lo:l_hi]).unsqueeze(0)
+                        state = boundary_gpu[gpu_lo:gpu_hi].unsqueeze(0)
+                        res = forward.attention_residual(module, state, o_gpu)
+                        boundary_gpu[gpu_lo:gpu_hi].copy_(res.squeeze(0))
+                        ffn_in = forward.feed_forward_input(module, res).reshape(-1, recipe.HIDDEN)
+                        finite_flag.logical_and_(torch.isfinite(res).all() & torch.isfinite(ffn_in).all())
+                        if index:
+                            logits, gamma, ids = mlp.gate(ffn_in)
+                            if logits.dtype != torch.float32 or ids.shape != (len(ffn_in), mlp.gate.top_k):
+                                raise ValueError("invalid native Ergo routing outputs")
+                            finite_flag.logical_and_(torch.isfinite(logits).all())
+                            choices[l_lo:l_hi].copy_(ids, non_blocking=False)
+                            weights[l_lo:l_hi].copy_(gamma, non_blocking=False)
+                            if is_cal:
+                                near, nweights = candidates(mlp.gate, logits, ids, ffn_in.dtype)
+                                neighbors[l_lo:l_hi].copy_(near, non_blocking=False)
+                                cand_weights[l_lo:l_hi].copy_(nweights, non_blocking=False)
+                        n = l_hi - l_lo
+                        ffn_in.record_stream(copy_stream)
+                        copy_stream.wait_stream(torch.cuda.current_stream(device))
+                        with torch.cuda.stream(copy_stream):
+                            pin_bufs[pslot][:n].copy_(ffn_in, non_blocking=True)
+                            pin_events[pslot].record(copy_stream)
+                        drain_ffn_copy()
+                        pending_ffn = (pslot, l_lo, l_hi)
+                        pslot ^= 1
                     drain_ffn_copy()
-                    pending_ffn = (pslot, l_lo, l_hi)
-                    pslot ^= 1
-                drain_ffn_copy()
-                if not finite_flag.item():
-                    raise ValueError(f"non-finite Ergo activation in {label}-residual/{split}")
-                banks[split] = (
-                    ErgoRoutes.from_bank(bank, choices, weights, recipe.EXPERTS,
-                                         neighbors=neighbors, candidate_weights=cand_weights)
-                    if index else bank
-                )
-            del transfer, o_bank, pin_bufs, pin_events, copy_stream
+                    if not finite_flag.item():
+                        raise ValueError(f"non-finite Ergo activation in {label}-residual/{split}")
+                    banks[split] = (
+                        ErgoRoutes.from_bank(bank, choices, weights, recipe.EXPERTS,
+                                             neighbors=neighbors, candidate_weights=cand_weights)
+                        if index else bank
+                    )
+                del transfer
+            finally:
+                try:
+                    copy_stream.synchronize()
+                except RuntimeError:
+                    pass
+                del o_bank, pin_bufs, pin_events, copy_stream
 
         del attn_ctx
         spill_stage = label + "-residual-spill"
@@ -605,14 +626,13 @@ class Wavefront:
             replay = None
             if index:
                 if spill is not None:
-                    spill_gate = threading.Event()
-                    def _watch_spill():
-                        try:
-                            spill.wait()
-                        finally:
-                            boundary_holder.clear()
-                            spill_gate.set()
-                    spill_watcher = threading.Thread(target=_watch_spill, name="ergo-spill-watch", daemon=True)
+                    spill_gate = SpillGate()
+                    spill_watcher = threading.Thread(
+                        target=_watch_residual_spill,
+                        args=(spill, boundary_holder, spill_gate),
+                        name="ergo-spill-watch",
+                        daemon=True,
+                    )
                     spill_watcher.start()
 
                 def commit_experts(layer, start, stop, packed, measured):

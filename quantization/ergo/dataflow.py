@@ -8,6 +8,7 @@ No unsummed output is written to disk.
 """
 from __future__ import annotations
 
+import collections
 import importlib
 import math
 import os
@@ -18,6 +19,115 @@ import threading
 import torch
 
 from . import recipe
+
+
+class _BoundedChannel:
+    """Stop-aware bounded SPSC channel with non-blocking close, fail, and abort."""
+
+    def __init__(self, maxsize: int):
+        self._maxsize = max(1, int(maxsize))
+        self._cv = threading.Condition()
+        self._buf = collections.deque()
+        self._closed = False
+        self._aborted = False
+        self._error: BaseException | None = None
+
+    def is_aborted(self) -> bool:
+        with self._cv:
+            return self._aborted
+
+    def put(self, item) -> bool:
+        """Enqueue item, blocking while full unless aborted/closed. Returns False if stopped."""
+        with self._cv:
+            while len(self._buf) >= self._maxsize and not self._aborted and not self._closed:
+                self._cv.wait()
+            if self._aborted or self._closed:
+                return False
+            self._buf.append(item)
+            self._cv.notify_all()
+            return True
+
+    def close(self) -> None:
+        """Signal normal EOF without blocking, even when buffer is full."""
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+
+    def fail(self, exc: BaseException, *, drop_buffered: bool = False) -> None:
+        """Record a terminal error without blocking, even when buffer is full."""
+        with self._cv:
+            if self._error is None:
+                self._error = exc
+            if drop_buffered:
+                self._buf.clear()
+                self._aborted = True
+            self._closed = True
+            self._cv.notify_all()
+
+    def abort(self) -> None:
+        """Stop both sides immediately, clearing buffered items and waking all waiters."""
+        with self._cv:
+            self._aborted = True
+            self._buf.clear()
+            self._cv.notify_all()
+
+    def get(self):
+        """Return (True, item), (False, None) on clean EOF/abort, or raise recorded error."""
+        with self._cv:
+            while not self._buf and not self._closed and not self._aborted and self._error is None:
+                self._cv.wait()
+            if self._buf:
+                item = self._buf.popleft()
+                self._cv.notify_all()
+                return True, item
+            if self._error is not None:
+                raise self._error
+            return False, None
+
+
+class SpillGate:
+    """Gate extra expert workers behind ResidualSpill completion; fail-closed on spill error."""
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._ready = False
+        self._error: BaseException | None = None
+
+    def set(self) -> None:
+        """Enable extra worker slots only after spill succeeded and VRAM was released."""
+        with self._cv:
+            if self._error is None:
+                self._ready = True
+                self._cv.notify_all()
+
+    def fail(self, exc: BaseException) -> None:
+        """Record spill failure without enabling extra worker slots."""
+        with self._cv:
+            if self._error is None:
+                self._error = exc
+            self._ready = False
+            self._cv.notify_all()
+
+    def is_set(self) -> bool:
+        with self._cv:
+            return self._ready and self._error is None
+
+    def has_error(self) -> bool:
+        with self._cv:
+            return self._error is not None
+
+    def check_error(self) -> None:
+        with self._cv:
+            err = self._error
+        if err is not None:
+            raise err
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Return True only when enabled without error; False on timeout or error."""
+        with self._cv:
+            if not self._ready and self._error is None:
+                self._cv.wait(timeout=timeout)
+            return self._ready and self._error is None
 
 
 def _fadvise_dontneed(fd: int, offset: int = 0, length: int = 0) -> None:
@@ -295,14 +405,16 @@ class ResidualSpill:
 
     def _write(self):
         fd = None
+        copy_stream = None
+        host_bufs = None
         try:
             is_cuda = self._device.type == "cuda"
             if is_cuda:
                 torch.cuda.set_device(self._device)
                 copy_stream = torch.cuda.Stream(device=self._device)
                 copy_stream.wait_event(self._ready_event)
-            else:
-                copy_stream = None
+                if self._tensor is not None:
+                    self._tensor.record_stream(copy_stream)
             host_bufs = [
                 torch.empty((self._chunk_rows, self.width), dtype=self.dtype,
                             device="cpu", pin_memory=is_cuda)
@@ -360,9 +472,21 @@ class ResidualSpill:
         except BaseException as exc:
             self._error = exc
         finally:
+            # Drain any in-flight D2H copies on copy_stream BEFORE closing/releasing
+            # pinned host buffers, dropping self._tensor, or signalling completion.
+            if copy_stream is not None:
+                try:
+                    copy_stream.synchronize()
+                except BaseException as sync_exc:
+                    if self._error is None:
+                        self._error = sync_exc
             if fd is not None:
-                os.close(fd)
-            # Drop GPU tensor reference as soon as spill finishes so caller can release VRAM.
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            host_bufs = None
+            # Drop GPU tensor reference only after copy_stream is fully drained.
             self._tensor = None
             self._done.set()
 
@@ -470,16 +594,25 @@ class ResidualSpill:
         finally:
             stop.set()
             thread.join()
+            if copy_stream is not None:
+                try:
+                    copy_stream.synchronize()
+                except RuntimeError:
+                    pass
 
     def cleanup(self):
-        self.wait()
-        if self.path.exists():
-            self.path.unlink()
-        if self.directory.exists():
-            try:
-                self.directory.rmdir()
-            except OSError:
-                pass
+        self._done.wait()
+        try:
+            if self.path.exists():
+                self.path.unlink()
+            if self.directory.exists():
+                try:
+                    self.directory.rmdir()
+                except OSError:
+                    pass
+        finally:
+            if self._error is not None:
+                raise self._error
 
 
 def prefetch_stage_records(stages, stage_name, device, *, start=0, depth=2):
@@ -493,15 +626,14 @@ def prefetch_stage_records(stages, stage_name, device, *, start=0, depth=2):
         return
     dev = torch.device(device)
     is_cuda = dev.type == "cuda"
-    ready_q = queue.Queue(maxsize=max(1, int(depth)))
-    stop = threading.Event()
+    ch = _BoundedChannel(maxsize=max(1, int(depth)))
     stage_dir = stages.directory(stage_name)
 
     def reader():
         last_file = None
         try:
             for index in range(start, total):
-                if stop.is_set():
+                if ch.is_aborted():
                     return
                 entry = entries[index]
                 filename = entry["filename"]
@@ -517,12 +649,8 @@ def prefetch_stage_records(stages, stage_name, device, *, start=0, depth=2):
                 last_file = filename
                 payload = stages.read_batch(stage_name, index, device="cpu")
                 state = payload["state"]
-                while not stop.is_set():
-                    try:
-                        ready_q.put((index, state), timeout=0.05)
-                        break
-                    except queue.Full:
-                        continue
+                if not ch.put((index, state)):
+                    return
             if last_file is not None:
                 try:
                     fd = os.open(stage_dir / last_file, os.O_RDONLY)
@@ -533,28 +661,21 @@ def prefetch_stage_records(stages, stage_name, device, *, start=0, depth=2):
                 except OSError:
                     pass
         except BaseException as exc:
-            ready_q.put(exc)
+            ch.fail(exc)
         finally:
-            ready_q.put(None)
+            ch.close()
 
     thread = threading.Thread(target=reader, name="ergo-stage-prefetch", daemon=True)
     thread.start()
     try:
         while True:
-            item = ready_q.get()
-            if item is None:
+            ok, item = ch.get()
+            if not ok:
                 break
-            if isinstance(item, BaseException):
-                raise item
             index, state = item
             yield index, state.to(dev, non_blocking=is_cuda)
     finally:
-        stop.set()
-        while True:
-            try:
-                ready_q.get_nowait()
-            except queue.Empty:
-                break
+        ch.abort()
         thread.join()
 
 
@@ -571,9 +692,10 @@ def async_write_activations(stages, name, produce, count, *,
             raise ValueError("committed activation count differs from the frozen prompt count")
         return prior
 
-    item_q = queue.Queue(maxsize=max(1, int(depth)))
+    ch = _BoundedChannel(maxsize=max(1, int(depth)))
     free_q = queue.Queue()
     start_ready = threading.Event()
+    consumer_started = [False]
     writer_error = []
     start_box = []
     result_box = []
@@ -582,13 +704,12 @@ def async_write_activations(stages, name, produce, count, *,
     def writer():
         def consumer(first):
             start_box.append(first)
+            consumer_started[0] = True
             start_ready.set()
             while True:
-                item = item_q.get()
-                if item is None:
+                ok, item = ch.get()
+                if not ok:
                     break
-                if isinstance(item, BaseException):
-                    raise item
                 index, cpu_state, ev, buf, fin_cpu = item
                 if ev is not None:
                     ev.synchronize()
@@ -621,8 +742,12 @@ def async_write_activations(stages, name, produce, count, *,
             result_box.append(res)
         except BaseException as exc:
             writer_error.append(exc)
-            start_ready.set()
             stop.set()
+            ch.abort()
+        finally:
+            stop.set()
+            ch.abort()
+            start_ready.set()
 
     thread = threading.Thread(target=writer, name="ergo-stage-writer", daemon=True)
     thread.start()
@@ -630,76 +755,92 @@ def async_write_activations(stages, name, produce, count, *,
     if writer_error:
         thread.join()
         raise writer_error[0]
-    first = start_box[0] if start_box else count
+    if not consumer_started[0]:
+        # Full resumed journal lacked manifest.json; write_activations committed it
+        # directly without invoking consumer(first), so no producer run is needed.
+        thread.join()
+        if writer_error:
+            raise writer_error[0]
+        return result_box[0]
+    first = start_box[0]
 
     copy_stream = None
     pool_initialized = False
     pool_slots = max(2, int(depth) + 1)
+    gen = None
     try:
-        if first < count:
-            for index, state in produce(first):
-                if stop.is_set():
-                    break
-                if state.is_cuda:
-                    if copy_stream is None:
-                        copy_stream = torch.cuda.Stream(device=state.device)
-                    if not pool_initialized:
-                        # Reuse a bounded pool of pinned host buffers (max 2048 tokens)
-                        # to avoid per-record cudaHostAlloc syscalls.
-                        cap = max(2048, state.shape[-2] if state.ndim >= 2 else state.numel())
-                        width = state.shape[-1]
-                        for _ in range(pool_slots):
-                            free_q.put((
-                                torch.empty((cap, width), dtype=state.dtype, device="cpu", pin_memory=True),
-                                torch.empty((), dtype=torch.bool, device="cpu", pin_memory=True),
-                            ))
-                        pool_initialized = True
-                    while not stop.is_set():
-                        try:
-                            buf = free_q.get(timeout=0.05)
-                            break
-                        except queue.Empty:
-                            continue
-                    else:
-                        break
-                    host_tensor, fin_cpu = buf
-                    flat = state.reshape(-1, state.shape[-1])
-                    if len(flat) > len(host_tensor):
-                        host_tensor = torch.empty((len(flat), state.shape[-1]), dtype=state.dtype,
-                                                  device="cpu", pin_memory=True)
-                        buf = (host_tensor, fin_cpu)
-                    fin_gpu = torch.isfinite(state).all()
-                    state.record_stream(copy_stream)
-                    fin_gpu.record_stream(copy_stream)
-                    copy_stream.wait_stream(torch.cuda.current_stream(state.device))
-                    with torch.cuda.stream(copy_stream):
-                        cpu_view = host_tensor[:len(flat)].reshape(state.shape)
-                        cpu_view.copy_(state, non_blocking=True)
-                        fin_cpu.copy_(fin_gpu, non_blocking=True)
-                        ev = torch.cuda.Event()
-                        ev.record(copy_stream)
-                    payload = (index, cpu_view, ev, buf, fin_cpu)
-                else:
-                    if not torch.isfinite(state).all().item():
-                        raise ValueError(f"non-finite Ergo activation in {name}/{index}")
-                    payload = (index, state.detach().cpu().contiguous(), None, None, None)
-                while not stop.is_set():
-                    try:
-                        item_q.put(payload, timeout=0.05)
-                        break
-                    except queue.Full:
-                        continue
-            if not stop.is_set():
-                item_q.put(None)
-    except BaseException as exc:
-        stop.set()
         try:
-            item_q.put(exc, timeout=1.0)
-        except queue.Full:
-            pass
-        thread.join()
-        raise
-    thread.join()
+            if first < count:
+                gen = iter(produce(first))
+                for index, state in gen:
+                    if stop.is_set():
+                        break
+                    if state.is_cuda:
+                        if copy_stream is None:
+                            copy_stream = torch.cuda.Stream(device=state.device)
+                        if not pool_initialized:
+                            # Reuse a bounded pool of pinned host buffers (max 2048 tokens)
+                            # to avoid per-record cudaHostAlloc syscalls.
+                            cap = max(2048, state.shape[-2] if state.ndim >= 2 else state.numel())
+                            width = state.shape[-1]
+                            for _ in range(pool_slots):
+                                free_q.put((
+                                    torch.empty((cap, width), dtype=state.dtype, device="cpu", pin_memory=True),
+                                    torch.empty((), dtype=torch.bool, device="cpu", pin_memory=True),
+                                ))
+                            pool_initialized = True
+                        while not stop.is_set():
+                            try:
+                                buf = free_q.get(timeout=0.05)
+                                break
+                            except queue.Empty:
+                                continue
+                        else:
+                            break
+                        host_tensor, fin_cpu = buf
+                        flat = state.reshape(-1, state.shape[-1])
+                        if len(flat) > len(host_tensor):
+                            host_tensor = torch.empty((len(flat), state.shape[-1]), dtype=state.dtype,
+                                                      device="cpu", pin_memory=True)
+                            buf = (host_tensor, fin_cpu)
+                        fin_gpu = torch.isfinite(state).all()
+                        state.record_stream(copy_stream)
+                        fin_gpu.record_stream(copy_stream)
+                        copy_stream.wait_stream(torch.cuda.current_stream(state.device))
+                        with torch.cuda.stream(copy_stream):
+                            cpu_view = host_tensor[:len(flat)].reshape(state.shape)
+                            cpu_view.copy_(state, non_blocking=True)
+                            fin_cpu.copy_(fin_gpu, non_blocking=True)
+                            ev = torch.cuda.Event()
+                            ev.record(copy_stream)
+                        payload = (index, cpu_view, ev, buf, fin_cpu)
+                    else:
+                        if not torch.isfinite(state).all().item():
+                            raise ValueError(f"non-finite Ergo activation in {name}/{index}")
+                        payload = (index, state.detach().cpu().contiguous(), None, None, None)
+                    if not ch.put(payload):
+                        break
+            ch.close()
+        except BaseException as exc:
+            stop.set()
+            ch.fail(exc, drop_buffered=True)
+            raise
+        finally:
+            try:
+                if gen is not None and hasattr(gen, "close"):
+                    gen.close()
+            except BaseException as close_exc:
+                stop.set()
+                ch.fail(close_exc, drop_buffered=True)
+                raise
+            finally:
+                thread.join()
+    finally:
+        if copy_stream is not None:
+            try:
+                copy_stream.synchronize()
+            except RuntimeError:
+                pass
     if writer_error:
         raise writer_error[0]
     return result_box[0]
@@ -761,6 +902,36 @@ def replay_owner_bytes(tile_rows=REPLAY_ROWS, chunk_rows=EXPERT_CHUNK_ROWS):
     }
 
 
+def _iter_replay_batches(stages, items, *, depth=4):
+    """Read SlotReplay stage batches ahead on a background thread using a stop-aware channel."""
+    ch = _BoundedChannel(maxsize=max(1, int(depth)))
+
+    def _reader():
+        try:
+            for name, offset, e in items:
+                if ch.is_aborted():
+                    return
+                values = stages.read_batch(name, offset)
+                if not ch.put((name, e, values)):
+                    return
+        except BaseException as exc:
+            ch.fail(exc, drop_buffered=True)
+        finally:
+            ch.close()
+
+    reader = threading.Thread(target=_reader, name="ergo-replay-load", daemon=True)
+    reader.start()
+    try:
+        while True:
+            ok, item = ch.get()
+            if not ok:
+                break
+            yield item
+    finally:
+        ch.abort()
+        reader.join()
+
+
 class SlotReplay:
     """Bounded, native-order causal replay of serialized K4 expert matrices.
 
@@ -794,59 +965,19 @@ class SlotReplay:
             for e in range(start, min(start + GROUP_SIZE, recipe.EXPERTS))
         ]
         if self.device.type == "cuda":
-            read_q = queue.Queue(maxsize=4)
-            stop = threading.Event()
-
-            def _reader():
-                try:
-                    for name, offset, e in items:
-                        if stop.is_set():
-                            return
-                        values = stages.read_batch(name, offset)
-                        while not stop.is_set():
-                            try:
-                                read_q.put((name, e, values), timeout=0.05)
-                                break
-                            except queue.Full:
-                                continue
-                except BaseException as exc:
-                    read_q.put(exc)
-                finally:
-                    read_q.put(None)
-
-            reader = threading.Thread(target=_reader, name="ergo-replay-load", daemon=True)
-            reader.start()
-            try:
-                while True:
-                    item = read_q.get()
-                    if item is None:
-                        break
-                    if isinstance(item, BaseException):
-                        raise item
-                    name, e, values = item
-                    keys = module_names(layer, e)
-                    if values.keys() != {f"{k}.{s}" for k in keys for s in SUFFIXES}:
-                        raise ValueError(f"invalid Ergo replay record {name}/{e}")
-                    for key, target in zip(keys, (self.up[e], self.down[e]), strict=True):
-                        packed = {suffix: values[f"{key}.{suffix}"] for suffix in SUFFIXES}
-                        target.copy_(decode(packed, target))
-            finally:
-                stop.set()
-                while True:
-                    try:
-                        read_q.get_nowait()
-                    except queue.Empty:
-                        break
-                reader.join()
+            source = _iter_replay_batches(stages, items, depth=4)
         else:
-            for name, offset, e in items:
-                values = stages.read_batch(name, offset)
+            source = ((name, e, stages.read_batch(name, offset)) for name, offset, e in items)
+        try:
+            for name, e, values in source:
                 keys = module_names(layer, e)
                 if values.keys() != {f"{k}.{s}" for k in keys for s in SUFFIXES}:
                     raise ValueError(f"invalid Ergo replay record {name}/{e}")
                 for key, target in zip(keys, (self.up[e], self.down[e]), strict=True):
                     packed = {suffix: values[f"{key}.{suffix}"] for suffix in SUFFIXES}
                     target.copy_(decode(packed, target))
+        finally:
+            source.close()
         self.allocate_scratch()
 
     def allocate_scratch(self):

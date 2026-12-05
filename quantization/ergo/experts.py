@@ -11,9 +11,9 @@ import torch
 from ernie55_flash.routing import recovered_covariance
 from hy4_flash.storage import HostExpertStaging
 from inkling2 import numerical
-from .dataflow import ExpertPrefetcher, ExpertSource
+from .dataflow import ExpertPrefetcher, ExpertSource, SpillGate
 from .hessian import DEFAULT_BLOCK_ROWS, FastHessianAccumulator
-from .production_core import _warmup_exl3_caches, run_on_slot, wait_slot
+from .production_core import _warmup_exl3_caches, is_slot_done, run_on_slot, slot_error, wait_slot
 from .routing import collect_routes
 from . import norm_objective, recipe
 
@@ -435,6 +435,21 @@ def _cuda_group_metadata(device):
     )
 
 
+def _spill_gate_has_error(spill_gate) -> bool:
+    if spill_gate is None:
+        return False
+    has_err = getattr(spill_gate, "has_error", None)
+    return bool(has_err()) if has_err is not None else False
+
+
+def _spill_gate_check_error(spill_gate) -> None:
+    if spill_gate is None:
+        return
+    check_err = getattr(spill_gate, "check_error", None)
+    if check_err is not None:
+        check_err()
+
+
 def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_group, *,
                           workers, async_commit, spill_gate=None):
     """Fit a contiguous list of uncommitted (start, stop, stage) groups concurrently."""
@@ -447,8 +462,11 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
     workers = max(1, min(int(workers), len(expert_ids)))
     if is_cuda and use_context:
         quant = _warmup_exl3_caches(device)
+        cache_ready = torch.cuda.Event()
+        cache_ready.record(torch.cuda.current_stream(device))
     else:
         quant = None
+        cache_ready = None
 
     use_prefetch = use_context and isinstance(expert_source, ExpertSource)
     lookahead = max(GROUP_SIZE, workers * 2)
@@ -458,6 +476,7 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
     failed_experts = {}
     fatal_error = [None]
     cancel_after = [expert_ids[-1] + 1]
+    active_workers = [workers]
     stop_all = threading.Event()
 
     committer = GroupCommitter(stages, layer_id, on_group) if async_commit else None
@@ -472,18 +491,24 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
     def worker_fn(slot):
         ctx = None
         stream = None
+        host_pair = None
+        sem_acquired = False
         try:
             # While an active ResidualSpill holds boundary_gpu (~71 GB), throttle
             # extra workers above 2 until spill completes and releases VRAM.
             if spill_gate is not None and slot >= 2:
                 while not stop_all.is_set():
+                    _spill_gate_check_error(spill_gate)
                     if spill_gate.wait(timeout=0.05):
                         break
+                _spill_gate_check_error(spill_gate)
                 if stop_all.is_set():
                     return
             if is_cuda:
                 torch.cuda.set_device(device)
                 stream = quant.get_quant_stream(device) if quant is not None else torch.cuda.Stream(device=device)
+                if cache_ready is not None:
+                    stream.wait_event(cache_ready)
             if use_context:
                 if is_cuda:
                     with torch.cuda.stream(stream):
@@ -492,14 +517,18 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
                     ctx = worker.make_worker_context(workers)
 
             while not stop_all.is_set():
+                _spill_gate_check_error(spill_gate)
                 # Respect bounded lookahead before claiming the next expert.
                 while not stop_all.is_set():
                     if inflight_sem.acquire(timeout=0.05):
+                        sem_acquired = True
                         break
+                    _spill_gate_check_error(spill_gate)
                 else:
                     return
                 if stop_all.is_set():
                     inflight_sem.release()
+                    sem_acquired = False
                     return
 
                 host_pair = None
@@ -508,12 +537,14 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
                         item = prefetcher.next_expert()
                         if item is None:
                             inflight_sem.release()
+                            sem_acquired = False
                             return
                         expert, host_pair = item
                     else:
                         with source_lock:
                             if idx_cursor[0] >= len(expert_ids):
                                 inflight_sem.release()
+                                sem_acquired = False
                                 return
                             expert = expert_ids[idx_cursor[0]]
                             idx_cursor[0] += 1
@@ -521,10 +552,16 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
                         if expert >= cancel_after[0]:
                             if host_pair is not None:
                                 prefetcher.release(host_pair, None)
+                                host_pair = None
                             inflight_sem.release()
+                            sem_acquired = False
                             return
                 except BaseException as exc:
+                    if host_pair is not None:
+                        prefetcher.release(host_pair, None)
+                        host_pair = None
                     inflight_sem.release()
+                    sem_acquired = False
                     with cv:
                         if fatal_error[0] is None:
                             fatal_error[0] = exc
@@ -570,23 +607,65 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
                         values, pair = worker.encode(expert, names)
                     with cv:
                         completed_results[expert] = (values, pair)
+                        sem_acquired = False
                         cv.notify_all()
                 except BaseException as exc:
                     if host_pair is not None:
-                        prefetcher.release(host_pair, None)
+                        can_release = True
+                        if is_cuda and stream is not None:
+                            # Fence any partial non-blocking H2D DMA on `stream` before
+                            # returning `host_pair` to the prefetcher free pool.
+                            try:
+                                stream.synchronize()
+                            except BaseException:
+                                can_release = False
+                                stream = None
+                        if can_release:
+                            prefetcher.release(host_pair, None)
+                        host_pair = None
                     with cv:
                         failed_experts[expert] = exc
                         if expert < cancel_after[0]:
                             cancel_after[0] = expert
                         cv.notify_all()
-                    inflight_sem.release()
+                    if sem_acquired:
+                        inflight_sem.release()
+                        sem_acquired = False
                     return
+        except BaseException as exc:
+            if host_pair is not None:
+                can_release = True
+                if is_cuda and stream is not None:
+                    try:
+                        stream.synchronize()
+                    except BaseException:
+                        can_release = False
+                        stream = None
+                if can_release:
+                    prefetcher.release(host_pair, None)
+                host_pair = None
+            if sem_acquired:
+                inflight_sem.release()
+                sem_acquired = False
+            with cv:
+                if fatal_error[0] is None:
+                    fatal_error[0] = exc
+                stop_all.set()
+                cv.notify_all()
         finally:
             if stream is not None:
                 try:
                     stream.synchronize()
-                except RuntimeError:
-                    pass
+                except BaseException as sync_exc:
+                    with cv:
+                        if fatal_error[0] is None:
+                            fatal_error[0] = sync_exc
+                        stop_all.set()
+                        cv.notify_all()
+            ctx = None
+            with cv:
+                active_workers[0] -= 1
+                cv.notify_all()
 
     handles = [run_on_slot(i, worker_fn, i) for i in range(workers)]
 
@@ -602,9 +681,35 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
                             stop_all.set()
                             cv.notify_all()
                             break
+                        if _spill_gate_has_error(spill_gate):
+                            stop_all.set()
+                            cv.notify_all()
+                            break
+                        handle_err = next((err for h in handles if (err := slot_error(h)) is not None), None)
+                        if handle_err is not None:
+                            if fatal_error[0] is None:
+                                fatal_error[0] = handle_err
+                            stop_all.set()
+                            cv.notify_all()
+                            break
+                        if active_workers[0] == 0 or all(is_slot_done(h) for h in handles):
+                            if (expert not in completed_results and expert not in failed_experts
+                                    and fatal_error[0] is None):
+                                fatal_error[0] = RuntimeError(
+                                    f"Ergo expert workers exited before completing expert {expert}"
+                                )
+                                stop_all.set()
+                                cv.notify_all()
+                            break
                         cv.wait(timeout=0.05)
                     if committer is not None and committer.has_error():
+                        stop_all.set()
+                        cv.notify_all()
                         committer.check_error()
+                    if _spill_gate_has_error(spill_gate):
+                        stop_all.set()
+                        cv.notify_all()
+                        _spill_gate_check_error(spill_gate)
                     if fatal_error[0] is not None:
                         stop_all.set()
                         cv.notify_all()
@@ -618,6 +723,7 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
                 group_metrics.extend(pair)
                 group_records.append((expert - start, values))
 
+            _spill_gate_check_error(spill_gate)
             metadata = {"metrics": group_metrics}
             metadata.update(_cuda_group_metadata(device))
             if committer is not None:
@@ -628,6 +734,7 @@ def _run_uncommitted_span(layer_id, groups, worker, expert_source, stages, on_gr
                     segment_batches=GROUP_SIZE, segment_bytes=256 << 20,
                 )
                 _validate_and_deliver_group(stages, stage, layer_id, start, stop, manifest, on_group)
+        _spill_gate_check_error(spill_gate)
     except BaseException:
         stop_all.set()
         if prefetcher is not None:
@@ -681,7 +788,8 @@ def fit_experts(layer_id, mlp, row_stream, token_counts, stages, on_group, *, ex
         if worker is None:
             if effective_workers == 1 and not effective_async:
                 worker = ExpertFit(mlp, row_stream, token_counts, chunk_rows, stage_bytes,
-                                   expert_source, route_bank)
+                                   expert_source, route_bank,
+                                   hessian_block_rows=hessian_block_rows)
             else:
                 worker = ExpertFit(mlp, row_stream, token_counts, chunk_rows, stage_bytes,
                                    expert_source, route_bank, allocate_buffers=False,
@@ -693,9 +801,11 @@ def fit_experts(layer_id, mlp, row_stream, token_counts, stages, on_group, *, ex
 
                 def records(start=start, stop=stop):
                     for expert in range(start, stop):
+                        _spill_gate_check_error(spill_gate)
                         values, pair = worker.encode(expert, module_names(layer_id, expert))
                         metrics.extend(pair)
                         yield expert - start, values
+                    _spill_gate_check_error(spill_gate)
                     metadata.update(_cuda_group_metadata(mlp.experts.post_expert_norm.weight.device))
 
                 manifest = stages.write_batches(stage, records(), metadata,

@@ -29,13 +29,24 @@ class _PinnedSlotWorker:
 
     def _run(self):
         while True:
-            fn, args, done, box = self._tasks.get()
+            item = self._tasks.get()
+            fn, args, done, box = item
+            item = None
             try:
                 box["result"] = fn(*args)
             except BaseException as exc:
                 box["error"] = exc
             finally:
-                done.set()
+                # Release closure, argument, and result references before signalling
+                # completion and blocking on the next queue wait so large layer owners
+                # (such as ExpertFit route banks) are eligible for immediate collection.
+                fn = None
+                args = None
+                box = None
+                done_event = done
+                done = None
+                done_event.set()
+                done_event = None
 
     def submit(self, fn, *args):
         done = threading.Event()
@@ -55,6 +66,18 @@ def run_on_slot(slot: int, fn, *args):
         if worker is None:
             worker = _SLOT_WORKERS[slot] = _PinnedSlotWorker(slot)
     return worker.submit(fn, *args)
+
+
+def is_slot_done(handle) -> bool:
+    done, _ = handle
+    return done.is_set()
+
+
+def slot_error(handle):
+    done, box = handle
+    if not done.is_set():
+        return None
+    return box.get("error")
 
 
 def wait_slot(handle):
