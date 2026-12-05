@@ -337,6 +337,8 @@ def session(args, identity):
                     raise ValueError("unrelated production attempt")
                 diag_path = Path(args.diagnosis)
                 diag = read(diag_path)
+                if not isinstance(diag, dict):
+                    raise ValueError("orchestration upgrade diagnosis must be a JSON object")
                 parent_head = diag.get("parent_head")
                 if parent_head is None and run_lineage is not None:
                     parent_head = run_lineage.transitions[-1].get("child_head")
@@ -350,8 +352,6 @@ def session(args, identity):
                     parent_head=parent_head,
                     child_head=_git_head_or_none(REPO),
                 )
-                if prior["status"] in ("running", "failed"):
-                    atomic_json(root / "failures" / (digest(prior) + ".json"), prior)
                 new_transition = run_lineage.transitions[-1]
             else:
                 if active_identity != identity:
@@ -369,8 +369,9 @@ def session(args, identity):
                                 and last_tr["child_identity_sha256"] == key
                                 and prior_key == last_tr["parent_identity_sha256"]
                                 and digest(prior) == last_tr["failure_sha256"]):
-                            if prior["status"] in ("running", "failed"):
-                                atomic_json(root / "failures" / (digest(prior) + ".json"), prior)
+                            failure_archive = root / "failures" / (digest(prior) + ".json")
+                            if not failure_archive.exists():
+                                atomic_json(failure_archive, prior)
                             new_transition = last_tr
                         else:
                             raise ValueError("unrelated production attempt")
@@ -580,9 +581,17 @@ class Wavefront:
         if not existing_dirs:
             return DirectMCWriter(primary, self.source, self.identity)
         current_wid = lineage.writer_identity(self.identity)
+        expected_lineage_name = f"{label}.lineage-{self.key[:12]}"
         if len(existing_dirs) == 1:
-            primary_state = read(existing_dirs[0] / "direct-write-state.json")
-            if primary_state.get("identity") == current_wid:
+            primary_state_path = existing_dirs[0] / "direct-write-state.json"
+            if primary_state_path.is_symlink():
+                raise ValueError(f"refuse symlink writer state in {existing_dirs[0].name}")
+            if not primary_state_path.exists():
+                if any(existing_dirs[0].iterdir()):
+                    raise ValueError(f"state-less writer directory {existing_dirs[0].name} contains unexpected files")
+                return DirectMCWriter(primary, self.source, self.identity)
+            primary_state = read(primary_state_path)
+            if isinstance(primary_state, dict) and primary_state.get("identity") == current_wid:
                 return DirectMCWriter(primary, self.source, self.identity)
         wid_to_identity = {
             digest(lineage.writer_identity(ident)): ident
@@ -590,9 +599,22 @@ class Wavefront:
         }
         predecessors = []
         current_writer = None
+        stateless_current_path = None
         for path in existing_dirs:
-            state = read(path / "direct-write-state.json")
-            wid = state.get("identity")
+            state_path = path / "direct-write-state.json"
+            if state_path.is_symlink():
+                raise ValueError(f"refuse symlink writer state in {path.name}")
+            if not state_path.exists():
+                if any(path.iterdir()):
+                    raise ValueError(f"state-less writer directory {path.name} contains unexpected files")
+                if path.name != expected_lineage_name:
+                    raise ValueError(f"state-less writer directory {path.name} cannot be assigned to active identity")
+                if stateless_current_path is not None:
+                    raise ValueError(f"duplicate active lineage writer for {label}")
+                stateless_current_path = path
+                continue
+            state = read(state_path)
+            wid = state.get("identity") if isinstance(state, dict) else None
             wkey = digest(wid) if isinstance(wid, dict) else None
             if wkey not in wid_to_identity:
                 raise ValueError(f"existing writer {path.name} belongs to an unattested producer identity")
@@ -603,8 +625,12 @@ class Wavefront:
                 current_writer = opened
             else:
                 predecessors.append(opened)
+        if stateless_current_path is not None:
+            if current_writer is not None:
+                raise ValueError(f"duplicate active lineage writer for {label}")
+            current_writer = DirectMCWriter(stateless_current_path, self.source, self.identity)
         if current_writer is None:
-            current_path = writers_root / f"{label}.lineage-{self.key[:12]}"
+            current_path = writers_root / expected_lineage_name
             current_writer = DirectMCWriter(current_path, self.source, self.identity)
         return _LineageWriter(current_writer, predecessors)
 

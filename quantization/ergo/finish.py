@@ -128,26 +128,32 @@ def combine_writers(root, writer, *, run_lineage=None):
         for directory in dirs:
             owned_dirs.add(directory.name)
             state = load(directory / 'direct-write-state.json')
-            wid = state.get('identity')
+            wid = state.get('identity') if isinstance(state, dict) else None
             wkey = transfer.digest(wid) if isinstance(wid, dict) else None
-            if (any(state[k] != writer.state[k] for k in ('schema', 'source_snapshot',
-                                                           'source_inventory', 'shard_target'))
+            state_groups = state.get('groups') if isinstance(state, dict) else None
+            if (not isinstance(state, dict)
+                    or any(state.get(k) != writer.state[k] for k in ('schema', 'source_snapshot',
+                                                                     'source_inventory', 'shard_target'))
                     or wkey not in allowed_wids or wid != allowed_wids[wkey]
-                    or not state.get('groups') or any(directory.glob('*.safetensors'))):
+                    or not isinstance(state_groups, dict)
+                    or any(directory.glob('*.safetensors'))):
                 raise ValueError('rolling writer identity, source or sealed frontier differs for ' + label)
-            for key, group in state['groups'].items():
+            if not state_groups:
+                if not allow_lineage_dirs or {p.name for p in directory.iterdir()} != {'direct-write-state.json'}:
+                    raise ValueError('rolling writer identity, source or sealed frontier differs for ' + label)
+                continue
+            for key, group in state_groups.items():
                 if (key in groups or (key != label and not key.startswith(label + '-experts-'))
                         or not group.get('complete')):
                     raise ValueError('foreign, duplicate or partial writer group in ' + label)
-                manifest = dict(schema='cuteafd-ergo-sealed-group-v1', identity=wid, label=key, group=group)
-                transfer.validate_manifest(manifest)
+                manifest = transfer.manifest_for_group(writer, key, group, identity=wid)
                 recorded_manifest = directory / '.transfer-manifests' / (key + '.json')
-                if recorded_manifest.exists():
+                if recorded_manifest.exists() or recorded_manifest.is_symlink():
                     saved_manifest = load(recorded_manifest)
-                    if (saved_manifest.get('identity') != wid or saved_manifest.get('label') != key
-                            or [s['filename'] for s in saved_manifest.get('group', {}).get('shards', [])]
-                            != [s['filename'] for s in group['shards']]):
-                        raise ValueError('recorded transfer manifest differs for ' + key)
+                    try:
+                        transfer.verify_manifest_matches_group(writer, saved_manifest, manifest)
+                    except ValueError as exc:
+                        raise ValueError('recorded transfer manifest differs for ' + key) from exc
                 for shard in group['shards']:
                     name = shard['filename']
                     if name in names or load(directory / (name + '.receipt.json')) != shard['receipt']:

@@ -54,21 +54,36 @@ def private(path):
 
 
 def validate_manifest(manifest):
+    if (not isinstance(manifest, dict)
+            or not {'schema', 'label', 'group', 'identity'} <= manifest.keys()):
+        raise ValueError('invalid Ergo producer or incomplete group')
     label, group, identity = (manifest[k] for k in ('label', 'group', 'identity'))
-    if (manifest['schema'] != 'cuteafd-ergo-sealed-group-v1' or not re.fullmatch(LABEL, label)
+    if (manifest['schema'] != 'cuteafd-ergo-sealed-group-v1'
+            or not isinstance(label, str) or not re.fullmatch(LABEL, label)
+            or not isinstance(identity, dict) or not isinstance(group, dict)
             or identity.get('family') != 'ergo' or identity.get('source_repo') != SOURCE_REPO
             or identity.get('source_revision') != SOURCE_REVISION or group.get('complete') is not True
-            or not group['shards']):
+            or not isinstance(group.get('shards'), list) or not group['shards']):
         raise ValueError('invalid Ergo producer or incomplete group')
     seen = set()
     for shard in group['shards']:
+        if (not isinstance(shard, dict)
+                or not {'filename', 'kind', 'names', 'receipt'} <= shard.keys()):
+            raise ValueError('invalid sealed shard receipt')
         name, kind, receipt = shard['filename'], shard['kind'], shard['receipt']
+        if (not isinstance(name, str) or not isinstance(kind, str)
+                or not isinstance(shard['names'], list) or not isinstance(receipt, dict)
+                or not isinstance(receipt.get('identity'), dict)
+                or not isinstance(receipt.get('file_identity'), dict)
+                or not isinstance(receipt.get('sha256'), str)):
+            raise ValueError('invalid sealed shard receipt')
         prefix = '(?:native|shared)' if kind == 'shared' else re.escape(kind)
         if (kind not in ('shared', 'original', 'k8-compact', 'k6-compact') or name in seen
                 or not re.fullmatch(f'{prefix}-{label}-[0-9]{{4}}[.]safetensors', name)
-                or receipt['identity']['group'] != label or receipt['identity']['kind'] != kind
-                or receipt['identity']['producer'] != identity or not re.fullmatch(HEX, receipt['sha256'])
-                or sorted(shard['names']) != receipt['tensors'] or not shard['names']
+                or receipt['identity'].get('group') != label or receipt['identity'].get('kind') != kind
+                or receipt['identity'].get('producer') != identity or not re.fullmatch(HEX, receipt['sha256'])
+                or sorted(shard['names']) != receipt.get('tensors') or not shard['names']
+                or type(receipt['file_identity'].get('bytes')) is not int
                 or receipt['file_identity']['bytes'] < 10):
             raise ValueError('invalid sealed shard receipt')
         seen.add(name)
@@ -109,8 +124,7 @@ def _group_producer_identity(writer, label, allowed_identities=None):
     return first
 
 
-def manifest_for(writer, label, *, identity=None):
-    group = writer.state['groups'][label]
+def manifest_for_group(writer, label, group, *, identity=None):
     producer = writer.identity if identity is None else identity
     manifest = dict(schema='cuteafd-ergo-sealed-group-v1', identity=producer, label=label,
                     group=group, source_oids={})
@@ -125,6 +139,30 @@ def manifest_for(writer, label, *, identity=None):
             if path.is_symlink():
                 manifest['source_oids'][location['shard']] = source_oid(writer.source, location['shard'])
     return manifest
+
+
+def manifest_for(writer, label, *, identity=None):
+    return manifest_for_group(writer, label, writer.state['groups'][label], identity=identity)
+
+
+def verify_manifest_matches_group(writer, saved_manifest, current_manifest):
+    """Validate a saved transfer manifest and check complete group equality after receipt normalization."""
+    validate_manifest(saved_manifest)
+    if (saved_manifest['identity'] != current_manifest['identity']
+            or saved_manifest['label'] != current_manifest['label']):
+        raise ValueError('recorded producer seal identity differs from group producer')
+    if not isinstance(saved_manifest.get('source_oids', {}), dict):
+        raise ValueError('writer group content differs from the original producer seal')
+    if saved_manifest != current_manifest:
+        saved_shards = saved_manifest['group']['shards']
+        current_shards = current_manifest['group']['shards']
+        if len(saved_shards) != len(current_shards):
+            raise ValueError('writer group content differs from the original producer seal')
+        expected = deepcopy(saved_manifest)
+        for shard, local in zip(expected['group']['shards'], current_shards, strict=True):
+            shard['receipt'] = local_receipt(writer, saved_manifest, shard, local['receipt']['file_identity'])
+        if expected != current_manifest:
+            raise ValueError('writer group content differs from the original producer seal')
 
 
 def check_header(path, shard, group):
@@ -344,15 +382,7 @@ def producer_manifest(writer, label, remote_checkout, remote_root, *, allowed_id
             original = read(reply)
         if original is None:
             return current  # First push. Pin this manifest once raptor acknowledges it.
-    validate_manifest(original)
-    if original['identity'] != producer:
-        raise ValueError('recorded producer seal identity differs from group producer')
-    if original != current:
-        expected = deepcopy(original)
-        for shard, local in zip(expected['group']['shards'], current['group']['shards'], strict=True):
-            shard['receipt'] = local_receipt(writer, original, shard, local['receipt']['file_identity'])
-        if expected != current:
-            raise ValueError('writer group content differs from the original producer seal')
+    verify_manifest_matches_group(writer, original, current)
     if not path.exists():
         remember(writer, original)
     return original
@@ -405,7 +435,8 @@ def local_receipt(writer, manifest, shard, identity):
         if location['source_name'] != proof['source_name']:
             raise ValueError('pinned source tensor name differs')
         if str(path.resolve()) != proof['source_path'] or file_identity(path) != proof['source_file_identity']:
-            if manifest['source_oids'].get(location['shard']) != source_oid(writer.source, location['shard']):
+            source_oids = manifest.get('source_oids')
+            if not isinstance(source_oids, dict) or source_oids.get(location['shard']) != source_oid(writer.source, location['shard']):
                 raise ValueError('pinned source LFS identity differs across hosts')
             proof.update(source_path=str(path.resolve()), source_file_identity=file_identity(path))
     return receipt
@@ -418,7 +449,12 @@ def rebound(writer, manifest, shard, destination):
 def assemble(writer, remote_root, *, allowed_identities=None):
     """On raptor, link verified groups into a fresh writer on the staging filesystem."""
     identities = [writer.identity] if allowed_identities is None else list(allowed_identities)
+    if len({digest(ident) for ident in identities}) != len(identities):
+        raise ValueError('duplicate producer identity in lineage transfer assembly')
+    # Phase 1: Scan and verify all producer directories before touching writer.output.
+    planned = []
     seen_labels = set()
+    seen_shards = set()
     for ident in identities:
         run = private(private(remote_root) / digest(ident))
         for directory in sorted(run.iterdir()):
@@ -430,24 +466,38 @@ def assemble(writer, remote_root, *, allowed_identities=None):
             validate_manifest(manifest)
             if manifest['identity'] != ident or manifest['label'] != directory.name:
                 raise ValueError('received group belongs to another producer')
-            seen_labels.add(directory.name)
             verified(directory, manifest)
-            remember(writer, manifest)
-            group = deepcopy(manifest['group'])
-            for shard in group['shards']:
+            recorded = writer.output / '.transfer-manifests' / (directory.name + '.json')
+            if (recorded.exists() or recorded.is_symlink()) and json.loads(regular(recorded).read_bytes()) != manifest:
+                raise ValueError('recorded producer seal differs')
+            for shard in manifest['group']['shards']:
                 name = shard['filename']
+                if name in seen_shards:
+                    raise ValueError('duplicate shard filename across lineage transfer directories')
                 source, target = regular(directory / name), writer.output / name
-                if target.exists():
-                    if not regular(target).samefile(source):
-                        raise ValueError('unowned assembled output exists')
-                else:
-                    os.link(source, target)
-                shard['receipt'] = rebound(writer, manifest, shard, target)
-                atomic_json(str(target) + '.receipt.json', shard['receipt'])
-            old = writer.state['groups'].get(directory.name)
-            if old is not None and old != group:
-                raise ValueError('existing assembled writer group differs')
-            writer.state['groups'][directory.name] = group
+                if (target.exists() or target.is_symlink()) and not regular(target).samefile(source):
+                    raise ValueError('unowned assembled output exists')
+                seen_shards.add(name)
+            seen_labels.add(directory.name)
+            planned.append((directory, manifest))
+    # Phase 2: Commit manifests, hard links, receipts, and writer state only after pre-scan passes.
+    for directory, manifest in planned:
+        remember(writer, manifest)
+        group = deepcopy(manifest['group'])
+        for shard in group['shards']:
+            name = shard['filename']
+            source, target = regular(directory / name), writer.output / name
+            if target.exists():
+                if not regular(target).samefile(source):
+                    raise ValueError('unowned assembled output exists')
+            else:
+                os.link(source, target)
+            shard['receipt'] = rebound(writer, manifest, shard, target)
+            atomic_json(str(target) + '.receipt.json', shard['receipt'])
+        old = writer.state['groups'].get(directory.name)
+        if old is not None and old != group:
+            raise ValueError('existing assembled writer group differs')
+        writer.state['groups'][directory.name] = group
     atomic_json(writer.state_path, writer.state)
 
 

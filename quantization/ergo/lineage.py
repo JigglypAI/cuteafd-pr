@@ -10,15 +10,18 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 
 import mc_package as mc
 from ernie55_flash.identity import check_diagnosis, digest
 from hy4_flash.storage import Stages
 from inkling2.publish import regular
-from kimi_k3.uniform_k2.storage import atomic_json, canonical, sha256_file, verify_receipt
+from kimi_k3.uniform_k2.storage import atomic_json, canonical, fsync_directory, verify_receipt
 from . import down_qualification, recipe
 
 
@@ -48,23 +51,61 @@ REQUIRED_FIXED_KEYS = (
     "expert_bits",
 )
 
-# Core numerical, model-forward, corpus, routing, and Hessian files that must
-# remain byte-identical across an orchestration-only continuation.
-IMMUTABLE_NUMERICAL_FILES = frozenset((
-    "quantization/ergo/recipe.py",
-    "quantization/ergo/forward.py",
-    "quantization/ergo/preflight.py",
-    "quantization/ergo/routing.py",
-    "quantization/ergo/hessian.py",
-    "quantization/ergo/norm_objective.py",
-    "quantization/ergo/prepare_corpus.py",
-    "quantization/ergo/resplit.py",
-    "quantization/panel_corpus.py",
-    "quantization/inkling2/numerical.py",
-    "quantization/hy4_flash/run.py",
-    "quantization/hy4_flash/gates.py",
-    "quantization/ernie55_flash/routing.py",
+# Narrow allowlist of explicitly reviewed orchestration, hardening, transfer,
+# lineage, and post-production files permitted to change across an
+# orchestration-only continuation. Every other file tracked in identity["code"]
+# (including production_core.py, recipe.py, forward.py, preflight.py, routing.py,
+# hessian.py, norm_objective.py, prepare_corpus.py, resplit.py, export.py,
+# down_qualification.py, panel_corpus.py, inkling2/*, hy4_flash/*, ernie55_flash/*,
+# kimi_k3/*, mc_package.py, etc.) is strictly immutable and fails closed on any change.
+ORCHESTRATION_UPGRADE_ALLOWLIST = frozenset((
+    "quantization/ergo/run.py",
+    "quantization/ergo/dataflow.py",
+    "quantization/ergo/experts.py",
+    "quantization/ergo/lineage.py",
+    "quantization/ergo/transfer.py",
+    "quantization/ergo/finish.py",
+    "quantization/ergo/finish_job.py",
+    "quantization/ergo/provenance.py",
+    "quantization/ergo/run-maxq.sh",
 ))
+
+
+def _atomic_bytes(path: Path, data: bytes) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".bytes-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+        fsync_directory(path.parent)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _check_code_upgrade_only(old_code: dict, new_code: dict, *, for_qualification: bool = False) -> None:
+    """Fail closed if any file outside ORCHESTRATION_UPGRADE_ALLOWLIST changed, was added, or was removed."""
+    if not isinstance(old_code, dict) or not isinstance(new_code, dict) or not old_code or not new_code:
+        raise ValueError("orchestration lineage code inventory must be a non-empty mapping")
+    for mapping in (old_code, new_code):
+        for path, sha in mapping.items():
+            if not isinstance(path, str) or not path or not isinstance(sha, str) or not HEX64.fullmatch(sha):
+                raise ValueError(f"invalid orchestration lineage code entry: {path!r}")
+    for path in sorted(set(old_code) | set(new_code)):
+        if path in ORCHESTRATION_UPGRADE_ALLOWLIST:
+            if path in old_code and path not in new_code:
+                raise ValueError(f"orchestration upgrade cannot drop tracked orchestration file: {path}")
+            continue
+        if path not in old_code or path not in new_code or old_code[path] != new_code[path]:
+            if for_qualification:
+                raise ValueError(
+                    f"immutable numerical file {path} changed; re-run ergo.down_qualification"
+                )
+            raise ValueError(f"orchestration upgrade cannot modify immutable numerical file: {path}")
 
 
 def _now_iso() -> str:
@@ -108,15 +149,7 @@ def check_compatible_identities(parent: dict, child: dict) -> None:
     c_fixed = {k: v for k, v in child.items() if k not in UPGRADEABLE_IDENTITY_KEYS}
     if p_fixed != c_fixed:
         raise ValueError("orchestration upgrade cannot change source, corpus, recipe, bitwidths, or runtime")
-    if "code" in parent or "code" in child:
-        p_code, c_code = parent.get("code"), child.get("code")
-        if not isinstance(p_code, dict) or not isinstance(c_code, dict):
-            raise ValueError("orchestration lineage code inventory must be a mapping")
-        for path in sorted(IMMUTABLE_NUMERICAL_FILES):
-            if path in p_code or path in c_code:
-                old_sha, new_sha = p_code.get(path), c_code.get(path)
-                if not isinstance(old_sha, str) or not HEX64.fullmatch(old_sha) or old_sha != new_sha:
-                    raise ValueError(f"orchestration upgrade cannot modify immutable numerical file: {path}")
+    _check_code_upgrade_only(parent.get("code"), child.get("code"), for_qualification=False)
     if "extension" in parent or "extension" in child:
         p_ext, c_ext = parent.get("extension"), child.get("extension")
         if not isinstance(p_ext, dict) or not isinstance(c_ext, dict):
@@ -178,17 +211,77 @@ class RunLineage:
         return result
 
 
-def load_lineage(root: Path) -> RunLineage | None:
-    """Load and strictly verify ``root/lineage.json`` against ``root/identity.json``."""
+def _expected_reason(diag: dict) -> str:
+    reason = diag.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason
+    return f"{diag['cause'].strip()} -> {diag['resolution'].strip()}"
+
+
+def _load_verified_diagnosis_bytes(
+    root: Path,
+    diag_sha: str,
+    *,
+    pending_diagnoses: dict[str, bytes] | None = None,
+) -> bytes:
+    diag_path = root / "diagnoses" / f"{diag_sha}.json"
+    pending_raw = pending_diagnoses.get(diag_sha) if pending_diagnoses else None
+    if diag_path.exists() or diag_path.is_symlink():
+        disk_raw = regular(diag_path).read_bytes()
+        if pending_raw is not None and disk_raw != pending_raw:
+            raise ValueError("persisted diagnosis file differs from candidate diagnosis")
+        raw = disk_raw
+    elif pending_raw is not None:
+        raw = pending_raw
+    else:
+        raise ValueError("lineage transition missing persisted diagnosis evidence")
+    if hashlib.sha256(raw).hexdigest() != diag_sha:
+        raise ValueError("persisted diagnosis bytes differ from diagnosis_sha256")
+    return raw
+
+
+def _load_verified_predecessor_attempt(
+    root: Path,
+    failure_sha: str,
+    *,
+    is_last: bool,
+    pending_attempts: dict[str, dict] | None = None,
+) -> dict:
+    archived_path = root / "failures" / f"{failure_sha}.json"
+    pending_attempt = pending_attempts.get(failure_sha) if pending_attempts else None
+    if archived_path.exists() or archived_path.is_symlink():
+        disk_attempt = json.loads(regular(archived_path).read_bytes())
+        if pending_attempt is not None and disk_attempt != pending_attempt:
+            raise ValueError("archived predecessor attempt differs from candidate failure")
+        attempt = disk_attempt
+    elif pending_attempt is not None:
+        attempt = pending_attempt
+    elif is_last and ((root / "attempt.json").exists() or (root / "attempt.json").is_symlink()):
+        # Crash recovery window: lineage.json was committed right before failures/<sha>.json
+        # or attempt.json was updated, so attempt.json still holds the exact predecessor attempt.
+        current_attempt = json.loads(regular(root / "attempt.json").read_bytes())
+        if not isinstance(current_attempt, dict) or digest(current_attempt) != failure_sha:
+            raise ValueError("lineage transition failure_sha256 does not match archived or current attempt")
+        attempt = current_attempt
+    else:
+        raise ValueError("lineage transition missing archived predecessor attempt")
+    if (not isinstance(attempt, dict)
+            or attempt.get("status") not in ("running", "failed", "closed")
+            or digest(attempt) != failure_sha):
+        raise ValueError("archived predecessor attempt differs from failure_sha256")
+    return attempt
+
+
+def _validate_lineage_document(
+    root: Path,
+    data: dict,
+    root_identity: dict,
+    *,
+    pending_attempts: dict[str, dict] | None = None,
+    pending_diagnoses: dict[str, bytes] | None = None,
+) -> RunLineage:
     root = Path(root)
-    path = root / "lineage.json"
-    if not path.exists():
-        return None
-    frozen_path = regular(root / "identity.json")
-    lineage_path = regular(path)
-    root_identity = json.loads(frozen_path.read_bytes())
     root_key = digest(root_identity)
-    data = json.loads(lineage_path.read_bytes())
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
         raise ValueError("invalid Ergo orchestration lineage schema")
     if data.get("root_identity_sha256") != root_key:
@@ -206,7 +299,8 @@ def load_lineage(root: Path) -> RunLineage | None:
         raise ValueError("lineage.json must contain at least one transition")
     prev_key = root_key
     seen = {root_key}
-    for tr in transitions:
+    last_idx = len(transitions) - 1
+    for idx, tr in enumerate(transitions):
         if not isinstance(tr, dict):
             raise ValueError("invalid lineage transition record")
         parent_key = tr.get("parent_identity_sha256")
@@ -227,17 +321,36 @@ def load_lineage(root: Path) -> RunLineage | None:
                 or diag.get("failure_sha256") != failure_sha
                 or not all(isinstance(diag.get(f), str) and diag[f].strip() for f in ("cause", "resolution"))):
             raise ValueError("lineage transition diagnosis does not bind parent failure")
+        is_last = idx == last_idx
+        diag_raw = _load_verified_diagnosis_bytes(
+            root,
+            diag_sha,
+            pending_diagnoses=pending_diagnoses if is_last else None,
+        )
+        if json.loads(diag_raw) != diag:
+            raise ValueError("lineage transition diagnosis differs from persisted diagnosis_sha256")
+        prior_attempt = _load_verified_predecessor_attempt(
+            root,
+            failure_sha,
+            is_last=is_last,
+            pending_attempts=pending_attempts if is_last else None,
+        )
+        check_diagnosis(prior_attempt, diag, parent_key)
         target = diag.get("target_identity_sha256")
         if target is not None and target != child_key:
             raise ValueError("lineage transition diagnosis target differs from child identity")
         if not isinstance(tr.get("reason"), str) or not tr["reason"].strip():
             raise ValueError("lineage transition missing reason")
+        if tr["reason"] != _expected_reason(diag):
+            raise ValueError("lineage transition reason differs from diagnosis")
         if not isinstance(tr.get("recorded_at"), str) or not tr["recorded_at"].strip():
             raise ValueError("lineage transition missing timestamp")
         for head_field in ("parent_head", "child_head"):
             head = tr.get(head_field)
             if head is not None and (not isinstance(head, str) or not HEX40.fullmatch(head)):
                 raise ValueError(f"invalid {head_field} in lineage.json")
+        if diag.get("parent_head") is not None and tr.get("parent_head") != diag.get("parent_head"):
+            raise ValueError("lineage transition parent_head differs from diagnosis")
         seen.add(child_key)
         prev_key = child_key
     if set(identities) != seen:
@@ -251,6 +364,19 @@ def load_lineage(root: Path) -> RunLineage | None:
         transitions=tuple(transitions),
         raw=data,
     )
+
+
+def load_lineage(root: Path) -> RunLineage | None:
+    """Load and strictly verify ``root/lineage.json`` against ``root/identity.json``."""
+    root = Path(root)
+    path = root / "lineage.json"
+    if not path.exists() and not path.is_symlink():
+        return None
+    frozen_path = regular(root / "identity.json")
+    lineage_path = regular(path)
+    root_identity = json.loads(frozen_path.read_bytes())
+    data = json.loads(lineage_path.read_bytes())
+    return _validate_lineage_document(root, data, root_identity)
 
 
 def active_identity_for_root(root: Path) -> tuple[dict, str, RunLineage | None]:
@@ -276,8 +402,15 @@ def record_transition(
 ) -> RunLineage:
     """Validate and atomically record an orchestration-upgrade transition in ``root/lineage.json``."""
     root = Path(root)
+    if not isinstance(prior_attempt, dict) or not isinstance(diagnosis, dict):
+        raise ValueError("orchestration lineage requires mapping attempt and diagnosis records")
+    diag_raw = regular(diagnosis_path).read_bytes()
+    if json.loads(diag_raw) != diagnosis:
+        raise ValueError("diagnosis payload differs from diagnosis file")
+    diag_sha = hashlib.sha256(diag_raw).hexdigest()
     parent_key = digest(parent_identity)
     child_key = digest(child_identity)
+    failure_sha = digest(prior_attempt)
     check_compatible_identities(parent_identity, child_identity)
     check_diagnosis(prior_attempt, diagnosis, parent_key)
     target = diagnosis.get("target_identity_sha256")
@@ -285,8 +418,8 @@ def record_transition(
         raise ValueError("diagnosis target_identity_sha256 differs from upgraded producer identity")
     existing = load_lineage(root)
     if existing is None:
-        frozen = json.loads(regular(root / "identity.json").read_bytes())
-        if digest(frozen) != parent_key or frozen != parent_identity:
+        root_identity = json.loads(regular(root / "identity.json").read_bytes())
+        if digest(root_identity) != parent_key or root_identity != parent_identity:
             raise ValueError("parent identity differs from frozen identity.json")
         identities = {parent_key: deepcopy(parent_identity)}
         transitions = []
@@ -294,23 +427,21 @@ def record_transition(
     else:
         if existing.active_key != parent_key or existing.active_identity != parent_identity:
             raise ValueError("parent identity differs from active lineage head")
+        root_identity = existing.root_identity
         identities = deepcopy(existing.identities)
         transitions = deepcopy(list(existing.transitions))
         root_key = existing.root_key
     if child_key in identities:
         raise ValueError("refusing cyclic orchestration upgrade to an already-recorded identity")
-    reason = diagnosis.get("reason")
-    if not isinstance(reason, str) or not reason.strip():
-        reason = f"{diagnosis['cause'].strip()} -> {diagnosis['resolution'].strip()}"
     transition = dict(
         parent_identity_sha256=parent_key,
         parent_head=parent_head,
         child_identity_sha256=child_key,
         child_head=child_head,
-        failure_sha256=digest(prior_attempt),
-        diagnosis_sha256=sha256_file(diagnosis_path),
+        failure_sha256=failure_sha,
+        diagnosis_sha256=diag_sha,
         diagnosis=deepcopy(diagnosis),
-        reason=reason,
+        reason=_expected_reason(diagnosis),
         recorded_at=_now_iso(),
     )
     identities[child_key] = deepcopy(child_identity)
@@ -322,6 +453,26 @@ def record_transition(
         identities=identities,
         transitions=transitions,
     )
+    # Strictly validate the complete candidate document before mutating any file on disk.
+    _validate_lineage_document(
+        root,
+        document,
+        root_identity,
+        pending_attempts={failure_sha: prior_attempt},
+        pending_diagnoses={diag_sha: diag_raw},
+    )
+    failure_archive = root / "failures" / f"{failure_sha}.json"
+    if failure_archive.exists() or failure_archive.is_symlink():
+        if json.loads(regular(failure_archive).read_bytes()) != prior_attempt:
+            raise ValueError("existing archived predecessor attempt differs from failure_sha256")
+    else:
+        atomic_json(failure_archive, prior_attempt)
+    diag_archive = root / "diagnoses" / f"{diag_sha}.json"
+    if diag_archive.exists() or diag_archive.is_symlink():
+        if regular(diag_archive).read_bytes() != diag_raw:
+            raise ValueError("existing persisted diagnosis differs from diagnosis_sha256")
+    else:
+        _atomic_bytes(diag_archive, diag_raw)
     atomic_json(root / "lineage.json", document)
     return load_lineage(root)
 
@@ -346,12 +497,7 @@ def _find_qualified_ancestor(
             continue
         if down_qualification.digest(cand_code) != receipt_code_sha:
             continue
-        for path in sorted(IMMUTABLE_NUMERICAL_FILES):
-            if path in cand_code or path in current_code:
-                if cand_code.get(path) != current_code.get(path):
-                    raise ValueError(
-                        f"immutable numerical file {path} changed; re-run ergo.down_qualification"
-                    )
+        _check_code_upgrade_only(cand_code, current_code, for_qualification=True)
         return candidate
     raise ValueError(
         "down qualification receipt does not bind upgraded code/fork/extension; "

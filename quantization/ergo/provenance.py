@@ -13,6 +13,7 @@ PATHS = ('quantization', 'scripts/lib', 'scripts/build/verify-sparkinfer-source.
 
 
 def code_inventory(checkout, revision):
+    checkout = Path(checkout)
     def git(*args):
         return subprocess.check_output(['git', '-C', str(checkout), *args])
 
@@ -41,6 +42,20 @@ def code_inventory(checkout, revision):
     return inventory
 
 
+def _check_identity_code_matches_inventory(ident, inventory, *, require_code):
+    active_code = ident.get('code')
+    if active_code is None:
+        if require_code:
+            raise ValueError('active producer identity missing code inventory')
+        return
+    if not isinstance(active_code, dict) or not active_code:
+        raise ValueError('active producer identity has invalid code inventory')
+    for name, expected_sha in sorted(active_code.items()):
+        entry = inventory.get(name)
+        if not isinstance(expected_sha, str) or entry is None or entry.get('sha256') != expected_sha:
+            raise ValueError(f'producer checkout code differs from active identity for {name}')
+
+
 def capture(checkout, root, revision, identity):
     root = Path(root)
     raw = (root / 'identity.json').read_bytes()
@@ -48,7 +63,7 @@ def capture(checkout, root, revision, identity):
     canonical = json.dumps(frozen, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
     root_sha = hashlib.sha256(canonical).hexdigest()
     lineage_path = root / 'lineage.json'
-    if lineage_path.exists():
+    if lineage_path.exists() or lineage_path.is_symlink():
         import sys
         quant_root = str(Path(__file__).resolve().parents[1])
         if quant_root not in sys.path:
@@ -58,17 +73,24 @@ def capture(checkout, root, revision, identity):
         if run_lineage.active_key != identity:
             raise ValueError('frozen producer identity differs from the approved run')
         active = run_lineage.active_identity
+        expected_head = run_lineage.transitions[-1].get('child_head')
+        if expected_head is not None and revision != expected_head:
+            raise ValueError('producer checkout revision differs from active lineage child_head')
+        inventory = code_inventory(checkout, revision)
+        _check_identity_code_matches_inventory(active, inventory, require_code=True)
         return dict(schema='ergo-mc-producer-code-attestation-v1', revision=revision, identity_sha256=identity,
                     root_identity_sha256=root_sha,
                     identity_file_sha256=hashlib.sha256(raw).hexdigest(),
                     lineage_file_sha256=hashlib.sha256(lineage_path.read_bytes()).hexdigest(),
                     extension_sha256=active['extension']['sha256'],
-                    preflight_sha256=active['preflight_sha256'], code=code_inventory(checkout, revision))
+                    preflight_sha256=active['preflight_sha256'], code=inventory)
     if root_sha != identity:
         raise ValueError('frozen producer identity differs from the approved run')
+    inventory = code_inventory(checkout, revision)
+    _check_identity_code_matches_inventory(frozen, inventory, require_code=False)
     return dict(schema='ergo-mc-producer-code-attestation-v1', revision=revision, identity_sha256=identity,
                 identity_file_sha256=hashlib.sha256(raw).hexdigest(), extension_sha256=frozen['extension']['sha256'],
-                preflight_sha256=frozen['preflight_sha256'], code=code_inventory(checkout, revision))
+                preflight_sha256=frozen['preflight_sha256'], code=inventory)
 
 
 def verify(checkout, root, path, expected_sha, identity):
@@ -76,6 +98,8 @@ def verify(checkout, root, path, expected_sha, identity):
     if hashlib.sha256(raw).hexdigest() != expected_sha:
         raise ValueError('producer attestation file differs from the finish descriptor')
     attested = json.loads(raw)
+    if not isinstance(attested, dict) or not isinstance(attested.get('revision'), str):
+        raise ValueError('producer code differs from the externally attested source')
     if capture(checkout, root, attested['revision'], identity) != attested:
         raise ValueError('producer code differs from the externally attested source')
 
