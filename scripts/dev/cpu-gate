@@ -1185,8 +1185,19 @@ def gate_lease(directory=None, slots=None, timeout=GATE_LEASE_WAIT):
         except HWLOCK.Cancelled as exc:
             raise KeyboardInterrupt('terminated while waiting for gate lease') from exc
         except ValueError as exc:
-            if 'nested lock acquisition refused' in str(exc):
-                raise NestedLockRefused(nested_lock_message(missing=('cpu-gate',))) from None
+            exc_text = str(exc)
+            if 'nested lock acquisition refused' in exc_text:
+                detail, guidance = _parse_nested_lock_detail(exc_text)
+                if detail:
+                    msg = f'nested-lock-refused: {detail}. {guidance}'
+                elif effective_slots == 1 and 'cpu-gate' in parse_locks_held():
+                    msg = (
+                        'nested-lock-refused: outer PeerSwarm lease on cpu-gate cannot satisfy an '
+                        f'exclusive cpu-gate lease. {NESTED_LOCK_GUIDANCE}'
+                    )
+                else:
+                    msg = nested_lock_message(missing=('cpu-gate',))
+                raise NestedLockRefused(msg) from None
             raise
         try:
             wait_s = round(time.monotonic() - started, 3)

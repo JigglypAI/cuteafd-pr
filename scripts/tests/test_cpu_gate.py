@@ -1782,6 +1782,25 @@ def test_gate_lease_does_not_reclassify_post_acquisition_value_error(monkeypatch
     assert exited == [True]
 
 
+def test_gate_lease_exclusive_refusal_does_not_claim_held_cpu_gate_missing(monkeypatch):
+    """When cpu-gate is already held shared and maxq requests exclusive cpu-gate, report exclusivity conflict."""
+    monkeypatch.setenv('PEERSWARM_LOCKS_HELD', 'cpu-gate')
+
+    @contextlib.contextmanager
+    def refused_exclusive(*a, **k):
+        raise ValueError('nested lock acquisition refused for cpu-gate')
+        yield
+
+    monkeypatch.setattr(gate.HWLOCK, 'hold', refused_exclusive)
+    with pytest.raises(gate.NestedLockRefused) as exc_info:
+        with gate.gate_lease(slots=1):
+            pass
+    msg = str(exc_info.value)
+    assert msg.startswith('nested-lock-refused:')
+    assert 'exclusive cpu-gate lease' in msg
+    assert 'does not hold cpu-gate' not in msg
+
+
 def test_subprocess_startup_refuses_nested_lease_through_restart_clean(tmp_path):
     """End-to-end entry()/restart_clean()/main() stops fast with exit 77 and creates no build dir."""
     builds_dir = tmp_path / 'builds'
