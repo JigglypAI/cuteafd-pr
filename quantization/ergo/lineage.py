@@ -162,32 +162,32 @@ def _validate_fork_provenance(fork: object, label: str) -> dict:
 
 def _read_committed_gptq_lock_bytes(repo: Path, head: str | None, *, label: str) -> bytes:
     repo = Path(repo)
-    if head is not None:
-        if not isinstance(head, str) or not HEX40.fullmatch(head):
-            raise ValueError(f"invalid {label}_head in lineage.json")
-        tree_proc = subprocess.run(
-            ["git", "-C", str(repo), "ls-tree", "-z", head, "--", GPTQ_LOCK_FILE],
-            capture_output=True,
-            check=False,
-        )
-        if tree_proc.returncode != 0:
-            raise ValueError(f"unable to inspect committed {GPTQ_LOCK_FILE} at {label}_head {head}")
-        entries = [entry for entry in tree_proc.stdout.split(b"\0") if entry]
-        if len(entries) != 1:
-            raise ValueError(f"committed {GPTQ_LOCK_FILE} missing at {label}_head {head}")
-        info, name = entries[0].split(b"\t", 1)
-        mode, kind, _blob = info.decode().split()
-        if name.decode() != GPTQ_LOCK_FILE or kind != "blob" or mode not in ("100644", "100755"):
-            raise ValueError(f"unexpected committed {GPTQ_LOCK_FILE} entry at {label}_head {head}")
-        blob_proc = subprocess.run(
-            ["git", "-C", str(repo), "show", f"{head}:{GPTQ_LOCK_FILE}"],
-            capture_output=True,
-            check=False,
-        )
-        if blob_proc.returncode != 0:
-            raise ValueError(f"unable to read committed {GPTQ_LOCK_FILE} at {label}_head {head}")
-        return blob_proc.stdout
-    return regular(repo / GPTQ_LOCK_FILE).read_bytes()
+    if head is None:
+        raise ValueError(f"{label}_head is required to verify committed {GPTQ_LOCK_FILE}")
+    if not isinstance(head, str) or not HEX40.fullmatch(head):
+        raise ValueError(f"invalid {label}_head in lineage.json")
+    tree_proc = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", "-z", head, "--", GPTQ_LOCK_FILE],
+        capture_output=True,
+        check=False,
+    )
+    if tree_proc.returncode != 0:
+        raise ValueError(f"unable to inspect committed {GPTQ_LOCK_FILE} at {label}_head {head}")
+    entries = [entry for entry in tree_proc.stdout.split(b"\0") if entry]
+    if len(entries) != 1:
+        raise ValueError(f"committed {GPTQ_LOCK_FILE} missing at {label}_head {head}")
+    info, name = entries[0].split(b"\t", 1)
+    mode, kind, _blob = info.decode().split()
+    if name.decode() != GPTQ_LOCK_FILE or kind != "blob" or mode not in ("100644", "100755"):
+        raise ValueError(f"unexpected committed {GPTQ_LOCK_FILE} entry at {label}_head {head}")
+    blob_proc = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{head}:{GPTQ_LOCK_FILE}"],
+        capture_output=True,
+        check=False,
+    )
+    if blob_proc.returncode != 0:
+        raise ValueError(f"unable to read committed {GPTQ_LOCK_FILE} at {label}_head {head}")
+    return blob_proc.stdout
 
 
 def _verify_committed_gptq_lock(repo: Path, head: str | None, identity: dict, *, label: str) -> None:
@@ -601,10 +601,13 @@ def record_transition(
         pending_attempts={failure_sha: prior_attempt},
         pending_diagnoses={diag_sha: diag_raw},
     )
-    if parent_identity.get("gptqmodel") != child_identity.get("gptqmodel") and repo is not None:
+    if parent_identity.get("gptqmodel") != child_identity.get("gptqmodel"):
+        if repo is None:
+            raise ValueError(
+                f"repo checkout is required to verify committed {GPTQ_LOCK_FILE} across a GPTQModel fork upgrade"
+            )
         _verify_committed_gptq_lock(repo, child_head, child_identity, label="child")
-        if parent_head is not None:
-            _verify_committed_gptq_lock(repo, parent_head, parent_identity, label="parent")
+        _verify_committed_gptq_lock(repo, parent_head, parent_identity, label="parent")
     failure_archive = root / "failures" / f"{failure_sha}.json"
     if failure_archive.exists() or failure_archive.is_symlink():
         if json.loads(regular(failure_archive).read_bytes()) != prior_attempt:

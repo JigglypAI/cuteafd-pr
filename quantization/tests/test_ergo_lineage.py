@@ -2125,11 +2125,14 @@ def test_record_transition_and_provenance_verify_committed_gptq_lock_blobs(tmp_p
         _attempt_record(parent, forged_child_fork, p_head=parent_head, c_head=child_head, repo=repo_dir)
     assert not (run_root / "lineage.json").exists()
 
-    # 3. child_head=None verifies working-tree lock file and rejects forged digest/content.
-    with pytest.raises(ValueError, match="digest for child differs"):
-        _attempt_record(parent, forged_child_sha, p_head=parent_head, c_head=None, repo=repo_dir)
-    with pytest.raises(ValueError, match="contents for child differ"):
-        _attempt_record(parent, forged_child_fork, p_head=parent_head, c_head=None, repo=repo_dir)
+    # 3. Missing child_head, parent_head, or repo all fail closed on a GPTQModel fork upgrade (no working-tree fallback).
+    with pytest.raises(ValueError, match=r"child_head is required to verify committed"):
+        _attempt_record(parent, child, p_head=parent_head, c_head=None, repo=repo_dir)
+    with pytest.raises(ValueError, match=r"parent_head is required to verify committed"):
+        _attempt_record(parent, child, p_head=None, c_head=child_head, repo=repo_dir)
+    with pytest.raises(ValueError, match=r"repo checkout is required to verify committed"):
+        _attempt_record(parent, child, p_head=parent_head, c_head=child_head, repo=None)
+    assert not (run_root / "lineage.json").exists()
 
     # 4. Non-existent parent_head fails closed when repo is provided.
     with pytest.raises(ValueError, match="unable to inspect committed"):
@@ -2156,25 +2159,32 @@ def test_record_transition_and_provenance_verify_committed_gptq_lock_blobs(tmp_p
         _attempt_record(parent, child, p_head=s_parent_head, c_head=symlink_head, repo=symlink_repo)
 
     # 7. provenance.capture() rejects mismatch between checkout lock JSON and recorded active/frozen gptqmodel!
-    # 7a. Lineage mode: record transition without repo (simulating pre-existing tampered/mismatched lineage.json),
-    #     where code[GPTQ_LOCK_FILE] matches checkout blob SHA256, but active['gptqmodel'] differs from lock JSON!
+    # 7a. Lineage mode: construct a self-consistent on-disk lineage.json whose active['gptqmodel']
+    #     disagrees with the checkout lock JSON even though code[GPTQ_LOCK_FILE] matches the blob SHA256.
     tampered_root = tmp_path / "tampered-lineage-root"
     tampered_root.mkdir()
     atomic_json(tampered_root / "identity.json", parent)
-    diag_forged = _write_diagnosis(tmp_path / "diag-forged.json", prior, parent_key)
-    lineage.record_transition(
+    diag_valid = _write_diagnosis(tmp_path / "diag-valid-for-tamper.json", prior, parent_key, extra={"parent_head": parent_head})
+    valid_rec = lineage.record_transition(
         tampered_root,
         parent_identity=parent,
-        child_identity=forged_child_fork,
+        child_identity=child,
         prior_attempt=prior,
-        diagnosis_path=diag_forged,
-        diagnosis=json.loads(diag_forged.read_text()),
+        diagnosis_path=diag_valid,
+        diagnosis=json.loads(diag_valid.read_text()),
         parent_head=parent_head,
         child_head=child_head,
-        repo=None,
+        repo=repo_dir,
     )
+    forged_key = digest(forged_child_fork)
+    tampered_doc = deepcopy(valid_rec.raw)
+    del tampered_doc["identities"][valid_rec.active_key]
+    tampered_doc["identities"][forged_key] = deepcopy(forged_child_fork)
+    tampered_doc["active_identity_sha256"] = forged_key
+    tampered_doc["transitions"][-1]["child_identity_sha256"] = forged_key
+    atomic_json(tampered_root / "lineage.json", tampered_doc)
     with pytest.raises(ValueError, match=r"third_party/gptqmodel\.lock\.json differs from recorded gptqmodel provenance"):
-        provenance.capture(repo_dir, tampered_root, child_head, digest(forged_child_fork))
+        provenance.capture(repo_dir, tampered_root, child_head, forged_key)
 
     # 7b. Non-lineage (frozen) mode: frozen['gptqmodel'] differs from checkout lock JSON -> fails closed!
     frozen_root = tmp_path / "frozen-mismatch-root"
