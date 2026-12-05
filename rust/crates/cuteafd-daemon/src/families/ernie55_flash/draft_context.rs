@@ -3,13 +3,14 @@ use super::draft::DraftWeights;
 use crate::shared::memory::{HostAllocation, Tag, device::{Device, Stream}, weight_arena::{DeviceArena, workspace_arena}};
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::memory_layout::{ArenaTag, arena_class};
-use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, V41DsparkCache, V41KvWrite};
+use cuteafd_core::DsparkRingKvLayout;
+use cuteafd_ffi::{CuteafdDeviceBuffer as Buffer, DsparkRingView, V41DsparkCache, V41KvWrite};
 use cuteafd_loader::serving_capacity::WeightArenaLayout;
 use std::{ops::Range, rc::Rc};
 
-const STAGES: usize = 3;
+const STAGES: usize = DsparkRingKvLayout::STAGES;
 /// Rows each physical ring keeps per slot (the drafter's SWA window).
-const WINDOW: usize = 128;
+const WINDOW: usize = DsparkRingKvLayout::ROWS;
 
 #[derive(Clone, Copy)]
 pub(super) struct Append {
@@ -29,7 +30,7 @@ impl Writes {
     fn plan(frontiers: &[Option<u64>], capacity: usize, source_rows: usize, appends: &[Append]) -> Result<Self> {
         let slots = frontiers.len();
         V41DsparkCache::descriptor_bytes(slots)?;
-        ensure!((1..=capacity).contains(&source_rows) && appends.len() <= slots, "ERNIE tap write extent");
+        ensure!((1..=capacity.min(4096)).contains(&source_rows) && appends.len() <= slots, "ERNIE tap write extent");
         let mut next = frontiers.to_vec();
         let mut descriptors = vec![V41KvWrite::default(); slots];
         let mut seen = 0u64;
@@ -70,6 +71,7 @@ pub(super) struct DraftContext<'a> {
     capacity: usize,
     write_host: HostAllocation<'a>,
     writer: V41DsparkCache<'a>,
+    ring_layout: DsparkRingKvLayout,
     frontiers: Vec<Option<u64>>,
     poisoned: bool,
     flights: Flights,
@@ -153,30 +155,30 @@ fn subview(buffer: Buffer, range: Range<usize>) -> Result<Buffer> {
     Ok(Buffer { ptr: buffer.ptr.wrapping_byte_add(range.start), bytes: range.len(), ..buffer })
 }
 
-fn cursor_image(end: u64) -> [u8; 16] {
-    let mut image = [0; 16];
+fn cursor_image(end: u64) -> [u8; DsparkRingKvLayout::CURSOR_BYTES] {
+    let mut image = [0; DsparkRingKvLayout::CURSOR_BYTES];
     image[..8].copy_from_slice(&end.to_le_bytes());
-    image[8..12].copy_from_slice(&(end.min(128) as u32).to_le_bytes());
-    image[12..].copy_from_slice(&((end % 128) as u32).to_le_bytes());
+    image[8..12].copy_from_slice(&(end.min(WINDOW as u64) as u32).to_le_bytes());
+    image[12..].copy_from_slice(&((end % WINDOW as u64) as u32).to_le_bytes());
     image
 }
 
 impl<'a> DraftContext<'a> {
-    pub fn new(stream: Rc<Stream<'a>>, rank: usize, context: &WeightArenaLayout, ring_layout: &WeightArenaLayout, descriptors: usize, state_slots: usize) -> Result<Self> {
+    pub fn new(stream: Rc<Stream<'a>>, rank: usize, context: &WeightArenaLayout, ring_plan: &WeightArenaLayout, ring_layout: DsparkRingKvLayout, descriptors: usize, state_slots: usize) -> Result<Self> {
         use cuteafd_loader::families::ernie55_flash::fit::{draft_context_arena, draft_ring_arena};
         let device = stream.device;
         let capacity = context.view("positions.0").context("ERNIE tap positions plane")?.bytes() / 4;
         let slots = (0..).take_while(|slot| context.view(&format!("positions.{slot}")).is_some()).count();
-        ensure!(*ring_layout == draft_ring_arena(rank, state_slots)? && *context == draft_context_arena(rank, capacity, slots, state_slots)?,
+        ensure!(*ring_plan == draft_ring_arena(rank, state_slots, ring_layout)? && *context == draft_context_arena(rank, capacity, slots, state_slots)?,
             "ERNIE tap/ring admission differs from its physical plan");
+        let writer = device.library.ernie_dspark_cache(ring_layout)?;
+        ensure!(descriptors == V41DsparkCache::descriptor_bytes(state_slots)?, "ERNIE pinned descriptor size");
         let upload_fence = super::UploadFence::new(device)?;
         device.run(|| {
             let scratch = workspace_arena(device.library, context.clone(), ArenaTag::drafter_workspace("ernie55_flash/dspark-taps"))?;
-            let rings = DeviceArena::new(device, ring_layout.clone(), ArenaTag::drafter_kv("ernie55_flash/dspark-rings"))?;
-            let writer = device.library.ernie_dspark_cache()?;
-            ensure!(descriptors == V41DsparkCache::descriptor_bytes(state_slots)?, "ERNIE pinned descriptor size");
+            let rings = DeviceArena::new(device, ring_plan.clone(), ArenaTag::drafter_kv("ernie55_flash/dspark-rings"))?;
             let write_host = HostAllocation::new(device.library, descriptors, Tag::staging("ernie55_flash/dspark-write-descriptors"))?;
-            let mut out = Self { device, stream, scratch, rings, capacity, write_host, writer, frontiers: vec![None; state_slots], poisoned: false,
+            let mut out = Self { device, stream, scratch, rings, capacity, write_host, writer, ring_layout, frontiers: vec![None; state_slots], poisoned: false,
                 flights: Flights::new(slots), unsettled: false, upload_fence };
             for stage in 0..STAGES {
                 let ring = out.ring(stage)?;
@@ -192,7 +194,11 @@ impl<'a> DraftContext<'a> {
     pub fn stream(&self) -> *mut std::ffi::c_void { self.stream.raw }
     pub fn ring(&self, stage: usize) -> Result<Buffer> {
         ensure!(!self.poisoned && stage < STAGES, "ERNIE draft ring unavailable");
-        Ok(self.rings.view(&format!("ring.{stage}"), self.state_slots() * V41DsparkCache::SLOT_BYTES)?.buffer)
+        Ok(self.rings.view(&format!("ring.{stage}"), self.ring_layout.stage_bytes(self.state_slots()).context("ERNIE ring extent")?)?.buffer)
+    }
+    pub fn ring_layout(&self) -> DsparkRingKvLayout { self.ring_layout }
+    pub fn ring_view(&self, stage: usize) -> Result<DsparkRingView> {
+        Ok(DsparkRingView { buffer: self.ring(stage)?, layout: self.ring_layout, slots: self.state_slots() })
     }
     fn plane(&self, name: &str) -> Result<Buffer> {
         Ok(self.scratch.view(name, self.scratch.layout().view(name).context("ERNIE tap operand")?.bytes())?.buffer)
@@ -221,9 +227,8 @@ impl<'a> DraftContext<'a> {
     }
 
     fn slot_image(&self, stage: usize, slot: usize) -> Result<Buffer> {
-        let width = V41DsparkCache::SLOT_BYTES;
-        ensure!(slot < self.state_slots(), "ERNIE physical ring slot");
-        subview(self.ring(stage)?, slot * width..(slot + 1) * width)
+        let range = self.ring_layout.slot_span(slot, self.state_slots()).context("ERNIE physical ring slot")?;
+        subview(self.ring(stage)?, range)
     }
 
     /// The outcome of a drain of this context's stream: either way no
@@ -252,9 +257,9 @@ impl<'a> DraftContext<'a> {
         }
         let current = self.frontier(slot)?;
         let header = cursor_image(end);
-        let ring_bytes = V41DsparkCache::SLOT_BYTES;
-        let header_start = STAGES * ring_bytes;
-        ensure!(mark.device_id == self.device.id && mark.bytes == header_start + header.len()
+        let ring_bytes = self.ring_layout.slot_bytes();
+        let header_start = self.ring_layout.rank_ring_bytes(STAGES, 1).context("ERNIE draft mark extent")?;
+        ensure!(mark.device_id == self.device.id && Some(mark.bytes) == self.ring_layout.mark_bytes(STAGES)
             && if capture { current == Some(end) } else { current.is_none() }, "ERNIE draft prefix frontier or storage");
         let meta = subview(mark, header_start..mark.bytes)?;
         let device = self.device;
@@ -386,6 +391,11 @@ impl<'a> DraftContext<'a> {
         ensure!(!self.poisoned, "ERNIE draft KV staging poisoned");
         let rows = self.flights.staged(slot)?;
         let writes = Writes::plan(&self.frontiers, self.capacity, rows, appends)?;
+        let descriptors = self.plane("write_descriptors")?;
+        for stage in 0..STAGES {
+            self.writer.validate_ernie(self.plane(&format!("kv.{stage}"))?, descriptors,
+                self.ring_view(stage)?, rows)?;
+        }
         Ok(Commit { ctx: self, slot, rows, writes })
     }
 }
@@ -411,8 +421,8 @@ impl Commit<'_, '_> {
                     ctx.device.library.copy_h2d_async(descriptors, ctx.write_host.bytes(), ctx.stream.raw)?;
                     ctx.upload_fence.record(&ctx.stream)?;
                     for stage in 0..STAGES {
-                        ctx.writer.launch(ctx.plane(&format!("kv.{stage}"))?, descriptors, ctx.ring(stage)?,
-                            self.rows as u32, ctx.state_slots() as u32, ctx.stream.raw)?;
+                        ctx.writer.launch_ernie(ctx.plane(&format!("kv.{stage}"))?, descriptors, ctx.ring_view(stage)?,
+                            self.rows, ctx.stream.raw)?;
                     }
                 }
                 Ok(())
@@ -447,11 +457,11 @@ mod tests {
         let library = fixture.load()?;
         fixture.immediate_copies(&library)?;
         let device = Device { id: 0, library: &library };
-        for slots in [1, 4, 16, 17, 32, SLOTS] {
+        for (layout, slots) in [DsparkRingKvLayout::Fp8, DsparkRingKvLayout::Bf16].into_iter().flat_map(|layout| [1, 4, 16, 17, 32, SLOTS].into_iter().map(move |slots| (layout, slots))) {
             let last = slots - 1;
             let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1, slots)?,
-                &draft_ring_arena(0, slots)?, V41DsparkCache::descriptor_bytes(slots)?, slots)?;
-            let payload = STAGES * V41DsparkCache::SLOT_BYTES;
+                &draft_ring_arena(0, slots, layout)?, layout, V41DsparkCache::descriptor_bytes(slots)?, slots)?;
+            let payload = layout.rank_ring_bytes(STAGES, 1).unwrap();
             let source = Allocation::new(device, payload + 16, Tag::prefix("ernie55_flash/test-ring-source"))?;
             let captured = Allocation::new(device, payload + 16, Tag::prefix("ernie55_flash/test-ring-result"))?;
             // The checkpoint config supplies distinct bytes for this copy test; it does not exercise attention.
@@ -481,6 +491,12 @@ mod tests {
             // stale one. No other live slot was quarantined by the read-only error.
             ctx.transfer_mark(last, 256, source.buffer, false)?;
             assert_eq!(ctx.frontier(last)?, Some(256));
+            // Wrong format width refuses before copy, without moving the frontier.
+            ctx.reset_slot(last)?;
+            let other = if layout == DsparkRingKvLayout::Fp8 { DsparkRingKvLayout::Bf16 } else { DsparkRingKvLayout::Fp8 };
+            let wrong = Allocation::new(device, other.mark_bytes(STAGES).unwrap(), Tag::prefix("ernie55_flash/test-wrong-mark"))?;
+            assert!(ctx.transfer_mark(last, 256, wrong.buffer, false).is_err());
+            assert_eq!(ctx.frontier(last)?, None);
         }
         Ok(())
     }
@@ -501,6 +517,34 @@ mod tests {
             assert!(writes.encode(&mut vec![0; image.len()+24]).is_err());
         }
         for slots in [0,65] { assert!(Writes::plan(&vec![None; slots], 128, 1, &[]).is_err()); }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_descriptor_bank_does_not_upload_or_publish() -> Result<()> {
+        use cuteafd_loader::families::ernie55_flash::fit::{draft_context_arena, draft_ring_arena};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { id: 0, library: &library };
+        let layout = DsparkRingKvLayout::Bf16;
+        let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1, 4)?,
+            &draft_ring_arena(0, 4, layout)?, layout, V41DsparkCache::descriptor_bytes(4)?, 4)?;
+        ctx.flights.0[0] = Flight::Projected(16);
+        let ok = Append { slot: 0, start: 0, first: 0, rows: 1 };
+        let next = Append { slot: 1, start: 0, first: 1, rows: 1 };
+        let before = fixture.events()?;
+        for bad in [Append { slot: 4, ..next }, Append { slot: 0, ..next },
+            Append { rows: 0, ..next }, Append { first: usize::MAX, ..next },
+            Append { first: 0, ..next }, Append { rows: 16, ..next },
+            Append { start: 1, ..next }, Append { start: u64::MAX, ..next }] {
+            assert!(ctx.prepare(0, &[ok, bad]).is_err());
+            assert_eq!(fixture.events()?, before);
+            assert!(ctx.frontiers.iter().all(Option::is_none));
+            assert!(!ctx.unsettled && !ctx.upload_fence.is_pending());
+        }
+        ctx.prepare(0, &[ok, next])?.publish()?;
+        assert_eq!(ctx.frontier(0)?, Some(1));
+        assert_eq!(ctx.frontier(1)?, Some(1));
         Ok(())
     }
 
@@ -619,7 +663,7 @@ mod tests {
         let source = include_str!("draft_context.rs").split("#[cfg(test)]").next().unwrap();
         let publish = source.split("pub fn publish(self)").nth(1).unwrap();
         let order = ["ctx.upload_fence.wait_before_reuse()", "self.writes.encode(ctx.write_host.bytes_mut())",
-            "copy_h2d_async(descriptors", "ctx.upload_fence.record(&ctx.stream)", "ctx.writer.launch(",
+            "copy_h2d_async(descriptors", "ctx.upload_fence.record(&ctx.stream)", "ctx.writer.launch_ernie(",
             "ctx.frontiers = self.writes.next", "ctx.unsettled = true", "ctx.flights.publish(self.slot)"];
         let mut rest = publish;
         for step in order { rest = rest.split_once(step).unwrap_or_else(|| panic!("missing or misordered {step}")).1; }
@@ -668,7 +712,7 @@ mod tests {
         let library = fixture.load()?;
         let device = Device { id: 0, library: &library };
         let mut ctx = DraftContext::new(Rc::new(Stream::new(device)?), 0, &draft_context_arena(0, 128, 1, SLOTS)?,
-            &draft_ring_arena(0, SLOTS)?, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, SLOTS)?;
+            &draft_ring_arena(0, SLOTS, DsparkRingKvLayout::Fp8)?, DsparkRingKvLayout::Fp8, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, SLOTS)?;
         let before_s = fixture.events()?.matches('S').count();
         let before_l = fixture.events()?.matches('L').count();
         for step in 0..2u64 {
@@ -764,7 +808,7 @@ mod tests {
         let library = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
         let device = Device { id: 0, library: &library };
         let stream = Stream::new(device)?;
-        let writer = device.run(|| library.ernie_dspark_cache())?;
+        let writer = device.run(|| library.ernie_dspark_cache(DsparkRingKvLayout::Fp8))?;
         let ring_bytes = SLOTS * V41DsparkCache::SLOT_BYTES;
         let source = Allocation::new(device, 4096 * 1024, Tag::prefix("ernie55_flash/test-ring-proof-source"))?;
         let descriptors = Allocation::new(device, cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES, Tag::prefix("ernie55_flash/test-ring-proof-writes"))?;

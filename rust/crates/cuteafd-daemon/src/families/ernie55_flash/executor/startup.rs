@@ -169,6 +169,7 @@ pub(crate) unsafe fn with_resident_pair<T>(
     let draft_package = request.drafter.then(|| exl3_rank_package(catalog, Some(program_manifest), request.draft_world())).transpose()?;
     // SAFETY: the caller supplies trusted native artifacts and the family fixes the expert geometry.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load_for_experts(native_library, cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? });
+    if request.drafter { library.require_ernie_draft_ring(request.formats.draft)?; }
     let devices = devices.map(|id| Device { id, library: &library });
     let programs = [
         devices[0].run(|| library.programs()?.with_selected_manifest_value((*active.manifest).clone(), &active.ranks[0].names))?,
@@ -555,6 +556,7 @@ pub(crate) unsafe fn with_spark_target<T>(input: &PlanInput, request: &fit::FitR
     let inventory = fit::ExpertInventory::read(checkpoint)?;
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load_for_experts(native_library,
         cuteafd_core::ExpertGeometry::ERNIE55_FLASH)? });
+    if request.drafter { library.require_ernie_draft_ring(request.formats.draft)?; }
     let device = Device { id: gpu, library: &library };
     let programs = device.run(|| library.programs()?.with_selected_manifest_value((*active.manifest).clone(), &active.ranks[0].names))?;
     let catalog = input.expert_catalog()?;

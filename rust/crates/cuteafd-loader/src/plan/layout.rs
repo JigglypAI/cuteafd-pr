@@ -168,6 +168,8 @@ pub struct LayoutOptions {
     /// `minimax_draft_kv`, `ml4_draft_kv`, `kimi_mla_draft_kv`) and explicit `windowed_draft_kv`
     /// override this generic field for their respective families.
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
+    /// ERNIE's single-head dSpark ring, independently resolved by the family.
+    pub ernie_draft_kv: cuteafd_core::DsparkRingKvLayout,
     /// Explicit windowed drafter override (`mimo_v2`, `muse_spark`); takes precedence over
     /// `mimo_draft_kv` (for MiMo) and `draft_kv_cache` (for Muse).
     pub windowed_draft_kv: Option<cuteafd_core::WindowedPlaneKvLayout>,
@@ -404,6 +406,7 @@ impl Default for LayoutOptions {
             glmf_draft_fp8_mode: 0,
             windowed_draft_kv: None,
             draft_kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8,
+            ernie_draft_kv: cuteafd_core::DsparkRingKvLayout::Fp8,
             mimo_draft_kv: cuteafd_core::WindowedPlaneKvLayout::I8,
             dense_qwen_draft_kv: None,
             minimax_draft_kv: cuteafd_core::GqaPlaneKvLayout::Bf16,
@@ -1656,7 +1659,8 @@ fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, chec
         let ranks = options.rtx_bytes.len();
         let draft_world = if options.native_mtp_layers == 0 { 0 }
             else if ranks == 2 && options.tp2_dflash { 2 } else { 1 };
-        let geometry = TargetCacheGeometry::host_geometry_with_draft_world(&cfg, ranks, draft_world, KvFormats { mla: options.ernie_mla_kv, ..KvFormats::DEFAULT })?;
+        let geometry = TargetCacheGeometry::host_geometry_with_draft_world(&cfg, ranks, draft_world,
+            KvFormats { mla: options.ernie_mla_kv, draft: options.ernie_draft_kv })?;
         return Ok((geometry, context, options.resolved_concurrency("ernie55_flash")));
     }
     let policy = ShapePolicy {

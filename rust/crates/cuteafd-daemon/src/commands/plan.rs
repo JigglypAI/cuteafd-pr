@@ -109,6 +109,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 mimo_expert_input: args.expert_input.into(),
                 draft_sequences: args.draft_sequences,
                 draft_kv_cache: args.draft_kv_cache,
+                ernie_draft_kv: args.kv.ernie_draft,
                 windowed_draft_kv: args.kv.windowed_draft,
                 mimo_draft_kv: args.kv.mimo_draft,
                 dense_qwen_draft_kv: Some(args.kv.dense_qwen_draft),
@@ -511,8 +512,10 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     resolved.insert("coordinator_weight_budget_gib".into(), setting(budget));
     if family == "ernie55_flash" {
         resolved.insert("mla_kv_cache".into(), setting(defaults::selected(Some(args.kv.ernie_mla.label()), None, "", "")));
+        anyhow::ensure!(args.kv.ernie_draft == cuteafd_core::DsparkRingKvLayout::Fp8 || args.speculator == "dspark",
+            "ERNIE BF16 qualification requires the bundled dSpark enabled");
         if args.speculator == "dspark" {
-            resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some("fp8"), None, "", "")));
+            resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some(args.kv.ernie_draft.label()), None, "", "")));
         }
     }
     if family == "glm5" {
@@ -775,6 +778,7 @@ fn resolve_plan_audio_config(args: &mut PlanArgs, cfg: &std::collections::BTreeM
 pub(crate) struct PlanKv {
     pub(crate) mla: cuteafd_core::MlaKvLayout,
     pub(crate) ernie_mla: cuteafd_core::MlaKvLayout,
+    pub(crate) ernie_draft: cuteafd_core::DsparkRingKvLayout,
     pub(crate) qwen: cuteafd_core::GqaRowServingLayout,
     pub(crate) dense_qwen: cuteafd_core::GqaRowServingLayout,
     pub(crate) dense_qwen_draft: cuteafd_core::GqaPlaneKvLayout,
@@ -796,7 +800,7 @@ pub(crate) struct PlanKv {
 impl Default for PlanKv {
     fn default() -> Self {
         let layout = cuteafd_loader::plan::layout::LayoutOptions::default();
-        Self { mla: layout.mla_kv, ernie_mla: layout.ernie_mla_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
+        Self { mla: layout.mla_kv, ernie_mla: layout.ernie_mla_kv, ernie_draft: layout.ernie_draft_kv, qwen: layout.qwen_kv, dense_qwen: layout.dense_qwen_kv,
             dense_qwen_draft: layout.dense_qwen_draft_kv_format(), minimax: layout.minimax_kv, minimax_draft: layout.minimax_draft_kv,
             ml4_draft: layout.ml4_draft_kv, kimi_mla_draft: layout.kimi_mla_draft_kv, hy4_flash: layout.hy4_flash_kv,
             step5: layout.step5_kv,
@@ -994,10 +998,27 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
             args.kv.ml4_draft = cuteafd_core::MlaKvLayout::ml4_draft_with(precision, serving.glm)
                 .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?;
         }
-        // ERNIE's dSpark context rings (`v41_dspark_attention` reads FP8 only) are fixed FP8.
+        // FP8 is the public default/refusal. The hidden direct qualification
+        // path must prove the exact linked codec and matched role manifest.
         "ernie55_flash" => {
-            resolve_draft_kv_config(args, family, cfg)?;
-            if draft { fixed_kv(family, DRAFT_KV_CACHE, Some(args.draft_kv_cache), cuteafd_core::GqaPlaneKvLayout::Fp8)?; }
+            use cuteafd_core::DsparkRingKvLayout;
+            args.kv.ernie_draft = DsparkRingKvLayout::Fp8;
+            if let Some(root) = &args.ernie_draft_qualification {
+                let bundle = crate::families::ernie55_flash::draft_qualification::Bundle::verify(root)?;
+                if let Some(manifest) = &args.workspace_manifest {
+                    anyhow::ensure!(manifest.canonicalize()? == bundle.manifest,
+                        "ERNIE qualification planner requires the exact sealed workspace manifest");
+                }
+                args.workspace_manifest = Some(bundle.manifest);
+                let set = cuteafd_core::KvFormatSet {
+                    draft: draft_choice.map(str::parse::<KvPrecision>).transpose()?,
+                    ..Default::default()
+                };
+                args.kv.ernie_draft = set.dspark_ring_with(DsparkRingKvLayout::Fp8, true)?;
+            } else {
+                resolve_draft_kv_config(args, family, cfg)?;
+                if draft { fixed_kv(family, DRAFT_KV_CACHE, Some(args.draft_kv_cache), cuteafd_core::GqaPlaneKvLayout::Fp8)?; }
+            }
         }
         // Dense Qwen external dSpark defaults to i8 (native MTP overrides unset to bf16 in resolve_speculator).
         "qwen3_5" => {
@@ -1073,6 +1094,8 @@ fn resolve_draft_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collect
 }
 
 fn resolve_family_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    anyhow::ensure!(args.ernie_draft_qualification.is_none() || family == "ernie55_flash",
+        "private dSpark qualification bundle is valid only for ERNIE");
     let get = |key: &str| cfg.get(key).filter(|v| !v.is_empty());
     if family == "ernie55_flash" {
         anyhow::ensure!(matches!(args.vision, cuteafd_loader::plan::MediaMode::Auto | cuteafd_loader::plan::MediaMode::Off)
@@ -4559,6 +4582,19 @@ mod tests {
     }
 
     #[test]
+    fn ernie_draft_qualification_requires_real_bundle_and_exact_family() -> Result<()> {
+        let mut request = args(std::path::Path::new("/model"), 6, false);
+        request.requested_draft_kv = Some(cuteafd_core::KvPrecision::Bf16);
+        assert!(resolve_family_config(&mut request, "ernie55_flash", &Default::default()).is_err());
+        let dir = tempfile::tempdir()?;
+        request.ernie_draft_qualification = Some(dir.path().to_owned());
+        assert!(resolve_family_config(&mut request, "ernie55_flash", &Default::default()).is_err());
+        assert!(resolve_family_config(&mut request, "deepseek_v41", &Default::default()).is_err());
+        assert_eq!(PlanKv::default().ernie_draft, cuteafd_core::DsparkRingKvLayout::Fp8);
+        Ok(())
+    }
+
+    #[test]
     fn ernie55_flash_selects_only_the_mla_record() {
         use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
         let omitted = resolved_kv("ernie55_flash", &[]).unwrap();
@@ -5095,6 +5131,7 @@ mod tests {
             prefix_marks: crate::families::glm5_flash::prefix::PrefixMarks::Arena,
             native_mtp_layers: 3,
             workspace_manifest: None,
+            ernie_draft_qualification: None,
         }
     }
 

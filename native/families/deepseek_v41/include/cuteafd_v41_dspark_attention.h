@@ -36,6 +36,11 @@ int32_t cuteafd_ernie55_draft_attention_initialize(int32_t heads);
 int32_t cuteafd_ernie55_draft_attention(const uint16_t* query, const uint8_t* ring,
     const uint16_t* draft, const float* sink, const cuteafd_ernie55_draft_window_t* windows,
     uint16_t* output, int32_t members, int32_t slots, int32_t heads, void* stream);
+// Width-seven ERNIE native BF16 ring. V41 serving remains FP8-only.
+int32_t cuteafd_ernie55_draft_attention_bf16_v1_initialize(int32_t heads);
+int32_t cuteafd_ernie55_draft_attention_bf16_v1(const uint16_t* query, const uint8_t* ring,
+    const uint16_t* draft, const float* sink, const cuteafd_ernie55_draft_window_t* windows,
+    uint16_t* output, int32_t members, int32_t slots, int32_t heads, void* stream);
 #ifdef __cplusplus
 }
 #endif

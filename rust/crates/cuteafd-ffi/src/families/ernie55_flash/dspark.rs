@@ -1,14 +1,14 @@
 //! Width-seven ERNIE draft attention up to 16-member waves on a physical RTX.
 use super::check;
-use crate::{CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use crate::{CuteafdDeviceBuffer as Buffer, DsparkRingView, NativeLibrary};
+use cuteafd_core::DsparkRingKvLayout;
 use anyhow::{ensure, Result};
 use std::ffi::c_void;
 
 pub const MEMBERS: usize = 16;
 pub const WIDTH: usize = 7;
 pub const SLOTS: usize = 64;
-const RING: usize = 128;
-const RECORD: usize = 528;
+const RING: usize = DsparkRingKvLayout::ROWS;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +56,7 @@ type Kv = unsafe extern "C" fn(*const c_void, *const c_void, *const i32, *const 
 pub struct DraftAttention<'a> {
     lib: &'a NativeLibrary,
     heads: usize,
+    layout: DsparkRingKvLayout,
     attend: Attend,
     kv: Kv,
 }
@@ -78,18 +79,39 @@ impl NativeLibrary {
         self.status_to_result("ERNIE Markov transpose", status)
     }
 
-    /// Call with the destination device current, before any graph capture.
-    pub fn ernie_draft_attention(&self, heads: usize) -> Result<DraftAttention<'_>> {
-        ensure!(matches!(heads, 32 | 64), "ERNIE draft attention needs 32 or 64 local heads");
-        // SAFETY: these are the fixed C ABIs in draft_kv.cu and cuteafd_v41_dspark_attention.h.
+    /// Check the installed native image without initializing a CUDA kernel.
+    /// Used before any rank allocates or mutates typed-ring storage.
+    pub fn require_ernie_draft_ring(&self, layout: DsparkRingKvLayout) -> Result<()> {
+        let _writer = self.ernie_dspark_cache(layout)?;
+        let (init, attend) = draft_symbols(layout);
+        // SAFETY: symbol lookup only, no invocation.
         unsafe {
-            let init = self.lib.get::<unsafe extern "C" fn(i32) -> i32>(
-                b"cuteafd_ernie55_draft_attention_initialize")?;
-            let attend = *self.lib.get(b"cuteafd_ernie55_draft_attention")?;
+            self.lib.get::<unsafe extern "C" fn(i32) -> i32>(init)?;
+            self.lib.get::<Attend>(attend)?;
+            self.lib.get::<Kv>(b"cuteafd_ernie55_draft_kv")?;
+        }
+        Ok(())
+    }
+
+    /// Call with the destination device current, before any graph capture.
+    pub fn ernie_draft_attention(&self, heads: usize, layout: DsparkRingKvLayout) -> Result<DraftAttention<'_>> {
+        ensure!(matches!(heads, 32 | 64), "ERNIE draft attention needs 32 or 64 local heads");
+        let (init, attend) = draft_symbols(layout);
+        // SAFETY: exact selected C ABI in draft_kv.cu and cuteafd_v41_dspark_attention.h.
+        unsafe {
+            let init = self.lib.get::<unsafe extern "C" fn(i32) -> i32>(init)?;
+            let attend = *self.lib.get(attend)?;
             let kv = *self.lib.get(b"cuteafd_ernie55_draft_kv")?;
             self.status_to_result("ERNIE draft attention initialization", init(heads as i32))?;
-            Ok(DraftAttention { lib: self, heads, attend, kv })
+            Ok(DraftAttention { lib: self, heads, layout, attend, kv })
         }
+    }
+}
+
+fn draft_symbols(layout: DsparkRingKvLayout) -> (&'static [u8], &'static [u8]) {
+    match layout {
+        DsparkRingKvLayout::Fp8 => (b"cuteafd_ernie55_draft_attention_initialize", b"cuteafd_ernie55_draft_attention"),
+        DsparkRingKvLayout::Bf16 => (b"cuteafd_ernie55_draft_attention_bf16_v1_initialize", b"cuteafd_ernie55_draft_attention_bf16_v1"),
     }
 }
 
@@ -112,20 +134,22 @@ impl DraftAttention<'_> {
 
     /// # Safety
     /// Window descriptors `[0..members)` name initialized slots or MASKED, and live
-    /// ring rows contain E4M3/E8M0 records. Q and `members * 7` private KV positions
+    /// ring rows contain the admitted physical layout. Q and `members * 7` private KV positions
     /// are normalized and rotated BF16. Buffers and the stream belong to the
     /// initialized device through drain.
-    pub unsafe fn attend(&self, query: Buffer, ring: Buffer, draft: Buffer, sink: Buffer,
+    pub unsafe fn attend(&self, query: Buffer, ring: DsparkRingView, draft: Buffer, sink: Buffer,
         windows: Buffer, out: Buffer, members: usize, slots: usize, stream: *mut c_void) -> Result<()> {
         ensure!((1..=MEMBERS).contains(&members) && (1..=SLOTS).contains(&slots),
             "ERNIE draft wave/ring extent");
+        ring.validate(self.layout)?;
+        ensure!(ring.slots == slots, "ERNIE slot capacity differs from typed ring");
         let rows = members * WIDTH;
         let q_bytes = rows * self.heads * 512 * 2;
-        check(members, out, q_bytes, &[(query, q_bytes), (ring, slots * RING * RECORD),
+        check(members, out, q_bytes, &[(query, q_bytes), (ring.buffer, ring.buffer.bytes),
             (draft, rows * 512 * 2), (sink, self.heads * 4),
             (windows, members * std::mem::size_of::<DraftWindow>())])?;
         // SAFETY: native launch additionally checks alignment. Caller owns access through drain.
-        let status = unsafe { (self.attend)(query.ptr, ring.ptr, draft.ptr, sink.ptr,
+        let status = unsafe { (self.attend)(query.ptr, ring.buffer.ptr, draft.ptr, sink.ptr,
             windows.ptr.cast(), out.ptr, members as i32, slots as i32, self.heads as i32, stream) };
         self.lib.status_to_result("ERNIE draft attention", status)
     }

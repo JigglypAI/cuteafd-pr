@@ -11,6 +11,7 @@ needs.
 SCOPE AND LIMITS (read before trusting a pass)
 - Covered: a string literal that is the argument of `.get(...)` or
   `.get::<T>(...)`, in either the required or the optional form.
+- Covered: explicit typed ERNIE dSpark codec symbol tables.
 - Covered: the role-prefixed `{prefix}_expert_{operation}` family, expanded from
   the prefix and operation tables in `v41_experts.rs`.
 - NOT covered: names assembled from other parts, names read from data/config at
@@ -58,6 +59,20 @@ EXPERT_OPERATIONS = ("info", "initialize", "initialize_scratch_async", "bind_scr
                      "launch", "output_kind")
 
 
+# The typed ERNIE codec resolves a selected literal symbol from its enum.
+# Its FP8 and BF16 entries are in the same coordinator CUDA objects; omitting
+# either is a packaging error, not permission to fall back to another codec.
+DSPARK_CODEC_SYMBOLS = (
+    "cuteafd_v41_dspark_cache_write_fp8",
+    "cuteafd_ernie55_dspark_cache_write_fp8",
+    "cuteafd_ernie55_dspark_cache_write_bf16_v1",
+    "cuteafd_ernie55_draft_attention",
+    "cuteafd_ernie55_draft_attention_initialize",
+    "cuteafd_ernie55_draft_attention_bf16_v1",
+    "cuteafd_ernie55_draft_attention_bf16_v1_initialize",
+)
+
+
 def covered_symbols(ffi_dir: Path) -> tuple[set[str], set[str]]:
     """Return (required, optional) symbols this scanner can see."""
     required: set[str] = set()
@@ -80,6 +95,9 @@ def covered_symbols(ffi_dir: Path) -> tuple[set[str], set[str]]:
                 continue
             for operation in EXPERT_OPERATIONS:
                 required.add(f"{prefix}_expert_{operation}")
+    for name in DSPARK_CODEC_SYMBOLS:
+        if f'b"{name}"' in text:
+            required.add(name)
     return required, optional - required
 
 
@@ -126,7 +144,7 @@ def report(library: Path, ffi_dir: Path, list_covered: bool = False) -> int:
         print("covered required set:")
         for name in sorted(required):
             print(f"  = {name}")
-    print("NOTE: a pass covers the literal and role-prefixed lookups only; it is NOT a "
+    print("NOTE: a pass covers the literal, role-prefixed and typed dSpark lookups only; it is NOT a "
           "full ABI proof. Cross-check the defined-symbol count and the startup smoke.")
     return 1 if missing_required else 0
 
@@ -150,6 +168,11 @@ def selftest() -> int:
         required2, _ = covered_symbols(directory)
         assert "cuteafd_v41_spark_tp6_expert_launch" in required2, sorted(required2)
         assert "cuteafd_v41_spark_tp2_expert_launch" not in required2
+        (directory / "dspark.rs").write_text(
+            '\n'.join(f'let symbol: &[u8] = b"{name}";' for name in DSPARK_CODEC_SYMBOLS)
+        )
+        required3, _ = covered_symbols(directory)
+        assert set(DSPARK_CODEC_SYMBOLS) <= required3
         # A known-missing symbol must be reported by the reporter.
         fake = directory / "fake.so"
         fake.write_text("")
@@ -161,7 +184,7 @@ def selftest() -> int:
         except subprocess.CalledProcessError:
             rc = None  # nm rejects a non-ELF file; the detection path is exercised below
         assert rc is None or rc == 1
-    print("selftest: PASS (literal required/optional split, role-family expansion)")
+    print("selftest: PASS (literal required/optional split, role-family expansion, typed dSpark symbols)")
     return 0
 
 

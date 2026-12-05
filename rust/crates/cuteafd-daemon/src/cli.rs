@@ -768,6 +768,9 @@ pub(crate) struct PlanArgs {
     /// Matching image PROGRAMS.json for exact V4 Flash/Pro workspaces.
     #[arg(long)]
     pub(crate) workspace_manifest: Option<PathBuf>,
+    /// Local sealed coordinator artifact bundle, private ERNIE BF16 qualification only.
+    #[arg(long, hide = true)]
+    pub(crate) ernie_draft_qualification: Option<PathBuf>,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]

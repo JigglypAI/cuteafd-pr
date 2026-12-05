@@ -57,6 +57,7 @@ fn kv_formats_resolve_mla_and_refuse_a_bf16_drafter_ring() {
     let bf16_draft = KvFormatSet { draft: Some(KvPrecision::Bf16), ..Default::default() };
     let error = KvFormats::resolve(&bf16_draft).unwrap_err().to_string();
     assert!(error.contains("dSpark ring") && error.contains("supported: fp8"), "{error}");
+    assert_eq!(KvFormats::resolve_with_native(&bf16_draft, true).unwrap().draft, DsparkRingKvLayout::Bf16);
     for &layout in MlaKvLayout::ALL {
         let set = KvFormatSet { mla: Some(layout.format()), ..Default::default() };
         assert_eq!(KvFormats::resolve(&set).unwrap().mla, layout);

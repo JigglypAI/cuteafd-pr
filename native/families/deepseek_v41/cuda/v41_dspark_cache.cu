@@ -5,6 +5,7 @@
 #include <cuda_fp8.h>
 static_assert(sizeof(cuteafd_v41_kv_write_t) == 24);
 namespace {
+template<bool Bf16 = false>
 __global__ void write_window(const __nv_bfloat16* source, const cuteafd_v41_kv_write_t* writes,
     uint8_t* ring, uint32_t source_rows, uint32_t slots) {
   const auto write = writes[blockIdx.y];
@@ -18,6 +19,11 @@ __global__ void write_window(const __nv_bfloat16* source, const cuteafd_v41_kv_w
   const uint64_t input_row = uint64_t(write.source_row) + offset;
   const uint64_t output_row = uint64_t(write.slot) * 128 + (write.position + offset) % 128;
   const int col = threadIdx.x;
+  if constexpr (Bf16) {
+    reinterpret_cast<uint16_t*>(ring)[output_row * 512 + col] =
+        reinterpret_cast<const uint16_t*>(source)[input_row * 512 + col];
+    return;
+  }
   const float value = __bfloat162float(source[input_row * 512 + col]);
   float maximum = fabsf(value);
   for (int shift = 16; shift; shift >>= 1)
@@ -50,7 +56,7 @@ int32_t launch_write_fp8(const uint16_t* source,
   if (!span(source,input_bytes,2) || !span(writes,descriptor_bytes,8) || !span(ring,ring_bytes,1) ||
       !separate(source,input_bytes,writes,descriptor_bytes) || !separate(source,input_bytes,ring,ring_bytes) ||
       !separate(writes,descriptor_bytes,ring,ring_bytes)) return cudaErrorInvalidValue;
-  write_window<<<dim3(128,descriptor_slots),512,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+  write_window<false><<<dim3(128,descriptor_slots),512,0,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(source), writes,
       ring,source_rows,slots);
   return cudaGetLastError();
@@ -65,4 +71,18 @@ extern "C" int32_t cuteafd_ernie55_dspark_cache_write_fp8(const uint16_t* source
     const cuteafd_v41_kv_write_t* writes, uint8_t* ring, int32_t source_rows,
     int32_t slots, void* stream) {
   return launch_write_fp8(source,writes,ring,source_rows,slots,slots,stream);
+}
+
+extern "C" int32_t cuteafd_ernie55_dspark_cache_write_bf16_v1(const uint16_t* source,
+    const cuteafd_v41_kv_write_t* writes, uint8_t* ring, int32_t source_rows,
+    int32_t slots, void* stream) {
+  if (source_rows < 1 || source_rows > 4096 || slots < 1 || slots > CUTEAFD_V41_MAX_REQUESTS) return cudaErrorInvalidValue;
+  const uint64_t input_bytes = uint64_t(source_rows) * 1024, ring_bytes = uint64_t(slots) * 128 * CUTEAFD_V41_DSPARK_BF16_ROW_BYTES;
+  const uint64_t descriptor_bytes = uint64_t(slots) * sizeof(cuteafd_v41_kv_write_t);
+  if (!span(source,input_bytes,2) || !span(writes,descriptor_bytes,8) || !span(ring,ring_bytes,2) ||
+      !separate(source,input_bytes,writes,descriptor_bytes) || !separate(source,input_bytes,ring,ring_bytes) ||
+      !separate(writes,descriptor_bytes,ring,ring_bytes)) return cudaErrorInvalidValue;
+  write_window<true><<<dim3(128,slots),512,0,reinterpret_cast<cudaStream_t>(stream)>>>(
+      reinterpret_cast<const __nv_bfloat16*>(source), writes, ring,source_rows,slots);
+  return cudaGetLastError();
 }

@@ -25,7 +25,7 @@ pub use families::deepseek_v41::v41_compressor::V41Compressor;
 pub use families::deepseek_v41::v41_dspark_attention::{V41DsparkAttention,V41AttentionWindow};
 pub use families::deepseek_v41::v41_grouped_output::{V41GroupedOutput, V41_GROUPED_OUTPUT_WORKSPACE};
 pub use families::deepseek_v41::v41_attention_ops::V41AttentionOps;
-pub use families::deepseek_v41::v41_dspark_cache::{V41DsparkCache, V41KvWrite};
+pub use families::deepseek_v41::v41_dspark_cache::{DsparkRingView, V41DsparkCache, V41KvWrite};
 pub use shared::v41_router::V41Router;
 pub use families::deepseek_v41::v41_hc::V41Hc;
 pub use families::deepseek_v41::v41_dspark::{V41DraftStep, V41DsparkConfidence, V41VocabularyProjection};

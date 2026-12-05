@@ -273,10 +273,10 @@ mod tests {
         let cfg = ErnieConfig::from_hf(&serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/src/families/ernie55_flash/fixtures/config.json"))?)?;
         let dummy = draft_context_arena(0, 128, 1, 64)?;
-        let admitted = DraftRank { ranks: 1, whole_outer: false, state_slots: 64,
+        let admitted = DraftRank { ranks: 1, ring_layout: cuteafd_core::DsparkRingKvLayout::Fp8, whole_outer: false, state_slots: 64,
             tap_rows: 128, tap_slots: 1,
             context: dummy.clone(),
-            rings: draft_ring_arena(0, 64)?,
+            rings: draft_ring_arena(0, 64, cuteafd_core::DsparkRingKvLayout::Fp8)?,
             stages: draft_stage_arena(&cfg, 0, 1)?,
             write_descriptor_pinned: cuteafd_core::V41_WRITE_DESCRIPTOR_BYTES,
             wave_pinned: wave_pinned(0),

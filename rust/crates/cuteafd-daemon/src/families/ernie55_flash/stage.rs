@@ -50,7 +50,7 @@ impl<'a> Stages<'a> {
     }
 
     unsafe fn attend(&self, stage: usize, members: usize, w: &RankProjections<'a>, attention: &DraftAttention<'a>,
-        scratch: Option<&ProjectionScratch<'_>>, input: Buffer, ring: Buffer, state_slots: usize, wave: WaveOperands,
+        scratch: Option<&ProjectionScratch<'_>>, input: Buffer, ring: cuteafd_ffi::DsparkRingView, wave: WaveOperands,
         stream: &Stream<'_>) -> Result<()> {
         let rows = members * WIDTH;
         let b = |name| self.b(name);
@@ -64,7 +64,7 @@ impl<'a> Stages<'a> {
             attention.kv(b("kv_projection")?, w.tensor(&format!("{stem}.kv_layernorm.weight"))?,
                 wave.positions, wave.plain_phase, b("kv")?, rows, wave.phase_rows, stream.raw)?;
             attention.attend(b("query")?, ring, b("kv")?, w.tensor(&format!("{stem}.core_attention.attn_sink"))?,
-                wave.windows, b("attention")?, members, state_slots, stream.raw)?;
+                wave.windows, b("attention")?, members, ring.slots, stream.raw)?;
             ops.hca_vha_partial(stage, rows, b("attention")?, b("vha_partial")?, stream)
         })
     }
@@ -139,7 +139,7 @@ pub(super) unsafe fn run_one<'a>(w: &mut DraftWeights<'a>, ctx: &DraftContext<'a
     let rows = members * WIDTH;
     for stage in 0..3 {
         unsafe {
-            w.stages.attend(stage, members, &w.projections, &w.attention, w.projection_scratch.as_ref(), input, ctx.ring(stage)?, ctx.state_slots(), wave, stream)?;
+            w.stages.attend(stage, members, &w.projections, &w.attention, w.projection_scratch.as_ref(), input, ctx.ring_view(stage)?, wave, stream)?;
             w.stages.output(stage, rows, &w.projections, w.projection_scratch.as_ref(), wave, stream)?;
             route_experts(w, stage, rows, input, stream, abort)?;
             input = w.stages.finish(stage, rows, &w.projections, w.projection_scratch.as_ref(), stream)?;
@@ -174,14 +174,14 @@ pub(super) unsafe fn run_pair<'a>(w: [&mut DraftWeights<'a>; 2], contexts: [&Dra
         let prev_ffn = stage > 0;
         unsafe {
             for i in 0..2 {
-                let ring = contexts[i].ring(stage)?;
+                let ring = contexts[i].ring_view(stage)?;
                 graphs[i].draft_run(stage, members, Section::DraftAttend, prev_ffn, || {
                     if prev_ffn {
                         let out = w[i].stages.finish(stage - 1, rows, &w[i].projections, w[i].projection_scratch.as_ref(), streams[i])?;
                         debug_assert_eq!(out.ptr, input[i].ptr);
                     }
                     w[i].stages.attend(stage, members, &w[i].projections, &w[i].attention, w[i].projection_scratch.as_ref(), input[i],
-                        ring, contexts[i].state_slots(), waves[i], streams[i])
+                        ring, waves[i], streams[i])
                 })?;
             }
             sum(&w, Pair::VHA, 16 * 512, "vha_partial", "vha_sum")?;

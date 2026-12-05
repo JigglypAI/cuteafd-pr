@@ -21,7 +21,7 @@ impl<'a> DraftLane<'a> {
             "ERNIE draft ownership differs from target placement");
         ensure!(admitted.state_slots == target.cache.state_slots(), "ERNIE target/draft state slots differ");
         let stream = target.stream.clone();
-        let context = DraftContext::new(stream.clone(), target.rank, &admitted.context, &admitted.rings,
+        let context = DraftContext::new(stream.clone(), target.rank, &admitted.context, &admitted.rings, admitted.ring_layout,
             admitted.write_descriptor_pinned, admitted.state_slots)?;
         let weights = DraftWeights::load(stream.device, programs, input, package, target.rank, admitted.ranks, admitted, modules)?;
         Ok(Self { weights, context: Rc::new(RefCell::new(context)), view: input.checkpoint().core_view() })

@@ -298,7 +298,21 @@ impl KvFormatSet {
 
     /// The drafter's single-head dSpark context ring (`v41_dspark_attention` records).
     pub fn dspark_ring(&self, default: DsparkRingKvLayout) -> Result<DsparkRingKvLayout, KvFormatError> {
-        self.draft.map_or(Ok(default), DsparkRingKvLayout::resolve)
+        self.dspark_ring_with(default, false)
+    }
+
+    /// Resolve only after the family has proved its typed native capability.
+    /// Syntax recognition alone does not enable a new serving format.
+    pub fn dspark_ring_with(&self, default: DsparkRingKvLayout, bf16_available: bool) -> Result<DsparkRingKvLayout, KvFormatError> {
+        let layout = self.draft.map_or(Ok(default), DsparkRingKvLayout::resolve).map_err(|err| match err {
+            KvFormatError::Unsupported { cache, choice, .. } if !bf16_available =>
+                KvFormatError::Unsupported { cache, choice, supported: "fp8" },
+            other => other,
+        })?;
+        if layout == DsparkRingKvLayout::Bf16 && !bf16_available {
+            return Err(KvFormatError::Unsupported { cache: "dSpark ring", choice: "bf16".into(), supported: "fp8" });
+        }
+        Ok(layout)
     }
 }
 
@@ -1280,14 +1294,14 @@ impl MimoServingKvLayout {
     }
 }
 
-/// One 512-dim KV head per row as `v41_dspark_attention` reads its committed
-/// rings (`cuteafd_v41_dspark_attention.h`): 512 E4M3 bytes then 16 E8M0
-/// scales, one per 32 dims (version 1). The kernel reads FP8 rings only, so a
-/// BF16 ring has no layout until a BF16 reader exists.
+/// One 512-dim KV head per committed row. FP8 is the shipped E4M3/E8M0
+/// K32 record; BF16 is a native 512-word record, capability gated by the
+/// family. V41 serving retains its original FP8 ABI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DsparkRingKvLayout {
     Fp8,
+    Bf16,
 }
 
 /// Dims of one dSpark ring row.
@@ -1296,26 +1310,57 @@ pub const DSPARK_RING_DIMS: usize = 512;
 pub const DSPARK_RING_SCALE_GROUP: usize = 32;
 
 impl DsparkRingKvLayout {
-    /// One ring row: 528 B FP8.
-    pub const fn record_bytes(self) -> usize {
-        match self { Self::Fp8 => DSPARK_RING_DIMS + DSPARK_RING_DIMS / DSPARK_RING_SCALE_GROUP }
-    }
+    pub const ROWS: usize = 128;
+    pub const STAGES: usize = 3;
+    pub const CURSOR_BYTES: usize = 16;
 
+    /// Stable physical record ID, not a precision ordinal.
+    pub const fn record_id(self) -> u8 {
+        match self { Self::Fp8 => 1, Self::Bf16 => 3 }
+    }
+    pub const fn record_bytes(self) -> usize {
+        match self {
+            Self::Fp8 => DSPARK_RING_DIMS + DSPARK_RING_DIMS / DSPARK_RING_SCALE_GROUP,
+            Self::Bf16 => DSPARK_RING_DIMS * 2,
+        }
+    }
+    pub const fn slot_bytes(self) -> usize { Self::ROWS * self.record_bytes() }
+    pub fn stage_bytes(self, slots: usize) -> Option<usize> {
+        if !(1..=crate::V41_MAX_REQUESTS).contains(&slots) { return None; }
+        self.slot_bytes().checked_mul(slots)
+    }
+    pub fn rank_ring_bytes(self, stages: usize, slots: usize) -> Option<usize> {
+        match stages {
+            0 => Some(0),
+            Self::STAGES => self.stage_bytes(slots)?.checked_mul(stages),
+            _ => None,
+        }
+    }
+    pub fn slot_span(self, slot: usize, capacity: usize) -> Option<std::ops::Range<usize>> {
+        let extent = self.stage_bytes(capacity)?;
+        let start = self.slot_bytes().checked_mul(slot)?;
+        let end = start.checked_add(self.slot_bytes())?;
+        (end <= extent).then_some(start..end)
+    }
+    pub fn mark_bytes(self, stages: usize) -> Option<usize> {
+        if stages == 0 { return Some(0); }
+        self.rank_ring_bytes(stages, 1)?.checked_add(Self::CURSOR_BYTES)
+    }
     pub const fn label(self) -> &'static str {
-        match self { Self::Fp8 => "fp8" }
+        match self { Self::Fp8 => "fp8", Self::Bf16 => "bf16" }
     }
 }
 
 impl PhysicalKvLayout for DsparkRingKvLayout {
     type Format = KvPrecision;
-    const ALL: &'static [Self] = &[Self::Fp8];
+    const ALL: &'static [Self] = &[Self::Fp8, Self::Bf16];
     const CACHE: &'static str = "dSpark ring";
-    const SUPPORTED: &'static str = "fp8";
+    const SUPPORTED: &'static str = "fp8,bf16";
     fn format(self) -> KvPrecision {
-        match self { Self::Fp8 => KvPrecision::Fp8 }
+        match self { Self::Fp8 => KvPrecision::Fp8, Self::Bf16 => KvPrecision::Bf16 }
     }
     fn label(self) -> &'static str { DsparkRingKvLayout::label(self) }
-    fn version(self) -> u8 { match self { Self::Fp8 => 1 } }
+    fn version(self) -> u8 { 1 }
 }
 parse_layout!(DsparkRingKvLayout, KvPrecision);
 
@@ -1591,14 +1636,34 @@ mod tests {
     }
 
     #[test]
-    fn dspark_rings_are_fp8_only() {
-        // v41_dspark_attention: [slots, 128, 528], 512 E4M3 then 16 E8M0 K32 scales.
-        assert_eq!(DsparkRingKvLayout::Fp8.record_bytes(), 528);
-        assert!(matches!("bf16".parse::<DsparkRingKvLayout>(),
-            Err(KvFormatError::Unsupported { cache: "dSpark ring", supported: "fp8", .. })));
+    fn dspark_ring_geometry_and_capability() {
+        use DsparkRingKvLayout::*;
+        for (layout, id, row, slot, rank, mark) in [
+            (Fp8, 1, 528, 67_584, 12_976_128, 202_768),
+            (Bf16, 3, 1024, 131_072, 25_165_824, 393_232),
+        ] {
+            assert_eq!((layout.record_id(), layout.version(), layout.record_bytes(), layout.slot_bytes()), (id, 1, row, slot));
+            assert_eq!(layout.rank_ring_bytes(3, 64), Some(rank));
+            assert_eq!(layout.mark_bytes(3), Some(mark));
+            assert_eq!(layout.rank_ring_bytes(0, 64), Some(0));
+            assert_eq!(layout.mark_bytes(0), Some(0));
+            assert_eq!(layout.slot_span(63, 64), Some(63*slot..64*slot));
+            assert!(layout.slot_span(64, 64).is_none());
+            assert!(layout.slot_span(usize::MAX, 64).is_none());
+            assert!(layout.stage_bytes(0).is_none());
+            assert!(layout.rank_ring_bytes(1, 64).is_none());
+        }
+        assert_eq!("bf16".parse::<DsparkRingKvLayout>(), Ok(Bf16));
+        assert!("i8".parse::<DsparkRingKvLayout>().is_err());
         let bf16 = KvFormatSet { draft: Some(KvPrecision::Bf16), ..Default::default() };
-        assert!(bf16.dspark_ring(DsparkRingKvLayout::Fp8).is_err());
-        assert_eq!(KvFormatSet::default().dspark_ring(DsparkRingKvLayout::Fp8), Ok(DsparkRingKvLayout::Fp8));
+        assert!(bf16.dspark_ring(Fp8).is_err());
+        for precision in [KvPrecision::I8, KvPrecision::I4] {
+            let set = KvFormatSet { draft: Some(precision), ..Default::default() };
+            assert!(matches!(set.dspark_ring(Fp8), Err(KvFormatError::Unsupported { supported: "fp8", .. })));
+            assert!(matches!(set.dspark_ring_with(Fp8, true), Err(KvFormatError::Unsupported { supported: "fp8,bf16", .. })));
+        }
+        assert_eq!(bf16.dspark_ring_with(Fp8, true), Ok(Bf16));
+        assert_eq!(KvFormatSet::default().dspark_ring(Fp8), Ok(Fp8));
     }
 
     #[test]

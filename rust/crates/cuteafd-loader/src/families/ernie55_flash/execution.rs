@@ -46,9 +46,9 @@ impl TargetCacheGeometry {
     pub fn mark_bytes(self) -> u64 { self.kv.swa_ring_bytes() + self.kv.pending_bytes() }
 
     /// Shared absolute end (u64), valid length and physical write cursor (u32 each).
-    pub const DRAFT_CURSOR_BYTES: usize = 16;
+    pub const DRAFT_CURSOR_BYTES: usize = cuteafd_core::DsparkRingKvLayout::CURSOR_BYTES;
     pub fn draft_mark_bytes(self) -> u64 {
-        self.kv.dspark_ring_bytes() + if self.kv.dspark_stages == 0 { 0 } else { Self::DRAFT_CURSOR_BYTES as u64 }
+        self.kv.formats.draft.mark_bytes(self.kv.dspark_stages).expect("validated ERNIE stage count") as u64
     }
     /// A single retained frontier holds the HCA and enabled draft state on every coordinator.
     pub fn total_mark_bytes(cfg: &Ernie55FlashConfig, ranks: usize, draft: bool, formats: KvFormats) -> u64 {
@@ -66,8 +66,9 @@ impl TargetCacheGeometry {
     }
 
     fn rank_mark_bytes(cfg: &Ernie55FlashConfig, rank: usize, ranks: usize, draft: bool, formats: KvFormats) -> u64 {
-        KvAdmission::new(cfg, rank, ranks, draft, formats).slot_bytes()
-            + if draft { Self::DRAFT_CURSOR_BYTES as u64 } else { 0 }
+        let kv = KvAdmission::new(cfg, rank, ranks, draft, formats);
+        kv.swa_ring_bytes() + kv.pending_bytes() + formats.draft.mark_bytes(kv.dspark_stages)
+            .expect("validated ERNIE stage count") as u64
     }
 
     /// Exact four slab classes of the shared host tier. The MLA layers
@@ -216,6 +217,34 @@ mod tests {
         }
         assert!(TargetCacheGeometry::host_geometry(&cfg, 0, false, KvFormats::DEFAULT).is_err());
         assert!(TargetCacheGeometry::host_geometry(&cfg, 3, false, KvFormats::DEFAULT).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn typed_draft_ring_host_geometry_matches_owning_rank() -> Result<()> {
+        use cuteafd_core::DsparkRingKvLayout::{Fp8, Bf16};
+        let cfg = Ernie55FlashConfig::from_hf(&serde_json::from_str(include_str!("fixtures/config.json"))?)?;
+        for (draft, ring_bytes, mark_bytes) in [(Fp8, 12_976_128, 202_768), (Bf16, 25_165_824, 393_232)] {
+            let formats = KvFormats { draft, ..KvFormats::DEFAULT };
+            for (ranks, world) in [(1,0), (1,1), (2,0), (2,1), (2,2)] {
+                let actual = (0..ranks).map(|r| TargetCacheGeometry::new(&cfg, r, ranks, 8, 64, 7,
+                    r < world, formats)).collect::<Result<Vec<_>>>()?;
+                let host = TargetCacheGeometry::host_geometry_with_draft_world(&cfg, ranks, world, formats)?;
+                assert_eq!(host, TargetCacheGeometry::host_geometry_for_ranks(&actual)?);
+                assert_eq!(host.draft_bytes, world as u64 * mark_bytes);
+                assert_eq!(host.draft_page_bytes, 0);
+                for (rank, geometry) in actual.iter().enumerate() {
+                    assert_eq!(geometry.draft_mark_bytes(), if rank < world { mark_bytes } else { 0 });
+                    assert_eq!(64 * geometry.kv.dspark_ring_bytes(), if rank < world { ring_bytes } else { 0 });
+                    if rank < world {
+                        for slots in [1, 4, 16, 17, 32, 64] {
+                            assert_eq!(super::super::fit::draft_ring_arena(rank, slots, draft)?.bytes() as u64,
+                                slots as u64 * ring_bytes / 64);
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

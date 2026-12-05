@@ -177,7 +177,8 @@ impl Ernie55FlashConfig {
         ensure!(raw.sliding_window > 0 && raw.num_attention_heads % raw.o_groups == 0,
             "invalid sliding window {} or heads {}", raw.sliding_window, raw.num_attention_heads);
         ensure!(raw.first_k_dense_replace < raw.num_hidden_layers, "no routed layer");
-        ensure!(raw.dspark_target_layer_ids.iter().all(|&tap| tap < raw.num_hidden_layers)
+        ensure!(matches!(raw.dspark_target_layer_ids.len(), 0 | cuteafd_core::DsparkRingKvLayout::STAGES)
+            && raw.dspark_target_layer_ids.iter().all(|&tap| tap < raw.num_hidden_layers)
             && (raw.dspark_target_layer_ids.is_empty() || (raw.dspark_block_size > 0 && raw.dspark_markov_rank > 0)),
             "invalid dSpark taps {:?} (block {}, Markov rank {})",
             raw.dspark_target_layer_ids, raw.dspark_block_size, raw.dspark_markov_rank);

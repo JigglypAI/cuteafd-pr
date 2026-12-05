@@ -443,7 +443,7 @@ mod tests {
             let geometry = TargetCacheGeometry::for_rank(&config,id as usize,2,8,2,2,true,formats,context)?;
             let rank = Rc::new(CacheRank::new(vec![stream.clone()],geometry,128)?);
             let ctx = DraftContext::new(stream,id as usize,&draft_context_arena(id as usize, 128, 1, geometry.slots)?,
-                &draft_ring_arena(id as usize, geometry.slots)?,cuteafd_ffi::V41DsparkCache::descriptor_bytes(geometry.slots)?,geometry.slots)?;
+                &draft_ring_arena(id as usize, geometry.slots, geometry.kv.formats.draft)?,geometry.kv.formats.draft,cuteafd_ffi::V41DsparkCache::descriptor_bytes(geometry.slots)?,geometry.slots)?;
             ranks.push(rank);
             contexts.push(Rc::new(RefCell::new(ctx)));
         }
@@ -934,7 +934,8 @@ impl<'a> TargetPrefix<'a> {
             ensure!(contexts.len() == draft_ranks.clone().count(), "ERNIE prefix draft rank count");
             for (context, rank) in contexts.iter().zip(draft_ranks) {
                 let ctx = context.try_borrow()?;
-                ensure!(ctx.device_id() == rank._readers[0].device.id && ctx.stream() == rank._readers[0].raw,
+                ensure!(ctx.device_id() == rank._readers[0].device.id && ctx.stream() == rank._readers[0].raw
+                    && ctx.ring_layout() == rank.geometry.kv.formats.draft,
                     "ERNIE prefix context requires the retained target stream");
             }
         }
@@ -1023,11 +1024,16 @@ impl PrefixFamily for TargetPrefix<'_> {
                 let view_id = match view { CoreView::Original => 1, CoreView::K8Compact => 2,
                     CoreView::K6Compact => 3, CoreView::Fp8Compact => 4 };
                 let name = if self.ranks.len() == 2 && self.ranks[1].geometry.kv.dspark_stages == 0 {
-                    "ernie55_flash_hca_c128_dspark_whole_lead_v2"
-                } else { "ernie55_flash_hca_c128_dspark_v2" };
+                    "ernie55_flash_hca_c128_dspark_whole_lead_v3"
+                } else { "ernie55_flash_hca_c128_dspark_v3" };
+                use cuteafd_core::{DsparkRingKvLayout, PhysicalKvLayout};
+                let layout = self.ranks[0].geometry.kv.formats.draft;
+                let world = self.ranks.iter().filter(|rank| rank.geometry.kv.dspark_stages > 0).count();
                 PrefixIdentity::new(name, kv).with_split(split)
                     .with_draft(Some(DraftRecords::new(DraftSpecies::BlockDspark, KvRecords::Native)))
-                    .with_geometry(&[view_id, 3, 128, 528, TargetCacheGeometry::DRAFT_CURSOR_BYTES as u64])
+                    .with_geometry(&[view_id, DsparkRingKvLayout::STAGES as u64, DsparkRingKvLayout::ROWS as u64,
+                        layout.record_id() as u64, layout.version() as u64, layout.record_bytes() as u64,
+                        TargetCacheGeometry::DRAFT_CURSOR_BYTES as u64, world as u64])
             }
         }
     }

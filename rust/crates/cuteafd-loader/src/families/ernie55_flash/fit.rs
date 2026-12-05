@@ -10,6 +10,7 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item};
 use cuteafd_core::tp_units::LayerShard;
+use cuteafd_core::DsparkRingKvLayout;
 
 use super::config::Ernie55FlashConfig;
 use super::kv::{KvAdmission, KvFormats, SLOT_CAPACITY, UNIT_TOKENS};
@@ -210,9 +211,9 @@ pub fn draft_context_arena(rank: usize, rows: usize, slots: usize, state_slots: 
     crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.dspark.context.rank{rank}"), planes)
 }
 
-pub fn draft_ring_arena(rank: usize, state_slots: usize) -> Result<crate::serving_capacity::WeightArenaLayout> {
+pub fn draft_ring_arena(rank: usize, state_slots: usize, layout: DsparkRingKvLayout) -> Result<crate::serving_capacity::WeightArenaLayout> {
     validate_state_slots(state_slots)?;
-    let bytes = state_slots * cuteafd_ffi::V41DsparkCache::SLOT_BYTES;
+    let bytes = layout.stage_bytes(state_slots).context("ERNIE dSpark ring extent")?;
     crate::serving_capacity::WeightArenaLayout::new(format!("ernie55_flash.dspark.rings.rank{rank}"),
         (0..3).map(|stage| (format!("ring.{stage}"), bytes)))
 }
@@ -261,6 +262,7 @@ pub fn proposal_arena(rank: usize, ranks: usize) -> Result<crate::serving_capaci
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftRank {
     pub ranks: usize,
+    pub ring_layout: DsparkRingKvLayout,
     /// The lead owns a full outer embedding and head for a whole draft on a split target.
     pub whole_outer: bool,
     pub arena: crate::serving_capacity::WeightArenaLayout,
@@ -664,12 +666,14 @@ impl FitRequest {
     /// Graphs capture only decode/verify sections (at most `decode_rows`
     /// wide) and no host offload, so the layout's census holds for any
     /// admitted prefill unit and wave count, with retained host off or on.
-    /// The census was measured with FP8 MLA, not the release i8 default.
+    /// The census was measured with FP8 MLA and FP8 draft rings, not the
+    /// release i8 MLA default or private BF16 draft ring.
     /// The stock measured ABI allocated all 64 physical state slots. Smaller
     /// banks change captured descriptors/offsets and need a separate census.
     pub(crate) fn graph_layout(&self, cfg: &Ernie55FlashConfig, view: CoreView)
         -> Option<crate::serving_capacity::ernie55_graphs::ErnieGraphLayout> {
         if view != CoreView::K8Compact || self.formats.mla != cuteafd_core::MlaKvLayout::Fp8
+            || self.formats.draft != DsparkRingKvLayout::Fp8
             || !self.drafter || (self.gpu_bytes.len() == 2 && !self.draft_tp2) || self.decode_rows != 64
             || self.state_slots != SLOT_CAPACITY as usize
             || cfg.routed_layers().len() != 42 || cfg.dspark_block != 7 {
@@ -770,6 +774,7 @@ impl FitRequest {
 pub fn eager_request_from_layout(cfg: &Ernie55FlashConfig, view: CoreView, opts: &crate::plan::layout::LayoutOptions,
     ranks: usize, decode_rows: u32, prefill: crate::serving_capacity::prefill_waves::PrefillPlan,
     formats: KvFormats, attention: AttentionPlacement) -> Result<FitRequest> {
+    ensure!(formats.draft == opts.ernie_draft_kv, "ERNIE fit draft format differs from resolved layout");
     ensure!(!opts.host_embedding, "ERNIE serving requires GPU embedding");
     ensure!(ranks == 0 || (opts.spark_reply_formats.prefill.is_none() && opts.spark_reply_formats.decode.is_none()),
         "ERNIE Spark replies require native FP32");
@@ -1116,9 +1121,9 @@ pub(crate) fn prepare_fit(cfg: &Ernie55FlashConfig, input: &crate::plan::PlanInp
             let tap_slots = usize::try_from(request.prefill_waves)?;
             let projection_scratch = plan.projection_scratch(tap_rows)?
                 .map(|scratch| scratch.packed_bytes()).transpose()?.unwrap_or(0);
-            let rings = draft_ring_arena(rank, request.state_slots)?;
-            ensure!(rings.bytes() as u64 == request.state_slots as u64 * kv[rank].dspark_ring_bytes(), "ERNIE draft ring format differs from FP8 admission");
-            draft_ranks.push(DraftRank { ranks: draft_world, whole_outer, tap_rows, tap_slots, state_slots: request.state_slots, context: draft_context_arena(rank, tap_rows, tap_slots, request.state_slots)?, rings,
+            let rings = draft_ring_arena(rank, request.state_slots, request.formats.draft)?;
+            ensure!(rings.bytes() as u64 == request.state_slots as u64 * kv[rank].dspark_ring_bytes(), "ERNIE draft ring format differs from admission");
+            draft_ranks.push(DraftRank { ranks: draft_world, ring_layout: request.formats.draft, whole_outer, tap_rows, tap_slots, state_slots: request.state_slots, context: draft_context_arena(rank, tap_rows, tap_slots, request.state_slots)?, rings,
                 stages: draft_stage_arena(cfg, rank, draft_world)?,
                 write_descriptor_pinned: cuteafd_ffi::V41DsparkCache::descriptor_bytes(request.state_slots)?, wave_pinned: wave_pinned(rank), arena: plan.arena, projection_scratch, proposal: proposal_arena(rank, draft_world)?,
                 expert_workspace: expert_workspace.clone() });
@@ -1793,6 +1798,10 @@ fn eager_serving_refuses_unowned_or_mismatched_settings() -> Result<()> {
             }).collect::<std::result::Result<_, _>>()?, ..graph.clone() };
         assert!(FitRequest { state_slots: 16, ..measured.clone() }.for_eager_serving(&cfg, CoreView::K8Compact,
             EagerServing { concurrency: 16, ..graph_opts }).is_err());
+        let typed = FitRequest { formats: KvFormats { draft: DsparkRingKvLayout::Bf16, ..fp8 }, ..measured.clone() };
+        assert!(typed.graph_layout(&cfg, CoreView::K8Compact).is_none(), "unmeasured BF16 ring borrowed FP8 census");
+        assert!(typed.for_eager_serving(&cfg, CoreView::K8Compact, graph_opts).is_err(),
+            "unmeasured typed ring accepted measured FP8 graph reserve");
         let admitted = measured.clone().for_eager_serving(&cfg, CoreView::K8Compact, graph_opts)?;
         assert_eq!(admitted.graph_item(0).unwrap().bytes, if gpus == 1 { 188 << 20 } else { 282 << 20 });
         if gpus == 2 {

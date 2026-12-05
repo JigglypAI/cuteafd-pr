@@ -32,6 +32,8 @@ pub(crate) struct ServeArgs {
     #[arg(long, value_enum, default_value="unrestricted")] pub prefill_packing: crate::shared::prefill_packing::PackingMode,
     #[arg(long, default_value=KvFormats::DEFAULT.mla.label())] pub mla_kv_cache: cuteafd_core::MlaKvFormat,
     #[arg(long, default_value="fp8")] pub draft_kv_cache: cuteafd_core::KvPrecision,
+    /// Sealed private coordinator artifact bundle; not a public format switch.
+    #[arg(long, hide=true)] pub ernie_draft_qualification: Option<PathBuf>,
     #[arg(long, default_value_t=true, action=clap::ArgAction::Set, num_args=0..=1,default_missing_value="true")] pub dspark: bool,
     #[arg(long, action=clap::ArgAction::Set)] pub tp2_dflash: Option<bool>,
     #[arg(long, action=clap::ArgAction::Set)] pub decode_graphs: Option<bool>,
@@ -80,8 +82,17 @@ impl ServeArgs {
         ensure!(self.draft_length.draft_context_window == 0, "ERNIE dSpark uses its native context ring");
         resolve_attention(&self.attention_placement, devices.len())?;
         cuteafd_core::concurrency::validate("ernie55_flash", self.max_sequences as u64)?;
-        let formats = KvFormats::resolve(&cuteafd_core::KvFormatSet { mla: Some(self.mla_kv_cache),
-            draft: Some(self.draft_kv_cache), ..Default::default() })?;
+        let set = cuteafd_core::KvFormatSet { mla: Some(self.mla_kv_cache),
+            draft: Some(self.draft_kv_cache), ..Default::default() };
+        let formats = if let Some(root) = &self.ernie_draft_qualification {
+            let bundle = super::draft_qualification::Bundle::verify(root)?;
+            bundle.require_paths(&self.native_lib, &self.manifest)?;
+            KvFormats::resolve_with_native(&set, true)?
+        } else {
+            KvFormats::resolve(&set)?
+        };
+        ensure!(formats.draft == cuteafd_core::DsparkRingKvLayout::Fp8 || self.dspark,
+            "ERNIE BF16 qualification requires the bundled dSpark enabled");
         // #194 owns the six selectable MLA record routes and fails closed
         // on incompatible installed programs in the allocating fit. The
         // bundled dSpark ring and HCA formats remain checkpoint-native.
@@ -91,6 +102,11 @@ impl ServeArgs {
     fn request(&self, cfg: &Ernie55FlashConfig, view: CoreView, gpu_bytes: Vec<u64>, spark_bytes: Vec<u64>,
         reply_formats: cuteafd_core::spark_reply::SparkReplyFormats) -> Result<(fit::FitRequest, PrefillPlan)> {
         let formats = self.validate()?;
+        self.request_with_formats(cfg, view, gpu_bytes, spark_bytes, reply_formats, formats)
+    }
+
+    fn request_with_formats(&self, cfg: &Ernie55FlashConfig, view: CoreView, gpu_bytes: Vec<u64>, spark_bytes: Vec<u64>,
+        reply_formats: cuteafd_core::spark_reply::SparkReplyFormats, formats: KvFormats) -> Result<(fit::FitRequest, PrefillPlan)> {
         ensure!(gpu_bytes.len() == self.devices().len() && spark_bytes.len() == self.peers.len(),
             "ERNIE physical rank budget count differs from launch");
         ensure!(!self.dspark || cfg.dspark_stages() > 0, "ERNIE checkpoint has no bundled dSpark");
@@ -110,6 +126,7 @@ impl ServeArgs {
         let attention = resolve_attention(&self.attention_placement, gpu_bytes.len())?;
         let layout = LayoutOptions { rtx_bytes: gpu_bytes, spark_rank_bytes: spark_bytes,
             weight_budget_bytes: crate::shared::memory::budget::resident_weight_limit().0,
+            ernie_mla_kv: formats.mla, ernie_draft_kv: formats.draft,
             #[cfg(test)] host_memory: Some((256 << 30, 256 << 30)),
             spark_bytes: 0, spark_reply_formats: reply_formats,
             host_cache_bytes: match prefix.host_cache_bytes { HostBudget::Auto => None, HostBudget::Bytes(bytes) => Some(bytes) },
@@ -136,7 +153,7 @@ fn device_budgets(args: &ServeArgs) -> Result<Vec<u64>> {
 
 pub(crate) async fn run(args: ServeArgs) -> Result<()> {
     use cuteafd_api::openai::{ModelEncoding, ModelProfile, NativeRequest, chat::ernie55_flash::ErnieEncoding};
-    args.validate()?;
+    let formats = args.validate()?;
     let view = args.attention.selected_view.clone().map(Ok).unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     args.attention.validate_view(&view)?;
     crate::cli::publish_core_view(&view);
@@ -172,8 +189,8 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
                     "ERNIE Spark cap exceeds measured rank capacity");
                 spark_memory::runtime_bytes(&worker_args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?
             };
-            let (request, prefill) = worker_args.request(&cfg, input.checkpoint().core_view(), gpu_bytes, spark_bytes,
-                cuteafd_core::spark_reply::requested())?;
+            let (request, prefill) = worker_args.request_with_formats(&cfg, input.checkpoint().core_view(), gpu_bytes, spark_bytes,
+                cuteafd_core::spark_reply::requested(), formats)?;
             let topology = match worker_args.split_device {
                 Some(split) => Topology::Pair([worker_args.device, split], &worker_args.peers),
                 None => Topology::Spark { coordinator: worker_args.device, peers: &worker_args.peers },
@@ -572,6 +589,68 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ernie_bf16_qualification_refuses_without_capability_and_matches_fit_geometry() -> Result<()> {
+        use cuteafd_core::DsparkRingKvLayout;
+        let cfg = cfg()?;
+        let dir = tempfile::tempdir()?;
+        for (gpus, sparks, split) in [(1, 2, false), (2, 0, false), (2, 0, true)] {
+            let mut shape = if gpus == 1 { vec!["--peers", "10.55.0.1:19000,10.55.0.2:19000"] }
+                else { vec!["--split-device", "1", "--tp2-dflash", if split {"true"} else {"false"}] };
+            shape.extend(["--decode-graphs", "false", "--draft-kv-cache", "bf16", "--prefill-rows", "128",
+                "--prefill-waves", "1", "--decode-rows", "32", "--max-context-tokens", "32768",
+                "--host-cache-bytes", "0", "--prefix-cache-entries", "5", "--prefix-cache-mark-mib", "768",
+                "--pool-tokens", "2097152"]);
+            let mut a = args(&shape)?;
+            assert!(a.validate().is_err());
+            a.ernie_draft_qualification = Some(dir.path().to_owned());
+            assert!(a.validate().is_err());
+            // Pure geometry seam only; actual capability is tested against the
+            // sealed native artifact below, not simulated by this test.
+            let formats = KvFormats { draft: DsparkRingKvLayout::Bf16, ..KvFormats::DEFAULT };
+            let caps = vec![96 << 30; gpus];
+            let remote = vec![115 << 30; sparks];
+            let (served, prefill) = a.request_with_formats(&cfg, CoreView::K8Compact, caps.clone(),
+                remote.clone(), Default::default(), formats)?;
+            let mut options = SimCluster::rtx_pro(gpus, sparks).host_gib(256,256).plan_options();
+            let layout = options.layout.as_mut().unwrap();
+            layout.rtx_bytes = caps; layout.spark_bytes = 0; layout.spark_rank_bytes = remote;
+            layout.weight_budget_bytes = cuteafd_loader::placement::ResidentWeights::DEFAULT_LIMIT.0;
+            layout.ernie_mla_kv = formats.mla;
+            layout.ernie_draft_kv = formats.draft;
+            layout.native_mtp_layers = cfg.dspark_stages();
+            layout.tp2_dflash = split;
+            layout.decode_graphs = false;
+            layout.host_cache_bytes = Some(0);
+            layout.mimo_prefix_entries = 5; layout.mimo_prefix_mark_bytes = 768 << 20;
+            layout.context_tokens = 32768; layout.pool_tokens = Some(2097152); layout.concurrency = 8;
+            layout.onboard = Some(OnboardSetting::Auto);
+            let planner = fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 32, prefill, formats, AttentionPlacement::Layers)?;
+            assert_eq!(format!("{served:?}"), format!("{planner:?}"));
+            assert_eq!(served.formats.draft, DsparkRingKvLayout::Bf16);
+            assert_eq!(served.draft_world(), if split { 2 } else { 1 });
+            layout.ernie_draft_kv = DsparkRingKvLayout::Fp8;
+            assert!(fit::eager_request_from_layout(&cfg, CoreView::K8Compact, layout, sparks, 32, prefill, formats, AttentionPlacement::Layers).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "CPU only, requires a real sealed #257 coordinator bundle"]
+    fn ernie_sealed_bf16_qualification_preflight() -> Result<()> {
+        let root = PathBuf::from(std::env::var_os("CUTEAFD_ERNIE_DRAFT_QUALIFICATION").context("qualification bundle")?);
+        let mut a = args(&["--split-device", "1", "--draft-kv-cache", "bf16", "--decode-graphs", "false"])?;
+        a.native_lib = root.join("libcuteafd_native.so");
+        a.manifest = root.join("PROGRAMS.json");
+        a.ernie_draft_qualification = Some(root.clone());
+        let formats = a.validate()?;
+        assert_eq!(formats.draft, cuteafd_core::DsparkRingKvLayout::Bf16);
+        let (request, _) = a.request_with_formats(&cfg()?, CoreView::K8Compact,
+            vec![96 << 30; 2], vec![], Default::default(), formats)?;
+        assert_eq!(request.formats, formats);
         Ok(())
     }
 

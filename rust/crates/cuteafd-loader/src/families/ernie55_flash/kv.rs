@@ -33,7 +33,7 @@ pub const PENDING_PLANES: usize = 2;
 /// Logical KV unit: one HCA source page (a multiple of every record page).
 pub const UNIT_TOKENS: u64 = HCA_SOURCE_PAGE as u64;
 /// Rows of one dSpark stage's committed context ring (`v41_dspark_attention`).
-pub const DSPARK_RING_ROWS: usize = 128;
+pub const DSPARK_RING_ROWS: usize = DsparkRingKvLayout::ROWS;
 /// Maximum admitted live state slots; serving allocates the concurrency-sized subset.
 pub const SLOT_CAPACITY: u64 = cuteafd_core::concurrency::MAX_CONCURRENCY;
 
@@ -58,7 +58,13 @@ impl KvFormats {
     /// and the dSpark rings from the drafter cache. A BF16 drafter ring has no
     /// layout (`v41_dspark_attention` reads FP8 only) and fails closed.
     pub fn resolve(set: &KvFormatSet) -> Result<Self, KvFormatError> {
-        Ok(Self { mla: set.mla(Self::DEFAULT.mla)?, draft: set.dspark_ring(Self::DEFAULT.draft)? })
+        Self::resolve_with_native(set, false)
+    }
+
+    /// Private capability resolution: caller must prove the selected image's
+    /// typed writer/reader support. Public launch retains FP8 only.
+    pub fn resolve_with_native(set: &KvFormatSet, bf16_available: bool) -> Result<Self, KvFormatError> {
+        Ok(Self { mla: set.mla(Self::DEFAULT.mla)?, draft: set.dspark_ring_with(Self::DEFAULT.draft, bf16_available)? })
     }
 }
 
@@ -171,7 +177,7 @@ impl KvAdmission {
 
     /// dSpark context rings per slot.
     pub fn dspark_ring_bytes(&self) -> u64 {
-        (self.dspark_stages * DSPARK_RING_ROWS * self.formats.draft.record_bytes()) as u64
+        self.formats.draft.rank_ring_bytes(self.dspark_stages, 1).expect("validated ERNIE stage count") as u64
     }
 
     /// Every per-slot term.
