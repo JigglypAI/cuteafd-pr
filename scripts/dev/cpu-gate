@@ -1022,9 +1022,7 @@ class NestedLockRefused(Exception):
 def parse_locks_held(env=None):
     """Parse PEERSWARM_LOCKS_HELD (falling back to CUTEAFD_HW_LOCKS_HELD) like PeerSwarm's parse_locks_csv."""
     source = os.environ if env is None else env
-    raw = source.get('PEERSWARM_LOCKS_HELD')
-    if raw is None:
-        raw = source.get('CUTEAFD_HW_LOCKS_HELD') or ''
+    raw = (source.get('PEERSWARM_LOCKS_HELD') or '').strip() or (source.get('CUTEAFD_HW_LOCKS_HELD') or '').strip()
     held = []
     for part in raw.split(','):
         clean = part.strip().removesuffix('.lock')

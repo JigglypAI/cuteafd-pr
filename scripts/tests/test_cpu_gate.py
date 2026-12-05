@@ -1620,7 +1620,8 @@ def test_parse_locks_held_matches_peerswarm_csv_format():
     assert gate.parse_locks_held({'PEERSWARM_LOCKS_HELD': ' ,  , '}) == []
     assert gate.parse_locks_held({'PEERSWARM_LOCKS_HELD': ' build , cpu-gate.lock, build '}) == ['build', 'cpu-gate']
     assert gate.parse_locks_held({'CUTEAFD_HW_LOCKS_HELD': 'gpu0,sparks'}) == ['gpu0', 'sparks']
-    assert gate.parse_locks_held({'PEERSWARM_LOCKS_HELD': '', 'CUTEAFD_HW_LOCKS_HELD': 'gpu0'}) == []
+    assert gate.parse_locks_held({'PEERSWARM_LOCKS_HELD': '', 'CUTEAFD_HW_LOCKS_HELD': 'gpu0'}) == ['gpu0']
+    assert gate.parse_locks_held({'PEERSWARM_LOCKS_HELD': '  ', 'CUTEAFD_HW_LOCKS_HELD': 'gpu0'}) == ['gpu0']
 
 
 @pytest.mark.parametrize('env_vars, argv, expected_held, expected_missing', [
@@ -1632,6 +1633,7 @@ def test_parse_locks_held_matches_peerswarm_csv_format():
     ({'PEERSWARM_LOCKS_HELD': 'gpu0'}, ['--cargo', 'focused_test'], 'holding gpu0', 'does not hold build'),
     ({'PEERSWARM_LOCKS_HELD': 'build'}, ['--cargo'], 'holding build', 'does not hold cpu-gate'),
     ({'CUTEAFD_HW_LOCKS_HELD': 'cpu-gate'}, ['--cargo'], 'holding cpu-gate', 'does not hold build'),
+    ({'PEERSWARM_LOCKS_HELD': '', 'CUTEAFD_HW_LOCKS_HELD': 'cpu-gate'}, ['--cargo'], 'holding cpu-gate', 'does not hold build'),
     ({'PEERSWARM_LOCKS_HELD': 'fakeharmless122'}, ['--cargo'], 'holding other-lock', 'does not hold build, cpu-gate'),
 ])
 def test_startup_refuses_outer_lease_missing_required_locks(
