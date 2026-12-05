@@ -27,7 +27,7 @@ from kimi_k3.uniform_k2.storage import (
 DTYPES = {'BF16': 'bfloat16', 'F32': 'float32', 'F16': 'float16',
           'F8_E4M3': 'float8_e4m3fn', 'I16': 'int16', 'I32': 'int32'}
 # Families that share the strict direct-writer MUL1 contract.
-DIRECT_MUL1_FAMILIES = {"hy4_flash", "hy4", "glm5_flash", "ernie55_flash"}
+DIRECT_MUL1_FAMILIES = {"hy4_flash", "hy4", "glm5_flash", "ernie55_flash", "ergo"}
 
 
 def check_source_shard(family, shard):
@@ -47,6 +47,8 @@ def native_direct_selection(family, compact, config):
 
 
 def original_tensor_name(family, module):
+    if family == "ergo" and module.endswith((".feed_forward.shared_up_proj", ".feed_forward.shared_down_proj")):
+        return module
     if family == "ernie55_flash" and module.endswith(".self_attn.linear_o_group_proj"):
         return module
     return module + ".weight"
@@ -823,7 +825,8 @@ def validate(output, *, verification='full'):
     if verification == 'streaming-receipts':
         source_names = set(state['core_tensors']['original'])
         if family in DIRECT_MUL1_FAMILIES:
-            expert_prefix = '.block_sparse_moe.experts.' if family == 'ernie55_flash' else '.mlp.experts.'
+            expert_prefix = {'ernie55_flash': '.block_sparse_moe.experts.',
+                             'ergo': '.feed_forward.experts.'}.get(family, '.mlp.experts.')
             source_names.update(n for n in state['direct_expected_specs']['original']
                                 if expert_prefix not in n)
         if set(state['source_tensor_locations']) != source_names:
