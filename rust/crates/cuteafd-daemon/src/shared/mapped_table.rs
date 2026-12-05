@@ -86,6 +86,15 @@ impl<'a> MappedTableDevice<'a> {
         let shares = TokenTable::shares(prefill_rows / rows_per_token.max(1), prefill_slots,
             decode_rows / rows_per_token.max(1), rows_per_token);
         let cache_bytes = TokenTable::cache_bytes(table.row_bytes(), shares);
+        // This existing shared preflight includes the mapped pipeline's
+        // host-only cache/workers. During the explicit load diagnostic
+        // also enforce its named live host reserve before constructing it.
+        // Do not hold the check across nested pinned allocation calls.
+        if cuteafd_ffi::memory_ledger::load_diagnostic::active() {
+            let bytes = staging.workspace_bytes.checked_add(cache_bytes).context("mapped table diagnostic bound overflow")?;
+            cuteafd_ffi::memory_ledger::load_diagnostic::reserve_untracked_host_envelope(bytes,
+                cuteafd_ffi::memory_ledger::Tag::staging("mapped-table/host-envelope"))?;
+        }
         super::memory::budget::admit_host_memory(0, &[("staging/mapped-table", staging.total_bytes as u64),
             ("mapped-table/row-cache", cache_bytes as u64)], 0, 0)?;
         let device = library.cuda_get_device()?;
@@ -114,6 +123,21 @@ impl<'a> MappedTableDevice<'a> {
             landed: library.cuda_event_create_ordering()? })
     }
     pub fn host_workspace_bytes(&self) -> usize { self.host_workspace_bytes }
+    /// Diagnostic raw retained extents; neither the mapped file payload nor
+    /// Vec/mmap reservation implies physical commitment. Worker metadata stays
+    /// unknown. Do not alter the existing host admission or formula envelope.
+    pub fn diagnostic_host_backing(&self) -> serde_json::Value {
+        let table = self.lookahead.table();
+        serde_json::json!({
+            "mapped_file_payload_bytes": table.table().bytes(),
+            "mapped_file_parts": table.table().part_count(),
+            "row_cache": table.cache().diagnostic_backing_extents(),
+            "planned_worker_workspace_bytes": self.host_workspace_bytes,
+            "planned_row_cache_bytes": self.cache_bytes,
+            "worker_metadata_bytes": null,
+            "physical_commit_bytes": null,
+        })
+    }
     /// The row cache's host bytes (admitted at construction).
     pub fn cache_bytes(&self) -> usize { self.cache_bytes }
     /// Prefill units staged ahead of the one running.

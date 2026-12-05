@@ -393,6 +393,7 @@ impl<'a> Programs<'a> {
                 .with_context(|| format!("manifest program {name} is not in the library"))?;
             if let Err(error) = crate::qwen_dense::validate_record_entry(name, entry)
                 .and_then(|()| crate::qwen4::validate_record_entry(name, entry))
+                .and_then(|()| crate::qwen4_moe::validate_record_entry(name, entry))
                 .and_then(|()| crate::inkling2::records::validate_entry(name, entry))
                 .and_then(|()| crate::lfm3::validate_record_entry(name, entry)) {
                 self.record_abi_errors.insert(name.to_owned(), error.to_string());
@@ -1082,6 +1083,8 @@ static const char *names[] = {{{list}}};
 static const char *kinds[] = {{{kinds}}};
 static const unsigned pointers[] = {{{pointers}}}, scalars[] = {{{scalars}}};
 static int loaded = -1, launched = -1, fail = 0, sms = 170;
+static uintptr_t qwen4moe_slots[14];
+uintptr_t mock_qwen4moe_slot(unsigned i) {{ return qwen4moe_slots[i]; }}
 int cuteafd_rdma_rc_endpoint_try_poll(void) {{ return 0; }}
 int cuteafd_set_expert_hidden(unsigned hidden) {{ return 0; }}
 unsigned cuteafd_dsv4_program_count(void) {{ return {count}; }}
@@ -1090,7 +1093,13 @@ int cuteafd_dsv4_program_info(unsigned i, struct Info *p) {{
   p->pointers = pointers[i]; p->scalars = scalars[i]; return 0;
 }}
 int cuteafd_dsv4_program_load(unsigned i) {{ loaded = (int)i; return fail; }}
-int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream) {{ launched = (int)i; return fail; }}
+int cuteafd_dsv4_program_launch(unsigned i, void **p, uint64_t *s, void *stream) {{
+  if (!strncmp(names[i], "qwen4moe_fp8_", 13)) {{
+    for (int n = 0; n < 12; n++) qwen4moe_slots[n] = (uintptr_t)p[n];
+    qwen4moe_slots[12] = s[0]; qwen4moe_slots[13] = (uintptr_t)stream;
+  }}
+  launched = (int)i; return fail;
+}}
 int32_t cuteafd_sm_count(void) {{ return sms; }} /* the current card, 170 SMs unless a test changes it */
 int mock_loaded(void) {{ return loaded; }}
 int mock_launched(void) {{ return launched; }}
@@ -1119,6 +1128,83 @@ void mock_sms(int count) {{ sms = count; }}
             // SAFETY: a setter of the mock above.
             unsafe { (*library.lib.get::<unsafe extern "C" fn(i32)>(which).unwrap())(value) };
         }
+    }
+
+    #[test]
+    fn qwen4moe_record_binds_only_the_verified_physical_export() -> Result<()> {
+        use crate::qwen4_moe::Declaration;
+        let entry: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/qwen4moe_sm120_r64_u1_n205.json"))?;
+        let g = &entry["geometry"];
+        let make = |arch, receipt| Declaration::from_receipt(arch, &g["rank_geometry"],
+            receipt, g["object_sha256"].as_str().unwrap(), 2_572_880);
+        let sha = g["receipt_sha256"].as_str().unwrap();
+        let decl = make(120, sha)?;
+        assert_eq!(decl.record(), entry);
+        let mock = RecordMock::new(std::slice::from_ref(&entry));
+        let library = mock.library();
+        assert!(decl.bind(&library.programs()?).is_err());
+        let programs = library.programs()?.with_manifest(&mock.manifest)?;
+        assert!(make(121, sha)?.bind(&programs).is_err());
+        assert!(make(120, g["object_sha256"].as_str().unwrap())?.bind(&programs).is_err());
+        for (field, value) in [("/pointers/2/dtype", serde_json::json!("float32")),
+            ("/pointers/3/shape", serde_json::json!("[512]")), ("/pointers/4/name", serde_json::json!("up")),
+            ("/pointers/10/role", serde_json::json!("in")), ("/scalars/0/type", serde_json::json!("int64")),
+            ("/capacity_rows", serde_json::json!(63)), ("/scratch_bytes_at_capacity/scratch", serde_json::json!(1)),
+            ("/geometry/rank_geometry/owned_units", serde_json::json!(206)),
+            ("/geometry/rank_geometry/activation", serde_json::json!("static")),
+            ("/geometry/object_sha256", serde_json::json!(sha))] {
+            let mut wrong = entry.clone();
+            *wrong.pointer_mut(field).unwrap() = value;
+            let programs = library.programs()?.with_manifest_value(serde_json::json!({"programs":[wrong]}))?;
+            assert!(decl.bind(&programs).is_err(), "accepted {field}");
+        }
+        // SAFETY: this CPU table returns its last load index without dereferencing operands.
+        assert_eq!(unsafe { library.lib.get::<unsafe extern "C" fn() -> i32>(b"mock_loaded")?() }, -1);
+        let mut extended = entry.clone();
+        extended["pointers"][0]["description"] = "model input".into();
+        extended["scalars"][0]["description"] = "runtime rows".into();
+        extended["geometry"]["rank_geometry"]["description"] = "compact expert rank".into();
+        let extended = library.programs()?.with_manifest_value(serde_json::json!({"programs":[extended]}))?;
+        decl.bind(&extended)?;
+        let kernel = decl.bind(&programs)?;
+        assert_eq!(mock.last(&library, b"mock_loaded"), decl.name());
+        let mut addresses = [0u128; 13];
+        let slots: Vec<_> = addresses.iter_mut().map(|a| std::ptr::from_mut(a).cast::<c_void>()).collect();
+        let operands = crate::qwen4_moe::Operands {
+            x: slots[0].cast(), ids: slots[1].cast(), weights: slots[2].cast(), first_unit: slots[3].cast(),
+            gate: slots[4].cast(), gate_scale: slots[5].cast(), up: slots[6].cast(), up_scale: slots[7].cast(),
+            down: slots[8].cast(), down_scale: slots[9].cast(), out: slots[10].cast(), scratch: slots[11].cast(),
+        };
+        // SAFETY: the repository's CPU table copies opaque slots, never dereferences a buffer or stream.
+        unsafe {
+            for rows in [-1, 0, 65] { assert!(kernel.launch(&operands, rows, slots[12]).is_err()); }
+            assert_eq!(library.lib.get::<unsafe extern "C" fn() -> i32>(b"mock_launched")?(), -1);
+            let seen = library.lib.get::<unsafe extern "C" fn(u32) -> usize>(b"mock_qwen4moe_slot")?;
+            for rows in [1, 64] {
+                kernel.launch(&operands, rows, slots[12])?;
+                for (i, &ptr) in slots[..12].iter().enumerate() { assert_eq!(seen(i as u32), ptr as usize); }
+                assert_eq!(seen(12), rows as usize);
+                assert_eq!(seen(13), slots[12] as usize);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4moe_selection_finds_the_linked_program_by_rank_geometry() -> Result<()> {
+        use crate::qwen4_moe::select;
+        let entry: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/qwen4moe_sm120_r64_u1_n205.json"))?;
+        let mock = RecordMock::new(std::slice::from_ref(&entry));
+        let library = mock.library();
+        let programs = library.programs()?.with_manifest(&mock.manifest)?;
+        assert_eq!(select(&programs, 120, 64, 1, 205)?.1, 2_572_880);
+        for (arch, capacity, units, owned) in [(121, 64, 1, 205), (120, 128, 1, 205), (120, 64, 2, 205), (120, 64, 1, 204)] {
+            assert!(select(&programs, arch, capacity, units, owned).is_err(), "selected SM{arch} r{capacity} u{units} n{owned}");
+        }
+        assert!(select(&library.programs()?, 120, 64, 1, 205).is_err());
+        Ok(())
     }
 
     /// What planning selects from this raw manifest for one record, with FP8 precision.
@@ -2691,14 +2777,19 @@ impl NativeLibrary {
         // SAFETY: this optional symbol has the same ABI as the other head launches.
         let launch_tensor_invariant = unsafe { self.lib.get(b"cuteafd_vocabulary_head_launch_tensor_invariant") }
             .ok().map(|f| *f);
+        let (width, max_rows) = (i32::try_from(width)?, i32::try_from(max_rows)?);
         let mut handle = std::ptr::null_mut();
+        let trace = crate::memory_ledger::physical_observation::Span::begin(self,
+            match mode { HeadMode::Gemm => "vocabulary-blas-gemm-create", HeadMode::TensorLt => "vocabulary-blas-lt-create" },
+            Some(crate::memory_ledger::Tag::workspace("shared/blas/vocabulary")), None, None);
         let status = unsafe {
-            create(workspace, VOCABULARY_HEAD_WORKSPACE as u64, i32::try_from(width)?, i32::try_from(max_rows)?, mode as i32, &mut handle)
+            create(workspace, VOCABULARY_HEAD_WORKSPACE as u64, width, max_rows, mode as i32, &mut handle)
         };
         if status != 0 {
             return Err(crate::memory_ledger::capture_failure(
                 anyhow::anyhow!("vocabulary head creation failed with {status}")));
         }
+        if let Some(trace) = trace { trace.complete(Some(handle as usize)); }
         Ok(VocabularyHead { library: self, handle, launch, launch_tensor_op, launch_tensor_invariant })
     }
 }
@@ -3170,15 +3261,19 @@ impl NativeLibrary {
         // SAFETY: this optional symbol has the same ABI as the other head launches.
         let launch_tensor_invariant = unsafe { self.lib.get(b"cuteafd_vocabulary_head_launch_tensor_invariant") }
             .ok().map(|f| *f);
+        let (width, max_rows, vocab) = (i32::try_from(width)?, i32::try_from(max_rows)?, i32::try_from(vocab)?);
         let mut handle = std::ptr::null_mut();
+        let trace = crate::memory_ledger::physical_observation::Span::begin(self,
+            match mode { HeadMode::Gemm => "vocabulary-blas-gemm-create", HeadMode::TensorLt => "vocabulary-blas-lt-create" },
+            Some(crate::memory_ledger::Tag::workspace("shared/blas/vocabulary")), None, None);
         let status = unsafe {
-            create(workspace, VOCABULARY_HEAD_WORKSPACE as u64, i32::try_from(width)?, i32::try_from(max_rows)?,
-                i32::try_from(vocab)?, mode as i32, &mut handle)
+            create(workspace, VOCABULARY_HEAD_WORKSPACE as u64, width, max_rows, vocab, mode as i32, &mut handle)
         };
         if status != 0 {
             return Err(crate::memory_ledger::capture_failure(
                 anyhow::anyhow!("vocabulary head creation failed with {status}")));
         }
+        if let Some(trace) = trace { trace.complete(Some(handle as usize)); }
         Ok(VocabularyHead { library: self, handle, launch, launch_tensor_op, launch_tensor_invariant })
     }
 }
@@ -3232,7 +3327,11 @@ impl Drop for VocabularyHead<'_> {
         type Destroy = unsafe extern "C" fn(*mut c_void) -> i32;
         // SAFETY: the handle came from the matching create entry point.
         if let Ok(destroy) = unsafe { self.library.lib.get::<Destroy>(b"cuteafd_v41_markov_destroy") } {
-            unsafe { destroy(self.handle) };
+            let trace = crate::memory_ledger::physical_observation::Span::begin(self.library,
+                "vocabulary-blas-destroy", Some(crate::memory_ledger::Tag::workspace("shared/blas/vocabulary")),
+                None, Some(self.handle as usize));
+            let status = unsafe { destroy(self.handle) };
+            if status == 0 { if let Some(trace) = trace { trace.complete(None); } }
         }
     }
 }

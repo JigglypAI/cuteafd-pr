@@ -32,6 +32,8 @@ QUALIFICATION = {"lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-mc-max.config",
                  "ergo-mxfp4-min.config", "ergo-mxfp4-max.config",
                  "ergo-exl3-k4-mc-min.config", "ergo-exl3-k4-mc-max.config",
+                 "qwen4-35b-a3b-fp8-min.config", "qwen4-35b-a3b-fp8-max.config",
+                 "qwen4-35b-a3b-fp8-1rtx-6spark.config",
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
                  "inkling2-mini-1x-rtx.config",
@@ -1318,10 +1320,50 @@ def test_lfm3_draft_configs_are_rtx_only_and_private_v9(profile, rtx, gpus, plac
     assert "lfm3" not in json.dumps(matrix).lower()
 
 
+def test_qwen4_moe_draft_configs_are_private_v9_and_unlisted_in_matrix() -> None:
+    matrix_text = (ROOT / "benchmarks/current-matrix.json").read_text()
+    assert "qwen4_moe" not in matrix_text and "Qwen4-35B-A3B" not in matrix_text
+    readme = (EXAMPLES / "README.md").read_text()
+    qual_section = readme.split("## Families under qualification", 1)[1]
+    expected_profiles = {
+        "qwen4-35b-a3b-fp8-min.config": ("1", "0", "local", None),
+        "qwen4-35b-a3b-fp8-max.config": ("2", "0", "local", "layers"),
+        "qwen4-35b-a3b-fp8-1rtx-6spark.config": ("1", "6", "spark", None),
+    }
+    for name, (rtx, sparks, backend, attn) in expected_profiles.items():
+        path = EXAMPLES / name
+        assert path.is_file(), name
+        text = path.read_text()
+        assert f"({name})" in qual_section, name
+        for token in PRIVATE:
+            assert token not in text, f"{name} contains private token {token}"
+        values = keys(path)
+        assert values["MODEL_ID"] == "Qwen/Qwen4-35B-A3B-FP8"
+        assert values["MODEL_REVISION"] == "7e689cc8aa1658cac9c3186dacd502852f312385"
+        assert values["CORE_VIEW"] == "original"
+        assert values["GQA_KV_CACHE"] == "fp8"
+        assert values["SPECULATOR"] == "off"
+        assert values["VISION"] == "off" and values["AUDIO"] == "off"
+        assert values["EMBEDDING"] == "gpu"
+        assert values["POOL_TOKENS"] == "auto" and values["HOST_CACHE_BYTES"] == "auto"
+        assert values["RTX_GPUS"] == rtx and values["SPARK_COUNT"] == sparks
+        assert values["EXPERT_BACKEND"] == backend
+        if attn is not None:
+            assert values["ATTENTION_PLACEMENT"] == attn
+        if sparks != "0":
+            assert values["RTX_EXPERT_LAYERS"] == "0"
+            for rank in range(int(sparks)):
+                assert values[f"SPARK_{rank}_HOST"] == f"REPLACE-ME-spark-{rank}"
+                assert values[f"SPARK_{rank}_LANE_A"] == f"192.0.2.{rank + 1}"
+
+
 @pytest.mark.parametrize("config,count", [
     ({"model_type": "deepseek_v41", "text_config": {"num_hidden_layers": 40}}, 40),
     ({"model_type": "deepseek_v4", "n_layers": 61}, 61),
     ({"model_type": "qwen4_exp", "text_config": {"num_hidden_layers": 48}}, 48),
+    ({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"],
+      "text_config": {"model_type": "qwen4_moe_text", "num_hidden_layers": 40,
+                      "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 10}}, 40),
     ({"model_type": "glm_moe_dsa", "num_hidden_layers": 78, "first_k_dense_replace": 3}, 75),
     ({"model_type": "glm5_next", "num_hidden_layers": 4,
       "layer_types": ["linear_attention"] * 4,

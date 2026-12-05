@@ -108,6 +108,8 @@ case "$lfm3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LFM3_AOT must be ON or OFF, 
 # exports attention/MXFP4/EXL3/TP/dense-core programs; Spark exports MXFP4/EXL3.
 ergo_aot="${CUTEAFD_WIP_ERGO_AOT:-OFF}"
 case "$ergo_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_ERGO_AOT must be ON or OFF, got: $ergo_aot" >&2; exit 2 ;; esac
+qwen4_moe_aot="${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}"
+case "$qwen4_moe_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_QWEN4_MOE_AOT must be ON or OFF, got: $qwen4_moe_aot" >&2; exit 2 ;; esac
 [[ "$cuda_arch" =~ ^[0-9]+$ ]] || {
   echo "CUDA_ARCH must be numeric" >&2
   exit 2
@@ -230,6 +232,7 @@ wip_phase_mark() {
 native_store_root="${CUTEAFD_WIP_NATIVE_STORE:-$(dirname "$build_dir")/../cache/native-store}"
 native_store_root="$(realpath -m "$native_store_root")"
 native_items=(libcuteafd_native.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
+[[ "$qwen4_moe_aot" != ON ]] || native_items+=(qwen4moe)
 source "$source_dir/scripts/build/wip-native-store.sh"
 wip_native_key() {
   {
@@ -238,7 +241,7 @@ wip_native_key() {
     printf 'image %s\n' "${CUTEAFD_WIP_DEV_IMAGE_ID:?the native cache needs the dev image ID}"
     # Every scope switch that reaches CMake or an exporter.
     env | grep -E '^CUTEAFD_WIP_[A-Z0-9_]+=' |
-      grep -vE '^CUTEAFD_WIP_(KIMIK3|MUSE|ML4|INKLING2|HY4F|HY4|ERNIE55F|LFM3|ERGO)_AOT=OFF$' |
+      grep -vE '^CUTEAFD_WIP_(KIMIK3|MUSE|ML4|INKLING2|HY4F|HY4|ERNIE55F|LFM3|ERGO|QWEN4_MOE)_AOT=OFF$' |
       grep -vE '^CUTEAFD_WIP_(CARGO_FEATURES|EXPORT_LOCKS|EXPORT_LOCK_FILES|HOST_EXPORT_TURN|SEED_WAIT_S|EXPORT_WAIT_S|NATIVE_STORE|NATIVE_CACHE|EXPORT_CACHE|NATIVE_REQUIRE_HIT|DEV_IMAGE_ID)=' |
       LC_ALL=C sort
     printf 'audio %s exl3 %s nvfp4 %s coordinator_aot %s xgrammar %s v41 %s %s %s vision %s\n' "$audio_aot" "$exl3_aot" "$nvfp4_aot" \
@@ -300,6 +303,7 @@ native_started=$SECONDS
 # The output holds exactly this build's native files: no package from an earlier
 # build's scopes survives into the slot.
 for item in "${native_items[@]}"; do rm -rf "${output_dir:?}/$item"; done
+rm -rf "${output_dir:?}/qwen4moe"
 if ((native_hit)); then
   echo "WIP native outputs: reusing $native_entry (no CMake, no export)"
   # Only native files are restored: the daemon and its provenance come from Cargo.
@@ -351,6 +355,7 @@ cmake \
   -DCUTEAFD_ENABLE_ERNIE55F_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_LFM3_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_LFM3_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERGO_AOT="$ergo_aot" \
+  -DCUTEAFD_ENABLE_QWEN4_MOE_AOT="$qwen4_moe_aot" \
   -DCUTEAFD_ENABLE_EXLR8_AOT="$exlr8_aot" \
   -DCUTEAFD_EXLR8_FAMILIES="${CUTEAFD_WIP_EXLR8_FAMILIES:-}" \
   -DCUTEAFD_ENABLE_V41_ATTENTION_AOT="$v41_coordinator_aot" \
@@ -515,11 +520,29 @@ fi
 # optional package flags use that same codec table.
 if ((${native_hit:-0})); then
   :
-elif [[ "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF}" == *ON* ) || "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON || "${ergo_aot:-OFF}" == ON \
+elif [[ "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF}" == *ON* ) || "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON \
     || ( "$role" == expert && ( -n "${expert_families:-}${bf16_families:-}" || "${exl3_aot:-OFF}" == ON || "${v41_nvfp4_aot:-OFF}" == ON || "${v41_expert_aot:-OFF}" == ON ) ) ]]; then
   install -m 0644 "$build_dir/native/dsv4_programs/dsv4_programs.json" "$output_dir/PROGRAMS.json"
 else
   printf '%s\n' '{"schema":1,"programs":[]}' >"$output_dir/PROGRAMS.json"
+fi
+if [[ "${qwen4_moe_aot:-OFF}" == ON ]]; then
+  qwen4_moe_role="$([[ "$role" == coordinator ]] && echo coordinator || echo spark)"
+  if ((${native_hit:-0} == 0)); then
+    python3 "$source_dir/scripts/build/package-qwen4moe-program-kit.py" package \
+      --role "$qwen4_moe_role" \
+      --manifest "$output_dir/PROGRAMS.json" \
+      --native-lib "$output_dir/libcuteafd_native.so" \
+      --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
+      --objects-dir "$build_dir/native/dsv4_programs" \
+      --output "$output_dir/qwen4moe"
+  fi
+  python3 "$source_dir/scripts/build/package-qwen4moe-program-kit.py" verify \
+    --role "$qwen4_moe_role" \
+    --manifest "$output_dir/PROGRAMS.json" \
+    --native-lib "$output_dir/libcuteafd_native.so" \
+    --sparkinfer-lock "$source_dir/third_party/sparkinfer.lock.json" \
+    --kit "$output_dir/qwen4moe"
 fi
 # Publish this build's native outputs for the next build with the same key.
 if [[ -n "${native_key:-}" ]] && ((${native_hit:-0} == 0)); then
@@ -553,7 +576,10 @@ fi
 [[ "${phase:-all}" != export ]] || exit 0
 (
   cd "$output_dir"
+  qwen4_moe_kit_files=()
+  [[ ! -d qwen4moe ]] || mapfile -t qwen4_moe_kit_files < <(find qwen4moe -type f | LC_ALL=C sort)
   sha256sum cuteafd libcuteafd_native.so V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json PROGRAMS.json \
-    $(find bin-variants lib-variants V41_EXPERT_WORKSPACES -type f | LC_ALL=C sort) >ARTIFACT_SHA256SUMS
+    $(find bin-variants lib-variants V41_EXPERT_WORKSPACES -type f | LC_ALL=C sort) \
+    ${qwen4_moe_kit_files[@]+"${qwen4_moe_kit_files[@]}"} >ARTIFACT_SHA256SUMS
   sha256sum -c ARTIFACT_SHA256SUMS
 )

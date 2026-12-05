@@ -12,6 +12,7 @@ pub mod inkling2;
 pub mod inkling2_mini;
 pub mod qwen_dense;
 pub mod qwen4;
+pub mod qwen4_moe;
 pub mod ernie55_flash;
 pub mod ergo;
 pub mod lfm3;

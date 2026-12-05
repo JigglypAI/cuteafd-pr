@@ -1,5 +1,5 @@
 mod families;
-pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, lfm3, minimax_m3, qwen4, qwen_dense};
+pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, lfm3, minimax_m3, qwen4, qwen4_moe, qwen_dense};
 pub use families::glm5::glm_mla::MlaPrefillKernel;
 mod shared;
 pub use shared::{fir_strided, fir_replay, fir_history, recurrent_draft, audio, pcm_audio, dense_trellis, draft_projection, exlr8, fp8_moe, glm_stage, mla_draft, native_attention, native_dense, native_dense_glue, peer_exchange, programs, projected_index, projected_kda, index_cache, vision};
@@ -1999,10 +1999,22 @@ impl Drop for PinnedBytes {
             return;
         }
         // SAFETY: the source has no readers and this owner retains the module.
-        unsafe { if !self.event.is_null() { let _ = (self.destroy)(self.event); } }
-        memory_ledger::record_free(self.buffer.ptr as usize);
+        if !self.event.is_null() {
+            let trace = memory_ledger::physical_observation::Span::begin_detached(
+                &self.module, "event-destroy", None, None, Some(self.event as usize));
+            // SAFETY: source fence is retired and module is pinned by this owner.
+            let status = unsafe { (self.destroy)(self.event) };
+            if status == 0 { if let Some(trace) = trace { trace.complete(None); } }
+        }
+        let address = self.buffer.ptr as usize;
+        let trace = if memory_ledger::physical_observation::active() {
+            memory_ledger::physical_observation::Span::begin_detached(&self.module, "pinned-free",
+                memory_ledger::allocation_tag(address), Some(self.buffer.bytes), Some(address))
+        } else { None };
+        memory_ledger::record_free(address);
         // SAFETY: exclusive allocation, with all queued readers completed above.
-        unsafe { let _ = (self.free)(&mut self.buffer); }
+        let status = unsafe { (self.free)(&mut self.buffer) };
+        if status == 0 { if let Some(trace) = trace { trace.complete(None); } }
     }
 }
 impl NativeLibrary {
@@ -2528,13 +2540,16 @@ impl NativeLibrary {
     #[track_caller]
     fn alloc_host_buffer_with(&self, bytes: usize, tag: memory_ledger::Tag) -> Result<CuteafdHostBuffer> {
         let _failure_boundary = memory_ledger::fault::boundary();
+        let _diagnostic_guard = memory_ledger::load_diagnostic::host_request(bytes, tag, memory_ledger::Space::Pinned)?;
         let alloc_fn: AllocHostBufferFn = self.cuteafd_alloc_host_buffer()?;
         let (kind, owner) = native_tag(tag)?;
         let mut buffer = CuteafdHostBuffer::default();
+        let trace = memory_ledger::physical_observation::Span::begin(self, "pinned-allocate", Some(tag), Some(bytes), None);
         // SAFETY: the output and owner string live through this synchronous call.
         let status = unsafe { alloc_fn(bytes, &mut buffer, kind, owner.as_ptr()) };
         self.status_to_result("cuteafd_alloc_host_buffer", status)?;
         memory_ledger::record_alloc(memory_ledger::Space::Pinned, -1, buffer.ptr as usize, buffer.bytes, tag);
+        if let Some(trace) = trace { trace.complete(Some(buffer.ptr as usize)); }
         Ok(buffer)
     }
 
@@ -2555,9 +2570,13 @@ impl NativeLibrary {
     pub fn free_host_buffer(&self, buffer: &mut CuteafdHostBuffer) -> Result<()> {
         let free_fn: FreeHostBufferFn = self.cuteafd_free_host_buffer()?;
         let address = buffer.ptr as usize;
+        let trace = if memory_ledger::physical_observation::active() {
+            memory_ledger::physical_observation::Span::begin(self, "pinned-free", memory_ledger::allocation_tag(address), Some(buffer.bytes), Some(address))
+        } else { None };
         let status = unsafe { free_fn(buffer) };
         self.status_to_result("cuteafd_free_host_buffer", status)?;
         memory_ledger::record_free(address);
+        if let Some(trace) = trace { trace.complete(None); }
         Ok(())
     }
 
@@ -2804,20 +2823,27 @@ impl NativeLibrary {
     #[track_caller]
     fn alloc_device_buffer_with(&self, bytes: usize, tag: memory_ledger::Tag) -> Result<CuteafdDeviceBuffer> {
         let _failure_boundary = memory_ledger::fault::boundary();
+        let _diagnostic_guard = if memory_ledger::load_diagnostic::active() {
+            Some(memory_ledger::load_diagnostic::device_request(bytes, tag, || self.cuda_get_device(),
+                || Ok(self.cuda_memory_info()?.0 as u64))?)
+        } else { None };
         let _budget_guard = self.admit_gpu_allocation(bytes)?;
         let alloc_fn: AllocDeviceBufferFn = self.cuteafd_alloc_device_buffer()?;
         let (kind, owner) = native_tag(tag)?;
         let mut buffer = CuteafdDeviceBuffer::default();
+        let trace = memory_ledger::physical_observation::Span::begin(self, "device-allocate", Some(tag), Some(bytes), None);
         // SAFETY: the output and owner string live through this synchronous call.
         let status = unsafe { alloc_fn(bytes, &mut buffer, kind, owner.as_ptr()) };
         self.status_to_result("cuteafd_alloc_device_buffer", status)?;
         memory_ledger::record_alloc(memory_ledger::Space::Device, buffer.device_id, buffer.ptr as usize, buffer.bytes, tag);
+        if let Some(trace) = trace { trace.complete(Some(buffer.ptr as usize)); }
         Ok(buffer)
     }
 
     /// Managed memory holding `tag`.
     #[track_caller]
     pub fn alloc_managed_device_buffer(&self, bytes: usize, tag: memory_ledger::Tag) -> Result<CuteafdDeviceBuffer> {
+        anyhow::ensure!(!memory_ledger::load_diagnostic::active(), "managed backing is outside the all-local load diagnostic");
         let _failure_boundary = memory_ledger::fault::boundary();
         let _budget_guard = self.admit_gpu_allocation(bytes)?;
         let alloc_fn: AllocManagedDeviceBufferFn = self.cuteafd_alloc_managed_device_buffer()?;
@@ -2839,6 +2865,7 @@ impl NativeLibrary {
     pub fn alloc_carveout_device_buffer(&self, bytes: usize, lease: &attic::Lease,
         tag: memory_ledger::Tag) -> Result<(CuteafdDeviceBuffer, usize)> {
         use std::os::fd::AsRawFd;
+        anyhow::ensure!(!memory_ledger::load_diagnostic::active(), "carveout is outside the all-local load diagnostic");
         let _failure_boundary = memory_ledger::fault::boundary();
         let alloc_fn: AllocCarveoutDeviceBufferFn = self.cuteafd_alloc_carveout_device_buffer()?;
         let (kind, owner) = native_tag(tag)?;
@@ -2871,31 +2898,54 @@ impl NativeLibrary {
         let carveout_tail = (buffer.flags & DEVICE_BUFFER_FLAG_CARVEOUT != 0).then(||
             CARVEOUT_TAILS.lock().unwrap_or_else(|e| e.into_inner()).remove(&address).flatten());
         self.retire_ordered_h2d_destinations(*buffer)?;
+        let trace = if memory_ledger::physical_observation::active() {
+            memory_ledger::physical_observation::Span::begin(self, "device-free", memory_ledger::allocation_tag(address), Some(buffer.bytes), Some(address))
+        } else { None };
         // SAFETY: ordered uploads to this allocation (including interior views)
         // completed and released their sources before the native free.
         let status = unsafe { free_fn(buffer) };
         self.status_to_result("cuteafd_free_device_buffer", status)?;
         memory_ledger::record_free(address);
         if let Some(Some(tail)) = carveout_tail { memory_ledger::record_free(tail); }
+        if let Some(trace) = trace { trace.complete(None); }
         Ok(())
     }
 
+    #[track_caller]
     pub fn cuda_stream_create(&self) -> Result<*mut c_void> {
+        self.cuda_stream_create_at(None, std::panic::Location::caller())
+    }
+
+    /// Named control-plane origin for diagnostic evidence only. Not a memory
+    /// ledger owner or an independently priced backing.
+    #[track_caller]
+    pub fn cuda_stream_create_named(&self, owner: &'static str) -> Result<*mut c_void> {
+        self.cuda_stream_create_at(Some(owner), std::panic::Location::caller())
+    }
+
+    /// Preserve the source site of higher-level device-scoped constructors.
+    pub fn cuda_stream_create_at(&self, owner: Option<&'static str>,
+        site: &'static std::panic::Location<'static>) -> Result<*mut c_void> {
         let _failure_boundary = memory_ledger::fault::boundary();
         let create_fn: CudaStreamCreateFn = self.cuteafd_cuda_stream_create()?;
         let mut cuda_stream = std::ptr::null_mut();
+        let trace = memory_ledger::physical_observation::Span::begin_at(self, "stream-create", None, None, None, owner, site);
         let status = unsafe { create_fn(&mut cuda_stream) };
         self.status_to_result("cuteafd_cuda_stream_create", status)?;
         let live = LIVE_STREAMS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         PEAK_STREAMS.fetch_max(live, std::sync::atomic::Ordering::SeqCst);
+        if let Some(trace) = trace { trace.complete(Some(cuda_stream as usize)); }
         Ok(cuda_stream)
     }
 
+    #[track_caller]
     pub unsafe fn cuda_stream_destroy(&self, cuda_stream: *mut c_void) -> Result<()> {
         let destroy_fn: CudaStreamDestroyFn = self.cuteafd_cuda_stream_destroy()?;
+        let trace = memory_ledger::physical_observation::Span::begin(self, "stream-destroy", None, None, Some(cuda_stream as usize));
         let status = unsafe { destroy_fn(cuda_stream) };
         self.status_to_result("cuteafd_cuda_stream_destroy", status)?;
         LIVE_STREAMS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(trace) = trace { trace.complete(None); }
         Ok(())
     }
 
@@ -2938,8 +2988,10 @@ impl NativeLibrary {
         let _failure_boundary = memory_ledger::fault::boundary();
         let create_fn: CudaEventCreateFn = self.cuteafd_cuda_event_create()?;
         let mut cuda_event = std::ptr::null_mut();
+        let trace = memory_ledger::physical_observation::Span::begin(self, "event-create", None, None, None);
         let status = unsafe { create_fn(&mut cuda_event) };
         self.status_to_result("cuteafd_cuda_event_create", status)?;
+        if let Some(trace) = trace { trace.complete(Some(cuda_event as usize)); }
         Ok(cuda_event)
     }
 
@@ -2948,8 +3000,10 @@ impl NativeLibrary {
         let _failure_boundary = memory_ledger::fault::boundary();
         let create_fn: CudaEventCreateFn = self.cuteafd_cuda_event_create_ordering()?;
         let mut cuda_event = std::ptr::null_mut();
+        let trace = memory_ledger::physical_observation::Span::begin(self, "event-create-ordering", None, None, None);
         let status = unsafe { create_fn(&mut cuda_event) };
         self.status_to_result("cuteafd_cuda_event_create_ordering", status)?;
+        if let Some(trace) = trace { trace.complete(Some(cuda_event as usize)); }
         Ok(cuda_event)
     }
 
@@ -2960,15 +3014,20 @@ impl NativeLibrary {
         let create_fn: CudaEventCreateFn = self.cuteafd_cuda_event_create_blocking()?;
         let mut cuda_event = std::ptr::null_mut();
         // SAFETY: the output is a valid local; native writes it only on success.
+        let trace = memory_ledger::physical_observation::Span::begin(self, "event-create-blocking", None, None, None);
         let status = unsafe { create_fn(&mut cuda_event) };
         self.status_to_result("cuteafd_cuda_event_create_blocking", status)?;
+        if let Some(trace) = trace { trace.complete(Some(cuda_event as usize)); }
         Ok(cuda_event)
     }
 
     pub unsafe fn cuda_event_destroy(&self, cuda_event: *mut c_void) -> Result<()> {
         let destroy_fn: CudaEventDestroyFn = self.cuteafd_cuda_event_destroy()?;
+        let trace = memory_ledger::physical_observation::Span::begin(self, "event-destroy", None, None, Some(cuda_event as usize));
         let status = unsafe { destroy_fn(cuda_event) };
-        self.status_to_result("cuteafd_cuda_event_destroy", status)
+        self.status_to_result("cuteafd_cuda_event_destroy", status)?;
+        if let Some(trace) = trace { trace.complete(None); }
+        Ok(())
     }
 
     pub unsafe fn cuda_event_record(

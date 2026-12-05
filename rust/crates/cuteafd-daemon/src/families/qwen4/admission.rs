@@ -36,10 +36,24 @@ pub(super) fn loaded_media_weights(devices: &[i32], media: Option<(i32, Resident
 
 pub(super) fn spark_model(backend: cuteafd_loader::plan::spark_executions::SparkBackend,
     rows: usize, waves: u64, decode_rows: usize, bf16: bool) -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
+    family_spark_model("qwen4", &backend.exports(), rows, waves, decode_rows, bf16)
+}
+
+/// Qwen4 MoE Spark ranks: BF16 rows in (the rank reply is the BF16 combined sum), owners
+/// over the descriptor's linked program capacities. There is no catalog backend.
+pub(super) fn moe_spark_model(rows: usize, waves: u64, decode_rows: usize)
+    -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
+    use cuteafd_loader::plan::family::Family;
+    let capacities = cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.prefill_limits().capacities;
+    family_spark_model("qwen4_moe", capacities, rows, waves, decode_rows, true)
+}
+
+fn family_spark_model(family: &str, exports: &[u32], rows: usize, waves: u64, decode_rows: usize, bf16: bool)
+    -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     let capacity = u32::try_from(rows)?;
     let ingress = if bf16 { cuteafd_core::SparkIngress::Bf16 }
         else { cuteafd_core::SparkIngress::Fp8K32 };
-    let executions = cuteafd_loader::plan::spark_executions::admit_family("qwen4", &backend.exports(),
+    let executions = cuteafd_loader::plan::spark_executions::admit_family(family, exports,
         Some(u32::try_from(decode_rows)?), rows as u64, waves)?;
     cuteafd_transport::worker_selection::ModelAdmission::new(
         vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity, ingress, partial_reply_bytes: None }],
@@ -92,11 +106,21 @@ impl HostWorkspaceBytes {
 pub(super) struct ExpertAdmission {
     pub placement: cuteafd_loader::placement::Placement,
     pub candidate: Option<qwen4::ExpertCandidate>,
+    /// Contiguous onboarded target layer prefix for Qwen4 MoE (which has no dense `ExpertCandidate`).
+    pub moe_layers: Option<Vec<usize>>,
     pub draft_budget: usize,
 }
 impl ExpertAdmission {
+    pub fn admitted_layers(&self) -> &[usize] {
+        if let Some(layers) = &self.moe_layers {
+            layers.as_slice()
+        } else {
+            self.candidate.as_ref().map_or(&[][..], |candidate| candidate.layers.as_slice())
+        }
+    }
+
     pub fn validate_layers(&self, actual: &[usize]) -> Result<()> {
-        anyhow::ensure!(self.candidate.as_ref().map_or(&[][..], |candidate| candidate.layers.as_slice()) == actual,
+        anyhow::ensure!(self.admitted_layers() == actual,
             "Qwen runtime expert IDs differ from pre-upload admission");
         Ok(())
     }
@@ -186,7 +210,7 @@ pub(super) fn preallocate(library: &NativeLibrary, args: &EngineArgs,
         "Qwen shared solver admission before allocation");
     let selected = inputs.experts.as_ref().map(|experts| experts.selected(&solved.decisions.onboard_layers[0]).cloned()).transpose()?;
     Ok((usize::try_from(placement.pool_tokens)?, inputs.host,
-        ExpertAdmission { placement, candidate: selected, draft_budget }))
+        ExpertAdmission { placement, candidate: selected, moe_layers: None, draft_budget }))
 }
 
 /// MTP owns a whole draft on the entry GPU even when the target is split.
@@ -205,8 +229,13 @@ pub(super) fn mtp_report(devices: &[i32], plan: &cuteafd_loader::placement::plan
 }
 
 /// Publish the admission identity the shared Ready and first-request memory
-/// reconciliation reads (`shared::memory_report::reconcile`). The capture
+/// reconciliation reads (`shared::memory_report::reconcile`).
 pub(super) fn publish_reconciliation(args: &EngineArgs, devices: &[RuntimeSample],
+    solved: &cuteafd_loader::placement::planner::ResolvedPlan, spark_world: usize) -> Result<()> {
+    publish_reconciliation_for_family("qwen4", args, devices, solved, spark_world)
+}
+
+pub(super) fn publish_reconciliation_for_family(family: &str, args: &EngineArgs, devices: &[RuntimeSample],
     solved: &cuteafd_loader::placement::planner::ResolvedPlan, spark_world: usize) -> Result<()> {
     use sha2::{Digest, Sha256};
     let hash = |path: &std::path::Path| -> Result<String> {
@@ -219,8 +248,8 @@ pub(super) fn publish_reconciliation(args: &EngineArgs, devices: &[RuntimeSample
         args.snapshot.display(), args.max_context, args.slots, args.kv_format,
         solved.decisions.prefill.rows, solved.decisions.prefill.waves);
     cuteafd_ffi::memory_ledger::fault::set_inputs(serde_json::json!({
-        "memory_reconciliation_provenance": reconciliation_provenance(
-            env!("CUTEAFD_BUILD_COMMIT"), env!("CUTEAFD_BUILD_DIRTY"), env!("CUTEAFD_BUILD_TOOLCHAIN"),
+        "memory_reconciliation_provenance": reconciliation_provenance_for_family(
+            family, env!("CUTEAFD_BUILD_COMMIT"), env!("CUTEAFD_BUILD_DIRTY"), env!("CUTEAFD_BUILD_TOOLCHAIN"),
             &hash(&args.native_lib)?, &hash(&args.manifest)?, &layout, devices, spark_world,
             &solved.decisions.onboard_layers, solved.decisions.prefill)
     }));
@@ -232,8 +261,16 @@ fn reconciliation_provenance(source_commit: &str, source_dirty: &str, toolchain:
     native_sha256: &str, programs_sha256: &str, layout: &str, devices: &[RuntimeSample],
     spark_world: usize, onboard_layers: &[Vec<usize>],
     prefill: cuteafd_loader::placement::planner::PrefillShape) -> serde_json::Value {
+    reconciliation_provenance_for_family("qwen4", source_commit, source_dirty, toolchain,
+        native_sha256, programs_sha256, layout, devices, spark_world, onboard_layers, prefill)
+}
+
+fn reconciliation_provenance_for_family(family: &str, source_commit: &str, source_dirty: &str, toolchain: &str,
+    native_sha256: &str, programs_sha256: &str, layout: &str, devices: &[RuntimeSample],
+    spark_world: usize, onboard_layers: &[Vec<usize>],
+    prefill: cuteafd_loader::placement::planner::PrefillShape) -> serde_json::Value {
     serde_json::json!({
-        "schema_version": 1, "family": "qwen4", "source_commit": source_commit,
+        "schema_version": 1, "family": family, "source_commit": source_commit,
         "source_dirty": source_dirty, "toolchain": toolchain,
         "native_sha256": native_sha256, "programs_sha256": programs_sha256,
         "layout": layout, "devices": devices, "spark_world": spark_world,
@@ -685,6 +722,19 @@ mod tests {
                         planned("qwen4", backend, (decode != 64).then_some(decode as u32), unit as u64, waves));
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn moe_spark_contract_takes_bf16_rows_at_the_linked_role_capacities() -> anyhow::Result<()> {
+        for (rows, waves, compiled) in [(64, 1, 64), (128, 1, 128), (2048, 2, 4096), (4096, 1, 4096)] {
+            let model = super::moe_spark_model(rows, waves, 64)?;
+            model.validate(cuteafd_core::ExpertGeometry::QWEN4_MOE)?;
+            assert!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Bf16));
+            assert_eq!((model.capacity(), model.compiled_capacity()), (rows.max(64) as u32, compiled));
+            assert_eq!(model.executions, cuteafd_loader::plan::spark_executions::admit_family("qwen4_moe",
+                &[64, 128, 4096], Some(64), rows as u64, waves)?);
         }
         Ok(())
     }

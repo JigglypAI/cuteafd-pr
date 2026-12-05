@@ -230,6 +230,26 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 
+/// Qwen4 MoE uses a token-ID protocol (control IDs are distinct from ordinary
+/// marker spellings). Other Qwen scheduler users retain text detokenization.
+enum Output {
+    TokenIds,
+    Text { decoder: cuteafd_loader::StreamingTokenDecoder, buffered: usize },
+}
+
+impl Output {
+    fn for_family(family: &str, snapshot: &Path) -> Result<Self> {
+        if family == "qwen4_moe" {
+            Ok(Self::TokenIds)
+        } else {
+            Ok(Self::Text {
+                decoder: cuteafd_loader::streaming_token_decoder(snapshot, false)?,
+                buffered: 0,
+            })
+        }
+    }
+}
+
 struct Active<'a, P: Placement, D> {
     job: NativeRequest,
     /// Prompt and generated tokens, for copy-window drafts.
@@ -250,9 +270,8 @@ struct Active<'a, P: Placement, D> {
     capacity: usize,
     lease: Lease,
     next: u32,
-    decoder: cuteafd_loader::StreamingTokenDecoder,
+    output: Output,
     generated: usize,
-    buffered: usize,
     started: Instant,
     /// Admission order, for traces.
     id: u64,
@@ -303,24 +322,33 @@ impl<P: Placement, D> Active<'_, P, D> {
         self.job.events.send(Ok(chunk)).map_err(|_| anyhow::anyhow!("client went away"))
     }
 
-    /// Streams `token` (special tokens stay text for the Qwen parser); returns
-    /// true when the request is finished.
+    /// Streams each selected token once in the family's output representation;
+    /// returns true when the request is finished.
     fn emit(&mut self, token: u32) -> Result<bool> {
         probe::token(&self.job.probe, token);
         self.history.push(token);
         self.keyed_history.push(token);
         self.generated += 1;
         self.looped = self.loop_abort.push(token);
-        self.buffered += 1;
         // A grammar that accepted one of its stop tokens has ended the request.
         let stop = self.job.stop_token_ids.contains(&token)
             || self.constraint.as_ref().is_some_and(|state| state.terminated());
-        if !stop {
-            if let Some(content) = self.decoder.step(token)? {
-                self.send(InferenceChunk::Text { content, content_tokens: self.buffered })?;
-                self.buffered = 0;
+        let chunk = match &mut self.output {
+            // Emit the original stop/control ID too: the API token parser owns
+            // interpretation of that ID, and counts it exactly once.
+            Output::TokenIds => Some(InferenceChunk::Token { token_id: token }),
+            Output::Text { decoder, buffered } => {
+                *buffered += 1;
+                if stop {
+                    None
+                } else if let Some(content) = decoder.step(token)? {
+                    Some(InferenceChunk::Text { content, content_tokens: std::mem::take(buffered) })
+                } else {
+                    None
+                }
             }
-        }
+        };
+        if let Some(chunk) = chunk { self.send(chunk)?; }
         let finish = if stop {
             Some(InferenceFinishReason::Stop)
         } else if self.looped || self.generated >= self.job.max_tokens || self.placement.len() + 1 >= self.capacity {
@@ -336,12 +364,19 @@ impl<P: Placement, D> Active<'_, P, D> {
         Ok(true)
     }
 
-    /// Flushes buffered text and sends the finish reason.
+    /// Only text-mode requests have a decoder tail. Token mode already sent
+    /// every sampled ID, so emitting any text or stop token here is incorrect.
     fn finish(&mut self, finish: InferenceFinishReason) -> Result<()> {
-        let content = self.decoder.finish()?.unwrap_or_default();
-        if !content.is_empty() || self.buffered > 0 {
-            self.send(InferenceChunk::Text { content, content_tokens: self.buffered })?;
-        }
+        let tail = match &mut self.output {
+            Output::TokenIds => None,
+            Output::Text { decoder, buffered } => {
+                let content = decoder.finish()?.unwrap_or_default();
+                (!content.is_empty() || *buffered > 0).then(|| InferenceChunk::Text {
+                    content, content_tokens: *buffered,
+                })
+            }
+        };
+        if let Some(chunk) = tail { self.send(chunk)?; }
         self.ticket.finishing();
         self.send(InferenceChunk::Finish { finish_reason: finish })
     }
@@ -1365,10 +1400,10 @@ pub(crate) fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pat
                     let mut request = Active {
                         keyed_history: p.keys.tokens().to_vec(),
                         history: p.tokens,
-                        decoder: cuteafd_loader::streaming_token_decoder(snapshot, false)?,
+                        output: Output::for_family(geometry.family, snapshot)?,
                         job: p.job, constraint: p.constraint, placement: p.placement, draft: p.seq,
                         proposed: 0, accepted: 0, cycles: 0, turn: None,
-                        capacity: p.capacity, lease: p.lease, next: 0, generated: 0, buffered: 0, started: Instant::now(), id: p.id,
+                        capacity: p.capacity, lease: p.lease, next: 0, generated: 0, started: Instant::now(), id: p.id,
                         ticket: p.ticket,
                         loop_abort,
                         looped: false,
@@ -2104,8 +2139,8 @@ mod loop_abort_tests {
             placement: TestPlacement::default(), draft: TestDraft,
             proposed: 0, accepted: 0, cycles: 0, turn: None, capacity: usize::MAX,
             lease: test_lease(max_tokens), next: 0,
-            decoder: cuteafd_loader::streaming_token_decoder(dir.path(), false).unwrap(),
-            generated: 0, buffered: 0, started: Instant::now(), id: 1,
+            output: Output::for_family("qwen4", dir.path()).unwrap(),
+            generated: 0, started: Instant::now(), id: 1,
             ticket: console::Ticket::new(1, 0, None), loop_abort, looped: false,
         };
         (request, receive)
@@ -2132,6 +2167,137 @@ mod loop_abort_tests {
 
     fn disabled() -> crate::shared::loop_abort::LoopAbortConfig {
         crate::shared::loop_abort::LoopAbortConfig { run: 0, copies: 8, fast_span: 0, fast_copies: 8 }
+    }
+
+    #[test]
+    fn qwen4_moe_output_carries_original_ids_once_and_keeps_text_families() {
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        let dir = byte_tokenizer();
+        // Control IDs are intentionally outside the text fixture's vocabulary.
+        // Token mode must not detokenize them, including the stop token.
+        let (mut request, mut receive) = active(&dir, 16, disabled());
+        request.output = Output::for_family("qwen4_moe", dir.path()).unwrap();
+        request.job.stop_token_ids = vec![248046];
+        let probe = Probe::new(ProbeSpec::default());
+        request.job.probe = Some(probe.clone());
+        let tokens = [65, 248069, 66, 248046, 67];
+        let (chunks, finished) = feed(&mut request, &mut receive, &tokens);
+        assert!(finished);
+        assert_eq!(request.generated, 4);
+        assert_eq!(request.history, tokens[..4]);
+        assert_eq!(request.keyed_history, tokens[..4]);
+        assert_eq!(probe.record().generated, tokens[..4]);
+        assert_eq!(chunks.len(), 5);
+        for (chunk, &expected) in chunks[..4].iter().zip(&tokens) {
+            assert!(matches!(chunk, InferenceChunk::Token { token_id } if *token_id == expected));
+        }
+        assert!(matches!(chunks.last(), Some(InferenceChunk::Finish {
+            finish_reason: InferenceFinishReason::Stop,
+        })));
+
+        let (mut request, mut receive) = active(&dir, 2, disabled());
+        request.output = Output::for_family("qwen4_moe", dir.path()).unwrap();
+        let (chunks, finished) = feed(&mut request, &mut receive, &[248069, 65, 66]);
+        assert!(finished);
+        assert_eq!(request.generated, 2);
+        assert_eq!(chunks.len(), 3);
+        assert!(matches!(chunks[0], InferenceChunk::Token { token_id: 248069 }));
+        assert!(matches!(chunks[1], InferenceChunk::Token { token_id: 65 }));
+        assert!(matches!(chunks[2], InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length }));
+
+        for family in ["qwen4", "step5", "qwen_dense"] {
+            let (mut request, mut receive) = active(&dir, 16, disabled());
+            request.output = Output::for_family(family, dir.path()).unwrap();
+            request.job.stop_token_ids = vec![66];
+            let (chunks, finished) = feed(&mut request, &mut receive, &[65, 66]);
+            assert!(finished);
+            let (mut text, mut count) = (String::new(), 0);
+            for chunk in &chunks[..chunks.len()-1] {
+                match chunk {
+                    InferenceChunk::Text { content, content_tokens } => {
+                        text.push_str(content);
+                        count += content_tokens;
+                    }
+                    other => panic!("unexpected token-mode chunk for {family}: {other:?}"),
+                }
+            }
+            assert_eq!(text, "A");
+            assert_eq!(count, 2); // stop remains counted, not printed
+            assert!(matches!(chunks.last(), Some(InferenceChunk::Finish {
+                finish_reason: InferenceFinishReason::Stop,
+            })));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the official Qwen4 MoE snapshot tokenizer and actual public API parser"]
+    async fn qwen4_moe_output_scheduler_to_parser_official_tokenizer() -> Result<()> {
+        use cuteafd_api::openai::{ConsoleHub, ModelEncoding, ModelProfile, NativeLimits,
+            chat::qwen4_moe::Qwen4MoeEncoding, router_for_model};
+        use axum::{body::{Body, to_bytes}, http::Request};
+        use serde_json::json;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_FP8_SNAPSHOT")?);
+        let tokenizer = cuteafd_loader::LoadedTokenizer::from_tiktoken_snapshot(&snapshot)?;
+        let dir = byte_tokenizer();
+        // Test transport/control semantics, not a numerical reference. The
+        // checkpoint-native tokenizer supplies ordinary token IDs, including a
+        // literal marker spelling; the control ID is a different token.
+        let reasoning = "reason </think>";
+        let answer = "answer";
+        let mut closed = tokenizer.encode_ordinary(reasoning)?;
+        closed.push(248069);
+        closed.extend(tokenizer.encode_ordinary(answer)?);
+        closed.push(248046);
+        let partial = tokenizer.encode_ordinary(reasoning)?;
+        for (tokens, expected_finish, expected_content) in [
+            (closed, "stop", answer),
+            (partial, "length", ""),
+        ] {
+            let encoding = Arc::new(Qwen4MoeEncoding::from_snapshot(&snapshot)?);
+            let profile = ModelProfile::new("qwen4-moe-transport-test", ModelEncoding::Qwen4Moe(encoding));
+            let (tx, mut rx) = mpsc::channel(1);
+            let app = router_for_model(tx, NativeLimits::default(),
+                Arc::new(Mutex::new(serde_json::Value::Null)), Duration::from_secs(5),
+                ConsoleHub::disabled(), profile);
+            let body = json!({"model":"qwen4-moe-transport-test",
+                "messages":[{"role":"user","content":"transport contract"}],
+                "reasoning_effort":"high","temperature":0,"max_tokens":tokens.len(),
+                "stream":false});
+            let reply = tokio::spawn(async move {
+                app.oneshot(Request::post("/v1/chat/completions")
+                    .header("content-type","application/json")
+                    .body(Body::from(body.to_string())).unwrap()).await.unwrap()
+            });
+            let job = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await?
+                .context("Qwen4 MoE API did not submit the request")?;
+            let (mut request, _unused) = active(&dir, tokens.len(), disabled());
+            request.output = Output::for_family("qwen4_moe", &snapshot)?;
+            request.loop_abort = disabled().guard(job.finish_detail.clone(), request.id);
+            request.job = job;
+            assert_eq!(request.job.max_tokens, tokens.len());
+            for (index, &token) in tokens.iter().enumerate() {
+                assert_eq!(request.emit(token)?, index+1 == tokens.len());
+            }
+            assert_eq!(request.generated, tokens.len());
+            assert_eq!(request.history, tokens);
+            // The real parser may stop on EOS before reading Finish; the
+            // scheduler has already supplied that single finish event.
+            drop(request);
+            let response = tokio::time::timeout(Duration::from_secs(5), reply).await??;
+            let status = response.status();
+            let data = to_bytes(response.into_body(), 1 << 20).await?;
+            assert_eq!(status, axum::http::StatusCode::OK, "{}", String::from_utf8_lossy(&data));
+            let response: serde_json::Value = serde_json::from_slice(&data)?;
+            let choice = &response["choices"][0];
+            assert_eq!(choice["message"]["reasoning_content"].as_str(), Some(reasoning));
+            assert_eq!(choice["message"]["content"].as_str().unwrap_or_default(), expected_content);
+            assert_eq!(choice["finish_reason"], expected_finish);
+            assert_eq!(response["usage"]["completion_tokens"].as_u64(), Some(tokens.len() as u64));
+        }
+        Ok(())
     }
 
     #[test]
@@ -2314,8 +2480,8 @@ mod probed_decode_tests {
         (Active { job, history: vec![1; 4], keyed_history: vec![1; 4], constraint: None,
             placement: Placed { len: 4, slot }, draft: Draft, proposed: 0, accepted: 0, cycles: 0, turn: None,
             capacity: 256, lease, next: 1,
-            decoder: cuteafd_loader::streaming_token_decoder(dir.path(), false).unwrap(),
-            generated: 0, buffered: 0, started: Instant::now(), id: slot as u64,
+            output: Output::for_family("qwen4", dir.path()).unwrap(),
+            generated: 0, started: Instant::now(), id: slot as u64,
             ticket: console::Ticket::new(slot as u64, 0, None), loop_abort, looped: false }, receive)
     }
 

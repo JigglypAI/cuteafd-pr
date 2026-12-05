@@ -219,9 +219,19 @@ int cuteafd_cuda_device_info(int device, struct device_info *info) {
     return 0;
 }
 
-int cuteafd_cuda_get_device(int *device) { *device = current_device; return 0; }
+/* Diagnostic-only CPU fixture failures: exercise the ABI status path, not GPU data. */
+static int raw_device_status, raw_memory_status;
+void fixture_configure_raw_query_status(int device, int memory) {
+    raw_device_status = device; raw_memory_status = memory;
+}
+int cuteafd_cuda_get_device(int *device) {
+    if (raw_device_status) return raw_device_status;
+    *device = current_device;
+    return 0;
+}
 int cuteafd_cuda_memory_info(size_t *free_bytes, size_t *total) {
     ++memory_queries;
+    if (raw_memory_status) return raw_memory_status;
     *total = memory_total[current_device];
     *free_bytes = *total - memory_used[current_device];
     return 0;
@@ -286,16 +296,26 @@ uint64_t cuteafd_glmf_dspark_markov_workspace(int32_t sequences, int32_t block) 
 }
 
 /* Head fixture records the scratch selected by the real Rust handle binding. */
+/* Optional raw failure for diagnostic wrapper tests; default fixture unchanged. */
+static int vocabulary_create_calls, vocabulary_create_status;
+int fixture_vocabulary_create_calls(void) { return vocabulary_create_calls; }
+void fixture_configure_vocabulary_create_status(int status) { vocabulary_create_status = status; }
 struct fixture_head { void *workspace; int width, rows, vocab; };
 int cuteafd_vocabulary_head_create_vocab(void *workspace, uint64_t bytes,
         int width, int rows, int vocab, int mode, void **out) {
     (void)mode;
+    ++vocabulary_create_calls;
+    if (vocabulary_create_status) { *out = NULL; return vocabulary_create_status; }
     if (!workspace || bytes < (4u << 20) || width <= 0 || rows <= 0 || vocab <= 0) return 1;
     struct fixture_head *head = malloc(sizeof(*head));
     if (!head) return 1;
     *head = (struct fixture_head){workspace, width, rows, vocab};
     *out = head;
     return 0;
+}
+int cuteafd_vocabulary_head_create(void *workspace, uint64_t bytes,
+        int width, int rows, int mode, void **out) {
+    return cuteafd_vocabulary_head_create_vocab(workspace, bytes, width, rows, 4096, mode, out);
 }
 int cuteafd_vocabulary_head_launch_width(void *opaque, const uint16_t *input,
         const uint16_t *weight, float *output, int rows, void *stream) {

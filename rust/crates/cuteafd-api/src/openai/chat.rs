@@ -12,5 +12,6 @@ pub mod minimax;
 pub mod inkling2;
 pub mod lfm3;
 pub mod qwen4;
+pub mod qwen4_moe;
 pub mod step5;
 pub mod stream_args;
