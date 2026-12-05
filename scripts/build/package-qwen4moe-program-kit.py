@@ -32,14 +32,14 @@ ROLES = {
     "spark": {"sm": 121, "host": "aarch64", "elf_machine": 183},
 }
 
-# Exact 32 widened static (max_rows, units_per_expert, owned_units) geometries per role:
-# 1 single-row full-unit geometry + 3 capacities (64, 128, 4096) x 10 world-1..8 rank slices
+# Exact 52 widened static (max_rows, units_per_expert, owned_units) geometries per role:
+# 1 single-row full-unit geometry + 5 capacities (64, 128, 2048, 2752, 4096) x 10 world-1..8 rank slices
 # + 1 8192-row tp6 tail geometry.
 WIDENED_GEOMETRIES: tuple[tuple[int, int, int], ...] = (
     (1, 4, 1024),
     *(
         (rows, units, owned)
-        for rows in (64, 128, 4096)
+        for rows in (64, 128, 2048, 2752, 4096)
         for units, owned in (
             (1, 128), (1, 146), (1, 147), (1, 170), (1, 171),
             (1, 204), (1, 205), (1, 256), (2, 512), (4, 1024),
@@ -48,6 +48,7 @@ WIDENED_GEOMETRIES: tuple[tuple[int, int, int], ...] = (
     (8192, 1, 171),
 )
 WIDENED_GEOMETRY_SET = frozenset(WIDENED_GEOMETRIES)
+EXPECTED_ROUTED_PROGRAMS = len(WIDENED_GEOMETRIES)
 
 EXPECTED_CORE_NAMES: tuple[str, ...] = (
     "qwen4moe_add",
@@ -369,8 +370,8 @@ def extract_manifest_qwen4moe(manifest: dict, role: str) -> tuple[list[dict], li
             f"{role_key}: missing {len(missing_routed)} widened SM{spec['sm']} routed geometries "
             f"(first: {missing_routed[0]})"
         )
-    require(len(routed_by_geom) == len(WIDENED_GEOMETRIES) == 32,
-            f"{role_key}: expected 32 widened routed programs, got {len(routed_by_geom)}")
+    require(len(routed_by_geom) == EXPECTED_ROUTED_PROGRAMS,
+            f"{role_key}: expected {EXPECTED_ROUTED_PROGRAMS} widened routed programs, got {len(routed_by_geom)}")
 
     if role_key == "coordinator":
         missing_core = sorted(EXPECTED_CORE_SET - set(core_by_name))
@@ -455,10 +456,11 @@ def validate_role_receipt_doc(
         require(receipt.get("sparkinfer_source_tree_sha256") == expected_lock[1],
                 f"{role_key}: role receipt sparkinfer_source_tree_sha256 mismatch")
 
-    require(receipt.get("expected_routed_programs") == 32, f"{role_key}: expected_routed_programs must be 32")
+    require(receipt.get("expected_routed_programs") == EXPECTED_ROUTED_PROGRAMS,
+            f"{role_key}: expected_routed_programs must be {EXPECTED_ROUTED_PROGRAMS}")
     programs = receipt.get("programs")
-    require(isinstance(programs, list) and len(programs) == 32,
-            f"{role_key}: role receipt must bind exactly 32 routed programs")
+    require(isinstance(programs, list) and len(programs) == EXPECTED_ROUTED_PROGRAMS,
+            f"{role_key}: role receipt must bind exactly {EXPECTED_ROUTED_PROGRAMS} routed programs")
     seen_geoms = set()
     seen_names = set()
     for row in programs:
@@ -578,7 +580,7 @@ def package_kit(
             "elf_machine": 183,
             "manifest_sha256": spark_doc["manifest_sha256"],
             "library_sha256": spark_doc["library_sha256"],
-            "program_count": 32,
+            "program_count": EXPECTED_ROUTED_PROGRAMS,
         }
 
     kit = {
@@ -663,7 +665,7 @@ def attach_spark_role(
         "elf_machine": 183,
         "manifest_sha256": spark_doc["manifest_sha256"],
         "library_sha256": spark_doc["library_sha256"],
-        "program_count": 32,
+        "program_count": EXPECTED_ROUTED_PROGRAMS,
     }
     kit_path.write_text(canonical_json_text(kit), encoding="utf-8")
     return kit
@@ -738,7 +740,7 @@ def verify_kit(
             and role_meta.get("sm") == spec["sm"]
             and role_meta.get("host") == spec["host"]
             and role_meta.get("elf_machine") == spec["elf_machine"]
-            and role_meta.get("program_count") == 32,
+            and role_meta.get("program_count") == EXPECTED_ROUTED_PROGRAMS,
             f"{kit_path}: inconsistent roles.{role_key} summary")
     validate_role_receipt_doc(
         json.loads(receipt_bytes.decode("utf-8")),
@@ -781,7 +783,7 @@ def verify_kit(
                     and spark_meta.get("sm") == 121
                     and spark_meta.get("host") == "aarch64"
                     and spark_meta.get("elf_machine") == 183
-                    and spark_meta.get("program_count") == 32,
+                    and spark_meta.get("program_count") == EXPECTED_ROUTED_PROGRAMS,
                     f"{kit_path}: invalid attached Spark role metadata")
             spark_path = kit_dir / "roles/spark/role-receipt.json"
             require(spark_path.is_file(), f"missing {spark_path}")

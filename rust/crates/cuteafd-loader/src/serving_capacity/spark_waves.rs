@@ -34,6 +34,9 @@ pub fn staging_for_input(extent: OwnerExtent, geometry: ExpertGeometry, row_byte
         cuteafd_core::spark_executions::MAX_MERGED_UNITS).context("Spark wave staging extent overflow")
 }
 
+/// Maximum rows one linked Qwen4 MoE Spark program launch accepts.
+pub const QWEN4_MOE_LAUNCH_ROWS: u32 = 4096;
+
 /// BF16 Spark wave staging (used by `qwen4_moe` combined BF16 ingress).
 /// `max_units == 1` stages a single-unit prefill owner off the mapped RDMA
 /// ring onto a copy stream; `MAX_MERGED_UNITS` enables `#844` wave merging.
@@ -42,6 +45,43 @@ pub fn staging_bf16(extent: OwnerExtent, geometry: ExpertGeometry, max_units: u3
     let row_bytes = geometry.hidden.checked_mul(2).context("BF16 Spark row bytes overflow")?;
     cuteafd_core::spark_executions::wave_staging_layout(extent, row_bytes, geometry.topk, max_units)
         .context("BF16 Spark wave staging extent overflow")
+}
+
+/// Maximum units one staged Qwen4 MoE prefill wave merges on a Spark worker:
+/// `#844` merged waves when `buffered_units > 1` and the merged segment fits
+/// within the bound program's launch capacity (`compiled.min(QWEN4_MOE_LAUNCH_ROWS)`);
+/// otherwise per-slot copy-stream staging (`1`) across all `buffered_units` slots.
+pub fn qwen4_moe_wave_max_units(extent: OwnerExtent) -> u32 {
+    let launch_cap = extent.compiled.min(QWEN4_MOE_LAUNCH_ROWS);
+    match extent.owner {
+        cuteafd_core::ExecutionOwner::Prefill
+            if extent.buffered_units > 1
+                && extent.segment_rows().is_some_and(|rows| rows <= launch_cap) =>
+        {
+            cuteafd_core::spark_executions::MAX_MERGED_UNITS
+        }
+        _ => 1,
+    }
+}
+
+/// Shared BF16 wave staging layout for one Qwen4 MoE Spark execution owner.
+pub fn qwen4_moe_wave_layout(extent: OwnerExtent)
+    -> Result<cuteafd_core::spark_executions::WaveStagingLayout> {
+    staging_bf16(extent, ExpertGeometry::QWEN4_MOE, qwen4_moe_wave_max_units(extent))
+}
+
+/// Contiguous device gather/scatter planes for merged multi-unit Qwen4 MoE waves
+/// (`#844`), allocated only when `qwen4_moe_wave_max_units(extent) > 1`.
+pub fn qwen4_moe_merged_io_bytes(extent: OwnerExtent) -> Result<u64> {
+    if qwen4_moe_wave_max_units(extent) <= 1 {
+        return Ok(0);
+    }
+    let Some(rows) = extent.segment_rows() else { return Ok(0); };
+    let row_bytes = u64::from(ExpertGeometry::QWEN4_MOE.hidden) * 2;
+    u64::from(rows)
+        .checked_mul(row_bytes)
+        .and_then(|plane| plane.checked_mul(2))
+        .context("Qwen4 MoE merged wave I/O overflow")
 }
 
 pub fn native_scratch(programs: &serde_json::Value, extent: OwnerExtent, geometry: ExpertGeometry,
@@ -114,6 +154,29 @@ mod tests {
         assert_eq!(s2.rows, 4096);
         assert_eq!(s2.plane_bytes, 2 * 2048 * 2048 * 2);
         assert_eq!(s2.pinned_per_unit, 2048 * 16);
+
+        // Single-source-of-truth Qwen4 MoE helper: merges ONLY when 2 * staging_rows <= compiled.min(4096).
+        assert_eq!(qwen4_moe_wave_max_units(decode), 1);
+        assert_eq!(qwen4_moe_merged_io_bytes(decode).unwrap(), 0);
+        assert_eq!(qwen4_moe_wave_max_units(wave1), 1);
+        assert_eq!(qwen4_moe_merged_io_bytes(wave1).unwrap(), 0);
+        assert_eq!(qwen4_moe_wave_max_units(wave2), cuteafd_core::spark_executions::MAX_MERGED_UNITS);
+        assert_eq!(qwen4_moe_merged_io_bytes(wave2).unwrap(), 2 * 4096 * 4096);
+        for (unit, waves) in [(2048u32, 4u8), (2752, 3), (4096, 2)] {
+            let native = OwnerExtent {
+                owner: cuteafd_core::ExecutionOwner::Prefill,
+                capacity: unit,
+                compiled: unit,
+                staging_rows: unit,
+                buffered_units: waves,
+            };
+            assert_eq!(qwen4_moe_wave_max_units(native), 1, "{waves}x{unit}");
+            assert_eq!(qwen4_moe_merged_io_bytes(native).unwrap(), 0, "{waves}x{unit}");
+            let layout = qwen4_moe_wave_layout(native).unwrap();
+            assert_eq!(layout.rows, unit);
+            assert_eq!(layout.plane_bytes, u64::from(waves) * u64::from(unit) * 4096);
+            assert_eq!(layout.pinned_per_unit, u64::from(unit) * 16);
+        }
     }
 
     #[test]

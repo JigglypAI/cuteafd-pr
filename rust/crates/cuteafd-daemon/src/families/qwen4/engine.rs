@@ -890,12 +890,13 @@ impl<'a> WorkspaceFactory<'a, '_> {
             ple_ids: self.alloc(tables.ple_ids)?,
             ple_rows: match self.ple.as_ref() {
                 Some(ple) => {
-                    let n = t * self.cfg.ple_rows();
-                    let local = self.alloc(n * 8)?;
-                    let ids = (0..n as i64).collect::<Vec<i64>>();
+                    let local_rows = t * self.cfg.ple_rows();
+                    let ring_rows = span * self.cfg.ple_rows();
+                    let local = self.alloc(local_rows * 8)?;
+                    let ids = (0..local_rows as i64).collect::<Vec<i64>>();
                     let bytes = bytes_of(&ids);
                     self.library.copy_h2d(cuteafd_ffi::CuteafdDeviceBuffer { bytes: bytes.len(), ..local.buffer }, bytes)?;
-                    Some((self.alloc_tagged(n * ple.row_bytes, Tag::staging("qwen4/ple-gather-rows"))?, local))
+                    Some((self.alloc_tagged(ring_rows * ple.row_bytes, Tag::staging("qwen4/ple-gather-rows"))?, local))
                 }
                 None => None,
             },
@@ -1196,6 +1197,24 @@ impl Workspace<'_> {
         assert!(offset < buffer.buffer.bytes);
         cuteafd_ffi::CuteafdDeviceBuffer { ptr: buffer.buffer.ptr.wrapping_byte_add(offset),
             bytes: buffer.buffer.bytes - offset, ..buffer.buffer }
+    }
+
+    fn ple_slot_range(row_offset: usize, unit_rows: usize, ple_rows: usize, row_bytes: usize) -> (usize, usize) {
+        let row_stride = ple_rows * row_bytes;
+        (row_offset * row_stride, unit_rows * row_stride)
+    }
+
+    /// Disjoint per-wave-slot device slice inside `ple_rows.0` so overlapping
+    /// multi-wave prefill slots never alias or serialize PLE H2D landings.
+    fn ple_slot_buffer(&self, gathered: &Dev<'_>, ple_rows: usize, row_bytes: usize) -> cuteafd_ffi::CuteafdDeviceBuffer {
+        let (offset, bytes) = Self::ple_slot_range(self.row_offset.get(), self.rows, ple_rows, row_bytes);
+        assert!(offset.checked_add(bytes).is_some_and(|end| end <= gathered.buffer.bytes),
+            "PLE ring slot [{offset}..+{bytes}) exceeds gathered workspace {}", gathered.buffer.bytes);
+        cuteafd_ffi::CuteafdDeviceBuffer {
+            ptr: gathered.buffer.ptr.wrapping_byte_add(offset),
+            bytes,
+            ..gathered.buffer
+        }
     }
 }
 
@@ -3817,12 +3836,13 @@ impl<'a> Qwen4Engine<'a> {
     /// Late landing, outside graph capture: preceding-layer work is already
     /// queued before waiting for this consumer's rows.
     fn finish_ple(&self, w: &Workspace<'_>) -> Result<()> {
-        let (Some(mapped), Some((rows, _))) = (self.ple.as_ref().map(|p| p.mapped()), &w.ple_rows) else {
+        let (Some(table), Some((rows, _))) = (self.ple.as_ref(), &w.ple_rows) else {
             return Ok(());
         };
         let pending = self.ple_pending.borrow_mut().take().context("the step's PLE rows were not gathered")?;
-        // SAFETY: the engine owns this stream; the workspace's rows outlive the step.
-        unsafe { mapped.finish(pending, rows.buffer, self.execution_stream())? };
+        let dst = w.ple_slot_buffer(rows, self.cfg.ple_rows(), table.row_bytes);
+        // SAFETY: the engine owns this stream; each wave slot's PLE slice outlives the step.
+        unsafe { table.mapped().finish(pending, dst, self.execution_stream())? };
         Ok(())
     }
 
@@ -3835,9 +3855,10 @@ impl<'a> Qwen4Engine<'a> {
             ensure!(self.cfg.architecture == Qwen4Architecture::FlashNext, "Qwen4 MoE requires the checkpoint FP8 PLE table");
             "qwen4_ple_bf16"
         };
-        // Mapped: the step's rows were gathered in id order, so identity ids read them.
+        // Mapped: the step's rows were gathered in id order into this wave slot's slice,
+        // so identity ids read them relative to the slot base pointer.
         let (gathered, local) = w.ple_rows.as_ref().context("PLE layer without gathered-row workspace")?;
-        let (ids, gathered) = (local.buffer.ptr, gathered.buffer.ptr);
+        let (ids, gathered) = (local.buffer.ptr, w.ple_slot_buffer(gathered, self.cfg.ple_rows(), table.row_bytes).ptr);
         self.run(name, &[("streams", w.live(streams, HC * self.cfg.hidden * 2)), ("ids", ids), ("table", gathered),
             ("scale", layer.ptr("ple.scale")?), ("w_kv", layer.ptr("ple.w_kv")?),
             ("norm_key", layer.ptr("ple.norm_key")?), ("norm_query", layer.ptr("ple.norm_query")?),
@@ -4812,7 +4833,7 @@ mod prefill_unit_tests {
                         .map(|bytes| bytes as u64));
                     buffers.push(rows * 4); // Immutable sequence-local zero origins for packed attention.
                     if let Some(width) = mapped {
-                        buffers.extend([rows * cfg.ple_rows() as u64 * 8, rows * cfg.ple_rows() as u64 * width]);
+                        buffers.extend([rows * cfg.ple_rows() as u64 * 8, span * cfg.ple_rows() as u64 * width]);
                     }
                     if mtp { buffers.push(span * 4 * h * 2); }
                     let runtime = buffers.into_iter().map(|bytes| bytes.max(256)).sum::<u64>();
@@ -4839,6 +4860,32 @@ mod prefill_unit_tests {
         assert!(validate_prefill_span(512, usize::MAX, admitted, usize::MAX).is_err());
         assert!(validate_prefill_span(0, 0, admitted, 32768).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn ple_staging_ring_slots_are_disjoint_and_cover_every_live_wave() {
+        // Both Qwen4 MoE (ple_rows=16, row_bytes=128) and FlashNext (ple_rows=16, row_bytes=160).
+        for (ple_rows, row_bytes) in [(16usize, 128usize), (16, 160), (16, 320)] {
+            for (unit_rows, waves) in [(64usize, 1usize), (128, 1), (4096, 1), (4096, 2), (2752, 3), (2048, 4)] {
+                let total_bytes = unit_rows * waves * ple_rows * row_bytes;
+                let mut covered: Vec<std::ops::Range<usize>> = Vec::with_capacity(waves);
+                for slot in 0..waves {
+                    let row_offset = Workspace::unit_offset(slot, unit_rows);
+                    let (offset, bytes) = Workspace::ple_slot_range(row_offset, unit_rows, ple_rows, row_bytes);
+                    assert_eq!(bytes, unit_rows * ple_rows * row_bytes);
+                    assert!(offset + bytes <= total_bytes);
+                    let range = offset..offset + bytes;
+                    for prev in &covered {
+                        assert!(prev.end <= range.start || range.end <= prev.start,
+                            "overlapping PLE ring slots {prev:?} and {range:?}");
+                    }
+                    covered.push(range);
+                }
+                assert_eq!(covered.first().unwrap().start, 0);
+                assert_eq!(covered.last().unwrap().end, total_bytes);
+                assert!(covered.windows(2).all(|pair| pair[0].end == pair[1].start));
+            }
+        }
     }
 
     const LIVE: [&str; 6] = ["streams0", "streams1", "inject", "x", "delta", "shared"];

@@ -81,6 +81,7 @@ pub(super) fn build_shape(
     opts: &crate::plan::layout::LayoutOptions,
     ranks: usize,
     prefill_rows: usize,
+    prefill_waves: usize,
     vision: MediaMode,
 ) -> Shape {
     Shape {
@@ -95,6 +96,7 @@ pub(super) fn build_shape(
         vision: vision != MediaMode::Off,
         graphs: opts.decode_graphs,
         prefill_rows,
+        prefill_waves,
         decode_rows: DECODE_ROWS,
         separate_prefill_slot: true,
         context_pin: (opts.context_tokens > 0).then_some(opts.context_tokens),
@@ -124,15 +126,17 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
             recipe owns whole contiguous layers"), "Use ATTENTION_PLACEMENT=auto or layers."),
     }
     let explicit_units = opts.prefill_unit_rows.is_some() || opts.prefill_span_rows.is_some();
-    let limits = crate::plan::Family::prefill_limits(&super::QWEN4_MOE);
+    let limits = super::prefill_limits(ranks == 0);
     let prefill = match crate::plan::layout::resolve_prefill(input, report, opts, ranks, limits) {
         Ok(prefill) => prefill,
         Err(error) => return crate::plan::layout::unsupported_prefill(report, error),
     };
     report.prefill_reserve_rows = Some(prefill.span_rows);
-    if prefill.waves != 1 || !super::CAPACITIES.contains(&(prefill.unit_rows as u32)) {
+    if !super::CAPACITIES.contains(&(prefill.unit_rows as u32))
+        || (ranks == 0 && prefill.waves != 1)
+    {
         return refused(report, format!("Qwen4 MoE prefill {} x {} rows has no admitted slot", prefill.waves,
-            prefill.unit_rows), "Use one prefill wave of 64, 128 or 4096 rows.");
+            prefill.unit_rows), "Use 1 to 4 Spark prefill waves (1 local) with 64, 128, 2048, 2752 or 4096 rows.");
     }
     let kit = match program_kit(opts.workspace_manifest.as_deref()) {
         Ok(kit) => kit,
@@ -156,7 +160,14 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
             "Provide a host memory sample."),
     };
     let mut budgets = forecast_budgets(opts, ranks, total, available);
-    let mut shape = build_shape(cfg, opts, ranks, prefill.unit_rows as usize, report.vision);
+    let mut shape = build_shape(
+        cfg,
+        opts,
+        ranks,
+        prefill.unit_rows as usize,
+        prefill.waves as usize,
+        report.vision,
+    );
     let wants_shared_local = shape.shared_local() && !explicit_units;
     let result = if wants_shared_local {
         (|| -> anyhow::Result<_> {
@@ -209,7 +220,7 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
     let onboarded = known.decisions.onboard_layers.first().map_or(0, Vec::len);
     report.onboard_layers = Some(onboarded);
     let mut notes = vec![format!("Qwen4 MoE QwenMoe recipe over {}: pool {} tokens; {onboarded} of {} routed layers \
-        on RTX; prefill {} rows; kv {}", kit.root().display(), known.pool_tokens, cfg.layers, prefill.unit_rows, opts.qwen_kv)];
+        on RTX; prefill {} x {} rows; kv {}", kit.root().display(), known.pool_tokens, cfg.layers, prefill.waves, prefill.unit_rows, opts.qwen_kv)];
     if wants_shared_local {
         notes.push("Shared local memory-fit forecast only; live pre-weight sample and serving/fidelity qualification still required.".into());
         report.phase_ledger = Some(crate::plan::SolvedPhaseLedger::from(known));

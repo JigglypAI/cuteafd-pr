@@ -692,7 +692,15 @@ def _fresh_union_qwen4_moe_programs(sm):
                 'geometry': row['geometry'],
             })
     for rows, units, owned in kit_mod.WIDENED_GEOMETRIES:
-        scratch = {1: 49_408, 64: 2_572_880, 128: 5_141_712, 4096: 164_409_296, 8192: 328_818_592}[rows]
+        scratch = {
+            1: 49_408,
+            64: 2_572_880,
+            128: 5_141_712,
+            2048: 82_206_672,
+            2752: 110_463_824,
+            4096: 164_409_296,
+            8192: 328_818_592,
+        }[rows]
         # Intentionally fresh union-role digests (distinct from historical 29eac503 digests).
         receipt_sha = hashlib.sha256(f'fresh-v9-union-receipt:sm{sm}:r{rows}:u{units}:n{owned}'.encode()).hexdigest()
         object_sha = hashlib.sha256(f'fresh-v9-union-object:sm{sm}:r{rows}:u{units}:n{owned}'.encode()).hexdigest()
@@ -793,7 +801,13 @@ def test_qwen4_moe_program_kit_sidecar_and_union_role_binding(tmp_path):
         kit_dir=coord_dir / 'qwen4moe', native_lib_path=coord_lib,
         sparkinfer_lock_path=lock_file, require_spark=True,
     )
+    assert len(kit_mod.WIDENED_GEOMETRIES) == 52
+    assert kit_mod.EXPECTED_ROUTED_PROGRAMS == 52
+    for unit in (2048, 2752):
+        assert sum(1 for r, _, _ in kit_mod.WIDENED_GEOMETRIES if r == unit) == 10
     assert set(verified['roles'].keys()) == {'coordinator', 'spark'}
+    assert verified['roles']['coordinator']['program_count'] == 52
+    assert verified['roles']['spark']['program_count'] == 52
 
     # 3. release-scope.py check_inventory verifies fresh union SHAs through share/qwen4moe + libcuteafd_native.so.
     spec = importlib.util.spec_from_file_location('release_scope_kit', ROOT / 'scripts/build/release-scope.py')
@@ -905,3 +919,78 @@ def test_qwen4moe_manifest_family_capacity_key(geometries, capability):
     exec(compile(ast.Module(body=[registration], type_ignores=[]), "dispatch", "exec"), scope)
     assert manifest["family_capacities"] == {"qwen4moe": {"max_context": 1048576}}
     assert manifest["families"].keys() == manifest["family_capacities"].keys()
+
+
+def test_qwen4moe_aot_exporter_requests_2048_and_2752_matching_kit_geometries():
+    import ast
+    import functools
+    import sys
+    from types import ModuleType
+
+    kit_spec = importlib.util.spec_from_file_location(
+        'qwen4moe_kit_export_parity', ROOT / 'scripts/build/package-qwen4moe-program-kit.py'
+    )
+    kit_mod = importlib.util.module_from_spec(kit_spec)
+    kit_spec.loader.exec_module(kit_mod)
+
+    tree = ast.parse((ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text())
+    caps_assign = next(
+        node for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "QWEN4MOE_ROUTED_CAPACITIES" for t in node.targets)
+    )
+    work_fn = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "qwen4moe_work"
+    )
+    ns = {"functools": functools}
+    exec(compile(ast.Module(body=[caps_assign, work_fn], type_ignores=[]), "export", "exec"), ns)
+    assert ns["QWEN4MOE_ROUTED_CAPACITIES"] == (64, 128, 2048, 2752, 4096)
+
+    seen_capacities = []
+    def fake_inventory(*, capacities=()):
+        seen_capacities.append(tuple(capacities))
+        slices = (
+            (1, 128), (1, 146), (1, 147), (1, 170), (1, 171),
+            (1, 204), (1, 205), (1, 256), (2, 512), (4, 1024),
+        )
+        out = [{"max_rows": 1, "units_per_expert": 4, "owned_units": 1024}]
+        for cap in capacities:
+            for u, n in slices:
+                out.append({"max_rows": cap, "units_per_expert": u, "owned_units": n})
+        out.append({"max_rows": 8192, "units_per_expert": 1, "owned_units": 171})
+        return out
+
+    fake_b12x = ModuleType("b12x")
+    fake_int = ModuleType("b12x.integration")
+    fake_cute = ModuleType("b12x.integration.cuteafd")
+    fake_topo = ModuleType("b12x.integration.cuteafd._qwen4moe_topology")
+    fake_topo.program_inventory = fake_inventory
+    fake_w8a8 = ModuleType("b12x.integration.cuteafd.qwen4moe_w8a8")
+    fake_w8a8.compile_qwen4moe_w8a8_aot = lambda **kw: kw
+    injected = {
+        "b12x": fake_b12x,
+        "b12x.integration": fake_int,
+        "b12x.integration.cuteafd": fake_cute,
+        "b12x.integration.cuteafd._qwen4moe_topology": fake_topo,
+        "b12x.integration.cuteafd.qwen4moe_w8a8": fake_w8a8,
+    }
+    saved = {k: sys.modules.get(k) for k in injected}
+    try:
+        sys.modules.update(injected)
+        items = ns["qwen4moe_work"](["qwen4moe_fp8"], 121)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+    assert seen_capacities == [(64, 128, 2048, 2752, 4096)]
+    geoms = tuple(
+        (params["max_rows"], params["units_per_expert"], params["owned_units"])
+        for _, _, op, params, _ in items
+        if op == "routed_w8a8"
+    )
+    assert geoms == kit_mod.WIDENED_GEOMETRIES
+    assert len(geoms) == 52

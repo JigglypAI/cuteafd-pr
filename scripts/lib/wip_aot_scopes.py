@@ -991,11 +991,11 @@ def check_programs(family, path, role='coordinator', *,
                 f'{sorted(missing)}; enable CUTEAFD_WIP_ERGO_AOT=ON and rebuild'
             )
     if family == 'qwen4_moe':
-        detail = ('widened 32-program SM121 W8A8 Spark'
-                  if role in ('spark', 'expert', 'spark-expert')
-                  else 'widened 32-program SM120 W8A8 and 46-template core coordinator')
         kit_dir = manifest_path.parent / 'qwen4moe'
         if require_kit or kit_dir.exists():
+            detail = ('widened 52-program SM121 W8A8 Spark'
+                      if role in ('spark', 'expert', 'spark-expert')
+                      else 'widened 52-program SM120 W8A8 and 46-template core coordinator')
             try:
                 verify_qwen4_moe_kit(
                     manifest_path,
@@ -1010,6 +1010,9 @@ def check_programs(family, path, role='coordinator', *,
                     f'sidecar binding ({error}); enable CUTEAFD_WIP_{switch}_AOT=ON and rebuild'
                 ) from error
         elif not qwen4_moe_manifest_ok(manifest, role=role):
+            detail = ('widened 32-program SM121 W8A8 Spark'
+                      if role in ('spark', 'expert', 'spark-expert')
+                      else 'widened 32-program SM120 W8A8 and 46-template core coordinator')
             raise ValueError(f'cannot seal {slot_label} slot for {family}: {path} lacks the {detail} '
                              f'Qwen4 MoE inventory; enable CUTEAFD_WIP_{switch}_AOT=ON and rebuild')
 

@@ -360,13 +360,20 @@ pub fn qwen_workspace_bytes(cfg: &crate::families::qwen4::Qwen4Config, t: u64, d
     qwen_workspace_requests(cfg, t, decode, logit_rows, pages, mapped_ple_row_bytes, scratch, topk_scratch).bytes()
 }
 
-/// Unit-owned live rows plus hook-local scratch; retained terminal rows feed
-/// the canonical MTP without keeping a whole span of every intermediate plane.
+/// Unit-owned live rows (including per-slot device PLE gather ring) plus
+/// hook-local scratch; retained terminal rows feed the canonical MTP without
+/// keeping a whole span of every intermediate plane.
 pub fn qwen_unit_workspace_bytes(cfg: &crate::families::qwen4::Qwen4Config, shape: super::PrefillShape,
     terminal_rows: u64, logit_rows: u64, mapped: Option<u64>, scratch: u64, topk: u64) -> u64 {
     let unit = shape.unit_rows;
     let h = cfg.hidden as u64;
-    let slot_bytes = |rows: u64| 2 * rows * 4 * h * 2 + rows * 4 * 2 + 3 * rows * h * 2;
+    let ple_rows = cfg.ple_rows() as u64;
+    let slot_bytes = |rows: u64| {
+        2 * (rows * 4 * h * 2).max(256)
+            + (rows * 4 * 2).max(256)
+            + 3 * (rows * h * 2).max(256)
+            + mapped.map_or(0, |width| (rows * ple_rows * width).max(256))
+    };
     qwen_workspace_bytes(cfg, unit, false, logit_rows, 0, mapped, scratch, topk)
         - slot_bytes(unit) + slot_bytes(shape.slot_rows()) + terminal_rows * 4 * h * 2
 }
@@ -505,16 +512,19 @@ mod tests {
         use crate::serving_capacity::PrefillShape;
         let cfg = crate::families::qwen4::Qwen4Config::from_hf(&crate::plan::testing::qwen4_config(48)).unwrap();
         let h = cfg.hidden as u64;
-        for rows in [512, 1024, 2048, 2752, 4096] {
-            let base = qwen_workspace_bytes(&cfg, rows, false, 1, 0, Some(160), 12345, 6789);
-            let extra_slot = rows * (2 * 4 * h * 2 + 4 * 2 + 3 * h * 2);
-            for waves in 1..=4 {
-                let shape = PrefillShape { unit_rows: rows, waves }.validate().unwrap();
-                let slot_bytes = qwen_unit_workspace_bytes(&cfg, shape, 0, 1, Some(160), 12345, 6789);
-                assert_eq!(slot_bytes, base + (waves - 1) * extra_slot);
-                for terminal in [4096, shape.slot_rows(), 16384] {
-                    assert_eq!(qwen_unit_workspace_bytes(&cfg, shape, terminal, 1, Some(160), 12345, 6789),
-                        slot_bytes + terminal * 4 * h * 2);
+        let ple_rows = cfg.ple_rows() as u64;
+        for mapped in [None, Some(160u64)] {
+            for rows in [512, 1024, 2048, 2752, 4096] {
+                let base = qwen_workspace_bytes(&cfg, rows, false, 1, 0, mapped, 12345, 6789);
+                let extra_slot = rows * (2 * 4 * h * 2 + 4 * 2 + 3 * h * 2 + mapped.map_or(0, |w| ple_rows * w));
+                for waves in 1..=4 {
+                    let shape = PrefillShape { unit_rows: rows, waves }.validate().unwrap();
+                    let slot_bytes = qwen_unit_workspace_bytes(&cfg, shape, 0, 1, mapped, 12345, 6789);
+                    assert_eq!(slot_bytes, base + (waves - 1) * extra_slot);
+                    for terminal in [4096, shape.slot_rows(), 16384] {
+                        assert_eq!(qwen_unit_workspace_bytes(&cfg, shape, terminal, 1, mapped, 12345, 6789),
+                            slot_bytes + terminal * 4 * h * 2);
+                    }
                 }
             }
         }

@@ -286,7 +286,7 @@ impl EngineArgs {
         let local = self.local_experts || (ranks == 0 && !self.shared_only);
         let limits = match arch {
             Qwen4Architecture::FlashNext => cuteafd_loader::families::qwen4::prefill_limits(local),
-            Qwen4Architecture::Moe => cuteafd_loader::plan::families::qwen4_moe::QWEN4_MOE.prefill_limits(),
+            Qwen4Architecture::Moe => cuteafd_loader::plan::families::qwen4_moe::prefill_limits(local),
         };
         let shape = prefill_shape(if local { 0 } else { ranks }, limits,
             PrefillOverrides {
@@ -327,7 +327,10 @@ impl EngineArgs {
             Qwen4Architecture::Moe => "qwen4_moe",
         };
         let decode = self.resolved_decode_rows_for(family, self.slots.max(1) as u64).unwrap_or(engine::DECODE_ROWS);
-        self.prefill_units.unwrap_or(if self.prefill_rows > 0 { self.prefill_rows } else { 4096 })
+        self.prefill_units
+            .or((self.prefill_rows > 0).then_some(self.prefill_rows))
+            .or_else(|| self.resolved_prefill_for(arch).ok().and_then(|p| usize::try_from(p.unit_rows).ok()))
+            .unwrap_or(4096)
             .max(decode)
     }
 
@@ -412,8 +415,11 @@ pub(super) fn validate_moe_startup_args(
     );
     let prefill = args.resolved_prefill_for(Qwen4Architecture::Moe)?;
     ensure!(
-        prefill.waves == 1 && matches!(prefill.unit_rows, 64 | 128 | 4096),
-        "Qwen4 MoE prefill {} x {} rows has no admitted slot (supported: 1 x 64, 128, or 4096)",
+        (1..=4).contains(&prefill.waves)
+            && (sparks > 0 || prefill.waves == 1)
+            && cuteafd_loader::plan::families::qwen4_moe::CAPACITIES
+                .contains(&(u32::try_from(prefill.unit_rows).unwrap_or(0))),
+        "Qwen4 MoE prefill {} x {} rows has no admitted slot (supported: 1 to 4 Spark waves or 1 local wave of 64, 128, 2048, 2752, or 4096 rows)",
         prefill.waves,
         prefill.unit_rows
     );
@@ -460,6 +466,7 @@ pub(super) fn validate_moe_startup_args(
         vision,
         graphs: args.decode_graphs,
         prefill_rows: usize::try_from(prefill.unit_rows)?,
+        prefill_waves: usize::try_from(prefill.waves)?,
         decode_rows,
         separate_prefill_slot: true,
         context_pin: (args.max_context > 0).then_some(args.max_context as u64),
@@ -615,7 +622,7 @@ mod weight_representation_tests {
             }
         }
         // Admitted host uploads must reconcile with runtime `future_host_workspaces`
-        // at waves == 1 for both 1-RTX and 2-RTX (with and without MTP / Sparks).
+        // across waves 1..=4 for both 1-RTX and 2-RTX (with and without MTP / Sparks).
         {
             use cuteafd_loader::placement::families::qwen4::{
                 host::{HostMemory, UploadInputs, QwenHost},
@@ -626,13 +633,18 @@ mod weight_representation_tests {
             ))?;
             let cfg = Qwen4Config::from_moe_hf(&hf)?;
             let memory = HostMemory { total: 256 << 30, available: 220 << 30 };
-            for (rtx, sparks, mtp, prefill_rows) in [
-                (1usize, 0usize, false, 128usize),
-                (1, 0, false, 4096),
-                (2, 0, false, 4096),
-                (2, 0, true, 4096),
-                (1, 4, true, 4096),
-                (2, 4, true, 4096),
+            for (rtx, sparks, mtp, prefill_rows, prefill_waves) in [
+                (1usize, 0usize, false, 128usize, 1usize),
+                (1, 0, false, 4096, 1),
+                (2, 0, false, 4096, 1),
+                (2, 0, true, 4096, 1),
+                (1, 4, true, 4096, 1),
+                (2, 4, true, 4096, 1),
+                (1, 6, false, 4096, 2),
+                (1, 6, true, 2752, 3),
+                (2, 6, true, 2752, 3),
+                (1, 6, true, 2048, 4),
+                (2, 4, false, 2048, 4),
             ] {
                 let shape = Shape {
                     rtx,
@@ -643,6 +655,7 @@ mod weight_representation_tests {
                     vision: false,
                     graphs: false,
                     prefill_rows,
+                    prefill_waves,
                     decode_rows: engine::DECODE_ROWS,
                     separate_prefill_slot: true,
                     context_pin: Some(32_768),
@@ -665,7 +678,7 @@ mod weight_representation_tests {
                         let logits = if decode { engine::DECODE_ROWS } else { 1 };
                         let ws = admission::HostWorkspaceBytes::new(
                             &cfg, rows, decode, pages, pool_pages,
-                            if decode { 0 } else { 1 }, sparks > 0, mtp, false, logits, rtx == 1,
+                            if decode { 0 } else { prefill_waves }, sparks > 0, mtp, false, logits, rtx == 1,
                         )?;
                         let kind = if decode { "decode" } else { "prefill" };
                         tables.push((format!("qwen4/owner-{owner}/{kind}/staging"), ws.staging));
@@ -673,12 +686,15 @@ mod weight_representation_tests {
                     }
                 }
                 if mtp {
-                    let mtp_ws = admission::HostWorkspaceBytes::mtp(&cfg, prefill_rows, pages, pool_pages, 1)?;
+                    let span_rows = prefill_rows * prefill_waves;
+                    let mtp_ws = admission::HostWorkspaceBytes::mtp(
+                        &cfg, prefill_rows, pages, pool_pages, span_rows.div_ceil(prefill_rows),
+                    )?;
                     tables.push(("qwen4/owner-0/mtp-prefill/staging".into(), mtp_ws.staging));
                     tables.push(("qwen4/owner-0/mtp-prefill/pinned-logits".into(), mtp_ws.logits));
                 }
                 engine::validate_admitted_host(&host, &tables, 0, pool_pages as u64)
-                    .with_context(|| format!("rtx={rtx} sparks={sparks} mtp={mtp} prefill={prefill_rows}"))?;
+                    .with_context(|| format!("rtx={rtx} sparks={sparks} mtp={mtp} prefill={prefill_waves}x{prefill_rows}"))?;
                 // Sanity-check FlashNext UploadInputs::bounds_with_decode_rows stays waves-gated.
                 let flash = UploadInputs { prefill_rows, waves: 1, spark: sparks > 0, mtp, ple_ids: false, packed_decode_tables: rtx == 1 };
                 assert!(flash.bounds_with_decode_rows(&cfg, engine::DECODE_ROWS)?.1.is_none());
@@ -872,24 +888,31 @@ mod weight_representation_tests {
         ))?;
         let cfg = Qwen4Config::from_moe_hf(&hf)?;
 
-        // Positive 1: 1-RTX local text-only, DirectMount
+        // Positive 1: 1-RTX local text-only, DirectMount (default 1 x 4096, plus 64 / 2048 / 2752)
         let local1 = args(&["--local-experts", "--prefill-rows", "4096"])?;
         let plan1 = validate_moe_startup_args(&local1, &cfg, false, MountMode::DirectMount)?;
-        assert_eq!((plan1.shape.rtx, plan1.shape.sparks, plan1.shape.prefill_rows, plan1.decode_rows), (1, 0, 4096, 64));
+        assert_eq!((plan1.shape.rtx, plan1.shape.sparks, plan1.shape.prefill_rows, plan1.shape.prefill_waves, plan1.decode_rows), (1, 0, 4096, 1, 64));
         assert!(!plan1.shape.vision && !plan1.shape.mtp && plan1.shape.mount_mode == MountMode::DirectMount);
         assert!(plan1.shape.separate_prefill_slot);
         let narrow = args(&["--local-experts", "--prefill-rows", "64"])?;
         let narrow_plan = validate_moe_startup_args(&narrow, &cfg, false, MountMode::DirectMount)?;
         assert_eq!(narrow_plan.shape.prefill_rows, narrow_plan.decode_rows);
+        assert_eq!(narrow_plan.shape.prefill_waves, 1);
         assert!(narrow_plan.shape.separate_prefill_slot, "equal rows still have two retained owners");
+        for unit in ["2048", "2752"] {
+            let local_u = args(&["--local-experts", "--prefill-rows", unit])?;
+            let plan_u = validate_moe_startup_args(&local_u, &cfg, false, MountMode::DirectMount)?;
+            assert_eq!((plan_u.shape.prefill_rows, plan_u.shape.prefill_waves), (unit.parse::<usize>()?, 1));
+        }
 
-        // Positive 2: 2-RTX + 4 Sparks + MTP + partial onboarding + 128 prefill, PushGroup
+        // Positive 2: 2-RTX + 4 Sparks + MTP + partial onboarding + 128 prefill (defaults to 3 waves), PushGroup
+        let peers4 = "10.0.0.1:9870,10.0.0.2:9870,10.0.0.3:9870,10.0.0.4:9870";
         let hybrid2 = args(&[
-            "--split-device", "1", "--peers", "10.0.0.1:9870,10.0.0.2:9870,10.0.0.3:9870,10.0.0.4:9870",
+            "--split-device", "1", "--peers", peers4,
             "--rtx-expert-layers", "10", "--mtp", "3", "--prefill-rows", "128",
         ])?;
         let plan2 = validate_moe_startup_args(&hybrid2, &cfg, false, MountMode::PushGroup)?;
-        assert_eq!((plan2.shape.rtx, plan2.shape.sparks, plan2.shape.onboard, plan2.shape.prefill_rows), (2, 4, Some(10), 128));
+        assert_eq!((plan2.shape.rtx, plan2.shape.sparks, plan2.shape.onboard, plan2.shape.prefill_rows, plan2.shape.prefill_waves), (2, 4, Some(10), 128, 3));
         assert!(plan2.mtp && plan2.shape.mtp && !plan2.shape.mtp_on_sparks);
         assert_eq!(plan2.shape.mount_mode, MountMode::PushGroup);
         assert_eq!(plan2.devices, vec![0, 1]);
@@ -901,7 +924,27 @@ mod weight_representation_tests {
         assert_eq!((dual_plan.shape.rtx, dual_plan.shape.sparks), (2, 0));
         assert!(!dual_plan.shape.shared_local());
 
-        // Negative: BF16-only core/head flags, host embedding, non-layer attention, 1-GPU layers, shared-only, partial layers, media, no experts
+        // Positive 4: Spark multi-wave default (3 x 2752) and explicit waves 1..=4 (4096 / 4096 / 2752 / 2048)
+        let spark_default = args(&["--peers", peers4])?;
+        let spark_default_plan = validate_moe_startup_args(&spark_default, &cfg, false, MountMode::PushGroup)?;
+        assert_eq!((spark_default_plan.shape.prefill_rows, spark_default_plan.shape.prefill_waves, spark_default_plan.prefill.span_rows), (2752, 3, 8256));
+        assert_eq!(spark_default.prefill_wave_rows_for(Qwen4Architecture::Moe), 2752);
+        for (waves_arg, expected_unit, expected_waves, expected_span) in [
+            ("1", 4096usize, 1usize, 4096u64),
+            ("2", 4096, 2, 8192),
+            ("3", 2752, 3, 8256),
+            ("4", 2048, 4, 8192),
+        ] {
+            let spark_w = args(&["--peers", peers4, "--prefill-waves", waves_arg])?;
+            let plan_w = validate_moe_startup_args(&spark_w, &cfg, false, MountMode::PushGroup)?;
+            assert_eq!(
+                (plan_w.shape.prefill_rows, plan_w.shape.prefill_waves, plan_w.prefill.span_rows),
+                (expected_unit, expected_waves, expected_span),
+            );
+        }
+
+        // Negative: BF16-only core/head flags, host embedding, non-layer attention, 1-GPU layers, shared-only, partial layers,
+        // unsupported prefill unit, local multi-wave, reserve-exceeding Spark waves, no experts
         for bad in [
             &["--local-experts", "--fp8-decode", "true"][..],
             &["--local-experts", "--mtp", "1", "--mtp-fp8-head", "true"][..],
@@ -911,7 +954,10 @@ mod weight_representation_tests {
             &["--split-device", "1", "--local-experts", "--attention-placement", "context"][..],
             &["--shared-only"][..],
             &["--local-experts", "--layers", "20"][..],
-            &["--local-experts", "--prefill-rows", "2048"][..],
+            &["--local-experts", "--prefill-rows", "512"][..],
+            &["--local-experts", "--prefill-waves", "2"][..],
+            &["--peers", peers4, "--prefill-rows", "512", "--prefill-waves", "2"][..],
+            &["--peers", peers4, "--prefill-rows", "4096", "--prefill-waves", "3"][..],
             &[][..], // neither --peers nor --local-experts
         ] {
             let parsed = args(bad)?;
@@ -920,6 +966,7 @@ mod weight_representation_tests {
                 "expected refusal for {bad:?}"
             );
         }
+        assert!(args(&["--peers", peers4, "--prefill-waves", "5"]).is_err());
         // Vision records wire `shape.vision = true` and `media_cache_bytes`, disabling
         // `shared_local` so `QwenMoe::admit()` strictly fails closed on
         // `Unqualified::BundledVisionTowerAndWorkspace` until device receipts qualify (#779).

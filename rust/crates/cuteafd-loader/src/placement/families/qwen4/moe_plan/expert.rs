@@ -11,13 +11,15 @@ use std::{
     path::Path,
 };
 
-/// Widened 32-program physical role receipts.
-pub(crate) const WIDENED_ROLE_PROGRAMS: usize = 32;
+/// Widened 52-program union physical role inventory (`1` + `{64,128,2048,2752,4096} x 10` + `8192`).
+pub(crate) const WIDENED_ROLE_PROGRAMS: usize = 52;
 
 pub(crate) const KIT_SCHEMA_V2: &str = "qwen4moe.program-kit.v2";
 pub(crate) const ROLE_RECEIPT_SCHEMA_V2: &str = "qwen4moe.union-role-receipt.v2";
 
-/// Exact 32 widened `(max_rows, units_per_expert, owned_units)` geometries required per SM role.
+/// Exact 52 widened `(max_rows, units_per_expert, owned_units)` geometries required per SM role:
+/// 1 single-row full-unit geometry + 5 capacities (64, 128, 2048, 2752, 4096) x 10 world-1..8 slices
+/// + 1 8192-row tp6 tail geometry.
 pub(crate) const WIDENED_GEOMETRIES: [(usize, usize, usize); WIDENED_ROLE_PROGRAMS] = [
     (1, 4, 1024),
     (64, 1, 128),
@@ -40,6 +42,26 @@ pub(crate) const WIDENED_GEOMETRIES: [(usize, usize, usize); WIDENED_ROLE_PROGRA
     (128, 1, 256),
     (128, 2, 512),
     (128, 4, 1024),
+    (2048, 1, 128),
+    (2048, 1, 146),
+    (2048, 1, 147),
+    (2048, 1, 170),
+    (2048, 1, 171),
+    (2048, 1, 204),
+    (2048, 1, 205),
+    (2048, 1, 256),
+    (2048, 2, 512),
+    (2048, 4, 1024),
+    (2752, 1, 128),
+    (2752, 1, 146),
+    (2752, 1, 147),
+    (2752, 1, 170),
+    (2752, 1, 171),
+    (2752, 1, 204),
+    (2752, 1, 205),
+    (2752, 1, 256),
+    (2752, 2, 512),
+    (2752, 4, 1024),
     (4096, 1, 128),
     (4096, 1, 146),
     (4096, 1, 147),
@@ -145,7 +167,10 @@ fn parse_union_role_receipt(
     }
 
     let rows = doc["programs"].as_array().context("role receipt programs array")?;
-    ensure!(rows.len() == WIDENED_ROLE_PROGRAMS, "{expected_role}: expected 32 widened routed programs");
+    ensure!(
+        rows.len() == WIDENED_ROLE_PROGRAMS,
+        "{expected_role}: expected {WIDENED_ROLE_PROGRAMS} widened routed programs"
+    );
     let expected_geoms: BTreeSet<(usize, usize, usize)> = WIDENED_GEOMETRIES.into_iter().collect();
     let mut seen_geoms = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
@@ -209,11 +234,14 @@ fn parse_union_role_receipt(
             declaration,
         });
     }
-    ensure!(seen_geoms == expected_geoms, "{expected_role}: incomplete widened 32-program geometry set");
+    ensure!(
+        seen_geoms == expected_geoms,
+        "{expected_role}: incomplete widened {WIDENED_ROLE_PROGRAMS}-program geometry set"
+    );
     if let Some(by_name) = manifest_routed {
         ensure!(
             by_name.len() == WIDENED_ROLE_PROGRAMS,
-            "{expected_role}: sibling PROGRAMS.json carries {} routed qwen4moe entries, expected 32",
+            "{expected_role}: sibling PROGRAMS.json carries {} routed qwen4moe entries, expected {WIDENED_ROLE_PROGRAMS}",
             by_name.len()
         );
     }
@@ -370,5 +398,18 @@ impl ExpertPrograms {
 
         let offline = OfflinePrograms::from_union_records(records)?;
         Ok(Self { offline, coordinator, spark: spark_identity })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widened_geometries_cover_52_multiwave_program_inventory() {
+        assert_eq!(WIDENED_ROLE_PROGRAMS, 52);
+        for rows in [64usize, 128, 2048, 2752, 4096] {
+            assert_eq!(WIDENED_GEOMETRIES.iter().filter(|&&(r, _, _)| r == rows).count(), 10);
+        }
     }
 }

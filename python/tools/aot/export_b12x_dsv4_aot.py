@@ -2553,6 +2553,9 @@ VALID_GEOMETRIES = frozenset((
 ))
 
 
+QWEN4MOE_ROUTED_CAPACITIES = (64, 128, 2048, 2752, 4096)
+
+
 def qwen4moe_work(geometries, capability):
     """Existing native Qwen4 MoE factories, with distinct static compile labels.
 
@@ -2572,7 +2575,7 @@ def qwen4moe_work(geometries, capability):
             items.append(("qwen4moe", suffix, suffix, {"max_rows": capacity},
                           functools.partial(compile_qwen4moe_core, name)))
     if "qwen4moe_fp8" in geometries:
-        for spec in program_inventory():
+        for spec in program_inventory(capacities=QWEN4MOE_ROUTED_CAPACITIES):
             params = {key: spec[key] for key in ("max_rows", "units_per_expert", "owned_units")}
             rows, units, owned = params.values()
             suffix = f"fp8_r{rows}_u{units}_n{owned}"

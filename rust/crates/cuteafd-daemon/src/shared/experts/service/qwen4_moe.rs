@@ -15,38 +15,27 @@ use cuteafd_transport::{ExpertProtocolV2DeviceResponseRef, ExpertProtocolV2Respo
     EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN};
 
 /// Rows one linked Qwen4 MoE program launch accepts at most.
-pub(super) const LAUNCH_ROWS: usize = 4096;
+pub(super) const LAUNCH_ROWS: usize = cuteafd_loader::serving_capacity::spark_waves::QWEN4_MOE_LAUNCH_ROWS as usize;
 /// Byte width of one BF16 H2048 hidden row on the Spark exchange.
 pub(super) const ROW_BYTES: usize = 2048 * 2;
 
-/// Maximum units one staged Qwen4 MoE prefill wave merges: singleton copy-stream
-/// staging when `buffered_units == 1`, `#844` merged waves when `buffered_units > 1`.
+/// Maximum units one staged Qwen4 MoE prefill wave merges: `#844` merged waves
+/// when `buffered_units > 1` and the merged segment fits in the bound program
+/// capacity; otherwise per-slot copy-stream staging across all `buffered_units`.
 pub(super) fn wave_max_units(extent: cuteafd_core::OwnerExtent) -> u32 {
-    match extent.owner {
-        cuteafd_core::ExecutionOwner::Prefill if extent.buffered_units > 1 => {
-            cuteafd_core::spark_executions::MAX_MERGED_UNITS
-        }
-        _ => 1,
-    }
+    cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_wave_max_units(extent)
 }
 
 /// Shared BF16 wave staging layout for one Qwen4 MoE Spark execution owner.
 pub(super) fn wave_layout(extent: cuteafd_core::OwnerExtent)
     -> Result<cuteafd_core::spark_executions::WaveStagingLayout> {
-    cuteafd_loader::serving_capacity::spark_waves::staging_bf16(
-        extent,
-        cuteafd_core::ExpertGeometry::QWEN4_MOE,
-        wave_max_units(extent),
-    )
+    cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_wave_layout(extent)
 }
 
-/// Contiguous device gather/scatter planes for merged multi-unit waves (`#844`).
+/// Contiguous device gather/scatter planes for merged multi-unit waves (`#844`),
+/// allocated only when a merged wave fits inside the bound program launch capacity.
 pub(super) fn merged_io_bytes(extent: cuteafd_core::OwnerExtent) -> Result<usize> {
-    let Some(rows) = extent.segment_rows() else { return Ok(0); };
-    usize::try_from(rows)?
-        .checked_mul(ROW_BYTES)
-        .and_then(|plane| plane.checked_mul(2))
-        .context("Qwen4 MoE merged wave I/O overflow")
+    Ok(usize::try_from(cuteafd_loader::serving_capacity::spark_waves::qwen4_moe_merged_io_bytes(extent)?)?)
 }
 
 /// The program capacity every owner of this worker binds: one static capacity, so no live
@@ -397,7 +386,7 @@ impl<'w, 'a> Worker<'w, 'a> {
             1,
             wave_max_units(extent),
         )?;
-        if extent.segment_rows().is_some() {
+        if wave_max_units(extent) > 1 {
             let bytes = usize::try_from(layout.rows)?
                 .checked_mul(ROW_BYTES)
                 .context("Qwen4 MoE merged wave plane overflow")?;
@@ -761,6 +750,27 @@ mod tests {
             (l2.plane_bytes + l2.table_bytes) as usize + 2 * 4096 * ROW_BYTES
         );
         assert_eq!(full_pin2 - base_pin2, l2.pinned_per_unit as usize);
+
+        // Native 4x2048, 3x2752, and 2x4096 extents stage all buffered waves on copy_stream
+        // without over-launching past the bound program capacity.
+        for (unit, waves) in [(2048u32, 4u8), (2752, 3), (4096, 2)] {
+            let native = OwnerExtent {
+                owner: ExecutionOwner::Prefill,
+                capacity: unit,
+                compiled: unit,
+                staging_rows: unit,
+                buffered_units: waves,
+            };
+            assert_eq!(wave_max_units(native), 1);
+            assert_eq!(merged_io_bytes(native)?, 0);
+            let layout = wave_layout(native)?;
+            assert_eq!(layout.rows, unit);
+            assert_eq!(layout.plane_bytes, u64::from(waves) * u64::from(unit) * ROW_BYTES as u64);
+            let (_, base_io, base_pin) = owner_bytes(unit as usize, unit as usize, 1 << 20, unit as usize)?;
+            let (_, full_io, full_pin) = owner_bytes_for_extent(unit as usize, unit as usize, native, 1 << 20, unit as usize)?;
+            assert_eq!(full_io - base_io, (layout.plane_bytes + layout.table_bytes) as usize);
+            assert_eq!(full_pin - base_pin, layout.pinned_per_unit as usize);
+        }
         Ok(())
     }
 

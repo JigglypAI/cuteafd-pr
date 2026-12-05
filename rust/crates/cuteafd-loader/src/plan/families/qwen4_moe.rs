@@ -19,7 +19,19 @@ pub struct Qwen4Moe;
 pub static QWEN4_MOE: Qwen4Moe = Qwen4Moe;
 
 /// Prefill and decode capacities of the qwen4moe core and routed programs.
-const CAPACITIES: [u32; 3] = [64, 128, 4096];
+pub const CAPACITIES: [u32; 5] = [64, 128, 2048, 2752, 4096];
+
+/// Prefill wave limits for Qwen4 MoE: up to 4 waves with Spark experts
+/// (`3 x 2752` default, plus `1 x 4096`, `2 x 4096`, `4 x 2048`), capped to 1
+/// wave when running all-local on RTX.
+pub fn prefill_limits(local: bool) -> crate::serving_capacity::prefill_waves::PrefillLimits {
+    crate::serving_capacity::prefill_waves::PrefillLimits {
+        max_unit_rows: 4096,
+        max_waves: if local { 1 } else { crate::serving_capacity::prefill_waves::MAX_WAVES },
+        capacities: &CAPACITIES,
+        ..Default::default()
+    }
+}
 
 impl Family for Qwen4Moe {
     fn whole_expert_combine(&self) -> crate::plan::family::WholeExpertCombine {
@@ -42,13 +54,7 @@ impl Family for Qwen4Moe {
         Some(crate::plan::spark_executions::SparkDecode { rows: 64 })
     }
     fn prefill_limits(&self) -> crate::serving_capacity::prefill_waves::PrefillLimits {
-        // One unit per step: the recipe's host uploads and PLE ring hold a single wave.
-        crate::serving_capacity::prefill_waves::PrefillLimits {
-            max_unit_rows: 4096,
-            max_waves: 1,
-            capacities: &CAPACITIES,
-            ..Default::default()
-        }
+        prefill_limits(false)
     }
     fn id(&self) -> &'static str {
         "qwen4_moe"

@@ -2140,7 +2140,7 @@ def size_bytes(text):
 spark_capacity = size_bytes(value("--spark-memory-cap")) if value("--spark-memory-cap") else (
     report.get("spark_budget_bytes", 108 << 30) if family in {"kimi_k3", "step5"} else 108 << 30)
 placement_ready = report.get("placement_supported", True) and report.get("fits", True)
-shared = family in {"step5", "kimi_k3", "glm5", "glm5_flash", "deepseek_v4", "qwen4", "mistral_large4"}
+shared = family in {"step5", "kimi_k3", "glm5", "glm5_flash", "deepseek_v4", "qwen4", "qwen4_moe", "mistral_large4"}
 # The planner's fixed depth (prefill_waves::depth): three units with Sparks.
 waves = int(value("--prefill-waves", "0")) or (1 if not (shared or family in {"ernie55_flash", "ergo"}) or ranks == 0 else 3)
 if family == "mimo_v2":
@@ -8867,8 +8867,8 @@ def test_qwen4_moe_dispatch_topologies_and_zero_onboard_sparks(
     assert _kv_flag(serve, "--gqa-kv-cache") == "fp8"
     assert _kv_flag(serve, "--pool-tokens") == "0"
     assert _kv_flag(serve, "--decode-graphs") == "true"
-    assert _kv_flag(serve, "--prefill-rows") == "4096"
-    assert _kv_flag(serve, "--prefill-waves") == "1"
+    assert _kv_flag(serve, "--prefill-rows") == ("2752" if sparks > 0 else "4096")
+    assert _kv_flag(serve, "--prefill-waves") == ("3" if sparks > 0 else "1")
     assert "--mtp" not in serve
     assert ("--local-experts" in serve) == expect_local
     assert ("--split-device 1" in serve) == expect_split

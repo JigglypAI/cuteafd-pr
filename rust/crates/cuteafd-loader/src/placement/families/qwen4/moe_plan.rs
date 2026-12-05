@@ -44,9 +44,15 @@ use crate::{
     serving_capacity::{
         peer_wait_diagnostics,
         prefill_return_bytes_with_format,
-        qwen_graphs::{qwen_cache_geometry_placed_rows, qwen_workspace_bytes, qwen_workspace_requests, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS},
+        prefill_waves::{prefill_shape, PrefillOverrides},
+        qwen_graphs::{
+            qwen_cache_geometry_placed_rows, qwen_unit_workspace_bytes, qwen_workspace_bytes,
+            qwen_workspace_requests, QWEN_UNIT_PAGES, QWEN_UNIT_ROWS,
+        },
         spark_host_transport,
+        spark_waves,
         OwnerTp2Rows,
+        PrefillShape as UnitPrefillShape,
     },
 };
 use anyhow::{ensure, Context as _, Result};
@@ -87,6 +93,10 @@ fn default_decode_rows() -> usize {
     DECODE_ROWS
 }
 
+pub(super) fn default_prefill_waves() -> usize {
+    1
+}
+
 fn default_kv_format() -> GqaRowServingLayout {
     GqaRowServingLayout::Fp8
 }
@@ -104,6 +114,9 @@ pub struct Shape {
     pub vision: bool,
     pub graphs: bool,
     pub prefill_rows: usize,
+    /// In-flight prefill waves (`1` locally, `1..=4` with Spark experts; `3 x 2752` default).
+    #[serde(default = "default_prefill_waves")]
+    pub prefill_waves: usize,
     /// Decode/verify slot row capacity (currently fixed at `DECODE_ROWS = 64`).
     #[serde(default = "default_decode_rows")]
     pub decode_rows: usize,
@@ -132,19 +145,24 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// Total live slot rows across all in-flight prefill waves (`prefill_rows * prefill_waves`).
+    pub fn prefill_span_rows(&self) -> usize {
+        self.prefill_rows * self.prefill_waves.max(1)
+    }
+
     /// First shared serving scope: all-local text-only FP8 experts, independently
     /// retained decode/prefill workspaces, no unqualified graph/draft/tower owner.
     /// Every advertised GQA KV layout is a user option here: the native exports
     /// carry `attn_post`/`sparse_gqa` per layout and the shared Qwen cache geometry
     /// prices each layout's records (`qwen_cache_geometry_placed_rows`).
     pub fn shared_local(&self) -> bool {
-        self.rtx == 1 && self.sparks == 0 && !self.mtp && !self.mtp_on_sparks
+        self.rtx == 1 && self.sparks == 0 && self.prefill_waves == 1 && !self.mtp && !self.mtp_on_sparks
             && !self.vision && !self.graphs && self.separate_prefill_slot
             && self.decode_rows == DECODE_ROWS
     }
 
     fn slots(&self) -> Vec<(&'static str, usize)> {
-        if self.prefill_rows == self.decode_rows && !self.separate_prefill_slot {
+        if self.prefill_rows == self.decode_rows && self.prefill_waves == 1 && !self.separate_prefill_slot {
             vec![("serial", self.decode_rows)]
         } else {
             vec![("decode", self.decode_rows), ("prefill", self.prefill_rows)]
@@ -588,36 +606,51 @@ pub(crate) fn router_topk_and_sampler_bytes(cfg: &Qwen4Config, rows: usize, deco
         + (4 << 20)
 }
 
-/// Every plane of one shared Qwen step workspace (`qwen_workspace_bytes`) other than the
+/// Every plane of one shared Qwen step workspace (`qwen_workspace_bytes` or
+/// `qwen_unit_workspace_bytes` for multi-wave / terminal-retaining prefill) other than the
 /// program scratch, index top-k scratch and the two page maps, which are separate owners:
 /// hyper-connection streams, residual and attention planes, router logits and routes,
-/// position tables, PLE gather rows, vocabulary logits and the sampler's device rows.
+/// position tables, per-slot PLE gather ring, retained MTP terminal streams, vocabulary
+/// logits and the sampler's device rows.
+#[allow(clippy::too_many_arguments)]
 fn step_planes(
     cfg: &Qwen4Config,
     rows: usize,
+    waves: usize,
     decode: bool,
+    terminal_rows: u64,
     mapped_ple_row_bytes: Option<u64>,
     general: u64,
     index: u64,
 ) -> u64 {
     let rows = rows as u64;
-    qwen_workspace_bytes(cfg, rows, decode, if decode { rows } else { 1 }, 0, mapped_ple_row_bytes, general, index)
+    let total = if !decode && (waves > 1 || terminal_rows > 0) {
+        let shape = UnitPrefillShape { unit_rows: rows, waves: waves as u64 };
+        qwen_unit_workspace_bytes(cfg, shape, terminal_rows, 1, mapped_ple_row_bytes, general, index)
+    } else {
+        qwen_workspace_bytes(cfg, rows, decode, if decode { rows } else { 1 }, 0, mapped_ple_row_bytes, general, index)
+    };
+    total
         - general.max(STEP_BUFFER_MINIMUM)
         - index.max(STEP_BUFFER_MINIMUM)
         - 2 * STEP_BUFFER_MINIMUM
 }
 
-/// Activation, hyper-connection, attention, position, and PLE gather planes inside
-/// `step_planes`, strictly disjoint from `router_topk_and_sampler_bytes`.
+/// Activation, hyper-connection, attention, position, per-slot PLE gather ring, and
+/// retained MTP terminal planes inside `step_planes`, strictly disjoint from
+/// `router_topk_and_sampler_bytes`.
+#[allow(clippy::too_many_arguments)]
 fn activation_and_auxiliary_planes(
     cfg: &Qwen4Config,
     rows: usize,
+    waves: usize,
     decode: bool,
+    terminal_rows: u64,
     mapped_ple_row_bytes: Option<u64>,
     general: u64,
     index: u64,
 ) -> u64 {
-    step_planes(cfg, rows, decode, mapped_ple_row_bytes, general, index)
+    step_planes(cfg, rows, waves, decode, terminal_rows, mapped_ple_row_bytes, general, index)
         - router_topk_and_sampler_bytes(cfg, rows, decode)
 }
 
@@ -713,16 +746,18 @@ pub fn host_owners(
     let vocab = cfg.vocab_size as u64;
     let mapped = cfg.ple_layers.first().is_some_and(|&layer| layer < cfg.layers);
     ensure!(mapped, "Qwen4 MoE requires its checkpoint PLE table");
+    let waves = s.prefill_waves.max(1);
+    let span_rows = (s.prefill_rows * waves) as u64;
     let ple = PleHost::new_with_decode_rows(
         cfg,
         s.prefill_rows as u64,
-        1,
+        waves as u64,
         (cfg.ple_dim / cfg.ple_rows()) as u64,
         s.decode_rows,
     )?;
     let uploads = UploadInputs {
         prefill_rows: s.prefill_rows,
-        waves: 1,
+        waves,
         spark: remote,
         mtp: s.mtp && cfg.mtp_layers > 0,
         ple_ids: false,
@@ -741,8 +776,20 @@ pub fn host_owners(
         )?
     };
     let spark = if remote {
-        let rows = s.prefill_rows.max(s.decode_rows) as u64;
-        spark_host_transport(cuteafd_core::ExpertGeometry::QWEN4_MOE, 1, s.sparks, false, true, true, rows, rows, 1, None)?
+        let unit_rows = s.prefill_rows.max(s.decode_rows) as u64;
+        let intake_rows = if waves == 1 { unit_rows } else { span_rows.max(s.decode_rows as u64) };
+        spark_host_transport(
+            cuteafd_core::ExpertGeometry::QWEN4_MOE,
+            1,
+            s.sparks,
+            false,
+            true,
+            true,
+            unit_rows,
+            intake_rows,
+            waves as u64,
+            None,
+        )?
     } else {
         [0; 3]
     };
@@ -758,7 +805,7 @@ pub fn host_owners(
         mtp_upload,
         pinned_logits: pinned_logits_bytes_rows(s.rtx, vocab, s.decode_rows)?,
         mtp_pinned_logits: mtp_pinned_logits_bytes(true, uploads.mtp, vocab)?,
-        scoring_logits: scoring_logits_bytes_rows(s.prefill_rows as u64, vocab, s.decode_rows)?,
+        scoring_logits: scoring_logits_bytes_rows(span_rows, vocab, s.decode_rows)?,
         prefix_quota,
         prefix_chunk,
         loaded_media_cache,
@@ -883,10 +930,23 @@ impl<'a> QwenMoe<'a> {
                 && s.sparks <= 8
                 && s.sequences > 0
                 && (!s.mtp_on_sparks || s.mtp && s.sparks > 0)
-                && matches!(s.prefill_rows, 64 | 128 | 4096)
+                && crate::plan::families::qwen4_moe::CAPACITIES
+                    .contains(&(u32::try_from(s.prefill_rows).unwrap_or(0)))
+                && (1..=4).contains(&s.prefill_waves)
+                && (s.prefill_waves == 1 || s.sparks > 0)
                 && s.decode_rows == DECODE_ROWS,
             "unsupported Qwen4 MoE study shape"
         );
+        prefill_shape(
+            s.sparks,
+            crate::plan::families::qwen4_moe::prefill_limits(s.sparks == 0),
+            PrefillOverrides {
+                unit_rows: Some(s.prefill_rows as u64),
+                waves: Some(s.prefill_waves as u64),
+                ..Default::default()
+            },
+        )
+        .context("unsupported Qwen4 MoE prefill wave shape")?;
         cuteafd_core::require_p3d_row_serving("qwen4_moe", s.kv_format, None)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let cfg = &model.model.geometry;
@@ -1109,7 +1169,10 @@ impl<'a> QwenMoe<'a> {
                     destination: (0..s.rtx as u8).collect(),
                     counts: self.counts.clone(),
                 },
-                Variable::Prefill(vec![PrefillShape { rows: s.prefill_rows as u64, waves: 1 }]),
+                Variable::Prefill(vec![PrefillShape {
+                    rows: s.prefill_rows as u64,
+                    waves: s.prefill_waves as u64,
+                }]),
                 Variable::Lanes(vec![1]),
             ],
             requires: vec![],
@@ -1436,7 +1499,7 @@ impl<'a> QwenMoe<'a> {
             // Coordinator RTX 0 Spark intake return planes when remote Spark routing is active.
             if remote {
                 let intake = prefill_return_bytes_with_format(
-                    1,
+                    s.prefill_waves as u64,
                     tp2_rows,
                     s.sparks as u64,
                     cfg.hidden as u64,
@@ -1533,15 +1596,47 @@ impl<'a> QwenMoe<'a> {
                         )?,
                         Err(e) => return Err(e.into()),
                     }
-                    // Spark worker device I/O planes and route staging (`service/qwen4_moe.rs::owner_bytes`).
+                    // Spark worker device I/O planes, BF16 wave staging, and per-unit route
+                    // staging (`service/qwen4_moe.rs::owner_bytes_for_extent`).
                     if rank.remote {
-                        let (io_hidden, io_output, io_routes, route_staging) = spark_slot_io_bytes(cfg, rows)?;
+                        let (io_hidden, io_output, io_routes, base_route_staging) = spark_slot_io_bytes(cfg, rows)?;
+                        let buffered_units = if plan_slot.label == "decode" {
+                            1u8
+                        } else {
+                            u8::try_from(s.prefill_waves)?
+                        };
+                        let extent = cuteafd_core::OwnerExtent {
+                            owner: if plan_slot.label == "decode" {
+                                cuteafd_core::ExecutionOwner::Decode(0)
+                            } else {
+                                cuteafd_core::ExecutionOwner::Prefill
+                            },
+                            capacity: u32::try_from(rows)?,
+                            compiled: u32::try_from(rows)?,
+                            staging_rows: u32::try_from(rows)?,
+                            buffered_units,
+                        };
+                        let wave = spark_waves::qwen4_moe_wave_layout(extent)?;
+                        let wave_staging_io = wave
+                            .plane_bytes
+                            .checked_add(wave.table_bytes)
+                            .context("Spark worker wave staging I/O overflow")?;
+                        let merged_io = spark_waves::qwen4_moe_merged_io_bytes(extent)?;
+                        let route_staging = base_route_staging
+                            .checked_add(wave.pinned_per_unit)
+                            .and_then(|per_unit| per_unit.checked_mul(u64::from(buffered_units)))
+                            .context("Spark worker route staging overflow")?;
                         for (suffix, group, cat, bytes) in [
                             ("io-hidden", "Spark worker input plane", Category::Transport, io_hidden),
                             ("io-output", "Spark worker output plane", Category::Transport, io_output),
                             ("io-routes", "Spark worker route planes", Category::Transport, io_routes),
+                            ("io-wave-staging", "Spark worker wave staging", Category::Transport, wave_staging_io),
+                            ("io-merged", "Spark worker merged wave planes", Category::Transport, merged_io),
                             ("route-staging", "Spark worker route staging", Category::Staging, route_staging),
                         ] {
+                            if bytes == 0 {
+                                continue;
+                            }
                             add_grouped(
                                 &mut c,
                                 format!("qwen4moe.{slot_id}.{suffix}"),
@@ -2140,8 +2235,23 @@ impl Model {
                     s.kv_format,
                     !decode,
                 )?;
+                let waves = if decode { 1 } else { s.prefill_waves };
+                let terminal_rows = if !decode && s.mtp && rank == 0 && s.separate_prefill_slot {
+                    s.prefill_span_rows() as u64
+                } else {
+                    0
+                };
                 let router_sampler = router_topk_and_sampler_bytes(cfg, rows, decode);
-                let act_aux = activation_and_auxiliary_planes(cfg, rows, decode, mapped, general, index);
+                let act_aux = activation_and_auxiliary_planes(
+                    cfg,
+                    rows,
+                    waves,
+                    decode,
+                    terminal_rows,
+                    mapped,
+                    general,
+                    index,
+                );
                 // The step allocator backs even an unused scratch with its minimum buffer.
                 for (name, bytes) in [
                     ("program-scratch", general.max(STEP_BUFFER_MINIMUM)),
@@ -2183,10 +2293,29 @@ impl Model {
                     c.components.push(tail);
                 }
             }
-            // Separate MTP prefill step workspace on rank 0 when `separate_prefill_slot` is active.
+            // Separate MTP prefill step workspace on rank 0 when `separate_prefill_slot` is active
+            // (`engine.rs::prepare_prefill_units` allocates `self.workspace(unit_rows, false, 1)`).
             if s.mtp && rank == 0 && s.separate_prefill_slot {
-                let (general_64, index_64) = core.workspace(s.decode_rows, true, false, false, true, true, s.kv_format, false)?;
-                let mtp_step = qwen_workspace_bytes(cfg, 1, false, 1, 0, None, general_64, index_64);
+                let (general_mtp, index_mtp) = core.workspace(
+                    s.prefill_rows,
+                    has(Qwen4Attention::Full) || s.mtp,
+                    has(Qwen4Attention::Gdn),
+                    ple,
+                    true,
+                    true,
+                    s.kv_format,
+                    true,
+                )?;
+                let mtp_step = qwen_workspace_bytes(
+                    cfg,
+                    s.prefill_rows as u64,
+                    false,
+                    1,
+                    0,
+                    mapped,
+                    general_mtp,
+                    index_mtp,
+                );
                 add_grouped(
                     c,
                     "qwen4moe.rtx0.mtp.prefill-step-workspace".into(),
@@ -2223,6 +2352,7 @@ mod tests {
             vision: true,
             graphs: true,
             prefill_rows: 64,
+            prefill_waves: 1,
             decode_rows: DECODE_ROWS,
             separate_prefill_slot: false,
             context_pin: None,
@@ -2437,6 +2567,12 @@ mod tests {
                 (128, 1) => 5_141_712,
                 (128, 2) => 5_801_168,
                 (128, 4) => 7_120_080,
+                (2048, 1) => 82_206_672,
+                (2048, 2) => 92_757_968,
+                (2048, 4) => 113_860_560,
+                (2752, 1) => 110_463_824,
+                (2752, 2) => 124_642_128,
+                (2752, 4) => 152_998_736,
                 (4096, 1) => 164_409_296,
                 (4096, 2) => 185_511_888,
                 (4096, 4) => 227_717_072,
@@ -2551,7 +2687,7 @@ mod tests {
             "library_sha256": coord_lib_sha,
             "sparkinfer_revision": rev,
             "sparkinfer_source_tree_sha256": tree,
-            "expected_routed_programs": 32,
+            "expected_routed_programs": expert::WIDENED_ROLE_PROGRAMS,
             "programs": coord_bindings,
         }))?;
         fs::write(kit_dir.join("roles/coordinator/role-receipt.json"), &coord_receipt_bytes)?;
@@ -2580,7 +2716,7 @@ mod tests {
                 "elf_machine": 62,
                 "manifest_sha256": manifest_sha,
                 "library_sha256": coord_lib_sha,
-                "program_count": 32,
+                "program_count": expert::WIDENED_ROLE_PROGRAMS,
             }
         });
         if attach_spark {
@@ -2601,7 +2737,7 @@ mod tests {
                 "library_sha256": spark_lib_sha,
                 "sparkinfer_revision": rev,
                 "sparkinfer_source_tree_sha256": tree,
-                "expected_routed_programs": 32,
+                "expected_routed_programs": expert::WIDENED_ROLE_PROGRAMS,
                 "programs": spark_bindings,
             }))?;
             fs::write(kit_dir.join("roles/spark/role-receipt.json"), &spark_receipt_bytes)?;
@@ -2614,7 +2750,7 @@ mod tests {
                 "elf_machine": 183,
                 "manifest_sha256": spark_manifest_sha,
                 "library_sha256": spark_lib_sha,
-                "program_count": 32,
+                "program_count": expert::WIDENED_ROLE_PROGRAMS,
             });
         }
         let kit_doc = json!({
@@ -2771,6 +2907,7 @@ mod tests {
                         rtx: s.rtx,
                         sparks: s.sparks,
                         prefill_rows: s.prefill_rows,
+                        prefill_waves: s.prefill_waves,
                         decode_rows: s.decode_rows,
                         mtp: s.mtp,
                         kv_format: s.kv_format,
@@ -2789,6 +2926,7 @@ mod tests {
                         rtx: s.rtx,
                         sparks: s.sparks,
                         prefill_rows: s.prefill_rows,
+                        prefill_waves: s.prefill_waves,
                         decode_rows: s.decode_rows,
                         measured_bytes: 256,
                         manifest_sha256: coord.manifest_sha256.clone(),
@@ -2801,6 +2939,7 @@ mod tests {
             rtx: s.rtx,
             sparks: s.sparks,
             prefill_rows: s.prefill_rows,
+            prefill_waves: s.prefill_waves,
             decode_rows: s.decode_rows,
             separate_prefill_slot: s.separate_prefill_slot,
             mtp: s.mtp,
@@ -2846,6 +2985,7 @@ mod tests {
                         rtx: s.rtx,
                         sparks: s.sparks,
                         prefill_rows: s.prefill_rows,
+                        prefill_waves: s.prefill_waves,
                         decode_rows: s.decode_rows,
                         measured_bytes: 256,
                         manifest_sha256: spark.manifest_sha256.clone(),
@@ -2859,6 +2999,7 @@ mod tests {
                             rtx: s.rtx,
                             sparks: s.sparks,
                             prefill_rows: s.prefill_rows,
+                            prefill_waves: s.prefill_waves,
                             decode_rows: s.decode_rows,
                             mtp: s.mtp,
                             kv_format: s.kv_format,
@@ -2939,11 +3080,11 @@ mod tests {
             "../../../../tests/fixtures/qwen4_moe_text_config.json"
         ))?)?;
         let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
-        for (rows, decode) in [(64, true), (128, true), (64, false), (128, false), (4096, false)] {
+        for (rows, decode) in [(64, true), (128, true), (64, false), (128, false), (2048, false), (2752, false), (4096, false)] {
             for (general, index) in [(0, 0), (1 << 20, 0), (3 << 20, 5 << 20)] {
                 let router_sampler = router_topk_and_sampler_bytes(&cfg, rows, decode);
-                let act_aux = activation_and_auxiliary_planes(&cfg, rows, decode, mapped, general, index);
-                let planes = step_planes(&cfg, rows, decode, mapped, general, index);
+                let act_aux = activation_and_auxiliary_planes(&cfg, rows, 1, decode, 0, mapped, general, index);
+                let planes = step_planes(&cfg, rows, 1, decode, 0, mapped, general, index);
                 assert_eq!(router_sampler + act_aux, planes);
                 let logits = if decode { rows as u64 } else { 1 };
                 assert_eq!(
@@ -3174,6 +3315,7 @@ mod tests {
                 vision: false,
                 graphs: false,
                 prefill_rows,
+                prefill_waves: 1,
                 decode_rows: DECODE_ROWS,
                 separate_prefill_slot: true,
                 context_pin: Some(32_768),
@@ -3259,7 +3401,7 @@ mod tests {
         let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
         let s = Shape {
             rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
-            vision: false, graphs: false, prefill_rows: 128, decode_rows: DECODE_ROWS,
+            vision: false, graphs: false, prefill_rows: 128, prefill_waves: 1, decode_rows: DECODE_ROWS,
             separate_prefill_slot: true, context_pin: Some(32768), sequences: 1,
             retained_marks: 1, pool_pin: Some(32768), resident_weight_limit: None,
             host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
@@ -3379,7 +3521,7 @@ mod tests {
             for pool_pin in [Some(32_768), None] {
                 let s = Shape {
                     rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
-                    vision: false, graphs: false, prefill_rows: 128, decode_rows: DECODE_ROWS,
+                    vision: false, graphs: false, prefill_rows: 128, prefill_waves: 1, decode_rows: DECODE_ROWS,
                     separate_prefill_slot: true, context_pin: Some(32_768), sequences: 1,
                     retained_marks: 1, pool_pin, resident_weight_limit: None,
                     host_cache_bytes: Some(0), mount_mode: MountMode::PushGroup,
@@ -3432,7 +3574,7 @@ mod tests {
             // 1. 1-RTX all-local, minimal text-only, DirectMount
             Shape {
                 rtx: 1, sparks: 0, onboard: Some(40), mtp: false, mtp_on_sparks: false,
-                vision: false, graphs: false, prefill_rows: 64, decode_rows: DECODE_ROWS,
+                vision: false, graphs: false, prefill_rows: 64, prefill_waves: 1, decode_rows: DECODE_ROWS,
                 separate_prefill_slot: false,
                 context_pin: Some(32_768), sequences: 4, retained_marks: 4, pool_pin: None,
                 resident_weight_limit: None, host_cache_bytes: Some(0),
@@ -3442,7 +3584,7 @@ mod tests {
             // 2. 2-RTX all-local + MTP + graphs + separate prefill slot, PushGroup
             Shape {
                 rtx: 2, sparks: 0, onboard: Some(40), mtp: true, mtp_on_sparks: false,
-                vision: false, graphs: true, prefill_rows: 4096, decode_rows: DECODE_ROWS,
+                vision: false, graphs: true, prefill_rows: 4096, prefill_waves: 1, decode_rows: DECODE_ROWS,
                 separate_prefill_slot: true,
                 context_pin: Some(32_768), sequences: 8, retained_marks: 8, pool_pin: None,
                 resident_weight_limit: None, host_cache_bytes: None,
@@ -3452,7 +3594,7 @@ mod tests {
             // 3. 1-RTX + 5 Sparks (TP5/4096) + MTP + vision 2048 + graphs, DirectMount
             Shape {
                 rtx: 1, sparks: 5, onboard: Some(0), mtp: true, mtp_on_sparks: false,
-                vision: true, graphs: true, prefill_rows: 4096, decode_rows: DECODE_ROWS,
+                vision: true, graphs: true, prefill_rows: 4096, prefill_waves: 1, decode_rows: DECODE_ROWS,
                 separate_prefill_slot: false,
                 context_pin: Some(32_768), sequences: 8, retained_marks: 4, pool_pin: None,
                 resident_weight_limit: None, host_cache_bytes: None,
@@ -3462,7 +3604,7 @@ mod tests {
             // 4. 2-RTX + 4 Sparks + partial onboard (10 layers) + TP2 MTP + graphs
             Shape {
                 rtx: 2, sparks: 4, onboard: Some(10), mtp: true, mtp_on_sparks: false,
-                vision: false, graphs: true, prefill_rows: 128, decode_rows: DECODE_ROWS,
+                vision: false, graphs: true, prefill_rows: 128, prefill_waves: 1, decode_rows: DECODE_ROWS,
                 separate_prefill_slot: false,
                 context_pin: Some(32_768), sequences: 8, retained_marks: 4, pool_pin: None,
                 resident_weight_limit: None, host_cache_bytes: None,
@@ -3676,6 +3818,7 @@ mod tests {
                 vision: false,
                 graphs: true,
                 prefill_rows: 64,
+                prefill_waves: 1,
                 decode_rows: DECODE_ROWS,
                 separate_prefill_slot: false,
                 context_pin: Some(32_768),
@@ -3796,6 +3939,7 @@ mod tests {
             vision: false,
             graphs: true,
             prefill_rows: 128,
+            prefill_waves: 1,
             decode_rows: DECODE_ROWS,
             separate_prefill_slot: false,
             context_pin: Some(32_768),
@@ -4272,6 +4416,7 @@ mod tests {
             vision: true,
             graphs: true,
             prefill_rows: 4096,
+            prefill_waves: 1,
             decode_rows: DECODE_ROWS,
             separate_prefill_slot: false,
             context_pin: Some(32_768),
@@ -4430,6 +4575,155 @@ mod tests {
             min_reserved - 1,
         )
         .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn multiwave_admission_charges_per_wave_host_ple_ring_intake_and_spark_staging_and_binds_receipts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
+        let kit = ProgramKit::beside(&manifest).unwrap();
+        let (expert, core) = kit.open_with_native_lib(true, Some(&lib))?;
+        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+        let cfg = model.geometry();
+        let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
+
+        // Local-only refuses waves > 1; reserve-exceeding 3 x 4096 also fails closed.
+        for bad in [
+            Shape { rtx: 1, sparks: 0, onboard: Some(40), prefill_rows: 2048, prefill_waves: 2, ..shape() },
+            Shape { rtx: 1, sparks: 6, onboard: Some(0), prefill_rows: 4096, prefill_waves: 3, ..shape() },
+            Shape { rtx: 1, sparks: 6, onboard: Some(0), prefill_rows: 512, prefill_waves: 2, ..shape() },
+        ] {
+            assert!(QwenMoe::new(&model, &bad, sampled_budgets(&bad), &expert, &core).is_err(), "{bad:?}");
+        }
+
+        // shared_local refuses waves > 1.
+        let multi_local = Shape {
+            rtx: 1, sparks: 0, onboard: Some(40), mtp: false, vision: false, graphs: false,
+            separate_prefill_slot: true, prefill_rows: 2048, prefill_waves: 2, ..shape()
+        };
+        assert!(!multi_local.shared_local());
+
+        // Waves 1..=4 over native 4096 / 4096 / 2752 / 2048 unit capacities with 6 Sparks.
+        let mut receipts_by_case = Vec::new();
+        for (unit_rows, waves) in [(4096usize, 1usize), (4096, 2), (2752, 3), (2048, 4)] {
+            let s = Shape {
+                rtx: 1,
+                sparks: 6,
+                onboard: Some(0),
+                mtp: true,
+                mtp_on_sparks: false,
+                vision: false,
+                graphs: false,
+                prefill_rows: unit_rows,
+                prefill_waves: waves,
+                decode_rows: DECODE_ROWS,
+                separate_prefill_slot: true,
+                context_pin: Some(32_768),
+                sequences: 8,
+                retained_marks: 4,
+                pool_pin: None,
+                resident_weight_limit: None,
+                host_cache_bytes: Some(0),
+                mount_mode: MountMode::DirectMount,
+                media_cache_bytes: None,
+                kv_format: GqaRowServingLayout::Fp8,
+            };
+            let budgets = sampled_budgets(&s);
+            let receipts = complete_receipts(&s, &budgets, &expert, &core)?;
+            let recipe = QwenMoe::with_receipts(&model, &s, budgets.clone(), &expert, &core, receipts.clone())?;
+            let study = recipe.admit()?;
+            assert!(study.unqualified().is_empty(), "{waves}x{unit_rows}: {:?}", study.unqualified());
+            let solved = study.into_admission()?;
+            assert_eq!(solved.decisions.prefill, PrefillShape { rows: unit_rows as u64, waves: waves as u64 });
+
+            // Zero "other" scope and every owner named once.
+            let mut seen = BTreeSet::new();
+            for alloc in &solved.facts.allocations {
+                assert!(!alloc.group.eq_ignore_ascii_case("other") && !alloc.id.contains(".other"));
+                assert!(seen.insert(alloc.id.clone()), "duplicate owner {}", alloc.id);
+            }
+            let find_bytes = |id: &str| {
+                solved.facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes)
+            };
+
+            // 1. Coordinator prefill activation+auxiliary planes include per-slot live planes,
+            //    per-slot device PLE gather ring, and retained MTP terminal streams.
+            let (general, index) = core.workspace(unit_rows, true, true, true, true, true, s.kv_format, true)?;
+            let expected_act_aux = activation_and_auxiliary_planes(
+                cfg,
+                unit_rows,
+                waves,
+                false,
+                (unit_rows * waves) as u64,
+                mapped,
+                general,
+                index,
+            );
+            assert_eq!(
+                find_bytes("qwen4moe.rtx0.prefill.activation-and-auxiliary-planes"),
+                Some(expected_act_aux),
+                "{waves}x{unit_rows} coordinator activation/PLE ring mismatch"
+            );
+
+            // 2. Coordinator Spark intake planes scale linearly with `waves`.
+            let expected_intake = prefill_return_bytes_with_format(
+                waves as u64,
+                unit_rows as u64,
+                s.sparks as u64,
+                cfg.hidden as u64,
+                SparkReplyFormat::Bf16,
+            )?;
+            assert_eq!(find_bytes("qwen4moe.rtx0.spark-intake"), Some(expected_intake));
+
+            // 3. Spark worker prefill wave staging & per-unit route staging match `spark_waves`.
+            let extent = cuteafd_core::OwnerExtent {
+                owner: cuteafd_core::ExecutionOwner::Prefill,
+                capacity: unit_rows as u32,
+                compiled: unit_rows as u32,
+                staging_rows: unit_rows as u32,
+                buffered_units: waves as u8,
+            };
+            let wave_layout = spark_waves::qwen4_moe_wave_layout(extent)?;
+            assert_eq!(
+                find_bytes("qwen4moe.spark.rank0.prefill.io-wave-staging"),
+                Some(wave_layout.plane_bytes + wave_layout.table_bytes)
+            );
+            assert_eq!(
+                find_bytes("qwen4moe.spark.rank0.prefill.io-merged"),
+                None,
+                "native unit capacity never over-launches merged waves"
+            );
+            let expected_route_staging = ((unit_rows as u64 * cfg.topk as u64 * 8) + wave_layout.pinned_per_unit) * waves as u64;
+            assert_eq!(find_bytes("qwen4moe.spark.rank0.prefill.route-staging"), Some(expected_route_staging));
+
+            // 4. Host PLE staging & scoring logits scale with `waves` / `span_rows`.
+            let expected_ple = PleHost::new_with_decode_rows(
+                cfg,
+                unit_rows as u64,
+                waves as u64,
+                (cfg.ple_dim / cfg.ple_rows()) as u64,
+                DECODE_ROWS,
+            )?;
+            assert_eq!(find_bytes("qwen.host.ple.staging"), Some(expected_ple.staging));
+            assert_eq!(
+                find_bytes("qwen.host.logits.scoring"),
+                Some(scoring_logits_bytes_rows((unit_rows * waves) as u64, cfg.vocab_size as u64, DECODE_ROWS)?)
+            );
+
+            receipts_by_case.push((s, budgets, receipts));
+        }
+
+        // Cross-wave receipt binding MUST fail closed: wave-1 (1x4096) receipt cannot admit 2x4096,
+        // and 3x2752 receipt cannot admit 4x2048.
+        let (s_1x4096, _, r_1x4096) = &receipts_by_case[0];
+        let (s_2x4096, b_2x4096, _) = &receipts_by_case[1];
+        assert_eq!(s_1x4096.prefill_rows, s_2x4096.prefill_rows);
+        assert_ne!(s_1x4096.prefill_waves, s_2x4096.prefill_waves);
+        let mismatch = model.study_with_receipts(s_2x4096, b_2x4096.clone(), &expert, &core, r_1x4096.clone())?;
+        assert!(mismatch.unqualified().iter().any(|g| matches!(g, Unqualified::ReceiptBinding(_))));
+        assert!(mismatch.into_admission().is_err());
+
         Ok(())
     }
 }

@@ -40,7 +40,10 @@ fn qwen4_moe_descriptor_is_registered_and_detected_alone() {
     assert_eq!(family.decode_rows().max_for_gpus(2), 64);
     assert_eq!(family.spark_decode(), Some(crate::plan::spark_executions::SparkDecode { rows: 64 }));
     let limits = family.prefill_limits();
-    assert_eq!((limits.max_waves, limits.max_unit_rows, limits.capacities), (1, 4096, &CAPACITIES[..]));
+    assert_eq!((limits.max_waves, limits.max_unit_rows, limits.capacities), (4, 4096, &CAPACITIES[..]));
+    assert_eq!(CAPACITIES, [64, 128, 2048, 2752, 4096]);
+    let local_limits = prefill_limits(true);
+    assert_eq!((local_limits.max_waves, local_limits.max_unit_rows, local_limits.capacities), (1, 4096, &CAPACITIES[..]));
     assert!(family.optional(Component::Speculator) && family.optional(Component::Vision));
     assert!(!family.optional(Component::RoutedExpert));
     // Bundled media execution & encoder admission in `plan` stay unqualified until Phase 2B (#779).
@@ -182,14 +185,15 @@ fn offline_layout_threads_all_five_kv_formats_and_keeps_forecast_budgets() {
         let mut opts = LayoutOptions::default();
         opts.qwen_kv = kv;
         opts.rtx_bytes = vec![96 << 30, 96 << 30];
-        let shape = placement::build_shape(&cfg, &opts, 4, 4096, MediaMode::Off);
+        let shape = placement::build_shape(&cfg, &opts, 4, 2752, 3, MediaMode::Off);
         assert_eq!(shape.kv_format, kv);
         assert_eq!(shape.decode_rows, 64);
         assert!(shape.separate_prefill_slot);
-        let narrow = placement::build_shape(&cfg, &opts, 4, 64, MediaMode::Off);
+        let narrow = placement::build_shape(&cfg, &opts, 4, 64, 1, MediaMode::Off);
         assert_eq!(narrow.prefill_rows, narrow.decode_rows);
+        assert_eq!(narrow.prefill_waves, 1);
         assert!(narrow.separate_prefill_slot);
-        assert_eq!((shape.rtx, shape.sparks, shape.prefill_rows), (2, 4, 4096));
+        assert_eq!((shape.rtx, shape.sparks, shape.prefill_rows, shape.prefill_waves), (2, 4, 2752, 3));
         assert_eq!(u64::from(shape.sequences), opts.resolved_state_slots("qwen4_moe"));
         let budgets = placement::forecast_budgets(&opts, 4, 256 << 30, 220 << 30);
         assert_eq!(budgets.len(), 1 + 2 + 4);
@@ -216,11 +220,47 @@ fn planned_concurrency_matrix_preserves_qwen_owner_state_slots() {
         opts.concurrency = c;
         opts.state_slots = None;
         opts.native_mtp_layers = 0;
-        let shape = placement::build_shape(&cfg, &opts, 0, 128, MediaMode::Off);
+        let shape = placement::build_shape(&cfg, &opts, 0, 128, 1, MediaMode::Off);
         assert_eq!(u64::from(shape.sequences), cuteafd_core::concurrency::state_slots(c));
-        assert_eq!((shape.rtx, shape.sparks, shape.prefill_rows, shape.decode_rows), (1, 0, 128, 64));
+        assert_eq!((shape.rtx, shape.sparks, shape.prefill_rows, shape.prefill_waves, shape.decode_rows), (1, 0, 128, 1, 64));
         assert!(shape.separate_prefill_slot && !shape.mtp && !shape.vision);
     }
     assert!(cuteafd_core::concurrency::validate("qwen4_moe", 65).is_err());
     assert_eq!(QWEN4_MOE.runtime(), RuntimeStatus::Planned);
+}
+
+#[test]
+fn multiwave_prefill_unit_capacity_selection_matches_shared_contract() {
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillError, PrefillOverrides};
+    // All-local: 1 x 4096 default; waves > 1 refused via ExecutorCapacity.
+    let local = prefill_shape(0, prefill_limits(true), PrefillOverrides::default()).unwrap();
+    assert_eq!((local.unit_rows, local.waves, local.span_rows), (4096, 1, 4096));
+    let local_err = prefill_shape(0, prefill_limits(true), PrefillOverrides {
+        waves: Some(2), ..Default::default()
+    }).unwrap_err();
+    assert!(matches!(local_err, PrefillError::ExecutorCapacity { max_waves: 1, .. }));
+    // Explicit local unit pins across all linked capacities work at waves == 1.
+    for unit in CAPACITIES {
+        let pinned = prefill_shape(0, prefill_limits(true), PrefillOverrides {
+            unit_rows: Some(u64::from(unit)), ..Default::default()
+        }).unwrap();
+        assert_eq!((pinned.unit_rows, pinned.waves, pinned.span_rows), (u64::from(unit), 1, u64::from(unit)));
+    }
+    // With Sparks: default 3 x 2752 (span 8256), explicit waves 1..=4 select 4096 / 4096 / 2752 / 2048.
+    let spark_limits = QWEN4_MOE.prefill_limits();
+    for ranks in 1..=8 {
+        let default = prefill_shape(ranks, spark_limits, PrefillOverrides::default()).unwrap();
+        assert_eq!((default.unit_rows, default.waves, default.span_rows), (2752, 3, 8256));
+    }
+    for (waves, expected_unit, expected_span) in [(1, 4096, 4096), (2, 4096, 8192), (3, 2752, 8256), (4, 2048, 8192)] {
+        let resolved = prefill_shape(6, spark_limits, PrefillOverrides {
+            waves: Some(waves), ..Default::default()
+        }).unwrap();
+        assert_eq!((resolved.unit_rows, resolved.waves, resolved.span_rows), (expected_unit, waves, expected_span));
+    }
+    // 3 x 4096 exceeds the 8192/8256 live-slot reserve.
+    let over = prefill_shape(6, spark_limits, PrefillOverrides {
+        unit_rows: Some(4096), waves: Some(3), ..Default::default()
+    }).unwrap_err();
+    assert!(matches!(over, PrefillError::ReserveExceeded { unit_rows: 4096, waves: 3, .. }));
 }

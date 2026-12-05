@@ -749,13 +749,20 @@ mod tests {
 
     #[test]
     fn moe_spark_contract_takes_bf16_rows_at_the_linked_role_capacities() -> anyhow::Result<()> {
-        for (rows, waves, compiled) in [(64, 1, 64), (128, 1, 128), (2048, 2, 4096), (4096, 1, 4096)] {
+        for (rows, waves, compiled) in [
+            (64, 1, 64),
+            (128, 1, 128),
+            (2048, 4, 2048),
+            (2752, 3, 2752),
+            (4096, 1, 4096),
+            (4096, 2, 4096),
+        ] {
             let model = super::moe_spark_model(rows, waves, 64)?;
             model.validate(cuteafd_core::ExpertGeometry::QWEN4_MOE)?;
             assert!(model.endpoints.iter().all(|endpoint| endpoint.ingress == cuteafd_core::SparkIngress::Bf16));
             assert_eq!((model.capacity(), model.compiled_capacity()), (rows.max(64) as u32, compiled));
             assert_eq!(model.executions, cuteafd_loader::plan::spark_executions::admit_family("qwen4_moe",
-                &[64, 128, 4096], Some(64), rows as u64, waves)?);
+                &[64, 128, 2048, 2752, 4096], Some(64), rows as u64, waves)?);
         }
         Ok(())
     }

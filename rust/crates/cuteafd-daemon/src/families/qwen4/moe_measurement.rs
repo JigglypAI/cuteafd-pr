@@ -13,7 +13,8 @@ use crate::shared::{inventory::RuntimeInventory, memory::device::Device};
 
 pub(super) fn check_observation_shape(shape: &Shape, layers: usize) -> Result<()> {
     ensure!(shape.rtx == 1 && shape.sparks == 0 && shape.onboard == Some(layers)
-        && shape.sequences == 1 && shape.prefill_rows == 128 && shape.decode_rows == 64
+        && shape.sequences == 1 && shape.prefill_rows == 128 && shape.prefill_waves == 1
+        && shape.decode_rows == 64
         && shape.separate_prefill_slot && shape.context_pin.is_some() && shape.pool_pin.is_some()
         && !shape.mtp && !shape.vision && !shape.graphs && shape.host_cache_bytes == Some(0)
         && shape.kv_format == cuteafd_core::GqaRowServingLayout::Fp8,
@@ -332,6 +333,7 @@ pub(super) fn write_preweight_observation(
         let role = expert.coordinator_identity();
         owners.slot_schedule = Some(SlotScheduleReceipt {
             rtx: shape.rtx, sparks: shape.sparks, prefill_rows: shape.prefill_rows,
+            prefill_waves: shape.prefill_waves,
             decode_rows: shape.decode_rows, separate_prefill_slot: shape.separate_prefill_slot,
             mtp: shape.mtp, kv_format: shape.kv_format,
             measured_workspace_bytes: [(0, peak)].into_iter().collect(),

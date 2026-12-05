@@ -9,6 +9,7 @@
 //! fail-closed on unmeasured hardware.
 use super::{
     core::CorePrograms,
+    default_prefill_waves,
     expert::{ExpertPrograms, RoleIdentity},
     MountMode, Shape, DECODE_ROWS,
 };
@@ -91,6 +92,8 @@ pub struct SlotScheduleReceipt {
     pub rtx: usize,
     pub sparks: usize,
     pub prefill_rows: usize,
+    #[serde(default = "default_prefill_waves")]
+    pub prefill_waves: usize,
     pub decode_rows: usize,
     pub separate_prefill_slot: bool,
     pub mtp: bool,
@@ -117,6 +120,7 @@ impl SlotScheduleReceipt {
         if self.rtx != shape.rtx
             || self.sparks != shape.sparks
             || self.prefill_rows != shape.prefill_rows
+            || self.prefill_waves != shape.prefill_waves
             || self.decode_rows != shape.decode_rows
             || self.separate_prefill_slot != shape.separate_prefill_slot
             || self.mtp != shape.mtp
@@ -180,6 +184,8 @@ pub struct GraphWorkingSetReceipt {
     pub rtx: usize,
     pub sparks: usize,
     pub prefill_rows: usize,
+    #[serde(default = "default_prefill_waves")]
+    pub prefill_waves: usize,
     pub decode_rows: usize,
     pub mtp: bool,
     pub kv_format: GqaRowServingLayout,
@@ -203,6 +209,7 @@ impl GraphWorkingSetReceipt {
         self.rtx == shape.rtx
             && self.sparks == shape.sparks
             && self.prefill_rows == shape.prefill_rows
+            && self.prefill_waves == shape.prefill_waves
             && self.decode_rows == shape.decode_rows
             && self.mtp == shape.mtp
             && self.kv_format == shape.kv_format
@@ -220,6 +227,8 @@ pub struct TransferReceipt {
     pub rtx: usize,
     pub sparks: usize,
     pub prefill_rows: usize,
+    #[serde(default = "default_prefill_waves")]
+    pub prefill_waves: usize,
     pub decode_rows: usize,
     pub measured_bytes: u64,
     pub manifest_sha256: String,
@@ -231,6 +240,7 @@ impl TransferReceipt {
         self.rtx == shape.rtx
             && self.sparks == shape.sparks
             && self.prefill_rows == shape.prefill_rows
+            && self.prefill_waves == shape.prefill_waves
             && self.decode_rows == shape.decode_rows
             && self.measured_bytes > 0
             && self.measured_bytes <= contract_bound
@@ -757,12 +767,13 @@ impl PhysicalReceipts {
         validate_shape_envelope(shape)?;
         ensure!(
             binding.shape == *shape,
-            "physical receipts shape mismatch (bound kv_format={}, rtx={}, sparks={}, onboard={:?}, prefill_rows={}, decode_rows={}, mtp={}, vision={}; requested kv_format={}, rtx={}, sparks={}, onboard={:?}, prefill_rows={}, decode_rows={}, mtp={}, vision={})",
+            "physical receipts shape mismatch (bound kv_format={}, rtx={}, sparks={}, onboard={:?}, prefill_rows={}, prefill_waves={}, decode_rows={}, mtp={}, vision={}; requested kv_format={}, rtx={}, sparks={}, onboard={:?}, prefill_rows={}, prefill_waves={}, decode_rows={}, mtp={}, vision={})",
             binding.shape.kv_format,
             binding.shape.rtx,
             binding.shape.sparks,
             binding.shape.onboard,
             binding.shape.prefill_rows,
+            binding.shape.prefill_waves,
             binding.shape.decode_rows,
             binding.shape.mtp,
             binding.shape.vision,
@@ -771,6 +782,7 @@ impl PhysicalReceipts {
             shape.sparks,
             shape.onboard,
             shape.prefill_rows,
+            shape.prefill_waves,
             shape.decode_rows,
             shape.mtp,
             shape.vision,
@@ -831,15 +843,29 @@ impl PhysicalReceipts {
 }
 
 fn validate_shape_envelope(shape: &Shape) -> Result<()> {
+    use crate::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
     ensure!(
         (1..=2).contains(&shape.rtx)
             && shape.sparks <= 8
             && shape.sequences > 0
             && (!shape.mtp_on_sparks || shape.mtp && shape.sparks > 0)
-            && matches!(shape.prefill_rows, 64 | 128 | 4096)
+            && crate::plan::families::qwen4_moe::CAPACITIES
+                .contains(&(u32::try_from(shape.prefill_rows).unwrap_or(0)))
+            && (1..=4).contains(&shape.prefill_waves)
+            && (shape.prefill_waves == 1 || shape.sparks > 0)
             && shape.decode_rows == DECODE_ROWS,
         "unsupported Qwen4 MoE receipt shape"
     );
+    prefill_shape(
+        shape.sparks,
+        crate::plan::families::qwen4_moe::prefill_limits(shape.sparks == 0),
+        PrefillOverrides {
+            unit_rows: Some(shape.prefill_rows as u64),
+            waves: Some(shape.prefill_waves as u64),
+            ..Default::default()
+        },
+    )
+    .context("unsupported Qwen4 MoE receipt prefill wave shape")?;
     cuteafd_core::require_p3d_row_serving("qwen4_moe", shape.kv_format, None)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())

@@ -1671,9 +1671,9 @@ fn shared_prefill_family_estimates_match_runtime_and_pins_keep_hard_limits() {
             let daemon = match daemon {
                 Ok(shape) => shape,
                 Err(error) => {
-                    // Qwen4 MoE and LFM3 retain one wave only. Both shared paths
+                    // LFM3 retains one wave only. Both shared paths
                     // must reject a two-wave pin with the identical capacity error.
-                    assert!(matches!(family.id(), "qwen4_moe" | "lfm3"), "{}", family.id());
+                    assert_eq!(family.id(), "lfm3");
                     assert!(matches!(error, PrefillError::ExecutorCapacity { max_waves: 1, .. }));
                     assert_eq!(planned.unwrap_err().downcast_ref::<PrefillError>(), Some(&error));
                     continue;
