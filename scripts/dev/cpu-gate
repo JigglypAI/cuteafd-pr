@@ -809,6 +809,15 @@ def compile_failure(path, code):
         return 'build-root-changed: the build folder changed before Cargo started (path withheld)'
     if code == privacy.BAD_JOB_LIMIT_EXIT:
         return 'invalid-setting: CARGO_BUILD_JOBS from the build lock (value withheld)'
+    if code == HWLOCK.NESTED_EXIT:
+        try:
+            text = path.read_text(errors='replace')
+        except OSError:
+            text = ''
+        detail, guidance = _parse_nested_lock_detail(text)
+        message = (f'nested-lock-refused: {detail}. {guidance}'
+                   if detail else nested_lock_message(missing=('build',)))
+        return f'{message} (exit {code}; private log {path})'
     found = RUSTC_ERROR.findall(path.read_text(errors='replace'))
     if found:
         codes = sorted({error for error in found if error})[:5]
@@ -992,6 +1001,169 @@ def peerswarm_program():
 
 HWLOCK.peerswarm_bin = peerswarm_program  # exec_argv() and hold() look it up in the module
 
+NESTED_LOCK_GUIDANCE = (
+    'Start it with peerswarm job run without --locks; '
+    'cpu-gate takes its own cpu-gate and build locks.'
+)
+WORKER_LEASE_GUIDANCE = (
+    'Launch remote worker runs via peerswarm job run --host <worker> --locks <worker-lock>.'
+)
+PEERSWARM_REFUSAL_LINE = re.compile(r'^peerswarm(?:\s+resource)?:\s*(.+)$', re.M)
+PEERSWARM_TICKET_DETAIL = re.compile(
+    r'\bticket #(\d{1,18}) on \[([^\]]{1,200})\](?: held by job #(\d{1,18})\b)?'
+)
+PEERSWARM_LOCK_ITEM = re.compile(r'"([a-z0-9-]+)"')
+
+
+class NestedLockRefused(Exception):
+    """PeerSwarm refused a nested lock acquisition (exit 77)."""
+
+
+def parse_locks_held(env=None):
+    """Parse PEERSWARM_LOCKS_HELD (falling back to CUTEAFD_HW_LOCKS_HELD) like PeerSwarm's parse_locks_csv."""
+    source = os.environ if env is None else env
+    raw = source.get('PEERSWARM_LOCKS_HELD')
+    if raw is None:
+        raw = source.get('CUTEAFD_HW_LOCKS_HELD') or ''
+    held = []
+    for part in raw.split(','):
+        clean = part.strip().removesuffix('.lock')
+        if clean and clean not in held:
+            held.append(clean)
+    return held
+
+
+def required_peerswarm_locks(args):
+    """PeerSwarm locks this cpu-gate invocation will request, in canonical order."""
+    whole_gate = (
+        (args.cargo and not getattr(args, 'cargo_filter', None))
+        or (args.scripts and getattr(args, 'pytest_target', 'scripts/tests') == 'scripts/tests')
+        or args.benches
+    )
+    locks = []
+    if args.cargo or args.benches:
+        locks.append('build')
+    if whole_gate:
+        locks.append('cpu-gate')
+    return locks
+
+
+def _safe_lock_labels(locks):
+    """Only names from HWLOCK.ORDER reach shared output; any other becomes 'other-lock'."""
+    shown = []
+    for lock in locks:
+        label = lock if lock in HWLOCK.ORDER else 'other-lock'
+        if label not in shown:
+            shown.append(label)
+    return shown
+
+
+def nested_lock_message(held=(), missing=()):
+    """Fixed, privacy-safe explanation for a PeerSwarm nested-lock refusal (exit 77)."""
+    held_labels = _safe_lock_labels(held)
+    missing_labels = _safe_lock_labels(missing)
+    if held_labels and missing_labels:
+        return (f'nested-lock-refused: cpu-gate is already running inside a PeerSwarm lease '
+                f'holding {", ".join(held_labels)} that does not hold {", ".join(missing_labels)}. '
+                f'{NESTED_LOCK_GUIDANCE}')
+    if missing_labels:
+        return (f'nested-lock-refused: cpu-gate is already running inside a PeerSwarm lease '
+                f'that does not hold {", ".join(missing_labels)} (e.g. job run --locks cpu-gate). '
+                f'{NESTED_LOCK_GUIDANCE}')
+    return (f'nested-lock-refused: cpu-gate is already running inside a PeerSwarm lease '
+            f'that does not hold build (e.g. job run --locks cpu-gate). {NESTED_LOCK_GUIDANCE}')
+
+
+def _parse_nested_lock_detail(text):
+    """Extract only fixed reasons, bounded IDs and known lock names from PeerSwarm exit-77 logs.
+
+    Never copies raw log text, job names, worker fence IDs, hostnames or paths into shared output.
+    Returns (detail, guidance) or (None, NESTED_LOCK_GUIDANCE).
+    """
+    for line in PEERSWARM_REFUSAL_LINE.findall(text):
+        if 'worker mode refused' in line or 'worker hold exiting' in line:
+            return (
+                'worker mode refused the build lock '
+                '(parent fenced lease missing, inactive, or does not cover this worker)',
+                WORKER_LEASE_GUIDANCE,
+            )
+        if 'refusing nested' not in line:
+            continue
+        ticket = job = None
+        held = []
+        ticket_match = PEERSWARM_TICKET_DETAIL.search(line)
+        if ticket_match:
+            ticket = ticket_match.group(1)
+            held = _safe_lock_labels(PEERSWARM_LOCK_ITEM.findall(ticket_match.group(2)))
+            job = ticket_match.group(3)
+        else:
+            held_match = re.search(r'\b(?:on|only declares) \[([^\]]{1,200})\]', line)
+            if held_match:
+                held = _safe_lock_labels(PEERSWARM_LOCK_ITEM.findall(held_match.group(1)))
+            job_match = re.search(r'\bjob #(\d{1,18})\b', line)
+            if job_match:
+                job = job_match.group(1)
+        missing = []
+        missing_matches = re.findall(r'does not hold \[([^\]]{1,200})\]', line)
+        if missing_matches:
+            missing = _safe_lock_labels(PEERSWARM_LOCK_ITEM.findall(missing_matches[-1]))
+        else:
+            gate_match = re.search(r"refusing nested lock '([a-z0-9-]+)'", line)
+            if gate_match:
+                missing = _safe_lock_labels([gate_match.group(1)])
+            else:
+                req_match = re.search(
+                    r'refusing nested (?:--exclusive )?lock acquisition for \[([^\]]{1,200})\]',
+                    line,
+                )
+                if req_match:
+                    missing = _safe_lock_labels(PEERSWARM_LOCK_ITEM.findall(req_match.group(1)))
+        shared_only = 'a shared (non-exclusive) lease' in line
+        if job and ticket:
+            holder = f'outer job #{job} (ticket #{ticket})'
+        elif job:
+            holder = f'outer job #{job}'
+        elif ticket:
+            holder = f'outer lease (ticket #{ticket})'
+        else:
+            holder = 'outer PeerSwarm lease'
+        if shared_only:
+            on_text = f' on {", ".join(held)}' if held else ''
+            return f'{holder} is a shared (non-exclusive) lease{on_text}', NESTED_LOCK_GUIDANCE
+        if held and missing:
+            return f'{holder} holds {", ".join(held)} and does not hold {", ".join(missing)}', NESTED_LOCK_GUIDANCE
+        if held:
+            return f'{holder} holds {", ".join(held)} and does not hold build', NESTED_LOCK_GUIDANCE
+        if job or ticket:
+            missing_text = ', '.join(missing) if missing else 'build'
+            return f'{holder} does not hold {missing_text}', NESTED_LOCK_GUIDANCE
+    return None, NESTED_LOCK_GUIDANCE
+
+
+def check_outer_lease(args, env=None):
+    """Fail-fast check before taking locks or compiling when running inside an outer PeerSwarm lease.
+
+    Returns a fixed `nested-lock-refused: ...` error string when an outer lease in
+    PEERSWARM_LOCKS_HELD does not cover every lock this cpu-gate invocation needs, else None.
+    Worker-mode runs borrow their parent fenced host lease for worker-local `build` and
+    `cpu-gate` slots, so PeerSwarm validates those at lock acquisition time instead.
+    """
+    source = os.environ if env is None else env
+    required = required_peerswarm_locks(args)
+    if not required:
+        return None
+    if (source.get('PEERSWARM_HOST_ROLE') or '').strip().lower() == 'worker' or (
+        source.get('PEERSWARM_REMOTE_FENCE_ID') or ''
+    ).strip():
+        return None
+    held = parse_locks_held(source)
+    if not held:
+        return None
+    missing = [lock for lock in required if lock not in held]
+    if not missing:
+        return None
+    return nested_lock_message(held=held, missing=missing)
+
 
 @contextmanager
 def gate_lease(directory=None, slots=None, timeout=GATE_LEASE_WAIT):
@@ -1018,6 +1190,10 @@ def gate_lease(directory=None, slots=None, timeout=GATE_LEASE_WAIT):
             yield dict(slot=slot, slots=effective_slots, ticket=ticket, wait_s=wait_s)
     except HWLOCK.Cancelled as exc:
         raise KeyboardInterrupt('terminated while waiting for gate lease') from exc
+    except ValueError as exc:
+        if 'nested lock acquisition refused' in str(exc):
+            raise NestedLockRefused(nested_lock_message(missing=('cpu-gate',))) from None
+        raise
     finally:
         if directory is not None:
             if prev_state is None:
@@ -1801,6 +1977,10 @@ def main():
         args.cargo = args.scripts = True
     if args.jobs < 1:
         parser.error('--jobs must be positive')
+    nested_error = check_outer_lease(args)
+    if nested_error:
+        log(nested_error)
+        return HWLOCK.NESTED_EXIT
     # A systemd unit without ~/.cargo/bin on PATH otherwise burns a whole gate
     # (cargo exit 127 plus the scripts that shell out to rustc). Recover from the
     # standard Cargo locations before refusing: PATH here reaches every child.
@@ -1841,7 +2021,7 @@ def main():
             log(f'verdict failed before compiling: placement inputs: {error}')
             return 1
     try:
-        whole_gate = (args.cargo and not args.cargo_filter) or (args.scripts and args.pytest_target == 'scripts/tests') or args.benches
+        whole_gate = 'cpu-gate' in required_peerswarm_locks(args)
         with gate_lease() if whole_gate else nullcontext(None) as lease:
             args.gate_lease = lease
             return run_gate(args, root)
@@ -1854,6 +2034,8 @@ def main():
             reason = f'signal {int(TERMINATED_SIGNAL)}' if TERMINATED_SIGNAL else 'interrupted'
         elif isinstance(error, TimeoutError):
             code, reason = 75, 'timed out waiting for the gate lease'
+        elif isinstance(error, NestedLockRefused):
+            code, reason = HWLOCK.NESTED_EXIT, str(error)
         elif isinstance(error, SystemExit):
             code, reason = 1, error.code if isinstance(error.code, str) else f'stopped (exit {error.code})'
         elif isinstance(error, privacy.BadSetting):

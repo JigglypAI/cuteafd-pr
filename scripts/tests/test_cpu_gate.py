@@ -1094,6 +1094,10 @@ def test_cpu_gate_terminated_in_lease_queue_writes_nonzero_receipt(tmp_path):
             'PEERSWARM_ROOT': ps_root,
             'CUTEAFD_BUILD_ROOT': str(builds_dir),
         }
+        # The test holds `cpu-gate` in-process as an unrelated peer; the spawned
+        # cpu-gate is an independent waiter, not a nested child of that lease.
+        env.pop('PEERSWARM_LOCKS_HELD', None)
+        env.pop('CUTEAFD_HW_LOCKS_HELD', None)
         process = subprocess.Popen(
             [sys.executable, str(ROOT / 'scripts/dev/cpu-gate'), '--task', 'terminated-lease',
              '--skip-live-planners'],
@@ -1608,3 +1612,174 @@ def test_relaxed_summary_says_no_placement_publication_matches():
     assert gate.NO_MATCHING_INPUTS['all'] in text and 'export-placement-inputs.py' in text
     record['suites'][0]['placement_inputs']['all'] = {'key': 'k' * 64, 'how': 'latest', 'path': '/p/share/PROGRAMS.json'}
     assert 'No placement publication matches inputs key kkkk' not in gate.render(record)
+
+
+def test_parse_locks_held_matches_peerswarm_csv_format():
+    assert gate.parse_locks_held({}) == []
+    assert gate.parse_locks_held({'PEERSWARM_LOCKS_HELD': ''}) == []
+    assert gate.parse_locks_held({'PEERSWARM_LOCKS_HELD': ' ,  , '}) == []
+    assert gate.parse_locks_held({'PEERSWARM_LOCKS_HELD': ' build , cpu-gate.lock, build '}) == ['build', 'cpu-gate']
+    assert gate.parse_locks_held({'CUTEAFD_HW_LOCKS_HELD': 'gpu0,sparks'}) == ['gpu0', 'sparks']
+    assert gate.parse_locks_held({'PEERSWARM_LOCKS_HELD': '', 'CUTEAFD_HW_LOCKS_HELD': 'gpu0'}) == []
+
+
+@pytest.mark.parametrize('env_vars, argv, expected_held, expected_missing', [
+    ({'PEERSWARM_LOCKS_HELD': 'cpu-gate'}, ['--cargo'], 'holding cpu-gate', 'does not hold build'),
+    ({'PEERSWARM_LOCKS_HELD': 'cpu-gate'}, [], 'holding cpu-gate', 'does not hold build'),
+    ({'PEERSWARM_LOCKS_HELD': 'cpu-gate'}, ['--benches'], 'holding cpu-gate', 'does not hold build'),
+    ({'PEERSWARM_LOCKS_HELD': 'gpu0'}, ['--scripts'], 'holding gpu0', 'does not hold cpu-gate'),
+    ({'PEERSWARM_LOCKS_HELD': 'gpu0'}, ['--cargo'], 'holding gpu0', 'does not hold build, cpu-gate'),
+    ({'PEERSWARM_LOCKS_HELD': 'gpu0'}, ['--cargo', 'focused_test'], 'holding gpu0', 'does not hold build'),
+    ({'PEERSWARM_LOCKS_HELD': 'build'}, ['--cargo'], 'holding build', 'does not hold cpu-gate'),
+    ({'CUTEAFD_HW_LOCKS_HELD': 'cpu-gate'}, ['--cargo'], 'holding cpu-gate', 'does not hold build'),
+    ({'PEERSWARM_LOCKS_HELD': 'fakeharmless122'}, ['--cargo'], 'holding other-lock', 'does not hold build, cpu-gate'),
+])
+def test_startup_refuses_outer_lease_missing_required_locks(
+    tmp_path, monkeypatch, capsys, env_vars, argv, expected_held, expected_missing
+):
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
+    monkeypatch.setattr(gate, 'gate_lease', lambda *a, **k: pytest.fail('took a gate lease'))
+    monkeypatch.setattr(gate, 'run_gate', lambda *a, **k: pytest.fail('started the gate'))
+    for name in ('PEERSWARM_LOCKS_HELD', 'CUTEAFD_HW_LOCKS_HELD', 'PEERSWARM_HOST_ROLE', 'PEERSWARM_REMOTE_FENCE_ID'):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env_vars.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(sys, 'argv', ['cpu-gate', '--task', 'nested-probe', *argv])
+    assert gate.main() == gate.HWLOCK.NESTED_EXIT
+    err = capsys.readouterr().err
+    assert 'nested-lock-refused:' in err
+    assert expected_held in err and expected_missing in err
+    assert gate.NESTED_LOCK_GUIDANCE in err
+    assert 'fakeharmless122' not in err
+    assert not (tmp_path / 'builds/nested-probe').exists()
+
+
+@pytest.mark.parametrize('env_vars, argv', [
+    ({'PEERSWARM_LOCKS_HELD': 'cpu-gate'}, ['--scripts']),
+    ({'PEERSWARM_LOCKS_HELD': 'build,cpu-gate'}, ['--cargo']),
+    ({'PEERSWARM_LOCKS_HELD': 'cpu-gate,build'}, []),
+    ({'PEERSWARM_LOCKS_HELD': 'build,cpu-gate'}, ['--benches']),
+    ({'PEERSWARM_LOCKS_HELD': 'build'}, ['--cargo', 'focused_test']),
+    ({'PEERSWARM_LOCKS_HELD': 'gpu0'}, ['--scripts', 'scripts/tests/test_cpu_gate.py']),
+    ({'PEERSWARM_LOCKS_HELD': ''}, ['--cargo']),
+    ({'PEERSWARM_HOST_ROLE': 'worker', 'PEERSWARM_LOCKS_HELD': 'maxq-build', 'PEERSWARM_REMOTE_FENCE_ID': '12:34'},
+     ['--cargo']),
+])
+def test_startup_allows_outer_lease_that_covers_required_locks(tmp_path, monkeypatch, env_vars, argv):
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
+    monkeypatch.setattr(gate.signal, 'signal', lambda *a: None)
+    monkeypatch.setattr(gate, 'gate_lease', lambda: gate.nullcontext(None))
+    ran = []
+    monkeypatch.setattr(gate, 'run_gate', lambda args, root: ran.append(True) or 0)
+    for name in ('PEERSWARM_LOCKS_HELD', 'CUTEAFD_HW_LOCKS_HELD', 'PEERSWARM_HOST_ROLE', 'PEERSWARM_REMOTE_FENCE_ID'):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env_vars.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(sys, 'argv', ['cpu-gate', '--task', 'allowed-probe', *argv])
+    assert gate.main() == 0 and ran == [True]
+
+
+def test_compile_failure_exit_77_explains_nested_lock_refusal(tmp_path, monkeypatch):
+    (tmp_path / 'logs').mkdir()
+    # 1. Without any peerswarm refusal line in cargo-build.log (and through gate.cargo()).
+    empty_log = tmp_path / 'logs/empty-build.log'
+    empty_log.write_text('')
+    message = gate.compile_failure(empty_log, 77)
+    assert message.startswith('nested-lock-refused:')
+    assert 'does not hold build' in message
+    assert gate.NESTED_LOCK_GUIDANCE in message
+    assert f'(exit 77; private log {empty_log})' in message
+    assert 'missing or unsuccessful build-finished event' not in message
+
+    _fake(monkeypatch, [(77, '')])
+    result = gate.cargo(ROOT, tmp_path, ARGS, {})
+    assert result['status'] == 'failed' and result['build_exit'] == 77
+    assert 'nested-lock-refused:' in result['error']
+    assert 'missing or unsuccessful build-finished event' not in result['error']
+
+    # 2. With PeerSwarm #304 refusal line naming outer job and missing lock; secret job name stays private.
+    refusal_log = tmp_path / 'logs/refusal-build.log'
+    refusal_log.write_text(
+        'peerswarm resource: refusing nested lock acquisition for ["build"]: '
+        'this command already runs inside ticket #99 on ["cpu-gate"] held by job #42 '
+        "'SECRET_JOB_NAME_306' (PID 1234), which does not hold [\"build\"]. "
+        'A command inside a lease may only re-request locks that lease holds.\n'
+    )
+    detailed = gate.compile_failure(refusal_log, 77)
+    assert detailed.startswith('nested-lock-refused: outer job #42 (ticket #99) holds cpu-gate and does not hold build.')
+    assert gate.NESTED_LOCK_GUIDANCE in detailed
+    assert 'SECRET_JOB_NAME_306' not in detailed
+    assert 'missing or unsuccessful build-finished event' not in detailed
+
+    # 3. Direct resource exec refusal (no outer job), enclosing gate refusal, and shared-vs-exclusive refusal.
+    for text, expected in (
+        ('peerswarm resource: refusing nested lock acquisition for ["build"]: '
+         'this command already runs inside ticket #15 on ["gpu0"] held by \'user\' (PID 7), '
+         'which does not hold ["build"].\n',
+         'nested-lock-refused: outer lease (ticket #15) holds gpu0 and does not hold build.'),
+        ("peerswarm resource: refusing nested lock 'build' inside enclosing gate ticket #11 "
+         'on ["cpu-gate"] held by job #5 \'gate\' (PID 12) which only declares ["cpu-gate"]\n',
+         'nested-lock-refused: outer job #5 (ticket #11) holds cpu-gate and does not hold build.'),
+        ('peerswarm resource: refusing nested --exclusive lock acquisition for ["build"]: '
+         'this command already runs inside ticket #20 on ["build"] held by job #8 \'shared\' (PID 9), '
+         'a shared (non-exclusive) lease.\n',
+         'nested-lock-refused: outer job #8 (ticket #20) is a shared (non-exclusive) lease on build.'),
+    ):
+        refusal_log.write_text(text)
+        out = gate.compile_failure(refusal_log, 77)
+        assert out.startswith(expected) and gate.NESTED_LOCK_GUIDANCE in out
+
+    # 4. Worker-mode exit-77 refusal never leaks fence IDs, hostnames or claim paths.
+    refusal_log.write_text(
+        'peerswarm resource: worker mode refused lock ["build"]: parent lease \'990122:990123\' '
+        "is not active (parent claim directory '/nonexistent/fakeclaim122' does not exist)\n"
+    )
+    worker_out = gate.compile_failure(refusal_log, 77)
+    assert worker_out.startswith('nested-lock-refused: worker mode refused the build lock')
+    assert gate.WORKER_LEASE_GUIDANCE in worker_out
+    assert '990122:990123' not in worker_out and 'fakeclaim122' not in worker_out
+
+
+def test_gate_lease_nested_refusal_reports_exit_77_receipt(tmp_path, monkeypatch):
+    """If PEERSWARM_LOCKS_HELD was stripped before startup and gate_lease hits exit 77, report nested-lock-refused."""
+    monkeypatch.setattr(gate, 'BUILDS', tmp_path / 'builds')
+    monkeypatch.setattr(gate.signal, 'signal', lambda *a: None)
+    for name in ('PEERSWARM_LOCKS_HELD', 'CUTEAFD_HW_LOCKS_HELD', 'PEERSWARM_HOST_ROLE', 'PEERSWARM_REMOTE_FENCE_ID'):
+        monkeypatch.delenv(name, raising=False)
+
+    @contextlib.contextmanager
+    def refused_hold(*a, **k):
+        raise ValueError('nested lock acquisition refused for cpu-gate')
+        yield
+
+    monkeypatch.setattr(gate.HWLOCK, 'hold', refused_hold)
+    monkeypatch.setattr(sys, 'argv', ['cpu-gate', '--task', 'lease-77', '--scripts'])
+    assert gate.main() == gate.HWLOCK.NESTED_EXIT
+    receipt = json.loads((tmp_path / 'builds/lease-77/cpu-gate.json').read_text())
+    assert receipt['verdict'] == 'failed' and receipt['exit'] == gate.HWLOCK.NESTED_EXIT
+    assert receipt['error'].startswith('nested-lock-refused:') and 'does not hold cpu-gate' in receipt['error']
+
+
+def test_subprocess_startup_refuses_nested_lease_through_restart_clean(tmp_path):
+    """End-to-end entry()/restart_clean()/main() stops fast with exit 77 and creates no build dir."""
+    builds_dir = tmp_path / 'builds'
+    env = {
+        **os.environ,
+        'HOME': str(tmp_path),
+        'CUTEAFD_BUILD_ROOT': str(builds_dir),
+        'PEERSWARM_LOCKS_HELD': 'cpu-gate',
+    }
+    env.pop('PEERSWARM_HOST_ROLE', None)
+    env.pop('PEERSWARM_REMOTE_FENCE_ID', None)
+    done = subprocess.run(
+        [sys.executable, str(ROOT / 'scripts/dev/cpu-gate'), '--task', 'nested-subproc', '--cargo'],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == gate.HWLOCK.NESTED_EXIT
+    assert 'nested-lock-refused:' in done.stderr
+    assert 'holding cpu-gate that does not hold build' in done.stderr
+    assert gate.NESTED_LOCK_GUIDANCE in done.stderr
+    assert not (builds_dir / 'nested-subproc').exists()
