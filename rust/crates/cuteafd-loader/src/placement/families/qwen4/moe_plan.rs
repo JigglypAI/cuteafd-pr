@@ -628,7 +628,7 @@ fn step_planes(
         let shape = UnitPrefillShape { unit_rows: rows, waves: waves as u64 };
         qwen_unit_workspace_bytes(cfg, shape, terminal_rows, 1, mapped_ple_row_bytes, general, index)
     } else {
-        qwen_workspace_bytes(cfg, rows, decode, if decode { rows } else { 1 }, 0, mapped_ple_row_bytes, general, index)
+        qwen_workspace_bytes(cfg, rows, decode, if decode { rows } else { 1 }, terminal_rows, mapped_ple_row_bytes, general, index)
     };
     total
         - general.max(STEP_BUFFER_MINIMUM)
@@ -2236,7 +2236,7 @@ impl Model {
                     !decode,
                 )?;
                 let waves = if decode { 1 } else { s.prefill_waves };
-                let terminal_rows = if !decode && s.mtp && rank == 0 && s.separate_prefill_slot {
+                let terminal_rows = if slot != "decode" && s.mtp && rank == 0 {
                     s.prefill_span_rows() as u64
                 } else {
                     0
@@ -2293,9 +2293,10 @@ impl Model {
                     c.components.push(tail);
                 }
             }
-            // Separate MTP prefill step workspace on rank 0 when `separate_prefill_slot` is active
-            // (`engine.rs::prepare_prefill_units` allocates `self.workspace(unit_rows, false, 1)`).
-            if s.mtp && rank == 0 && s.separate_prefill_slot {
+            // Separate MTP prefill step workspace on rank 0 (`engine.rs::prepare_prefill_units`
+            // allocates `self.workspace(unit_rows, false, 1)` whenever MTP is enabled, independent
+            // of `separate_prefill_slot`).
+            if s.mtp && rank == 0 {
                 let (general_mtp, index_mtp) = core.workspace(
                     s.prefill_rows,
                     has(Qwen4Attention::Full) || s.mtp,
@@ -4747,6 +4748,81 @@ mod tests {
         assert!(msg.contains("qwen4moe.program-kit.v2"), "unexpected error: {msg}");
         assert!(msg.contains(expert::KIT_SCHEMA_V3), "unexpected error: {msg}");
         assert!(msg.contains("52-program"), "unexpected error: {msg}");
+        Ok(())
+    }
+
+    #[test]
+    fn mtp_allocations_are_charged_regardless_of_separate_prefill_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (manifest, lib) = build_union_program_kit(dir.path(), true)?;
+        let (expert, core) = ProgramKit::beside(&manifest).unwrap().open_with_native_lib(true, Some(&lib))?;
+        let model = Model::from_checkpoint(synthetic_qwen4_moe_checkpoint()?)?;
+        let cfg = model.geometry();
+        let mapped = Some((cfg.ple_dim / cfg.ple_rows()) as u64);
+
+        for (slot_name, prefill_rows, prefill_waves, decode) in [
+            ("prefill", 2752usize, 3usize, false),
+            ("serial", DECODE_ROWS, 1usize, true),
+        ] {
+            let s = Shape {
+                rtx: 1,
+                sparks: if prefill_waves > 1 { 6 } else { 0 },
+                onboard: Some(if prefill_waves > 1 { 0 } else { 40 }),
+                mtp: true,
+                mtp_on_sparks: false,
+                vision: false,
+                graphs: false,
+                prefill_rows,
+                prefill_waves,
+                decode_rows: DECODE_ROWS,
+                separate_prefill_slot: false,
+                context_pin: Some(32_768),
+                sequences: 4,
+                retained_marks: 4,
+                pool_pin: None,
+                resident_weight_limit: None,
+                host_cache_bytes: Some(0),
+                mount_mode: MountMode::DirectMount,
+                media_cache_bytes: None,
+                kv_format: GqaRowServingLayout::Fp8,
+            };
+            let budgets = sampled_budgets(&s);
+            let receipts = complete_receipts(&s, &budgets, &expert, &core)?;
+            let recipe = QwenMoe::with_receipts(&model, &s, budgets, &expert, &core, receipts)?;
+            let solved = recipe.admit()?.into_admission()?;
+            let find_bytes = |id: &str| {
+                solved.facts.allocations.iter().find(|a| a.id == id).map(|a| a.bytes)
+            };
+            let (general, index) = core.workspace(
+                prefill_rows,
+                true,
+                true,
+                true,
+                true,
+                true,
+                s.kv_format,
+                !decode,
+            )?;
+            let expected_act_aux = activation_and_auxiliary_planes(
+                cfg,
+                prefill_rows,
+                if decode { 1 } else { prefill_waves },
+                decode,
+                s.prefill_span_rows() as u64,
+                mapped,
+                general,
+                index,
+            );
+            assert_eq!(
+                find_bytes(&format!("qwen4moe.rtx0.{slot_name}.activation-and-auxiliary-planes")),
+                Some(expected_act_aux),
+                "slot={slot_name} must charge retained MTP terminal planes even when separate_prefill_slot=false"
+            );
+            assert!(
+                find_bytes("qwen4moe.rtx0.mtp.prefill-step-workspace").is_some_and(|b| b > 0),
+                "slot={slot_name} must charge separate MTP prefill step workspace even when separate_prefill_slot=false"
+            );
+        }
         Ok(())
     }
 }
