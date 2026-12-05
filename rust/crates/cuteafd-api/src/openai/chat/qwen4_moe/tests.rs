@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn native_reasoning_panel_requests_are_accepted_without_gateway_aliases() {
+    let off = Options::from_chat(&json!({"thinking":{"type":"disabled"}})).unwrap();
+    assert_eq!(off.effort().unwrap(), Effort::Off);
+    for (name, effort) in [("low", Effort::Low), ("high", Effort::High), ("xhigh", Effort::Xhigh)] {
+        let options = Options::from_chat(&json!({"thinking":{"type":"enabled"}, "reasoning_effort":name})).unwrap();
+        assert_eq!(options.effort().unwrap(), effort);
+    }
+    for unsupported in ["medium", "max"] {
+        assert!(Options::from_chat(&json!({"thinking":{"type":"enabled"}, "reasoning_effort":unsupported})).is_err());
+    }
+}
+
+#[test]
 fn off_prefix_and_conflicting_controls() {
     let options = Options { reasoning_effort: Some(Effort::Off), ..Default::default() };
     let segments = render(&[], &options).unwrap();

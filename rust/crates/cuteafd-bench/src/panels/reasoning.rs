@@ -25,6 +25,7 @@ fn family_levels(family: Option<&str>) -> Vec<(String, Value)> {
             (75, "xhigh 75"), (100, "max 100")].into_iter().map(|(n, label)| (label.to_string(),
             json!({"thinking": {"type": "enabled"}, "reasoning_effort": n})))).collect(),
         Some("qwen4") => named(&["low", "medium", "xhigh"]),
+        Some("qwen4_moe") => named(&["low", "high", "xhigh"]),
         Some("mimo_v2") => vec![off, ("on".into(), json!({"thinking": {"type": "enabled"}}))],
         _ => named(&["low", "high", "max"]),
     }
@@ -230,6 +231,22 @@ impl Panel for Reasoning {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_moe_reasoning_uses_native_chat_levels() {
+        let mut info = ServerInfo { family: Some("qwen4_moe".into()), ..Default::default() };
+        assert_eq!(levels(&info), vec![
+            ("off".into(), json!({"thinking":{"type":"disabled"}})),
+            ("low".into(), json!({"thinking":{"type":"enabled"}, "reasoning_effort":"low"})),
+            ("high".into(), json!({"thinking":{"type":"enabled"}, "reasoning_effort":"high"})),
+            ("xhigh".into(), json!({"thinking":{"type":"enabled"}, "reasoning_effort":"xhigh"})),
+        ]);
+        info.configuration.supports_thinking_off = Some(false);
+        assert_eq!(levels(&info).iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(),
+            ["low", "high", "xhigh"]);
+        assert_eq!(family_levels(Some("qwen4")).iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(),
+            ["off", "low", "medium", "xhigh"]);
+    }
 
     #[test]
     fn puzzles_have_checked_answers() {

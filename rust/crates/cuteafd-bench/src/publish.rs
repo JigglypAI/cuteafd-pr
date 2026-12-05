@@ -36,6 +36,7 @@ pub fn family_title(family: &str) -> &str {
         "mimo_v2" => "MiMo V2",
         "muse_spark" => "Muse Spark",
         "qwen4" => "Qwen 3.8",
+        "qwen4_moe" => "Qwen4 MoE",
         "qwen3_5" => "Qwen 3.5 / 3.8 dense",
         "kimi_k3" => "Kimi K3",
         "step5" => "Step-5",
@@ -615,8 +616,8 @@ fn link(dir: &Path, file: &str) -> String {
 }
 
 /// Family display order.
-const FAMILIES: [&str; 17] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mistral_large4",
-    "mimo_v2", "qwen4", "kimi_k3", "step5", "muse_spark", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3", "hy4_flash", "hy4",
+const FAMILIES: [&str; 18] = ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "mistral_large4",
+    "mimo_v2", "qwen4", "qwen4_moe", "kimi_k3", "step5", "muse_spark", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3", "hy4_flash", "hy4",
     "ernie55_flash"];
 
 fn without_release_candidate(name: &str) -> &str {
@@ -1145,6 +1146,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn qwen4_moe_named_publication_page_uses_only_its_own_family() {
+        assert_eq!(family_title("qwen4_moe"), "Qwen4 MoE");
+        assert_eq!(family_title("qwen4"), "Qwen 3.8");
+        assert_eq!(FAMILIES.iter().filter(|&&f| f == "qwen4_moe").count(), 1);
+
+        // Publication mechanics only, using the existing rendering fixture
+        // in a private temp directory; this is not a qualification report.
+        let root = tempfile::tempdir().unwrap();
+        let pages = root.path().join("docs/models");
+        std::fs::create_dir_all(&pages).unwrap();
+        let text = "| Version | Date | Change | Basic eval |\n| --- | --- | --- | --- |\n| v1 | date | change | pending |\n";
+        let page = pages.join("qwen4_moe.md");
+        let other = pages.join("qwen4.md");
+        std::fs::write(&page, text).unwrap();
+        std::fs::write(&other, text).unwrap();
+        let mut card = qwen("moe-min", 1, 0, None);
+        card.dir = PathBuf::from("benchmarks/qwen4_moe/moe-min");
+        card.report.server.family = Some("qwen4_moe".into());
+        card.report.server.model = "Qwen/Qwen4-35B-A3B-FP8".into();
+        card.report.server.build.release = Some("v2.0.0-rc1".into());
+        let matrix = one_row_of(&card);
+        assert!(index(std::slice::from_ref(&card)).contains("## Qwen4 MoE"));
+        family_pages_with_row(root.path(), &[card], &matrix, Some("v2"), None).unwrap();
+        let updated = std::fs::read_to_string(page).unwrap();
+        assert!(updated.contains("moe-min/card.svg"), "{updated}");
+        assert_eq!(std::fs::read_to_string(other).unwrap(), text);
+    }
 
     #[test]
     fn release_smoke_families_have_named_publication_pages() {

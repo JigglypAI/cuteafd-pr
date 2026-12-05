@@ -414,7 +414,7 @@ impl Probe {
             r.engine = Some(engine.to_owned());
             r.prompt_ids = prompt_ids.to_vec();
             r.cached_tokens = cached_tokens;
-            if matches!(engine, "mimo_v2" | "glm5_flash" | "qwen4" | "deepseek_v41") { r.cold_steps = self.spec.cold_steps.clone(); }
+            if matches!(engine, "mimo_v2" | "glm5_flash" | "qwen4" | "qwen4_moe" | "deepseek_v41") { r.cold_steps = self.spec.cold_steps.clone(); }
             r.cold = self.spec.cold;
             r.no_speculation = self.spec.no_speculation;
         });
@@ -827,7 +827,7 @@ mod tests {
                 ProbeColdStep { end: 9, decode: true }, ProbeColdStep { end: 12, decode: false }],
             ..Default::default() };
         assert!(spec.validate_cold_steps(12, 8, 2).is_ok());
-        for engine in ["mimo_v2", "glm5_flash", "qwen4", "deepseek_v41"] {
+        for engine in ["mimo_v2", "glm5_flash", "qwen4", "qwen4_moe", "deepseek_v41"] {
             let probe = Probe::new(spec.clone());
             probe.admitted(engine, &[0; 12], 0);
             assert_eq!(probe.record().cold_steps, spec.cold_steps);
