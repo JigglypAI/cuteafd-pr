@@ -351,6 +351,7 @@ def session(args, identity):
                     diagnosis=diag,
                     parent_head=parent_head,
                     child_head=_git_head_or_none(REPO),
+                    repo=REPO,
                 )
                 new_transition = run_lineage.transitions[-1]
             else:

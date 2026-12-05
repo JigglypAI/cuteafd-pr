@@ -28,7 +28,7 @@ from ergo import (
     run as ergo_run,
     transfer,
 )
-from ernie55_flash.identity import digest
+from ernie55_flash.identity import committed_files, digest
 from kimi_k3.uniform_k2.storage import assemble_shard, atomic_json, read_header, sha256_file
 from test_hy4_mc_export import packed as make_packed
 
@@ -37,19 +37,45 @@ QUANT = Path(transfer.__file__).resolve().parents[1]
 FIXTURE_SAFETENSORS = QUANT.parent / "rust/crates/cuteafd-daemon/src/families/muse_spark/fixtures/model.safetensors"
 
 
-def _make_identity(*, code_overrides=None, fork_rev=None, ext_sha=None, down_qual_sha=None):
-    code = {
-        path: hashlib.sha256(f"parent:{path}".encode()).hexdigest()
-        for path in sorted(set(ergo_run.NUMERICAL_FILES))
-        if path != "quantization/ergo/lineage.py"
+def _make_fork_lock(*, rev: str | None = None, tree_sha: str | None = None) -> dict:
+    return {
+        "schema": 1,
+        "repository": lineage.GPTQ_REPOSITORY,
+        "revision": rev or "41ef32ac0fe9206dc5e6cca729815931846fe3cc",
+        "source_tree_sha256": tree_sha or ("2" * 64),
     }
-    code["quantization/ergo/run.py"] = hashlib.sha256(b"run-v1").hexdigest()
-    code["quantization/ergo/dataflow.py"] = hashlib.sha256(b"dataflow-v1").hexdigest()
-    code["quantization/ergo/experts.py"] = hashlib.sha256(b"experts-v1").hexdigest()
-    code["quantization/ergo/run-maxq.sh"] = hashlib.sha256(b"run-maxq-v1").hexdigest()
+
+
+def _lock_bytes(lock_obj: dict) -> bytes:
+    return (json.dumps(lock_obj, indent=2) + "\n").encode()
+
+
+def _make_identity(
+    *,
+    code_overrides=None,
+    fork_rev=None,
+    fork_tree_sha=None,
+    ext_sha=None,
+    down_qual_sha=None,
+    code=None,
+):
+    fork = _make_fork_lock(rev=fork_rev, tree_sha=fork_tree_sha)
+    if code is None:
+        code = {
+            path: hashlib.sha256(f"parent:{path}".encode()).hexdigest()
+            for path in sorted(set(ergo_run.NUMERICAL_FILES))
+            if path != "quantization/ergo/lineage.py"
+        }
+        code["quantization/ergo/run.py"] = hashlib.sha256(b"run-v1").hexdigest()
+        code["quantization/ergo/dataflow.py"] = hashlib.sha256(b"dataflow-v1").hexdigest()
+        code["quantization/ergo/experts.py"] = hashlib.sha256(b"experts-v1").hexdigest()
+        code["quantization/ergo/run-maxq.sh"] = hashlib.sha256(b"run-maxq-v1").hexdigest()
+        code[lineage.GPTQ_LOCK_FILE] = hashlib.sha256(_lock_bytes(fork)).hexdigest()
+    else:
+        code = dict(code)
     if code_overrides:
         code.update(code_overrides)
-    rev = fork_rev or "41ef32ac0fe9206dc5e6cca729815931846fe3cc"
+    rev = fork["revision"]
     return dict(
         source_repo=recipe.SOURCE_REPO,
         source_revision=recipe.SOURCE_REVISION,
@@ -60,11 +86,7 @@ def _make_identity(*, code_overrides=None, fork_rev=None, ext_sha=None, down_qua
         contract="v3",
         splits={"calibration": {"count": 2, "tokens": 16, "token_stream_sha256": "1" * 64}},
         code=code,
-        gptqmodel={
-            "repository": "https://github.com/tpurtell/GPTQModel.git",
-            "revision": rev,
-            "source_tree_sha256": "2" * 64,
-        },
+        gptqmodel=fork,
         extension={
             "library": "exl3.so",
             "sha256": ext_sha or ("3" * 64),
@@ -290,6 +312,7 @@ def test_mid_layer_resume_preserves_parent_stages_acks_and_validates_end_to_end(
         for path in sorted(set(ergo_run.NUMERICAL_FILES))
         if path != "quantization/ergo/lineage.py"
     }
+    parent_files[lineage.GPTQ_LOCK_FILE] = _lock_bytes(_make_fork_lock())
     child_files = dict(
         parent_files,
         **{
@@ -1301,6 +1324,7 @@ def test_i7_provenance_enforces_active_code_hashes_and_child_head(tmp_path, monk
         for path in sorted(set(ergo_run.NUMERICAL_FILES))
         if path != "quantization/ergo/lineage.py"
     }
+    parent_files[lineage.GPTQ_LOCK_FILE] = _lock_bytes(_make_fork_lock())
     child_files = dict(
         parent_files,
         **{
@@ -1488,3 +1512,779 @@ def test_i8_combine_writers_allows_empty_attested_active_continuation_writer(tmp
                 entry.unlink()
     with pytest.raises(ValueError, match="sealed frontier differs for outer"):
         _run_combine()
+
+
+def _commit_git_updates(repo_dir: Path, updates: dict[str, bytes], message: str) -> str:
+    for rel, content in sorted(updates.items()):
+        dst = repo_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(content)
+    subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "-c", "user.name=Test", "-c", "user.email=test@localhost",
+         "commit", "-qm", message],
+        check=True,
+    )
+    return subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
+
+
+def _build_real_numerical_files_repo(
+    repo_dir: Path,
+    *,
+    omit: set[str] | None = None,
+) -> tuple[str, dict[str, str], dict]:
+    """Copy every real tracked file in ``ergo_run.NUMERICAL_FILES`` into a clean git repo."""
+    omit = omit or set()
+    tracked = subprocess.check_output(
+        ["git", "-C", str(ergo_run.REPO), "ls-files", "--error-unmatch", "--", *ergo_run.NUMERICAL_FILES],
+        text=True,
+    ).splitlines()
+    assert tracked
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(repo_dir)], check=True)
+    updates = {}
+    for rel in sorted(set(tracked)):
+        if rel in omit:
+            continue
+        updates[rel] = (ergo_run.REPO / rel).read_bytes()
+    head = _commit_git_updates(repo_dir, updates, "Real NUMERICAL_FILES snapshot")
+    paths_to_check = [p for p in ergo_run.NUMERICAL_FILES if p not in omit]
+    code = committed_files(repo_dir, *paths_to_check)
+    lock_obj = json.loads((repo_dir / lineage.GPTQ_LOCK_FILE).read_bytes())
+    return head, code, lock_obj
+
+
+def test_real_numerical_files_inventory_and_orchestration_only_upgrade(tmp_path, monkeypatch):
+    # Verify third_party/gptqmodel.lock.json is in real NUMERICAL_FILES and NOT in ORCHESTRATION_UPGRADE_ALLOWLIST.
+    assert lineage.GPTQ_LOCK_FILE in ergo_run.NUMERICAL_FILES
+    assert lineage.GPTQ_LOCK_FILE not in lineage.ORCHESTRATION_UPGRADE_ALLOWLIST
+
+    repo_dir = tmp_path / "real-repo"
+    parent_head, parent_code, parent_lock = _build_real_numerical_files_repo(repo_dir)
+    assert lineage.GPTQ_LOCK_FILE in parent_code
+    assert parent_code[lineage.GPTQ_LOCK_FILE] == sha256_file(repo_dir / lineage.GPTQ_LOCK_FILE)
+
+    # When the live checkout has clean tracked NUMERICAL_FILES, verify committed_files(REPO, ...) matches identically.
+    live_dirty = subprocess.check_output(
+        ["git", "-C", str(ergo_run.REPO), "status", "--porcelain", "--untracked-files=all", "--", *ergo_run.NUMERICAL_FILES],
+        text=True,
+    )
+    if not live_dirty:
+        live_code = committed_files(ergo_run.REPO, *ergo_run.NUMERICAL_FILES)
+        assert live_code == parent_code
+        assert lineage.GPTQ_LOCK_FILE in live_code
+
+    # Commit an orchestration-only change (`run.py` + `lineage.py`) keeping the real lock file byte-identical.
+    child_head = _commit_git_updates(
+        repo_dir,
+        {
+            "quantization/ergo/run.py": (repo_dir / "quantization/ergo/run.py").read_bytes() + b"\n# orch-upgrade\n",
+            "quantization/ergo/lineage.py": (repo_dir / "quantization/ergo/lineage.py").read_bytes() + b"\n# orch-upgrade\n",
+        },
+        "Orchestration-only upgrade",
+    )
+    child_code = committed_files(repo_dir, *ergo_run.NUMERICAL_FILES)
+    assert child_code[lineage.GPTQ_LOCK_FILE] == parent_code[lineage.GPTQ_LOCK_FILE]
+
+    parent = _make_identity(
+        code=parent_code,
+        fork_rev=parent_lock["revision"],
+        fork_tree_sha=parent_lock["source_tree_sha256"],
+    )
+    parent["gptqmodel"] = deepcopy(parent_lock)
+    child = _make_identity(
+        code=child_code,
+        fork_rev=parent_lock["revision"],
+        fork_tree_sha=parent_lock["source_tree_sha256"],
+    )
+    child["gptqmodel"] = deepcopy(parent_lock)
+
+    # 1. check_compatible_identities accepts orchestration-only upgrade on real inventory.
+    lineage.check_compatible_identities(parent, child)
+
+    # 2. validate_orchestration_upgrade_qualification accepts ancestor reuse on real inventory.
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    receipt_path = tmp_path / "down-qualification.json"
+    receipt_doc = {
+        "schema": down_qualification.SCHEMA,
+        "status": "passed",
+        "binding": {
+            "producer_revision": parent_head,
+            "code_sha256": down_qualification.digest(parent["code"]),
+            "fork": parent["gptqmodel"],
+            "extension": parent["extension"],
+            "extension_receipt_sha256": "7" * 64,
+            "software": parent["software"],
+            "source_repo": recipe.SOURCE_REPO,
+            "source_revision": recipe.SOURCE_REVISION,
+        },
+    }
+    atomic_json(receipt_path, receipt_doc)
+    receipt_sha = sha256_file(receipt_path)
+    parent["down_qualification_sha256"] = receipt_sha
+    child["down_qualification_sha256"] = receipt_sha
+    atomic_json(run_root / "identity.json", parent)
+    parent_key = digest(parent)
+    child_key = digest(child)
+
+    current_bound = dict(
+        receipt_doc["binding"],
+        producer_revision=child_head,
+        code_sha256=down_qualification.digest(child["code"]),
+    )
+    monkeypatch.setattr(
+        down_qualification,
+        "validate_receipt",
+        lambda path, expected_sha, expected_binding, *, norm_eps: (
+            expected_sha if expected_binding == receipt_doc["binding"] else (_ for _ in ()).throw(AssertionError("binding"))
+        ),
+    )
+    out_sha = lineage.validate_orchestration_upgrade_qualification(
+        root=run_root,
+        resume_from_identity=parent_key,
+        receipt_path=receipt_path,
+        expected_sha=receipt_sha,
+        current_bound=current_bound,
+        current_code=child["code"],
+        current_fork=child["gptqmodel"],
+        current_extension=child["extension"],
+        norm_eps=1e-12,
+    )
+    assert out_sha == receipt_sha
+
+    prior = dict(identity_sha256=parent_key, started_at="2026-12-05T00:00:00Z", id="a1", status="failed")
+    diag_path = _write_diagnosis(tmp_path / "diag.json", prior, parent_key, extra={"parent_head": parent_head})
+    rec = lineage.record_transition(
+        run_root,
+        parent_identity=parent,
+        child_identity=child,
+        prior_attempt=prior,
+        diagnosis_path=diag_path,
+        diagnosis=json.loads(diag_path.read_text()),
+        parent_head=parent_head,
+        child_head=child_head,
+        repo=repo_dir,
+    )
+    assert rec.active_key == child_key
+    attest = provenance.capture(repo_dir, run_root, child_head, child_key)
+    att_file = tmp_path / "attest.json"
+    att_file.write_text(json.dumps(attest))
+    provenance.verify(repo_dir, run_root, att_file, sha256_file(att_file), child_key)
+
+
+def test_real_inventory_gptq_pin_bump_upgrade_end_to_end(tmp_path, monkeypatch):
+    # Exercise the exact #305 upgrade: pre-lineage parent (46 real files, no lineage.py)
+    # -> child adding lineage.py + modifying run.py + bumping third_party/gptqmodel.lock.json
+    # + updated extension['fork'] + fresh down_qualification_sha256
+    # -> grandchild orchestration-only hop reusing child's fresh down_qualification receipt.
+    repo_dir = tmp_path / "real-repo-bump"
+    parent_head, parent_code, parent_lock = _build_real_numerical_files_repo(
+        repo_dir, omit={"quantization/ergo/lineage.py"}
+    )
+    assert lineage.GPTQ_LOCK_FILE in parent_code
+    assert "quantization/ergo/lineage.py" not in parent_code
+
+    new_fork = {
+        "schema": 1,
+        "repository": lineage.GPTQ_REPOSITORY,
+        "revision": "a" * 40,
+        "source_tree_sha256": "b" * 64,
+    }
+    assert new_fork["revision"] != parent_lock["revision"]
+    child_head = _commit_git_updates(
+        repo_dir,
+        {
+            "quantization/ergo/lineage.py": (ergo_run.REPO / "quantization/ergo/lineage.py").read_bytes(),
+            "quantization/ergo/run.py": (repo_dir / "quantization/ergo/run.py").read_bytes() + b"\n# bump-305\n",
+            lineage.GPTQ_LOCK_FILE: _lock_bytes(new_fork),
+        },
+        "Bump GPTQModel pin and add hardening/lineage (#305)",
+    )
+    child_code = committed_files(repo_dir, *ergo_run.NUMERICAL_FILES)
+    assert child_code[lineage.GPTQ_LOCK_FILE] != parent_code[lineage.GPTQ_LOCK_FILE]
+
+    parent = _make_identity(
+        code=parent_code,
+        fork_rev=parent_lock["revision"],
+        fork_tree_sha=parent_lock["source_tree_sha256"],
+        ext_sha="3" * 64,
+        down_qual_sha="6" * 64,
+    )
+    parent["gptqmodel"] = deepcopy(parent_lock)
+
+    child = _make_identity(
+        code=child_code,
+        fork_rev=new_fork["revision"],
+        fork_tree_sha=new_fork["source_tree_sha256"],
+        ext_sha="9" * 64,
+        down_qual_sha="d" * 64,
+    )
+    child["gptqmodel"] = deepcopy(new_fork)
+
+    # 1. check_compatible_identities accepts the lockstep fork + lock + fresh qual upgrade.
+    lineage.check_compatible_identities(parent, child)
+
+    # 2. record_transition(..., repo=repo_dir) verifies committed parent & child lock blobs and commits lineage.
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    atomic_json(run_root / "identity.json", parent)
+    parent_key, child_key = digest(parent), digest(child)
+    prior1 = dict(identity_sha256=parent_key, started_at="2026-12-05T00:00:00Z", id="a1", status="failed")
+    diag1 = _write_diagnosis(
+        tmp_path / "diag1.json",
+        prior1,
+        parent_key,
+        extra={"parent_head": parent_head, "target_identity_sha256": child_key},
+    )
+    recorded = lineage.record_transition(
+        run_root,
+        parent_identity=parent,
+        child_identity=child,
+        prior_attempt=prior1,
+        diagnosis_path=diag1,
+        diagnosis=json.loads(diag1.read_text()),
+        parent_head=parent_head,
+        child_head=child_head,
+        repo=repo_dir,
+    )
+    assert recorded.ordered_keys == (parent_key, child_key)
+    reloaded = lineage.load_lineage(run_root)
+    assert reloaded is not None and reloaded.active_key == child_key
+
+    # 3. provenance.capture and provenance.verify succeed at child_head against real checkout.
+    attest = provenance.capture(repo_dir, run_root, child_head, child_key)
+    assert attest["code"][lineage.GPTQ_LOCK_FILE]["sha256"] == child_code[lineage.GPTQ_LOCK_FILE]
+    att_file = tmp_path / "attest-child.json"
+    att_file.write_text(json.dumps(attest))
+    provenance.verify(repo_dir, run_root, att_file, sha256_file(att_file), child_key)
+
+    # 4. Also exercise a full 47-file parent -> fork bump -> follow-up orchestration-only hop reusing child's qual.
+    run_root2 = tmp_path / "run-full"
+    run_root2.mkdir()
+    repo_full = tmp_path / "repo-full"
+    parent_full_head, parent_full_code, parent_full_lock = _build_real_numerical_files_repo(repo_full)
+    c2_head = _commit_git_updates(
+        repo_full,
+        {
+            "quantization/ergo/run.py": (repo_full / "quantization/ergo/run.py").read_bytes() + b"\n# bump-full\n",
+            lineage.GPTQ_LOCK_FILE: _lock_bytes(new_fork),
+        },
+        "Full-inventory GPTQ bump",
+    )
+    c2_code = committed_files(repo_full, *ergo_run.NUMERICAL_FILES)
+    p2 = _make_identity(
+        code=parent_full_code,
+        fork_rev=parent_full_lock["revision"],
+        fork_tree_sha=parent_full_lock["source_tree_sha256"],
+        down_qual_sha="6" * 64,
+    )
+    p2["gptqmodel"] = deepcopy(parent_full_lock)
+    c2 = _make_identity(
+        code=c2_code,
+        fork_rev=new_fork["revision"],
+        fork_tree_sha=new_fork["source_tree_sha256"],
+        ext_sha="9" * 64,
+        down_qual_sha="d" * 64,
+    )
+    c2["gptqmodel"] = deepcopy(new_fork)
+    c2_receipt_doc = {
+        "schema": down_qualification.SCHEMA,
+        "status": "passed",
+        "binding": {
+            "producer_revision": c2_head,
+            "code_sha256": down_qualification.digest(c2["code"]),
+            "fork": c2["gptqmodel"],
+            "extension": c2["extension"],
+            "extension_receipt_sha256": "e" * 64,
+            "software": c2["software"],
+            "source_repo": recipe.SOURCE_REPO,
+            "source_revision": recipe.SOURCE_REVISION,
+        },
+    }
+    c2_receipt_path = tmp_path / "c2-down-qual.json"
+    atomic_json(c2_receipt_path, c2_receipt_doc)
+    c2_receipt_sha = sha256_file(c2_receipt_path)
+    c2["down_qualification_sha256"] = c2_receipt_sha
+
+    atomic_json(run_root2 / "identity.json", p2)
+    p2_key, c2_key = digest(p2), digest(c2)
+    prior_p2 = dict(identity_sha256=p2_key, started_at="2026-12-05T00:00:00Z", id="p2", status="failed")
+    diag_p2 = _write_diagnosis(tmp_path / "diag-p2.json", prior_p2, p2_key, extra={"parent_head": parent_full_head})
+    lineage.record_transition(
+        run_root2,
+        parent_identity=p2,
+        child_identity=c2,
+        prior_attempt=prior_p2,
+        diagnosis_path=diag_p2,
+        diagnosis=json.loads(diag_p2.read_text()),
+        parent_head=parent_full_head,
+        child_head=c2_head,
+        repo=repo_full,
+    )
+    gc_head = _commit_git_updates(
+        repo_full,
+        {"quantization/ergo/run.py": (repo_full / "quantization/ergo/run.py").read_bytes() + b"\n# hop-3-full\n"},
+        "Follow-up orchestration-only hop",
+    )
+    gc_code = committed_files(repo_full, *ergo_run.NUMERICAL_FILES)
+    assert gc_code[lineage.GPTQ_LOCK_FILE] == c2_code[lineage.GPTQ_LOCK_FILE]
+    gc = deepcopy(c2)
+    gc["code"] = gc_code
+    gc_key = digest(gc)
+    monkeypatch.setattr(
+        down_qualification,
+        "validate_receipt",
+        lambda path, expected_sha, expected_binding, *, norm_eps: (
+            expected_sha if expected_binding == c2_receipt_doc["binding"] else (_ for _ in ()).throw(AssertionError("binding"))
+        ),
+    )
+    assert lineage.validate_orchestration_upgrade_qualification(
+        root=run_root2,
+        resume_from_identity=c2_key,
+        receipt_path=c2_receipt_path,
+        expected_sha=c2_receipt_sha,
+        current_bound=dict(c2_receipt_doc["binding"], producer_revision=gc_head, code_sha256=down_qualification.digest(gc_code)),
+        current_code=gc_code,
+        current_fork=gc["gptqmodel"],
+        current_extension=gc["extension"],
+        norm_eps=1e-12,
+    ) == c2_receipt_sha
+    prior_c2 = dict(identity_sha256=c2_key, started_at="2026-12-05T01:00:00Z", id="c2", status="failed")
+    diag_c2 = _write_diagnosis(tmp_path / "diag-c2.json", prior_c2, c2_key, extra={"parent_head": c2_head})
+    hop2 = lineage.record_transition(
+        run_root2,
+        parent_identity=c2,
+        child_identity=gc,
+        prior_attempt=prior_c2,
+        diagnosis_path=diag_c2,
+        diagnosis=json.loads(diag_c2.read_text()),
+        parent_head=c2_head,
+        child_head=gc_head,
+        repo=repo_full,
+    )
+    assert hop2.ordered_keys == (p2_key, c2_key, gc_key)
+    attest_gc = provenance.capture(repo_full, run_root2, gc_head, gc_key)
+    att_gc_file = tmp_path / "attest-gc.json"
+    att_gc_file.write_text(json.dumps(attest_gc))
+    provenance.verify(repo_full, run_root2, att_gc_file, sha256_file(att_gc_file), gc_key)
+
+
+def test_gptq_lock_and_fork_negative_cases_fail_closed(tmp_path, monkeypatch):
+    repo_dir = tmp_path / "real-repo-neg"
+    parent_head, parent_code, parent_lock = _build_real_numerical_files_repo(repo_dir)
+    new_fork = {
+        "schema": 1,
+        "repository": lineage.GPTQ_REPOSITORY,
+        "revision": "c" * 40,
+        "source_tree_sha256": "d" * 64,
+    }
+    new_lock_sha = hashlib.sha256(_lock_bytes(new_fork)).hexdigest()
+    assert new_lock_sha != parent_code[lineage.GPTQ_LOCK_FILE]
+
+    parent = _make_identity(
+        code=parent_code,
+        fork_rev=parent_lock["revision"],
+        fork_tree_sha=parent_lock["source_tree_sha256"],
+        ext_sha="3" * 64,
+        down_qual_sha="6" * 64,
+    )
+    parent["gptqmodel"] = deepcopy(parent_lock)
+
+    valid_bump = _make_identity(
+        code=dict(
+            parent_code,
+            **{
+                "quantization/ergo/run.py": hashlib.sha256(b"run-bumped").hexdigest(),
+                lineage.GPTQ_LOCK_FILE: new_lock_sha,
+            },
+        ),
+        fork_rev=new_fork["revision"],
+        fork_tree_sha=new_fork["source_tree_sha256"],
+        ext_sha="9" * 64,
+        down_qual_sha="e" * 64,
+    )
+    valid_bump["gptqmodel"] = deepcopy(new_fork)
+    lineage.check_compatible_identities(parent, valid_bump)
+
+    # 1. third_party/gptqmodel.lock.json changed WITHOUT gptqmodel fork change (including formatting-only change!).
+    reformatted_lock_sha = hashlib.sha256(json.dumps(parent_lock, separators=(",", ":")).encode()).hexdigest()
+    assert reformatted_lock_sha != parent_code[lineage.GPTQ_LOCK_FILE]
+    lock_only_child = deepcopy(parent)
+    lock_only_child["code"][lineage.GPTQ_LOCK_FILE] = reformatted_lock_sha
+    with pytest.raises(ValueError, match="without an audited GPTQModel fork upgrade"):
+        lineage.check_compatible_identities(parent, lock_only_child)
+
+    # 2. gptqmodel fork changed WITHOUT third_party/gptqmodel.lock.json changing.
+    fork_without_lock = deepcopy(valid_bump)
+    fork_without_lock["code"][lineage.GPTQ_LOCK_FILE] = parent_code[lineage.GPTQ_LOCK_FILE]
+    with pytest.raises(ValueError, match=r"requires third_party/gptqmodel\.lock\.json digest in code inventory to change"):
+        lineage.check_compatible_identities(parent, fork_without_lock)
+
+    # 3. gptqmodel fork + lock changed WITHOUT fresh down_qualification_sha256 (reusing parent's qual SHA).
+    reused_qual = deepcopy(valid_bump)
+    reused_qual["down_qualification_sha256"] = parent["down_qualification_sha256"]
+    with pytest.raises(ValueError, match="fresh down_qualification_sha256"):
+        lineage.check_compatible_identities(parent, reused_qual)
+
+    # 4. gptqmodel fork + lock changed trying to reuse parent qual via validate_orchestration_upgrade_qualification.
+    run_root = tmp_path / "run-qual"
+    run_root.mkdir()
+    receipt_path = tmp_path / "qual.json"
+    receipt_doc = {
+        "schema": down_qualification.SCHEMA,
+        "status": "passed",
+        "binding": {
+            "producer_revision": parent_head,
+            "code_sha256": down_qualification.digest(parent["code"]),
+            "fork": parent["gptqmodel"],
+            "extension": parent["extension"],
+            "extension_receipt_sha256": "7" * 64,
+            "software": parent["software"],
+            "source_repo": recipe.SOURCE_REPO,
+            "source_revision": recipe.SOURCE_REVISION,
+        },
+    }
+    atomic_json(receipt_path, receipt_doc)
+    receipt_sha = sha256_file(receipt_path)
+    parent_for_qual = deepcopy(parent)
+    parent_for_qual["down_qualification_sha256"] = receipt_sha
+    atomic_json(run_root / "identity.json", parent_for_qual)
+    monkeypatch.setattr(down_qualification, "validate_receipt", lambda *a, **kw: pytest.fail("must fail closed"))
+    with pytest.raises(ValueError, match="re-run ergo.down_qualification"):
+        lineage.validate_orchestration_upgrade_qualification(
+            root=run_root,
+            resume_from_identity=digest(parent_for_qual),
+            receipt_path=receipt_path,
+            expected_sha=receipt_sha,
+            current_bound=dict(receipt_doc["binding"], code_sha256=down_qualification.digest(valid_bump["code"])),
+            current_code=valid_bump["code"],
+            current_fork=valid_bump["gptqmodel"],
+            current_extension=valid_bump["extension"],
+            norm_eps=1e-12,
+        )
+    # Also enforce direct _check_code_upgrade_only guard when for_qualification=True!
+    with pytest.raises(ValueError, match="qualification reuse cannot allow"):
+        lineage._check_code_upgrade_only(
+            parent["code"], valid_bump["code"], for_qualification=True, allow_gptq_lock_change=True
+        )
+    with pytest.raises(ValueError, match=r"immutable numerical file third_party/gptqmodel\.lock\.json changed"):
+        lineage._check_code_upgrade_only(
+            parent["code"], valid_bump["code"], for_qualification=True, allow_gptq_lock_change=False
+        )
+
+    # 5. gptqmodel fork changed with mismatched or missing extension['fork'] (on child or parent).
+    bad_child_ext_fork = deepcopy(valid_bump)
+    bad_child_ext_fork["extension"]["fork"] = parent_lock["revision"]
+    with pytest.raises(ValueError, match="extension fork differs from gptqmodel revision"):
+        lineage.check_compatible_identities(parent, bad_child_ext_fork)
+
+    missing_child_ext_fork = deepcopy(valid_bump)
+    del missing_child_ext_fork["extension"]["fork"]
+    with pytest.raises(ValueError, match="extension fork differs from gptqmodel revision"):
+        lineage.check_compatible_identities(parent, missing_child_ext_fork)
+
+    bad_parent_ext_fork = deepcopy(parent)
+    bad_parent_ext_fork["extension"]["fork"] = "f" * 40
+    with pytest.raises(ValueError, match="extension fork differs from gptqmodel revision"):
+        lineage.check_compatible_identities(bad_parent_ext_fork, valid_bump)
+
+    # 6. Extension changed without fresh down_qualification_sha256 fails closed.
+    rebuilt_ext_same_qual = deepcopy(parent)
+    rebuilt_ext_same_qual["extension"]["sha256"] = "9" * 64
+    with pytest.raises(ValueError, match="fresh down_qualification_sha256"):
+        lineage.check_compatible_identities(parent, rebuilt_ext_same_qual)
+
+    # 7. Invalid gptqmodel provenance on parent or child fails closed.
+    bad_old_fork = deepcopy(valid_bump)
+    bad_old_fork["gptqmodel"]["revision"] = down_qualification.OLD_FORK
+    bad_old_fork["extension"]["fork"] = down_qualification.OLD_FORK
+    with pytest.raises(ValueError, match="valid fixed child GPTQModel revision"):
+        lineage.check_compatible_identities(parent, bad_old_fork)
+
+    bad_parent_old_fork = deepcopy(parent)
+    bad_parent_old_fork["gptqmodel"]["revision"] = down_qualification.OLD_FORK
+    bad_parent_old_fork["extension"]["fork"] = down_qualification.OLD_FORK
+    with pytest.raises(ValueError, match="valid fixed parent GPTQModel revision"):
+        lineage.check_compatible_identities(bad_parent_old_fork, valid_bump)
+
+    bad_repo = deepcopy(valid_bump)
+    bad_repo["gptqmodel"]["repository"] = "https://example.invalid/evil/GPTQModel.git"
+    with pytest.raises(ValueError, match="repository differs from pinned fork"):
+        lineage.check_compatible_identities(parent, bad_repo)
+
+    bad_tree = deepcopy(valid_bump)
+    bad_tree["gptqmodel"]["source_tree_sha256"] = "not-64-hex"
+    with pytest.raises(ValueError, match="source_tree_sha256 is invalid"):
+        lineage.check_compatible_identities(parent, bad_tree)
+
+    missing_child_fork = deepcopy(valid_bump)
+    del missing_child_fork["gptqmodel"]
+    with pytest.raises(ValueError, match="fork provenance must be present on both"):
+        lineage.check_compatible_identities(parent, missing_child_fork)
+
+    # 8. Dropping or adding third_party/gptqmodel.lock.json fails closed (both with and without fork bump).
+    dropped_lock_same_fork = deepcopy(parent)
+    del dropped_lock_same_fork["code"][lineage.GPTQ_LOCK_FILE]
+    dropped_lock_same_fork["code"]["quantization/ergo/run.py"] = hashlib.sha256(b"run-2").hexdigest()
+    with pytest.raises(ValueError, match="cannot add or drop tracked lock file"):
+        lineage.check_compatible_identities(parent, dropped_lock_same_fork)
+
+    dropped_lock_bump = deepcopy(valid_bump)
+    del dropped_lock_bump["code"][lineage.GPTQ_LOCK_FILE]
+    with pytest.raises(ValueError, match="cannot add or drop tracked lock file"):
+        lineage.check_compatible_identities(parent, dropped_lock_bump)
+
+    parent_without_lock = deepcopy(parent)
+    del parent_without_lock["code"][lineage.GPTQ_LOCK_FILE]
+    with pytest.raises(ValueError, match="cannot add or drop tracked lock file"):
+        lineage.check_compatible_identities(parent_without_lock, valid_bump)
+
+    child_without_lock = deepcopy(valid_bump)
+    del child_without_lock["code"][lineage.GPTQ_LOCK_FILE]
+    with pytest.raises(ValueError, match=r"requires third_party/gptqmodel\.lock\.json digest"):
+        lineage.check_compatible_identities(parent_without_lock, child_without_lock)
+
+
+def test_record_transition_and_provenance_verify_committed_gptq_lock_blobs(tmp_path, monkeypatch):
+    repo_dir = tmp_path / "git-lock-verify"
+    parent_head, parent_code, parent_lock = _build_real_numerical_files_repo(repo_dir)
+
+    child_fork = {
+        "schema": 1,
+        "repository": lineage.GPTQ_REPOSITORY,
+        "revision": "a" * 40,
+        "source_tree_sha256": "b" * 64,
+    }
+    child_head = _commit_git_updates(
+        repo_dir,
+        {
+            "quantization/ergo/run.py": (repo_dir / "quantization/ergo/run.py").read_bytes() + b"\n# bump\n",
+            lineage.GPTQ_LOCK_FILE: _lock_bytes(child_fork),
+        },
+        "Commit bumped GPTQModel lock",
+    )
+    child_code = committed_files(repo_dir, *ergo_run.NUMERICAL_FILES)
+
+    parent = _make_identity(
+        code=parent_code,
+        fork_rev=parent_lock["revision"],
+        fork_tree_sha=parent_lock["source_tree_sha256"],
+        down_qual_sha="6" * 64,
+    )
+    parent["gptqmodel"] = deepcopy(parent_lock)
+    child = _make_identity(
+        code=child_code,
+        fork_rev=child_fork["revision"],
+        fork_tree_sha=child_fork["source_tree_sha256"],
+        ext_sha="9" * 64,
+        down_qual_sha="d" * 64,
+    )
+    child["gptqmodel"] = deepcopy(child_fork)
+
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    atomic_json(run_root / "identity.json", parent)
+    parent_key = digest(parent)
+    prior = dict(identity_sha256=parent_key, started_at="2026-12-05T00:00:00Z", id="a1", status="failed")
+
+    def _attempt_record(p_ident, c_ident, *, p_head, c_head, repo):
+        p_key = digest(p_ident)
+        p_prior = dict(prior, identity_sha256=p_key)
+        d_path = _write_diagnosis(
+            tmp_path / f"diag-{hashlib.sha256(f'{p_key}:{digest(c_ident)}:{p_head}:{c_head}'.encode()).hexdigest()[:8]}.json",
+            p_prior,
+            p_key,
+            extra={"parent_head": p_head} if p_head is not None else None,
+        )
+        return lineage.record_transition(
+            run_root,
+            parent_identity=p_ident,
+            child_identity=c_ident,
+            prior_attempt=p_prior,
+            diagnosis_path=d_path,
+            diagnosis=json.loads(d_path.read_text()),
+            parent_head=p_head,
+            child_head=c_head,
+            repo=repo,
+        )
+
+    # 1. Forged child["code"][GPTQ_LOCK_FILE] fails closed and leaves disk untouched.
+    forged_child_sha = deepcopy(child)
+    forged_child_sha["code"][lineage.GPTQ_LOCK_FILE] = "f" * 64
+    with pytest.raises(ValueError, match="digest for child differs"):
+        _attempt_record(parent, forged_child_sha, p_head=parent_head, c_head=child_head, repo=repo_dir)
+    assert not (run_root / "lineage.json").exists()
+    assert not (run_root / "failures").exists()
+    assert not (run_root / "diagnoses").exists()
+
+    # 2. Forged child["gptqmodel"] (even when child["code"][GPTQ_LOCK_FILE] matches the real committed blob!) fails closed.
+    forged_child_fork = deepcopy(child)
+    forged_child_fork["gptqmodel"]["source_tree_sha256"] = "e" * 64
+    with pytest.raises(ValueError, match="contents for child differ"):
+        _attempt_record(parent, forged_child_fork, p_head=parent_head, c_head=child_head, repo=repo_dir)
+    assert not (run_root / "lineage.json").exists()
+
+    # 3. child_head=None verifies working-tree lock file and rejects forged digest/content.
+    with pytest.raises(ValueError, match="digest for child differs"):
+        _attempt_record(parent, forged_child_sha, p_head=parent_head, c_head=None, repo=repo_dir)
+    with pytest.raises(ValueError, match="contents for child differ"):
+        _attempt_record(parent, forged_child_fork, p_head=parent_head, c_head=None, repo=repo_dir)
+
+    # 4. Non-existent parent_head fails closed when repo is provided.
+    with pytest.raises(ValueError, match="unable to inspect committed"):
+        _attempt_record(parent, child, p_head="0" * 40, c_head=child_head, repo=repo_dir)
+
+    # 5. Valid parent_head pointing to wrong lock blob (e.g. child_head passed as parent_head) fails closed!
+    with pytest.raises(ValueError, match="digest for parent differs"):
+        _attempt_record(parent, child, p_head=child_head, c_head=child_head, repo=repo_dir)
+
+    # 6. Symlink third_party/gptqmodel.lock.json in a git commit fails closed!
+    symlink_repo = tmp_path / "symlink-repo"
+    s_parent_head, _, _ = _build_real_numerical_files_repo(symlink_repo)
+    (symlink_repo / "other-lock.json").write_bytes(_lock_bytes(child_fork))
+    (symlink_repo / lineage.GPTQ_LOCK_FILE).unlink()
+    (symlink_repo / lineage.GPTQ_LOCK_FILE).symlink_to("../other-lock.json")
+    subprocess.run(["git", "-C", str(symlink_repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(symlink_repo), "-c", "user.name=Test", "-c", "user.email=test@localhost",
+         "commit", "-qm", "Symlink lock file"],
+        check=True,
+    )
+    symlink_head = subprocess.check_output(["git", "-C", str(symlink_repo), "rev-parse", "HEAD"], text=True).strip()
+    with pytest.raises(ValueError, match="unexpected committed .* entry"):
+        _attempt_record(parent, child, p_head=s_parent_head, c_head=symlink_head, repo=symlink_repo)
+
+    # 7. provenance.capture() rejects mismatch between checkout lock JSON and recorded active/frozen gptqmodel!
+    # 7a. Lineage mode: record transition without repo (simulating pre-existing tampered/mismatched lineage.json),
+    #     where code[GPTQ_LOCK_FILE] matches checkout blob SHA256, but active['gptqmodel'] differs from lock JSON!
+    tampered_root = tmp_path / "tampered-lineage-root"
+    tampered_root.mkdir()
+    atomic_json(tampered_root / "identity.json", parent)
+    diag_forged = _write_diagnosis(tmp_path / "diag-forged.json", prior, parent_key)
+    lineage.record_transition(
+        tampered_root,
+        parent_identity=parent,
+        child_identity=forged_child_fork,
+        prior_attempt=prior,
+        diagnosis_path=diag_forged,
+        diagnosis=json.loads(diag_forged.read_text()),
+        parent_head=parent_head,
+        child_head=child_head,
+        repo=None,
+    )
+    with pytest.raises(ValueError, match=r"third_party/gptqmodel\.lock\.json differs from recorded gptqmodel provenance"):
+        provenance.capture(repo_dir, tampered_root, child_head, digest(forged_child_fork))
+
+    # 7b. Non-lineage (frozen) mode: frozen['gptqmodel'] differs from checkout lock JSON -> fails closed!
+    frozen_root = tmp_path / "frozen-mismatch-root"
+    frozen_root.mkdir()
+    bad_frozen = deepcopy(child)
+    bad_frozen["gptqmodel"]["source_tree_sha256"] = "1" * 64
+    atomic_json(frozen_root / "identity.json", bad_frozen)
+    with pytest.raises(ValueError, match=r"third_party/gptqmodel\.lock\.json differs from recorded gptqmodel provenance"):
+        provenance.capture(repo_dir, frozen_root, child_head, digest(bad_frozen))
+
+    # 7c. Non-JSON lock file in checkout fails provenance.capture() closed!
+    bad_json_repo = tmp_path / "bad-json-repo"
+    _build_real_numerical_files_repo(bad_json_repo)
+    bj_head = _commit_git_updates(bad_json_repo, {lineage.GPTQ_LOCK_FILE: b"not-json\n"}, "Corrupt lock JSON")
+    bj_code = committed_files(bad_json_repo, *ergo_run.NUMERICAL_FILES)
+    bj_root = tmp_path / "bad-json-root"
+    bj_root.mkdir()
+    bj_ident = _make_identity(code=bj_code)
+    atomic_json(bj_root / "identity.json", bj_ident)
+    with pytest.raises(ValueError, match="not valid JSON"):
+        provenance.capture(bad_json_repo, bj_root, bj_head, digest(bj_ident))
+
+    # 8. Verify ergo_run.session wires repo=REPO into lineage.record_transition (rejects forged lock, accepts real).
+    sess_root = tmp_path / "sess-repo-wire"
+    with pytest.raises(RuntimeError, match="stop"):
+        with ergo_run.session(SimpleNamespace(root=sess_root, diagnosis=None), parent):
+            raise RuntimeError("stop")
+    sess_prior = json.loads((sess_root / "attempt.json").read_text())
+    sess_diag = _write_diagnosis(
+        tmp_path / "sess-diag.json", sess_prior, parent_key, extra={"parent_head": parent_head}
+    )
+    monkeypatch.setattr(ergo_run, "REPO", repo_dir)
+    with pytest.raises(ValueError, match="digest for child differs"):
+        with ergo_run.session(
+            SimpleNamespace(root=sess_root, diagnosis=sess_diag, resume_from_identity=parent_key),
+            forged_child_sha,
+        ):
+            pass
+    assert not (sess_root / "lineage.json").exists()
+    with ergo_run.session(
+        SimpleNamespace(root=sess_root, diagnosis=sess_diag, resume_from_identity=parent_key),
+        child,
+    ):
+        pass
+    assert lineage.load_lineage(sess_root).active_key == digest(child)
+
+
+def test_exhaustive_real_numerical_files_immutability_loop(tmp_path):
+    repo_dir = tmp_path / "real-repo-exhaustive"
+    _, base_code, base_lock = _build_real_numerical_files_repo(repo_dir)
+
+    immutable_files = sorted(
+        path
+        for path in base_code
+        if path not in lineage.ORCHESTRATION_UPGRADE_ALLOWLIST and path != lineage.GPTQ_LOCK_FILE
+    )
+    assert len(immutable_files) >= 35
+    assert {
+        "quantization/ergo/production_core.py",
+        "quantization/ergo/hessian.py",
+        "quantization/ergo/recipe.py",
+        "quantization/ergo/down_qualification.py",
+        "quantization/ernie55_flash/identity.py",
+        "quantization/mc_package.py",
+    }.issubset(immutable_files)
+
+    parent = _make_identity(
+        code=base_code,
+        fork_rev=base_lock["revision"],
+        fork_tree_sha=base_lock["source_tree_sha256"],
+        down_qual_sha="6" * 64,
+    )
+    parent["gptqmodel"] = deepcopy(base_lock)
+
+    new_fork = {
+        "schema": 1,
+        "repository": lineage.GPTQ_REPOSITORY,
+        "revision": "a" * 40,
+        "source_tree_sha256": "b" * 64,
+    }
+    new_lock_sha = hashlib.sha256(_lock_bytes(new_fork)).hexdigest()
+    valid_orch_child = deepcopy(parent)
+    valid_orch_child["code"]["quantization/ergo/run.py"] = hashlib.sha256(b"run-orch-only").hexdigest()
+    valid_bump_child = _make_identity(
+        code=dict(
+            base_code,
+            **{
+                "quantization/ergo/run.py": hashlib.sha256(b"run-with-bump").hexdigest(),
+                lineage.GPTQ_LOCK_FILE: new_lock_sha,
+            },
+        ),
+        fork_rev=new_fork["revision"],
+        fork_tree_sha=new_fork["source_tree_sha256"],
+        ext_sha="9" * 64,
+        down_qual_sha="d" * 64,
+    )
+    valid_bump_child["gptqmodel"] = deepcopy(new_fork)
+    lineage.check_compatible_identities(parent, valid_orch_child)
+    lineage.check_compatible_identities(parent, valid_bump_child)
+
+    for path in immutable_files:
+        mutated_sha = hashlib.sha256(f"tampered:{path}".encode()).hexdigest()
+        assert mutated_sha != base_code[path]
+
+        bad_orch = deepcopy(valid_orch_child)
+        bad_orch["code"][path] = mutated_sha
+        with pytest.raises(ValueError, match=f"immutable numerical file: {path}"):
+            lineage.check_compatible_identities(parent, bad_orch)
+
+        bad_bump = deepcopy(valid_bump_child)
+        bad_bump["code"][path] = mutated_sha
+        with pytest.raises(ValueError, match=f"immutable numerical file: {path}"):
+            lineage.check_compatible_identities(parent, bad_bump)

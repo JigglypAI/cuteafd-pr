@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 
 import mc_package as mc
@@ -29,6 +30,8 @@ SCHEMA = "ergo-orchestration-lineage-v1"
 HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 LINEAGE_WRITER_RE = re.compile(r"^(?P<label>.+)\.lineage-(?P<short>[0-9a-f]{12})$")
+GPTQ_LOCK_FILE = "third_party/gptqmodel.lock.json"
+GPTQ_REPOSITORY = "https://github.com/tpurtell/GPTQModel.git"
 
 UPGRADEABLE_IDENTITY_KEYS = frozenset((
     "code",
@@ -87,8 +90,23 @@ def _atomic_bytes(path: Path, data: bytes) -> None:
             os.unlink(temporary)
 
 
-def _check_code_upgrade_only(old_code: dict, new_code: dict, *, for_qualification: bool = False) -> None:
-    """Fail closed if any file outside ORCHESTRATION_UPGRADE_ALLOWLIST changed, was added, or was removed."""
+def _check_code_upgrade_only(
+    old_code: dict,
+    new_code: dict,
+    *,
+    for_qualification: bool = False,
+    allow_gptq_lock_change: bool = False,
+) -> None:
+    """Fail closed if any file outside ORCHESTRATION_UPGRADE_ALLOWLIST changed, was added, or was removed.
+
+    ``third_party/gptqmodel.lock.json`` is never in ``ORCHESTRATION_UPGRADE_ALLOWLIST`` and
+    may never be added or dropped; its digest may change only when ``allow_gptq_lock_change``
+    is explicitly granted for an audited GPTQModel fork upgrade and never during qualification reuse.
+    """
+    if for_qualification and allow_gptq_lock_change:
+        raise ValueError(
+            f"qualification reuse cannot allow {GPTQ_LOCK_FILE} to change; re-run ergo.down_qualification"
+        )
     if not isinstance(old_code, dict) or not isinstance(new_code, dict) or not old_code or not new_code:
         raise ValueError("orchestration lineage code inventory must be a non-empty mapping")
     for mapping in (old_code, new_code):
@@ -100,12 +118,97 @@ def _check_code_upgrade_only(old_code: dict, new_code: dict, *, for_qualificatio
             if path in old_code and path not in new_code:
                 raise ValueError(f"orchestration upgrade cannot drop tracked orchestration file: {path}")
             continue
+        if path == GPTQ_LOCK_FILE:
+            if path not in old_code or path not in new_code:
+                if for_qualification:
+                    raise ValueError(
+                        f"immutable numerical file {path} changed; re-run ergo.down_qualification"
+                    )
+                raise ValueError(
+                    f"orchestration upgrade cannot add or drop tracked lock file: {path}"
+                )
+            if old_code[path] != new_code[path]:
+                if allow_gptq_lock_change and not for_qualification:
+                    continue
+                if for_qualification:
+                    raise ValueError(
+                        f"immutable numerical file {path} changed; re-run ergo.down_qualification"
+                    )
+                raise ValueError(
+                    f"orchestration upgrade cannot modify {path} without an audited GPTQModel fork upgrade"
+                )
+            continue
         if path not in old_code or path not in new_code or old_code[path] != new_code[path]:
             if for_qualification:
                 raise ValueError(
                     f"immutable numerical file {path} changed; re-run ergo.down_qualification"
                 )
             raise ValueError(f"orchestration upgrade cannot modify immutable numerical file: {path}")
+
+
+def _validate_fork_provenance(fork: object, label: str) -> dict:
+    if not isinstance(fork, dict):
+        raise ValueError(f"orchestration lineage {label} fork provenance must be a mapping")
+    if fork.get("repository") != GPTQ_REPOSITORY:
+        raise ValueError(f"orchestration lineage {label} GPTQModel repository differs from pinned fork")
+    rev = fork.get("revision")
+    if not isinstance(rev, str) or not HEX40.fullmatch(rev) or rev == down_qualification.OLD_FORK:
+        raise ValueError(f"orchestration upgrade requires a valid fixed {label} GPTQModel revision")
+    tree_sha = fork.get("source_tree_sha256")
+    if not isinstance(tree_sha, str) or not HEX64.fullmatch(tree_sha):
+        raise ValueError(f"orchestration lineage {label} GPTQModel source_tree_sha256 is invalid")
+    return fork
+
+
+def _read_committed_gptq_lock_bytes(repo: Path, head: str | None, *, label: str) -> bytes:
+    repo = Path(repo)
+    if head is not None:
+        if not isinstance(head, str) or not HEX40.fullmatch(head):
+            raise ValueError(f"invalid {label}_head in lineage.json")
+        tree_proc = subprocess.run(
+            ["git", "-C", str(repo), "ls-tree", "-z", head, "--", GPTQ_LOCK_FILE],
+            capture_output=True,
+            check=False,
+        )
+        if tree_proc.returncode != 0:
+            raise ValueError(f"unable to inspect committed {GPTQ_LOCK_FILE} at {label}_head {head}")
+        entries = [entry for entry in tree_proc.stdout.split(b"\0") if entry]
+        if len(entries) != 1:
+            raise ValueError(f"committed {GPTQ_LOCK_FILE} missing at {label}_head {head}")
+        info, name = entries[0].split(b"\t", 1)
+        mode, kind, _blob = info.decode().split()
+        if name.decode() != GPTQ_LOCK_FILE or kind != "blob" or mode not in ("100644", "100755"):
+            raise ValueError(f"unexpected committed {GPTQ_LOCK_FILE} entry at {label}_head {head}")
+        blob_proc = subprocess.run(
+            ["git", "-C", str(repo), "show", f"{head}:{GPTQ_LOCK_FILE}"],
+            capture_output=True,
+            check=False,
+        )
+        if blob_proc.returncode != 0:
+            raise ValueError(f"unable to read committed {GPTQ_LOCK_FILE} at {label}_head {head}")
+        return blob_proc.stdout
+    return regular(repo / GPTQ_LOCK_FILE).read_bytes()
+
+
+def _verify_committed_gptq_lock(repo: Path, head: str | None, identity: dict, *, label: str) -> None:
+    code = identity.get("code")
+    expected_sha = code.get(GPTQ_LOCK_FILE) if isinstance(code, dict) else None
+    expected_fork = identity.get("gptqmodel")
+    if not isinstance(expected_sha, str) or not HEX64.fullmatch(expected_sha) or not isinstance(expected_fork, dict):
+        raise ValueError(f"{label} identity missing {GPTQ_LOCK_FILE} or gptqmodel provenance")
+    blob = _read_committed_gptq_lock_bytes(repo, head, label=label)
+    if hashlib.sha256(blob).hexdigest() != expected_sha:
+        raise ValueError(
+            f"committed {GPTQ_LOCK_FILE} digest for {label} differs from identity code inventory"
+        )
+    try:
+        parsed = json.loads(blob)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"committed {GPTQ_LOCK_FILE} for {label} is not valid JSON") from exc
+    if parsed != expected_fork:
+        raise ValueError(
+            f"committed {GPTQ_LOCK_FILE} contents for {label} differ from identity gptqmodel provenance"
+        )
 
 
 def _now_iso() -> str:
@@ -149,7 +252,18 @@ def check_compatible_identities(parent: dict, child: dict) -> None:
     c_fixed = {k: v for k, v in child.items() if k not in UPGRADEABLE_IDENTITY_KEYS}
     if p_fixed != c_fixed:
         raise ValueError("orchestration upgrade cannot change source, corpus, recipe, bitwidths, or runtime")
-    _check_code_upgrade_only(parent.get("code"), child.get("code"), for_qualification=False)
+    has_fork = "gptqmodel" in parent or "gptqmodel" in child
+    fork_changed = False
+    p_fork = c_fork = None
+    if has_fork:
+        if "gptqmodel" not in parent or "gptqmodel" not in child:
+            raise ValueError("orchestration lineage fork provenance must be present on both parent and child")
+        p_fork = _validate_fork_provenance(parent["gptqmodel"], "parent")
+        c_fork = _validate_fork_provenance(child["gptqmodel"], "child")
+        if p_fork["repository"] != c_fork["repository"]:
+            raise ValueError("orchestration upgrade cannot change GPTQModel repository")
+        fork_changed = p_fork != c_fork
+    ext_changed = False
     if "extension" in parent or "extension" in child:
         p_ext, c_ext = parent.get("extension"), child.get("extension")
         if not isinstance(p_ext, dict) or not isinstance(c_ext, dict):
@@ -159,15 +273,40 @@ def check_compatible_identities(parent: dict, child: dict) -> None:
                 raise ValueError(f"orchestration upgrade cannot change extension {field}")
         if c_ext.get("architecture") != "12.0":
             raise ValueError("orchestration upgrade requires SM120 extension architecture")
-    if "gptqmodel" in parent or "gptqmodel" in child:
-        p_fork, c_fork = parent.get("gptqmodel"), child.get("gptqmodel")
-        if not isinstance(p_fork, dict) or not isinstance(c_fork, dict):
-            raise ValueError("orchestration lineage fork provenance must be a mapping")
-        if p_fork.get("repository") != c_fork.get("repository"):
-            raise ValueError("orchestration upgrade cannot change GPTQModel repository")
-        rev = c_fork.get("revision")
-        if not isinstance(rev, str) or not HEX40.fullmatch(rev) or rev == down_qualification.OLD_FORK:
-            raise ValueError("orchestration upgrade requires a valid fixed GPTQModel revision")
+        if has_fork:
+            if p_ext.get("fork") != p_fork["revision"] or c_ext.get("fork") != c_fork["revision"]:
+                raise ValueError("orchestration lineage extension fork differs from gptqmodel revision")
+        ext_changed = p_ext != c_ext
+    if "down_qualification_sha256" in parent or "down_qualification_sha256" in child:
+        p_qual = parent.get("down_qualification_sha256")
+        c_qual = child.get("down_qualification_sha256")
+        if (not isinstance(p_qual, str) or not HEX64.fullmatch(p_qual)
+                or not isinstance(c_qual, str) or not HEX64.fullmatch(c_qual)):
+            raise ValueError("orchestration lineage requires valid down_qualification_sha256 digests")
+    if fork_changed or ext_changed:
+        p_qual = parent.get("down_qualification_sha256")
+        c_qual = child.get("down_qualification_sha256")
+        if (not isinstance(p_qual, str) or not HEX64.fullmatch(p_qual)
+                or not isinstance(c_qual, str) or not HEX64.fullmatch(c_qual)):
+            raise ValueError("GPTQModel fork/extension upgrade requires valid down_qualification_sha256 receipts")
+        if c_qual == p_qual:
+            raise ValueError(
+                "GPTQModel fork/extension upgrade requires a fresh down_qualification_sha256 receipt"
+            )
+    _check_code_upgrade_only(
+        parent.get("code"),
+        child.get("code"),
+        for_qualification=False,
+        allow_gptq_lock_change=fork_changed,
+    )
+    if fork_changed:
+        p_code, c_code = parent["code"], child["code"]
+        if (GPTQ_LOCK_FILE not in p_code
+                or GPTQ_LOCK_FILE not in c_code
+                or p_code[GPTQ_LOCK_FILE] == c_code[GPTQ_LOCK_FILE]):
+            raise ValueError(
+                f"GPTQModel fork upgrade requires {GPTQ_LOCK_FILE} digest in code inventory to change"
+            )
 
 
 @dataclass(frozen=True)
@@ -399,6 +538,7 @@ def record_transition(
     diagnosis: dict,
     parent_head: str | None = None,
     child_head: str | None = None,
+    repo: Path | None = None,
 ) -> RunLineage:
     """Validate and atomically record an orchestration-upgrade transition in ``root/lineage.json``."""
     root = Path(root)
@@ -461,6 +601,10 @@ def record_transition(
         pending_attempts={failure_sha: prior_attempt},
         pending_diagnoses={diag_sha: diag_raw},
     )
+    if parent_identity.get("gptqmodel") != child_identity.get("gptqmodel") and repo is not None:
+        _verify_committed_gptq_lock(repo, child_head, child_identity, label="child")
+        if parent_head is not None:
+            _verify_committed_gptq_lock(repo, parent_head, parent_identity, label="parent")
     failure_archive = root / "failures" / f"{failure_sha}.json"
     if failure_archive.exists() or failure_archive.is_symlink():
         if json.loads(regular(failure_archive).read_bytes()) != prior_attempt:

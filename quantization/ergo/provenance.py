@@ -8,8 +8,9 @@ from pathlib import Path
 import subprocess
 
 
+GPTQ_LOCK_FILE = 'third_party/gptqmodel.lock.json'
 PATHS = ('quantization', 'scripts/lib', 'scripts/build/verify-sparkinfer-source.py',
-         'third_party/gptqmodel.lock.json')
+         GPTQ_LOCK_FILE)
 
 
 def code_inventory(checkout, revision):
@@ -56,6 +57,29 @@ def _check_identity_code_matches_inventory(ident, inventory, *, require_code):
             raise ValueError(f'producer checkout code differs from active identity for {name}')
 
 
+def _check_identity_gptq_lock_matches_checkout(ident, checkout, inventory):
+    if 'gptqmodel' not in ident:
+        return
+    fork = ident['gptqmodel']
+    if not isinstance(fork, dict):
+        raise ValueError('active producer identity has invalid gptqmodel provenance')
+    active_code = ident.get('code')
+    if isinstance(active_code, dict) and GPTQ_LOCK_FILE not in active_code:
+        raise ValueError(f'active producer identity code inventory missing {GPTQ_LOCK_FILE}')
+    entry = inventory.get(GPTQ_LOCK_FILE)
+    if entry is None:
+        raise ValueError(f'producer checkout missing {GPTQ_LOCK_FILE}')
+    raw = (Path(checkout) / GPTQ_LOCK_FILE).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != entry.get('sha256'):
+        raise ValueError(f'producer checkout {GPTQ_LOCK_FILE} changed during attestation')
+    try:
+        parsed = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f'producer checkout {GPTQ_LOCK_FILE} is not valid JSON') from exc
+    if parsed != fork:
+        raise ValueError(f'producer checkout {GPTQ_LOCK_FILE} differs from recorded gptqmodel provenance')
+
+
 def capture(checkout, root, revision, identity):
     root = Path(root)
     raw = (root / 'identity.json').read_bytes()
@@ -78,6 +102,7 @@ def capture(checkout, root, revision, identity):
             raise ValueError('producer checkout revision differs from active lineage child_head')
         inventory = code_inventory(checkout, revision)
         _check_identity_code_matches_inventory(active, inventory, require_code=True)
+        _check_identity_gptq_lock_matches_checkout(active, checkout, inventory)
         return dict(schema='ergo-mc-producer-code-attestation-v1', revision=revision, identity_sha256=identity,
                     root_identity_sha256=root_sha,
                     identity_file_sha256=hashlib.sha256(raw).hexdigest(),
@@ -88,6 +113,7 @@ def capture(checkout, root, revision, identity):
         raise ValueError('frozen producer identity differs from the approved run')
     inventory = code_inventory(checkout, revision)
     _check_identity_code_matches_inventory(frozen, inventory, require_code=False)
+    _check_identity_gptq_lock_matches_checkout(frozen, checkout, inventory)
     return dict(schema='ergo-mc-producer-code-attestation-v1', revision=revision, identity_sha256=identity,
                 identity_file_sha256=hashlib.sha256(raw).hexdigest(), extension_sha256=frozen['extension']['sha256'],
                 preflight_sha256=frozen['preflight_sha256'], code=inventory)
