@@ -1,6 +1,7 @@
 """Session-owned, immutable launcher inputs; writable files never share inodes."""
 from pathlib import Path
 import json
+import shlex
 import shutil
 import tempfile
 import threading
@@ -285,6 +286,18 @@ def fake_gpus(count=2, total_mib=98304, free_mib=97000, busy=(), apps=()):
     return [{"index": i, "uuid": FAKE_GPU_UUIDS[i], "pci": FAKE_GPU_PCI[i], "total": total_mib,
              "free": 2048 if i in busy else free_mib, "name": "NVIDIA RTX PRO 6000 Blackwell",
              "apps": [[pid, mib] for index, pid, mib in apps if index == i]} for i in range(count)]
+
+
+def serialized_stub_log(lock_path):
+    """Bash snippet logging stub basename + argv to stderr atomically under flock.
+
+    Concurrent worker legs share one stderr fd, and bash's printf builtin
+    splits stdio flushes across multiple write(2) calls for multiline args
+    (e.g. declare -f) or long lines (2016 B on Homebrew bash 5.3.20, 4096 B
+    on system bash), letting a sibling write split a line mid-record.
+    """
+    flock = shlex.quote(shutil.which("flock") or "flock")
+    return f'{{ {flock} 9; printf "%s \\n" "${{0##*/}} $*" >&2; }} 9>>{shlex.quote(str(lock_path))}\n'
 
 
 def fake_nvidia_smi(bin_dir):

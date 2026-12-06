@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 import pytest
-from launcher_sandbox import copy_input
+from launcher_sandbox import copy_input, serialized_stub_log
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -1770,11 +1770,13 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         native_fixture = _build_wip_native_fixture(tmp_path / 'fixture-native.so')
     audio_backend = ("pcm-bf16-aot-v1" if family_config.get("model_type") == "muse_spark" else
                      "mimo_audio_fp32_v1/cuda13000/cufft12000/cublas13.0.0/cute_aot_sm121/export" + "cd" * 32)
+    stub_log = serialized_stub_log(tmp_path / "stub-stderr.lock")
     for tool in ("docker", "ssh", "nest") if with_nest else ("docker", "ssh"):
-        # One line per invocation, in a single write: the per-host worker legs
-        # run concurrently, and a two-write line (argv, then newline) lets a
-        # sibling's argv slip between them and merge two lines into one.
-        (bin_dir / tool).write_text('#!/usr/bin/env bash\nprintf "%s \\n" "$(basename "$0") $*" >&2\n'
+        # Serialize stub stderr logging with flock: concurrent worker legs
+        # share one stderr fd, and bash's printf builtin flushes stdio across
+        # multiple write(2) calls for multiline args (declare -f) or long
+        # lines (2016 B on Homebrew bash 5.3.20, 4096 B on system bash).
+        (bin_dir / tool).write_text('#!/usr/bin/env bash\n' + stub_log
                                     + ('case "$*" in *"python3 -I -"*) echo ' + repr(json.dumps({"bytes": 124211863552, "boot_id": "fixture", "age_seconds": 0, "cached": False})) + '; exit 0 ;; esac\n' if tool == "ssh" else '')
                                     + ('case "$*" in *"docker run --rm"*"python3"*) exit 2 ;; esac\n'
                                        if preflight_error and tool == "ssh" else '') +
@@ -7968,6 +7970,35 @@ def test_expert_world_excludes_rank_two_media_worker(tmp_path, family):
     coordinator = next(shlex.split(line) for line in result.stderr.splitlines()
                        if "docker run -d" in line and "--max-output-tokens" in line)
     assert coordinator[coordinator.index("--peers") + 1] == "10.0.0.1:19441,10.0.0.2:19441"
+
+
+def test_serialized_stub_log_keeps_concurrent_long_and_multiline_records_intact(tmp_path):
+    """Concurrent multi-write printf records (>4 KiB lines + multiline declare -f) never interleave."""
+    stub_log = serialized_stub_log(tmp_path / "stub-stderr.lock")
+    for name in ("ssh", "docker"):
+        stub = tmp_path / name
+        stub.write_text("#!/usr/bin/env bash\n" + stub_log)
+        stub.chmod(0o755)
+    ssh_payload = "\n".join(f'    line_{i:03d}="declare -f body {i}";' for i in range(120))
+    docker_args = [
+        "run", "-d", "--name", "cuteafd-spark-expert-h0-19441",
+        *[f"-v=/very/long/path/directory/num_{i}:/opt/dst_{i}:ro" for i in range(100)],
+        "cuteafd", "expertd-native", "--rank", "0", "--world", "2",
+    ]
+    assert len(" ".join(docker_args)) > 4096
+    stderr_path = tmp_path / "launch.stderr"
+    for _ in range(10):
+        with stderr_path.open("wb") as err:
+            procs = [
+                *[subprocess.Popen([str(tmp_path / "ssh"), f"h{rank}", ssh_payload], stderr=err) for rank in range(3)],
+                *[subprocess.Popen([str(tmp_path / "docker"), *docker_args], stderr=err) for _ in range(3)],
+            ]
+            for proc in procs:
+                assert proc.wait(timeout=30) == 0
+        lines = stderr_path.read_text().splitlines()
+        dockers = [line for line in lines if line.startswith("docker run -d") and "cuteafd expertd-native" in line]
+        assert len(dockers) == 3, f"interleaved docker lines: {len(dockers)} != 3"
+        assert all(line.endswith("--world 2 ") for line in dockers)
 
 
 @pytest.mark.parametrize("vision_ranks", [(0,), (2,), (0, 2), (2, 0)])

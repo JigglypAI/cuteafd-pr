@@ -168,10 +168,11 @@ def _pin_snapshots(hf: Path, config: dict[str, str]) -> None:
 
 
 def _stubs(tmp_path: Path) -> Path:
+    from launcher_sandbox import fake_nvidia_smi, serialized_stub_log, stub_cuda_python
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # Every tool prints its argv to stderr; the coordinator stub reports ready.
-    log = '#!/usr/bin/env bash\nprintf "%s " "$(basename "$0")" "$@" >&2; echo >&2\n'
+    # Every tool prints its argv to stderr (serialized across parallel workers); the coordinator stub reports ready.
+    log = '#!/usr/bin/env bash\n' + serialized_stub_log(tmp_path / "stub-stderr.lock")
     for tool in ("docker", "ssh", "nest"):
         body = log
         if tool == "docker":
@@ -186,7 +187,6 @@ def _stubs(tmp_path: Path) -> Path:
         (bin_dir / tool).chmod(0o755)
     (bin_dir / "curl").write_text('#!/usr/bin/env bash\nprintf \'%s\\n\' \'{"data":[{"id":"test/model"}]}\'\n')
     (bin_dir / "curl").chmod(0o755)
-    from launcher_sandbox import fake_nvidia_smi, stub_cuda_python
     fake_nvidia_smi(bin_dir)
     stub_cuda_python(bin_dir, 98304 * 2**20)
     return bin_dir
