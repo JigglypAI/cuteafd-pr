@@ -1,4 +1,8 @@
 use super::*;
+
+fn split(ranks: Vec<RankSpec>, plan: &Plan, limit: usize) -> io::Result<Vec<Part>> {
+    split_plan(ranks, std::borrow::Cow::Borrowed(plan), limit)
+}
 use nest_push::plan::{Dim, Steps};
 
 fn spec(rank: u32) -> RankSpec {
@@ -147,4 +151,14 @@ fn a_group_without_ranks_is_refused_not_split_into_an_empty_part() {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(error.to_string(), "push group has no ranks");
     }
+}
+
+#[test]
+fn owned_whole_group_keeps_the_entry_storage() -> io::Result<()> {
+    let plan = ergo_plan();
+    let entries = plan.entries.as_ptr();
+    let parts = split_plan((0..6).map(spec).collect(), std::borrow::Cow::Owned(plan), usize::MAX)?;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].plan.entries.as_ptr(), entries);
+    Ok(())
 }

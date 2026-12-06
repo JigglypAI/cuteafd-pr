@@ -39,7 +39,7 @@ pub(super) fn create_bytes(specs: &[RankSpec], files: &[String]) -> usize {
 /// `limit` bytes, except a rank's own part when its manifest alone is larger.
 /// A plan that fits stays one part, unchanged. Ranks are packed greedily in
 /// order, so co-located ranks that share sources stay together.
-pub(super) fn split(ranks: Vec<RankSpec>, plan: &Plan, limit: usize) -> io::Result<Vec<Part>> {
+pub(super) fn split_plan(ranks: Vec<RankSpec>, plan: std::borrow::Cow<'_, Plan>, limit: usize) -> io::Result<Vec<Part>> {
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
     if ranks.is_empty() {
         return Err(invalid("push group has no ranks".into()));
@@ -59,7 +59,7 @@ pub(super) fn split(ranks: Vec<RankSpec>, plan: &Plan, limit: usize) -> io::Resu
         files.insert(entry.file);
     }
     if create_bytes(&ranks, &plan.files) <= limit {
-        return Ok(vec![Part { ranks: (0..ranks.len() as u32).collect(), specs: ranks, plan: plan.clone() }]);
+        return Ok(vec![Part { ranks: (0..ranks.len() as u32).collect(), specs: ranks, plan: plan.into_owned() }]);
     }
     let names = |files: &BTreeSet<u32>| files.iter().map(|&file| plan.files[file as usize].clone())
         .collect::<Vec<_>>();
@@ -79,7 +79,7 @@ pub(super) fn split(ranks: Vec<RankSpec>, plan: &Plan, limit: usize) -> io::Resu
         files = read.clone();
     }
     groups.push(members);
-    Ok(groups.into_iter().map(|members| part(plan, &members, renumbered(&members))).collect())
+    Ok(groups.into_iter().map(|members| part(&plan, &members, renumbered(&members))).collect())
 }
 
 /// The part of `plan` read by `members`, with file, pattern and rank ids

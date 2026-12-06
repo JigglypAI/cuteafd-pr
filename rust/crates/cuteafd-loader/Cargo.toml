@@ -30,6 +30,7 @@ base64 = "=0.22.1"
 tracing.workspace = true
 nest-push = { git = "https://github.com/tpurtell/sparknest", rev = "154c7324a8226199a6803da5b80b98eeccaeb13b" }
 rustix = { version = "1.1", features = ["fs"] }
+xxhash-rust = { version = "=0.8.15", default-features = false, features = ["xxh64"] }
 
 [dev-dependencies]
 tempfile.workspace = true
