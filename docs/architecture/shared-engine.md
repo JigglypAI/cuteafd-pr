@@ -542,7 +542,14 @@ These are the gates; the tiers and bars are in
 4. **Lossless speculation.** The `spec_lossless_set` panel
    ([cuteafd-bench/src/panels/lossless.rs](../../rust/crates/cuteafd-bench/src/panels/lossless.rs))
    must pass 10/10: identical ids and row hashes with drafts on and off, with
-   no tie tolerance.
+   no tie tolerance. Families with no supported speculator (`SPECULATOR=off`,
+   such as `lfm3`, `ergo` and dense Qwen 9B) take the shared no-speculator
+   exemption: `cuteafd bench` records baseline `spec_lossless` as `skipped`
+   (`no speculator`) and `spec_lossless_set` as `unsupported`
+   (`no speculator: nothing to check`, treated as `skipped` by `wip-cards.py`),
+   cards report `speculator none`, and the family records the exemption in its
+   model doc while covering decode batch-width and graph-vs-eager bitwise
+   invariance.
 5. **One wip-cards pair.** One launch per arm, candidate against dev,
    through `scripts/bench/wip-cards.py` ([docs/wip-cards.md](../wip-cards.md)).
    An exchange or prefill-scheduling change also runs the two landing-mode

@@ -23,7 +23,10 @@ request prefills alone, the path it takes at C1, as strict `C1 == C4` checks nee
 `ATTENTION_PRECISION` accepts only `bf16`: LFM3's native full and sliding attention
 programs have no FP8 tier, so `fp8` refuses at the launcher and the daemon. Full attention uses
 `--gqa-kv-cache bf16|fp8|i8|i8:i4|i4` and the 256-token window independently uses
-`--swa-kv-cache bf16|fp8|i8`. Both default to `fp8`. The offline planner uses the
+`--swa-kv-cache bf16|fp8|i8`. Both default to `fp8`. `SPECULATOR` stays `off` (no official
+bundled or external LiquidAI LFM3 drafter exists; release cards take the shared no-speculator
+Gate 4 exemption, recording `spec_lossless` as `skipped`, `spec_lossless_set` as `unsupported`,
+and `speculator none`). The offline planner uses the
 corresponding `GQA_KV_CACHE` and `SWA_KV_CACHE` settings. For qualification,
 `lfm3-golden --prefix-check-at N` compares retained state and continuation logits
 on a supplied vendor token window. Add `--check-decode-graphs` to compare
@@ -1551,7 +1554,11 @@ For an external MiMo drafter, set `SPECULATOR=dflash2` and `SPECULATOR_MODEL_ID`
 With no speculator chosen, direct `cuteafd plan` also defaults MiMo to DFlash2 with
 `--drafter-snapshot`, or `SPECULATOR_MODEL_ID` or `DRAFT_MODEL_ID` in its config. If an external
 default drafter is missing, the launch is refused instead: GLM 5.3, GLM Flash,
-dense Qwen with hidden size 5120, Kimi K3.1, Muse and Inkling Mini.
+dense Qwen with hidden size 5120, Kimi K3.1, Muse and Inkling Mini. Families
+with no supported drafter (Ergo, LFM3 and dense Qwen 9B) stay `off`:
+`cuteafd bench` records `spec_lossless` as `skipped` (`no speculator`) and
+`spec_lossless_set` as `unsupported` (`no speculator: nothing to check`), and
+cards report `speculator none`.
 
 Drafter tensor parallelism (`TP2_DFLASH`) on active two-RTX DFlash2 / DFly2 / bundled ERNIE dSpark layouts:
 
