@@ -548,6 +548,7 @@ def test_finalize_wip_slot_enforces_require_spark_fail_closed(tmp_path):
     for rel in (
         "scripts/build/package-qwen4moe-program-kit.py",
         "scripts/build/verify-release-source-manifest.py",
+        "scripts/build/package-pmul-programs.py",
         "scripts/build/wip-slot-reuse.py",
         "scripts/lib/wip_aot_scopes.py",
         "scripts/lib/checkpoint-family.py",
@@ -885,6 +886,7 @@ role={role}
 from_slot=""
 wip_generation=gen-sync
 wip_coordinator_key=""
+wip_pmul_union=""
 wip_reused_coordinator={reused_coord}
 wip_reused_expert=1
 wip_spark_leg=1
