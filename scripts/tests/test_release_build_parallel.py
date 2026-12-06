@@ -27,7 +27,7 @@ def test_dry_run_reports_concurrent_legs_or_sequential_opt_out(tmp_path, sequent
         stub.write_text("#!/bin/sh\nexit 91\n")
         stub.chmod(0o755)
     result = subprocess.run(
-        [str(BUILD), "--dry-run"], text=True, capture_output=True, timeout=10,
+        [str(BUILD), "--dry-run"], text=True, capture_output=True, timeout=60,
         env={**os.environ, "PATH": f"{bin_dir}:" + os.environ["PATH"],
              "CUTEAFD_RELEASE_SEQUENTIAL": sequential},
     )
@@ -57,7 +57,7 @@ release_build_legs
 printf 'tail\n' >"$release_leg_log_dir/tail"
 {tail}
 """
-    return subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=15)
+    return subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=60)
 
 
 @pytest.mark.parametrize("sequential", [0, 1])

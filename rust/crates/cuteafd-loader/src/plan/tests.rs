@@ -719,24 +719,6 @@ fn write_mistral_large4_matrix_manifest(root: &Path) -> std::path::PathBuf {
     manifest
 }
 
-/// The most CPU time one plan, or opening one checkpoint, may use. On a Threadripper 9970X, the
-/// heaviest plan used 5.2 s with one matrix worker and 8.0 s in a busier run with four. Slower CPUs
-/// need more. This catches only very large slowdowns. A plan that becomes twice as slow still passes.
-const PLAN_CPU_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Runs `work` and checks how much CPU time this thread used. Time spent waiting (for a CPU, a lock,
-/// the disk or another thread) doesn't count. Planning and opening a checkpoint run entirely on the
-/// calling thread. If either ever starts threads, their CPU time must be counted too.
-fn within_cpu_limit<T>(limit: std::time::Duration, what: &str, work: impl FnOnce() -> T) -> T {
-    let cpu = || std::time::Duration::from_secs_f64(cuteafd_ffi::thread_cpu_seconds().unwrap());
-    let (start, before) = (std::time::Instant::now(), cpu());
-    let result = work();
-    let (used, real) = (cpu() - before, start.elapsed());
-    eprintln!("{what}: {used:?} CPU, {real:?} real");
-    assert!(used < limit, "{what}: used {used:?} of CPU time (limit {limit:?}) in {real:?}");
-    result
-}
-
 #[test]
 fn cpu_limit_ignores_waiting_and_catches_real_work() {
     use std::time::Duration;
@@ -754,6 +736,20 @@ fn cpu_limit_ignores_waiting_and_catches_real_work() {
     // The same work on this thread is over the limit.
     let error = std::panic::catch_unwind(|| within_cpu_limit(limit, "working", || spin(work))).unwrap_err();
     assert!(error.downcast_ref::<String>().unwrap().starts_with("working: used "));
+}
+
+#[test]
+fn budgeted_plan_input_enforces_thread_cpu_time() {
+    let dir = snapshot(mimo_flash_config(), &mimo_flash_tensors());
+    let input = BudgetedPlanInput::open(dir.path()).unwrap();
+    let options = PlanOptions::default();
+    // A 1ns CPU budget must fail on real work (proving nonzero thread CPU time is charged).
+    let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = input.plan_with_cpu_limit(&options, std::time::Duration::from_nanos(1));
+    })).unwrap_err();
+    assert!(error.downcast_ref::<String>().unwrap().contains("full plan exceeded 1ns CPU time"));
+    // The normal full-plan CPU budget succeeds on the same input.
+    assert!(input.plan(&options).is_ok());
 }
 
 fn check_concurrency_plan_cell(

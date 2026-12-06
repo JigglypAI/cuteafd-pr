@@ -122,8 +122,39 @@ pub(crate) fn injected_host_memory() -> anyhow::Result<Option<(u64, u64)>> {
     Ok(None)
 }
 
-/// Shared full-plan wall budget, including first-use metadata rather than only a warm report.
-pub struct BudgetedPlanInput { input: super::PlanInput, host: SimulatedHost }
+/// The most CPU time one plan, or opening one checkpoint, may use. On a Threadripper 9970X, the
+/// heaviest plan used 5.2 s with one matrix worker and 8.0 s in a busier run with four. Slower CPUs
+/// need more. This catches only very large slowdowns. A plan that becomes twice as slow still passes.
+pub const PLAN_CPU_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Combined CPU-time budget for [`BudgetedPlanInput::plan`], which charges first-use checkpoint
+/// open together with catalog, report, layout and admission work on the calling thread.
+pub const FULL_PLAN_CPU_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn thread_cpu_time() -> std::time::Duration {
+    std::time::Duration::from_secs_f64(cuteafd_ffi::thread_cpu_seconds().unwrap())
+}
+
+/// Runs `work` and checks how much CPU time this thread used. Time spent waiting (for a CPU, a lock,
+/// the disk or another thread) doesn't count. Planning and opening a checkpoint run entirely on the
+/// calling thread. If either ever starts threads, their CPU time must be counted too.
+#[track_caller]
+pub fn within_cpu_limit<T>(limit: std::time::Duration, what: &str, work: impl FnOnce() -> T) -> T {
+    let (start, before) = (std::time::Instant::now(), thread_cpu_time());
+    let result = work();
+    let (used, real) = (thread_cpu_time().saturating_sub(before), start.elapsed());
+    eprintln!("{what}: {used:?} CPU, {real:?} real");
+    assert!(used < limit, "{what}: used {used:?} of CPU time (limit {limit:?}) in {real:?}");
+    result
+}
+
+/// Shared full-plan CPU budget, including first-use metadata rather than only a warm report.
+pub struct BudgetedPlanInput {
+    input: super::PlanInput,
+    host: SimulatedHost,
+    open_cpu: std::time::Duration,
+    open_cpu_charged: std::sync::atomic::AtomicBool,
+}
 
 impl BudgetedPlanInput {
     pub fn open(snapshot: &Path) -> anyhow::Result<Self> {
@@ -131,15 +162,26 @@ impl BudgetedPlanInput {
     }
 
     pub fn open_on(snapshot: &Path, host: SimulatedHost) -> anyhow::Result<Self> {
-        Ok(Self { input: super::PlanInput::open(snapshot)?, host })
+        let before = thread_cpu_time();
+        let input = super::PlanInput::open(snapshot)?;
+        let open_cpu = thread_cpu_time().saturating_sub(before);
+        Ok(Self { input, host, open_cpu, open_cpu_charged: std::sync::atomic::AtomicBool::new(false) })
     }
 
     pub fn open_view(view: &super::checkpoint::CheckpointView) -> anyhow::Result<Self> {
-        Ok(Self { input: super::PlanInput::open_view(view)?, host: SimulatedHost::raptor() })
+        let before = thread_cpu_time();
+        let input = super::PlanInput::open_view(view)?;
+        let open_cpu = thread_cpu_time().saturating_sub(before);
+        Ok(Self { input, host: SimulatedHost::raptor(), open_cpu, open_cpu_charged: std::sync::atomic::AtomicBool::new(false) })
     }
 
     pub fn from_checkpoint(checkpoint: super::Checkpoint) -> Self {
-        Self { input: super::PlanInput::from_checkpoint(checkpoint), host: SimulatedHost::raptor() }
+        Self {
+            input: super::PlanInput::from_checkpoint(checkpoint),
+            host: SimulatedHost::raptor(),
+            open_cpu: std::time::Duration::ZERO,
+            open_cpu_charged: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     pub fn checkpoint(&self) -> &super::Checkpoint { self.input.checkpoint() }
@@ -154,6 +196,12 @@ impl BudgetedPlanInput {
 
     #[track_caller]
     pub fn plan(&self, options: &super::PlanOptions) -> Result<super::PlanReport, super::PlanError> {
+        self.plan_with_cpu_limit(options, FULL_PLAN_CPU_LIMIT)
+    }
+
+    #[track_caller]
+    pub(crate) fn plan_with_cpu_limit(&self, options: &super::PlanOptions, limit: std::time::Duration)
+        -> Result<super::PlanReport, super::PlanError> {
         let mut options = options.clone();
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -172,11 +220,20 @@ impl BudgetedPlanInput {
             let manifest = self.checkpoint().snapshot.join("share/PROGRAMS.json");
             if layout.workspace_manifest.is_none() && manifest.is_file() { layout.workspace_manifest = Some(manifest); }
         }
+        let before_cpu = thread_cpu_time();
         let (result, phases) = self.input.plan_with_timings(&options);
-        eprintln!("full-plan {:?} ranks={} phases={phases:?}", self.checkpoint().snapshot, options.placement.spark_ranks());
-        assert!(phases.total() < std::time::Duration::from_secs(30),
-            "full plan exceeded 30s: snapshot={} ranks={} phases={phases:?} options={options:?}",
-            self.checkpoint().snapshot.display(), options.placement.spark_ranks());
+        let plan_cpu = thread_cpu_time().saturating_sub(before_cpu);
+        let open_cpu = if self.open_cpu_charged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            std::time::Duration::ZERO
+        } else {
+            self.open_cpu
+        };
+        let cpu_used = open_cpu + plan_cpu;
+        eprintln!("full-plan {:?} ranks={} cpu={cpu_used:?} (open={open_cpu:?} plan={plan_cpu:?}) phases={phases:?}",
+            self.checkpoint().snapshot, options.placement.spark_ranks());
+        assert!(cpu_used < limit,
+            "full plan exceeded {limit:?} CPU time ({cpu_used:?} CPU, {:?} wall): snapshot={} ranks={} phases={phases:?} options={options:?}",
+            phases.total(), self.checkpoint().snapshot.display(), options.placement.spark_ranks());
         result
     }
 }

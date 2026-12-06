@@ -997,14 +997,15 @@ mod tests {
         assert_eq!(recipes.len(), 24);
         // Replay attested old/new bytes so neither resolved-plan comparison repeats header I/O.
         let resolve = |old: bool| -> Result<Admission> {
-            let started = std::time::Instant::now();
-            let result = admit_with(&cfg, &inputs, |ownership| {
-                let (_, legacy, reused) = recipes.iter().find(|(modes, _, _)|
-                    modes == ownership.execution().modes()).context("missing CSA candidate")?;
-                Ok(if old { legacy.clone() } else { reused.clone() })
-            })?;
-            assert!(started.elapsed() < std::time::Duration::from_secs(30));
-            Ok(result)
+            crate::plan::testing::within_cpu_limit(
+                crate::plan::testing::FULL_PLAN_CPU_LIMIT,
+                if old { "step5 csa boundary replay (legacy)" } else { "step5 csa boundary replay (reused)" },
+                || admit_with(&cfg, &inputs, |ownership| {
+                    let (_, legacy, reused) = recipes.iter().find(|(modes, _, _)|
+                        modes == ownership.execution().modes()).context("missing CSA candidate")?;
+                    Ok(if old { legacy.clone() } else { reused.clone() })
+                }),
+            )
         };
         let old = resolve(true)?;
         let new = resolve(false)?;
