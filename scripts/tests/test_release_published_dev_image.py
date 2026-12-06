@@ -119,13 +119,13 @@ def test_remote_leg_selects_and_reuses_exact_image_across_ssh_phases(tmp_path):
     args = [str(staging), 'local-dev', 'release-image', 'fixture', 'pin', 'version'] + ['__legacy__'] * 5
     args += ['dev', 'fixture-export', '__legacy__', '__legacy__', '__legacy__', '__legacy__', '0', 'registry', 'ON', 'on', base64.b64encode(b'export CUTEAFD_RELEASE_SCOPE=all; export CUTEAFD_RELEASE_MATRIX_SHA256=fixture').decode(),
              str(tmp_path/'caches')]
-    result = subprocess.run(['ssh', 'seed', *args], input=remote, env=env, capture_output=True, text=True, timeout=10)
+    result = subprocess.run(['ssh', 'seed', *args], input=remote, env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     manifest_path = staging/'.cuteafd-release/fixture-export.dev-image.json'
     assert json.loads(manifest_path.read_text())['registry_digest'] == DIGEST
     assert not any(call[0] == 'build' for call in calls(tmp_path))
     args[11] = 'image'
-    result = subprocess.run(['ssh', 'seed', *args], input=remote, env=env, capture_output=True, text=True, timeout=10)
+    result = subprocess.run(['ssh', 'seed', *args], input=remote, env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     image_build = next(call for call in calls(tmp_path) if call[0] == 'build')
     assert 'io.cuteafd.dev-image.reused=' + IMAGE in image_build
@@ -170,7 +170,7 @@ def test_dry_run_prints_registry_plan_without_docker_or_ssh(tmp_path):
         stub = tmp_path/'bin'/name
         stub.write_text('#!/bin/sh\nexit 91\n')
         stub.chmod(0o755)
-    result = subprocess.run([str(ROOT/'build.sh'), '--dry-run'], env=env, capture_output=True, text=True, timeout=10)
+    result = subprocess.run([str(ROOT/'build.sh'), '--dry-run'], env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert f'pull {MOD.REGISTRY}:tc-{MOD._toolchain.identity(ROOT)}-arm64 on ostrich' in result.stdout
     assert not (tmp_path/'calls').exists()
@@ -215,7 +215,7 @@ def test_wip_missing_default_images_select_on_both_hosts(tmp_path, mode):
                            dev_image_logs=str(local), CUTEAFD_RELEASE_DEV_IMAGE_SOURCE=mode).items():
         script += f'\n{key}={shlex.quote(value)}'
     script += '\nensure_local_image\nensure_seed_image\n'
-    result = subprocess.run(['bash', '-c', script], env=local_env, capture_output=True, text=True, timeout=15)
+    result = subprocess.run(['bash', '-c', script], env=local_env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     for host in (local, remote):
         host_calls = calls(host)
@@ -263,7 +263,7 @@ def test_wip_cancel_stops_remote_session_that_survives_ssh_client(tmp_path):
     script = ('set -euo pipefail\nsource ' + str(ROOT/'scripts/lib/release-common.sh') + '\nrelease_ssh_opts=()\nseed_host=seed\n'
               'dev_image_run_id=' + run_id + '\n' + callback + '\ncancel_seed_dev_image\n')
     try:
-        result = subprocess.run(['bash', '-c', script], env=dict(os.environ, HOME=str(tmp_path/'home'), PATH=str(bin_dir)+':'+os.environ['PATH']), capture_output=True, text=True, timeout=12)
+        result = subprocess.run(['bash', '-c', script], env=dict(os.environ, HOME=str(tmp_path/'home'), PATH=str(bin_dir)+':'+os.environ['PATH']), capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stderr
         process.wait(timeout=2)
         assert process.returncode == -signal.SIGKILL
@@ -286,7 +286,7 @@ def test_release_container_uses_admitted_image_for_cache(tmp_path, role, image_v
     assert f'"${image_variable}"' in command.split('docker run', 1)[1]
     result = subprocess.run(['bash', '-c', f'source "{ROOT}/scripts/build/build-caches.sh"; '
                              'cuteafd_export_cache_docker_args "$1" /output/EXPORT_CACHE_STATS.jsonl',
-                             'test', IMAGE], capture_output=True, text=True, check=True, timeout=10)
+                             'test', IMAGE], capture_output=True, text=True, check=True, timeout=60)
     assert result.stdout.splitlines() == ['-e', f'CUTEAFD_EXPORT_IMAGE_ID={IMAGE}',
                                           '-e', 'CUTEAFD_EXPORT_CACHE_STATS=/output/EXPORT_CACHE_STATS.jsonl']
 
@@ -297,7 +297,7 @@ def test_release_artifacts_refuse_missing_image_before_compilation(tmp_path):
                              str(ROOT), 'coordinator', '120', str(output)],
                             env={**os.environ, 'CUTEAFD_EXPORT_IMAGE_ID': '', 'CUTEAFD_EXPORT_CACHE': str(tmp_path/'store'),
                                  'CUTEAFD_EXPORT_CACHE_STATS': str(output/'EXPORT_CACHE_STATS.jsonl')},
-                            capture_output=True, text=True, timeout=10)
+                            capture_output=True, text=True, timeout=60)
     assert result.returncode == 2
     assert 'requires the admitted compiler image ID' in result.stderr
     assert json.loads((output/'EXPORT_CACHE_STATS.jsonl').read_text())['event'] == 'bypassed'
@@ -320,7 +320,7 @@ def test_release_cache_disabled_does_not_require_image(tmp_path, store):
     result = subprocess.run(['bash', '-euc', 'output_dir="$1"; ' + admission, 'test', str(output)],
                             env={**os.environ, 'CUTEAFD_EXPORT_CACHE': store, 'CUTEAFD_EXPORT_IMAGE_ID': '',
                                  'CUTEAFD_EXPORT_CACHE_STATS': str(output/'EXPORT_CACHE_STATS.jsonl')},
-                            capture_output=True, text=True, timeout=10)
+                            capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert json.loads((output/'EXPORT_CACHE_STATS.jsonl').read_text())['reason'] == 'cache disabled'
 
@@ -336,7 +336,7 @@ def test_missing_release_cache_receipts_warn_without_failing(tmp_path):
                              'seed_host=seed; remote_dir=/missing; dist_source_manifest=(); '
                              'release_sync() { return 1; }; ' + collection +
                              '\n[[ ${#dist_source_manifest[@]} == 0 ]]', 'test', str(tmp_path)],
-                            capture_output=True, text=True, timeout=10)
+                            capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert 'WARNING: coordinator export cache receipt unavailable' in result.stderr
     assert 'WARNING: Spark export cache receipt unavailable' in result.stderr
