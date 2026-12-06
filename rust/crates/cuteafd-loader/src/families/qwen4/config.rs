@@ -60,7 +60,7 @@ impl Qwen4Config {
     pub fn family_id(&self) -> &'static str {
         match self.architecture {
             Qwen4Architecture::FlashNext => crate::plan::Family::id(&crate::plan::families::qwen::QWEN4),
-            Qwen4Architecture::Moe => "qwen4_moe",
+            Qwen4Architecture::Moe => crate::plan::Family::id(&crate::plan::families::qwen4_moe::QWEN4_MOE),
         }
     }
 
