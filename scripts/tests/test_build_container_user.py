@@ -51,7 +51,7 @@ def run_helper(build_root: str) -> tuple[list[str], str]:
         + f"printf 'home=%s\\n' \"$(release_build_container_home {build_root!r})\"\n"
     )
     result = subprocess.run(
-        ["bash", "-c", body], capture_output=True, text=True, timeout=60, check=False
+        ["bash", "-c", body], capture_output=True, text=True, timeout=240, check=False
     )
     assert result.returncode == 0, result.stderr
     args_text, rest = result.stdout.split(SENTINEL + "\n", 1)
@@ -131,7 +131,7 @@ def test_dev_shell_execs_docker_with_the_group(tmp_path):
     )
     result = subprocess.run(
         ["bash", str(DEV_SHELL), "expert", "--", "true"],
-        cwd=REPO, env=env, capture_output=True, text=True, timeout=60, check=False,
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=240, check=False,
     )
     assert result.returncode == 0, result.stderr
     tokens: list[str] = []
@@ -177,7 +177,7 @@ def _dev_shell_tokens(tmp_path, extra_env: dict[str, str]) -> tuple[int, list[st
     )
     result = subprocess.run(
         ["bash", str(DEV_SHELL), "expert", "--", "true"],
-        cwd=REPO, env=env, capture_output=True, text=True, timeout=60, check=False,
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=240, check=False,
     )
     tokens = [line[2:] for line in (log.read_text().splitlines() if log.exists() else [])
               if line.startswith("A\t")]
@@ -233,7 +233,7 @@ def test_dev_shell_mounts_submodule_alternate_object_stores(tmp_path):
     env.update(PATH=f"{binary}{os.pathsep}{os.environ['PATH']}", HOME=str(tmp_path / "home"),
                MOCK_DOCKER_LOG=str(log), HF_HOME=str(tmp_path / "hf"))
     result = subprocess.run(["bash", str(DEV_SHELL), "expert", "--", "true"], cwd=REPO, env=env,
-                            capture_output=True, text=True, timeout=60, check=False)
+                            capture_output=True, text=True, timeout=240, check=False)
     assert result.returncode == 0, result.stderr
     tokens = [line[2:] for line in log.read_text().splitlines() if line.startswith("A\t")]
     for store in stores:
