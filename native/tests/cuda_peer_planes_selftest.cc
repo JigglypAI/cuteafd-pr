@@ -98,6 +98,7 @@ int main() {
     Side& B = side[1];
     check(cudaSetDevice(A.device) == cudaSuccess);
     check(cudaMemset(A.local, 0xEE, kBytes) == cudaSuccess);
+    check(cudaDeviceSynchronize() == cudaSuccess);
     check(cudaSetDevice(B.device) == cudaSuccess);
     check(cudaMemset(B.recv, 0xEE, kBytes) == cudaSuccess);
     check(cudaDeviceSynchronize() == cudaSuccess);

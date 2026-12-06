@@ -4,6 +4,17 @@
 #include <stdexcept>
 #include <iostream>
 static void Check(cudaError_t e) { if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e)); }
+// Pageable H2D cudaMemcpy can return after host staging before the device DMA
+// completes, and stream-0 cudaMemcpy/cudaMemset do not synchronize with
+// cudaStreamNonBlocking or peer-device streams.
+static void UploadSync(void* dst, const void* src, size_t bytes) {
+  Check(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+  Check(cudaDeviceSynchronize());
+}
+static void FillSync(void* dst, int value, size_t bytes) {
+  Check(cudaMemset(dst, value, bytes));
+  Check(cudaDeviceSynchronize());
+}
 int main() {
   int devices=0;Check(cudaGetDeviceCount(&devices));
   if(devices<2) { std::cout<<"Requires two CUDA devices"<<std::endl;return 77; }
@@ -18,9 +29,9 @@ int main() {
       Check(cudaMalloc(&source,capacity));
       std::vector<uint8_t> host(capacity),actual(capacity);
       for(size_t i=0;i<capacity;++i)host[i]=uint8_t(i*17+19);
-      Check(cudaMemcpy(source,host.data(),capacity,cudaMemcpyHostToDevice));
+      UploadSync(source,host.data(),capacity);
       Check(cudaSetDevice(destination_device));
-      Check(cudaMalloc(&destination,capacity));Check(cudaMemset(destination,0xcd,capacity));
+      Check(cudaMalloc(&destination,capacity));FillSync(destination,0xcd,capacity);
       Check(static_cast<cudaError_t>(cuteafd_peer_copy_initialize()));
       cudaStream_t stream;Check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
       if(cuteafd_peer_copy_async(destination,source,0,stream)!=cudaErrorInvalidValue ||
@@ -38,7 +49,7 @@ int main() {
             throw std::runtime_error("peer copy payload or guard mismatch");
         Check(cudaSetDevice(source_device));
         for(auto& value:host)value^=0x55;
-        Check(cudaMemcpy(source,host.data(),capacity,cudaMemcpyHostToDevice));
+        UploadSync(source,host.data(),capacity);
         Check(cudaSetDevice(destination_device));
       }
       Check(cudaGraphExecDestroy(executable));Check(cudaGraphDestroy(graph));
@@ -55,7 +66,7 @@ int main() {
     Check(static_cast<cudaError_t>(cuteafd_peer_copy_initialize()));
     std::vector<uint8_t> input(bytes),output(bytes+32);
     for(size_t i=0;i<bytes;++i)input[i]=uint8_t((i%width)*17+(i/width)*31+9);
-    Check(cudaMemcpy(source,input.data(),bytes,cudaMemcpyHostToDevice));Check(cudaMemset(joined,0xcd,bytes+32));
+    UploadSync(source,input.data(),bytes);FillSync(joined,0xcd,bytes+32);
     Check(cudaSetDevice(peer));Check(cudaMalloc(&half[0],rows*width));Check(cudaMalloc(&half[1],rows*width));
     Check(cudaStreamCreateWithFlags(&stream[peer],cudaStreamNonBlocking));
     Check(static_cast<cudaError_t>(cuteafd_peer_copy_initialize()));
@@ -76,7 +87,7 @@ int main() {
       for(size_t i=0;i<bytes+32;++i)if(output[i]!=(i<bytes?input[i]:uint8_t(0xcd)))
         throw std::runtime_error("pitched split/gather payload or guard mismatch");
       for(auto& value:input)value^=0x5a;
-      Check(cudaMemcpy(source,input.data(),bytes,cudaMemcpyHostToDevice));Check(cudaSetDevice(peer));
+      UploadSync(source,input.data(),bytes);Check(cudaSetDevice(peer));
     }
     Check(cudaGraphExecDestroy(executable));Check(cudaGraphDestroy(graph));
     Check(cudaFree(half[0]));Check(cudaFree(half[1]));Check(cudaStreamDestroy(stream[peer]));

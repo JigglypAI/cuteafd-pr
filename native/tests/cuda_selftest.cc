@@ -3817,6 +3817,7 @@ void test_peer_copy_optional_query_failure_is_recoverable() {
   auto source = device_buffer(capacity);
   auto destination = device_buffer(capacity);
   require_cuda(cudaMemset(source.ptr, 0x5a, capacity), "peer query source");
+  require_cuda(cudaDeviceSynchronize(), "peer query source sync");
   cudaStream_t stream = nullptr;
   require_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "peer query stream");
   require_cuda(static_cast<cudaError_t>(cuteafd_peer_copy_initialize()), "peer query initialize");

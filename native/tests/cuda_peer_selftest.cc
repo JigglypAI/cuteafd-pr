@@ -77,8 +77,10 @@ int main() {
     std::vector<unsigned char> values(bytes);
     for (size_t i = 0; i < bytes; ++i) values[i] = (i * 17 + 11) % 251;
     check(cuteafd_copy_h2d(local, values.data(), bytes) == CUTEAFD_STATUS_OK);
+    check(cudaDeviceSynchronize() == cudaSuccess);
     check(cuteafd_cuda_set_device(source) == CUTEAFD_STATUS_OK);
     check(cuteafd_copy_h2d(src, values.data(), bytes) == CUTEAFD_STATUS_OK);
+    check(cudaDeviceSynchronize() == cudaSuccess);
     check(cuteafd_copy_device_rows_async(dst, src, 17, 19, 43, 31, consumer) == CUTEAFD_STATUS_INVALID_ARGUMENT);
     check(cuteafd_cuda_set_device(destination) == CUTEAFD_STATUS_OK);
     check(cuteafd_copy_device_rows_async(dst, src, 17, 19, 16, 31, consumer) == CUTEAFD_STATUS_INVALID_ARGUMENT);
