@@ -1034,7 +1034,7 @@ pub(crate) fn admit<'a, const RANKS: usize>(mut inputs: Inputs<'_, RANKS>) -> Re
             for &count in &counts {
                 let active = count < budget.layers.len();
                 spark.push(SparkOwner { load: budget.load_at(rank, count)?, count, rank,
-                    experts: budget.resident[rank][count..].iter().sum(),
+                    experts: budget.resident_at(rank, count)?,
                     runtime: if active { runtime } else { 0 },
                     overhead: if active { owners } else { 0 } });
             }

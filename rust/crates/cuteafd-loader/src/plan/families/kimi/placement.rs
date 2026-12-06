@@ -559,8 +559,12 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                 Err(error) => { report.refuse_placement(format!("Kimi Spark source census: {error:#}"),
                     "Supply the selected rank source inventory."); return memory; }
             };
-            spark.push(SparkOwner { load, count, rank,
-                experts: spark_budget.resident[rank][count..].iter().sum(),
+            let experts = match spark_budget.resident_at(rank, count) {
+                Ok(bytes) => bytes,
+                Err(error) => { report.refuse_placement(format!("Kimi Spark resident census: {error:#}"),
+                    "Supply the selected rank arena extent."); return memory; }
+            };
+            spark.push(SparkOwner { load, count, rank, experts,
                 runtime: if active { runtime } else { 0 },
                 overhead: if active { owners } else { 0 } });
         }
@@ -818,6 +822,15 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
             kv_tokens: 0, items: vec![Item::new(Category::Experts, if pmul { "PMUL1x packed rank weights, signs, scales and static descriptors" }
                 else { "routed experts (balanced H128, replicated 3584 rotations)" },
                 model.expert_formats.join("+"), resident, Basis::Exact)] };
+        let load = match spark_budget.load_at(rank, onboarded) {
+            Ok(load) => load,
+            Err(error) => { report.refuse_placement(format!("Kimi Spark source census: {error:#}"),
+                "Supply the selected rank source inventory."); return memory; }
+        };
+        if load.arena_padding != 0 {
+            device.items.push(Item::new(Category::Experts, "PMUL1x Spark carveout backing tail",
+                "2 MiB physical mapping", load.arena_padding, Basis::Exact));
+        }
         if let Err(error) = crate::plan::layout::charge_spark_io(&mut device, &working, cuteafd_core::ExpertGeometry::KIMI_K3,
             unit as u32, false, rings, 0) {
             report.refuse_placement(format!("Kimi K3 Spark rank {rank} I/O: {error}"), "Fix the Spark ring geometry.");

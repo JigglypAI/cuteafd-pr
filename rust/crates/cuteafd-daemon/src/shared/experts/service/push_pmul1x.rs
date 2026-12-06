@@ -61,10 +61,11 @@ pub(super) fn load<'a>(
             };
             let relocation = plan.relocation_bytes()?;
             let (tables, layout) = plan.into_receiver();
+            let layout = layout.with_spark_carveout(resident)?;
             let runtime = super::spark_runtime_headroom(
                 config,
                 cuteafd_core::expert_geometry(),
-                layout.bytes(),
+                layout.backing_bytes(),
             )?;
             // Cleared source plans and the live coverage/tables are reflected in available memory.
             // consume drops its ring before descriptor relocation.
@@ -73,8 +74,8 @@ pub(super) fn load<'a>(
             let extra = runtime
                 .checked_add(relocation.saturating_sub(ring))
                 .context("PMUL relocation overflow")?;
-            let peak = push::load_peak(layout.bytes(), 0, 0, extra)?;
-            push::admit(library, config.rank, admitted, layout.bytes(), runtime, peak)?;
+            let peak = push::load_peak(layout.backing_bytes(), 0, 0, extra)?;
+            push::admit(library, config.rank, admitted, layout.backing_bytes(), runtime, peak)?;
             Ok(((tables, layout, expected), offer))
         })?
     else {

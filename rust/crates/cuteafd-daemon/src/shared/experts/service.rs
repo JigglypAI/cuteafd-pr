@@ -272,6 +272,8 @@ fn load_pmul1x<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog, con
     let resident = rank.images.iter().try_fold(0usize, |sum, &bytes| sum.checked_add(usize::try_from(bytes)?)
         .context("PMUL Spark weights overflow"))?;
     let source_owners = rank.suffixes.first().context("missing PMUL source census")?;
+    let resident = resident.checked_add(usize::try_from(source_owners.arena_padding)?)
+        .context("PMUL physical backing overflow")?;
     let unit_limit = rank.unit_limit;
     ensure!(unit_limit > 0, "PMUL Spark rank has no selected layers");
     let model = config.model_admission.as_ref().context("PMUL Spark worker requires coordinator admission")?;

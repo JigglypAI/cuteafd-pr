@@ -129,6 +129,7 @@ pub(crate) fn checked_weight_allocation<'a>(device: Device<'a>, name: &str, byte
 pub(crate) struct ArenaLayout {
     regions: Vec<Range<usize>>,
     bytes: usize,
+    backing_bytes: usize,
     validation_bytes: usize,
     generated: Vec<Range<usize>>,
     weights: Option<cuteafd_loader::serving_capacity::WeightArenaLayout>,
@@ -147,6 +148,7 @@ impl ArenaLayout {
         Ok(Self {
             regions,
             bytes,
+            backing_bytes: bytes,
             validation_bytes: 0,
             generated: Vec::new(),
             weights: None,
@@ -156,6 +158,13 @@ impl ArenaLayout {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+    pub fn with_spark_carveout(mut self, admitted: usize) -> Result<Self> {
+        self.backing_bytes = usize::try_from(
+            cuteafd_loader::serving_capacity::WeightArenaLayout::spark_backing_bytes(self.bytes.try_into()?)?)?;
+        ensure!(self.backing_bytes <= admitted, "Spark carveout backing needs {} bytes, admitted {admitted}", self.backing_bytes);
+        Ok(self)
+    }
+    pub fn backing_bytes(&self) -> usize { self.backing_bytes }
     pub fn with_weights(mut self, weights: cuteafd_loader::serving_capacity::WeightArenaLayout) -> Result<Self> {
         ensure!(weights.bytes() == self.bytes, "named weight backing differs from push arena");
         self.weights = Some(weights);
@@ -519,7 +528,7 @@ impl<'a> LoadingArena<'a> {
         let validation = vec![0; layout.validation_bytes];
         let allocation = match &layout.weights {
             Some(weights) => allocate_weight_arena(device, weights, tag.tag())?,
-            None => Allocation::expert_backing(device, layout.bytes(), tag.tag().owner, tag.tag())?,
+            None => Allocation::expert_backing(device, layout.backing_bytes(), tag.tag().owner, tag.tag())?,
         };
         let initialized = if layout.generated.is_empty() { Ok(()) } else { device.run(|| {
             let queued = layout.generated.iter().try_for_each(|range| {
@@ -557,10 +566,9 @@ impl<'a> LoadingArena<'a> {
     /// Copy-only destination. The ring consumer must retain this owner and
     /// drain its streams before dropping it on every failure path.
     pub fn destination(&self, offset: usize, bytes: usize) -> Result<CuteafdDeviceBuffer> {
-        slice(
-            self.allocation.buffer,
-            offset..offset.checked_add(bytes).context("fragment end overflow")?,
-        )
+        let end = offset.checked_add(bytes).context("fragment end overflow")?;
+        ensure!(end <= self.layout.bytes(), "fragment exceeds logical device extent");
+        slice(self.allocation.buffer, offset..end)
     }
 
     /// Host-tail fragments route directly from the registered ring. Device and
@@ -752,6 +760,29 @@ mod tests {
         assert!(ArenaLayout::new([257, 32], 543).is_err());
         assert!(ArenaLayout::new([usize::MAX, 1], usize::MAX).is_err());
         assert!(ArenaLayout::new([], 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pmul_carveout_admits_physical_tail_without_expanding_transfer_or_mount_views() -> Result<()> {
+        use cuteafd_loader::{plan::exlr8::residency::pmul1x::PmulRankData, serving_capacity::WeightArenaLayout};
+        let sizes = (7..93).map(|layer| Ok(PmulRankData::layout(layer, 6, 0)?.resident_bytes()))
+            .collect::<Result<Vec<_>>>()?;
+        let logical = sizes.iter().sum();
+        let physical = 79_974_891_520;
+        assert_eq!(logical, 79_973_956_608);
+        let original = ArenaLayout::new(sizes.iter().copied(), logical)?;
+        assert!(original.clone().with_spark_carveout(physical - 1).is_err());
+        let push = original.clone().with_spark_carveout(physical)?;
+        assert_eq!((push.logical_bytes(), push.bytes(), push.backing_bytes()), (logical, logical, physical));
+        assert_eq!(original.regions, push.regions);
+        let mount = WeightArenaLayout::new("experts/pmul1x",
+            sizes.into_iter().enumerate().map(|(index, bytes)| (format!("layer.{}", index + 7), bytes)))?;
+        let rounded = mount.clone().with_spark_carveout()?;
+        assert_eq!(rounded.views(), mount.views());
+        assert_eq!(rounded.payload_bytes(), mount.payload_bytes());
+        assert_eq!(rounded.bytes(), push.backing_bytes());
+        assert_eq!(rounded.padding_bytes() - mount.padding_bytes(), 934_912);
         Ok(())
     }
 

@@ -627,7 +627,8 @@ impl SparkAssignment {
         }
         Ok(Self {
             rank: u32::try_from(rank)?,
-            resident_bytes: u64::try_from(crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes)?,
+            resident_bytes: crate::serving_capacity::WeightArenaLayout::spark_backing_bytes(
+                u64::try_from(crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes)?)?,
             slices,
             io: working.rank_endpoints_io(rank, cuteafd_core::ExpertGeometry::KIMI_K3, endpoints, rings)?,
         })
@@ -792,6 +793,8 @@ impl SparkAssignment {
 /// the steady metadata after upload and the complete source host high-water mark during load.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SparkLoadOwners {
+    /// Tail of the single physical expert arena for this selected layer suffix.
+    pub arena_padding: u64,
     pub metadata: u64,
     pub load_peak: u64,
     pub source: &'static str,
@@ -875,15 +878,22 @@ impl SparkBudgetInventory {
         costs.get(onboard).copied().context("Spark source load census outside layer suffix")
     }
 
+    pub fn resident_at(&self, rank: usize, onboard: usize) -> anyhow::Result<u64> {
+        use anyhow::Context;
+        let layers = self.resident.get(rank).and_then(|row| row.get(onboard..))
+            .context("missing Spark resident suffix")?;
+        layers.iter().try_fold(self.load_at(rank, onboard)?.arena_padding, |sum, &bytes|
+            sum.checked_add(bytes).context("Spark resident arena overflow"))
+    }
+
     pub fn rank_bytes(&self, rank: usize, onboard: usize) -> anyhow::Result<u64> {
         use anyhow::{ensure, Context};
         ensure!(onboard <= self.layers.len() && self.resident.len() == self.overhead.len()
             && self.resident.iter().all(|costs| costs.len() == self.layers.len()), "Spark budget inventory extent");
-        let costs = self.resident.get(rank).context("Spark budget rank outside inventory")?;
+        ensure!(rank < self.resident.len(), "Spark budget rank outside inventory");
         // An empty selected set allocates no worker storage or endpoint rings.
         if onboard == self.layers.len() { return Ok(0); }
-        let resident = costs[onboard..].iter().try_fold(0u64, |sum, bytes|
-            sum.checked_add(*bytes).context("Spark resident arena overflow"))?;
+        let resident = self.resident_at(rank, onboard)?;
         let growth = cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(resident);
         let source = self.load_at(rank, onboard)?;
         let serve = self.overhead[rank].checked_add(source.metadata).context("Spark serve overhead overflow")?;

@@ -156,6 +156,13 @@ impl<'a> PmulWeights<'a> {
     pub(crate) fn resident_bytes(&self) -> usize {
         self.buffer.bytes
     }
+    pub(crate) fn backing(&self) -> Result<CuteafdDeviceBuffer> {
+        match &self.owner {
+            Owner::Push(rank) => Ok(rank.allocation_buffer()),
+            Owner::Mount(view) => Ok(view.backing.as_ref().and_then(|a| a.weight_backing())
+                .context("missing PMUL mounted weight arena")?.buffer),
+        }
+    }
     pub(crate) fn spark_slice(&self) -> Result<&Pmul1xSlice> {
         self.slice
             .as_ref()
@@ -263,6 +270,7 @@ impl<'a> PmulWeights<'a> {
                 regions.push((format!("layer.{layer}"), layout.resident_bytes()));
             }
             let layout = weight_layout::layout(device.id, "pmul1x-k1p5", regions)?;
+            let layout = if programs.role() == Role::Spark { layout.with_spark_carveout()? } else { layout };
             let arena =
                 DeviceWeightArena::new(device, layout, ArenaTag::experts("experts/pmul1x"))?;
             super::super::load_in_rank_order(layers, rank, |_, layer| {

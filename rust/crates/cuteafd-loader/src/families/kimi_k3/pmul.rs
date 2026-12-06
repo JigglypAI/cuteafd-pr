@@ -155,6 +155,7 @@ fn mount_owners(layers: &[(usize, usize)], rank: usize) -> Result<SparkLoadOwner
             .context("PMUL1x retained metadata overflow")?;
     }
     Ok(SparkLoadOwners {
+        arena_padding: 0,
         metadata: retained.try_into()?,
         load_peak: peak.max(retained).try_into()?,
         source: "PMUL1x mount index, rank descriptors and upload buffers",
@@ -186,7 +187,7 @@ pub fn spark_rank_source(
         unit_limit = unit_limit.max(layout.unit_limit());
         images.push(u64::try_from(layout.resident_bytes())?);
     }
-    let suffixes = if push {
+    let mut suffixes = if push {
         let peaks = crate::push_load::builder::pmul_rank_push_peaks(source, layers, world, rank)?;
         ensure!(
             peaks.len() == host.len() + 1 && peaks.last() == Some(&0),
@@ -199,6 +200,7 @@ pub fn spark_rank_source(
                 .checked_add(host[index].0)
                 .context("PMUL1x retained metadata overflow")?;
             owners[index] = SparkLoadOwners {
+                arena_padding: 0,
                 metadata: retained.try_into()?,
                 load_peak: peaks[index].max(retained).try_into()?,
                 source: "PMUL1x SparkNest rank plan, receive ring and relocation",
@@ -210,11 +212,24 @@ pub fn spark_rank_source(
             .map(|start| mount_owners(&host[start..], rank))
             .collect::<Result<_>>()?
     };
+    charge_spark_backing(&images, &mut suffixes)?;
     Ok(SparkRankSource {
         images,
         unit_limit,
         suffixes,
     })
+}
+
+fn charge_spark_backing(images: &[u64], suffixes: &mut [SparkLoadOwners]) -> Result<()> {
+    ensure!(suffixes.len() == images.len() + 1, "missing PMUL rank backing suffix");
+    let mut logical = 0u64;
+    for (&image, owners) in images.iter().zip(suffixes.iter_mut()).rev() {
+        ensure!(image.is_multiple_of(crate::serving_capacity::WeightArenaLayout::ALIGNMENT as u64),
+            "unaligned PMUL rank image");
+        logical = logical.checked_add(image).context("PMUL rank arena overflow")?;
+        owners.arena_padding = crate::serving_capacity::WeightArenaLayout::spark_backing_bytes(logical)? - logical;
+    }
+    Ok(())
 }
 
 pub fn uses_push(snapshot: &Path) -> Result<bool> {
@@ -377,6 +392,39 @@ pub fn spark_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pmul_carveout_charges_one_terminal_slice_per_rank_suffix() -> Result<()> {
+        use crate::serving_capacity::WeightArenaLayout;
+        for world in [4, 6] {
+            let mut inventory = SparkBudgetInventory {
+                layers: (7..93).collect(), resident: Vec::new(), overhead: vec![0; world],
+                load_owners: Vec::new(), budget: u64::MAX, rank_budgets: Vec::new(),
+            };
+            for rank in 0..world {
+                let images = inventory.layers.iter().map(|&layer|
+                    Ok(PmulRankData::layout(layer, world, rank)?.resident_bytes() as u64))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut costs = vec![SparkLoadOwners::default(); images.len() + 1];
+                charge_spark_backing(&images, &mut costs)?;
+                inventory.load_owners.push(costs);
+                inventory.resident.push(images);
+                for onboard in 0..=inventory.layers.len() {
+                    let bytes = inventory.resident[rank][onboard..].iter().sum::<u64>();
+                    let backing = inventory.resident_at(rank, onboard)?;
+                    assert_eq!(backing, bytes.next_multiple_of(cuteafd_ffi::attic::SLICE_BYTES));
+                    assert_eq!(inventory.load_at(rank, onboard)?.arena_padding, backing - bytes);
+                }
+                if world == 6 {
+                    assert_eq!(inventory.resident_at(rank, 0)?, 79_973_956_608 + 934_912);
+                    assert_eq!(inventory.load_at(rank, 0)?.arena_padding, 934_912);
+                }
+            }
+        }
+        assert_eq!(WeightArenaLayout::spark_backing_bytes(0)?, 0);
+        assert!(WeightArenaLayout::spark_backing_bytes(u64::MAX).is_err());
+        Ok(())
+    }
 
     #[test]
     fn pmul_mount_and_serve_choose_the_larger_phase_at_the_last_byte() -> Result<()> {

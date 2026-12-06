@@ -116,9 +116,17 @@ impl<'a> Weights<'a> {
                         u32::try_from(counts[0])?, u32::try_from(counts[1])?, u32::try_from(counts[2])?,
                     ])).collect::<Result<_, std::num::TryFromIntError>>()? }.into());
             },
-            Self::Pmul1x(weights) => for weight in weights {
-                resident = resident.checked_add(u64::try_from(weight.resident_bytes())?).context("PMUL1x resident sum overflow")?;
-                slices.push(cuteafd_core::RoutedSparkSlice::Pmul1x(weight.spark_slice()?.clone()));
+            Self::Pmul1x(weights) => {
+                if let Some(first) = weights.first() {
+                    let backing = first.backing()?;
+                    resident = u64::try_from(backing.bytes)?;
+                    for weight in weights {
+                        let owner = weight.backing()?;
+                        ensure!(owner.ptr == backing.ptr && owner.bytes == backing.bytes && owner.device_id == backing.device_id,
+                            "PMUL Spark views do not share one physical rank arena");
+                        slices.push(cuteafd_core::RoutedSparkSlice::Pmul1x(weight.spark_slice()?.clone()));
+                    }
+                }
             },
             Self::Exlr8(weights) => for weight in weights {
                 let layout = &weight.layout;

@@ -37,6 +37,15 @@ impl WeightArenaLayout {
         }
         Ok(Self { id, bytes: packed.bytes, views })
     }
+    /// Attic maps whole slices into one Spark expert arena. Its views retain their native extents.
+    pub fn spark_backing_bytes(logical: u64) -> Result<u64> {
+        logical.checked_next_multiple_of(cuteafd_ffi::attic::SLICE_BYTES)
+            .context("Spark expert carveout backing overflow")
+    }
+    pub fn with_spark_carveout(mut self) -> Result<Self> {
+        self.bytes = usize::try_from(Self::spark_backing_bytes(self.bytes.try_into()?)?)?;
+        Ok(self)
+    }
     pub fn id(&self) -> &str { &self.id }
     pub fn bytes(&self) -> usize { self.bytes }
     pub fn views(&self) -> &BTreeMap<String, WeightArenaView> { &self.views }
