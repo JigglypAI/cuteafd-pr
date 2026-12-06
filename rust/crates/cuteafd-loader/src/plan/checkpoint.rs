@@ -66,7 +66,13 @@ impl CheckpointFormat {
     }
 
     pub fn detect(snapshot: &Path) -> Result<Self> {
-        Self::detect_view(&CheckpointView::select(snapshot, CoreView::Original)?)
+        if snapshot.join("config.json").try_exists()? || snapshot.join(mc::MC_MANIFEST).try_exists()? {
+            return Self::detect_view(&CheckpointView::select(snapshot, CoreView::Original)?);
+        }
+        if super::exlr8::recognizes(snapshot)? { return Ok(Self::Exlr8); }
+        if snapshot.join(HF_INDEX).is_file() { return Ok(Self::HfIndexed); }
+        ensure!(snapshot.join("model.safetensors").is_file(), "checkpoint has no recognized tensor inventory");
+        Ok(Self::HfSingle)
     }
 }
 
@@ -869,6 +875,19 @@ mod sliced_tests {
     use super::*;
     use crate::plan::testing::{t, write_safetensors};
     use serde_json::json;
+
+    #[test]
+    fn configless_inventory_detection_preserves_single_and_indexed_snapshots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        write_safetensors(&root.join("model.safetensors"), &[t("a.weight", "BF16", &[8, 8])]);
+        assert_eq!(CheckpointFormat::detect(root)?, CheckpointFormat::HfSingle);
+        std::fs::write(root.join(HF_INDEX), r#"{"weight_map":{"a.weight":"model.safetensors"}}"#)?;
+        assert_eq!(CheckpointFormat::detect(root)?, CheckpointFormat::HfIndexed);
+        std::fs::write(root.join(mc::MC_MANIFEST), "{}")?;
+        assert!(CheckpointFormat::detect(root).is_err());
+        Ok(())
+    }
 
     #[test]
     fn header_presence_is_distinct_from_index_membership() {

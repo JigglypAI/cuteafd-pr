@@ -3254,8 +3254,13 @@ if { [[ ( "$family" == mimo_v2 || "$family" == qwen4 || "$family" == glm5_flash
    [[ "$audio" != off ]]; then
   selected="$(python3 -c '
 import json,sys
-p=json.load(sys.stdin); e=p.get("encoder")
-assert p["placement_supported"] and (p["fits"] or p.get("startup_admission") in ("pmul_role_modules", "pmul_role_modules_and_coordinator_push_host")), "encoder deployment cannot fit: "+str(p.get("hints"))
+deployment=json.load(sys.stdin); p=deployment["report"]; e=p.get("encoder")
+roles = deployment.get("artifact_requirements", {}).get("pmul_roles")
+pending = (p.get("startup_admission") in ("pmul_role_modules", "pmul_role_modules_and_coordinator_push_host")
+           and p.get("family") == "kimi_k3" and isinstance(roles, dict)
+           and all(isinstance(roles.get(k), str) and len(roles[k]) == 64 and all(c in "0123456789abcdef" for c in roles[k])
+                   for k in ("coordinator_seal", "spark_seal", "spark_manifest_sha256")))
+assert p["placement_supported"] and (p["fits"] or pending), "encoder deployment cannot fit: "+str(p.get("hints"))
 k=e["kind"] if e else {"kind":"off"}; kind=k["kind"]; h=p["encoder_plan_hash"]
 cap=p.get("max_image_tokens") or ({"qwen4":1024,"minimax_m3":576,"kimi_k3":16698,"inkling2":4096,"inkling2_mini":4096,"step5":4096,"hy4_flash":4160,"hy4":4160}.get(sys.argv[1],4096))
 assert type(cap) is int and 1<=cap<=16698, "invalid encoder image cap"
@@ -3267,7 +3272,7 @@ if kind=="spark":
 elif kind=="rtx": print("rtx:"+str(k["gpu"]),h,"-",cap)
 elif kind=="off": print("off",h,"-",cap)
 else: raise ValueError("idle-host launch needs an explicit inventory")
-' "$family" "$(printf '%s\n' "${spark_vision_ranks[@]}" | jq -sc '[.[] | select(. != null)]')" <<<"$plan_json")"
+' "$family" "$(printf '%s\n' "${spark_vision_ranks[@]}" | jq -sc '[.[] | select(. != null)]')" <<<"$deployment_json")"
   read -r vision encoder_hash rank_csv encoder_max_tokens <<<"$selected"
   if [[ "$vision" == spark:* ]]; then
     IFS=, read -r -a encoder_ranks <<<"$rank_csv"

@@ -9,6 +9,7 @@ use std::{mem::size_of, sync::Arc};
 const PROJECTIONS: usize = 3;
 const CHANNEL_BYTES: usize = Pmul1xSlice::UNIT_COLUMNS * 2;
 const BLOCK_BYTES: usize = Pmul1xSlice::HIDDEN / Pmul1xSlice::UNIT_COLUMNS * 2;
+pub const UNIT_STAGING_BYTES: usize = UNIT_BYTES + CHANNEL_BYTES + BLOCK_BYTES;
 
 /// All offsets are relative to a single 256-aligned rank data image. Every
 /// block-scale vector has one destination per expert and projection. Channel
@@ -481,7 +482,7 @@ impl PmulRankLayout {
             index_bytes: metadata.index_heap,
             descriptor_bytes: self.descriptor_host_bytes()?,
             table_pinned_bytes: self.pointers.len(),
-            upload_pinned_bytes: (UNIT_BYTES + CHANNEL_BYTES + BLOCK_BYTES)
+            upload_pinned_bytes: UNIT_STAGING_BYTES
                 * super::Residency::LOAD_BANKS
                 * super::Residency::LOAD_LANES,
         };

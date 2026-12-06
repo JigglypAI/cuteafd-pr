@@ -507,6 +507,9 @@ fn validate_runtime(execution: &SparkExecutionInventory, runtime: &QualifiedSpar
 pub fn v41_spark_inventory(assignment: &SparkAssignment, execution: &SparkExecutionInventory,
     runtime: &QualifiedSparkRuntime, sample: &cuteafd_core::RuntimeSample) -> Result<SparkRankInventory> {
     capacities(execution.compiled_capacity, execution.live_capacity, &execution.retained_capacities)?;
+    if assignment.slices.iter().any(|slice| slice.legacy().is_none()) {
+        return Err(invalid("DeepSeek V4.1 Spark inventory requires legacy expert slices"));
+    }
     if runtime.arch != "sm_121" || runtime.driver.is_empty() || runtime.physical_sms != execution.physical_sms
         || execution.load.source.is_empty() || assignment.slices.is_empty()
         || assignment.slices.iter().any(|s| s.legacy().is_none_or(|s| s.width != execution.logical_intermediate

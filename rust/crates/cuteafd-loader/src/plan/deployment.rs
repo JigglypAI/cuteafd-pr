@@ -423,7 +423,15 @@ mod tests {
         let ordinary = serde_json::to_value(&accepted)?;
         assert!(ordinary.get("startup_admission").is_none() && ordinary.get("pmul_artifact_bytes").is_none());
         let mut direct = accepted.clone();
+        let roles = crate::families::kimi_k3::pmul::DeploymentRoles {
+            // The package seals reported by the measured four-worker K8 deployment.
+            coordinator_seal: "a1790990dd99357b254531edaab66006e403dfd46a00fab32cc2a9047d664496".into(),
+            spark_seal: "cd9f2ee89a987b08fc8d02c31aa0837454c94c3d920041d0355506d23e78494e".into(),
+            spark_manifest_sha256: "b8090b63f476acfbebac45d53bb3e934039a410849e65d1ad6d51aa7695a0bce".into(),
+        };
         direct.finish_pmul_candidate(|| Ok(false))?;
+        assert!(!direct.executable() && !direct.wip_launchable());
+        direct.pmul_roles = Some(roles.clone());
         assert!(!direct.fits && direct.executable() && direct.wip_launchable());
         assert_eq!(direct.startup_admission, Some(StartupAdmission::PmulRoleModules));
         assert_eq!(serde_json::to_value(&direct)?["startup_admission"], "pmul_role_modules");
@@ -433,6 +441,7 @@ mod tests {
             .contains("incomplete Kimi PMUL role"));
 
         let mut push = accepted.clone();
+        push.pmul_roles = Some(roles);
         push.finish_pmul_candidate(|| Ok(true))?;
         assert!(!push.fits && push.executable() && push.wip_launchable());
         assert_eq!(push.startup_admission, Some(StartupAdmission::PmulRoleModulesAndCoordinatorPushHost));

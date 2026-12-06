@@ -22,12 +22,10 @@ use cuteafd_ffi::{
     pmul1x::{Role, RolePrograms},
 };
 use cuteafd_loader::plan::exlr8::{
-    pmul1x::{HIDDEN, Pmul1xCatalog, UNIT_BYTES},
-    residency::pmul1x::{PmulRankData, PmulRankTables},
+    pmul1x::{HIDDEN, Pmul1xCatalog},
+    residency::pmul1x::{PmulRankData, PmulRankTables, UNIT_STAGING_BYTES},
 };
 use std::{ops::Range, rc::Rc};
-
-const UNIT_STAGING: usize = UNIT_BYTES + Pmul1xSlice::UNIT_COLUMNS * 2 + HIDDEN / 128 * 2;
 
 pub(crate) fn arena_tag(role: Role) -> ArenaTag<arena_class::Immutable> {
     ArenaTag::experts(match role {
@@ -287,7 +285,7 @@ impl<'a> PmulWeights<'a> {
                 );
                 let buffer = allocation.buffer;
                 initialize_tables(library, buffer, &plan)?;
-                upload_units(library, buffer, &plan.loads, UNIT_STAGING)?;
+                upload_units(library, buffer, &plan.loads, UNIT_STAGING_BYTES)?;
                 Self::ready(
                     buffer,
                     Owner::Mount(allocation),

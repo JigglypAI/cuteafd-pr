@@ -331,6 +331,7 @@ impl ExpectedCoverage {
             Some(&bytes) == plan.totals.rank_bytes.get(rank as usize),
             "checked plan destination total differs from footprint"
         );
+        // Trim spare shape slots so the charged heap extent matches the retained footprint.
         Ok(Self { shapes: shapes.into_boxed_slice().into_vec(), bytes })
     }
 

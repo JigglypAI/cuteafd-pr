@@ -164,6 +164,8 @@ pub fn pmul_rank_push_peaks(
     let mut scratch = DEFAULT_SLOTS
         .checked_mul(DEFAULT_SLOT_BYTES)
         .context("push ring size overflow")?;
+    // Each suffix is one group. All its tables coexist; the largest relocation or receive
+    // ring is its temporary peak. Neither quantity depends on the transfer order.
     for (i, &layer) in layers.iter().enumerate().rev() {
         let layout = PmulRankData::layout(layer, world, rank)?;
         let bytes = layout.table_host_bytes(catalog.identity().len())?;

@@ -574,6 +574,7 @@ pub fn planned_spark_executions(family: &str, backend: super::spark_executions::
     });
     if backend == super::spark_executions::SparkBackend::Pmul1xF16K1p5 {
         anyhow::ensure!(family == "kimi_k3", "PMUL1x Spark execution requires Kimi");
+        anyhow::ensure!(options.decode_lanes == 1, "Kimi PMUL1x Spark execution requires one decode lane");
         return crate::families::kimi_k3::spark::pmul_executions(options.prefill_waves, unit,
             u64::from(decode_rows.unwrap_or(options.decode_rows)));
     }

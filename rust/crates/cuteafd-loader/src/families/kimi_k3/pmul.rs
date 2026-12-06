@@ -10,7 +10,8 @@ use cuteafd_ffi::pmul1x::{Role, RolePrograms, Schedule, Workspace};
 use std::path::Path;
 
 /// The coordinator package stores the worker's actual union beside its own.
-/// Workers validate their local SM121 union directly and report its seal.
+/// Deployment records the companion digest for launcher preflight. Each worker validates
+/// its own SM121 union and reports the role seal for coordinator reconciliation.
 pub fn programs(path: &Path, role: Role) -> Result<RolePrograms> {
     let primary = crate::plan::checkpoint::read_json(path)?;
     let manifest = if role == Role::Spark && primary["capability"] == serde_json::json!([12, 0]) {
@@ -282,9 +283,13 @@ pub fn coordinator_host(
             let mounted = mount_owners(&loads, rank)?;
             if push {
                 let coverage = crate::push_load::builder::pmul_coverage_bytes(count)?;
+                // All ranks join one push group; their receive state coexists on this host.
+                let peak = tables.checked_add(coverage)
+                    .and_then(|n| n.checked_add(ring.max(relocation)))
+                    .context("PMUL1x rank push host owners overflow")?;
                 owned.load_peak = owned
                     .load_peak
-                    .checked_add(u64::try_from(tables + coverage + ring.max(relocation))?)
+                    .checked_add(u64::try_from(peak)?)
                     .context("PMUL1x host push owners overflow")?;
                 owned.source = "PMUL1x coordinator receive rings, rank tables and coverage";
             } else {

@@ -612,11 +612,13 @@ impl SparkAssignment {
         use anyhow::ensure;
         use crate::plan::exlr8::residency::pmul1x::PmulRankData;
         use cuteafd_core::expert_geometry::Pmul1xSlice;
-        ensure!(programs.role() == cuteafd_ffi::pmul1x::Role::Spark
-            && (1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world
-            && (working.spark_layers.is_empty() || working.spark_ranks == world)
-            && working.spark_layers.windows(2).all(|pair| pair[0] < pair[1]),
-            "PMUL1x Spark assignment requires a matching rank, ordered layers and Spark programs");
+        ensure!(programs.role() == cuteafd_ffi::pmul1x::Role::Spark, "PMUL1x assignment requires Spark programs");
+        ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world,
+            "PMUL1x Spark rank {rank} outside supported world {world}");
+        ensure!(working.spark_layers.is_empty() || working.spark_ranks == world,
+            "PMUL1x working set uses {} Spark ranks but assignment uses {world}", working.spark_ranks);
+        ensure!(working.spark_layers.windows(2).all(|pair| pair[0] < pair[1]),
+            "PMUL1x Spark assignment layers must be strictly ordered");
         let mut slices = Vec::with_capacity(working.spark_layers.len());
         let mut regions = Vec::with_capacity(working.spark_layers.len());
         for &layer in &working.spark_layers {

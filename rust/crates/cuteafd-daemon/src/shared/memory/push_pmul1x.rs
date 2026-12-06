@@ -166,9 +166,14 @@ impl RankPlan {
     }
 
     pub fn planning_bytes(&self) -> Result<usize> {
-        let mut bytes = self.tables.capacity() * size_of::<PmulRankTables>()
-            + self.sources.capacity() * size_of::<PmulSources>()
-            + self.tables.len() * size_of::<std::ops::Range<usize>>();
+        let allocations = [
+            (self.tables.capacity(), size_of::<PmulRankTables>()),
+            (self.sources.capacity(), size_of::<PmulSources>()),
+            (self.tables.len(), size_of::<std::ops::Range<usize>>()),
+        ];
+        let mut bytes = allocations.into_iter().try_fold(0usize, |sum, (count, size)| {
+            sum.checked_add(count.checked_mul(size)?)
+        }).context("PMUL plan heap overflow")?;
         for (table, source) in self.tables.iter().zip(&self.sources) {
             bytes = bytes
                 .checked_add(table.host_bytes())
@@ -203,6 +208,7 @@ pub(crate) fn initialize<'a>(
 }
 
 pub(crate) fn prepare(
+    client: &PushClient,
     snapshot: &Path,
     catalog: &OfficialV41Catalog,
     layers: &[usize],
@@ -264,7 +270,7 @@ pub(crate) fn prepare(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    create_group(&PushClient::default(), coordinator, ranks, checked)
+    create_group(client, coordinator, ranks, checked)
 }
 
 /// At this point the producer has resolved the real dense and routed plan, and

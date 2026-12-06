@@ -532,7 +532,7 @@ impl PlanReport {
             && self.components.iter().all(|c| matches!(c.status, Status::Ready | Status::Unused | Status::Disabled)
                 || (planned && c.status == Status::Planned && c.rejected == 0))
             && self.placement_supported
-            && (self.fits || self.startup_admission.is_some())
+            && (self.fits || (self.startup_admission.is_some() && self.pmul_roles.is_some()))
     }
 }
 
@@ -1236,14 +1236,25 @@ fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn Famil
             // These are physical records of a complete layer, including an index and checksums.
             // The v4 catalog validates their relationships. A scalar sign or checksum record
             // cannot be detected independently as a generic weight operand.
-            let layers = tensors.iter().filter_map(|tensor| {
-                roles.get(format::split_stem(&tensor.meta.name).0)?.layer
-            }).collect::<BTreeSet<_>>();
+            let mut layers = BTreeSet::new();
+            let mut rejected = 0;
+            let mut rejections = Vec::new();
+            for tensor in tensors {
+                if let Some(layer) = roles.get(format::split_stem(&tensor.meta.name).0).and_then(|role| role.layer) {
+                    layers.insert(layer);
+                } else {
+                    rejected += 1;
+                    if rejections.len() < REJECTIONS_KEPT {
+                        rejections.push(Rejection { tensor: tensor.meta.name.clone(),
+                            reason: "PMUL1x routed record has no layer assignment".into() });
+                    }
+                }
+            }
             components.insert(*component, ComponentCensus {
                 tensors: tensors.len(), groups: layers.len(),
                 source_bytes: tensors.iter().map(|tensor| tensor.meta.byte_length).sum(),
                 formats: BTreeMap::from([(families::kimi::PMUL_FORMAT.into(), layers.len())]),
-                rejected: 0, rejections: Vec::new(),
+                rejected, rejections,
             });
             continue;
         }

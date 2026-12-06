@@ -153,7 +153,7 @@ pub(crate) fn native_catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, fa
 pub(crate) fn catalog_owner_bytes(catalog: &crate::OfficialV41Catalog, family: &str,
     working: &SparkWorkingSet, rank: usize, extent: cuteafd_core::OwnerExtent)
     -> anyhow::Result<cuteafd_core::OwnerBytes> {
-    if catalog.pmul1x().is_some() {
+    if catalog.exlr8_codec() == Some(crate::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
         return crate::families::kimi_k3::spark::pmul_owner_bytes(extent, pmul_unit_limit(working, rank)?);
     }
     if catalog.fp8().is_some() { return native_catalog_owner_bytes(catalog, family, working, rank, extent); }
@@ -490,7 +490,7 @@ pub(crate) fn charge_executions(device: &mut DeviceLayout, input: &super::super:
     working: &SparkWorkingSet, family: &str, executions: &cuteafd_core::SparkExecutions) -> anyhow::Result<()> {
     device.items.retain(|item| item.group != "execution owners" && item.group != "execution staging");
     if !working.selected_ranks().contains(&(device.index as usize)) { return Ok(()); }
-    if input.expert_catalog()?.pmul1x().is_some() {
+    if input.expert_catalog()?.exlr8_codec() == Some(crate::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
         let limit = pmul_unit_limit(working, device.index as usize)?;
         return charge_pmul_owners(device, executions, limit);
     }
@@ -504,12 +504,9 @@ pub(crate) fn charge_executions(device: &mut DeviceLayout, input: &super::super:
 pub(crate) fn charge_installed_executions(device: &mut DeviceLayout, input: &super::super::PlanInput,
     working: &SparkWorkingSet, family: &str, executions: &cuteafd_core::SparkExecutions,
     options: &LayoutOptions) -> anyhow::Result<()> {
-    let catalog = input.expert_catalog()?;
-    if catalog.pmul1x().is_some() && working.selected_ranks().contains(&(device.index as usize)) {
-        let path = options.workspace_manifest.as_deref().unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json"));
-        crate::families::kimi_k3::pmul::programs(path, cuteafd_ffi::pmul1x::Role::Spark)?;
-    }
+    // Kimi placement validates both role manifests once before solving the layout.
     if family == "kimi_k3" { return charge_executions(device, input, working, family, executions); }
+    let catalog = input.expert_catalog()?;
     let backend = crate::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
     let geometry = catalog.routed_experts().geometry()?;
     let native = backend.is_native_census() && catalog.nvfp4().is_none();
@@ -576,6 +573,11 @@ mod tests {
         let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: vec![1, 7], spark_ranks: 5, prefill_lanes: 1 };
         let limit = pmul_unit_limit(&working, 4)?;
         assert_eq!(limit, 5);
+        let idle = SparkWorkingSet { spark_layers: vec![], ..working.clone() };
+        assert!(pmul_unit_limit(&idle, 0).is_err());
+        let options = LayoutOptions { decode_lanes: 2, ..Default::default() };
+        let backend = crate::plan::spark_executions::SparkBackend::Pmul1xF16K1p5;
+        assert!(crate::plan::layout::planned_spark_executions("kimi_k3", backend, None, &options).is_err());
         assert!(pmul_unit_limit(&working, 5).is_err());
         let exec = crate::families::kimi_k3::spark::pmul_executions(3, 384, 128)?;
         let expected = exec.workspace_bytes(|extent| crate::families::kimi_k3::spark::pmul_owner_bytes(extent, limit))?.unwrap();

@@ -279,7 +279,8 @@ impl SparkAdmission {
                     if let Some(manifest) = manifest.as_deref() {
                         super::memory::push_exlr8::prepare(&snapshot, &catalog, manifest, &layers, &assignments, offers, ranks.as_ref())
                     } else if catalog.pmul1x().is_some() {
-                        super::memory::push_pmul1x::prepare(&snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
+                        super::memory::push_pmul1x::prepare(&cuteafd_loader::push_load::PushClient::default(),
+                            &snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
                     } else if catalog.exl3().is_some() {
                         super::memory::push_exl3::prepare(&snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
                     } else if catalog.fp8().is_some() {
@@ -1089,7 +1090,7 @@ mod tests {
     #[test]
     fn spark_reconciliation_refuses_each_mismatched_owner_field() -> Result<()> {
         let plan = idle_plan()?;
-        for field in 0..6 {
+        for field in 0..7 {
             let mut reports = [idle_report(0), idle_report(1)];
             match field {
                 0 => reports[1].resident_bytes = 1,
@@ -1097,8 +1098,13 @@ mod tests {
                 2 => reports[1].host_exchange_bytes = 1,
                 3 => reports[1].row_indices_bytes = 1,
                 4 => reports[1].runtime.sample.arch.clear(),
-                _ => reports[1].slices.push(cuteafd_core::SparkSlice { unit_map: None, layer: 13,
+                5 => reports[1].slices.push(cuteafd_core::SparkSlice { unit_map: None, layer: 13,
                     first: 0, width: 128, stored_width: 128, tiers: vec![], projection_counts: vec![] }.into()),
+                _ => {
+                    let slice = cuteafd_core::expert_geometry::Pmul1xSlice::for_rank(&"a".repeat(64),
+                        &"b".repeat(64), 13, 2, 1)?;
+                    reports[1].slices.push(cuteafd_core::RoutedSparkSlice::Pmul1x(slice));
+                }
             }
             let error = format!("{:#}", plan.reconcile(&reports).unwrap_err());
             assert!(error.contains("Spark rank 1"), "{error}");

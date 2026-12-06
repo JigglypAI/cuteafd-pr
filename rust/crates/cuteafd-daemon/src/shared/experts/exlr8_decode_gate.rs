@@ -90,7 +90,7 @@ fn native_exlr8_decode_widths_finite_and_row_invariant() -> Result<()> {
         cuteafd_loader::plan::checkpoint::CoreView::Original)?;
     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
     ensure!(catalog.exlr8_codec() == Some(Exlr8Codec::E4m3V2),
-        "decode gate requires an EXLR8 checkpoint");
+        "decode gate requires the E4M3 V2 EXLR8 codec, found {:?}", catalog.exlr8_codec());
     let geometry = catalog.routed_experts().geometry()?;
     cuteafd_core::set_expert_geometry(geometry)
         .map_err(|_| anyhow::anyhow!("decode gate process already selected another expert geometry"))?;

@@ -274,7 +274,8 @@ fn validate_entry(entry: &Value, role: Role, schedule: Schedule, a16: bool) -> R
     Ok(())
 }
 
-/// Source- and object-bound identity of one role's complete native inventory.
+/// Identity of the pinned source and manifest-declared object hashes for one role.
+/// The build importer verifies the native object bytes before linking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RolePrograms {
     role: Role,
@@ -421,6 +422,7 @@ impl<'a> KernelPair<'a> {
     /// Buffers must be live on this device through both launches. For segments, each address
     /// in the input/output tables must reference one row of the role's FP8 K32 or output dtype.
     /// The caller retains and drains the stream even if the second launch reports an error.
+    /// At zero live rows only the schedule and workspace geometry are checked; no device operand is used.
     pub unsafe fn launch(
         &self,
         rows: usize,

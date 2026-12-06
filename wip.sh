@@ -1671,7 +1671,9 @@ build_coordinator() {
       wip_read_worker_union
       wip_exec docker exec -e "CUTEAFD_PMUL_SPARK_PROGRAMS=$wip_pmul_union" "$coordinator_container" \
         python3 /wip/source/scripts/build/package-pmul-programs.py --role coordinator --primary /wip/output/coordinator/PROGRAMS.json
-      (cd "$state_dir/output/coordinator" && sha256sum PROGRAMS.spark.json >>ARTIFACT_SHA256SUMS)
+      (cd "$state_dir/output/coordinator" &&
+        sed -i '/  PROGRAMS\.spark\.json$/d' ARTIFACT_SHA256SUMS &&
+        sha256sum PROGRAMS.spark.json >>ARTIFACT_SHA256SUMS)
     elif [[ -n "$wip_pmul_union" ]]; then
       release_die "supplied PMUL Spark union requires a PMUL coordinator"
     fi
