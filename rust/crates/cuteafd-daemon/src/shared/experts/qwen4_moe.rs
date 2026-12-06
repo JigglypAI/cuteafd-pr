@@ -329,6 +329,37 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_resident_layer(
+        device: Device<'a>,
+        linked: &'p Programs<'a>,
+        layer_id: usize,
+        capacity: usize,
+        units: usize,
+        owned: usize,
+    ) -> Result<Self> {
+        let sm = arch(device)?;
+        let (program, scratch) =
+            device.run(|| cuteafd_ffi::qwen4_moe::select(linked, sm, u32::try_from(capacity)?, units, owned))?;
+        let alloc = || Allocation::new(device, 64, Tag::workspace("qwen4moe/test/weight"));
+        let weights = [alloc()?, alloc()?, alloc()?, alloc()?, alloc()?, alloc()?, alloc()?];
+        let mut layers = BTreeMap::new();
+        layers.insert(
+            layer_id,
+            Layer {
+                program,
+                weights: Planes::Mounted(weights),
+                scratch: usize::try_from(scratch)?,
+            },
+        );
+        Ok(Self {
+            device,
+            capacity,
+            rank: (1, 0),
+            layers,
+        })
+    }
 }
 
 /// Exactly one scratch and one BF16 result owner per simultaneously live slot. Keep

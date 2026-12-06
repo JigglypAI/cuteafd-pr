@@ -313,6 +313,12 @@ impl Drop for Worker<'_, '_> {
 impl<'w, 'a> Worker<'w, 'a> {
     fn new(library: &'a NativeLibrary, resident: &'w ResidentExperts<'a, 'a>, config: &NativeExpertServiceConfig,
         extent: cuteafd_core::OwnerExtent, remaining: usize) -> Result<Self> {
+        let executor_id = config.spark_world()?.topology().executor_id(config.rank)?;
+        Self::with_executor_id(library, resident, extent, remaining, executor_id)
+    }
+
+    fn with_executor_id(library: &'a NativeLibrary, resident: &'w ResidentExperts<'a, 'a>,
+        extent: cuteafd_core::OwnerExtent, remaining: usize, executor_id: u64) -> Result<Self> {
         let capacity = extent.capacity as usize;
         let slot = ExpertSlot::received(&[resident])?;
         let (_, io, _) = owner_bytes(capacity, extent.staging_rows as usize, 0, slot.capacity())?;
@@ -320,7 +326,6 @@ impl<'w, 'a> Worker<'w, 'a> {
             "Qwen4 MoE owner workspace exceeds the device budget");
         let device = resident.device();
         let plane = |bytes, name| Allocation::new(device, bytes, Tag::workspace(name));
-        let executor_id = config.spark_world()?.topology().executor_id(config.rank)?;
         Ok(Self {
             stream: LoadStream { library, raw: library.cuda_stream_create()? },
             copy_stream: LoadStream { library, raw: library.cuda_stream_create()? },
@@ -570,12 +575,15 @@ impl<'w, 'a> Worker<'w, 'a> {
                 }
             }
         }
+        // Any non-staged or fallback unit (e.g. `Bypass::Extent` from `stage`,
+        // unmapped input, or host reply) queues behind any staged predecessor on
+        // this stream so `pending` preserves strict `OwnerQueues` FIFO order.
+        self.flush_staged()?;
         let stage = self.pending.next_slot()?;
         self.routes.pack(stage, request)?;
         let stream = self.stream.raw;
         // SAFETY: the owner stream outlives every queued unit.
         unsafe { self.pending.arrive(stream)?; }
-        let mut staged_on_copy_stream = false;
         let x = match hidden_view.filter(|view| view.bytes >= hidden_bytes) {
             // GB10 lacks GPUDirect RDMA: reading mapped RDMA frames in place makes FC1
             // 4.9x slower (docs/architecture/shared-engine.md). Always copy mapped
@@ -594,10 +602,16 @@ impl<'w, 'a> Worker<'w, 'a> {
                 )?;
                 self.library.cuda_event_record(self.hidden_copied.raw, self.copy_stream.raw)?;
                 self.library.cuda_stream_wait_event(stream, self.hidden_copied.raw)?;
-                staged_on_copy_stream = true;
                 CuteafdDeviceBuffer { bytes: hidden_bytes, ..self.hidden.buffer }
             },
             None => {
+                if self.hidden_in_use {
+                    // SAFETY: `hidden_consumed` was recorded on `self.stream` after the
+                    // previous consumer of `self.hidden`; blocking `copy_h2d` does not
+                    // join nonblocking streams on its own.
+                    unsafe { self.library.cuda_event_synchronize(self.hidden_consumed.raw)?; }
+                    self.hidden_in_use = false;
+                }
                 self.library.copy_h2d(self.hidden.buffer, request.hidden())?;
                 CuteafdDeviceBuffer { bytes: hidden_bytes, ..self.hidden.buffer }
             }
@@ -611,16 +625,15 @@ impl<'w, 'a> Worker<'w, 'a> {
             self.slot.launch_received(self.resident, request,
                 x, CuteafdDeviceBuffer { bytes: routes * 4, ..self.ids.buffer },
                 CuteafdDeviceBuffer { bytes: routes * 4, ..self.weights.buffer }, output, stream)?;
-            if staged_on_copy_stream {
-                self.library.cuda_event_record(self.hidden_consumed.raw, stream)?;
-                self.hidden_in_use = true;
-            }
+            self.library.cuda_event_record(self.hidden_consumed.raw, stream)?;
+            self.hidden_in_use = true;
             if self.deferred && destination.is_some() {
                 self.pending.record((request.request_id(), request.layer(), request.rows(), executor_id), stream)?;
                 return Ok(output);
             }
         }
         self.synchronize()?;
+        self.hidden_in_use = false;
         if destination.is_none() {
             ensure!(exchange.partials.len() >= bytes, "Qwen4 MoE host exchange is too small");
             self.stream.copy_d2h(&mut exchange.partials[..bytes], output)?;
@@ -781,6 +794,8 @@ mod tests {
         // Never bypass copy-stream staging for aligned same-device mapped views (4.9x GB10 FC1 trap).
         assert!(!execute.contains("is_multiple_of(16)"), "in-place mapped-ring read must be removed");
         let stage_call = execute.find("self.stage(").expect("deferred prefill staging call");
+        let flush_staged = execute.find("self.flush_staged()?").expect("fallback must flush staged waves");
+        let next_slot = execute.find("self.pending.next_slot()?").expect("fallback slot reservation");
         let wait_consumed = execute.find("cuda_stream_wait_event(self.copy_stream.raw, self.hidden_consumed.raw)")
             .expect("copy_stream must wait for prior compute consumption before overwriting self.hidden");
         let copy = execute.find("self.library.copy_d2d_async(\n                    self.hidden.buffer")
@@ -792,8 +807,9 @@ mod tests {
         let launch = execute.find("self.slot.launch_received(").expect("launch_received");
         let consumed = execute.find("cuda_event_record(self.hidden_consumed.raw, stream)")
             .expect("compute stream must record hidden_consumed after launch");
-        assert!(stage_call < wait_consumed && wait_consumed < copy && copy < copied
-            && copied < wait_copied && wait_copied < launch && launch < consumed);
+        assert!(stage_call < flush_staged && flush_staged < next_slot && next_slot < wait_consumed
+            && wait_consumed < copy && copy < copied && copied < wait_copied && wait_copied < launch
+            && launch < consumed);
 
         let bind = source.split("    pub(super) fn bind_layer(").nth(1).unwrap().split("    fn execute(").next().unwrap();
         assert!(bind.contains("self.flush_staged()?"), "layer change must flush staged waves");
@@ -804,5 +820,288 @@ mod tests {
         assert!(backend.contains("Self::Qwen4Moe(execution) => execution.flush_staged()"));
         assert!(backend.contains("Self::Qwen4Moe(execution) => execution.has_staged()"));
         assert!(backend.contains("Self::Qwen4Moe(execution) => execution.cancel_staged(input_address)"));
+    }
+
+    #[test]
+    fn fallback_flushes_staged_wave_before_next_slot_preserving_fifo() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_TEST_QWEN4_MOE_SERVICE_FIFO";
+        if std::env::var_os(CHILD).is_none() {
+            let test_name = format!(
+                "{}::fallback_flushes_staged_wave_before_next_slot_preserving_fifo",
+                module_path!().split_once("::").expect("crate-qualified module path").1
+            );
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "Qwen4 MoE worker FIFO child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        use crate::shared::memory::HostAllocation;
+        use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_transport::{
+            expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
+            ExpertProtocolV2RequestView, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
+            ExpertV2SourceKind, ProtocolV2RequestDevicePayload,
+        };
+
+        cuteafd_core::set_expert_geometry(ExpertGeometry::QWEN4_MOE)
+            .map_err(|prev| anyhow::anyhow!("Qwen4 MoE FIFO test requires clean geometry, found {prev:?}"))?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        library.cuda_set_device(0)?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+
+        let record: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../cuteafd-ffi/tests/fixtures/qwen4moe_sm120_r64_u1_n205.json"
+        ))?;
+        let manifest = serde_json::json!({"programs": [record.clone()]});
+        fixture.register_programs(&library, std::slice::from_ref(&record))?;
+        const READY_MAGIC: u32 = 0x1166;
+        fixture.register_reply(&library, 0, READY_MAGIC, b'M')?;
+        let manifest_dir = tempfile::tempdir()?;
+        let manifest_path = manifest_dir.path().join("PROGRAMS.json");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let programs = library.programs()?.with_manifest(&manifest_path)?;
+
+        let device = Device { library: &library, id: 0 };
+        let resident = ResidentExperts::test_resident_layer(device, &programs, 0, 64, 1, 205)?;
+        let extent = OwnerExtent {
+            owner: ExecutionOwner::Prefill,
+            capacity: 64,
+            compiled: 64,
+            staging_rows: 32,
+            buffered_units: 2,
+        };
+        assert_eq!(wave_max_units(extent), cuteafd_core::spark_executions::MAX_MERGED_UNITS);
+        let executor_id = 0x42u64;
+
+        let build_request = |request_id: u64, rows: u32| -> Result<(HostAllocation<'_>, HostAllocation<'_>)> {
+            let mut hidden = vec![0u8; rows as usize * ROW_BYTES];
+            hidden[..4].copy_from_slice(&READY_MAGIC.to_le_bytes());
+            let mut owned = ExpertProtocolV2Request::new(
+                request_id,
+                1,
+                0,
+                ExpertGeometry::QWEN4_MOE.hidden,
+                ExpertV2Dtype::Bf16,
+                (0..rows)
+                    .map(|row| ExpertProtocolV2RowDescriptor {
+                        row_id: u64::from(row),
+                        source_kind: ExpertV2SourceKind::Prefill,
+                        source_request_id: request_id,
+                        token_position: u64::from(row),
+                        route_offset: row * 8,
+                        route_count: 8,
+                    })
+                    .collect(),
+                (0..rows as usize * 8)
+                    .map(|route| ExpertProtocolV2RouteEntry {
+                        row_index: (route / 8) as u32,
+                        expert_id: (route % 256) as u32,
+                        gate_weight: 0.125,
+                    })
+                    .collect(),
+                hidden,
+            )?;
+            owned.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            let encoded = owned.encode()?;
+            let mut frame = HostAllocation::new(&library, encoded.len(), crate::shared::memory::TEST)?;
+            frame.bytes_mut().copy_from_slice(&encoded);
+            let reply = HostAllocation::new(
+                &library,
+                EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN + rows as usize * ROW_BYTES,
+                crate::shared::memory::TEST,
+            )?;
+            Ok((frame, reply))
+        };
+
+        let make_mapped = |frame: &HostAllocation<'_>, reply: &HostAllocation<'_>|
+            -> Result<ProtocolV2RequestDevicePayload> {
+            let view = ExpertProtocolV2RequestView::parse(frame.bytes())?;
+            let frame_alias = library.cuda_host_buffer_device_alias(frame.buffer)?;
+            let reply_alias = library.cuda_host_buffer_device_alias(reply.buffer)?;
+            Ok(ProtocolV2RequestDevicePayload {
+                hidden_payload: CuteafdDeviceBuffer {
+                    ptr: view.hidden_payload().as_ptr().cast_mut().cast(),
+                    bytes: view.hidden_payload().len(),
+                    ..frame_alias
+                },
+                execution_lane: 0,
+                response_slot: Some(reply_alias),
+            })
+        };
+
+        let mut exchange = HostExpertExchange::new(64)?;
+
+        // 1) Staged wave (16 rows) followed by `Bypass::Extent` fallback (48 rows > staging_rows=32):
+        //    the staged wave MUST flush and launch BEFORE the fallback request copies/launches,
+        //    preserving strict `OwnerQueues` FIFO completion order [101, 102].
+        {
+            let mut worker = Worker::with_executor_id(&library, &resident, extent, 1 << 28, executor_id)?;
+            worker.defer(2, 64, ExecutionOwner::Prefill)?;
+            worker.prepare_waves(extent)?;
+            worker.bind_layer(0)?;
+
+            let (frame_a, reply_a) = build_request(101, 16)?;
+            let (frame_b, reply_b) = build_request(102, 48)?;
+            let req_a = BackboneRequest::parse(frame_a.bytes(), 64)?;
+            let req_b = BackboneRequest::parse(frame_b.bytes(), 64)?;
+            let mapped_a = make_mapped(&frame_a, &reply_a)?;
+            let mapped_b = make_mapped(&frame_b, &reply_b)?;
+
+            // SAFETY: frames and replies outlive every stream launch and pop below.
+            unsafe {
+                worker.execute_mapped_payload(&req_a, executor_id, &mut exchange, mapped_a)?
+                    .context("staged request A rejected")?;
+            }
+            assert!(worker.has_staged(), "unit A should remain staged waiting to merge");
+            assert_eq!(worker.waves.as_ref().unwrap().flushes, 0);
+            assert_eq!(worker.pending.len(), 0);
+
+            let events_before_b = fixture.events()?;
+            assert_eq!(events_before_b.matches('M').count(), 0, "staged unit A must not have launched yet");
+
+            // SAFETY: frames and replies outlive every stream launch and pop below.
+            unsafe {
+                worker.execute_mapped_payload(&req_b, executor_id, &mut exchange, mapped_b)?
+                    .context("fallback request B rejected")?;
+            }
+            assert!(!worker.has_staged(), "Bypass::Extent fallback must flush staged unit A first");
+            assert_eq!(worker.waves.as_ref().unwrap().flushes, 1);
+            assert_eq!(worker.waves.as_ref().unwrap().bypassed, 1);
+            assert_eq!(worker.pending.len(), 2);
+
+            let events_b = &fixture.events()?[events_before_b.len()..];
+            let first_launch = events_b.find('M').context("staged wave A did not launch")?;
+            let fallback_copy = events_b.find('C').context("fallback unit B did not copy to device")?;
+            let second_launch = events_b.rfind('M').context("fallback unit B did not launch")?;
+            assert_eq!(events_b.matches('M').count(), 2);
+            assert!(
+                first_launch < fallback_copy && fallback_copy < second_launch,
+                "staged wave A must launch before fallback B copies/launches; events={events_b}"
+            );
+
+            worker.synchronize()?;
+            let (first_id, _) = worker.pending.pop()?.context("missing first FIFO completion")?;
+            let (second_id, _) = worker.pending.pop()?.context("missing second FIFO completion")?;
+            assert_eq!(first_id, (101, 0, 16, executor_id), "staged unit A must complete first (FIFO)");
+            assert_eq!(second_id, (102, 0, 48, executor_id), "fallback unit B must complete second (FIFO)");
+            assert!(worker.pending.is_empty());
+        }
+
+        // 2) Production `defer(buffered_units, extent.staging_rows, Prefill)` setup: verify ALL
+        //    remaining non-staged / fallback transitions flush staged waves before `next_slot()`:
+        //    (a) `Bypass::Extent` even when oversized routes fail `routes.pack`
+        //    (b) `execute_mapped_request(..., hidden = None)`
+        //    (c) truncated `hidden_view` (`view.bytes < hidden_bytes`)
+        //    (d) `execute_host_chunks` (`destination = None, hidden_view = None`)
+        {
+            let mut worker = Worker::with_executor_id(&library, &resident, extent, 1 << 28, executor_id)?;
+            worker.defer(2, extent.staging_rows as usize, ExecutionOwner::Prefill)?;
+            worker.prepare_waves(extent)?;
+            worker.bind_layer(0)?;
+
+            // (a) `Bypass::Extent` with `routes` sized to `staging_rows=32`: A still flushes before pack errors.
+            let (frame_a, reply_a) = build_request(151, 16)?;
+            let (frame_big, reply_big) = build_request(152, 48)?;
+            let req_a = BackboneRequest::parse(frame_a.bytes(), 64)?;
+            let req_big = BackboneRequest::parse(frame_big.bytes(), 64)?;
+            let mapped_a = make_mapped(&frame_a, &reply_a)?;
+            let mapped_big = make_mapped(&frame_big, &reply_big)?;
+            // SAFETY: buffers outlive synchronize + pop below.
+            unsafe {
+                worker.execute_mapped_payload(&req_a, executor_id, &mut exchange, mapped_a)?
+                    .context("staged request 151 rejected")?;
+                assert!(worker.has_staged());
+                assert!(worker.execute_mapped_payload(&req_big, executor_id, &mut exchange, mapped_big).is_err());
+            }
+            assert!(!worker.has_staged(), "staged wave must already be flushed before routes.pack fails");
+            assert_eq!(worker.waves.as_ref().unwrap().flushes, 1);
+            assert_eq!(worker.waves.as_ref().unwrap().bypassed, 1);
+            worker.synchronize()?;
+            assert_eq!(worker.pending.pop()?.unwrap().0, (151, 0, 16, executor_id));
+            assert!(worker.pending.is_empty());
+
+            // (b) Mapped reply with `hidden = None` (skips `stage`).
+            let (frame_c, reply_c) = build_request(201, 16)?;
+            let (frame_d, reply_d) = build_request(202, 16)?;
+            let req_c = BackboneRequest::parse(frame_c.bytes(), 64)?;
+            let req_d = BackboneRequest::parse(frame_d.bytes(), 64)?;
+            let mapped_c = make_mapped(&frame_c, &reply_c)?;
+            let slot_d = library.cuda_host_buffer_device_alias(reply_d.buffer)?;
+            // SAFETY: buffers outlive synchronize + pop below.
+            unsafe {
+                worker.execute_mapped_payload(&req_c, executor_id, &mut exchange, mapped_c)?
+                    .context("staged request 201 rejected")?;
+                assert!(worker.has_staged());
+                worker.execute_mapped_request(&req_d, executor_id, &mut exchange, slot_d, None)?
+                    .context("unmapped-input request 202 rejected")?;
+            }
+            assert!(!worker.has_staged(), "unmapped-input request must flush staged wave first");
+            assert_eq!(worker.waves.as_ref().unwrap().flushes, 2);
+            worker.synchronize()?;
+            assert_eq!(worker.pending.pop()?.unwrap().0, (201, 0, 16, executor_id));
+            assert_eq!(worker.pending.pop()?.unwrap().0, (202, 0, 16, executor_id));
+            assert!(worker.pending.is_empty());
+
+            // (c) Truncated `hidden_view` (`bytes < hidden_bytes`, fails filter and skips `stage`).
+            let (frame_e, reply_e) = build_request(301, 16)?;
+            let (frame_f, reply_f) = build_request(302, 16)?;
+            let req_e = BackboneRequest::parse(frame_e.bytes(), 64)?;
+            let req_f = BackboneRequest::parse(frame_f.bytes(), 64)?;
+            let mapped_e = make_mapped(&frame_e, &reply_e)?;
+            let mut mapped_f = make_mapped(&frame_f, &reply_f)?;
+            mapped_f.hidden_payload.bytes -= 16;
+            // SAFETY: buffers outlive synchronize + pop below.
+            unsafe {
+                worker.execute_mapped_payload(&req_e, executor_id, &mut exchange, mapped_e)?
+                    .context("staged request 301 rejected")?;
+                assert!(worker.has_staged());
+                worker.execute_mapped_payload(&req_f, executor_id, &mut exchange, mapped_f)?
+                    .context("short-view fallback request 302 rejected")?;
+            }
+            assert!(!worker.has_staged(), "short-view fallback must flush staged wave first");
+            assert_eq!(worker.waves.as_ref().unwrap().flushes, 3);
+            worker.synchronize()?;
+            assert_eq!(worker.pending.pop()?.unwrap().0, (301, 0, 16, executor_id));
+            assert_eq!(worker.pending.pop()?.unwrap().0, (302, 0, 16, executor_id));
+            assert!(worker.pending.is_empty());
+
+            // (d) Host-chunks fallback (`destination = None, hidden_view = None`).
+            let (frame_g, reply_g) = build_request(401, 16)?;
+            let (frame_h, _) = build_request(402, 8)?;
+            let req_g = BackboneRequest::parse(frame_g.bytes(), 64)?;
+            let req_h = BackboneRequest::parse(frame_h.bytes(), 64)?;
+            let mapped_g = make_mapped(&frame_g, &reply_g)?;
+            // SAFETY: buffers outlive synchronize + pop below.
+            unsafe {
+                worker.execute_mapped_payload(&req_g, executor_id, &mut exchange, mapped_g)?
+                    .context("staged request 401 rejected")?;
+            }
+            assert!(worker.has_staged());
+            let mut row_indices = vec![0u32; 64];
+            let mut chunks = 0usize;
+            worker.execute_host_chunks(&req_h, executor_id, &mut exchange, &mut row_indices, 1 << 20, |_| {
+                chunks += 1;
+                Ok(())
+            })?;
+            assert!(chunks > 0);
+            assert!(!worker.has_staged(), "host-chunks fallback must flush staged wave first");
+            assert_eq!(worker.waves.as_ref().unwrap().flushes, 4);
+            assert_eq!(worker.pending.pop()?.unwrap().0, (401, 0, 16, executor_id));
+            assert!(worker.pending.is_empty());
+        }
+
+        Ok(())
     }
 }

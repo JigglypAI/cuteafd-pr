@@ -130,6 +130,17 @@ extern "C" int32_t cuteafd_load_narrow_f32_bf16(const void* src, void* dst, int6
   return 0;
 }
 
+extern "C" int32_t cuteafd_cuda_f32_to_bf16_async(const float* src, uint16_t* dst, size_t count, void* stream) {
+  (void)stream;
+  if (!src || !dst || count == 0) return 1;
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t bits;
+    memcpy(&bits, src + i, sizeof(bits));
+    dst[i] = cuteafd_load_quant::narrow_f32(bits);
+  }
+  return 0;
+}
+
 extern "C" int32_t cuteafd_load_narrow_i64_i32(const void* src, void* dst, int64_t n,
                                                uint32_t* invalid, void* stream) {
   (void)stream;
