@@ -733,6 +733,7 @@ fn hy4_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan() {
     let run = |mode: &str, reserve_env: Option<&str>| {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["plan::families::hy4::tests::hy4_decode_graphs_on_matches_default_and_off_matches_zero_reserve_plan", "--exact", "--nocapture"])
+            .args(["--format", "terse"])
             .env(CHILD, mode)
             .env_remove("CUTEAFD_GPU_GRAPH_RESERVE")
             .env_remove("CUTEAFD_GPU_GRAPH_RESERVE_EXTRA")
