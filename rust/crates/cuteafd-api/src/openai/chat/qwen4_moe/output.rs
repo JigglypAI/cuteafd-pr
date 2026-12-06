@@ -51,12 +51,11 @@ enum Phase {
     AfterCall,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 enum CallState {
     /// Accumulating bytes until `\r?\n<function=NAME>\r?\n` selects per-parameter
     /// streaming (`Streaming`) or atomic buffering until `TOOL_CLOSE` (`Hold`).
-    #[default]
-    Prefix,
+    Prefix { scan_from: usize },
     /// Buffered call: parsed atomically by `parse_call` at `TOOL_CLOSE`.
     Hold,
     /// Eligible constrained declared-parameter call: streams canonical JSON
@@ -64,10 +63,26 @@ enum CallState {
     Streaming(StreamingCall),
 }
 
+impl Default for CallState {
+    fn default() -> Self {
+        Self::Prefix { scan_from: 0 }
+    }
+}
+
 #[derive(Debug)]
 enum StreamStage {
-    BetweenParams { saw_newline: bool },
-    InParamValue { key: String, value_start: usize },
+    BetweenParams {
+        saw_newline: bool,
+    },
+    InParamName {
+        name_start: usize,
+        scan_from: usize,
+    },
+    InParamValue {
+        key: String,
+        value_start: usize,
+        scan_from: usize,
+    },
     AfterFunctionClose,
 }
 
@@ -202,7 +217,7 @@ impl OutputParser {
             },
             decoder: encoding.tokenizer.stream_decoder(false),
             call: String::new(),
-            call_state: CallState::Prefix,
+            call_state: CallState::default(),
             calls: 0,
             permitted_calls: None,
             parallel: true,
@@ -274,6 +289,9 @@ impl OutputParser {
             self.call_state = CallState::Hold;
             return Ok(false);
         }
+        let CallState::Prefix { scan_from } = &mut self.call_state else {
+            return Ok(false);
+        };
         let s = self.call.as_str();
         let after_nl = match consume_newline(s) {
             Newline::Found(n) => &s[n..],
@@ -284,30 +302,35 @@ impl OutputParser {
             }
         };
         let prefix_offset = s.len() - after_nl.len();
-        let Some(after_open) = after_nl.strip_prefix(FUNCTION_PREFIX) else {
+        if !after_nl.starts_with(FUNCTION_PREFIX) {
             if FUNCTION_PREFIX.starts_with(after_nl) {
                 return Ok(false);
             }
             self.call_state = CallState::Hold;
             return Ok(false);
-        };
-        let Some(gt) = after_open.find('>') else {
-            if after_open.contains(['<', '\r', '\n']) {
-                self.call_state = CallState::Hold;
-            }
+        }
+        let name_start = prefix_offset + FUNCTION_PREFIX.len();
+        let scan = (*scan_from).max(name_start);
+        let Some(rel) = self.call[scan..].find(['>', '<', '\r', '\n']) else {
+            *scan_from = self.call.len();
             return Ok(false);
         };
-        let name = &after_open[..gt];
-        let after_gt = &after_open[gt + 1..];
+        let delim_pos = scan + rel;
+        if self.call.as_bytes()[delim_pos] != b'>' {
+            self.call_state = CallState::Hold;
+            return Ok(false);
+        }
+        *scan_from = delim_pos;
+        let after_gt = &self.call[delim_pos + 1..];
         let header_end = match consume_newline(after_gt) {
-            Newline::Found(n) => prefix_offset + FUNCTION_PREFIX.len() + gt + 1 + n,
+            Newline::Found(n) => delim_pos + 1 + n,
             Newline::Pending => return Ok(false),
             Newline::NoMatch => {
                 self.call_state = CallState::Hold;
                 return Ok(false);
             }
         };
-        let name = name.to_owned();
+        let name = self.call[name_start..delim_pos].to_owned();
         let permitted = self
             .permitted_calls
             .as_ref()
@@ -355,33 +378,14 @@ impl OutputParser {
                         Newline::NoMatch => bail!("invalid tool-call function/parameter markup"),
                     };
                 }
-                if *saw_newline {
-                    if let Some(after_param) = rest.strip_prefix(PARAMETER_PREFIX) {
-                        let Some(gt) = after_param.find('>') else {
-                            if after_param.contains(['\r', '\n']) {
-                                bail!("invalid tool-call function/parameter markup");
-                            }
-                            return Ok(false);
-                        };
-                        let key = &after_param[..gt];
-                        if key.contains(['\r', '\n']) {
-                            bail!("invalid tool-call function/parameter markup");
-                        }
-                        let after_gt = &after_param[gt + 1..];
-                        return match consume_newline(after_gt) {
-                            Newline::Found(n) => {
-                                let key = key.to_owned();
-                                streaming.cursor += PARAMETER_PREFIX.len() + gt + 1 + n;
-                                let value_start = streaming.cursor;
-                                streaming.stage = StreamStage::InParamValue { key, value_start };
-                                Ok(true)
-                            }
-                            Newline::Pending => Ok(false),
-                            Newline::NoMatch => {
-                                bail!("invalid tool-call function/parameter markup")
-                            }
-                        };
-                    }
+                if *saw_newline && rest.starts_with(PARAMETER_PREFIX) {
+                    streaming.cursor += PARAMETER_PREFIX.len();
+                    let name_start = streaming.cursor;
+                    streaming.stage = StreamStage::InParamName {
+                        name_start,
+                        scan_from: name_start,
+                    };
+                    return Ok(true);
                 }
                 if FUNCTION_END.starts_with(rest)
                     || (*saw_newline && PARAMETER_PREFIX.starts_with(rest))
@@ -390,17 +394,58 @@ impl OutputParser {
                 }
                 bail!("invalid tool-call function/parameter markup");
             }
-            StreamStage::InParamValue { key, value_start } => {
-                let slice = &self.call[*value_start..];
-                let Some(pos) = slice.find(PARAMETER_END) else {
+            StreamStage::InParamName {
+                name_start,
+                scan_from,
+            } => {
+                let slice = &self.call[*scan_from..];
+                let Some(rel) = slice.find(['>', '\r', '\n']) else {
+                    *scan_from = self.call.len();
                     return Ok(false);
                 };
-                let val_end = if pos > 0 && slice.as_bytes()[pos - 1] == b'\r' {
-                    pos - 1
-                } else {
-                    pos
+                let delim_pos = *scan_from + rel;
+                if self.call.as_bytes()[delim_pos] != b'>' {
+                    bail!("invalid tool-call function/parameter markup");
+                }
+                *scan_from = delim_pos;
+                let after_gt = &self.call[delim_pos + 1..];
+                match consume_newline(after_gt) {
+                    Newline::Found(n) => {
+                        let key = self.call[*name_start..delim_pos].to_owned();
+                        let value_start = delim_pos + 1 + n;
+                        streaming.cursor = value_start;
+                        streaming.stage = StreamStage::InParamValue {
+                            key,
+                            value_start,
+                            scan_from: value_start,
+                        };
+                        Ok(true)
+                    }
+                    Newline::Pending => Ok(false),
+                    Newline::NoMatch => bail!("invalid tool-call function/parameter markup"),
+                }
+            }
+            StreamStage::InParamValue {
+                key,
+                value_start,
+                scan_from,
+            } => {
+                let slice = &self.call[*scan_from..];
+                let Some(found) = slice.find(PARAMETER_END) else {
+                    // Retain up to `PARAMETER_END.len() - 1` trailing bytes so a closing
+                    // delimiter split across token boundaries is still matched on the next
+                    // push, backing up to a valid UTF-8 boundary without crossing `*scan_from`.
+                    let keep = PARAMETER_END.len() - 1;
+                    let mut next = self.call.len().saturating_sub(keep).max(*scan_from);
+                    while !self.call.is_char_boundary(next) {
+                        next -= 1;
+                    }
+                    *scan_from = next;
+                    return Ok(false);
                 };
-                let raw_value = &slice[..val_end];
+                let end_pos = *scan_from + found;
+                let raw_slice = &self.call[*value_start..end_pos];
+                let raw_value = raw_slice.strip_suffix('\r').unwrap_or(raw_slice);
                 let canonical = parameter_value(raw_value)?;
                 if streaming.args.contains_key(key) {
                     bail!(
@@ -417,7 +462,7 @@ impl OutputParser {
                 self.stream_args.delta(&piece, output);
                 let key = std::mem::take(key);
                 streaming.args.insert(key, canonical);
-                streaming.cursor = *value_start + pos + PARAMETER_END.len();
+                streaming.cursor = end_pos + PARAMETER_END.len();
                 streaming.stage = StreamStage::BetweenParams { saw_newline: false };
                 Ok(true)
             }
@@ -433,7 +478,7 @@ impl OutputParser {
     fn advance_call(&mut self, output: &mut Vec<OutputChunk>) -> Result<()> {
         loop {
             let progressed = match self.call_state {
-                CallState::Prefix => self.step_prefix(output)?,
+                CallState::Prefix { .. } => self.step_prefix(output)?,
                 CallState::Hold => false,
                 CallState::Streaming(_) => self.step_streaming(output)?,
             };
@@ -499,7 +544,7 @@ impl OutputParser {
                     return Ok(out);
                 }
                 self.call.clear();
-                self.call_state = CallState::Prefix;
+                self.call_state = CallState::default();
                 self.phase = Phase::Call;
             }
             (Phase::Call, TOOL_CLOSE) => {
@@ -523,7 +568,7 @@ impl OutputParser {
                         );
                         self.stream_args.delta("}", &mut out);
                     }
-                    CallState::Prefix | CallState::Hold => {
+                    CallState::Prefix { .. } | CallState::Hold => {
                         let call = parse_call(&self.call)?;
                         if let OutputChunk::ToolCall { tool_name, .. } = &call {
                             if self
@@ -579,7 +624,7 @@ impl TextParser for OutputParser {
                 self.calls += 1;
             }
             self.call.clear();
-            self.call_state = CallState::Prefix;
+            self.call_state = CallState::default();
             let _ = self.decoder.finish();
             return output;
         }
@@ -1151,6 +1196,334 @@ mod tests {
             assert_eq!(err, None);
             assert!(chunks.is_empty());
             assert_eq!(calls, 0);
+        }
+    }
+
+    fn run_chunked_parts(
+        enc: &Qwen4MoeEncoding,
+        chunks_in: &[&str],
+        tools: Vec<&str>,
+        outcomes: BTreeMap<String, ToolGrammarOutcome>,
+    ) -> (Vec<OutputChunk>, usize, Option<String>) {
+        let mut parser = OutputParser::new(enc, false, vec![])
+            .with_tools(tools.into_iter().map(str::to_owned).collect(), true)
+            .with_stream_args(true, outcomes);
+        let mut out = Vec::new();
+        out.extend(parser.push_token(TOOL_OPEN).unwrap());
+        for &piece in chunks_in {
+            if let Err(err) = parser.part(piece, false, &mut out) {
+                parser.error = Some(err.to_string());
+                break;
+            }
+        }
+        if parser.error().is_none() {
+            out.extend(parser.push_token(TOOL_CLOSE).unwrap());
+        }
+        if parser.error().is_none() {
+            out.extend(parser.finish());
+        }
+        (out, parser.tool_calls(), parser.error())
+    }
+
+    #[test]
+    fn large_parameter_value_streams_in_linear_scan_window_and_matches_buffered() {
+        let enc = super::super::fixtures::encoding();
+        let outcomes = BTreeMap::from([("write_file".to_owned(), ToolGrammarOutcome::Constrained)]);
+
+        // Build >64 KiB JSON string + >64 KiB raw text packed with near-match `\n</paramete `
+        // fragments to exercise incremental scanning across >130k single-byte token pushes.
+        let json_unit = r#"line 台北🚀 </parameter>\n</paramete> \"quoted\" "#;
+        let mut large_json_inner = String::with_capacity(70_000);
+        while large_json_inner.len() < 65_536 {
+            large_json_inner.push_str(json_unit);
+        }
+        let large_json = format!("\"{large_json_inner}\"");
+
+        let raw_unit = "chunk-台北🚀\n</paramete \r</parameter> inline</parameter> ";
+        let mut large_raw = String::with_capacity(70_000);
+        while large_raw.len() < 65_536 {
+            large_raw.push_str(raw_unit);
+        }
+
+        let header = "\n<function=write_file>\n";
+        let p1 = format!("<parameter=content>\n{large_json}\n</parameter>");
+        let p2 = format!("\n<parameter=notes>\r\n{large_raw}\r\n</parameter>");
+        let close_fn = "\n</function>\n";
+        let full_body = format!("{header}{p1}{p2}{close_fn}");
+
+        let expected = parse_call(&full_body).expect("buffered parse_call succeeds");
+        let OutputChunk::ToolCall {
+            tool_name: expected_name,
+            arguments: expected_args,
+        } = expected
+        else {
+            panic!("expected ToolCall chunk");
+        };
+
+        let mut parser = OutputParser::new(&enc, false, vec![])
+            .with_tools(vec!["write_file".into()], true)
+            .with_stream_args(true, outcomes.clone());
+        let mut streamed = Vec::new();
+        assert!(parser.push_token(TOOL_OPEN).unwrap().is_empty());
+        for id in bytes(header) {
+            streamed.extend(parser.push_token(id).unwrap());
+        }
+
+        // Feed both 64 KiB parameters 1 byte per token and assert the incremental scan window
+        // stays strictly O(1) (<= (PARAMETER_END.len() - 1) + 3 bytes for UTF-8 char backoff).
+        let max_tail = (PARAMETER_END.len() - 1) + 3;
+        for param in [&p1, &p2] {
+            let param_ids = bytes(param);
+            let mut prev_scan_from = 0usize;
+            let mut in_value_steps = 0usize;
+            for &id in &param_ids[..param_ids.len() - 1] {
+                let emitted = parser.push_token(id).unwrap();
+                assert!(emitted.is_empty(), "mid-parameter token emitted unexpectedly");
+                if let CallState::Streaming(streaming) = &parser.call_state {
+                    if let StreamStage::InParamValue {
+                        value_start,
+                        scan_from,
+                        ..
+                    } = streaming.stage
+                    {
+                        in_value_steps += 1;
+                        assert!(scan_from >= value_start);
+                        assert!(scan_from >= prev_scan_from);
+                        assert!(parser.call.is_char_boundary(scan_from));
+                        assert!(
+                            parser.call.len() - scan_from <= max_tail,
+                            "scan tail {} exceeded O(1) bound {max_tail} at call len {}",
+                            parser.call.len() - scan_from,
+                            parser.call.len()
+                        );
+                        prev_scan_from = scan_from;
+                    }
+                }
+            }
+            assert!(in_value_steps > 65_536);
+            let done_chunks = parser.push_token(*param_ids.last().unwrap()).unwrap();
+            assert_eq!(done_chunks.len(), 1, "parameter must emit exactly one delta on close");
+            streamed.extend(done_chunks);
+        }
+
+        for id in bytes(close_fn) {
+            assert!(parser.push_token(id).unwrap().is_empty());
+        }
+        streamed.extend(parser.push_token(TOOL_CLOSE).unwrap());
+        streamed.extend(parser.finish());
+        assert_eq!(parser.error(), None);
+        assert_eq!(parser.tool_calls(), 1);
+        assert_eq!(
+            assembled_calls(&streamed),
+            vec![(expected_name, expected_args)]
+        );
+
+        // Verify `Prefix` and `InParamName` also advance their scan cursors in O(1) per token.
+        let long_name = "k".repeat(4096);
+        let mut name_parser = OutputParser::new(&enc, false, vec![])
+            .with_tools(vec!["write_file".into()], true)
+            .with_stream_args(true, outcomes.clone());
+        assert!(name_parser.push_token(TOOL_OPEN).unwrap().is_empty());
+        for id in bytes(&format!("\n<function={long_name}")) {
+            assert!(name_parser.push_token(id).unwrap().is_empty());
+            if let CallState::Prefix { scan_from } = name_parser.call_state {
+                if name_parser.call.len() > 1 + FUNCTION_PREFIX.len() {
+                    assert_eq!(scan_from, name_parser.call.len());
+                }
+            }
+        }
+
+        let mut param_name_parser = OutputParser::new(&enc, false, vec![])
+            .with_tools(vec!["write_file".into()], true)
+            .with_stream_args(true, outcomes);
+        assert!(param_name_parser.push_token(TOOL_OPEN).unwrap().is_empty());
+        for id in bytes(header) {
+            let _ = param_name_parser.push_token(id).unwrap();
+        }
+        for id in bytes(&format!("<parameter={long_name}")) {
+            assert!(param_name_parser.push_token(id).unwrap().is_empty());
+            if let CallState::Streaming(streaming) = &param_name_parser.call_state {
+                if let StreamStage::InParamName { scan_from, .. } = streaming.stage {
+                    assert_eq!(scan_from, param_name_parser.call.len());
+                }
+            }
+        }
+        for id in bytes(">\n1\n</parameter>\n</function>\n") {
+            let _ = param_name_parser.push_token(id).unwrap();
+        }
+        let close = param_name_parser.push_token(TOOL_CLOSE).unwrap();
+        assert_eq!(
+            close,
+            vec![OutputChunk::ToolArgumentsDelta {
+                content: "}".into()
+            }]
+        );
+        assert_eq!(param_name_parser.error(), None);
+    }
+
+    #[test]
+    fn multibyte_utf8_preceding_split_parameter_end_handles_char_boundaries() {
+        let enc = super::super::fixtures::encoding();
+        let outcomes = BTreeMap::from([("echo".to_owned(), ToolGrammarOutcome::Constrained)]);
+
+        // Include raw text ending directly in 4-byte emoji / 3-byte CJK (so `len - keep` lands
+        // inside every interior UTF-8 continuation byte while scanning the closing tag), JSON
+        // strings, and a value beginning immediately with a 4-byte emoji at `value_start`.
+        let values = [
+            "🚀",
+            "台北🚀",
+            "prefix-ascii-台北漢😀🚀",
+            "\"台北漢😀🚀\"",
+        ];
+
+        for nl in ["\n", "\r\n"] {
+            let delim = format!("{nl}</parameter>");
+            for val in values {
+                let header = format!("{nl}<function=echo>{nl}<parameter=msg>{nl}");
+                let suffix = format!("{nl}</function>{nl}");
+                let full_body = format!("{header}{val}{delim}{suffix}");
+                let OutputChunk::ToolCall {
+                    tool_name: exp_name,
+                    arguments: exp_args,
+                } = parse_call(&full_body).expect("buffered parse_call succeeds")
+                else {
+                    panic!("expected ToolCall chunk");
+                };
+                let expected = vec![(exp_name, exp_args)];
+
+                // 1. 1-byte token-by-token via `push_token` (hits every non-boundary byte inside
+                //    4-byte emoji and 3-byte CJK while advancing across the split delimiter).
+                let ids = call_ids(&full_body, true);
+                let (streamed, calls, err) = run_parser(
+                    &enc,
+                    &ids,
+                    vec!["echo"],
+                    true,
+                    true,
+                    outcomes.clone(),
+                    false,
+                );
+                assert_eq!(err, None, "1-byte split failed for val={val:?}, nl={nl:?}");
+                assert_eq!(calls, 1);
+                assert_eq!(assembled_calls(&streamed), expected);
+
+                // 2. Every exact 2-piece split across `\r\n</parameter>` and `\n</parameter>`
+                //    (including `\r` | `\n`, `\n` | `</parameter>`, mid-tag, and `</parameter` | `>`).
+                for split in 1..delim.len() {
+                    let (d1, d2) = delim.split_at(split);
+                    let (streamed, calls, err) = run_chunked_parts(
+                        &enc,
+                        &[&header, val, d1, d2, &suffix],
+                        vec!["echo"],
+                        outcomes.clone(),
+                    );
+                    assert_eq!(
+                        err, None,
+                        "2-piece split {split} failed for val={val:?}, nl={nl:?}"
+                    );
+                    assert_eq!(calls, 1);
+                    assert_eq!(assembled_calls(&streamed), expected);
+                }
+
+                // 3. 1-char splits across the value + 2-byte splits across the ASCII delimiter.
+                let mut pieces: Vec<&str> = vec![&header];
+                for (idx, ch) in val.char_indices() {
+                    pieces.push(&val[idx..idx + ch.len_utf8()]);
+                }
+                let mut pos = 0;
+                while pos < delim.len() {
+                    let next = (pos + 2).min(delim.len());
+                    pieces.push(&delim[pos..next]);
+                    pos = next;
+                }
+                pieces.push(&suffix);
+                let (streamed, calls, err) =
+                    run_chunked_parts(&enc, &pieces, vec!["echo"], outcomes.clone());
+                assert_eq!(
+                    err, None,
+                    "1-char + 2-byte split failed for val={val:?}, nl={nl:?}"
+                );
+                assert_eq!(calls, 1);
+                assert_eq!(assembled_calls(&streamed), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn literal_closing_tag_inside_parameter_value_does_not_false_close_or_miss_real_close() {
+        let enc = super::super::fixtures::encoding();
+        let outcomes = BTreeMap::from([("emit".to_owned(), ToolGrammarOutcome::Constrained)]);
+
+        for nl in ["\n", "\r\n"] {
+            let header = format!("{nl}<function=emit>{nl}");
+            let p1 = format!(
+                "<parameter=json_str>{nl}\"a</parameter>b\\n</parameter>c\\r\\n</parameter></parameter>\\n</paramete\"{nl}</parameter>"
+            );
+            let p2 = format!(
+                "{nl}<parameter=raw_txt>{nl}alpha</parameter>beta</parameter>gamma\n</paramete\n</parameterx>\r</parameter>omega{nl}</parameter>"
+            );
+            let close_fn = format!("{nl}</function>{nl}");
+            let full_body = format!("{header}{p1}{p2}{close_fn}");
+            let OutputChunk::ToolCall {
+                tool_name: exp_name,
+                arguments: exp_args,
+            } = parse_call(&full_body).expect("buffered parse_call succeeds")
+            else {
+                panic!("expected ToolCall chunk");
+            };
+
+            let mut parser = OutputParser::new(&enc, false, vec![])
+                .with_tools(vec!["emit".into()], true)
+                .with_stream_args(true, outcomes.clone());
+            let mut streamed = Vec::new();
+            assert!(parser.push_token(TOOL_OPEN).unwrap().is_empty());
+            for id in bytes(&header) {
+                streamed.extend(parser.push_token(id).unwrap());
+            }
+
+            // Feed each parameter 1 byte at a time: none of the literal/near-match `</parameter>`
+            // sequences may trigger an early close, and the real closing `>` must emit immediately.
+            for param in [&p1, &p2] {
+                let ids = bytes(param);
+                for (i, &id) in ids[..ids.len() - 1].iter().enumerate() {
+                    let out = parser.push_token(id).unwrap();
+                    assert!(
+                        out.is_empty(),
+                        "false close at byte {i} of param (nl={nl:?}): {out:?}"
+                    );
+                }
+                let emitted = parser.push_token(*ids.last().unwrap()).unwrap();
+                assert_eq!(
+                    emitted.len(),
+                    1,
+                    "missed real close on final `>` (nl={nl:?})"
+                );
+                streamed.extend(emitted);
+            }
+
+            for id in bytes(&close_fn) {
+                assert!(parser.push_token(id).unwrap().is_empty());
+            }
+            streamed.extend(parser.push_token(TOOL_CLOSE).unwrap());
+            streamed.extend(parser.finish());
+            assert_eq!(parser.error(), None);
+            assert_eq!(parser.tool_calls(), 1);
+            assert_eq!(assembled_calls(&streamed), vec![(exp_name, exp_args)]);
+        }
+
+        // An unescaped `\n</parameter>` terminates the parameter (matching `PARAM`'s non-greedy
+        // regex); any trailing text and second `\n</parameter>` fails closed without emitting `}`.
+        let ids = call_ids(
+            "\n<function=emit>\n<parameter=raw_txt>\nline1\n</parameter>\nline2\n</parameter>\n</function>\n",
+            true,
+        );
+        let (chunks, _, err) = run_parser(&enc, &ids, vec!["emit"], true, true, outcomes, false);
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("invalid tool-call")),
+            "expected invalid tool-call error, got {err:?}"
+        );
+        for (_, args) in assembled_calls(&chunks) {
+            assert!(serde_json::from_str::<serde_json::Value>(&args).is_err());
         }
     }
 }
