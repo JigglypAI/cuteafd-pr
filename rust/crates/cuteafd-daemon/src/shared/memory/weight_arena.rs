@@ -766,6 +766,10 @@ mod tests {
     #[test]
     fn pmul_carveout_admits_physical_tail_without_expanding_transfer_or_mount_views() -> Result<()> {
         use cuteafd_loader::{plan::exlr8::residency::pmul1x::PmulRankData, serving_capacity::WeightArenaLayout};
+        use crate::shared::experts::pmul1x::weights::arena_tag;
+        use cuteafd_ffi::pmul1x::Role;
+        assert_eq!(arena_tag(Role::Spark).tag().owner, "experts/spark-pmul1x");
+        assert_eq!(arena_tag(Role::Rtx).tag().owner, "experts/pmul1x");
         let sizes = (7..93).map(|layer| Ok(PmulRankData::layout(layer, 6, 0)?.resident_bytes()))
             .collect::<Result<Vec<_>>>()?;
         let logical = sizes.iter().sum();

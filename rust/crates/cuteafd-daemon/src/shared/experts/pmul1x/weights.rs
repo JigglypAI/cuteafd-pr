@@ -15,7 +15,7 @@ use crate::shared::{
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::{
     expert_geometry::Pmul1xSlice,
-    memory_layout::{ArenaTag, Tag},
+    memory_layout::{arena_class, ArenaTag, Tag},
 };
 use cuteafd_ffi::{
     CuteafdDeviceBuffer, NativeLibrary,
@@ -28,6 +28,13 @@ use cuteafd_loader::plan::exlr8::{
 use std::{ops::Range, rc::Rc};
 
 const UNIT_STAGING: usize = UNIT_BYTES + Pmul1xSlice::UNIT_COLUMNS * 2 + HIDDEN / 128 * 2;
+
+pub(crate) fn arena_tag(role: Role) -> ArenaTag<arena_class::Immutable> {
+    ArenaTag::experts(match role {
+        Role::Spark => "experts/spark-pmul1x",
+        Role::Rtx => "experts/pmul1x",
+    })
+}
 
 enum Owner<'a> {
     Mount(DeviceAllocation<'a>),
@@ -272,7 +279,7 @@ impl<'a> PmulWeights<'a> {
             let layout = weight_layout::layout(device.id, "pmul1x-k1p5", regions)?;
             let layout = if programs.role() == Role::Spark { layout.with_spark_carveout()? } else { layout };
             let arena =
-                DeviceWeightArena::new(device, layout, ArenaTag::experts("experts/pmul1x"))?;
+                DeviceWeightArena::new(device, layout, arena_tag(programs.role()))?;
             super::super::load_in_rank_order(layers, rank, |_, layer| {
                 let plan = catalog.rank_data(layer, world, rank)?;
                 let allocation = DeviceAllocation::from_allocation(

@@ -1,8 +1,7 @@
 //! Namespace-required Kimi Spark transaction. A rank publishes only after every rank commits.
 use super::{NativeExpertServiceConfig, push};
-use crate::shared::{experts::pmul1x::weights::PmulWeights, memory::push_pmul1x::RankPlan};
+use crate::shared::{experts::pmul1x::weights::{arena_tag, PmulWeights}, memory::push_pmul1x::RankPlan};
 use anyhow::{Context, Result, ensure};
-use cuteafd_core::memory_layout::ArenaTag;
 use cuteafd_ffi::{
     NativeLibrary,
     pmul1x::{Role, RolePrograms},
@@ -89,7 +88,7 @@ pub(super) fn load<'a>(
         &PushClient::default(),
         stream,
         credentials,
-        ArenaTag::experts("experts/spark-pmul1x"),
+        arena_tag(programs.role()),
         |delivered| {
             let ready = Rc::new(crate::shared::memory::push_pmul1x::initialize(
                 &tables, delivered,
