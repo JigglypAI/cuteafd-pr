@@ -253,10 +253,11 @@ pub(crate) struct GoldenArgs {
     /// Multi-sequence 128-row verify + GDN/PLE commit + graphed replay parity oracle (32 x 4 = 128 rows).
     #[arg(long, requires_all = ["nll", "save_logits"])]
     pub wide_batch: bool,
-    /// Golden-only diagnostic trial cap (`0 < cap <= 4 GiB` per rank, e.g. `4GiB`) for the
-    /// `qwen4_moe` 1- or 2-RTX / 0-Spark / all-local whole-layer / FP8-GQA-KV / no-MTP / no-vision
-    /// decode-graph census. Charged once per rank pre-KV via the shared `QwenMoe` solver;
-    /// unavailable on `serve-qwen4` and `plan`, with no environment fallback.
+    /// Golden-only diagnostic trial cap (`0 < cap <= 4 GiB` per coordinator rank, e.g. `4GiB`) for
+    /// the `qwen4_moe` 1- or 2-RTX (0-Spark all-local or 1..=8-Spark remote/hybrid) whole-layer /
+    /// FP8-GQA-KV / no-MTP / no-vision decode-graph census. Charged once per coordinator rank
+    /// pre-KV via the shared `QwenMoe` solver (Sparks capture no decode graphs and receive zero
+    /// graph allowance); unavailable on `serve-qwen4` and `plan`, with no environment fallback.
     #[arg(long)]
     pub graph_census_trial_cap: Option<cuteafd_core::memory_policy::Size>,
     /// Absolute new path for ordered physical observer JSONL evidence during `--graph-census-trial-cap`

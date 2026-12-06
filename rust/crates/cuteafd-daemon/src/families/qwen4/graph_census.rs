@@ -1,12 +1,15 @@
 //! Golden-only deterministic ordered decode-graph census for `qwen4_moe`.
 //!
-//! Operates strictly on the sealed 1- or 2-RTX / 0-Spark / all-local whole-layer /
-//! FP8-GQA-KV / original-core / no-MTP / no-vision / single-wave / 64-decode-row
-//! trial route (`<= 4 GiB` explicit trial cap per rank charged once pre-KV via the
-//! shared `#335` `QwenMoe` solver). Never reachable from `serve-qwen4` or
+//! Operates strictly on the sealed 1- or 2-RTX whole-layer / 0..=8-Spark
+//! (0 Sparks: all-local Whole/TP2 routed experts, 1 prefill wave; 1..=8 Sparks:
+//! at least one remote Spark routed layer, 1..=4 prefill waves) / FP8-GQA-KV /
+//! original-core / no-MTP / no-vision / 64-decode-row trial route (`<= 4 GiB`
+//! explicit trial cap per coordinator rank charged once pre-KV via the shared
+//! `#335` `QwenMoe` solver; Spark ranks capture no `qwen4_moe.segment` graphs
+//! and receive zero graph allowance). Never reachable from `serve-qwen4` or
 //! `cuteafd plan`, never populates `qwen4_moe_working_set`, and fails closed on
 //! any eager fallback, donor rekey/eviction, unmeasured/pending capture, hard
-//! stop, measurement failure, or logits/state parity drift.
+//! stop, measurement failure, Spark transport failure, or logits/state parity drift.
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::GqaRowServingLayout;
@@ -42,6 +45,7 @@ pub(crate) const MAX_CENSUS_ROWS: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MoeGraphCensusRequest {
     pub rtx: usize,
+    pub sparks: usize,
     pub trial_cap_bytes: u64,
     pub jsonl_path: PathBuf,
     pub jsonl_paths: Vec<PathBuf>,
@@ -125,23 +129,77 @@ pub(crate) fn validate_moe_graph_census_args(
         "Qwen4 MoE graph-census trial mode requires --decode-graphs true"
     );
     ensure!(
-        args.engine.peers.is_none(),
-        "Qwen4 MoE graph-census trial mode is restricted to 0 Sparks (--peers is forbidden)"
+        !args.engine.shared_only && args.engine.expert_window.is_none(),
+        "Qwen4 MoE graph-census trial mode forbids --shared-only and --expert-window"
     );
-    ensure!(
-        args.engine.local_experts && !args.engine.shared_only && args.engine.expert_window.is_none(),
-        "Qwen4 MoE graph-census trial mode requires all-local routed experts (--local-experts without --shared-only or --expert-window)"
-    );
-    if let Some(onboard) = args.engine.onboard {
-        match onboard.resolve(cfg.layers) {
-            Onboard::Auto => {}
-            Onboard::Layers(count) if count == cfg.layers => {}
-            Onboard::Layers(count) => anyhow::bail!(
-                "Qwen4 MoE graph-census trial mode requires all {} routed layers local on RTX (got {count})",
-                cfg.layers
-            ),
+    let expected_sparks = if let Some(peers_raw) = args.engine.peers.as_deref() {
+        ensure!(
+            !args.engine.local_experts,
+            "Qwen4 MoE graph-census trial mode cannot combine --peers with --local-experts"
+        );
+        ensure!(
+            !peers_raw.is_empty(),
+            "Qwen4 MoE graph-census trial mode --peers must list 1..=8 HOST:PORT Spark endpoints"
+        );
+        let mut unique_peers = BTreeSet::new();
+        let mut peer_count = 0usize;
+        for entry in peers_raw.split(',') {
+            ensure!(
+                !entry.is_empty(),
+                "Qwen4 MoE graph-census trial mode --peers contains an empty endpoint entry: {peers_raw:?}"
+            );
+            let addr: std::net::SocketAddr = entry.parse().with_context(|| {
+                format!("Qwen4 MoE graph-census --peers entry {entry:?} is not a valid HOST:PORT socket address")
+            })?;
+            ensure!(
+                unique_peers.insert(addr),
+                "Qwen4 MoE graph-census --peers contains duplicate endpoint {addr}"
+            );
+            peer_count += 1;
         }
-    }
+        ensure!(
+            (1..=8).contains(&peer_count),
+            "Qwen4 MoE graph-census trial mode supports 1..=8 Spark peers when --peers is set (got {peer_count})"
+        );
+        if let Some(onboard) = args.engine.onboard {
+            match onboard.resolve(cfg.layers) {
+                Onboard::Auto => {}
+                Onboard::Layers(count) if count < cfg.layers => {}
+                Onboard::Layers(count) => anyhow::bail!(
+                    "Qwen4 MoE graph-census trial mode with {peer_count} Sparks requires at least one remote Spark routed layer (got --rtx-expert-layers {count} for {} layers; use 0..{} or omit --peers for 0-Spark local census)",
+                    cfg.layers,
+                    cfg.layers
+                ),
+            }
+        }
+        ensure!(
+            args.engine.prefill_waves <= 4,
+            "Qwen4 MoE graph-census trial mode with Sparks requires --prefill-waves in 0..=4 (got {})",
+            args.engine.prefill_waves
+        );
+        peer_count
+    } else {
+        ensure!(
+            args.engine.local_experts,
+            "Qwen4 MoE graph-census trial mode without --peers requires --local-experts"
+        );
+        if let Some(onboard) = args.engine.onboard {
+            match onboard.resolve(cfg.layers) {
+                Onboard::Auto => {}
+                Onboard::Layers(count) if count == cfg.layers => {}
+                Onboard::Layers(count) => anyhow::bail!(
+                    "Qwen4 MoE graph-census trial mode with 0 Sparks requires all {} routed layers local on RTX (got {count})",
+                    cfg.layers
+                ),
+            }
+        }
+        ensure!(
+            args.engine.prefill_waves <= 1,
+            "Qwen4 MoE graph-census trial mode with 0 Sparks requires single-wave prefill (--prefill-waves 0 or 1, got {})",
+            args.engine.prefill_waves
+        );
+        0
+    };
     ensure!(
         args.engine.mtp == 0,
         "Qwen4 MoE graph-census trial mode requires MTP off (--mtp 0)"
@@ -150,11 +208,6 @@ pub(crate) fn validate_moe_graph_census_args(
         args.engine.kv_format == GqaRowServingLayout::Fp8,
         "Qwen4 MoE graph-census trial mode requires --gqa-kv-cache fp8 (got {})",
         args.engine.kv_format
-    );
-    ensure!(
-        args.engine.prefill_waves <= 1,
-        "Qwen4 MoE graph-census trial mode requires single-wave prefill (--prefill-waves 0 or 1, got {})",
-        args.engine.prefill_waves
     );
     ensure!(
         args.engine.planner_media_weights.is_none() && args.engine.planner_media_cache_bytes == 0,
@@ -207,15 +260,21 @@ pub(crate) fn validate_moe_graph_census_args(
     let verify_rows: Vec<usize> = verify_seen.into_iter().collect();
 
     // Validate the complete MoE startup contract (whole-layer, distinct dual devices,
-    // BF16 core, 64 decode rows, etc.).
+    // BF16 core, 64 decode rows, valid Spark prefill waves/capacities, etc.).
     let startup = super::validate_moe_startup_args(&args.engine, cfg, false, MountMode::DirectMount)?;
+    let valid_waves = if expected_sparks == 0 {
+        startup.shape.prefill_waves == 1
+    } else {
+        (1..=4).contains(&startup.shape.prefill_waves)
+    };
     ensure!(
         matches!(startup.shape.rtx, 1 | 2)
-            && startup.shape.sparks == 0
+            && startup.shape.sparks == expected_sparks
+            && startup.shape.sparks <= 8
             && !startup.shape.mtp
             && !startup.shape.vision
             && startup.shape.graphs
-            && startup.shape.prefill_waves == 1
+            && valid_waves
             && startup.shape.decode_rows == DECODE_ROWS
             && startup.shape.separate_prefill_slot
             && startup.shape.kv_format == GqaRowServingLayout::Fp8,
@@ -242,6 +301,7 @@ pub(crate) fn validate_moe_graph_census_args(
 
     Ok(MoeGraphCensusRequest {
         rtx: startup.shape.rtx,
+        sparks: startup.shape.sparks,
         trial_cap_bytes,
         jsonl_path,
         jsonl_paths,
@@ -357,6 +417,11 @@ pub(crate) fn build_plan(
         ranks == request.rtx,
         "Qwen4 MoE graph census owners rank count ({ranks}) differs from request rtx ({})",
         request.rtx
+    );
+    ensure!(
+        request.sparks <= 8,
+        "Qwen4 MoE graph census supports 0..=8 Sparks (got {})",
+        request.sparks
     );
     ensure!(
         token_count >= MIN_CENSUS_TOKENS,
@@ -597,6 +662,9 @@ pub(crate) struct GraphCensusSummary {
     pub shape: QwenGraphShapeKey,
     pub rank: usize,
     pub owners_count: usize,
+    pub spark_ranks: usize,
+    pub local_expert_layers: usize,
+    pub remote_expert_layers: usize,
     pub owned_layers: usize,
     pub owned_full_layers: usize,
     pub owned_segments: u64,
@@ -607,6 +675,8 @@ pub(crate) struct GraphCensusSummary {
     pub max_context: usize,
     pub slots: usize,
     pub prefill_rows: usize,
+    pub prefill_unit_rows: usize,
+    pub prefill_waves: usize,
     pub decode_rows: usize,
     pub fixture_token_count: usize,
     pub fixture_sha256: String,
@@ -905,7 +975,8 @@ struct CensusRunMetrics {
 }
 
 /// Execute the deterministic ordered graph-census golden diagnostic on a live
-/// 1- or 2-RTX `Qwen4Engine` admitted through `QwenMoe::with_golden_graph_census_trial_cap`.
+/// 1- or 2-RTX (0-Spark or 1..=8-Spark) `Qwen4Engine` admitted through
+/// `QwenMoe::with_golden_graph_census_trial_cap`.
 pub(crate) fn run(
     engine: &Qwen4Engine<'_>,
     tokens: &[u32],
@@ -915,21 +986,32 @@ pub(crate) fn run(
     let device_ids = engine.owner_device_ids();
     let owners = engine.layer_owners();
     let ranks = device_ids.len();
+    let has_sparks = engine.has_sparks();
+    let spark_world = engine.spark_world_size();
+    let local_expert_layers = engine.local_expert_layer_count();
+    let remote_expert_layers = engine.remote_expert_layer_count();
+    let prefill_unit_rows = engine.prefill_unit_rows();
+    let prefill_waves = engine.prefill_waves();
     ensure!(
         engine.cfg.architecture == Qwen4Architecture::Moe
             && engine.use_graphs
             && matches!(ranks, 1 | 2)
             && (ranks == 1 || device_ids[0] != device_ids[1])
             && ranks == request.rtx
+            && request.sparks <= 8
+            && has_sparks == (request.sparks > 0)
+            && spark_world == request.sparks
+            && local_expert_layers + remote_expert_layers == engine.cfg.layers
+            && ((request.sparks == 0 && remote_expert_layers == 0 && prefill_waves == 1)
+                || (request.sparks > 0 && remote_expert_layers > 0 && (1..=4).contains(&prefill_waves)))
             && request.jsonl_paths.len() == ranks
             && owners.len() == engine.cfg.layers
             && engine.weights.layers.len() == engine.cfg.layers
             && engine.weights.mtp.is_none()
-            && !engine.has_sparks()
             && engine.kv_format == GqaRowServingLayout::Fp8,
-        "Qwen4 MoE graph census requires 1- or 2-RTX all-local FP8-KV no-MTP MoE engine with graphs enabled"
+        "Qwen4 MoE graph census requires 1- or 2-RTX FP8-KV no-MTP MoE engine with graphs enabled and matching 0-Spark/N-Spark expert routing"
     );
-    let shape = QwenGraphShapeKey::resolve(ranks, false);
+    let shape = QwenGraphShapeKey::resolve(ranks, has_sparks);
     let plan = build_plan(
         &engine.cfg,
         &owners,
@@ -991,6 +1073,10 @@ pub(crate) fn run(
     let sessions = CensusObserverSessions::attach_all(request.trial_cap_bytes, pending_observers)?;
 
     let body_result: Result<CensusRunMetrics> = (|| {
+        if request.sparks > 0 {
+            crate::shared::spark_waves::healthy()
+                .context("Qwen4 MoE Spark transport unhealthy before graph census")?;
+        }
         engine.warm_decode_graphs(engine.slots, false)?;
         let mut last_obs = Vec::with_capacity(ranks);
         for (rank, &device_id) in device_ids.iter().enumerate() {
@@ -1017,6 +1103,11 @@ pub(crate) fn run(
                     engine.prefill_device(placement, chunk, None, None, 1)?;
                 }
             }
+            if request.sparks > 0 {
+                engine.drain_state()?;
+                crate::shared::spark_waves::healthy()
+                    .with_context(|| format!("{}: Spark transport unhealthy after prefill", case.label))?;
+            }
             let original = placements.clone();
             let buffers = engine.census_state_buffers();
             let before = engine.snapshot_device_buffers(&buffers)?;
@@ -1028,6 +1119,11 @@ pub(crate) fn run(
                 .verify_device_ungraphed(&mut eager_groups, case.spec)?
                 .context("Qwen4 MoE graph census eager logits missing")?
                 .to_host(engine.library)?;
+            if request.sparks > 0 {
+                engine.drain_state()?;
+                crate::shared::spark_waves::healthy()
+                    .with_context(|| format!("{}: Spark transport unhealthy after eager pass", case.label))?;
+            }
             let eager_state = engine.snapshot_device_buffers(&buffers)?;
 
             // 2. Capture pass (pass 0) + exact Replay pass (pass 1) from identical restored state.
@@ -1057,6 +1153,10 @@ pub(crate) fn run(
                 let graphed_logits = logits.to_host(engine.library)?;
                 engine.verify_graphed_greedy(&logits, &graphed_logits, case.rows())?;
                 engine.drain_state()?;
+                if request.sparks > 0 {
+                    crate::shared::spark_waves::healthy()
+                        .with_context(|| format!("{phase}: Spark transport unhealthy after graphed pass"))?;
+                }
                 engine.poll_graph_cycles()?;
                 for (rank, &device_id) in device_ids.iter().enumerate() {
                     let obs = observe_completed_cycle_diagnostic(
@@ -1164,6 +1264,9 @@ pub(crate) fn run(
                 shape,
                 rank,
                 owners_count: ranks,
+                spark_ranks: spark_world,
+                local_expert_layers,
+                remote_expert_layers,
                 owned_layers,
                 owned_full_layers,
                 owned_segments: plan.total_segments_per_rank[rank],
@@ -1174,6 +1277,8 @@ pub(crate) fn run(
                 max_context: engine.max_context,
                 slots: engine.slots,
                 prefill_rows: engine.prefill_rows,
+                prefill_unit_rows,
+                prefill_waves,
                 decode_rows: engine.decode_rows,
                 fixture_token_count: tokens.len(),
                 fixture_sha256: fixture_sha256.to_owned(),
@@ -1388,6 +1493,75 @@ mod tests {
             assert!(validate_moe_graph_census_args(&valid_dual, &flash_cfg()).is_err());
         }
 
+        // Valid strict 1-RTX + Sparks (SingleSparks) and 2-RTX + Sparks (DualSparks) shapes.
+        let single_sparks_jsonl = dir.path().join("single_sparks.jsonl");
+        let single_sparks_str = single_sparks_jsonl.to_str().unwrap();
+        let valid_single_sparks = parse_golden(&[
+            "--peers",
+            "10.0.0.1:9870,10.0.0.2:9870,10.0.0.3:9870,10.0.0.4:9870",
+            "--rtx-expert-layers",
+            "0",
+            "--prefill-rows",
+            "2048",
+            "--prefill-waves",
+            "3",
+            "--pool-tokens",
+            "32768",
+            "--max-context-tokens",
+            "8192",
+            "--slots",
+            "8",
+            "--graph-census-trial-cap",
+            "4GiB",
+            "--graph-census-jsonl",
+            single_sparks_str,
+        ])?;
+        let ss_req = validate_moe_graph_census_args(&valid_single_sparks, &cfg)?;
+        assert_eq!((ss_req.rtx, ss_req.sparks), (1, 4));
+        assert_eq!(ss_req.trial_cap_bytes, 4 << 30);
+        assert_eq!(ss_req.jsonl_paths, vec![single_sparks_jsonl.clone()]);
+        assert!(validate_moe_graph_census_args(&valid_single_sparks, &flash_cfg()).is_err());
+
+        let dual_sparks_jsonl = dir.path().join("dual_sparks.jsonl");
+        let dual_sparks_str = dual_sparks_jsonl.to_str().unwrap();
+        let valid_dual_sparks = parse_golden(&[
+            "--device",
+            "0",
+            "--split-device",
+            "1",
+            "--attention-placement",
+            "layers",
+            "--peers",
+            "10.0.0.1:9870,10.0.0.2:9870,10.0.0.3:9870,10.0.0.4:9870",
+            "--rtx-expert-layers",
+            "16",
+            "--prefill-rows",
+            "2048",
+            "--prefill-waves",
+            "2",
+            "--pool-tokens",
+            "32768",
+            "--max-context-tokens",
+            "8192",
+            "--slots",
+            "8",
+            "--graph-census-trial-cap",
+            "3GiB",
+            "--graph-census-jsonl",
+            dual_sparks_str,
+        ])?;
+        let ds_req = validate_moe_graph_census_args(&valid_dual_sparks, &cfg)?;
+        assert_eq!((ds_req.rtx, ds_req.sparks), (2, 4));
+        assert_eq!(ds_req.trial_cap_bytes, 3 << 30);
+        assert_eq!(
+            ds_req.jsonl_paths,
+            vec![
+                dir.path().join("dual_sparks.rank0.jsonl"),
+                dir.path().join("dual_sparks.rank1.jsonl"),
+            ]
+        );
+        assert!(validate_moe_graph_census_args(&valid_dual_sparks, &flash_cfg()).is_err());
+
         // FlashNext must fail closed on 1-RTX.
         assert!(validate_moe_graph_census_args(&valid, &flash_cfg()).is_err());
 
@@ -1402,8 +1576,11 @@ mod tests {
             ("dual_same_device", &["--local-experts", "--device", "0", "--split-device", "0", "--attention-placement", "layers", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("dual_heads_placement", &["--local-experts", "--split-device", "1", "--attention-placement", "heads", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("dual_context_placement", &["--local-experts", "--split-device", "1", "--attention-placement", "context", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
-            ("sparks", &["--peers", "10.0.0.1:9870", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
-            ("dual_sparks", &["--split-device", "1", "--attention-placement", "layers", "--peers", "10.0.0.1:9870", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
+            ("sparks_all_40_onboard", &["--peers", "10.0.0.1:9870", "--rtx-expert-layers", "40", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
+            ("sparks_9_peers", &["--peers", "10.0.0.1:9870,10.0.0.2:9870,10.0.0.3:9870,10.0.0.4:9870,10.0.0.5:9870,10.0.0.6:9870,10.0.0.7:9870,10.0.0.8:9870,10.0.0.9:9870", "--rtx-expert-layers", "0", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
+            ("sparks_waves_5", &["--peers", "10.0.0.1:9870", "--rtx-expert-layers", "0", "--prefill-rows", "2048", "--prefill-waves", "5", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
+            ("dual_sparks_heads_placement", &["--split-device", "1", "--attention-placement", "heads", "--peers", "10.0.0.1:9870", "--rtx-expert-layers", "0", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
+            ("dual_sparks_over_4gib_cap", &["--split-device", "1", "--attention-placement", "layers", "--peers", "10.0.0.1:9870", "--rtx-expert-layers", "0", "--prefill-rows", "2048", "--graph-census-trial-cap", "5GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("mtp_on", &["--local-experts", "--mtp", "1", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
             ("dual_mtp_on", &["--local-experts", "--split-device", "1", "--attention-placement", "layers", "--mtp", "1", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("kv_bf16", &["--local-experts", "--gqa-kv-cache", "bf16", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
@@ -1426,9 +1603,12 @@ mod tests {
             ("conflict_replay_check", &["--local-experts", "--prefill-rows", "128", "--replay-check", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
         ];
         for (label, extra) in bad_cases {
-            let parsed = parse_golden(extra)?;
+            let rejected = parse_golden(extra)
+                .map_err(anyhow::Error::from)
+                .and_then(|parsed| validate_moe_graph_census_args(&parsed, &cfg))
+                .is_err();
             assert!(
-                validate_moe_graph_census_args(&parsed, &cfg).is_err(),
+                rejected,
                 "expected fail-closed refusal for {label}"
             );
         }
@@ -1474,6 +1654,7 @@ mod tests {
         // Phase 2 default target: 32768 pool (512 record pages, 128 units), context 8192, slots 8, 2881 tokens.
         let req = MoeGraphCensusRequest {
             rtx: 1,
+            sparks: 0,
             trial_cap_bytes: 4 << 30,
             jsonl_path: PathBuf::from("/tmp/unused.jsonl"),
             jsonl_paths: vec![PathBuf::from("/tmp/unused.jsonl")],
@@ -1548,6 +1729,7 @@ mod tests {
         let cfg = moe_cfg();
         let req = MoeGraphCensusRequest {
             rtx: 2,
+            sparks: 0,
             trial_cap_bytes: 4 << 30,
             jsonl_path: PathBuf::from("/tmp/dual.jsonl"),
             jsonl_paths: vec![
@@ -1742,6 +1924,9 @@ mod tests {
                 shape,
                 rank,
                 owners_count,
+                spark_ranks: 0,
+                local_expert_layers: 40,
+                remote_expert_layers: 0,
                 owned_layers: if owners_count == 1 { 40 } else { 20 },
                 owned_full_layers: if owners_count == 1 { 10 } else { 5 },
                 owned_segments: if owners_count == 1 { 41 } else if rank == 0 { 21 } else { 20 },
@@ -1752,6 +1937,8 @@ mod tests {
                 max_context: 8192,
                 slots: 8,
                 prefill_rows: 128,
+                prefill_unit_rows: 128,
+                prefill_waves: 1,
                 decode_rows: 64,
                 fixture_token_count: 2881,
                 fixture_sha256: "deadbeef".into(),

@@ -1577,6 +1577,39 @@ impl<'a> Qwen4Engine<'a> {
         self.graphs.borrow().iter().map(|bank| bank.len()).collect()
     }
 
+    /// Connected Spark world size (`0` when running all-local without Spark links).
+    pub(super) fn spark_world_size(&self) -> usize {
+        match &self.experts {
+            Some(Experts::Hybrid(experts)) => {
+                experts.transport.first().map_or(0, |link| link.borrow().world_size())
+            }
+            _ => 0,
+        }
+    }
+
+    /// Count of target layers whose routed experts are resident locally on RTX.
+    pub(super) fn local_expert_layer_count(&self) -> usize {
+        match &self.experts {
+            Some(Experts::Hybrid(experts)) => experts.local_layers.len(),
+            _ => 0,
+        }
+    }
+
+    /// Count of target layers whose routed experts execute remotely on Sparks.
+    pub(super) fn remote_expert_layer_count(&self) -> usize {
+        (0..self.weights.layers.len()).filter(|&layer| self.spark_layer(layer)).count()
+    }
+
+    /// Per-unit prefill row width (`prefill_shape.unit_rows` when unit prefill is active).
+    pub(super) fn prefill_unit_rows(&self) -> usize {
+        self.prefill_shape.map_or(self.prefill_rows, |shape| shape.unit_rows as usize)
+    }
+
+    /// Prefill pipeline depth in waves (`1` locally, `1..=4` with Sparks).
+    pub(super) fn prefill_waves(&self) -> usize {
+        self.prefill_shape.map_or(1, |shape| shape.waves as usize)
+    }
+
     pub(super) fn census_state_buffers(&self) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
         let mut buffers = self.persistent_state_buffers();
         for [kv, keys, pools] in self.paged_buffers() {

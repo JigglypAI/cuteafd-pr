@@ -169,20 +169,21 @@ pub fn qwen4_moe_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
 /// Resolve an explicit golden-only graph-census trial cap for `qwen4_moe` through
 /// `graph_reserve::resolve_with_extra`'s explicit-total machinery (zero env reads,
 /// zero default fallback, independent of `qwen4_moe_working_set`). Fails closed
-/// unless `(key, rank)` is `(Single0Spark, 0)` or `(Dual0Spark, 0 | 1)` and
-/// `0 < cap_bytes <= 4 GiB`.
+/// unless `(key, rank)` is a valid coordinator rank (`Single0Spark`/`SingleSparks`
+/// rank 0, or `Dual0Spark`/`DualSparks` ranks 0..=1) and `0 < cap_bytes <= 4 GiB`.
 pub fn qwen4_moe_resolve_trial_reserve(key: QwenGraphShapeKey, rank: usize, cap_bytes: u64)
     -> Result<crate::placement::graph_reserve::Resolved, GraphCensusError> {
     let allowed = matches!(
         (key, rank),
-        (QwenGraphShapeKey::Single0Spark, 0) | (QwenGraphShapeKey::Dual0Spark, 0 | 1)
+        (QwenGraphShapeKey::Single0Spark | QwenGraphShapeKey::SingleSparks, 0)
+            | (QwenGraphShapeKey::Dual0Spark | QwenGraphShapeKey::DualSparks, 0 | 1)
     );
     if !allowed {
         return Err(GraphCensusError::Reserve {
             key,
             rank,
             detail: format!(
-                "golden graph-census trial cap is restricted to Single0Spark rank 0 or Dual0Spark ranks 0..=1 (got {key:?} rank {rank})"
+                "golden graph-census trial cap is restricted to Single0Spark/SingleSparks rank 0 or Dual0Spark/DualSparks ranks 0..=1 (got {key:?} rank {rank})"
             ),
         });
     }
@@ -392,8 +393,11 @@ mod owner_graph_tests {
     fn qwen4_moe_trial_reserve_bounds_cap_and_shape_and_preserves_calibration_boundaries() {
         for (key, rank) in [
             (QwenGraphShapeKey::Single0Spark, 0usize),
+            (QwenGraphShapeKey::SingleSparks, 0),
             (QwenGraphShapeKey::Dual0Spark, 0),
             (QwenGraphShapeKey::Dual0Spark, 1),
+            (QwenGraphShapeKey::DualSparks, 0),
+            (QwenGraphShapeKey::DualSparks, 1),
         ] {
             for cap in [1u64, 512 << 20, 2 << 30, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
                 let resolved = qwen4_moe_resolve_trial_reserve(key, rank, cap).unwrap();
@@ -424,14 +428,12 @@ mod owner_graph_tests {
                 assert!(matches!(err, super::GraphCensusError::Reserve { .. }), "{key:?} rank {rank} cap {bad_cap}: {err}");
             }
         }
-        // Fail closed on out-of-range ranks and Spark shapes.
+        // Fail closed on out-of-range coordinator ranks across all four shapes.
         for (key, rank) in [
             (QwenGraphShapeKey::Single0Spark, 1),
-            (QwenGraphShapeKey::Dual0Spark, 2),
-            (QwenGraphShapeKey::SingleSparks, 0),
             (QwenGraphShapeKey::SingleSparks, 1),
-            (QwenGraphShapeKey::DualSparks, 0),
-            (QwenGraphShapeKey::DualSparks, 1),
+            (QwenGraphShapeKey::Dual0Spark, 2),
+            (QwenGraphShapeKey::DualSparks, 2),
         ] {
             let err = qwen4_moe_resolve_trial_reserve(key, rank, 1 << 30).unwrap_err();
             assert!(matches!(err, super::GraphCensusError::Reserve { .. }), "{key:?} rank {rank}: {err}");

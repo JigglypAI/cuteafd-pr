@@ -793,9 +793,11 @@ pub type GraphCensus = fn(QwenGraphShapeKey, usize) -> std::result::Result<graph
 #[derive(Clone, Copy)]
 enum GraphReserveSource {
     Census(GraphCensus),
-    /// Sealed golden-only diagnostic trial cap (`0 < cap_bytes <= 4 GiB` per rank),
-    /// restricted to 1 or 2 RTX / 0 Sparks / all-local whole-layer / no MTP / no vision /
-    /// 1 wave / FP8 GQA KV.
+    /// Sealed golden-only diagnostic trial cap (`0 < cap_bytes <= 4 GiB` per coordinator
+    /// rank), restricted to 1 or 2 RTX whole-layer coordinators with 0..=8 Sparks (all-local
+    /// routed experts and 1 prefill wave when `sparks == 0`, or at least one remote Spark
+    /// routed layer and 1..=4 prefill waves when `sparks > 0`), no MTP, no vision, 64 decode
+    /// rows, independent decode/prefill slots, and FP8 GQA KV.
     GoldenCensusTrial { cap_bytes: u64 },
 }
 
@@ -910,12 +912,15 @@ impl<'a> QwenMoe<'a> {
         self
     }
 
-    /// Enable the sealed golden-only graph-census trial cap (`0 < cap_bytes <= 4 GiB` per rank)
-    /// through the shared pre-KV `Graph` owner (`Warmup -> Growth`). Restricted strictly
-    /// to 1 or 2 RTX, 0 Sparks, all-local whole-layer routed experts, no MTP, no vision,
-    /// 1 prefill wave, 64 decode rows, independent decode/prefill slots, FP8 GQA KV, and
-    /// live `admit()`. Rejected by offline `forecast()` (`cuteafd plan`) and never populates
-    /// `WorkingSet`.
+    /// Enable the sealed golden-only graph-census trial cap (`0 < cap_bytes <= 4 GiB` per
+    /// coordinator rank) through the shared pre-KV `Graph` owner (`Warmup -> Growth`).
+    /// Restricted strictly to 1 or 2 RTX whole-layer attention coordinators with 0..=8 Sparks
+    /// (0 Sparks: all routed layers local on RTX — Whole on 1-RTX / TP2 on 2-RTX — and 1
+    /// prefill wave; 1..=8 Sparks: at least one target layer served remotely on Sparks and
+    /// 1..=4 prefill waves), no MTP, no vision, 64 decode rows, independent decode/prefill
+    /// slots, FP8 GQA KV, and live `admit()`. Rejected by offline `forecast()` (`cuteafd plan`)
+    /// and never populates `WorkingSet`. Spark ranks capture no `qwen4_moe.segment` graphs and
+    /// receive zero graph allowance.
     pub fn with_golden_graph_census_trial_cap(mut self, cap_bytes: u64) -> Result<Self> {
         use crate::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
         let s = self.shape;
@@ -929,15 +934,36 @@ impl<'a> QwenMoe<'a> {
             "Qwen4 MoE golden graph-census trial mode requires 1 or 2 RTX coordinators (got {})",
             s.rtx
         );
-        ensure!(s.sparks == 0, "Qwen4 MoE golden graph-census trial mode forbids Sparks (got {})", s.sparks);
-        let layers = self.model.geometry().layers;
         ensure!(
-            self.counts == vec![layers],
-            "Qwen4 MoE golden graph-census trial mode requires all {layers} routed layers local on RTX"
+            s.sparks <= 8,
+            "Qwen4 MoE golden graph-census trial mode supports 0..=8 Sparks (got {})",
+            s.sparks
         );
+        let layers = self.model.geometry().layers;
+        if s.sparks == 0 {
+            ensure!(
+                self.counts == vec![layers],
+                "Qwen4 MoE golden graph-census trial mode with 0 Sparks requires all {layers} routed layers local on RTX"
+            );
+            ensure!(
+                s.prefill_waves == 1,
+                "Qwen4 MoE golden graph-census trial mode with 0 Sparks requires 1 prefill wave (got {})",
+                s.prefill_waves
+            );
+        } else {
+            ensure!(
+                self.counts.iter().any(|&count| count < layers),
+                "Qwen4 MoE golden graph-census trial mode with {} Sparks requires at least one remote Spark routed layer (cannot pin onboard to all {layers} layers)",
+                s.sparks
+            );
+            ensure!(
+                (1..=4).contains(&s.prefill_waves),
+                "Qwen4 MoE golden graph-census trial mode with Sparks requires 1..=4 prefill waves (got {})",
+                s.prefill_waves
+            );
+        }
         ensure!(!s.mtp && !s.mtp_on_sparks, "Qwen4 MoE golden graph-census trial mode requires MTP off");
         ensure!(!s.vision, "Qwen4 MoE golden graph-census trial mode requires vision off");
-        ensure!(s.prefill_waves == 1, "Qwen4 MoE golden graph-census trial mode requires 1 prefill wave (got {})", s.prefill_waves);
         ensure!(s.decode_rows == DECODE_ROWS, "Qwen4 MoE golden graph-census trial mode requires {DECODE_ROWS} decode rows");
         ensure!(s.separate_prefill_slot, "Qwen4 MoE golden graph-census trial mode requires independent decode and prefill slots");
         ensure!(
@@ -993,6 +1019,18 @@ impl<'a> QwenMoe<'a> {
             self, &self.pool, "Qwen4 MoE")?;
         let prefix = solved.decisions.onboard_layers.first().context("missing solver onboarding")?.len();
         ensure!(self.counts.contains(&prefix), "solver returned undeclared prefix");
+        if matches!(self.graph_census, GraphReserveSource::GoldenCensusTrial { .. })
+            && self.shape.sparks > 0
+            && prefix >= self.model.geometry().layers
+        {
+            anyhow::bail!(
+                "Qwen4 MoE golden graph-census trial mode with {} Sparks requires at least one remote Spark routed layer \
+                 (solver onboarded all {} layers onto RTX; pass --rtx-expert-layers 0 or < {})",
+                self.shape.sparks,
+                prefix,
+                self.model.geometry().layers,
+            );
+        }
         self.missing_programs(prefix)?;
         Ok(solved)
     }
@@ -3624,6 +3662,222 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sparks_golden_graph_census_trial_cap_charges_coordinators_pre_kv_with_zero_spark_graph_charge() -> Result<()> {
+        use crate::serving_capacity::qwen_graphs::{
+            qwen4_moe_resolve_reserve, qwen4_moe_working_set, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX,
+        };
+        let (_dir, expert, core, model) = fixture()?;
+
+        for (label, rtx, sparks, onboard, prefill_rows, prefill_waves, key) in [
+            ("SingleSparks_6s_0onboard_3w", 1usize, 6usize, Some(0usize), 2752usize, 3usize, QwenGraphShapeKey::SingleSparks),
+            ("SingleSparks_2s_10onboard_1w", 1, 2, Some(10), 128, 1, QwenGraphShapeKey::SingleSparks),
+            ("DualSparks_6s_0onboard_3w", 2, 6, Some(0), 2752, 3, QwenGraphShapeKey::DualSparks),
+            ("DualSparks_4s_10onboard_2w", 2, 4, Some(10), 2048, 2, QwenGraphShapeKey::DualSparks),
+        ] {
+            let base = text(rtx, sparks, onboard, false, prefill_rows, prefill_waves, GqaRowServingLayout::Fp8);
+            let budgets = sampled_budgets(&base);
+            let off = recipe(&model, &base, budgets.clone(), &expert, &core)?.admit()?;
+            assert_eq!(
+                recipe(&model, &base, budgets.clone(), &expert, &core)?
+                    .execution(&off)?
+                    .graph_reserves
+                    .iter()
+                    .map(|r| r.bytes)
+                    .collect::<Vec<_>>(),
+                vec![0; rtx],
+                "{label}",
+            );
+            assert!(!off.facts.allowances.iter().any(|owner| graph_reserve::is_source(&owner.source)), "{label}");
+
+            let mut on = base.clone();
+            on.graphs = true;
+            // Without explicit golden trial cap, SingleSparks and DualSparks MUST still fail closed
+            // as uncalibrated (T1) on both live admit() and offline forecast().
+            for (path, result) in [
+                ("admit", recipe(&model, &on, budgets.clone(), &expert, &core)?.admit()),
+                ("forecast", recipe_forecast(&model, &on, forecast_budgets(&budgets), &expert, &core)),
+            ] {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(
+                        err.downcast_ref::<Refusal>(),
+                        Some(Refusal::Unqualified { family: "qwen4_moe", reason }) if reason.contains("uncalibrated (T1)")
+                    ),
+                    "{label} {path}: expected uncalibrated refusal, got {err:#}"
+                );
+            }
+
+            // Valid <= 4 GiB/rank golden-only trial cap admits on live samples, charges each
+            // coordinator rank ONCE pre-KV Warmup->Growth, charges ZERO graph reserve on Spark
+            // ranks, and shrinks unpinned KV pool monotonically.
+            let mut pools = Vec::new();
+            for cap in [512u64 << 20, 2 << 30, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX] {
+                let trial = recipe(&model, &on, budgets.clone(), &expert, &core)?
+                    .with_golden_graph_census_trial_cap(cap)?;
+                let solved = trial.admit().with_context(|| format!("{label} cap={cap}"))?;
+                assert_rank_owners(&on, &budgets, &solved);
+                let graph_owners: Vec<_> = solved.facts.allowances.iter()
+                    .filter(|owner| graph_reserve::is_source(&owner.source))
+                    .collect();
+                assert_eq!(
+                    graph_owners.len(),
+                    rtx,
+                    "{label}: must charge each coordinator rank once and zero Spark ranks: {graph_owners:?}"
+                );
+                assert!(
+                    graph_owners.iter().all(|owner| matches!(owner.location.device, Device::Coordinator(_))),
+                    "{label}: Spark ranks capture no decode graphs and must carry zero graph allowance"
+                );
+                let exec = trial.execution(&solved)?;
+                assert_eq!(exec.graph_reserves.len(), rtx, "{label}");
+                assert!(exec.onboard_layers.len() < model.geometry().layers, "{label}: must retain remote Spark layers");
+                assert_eq!(exec.onboard_layers.len(), onboard.unwrap(), "{label}");
+                assert!(
+                    exec.placement.layers.iter().any(|l| l.experts == ExecExpertHome::Spark),
+                    "{label}: at least one layer must execute on Sparks"
+                );
+                for rank in 0..rtx {
+                    let owner = graph_owners
+                        .iter()
+                        .find(|owner| owner.source == graph_reserve::source(&format!("qwen4moe.graphs.rtx{rank}")))
+                        .unwrap_or_else(|| panic!("{label}: missing graph allowance for rtx{rank}"));
+                    assert_eq!(owner.location, Location::coordinator(rank as u8), "{label}");
+                    assert_eq!(owner.bytes, cap, "{label}");
+                    assert_eq!(owner.lifetime, Lifetime { first: Phase::Warmup, last: Phase::Growth }, "{label}");
+                    assert!(!owner.assumed, "{label}");
+                    assert_eq!(exec.graph_reserves[rank].bytes, cap, "{label}");
+                    assert_eq!(exec.graph_reserves[rank].base_bytes, cap, "{label}");
+                    assert_eq!(exec.graph_reserves[rank].growth_headroom, None, "{label}");
+                    assert_eq!(exec.graph_reserves[rank].source, "golden graph-census trial cap", "{label}");
+                    // Spark working sets remain uncalibrated (None) until physical hardware censuses land.
+                    assert_eq!(qwen4_moe_working_set(key, rank), None, "{label} rank {rank}");
+                    assert_eq!(
+                        qwen4_moe_resolve_reserve(key, rank),
+                        Err(GraphCensusError::Uncalibrated { key, rank }),
+                        "{label} rank {rank}",
+                    );
+                }
+                assert!(solved.pool_tokens < off.pool_tokens, "{label}: pre-KV graph charge ({cap} B/rank) must shrink unpinned KV pool");
+                pools.push((cap, solved.pool_tokens));
+            }
+            assert!(
+                pools[0].1 > pools[1].1 && pools[1].1 > pools[2].1,
+                "{label}: larger trial cap leaves smaller KV pool: {pools:?}"
+            );
+
+            // Offline forecast (`cuteafd plan`) MUST reject Spark golden-only trial cap.
+            let forecast_trial = recipe(&model, &on, forecast_budgets(&budgets), &expert, &core)?
+                .with_golden_graph_census_trial_cap(1 << 30)?;
+            assert!(forecast_trial.forecast().is_err(), "{label}: forecast/plan must reject golden trial cap");
+        }
+
+        // Auto onboarding (`onboard: None`) with Sparks:
+        // 1. On spacious 96 GiB RTX where the solver onboards all 40 layers, `admit()` MUST fail
+        //    closed before loading weights so a Spark census never silently runs with 0 Spark layers.
+        {
+            let mut auto_spacious = text(1, 2, None, false, 2048, 1, GqaRowServingLayout::Fp8);
+            auto_spacious.graphs = true;
+            let err = recipe(&model, &auto_spacious, sampled_budgets(&auto_spacious), &expert, &core)?
+                .with_golden_graph_census_trial_cap(1 << 30)?
+                .admit()
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("at least one remote Spark routed layer"),
+                "expected remote-layer requirement when auto onboarding consumes all 40 layers, got {err:#}"
+            );
+        }
+        // 2. On a constrained 28 GiB RTX where auto onboarding leaves remote Spark layers, `admit()` succeeds!
+        {
+            let mut auto_tight = text(1, 2, None, false, 2048, 1, GqaRowServingLayout::Fp8);
+            auto_tight.graphs = true;
+            let mut budgets = sampled_budgets(&auto_tight);
+            let rtx0 = budgets.iter_mut().find(|b| b.id == "rtx0").unwrap();
+            let tight_phys = 28u64 << 30;
+            rtx0.physical_bytes = tight_phys;
+            rtx0.logical_bytes = tight_phys;
+            rtx0.baseline = Baseline::Sampled {
+                free: tight_phys - (1 << 30),
+                phase: Phase::Load,
+                source: "28 GiB rtx0 sample".into(),
+            };
+            let trial = recipe(&model, &auto_tight, budgets, &expert, &core)?
+                .with_golden_graph_census_trial_cap(2 << 30)?;
+            let solved = trial.admit()?;
+            let exec = trial.execution(&solved)?;
+            assert!(exec.onboard_layers.len() < model.geometry().layers);
+            assert_eq!(exec.graph_reserves[0].bytes, 2 << 30);
+        }
+
+        // Tight coordinator budgets (fits graphs off, fails 4 GiB/rank trial cap on capacity) on SingleSparks and DualSparks.
+        for (label, rtx, sparks) in [
+            ("SingleSparks_tight_rtx", 1usize, 4usize),
+            ("DualSparks_tight_rtx", 2, 4),
+        ] {
+            let mut tight_off = text(rtx, sparks, Some(0), false, 128, 1, GqaRowServingLayout::Fp8);
+            tight_off.pool_pin = Some(32_768);
+            let baseline_solved = recipe(&model, &tight_off, sampled_budgets(&tight_off), &expert, &core)?
+                .admit()
+                .with_context(|| format!("{label} baseline graphs-off solve failed"))?;
+            // Give each coordinator rank +2 GiB over its graphs-off peak (plus 1 GiB occupied
+            // baseline): fits graphs-off cleanly, yet total coordinator headroom (+2 GiB/rank)
+            // cannot fit the 4 GiB/rank pre-KV graph trial cap under any contiguous layer cut.
+            let mut tight_budgets = sampled_budgets(&tight_off);
+            for rank in 0..rtx {
+                let rank_id = format!("rtx{rank}");
+                let peak_off = baseline_solved
+                    .phases
+                    .iter()
+                    .filter(|p| p.budget == rank_id)
+                    .map(|p| p.owned + p.opaque)
+                    .max()
+                    .unwrap();
+                let tight_phys = peak_off + (3 << 30);
+                let gpu = tight_budgets.iter_mut().find(|b| b.id == rank_id).unwrap();
+                gpu.physical_bytes = tight_phys;
+                gpu.logical_bytes = tight_phys;
+                gpu.baseline = Baseline::Sampled {
+                    free: tight_phys - (1 << 30),
+                    phase: Phase::Load,
+                    source: format!("tight {rank_id} sample"),
+                };
+            }
+            recipe(&model, &tight_off, tight_budgets.clone(), &expert, &core)?
+                .admit()
+                .with_context(|| format!("{label} should fit with graphs off"))?;
+            let mut tight_on = tight_off;
+            tight_on.graphs = true;
+            let tight_trial = recipe(&model, &tight_on, tight_budgets, &expert, &core)?
+                .with_golden_graph_census_trial_cap(QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX)?;
+            let err = tight_trial.admit().unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<Refusal>(), Some(refusal) if !matches!(refusal, Refusal::InvalidFact(_))),
+                "{label}: unfitting trial envelope must fail closed on capacity: {err:#}"
+            );
+        }
+
+        // Tight Spark budget fails closed on capacity under trial cap as well.
+        {
+            let mut s = text(2, 2, Some(0), false, 2048, 1, GqaRowServingLayout::Fp8);
+            s.graphs = true;
+            let mut small_spark = sampled_budgets(&s);
+            small_spark.iter_mut().find(|b| b.id == "spark1").unwrap().baseline = Baseline::Sampled {
+                free: 1 << 30,
+                phase: Phase::Load,
+                source: "small live spark1 sample".into(),
+            };
+            let err = recipe(&model, &s, small_spark, &expert, &core)?
+                .with_golden_graph_census_trial_cap(1 << 30)?
+                .admit()
+                .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<Refusal>(), Some(refusal) if !matches!(refusal, Refusal::InvalidFact(_))),
+                "DualSparks small spark1 must fail closed on capacity: {err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn golden_graph_census_trial_cap_fails_closed_on_bounds_and_disallowed_shapes() -> Result<()> {
         use crate::serving_capacity::qwen_graphs::QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX;
         let (_dir, expert, core, model) = fixture()?;
@@ -3631,8 +3885,17 @@ pub(crate) mod tests {
         valid_single.graphs = true;
         let mut valid_dual = text(2, 0, Some(40), false, 128, 1, GqaRowServingLayout::Fp8);
         valid_dual.graphs = true;
-        // Out-of-bounds caps fail closed on both Single0Spark and Dual0Spark.
-        for (label, valid) in [("single", &valid_single), ("dual", &valid_dual)] {
+        let mut valid_single_sparks = text(1, 4, Some(0), false, 2752, 3, GqaRowServingLayout::Fp8);
+        valid_single_sparks.graphs = true;
+        let mut valid_dual_sparks = text(2, 4, Some(0), false, 2752, 3, GqaRowServingLayout::Fp8);
+        valid_dual_sparks.graphs = true;
+        // Out-of-bounds caps fail closed across all four shapes (Single0Spark, Dual0Spark, SingleSparks, DualSparks).
+        for (label, valid) in [
+            ("single_0spark", &valid_single),
+            ("dual_0spark", &valid_dual),
+            ("single_sparks", &valid_single_sparks),
+            ("dual_sparks", &valid_dual_sparks),
+        ] {
             for bad_cap in [0u64, QWEN4_MOE_GRAPH_CENSUS_TRIAL_CAP_MAX + 1, 8 << 30] {
                 assert!(
                     recipe(&model, valid, sampled_budgets(valid), &expert, &core)?
@@ -3642,41 +3905,35 @@ pub(crate) mod tests {
                 );
             }
         }
-        // Disallowed shapes fail closed across both 1-RTX and 2-RTX.
+        // Disallowed shapes fail closed across both 0-Spark and Spark topologies.
         let disallowed: Vec<(&str, Shape)> = vec![
             ("single_graphs_off", Shape { graphs: false, ..valid_single.clone() }),
             ("dual_graphs_off", Shape { graphs: false, ..valid_dual.clone() }),
-            ("single_sparks_attached", {
-                let mut s = text(1, 2, Some(0), false, 2048, 1, GqaRowServingLayout::Fp8);
-                s.graphs = true;
-                s
-            }),
-            ("dual_sparks_attached", {
-                let mut s = text(2, 2, Some(0), false, 2048, 1, GqaRowServingLayout::Fp8);
-                s.graphs = true;
-                s
-            }),
-            ("single_sparks_multi_wave", {
-                let mut s = text(1, 2, Some(0), false, 2048, 2, GqaRowServingLayout::Fp8);
-                s.graphs = true;
-                s
-            }),
-            ("dual_sparks_multi_wave", {
-                let mut s = text(2, 2, Some(0), false, 2048, 2, GqaRowServingLayout::Fp8);
-                s.graphs = true;
-                s
-            }),
+            ("single_sparks_graphs_off", Shape { graphs: false, ..valid_single_sparks.clone() }),
+            ("dual_sparks_graphs_off", Shape { graphs: false, ..valid_dual_sparks.clone() }),
+            ("single_sparks_all_onboarded", Shape { onboard: Some(40), ..valid_single_sparks.clone() }),
+            ("dual_sparks_all_onboarded", Shape { onboard: Some(40), ..valid_dual_sparks.clone() }),
             ("single_mtp_on", Shape { mtp: true, ..valid_single.clone() }),
             ("dual_mtp_on", Shape { mtp: true, ..valid_dual.clone() }),
+            ("single_sparks_mtp_on", Shape { mtp: true, ..valid_single_sparks.clone() }),
+            ("dual_sparks_mtp_on", Shape { mtp: true, ..valid_dual_sparks.clone() }),
             ("single_vision_on", Shape { vision: true, ..valid_single.clone() }),
             ("dual_vision_on", Shape { vision: true, ..valid_dual.clone() }),
+            ("single_sparks_vision_on", Shape { vision: true, ..valid_single_sparks.clone() }),
+            ("dual_sparks_vision_on", Shape { vision: true, ..valid_dual_sparks.clone() }),
             ("single_shared_slot", Shape { separate_prefill_slot: false, prefill_rows: 64, ..valid_single.clone() }),
             ("dual_shared_slot", Shape { separate_prefill_slot: false, prefill_rows: 64, ..valid_dual.clone() }),
+            ("single_sparks_shared_slot", Shape { separate_prefill_slot: false, prefill_rows: 64, prefill_waves: 1, ..valid_single_sparks.clone() }),
+            ("dual_sparks_shared_slot", Shape { separate_prefill_slot: false, prefill_rows: 64, prefill_waves: 1, ..valid_dual_sparks.clone() }),
             ("single_kv_bf16", Shape { kv_format: GqaRowServingLayout::Bf16, ..valid_single.clone() }),
             ("dual_kv_bf16", Shape { kv_format: GqaRowServingLayout::Bf16, ..valid_dual.clone() }),
+            ("single_sparks_kv_bf16", Shape { kv_format: GqaRowServingLayout::Bf16, ..valid_single_sparks.clone() }),
+            ("dual_sparks_kv_bf16", Shape { kv_format: GqaRowServingLayout::Bf16, ..valid_dual_sparks.clone() }),
             ("single_kv_i8", Shape { kv_format: GqaRowServingLayout::I8, ..valid_single.clone() }),
             ("single_kv_i8_i4", Shape { kv_format: GqaRowServingLayout::I8I4, ..valid_single.clone() }),
             ("single_kv_i4", Shape { kv_format: GqaRowServingLayout::I4, ..valid_single.clone() }),
+            ("single_sparks_kv_i4", Shape { kv_format: GqaRowServingLayout::I4, ..valid_single_sparks.clone() }),
+            ("dual_sparks_kv_i8", Shape { kv_format: GqaRowServingLayout::I8, ..valid_dual_sparks.clone() }),
         ];
         for (label, bad_shape) in disallowed {
             assert!(
