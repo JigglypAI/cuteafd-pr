@@ -79,8 +79,9 @@ fn check_property(schema: &Value) -> Result<()> {
 
 pub(crate) struct FunctionGrammar {
     pub format: Value,
-    /// `true` when `declared_parameters` built an ordered parameter grammar;
-    /// `false` when it fell back to unconstrained `any_text`.
+    /// `true` when `declared_parameters` built an ordered parameter grammar
+    /// (enabling per-parameter argument streaming on streamed requests);
+    /// `false` when it fell back to unconstrained `any_text` (held atomically).
     pub constrained: bool,
 }
 

@@ -1134,7 +1134,6 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
             tool_constraints.as_ref()),
     }.map_err(Rejection::bad)?;
     let streaming = converted.stream;
-    let validator = tools::CompletionValidator::new(response_validator, tool_constraints, streaming);
     let tools_declared = !converted.conversation.tools.is_empty();
     let stop_token_ids = profile.stop_token_ids(tools_declared);
     // Streamed requests let parsers produce incremental deltas; the shared
@@ -1193,8 +1192,13 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
                 prompt
             };
             let permitted = options.tools.iter().flatten().filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned)).collect();
+            let outcomes = tool_constraints
+                .as_ref()
+                .map(|constraints| constraints.outcomes().clone())
+                .unwrap_or_default();
             let parser = qwen4_moe::output::OutputParser::new(&encoding, thinking.enabled, stop_sequences.clone())
-                .with_tools(permitted, parallel);
+                .with_tools(permitted, parallel)
+                .with_stream_args(stream_args, outcomes);
             (prompt, Vec::new(), OutputProcessor::Qwen4Moe(glm5::GlmStreamProcessor::new(generator, parser)))
         }
         Some((Templated::Kimi(encoding), mut raw, thinking)) => {
@@ -1372,6 +1376,7 @@ pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum
     // Rendered sources own the image payloads needed by preprocessing. Do not
     // retain another copy of their data URLs throughout the generated response.
     drop(converted.conversation);
+    let validator = tools::CompletionValidator::new(response_validator, tool_constraints, streaming);
     if !image_sources.is_empty() && profile.vision_health.as_ref().is_some_and(|h| !h.load(Ordering::Acquire)) {
         return Err(Rejection::unavailable("vision encoder unavailable"));
     }

@@ -457,6 +457,11 @@ impl ToolConstraints {
         self.outcomes.get(name).copied()
     }
 
+    /// Per-tool grammar outcomes decided during constraint construction.
+    pub fn outcomes(&self) -> &BTreeMap<String, ToolGrammarOutcome> {
+        &self.outcomes
+    }
+
     /// Whether a call to `name` must be held and validated atomically before
     /// leaving the API. Only declared constrained non-fallback tools may stream
     /// incremental argument deltas.
