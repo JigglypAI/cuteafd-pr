@@ -1565,7 +1565,19 @@ mod tests {
         // FlashNext must fail closed on 1-RTX.
         assert!(validate_moe_graph_census_args(&valid, &flash_cfg()).is_err());
 
-        // Out-of-bounds caps, disallowed shapes, and conflicting modes all fail closed.
+        // Clap-level rejections (arguments refused before reaching validate_moe_graph_census_args).
+        let clap_bad_cases: &[(&str, &[&str])] = &[
+            ("sparks_waves_5", &["--peers", "10.0.0.1:9870", "--rtx-expert-layers", "0", "--prefill-rows", "2048", "--prefill-waves", "5", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
+            ("local_and_peers", &["--local-experts", "--peers", "10.0.0.1:9870", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
+        ];
+        for (label, extra) in clap_bad_cases {
+            assert!(
+                parse_golden(extra).is_err(),
+                "expected clap parse refusal for {label}"
+            );
+        }
+
+        // Validator-level rejections: every case MUST parse via clap and be rejected by validate_moe_graph_census_args.
         let bad_cases: &[(&str, &[&str])] = &[
             ("zero_cap", &["--local-experts", "--prefill-rows", "128", "--graph-census-trial-cap", "0", "--graph-census-jsonl", jsonl_str]),
             ("over_4gib_cap", &["--local-experts", "--prefill-rows", "128", "--graph-census-trial-cap", "4294967297B", "--graph-census-jsonl", jsonl_str]),
@@ -1578,7 +1590,6 @@ mod tests {
             ("dual_context_placement", &["--local-experts", "--split-device", "1", "--attention-placement", "context", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("sparks_all_40_onboard", &["--peers", "10.0.0.1:9870", "--rtx-expert-layers", "40", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
             ("sparks_9_peers", &["--peers", "10.0.0.1:9870,10.0.0.2:9870,10.0.0.3:9870,10.0.0.4:9870,10.0.0.5:9870,10.0.0.6:9870,10.0.0.7:9870,10.0.0.8:9870,10.0.0.9:9870", "--rtx-expert-layers", "0", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
-            ("sparks_waves_5", &["--peers", "10.0.0.1:9870", "--rtx-expert-layers", "0", "--prefill-rows", "2048", "--prefill-waves", "5", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
             ("dual_sparks_heads_placement", &["--split-device", "1", "--attention-placement", "heads", "--peers", "10.0.0.1:9870", "--rtx-expert-layers", "0", "--prefill-rows", "2048", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("dual_sparks_over_4gib_cap", &["--split-device", "1", "--attention-placement", "layers", "--peers", "10.0.0.1:9870", "--rtx-expert-layers", "0", "--prefill-rows", "2048", "--graph-census-trial-cap", "5GiB", "--graph-census-jsonl", dual_jsonl_str]),
             ("mtp_on", &["--local-experts", "--mtp", "1", "--prefill-rows", "128", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
@@ -1603,15 +1614,18 @@ mod tests {
             ("conflict_replay_check", &["--local-experts", "--prefill-rows", "128", "--replay-check", "--graph-census-trial-cap", "2GiB", "--graph-census-jsonl", jsonl_str]),
         ];
         for (label, extra) in bad_cases {
-            let rejected = parse_golden(extra)
-                .map_err(anyhow::Error::from)
-                .and_then(|parsed| validate_moe_graph_census_args(&parsed, &cfg))
-                .is_err();
+            let parsed = parse_golden(extra)
+                .unwrap_or_else(|e| panic!("expected clap to parse {label}, got {e}"));
             assert!(
-                rejected,
-                "expected fail-closed refusal for {label}"
+                validate_moe_graph_census_args(&parsed, &cfg).is_err(),
+                "expected validator fail-closed refusal for {label}"
             );
         }
+
+        // Direct programmatic validator guard for Spark prefill_waves > 4 (bypassing clap range parser).
+        let mut waves_5 = valid_single_sparks.clone();
+        waves_5.engine.prefill_waves = 5;
+        assert!(validate_moe_graph_census_args(&waves_5, &cfg).is_err());
 
         // Vision/media metadata fails closed.
         let mut with_media = valid.clone();

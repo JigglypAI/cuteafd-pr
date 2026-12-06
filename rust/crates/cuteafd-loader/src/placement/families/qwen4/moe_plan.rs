@@ -956,6 +956,10 @@ impl<'a> QwenMoe<'a> {
                 "Qwen4 MoE golden graph-census trial mode with {} Sparks requires at least one remote Spark routed layer (cannot pin onboard to all {layers} layers)",
                 s.sparks
             );
+            // Restrict the solver to cuts that keep at least one routed layer on Sparks so
+            // auto-onboarding on spacious RTX hosts selects a valid Spark-exercising cut
+            // rather than failing the post-solve remote-layer invariant.
+            self.counts.retain(|&count| count < layers);
             ensure!(
                 (1..=4).contains(&s.prefill_waves),
                 "Qwen4 MoE golden graph-census trial mode with Sparks requires 1..=4 prefill waves (got {})",
@@ -3772,19 +3776,27 @@ pub(crate) mod tests {
         }
 
         // Auto onboarding (`onboard: None`) with Sparks:
-        // 1. On spacious 96 GiB RTX where the solver onboards all 40 layers, `admit()` MUST fail
-        //    closed before loading weights so a Spark census never silently runs with 0 Spark layers.
+        // 1. On spacious 96 GiB RTX, golden trial mode narrows auto-onboard candidates to `< layers`
+        //    so `admit()` succeeds and automatically retains at least one remote Spark routed layer.
         {
             let mut auto_spacious = text(1, 2, None, false, 2048, 1, GqaRowServingLayout::Fp8);
             auto_spacious.graphs = true;
-            let err = recipe(&model, &auto_spacious, sampled_budgets(&auto_spacious), &expert, &core)?
-                .with_golden_graph_census_trial_cap(1 << 30)?
-                .admit()
-                .unwrap_err();
+            let trial = recipe(&model, &auto_spacious, sampled_budgets(&auto_spacious), &expert, &core)?
+                .with_golden_graph_census_trial_cap(1 << 30)?;
+            let solved = trial.admit()?;
+            let exec = trial.execution(&solved)?;
             assert!(
-                format!("{err:#}").contains("at least one remote Spark routed layer"),
-                "expected remote-layer requirement when auto onboarding consumes all 40 layers, got {err:#}"
+                exec.onboard_layers.len() < model.geometry().layers,
+                "auto-onboard Spark trial must retain >= 1 remote Spark layer, got {}/{}",
+                exec.onboard_layers.len(),
+                model.geometry().layers
             );
+            assert!(
+                exec.onboard_layers.len() > 0,
+                "spacious 96 GiB host should still onboard eligible local layers below {}",
+                model.geometry().layers
+            );
+            assert_eq!(exec.graph_reserves[0].bytes, 1 << 30);
         }
         // 2. On a constrained 28 GiB RTX where auto onboarding leaves remote Spark layers, `admit()` succeeds!
         {
