@@ -351,7 +351,7 @@ def test_minimax_msa_fixture_matches_pinned_fork_without_cuda():
     ):
         tree = ast.parse((base / (module + ".py")).read_text())
         nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.name in ("_layout", compiler)]
+                 and node.name in ("_layout", "_validate_live_rows", compiler)]
         namespace = {
             "torch": types.SimpleNamespace(**{name: name for name in
                      ("float8_e4m3fn", "float32", "uint8", "int32", "bfloat16")}),
@@ -574,7 +574,7 @@ def minimax_forward_fixture():
     }
     modules = {}
     for source, names in (("pointwise", ("compile_affine_norm_aot",)),
-                          ("minimax", ("compile_minimax_norm_aot", "compile_minimax_router_scores_aot",
+                          ("minimax", ("_validate_live_rows", "compile_minimax_norm_aot", "compile_minimax_router_scores_aot",
                                        "compile_minimax_kv_pack_aot")),
                           ("index_cache", ("compile_index_cache_gather_aot",))):
         path = base / (source + ".py")
@@ -614,7 +614,7 @@ def test_minimax_producer_fixture_matches_pinned_fork_without_cuda():
     path = ROOT / "third_party/sparkinfer/b12x/integration/cuteafd/minimax_producer.py"
     tree = ast.parse(path.read_text())
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-             and (n.name.startswith("compile_minimax_") or n.name == "_positive_int")]
+             and (n.name.startswith("compile_minimax_") or n.name in ("_positive_int", "_validate_live_rows"))]
     namespace = {
         "torch": types.SimpleNamespace(**{name: name for name in
                  ("bfloat16", "int64", "float32", "uint8", "float8_e4m3fn")}),
