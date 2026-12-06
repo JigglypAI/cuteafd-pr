@@ -1645,6 +1645,7 @@ impl Opened {
             &inventory.gpus,
             &solved,
             plan.shape.sparks,
+            spark_sessions.as_deref(),
             &spark_witnesses,
             plan.encoder.as_ref(),
         )?;
