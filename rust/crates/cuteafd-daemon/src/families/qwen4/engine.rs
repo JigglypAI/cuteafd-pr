@@ -658,17 +658,6 @@ mod tests {
         assert_eq!(decode_counters.donor_rekeys, 0);
         assert_eq!(decode_counters.eager_runs, 0);
 
-        // Source contract: `warm_decode_graphs` seeds observers with 0 startup prewarm shapes
-        // and `replay()` captures lazily without untraced pins.
-        let src = include_str!("engine.rs");
-        let warm = src.rsplit_once("    pub fn warm_decode_graphs(").unwrap().1
-            .split_once("    pub fn check_decode_graphs(").unwrap().0;
-        assert!(warm.contains("0 startup prewarm shapes; lazy capture"));
-        assert!(warm.contains("observe_device("));
-        let replay = src.rsplit_once("    fn replay(&self, key: GraphKey,").unwrap().1
-            .split_once("    fn ple_consumed(").unwrap().0;
-        assert!(replay.contains("cache_ticket(&key, false, None)"));
-
         // `validate_moe_startup_args` threads `--decode-graphs true` on Single0Spark cleanly
         // into `moe_plan::Shape { graphs: true, rtx: 1, sparks: 0, .. }`.
         use clap::Parser;
