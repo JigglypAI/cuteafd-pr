@@ -1268,7 +1268,7 @@ when the server has no drafter or its effective draft policy is `off`.
 | `VISION` | `auto` | `auto`, `off`, `rtx[:gpu]`, `spark[:rank]` | Vision tower placement; `auto` enables the family's bundled tower unless it would drop the KV pool below `KV_MIN_TOKENS`. `spark[:rank]` may use a media-only Spark when every expert layer is on RTX (include it in `SPARK_COUNT`); that rank starts only the tower, not expert transport. GLM Flash passes physical tower ranks independently of expert peers, including sparse ranks and replicas. |
 | `AUDIO` | `auto` (V4.1: `off`) | `auto`, `off` (V4.1: `off` only) | Bundled audio tower. V4.1 has no audio encoder. |
 | `VISION_REPLICAS` | `1` | 1–8 | Vision replicas. |
-| `MEDIA_CACHE_BYTES` | engine | byte size | Host embedding-cache quota for an enabled media tower (`0` encodes without retaining embeddings across requests). On the GLM engine this applies to ML4 vision only (default min(8 GiB, 5% of host RAM)); the same quota goes to plan and serve. |
+| `MEDIA_CACHE_BYTES` | engine | byte size | Host embedding-cache quota for an enabled media tower (`0` encodes without retaining embeddings across requests, bounding live in-flight and active request embeddings to 512 MiB). On the GLM engine this applies to ML4 vision only (default min(8 GiB, 5% of host RAM)); the same quota goes to plan and serve. |
 | `MEDIA_FEATURES_DIR`, `AUDIO_FEATURES_DIR` | unset | absolute dir | Encoder feature caches. |
 | `CHAT_TEMPLATE_FROM` | checkpoint | snapshot dir | GLM Flash template source when the checkpoint's template cannot mark images. |
 

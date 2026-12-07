@@ -388,12 +388,14 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
                 MediaPoll::Pending
             };
         };
-        let mut waiter = self.pending.remove(index).unwrap();
-        waiter.pins.clear(); // ready features now hold their own leases
-        let result = if let Some(error) = waiter.error.take() {
-            MediaPoll::Failed(waiter.job, error)
-        } else {
-            MediaPoll::Ready(MediaReady { waiter })
+        let result = {
+            let mut waiter = self.pending.remove(index).unwrap();
+            waiter.pins.clear(); // ready features now hold their own leases
+            if let Some(error) = waiter.error.take() {
+                MediaPoll::Failed(waiter.job, error)
+            } else {
+                MediaPoll::Ready(MediaReady { waiter })
+            }
         };
         self.cancel_unused();
         self.cache.prune_reservations();
@@ -999,5 +1001,118 @@ mod tests {
         assert!(current.media().ready(0, 8));
         assert_eq!((queue.stats(0, 0).encodes, queue.stats(0, 0).cache_hits, queue.stats(0, 0).cache_bytes), (4, 0, 0));
         assert_eq!(queue.cache.ephemeral_len(), 0);
+    }
+
+    #[test]
+    fn zero_capacity_ephemeral_cap_bounds_inflight_and_active_leases() {
+        // Single image exceeding ephemeral_cap fails closed with ImageTooLarge and submits nothing.
+        let mut tiny = MediaAdmission::new(
+            EmbeddingCache::new(0).with_ephemeral_limit(4),
+            FakeEncoder::default(),
+            4,
+        );
+        assert_eq!(
+            tiny.enqueue(waiter(1, &[1], 0)).unwrap_err().1,
+            MediaError::ImageTooLarge { needed: 8, capacity: 4 }
+        );
+        assert_eq!((tiny.encoder().submitted, tiny.cache.bytes(), tiny.cache.ephemeral_bytes()), (0, 0, 0));
+
+        // Multi-image request exceeding ephemeral_cap fails with CacheFull and rolls back earlier reservations.
+        let mut rollback = MediaAdmission::new(
+            EmbeddingCache::new(0).with_ephemeral_limit(12),
+            FakeEncoder::default(),
+            4,
+        );
+        assert_eq!(
+            rollback.enqueue(waiter(1, &[1, 2], 0)).unwrap_err().1,
+            MediaError::CacheFull { needed: 8, free: 4, capacity: 12 }
+        );
+        assert_eq!(
+            (rollback.encoder().submitted, rollback.cache.bytes(), rollback.cache.ephemeral_bytes(), rollback.cache.ephemeral_len()),
+            (0, 0, 0, 0)
+        );
+
+        // Concurrent same-key dedupe does not double-count, while distinct keys / active leases enforce CacheFull.
+        let mut encoder = FakeEncoder::default();
+        encoder.delay_polls = 1;
+        let mut queue = MediaAdmission::new(
+            EmbeddingCache::new(0).with_ephemeral_limit(8),
+            encoder,
+            4,
+        );
+        queue.enqueue(waiter(1, &[1], 0)).unwrap();
+        queue.enqueue(waiter(2, &[1], 0)).unwrap();
+        assert_eq!((queue.encoder().submitted, queue.cache.bytes(), queue.cache.ephemeral_bytes(), queue.cache.ephemeral_len()), (1, 0, 8, 1));
+        assert_eq!(
+            queue.enqueue(waiter(3, &[2], 0)).unwrap_err().1,
+            MediaError::CacheFull { needed: 8, free: 0, capacity: 8 }
+        );
+
+        assert!(matches!(queue.poll(|_| false), MediaPoll::Pending));
+        let r1 = ready(queue.poll(|_| false));
+        let r2 = ready(queue.poll(|_| false));
+        let weak1 = Arc::downgrade(r1.media().span_features(0).unwrap());
+        assert_eq!(
+            (queue.stats(0, 0).cache_bytes, queue.stats(0, 0).cache_hits, queue.cache.ephemeral_bytes(), queue.cache.ephemeral_lease_len()),
+            (0, 0, 8, 1)
+        );
+
+        // Both active leases and the last surviving lease keep the 8-byte cap saturated.
+        assert_eq!(
+            queue.enqueue(waiter(3, &[2], 0)).unwrap_err().1,
+            MediaError::CacheFull { needed: 8, free: 0, capacity: 8 }
+        );
+        drop(r1);
+        assert!(weak1.upgrade().is_some());
+        assert_eq!(
+            queue.enqueue(waiter(3, &[2], 0)).unwrap_err().1,
+            MediaError::CacheFull { needed: 8, free: 0, capacity: 8 }
+        );
+
+        // Dropping the final active lease immediately releases the Arc<[u8]> and frees the ephemeral budget.
+        drop(r2);
+        assert!(weak1.upgrade().is_none(), "dropping final lease must release unretained features");
+        queue.encoder_mut().delay_polls = 0;
+        queue.enqueue(waiter(3, &[2], 0)).unwrap();
+        let r3 = ready(queue.poll(|_| false));
+        assert!(r3.media().ready(0, 2));
+        let weak3 = Arc::downgrade(r3.media().span_features(0).unwrap());
+        drop(r3);
+        assert!(weak3.upgrade().is_none());
+        assert!(matches!(queue.poll(|_| false), MediaPoll::Empty));
+        assert_eq!(
+            (queue.stats(0, 0).cache_bytes, queue.stats(0, 0).cache_hits, queue.cache.ephemeral_bytes(), queue.cache.ephemeral_len(), queue.cache.ephemeral_lease_len()),
+            (0, 0, 0, 0, 0)
+        );
+
+        // Partial completion followed by a sibling image error immediately reclaims the completed lease on poll().
+        struct FirstOkSecondFail { inner: FakeEncoder }
+        impl EncoderClient for FirstOkSecondFail {
+            fn submit(&mut self, job: EncodeJob) -> Result<EncoderTicket, MediaError> {
+                if job.key == ImageKey([1; 32]).into() {
+                    self.inner.delay_polls = 0;
+                    self.inner.fail_next = false;
+                } else {
+                    self.inner.delay_polls = 1;
+                    self.inner.fail_next = true;
+                }
+                self.inner.submit(job)
+            }
+            fn poll(&mut self, t: EncoderTicket) -> Option<Result<super::super::EncodeOutput, MediaError>> { self.inner.poll(t) }
+            fn cancel(&mut self, t: EncoderTicket) { self.inner.cancel(t) }
+        }
+        let mut partial = MediaAdmission::new(
+            EmbeddingCache::new(0).with_ephemeral_limit(16),
+            FirstOkSecondFail { inner: FakeEncoder::default() },
+            4,
+        );
+        partial.enqueue(waiter(1, &[1, 2], 0)).unwrap();
+        assert!(matches!(partial.poll(|_| false), MediaPoll::Pending));
+        assert_eq!((partial.cache.ephemeral_len(), partial.cache.ephemeral_lease_len(), partial.cache.ephemeral_bytes()), (1, 1, 16));
+        assert!(matches!(partial.poll(|_| false), MediaPoll::Failed(1, MediaError::Encoder(_))));
+        assert_eq!(
+            (partial.cache.bytes(), partial.cache.ephemeral_bytes(), partial.cache.ephemeral_len(), partial.cache.ephemeral_lease_len()),
+            (0, 0, 0, 0)
+        );
     }
 }

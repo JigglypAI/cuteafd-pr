@@ -7,7 +7,7 @@ mod request;
 mod stats;
 
 pub use admission::{MediaAdmission, MediaPoll, MediaReady, MediaWaiter};
-pub use cache::{EmbeddingCache, EmbeddingLease};
+pub use cache::{EmbeddingCache, EmbeddingLease, DEFAULT_EPHEMERAL_MAX_BYTES};
 pub use cuteafd_core::{AudioKey, ImageKey, MediaKey, MediaSpan};
 pub use encoder::{EncodeInput, EncodeJob, EncodeOutput, EncoderClient, EncoderTicket, FakeEncoder};
 pub use keys::{image_token_id, media_token_id, round_frontier, snapshot_media, verify_media, MediaKeys};
