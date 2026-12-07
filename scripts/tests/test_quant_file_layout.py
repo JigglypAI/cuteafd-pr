@@ -57,6 +57,9 @@ def test_oversized_layer_gets_its_own_file_and_small_tail_folds():
     for count, size, expected in ((9, 11, [44, 22, 33]), (7, 14, [42, 28, 28])):
         files = file_layout.pack_stack({f'layers.{i}.a': size for i in range(count)}, min_bytes=20, max_bytes=50)
         assert [len(f) * size for f in files] == expected
+    # An oversized preceding layer keeps its own file rather than failing tail rebalance.
+    assert file_layout.pack_stack({'layers.0.a': 60, 'norm.weight': 5}, min_bytes=20, max_bytes=50) == [
+        ['layers.0.a'], ['norm.weight']]
     with pytest.raises(ValueError):
         file_layout.pack_stack({'a': 1}, min_bytes=10, max_bytes=5)
 

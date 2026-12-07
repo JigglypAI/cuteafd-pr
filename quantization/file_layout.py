@@ -119,7 +119,7 @@ def pack_stack(sizes, *, min_bytes=MIN_FILE_BYTES, max_bytes=MAX_FILE_BYTES):
     if len(files) > 1 and sum(s for _, s in files[-1]) < min_bytes:
         # Re-split the last two files at the whole-unit boundary that is most
         # even within max_bytes; this merges them when one file fits.
-        tail = files.pop(-2) + files.pop()
+        tail = files[-2] + files[-1]
         total_tail = sum(s for _, s in tail)
         best, prefix = None, 0
         for cut in range(1, len(tail) + 1):
@@ -130,8 +130,9 @@ def pack_stack(sizes, *, min_bytes=MIN_FILE_BYTES, max_bytes=MAX_FILE_BYTES):
             score = (cut < len(tail), abs(prefix - rest))
             if best is None or score < best[0]:
                 best = (score, cut)
-        cut = best[1]
-        files.extend(part for part in (tail[:cut], tail[cut:]) if part)
+        if best is not None:
+            cut = best[1]
+            files[-2:] = [part for part in (tail[:cut], tail[cut:]) if part]
     return [[n for names, _ in part for n in names] for part in files]
 
 
