@@ -550,6 +550,82 @@ fn coordinator_budget_refuses_before_allocating_and_checks_untracked_graphs() ->
     Ok(())
 }
 
+/// Two coordinators sharing one card through CUDA MPS: the second one's 45 GiB
+/// cap was charged the first one's 45 GiB because `cudaMemGetInfo` is card-wide. An MPS
+/// client spends its cap on its own bytes only; the physical sample still
+/// bounds it. Without MPS the card-wide charge is unchanged.
+#[test]
+fn mps_client_budget_charges_only_its_own_memory() -> Result<()> {
+    const NAME: &str = "native_library_lifetime::mps_client_budget_charges_only_its_own_memory";
+    const GIB: usize = 1 << 30;
+    let Some(mode) = std::env::var_os("CUTEAFD_MPS_BUDGET_CHILD") else {
+        // The ceiling and the MPS marker are process-wide: one child per mode.
+        for mode in ["mps", "plain"] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child.args(["--exact", NAME, "--nocapture"]).env("CUTEAFD_MPS_BUDGET_CHILD", mode)
+                .env_remove("CUDA_MPS_PIPE_DIRECTORY");
+            if mode == "mps" { child.env("CUDA_MPS_PIPE_DIRECTORY", "/nonexistent/cuteafd-mps-fixture"); }
+            let output = child.output()?;
+            anyhow::ensure!(output.status.success(), "{mode} child failed; status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+        return Ok(());
+    };
+    let _ledger = memory_ledger::test_guard();
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let configure = |device: i32, total: usize, used: usize, graph: usize| -> Result<()> {
+        // SAFETY: the CPU fixture's control export takes synthetic byte counts only.
+        unsafe {
+            let configure: Symbol<unsafe extern "C" fn(i32, usize, usize, usize)> =
+                library.lib.get(b"fixture_configure_memory")?;
+            configure(device, total, used, graph);
+        }
+        Ok(())
+    };
+    // A peer replica holds 45 GiB of a 100 GiB card; device 1's peer leaves 20 GiB physical.
+    configure(0, 100 * GIB, 45 * GIB, 0)?;
+    configure(1, 100 * GIB, 80 * GIB, 0)?;
+    set_coordinator_gpu_budget(45 * GIB as u64)?;
+    let budget = 45 * GIB;
+    if mode == "plain" {
+        // Non-MPS: every byte on the card is charged, exactly as before.
+        assert_eq!(library.cuda_memory_info()?, (0, budget));
+        let error = format!("{:#}", library.admit_gpu_allocation(1).unwrap_err());
+        assert!(error.contains("shortfall 1 bytes"), "{error}");
+        library.cuda_set_device(1)?;
+        let error = format!("{:#}", library.cuda_memory_info().unwrap_err());
+        assert!(error.contains("shortfall"), "{error}");
+        return Ok(());
+    }
+    // This client's runtime base: the peer-free card would show its real
+    // context; a peer-held card is bounded by the probe-measured SM120 CUDA
+    // context (`cuteafd-loader` ARCH_CONTEXTS, cuda-context-probe 2026-10-10).
+    let own = budget - 586_416_128;
+    assert_eq!(library.cuda_memory_info()?, (own, budget), "the peer's 45 GiB is not this client's");
+    drop(library.admit_gpu_allocation(40 * GIB)?);
+    // Peer growth after this client sampled is still the peer's.
+    configure(0, 100 * GIB, 50 * GIB, GIB)?;
+    assert_eq!(library.cuda_memory_info()?, (own, budget), "peer growth is not charged");
+    // This client's own allocations and graph executables are.
+    let mut weights = library.alloc_device_buffer(64 << 20, crate::memory_ledger::TEST)?;
+    assert_eq!(library.cuda_memory_info()?, (own - (64 << 20), budget));
+    // SAFETY: the CPU graph fixture accepts a null stream; the executable never launches.
+    let graph = unsafe { library.cuda_graph_end_capture(std::ptr::null_mut())? };
+    assert_eq!(library.cuda_memory_info()?, (own - (64 << 20) - GIB, budget), "own graph bytes are charged");
+    // SAFETY: the graph above never launched.
+    unsafe { library.cuda_graph_exec_destroy(graph)? };
+    assert_eq!(library.cuda_memory_info()?, (own - (64 << 20), budget), "a destroyed graph is released");
+    library.free_device_buffer(&mut weights)?;
+    assert_eq!(library.cuda_memory_info()?, (own, budget));
+    let error = format!("{:#}", library.admit_gpu_allocation(own + 1).unwrap_err());
+    assert!(error.contains("shortfall 1 bytes"), "the cap still binds this client: {error}");
+    // The physical sample still bounds an MPS client.
+    library.cuda_set_device(1)?;
+    assert_eq!(library.cuda_memory_info()?, (20 * GIB, budget), "physical free clamps the client");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
 fn normal_drop_frees_pinned_staging_before_unloading_module() -> Result<()> {

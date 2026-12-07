@@ -81,10 +81,16 @@ impl GraphSource<'_> {
         let _budget_guard = coordinator_gpu_budget().map(|_| GPU_BUDGET_ALLOCATION.lock().unwrap_or_else(|p| p.into_inner()));
         // SAFETY: fixed export ABI; this source keeps the module loaded.
         let instantiate = unsafe { self.library.lib.get::<Instantiate>(b"cuteafd_cuda_graph_source_instantiate")? };
+        let before = self.library.mps_graph_before()?;
         let mut exec = std::ptr::null_mut();
         // SAFETY: source and stream are live, and output is a local pointer.
         let status = unsafe { instantiate(self.raw, stream, &mut exec) };
         self.library.status_to_result("cuda_graph_source_instantiate", status)?;
+        if let Err(error) = self.library.mps_graph_book(before, exec) {
+            // SAFETY: this new executable has never launched.
+            unsafe { self.library.cuda_graph_exec_destroy(exec)?; }
+            return Err(error);
+        }
         if coordinator_gpu_budget().is_some() {
             if let Err(error) = self.library.cuda_memory_info() {
                 // SAFETY: this new executable has never launched.
@@ -103,6 +109,7 @@ impl GraphSource<'_> {
         // SAFETY: source remains live and output is a valid local pointer.
         let status = unsafe { transfer(self.raw, donor as *mut c_void, &mut handle) };
         self.library.status_to_result("transfer graph executable", status)?;
+        crate::mps_graph_transfer(donor, handle as usize);
         Ok(handle as usize)
     }
 

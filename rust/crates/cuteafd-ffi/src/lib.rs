@@ -73,6 +73,30 @@ pub fn coordinator_gpu_budget() -> Option<cuteafd_core::serving_capacity::GpuMem
     let bytes = COORDINATOR_GPU_BUDGET.load(Ordering::Relaxed);
     (bytes != 0).then_some(cuteafd_core::serving_capacity::GpuMemoryBudget(bytes))
 }
+
+/// A CUDA MPS client: the launcher exports CUDA_MPS_PIPE_DIRECTORY only for
+/// `MPS=on` (`scripts/launch/run-family.sh`). Under MPS cudaMemGetInfo is
+/// card-wide, so peer clients' bytes must not spend this client's budget.
+fn mps_client() -> bool {
+    static CLIENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CLIENT.get_or_init(|| std::env::var_os("CUDA_MPS_PIPE_DIRECTORY").is_some_and(|pipe| !pipe.is_empty()))
+}
+
+/// An MPS client's untracked own bytes: its runtime base per device and each
+/// live graph executable's measured bytes (handle -> device, bytes).
+struct MpsSelf {
+    base: std::collections::BTreeMap<i32, u64>,
+    graphs: std::collections::BTreeMap<usize, (i32, u64)>,
+}
+static MPS_SELF: Mutex<MpsSelf> = Mutex::new(MpsSelf {
+    base: std::collections::BTreeMap::new(), graphs: std::collections::BTreeMap::new(),
+});
+
+/// A transferred executable keeps its measured bytes under the new handle.
+pub(crate) fn mps_graph_transfer(donor: usize, receiver: usize) {
+    let mut state = MPS_SELF.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = state.graphs.remove(&donor) { state.graphs.insert(receiver, entry); }
+}
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 enum MemAvailableError {
     #[error("meminfo has no MemAvailable field")]
@@ -2643,12 +2667,16 @@ impl NativeLibrary {
     /// Effective free/total bytes under the coordinator's logical ceiling.
     /// Subtract non-reclaimable usage, not the min of available bytes and the budget:
     /// otherwise every successive owner would spend the same budget again.
+    /// A CUDA MPS client charges only its own bytes ([`Self::mps_self_bytes`]):
+    /// the card-wide sample also holds peer clients, which have their own caps.
     pub fn cuda_memory_info(&self) -> Result<(usize, usize)> {
         let (free, total) = self.cuda_allocatable_memory_info()?;
         let Some(budget) = coordinator_gpu_budget() else { return Ok((free, total)) };
         let device = self.cuda_get_device()?;
+        let own = if mps_client() { Some(self.mps_self_bytes(device, free, total)?) } else { None };
         let sample = cuteafd_core::serving_capacity::DeviceMemory {
-            device: u32::try_from(device)?, total_bytes: total as u64, baseline_free_bytes: free as u64,
+            device: u32::try_from(device)?, total_bytes: total as u64,
+            baseline_free_bytes: own.map_or(free as u64, |own| (total as u64).saturating_sub(own)),
         };
         // Managed pages may remain on the host and escape cudaMemGetInfo.
         // Reserve their full ownership conservatively, even when CUDA already
@@ -2657,14 +2685,74 @@ impl NativeLibrary {
         budget.admit(sample, managed)?;
         let mut effective = budget.apply(sample)?;
         effective.baseline_free_bytes -= managed;
+        if own.is_some() {
+            // Peers are not charged, so the shared card's physical free still bounds this client.
+            effective.baseline_free_bytes = effective.baseline_free_bytes.min((free as u64).saturating_sub(managed));
+        }
         static LOGGED: std::sync::OnceLock<Mutex<std::collections::HashSet<i32>>> = std::sync::OnceLock::new();
         if LOGGED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(device) {
             tracing::info!(device, physical_total_bytes = total, physical_free_bytes = free,
                 requested_budget_bytes = budget.0, effective_total_bytes = effective.total_bytes,
                 effective_free_bytes = effective.baseline_free_bytes, managed_reserve_bytes = managed,
                 "coordinator GPU memory budget (logical ceiling; no guard allocation)");
+            if let Some(own) = own {
+                tracing::info!(device, mps_self_bytes = own,
+                    "MPS client: the budget charges this process's own bytes, not peer clients'");
+            }
         }
         Ok((usize::try_from(effective.baseline_free_bytes)?, usize::try_from(effective.total_bytes)?))
+    }
+
+    /// This MPS client's device bytes: ledger-tracked allocations and measured
+    /// owners, its runtime base, and its live graph executables. The base is
+    /// the card's untracked residual at this client's first sample, capped at
+    /// the probe-measured CUDA context for the arch: a peer-free card yields
+    /// the real context, a peer-held card the probe bound. Loaded code beyond
+    /// the context is reserved by the planner's code allowance and cuBLAS by
+    /// its owners, as without MPS. Untracked bytes no rust site measures
+    /// (native-internal graphs) are not charged here; the MPS driver's
+    /// CUDA_MPS_PINNED_DEVICE_MEM_LIMIT (the launcher sets it to this same
+    /// cap) and the physical clamp still bound the client.
+    fn mps_self_bytes(&self, device: i32, free: usize, total: usize) -> Result<u64> {
+        use memory_ledger::Space;
+        let tracked = (memory_ledger::current_bytes(Space::Device, device)
+            + memory_ledger::unclaimed_bytes(Space::Device, device)) as u64;
+        let mut state = MPS_SELF.lock().unwrap_or_else(|e| e.into_inner());
+        let base = match state.base.get(&device) {
+            Some(&base) => base,
+            None => {
+                let info = self.cuda_device_info(device)?;
+                let bound = cuteafd_core::serving_capacity::cuda_context_bytes(
+                    info.compute_capability_major, info.compute_capability_minor);
+                let residual = (total.saturating_sub(free) as u64).saturating_sub(tracked);
+                let base = residual.min(bound);
+                tracing::info!(device, residual_bytes = residual, context_bound_bytes = bound, base_bytes = base,
+                    "MPS client runtime base (peer clients excluded)");
+                state.base.insert(device, base);
+                base
+            }
+        };
+        let graphs: u64 = state.graphs.values().filter(|(owner, _)| *owner == device).map(|(_, bytes)| bytes).sum();
+        Ok(tracked + base + graphs)
+    }
+
+    /// Card-wide usage before an MPS client instantiates a graph executable
+    /// (callers hold `GPU_BUDGET_ALLOCATION`); `None` outside budgeted MPS.
+    fn mps_graph_before(&self) -> Result<Option<(i32, usize)>> {
+        if coordinator_gpu_budget().is_none() || !mps_client() { return Ok(None) }
+        let (free, total) = self.cuda_allocatable_memory_info()?;
+        Ok(Some((self.cuda_get_device()?, total.saturating_sub(free))))
+    }
+
+    /// Books the executable's measured growth as this client's own until it is
+    /// destroyed. A peer allocating in the same instant is charged here
+    /// (conservative); the budget check that follows sees the booked bytes.
+    fn mps_graph_book(&self, before: Option<(i32, usize)>, exec: *mut c_void) -> Result<()> {
+        let Some((device, used)) = before else { return Ok(()) };
+        let (free, total) = self.cuda_allocatable_memory_info()?;
+        let bytes = total.saturating_sub(free).saturating_sub(used) as u64;
+        MPS_SELF.lock().unwrap_or_else(|e| e.into_inner()).graphs.insert(exec as usize, (device, bytes));
+        Ok(())
     }
 
     fn admit_gpu_allocation(&self, bytes: usize) -> Result<Option<std::sync::MutexGuard<'static, ()>>> {
@@ -3255,9 +3343,15 @@ impl NativeLibrary {
         let _budget_guard = coordinator_gpu_budget().map(|_| GPU_BUDGET_ALLOCATION.lock()
             .unwrap_or_else(|e| e.into_inner()));
         let end_capture_fn: CudaGraphEndCaptureFn = self.cuteafd_cuda_graph_end_capture()?;
+        let before = self.mps_graph_before()?;
         let mut cuda_graph_exec = std::ptr::null_mut();
         let status = unsafe { end_capture_fn(cuda_stream, &mut cuda_graph_exec) };
         self.status_to_result("cuteafd_cuda_graph_end_capture", status)?;
+        if let Err(error) = self.mps_graph_book(before, cuda_graph_exec) {
+            // SAFETY: the executable has never launched.
+            unsafe { self.cuda_graph_exec_destroy(cuda_graph_exec)? };
+            return Err(error);
+        }
         if std::env::var_os("CUTEAFD_GRAPH_CENSUS").is_some_and(|value| value == "1") {
             tracing::info!(target: "cuteafd::graph_capture", exec = ?cuda_graph_exec,
                 site = %std::panic::Location::caller(), "graph census executable site");
@@ -3296,6 +3390,7 @@ impl NativeLibrary {
         let _budget_guard = coordinator_gpu_budget().map(|_| GPU_BUDGET_ALLOCATION.lock()
             .unwrap_or_else(|e| e.into_inner()));
         let end = self.cuteafd_cuda_graph_end_capture_topology()?;
+        let before = self.mps_graph_before()?;
         let (mut exec, mut nodes, mut width, mut spans) = (std::ptr::null_mut(), 0, 0, 0);
         // SAFETY: outputs are valid and stream's capture is caller-owned.
         let status = unsafe { end(stream, &mut exec, &mut nodes, &mut width, &mut spans) };
@@ -3303,6 +3398,11 @@ impl NativeLibrary {
             return Err(SmallGraphCapture { nodes }.into());
         }
         self.status_to_result("cuteafd_cuda_graph_end_capture_topology", status)?;
+        if let Err(error) = self.mps_graph_book(before, exec) {
+            // SAFETY: the executable has never launched.
+            unsafe { self.cuda_graph_exec_destroy(exec)? };
+            return Err(error);
+        }
         let inspection_error = (width == 0).then(|| self.last_error().unwrap_or_default());
         if coordinator_gpu_budget().is_some() {
             if let Err(error) = self.cuda_memory_info() {
@@ -3329,7 +3429,9 @@ impl NativeLibrary {
     pub unsafe fn cuda_graph_exec_destroy(&self, cuda_graph_exec: *mut c_void) -> Result<()> {
         let destroy_fn: CudaGraphExecDestroyFn = self.cuteafd_cuda_graph_exec_destroy()?;
         let status = unsafe { destroy_fn(cuda_graph_exec) };
-        self.status_to_result("cuteafd_cuda_graph_exec_destroy", status)
+        self.status_to_result("cuteafd_cuda_graph_exec_destroy", status)?;
+        MPS_SELF.lock().unwrap_or_else(|e| e.into_inner()).graphs.remove(&(cuda_graph_exec as usize));
+        Ok(())
     }
 
 
