@@ -1767,6 +1767,10 @@ impl<'a> Waves<'a> {
     pub(crate) fn release_waits(&mut self) {
         if !self.released {
             self.released = true;
+            // The request fails instead of the process aborting; say which
+            // waves were given up (the link reset follows the failure).
+            tracing::warn!(sent = self.sequence, landed = self.words.load(Counter::Landed),
+                outstanding = self.outstanding.len(), "releasing a cancelled prefill unit chain's Spark waits");
             send_release(self.jobs.as_deref());
         }
     }
