@@ -4,7 +4,8 @@
 The union of the smoke jobs' locks stays held across every arm and repeat, until
 the last smoke has torn down. Children inherit CUTEAFD_HW_LOCKS_HELD, so smoke
 does not take those locks again. Builds (including legacy builds and seed/GPU
-exports) finish before this turn; dry-run prints the turn and is CPU-only.
+exports) finish before this turn; dry-run runs the launcher's CPU deployment
+preflight per arm and card, then prints the turn.
 
 Stopping: SIGTERM, SIGINT or SIGHUP stops the active build or reaches every running smoke, which
 tears down its coordinator and Spark workers (bounded, 60 s) before it exits;
@@ -1232,6 +1233,33 @@ def preflight_deployment(job, arm):
             planned_speculator(job, deployment)
             return deployment
     raise ValueError('launcher deployment preflight returned no typed Spark roles')
+
+
+def dry_run_deployments(jobs, arms):
+    """--dry-run's share of preflight_job: the launcher's CPU deployment admission
+    (preflight_deployment) once per arm and card, so a layout this build refuses
+    fails the dry run instead of after a hardware queue. An arm whose launcher a
+    dry run does not create (a --build source or a slot's launcher checkout) is
+    skipped with a note. Repeats of a card on an arm differ only in state paths."""
+    problems, done, skipped = [], set(), set()
+    for job in jobs:
+        arm = arms[job['arm']]
+        repo = Path(arm.get('repo', REPO))
+        if not (repo / 'run.sh').is_file():
+            if job['arm'] not in skipped:
+                skipped.add(job['arm'])
+                print(f"# deployment preflight skipped for arm {job['arm']}: launcher {repo} "
+                      'does not exist in a dry run (a --build source or slot launcher checkout)')
+            continue
+        if (job['arm'], job['card']) in done:
+            continue
+        done.add((job['arm'], job['card']))
+        try:
+            preflight_deployment(job, arm)
+        except (ValueError, subprocess.SubprocessError) as error:
+            problems.append(f"{job['card']}/{job['arm']}: {error}")
+    if problems:
+        raise ValueError('dry-run deployment preflight failed:\n  ' + '\n  '.join(problems))
 
 
 def preflight_job(job, arm):
@@ -4911,6 +4939,7 @@ def main():
         save(group_root / 'matrix.json', dict(build='wip-cards', entries=[job['entry'] for job in jobs]))
     save(state / 'plan.json', {'task': args.task, 'arms': arms, 'jobs': [{**j, 'probes': sorted(j['probes'])} for j in jobs]})
     if args.dry_run:
+        dry_run_deployments(jobs, arms)
         print('# single serving turn after all builds/seals: hwlock --locks ' +
               ','.join(serving_locks(jobs)) + ' --wait ' + str(args.wait) +
               ' --max-run ' + str(round(sum(job_max_run(job) for job in jobs))) +

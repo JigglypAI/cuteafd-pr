@@ -36,7 +36,12 @@ python3 scripts/bench/wip-cards.py --matrix --parallel 2 \
   --card-arm v41-flash-sim5090=left --card-arm glm53f-exl3-sim5090=right --dry-run
 ```
 
-Remove `--dry-run` to execute. `--set CARD:KEY=VALUE` overrides serving keys.
+Remove `--dry-run` to execute. A dry run still runs the launcher's CPU
+deployment preflight (`run.sh --dry-run --total-capacity`, the same check a
+real run makes before queuing) once per arm and card, and fails with the
+launcher's refusal, e.g. a sizing-only layout. An arm whose launcher a dry run
+does not create (a `--build` source or a slot's launcher checkout) is skipped
+with a `# deployment preflight skipped` note. `--set CARD:KEY=VALUE` overrides serving keys.
 Parallel mode accepts only simulated or explicitly correctness-only cards
 (`kind`: `sim-5090`, `fidelity`, `cache`, `image`, `no-fit`, `packed-check`),
 refuses shared GPUs/Sparks/ports/instances and published/compared cards, and

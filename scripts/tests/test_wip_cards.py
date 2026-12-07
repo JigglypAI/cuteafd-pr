@@ -3282,6 +3282,65 @@ def test_arm_repo_overrides_arm_wip_and_unmapped_arm_falls_back_to_repo(entry, t
     assert sum(f'--repo {pinned} ' in line for line in smoke) == 1 and sum(f'--repo {fallback} ' in line for line in smoke) == 1
 
 
+def _dry_run_with_launcher(entry, tmp_path, monkeypatch, run_sh):
+    # #320: --dry-run runs the real path's CPU deployment preflight through the arm's launcher.
+    monkeypatch.setattr(cards, 'preflight_deployment', REAL_PREFLIGHT_DEPLOYMENT)
+    launcher = tmp_path / 'launcher'
+    _checkout(launcher)
+    (launcher / 'run.sh').write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$(dirname "$0")/argv"\n' + run_sh)
+    (launcher / 'run.sh').chmod(0o755)
+    kit = tmp_path / 'kit'
+    kit.mkdir()
+    (kit / 'matrix-main.json').write_text(json.dumps(dict(entries=[entry])))
+    monkeypatch.setattr(sys, 'argv', ['wip-cards', '--kit', str(kit), '--cards', 'v41-min', '--interleave', '--repeats', '2',
+                                      '--arm', 'base=b:s', '--arm', 'cand=c:s', '--arm-repo', f'base={launcher}',
+                                      '--arm-repo', f'cand={launcher}', '--state', str(tmp_path / 'state'), '--dry-run'])
+    return launcher
+
+
+def test_dry_run_fails_on_a_layout_the_launcher_refuses(entry, tmp_path, monkeypatch, capsys):
+    refusal = 'sizing-only layout: Ergo MXFP4 Spark partial-reply execution is not launchable in this build'
+    launcher = _dry_run_with_launcher(entry, tmp_path, monkeypatch, f"echo '{refusal}' >&2\nexit 2\n")
+    with pytest.raises(ValueError, match='dry-run deployment preflight failed:\n  v41-min/base: '
+                       'launcher deployment preflight refused: ' + re.escape(refusal)) as error:
+        cards.main()
+    # Once per arm and card, not per repeat.
+    assert str(error.value).splitlines()[1:] == [
+        f'  v41-min/{arm}: launcher deployment preflight refused: {refusal}' for arm in ('base', 'cand')]
+    assert {'--dry-run', '--total-capacity'} <= set((launcher / 'argv').read_text().splitlines())
+    assert 'bench smoke' not in capsys.readouterr().out
+
+
+def test_dry_run_passes_a_layout_the_launcher_admits(entry, tmp_path, monkeypatch, capsys):
+    launcher = _dry_run_with_launcher(entry, tmp_path, monkeypatch,
+                                      'echo planning\necho \'{"spark_roles": [], "speculator": "dspark"}\'\n')
+    assert cards.main() == 0
+    assert {'--dry-run', '--total-capacity'} <= set((launcher / 'argv').read_text().splitlines())
+    out = capsys.readouterr().out
+    assert sum('bench smoke' in line for line in out.splitlines()) == 4
+    assert 'deployment preflight skipped' not in out
+
+
+def test_dry_run_skips_deployment_preflight_for_a_launcher_it_does_not_create(entry, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cards, 'preflight_deployment', REAL_PREFLIGHT_DEPLOYMENT)
+    monkeypatch.setenv('CUTEAFD_BUILD_ROOT', str(tmp_path / 'builds'))
+    monkeypatch.setattr(cards, 'build_lock_mode', lambda rev: 'native-phase')
+    monkeypatch.setattr(cards, 'build_slot_capable', lambda rev: True)
+    monkeypatch.setattr(cards, 'seed_option_capable', lambda rev: True)
+    kit = tmp_path / 'kit'
+    kit.mkdir()
+    (kit / 'matrix-main.json').write_text(json.dumps(dict(entries=[entry])))
+    monkeypatch.setattr(sys, 'argv', ['wip-cards', '--kit', str(kit), '--cards', 'v41-min', '--matrix',
+                                      '--state', str(tmp_path / 'state'), '--task', 'dry-skip', '--dry-run',
+                                      '--arm', 'base=b:s1', '--build', 'base=HEAD'])
+    assert cards.main() == 0
+    out = capsys.readouterr().out.splitlines()
+    source = tmp_path / 'builds/dry-skip/source-base'
+    assert f'# deployment preflight skipped for arm base: launcher {source} does not exist in a dry run' \
+        ' (a --build source or slot launcher checkout)' in out
+    assert sum('bench smoke' in line for line in out) == 1
+
+
 def test_build_ref_is_pinned_once_across_build_and_launcher(entry, tmp_path, monkeypatch, capsys, fake_repo):
     # A symbolic --build ref is resolved once, before the builds; if work moves it while
     # the (hours-long) build runs, the build record and the launcher phase keep the commit
