@@ -670,7 +670,8 @@ pub(crate) enum Experts<'a> {
     LocalNative(RefCell<Box<dyn RtxExpertLayer + 'a>>),
     /// Spark ranks serving the routed experts over RoCE (one BF16 partial per
     /// rank); one transport per prefill lane (decode uses the first).
-    Spark { transport: RefCell<SparkLink<'a>> },
+    /// `decode_handoff` bounds each Spark decode request (e.g. 64 rows for EXLR8).
+    Spark { transport: RefCell<SparkLink<'a>>, decode_handoff: usize },
     /// Profiling only: the router, the wire rows and the shared expert run,
     /// the routed experts contribute nothing (the coordinator's own work).
     Skip,
@@ -1835,23 +1836,32 @@ fn audit_route_counts(routes: &[ExpertProtocolV2RouteEntry]) -> std::collections
 /// partials. Session negotiation reserves this format without constructing a request.
 fn spark_request(hidden: usize, topk: usize, layer: usize, rows: usize, routes: Vec<ExpertProtocolV2RouteEntry>,
     wire: Vec<u8>, kind: ExpertV2SourceKind, bf16: bool) -> Result<ExpertProtocolV2Request> {
-    spark_request_bytes(hidden, topk, layer, rows, routes, wire.into(), kind, bf16)
+    spark_request_bytes(hidden, topk, layer, 0, rows, routes, wire.into(), kind, bf16)
 }
 
 /// [`spark_request`] with a shared payload (a view of a wave slot's staging).
 #[allow(clippy::too_many_arguments)]
-fn spark_request_bytes(hidden: usize, topk: usize, layer: usize, rows: usize, routes: Vec<ExpertProtocolV2RouteEntry>,
-    wire: bytes::Bytes, kind: ExpertV2SourceKind, bf16: bool) -> Result<ExpertProtocolV2Request> {
+fn spark_request_bytes(hidden: usize, topk: usize, layer: usize, first: usize, rows: usize,
+    routes: Vec<ExpertProtocolV2RouteEntry>, wire: bytes::Bytes, kind: ExpertV2SourceKind, bf16: bool)
+    -> Result<ExpertProtocolV2Request> {
     let topk = topk as u32;
+    let base = u32::try_from(first).context("GLM Flash Spark chunk offset overflow")?;
     let mut request = ExpertProtocolV2Request::new_bytes(layer as u64 + 1, 17, layer as u32, hidden as u32,
         if bf16 { ExpertV2Dtype::Bf16 } else { ExpertV2Dtype::Fp8E4m3Ue8m0K32 },
         (0..rows as u32).map(|row| ExpertProtocolV2RowDescriptor {
-            row_id: u64::from(row), source_kind: kind, source_request_id: 1,
-            token_position: u64::from(row), route_offset: row * topk, route_count: topk,
+            row_id: u64::from(base + row), source_kind: kind, source_request_id: 1,
+            token_position: u64::from(base + row), route_offset: row * topk, route_count: topk,
         }).collect(),
         routes, wire)?;
     request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
     Ok(request)
+}
+
+fn spark_handoff_chunks(decode: bool, rows: usize, decode_handoff: usize)
+    -> Result<impl Iterator<Item = std::ops::Range<usize>>> {
+    let limit = if decode { decode_handoff } else { rows };
+    ensure!(rows > 0 && limit > 0, "GLM Flash Spark request requires live rows and a positive handoff bound");
+    Ok((0..rows).step_by(limit).map(move |first| first..first + limit.min(rows - first)))
 }
 
 /// Reserve a full lane without selecting a layer or executing expert work.
@@ -2303,7 +2313,7 @@ impl<'a> GlmfEngine<'a> {
                 unsafe {
                     experts.prime(input, routes, self.stream_of(rank))?;
                     if experts.partial() == PartialDtype::F32 {
-                        for capacity in [1, 16, 80, 256, 1024, 4096] {
+                        for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
                             if capacity <= rows || capacity == 4096 {
                                 experts.enqueue(layer, capacity.min(rows), input, routes, self.stream_of(rank), &mut || {})?;
                             }
@@ -2699,7 +2709,7 @@ impl<'a> GlmfEngine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tp2_pair(&self, layer: usize, lane: usize, w: &Workspace<'_>, prepared_peer: Option<&Workspace<'_>>, rows: usize, scalar: Scalar, cap: &str) -> Result<()> {
+    fn tp2_pair(&self, layer: usize, lane: usize, w: &Workspace<'_>, prepared_peer: Option<&Workspace<'_>>, rows: usize, scalar: Scalar, cap: &str, decode: bool) -> Result<()> {
         let w1 = tp2_prepared_peer(prepared_peer)?;
         let weights = &self.weights.layers[layer];
         self.ffn(w, weights, self.cfg.moe_intermediate, cap, w.shared.buffer.ptr, scalar)?;
@@ -2708,8 +2718,8 @@ impl<'a> GlmfEngine<'a> {
         // Both ranks see the identical FFN-site collapse. The peer router is
         // outside padded attention graphs, so only genuine rows enter routes.
         self.router_on(1, w1, &peer.layers[layer], rows, &[Span { first: 0, rows }])?;
-        self.tp2_rank(0, layer, lane, w, rows, w.delta.buffer.ptr)?;
-        self.tp2_rank(1, layer, lane, w1, rows, w1.delta.buffer.ptr)?;
+        self.tp2_rank(0, layer, lane, w, rows, w.delta.buffer.ptr, decode)?;
+        self.tp2_rank(1, layer, lane, w1, rows, w1.delta.buffer.ptr, decode)?;
         Ok(())
     }
 
@@ -2742,7 +2752,8 @@ impl<'a> GlmfEngine<'a> {
         })
     }
 
-    fn tp2_rank(&self, rank: usize, layer: usize, lane: usize, w: &Workspace<'_>, rows: usize, out: *mut c_void) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn tp2_rank(&self, rank: usize, layer: usize, lane: usize, w: &Workspace<'_>, rows: usize, out: *mut c_void, decode: bool) -> Result<()> {
         let tp2 = self.tp2.as_ref().context("TP2 experts")?;
         self.collect_tp2_routes(rank, layer, lane, w, rows)?;
         self.on(rank, || {
@@ -2780,8 +2791,13 @@ impl<'a> GlmfEngine<'a> {
                 }
             }
             let input = tp2_input(experts.as_ref(), w.wire.buffer.ptr, w.x.buffer.ptr);
+            let phase = if decode {
+                cuteafd_ffi::expert_usage::UsagePhase::Decode
+            } else {
+                cuteafd_ffi::expert_usage::UsagePhase::Prefill
+            };
             // SAFETY: input/routes and expert scratch are rank-local and serialized on one stream.
-            unsafe { experts.enqueue(layer, rows, input, routes, self.stream_of(rank),
+            unsafe { experts.enqueue_phase(phase, layer, rows, input, routes, self.stream_of(rank),
                 &mut || self.abort_tp2_or_terminate())?; }
             let live_ptr = self.active_live_rows(rank);
             if experts.partial() == PartialDtype::F32 {
@@ -3794,7 +3810,7 @@ impl<'a> GlmfEngine<'a> {
         if !self.packs_prefill() { cap = 0; }
         else {
             let reports = match &self.experts {
-                Some(Experts::Spark { transport }) => transport.borrow().installed_grouping()?,
+                Some(Experts::Spark { transport, .. }) => transport.borrow().installed_grouping()?,
                 _ => Vec::new(),
             };
             let mut local_seen = Vec::new();
@@ -5239,7 +5255,7 @@ impl<'a> GlmfEngine<'a> {
     fn moe_experts(&self, w: &Workspace<'_>, index: usize, layer: &GlmfLayer<'_>, t: usize, rows: Scalar, cap: &str,
         decode: bool, prepared_peer: Option<&Workspace<'_>>) -> Result<()> {
         let h = self.cfg.hidden;
-        if self.tp2_layer(index) { return self.tp2_pair(index, 0, w, prepared_peer, t, rows, cap); }
+        if self.tp2_layer(index) { return self.tp2_pair(index, 0, w, prepared_peer, t, rows, cap, decode); }
         let experts = self.routed_experts(index).context("MoE layer without experts")?;
         let shared = || {
             self.ffn(w, layer, self.cfg.moe_intermediate, cap, w.shared.buffer.ptr, rows)?;
@@ -5271,9 +5287,14 @@ impl<'a> GlmfEngine<'a> {
                 shared()?;
                 let mut experts = local.borrow_mut();
                 let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
+                let phase = if decode {
+                    cuteafd_ffi::expert_usage::UsagePhase::Decode
+                } else {
+                    cuteafd_ffi::expert_usage::UsagePhase::Prefill
+                };
                 // SAFETY: operands and owner outlive this serialized stream. Whole
                 // execution has no peer wait to abort; its completion owner drains on drop.
-                unsafe { experts.enqueue(index, t, ExpertInput::Fp8K32(w.wire.buffer.ptr), routes,
+                unsafe { experts.enqueue_phase(phase, index, t, ExpertInput::Fp8K32(w.wire.buffer.ptr), routes,
                     self.stream, &mut || {})?; }
                 return self.run("add", &[("a", experts.output()), ("b", w.shared.buffer.ptr),
                     ("out", w.delta.buffer.ptr)], &[rows]);
@@ -5291,13 +5312,21 @@ impl<'a> GlmfEngine<'a> {
                 }
                 return Ok(());
             }
-            Experts::Spark { transport } => {
+            Experts::Spark { transport, decode_handoff } => {
                 // The compact reducer adds the shared expert plane to the rank partials.
                 let mut transport = transport.borrow_mut();
                 let exchange = transport.exchange()?;
-                let wave = self.spark_send(w, index, t, decode, exchange, None, shared)?;
-                let _range = crate::shared::probe::verify_timing::range(Some(self.library), || "exchange wait".into());
-                return self.spark_land(w, t, exchange, wave);
+                let mut shared = Some(shared);
+                for range in spark_handoff_chunks(decode, t, *decode_handoff)? {
+                    let run_shared = shared.take();
+                    let wave = self.spark_send_slice(w, index, range.start, range.len(), decode, exchange, None, || {
+                        if let Some(shared) = run_shared { shared()?; }
+                        Ok(())
+                    })?;
+                    let _range = crate::shared::probe::verify_timing::range(Some(self.library), || "exchange wait".into());
+                    self.spark_land_slice(w, range.start, range.len(), exchange, wave)?;
+                }
+                return Ok(());
             }
         }
         self.run("add", &[("a", w.routed_ptr()?), ("b", w.shared.buffer.ptr), ("out", w.delta.buffer.ptr)], &[rows])
@@ -5311,19 +5340,33 @@ impl<'a> GlmfEngine<'a> {
     fn spark_send(&self, w: &Workspace<'_>, index: usize, t: usize, decode: bool,
         exchange: &mut crate::shared::spark_waves::Waves<'_>, origins: Option<crate::shared::prefill_pipeline::ReplyOrigins>, shared: impl FnOnce() -> Result<()>)
         -> Result<crate::shared::spark_waves::WaveTicket> {
+        self.spark_send_slice(w, index, 0, t, decode, exchange, origins, shared)
+    }
+
+    fn spark_send_slice(&self, w: &Workspace<'_>, index: usize, first: usize, t: usize, decode: bool,
+        exchange: &mut crate::shared::spark_waves::Waves<'_>, origins: Option<crate::shared::prefill_pipeline::ReplyOrigins>, shared: impl FnOnce() -> Result<()>)
+        -> Result<crate::shared::spark_waves::WaveTicket> {
         let kind = if decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
         let (h, topk, bf16) = (self.cfg.hidden, self.cfg.topk, self.spark_bf16);
-        let layout = crate::shared::experts::staging::RouteStaging::new(t, topk, if bf16 { h * 2 } else { h + h / 32 })?;
+        let wire_row = if bf16 { h * 2 } else { h + h / 32 };
+        let layout = crate::shared::experts::staging::RouteStaging::new(t, topk, wire_row)?;
         ensure!(exchange.ranks() <= MAX_RANKS, "{} Spark ranks exceed the reduction planes", exchange.ranks());
         let audit = self.split_audit && !decode && t >= 256;
-        // SAFETY: ids, weights and wire rows hold this layer's `t` rows in
-        // stream order; the copies read them before later stream work.
         let combined_reply = origins.as_ref().map_or_else(|| crate::shared::spark_waves::single_reply_eligible(t, kind),
             crate::shared::prefill_pipeline::ReplyOrigins::combined_reply_eligible);
+        let route_offset = first.checked_mul(topk * 4).context("GLM Flash route slice offset overflow")?;
+        let route_bytes = t.checked_mul(topk * 4).context("GLM Flash route slice length overflow")?;
+        let wire_offset = first.checked_mul(wire_row).context("GLM Flash wire slice offset overflow")?;
+        let wire_bytes = t.checked_mul(wire_row).context("GLM Flash wire slice length overflow")?;
+        let ids = crate::shared::prefix::view(w.route_ids.buffer, route_offset, route_bytes)?;
+        let weights = crate::shared::prefix::view(w.route_weights.buffer, route_offset, route_bytes)?;
+        let wire = crate::shared::prefix::view(if bf16 { w.x.buffer } else { w.wire.buffer }, wire_offset, wire_bytes)?;
+        // SAFETY: ids, weights and wire rows hold this layer's `first..first + t` rows in
+        // stream order; the copies read them before later stream work.
         let ticket = unsafe {
-            exchange.send(t, exchange.compact_payload(t), layout, [w.route_ids.buffer, w.route_weights.buffer,
-                if bf16 { w.x.buffer } else { w.wire.buffer }], self.stream, combined_reply, Box::new(move |routes, wire| {
-                    let mut request = spark_request_bytes(h, topk, index, t, routes, wire, kind, bf16)?;
+            exchange.send(t, exchange.compact_payload(t), layout, [ids, weights, wire],
+                self.stream, combined_reply, Box::new(move |routes, wire| {
+                    let mut request = spark_request_bytes(h, topk, index, first, t, routes, wire, kind, bf16)?;
                     if let Some(origins) = origins { origins.apply(&mut request)?; }
                     if audit {
                         let counts = audit_route_counts(&request.routes);
@@ -5342,11 +5385,21 @@ impl<'a> GlmfEngine<'a> {
     /// planes and sums them with the shared expert into `delta`.
     fn spark_land(&self, w: &Workspace<'_>, t: usize, exchange: &mut crate::shared::spark_waves::Waves<'_>,
         wave: crate::shared::spark_waves::WaveTicket) -> Result<()> {
+        self.spark_land_slice(w, 0, t, exchange, wave)
+    }
+
+    fn spark_land_slice(&self, w: &Workspace<'_>, first: usize, t: usize, exchange: &mut crate::shared::spark_waves::Waves<'_>,
+        wave: crate::shared::spark_waves::WaveTicket) -> Result<()> {
         let slot = wave.slot();
         exchange.land(wave, self.stream)?;
-        // SAFETY: the shared-expert plane and `delta` are live [t, h] BF16
-        // buffers; the slot's planes are ordered after the wave by `land`.
-        unsafe { exchange.reduce(slot, w.shared.buffer.ptr.cast(), w.delta.buffer.ptr.cast(), t, self.stream) }
+        let row_bytes = self.cfg.hidden * 2;
+        let offset = first.checked_mul(row_bytes).context("GLM Flash output slice offset overflow")?;
+        let bytes = t.checked_mul(row_bytes).context("GLM Flash output slice length overflow")?;
+        let shared = crate::shared::prefix::view(w.shared.buffer, offset, bytes)?;
+        let delta = crate::shared::prefix::view(w.delta.buffer, offset, bytes)?;
+        // SAFETY: the shared-expert plane and `delta` are live `[first..first+t, h]` BF16
+        // slices; the slot's planes are ordered after the wave by `land`.
+        unsafe { exchange.reduce(slot, shared.ptr.cast(), delta.ptr.cast(), t, self.stream) }
     }
 
     /// Bytes of the widest prefill wave's pinned staging (routes and wire rows).
@@ -6623,6 +6676,30 @@ mod decode_extent_tests {
             ),
             aligned,
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn exlr8_spark_decode_chunks_at_64_rows_and_offsets_row_descriptors() -> Result<()> {
+        for rows in [1, 16, 63, 64, 65, 80, 127, 128] {
+            let decode = spark_handoff_chunks(true, rows, 64)?.collect::<Vec<_>>();
+            assert_eq!(decode.len(), rows.div_ceil(64));
+            assert!(decode.iter().all(|range| (1..=64).contains(&range.len())));
+            assert_eq!(decode.iter().cloned().flatten().collect::<Vec<_>>(), (0..rows).collect::<Vec<_>>());
+            let prefill = spark_handoff_chunks(false, rows, 64)?.collect::<Vec<_>>();
+            assert_eq!(prefill, [0..rows]);
+        }
+        assert!(spark_handoff_chunks(true, 0, 64).is_err());
+        assert!(spark_handoff_chunks(true, 16, 0).is_err());
+        let routes = vec![ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 0, gate_weight: 1.0 }; 64 * 8];
+        let wire = bytes::Bytes::from(vec![0u8; 64 * (4096 + 4096 / 32)]);
+        let request = spark_request_bytes(4096, 8, 5, 64, 64, routes, wire, ExpertV2SourceKind::Decode, false)?;
+        assert_eq!(request.rows.len(), 64);
+        assert_eq!(request.rows[0].row_id, 64);
+        assert_eq!(request.rows[0].token_position, 64);
+        assert_eq!(request.rows[0].route_offset, 0);
+        assert_eq!(request.rows[63].row_id, 127);
+        assert_eq!(request.rows[63].route_offset, 63 * 8);
         Ok(())
     }
 }

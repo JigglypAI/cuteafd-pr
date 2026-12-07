@@ -439,7 +439,7 @@ mod tests {
         let retained = [(1024, 163_779_584), (4096, 734_346_240)];
         let capacities: Vec<_> = retained.iter().map(|&(capacity, scratch)|
             serde_json::json!({"capacity": capacity, "scratch_bytes": scratch})).collect();
-        let manifest = serde_json::json!({"layouts": {"tp2": {"abi_version":6,"projection":"bf16","activation":"silu_bf16_product","swiglu_limit":0.0,"swiglu_alpha":1.0,"swiglu_beta":0.0,"weights":"fp8","capacities": capacities}}});
+        let manifest = serde_json::json!({"layouts": {"tp2": {"abi_version":7,"projection":"bf16","activation":"silu_bf16_product","swiglu_limit":0.0,"swiglu_alpha":1.0,"swiglu_beta":0.0,"weights":"fp8","capacities": capacities}}});
         for (rows, abi_scratch) in retained {
             let scratch = fp8moe_scratch_bytes(&manifest, "tp2", rows as u64)?
                 .context("planner retained-form scratch inventory")?;

@@ -413,8 +413,8 @@ int cuteafd_v41_markov_destroy(void *head) { free(head); return 0; }
 
 /* Static native expert ABI: CPU slot-ownership tests allocate real fake-device
  * buffers but never launch expert math. Each loaded module caches these words. */
-static uint32_t fp8_words[18];
-static uint64_t fp8_scratch[6];
+static uint32_t fp8_words[20];
+static uint64_t fp8_scratch[8];
 static int fp8_segments;
 void fixture_configure_fp8_segments(void) { fp8_segments = 1; }
 void fixture_configure_fp8(const uint32_t *words, const uint64_t *scratch) {
@@ -422,7 +422,7 @@ void fixture_configure_fp8(const uint32_t *words, const uint64_t *scratch) {
     memcpy(fp8_scratch, scratch, sizeof(fp8_scratch));
 }
 int cuteafd_fp8moe_info(uint32_t *words, uint32_t count) {
-    if (count != 18) return 1;
+    if (count != 20) return 1;
     memcpy(words, fp8_words, sizeof(fp8_words)); return 0;
 }
 int cuteafd_fp8moe_scratch_bytes(uint32_t capacity, uint64_t *bytes) {

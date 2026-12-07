@@ -619,9 +619,9 @@ impl ExpertGeometry {
 pub const NATIVE_EXPERT_HIDDEN_SIZES: [u32; 12] = [1536, 2048, 2304, 2560, 3072, 3584, 4096, 4608, 5120, 6144, 7168, 8192];
 
 /// Every EXL3 package's capacity ladder (native/cmake/shared/exl3.cmake):
-/// decode and verify (1/16/80), tails (256/1024), and the prefill wave units
+/// decode and verify (1/16/80/128), tails (256/1024), and the prefill wave units
 /// (2048/2752/4096: an 8192-row reserve split into 4/3/2 waves, #762).
-pub const EXL3_CAPACITIES: [u32; 8] = [1, 16, 80, 256, 1024, 2048, 2752, 4096];
+pub const EXL3_CAPACITIES: [u32; 9] = [1, 16, 80, 128, 256, 1024, 2048, 2752, 4096];
 
 /// Capacity selects the compiled reduction geometry, never the live row count.
 /// GLM Flash and Kimi use K64 at m1/m80; m16 uses K128 and causes drift.
@@ -856,12 +856,14 @@ mod tests {
             assert_eq!(policy.capacities(rows).unwrap(), [1, 80]);
             assert_eq!(Exl3RowPolicy::Nearest.capacities(rows).unwrap(), [1, 16, 80]);
         }
-        assert_eq!(policy.capacities(4096).unwrap(), [1, 80, 256, 1024, 2048, 2752, 4096]);
+        assert_eq!(policy.capacities(128).unwrap(), [1, 80, 128]);
+        assert_eq!(Exl3RowPolicy::Nearest.capacities(128).unwrap(), [1, 16, 80, 128]);
+        assert_eq!(policy.capacities(4096).unwrap(), [1, 80, 128, 256, 1024, 2048, 2752, 4096]);
         assert_eq!(Exl3RowPolicy::Nearest.capacities(4096).unwrap(), EXL3_CAPACITIES);
-        assert_eq!(policy.capacities(2048).unwrap(), [1, 80, 256, 1024, 2048]);
-        assert_eq!(policy.capacities(2049).unwrap(), [1, 80, 256, 1024, 2048, 2752]);
+        assert_eq!(policy.capacities(2048).unwrap(), [1, 80, 128, 256, 1024, 2048]);
+        assert_eq!(policy.capacities(2049).unwrap(), [1, 80, 128, 256, 1024, 2048, 2752]);
         assert_eq!(Exl3RowPolicy::for_geometry(ExpertGeometry::KIMI_K3), policy);
-        let old = [1, 16, 80, 256, 1024, 2048, 2752, 4096];
+        let old = [1, 16, 80, 128, 256, 1024, 2048, 2752, 4096];
         let new = policy.capacities(4096).unwrap();
         for rows in 1..=4096 {
             let required = policy.required_capacity(rows);

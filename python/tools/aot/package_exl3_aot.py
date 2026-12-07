@@ -460,7 +460,7 @@ def coordinator_ws_cell(geometry: str, role: str, width: int, capacity: int) -> 
     """Measured coordinator warp-specialized options for one export cell."""
     if role != 'coordinator':
         return None
-    if capacity <= 80 or (geometry, width, capacity) in COOPERATIVE_PREFILL_CELLS:
+    if capacity <= 128 or (geometry, width, capacity) in COOPERATIVE_PREFILL_CELLS:
         return None
     measured = COORDINATOR_WS_CELLS.get((geometry, width, capacity))
     # Kimi RTX is owned by its separately measured kernel integration.
@@ -551,7 +551,7 @@ SPARK_WS_CELLS = {
 
 
 def spark_ws_cell(geometry: str, role: str, width: int, capacity: int) -> dict | None:
-    if role != 'spark' or capacity <= 80:
+    if role != 'spark' or capacity <= 128:
         return None
     return SPARK_WS_CELLS.get((geometry, width, capacity), SPARK_WS_CELLS.get((geometry, width)))
 
@@ -571,7 +571,7 @@ def warp_specialized(geometry: str, role: str, width: int, capacity: int) -> boo
         return False
     if geometry == 'kimik3' and role == 'coordinator':
         return coordinator_ws_cell(geometry, role, width, capacity) is not None
-    return role in ('coordinator', 'spark') and capacity > 80
+    return role in ('coordinator', 'spark') and capacity > 128
 
 
 # Measured compact warp-specialized cells on GB10 (SM121), keyed by
@@ -623,7 +623,7 @@ COMPACT_WS_CELLS = {
 }
 def compact_warp_specialized(geometry: str, role: str, width: int, capacity: int) -> bool:
     """Compact two-tier prefill shares the ordinary WS execution class."""
-    return role == 'spark' and capacity > 80
+    return role == 'spark' and capacity > 128
 
 
 def compact_ws_export(geometry: str, role: str, width: int, capacity: int,
@@ -842,7 +842,7 @@ SPARK_DECODE_CELLS = {
 def spark_decode_cell(geometry: str, role: str, profile: str, capacity: int,
                       bits: list[int]) -> dict | None:
     """Measured default decode recipe of a Spark TP6 cell; None keeps the control."""
-    if role != 'spark' or capacity not in (1, 80):
+    if role != 'spark' or capacity not in (1, 80, 128):
         return None
     return SPARK_DECODE_CELLS.get((geometry, profile, tuple(bits)))
 
@@ -1374,7 +1374,7 @@ def build(args: argparse.Namespace) -> None:
         files = {str(p.relative_to(stage)): {'bytes': p.stat().st_size, 'sha256': digest(p)}
                  for p in sorted(stage.rglob('*')) if p.is_file()}
         manifest = {'schema': 'cuteafd.exl3-package.v1', 'role': args.role,
-                    'decode_capacities': [n for n in capacities if n <= 80],
+                    'decode_capacities': [n for n in capacities if n <= 128],
                     'sparkinfer_revision': pinned_sparkinfer.REVISION,
                     'compute': list(expected_compute), 'sms': 48 if expected_compute == (12, 1) else 188,
                     'variants': variants, 'files': files,
@@ -1424,7 +1424,7 @@ def main() -> None:
                              'tp3-width768=16:64,256,64,256; default is the B12x per-capacity policy')
     create.add_argument('--loopback', action='store_true',
                         help='Build Spark-role layouts for the SM120 coordinator GPU (loopback worker tests)')
-    create.add_argument('--capacities', default='1,16,80,256,1024,2048,2752,4096')
+    create.add_argument('--capacities', default='1,16,80,128,256,1024,2048,2752,4096')
     create.add_argument('--bits', type=int, nargs='+', default=[3, 4])
     create.add_argument('--codebook', choices=('mcg', 'mul1'), default='mcg',
                         help='EXL3 routed-expert codebook (default: mcg)')

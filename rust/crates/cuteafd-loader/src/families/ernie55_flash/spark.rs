@@ -65,8 +65,8 @@ mod tests {
                 // Independently summed from the SM121 census: each owner keeps
                 // shared maxima, private capacity state and LUTs, then live BF16 input and routes.
                 let arenas = match ranks {
-                    1 => Some((23_371_436, 733_426_228)), // ordinary 2048
-                    3 => Some((17_227_436, 418_853_428)), // compact 768
+                    1 => Some((23_371_436, 735_397_180)), // ordinary 2048
+                    3 => Some((17_227_436, 420_824_380)), // compact 768
                     _ => None,
                 };
                 if let Some((decode, prefill)) = arenas {

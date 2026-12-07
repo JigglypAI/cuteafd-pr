@@ -114,11 +114,12 @@ fn exl3_worker_capacity_bounds() -> Result<()> {
     assert_eq!(Exl3Worker::capacities(1)?, vec![1]);
     assert_eq!(Exl3Worker::capacities(16)?, vec![1, 16, 80]);
     assert_eq!(Exl3Worker::capacities(40)?, vec![1, 16, 80]);
+    assert_eq!(Exl3Worker::capacities(128)?, vec![1, 16, 80, 128]);
     assert_eq!(
         Exl3Worker::capacities(4096)?,
-        vec![1, 16, 80, 256, 1024, 2048, 2752, 4096]
+        vec![1, 16, 80, 128, 256, 1024, 2048, 2752, 4096]
     );
-    assert_eq!(Exl3Worker::capacities(2752)?, vec![1, 16, 80, 256, 1024, 2048, 2752]);
+    assert_eq!(Exl3Worker::capacities(2752)?, vec![1, 16, 80, 128, 256, 1024, 2048, 2752]);
     assert!(Exl3Worker::capacities(0).is_err());
     assert!(Exl3Worker::capacities(4097).is_err());
     Ok(())

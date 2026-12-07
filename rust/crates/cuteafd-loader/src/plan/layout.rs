@@ -511,13 +511,13 @@ pub fn spark_slot_bytes(family: &str, unit_rows: u64) -> u64 {
         "glm5_flash" => 569 * MIB,
         "deepseek_v41" | "deepseek_v4" => 208 * MIB,
         "kimi_k3" => crate::families::kimi_k3::SPARK_SLOT_BYTES,
-        // Qwen K4.5 TP1: eight retained capacity manifests plus wire/routes,
-        // 674,287,636 bytes; every TP2/3/4 rank is smaller (see census test).
+        // Qwen K4.5 TP1: nine retained capacity manifests plus wire/routes,
+        // 674,947,868 bytes; every TP2/3/4 rank is smaller (see census test).
         "qwen4" => 644 * MIB,
-        // Step-5 EXL3 K4/K6 SM121/48, widest slice (TP2 width 768): eight
-        // retained capacity manifests plus 4096 rows of K32 wire/routes.
-        // All TP3..6 and compact companions are smaller (see census test).
-        "step5" => 585_378_624,
+        // Step-5 EXL3 K4/K6 SM121/48, widest slice (TP2 width 768): nine
+        // retained capacity manifests (including cooperative m128) plus 4096
+        // rows of K32 wire/routes. All TP3..6 and compact companions are smaller.
+        "step5" => 589_577_800,
         _ => 0,
     };
     at_4096.saturating_mul(unit_rows.max(4096)).div_ceil(4096)
@@ -574,15 +574,18 @@ pub(crate) fn spark_executions(input: &super::PlanInput, family: &str, options: 
 pub fn planned_spark_executions(family: &str, backend: super::spark_executions::SparkBackend,
     decode_rows: Option<u32>, options: &LayoutOptions) -> anyhow::Result<cuteafd_core::SparkExecutions> {
     let unit = options.prefill_unit_rows.unwrap_or(options.spark_capacity_rows);
-    let decode_rows = decode_rows.or_else(|| {
-        (options.decode_rows != super::decode_rows::DEFAULT_DECODE_ROWS).then_some(options.decode_rows)
-    });
+    let decode_rows = decode_rows
+        .or_else(|| {
+            (options.decode_rows != super::decode_rows::DEFAULT_DECODE_ROWS).then_some(options.decode_rows)
+        })
+        .or_else(|| super::spark_executions::descriptor(family).ok().and_then(|f| f.spark_decode().map(|d| d.rows)));
     if backend == super::spark_executions::SparkBackend::Pmul1xF16K1p5 {
         anyhow::ensure!(family == "kimi_k3", "PMUL1x Spark execution requires Kimi");
         anyhow::ensure!(options.decode_lanes == 1, "Kimi PMUL1x Spark execution requires one decode lane");
         return crate::families::kimi_k3::spark::pmul_executions(options.prefill_waves, unit,
             u64::from(decode_rows.unwrap_or(options.decode_rows)));
     }
+    let decode_rows = decode_rows.map(|rows| backend.decode_handoff_rows(rows));
     super::spark_executions::admit_family_lanes(family, &backend.exports(), decode_rows, unit, options.prefill_waves,
         options.decode_lanes)
 }
@@ -642,7 +645,7 @@ mod selected_spark_io_tests {
         }).collect::<Vec<_>>();
         let retained = crate::serving_capacity::exl3_workspace_bytes(&manifests, true, Exl3Epilogue::Sum).unwrap();
         let wire_routes = 4096 * (2560 + 2560 / 32 + 8 * 10);
-        assert_eq!(retained + wire_routes, 674_287_636);
+        assert_eq!(retained + wire_routes, 674_947_868);
         for rows in [64, 2048, 2752, 4096] {
             assert!(spark_slot_bytes("qwen4", rows) >= retained + wire_routes);
         }
@@ -651,8 +654,8 @@ mod selected_spark_io_tests {
     #[test]
     fn step5_exl3_slot_matches_sm121_retained_capacity_census() {
         use serde_json::json;
-        // exl3-step5-k46/tp2-rank0, SM121/48, fork 8501694d (2026-11-01).
-        let arenas = [("rotation_gate", 268_435_456), ("rotation_up", 5_242_880),
+        // exl3-step5-k46/tp2-rank0, SM121/48 (m128 cooperative rotation_up=8,388,608).
+        let arenas = [("rotation_gate", 268_435_456), ("rotation_up", 8_388_608),
             ("fc1", 100_663_296), ("activated", 50_331_648), ("output", 33_554_432),
             ("packed_route_indices", 219_776), ("block_expert_ids", 3_436),
             ("packed_route_count", 16), ("expert_offsets", 1_412), ("expert_counts", 1_408),
@@ -668,12 +671,31 @@ mod selected_spark_io_tests {
             json!({"capacity": rows, "hidden": 4096, "trellis_lut": {"bytes": 4096}, "buffers": buffers})
         }).collect::<Vec<_>>();
         let retained = crate::serving_capacity::exl3_workspace_bytes(&manifests, true, Exl3Epilogue::Sum).unwrap();
-        assert_eq!(retained, 567_814_976);
+        assert_eq!(retained, 572_014_152);
         let slot = retained + 4096 * (4096 + 4096 / 32 + 8 * 8);
-        assert_eq!(slot, 585_378_624);
+        assert_eq!(slot, 589_577_800);
         for rows in [64, 2048, 2752, 4096] {
             assert_eq!(spark_slot_bytes("step5", rows), slot);
         }
+    }
+
+    #[test]
+    fn planned_spark_executions_bounds_glm5_flash_exlr8_decode_to_64_rows() {
+        use crate::plan::spark_executions::SparkBackend;
+        let options = LayoutOptions { decode_rows: 128, ..Default::default() };
+        let exlr8 = planned_spark_executions("glm5_flash", SparkBackend::Exlr8, None, &options).unwrap();
+        assert_eq!(exlr8.decode, [cuteafd_core::DecodeExecution { capacity: 64, compiled_capacity: 64 }]);
+        let explicit = planned_spark_executions("glm5_flash", SparkBackend::Exlr8, Some(128), &options).unwrap();
+        assert_eq!(explicit.decode, [cuteafd_core::DecodeExecution { capacity: 64, compiled_capacity: 64 }]);
+        let fp8 = planned_spark_executions("glm5_flash", SparkBackend::Fp8, None, &options).unwrap();
+        assert_eq!(fp8.decode, [cuteafd_core::DecodeExecution { capacity: 128, compiled_capacity: 128 }]);
+        let exl3 = planned_spark_executions(
+            "glm5_flash",
+            SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::GlmFlashK64),
+            None,
+            &options,
+        ).unwrap();
+        assert_eq!(exl3.decode, [cuteafd_core::DecodeExecution { capacity: 128, compiled_capacity: 128 }]);
     }
 
     #[test]
@@ -685,7 +707,7 @@ mod selected_spark_io_tests {
             ("packed_route_count", 16), ("expert_offsets", 3_588), ("expert_counts", 3_584),
             ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)];
         let capacities = cuteafd_core::Exl3RowPolicy::GlmFlashK64.capacities(4096).unwrap();
-        assert_eq!(capacities, [1, 80, 256, 1024, 2048, 2752, 4096]);
+        assert_eq!(capacities, [1, 80, 128, 256, 1024, 2048, 2752, 4096]);
         let manifests = capacities.into_iter().map(|rows| {
             let mut buffers = serde_json::Map::new();
             for (name, bytes) in arenas {
@@ -698,7 +720,7 @@ mod selected_spark_io_tests {
         }).collect::<Vec<_>>();
         let retained = crate::serving_capacity::exl3_workspace_bytes(&manifests, true, Exl3Epilogue::Sum).unwrap();
         let slot = retained + 4096 * (3584 + 3584 / 32 + 8 * 16);
-        assert_eq!(slot, 844_696_852);
+        assert_eq!(slot, 845_619_228);
         for (unit, waves) in [(4096, 1), (4096, 2), (2752, 3), (2048, 4)] {
             assert_eq!(spark_slot_bytes("kimi_k3", unit), slot);
             let reserve = crate::families::kimi_k3::spark_reserve_bytes(waves, unit).unwrap();

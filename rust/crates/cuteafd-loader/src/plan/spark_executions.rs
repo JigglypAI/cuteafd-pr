@@ -49,7 +49,7 @@ pub enum SparkBackend {
     Pmul1xF16K1p5,
 }
 
-const FP8_EXPORTS: [u32; 6] = [1, 16, 80, 256, 1024, 4096];
+const FP8_EXPORTS: [u32; 7] = [1, 16, 80, 128, 256, 1024, 4096];
 /// Native mains are the serving AOT rows; m1/m80 are retained beside them.
 const NATIVE_EXPORTS: [u32; 5] = [1, 80, 256, 1024, 4096];
 
@@ -85,7 +85,7 @@ impl SparkBackend {
     /// full live-row extent and dispatches consecutive slices to this owner.
     pub fn decode_handoff_rows(self, coordinator_rows: u32) -> u32 {
         match self {
-            Self::Pmul1xF16K1p5 => coordinator_rows.min(cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32),
+            Self::Exlr8 | Self::Pmul1xF16K1p5 => coordinator_rows.min(cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS as u32),
             _ => coordinator_rows,
         }
     }
@@ -170,9 +170,14 @@ mod tests {
         let kimi = cuteafd_core::ExpertGeometry::KIMI_K3;
         let backend = SparkBackend::for_formats(kimi, Some(Exlr8Codec::Pmul1xF16K1p5), false, true);
         assert_eq!(backend, SparkBackend::Pmul1xF16K1p5);
+        let glmf_exlr8 = SparkBackend::for_formats(
+            cuteafd_core::ExpertGeometry::GLM5_FLASH, Some(Exlr8Codec::E4m3V2), false, true);
+        assert_eq!(glmf_exlr8, SparkBackend::Exlr8);
         for rows in [1, 63, 64, 65, 127, 128] {
             assert_eq!(backend.decode_handoff_rows(rows), rows.min(64));
+            assert_eq!(glmf_exlr8.decode_handoff_rows(rows), rows.min(64));
             assert_eq!(SparkBackend::for_formats(kimi, None, false, true).decode_handoff_rows(rows), rows);
+            assert_eq!(SparkBackend::Fp8.decode_handoff_rows(rows), rows);
         }
     }
 
@@ -220,9 +225,10 @@ mod tests {
         let glm = &crate::plan::families::glm::GLM5;
         let k64 = SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::GlmFlashK64);
         for (backend, rows, compiled) in [(SparkBackend::Fp8, 64, 80), (SparkBackend::Native, 64, 80),
-            (SparkBackend::Exlr8, 64, 64), (k64, 16, 80), (k64, 80, 80),
+            (SparkBackend::Exlr8, 64, 64), (k64, 16, 80), (k64, 80, 80), (k64, 128, 128),
             (SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest), 16, 16),
-            (SparkBackend::Fp8, 128, 256), (SparkBackend::Native, 128, 256)] {
+            (SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::Nearest), 128, 128),
+            (SparkBackend::Fp8, 128, 128), (SparkBackend::Native, 128, 256)] {
             let plan = admit(glm, &backend.exports(), Some(rows), PrefillUnits::ladder(2752, 3), 1).unwrap();
             assert_eq!(plan.decode, [DecodeExecution { capacity: rows, compiled_capacity: compiled }], "{backend:?}");
         }

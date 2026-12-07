@@ -471,3 +471,26 @@ def test_ernie_spark_profiles_return_native_fp32():
     for _, width, _, _, dtype, _ in ordinary + compact:
         assert dtype == 'fp32'
         assert tool.segment_export_options('ernie55f', 'spark', width, codebook='mul1') is None
+
+
+def test_exl3_m128_cooperative_decode_contract_across_sm120_and_sm121():
+    tool = load_tool()
+    cmake = (REPO / "native/cmake/shared/exl3.cmake").read_text()
+    assert '1;16;80;128;256;1024;2048;2752;4096' in cmake
+    exporter_src = (REPO / "python/tools/aot/export_b12x_exl3_aot.py").read_text()
+    assert '"decode_capacity": capacity <= 128' in exporter_src
+    for geometry in tool.GEOMETRIES:
+        caps = tool.package_capacities(geometry, '1,16,80,128,256,1024,2048,2752,4096')
+        assert 128 in caps, f'{geometry} missing m128'
+        for role in ('coordinator', 'spark'):
+            for profile, width, *_ in tool.profiles_for_role(role, geometry):
+                assert not tool.warp_specialized(geometry, role, width, 128), (geometry, role, profile)
+                assert tool.coordinator_ws_cell(geometry, role, width, 128) is None
+                assert tool.spark_ws_cell(geometry, role, width, 128) is None
+                assert tool.route_block(geometry, 128, role) == 8
+                assert not tool.token_major_rotation(geometry, 128, role)
+                if role == 'spark':
+                    assert not tool.compact_warp_specialized(geometry, role, width, 128)
+    for (geometry, profile, bits), expected in tool.SPARK_DECODE_CELLS.items():
+        assert tool.spark_decode_cell(geometry, 'spark', profile, 128, list(bits)) == expected
+        assert tool.spark_decode_cell(geometry, 'spark', profile, 256, list(bits)) is None

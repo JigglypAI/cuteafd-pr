@@ -2834,9 +2834,10 @@ impl Opened {
             let ingress = if self.checkpoint.spark_input_is_bf16() { cuteafd_core::SparkIngress::Bf16 }
                 else { cuteafd_core::SparkIngress::Fp8K32 };
             let catalog = self.experts.as_ref().context("GLM Flash Spark admission requires routed expert headers")?;
+            let backend = cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
+            let decode_handoff = backend.decode_handoff_rows(u32::try_from(args.resolved_decode_rows())?);
             let executions = cuteafd_loader::plan::spark_executions::admit_family("glm5_flash",
-                &cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?.exports(),
-                Some(u32::try_from(args.resolved_decode_rows())?), args.prefill_rows as u64, args.prefill_waves as u64)?;
+                &backend.exports(), Some(decode_handoff), args.prefill_rows as u64, args.prefill_waves as u64)?;
             let model = cuteafd_transport::worker_selection::ModelAdmission::new(
                 vec![cuteafd_core::SparkEndpoint { ring_depth: None, capacity, ingress, partial_reply_bytes: None }],
                 crate::shared::placement::spark_rings(64 << 20)?, executions)?;
@@ -3393,7 +3394,14 @@ impl Opened {
         let started = Instant::now();
         transport.warm_experts(&shape, selected[0], self.cfg.experts, cuteafd_transport::ExpertV2SourceKind::Prefill)?;
         tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "Spark expert transport warm");
-        Ok(Some(engine::Experts::Spark { transport: std::cell::RefCell::new(transport) }))
+        let decode_handoff = match &self.experts {
+            Some(catalog) => usize::try_from(
+                cuteafd_loader::plan::spark_executions::SparkBackend::for_catalog(catalog)?
+                    .decode_handoff_rows(u32::try_from(args.resolved_decode_rows())?),
+            )?,
+            None => args.resolved_decode_rows(),
+        };
+        Ok(Some(engine::Experts::Spark { transport: std::cell::RefCell::new(transport), decode_handoff }))
     }
 }
 

@@ -389,7 +389,7 @@ impl SparkExecutions {
 mod tests {
     use super::*;
 
-    const LADDER: [u32; 8] = crate::EXL3_CAPACITIES;
+    const LADDER: [u32; 9] = crate::EXL3_CAPACITIES;
 
     #[test]
     fn segmented_allocation_uses_live_sum_and_keeps_decode_unchanged() {

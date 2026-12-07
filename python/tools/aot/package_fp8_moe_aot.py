@@ -24,15 +24,15 @@ capacity, and a verified ``manifest.json``:
 Library ABI (``native/shared/include/cuteafd_fp8_moe.h``)::
 
     int32_t cuteafd_fp8moe_info(uint32_t* words, uint32_t count);
-        words: [0] bytes [version=6, storage, activation, projection]. Storage:
+        words: [0] bytes [version=7, storage, activation, projection]. Storage:
         1 FP8 block128, 2 MXFP4, 4 NVFP4 W4A4, 5 BF16 (no scales).
         Activation: 1 pre-SiLU clamp/BF16 intermediate, 2 post-SiLU clamp/FP32
         product. Projection: 1 BF16 gate/up and down. All bytes are mandatory.
         [1] hidden, [2] slice, [3] experts, [4] top-k,
         [5] intermediate, [6] tp, [7] input dtype (7 = FP8 K32 wire rows, 1 = BF16 rows,
         8 = pre-quantized NVFP4 rows: E2M1 [H/2], E4M3 [H/16], F32 amax, 12 zero bytes),
-        [8] SwiGLU limit (FP32 bits, 0 = none), [9] capacities n, [10..16) capacities
-        [16] alpha (FP32 bits), [17] beta (FP32 bits); neutral 1/0 for SiLU.
+        [8] SwiGLU limit (FP32 bits, 0 = none), [9] capacities n, [10..18) capacities
+        [18] alpha (FP32 bits), [19] beta (FP32 bits); neutral 1/0 for SiLU.
     int32_t cuteafd_fp8moe_scratch_bytes(uint32_t capacity, uint64_t* bytes);
     int32_t cuteafd_fp8moe_create(void** context);           // loads every program on the current device
     int32_t cuteafd_fp8moe_launch(void* context, uint32_t capacity, void* const* pointers,
@@ -74,7 +74,7 @@ os.environ.setdefault("B12X_COMPILE_MEMORY_CACHE", "0")
 
 SCHEMA = "cuteafd.fp8moe-package.v1"
 ROLE_LAYOUTS = {"coordinator": ("tp1", "tp2")}
-ABI_VERSION = 6
+ABI_VERSION = 7
 STORAGE = {"fp8": 1, "mxfp4": 2, "nvfp4a4": 4, "bf16": 5, "mxfp8": 6, "nvfp4dyn": 7}
 REPLY_LAYOUT_STORAGES = (1, 2, 4, 5, 6)
 ACTIVATION = {"silu_bf16_product": 1, "silu_post_clamp_fp32_product": 2, "swigluoai": 3, "situ": 4}
@@ -105,7 +105,8 @@ def input_kind(role: str, weights: str, requested: str | None = None) -> str:
 
 LIBRARY = "libcuteafd_fp8moe.so"
 POINTERS = 11
-INFO_WORDS = 18
+MAX_CAPACITIES = 8
+INFO_WORDS = 10 + MAX_CAPACITIES + 2
 # Large-row program forms, in cuteafd_fp8moe_set_options order.
 FORMS = ("auto", "w8a16", "w8a8")
 SEGMENT_MAX_ROWS = 2 * 4096  # two merged units (cuteafd_core::spark_executions::SEGMENT_MAX_ROWS)
@@ -587,10 +588,10 @@ def info_words(g, capacities: list[int], wire: bool, nvfp4_input: bool = False) 
     words = [contract, g.hidden, g.slice, g.experts, g.top_k, g.intermediate, g.tp,
              8 if nvfp4_input else 7 if wire else 1, limit,
              len(capacities), *capacities]
-    if len(words) > 16:
-        raise ValueError("at most 6 capacities per package")
+    if len(words) > 10 + MAX_CAPACITIES:
+        raise ValueError(f"at most {MAX_CAPACITIES} capacities per package")
     params = [struct.unpack("<I", struct.pack("<f", value))[0] for value in (alpha, beta)]
-    return words + [0] * (16 - len(words)) + params
+    return words + [0] * (10 + MAX_CAPACITIES - len(words)) + params
 
 
 def build(args: argparse.Namespace) -> None:
@@ -837,7 +838,7 @@ def main() -> None:
                         "tp1 for coordinator)")
     create.add_argument("--all-spark-counts", action="store_true",
                         help="build TP1..6 with at least one H128 block per rank, including unequal exact slices")
-    create.add_argument("--capacities", default="1,16,80,256,1024,4096")
+    create.add_argument("--capacities", default="1,16,80,128,256,1024,4096")
     create.add_argument("--exact-slices", action="store_true",
                         help="also build tp<n>-w<width> layouts: ranks own whole 128-row blocks, each stored at its "
                         "own width (no zero padding; the worker prefers them when every width is present)")

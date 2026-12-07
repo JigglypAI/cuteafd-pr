@@ -38,9 +38,9 @@ def fp8_capacities(root=ROOT):
     if len(declarations) != 1:
         raise ValueError("expected one literal CUTEAFD_FP8_MOE_CAPACITIES recipe")
     capacities = [int(value) for value in declarations[0].split(",")]
-    if (not 1 <= len(capacities) <= 6 or capacities != sorted(set(capacities))
+    if (not 1 <= len(capacities) <= 8 or capacities != sorted(set(capacities))
             or any(value <= 0 or value > 0x7fffffff for value in capacities)):
-        raise ValueError("native FP8 recipe requires 1..6 increasing positive int32 capacities")
+        raise ValueError("native FP8 recipe requires 1..8 increasing positive int32 capacities")
     return declarations[0]
 
 

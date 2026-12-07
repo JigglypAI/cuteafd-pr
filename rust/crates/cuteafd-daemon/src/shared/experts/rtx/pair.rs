@@ -364,7 +364,7 @@ impl<'a> Whole<'a> {
         // SAFETY: startup operands are initialized and exclusively owned on this serialized stream.
         unsafe {
             backend.prime(input, routes, stream)?;
-            for capacity in [1, 16, 80, 256, 1024, 4096] {
+            for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
                 if capacity <= rows || capacity == 4096 {
                     backend.enqueue(self.layers[0], capacity.min(rows), input, routes, stream, &mut || {})?;
                 }
@@ -744,7 +744,7 @@ impl<'a> Pair<'a> {
             // SAFETY: caller owns initialized startup buffers; no peer waits exist.
             unsafe {
                 backend.prime(input, routes, stream)?;
-                for capacity in [1, 16, 80, 256, 1024, 4096] {
+                for capacity in [1, 16, 80, 128, 256, 1024, 4096] {
                     if capacity <= rows || capacity == 4096 {
                         backend.enqueue(
                             self.layers[0],

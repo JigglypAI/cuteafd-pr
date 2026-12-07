@@ -785,13 +785,15 @@ def test_inkling2_dispatch_package_codes_cmake_and_placement_scopes_agree(monkey
             packager.activation_params(activation, weights, None, None, 0.0)
     g = types.SimpleNamespace(kind="mxfp8", weights="mxfp8", activation="situ", projection="bf16", swiglu_limit=0.0,
                               hidden=4608, slice=1152, experts=384, top_k=8, intermediate=2304, tp=2)
-    words = packager.info_words(g, [1, 16, 80, 256, 1024, 4096], True)
+    words = packager.info_words(g, [1, 16, 80, 128, 256, 1024, 4096], True)
     assert words[0] == packager.ABI_VERSION | 6 << 8 | 4 << 16 | 1 << 24
     assert words[1:8] == [4608, 1152, 384, 8, 2304, 2, 7] and len(words) == packager.INFO_WORDS
+    assert words[9:18] == [7, 1, 16, 80, 128, 256, 1024, 4096, 0]
     g = types.SimpleNamespace(kind="nvfp4dyn", weights="nvfp4", activation="situ", projection="bf16", swiglu_limit=0.0,
                               hidden=4608, slice=2304, experts=384, top_k=8, intermediate=2304, tp=1)
-    words = packager.info_words(g, [1, 16, 80, 256, 1024, 4096], False)
+    words = packager.info_words(g, [1, 16, 80, 128, 256, 1024, 4096], False)
     assert words[0] == packager.ABI_VERSION | 7 << 8 | 4 << 16 | 1 << 24 and words[7] == 1
+    assert words[9:18] == [7, 1, 16, 80, 128, 256, 1024, 4096, 0]
 
     from test_wip_scope_exports import aot, cmake_flags
     _, scopes = aot.config_scopes(dict(FAMILY="inkling2", MODEL_ID="fixture/Inkling-2-Small-MXFP8", SPARK_COUNT="4"))

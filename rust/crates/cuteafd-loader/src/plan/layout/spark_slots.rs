@@ -9,7 +9,7 @@ use crate::serving_capacity::Exl3Epilogue;
 /// shipped FP8-family package's scratch at each export capacity. A typed owner
 /// is charged its compiled export's maximum over the family/format packages.
 /// MiMo/Step rows include their BF16-input siblings.
-const CENSUS_CAPACITIES: [u32; 8] = cuteafd_core::EXL3_CAPACITIES;
+const CENSUS_CAPACITIES: [u32; 9] = cuteafd_core::EXL3_CAPACITIES;
 
 fn group_scratch(family: &str, format: ExpertFormat, width: u32, compiled: u32) -> anyhow::Result<u64> {
     use std::sync::OnceLock;
@@ -263,19 +263,22 @@ pub(crate) fn nvfp4_owner_bytes_for(family: &str, geometry: cuteafd_core::Expert
 /// EXL3 owner bytes. Prefill-scale exports charge the calibrated retained
 /// arena maxima plus private capacity state (#762 census totals, which include
 /// 4096 rows of K32 wire/routes; those rows are re-charged as the owner's I/O
-/// at its own capacity). Decode exports (m80 and below) charge the m1/m16/m80
-/// retained set (installed SM121 exports, 2026-10-24: largest GLM tp1
-/// 50,445,548 B). Packed routes stage per queued unit.
+/// at its own capacity). Decode exports charge the retained decode set
+/// (m1/m16/m80 <= 51 MiB; m1/m16/m80/m128 <= 76 MiB). Packed routes stage per
+/// queued unit.
 pub(crate) fn exl3_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeometry, extent: cuteafd_core::OwnerExtent,
     segment_width: Option<u32>) -> anyhow::Result<cuteafd_core::OwnerBytes> {
     const DECODE_SET: u64 = 51 * (1 << 20);
+    const DECODE_SET_128: u64 = 76 * (1 << 20);
     let hidden = u64::from(geometry.hidden);
     let topk = u64::from(geometry.topk);
     let row = hidden + hidden / 32 + 8 * topk;
-    let scratch = if extent.compiled <= 80 { DECODE_SET } else {
+    let scratch = if extent.compiled <= 80 { DECODE_SET }
+        else if extent.compiled <= 128 { DECODE_SET_128 }
+        else {
         let total = match family {
-            "glm5_flash" => 607 * (1 << 20),
-            "deepseek_v4" | "deepseek_v41" => 810 * (1 << 20),
+            "glm5_flash" => 611 * (1 << 20),
+            "deepseek_v4" | "deepseek_v41" => 815 * (1 << 20),
             "kimi_k3" => crate::families::kimi_k3::SPARK_SLOT_BYTES,
             other => spark_slot_bytes(other, 4096),
         };
@@ -635,13 +638,13 @@ mod tests {
     fn recorded_exl3_widths_keep_aliases_and_private_capacity_owners_exact() -> anyhow::Result<()> {
         let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!("spark_slot_census.json"))?;
         let geometry = cuteafd_core::ExpertGeometry::INKLING2;
-        for (width, expected) in [(256, 516_083_772), (384, 541_249_596), (512, 566_415_420),
-            (640, 591_581_244), (768, 616_747_068), (1152, 692_244_540), (2304, 918_736_956)] {
+        for (width, expected) in [(256, 520_807_236), (384, 545_973_060), (512, 571_138_884),
+            (640, 596_304_708), (768, 621_470_532), (1152, 696_968_004), (2304, 923_460_420)] {
             let owner = recorded_exl3_owner_bytes(&rows, "inkling2", geometry, width, false, extent(4096,4096))?;
             assert_eq!(owner.scratch, expected);
             assert_eq!(owner.io, 4096*(4608+144+64));
         }
-        for (width, expected) in [(384, 541_249_596), (512, 566_415_420), (640, 591_581_244)] {
+        for (width, expected) in [(384, 545_973_060), (512, 571_138_884), (640, 596_304_708)] {
             assert_eq!(recorded_exl3_owner_bytes(&rows, "inkling2", geometry, width, true,
                 extent(4096,4096))?.scratch, expected);
         }
@@ -732,10 +735,10 @@ mod tests {
             && row["format"] == "exl3").collect();
         assert_eq!(rows.iter().map(|row| row["world"].as_u64().unwrap()).collect::<Vec<_>>(), [5, 6, 7, 8]);
         for (row, (decode, prefill, maximum)) in rows.into_iter().zip([
-            (18_810_348, 358_759_748, 559_042_636),
-            (18_318_828, 341_851_460, 533_876_812),
-            (18_073_068, 333_397_316, 521_293_900),
-            (17_827_308, 324_943_172, 508_710_988),
+            (18_810_348, 362_696_780, 562_979_668),
+            (18_318_828, 345_788_492, 537_813_844),
+            (18_073_068, 337_334_348, 525_230_932),
+            (17_827_308, 328_880_204, 512_648_020),
         ]) {
             let world = row["world"].as_u64().unwrap() as usize;
             let width = (48usize.div_ceil(world) * 128) as u64;
@@ -862,6 +865,24 @@ mod tests {
     }
 
     #[test]
+    fn fp8_moe_m128_decode_shrinks_scratch_below_m256_across_families() -> anyhow::Result<()> {
+        for (family, format, width) in [
+            ("glm5_flash", ExpertFormat::Fp8Block128, 1024),
+            ("glm5_flash", ExpertFormat::Nvfp4, 1024),
+            ("inkling2", ExpertFormat::Mxfp8, 1152),
+            ("inkling2", ExpertFormat::Nvfp4, 1152),
+            ("qwen4", ExpertFormat::Nvfp4, 128),
+            ("minimax_m3", ExpertFormat::Nvfp4, 768),
+        ] {
+            let s80 = group_scratch(family, format, width, 80)?;
+            let s128 = group_scratch(family, format, width, 128)?;
+            let s256 = group_scratch(family, format, width, 256)?;
+            assert!(s80 <= s128 && s128 < s256, "{family}/{format:?}: m80={s80} m128={s128} m256={s256}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn static_prefill_owner_charges_the_selected_export_and_live_io() -> anyhow::Result<()> {
         use crate::plan::spark_executions::{admit_family, SparkBackend};
         let geometry = cuteafd_core::ExpertGeometry::STEP5;
@@ -971,21 +992,21 @@ mod tests {
         // v3.0.1 SM121 TP2 maxima. rotation_up aliases rotation_gate at
         // m4096, but smaller capacities retain a separate owner of that name.
         for (family, hidden, topk, arenas, expected) in [
-            ("glm5_flash", 4096, 8, vec![("rotation_gate", 268_435_456), ("rotation_up", 5_242_880),
+            ("glm5_flash", 4096, 8, vec![("rotation_gate", 268_435_456), ("rotation_up", 8_388_608),
                 ("fc1", 134_217_728), ("activated", 67_108_864), ("output", 33_554_432),
                 ("packed_route_indices", 203_648), ("block_expert_ids", 3_184), ("packed_route_count", 16),
                 ("expert_offsets", 1_156), ("expert_counts", 1_152),
-                ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)], 635_693_380),
-            ("deepseek_v4", 7168, 6, vec![("rotation_gate", 352_321_536), ("rotation_up", 6_881_280),
+                ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)], 639_892_556),
+            ("deepseek_v4", 7168, 6, vec![("rotation_gate", 352_321_536), ("rotation_up", 11_010_048),
                 ("fc1", 150_994_944), ("activated", 75_497_472), ("output", 58_720_256),
                 ("packed_route_indices", 195_072), ("block_expert_ids", 3_048), ("packed_route_count", 16),
                 ("expert_offsets", 1_540), ("expert_counts", 1_536),
-                ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)], 847_569_468),
+                ("fc1_scratch", 12_582_912), ("fc2_scratch", 12_582_912)], 853_538_116),
             ("deepseek_v41", 5120, 6, vec![("rotation_gate", 251_658_240), ("rotation_up", 251_658_240),
                 ("fc1", 113_246_208), ("activated", 56_623_104), ("output", 41_943_040),
                 ("packed_route_indices", 109_056), ("block_expert_ids", 13_632), ("packed_route_count", 16),
                 ("expert_offsets", 1_540), ("expert_counts", 1_536),
-                ("fc1_scratch", 3_145_728), ("fc2_scratch", 3_145_728)], 848_604_052),
+                ("fc1_scratch", 3_145_728), ("fc2_scratch", 3_145_728)], 849_919_644),
         ] {
             let manifests = cuteafd_core::EXL3_CAPACITIES.into_iter().map(|rows| {
                 let mut buffers = serde_json::Map::new();
@@ -1008,11 +1029,15 @@ mod tests {
 
     #[test]
     fn exl3_decode_owner_covers_every_installed_narrow_export_set() {
-        // Largest retained m1/m16/m80 set among installed SM121 exports.
+        // Largest retained m1/m16/m80 and m1/m16/m80/m128 sets among installed SM121 exports.
         let geometry = cuteafd_core::ExpertGeometry::GLM5;
         let decode = exl3_owner_bytes("glm5_flash", geometry, extent(64, 80), Some(1024)).unwrap();
         assert!(decode.scratch >= 50_445_548);
         assert_eq!(decode.pinned_staging, 64 * 8 * 8);
+        let decode128 = exl3_owner_bytes("glm5_flash", geometry, extent(128, 128), Some(1024)).unwrap();
+        assert_eq!(decode128.scratch, 76 * (1 << 20));
+        let prefill = exl3_owner_bytes("glm5_flash", geometry, extent(4096, 4096), Some(1024)).unwrap();
+        assert!(decode128.scratch < prefill.scratch, "m128 decode must not pay prefill scratch");
     }
 
     #[test]
@@ -1077,7 +1102,7 @@ mod tests {
             let prefill = executions.owners().last().unwrap();
             let (wave_dev, wave_pin) = exl3_wave_bytes(geometry, 768, prefill).unwrap();
             let find = |group| device.items.iter().find(|item| item.group == group).unwrap().bytes;
-            assert_eq!(find("execution owners"), 810 * (1 << 20) - (4096 - unit) * row + decode + wave_dev);
+            assert_eq!(find("execution owners"), 815 * (1 << 20) - (4096 - unit) * row + decode + wave_dev);
             assert_eq!(find("execution staging"), 64 * 6 * 8 + unit * waves * 6 * 8 + waves * wave_pin);
         }
         Ok(())
@@ -1103,10 +1128,10 @@ mod tests {
         // remain honest while refused; admitted worlds never pay their widths.
         // Muse replies per-expert partials, so these are the witnesses without
         // the weighted sum's output owner (m80 -655,360 B, m2752 -22,544,384 B).
-        for (world, decode, prefill) in [(2, 25_465_516, 532_133_180),
-            (3, 23_007_916, 447_591_740), (4, 21_533_356, 396_866_876),
-            (5, 21_041_836, 379_958_588), (6, 20_550_316, 363_050_300),
-            (7, 20_058_796, 346_142_012), (8, 19_567_276, 329_233_724)] {
+        for (world, decode, prefill) in [(2, 25_465_516, 536_332_356),
+            (3, 23_007_916, 451_790_916), (4, 21_533_356, 401_066_052),
+            (5, 21_041_836, 384_157_764), (6, 20_550_316, 367_249_476),
+            (7, 20_058_796, 350_341_188), (8, 19_567_276, 333_432_900)] {
             for (capacity, compiled, retained) in [(64, 80, decode), (2752, 2752, prefill)] {
                 let owner = muse_owner_bytes(world, extent(capacity, compiled))?;
                 assert_eq!(owner.scratch, retained + u64::from(capacity) * 24, "TP{world} m{compiled}");

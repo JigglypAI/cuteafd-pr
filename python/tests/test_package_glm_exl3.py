@@ -59,23 +59,23 @@ class GlmExl3PackageTest(unittest.TestCase):
                 tool.package_capacities('kimik3', invalid)
         with self.assertRaises(ValueError):
             tool.package_capacities('glmf', '4097')
-        for capacity in (1, 80, 256, 1024, 2048, 2752, 4096, 5504, 8256):
+        for capacity in (1, 80, 128, 256, 1024, 2048, 2752, 4096, 5504, 8256):
             self.assertEqual(tool.route_block('kimik3', capacity, 'coordinator'), 8)
             self.assertEqual(tool.route_block('kimik3', capacity, 'spark'), 8)
             self.assertFalse(tool.token_major_rotation('kimik3', capacity, 'coordinator'))
             self.assertFalse(tool.token_major_rotation('kimik3', capacity, 'spark'))
             for width in (512, 3072, 1536):
                 if width == 512:
-                    # Spark: width 512 is warp-specialized from m1024 up and
-                    # keeps its cooperative 8-row export below that.
+                    # Spark: width 512 is warp-specialized from m256 up and
+                    # keeps its cooperative 8-row export through m128.
                     self.assertEqual(tool.warp_specialized('kimik3', 'spark', width, capacity),
-                                     capacity > 80)
+                                     capacity > 128)
                     continue
                 # Every Kimi K3 coordinator prefill capacity, both RTX splits,
                 # takes the prerotated 256-wide FC1 arm (TJ 2026-10-29); the
-                # decode capacities m1/m80 keep the cooperative export whose
+                # decode capacities m1/m80/m128 keep the cooperative export whose
                 # geometry the decode reduction plan freezes.
-                if capacity <= 80:
+                if capacity <= 128:
                     self.assertFalse(tool.warp_specialized('kimik3', 'coordinator', width, capacity))
                     self.assertIsNone(tool.ws_tile('kimik3', 'coordinator', width, capacity))
                     continue
@@ -108,6 +108,34 @@ class GlmExl3PackageTest(unittest.TestCase):
                      lambda: tool.token_major_rotation('dsv4p', 1024)):
             with self.assertRaises(TypeError):
                 call()
+
+    def test_fp8_moe_m128_inkling2_mini_stays_decode_and_saves_scratch(self):
+        from b12x._lib.aot_target import describe_target
+        describe_target((12, 0))
+        from b12x.integration.cuteafd import fp8_moe as b12x_fp8
+        fp8_spec = importlib.util.spec_from_file_location(
+            'fp8_moe_package_test', Path(__file__).resolve().parents[1] / 'tools/aot/package_fp8_moe_aot.py')
+        fp8pkg = importlib.util.module_from_spec(fp8_spec)
+        fp8_spec.loader.exec_module(fp8pkg)
+        for name in ('inkling2_mini_mxfp8', 'inkling2_mini_nvfp4'):
+            g = b12x_fp8.GEOMETRIES[name]
+            for cap in (1, 16, 80, 128):
+                self.assertFalse(b12x_fp8._is_inkling2_mini_prefill(g, cap), (name, cap))
+            self.assertTrue(b12x_fp8._is_inkling2_mini_prefill(g, 256), name)
+        for name, layout, wire in [
+            ('glmf', 'tp2', True),
+            ('glmf_nvfp4a4', 'tp2', False),
+            ('inkling2_mxfp8', 'tp2', True),
+            ('inkling2_nvfp4', 'tp2', False),
+            ('qwen4_nvfp4a4', 'tp2', False),
+            ('minimax_nvfp4a4', 'tp1', False),
+        ]:
+            _, g = fp8pkg.layout_geometry(b12x_fp8.GEOMETRIES[name], layout)
+            s80 = b12x_fp8.fp8_moe_scratch_bytes(g, 'auto', 80, wire, 'auto')
+            s128 = b12x_fp8.fp8_moe_scratch_bytes(g, 'auto', 128, wire, 'auto')
+            s256 = b12x_fp8.fp8_moe_scratch_bytes(g, 'auto', 256, wire, 'auto')
+            self.assertLessEqual(s80, s128, (name, layout))
+            self.assertLess(s128, s256, (name, layout))
 
 
 if __name__ == '__main__':

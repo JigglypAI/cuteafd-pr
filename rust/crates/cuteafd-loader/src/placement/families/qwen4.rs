@@ -1679,7 +1679,7 @@ mod tests {
         assert_eq!(cost.whole.resident, 512 * (3 * 640 * 2560 * 9 / 16 + 3 * 8));
         let package = |width, scratch| serde_json::json!({"tp": 2, "hidden": 2560, "slice": width,
             "intermediate": 640, "experts": 512, "top_k": 10, "input": "bf16", "weights": "nvfp4a4",
-            "abi_version":6,"projection":"bf16","activation":"silu_bf16_product","swiglu_limit":0.0,"swiglu_alpha":1.0,"swiglu_beta":0.0,"capacities": [{"capacity": 1, "scratch_bytes": 128}, {"capacity": 16, "scratch_bytes": scratch}]});
+            "abi_version":7,"projection":"bf16","activation":"silu_bf16_product","swiglu_limit":0.0,"swiglu_alpha":1.0,"swiglu_beta":0.0,"capacities": [{"capacity": 1, "scratch_bytes": 128}, {"capacity": 16, "scratch_bytes": scratch}]});
         let mut manifest = serde_json::json!({"layouts": {"tp2-w384": package(384, 1000),
             "tp2-w256": package(256, 2000)}});
         let save = |value: &serde_json::Value| std::fs::write(dir.path().join("manifest.json"),

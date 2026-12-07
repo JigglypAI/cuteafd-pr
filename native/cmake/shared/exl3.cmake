@@ -12,7 +12,7 @@ elseif(CUTEAFD_CUDA_ARCHITECTURES STREQUAL "121")
 else()
   message(FATAL_ERROR "EXL3 AOT requires a single native SM120 or SM121 target")
 endif()
-set(CUTEAFD_EXL3_CAPACITIES "1;16;80;256;1024;2048;2752;4096" CACHE STRING "EXL3 batch capacities to package")
+set(CUTEAFD_EXL3_CAPACITIES "1;16;80;128;256;1024;2048;2752;4096" CACHE STRING "EXL3 batch capacities to package")
 set(CUTEAFD_EXL3_TILES "" CACHE STRING "Per-profile EXL3 tiles, for example tp3-width768=16+80:64,256,64,256 or tp3-width768=all:128,128,128,128")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/build/spark-package-ranges.json")

@@ -468,7 +468,7 @@ def test_kimik3_package_and_route_registry_are_both_sm_gated(monkeypatch):
 def test_mimop_k32_tp6_uses_production_exact_slice_export():
     job = next(job for job in compare_sm.jobs("all") if job[0] == "routed-mimop-tp6")
     assert job == ("routed-mimop-tp6", "package_fp8_moe_aot.py",
-                   ["--geometry", "mimop", "--capacities", compare_sm.CAPACITIES,
+                   ["--geometry", "mimop", "--capacities", compare_sm.FP8_MOE_CAPACITIES,
                     "--layouts", "tp6", "--exact-slices"])
 
 
@@ -1816,8 +1816,8 @@ def test_v4_placement_publication_preserves_compiler_metadata_and_provenance(tmp
     assert len(commands) == 3
     assert all(command['sms'] == 188 for command in commands)
     assert len(list(target.glob('*/PROGRAMS.json'))) == 8
-    assert len(list(target.glob('pro-*/exl3/**/v41_exl3.json'))) == 64
-    assert len(list((target / '.workers').rglob('v41_exl3.json'))) == 16
+    assert len(list(target.glob('pro-*/exl3/**/v41_exl3.json'))) == 72
+    assert len(list((target / '.workers').rglob('v41_exl3.json'))) == 18
     for relative, checksum in provenance['files'].items():
         assert compare_sm.sha((target / relative).read_bytes()) == checksum
     for context in (131072, 1048576):
@@ -2003,7 +2003,7 @@ def test_mc_examples_keep_native_expert_placement_exports_live(monkeypatch, stem
 def test_native_placement_jobs_follow_fp8_recipe_not_exl3_policy(monkeypatch):
     publisher = compare_sm.load_file('test_native_capacity_recipe', ROOT / 'scripts/build/export-placement-inputs.py')
     capacities = publisher.fp8_capacities()
-    assert 1 <= len(capacities.split(',')) <= 6
+    assert 1 <= len(capacities.split(',')) <= 8
     assert capacities != compare_sm.EXL3_CAPACITIES
     exl3_before = {name: extra[extra.index('--capacities') + 1]
                    for name, _, extra in publisher.export_jobs() if name.startswith('exl3/')}
@@ -2020,7 +2020,7 @@ def test_native_placement_jobs_follow_fp8_recipe_not_exl3_policy(monkeypatch):
 @pytest.mark.parametrize('recipe', [
     '',
     'set(CUTEAFD_FP8_MOE_CAPACITIES "1,16")\n' * 2,
-    'set(CUTEAFD_FP8_MOE_CAPACITIES "1,2,3,4,5,6,7")',
+    'set(CUTEAFD_FP8_MOE_CAPACITIES "1,2,3,4,5,6,7,8,9")',
     'set(CUTEAFD_FP8_MOE_CAPACITIES "0,16")',
     'set(CUTEAFD_FP8_MOE_CAPACITIES "16,1")',
     'set(CUTEAFD_FP8_MOE_CAPACITIES "1,1")',
@@ -2033,8 +2033,8 @@ def test_native_placement_rejects_invalid_capacity_recipe(tmp_path, recipe):
     path.write_text(recipe)
     with pytest.raises(ValueError):
         publisher.fp8_capacities(tmp_path)
-    path.write_text('set(CUTEAFD_FP8_MOE_CAPACITIES "1,16,80,256,1024,4096") # native recipe\n')
-    assert publisher.fp8_capacities(tmp_path) == '1,16,80,256,1024,4096'
+    path.write_text('set(CUTEAFD_FP8_MOE_CAPACITIES "1,16,80,128,256,1024,4096") # native recipe\n')
+    assert publisher.fp8_capacities(tmp_path) == '1,16,80,128,256,1024,4096'
 
 
 def test_placement_fingerprint_tiers_compiled_vs_selection(tmp_path, monkeypatch):
@@ -2114,7 +2114,7 @@ def test_inkling2_groups_select_its_attention_programs_and_coordinator_mxfp8_pac
         "--geometry", "inkling2", "--decode-rows", "64", "--prefill-rows", "4096"])
     for geometry in ("inkling2_mxfp8", "inkling2_nvfp4"):
         assert jobs[f"routed-{geometry}"] == ("package_fp8_moe_aot.py", [
-            "--geometry", geometry, "--capacities", compare_sm.CAPACITIES, "--layouts", "tp1,tp2"])
+            "--geometry", geometry, "--capacities", compare_sm.FP8_MOE_CAPACITIES, "--layouts", "tp1,tp2"])
     # No Spark-role MXFP8 package is registered until the engine's MXFP8 expert format lands.
     assert not any(name.startswith("routed-inkling2") and "spark" in name for name in jobs)
 

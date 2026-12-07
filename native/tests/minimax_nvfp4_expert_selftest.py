@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay saved MiniMax FFN inputs through the shipping ABI6 NVFP4 package.
+"""Replay saved MiniMax FFN inputs through the shipping ABI7 NVFP4 package.
 
 GPU-only numerical test; use golden-run.py --command with a sealed SM120 slot.
 Loads four experts selected by the saved reference router. No kernel compilation,
@@ -100,13 +100,13 @@ def main():
         fn.argtypes, fn.restype = types, C.c_int32
         return fn
     query = function('info', [C.POINTER(C.c_uint32), C.c_uint32])
-    words = (C.c_uint32 * 18)()
-    assert query(words, 18) == 0
-    assert words[0] == int.from_bytes(bytes([6, 4, 3, 1]), 'little')
+    words = (C.c_uint32 * 20)()
+    assert query(words, 20) == 0
+    assert words[0] == int.from_bytes(bytes([7, 4, 3, 1]), 'little')
     assert list(words)[1:8] == [h, n, e, k, n, 1, 1]
     fp = lambda word: struct.unpack('<f', struct.pack('<I', word))[0]
-    assert fp(words[8]) == 7 and fp(words[16]) == fp(struct.unpack('<I', struct.pack('<f', 1.702))[0])
-    assert fp(words[17]) == 1
+    assert fp(words[8]) == 7 and fp(words[18]) == fp(struct.unpack('<I', struct.pack('<f', 1.702))[0])
+    assert fp(words[19]) == 1
     capacity = next(c for c in list(words)[10:10 + words[9]] if c >= rows)
     scratch_query = function('scratch_bytes', [C.c_uint32, C.POINTER(C.c_uint64)])
     scratch_bytes = C.c_uint64()

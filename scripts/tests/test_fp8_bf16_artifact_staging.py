@@ -335,7 +335,7 @@ static void mock_launch(void** args, int) {{
         core_programs.append({**p, "core_only": True, "reply_layouts": layouts, "act_row_bytes": 2048})
     programs += core_programs
     source = package_tool.bridge_source(programs,
-        [5 | (5 if geometry == "step5_bf16" else 4 if "nvfp4" in geometry else 1) << 8 | 1 << 16 | 1 << 24, 6144, 1024, 384, 8, 2048, 2, 1, 0, 1, 80, 0, 0, 0, 0, 0])
+        [7 | (5 if geometry == "step5_bf16" else 4 if "nvfp4" in geometry else 1) << 8 | 1 << 16 | 1 << 24, 6144, 1024, 384, 8, 2048, 2, 1, 0, 1, 80, 0, 0, 0, 0, 0, 0, 0, 0x3f800000, 0])
     (tmp_path / "bridge.cc").write_text(source)
     library = tmp_path / "bridge.so"
     compiled = subprocess.run([compiler, "-shared", "-fPIC", "-std=c++17", "-pthread",
@@ -485,7 +485,7 @@ def write_package(path: Path, *, input_kind="wire", role="spark", revision=REVIS
         "sparkinfer_revision": revision,
         "compute": [12, 1],
         "layouts": {layout: {"input": input_kind, "capacities": [{"capacity": 80}],
-                             "weights": weights, "abi_version": 6, "activation": "silu_bf16_product",
+                             "weights": weights, "abi_version": 7, "activation": "silu_bf16_product",
                              "projection": "bf16", "hidden": 4096, "experts": 256, "top_k": 8,
                              "intermediate": 2048, "tp": 4, "slice": 512, "swiglu_limit": 0.0, "swiglu_alpha": 1.0, "swiglu_beta": 0.0}},
         "files": {str(library.relative_to(path)): {
@@ -740,11 +740,11 @@ def test_explicit_activation_info_words(kind, storage, activation, code):
         with pytest.raises(ValueError, match="MXFP4"):
             package_tool.info_words(g, [16], False)
         return
-    words = package_tool.info_words(g, [1, 16, 80, 256, 1024, 4096], False)
-    assert len(words) == 18
-    assert words[0] == 6 | storage << 8 | code << 16 | 1 << 24
-    assert words[9:16] == [6, 1, 16, 80, 256, 1024, 4096]
-    assert words[16:] == [0x3f800000, 0]
+    words = package_tool.info_words(g, [1, 16, 80, 128, 256, 1024, 4096], False)
+    assert len(words) == 20
+    assert words[0] == 7 | storage << 8 | code << 16 | 1 << 24
+    assert words[9:18] == [7, 1, 16, 80, 128, 256, 1024, 4096, 0]
+    assert words[18:] == [0x3f800000, 0]
     assert words[0] not in (1, 2, 3, 4)  # old runtimes reject rather than guess
     for field, value in [("activation", "unknown"), ("projection", "fp32"), ("swiglu_limit", float("nan"))]:
         bad = SimpleNamespace(**vars(g))
@@ -763,7 +763,7 @@ def test_mxfp4_package_rejects_post_activation(tmp_path):
 
 
 @pytest.mark.parametrize("field,value", [("activation", None), ("activation", "unknown"),
-                                         ("projection", "fp32"), ("abi_version", 5)])
+                                         ("projection", "fp32"), ("abi_version", 5), ("abi_version", 6)])
 def test_package_requires_explicit_activation_contract(tmp_path, field, value):
     path = write_package(tmp_path / "package")
     manifest = json.loads((path / "manifest.json").read_text())
@@ -779,10 +779,10 @@ def test_oai_info_words_keep_capacity_slots_and_explicit_params():
     g = SimpleNamespace(kind="nvfp4a4", weights="nvfp4", activation="swigluoai", projection="bf16",
                         swiglu_limit=7.0, swiglu_alpha=1.702, swiglu_beta=1.0,
                         hidden=6144, slice=3072, experts=128, top_k=4, intermediate=3072, tp=1)
-    words = package_tool.info_words(g, [1, 16, 80, 256, 1024, 4096], False)
-    assert words[0] == 6 | 4 << 8 | 3 << 16 | 1 << 24
-    assert words[9:16] == [6, 1, 16, 80, 256, 1024, 4096]
-    assert words[16:] == [struct.unpack("<I", struct.pack("<f", 1.702))[0], 0x3f800000]
+    words = package_tool.info_words(g, [1, 16, 80, 128, 256, 1024, 4096], False)
+    assert words[0] == 7 | 4 << 8 | 3 << 16 | 1 << 24
+    assert words[9:18] == [7, 1, 16, 80, 128, 256, 1024, 4096, 0]
+    assert words[18:] == [struct.unpack("<I", struct.pack("<f", 1.702))[0], 0x3f800000]
     for field, value in [("swiglu_alpha", None), ("swiglu_alpha", 0.0), ("swiglu_beta", None),
                          ("swiglu_beta", float("inf")), ("swiglu_limit", 0.0), ("weights", "fp8")]:
         bad = SimpleNamespace(**vars(g))
@@ -795,12 +795,12 @@ def test_nvfp4_divisor_storage_is_distinct_without_changing_abi_or_capacity_slot
     g = SimpleNamespace(kind="nvfp4a4", weights="nvfp4", activation="swigluoai", projection="bf16",
                         swiglu_limit=7.0, swiglu_alpha=1.702, swiglu_beta=1.0, scale_convention="divisor",
                         hidden=6144, slice=3072, experts=128, top_k=4, intermediate=3072, tp=1)
-    divisor = package_tool.info_words(g, [1, 16, 80, 256, 1024, 4096], False)
+    divisor = package_tool.info_words(g, [1, 16, 80, 128, 256, 1024, 4096], False)
     g.scale_convention = "multiplier"
-    multiplier = package_tool.info_words(g, [1, 16, 80, 256, 1024, 4096], False)
-    assert len(divisor) == len(multiplier) == 18
-    assert divisor[0] == 6 | 8 << 8 | 3 << 16 | 1 << 24
-    assert multiplier[0] == 6 | 4 << 8 | 3 << 16 | 1 << 24
+    multiplier = package_tool.info_words(g, [1, 16, 80, 128, 256, 1024, 4096], False)
+    assert len(divisor) == len(multiplier) == 20
+    assert divisor[0] == 7 | 8 << 8 | 3 << 16 | 1 << 24
+    assert multiplier[0] == 7 | 4 << 8 | 3 << 16 | 1 << 24
     assert divisor[1:] == multiplier[1:]
     assert ((divisor[0] >> 8) & 255) not in (1, 2, 4, 5)  # old reader refuses
     g.scale_convention = "unknown"
@@ -833,8 +833,8 @@ def test_exact_nvfp4_wire_input_package_contract(tmp_path):
     g = SimpleNamespace(kind="nvfp4a4", weights="nvfp4", activation="swigluoai", projection="bf16",
                         swiglu_limit=7.0, swiglu_alpha=1.702, swiglu_beta=1.0, scale_convention="divisor",
                         hidden=6144, slice=1024, experts=128, top_k=4, intermediate=3072, tp=3)
-    bf16 = package_tool.info_words(g, [1, 16, 80, 256, 1024, 4096], False)
-    wire = package_tool.info_words(g, [1, 16, 80, 256, 1024, 4096], False, True)
+    bf16 = package_tool.info_words(g, [1, 16, 80, 128, 256, 1024, 4096], False)
+    wire = package_tool.info_words(g, [1, 16, 80, 128, 256, 1024, 4096], False, True)
     assert wire[7] == 8 and bf16[7] == 1
     assert wire[:7] + wire[8:] == bf16[:7] + bf16[8:]
     assert package_tool.input_kind("spark", "nvfp4", "nvfp4") == "nvfp4"
@@ -855,3 +855,20 @@ def test_exact_nvfp4_wire_input_package_contract(tmp_path):
         else:
             with pytest.raises(ValueError, match="NVFP4 requires"):
                 package_tool.verify(path)
+
+
+def test_fp8_moe_m128_cmake_and_abi7_contract():
+    cmake = (REPO / "native/cmake/shared/fp8_moe.cmake").read_text()
+    assert 'set(CUTEAFD_FP8_MOE_CAPACITIES "1,16,80,128,256,1024,4096")' in cmake
+    assert "abi=7" in cmake
+    assert package_tool.ABI_VERSION == 7
+    assert package_tool.MAX_CAPACITIES == 8
+    assert package_tool.INFO_WORDS == 20
+    g = SimpleNamespace(kind="mxfp8", weights="mxfp8", activation="situ", projection="bf16",
+                        swiglu_limit=0.0, hidden=2304, slice=1152, experts=128, top_k=8,
+                        intermediate=1152, tp=1)
+    words = package_tool.info_words(g, [1, 16, 80, 128, 256, 1024, 4096], False)
+    assert len(words) == 20
+    assert words[9:18] == [7, 1, 16, 80, 128, 256, 1024, 4096, 0]
+    with pytest.raises(ValueError, match="at most 8 capacities"):
+        package_tool.info_words(g, [1, 2, 4, 8, 16, 80, 128, 256, 4096], False)

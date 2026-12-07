@@ -101,6 +101,7 @@ class ProgramRecords:
 GEOMETRIES = ("flash", "pro", "flash2", "pro2", "glm", "glm2", "glmf", "glmf2",
               "mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2", "qwen4", "qwen35", "qwen38", "step5", "step52")
 CAPACITIES = "1,16,80,256,1024,4096"
+FP8_MOE_CAPACITIES = "1,16,80,128,256,1024,4096"
 _spec = importlib.util.spec_from_file_location("v41_capacities", ROOT / "python/tools/lib/v41_capacities.py")
 _v41 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_v41)
@@ -108,7 +109,7 @@ V41_CAPACITIES = ",".join(map(str, _v41.TARGET_CAPACITIES))
 V41_DRAFT_CAPACITIES = ",".join(map(str, _v41.DRAFT_CAPACITIES))
 V41_PROJECTION_CAPACITIES = ",".join(map(str, _v41.PROJECTION_CAPACITIES))
 # EXL3 packages also carry the prefill wave units (#762): 2048 and 2752 rows.
-EXL3_CAPACITIES = "1,16,80,256,1024,2048,2752,4096"
+EXL3_CAPACITIES = "1,16,80,128,256,1024,2048,2752,4096"
 # Kimi K3 merges up to three 2752-row wave units, so its packed extents reach
 # 8256 rows and its warp-specialized cells cover every capacity above 2752.
 EXL3_CAPACITIES_KIMIK3 = EXL3_CAPACITIES + ",5504,8256"
@@ -287,12 +288,12 @@ def jobs(scope):
     result.append(("inkling2-attention", "export_b12x_dsv4_aot.py",
                    ["--geometry", "inkling2", "--decode-rows", "64", "--prefill-rows", "4096"]))
     result.extend((f"routed-{geometry}", "package_fp8_moe_aot.py",
-                   ["--geometry", geometry, "--capacities", CAPACITIES, "--layouts", "tp1,tp2"])
+                   ["--geometry", geometry, "--capacities", FP8_MOE_CAPACITIES, "--layouts", "tp1,tp2"])
                   for geometry in ("inkling2_mxfp8", "inkling2_nvfp4"))
     result.append(("inkling2-mini-attention", "export_b12x_dsv4_aot.py",
                    ["--geometry", "inkling2_mini", "--decode-rows", "64", "--prefill-rows", "4096"]))
     result.extend((f"routed-{geometry}", "package_fp8_moe_aot.py",
-                   ["--geometry", geometry, "--capacities", CAPACITIES, "--layouts", "tp1"])
+                   ["--geometry", geometry, "--capacities", FP8_MOE_CAPACITIES, "--layouts", "tp1"])
                   for geometry in ("inkling2_mini_mxfp8", "inkling2_mini_nvfp4"))
     for geometry in ("mimo", "mimof"):
         result.append((f"routed-{geometry}-row-addresses", "package_fp8_moe_aot.py",
@@ -363,13 +364,13 @@ def jobs(scope):
         result.append((f"v41-nvfp4-{role}", "export_b12x_v41_nvfp4_aot.py",
                        ["--role", role, "--rows", V41_CAPACITIES, "--tile-m", "16", "--output-shards", "0"]))
     result.extend((f"routed-{geometry}", "package_fp8_moe_aot.py",
-                   ["--geometry", geometry, "--capacities", CAPACITIES])
+                   ["--geometry", geometry, "--capacities", FP8_MOE_CAPACITIES])
                   for geometry in ROUTED_GEOMETRIES)
     result.extend((f"routed-{geometry}-tp2", "package_fp8_moe_aot.py",
-                   ["--geometry", geometry, "--capacities", CAPACITIES, "--layouts", "tp2", "--exact-slices"])
+                   ["--geometry", geometry, "--capacities", FP8_MOE_CAPACITIES, "--layouts", "tp2", "--exact-slices"])
                   for geometry in ROUTED_GEOMETRIES if not geometry.startswith("glmfdense"))
     result.append(("routed-mimop-tp6", "package_fp8_moe_aot.py",
-                   ["--geometry", "mimop", "--capacities", CAPACITIES,
+                   ["--geometry", "mimop", "--capacities", FP8_MOE_CAPACITIES,
                     "--layouts", "tp6", "--exact-slices"]))
     geometry_worlds = load_file("spark_packages", ROOT / "python/tools/lib/spark_packages.py").geometry_worlds
     for geometry in (geometry for geometry in ROUTED_GEOMETRIES if not geometry.startswith("glmfdense")):
@@ -377,7 +378,7 @@ def jobs(scope):
         bf16_only = geometry.endswith(("_bf16", "_nvfp4", "_nvfp4a4"))
         for input_format in (("bf16",) if bf16_only else ("wire", "bf16")):
             result.append((f"routed-{geometry}-spark-{input_format}", "package_fp8_moe_aot.py",
-                           ["--geometry", geometry, "--capacities", CAPACITIES,
+                           ["--geometry", geometry, "--capacities", FP8_MOE_CAPACITIES,
                             "--layouts", layouts, "--exact-slices", "--role", "spark",
                             "--input", input_format]))
     for geometry, bits in (("qwen4", "4,5"), ("glm", "4,5"), ("glmf", "3,4"),

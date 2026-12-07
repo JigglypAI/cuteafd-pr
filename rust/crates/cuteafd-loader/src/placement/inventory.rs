@@ -1080,7 +1080,7 @@ mod tests {
             let root = dir.path().join("fp8").join(&name);
             std::fs::create_dir_all(root.join("tp1")).unwrap();
             std::fs::write(root.join("manifest.json"), json!({"layouts":{"tp1":{
-                "abi_version":6,"projection":"bf16","activation":"silu_bf16_product","swiglu_limit":0.0,"swiglu_alpha":1.0,"swiglu_beta":0.0,"weights":"fp8","capacities":[{"capacity":16,"scratch_bytes":1024}]}}}).to_string()).unwrap();
+                "abi_version":7,"projection":"bf16","activation":"silu_bf16_product","swiglu_limit":0.0,"swiglu_alpha":1.0,"swiglu_beta":0.0,"weights":"fp8","capacities":[{"capacity":16,"scratch_bytes":1024}]}}}).to_string()).unwrap();
             assert_eq!(fp8moe_package_scratch(dir.path(), family, ExpertFormat::Nvfp4, 16).unwrap(),
                 Some((name, 1024)));
             assert_eq!(dense_package_directory(dir.path(), family), root.join("tp1"));
@@ -1246,8 +1246,9 @@ mod tests {
 
     #[test]
     fn exl3_capacities_list_4096_once() {
-        assert_eq!(exl3_capacities(4096), [1, 16, 80, 256, 1024, 2048, 2752, 4096]);
-        assert_eq!(exl3_capacities(2752), [1, 16, 80, 256, 1024, 2048, 2752]);
+        assert_eq!(exl3_capacities(4096), [1, 16, 80, 128, 256, 1024, 2048, 2752, 4096]);
+        assert_eq!(exl3_capacities(2752), [1, 16, 80, 128, 256, 1024, 2048, 2752]);
+        assert_eq!(exl3_capacities(128), [1, 16, 80, 128]);
         assert_eq!(exl3_capacities(64), [1, 16, 80]);
         assert_eq!(exl3_capacities(1), [1]);
         assert_eq!(exl3_capacities(2), [1, 16, 80]);
@@ -1256,7 +1257,7 @@ mod tests {
 
     #[test]
     fn package_scratch_takes_the_smallest_capacity_at_or_above_rows() {
-        let manifest = json!({"layouts": {"tp1": {"abi_version":6,"weights":"fp8","projection":"bf16",
+        let manifest = json!({"layouts": {"tp1": {"abi_version":7,"weights":"fp8","projection":"bf16",
             "activation":"silu_bf16_product","swiglu_limit":0.0,"swiglu_alpha":1.0,"swiglu_beta":0.0,"capacities": [
             {"capacity": 1, "scratch_bytes": 99328}, {"capacity": 1024, "scratch_bytes": 91839488},
             {"capacity": 4096, "scratch_bytes": 661072896}]}}});
@@ -1276,11 +1277,11 @@ mod tests {
 
     #[test]
     fn native_manifest_rejects_stale_abi_and_invalid_contracts_before_capacity_lookup() {
-        let valid = json!({"layouts":{"tp1":{"abi_version":6,"weights":"nvfp4","projection":"bf16",
+        let valid = json!({"layouts":{"tp1":{"abi_version":7,"weights":"nvfp4","projection":"bf16",
             "activation":"swigluoai","swiglu_limit":7.0,"swiglu_alpha":1.702,"swiglu_beta":1.0,
             "capacities":[{"capacity":16,"scratch_bytes":128}]}}});
         assert_eq!(fp8moe_scratch_bytes(&valid, "tp1", 1).unwrap(), Some(256));
-        for version in [Value::Null, json!(5), json!(7), json!("6")] {
+        for version in [Value::Null, json!(5), json!(6), json!(8), json!("7")] {
             let mut manifest = valid.clone();
             manifest["layouts"]["tp1"]["abi_version"] = version;
             let error = fp8moe_scratch_bytes(&manifest, "tp1", 4096).unwrap_err();
@@ -1304,7 +1305,7 @@ mod tests {
     #[test]
     fn native_situ_manifest_accepts_only_native_mxfp8_or_nvfp4_contracts() {
         for weights in ["mxfp8", "nvfp4", "nvfp4a4"] {
-            let manifest = json!({"layouts":{"tp2":{"abi_version":6,"weights":weights,
+            let manifest = json!({"layouts":{"tp2":{"abi_version":7,"weights":weights,
                 "projection":"bf16","activation":"situ","swiglu_limit":0.0,
                 "swiglu_alpha":1.0,"swiglu_beta":0.0,
                 "capacities":[{"capacity":16,"scratch_bytes":4096}]}}});
@@ -1582,7 +1583,7 @@ mod tests {
 
     #[test]
     fn ergo_relu2_mxfp4_manifest_and_code_allowance_are_admitted() {
-        let manifest = json!({"layouts":{"tp2":{"abi_version":6,"weights":"mxfp4",
+        let manifest = json!({"layouts":{"tp2":{"abi_version":7,"weights":"mxfp4",
             "projection":"bf16","activation":"relu2","swiglu_limit":0.0,
             "swiglu_alpha":1.0,"swiglu_beta":0.0,
             "capacities":[{"capacity":64,"scratch_bytes":8192},{"capacity":2048,"scratch_bytes":65536}]}}});

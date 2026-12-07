@@ -210,7 +210,7 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_, '_, '_, '_> {
                 &self.steps[unit.index].0.spans())?;
             let w1 = self.peer(unit)?;
             if e.tp2_layer(index) {
-                e.tp2_pair(index, unit.slot, w, w1, unit.rows.len(), rows, PREFILL_CAP)?;
+                e.tp2_pair(index, unit.slot, w, w1, unit.rows.len(), rows, PREFILL_CAP, false)?;
                 e.tp2_publish(index, unit.slot, unit.rows.len(), w1)?;
             } else {
                 e.moe_experts(w, index, layer, unit.rows.len(), rows, PREFILL_CAP, false, w1)?;

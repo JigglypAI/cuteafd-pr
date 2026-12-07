@@ -477,7 +477,7 @@ impl<'a> GlmfEngine<'a> {
                         self.replay_on(1, key1b, || {
                             let _live = header1.map(|ptr| self.enter_live_rows(1, ptr));
                             self.router_on(1, w1, layer1, graph_rows, &[Span { first: 0, rows: graph_rows }])?;
-                            self.tp2_rank(1, index, 0, w1, graph_rows, w1.delta.buffer.ptr)
+                            self.tp2_rank(1, index, 0, w1, graph_rows, w1.delta.buffer.ptr, true)
                         })?;
                         self.tp2_publish(index, 0, t, Some(w1))?;
 
@@ -499,7 +499,7 @@ impl<'a> GlmfEngine<'a> {
                         let key0b = GraphKey::new_sub(index, 2, graph_rows, tables).normalized(Some(layer0.attention));
                         self.replay_on(0, key0b, || {
                             let _live = header0.map(|ptr| self.enter_live_rows(0, ptr));
-                            self.tp2_rank(0, index, 0, w, graph_rows, w.delta.buffer.ptr)
+                            self.tp2_rank(0, index, 0, w, graph_rows, w.delta.buffer.ptr, true)
                         })?;
                         if !last {
                             self.exchange_push(exchange, "main", 0, ffn_slot, w.delta.buffer.ptr, ffn_bytes)?;
@@ -515,7 +515,7 @@ impl<'a> GlmfEngine<'a> {
                             self.post_pre_on(1, w1, att1, 0, layer1, "ffn", "post_norm", graph_scalar, cap)?;
                             self.ffn_on(1, w1, layer1, self.cfg.moe_intermediate, cap, w1.shared.buffer.ptr, graph_scalar)?;
                             self.router_on(1, w1, layer1, graph_rows, &[Span { first: 0, rows: graph_rows }])?;
-                            self.tp2_rank(1, index, 0, w1, graph_rows, w1.delta.buffer.ptr)
+                            self.tp2_rank(1, index, 0, w1, graph_rows, w1.delta.buffer.ptr, true)
                         })?;
                         self.tp2_publish(index, 0, t, Some(w1))?;
 
@@ -532,7 +532,7 @@ impl<'a> GlmfEngine<'a> {
                             self.post_pre_on(0, w, att0, 0, layer0, "ffn", "post_norm", graph_scalar, cap)?;
                             self.moe_front(w, index, layer0, graph_rows, graph_scalar, cap, &[Span { first: 0, rows: graph_rows }])?;
                             self.ffn(w, layer0, self.cfg.moe_intermediate, cap, w.shared.buffer.ptr, graph_scalar)?;
-                            self.tp2_rank(0, index, 0, w, graph_rows, w.delta.buffer.ptr)
+                            self.tp2_rank(0, index, 0, w, graph_rows, w.delta.buffer.ptr, true)
                         })?;
                         if !last {
                             self.exchange_push(exchange, "main", 0, ffn_slot, w.delta.buffer.ptr, ffn_bytes)?;
@@ -552,7 +552,7 @@ impl<'a> GlmfEngine<'a> {
                         self.core_publish_ffn(1, w1, index, t)?;
                         self.core_zero_ffn(1, w1, w1.shared.buffer.ptr, t)?;
                         self.router_on(1, w1, layer1, t, &[Span { first: 0, rows: t }])?;
-                        self.tp2_rank(1, index, 0, w1, t, w1.delta.buffer.ptr)?;
+                        self.tp2_rank(1, index, 0, w1, t, w1.delta.buffer.ptr, true)?;
                         self.tp2_publish(index, 0, t, Some(w1))?;
 
                         if output_shard_ptrs.is_none() {
@@ -566,14 +566,14 @@ impl<'a> GlmfEngine<'a> {
                         self.moe_front(w, index, layer0, t, exact_rows, cap, &[Span { first: 0, rows: t }])?;
                         self.core_ffn_local(0, w, layer0, cap, w.shared.buffer.ptr, exact_rows)?;
                         self.core_finish_ffn(w, layer0, index, w.shared.buffer.ptr, t)?;
-                        self.tp2_rank(0, index, 0, w, t, w.delta.buffer.ptr)?;
+                        self.tp2_rank(0, index, 0, w, t, w.delta.buffer.ptr, true)?;
                         if !last {
                             self.exchange_push(exchange, "main", 0, ffn_slot, w.delta.buffer.ptr, ffn_bytes)?;
                         }
                     } else {
                         self.ffn_on(1, w1, layer1, self.cfg.moe_intermediate, cap, w1.shared.buffer.ptr, exact_rows)?;
                         self.router_on(1, w1, layer1, t, &[Span { first: 0, rows: t }])?;
-                        self.tp2_rank(1, index, 0, w1, t, w1.delta.buffer.ptr)?;
+                        self.tp2_rank(1, index, 0, w1, t, w1.delta.buffer.ptr, true)?;
                         self.tp2_publish(index, 0, t, Some(w1))?;
 
                         if output_shard_ptrs.is_none() {
@@ -586,7 +586,7 @@ impl<'a> GlmfEngine<'a> {
                         self.post_pre_on(0, w, att0, 0, layer0, "ffn", "post_norm", exact_rows, cap)?;
                         self.moe_front(w, index, layer0, t, exact_rows, cap, &[Span { first: 0, rows: t }])?;
                         self.ffn(w, layer0, self.cfg.moe_intermediate, cap, w.shared.buffer.ptr, exact_rows)?;
-                        self.tp2_rank(0, index, 0, w, t, w.delta.buffer.ptr)?;
+                        self.tp2_rank(0, index, 0, w, t, w.delta.buffer.ptr, true)?;
                         if !last {
                             self.exchange_push(exchange, "main", 0, ffn_slot, w.delta.buffer.ptr, ffn_bytes)?;
                         }

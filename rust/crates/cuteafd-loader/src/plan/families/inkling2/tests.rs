@@ -361,7 +361,7 @@ fn installed_local_native_owners_use_shared_workspace_requests_once() -> anyhow:
         let root = install.path().join("lib/fp8").join(name);
         std::fs::create_dir_all(root.join("tp2"))?;
         std::fs::write(root.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
-            "layouts":{"tp2":{"abi_version":6,"weights":weights,"input":input,
+            "layouts":{"tp2":{"abi_version":7,"weights":weights,"input":input,
                 "activation":"situ","projection":"bf16","swiglu_alpha":1.0,"swiglu_beta":0.0,
                 "swiglu_limit":0.0,"capacities":[{"capacity":80,"scratch_bytes":scratch}]}}}))?)?;
     }

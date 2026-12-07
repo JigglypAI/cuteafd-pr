@@ -7,8 +7,9 @@ use libloading::Library;
 use std::{ffi::c_void, marker::PhantomData, path::Path, ptr::NonNull, rc::Rc};
 
 pub const FP8_MOE_POINTERS: usize = 11;
-pub const FP8_MOE_ABI: u8 = 6;
-pub const FP8_MOE_INFO_WORDS: usize = 18;
+pub const FP8_MOE_ABI: u8 = 7;
+pub const FP8_MOE_MAX_CAPACITIES: usize = 8;
+pub const FP8_MOE_INFO_WORDS: usize = 10 + FP8_MOE_MAX_CAPACITIES + 2;
 pub const FP8_MOE_LIBRARY: &str = "libcuteafd_fp8moe.so";
 
 /// The expert weight format a package reads (ABI word 0).
@@ -123,7 +124,7 @@ impl Fp8MoeInfo {
             && !(format == 2 && !matches!(activation, 1 | 5))
             && (activation != 3 || matches!(format, 4 | 8))
             && (matches!(format, 6 | 7) == (activation == 4)) && projection == 1
-            && matches!(words[7], 1 | 7 | 8) && (1..=6).contains(&count),
+            && matches!(words[7], 1 | 7 | 8) && (1..=FP8_MOE_MAX_CAPACITIES).contains(&count),
             "unsupported FP8 expert package ABI {words:?}");
         let info = Self {
             hidden: words[1] as usize,
@@ -135,8 +136,8 @@ impl Fp8MoeInfo {
             wire_input: words[7] == 7,
             nvfp4_input: words[7] == 8,
             swiglu_limit: f32::from_bits(words[8]),
-            swiglu_alpha: f32::from_bits(words[16]),
-            swiglu_beta: f32::from_bits(words[17]),
+            swiglu_alpha: f32::from_bits(words[10 + FP8_MOE_MAX_CAPACITIES]),
+            swiglu_beta: f32::from_bits(words[11 + FP8_MOE_MAX_CAPACITIES]),
             activation: match activation {
                 1 => Fp8MoeActivation::SiluBf16Product,
                 2 => Fp8MoeActivation::SiluPostClampFp32Product,
@@ -734,25 +735,25 @@ mod metadata_tests {
     }
 
     fn words() -> [u32; FP8_MOE_INFO_WORDS] {
-        // ABI 6, MXFP4, pre-SiLU clamp, BF16 projection and input.
-        [0x01010206, 6144, 2048, 256, 8, 2048, 1, 1, 0, 2, 16, 4096, 0, 0, 0, 0, 1.0f32.to_bits(), 0]
+        // ABI 7, MXFP4, pre-SiLU clamp, BF16 projection and input.
+        [0x01010207, 6144, 2048, 256, 8, 2048, 1, 1, 0, 2, 16, 4096, 0, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0]
     }
 
     #[test]
     fn divisor_storage_is_explicit_and_mismatch_is_typed() {
         let mut w = words();
-        w[0] = 6 | 8 << 8 | 1 << 16 | 1 << 24;
+        w[0] = u32::from(FP8_MOE_ABI) | 8 << 8 | 1 << 16 | 1 << 24;
         let info = Fp8MoeInfo::from_words(w).unwrap();
         assert_eq!(info.weights, Fp8MoeWeights::Nvfp4);
         assert_eq!(info.scale_convention, Fp8MoeScaleConvention::Divisor);
         info.validate_scale_convention(Fp8MoeScaleConvention::Divisor).unwrap();
         let error = info.validate_scale_convention(Fp8MoeScaleConvention::Multiplier).unwrap_err();
         assert_eq!(error.package, Fp8MoeScaleConvention::Divisor);
-        // The previous ABI6 reader allowed only storage IDs 1, 2, 4 and 5.
+        // The previous ABI reader allowed only storage IDs 1, 2, 4 and 5.
         // A new raw-divisor package must fail that predicate, not look like ID4.
         let storage = w[0].to_le_bytes()[1];
         assert!(!matches!(storage, 1 | 2 | 4 | 5));
-        w[0] = 6 | 4 << 8 | 1 << 16 | 1 << 24;
+        w[0] = u32::from(FP8_MOE_ABI) | 4 << 8 | 1 << 16 | 1 << 24;
         let multiplier = Fp8MoeInfo::from_words(w).unwrap();
         assert_eq!(multiplier.scale_convention, Fp8MoeScaleConvention::Multiplier);
         assert!(multiplier.validate_scale_convention(Fp8MoeScaleConvention::Divisor).is_err());
@@ -763,7 +764,7 @@ mod metadata_tests {
         for format in [1, 2, 4, 5] {
             for activation in [1, 2] {
                 let mut w = words();
-                w[0] = 6 | format << 8 | activation << 16 | 1 << 24;
+                w[0] = u32::from(FP8_MOE_ABI) | format << 8 | activation << 16 | 1 << 24;
                 w[8] = 7.0f32.to_bits();
                 if format == 2 && activation == 2 {
                     assert!(Fp8MoeInfo::from_words(w).is_err());
@@ -780,7 +781,7 @@ mod metadata_tests {
                 }
             }
         }
-        for abi in [1, 2, 3, 4, 0x01000105, 0x01030105, 0x02010105, 0x01010305] {
+        for abi in [1, 2, 3, 4, 0x01000105, 0x01030105, 0x02010105, 0x01010305, 0x01010206] {
             let mut w = words();
             w[0] = abi;
             assert!(Fp8MoeMetadata::from_words_and_scratch(w, |_| panic!("invalid contract queried scratch")).is_err());
@@ -795,29 +796,29 @@ mod metadata_tests {
     #[test]
     fn oai_parameters_are_explicit_and_checked_before_workspace() {
         let mut w = words();
-        w[0] = 6 | 4 << 8 | 3 << 16 | 1 << 24;
+        w[0] = u32::from(FP8_MOE_ABI) | 4 << 8 | 3 << 16 | 1 << 24;
         w[8] = 7.0f32.to_bits();
-        w[16] = 1.702f32.to_bits();
-        w[17] = 1.0f32.to_bits();
+        w[18] = 1.702f32.to_bits();
+        w[19] = 1.0f32.to_bits();
         let requested = cuteafd_core::FfnActivation::SwigluOai { alpha: 1.702, beta: 1.0, limit: 7.0 };
         let info = Fp8MoeInfo::from_words(w).unwrap();
         info.validate_activation(requested, Fp8MoeProjection::Bf16).unwrap();
-        for (field, value) in [(8, 0.0), (16, 0.0), (16, f32::NAN), (17, f32::INFINITY)] {
+        for (field, value) in [(8, 0.0), (18, 0.0), (18, f32::NAN), (19, f32::INFINITY)] {
             let mut bad = w;
             bad[field] = value.to_bits();
             assert!(Fp8MoeMetadata::from_words_and_scratch(bad, |_| panic!("invalid params queried scratch")).is_err());
         }
-        for (field, value) in [(8, 6.0f32), (16, 1.5), (17, 0.0)] {
+        for (field, value) in [(8, 6.0f32), (18, 1.5), (19, 0.0)] {
             let mut other = w;
             other[field] = value.to_bits();
             assert!(Fp8MoeInfo::from_words(other).unwrap().validate_activation(requested, Fp8MoeProjection::Bf16).is_err());
         }
         let mut old = w;
-        old[0] = (old[0] & !255) | 5;
+        old[0] = (old[0] & !255) | 6;
         assert!(Fp8MoeMetadata::from_words_and_scratch(old, |_| panic!("old ABI queried scratch")).unwrap_err()
-            .to_string().contains("expected ABI6"));
+            .to_string().contains("expected ABI7"));
         let mut legacy = words();
-        legacy[17] = 1.0f32.to_bits();
+        legacy[19] = 1.0f32.to_bits();
         assert!(Fp8MoeInfo::from_words(legacy).is_err());
     }
 
@@ -847,7 +848,7 @@ mod metadata_tests {
         for format in [1, 4, 5] {
             for (tp, width) in [(6, 320), (6, 352), (3, 672), (3, 704)] {
                 let mut w = words();
-                w[0] = 6 | format << 8 | 1 << 16 | 1 << 24;
+                w[0] = u32::from(FP8_MOE_ABI) | format << 8 | 1 << 16 | 1 << 24;
                 w[2] = width;
                 w[6] = tp;
                 let unit = cuteafd_core::tp_units::native_format_unit(if format == 4 { "nvfp4" } else { "fp8" });
@@ -863,7 +864,7 @@ mod metadata_tests {
         for (format, activation, input, width) in [(2, 1, 1, 336), (4, 1, 1, 344),
             (6, 4, 7, 336), (7, 4, 1, 344)] {
             let mut w = words();
-            w[0] = 6 | format << 8 | activation << 16 | 1 << 24;
+            w[0] = u32::from(FP8_MOE_ABI) | format << 8 | activation << 16 | 1 << 24;
             w[2] = width;
             w[6] = 6;
             w[7] = input;
@@ -912,8 +913,8 @@ mod metadata_tests {
 mod inkling_tests {
     use super::*;
     fn native(format: u32, wire: bool) -> [u32; FP8_MOE_INFO_WORDS] {
-        [6 | format << 8 | 4 << 16 | 1 << 24, 4608, 2304, 384, 8, 2304, 1,
-            if wire { 7 } else { 1 }, 0, 2, 16, 4096, 0, 0, 0, 0, 1f32.to_bits(), 0]
+        [u32::from(FP8_MOE_ABI) | format << 8 | 4 << 16 | 1 << 24, 4608, 2304, 384, 8, 2304, 1,
+            if wire { 7 } else { 1 }, 0, 2, 16, 4096, 0, 0, 0, 0, 0, 0, 1f32.to_bits(), 0]
     }
     #[test]
     fn mixed_native_ingress_tracks_all_storage_input_contracts() {
@@ -939,7 +940,7 @@ mod inkling_tests {
     fn exact_native_tp4_widths_follow_shared_format_blocks() {
         for (storage, wire) in [(6, true), (7, false), (4, false)] {
             let mut words = native(storage, wire);
-            if storage == 4 { words[0] = 6 | storage << 8 | 1 << 16 | 1 << 24; }
+            if storage == 4 { words[0] = u32::from(FP8_MOE_ABI) | storage << 8 | 1 << 16 | 1 << 24; }
             words[2] = 576;
             words[6] = 4;
             let info = Fp8MoeInfo::from_words(words).unwrap();
@@ -971,7 +972,7 @@ mod inkling_tests {
             assert!(Fp8MoeInfo::from_words(wrong).is_err());
             for activation in [1, 2, 3] {
                 let mut wrong = words;
-                wrong[0] = 6 | storage << 8 | activation << 16 | 1 << 24;
+                wrong[0] = u32::from(FP8_MOE_ABI) | storage << 8 | activation << 16 | 1 << 24;
                 assert!(Fp8MoeInfo::from_words(wrong).is_err());
             }
         }
@@ -982,8 +983,8 @@ mod inkling_tests {
 
     #[test]
     fn mxfp4_accepts_relu2_without_gate_or_limit() {
-        let mut w = [6 | 2 << 8 | 5 << 16 | 1 << 24, 8192, 672, 256, 8, 4096, 6, 7,
-            0, 2, 16, 4096, 0, 0, 0, 0, 1.0f32.to_bits(), 0];
+        let mut w = [u32::from(FP8_MOE_ABI) | 2 << 8 | 5 << 16 | 1 << 24, 8192, 672, 256, 8, 4096, 6, 7,
+            0, 2, 16, 4096, 0, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0];
         let info = Fp8MoeInfo::from_words(w).unwrap();
         assert_eq!(info.activation, Fp8MoeActivation::Relu2);
         assert_eq!(info.weights, Fp8MoeWeights::Mxfp4);
@@ -995,7 +996,23 @@ mod inkling_tests {
         w[8] = 10.0f32.to_bits();
         assert!(Fp8MoeInfo::from_words(w).is_err());
         w[8] = 0;
-        w[0] = 6 | 2 << 8 | 2 << 16 | 1 << 24;
+        w[0] = u32::from(FP8_MOE_ABI) | 2 << 8 | 2 << 16 | 1 << 24;
+        assert!(Fp8MoeInfo::from_words(w).is_err());
+    }
+
+    #[test]
+    fn abi7_supports_seven_and_eight_capacities_including_m128() {
+        let mut w = [u32::from(FP8_MOE_ABI) | 6 << 8 | 4 << 16 | 1 << 24, 2304, 1152, 128, 8, 1152, 1, 7,
+            0, 7, 1, 16, 80, 128, 256, 1024, 4096, 0, 1.0f32.to_bits(), 0];
+        let info = Fp8MoeInfo::from_words(w).unwrap();
+        assert_eq!(info.capacities, [1, 16, 80, 128, 256, 1024, 4096]);
+        assert_eq!(info.capacity_for(81), Some(128));
+        assert_eq!(info.capacity_for(128), Some(128));
+        assert_eq!(info.capacity_for(129), Some(256));
+        w[9] = 8;
+        w[17] = 8192;
+        assert_eq!(Fp8MoeInfo::from_words(w).unwrap().capacities.len(), 8);
+        w[9] = 9;
         assert!(Fp8MoeInfo::from_words(w).is_err());
     }
 }

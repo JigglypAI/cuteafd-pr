@@ -1614,12 +1614,13 @@ mod tests {
     fn fixed_reduction_plan_follows_m1_not_live_width() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut paths = Vec::new();
-        for capacity in [1, 16, 80, 256] {
+        for capacity in [1, 16, 80, 128, 256] {
             let directory = root.path().join(format!("m{capacity}"));
             std::fs::create_dir(&directory)?;
             let tile = if capacity == 16 { [128, 128, 128, 128] } else { [64, 128, 64, 128] };
             std::fs::write(directory.join("v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
-                "capacity": capacity,"decode_capacity":capacity <= 80, "tile": tile, "direct": false
+                "capacity": capacity, "decode_capacity": capacity <= 128, "tile": tile, "direct": false,
+                "warp_specialized": capacity > 128, "route_block": if capacity > 128 { 32 } else { 8 }
             }))?)?;
             paths.push(directory);
         }
@@ -1627,17 +1628,18 @@ mod tests {
         let serial = Exl3ReductionPlan::new(&paths[..1])?;
         assert_eq!(serial.execution_index(1, 1, [1].into_iter())?, 0);
         assert!(serial.execution_index(2, 2, [1].into_iter()).is_err());
-        for rows in 1..=80 {
-            let index = plan.execution_index(rows, rows, [1, 16, 80, 256].into_iter())?;
-            assert_eq!(index, if rows == 1 { 0 } else { 2 });
+        for rows in 1..=128 {
+            let index = plan.execution_index(rows, rows, [1, 16, 80, 128, 256].into_iter())?;
+            let expected = if rows == 1 { 0 } else if rows <= 80 { 2 } else { 3 };
+            assert_eq!(index, expected, "rows={rows}");
         }
-        assert_eq!(plan.execution_index(81, 81, [1, 16, 80, 256].into_iter())?, 3);
-        assert!(plan.execution_index(0, 0, [1, 16, 80, 256].into_iter()).is_err());
+        assert_eq!(plan.execution_index(129, 129, [1, 16, 80, 128, 256].into_iter())?, 4);
+        assert!(plan.execution_index(0, 0, [1, 16, 80, 128, 256].into_iter()).is_err());
         let error = Exl3ReductionPlan::new(&paths[..2]).unwrap_err().to_string();
         assert!(error.contains(root.path().to_str().unwrap()));
         assert!(error.contains("canonical m1 K tile, CTA threads"));
-        std::fs::write(paths[2].join("v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
-            "capacity": 80,"decode_capacity":true, "tile": [64, 128, 64, 128], "direct": false, "route_block": 16
+        std::fs::write(paths[3].join("v41_exl3.json"), serde_json::to_vec(&serde_json::json!({
+            "capacity": 128, "decode_capacity": true, "tile": [64, 128, 64, 128], "direct": false, "route_block": 16
         }))?)?;
         assert!(Exl3ReductionPlan::new(&paths).is_err());
         for (field, value) in [
@@ -1646,9 +1648,9 @@ mod tests {
             ("input_format", serde_json::json!("e4m3_k32")),
             ("warp_specialized", serde_json::json!(true)),
         ] {
-            let mut meta = serde_json::json!({"capacity": 80,"decode_capacity":true, "tile": [64, 128, 64, 128], "direct": false});
+            let mut meta = serde_json::json!({"capacity": 128, "decode_capacity": true, "tile": [64, 128, 64, 128], "direct": false});
             meta[field] = value;
-            std::fs::write(paths[2].join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
+            std::fs::write(paths[3].join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
             assert!(Exl3ReductionPlan::new(&paths).is_err(), "must reject {field}");
         }
         Ok(())

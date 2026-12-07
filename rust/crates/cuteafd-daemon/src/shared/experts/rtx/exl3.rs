@@ -1299,7 +1299,7 @@ mod tests {
 
     #[test]
     fn capacity_paths_are_unique_at_exact_boundaries() {
-        for rows in [1, 16, 80, 256, 1024, 4096] {
+        for rows in [1, 16, 80, 128, 256, 1024, 4096] {
             let paths = directories(Path::new("rtx-tp2"), rows, Exl3RowPolicy::Nearest).unwrap();
             assert_eq!(
                 paths
@@ -1316,16 +1316,16 @@ mod tests {
     }
 
     #[test]
-    fn ernie_draft_fixed_capacity_stays_on_m256_across_all_member_counts() -> Result<()> {
+    fn ernie_draft_fixed_capacity_stays_on_m128_across_all_member_counts() -> Result<()> {
         let policy = Exl3RowPolicy::for_geometry(ExpertGeometry::ERNIE55_FLASH);
         let max_rows = cuteafd_loader::families::ernie55_flash::fit::DRAFT_EXPERT_ROWS;
         assert_eq!(max_rows, 112);
         let capacities = selected_capacities(max_rows, policy, RtxSelectionPolicy::FixedCapacity)?;
-        assert_eq!(capacities, vec![1, 16, 80, 256]);
+        assert_eq!(capacities, vec![1, 16, 80, 128]);
         let usize_caps: Vec<usize> = capacities.iter().map(|&c| c as usize).collect();
 
-        // FixedCapacity keeps every draft wave (1..=16 members -> 7..=112 rows) on m256,
-        // avoiding any m80 -> m256 reduction-bucket switch between 11 and 12 members.
+        // FixedCapacity keeps every draft wave (1..=16 members -> 7..=112 rows) on cooperative m128,
+        // avoiding any reduction-bucket switch between 11 and 12 members.
         for members in [1usize, 8, 11, 12, 16] {
             let rows = members * cuteafd_ffi::ernie55_flash::dspark::WIDTH;
             let required = policy.required_capacity(rows);
@@ -1335,11 +1335,11 @@ mod tests {
                 usize_caps.iter().copied(),
                 || anyhow::bail!("FixedCapacity must not consult CanonicalDecode"),
             )?;
-            assert_eq!(capacities[index], 256, "members={members} rows={rows}");
+            assert_eq!(capacities[index], 128, "members={members} rows={rows}");
         }
         // Fail closed past the admitted ceiling.
         assert!(RtxSelectionPolicy::FixedCapacity
-            .execution_index(257, 257, usize_caps.iter().copied(), || unreachable!())
+            .execution_index(129, 129, usize_caps.iter().copied(), || unreachable!())
             .is_err());
         Ok(())
     }
