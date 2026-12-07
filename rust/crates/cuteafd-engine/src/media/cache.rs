@@ -28,9 +28,9 @@ struct Ephemeral {
 }
 
 /// Default aggregate byte cap for live ephemeral embeddings when `capacity == 0`
-/// (encode-with-no-retention mode). Comfortably admits any valid multi-image request
-/// up to the default 32768 image tokens across supported hidden widths while strictly
-/// bounding transient host RAM.
+/// (encode-with-no-retention mode). Sized for bf16 features across up to 32768 image
+/// tokens at hidden width 4096 (256 MiB) through 8192 (512 MiB); wider or fp32 towers
+/// must raise the limit via `with_ephemeral_limit`. Bounds transient host RAM.
 pub const DEFAULT_EPHEMERAL_MAX_BYTES: usize = 512 << 20;
 
 /// Host-RAM LRU. Reservations count against the byte budget before the encoder allocates.
@@ -82,9 +82,14 @@ impl EmbeddingCache {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
-    /// Bytes currently accounted to in-flight reservations and active leases when `capacity == 0`.
+    /// Live bytes currently pinned by active in-flight reservations and completed leases when `capacity == 0`.
     pub fn ephemeral_bytes(&self) -> usize {
-        self.ephemeral_bytes
+        self.ephemeral
+            .values()
+            .chain(self.ephemeral_leases.iter())
+            .filter(|entry| Arc::strong_count(&entry.pin) > 1)
+            .map(|entry| entry.bytes)
+            .sum()
     }
     pub fn hits(&self) -> u64 {
         self.hits
@@ -202,6 +207,7 @@ impl EmbeddingCache {
     ) -> Result<EmbeddingLease, MediaError> {
         let key = key.into();
         if self.capacity == 0 {
+            self.prune_reservations();
             let entry = self
                 .ephemeral
                 .get(&key)
@@ -510,9 +516,10 @@ mod tests {
             MediaError::CacheFull { needed: 5, free: 4, capacity: 12 }
         );
 
-        // Dropping the final clone immediately releases `rows1` and lets the next reserve reclaim the 8 bytes.
+        // Dropping the final clone immediately drops live `ephemeral_bytes()` to 0 and lets the next reserve reclaim the 8 bytes.
         drop(lease1_clone);
         assert!(weak1.upgrade().is_none(), "zero-capacity cache must retain no feature references");
+        assert_eq!(cache.ephemeral_bytes(), 0);
         let pin3 = cache.reserve(key(3), 12).unwrap();
         assert_eq!(
             (cache.bytes(), cache.hits(), cache.ephemeral_len(), cache.ephemeral_lease_len(), cache.ephemeral_bytes()),
@@ -520,6 +527,11 @@ mod tests {
         );
         let lease3 = cache.complete(key(3), Arc::from([3; 12])).unwrap();
         drop((pin3, lease3));
+        assert_eq!(cache.ephemeral_bytes(), 0);
+        let pin4 = cache.reserve(key(4), 4).unwrap();
+        let lease4 = cache.complete(key(4), Arc::from([4; 4])).unwrap();
+        assert_eq!((cache.ephemeral_lease_len(), cache.ephemeral_bytes()), (1, 4));
+        drop((pin4, lease4));
         cache.prune_reservations();
         assert_eq!(
             (cache.bytes(), cache.len(), cache.hits(), cache.ephemeral_len(), cache.ephemeral_lease_len(), cache.ephemeral_bytes()),
