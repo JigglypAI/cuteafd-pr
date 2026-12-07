@@ -96,6 +96,12 @@ impl<D: PushDestination<Delivered = ()>, T: PushDestination> PushDestination for
             None => self.dense.destination(offset, bytes),
         }
     }
+    fn inspect_device_fragment(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        match self.tp2_offset(offset) {
+            Some(at) => PushDestination::inspect_device_fragment(&mut self.tp2, at, bytes),
+            None => self.dense.inspect_device_fragment(offset, bytes),
+        }
+    }
     fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         if let Some(at) = self.staged(offset) { return self.dense.copy_validation(at, bytes); }
         let at = self.tp2_offset(offset).context("host tail fragment in the dense operands")?;

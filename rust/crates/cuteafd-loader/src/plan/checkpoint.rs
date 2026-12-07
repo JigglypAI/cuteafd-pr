@@ -174,6 +174,59 @@ impl Checkpoint {
         self.view.as_ref().is_some_and(CheckpointView::is_native_exlr8_v4)
     }
 
+    /// Returns the expected 128-row BF16 block `xxh64` checksums for `name` on
+    /// native EXLR8 v4 `dense/` BF16 matrices, failing closed if missing.
+    pub fn dense_block_checksums(
+        &self,
+        name: &str,
+    ) -> Result<Option<std::sync::Arc<super::exlr8::v4::DenseBlockChecksums>>> {
+        let Some(view) = self.view.as_ref().filter(|view| view.is_native_exlr8_v4()) else {
+            return Ok(None);
+        };
+        let at = self
+            .tensors
+            .binary_search_by(|tensor| tensor.meta.name.as_str().cmp(name))
+            .map_err(|_| anyhow::anyhow!("checkpoint lacks {name}"))?;
+        let tensor = &self.tensors[at];
+        let is_dense_matrix = tensor.shard.starts_with("dense/")
+            && tensor.meta.dtype == cuteafd_core::DType::Bf16
+            && tensor.meta.shape.len() == 2;
+        if !is_dense_matrix {
+            return Ok(None);
+        }
+        let checksums = view
+            .dense_block_checksums(name)
+            .with_context(|| format!("native EXLR8 v4 dense BF16 matrix {name} missing .checksum table"))?;
+        let row_bytes = tensor.meta.shape[1]
+            .checked_mul(2)
+            .context("dense matrix row byte width overflow")?;
+        ensure!(
+            checksums.shard == tensor.shard
+                && checksums.byte_offset == tensor.meta.byte_offset
+                && checksums.total_rows == tensor.meta.shape[0]
+                && checksums.row_bytes == row_bytes,
+            "native EXLR8 v4 dense checksum metadata disagrees with tensor {name}"
+        );
+        Ok(Some(checksums))
+    }
+
+    /// Location-keyed `xxh64` block checksum index covering every selected
+    /// native EXLR8 v4 `dense/` BF16 matrix in this checkpoint.
+    pub fn dense_checksum_index(
+        &self,
+    ) -> Result<Option<std::sync::Arc<super::exlr8::v4::DenseChecksumIndex>>> {
+        if !self.is_native_exlr8_v4() {
+            return Ok(None);
+        }
+        let mut index = super::exlr8::v4::DenseChecksumIndex::default();
+        for tensor in &self.tensors {
+            if let Some(checksums) = self.dense_block_checksums(&tensor.meta.name)? {
+                index.insert(self.snapshot.join(&tensor.shard), checksums)?;
+            }
+        }
+        Ok(Some(std::sync::Arc::new(index)))
+    }
+
     pub fn converts_to_fp8(&self, name: &str) -> bool {
         if !self.view.as_ref().is_some_and(|view| view.converts_to_fp8(name)) { return false; }
         // External-drafter GLMs never own the original view's native MTP core.

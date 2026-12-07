@@ -1178,6 +1178,9 @@ fn coordinator_ranks_alone_push_dense_records_exactly() -> Result<()> {
         fn destination(&self, offset: usize, bytes: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
             self.inner.destination(offset, bytes)
         }
+        fn inspect_device_fragment(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+            self.inner.inspect_device_fragment(offset, bytes)
+        }
         fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()> { self.inner.copy_validation(offset, bytes) }
         fn copied(&mut self, offset: u64, bytes: u64) -> Result<()> { self.inner.copied(offset, bytes) }
         fn done(self) -> Result<()> {

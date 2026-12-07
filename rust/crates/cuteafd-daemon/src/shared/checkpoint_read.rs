@@ -19,6 +19,9 @@ pub(crate) fn read_tensor(checkpoint: &cuteafd_loader::plan::Checkpoint, name: &
     let started = std::time::Instant::now();
     std::fs::File::open(&source_path)?.read_exact_at(&mut bytes, metadata.byte_offset)
         .with_context(|| format!("reading coordinator tensor {name}"))?;
+    if let Some(checksums) = checkpoint.dense_block_checksums(name)? {
+        checksums.verify_rows(0, &bytes)?;
+    }
     Ok(LoadedTensor { info: cuteafd_core::TensorInfo { name: name.into(), file: tensor.shard.clone(),
         dtype: metadata.dtype.clone(), shape: metadata.shape.clone(), byte_offset: metadata.byte_offset,
         byte_length: metadata.byte_length, role: cuteafd_core::TensorRole::Other, layer_id: None,

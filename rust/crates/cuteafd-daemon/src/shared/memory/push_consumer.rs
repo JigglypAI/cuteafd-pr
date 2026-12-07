@@ -27,6 +27,9 @@ pub(crate) trait PushDestination {
     fn device_bytes(&self) -> usize;
     fn check_fragment(&self, offset: u64, bytes: u64) -> Result<()>;
     fn destination(&self, offset: usize, bytes: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer>;
+    /// Optional inline inspection of host-resident push-ring payload bytes for a device fragment,
+    /// run immediately before enqueueing H2D DMA (zero mount reads, zero extra payload copy).
+    fn inspect_device_fragment(&mut self, _offset: u64, _bytes: &[u8]) -> Result<()> { Ok(()) }
     fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()>;
     /// Called only after a fragment's copy completed, before its slot is released.
     fn copied(&mut self, offset: u64, bytes: u64) -> Result<()>;
@@ -241,6 +244,10 @@ pub(crate) fn consume<'a, A: PushDestination>(
                             .saturating_sub(usize::try_from(offset)?),
                     );
                     if device_bytes > 0 {
+                        arena.inspect_device_fragment(
+                            offset,
+                            &data[source..source + device_bytes],
+                        )?;
                         dsts.push(arena.destination(usize::try_from(offset)?, device_bytes)?);
                         srcs.push(ring.payload(index, source, device_bytes)?);
                         lens.push(device_bytes);

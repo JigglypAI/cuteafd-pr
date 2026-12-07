@@ -15,6 +15,7 @@ pub struct CheckpointView {
     hybrid_codec: Option<super::Exlr8Codec>,
     exlr8_v4_manifest: Option<crate::plan::exlr8::v4::V4ManifestIdentity>,
     pmul1x: Arc<std::sync::OnceLock<crate::plan::exlr8::pmul1x::Pmul1xCatalog>>,
+    dense_checksums: Arc<std::sync::RwLock<BTreeMap<String, Arc<crate::plan::exlr8::v4::DenseBlockChecksums>>>>,
     mode: CoreView,
     original_core_dtype: Option<String>,
     config_name: String,
@@ -191,7 +192,7 @@ impl CheckpointView {
         };
         let engram_fp8 = mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()).map(Arc::new);
         let exl3_codebook = mc.as_ref().and_then(|(m, _)| m.exl3_codebook.clone());
-        Ok(Self { snapshot: snapshot.into(), hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name: config_name.into(), index_name,
+        Ok(Self { snapshot: snapshot.into(), hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), dense_checksums: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name: config_name.into(), index_name,
             quant_names, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
             metadata_digests, classification_headers: Arc::default() })
@@ -203,6 +204,39 @@ impl CheckpointView {
 
     pub fn exlr8_v4_manifest(&self) -> Option<&crate::plan::exlr8::v4::V4ManifestIdentity> {
         self.exlr8_v4_manifest.as_ref()
+    }
+
+    pub(crate) fn register_dense_block_checksums(
+        &self,
+        logical_name: String,
+        checksums: Arc<crate::plan::exlr8::v4::DenseBlockChecksums>,
+    ) -> Result<()> {
+        let mut map = self
+            .dense_checksums
+            .write()
+            .map_err(|_| anyhow::anyhow!("dense block checksums lock poisoned"))?;
+        if let Some(existing) = map.get(&logical_name) {
+            ensure!(
+                existing.as_ref() == checksums.as_ref(),
+                "native EXLR8 v4 dense checksums for {logical_name} changed after selection"
+            );
+            return Ok(());
+        }
+        map.insert(logical_name, checksums);
+        Ok(())
+    }
+
+    pub fn dense_block_checksums(
+        &self,
+        logical_name: &str,
+    ) -> Option<Arc<crate::plan::exlr8::v4::DenseBlockChecksums>> {
+        if !self.is_native_exlr8_v4() {
+            return None;
+        }
+        self.dense_checksums
+            .read()
+            .ok()
+            .and_then(|map| map.get(logical_name).cloned())
     }
 
     /// Configuration-only planners may inspect a partial HF snapshot without a weight inventory.

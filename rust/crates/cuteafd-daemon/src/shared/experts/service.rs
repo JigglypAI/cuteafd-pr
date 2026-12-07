@@ -47,7 +47,7 @@ pub(crate) async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> 
     } else { None };
     if args.encoder_only || args.audio_encoder_only {
         return tokio::task::spawn_blocking(move || -> Result<()> {
-            let view = args.attention.select(&args.snapshot)?;
+            let view = args.attention.select_with_manifest(&args.snapshot, args.exlr8_manifest.as_deref())?;
             args.attention.validate_view(&view)?;
             let (_vision, _audio, _) = crate::shared::vision::worker::start_encoders(encoder.as_ref(), audio_encoder.as_ref(),
                 &view, args.native_lib, args.device_budget_bytes as u64)?;

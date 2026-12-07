@@ -359,14 +359,23 @@ pub enum ManifestStatus {
 
 /// Inspect a `PROGRAMS.json` manifest for `tp ∈ {1, 2}`.
 ///
-/// Fails closed if any `kimi_pmul1x_k2_shared_*` entry for `tp` is malformed or only partially
-/// exported. Returns `Ok(ManifestStatus::Absent)` only when none of the 12 exports for `tp`
-/// are present yet.
+/// Fails closed if any `kimi_pmul1x_k2_shared_*` entry is unrecognized, malformed, or only
+/// partially exported for `tp`. Returns `Ok(ManifestStatus::Absent)` only when no unrecognized
+/// `kimi_pmul1x_k2_shared_*` entries exist and none of the 12 exports for `tp` are present yet.
 pub fn check_manifest(manifest: &Value, tp: usize) -> Result<ManifestStatus> {
     let specs = inventory_for_tp(tp)?;
     let programs = manifest["programs"]
         .as_array()
         .context("PROGRAMS.json missing programs array")?;
+    let expected: std::collections::HashSet<String> =
+        inventory().iter().map(|spec| spec.name()).collect();
+    if let Some(stray) = programs
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .find(|name| name.starts_with(PREFIX) && !expected.contains(*name))
+    {
+        bail!("unexpected PMUL K2 shared program {stray:?}");
+    }
     let mut found = 0usize;
     let mut missing = Vec::new();
     for spec in &specs {
@@ -1066,6 +1075,37 @@ mod tests {
         let mut with_scratch = base;
         with_scratch["scratch_bytes_at_capacity"] = json!({"rot": 16});
         assert!(validate_entry(&with_scratch, spec).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn check_manifest_fails_closed_on_unrecognized_prefix_entry() -> Result<()> {
+        let bogus_only = json!({
+            "programs": [{"name": "kimi_pmul1x_k2_shared_bogus"}]
+        });
+        for tp in [1usize, 2] {
+            let err = check_manifest(&bogus_only, tp).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("unexpected PMUL K2 shared program \"kimi_pmul1x_k2_shared_bogus\""),
+                "TP{tp}: {err}"
+            );
+        }
+
+        // Unrecognized entry alongside a complete TP2 set must also fail closed.
+        let mut complete_plus_bogus = json!({
+            "programs": inventory_for_tp(2)?.into_iter().map(manifest_entry).collect::<Vec<_>>()
+        });
+        complete_plus_bogus["programs"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "kimi_pmul1x_k2_shared_bogus"}));
+        let err = check_manifest(&complete_plus_bogus, 2).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unexpected PMUL K2 shared program \"kimi_pmul1x_k2_shared_bogus\""),
+            "{err}"
+        );
         Ok(())
     }
 

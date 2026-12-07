@@ -505,7 +505,7 @@ impl<'a> Admission<'a> {
                 ensure!(peak <= budgets[rank], "Kimi PMUL1x rank {rank} needs {peak} bytes, admitted {}", budgets[rank]);
             }
         }
-        let load = DenseLoad::push(devices[0].library);
+        let load = DenseLoad::push(devices[0].library).with_dense_checksums(checkpoint)?;
         // Dense owners and records, planned before membership.
         let policy = crate::shared::experts::rtx::push::PushPolicy::for_snapshot(&checkpoint.snapshot)?;
         let planned = policy.plan(|| -> Result<_> {
@@ -516,7 +516,13 @@ impl<'a> Admission<'a> {
             let (landed, operands, staged, steps, largest, finishes) = records.summary();
             tracing::info!(landed, operands, staged, steps, largest_step_bytes = largest, finishes,
                 "Kimi coordinator dense records planned");
-            let dense = dense::plan_records(&checkpoint.snapshot, records.clone(), &devices, peers.len())?;
+            let dense = dense::plan_records_with_checksums(
+                &checkpoint.snapshot,
+                records.clone(),
+                &devices,
+                peers.len(),
+                load.dense_checksums(),
+            )?;
             let experts = rtx.as_ref().map(|(layers, budgets, _)| -> Result<_> {
                 let workspace = self.rtx.as_ref().context("Kimi missing TP2 inventory")?.workspace;
                 let budgets = budgets.iter().map(|budget| budget.checked_sub(workspace)
@@ -567,12 +573,17 @@ impl<'a> Admission<'a> {
             Some((push, owners, records, dense)) => {
                 let (pushed, ()) = push.receive_with(devices.to_vec(), Some(catalog), peers.len(), Some(Ok(dense)), || ());
                 let pushed = policy.committed(pushed)?;
+                if pushed.is_some() {
+                    if let Some(checksums) = load.dense_checksums() {
+                        dense::verify_split_pushed_dense_blocks(&devices, &records, &checksums)?;
+                    }
+                }
                 tracing::info!(pushed = pushed.is_some(), operands = records.operands.len(), steps = records.steps.len(),
                     elapsed_ms = started.elapsed().as_millis() as u64, "Kimi coordinator dense operands landed");
                 (owners, pushed)
             }
             None => {
-                let mount = DenseLoad::mount(devices[0].library);
+                let mount = DenseLoad::mount(devices[0].library).with_dense_checksums(checkpoint)?;
                 let owners = self.record(&devices, checkpoint, &mount, &streams, memory)?;
                 mount.release();
                 tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "Kimi coordinator dense operands mounted");
@@ -674,7 +685,8 @@ impl<'a> Admission<'a> {
             "Kimi skipped-routed mount cannot contain admitted expert owners");
         check_prefix(&KimiK3Config::from_hf(&checkpoint.config)?, &self.cfg)?;
         let streams = devices.iter().zip(streams).map(|(device, stream)| (device.id, stream)).collect::<Vec<_>>();
-        let mount = crate::shared::experts::rtx::dense::DenseLoad::mount(devices[0].library);
+        let mount = crate::shared::experts::rtx::dense::DenseLoad::mount(devices[0].library)
+            .with_dense_checksums(checkpoint)?;
         let owners = self.record(&devices, checkpoint, &mount, &streams, memory)?;
         mount.release();
         self.register(&devices, owners)

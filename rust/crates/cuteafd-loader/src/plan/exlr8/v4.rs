@@ -35,6 +35,7 @@ pub const LAYERS: usize = 93;
 pub const FIRST_MOE_LAYER: usize = 1;
 pub const MOE_LAYERS: usize = 92;
 pub const DATA_START: u64 = 65_536;
+pub const DENSE_BLOCK_ROWS: usize = 128;
 pub const RECORD_CODE_BF16: i64 = 6;
 pub const RECORD_SIDE_REPLICATED: i64 = 0;
 
@@ -397,6 +398,7 @@ fn validate_dense_meta(meta: &BTreeMap<String, String>, shard: &str, contents: &
 }
 
 fn read_dense_shard(
+    view: &CheckpointView,
     snapshot: &Path,
     shard: &str,
     expected_layer: Option<usize>,
@@ -490,12 +492,13 @@ fn read_dense_shard(
             .get(&cs_key)
             .with_context(|| format!("{shard}: missing {cs_key}"))?;
         let (cs_dtype, _) = check_tensor_extent(&cs_key, cs, opened.payload_len)?;
+        let expected_blocks = n.div_ceil(DENSE_BLOCK_ROWS);
         ensure!(
-            matches!(&cs_dtype, DType::Unknown(tag) if tag == "U64") && cs.shape == [n.div_ceil(128)],
-            "{shard}: {cs_key} must be U64 [{}], found {cs_dtype:?} {:?}",
-            n.div_ceil(128),
+            matches!(&cs_dtype, DType::Unknown(tag) if tag == "U64") && cs.shape == [expected_blocks],
+            "{shard}: {cs_key} must be U64 [{expected_blocks}], found {cs_dtype:?} {:?}",
             cs.shape
         );
+        let cs_offsets = cs.data_offsets;
 
         let logical = if let Some(map) = &hf_names {
             let mapped = map
@@ -527,6 +530,32 @@ fn read_dense_shard(
             "duplicate EXLR8 v4 logical tensor {logical}"
         );
         if needed(&logical) {
+            // Read the compact U64 `.checksum` table from this already-open shard handle
+            // so production streaming verifies every 128-row BF16 block inline without reopening.
+            let cs_bytes = opened.read_range(cs_offsets[0], cs_offsets[1])?;
+            let mut checksums = Vec::with_capacity(expected_blocks);
+            for chunk in cs_bytes.chunks_exact(8) {
+                checksums.push(u64::from_le_bytes(chunk.try_into()?));
+            }
+            ensure!(
+                checksums.len() == expected_blocks,
+                "{shard}: {cs_key} decoded {} checksums, expected {expected_blocks}",
+                checksums.len()
+            );
+            let row_bytes = k
+                .checked_mul(2)
+                .context("dense matrix row byte width overflow")?;
+            view.register_dense_block_checksums(
+                logical.clone(),
+                std::sync::Arc::new(DenseBlockChecksums {
+                    shard: shard.to_owned(),
+                    stem: stem.clone(),
+                    byte_offset,
+                    total_rows: n,
+                    row_bytes,
+                    checksums,
+                }),
+            )?;
             selected_any = true;
             tensors.push(CheckpointTensor {
                 shard: shard.to_owned(),
@@ -708,6 +737,7 @@ pub(crate) fn open_checkpoint(
             continue;
         }
         let bytes = read_dense_shard(
+            view,
             snapshot,
             &shard,
             expected_layer,
@@ -750,62 +780,296 @@ pub(crate) fn open_checkpoint(
     })
 }
 
-/// Verify one 128-row BF16 matrix block checksum (`xxh64` seed 0) inside a
-/// native EXLR8 v4 `dense/` shard.
-pub fn verify_dense_block_checksum(
-    snapshot: &Path,
-    shard: &str,
-    stem: &str,
-    block_index: usize,
-) -> Result<()> {
-    let mut opened = OpenedSafetensors::open(&snapshot.join(shard))?;
-    let bf16_key = format!("{stem}.bf16");
-    let cs_key = format!("{stem}.checksum");
-    let (bf16_offsets, n, k) = {
-        let bf16 = opened
-            .header
-            .tensors
-            .get(&bf16_key)
-            .with_context(|| format!("{shard}: missing {bf16_key}"))?;
-        let (dtype, _) = check_tensor_extent(&bf16_key, bf16, opened.payload_len)?;
-        ensure!(dtype == DType::Bf16 && bf16.shape.len() == 2, "{shard}: {bf16_key} not 2D BF16");
-        (bf16.data_offsets, bf16.shape[0], bf16.shape[1])
-    };
-    let cs_offsets = {
-        let cs = opened
-            .header
-            .tensors
-            .get(&cs_key)
-            .with_context(|| format!("{shard}: missing {cs_key}"))?;
-        let (dtype, _) = check_tensor_extent(&cs_key, cs, opened.payload_len)?;
-        let blocks = n.div_ceil(128);
-        ensure!(
-            matches!(&dtype, DType::Unknown(tag) if tag == "U64") && cs.shape == [blocks],
-            "{shard}: invalid {cs_key} shape"
-        );
-        ensure!(block_index < blocks, "{shard}: block {block_index} out of range 0..{blocks}");
-        cs.data_offsets
-    };
-    let cs_pos = cs_offsets[0] + (block_index as u64) * 8;
-    let cs_bytes = opened.read_range(cs_pos, cs_pos + 8)?;
-    let expected = u64::from_le_bytes(
-        cs_bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("{shard}: {cs_key} short u64 read"))?,
-    );
+/// Compute the canonical EXLR8 v4 dense BF16 block checksum (`xxh64(bytes, 0)`).
+pub fn dense_block_xxh64(bytes: &[u8]) -> u64 {
+    xxhash_rust::xxh64::xxh64(bytes, 0)
+}
 
-    let row_start = block_index * 128;
-    let row_end = (row_start + 128).min(n);
-    let row_bytes = (k as u64).checked_mul(2).context("row byte width overflow")?;
-    let start = bf16_offsets[0] + (row_start as u64) * row_bytes;
-    let end = bf16_offsets[0] + (row_end as u64) * row_bytes;
-    let block = opened.read_range(start, end)?;
-    let actual = xxhash_rust::xxh64::xxh64(&block, 0);
-    ensure!(
-        actual == expected,
-        "{shard}:{stem} block {block_index} xxh64 mismatch: actual 0x{actual:016x} != expected 0x{expected:016x}"
-    );
-    Ok(())
+/// Expected 128-row BF16 block `xxh64(block_bytes, 0)` checksums for one
+/// native EXLR8 v4 `dense/` matrix (`[total_rows, row_bytes / 2]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenseBlockChecksums {
+    pub shard: String,
+    pub stem: String,
+    pub byte_offset: u64,
+    pub total_rows: usize,
+    pub row_bytes: usize,
+    pub checksums: Vec<u64>,
+}
+
+impl DenseBlockChecksums {
+    /// Returns `true` when `rows` starts and ends on 128-row checksum block
+    /// boundaries (the final block may be shorter than 128 rows when ending at `total_rows`).
+    pub fn is_block_aligned(&self, rows: Range<usize>) -> bool {
+        rows.start < rows.end
+            && rows.end <= self.total_rows
+            && rows.start % DENSE_BLOCK_ROWS == 0
+            && (rows.end % DENSE_BLOCK_ROWS == 0 || rows.end == self.total_rows)
+    }
+
+    /// Exact row range covered by checksum block `block_index`.
+    pub fn block_row_range(&self, block_index: usize) -> Result<Range<usize>> {
+        ensure!(
+            block_index < self.checksums.len(),
+            "{}:{} block {block_index} out of range 0..{}",
+            self.shard,
+            self.stem,
+            self.checksums.len()
+        );
+        let start = block_index * DENSE_BLOCK_ROWS;
+        let end = (start + DENSE_BLOCK_ROWS).min(self.total_rows);
+        Ok(start..end)
+    }
+
+    /// Exact full-row byte length of checksum block `block_index`.
+    pub fn block_byte_len(&self, block_index: usize) -> Result<usize> {
+        let rows = self.block_row_range(block_index)?;
+        rows.len()
+            .checked_mul(self.row_bytes)
+            .context("dense block byte extent overflow")
+    }
+
+    /// Smallest block-aligned row range enclosing `rows`.
+    pub fn enclosing_row_range(&self, rows: Range<usize>) -> Result<Range<usize>> {
+        ensure!(
+            rows.start < rows.end && rows.end <= self.total_rows,
+            "{}:{} row range {rows:?} outside 0..{}",
+            self.shard,
+            self.stem,
+            self.total_rows
+        );
+        let first_block = rows.start / DENSE_BLOCK_ROWS;
+        let last_block = (rows.end - 1) / DENSE_BLOCK_ROWS;
+        let start = first_block * DENSE_BLOCK_ROWS;
+        let end = ((last_block + 1) * DENSE_BLOCK_ROWS).min(self.total_rows);
+        Ok(start..end)
+    }
+
+    /// Verify one complete 128-row block in memory (`xxh64(bytes, 0)`).
+    pub fn verify_block(&self, block_index: usize, bytes: &[u8]) -> Result<()> {
+        let expected_len = self.block_byte_len(block_index)?;
+        ensure!(
+            bytes.len() == expected_len,
+            "{}:{} block {block_index} byte length {} differs from expected {expected_len}",
+            self.shard,
+            self.stem,
+            bytes.len()
+        );
+        let actual = xxhash_rust::xxh64::xxh64(bytes, 0);
+        let expected = self.checksums[block_index];
+        ensure!(
+            actual == expected,
+            "{}:{} block {block_index} xxh64 mismatch: actual 0x{actual:016x} != expected 0x{expected:016x}",
+            self.shard,
+            self.stem
+        );
+        Ok(())
+    }
+
+    /// Verify a contiguous, block-aligned buffer of full-width rows starting at `start_row`.
+    pub fn verify_rows(&self, start_row: usize, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.row_bytes > 0 && bytes.len() % self.row_bytes == 0,
+            "{}:{} byte slice ({} B) is not a multiple of row width {} B",
+            self.shard,
+            self.stem,
+            bytes.len(),
+            self.row_bytes
+        );
+        let rows = bytes.len() / self.row_bytes;
+        let end_row = start_row
+            .checked_add(rows)
+            .context("dense row range overflow")?;
+        let mut verifier = self.stream_verifier(start_row, end_row)?;
+        verifier.update_rows(start_row..end_row, bytes)?;
+        verifier.finish()
+    }
+
+    /// Create an inline streaming verifier covering full-width rows `start_row..end_row`.
+    pub fn stream_verifier(&self, start_row: usize, end_row: usize) -> Result<DenseBlockStreamVerifier<'_>> {
+        ensure!(
+            self.is_block_aligned(start_row..end_row),
+            "{}:{} row range {start_row}..{end_row} is not aligned to {DENSE_BLOCK_ROWS}-row checksum blocks (total_rows={})",
+            self.shard,
+            self.stem,
+            self.total_rows
+        );
+        Ok(DenseBlockStreamVerifier {
+            checksums: self,
+            next_row: start_row,
+            end_row,
+            current_block: start_row / DENSE_BLOCK_ROWS,
+            hasher: xxhash_rust::xxh64::Xxh64::new(0),
+        })
+    }
+}
+
+/// Streaming row-chunk `xxh64` verifier for inline verification while dense BF16
+/// payloads are read from a single open shard handle (zero double-reading).
+pub struct DenseBlockStreamVerifier<'a> {
+    checksums: &'a DenseBlockChecksums,
+    next_row: usize,
+    end_row: usize,
+    current_block: usize,
+    hasher: xxhash_rust::xxh64::Xxh64,
+}
+
+impl DenseBlockStreamVerifier<'_> {
+    /// Feed the next contiguous full-width row chunk `rows` and verify every completed 128-row block.
+    pub fn update_rows(&mut self, rows: Range<usize>, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            rows.start == self.next_row && rows.start < rows.end && rows.end <= self.end_row,
+            "{}:{} out-of-order dense row chunk {rows:?} (expected start {}, end <= {})",
+            self.checksums.shard,
+            self.checksums.stem,
+            self.next_row,
+            self.end_row
+        );
+        let expected_bytes = rows
+            .len()
+            .checked_mul(self.checksums.row_bytes)
+            .context("dense row chunk byte overflow")?;
+        ensure!(
+            bytes.len() == expected_bytes,
+            "{}:{} row chunk {rows:?} length {} differs from expected {expected_bytes}",
+            self.checksums.shard,
+            self.checksums.stem,
+            bytes.len()
+        );
+        let mut pos = 0usize;
+        while self.next_row < rows.end {
+            let block_end =
+                ((self.current_block + 1) * DENSE_BLOCK_ROWS).min(self.checksums.total_rows);
+            let take_rows = (rows.end - self.next_row).min(block_end - self.next_row);
+            let take_bytes = take_rows * self.checksums.row_bytes;
+            self.hasher.update(&bytes[pos..pos + take_bytes]);
+            pos += take_bytes;
+            self.next_row += take_rows;
+            if self.next_row == block_end {
+                let actual = self.hasher.digest();
+                let expected = self.checksums.checksums[self.current_block];
+                ensure!(
+                    actual == expected,
+                    "{}:{} block {} xxh64 mismatch: actual 0x{actual:016x} != expected 0x{expected:016x}",
+                    self.checksums.shard,
+                    self.checksums.stem,
+                    self.current_block
+                );
+                self.current_block += 1;
+                self.hasher = xxhash_rust::xxh64::Xxh64::new(0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Assert every row in the verifier's declared range was streamed and verified.
+    pub fn finish(self) -> Result<()> {
+        ensure!(
+            self.next_row == self.end_row,
+            "{}:{} dense checksum verification incomplete: stopped at row {} of {}",
+            self.checksums.shard,
+            self.checksums.stem,
+            self.next_row,
+            self.end_row
+        );
+        Ok(())
+    }
+}
+
+/// Incremental byte-level `xxh64(block, 0)` hasher for one 128-row dense BF16 block,
+/// verifying arbitrary sequential byte fragments (e.g., network push ring slots) with
+/// zero intermediate payload buffering.
+pub struct DenseBlockByteHasher {
+    checksums: std::sync::Arc<DenseBlockChecksums>,
+    block_index: usize,
+    expected_bytes: usize,
+    fed_bytes: usize,
+    hasher: xxhash_rust::xxh64::Xxh64,
+}
+
+impl DenseBlockByteHasher {
+    pub fn new(checksums: std::sync::Arc<DenseBlockChecksums>, block_index: usize) -> Result<Self> {
+        let expected_bytes = checksums.block_byte_len(block_index)?;
+        Ok(Self {
+            checksums,
+            block_index,
+            expected_bytes,
+            fed_bytes: 0,
+            hasher: xxhash_rust::xxh64::Xxh64::new(0),
+        })
+    }
+
+    /// Feed the next sequential byte fragment. Returns `Ok(true)` when the block is
+    /// complete and its `xxh64` matches; fails closed on mismatch or overflow.
+    pub fn update(&mut self, bytes: &[u8]) -> Result<bool> {
+        let next = self
+            .fed_bytes
+            .checked_add(bytes.len())
+            .context("dense block byte count overflow")?;
+        ensure!(
+            next <= self.expected_bytes,
+            "{}:{} block {} received {next} B > expected {} B",
+            self.checksums.shard,
+            self.checksums.stem,
+            self.block_index,
+            self.expected_bytes
+        );
+        self.hasher.update(bytes);
+        self.fed_bytes = next;
+        if self.fed_bytes == self.expected_bytes {
+            let actual = self.hasher.digest();
+            let expected = self.checksums.checksums[self.block_index];
+            ensure!(
+                actual == expected,
+                "{}:{} block {} xxh64 mismatch: actual 0x{actual:016x} != expected 0x{expected:016x}",
+                self.checksums.shard,
+                self.checksums.stem,
+                self.block_index
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+/// Location-keyed lookup of native EXLR8 v4 `dense/` BF16 block checksums
+/// (`(absolute_shard_path, tensor_byte_offset)`), shared across mount and push loaders.
+#[derive(Debug, Clone, Default)]
+pub struct DenseChecksumIndex {
+    by_location: BTreeMap<(PathBuf, u64), std::sync::Arc<DenseBlockChecksums>>,
+}
+
+impl DenseChecksumIndex {
+    pub fn insert(
+        &mut self,
+        shard_path: PathBuf,
+        checksums: std::sync::Arc<DenseBlockChecksums>,
+    ) -> Result<()> {
+        let key = (shard_path, checksums.byte_offset);
+        if let Some(existing) = self.by_location.get(&key) {
+            ensure!(
+                existing.as_ref() == checksums.as_ref(),
+                "conflicting dense checksum entries at {}@{}",
+                key.0.display(),
+                key.1
+            );
+            return Ok(());
+        }
+        self.by_location.insert(key, checksums);
+        Ok(())
+    }
+
+    pub fn get(&self, path: &Path, byte_offset: u64) -> Option<&std::sync::Arc<DenseBlockChecksums>> {
+        self.by_location.get(&(path.to_path_buf(), byte_offset))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_location.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_location.len()
+    }
 }
 
 /// Exact quantized persistent device layout for one layer's native K2 `pmul1x-f16`
@@ -1137,65 +1401,86 @@ mod tests {
 
     #[test]
     fn dense_block_checksum_verifies_real_xxh64_and_rejects_corrupted_byte() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let rows = 128usize;
+        let rows = 160usize; // 1 full 128-row block + 32-row tail block
         let cols = 64usize;
-        let mut payload = Vec::with_capacity(rows * cols * 2);
+        let row_bytes = cols * 2;
+        let mut payload = Vec::with_capacity(rows * row_bytes);
         for i in 0..(rows * cols) {
             let bits = (0x3c00u16).wrapping_add((i as u16).wrapping_mul(17));
             payload.extend_from_slice(&bits.to_le_bytes());
         }
-        let expected_hash = xxhash_rust::xxh64::xxh64(&payload, 0);
-        let record: [i64; 8] = [RECORD_CODE_BF16, rows as i64, cols as i64, 0, 0, 0, 0, 0];
-        let mut record_bytes = Vec::with_capacity(64);
-        for word in record {
-            record_bytes.extend_from_slice(&word.to_le_bytes());
-        }
-        let shard = "dense/exlr8-dense-000.safetensors";
-        write_safetensors(
-            &dir.path().join(shard),
-            BTreeMap::new(),
-            &[
-                ("self_attn.q_proj.bf16", "BF16", &[rows, cols], &payload),
-                ("self_attn.q_proj.record", "I64", &[8], &record_bytes),
-                (
-                    "self_attn.q_proj.checksum",
-                    "U64",
-                    &[1],
-                    &expected_hash.to_le_bytes(),
-                ),
-            ],
-        )?;
-        verify_dense_block_checksum(dir.path(), shard, "self_attn.q_proj", 0)?;
+        let block0_bytes = 128 * row_bytes;
+        let cs0 = xxhash_rust::xxh64::xxh64(&payload[..block0_bytes], 0);
+        let cs1 = xxhash_rust::xxh64::xxh64(&payload[block0_bytes..], 0);
+        let checksums = std::sync::Arc::new(DenseBlockChecksums {
+            shard: "dense/exlr8-dense-000.safetensors".into(),
+            stem: "self_attn.q_proj".into(),
+            byte_offset: DATA_START,
+            total_rows: rows,
+            row_bytes,
+            checksums: vec![cs0, cs1],
+        });
 
-        // Flip one bit in the BF16 payload and confirm fail-closed xxh64 mismatch.
-        let mut corrupted = payload;
-        corrupted[13] ^= 0x01;
-        write_safetensors(
-            &dir.path().join(shard),
-            BTreeMap::new(),
-            &[
-                ("self_attn.q_proj.bf16", "BF16", &[rows, cols], &corrupted),
-                ("self_attn.q_proj.record", "I64", &[8], &record_bytes),
-                (
-                    "self_attn.q_proj.checksum",
-                    "U64",
-                    &[1],
-                    &expected_hash.to_le_bytes(),
-                ),
-            ],
-        )?;
-        assert!(
-            verify_dense_block_checksum(dir.path(), shard, "self_attn.q_proj", 0)
-                .unwrap_err()
-                .to_string()
-                .contains("xxh64 mismatch")
-        );
+        // Single-shot whole-matrix verification passes.
+        checksums.verify_rows(0, &payload)?;
+        assert_eq!(checksums.enclosing_row_range(10..48)?, 0..128);
+        assert_eq!(checksums.enclosing_row_range(130..160)?, 128..160);
+
+        // Multi-chunk streaming across non-128-aligned chunk boundaries (e.g. 50 rows at a time).
+        let mut stream = checksums.stream_verifier(0, rows)?;
+        for start in (0..rows).step_by(50) {
+            let end = (start + 50).min(rows);
+            stream.update_rows(start..end, &payload[start * row_bytes..end * row_bytes])?;
+        }
+        stream.finish()?;
+
+        // Incremental byte-fragment verifier (push ring slots).
+        let mut byte_hasher = DenseBlockByteHasher::new(checksums.clone(), 0)?;
+        for (i, chunk) in payload[..block0_bytes].chunks(4096).enumerate() {
+            let done = byte_hasher.update(chunk)?;
+            assert_eq!(done, (i + 1) * 4096 >= block0_bytes);
+        }
+
+        // Flip one bit in block 0 and in tail block 1 -> fail-closed xxh64 mismatch on every verifier.
+        for flip_at in [13usize, block0_bytes + 7] {
+            let mut corrupted = payload.clone();
+            corrupted[flip_at] ^= 0x01;
+            let err = checksums.verify_rows(0, &corrupted).unwrap_err();
+            assert!(err.to_string().contains("xxh64 mismatch"), "{err}");
+
+            let mut stream = checksums.stream_verifier(0, rows)?;
+            let mut failed = false;
+            for start in (0..rows).step_by(37) {
+                let end = (start + 37).min(rows);
+                if let Err(err) =
+                    stream.update_rows(start..end, &corrupted[start * row_bytes..end * row_bytes])
+                {
+                    assert!(err.to_string().contains("xxh64 mismatch"), "{err}");
+                    failed = true;
+                    break;
+                }
+            }
+            assert!(failed, "streaming verifier must fail on flipped byte at {flip_at}");
+        }
+
+        let mut bad_block0 = payload[..block0_bytes].to_vec();
+        bad_block0[13] ^= 0x01;
+        let mut byte_hasher = DenseBlockByteHasher::new(checksums.clone(), 0)?;
+        let mut failed = false;
+        for chunk in bad_block0.chunks(4096) {
+            if let Err(err) = byte_hasher.update(chunk) {
+                assert!(err.to_string().contains("xxh64 mismatch"), "{err}");
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "byte-level hasher must fail closed on 1-bit flip");
         Ok(())
     }
 
     #[test]
     fn real_kimi_exlr8_k1p5_discovery_checksums_and_plan_input() -> Result<()> {
+        use std::os::unix::fs::FileExt;
         let snapshot = Path::new(
             "/mnt/sparknest/hf-home/hub/models--kindlingai--Kimi-K3.1-Pro-exlr8-k1p5/snapshots/84b2e312cd722750104c1730ec89d468ef56760b",
         );
@@ -1223,14 +1508,6 @@ mod tests {
         assert!(id1.pmul1x_sha256.is_some());
         assert!(CheckpointIdentity::from_view(&view, None).is_err());
 
-        // Real xxh64 checksum verification on dense BF16 shards.
-        verify_dense_block_checksum(snapshot, "dense/exlr8-vocab.safetensors", "embed_tokens", 0)?;
-        verify_dense_block_checksum(snapshot, "dense/exlr8-vocab.safetensors", "lm_head", 0)?;
-        verify_dense_block_checksum(snapshot, "dense/exlr8-dense-000.safetensors", "self_attn.q_proj", 0)?;
-        verify_dense_block_checksum(snapshot, "dense/exlr8-dense-000.safetensors", "mlp.gate_proj", 0)?;
-        verify_dense_block_checksum(snapshot, "dense/exlr8-dense-001.safetensors", "block_sparse_moe.gate", 0)?;
-        verify_dense_block_checksum(snapshot, "dense/exlr8-dense-003.safetensors", "self_attn.indexer.wk", 0)?;
-
         // Real xxh64 checksum verification on all 48 shared K2 units (x3 projections) for layers 1 and 92.
         let catalog = view.pmul1x_catalog()?;
         for layer in FIRST_MOE_LAYER..LAYERS {
@@ -1239,12 +1516,37 @@ mod tests {
         catalog.layer(1)?.verify_shared_k2(0..SHARED_UNITS)?;
         catalog.layer(92)?.verify_shared_k2(0..SHARED_UNITS)?;
 
-        // Full PlanInput open & census check.
+        // Full PlanInput open & census check (also populates DenseBlockChecksums during single-open read_dense_shard).
         let input = PlanInput::open_view(&view)?;
         assert_eq!(
             family::detect(input.checkpoint()).map(|f| f.id()),
             Some("kimi_k3")
         );
+        let checksum_index = input
+            .checkpoint()
+            .dense_checksum_index()?
+            .expect("native EXLR8 v4 dense checksum index");
+        assert!(!checksum_index.is_empty());
+
+        // Verify real xxh64 block 0 across representative dense shards using the production DenseBlockChecksums API.
+        for tensor_name in [
+            "language_model.model.embed_tokens.weight",
+            "language_model.lm_head.weight",
+            "language_model.model.layers.0.self_attn.q_proj.weight",
+            "language_model.model.layers.0.mlp.gate_proj.weight",
+            "language_model.model.layers.1.block_sparse_moe.gate.weight",
+            "language_model.model.layers.3.self_attn.indexer.wk.weight",
+        ] {
+            let cs = input
+                .checkpoint()
+                .dense_block_checksums(tensor_name)?
+                .with_context(|| format!("missing dense checksums for {tensor_name}"))?;
+            let block_len = cs.block_byte_len(0)?;
+            let mut buf = vec![0u8; block_len];
+            File::open(snapshot.join(&cs.shard))?.read_exact_at(&mut buf, cs.byte_offset)?;
+            cs.verify_block(0, &buf)?;
+        }
+
         let cfg = crate::families::kimi_k3::config::KimiK3Config::from_hf(&input.checkpoint().config)?;
         let core = crate::families::kimi_k3::core::CoreInventory::from_checkpoint(
             &cfg,

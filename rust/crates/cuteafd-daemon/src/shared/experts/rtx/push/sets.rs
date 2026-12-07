@@ -96,6 +96,10 @@ impl<T: PushDestination> PushDestination for Sets<T> {
         let (index, local) = self.layout.locate(offset as u64, bytes as u64)?;
         self.sets[index].destination(usize::try_from(local)?, bytes)
     }
+    fn inspect_device_fragment(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        let (index, local) = self.layout.locate(offset, bytes.len() as u64)?;
+        self.sets[index].inspect_device_fragment(local, bytes)
+    }
     fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         let (index, local) = self.layout.locate(offset, bytes.len() as u64)?;
         self.sets[index].copy_validation(local, bytes)

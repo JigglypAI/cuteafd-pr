@@ -79,39 +79,39 @@ fn serve_media(command: &mut Commands) -> Option<ServeMedia<'_>> {
 }
 
 /// Every qualified serve/golden entry stores the bundle before media or engine setup.
-fn command_attention(command: &mut Commands) -> Option<(&std::path::Path, &mut cli::CoreViewArgs)> {
+fn command_attention(command: &mut Commands) -> Option<(&std::path::Path, &mut cli::CoreViewArgs, Option<&str>)> {
     match command {
-        Commands::ServeGlmf(args) => Some((&args.engine.snapshot, &mut args.engine.attention)),
-        Commands::GlmfGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention)),
-        Commands::ServeGlm(args) => Some((&args.engine.snapshot, &mut args.engine.attention)),
-        Commands::GlmGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention)),
-        Commands::ServeKimi(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::KimiGolden(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::MinimaxGolden(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::Inkling2Golden(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::Inkling2MiniGolden(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::Hy4fGolden(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::ServeHy4f(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::Hy4Golden(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::ServeHy4(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::ServeErgo(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::ErgoGolden(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::ServeErnie55f(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::ServeInkling2(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::ServeInkling2Mini(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::ServeMinimax(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::ServeStep5(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::Step5Golden(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::ServeMuse(args) => Some((&args.snapshot, &mut args.attention)),
-        Commands::MuseGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention)),
+        Commands::ServeGlmf(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
+        Commands::GlmfGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
+        Commands::ServeGlm(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
+        Commands::GlmGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
+        Commands::ServeKimi(args) => Some((&args.snapshot, &mut args.attention, args.exlr8_manifest.as_deref())),
+        Commands::KimiGolden(args) => Some((&args.snapshot, &mut args.attention, args.exlr8_manifest.as_deref())),
+        Commands::MinimaxGolden(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::Inkling2Golden(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::Inkling2MiniGolden(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::Hy4fGolden(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ServeHy4f(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::Hy4Golden(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ServeHy4(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ServeErgo(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ErgoGolden(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ServeErnie55f(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ServeInkling2(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ServeInkling2Mini(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ServeMinimax(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ServeStep5(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::Step5Golden(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::ServeMuse(args) => Some((&args.snapshot, &mut args.attention, None)),
+        Commands::MuseGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, None)),
         _ => None,
     }
 }
 
 fn select_command_attention(command: &mut Commands,
     selected: Option<cuteafd_loader::plan::checkpoint::CheckpointView>) -> Result<()> {
-    if let Some((snapshot, attention)) = command_attention(command) {
-        let view = selected.map(Ok).unwrap_or_else(|| attention.select(snapshot))?;
+    if let Some((snapshot, attention, exlr8_manifest)) = command_attention(command) {
+        let view = selected.map(Ok).unwrap_or_else(|| attention.select_with_manifest(snapshot, exlr8_manifest))?;
         attention.validate_view(&view)?;
         attention.selected_view = Some(view);
     }
@@ -169,7 +169,7 @@ fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader::plan::Med
     audio: cuteafd_loader::plan::MediaMode) -> Result<(cuteafd_loader::plan::MediaMode, cuteafd_loader::plan::MediaMode)> {
     use cuteafd_loader::plan::MediaMode;
     // Once selected, a missing view is an error, never permission to reopen defaults.
-    let selected = command_attention(command).map(|(_, attention)| {
+    let selected = command_attention(command).map(|(_, attention, _)| {
         attention.selected_view.as_ref().context("media requires its selected checkpoint view")?.config()
     }).transpose()?;
     if matches!(command, Commands::ServeErnie55f(_)) {
@@ -407,6 +407,34 @@ mod media_defaults_tests {
         assert_eq!(resolve_vision(None, Some(MediaMode::Off)), MediaMode::Off);
         assert_eq!(resolve_vision(Some(MediaMode::Off), Some(MediaMode::Auto)), MediaMode::Off);
         assert_eq!(resolve_vision(Some(MediaMode::Spark(Some(0))), None), MediaMode::Spark(Some(0)));
+    }
+
+    #[test]
+    fn select_command_attention_forwards_exlr8_manifest_for_kimi_commands() -> anyhow::Result<()> {
+        use clap::Parser;
+        let dir = tempfile::tempdir()?;
+        super::commands::family::tests::seed_synthetic_kimi_exlr8_v4(dir.path())?;
+        let snap = dir.path().to_str().unwrap();
+
+        for argv in [
+            vec!["cuteafd", "serve-kimi", "--snapshot", snap, "--native-lib", "/lib.so", "--exlr8-manifest", "k1p5"],
+            vec!["cuteafd", "kimi-golden", "--snapshot", snap, "--native-lib", "/lib.so", "--nll", "--golden", "/g", "--save-logits", "/l", "--exlr8-manifest", "k1p5"],
+        ] {
+            let mut command = super::cli::Cli::try_parse_from(argv)?.command;
+            super::select_command_attention(&mut command, None)?;
+            let (_, attention, _) = super::command_attention(&mut command).expect("kimi attention");
+            let view = attention.selected_view.as_ref().expect("selected view");
+            assert!(view.is_native_exlr8_v4());
+            assert_eq!(view.exlr8_v4_manifest().map(|m| m.name.as_str()), Some("k1p5"));
+        }
+
+        // Omitting --exlr8-manifest on direct serve-kimi must still fail closed.
+        let mut missing = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-kimi", "--snapshot", snap, "--native-lib", "/lib.so",
+        ])?.command;
+        let err = super::select_command_attention(&mut missing, None).unwrap_err();
+        assert!(err.to_string().contains("--exlr8-manifest k1p5"), "{err:#}");
+        Ok(())
     }
 }
 

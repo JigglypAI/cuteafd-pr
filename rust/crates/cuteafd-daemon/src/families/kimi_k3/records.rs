@@ -37,6 +37,8 @@ fn rect(checkpoint: &Checkpoint, name: &str, rows: Option<std::ops::Range<usize>
         .map_err(|_| anyhow::anyhow!("Kimi coordinator checkpoint lacks {name}"))?;
     let tensor = &checkpoint.tensors[at];
     ensure!(checkpoint.weight_map.get(name) == Some(&tensor.shard), "Kimi tensor header differs from checkpoint index: {name}");
+    // Fail closed if a native EXLR8 v4 `dense/` BF16 matrix lacks its `.checksum` table.
+    let _ = checkpoint.dense_block_checksums(name)?;
     let total = if tensor.meta.shape.len() >= 2 { tensor.meta.shape[0] } else { 1 };
     let row_bytes = usize::try_from(tensor.meta.byte_length)? / total;
     let (rows, cols) = (rows.unwrap_or(0..total), cols.unwrap_or(0..row_bytes));
@@ -162,6 +164,10 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
 
     /// One rank's global weights, allocated from `layout`.
     pub fn global(&self, device: Device<'a>, layout: &GlobalLayout) -> Result<GlobalWeights<'a>> {
+        ensure!(
+            !self.checkpoint.is_native_exlr8_v4() || self.dense.has_dense_checksums(),
+            "native EXLR8 v4 Kimi global load requires dense block checksum verification"
+        );
         let ranks = self.streams.len();
         ensure!(matches!(ranks, 1 | 2) && layout.rank < ranks
             && (ranks == 1 || self.streams[0].0 != self.streams[1].0)
@@ -202,6 +208,10 @@ impl<'l, 'a> KimiRecords<'l, 'a> {
 
     pub fn layer_ranks(&self, devices: &[Device<'a>], layer: usize, layouts: &[LayerLayout])
         -> Result<Vec<LayerWeights<'a>>> {
+        ensure!(
+            !self.checkpoint.is_native_exlr8_v4() || self.dense.has_dense_checksums(),
+            "native EXLR8 v4 Kimi layer load requires dense block checksum verification"
+        );
         let ranks = devices.len();
         ensure!(matches!(ranks, 1 | 2) && layouts.len() == ranks
             && self.streams.len() == ranks && (ranks == 1 || devices[0].id != devices[1].id),

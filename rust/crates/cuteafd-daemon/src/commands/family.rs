@@ -66,9 +66,12 @@ fn snapshot_arg(args: &[String]) -> Option<&str> {
 }
 
 /// The family id of the checkpoint at `snapshot`.
-pub(crate) fn detect(snapshot: &Path) -> Result<&'static str> {
-    detect_view(&cuteafd_loader::plan::checkpoint::CheckpointView::select(snapshot,
-        cuteafd_loader::plan::checkpoint::CoreView::Original)?)
+pub(crate) fn detect(snapshot: &Path, exlr8_manifest: Option<&str>) -> Result<&'static str> {
+    detect_view(&cuteafd_loader::plan::checkpoint::CheckpointView::select_with_manifest(
+        snapshot,
+        cuteafd_loader::plan::checkpoint::CoreView::Original,
+        exlr8_manifest,
+    )?)
 }
 
 fn detect_view(view: &cuteafd_loader::plan::checkpoint::CheckpointView) -> Result<&'static str> {
@@ -89,15 +92,22 @@ pub(crate) struct ResolvedFamily {
 
 pub(crate) fn resolve(kind: Kind, args: FamilyArgs) -> Result<Option<ResolvedFamily>> {
     let mut core_view = std::env::var("CUTEAFD_CORE_VIEW").unwrap_or_else(|_| "original".into());
+    let mut exlr8_manifest: Option<String> = None;
     for (i, arg) in args.args.iter().enumerate() {
         if arg == "--core-view" { core_view = args.args.get(i + 1).context("--core-view requires a value")?.clone(); }
         else if let Some(value) = arg.strip_prefix("--core-view=") { core_view = value.into(); }
+        else if arg == "--exlr8-manifest" {
+            exlr8_manifest = Some(args.args.get(i + 1).context("--exlr8-manifest requires a value")?.clone());
+        } else if let Some(value) = arg.strip_prefix("--exlr8-manifest=") {
+            exlr8_manifest = Some(value.into());
+        }
     }
     let attention = crate::cli::CoreViewArgs { core_view: core_view.parse()?, ..Default::default() };
     let wants_help = args.args.iter().any(|a| a == "--help" || a == "-h");
     // Detection and the eventual family command consume this same immutable bundle.
     let view = snapshot_arg(&args.args).filter(|_| args.family.is_none())
-        .map(|snapshot| attention.select(Path::new(snapshot))).transpose()?;
+        .map(|snapshot| attention.select_with_manifest(Path::new(snapshot), exlr8_manifest.as_deref()))
+        .transpose()?;
     if let Some(view) = &view { attention.validate_view(view)?; }
     let family = match (&args.family, snapshot_arg(&args.args)) {
         (Some(family), _) => family.clone(),
@@ -137,7 +147,7 @@ fn argv(kind: Kind, args: FamilyArgs) -> Result<Option<Vec<String>>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn args(family: Option<&str>, rest: &[&str]) -> FamilyArgs {
@@ -275,5 +285,110 @@ mod tests {
                 assert!(cli.find_subcommand(golden).is_some(), "{golden}");
             }
         }
+    }
+
+    pub(crate) fn seed_synthetic_kimi_exlr8_v4(snapshot: &Path) -> Result<()> {
+        use cuteafd_loader::plan::exlr8::{pmul1x, v4};
+        let mut cfg = cuteafd_loader::plan::testing::kimi_k3_config();
+        cfg["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
+        let full_attn = cfg["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
+        cfg["text_config"]["dsa_config"] = serde_json::json!({
+            "dsa_layers": full_attn,
+            "index_num_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "index_rope_dim": 0,
+            "index_k_norm_type": "layernorm",
+            "index_topk_freq": 1,
+            "index_skip_topk_offset": 1,
+        });
+        std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&cfg)?)?;
+
+        let experts_dir = snapshot.join("experts");
+        std::fs::create_dir_all(&experts_dir)?;
+        let header = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": {
+                "format": v4::FORMAT,
+                "scheme": v4::SCHEME,
+                "model": v4::MODEL,
+            }
+        }))?;
+        let mut index_bytes = Vec::with_capacity(8 + header.len());
+        index_bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        index_bytes.extend_from_slice(&header);
+        std::fs::write(experts_dir.join("exlr8-layer-001.index.safetensors"), index_bytes)?;
+
+        let manifests_dir = snapshot.join("manifests");
+        std::fs::create_dir_all(&manifests_dir)?;
+        let routed_row = vec![1.5f64; pmul1x::UNITS];
+        let gate_up = vec![routed_row; pmul1x::EXPERTS];
+        let down = vec![1.5f64; pmul1x::EXPERTS];
+        let shared_gu = vec![2.0f64; v4::SHARED_UNITS];
+        let mut layers = serde_json::Map::new();
+        for layer in v4::FIRST_MOE_LAYER..v4::LAYERS {
+            layers.insert(
+                layer.to_string(),
+                serde_json::json!({
+                    "gate": &gate_up,
+                    "up": &gate_up,
+                    "down": &down,
+                    "shared": { "gate": &shared_gu, "up": &shared_gu, "down": 2.0 },
+                }),
+            );
+        }
+        let manifest = serde_json::json!({
+            "format": v4::MANIFEST_FORMAT,
+            "name": "k1p5",
+            "version": "1",
+            "source": "moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
+            "requires": {
+                "trellis": ["k1p5 pmul1x-f16", "k2 pmul1x-f16"],
+                "stores": [],
+                "mixing": "none",
+            },
+            "layers": layers,
+        });
+        std::fs::write(
+            manifests_dir.join("exlr8-manifest-k1p5.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn native_exlr8_v4_family_autodetect_honors_manifest_and_refuses_omission() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        seed_synthetic_kimi_exlr8_v4(dir.path())?;
+        let snap = dir.path().to_str().unwrap();
+
+        // Both `--exlr8-manifest k1p5` and `--exlr8-manifest=k1p5` detect kimi_k3 without `--family`.
+        let separate = resolve(Kind::Serve, args(None, &["--snapshot", snap, "--exlr8-manifest", "k1p5"]))?
+            .expect("resolved serve");
+        assert_eq!(separate.argv, ["cuteafd", "serve-kimi", "--snapshot", snap, "--exlr8-manifest", "k1p5"]);
+        assert!(separate.view.as_ref().is_some_and(|v| v.is_native_exlr8_v4()));
+
+        let equals = resolve(Kind::Serve, args(None, &[&format!("--snapshot={snap}"), "--exlr8-manifest=k1p5"]))?
+            .expect("resolved serve with equals");
+        assert_eq!(equals.argv, ["cuteafd", "serve-kimi", &format!("--snapshot={snap}"), "--exlr8-manifest=k1p5"]);
+        assert!(equals.view.as_ref().is_some_and(|v| v.is_native_exlr8_v4()));
+
+        let golden = resolve(Kind::Golden, args(None, &["--snapshot", snap, "--exlr8-manifest", "k1p5"]))?
+            .expect("resolved golden");
+        assert_eq!(golden.argv, ["cuteafd", "kimi-golden", "--snapshot", snap, "--exlr8-manifest", "k1p5"]);
+        assert!(golden.view.as_ref().is_some_and(|v| v.is_native_exlr8_v4()));
+
+        // Direct `detect` honors manifest and refuses omission.
+        assert_eq!(detect(dir.path(), Some("k1p5"))?, "kimi_k3");
+        let err = detect(dir.path(), None).unwrap_err();
+        assert!(err.to_string().contains("--exlr8-manifest k1p5"), "{err:#}");
+
+        // Omitting `--exlr8-manifest` still fails closed.
+        let err = resolve(Kind::Serve, args(None, &["--snapshot", snap])).err().expect("missing manifest must fail");
+        assert!(err.to_string().contains("--exlr8-manifest k1p5"), "{err:#}");
+
+        // Missing value after `--exlr8-manifest` fails cleanly.
+        let err = resolve(Kind::Serve, args(None, &["--snapshot", snap, "--exlr8-manifest"])).err().expect("missing value");
+        assert!(err.to_string().contains("--exlr8-manifest requires a value"), "{err:#}");
+        Ok(())
     }
 }
