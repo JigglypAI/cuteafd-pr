@@ -305,8 +305,10 @@ fn bind_core_live_decode<'a>(
     )
 }
 
-/// GLM 5.3 / Mistral Large 4 projection and trellis decode skinny-row thresholds
-/// validated against the active zero-waste bucket ladder (`check_bucket_thresholds`).
+/// Static conservative baseline of GLM 5.3 / Mistral Large 4 projection and trellis
+/// decode skinny-row thresholds merged with the manifest-derived thresholds from
+/// [`core_projections_thresholds`] inside `set_decode_graph_buckets` before calling
+/// `check_bucket_thresholds`.
 pub(super) fn glm_projection_thresholds() -> Vec<crate::shared::decode_graph::ProjectionThreshold> {
     use crate::shared::decode_graph::ProjectionThreshold;
     vec![
@@ -1152,6 +1154,28 @@ mod tests {
             let body = src.split("#[cfg(test)]").next().unwrap_or(src);
             assert!(!body.contains("awaits #309"), "{name} still has a #309 placeholder blocker");
         }
+    }
+
+    #[test]
+    fn glm_projection_thresholds_cover_manifest_and_catch_unaligned_manifest_edges() -> Result<()> {
+        let buckets = crate::shared::decode_graph::zero_waste_row_buckets(super::super::engine::DECODE_ROWS);
+        let baseline = glm_projection_thresholds();
+        // Every baseline threshold must align with the canonical bucket ladder.
+        crate::shared::decode_graph::check_bucket_thresholds(buckets, &baseline)?;
+        // Every canonical trellis edge (8, 16, 32, 48) and draft BF16 / FP8 edge is present.
+        for (name, rows) in [
+            ("trellis.m8", 8), ("trellis.m16", 16), ("trellis.m32", 32), ("trellis.m48", 48),
+            ("bf16.decode_gemv", 8), ("fp8.decode_gemv", 16),
+        ] {
+            assert!(baseline.iter().any(|t| t.name == name && t.skinny_rows == rows),
+                "missing baseline threshold ({name}, {rows})");
+        }
+        // Runtime startup merges manifest-derived `core_projections_thresholds` on top of the
+        // baseline: a manifest declaring a non-bucket edge (e.g. 24) must fail closed.
+        let mut drifted = baseline;
+        drifted.push(crate::shared::decode_graph::ProjectionThreshold { name: "dense_trellis", skinny_rows: 24 });
+        assert!(crate::shared::decode_graph::check_bucket_thresholds(buckets, &drifted).is_err());
+        Ok(())
     }
 }
 

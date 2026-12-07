@@ -738,7 +738,6 @@ pub(crate) struct GlmEngine<'a> {
     pub(crate) width_taps: RefCell<Option<Vec<WidthTap>>>,
     graphs: RefCell<crate::shared::decode_graph::GraphBank<GraphKey, GraphExec<'a>>>,
     use_graphs: bool,
-    decode_graph_buckets: DecodeGraphBuckets,
     decode_buckets_active: Cell<bool>,
     /// Per-rank device pointer to `DecodeStepHeader.live_rows` (`u32`) while recording/running
     /// a zero-waste bucketed decode graph segment; null outside bucketed capture.
@@ -933,7 +932,6 @@ impl<'a> GlmEngine<'a> {
             exchange_host: RefCell::new([0.0; 4]), width_taps: RefCell::new(None),
             graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),
             use_graphs: true,
-            decode_graph_buckets: DecodeGraphBuckets::Auto,
             decode_buckets_active: Cell::new(false),
             active_live_rows_ptr: [Cell::new(std::ptr::null()), Cell::new(std::ptr::null())],
             expert_usage: None, usage_lookup: None, usage_active: Cell::new(false), graph_cycles: RefCell::new(None), graphs_ready: Cell::new(false), drafter: None, draft_window_marks: 0, draft_core_head: None, target_core_head: None, embedding, fp8_prefill: Default::default(), selection_dump: None })
@@ -1232,7 +1230,6 @@ impl<'a> GlmEngine<'a> {
     /// Returns whether bucketed decode graphs are active.
     pub(crate) fn set_decode_graph_buckets(&mut self, mode: DecodeGraphBuckets) -> Result<bool> {
         let effective = Self::effective_mode(mode, Self::QUALIFIED);
-        self.decode_graph_buckets = mode;
         let buckets = zero_waste_row_buckets(DECODE_ROWS);
         let family = self.cfg.family_id();
         // Base projection thresholds depend only on already-loaded base specs; collecting them

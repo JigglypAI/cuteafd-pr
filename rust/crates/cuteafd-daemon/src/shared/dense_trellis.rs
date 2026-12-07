@@ -359,8 +359,8 @@ pub(crate) fn retain_partial(narrow: &F32Bf16Narrow<'_>, source: Buffer, destina
 ///
 /// # Safety
 /// `source`, `destination`, and `stream` belong to the active device and remain
-/// live through the ordered launch; `live_rows` (when non-null) points to a
-/// live 4-byte aligned `u32`.
+/// live through the ordered launch; `live_rows` points to a live 4-byte aligned
+/// `u32` (never null).
 pub(crate) unsafe fn retain_partial_live(
     narrow: &F32Bf16Narrow<'_>,
     source: Buffer,
@@ -371,6 +371,7 @@ pub(crate) unsafe fn retain_partial_live(
     stream: *mut c_void,
 ) -> Result<()> {
     let elements = rows.checked_mul(width).context("K6 live partial extent overflow")?;
+    ensure!(!live_rows.is_null(), "K6 retained partial null live_rows pointer");
     ensure!(live_rows as usize % 4 == 0, "K6 retained partial unaligned live_rows pointer");
     validate_retained_partial(source, destination, elements)?;
     // SAFETY: validated distinct full-bucket typed extents, alignment, flags, and device;
@@ -564,7 +565,11 @@ mod retained_tests {
             );
         }
 
-        // Unaligned `live_rows` pointer rejected before `launch_live`.
+        // Null or unaligned `live_rows` pointer rejected before `launch_live`.
+        let err = unsafe {
+            retain_partial_live(&narrow, source, destination, 4, 8, std::ptr::null(), stream)
+        }.unwrap_err();
+        assert!(err.to_string().contains("null live_rows"), "{err:#}");
         let err = unsafe {
             retain_partial_live(&narrow, source, destination, 4, 8, 1usize as *const u32, stream)
         }.unwrap_err();
