@@ -138,6 +138,14 @@ impl HostLanding {
         unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), (self.address as *mut u8).add(at), source.len()); }
         Ok(())
     }
+
+    /// Read-only view of the landed pinned bytes (valid once all rank copies completed,
+    /// before publication).
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        // SAFETY: the recording loader retains this pinned owner through commit and
+        // callers read it only after every rank copy targeting this landing has completed.
+        unsafe { std::slice::from_raw_parts(self.address as *const u8, self.bytes) }
+    }
 }
 pub(crate) struct HostAllocation<'a> {
     pub(crate) library: &'a NativeLibrary,

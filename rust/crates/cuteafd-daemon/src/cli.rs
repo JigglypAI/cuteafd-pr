@@ -475,7 +475,7 @@ pub(crate) struct PlanArgs {
     #[command(flatten)]
     pub attention: CoreViewArgs,
     /// Published EXLR8 manifest name (defaults to bit325).
-    #[arg(long)]
+    #[arg(long, env = "EXLR8_MANIFEST")]
     pub(crate) exlr8_manifest: Option<String>,
     /// Native EXLR8 trellis prefill activations the layout charges (default a16); a8 adds every
     /// prefill lane's MX8 records, as `serve-glm --exlr8-prefill-activations a8` admits them.
@@ -851,7 +851,7 @@ pub(crate) struct NativeExpertDaemonArgs {
     #[arg(long)]
     pub(crate) snapshot: PathBuf,
     /// Published native EXLR8 manifest; binds the worker bootstrap identity.
-    #[arg(long)]
+    #[arg(long, env = "EXLR8_MANIFEST")]
     pub(crate) exlr8_manifest: Option<String>,
     /// Native EXLR8 routed expert prefill activations; decode (`rows <= 64`) always keeps A16.
     #[arg(long, value_parser = exlr8_prefill_activations_parser(), default_value_t = crate::shared::experts::exlr8::Exlr8PrefillActivations::A16)]

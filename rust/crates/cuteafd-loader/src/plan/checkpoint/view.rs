@@ -229,14 +229,15 @@ impl CheckpointView {
     pub fn dense_block_checksums(
         &self,
         logical_name: &str,
-    ) -> Option<Arc<crate::plan::exlr8::v4::DenseBlockChecksums>> {
+    ) -> Result<Option<Arc<crate::plan::exlr8::v4::DenseBlockChecksums>>> {
         if !self.is_native_exlr8_v4() {
-            return None;
+            return Ok(None);
         }
-        self.dense_checksums
+        let map = self
+            .dense_checksums
             .read()
-            .ok()
-            .and_then(|map| map.get(logical_name).cloned())
+            .map_err(|_| anyhow::anyhow!("dense block checksums lock poisoned"))?;
+        Ok(map.get(logical_name).cloned())
     }
 
     /// Configuration-only planners may inspect a partial HF snapshot without a weight inventory.
@@ -316,4 +317,46 @@ impl CheckpointView {
         Ok(())
     }
     pub fn index_path(&self) -> PathBuf { self.snapshot.join(&self.index_name) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_block_checksums_propagates_poisoned_lock_as_error() {
+        let view = CheckpointView {
+            snapshot: PathBuf::from("/unused"),
+            hybrid_codec: Some(super::super::Exlr8Codec::Pmul1xF16K1p5),
+            exlr8_v4_manifest: Some(crate::plan::exlr8::v4::V4ManifestIdentity {
+                name: "k1p5".into(),
+                sha256: "0".repeat(64),
+                source: "test/source".into(),
+            }),
+            pmul1x: Arc::default(),
+            dense_checksums: Arc::default(),
+            mode: CoreView::Original,
+            original_core_dtype: None,
+            config_name: "config.json".into(),
+            index_name: "model.safetensors.index.json".into(),
+            quant_names: Vec::new(),
+            fingerprint: String::new(),
+            metadata_digests: BTreeMap::new(),
+            config: Arc::new(Value::Null),
+            quantize_config: None,
+            weight_map: None,
+            fp8_tensors: Arc::default(),
+            engram_fp8: None,
+            exl3_codebook: None,
+            classification_headers: Arc::default(),
+        };
+        let lock = view.dense_checksums.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = lock.write().unwrap();
+            panic!("intentional lock poison");
+        })
+        .join();
+        let err = view.dense_block_checksums("language_model.model.embed_tokens.weight").unwrap_err();
+        assert!(err.to_string().contains("dense block checksums lock poisoned"), "{err:#}");
+    }
 }

@@ -417,6 +417,7 @@ impl crate::shared::memory::push_consumer::PushDestination for HostDense {
         Ok(cuteafd_ffi::CuteafdDeviceBuffer { ptr: self.image[offset..offset + bytes].as_ptr() as *mut _, bytes,
             device_id: self.device, flags: 0 })
     }
+    fn inspect_device_fragment(&mut self, _: u64, _: &[u8]) -> Result<()> { Ok(()) }
     fn copy_validation(&mut self, _: u64, _: &[u8]) -> Result<()> { anyhow::bail!("dense has no host tail") }
     fn copied(&mut self, _: u64, _: u64) -> Result<()> { Ok(()) }
     fn done(self) -> Result<()> {

@@ -29,7 +29,7 @@ pub(crate) struct GoldenArgs {
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))] prefill_waves: Option<u8>,
     #[arg(long)] pub(crate) snapshot: PathBuf,
     /// Published EXLR8 v4 manifest name (e.g. `k1p5`) for native EXLR8 Kimi checkpoints.
-    #[arg(long)] pub(crate) exlr8_manifest: Option<String>,
+    #[arg(long, env = "EXLR8_MANIFEST")] pub(crate) exlr8_manifest: Option<String>,
     #[arg(long, env = "CUTEAFD_NATIVE_LIB")] native_lib: Option<PathBuf>,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")] manifest: PathBuf,
     /// Read-only cuteafd.kimi.layer-state/1 export, never a qualified reference panel.

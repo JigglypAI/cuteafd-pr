@@ -516,12 +516,16 @@ impl<'a> Admission<'a> {
             let (landed, operands, staged, steps, largest, finishes) = records.summary();
             tracing::info!(landed, operands, staged, steps, largest_step_bytes = largest, finishes,
                 "Kimi coordinator dense records planned");
+            let split_steps = load
+                .dense_checksums()
+                .map(|_| std::sync::Arc::new(dense::SplitPushCollector::default()));
             let dense = dense::plan_records_with_checksums(
                 &checkpoint.snapshot,
                 records.clone(),
                 &devices,
                 peers.len(),
                 load.dense_checksums(),
+                split_steps.clone(),
             )?;
             let experts = rtx.as_ref().map(|(layers, budgets, _)| -> Result<_> {
                 let workspace = self.rtx.as_ref().context("Kimi missing TP2 inventory")?.workspace;
@@ -560,22 +564,29 @@ impl<'a> Admission<'a> {
                 }
                 prepared.2.pmul_future_host_bytes = Some(future);
             }
-            Ok((prepared, owners, records, dense))
+            Ok((prepared, owners, records, dense, split_steps))
         })?;
         let (planned, ranks) = match planned {
-            Some(((push, streams, ranks), owners, records, dense)) => (Some((push, owners, records, dense)), Some((streams, ranks))),
+            Some(((push, streams, ranks), owners, records, dense, split_steps)) => {
+                (Some((push, owners, records, dense, split_steps)), Some((streams, ranks)))
+            }
             None => (None, None),
         };
         memory.sample("coordinator-push-planned")?;
         let pending = spark.start_with(peers, ranks)?;
         let started = std::time::Instant::now();
         let (weights, pushed) = match planned {
-            Some((push, owners, records, dense)) => {
+            Some((push, owners, records, dense, split_steps)) => {
                 let (pushed, ()) = push.receive_with(devices.to_vec(), Some(catalog), peers.len(), Some(Ok(dense)), || ());
                 let pushed = policy.committed(pushed)?;
                 if pushed.is_some() {
                     if let Some(checksums) = load.dense_checksums() {
-                        dense::verify_split_pushed_dense_blocks(&devices, &records, &checksums)?;
+                        dense::verify_split_pushed_dense_blocks(
+                            &devices,
+                            &records,
+                            &checksums,
+                            split_steps.as_deref(),
+                        )?;
                     }
                 }
                 tracing::info!(pushed = pushed.is_some(), operands = records.operands.len(), steps = records.steps.len(),

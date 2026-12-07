@@ -15,6 +15,8 @@ mod cli;
 mod commands;
 mod families;
 mod shared;
+#[cfg(test)]
+mod test_support;
 use cli::{Cli, Commands};
 use commands::bench_rdma::run_bench_rdma;
 use commands::bench_rdma_ring::run_bench_rdma_ring;
@@ -111,7 +113,28 @@ fn command_attention(command: &mut Commands) -> Option<(&std::path::Path, &mut c
 fn select_command_attention(command: &mut Commands,
     selected: Option<cuteafd_loader::plan::checkpoint::CheckpointView>) -> Result<()> {
     if let Some((snapshot, attention, exlr8_manifest)) = command_attention(command) {
-        let view = selected.map(Ok).unwrap_or_else(|| attention.select_with_manifest(snapshot, exlr8_manifest))?;
+        let view = match selected {
+            Some(view) => {
+                anyhow::ensure!(
+                    view.snapshot() == snapshot && view.mode() == attention.mode(),
+                    "pre-selected checkpoint view ({}, {}) disagrees with parsed CLI arguments ({}, {})",
+                    view.snapshot().display(),
+                    view.mode(),
+                    snapshot.display(),
+                    attention.mode()
+                );
+                if let Some(v4) = view.exlr8_v4_manifest() {
+                    anyhow::ensure!(
+                        exlr8_manifest == Some(v4.name.as_str()),
+                        "pre-selected EXLR8 v4 manifest {:?} disagrees with parsed CLI manifest {:?}",
+                        v4.name,
+                        exlr8_manifest
+                    );
+                }
+                view
+            }
+            None => attention.select_with_manifest(snapshot, exlr8_manifest)?,
+        };
         attention.validate_view(&view)?;
         attention.selected_view = Some(view);
     }
@@ -413,7 +436,7 @@ mod media_defaults_tests {
     fn select_command_attention_forwards_exlr8_manifest_for_kimi_commands() -> anyhow::Result<()> {
         use clap::Parser;
         let dir = tempfile::tempdir()?;
-        super::commands::family::tests::seed_synthetic_kimi_exlr8_v4(dir.path())?;
+        crate::test_support::seed_synthetic_kimi_exlr8_v4(dir.path())?;
         let snap = dir.path().to_str().unwrap();
 
         for argv in [

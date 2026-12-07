@@ -4,8 +4,8 @@
 //! its own options (`cuteafd serve --family glm5 --help`). The per-family
 //! commands (`serve-glm`, `glm-golden`, ...) stay as hidden aliases.
 use anyhow::{bail, Context, Result};
-use clap::CommandFactory;
-use std::path::Path;
+use clap::{CommandFactory, Parser};
+use std::path::{Path, PathBuf};
 
 /// Family id, its serve command and its golden comparison (if any).
 pub(crate) const FAMILIES: &[(&str, &str, Option<&str>)] = &[
@@ -57,12 +57,67 @@ impl Kind {
     }
 }
 
-fn snapshot_arg(args: &[String]) -> Option<&str> {
-    args.iter().enumerate().find_map(|(i, arg)| match arg.strip_prefix("--snapshot") {
-        Some("") => args.get(i + 1).map(String::as_str),
-        Some(rest) => rest.strip_prefix('='),
-        None => None,
-    })
+/// Clap schema for the checkpoint view & manifest options inspected before
+/// dispatching generic `serve`/`golden` to a family command. Reuses the exact
+/// `CoreViewArgs` and `EXLR8_MANIFEST` env contract of the family commands and
+/// `plan` so auto-detection and command re-parsing cannot disagree.
+#[derive(Debug, Parser)]
+#[command(no_binary_name = true, disable_help_flag = true, disable_version_flag = true)]
+struct DetectionCli {
+    #[arg(long)]
+    snapshot: Option<PathBuf>,
+    #[command(flatten)]
+    attention: crate::cli::CoreViewArgs,
+    #[arg(long, env = "EXLR8_MANIFEST")]
+    exlr8_manifest: Option<String>,
+}
+
+/// Extract `--snapshot`, `--core-view`, and `--exlr8-manifest` tokens (plus
+/// top-level `-h`/`--help`) appearing before `--` (end-of-options), leaving
+/// option syntax, missing values, repeated-flag rejection, and env fallbacks
+/// entirely to clap's [`DetectionCli`] parser.
+fn extract_detection_argv(args: &[String]) -> (Vec<&str>, bool) {
+    let mut out = Vec::new();
+    let mut wants_help = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-h" || arg == "--help" {
+            wants_help = true;
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "--snapshot" | "--core-view" | "--exlr8-manifest") {
+            out.push(arg);
+            if let Some(next) = args.get(i + 1).map(String::as_str) {
+                if !next.starts_with('-') {
+                    out.push(next);
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--snapshot=")
+            || arg.starts_with("--core-view=")
+            || arg.starts_with("--exlr8-manifest=")
+        {
+            out.push(arg);
+        }
+        i += 1;
+    }
+    (out, wants_help)
+}
+
+fn parse_detection(args: &[String]) -> Result<(DetectionCli, bool)> {
+    let (filtered, wants_help) = extract_detection_argv(args);
+    let parsed = DetectionCli::try_parse_from(filtered)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok((parsed, wants_help))
 }
 
 /// The family id of the checkpoint at `snapshot`.
@@ -91,43 +146,37 @@ pub(crate) struct ResolvedFamily {
 }
 
 pub(crate) fn resolve(kind: Kind, args: FamilyArgs) -> Result<Option<ResolvedFamily>> {
-    let mut core_view = std::env::var("CUTEAFD_CORE_VIEW").unwrap_or_else(|_| "original".into());
-    let mut exlr8_manifest: Option<String> = None;
-    for (i, arg) in args.args.iter().enumerate() {
-        if arg == "--core-view" { core_view = args.args.get(i + 1).context("--core-view requires a value")?.clone(); }
-        else if let Some(value) = arg.strip_prefix("--core-view=") { core_view = value.into(); }
-        else if arg == "--exlr8-manifest" {
-            exlr8_manifest = Some(args.args.get(i + 1).context("--exlr8-manifest requires a value")?.clone());
-        } else if let Some(value) = arg.strip_prefix("--exlr8-manifest=") {
-            exlr8_manifest = Some(value.into());
-        }
-    }
-    let attention = crate::cli::CoreViewArgs { core_view: core_view.parse()?, ..Default::default() };
-    let wants_help = args.args.iter().any(|a| a == "--help" || a == "-h");
-    // Detection and the eventual family command consume this same immutable bundle.
-    let view = snapshot_arg(&args.args).filter(|_| args.family.is_none())
-        .map(|snapshot| attention.select_with_manifest(Path::new(snapshot), exlr8_manifest.as_deref()))
-        .transpose()?;
-    if let Some(view) = &view { attention.validate_view(view)?; }
-    let family = match (&args.family, snapshot_arg(&args.args)) {
-        (Some(family), _) => family.clone(),
-        (None, Some(_)) => detect_view(view.as_ref().context("checkpoint view required for family detection")?)?.to_string(),
-        (None, None) if wants_help || args.args.is_empty() => {
-            let mut cli = crate::cli::Cli::command();
-            cli.find_subcommand_mut(kind.name()).expect("subcommand").print_long_help()?;
-            println!("\nFamilies:");
-            for (id, serve, golden) in FAMILIES {
-                let command = match kind {
-                    Kind::Serve => Some(*serve),
-                    Kind::Golden => *golden,
-                };
-                if let Some(command) = command {
-                    println!("  {id:<14} {command}");
-                }
+    let (family, view) = if let Some(family) = args.family {
+        (family, None)
+    } else {
+        let (detection, wants_help) = parse_detection(&args.args)?;
+        match detection.snapshot.as_deref() {
+            Some(snapshot) => {
+                // Detection and the eventual family command consume this same immutable bundle.
+                let view = detection
+                    .attention
+                    .select_with_manifest(snapshot, detection.exlr8_manifest.as_deref())?;
+                detection.attention.validate_view(&view)?;
+                let family = detect_view(&view)?.to_string();
+                (family, Some(view))
             }
-            return Ok(None);
+            None if wants_help || args.args.is_empty() => {
+                let mut cli = crate::cli::Cli::command();
+                cli.find_subcommand_mut(kind.name()).expect("subcommand").print_long_help()?;
+                println!("\nFamilies:");
+                for (id, serve, golden) in FAMILIES {
+                    let command = match kind {
+                        Kind::Serve => Some(*serve),
+                        Kind::Golden => *golden,
+                    };
+                    if let Some(command) = command {
+                        println!("  {id:<14} {command}");
+                    }
+                }
+                return Ok(None);
+            }
+            None => bail!("cuteafd {}: pass --snapshot DIR (the family is read from it) or --family ID", kind.name()),
         }
-        (None, None) => bail!("cuteafd {}: pass --snapshot DIR (the family is read from it) or --family ID", kind.name()),
     };
     let Some(&(_, serve, golden)) = FAMILIES.iter().find(|(id, _, _)| *id == family) else {
         bail!("unknown family {family}; known: {}",
@@ -147,7 +196,7 @@ fn argv(kind: Kind, args: FamilyArgs) -> Result<Option<Vec<String>>> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     fn args(family: Option<&str>, rest: &[&str]) -> FamilyArgs {
@@ -269,11 +318,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn snapshot_is_found_in_either_spelling() {
+    fn snapshot_is_found_in_either_spelling() -> Result<()> {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(snapshot_arg(&a(&["--port", "1", "--snapshot", "/x"])), Some("/x"));
-        assert_eq!(snapshot_arg(&a(&["--snapshot=/y"])), Some("/y"));
-        assert_eq!(snapshot_arg(&a(&["--snapshots", "/z"])), None);
+        assert_eq!(parse_detection(&a(&["--port", "1", "--snapshot", "/x"]))?.0.snapshot.as_deref(), Some(Path::new("/x")));
+        assert_eq!(parse_detection(&a(&["--snapshot=/y"]))?.0.snapshot.as_deref(), Some(Path::new("/y")));
+        assert_eq!(parse_detection(&a(&["--snapshots", "/z"]))?.0.snapshot, None);
+        assert_eq!(parse_detection(&a(&["--", "--snapshot", "/ignored"]))?.0.snapshot, None);
+        assert!(!parse_detection(&a(&["--", "--help"]))?.1);
+        Ok(())
     }
 
     #[test]
@@ -287,78 +339,10 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn seed_synthetic_kimi_exlr8_v4(snapshot: &Path) -> Result<()> {
-        use cuteafd_loader::plan::exlr8::{pmul1x, v4};
-        let mut cfg = cuteafd_loader::plan::testing::kimi_k3_config();
-        cfg["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
-        let full_attn = cfg["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
-        cfg["text_config"]["dsa_config"] = serde_json::json!({
-            "dsa_layers": full_attn,
-            "index_num_heads": 32,
-            "index_head_dim": 128,
-            "index_topk": 2048,
-            "index_rope_dim": 0,
-            "index_k_norm_type": "layernorm",
-            "index_topk_freq": 1,
-            "index_skip_topk_offset": 1,
-        });
-        std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&cfg)?)?;
-
-        let experts_dir = snapshot.join("experts");
-        std::fs::create_dir_all(&experts_dir)?;
-        let header = serde_json::to_vec(&serde_json::json!({
-            "__metadata__": {
-                "format": v4::FORMAT,
-                "scheme": v4::SCHEME,
-                "model": v4::MODEL,
-            }
-        }))?;
-        let mut index_bytes = Vec::with_capacity(8 + header.len());
-        index_bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        index_bytes.extend_from_slice(&header);
-        std::fs::write(experts_dir.join("exlr8-layer-001.index.safetensors"), index_bytes)?;
-
-        let manifests_dir = snapshot.join("manifests");
-        std::fs::create_dir_all(&manifests_dir)?;
-        let routed_row = vec![1.5f64; pmul1x::UNITS];
-        let gate_up = vec![routed_row; pmul1x::EXPERTS];
-        let down = vec![1.5f64; pmul1x::EXPERTS];
-        let shared_gu = vec![2.0f64; v4::SHARED_UNITS];
-        let mut layers = serde_json::Map::new();
-        for layer in v4::FIRST_MOE_LAYER..v4::LAYERS {
-            layers.insert(
-                layer.to_string(),
-                serde_json::json!({
-                    "gate": &gate_up,
-                    "up": &gate_up,
-                    "down": &down,
-                    "shared": { "gate": &shared_gu, "up": &shared_gu, "down": 2.0 },
-                }),
-            );
-        }
-        let manifest = serde_json::json!({
-            "format": v4::MANIFEST_FORMAT,
-            "name": "k1p5",
-            "version": "1",
-            "source": "moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
-            "requires": {
-                "trellis": ["k1p5 pmul1x-f16", "k2 pmul1x-f16"],
-                "stores": [],
-                "mixing": "none",
-            },
-            "layers": layers,
-        });
-        std::fs::write(
-            manifests_dir.join("exlr8-manifest-k1p5.json"),
-            serde_json::to_vec(&manifest)?,
-        )?;
-        Ok(())
-    }
-
     #[test]
     fn native_exlr8_v4_family_autodetect_honors_manifest_and_refuses_omission() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        seed_synthetic_kimi_exlr8_v4(dir.path())?;
+        crate::test_support::seed_synthetic_kimi_exlr8_v4(dir.path())?;
         let snap = dir.path().to_str().unwrap();
 
         // Both `--exlr8-manifest k1p5` and `--exlr8-manifest=k1p5` detect kimi_k3 without `--family`.
@@ -386,9 +370,144 @@ pub(crate) mod tests {
         let err = resolve(Kind::Serve, args(None, &["--snapshot", snap])).err().expect("missing manifest must fail");
         assert!(err.to_string().contains("--exlr8-manifest k1p5"), "{err:#}");
 
-        // Missing value after `--exlr8-manifest` fails cleanly.
-        let err = resolve(Kind::Serve, args(None, &["--snapshot", snap, "--exlr8-manifest"])).err().expect("missing value");
-        assert!(err.to_string().contains("--exlr8-manifest requires a value"), "{err:#}");
+        // Missing value or flag-like value after `--exlr8-manifest` fails with clap's exact error.
+        for bad in [
+            vec!["--snapshot", snap, "--exlr8-manifest"],
+            vec!["--snapshot", snap, "--exlr8-manifest", "--device", "0"],
+        ] {
+            let err = resolve(Kind::Serve, args(None, &bad)).err().expect("missing value");
+            assert!(err.to_string().contains("a value is required for '--exlr8-manifest"), "{err:#}");
+        }
+
+        // End-of-options `--` terminator stops flag scanning: `--exlr8-manifest` after `--` is NOT parsed.
+        let err = resolve(Kind::Serve, args(None, &["--snapshot", snap, "--", "--exlr8-manifest", "k1p5"]))
+            .err()
+            .expect("post-terminator --exlr8-manifest must not be parsed as an option");
+        assert!(err.to_string().contains("--exlr8-manifest k1p5"), "{err:#}");
+
+        // Repeated `--exlr8-manifest` or `--core-view` fails identically to clap's family command parser.
+        let err = resolve(
+            Kind::Serve,
+            args(None, &["--snapshot", snap, "--exlr8-manifest", "k1p5", "--exlr8-manifest", "other"]),
+        )
+        .err()
+        .expect("repeated --exlr8-manifest must fail");
+        assert!(err.to_string().contains("cannot be used multiple times"), "{err:#}");
+        let direct_err = crate::cli::Cli::try_parse_from([
+            "cuteafd", "serve-kimi", "--snapshot", snap, "--native-lib", "/lib.so",
+            "--exlr8-manifest", "k1p5", "--exlr8-manifest", "other",
+        ])
+        .unwrap_err();
+        assert!(direct_err.to_string().contains("cannot be used multiple times"), "{direct_err}");
+
+        let err = resolve(
+            Kind::Serve,
+            args(None, &["--snapshot", snap, "--core-view", "original", "--core-view", "k8-compact"]),
+        )
+        .err()
+        .expect("repeated --core-view must fail");
+        assert!(err.to_string().contains("cannot be used multiple times"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn exlr8_manifest_env_parity_across_family_detection_serve_golden_and_plan() -> Result<()> {
+        // 1. Metadata parity: DetectionCli and every EXLR8-capable subcommand bind EXLR8_MANIFEST.
+        let detection_cmd = DetectionCli::command();
+        assert_eq!(
+            detection_cmd
+                .get_arguments()
+                .find(|a| a.get_id() == "exlr8_manifest")
+                .and_then(|a| a.get_env())
+                .and_then(|s| s.to_str()),
+            Some("EXLR8_MANIFEST")
+        );
+        assert_eq!(
+            detection_cmd
+                .get_arguments()
+                .find(|a| a.get_id() == "core_view")
+                .and_then(|a| a.get_env())
+                .and_then(|s| s.to_str()),
+            Some("CUTEAFD_CORE_VIEW")
+        );
+        let cli_cmd = crate::cli::Cli::command();
+        for sub in [
+            "plan",
+            "serve-kimi",
+            "kimi-golden",
+            "serve-glm",
+            "glm-golden",
+            "serve-glmf",
+            "glmf-golden",
+            "expertd-native",
+        ] {
+            let cmd = cli_cmd.find_subcommand(sub).unwrap_or_else(|| panic!("missing {sub}"));
+            assert_eq!(
+                cmd.get_arguments()
+                    .find(|a| a.get_id() == "exlr8_manifest")
+                    .and_then(|a| a.get_env())
+                    .and_then(|s| s.to_str()),
+                Some("EXLR8_MANIFEST"),
+                "{sub} must bind EXLR8_MANIFEST"
+            );
+        }
+
+        // 2. Runtime env parity in an isolated child process (never mutating parent env across parallel tests).
+        const CHILD_SNAP: &str = "CUTEAFD_FAMILY_ENV_PARITY_CHILD_SNAP";
+        if let Ok(snap) = std::env::var(CHILD_SNAP) {
+            // `family::resolve` without `--exlr8-manifest` picks up EXLR8_MANIFEST=k1p5 from env.
+            let resolved = resolve(Kind::Serve, args(None, &["--snapshot", &snap]))?
+                .expect("resolved via EXLR8_MANIFEST env");
+            assert_eq!(resolved.argv, ["cuteafd", "serve-kimi", "--snapshot", &snap]);
+            assert_eq!(
+                resolved.view.as_ref().and_then(|v| v.exlr8_v4_manifest()).map(|m| m.name.as_str()),
+                Some("k1p5")
+            );
+            // Reparsing the dispatched `serve-kimi` command picks up the identical env manifest,
+            // and `select_command_attention` accepts the pre-selected view without disagreement.
+            let mut argv = resolved.argv;
+            argv.extend(["--native-lib".into(), "/lib.so".into()]);
+            let mut command = crate::cli::Cli::try_parse_from(&argv)?.command;
+            crate::select_command_attention(&mut command, resolved.view)?;
+            let crate::cli::Commands::ServeKimi(serve_args) = &command else {
+                panic!("expected ServeKimi");
+            };
+            assert_eq!(serve_args.exlr8_manifest.as_deref(), Some("k1p5"));
+            assert!(serve_args.attention.selected_view.as_ref().is_some_and(|v| v.is_native_exlr8_v4()));
+
+            // `plan` parses the identical EXLR8_MANIFEST env value.
+            let plan_cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", &snap])?;
+            let crate::cli::Commands::Plan(plan_args) = plan_cli.command else {
+                panic!("expected Plan");
+            };
+            assert_eq!(plan_args.exlr8_manifest.as_deref(), Some("k1p5"));
+
+            // Explicit CLI `--exlr8-manifest` overrides env (and invalid override fails closed).
+            let err = resolve(Kind::Serve, args(None, &["--snapshot", &snap, "--exlr8-manifest", "other"]))
+                .err()
+                .expect("explicit CLI override must take precedence over env");
+            assert!(err.to_string().contains("other"), "{err:#}");
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        crate::test_support::seed_synthetic_kimi_exlr8_v4(dir.path())?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "commands::family::tests::exlr8_manifest_env_parity_across_family_detection_serve_golden_and_plan",
+                "--nocapture",
+            ])
+            .env(CHILD_SNAP, dir.path())
+            .env("EXLR8_MANIFEST", "k1p5")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "env parity child failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(())
     }
 }

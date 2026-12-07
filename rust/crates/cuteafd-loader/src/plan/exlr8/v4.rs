@@ -547,14 +547,14 @@ fn read_dense_shard(
                 .context("dense matrix row byte width overflow")?;
             view.register_dense_block_checksums(
                 logical.clone(),
-                std::sync::Arc::new(DenseBlockChecksums {
-                    shard: shard.to_owned(),
-                    stem: stem.clone(),
+                std::sync::Arc::new(DenseBlockChecksums::new(
+                    shard.to_owned(),
+                    stem.clone(),
                     byte_offset,
-                    total_rows: n,
+                    n,
                     row_bytes,
                     checksums,
-                }),
+                )?),
             )?;
             selected_any = true;
             tensors.push(CheckpointTensor {
@@ -798,6 +798,49 @@ pub struct DenseBlockChecksums {
 }
 
 impl DenseBlockChecksums {
+    /// Construct and validate a 128-row dense BF16 block checksum table.
+    pub fn new(
+        shard: String,
+        stem: String,
+        byte_offset: u64,
+        total_rows: usize,
+        row_bytes: usize,
+        checksums: Vec<u64>,
+    ) -> Result<Self> {
+        let value = Self {
+            shard,
+            stem,
+            byte_offset,
+            total_rows,
+            row_bytes,
+            checksums,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    /// Enforce non-zero matrix dimensions and `checksums.len() == ceil(total_rows / 128)`.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.total_rows > 0 && self.row_bytes > 0,
+            "{}:{} dense checksums require non-zero matrix dimensions ({}x{} B)",
+            self.shard,
+            self.stem,
+            self.total_rows,
+            self.row_bytes
+        );
+        let expected_blocks = self.total_rows.div_ceil(DENSE_BLOCK_ROWS);
+        ensure!(
+            self.checksums.len() == expected_blocks,
+            "{}:{} dense checksum table has {} entries, expected {expected_blocks} for {} rows",
+            self.shard,
+            self.stem,
+            self.checksums.len(),
+            self.total_rows
+        );
+        Ok(())
+    }
+
     /// Returns `true` when `rows` starts and ends on 128-row checksum block
     /// boundaries (the final block may be shorter than 128 rows when ending at `total_rows`).
     pub fn is_block_aligned(&self, rows: Range<usize>) -> bool {
@@ -809,6 +852,7 @@ impl DenseBlockChecksums {
 
     /// Exact row range covered by checksum block `block_index`.
     pub fn block_row_range(&self, block_index: usize) -> Result<Range<usize>> {
+        self.validate()?;
         ensure!(
             block_index < self.checksums.len(),
             "{}:{} block {block_index} out of range 0..{}",
@@ -831,6 +875,7 @@ impl DenseBlockChecksums {
 
     /// Smallest block-aligned row range enclosing `rows`.
     pub fn enclosing_row_range(&self, rows: Range<usize>) -> Result<Range<usize>> {
+        self.validate()?;
         ensure!(
             rows.start < rows.end && rows.end <= self.total_rows,
             "{}:{} row range {rows:?} outside 0..{}",
@@ -856,7 +901,10 @@ impl DenseBlockChecksums {
             bytes.len()
         );
         let actual = xxhash_rust::xxh64::xxh64(bytes, 0);
-        let expected = self.checksums[block_index];
+        let expected = *self
+            .checksums
+            .get(block_index)
+            .context("dense checksum block index out of range")?;
         ensure!(
             actual == expected,
             "{}:{} block {block_index} xxh64 mismatch: actual 0x{actual:016x} != expected 0x{expected:016x}",
@@ -868,8 +916,9 @@ impl DenseBlockChecksums {
 
     /// Verify a contiguous, block-aligned buffer of full-width rows starting at `start_row`.
     pub fn verify_rows(&self, start_row: usize, bytes: &[u8]) -> Result<()> {
+        self.validate()?;
         ensure!(
-            self.row_bytes > 0 && bytes.len() % self.row_bytes == 0,
+            bytes.len() % self.row_bytes == 0,
             "{}:{} byte slice ({} B) is not a multiple of row width {} B",
             self.shard,
             self.stem,
@@ -887,6 +936,7 @@ impl DenseBlockChecksums {
 
     /// Create an inline streaming verifier covering full-width rows `start_row..end_row`.
     pub fn stream_verifier(&self, start_row: usize, end_row: usize) -> Result<DenseBlockStreamVerifier<'_>> {
+        self.validate()?;
         ensure!(
             self.is_block_aligned(start_row..end_row),
             "{}:{} row range {start_row}..{end_row} is not aligned to {DENSE_BLOCK_ROWS}-row checksum blocks (total_rows={})",
@@ -915,6 +965,12 @@ pub struct DenseBlockStreamVerifier<'a> {
 }
 
 impl DenseBlockStreamVerifier<'_> {
+    /// Returns `true` when every row fed so far has completed its 128-row checksum block
+    /// (i.e. zero unverified rows remain buffered in the hasher).
+    pub fn at_block_boundary(&self) -> bool {
+        self.next_row % DENSE_BLOCK_ROWS == 0 || self.next_row == self.checksums.total_rows
+    }
+
     /// Feed the next contiguous full-width row chunk `rows` and verify every completed 128-row block.
     pub fn update_rows(&mut self, rows: Range<usize>, bytes: &[u8]) -> Result<()> {
         ensure!(
@@ -947,7 +1003,11 @@ impl DenseBlockStreamVerifier<'_> {
             self.next_row += take_rows;
             if self.next_row == block_end {
                 let actual = self.hasher.digest();
-                let expected = self.checksums.checksums[self.current_block];
+                let expected = *self
+                    .checksums
+                    .checksums
+                    .get(self.current_block)
+                    .context("dense checksum block index out of range")?;
                 ensure!(
                     actual == expected,
                     "{}:{} block {} xxh64 mismatch: actual 0x{actual:016x} != expected 0x{expected:016x}",
@@ -1018,7 +1078,11 @@ impl DenseBlockByteHasher {
         self.fed_bytes = next;
         if self.fed_bytes == self.expected_bytes {
             let actual = self.hasher.digest();
-            let expected = self.checksums.checksums[self.block_index];
+            let expected = *self
+                .checksums
+                .checksums
+                .get(self.block_index)
+                .context("dense checksum block index out of range")?;
             ensure!(
                 actual == expected,
                 "{}:{} block {} xxh64 mismatch: actual 0x{actual:016x} != expected 0x{expected:016x}",
@@ -1033,42 +1097,117 @@ impl DenseBlockByteHasher {
 }
 
 /// Location-keyed lookup of native EXLR8 v4 `dense/` BF16 block checksums
-/// (`(absolute_shard_path, tensor_byte_offset)`), shared across mount and push loaders.
+/// (`absolute_shard_path -> tensor_byte_offset -> DenseBlockChecksums`),
+/// shared across mount and push loaders. Tracks known `dense/` shard paths
+/// and explicitly recorded non-matrix tensor offsets so [`Self::lookup_required`]
+/// fails closed on any path-normalization or offset-convention mismatch.
 #[derive(Debug, Clone, Default)]
 pub struct DenseChecksumIndex {
-    by_location: BTreeMap<(PathBuf, u64), std::sync::Arc<DenseBlockChecksums>>,
+    by_location: BTreeMap<PathBuf, BTreeMap<u64, std::sync::Arc<DenseBlockChecksums>>>,
+    dense_shards: BTreeSet<PathBuf>,
+    non_matrix_locations: BTreeMap<PathBuf, BTreeSet<u64>>,
 }
 
 impl DenseChecksumIndex {
+    /// Record a known `dense/` shard path so unrecognized offsets within it fail closed.
+    pub fn register_dense_shard(&mut self, shard_path: PathBuf) {
+        self.dense_shards.insert(shard_path);
+    }
+
     pub fn insert(
         &mut self,
         shard_path: PathBuf,
         checksums: std::sync::Arc<DenseBlockChecksums>,
     ) -> Result<()> {
-        let key = (shard_path, checksums.byte_offset);
-        if let Some(existing) = self.by_location.get(&key) {
+        checksums.validate()?;
+        let byte_offset = checksums.byte_offset;
+        ensure!(
+            !self
+                .non_matrix_locations
+                .get(shard_path.as_path())
+                .is_some_and(|offsets| offsets.contains(&byte_offset)),
+            "dense checksum location {}@{byte_offset} conflicts with recorded non-matrix tensor",
+            shard_path.display()
+        );
+        self.dense_shards.insert(shard_path.clone());
+        let shard_map = self.by_location.entry(shard_path.clone()).or_default();
+        if let Some(existing) = shard_map.get(&byte_offset) {
             ensure!(
                 existing.as_ref() == checksums.as_ref(),
-                "conflicting dense checksum entries at {}@{}",
-                key.0.display(),
-                key.1
+                "conflicting dense checksum entries at {}@{byte_offset}",
+                shard_path.display()
             );
             return Ok(());
         }
-        self.by_location.insert(key, checksums);
+        shard_map.insert(byte_offset, checksums);
         Ok(())
     }
 
+    /// Record an explicitly verified non-matrix tensor inside a `dense/` shard
+    /// (e.g. 1D layernorm, `A_log`, `conv1d`, `dt_bias`, `e_score_correction_bias`).
+    pub fn insert_non_matrix(&mut self, shard_path: PathBuf, byte_offset: u64) -> Result<()> {
+        ensure!(
+            self.get(&shard_path, byte_offset).is_none(),
+            "non-matrix location {}@{byte_offset} conflicts with recorded dense matrix checksum",
+            shard_path.display()
+        );
+        self.dense_shards.insert(shard_path.clone());
+        self.non_matrix_locations
+            .entry(shard_path)
+            .or_default()
+            .insert(byte_offset);
+        Ok(())
+    }
+
+    fn is_dense_shard_path(&self, path: &Path) -> bool {
+        self.dense_shards.contains(path)
+            || path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .is_some_and(|dir| dir == std::ffi::OsStr::new("dense"))
+    }
+
+    /// Zero-allocation lookup by `(&Path, byte_offset)`.
     pub fn get(&self, path: &Path, byte_offset: u64) -> Option<&std::sync::Arc<DenseBlockChecksums>> {
-        self.by_location.get(&(path.to_path_buf(), byte_offset))
+        self.by_location.get(path)?.get(&byte_offset)
+    }
+
+    /// Fail-closed lookup for production mount/push loaders:
+    /// - `Ok(Some(cs))`: `(path, byte_offset)` is a checksummed 2D BF16 matrix.
+    /// - `Ok(None)`: `path` is not a `dense/` shard, OR `(path, byte_offset)` is an
+    ///   explicitly recorded non-matrix tensor in a `dense/` shard.
+    /// - `Err(_)`: `path` is a `dense/` shard and `byte_offset` is unrecognized.
+    pub fn lookup_required(
+        &self,
+        path: &Path,
+        byte_offset: u64,
+    ) -> Result<Option<&std::sync::Arc<DenseBlockChecksums>>> {
+        if let Some(cs) = self.get(path, byte_offset) {
+            return Ok(Some(cs));
+        }
+        if self
+            .non_matrix_locations
+            .get(path)
+            .is_some_and(|offsets| offsets.contains(&byte_offset))
+        {
+            return Ok(None);
+        }
+        if self.is_dense_shard_path(path) {
+            anyhow::bail!(
+                "unrecognized native EXLR8 v4 dense tensor location {}@{byte_offset} \
+                 (path/offset mismatch or missing .checksum entry)",
+                path.display()
+            );
+        }
+        Ok(None)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_location.is_empty()
+        self.by_location.values().all(BTreeMap::is_empty)
     }
 
     pub fn len(&self) -> usize {
-        self.by_location.len()
+        self.by_location.values().map(BTreeMap::len).sum()
     }
 }
 
@@ -1412,14 +1551,14 @@ mod tests {
         let block0_bytes = 128 * row_bytes;
         let cs0 = xxhash_rust::xxh64::xxh64(&payload[..block0_bytes], 0);
         let cs1 = xxhash_rust::xxh64::xxh64(&payload[block0_bytes..], 0);
-        let checksums = std::sync::Arc::new(DenseBlockChecksums {
-            shard: "dense/exlr8-dense-000.safetensors".into(),
-            stem: "self_attn.q_proj".into(),
-            byte_offset: DATA_START,
-            total_rows: rows,
+        let checksums = std::sync::Arc::new(DenseBlockChecksums::new(
+            "dense/exlr8-dense-000.safetensors".into(),
+            "self_attn.q_proj".into(),
+            DATA_START,
+            rows,
             row_bytes,
-            checksums: vec![cs0, cs1],
-        });
+            vec![cs0, cs1],
+        )?);
 
         // Single-shot whole-matrix verification passes.
         checksums.verify_rows(0, &payload)?;
@@ -1475,6 +1614,95 @@ mod tests {
             }
         }
         assert!(failed, "byte-level hasher must fail closed on 1-bit flip");
+        Ok(())
+    }
+
+    #[test]
+    fn dense_block_checksums_rejects_mismatched_table_length_without_panicking() -> Result<()> {
+        assert!(DenseBlockChecksums::new(
+            "dense/exlr8-dense-000.safetensors".into(),
+            "self_attn.q_proj".into(),
+            DATA_START,
+            160,
+            128,
+            vec![0xdeadbeef], // needs 2 entries for 160 rows
+        )
+        .is_err());
+
+        // Even if constructed directly via public struct fields, all entry points fail closed.
+        let malformed = std::sync::Arc::new(DenseBlockChecksums {
+            shard: "dense/exlr8-dense-000.safetensors".into(),
+            stem: "self_attn.q_proj".into(),
+            byte_offset: DATA_START,
+            total_rows: 160,
+            row_bytes: 128,
+            checksums: vec![0xdeadbeef],
+        });
+        assert!(malformed.verify_block(0, &vec![0u8; 128 * 128]).is_err());
+        assert!(malformed.stream_verifier(0, 160).is_err());
+        assert!(DenseBlockByteHasher::new(malformed.clone(), 0).is_err());
+        let mut idx = DenseChecksumIndex::default();
+        assert!(idx.insert(PathBuf::from("/snap/dense/exlr8-dense-000.safetensors"), malformed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dense_checksum_index_lookup_required_fails_closed_on_unknown_dense_offset_or_path() -> Result<()> {
+        let matrix_path = PathBuf::from("/snap/dense/exlr8-dense-000.safetensors");
+        let expert_path = PathBuf::from("/snap/experts/exlr8-layer-001.k2.safetensors");
+        let cs = std::sync::Arc::new(DenseBlockChecksums::new(
+            "dense/exlr8-dense-000.safetensors".into(),
+            "self_attn.q_proj".into(),
+            DATA_START,
+            128,
+            64,
+            vec![0x1234],
+        )?);
+        let mut index = DenseChecksumIndex::default();
+        index.insert(matrix_path.clone(), cs.clone())?;
+        let norm_offset = DATA_START + 8192;
+        index.insert_non_matrix(matrix_path.clone(), norm_offset)?;
+        assert_eq!(index.len(), 1);
+        assert!(!index.is_empty());
+
+        // Known 2D BF16 matrix -> Ok(Some(cs)).
+        assert_eq!(index.lookup_required(&matrix_path, DATA_START)?, Some(&cs));
+        // Explicitly recorded non-matrix tensor (e.g. 1D norm) in dense/ shard -> Ok(None).
+        assert_eq!(index.lookup_required(&matrix_path, norm_offset)?, None);
+        // Non-dense shard (experts/) -> Ok(None).
+        assert_eq!(index.lookup_required(&expert_path, DATA_START)?, None);
+
+        // Unknown offset in a dense/ shard -> FAIL CLOSED!
+        let err = index.lookup_required(&matrix_path, DATA_START + 4096).unwrap_err();
+        assert!(
+            err.to_string().contains("unrecognized native EXLR8 v4 dense tensor location"),
+            "{err:#}"
+        );
+
+        // Relative vs absolute path mismatch pointing into a dense/ shard -> FAIL CLOSED!
+        for mismatched in [
+            Path::new("dense/exlr8-dense-000.safetensors"),
+            Path::new("/other-snap/dense/exlr8-dense-000.safetensors"),
+        ] {
+            let err = index.lookup_required(mismatched, DATA_START).unwrap_err();
+            assert!(
+                err.to_string().contains("unrecognized native EXLR8 v4 dense tensor location"),
+                "{}: {err:#}",
+                mismatched.display()
+            );
+        }
+
+        // Conflict between matrix and non-matrix at the same offset -> FAIL CLOSED!
+        assert!(index.insert_non_matrix(matrix_path.clone(), DATA_START).is_err());
+        let conflicting = std::sync::Arc::new(DenseBlockChecksums::new(
+            "dense/exlr8-dense-000.safetensors".into(),
+            "other".into(),
+            norm_offset,
+            128,
+            64,
+            vec![0x5678],
+        )?);
+        assert!(index.insert(matrix_path, conflicting).is_err());
         Ok(())
     }
 

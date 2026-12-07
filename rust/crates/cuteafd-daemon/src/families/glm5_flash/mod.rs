@@ -87,7 +87,7 @@ pub(crate) struct EngineArgs {
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")]
     pub manifest: PathBuf,
     /// A manifest published inside the native EXLR8 checkpoint (k2, k3 or k4).
-    #[arg(long)]
+    #[arg(long, env = "EXLR8_MANIFEST")]
     pub exlr8_manifest: Option<String>,
     /// Native Flash preserves the checkpoint's A16 activation numerics.
     #[arg(long, default_value = "a16", value_parser = native::prefill_activations)]

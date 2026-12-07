@@ -195,7 +195,7 @@ impl Checkpoint {
             return Ok(None);
         }
         let checksums = view
-            .dense_block_checksums(name)
+            .dense_block_checksums(name)?
             .with_context(|| format!("native EXLR8 v4 dense BF16 matrix {name} missing .checksum table"))?;
         let row_bytes = tensor.meta.shape[1]
             .checked_mul(2)
@@ -211,7 +211,9 @@ impl Checkpoint {
     }
 
     /// Location-keyed `xxh64` block checksum index covering every selected
-    /// native EXLR8 v4 `dense/` BF16 matrix in this checkpoint.
+    /// native EXLR8 v4 `dense/` BF16 matrix in this checkpoint, plus known
+    /// `dense/` shard paths and explicitly recorded non-matrix locations so
+    /// lookups fail closed on any path/offset mismatch.
     pub fn dense_checksum_index(
         &self,
     ) -> Result<Option<std::sync::Arc<super::exlr8::v4::DenseChecksumIndex>>> {
@@ -219,9 +221,15 @@ impl Checkpoint {
             return Ok(None);
         }
         let mut index = super::exlr8::v4::DenseChecksumIndex::default();
+        for shard in super::exlr8::v4::dense_shard_paths() {
+            index.register_dense_shard(self.snapshot.join(shard));
+        }
         for tensor in &self.tensors {
+            let path = self.snapshot.join(&tensor.shard);
             if let Some(checksums) = self.dense_block_checksums(&tensor.meta.name)? {
-                index.insert(self.snapshot.join(&tensor.shard), checksums)?;
+                index.insert(path, checksums)?;
+            } else if tensor.shard.starts_with("dense/") {
+                index.insert_non_matrix(path, tensor.meta.byte_offset)?;
             }
         }
         Ok(Some(std::sync::Arc::new(index)))

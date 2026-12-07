@@ -20,7 +20,7 @@ pub(crate) struct ServeArgs {
     #[arg(long = "mla-kv-cache", default_value = "fp8", value_parser = cuteafd_core::MlaKvLayout::parse_kimi)] pub kv_cache: cuteafd_core::MlaKvLayout,
     #[arg(long)] pub snapshot: PathBuf,
     /// Published EXLR8 v4 manifest name (e.g. `k1p5`) for native EXLR8 Kimi checkpoints.
-    #[arg(long)] pub exlr8_manifest: Option<String>,
+    #[arg(long, env = "EXLR8_MANIFEST")] pub exlr8_manifest: Option<String>,
     /// Aggregate executed routed-expert selections on each canonical producer GPU.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set,
         num_args = 0..=1, default_missing_value = "true", require_equals = true)]

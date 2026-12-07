@@ -140,7 +140,55 @@ pub(crate) struct HostOperand {
 }
 impl HostOperand {
     pub fn mount(&self) -> Result<()> {
-        self.landing.fill(|out| self.rect.read(out))?;
+        self.mount_with_checksums(None)
+    }
+
+    pub fn mount_with_checksums(
+        &self,
+        checksums: Option<&cuteafd_loader::plan::exlr8::v4::DenseChecksumIndex>,
+    ) -> Result<()> {
+        let cs = checksums
+            .map(|idx| idx.lookup_required(&self.rect.path, self.rect.base))
+            .transpose()?
+            .flatten();
+        if let Some(cs) = cs {
+            ensure!(
+                self.rect.row_bytes == cs.row_bytes
+                    && !self.rect.rows.is_empty()
+                    && !self.rect.cols.is_empty()
+                    && self.rect.rows.end <= cs.total_rows
+                    && self.rect.cols.end <= self.rect.row_bytes,
+                "{}: dense checksummed host operand outside matrix bounds",
+                self.rect.name
+            );
+            if self.rect.width() == cs.row_bytes && cs.is_block_aligned(self.rect.rows.clone()) {
+                self.landing.fill(|out| {
+                    self.rect.read(out)?;
+                    cs.verify_rows(self.rect.rows.start, out)
+                })?;
+            } else {
+                let enclosing = cs.enclosing_row_range(self.rect.rows.clone())?;
+                let whole = Rect {
+                    rows: enclosing.clone(),
+                    cols: 0..self.rect.row_bytes,
+                    ..self.rect.clone()
+                };
+                let mut source = MountSource::new(whole.bytes())?;
+                whole.read(&mut source.bytes)?;
+                cs.verify_rows(enclosing.start, &source.bytes)?;
+                let rel_start = self.rect.rows.start - enclosing.start;
+                self.landing.fill(|out| {
+                    for (i, chunk) in out.chunks_exact_mut(self.rect.width()).enumerate() {
+                        let row_off = (rel_start + i) * self.rect.row_bytes;
+                        let row = &source.bytes[row_off..row_off + self.rect.row_bytes];
+                        chunk.copy_from_slice(&row[self.rect.cols.clone()]);
+                    }
+                    Ok(())
+                })?;
+            }
+        } else {
+            self.landing.fill(|out| self.rect.read(out))?;
+        }
         self.landing.ready.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
@@ -1242,7 +1290,13 @@ impl<'a> Mount<'a> {
     /// is verified inline (`xxh64(block, 0)`) from the already-read bytes before upload.
     pub fn operand(&mut self, operand: &Operand) -> Result<()> {
         for (rect, at) in &operand.lands {
-            let checksums = self.checksums.as_ref().and_then(|idx| idx.get(&rect.path, rect.base)).cloned();
+            let checksums = self
+                .checksums
+                .as_ref()
+                .map(|idx| idx.lookup_required(&rect.path, rect.base))
+                .transpose()?
+                .flatten()
+                .cloned();
             if let Some(cs) = checksums {
                 self.operand_verified(operand.buffer, rect, *at, &cs)?;
                 continue;
@@ -1295,45 +1349,103 @@ impl<'a> Mount<'a> {
         );
         if cs.is_block_aligned(rect.rows.clone()) {
             let raw_per = ReadBatch::new(rect.rows.len(), rect.row_bytes, rect.width(), STEP_BYTES)?.rows;
-            let per = if raw_per >= DENSE_BLOCK_ROWS {
-                (raw_per / DENSE_BLOCK_ROWS) * DENSE_BLOCK_ROWS
-            } else {
-                raw_per
-            };
             let mut verifier = cs.stream_verifier(rect.rows.start, rect.rows.end)?;
-            let mut first = 0;
-            while first < rect.rows.len() {
-                let part = rect.sub(first..(first + per).min(rect.rows.len()));
-                let bytes = part.bytes();
-                self.grow(bytes)?;
-                let file = open_or_cached_file(&mut self.open_file, &part.path, &part.name)?;
-                let staging = self.staging.as_mut().context("mount staging")?;
-                if part.width() == part.row_bytes {
-                    let start = part.base + (part.rows.start * part.row_bytes) as u64;
-                    load_timing::read(bytes, || file.read_exact_at(&mut staging.bytes_mut()[..bytes], start))
-                        .with_context(|| format!("reading {}", part.name))?;
-                    verifier.update_rows(part.rows.clone(), &staging.bytes()[..bytes])?;
-                } else {
-                    // Column-sharded matrix (e.g. o_proj, mlp.down_proj): verify all 128-row
-                    // blocks inline on the full rows ALREADY read into `self.rows` BEFORE slicing.
-                    let source = read_full_rows_cached(file, &part, &mut self.rows)?;
-                    verifier.update_rows(part.rows.clone(), source)?;
-                    for (row, chunk) in source
-                        .chunks_exact(part.row_bytes)
-                        .zip(staging.bytes_mut()[..bytes].chunks_exact_mut(part.width()))
-                    {
-                        chunk.copy_from_slice(&row[part.cols.clone()]);
+            if raw_per >= DENSE_BLOCK_ROWS {
+                let per = (raw_per / DENSE_BLOCK_ROWS) * DENSE_BLOCK_ROWS;
+                let mut first = 0;
+                while first < rect.rows.len() {
+                    let part = rect.sub(first..(first + per).min(rect.rows.len()));
+                    let bytes = part.bytes();
+                    self.grow(bytes)?;
+                    let file = open_or_cached_file(&mut self.open_file, &part.path, &part.name)?;
+                    let staging = self.staging.as_mut().context("mount staging")?;
+                    if part.width() == part.row_bytes {
+                        let start = part.base + (part.rows.start * part.row_bytes) as u64;
+                        load_timing::read(bytes, || file.read_exact_at(&mut staging.bytes_mut()[..bytes], start))
+                            .with_context(|| format!("reading {}", part.name))?;
+                        // Verify complete 128-row block(s) BEFORE copying bytes into GPU memory.
+                        verifier.update_rows(part.rows.clone(), &staging.bytes()[..bytes])?;
+                    } else {
+                        // Column-sharded matrix (e.g. o_proj, mlp.down_proj): verify all 128-row
+                        // blocks inline on the full rows ALREADY read into `self.rows` BEFORE slicing/H2D.
+                        let source = read_full_rows_cached(file, &part, &mut self.rows)?;
+                        verifier.update_rows(part.rows.clone(), source)?;
+                        for (row, chunk) in source
+                            .chunks_exact(part.row_bytes)
+                            .zip(staging.bytes_mut()[..bytes].chunks_exact_mut(part.width()))
+                        {
+                            chunk.copy_from_slice(&row[part.cols.clone()]);
+                        }
+                    }
+                    ensure!(
+                        verifier.at_block_boundary(),
+                        "{}: dense mount chunk {:?} ended mid-checksum-block before H2D",
+                        part.name,
+                        part.rows
+                    );
+                    let offset = at + first * rect.width();
+                    // SAFETY: `offset + bytes` lies inside the operand (checked when recorded).
+                    let destination = CuteafdDeviceBuffer {
+                        ptr: unsafe { buffer.ptr.cast::<u8>().add(offset) }.cast(),
+                        bytes,
+                        ..buffer
+                    };
+                    load_timing::upload(bytes, || self.library.copy_h2d(destination, &staging.bytes()[..bytes]))?;
+                    first += part.rows.len();
+                }
+            } else {
+                // Ultra-wide matrix whose single 128-row block exceeds STEP_BYTES: verify each
+                // 128-row block completely in bounded host chunks BEFORE any H2D copy of that block.
+                let first_block = rect.rows.start / DENSE_BLOCK_ROWS;
+                let last_block = (rect.rows.end - 1) / DENSE_BLOCK_ROWS;
+                for block_index in first_block..=last_block {
+                    let block_rows = cs.block_row_range(block_index)?;
+                    let mut row = block_rows.start;
+                    while row < block_rows.end {
+                        let end = (row + raw_per).min(block_rows.end);
+                        let whole = Rect { rows: row..end, cols: 0..rect.row_bytes, ..rect.clone() };
+                        let file = open_or_cached_file(&mut self.open_file, &whole.path, &whole.name)?;
+                        let source = read_full_rows_cached(file, &whole, &mut self.rows)?;
+                        verifier.update_rows(row..end, source)?;
+                        row = end;
+                    }
+                    ensure!(
+                        verifier.at_block_boundary(),
+                        "{}: dense mount block {block_index} incomplete before H2D",
+                        rect.name
+                    );
+                    let mut row = block_rows.start;
+                    while row < block_rows.end {
+                        let end = (row + raw_per).min(block_rows.end);
+                        let part = Rect { rows: row..end, ..rect.clone() };
+                        let bytes = part.bytes();
+                        self.grow(bytes)?;
+                        let file = open_or_cached_file(&mut self.open_file, &part.path, &part.name)?;
+                        let staging = self.staging.as_mut().context("mount staging")?;
+                        if part.width() == part.row_bytes {
+                            let start = part.base + (part.rows.start * part.row_bytes) as u64;
+                            load_timing::read(bytes, || file.read_exact_at(&mut staging.bytes_mut()[..bytes], start))
+                                .with_context(|| format!("reading {}", part.name))?;
+                        } else {
+                            let source = read_full_rows_cached(file, &part, &mut self.rows)?;
+                            for (src_row, chunk) in source
+                                .chunks_exact(part.row_bytes)
+                                .zip(staging.bytes_mut()[..bytes].chunks_exact_mut(part.width()))
+                            {
+                                chunk.copy_from_slice(&src_row[part.cols.clone()]);
+                            }
+                        }
+                        let offset = at + (row - rect.rows.start) * rect.width();
+                        // SAFETY: `offset + bytes` lies inside the operand (checked when recorded).
+                        let destination = CuteafdDeviceBuffer {
+                            ptr: unsafe { buffer.ptr.cast::<u8>().add(offset) }.cast(),
+                            bytes,
+                            ..buffer
+                        };
+                        load_timing::upload(bytes, || self.library.copy_h2d(destination, &staging.bytes()[..bytes]))?;
+                        row = end;
                     }
                 }
-                let offset = at + first * rect.width();
-                // SAFETY: `offset + bytes` lies inside the operand (checked when recorded).
-                let destination = CuteafdDeviceBuffer {
-                    ptr: unsafe { buffer.ptr.cast::<u8>().add(offset) }.cast(),
-                    bytes,
-                    ..buffer
-                };
-                load_timing::upload(bytes, || self.library.copy_h2d(destination, &staging.bytes()[..bytes]))?;
-                first += part.rows.len();
             }
             verifier.finish()?;
             return Ok(());
@@ -1341,50 +1453,103 @@ impl<'a> Mount<'a> {
 
         // Sub-block row slice (e.g. TP2 KDA `b_proj` rows 0..48 and 48..96 inside one 96-row block):
         // stream its enclosing 128-row block(s) into `self.rows` (reused on cache hit by rank 1),
-        // verify inline, and upload only the owned slice.
+        // verify inline BEFORE any H2D copy, and upload only the owned slice.
         let enclosing = cs.enclosing_row_range(rect.rows.clone())?;
         let raw_per = ReadBatch::new(enclosing.len(), rect.row_bytes, rect.row_bytes, STEP_BYTES)?.rows;
-        let per = if raw_per >= DENSE_BLOCK_ROWS {
-            (raw_per / DENSE_BLOCK_ROWS) * DENSE_BLOCK_ROWS
-        } else {
-            raw_per
-        };
         let mut verifier = cs.stream_verifier(enclosing.start, enclosing.end)?;
-        let mut enc_first = 0;
-        while enc_first < enclosing.len() {
-            let chunk_rows = enclosing.start + enc_first..enclosing.start + (enc_first + per).min(enclosing.len());
-            let lo = chunk_rows.start.max(rect.rows.start);
-            let hi = chunk_rows.end.min(rect.rows.end);
-            let upload_bytes = hi.saturating_sub(lo) * rect.width();
-            if upload_bytes > 0 {
-                self.grow(upload_bytes)?;
-            }
-            let whole = Rect { rows: chunk_rows.clone(), cols: 0..rect.row_bytes, ..rect.clone() };
-            let file = open_or_cached_file(&mut self.open_file, &whole.path, &whole.name)?;
-            let source = read_full_rows_cached(file, &whole, &mut self.rows)?;
-            verifier.update_rows(chunk_rows.clone(), source)?;
-            if upload_bytes > 0 {
-                let staging = self.staging.as_mut().context("mount staging")?;
-                let rel_start = lo - chunk_rows.start;
-                for (i, chunk) in staging.bytes_mut()[..upload_bytes]
-                    .chunks_exact_mut(rect.width())
-                    .enumerate()
-                {
-                    let row = &source[(rel_start + i) * rect.row_bytes..(rel_start + i + 1) * rect.row_bytes];
-                    chunk.copy_from_slice(&row[rect.cols.clone()]);
+        if raw_per >= DENSE_BLOCK_ROWS {
+            let per = (raw_per / DENSE_BLOCK_ROWS) * DENSE_BLOCK_ROWS;
+            let mut enc_first = 0;
+            while enc_first < enclosing.len() {
+                let chunk_rows = enclosing.start + enc_first..enclosing.start + (enc_first + per).min(enclosing.len());
+                let lo = chunk_rows.start.max(rect.rows.start);
+                let hi = chunk_rows.end.min(rect.rows.end);
+                let upload_bytes = hi.saturating_sub(lo) * rect.width();
+                if upload_bytes > 0 {
+                    self.grow(upload_bytes)?;
                 }
-                let offset = at + (lo - rect.rows.start) * rect.width();
-                // SAFETY: `offset + upload_bytes` lies inside the operand (checked when recorded).
-                let destination = CuteafdDeviceBuffer {
-                    ptr: unsafe { buffer.ptr.cast::<u8>().add(offset) }.cast(),
-                    bytes: upload_bytes,
-                    ..buffer
-                };
-                load_timing::upload(upload_bytes, || {
-                    self.library.copy_h2d(destination, &staging.bytes()[..upload_bytes])
-                })?;
+                let whole = Rect { rows: chunk_rows.clone(), cols: 0..rect.row_bytes, ..rect.clone() };
+                let file = open_or_cached_file(&mut self.open_file, &whole.path, &whole.name)?;
+                let source = read_full_rows_cached(file, &whole, &mut self.rows)?;
+                verifier.update_rows(chunk_rows.clone(), source)?;
+                ensure!(
+                    verifier.at_block_boundary(),
+                    "{}: dense enclosing chunk {:?} ended mid-checksum-block before H2D",
+                    rect.name,
+                    chunk_rows
+                );
+                if upload_bytes > 0 {
+                    let staging = self.staging.as_mut().context("mount staging")?;
+                    let rel_start = lo - chunk_rows.start;
+                    for (i, chunk) in staging.bytes_mut()[..upload_bytes]
+                        .chunks_exact_mut(rect.width())
+                        .enumerate()
+                    {
+                        let row = &source[(rel_start + i) * rect.row_bytes..(rel_start + i + 1) * rect.row_bytes];
+                        chunk.copy_from_slice(&row[rect.cols.clone()]);
+                    }
+                    let offset = at + (lo - rect.rows.start) * rect.width();
+                    // SAFETY: `offset + upload_bytes` lies inside the operand (checked when recorded).
+                    let destination = CuteafdDeviceBuffer {
+                        ptr: unsafe { buffer.ptr.cast::<u8>().add(offset) }.cast(),
+                        bytes: upload_bytes,
+                        ..buffer
+                    };
+                    load_timing::upload(upload_bytes, || {
+                        self.library.copy_h2d(destination, &staging.bytes()[..upload_bytes])
+                    })?;
+                }
+                enc_first += chunk_rows.len();
             }
-            enc_first += chunk_rows.len();
+        } else {
+            let first_block = enclosing.start / DENSE_BLOCK_ROWS;
+            let last_block = (enclosing.end - 1) / DENSE_BLOCK_ROWS;
+            for block_index in first_block..=last_block {
+                let block_rows = cs.block_row_range(block_index)?;
+                let mut row = block_rows.start;
+                while row < block_rows.end {
+                    let end = (row + raw_per).min(block_rows.end);
+                    let whole = Rect { rows: row..end, cols: 0..rect.row_bytes, ..rect.clone() };
+                    let file = open_or_cached_file(&mut self.open_file, &whole.path, &whole.name)?;
+                    let source = read_full_rows_cached(file, &whole, &mut self.rows)?;
+                    verifier.update_rows(row..end, source)?;
+                    row = end;
+                }
+                ensure!(
+                    verifier.at_block_boundary(),
+                    "{}: dense enclosing block {block_index} incomplete before H2D",
+                    rect.name
+                );
+                let lo = block_rows.start.max(rect.rows.start);
+                let hi = block_rows.end.min(rect.rows.end);
+                let mut row = lo;
+                while row < hi {
+                    let end = (row + raw_per).min(hi);
+                    let part = Rect { rows: row..end, ..rect.clone() };
+                    let upload_bytes = part.bytes();
+                    self.grow(upload_bytes)?;
+                    let file = open_or_cached_file(&mut self.open_file, &part.path, &part.name)?;
+                    let source = read_full_rows_cached(file, &part, &mut self.rows)?;
+                    let staging = self.staging.as_mut().context("mount staging")?;
+                    for (src_row, chunk) in source
+                        .chunks_exact(part.row_bytes)
+                        .zip(staging.bytes_mut()[..upload_bytes].chunks_exact_mut(part.width()))
+                    {
+                        chunk.copy_from_slice(&src_row[part.cols.clone()]);
+                    }
+                    let offset = at + (row - rect.rows.start) * rect.width();
+                    // SAFETY: `offset + upload_bytes` lies inside the operand (checked when recorded).
+                    let destination = CuteafdDeviceBuffer {
+                        ptr: unsafe { buffer.ptr.cast::<u8>().add(offset) }.cast(),
+                        bytes: upload_bytes,
+                        ..buffer
+                    };
+                    load_timing::upload(upload_bytes, || {
+                        self.library.copy_h2d(destination, &staging.bytes()[..upload_bytes])
+                    })?;
+                    row = end;
+                }
+            }
         }
         verifier.finish()
     }
@@ -1405,7 +1570,13 @@ impl<'a> Mount<'a> {
         let mut at = 0;
         for rect in &step.rects {
             let rect_bytes = rect.bytes();
-            let checksums = self.checksums.as_ref().and_then(|idx| idx.get(&rect.path, rect.base)).cloned();
+            let checksums = self
+                .checksums
+                .as_ref()
+                .map(|idx| idx.lookup_required(&rect.path, rect.base))
+                .transpose()?
+                .flatten()
+                .cloned();
             let file = open_or_cached_file(&mut self.open_file, &rect.path, &rect.name)?;
             let staging = self.staging.as_mut().context("mount staging")?;
             let dst = &mut staging.bytes_mut()[at..at + rect_bytes];

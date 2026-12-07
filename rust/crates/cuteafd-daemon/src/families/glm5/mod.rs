@@ -101,7 +101,7 @@ pub(crate) struct EngineArgs {
     #[arg(long)]
     pub snapshot: PathBuf,
     /// Published native EXLR8 expert manifest (for example, up1).
-    #[arg(long)]
+    #[arg(long, env = "EXLR8_MANIFEST")]
     pub exlr8_manifest: Option<String>,
     /// Native EXLR8 trellis prefill activations; decode/verify always keep A16.
     #[arg(long, value_parser = crate::cli::exlr8_prefill_activations_parser(),

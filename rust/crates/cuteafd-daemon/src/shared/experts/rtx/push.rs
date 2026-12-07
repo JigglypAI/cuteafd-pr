@@ -205,6 +205,9 @@ impl PushDestination for NoDense {
     fn destination(&self, _: usize, _: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         anyhow::bail!("no dense operands on this rank")
     }
+    fn inspect_device_fragment(&mut self, _: u64, _: &[u8]) -> Result<()> {
+        anyhow::bail!("no dense operands on this rank")
+    }
     fn copy_validation(&mut self, _: u64, _: &[u8]) -> Result<()> { anyhow::bail!("no dense operands on this rank") }
     fn copied(&mut self, _: u64, _: u64) -> Result<()> { anyhow::bail!("no dense operands on this rank") }
     fn done(self) -> Result<()> { Ok(()) }

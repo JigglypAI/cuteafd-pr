@@ -27,9 +27,10 @@ pub(crate) trait PushDestination {
     fn device_bytes(&self) -> usize;
     fn check_fragment(&self, offset: u64, bytes: u64) -> Result<()>;
     fn destination(&self, offset: usize, bytes: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer>;
-    /// Optional inline inspection of host-resident push-ring payload bytes for a device fragment,
+    /// Inline inspection of host-resident push-ring payload bytes for a device fragment,
     /// run immediately before enqueueing H2D DMA (zero mount reads, zero extra payload copy).
-    fn inspect_device_fragment(&mut self, _offset: u64, _bytes: &[u8]) -> Result<()> { Ok(()) }
+    /// Required on every `PushDestination` so wrappers and destinations cannot silently skip it.
+    fn inspect_device_fragment(&mut self, offset: u64, bytes: &[u8]) -> Result<()>;
     fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()>;
     /// Called only after a fragment's copy completed, before its slot is released.
     fn copied(&mut self, offset: u64, bytes: u64) -> Result<()>;
@@ -45,6 +46,10 @@ impl<'a> PushDestination for LoadingArena<'a> {
     fn check_fragment(&self, offset: u64, bytes: u64) -> Result<()> { LoadingArena::check_fragment(self, offset, bytes) }
     fn destination(&self, offset: usize, bytes: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         LoadingArena::destination(self, offset, bytes)
+    }
+    fn inspect_device_fragment(&mut self, _offset: u64, _bytes: &[u8]) -> Result<()> {
+        // Expert arenas validate integrity through their host-tail and post-copy initializers.
+        Ok(())
     }
     fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         LoadingArena::copy_validation(self, offset, bytes)

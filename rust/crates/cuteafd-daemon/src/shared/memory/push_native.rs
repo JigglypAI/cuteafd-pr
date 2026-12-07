@@ -149,6 +149,16 @@ impl<'a> super::push_consumer::PushDestination for StagedArena<'a> {
     fn destination(&self, offset: usize, bytes: usize) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         self.resident.destination(offset, bytes)
     }
+    fn inspect_device_fragment(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        if offset < self.base {
+            super::push_consumer::PushDestination::inspect_device_fragment(&mut self.resident, offset, bytes)
+        } else {
+            self.staged
+                .as_mut()
+                .context("scale tail absent")?
+                .inspect_device_fragment(offset - self.base, bytes)
+        }
+    }
     fn copy_validation(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         if offset < self.base { self.resident.copy_validation(offset, bytes) }
         else { self.staged.as_mut().context("scale tail absent")?.copy_validation(offset - self.base, bytes) }
