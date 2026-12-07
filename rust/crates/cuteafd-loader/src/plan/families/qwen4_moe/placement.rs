@@ -278,7 +278,6 @@ pub(super) fn layout(cfg: &Qwen4Config, input: &crate::plan::PlanInput, report: 
                 "Supported shapes are 1-2 RTX with 0-8 Sparks.");
         }
     };
-    report.solver_placement = Some(exec.placement);
     let mut devices = Vec::new();
     for (kind, count, location) in [(DeviceKind::Rtx, gpus, Location::coordinator as fn(u8) -> Location),
         (DeviceKind::Spark, ranks, |rank| spark(rank as usize))] {

@@ -274,7 +274,7 @@ mod selection_tests {
         let _ws_dev = Allocation::new(device, workspace_dev, Tag::workspace("experts/workspace/decode"))?;
         let _ws_pin = HostAllocation::new(&library, workspace_pin, Tag::staging("experts/workspace/routes"))?;
         let runtime = super::measured_worker_runtime(&library, &baseline, arena.allocation().buffer.bytes as u64,
-            &census, &config, Some((100 << 30, 120 << 30)))?;
+            &census, &config, Some((100 << 30, 120 << 30)), 0)?;
         assert_eq!(runtime.workspace_bytes, workspace_dev as u64,
             "carveout 2 MiB rounding pad must never leak into runtime.workspace_bytes");
         assert_eq!(runtime.pinned_workspace_bytes, workspace_pin as u64);
@@ -297,7 +297,7 @@ mod selection_tests {
         };
         let _ws_dev = Allocation::new(device, workspace_dev, Tag::workspace("experts/workspace/decode"))?;
         let runtime = super::measured_worker_runtime(&library, &baseline, arena.allocation().buffer.bytes as u64,
-            &census, &config, Some((100 << 30, 120 << 30)))?;
+            &census, &config, Some((100 << 30, 120 << 30)), 0)?;
         assert_eq!(runtime.workspace_bytes, workspace_dev as u64);
         let recon = runtime.detail.memory_reconciliation.as_ref().context("memory_reconciliation missing")?;
         assert_eq!(recon["carveout_bytes"].as_u64(), Some(slice as u64));
