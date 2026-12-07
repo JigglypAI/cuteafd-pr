@@ -263,9 +263,13 @@ pub(crate) fn nvfp4_owner_bytes_for(family: &str, geometry: cuteafd_core::Expert
 /// EXL3 owner bytes. Prefill-scale exports charge the calibrated retained
 /// arena maxima plus private capacity state (#762 census totals, which include
 /// 4096 rows of K32 wire/routes; those rows are re-charged as the owner's I/O
-/// at its own capacity). Decode exports charge the retained decode set
-/// (m1/m16/m80 <= 51 MiB; m1/m16/m80/m128 <= 76 MiB). Packed routes stage per
-/// queued unit.
+/// at its own capacity). Decode exports charge the retained decode set:
+/// - `m1/m16/m80`: `DECODE_SET = 51 MiB` (largest fallback high-water: GLM tp1
+///   `50,445,548 B` = `48.11 MiB`; census max `kimik3 w=3072` `49,562,464 B` = `47.27 MiB`).
+/// - `m1/m16/m80/m128`: `DECODE_SET_128 = 76 MiB` (measured census high-water:
+///   `kimik3 w=3072` `75,994,728 B` = `72.47 MiB` across all 12 EXL3 families at
+///   pinned SparkInfer `45b88890`, preserving the ~3.5 MiB headroom margin).
+/// Packed routes stage per queued unit.
 pub(crate) fn exl3_owner_bytes(family: &str, geometry: cuteafd_core::ExpertGeometry, extent: cuteafd_core::OwnerExtent,
     segment_width: Option<u32>) -> anyhow::Result<cuteafd_core::OwnerBytes> {
     const DECODE_SET: u64 = 51 * (1 << 20);

@@ -73,6 +73,8 @@ fn layout_with_native(report: &mut PlanReport, model: &dyn super::super::FamilyM
         let decode_rows_req = u64::from(options.decode_rows);
         let decode_rows = if decode_rows_req > 64 { 128 } else { 64 };
         anyhow::ensure!(ranks == 1 || decode_rows_req <= 64, "a head split takes --decode-rows <= 64");
+        anyhow::ensure!(exlr8.is_none() || decode_rows_req <= 64,
+            "GLM 5.3 Flash native EXLR8 --decode-rows > 64 is pending #435 hardware qualification (use --decode-rows <= 64)");
         let draft_config = if options.glmf_drafter_disabled || options.drafter_bytes > 0 { None } else {
             let path = match options.glmf_drafter_snapshot.clone() {
                 Some(path) => path,

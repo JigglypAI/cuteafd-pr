@@ -1067,6 +1067,9 @@ mod draft_cli_tests {
         let error = check_options(&parse(&["--decode-rows", "128", "--split-device", "1"])).unwrap_err().to_string();
         assert!(error.contains("glmf2_*_m128"), "{error}");
         check_options(&parse(&["--decode-rows", "64", "--split-device", "1"])).unwrap();
+        let exlr8_err = check_options(&parse(&["--decode-rows", "128", "--exlr8-manifest", "k3"])).unwrap_err().to_string();
+        assert!(exlr8_err.contains("EXLR8") && exlr8_err.contains("#435"), "{exlr8_err}");
+        check_options(&parse(&["--decode-rows", "64", "--exlr8-manifest", "k3"])).unwrap();
     }
 
     /// The wide programs a launch needs follow its KDA state, KDA projections and index cache; 64 rows
@@ -1762,6 +1765,9 @@ fn check_options(args: &EngineArgs) -> Result<()> {
     ensure!(decode_rows <= engine::DECODE_ROWS || args.split_device.is_none(),
         "--decode-rows {decode_rows} runs the wide decode programs on one GPU: a head split (--split-device) lacks glmf2_*_m128 and takes \
         --decode-rows <= {}", engine::DECODE_ROWS);
+    ensure!(decode_rows <= engine::DECODE_ROWS || args.exlr8_manifest.is_none(),
+        "--decode-rows {decode_rows} on GLM 5.3 Flash native EXLR8 is pending #435 hardware qualification: use --decode-rows <= {}",
+        engine::DECODE_ROWS);
     ensure!(args.target_head != Some(head::TargetHead::Tensor) || args.head_format == head::GlmfHeadFormat::Bf16,
         "--target-head tensor runs the BF16 head; the {} head (--fp8-head {}) has its own GEMV",
         args.head_format.name(), args.head_format.setting());
