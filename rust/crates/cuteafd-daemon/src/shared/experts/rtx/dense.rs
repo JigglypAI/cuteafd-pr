@@ -235,6 +235,12 @@ impl RankLayout {
     pub fn with_hosts(mut self, hosts: Vec<HostOperand>) -> Result<Self> {
         for host in hosts {
             ensure!(host.device == self.device, "host operand belongs to another receiver");
+            ensure!(
+                self.host_operands.iter().all(|(_, prior)| !prior.landing.overlaps(&host.landing)),
+                "host operand {} shares or overlaps another host landing on device {}",
+                host.rect.name,
+                self.device
+            );
             let at = self.host_bytes.next_multiple_of(256);
             self.host_bytes = at.checked_add(host.rect.bytes() as u64 + 1).context("host landing overflow")?;
             self.host_operands.push((at, host));
@@ -793,7 +799,18 @@ impl PushDestination for DenseArena<'_> {
                     host.rect.bytes()
                 );
                 if host.rect.width() == cs.row_bytes && cs.is_block_aligned(host.rect.rows.clone()) {
-                    cs.verify_rows(host.rect.rows.start, host.landing.as_bytes())?;
+                    // SAFETY: Every host-operand fragment lands in this rank's host tail via
+                    // synchronous CPU `copy_validation` -> `host.landing.copy` on this receiver
+                    // thread (never async GPU DMA). `push_consumer::consume` observed `Event::Done`
+                    // and dropped `rank`/`ring` before calling `done()`, and
+                    // `self.expected.complete(&self.coverage)` just succeeded above, proving every
+                    // byte of `host.landing` was written. `RankLayout::with_hosts` and
+                    // `plan_records_with_checksums` enforce that no other `HostOperand` (on this
+                    // rank or any sibling rank) shares or overlaps this `HostLanding`, `ready` is
+                    // still unpublished until whole-group commit, and the recording loader keeps
+                    // the owning `HostAllocation` live through commit.
+                    let host_bytes = unsafe { host.landing.as_bytes() };
+                    cs.verify_rows(host.rect.rows.start, host_bytes)?;
                 } else {
                     ensure!(
                         self.allow_split_rects,
@@ -849,6 +866,13 @@ pub(crate) fn plan_records_with_checksums<'a>(snapshot: &std::path::Path, record
     split_steps: Option<std::sync::Arc<SplitPushCollector>>)
     -> Result<(Vec<super::push::DensePlan>, Vec<DenseArena<'a>>)> {
     let Records { operands, host_operands, steps, finishes, peer_copies } = records;
+    for (index, host) in host_operands.iter().enumerate() {
+        ensure!(
+            host_operands[..index].iter().all(|prior| !prior.landing.overlaps(&host.landing)),
+            "host operand {} shares or overlaps a pinned landing across push records",
+            host.rect.name
+        );
+    }
     ensure!(peer_copies.iter().all(|copy| devices.iter().any(|d| d.id == copy.source_device)
         && devices.iter().any(|d| d.id == copy.destination_device)), "peer load copy outside the push group");
     ensure!(finishes.iter().all(|f| devices.iter().any(|d| d.id == f.device())),
@@ -933,6 +957,16 @@ pub(crate) fn verify_split_pushed_dense_blocks(
         (std::sync::Arc<DenseBlockChecksums>, Vec<SplitPiece<'_>>),
     > = BTreeMap::new();
 
+    for (host_index, host) in records.host_operands.iter().enumerate() {
+        ensure!(
+            records.host_operands[..host_index]
+                .iter()
+                .all(|prior| !prior.landing.overlaps(&host.landing)),
+            "{}: host operand shares or overlaps a pinned landing across push records",
+            host.rect.name
+        );
+    }
+
     for host in &records.host_operands {
         let Some(cs) = index.lookup_required(&host.rect.path, host.rect.base)? else {
             continue;
@@ -947,15 +981,27 @@ pub(crate) fn verify_split_pushed_dense_blocks(
             "{}: dense checksummed host operand outside matrix bounds",
             host.rect.name
         );
+        ensure!(
+            host.landing.ready.load(std::sync::atomic::Ordering::Acquire),
+            "{}: dense checksummed host landing is not ready (push group has not committed)",
+            host.rect.name
+        );
+        // SAFETY: `host.landing.ready` was just observed `true` with `Acquire`,
+        // establishing happens-before with the post-commit `Release` stored after every
+        // rank's `push_consumer::consume` and `DenseArena::done` finished and joined;
+        // landings are disjoint across all ranks; no writer mutates the landing after
+        // group commit; and the caller retains the backing `HostAllocation` owners
+        // until after this verification returns.
+        let host_bytes = unsafe { host.landing.as_bytes() };
         if host.rect.width() == cs.row_bytes && cs.is_block_aligned(host.rect.rows.clone()) {
-            cs.verify_rows(host.rect.rows.start, host.landing.as_bytes())?;
+            cs.verify_rows(host.rect.rows.start, host_bytes)?;
         } else {
             grouped
                 .entry((host.rect.path.clone(), host.rect.base))
                 .or_insert_with(|| (cs.clone(), Vec::new()))
                 .1
                 .push(SplitPiece {
-                    source: PieceSource::Host(host.landing.as_bytes()),
+                    source: PieceSource::Host(host_bytes),
                     rect: host.rect.clone(),
                 });
         }
@@ -1766,7 +1812,12 @@ pub(crate) mod testing {
                         Some(split_collector.clone()),
                         true,
                     )?;
-                    crate::shared::memory::push_consumer::consume(*dev, arena, ring, fake, 8)
+                    let host_ready = super::PushDestination::host_ready(&arena);
+                    crate::shared::memory::push_consumer::consume(*dev, arena, ring, fake, 8)?;
+                    for ready in host_ready {
+                        ready.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    Ok(())
                 })?;
             }
             super::verify_split_pushed_dense_blocks(
@@ -1932,7 +1983,12 @@ pub(crate) mod testing {
                             None,
                             split,
                         )?;
-                        crate::shared::memory::push_consumer::consume(*dev, arena, ring, fake, 8)
+                        let host_ready = super::PushDestination::host_ready(&arena);
+                        crate::shared::memory::push_consumer::consume(*dev, arena, ring, fake, 8)?;
+                        for ready in host_ready {
+                            ready.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        Ok(())
                     })?;
                 }
                 if split {
@@ -2103,6 +2159,86 @@ pub(crate) mod testing {
             err.to_string().contains("dense block checksum verification"),
             "{err:#}"
         );
+
+        // 7. HostLanding safety contracts:
+        //    (a) Duplicate/shared HostLanding on the same rank is rejected by RankLayout::with_hosts.
+        //    (b) Duplicate/shared HostLanding across ranks is rejected by verify_split_pushed_dense_blocks
+        //        and plan_records_with_checksums.
+        //    (c) Uncommitted (ready == false) HostLanding is rejected by verify_split_pushed_dense_blocks.
+        {
+            let r0 = super::Rect::tensor(&checkpoint, host_split_name, Some(0..48), None)?;
+            let r1 = super::Rect::tensor(&checkpoint, host_split_name, Some(48..96), None)?;
+            let mut h_shared = super::HostAllocation::new(&library, r0.bytes(), crate::shared::memory::TEST)?;
+            let shared_landing = crate::shared::memory::HostLanding::new(&mut h_shared);
+            let same_rank_err = super::RankLayout::new(Vec::new(), Vec::new(), 0)?
+                .with_hosts(vec![
+                    super::HostOperand { device: 0, landing: shared_landing.clone(), rect: r0.clone() },
+                    super::HostOperand { device: 0, landing: shared_landing.clone(), rect: r1.clone() },
+                ])
+                .err()
+                .expect("shared HostLanding on same rank must fail closed");
+            assert!(
+                same_rank_err.to_string().contains("shares or overlaps"),
+                "{same_rank_err:#}"
+            );
+
+            let cross_rank_records = super::Records {
+                host_operands: vec![
+                    super::HostOperand { device: 0, landing: shared_landing.clone(), rect: r0.clone() },
+                    super::HostOperand { device: 1, landing: shared_landing.clone(), rect: r1.clone() },
+                ],
+                ..Default::default()
+            };
+            let cross_rank_plan_err = super::plan_records_with_checksums(
+                dir.path(),
+                cross_rank_records.clone(),
+                &devices,
+                0,
+                Some(checksum_index.clone()),
+                None,
+            )
+            .err()
+            .expect("shared HostLanding across ranks must fail closed in plan_records_with_checksums");
+            assert!(
+                cross_rank_plan_err.to_string().contains("shares or overlaps"),
+                "{cross_rank_plan_err:#}"
+            );
+            let cross_rank_verify_err = super::verify_split_pushed_dense_blocks(
+                &devices,
+                &cross_rank_records,
+                &checksum_index,
+                None,
+            )
+            .err()
+            .expect("shared HostLanding across ranks must fail closed in verify_split_pushed_dense_blocks");
+            assert!(
+                cross_rank_verify_err.to_string().contains("shares or overlaps"),
+                "{cross_rank_verify_err:#}"
+            );
+
+            // Distinct landings that have not yet committed (`ready == false`) must fail closed.
+            let mut h_unready = super::HostAllocation::new(&library, r0.bytes(), crate::shared::memory::TEST)?;
+            let unready_records = super::Records {
+                host_operands: vec![super::HostOperand {
+                    device: 0,
+                    landing: crate::shared::memory::HostLanding::new(&mut h_unready),
+                    rect: r0,
+                }],
+                ..Default::default()
+            };
+            let unready_err = super::verify_split_pushed_dense_blocks(
+                &devices,
+                &unready_records,
+                &checksum_index,
+                None,
+            )
+            .err()
+            .expect("uncommitted HostLanding must fail closed");
+            assert!(
+                unready_err.to_string().contains("not ready"),
+                "{unready_err:#}"
+            );
+        }
         Ok(())
     }
 }

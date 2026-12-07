@@ -125,6 +125,19 @@ impl HostLanding {
         Self { address: storage.buffer.ptr as usize, bytes: storage.buffer.bytes, ready: Default::default() }
     }
     pub(crate) fn bytes(&self) -> usize { self.bytes }
+    /// Whether two landings share a readiness flag or overlap in pinned storage.
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        if std::sync::Arc::ptr_eq(&self.ready, &other.ready) {
+            return true;
+        }
+        let (Some(a_end), Some(b_end)) = (
+            self.address.checked_add(self.bytes),
+            other.address.checked_add(other.bytes),
+        ) else {
+            return true;
+        };
+        self.address < b_end && other.address < a_end
+    }
     pub(crate) fn fill(&self, body: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
         // SAFETY: the load owns this pinned allocation exclusively through commit.
         body(unsafe { std::slice::from_raw_parts_mut(self.address as *mut u8, self.bytes) })
@@ -139,11 +152,17 @@ impl HostLanding {
         Ok(())
     }
 
-    /// Read-only view of the landed pinned bytes (valid once all rank copies completed,
-    /// before publication).
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        // SAFETY: the recording loader retains this pinned owner through commit and
-        // callers read it only after every rank copy targeting this landing has completed.
+    /// Read-only view of the landed pinned bytes.
+    ///
+    /// # Safety
+    /// - The underlying [`HostAllocation`] backing this landing must remain live for the
+    ///   full lifetime of the returned slice.
+    /// - Every write targeting this landing (`fill`, `copy`, or any DMA into the same
+    ///   pinned buffer) must have completed and synchronized with the calling thread.
+    /// - No concurrent write or mutable access into this landing may occur while the
+    ///   returned slice lives.
+    pub(crate) unsafe fn as_bytes(&self) -> &[u8] {
+        // SAFETY: upheld by the caller per the `# Safety` contract above.
         unsafe { std::slice::from_raw_parts(self.address as *const u8, self.bytes) }
     }
 }
