@@ -3940,14 +3940,14 @@ fn collect_glm_layer_live_decode_requirements(
     // ModelOpt static W8A8 per-tensor FFN (ineligible: no `*_live` dispatcher), or fused
     // `glm[2]_ffn_i*[_bf16]_m64`.
     if layer.core_gate {
-        let inter = layer.core_gate_inter.unwrap_or_else(|| {
+        let intermediate = layer.core_gate_inter.unwrap_or_else(|| {
             (if layer.dense { caps.dense_intermediate } else { caps.moe_intermediate })
                 / if layer.split { 2 } else { 1 }
         });
         if caps.is_ml4 {
-            required.insert(format!("ml4_swiglu_i{inter}_live"));
+            required.insert(format!("ml4_swiglu_i{intermediate}_live"));
         } else {
-            required.insert(format!("{ffn_prefix}_stage_swiglu_i{inter}_live"));
+            required.insert(format!("{ffn_prefix}_stage_swiglu_i{intermediate}_live"));
         }
     } else if layer.w8a8_mlp {
         ineligible.insert(
@@ -5609,8 +5609,8 @@ mod live_bucket_tests {
                 "expected {expected_ffn} in {missing:?}"
             );
             assert!(
-                !missing.iter().any(|n| n.starts_with("ml4_swiglu_")),
-                "non-core ML4 FFN must not require ml4_swiglu: {missing:?}"
+                !missing.iter().any(|n| n.contains("swiglu")),
+                "non-core ML4 FFN must not require swiglu: {missing:?}"
             );
             // If only that non-core FFN live twin is missing, Auto falls back and On fails closed.
             let missing_only_ffn = |n: &str| {
