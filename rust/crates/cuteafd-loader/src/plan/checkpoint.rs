@@ -14,7 +14,7 @@ pub use routed::Exlr8Codec;
 pub mod mc;
 pub mod view;
 pub use mc::CoreView;
-pub use view::CheckpointView;
+pub use view::{CheckpointView, SelectedConfig};
 
 /// Storage discovery is shared by inventories, catalogs and bootstrap identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

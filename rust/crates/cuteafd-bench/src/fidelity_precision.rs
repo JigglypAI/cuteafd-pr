@@ -414,6 +414,34 @@ fn requested_core_view(settings: &Value) -> Result<CoreView> {
     Ok(selected.unwrap_or_default())
 }
 
+fn requested_exlr8_manifest(settings: &Value) -> Result<Option<&str>> {
+    let mut selected: Option<&str> = None;
+    for entry in settings
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["name"] == "exlr8-manifest")
+    {
+        let value = match entry.get("value") {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(s)) if s.is_empty() => continue,
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                return Err(Error::Invalid(
+                    "exlr8-manifest setting requires a string".into(),
+                ));
+            }
+        };
+        if selected
+            .replace(value)
+            .is_some_and(|previous| previous != value)
+        {
+            return Err(Error::Invalid("conflicting exlr8-manifest settings".into()));
+        }
+    }
+    Ok(selected)
+}
+
 fn resolve_in(
     model: &str,
     snapshot: Option<&Path>,
@@ -427,22 +455,31 @@ fn resolve_in(
         .or_else(|| crate::fidelity_match::local_snapshot(hub, model))
         .ok_or_else(|| Error::Invalid(format!("no checkpoint config available for {model}")))?;
     let view = requested_core_view(settings)?;
-    let (selected_config, codec) = CheckpointView::select_config_with_codec(&path, view)
+    let manifest = requested_exlr8_manifest(settings)?;
+    let selected = CheckpointView::select_config_with_manifest(&path, view, manifest)
         .map_err(|e| Error::Invalid(format!("{e:#}")))?;
-    let config = if view == CoreView::Original || codec.is_some() {
-        selected_config
+    let config = if view == CoreView::Original || selected.codec.is_some() {
+        selected.config
     } else {
         // Legacy MC compact metadata describes the core. Its routed storage is in the original config.
         CheckpointView::select_config(&path, CoreView::Original)
             .map_err(|e| Error::Invalid(format!("{e:#}")))?
     };
-    let mut p = if codec == Some(Exlr8Codec::Pmul1xF16K1p5) {
-        if selected_manifest(settings).is_some() {
-            return Err(Error::Invalid("EXLR8-v4 routed experts cannot select a v2 manifest".into()));
-        }
-        Precision::new(1.5, "exlr8-v4/k1p5/pmul1x-f16", false,
-            "quantization_config.routed_experts (validated MC view)")?
-    } else if let Some(name) = selected_manifest(settings) {
+    let mut p = if let Some(v4) = selected.exlr8_v4_manifest {
+        Precision::new(
+            1.5,
+            "exlr8-v4/k1p5/pmul1x-f16",
+            false,
+            &format!("manifests/exlr8-manifest-{}.json (validated EXLR8-v4)", v4.name),
+        )?
+    } else if selected.codec == Some(Exlr8Codec::Pmul1xF16K1p5) {
+        Precision::new(
+            1.5,
+            "exlr8-v4/k1p5/pmul1x-f16",
+            false,
+            "quantization_config.routed_experts (validated MC view)",
+        )?
+    } else if let Some(name) = manifest {
         manifest_precision(&path, &config, name)?
     } else if path.join("manifests").is_dir() {
         return Err(Error::Invalid(
@@ -503,6 +540,9 @@ mod tests {
         let mut legacy = settings.clone();
         legacy.as_array_mut().unwrap().push(json!({"name":"exlr8-manifest","value":"home"}));
         assert!(matches!(score(&legacy), Err(Error::Invalid(reason)) if reason.contains("v2 manifest")));
+        let mut v4_manifest = settings.clone();
+        v4_manifest.as_array_mut().unwrap().push(json!({"name":"exlr8-manifest","value":"k1p5"}));
+        assert!(matches!(score(&v4_manifest), Err(Error::Invalid(reason)) if reason.contains("v2 manifest")));
 
         // Rebind the altered bytes in the MC metadata to exercise codec validation.
         for (pointer, wrong) in [
@@ -550,6 +590,238 @@ mod tests {
         config["quantization_config"]["bits"] = json!(6);
         std::fs::write(path_config, serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(matches!(score(&both), Err(Error::Invalid(reason)) if reason.contains("metadata digest mismatch")));
+    }
+
+    fn seed_native_exlr8_v4_snapshot(snapshot: &Path, routed_width: f64) {
+        use cuteafd_loader::plan::exlr8::{pmul1x, v4};
+        let mut cfg = cuteafd_loader::plan::testing::kimi_k3_config();
+        cfg["architectures"] = json!(["KimiK31ForConditionalGeneration"]);
+        let full_attn = cfg["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
+        cfg["text_config"]["dsa_config"] = json!({
+            "dsa_layers": full_attn,
+            "index_num_heads": 32,
+            "index_head_dim": 128,
+            "index_topk": 2048,
+            "index_rope_dim": 0,
+            "index_k_norm_type": "layernorm",
+            "index_topk_freq": 1,
+            "index_skip_topk_offset": 1,
+        });
+        std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        let experts = snapshot.join("experts");
+        std::fs::create_dir_all(&experts).unwrap();
+        let header = serde_json::to_vec(&json!({
+            "__metadata__": {
+                "format": v4::FORMAT,
+                "scheme": v4::SCHEME,
+                "model": v4::MODEL,
+            }
+        }))
+        .unwrap();
+        let mut index_bytes = Vec::with_capacity(8 + header.len());
+        index_bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        index_bytes.extend_from_slice(&header);
+        std::fs::write(experts.join("exlr8-layer-001.index.safetensors"), index_bytes).unwrap();
+
+        let manifests = snapshot.join("manifests");
+        std::fs::create_dir_all(&manifests).unwrap();
+        let routed_row = vec![routed_width; pmul1x::UNITS];
+        let gate_up = vec![routed_row; pmul1x::EXPERTS];
+        let down = vec![routed_width; pmul1x::EXPERTS];
+        let shared_gu = vec![2.0f64; v4::SHARED_UNITS];
+        let mut layers = serde_json::Map::new();
+        for layer in v4::FIRST_MOE_LAYER..v4::LAYERS {
+            layers.insert(
+                layer.to_string(),
+                json!({
+                    "gate": &gate_up,
+                    "up": &gate_up,
+                    "down": &down,
+                    "shared": { "gate": &shared_gu, "up": &shared_gu, "down": 2.0 },
+                }),
+            );
+        }
+        let manifest = json!({
+            "format": v4::MANIFEST_FORMAT,
+            "name": "k1p5",
+            "version": "1",
+            "source": "moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
+            "requires": {
+                "trellis": ["k1p5 pmul1x-f16", "k2 pmul1x-f16"],
+                "stores": [],
+                "mixing": "none",
+            },
+            "layers": layers,
+        });
+        std::fs::write(
+            manifests.join("exlr8-manifest-k1p5.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn native_exlr8_v4_validates_manifest_and_core_view_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        seed_native_exlr8_v4_snapshot(path, 1.5);
+        let score = |settings: &Value| {
+            resolve_in(
+                "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5",
+                Some(path),
+                settings,
+                "moonshotai/Kimi-K3.1-Pro",
+                None,
+                path,
+            )
+        };
+
+        // Valid: exlr8-manifest=k1p5 with omitted core-view, core-view=original, or CUTEAFD_CORE_VIEW=original.
+        for settings in [
+            json!([{"name": "exlr8-manifest", "value": "k1p5"}]),
+            json!([{"name": "exlr8-manifest", "value": "k1p5"}, {"name": "core-view", "value": "original"}]),
+            json!([{"name": "exlr8-manifest", "value": "k1p5"}, {"name": "CUTEAFD_CORE_VIEW", "value": "original"}]),
+        ] {
+            let p = score(&settings).unwrap();
+            assert_eq!(p.expert_bpw, 1.5);
+            assert_eq!(p.format, "exlr8-v4/k1p5/pmul1x-f16");
+            assert_eq!(p.tier, Tier::Low);
+            assert_eq!(p.tier.bars(), (0.90, 0.08));
+            assert!(!p.reference_root_format);
+            assert_eq!(p.source, "manifests/exlr8-manifest-k1p5.json (validated EXLR8-v4)");
+        }
+
+        // Missing, empty, null, non-string, or conflicting exlr8-manifest fails closed.
+        for settings in [
+            json!([]),
+            json!([{"name": "exlr8-manifest", "value": null}]),
+            json!([{"name": "exlr8-manifest", "value": ""}]),
+            json!([{"name": "exlr8-manifest", "value": 15}]),
+            json!([{"name": "exlr8-manifest", "value": "k1p5"}, {"name": "exlr8-manifest", "value": "other"}]),
+        ] {
+            assert!(
+                matches!(score(&settings), Err(Error::Invalid(_))),
+                "expected invalid for {settings}"
+            );
+        }
+
+        // Invalid, nonexistent, or path-traversal exlr8-manifest fails closed.
+        for bad in ["missing", "../k1p5", "a/b", "k1p5.json", "k1p5;true"] {
+            let settings = json!([{"name": "exlr8-manifest", "value": bad}]);
+            assert!(
+                matches!(score(&settings), Err(Error::Invalid(_))),
+                "expected invalid for manifest {bad:?}"
+            );
+        }
+
+        // Compact core-view fails closed on native EXLR8 v4.
+        for settings in [
+            json!([{"name": "exlr8-manifest", "value": "k1p5"}, {"name": "core-view", "value": "k8-compact"}]),
+            json!([{"name": "exlr8-manifest", "value": "k1p5"}, {"name": "core-view", "value": "k6-compact"}]),
+            json!([{"name": "exlr8-manifest", "value": "k1p5"}, {"name": "core-view", "value": "fp8-compact"}]),
+            json!([{"name": "exlr8-manifest", "value": "k1p5"}, {"name": "CUTEAFD_CORE_VIEW", "value": "k8-compact"}]),
+        ] {
+            assert!(
+                matches!(score(&settings), Err(Error::Invalid(_))),
+                "expected compact core-view refusal for {settings}"
+            );
+        }
+
+        // Tampered EXLR8 v4 manifest routed width fails closed via cuteafd-loader's validator.
+        let tampered = tempfile::tempdir().unwrap();
+        seed_native_exlr8_v4_snapshot(tampered.path(), 2.0);
+        assert!(matches!(
+            resolve_in(
+                "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5",
+                Some(tampered.path()),
+                &json!([{"name": "exlr8-manifest", "value": "k1p5"}]),
+                "moonshotai/Kimi-K3.1-Pro",
+                None,
+                tampered.path(),
+            ),
+            Err(Error::Invalid(_))
+        ));
+
+        // Conflicting cuteafd-mc.json (malformed, plain MC, and MC-PMUL) fails closed with or without exlr8-manifest.
+        let conflict_malformed = tempfile::tempdir().unwrap();
+        seed_native_exlr8_v4_snapshot(conflict_malformed.path(), 1.5);
+        std::fs::write(conflict_malformed.path().join("cuteafd-mc.json"), b"{}").unwrap();
+        assert!(matches!(
+            resolve_in(
+                "candidate",
+                Some(conflict_malformed.path()),
+                &json!([{"name": "exlr8-manifest", "value": "k1p5"}]),
+                "root",
+                None,
+                conflict_malformed.path(),
+            ),
+            Err(Error::Invalid(_))
+        ));
+
+        let conflict_plain_mc = tempfile::tempdir().unwrap();
+        seed_native_exlr8_v4_snapshot(conflict_plain_mc.path(), 1.5);
+        let v4_cfg: Value =
+            serde_json::from_slice(&std::fs::read(conflict_plain_mc.path().join("config.json")).unwrap())
+                .unwrap();
+        cuteafd_loader::plan::testing::write_mc_snapshot(
+            conflict_plain_mc.path(),
+            &v4_cfg,
+            &[cuteafd_loader::plan::testing::t("lm_head.weight", "BF16", &[128, 128])],
+            &std::collections::BTreeMap::from([("lm_head.weight".into(), vec![128, 128])]),
+        );
+        for settings in [
+            json!([]),
+            json!([{"name": "exlr8-manifest", "value": "k1p5"}]),
+            json!([{"name": "core-view", "value": "k8-compact"}]),
+        ] {
+            assert!(
+                matches!(
+                    resolve_in(
+                        "candidate",
+                        Some(conflict_plain_mc.path()),
+                        &settings,
+                        "root",
+                        None,
+                        conflict_plain_mc.path(),
+                    ),
+                    Err(Error::Invalid(reason)) if reason.contains("cannot combine cuteafd-mc.json with native EXLR8 v4")
+                ),
+                "expected MC+v4 conflict failure for {settings}"
+            );
+        }
+
+        let conflict_pmul_mc = tempfile::tempdir().unwrap();
+        seed_native_exlr8_v4_snapshot(conflict_pmul_mc.path(), 1.5);
+        std::fs::write(
+            conflict_pmul_mc.path().join("config.k8.json"),
+            include_bytes!("../tests/fixtures/kimi-pmul-958dfca1/config.k8.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            conflict_pmul_mc.path().join("cuteafd-mc.json"),
+            include_bytes!("../tests/fixtures/kimi-pmul-958dfca1/cuteafd-mc.json"),
+        )
+        .unwrap();
+        for settings in [
+            json!([{"name": "core-view", "value": "k8-compact"}]),
+            json!([{"name": "core-view", "value": "k8-compact"}, {"name": "exlr8-manifest", "value": "k1p5"}]),
+        ] {
+            assert!(
+                matches!(
+                    resolve_in(
+                        "candidate",
+                        Some(conflict_pmul_mc.path()),
+                        &settings,
+                        "root",
+                        None,
+                        conflict_pmul_mc.path(),
+                    ),
+                    Err(Error::Invalid(reason)) if reason.contains("cannot combine cuteafd-mc.json with native EXLR8 v4")
+                ),
+                "expected MC-PMUL+v4 conflict failure for {settings}"
+            );
+        }
     }
 
     #[test]
@@ -811,27 +1083,63 @@ mod tests {
                 }
             );
         }
-        let Some(path) =
+        if let Some(path) =
             crate::fidelity_match::local_snapshot(&hub, "kindlingai/glm-5.3-exlr8-k2-k3-k4")
-        else {
-            return;
-        };
-        for (name, expected) in [("home", 3.25), ("up1", 4.0)] {
-            if !path
-                .join(format!("manifests/exlr8-manifest-{name}.json"))
-                .exists()
-            {
-                continue;
+        {
+            for (name, expected) in [("home", 3.25), ("up1", 4.0)] {
+                if !path
+                    .join(format!("manifests/exlr8-manifest-{name}.json"))
+                    .exists()
+                {
+                    continue;
+                }
+                let p = resolve(
+                    "kindlingai/glm-5.3-exlr8-k2-k3-k4",
+                    Some(&path),
+                    &json!([{"name":"exlr8-manifest","value":name}]),
+                    "zai-org/GLM-5.3-BF16",
+                    None,
+                )
+                .unwrap();
+                assert_eq!(p.expert_bpw, expected, "{name}");
             }
+        }
+        if let Some(path) =
+            crate::fidelity_match::local_snapshot(&hub, "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5")
+        {
             let p = resolve(
-                "kindlingai/glm-5.3-exlr8-k2-k3-k4",
+                "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5",
                 Some(&path),
-                &json!([{"name":"exlr8-manifest","value":name}]),
-                "zai-org/GLM-5.3-BF16",
+                &json!([{"name": "exlr8-manifest", "value": "k1p5"}]),
+                "moonshotai/Kimi-K3.1-Pro",
                 None,
             )
             .unwrap();
-            assert_eq!(p.expert_bpw, expected, "{name}");
+            assert_eq!(p.expert_bpw, 1.5);
+            assert_eq!(p.format, "exlr8-v4/k1p5/pmul1x-f16");
+            assert_eq!(p.tier, Tier::Low);
+            assert!(!p.reference_root_format);
+            assert_eq!(p.source, "manifests/exlr8-manifest-k1p5.json (validated EXLR8-v4)");
+        }
+        if let Some(path) = crate::fidelity_match::local_snapshot(
+            &hub,
+            "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16",
+        ) {
+            for view in ["original", "k8-compact"] {
+                let p = resolve(
+                    "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16",
+                    Some(&path),
+                    &json!([{"name": "core-view", "value": view}]),
+                    "moonshotai/Kimi-K3.1-Pro",
+                    None,
+                )
+                .unwrap();
+                assert_eq!(p.expert_bpw, 1.5);
+                assert_eq!(p.format, "exlr8-v4/k1p5/pmul1x-f16");
+                assert_eq!(p.tier, Tier::Low);
+                assert!(!p.reference_root_format);
+                assert_eq!(p.source, "quantization_config.routed_experts (validated MC view)");
+            }
         }
     }
 }
