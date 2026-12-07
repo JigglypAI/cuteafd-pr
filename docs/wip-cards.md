@@ -220,16 +220,34 @@ and arms for cleanup. Source worktrees are retained for inspection.
   deterministic timed windows per concurrency level per pass and aggregates by
   statistical median across clean windows (or all windows flagged `contaminated`
   if all `K` remained dirty), reporting clean/dirty counts, retries, and any
-  matched-arm output-text differences in `summary.md`. A retry resends its
-  window's prompts into the mapped-table (Engram) cache its first attempt
-  warmed, so Paired % pairs only matched attempt indices
-  (`matched_attempt_pair`): attempt 0 with attempt 0, k with k. Windows that one
-  arm retried and the other did not are left out (a level of K windows uses the
-  median of its matched ones), a repeat with no matched window is excluded as
-  `asymmetric_retry_repeats`, and `paired_deltas[].retry_attempt_windows` lists
-  each window's attempt index per arm. Arm medians and Ratio are unchanged.
-  Kit analyzers pairing windows themselves should use the same helper. These
-  are bench options, not serving keys.
+  matched-arm output-text differences in `summary.md`. Because `K` windows send
+  `K` distinct prompt sets with different decode speeds, asymmetric clean-window
+  filtering (when `K > 1`) leaves two arms' headlines on different prompt
+  subsets. For `K > 1`, pairing (`matched_window_pair` / `matched_attempt_pair`)
+  therefore restricts both arms to the intersection of windows that are clean in
+  both arms with matching `prompt_sha256` (checking per-window `output_sha256`
+  on that intersection); single-window (`K = 1` and `prefill`) levels keep
+  flag-only `contaminated_repeats` behavior since both arms measure the same
+  sole prompt. Within the clean intersection (and on `K = 1`), pairing checks
+  retry attempt indices
+  (`attempt 0` with `0`, `k` with `k`, because a retry decodes into a warm
+  mapped-table cache). When every window is clean, prompt-matched, and
+  attempt-matched, `Ratio` and `Paired %` keep the row headline values; when
+  clean subsets or retry attempts differ, both `Ratio` (`matched_ratio`) and
+  `Paired %` use the exact same clean, prompt-matched, attempt-matched window
+  subset (recorded under `paired_deltas[].clean_window_subsets` and
+  `paired_deltas[].retry_attempt_windows`). A repeat with 0 common clean windows
+  fails closed as contaminated/inconclusive (`empty_clean_window_repeats` and
+  `contaminated_repeats`, `Ratio` `n/a`), a repeat whose clean intersection has
+  no matched attempt indices is excluded as `asymmetric_retry_repeats`, and a
+  repeat whose two arms recorded different window counts fails closed under
+  `window_count_mismatch_repeats` without marking it contaminated. Per-arm
+  medians remain unchanged; legacy `sweep.json` without per-window records on
+  either arm keeps its existing behavior (a single legacy arm paired against a
+  windowed arm synthesizes a cold `attempt=0` single window so warm retries
+  never pair with cold attempts). Kit analyzers pairing
+  windows themselves should use the same helper. These are bench options, not
+  serving keys.
 - `--prefill-idle-seconds N` waits after each ordinary prefill warm-up before
   the timed request (default 0). Each prefill point records `idle_seconds` in
   `sweep.json`; the wait is outside TTFT and the timed thermal window.

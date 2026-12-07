@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import statistics
 from pathlib import Path
 import subprocess
 import sys
@@ -6168,3 +6169,313 @@ def test_legacy_marker_foreign_owner_names_task_and_remedy():
     assert 'fo-test' in text and "'old-task'" in text and 'use a fresh instance name' in text
     script = cards.owner_marker_script(str(cards.cuteafd_paths.builds_root(cards.REPO) / 'wip-fo-test'), 'mine', 'fo-test', 's', 'a' * 40, local=True)
     assert '(pre-PeerSwarm marker) task=' in script
+
+
+def _k_window_row(arm, repeat, specs, *, metric_c=8, pass1_specs=None, card='ml4-exl3-min'):
+    """Build a summary row through real `sweep_window_rows` extraction from `specs`:
+    list of `(value, contaminated, selected_attempt, prompt_sha, output_sha)` per window,
+    mirroring `sweep.rs::aggregate_level_point` clean-subset headline aggregation."""
+    def make_point(win_specs):
+        clean_idx = [i for i, s in enumerate(win_specs) if not s[1]]
+        used_idx = clean_idx if clean_idx else list(range(len(win_specs)))
+        band_contam = not clean_idx
+        med_val = statistics.median(win_specs[i][0] for i in used_idx)
+        windows = []
+        for i, (val, contam, sel, psha, osha) in enumerate(win_specs):
+            dirty_h = {'dirty': True, 'dirty_reasons': ['graph_captures>20'], 'graph_captures_delta': 436,
+                       'effective_cpu_psi_pct': 0.05}
+            clean_h = {'dirty': False, 'dirty_reasons': [], 'graph_captures_delta': 0,
+                       'effective_cpu_psi_pct': 0.04}
+            sel_h = dirty_h if contam else clean_h
+            attempts = [{'attempt': k, 'aggregate_tok_s': val if k == sel else val * 0.99,
+                         'prompt_sha256': psha, 'output_sha256': osha,
+                         'window_health': sel_h if k == sel else dirty_h}
+                        for k in range(sel + 1)]
+            windows.append(dict(window=i + 1, aggregate_tok_s=val, contaminated=contam,
+                                selected_attempt=sel, window_health=sel_h,
+                                prompt_sha256=psha, output_sha256=osha, attempts=attempts))
+        rep = windows[used_idx[0]]
+        return dict(
+            c=metric_c, phase='levels', aggregate_tok_s=med_val,
+            prompt_sha256='agg:' + ':'.join(s[3] for s in win_specs),
+            output_sha256='agg:' + ':'.join(s[4] for s in win_specs),
+            window_health=rep['window_health'], contaminated=band_contam,
+            selected_attempt=rep['selected_attempt'], level_repeats=len(win_specs),
+            level_summary=dict(total_windows=len(win_specs), clean_windows=len(clean_idx),
+                               dirty_windows=len(win_specs) - len(clean_idx),
+                               used_windows=used_idx, selected_window=used_idx[0],
+                               total_attempts=sum(len(w['attempts']) for w in windows)),
+            windows=windows,
+        )
+
+    headline_pt = make_point(specs)
+    if pass1_specs is not None:
+        sweep = {'decode_prompts': 'decode-fixed-v1',
+                 'passes': [{'pass': 1, 'points': [make_point(pass1_specs)], 'prefill': []},
+                            {'pass': 2, 'points': [headline_pt], 'prefill': []}]}
+    else:
+        sweep = {'decode_prompts': 'decode-fixed-v1', 'points': [headline_pt], 'prefill': []}
+    metric = f'sweep C{metric_c}'
+    row = dict(card=card, arm=arm, repeat=repeat, status='pass', simulated=False,
+               decode_prompts='decode-fixed-v1',
+               prompt_identity={metric: headline_pt['prompt_sha256']},
+               output_identity={metric: headline_pt['output_sha256']},
+               **{metric: headline_pt['aggregate_tok_s']},
+               sweep_windows=cards.sweep_window_rows(sweep))
+    cards.record_window_health(row, metric, headline_pt)
+    return row
+
+
+def test_asymmetric_clean_window_subset_intersects_identical_prompts_and_eliminates_fake_regression(tmp_path):
+    # Reproduces #315 ML4 C8: `off` drops capture-dirty w1 & w2 and reports only fast w3 (116.72),
+    # while `on` keeps all 3 clean windows (median w2 = 107.84). Comparing raw headlines produced
+    # a fake 0.9239 (-7.61%); intersecting clean prompts compares w3 vs w3 (0.9998 / -0.02%).
+    off = _k_window_row('off', 1, [
+        (103.69, True, 0, 'p1', 'o1'),
+        (108.03, True, 0, 'p2', 'o2'),
+        (116.72, False, 0, 'p3', 'o3'),
+    ])
+    on = _k_window_row('on', 1, [
+        (103.50, False, 0, 'p1', 'o1'),
+        (107.84, False, 0, 'p2', 'o2'),
+        (116.70, False, 0, 'p3', 'o3'),
+    ])
+    assert off['sweep C8'] == pytest.approx(116.72)
+    assert on['sweep C8'] == pytest.approx(107.84)
+    assert off['window_health']['sweep C8']['used_windows'] == [2]
+    assert on['window_health']['sweep C8']['used_windows'] == [0, 1, 2]
+
+    # Direct helper restricts to clean intersection w3 instead of returning raw (116.72, 107.84).
+    a, b, win_att = cards.matched_attempt_pair(off, on, 'sweep C8')
+    assert (a, b) == (pytest.approx(116.72), pytest.approx(116.70))
+    assert win_att == [dict(window=3, baseline_attempt=0, candidate_attempt=0, matched=True)]
+
+    cards.write_summary(tmp_path / 'same-attempt', [off, on], {'off': {}, 'on': {}})
+    summary = json.loads((tmp_path / 'same-attempt' / 'summary.json').read_text())
+    c8 = next(p for p in summary['paired_deltas'] if p['metric'] == 'sweep C8')
+    assert c8['pairs'] == 1
+    assert c8['matched_ratio'] == pytest.approx(116.70 / 116.72)
+    assert c8['median_percent'] == pytest.approx(100 * (116.70 - 116.72) / 116.72)
+    assert c8['clean_window_subset_repeats'] == [1]
+    assert 'empty_clean_window_repeats' not in c8 and 'contaminated_repeats' not in c8
+    assert 'asymmetric_retry_repeats' not in c8 and 'output_differs_repeats' not in c8
+    sub = c8['clean_window_subsets']['1']
+    assert sub['baseline_clean_windows'] == [3] and sub['candidate_clean_windows'] == [1, 2, 3]
+    assert sub['clean_intersection'] == [3] and sub['clean_intersection_count'] == 1
+    assert sub['paired_output_matched'] is True
+    md = (tmp_path / 'same-attempt' / 'summary.md').read_text()
+    assert 'Asymmetric clean-window prompt subsets' in md
+    assert 'ml4-exl3-min sweep C8 on/off r1 (1/3 clean: w3)' in md
+    assert '| 0.9998 |' in md and '| 0.9239 |' not in md
+
+    # Real #315 ML4 pattern where off w1 was dirty on attempt 0 and w3 became clean on attempt 1:
+    # Neither Ratio nor Paired % pairs attempt-mismatched w3 (attempt 1 vs 0), and Paired % NEVER
+    # resurrects dirty w1 (sel=0==0). Both fail closed consistently under asymmetric_retry_repeats.
+    off_retry = _k_window_row('off', 1, [
+        (103.69, True, 0, 'p1', 'o1'),
+        (108.03, True, 1, 'p2', 'o2'),
+        (116.72, False, 1, 'p3', 'o3'),
+    ])
+    c8_retry = next(p for p in cards.summary_math([off_retry, on], ['off', 'on'], ('sweep C8',))[1])
+    assert c8_retry['matched_ratio'] is None
+    assert c8_retry['pairs'] == 0 and c8_retry['asymmetric_retry_repeats'] == [1]
+    assert c8_retry['retry_attempt_windows'] == {'1': [dict(window=3, baseline_attempt=1, candidate_attempt=0, matched=False)]}
+    assert c8_retry['clean_window_subsets']['1']['clean_intersection'] == [3]
+    assert c8_retry['clean_window_subsets']['1']['clean_ratio'] is None
+
+    # Mixed clean intersection where w2 matches attempt (0==0) and w3 has asymmetric retry (1!=0):
+    # BOTH Ratio (matched_ratio) and Paired % use only w2 (same window set, never mixing warm w3).
+    off_partial_retry = _k_window_row('off', 1, [
+        (103.69, True, 0, 'p1', 'o1'),
+        (108.00, False, 0, 'p2', 'o2'),
+        (116.72, False, 1, 'p3', 'o3'),
+    ])
+    c8_part = next(p for p in cards.summary_math([off_partial_retry, on], ['off', 'on'], ('sweep C8',))[1])
+    assert c8_part['pairs'] == 1
+    assert c8_part['matched_ratio'] == pytest.approx(107.84 / 108.00)
+    assert c8_part['median_percent'] == pytest.approx(100 * (107.84 - 108.00) / 108.00)
+    assert 'asymmetric_retry_repeats' not in c8_part
+    assert c8_part['retry_attempt_windows'] == {'1': [
+        dict(window=2, baseline_attempt=0, candidate_attempt=0, matched=True),
+        dict(window=3, baseline_attempt=1, candidate_attempt=0, matched=False),
+    ]}
+
+    # Output hash mismatch on the paired clean window is surfaced explicitly in summary.json & summary.md.
+    on_diff_out = _k_window_row('on', 1, [
+        (103.50, False, 0, 'p1', 'o1'),
+        (107.84, False, 0, 'p2', 'o2'),
+        (110.00, False, 0, 'p3', 'o3-DIFF'),
+    ])
+    cards.write_summary(tmp_path / 'out-diff', [off, on_diff_out], {'off': {}, 'on': {}})
+    diff_summary = json.loads((tmp_path / 'out-diff' / 'summary.json').read_text())
+    c8_diff = next(p for p in diff_summary['paired_deltas'] if p['metric'] == 'sweep C8')
+    assert c8_diff['output_differs_repeats'] == [1]
+    assert c8_diff['clean_window_subsets']['1']['paired_output_matched'] is False
+    assert c8_diff['clean_window_subsets']['1']['output_differs_windows'] == [3]
+    assert 'output differs on w3' in (tmp_path / 'out-diff' / 'summary.md').read_text()
+
+
+def test_all_clean_windows_preserve_headline_pairing_and_headline_pass_selection(tmp_path):
+    # All 3 windows clean and attempt-matched on both arms (even when Pass 1 was dirty):
+    # summary_math keeps row-level headline pairing (b - a, 100*(b-a)/a), matching
+    # matched_attempt_pair and leaving fully clean K>1 cards unchanged.
+    dirty_p1 = [(40.0, True, 0, 'p1_1', 'o1_1'), (41.0, True, 0, 'p1_2', 'o1_2'), (42.0, True, 0, 'p1_3', 'o1_3')]
+    off = _k_window_row('off', 1, [
+        (45.75, False, 0, 'p1', 'o1'),
+        (45.89, False, 0, 'p2', 'o2'),
+        (41.11, False, 0, 'p3', 'o3'),
+    ], metric_c=1, pass1_specs=dirty_p1)
+    on = _k_window_row('on', 1, [
+        (45.68, False, 0, 'p1', 'o1'),
+        (45.58, False, 0, 'p2', 'o2'),
+        (40.67, False, 0, 'p3', 'o3'),
+    ], metric_c=1, pass1_specs=dirty_p1)
+    assert cards.matched_attempt_pair(off, on, 'sweep C1')[:2] == (pytest.approx(45.75), pytest.approx(45.58))
+    cards.write_summary(tmp_path, [off, on], {'off': {}, 'on': {}})
+    summary = json.loads((tmp_path / 'summary.json').read_text())
+    c1 = next(p for p in summary['paired_deltas'] if p['metric'] == 'sweep C1')
+    assert c1['pairs'] == 1
+    assert c1['median_delta'] == pytest.approx(45.58 - 45.75)
+    assert c1['median_percent'] == pytest.approx(100 * (45.58 - 45.75) / 45.75)
+    assert 'clean_window_subsets' not in c1 and 'matched_ratio' not in c1
+    assert 'empty_clean_window_repeats' not in c1 and 'contaminated_repeats' not in c1
+    md = (tmp_path / 'summary.md').read_text()
+    assert 'Asymmetric clean-window prompt subsets' not in md
+
+
+def test_empty_clean_window_intersection_fails_closed(tmp_path):
+    # Case 1: Disjoint clean windows (off clean={w1}, on clean={w2}) — neither band is individually
+    # marked contaminated, yet there are 0 common clean windows. Must fail closed, never compare w1 vs w2!
+    off_disjoint = _k_window_row('off', 1, [
+        (100.0, False, 0, 'p1', 'o1'),
+        (110.0, True, 0, 'p2', 'o2'),
+        (120.0, True, 0, 'p3', 'o3'),
+    ])
+    on_disjoint = _k_window_row('on', 1, [
+        (100.0, True, 0, 'p1', 'o1'),
+        (110.0, False, 0, 'p2', 'o2'),
+        (120.0, True, 0, 'p3', 'o3'),
+    ])
+    assert cards.matched_attempt_pair(off_disjoint, on_disjoint, 'sweep C8') == (None, None, [])
+    cards.write_summary(tmp_path / 'disjoint', [off_disjoint, on_disjoint], {'off': {}, 'on': {}})
+    summary = json.loads((tmp_path / 'disjoint' / 'summary.json').read_text())
+    c8 = next(p for p in summary['paired_deltas'] if p['metric'] == 'sweep C8')
+    assert c8['pairs'] == 0 and c8['median_delta'] is None and c8['median_percent'] is None
+    assert c8['matched_ratio'] is None
+    assert c8['contaminated_repeats'] == [1] and c8['empty_clean_window_repeats'] == [1]
+    assert 'asymmetric_retry_repeats' not in c8
+    sub = c8['clean_window_subsets']['1']
+    assert sub['baseline_clean_windows'] == [1] and sub['candidate_clean_windows'] == [2]
+    assert sub['clean_intersection'] == [] and sub['clean_intersection_count'] == 0
+    md = (tmp_path / 'disjoint' / 'summary.md').read_text()
+    assert '| n/a |  | 0 (+1 no-clean-intersection) |' in md
+    assert 'r1 (0/3 clean: none) (inconclusive/excluded r1)' in md
+
+    # Case 2: Mixed repeats — r1 has 0 common clean windows (excluded), r2 has asymmetric clean
+    # intersection {w3}, r3 has all 3 clean. Only r2 and r3 contribute to Ratio and Paired %.
+    rows = [
+        _k_window_row('off', 1, [(100.0, True, 0, 'p1', 'o1'), (110.0, True, 0, 'p2', 'o2'), (120.0, True, 0, 'p3', 'o3')]),
+        _k_window_row('on', 1, [(100.0, False, 0, 'p1', 'o1'), (110.0, False, 0, 'p2', 'o2'), (120.0, False, 0, 'p3', 'o3')]),
+        _k_window_row('off', 2, [(100.0, True, 0, 'p1', 'o1'), (110.0, True, 0, 'p2', 'o2'), (120.0, False, 0, 'p3', 'o3')]),
+        _k_window_row('on', 2, [(100.0, False, 0, 'p1', 'o1'), (110.0, False, 0, 'p2', 'o2'), (121.2, False, 0, 'p3', 'o3')]),
+        _k_window_row('off', 3, [(100.0, False, 0, 'p1', 'o1'), (110.0, False, 0, 'p2', 'o2'), (120.0, False, 0, 'p3', 'o3')]),
+        _k_window_row('on', 3, [(102.0, False, 0, 'p1', 'o1'), (112.2, False, 0, 'p2', 'o2'), (122.4, False, 0, 'p3', 'o3')]),
+    ]
+    c8_mix = next(p for p in cards.summary_math(rows, ['off', 'on'], ('sweep C8',))[1])
+    assert c8_mix['pairs'] == 2
+    assert c8_mix['empty_clean_window_repeats'] == [1] and c8_mix['contaminated_repeats'] == [1]
+    assert c8_mix['clean_window_subset_repeats'] == [1, 2]
+    assert c8_mix['matched_ratio'] == pytest.approx(statistics.median([121.2 / 120.0, 1.02]))
+    assert c8_mix['median_percent'] == pytest.approx(statistics.median([1.0, 2.0]))
+
+
+def test_legacy_sweep_rows_without_window_breakdown_remain_backward_compatible(entry, tmp_path):
+    # Legacy sweep.json with fixed prompt_sha256 but no window_health/windows/sweep_windows.
+    def make_legacy(arm_name, val):
+        job = make({**entry, 'profile': 'panels:', 'levels': [8]}, tmp_path, arm=arm_name)
+        sweep_dir = Path(job['state']) / 'reports' / 'sweep-only' / job['entry']['name']
+        sweep_dir.mkdir(parents=True)
+        sweep = {'decode_prompts': 'decode-fixed-v1',
+                 'points': [{'c': 8, 'phase': 'levels', 'aggregate_tok_s': val, 'prompt_sha256': 'legacy-c8'}],
+                 'prefill': []}
+        (sweep_dir / 'sweep.json').write_text(json.dumps(sweep))
+        row = cards.summarize_job(job, 0)
+        row['simulated'] = False
+        return row
+
+    base, cand = make_legacy('off', 100.0), make_legacy('on', 102.5)
+    assert 'sweep_windows' not in base and 'sweep_windows' not in cand
+    assert cards.matched_window_pair(base, cand, 'sweep C8') is None
+    assert cards.matched_attempt_pair(base, cand, 'sweep C8') == (100.0, 102.5, [])
+    out = tmp_path / 'legacy-pair'
+    out.mkdir()
+    cards.write_summary(out, [base, cand], {'off': {}, 'on': {}})
+    summary = json.loads((out / 'summary.json').read_text())
+    c8 = next(p for p in summary['paired_deltas'] if p['metric'] == 'sweep C8')
+    assert c8['pairs'] == 1 and c8['median_delta'] == pytest.approx(2.5) and c8['median_percent'] == pytest.approx(2.5)
+    assert 'clean_window_subsets' not in c8 and 'empty_clean_window_repeats' not in c8 and 'matched_ratio' not in c8
+    md = (out / 'summary.md').read_text()
+    assert 'Asymmetric clean-window prompt subsets' not in md and '| 1.025 | 2.5 | 1 |' in md
+
+    # Legacy (no sweep_windows) paired against a K=1 arm synthesizes attempt=0 so cold K=1 pairs
+    # while a retried K=1 (attempt=1) is still excluded as asymmetric_retry_repeats.
+    k1_cold = _k_window_row('on', 1, [(102.5, False, 0, 'p1', 'o1')], card=base['card'])
+    k1_cold['prompt_identity'] = {'sweep C8': 'legacy-c8'}
+    k1_cold['output_identity'] = {}
+    c8_legacy_k1 = next(p for p in cards.summary_math([base, k1_cold], ['off', 'on'], ('sweep C8',))[1])
+    assert c8_legacy_k1['pairs'] == 1 and c8_legacy_k1['median_percent'] == pytest.approx(2.5)
+    assert 'contaminated_repeats' not in c8_legacy_k1 and 'asymmetric_retry_repeats' not in c8_legacy_k1
+
+    k1_retried = _k_window_row('on', 1, [(102.5, False, 1, 'p1', 'o1')], card=base['card'])
+    k1_retried['prompt_identity'] = {'sweep C8': 'legacy-c8'}
+    k1_retried['output_identity'] = {}
+    c8_legacy_retry = next(p for p in cards.summary_math([base, k1_retried], ['off', 'on'], ('sweep C8',))[1])
+    assert c8_legacy_retry['pairs'] == 0 and c8_legacy_retry['asymmetric_retry_repeats'] == [1]
+
+    # Legacy (synthetic 1 window) vs K=3 windowed arm fails closed under window_count_mismatch_repeats.
+    win_cand = _k_window_row('on', 1, [
+        (101.0, False, 0, 'p1', 'o1'),
+        (102.5, False, 0, 'p2', 'o2'),
+        (104.0, False, 0, 'p3', 'o3'),
+    ], card=base['card'])
+    win_cand['prompt_identity'] = {'sweep C8': 'legacy-c8'}
+    win_cand['output_identity'] = {}
+    c8_legacy_k3 = next(p for p in cards.summary_math([base, win_cand], ['off', 'on'], ('sweep C8',))[1])
+    assert c8_legacy_k3['pairs'] == 0 and c8_legacy_k3['window_count_mismatch_repeats'] == [1]
+    assert 'contaminated_repeats' not in c8_legacy_k3 and 'empty_clean_window_repeats' not in c8_legacy_k3
+
+    # Differing window counts (both arms carry sweep_windows, e.g. 2 vs 3 clean windows):
+    # fails closed under window_count_mismatch_repeats without claiming contamination or no-clean-intersection.
+    off_2 = _k_window_row('off', 1, [(100.0, False, 0, 'p1', 'o1'), (110.0, False, 0, 'p2', 'o2')])
+    on_3 = _k_window_row('on', 1, [(100.0, False, 0, 'p1', 'o1'), (110.0, False, 0, 'p2', 'o2'), (120.0, False, 0, 'p3', 'o3')])
+    on_3['prompt_identity'] = off_2['prompt_identity']
+    assert cards.matched_attempt_pair(off_2, on_3, 'sweep C8') == (None, None, [])
+    mm_dir = tmp_path / 'count-mismatch'
+    mm_dir.mkdir()
+    cards.write_summary(mm_dir, [off_2, on_3], {'off': {}, 'on': {}})
+    mm_summary = json.loads((mm_dir / 'summary.json').read_text())
+    c8_mm = next(p for p in mm_summary['paired_deltas'] if p['metric'] == 'sweep C8')
+    assert c8_mm['pairs'] == 0 and c8_mm['matched_ratio'] is None
+    assert c8_mm['window_count_mismatch_repeats'] == [1]
+    assert 'contaminated_repeats' not in c8_mm and 'empty_clean_window_repeats' not in c8_mm
+    mm_md = (mm_dir / 'summary.md').read_text()
+    assert 'Window count mismatch' in mm_md and '+1 window-count-mismatch' in mm_md
+
+    # Single-window (K=1) dirty repeat keeps flag-only contaminated_repeats behavior:
+    # both arms measured the same sole prompt (no cross-prompt subset bias), so pairs and
+    # Ratio are preserved without switching to matched_ratio or empty_clean_window_repeats.
+    k1_off = _k_window_row('off', 1, [(100.0, True, 0, 'p1', 'o1')])
+    k1_on = _k_window_row('on', 1, [(102.0, False, 0, 'p1', 'o1')])
+    assert cards.matched_attempt_pair(k1_off, k1_on, 'sweep C8')[:2] == (pytest.approx(100.0), pytest.approx(102.0))
+    c8_k1 = next(p for p in cards.summary_math([k1_off, k1_on], ['off', 'on'], ('sweep C8',))[1])
+    assert c8_k1['pairs'] == 1 and c8_k1['median_delta'] == pytest.approx(2.0)
+    assert c8_k1['median_percent'] == pytest.approx(2.0)
+    assert c8_k1['contaminated_repeats'] == [1]
+    assert 'matched_ratio' not in c8_k1 and 'clean_window_subsets' not in c8_k1
+    assert 'empty_clean_window_repeats' not in c8_k1 and 'asymmetric_retry_repeats' not in c8_k1
+
+    # Single-window (K=1) with asymmetric retry still excludes via asymmetric_retry_repeats.
+    k1_off_retry = _k_window_row('off', 1, [(100.0, True, 1, 'p1', 'o1')])
+    c8_k1_retry = next(p for p in cards.summary_math([k1_off_retry, k1_on], ['off', 'on'], ('sweep C8',))[1])
+    assert c8_k1_retry['pairs'] == 0 and c8_k1_retry['asymmetric_retry_repeats'] == [1]
+    assert c8_k1_retry['contaminated_repeats'] == [1] and 'matched_ratio' not in c8_k1_retry

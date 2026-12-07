@@ -194,7 +194,7 @@ def _point_window_health(point):
         clean_windows = 0 if contaminated else 1
         dirty_windows = 1 if contaminated else 0
         attempts_total = max(1, len(attempts))
-    return dict(
+    entry = dict(
         window_cpu_psi_pct=health.get('window_cpu_psi_pct'),
         cpu_psi_avg10=health.get('cpu_psi_avg10'),
         effective_cpu_psi_pct=health.get('effective_cpu_psi_pct'),
@@ -209,6 +209,9 @@ def _point_window_health(point):
         clean_windows=clean_windows,
         dirty_windows=dirty_windows,
     )
+    if 'used_windows' in summary:
+        entry['used_windows'] = list(summary['used_windows'])
+    return entry
 
 
 def record_window_health(row, metric, point):
@@ -287,39 +290,187 @@ def sweep_window_rows(sweep):
     return rows
 
 
-def window_attempts(row, metric):
+def _window_contaminated(entry):
+    """True when a single timed window (or K=1 sweep-window item) ended contaminated."""
+    if entry.get('contaminated'):
+        return True
+    health = entry.get('window_health')
+    if isinstance(health, dict) and health.get('dirty'):
+        return True
+    return bool(entry.get('dirty')) and not entry.get('windows')
+
+
+def window_records(row, metric):
     """A row's timed windows for one sweep metric in its headline (final) pass, as
-    (selected attempt index, value) per window; None without window records."""
+    normalized dicts; None without window records."""
     items = [w for w in row.get('sweep_windows') or [] if w.get('metric') == metric]
     if not items:
         return None
     last = max(w.get('pass', 1) for w in items)
     item = [w for w in items if w.get('pass', 1) == last][-1]
-    return [(w.get('selected_attempt', 0), w.get('value')) for w in item.get('windows') or [item]]
+    raw_windows = item.get('windows') or [item]
+    return [dict(
+        window=w.get('window', i + 1),
+        attempt=w.get('selected_attempt', 0),
+        value=w.get('value'),
+        contaminated=_window_contaminated(w),
+        prompt_sha256=w.get('prompt_sha256'),
+        output_sha256=w.get('output_sha256'),
+    ) for i, w in enumerate(raw_windows)]
+
+
+def window_attempts(row, metric):
+    """A row's timed windows for one sweep metric in its headline (final) pass, as
+    (selected attempt index, value) per window; None without window records."""
+    records = window_records(row, metric)
+    return None if records is None else [(w['attempt'], w['value']) for w in records]
+
+
+def _window_prompts_match(pa, pb, check_prompts):
+    if not check_prompts:
+        return True
+    if pa is not None and pb is not None:
+        return pa == pb
+    return pa is None and pb is None
+
+
+def matched_window_pair(baseline, candidate, metric):
+    """Pairs two arms' timed sweep windows on the intersection of clean, prompt-matched
+    windows, and within that intersection checks retry-attempt parity (`attempt k` with `k`).
+
+    `sweep.rs` aggregates a K-window level across clean windows only when any exist, so
+    dropping capture- or PSI-dirty windows on one arm leaves the two arms' headline values
+    on different prompt subsets. Comparing only the clean, prompt-matched intersection
+    eliminates cross-prompt bias; an empty clean intersection fails closed (`None`).
+
+    Returns None when neither row carries `sweep_windows` records for `metric` (legacy
+    `sweep.json` compatibility)."""
+    ra, rb = window_records(baseline, metric), window_records(candidate, metric)
+    if ra is None and rb is None:
+        return None
+    def _synthetic(row):
+        return [dict(window=1, attempt=0, value=row.get(metric), contaminated=False,
+                     prompt_sha256=prompt_identity(row, metric), output_sha256=output_identity(row, metric))]
+    ra = ra if ra is not None else _synthetic(baseline)
+    rb = rb if rb is not None else _synthetic(candidate)
+
+    check_prompts = decode_metric(metric)
+    same_len = len(ra) == len(rb)
+    multi_window = same_len and len(ra) > 1
+    total_windows = max(len(ra), len(rb))
+    baseline_clean = [w['window'] for w in ra if not w['contaminated']]
+    candidate_clean = [w['window'] for w in rb if not w['contaminated']]
+
+    windows = []
+    if same_len:
+        for i, (x, y) in enumerate(zip(ra, rb)):
+            win_num = x['window'] if x['window'] == y['window'] else (i + 1)
+            p_match = _window_prompts_match(x['prompt_sha256'], y['prompt_sha256'], check_prompts)
+            oa, ob = x['output_sha256'], y['output_sha256']
+            o_match = (oa == ob) if (oa is not None and ob is not None) else None
+            # `sweep.rs` drops dirty windows only when K > 1; for K == 1 (and prefill
+            # points) both arms always report the same sole window, so contamination
+            # stays flag-only (`contaminated_repeats`) without dropping the pair.
+            in_clean = ((not x['contaminated']) and (not y['contaminated']) and p_match) if multi_window else True
+            a_match = x['attempt'] == y['attempt']
+            windows.append(dict(
+                window=win_num,
+                baseline_value=x['value'],
+                candidate_value=y['value'],
+                baseline_clean=not x['contaminated'],
+                candidate_clean=not y['contaminated'],
+                prompt_matched=p_match,
+                output_matched=o_match,
+                in_clean_intersection=in_clean,
+                baseline_attempt=x['attempt'],
+                candidate_attempt=y['attempt'],
+                attempt_matched=a_match,
+            ))
+
+    clean_windows = [w for w in windows if w['in_clean_intersection']]
+    clean_intersection = [w['window'] for w in clean_windows]
+    clean_pairs = [(w['baseline_value'], w['candidate_value']) for w in clean_windows
+                   if isinstance(w['baseline_value'], (int, float)) and isinstance(w['candidate_value'], (int, float))]
+
+    matched_windows = [w for w in clean_windows if w['attempt_matched']]
+    matched_pairs = [(w['baseline_value'], w['candidate_value']) for w in matched_windows
+                     if isinstance(w['baseline_value'], (int, float)) and isinstance(w['candidate_value'], (int, float))]
+    matched_base = statistics.median(a for a, _ in matched_pairs) if matched_pairs else None
+    matched_cand = statistics.median(b for _, b in matched_pairs) if matched_pairs else None
+    clean_ratio = (matched_cand / matched_base) if (matched_base and matched_cand is not None) else None
+    matched_delta = (matched_cand - matched_base) if (matched_base is not None and matched_cand is not None) else None
+    matched_percent = (100 * (matched_cand - matched_base) / matched_base) if (matched_base and matched_cand is not None) else None
+
+    attempt_windows = [dict(window=w['window'], baseline_attempt=w['baseline_attempt'],
+                            candidate_attempt=w['candidate_attempt'], matched=w['attempt_matched'])
+                       for w in clean_windows]
+    output_differs_in_clean = [w['window'] for w in clean_windows if w['output_matched'] is False]
+    if not clean_windows:
+        paired_output_matched = None
+    elif output_differs_in_clean:
+        paired_output_matched = False
+    elif all(w['output_matched'] is True for w in clean_windows):
+        paired_output_matched = True
+    else:
+        paired_output_matched = None
+
+    window_count_mismatch = not same_len
+    subset_mismatch = multi_window and (
+        (baseline_clean != candidate_clean) or any(
+            w['baseline_clean'] and w['candidate_clean'] and not w['prompt_matched'] for w in windows
+        )
+    )
+    empty_clean = multi_window and len(clean_pairs) == 0
+
+    return dict(
+        total_windows=total_windows,
+        baseline_window_count=len(ra),
+        candidate_window_count=len(rb),
+        window_count_mismatch=window_count_mismatch,
+        baseline_clean_windows=baseline_clean,
+        candidate_clean_windows=candidate_clean,
+        clean_intersection=clean_intersection,
+        subset_mismatch=subset_mismatch,
+        empty_clean_intersection=empty_clean,
+        clean_pairs=clean_pairs,
+        clean_baseline_value=statistics.median(a for a, _ in clean_pairs) if clean_pairs else None,
+        clean_candidate_value=statistics.median(b for _, b in clean_pairs) if clean_pairs else None,
+        clean_ratio=clean_ratio,
+        matched_pairs=matched_pairs,
+        matched_baseline_value=matched_base,
+        matched_candidate_value=matched_cand,
+        matched_delta=matched_delta,
+        matched_percent=matched_percent,
+        attempt_windows=attempt_windows,
+        all_attempts_matched=all(w['matched'] for w in attempt_windows),
+        output_differs_in_clean=output_differs_in_clean,
+        paired_output_matched=paired_output_matched,
+        windows=windows,
+    )
 
 
 def matched_attempt_pair(baseline, candidate, metric):
-    """Pairs two arms' metric on matched retry attempts. A dirty-window retry resends
-    its window's prompts into a warm mapped-table (Engram) cache, so a window that one
-    arm retried and the other did not compares a warm attempt with a cold one. Returns
-    (baseline value, candidate value, windows): the rows' values when every window
-    selected the same attempt index in both arms (attempt 0 with 0, k with k), else the
-    medians of the windows that did; (None, None, windows) when none did. `windows`
-    lists each window's attempt indices and whether they matched; empty when neither
-    row has window records. Kit analyzers pairing windows themselves use the same rule."""
-    a, b = baseline.get(metric), candidate.get(metric)
-    wa, wb = window_attempts(baseline, metric), window_attempts(candidate, metric)
-    if wa is None and wb is None:
-        return a, b, []
-    wa, wb = wa or [(0, a)], wb or [(0, b)]
-    windows = [dict(window=i + 1, baseline_attempt=x[0], candidate_attempt=y[0], matched=x[0] == y[0])
-               for i, (x, y) in enumerate(zip(wa, wb))]
-    if len(wa) == len(wb) and all(w['matched'] for w in windows):
-        return a, b, windows
-    same = [(x[1], y[1]) for x, y in zip(wa, wb) if x[0] == y[0] and x[1] is not None and y[1] is not None]
-    if not same:
-        return None, None, windows
-    return statistics.median(x for x, _ in same), statistics.median(y for _, y in same), windows
+    """Pairs two arms' metric on the intersection of clean, prompt-matched windows
+    with matched retry attempt indices (`attempt k` with `k`).
+
+    A dirty-window retry resends its window's prompts into a warm mapped-table (Engram)
+    cache, and asymmetric clean-window filtering in `sweep.rs` leaves the two arms'
+    headline medians on different prompt subsets. Returns `(baseline value, candidate
+    value, windows)`: the rows' values when every window is clean, prompt-matched, and
+    selected the same attempt index in both arms, else the medians over the clean,
+    prompt-matched windows that matched attempt indices; `(None, None, windows)` when
+    none did or when the arms have different window counts. `windows` lists each
+    clean-intersection window's attempt indices and whether they matched; empty without
+    window records, on window-count mismatch, or on an empty clean intersection.
+    Kit analyzers pairing windows themselves use the same rule."""
+    wp = matched_window_pair(baseline, candidate, metric)
+    if wp is None:
+        return baseline.get(metric), candidate.get(metric), []
+    if wp['window_count_mismatch'] or wp['empty_clean_intersection']:
+        return None, None, []
+    if not wp['subset_mismatch'] and wp['all_attempts_matched'] and len(wp['clean_intersection']) == wp['total_windows']:
+        return baseline.get(metric), candidate.get(metric), wp['attempt_windows']
+    return wp['matched_baseline_value'], wp['matched_candidate_value'], wp['attempt_windows']
 
 
 def sweep_retry_extra_requests(sweep):
@@ -3341,6 +3492,8 @@ def summary_math(rows, arm_names, metrics=METRICS):
                 decode = decode_metric(m)
                 deltas, percentages, unmatched, unverifiable, throttled_pairs = [], [], [], [], []
                 output_differs, contaminated_pairs, asymmetric, rematched = [], [], [], {}
+                clean_subset_repeats, empty_clean_repeats, count_mismatch_repeats, clean_subsets = [], [], [], {}
+                clean_ratios, window_subset_adjusted = [], False
                 for repeat in sorted({r['repeat'] for r in rows}):
                     pair = {r['arm']: r for r in rows if r['card'] == card and r['repeat'] == repeat and r['status'] == 'pass' and not r['simulated']}
                     a, b = pair.get(baseline, {}).get(m), pair.get(candidate, {}).get(m)
@@ -3368,19 +3521,63 @@ def summary_math(rows, arm_names, metrics=METRICS):
                             oa, ob = output_identity(pair[baseline], m), output_identity(pair[candidate], m)
                             if oa is not None and ob is not None and oa != ob:
                                 output_differs.append(repeat)
-                        if ((pair[baseline].get('window_health') or {}).get(m) or {}).get('contaminated') \
-                                or ((pair[candidate].get('window_health') or {}).get(m) or {}).get('contaminated'):
+                        band_contaminated = (
+                            ((pair[baseline].get('window_health') or {}).get(m) or {}).get('contaminated')
+                            or ((pair[candidate].get('window_health') or {}).get(m) or {}).get('contaminated')
+                        )
+                        wp = matched_window_pair(pair[baseline], pair[candidate], m)
+                        if wp is None:
+                            if band_contaminated:
+                                contaminated_pairs.append(repeat)
+                            deltas.append(b - a)
+                            if a:
+                                percentages.append(100 * (b - a) / a)
+                                clean_ratios.append(b / a)
+                            continue
+                        if wp['window_count_mismatch']:
+                            if band_contaminated:
+                                contaminated_pairs.append(repeat)
+                            window_subset_adjusted = True
+                            count_mismatch_repeats.append(repeat)
+                            continue
+                        if wp['output_differs_in_clean'] and repeat not in output_differs:
+                            output_differs.append(repeat)
+                        if band_contaminated or wp['empty_clean_intersection']:
                             contaminated_pairs.append(repeat)
+                        if wp['subset_mismatch'] or wp['empty_clean_intersection']:
+                            window_subset_adjusted = True
+                            clean_subset_repeats.append(repeat)
+                            clean_subsets[repeat] = dict(
+                                total_windows=wp['total_windows'],
+                                baseline_clean_windows=wp['baseline_clean_windows'],
+                                candidate_clean_windows=wp['candidate_clean_windows'],
+                                clean_intersection=wp['clean_intersection'],
+                                clean_intersection_count=len(wp['clean_intersection']),
+                                clean_ratio=wp['clean_ratio'],
+                                paired_output_matched=wp['paired_output_matched'],
+                                **({'output_differs_windows': wp['output_differs_in_clean']} if wp['output_differs_in_clean'] else {}),
+                            )
+                        if wp['empty_clean_intersection']:
+                            empty_clean_repeats.append(repeat)
+                            continue
                         # A warm retry never pairs with a cold first attempt.
-                        a, b, windows = matched_attempt_pair(pair[baseline], pair[candidate], m)
-                        if not all(w['matched'] for w in windows):
-                            rematched[repeat] = windows
-                        if a is None or b is None:
+                        if not wp['all_attempts_matched']:
+                            rematched[repeat] = wp['attempt_windows']
+                        if wp['matched_delta'] is None:
                             asymmetric.append(repeat)
                             continue
-                        deltas.append(b - a)
-                        if a:
-                            percentages.append(100 * (b - a) / a)
+                        if (not wp['subset_mismatch'] and wp['all_attempts_matched']
+                                and len(wp['clean_intersection']) == wp['total_windows']):
+                            deltas.append(b - a)
+                            if a:
+                                percentages.append(100 * (b - a) / a)
+                                clean_ratios.append(b / a)
+                            continue
+                        if wp['clean_ratio'] is not None:
+                            clean_ratios.append(wp['clean_ratio'])
+                        deltas.append(wp['matched_delta'])
+                        if wp['matched_percent'] is not None:
+                            percentages.append(wp['matched_percent'])
                 extra = {}
                 if decode:
                     # The arms' medians also include unpaired repeats: their ratio
@@ -3393,7 +3590,12 @@ def summary_math(rows, arm_names, metrics=METRICS):
                         extra['unverifiable_medians'] = True
                 # Only cells that could have entered a median count: a failed or
                 # simulated row's throttle record never switches the Ratio.
-                if throttled_pairs or any(throttled(r, m) for r in rows if r['card'] == card and r['arm'] in (baseline, candidate)
+                if window_subset_adjusted:
+                    # Clean-window subset mismatch or empty clean intersection left the
+                    # arms' headlines on different prompt subsets: Ratio compares only
+                    # the clean prompt-matched window intersections (None: none exist).
+                    extra['matched_ratio'] = statistics.median(clean_ratios) if clean_ratios else None
+                elif throttled_pairs or any(throttled(r, m) for r in rows if r['card'] == card and r['arm'] in (baseline, candidate)
                                           and r['status'] == 'pass' and not r['simulated'] and isinstance(r.get(m), (int, float))):
                     # Exclusions left the arms' medians on different repeats: the
                     # Ratio uses only repeats eligible in both arms (None: none are).
@@ -3409,6 +3611,10 @@ def summary_math(rows, arm_names, metrics=METRICS):
                                    **({'contaminated_repeats': contaminated_pairs} if contaminated_pairs else {}),
                                    **({'asymmetric_retry_repeats': asymmetric} if asymmetric else {}),
                                    **({'retry_attempt_windows': {str(r): w for r, w in rematched.items()}} if rematched else {}),
+                                   **({'clean_window_subset_repeats': clean_subset_repeats} if clean_subset_repeats else {}),
+                                   **({'empty_clean_window_repeats': empty_clean_repeats} if empty_clean_repeats else {}),
+                                   **({'window_count_mismatch_repeats': count_mismatch_repeats} if count_mismatch_repeats else {}),
+                                   **({'clean_window_subsets': {str(r): s for r, s in clean_subsets.items()}} if clean_subsets else {}),
                                    **({'throttle_excluded_repeats': throttled_pairs} if throttled_pairs else {}), **extra))
     return medians, paired
 
@@ -3539,6 +3745,32 @@ def write_summary(state, rows, arms):
                      + (f" (excluded r{'/r'.join(map(str, p['asymmetric_retry_repeats']))})" if p.get('asymmetric_retry_repeats') else '')
                      for p in asymmetric) + ' (per-window attempt indices are in summary.json '
                  '`paired_deltas[].retry_attempt_windows`).\n\n')
+    subset_mismatches = [p for p in paired if p.get('clean_window_subsets')]
+    if subset_mismatches:
+        def _fmt_subset(p):
+            parts = []
+            for rep in sorted(p['clean_window_subsets'], key=int):
+                info = p['clean_window_subsets'][rep]
+                inter = info['clean_intersection']
+                inter_label = ('w' + '/w'.join(map(str, inter))) if inter else 'none'
+                out_note = (f", output differs on w{'/w'.join(map(str, info['output_differs_windows']))}"
+                            if info.get('output_differs_windows') else '')
+                parts.append(f"r{rep} ({info['clean_intersection_count']}/{info['total_windows']} clean: {inter_label}{out_note})")
+            excluded = p.get('empty_clean_window_repeats') or []
+            excl_note = f" (inconclusive/excluded r{'/r'.join(map(str, excluded))})" if excluded else ''
+            return f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']} " + ', '.join(parts) + excl_note
+        text += ('Asymmetric clean-window prompt subsets (arms retained different clean prompt windows): '
+                 'Ratio and Paired % compare only the intersection of clean prompt-matched windows, and '
+                 'repeats with 0 common clean windows fail closed as contaminated/inconclusive: '
+                 + '; '.join(_fmt_subset(p) for p in subset_mismatches)
+                 + ' (per-repeat subsets are in summary.json `paired_deltas[].clean_window_subsets`).\n\n')
+    count_mismatches = [p for p in paired if p.get('window_count_mismatch_repeats')]
+    if count_mismatches:
+        text += ('Window count mismatch (arms recorded different sweep window counts; not paired): '
+                 + ', '.join(
+                     f"{p['card']} {p['metric']} {p['candidate']}/{p['baseline']} r{'/r'.join(map(str, p['window_count_mismatch_repeats']))}"
+                     for p in count_mismatches)
+                 + ' (listed in summary.json `paired_deltas[].window_count_mismatch_repeats`).\n\n')
     output_diff = [p for p in paired if p.get('output_differs_repeats')]
     if output_diff:
         text += ('Output text differs across matched arms (decode speed and drafter acceptance are not like for like): '
@@ -3597,7 +3829,16 @@ def write_summary(state, rows, arms):
                     else:
                         shown = cell(ratio)
                     skipped = len(pair.get('throttle_excluded_repeats') or [])
-                    count = f"{pair.get('pairs', 0)}" + (f" (+{skipped} throttle-excluded)" if skipped else '')
+                    empty_clean = len(pair.get('empty_clean_window_repeats') or [])
+                    count_mis = len(pair.get('window_count_mismatch_repeats') or [])
+                    notes = []
+                    if skipped:
+                        notes.append(f'+{skipped} throttle-excluded')
+                    if empty_clean:
+                        notes.append(f'+{empty_clean} no-clean-intersection')
+                    if count_mis:
+                        notes.append(f'+{count_mis} window-count-mismatch')
+                    count = f"{pair.get('pairs', 0)}" + (f" ({', '.join(notes)})" if notes else '')
                     cells.append(f"{shown} | {cell(pair.get('median_percent'))} | {count}")
                 note = ' (lower is better)' if metric in LOWER_IS_BETTER or metric.endswith('TTFT s') else ''
                 text += f"| {card} | {metric}{note} | " + ' | '.join(cell(v) for v in values) + ' | ' + ' | '.join(cells) + ' |\n'
