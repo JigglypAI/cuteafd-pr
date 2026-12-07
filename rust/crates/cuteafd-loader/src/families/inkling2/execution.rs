@@ -23,6 +23,14 @@ pub fn validate_swa_format(format: GqaRowServingLayout) -> Result<()> {
     Ok(())
 }
 
+/// The pre-BMS unit/cache owners address headerless rows. Even callers that
+/// construct layouts directly must not allocate these pages as K1 records.
+pub(crate) fn validate_global_format(format: GqaRowServingLayout) -> Result<()> {
+    ensure!(format.bms_layout().is_none(),
+        "Inkling BMS requires page-strided exporters, staging and sealing (#415)");
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitLayout {
     pub rows: usize,
@@ -51,6 +59,7 @@ impl UnitLayout {
     }
     pub fn with_formats(cfg: &Inkling2Config, rows: usize, context: usize,
         kv_format: GqaRowServingLayout, swa_format: GqaRowServingLayout, head_parts: usize) -> Result<Self> {
+        validate_global_format(kv_format)?;
         validate_swa_format(swa_format)?;
         ensure!(matches!(head_parts, 1 | 2), "Inkling unit head partition differs");
         ensure!((1..=4096).contains(&rows) && rows <= context && context <= cfg.max_position,
@@ -256,6 +265,7 @@ impl CacheLayout {
     }
     pub fn with_formats(cfg: &Inkling2Config, sequences: usize, pool_pages: usize,
         kv_format: GqaRowServingLayout, swa_format: GqaRowServingLayout, head_parts: usize) -> Result<Self> {
+        validate_global_format(kv_format)?;
         validate_swa_format(swa_format)?;
         ensure!(matches!(head_parts, 1 | 2), "Inkling cache head partition differs");
         ensure!(sequences > 0 && sequences <= i32::MAX as usize && pool_pages > 0
@@ -423,6 +433,17 @@ mod tests {
         assert_eq!(heads.prefix_identity(2, None).kv, fp8.prefix_identity(1, None).kv, "model geometry, not one part's");
         assert_ne!(heads.prefix_identity(2, None), fp8.prefix_identity(1, None));
         Ok(())
+    }
+    #[test]
+    fn bms_global_rows_cannot_bypass_rollout_via_direct_layouts() {
+        use cuteafd_core::PhysicalKvLayout;
+        let cfg = cfg();
+        for &layout in GqaRowServingLayout::BMS {
+            for parts in [1, 2] {
+                assert!(CacheLayout::with_head_parts(&cfg, 3, 17, layout, parts).is_err());
+                assert!(UnitLayout::with_head_parts(&cfg, 64, 1024, layout, parts).is_err());
+            }
+        }
     }
     #[test]
     fn integer_global_records_charge_each_rank_and_keep_local_marks() -> Result<()> {

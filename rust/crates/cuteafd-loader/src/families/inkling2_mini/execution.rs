@@ -1,7 +1,7 @@
 //! Native TP1 execution geometry, 48-slot cache bank, and residual schedule for Inkling 2 Mini.
 use super::Inkling2MiniConfig;
 use cuteafd_core::GqaRowServingLayout;
-use crate::families::inkling2::{conv::ConvLayout, execution::{ResidualSite, SequenceLayout, RING_LAYOUT, validate_swa_format}};
+use crate::families::inkling2::{conv::ConvLayout, execution::{ResidualSite, SequenceLayout, RING_LAYOUT, validate_global_format, validate_swa_format}};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
@@ -126,6 +126,7 @@ impl MiniUnitLayout {
         swa_format: GqaRowServingLayout,
         sequences: usize,
     ) -> Result<Self> {
+        validate_global_format(kv_format)?;
         validate_swa_format(swa_format)?;
         let t = &cfg.text;
         let lp = &cfg.loop_cfg;
@@ -362,6 +363,7 @@ impl MiniCacheLayout {
     }
     pub fn with_formats(cfg: &Inkling2MiniConfig, sequences: usize, pool_pages: usize,
         kv_format: GqaRowServingLayout, swa_format: GqaRowServingLayout) -> Result<Self> {
+        validate_global_format(kv_format)?;
         validate_swa_format(swa_format)?;
         cfg.release_geometry()?;
         let t = &cfg.text;
@@ -488,6 +490,16 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn bms_global_rows_cannot_bypass_rollout_via_direct_layouts() -> Result<()> {
+        use cuteafd_core::PhysicalKvLayout;
+        let cfg = Inkling2MiniConfig::from_hf(&release_config())?;
+        for &layout in GqaRowServingLayout::BMS {
+            assert!(MiniCacheLayout::with_format(&cfg, 3, 17, layout).is_err());
+            assert!(MiniUnitLayout::with_format(&cfg, 64, 1024, layout).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn integer_global_records_keep_mini_local_state_and_decode_workspace() -> Result<()> {
         let cfg = Inkling2MiniConfig::from_hf(&release_config())?;

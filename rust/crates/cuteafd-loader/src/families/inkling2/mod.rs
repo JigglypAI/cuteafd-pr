@@ -54,6 +54,8 @@ pub fn selected_target_program(name: &str, mini: bool, parts: usize, decode_rows
 pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, mini: bool,
     parts: usize, decode_rows: usize, global: cuteafd_core::GqaRowServingLayout,
     swa: cuteafd_core::GqaRowServingLayout) -> anyhow::Result<()> {
+    execution::validate_global_format(global)?;
+    execution::validate_swa_format(swa)?;
     if global.legacy().is_some() && swa.legacy().is_some() {
         return Ok(());
     }
@@ -107,6 +109,26 @@ pub fn selected_draft_program(name: &str, recurrent: Option<(cuteafd_core::GqaPl
 mod program_selection_tests {
     use super::*;
     use cuteafd_core::{GqaPlaneKvLayout, GqaRowServingLayout as Layout, PhysicalKvLayout};
+
+    #[test]
+    fn bms_targets_are_not_admitted_by_existing_k1_exports() -> anyhow::Result<()> {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/inkling2_integer_records.json"))?;
+        assert_eq!((DEFAULT_KV, DEFAULT_SWA_KV), (Layout::I8, Layout::I8));
+        for &layout in Layout::BMS {
+            assert!(matches!(Layout::resolve(layout.format()),
+                Err(cuteafd_core::KvFormatError::NeedsBmsRollout { .. })));
+            for mini in [false, true] {
+                for parts in if mini { vec![1] } else { vec![1, 2] } {
+                    for rows in [64, 128] {
+                        assert!(validate_integer_target_records(Some(&manifest), mini, parts,
+                            rows, layout, Layout::I8).unwrap_err().to_string().contains("BMS"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn installed_integer_target_set_requires_the_exact_selected_writers_and_readers() -> anyhow::Result<()> {
