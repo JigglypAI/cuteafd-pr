@@ -376,7 +376,7 @@ fn with_backend<T>(args: &ServeArgs,
     inputs.spark_owners = cuteafd_loader::plan::families::step5::admission::spark_owners(&catalog, &inputs)?;
     inputs.vision = cuteafd_loader::placement::still_encoder::StillEncoder::planned(&checkpoint,
         args.vision.vision, args.vision.vision_replicas, &cuteafd_loader::placement::families::step5::budgets(&inputs)?,
-        args.vision.media_cache_bytes.map_or(256 << 20, |bytes| bytes.0 as u64))?;
+        args.vision.media_cache_bytes.unwrap_or(256 << 20))?;
     tracing::info!(elapsed_s = startup.elapsed().as_secs_f64(), "Step-5 startup inventory complete");
     let planning = std::time::Instant::now();
     // One admission: the contract prices every retained owner, and native ABIs

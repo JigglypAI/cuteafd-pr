@@ -61,6 +61,12 @@ impl<T> MediaWaiter<T> {
             encoded: false,
         })
     }
+    fn missing(&self) -> impl Iterator<Item = MediaKey> + '_ {
+        self.media
+            .needed(self.resume, self.media.prompt_len())
+            .filter(|s| !self.media.has_features(s.key))
+            .map(|s| s.key)
+    }
 }
 /// The scheduler may attempt normal prefix admission only after this is returned.
 #[derive(Debug)]
@@ -228,12 +234,7 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
                 }
             }
         }
-        let missing: BTreeSet<_> = waiter
-            .media
-            .needed(waiter.resume, waiter.media.prompt_len())
-            .filter(|s| !waiter.media.has_features(s.key))
-            .map(|s| s.key)
-            .collect();
+        let missing: BTreeSet<_> = waiter.missing().collect();
         let new: Vec<_> = missing
             .iter()
             .filter(|key| !self.flights.contains_key(key))
@@ -285,8 +286,9 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
         Ok(())
     }
     fn mark_submit_wait(&mut self, waiter: &mut MediaWaiter<T>) {
-        let blocked = waiter.media.needed(waiter.resume, waiter.media.prompt_len())
-            .any(|span| self.flights.get(&span.key).is_some_and(|flight| flight.ticket.is_none()));
+        let blocked = waiter
+            .missing()
+            .any(|key| self.flights.get(&key).is_some_and(|flight| flight.ticket.is_none()));
         if blocked && !waiter.submit_waited {
             waiter.submit_waited = true;
             self.submit_waits += 1;
@@ -295,8 +297,9 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
     fn expire_submissions(&mut self) {
         for waiter in &mut self.pending {
             if waiter.error.is_some() { continue; }
-            let unsubmitted: Vec<_> = waiter.media.needed(waiter.resume, waiter.media.prompt_len())
-                .filter_map(|span| self.flights.get(&span.key))
+            let unsubmitted: Vec<_> = waiter
+                .missing()
+                .filter_map(|key| self.flights.get(&key))
                 .filter(|flight| flight.ticket.is_none()).collect();
             if unsubmitted.is_empty() { continue; }
             if !waiter.submit_waited {
@@ -312,8 +315,7 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
     fn submit_pending(&mut self) {
         for waiter in &mut self.pending {
             if waiter.error.is_some() { continue; }
-            let keys: BTreeSet<_> = waiter.media
-                .needed(waiter.resume, waiter.media.prompt_len()).map(|s| s.key).collect();
+            let keys: BTreeSet<_> = waiter.missing().collect();
             for key in keys {
                 let Some(flight) = self.flights.get_mut(&key).filter(|f| f.ticket.is_none()) else { continue };
                 match self.encoder.submit(waiter.prepared[&key].clone()) {
@@ -356,11 +358,7 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
             });
             for waiter in &mut self.pending {
                 if waiter.error.is_some() { continue; }
-                if !waiter
-                    .media
-                    .needed(waiter.resume, waiter.media.prompt_len())
-                    .any(|s| s.key == key)
-                {
+                if !waiter.missing().any(|k| k == key) {
                     continue;
                 }
                 match &result {
@@ -407,11 +405,7 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
             .keys()
             .filter(|&&key| {
                 !self.pending.iter().any(|w| {
-                    w.error.is_none()
-                        && !w.media.has_features(key)
-                        && w.media
-                            .needed(w.resume, w.media.prompt_len())
-                            .any(|s| s.key == key)
+                    w.error.is_none() && w.missing().any(|k| k == key)
                 })
             })
             .copied()
@@ -773,5 +767,237 @@ mod tests {
             queue.enqueue(waiter(3, &[3], 0)),
             Err((_, MediaError::EncodeLimit { .. }))
         ));
+    }
+
+    #[test]
+    fn zero_capacity_encodes_without_retention_and_reencodes_subsequent_requests() {
+        let mut queue = MediaAdmission::new(EmbeddingCache::new(0), FakeEncoder::default(), 4);
+        queue.enqueue(waiter(1, &[1], 0)).unwrap();
+        let first = ready(queue.poll(|_| false));
+        assert_eq!(first.encoding(), (true, 1.0));
+        let mut a = crate::media::MediaChunk::default();
+        first.media().write_chunk(0, 2, &mut a).unwrap();
+        let weak1 = Arc::downgrade(first.media().span_features(0).unwrap());
+        let stats = queue.stats(0, 0);
+        assert_eq!((stats.encodes, stats.cache_hits, stats.cache_bytes, stats.memo_hits), (1, 0, 0, 0));
+        assert!(!queue.cache.contains(ImageKey([1; 32])));
+        assert_eq!(queue.cache.ephemeral_len(), 0);
+        drop(first);
+        assert!(weak1.upgrade().is_none(), "dropping ready request must release unretained features");
+
+        // Second request with identical image re-encodes with zero cache hits and identical bytes.
+        queue.enqueue(waiter(2, &[1], 0)).unwrap();
+        let second = ready(queue.poll(|_| false));
+        let mut b = crate::media::MediaChunk::default();
+        second.media().write_chunk(0, 2, &mut b).unwrap();
+        assert_eq!(a.features, b.features);
+        let stats = queue.stats(0, 0);
+        assert_eq!((stats.encodes, stats.cache_hits, stats.cache_bytes, stats.memo_hits), (2, 0, 0, 0));
+
+        // Even while `second` is still alive, a third request re-encodes independently.
+        let weak2 = Arc::downgrade(second.media().span_features(0).unwrap());
+        queue.enqueue(waiter(3, &[1], 0)).unwrap();
+        let third = ready(queue.poll(|_| false));
+        let weak3 = Arc::downgrade(third.media().span_features(0).unwrap());
+        assert!(!Arc::ptr_eq(second.media().span_features(0).unwrap(), third.media().span_features(0).unwrap()));
+        let stats = queue.stats(0, 0);
+        assert_eq!((stats.encodes, stats.cache_hits, stats.cache_bytes, stats.memo_hits), (3, 0, 0, 0));
+        drop(second);
+        assert!(weak2.upgrade().is_none() && weak3.upgrade().is_some());
+        drop(third);
+        assert!(weak3.upgrade().is_none());
+        assert_eq!((queue.cache.bytes(), queue.cache.len(), queue.cache.ephemeral_len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn zero_capacity_multi_image_repeated_and_concurrent_dedupe() {
+        use crate::media::AudioKey;
+        let mut queue = MediaAdmission::new(EmbeddingCache::new(0), FakeEncoder::default(), 4);
+        queue.enqueue(waiter(1, &[1, 2, 1], 0)).unwrap();
+        let req = ready(queue.poll(|_| false));
+        assert_eq!(queue.encoder().submitted, 2);
+        assert!(Arc::ptr_eq(req.media().span_features(0).unwrap(), req.media().span_features(2).unwrap()));
+        let mut chunk = crate::media::MediaChunk::default();
+        req.media().write_chunk(0, 6, &mut chunk).unwrap();
+        assert_eq!(chunk.indices, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(&chunk.features[..8], &chunk.features[16..24]);
+        let w1 = Arc::downgrade(req.media().span_features(0).unwrap());
+        let w2 = Arc::downgrade(req.media().span_features(1).unwrap());
+        drop(req);
+        assert!(w1.upgrade().is_none() && w2.upgrade().is_none());
+        assert_eq!((queue.stats(0, 0).encodes, queue.stats(0, 0).cache_hits, queue.stats(0, 0).cache_bytes), (2, 0, 0));
+
+        // Concurrent waiters for the same in-flight image coalesce, then release cleanly on drop.
+        queue.encoder_mut().delay_polls = 1;
+        queue.enqueue(waiter(2, &[3], 0)).unwrap();
+        queue.enqueue(waiter(3, &[3], 0)).unwrap();
+        assert_eq!(queue.encoder().submitted, 3);
+        assert!(matches!(queue.poll(|_| false), MediaPoll::Pending));
+        let r2 = ready(queue.poll(|_| false));
+        let r3 = ready(queue.poll(|_| false));
+        assert!(Arc::ptr_eq(r2.media().span_features(0).unwrap(), r3.media().span_features(0).unwrap()));
+        let w3 = Arc::downgrade(r2.media().span_features(0).unwrap());
+        drop(r2);
+        assert!(w3.upgrade().is_some());
+        drop(r3);
+        assert!(w3.upgrade().is_none());
+        queue.encoder_mut().delay_polls = 0;
+        queue.enqueue(waiter(4, &[3], 0)).unwrap();
+        drop(ready(queue.poll(|_| false)));
+        assert_eq!((queue.stats(0, 0).encodes, queue.stats(0, 0).cache_hits, queue.stats(0, 0).cache_bytes), (4, 0, 0));
+
+        // Audio encodes and re-encodes cleanly at capacity 0 without retention.
+        let audio_key = AudioKey([9; 32]);
+        let span = MediaSpan { start: 0, len: 2, key: audio_key.into() };
+        let pcm: Arc<[f32]> = vec![0.0; 4800].into();
+        for id in 5..=6 {
+            let w = MediaWaiter::new(id, RequestMedia::new(vec![span], 2, 2).unwrap(),
+                vec![EncodeJob::audio(audio_key, pcm.clone(), 2, 2)], 0).unwrap();
+            queue.enqueue(w).unwrap();
+            let r = ready(queue.poll(|_| false));
+            assert!(r.media().ready(0, 2));
+        }
+        assert_eq!((queue.stats(0, 0).encodes, queue.stats(0, 0).cache_hits, queue.stats(0, 0).cache_bytes), (6, 0, 0));
+        assert_eq!(queue.cache.ephemeral_len(), 0);
+    }
+
+    #[test]
+    fn zero_capacity_cancel_errors_timeout_saturation_and_positive_quota_enforcement() {
+        // Cancel while in flight leaves zero reservations.
+        let mut encoder = FakeEncoder::default();
+        encoder.delay_polls = 2;
+        let mut queue = MediaAdmission::new(EmbeddingCache::new(0), encoder, 2);
+        queue.enqueue(waiter(1, &[1, 2], 0)).unwrap();
+        assert!(matches!(queue.poll(|_| true), MediaPoll::Empty));
+        assert_eq!(queue.encoder().cancelled, 2);
+        assert_eq!((queue.cache.bytes(), queue.cache.ephemeral_len(), queue.flights.len()), (0, 0, 0));
+
+        // Poll error releases reservations.
+        queue.encoder_mut().delay_polls = 0;
+        queue.encoder_mut().fail_next = true;
+        queue.enqueue(waiter(2, &[1], 0)).unwrap();
+        assert!(matches!(queue.poll(|_| false), MediaPoll::Failed(2, MediaError::Encoder(_))));
+        assert_eq!((queue.cache.bytes(), queue.cache.ephemeral_len(), queue.flights.len()), (0, 0, 0));
+
+        // Encode timeout cancels ticket and releases reservations.
+        queue.encoder_mut().delay_polls = usize::MAX;
+        queue.enqueue(waiter(3, &[1], 0)).unwrap();
+        for flight in queue.flights.values_mut() {
+            flight.submitted_at = Some(Instant::now() - Duration::from_secs(61));
+        }
+        assert!(matches!(queue.poll(|_| false), MediaPoll::Failed(3, MediaError::Encoder(_))));
+        assert_eq!(queue.stats(0, 0).encode_timeouts, 1);
+        assert_eq!((queue.cache.bytes(), queue.cache.ephemeral_len(), queue.flights.len()), (0, 0, 0));
+
+        // Mid-submit failure cancels earlier submitted tickets and releases all reservations.
+        struct FailSecond { inner: FakeEncoder, count: usize }
+        impl EncoderClient for FailSecond {
+            fn submit(&mut self, job: EncodeJob) -> Result<EncoderTicket, MediaError> {
+                self.count += 1;
+                if self.count == 2 { return Err(MediaError::Encoder("second failed".into())); }
+                self.inner.submit(job)
+            }
+            fn poll(&mut self, t: EncoderTicket) -> Option<Result<super::super::EncodeOutput, MediaError>> { self.inner.poll(t) }
+            fn cancel(&mut self, t: EncoderTicket) { self.inner.cancel(t) }
+        }
+        let mut mid = MediaAdmission::new(EmbeddingCache::new(0), FailSecond { inner: FakeEncoder::default(), count: 0 }, 2);
+        assert!(matches!(mid.enqueue(waiter(1, &[1, 2], 0)), Err((_, MediaError::Encoder(_)))));
+        assert_eq!(mid.encoder().inner.cancelled, 1);
+        assert_eq!((mid.cache.bytes(), mid.cache.ephemeral_len(), mid.flights.len()), (0, 0, 0));
+
+        // Saturation retries cleanly at capacity 0 and submit timeout cleans up.
+        let mut sat = MediaAdmission::new(EmbeddingCache::new(0), SaturatedEncoder::new(2), 2);
+        sat.enqueue(waiter(1, &[1, 2, 3], 0)).unwrap();
+        let mut done = false;
+        for _ in 0..16 {
+            match sat.poll(|_| false) {
+                MediaPoll::Ready(r) => { assert!(r.media().ready(0, 6)); done = true; break; }
+                MediaPoll::Pending => (),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(done);
+        assert_eq!((sat.stats(0, 0).encodes, sat.stats(0, 0).cache_bytes, sat.cache.ephemeral_len()), (3, 0, 0));
+        sat.encoder_mut().full_submits = usize::MAX;
+        sat.enqueue(waiter(2, &[4, 5], 0)).unwrap();
+        for flight in sat.flights.values_mut() {
+            flight.queued_at = Instant::now() - Duration::from_secs(61);
+        }
+        assert!(matches!(sat.poll(|_| false), MediaPoll::Failed(2, MediaError::QueueFull)));
+        assert_eq!((sat.cache.bytes(), sat.cache.ephemeral_len(), sat.flights.len()), (0, 0, 0));
+
+        // Queue capacity and encode limits remain enforced at capacity 0.
+        let mut limited = MediaAdmission::new(EmbeddingCache::new(0), FakeEncoder::default(), 1);
+        limited.set_encode_limits(1, 2);
+        assert!(matches!(limited.enqueue(waiter(1, &[1, 2], 0)), Err((_, MediaError::EncodeLimit { .. }))));
+        limited.enqueue(waiter(2, &[1], 0)).unwrap();
+        assert!(matches!(limited.enqueue(waiter(3, &[2], 0)), Err((_, MediaError::QueueFull))));
+
+        // Positive capacity still fails closed with ImageTooLarge (G7 quota enforcement).
+        let mut bounded = MediaAdmission::new(EmbeddingCache::new(4), FakeEncoder::default(), 2);
+        assert_eq!(
+            bounded.enqueue(waiter(1, &[1], 0)).unwrap_err().1,
+            MediaError::ImageTooLarge { needed: 8, capacity: 4 }
+        );
+        assert_eq!(bounded.encoder().submitted, 0);
+    }
+
+    #[test]
+    fn zero_capacity_overlapping_reencode_does_not_fail_or_double_count_attached_waiter() {
+        struct StagedEncoder {
+            inner: FakeEncoder,
+            key1_submits: usize,
+        }
+        impl EncoderClient for StagedEncoder {
+            fn submit(&mut self, job: EncodeJob) -> Result<EncoderTicket, MediaError> {
+                if job.key == ImageKey([1; 32]).into() {
+                    self.key1_submits += 1;
+                    self.inner.delay_polls = 0;
+                    self.inner.fail_next = self.key1_submits == 2;
+                } else {
+                    self.inner.delay_polls = 2;
+                    self.inner.fail_next = false;
+                }
+                self.inner.submit(job)
+            }
+            fn poll(&mut self, t: EncoderTicket) -> Option<Result<super::super::EncodeOutput, MediaError>> { self.inner.poll(t) }
+            fn cancel(&mut self, t: EncoderTicket) { self.inner.cancel(t) }
+        }
+        let mut queue = MediaAdmission::new(
+            EmbeddingCache::new(0),
+            StagedEncoder { inner: FakeEncoder::default(), key1_submits: 0 },
+            4,
+        );
+        queue.enqueue(waiter(1, &[1, 2], 0)).unwrap();
+        // Poll 1: key 1 completes and attaches to waiter 1; key 2 is still in flight.
+        assert!(matches!(queue.poll(|_| false), MediaPoll::Pending));
+        // Waiter 2 arrives needing key 1 while waiter 1 still waits on key 2; key 1's second encode fails.
+        queue.enqueue(waiter(2, &[1], 0)).unwrap();
+        assert!(matches!(queue.poll(|_| false), MediaPoll::Failed(2, MediaError::Encoder(_))));
+        // Key 2 completes on the next poll; waiter 1 must succeed with exact encode_ms (1 + 1 = 2.0).
+        let r1 = ready(queue.poll(|_| false));
+        assert_eq!(*r1.job(), 1);
+        assert_eq!(r1.encoding(), (true, 2.0));
+        assert!(r1.media().ready(0, 4));
+        assert_eq!((queue.cache.bytes(), queue.cache.hits(), queue.cache.ephemeral_len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn zero_capacity_prefix_skip_and_reconcile_retries() {
+        let mut queue = MediaAdmission::new(EmbeddingCache::new(0), FakeEncoder::default(), 4);
+        queue.enqueue(waiter(1, &[1, 2, 3, 4], 8)).unwrap();
+        let initial = ready(queue.poll(|_| false));
+        assert_eq!(initial.encoding(), (false, 0.0));
+        assert_eq!((queue.stats(0, 0).encodes, queue.stats(0, 0).prefix_skipped_images, queue.stats(0, 0).cache_hits), (0, 4, 0));
+        let mut current = initial;
+        for actual in [6, 4, 2] {
+            let retry = current.reconcile(actual).unwrap_err();
+            queue.enqueue(retry).unwrap();
+            current = ready(queue.poll(|_| false));
+        }
+        assert!(current.cold() && current.resume() == 0 && current.retries() == 3);
+        assert!(current.media().ready(0, 8));
+        assert_eq!((queue.stats(0, 0).encodes, queue.stats(0, 0).cache_hits, queue.stats(0, 0).cache_bytes), (4, 0, 0));
+        assert_eq!(queue.cache.ephemeral_len(), 0);
     }
 }

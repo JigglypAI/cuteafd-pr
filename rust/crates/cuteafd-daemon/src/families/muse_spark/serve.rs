@@ -50,7 +50,7 @@ pub(crate) struct ServeArgs {
     #[arg(long, value_delimiter = ',')] pub audio_peers: Vec<SocketAddr>,
     #[arg(long, requires = "audio_peers")] pub audio_encoder_plan_hash: Option<String>,
     #[arg(long, requires = "audio_peers")] pub audio_encoder_revision: Option<String>,
-    #[arg(long)] pub media_cache_bytes: Option<u64>,
+    #[arg(long, value_parser = crate::shared::prefix::parse_bytes)] pub media_cache_bytes: Option<u64>,
     /// Opt in to a DFlash2 drafter snapshot (RadixArk/Muse-Spark-Open-DFlash2); it runs
     /// beside the target head and reads the target's exact head (softcap and multiplier).
     #[arg(long)] pub draft: Option<PathBuf>,

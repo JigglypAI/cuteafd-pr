@@ -13,7 +13,7 @@ pub(crate) struct Options {
     #[arg(long)] pub encoder_revision: Option<String>,
     #[arg(long)] pub encoder_plan_hash: Option<String>,
     #[arg(long, default_value_t=1)] pub vision_replicas: usize,
-    #[arg(long)] pub media_cache_bytes: Option<crate::shared::memory::budget::ByteSize>,
+    #[arg(long, value_parser = crate::shared::prefix::parse_bytes)] pub media_cache_bytes: Option<u64>,
 }
 impl Default for Options {
     fn default() -> Self { Self { vision:MediaMode::Auto,vision_peers:vec![],encoder_revision:None,
@@ -131,6 +131,16 @@ mod device_tests {
         assert!(embed_inject(&stream,||anyhow::bail!("gather failed"),&Default::default(),empty,empty,empty,1,2).is_err());
         assert_eq!(library.cuda_get_device()?,1);
         Ok(())
+    }
+    #[test]
+    fn still_options_accept_zero_and_suffixed_media_cache_bytes() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli { #[command(flatten)] media: Options }
+        let zero = Cli::try_parse_from(["test", "--media-cache-bytes", "0"]).unwrap();
+        assert_eq!(zero.media.media_cache_bytes, Some(0));
+        let sized = Cli::try_parse_from(["test", "--media-cache-bytes", "256MiB"]).unwrap();
+        assert_eq!(sized.media.media_cache_bytes, Some(256 << 20));
     }
 }
 /// Replace selected F32 embedding rows with exact BF16 feature widenings.

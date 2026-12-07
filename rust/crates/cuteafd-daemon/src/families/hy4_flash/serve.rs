@@ -604,7 +604,7 @@ pub(crate) async fn run(mut args: ServeArgs) -> Result<()> {
                 resident_weight_limit,
                 vision: worker_args.media.vision,
                 vision_replicas: worker_args.media.vision_replicas,
-                media_cache_bytes: worker_args.media.media_cache_bytes.map(|bytes| bytes.0 as u64),
+                media_cache_bytes: worker_args.media.media_cache_bytes,
             };
             let inputs = admission::gather(&facts_req)
                 .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;

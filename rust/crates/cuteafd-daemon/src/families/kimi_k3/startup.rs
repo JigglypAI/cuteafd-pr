@@ -461,7 +461,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
             cuteafd_loader::families::kimi_k3::vision::VisionContract::is_tensor(name))?;
         let inventory=cuteafd_loader::media::still_tower::StillTowerInventory::from_checkpoint(&tower,16698)?;
         let host=cuteafd_loader::formats::mapped_preload::host_memory()?.0;
-        Ok((inventory,media.vision,media.vision_replicas,media.media_cache_bytes.map_or((8<<30).min(host/20),|b|b.0 as u64)))
+        Ok((inventory,media.vision,media.vision_replicas,media.media_cache_bytes.unwrap_or((8<<30).min(host/20))))
     }).transpose()?;
     let inputs = admission::Inputs { vision, skip_routed_experts, expert_usage: options.expert_usage_reader.configure(options.expert_usage, false).map_err(anyhow::Error::msg)?, cfg, core,
         resident_weight_limit: crate::shared::memory::budget::resident_weight_limit(), cache_format: options.cache_format, gpus, devices: options.devices,

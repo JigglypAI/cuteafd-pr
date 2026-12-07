@@ -135,7 +135,7 @@ pub(crate) fn prepare<'a>(
     let request = FactsRequest {
         vision: options.vision.vision,
         vision_replicas: options.vision.vision_replicas,
-        media_cache_bytes: options.vision.media_cache_bytes.map(|b| b.0 as u64),
+        media_cache_bytes: options.vision.media_cache_bytes,
         checkpoint,
         catalog: &catalog,
         cfg,

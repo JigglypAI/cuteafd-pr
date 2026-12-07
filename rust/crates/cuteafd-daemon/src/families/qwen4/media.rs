@@ -42,7 +42,7 @@ impl RemoteVision {
 fn cache_capacity_warning(cache_bytes: usize, max_tokens: usize, width: usize) -> Result<Option<String>> {
     let required = max_tokens.checked_mul(width).and_then(|n| n.checked_mul(2))
         .context("Qwen maximum image feature byte extent overflow")?;
-    Ok((cache_bytes < required).then(|| format!(
+    Ok((cache_bytes > 0 && cache_bytes < required).then(|| format!(
         "MEDIA_CACHE_BYTES {cache_bytes} is smaller than largest admissible image {required} bytes")))
 }
 
@@ -357,11 +357,29 @@ mod tests {
     #[test]
     fn cache_capacity_warns_without_rejecting_tiny_g7_quota() {
         let required = 1024 * 2560 * 2;
+        assert!(cache_capacity_warning(0, 1024, 2560).unwrap().is_none(),
+            "zero capacity is encode-with-no-retention and admits every allowed image");
         let warning = cache_capacity_warning(required - 1, 1024, 2560).unwrap().unwrap();
         assert!(warning.contains("5242879") && warning.contains("5242880"));
+        assert!(cache_capacity_warning(1, 1024, 2560).unwrap().is_some());
         assert!(cache_capacity_warning(required, 1024, 2560).unwrap().is_none());
         assert!(warn_cache_capacity(2621440, 1024, 2560).is_ok());
         assert!(cache_capacity_warning(usize::MAX, usize::MAX, 2560).is_err());
+    }
+    #[test]
+    fn zero_capacity_probe_features_attach_without_retention() {
+        let root = tempfile::tempdir().unwrap();
+        let (prompt, mut media, identity) = feature_request();
+        let payload = [0u8; 16];
+        feature_files(root.path(), &identity, &payload);
+        let mut cache = cuteafd_engine::media::EmbeddingCache::new(0);
+        apply_probe_features(&prompt, &mut media, &mut cache, root.path(), &identity).unwrap();
+        assert!(media.ready(0, prompt.tokens.len()));
+        assert_eq!((cache.capacity(), cache.bytes(), cache.len(), cache.hits()), (0, 0, 0, 0));
+        assert!(!cache.contains(image().key));
+        let mut chunk = cuteafd_engine::media::MediaChunk::default();
+        media.write_chunk(2, 6, &mut chunk).unwrap();
+        assert_eq!(chunk.features, payload);
     }
     #[test]
     fn remote_options_require_complete_identity_and_valid_placement() {

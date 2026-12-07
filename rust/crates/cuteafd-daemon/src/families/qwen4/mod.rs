@@ -476,7 +476,7 @@ pub(super) fn validate_moe_startup_args(
         resident_weight_limit: (limit.0 > 0).then_some(limit.0),
         host_cache_bytes,
         mount_mode,
-        media_cache_bytes: (args.planner_media_cache_bytes > 0).then_some(args.planner_media_cache_bytes),
+        media_cache_bytes: vision.then_some(args.planner_media_cache_bytes),
         kv_format: args.kv_format,
     };
     Ok(MoeStartupPlan { shape, decode_rows, prefill, mtp, devices })
@@ -958,6 +958,9 @@ mod weight_representation_tests {
         let vision_plan = validate_moe_startup_args(&with_media_args, &cfg, true, MountMode::DirectMount)?;
         assert!(vision_plan.shape.vision);
         assert_eq!(vision_plan.shape.media_cache_bytes, Some(512 << 20));
+        let zero_cache_plan = validate_moe_startup_args(&local1, &cfg, true, MountMode::DirectMount)?;
+        assert!(zero_cache_plan.shape.vision);
+        assert_eq!(zero_cache_plan.shape.media_cache_bytes, Some(0));
 
         // Vision 2048 vs text-only boundary: Off / Auto (no remote) -> text-only Ok(false); explicit RTX/Spark/remote -> Err
         assert!(!media::resolve_moe_vision_boundary(MediaMode::Off, false)?);

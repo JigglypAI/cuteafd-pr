@@ -22,11 +22,19 @@ struct Entry {
     bytes: usize,
     last_use: u64,
 }
+struct Ephemeral {
+    pin: Arc<()>,
+    bytes: usize,
+}
 
 /// Host-RAM LRU. Reservations count against the byte budget before the encoder allocates.
 /// Pinned entries (including encodes in flight) never become eviction candidates.
+/// Capacity 0 enables encode-with-no-retention mode: in-flight reservations are tracked
+/// ephemerally, completed embeddings are handed directly to the caller's lease without
+/// retention, and `bytes()` / `len()` / `hits()` stay zero.
 pub struct EmbeddingCache {
     entries: HashMap<MediaKey, Entry>,
+    ephemeral: HashMap<MediaKey, Ephemeral>,
     capacity: usize,
     bytes: usize,
     clock: u64,
@@ -36,6 +44,7 @@ impl EmbeddingCache {
     pub fn new(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            ephemeral: HashMap::new(),
             capacity,
             bytes: 0,
             clock: 0,
@@ -85,6 +94,32 @@ impl EmbeddingCache {
         if bytes == 0 {
             return Err(MediaError::Features);
         }
+        if self.capacity == 0 {
+            self.prune_reservations();
+            if let Some(entry) = self.ephemeral.get(&key) {
+                if entry.bytes != bytes {
+                    return Err(MediaError::Features);
+                }
+                return Ok(EmbeddingLease {
+                    key,
+                    rows: None,
+                    _pin: entry.pin.clone(),
+                });
+            }
+            let pin = Arc::new(());
+            self.ephemeral.insert(
+                key,
+                Ephemeral {
+                    pin: pin.clone(),
+                    bytes,
+                },
+            );
+            return Ok(EmbeddingLease {
+                key,
+                rows: None,
+                _pin: pin,
+            });
+        }
         if bytes > self.capacity {
             return Err(MediaError::ImageTooLarge { needed: bytes, capacity: self.capacity });
         }
@@ -125,6 +160,21 @@ impl EmbeddingCache {
         rows: Arc<[u8]>,
     ) -> Result<EmbeddingLease, MediaError> {
         let key = key.into();
+        if self.capacity == 0 {
+            let entry = self
+                .ephemeral
+                .get(&key)
+                .ok_or(MediaError::NotReady(key))?;
+            if rows.len() != entry.bytes {
+                return Err(MediaError::Features);
+            }
+            let entry = self.ephemeral.remove(&key).expect("checked ephemeral reservation");
+            return Ok(EmbeddingLease {
+                key,
+                rows: Some(rows),
+                _pin: entry.pin,
+            });
+        }
         let entry = self
             .entries
             .get_mut(&key)
@@ -157,6 +207,11 @@ impl EmbeddingCache {
         for key in unused {
             self.remove(key);
         }
+        self.ephemeral.retain(|_, e| Arc::strong_count(&e.pin) > 1);
+    }
+    #[cfg(test)]
+    pub(crate) fn ephemeral_len(&self) -> usize {
+        self.ephemeral.len()
     }
     fn remove(&mut self, key: MediaKey) {
         if let Some(entry) = self.entries.remove(&key) {
@@ -248,5 +303,58 @@ mod tests {
         cache.prune_reservations();
         assert_eq!(cache.bytes(), 0);
         assert!(cache.complete(key(1), Arc::from([1; 4])).is_err());
+    }
+    #[test]
+    fn zero_capacity_encodes_without_retention_and_prunes_ephemeral_reservations() {
+        let mut cache = EmbeddingCache::new(0);
+        assert_eq!((cache.capacity(), cache.bytes(), cache.len(), cache.hits()), (0, 0, 0, 0));
+        assert!(cache.is_empty());
+        assert!(!cache.contains(key(1)));
+        assert!(cache.get(key(1)).is_none());
+        assert_eq!(cache.reserve(key(1), 0).unwrap_err(), MediaError::Features);
+        assert_eq!(cache.complete(key(1), Arc::from([1; 4])).unwrap_err(), MediaError::NotReady(key(1)));
+
+        let pin1 = cache.reserve(key(1), 4).unwrap();
+        assert!(pin1.features().is_none());
+        assert_eq!((cache.bytes(), cache.len(), cache.hits(), cache.ephemeral_len()), (0, 0, 0, 1));
+        assert!(cache.is_empty() && !cache.contains(key(1)) && cache.get(key(1)).is_none());
+        assert_eq!(cache.reserve(key(1), 5).unwrap_err(), MediaError::Features);
+        let pin2 = cache.reserve(key(1), 4).unwrap();
+        assert_eq!(cache.ephemeral_len(), 1);
+        assert_eq!(cache.complete(key(1), Arc::from([1; 3])).unwrap_err(), MediaError::Features);
+
+        let rows: Arc<[u8]> = Arc::from([1; 4]);
+        let weak = Arc::downgrade(&rows);
+        let lease = cache.complete(key(1), rows).unwrap();
+        assert_eq!(lease.features().unwrap().as_ref(), &[1; 4]);
+        assert_eq!((cache.bytes(), cache.len(), cache.hits(), cache.ephemeral_len()), (0, 0, 0, 0));
+        assert!(cache.is_empty() && !cache.contains(key(1)) && cache.get(key(1)).is_none());
+        assert_eq!(cache.complete(key(1), Arc::from([1; 4])).unwrap_err(), MediaError::NotReady(key(1)));
+        drop((pin1, pin2, lease));
+        assert!(weak.upgrade().is_none(), "zero-capacity cache must retain no feature references");
+
+        // Dropped reservation without completion is cleaned by prune_reservations or next reserve.
+        let cancelled = cache.reserve(key(2), 4).unwrap();
+        assert_eq!(cache.ephemeral_len(), 1);
+        drop(cancelled);
+        cache.prune_reservations();
+        assert_eq!((cache.bytes(), cache.ephemeral_len()), (0, 0));
+        assert_eq!(cache.complete(key(2), Arc::from([2; 4])).unwrap_err(), MediaError::NotReady(key(2)));
+
+        let abandoned = cache.reserve(key(2), 4).unwrap();
+        drop(abandoned);
+        let resized = cache.reserve(key(2), 8).unwrap();
+        assert_eq!((cache.bytes(), cache.ephemeral_len()), (0, 1));
+        let lease = cache.complete(key(2), Arc::from([2; 8])).unwrap();
+        assert_eq!(lease.features().unwrap().as_ref(), &[2; 8]);
+        drop((resized, lease));
+        assert_eq!((cache.bytes(), cache.len(), cache.hits(), cache.ephemeral_len()), (0, 0, 0, 0));
+
+        // Positive capacity still enforces ImageTooLarge (G7 quota contract).
+        let mut bounded = EmbeddingCache::new(1);
+        assert_eq!(
+            bounded.reserve(key(3), 2).unwrap_err(),
+            MediaError::ImageTooLarge { needed: 2, capacity: 1 }
+        );
     }
 }
