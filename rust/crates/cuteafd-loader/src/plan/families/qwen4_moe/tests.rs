@@ -366,8 +366,11 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
     // 5. Calibrated SingleSparks and DualSparks solve QwenMoe placement cleanly on a
     //    Spark-attached ProgramKit for both decode_graphs=true and decode_graphs=false
     //    (charging exact calibrated RTX reserves and zero Spark graph reserve when ON).
-    //    The typed unit-lookup Spark recipe admits WIP serving at one and two prefill
-    //    waves while the family stays Planned (`executable=false`).
+    //    With Spark-resident experts (`onboard=Layers(0)`), the typed unit-lookup Spark
+    //    recipe admits WIP serving and deploys all 4 Spark ranks at one and two prefill
+    //    waves while the family stays Planned (`executable=false`); with default auto
+    //    onboarding on 96 GiB PRO 6000 GPUs, all 40 layers onboard onto RTX so
+    //    `solver_placement` retires unused Sparks (`spark_expert_world == 0`).
     let spark_kit_dir = tempfile::tempdir().unwrap();
     let (spark_manifest_path, _spark_lib_path) = build_union_program_kit(spark_kit_dir.path(), true).unwrap();
     cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
@@ -381,6 +384,7 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
                 opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
                 opts.layout.as_mut().unwrap().prefill_rows = 2048;
                 opts.layout.as_mut().unwrap().prefill_waves = waves;
+                opts.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
                 let report = input.plan(&opts).unwrap();
                 assert_eq!(report.runtime, Some(RuntimeStatus::Planned), "{label} graphs={decode_graphs}");
                 assert!(
@@ -397,6 +401,8 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
                     report.hints,
                 );
                 assert!(report.fits && report.placement_supported, "{label} graphs={decode_graphs}: {:?}", report.hints);
+                assert_eq!(report.onboard_layers, Some(0), "{label} graphs={decode_graphs}");
+                assert_eq!(report.spark_expert_layers().len(), 40, "{label} graphs={decode_graphs}");
                 if waves > 1 {
                     assert_eq!((report.prefill_waves, report.prefill_unit_rows), (Some(waves), Some(2048)), "{label}");
                 }
@@ -406,6 +412,7 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
                     peers: (0..4).map(|rank| format!("worker-{rank}:9200")).collect(), ..Default::default() };
                 let deployment = crate::plan::deployment::DeploymentSpec::from_report(&report, &options).unwrap();
                 assert_eq!((deployment.spark_expert_world, Some(deployment.prefill_waves)), (4, report.prefill_waves));
+                assert_eq!(deployment.spark_roles.len(), 4, "{label}");
                 // Unit-lookup ranks bind the sealed kit's programs, not an fp8/ package tree.
                 assert!(deployment.artifact_requirements.spark_packages.is_empty(), "{label}");
                 let layout = report.memory_layout.as_ref().expect("solved Spark memory layout");
@@ -433,6 +440,22 @@ fn wip_serving_admission_admits_calibrated_single0spark_and_fails_closed_otherwi
                     }
                 }
             }
+
+            // Default auto onboarding on 96 GiB RTX PRO 6000 fits all 40 layers on RTX,
+            // so solved `solver_placement` retires unused Spark expert ranks.
+            let mut auto_opts = make_options(rtx_gpus, true, Some(spark_manifest_path.clone()), MediaMode::Off);
+            auto_opts.placement = crate::plan::ExpertPlacement::Sparks { ranks: 4 };
+            auto_opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+            auto_opts.layout.as_mut().unwrap().prefill_rows = 2048;
+            let auto_report = input.plan(&auto_opts).unwrap();
+            assert!(auto_report.fits && auto_report.placement_supported && auto_report.wip_launchable(), "{label} auto");
+            assert_eq!(auto_report.onboard_layers, Some(40), "{label} auto onboards all 40 layers");
+            assert!(auto_report.spark_expert_layers().is_empty(), "{label} auto retires Spark layers");
+            let auto_deploy_opts = crate::plan::deployment::DeploymentOptions { rtx_gpus,
+                peers: (0..4).map(|rank| format!("worker-{rank}:9200")).collect(), ..Default::default() };
+            let auto_deploy = crate::plan::deployment::DeploymentSpec::from_report(&auto_report, &auto_deploy_opts).unwrap();
+            assert_eq!((auto_deploy.spark_ranks, auto_deploy.spark_expert_world), (0, 0), "{label} auto");
+            assert!(auto_deploy.spark_roles.is_empty(), "{label} auto");
         }
     });
 
