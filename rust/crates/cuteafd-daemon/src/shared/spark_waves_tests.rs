@@ -393,6 +393,8 @@ struct World {
     occupied: Mutex<Vec<Option<u32>>>,
     fail_post: Option<u32>,
     fail_poll: Option<u32>,
+    /// A wave whose replies never arrive (a stalled Spark rank): never lands.
+    stall_poll: Option<u32>,
     released: AtomicBool,
     polls: AtomicUsize,
     /// This world's own exchange counters (never the process ones).
@@ -404,7 +406,7 @@ struct World {
 impl World {
     fn new(slots: usize) -> Arc<Self> {
         Arc::new(Self { words: (0..Counter::words(slots)).map(|_| AtomicU32::new(0)).collect(), slots,
-            posted: Mutex::new(Vec::new()), occupied: Mutex::new(vec![None; slots]), fail_post: None, fail_poll: None,
+            posted: Mutex::new(Vec::new()), occupied: Mutex::new(vec![None; slots]), fail_post: None, fail_poll: None, stall_poll: None,
             released: AtomicBool::new(false), polls: AtomicUsize::new(0),
             stats: exchange_stats::ExchangeStats::new(), pace: [None; cuteafd_core::MAX_SPARK_WORLD] })
     }
@@ -438,7 +440,7 @@ impl Backend for Fake {
         self.world.polls.fetch_add(1, Ordering::Relaxed);
         wave.polls += 1;
         if self.world.fail_poll == Some(wave.sequence) && wave.polls == 2 { anyhow::bail!("injected receive failure"); }
-        if wave.polls < 3 { return Ok(false); }
+        if wave.polls < 3 || self.world.stall_poll == Some(wave.sequence) { return Ok(false); }
         self.world.occupied.lock().unwrap()[slot] = None;
         Ok(true)
     }
@@ -696,6 +698,61 @@ fn closing_with_waves_in_flight_fails_instead_of_hanging() {
         let (result, highest) = worker.join().unwrap();
         assert!(result.is_err() && highest == Some(2));
     });
+}
+
+/// A prefill unit chain whose Spark wave never
+/// lands (a stalled rank) runs out its drain and unwinds into its drop. The
+/// worker would release the device wait only at its own no-progress bound
+/// (the transport deadline, 120 s in serving), which outlasts the drain's
+/// (60 s): a drop that drains first runs out again and the owner aborts
+/// (`fatal_drain`). `drain_unit_chains` releases
+/// the waits first, as a cancel: the drop's drain completes at once and the
+/// worker stops without a failure (the process stays healthy). The device
+/// wait is the `Landed` counter, polled to the drain's bound as
+/// `StageChain::drain_bounded` polls its fence; here the bound is 300 ms.
+#[test]
+fn a_cancelled_unit_chain_releases_its_spark_waits_before_draining() {
+    const DRAIN: Duration = Duration::from_millis(300);
+    let mut world = World::new(1);
+    Arc::get_mut(&mut world).unwrap().stall_poll = Some(1);
+    let (jobs, inbox) = mpsc::channel();
+    let drain = || -> Result<()> {
+        let started = Instant::now();
+        while !reached(world.load(Counter::Landed), 1) {
+            ensure!(started.elapsed() < DRAIN,
+                "device-ordered pass did not complete within {DRAIN:?} (a device wait never released)");
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        Ok(())
+    };
+    let (unit, dropped, took, worker) = std::thread::scope(|scope| {
+        let world2 = world.clone();
+        let worker = scope.spawn(move || {
+            let mut backend = Fake { world: world2 };
+            let (result, highest) = run_worker(&mut backend, &inbox, Duration::from_secs(30), false);
+            // As `finish_worker`: a cancel or a failure releases every wait until the channel closes.
+            release_until_closed(&mut backend, &inbox, highest);
+            result
+        });
+        world.store(Counter::Staged(0), 1);
+        jobs.send(Command::Wave(job(1, 0, 0))).unwrap();
+        // The unit's own drain runs out: the chain unwinds into its drop.
+        let unit = drain();
+        let started = Instant::now();
+        let dropped = drain_unit_chains(false, || send_release(Some(&jobs)), std::iter::once_with(drain));
+        let took = started.elapsed();
+        drop(jobs);
+        (unit, dropped, took, worker.join().unwrap())
+    });
+    assert!(unit.is_err(), "the stalled wave holds the unit's own drain");
+    dropped.expect("the cancelled chain's drop drains once its waits are released");
+    assert!(took < DRAIN, "the drop unwinds bounded, not after a second drain bound ({took:?})");
+    assert!(matches!(worker, Ok(Stop::Cancelled)), "the release is a cancel, not a failure: {worker:?}");
+    assert!(world.released.load(Ordering::Acquire) && reached(world.load(Counter::Landed), 1));
+    // A completed chain only drains: nothing is released.
+    let mut released = false;
+    drain_unit_chains(true, || released = true, [Ok(())]).unwrap();
+    assert!(!released);
 }
 
 #[test]

@@ -745,6 +745,31 @@ fn release_until_closed<B: Backend>(backend: &mut B, inbox: &mpsc::Receiver<Comm
     }
 }
 
+/// The one message that releases a running worker's waits without a failure
+/// ([`Waves::release_waits`]; a reset's [`Waves::cancel`] sends the same).
+fn send_release(jobs: Option<&mpsc::Sender<Command>>) {
+    // A worker that already failed has hung up; it released its waits then.
+    if let Some(jobs) = jobs { let _ = jobs.send(Command::Cancel); }
+}
+
+/// The teardown order of a prefill unit chain. One that
+/// did not complete (an error, a drain that ran out its bound, a dropped
+/// future) may sit on a device wait for a Spark wave that is not coming
+/// (`cuda_stream_wait_value32` on `Landed`/`Arrived`). The worker releases
+/// that wait only at its own no-progress bound (the transport's response
+/// deadline, 120 s), which is longer than the unit drain's 60 s, so a drain
+/// before the release runs out and the owner aborts. Here the waits are
+/// released first (`release_waits`, a cancel: no health failure), then every
+/// chain drains. A completed chain only drains. The first drain failure is
+/// returned: a wait that never released even after the release (the caller
+/// aborts on it, as before).
+pub(crate) fn drain_unit_chains(complete: bool, release_waits: impl FnOnce(),
+    drains: impl IntoIterator<Item = Result<()>>) -> Result<()> {
+    if !complete { release_waits(); }
+    for drain in drains { drain?; }
+    Ok(())
+}
+
 /// The worker's exit: a failure marks the process unhealthy (other lanes may
 /// still own queued work from the failed pass) and abandons the transport's
 /// waves; a cancel gives its outstanding waves up without a failure. Either
@@ -1296,6 +1321,9 @@ pub(crate) struct Waves<'a> {
     outstanding: VecDeque<(u32, usize, u8)>,
     /// The workers' installed grouping, fixed at bootstrap.
     grouping: Vec<cuteafd_transport::worker_selection::InstalledExpertGrouping>,
+    /// [`Self::release_waits`] ran; no wave is sent
+    /// until the link resets (a new exchange).
+    released: bool,
 }
 
 fn native_initialize_before_waits(library: &NativeLibrary) -> Result<()> {
@@ -1397,7 +1425,7 @@ impl<'a> Waves<'a> {
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
-            outstanding: VecDeque::new(), grouping })
+            outstanding: VecDeque::new(), grouping, released: false })
     }
 
     /// Device planes of `slot` under the current cut, in rank order.
@@ -1425,6 +1453,7 @@ impl<'a> Waves<'a> {
         ensure!(rows > 0 && rows <= cut.rows, WaveError::Rows { rows, capacity: cut.rows });
         validate_payload(payload_bytes, self.geometry.slice(self.next_slot, self.row_bytes).1)?;
         healthy()?;
+        ensure!(!self.released, "Spark exchange released its waits for a cancelled prefill unit chain; reset the link first");
         let slot = self.next_slot;
         ensure!(!self.unread[slot], WaveError::Unconsumed(slot));
         let sequence = self.sequence.wrapping_add(1);
@@ -1728,11 +1757,22 @@ impl<'a> Waves<'a> {
         self.join_worker(true)
     }
 
-    fn join_worker<T: Transport>(mut self, cancel: bool) -> Result<(T, Vec<T::Frame>, Result<()>)> {
-        if cancel {
-            // A worker that already failed has hung up; its result says so.
-            if let Some(jobs) = &self.jobs { let _ = jobs.send(Command::Cancel); }
+    /// Gives up this exchange's outstanding waves while
+    /// the link keeps it, so a cancelled prefill unit chain's drain completes
+    /// ([`drain_unit_chains`]). The worker stops as on [`Self::cancel`] (the
+    /// process stays healthy) and releases every queued device wait up to the
+    /// highest wave it was sent, then every wave sent after. The exchange then
+    /// refuses new waves (`submit`) until the link resets it
+    /// (`SparkLink::reset_connections`, which every failed call runs).
+    pub(crate) fn release_waits(&mut self) {
+        if !self.released {
+            self.released = true;
+            send_release(self.jobs.as_deref());
         }
+    }
+
+    fn join_worker<T: Transport>(mut self, cancel: bool) -> Result<(T, Vec<T::Frame>, Result<()>)> {
+        if cancel { send_release(self.jobs.as_deref()); }
         drop(self.jobs.take());
         let worker = self.worker.take().context("Spark exchange already stopped")?;
         let (transport, result) = worker.join().map_err(|_| {

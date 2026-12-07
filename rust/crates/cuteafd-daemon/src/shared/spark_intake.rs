@@ -2089,6 +2089,13 @@ impl<'a> SparkLink<'a> {
         Ok(())
     }
 
+    /// A cancelled prefill unit chain releases this
+    /// link's device waits before its drain ([`crate::shared::spark_waves::Waves::release_waits`]).
+    /// A link whose exchange is not started has none.
+    pub(crate) fn release_waits(&mut self) {
+        if let Some(exchange) = self.exchange.as_mut() { exchange.release_waits(); }
+    }
+
     /// The link's exchange: every Spark wave goes through it.
     pub(crate) fn exchange(&mut self) -> Result<&mut crate::shared::spark_waves::Waves<'a>> {
         self.exchange.as_mut().context("Spark link exchange not started (bootstrap first)")
