@@ -443,6 +443,105 @@ impl TowerSpec {
         cuteafd_loader::media::EncoderId::derive(family, revision, &headers, numerics, sm)
     }
 
+    /// Bounded host staging chunk size for streaming vision weights onto the
+    /// device arena without allocating a monolithic host copy (avoids ~0.85+ GiB
+    /// UMA `MemAvailable` spikes/reclaim lag on GB10 Sparks).
+    const UPLOAD_CHUNK_BYTES: usize = 16 << 20;
+
+    fn stream_weights(
+        &self,
+        max_chunk_bytes: usize,
+        mut upload: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.validate_constants()?;
+        if max_chunk_bytes < 8 {
+            return Err(VisionError::Unsupported(
+                "vision upload chunk size must be at least 8 bytes".into(),
+            ));
+        }
+        let weight_bytes = usize::try_from(self.native.weight_bytes)
+            .map_err(|_| VisionError::Unsupported("vision weight arena overflow".into()))?;
+        let mut open_file: Option<(PathBuf, File)> = None;
+        let mut raw = Vec::new();
+        let mut converted = Vec::new();
+        for read in &self.reads {
+            let m = &read.metadata;
+            let resident = read.transform.resident_bytes(m)?;
+            let end = read
+                .destination
+                .checked_add(resident)
+                .ok_or_else(|| VisionError::Unsupported("vision destination overflow".into()))?;
+            if end > weight_bytes {
+                return Err(VisionError::Unsupported(format!(
+                    "vision tensor {} ({}..{end}) exceeds weight arena {weight_bytes}",
+                    m.name, read.destination
+                )));
+            }
+            let file = match &mut open_file {
+                Some((path, file)) if *path == read.path => file,
+                _ => {
+                    let file = File::open(&read.path)?;
+                    open_file = Some((read.path.clone(), file));
+                    &mut open_file.as_mut().expect("opened").1
+                }
+            };
+            file.seek(SeekFrom::Start(m.byte_offset))?;
+            let mut src_remaining = usize::try_from(m.byte_length)
+                .map_err(|_| VisionError::Unsupported("vision source extent overflow".into()))?;
+            let mut dst_offset = read.destination as u64;
+            match read.transform {
+                ReadTransform::Direct => {
+                    let cap = max_chunk_bytes;
+                    while src_remaining > 0 {
+                        let n = src_remaining.min(cap);
+                        raw.resize(n, 0);
+                        file.read_exact(&mut raw[..n])?;
+                        upload(dst_offset, &raw[..n])?;
+                        dst_offset += n as u64;
+                        src_remaining -= n;
+                    }
+                }
+                ReadTransform::Bf16ToF32 => {
+                    let src_cap = ((max_chunk_bytes / 2) & !1).max(2);
+                    while src_remaining > 0 {
+                        let n = src_remaining.min(src_cap);
+                        let out_n = n * 2;
+                        raw.resize(n, 0);
+                        converted.resize(out_n, 0);
+                        file.read_exact(&mut raw[..n])?;
+                        read.transform.convert(&raw[..n], &mut converted[..out_n])?;
+                        upload(dst_offset, &converted[..out_n])?;
+                        dst_offset += out_n as u64;
+                        src_remaining -= n;
+                    }
+                }
+                ReadTransform::F32ToBf16 => {
+                    let src_cap = (max_chunk_bytes & !3).max(4);
+                    while src_remaining > 0 {
+                        let n = src_remaining.min(src_cap);
+                        let out_n = n / 2;
+                        raw.resize(n, 0);
+                        converted.resize(out_n, 0);
+                        file.read_exact(&mut raw[..n])?;
+                        read.transform.convert(&raw[..n], &mut converted[..out_n])?;
+                        upload(dst_offset, &converted[..out_n])?;
+                        dst_offset += out_n as u64;
+                        src_remaining -= n;
+                    }
+                }
+            }
+        }
+        for region in self.constant_regions() {
+            let mut offset = region.offset;
+            for chunk in region.bytes.chunks(max_chunk_bytes) {
+                upload(offset, chunk)?;
+                offset += chunk.len() as u64;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn load_weights(&self) -> Result<Vec<u8>> {
         self.validate_constants()?;
         let mut weights = vec![0u8; self.native.weight_bytes as usize];
@@ -510,8 +609,20 @@ impl VitRuntime {
                 required.total_bytes()
             )));
         }
-        let weights = spec.load_weights()?;
-        let native = NativeVision::load(library, &spec.native, device, admitted_bytes, &weights, cuteafd_ffi::memory_ledger::MediaTags::new("media/vision"))?;
+        let mut native = NativeVision::prepare(
+            library,
+            &spec.native,
+            device,
+            admitted_bytes,
+            cuteafd_ffi::memory_ledger::MediaTags::new("media/vision"),
+        )?;
+        // Zero-initialize the device arena once so alignment padding matches
+        // `vec![0u8; weight_bytes]`, then stream weights in bounded host chunks.
+        let _ = native.weight_arena()?;
+        spec.stream_weights(TowerSpec::UPLOAD_CHUNK_BYTES, |offset, bytes| {
+            native.upload_range(offset, bytes).map_err(VisionError::from)
+        })?;
+        native.commit_weights()?;
         Ok(Self { native, spec })
     }
     pub fn encode_into(
@@ -1243,6 +1354,95 @@ mod tests {
         assert_eq!(&arena[0..4], &1.0f32.to_le_bytes());
         assert_eq!(&arena[4..8], &(-2.0f32).to_le_bytes());
         assert_eq!(&arena[128..132], &1.0f32.to_le_bytes());
+    }
+    #[test]
+    fn stream_weights_matches_full_arena_across_transforms_and_bounds_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weights.bin");
+        let mut payload = Vec::new();
+        // Direct: 32 bytes at offset 0
+        let direct_bytes: Vec<u8> = (0u8..32).collect();
+        payload.extend_from_slice(&direct_bytes);
+        // Bf16ToF32: 12 bf16 elements (24 bytes) at offset 32 -> 48 bytes resident
+        let bf16_offset = payload.len() as u64;
+        for val in [1.0f32, -2.0, 0.5, 3.5, -0.25, 4.0, 8.0, -16.0, 0.125, 1.5, -3.0, 7.0] {
+            let bits = (val.to_bits() >> 16) as u16;
+            payload.extend_from_slice(&bits.to_le_bytes());
+        }
+        // F32ToBf16: 10 f32 elements (40 bytes) at offset 56 -> 20 bytes resident
+        let f32_offset = payload.len() as u64;
+        for val in [1.0f32, -2.5, 0.75, 4.25, -8.5, 16.0, 0.0, -0.0, 3.14159, 65504.0] {
+            payload.extend_from_slice(&val.to_le_bytes());
+        }
+        std::fs::write(&path, &payload).unwrap();
+
+        let spec = TowerSpec {
+            native: VisionSpec {
+                weight_bytes: 256,
+                inv_freq: 192,
+                ..Default::default()
+            },
+            reads: vec![
+                TensorRead {
+                    path: path.clone(),
+                    metadata: SafetensorsTensorMetadata {
+                        name: "direct".into(),
+                        dtype: DType::Bf16,
+                        shape: vec![16],
+                        byte_offset: 0,
+                        byte_length: 32,
+                    },
+                    destination: 0,
+                    transform: ReadTransform::Direct,
+                },
+                TensorRead {
+                    path: path.clone(),
+                    metadata: SafetensorsTensorMetadata {
+                        name: "bf16_to_f32".into(),
+                        dtype: DType::Bf16,
+                        shape: vec![12],
+                        byte_offset: bf16_offset,
+                        byte_length: 24,
+                    },
+                    destination: 64,
+                    transform: ReadTransform::Bf16ToF32,
+                },
+                TensorRead {
+                    path,
+                    metadata: SafetensorsTensorMetadata {
+                        name: "f32_to_bf16".into(),
+                        dtype: DType::F32,
+                        shape: vec![10],
+                        byte_offset: f32_offset,
+                        byte_length: 40,
+                    },
+                    destination: 128,
+                    transform: ReadTransform::F32ToBf16,
+                },
+            ],
+            constants: vec![ConstantRegion::fp32(
+                "rotary.inv_freq",
+                192,
+                [1.0, -3.0, 5.5],
+                "three floats",
+                "fixture",
+            )],
+            family: None,
+        };
+        let expected = spec.load_weights().unwrap();
+        let mut streamed = vec![0u8; spec.native.weight_bytes as usize];
+        let max_chunk = 16usize;
+        let mut upload_calls = 0usize;
+        spec.stream_weights(max_chunk, |offset, bytes| {
+            assert!(bytes.len() <= max_chunk, "chunk {} > {max_chunk}", bytes.len());
+            let start = offset as usize;
+            streamed[start..start + bytes.len()].copy_from_slice(bytes);
+            upload_calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(streamed, expected);
+        assert!(upload_calls >= 9, "expected chunked uploads, got {upload_calls}");
     }
     #[test]
     #[ignore = "requires matching CUDA container, VISION_SNAPSHOT and VISION_LIBRARY"]
