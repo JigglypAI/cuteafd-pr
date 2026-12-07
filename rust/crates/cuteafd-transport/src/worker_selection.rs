@@ -267,8 +267,7 @@ impl WorkerSelection {
         check_version(u64::from(self.version), self.identity.version())?;
         if let Some(source) = &self.identity.pmul1x {
             let g = cuteafd_core::ExpertGeometry::KIMI_K3;
-            ensure!(self.identity.manifest.is_none()
-                && source.abi_version == cuteafd_core::expert_geometry::Pmul1xSlice::ABI_VERSION
+            ensure!(source.abi_version == cuteafd_core::expert_geometry::Pmul1xSlice::ABI_VERSION
                 && [&source.sha256, &source.program_sha256].iter().all(|s| s.len() == 64
                     && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
                 && self.identity.geometry == [g.hidden, g.experts, g.topk, g.intermediate, g.layers]
@@ -1871,6 +1870,91 @@ mod tests {
         header.placement_version += 1;
         header.flags |= crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32;
         assert!(validate_endpoint_request(&selected, 0, &header).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pmul1x_exlr8_v4_allows_manifest_and_enforces_manifest_identity() -> Result<()> {
+        use cuteafd_core::expert_geometry::{Pmul1xCodec, Pmul1xWidth};
+        use cuteafd_loader::plan::checkpoint::identity::ManifestIdentity;
+        let legacy = admission_selection();
+        let source = "a".repeat(64);
+        let program = "c".repeat(64);
+        let manifest_sha = "e".repeat(64);
+        let coordinator = WorkerIdentity {
+            geometry: [3584, 896, 16, 3072, 93],
+            world: 1,
+            manifest: Some(ManifestIdentity { name: "k1p5".into(), sha256: manifest_sha.clone() }),
+            pmul1x: Some(Pmul1xSource {
+                codec: Pmul1xCodec::Pmul1xF16,
+                width: Pmul1xWidth::K1p5,
+                sha256: source,
+                abi_version: 1,
+                program_sha256: program,
+            }),
+            ..identity()
+        };
+        let bare = WorkerSelection::new(coordinator.clone(), &[13])?;
+        assert_eq!(bare.version, PMUL1X_VERSION);
+        assert!(bare.validate_handshake().is_err());
+
+        let mut model = legacy.model().unwrap().clone();
+        model.executions = SparkExecutions::admit(&[64], 4096, 4096, 1, &[64, 4096])?;
+        model.endpoints[0].ingress = cuteafd_core::SparkIngress::Fp8K32;
+        let selected = bare.with_model(model)?;
+        selected.validate_handshake()?;
+        selected.validate_for(&coordinator)?;
+
+        let encoded = serde_json::to_vec(&selected)?;
+        let decoded: WorkerSelection = serde_json::from_slice(&encoded)?;
+        assert_eq!(decoded, selected);
+        decoded.validate_handshake()?;
+        decoded.validate_for(&coordinator)?;
+
+        // Exercise wire-frame version check and receive path with both pmul1x and manifest set.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (server, _) = listener.accept()?;
+        write(&mut client, &Start {
+            message: "worker_selection_start".into(),
+            rank: 0,
+            selection: selected.clone(),
+            digest: selected.digest()?,
+            admission_timeout_ms: 3000,
+        })?;
+        let received = receive_worker_selection(&server, 0, Duration::from_secs(3))?;
+        assert_eq!(received, selected);
+        received.validate_for(&coordinator)?;
+
+        // Mismatched or missing worker manifest must fail closed.
+        let mut worker = coordinator.clone();
+        worker.manifest.as_mut().unwrap().name = "k2".into();
+        assert!(decoded.validate_for(&worker).is_err());
+        worker = coordinator.clone();
+        worker.manifest.as_mut().unwrap().sha256 = "f".repeat(64);
+        assert!(decoded.validate_for(&worker).is_err());
+        worker = coordinator.clone();
+        worker.manifest = None;
+        assert!(decoded.validate_for(&worker).is_err());
+
+        // Invalid manifest characters or digest must fail both construction and validation.
+        for bad in [
+            ManifestIdentity { name: "".into(), sha256: manifest_sha.clone() },
+            ManifestIdentity { name: "../k1p5".into(), sha256: manifest_sha.clone() },
+            ManifestIdentity { name: "k1p5/bad".into(), sha256: manifest_sha.clone() },
+            ManifestIdentity { name: "k1p5.json".into(), sha256: manifest_sha.clone() },
+            ManifestIdentity { name: "k1p5".into(), sha256: "e".repeat(63) },
+            ManifestIdentity { name: "k1p5".into(), sha256: "e".repeat(65) },
+            ManifestIdentity { name: "k1p5".into(), sha256: "g".repeat(64) },
+        ] {
+            let mut bad_identity = coordinator.clone();
+            bad_identity.manifest = Some(bad.clone());
+            assert!(WorkerSelection::new(bad_identity.clone(), &[13]).is_err(), "accepted {bad:?}");
+            let mut bad_selection = decoded.clone();
+            bad_selection.identity.manifest = Some(bad.clone());
+            let err = bad_selection.validate_for(&bad_identity).unwrap_err();
+            assert!(err.to_string().contains("invalid worker manifest identity"), "unexpected error for {bad:?}: {err:#}");
+        }
         Ok(())
     }
 
