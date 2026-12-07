@@ -672,7 +672,7 @@ fn placement(report: &PlanReport, input: &crate::plan::PlanInput, options: &Layo
     let request = production_request(crate::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard, prefill, operation,
         crate::placement::ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);
     let mut prepared = ProductionInput { decode_graphs: options.decode_graphs,
-        decode_graph_buckets: options.decode_graph_buckets, decode_rows: options.decode_rows,
+        decode_graph_buckets: options.decode_graph_buckets,
         expert_usage: options.expert_usage, cfg: &cfg, layers: cfg.layers, context, pool,
         attention, gpus, prefill,
         blas_head: if core.is_some_and(|core| core.ranks[0].target_head.is_some() || core.ranks[0].fp8_head_scratch.is_some()) { serving::BlasHead::Native }
@@ -836,7 +836,7 @@ pub(crate) fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &Lay
     let request = production_request(crate::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard, prefill, operation,
         crate::placement::ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);
     let mut prepared = ProductionInput { decode_graphs: options.decode_graphs,
-        decode_graph_buckets: options.decode_graph_buckets, decode_rows: options.decode_rows,
+        decode_graph_buckets: options.decode_graph_buckets,
         expert_usage: options.expert_usage, cfg: &cfg, layers: cfg.layers, context, pool,
         attention, gpus: gpu_count, prefill, blas_head: serving::BlasHead::Native, blas: vec![], target, draft, scratch, context_scratch: context_programs,
         exchange_element_bytes: if glm::local_exchange_f32()? { 4 } else { 2 }, peer_diagnostics: false,
@@ -1696,6 +1696,63 @@ mod tests {
                 assert!(r_refused.hints.iter().any(|h| h.what.contains("requires DECODE_GRAPHS=on")),
                     "{label}: {:?}", r_refused.hints);
 
+                // Caller `options.decode_rows` must not diverge offline planning from the fixed-64
+                // GLM engine (`glm::DECODE_ROWS`): `decode_rows = 128` is rejected up front by
+                // `PlanInput::plan` (while direct `ProductionInput` callers always derive `DECODE_ROWS`).
+                if label.starts_with("glm53") {
+                    for mode in [BucketsMode::Auto, BucketsMode::On] {
+                        let custom_rows = LayoutOptions {
+                            rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; gpus],
+                            physical_sms: Some(188),
+                            context_tokens: 65536,
+                            pool_tokens: None,
+                            onboard: Some(crate::placement::OnboardSetting::Layers(0)),
+                            glm5_drafter_disabled: true,
+                            host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+                            host_cache_bytes: Some(0),
+                            workspace_manifest: Some(manifest_path.clone()),
+                            decode_graphs: true,
+                            decode_graph_buckets: mode,
+                            decode_rows: 32,
+                            ..Default::default()
+                        };
+                        let r_custom = input.plan(&PlanOptions {
+                            placement: ExpertPlacement::Sparks { ranks: spark_ranks },
+                            attention_placement: Some(attention),
+                            vision: crate::plan::MediaMode::Off,
+                            layout: Some(custom_rows),
+                            ..Default::default()
+                        }).unwrap();
+                        assert!(r_custom.placement_supported, "{label} rows=32 {mode:?}: {:?}", r_custom.hints);
+                        let m_custom = r_custom.memory_layout.as_ref().unwrap();
+                        for rank in 0..gpus {
+                            assert_eq!(graph_reserve(m_custom, rank), bucket_mib[rank] << 20, "{label} rows=32 r{rank} {mode:?}");
+                        }
+                    }
+                }
+                let wide = LayoutOptions {
+                    rtx_bytes: vec![crate::placement::inventory::PRO_TOTAL_BYTES; gpus],
+                    physical_sms: Some(188),
+                    context_tokens: 65536,
+                    pool_tokens: None,
+                    onboard: Some(crate::placement::OnboardSetting::Layers(0)),
+                    glm5_drafter_disabled: true,
+                    host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
+                    host_cache_bytes: Some(0),
+                    workspace_manifest: Some(manifest_path.clone()),
+                    decode_graphs: true,
+                    decode_graph_buckets: BucketsMode::Auto,
+                    decode_rows: 128,
+                    ..Default::default()
+                };
+                assert!(input.plan(&PlanOptions {
+                    placement: ExpertPlacement::Sparks { ranks: spark_ranks },
+                    attention_placement: Some(attention),
+                    vision: crate::plan::MediaMode::Off,
+                    layout: Some(wide),
+                    ..Default::default()
+                }).is_err(), "{label}: decode_rows=128 must be rejected up front");
+
                 if gpus == 2 {
                     let r_layers_auto = run(BucketsMode::Auto, true, AttentionPlacement::Layers);
                     let r_layers_off = run(BucketsMode::Off, true, AttentionPlacement::Layers);
@@ -1727,9 +1784,11 @@ mod tests {
             }
             let mut opts_on = native_fixture_options(2);
             opts_on.decode_graph_buckets = BucketsMode::On;
+            opts_on.decode_rows = 128;
             let err = native_layout_with_metadata(&exlr8_ckpt, &opts_on, 4, &exlr8_manifest,
                 "k4", Some(&exlr8_meta), Some(AttentionPlacement::Context), None).unwrap_err();
             assert!(format!("{err:#}").contains("EXLR8 native"), "{err:#}");
+            assert!(!format!("{err:#}").contains("DECODE_ROWS"), "{err:#}");
         });
     }
 

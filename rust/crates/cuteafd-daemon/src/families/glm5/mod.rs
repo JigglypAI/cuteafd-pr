@@ -715,7 +715,6 @@ mod draft_cli_tests {
                     let admitted = ProductionInput {
                         decode_graphs: true,
                         decode_graph_buckets: mode.into(),
-                        decode_rows: glm::DECODE_ROWS as u32,
                         expert_usage: opts.expert_usage,
                         cfg: &cfg,
                         layers: cfg.layers,
@@ -1665,7 +1664,7 @@ fn check_attach_reserve_fit(
         rank,
         admitted_bytes = admitted.bytes,
         charged_bytes = policy.bytes,
-        "GLM decode graph buckets resolved unlike admission planned; charging the smaller resolved reserve"
+        "GLM decode graph buckets resolved unlike admission planned; charging the resolved reserve (fits admission)"
     );
     Ok(())
 }
@@ -2097,7 +2096,6 @@ impl Opened {
             prefill, operation, crate::shared::memory::budget::resident_weight_limit(), cuteafd_core::spark_reply::requested());
         let admitted = ProductionInput { decode_graphs: args.decode_graphs,
             decode_graph_buckets: args.decode_graph_buckets.into(),
-            decode_rows: glm::DECODE_ROWS as u32,
             expert_usage, cfg: &self.cfg, layers, context: args.max_context as u64,
             pool, attention, gpus: devices.len(), prefill,
             blas_head: crate::shared::target_head::TargetHead::configured().blas_head(!native

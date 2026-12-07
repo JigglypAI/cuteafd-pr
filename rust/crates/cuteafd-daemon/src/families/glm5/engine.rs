@@ -1282,15 +1282,11 @@ impl<'a> GlmEngine<'a> {
     }
 
     fn live_decode_requirements(&mut self) -> LiveDecodeRequirements {
-        if self.layer_execution.is_some() {
-            return LiveDecodeRequirements::ineligible(
-                "requires rank-local decode graphs (not per-layer execution)",
-            );
-        }
-        if !self.native_dense.is_empty() || !self.native_experts.is_empty() {
-            return LiveDecodeRequirements::ineligible(
-                "not yet enabled for EXLR8 native checkpoints",
-            );
+        if let Some(reqs) = glm_live_decode_precheck(
+            self.layer_execution.is_some(),
+            !self.native_dense.is_empty() || !self.native_experts.is_empty(),
+        ) {
+            return reqs;
         }
         let is_ml4 = self.cfg.variant.ml4().is_some();
         let specs: Vec<GlmLayerLiveSpec> = self.weights.layers.iter().enumerate()
@@ -4103,6 +4099,20 @@ where
     out
 }
 
+fn glm_live_decode_precheck(layer_execution: bool, exlr8_native: bool) -> Option<LiveDecodeRequirements> {
+    if layer_execution {
+        return Some(LiveDecodeRequirements::ineligible(
+            "requires rank-local decode graphs (not per-layer execution)",
+        ));
+    }
+    if exlr8_native {
+        return Some(LiveDecodeRequirements::ineligible(
+            "not yet enabled for EXLR8 native checkpoints",
+        ));
+    }
+    None
+}
+
 fn evaluate_glm_live_decode_requirements(
     caps: &GlmLiveDecodeCaps,
     layers: &[GlmLayerLiveSpec],
@@ -5797,15 +5807,11 @@ mod live_bucket_tests {
                                 decode_graphs,
                                 buckets,
                                 || {
-                                    if attention == AttentionPlacement::Layers {
-                                        return LiveDecodeRequirements::ineligible(
-                                            "requires rank-local decode graphs (not per-layer execution)",
-                                        );
-                                    }
-                                    if exlr8_native {
-                                        return LiveDecodeRequirements::ineligible(
-                                            "not yet enabled for EXLR8 native checkpoints",
-                                        );
+                                    if let Some(reqs) = glm_live_decode_precheck(
+                                        attention == AttentionPlacement::Layers,
+                                        exlr8_native,
+                                    ) {
+                                        return reqs;
                                     }
                                     evaluate_glm_live_decode_requirements(&caps, &[layer.clone()], all_present, Vec::new)
                                 },

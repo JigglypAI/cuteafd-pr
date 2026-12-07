@@ -54,7 +54,6 @@ fn production_input(cfg: &GlmDsaConfig, gpus: usize, ranks: usize, prefill: Pref
     }
     ProductionInput { decode_graphs: true,
         decode_graph_buckets: crate::serving_capacity::decode_graph_buckets::BucketsMode::Auto,
-        decode_rows: super::super::DECODE_ROWS as u32,
         expert_usage: false, cfg, layers: cfg.layers, context: 4096, pool: crate::placement::prepare_pool(pool_facts(
         cfg, &vec![96 << 30; gpus], 4096, Some(4096), if gpus == 2 { 128 } else { 64 })).unwrap(),
         attention: if gpus == 2 { AttentionPlacement::Context } else { AttentionPlacement::Heads },
@@ -2623,12 +2622,11 @@ fn production_input_charges_mode_dependent_graph_reserves_and_fails_closed_on_in
 
     MemoryPolicy::default().scoped(|| {
         for (cfg, family, gpus, exact_reserves, bucket_reserves, reclaimed) in cases {
-            let admit_mode = |mode: BucketsMode, decode_graphs: bool, decode_rows: u32,
+            let admit_mode = |mode: BucketsMode, decode_graphs: bool,
                               attention: AttentionPlacement, static_w8a8_mlp: bool| {
                 let mut input = production_input(cfg, gpus, 4, PrefillShape { rows: 128, waves: 1 });
                 input.decode_graphs = decode_graphs;
                 input.decode_graph_buckets = mode;
-                input.decode_rows = decode_rows;
                 input.attention = attention;
                 input.context_scratch = (attention == AttentionPlacement::Context).then(super::super::GlmContext::default);
                 input.target.static_w8a8_mlp = static_w8a8_mlp;
@@ -2638,9 +2636,9 @@ fn production_input_charges_mode_dependent_graph_reserves_and_fails_closed_on_in
             };
 
             let default_attn = if gpus == 2 { AttentionPlacement::Context } else { AttentionPlacement::Heads };
-            let off = admit_mode(BucketsMode::Off, true, 64, default_attn, false).unwrap();
-            let auto = admit_mode(BucketsMode::Auto, true, 64, default_attn, false).unwrap();
-            let on = admit_mode(BucketsMode::On, true, 64, default_attn, false).unwrap();
+            let off = admit_mode(BucketsMode::Off, true, default_attn, false).unwrap();
+            let auto = admit_mode(BucketsMode::Auto, true, default_attn, false).unwrap();
+            let on = admit_mode(BucketsMode::On, true, default_attn, false).unwrap();
 
             assert!(!off.graphs.buckets());
             assert!(auto.graphs.buckets());
@@ -2668,34 +2666,27 @@ fn production_input_charges_mode_dependent_graph_reserves_and_fails_closed_on_in
 
             // DECODE_GRAPHS=off: Off and Auto resolve zero reserve; On fails closed.
             for mode in [BucketsMode::Off, BucketsMode::Auto] {
-                let disabled = admit_mode(mode, false, 64, default_attn, false).unwrap();
+                let disabled = admit_mode(mode, false, default_attn, false).unwrap();
                 assert!(!disabled.graphs.buckets());
                 assert_eq!(disabled.graphs.reserves().unwrap(), vec![0; gpus]);
                 assert_eq!(disabled.graphs.reserve_policy(0).unwrap().source, "DECODE_GRAPHS=off");
             }
-            let err = admit_mode(BucketsMode::On, false, 64, default_attn, false).err().unwrap();
+            let err = admit_mode(BucketsMode::On, false, default_attn, false).err().unwrap();
             assert!(format!("{err:?}").contains("requires DECODE_GRAPHS=on"), "{err:?}");
 
-            // decode_rows > 64: Auto keeps exact-row reserve; On fails closed.
-            let wide_auto = admit_mode(BucketsMode::Auto, true, 65, default_attn, false).unwrap();
-            assert!(!wide_auto.graphs.buckets());
-            assert_eq!(wide_auto.graphs.reserves().unwrap(), exact_reserves);
-            let err = admit_mode(BucketsMode::On, true, 65, default_attn, false).err().unwrap();
-            assert!(format!("{err:?}").contains("DECODE_ROWS"), "{err:?}");
-
             // Static per-tensor W8A8 dense FFN: Auto keeps exact-row reserve; On fails closed.
-            let w8a8_auto = admit_mode(BucketsMode::Auto, true, 64, default_attn, true).unwrap();
+            let w8a8_auto = admit_mode(BucketsMode::Auto, true, default_attn, true).unwrap();
             assert!(!w8a8_auto.graphs.buckets());
             assert_eq!(w8a8_auto.graphs.reserves().unwrap(), exact_reserves);
-            let err = admit_mode(BucketsMode::On, true, 64, default_attn, true).err().unwrap();
+            let err = admit_mode(BucketsMode::On, true, default_attn, true).err().unwrap();
             assert!(format!("{err:?}").contains("W8A8"), "{err:?}");
 
             // ATTENTION_PLACEMENT=layers (2 GPUs): Auto keeps exact-row reserve; On fails closed.
             if gpus == 2 {
-                let layers_auto = admit_mode(BucketsMode::Auto, true, 64, AttentionPlacement::Layers, false).unwrap();
+                let layers_auto = admit_mode(BucketsMode::Auto, true, AttentionPlacement::Layers, false).unwrap();
                 assert!(!layers_auto.graphs.buckets());
                 assert_eq!(layers_auto.graphs.reserves().unwrap(), exact_reserves);
-                let err = admit_mode(BucketsMode::On, true, 64, AttentionPlacement::Layers, false).err().unwrap();
+                let err = admit_mode(BucketsMode::On, true, AttentionPlacement::Layers, false).err().unwrap();
                 assert!(format!("{err:?}").contains("ATTENTION_PLACEMENT=layers"), "{err:?}");
             }
         }

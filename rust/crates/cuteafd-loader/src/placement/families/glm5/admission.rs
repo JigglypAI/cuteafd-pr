@@ -935,7 +935,6 @@ impl DraftFacts {
 pub struct ProductionInput<'a> {
     pub decode_graphs: bool,
     pub decode_graph_buckets: crate::serving_capacity::decode_graph_buckets::BucketsMode,
-    pub decode_rows: u32,
     pub expert_usage: bool,
     pub cfg: &'a GlmDsaConfig,
     pub layers: usize,
@@ -1114,7 +1113,7 @@ impl<'a> ProductionInput<'a> {
         let TargetFacts { mut weights, hooks, embedding_read, native_load, static_w8a8_mlp } = self.target;
         let bucket_eligibility = crate::placement::graph_reserve::GlmBucketEligibility {
             decode_graphs: self.decode_graphs,
-            decode_rows: self.decode_rows,
+            decode_rows: super::DECODE_ROWS as u32,
             attention: self.attention,
             exlr8_native: native_load.is_some(),
             static_w8a8_mlp,
