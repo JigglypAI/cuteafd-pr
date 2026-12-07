@@ -139,9 +139,11 @@ def fixture_cases(tokens, manifest, cap, *, expected_sha256=None):
     if manifest is None:
         return cases, None
     from PIL import Image, ImageOps
+    if not isinstance(expected_sha256, str) or len(expected_sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected_sha256):
+        raise ValueError("real fixture manifest requires a trusted 64-hex expected sha256")
     raw = manifest.read_bytes()
     manifest_sha = hashlib.sha256(raw).hexdigest()
-    if expected_sha256 is not None and manifest_sha != expected_sha256:
+    if manifest_sha != expected_sha256.lower():
         raise ValueError(f"real fixture manifest sha256 {manifest_sha} != expected {expected_sha256}")
     doc = json.loads(raw)
     schema = doc.get("schema")
@@ -230,8 +232,8 @@ def run(args):
     if len(set(args.tokens)) != len(args.tokens) or any(t > cap for t in args.tokens):
         raise ValueError(f"token fixtures must be unique and at most {cap}")
     if family == MOE_FAMILY and not args.native_only:
-        if args.fixture_manifest is None or set(args.tokens) != {255, 256, 1024}:
-            raise ValueError("MoE G2 gate requires the real fixture manifest and 255/256/1024-token curves")
+        if args.fixture_manifest is None or not args.expected_fixture_manifest_sha256 or set(args.tokens) != {255, 256, 1024}:
+            raise ValueError("MoE G2 gate requires --fixture-manifest, --expected-fixture-manifest-sha256, and 255/256/1024-token curves")
     cases, fixture_sha = fixture_cases(
         args.tokens, args.fixture_manifest, cap,
         expected_sha256=args.expected_fixture_manifest_sha256,
@@ -355,7 +357,7 @@ if __name__ == "__main__":
     for name in ("snapshot","library","output"): p.add_argument("--"+name,type=Path,required=True)
     p.add_argument("--tokens",type=int,nargs="+",choices=(255,256,1024,2048,4096),default=None)
     p.add_argument("--fixture-manifest",type=Path,help="pinned generate-media-fixtures or G6 manifest (required for MoE G2)")
-    p.add_argument("--expected-fixture-manifest-sha256",help="optional expected sha256 digest of --fixture-manifest")
+    p.add_argument("--expected-fixture-manifest-sha256",help="required trusted sha256 digest of --fixture-manifest")
     p.add_argument("--dump-stages",type=Path,help="diagnostic-only native/FP32/BF16 observer arrays")
     p.add_argument("--native-only",action="store_true")
     raise SystemExit(run(p.parse_args()))
