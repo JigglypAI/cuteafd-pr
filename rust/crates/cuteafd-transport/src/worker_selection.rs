@@ -2973,9 +2973,10 @@ mod tests {
         let cancel = AdmissionCancel::default();
         std::thread::scope(|scope| -> Result<()> {
             let (started_tx, started_rx) = mpsc::channel();
-            let connector = scope.spawn(|| {
+            let connector_cancel = &cancel;
+            let connector = scope.spawn(move || {
                 started_tx.send(()).unwrap();
-                connect_interruptibly(peer, Instant::now() + Duration::from_secs(10), &cancel, None)
+                connect_interruptibly(peer, Instant::now() + Duration::from_secs(10), connector_cancel, None)
             });
             started_rx.recv_timeout(Duration::from_secs(2))?;
             std::thread::sleep(Duration::from_millis(100));
