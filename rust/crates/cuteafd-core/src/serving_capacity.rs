@@ -134,9 +134,25 @@ pub struct DeviceMemory {
     pub baseline_free_bytes: u64,
 }
 
+/// CUDA context bytes on an otherwise empty device, by arch. Measured by
+/// `scripts/bench/cuda-context-probe.cu` (2026-10-10): SM120 586,416,128 B
+/// (rc3 MiMo `non_engine` samples agree); GB10 (SM121) by MemAvailable
+/// deltas 189-257 MiB, recorded at the larger sample. The placement table
+/// (`cuteafd-loader` `ARCH_CONTEXTS`) and the MPS client's self base share them.
+pub const SM120_CUDA_CONTEXT_BYTES: u64 = 586_416_128;
+pub const SM121_CUDA_CONTEXT_BYTES: u64 = 257 << 20;
+
+/// The measured context for a compute capability; an unmeasured arch takes
+/// the SM120 class, as `ArchContext::for_device` falls back to the PRO entry.
+pub fn cuda_context_bytes(major: i32, minor: i32) -> u64 {
+    if (major, minor) == (12, 1) { SM121_CUDA_CONTEXT_BYTES } else { SM120_CUDA_CONTEXT_BYTES }
+}
+
 /// A logical per-device ceiling, not an allocation occupying unused VRAM.
 /// Existing usage (including other processes and CUDA runtime/graphs) is
-/// charged against the smaller of the physical device and this ceiling.
+/// charged against the smaller of the physical device and this ceiling;
+/// a CUDA MPS client charges only its own usage (`cuteafd-ffi`
+/// `cuda_memory_info`), since peer clients hold their own caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuMemoryBudget(pub u64);
 

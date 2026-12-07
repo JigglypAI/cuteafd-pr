@@ -613,6 +613,12 @@ pub fn current_bytes(space: Space, device: i32) -> usize {
     state().lock().unwrap_or_else(|e| e.into_inner()).current.get(&(space, device)).copied().unwrap_or(0)
 }
 
+/// Live measured-owner bytes ([`record_unclaimed`]) without cloning the ledger.
+pub fn unclaimed_bytes(space: Space, device: i32) -> usize {
+    state().lock().unwrap_or_else(|e| e.into_inner()).unclaimed.get(&(space, device))
+        .map_or(0, |owners| owners.values().sum())
+}
+
 pub(crate) fn record_free(ptr: usize) {
     if ptr == 0 {
         return;
