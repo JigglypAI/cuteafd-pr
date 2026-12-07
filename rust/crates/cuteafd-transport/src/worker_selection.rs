@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::{BufRead, BufReader, Read, Write}, net::{SocketAddr, TcpStream},
-    path::Path, sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+    path::Path, sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 pub mod push;
 
@@ -30,6 +30,9 @@ const READY_ATTEMPT: Duration = Duration::from_secs(60);
 /// Fresh-connection handshakes after the first. The last attempt waits out the admission
 /// timeout, so a slow (cold) load keeps its whole bound; three connections per rank at most.
 const READY_RETRIES: usize = 2;
+// Cancellation must wake a connector as well as connected readers/writers. A
+// single kernel connect timeout would otherwise outlive the admission owner.
+const CONNECT_PROBE: Duration = Duration::from_millis(200);
 
 fn check_version(actual: u64, expected: u32) -> Result<()> {
     ensure!(actual == u64::from(expected),
@@ -899,7 +902,11 @@ fn read_control_line(stream: &TcpStream, received: Option<&AtomicUsize>) -> Resu
     let mut reader = BufReader::with_capacity(1, counted);
     let mut line = Vec::new();
     let bytes = reader.by_ref().take((CONTROL_LIMIT + 1) as u64).read_until(b'\n', &mut line)?;
-    ensure!(bytes > 0 && bytes <= CONTROL_LIMIT && line.last() == Some(&b'\n'), "invalid worker selection control frame");
+    ensure!(bytes <= CONTROL_LIMIT, "invalid worker selection control frame");
+    if line.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,
+            "invalid worker selection control frame: incomplete reply").into());
+    }
     Ok(line)
 }
 
@@ -1267,6 +1274,59 @@ pub(crate) fn seal_installed_grouping(peer: SocketAddr, current: Option<&Install
     Ok(())
 }
 
+/// One admission owner can cancel all rank/attempt control streams, including
+/// those opened after admission begins. Registration and cancellation serialize
+/// under the same lock, so an attempt cannot escape shutdown.
+#[derive(Clone, Default)]
+pub struct AdmissionCancel(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    streams: Mutex<Vec<TcpStream>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Spark worker admission cancelled")]
+struct AdmissionCancelled;
+
+impl AdmissionCancel {
+    /// Returns true for the first cancellation, preserving the triggering error
+    /// rather than reporting an arbitrary sibling's induced EOF.
+    pub fn cancel(&self) -> bool {
+        if self.0.cancelled.swap(true, Ordering::AcqRel) { return false; }
+        let mut streams = self.0.streams.lock().unwrap_or_else(|poison| poison.into_inner());
+        for stream in streams.drain(..) { let _ = stream.shutdown(std::net::Shutdown::Both); }
+        true
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.0.cancelled.load(Ordering::Acquire) { return Err(AdmissionCancelled.into()); }
+        Ok(())
+    }
+
+    fn register(&self, stream: &TcpStream) -> Result<()> {
+        let mut streams = self.0.streams.lock().map_err(|_| anyhow::anyhow!("admission cancellation lock poisoned"))?;
+        if let Err(error) = self.check() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Err(error);
+        }
+        streams.push(stream.try_clone()?);
+        Ok(())
+    }
+
+    fn run<T>(&self, f: impl FnOnce() -> Result<T>) -> (Result<T>, bool) {
+        struct CancelOnPanic<'a>(&'a AdmissionCancel);
+        impl Drop for CancelOnPanic<'_> {
+            fn drop(&mut self) { if std::thread::panicking() { self.0.cancel(); } }
+        }
+        let _guard = CancelOnPanic(self);
+        let result = f();
+        let primary = result.is_err() && self.cancel();
+        (result, primary)
+    }
+}
+
 /// Sent selections own only control sockets; dropping closes them without leaving
 /// startup threads behind. No peer seal is published until every reply validates.
 pub struct PendingModelAdmission {
@@ -1277,20 +1337,67 @@ pub struct PendingModelAdmission {
     sent: Vec<usize>,
     timeout: Duration,
     attempt: Duration,
+    cancel: AdmissionCancel,
+}
+
+impl Drop for PendingModelAdmission {
+    fn drop(&mut self) { self.cancel.cancel(); }
+}
+
+/// Poll only the bounded kernel connection operation. A refused connection
+/// fails at once; a stalled connect is divided into cancellable steps.
+fn connect_interruptibly(peer: SocketAddr, deadline: Instant, cancel: &AdmissionCancel,
+    rank_cancel: Option<&AdmissionCancel>) -> Result<TcpStream> {
+    loop {
+        cancel.check()?;
+        if let Some(rank_cancel) = rank_cancel { rank_cancel.check()?; }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "worker selection connect timed out").into());
+        }
+        match TcpStream::connect_timeout(&peer, remaining.min(CONNECT_PROBE)) {
+            Ok(stream) => return Ok(stream),
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted)
+                && Instant::now() < deadline => {},
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// One `worker_selection_start` frame; returns the bytes written.
 fn connect_and_start(peer: SocketAddr, rank: usize, selection: &WorkerSelection, timeout: Duration,
-    admission_timeout_ms: u64) -> Result<(TcpStream, usize)> {
-    let mut stream = TcpStream::connect_timeout(&peer, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    let mut frame = serde_json::to_vec(&Start { message: "worker_selection_start".into(), rank,
-        selection: selection.clone(), digest: selection.digest()?, admission_timeout_ms })?;
-    frame.push(b'\n');
-    stream.write_all(&frame)?;
-    stream.flush()?;
-    Ok((stream, frame.len()))
+    admission_timeout_ms: u64, cancel: &AdmissionCancel,
+    rank_cancel: Option<&AdmissionCancel>) -> Result<(TcpStream, usize)> {
+    let deadline = Instant::now().checked_add(timeout).context("invalid coordinator admission timeout")?;
+    let mut stream = connect_interruptibly(peer, deadline, cancel, rank_cancel)?;
+    // Register before touching the socket; cancellation also interrupts Start
+    // writes. Local rank cancellation lets the winning Ready stop a retry
+    // without cancelling the other ranks.
+    let result = (|| -> Result<usize> {
+        cancel.register(&stream)?;
+        if let Some(rank_cancel) = rank_cancel { rank_cancel.register(&stream)?; }
+        stream.set_read_timeout(Some(timeout))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "worker selection start timed out").into());
+        }
+        stream.set_write_timeout(Some(remaining))?;
+        let mut frame = serde_json::to_vec(&Start { message: "worker_selection_start".into(), rank,
+            selection: selection.clone(), digest: selection.digest()?, admission_timeout_ms })?;
+        frame.push(b'\n');
+        stream.write_all(&frame)?;
+        stream.flush()?;
+        // Push weight rendezvous still uses the full write bound after Start.
+        stream.set_write_timeout(Some(timeout))?;
+        Ok(frame.len())
+    })();
+    match result {
+        Ok(bytes) => Ok((stream, bytes)),
+        Err(error) => {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            Err(error)
+        }
+    }
 }
 
 /// Send the solved selection concurrently, without waiting for worker loading.
@@ -1308,17 +1415,23 @@ pub fn start_model_admission(peers: &[SocketAddr], selection: &WorkerSelection,
     for &peer in peers {
         if let Some(previous) = peer_selection_digest(peer)? { ensure!(previous == digest, "worker peer already sealed to another placement"); }
     }
+    let cancel = AdmissionCancel::default();
     let started = std::thread::scope(|scope| -> Result<Vec<(TcpStream, usize)>> {
-        let jobs = peers.iter().enumerate().map(|(rank, &peer)| scope.spawn(move ||
-            connect_and_start(peer, rank, selection, timeout, admission_timeout_ms)
-                .with_context(|| format!("Spark rank {rank} ({peer}): worker selection start failed"))
-        )).collect::<Vec<_>>();
+        let jobs = peers.iter().enumerate().map(|(rank, &peer)| {
+            let cancel = &cancel;
+            scope.spawn(move || cancel.run(|| {
+                connect_and_start(peer, rank, selection, timeout, admission_timeout_ms, cancel, None)
+                    .with_context(|| format!("Spark rank {rank} ({peer}): worker selection start failed"))
+            }))
+        }).collect::<Vec<_>>();
         let mut streams = Vec::new();
         let mut failure = None;
         for job in jobs {
-            match job.join().map_err(|_| anyhow::anyhow!("worker selection thread panicked")).and_then(|result| result) {
+            let (result, primary) = job.join().unwrap_or_else(|_| (
+                Err(anyhow::anyhow!("worker selection thread panicked")), true));
+            match result {
                 Ok(stream) => streams.push(stream),
-                Err(error) => { if failure.is_none() { failure = Some(error); } }
+                Err(error) => if primary || failure.is_none() { failure = Some(error); },
             }
         }
         if let Some(error) = failure { return Err(error); }
@@ -1326,67 +1439,91 @@ pub fn start_model_admission(peers: &[SocketAddr], selection: &WorkerSelection,
     })?;
     let (streams, sent) = started.into_iter().unzip();
     Ok(PendingModelAdmission { peers: peers.to_vec(), selection: selection.clone(), streams, sent,
-        timeout, attempt: READY_ATTEMPT.min(timeout) })
+        timeout, attempt: READY_ATTEMPT.min(timeout), cancel })
 }
 
-/// Await one rank's `Ready`. A reply lost in flight (for example stuck unacknowledged on a lossy
-/// inbound path, which used to block one read for the whole admission timeout) re-handshakes on a
-/// fresh connection after `attempt`; every connection stays open until this returns so a
-/// still-loading worker never writes into a closed socket. A closed or rejecting connection
-/// fails at once, as before.
+/// Await one rank's Ready. Re-handshakes run independently of existing readers
+/// so even a stalled connect cannot delay a healthy earlier reply. Ignore a
+/// transport failure only while another attempt is in flight; a rejection or
+/// malformed peer response remains fatal. The rank's own cancellation/cleanup
+/// never closes sibling ranks' sockets.
 fn await_ready(rank: usize, peer: SocketAddr, first: TcpStream, first_sent: usize, selection: &WorkerSelection,
-    timeout: Duration, attempt: Duration) -> Result<Ready> {
+    timeout: Duration, attempt: Duration, cancel: &AdmissionCancel) -> Result<Ready> {
     let started = Instant::now();
     let deadline = started.checked_add(timeout).context("invalid coordinator admission timeout")?;
     let admission_timeout_ms = u64::try_from(timeout.as_millis())?;
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>>>();
-    let mut sent = first_sent;
-    let mut received: Vec<Arc<AtomicUsize>> = Vec::new();
-    let mut wake: Vec<TcpStream> = Vec::new();
-    let label = |attempts: usize, sent: usize, received: &[Arc<AtomicUsize>]| format!(
-        "Spark rank {rank} ({peer}): attempts {attempts}, sent {sent} B, received {} B, elapsed {:.1} s \
+    let (tx, rx) = mpsc::channel::<(usize, Result<Vec<u8>>)>();
+    let sent = AtomicUsize::new(first_sent);
+    let received: Vec<_> = (0..=READY_RETRIES).map(|_| AtomicUsize::new(0)).collect();
+    let rank_cancel = AdmissionCancel::default();
+    let label = |attempts: usize| format!(
+        "Spark rank {rank} ({peer}): attempts {attempts}, sent {} B, received {} B, elapsed {:.1} s \
          (Ready attempt bound {} ms, admission timeout {} s)",
+        sent.load(Ordering::Relaxed),
         received.iter().map(|bytes| bytes.load(Ordering::Relaxed)).sum::<usize>(),
         started.elapsed().as_secs_f64(), attempt.as_millis(), timeout.as_secs());
     std::thread::scope(|scope| {
-        let spawn = |stream: TcpStream, wake: &mut Vec<TcpStream>, received: &mut Vec<Arc<AtomicUsize>>| -> Result<()> {
-            // Readers outlive the attempt bound; the deadline here is only a backstop past
-            // the coordinator's own, which always fires first.
-            stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(1)))?;
-            wake.push(stream.try_clone()?);
-            let counter = Arc::new(AtomicUsize::new(0));
-            received.push(counter.clone());
+        let spawn = |index: usize, stream: Option<TcpStream>, connect_timeout: Duration| {
             let tx = tx.clone();
-            scope.spawn(move || { let _ = tx.send(read_control_line(&stream, Some(&counter))); });
-            Ok(())
+            let counter = &received[index];
+            let sent = &sent;
+            let rank_cancel = &rank_cancel;
+            scope.spawn(move || {
+                let result = (|| -> Result<Vec<u8>> {
+                    let stream = match stream {
+                        Some(stream) => { rank_cancel.register(&stream)?; stream }
+                        None => {
+                            let (stream, bytes) = connect_and_start(peer, rank, selection, connect_timeout,
+                                admission_timeout_ms, cancel, Some(rank_cancel))?;
+                            sent.fetch_add(bytes, Ordering::Relaxed);
+                            stream
+                        }
+                    };
+                    // Readers outlive the attempt bound; this timeout is a
+                    // backstop. The owning state machine enforces the deadline.
+                    stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(1)))?;
+                    read_control_line(&stream, Some(counter))
+                })();
+                let _ = tx.send((index, result));
+            });
         };
         let result = (|| -> Result<Ready> {
-            spawn(first, &mut wake, &mut received)?;
+            let mut attempts = 1;
+            let mut active_readers = 1;
+            spawn(0, Some(first), Duration::ZERO);
             let mut attempt_end = started + attempt;
             loop {
-                let end = if received.len() > READY_RETRIES { deadline } else { attempt_end.min(deadline) };
+                cancel.check()?;
+                let end = if attempts > READY_RETRIES { deadline } else { attempt_end.min(deadline) };
                 match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                    // A reply arrived: return it (or the worker's rejection) exactly as before, so
-                    // callers that read the rejection reason see it first.
-                    Ok(Ok(line)) => return parse_control(&line),
-                    Ok(Err(error)) => return Err(error.context(label(received.len(), sent, &received))),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("{}: readers gone", label(received.len(), sent, &received)),
+                    // A malformed or rejecting response is not a stale
+                    // transport failure. Validate every acknowledged response.
+                    Ok((_, Ok(line))) => { cancel.check()?; return parse_control(&line); }
+                    Ok((index, Err(error))) => {
+                        active_readers -= 1;
+                        cancel.check()?;
+                        if active_readers == 0 || !error.is::<std::io::Error>() {
+                            return Err(error.context(label(attempts)));
+                        }
+                        tracing::debug!(rank, %peer, attempt = index + 1, %error,
+                            "Spark worker Ready attempt failed; another attempt remains in flight");
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("{}: readers gone", label(attempts)),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 let now = Instant::now();
-                ensure!(now < deadline && received.len() <= READY_RETRIES,
-                    "{}: no worker_selection_ready", label(received.len(), sent, &received));
-                tracing::warn!(rank, %peer, attempts = received.len(), elapsed_ms = started.elapsed().as_millis() as u64,
+                ensure!(now < deadline && attempts <= READY_RETRIES,
+                    "{}: no worker_selection_ready", label(attempts));
+                tracing::warn!(rank, %peer, attempts, elapsed_ms = started.elapsed().as_millis() as u64,
                     "Spark worker Ready not received within the attempt bound; re-handshaking on a fresh connection");
-                let (stream, bytes) = connect_and_start(peer, rank, selection,
-                    attempt.min(deadline.saturating_duration_since(now)), admission_timeout_ms)
-                    .with_context(|| format!("{}: re-handshake failed", label(received.len() + 1, sent, &received)))?;
-                sent += bytes;
-                spawn(stream, &mut wake, &mut received)?;
-                attempt_end = Instant::now() + attempt;
+                spawn(attempts, None, attempt.min(deadline.saturating_duration_since(now)));
+                attempts += 1;
+                active_readers += 1;
+                attempt_end = now + attempt;
             }
         })();
-        for stream in &wake { let _ = stream.shutdown(std::net::Shutdown::Both); }
+        rank_cancel.cancel();
         result
     })
 }
@@ -1394,13 +1531,12 @@ fn await_ready(rank: usize, peer: SocketAddr, first: TcpStream, first_sent: usiz
 impl PendingModelAdmission {
     /// Cancellation handles belong to the admission owner, never a detached
     /// startup thread. Shutting them down wakes every bounded control read.
-    pub fn cancellation_streams(&self) -> Result<Vec<TcpStream>> {
-        self.streams.iter().map(|stream| stream.try_clone().map_err(Into::into)).collect()
-    }
+    pub fn cancellation_handle(&self) -> AdmissionCancel { self.cancel.clone() }
 
     /// Test hook: shrink the per-attempt `Ready` bound (production: `READY_ATTEMPT`).
-    #[cfg(test)]
-    pub(crate) fn with_ready_attempt(mut self, attempt: Duration) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_ready_attempt(mut self, attempt: Duration) -> Self {
+        assert!(!attempt.is_zero());
         self.attempt = attempt.min(self.timeout);
         self
     }
@@ -1412,19 +1548,22 @@ impl PendingModelAdmission {
         prepare: impl FnOnce(&[push::Offer]) -> Result<cuteafd_loader::push_load::PushGroup>) -> Result<()> {
         ensure!(self.selection.push_weights(), "push rendezvous was not admitted");
         let mut streams = self.streams.iter().map(TcpStream::try_clone).collect::<std::io::Result<Vec<_>>>()?;
+        for stream in &coordinator { self.cancel.register(stream)?; }
         streams.extend(coordinator);
         push::coordinate(&mut streams, prepare)
     }
 
     /// Await rank-ordered measurements and seal validated replies before links open.
-    pub fn wait(self) -> Result<Vec<cuteafd_core::ModelAdmissionResponse>> {
-        let Self { peers, selection, streams, sent, timeout, attempt } = self;
+    pub fn wait(mut self) -> Result<Vec<cuteafd_core::ModelAdmissionResponse>> {
+        let peers = &self.peers;
+        let selection = &self.selection;
+        let (timeout, attempt) = (self.timeout, self.attempt);
+        let cancel = &self.cancel;
+        let (streams, sent) = (std::mem::take(&mut self.streams), std::mem::take(&mut self.sent));
         let digest = selection.digest()?;
-        let selection = &selection;
-        let peer_list = &peers;
         let reports = std::thread::scope(|scope| -> Result<Vec<cuteafd_core::ModelAdmissionResponse>> {
-            let jobs = streams.into_iter().zip(sent).enumerate().map(|(rank, (stream, sent))| scope.spawn(move || -> Result<Option<cuteafd_core::ModelAdmissionResponse>> {
-                let ready = await_ready(rank, peer_list[rank], stream, sent, selection, timeout, attempt)?;
+            let jobs = streams.into_iter().zip(sent).enumerate().map(|(rank, (stream, sent))| scope.spawn(move || cancel.run(|| {
+                let ready = await_ready(rank, peers[rank], stream, sent, selection, timeout, attempt, cancel)?;
                 ensure!(ready.message == "worker_selection_ready" && ready.rank == rank && &ready.selection == selection
                     && ready.digest == selection.digest()?, "worker loaded-set acknowledgment mismatch for rank {rank}");
                 if let Some(expected_sessions) = selection.expected_worker_sessions() {
@@ -1439,19 +1578,22 @@ impl PendingModelAdmission {
                 }
                 validate_admission_response(selection, rank, ready.admission.as_ref())?;
                 Ok(ready.admission)
-            })).collect::<Vec<_>>();
+            }))).collect::<Vec<_>>();
             let mut failure = None;
             let mut reports = Vec::new();
             for job in jobs {
-                match job.join().map_err(|_| anyhow::anyhow!("worker selection thread panicked")).and_then(|result| result) {
+                let (result, primary) = job.join().unwrap_or_else(|_| (
+                    Err(anyhow::anyhow!("worker selection thread panicked")), true));
+                match result {
                     Ok(Some(report)) => reports.push(report),
                     Ok(None) => {},
-                    Err(error) => { if failure.is_none() { failure = Some(error); } }
+                    Err(error) => if primary || failure.is_none() { failure = Some(error); },
                 }
             }
             if let Some(error) = failure { return Err(error); }
             Ok(reports)
         })?;
+        cancel.check()?;
         let mut seals = seals().lock().map_err(|_| anyhow::anyhow!("worker selection seals poisoned"))?;
         let candidates = peers.iter().enumerate().map(|(rank, &peer)| (peer, PeerSeal {
             digest: digest.clone(), admission: reports.get(rank).cloned(),
@@ -1463,7 +1605,7 @@ impl PendingModelAdmission {
             }
         }
         for (peer, seal) in candidates { seals.entry(peer).or_insert(seal); }
-        crate::traffic::observe_peers(&peers);
+        crate::traffic::observe_peers(peers);
         Ok(reports)
     }
 }
@@ -1532,7 +1674,20 @@ impl InstalledModelAdmission {
         ensure!(start.message == "worker_selection_start" && start.rank == self.rank
             && &start.selection == self.selection() && start.digest == self.selection().digest()?,
             "worker selection is immutable until restart");
-        self.acknowledge(stream)
+        if let Err(error) = self.acknowledge(stream) {
+            // Another Ready may have won and closed this repeated Start.
+            // Only transport disconnects are benign, never a changed selection.
+            let disconnected = error.chain().any(|cause| {
+                cause.downcast_ref::<std::io::Error>().is_some_and(|io| matches!(io.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset))
+                || cause.downcast_ref::<serde_json::Error>().and_then(|json| json.io_error_kind())
+                    .is_some_and(|kind| matches!(kind,
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset))
+            });
+            if !disconnected { return Err(error); }
+            tracing::debug!(%error, "Spark repeated Ready discarded by coordinator");
+        }
+        Ok(())
     }
 
     pub(crate) fn endpoint_spec(&self, index: Option<u32>) -> Result<Option<cuteafd_core::SparkEndpoint>> {
@@ -2717,6 +2872,118 @@ mod tests {
             assert_eq!(reports, [report.clone()]);
             assert!(elapsed < timeout, "recovered only after {elapsed:?}");
             drop(worker.join().map_err(|_| anyhow::anyhow!("fake worker panicked"))??);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stale_ready_socket_eof_does_not_kill_connected_retry() -> Result<()> {
+        let selection = admission_selection();
+        let report = admission_report(&selection);
+        let owner = TestPeerOwner::bind(1)?;
+        let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<()> {
+                let first = accept_test_connection(listener, Duration::from_secs(3))?;
+                receive_worker_selection(&first, 0, Duration::from_secs(3))?;
+                let mut retry = accept_test_connection(listener, Duration::from_secs(3))?;
+                let received = receive_worker_selection(&retry, 0, Duration::from_secs(3))?;
+                // The original reader observes EOF only after retry Start.
+                first.shutdown(std::net::Shutdown::Both)?;
+                drop(first);
+                std::thread::sleep(Duration::from_millis(80));
+                acknowledge_model_admission(&mut retry, 0, &received, Some(&report))
+            });
+            let result = shrunk(start_model_admission(&[peer], &selection, Duration::from_secs(4))?).wait();
+            worker.join().unwrap()?;
+            assert_eq!(result?, [report.clone()]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn refused_retry_does_not_kill_original_ready_reader() -> Result<()> {
+        let selection = admission_selection();
+        let report = admission_report(&selection);
+        let owner = TestPeerOwner::bind(1)?;
+        let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
+        // A bound but non-listening socket makes retries refuse deterministically,
+        // without depending on a particular network host or unused port.
+        let refused = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+        refused.bind(&"127.0.0.1:0".parse::<SocketAddr>()?.into())?;
+        let retry_peer = refused.local_addr()?.as_socket().context("loopback address")?;
+        let timeout = Duration::from_secs(4);
+        let cancel = AdmissionCancel::default();
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<()> {
+                let mut first = accept_test_connection(listener, Duration::from_secs(3))?;
+                let received = receive_worker_selection(&first, 0, Duration::from_secs(3))?;
+                std::thread::sleep(Duration::from_millis(900));
+                acknowledge_model_admission(&mut first, 0, &received, Some(&report))
+            });
+            let (first, sent) = connect_and_start(peer, 0, &selection, timeout, 4000, &cancel, None)?;
+            let result = await_ready(0, retry_peer, first, sent, &selection, timeout,
+                Duration::from_millis(250), &cancel);
+            worker.join().unwrap()?;
+            assert_eq!(result?.admission, Some(report.clone()));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn original_ready_wins_while_cold_worker_drains_cancelled_repeat() -> Result<()> {
+        let selection = admission_selection();
+        let report = admission_report(&selection);
+        let owner = TestPeerOwner::bind(1)?;
+        let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<()> {
+                let mut first = accept_test_connection(listener, Duration::from_secs(3))?;
+                let received = receive_worker_selection(&first, 0, Duration::from_secs(3))?;
+                let installed = InstalledModelAdmission::new(0, received, Some(report.clone()))?;
+                let mut retry = accept_test_connection(listener, Duration::from_secs(3))?;
+                retry.set_read_timeout(Some(Duration::from_secs(3)))?;
+                let repeat: serde_json::Value = read(&retry)?;
+                installed.acknowledge(&mut first)?;
+                // The coordinator chose S1 and cancelled S2 while the worker's
+                // repeated request was queued. Wait for that real cancellation.
+                assert_eq!(retry.read(&mut [0u8; 1])?, 0);
+                // Make the write failure deterministic (a TCP FIN alone can
+                // permit one write before EPIPE); repeat's immutable Start was
+                // valid and its reply now has no consumer.
+                retry.shutdown(std::net::Shutdown::Write)?;
+                installed.acknowledge_repeat(&mut retry, repeat)
+            });
+            assert_eq!(shrunk(start_model_admission(&[peer], &selection, Duration::from_secs(4))?).wait()?, [report.clone()]);
+            worker.join().unwrap()?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cancellation_interrupts_stalled_connect_probe() -> Result<()> {
+        // Linux listen(0) has one pending slot. Keep it full on a loopback
+        // listener so an additional connect can't finish before cancellation.
+        // No off-host network or transport endpoint dependency.
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+        socket.bind(&"127.0.0.1:0".parse::<SocketAddr>()?.into())?;
+        socket.listen(0)?;
+        let peer = socket.local_addr()?.as_socket().context("loopback address")?;
+        let _queued = TcpStream::connect_timeout(&peer, Duration::from_secs(1))?;
+        let cancel = AdmissionCancel::default();
+        std::thread::scope(|scope| -> Result<()> {
+            let (started_tx, started_rx) = mpsc::channel();
+            let connector = scope.spawn(|| {
+                started_tx.send(()).unwrap();
+                connect_interruptibly(peer, Instant::now() + Duration::from_secs(10), &cancel, None)
+            });
+            started_rx.recv_timeout(Duration::from_secs(2))?;
+            std::thread::sleep(Duration::from_millis(100));
+            let start = Instant::now();
+            cancel.cancel();
+            let error = connector.join().unwrap().expect_err("stalled connector survived cancellation");
+            assert!(error.is::<AdmissionCancelled>(), "{error:#}");
+            assert!(start.elapsed() < Duration::from_secs(1));
             Ok(())
         })
     }

@@ -269,7 +269,7 @@ impl SparkAdmission {
             let layers = self.selection.layers();
             let manifest = self.push_manifest.clone();
             let view = self.view.clone();
-            let cancel = pending.cancellation_streams()?;
+            let cancel = pending.cancellation_handle();
             let (streams, ranks) = match coordinator {
                 Some((streams, ranks)) => (streams, Some(ranks)),
                 None => (Vec::new(), None),
@@ -313,7 +313,7 @@ impl SparkAdmission {
 }
 
 struct PushAdmissionDriver {
-    cancel: Vec<std::net::TcpStream>,
+    cancel: cuteafd_transport::worker_selection::AdmissionCancel,
     thread: Option<std::thread::JoinHandle<Result<Vec<ModelAdmissionResponse>>>>,
 }
 impl PushAdmissionDriver {
@@ -324,7 +324,7 @@ impl PushAdmissionDriver {
 }
 impl Drop for PushAdmissionDriver {
     fn drop(&mut self) {
-        for stream in &self.cancel { let _ = stream.shutdown(std::net::Shutdown::Both); }
+        self.cancel.cancel();
         if let Some(thread) = self.thread.take() { let _ = thread.join(); }
     }
 }
@@ -393,6 +393,89 @@ mod tests {
         let pending = cuteafd_transport::worker_selection::start_model_admission(
             &peers, &plan.selection, timeout)?;
         Ok((PendingSparkAdmission { plan, pending: AdmissionWait::Mount(pending), timeout }, listeners))
+    }
+
+    #[test]
+    fn push_driver_drop_cancels_open_ready_rehandshakes() -> Result<()> {
+        use std::{io::Read, sync::mpsc};
+        let plan = idle_plan()?;
+        let listeners = (0..2).map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let peers = listeners.iter().map(|listener| listener.local_addr())
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let timeout = Duration::from_secs(8);
+        let pending = cuteafd_transport::worker_selection::start_model_admission(&peers, &plan.selection, timeout)?
+            .with_ready_attempt(Duration::from_millis(300));
+        let driver = PushAdmissionDriver { cancel: pending.cancellation_handle(),
+            thread: Some(std::thread::spawn(move || pending.wait())) };
+        std::thread::scope(|scope| -> Result<()> {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let workers: Vec<_> = listeners.into_iter().enumerate().map(|(rank, listener)| {
+                let ready_tx = ready_tx.clone();
+                scope.spawn(move || -> Result<()> {
+                    listener.set_nonblocking(true)?;
+                    let mut held = Vec::new();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    while held.len() < 2 {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                stream.set_nonblocking(false)?;
+                                cuteafd_transport::worker_selection::receive_worker_selection(&stream, rank, timeout)?;
+                                held.push(stream);
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                ensure!(std::time::Instant::now() < deadline, "retry did not arrive");
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    ready_tx.send(())?;
+                    for mut stream in held {
+                        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                        assert_eq!(stream.read(&mut [0u8; 1])?, 0);
+                    }
+                    Ok(())
+                })
+            }).collect();
+            for _ in 0..2 { ready_rx.recv_timeout(Duration::from_secs(3))?; }
+            let start = std::time::Instant::now();
+            drop(driver);
+            assert!(start.elapsed() < Duration::from_secs(1), "driver drop took {:?}", start.elapsed());
+            for worker in workers { worker.join().unwrap()?; }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn rank_rejection_cancels_silent_sibling_immediately() -> Result<()> {
+        use std::{io::Read, sync::mpsc};
+        let plan = idle_plan()?;
+        let listeners = (0..2).map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let peers = listeners.iter().map(|listener| listener.local_addr())
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let timeout = Duration::from_secs(8);
+        let pending = cuteafd_transport::worker_selection::start_model_admission(&peers, &plan.selection, timeout)?;
+        let (mut first, _) = listeners[0].accept()?;
+        cuteafd_transport::worker_selection::receive_worker_selection(&first, 0, timeout)?;
+        let (mut silent, _) = listeners[1].accept()?;
+        cuteafd_transport::worker_selection::receive_worker_selection(&silent, 1, timeout)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = mpsc::channel();
+            let waiter = scope.spawn(move || tx.send(pending.wait()).unwrap());
+            let start = std::time::Instant::now();
+            cuteafd_transport::worker_selection::reject_worker_selection(
+                &mut first, &anyhow::anyhow!("test rank 0 refusal"))?;
+            let error = rx.recv_timeout(Duration::from_secs(1))?.expect_err("a rejected admission succeeded");
+            assert!(error.is::<cuteafd_transport::worker_selection::WorkerSelectionRejected>(), "{error:#}");
+            assert!(format!("{error:#}").contains("test rank 0 refusal"));
+            silent.set_read_timeout(Some(Duration::from_millis(200)))?;
+            assert_eq!(silent.read(&mut [0u8; 1])?, 0);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            waiter.join().unwrap();
+            Ok(())
+        })
     }
 
     #[test]
