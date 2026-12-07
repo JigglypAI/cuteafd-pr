@@ -36,6 +36,10 @@ impl<'a> V41Link<'a> {
     pub(crate) fn link(&mut self) -> &mut crate::shared::spark_intake::SparkLink<'a> { &mut self.link }
     pub(crate) fn capacity(&self) -> u32 { self.link.capacity() }
     pub(crate) fn world_size(&self) -> usize { self.link.world_size() }
+    /// The link's exchange releases its device waits
+    /// (a cancelled prefill unit chain, before its drain); the call's failure
+    /// then resets the link ([`Self::reset_connections`]).
+    pub(crate) fn release_waits(&mut self) { self.link.release_waits() }
     pub(crate) fn reset_connections(&mut self) -> Result<()> { self.link.reset_connections() }
     /// Opens reply planes at capacity without naming or executing an expert layer.
     pub(crate) fn bootstrap(&mut self, nvfp4: bool) -> Result<()> {

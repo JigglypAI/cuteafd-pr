@@ -142,10 +142,14 @@ impl Drop for UnitHooks<'_, '_, '_, '_> {
     fn drop(&mut self) {
         // Device-ordered units leave queued work (and cross-slot waits) on
         // every slot's chain: drain them all before any storage is released.
+        // A chain that did not complete may wait on a Spark wave that is not
+        // coming: the prefill link releases its waits first
+        // (`drain_unit_chains`; host-only, no device scope).
+        let prefill = self.prefill.get_mut();
+        crate::shared::decode_graph::fatal_drain(crate::shared::spark_waves::drain_unit_chains(self.complete,
+            || prefill.release_waits(), self.slots.iter().filter(|slot| slot.pass.chain.is_some())
+                .map(|slot| slot.pass.drain_chain())), "cancelled prefill unit chain");
         for slot in &mut self.slots {
-            if slot.pass.chain.is_some() {
-                crate::shared::decode_graph::fatal_drain(slot.pass.drain_chain(), "cancelled prefill unit chain");
-            }
             // A completed prompt drained every unit's ring at its commit; a
             // failed or cancelled unit's captures are dropped, so the window
             // reset below finds every router at rest.

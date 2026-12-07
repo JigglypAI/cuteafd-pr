@@ -164,15 +164,20 @@ struct UnitHooks<'s, 'r, 'w, 'a> {
     /// The next call's leading chunks (#762 window cycles): the last units of
     /// this call prefetch their Engram rows, so the next call's units start warm.
     ahead: &'s [&'s [u32]],
+    /// Every unit ran and every slot's chain drained.
+    complete: bool,
 }
 impl Drop for UnitHooks<'_, '_, '_, '_> {
     fn drop(&mut self) {
         // Device-ordered units leave queued work on every slot's chain (and
         // cross-slot waits on publication events): drain them all before any
-        // batch, cache slot or event is released.
-        for slot in &self.slots {
-            crate::shared::decode_graph::fatal_drain(slot.pass.drain_chain(), "cancelled prefill unit chain");
-        }
+        // batch, cache slot or event is released. A chain that did not
+        // complete may wait on a Spark wave that is not coming: the prefill
+        // link releases its waits first (`drain_unit_chains`).
+        let prefill = &mut *self.prefill;
+        crate::shared::decode_graph::fatal_drain(crate::shared::spark_waves::drain_unit_chains(self.complete,
+            || prefill.release_waits(), self.slots.iter().map(|slot| slot.pass.drain_chain())),
+            "cancelled prefill unit chain");
         for slot in &mut self.slots {
             if let Some(mut batch) = slot.batch.take() {
                 // Pending commits and producer proposals of the failed unit
@@ -565,13 +570,14 @@ impl<'w, 'a> TargetPass<'w, 'a> {
                 Ok(UnitSlot { published: PublishedLayers::new(pass.library()?)?, pass, transport,
                     batch: None, prepared: None, started: Instant::now() })
             }).collect::<Result<Vec<_>>>()?,
-            requests: RefCell::new(requests), lease, packed, chunks, suffix, ahead, before_unit,
+            requests: RefCell::new(requests), lease, packed, chunks, suffix, ahead, before_unit, complete: false,
         };
         run_prefill_units_async(&mut hooks, &units, waves).await?;
         // Every unit's chained work completes before the decoder replay (or a
         // caller) reads what the units published.
         for slot in &hooks.slots { slot.pass.drain_chain()?; }
         crate::shared::spark_waves::healthy()?;
+        hooks.complete = true;
         // Non-unit work (replay, continuation, scoring) runs at rows from 0.
         for slot in &mut hooks.slots { slot.pass.select_window(RowWindow::NONE)?; }
         Ok(())
@@ -582,6 +588,30 @@ impl<'w, 'a> TargetPass<'w, 'a> {
 mod tests {
     use super::*;
     use crate::shared::prefill_pipeline::{prefill_schedule, Step};
+
+    /// Both V4.1 unit-chain drops (one RTX and
+    /// distributed) release the prefill link's Spark waits through
+    /// `spark_waves::drain_unit_chains` BEFORE their only chain drain, and a
+    /// call marks itself complete only after its own drains and the health
+    /// check. The ordering itself runs against the real exchange worker in
+    /// `spark_waves_tests::a_cancelled_unit_chain_releases_its_spark_waits_before_draining`
+    /// (the device wait needs a GPU; the worker and its counters do not).
+    #[test]
+    fn unit_chain_drops_release_spark_waits_before_draining() {
+        for (name, source) in [("one RTX", include_str!("encoder_units.rs")),
+            ("distributed", include_str!("distributed/encoder_units.rs"))] {
+            let source = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
+            let drop = source.split("impl Drop for UnitHooks").nth(1).unwrap().split("\n    }\n}").next().unwrap();
+            let release = drop.find("drain_unit_chains(self.complete,")
+                .unwrap_or_else(|| panic!("{name}: the drop drains through drain_unit_chains"));
+            assert!(drop[release..].contains("prefill.release_waits()"), "{name}: the helper is given the link's release");
+            assert_eq!(drop.matches("drain_chain()").count(), 1, "{name}: the only drain is the helper's");
+            assert!(drop.find("drain_chain()").unwrap() > release, "{name}");
+            let inner = source.split("async unsafe fn execute_encoder_units_inner").nth(1).unwrap();
+            let complete = inner.find("hooks.complete = true;").unwrap_or_else(|| panic!("{name}: completion is marked"));
+            assert!(complete > inner.find("healthy()?;").unwrap(), "{name}: complete only after the drains and health check");
+        }
+    }
 
     #[test]
     fn packed_encoder_one_wave_keeps_member_causality_and_engram_hashes() -> Result<()> {
