@@ -198,6 +198,22 @@ mod selection_tests {
     }
 
     #[test]
+    fn parse_status_vm_rss_and_preweight_deltas_roundtrip() -> Result<()> {
+        let status = "Name:\tcuteafd\nVmPeak:\t  500000 kB\nVmRSS:\t  123456 kB\nRssAnon:\t   65536 kB\n";
+        assert_eq!(super::parse_status_vm_rss_bytes(status), Some(123456 * 1024));
+        assert_eq!(super::parse_status_vm_rss_bytes("Name:\tcuteafd\n"), None);
+        assert_eq!(super::parse_status_vm_rss_bytes("VmRSS:\t123456 MB\n"), None);
+        let snap = cuteafd_ffi::memory_ledger::snapshot();
+        let deltas = super::PreweightBaselineDeltas::between(&snap, &snap, 0, Some(100 << 20), Some(101 << 20))?;
+        assert_eq!(deltas, super::PreweightBaselineDeltas {
+            device_bytes: 0,
+            pinned_bytes: 0,
+            rss_bytes: Some(1 << 20),
+        });
+        Ok(())
+    }
+
+    #[test]
     fn carveout_rounded_arena_reconciles_exact_workspace_and_releases_unconsumed_lease() -> Result<()> {
         const CHILD: &str = "CUTEAFD_CARVEOUT_WORKSPACE_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -274,7 +290,7 @@ mod selection_tests {
         let _ws_dev = Allocation::new(device, workspace_dev, Tag::workspace("experts/workspace/decode"))?;
         let _ws_pin = HostAllocation::new(&library, workspace_pin, Tag::staging("experts/workspace/routes"))?;
         let runtime = super::measured_worker_runtime(&library, &baseline, arena.allocation().buffer.bytes as u64,
-            &census, &config, Some((100 << 30, 120 << 30)), 0)?;
+            &census, &config, Some((100 << 30, 120 << 30)), 0, None)?;
         assert_eq!(runtime.workspace_bytes, workspace_dev as u64,
             "carveout 2 MiB rounding pad must never leak into runtime.workspace_bytes");
         assert_eq!(runtime.pinned_workspace_bytes, workspace_pin as u64);
@@ -297,7 +313,7 @@ mod selection_tests {
         };
         let _ws_dev = Allocation::new(device, workspace_dev, Tag::workspace("experts/workspace/decode"))?;
         let runtime = super::measured_worker_runtime(&library, &baseline, arena.allocation().buffer.bytes as u64,
-            &census, &config, Some((100 << 30, 120 << 30)), 0)?;
+            &census, &config, Some((100 << 30, 120 << 30)), 0, None)?;
         assert_eq!(runtime.workspace_bytes, workspace_dev as u64);
         let recon = runtime.detail.memory_reconciliation.as_ref().context("memory_reconciliation missing")?;
         assert_eq!(recon["carveout_bytes"].as_u64(), Some(slice as u64));
@@ -379,10 +395,65 @@ fn worker_reconciliation_provenance(config: &NativeExpertServiceConfig) -> serde
         "toolchain": env!("CUTEAFD_BUILD_TOOLCHAIN")})
 }
 
+/// Same-process worker memory deltas across `[preweight_sample, pre_expert_baseline]`.
+///
+/// Proves whether any `MemAvailable` shift during coordinator weight push came from
+/// this worker (device/carveout ledger, pinned ledger, or same-PID `VmRSS`) versus
+/// an external host process sharing GB10 unified memory (e.g., `sparknestd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreweightBaselineDeltas {
+    device_bytes: i64,
+    pinned_bytes: i64,
+    rss_bytes: Option<i64>,
+}
+
+impl PreweightBaselineDeltas {
+    fn between(
+        before: &cuteafd_ffi::memory_ledger::Snapshot,
+        after: &cuteafd_ffi::memory_ledger::Snapshot,
+        device: i32,
+        before_rss: Option<u64>,
+        after_rss: Option<u64>,
+    ) -> Result<Self> {
+        use cuteafd_ffi::memory_ledger::Space;
+        let device_delta = i64::try_from(device_bytes(after, device))?
+            .checked_sub(i64::try_from(device_bytes(before, device))?)
+            .context("preweight-to-baseline device ledger delta overflow")?;
+        let pinned_delta = i64::try_from(after.total(Space::Pinned, -1))?
+            .checked_sub(i64::try_from(before.total(Space::Pinned, -1))?)
+            .context("preweight-to-baseline pinned ledger delta overflow")?;
+        let rss_delta = match (before_rss, after_rss) {
+            (Some(b), Some(a)) => Some(
+                i64::try_from(a)?
+                    .checked_sub(i64::try_from(b)?)
+                    .context("preweight-to-baseline process RSS delta overflow")?,
+            ),
+            _ => None,
+        };
+        Ok(Self {
+            device_bytes: device_delta,
+            pinned_bytes: pinned_delta,
+            rss_bytes: rss_delta,
+        })
+    }
+}
+
+fn current_process_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_status_vm_rss_bytes(&status)
+}
+
+fn parse_status_vm_rss_bytes(status: &str) -> Option<u64> {
+    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let mut tokens = line.split_whitespace();
+    let kib: u64 = tokens.next()?.parse().ok()?;
+    (tokens.next() == Some("kB") && tokens.next().is_none()).then(|| kib.checked_mul(1024))?
+}
+
 fn measured_worker_runtime(library: &NativeLibrary,
     baseline: &cuteafd_ffi::memory_ledger::Snapshot, resident: u64, census: &super::census::Census,
     config: &NativeExpertServiceConfig, baseline_allocatable: Option<(usize, usize)>,
-    worker_session_id: u64)
+    worker_session_id: u64, preweight_deltas: Option<PreweightBaselineDeltas>)
     -> Result<cuteafd_core::SparkRuntimeInventory> {
     use cuteafd_ffi::memory_ledger::{self, Space};
     let device = library.cuda_get_device()?;
@@ -412,6 +483,9 @@ fn measured_worker_runtime(library: &NativeLibrary,
         "carveout_bytes": carveout_bytes, "carveout_pad_bytes": carveout_pad,
         "baseline_allocatable_free_bytes": baseline_allocatable.map(|(free, _)| free),
         "baseline_allocatable_total_bytes": baseline_allocatable.map(|(_, total)| total),
+        "preweight_to_baseline_device_delta_bytes": preweight_deltas.map(|d| d.device_bytes),
+        "preweight_to_baseline_pinned_delta_bytes": preweight_deltas.map(|d| d.pinned_bytes),
+        "preweight_to_baseline_rss_delta_bytes": preweight_deltas.and_then(|d| d.rss_bytes),
         "baseline_phase": "post-media before expert modules and weights; same boundary as retained-owner ledger",
         "baseline_unavailable_reason": baseline_allocatable.is_none().then_some("pre-weight allocatable sample unavailable"),
         "sample_phase": "retained owners before endpoint rings",
@@ -513,6 +587,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         library.release_sync_h2d_staging()?;
     }
     census.sample("after_media_owners_before_expert_bootstrap", None)?;
+    let mut preweight_ledger = cuteafd_ffi::memory_ledger::snapshot();
+    let mut preweight_rss_bytes = current_process_rss_bytes();
     config.device_budget = config.device_budget.checked_sub(usize::try_from(reserved)?)
         .context("media reservation exceeds Spark budget")?;
     // Media may be admitted first, but expert allocation waits for the one
@@ -543,6 +619,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     Some(|| {
                         let (free, total) = library.cuda_allocatable_memory_info()
                             .context("query Spark allocatable pre-weight memory")?;
+                        preweight_ledger = cuteafd_ffi::memory_ledger::snapshot();
+                        preweight_rss_bytes = current_process_rss_bytes();
                         let (phase, pre_media_free_bytes, media_reserved_bytes) = if media_loaded {
                             ensure!(
                                 total == pre_media_allocatable.1,
@@ -617,8 +695,16 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 let report = {
                     library.release_sync_h2d_staging()?;
                     let baseline = cuteafd_ffi::memory_ledger::snapshot();
+                    let baseline_rss_bytes = current_process_rss_bytes();
+                    let preweight_deltas = PreweightBaselineDeltas::between(
+                        &preweight_ledger,
+                        &baseline,
+                        worker_device_id,
+                        preweight_rss_bytes,
+                        baseline_rss_bytes,
+                    )?;
                     Some(cuteafd_core::ModelAdmissionResponse { rank: u32::try_from(config.rank)?,
-                        resident_bytes: 0, slices: vec![], runtime: measured_worker_runtime(&library, &baseline, 0, &census, &config, None, worker_session_id)?,
+                        resident_bytes: 0, slices: vec![], runtime: measured_worker_runtime(&library, &baseline, 0, &census, &config, None, worker_session_id, Some(preweight_deltas))?,
                         mapped_ring_bytes: 0, host_exchange_bytes: 0, row_indices_bytes: 0 })
                 };
                 cuteafd_transport::worker_selection::InstalledModelAdmission::new(config.rank, selection, report)?
@@ -647,6 +733,14 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     // Existing media owners belong to the baseline, not expert residency/workspace.
     let baseline = cuteafd_ffi::memory_ledger::snapshot();
     let baseline_allocatable = library.cuda_allocatable_memory_info().ok();
+    let baseline_rss_bytes = current_process_rss_bytes();
+    let preweight_deltas = PreweightBaselineDeltas::between(
+        &preweight_ledger,
+        &baseline,
+        worker_device_id,
+        preweight_rss_bytes,
+        baseline_rss_bytes,
+    )?;
     census.sample("before_expert_modules", Some(&library))?;
     // Experts with a per-expert output norm reply per-expert partials through the
     // shared epilogue programs, which the image's PROGRAMS.json carries. The same
@@ -799,7 +893,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 let model = selection.model().context("worker selection requires typed model admission")?;
                 weights.validate_ingress(&library, model)?;
                 let (resident_bytes, slices) = weights.loaded_residency(&library, config.compiled_capacity()?)?;
-                let mut runtime = measured_worker_runtime(&library, &baseline, resident_bytes, &census, &config, baseline_allocatable, worker_session_id)?;
+                let mut runtime = measured_worker_runtime(&library, &baseline, resident_bytes, &census, &config, baseline_allocatable, worker_session_id, Some(preweight_deltas))?;
                 runtime.detail.load_transient = weights.load_inventory();
                 runtime.detail.allocations.extend(weights.retained_host_inventory()?);
                 tracing::info!(target: "cuteafd::spark_memory", rank = config.rank,
