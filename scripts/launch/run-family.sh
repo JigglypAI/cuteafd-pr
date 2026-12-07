@@ -1736,11 +1736,15 @@ if [[ -n "$exlr8_manifest" ]]; then
   exlr8_gpu_count="$(get RTX_GPUS 1)"
   [[ ( "$exlr8_gpu_count" == 1 || "$exlr8_gpu_count" == 2 ) &&
      "$ranks" -ge 0 && "$ranks" -le 8 ]] || release_die "EXLR8 requires 1..2 RTX GPUs and 0..8 Spark ranks"
-  [[ "$(get SPECULATOR dflash2)" == off || "$(get SPECULATOR dflash2)" == dflash2 ]] || release_die "EXLR8 supports SPECULATOR=off or dflash2"
-  if [[ "$family" != glm5_flash ]]; then
-    [[ "$attention_placement" == auto || "$attention_placement" == heads ||
-       ( "$exlr8_gpu_count" == 2 && ( "$attention_placement" == context || "$attention_placement" == layers ) ) ]] ||
-      release_die "GLM EXLR8 requires heads or two-GPU context/layers attention"
+  if [[ "$family" == kimi_k3 ]]; then
+    [[ -z "$exlr8_prefill_activations" ]] || release_die "EXLR8_PREFILL_ACTIVATIONS is not supported for Kimi EXLR8"
+  else
+    [[ "$(get SPECULATOR dflash2)" == off || "$(get SPECULATOR dflash2)" == dflash2 ]] || release_die "EXLR8 supports SPECULATOR=off or dflash2"
+    if [[ "$family" != glm5_flash ]]; then
+      [[ "$attention_placement" == auto || "$attention_placement" == heads ||
+         ( "$exlr8_gpu_count" == 2 && ( "$attention_placement" == context || "$attention_placement" == layers ) ) ]] ||
+        release_die "GLM EXLR8 requires heads or two-GPU context/layers attention"
+    fi
   fi
   exlr8_plan_args=(--exlr8-manifest "$exlr8_manifest")
   spark_worker_args+=" --exlr8-manifest $exlr8_manifest"
@@ -1911,7 +1915,7 @@ if [[ "$family" == kimi_k3 ]]; then
   kimi_defaults="$(docker run --rm --network none -e "HF_HOME=$container_hf_home" \
     "${generic_worker_mounts[@]}" "${wip_mount_args[@]}" "$coordinator_image" cuteafd plan "$snapshot" \
     --checkpoint-model-id "$model" --rtx "$kimi_rtx" --core-view "$core_view" --attention-placement "$attention_placement" \
-    --mla-kv-cache "$kv_cache" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}" --resolve-settings-only)" \
+    "${exlr8_plan_args[@]}" --mla-kv-cache "$kv_cache" --draft-kv-cache "$kimi_draft_kv" --speculator "${kimi_requested_speculator:-auto}" --resolve-settings-only)" \
     || release_die "Kimi launch settings refused by the plan above; nothing was stopped"
   speculator="$(jq -er '.speculator' <<<"$kimi_defaults")"
   if [[ "$speculator" == dspark ]]; then default_drafter="$(jq -er '.default_drafter' <<<"$kimi_defaults")"; fi

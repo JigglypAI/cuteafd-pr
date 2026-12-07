@@ -8,10 +8,16 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     ops::Range,
     path::{Path, PathBuf},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pmul1xSourceLayout {
+    McHybrid,
+    NativeExlr8V4,
+}
 
 pub const UNIT_BYTES: usize =
     HIDDEN * Pmul1xSlice::UNIT_COLUMNS / 256 * Pmul1xWidth::K1p5.tile_bytes();
@@ -26,6 +32,8 @@ const PREFIX: &str = "language_model.model.layers.";
 const PROJECTIONS: [&str; 3] = ["gate", "up", "down"];
 const CODEBOOK: &str = "pmul1x-f16 V2 L20 0x13755EC1 0xF8D9B559, fp16";
 const SHARDING: &str = "unit u of expert e at TP=N goes to rank (24*e + u + L) mod N";
+const SHARDING_V4: &str = "unit u of expert e at TP=N goes to rank (24*e + u + L) mod N; shared expert follows routed experts";
+const SIGN_SEED_V4: &str = "layer: 1234 + layer (3584 input signs, then 3584 output signs); intermediate: 100003 * layer + 1009 * expert + {gate 1, up 2, down 3}; shared expert = 896";
 const ROTATION: &str = "had 128 both sides; gate/up input and down output: layer signs x 128-block scales; intermediate side: expert signs x channel scales; global scale per (projection, width) by gss";
 const CHECKSUM: &str = "xxhash64 seed 0 per (expert, projection, unit) over the unit's B trellis bytes || its 128 channel F16 values (gate/up svh, down suh) || the projection's H/128 F16 block scales (gate/up su_block, down sv_block)";
 
@@ -35,6 +43,14 @@ fn namespace(layer: usize) -> String {
 
 fn filename(layer: usize, role: &str) -> String {
     format!("pmul1x-k1p5-layer-{layer:03}-{role}.safetensors")
+}
+
+fn v4_filename(layer: usize, role: &str) -> String {
+    format!("exlr8-layer-{layer:03}.{role}.safetensors")
+}
+
+fn v4_relpath(layer: usize, role: &str) -> String {
+    format!("experts/{}", v4_filename(layer, role))
 }
 
 #[derive(Deserialize)]
@@ -88,7 +104,7 @@ impl Shard {
         })
     }
 
-    fn validate_role(&self, layer: usize, role: &str) -> Result<()> {
+    fn validate_role(&self, layer: usize, role: &str, layout: Pmul1xSourceLayout, k_width: &str) -> Result<()> {
         let metadata = &self.header.metadata;
         let number = layer.to_string();
         let ns = namespace(layer);
@@ -106,7 +122,6 @@ impl Shard {
             ("contents", role),
             ("codebook", CODEBOOK),
             ("layer", number.as_str()),
-            ("tensor_namespace", ns.as_str()),
             ("tensor_prefix", PREFIX),
             ("n_routed_experts", "896"),
             ("routed_experts", "896"),
@@ -123,44 +138,105 @@ impl Shard {
         ] {
             require(key, value)?;
         }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Names {
-            gate: String,
-            up: String,
-            down: String,
-        }
-        let names: Names = serde_json::from_str(
-            metadata
-                .get("expert_names")
-                .context("missing expert_names")?,
-        )?;
-        ensure!(
-            names.gate == "block_sparse_moe.experts.{e}.w1"
-                && names.up == "block_sparse_moe.experts.{e}.w3"
-                && names.down == "block_sparse_moe.experts.{e}.w2",
-            "invalid PMUL1x routed projection map"
-        );
-        ensure!(
-            !metadata.contains_key("shared_widths"),
-            "unexpected shared PMUL1x weights"
-        );
-        if role == "index" {
-            require("widths", "1.5")?;
-            require("experts", "0-895")?;
-            require("trellis_files", &filename(layer, "trellis"))?;
-            require("sharding", SHARDING)?;
-            require("checksum", CHECKSUM)?;
-        } else {
-            require("k", "1.5")?;
-            require("index_file", &filename(layer, "index"))?;
+        match layout {
+            Pmul1xSourceLayout::McHybrid => {
+                require("tensor_namespace", ns.as_str())?;
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Names {
+                    gate: String,
+                    up: String,
+                    down: String,
+                }
+                let names: Names = serde_json::from_str(
+                    metadata
+                        .get("expert_names")
+                        .context("missing expert_names")?,
+                )?;
+                ensure!(
+                    names.gate == "block_sparse_moe.experts.{e}.w1"
+                        && names.up == "block_sparse_moe.experts.{e}.w3"
+                        && names.down == "block_sparse_moe.experts.{e}.w2",
+                    "invalid PMUL1x routed projection map"
+                );
+                ensure!(
+                    !metadata.contains_key("shared_widths"),
+                    "unexpected shared PMUL1x weights"
+                );
+                if role == "index" {
+                    require("widths", "1.5")?;
+                    require("experts", "0-895")?;
+                    require("trellis_files", &filename(layer, "trellis"))?;
+                    require("sharding", SHARDING)?;
+                    require("checksum", CHECKSUM)?;
+                } else {
+                    require("k", k_width)?;
+                    require("index_file", &filename(layer, "index"))?;
+                }
+            }
+            Pmul1xSourceLayout::NativeExlr8V4 => {
+                ensure!(
+                    !metadata.contains_key("tensor_namespace"),
+                    "native EXLR8 v4 layer {layer} must use bare tensor names"
+                );
+                require("sign_seed", SIGN_SEED_V4)?;
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct V4Names {
+                    gate: String,
+                    up: String,
+                    down: String,
+                    #[serde(rename = "shared.gate")]
+                    shared_gate: String,
+                    #[serde(rename = "shared.up")]
+                    shared_up: String,
+                    #[serde(rename = "shared.down")]
+                    shared_down: String,
+                }
+                let names: V4Names = serde_json::from_str(
+                    metadata
+                        .get("expert_names")
+                        .context("missing expert_names")?,
+                )?;
+                ensure!(
+                    names.gate == "block_sparse_moe.experts.{e}.w1"
+                        && names.up == "block_sparse_moe.experts.{e}.w3"
+                        && names.down == "block_sparse_moe.experts.{e}.w2"
+                        && names.shared_gate == "block_sparse_moe.shared_experts.gate_proj"
+                        && names.shared_up == "block_sparse_moe.shared_experts.up_proj"
+                        && names.shared_down == "block_sparse_moe.shared_experts.down_proj",
+                    "invalid native EXLR8 v4 projection map"
+                );
+                if role == "index" {
+                    require("widths", "1.5")?;
+                    require("shared_widths", "2")?;
+                    require("experts", "0-895")?;
+                    require(
+                        "trellis_files",
+                        &format!("{},{}", v4_filename(layer, "k1p5"), v4_filename(layer, "k2")),
+                    )?;
+                    require("sharding", SHARDING_V4)?;
+                    require("checksum", CHECKSUM)?;
+                } else {
+                    require("k", k_width)?;
+                    require("index_file", &v4_filename(layer, "index"))?;
+                }
+            }
         }
         Ok(())
     }
 
+    #[cfg(test)]
     fn validate_trellis(&self, layer: usize) -> Result<()> {
-        let ns = namespace(layer);
-        self.validate_role(layer, "trellis")?;
+        self.validate_trellis_with_layout(layer, Pmul1xSourceLayout::McHybrid)
+    }
+
+    fn validate_trellis_with_layout(&self, layer: usize, layout: Pmul1xSourceLayout) -> Result<()> {
+        let prefix = match layout {
+            Pmul1xSourceLayout::McHybrid => namespace(layer),
+            Pmul1xSourceLayout::NativeExlr8V4 => String::new(),
+        };
+        self.validate_role(layer, "trellis", layout, "1.5")?;
         ensure!(
             self.header.tensors.len() == 3
                 && self.data_start == START
@@ -169,7 +245,7 @@ impl Shard {
         );
         for (p, name) in PROJECTIONS.iter().enumerate() {
             let range = self.tensor(
-                &format!("{ns}{}", trellis_name(name)),
+                &format!("{prefix}{}", trellis_name(name)),
                 "U8",
                 &[PROJECTION_BYTES],
                 1,
@@ -183,22 +259,85 @@ impl Shard {
         Ok(())
     }
 
-    fn index_ranges(&self, layer: usize) -> Result<BTreeMap<&'static str, Range<usize>>> {
-        let ns = namespace(layer);
-        self.validate_role(layer, "index")?;
+    fn validate_shared_k2(&self, layer: usize) -> Result<()> {
+        self.validate_role(layer, "trellis", Pmul1xSourceLayout::NativeExlr8V4, "2")?;
+        let proj_bytes = super::v4::SHARED_PROJECTION_BYTES;
         ensure!(
-            self.header.tensors.len() == INDEX_SPECS.len(),
-            "invalid PMUL1x index tensor census"
+            self.header.tensors.len() == 3
+                && self.data_start == START
+                && self.payload_len == proj_bytes * 3,
+            "invalid native EXLR8 v4 shared K2 trellis extent"
         );
-        let mut offsets = BTreeMap::new();
-        for &(name, dtype, shape, bytes) in INDEX_SPECS {
-            let range = self.tensor(&format!("{ns}{name}"), dtype, shape, bytes)?;
-            offsets.insert(
-                name,
-                usize::try_from(range.start)?..usize::try_from(range.end)?,
+        for (p, name) in PROJECTIONS.iter().enumerate() {
+            let range = self.tensor(
+                &format!("shared.{}", trellis_name(name)),
+                "U8",
+                &[proj_bytes],
+                1,
+            )?;
+            ensure!(
+                range.start == p as u64 * proj_bytes,
+                "invalid native EXLR8 v4 shared K2 projection order"
             );
         }
-        let mut ranges: Vec<_> = offsets.values().collect();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn index_ranges(&self, layer: usize) -> Result<BTreeMap<&'static str, Range<usize>>> {
+        self.index_ranges_with_layout(layer, Pmul1xSourceLayout::McHybrid)
+    }
+
+    fn index_ranges_with_layout(&self, layer: usize, layout: Pmul1xSourceLayout) -> Result<BTreeMap<&'static str, Range<usize>>> {
+        let prefix = match layout {
+            Pmul1xSourceLayout::McHybrid => namespace(layer),
+            Pmul1xSourceLayout::NativeExlr8V4 => String::new(),
+        };
+        self.validate_role(layer, "index", layout, "1.5")?;
+        let mut offsets = BTreeMap::new();
+        let mut ranges = Vec::new();
+        for &(name, dtype, shape, bytes) in INDEX_SPECS {
+            let range = self.tensor(&format!("{prefix}{name}"), dtype, shape, bytes)?;
+            let r = usize::try_from(range.start)?..usize::try_from(range.end)?;
+            ranges.push(r.clone());
+            offsets.insert(name, r);
+        }
+        match layout {
+            Pmul1xSourceLayout::McHybrid => {
+                ensure!(
+                    self.header.tensors.len() == INDEX_SPECS.len(),
+                    "invalid PMUL1x index tensor census"
+                );
+            }
+            Pmul1xSourceLayout::NativeExlr8V4 => {
+                for &(name, dtype, shape, bytes) in SHARED_INDEX_SPECS {
+                    let range = self.tensor(name, dtype, shape, bytes)?;
+                    let r = usize::try_from(range.start)?..usize::try_from(range.end)?;
+                    ranges.push(r.clone());
+                    offsets.insert(name, r);
+                }
+                let mut expected_count = INDEX_SPECS.len() + SHARED_INDEX_SPECS.len();
+                for (name, tensor) in &self.header.tensors {
+                    if name.starts_with("__pad.") {
+                        ensure!(
+                            tensor.dtype == "U8" && tensor.shape.len() == 1,
+                            "invalid EXLR8 v4 index padding tensor {name}"
+                        );
+                        let [start, end] = tensor.data_offsets;
+                        ensure!(
+                            start.checked_add(tensor.shape[0]) == Some(end) && end <= self.payload_len,
+                            "invalid EXLR8 v4 index padding extent {name}"
+                        );
+                        ranges.push(usize::try_from(start)?..usize::try_from(end)?);
+                        expected_count += 1;
+                    }
+                }
+                ensure!(
+                    self.header.tensors.len() == expected_count,
+                    "unexpected tensor in native EXLR8 v4 layer {layer} index"
+                );
+            }
+        }
         ranges.sort_unstable_by_key(|r| r.start);
         let mut end = 0;
         for range in ranges {
@@ -252,6 +391,19 @@ const INDEX_SPECS: &[IndexSpec] = &[
     ("k1p5.down.suh", "F16", &[896, 3072], 2),
 ];
 
+const SHARED_INDEX_SPECS: &[IndexSpec] = &[
+    ("shared.signs.in", "I8", &[7168], 1),
+    ("shared.signs.out", "I8", &[7168], 1),
+    ("shared.k2.index", "I64", &[1, 3, 48, 2], 8),
+    ("shared.k2.checksum", "U64", &[1, 3, 48], 8),
+    ("shared.k2.gate.su_block", "F16", &[1, 56], 2),
+    ("shared.k2.up.su_block", "F16", &[1, 56], 2),
+    ("shared.k2.down.sv_block", "F16", &[1, 56], 2),
+    ("shared.k2.gate.svh", "F16", &[1, 6144], 2),
+    ("shared.k2.up.svh", "F16", &[1, 6144], 2),
+    ("shared.k2.down.suh", "F16", &[1, 6144], 2),
+];
+
 fn trellis_name(projection: &str) -> String {
     format!("trellis.{projection}.pmul1x-f16")
 }
@@ -295,6 +447,7 @@ pub(crate) fn validate_mapping(weights: &BTreeMap<String, String>) -> Result<()>
 #[derive(Debug)]
 pub struct Pmul1xCatalog {
     snapshot: PathBuf,
+    layout: Pmul1xSourceLayout,
     layers: Vec<LayerMetadata>,
     identity: String,
 }
@@ -335,20 +488,33 @@ impl Pmul1xCatalog {
             view.hybrid_codec() == Some(Exlr8Codec::Pmul1xF16K1p5),
             "PMUL1x catalog requires selected K1.5 hybrid view"
         );
+        let layout = if view.is_native_exlr8_v4() {
+            Pmul1xSourceLayout::NativeExlr8V4
+        } else {
+            Pmul1xSourceLayout::McHybrid
+        };
         let mut identity = Sha256::new();
         identity.update(b"cuteafd.exlr8-pmul1x-f16-k1p5.catalog.v1\0");
+        if layout == Pmul1xSourceLayout::NativeExlr8V4 {
+            identity.update(b"native-exlr8-v4-shared-k2\0");
+        }
         let mut layers = Vec::with_capacity(LAYERS);
         for layer in 1..=LAYERS {
-            let (source, seal) = Pmul1xLayer::open(view.snapshot(), layer)
+            let (source, seal) = Pmul1xLayer::open_with_layout(view.snapshot(), layer, layout)
                 .with_context(|| format!("opening PMUL1x layer {layer}"))?;
             layers.push(LayerMetadata::measured(&source, seal)?);
             identity.update(seal);
         }
         Ok(Self {
             snapshot: view.snapshot().to_owned(),
+            layout,
             layers,
             identity: format!("{:x}", identity.finalize()),
         })
+    }
+
+    pub fn layout(&self) -> Pmul1xSourceLayout {
+        self.layout
     }
 
     pub fn identity(&self) -> &str {
@@ -365,13 +531,22 @@ impl Pmul1xCatalog {
 
     pub fn layer(&self, layer: usize) -> Result<Pmul1xLayer> {
         let metadata = self.metadata(layer)?;
-        let (source, seal) = Pmul1xLayer::open(&self.snapshot, layer)?;
+        let (source, seal) = Pmul1xLayer::open_with_layout(&self.snapshot, layer, self.layout)?;
         ensure!(
             seal == metadata.seal,
             "PMUL1x layer {layer} differs from selected catalog"
         );
         Ok(source)
     }
+}
+
+/// Shared K2 metadata attached to a native EXLR8 v4 [`Pmul1xLayer`].
+struct SharedK2LayerRanges {
+    k2_path: PathBuf,
+    signs: [Range<usize>; 2],
+    channels: [Range<usize>; 3],
+    blocks: [Range<usize>; 3],
+    checksums: Range<usize>,
 }
 
 /// One layer of native metadata. No trellis payload is read at selection or planning.
@@ -386,6 +561,18 @@ pub struct Pmul1xLayer {
     channels: [Range<usize>; 3],
     blocks: [Range<usize>; 3],
     checksums: Range<usize>,
+    shared_k2: Option<SharedK2LayerRanges>,
+}
+
+pub struct SharedK2Unit<'a> {
+    pub trellis_path: &'a Path,
+    pub trellis_offset: u64,
+    pub index_path: &'a Path,
+    pub channel_offset: u64,
+    pub channel: &'a [u8],
+    pub block_offset: u64,
+    pub block: &'a [u8],
+    pub checksum: u64,
 }
 
 pub struct Pmul1xUnit<'a> {
@@ -451,34 +638,149 @@ fn validate_unit_entry(i: usize, entry: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn shared_k2_unit_offset(projection: usize, unit: usize) -> Result<u64> {
+    ensure!(
+        projection < 3 && unit < super::v4::SHARED_UNITS,
+        "invalid shared K2 unit coordinate ({projection}, {unit})"
+    );
+    let ordinal = (projection * super::v4::SHARED_UNITS + unit) as u64;
+    ordinal
+        .checked_mul(super::v4::SHARED_UNIT_BYTES as u64)
+        .and_then(|bytes| bytes.checked_add(START))
+        .context("shared K2 unit offset overflow")
+}
+
+fn validate_shared_k2_units(data: &[u8]) -> Result<()> {
+    ensure!(
+        data.len() == 3 * super::v4::SHARED_UNITS * 16,
+        "shared K2 index length differs"
+    );
+    for (i, entry) in data.chunks_exact(16).enumerate() {
+        let offset = u64::from_le_bytes(entry[..8].try_into()?);
+        let len = u64::from_le_bytes(entry[8..].try_into()?);
+        let projection = i / super::v4::SHARED_UNITS;
+        let unit = i % super::v4::SHARED_UNITS;
+        ensure!(
+            offset == shared_k2_unit_offset(projection, unit)?
+                && len == super::v4::SHARED_UNIT_BYTES as u64,
+            "invalid shared K2 unit offset/length at index {i}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_shared_index_tensor(name: &str, dtype: &str, bytes: &[u8]) -> Result<()> {
+    match dtype {
+        "I8" => ensure!(
+            bytes.iter().all(|&b| matches!(b, 1 | 255)),
+            "invalid shared K2 sign in {name}"
+        ),
+        "F16" => ensure!(
+            bytes.chunks_exact(2).all(|v| v[1] & 0x7c != 0x7c),
+            "nonfinite shared K2 scale in {name}"
+        ),
+        "I64" => validate_shared_k2_units(bytes)?,
+        _ => (),
+    }
+    Ok(())
+}
+
 impl Pmul1xLayer {
+    #[allow(dead_code)]
     fn open(snapshot: &Path, layer: usize) -> Result<(Self, [u8; 32])> {
-        let index_path = snapshot.join(filename(layer, "index"));
-        let trellis_path = snapshot.join(filename(layer, "trellis"));
-        let trellis = Shard::open(&trellis_path)?;
-        Self::from_trellis_header(layer, index_path, trellis_path, trellis)
+        Self::open_with_layout(snapshot, layer, Pmul1xSourceLayout::McHybrid)
     }
 
+    pub(crate) fn open_with_layout(
+        snapshot: &Path,
+        layer: usize,
+        layout: Pmul1xSourceLayout,
+    ) -> Result<(Self, [u8; 32])> {
+        let (index_path, trellis_path, k2) = match layout {
+            Pmul1xSourceLayout::McHybrid => (
+                snapshot.join(filename(layer, "index")),
+                snapshot.join(filename(layer, "trellis")),
+                None,
+            ),
+            Pmul1xSourceLayout::NativeExlr8V4 => {
+                let k2_path = snapshot.join(v4_relpath(layer, "k2"));
+                let k2_shard = Shard::open(&k2_path)?;
+                (
+                    snapshot.join(v4_relpath(layer, "index")),
+                    snapshot.join(v4_relpath(layer, "k1p5")),
+                    Some((k2_path, k2_shard)),
+                )
+            }
+        };
+        let trellis = Shard::open(&trellis_path)?;
+        Self::from_trellis_header_with_layout(layer, layout, index_path, trellis_path, trellis, k2)
+    }
+
+    #[cfg(test)]
     fn from_trellis_header(
         layer: usize,
         index_path: PathBuf,
         trellis_path: PathBuf,
         trellis: Shard,
     ) -> Result<(Self, [u8; 32])> {
-        trellis.validate_trellis(layer)?;
+        Self::from_trellis_header_with_layout(
+            layer,
+            Pmul1xSourceLayout::McHybrid,
+            index_path,
+            trellis_path,
+            trellis,
+            None,
+        )
+    }
+
+    fn from_trellis_header_with_layout(
+        layer: usize,
+        layout: Pmul1xSourceLayout,
+        index_path: PathBuf,
+        trellis_path: PathBuf,
+        trellis: Shard,
+        k2: Option<(PathBuf, Shard)>,
+    ) -> Result<(Self, [u8; 32])> {
+        trellis.validate_trellis_with_layout(layer, layout)?;
+        if let Some((_, ref k2_shard)) = k2 {
+            k2_shard.validate_shared_k2(layer)?;
+        }
 
         let mut index = Shard::open(&index_path)?;
-        let offsets = index.index_ranges(layer)?;
+        let offsets = index.index_ranges_with_layout(layer, layout)?;
         let end = usize::try_from(index.payload_len)?;
         let mut data = vec![0; end];
         index.file.read_exact(&mut data)?;
         for &(name, dtype, ..) in INDEX_SPECS {
             validate_index_tensor(name, dtype, &data[offsets[name].clone()])?;
         }
+        let shared_k2 = if let Some((k2_path, _)) = &k2 {
+            for &(name, dtype, ..) in SHARED_INDEX_SPECS {
+                validate_shared_index_tensor(name, dtype, &data[offsets[name].clone()])?;
+            }
+            Some(SharedK2LayerRanges {
+                k2_path: k2_path.clone(),
+                signs: ["shared.signs.in", "shared.signs.out"].map(|key| offsets[key].clone()),
+                channels: ["shared.k2.gate.svh", "shared.k2.up.svh", "shared.k2.down.suh"]
+                    .map(|key| offsets[key].clone()),
+                blocks: [
+                    "shared.k2.gate.su_block",
+                    "shared.k2.up.su_block",
+                    "shared.k2.down.sv_block",
+                ]
+                .map(|key| offsets[key].clone()),
+                checksums: offsets["shared.k2.checksum"].clone(),
+            })
+        } else {
+            None
+        };
         let mut hash = Sha256::new();
         hash.update(b"cuteafd.exlr8-pmul1x-f16-k1p5.layer.v1\0");
         hash.update(u64::try_from(layer)?.to_le_bytes());
         hash.update(trellis.header_sha);
+        if let Some((_, ref k2_shard)) = k2 {
+            hash.update(k2_shard.header_sha);
+        }
         hash.update(index.header_sha);
         hash.update(&data);
         let signs = ["signs.in", "signs.out"].map(|key| offsets[key].clone());
@@ -503,6 +805,7 @@ impl Pmul1xLayer {
                 channels,
                 blocks,
                 checksums: offsets["k1p5.checksum"].clone(),
+                shared_k2,
             },
             seal,
         ))
@@ -514,6 +817,75 @@ impl Pmul1xLayer {
 
     pub fn signs(&self) -> [Vec<u8>; 2] {
         self.signs.clone().map(|range| self.data[range].to_vec())
+    }
+
+    pub fn shared_k2_signs(&self) -> Result<[Vec<u8>; 2]> {
+        let shared = self
+            .shared_k2
+            .as_ref()
+            .context("PMUL1x layer has no native EXLR8 v4 shared K2 experts")?;
+        Ok(shared.signs.clone().map(|range| self.data[range].to_vec()))
+    }
+
+    pub fn shared_k2_unit(&self, projection: usize, unit: usize) -> Result<SharedK2Unit<'_>> {
+        let shared = self
+            .shared_k2
+            .as_ref()
+            .context("PMUL1x layer has no native EXLR8 v4 shared K2 experts")?;
+        let trellis_offset = shared_k2_unit_offset(projection, unit)?;
+        let ch = shared.channels[projection].start + unit * 256;
+        let bl = shared.blocks[projection].start;
+        let cs = shared.checksums.start + (projection * super::v4::SHARED_UNITS + unit) * 8;
+        let file_offset = |at: usize| {
+            self.data_start
+                .checked_add(at as u64)
+                .context("shared K2 index tensor offset overflow")
+        };
+        Ok(SharedK2Unit {
+            trellis_path: &shared.k2_path,
+            trellis_offset,
+            index_path: &self.index_path,
+            channel_offset: file_offset(ch)?,
+            channel: &self.data[ch..ch + 256],
+            block_offset: file_offset(bl)?,
+            block: &self.data[bl..bl + super::v4::SHARED_BLOCK_SCALE_BYTES],
+            checksum: u64::from_le_bytes(self.data[cs..cs + 8].try_into()?),
+        })
+    }
+
+    /// Verify `xxh64(trellis[229_376] || channel[256] || block[112], 0)` for every
+    /// owned shared K2 unit across all 3 projections (`gate`, `up`, `down`).
+    pub fn verify_shared_k2(&self, units: Range<usize>) -> Result<()> {
+        let shared = self
+            .shared_k2
+            .as_ref()
+            .context("PMUL1x layer has no native EXLR8 v4 shared K2 experts")?;
+        ensure!(
+            units.start < units.end && units.end <= super::v4::SHARED_UNITS,
+            "shared K2 unit range {units:?} out of bounds 0..{}",
+            super::v4::SHARED_UNITS
+        );
+        let mut file = File::open(&shared.k2_path)
+            .with_context(|| format!("opening {}", shared.k2_path.display()))?;
+        let mut staged = vec![0u8; super::v4::SHARED_UNIT_BYTES + 256 + super::v4::SHARED_BLOCK_SCALE_BYTES];
+        for projection in 0..3 {
+            for unit_idx in units.clone() {
+                let unit = self.shared_k2_unit(projection, unit_idx)?;
+                file.seek(SeekFrom::Start(unit.trellis_offset))?;
+                file.read_exact(&mut staged[..super::v4::SHARED_UNIT_BYTES])?;
+                staged[super::v4::SHARED_UNIT_BYTES..super::v4::SHARED_UNIT_BYTES + 256]
+                    .copy_from_slice(unit.channel);
+                staged[super::v4::SHARED_UNIT_BYTES + 256..].copy_from_slice(unit.block);
+                let actual = xxhash_rust::xxh64::xxh64(&staged, 0);
+                ensure!(
+                    actual == unit.checksum,
+                    "layer {} shared K2 proj {projection} unit {unit_idx} xxh64 mismatch: actual 0x{actual:016x} != expected 0x{:016x}",
+                    self.layer,
+                    unit.checksum
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn unit(&self, expert: usize, projection: usize, unit: usize) -> Result<Pmul1xUnit<'_>> {

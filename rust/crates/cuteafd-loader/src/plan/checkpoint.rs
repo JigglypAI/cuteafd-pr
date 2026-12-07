@@ -18,7 +18,7 @@ pub use view::CheckpointView;
 
 /// Storage discovery is shared by inventories, catalogs and bootstrap identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckpointFormat { HfIndexed, HfSingle, Exlr8 }
+pub enum CheckpointFormat { HfIndexed, HfSingle, Exlr8, Exlr8V4 }
 
 /// The default Hugging Face safetensors index.
 pub const HF_INDEX: &str = "model.safetensors.index.json";
@@ -53,6 +53,9 @@ pub fn index_path(snapshot: &Path) -> Result<PathBuf> {
 
 impl CheckpointFormat {
     pub fn detect_view(view: &CheckpointView) -> Result<Self> {
+        if view.is_native_exlr8_v4() {
+            return Ok(Self::Exlr8V4);
+        }
         if view.hybrid_codec().is_some() {
             return Ok(Self::HfIndexed);
         }
@@ -66,6 +69,9 @@ impl CheckpointFormat {
     }
 
     pub fn detect(snapshot: &Path) -> Result<Self> {
+        if !snapshot.join(mc::MC_MANIFEST).try_exists()? && super::exlr8::v4::recognizes(snapshot)? {
+            return Ok(Self::Exlr8V4);
+        }
         if snapshot.join("config.json").try_exists()? || snapshot.join(mc::MC_MANIFEST).try_exists()? {
             return Self::detect_view(&CheckpointView::select(snapshot, CoreView::Original)?);
         }
@@ -162,6 +168,10 @@ pub struct SelectedProjection {
 impl Checkpoint {
     pub fn core_view(&self) -> CoreView {
         self.view.as_ref().map_or(CoreView::Original, CheckpointView::mode)
+    }
+
+    pub fn is_native_exlr8_v4(&self) -> bool {
+        self.view.as_ref().is_some_and(CheckpointView::is_native_exlr8_v4)
     }
 
     pub fn converts_to_fp8(&self, name: &str) -> bool {
@@ -434,11 +444,19 @@ impl Checkpoint {
         supplemental: SupplementalHeaders, mut validation: Option<&mut Result<(), String>>) -> Result<Self> {
         let snapshot = view.snapshot();
         let config = view.config()?;
-        if CheckpointFormat::detect_view(view)? == CheckpointFormat::Exlr8 {
-            let mut checkpoint = super::exlr8::inventory(snapshot, config, needed)?;
-            checkpoint.view = Some(view.clone());
-            debug_assert!(checkpoint.tensors.windows(2).all(|pair| pair[0].meta.name <= pair[1].meta.name));
-            return Ok(checkpoint);
+        match CheckpointFormat::detect_view(view)? {
+            CheckpointFormat::Exlr8 => {
+                let mut checkpoint = super::exlr8::inventory(snapshot, config, needed)?;
+                checkpoint.view = Some(view.clone());
+                debug_assert!(checkpoint.tensors.windows(2).all(|pair| pair[0].meta.name <= pair[1].meta.name));
+                return Ok(checkpoint);
+            }
+            CheckpointFormat::Exlr8V4 => {
+                let checkpoint = super::exlr8::v4::open_checkpoint(view, role, needed)?;
+                debug_assert!(checkpoint.tensors.windows(2).all(|pair| pair[0].meta.name <= pair[1].meta.name));
+                return Ok(checkpoint);
+            }
+            CheckpointFormat::HfIndexed | CheckpointFormat::HfSingle => {}
         }
         let quantize_config = view.quantize_config();
         let index_path = view.index_path();
@@ -648,6 +666,9 @@ impl Checkpoint {
     }
 
     fn declared_numerics_for_owner(&self, module: &str, owner: &str) -> Result<ModuleNumerics> {
+        if self.is_native_exlr8_v4() {
+            return Ok(ModuleNumerics::CheckpointPrecision);
+        }
         // Inkling 2 checkpoints carry per-layer native NVFP4/MXFP8 expert headers
         // (with hf_quant_config.json quant_method=inkling2) and Inkling 2 Mini also
         // includes a bare vLLM-compat quantization_config stub in config.json.

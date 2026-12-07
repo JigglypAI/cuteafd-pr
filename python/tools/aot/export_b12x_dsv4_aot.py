@@ -2555,6 +2555,28 @@ VALID_GEOMETRIES = frozenset((
 ))
 
 
+def kimi_pmul_k2_shared_programs():
+    """24 SM120 coordinator Kimi EXLR8-v4 K2 shared-expert projections (#395/#396)."""
+    from b12x.integration.cuteafd.pmul_k2 import compile_shared_k2
+    from b12x.integration.cuteafd.pmul_k2_contract import inventory
+    prefix = "kimi_pmul1x_k2_shared_"
+    items = []
+    for spec in inventory():
+        if not spec.name.startswith(prefix):
+            raise ValueError(f"unexpected shared K2 program name {spec.name!r}")
+        suffix = spec.name.removeprefix(prefix)
+        geometry = spec.geometry()
+        params = {
+            "max_rows": geometry["max_rows"],
+            "projection": spec.projection,
+            "tp": spec.tp,
+            "stage": spec.stage,
+            "device_live": spec.live,
+        }
+        items.append((suffix, "pmul_k2_shared", params, functools.partial(compile_shared_k2, spec)))
+    return items
+
+
 QWEN4MOE_ROUTED_CAPACITIES = (64, 128, 2048, 2752, 4096)
 
 
@@ -3259,6 +3281,8 @@ def build_worklist(args, props):
         work.extend(qwen4moe_work(geometries, props.major * 10 + props.minor))
         manifest["families"]["qwen4moe"] = {"hidden": 2048, "routed_experts": 256, "top_k": 8}
         manifest["family_capacities"]["qwen4moe"] = {"max_context": min(args.max_context, 1048576)}
+    if "kimik31" in geometries and not args.context_split_only and props.minor == 0:
+        work += [("kimi_pmul1x_k2_shared", *item) for item in kimi_pmul_k2_shared_programs()]
     if not args.context_split_only:
         try:
             live_namespaces = live_programs.parse_live_rows_namespaces(getattr(args, "live_rows", ""))

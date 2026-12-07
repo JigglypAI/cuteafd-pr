@@ -1205,9 +1205,14 @@ fn kimi_expert_shape(config: &serde_json::Value) -> Result<RoutedExpertShape> {
 fn read_kimi_pmul_catalog(view: &crate::plan::checkpoint::CheckpointView) -> Result<OfficialV41Catalog> {
     let shape = kimi_expert_shape(&view.config()?)?;
     view.pmul1x_catalog()?;
+    let format = if view.is_native_exlr8_v4() {
+        crate::plan::checkpoint::CheckpointFormat::Exlr8V4
+    } else {
+        crate::plan::checkpoint::CheckpointFormat::HfIndexed
+    };
     Ok(OfficialV41Catalog {
         source: CatalogSource::Selected(view.clone()), reader: Default::default(),
-        exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
+        exl3_arena_bytes: Default::default(), format,
         config: None, experts: shape, snapshot: view.snapshot().into(), tensors: Vec::new(),
         exl3: None, nvfp4: None, fp8: None,
     })

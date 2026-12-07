@@ -28,6 +28,8 @@ pub(crate) struct GoldenArgs {
     /// Prefill units in flight while scoring; unset uses the shared serving policy.
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))] prefill_waves: Option<u8>,
     #[arg(long)] pub(crate) snapshot: PathBuf,
+    /// Published EXLR8 v4 manifest name (e.g. `k1p5`) for native EXLR8 Kimi checkpoints.
+    #[arg(long)] pub(crate) exlr8_manifest: Option<String>,
     #[arg(long, env = "CUTEAFD_NATIVE_LIB")] native_lib: Option<PathBuf>,
     #[arg(long, default_value = "/opt/cuteafd/share/PROGRAMS.json")] manifest: PathBuf,
     /// Read-only cuteafd.kimi.layer-state/1 export, never a qualified reference panel.
@@ -484,7 +486,8 @@ fn run(args: GoldenArgs) -> Result<()> {
     let reference = reference(args.reference_state.as_deref().context("prefix requires --reference-state")?,
         &panel, args.window.as_deref().context("prefix requires --window")?, last)?;
     let view = args.attention.selected_view.clone().map(Ok)
-        .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
+        .unwrap_or_else(|| args.attention.select_with_manifest(
+            &args.snapshot, args.exlr8_manifest.as_deref()))?;
     args.attention.validate_view(&view)?;
     let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator_view(&view, false, false)?;
     println!("Kimi run provenance: {}", args.selected_provenance(checkpoint.view.as_ref()
@@ -653,7 +656,8 @@ fn full_run(args: GoldenArgs) -> Result<()> {
     ensure!(args.last_layer.is_none() || args.skip_routed_experts,
         "Kimi partial --last-layer --nll requires --skip-routed-experts");
     let view = args.attention.selected_view.clone().map(Ok)
-        .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
+        .unwrap_or_else(|| args.attention.select_with_manifest(
+            &args.snapshot, args.exlr8_manifest.as_deref()))?;
     args.attention.validate_view(&view)?;
     let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator_view(&view, false, false)?;
     let full = KimiK3Config::from_hf(&checkpoint.config)?;

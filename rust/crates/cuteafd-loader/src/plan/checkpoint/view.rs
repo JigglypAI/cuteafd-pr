@@ -13,6 +13,7 @@ pub const FP8_RECIPE: &str = "row-major-e4m3-f32-block128-rne-amax448-qualified-
 pub struct CheckpointView {
     snapshot: PathBuf,
     hybrid_codec: Option<super::Exlr8Codec>,
+    exlr8_v4_manifest: Option<crate::plan::exlr8::v4::V4ManifestIdentity>,
     pmul1x: Arc<std::sync::OnceLock<crate::plan::exlr8::pmul1x::Pmul1xCatalog>>,
     mode: CoreView,
     original_core_dtype: Option<String>,
@@ -61,7 +62,11 @@ fn check_references(value: &Value, quant_names: &[String], index: &str) -> Resul
 
 impl CheckpointView {
     pub fn select(snapshot: &Path, mode: CoreView) -> Result<Self> {
-        Self::select_recipe(snapshot, mode, FP8_RECIPE)
+        Self::select_recipe(snapshot, mode, FP8_RECIPE, None)
+    }
+
+    pub fn select_with_manifest(snapshot: &Path, mode: CoreView, exlr8_manifest: Option<&str>) -> Result<Self> {
+        Self::select_recipe(snapshot, mode, FP8_RECIPE, exlr8_manifest)
     }
 
     /// Read only the selected view's config metadata (`cuteafd-mc.json` when present, plus the
@@ -87,11 +92,15 @@ impl CheckpointView {
         }
         let config = serde_json::from_slice(&config_bytes)
             .with_context(|| format!("parsing selected CORE_VIEW={mode} config {config_name}"))?;
+        if mc.is_none() && crate::plan::exlr8::v4::recognizes(snapshot)? {
+            ensure!(mode == CoreView::Original, "CORE_VIEW={mode} is unsupported on native EXLR8 v4 checkpoints; use original");
+            return Ok((config, Some(super::Exlr8Codec::Pmul1xF16K1p5)));
+        }
         let codec = super::routed::select(&config, mode, mc.as_ref().map(|(manifest, _)| manifest))?;
         Ok((config, codec))
     }
 
-    fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str) -> Result<Self> {
+    fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str, exlr8_manifest: Option<&str>) -> Result<Self> {
         let mc = Manifest::read(snapshot)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
         ensure!(mode == CoreView::Original || variant.is_some(),
@@ -100,7 +109,23 @@ impl CheckpointView {
         let config_bytes = metadata_bytes(&snapshot.join(config_name))
             .with_context(|| format!("selecting CORE_VIEW={mode}: {config_name}"))?;
         let config: Value = serde_json::from_slice(&config_bytes)?;
-        let hybrid_codec = super::routed::select(&config, mode, mc.as_ref().map(|(manifest, _)| manifest))?;
+        let native_v4 = if mc.is_some() { false } else { crate::plan::exlr8::v4::recognizes(snapshot)? };
+        let (hybrid_codec, exlr8_v4_manifest) = if native_v4 {
+            ensure!(mode == CoreView::Original,
+                "CORE_VIEW={mode} is unsupported on native EXLR8 v4 checkpoints; use original");
+            let selected = exlr8_manifest
+                .context("native EXLR8 v4 Kimi checkpoint requires --exlr8-manifest k1p5")?;
+            let validated = crate::plan::exlr8::v4::validate_manifest(snapshot, selected)?;
+            let cfg = crate::families::kimi_k3::config::KimiK3Config::from_hf(&config)?;
+            cfg.release_geometry()?;
+            ensure!(cfg.dsa.is_some(), "native EXLR8 v4 Kimi requires the Kimi K3.1 architecture");
+            (Some(super::Exlr8Codec::Pmul1xF16K1p5), Some(validated))
+        } else {
+            if exlr8_manifest.is_some() && (mc.is_some() || !crate::plan::exlr8::recognizes(snapshot)?) {
+                anyhow::bail!("--exlr8-manifest requires an EXLR8 checkpoint");
+            }
+            (super::routed::select(&config, mode, mc.as_ref().map(|(manifest, _)| manifest))?, None)
+        };
         let index_name = variant.map(|v| Ok(v.index.clone()))
             .unwrap_or_else(|| super::index_name_from_config(&config))?;
         let quant_names: Vec<String> = if let Some(variant) = variant { vec![variant.quantize.clone()] }
@@ -131,6 +156,10 @@ impl CheckpointView {
             metadata_digests.insert(name.to_owned(), Sha256::digest(bytes).into());
         };
         if let Some((_, bytes)) = &mc { bind(MC_MANIFEST, bytes); }
+        if let Some(v4) = &exlr8_v4_manifest {
+            bind("exlr8-v4-manifest-name", v4.name.as_bytes());
+            bind("exlr8-v4-manifest-sha256", v4.sha256.as_bytes());
+        }
         let mut quantize_config = None;
         for name in std::iter::once(config_name).chain(quant_names.iter().map(String::as_str)) {
             let path = snapshot.join(name);
@@ -162,7 +191,7 @@ impl CheckpointView {
         };
         let engram_fp8 = mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()).map(Arc::new);
         let exl3_codebook = mc.as_ref().and_then(|(m, _)| m.exl3_codebook.clone());
-        Ok(Self { snapshot: snapshot.into(), hybrid_codec, pmul1x: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name: config_name.into(), index_name,
+        Ok(Self { snapshot: snapshot.into(), hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name: config_name.into(), index_name,
             quant_names, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
             metadata_digests, classification_headers: Arc::default() })
@@ -170,13 +199,19 @@ impl CheckpointView {
 
     pub fn hybrid_codec(&self) -> Option<super::Exlr8Codec> { self.hybrid_codec }
 
+    pub fn is_native_exlr8_v4(&self) -> bool { self.exlr8_v4_manifest.is_some() }
+
+    pub fn exlr8_v4_manifest(&self) -> Option<&crate::plan::exlr8::v4::V4ManifestIdentity> {
+        self.exlr8_v4_manifest.as_ref()
+    }
+
     /// Configuration-only planners may inspect a partial HF snapshot without a weight inventory.
     pub fn is_legacy_exlr8(&self) -> Result<bool> {
         if self.hybrid_codec.is_some() || self.mode.compact() { return Ok(false); }
         crate::plan::exlr8::recognizes(self.snapshot())
     }
 
-    pub(crate) fn pmul1x_catalog(&self) -> Result<&crate::plan::exlr8::pmul1x::Pmul1xCatalog> {
+    pub fn pmul1x_catalog(&self) -> Result<&crate::plan::exlr8::pmul1x::Pmul1xCatalog> {
         if let Some(catalog) = self.pmul1x.get() { return Ok(catalog); }
         anyhow::ensure!(self.hybrid_codec == Some(super::Exlr8Codec::Pmul1xF16K1p5),
             "PMUL1x catalog requires a selected native K1.5 view");

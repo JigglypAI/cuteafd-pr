@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 
@@ -459,11 +460,63 @@ def exl3_codebook_suffix(family, values):
     return '-mul1' if mul1_stems else ''
 
 
-def kimi_pmul_scope(values):
-    """Select the routed build input from the MC feature and selected view's bound config."""
-    snapshot = checkpoint_snapshot(values)
-    if snapshot is None:
+def _safetensors_metadata(path: Path) -> dict:
+    with path.open('rb') as handle:
+        size = struct.unpack('<Q', handle.read(8))[0]
+        if size > 64 * 1024 * 1024:
+            raise ValueError(f'oversized safetensors header: {path}')
+        header = json.loads(handle.read(size))
+    meta = header.get('__metadata__')
+    return meta if isinstance(meta, dict) else {}
+
+
+def _is_native_kimi_exlr8_v4(snapshot: Path) -> bool:
+    experts = snapshot / 'experts'
+    if not experts.is_dir():
         return False
+    probe = experts / 'exlr8-layer-001.index.safetensors'
+    if not probe.is_file():
+        candidates = sorted(experts.glob('exlr8-layer-*.index.safetensors'))
+        if not candidates:
+            return False
+        probe = candidates[0]
+    meta = _safetensors_metadata(probe)
+    return (meta.get('format') == 'exlr8-v4'
+            and meta.get('scheme') == 'exlr8-trellis-v4'
+            and meta.get('model') == 'KimiK31ForConditionalGeneration')
+
+
+def kimi_pmul_scope(values):
+    """Select the routed build input from native EXLR8 v4 or MC-bound Kimi PMUL metadata."""
+    snapshot = checkpoint_snapshot(values)
+    selected_manifest = (values.get('EXLR8_MANIFEST') or '').strip()
+    if snapshot is None:
+        if not selected_manifest:
+            return False
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', selected_manifest):
+            raise ValueError('EXLR8_MANIFEST must be a published name, not a path')
+        if (values.get('CORE_VIEW') or 'original') != 'original':
+            raise ValueError('native EXLR8 v4 Kimi requires CORE_VIEW=original')
+        return True
+    manifest_path = snapshot / 'cuteafd-mc.json'
+    if _is_native_kimi_exlr8_v4(snapshot):
+        if manifest_path.is_file():
+            raise ValueError('native EXLR8 v4 Kimi cannot also carry cuteafd-mc.json')
+        if not selected_manifest or not re.fullmatch(r'[A-Za-z0-9_-]+', selected_manifest):
+            raise ValueError('native EXLR8 v4 Kimi requires EXLR8_MANIFEST=<name>')
+        if (values.get('CORE_VIEW') or 'original') != 'original':
+            raise ValueError('native EXLR8 v4 Kimi requires CORE_VIEW=original')
+        v4_path = snapshot / 'manifests' / f'exlr8-manifest-{selected_manifest}.json'
+        if not v4_path.is_file():
+            raise ValueError(f'missing EXLR8 v4 manifest: {v4_path.name}')
+        v4 = json.loads(v4_path.read_bytes())
+        requires = v4.get('requires') if isinstance(v4, dict) else None
+        if (not isinstance(v4, dict) or v4.get('format') != 'exlr8-v4-manifest'
+                or v4.get('name') != selected_manifest or v4.get('version') != '1'
+                or not isinstance(requires, dict)
+                or requires.get('trellis') != ['k1p5 pmul1x-f16', 'k2 pmul1x-f16']):
+            raise ValueError(f'invalid EXLR8 v4 Kimi manifest: {v4_path.name}')
+        return True
     def declarations(config):
         return [parent['quantization_config'] for parent in (config, config.get('text_config') or {})
                 if 'quantization_config' in parent]
@@ -475,11 +528,12 @@ def kimi_pmul_scope(values):
                 or isinstance(r, dict) and (r.get('format') == 'exlr8-v4'
                     or r.get('codebook') == 'pmul1x-f16' or r.get('width') == 'k1p5'))
     original = checkpoint_config(values) or {}
-    manifest_path = snapshot / 'cuteafd-mc.json'
     manifest = json.loads(manifest_path.read_bytes()) if manifest_path.is_file() else {}
     feature = 'exlr8-pmul1x-f16-k1p5' in manifest.get('required_features', [])
     declared = any(marked(q) for q in declarations(original))
     if not feature and not declared:
+        if selected_manifest:
+            raise ValueError('EXLR8_MANIFEST requires a native EXLR8 v4 Kimi checkpoint')
         return False
     if not feature or not declared or values.get('EXLR8_MANIFEST'):
         raise ValueError('Kimi PMUL requires its MC feature and typed EXLR8-v4 config without a v2 manifest')
@@ -735,8 +789,9 @@ def family_scopes(cards, config_reader):
             if not 0 <= count <= 8:
                 raise ValueError(f'invalid Spark TP {count}')
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
-        # EXLR8 checkpoints retain family coordinator programs without expert packages.
-        exlr8 = bool(values.get('EXLR8_MANIFEST'))
+        # EXLR8 v2 checkpoints retain family coordinator programs without expert packages;
+        # Kimi EXLR8 v4 uses PMUL programs (CUTEAFD_WIP_REQUIRES_PMUL), not GLM EXLR8 v2 AOT.
+        exlr8 = bool(values.get('EXLR8_MANIFEST')) and family != 'kimi_k3'
         if exlr8:
             env['CUTEAFD_WIP_EXLR8_AOT'] = 'ON'
         for fam, tag, switch in [('glm5', 'glm', 'GLM'), ('glm5_flash', 'glmf', 'GLMF'), ('mimo_v2', 'mimof', 'MIMO'), ('qwen4', 'qwen4', 'QWEN4'), ('step5', 'step5', 'STEP5')]:

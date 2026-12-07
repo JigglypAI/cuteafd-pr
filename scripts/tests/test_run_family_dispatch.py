@@ -350,6 +350,28 @@ def test_exlr8_prefill_activations_reject_invalid_launch_config(tmp_path, keys, 
     assert not any("docker run" in line and "--resolve-settings-only" not in line for line in result.stderr.splitlines())
 
 
+def test_kimi_native_exlr8_manifest_forwards_flags_and_rejects_v2_prefill_activations(tmp_path):
+    config = {"model_type": "kimi_k31", "architectures": ["KimiK31ForConditionalGeneration"],
+              "text_config": {"num_hidden_layers": 93, "first_k_dense_replace": 1, "hidden_size": 7168, "vocab_size": 163840}}
+    keys = ("EXLR8_MANIFEST=k1p5\nSPARK_COUNT=6\nRTX_GPUS=2\nCOORDINATOR_GPUS=0,1\n"
+            "SPECULATOR=off\nVISION=off\nAUDIO=off\n")
+    result = _family_launch_result(tmp_path, config, "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5", keys)
+    assert result.returncode == 0, result.stderr
+    plans = [line for line in result.stderr.splitlines() if "cuteafd plan" in line]
+    coordinators = [line for line in result.stderr.splitlines() if "cuteafd serve-kimi --snapshot" in line]
+    workers = [line for line in result.stderr.splitlines() if "cuteafd expertd-native" in line]
+    assert plans and coordinators and len(workers) == 6, result.stderr
+    for line in plans + coordinators + workers:
+        argv = shlex.split(line)
+        assert argv[argv.index("--exlr8-manifest") + 1] == "k1p5", line
+
+    bad = _family_launch_result(
+        tmp_path / "bad", config, "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5",
+        keys + "EXLR8_PREFILL_ACTIVATIONS=a8\n")
+    assert bad.returncode == 2 and "EXLR8_PREFILL_ACTIVATIONS" in bad.stderr
+    assert not any("docker run" in line for line in bad.stderr.splitlines())
+
+
 def _refused_by_the_real_launcher(tmp_path: Path, hf: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """Run the checkout's run-family.sh with options that it refuses. Before it reads them, it removes stale
     container markers from its HOME, and checks their containers with docker or ssh. So this has its own

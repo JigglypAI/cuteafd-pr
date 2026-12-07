@@ -89,6 +89,15 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
         memory.notes.push(format!("Kimi K6 core: {} header-native projections; payload + H128 scale vectors charged without BF16 expansion",
             model.core.projections.len()));
     }
+    if model.core.shared_pmul_k2 {
+        let shared = crate::plan::exlr8::v4::SharedPmulK2Layout::for_rank(0, gpus).expect("validated TP1/TP2");
+        memory.notes.push(format!(
+            "Kimi EXLR8-v4 shared experts: {routed_layers} MoE layers native K2 pmul1x-f16 ({} units/rank, {} B/layer/rank, {} B total/rank); packed quantized storage with zero BF16 expansion",
+            shared.units.len(),
+            shared.bytes(),
+            shared.bytes() as u64 * routed_layers,
+        ));
+    }
     let mla_weights: u64 = model.mla.iter().map(|r| r.split + r.replicated).sum();
     report.bytes_by_owner.insert("coordinator text weights".into(), embedding + head + residency.split + residency.replicated + mla_weights);
     report.bytes_by_owner.insert("routed expert weights".into(), experts);
@@ -282,6 +291,17 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                 baseline[rank] = Baseline::Planned { context_bytes: arch.context_bytes, loaded_bytes: 0 };
                 demands.push(allocation::code_demand(rank, code.bytes, gpus)?);
             }
+            if model.core.shared_pmul_k2 {
+                match cuteafd_ffi::pmul_k2::check_manifest(manifest, gpus)? {
+                    cuteafd_ffi::pmul_k2::ManifestStatus::Complete => {}
+                    cuteafd_ffi::pmul_k2::ManifestStatus::Absent => {
+                        memory.notes.push(format!(
+                            "Kimi EXLR8-v4 shared K2 AOT exports (kimi_pmul1x_k2_shared_* for TP{gpus}) absent from {}; memory admission is exact from pmul_k2_contract.py, runtime serve requires #395 AOT exports",
+                            path.display()
+                        ));
+                    }
+                }
+            }
             if model.core.has_split_core() {
                 // The baseline already includes the full peer receive allocation.
                 let charges = core::CoreCharges::from_package_with_native_rows(cfg, &model.core, rows, unit,
@@ -289,6 +309,7 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                 let mut stages = model.core.split_stages(core::package_lane_extents_with_base(manifest, cfg, rows, unit, gpus, &lane)?,
                     unit, gpus, cfg.dense_intermediate);
                 stages.extend(model.core.native_stages_from_manifest(&native_manifest, rows, unit, gpus)?);
+                stages.extend(model.core.shared_k2_stages(rows, unit, gpus)?);
                 lane = lane.with_core_stages(stages)?;
                 for rank in 0..gpus {
                     let extra_requests = charges.projection[rank].as_ref().map(|layout|
@@ -298,6 +319,9 @@ pub(super) fn layout(model: &Model, input: &crate::plan::PlanInput, report: &mut
                         layout: lane.clone(), extra_requests });
                 }
             } else {
+                if model.core.shared_pmul_k2 {
+                    lane = lane.with_core_stages(model.core.shared_k2_stages(rows, unit, gpus)?)?;
+                }
                 shaped.extend((0..gpus).map(|rank| kimi::ShapedOwner::Lane { rank: rank as u8,
                     lane: 0, layout: lane.clone(), extra_requests: Vec::new() }));
             }

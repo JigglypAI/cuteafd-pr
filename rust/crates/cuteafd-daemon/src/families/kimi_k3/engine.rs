@@ -232,9 +232,11 @@ impl<'a> Engine<'a> {
         };
         let model = ModelAdmission::new(endpoints, spark_rings(config.max_frame_bytes)?, executions)?;
         model.validate(ExpertGeometry::KIMI_K3)?;
-        let spark = SparkAdmission::plan_view_programs(checkpoint.view.as_ref()
-            .context("Kimi bootstrap requires the immutable selected checkpoint view")?, ExpertGeometry::KIMI_K3,
-            Some(&catalog), &admission.working_set(), peers.len(), model, None, spark_programs.as_ref())?;
+        let view = checkpoint.view.as_ref()
+            .context("Kimi bootstrap requires the immutable selected checkpoint view")?;
+        let v4_manifest = view.exlr8_v4_manifest().map(|m| m.name.as_str());
+        let spark = SparkAdmission::plan_view_programs(view, ExpertGeometry::KIMI_K3,
+            Some(&catalog), &admission.working_set(), peers.len(), model, v4_manifest, spark_programs.as_ref())?;
         // Dense operands and TP2 halves land inside the Spark load (pushed as
         // coordinator ranks when the group pushes, else through the mount).
         let (pending, expert_weights, weights) = admission.start_and_load(spark, &peers, devices, checkpoint, &catalog, programs.each_ref().map(|p| p.source_programs),

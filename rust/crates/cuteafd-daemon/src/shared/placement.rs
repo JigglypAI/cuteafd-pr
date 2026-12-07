@@ -62,7 +62,15 @@ impl SparkAdmission {
         let hybrid = view.hybrid_codec() == Some(Exlr8Codec::Pmul1xF16K1p5);
         ensure!(hybrid == programs.is_some(), "PMUL Spark admission requires a matching validated role program");
         let pmul = if hybrid {
-            ensure!(manifest.is_none(), "Kimi PMUL1x-F16 has no v2 bootstrap manifest");
+            if view.is_native_exlr8_v4() {
+                let expected = view.exlr8_v4_manifest()
+                    .context("native EXLR8 v4 Kimi Spark admission missing selected manifest")?;
+                ensure!(manifest == Some(expected.name.as_str()),
+                    "native EXLR8 v4 Kimi Spark admission manifest {:?} differs from selected '{}'",
+                    manifest, expected.name);
+            } else {
+                ensure!(manifest.is_none(), "Kimi PMUL1x-F16 has no v2 bootstrap manifest");
+            }
             super::spark_topology::require_pmul1x_admission(&model, cuteafd_core::spark_reply::requested())?;
             let catalog = catalog.context("Kimi PMUL Spark admission needs selected catalog")?;
             ensure!(catalog.routed_experts().geometry()? == geometry
@@ -276,11 +284,11 @@ impl SparkAdmission {
                     let catalog = cuteafd_loader::read_expert_catalog_view(&view)?;
                     tracing::info!(elapsed_ms = started.elapsed().as_millis(),
                         "Spark push admission catalog opened");
-                    if let Some(manifest) = manifest.as_deref() {
-                        super::memory::push_exlr8::prepare(&snapshot, &catalog, manifest, &layers, &assignments, offers, ranks.as_ref())
-                    } else if catalog.pmul1x().is_some() {
+                    if catalog.pmul1x().is_some() {
                         super::memory::push_pmul1x::prepare(&cuteafd_loader::push_load::PushClient::default(),
                             &snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
+                    } else if let Some(manifest) = manifest.as_deref() {
+                        super::memory::push_exlr8::prepare(&snapshot, &catalog, manifest, &layers, &assignments, offers, ranks.as_ref())
                     } else if catalog.exl3().is_some() {
                         super::memory::push_exl3::prepare(&snapshot, &catalog, &layers, &assignments, offers, ranks.as_ref())
                     } else if catalog.fp8().is_some() {

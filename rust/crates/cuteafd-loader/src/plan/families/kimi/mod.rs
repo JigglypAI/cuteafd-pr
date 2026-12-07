@@ -80,6 +80,7 @@ pub(super) struct Model {
     spec: ModelSpec,
     tensors: BTreeMap<String, Tensor>,
     vision_shapes: BTreeMap<String, Vec<usize>>,
+    has_vision_tensors: bool,
     /// Header byte counts by component.
     bytes: BTreeMap<Component, u64>,
     /// Every expected text tensor has a readable header.
@@ -119,6 +120,10 @@ fn text(name: &str) -> Option<&str> { name.strip_prefix(TEXT) }
 impl Model {
     fn open(checkpoint: &Checkpoint) -> Result<Self> {
         let cfg = KimiK3Config::from_hf(&checkpoint.config)?;
+        let native_exlr8_v4 = checkpoint.is_native_exlr8_v4();
+        let has_vision_tensors = checkpoint
+            .tensor_names()
+            .any(|name| name.starts_with("vision_tower.") || name.starts_with("mm_projector."));
         let vision_shapes=if checkpoint.config.get("vision_config").is_some() {
             crate::families::kimi_k3::vision::VisionContract::from_config(&checkpoint.config)?.tensor_shapes().into_iter().collect::<BTreeMap<_,_>>()
         }else{BTreeMap::new()};
@@ -183,15 +188,17 @@ impl Model {
                 add(format!("{m}.routed_expert_down_proj.weight"), vec![cfg.latent, h], DType::Bf16);
                 add(format!("{m}.routed_expert_up_proj.weight"), vec![h, cfg.latent], DType::Bf16);
                 add(format!("{m}.routed_expert_norm.weight"), vec![cfg.latent], DType::Bf16);
-                let shared = cfg.moe_intermediate * cfg.shared_experts;
-                for (proj, n, k) in [("gate", shared, h), ("up", shared, h), ("down", h, shared)] {
-                    add(format!("{m}.shared_experts.{proj}_proj.weight"), vec![n, k], DType::Bf16);
+                if !native_exlr8_v4 {
+                    let shared = cfg.moe_intermediate * cfg.shared_experts;
+                    for (proj, n, k) in [("gate", shared, h), ("up", shared, h), ("down", h, shared)] {
+                        add(format!("{m}.shared_experts.{proj}_proj.weight"), vec![n, k], DType::Bf16);
+                    }
                 }
             }
         }
         let spec = spec(&cfg, checkpoint);
         let mla = vec![Residency::default(); cfg.layers];
-        let mut model = Self { vision_shapes, cfg, spec, tensors, bytes: BTreeMap::new(), complete: true, expert_formats: Vec::new(),
+        let mut model = Self { vision_shapes, has_vision_tensors, cfg, spec, tensors, bytes: BTreeMap::new(), complete: true, expert_formats: Vec::new(),
             routed: RoutedWeights::from_checkpoint(checkpoint)?,
             coordinator: Residency::default(), frontends: [0; 2], mla,
             core: crate::families::kimi_k3::core::CoreInventory::default() };
@@ -213,6 +220,7 @@ impl Model {
             if let Some(role) = KIMI_K3.classify(&model.spec, &tensor.meta.name) {
                 *model.bytes.entry(role.component).or_default() += tensor.meta.byte_length;
                 if model.core.projections.contains_key(format::split_stem(&tensor.meta.name).0) { continue; }
+                if native_exlr8_v4 && role.component == Component::SharedExpert { continue; }
                 if let Some((layer, rest)) = text(&tensor.meta.name).and_then(|r| indexed(r, "layers."))
                     .filter(|_| role.component != Component::RoutedExpert) {
                     let stem = format::split_stem(&tensor.meta.name).0;
@@ -245,6 +253,14 @@ impl Model {
                 let ordinal = model.cfg.dense[..layer].iter().filter(|dense| !**dense).count();
                 model.frontends[ordinal % 2] += replicated;
             }
+        }
+        if native_exlr8_v4 {
+            let shared_tp1 = crate::plan::exlr8::v4::SharedPmulK2Layout::for_rank(0, 1)?;
+            let moe_layers = model.cfg.dense.iter().filter(|dense| !**dense).count() as u64;
+            let split_per_layer = (shared_tp1.packed_bytes() + shared_tp1.channel_scale_bytes()) as u64 * 3;
+            let replicated_per_layer = shared_tp1.block_scale_bytes() as u64 * 3 + shared_tp1.sign_bytes() as u64 * 2;
+            model.coordinator.split += split_per_layer * moe_layers;
+            model.coordinator.replicated += replicated_per_layer * moe_layers;
         }
         let mut formats = std::collections::BTreeSet::new();
         for tensor in &checkpoint.tensors {
@@ -405,6 +421,13 @@ impl Family for KimiK3 {
 impl FamilyModel for Model {
     fn contract_admission(&self) -> bool { true }
     fn spec(&self) -> &ModelSpec { &self.spec }
+    fn vision_mode(&self, mode: crate::plan::MediaMode) -> crate::plan::MediaMode {
+        if !self.has_vision_tensors && mode == crate::plan::MediaMode::Auto {
+            crate::plan::MediaMode::Off
+        } else {
+            mode
+        }
+    }
     /// Header-native K6 core tensors are served natively; there is no BF16 fallback.
     fn configure(&mut self) -> Result<(), ConfigError> {
         self.core.validate_runtime_groups(&self.cfg).map_err(ConfigError::from_anyhow)

@@ -668,7 +668,8 @@ mod tests {
         cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::KIMI_K3)
             .map_err(|_| anyhow::anyhow!("native packing gate requires isolated process"))?;
         let view = args.attention.selected_view.clone().map(Ok)
-            .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
+            .unwrap_or_else(|| args.attention.select_with_manifest(
+                &args.snapshot, args.exlr8_manifest.as_deref()))?;
         args.attention.validate_view(&view)?;
         let checkpoint = cuteafd_loader::plan::Checkpoint::coordinator_view(&view, false, false)?;
         super::super::startup::preflight(&checkpoint, &args.manifest, &args.native_lib)?;

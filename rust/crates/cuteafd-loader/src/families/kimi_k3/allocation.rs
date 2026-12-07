@@ -71,6 +71,9 @@ pub const CORE_PHASES: &[&[&str]] = &[
     &["K6 FFN gate", "K6 FFN up", "gate-up"],
     &["gate-up", "activated"],
     &["activated"],
+    &["shared k2 rot", "shared k2 gate", "shared k2 up"],
+    &["shared k2 gate", "shared k2 up", "gate-up"],
+    &["shared k2 rot", "activated"],
 ];
 pub const CORE_MEET_PLANES: [&str; 3] = ["K6 attention partial", "K6 FFN partial", "K6 reduced"];
 pub const ARENA_ALIGNMENT: usize = 1024;
@@ -367,7 +370,13 @@ impl NativeLaneLayout {
     /// remain separate allocations because the exchange stream reads them.
     pub fn with_core_stages(mut self, stages: BTreeMap<&'static str, usize>) -> Result<Self> {
         let mut transient = stages.iter().filter(|(name, _)| !CORE_MEET_PLANES.contains(name)
-            && !matches!(**name, "native attention F32 partial" | "native FFN F32 partial" | "native attention FP8 scratch"))
+            && !matches!(**name,
+                "native attention F32 partial"
+                | "native FFN F32 partial"
+                | "native attention FP8 scratch"
+                | "shared k2 partial"
+                | "shared k2 summed"
+                | "shared k2 egress"))
             .map(|(&name, &bytes)| (name, bytes)).collect::<Vec<_>>();
         transient.sort_by_key(|&(name, bytes)| (std::cmp::Reverse(bytes), name));
         ensure!(stages.keys().all(|name| !self.operands.contains_key(name)), "duplicate Kimi core arena operand");
@@ -406,11 +415,25 @@ impl NativeLaneLayout {
     /// Resolve optional larger split scratch to the fused scratch fallback used
     /// by the runtime. Every listed operand is live through that kernel boundary.
     pub fn core_phases(&self) -> Vec<Vec<&'static str>> {
-        CORE_PHASES.iter().map(|phase| phase.iter().map(|&name| match name {
-            "K6 KDA scratch" if !self.operands.contains_key(name) => "KDA scratch",
-            "K6 MLA scratch" if !self.operands.contains_key(name) => "MLA producer scratch",
-            _ => name,
-        }).collect()).collect()
+        CORE_PHASES
+            .iter()
+            .filter(|phase| {
+                !phase.iter().any(|name| name.starts_with("shared k2 "))
+                    || self.operands.contains_key("shared k2 rot")
+            })
+            .map(|phase| {
+                phase
+                    .iter()
+                    .map(|&name| match name {
+                        "K6 KDA scratch" if !self.operands.contains_key(name) => "KDA scratch",
+                        "K6 MLA scratch" if !self.operands.contains_key(name) => {
+                            "MLA producer scratch"
+                        }
+                        _ => name,
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     pub fn bytes(&self) -> Result<usize> {
@@ -796,6 +819,9 @@ pub fn baseline_demands_for_ranks_rows(cfg: &KimiK3Config, manifest: &serde_json
             .with_dsa(cfg, DsaScratch::from_manifest_rows(manifest, decode_rows)?)?
             .with_live_projection_rows(attention_heads, physical_ranks)?;
     }
+    if core.shared_pmul_k2 {
+        layout = layout.with_core_stages(core.shared_k2_stages(rows, unit, physical_ranks)?)?;
+    }
     let owners = crate::placement::attention::alternating_owners(
         cfg.attention.iter().map(|kind| (*kind == KimiAttention::Mla, None)), 0)?;
     // Enumerate and validate every capturable key; memory is the configured
@@ -813,7 +839,7 @@ pub fn baseline_demands_for_ranks_rows(cfg: &KimiK3Config, manifest: &serde_json
                 .into_iter().sum::<usize>() as u64, Basis::Exact));
         if physical_ranks == 2 {
             demands.push(exchange_demand(unit, rank as u8, 0)?);
-            if core.native_attention_split(physical_ranks) {
+            if core.needs_f32_peer_receive(physical_ranks) {
                 demands.push(core.native_attention_receive_demand(unit, rank as u8, physical_ranks)?);
             }
         }

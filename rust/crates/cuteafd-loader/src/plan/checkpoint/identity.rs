@@ -71,7 +71,10 @@ impl CheckpointIdentity {
     /// Native formats require an explicit selection; an HF publication cannot
     /// silently accept a native manifest. This is called by both bootstrap peers.
     pub fn from_snapshot(snapshot: &Path, manifest: Option<&str>) -> Result<Self> {
-        Self::from_view(&super::CheckpointView::select(snapshot, super::CoreView::Original)?, manifest)
+        Self::from_view(
+            &super::CheckpointView::select_with_manifest(snapshot, super::CoreView::Original, manifest)?,
+            manifest,
+        )
     }
 
     pub fn from_view(view: &super::CheckpointView, manifest: Option<&str>) -> Result<Self> {
@@ -112,6 +115,26 @@ impl CheckpointIdentity {
                 Some(ManifestIdentity {
                     name: name.into(),
                     sha256,
+                })
+            }
+            CheckpointFormat::Exlr8V4 => {
+                let v4 = view
+                    .exlr8_v4_manifest()
+                    .context("EXLR8 v4 bootstrap requires an explicit validated manifest")?;
+                ensure!(
+                    manifest == Some(v4.name.as_str()),
+                    "EXLR8 v4 bootstrap manifest {manifest:?} differs from selected view {:?}",
+                    v4.name
+                );
+                for relative in super::super::exlr8::v4::identity_dense_headers() {
+                    hash_file(&mut hash, snapshot, &relative, true)?;
+                }
+                let identity = view.pmul1x_catalog()?.identity();
+                hash.update(identity.as_bytes());
+                pmul1x_sha256 = Some(identity.to_owned());
+                Some(ManifestIdentity {
+                    name: v4.name.clone(),
+                    sha256: v4.sha256.clone(),
                 })
             }
         };

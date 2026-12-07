@@ -292,7 +292,7 @@ fn check_kimi_record(args: &PlanArgs, snapshot: &std::path::Path, family_config:
     let has_split_core = if is_k31 {
         true
     } else {
-        let view = args.attention.select(snapshot)?;
+        let view = args.attention.select_with_manifest(snapshot, args.exlr8_manifest.as_deref())?;
         cuteafd_loader::families::kimi_k3::core::CoreInventory::view_has_split_core(&view)?
     };
     formats.require_qualified_setup(IntegerKvSetup {
@@ -1324,13 +1324,18 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     };
     // Settings-only reads root config.json first so non-Hy4 families never touch MC manifests or
     // weight indices; Hy4/Hy4-flash then read their selected view's config metadata below.
-    let view = (!args.resolve_settings_only).then(|| args.attention.select(&snapshot)).transpose()?;
+    let cfg = launch_config(args.config.as_deref())?;
+    let effective_exlr8_manifest = args.exlr8_manifest.as_deref().or_else(|| {
+        cfg.get("EXLR8_MANIFEST").map(String::as_str).filter(|value| !value.is_empty())
+    });
+    let view = (!args.resolve_settings_only)
+        .then(|| args.attention.select_with_manifest(&snapshot, effective_exlr8_manifest))
+        .transpose()?;
     let legacy_exlr8 = view.as_ref().map(|view| view.is_legacy_exlr8()).transpose()?.unwrap_or(false);
     let mut family_config = match &view {
         Some(view) => view.config()?,
         None => cuteafd_loader::read_json_file::<serde_json::Value>(&snapshot.join("config.json"))?,
     };
-    let cfg = launch_config(args.config.as_deref())?;
     let family = if args.resolve_settings_only && (family_config["model_type"] == "glm5_next"
         || family_config["architectures"].as_array().is_some_and(|a| a.iter().any(|v| v == "Glm5NextForConditionalGeneration"))) {
         "glm5_flash"
@@ -1452,7 +1457,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         anyhow::ensure!(!args.require_ready, "EXLR8 is unsupported: add the kernels listed in the plan");
         return Ok(());
     }
-    anyhow::ensure!(args.exlr8_manifest.is_none(),
+    anyhow::ensure!(args.exlr8_manifest.is_none() || view.is_native_exlr8_v4(),
         "--exlr8-manifest requires an EXLR8 checkpoint");
     anyhow::ensure!(args.exlr8_prefill_activations.is_none(),
         "--exlr8-prefill-activations requires an EXLR8 checkpoint");
@@ -1691,9 +1696,17 @@ fn kimi_target_matches(snapshot: &std::path::Path) -> Result<bool> {
 }
 
 fn kimi_content_matches(snapshot: &std::path::Path, draft: &std::path::Path) -> Result<bool> {
+    kimi_content_matches_manifest(snapshot, draft, None)
+}
+
+fn kimi_content_matches_manifest(
+    snapshot: &std::path::Path,
+    draft: &std::path::Path,
+    exlr8_manifest: Option<&str>,
+) -> Result<bool> {
     let target: serde_json::Value = cuteafd_loader::read_json_file(&snapshot.join("config.json"))?;
     let drafter: serde_json::Value = cuteafd_loader::read_json_file(&draft.join("config.json"))?;
-    kimi_pair_metadata(&target, &drafter, snapshot)?;
+    kimi_pair_metadata_manifest(&target, &drafter, snapshot, exlr8_manifest)?;
     Ok(true)
 }
 
@@ -1715,7 +1728,17 @@ impl<'a> DraftPairDialect<'a> {
     }
 }
 
+#[cfg(test)]
 fn kimi_pair_metadata(target: &serde_json::Value, draft: &serde_json::Value, snapshot: &std::path::Path) -> Result<()> {
+    kimi_pair_metadata_manifest(target, draft, snapshot, None)
+}
+
+fn kimi_pair_metadata_manifest(
+    target: &serde_json::Value,
+    draft: &serde_json::Value,
+    snapshot: &std::path::Path,
+    exlr8_manifest: Option<&str>,
+) -> Result<()> {
     if let DraftPairDialect::Native {config,draft}=DraftPairDialect::read(draft)? {
         let text=target.get("text_config").unwrap_or(target);
         anyhow::ensure!(target["architectures"].as_array().is_some_and(|a|
@@ -1749,9 +1772,17 @@ fn kimi_pair_metadata(target: &serde_json::Value, draft: &serde_json::Value, sna
     let declared = verifier["name_or_path"].as_str().context("drafter pairing: verifier.name_or_path missing")?;
     let manifest = snapshot.join("cuteafd-mc.json");
     let mc: serde_json::Value = if manifest.is_file() { cuteafd_loader::read_json_file(&manifest)? } else { serde_json::Value::Null };
+    let v4_source = match exlr8_manifest {
+        Some(selected) if cuteafd_loader::plan::exlr8::v4::recognizes(snapshot)? => {
+            Some(cuteafd_loader::plan::exlr8::v4::manifest_source_repo(snapshot, selected)?)
+        }
+        _ => None,
+    };
     let hub_identity = snapshot.components().find_map(|part| part.as_os_str().to_str()?.strip_prefix("models--")
         .map(|name| name.replace("--", "/")));
-    let identity = mc["source"]["repo"].as_str().or_else(|| target["_name_or_path"].as_str().filter(|s| !s.is_empty()))
+    let identity = mc["source"]["repo"].as_str()
+        .or(v4_source.as_deref())
+        .or_else(|| target["_name_or_path"].as_str().filter(|s| !s.is_empty()))
         .or(hub_identity.as_deref()).context("drafter pairing: target model identity missing (source.repo or _name_or_path)")?;
     // Organization aliases preserve the declared model name (official and verifier mirrors).
     let model_name = |id: &str| id.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_ascii_lowercase();
@@ -1809,7 +1840,7 @@ fn resolve_kimi_content(args: &PlanArgs, snapshot: &std::path::Path,
     if selection.value != "dspark" { return Ok(false); }
     let draft = require_default_drafter(args, cfg, cuteafd_core::launch_settings::KIMI_K31_DSPARK,
         Some(cuteafd_core::launch_settings::KIMI_K31_DSPARK_REVISION))?;
-    kimi_content_matches(snapshot, &draft)
+    kimi_content_matches_manifest(snapshot, &draft, args.exlr8_manifest.as_deref())
 }
 
 fn kimi_qualification<'a>(args: &'a PlanArgs, _cfg: &'a std::collections::BTreeMap<String, String>)
@@ -1934,9 +1965,13 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
 /// Never execute a shell configuration while constructing a file inventory.
 fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs> {
     use cuteafd_loader::plan::MediaMode;
-    let inventory = cuteafd_loader::plan::checkpoint::Checkpoint::inventory_view(&args.attention.select(snapshot)?)?;
-    let family = cuteafd_loader::plan::family::detect(&inventory).context("unsupported checkpoint family")?.id();
     let cfg = launch_config(args.config.as_deref())?;
+    let effective_exlr8_manifest = args.exlr8_manifest.as_deref().or_else(|| {
+        cfg.get("EXLR8_MANIFEST").map(String::as_str).filter(|value| !value.is_empty())
+    });
+    let inventory = cuteafd_loader::plan::checkpoint::Checkpoint::inventory_view(
+        &args.attention.select_with_manifest(snapshot, effective_exlr8_manifest)?)?;
+    let family = cuteafd_loader::plan::family::detect(&inventory).context("unsupported checkpoint family")?.id();
     if let Some(model) = cfg.get("MODEL_ID") {
         if !PathBuf::from(&args.model).is_dir() {
             anyhow::ensure!(model == &args.model, "--config MODEL_ID={model} differs from {}", args.model);

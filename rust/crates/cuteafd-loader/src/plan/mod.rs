@@ -1231,8 +1231,11 @@ fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn Famil
     // Routed-expert operands by label, for the placement contract.
     let mut routed_operands: BTreeMap<String, QuantOperand> = BTreeMap::new();
     for (component, tensors) in &by_component {
-        if *component == Component::RoutedExpert && checkpoint.view.as_ref().and_then(|view| view.hybrid_codec())
-            == Some(checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
+        if (*component == Component::RoutedExpert
+            && checkpoint.view.as_ref().and_then(|view| view.hybrid_codec())
+                == Some(checkpoint::Exlr8Codec::Pmul1xF16K1p5))
+            || (*component == Component::SharedExpert && checkpoint.is_native_exlr8_v4())
+        {
             // These are physical records of a complete layer, including an index and checksums.
             // The v4 catalog validates their relationships. A scalar sign or checksum record
             // cannot be detected independently as a generic weight operand.
@@ -1246,14 +1249,19 @@ fn report_census(checkpoint: &Checkpoint, family: &dyn Family, model: &dyn Famil
                     rejected += 1;
                     if rejections.len() < REJECTIONS_KEPT {
                         rejections.push(Rejection { tensor: tensor.meta.name.clone(),
-                            reason: "PMUL1x routed record has no layer assignment".into() });
+                            reason: "PMUL1x record has no layer assignment".into() });
                     }
                 }
             }
+            let format_label = if *component == Component::SharedExpert {
+                exlr8::v4::SHARED_PMUL_FORMAT
+            } else {
+                families::kimi::PMUL_FORMAT
+            };
             components.insert(*component, ComponentCensus {
                 tensors: tensors.len(), groups: layers.len(),
                 source_bytes: tensors.iter().map(|tensor| tensor.meta.byte_length).sum(),
-                formats: BTreeMap::from([(families::kimi::PMUL_FORMAT.into(), layers.len())]),
+                formats: BTreeMap::from([(format_label.into(), layers.len())]),
                 rejected, rejections,
             });
             continue;

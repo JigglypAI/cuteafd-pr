@@ -72,6 +72,45 @@ def test_kimi_pmul_scope_uses_mc_selected_routed_codec(tmp_path):
         aot.family_scopes([card], None)
 
 
+def test_kimi_pmul_scope_supports_native_exlr8_v4_manifest(tmp_path):
+    import struct
+    # Offline scope derivation (no snapshot present): EXLR8_MANIFEST selects PMUL, never GLM EXLR8 v2.
+    offline_card = {"family": "kimi_k3", "resolved_values": {
+        "MODEL_ID": "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5", "EXLR8_MANIFEST": "k1p5", "SPARK_COUNT": "6", "RTX_GPUS": "2"}}
+    derived = aot.family_scopes([offline_card], None)
+    assert derived["CUTEAFD_WIP_KIMIK3_AOT"] == "ON"
+    assert derived["CUTEAFD_WIP_REQUIRES_PMUL"] == "1"
+    assert "CUTEAFD_WIP_EXLR8_AOT" not in derived
+    assert derived["CUTEAFD_WIP_EXPERT_FAMILIES"] == derived["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == ""
+    assert derived["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
+
+    # Local synthetic native EXLR8 v4 Kimi snapshot validates header + manifest and rejects CORE_VIEW != original.
+    (tmp_path / "experts").mkdir()
+    (tmp_path / "manifests").mkdir()
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "kimi_k31", "architectures": ["KimiK31ForConditionalGeneration"]}))
+    header = json.dumps({"__metadata__": {"format": "exlr8-v4", "scheme": "exlr8-trellis-v4", "model": "KimiK31ForConditionalGeneration"}}).encode()
+    (tmp_path / "experts/exlr8-layer-001.index.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+    manifest = {"format": "exlr8-v4-manifest", "name": "k1p5", "version": "1",
+                "requires": {"trellis": ["k1p5 pmul1x-f16", "k2 pmul1x-f16"], "stores": [], "mixing": "none"}}
+    (tmp_path / "manifests/exlr8-manifest-k1p5.json").write_text(json.dumps(manifest))
+
+    local_card = {"family": "kimi_k3", "resolved_values": {
+        "MODEL_ID": str(tmp_path), "EXLR8_MANIFEST": "k1p5", "SPARK_COUNT": "6", "RTX_GPUS": "2"}}
+    local_derived = aot.family_scopes([local_card], None)
+    assert local_derived["CUTEAFD_WIP_KIMIK3_AOT"] == "ON"
+    assert local_derived["CUTEAFD_WIP_REQUIRES_PMUL"] == "1"
+    assert "CUTEAFD_WIP_EXLR8_AOT" not in local_derived
+
+    with pytest.raises(ValueError, match="requires EXLR8_MANIFEST"):
+        aot.family_scopes([{"family": "kimi_k3", "resolved_values": {"MODEL_ID": str(tmp_path), "SPARK_COUNT": "6"}}], None)
+    with pytest.raises(ValueError, match="requires CORE_VIEW=original"):
+        aot.family_scopes([{"family": "kimi_k3", "resolved_values": {
+            "MODEL_ID": str(tmp_path), "EXLR8_MANIFEST": "k1p5", "CORE_VIEW": "k8-compact", "SPARK_COUNT": "6"}}], None)
+    with pytest.raises(ValueError, match="missing EXLR8 v4 manifest"):
+        aot.family_scopes([{"family": "kimi_k3", "resolved_values": {
+            "MODEL_ID": str(tmp_path), "EXLR8_MANIFEST": "bogus", "SPARK_COUNT": "6"}}], None)
+
+
 def test_kimi_scope_requests_shared_vision_but_no_v41_exports():
     derived = scopes('kimi_k3', 'Kimi-K3-EXL3-K2', 6)
     assert derived['CUTEAFD_WIP_KIMIK3_AOT'] == 'ON'

@@ -425,6 +425,11 @@ impl CoreViewArgs {
     pub fn select(&self, snapshot: &std::path::Path) -> anyhow::Result<cuteafd_loader::plan::checkpoint::CheckpointView> {
         cuteafd_loader::plan::checkpoint::CheckpointView::select(snapshot, self.mode())
     }
+    pub fn select_with_manifest(&self, snapshot: &std::path::Path, exlr8_manifest: Option<&str>)
+        -> anyhow::Result<cuteafd_loader::plan::checkpoint::CheckpointView> {
+        cuteafd_loader::plan::checkpoint::CheckpointView::select_with_manifest(
+            snapshot, self.mode(), exlr8_manifest)
+    }
 }
 
 /// The served core identity a card and fidelity pairing read: `core-view`, its fingerprint,

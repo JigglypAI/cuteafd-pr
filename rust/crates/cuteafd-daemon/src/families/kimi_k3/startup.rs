@@ -399,7 +399,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let reserves: [u64; RANKS] = std::array::from_fn(|rank|
         graph_policies.get(rank).map_or(0, |policy| policy.bytes));
     let mut fixed = if RANKS == 2 { exchange_demands(unit, diagnostics)? } else { vec![] };
-    if core.native_attention_split(RANKS) {
+    if core.needs_f32_peer_receive(RANKS) {
         for rank in 0..RANKS {
             fixed.push(core.native_attention_receive_demand(unit, rank as u8, RANKS)?);
         }

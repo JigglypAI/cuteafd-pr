@@ -38,7 +38,12 @@ pub(super) fn apply_worker_selection(config: &mut NativeExpertServiceConfig,
 pub(super) fn admit_worker_selection(config: &mut NativeExpertServiceConfig,
     selection: &cuteafd_transport::worker_selection::WorkerSelection, catalog: &OfficialV41Catalog) -> Result<()> {
     if catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
-        ensure!(config.exlr8_manifest.is_none(), "Kimi PMUL1x-F16 has no v2 worker manifest");
+        if catalog.format() == cuteafd_loader::plan::checkpoint::CheckpointFormat::Exlr8V4 {
+            ensure!(config.exlr8_manifest.is_some(),
+                "native EXLR8 v4 Kimi PMUL1x-F16 worker requires --exlr8-manifest");
+        } else {
+            ensure!(config.exlr8_manifest.is_none(), "Kimi PMUL1x-F16 has no v2 worker manifest");
+        }
         crate::shared::spark_topology::require_pmul1x_admission(
             selection.model().context("Kimi PMUL1x-F16 worker requires typed model admission")?,
             cuteafd_core::spark_reply::requested())?;
@@ -437,7 +442,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     );
     // The checkpoint fixes the process expert geometry before the native
     // library loads, so its helpers and every wire size agree with it.
-    let view = config.attention.select(&config.snapshot)?;
+    let view = config.attention.select_with_manifest(&config.snapshot, config.exlr8_manifest.as_deref())?;
     let inventory = cuteafd_loader::plan::Checkpoint::inventory_view(&view)?;
     let family = cuteafd_loader::plan::family::detect(&inventory).map_or("", |family| family.id());
     config.attention.validate_view(&view)?;

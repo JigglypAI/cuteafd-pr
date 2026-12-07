@@ -72,6 +72,7 @@ struct CorePair {
 
 enum CorePush {
     Bf16(CuteafdDeviceBuffer),
+    F32(CuteafdDeviceBuffer),
     Narrow { source: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer },
 }
 
@@ -89,6 +90,7 @@ impl CorePair {
         let mut prepare = |rank: usize| -> Result<CorePush> {
             match self.partials[rank] {
                 CorePartial::K6Bf16(source) => Ok(CorePush::Bf16(source)),
+                CorePartial::SharedK2F32(source) => Ok(CorePush::F32(source)),
                 CorePartial::NativeF32(source) => {
                     let output = narrow(rank)?;
                     crate::shared::peer_split::validate_narrow_partial(source.device_id, source, output, self.shape.elements)?;
@@ -1015,7 +1017,7 @@ impl<'e, 'a, 's> Bindings<'e, 'a, 's> {
             if rank == 1 && fault::take() { return self.inject_half_issued_failure(); }
             self.protocol.producers(self.lane, rank)?;
             match push {
-                CorePush::Bf16(buffer) => exchange.push(rank, self.lane, buffer.ptr, buffer.bytes)?,
+                CorePush::Bf16(buffer) | CorePush::F32(buffer) => exchange.push(rank, self.lane, buffer.ptr, buffer.bytes)?,
                 CorePush::Narrow { source, output } => exchange.push_partial(rank, self.lane, source, output, pair.shape.elements)?,
             }
         }

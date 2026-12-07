@@ -69,3 +69,34 @@ def test_release_waits_for_both_exports_before_assembling_pmul_image(tmp_path):
     assert result.returncode == 8
     assert "both release exports must include PMUL programs" in result.stderr
     assert after_join.index("package-pmul-programs.py") < after_join.index("build_coordinator_image")
+
+
+def test_kimi_k2_shared_aot_exports_match_pinned_sparkinfer_contract():
+    import sys
+    from types import ModuleType
+    old_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        pkg = ModuleType("_test_pmul_k2_pkg")
+        pkg.__path__ = []
+        sys.modules[pkg.__name__] = pkg
+        base = ROOT / "third_party/sparkinfer/b12x/integration/cuteafd"
+        for mod_name in ("pmul_contract", "pmul_k2_contract"):
+            full = f"{pkg.__name__}.{mod_name}"
+            spec = importlib.util.spec_from_file_location(full, base / f"{mod_name}.py")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[full] = mod
+            spec.loader.exec_module(mod)
+        inventory = sys.modules[f"{pkg.__name__}.pmul_k2_contract"].inventory
+    finally:
+        sys.dont_write_bytecode = old_bytecode
+    expected = {spec.name: spec for spec in inventory()}
+    assert len(expected) == 24
+    aot_text = (ROOT / "python/tools/aot/export_b12x_dsv4_aot.py").read_text()
+    assert 'def kimi_pmul_k2_shared_programs():' in aot_text
+    assert 'work += [("kimi_pmul1x_k2_shared", *item) for item in kimi_pmul_k2_shared_programs()]' in aot_text
+    for name, spec in expected.items():
+        assert name.startswith("kimi_pmul1x_k2_shared_")
+        geom = spec.geometry()
+        assert geom["abi_version"] == 1 and geom["sm"] == 120 and geom["role"] == "coordinator"
+        assert geom["max_rows"] == (64 if spec.live else 4096)
