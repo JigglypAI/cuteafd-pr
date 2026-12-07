@@ -115,19 +115,52 @@ def fixture(tokens):
     return gh, gw, np.ascontiguousarray(rgb)
 
 
-def fixture_cases(tokens, manifest, cap):
-    """Use existing generated RGB curves plus immutable real-panel images, not fake oracle rows."""
+APPROVED_FIXTURE_IDS = frozenset(f"vision{i:02d}" for i in range(8))
+APPROVED_G6_FIXTURE_IDS = frozenset({
+    "vision00", "vision01", "vision02", "vision03",
+    "vision04", "vision05", "vision06", "ui-settings", "ui-ide",
+})
+
+
+def _approved_manifest_hashes(schema):
+    font_sha = hashlib.sha256((ROOT / "rust/crates/cuteafd-bench/assets/fonts/DejaVuSansMono.ttf").read_bytes()).hexdigest()
+    gen_path = (
+        ROOT / "scripts/bench/generate-media-fixtures.py"
+        if schema == "cuteafd.media.fixtures/1"
+        else ROOT / "scripts/bench/generate-media-g6.py"
+    )
+    gen_sha = hashlib.sha256(gen_path.read_bytes()).hexdigest()
+    return font_sha, gen_sha
+
+
+def fixture_cases(tokens, manifest, cap, *, expected_sha256=None):
+    """Use existing generated RGB curves plus approved first-party real-panel images, not fake oracle rows."""
     cases = {str(n): fixture(n) for n in tokens}
     if manifest is None:
         return cases, None
     from PIL import Image, ImageOps
     raw = manifest.read_bytes()
+    manifest_sha = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and manifest_sha != expected_sha256:
+        raise ValueError(f"real fixture manifest sha256 {manifest_sha} != expected {expected_sha256}")
     doc = json.loads(raw)
-    if doc.get("schema") not in ("cuteafd.media.fixtures/1", "cuteafd.media.g6/1"):
+    schema = doc.get("schema")
+    if schema not in ("cuteafd.media.fixtures/1", "cuteafd.media.g6/1"):
         raise ValueError("unsupported real fixture manifest")
-    if not doc.get("fixtures"):
+    entries = doc.get("fixtures")
+    if not isinstance(entries, list) or not entries:
         raise ValueError("empty real fixture manifest")
-    for entry in doc["fixtures"]:
+    expected_ids = APPROVED_FIXTURE_IDS if schema == "cuteafd.media.fixtures/1" else APPROVED_G6_FIXTURE_IDS
+    actual_ids = [entry.get("id") for entry in entries if isinstance(entry, dict)]
+    if len(actual_ids) != len(expected_ids) or set(actual_ids) != expected_ids:
+        raise ValueError("Qwen MoE qualification requires the full approved real fixture set")
+    expected_font_sha, expected_gen_sha = _approved_manifest_hashes(schema)
+    if doc.get("font_sha256") != expected_font_sha or doc.get("generator_sha256") != expected_gen_sha:
+        raise ValueError("real fixture manifest provenance hashes differ from approved first-party generator")
+    if schema == "cuteafd.media.g6/1":
+        if doc.get("version") != "g6-v1" or doc.get("owned_content") is not True or not doc.get("source_manifest_sha256"):
+            raise ValueError("invalid G6 real fixture manifest provenance")
+    for entry in entries:
         name = "real-" + entry["id"]
         if not name.replace("-", "").replace("_", "").isalnum() or name in cases:
             raise ValueError("invalid or repeated fixture id")
@@ -140,7 +173,7 @@ def fixture_cases(tokens, manifest, cap):
             if h % 32 or w % 32 or not (1 <= h*w//1024 <= cap):
                 raise ValueError("native tower fixture requires a pre-sized, merged-grid image")
             cases[name] = (h//16, w//16, np.ascontiguousarray(np.asarray(image)))
-    return cases, hashlib.sha256(raw).hexdigest()
+    return cases, manifest_sha
 
 
 def normalization_lut():
@@ -199,7 +232,10 @@ def run(args):
     if family == MOE_FAMILY and not args.native_only:
         if args.fixture_manifest is None or set(args.tokens) != {255, 256, 1024}:
             raise ValueError("MoE G2 gate requires the real fixture manifest and 255/256/1024-token curves")
-    cases, fixture_sha = fixture_cases(args.tokens, args.fixture_manifest, cap)
+    cases, fixture_sha = fixture_cases(
+        args.tokens, args.fixture_manifest, cap,
+        expected_sha256=args.expected_fixture_manifest_sha256,
+    )
     tensors = read_visual(args.snapshot)
     spec, blob = pack_spec(cfg, tensors)
     lib = C.CDLL(str(args.library))
@@ -319,6 +355,7 @@ if __name__ == "__main__":
     for name in ("snapshot","library","output"): p.add_argument("--"+name,type=Path,required=True)
     p.add_argument("--tokens",type=int,nargs="+",choices=(255,256,1024,2048,4096),default=None)
     p.add_argument("--fixture-manifest",type=Path,help="pinned generate-media-fixtures or G6 manifest (required for MoE G2)")
+    p.add_argument("--expected-fixture-manifest-sha256",help="optional expected sha256 digest of --fixture-manifest")
     p.add_argument("--dump-stages",type=Path,help="diagnostic-only native/FP32/BF16 observer arrays")
     p.add_argument("--native-only",action="store_true")
     raise SystemExit(run(p.parse_args()))

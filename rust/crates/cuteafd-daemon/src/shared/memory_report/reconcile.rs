@@ -186,6 +186,14 @@ fn admitted_devices(inputs: &Value) -> Option<&Vec<Value>> {
     inputs.get("memory_reconciliation_provenance")?.get("devices")?.as_array()
 }
 
+fn has_spark_preweight_opt_in(inputs: &Value) -> bool {
+    inputs
+        .get("memory_reconciliation_provenance")
+        .and_then(|prov| prov.get("spark_preweight"))
+        .and_then(Value::as_array)
+        .is_some()
+}
+
 /// Ready runs on a helper thread; first-request runs only once, after completed
 /// request retirement. Neither path creates a primary context or synchronizes a
 /// partial multi-rank submission.
@@ -197,7 +205,9 @@ fn admitted_devices(inputs: &Value) -> Option<&Vec<Value>> {
 /// scheduler loop, guards its own call).
 pub(crate) fn capture(stage: &str) {
     let inputs = memory_ledger::fault::inputs();
-    if admitted_devices(&inputs).is_none() { return; }
+    if admitted_devices(&inputs).is_none() && !has_spark_preweight_opt_in(&inputs) {
+        return;
+    }
     let worker_samples = workers().lock().unwrap_or_else(|e| e.into_inner()).clone();
     let graph_samples = crate::shared::decode_graph::device::snapshots();
     let Some(value) = capture_with(stage, &inputs, &worker_samples,
@@ -258,13 +268,26 @@ pub(crate) fn expectation_from_provenance(
     // Only families that explicitly opt in by publishing the `spark_preweight` witness array
     // (including `[]` on 0-Spark Qwen4 runs) are auto-qualified.
     let spark_preweight = provenance.get("spark_preweight").and_then(Value::as_array)?;
-    let rtx_ranks = provenance.get("devices")?.as_array()?.len();
+    let mut malformed_provenance = Vec::new();
+    let rtx_ranks = match provenance.get("devices") {
+        Some(Value::Array(devices)) => devices.len(),
+        Some(other) => {
+            malformed_provenance.push(format!(
+                "malformed devices: expected array, got {other}"
+            ));
+            0
+        }
+        None => {
+            malformed_provenance.push("missing devices array in provenance".into());
+            0
+        }
+    };
     let spark_ranks = provenance
         .get("spark_world")
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(0);
-    if rtx_ranks == 0 && spark_ranks == 0 {
+    if rtx_ranks == 0 && spark_ranks == 0 && malformed_provenance.is_empty() {
         return None;
     }
     // Derive media ranks from `spark_preweight` post-media witnesses so `validate_serving_encoder`
@@ -277,7 +300,6 @@ pub(crate) fn expectation_from_provenance(
     // Read expected Spark worker sessions strictly from the independent `bound_spark_sessions`
     // field (never from `spark_preweight`) so stale witnesses, missing bound sessions, or
     // malformed entries fail closed with explicit diagnostics.
-    let mut malformed_provenance = Vec::new();
     let expected_spark_sessions = match provenance.get("bound_spark_sessions") {
         Some(Value::Array(sessions)) if spark_ranks > 0 || !sessions.is_empty() => {
             let mut parsed = Vec::with_capacity(sessions.len());
@@ -373,7 +395,11 @@ pub(crate) fn capture_and_qualify_with(
 fn capture_with(stage: &str, inputs: &Value, worker_samples: &BTreeMap<u32, Value>,
     sample_device: &impl Fn(i32) -> anyhow::Result<Option<(usize, usize, usize)>>,
     graph_charge: &impl Fn(i32, Option<(usize, usize, usize)>) -> Option<(u64, u64)>) -> Option<Value> {
-    let devices = admitted_devices(inputs)?;
+    let devices: &[Value] = match admitted_devices(inputs) {
+        Some(devices) => devices.as_slice(),
+        None if has_spark_preweight_opt_in(inputs) => &[],
+        None => return None,
+    };
     let provenance = &inputs["memory_reconciliation_provenance"];
     let mut rows = Vec::new();
     for (key, value) in inputs.as_object().into_iter().flatten().filter(|(key, _)| key.starts_with("device.")) {
@@ -913,13 +939,14 @@ pub(crate) fn qualify_snapshot(
                         witness.sampled_free_bytes
                     ));
                 }
+                let negative_baseline_drift_enforced = enforce_expert_delta || !same_pid_quiet;
                 let baseline_drift = i128::from(worker_baseline) - i128::from(witness.admitted_free_bytes);
                 if baseline_drift > bound {
                     violations.push(format!(
                         "{name} pre-media worker baseline ({worker_baseline}) exceeds admitted_free_bytes ({}) beyond bound {bound} (drift={baseline_drift})",
                         witness.admitted_free_bytes
                     ));
-                } else if baseline_drift < -bound && (enforce_expert_delta || !same_pid_quiet) {
+                } else if baseline_drift < -bound && negative_baseline_drift_enforced {
                     violations.push(format!(
                         "{name} pre-media worker baseline ({worker_baseline}) dropped below admitted_free_bytes ({}) beyond bound {bound} (drift={baseline_drift}, same_pid_quiet={same_pid_quiet})",
                         witness.admitted_free_bytes
@@ -938,7 +965,7 @@ pub(crate) fn qualify_snapshot(
                     interval1_planned_vision_bytes: None,
                     interval1_effective_expert_free_bytes: None,
                     interval2_baseline_drift_bytes: baseline_drift,
-                    interval2_baseline_drift_enforced: enforce_expert_delta,
+                    interval2_baseline_drift_enforced: negative_baseline_drift_enforced,
                     preweight_to_baseline_device_delta_bytes: pw_device_delta,
                     preweight_to_baseline_pinned_delta_bytes: pw_pinned_delta,
                     preweight_to_baseline_rss_delta_bytes: pw_rss_delta,
@@ -994,7 +1021,7 @@ pub(crate) fn qualify_snapshot(
                         interval1_planned_vision_bytes: planned_vision,
                         interval1_effective_expert_free_bytes: None,
                         interval2_baseline_drift_bytes: baseline_drift,
-                        interval2_baseline_drift_enforced: enforce_expert_delta,
+                        interval2_baseline_drift_enforced: false,
                         preweight_to_baseline_device_delta_bytes: pw_device_delta,
                         preweight_to_baseline_pinned_delta_bytes: pw_pinned_delta,
                         preweight_to_baseline_rss_delta_bytes: pw_rss_delta,
@@ -1071,11 +1098,12 @@ pub(crate) fn qualify_snapshot(
                 }
 
                 // Interval 2: post-media worker baseline -> ready (like phase to like phase; NEVER compare against F_admit).
+                let negative_baseline_drift_enforced = enforce_expert_delta || !same_pid_quiet;
                 if baseline_drift > bound {
                     violations.push(format!(
                         "{name} Interval 2 worker post-media baseline ({worker_baseline}) exceeds witness post_media_free ({post_media}) beyond bound {bound} (drift={baseline_drift})"
                     ));
-                } else if baseline_drift < -bound && (enforce_expert_delta || !same_pid_quiet) {
+                } else if baseline_drift < -bound && negative_baseline_drift_enforced {
                     violations.push(format!(
                         "{name} Interval 2 worker post-media baseline ({worker_baseline}) dropped below witness post_media_free ({post_media}) beyond bound {bound} (drift={baseline_drift}, same_pid_quiet={same_pid_quiet})"
                     ));
@@ -1102,7 +1130,7 @@ pub(crate) fn qualify_snapshot(
                     interval1_planned_vision_bytes: Some(planned_vision),
                     interval1_effective_expert_free_bytes: effective_expert_free,
                     interval2_baseline_drift_bytes: baseline_drift,
-                    interval2_baseline_drift_enforced: enforce_expert_delta,
+                    interval2_baseline_drift_enforced: negative_baseline_drift_enforced,
                     preweight_to_baseline_device_delta_bytes: pw_device_delta,
                     preweight_to_baseline_pinned_delta_bytes: pw_pinned_delta,
                     preweight_to_baseline_rss_delta_bytes: pw_rss_delta,
@@ -2492,6 +2520,30 @@ mod tests {
         assert!(report.violations.iter().any(|v| v.contains("forbidden nonzero other_bytes")), "{:?}", report.violations);
         assert!(report.violations.iter().any(|v| v.contains("failed drift check")), "{:?}", report.violations);
         assert_eq!(snap["qualification"]["passed"], false);
+
+        // (c) Review #1199 I1: once `spark_preweight` opts in, missing or malformed `devices` must
+        // fail closed instead of returning `None` (`qualification: null`).
+        for (label, bad_prov) in [
+            ("missing devices", json!({"schema_version": 1, "family": "qwen4_moe", "spark_world": 0, "spark_preweight": []})),
+            ("malformed devices", json!({"schema_version": 1, "family": "qwen4_moe", "devices": "bad", "spark_world": 0, "spark_preweight": []})),
+        ] {
+            let exp = expectation_from_provenance(&bad_prov, false)
+                .unwrap_or_else(|| panic!("{label} must still produce fail-closed expectation"));
+            assert!(!exp.malformed_provenance.is_empty(), "{label} must record malformed provenance");
+            let bad_inputs = json!({"memory_reconciliation_provenance": bad_prov});
+            let mut bad_snap = json!({"schema_version": 1, "ready": null, "first_request": null, "qualification": null});
+            let bad_report = capture_and_qualify_with(
+                &mut bad_snap,
+                "ready",
+                &bad_inputs,
+                &BTreeMap::new(),
+                &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+                &|_, _| Some((100 << 20, 100 << 20)),
+            ).unwrap_or_else(|| panic!("{label} must emit failed qualification report"));
+            assert!(!bad_report.passed, "{label} must fail closed");
+            assert!(bad_report.violations.iter().any(|v| v.contains("devices")), "{label}: {:?}", bad_report.violations);
+            assert_eq!(bad_snap["qualification"]["passed"], false);
+        }
 
         Ok(())
     }

@@ -682,6 +682,19 @@ def test_moe_real_fixture_panel_and_tail(tmp_path):
     assert cases["255"][:2] == (30, 34)
     assert cases["real-vision00"][:2] == (32, 32)
     assert cases["1024"][0] * cases["1024"][1] == 4096
+    # Review #1199 I2: hand-picked subsets, tampered generator provenance, and digest mismatches fail closed.
+    import json
+    raw_doc = json.loads(manifest.read_text())
+    subset_manifest = tmp_path / "subset.json"
+    subset_manifest.write_text(json.dumps({**raw_doc, "fixtures": raw_doc["fixtures"][:1]}))
+    with pytest.raises(ValueError, match="full approved real fixture set"):
+        gate.fixture_cases([255, 256, 1024], subset_manifest, 1024)
+    tampered_gen = tmp_path / "tampered-gen.json"
+    tampered_gen.write_text(json.dumps({**raw_doc, "generator_sha256": "0" * 64}))
+    with pytest.raises(ValueError, match="provenance hashes differ"):
+        gate.fixture_cases([255, 256, 1024], tampered_gen, 1024)
+    with pytest.raises(ValueError, match="sha256"):
+        gate.fixture_cases([255, 256, 1024], manifest, 1024, expected_sha256="f" * 64)
     (tmp_path / "code0.png").write_bytes(b"tampered")
     with pytest.raises(ValueError, match="fixture bytes differ"):
         gate.fixture_cases([255], manifest, 1024)
