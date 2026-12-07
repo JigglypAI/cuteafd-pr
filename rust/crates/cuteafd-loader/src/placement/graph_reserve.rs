@@ -3,6 +3,20 @@ use crate::serving_capacity::glm_graphs::GlmPrewarmFamily;
 use cuteafd_core::memory_policy::{Size, SizeError};
 
 /// Measured C1 working-set inputs for GLM 5.3 / ML4 exact-row rank-local decode graphs.
+///
+/// Exact-row reserves stay the charge for every bucket mode: the reserve is admitted before
+/// buckets resolve, and `DECODE_GRAPH_BUCKETS=off` (or `auto` falling back to exact rows)
+/// still needs them. Measured Stage 2 zero-waste buckets-on `graph_arena_bytes` / `C1..C16`
+/// plateau census (`#315`, `peerswarm.state/work/data/2026/12/06/glm5-live-315-qual/STAGE2_REPORT.md`),
+/// in MiB (`ready = 0` on all runs):
+/// - `glm53-min` (`rtx0`): `first_request` 18 (off 64), `C1..C16` plateau 76 (off 252, -69.8%,
+///   reserve 278).
+/// - `glm53-max` (`rtx0/rtx1`): `first_request` 40/40 (off 126/122), `C1..C16` plateau 146/142
+///   (off 422/434, -66.4% combined / -65.4% and -67.3% per rank, reserve 454/458).
+/// - `ml4-min` (`rtx0`): `first_request` 20 (off 28), `C1..C16` plateau 74 (off 280, -73.6%,
+///   reserve 300).
+/// - `ml4-max` (`rtx0/rtx1`): `first_request` 60/60 (off 124/122), `C1..C16` plateau 216/212
+///   (off 346/340, -37.6%, reserve 396/394).
 pub fn glm_default(family: GlmPrewarmFamily, ranks: usize, rank: usize) -> WorkingSet {
     crate::serving_capacity::glm_graphs::glm_working_set(family, ranks, rank)
 }

@@ -1200,15 +1200,16 @@ impl<'a> GlmEngine<'a> {
         else { self.cfg.program_family() }
     }
 
-    /// Whether GLM 5.3 / Mistral Large 4 zero-waste `*d_live_rows` bucketed decode graphs have
-    /// cleared physical bitwise `spec == decode`, fidelity, graph VRAM, and ABBA (`>= 0.98`)
-    /// qualification (#315). Until then `auto` stays exact-row and only an explicit
-    /// `--decode-graph-buckets on` (`DECODE_GRAPH_BUCKETS=on`) captures buckets (failing closed
-    /// on any missing `*_live` program/ABI or straddled projection threshold).
-    pub(crate) const QUALIFIED: bool = false;
+    /// GLM 5.3 and Mistral Large 4 zero-waste `*d_live_rows` bucketed decode graphs have cleared
+    /// physical bitwise `spec == decode`, fidelity, graph VRAM (`-37.6%` to `-73.6%`), and Stage 2
+    /// matched ABBA (`16/16` identical-prompt cells `0.9816–1.0071`, `0` Pass-2 captures, `0` eager
+    /// fallbacks) qualification (#315). `auto` captures buckets when every required `*_live`
+    /// program/ABI is present and projection thresholds align, and keeps exact-row graphs
+    /// otherwise; `on` fails closed on anything missing; `off` stays exact-row.
+    pub(crate) const QUALIFIED: bool = true;
 
-    /// Resolves the effective bucket mode for GLM 5.3 / ML4: `auto` stays exact-row until
-    /// [`Self::QUALIFIED`] is flipped to `true`.
+    /// Resolves the effective bucket mode for GLM 5.3 / ML4: `auto` on an unqualified build stays
+    /// exact-row.
     pub(crate) fn effective_mode(requested: DecodeGraphBuckets, qualified: bool) -> DecodeGraphBuckets {
         match requested {
             DecodeGraphBuckets::Auto if !qualified => DecodeGraphBuckets::Off,
@@ -5487,12 +5488,12 @@ mod live_bucket_tests {
     }
 
     #[test]
-    fn unqualified_auto_stays_exact_row_without_probing_while_explicit_on_activates() -> Result<()> {
-        assert!(!GlmEngine::QUALIFIED);
+    fn qualified_auto_captures_buckets_while_unqualified_and_off_never_probe() -> Result<()> {
+        assert!(GlmEngine::QUALIFIED);
         assert_eq!(GlmEngine::effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
-        assert_eq!(GlmEngine::effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
-        assert_eq!(GlmEngine::effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
-        assert_eq!(GlmEngine::effective_mode(DecodeGraphBuckets::Off, true), DecodeGraphBuckets::Off);
+        assert_eq!(GlmEngine::effective_mode(DecodeGraphBuckets::Auto, GlmEngine::QUALIFIED), DecodeGraphBuckets::Auto);
+        assert_eq!(GlmEngine::effective_mode(DecodeGraphBuckets::On, GlmEngine::QUALIFIED), DecodeGraphBuckets::On);
+        assert_eq!(GlmEngine::effective_mode(DecodeGraphBuckets::Off, GlmEngine::QUALIFIED), DecodeGraphBuckets::Off);
 
         let buckets = zero_waste_row_buckets(DECODE_ROWS);
         let probed = Cell::new(false);
@@ -5511,8 +5512,58 @@ mod live_bucket_tests {
                 },
                 aligned,
             )?;
-            assert!(!auto_active, "{family} auto must stay exact-row until QUALIFIED");
+            assert!(auto_active, "{family} qualified auto must activate when ready");
+            assert!(probed.get(), "{family} qualified auto must probe live requirements");
+
+            probed.set(false);
+            let unqualified_auto = resolve_decode_graph_buckets(
+                family,
+                GlmEngine::effective_mode(DecodeGraphBuckets::Auto, false),
+                true,
+                buckets,
+                || {
+                    probed.set(true);
+                    ready()
+                },
+                aligned,
+            )?;
+            assert!(!unqualified_auto, "{family} unqualified auto must stay exact-row");
             assert!(!probed.get(), "{family} unqualified auto must not probe live requirements");
+
+            probed.set(false);
+            let off_active = resolve_decode_graph_buckets(
+                family,
+                GlmEngine::effective_mode(DecodeGraphBuckets::Off, GlmEngine::QUALIFIED),
+                true,
+                buckets,
+                || {
+                    probed.set(true);
+                    ready()
+                },
+                aligned,
+            )?;
+            assert!(!off_active, "{family} off must stay exact-row");
+            assert!(!probed.get(), "{family} off must not probe live requirements");
+
+            let auto_missing = resolve_decode_graph_buckets(
+                family,
+                GlmEngine::effective_mode(DecodeGraphBuckets::Auto, GlmEngine::QUALIFIED),
+                true,
+                buckets,
+                || LiveDecodeRequirements::checked(Vec::new(), vec!["glm_norm_live".into()]),
+                aligned,
+            )?;
+            assert!(!auto_missing, "{family} qualified auto must fall back on a missing twin");
+
+            let auto_ineligible = resolve_decode_graph_buckets(
+                family,
+                GlmEngine::effective_mode(DecodeGraphBuckets::Auto, GlmEngine::QUALIFIED),
+                true,
+                buckets,
+                || LiveDecodeRequirements::ineligible("static per-tensor W8A8 FFN"),
+                aligned,
+            )?;
+            assert!(!auto_ineligible, "{family} qualified auto must fall back on an ineligible launch");
 
             let on_active = resolve_decode_graph_buckets(
                 family,

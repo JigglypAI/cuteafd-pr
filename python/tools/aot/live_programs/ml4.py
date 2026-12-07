@@ -1,11 +1,25 @@
-"""Zero-waste ``*_live`` decode/verify AOT program definitions for Mistral Large 4 (#300 / #315)."""
+"""Zero-waste ``*_live`` decode/verify AOT program definitions for Mistral Large 4 (#300 / #315).
+
+Namespace ``ml4`` (``--live-rows ml4``; in the default ``CUTEAFD_LIVE_ROW_FAMILIES`` since
+GLM 5.3 / ML4 qualified in #315).
+"""
 
 from __future__ import annotations
 
 from functools import partial
+from pathlib import Path
+import sys
 
 from live_programs import LiveExportContext, _shared
-from live_programs._shared import _bootstrap_pinned_sparkinfer, mla_kv_live_variants
+from live_programs._shared import mla_kv_live_variants
+
+
+def _bootstrap_pinned_sparkinfer() -> None:
+    """Verify and prepend CUTEAFD's pinned SparkInfer tree before b12x imports."""
+    tools_lib = str(Path(__file__).resolve().parents[2] / "lib")
+    if tools_lib not in sys.path:
+        sys.path.insert(0, tools_lib)
+    import _pinned_sparkinfer  # noqa: F401
 
 ML4_LIVE_DECODE_ROWS = 64
 

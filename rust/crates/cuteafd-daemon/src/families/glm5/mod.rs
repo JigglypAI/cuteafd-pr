@@ -85,6 +85,9 @@ pub(crate) struct EngineArgs {
     pub decode_graphs: bool,
     /// Zero-waste `*d_live_rows` decode/verify graph buckets (`auto` default, `on`, `off`):
     /// bucket ladder `[1, 4, 8, 16, 32, 48, 64]` for GLM 5.3 and Mistral Large 4.
+    /// Both variants are qualified (#315): `on` captures buckets (failing closed when `*_live`
+    /// programs/ABI or aligned thresholds are missing) and `auto` does the same while keeping
+    /// exact-row graphs when anything is missing.
     #[arg(long, value_enum, default_value_t = crate::shared::decode_graph::DecodeGraphBuckets::Auto)]
     pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     /// Count executed expert routes; --expert-usage=false disables telemetry.

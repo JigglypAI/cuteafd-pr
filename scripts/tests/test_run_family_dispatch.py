@@ -9239,7 +9239,9 @@ def test_unqualified_family_decode_graph_buckets_generalized_fail_closed(tmp_pat
     ("off", "on", "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"),
     ("on", "bogus", "DECODE_GRAPH_BUCKETS must be auto, on, or off"),
 ])
-def test_glm5_and_ml4_decode_graph_buckets_forwards_explicit_values(tmp_path, config, model_name, graphs, buckets, expect_err):
+def test_glm5_and_ml4_decode_graph_buckets_qualified_forwards_explicit_values(tmp_path, config, model_name, graphs, buckets, expect_err):
+    # GLM 5.3 and Mistral Large 4 (glm5) are qualified (#315): unset reaches serve-glm as its auto
+    # default (buckets on when every *_live twin/ABI is present); explicit values are forwarded.
     keys = f"SPARK_COUNT=1\nRTX_GPUS=1\nDECODE_GRAPHS={graphs}\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
     if buckets is not None:
         keys += f"DECODE_GRAPH_BUCKETS={buckets}\n"

@@ -6,8 +6,8 @@
 //! the shared zero-waste bucket ladder `[1, 4, 8, 16, 32, 48, 64]` (`--decode-graph-buckets auto|on`)
 //! with no rank-local startup prewarm.
 //! Reserves are sized through the shared `graph_reserve::resolve_working_set` rule from
-//! measured C1 `(w1, step_growth, capture_growth)` inputs (retained as a conservative ceiling
-//! for bucketed graphs until post-qualification bucketed census).
+//! measured exact-row C1 `(w1, step_growth, capture_growth)` inputs, which stay the charge
+//! for every bucket mode so `DECODE_GRAPH_BUCKETS=off` (and exact-row fallback) remains safe.
 use crate::families::glm5::GlmVariant;
 use crate::placement::graph_reserve::WorkingSet;
 
@@ -54,6 +54,19 @@ impl GlmPrewarmFamily {
 ///   W1 196 MiB, step 28 MiB, capture 4 MiB -> soft 292 / hard 300 MiB.
 ///
 /// Soft and hard caps are derived by `graph_reserve::resolve_working_set`.
+///
+/// Exact-row reserve constants stay unchanged so `DECODE_GRAPH_BUCKETS=off` (and `auto`
+/// fallback) remains safe; the reserve is admitted before buckets resolve. Measured Stage 2
+/// zero-waste buckets-on `graph_arena_bytes` / `C1..C16` plateau census (`#315`,
+/// `peerswarm.state/work/data/2026/12/06/glm5-live-315-qual/STAGE2_REPORT.md`), in MiB:
+/// - `glm53-min` (`rtx0`): `first_request` 18 (off 64), `C1..C16` plateau 76 (off 252, -69.8%,
+///   reserve 278).
+/// - `glm53-max` (`rtx0/rtx1`): `first_request` 40/40 (off 126/122), `C1..C16` plateau 146/142
+///   (off 422/434, -66.4% combined / -65.4% and -67.3% per rank, reserve 454/458).
+/// - `ml4-min` (`rtx0`): `first_request` 20 (off 28), `C1..C16` plateau 74 (off 280, -73.6%,
+///   reserve 300).
+/// - `ml4-max` (`rtx0/rtx1`): `first_request` 60/60 (off 124/122), `C1..C16` plateau 216/212
+///   (off 346/340, -37.6%, reserve 396/394).
 pub fn glm_working_set(family: GlmPrewarmFamily, ranks: usize, rank: usize) -> WorkingSet {
     let idx = rank.min(1);
     let (w1_mib, step_growth, capture_growth_mib) = match (family, ranks) {

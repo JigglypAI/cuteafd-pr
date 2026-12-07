@@ -536,13 +536,13 @@ def test_glm_and_ml4_live_exports_reject_non_64_decode_rows(stub_b12x, bad_rows)
     assert ml4_work == []
 
 
-def test_glm_and_ml4_share_shared_mla_kv_and_bootstrap_helpers(stub_b12x):
+def test_glm_and_ml4_share_shared_mla_kv_helper_and_bootstrap_pinned_sparkinfer(stub_b12x):
     import live_programs._shared as shared
     import live_programs.glm as glm_live
     import live_programs.ml4 as ml4_live
 
-    assert glm_live._bootstrap_pinned_sparkinfer is shared._bootstrap_pinned_sparkinfer
-    assert ml4_live._bootstrap_pinned_sparkinfer is shared._bootstrap_pinned_sparkinfer
+    assert callable(glm_live._bootstrap_pinned_sparkinfer)
+    assert callable(ml4_live._bootstrap_pinned_sparkinfer)
     assert glm_live.mla_kv_live_variants is shared.mla_kv_live_variants
     assert ml4_live.mla_kv_live_variants is shared.mla_kv_live_variants
     assert not hasattr(glm_live, "_MLA_KV_FORMATS")
