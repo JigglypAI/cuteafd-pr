@@ -1392,6 +1392,8 @@ struct Ring {
     fail_poll_after: Option<usize>,
     /// Polls before a wave's replies start arriving (a slow wire).
     hold_polls: usize,
+    /// A rank that never answers (a dead or stalled Spark).
+    silent_rank: Option<usize>,
     payload_bytes: Option<usize>,
     request_bytes: Option<Vec<u8>>,
     landing_slices: Vec<(usize, usize)>,
@@ -1422,7 +1424,7 @@ impl Ring {
             Arc::new(Mutex::new(slots))
         }).collect();
         Self { ranks, depth, rows, row_bytes, free, posted: Arc::new(AtomicUsize::new(0)), _buffers: buffers,
-            fail_poll_after: None, hold_polls: 0, payload_bytes: None, request_bytes: None, landing_slices: Vec::new(), abandoned: Arc::new(AtomicUsize::new(0)),
+            fail_poll_after: None, hold_polls: 0, silent_rank: None, payload_bytes: None, request_bytes: None, landing_slices: Vec::new(), abandoned: Arc::new(AtomicUsize::new(0)),
             cancelled: Arc::new(AtomicUsize::new(0)) }
     }
 }
@@ -1447,7 +1449,8 @@ impl Transport for Ring {
         wave.passes += 1;
         if let Some(limit) = self.fail_poll_after { ensure!(wave.passes <= limit, "injected receive failure"); }
         for rank in 0..self.ranks {
-            if wave.sent & (1 << rank) != 0 || wave.passes <= rank + self.hold_polls { continue; }
+            if wave.sent & (1 << rank) != 0 || wave.passes <= rank + self.hold_polls
+                || self.silent_rank == Some(rank) { continue; }
             let (address, bytes) = self.free[rank].lock().unwrap().pop()
                 .with_context(|| format!("rank {rank}'s receive ring ran dry"))?;
             wave.sent |= 1 << rank;
@@ -1928,6 +1931,97 @@ fn a_reset_with_waves_outstanding_cancels_without_poisoning_health() {
     let error = finish_worker(&mut backend, &inbox, result, highest).unwrap_err();
     assert!(format!("{error:#}").contains("waves outstanding"), "{error:#}");
     assert_eq!((cancelled.load(Ordering::SeqCst), abandoned.load(Ordering::SeqCst)), (0, 1));
+}
+
+/// A prefill unit chain cancelled with waves in flight, on the real
+/// [`Native`] backend over a fake Spark ring whose rank 1 never answers (a
+/// dead Spark). Wave 1 is half-arrived (rank 0's frame sits in its receive,
+/// published to its pull), wave 2 is posted behind it. The drop's
+/// `drain_unit_chains` releases the waits first, in the order a reset uses:
+/// the transport cancels its waves and the pull descriptors are cleared
+/// before any device wait releases, so a released pull copies nothing and no
+/// reply lands behind a released wait. The reply frames (the link's storage)
+/// stay held after the drain, until the link closes the channel. Nothing
+/// waits on the dead rank: the drop returns within one drain bound and the
+/// process stays healthy. A wait the release cannot satisfy fails closed: its
+/// drain errors within the bound (the owner aborts on it) instead of hanging.
+#[test]
+fn a_cancelled_chain_with_waves_in_flight_releases_after_the_cancel_and_before_storage() {
+    const DRAIN: Duration = Duration::from_secs(2);
+    let (ranks, rows, row_bytes) = (2usize, 4usize, 16usize);
+    let mut ring = Ring::new(ranks, 2, rows, row_bytes);
+    ring.silent_rank = Some(1);
+    let (cancelled, abandoned, free) = (ring.cancelled.clone(), ring.abandoned.clone(), ring.free[0].clone());
+    let (mut backend, _control, _pulls) = ring_backend(ring, 2);
+    let (words, pulls) = (backend.words, backend.pulls);
+    // SAFETY: an aligned descriptor of the test's live block.
+    let descriptor = |slot: usize, rank: usize| unsafe { std::ptr::read_volatile(pulls.at(slot, rank)) }.count;
+    let healthy_before = cuteafd_transport::health::failure_reason().is_none();
+    let (jobs, inbox) = mpsc::channel();
+    // The cancelled unit's device waits (`land` of wave 2: every rank's
+    // arrival, then `landed`), polled to a bound as `drain_bounded` polls its
+    // fence. Once they release, what the worker had done before them.
+    let drain = |limit: Duration| -> Result<(usize, u32, usize)> {
+        let started = Instant::now();
+        while !((0..ranks).all(|rank| reached(words.load(Counter::Arrived(rank)), 2))
+            && reached(words.load(Counter::Landed), 2)) {
+            ensure!(started.elapsed() < limit,
+                "device-ordered pass did not complete within {limit:?} (a device wait never released)");
+            std::thread::yield_now();
+        }
+        Ok((cancelled.load(Ordering::SeqCst), descriptor(0, 0), free.lock().unwrap().len()))
+    };
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            // As `Waves::start`'s worker thread.
+            let (result, highest) = run_worker(&mut backend, &inbox, Duration::from_secs(60), false);
+            let result = finish_worker(&mut backend, &inbox, result, highest);
+            (result, highest, backend.frames())
+        });
+        jobs.send(Command::Wave(built_job(1, 0, rows, &[0, 0], vec![(0, 0)]))).unwrap();
+        jobs.send(Command::Wave(built_job(2, 1, rows, &[0, 0], vec![(1, 0)]))).unwrap();
+        let started = Instant::now();
+        while !reached(words.load(Counter::Arrived(0)), 1) {
+            assert!(started.elapsed() < DRAIN, "rank 0's reply never arrived");
+            std::thread::yield_now();
+        }
+        assert_eq!(descriptor(0, 0), 1, "rank 0's frame is published to its pull");
+        assert_eq!(free.lock().unwrap().len(), 1, "rank 0's frame holds one of its two receives");
+        assert!(!reached(words.load(Counter::Landed), 1), "the dead rank's wave has not landed");
+
+        // Fail-closed: without a release the drain errors within its bound.
+        let started = Instant::now();
+        let stuck = drain_unit_chains(false, || {},
+            std::iter::once_with(|| drain(Duration::from_millis(100)).map(drop)));
+        assert!(stuck.is_err() && started.elapsed() < DRAIN, "an unreleased wait fails its drain in bound");
+        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+
+        // The cancelled chain's drop: release, then drain.
+        let started = Instant::now();
+        let mut at_release = None;
+        drain_unit_chains(false, || send_release(Some(&jobs)),
+            std::iter::once_with(|| drain(DRAIN).map(|seen| at_release = Some(seen))))
+            .expect("the cancelled chain drains once its waits are released");
+        assert!(started.elapsed() < DRAIN, "the drop never waits on the dead rank");
+        let (cancels, published, held) = at_release.unwrap();
+        assert_eq!(cancels, 1, "the transport gave its waves up before any wait released");
+        assert_eq!(published, 0, "pull descriptors are cleared before any wait released");
+        assert_eq!(held, 1, "rank 0's frame is still held when the drain completes");
+        assert!(!worker.is_finished(), "the worker keeps the frames until the link closes the channel");
+
+        // The link's reset closes the channel: the frames go back only now.
+        drop(jobs);
+        let (result, highest, frames) = worker.join().unwrap();
+        result.expect("a release is a cancel, not a failure");
+        assert_eq!(highest, Some(2));
+        assert_eq!((frames.len(), free.lock().unwrap().len()), (1, 1));
+        drop(frames);
+        assert_eq!(free.lock().unwrap().len(), 2);
+    });
+    assert_eq!(abandoned.load(Ordering::SeqCst), 0, "a release abandons nothing");
+    if healthy_before {
+        assert!(cuteafd_transport::health::failure_reason().is_none(), "a release marked the process unhealthy");
+    }
 }
 
 /// W48-12: a link whose ranks all land in device memory has no pull
