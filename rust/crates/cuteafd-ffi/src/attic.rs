@@ -231,6 +231,16 @@ pub fn plan_lend(arena_bytes: u64, largest: u64) -> u64 {
     wanted.min(largest - largest % SLICE_BYTES)
 }
 
+/// Bytes the `[carveout | tail]` range maps for an arena of `arena_bytes`:
+/// rounded up to whole slices, because the tail is `cuMemCreate`d at slice
+/// granularity and the native allocator refuses any other size. The pad
+/// (< one slice) is tail memory past the arena's last byte: no view
+/// addresses it, and the ledger charges it to the tail's owner. `None` on
+/// overflow.
+pub fn range_bytes(arena_bytes: u64) -> Option<u64> {
+    arena_bytes.checked_next_multiple_of(SLICE_BYTES)
+}
+
 fn receive(raw: RawFd) -> Result<(Vec<u8>, Vec<OwnedFd>, bool)> {
     let mut buffer = vec![0u8; REPLY_MAX];
     // Room for a few descriptors, so an over-sending peer's extras are still
@@ -443,6 +453,23 @@ mod tests {
         assert_eq!(plan_lend(64 << 30, (3 << 20) + 5), 2 << 20);
         assert_eq!(plan_lend(1 << 20, 2143289344), 0);
         assert_eq!(plan_lend(64 << 30, 0), 0);
+    }
+
+    #[test]
+    fn carveout_range_is_whole_slices_for_a_half_slice_arena() {
+        // A Spark routed-expert arena: 17,854.5 slices (a 1 MiB remainder).
+        let arena = 37_443_600_384u64;
+        assert_ne!(arena % SLICE_BYTES, 0);
+        let range = range_bytes(arena).unwrap();
+        assert_eq!(range % SLICE_BYTES, 0, "native refuses a range that is not whole slices");
+        assert_eq!(range, 37_444_648_960);
+        assert!(range >= arena && range - arena < SLICE_BYTES);
+        // The lend still fits inside the arena, so the tail holds the pad.
+        let lend = plan_lend(arena, 2_145_386_496);
+        assert!(lend <= arena && range - lend >= range - arena);
+        assert_eq!(range_bytes(64 << 30), Some(64 << 30));
+        assert_eq!(range_bytes(SLICE_BYTES + 1), Some(2 * SLICE_BYTES));
+        assert_eq!(range_bytes(u64::MAX), None);
     }
 
     #[test]
