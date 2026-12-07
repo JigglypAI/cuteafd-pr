@@ -2872,7 +2872,9 @@ impl NativeLibrary {
     }
 
     /// One `[carveout | cuMemCreate tail]` range of `bytes` holding `tag`: the
-    /// lease's slices first, ordinary device memory after. Two ledger owners:
+    /// lease's slices first, ordinary device memory after. The range is
+    /// rounded up to whole 2 MiB slices ([`attic::range_bytes`]); the returned
+    /// buffer spans `bytes` and the returned tail includes the pad. Two ledger owners:
     /// `<owner>` for the tail (charged like any device allocation) and
     /// `experts/spark-carveout` for the lent bytes (outside `MemAvailable`).
     /// Freed by [`Self::free_device_buffer`]; the lease's connection is retained.
@@ -2888,15 +2890,21 @@ impl NativeLibrary {
         let sizes = lease.parts.iter().map(|(_, bytes)| usize::try_from(*bytes)).collect::<std::result::Result<Vec<_>, _>>()?;
         let carveout: usize = sizes.iter().sum();
         anyhow::ensure!(carveout <= bytes, "carveout lease exceeds the arena");
+        // The mapped range is whole slices; its pad past `bytes` is tail.
+        let range = attic::range_bytes(bytes as u64).and_then(|range| usize::try_from(range).ok())
+            .context("carveout range size overflow")?;
         let mut buffer = CuteafdDeviceBuffer::default();
         let mut tail = 0usize;
         // SAFETY: the fds stay open in `lease` and the outputs are live locals
         // through this synchronous call; native imports, never closes, the fds.
-        let status = unsafe { alloc_fn(bytes, fds.as_ptr(), sizes.as_ptr(), fds.len(), &mut buffer, &mut tail,
+        let status = unsafe { alloc_fn(range, fds.as_ptr(), sizes.as_ptr(), fds.len(), &mut buffer, &mut tail,
             kind, owner.as_ptr()) };
         self.status_to_result("cuteafd_alloc_carveout_device_buffer", status)?;
-        anyhow::ensure!(tail + carveout == bytes && buffer.flags & DEVICE_BUFFER_FLAG_CARVEOUT != 0,
-            "carveout range differs from its lease");
+        anyhow::ensure!(tail + carveout == range && buffer.bytes == range
+            && buffer.flags & DEVICE_BUFFER_FLAG_CARVEOUT != 0, "carveout range differs from its lease");
+        // Callers see the arena's own extent; native frees the whole range by
+        // its base, and the ledger's tail row below includes the pad.
+        buffer.bytes = bytes;
         let base = buffer.ptr as usize;
         memory_ledger::record_alloc(memory_ledger::Space::Carveout, buffer.device_id, base, carveout,
             memory_ledger::tag(memory_ledger::MemoryKind::Experts, "experts/spark-carveout"));
