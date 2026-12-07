@@ -534,8 +534,17 @@ mod tests {
                         &stream, rank, Duration::from_secs(5))?;
                     hold.recv_timeout(Duration::from_secs(5))?;
                     if reject {
-                        cuteafd_transport::worker_selection::reject_worker_selection(
-                            &mut stream, &anyhow::anyhow!("fixture Spark load failed"))
+                        if rank == 0 {
+                            cuteafd_transport::worker_selection::reject_worker_selection(
+                                &mut stream, &anyhow::anyhow!("fixture Spark load failed"))
+                        } else {
+                            // One rank's rejection cancels the sibling's pending
+                            // reply now. Expect EOF, not a successful competing
+                            // rejection write on a socket already shut down.
+                            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                            assert_eq!(std::io::Read::read(&mut stream, &mut [0u8; 1])?, 0);
+                            Ok(())
+                        }
                     } else {
                         let mut report = idle_report(rank as u32);
                         report.resident_bytes = 1;
@@ -549,7 +558,14 @@ mod tests {
                 for release in releases { release.send(())?; }
                 Ok(owners)
             });
-            assert!(result.is_err());
+            let error = result.err().expect("invalid admission returned loaded owners");
+            if reject {
+                assert!(error.is::<cuteafd_transport::worker_selection::WorkerSelectionRejected>(),
+                    "{error:#}");
+                assert!(format!("{error:#}").contains("fixture Spark load failed"));
+            } else {
+                assert!(format!("{error:#}").contains("resident bytes 1, expected 0"), "{error:#}");
+            }
             assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
             for worker in workers { worker.join().unwrap()?; }
         }
