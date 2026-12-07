@@ -7,6 +7,11 @@ mod expert;
 
 pub use self::core::CorePrograms;
 pub use self::expert::{ExpertPrograms, RoleIdentity};
+
+/// Device byte size of Qwen4 MoE's deferred MTP draft token buffer (`64 * decode_rows * 4`).
+pub const fn mtp_drafts_bytes(decode_rows: usize) -> u64 {
+    (64 * decode_rows * 4) as u64
+}
 use super::{
     experts::QwenExperts,
     host::{
@@ -1900,7 +1905,7 @@ impl<'a> QwenMoe<'a> {
             );
         }
         if s.mtp {
-            let expected_drafts = (64 * s.decode_rows * 4) as u64;
+            let expected_drafts = mtp_drafts_bytes(s.decode_rows);
             let drafts_bytes = find_unique("qwen4moe.rtx0.mtp.drafts", Location::coordinator(0), DRAFT)?;
             ensure!(
                 drafts_bytes == expected_drafts,
@@ -2253,7 +2258,7 @@ impl Model {
                     tail.activation = act.clone();
                     c.components.push(tail);
                 }
-                let drafts_bytes = (64 * s.decode_rows * 4) as u64;
+                let drafts_bytes = mtp_drafts_bytes(s.decode_rows);
                 let drafts_id = "qwen4moe.rtx0.mtp.drafts";
                 add_grouped(
                     c,
@@ -4837,10 +4842,10 @@ pub(crate) mod tests {
 
         // 3. Deferred token drafts buffer and its exact SM120 2 MiB tail exist iff MTP is enabled.
         let drafts_id = "qwen4moe.rtx0.mtp.drafts";
-        assert_eq!(find(&solved_small, drafts_id), Some(64 * 64 * 4));
+        assert_eq!(find(&solved_small, drafts_id), Some(mtp_drafts_bytes(64)));
         let drafts_tail = solved_small.facts.allocation_granularity.iter()
             .find(|g| g.id == "qwen4moe.rtx0.mtp.drafts.tail").expect("mtp_drafts 2 MiB tail");
-        assert_eq!(drafts_tail.bytes()?, (2 << 20) - 64 * 64 * 4);
+        assert_eq!(drafts_tail.bytes()?, (2 << 20) - mtp_drafts_bytes(64));
         assert_eq!(drafts_tail.lifetime, DRAFT);
 
         let off = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);

@@ -8,6 +8,20 @@ use std::path::PathBuf;
 
 use crate::cli::PlanArgs;
 
+fn clamp_qwen4_moe_mtp_depth(depth: usize) -> usize {
+    let max_depth = crate::families::qwen4::engine::DECODE_ROWS - 1;
+    if depth > max_depth {
+        tracing::warn!(
+            requested = depth,
+            clamped = max_depth,
+            "Qwen4 MoE SPECULATOR_DEPTH exceeds DECODE_ROWS - 1; clamping"
+        );
+        max_depth
+    } else {
+        depth
+    }
+}
+
 /// The coordinator GPU cap: `--gpu-memory-cap`, else the RTX PRO 6000's
 /// CUDA-reported total (`placement::inventory::PRO_TOTAL_BYTES`), what the
 /// runtime's own sample sees.
@@ -621,12 +635,11 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
         resolved.insert("native_mtp_layers".into(), setting(depth));
     }
     if family == "qwen4_moe" {
-        let max_depth = crate::families::qwen4::engine::DECODE_ROWS - 1;
         let depth = if args.speculator == "mtp" {
             let explicit = args.explicit_settings.contains("native_mtp_layers")
-                .then_some(args.native_mtp_layers.min(max_depth));
+                .then_some(clamp_qwen4_moe_mtp_depth(args.native_mtp_layers));
             let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
-                .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH").map(|d| d.min(max_depth))).transpose()?;
+                .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH").map(clamp_qwen4_moe_mtp_depth)).transpose()?;
             let resolved_depth = defaults::selected(explicit, configured, 3,
                 "three recursive Qwen4 MoE drafts when native MTP is explicitly selected; zero when disabled");
             if resolved_depth.value == 0 {
@@ -1974,14 +1987,13 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
     };
     anyhow::ensure!(enabled, "SPECULATOR={} does not apply to {family}", args.speculator);
     if family == "qwen4_moe" {
-        let max_depth = crate::families::qwen4::engine::DECODE_ROWS - 1;
         if args.speculator == "off" {
             args.native_mtp_layers = 0;
         } else if args.speculator == "mtp" {
             let explicit = args.explicit_settings.contains("native_mtp_layers").then_some(args.native_mtp_layers);
             let configured = cfg.get("SPECULATOR_DEPTH").filter(|value| !value.is_empty())
                 .map(|value| value.parse::<usize>().context("SPECULATOR_DEPTH")).transpose()?;
-            let depth = explicit.or(configured).unwrap_or(3).min(max_depth);
+            let depth = clamp_qwen4_moe_mtp_depth(explicit.or(configured).unwrap_or(3));
             if depth == 0 {
                 args.speculator = "off".into();
                 args.native_mtp_layers = 0;

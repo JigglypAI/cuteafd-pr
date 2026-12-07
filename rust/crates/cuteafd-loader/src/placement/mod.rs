@@ -348,10 +348,22 @@ impl ExecutorModes {
         let Some(draft) = &placement.draft_experts else {
             return Ok(());
         };
+        if draft.layers.is_empty()
+            || draft.layers.windows(2).any(|w| w[0] >= w[1])
+            || draft.arena_bytes == 0
+            || draft.unit_map_fingerprints.len() != draft.layers.len()
+            || draft.unit_map_fingerprints.iter().any(String::is_empty)
+        {
+            return Err(PlacementError::UnsupportedDraftExperts {
+                family: self.family,
+                experts: draft.experts,
+                reason: "draft expert placement requires non-empty strictly increasing layers, positive arena bytes, and one non-empty unit-map fingerprint per layer".into(),
+            });
+        }
         if !self.runs(draft.mode) {
             return Err(PlacementError::UnsupportedMode {
                 family: self.family,
-                layer: draft.layers.first().copied().unwrap_or(placement.layers.len()),
+                layer: draft.layers[0],
                 mode: draft.mode,
             });
         }
@@ -370,17 +382,6 @@ impl ExecutorModes {
                     reason: format!("whole draft expert home on rtx{gpu} disagrees with mode {:?}", draft.mode),
                 });
             }
-        }
-        if draft.layers.is_empty()
-            || draft.arena_bytes == 0
-            || draft.unit_map_fingerprints.len() != draft.layers.len()
-            || draft.unit_map_fingerprints.iter().any(String::is_empty)
-        {
-            return Err(PlacementError::UnsupportedDraftExperts {
-                family: self.family,
-                experts: draft.experts,
-                reason: "draft expert placement requires non-empty layers, positive arena bytes, and one non-empty unit-map fingerprint per layer".into(),
-            });
         }
         Ok(())
     }
