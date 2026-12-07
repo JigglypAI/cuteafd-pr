@@ -497,9 +497,14 @@ mod tests {
         }
         manifest["shared_inventory_sha256"] = digest.unwrap().into();
         std::fs::write(dir.path().join(MC_MANIFEST), serde_json::to_vec(&manifest)?)?;
-        // V2 detection opening this directory would fail on its invalid header.
+        // Legacy v2 detection recognizes this header; MC-PMUL selection must precede it
+        // while native v4 conflict checks still parse the header fail-closed.
+        let v2_header = serde_json::to_vec(&json!({"__metadata__": {"format": "exlr8-v2"}}))?;
+        let mut v2_index = Vec::with_capacity(8 + v2_header.len());
+        v2_index.extend_from_slice(&(v2_header.len() as u64).to_le_bytes());
+        v2_index.extend_from_slice(&v2_header);
         std::fs::create_dir(dir.path().join("experts"))?;
-        std::fs::write(dir.path().join("experts/exlr8-layer-001.index.safetensors"), b"invalid")?;
+        std::fs::write(dir.path().join("experts/exlr8-layer-001.index.safetensors"), v2_index)?;
         Ok(dir)
     }
 
@@ -509,10 +514,12 @@ mod tests {
     fn pmul_all_views_precede_legacy_detection_and_require_real_headers() -> Result<()> {
         use super::super::{CheckpointFormat, Exlr8Codec, identity::CheckpointIdentity};
         let root = pmul_mc(true, |_,_| {})?;
+        assert!(crate::plan::exlr8::recognizes(root.path())?);
         assert_eq!(CheckpointFormat::detect(root.path())?, CheckpointFormat::HfIndexed);
         for mode in ALL_VIEWS {
             let view = CheckpointView::select(root.path(), mode)?;
             assert_eq!(view.hybrid_codec(), Some(Exlr8Codec::Pmul1xF16K1p5));
+            assert!(!view.is_legacy_exlr8()?);
             assert_eq!(CheckpointFormat::detect_view(&view)?, CheckpointFormat::HfIndexed);
             assert_eq!(view.index_name(), mode.files()[0]);
             assert!(CheckpointIdentity::from_view(&view, Some("up1")).is_err());

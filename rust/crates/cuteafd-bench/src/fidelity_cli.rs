@@ -521,8 +521,8 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
             "decode" => "decode-shaped",
             _ => bail!("unsupported reported scoring path: {actual_path}"),
         };
-        ensure!(crate::fidelity_precision::selected_manifest(&response["server"]["settings"])
-            == crate::fidelity_precision::selected_manifest(&model_record["settings"]),
+        ensure!(crate::fidelity_precision::selected_manifest(&response["server"]["settings"])?
+            == crate::fidelity_precision::selected_manifest(&model_record["settings"])?,
             "active EXLR8 manifest changed since discovery");
         if i == 0 {
             engine = this_engine; settings = response["server"].clone(); shape = this_shape.into();

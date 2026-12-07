@@ -92,18 +92,15 @@ fn read_selected_config(
 }
 
 fn check_native_v4(snapshot: &Path, has_mc: bool) -> Result<bool> {
+    let is_v4 = crate::plan::exlr8::v4::recognizes(snapshot)?;
     if has_mc {
-        // An MC snapshot cannot also be a native EXLR8 v4 checkpoint. Note that
-        // `mc.rs` tests place an unreadable stub under `experts/` to verify legacy
-        // v2 detection is skipped for MC views, so only a genuinely recognized
-        // native EXLR8 v4 header triggers the conflict.
         ensure!(
-            !matches!(crate::plan::exlr8::v4::recognizes(snapshot), Ok(true)),
+            !is_v4,
             "checkpoint cannot combine {MC_MANIFEST} with native EXLR8 v4 experts"
         );
         return Ok(false);
     }
-    crate::plan::exlr8::v4::recognizes(snapshot)
+    Ok(is_v4)
 }
 
 fn validate_native_v4(
@@ -126,6 +123,34 @@ fn validate_native_v4(
         "native EXLR8 v4 Kimi requires the Kimi K3.1 architecture"
     );
     Ok(validated)
+}
+
+fn select_codec_and_manifest(
+    snapshot: &Path,
+    mode: CoreView,
+    mc: Option<&Manifest>,
+    config: &Value,
+    exlr8_manifest: Option<&str>,
+) -> Result<(
+    Option<super::Exlr8Codec>,
+    Option<crate::plan::exlr8::v4::V4ManifestIdentity>,
+)> {
+    if check_native_v4(snapshot, mc.is_some())? {
+        let validated = validate_native_v4(snapshot, mode, config, exlr8_manifest)?;
+        return Ok((Some(super::Exlr8Codec::Pmul1xF16K1p5), Some(validated)));
+    }
+    let codec = super::routed::select(config, mode, mc)?;
+    if codec == Some(super::Exlr8Codec::Pmul1xF16K1p5) {
+        ensure!(
+            exlr8_manifest.is_none(),
+            "EXLR8-v4 routed experts cannot select a v2 manifest"
+        );
+    } else if exlr8_manifest.is_some()
+        && (mc.is_some() || !crate::plan::exlr8::recognizes(snapshot)?)
+    {
+        anyhow::bail!("--exlr8-manifest requires an EXLR8 checkpoint");
+    }
+    Ok((codec, None))
 }
 
 impl CheckpointView {
@@ -164,43 +189,30 @@ impl CheckpointView {
         exlr8_manifest: Option<&str>,
     ) -> Result<SelectedConfig> {
         let (mc, _, _, config) = read_selected_config(snapshot, mode)?;
-        if check_native_v4(snapshot, mc.is_some())? {
-            let validated = validate_native_v4(snapshot, mode, &config, exlr8_manifest)?;
-            return Ok(SelectedConfig {
-                config,
-                codec: Some(super::Exlr8Codec::Pmul1xF16K1p5),
-                exlr8_v4_manifest: Some(validated),
-            });
-        }
-        let codec = super::routed::select(&config, mode, mc.as_ref().map(|(manifest, _)| manifest))?;
-        if codec == Some(super::Exlr8Codec::Pmul1xF16K1p5) {
-            ensure!(
-                exlr8_manifest.is_none(),
-                "EXLR8-v4 routed experts cannot select a v2 manifest"
-            );
-        } else if mc.is_some() && exlr8_manifest.is_some() {
-            anyhow::bail!("--exlr8-manifest requires an EXLR8 checkpoint");
-        }
+        let (codec, exlr8_v4_manifest) = select_codec_and_manifest(
+            snapshot,
+            mode,
+            mc.as_ref().map(|(manifest, _)| manifest),
+            &config,
+            exlr8_manifest,
+        )?;
         Ok(SelectedConfig {
             config,
             codec,
-            exlr8_v4_manifest: None,
+            exlr8_v4_manifest,
         })
     }
 
     fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str, exlr8_manifest: Option<&str>) -> Result<Self> {
         let (mc, config_name, config_bytes, config) = read_selected_config(snapshot, mode)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
-        let native_v4 = check_native_v4(snapshot, mc.is_some())?;
-        let (hybrid_codec, exlr8_v4_manifest) = if native_v4 {
-            let validated = validate_native_v4(snapshot, mode, &config, exlr8_manifest)?;
-            (Some(super::Exlr8Codec::Pmul1xF16K1p5), Some(validated))
-        } else {
-            if exlr8_manifest.is_some() && (mc.is_some() || !crate::plan::exlr8::recognizes(snapshot)?) {
-                anyhow::bail!("--exlr8-manifest requires an EXLR8 checkpoint");
-            }
-            (super::routed::select(&config, mode, mc.as_ref().map(|(manifest, _)| manifest))?, None)
-        };
+        let (hybrid_codec, exlr8_v4_manifest) = select_codec_and_manifest(
+            snapshot,
+            mode,
+            mc.as_ref().map(|(manifest, _)| manifest),
+            &config,
+            exlr8_manifest,
+        )?;
         let index_name = variant.map(|v| Ok(v.index.clone()))
             .unwrap_or_else(|| super::index_name_from_config(&config))?;
         let quant_names: Vec<String> = if let Some(variant) = variant { vec![variant.quantize.clone()] }
@@ -493,6 +505,81 @@ mod tests {
             assert!(
                 err.to_string().contains("cannot combine cuteafd-mc.json with native EXLR8 v4"),
                 "select_config_with_codec mode={mode}: {err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn select_rejects_exlr8_manifest_on_plain_non_exlr8_checkpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&crate::plan::testing::kimi_k3_config())?,
+        )?;
+        let err = CheckpointView::select_config_with_manifest(
+            dir.path(),
+            CoreView::Original,
+            Some("k1p5"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--exlr8-manifest requires an EXLR8 checkpoint"),
+            "select_config_with_manifest: {err:#}"
+        );
+        let err = CheckpointView::select_with_manifest(
+            dir.path(),
+            CoreView::Original,
+            Some("k1p5"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--exlr8-manifest requires an EXLR8 checkpoint"),
+            "select_with_manifest: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn select_fails_closed_on_corrupt_experts_index_alongside_mc() -> Result<()> {
+        use crate::plan::{
+            checkpoint::CheckpointFormat,
+            testing::{t, write_mc_snapshot},
+        };
+        let dir = tempfile::tempdir()?;
+        let cfg = crate::plan::testing::kimi_k3_config();
+        write_mc_snapshot(
+            dir.path(),
+            &cfg,
+            &[t("lm_head.weight", "BF16", &[128, 128])],
+            &BTreeMap::from([("lm_head.weight".into(), vec![128, 128])]),
+        );
+        let experts = dir.path().join("experts");
+        std::fs::create_dir_all(&experts)?;
+        // Truncated/corrupt safetensors header must propagate fail-closed from v4::recognizes.
+        std::fs::write(
+            experts.join("exlr8-layer-001.index.safetensors"),
+            b"corrupt",
+        )?;
+
+        assert!(CheckpointFormat::detect(dir.path()).is_err());
+        for mode in [CoreView::Original, CoreView::K8Compact] {
+            for manifest in [None, Some("k1p5")] {
+                assert!(
+                    CheckpointView::select_config_with_manifest(dir.path(), mode, manifest)
+                        .is_err(),
+                    "select_config_with_manifest must fail closed for mode={mode} manifest={manifest:?}"
+                );
+                assert!(
+                    CheckpointView::select_with_manifest(dir.path(), mode, manifest).is_err(),
+                    "select_with_manifest must fail closed for mode={mode} manifest={manifest:?}"
+                );
+            }
+            assert!(
+                CheckpointView::select_config_with_codec(dir.path(), mode).is_err(),
+                "select_config_with_codec must fail closed for mode={mode}"
             );
         }
         Ok(())

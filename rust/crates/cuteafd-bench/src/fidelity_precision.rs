@@ -372,13 +372,32 @@ fn manifest_precision(snapshot: &Path, config: &Value, name: &str) -> Result<Pre
 }
 
 /// Resolve the active serving manifest from launch settings, never a filename guess.
-pub fn selected_manifest(settings: &Value) -> Option<&str> {
-    settings
-        .as_array()?
-        .iter()
-        .find(|s| s["name"] == "exlr8-manifest")?["value"]
-        .as_str()
-        .filter(|s| !s.is_empty())
+pub fn selected_manifest(settings: &Value) -> Result<Option<&str>> {
+    let mut selected: Option<&str> = None;
+    for entry in settings
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["name"] == "exlr8-manifest")
+    {
+        let value = match entry.get("value") {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(s)) if s.is_empty() => continue,
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                return Err(Error::Invalid(
+                    "exlr8-manifest setting requires a string".into(),
+                ));
+            }
+        };
+        if selected
+            .replace(value)
+            .is_some_and(|previous| previous != value)
+        {
+            return Err(Error::Invalid("conflicting exlr8-manifest settings".into()));
+        }
+    }
+    Ok(selected)
 }
 
 pub fn resolve(
@@ -414,34 +433,6 @@ fn requested_core_view(settings: &Value) -> Result<CoreView> {
     Ok(selected.unwrap_or_default())
 }
 
-fn requested_exlr8_manifest(settings: &Value) -> Result<Option<&str>> {
-    let mut selected: Option<&str> = None;
-    for entry in settings
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["name"] == "exlr8-manifest")
-    {
-        let value = match entry.get("value") {
-            None | Some(Value::Null) => continue,
-            Some(Value::String(s)) if s.is_empty() => continue,
-            Some(Value::String(s)) => s.as_str(),
-            Some(_) => {
-                return Err(Error::Invalid(
-                    "exlr8-manifest setting requires a string".into(),
-                ));
-            }
-        };
-        if selected
-            .replace(value)
-            .is_some_and(|previous| previous != value)
-        {
-            return Err(Error::Invalid("conflicting exlr8-manifest settings".into()));
-        }
-    }
-    Ok(selected)
-}
-
 fn resolve_in(
     model: &str,
     snapshot: Option<&Path>,
@@ -455,7 +446,7 @@ fn resolve_in(
         .or_else(|| crate::fidelity_match::local_snapshot(hub, model))
         .ok_or_else(|| Error::Invalid(format!("no checkpoint config available for {model}")))?;
     let view = requested_core_view(settings)?;
-    let manifest = requested_exlr8_manifest(settings)?;
+    let manifest = selected_manifest(settings)?;
     let selected = CheckpointView::select_config_with_manifest(&path, view, manifest)
         .map_err(|e| Error::Invalid(format!("{e:#}")))?;
     let config = if view == CoreView::Original || selected.codec.is_some() {
@@ -968,9 +959,72 @@ mod tests {
         assert!(!p.reference_root_format);
     }
 
+    fn seed_legacy_exlr8_v2_index(snapshot: &Path) {
+        let experts = snapshot.join("experts");
+        std::fs::create_dir_all(&experts).unwrap();
+        let header = serde_json::to_vec(&json!({"__metadata__": {"format": "exlr8-v2"}})).unwrap();
+        let mut bytes = Vec::with_capacity(8 + header.len());
+        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        std::fs::write(experts.join("exlr8-layer-001.index.safetensors"), bytes).unwrap();
+    }
+
+    #[test]
+    fn selected_manifest_rejects_conflicting_and_non_string_settings() {
+        assert_eq!(selected_manifest(&json!([])).unwrap(), None);
+        assert_eq!(selected_manifest(&json!(null)).unwrap(), None);
+        assert_eq!(
+            selected_manifest(&json!([{"name": "exlr8-manifest", "value": null}])).unwrap(),
+            None
+        );
+        assert_eq!(
+            selected_manifest(&json!([{"name": "exlr8-manifest", "value": ""}])).unwrap(),
+            None
+        );
+        assert_eq!(
+            selected_manifest(&json!([{"name": "exlr8-manifest", "value": "k1p5"}])).unwrap(),
+            Some("k1p5")
+        );
+        assert_eq!(
+            selected_manifest(&json!([
+                {"name": "exlr8-manifest", "value": "k1p5"},
+                {"name": "exlr8-manifest", "value": "k1p5"}
+            ]))
+            .unwrap(),
+            Some("k1p5")
+        );
+        assert!(matches!(
+            selected_manifest(&json!([
+                {"name": "exlr8-manifest", "value": "k1p5"},
+                {"name": "exlr8-manifest", "value": "other"}
+            ])),
+            Err(Error::Invalid(reason)) if reason.contains("conflicting exlr8-manifest")
+        ));
+        assert!(matches!(
+            selected_manifest(&json!([{"name": "exlr8-manifest", "value": 15}])),
+            Err(Error::Invalid(reason)) if reason.contains("requires a string")
+        ));
+    }
+
+    #[test]
+    fn plain_checkpoint_rejects_exlr8_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("config.json"),
+            serde_json::to_vec(&cuteafd_loader::plan::testing::kimi_k3_config()).unwrap(),
+        )
+        .unwrap();
+        let settings = json!([{"name": "exlr8-manifest", "value": "k1p5"}]);
+        assert!(matches!(
+            resolve_in("candidate", Some(tmp.path()), &settings, "root", None, tmp.path()),
+            Err(Error::Invalid(reason)) if reason.contains("--exlr8-manifest requires an EXLR8 checkpoint")
+        ));
+    }
+
     #[test]
     fn manifest_selection_is_required_and_unknown_manifest_format_is_typed() {
         let temp = tempfile::tempdir().unwrap();
+        seed_legacy_exlr8_v2_index(temp.path());
         std::fs::create_dir(temp.path().join("manifests")).unwrap();
         std::fs::write(temp.path().join("config.json"), "{\"num_hidden_layers\":2}").unwrap();
         assert!(
@@ -1008,6 +1062,7 @@ mod tests {
     #[test]
     fn nested_text_config_manifest_precision_uses_backbone_layers() {
         let temp = tempfile::tempdir().unwrap();
+        seed_legacy_exlr8_v2_index(temp.path());
         std::fs::create_dir(temp.path().join("manifests")).unwrap();
         // The nested text model owns the backbone depth, not the multimodal
         // wrapper. Layer 2 is MTP and must not lower the routed-expert tier.
