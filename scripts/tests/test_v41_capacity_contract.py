@@ -85,6 +85,7 @@ set(CUTEAFD_NATIVE_ARTIFACTS_dsv4p_5 spark_w448)
 set(CUTEAFD_EXPERT_FAMILIES dsv4f:spark_tp5 dsv4p:spark_tp5)
 set(CUTEAFD_V41_TARGET_ROWS 1 16 ${{CUTEAFD_V41_VERIFY_ROWS}} 256 1024 4096)
 list(JOIN CUTEAFD_V41_TARGET_ROWS "," CUTEAFD_V41_TARGET_ROWS_ARG)
+set(CUTEAFD_V41_SPARK_TP6_DECODE_ROWS 128)
 set(Python3_EXECUTABLE "{shim.as_posix()}")
 add_custom_target(cuteafd_verify_sparkinfer_source)
 include("{spark.as_posix()}")
@@ -129,23 +130,29 @@ include("{adjacent.as_posix()}")
         (folder / "retired.h").write_text("stale header")
         (folder / "retired.o").write_text("stale object")
     for world in (2, 3, 6, 8):
-        assert f"width={legacy}\n" in (build / f"v41_spark_tp{world}_width.stamp").read_text()
+        # TP6 appends its m128 decode cover to the derived default map.
+        width = legacy.replace("80:192", "80:192,128:192") if world == 6 else legacy
+        assert f"width={width}\n" in (build / f"v41_spark_tp{world}_width.stamp").read_text()
     settings = [] if override is None else [f"-DCUTEAFD_V41_SPARK_TP6_SLICE_WIDTH_OVERRIDE={override}"]
     configure(64, *settings)
     build_and_verify()
     expected = legacy.replace("80:192", "64:192")
+    # TP6 also exports its m128 decode cover (V41_SPARK_TP6_DECODE_ROWS).
+    expected_tp6 = expected.replace("64:192", "64:192,128:192")
     for world in (2, 3, 6, 8):
-        width = override if world == 6 and override is not None else expected
+        width = (override if override is not None else expected_tp6) if world == 6 else expected
         assert f"width={width}\n" in (build / f"v41_spark_tp{world}_width.stamp").read_text()
     commands = [line for makefile in build.glob("CMakeFiles/*.dir/build.make")
                 for line in makefile.read_text().splitlines()
                 if line.startswith("\t") and "export_b12x_slices_aot.py" in line]
     assert len(commands) == 7
     for command in commands:
-        rows = "1,16,80,256,1024,4096" if "--geometry dsv4" in command else "1,16,64,256,1024,4096"
+        tp6 = "--role spark_tp6 " in command
+        rows = ("1,16,80,256,1024,4096" if "--geometry dsv4" in command
+                else "1,16,64,128,256,1024,4096" if tp6 else "1,16,64,256,1024,4096")
         assert f"--rows {rows} " in command
         if "--role spark_tp" in command:
-            width = override if "--role spark_tp6 " in command and override is not None else expected
+            width = (override if override is not None else expected_tp6) if tp6 else expected
             assert f"--width {width} " in command
     cache = (build / "CMakeCache.txt").read_text()
     if seed_legacy_cache:
@@ -218,7 +225,9 @@ def test_native_manifest_decode_contract_matches_shared_planner_recipe():
             actual = eval(expression, {"native_export_capacities": recipe.native_export_capacities,
                                       "capacities": capacities, "family": family, "role": role})
             assert actual == list(decode)
-            assert decode[-1] == (64 if family == "v41" and role not in ("coordinator", "dspark_tp2") else 80)
+            expected = (80 if family != "v41" or role in ("coordinator", "dspark_tp2")
+                        else 128 if role == "spark_tp6" else 64)
+            assert decode[-1] == expected
     # V4.1 hidden 5120 inherits m80's tile/split recipe at m64 (not measured/tuned).
     # Follow-up: screen E384/top6 on kakapo/maxq.
     for row in recipe.layouts()["native_slices"]:
@@ -245,3 +254,16 @@ def test_nvfp4_wave_capacity_metadata_is_format_specific():
     assert "if nvfp4 { Self::capacities(capacity)? }" not in local
     assert "if nvfp4 { library.nvfp4_expert_exports(3)? }" in rank
     assert "if nvfp4 { device.library.nvfp4_expert_exports(3)? }" in rank
+
+
+def test_decode_recipe_bound_is_the_spark_tp6_decode_cover():
+    """mxfp4_layouts' decode-recipe bound is the Rust V41_SPARK_TP6_DECODE_ROWS literal."""
+    source = (ROOT / "rust/crates/cuteafd-core/src/dspark_verify.rs").read_text()
+    rows = int(re.search(r"pub const V41_SPARK_TP6_DECODE_ROWS: usize = (\d+);", source)[1])
+    spec = importlib.util.spec_from_file_location("decode_recipe_bound", ROOT / "python/tools/lib/mxfp4_layouts.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.DECODE_RECIPE_ROWS == rows == 128
+    assert module.native_export_capacities("v41", "spark_tp6")[1] == (1, 16, 64, rows)
+    assert module.native_slice_width(5120, 384, 121, rows, 192) == module.native_slice_width(5120, 384, 121, 1, 192) == 128
+    assert module.native_fc1_k_splits(5120, 384, 121, rows) == module.native_fc1_k_splits(5120, 384, 121, 1) == 2
