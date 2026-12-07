@@ -186,6 +186,7 @@ impl Qwen4MoeFp8 {
 
 impl ExpertArena {
     pub fn geometry(&self) -> cuteafd_core::ExpertGeometry { self.geometry }
+    pub fn is_spark(&self) -> bool { matches!(self.location.device, Device::Spark(_)) }
 
     /// The independently retired sets of one physical rank, from the model geometry alone.
     pub fn assigned(

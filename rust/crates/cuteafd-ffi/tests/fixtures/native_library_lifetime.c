@@ -615,12 +615,100 @@ int cuteafd_alloc_device_buffer(size_t bytes, struct device_buffer *out, uint32_
     return 0;
 }
 
+enum { FIXTURE_CARVEOUT_FLAG = 8 };
+struct carveout_allocation {
+    void *ptr;
+    size_t range_bytes;
+    size_t carveout_bytes;
+    size_t tail_bytes;
+    int device_id;
+    struct carveout_allocation *next;
+};
+static struct carveout_allocation *carveout_allocations;
+static int carveout_alloc_status, carveout_free_fail_once, carveout_bad_tail;
+static size_t carveout_last_range, carveout_last_carveout, carveout_last_tail,
+    carveout_last_freed, carveout_live_count;
+
+void fixture_configure_carveout(int alloc_status, int free_fail_once, int bad_tail) {
+    carveout_alloc_status = alloc_status;
+    carveout_free_fail_once = free_fail_once;
+    carveout_bad_tail = bad_tail;
+}
+
+void fixture_carveout_stats(size_t *last_range, size_t *last_carveout, size_t *last_tail,
+    size_t *last_freed, size_t *live_count) {
+    if (last_range) *last_range = carveout_last_range;
+    if (last_carveout) *last_carveout = carveout_last_carveout;
+    if (last_tail) *last_tail = carveout_last_tail;
+    if (last_freed) *last_freed = carveout_last_freed;
+    if (live_count) *live_count = carveout_live_count;
+}
+
+int cuteafd_alloc_carveout_device_buffer(size_t bytes, const int *fds, const size_t *fd_bytes,
+    size_t fd_count, struct device_buffer *out, size_t *out_tail_bytes, uint32_t kind, const char *owner) {
+    if (!valid_tag(kind, owner)) return 1;
+    const size_t slice = (size_t)2 << 20;
+    if (!out || !out_tail_bytes || (fd_count > 0 && (!fds || !fd_bytes))) return 1;
+    if (bytes == 0 || bytes % slice != 0 || fd_count == 0) return 1;
+    if (carveout_alloc_status) return carveout_alloc_status;
+    size_t carveout = 0;
+    for (size_t i = 0; i < fd_count; ++i) {
+        if (fds[i] < 0 || fd_bytes[i] == 0 || fd_bytes[i] % slice != 0 || fd_bytes[i] > bytes - carveout) {
+            return 1;
+        }
+        carveout += fd_bytes[i];
+    }
+    const size_t tail = bytes - carveout;
+    void *ptr = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (ptr == MAP_FAILED) return 3;
+    struct carveout_allocation *record = malloc(sizeof(*record));
+    if (!record) {
+        munmap(ptr, bytes);
+        return 3;
+    }
+    *record = (struct carveout_allocation){ptr, bytes, carveout, tail, current_device, carveout_allocations};
+    carveout_allocations = record;
+    ++carveout_live_count;
+    out->ptr = ptr;
+    out->bytes = bytes;
+    out->device_id = current_device;
+    out->flags = FIXTURE_CARVEOUT_FLAG;
+    *out_tail_bytes = carveout_bad_tail ? tail + slice : tail;
+    carveout_last_range = bytes;
+    carveout_last_carveout = carveout;
+    carveout_last_tail = tail;
+    memory_used[current_device] += tail;
+    event('C');
+    return 0;
+}
+
 int cuteafd_free_device_buffer(struct device_buffer *buffer) {
+    if (!buffer) return 1;
     if (strict_device_free && buffer->ptr && buffer->device_id != current_device) {
         ++device_free_mismatches;
         free_owner = buffer->device_id;
         free_current = current_device;
         return 1;
+    }
+    if (buffer->ptr && (buffer->flags & FIXTURE_CARVEOUT_FLAG)) {
+        if (carveout_free_fail_once > 0) {
+            --carveout_free_fail_once;
+            return 4;
+        }
+        struct carveout_allocation **slot = &carveout_allocations;
+        while (*slot && (*slot)->ptr != buffer->ptr) slot = &(*slot)->next;
+        if (!*slot) return 1;
+        struct carveout_allocation *record = *slot;
+        if (munmap(record->ptr, record->range_bytes)) return 4;
+        carveout_last_freed = record->range_bytes;
+        memory_used[record->device_id] -= record->tail_bytes;
+        *slot = record->next;
+        --carveout_live_count;
+        free(record);
+        event('c');
+        memset(buffer, 0, sizeof(*buffer));
+        return 0;
     }
     event('d');
     struct device_allocation **slot = &device_allocations;

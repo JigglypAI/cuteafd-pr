@@ -68,7 +68,8 @@ impl Census {
     pub(super) fn detail(&self, before: &Snapshot, after: &Snapshot, device: i32) -> Result<SparkRuntimeDetail> {
         let mut allocations = Vec::new();
         for row in &after.rows {
-            if !((row.key.space == Space::Device && row.key.device == device)
+            if !(((row.key.space == Space::Device || row.key.space == Space::Carveout)
+                && row.key.device == device)
                 || row.key.space == Space::Pinned) { continue; }
             let old = before.rows.iter().find(|r| r.key == row.key);
             let bytes = row.bytes.saturating_sub(old.map_or(0, |r| r.bytes));

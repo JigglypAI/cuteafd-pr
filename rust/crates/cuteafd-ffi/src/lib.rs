@@ -2874,8 +2874,9 @@ impl NativeLibrary {
     /// One `[carveout | cuMemCreate tail]` range of `bytes` holding `tag`: the
     /// lease's slices first, ordinary device memory after. The range is
     /// rounded up to whole 2 MiB slices ([`attic::range_bytes`]); the returned
-    /// buffer spans `bytes` and the returned tail includes the pad. Two ledger owners:
-    /// `<owner>` for the tail (charged like any device allocation) and
+    /// buffer spans `bytes` and the returned tail covers `range - carveout`
+    /// (including the pad whenever `tail > 0`). Two ledger owners: `<owner>`
+    /// for the tail (charged like any device allocation) and
     /// `experts/spark-carveout` for the lent bytes (outside `MemAvailable`).
     /// Freed by [`Self::free_device_buffer`]; the lease's connection is retained.
     #[track_caller]
@@ -2884,15 +2885,24 @@ impl NativeLibrary {
         use std::os::fd::AsRawFd;
         anyhow::ensure!(!memory_ledger::load_diagnostic::active(), "carveout is outside the all-local load diagnostic");
         let _failure_boundary = memory_ledger::fault::boundary();
+        anyhow::ensure!(bytes > 0, "carveout arena must be non-empty");
+        anyhow::ensure!(!lease.parts.is_empty(), "carveout lease has no slices");
         let alloc_fn: AllocCarveoutDeviceBufferFn = self.cuteafd_alloc_carveout_device_buffer()?;
         let (kind, owner) = native_tag(tag)?;
         let fds = lease.parts.iter().map(|(fd, _)| fd.as_raw_fd()).collect::<Vec<_>>();
-        let sizes = lease.parts.iter().map(|(_, bytes)| usize::try_from(*bytes)).collect::<std::result::Result<Vec<_>, _>>()?;
-        let carveout: usize = sizes.iter().sum();
-        anyhow::ensure!(carveout <= bytes, "carveout lease exceeds the arena");
-        // The mapped range is whole slices; its pad past `bytes` is tail.
+        let sizes = lease.parts.iter().map(|(_, part_bytes)| {
+            anyhow::ensure!(*part_bytes > 0 && *part_bytes % attic::SLICE_BYTES == 0,
+                "carveout lease part is not whole 2 MiB slices");
+            usize::try_from(*part_bytes).context("carveout lease part size overflow")
+        }).collect::<Result<Vec<_>>>()?;
+        let carveout: usize = sizes.iter().try_fold(0usize, |sum, &part| sum.checked_add(part))
+            .context("carveout lease size overflow")?;
+        // The mapped range is whole slices; any pad past `bytes` sits at the
+        // tail of that range (in ordinary device memory when `tail > 0`, or
+        // in the carveout itself when `carveout == range`).
         let range = attic::range_bytes(bytes as u64).and_then(|range| usize::try_from(range).ok())
             .context("carveout range size overflow")?;
+        anyhow::ensure!(carveout > 0 && carveout <= range, "carveout lease exceeds the arena");
         let mut buffer = CuteafdDeviceBuffer::default();
         let mut tail = 0usize;
         // SAFETY: the fds stay open in `lease` and the outputs are live locals
@@ -2900,13 +2910,26 @@ impl NativeLibrary {
         let status = unsafe { alloc_fn(range, fds.as_ptr(), sizes.as_ptr(), fds.len(), &mut buffer, &mut tail,
             kind, owner.as_ptr()) };
         self.status_to_result("cuteafd_alloc_carveout_device_buffer", status)?;
-        anyhow::ensure!(tail + carveout == range && buffer.bytes == range
-            && buffer.flags & DEVICE_BUFFER_FLAG_CARVEOUT != 0, "carveout range differs from its lease");
-        // Callers see the arena's own extent; native frees the whole range by
-        // its base, and the ledger's tail row below includes the pad.
-        buffer.bytes = bytes;
         let base = buffer.ptr as usize;
-        memory_ledger::record_alloc(memory_ledger::Space::Carveout, buffer.device_id, base, carveout,
+        let valid = tail.checked_add(carveout) == Some(range)
+            && buffer.bytes == range
+            && buffer.flags & DEVICE_BUFFER_FLAG_CARVEOUT != 0
+            && base != 0
+            && base.checked_add(range).is_some();
+        if !valid {
+            if !buffer.ptr.is_null() && buffer.flags & DEVICE_BUFFER_FLAG_CARVEOUT != 0 {
+                if let Ok(free_fn) = self.cuteafd_free_device_buffer() {
+                    // SAFETY: best-effort release of an unexpected native carveout mapping.
+                    let _ = unsafe { free_fn(&mut buffer) };
+                }
+            }
+            anyhow::bail!("carveout range differs from its lease");
+        }
+        let pad = range - bytes;
+        // Callers see the arena's own extent; native frees the whole range by
+        // its base, and the ledger tracks both physical slices and `pad`.
+        buffer.bytes = bytes;
+        memory_ledger::record_carveout_alloc(buffer.device_id, base, carveout, pad,
             memory_ledger::tag(memory_ledger::MemoryKind::Experts, "experts/spark-carveout"));
         if tail > 0 {
             memory_ledger::record_alloc(memory_ledger::Space::Device, buffer.device_id, base + carveout, tail, tag);
@@ -2918,8 +2941,7 @@ impl NativeLibrary {
     pub fn free_device_buffer(&self, buffer: &mut CuteafdDeviceBuffer) -> Result<()> {
         let free_fn: FreeDeviceBufferFn = self.cuteafd_free_device_buffer()?;
         let address = buffer.ptr as usize;
-        let carveout_tail = (buffer.flags & DEVICE_BUFFER_FLAG_CARVEOUT != 0).then(||
-            CARVEOUT_TAILS.lock().unwrap_or_else(|e| e.into_inner()).remove(&address).flatten());
+        let is_carveout = buffer.flags & DEVICE_BUFFER_FLAG_CARVEOUT != 0;
         self.retire_ordered_h2d_destinations(*buffer)?;
         let trace = if memory_ledger::physical_observation::active() {
             memory_ledger::physical_observation::Span::begin(self, "device-free", memory_ledger::allocation_tag(address), Some(buffer.bytes), Some(address))
@@ -2928,6 +2950,8 @@ impl NativeLibrary {
         // completed and released their sources before the native free.
         let status = unsafe { free_fn(buffer) };
         self.status_to_result("cuteafd_free_device_buffer", status)?;
+        let carveout_tail = is_carveout.then(||
+            CARVEOUT_TAILS.lock().unwrap_or_else(|e| e.into_inner()).remove(&address).flatten());
         memory_ledger::record_free(address);
         if let Some(Some(tail)) = carveout_tail { memory_ledger::record_free(tail); }
         if let Some(trace) = trace { trace.complete(None); }

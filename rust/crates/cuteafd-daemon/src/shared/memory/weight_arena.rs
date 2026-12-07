@@ -792,6 +792,94 @@ mod tests {
     }
 
     #[test]
+    fn spark_carveout_engages_non_2mib_mount_push_and_qwen4_moe_without_exposing_pad() -> Result<()> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use cuteafd_ffi::attic;
+        use cuteafd_loader::{
+            families::qwen4::Qwen4Config,
+            placement::families::qwen4::moe_experts::{ExpertArena, ExpertHome},
+            serving_capacity::WeightArenaLayout,
+        };
+        let _attic_guard = attic::test_guard();
+        assert_eq!(attic::release_pending(), 0);
+
+        let make_lease = |bytes: u64| -> Result<attic::Lease> {
+            let mut fds = [0i32; 2];
+            // SAFETY: socketpair writes two fresh descriptors.
+            ensure!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()) } == 0);
+            // SAFETY: both descriptors are fresh and owned here.
+            let (client_fd, _peer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            let client = attic::Client::from_socket(client_fd, "attic_0123456789abcdef01234567".into())?;
+            let fd = OwnedFd::from(std::fs::File::open("/dev/null")?);
+            Ok(attic::lease_for_test(client, "0.1.7", vec![(fd, bytes)]))
+        };
+
+        // Qwen4 MoE mount tags: Spark target uses experts/spark-*, RTX and MTP do not.
+        let cfg = Qwen4Config::from_moe_hf(&serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
+        ))?)?;
+        let spark_plan = ExpertArena::assigned(&cfg, ExpertHome::Spark { world: 5, rank: 0 }, 3..4, false)?.pop().unwrap();
+        let rtx_plan = ExpertArena::assigned(&cfg, ExpertHome::Rtx { world: 1, rank: 0 }, 0..1, false)?.pop().unwrap();
+        let mtp_plan = ExpertArena::assigned(&cfg, ExpertHome::Rtx { world: 1, rank: 0 }, 0..0, true)?.pop().unwrap();
+        assert!(spark_plan.is_spark() && !rtx_plan.is_spark() && !mtp_plan.is_spark());
+        assert_eq!(crate::shared::experts::qwen4_moe::ResidentExperts::mount_arena_tag(&spark_plan, false).tag().owner, "experts/spark-qwen4moe");
+        assert_eq!(crate::shared::experts::qwen4_moe::ResidentExperts::mount_arena_tag(&rtx_plan, false).tag().owner, "qwen4moe/target");
+        assert_eq!(crate::shared::experts::qwen4_moe::ResidentExperts::mount_arena_tag(&mtp_plan, true).tag().owner, "qwen4moe/mtp");
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let slice = attic::SLICE_BYTES as usize;
+        let logical = 2 * slice + (1 << 20); // 5 MiB (2.5 slices)
+        let rounded = 3 * slice;             // 6 MiB
+
+        // 1. Non-spark tag (RTX) must NEVER consume a pending Spark carveout lease.
+        attic::install(make_lease(slice as u64)?);
+        let rtx_layout = WeightArenaLayout::new("experts/rtx-test", [("layer.0".into(), logical)])?;
+        let rtx_arena = DeviceWeightArena::new(device, rtx_layout, ArenaTag::experts("qwen4moe/target"))?;
+        assert_eq!(attic::pending_bytes(), slice as u64, "RTX arena must leave pending carveout untouched");
+        assert_eq!(fixture.carveout_stats(&library)?.4, 0);
+        drop(rtx_arena);
+
+        // 2. Spark mount arena with non-2 MiB extent consumes carveout, exposes only logical bytes,
+        //    refuses views past logical bytes into the pad, and unmaps the full rounded range on drop.
+        let mount_layout = WeightArenaLayout::new("experts/spark-mount-test", [("layer.0".into(), logical)])?;
+        let mount_arena = DeviceWeightArena::new(device, mount_layout, ArenaTag::experts("experts/spark-qwen4moe"))?;
+        assert_eq!(attic::pending_bytes(), 0);
+        assert_eq!(mount_arena.allocation().buffer.bytes, logical);
+        assert_eq!(fixture.carveout_stats(&library)?, (rounded, slice, rounded - slice, 0, 1));
+        assert!(mount_arena.view("layer.0", logical).is_ok());
+        assert!(Allocation::view(&mount_arena.allocation, logical, 256).is_err(), "pad bytes must not be addressable");
+        drop(mount_arena);
+        assert_eq!(fixture.carveout_stats(&library)?, (rounded, slice, rounded - slice, rounded, 0));
+
+        // 3. Spark push LoadingArena (e.g., Qwen4 MoE push / EXL3 push / FP8 push) consumes carveout,
+        //    refuses destinations into the pad, and frees the full rounded range on drop.
+        attic::install(make_lease(slice as u64)?);
+        let push_layout = ArenaLayout::new([logical], logical)?;
+        let loading = LoadingArena::new(device, push_layout, expected(logical as u64)?,
+            ArenaTag::experts("experts/spark-qwen4moe-push"))?;
+        assert_eq!(attic::pending_bytes(), 0);
+        assert_eq!(fixture.carveout_stats(&library)?, (rounded, slice, rounded - slice, rounded, 1));
+        assert!(loading.destination(0, logical).is_ok());
+        assert!(loading.destination(logical, 256).is_err(), "push destination must not write into pad");
+        drop(loading);
+        assert_eq!(fixture.carveout_stats(&library)?, (rounded, slice, rounded - slice, rounded, 0));
+
+        // 4. Native carveout allocation failure falls back cleanly to ordinary device memory and releases lease.
+        attic::install(make_lease(slice as u64)?);
+        fixture.configure_carveout(&library, 3, 0, false)?;
+        let fallback_layout = WeightArenaLayout::new("experts/spark-fallback-test", [("layer.0".into(), logical)])?;
+        let fallback_arena = DeviceWeightArena::new(device, fallback_layout, ArenaTag::experts("experts/spark-exl3"))?;
+        assert_eq!(attic::pending_bytes(), 0);
+        assert_eq!(fallback_arena.allocation().buffer.bytes, logical);
+        assert_eq!(fallback_arena.allocation().buffer.flags & cuteafd_ffi::DEVICE_BUFFER_FLAG_CARVEOUT, 0);
+        assert_eq!(fixture.carveout_stats(&library)?.4, 0);
+        drop(fallback_arena);
+        Ok(())
+    }
+
+    #[test]
     fn generated_ranges_are_disjoint_and_inside_device_storage() -> Result<()> {
         let layout = ArenaLayout::new([512], 512)?;
         assert_eq!(layout.clone().with_generated(vec![256..512, 16..32])?.generated, vec![16..32, 256..512]);

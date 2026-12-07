@@ -64,6 +64,7 @@ thread_local! {
 struct Live {
     key: Key,
     bytes: usize,
+    carveout_pad: usize,
     endpoint: Option<usize>,
     name: Option<&'static str>,
     site: &'static std::panic::Location<'static>,
@@ -102,6 +103,11 @@ struct State {
     /// Physical bytes a mapped backing reserves beyond any allocation request,
     /// by pool, device and owner. See [`record_unclaimed`].
     unclaimed: BTreeMap<(Space, i32), BTreeMap<MeasuredOwner, usize>>,
+    /// Extra 2 MiB slice-rounding tail bytes inside live carveout-backed arenas
+    /// (`range_bytes(arena) - arena`), per device. Already charged inside the
+    /// live carveout/tail rows; tracked separately so worker workspace deltas
+    /// attribute the pad to weights rather than execution workspace.
+    carveout_pad: BTreeMap<i32, usize>,
     ready: bool,
     post_ready_bytes: usize,
     post_ready_sites: BTreeMap<&'static std::panic::Location<'static>, usize>,
@@ -389,7 +395,7 @@ impl MediaTags {
 /// Retire it with [`record_released`] only after the native free succeeded.
 #[track_caller]
 pub fn record_tagged(space: Space, device: i32, ptr: usize, bytes: usize, tag: Tag) {
-    record_backing(space, device, ptr, bytes, None, None, tag);
+    record_backing(space, device, ptr, bytes, 0, None, None, tag);
 }
 
 /// Retires backing recorded by [`record_tagged`] after its native free succeeded.
@@ -480,24 +486,29 @@ pub fn release_unclaimed(space: Space, device: i32, owner: MeasuredOwner) {
 
 #[track_caller]
 pub(crate) fn record_alloc(space: Space, device: i32, ptr: usize, bytes: usize, tag: Tag) {
-    record_backing(space, device, ptr, bytes, None, None, tag);
+    record_backing(space, device, ptr, bytes, 0, None, None, tag);
+}
+
+#[track_caller]
+pub(crate) fn record_carveout_alloc(device: i32, ptr: usize, bytes: usize, pad_bytes: usize, tag: Tag) {
+    record_backing(Space::Carveout, device, ptr, bytes, pad_bytes, None, None, tag);
 }
 
 #[track_caller]
 pub(crate) fn record_endpoint_alloc(space: Space, ptr: usize, bytes: usize, endpoint: usize, tag: Tag) {
-    record_backing(space, -1, ptr, bytes, Some(endpoint), None, tag);
+    record_backing(space, -1, ptr, bytes, 0, Some(endpoint), None, tag);
 }
 
 /// A backing native allocated internally and reported through its event
 /// callback, with the tag native allocated it under.
 #[track_caller]
 pub(crate) fn record_native_alloc(space: Space, device: i32, ptr: usize, bytes: usize, site: &str, tag: Tag) {
-    record_backing(space, device, ptr, bytes, None, Some(intern(site)), tag);
+    record_backing(space, device, ptr, bytes, 0, None, Some(intern(site)), tag);
 }
 
 #[track_caller]
-fn record_backing(space: Space, device: i32, ptr: usize, bytes: usize, endpoint: Option<usize>,
-    native_site: Option<&'static str>, tag: Tag) {
+fn record_backing(space: Space, device: i32, ptr: usize, bytes: usize, carveout_pad: usize,
+    endpoint: Option<usize>, native_site: Option<&'static str>, tag: Tag) {
     if ptr == 0 || bytes == 0 {
         return;
     }
@@ -534,7 +545,10 @@ fn record_backing(space: Space, device: i32, ptr: usize, bytes: usize, endpoint:
     let now = *current;
     let peak = state.peak.entry((space, device)).or_default();
     *peak = (*peak).max(now);
-    if let Some(previous) = state.live.insert(ptr, Live { key, bytes, endpoint, name, site, native_site }) {
+    if carveout_pad > 0 {
+        *state.carveout_pad.entry(device).or_default() += carveout_pad;
+    }
+    if let Some(previous) = state.live.insert(ptr, Live { key, bytes, carveout_pad, endpoint, name, site, native_site }) {
         // A pointer reused without a recorded free (freed outside the library).
         release(&mut state, previous);
         audit_event(&mut state, AllocationEvent::UnobservedRelease(AllocationRecord {
@@ -572,6 +586,14 @@ fn release(state: &mut State, live: Live) {
     }
     if let Some(current) = state.current.get_mut(&(live.key.space, live.key.device)) {
         *current = current.saturating_sub(live.bytes);
+    }
+    if live.carveout_pad > 0 {
+        if let Some(pad) = state.carveout_pad.get_mut(&live.key.device) {
+            *pad = pad.saturating_sub(live.carveout_pad);
+            if *pad == 0 {
+                state.carveout_pad.remove(&live.key.device);
+            }
+        }
     }
 }
 
@@ -669,6 +691,8 @@ pub struct Snapshot {
     pub granularity: BTreeMap<(Space, i32), Granularity>,
     /// Measured physical owners no allocation row claims, by pool and device.
     pub unclaimed: BTreeMap<(Space, i32), BTreeMap<MeasuredOwner, usize>>,
+    /// Slice-rounding pad bytes already included inside live carveout-backed arenas.
+    pub carveout_pad: BTreeMap<i32, usize>,
 }
 
 impl Snapshot {
@@ -699,6 +723,12 @@ impl Snapshot {
 
     pub fn total(&self, space: Space, device: i32) -> usize {
         self.rows.iter().filter(|r| r.key.space == space && r.key.device == device).map(|r| r.bytes).sum()
+    }
+
+    /// Rounding pad bytes (`range_bytes(arena) - arena`) inside live carveout-backed
+    /// arenas on `device`.
+    pub fn carveout_pad(&self, device: i32) -> usize {
+        self.carveout_pad.get(&device).copied().unwrap_or(0)
     }
 
     /// Bytes by category for one pool and device.
@@ -763,6 +793,7 @@ pub fn snapshot() -> Snapshot {
         peak: state.peak.clone(),
         granularity,
         unclaimed: state.unclaimed.clone(),
+        carveout_pad: state.carveout_pad.clone(),
     }
 }
 

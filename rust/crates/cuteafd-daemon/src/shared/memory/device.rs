@@ -189,7 +189,10 @@ impl<'a> Allocation<'a> {
                 let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
                 match device.run(|| device.library.alloc_carveout_device_buffer(bytes, &lease, tag)) {
                     Ok((buffer, tail)) => {
-                        tracing::info!(arena = id, carveout_bytes = lease.bytes(), tail_bytes = tail,
+                        let range_bytes = lease.bytes().saturating_add(tail as u64);
+                        tracing::info!(arena = id, arena_bytes = bytes, range_bytes,
+                            pad_bytes = range_bytes.saturating_sub(bytes as u64),
+                            carveout_bytes = lease.bytes(), tail_bytes = tail,
                             attic_version = %lease.version, "expert weight arena backed by the GB10 display carveout");
                         cuteafd_ffi::attic::retain(lease);
                         Self { device, buffer, backing: None, weight_id: None, arena_registration: None }

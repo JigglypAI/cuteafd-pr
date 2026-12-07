@@ -464,6 +464,28 @@ impl Fixture {
         Ok(())
     }
 
+    pub fn configure_carveout(&self, library: &NativeLibrary, alloc_status: i32,
+        free_fail_once: i32, bad_tail: bool) -> Result<()> {
+        // SAFETY: this private CPU fixture export updates its carveout fault toggles.
+        unsafe {
+            library.lib.get::<unsafe extern "C" fn(i32, i32, i32)>(b"fixture_configure_carveout")?(
+                alloc_status, free_fail_once, i32::from(bad_tail));
+        }
+        Ok(())
+    }
+
+    /// `(last_range, last_carveout, last_tail, last_freed_range, live_count)` observed by the fake DSO.
+    pub fn carveout_stats(&self, library: &NativeLibrary) -> Result<(usize, usize, usize, usize, usize)> {
+        let (mut last_range, mut last_carveout, mut last_tail, mut last_freed, mut live) = (0, 0, 0, 0, 0);
+        // SAFETY: all five outputs point to live locals for the synchronous query.
+        unsafe {
+            library.lib.get::<unsafe extern "C" fn(*mut usize, *mut usize, *mut usize, *mut usize, *mut usize)>(
+                b"fixture_carveout_stats")?(
+                &mut last_range, &mut last_carveout, &mut last_tail, &mut last_freed, &mut live);
+        }
+        Ok((last_range, last_carveout, last_tail, last_freed, live))
+    }
+
     pub fn configure_bind_after(&self, library: &NativeLibrary, completed: i32) -> Result<()> {
         // SAFETY: this export belongs to the CPU-only fixture loaded above.
         unsafe {

@@ -191,6 +191,127 @@ mod selection_tests {
         // A carveout-backed arena: its lent bytes are retained device memory too.
         assert_eq!(retained_workspace(100, 100 + 20 + 50, 60, 0, 0).unwrap(), (10, 0));
     }
+
+    #[test]
+    fn carveout_rounded_arena_reconciles_exact_workspace_and_releases_unconsumed_lease() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_CARVEOUT_WORKSPACE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "shared::experts::service::local::selection_tests::carveout_rounded_arena_reconciles_exact_workspace_and_releases_unconsumed_lease",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            ensure!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated carveout workspace check failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use crate::shared::memory::{
+            device::{Allocation, Device},
+            weight_arena::DeviceWeightArena,
+            HostAllocation, Tag,
+        };
+        use cuteafd_core::memory_layout::ArenaTag;
+        use cuteafd_ffi::{attic, memory_ledger, native_library_lifetime_fixture::Fixture};
+        use cuteafd_loader::serving_capacity::WeightArenaLayout;
+
+        let make_lease = |bytes: u64| -> Result<attic::Lease> {
+            let mut fds = [0i32; 2];
+            // SAFETY: socketpair writes two fresh descriptors.
+            ensure!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()) } == 0);
+            // SAFETY: both descriptors are fresh and owned here.
+            let (client_fd, _peer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            let client = attic::Client::from_socket(client_fd, "attic_0123456789abcdef01234567".into())?;
+            let fd = OwnedFd::from(std::fs::File::open("/dev/null")?);
+            Ok(attic::lease_for_test(client, "0.1.7", vec![(fd, bytes)]))
+        };
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 120 << 30)?;
+        fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
+        let device = Device { library: &library, id: 0 };
+        let config = NativeExpertServiceConfig {
+            attention: Default::default(), encoder: None, audio_encoder: None,
+            library: fixture.module_path().to_path_buf(), exl3_aot_dir: None,
+            exl3_schedule: Default::default(), fp8_package: None, snapshot: "/tmp".into(),
+            exlr8_manifest: None, exlr8_prefill_activations: Default::default(),
+            rank: 0, world: 4, model_admission: None, selected_layers: None,
+            capacity: 4096, device_budget: 120 << 30, max_frame_bytes: 64 << 20,
+            rdma_endpoints: 1, declared_world: cuteafd_transport::expert::SparkWorld::canonical(4)?,
+            native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false,
+        };
+        let census = super::super::census::Census::new();
+        let slice = attic::SLICE_BYTES as usize;
+
+        // Case A: Non-2 MiB-aligned Spark arena (5 MiB = 2.5 slices -> 6 MiB mapped, 1 MiB pad).
+        // Ergo / ERNIE exact workspace check must observe exact workspace bytes (pad goes to weights).
+        let logical = 2 * slice + (1 << 20);
+        let pad = slice - (1 << 20);
+        let workspace_dev = 512 << 10;
+        let workspace_pin = 256 << 10;
+        let baseline = memory_ledger::snapshot();
+        attic::install(make_lease(slice as u64)?);
+        let arena = {
+            let _guard = super::PendingCarveoutGuard;
+            let _scope = memory_ledger::scope("experts/weights");
+            let layout = WeightArenaLayout::new("experts/spark-ergo-test", [("layer.0".into(), logical)])?;
+            DeviceWeightArena::new(device, layout, ArenaTag::experts("experts/spark-mount"))?
+        };
+        assert_eq!(attic::pending_bytes(), 0);
+        let _ws_dev = Allocation::new(device, workspace_dev, Tag::workspace("experts/workspace/decode"))?;
+        let _ws_pin = HostAllocation::new(&library, workspace_pin, Tag::staging("experts/workspace/routes"))?;
+        let runtime = super::measured_worker_runtime(&library, &baseline, arena.allocation().buffer.bytes as u64,
+            &census, &config, Some((100 << 30, 120 << 30)))?;
+        assert_eq!(runtime.workspace_bytes, workspace_dev as u64,
+            "carveout 2 MiB rounding pad must never leak into runtime.workspace_bytes");
+        assert_eq!(runtime.pinned_workspace_bytes, workspace_pin as u64);
+        let recon = runtime.detail.memory_reconciliation.as_ref().context("memory_reconciliation missing")?;
+        assert_eq!(recon["carveout_bytes"].as_u64(), Some(slice as u64));
+        assert_eq!(recon["carveout_pad_bytes"].as_u64(), Some(pad as u64));
+        assert!(runtime.detail.allocations.iter().any(|row| row.space == "carveout" && row.bytes == slice as u64));
+        drop(_ws_pin);
+        drop(_ws_dev);
+        drop(arena);
+
+        // Case B: Pre-rounded 2 MiB-aligned arena (PMUL #386): pad is 0, no double charge.
+        let pmul = 3 * slice;
+        let baseline = memory_ledger::snapshot();
+        attic::install(make_lease(slice as u64)?);
+        let arena = {
+            let _guard = super::PendingCarveoutGuard;
+            let layout = WeightArenaLayout::new("experts/spark-pmul-test", [("layer.0".into(), pmul)])?;
+            DeviceWeightArena::new(device, layout, ArenaTag::experts("experts/spark-pmul1x"))?
+        };
+        let _ws_dev = Allocation::new(device, workspace_dev, Tag::workspace("experts/workspace/decode"))?;
+        let runtime = super::measured_worker_runtime(&library, &baseline, arena.allocation().buffer.bytes as u64,
+            &census, &config, Some((100 << 30, 120 << 30)))?;
+        assert_eq!(runtime.workspace_bytes, workspace_dev as u64);
+        let recon = runtime.detail.memory_reconciliation.as_ref().context("memory_reconciliation missing")?;
+        assert_eq!(recon["carveout_bytes"].as_u64(), Some(slice as u64));
+        assert_eq!(recon["carveout_pad_bytes"].as_u64(), Some(0));
+        drop(_ws_dev);
+        drop(arena);
+
+        // Case C: Unconsumed oversized pending lease is released by PendingCarveoutGuard.
+        attic::install(make_lease((4 * slice) as u64)?);
+        assert_eq!(attic::pending_bytes(), (4 * slice) as u64);
+        {
+            let _guard = super::PendingCarveoutGuard;
+            let layout = WeightArenaLayout::new("experts/spark-small-test", [("layer.0".into(), 1 << 20)])?;
+            let _small = DeviceWeightArena::new(device, layout, ArenaTag::experts("experts/spark-exl3"))?;
+            assert_eq!(attic::pending_bytes(), (4 * slice) as u64);
+        }
+        assert_eq!(attic::pending_bytes(), 0, "guard must release unconsumed lease after load");
+        Ok(())
+    }
 }
 
 fn run_empty_selection(listener: TcpListener, rank: usize,
@@ -262,10 +383,19 @@ fn measured_worker_runtime(library: &NativeLibrary,
     let inventory = crate::shared::inventory::RuntimeInventory::measure(library, &[device],
         crate::shared::inventory::InventoryPhase::PostLoad, |_| Ok(()))?;
     let retained = memory_ledger::snapshot();
+    let carveout_bytes = retained.total(Space::Carveout, device)
+        .checked_sub(baseline.total(Space::Carveout, device))
+        .context("worker carveout ledger decreased across expert loading")?;
+    let carveout_pad = retained.carveout_pad(device)
+        .checked_sub(baseline.carveout_pad(device))
+        .context("worker carveout pad decreased across expert loading")?;
+    let resident_backed = resident.checked_add(u64::try_from(carveout_pad)?)
+        .context("worker resident backing overflow")?;
     let (workspace_bytes, pinned_workspace_bytes) = retained_workspace(
         // A carveout-backed arena's lent bytes are device memory to CUDA, recorded
-        // in their own ledger space (outside MemAvailable): count both spaces.
-        device_bytes(baseline, device), device_bytes(&retained, device), resident,
+        // in their own ledger space (outside MemAvailable): count both spaces,
+        // and charge any whole-2 MiB carveout rounding pad to weights, not workspace.
+        device_bytes(baseline, device), device_bytes(&retained, device), resident_backed,
         baseline.total(Space::Pinned, -1), retained.total(Space::Pinned, -1))?;
     let sample = inventory.gpus.into_iter().next().context("worker runtime sample missing")?;
     let mut detail = census.detail(baseline, &retained, device)?;
@@ -273,6 +403,7 @@ fn measured_worker_runtime(library: &NativeLibrary,
     detail.memory_reconciliation = Some(serde_json::json!({"schema_version": 1,
         "cuda_free_bytes": free, "cuda_total_bytes": total, "cuda_used_bytes": total.saturating_sub(free),
         "admission_free_bytes": sample.free_bytes, "admission_total_bytes": sample.total_bytes,
+        "carveout_bytes": carveout_bytes, "carveout_pad_bytes": carveout_pad,
         "baseline_allocatable_free_bytes": baseline_allocatable.map(|(free, _)| free),
         "baseline_allocatable_total_bytes": baseline_allocatable.map(|(_, total)| total),
         "baseline_phase": "post-media before expert modules and weights; same boundary as retained-owner ledger",
@@ -552,8 +683,9 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         }
     };
     census.sample("after_expert_modules_before_weights", Some(&library))?;
-    borrow_carveout();
     let loaded = {
+        borrow_carveout();
+        let _pending_carveout = PendingCarveoutGuard;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
         super::push::catch_startup("weight loading", || {
             let push = selection.push_weights().then_some(&mut stream);
@@ -1564,6 +1696,20 @@ mod owner_tests {
     fn the_owner_loop_parks_after_the_shared_idle_time() {
         let source = include_str!("local.rs");
         assert!(source.contains("let idle_spin = cuteafd_transport::wait_policy::wait_policy().idle_park;"));
+    }
+}
+
+/// Release any borrowed display-carveout lease that expert loading did not
+/// consume (for instance an arena smaller than the lent slice or a failed load),
+/// so slices return to `atticd` and post-load `MemAvailable` samples stay exact.
+struct PendingCarveoutGuard;
+impl Drop for PendingCarveoutGuard {
+    fn drop(&mut self) {
+        let released = cuteafd_ffi::attic::release_pending();
+        if released > 0 {
+            tracing::info!(bytes = released,
+                "spark-attic: released unconsumed display carveout after expert load");
+        }
     }
 }
 

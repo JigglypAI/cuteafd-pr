@@ -109,6 +109,19 @@ fn arch(device: Device<'_>) -> Result<u32> {
 impl<'a, 'p> ResidentExperts<'a, 'p> {
     pub(crate) fn geometry(&self) -> cuteafd_core::ExpertGeometry { self.geometry }
 
+    pub(crate) fn mount_arena_tag(
+        plan: &ExpertArena,
+        mtp: bool,
+    ) -> ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> {
+        if mtp {
+            ArenaTag::drafter_weights("qwen4moe/mtp")
+        } else if plan.is_spark() {
+            ArenaTag::experts("experts/spark-qwen4moe")
+        } else {
+            ArenaTag::experts("qwen4moe/target")
+        }
+    }
+
     /// Bind every layer's offline receipt against the linked callable, at each of
     /// `capacities`, before a backing exists.
     fn bind(
@@ -241,11 +254,7 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
             !mtp || bound.len() == 1,
             "target and MTP experts require separate weight owners"
         );
-        let tag = if mtp {
-            ArenaTag::drafter_weights("qwen4moe/mtp")
-        } else {
-            ArenaTag::experts("qwen4moe/target")
-        };
+        let tag = Self::mount_arena_tag(plan, mtp);
         let mut arena = DeviceWeightArena::new(device, plan.layout.clone(), tag)?;
         {
             let mut unit = device.run(|| {

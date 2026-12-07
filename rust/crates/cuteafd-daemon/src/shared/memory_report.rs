@@ -132,6 +132,14 @@ fn report_snapshot(stage: &str, snapshot: &memory_ledger::Snapshot,
             entry["granularity"] = json!({"tail": g.tail, "large_requests": g.large_requests,
                 "small_bytes": g.small_bytes});
         }
+        let carveout_tracked = snapshot.total(Space::Carveout, device);
+        if carveout_tracked > 0 {
+            entry["carveout_tracked"] = json!(carveout_tracked);
+            let carveout_pad = snapshot.carveout_pad(device);
+            if carveout_pad > 0 {
+                entry["carveout_pad"] = json!(carveout_pad);
+            }
+        }
         let unclaimed = snapshot.by_unclaimed(Space::Device, device);
         if !unclaimed.is_empty() {
             // Measured physical owners with no allocation request behind them

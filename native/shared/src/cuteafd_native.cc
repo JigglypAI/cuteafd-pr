@@ -1333,12 +1333,26 @@ extern "C" cuteafd_status_t cuteafd_alloc_carveout_device_buffer(size_t bytes, c
   cudaError_t err = cudaGetDevice(&device);
   if (err != cudaSuccess) return fail_cuda(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cudaGetDevice", err);
   // The runtime's primary context is current for the selected device.
-  cudaFree(nullptr);
+  err = cudaFree(nullptr);
+  if (err != cudaSuccess) return fail_cuda(CUTEAFD_STATUS_CUDA_UNAVAILABLE, "cudaFree(0)", err);
+  CUmemAllocationProp prop{};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = device;
+  size_t granularity = 0;
+  {
+    const CUresult gr = cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+    if (gr != CUDA_SUCCESS) return fail_cu("cuMemGetAllocationGranularity(carveout)", gr);
+    if (granularity == 0 || slice % granularity != 0) {
+      return fail(CUTEAFD_STATUS_INVALID_ARGUMENT,
+                  "carveout 2 MiB slice is not a multiple of CUDA VMM minimum granularity");
+    }
+  }
   std::vector<std::pair<CUmemGenericAllocationHandle, size_t>> parts;
   size_t carveout = 0;
   auto undo = [&](CUdeviceptr base, size_t mapped) { release_carveout_range(base, bytes, mapped, parts); };
   for (size_t i = 0; i < fd_count; ++i) {
-    if (fd_bytes[i] == 0 || fd_bytes[i] % slice != 0 || carveout + fd_bytes[i] > bytes) {
+    if (fd_bytes[i] == 0 || fd_bytes[i] % slice != 0 || fd_bytes[i] > bytes - carveout) {
       undo(0, 0);
       return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "carveout part is not whole 2 MiB slices inside the range");
     }
@@ -1351,10 +1365,6 @@ extern "C" cuteafd_status_t cuteafd_alloc_carveout_device_buffer(size_t bytes, c
   }
   const size_t tail = bytes - carveout;
   if (tail > 0) {
-    CUmemAllocationProp prop{};
-    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = device;
     CUmemGenericAllocationHandle handle = 0;
     const CUresult r = CUTEAFD_CHECK_MEMORY("cuMemCreate", "cuda", cuMemCreate(&handle, tail, &prop, 0),
                                             tail, 1, nullptr);

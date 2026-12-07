@@ -16,6 +16,12 @@ fn spark_owners(report: &cuteafd_core::ModelAdmissionResponse)
     -> cuteafd_core::memory_policy::DeviceBreakdown {
     // These values passed SparkAssignment::validate. Device/pinned detail rows
     // describe these same owners: only extra host backings are additive on UMA.
+    // A carveout-backed arena whose logical extent was not whole 2 MiB slices
+    // carries its <= 2 MiB rounding pad on weights, never on workspace or other.
+    let carveout_pad = report.runtime.detail.memory_reconciliation.as_ref()
+        .and_then(|value| value.get("carveout_pad_bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let workspace = report.runtime.workspace_bytes
         .saturating_add(report.runtime.pinned_workspace_bytes)
         .saturating_add(report.mapped_ring_bytes)
@@ -24,7 +30,8 @@ fn spark_owners(report: &cuteafd_core::ModelAdmissionResponse)
         .saturating_add(report.runtime.detail.allocations.iter()
             .filter(|owner| owner.space == "host").map(|owner| owner.bytes).sum::<u64>());
     cuteafd_core::memory_policy::DeviceBreakdown { device: format!("spark{}", report.rank),
-        cap_bytes: report.runtime.sample.total_bytes, weights_bytes: report.resident_bytes,
+        cap_bytes: report.runtime.sample.total_bytes,
+        weights_bytes: report.resident_bytes.saturating_add(carveout_pad),
         workspace_bytes: workspace, reserve: vec![], reserve_overridden: false,
         kv_bytes: 0, other_bytes: 0 }
 }
@@ -579,5 +586,46 @@ mod tests {
         let exceeded = row("rtx0", Some(210), &owners, Some(120), json!({}), None);
         assert_eq!(exceeded["graph_reserve_slack"], -20);
         assert_eq!(exceeded["delta_vs_measured"], 0);
+    }
+
+    #[test]
+    fn spark_owners_charges_carveout_rounding_pad_once_to_weights_never_workspace_or_other() {
+        let make_report = |resident_bytes: u64, workspace_bytes: u64, carveout_pad_bytes: u64| {
+            cuteafd_core::ModelAdmissionResponse {
+                rank: 0,
+                resident_bytes,
+                slices: vec![],
+                runtime: cuteafd_core::SparkRuntimeInventory {
+                    detail: cuteafd_core::expert_geometry::SparkRuntimeDetail {
+                        memory_reconciliation: Some(json!({
+                            "carveout_bytes": 2_143_289_344u64,
+                            "carveout_pad_bytes": carveout_pad_bytes,
+                        })),
+                        ..Default::default()
+                    },
+                    sample: cuteafd_core::RuntimeSample {
+                        device: 0, total_bytes: 120 << 30, free_bytes: 80 << 30,
+                        context_bytes: 1 << 30, module_bytes: 0, sms: 48,
+                        arch: "sm_121".into(), driver: "test".into(),
+                    },
+                    workspace_bytes,
+                    pinned_workspace_bytes: 100,
+                },
+                mapped_ring_bytes: 200,
+                host_exchange_bytes: 300,
+                row_indices_bytes: 400,
+            }
+        };
+        // Non-2 MiB arena: pad (1 MiB) is charged once to weights_bytes, never workspace or other.
+        let non_aligned = spark_owners(&make_report(37_443_600_384, 5_000, 1_048_576));
+        assert_eq!(non_aligned.weights_bytes, 37_444_648_960);
+        assert_eq!(non_aligned.workspace_bytes, 6_000);
+        assert_eq!(non_aligned.other_bytes, 0);
+
+        // Pre-rounded PMUL arena (#386): carveout_pad_bytes is 0 -> zero double charge.
+        let pmul = spark_owners(&make_report(79_974_891_520, 5_000, 0));
+        assert_eq!(pmul.weights_bytes, 79_974_891_520);
+        assert_eq!(pmul.workspace_bytes, 6_000);
+        assert_eq!(pmul.other_bytes, 0);
     }
 }

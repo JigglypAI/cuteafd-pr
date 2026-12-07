@@ -784,3 +784,118 @@ fn explicit_unsafe_build_root_override_is_refused() -> Result<()> {
     assert!(error.to_string().contains("no existing safe CuteAFD builds root found"), "{error:#}");
     Ok(())
 }
+
+#[test]
+fn carveout_device_buffer_rounds_range_tracks_ledger_and_frees_whole_slices() -> Result<()> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let _ledger_guard = memory_ledger::test_guard();
+    let _attic_guard = attic::test_guard();
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let tag = memory_ledger::tag(memory_ledger::MemoryKind::Experts, "experts/spark-test");
+    let slice = attic::SLICE_BYTES as usize;
+
+    let make_lease = |parts: &[u64]| -> Result<attic::Lease> {
+        let mut fds = [0i32; 2];
+        // SAFETY: socketpair writes two fresh descriptors.
+        anyhow::ensure!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()) } == 0);
+        // SAFETY: both descriptors are fresh and owned here.
+        let (client_fd, _peer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let client = attic::Client::from_socket(client_fd, "attic_0123456789abcdef01234567".into())?;
+        let parts = parts.iter().map(|&bytes| -> Result<_> {
+            Ok((OwnedFd::from(std::fs::File::open("/dev/null")?), bytes))
+        }).collect::<Result<Vec<_>>>()?;
+        Ok(attic::lease_for_test(client, "0.1.7", parts))
+    };
+
+    // 1. Half-slice Spark arena (37,443,600,384 B = 17,854.5 slices, 1 MiB remainder) split across
+    //    carveout + ordinary tail: native reserves/maps/frees rounded range while caller sees logical bytes.
+    let before = memory_ledger::snapshot();
+    let arena = 37_443_600_384usize;
+    let expected_range = 37_444_648_960usize;
+    let expected_pad = expected_range - arena;
+    let carveout = 2_143_289_344usize;
+    let lease = make_lease(&[carveout as u64])?;
+    let (mut buf, tail) = library.alloc_carveout_device_buffer(arena, &lease, tag)?;
+    assert_eq!(buf.bytes, arena);
+    assert_eq!(buf.flags & DEVICE_BUFFER_FLAG_CARVEOUT, DEVICE_BUFFER_FLAG_CARVEOUT);
+    assert_eq!(tail, expected_range - carveout);
+    assert_eq!(fixture.carveout_stats(&library)?, (expected_range, carveout, tail, 0, 1));
+    let during = memory_ledger::snapshot();
+    assert_eq!(during.total(memory_ledger::Space::Carveout, 0) - before.total(memory_ledger::Space::Carveout, 0), carveout);
+    assert_eq!(during.total(memory_ledger::Space::Device, 0) - before.total(memory_ledger::Space::Device, 0), tail);
+    assert_eq!(during.carveout_pad(0) - before.carveout_pad(0), expected_pad);
+    // Contiguous layout in ledger: carveout at base, tail immediately at base + carveout.
+    let base = buf.ptr as usize;
+    let live = memory_ledger::allocations();
+    assert!(live.iter().any(|r| r.key.space == memory_ledger::Space::Carveout && r.address == base && r.bytes == carveout));
+    assert!(live.iter().any(|r| r.key.space == memory_ledger::Space::Device && r.address == base + carveout && r.bytes == tail && r.key.tag == tag));
+    // Failed free must NOT prematurely drop CARVEOUT_TAILS or ledger entries; retry frees everything.
+    fixture.configure_carveout(&library, 0, 1, false)?;
+    assert!(library.free_device_buffer(&mut buf).is_err());
+    assert_eq!(fixture.carveout_stats(&library)?.4, 1);
+    assert_eq!(memory_ledger::snapshot().total(memory_ledger::Space::Device, 0) - before.total(memory_ledger::Space::Device, 0), tail);
+    assert_eq!(memory_ledger::snapshot().carveout_pad(0) - before.carveout_pad(0), expected_pad);
+    library.free_device_buffer(&mut buf)?;
+    assert_eq!(fixture.carveout_stats(&library)?, (expected_range, carveout, tail, expected_range, 0));
+    let after = memory_ledger::snapshot();
+    assert_eq!(after.total(memory_ledger::Space::Carveout, 0), before.total(memory_ledger::Space::Carveout, 0));
+    assert_eq!(after.total(memory_ledger::Space::Device, 0), before.total(memory_ledger::Space::Device, 0));
+    assert_eq!(after.carveout_pad(0), before.carveout_pad(0));
+
+    // 2. Exact 2 MiB-aligned arena (PMUL #386 physical backing 79,974,891,520 B): zero pad, no double rounding.
+    let pmul = 79_974_891_520usize;
+    let (mut buf, tail) = library.alloc_carveout_device_buffer(pmul, &lease, tag)?;
+    assert_eq!(buf.bytes, pmul);
+    assert_eq!(tail, pmul - carveout);
+    assert_eq!(memory_ledger::snapshot().carveout_pad(0) - before.carveout_pad(0), 0);
+    library.free_device_buffer(&mut buf)?;
+    assert_eq!(fixture.carveout_stats(&library)?, (pmul, carveout, pmul - carveout, pmul, 0));
+
+    // 3. Tail rounds up past carveout_available (arena = carveout + 1 B -> range = carveout + 2 MiB, tail = 2 MiB).
+    let (mut buf, tail) = library.alloc_carveout_device_buffer(carveout + 1, &lease, tag)?;
+    assert_eq!(buf.bytes, carveout + 1);
+    assert_eq!(tail, slice);
+    assert_eq!(memory_ledger::snapshot().carveout_pad(0) - before.carveout_pad(0), slice - 1);
+    library.free_device_buffer(&mut buf)?;
+    assert_eq!(fixture.carveout_stats(&library)?.3, carveout + slice);
+
+    // 4. Exact full carveout (tail == 0, pad == 0) AND rounded full carveout (bytes = carveout - 1 MiB, tail == 0, pad == 1 MiB).
+    for (bytes, expected_pad) in [(carveout, 0usize), (carveout - (1 << 20), 1 << 20)] {
+        let (mut buf, tail) = library.alloc_carveout_device_buffer(bytes, &lease, tag)?;
+        assert_eq!((buf.bytes, tail), (bytes, 0));
+        let snap = memory_ledger::snapshot();
+        assert_eq!(snap.total(memory_ledger::Space::Carveout, 0) - before.total(memory_ledger::Space::Carveout, 0), carveout);
+        assert_eq!(snap.total(memory_ledger::Space::Device, 0), before.total(memory_ledger::Space::Device, 0));
+        assert_eq!(snap.carveout_pad(0) - before.carveout_pad(0), expected_pad);
+        library.free_device_buffer(&mut buf)?;
+        assert_eq!(fixture.carveout_stats(&library)?.3, carveout);
+        assert_eq!(memory_ledger::snapshot().carveout_pad(0), before.carveout_pad(0));
+    }
+
+    // 5. Sub-2 MiB arena: fits 1-slice (2 MiB) lease with tail == 0, pad == 1 MiB; rejects 4 MiB lease.
+    let one_slice = make_lease(&[slice as u64])?;
+    let two_slices = make_lease(&[(2 * slice) as u64])?;
+    let (mut buf, tail) = library.alloc_carveout_device_buffer(1 << 20, &one_slice, tag)?;
+    assert_eq!((buf.bytes, tail), (1 << 20, 0));
+    assert_eq!(memory_ledger::snapshot().carveout_pad(0) - before.carveout_pad(0), 1 << 20);
+    library.free_device_buffer(&mut buf)?;
+    assert!(library.alloc_carveout_device_buffer(1 << 20, &two_slices, tag).is_err());
+
+    // 6. Zero size, empty lease, unaligned part, usize::MAX overflow, and bad native tail return all fail cleanly with zero leaks.
+    assert!(library.alloc_carveout_device_buffer(0, &one_slice, tag).is_err());
+    assert!(library.alloc_carveout_device_buffer(usize::MAX, &one_slice, tag).is_err());
+    let empty_lease = make_lease(&[])?;
+    assert!(library.alloc_carveout_device_buffer(slice, &empty_lease, tag).is_err());
+    let unaligned_lease = make_lease(&[1 << 20])?;
+    assert!(library.alloc_carveout_device_buffer(slice, &unaligned_lease, tag).is_err());
+    fixture.configure_carveout(&library, 0, 0, true)?;
+    assert!(library.alloc_carveout_device_buffer(2 * slice, &one_slice, tag).is_err());
+    fixture.configure_carveout(&library, 0, 0, false)?;
+    assert_eq!(fixture.carveout_stats(&library)?.4, 0, "bad native reply must be freed without leak");
+    let final_snap = memory_ledger::snapshot();
+    assert_eq!(final_snap.total(memory_ledger::Space::Carveout, 0), before.total(memory_ledger::Space::Carveout, 0));
+    assert_eq!(final_snap.total(memory_ledger::Space::Device, 0), before.total(memory_ledger::Space::Device, 0));
+    assert_eq!(final_snap.carveout_pad(0), before.carveout_pad(0));
+    Ok(())
+}

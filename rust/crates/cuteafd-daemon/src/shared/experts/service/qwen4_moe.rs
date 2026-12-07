@@ -212,7 +212,7 @@ fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qw
     let joined = (|| -> Result<_> {
         let expected = ExpectedCoverage::from_plan(checked, u32::try_from(rank_id)?)?;
         let arena = LoadingArena::new(device, plan.layout.clone(), expected,
-            cuteafd_core::memory_layout::ArenaTag::experts("qwen4moe/spark-push"))?;
+            cuteafd_core::memory_layout::ArenaTag::experts("experts/spark-qwen4moe-push"))?;
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
         let window = device.run(|| HostAllocation::new(library, lookup_bytes(&plan.arena), Tag::staging("qwen4moe/push/first_unit")))?;
         let rank = cuteafd_loader::push_load::PushClient::default().join(cuteafd_loader::push_load::JoinArgs {

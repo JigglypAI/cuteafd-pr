@@ -473,6 +473,59 @@ mod tests {
     }
 
     #[test]
+    fn range_bytes_and_take_for_cover_zero_sub_slice_exact_split_and_overflow_boundaries() {
+        let _guard = test_guard();
+        assert_eq!(release_pending(), 0);
+        assert_eq!(range_bytes(0), Some(0));
+        assert_eq!(range_bytes(1), Some(SLICE_BYTES));
+        assert_eq!(range_bytes(SLICE_BYTES - 1), Some(SLICE_BYTES));
+        assert_eq!(range_bytes(SLICE_BYTES), Some(SLICE_BYTES));
+        let max_multiple = u64::MAX - (u64::MAX % SLICE_BYTES);
+        assert_eq!(range_bytes(max_multiple), Some(max_multiple));
+        assert_eq!(range_bytes(max_multiple + 1), None);
+
+        let make_lease = |bytes: u64| -> (Lease, OwnedFd) {
+            let (client_sock, peer) = pair();
+            let client = Client::from_socket(client_sock, KEY.into()).unwrap();
+            let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+            (lease_for_test(client, "0.1.7", vec![(fd, bytes)]), peer)
+        };
+
+        // 0-byte arena never consumes a lease; oversized lease stays pending until released.
+        let (lease, peer) = make_lease(4 << 20);
+        install(lease);
+        assert_eq!(pending_bytes(), 4 << 20);
+        assert!(take_for(0).is_none());
+        assert!(take_for(1 << 20).is_none(), "2 MiB rounded range cannot fit 4 MiB lease");
+        assert!(take_for(u64::MAX).is_none(), "overflowing range never consumes lease");
+        assert_eq!(pending_bytes(), 4 << 20);
+        // Boundary: arena is 3 MiB (rounds to 4 MiB == lease) -> consumed.
+        let taken = take_for(3 << 20).expect("rounded 4 MiB range accepts 4 MiB lease");
+        assert_eq!(taken.bytes(), 4 << 20);
+        assert_eq!(pending_bytes(), 0);
+        release(taken);
+        drop(peer);
+
+        // Sub-2 MiB arena with a single 2 MiB slice lease fits the rounded range.
+        let (lease, _peer) = make_lease(SLICE_BYTES);
+        install(lease);
+        let taken = take_for(1 << 20).expect("1 MiB arena rounds to 2 MiB slice");
+        assert_eq!(taken.bytes(), SLICE_BYTES);
+        release(taken);
+
+        // Unconsumed lease is cleanly released and closes its socket peer.
+        let (lease, peer) = make_lease(2_143_289_344);
+        install(lease);
+        assert_eq!(pending_bytes(), 2_143_289_344);
+        assert_eq!(release_pending(), 2_143_289_344);
+        assert_eq!(pending_bytes(), 0);
+        assert_eq!(release_pending(), 0);
+        let mut byte = [0u8; 1];
+        // SAFETY: reading one byte from a live peer socket to confirm EOF after release.
+        assert_eq!(unsafe { libc::recv(peer.as_raw_fd(), byte.as_mut_ptr().cast(), 1, 0) }, 0);
+    }
+
+    #[test]
     fn settings_use_the_projects_own_overrides() {
         let settings = Settings::from_env();
         if std::env::var_os("SPARK_ATTIC_SOCK").is_none() { assert_eq!(settings.socket, Path::new(DEFAULT_SOCKET)); }
@@ -525,11 +578,33 @@ pub fn pending_bytes() -> u64 {
     PENDING.lock().unwrap_or_else(|error| error.into_inner()).as_ref().map_or(0, Lease::bytes)
 }
 
-/// Take the pending lease when `bytes` can hold all of it; the caller maps it
-/// and must call [`retain`] with the connection after a successful map.
+/// Take the pending lease when `bytes` (rounded up to whole 2 MiB slices via
+/// [`range_bytes`]) can hold all of it; the caller maps it and must call
+/// [`retain`] with the connection after a successful map.
 pub fn take_for(bytes: u64) -> Option<Lease> {
+    if bytes == 0 { return None; }
+    let range = range_bytes(bytes)?;
     let mut pending = PENDING.lock().unwrap_or_else(|error| error.into_inner());
-    if pending.as_ref().is_some_and(|lease| lease.bytes() <= bytes - bytes % SLICE_BYTES) { pending.take() } else { None }
+    if pending.as_ref().is_some_and(|lease| {
+        let lent = lease.bytes();
+        lent > 0 && lent <= range
+    }) { pending.take() } else { None }
+}
+
+/// Release any borrowed, unmapped pending lease back to `atticd`, returning
+/// its byte count (zero when none was pending). Call once the expert arena
+/// load boundary finishes so an unused lease never stays lent or inflates
+/// post-load `MemAvailable` samples.
+pub fn release_pending() -> u64 {
+    let lease = PENDING.lock().unwrap_or_else(|error| error.into_inner()).take();
+    match lease {
+        Some(lease) => {
+            let bytes = lease.bytes();
+            release(lease);
+            bytes
+        }
+        None => 0,
+    }
 }
 
 /// Keep a mapped lease's connection alive for the process lifetime.
@@ -539,3 +614,15 @@ pub fn retain(lease: Lease) {
 
 /// Give a lease back unmapped (the connection closes; atticd frees the slices).
 pub fn release(lease: Lease) { drop(lease); }
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn lease_for_test(client: Client, version: impl Into<String>, parts: Vec<(OwnedFd, u64)>) -> Lease {
+    Lease { _client: client, version: version.into(), parts }
+}
+
+/// Serialize tests that mutate process-global attic `PENDING` / `ENABLED` state.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
