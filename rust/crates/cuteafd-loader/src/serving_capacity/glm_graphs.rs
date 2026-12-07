@@ -11,8 +11,9 @@
 use crate::families::glm5::GlmVariant;
 use crate::placement::graph_reserve::WorkingSet;
 
-/// Rows of the GLM 5.3 / Mistral Large 4 decode-route programs (`_m64`).
-pub const DECODE_ROWS: usize = 64;
+/// Rows of the GLM 5.3 / Mistral Large 4 decode-route programs (`_m64`),
+/// derived from [`crate::placement::families::glm5::DECODE_ROWS`] as the single source of truth.
+pub const DECODE_ROWS: usize = crate::placement::families::glm5::DECODE_ROWS as usize;
 
 /// Shared zero-waste `*d_live_rows` bucket ladder (`[1, 4, 8, 16, 32, 48, 64]`),
 /// re-exported from `decode_graph_buckets` so loader admission and daemon capture
@@ -20,27 +21,6 @@ pub const DECODE_ROWS: usize = 64;
 pub use super::decode_graph_buckets::{
     ZERO_WASTE_ROW_BUCKETS, zero_waste_row_bucket, zero_waste_row_buckets,
 };
-
-/// Canonical zero-waste bucket row count for a GLM 5.3 / Mistral Large 4 decode/verify step.
-pub fn glm_decode_row_bucket(rows: usize, max_rows: usize) -> usize {
-    zero_waste_row_bucket(rows, max_rows)
-}
-
-/// Reachable zero-waste bucket ladder for a GLM 5.3 / Mistral Large 4 decode workspace
-/// admitted to `max_rows` (exact image of [`glm_decode_row_bucket`] on `1..=max_rows`,
-/// including the capped final bucket when `max_rows` is not a canonical rung).
-pub fn glm_bucket_row_ladder(max_rows: usize) -> Vec<usize> {
-    if max_rows == 0 {
-        return Vec::new();
-    }
-    let mut ladder: Vec<usize> = zero_waste_row_buckets(max_rows)
-        .iter()
-        .copied()
-        .take_while(|&bucket| bucket < max_rows)
-        .collect();
-    ladder.push(max_rows);
-    ladder
-}
 
 /// Which checkpoint family's working-set reserve a glm5-engine layout uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,14 +196,14 @@ mod tests {
 
     #[test]
     fn zero_waste_bucket_ladder_covers_all_decode_rows_without_narrowing() {
-        assert_eq!(glm_bucket_row_ladder(DECODE_ROWS), ZERO_WASTE_ROW_BUCKETS);
+        assert_eq!(zero_waste_row_buckets(DECODE_ROWS), &ZERO_WASTE_ROW_BUCKETS);
         assert_eq!(ZERO_WASTE_ROW_BUCKETS, [1, 4, 8, 16, 32, 48, 64]);
         let mut unique = std::collections::BTreeSet::new();
         for live in 1..=DECODE_ROWS {
-            let bucket = glm_decode_row_bucket(live, DECODE_ROWS);
+            let bucket = zero_waste_row_bucket(live, DECODE_ROWS);
             assert!(bucket >= live && bucket <= DECODE_ROWS, "live={live} -> bucket={bucket}");
             assert!(ZERO_WASTE_ROW_BUCKETS.contains(&bucket), "bucket={bucket} not in ladder");
-            assert_eq!(glm_decode_row_bucket(bucket, DECODE_ROWS), bucket);
+            assert_eq!(zero_waste_row_bucket(bucket, DECODE_ROWS), bucket);
             unique.insert(bucket);
         }
         assert_eq!(unique.len(), ZERO_WASTE_ROW_BUCKETS.len());
@@ -231,7 +211,7 @@ mod tests {
         let key = |live: usize| GlmGraphKey {
             layer: 7,
             sub: 0,
-            rows: glm_decode_row_bucket(live, DECODE_ROWS),
+            rows: zero_waste_row_bucket(live, DECODE_ROWS),
             table_width: 64,
             table_stride: 64,
             previous: GlmGraphPrevious::Delta,
@@ -241,34 +221,5 @@ mod tests {
         assert_eq!(key(3), key(4));
         assert_ne!(key(4), key(5));
         assert_eq!(key(49), key(64));
-    }
-
-    #[test]
-    fn bucket_ladder_matches_reachable_rungs_for_non_rung_capacities() {
-        assert!(glm_bucket_row_ladder(0).is_empty());
-        assert_eq!(glm_bucket_row_ladder(1), [1]);
-        assert_eq!(glm_bucket_row_ladder(3), [1, 3]);
-        assert_eq!(glm_bucket_row_ladder(12), [1, 4, 8, 12]);
-        assert_eq!(glm_bucket_row_ladder(24), [1, 4, 8, 16, 24]);
-        assert_eq!(glm_bucket_row_ladder(32), [1, 4, 8, 16, 32]);
-        assert_eq!(glm_bucket_row_ladder(64), [1, 4, 8, 16, 32, 48, 64]);
-        assert_eq!(glm_bucket_row_ladder(80), [1, 4, 8, 16, 32, 48, 64, 80]);
-        assert_eq!(glm_bucket_row_ladder(128), [1, 4, 8, 16, 32, 48, 64, 96, 128]);
-        assert_eq!(glm_bucket_row_ladder(160), [1, 4, 8, 16, 32, 48, 64, 96, 128, 160]);
-
-        for max_rows in [1, 3, 4, 12, 24, 32, 48, 64, 80, 128, 160] {
-            let ladder = glm_bucket_row_ladder(max_rows);
-            assert!(ladder.windows(2).all(|w| w[0] < w[1]), "max_rows={max_rows}: {ladder:?}");
-            assert_eq!(ladder.last().copied(), Some(max_rows));
-            let reachable: Vec<usize> = (1..=max_rows)
-                .map(|rows| glm_decode_row_bucket(rows, max_rows))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            assert_eq!(ladder, reachable, "max_rows={max_rows}");
-            for &rung in &ladder {
-                assert_eq!(glm_decode_row_bucket(rung, max_rows), rung, "max_rows={max_rows} rung={rung}");
-            }
-        }
     }
 }

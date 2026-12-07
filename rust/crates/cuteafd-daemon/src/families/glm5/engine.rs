@@ -123,8 +123,8 @@ pub(crate) const INDEX_PAGE_BYTES: usize = 8448;
 const MAX_RANKS: usize = crate::shared::spark_intake::MAX_INTAKE_RANKS;
 /// Ranks whose (zero) partials a skipped exchange uploads: the TP4 layout.
 const SKIP_RANKS: usize = cuteafd_loader::placement::families::glm5::SKIP_RANKS;
-/// Rows of the decode-route programs (`_m64`).
-pub(crate) const DECODE_ROWS: usize = 64;
+/// Rows of the decode-route programs (`_m64`), imported from loader `glm_graphs`.
+pub(crate) const DECODE_ROWS: usize = cuteafd_loader::serving_capacity::glm_graphs::DECODE_ROWS;
 /// Fewest rows per lane worth another exchange per layer.
 const MIN_LANE_ROWS: usize = 256;
 
