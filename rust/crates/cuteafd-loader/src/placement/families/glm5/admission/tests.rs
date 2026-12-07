@@ -95,9 +95,18 @@ fn ml4_alpha_is_one_pinned_load_owner_not_a_host_rss_subset() {
 
 #[test]
 fn decode_graphs_off_disables_both_rank_reserves() {
-    let graphs = StartupGraphs::new(4096, AttentionPlacement::Heads, 2,
-        &[GlmGraphLayer { dense: true, local: false, attention_owner: None }], 0).unwrap()
-        .with_decode_graphs(false);
+    let eligibility = crate::placement::graph_reserve::GlmBucketEligibility {
+        decode_graphs: false,
+        decode_rows: super::super::DECODE_ROWS as u32,
+        attention: AttentionPlacement::Heads,
+        exlr8_native: false,
+        static_w8a8_mlp: false,
+    };
+    let graphs = StartupGraphs::with_family(
+        GlmPrewarmFamily::Glm5, 4096, 2,
+        &[GlmGraphLayer { dense: true, local: false, attention_owner: None }], 0,
+        crate::serving_capacity::decode_graph_buckets::BucketsMode::Off, eligibility,
+    ).unwrap();
     assert_eq!(graphs.reserves().unwrap(), vec![0, 0]);
     assert_eq!(graphs.reserve_policy(0).unwrap().source, "DECODE_GRAPHS=off");
     assert!(graphs.components(64).unwrap().is_empty());

@@ -1118,7 +1118,7 @@ impl<'a> ProductionInput<'a> {
             exlr8_native: native_load.is_some(),
             static_w8a8_mlp,
         };
-        let planned_buckets = crate::placement::graph_reserve::glm_buckets(
+        let _ = crate::placement::graph_reserve::glm_buckets(
             self.decode_graph_buckets,
             bucket_eligibility,
         ).map_err(Refusal::InvalidFact)?;
@@ -1316,9 +1316,7 @@ impl<'a> ProductionInput<'a> {
                 else if count < routed { self.spark_ranks } else { 0 };
             recipe.graphs.push(Case { when, value: StartupGraphs::with_family(
                 GlmPrewarmFamily::of(&self.cfg.variant), self.context,
-                self.attention, self.gpus, &layers, return_ranks, planned_buckets)?
-                .with_decode_graphs(self.decode_graphs)
-                .with_eligibility(bucket_eligibility) });
+                self.gpus, &layers, return_ranks, self.decode_graph_buckets, bucket_eligibility)? });
             local.insert(count, inventory);
         }
         if self.skip_routed_experts {
@@ -1771,12 +1769,33 @@ impl StartupGraphs {
     /// GLM 5.3's exact-row W1 working-set reserve.
     pub fn new(context: u64, attention: AttentionPlacement, gpus: usize,
         layers: &[GlmGraphLayer], return_ranks: usize) -> Result<Self, Refusal> {
-        Self::with_family(GlmPrewarmFamily::Glm5, context, attention, gpus, layers, return_ranks, false)
+        let eligibility = crate::placement::graph_reserve::GlmBucketEligibility {
+            decode_graphs: true,
+            decode_rows: super::DECODE_ROWS as u32,
+            attention,
+            exlr8_native: false,
+            static_w8a8_mlp: false,
+        };
+        Self::with_family(
+            GlmPrewarmFamily::Glm5, context, gpus, layers, return_ranks,
+            crate::serving_capacity::decode_graph_buckets::BucketsMode::Off, eligibility,
+        )
     }
 
-    /// A glm5-engine family's working-set reserve for this layout and resolved bucket mode.
-    pub fn with_family(family: GlmPrewarmFamily, context: u64, attention: AttentionPlacement,
-        gpus: usize, layers: &[GlmGraphLayer], _return_ranks: usize, buckets: bool) -> Result<Self, Refusal> {
+    /// A glm5-engine family's working-set reserve validated against its requested bucket mode
+    /// and eligibility facts by construction (`buckets == glm_buckets(mode, eligibility)`).
+    pub fn with_family(
+        family: GlmPrewarmFamily,
+        context: u64,
+        gpus: usize,
+        layers: &[GlmGraphLayer],
+        _return_ranks: usize,
+        mode: crate::serving_capacity::decode_graph_buckets::BucketsMode,
+        eligibility: crate::placement::graph_reserve::GlmBucketEligibility,
+    ) -> Result<Self, Refusal> {
+        let attention = eligibility.attention;
+        let buckets = crate::placement::graph_reserve::glm_buckets(mode, eligibility)
+            .map_err(Refusal::InvalidFact)?;
         if context == 0 { return Err(invalid("zero graph context")); }
         if !(1..=2).contains(&gpus) || layers.is_empty()
             || (attention != AttentionPlacement::Heads && gpus != 2)
@@ -1805,14 +1824,7 @@ impl StartupGraphs {
             bootstraps.push(bootstrap);
             soft_caps.push(policy.base_bytes);
         }
-        let eligibility = crate::placement::graph_reserve::GlmBucketEligibility {
-            decode_graphs: true,
-            decode_rows: super::DECODE_ROWS as u32,
-            attention,
-            exlr8_native: false,
-            static_w8a8_mlp: false,
-        };
-        Ok(Self { enabled: true, buckets, eligibility, family, context, attention,
+        Ok(Self { enabled: eligibility.decode_graphs, buckets, eligibility, family, context, attention,
             layers: layers.to_vec(), ranks, bootstraps, soft_caps })
     }
 
@@ -1831,17 +1843,6 @@ impl StartupGraphs {
     /// This layout's checked-in working-set inputs before user overrides.
     pub fn default_reserve(&self, rank: usize) -> crate::placement::graph_reserve::WorkingSet {
         crate::placement::graph_reserve::glm_default(self.family, self.ranks.len(), rank, self.buckets)
-    }
-
-    fn with_decode_graphs(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self.eligibility.decode_graphs = enabled;
-        self
-    }
-
-    fn with_eligibility(mut self, eligibility: crate::placement::graph_reserve::GlmBucketEligibility) -> Self {
-        self.eligibility = eligibility;
-        self
     }
 
     pub fn reserve_policy(&self, rank: usize) -> Result<crate::placement::graph_reserve::Resolved, Refusal> {

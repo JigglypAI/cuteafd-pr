@@ -544,7 +544,7 @@ mod draft_cli_tests {
                 },
             },
             planner::{
-                self, serving, Baseline, EmbeddingHome, Operation, Phase, PrefillShape,
+                self, serving, EmbeddingHome, Operation, PrefillShape,
             },
             PoolFacts, PoolMemory,
         };
@@ -761,7 +761,6 @@ mod draft_cli_tests {
                         assert_eq!(attached.bytes, runtime_reserves[rank]);
                     }
                     assert_eq!(BucketsMode::from(mode), opts.decode_graph_buckets);
-                    let _ = (Baseline::Forecast { occupied: 0, source: String::new(), assumed: false }, Phase::Ready);
                 }
             }
         });
@@ -1594,16 +1593,16 @@ pub(crate) fn attach_reserve(
     requested: crate::shared::decode_graph::DecodeGraphBuckets,
     active: bool,
 ) -> Result<cuteafd_loader::placement::graph_reserve::Resolved> {
-    use cuteafd_loader::placement::graph_reserve::{glm_buckets, glm_current};
-    let planned = glm_buckets(requested.into(), eligibility).map_err(anyhow::Error::msg)?;
-    let policy = glm_current(family, ranks, rank, eligibility.decode_graphs, active)
-        .map_err(anyhow::Error::msg)?;
-    if planned != active {
-        let admitted = glm_current(family, ranks, rank, eligibility.decode_graphs, planned)
-            .map_err(anyhow::Error::msg)?;
-        check_attach_reserve_fit(family, rank, requested, planned, active, admitted, policy)?;
-    }
-    Ok(policy)
+    attach_reserve_with_resolver(
+        family,
+        rank,
+        eligibility,
+        requested,
+        active,
+        |buckets| cuteafd_loader::placement::graph_reserve::glm_current(
+            family, ranks, rank, eligibility.decode_graphs, buckets,
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -1619,15 +1618,34 @@ fn attach_reserve_with_overrides(
     requested: crate::shared::decode_graph::DecodeGraphBuckets,
     active: bool,
 ) -> Result<cuteafd_loader::placement::graph_reserve::Resolved> {
-    use cuteafd_loader::placement::graph_reserve::{glm_buckets, glm_resolve};
-    let planned = glm_buckets(requested.into(), eligibility).map_err(anyhow::Error::msg)?;
-    let policy = glm_resolve(
-        override_text, extra_text, cap_text, family, ranks, rank, eligibility.decode_graphs, active,
-    ).map_err(anyhow::Error::msg)?;
+    attach_reserve_with_resolver(
+        family,
+        rank,
+        eligibility,
+        requested,
+        active,
+        |buckets| cuteafd_loader::placement::graph_reserve::glm_resolve(
+            override_text, extra_text, cap_text, family, ranks, rank, eligibility.decode_graphs, buckets,
+        ),
+    )
+}
+
+fn attach_reserve_with_resolver(
+    family: cuteafd_loader::serving_capacity::glm_graphs::GlmPrewarmFamily,
+    rank: usize,
+    eligibility: cuteafd_loader::placement::graph_reserve::GlmBucketEligibility,
+    requested: crate::shared::decode_graph::DecodeGraphBuckets,
+    active: bool,
+    resolve: impl Fn(bool) -> std::result::Result<
+        cuteafd_loader::placement::graph_reserve::Resolved,
+        cuteafd_loader::placement::graph_reserve::Error,
+    >,
+) -> Result<cuteafd_loader::placement::graph_reserve::Resolved> {
+    let planned = cuteafd_loader::placement::graph_reserve::glm_buckets(requested.into(), eligibility)
+        .map_err(anyhow::Error::msg)?;
+    let policy = resolve(active).map_err(anyhow::Error::msg)?;
     if planned != active {
-        let admitted = glm_resolve(
-            override_text, extra_text, cap_text, family, ranks, rank, eligibility.decode_graphs, planned,
-        ).map_err(anyhow::Error::msg)?;
+        let admitted = resolve(planned).map_err(anyhow::Error::msg)?;
         check_attach_reserve_fit(family, rank, requested, planned, active, admitted, policy)?;
     }
     Ok(policy)
