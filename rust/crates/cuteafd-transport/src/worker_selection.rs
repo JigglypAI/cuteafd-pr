@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::{BufRead, BufReader, Read, Write}, net::{SocketAddr, TcpStream},
-    path::Path, sync::{Mutex, OnceLock}, time::Duration};
+    path::Path, sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 pub mod push;
 
@@ -20,6 +20,16 @@ struct Pmul1xSource {
     abi_version: u32,
     program_sha256: String,
 }
+
+/// Per-attempt bound on one rank's `Ready` before the coordinator re-handshakes on a fresh
+/// connection. Healthy multi-Spark starts admit in about 23-47 s end to end, so 60 s never
+/// re-handshakes a healthy start. A re-handshake is harmless anyway: earlier connections stay
+/// open and a worker answers a repeated Start only once its load is installed
+/// (`acknowledge_repeat`), with the same `worker_session_id`.
+const READY_ATTEMPT: Duration = Duration::from_secs(60);
+/// Fresh-connection handshakes after the first. The last attempt waits out the admission
+/// timeout, so a slow (cold) load keeps its whole bound; three connections per rank at most.
+const READY_RETRIES: usize = 2;
 
 fn check_version(actual: u64, expected: u32) -> Result<()> {
     ensure!(actual == u64::from(expected),
@@ -870,11 +880,31 @@ struct PreweightResponse {
 
 /// Read one bounded control message without consuming the following bootstrap.
 fn read<T: serde::de::DeserializeOwned>(stream: &TcpStream) -> Result<T> {
-    let mut reader = BufReader::with_capacity(1, stream.try_clone()?);
+    parse_control(&read_control_line(stream, None)?)
+}
+
+/// Counts every byte a control read takes off the socket, for a rank-labelled timeout.
+struct Counted<'a> { stream: TcpStream, received: &'a AtomicUsize }
+impl Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let bytes = self.stream.read(buf)?;
+        self.received.fetch_add(bytes, Ordering::Relaxed);
+        Ok(bytes)
+    }
+}
+
+fn read_control_line(stream: &TcpStream, received: Option<&AtomicUsize>) -> Result<Vec<u8>> {
+    let unused = AtomicUsize::new(0);
+    let counted = Counted { stream: stream.try_clone()?, received: received.unwrap_or(&unused) };
+    let mut reader = BufReader::with_capacity(1, counted);
     let mut line = Vec::new();
     let bytes = reader.by_ref().take((CONTROL_LIMIT + 1) as u64).read_until(b'\n', &mut line)?;
     ensure!(bytes > 0 && bytes <= CONTROL_LIMIT && line.last() == Some(&b'\n'), "invalid worker selection control frame");
-    let value: serde_json::Value = serde_json::from_slice(&line)?;
+    Ok(line)
+}
+
+fn parse_control<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<T> {
+    let value: serde_json::Value = serde_json::from_slice(line)?;
     if value["message"] == "protocol_v2_bootstrap_error" {
         return Err(WorkerSelectionRejected { reason: value["error"].as_str()
             .context("worker rejection lacks a reason")?.to_owned() }.into());
@@ -1243,6 +1273,24 @@ pub struct PendingModelAdmission {
     peers: Vec<SocketAddr>,
     selection: WorkerSelection,
     streams: Vec<TcpStream>,
+    /// Bytes of each rank's Start frame, for the rank-labelled timeout.
+    sent: Vec<usize>,
+    timeout: Duration,
+    attempt: Duration,
+}
+
+/// One `worker_selection_start` frame; returns the bytes written.
+fn connect_and_start(peer: SocketAddr, rank: usize, selection: &WorkerSelection, timeout: Duration,
+    admission_timeout_ms: u64) -> Result<(TcpStream, usize)> {
+    let mut stream = TcpStream::connect_timeout(&peer, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let mut frame = serde_json::to_vec(&Start { message: "worker_selection_start".into(), rank,
+        selection: selection.clone(), digest: selection.digest()?, admission_timeout_ms })?;
+    frame.push(b'\n');
+    stream.write_all(&frame)?;
+    stream.flush()?;
+    Ok((stream, frame.len()))
 }
 
 /// Send the solved selection concurrently, without waiting for worker loading.
@@ -1260,15 +1308,11 @@ pub fn start_model_admission(peers: &[SocketAddr], selection: &WorkerSelection,
     for &peer in peers {
         if let Some(previous) = peer_selection_digest(peer)? { ensure!(previous == digest, "worker peer already sealed to another placement"); }
     }
-    let streams = std::thread::scope(|scope| -> Result<Vec<TcpStream>> {
-        let jobs = peers.iter().enumerate().map(|(rank, &peer)| scope.spawn(move || -> Result<TcpStream> {
-            let mut stream = TcpStream::connect_timeout(&peer, timeout)?;
-            stream.set_read_timeout(Some(timeout))?;
-            stream.set_write_timeout(Some(timeout))?;
-            write(&mut stream, &Start { message: "worker_selection_start".into(), rank,
-                selection: selection.clone(), digest: selection.digest()?, admission_timeout_ms })?;
-            Ok(stream)
-        })).collect::<Vec<_>>();
+    let started = std::thread::scope(|scope| -> Result<Vec<(TcpStream, usize)>> {
+        let jobs = peers.iter().enumerate().map(|(rank, &peer)| scope.spawn(move ||
+            connect_and_start(peer, rank, selection, timeout, admission_timeout_ms)
+                .with_context(|| format!("Spark rank {rank} ({peer}): worker selection start failed"))
+        )).collect::<Vec<_>>();
         let mut streams = Vec::new();
         let mut failure = None;
         for job in jobs {
@@ -1280,7 +1324,71 @@ pub fn start_model_admission(peers: &[SocketAddr], selection: &WorkerSelection,
         if let Some(error) = failure { return Err(error); }
         Ok(streams)
     })?;
-    Ok(PendingModelAdmission { peers: peers.to_vec(), selection: selection.clone(), streams })
+    let (streams, sent) = started.into_iter().unzip();
+    Ok(PendingModelAdmission { peers: peers.to_vec(), selection: selection.clone(), streams, sent,
+        timeout, attempt: READY_ATTEMPT.min(timeout) })
+}
+
+/// Await one rank's `Ready`. A reply lost in flight (for example stuck unacknowledged on a lossy
+/// inbound path, which used to block one read for the whole admission timeout) re-handshakes on a
+/// fresh connection after `attempt`; every connection stays open until this returns so a
+/// still-loading worker never writes into a closed socket. A closed or rejecting connection
+/// fails at once, as before.
+fn await_ready(rank: usize, peer: SocketAddr, first: TcpStream, first_sent: usize, selection: &WorkerSelection,
+    timeout: Duration, attempt: Duration) -> Result<Ready> {
+    let started = Instant::now();
+    let deadline = started.checked_add(timeout).context("invalid coordinator admission timeout")?;
+    let admission_timeout_ms = u64::try_from(timeout.as_millis())?;
+    let (tx, rx) = mpsc::channel::<Result<Vec<u8>>>();
+    let mut sent = first_sent;
+    let mut received: Vec<Arc<AtomicUsize>> = Vec::new();
+    let mut wake: Vec<TcpStream> = Vec::new();
+    let label = |attempts: usize, sent: usize, received: &[Arc<AtomicUsize>]| format!(
+        "Spark rank {rank} ({peer}): attempts {attempts}, sent {sent} B, received {} B, elapsed {:.1} s \
+         (Ready attempt bound {} ms, admission timeout {} s)",
+        received.iter().map(|bytes| bytes.load(Ordering::Relaxed)).sum::<usize>(),
+        started.elapsed().as_secs_f64(), attempt.as_millis(), timeout.as_secs());
+    std::thread::scope(|scope| {
+        let spawn = |stream: TcpStream, wake: &mut Vec<TcpStream>, received: &mut Vec<Arc<AtomicUsize>>| -> Result<()> {
+            // Readers outlive the attempt bound; the deadline here is only a backstop past
+            // the coordinator's own, which always fires first.
+            stream.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(1)))?;
+            wake.push(stream.try_clone()?);
+            let counter = Arc::new(AtomicUsize::new(0));
+            received.push(counter.clone());
+            let tx = tx.clone();
+            scope.spawn(move || { let _ = tx.send(read_control_line(&stream, Some(&counter))); });
+            Ok(())
+        };
+        let result = (|| -> Result<Ready> {
+            spawn(first, &mut wake, &mut received)?;
+            let mut attempt_end = started + attempt;
+            loop {
+                let end = if received.len() > READY_RETRIES { deadline } else { attempt_end.min(deadline) };
+                match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                    // A reply arrived: return it (or the worker's rejection) exactly as before, so
+                    // callers that read the rejection reason see it first.
+                    Ok(Ok(line)) => return parse_control(&line),
+                    Ok(Err(error)) => return Err(error.context(label(received.len(), sent, &received))),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("{}: readers gone", label(received.len(), sent, &received)),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let now = Instant::now();
+                ensure!(now < deadline && received.len() <= READY_RETRIES,
+                    "{}: no worker_selection_ready", label(received.len(), sent, &received));
+                tracing::warn!(rank, %peer, attempts = received.len(), elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Spark worker Ready not received within the attempt bound; re-handshaking on a fresh connection");
+                let (stream, bytes) = connect_and_start(peer, rank, selection,
+                    attempt.min(deadline.saturating_duration_since(now)), admission_timeout_ms)
+                    .with_context(|| format!("{}: re-handshake failed", label(received.len() + 1, sent, &received)))?;
+                sent += bytes;
+                spawn(stream, &mut wake, &mut received)?;
+                attempt_end = Instant::now() + attempt;
+            }
+        })();
+        for stream in &wake { let _ = stream.shutdown(std::net::Shutdown::Both); }
+        result
+    })
 }
 
 impl PendingModelAdmission {
@@ -1288,6 +1396,13 @@ impl PendingModelAdmission {
     /// startup thread. Shutting them down wakes every bounded control read.
     pub fn cancellation_streams(&self) -> Result<Vec<TcpStream>> {
         self.streams.iter().map(|stream| stream.try_clone().map_err(Into::into)).collect()
+    }
+
+    /// Test hook: shrink the per-attempt `Ready` bound (production: `READY_ATTEMPT`).
+    #[cfg(test)]
+    pub(crate) fn with_ready_attempt(mut self, attempt: Duration) -> Self {
+        self.attempt = attempt.min(self.timeout);
+        self
     }
 
     /// Drive optional weight startup without publishing any model admission seal.
@@ -1303,12 +1418,13 @@ impl PendingModelAdmission {
 
     /// Await rank-ordered measurements and seal validated replies before links open.
     pub fn wait(self) -> Result<Vec<cuteafd_core::ModelAdmissionResponse>> {
-        let Self { peers, selection, streams } = self;
+        let Self { peers, selection, streams, sent, timeout, attempt } = self;
         let digest = selection.digest()?;
         let selection = &selection;
+        let peer_list = &peers;
         let reports = std::thread::scope(|scope| -> Result<Vec<cuteafd_core::ModelAdmissionResponse>> {
-            let jobs = streams.into_iter().enumerate().map(|(rank, stream)| scope.spawn(move || -> Result<Option<cuteafd_core::ModelAdmissionResponse>> {
-                let ready: Ready = read(&stream)?;
+            let jobs = streams.into_iter().zip(sent).enumerate().map(|(rank, (stream, sent))| scope.spawn(move || -> Result<Option<cuteafd_core::ModelAdmissionResponse>> {
+                let ready = await_ready(rank, peer_list[rank], stream, sent, selection, timeout, attempt)?;
                 ensure!(ready.message == "worker_selection_ready" && ready.rank == rank && &ready.selection == selection
                     && ready.digest == selection.digest()?, "worker loaded-set acknowledgment mismatch for rank {rank}");
                 if let Some(expected_sessions) = selection.expected_worker_sessions() {
@@ -2567,6 +2683,108 @@ mod tests {
             }
             assert!(select_model_admission(&[peer], &selection, Duration::from_secs(3)).is_err());
         });
+    }
+
+    /// Test hook: shrink the per-attempt `Ready` bound so a lost reply shows in ms.
+    fn shrunk(pending: PendingModelAdmission) -> PendingModelAdmission {
+        pending.with_ready_attempt(Duration::from_millis(300))
+    }
+
+    // The worker logs its acknowledgment but the `Ready` never reaches the coordinator (the reply
+    // is stuck in the worker's send queue on a lossy inbound path). The coordinator must
+    // re-handshake on a fresh connection and take the repeat acknowledgment.
+    #[test]
+    fn lost_ready_is_recovered_by_a_fresh_handshake() -> Result<()> {
+        let selection = admission_selection();
+        let report = admission_report(&selection);
+        let owner = TestPeerOwner::bind(1)?;
+        let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
+        let timeout = Duration::from_secs(4);
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<Vec<TcpStream>> {
+                let lost = accept_test_connection(listener, Duration::from_secs(6))?;
+                receive_worker_selection(&lost, 0, Duration::from_secs(3))?;
+                let mut retry = accept_test_connection(listener, Duration::from_secs(6))?;
+                let received = receive_worker_selection(&retry, 0, Duration::from_secs(3))?;
+                acknowledge_model_admission(&mut retry, 0, &received, Some(&report))?;
+                Ok(vec![lost, retry])
+            });
+            let started = std::time::Instant::now();
+            let result = shrunk(start_model_admission(&[peer], &selection, timeout)?).wait();
+            let elapsed = started.elapsed();
+            let reports = result.map_err(|error| anyhow::anyhow!(
+                "admission did not recover a lost Ready after {elapsed:?}: {error:#}"))?;
+            assert_eq!(reports, [report.clone()]);
+            assert!(elapsed < timeout, "recovered only after {elapsed:?}");
+            drop(worker.join().map_err(|_| anyhow::anyhow!("fake worker panicked"))??);
+            Ok(())
+        })
+    }
+
+    // A `Ready` that never arrives fails admission within the bound with the rank, its address
+    // and the byte counts, after a bounded number of fresh handshakes.
+    #[test]
+    fn ready_that_never_arrives_fails_with_a_rank_label_within_the_bound() -> Result<()> {
+        let selection = admission_selection();
+        let owner = TestPeerOwner::bind(1)?;
+        let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
+        let timeout = Duration::from_secs(2);
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| {
+                let mut held = Vec::new();
+                while let Ok(stream) = accept_test_connection(listener, Duration::from_secs(3)) {
+                    if receive_worker_selection(&stream, 0, Duration::from_secs(3)).is_ok() { held.push(stream); }
+                }
+                held.len()
+            });
+            let started = std::time::Instant::now();
+            let error = shrunk(start_model_admission(&[peer], &selection, timeout)?).wait()
+                .expect_err("a Ready that never arrives must fail admission");
+            let elapsed = started.elapsed();
+            let text = format!("{error:#}");
+            let handshakes = worker.join().map_err(|_| anyhow::anyhow!("fake worker panicked"))?;
+            assert!(elapsed < timeout + Duration::from_secs(1), "failed only after {elapsed:?}: {text}");
+            for needle in ["rank 0", &peer.to_string(), "attempts 3", "received 0 B", "sent "] {
+                assert!(text.contains(needle), "missing {needle:?} in: {text}");
+            }
+            assert_eq!(handshakes, 1 + READY_RETRIES, "{text}");
+            Ok(())
+        })
+    }
+
+    // A selection bound to worker sessions: the re-handshake is answered by the worker's real
+    // repeat path (`acknowledge_repeat`, as the persistent accept loop calls it) and the Ready
+    // carries the same `worker_session_id`, so the coordinator's session check still holds.
+    #[test]
+    fn lost_ready_rehandshake_keeps_the_bound_worker_session() -> Result<()> {
+        let session = generate_worker_session_id();
+        let selection = admission_selection().with_expected_worker_sessions(vec![session])?;
+        let report = admission_report(&selection);
+        let owner = TestPeerOwner::bind(1)?;
+        let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
+        let timeout = Duration::from_secs(4);
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<Vec<TcpStream>> {
+                let lost = accept_test_connection(listener, Duration::from_secs(6))?;
+                let received = receive_worker_selection_with_preweight(&lost, 0, 1, Some(session),
+                    Duration::from_secs(3), None::<fn() -> Result<PreweightMemorySample>>)?;
+                let installed = InstalledModelAdmission::new(0, received, Some(report.clone()))?
+                    .with_session_id(session)?;
+                let mut retry = accept_test_connection(listener, Duration::from_secs(6))?;
+                retry.set_read_timeout(Some(Duration::from_secs(3)))?;
+                let repeat: serde_json::Value = read(&retry)?;
+                installed.acknowledge_repeat(&mut retry, repeat)?;
+                Ok(vec![lost, retry])
+            });
+            let started = std::time::Instant::now();
+            let result = shrunk(start_model_admission(&[peer], &selection, timeout)?).wait();
+            let elapsed = started.elapsed();
+            let reports = result.map_err(|error| anyhow::anyhow!(
+                "session-bound admission did not recover a lost Ready after {elapsed:?}: {error:#}"))?;
+            assert_eq!(reports, [report.clone()]);
+            drop(worker.join().map_err(|_| anyhow::anyhow!("fake worker panicked"))??);
+            Ok(())
+        })
     }
 
     #[test]
