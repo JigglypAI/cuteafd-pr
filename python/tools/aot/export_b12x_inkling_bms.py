@@ -5,6 +5,11 @@ change K1/SWA/draft exports, or substitute a headerless record.
 """
 import dataclasses
 from functools import partial
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import _pinned_sparkinfer  # noqa: F401
 
 FORMATS = ("i4m", "i8:i4m")
 

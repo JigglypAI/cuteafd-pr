@@ -28,9 +28,10 @@ pub fn pool_facts(cards: &[u64], context: impl Into<crate::placement::planner::C
 /// publication with only some of them is refused. One with none (before they are published) gets
 /// labelled copies of each program's FP8 counterpart.
 pub fn kimi_record_manifests(published: &Value) -> (Value, Value) {
-    use crate::families::kimi_k3::records::{integer_record_programs, record_programs};
+    use crate::families::kimi_k3::records::{excluded_bms_candidates, integer_record_programs, record_programs};
     use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
     let integer = integer_record_programs();
+    let bms = excluded_bms_candidates();
     assert_eq!(integer.len(), 161, "unique Kimi integer-record programs");
     let entries = published["programs"].as_array().expect("published program inventory");
     let found = entries.iter().filter_map(|entry| entry["name"].as_str()).filter(|name| integer.contains(*name))
@@ -43,7 +44,8 @@ pub fn kimi_record_manifests(published: &Value) -> (Value, Value) {
     baseline["programs"].as_array_mut().unwrap().retain(|entry| {
         !entry["name"].as_str().is_some_and(|name| {
             integer.contains(name)
-                || name.strip_suffix("_live").is_some_and(|base| integer.contains(base))
+                || bms.contains(name)
+                || name.strip_suffix("_live").is_some_and(|base| integer.contains(base) || bms.contains(base))
         })
     });
     if !unique.is_empty() { return (baseline, published.clone()); }

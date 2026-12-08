@@ -191,7 +191,7 @@ impl KimiBmsCandidateRole {
     }
 }
 
-fn excluded_bms_candidates() -> BTreeSet<String> {
+pub fn excluded_bms_candidates() -> BTreeSet<String> {
     MlaKvLayout::BMS.iter().flat_map(|&record| bms_candidate_programs(record)).collect()
 }
 
@@ -1130,13 +1130,18 @@ mod tests {
             .filter(|p| p["family"].as_str() == Some("kimi_split"))
             .map(|p| p["name"].as_str().unwrap())
             .collect();
-        assert_eq!(kimi_split.len(), 60, "published kimi_split count");
+        let bms_candidates = excluded_bms_candidates();
+        assert_eq!(kimi_split.len(), 64, "published kimi_split count (60 float/int + 4 BMS rank_norm)");
         let k31_prefixed: BTreeSet<&str> = kimi_split.iter().copied()
             .filter(|n| n.starts_with("kimik31_")).collect();
+        let bms_unprefixed: BTreeSet<String> = kimi_split.iter().copied()
+            .filter(|n| bms_candidates.contains(*n))
+            .map(str::to_string).collect();
         let unprefixed: BTreeSet<String> = kimi_split.iter().copied()
-            .filter(|n| !n.starts_with("kimik3_") && !n.starts_with("kimik31_"))
+            .filter(|n| !n.starts_with("kimik3_") && !n.starts_with("kimik31_") && !bms_candidates.contains(*n))
             .map(str::to_string).collect();
         assert_eq!(k31_prefixed.len(), 24);
+        assert_eq!(bms_unprefixed.len(), 4);
         assert_eq!(unprefixed.len(), 36);
 
         // Independently classify all 36 unprefixed kimi_split programs from manifest ABI/geometry

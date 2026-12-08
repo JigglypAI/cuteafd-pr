@@ -92,7 +92,7 @@ def test_every_rewritten_serve_argument_is_marked_derived():
                 # These are diagnostic-only commands, never dispatched by serve.
                 functions = list(re.finditer(r'\bfn\s+(\w+)\s*(?:<[^\n]*>)?\(', code[:offset]))
                 function = functions[-1][1] if functions else None
-                if path.name in {'packed_check.rs', 'golden.rs'} or function in {'golden', 'run_golden'} or field == 'nll':
+                if path.name in {'packed_check.rs', 'golden.rs', 'host_embedding_qualification.rs'} or function in {'golden', 'run_golden'} or field == 'nll':
                     continue
                 if fields[field] not in derived:
                     line = code.count('\n', 0, offset) + 1

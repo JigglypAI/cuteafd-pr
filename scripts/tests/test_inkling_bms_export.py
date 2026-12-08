@@ -20,6 +20,8 @@ def exporter(monkeypatch):
     torch = types.SimpleNamespace(dtype=DType, bfloat16=DType("bfloat16"),
                                   float32=DType("float32"))
     monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer",
+                        types.SimpleNamespace(REVISION="test"))
 
     @dataclasses.dataclass(frozen=True)
     class Geometry:
