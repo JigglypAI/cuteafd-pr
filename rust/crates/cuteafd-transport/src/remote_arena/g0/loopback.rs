@@ -48,6 +48,7 @@ pub struct LoopbackRemoteArenaBackend {
     expected_rkey: u32,
     cq: VecDeque<CuteafdRemoteArenaWc>,
     destroyed: bool,
+    drop_marker_flush: bool,
 }
 
 impl LoopbackRemoteArenaBackend {
@@ -76,7 +77,12 @@ impl LoopbackRemoteArenaBackend {
             expected_rkey,
             cq: VecDeque::new(),
             destroyed: false,
+            drop_marker_flush: false,
         }
+    }
+
+    pub fn set_drop_marker_flush(&mut self, drop: bool) {
+        self.drop_marker_flush = drop;
     }
 
     pub fn is_destroyed(&self) -> bool {
@@ -267,13 +273,15 @@ impl RemoteArenaBackend for LoopbackRemoteArenaBackend {
         }
         qp.errored = true;
         qp.marker_posted = true;
-        self.cq.push_back(CuteafdRemoteArenaWc {
-            wr_id: marker_wr_id,
-            status: CUTEAFD_REMOTE_ARENA_WC_WR_FLUSH_ERR,
-            opcode: 0,
-            qp_num: qp.qp_num,
-            vendor_err: 0,
-        });
+        if !self.drop_marker_flush {
+            self.cq.push_back(CuteafdRemoteArenaWc {
+                wr_id: marker_wr_id,
+                status: CUTEAFD_REMOTE_ARENA_WC_WR_FLUSH_ERR,
+                opcode: 0,
+                qp_num: qp.qp_num,
+                vendor_err: 0,
+            });
+        }
         Ok(())
     }
 

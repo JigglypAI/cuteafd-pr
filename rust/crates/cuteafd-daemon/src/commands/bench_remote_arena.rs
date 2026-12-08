@@ -6,7 +6,8 @@ use anyhow::{bail, Context, Result};
 use cuteafd_transport::remote_arena::g0::runner::{
     run_g0_client, run_g0_server, G0ClientConfig, G0ServerConfig, MockSimulationOptions,
 };
-use cuteafd_transport::remote_arena::g0::{G0MatrixConfig, G0Suite};
+use cuteafd_transport::remote_arena::g0::{write_limit_label, G0MatrixConfig, G0Suite};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ fn parse_usize_csv(spec: &str, label: &str) -> Result<Vec<usize>> {
 
 fn parse_write_limits_csv(spec: &str) -> Result<Vec<Option<usize>>> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for tok in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let lower = tok.to_ascii_lowercase();
         let val = match lower.as_str() {
@@ -52,6 +54,12 @@ fn parse_write_limits_csv(spec: &str) -> Result<Vec<Option<usize>>> {
                     .with_context(|| format!("invalid write limit `{tok}`"))?,
             ),
         };
+        if !seen.insert(val) {
+            bail!(
+                "duplicate entry `{}` (token `{tok}`) in --write-limits; each cap must be unique",
+                write_limit_label(val)
+            );
+        }
         out.push(val);
     }
     anyhow::ensure!(!out.is_empty(), "write-limits list must not be empty");
@@ -60,8 +68,15 @@ fn parse_write_limits_csv(spec: &str) -> Result<Vec<Option<usize>>> {
 
 pub(crate) fn run_bench_remote_arena(args: BenchRemoteArenaArgs) -> Result<()> {
     let timeout = Duration::from_millis(args.timeout_ms);
+    let auth_token = args.auth_token.filter(|tok| !tok.is_empty());
     match args.mode.as_str() {
         "server" => {
+            if args.mock {
+                bail!(
+                    "--mode server cannot be combined with --mock \
+                     (CPU mock mode runs self-contained under --mode client --mock)"
+                );
+            }
             let native_lib = args
                 .native_lib
                 .clone()
@@ -78,6 +93,7 @@ pub(crate) fn run_bench_remote_arena(args: BenchRemoteArenaArgs) -> Result<()> {
                 gid_index: args.gid_index,
                 sysfs_root: args.sysfs_root,
                 timeout,
+                auth_token,
             };
             run_g0_server(cfg).context("running RemoteArena G0 Spark responder server")?;
             Ok(())
@@ -125,6 +141,7 @@ pub(crate) fn run_bench_remote_arena(args: BenchRemoteArenaArgs) -> Result<()> {
                 output_dir: args.output_dir.clone(),
                 timeout,
                 skip_gpu_probe: args.skip_gpu_probe,
+                auth_token,
                 mock: args.mock,
                 mock_ranks: args.mock_ranks,
                 mock_arena_bytes: args.mock_arena_bytes,
@@ -166,6 +183,61 @@ mod tests {
         assert_eq!(human, vec![Some(1_048_576), Some(2_097_152), None]);
         assert!(parse_write_limits_csv("").is_err());
         assert!(parse_write_limits_csv("invalid").is_err());
+        let dup_err = parse_write_limits_csv("1MiB,1048576").unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate entry `1_mib`"));
+        let dup_unb = parse_write_limits_csv("unbounded,none").unwrap_err();
+        assert!(dup_unb.to_string().contains("duplicate entry `unbounded`"));
+    }
+
+    #[test]
+    fn server_defaults_to_loopback_and_rejects_mock_before_native_lib() {
+        let default_srv = Cli::try_parse_from([
+            "cuteafd",
+            "bench-remote-arena",
+            "--mode",
+            "server",
+        ])
+        .unwrap();
+        let Commands::BenchRemoteArena(def_args) = default_srv.command else {
+            panic!("expected BenchRemoteArena");
+        };
+        assert_eq!(def_args.listen, "127.0.0.1:18760");
+
+        // `--bind` alias is accepted as well as `--listen`.
+        let bind_srv = Cli::try_parse_from([
+            "cuteafd",
+            "bench-remote-arena",
+            "--mode",
+            "server",
+            "--bind",
+            "10.55.0.1:18760",
+            "--auth-token",
+            "tok-123",
+        ])
+        .unwrap();
+        let Commands::BenchRemoteArena(bind_args) = bind_srv.command else {
+            panic!("expected BenchRemoteArena");
+        };
+        assert_eq!(bind_args.listen, "10.55.0.1:18760");
+        assert_eq!(bind_args.auth_token.as_deref(), Some("tok-123"));
+
+        // `--mode server --mock` fails closed BEFORE resolving native library or touching RDMA.
+        let mock_srv = Cli::try_parse_from([
+            "cuteafd",
+            "bench-remote-arena",
+            "--mode",
+            "server",
+            "--mock",
+        ])
+        .unwrap();
+        let Commands::BenchRemoteArena(mock_args) = mock_srv.command else {
+            panic!("expected BenchRemoteArena");
+        };
+        let err = run_bench_remote_arena(mock_args).unwrap_err();
+        assert!(
+            err.to_string().contains("--mode server cannot be combined with --mock"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

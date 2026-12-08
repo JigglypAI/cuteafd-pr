@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import selectors
 import shlex
 import signal
@@ -60,7 +61,15 @@ CANONICAL_LOCK_ORDER: tuple[str, ...] = (
 ENGRAM_FULL_ARENA_BYTES = 63 * (1 << 29)  # 31.5 GiB (exact 2 MiB multiple)
 KV_COMPACT_ARENA_BYTES = 1 << 30  # 1 GiB (exact 2 MiB multiple)
 TWO_MIB = 2 * 1024 * 1024
+LAUNCH_PREFIX = "REMOTE_ARENA_G0_LAUNCH "
 READY_PREFIX = "REMOTE_ARENA_G0_READY "
+PRIOR_RUN_ARTIFACTS: tuple[str, ...] = (
+    "results.json",
+    "REPORT.md",
+    "fleet-plan.json",
+    "spark-exit-codes.json",
+    "SHA256SUMS",
+)
 
 
 @dataclass(frozen=True)
@@ -74,6 +83,10 @@ class SparkTarget:
     @property
     def endpoint(self) -> str:
         return f"{self.fabric_ip}:{self.port}"
+
+    @property
+    def pidfile(self) -> str:
+        return f"/tmp/{self.container_name}.pid"
 
 
 @dataclass(frozen=True)
@@ -186,8 +199,64 @@ def default_wip_paths(slot: str, cache_root: str) -> tuple[str, str, str, str]:
     )
 
 
+def build_session_cleanup_script(
+    session_id: str,
+    pidfile: str,
+    recorded_pids: Sequence[int] = (),
+    cmdline_marker: str | None = "bench-remote-arena",
+) -> str:
+    """Builds a POSIX sh script that signals ONLY processes verified to belong to this run's
+    session-owned PID(s) and `CUTEAFD_G0_SESSION_ID` environment identity.
+
+    Never searches by port/endpoint so a failed launch on an already-bound port cannot kill
+    an unrelated pre-existing responder.
+    """
+    q_sess = shlex.quote(session_id)
+    q_pidfile = shlex.quote(pidfile)
+    seed_pids = " ".join(str(int(p)) for p in sorted(set(recorded_pids)) if int(p) > 0)
+    q_seeds = shlex.quote(seed_pids)
+    if cmdline_marker:
+        cmd_check = (
+            f'tr "\\0" "\\n" < "/proc/$t/cmdline" 2>/dev/null | '
+            f'grep -Fq -- {shlex.quote(cmdline_marker)} || return 1; '
+        )
+    else:
+        cmd_check = ""
+    return (
+        f'SESS={q_sess}; PIDFILE={q_pidfile}; PIDS="${{EXTRA_PIDS:-}} "{q_seeds}; '
+        f'if [ -f "$PIDFILE" ]; then '
+        f'FPID=$(cat "$PIDFILE" 2>/dev/null || true); '
+        f'PIDS="$PIDS $FPID"; '
+        f'fi; '
+        f'matches_session() {{ '
+        f't="$1"; '
+        f'case "$t" in ""|*[!0-9]*) return 1 ;; esac; '
+        f'[ -r "/proc/$t/environ" ] || return 1; '
+        f'tr "\\0" "\\n" < "/proc/$t/environ" 2>/dev/null | '
+        f'grep -Fqx -- "CUTEAFD_G0_SESSION_ID=$SESS" || return 1; '
+        f'{cmd_check}'
+        f'return 0; '
+        f'}}; '
+        f'TARGETS=""; '
+        f'for p in $PIDS; do '
+        f'case "$p" in ""|*[!0-9]*) continue ;; esac; '
+        f'TARGETS="$TARGETS $p"; '
+        f'for c in $(cat /proc/"$p"/task/*/children 2>/dev/null || true); do '
+        f'TARGETS="$TARGETS $c"; '
+        f'done; '
+        f'done; '
+        f'for t in $TARGETS; do '
+        f'if matches_session "$t"; then '
+        f'kill -TERM "$t" 2>/dev/null || true; '
+        f'fi; '
+        f'done; '
+        f'rm -f "$PIDFILE" 2>/dev/null || true'
+    )
+
+
 def build_spark_ssh_command(
     target: SparkTarget,
+    session_id: str,
     spark_bin: str,
     spark_native_lib: str,
     arena_bytes: int,
@@ -199,7 +268,7 @@ def build_spark_ssh_command(
     gid_index: int | None = None,
     spark_image: str | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Constructs the SSH launch command and explicit cleanup command for one Spark rank."""
+    """Constructs the SSH launch command and session-scoped cleanup command for one Spark rank."""
     server_argv = [
         spark_bin if not spark_image else "/opt/cuteafd/bin/cuteafd",
         "bench-remote-arena",
@@ -268,29 +337,51 @@ def build_spark_ssh_command(
             "-e",
             "CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so",
             "-e",
+            "CUTEAFD_G0_AUTH_TOKEN",
+            "-e",
+            f"CUTEAFD_G0_SESSION_ID={session_id}",
+            "-e",
             "RUST_LOG=info",
             spark_image,
             *server_argv,
         ]
-        launch = [*ssh_base, f"exec {shlex.join(docker_argv)}"]
+        remote_docker_script = (
+            'if [ -z "${CUTEAFD_G0_AUTH_TOKEN:-}" ]; then '
+            "IFS= read -r CUTEAFD_G0_AUTH_TOKEN || exit 1; fi; "
+            "export CUTEAFD_G0_AUTH_TOKEN; "
+            f"exec {shlex.join(docker_argv)} </dev/null"
+        )
+        launch = [*ssh_base, remote_docker_script]
         cleanup = [
             *ssh_base,
             f"docker rm -f {shlex.quote(target.container_name)} >/dev/null 2>&1 || true",
         ]
         return launch, cleanup
 
+    q_sess_json = shlex.quote(json.dumps(session_id))
     remote_script = (
-        f"ulimit -l unlimited && "
-        f"exec timeout --signal=TERM --kill-after=5s {int(watchdog_seconds)} "
-        f"{shlex.join(server_argv)}"
+        'if [ -z "${CUTEAFD_G0_AUTH_TOKEN:-}" ]; then '
+        "IFS= read -r CUTEAFD_G0_AUTH_TOKEN || exit 1; fi; "
+        "export CUTEAFD_G0_AUTH_TOKEN; "
+        f"export CUTEAFD_G0_SESSION_ID={shlex.quote(session_id)}; "
+        "ulimit -l unlimited || exit 1; "
+        f"PIDFILE={shlex.quote(target.pidfile)}; "
+        'CHILD_PID=""; '
+        'trap \'if [ -n "$CHILD_PID" ]; then kill -TERM "$CHILD_PID" 2>/dev/null || true; fi; '
+        'rm -f "$PIDFILE"\' INT TERM HUP; '
+        'trap \'rm -f "$PIDFILE"\' EXIT; '
+        f"timeout --signal=TERM --kill-after=5s {int(watchdog_seconds)} "
+        f"{shlex.join(server_argv)} </dev/null & "
+        "CHILD_PID=$!; "
+        'printf "%s\\n" "$CHILD_PID" > "$PIDFILE"; '
+        f'printf \'{LAUNCH_PREFIX}{{"rank":%d,"session_id":%s,"pid":%s}}\\n\' '
+        f'{int(target.rank)} {q_sess_json} "$CHILD_PID"; '
+        'wait "$CHILD_PID"'
     )
     launch = [*ssh_base, remote_script]
     cleanup = [
         *ssh_base,
-        (
-            f"pkill -TERM -f {shlex.quote(f'bench-remote-arena --mode server --listen {target.endpoint}')} "
-            f">/dev/null 2>&1 || true"
-        ),
+        build_session_cleanup_script(session_id=session_id, pidfile=target.pidfile),
     ]
     return launch, cleanup
 
@@ -412,6 +503,7 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
     for target in targets:
         launch, cleanup = build_spark_ssh_command(
             target=target,
+            session_id=session_id,
             spark_bin=s_bin,
             spark_native_lib=s_lib,
             arena_bytes=args.arena_bytes,
@@ -433,21 +525,55 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
         "scripts/bench/remote-arena-g0.py",
         "--hosts",
         args.hosts,
+    ]
+    if args.peer_ips:
+        self_argv += ["--peer-ips", args.peer_ips]
+    self_argv += [
+        "--base-port",
+        str(args.base_port),
         "--cuda-device",
         str(args.cuda_device),
         "--suites",
         args.suites,
         "--arena-bytes",
         str(args.arena_bytes),
+        "--qps",
+        str(args.qps),
+        "--window",
+        str(args.window),
         "--warmup",
         str(args.warmup),
         "--repeats",
         str(args.repeats),
+        "--engram-batches",
+        args.engram_batches,
+        "--kv-sizes",
+        args.kv_sizes,
+        "--kv-batch",
+        str(args.kv_batch),
+        "--rank-counts",
+        args.rank_counts,
+        "--write-limits",
+        args.write_limits,
+        "--timeout-ms",
+        str(args.timeout_ms),
+        "--max-run-seconds",
+        str(args.max_run_seconds),
+        "--startup-timeout-s",
+        str(args.startup_timeout_s),
         "--output-dir",
         str(args.output_dir),
     ]
     if args.wip_slot:
-        self_argv += ["--wip-slot", args.wip_slot]
+        self_argv += ["--wip-slot", args.wip_slot, "--cache-root", args.cache_root]
+        if args.coordinator_bin:
+            self_argv += ["--coordinator-bin", args.coordinator_bin]
+        if args.coordinator_native_lib:
+            self_argv += ["--coordinator-native-lib", args.coordinator_native_lib]
+        if args.spark_bin:
+            self_argv += ["--spark-bin", args.spark_bin]
+        if args.spark_native_lib:
+            self_argv += ["--spark-native-lib", args.spark_native_lib]
     else:
         self_argv += [
             "--coordinator-bin",
@@ -461,6 +587,22 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
         ]
     if args.spark_image:
         self_argv += ["--spark-image", args.spark_image]
+    if args.rdma_device:
+        self_argv += ["--rdma-device", args.rdma_device]
+    if args.rdma_port is not None:
+        self_argv += ["--rdma-port", str(args.rdma_port)]
+    if args.gid_index is not None:
+        self_argv += ["--gid-index", str(args.gid_index)]
+    if args.spark_rdma_device:
+        self_argv += ["--spark-rdma-device", args.spark_rdma_device]
+    if args.spark_rdma_port is not None:
+        self_argv += ["--spark-rdma-port", str(args.spark_rdma_port)]
+    if args.spark_gid_index is not None:
+        self_argv += ["--spark-gid-index", str(args.spark_gid_index)]
+    if args.sysfs_root:
+        self_argv += ["--sysfs-root", str(args.sysfs_root)]
+    if args.skip_gpu_probe:
+        self_argv.append("--skip-gpu-probe")
 
     lease_cmd = [
         "peerswarm",
@@ -490,6 +632,13 @@ def build_fleet_plan(args: argparse.Namespace, session_id: str) -> FleetPlan:
     )
 
 
+def parse_launch_line(line: str) -> dict | None:
+    stripped = line.strip()
+    if not stripped.startswith(LAUNCH_PREFIX):
+        return None
+    return json.loads(stripped[len(LAUNCH_PREFIX) :])
+
+
 def parse_ready_line(line: str) -> dict | None:
     stripped = line.strip()
     if not stripped.startswith(READY_PREFIX):
@@ -497,25 +646,45 @@ def parse_ready_line(line: str) -> dict | None:
     return json.loads(stripped[len(READY_PREFIX) :])
 
 
-def seal_sha256sums(output_dir: Path, filenames: Iterable[str]) -> Path:
-    entries = []
-    for name in sorted(filenames):
+def invalidate_prior_artifacts(output_dir: Path) -> None:
+    """Removes prior run artifacts before writing a new fleet-plan.json so a failed startup
+    can never leave stale reports or checksums paired with the new plan."""
+    for name in PRIOR_RUN_ARTIFACTS:
         path = output_dir / name
-        if path.is_file():
-            h = hashlib.sha256(path.read_bytes()).hexdigest()
-            entries.append(f"{h}  {name}\n")
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.exists():
+            raise IsADirectoryError(f"expected file for artifact {path}, found directory")
+
+
+def seal_sha256sums(output_dir: Path, filenames: Iterable[str]) -> Path:
+    names = sorted(filenames)
+    missing = [name for name in names if not (output_dir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"cannot seal SHA256SUMS in {output_dir}: missing expected artifacts {missing}"
+        )
+    entries = []
+    for name in names:
+        path = output_dir / name
+        h = hashlib.sha256(path.read_bytes()).hexdigest()
+        entries.append(f"{h}  {name}\n")
     sums_path = output_dir / "SHA256SUMS"
-    sums_path.write_text("".join(entries), encoding="utf-8")
+    tmp_path = output_dir / "SHA256SUMS.tmp"
+    tmp_path.write_text("".join(entries), encoding="utf-8")
+    tmp_path.replace(sums_path)
     return sums_path
 
 
 class ManagedSparkFleet:
     """Supervises remote Spark responder processes with readiness waits and guaranteed teardown."""
 
-    def __init__(self, plan: FleetPlan, log_dir: Path) -> None:
+    def __init__(self, plan: FleetPlan, log_dir: Path, auth_token: str | None = None) -> None:
         self.plan = plan
         self.log_dir = log_dir
+        self.auth_token = auth_token
         self.procs: dict[str, subprocess.Popen[bytes]] = {}
+        self.remote_pids: dict[str, set[int]] = {t.host: set() for t in plan.targets}
         self.log_files: list = []
 
     def start_and_wait_ready(self, startup_timeout_s: float) -> dict[str, dict]:
@@ -527,11 +696,22 @@ class ManagedSparkFleet:
             self.log_files.append(err_fp)
             proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if self.auth_token else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=err_fp,
                 start_new_session=True,
             )
+            if self.auth_token and proc.stdin is not None:
+                try:
+                    proc.stdin.write((self.auth_token + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
             self.procs[target.host] = proc
 
         ready: dict[str, dict] = {}
@@ -567,8 +747,17 @@ class ManagedSparkFleet:
                         idx = buf.index(b"\n")
                         line = bytes(buf[:idx]).decode("utf-8", errors="replace")
                         del buf[: idx + 1]
+                        launched = parse_launch_line(line)
+                        if launched is not None:
+                            pid_val = launched.get("pid")
+                            if isinstance(pid_val, int) and pid_val > 0:
+                                self.remote_pids.setdefault(host, set()).add(pid_val)
+                            continue
                         parsed = parse_ready_line(line)
                         if parsed is not None:
+                            pid_val = parsed.get("pid")
+                            if isinstance(pid_val, int) and pid_val > 0:
+                                self.remote_pids.setdefault(host, set()).add(pid_val)
                             ready[host] = parsed
                             sel.unregister(key.fileobj)
                             break
@@ -598,13 +787,18 @@ class ManagedSparkFleet:
             except ProcessLookupError:
                 pass
 
-        # 3. Best-effort remote cleanup for any rank that did not exit cleanly (0).
+        # 3. Best-effort session-scoped remote cleanup for any rank that did not exit cleanly (0).
         if run_remote_cleanup:
             for host, proc in self.procs.items():
                 if proc.poll() != 0 and host in self.plan.spark_cleanup_commands:
+                    cleanup_cmd = list(self.plan.spark_cleanup_commands[host])
+                    recorded = sorted(self.remote_pids.get(host, ()))
+                    if recorded and cleanup_cmd and "EXTRA_PIDS" in cleanup_cmd[-1]:
+                        extra = shlex.quote(" ".join(str(p) for p in recorded))
+                        cleanup_cmd[-1] = f"EXTRA_PIDS={extra}; {cleanup_cmd[-1]}"
                     try:
                         subprocess.run(
-                            self.plan.spark_cleanup_commands[host],
+                            cleanup_cmd,
                             stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
@@ -640,12 +834,19 @@ class ManagedSparkFleet:
         return exit_codes
 
 
-def run_plan(plan: FleetPlan, startup_timeout_s: float = 30.0) -> int:
+def run_plan(
+    plan: FleetPlan,
+    startup_timeout_s: float = 30.0,
+    auth_token: str | None = None,
+) -> int:
     output_dir = Path(plan.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "fleet-plan.json").write_text(
+    invalidate_prior_artifacts(output_dir)
+    plan_tmp = output_dir / "fleet-plan.json.tmp"
+    plan_tmp.write_text(
         json.dumps(asdict(plan), indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+    plan_tmp.replace(output_dir / "fleet-plan.json")
 
     if plan.mode == "mock":
         proc = subprocess.run(plan.coordinator_command, check=False)
@@ -653,13 +854,16 @@ def run_plan(plan: FleetPlan, startup_timeout_s: float = 30.0) -> int:
             seal_sha256sums(output_dir, ("results.json", "REPORT.md", "fleet-plan.json"))
         return proc.returncode
 
-    fleet = ManagedSparkFleet(plan, output_dir / "logs")
+    run_auth_token = auth_token if auth_token is not None else secrets.token_hex(32)
+    fleet = ManagedSparkFleet(plan, output_dir / "logs", auth_token=run_auth_token)
     client_proc: subprocess.Popen[bytes] | None = None
     client_rc = 1
     try:
         fleet.start_and_wait_ready(startup_timeout_s=startup_timeout_s)
+        client_env = {**os.environ, "CUTEAFD_G0_AUTH_TOKEN": run_auth_token}
         client_proc = subprocess.Popen(
             plan.coordinator_command,
+            env=client_env,
             start_new_session=True,
         )
         client_rc = client_proc.wait()
@@ -675,9 +879,11 @@ def run_plan(plan: FleetPlan, startup_timeout_s: float = 30.0) -> int:
                     pass
                 client_proc.wait(timeout=2)
         exit_codes = fleet.teardown()
-        (output_dir / "spark-exit-codes.json").write_text(
+        exits_tmp = output_dir / "spark-exit-codes.json.tmp"
+        exits_tmp.write_text(
             json.dumps(exit_codes, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
+        exits_tmp.replace(output_dir / "spark-exit-codes.json")
 
     if client_rc == 0:
         seal_sha256sums(
@@ -779,7 +985,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    session_id = f"g0-{os.getpid()}-{int(time.time())}"
+    session_id = f"g0-{os.getpid()}-{int(time.time())}-{secrets.token_hex(4)}"
     plan = build_fleet_plan(args, session_id=session_id)
 
     if args.dry_run:

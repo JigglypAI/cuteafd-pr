@@ -42,7 +42,7 @@ pub use cuteafd_ffi::thp_arena::{
 };
 pub use engine::{
     production_failure_sink, EngineConfig, EngineState, FailureSink, NativeRemoteArenaBackend,
-    RemoteArenaBackend, RemoteArenaEngine, TransferHold, TransferOp,
+    RemoteArenaBackend, RemoteArenaEngine, TerminalState, TransferHold, TransferOp,
 };
 pub use engram::{
     fill_spark_engram, spot_check_spark_engram, EngramFillReport, EngramRemoteError,

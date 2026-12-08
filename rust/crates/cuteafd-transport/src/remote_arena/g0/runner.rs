@@ -22,7 +22,8 @@ use crate::remote_arena::counters::{
     read_port_counters_from, PortCounterDelta, PortCounterSnapshot,
 };
 use crate::remote_arena::engine::{
-    EngineConfig, FailureSink, NativeRemoteArenaBackend, RemoteArenaEngine, TransferOp,
+    EngineConfig, FailureSink, NativeRemoteArenaBackend, RemoteArenaEngine, TerminalState,
+    TransferOp,
 };
 use crate::remote_arena::error::RemoteArenaError;
 use crate::remote_arena::g0::loopback::{LoopbackLocalRegion, LoopbackRemoteArenaBackend};
@@ -31,8 +32,9 @@ use crate::remote_arena::g0::payload::{
     verify_arena_slices, verify_contiguous_buffer, verify_poison_intact,
 };
 use crate::remote_arena::g0::protocol::{
-    configure_control_stream, read_frame, write_frame, ControlRequest, ControlResponse,
-    ProtocolError, ThpVerificationStats, WireArenaCaps, WireOp, WireQpDesc, G0_PROTOCOL_VERSION,
+    configure_control_stream, read_frame, verify_auth_token, write_frame, ControlRequest,
+    ControlResponse, ProtocolError, ThpVerificationStats, WireArenaCaps, WireOp, WireQpDesc,
+    G0_PROTOCOL_VERSION,
 };
 use crate::remote_arena::g0::report::{
     compute_paired_ratio, recommend_write_inflight_limit, summarize_cell, write_reports,
@@ -420,7 +422,7 @@ impl Drop for OwnedDmabufDeviceBuffer {
 }
 
 /// Configuration for the Spark target/responder server (`cuteafd bench-remote-arena --mode server`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct G0ServerConfig {
     pub listen: String,
     pub rank: usize,
@@ -432,14 +434,127 @@ pub struct G0ServerConfig {
     pub gid_index: Option<u32>,
     pub sysfs_root: PathBuf,
     pub timeout: Duration,
+    /// Per-run shared authentication secret required whenever binding a non-loopback interface
+    /// (and enforced on loopback whenever configured).
+    pub auth_token: Option<String>,
+}
+
+impl std::fmt::Debug for G0ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("G0ServerConfig")
+            .field("listen", &self.listen)
+            .field("rank", &self.rank)
+            .field("arena_bytes", &self.arena_bytes)
+            .field("qps", &self.qps)
+            .field("native_lib", &self.native_lib)
+            .field("rdma_device", &self.rdma_device)
+            .field("rdma_port", &self.rdma_port)
+            .field("gid_index", &self.gid_index)
+            .field("sysfs_root", &self.sysfs_root)
+            .field("timeout", &self.timeout)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+fn validate_bind_addr_auth(addr: SocketAddr, auth_token: Option<&str>) -> Result<(), G0Error> {
+    if matches!(auth_token, Some("")) {
+        return Err(G0Error::InvalidConfig(
+            "server auth_token must not be empty".into(),
+        ));
+    }
+    if !addr.ip().is_loopback() && auth_token.is_none() {
+        return Err(G0Error::InvalidConfig(format!(
+            "refusing to bind RemoteArena G0 responder on non-loopback address {addr} without \
+             --auth-token / CUTEAFD_G0_AUTH_TOKEN"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_listen_spec_auth(listen: &str, auth_token: Option<&str>) -> Result<(), G0Error> {
+    if matches!(auth_token, Some("")) {
+        return Err(G0Error::InvalidConfig(
+            "server auth_token must not be empty".into(),
+        ));
+    }
+    if let Ok(addr) = listen.parse::<SocketAddr>() {
+        return validate_bind_addr_auth(addr, auth_token);
+    }
+    if let Ok(addrs) = listen.to_socket_addrs() {
+        for addr in addrs {
+            validate_bind_addr_auth(addr, auth_token)?;
+        }
+    }
+    Ok(())
+}
+
+fn authenticate_hello(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    expected_rank: usize,
+    expected_auth_token: Option<&str>,
+) -> Result<(String, u32), G0Error> {
+    let hello: ControlRequest = read_frame(reader)?;
+    match hello {
+        ControlRequest::Hello {
+            protocol_version,
+            session_id,
+            expected_rank: req_rank,
+            qps,
+            auth_token,
+        } => {
+            if let Some(expected) = expected_auth_token {
+                if !verify_auth_token(expected, auth_token.as_deref()) {
+                    let _ = write_frame(
+                        stream,
+                        &ControlResponse::Error {
+                            message: "authentication failed".into(),
+                        },
+                    );
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return Err(ProtocolError::Unauthorized.into());
+                }
+            }
+            if protocol_version != G0_PROTOCOL_VERSION {
+                let err = format!(
+                    "protocol version mismatch: expected {G0_PROTOCOL_VERSION}, got {protocol_version}"
+                );
+                let _ = write_frame(stream, &ControlResponse::Error { message: err });
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return Err(ProtocolError::VersionMismatch {
+                    expected: G0_PROTOCOL_VERSION,
+                    actual: protocol_version,
+                }
+                .into());
+            }
+            if req_rank != expected_rank {
+                let err = format!(
+                    "rank mismatch: server is rank {expected_rank}, initiator expected {req_rank}"
+                );
+                let _ = write_frame(stream, &ControlResponse::Error { message: err.clone() });
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return Err(G0Error::InvalidConfig(err));
+            }
+            Ok((session_id, qps))
+        }
+        other => {
+            let err = format!("expected Hello request, got {other:?}");
+            let _ = write_frame(stream, &ControlResponse::Error { message: err.clone() });
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            Err(G0Error::Runtime(err))
+        }
+    }
 }
 
 /// Runs the production Spark responder role:
 /// binds control TCP socket, prints a machine-readable `REMOTE_ARENA_G0_READY` line, accepts
-/// the RTX initiator session, allocates a strict 2 MiB THP arena via `StagedRemoteArena` ->
-/// `CommittedRemoteArena` (`ThpHostArena`), registers `LOCAL_WRITE | REMOTE_READ | REMOTE_WRITE`
-/// at IOVA 0 via `cuteafd_remote_arena_register_host`, exchanges QP metadata, captures sysfs
-/// counters before/after every trial, verifies written bytes on demand, and exits cleanly.
+/// the RTX initiator session, verifies per-run authentication in constant time BEFORE exposing
+/// arena credentials or accepting QP descriptors, allocates a strict 2 MiB THP arena via
+/// `StagedRemoteArena` -> `CommittedRemoteArena` (`ThpHostArena`), registers
+/// `LOCAL_WRITE | REMOTE_READ | REMOTE_WRITE` at IOVA 0 via `cuteafd_remote_arena_register_host`,
+/// exchanges QP metadata, captures sysfs counters before/after every trial, verifies written bytes
+/// on demand, and exits cleanly.
 pub fn run_g0_server(cfg: G0ServerConfig) -> Result<(), G0Error> {
     if cfg.arena_bytes == 0 || cfg.arena_bytes % REMOTE_ARENA_THP_BYTES != 0 {
         return Err(G0Error::InvalidConfig(format!(
@@ -453,6 +568,7 @@ pub fn run_g0_server(cfg: G0ServerConfig) -> Result<(), G0Error> {
             cfg.qps
         )));
     }
+    validate_listen_spec_auth(&cfg.listen, cfg.auth_token.as_deref())?;
 
     // SAFETY: caller provides the path to `libcuteafd_native.so`.
     let library = Arc::new(
@@ -466,6 +582,7 @@ pub fn run_g0_server(cfg: G0ServerConfig) -> Result<(), G0Error> {
 
     let listener = TcpListener::bind(&cfg.listen)?;
     let local_addr = listener.local_addr()?;
+    validate_bind_addr_auth(local_addr, cfg.auth_token.as_deref())?;
     let hostname = short_hostname();
 
     // Emit single-line readiness banner for the fleet runner (`scripts/bench/remote-arena-g0.py`).
@@ -502,39 +619,13 @@ pub fn run_g0_server(cfg: G0ServerConfig) -> Result<(), G0Error> {
     let mut reader = BufReader::new(stream.try_clone()?);
     tracing::info!(rank = cfg.rank, %peer_addr, "RemoteArena G0 server accepted initiator");
 
-    // Step 1: Receive Hello.
-    let hello: ControlRequest = read_frame(&mut reader)?;
-    let (session_id, requested_qps) = match hello {
-        ControlRequest::Hello {
-            protocol_version,
-            session_id,
-            expected_rank,
-            qps,
-        } => {
-            if protocol_version != G0_PROTOCOL_VERSION {
-                let err = format!(
-                    "protocol version mismatch: expected {G0_PROTOCOL_VERSION}, got {protocol_version}"
-                );
-                let _ = write_frame(&mut stream, &ControlResponse::Error { message: err.clone() });
-                return Err(ProtocolError::VersionMismatch {
-                    expected: G0_PROTOCOL_VERSION,
-                    actual: protocol_version,
-                }
-                .into());
-            }
-            if expected_rank != cfg.rank {
-                let err = format!("rank mismatch: server is rank {}, initiator expected {expected_rank}", cfg.rank);
-                let _ = write_frame(&mut stream, &ControlResponse::Error { message: err.clone() });
-                return Err(G0Error::InvalidConfig(err));
-            }
-            (session_id, qps)
-        }
-        other => {
-            let err = format!("expected Hello request, got {other:?}");
-            let _ = write_frame(&mut stream, &ControlResponse::Error { message: err.clone() });
-            return Err(G0Error::Runtime(err));
-        }
-    };
+    // Step 1: Authenticate Hello in constant time BEFORE opening RDMA or sharing rkey/QPs.
+    let (session_id, requested_qps) = authenticate_hello(
+        &mut stream,
+        &mut reader,
+        cfg.rank,
+        cfg.auth_token.as_deref(),
+    )?;
 
     // Step 2: Resolve RDMA route, open production RemoteArena context, allocate strict 2 MiB THP
     // arena + register KV_ARENA MR (LOCAL_WRITE | REMOTE_READ | REMOTE_WRITE, iova_zero=true).
@@ -722,24 +813,49 @@ pub fn run_g0_server(cfg: G0ServerConfig) -> Result<(), G0Error> {
                 index_seed,
             } => {
                 let unique = matches!(op, WireOp::Write);
-                let offsets = generate_offsets(
+                let offsets = match generate_offsets(
                     committed.bytes() as u64,
                     payload_bytes,
                     batch,
                     cfg.rank,
                     index_seed,
                     unique,
-                )?;
+                ) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        let _ = write_frame(
+                            &mut stream,
+                            &ControlResponse::Error {
+                                message: err.to_string(),
+                            },
+                        );
+                        drop(probe_set);
+                        drop(main_set);
+                        let _ = committed.release();
+                        return Err(err.into());
+                    }
+                };
                 // READ: fill expected pattern into arena; WRITE: poison arena with expected^0xFF.
                 let poison = matches!(op, WireOp::Write);
-                prepare_arena_slices(
+                if let Err(err) = prepare_arena_slices(
                     committed.as_mut_slice(),
                     &offsets,
                     payload_bytes,
                     payload_seed,
                     cfg.rank,
                     poison,
-                )?;
+                ) {
+                    let _ = write_frame(
+                        &mut stream,
+                        &ControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    );
+                    drop(probe_set);
+                    drop(main_set);
+                    let _ = committed.release();
+                    return Err(err.into());
+                }
                 let counters_before =
                     read_optional_counters(&cfg.sysfs_root, &selection.device, selection.port);
                 active_before_counters = counters_before.clone();
@@ -774,21 +890,49 @@ pub fn run_g0_server(cfg: G0ServerConfig) -> Result<(), G0Error> {
                     .and_then(|(b, a)| b.delta(&a).ok());
 
                 let write_verify = if matches!(op, WireOp::Write) {
-                    let offsets = generate_offsets(
+                    let offsets = match generate_offsets(
                         committed.bytes() as u64,
                         payload_bytes,
                         batch,
                         cfg.rank,
                         index_seed,
                         true,
-                    )?;
-                    Some(verify_arena_slices(
+                    ) {
+                        Ok(o) => o,
+                        Err(err) => {
+                            let _ = write_frame(
+                                &mut stream,
+                                &ControlResponse::Error {
+                                    message: err.to_string(),
+                                },
+                            );
+                            drop(probe_set);
+                            drop(main_set);
+                            let _ = committed.release();
+                            return Err(err.into());
+                        }
+                    };
+                    match verify_arena_slices(
                         committed.as_slice(),
                         &offsets,
                         payload_bytes,
                         payload_seed,
                         cfg.rank,
-                    )?)
+                    ) {
+                        Ok(report) => Some(report),
+                        Err(err) => {
+                            let _ = write_frame(
+                                &mut stream,
+                                &ControlResponse::Error {
+                                    message: err.to_string(),
+                                },
+                            );
+                            drop(probe_set);
+                            drop(main_set);
+                            let _ = committed.release();
+                            return Err(err.into());
+                        }
+                    }
                 } else {
                     None
                 };
@@ -836,7 +980,7 @@ pub fn run_g0_server(cfg: G0ServerConfig) -> Result<(), G0Error> {
 }
 
 /// Configuration for the RTX initiator client (`cuteafd bench-remote-arena --mode client`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct G0ClientConfig {
     pub peers: Vec<String>,
     pub matrix: G0MatrixConfig,
@@ -849,10 +993,34 @@ pub struct G0ClientConfig {
     pub output_dir: PathBuf,
     pub timeout: Duration,
     pub skip_gpu_probe: bool,
+    pub auth_token: Option<String>,
     pub mock: bool,
     pub mock_ranks: usize,
     pub mock_arena_bytes: usize,
     pub mock_options: MockSimulationOptions,
+}
+
+impl std::fmt::Debug for G0ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("G0ClientConfig")
+            .field("peers", &self.peers)
+            .field("matrix", &self.matrix)
+            .field("cuda_device", &self.cuda_device)
+            .field("native_lib", &self.native_lib)
+            .field("rdma_device", &self.rdma_device)
+            .field("rdma_port", &self.rdma_port)
+            .field("gid_index", &self.gid_index)
+            .field("sysfs_root", &self.sysfs_root)
+            .field("output_dir", &self.output_dir)
+            .field("timeout", &self.timeout)
+            .field("skip_gpu_probe", &self.skip_gpu_probe)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("mock", &self.mock)
+            .field("mock_ranks", &self.mock_ranks)
+            .field("mock_arena_bytes", &self.mock_arena_bytes)
+            .field("mock_options", &self.mock_options)
+            .finish()
+    }
 }
 
 /// Optional deterministic simulation toggles used in CPU unit tests (`--mock` mode only).
@@ -860,6 +1028,9 @@ pub struct G0ClientConfig {
 pub struct MockSimulationOptions {
     pub ro1_registration_unsupported: bool,
     pub ro1_inject_write_corruption: bool,
+    pub ro1_inject_warmup_only_write_corruption: bool,
+    pub ro0_inject_warmup_only_write_corruption: bool,
+    pub ro1_probe_drop_marker_flush: bool,
     pub mock_rdma_device: Option<String>,
     pub mock_rdma_port: Option<u32>,
 }
@@ -1078,6 +1249,7 @@ impl RdmaClusterSession {
                     session_id: session_id.clone(),
                     expected_rank: rank,
                     qps: cfg.matrix.qps_per_rank,
+                    auth_token: cfg.auth_token.clone(),
                 },
             )?;
             let resp: ControlResponse = read_frame(&mut reader)?;
@@ -1672,7 +1844,7 @@ impl G0ClusterSession for RdmaClusterSession {
             None,
         );
 
-        let (rejected_fail_closed, rejection_error) = match res {
+        let (post_rejected_zero, rejection_error) = match res {
             Err(err @ RemoteArenaError::PostFailed { posted: 0, .. }) => {
                 (true, Some(err.to_string()))
             }
@@ -1684,6 +1856,18 @@ impl G0ClusterSession for RdmaClusterSession {
                     Some("SECURITY VIOLATION: RO=1 RDMA_READ was not rejected!".into()),
                 )
             }
+        };
+        let drain_quiescent = probe_engine.terminal_state() == Some(TerminalState::Quiescent);
+        let rejected_fail_closed = post_rejected_zero && drain_quiescent;
+        let rejection_error = if post_rejected_zero && !drain_quiescent {
+            Some(format!(
+                "{} (incomplete #408 drain: terminal_state={:?}, engine_state={:?})",
+                rejection_error.unwrap_or_default(),
+                probe_engine.terminal_state(),
+                probe_engine.state()
+            ))
+        } else {
+            rejection_error
         };
 
         let mut readback = vec![0u8; payload_bytes];
@@ -1697,7 +1881,7 @@ impl G0ClusterSession for RdmaClusterSession {
         Ok(Ro1ReadFailClosedCheck {
             attempted: true,
             rejected_fail_closed,
-            probe_engine_drained_terminal: probe_engine.is_terminal(),
+            probe_engine_drained_terminal: drain_quiescent,
             failure_sink_invoked: sink_fired.load(Ordering::SeqCst),
             poison_buffer_intact,
             rejection_error,
@@ -1732,6 +1916,7 @@ struct MockClusterSession {
     gpu_rank_stride: usize,
     ro1_supported: bool,
     ro1_error: Option<String>,
+    mock_options: MockSimulationOptions,
     metadata: G0Metadata,
     sysfs_root: PathBuf,
     timeout: Duration,
@@ -1925,6 +2110,7 @@ impl MockClusterSession {
             gpu_rank_stride,
             ro1_supported,
             ro1_error,
+            mock_options: cfg.mock_options.clone(),
             metadata,
             sysfs_root: cfg.sysfs_root.clone(),
             timeout: cfg.timeout,
@@ -1970,14 +2156,24 @@ impl G0ClusterSession for MockClusterSession {
         };
         let extent_bytes = cell.payload_bytes.saturating_mul(cell.batch_per_rank);
         let is_write = cell.opcode == RemoteArenaOpcode::Write;
+        let is_warmup = trial_id.contains("_warmup_");
+        let temp_corrupt = is_write
+            && is_warmup
+            && ((cell.relaxed_read_source
+                && self.mock_options.ro1_inject_warmup_only_write_corruption)
+                || (!cell.relaxed_read_source
+                    && self.mock_options.ro0_inject_warmup_only_write_corruption));
 
-        let local_arc = {
-            let map = self.local_regions.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(
-                &map.get(&local_region)
-                    .ok_or_else(|| G0Error::Runtime("missing mock local region".into()))?
-                    .bytes,
-            )
+        let (local_arc, prev_corrupt) = {
+            let mut map = self.local_regions.lock().unwrap_or_else(|e| e.into_inner());
+            let reg = map
+                .get_mut(&local_region)
+                .ok_or_else(|| G0Error::Runtime("missing mock local region".into()))?;
+            let prev = reg.inject_write_corruption;
+            if temp_corrupt {
+                reg.inject_write_corruption = true;
+            }
+            (Arc::clone(&reg.bytes), prev)
         };
 
         let mut per_rank_offsets = Vec::with_capacity(active);
@@ -2088,6 +2284,12 @@ impl G0ClusterSession for MockClusterSession {
                 })
                 .collect()
         });
+        if temp_corrupt {
+            let mut map = self.local_regions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reg) = map.get_mut(&local_region) {
+                reg.inject_write_corruption = prev_corrupt;
+            }
+        }
 
         let init_after = read_optional_counters(
             &self.sysfs_root,
@@ -2195,7 +2397,7 @@ impl G0ClusterSession for MockClusterSession {
         }
 
         let peer0 = &self.peers[0];
-        let probe_backend = LoopbackRemoteArenaBackend::new(
+        let mut probe_backend = LoopbackRemoteArenaBackend::new(
             100,
             1,
             16,
@@ -2203,6 +2405,15 @@ impl G0ClusterSession for MockClusterSession {
             Arc::clone(&peer0.arena),
             peer0.info.rkey,
         );
+        let probe_cfg = if self.mock_options.ro1_probe_drop_marker_flush {
+            probe_backend.set_drop_marker_flush(true);
+            EngineConfig {
+                drain_timeout: Duration::from_millis(10),
+                max_inflight_write_bytes: None,
+            }
+        } else {
+            EngineConfig::default()
+        };
         let sink_fired = Arc::new(AtomicBool::new(false));
         let sink_flag = Arc::clone(&sink_fired);
         let diag_sink: FailureSink = Arc::new(move |_| {
@@ -2210,7 +2421,7 @@ impl G0ClusterSession for MockClusterSession {
         });
         let mut probe_engine = RemoteArenaEngine::with_failure_sink(
             probe_backend,
-            EngineConfig::default(),
+            probe_cfg,
             diag_sink,
         )?;
 
@@ -2225,7 +2436,7 @@ impl G0ClusterSession for MockClusterSession {
             }],
             None,
         );
-        let (rejected_fail_closed, rejection_error) = match res {
+        let (post_rejected_zero, rejection_error) = match res {
             Err(err @ RemoteArenaError::PostFailed { posted: 0, .. }) => {
                 (true, Some(err.to_string()))
             }
@@ -2235,6 +2446,18 @@ impl G0ClusterSession for MockClusterSession {
                 Some("SECURITY VIOLATION: mock RO=1 RDMA_READ was not rejected".into()),
             ),
         };
+        let drain_quiescent = probe_engine.terminal_state() == Some(TerminalState::Quiescent);
+        let rejected_fail_closed = post_rejected_zero && drain_quiescent;
+        let rejection_error = if post_rejected_zero && !drain_quiescent {
+            Some(format!(
+                "{} (incomplete #408 drain: terminal_state={:?}, engine_state={:?})",
+                rejection_error.unwrap_or_default(),
+                probe_engine.terminal_state(),
+                probe_engine.state()
+            ))
+        } else {
+            rejection_error
+        };
 
         let guard = gpu_arc.lock().unwrap_or_else(|e| e.into_inner());
         let poison_buffer_intact =
@@ -2243,7 +2466,7 @@ impl G0ClusterSession for MockClusterSession {
         Ok(Ro1ReadFailClosedCheck {
             attempted: true,
             rejected_fail_closed,
-            probe_engine_drained_terminal: probe_engine.is_terminal(),
+            probe_engine_drained_terminal: drain_quiescent,
             failure_sink_invoked: sink_fired.load(Ordering::SeqCst),
             poison_buffer_intact,
             rejection_error,
@@ -2624,23 +2847,48 @@ fn execute_suite4(
         };
 
         let (ro0_report, ro1_report, ratio) = if ro1_supported {
-            // Warmup both arms; notice we do NOT abort the suite if RO=1 corrupts bytes —
-            // we capture the corruption explicitly to confirm fail-closed detection!
+            // Warmup both arms: exclude warmup timings from latency/throughput stats,
+            // but propagate ANY warmup byte mismatch into the integrity verdicts so
+            // warmup-only corruption can never produce a safe-for-write verdict.
+            let mut ro0_warmup_verified = true;
+            let mut ro0_warmup_mismatched_bytes = 0u64;
+            let mut ro1_warmup_verified = true;
+            let mut ro1_warmup_mismatched_bytes = 0u64;
             for w in 0..meta.warmup_trials {
-                let _ = session.run_trial(
+                let ro0_w = session.run_trial(
                     &ro0_cell,
                     &format!("{}_warmup_{w}", ro0_cell.cell_id),
                     w,
                     seed_base + w as u64,
                     seed_base + 1_000 + w as u64,
                 )?;
-                let _ = session.run_trial(
+                if !ro0_w.all_bytes_verified {
+                    ro0_warmup_verified = false;
+                }
+                ro0_warmup_mismatched_bytes = ro0_warmup_mismatched_bytes.saturating_add(
+                    ro0_w
+                        .ranks
+                        .iter()
+                        .map(|r| r.byte_verify.mismatched_bytes)
+                        .sum(),
+                );
+                let ro1_w = session.run_trial(
                     &ro1_cell,
                     &format!("{}_warmup_{w}", ro1_cell.cell_id),
                     w,
                     seed_base + 100 + w as u64,
                     seed_base + 1_000 + w as u64,
                 )?;
+                if !ro1_w.all_bytes_verified {
+                    ro1_warmup_verified = false;
+                }
+                ro1_warmup_mismatched_bytes = ro1_warmup_mismatched_bytes.saturating_add(
+                    ro1_w
+                        .ranks
+                        .iter()
+                        .map(|r| r.byte_verify.mismatched_bytes)
+                        .sum(),
+                );
             }
 
             let mut ro0_samples = Vec::with_capacity(meta.timed_trials);
@@ -2671,8 +2919,20 @@ fn execute_suite4(
                 }
             }
 
-            let ro0_summary = summarize_cell(meta.warmup_trials, &ro0_samples);
-            let ro1_summary = summarize_cell(meta.warmup_trials, &ro1_samples);
+            let mut ro0_summary = summarize_cell(meta.warmup_trials, &ro0_samples);
+            if !ro0_warmup_verified {
+                ro0_summary.all_bytes_verified = false;
+                ro0_summary.total_mismatched_bytes = ro0_summary
+                    .total_mismatched_bytes
+                    .saturating_add(ro0_warmup_mismatched_bytes);
+            }
+            let mut ro1_summary = summarize_cell(meta.warmup_trials, &ro1_samples);
+            if !ro1_warmup_verified {
+                ro1_summary.all_bytes_verified = false;
+                ro1_summary.total_mismatched_bytes = ro1_summary
+                    .total_mismatched_bytes
+                    .saturating_add(ro1_warmup_mismatched_bytes);
+            }
             if !ro1_summary.all_bytes_verified {
                 ro1_write_data_integrity_passed = false;
             }
@@ -2745,10 +3005,13 @@ fn execute_suite4(
         && kv_read_ro0_cells
             .iter()
             .all(|c| c.summary.all_bytes_verified);
-    let ro1_safe_for_write_source = ro1_supported
-        && ro1_write_data_integrity_passed
-        && ro1_read_fail_closed.rejected_fail_closed
-        && ro1_read_fail_closed.poison_buffer_intact;
+    let ro1_probe_clean = ro1_read_fail_closed.rejected_fail_closed
+        && ro1_read_fail_closed.poison_buffer_intact
+        && (!ro1_read_fail_closed.attempted
+            || (ro1_read_fail_closed.probe_engine_drained_terminal
+                && ro1_read_fail_closed.failure_sink_invoked));
+    let ro1_safe_for_write_source =
+        ro1_supported && ro1_write_data_integrity_passed && ro1_probe_clean;
 
     let verdict_summary = if !ro1_supported {
         format!(
@@ -2760,11 +3023,11 @@ fn execute_suite4(
             "FAIL-CLOSED: RO=1 KV WRITE detected byte corruption on gpu{}; keep RO=0 strictly",
             meta.cuda_device
         )
-    } else if !ro1_read_fail_closed.rejected_fail_closed || !ro1_read_fail_closed.poison_buffer_intact {
-        "FAIL-CLOSED VIOLATION: RO=1 RDMA_READ was not cleanly rejected or touched poisoned GPU memory".into()
+    } else if !ro1_probe_clean {
+        "FAIL-CLOSED VIOLATION: RO=1 RDMA_READ was not cleanly rejected/drained quiescent or touched poisoned GPU memory".into()
     } else {
         format!(
-            "RO=1 KV WRITE passed 100% byte verification on gpu{} and RO=1 RDMA_READ failed closed cleanly (poison intact)",
+            "RO=1 KV WRITE passed 100% byte verification on gpu{} and RO=1 RDMA_READ failed closed cleanly (quiescent drain, poison intact)",
             meta.cuda_device
         )
     };
@@ -2864,10 +3127,16 @@ fn run_suites_on_session(
                 notes.push(format!("Suite 4 KV READ byte verification failed on {}", rd.cell_id));
             }
         }
-        if !s4.ro1_read_fail_closed.rejected_fail_closed || !s4.ro1_read_fail_closed.poison_buffer_intact
-        {
+        let ro1_probe_clean = s4.ro1_read_fail_closed.rejected_fail_closed
+            && s4.ro1_read_fail_closed.poison_buffer_intact
+            && (!s4.ro1_read_fail_closed.attempted
+                || (s4.ro1_read_fail_closed.probe_engine_drained_terminal
+                    && s4.ro1_read_fail_closed.failure_sink_invoked));
+        if !ro1_probe_clean {
             ro1_fail_closed_verified = false;
-            notes.push("Suite 4 RO=1 RDMA_READ fail-closed check failed".into());
+            notes.push(
+                "Suite 4 RO=1 RDMA_READ fail-closed check failed (rejection, quiescent #408 drain, or poison integrity)".into(),
+            );
         }
     }
     if !all_thp_verified {
@@ -2961,6 +3230,7 @@ mod tests {
             output_dir: out.to_path_buf(),
             timeout: Duration::from_secs(10),
             skip_gpu_probe: true,
+            auth_token: None,
             mock: true,
             mock_ranks: 6,
             mock_arena_bytes: 8 * 1024 * 1024, // 8 MiB >= 16 * 91,136 B (~1.4 MiB)
@@ -3094,5 +3364,219 @@ mod tests {
         assert!(!res2.overall_verdict.all_bytes_verified);
         assert!(!res2.overall_verdict.passed);
         assert!(s4_2.verdict_summary.contains("FAIL-CLOSED"));
+    }
+
+    #[test]
+    fn suite4_propagates_warmup_only_corruption_for_ro1_and_ro0_while_excluding_warmup_timings() {
+        let sysfs_dir = TempDir::new().unwrap();
+
+        // Case A: RO=1 corrupts bytes ONLY during warmup; all timed trials pass 100%.
+        // Suite 4 MUST still flag RO=1 unsafe and fail overall byte verification, while
+        // keeping timed trial count & latency stats strictly over timed reps only.
+        let out1 = TempDir::new().unwrap();
+        let mut cfg1 = fast_mock_config(out1.path(), sysfs_dir.path());
+        cfg1.matrix.suites = vec![G0Suite::GpuRoAb];
+        cfg1.mock_ranks = 2;
+        cfg1.matrix.warmup_trials = 1;
+        cfg1.matrix.timed_trials = 2;
+        cfg1.mock_options.ro1_inject_warmup_only_write_corruption = true;
+
+        let res1 = run_g0_client(&cfg1).unwrap();
+        let s4_1 = res1.suite4_gpu_ro_ab.as_ref().unwrap();
+        assert!(!s4_1.ro1_write_data_integrity_passed);
+        assert!(!s4_1.ro1_safe_for_write_source);
+        assert!(!res1.overall_verdict.all_bytes_verified);
+        assert!(!res1.overall_verdict.passed);
+        for cmp in &s4_1.write_comparisons {
+            let r1 = cmp.ro1.as_ref().unwrap();
+            assert_eq!(r1.samples.len(), 2, "warmup must stay excluded from timed samples");
+            assert_eq!(r1.summary.timed_trials, 2);
+            assert_eq!(r1.summary.warmup_excluded, 1);
+            assert!(
+                r1.samples.iter().all(|s| s.all_bytes_verified),
+                "timed samples themselves had zero injected corruption"
+            );
+            assert!(!r1.summary.all_bytes_verified);
+            assert!(r1.summary.total_mismatched_bytes > 0);
+            assert!(cmp.ro0.summary.all_bytes_verified);
+        }
+
+        // Case B: RO=0 corrupts bytes ONLY during warmup -> RO=0 summary and overall verdict fail!
+        let out2 = TempDir::new().unwrap();
+        let mut cfg2 = fast_mock_config(out2.path(), sysfs_dir.path());
+        cfg2.matrix.suites = vec![G0Suite::GpuRoAb];
+        cfg2.mock_ranks = 2;
+        cfg2.matrix.warmup_trials = 1;
+        cfg2.matrix.timed_trials = 2;
+        cfg2.mock_options.ro0_inject_warmup_only_write_corruption = true;
+
+        let res2 = run_g0_client(&cfg2).unwrap();
+        let s4_2 = res2.suite4_gpu_ro_ab.as_ref().unwrap();
+        assert!(!res2.overall_verdict.all_bytes_verified);
+        assert!(!res2.overall_verdict.passed);
+        for cmp in &s4_2.write_comparisons {
+            assert_eq!(cmp.ro0.samples.len(), 2);
+            assert!(cmp.ro0.samples.iter().all(|s| s.all_bytes_verified));
+            assert!(!cmp.ro0.summary.all_bytes_verified);
+            assert!(cmp.ro0.summary.total_mismatched_bytes > 0);
+        }
+    }
+
+    #[test]
+    fn suite4_ro1_fail_closed_requires_proven_quiescent_408_drain() {
+        let sysfs_dir = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let mut cfg = fast_mock_config(out.path(), sysfs_dir.path());
+        cfg.matrix.suites = vec![G0Suite::GpuRoAb];
+        cfg.mock_ranks = 2;
+        cfg.matrix.timed_trials = 1;
+        cfg.mock_options.ro1_probe_drop_marker_flush = true;
+
+        let res = run_g0_client(&cfg).unwrap();
+        let s4 = res.suite4_gpu_ro_ab.as_ref().unwrap();
+        assert!(s4.ro1_read_fail_closed.attempted);
+        assert!(s4.ro1_read_fail_closed.failure_sink_invoked);
+        assert!(
+            !s4.ro1_read_fail_closed.probe_engine_drained_terminal,
+            "DropMarkerFlush leaves #408 drain Unproven"
+        );
+        assert!(!s4.ro1_read_fail_closed.rejected_fail_closed);
+        assert!(!s4.ro1_safe_for_write_source);
+        assert!(!res.overall_verdict.ro1_fail_closed_verified);
+        assert!(!res.overall_verdict.passed);
+    }
+
+    #[test]
+    fn server_refuses_non_loopback_bind_without_auth_token_fail_closed() {
+        for listen in ["0.0.0.0:18760", "10.55.0.1:18760", "[::]:18760"] {
+            let cfg = G0ServerConfig {
+                listen: listen.into(),
+                rank: 0,
+                arena_bytes: REMOTE_ARENA_THP_BYTES,
+                qps: 4,
+                native_lib: PathBuf::from("/nonexistent/libcuteafd_native.so"),
+                rdma_device: None,
+                rdma_port: None,
+                gid_index: None,
+                sysfs_root: PathBuf::from("/sys"),
+                timeout: Duration::from_secs(1),
+                auth_token: None,
+            };
+            let err = run_g0_server(cfg).unwrap_err();
+            assert!(
+                matches!(err, G0Error::InvalidConfig(ref msg) if msg.contains("non-loopback")),
+                "expected non-loopback refusal for {listen}, got: {err:?}"
+            );
+        }
+
+        // Loopback with empty string token also fails closed.
+        let err_empty = validate_listen_spec_auth("127.0.0.1:18760", Some("")).unwrap_err();
+        assert!(matches!(err_empty, G0Error::InvalidConfig(_)));
+        // Loopback without token is allowed; non-loopback with token is allowed.
+        validate_listen_spec_auth("127.0.0.1:18760", None).unwrap();
+        validate_listen_spec_auth("10.55.0.1:18760", Some("valid-secret-token")).unwrap();
+    }
+
+    #[test]
+    fn server_hello_authentication_rejects_unauthorized_and_accepts_authorized_peer() {
+        let secret = "deadbeef0123456789abcdef";
+
+        // 1. Unauthorized peer (missing token) is rejected and disconnected.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                configure_control_stream(&stream, Duration::from_secs(5)).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                authenticate_hello(&mut stream, &mut reader, 0, Some(secret))
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            configure_control_stream(&client, Duration::from_secs(5)).unwrap();
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            write_frame(
+                &mut client,
+                &ControlRequest::Hello {
+                    protocol_version: G0_PROTOCOL_VERSION,
+                    session_id: "unauth-1".into(),
+                    expected_rank: 0,
+                    qps: 4,
+                    auth_token: None,
+                },
+            )
+            .unwrap();
+            let resp: ControlResponse = read_frame(&mut reader).unwrap();
+            assert!(matches!(resp, ControlResponse::Error { ref message } if message.contains("authentication failed")));
+            assert!(matches!(
+                read_frame::<ControlResponse>(&mut reader),
+                Err(ProtocolError::UnexpectedEof)
+            ));
+            let srv_res = srv.join().unwrap();
+            assert!(matches!(
+                srv_res,
+                Err(G0Error::Protocol(ProtocolError::Unauthorized))
+            ));
+        }
+
+        // 2. Unauthorized peer (wrong token) is rejected and disconnected.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                configure_control_stream(&stream, Duration::from_secs(5)).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                authenticate_hello(&mut stream, &mut reader, 0, Some(secret))
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            configure_control_stream(&client, Duration::from_secs(5)).unwrap();
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            write_frame(
+                &mut client,
+                &ControlRequest::Hello {
+                    protocol_version: G0_PROTOCOL_VERSION,
+                    session_id: "unauth-2".into(),
+                    expected_rank: 0,
+                    qps: 4,
+                    auth_token: Some("wrong-token".into()),
+                },
+            )
+            .unwrap();
+            let resp: ControlResponse = read_frame(&mut reader).unwrap();
+            assert!(matches!(resp, ControlResponse::Error { ref message } if message.contains("authentication failed")));
+            let srv_res = srv.join().unwrap();
+            assert!(matches!(
+                srv_res,
+                Err(G0Error::Protocol(ProtocolError::Unauthorized))
+            ));
+        }
+
+        // 3. Authorized peer (exact matching token) succeeds.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                configure_control_stream(&stream, Duration::from_secs(5)).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                authenticate_hello(&mut stream, &mut reader, 3, Some(secret))
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            configure_control_stream(&client, Duration::from_secs(5)).unwrap();
+            write_frame(
+                &mut client,
+                &ControlRequest::Hello {
+                    protocol_version: G0_PROTOCOL_VERSION,
+                    session_id: "auth-ok".into(),
+                    expected_rank: 3,
+                    qps: 4,
+                    auth_token: Some(secret.into()),
+                },
+            )
+            .unwrap();
+            let (sess, qps) = srv.join().unwrap().unwrap();
+            assert_eq!(sess, "auth-ok");
+            assert_eq!(qps, 4);
+        }
     }
 }

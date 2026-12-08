@@ -50,8 +50,12 @@ pub struct PortCounterSnapshot {
     pub counters: BTreeMap<String, u64>,
     /// Raw numeric values from `ports/<port>/hw_counters/*`.
     pub hw_counters: BTreeMap<String, u64>,
-    /// Raw numeric PFC / pause / RoCE / error counters from mapped netdevs (`pfc/<name>` or `<ndev>/<name>`).
+    /// Raw numeric PFC / pause / RoCE / error counters from mapped netdevs
+    /// (pause/PFC keys preserve source identity as `sysfs:<ndev>:<stat>` or `ethtool:<ndev>:<stat>`).
     pub netdev_counters: BTreeMap<String, u64>,
+    /// Selected collection source for per-priority PFC frame counters (`sysfs:<ndev>` or `ethtool:<ndev>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pfc_source: Option<String>,
 }
 
 /// Highlighted G0 diagnostic counter deltas for congestion / PFC / ECN / out-of-sequence analysis.
@@ -89,11 +93,13 @@ pub struct G0CounterHighlights {
     pub roce_slow_restart_trans: Option<u64>,
     pub req_cqe_error: Option<u64>,
     pub resp_cqe_error: Option<u64>,
-    /// Sum across all `rx_*pause*` / `pfc/rx_prio*_pause` counters when any are present.
+    /// Sum across known per-priority RX PFC frame counters (`rx_prio<N>_pause`, excluding
+    /// duration/transition/octets/aggregate pause stats) when any are present from a matching source.
     pub pfc_rx_pause_total: Option<u64>,
-    /// Sum across all `tx_*pause*` / `pfc/tx_prio*_pause` counters when any are present.
+    /// Sum across known per-priority TX PFC frame counters (`tx_prio<N>_pause`, excluding
+    /// duration/transition/octets/aggregate pause stats) when any are present from a matching source.
     pub pfc_tx_pause_total: Option<u64>,
-    /// Individual per-priority / netdev PFC and pause deltas.
+    /// Individual raw per-priority / netdev PFC and pause deltas (source-qualified keys).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pfc_counters: BTreeMap<String, u64>,
 }
@@ -109,6 +115,10 @@ pub struct PortCounterDelta {
     pub netdev_counters: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reset_counters: Vec<String>,
+    /// Populated when `before` and `after` collected per-priority PFC frame counters from different
+    /// netdevs or collection sources (e.g., `sysfs:eth0 -> sysfs:eth1` or `sysfs:eth0 -> ethtool:eth0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pfc_source_mismatch: Option<String>,
 }
 
 fn valid_sysfs_component(name: &str) -> bool {
@@ -148,16 +158,38 @@ fn is_diagnostic_netdev_stat(name: &str) -> bool {
         )
 }
 
-fn is_rx_pause_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
-    leaf.contains("pause") && (leaf.starts_with("rx_") || leaf.contains("_rx_"))
+/// Extracts the raw leaf statistic name from a source-qualified (`sysfs:<ndev>:<stat>`,
+/// `ethtool:<ndev>:<stat>`) or slash-separated (`<ndev>/<stat>`, `pfc/<stat>`) netdev key.
+fn stat_leaf_name(key: &str) -> &str {
+    let after_colon = key.rsplit(':').next().unwrap_or(key);
+    after_colon.rsplit('/').next().unwrap_or(after_colon)
 }
 
-fn is_tx_pause_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
-    leaf.contains("pause") && (leaf.starts_with("tx_") || leaf.contains("_tx_"))
+fn parse_prio_pause_stat(stat: &str, prefix: &str) -> bool {
+    let lower = stat.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(prio) = rest.strip_suffix("_pause") else {
+        return false;
+    };
+    !prio.is_empty() && prio.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// True iff `key` refers to a known per-priority RX PFC frame counter (`rx_prio<N>_pause`),
+/// explicitly excluding `*_duration`, `*_transition`, `*_octets`, and aggregate pause stats.
+fn is_rx_pfc_frame_key(key: &str) -> bool {
+    parse_prio_pause_stat(stat_leaf_name(key), "rx_prio")
+}
+
+/// True iff `key` refers to a known per-priority TX PFC frame counter (`tx_prio<N>_pause`),
+/// explicitly excluding `*_duration`, `*_transition`, `*_octets`, and aggregate pause stats.
+fn is_tx_pfc_frame_key(key: &str) -> bool {
+    parse_prio_pause_stat(stat_leaf_name(key), "tx_prio")
+}
+
+fn is_per_priority_pfc_frame_key(key: &str) -> bool {
+    is_rx_pfc_frame_key(key) || is_tx_pfc_frame_key(key)
 }
 
 /// Reads sysfs IB/RoCE and netdev PFC/pause counters for `(device, port)` from the real `/sys` tree.
@@ -167,14 +199,41 @@ pub fn read_port_counters(device: &str, port: u32) -> Result<PortCounterSnapshot
 
 /// Reads sysfs IB/RoCE and netdev PFC/pause counters for `(device, port)` under an arbitrary
 /// `sys_root` (e.g. a synthetic fixture tree in unit tests). When `allow_ethtool` is true and
-/// `sys_root == Path::new("/sys")`, falls back to `SIOCETHTOOL` via `crate::bond::pause_counters`
-/// if sysfs does not expose `rx_prio*_pause` / `tx_prio*_pause` files directly.
+/// `sys_root == Path::new("/sys")`, supplements via `SIOCETHTOOL` (`crate::bond::pause_counters`)
+/// whenever sysfs does not directly expose per-priority `rx_prio<N>_pause` / `tx_prio<N>_pause`
+/// frame counters, while retaining aggregate pause statistics separately.
 pub fn read_port_counters_from(
     sys_root: &Path,
     device: &str,
     port: u32,
     allow_ethtool: bool,
 ) -> Result<PortCounterSnapshot, CounterError> {
+    if allow_ethtool && sys_root == Path::new("/sys") {
+        read_port_counters_with_fallback(
+            sys_root,
+            device,
+            port,
+            Some(|ndev: &str| crate::bond::pause_counters(ndev).map_err(|e| e.to_string())),
+        )
+    } else {
+        read_port_counters_with_fallback::<fn(&str) -> Result<BTreeMap<String, u64>, String>>(
+            sys_root,
+            device,
+            port,
+            None,
+        )
+    }
+}
+
+fn read_port_counters_with_fallback<F>(
+    sys_root: &Path,
+    device: &str,
+    port: u32,
+    ethtool_fallback: Option<F>,
+) -> Result<PortCounterSnapshot, CounterError>
+where
+    F: Fn(&str) -> Result<BTreeMap<String, u64>, String>,
+{
     if !valid_sysfs_component(device) || port == 0 {
         return Err(CounterError::InvalidDevice {
             device: device.to_owned(),
@@ -218,9 +277,10 @@ pub fn read_port_counters_from(
 
     let mut netdev_counters = BTreeMap::new();
     let net_root = sys_root.join("class/net");
-    let mut found_pfc = false;
+    let mut pfc_source: Option<String> = None;
+
     for ndev in &netdevs {
-        let mut pfc_for_ndev = BTreeMap::new();
+        let mut sysfs_prio_pfc = BTreeMap::new();
         for subdir in ["statistics", "hw_counters"] {
             let dir = net_root.join(ndev).join(subdir);
             for (k, v) in read_u64_dir(&dir) {
@@ -228,22 +288,42 @@ pub fn read_port_counters_from(
                     continue;
                 }
                 let lower = k.to_ascii_lowercase();
-                if lower.contains("pause") || lower.contains("pfc") {
-                    pfc_for_ndev.insert(format!("pfc/{k}"), v);
+                if is_per_priority_pfc_frame_key(&k) {
+                    sysfs_prio_pfc.insert(format!("sysfs:{ndev}:{k}"), v);
+                } else if lower.contains("pause") || lower.contains("pfc") {
+                    // Retain aggregate pause / duration / transition stats separately under
+                    // explicit source-qualified keys; never let them block ethtool PFC frames.
+                    netdev_counters.insert(format!("sysfs:{ndev}:{k}"), v);
                 } else {
                     netdev_counters.insert(format!("{ndev}/{k}"), v);
                 }
             }
         }
-        if pfc_for_ndev.is_empty() && allow_ethtool && sys_root == Path::new("/sys") {
-            if let Ok(ethtool_pfc) = crate::bond::pause_counters(ndev) {
-                pfc_for_ndev.extend(ethtool_pfc);
+
+        if pfc_source.is_none() {
+            if !sysfs_prio_pfc.is_empty() {
+                // Multiple GID/netdev aliases can expose the same physical PFC table; take once
+                // while preserving exact source identity (`sysfs:<ndev>:<stat>`).
+                netdev_counters.extend(sysfs_prio_pfc);
+                pfc_source = Some(format!("sysfs:{ndev}"));
+            } else if let Some(ref fallback) = ethtool_fallback {
+                if let Ok(ethtool_stats) = fallback(ndev) {
+                    let mut ethtool_prio_pfc = BTreeMap::new();
+                    for (raw_k, v) in ethtool_stats {
+                        let stat = raw_k.strip_prefix("pfc/").unwrap_or(&raw_k);
+                        let key = format!("ethtool:{ndev}:{stat}");
+                        if is_per_priority_pfc_frame_key(stat) {
+                            ethtool_prio_pfc.insert(key, v);
+                        } else {
+                            netdev_counters.insert(key, v);
+                        }
+                    }
+                    if !ethtool_prio_pfc.is_empty() {
+                        netdev_counters.extend(ethtool_prio_pfc);
+                        pfc_source = Some(format!("ethtool:{ndev}"));
+                    }
+                }
             }
-        }
-        if !pfc_for_ndev.is_empty() && !found_pfc {
-            // Multiple GID/netdev aliases can expose the same physical PFC table; take once.
-            netdev_counters.extend(pfc_for_ndev);
-            found_pfc = true;
         }
     }
 
@@ -256,6 +336,7 @@ pub fn read_port_counters_from(
         counters,
         hw_counters,
         netdev_counters,
+        pfc_source,
     })
 }
 
@@ -299,8 +380,22 @@ fn sum_matching<'a>(
 }
 
 impl PortCounterSnapshot {
+    fn effective_pfc_source(&self) -> Option<String> {
+        if let Some(src) = &self.pfc_source {
+            return Some(src.clone());
+        }
+        self.netdev_counters.keys().find_map(|k| {
+            if is_per_priority_pfc_frame_key(k) {
+                k.rsplit_once(':').map(|(prefix, _)| prefix.to_owned())
+            } else {
+                None
+            }
+        })
+    }
+
     /// Computes exact per-counter deltas between `self` (before) and `after`.
-    /// Records any decreasing counters in `reset_counters` without wrapping.
+    /// Records any decreasing counters in `reset_counters` without wrapping, and records
+    /// `pfc_source_mismatch` when the per-priority PFC source/netdev changed between snapshots.
     pub fn delta(&self, after: &Self) -> Result<PortCounterDelta, CounterError> {
         if self.device != after.device || self.port != after.port {
             return Err(CounterError::PortMismatch {
@@ -310,6 +405,18 @@ impl PortCounterSnapshot {
                 after_port: after.port,
             });
         }
+
+        let before_pfc_src = self.effective_pfc_source();
+        let after_pfc_src = after.effective_pfc_source();
+        let pfc_source_mismatch = if before_pfc_src != after_pfc_src {
+            Some(format!(
+                "{} -> {}",
+                before_pfc_src.as_deref().unwrap_or("absent"),
+                after_pfc_src.as_deref().unwrap_or("absent")
+            ))
+        } else {
+            None
+        };
 
         let mut reset_counters = Vec::new();
         let counters = diff_map("counters", &self.counters, &after.counters, &mut reset_counters);
@@ -331,13 +438,13 @@ impl PortCounterSnapshot {
         let pfc_counters: BTreeMap<String, u64> = netdev_counters
             .iter()
             .filter(|(k, _)| {
-                let lower = k.to_ascii_lowercase();
+                let lower = stat_leaf_name(k).to_ascii_lowercase();
                 lower.contains("pause") || lower.contains("pfc")
             })
             .map(|(k, &v)| (k.clone(), v))
             .collect();
-        let pfc_rx_pause_total = sum_matching(pfc_counters.iter(), is_rx_pause_key);
-        let pfc_tx_pause_total = sum_matching(pfc_counters.iter(), is_tx_pause_key);
+        let pfc_rx_pause_total = sum_matching(pfc_counters.iter(), is_rx_pfc_frame_key);
+        let pfc_tx_pause_total = sum_matching(pfc_counters.iter(), is_tx_pfc_frame_key);
 
         let highlights = G0CounterHighlights {
             port_xmit_bytes: port_xmit_data_words.map(|w| w.saturating_mul(4)),
@@ -382,6 +489,7 @@ impl PortCounterSnapshot {
             hw_counters,
             netdev_counters,
             reset_counters,
+            pfc_source_mismatch,
         })
     }
 }
@@ -536,13 +644,218 @@ mod tests {
         assert_eq!(delta.highlights.duplicate_request, Some(3));
         assert_eq!(delta.highlights.pfc_rx_pause_total, Some(500));
         assert_eq!(delta.highlights.pfc_tx_pause_total, Some(50));
+        assert_eq!(delta.pfc_source_mismatch, None);
+        assert_eq!(before.pfc_source.as_deref(), Some("sysfs:enp1s0np0"));
         assert_eq!(
-            delta.highlights.pfc_counters.get("pfc/rx_prio3_pause"),
+            delta
+                .highlights
+                .pfc_counters
+                .get("sysfs:enp1s0np0:rx_prio3_pause"),
             Some(&500)
         );
         assert_eq!(
             delta.netdev_counters.get("enp1s0np0/rx_dropped"),
             Some(&0)
+        );
+    }
+
+    #[test]
+    fn aggregate_sysfs_pause_does_not_suppress_ethtool_per_priority_pfc_fallback() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let port = root.join("class/infiniband/mlx5_0/ports/1");
+        write_file(&port.join("gid_attrs/ndevs/0"), "enp1s0np0\n");
+        write_file(
+            &root.join("class/net/enp1s0np0/statistics/rx_pause_ctrl_phy"),
+            "1000\n",
+        );
+
+        let before = read_port_counters_with_fallback(
+            root,
+            "mlx5_0",
+            1,
+            Some(|ndev: &str| {
+                assert_eq!(ndev, "enp1s0np0");
+                let mut m = BTreeMap::new();
+                m.insert("pfc/rx_prio3_pause".to_string(), 10);
+                m.insert("pfc/tx_prio3_pause".to_string(), 20);
+                Ok(m)
+            }),
+        )
+        .unwrap();
+
+        write_file(
+            &root.join("class/net/enp1s0np0/statistics/rx_pause_ctrl_phy"),
+            "1250\n",
+        );
+        let after = read_port_counters_with_fallback(
+            root,
+            "mlx5_0",
+            1,
+            Some(|_ndev: &str| {
+                let mut m = BTreeMap::new();
+                m.insert("pfc/rx_prio3_pause".to_string(), 35);
+                m.insert("pfc/tx_prio3_pause".to_string(), 28);
+                Ok(m)
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(before.pfc_source.as_deref(), Some("ethtool:enp1s0np0"));
+        let delta = before.delta(&after).unwrap();
+        assert_eq!(delta.pfc_source_mismatch, None);
+        // Aggregate sysfs pause stat is retained separately in raw map, NOT mixed into frame totals.
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("sysfs:enp1s0np0:rx_pause_ctrl_phy"),
+            Some(&250)
+        );
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("ethtool:enp1s0np0:rx_prio3_pause"),
+            Some(&25)
+        );
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("ethtool:enp1s0np0:tx_prio3_pause"),
+            Some(&8)
+        );
+        assert_eq!(delta.highlights.pfc_rx_pause_total, Some(25));
+        assert_eq!(delta.highlights.pfc_tx_pause_total, Some(8));
+    }
+
+    #[test]
+    fn alias_or_source_failover_cannot_fabricate_pfc_traffic_or_resets() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let port = root.join("class/infiniband/mlx5_0/ports/1");
+        write_file(&port.join("gid_attrs/ndevs/0"), "eth0\n");
+        write_file(&port.join("gid_attrs/ndevs/1"), "eth1\n");
+        write_file(&root.join("class/net/eth0/statistics/rx_prio3_pause"), "5000\n");
+        write_file(&root.join("class/net/eth1/statistics/rx_prio3_pause"), "12\n");
+
+        // Snapshot 1 selects eth0 (first alias with per-priority PFC).
+        let before = read_port_counters_from(root, "mlx5_0", 1, false).unwrap();
+        assert_eq!(before.pfc_source.as_deref(), Some("sysfs:eth0"));
+
+        // Snapshot 2: eth0's sysfs file becomes unreadable/absent, so eth1 supplies PFC instead.
+        fs::remove_file(root.join("class/net/eth0/statistics/rx_prio3_pause")).unwrap();
+        let after = read_port_counters_from(root, "mlx5_0", 1, false).unwrap();
+        assert_eq!(after.pfc_source.as_deref(), Some("sysfs:eth1"));
+
+        let delta = before.delta(&after).unwrap();
+        assert!(
+            delta.reset_counters.is_empty(),
+            "alias failover must not fabricate counter reset: {:?}",
+            delta.reset_counters
+        );
+        assert_eq!(delta.highlights.pfc_rx_pause_total, None);
+        assert_eq!(delta.highlights.pfc_tx_pause_total, None);
+        assert_eq!(
+            delta.pfc_source_mismatch.as_deref(),
+            Some("sysfs:eth0 -> sysfs:eth1")
+        );
+
+        // Also check sysfs -> ethtool source change on the same netdev cannot subtract across sources.
+        let after_ethtool = read_port_counters_with_fallback(
+            root,
+            "mlx5_0",
+            1,
+            Some(|ndev: &str| {
+                if ndev == "eth0" {
+                    let mut m = BTreeMap::new();
+                    m.insert("pfc/rx_prio3_pause".to_string(), 9999);
+                    Ok(m)
+                } else {
+                    Ok(BTreeMap::new())
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(after_ethtool.pfc_source.as_deref(), Some("ethtool:eth0"));
+        let delta_src = before.delta(&after_ethtool).unwrap();
+        assert!(delta_src.reset_counters.is_empty());
+        assert_eq!(delta_src.highlights.pfc_rx_pause_total, None);
+        assert_eq!(
+            delta_src.pfc_source_mismatch.as_deref(),
+            Some("sysfs:eth0 -> ethtool:eth0")
+        );
+    }
+
+    #[test]
+    fn pfc_frame_totals_exclude_duration_transition_octets_and_aggregate_stats() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let port = root.join("class/infiniband/mlx5_0/ports/1");
+        write_file(&port.join("gid_attrs/ndevs/0"), "enp1s0np0\n");
+        let stats = root.join("class/net/enp1s0np0/statistics");
+        write_file(&stats.join("rx_prio3_pause"), "100\n");
+        write_file(&stats.join("rx_prio4_pause"), "50\n");
+        write_file(&stats.join("rx_prio3_pause_duration"), "10000\n");
+        write_file(&stats.join("rx_prio3_pause_transition"), "500\n");
+        write_file(&stats.join("rx_prio3_pause_octets"), "20000\n");
+        write_file(&stats.join("rx_pause_ctrl_phy"), "300\n");
+        write_file(&stats.join("tx_prio3_pause"), "40\n");
+        write_file(&stats.join("tx_prio3_pause_duration"), "8000\n");
+
+        let before = read_port_counters_from(root, "mlx5_0", 1, false).unwrap();
+
+        write_file(&stats.join("rx_prio3_pause"), "112\n");
+        write_file(&stats.join("rx_prio4_pause"), "53\n");
+        write_file(&stats.join("rx_prio3_pause_duration"), "99000\n");
+        write_file(&stats.join("rx_prio3_pause_transition"), "550\n");
+        write_file(&stats.join("rx_prio3_pause_octets"), "29000\n");
+        write_file(&stats.join("rx_pause_ctrl_phy"), "400\n");
+        write_file(&stats.join("tx_prio3_pause"), "47\n");
+        write_file(&stats.join("tx_prio3_pause_duration"), "18000\n");
+
+        let after = read_port_counters_from(root, "mlx5_0", 1, false).unwrap();
+        let delta = before.delta(&after).unwrap();
+
+        // Only rx_prio3_pause (+12) + rx_prio4_pause (+3) = 15; tx_prio3_pause (+7) = 7.
+        assert_eq!(delta.highlights.pfc_rx_pause_total, Some(15));
+        assert_eq!(delta.highlights.pfc_tx_pause_total, Some(7));
+        // Raw map still preserves duration/transition/octets/aggregate pause stats!
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("sysfs:enp1s0np0:rx_prio3_pause_duration"),
+            Some(&89_000)
+        );
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("sysfs:enp1s0np0:rx_prio3_pause_transition"),
+            Some(&50)
+        );
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("sysfs:enp1s0np0:rx_prio3_pause_octets"),
+            Some(&9_000)
+        );
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("sysfs:enp1s0np0:tx_prio3_pause_duration"),
+            Some(&10_000)
+        );
+        assert_eq!(
+            delta
+                .highlights
+                .pfc_counters
+                .get("sysfs:enp1s0np0:rx_pause_ctrl_phy"),
+            Some(&100)
         );
     }
 

@@ -7,6 +7,7 @@ use cuteafd_core::remote_arena::RemoteArenaAccounting;
 use cuteafd_ffi::remote_arena::{CuteafdRemoteArenaCaps, CuteafdRemoteArenaQp, RemoteArenaOpcode};
 use cuteafd_ffi::thp_arena::{SmapsVmaCheck, ThpAdmissionReport};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -31,8 +32,25 @@ pub enum ProtocolError {
     VersionMismatch { expected: u32, actual: u32 },
     #[error("control session mismatch: expected `{expected}`, got `{actual}`")]
     SessionMismatch { expected: String, actual: String },
+    #[error("control authentication failed")]
+    Unauthorized,
     #[error("remote rank error: {0}")]
     RemoteError(String),
+}
+
+/// Constant-time authentication token verification using fixed-width SHA-256 digests so
+/// neither byte-position nor length early-exit leaks timing information.
+pub fn verify_auth_token(expected: &str, provided: Option<&str>) -> bool {
+    let Some(provided) = provided else {
+        return false;
+    };
+    let expected_hash = Sha256::digest(expected.as_bytes());
+    let provided_hash = Sha256::digest(provided.as_bytes());
+    let mut diff = 0u8;
+    for (&a, &b) in expected_hash.iter().zip(provided_hash.iter()) {
+        diff |= a ^ b;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// Serializable wire form of `CuteafdRemoteArenaCaps`.
@@ -166,6 +184,8 @@ pub enum ControlRequest {
         session_id: String,
         expected_rank: usize,
         qps: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<String>,
     },
     /// Initiator's QP descriptors and negotiated read depth for transitioning responder QPs to RTS.
     Connect {
@@ -320,6 +340,7 @@ mod tests {
                 session_id: "sess-1".into(),
                 expected_rank: 2,
                 qps: 4,
+                auth_token: Some("per-run-secret".into()),
             },
         )
         .unwrap();
@@ -331,5 +352,14 @@ mod tests {
             }
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn verify_auth_token_matches_exact_secret_only() {
+        assert!(verify_auth_token("s3cr3t-token", Some("s3cr3t-token")));
+        assert!(!verify_auth_token("s3cr3t-token", None));
+        assert!(!verify_auth_token("s3cr3t-token", Some("")));
+        assert!(!verify_auth_token("s3cr3t-token", Some("s3cr3t-tokeN")));
+        assert!(!verify_auth_token("s3cr3t-token", Some("s3cr3t-token-extra")));
     }
 }

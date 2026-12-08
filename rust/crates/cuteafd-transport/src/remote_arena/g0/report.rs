@@ -4,6 +4,7 @@
 use crate::remote_arena::counters::{aggregate_highlights, G0CounterHighlights, PortCounterDelta};
 use crate::remote_arena::g0::payload::ByteVerifyReport;
 use crate::remote_arena::g0::protocol::{ThpVerificationStats, WireArenaCaps};
+use crate::remote_arena::g0::G0_KV_THROUGHPUT_BAR_GB_S;
 use crate::GpuLandingProbe;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -410,11 +411,13 @@ pub struct Suite3WriteInflightAbReport {
 /// Selects the recommended `max_inflight_write_bytes` default across Suite 3 comparisons.
 ///
 /// Ranking criteria:
-/// 1. Byte integrity across all cells (disqualify any arm with byte mismatch).
-/// 2. Minimum worst-case throughput across `(rank_count, payload_bytes)` (preferring arms that
-///    sustain ≥ 25 GB/s on 6-rank cells and have lowest congestion/retransmit events).
-/// 3. Among arms within 3% of the best median throughput across all cells, prefer the arm
-///    with fewer sequence/retransmit/pause events and lower p99 latency.
+/// 1. Byte integrity across all cells (disqualify any arm with byte mismatch or missing cells).
+/// 2. Six-rank `>= 25 GB/s` bar preference: when 6-rank cells are present and at least one
+///    verified arm sustains `>= 25 GB/s` on every 6-rank cell, restrict candidates to those arms.
+/// 3. Worst-cell throughput (`min_gb_s`): keep arms within 3% of the best worst-cell `min_gb_s`
+///    (and within 3% of the best mean throughput among those survivors).
+/// 4. Tie-breakers among surviving near-best arms: lowest congestion/retransmit/pause events,
+///    lowest max p99 latency, highest worst-cell `min_gb_s`, then highest `mean_gb_s`.
 pub fn recommend_write_inflight_limit(
     comparisons: &[WriteInflightCellAb],
 ) -> (Option<usize>, String, String) {
@@ -427,11 +430,14 @@ pub fn recommend_write_inflight_limit(
     }
     let mut candidate_labels: Vec<String> = comparisons[0].arms.keys().cloned().collect();
     candidate_labels.sort();
+    let has_six_rank_cells = comparisons.iter().any(|c| c.rank_count >= 6);
 
     struct ArmScore {
         label: String,
         limit: Option<usize>,
         all_verified: bool,
+        meets_6r_bar: bool,
+        min_6r_gb_s: Option<f64>,
         min_gb_s: f64,
         mean_gb_s: f64,
         max_p99_us: f64,
@@ -442,6 +448,7 @@ pub fn recommend_write_inflight_limit(
     for label in candidate_labels {
         let mut all_verified = true;
         let mut min_gb_s = f64::INFINITY;
+        let mut min_6r_gb_s: Option<f64> = None;
         let mut sum_gb_s = 0.0;
         let mut count = 0usize;
         let mut max_p99_us = 0.0_f64;
@@ -449,12 +456,17 @@ pub fn recommend_write_inflight_limit(
         let mut limit = None;
         for cmp in comparisons {
             let Some(arm) = cmp.arms.get(&label) else {
+                all_verified = false;
                 continue;
             };
             limit = arm.engine_config.max_inflight_write_bytes;
             all_verified &= arm.summary.all_bytes_verified;
-            min_gb_s = min_gb_s.min(arm.summary.median_gb_s);
-            sum_gb_s += arm.summary.median_gb_s;
+            let gb = arm.summary.median_gb_s;
+            min_gb_s = min_gb_s.min(gb);
+            if cmp.rank_count >= 6 {
+                min_6r_gb_s = Some(min_6r_gb_s.map_or(gb, |cur| cur.min(gb)));
+            }
+            sum_gb_s += gb;
             count += 1;
             max_p99_us = max_p99_us.max(arm.summary.fleet_latency_us.p99_us);
             let h_init = &arm.summary.initiator_counter_totals;
@@ -470,10 +482,13 @@ pub fn recommend_write_inflight_limit(
             }
         }
         if count > 0 {
+            let meets_6r_bar = min_6r_gb_s.is_some_and(|v| v >= G0_KV_THROUGHPUT_BAR_GB_S);
             scores.push(ArmScore {
                 label,
                 limit,
-                all_verified,
+                all_verified: all_verified && count == comparisons.len(),
+                meets_6r_bar,
+                min_6r_gb_s,
                 min_gb_s,
                 mean_gb_s: sum_gb_s / count as f64,
                 max_p99_us,
@@ -482,6 +497,7 @@ pub fn recommend_write_inflight_limit(
         }
     }
 
+    // 1. Byte-verified arms only.
     let verified: Vec<&ArmScore> = scores.iter().filter(|s| s.all_verified).collect();
     if verified.is_empty() {
         return (
@@ -491,29 +507,70 @@ pub fn recommend_write_inflight_limit(
         );
     }
 
-    let best_mean = verified
+    // 2. Prefer arms meeting the 6-rank >= 25 GB/s bar whenever any verified arm meets it.
+    let eligible: Vec<&ArmScore> = if has_six_rank_cells {
+        let passing_6r: Vec<&ArmScore> = verified
+            .iter()
+            .copied()
+            .filter(|s| s.meets_6r_bar)
+            .collect();
+        if !passing_6r.is_empty() {
+            passing_6r
+        } else {
+            verified
+        }
+    } else {
+        verified
+    };
+
+    // 3. Compare worst-cell `min_gb_s` first (within a 3% band of best worst-cell), then
+    //    keep arms within 3% of the best mean among those worst-cell survivors.
+    let best_min = eligible
+        .iter()
+        .map(|s| s.min_gb_s)
+        .fold(0.0_f64, f64::max);
+    let near_best_min: Vec<&ArmScore> = eligible
+        .iter()
+        .copied()
+        .filter(|s| s.min_gb_s >= best_min * 0.97)
+        .collect();
+
+    let best_mean = near_best_min
         .iter()
         .map(|s| s.mean_gb_s)
         .fold(0.0_f64, f64::max);
-    let near_best: Vec<&ArmScore> = verified
-        .iter()
-        .copied()
+    let near_best: Vec<&ArmScore> = near_best_min
+        .into_iter()
         .filter(|s| s.mean_gb_s >= best_mean * 0.97)
         .collect();
 
+    // 4. Tie-breakers: congestion events, p99 latency, worst-cell `min_gb_s`, then `mean_gb_s`.
     let winner = near_best
         .into_iter()
         .min_by(|a, b| {
             a.congestion_events
                 .cmp(&b.congestion_events)
                 .then_with(|| a.max_p99_us.total_cmp(&b.max_p99_us))
+                .then_with(|| b.min_gb_s.total_cmp(&a.min_gb_s))
                 .then_with(|| b.mean_gb_s.total_cmp(&a.mean_gb_s))
         })
         .expect("verified non-empty");
 
+    let six_rank_note = match winner.min_6r_gb_s {
+        Some(v) => format!(
+            "6-rank min {:.2} GB/s ({})",
+            v,
+            if winner.meets_6r_bar {
+                ">= 25 GB/s bar MET"
+            } else {
+                "< 25 GB/s bar MISSED"
+            }
+        ),
+        None => "6-rank n/a".into(),
+    };
     let rationale = format!(
-        "selected `{}` (mean {:.2} GB/s, worst-cell {:.2} GB/s, max p99 {:.1} us, congestion/retransmit/pause events={})",
-        winner.label, winner.mean_gb_s, winner.min_gb_s, winner.max_p99_us, winner.congestion_events
+        "selected `{}` ({six_rank_note}, worst-cell {:.2} GB/s, mean {:.2} GB/s, max p99 {:.1} us, congestion/retransmit/pause events={})",
+        winner.label, winner.min_gb_s, winner.mean_gb_s, winner.max_p99_us, winner.congestion_events
     );
     (winner.limit, winner.label.clone(), rationale)
 }
@@ -1066,5 +1123,117 @@ mod tests {
         let (limit, label, _) = recommend_write_inflight_limit(&[cmp]);
         assert_eq!(limit, Some(2_097_152));
         assert_eq!(label, "2_mib");
+    }
+
+    #[test]
+    fn recommend_write_inflight_prefers_six_rank_bar_and_worst_cell_over_mean() {
+        let mk_cell = |rank_count: usize, limit: Option<usize>, gb: f64, p99: f64, oos: u64| {
+            CellReport {
+                cell_id: format!("c_{rank_count}r"),
+                suite: "suite3".into(),
+                op: "write".into(),
+                memory_kind: "gpu_dmabuf".into(),
+                payload_bytes: 41_984,
+                batch_per_rank: 1024,
+                rank_count,
+                engine_config: MeasuredEngineConfig {
+                    qps_per_rank: 4,
+                    window_per_qp: 256,
+                    max_chain: 16,
+                    negotiated_read_depth: 16,
+                    drain_timeout_ms: 500,
+                    max_inflight_write_bytes: limit,
+                    relaxed_read_source: false,
+                },
+                bar_description: None,
+                bar_passed: None,
+                summary: CellSummary {
+                    timed_trials: 3,
+                    warmup_excluded: 1,
+                    fleet_latency_us: LatencyPercentilesUs {
+                        min_us: p99 * 0.8,
+                        p50_us: p99 * 0.9,
+                        p95_us: p99,
+                        p99_us: p99,
+                        max_us: p99,
+                        mean_us: p99 * 0.9,
+                    },
+                    max_rank_p50_us: p99 * 0.9,
+                    start_skew_us: LatencyPercentilesUs::default(),
+                    all_trials_overlap: true,
+                    median_gb_s: gb,
+                    mean_gb_s: gb,
+                    median_ops_s: 1000.0,
+                    median_mops_s: 0.001,
+                    all_bytes_verified: true,
+                    total_mismatched_bytes: 0,
+                    initiator_counter_totals: G0CounterHighlights {
+                        out_of_sequence: Some(oos),
+                        ..Default::default()
+                    },
+                    target_counter_totals: G0CounterHighlights::default(),
+                },
+                samples: Vec::new(),
+            }
+        };
+
+        // Case 1: `unbounded` has HIGHER mean GB/s (35.0 vs 27.5) because 2-rank is 48 GB/s,
+        // but misses the 6-rank >= 25 GB/s bar (22.0 GB/s), whereas `2_mib` meets the 6-rank bar
+        // (27.0 GB/s). `2_mib` MUST win.
+        let mut arms_2r = BTreeMap::new();
+        arms_2r.insert("unbounded".into(), mk_cell(2, None, 48.0, 2000.0, 0));
+        arms_2r.insert("2_mib".into(), mk_cell(2, Some(2_097_152), 28.0, 3000.0, 5));
+        let mut arms_6r = BTreeMap::new();
+        arms_6r.insert("unbounded".into(), mk_cell(6, None, 22.0, 4000.0, 0));
+        arms_6r.insert("2_mib".into(), mk_cell(6, Some(2_097_152), 27.0, 3500.0, 5));
+
+        let (limit, label, rationale) = recommend_write_inflight_limit(&[
+            WriteInflightCellAb {
+                rank_count: 2,
+                payload_bytes: 41_984,
+                batch_per_rank: 1024,
+                arms: arms_2r,
+                paired_ratios: Vec::new(),
+            },
+            WriteInflightCellAb {
+                rank_count: 6,
+                payload_bytes: 41_984,
+                batch_per_rank: 1024,
+                arms: arms_6r,
+                paired_ratios: Vec::new(),
+            },
+        ]);
+        assert_eq!(limit, Some(2_097_152));
+        assert_eq!(label, "2_mib");
+        assert!(rationale.contains(">= 25 GB/s bar MET"), "{rationale}");
+
+        // Case 2: Both arms meet the 6-rank >= 25 GB/s bar, `unbounded` has higher mean (38.0 vs
+        // 35.5) and zero congestion, but suffers a worst-cell cliff (26.0 GB/s vs `1_mib`'s 35.0
+        // GB/s). Worst-cell `min_gb_s` ranks before congestion/p99/mean, so `1_mib` MUST win.
+        let mut c1 = BTreeMap::new();
+        c1.insert("unbounded".into(), mk_cell(6, None, 50.0, 2000.0, 0));
+        c1.insert("1_mib".into(), mk_cell(6, Some(1_048_576), 36.0, 3000.0, 5));
+        let mut c2 = BTreeMap::new();
+        c2.insert("unbounded".into(), mk_cell(6, None, 26.0, 2500.0, 0));
+        c2.insert("1_mib".into(), mk_cell(6, Some(1_048_576), 35.0, 3100.0, 5));
+
+        let (limit2, label2, _) = recommend_write_inflight_limit(&[
+            WriteInflightCellAb {
+                rank_count: 6,
+                payload_bytes: 41_984,
+                batch_per_rank: 1024,
+                arms: c1,
+                paired_ratios: Vec::new(),
+            },
+            WriteInflightCellAb {
+                rank_count: 6,
+                payload_bytes: 91_136,
+                batch_per_rank: 1024,
+                arms: c2,
+                paired_ratios: Vec::new(),
+            },
+        ]);
+        assert_eq!(limit2, Some(1_048_576));
+        assert_eq!(label2, "1_mib");
     }
 }

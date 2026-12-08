@@ -70,6 +70,17 @@ pub enum EngineState {
     Terminal { reason: String },
 }
 
+/// Proven DMA quiescence outcome recorded by `#408` terminal error-drain (`fail_and_drain`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalState {
+    /// Every QP drained to ERR, every signaled flush marker arrived with zero residual WRs,
+    /// and `destroy_set()` succeeded (DMA quiescence proven; transfer holds released).
+    Quiescent,
+    /// One or more `#408` drain steps failed or timed out (DMA quiescence unproven; transfer
+    /// holds retained via `mem::forget` to prevent use-after-DMA).
+    Unproven,
+}
+
 /// Low-level verbs QP-set backend (real `NativeLibrary` FFI or deterministic CPU mock).
 pub trait RemoteArenaBackend: Send {
     fn num_qps(&self) -> usize;
@@ -276,9 +287,8 @@ pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
     window: CreditWindow,
     config: EngineConfig,
     state: EngineState,
-    /// True iff `fail_and_drain` proved full DMA quiescence (every QP drained, every marker
-    /// flushed, zero residual WRs, and QP set destroyed).
-    drain_quiescent: bool,
+    /// Proven `#408` drain outcome once `EngineState::Terminal` is entered (`None` while active).
+    terminal_state: Option<TerminalState>,
     failure_sink: FailureSink,
     next_transfer_id: u64,
     next_qp_cursor: usize,
@@ -307,7 +317,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             window,
             config,
             state: EngineState::Active,
-            drain_quiescent: false,
+            terminal_state: None,
             failure_sink,
             next_transfer_id: 1,
             next_qp_cursor: 0,
@@ -319,6 +329,12 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
     pub fn state(&self) -> &EngineState {
         &self.state
+    }
+
+    /// Returns the proven `#408` drain outcome once the engine has entered `EngineState::Terminal`,
+    /// or `None` while the engine is still `EngineState::Active`.
+    pub fn terminal_state(&self) -> Option<TerminalState> {
+        self.terminal_state
     }
 
     pub fn config(&self) -> EngineConfig {
@@ -348,7 +364,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     /// Returns `true` iff this engine is terminal AND `#408` drain proved full DMA quiescence
     /// (all QPs transitioned to ERR, all markers flushed, zero residual WRs, QP set destroyed).
     pub fn is_drain_quiescent(&self) -> bool {
-        self.is_terminal() && self.drain_quiescent
+        self.terminal_state == Some(TerminalState::Quiescent)
     }
 
     pub fn backend(&self) -> &B {
@@ -745,6 +761,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         self.state = EngineState::Terminal {
             reason: reason.clone(),
         };
+        self.terminal_state = Some(TerminalState::Unproven);
         self.pending_ops.clear();
 
         // Step 2: Transition every QP to ERR and post a signaled 0-byte flush marker.
@@ -816,7 +833,6 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         // every marker flushed, zero residual WRs, and QP set destroyed). Otherwise retain holds
         // via `mem::forget` rather than recycling buffers while the HCA may still DMA.
         let quiescent = drain_notes.is_empty();
-        self.drain_quiescent = quiescent;
         let full_reason = if quiescent {
             reason
         } else {
@@ -840,6 +856,11 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         self.state = EngineState::Terminal {
             reason: full_reason.clone(),
         };
+        self.terminal_state = Some(if quiescent {
+            TerminalState::Quiescent
+        } else {
+            TerminalState::Unproven
+        });
 
         // Step 6: Record process-terminal failure (`health::record_failure`).
         (self.failure_sink)(&full_reason);

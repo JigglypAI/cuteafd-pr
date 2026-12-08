@@ -20,7 +20,7 @@ pub mod runner;
 
 use crate::remote_arena::counters::CounterError;
 use crate::remote_arena::error::RemoteArenaError;
-use crate::remote_arena::g0::payload::PayloadError;
+use crate::remote_arena::g0::payload::{PayloadError, MAX_TRIAL_BATCH_OPS};
 use crate::remote_arena::g0::protocol::ProtocolError;
 use cuteafd_core::remote_arena::{
     DmabufAlignmentError, RemoteArenaRefusal, REMOTE_ARENA_DEFAULT_QPS,
@@ -233,10 +233,25 @@ impl G0MatrixConfig {
                 "engram_batches must contain nonzero batch counts".into(),
             ));
         }
+        if let Some(&bad) = self
+            .engram_batches
+            .iter()
+            .find(|&&b| b > MAX_TRIAL_BATCH_OPS)
+        {
+            return Err(G0Error::InvalidConfig(format!(
+                "engram batch {bad} exceeds per-trial op limit {MAX_TRIAL_BATCH_OPS}"
+            )));
+        }
         if self.kv_sizes.is_empty() || self.kv_sizes.contains(&0) || self.kv_batch == 0 {
             return Err(G0Error::InvalidConfig(
                 "kv_sizes and kv_batch must be nonzero".into(),
             ));
+        }
+        if self.kv_batch > MAX_TRIAL_BATCH_OPS {
+            return Err(G0Error::InvalidConfig(format!(
+                "kv_batch {} exceeds per-trial op limit {MAX_TRIAL_BATCH_OPS}",
+                self.kv_batch
+            )));
         }
         if self.rank_counts.is_empty() || self.rank_counts.contains(&0) {
             return Err(G0Error::InvalidConfig(
@@ -248,14 +263,19 @@ impl G0MatrixConfig {
                 "write_inflight_limits must not be empty".into(),
             ));
         }
-        if self
-            .write_inflight_limits
-            .iter()
-            .any(|lim| matches!(lim, Some(0)))
-        {
-            return Err(G0Error::InvalidConfig(
-                "max_inflight_write_bytes cannot be 0 (use None for unbounded)".into(),
-            ));
+        let mut seen_limits = std::collections::HashSet::new();
+        for &lim in &self.write_inflight_limits {
+            if matches!(lim, Some(0)) {
+                return Err(G0Error::InvalidConfig(
+                    "max_inflight_write_bytes cannot be 0 (use None for unbounded)".into(),
+                ));
+            }
+            if !seen_limits.insert(lim) {
+                return Err(G0Error::InvalidConfig(format!(
+                    "duplicate entry `{}` in write_inflight_limits; each cap must be unique",
+                    write_limit_label(lim)
+                )));
+            }
         }
         Ok(())
     }
@@ -427,5 +447,31 @@ mod tests {
                 (6, 91_136),
             ]
         );
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_write_inflight_limits_and_oversized_batches() {
+        let mut dup_cap = G0MatrixConfig::default();
+        dup_cap.write_inflight_limits = vec![Some(1_048_576), Some(2_097_152), Some(1_048_576)];
+        let err = dup_cap.validate(6).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate entry `1_mib`"),
+            "unexpected error: {err}"
+        );
+
+        let mut dup_unbounded = G0MatrixConfig::default();
+        dup_unbounded.write_inflight_limits = vec![None, Some(1_048_576), None];
+        let err2 = dup_unbounded.validate(6).unwrap_err();
+        assert!(
+            err2.to_string().contains("duplicate entry `unbounded`"),
+            "unexpected error: {err2}"
+        );
+
+        let mut huge_batch = G0MatrixConfig::default();
+        huge_batch.kv_batch = MAX_TRIAL_BATCH_OPS + 1;
+        assert!(matches!(
+            huge_batch.validate(6),
+            Err(G0Error::InvalidConfig(_))
+        ));
     }
 }

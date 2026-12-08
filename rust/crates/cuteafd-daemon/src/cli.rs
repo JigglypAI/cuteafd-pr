@@ -962,8 +962,8 @@ pub(crate) struct BenchRemoteArenaArgs {
     /// Execution role: `server` (Spark target) or `client` (RTX initiator).
     #[arg(long, default_value = "client")]
     pub(crate) mode: String,
-    /// Server listen address (`HOST:PORT`).
-    #[arg(long, default_value = "0.0.0.0:18760")]
+    /// Server listen/bind address (`HOST:PORT`; defaults to loopback `127.0.0.1:18760`).
+    #[arg(long, alias = "bind", default_value = "127.0.0.1:18760")]
     pub(crate) listen: String,
     /// Server Spark rank index (0..N-1).
     #[arg(long, default_value_t = 0)]
@@ -1028,6 +1028,10 @@ pub(crate) struct BenchRemoteArenaArgs {
     /// Control and RDMA barrier timeout in milliseconds.
     #[arg(long, default_value_t = 60_000)]
     pub(crate) timeout_ms: u64,
+    /// Per-run shared authentication token for control-plane handshake (also read from
+    /// `CUTEAFD_G0_AUTH_TOKEN`; required for non-loopback server binds).
+    #[arg(long, env = "CUTEAFD_G0_AUTH_TOKEN", hide_env_values = true)]
+    pub(crate) auth_token: Option<String>,
     /// Skip startup `gpu_landing_probe` loopback check.
     #[arg(long, default_value_t = false)]
     pub(crate) skip_gpu_probe: bool,

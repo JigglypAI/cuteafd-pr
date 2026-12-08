@@ -6,6 +6,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -224,3 +226,404 @@ def test_managed_fleet_readiness_and_clean_teardown_on_client_failure(tmp_path: 
     exits = json.loads((tmp_path / "out" / "spark-exit-codes.json").read_text())
     assert exits == {"ostrich": 0, "dodo": 0}
     assert (tmp_path / "out" / "fleet-plan.json").is_file()
+
+
+def test_lease_command_replays_exact_displayed_plan_with_all_effective_options(
+    tmp_path: Path, monkeypatch
+):
+    """Finding #1: advertised lease command must preserve every effective CLI option."""
+    mod = load_module()
+    parser = mod.build_parser()
+
+    argv = [
+        "--hosts",
+        "ostrich,rhea",
+        "--peer-ips",
+        "10.99.0.11,10.99.0.15",
+        "--base-port",
+        "24500",
+        "--cuda-device",
+        "1",
+        "--suites",
+        "decisive,write-inflight-ab",
+        "--arena-bytes",
+        str(2 * (1 << 30)),
+        "--qps",
+        "8",
+        "--window",
+        "128",
+        "--warmup",
+        "2",
+        "--repeats",
+        "7",
+        "--engram-batches",
+        "4,64",
+        "--kv-sizes",
+        "41984",
+        "--kv-batch",
+        "512",
+        "--rank-counts",
+        "1,2",
+        "--write-limits",
+        "1MiB,unbounded",
+        "--timeout-ms",
+        "90000",
+        "--max-run-seconds",
+        "900",
+        "--startup-timeout-s",
+        "25.5",
+        "--output-dir",
+        str(tmp_path / "replay-out"),
+        "--wip-slot",
+        "agy-custom",
+        "--cache-root",
+        "/custom-caches",
+        "--coordinator-bin",
+        "/override/bin/cuteafd",
+        "--spark-image",
+        "cuteafd-spark-custom",
+        "--rdma-device",
+        "mlx5_2",
+        "--rdma-port",
+        "2",
+        "--gid-index",
+        "5",
+        "--spark-rdma-device",
+        "mlx5_1",
+        "--spark-rdma-port",
+        "1",
+        "--spark-gid-index",
+        "4",
+        "--sysfs-root",
+        "/fake-sys",
+        "--skip-gpu-probe",
+        "--dry-run",
+        "--allow-unleased",
+    ]
+    args = parser.parse_args(argv)
+    plan = mod.build_fleet_plan(args, session_id="replay-sess-1")
+
+    sep = plan.lease_command.index("--")
+    self_cmd = plan.lease_command[sep + 1 :]
+    assert self_cmd[:2] == ["python3", "scripts/bench/remote-arena-g0.py"]
+    assert "--dry-run" not in self_cmd
+    assert "--allow-unleased" not in self_cmd
+    for expected_flag in (
+        "--peer-ips",
+        "--base-port",
+        "--write-limits",
+        "--rdma-device",
+        "--rdma-port",
+        "--gid-index",
+        "--spark-rdma-device",
+        "--spark-rdma-port",
+        "--spark-gid-index",
+        "--cache-root",
+        "--coordinator-bin",
+        "--skip-gpu-probe",
+    ):
+        assert expected_flag in self_cmd
+
+    replayed_args = parser.parse_args(self_cmd[2:])
+    replayed_plan = mod.build_fleet_plan(replayed_args, session_id="replay-sess-1")
+    assert replayed_plan == plan
+
+    # Also verify non-wip-slot env-resolved CUTEAFD_NATIVE_LIB replays identically without env.
+    monkeypatch.setenv("CUTEAFD_NATIVE_LIB", "/env/lib/libcuteafd_native.so")
+    env_args = parser.parse_args(
+        [
+            "--hosts",
+            "ostrich",
+            "--peer-ips",
+            "10.88.0.1",
+            "--base-port",
+            "19000",
+            "--write-limits",
+            "2MiB,unbounded",
+            "--output-dir",
+            str(tmp_path / "env-out"),
+            "--dry-run",
+        ]
+    )
+    env_plan = mod.build_fleet_plan(env_args, session_id="replay-env")
+    monkeypatch.delenv("CUTEAFD_NATIVE_LIB", raising=False)
+    env_sep = env_plan.lease_command.index("--")
+    replayed_env_args = parser.parse_args(env_plan.lease_command[env_sep + 3 :])
+    assert mod.build_fleet_plan(replayed_env_args, session_id="replay-env") == env_plan
+
+
+def test_startup_failure_invalidates_stale_artifacts_and_seal_requires_all_expected(tmp_path: Path):
+    """Finding #2: startup failure must leave no stale results/SHA256SUMS alongside new plan."""
+    mod = load_module()
+    out_dir = tmp_path / "rerun-out"
+    out_dir.mkdir()
+    for name, body in (
+        ("results.json", '{"stale": true}\n'),
+        ("REPORT.md", "# stale report\n"),
+        ("fleet-plan.json", '{"session_id": "old-session"}\n'),
+        ("spark-exit-codes.json", '{"ostrich": 0}\n'),
+        ("SHA256SUMS", "0000  results.json\n"),
+    ):
+        (out_dir / name).write_text(body, encoding="utf-8")
+
+    failing_server = tmp_path / "crash_server.py"
+    failing_server.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+    target = mod.SparkTarget(
+        rank=0, host="ostrich", fabric_ip="127.0.0.1", port=18760, container_name="c0"
+    )
+    plan = mod.FleetPlan(
+        mode="rdma",
+        session_id="new-failed-session",
+        required_locks=["sparks", "gpu0"],
+        lease_command=[],
+        cuda_device=0,
+        suites="all",
+        arena_bytes=2 * 1024 * 1024,
+        targets=[target],
+        spark_commands={"ostrich": [sys.executable, str(failing_server)]},
+        spark_cleanup_commands={},
+        coordinator_command=[sys.executable, "-c", "import sys; sys.exit(0)"],
+        output_dir=str(out_dir),
+    )
+
+    with pytest.raises(RuntimeError, match="exited early"):
+        mod.run_plan(plan, startup_timeout_s=5.0)
+
+    assert json.loads((out_dir / "fleet-plan.json").read_text())["session_id"] == "new-failed-session"
+    assert not (out_dir / "results.json").exists()
+    assert not (out_dir / "REPORT.md").exists()
+    assert not (out_dir / "SHA256SUMS").exists()
+
+    # seal_sha256sums must fail closed when any expected artifact is missing.
+    incomplete_dir = tmp_path / "incomplete"
+    incomplete_dir.mkdir()
+    (incomplete_dir / "results.json").write_text("{}", encoding="utf-8")
+    (incomplete_dir / "fleet-plan.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="REPORT.md"):
+        mod.seal_sha256sums(incomplete_dir, ("results.json", "REPORT.md", "fleet-plan.json"))
+    assert not (incomplete_dir / "SHA256SUMS").exists()
+
+
+def test_per_run_auth_token_passes_privately_and_never_leaks_to_plan_or_logs(tmp_path: Path):
+    """Findings #8 & #11: fresh per-run token delivered privately via stdin/env, never persisted."""
+    mod = load_module()
+    out_dir = tmp_path / "auth-out"
+    srv_tok_file = tmp_path / "server_seen_token.txt"
+    cli_tok_file = tmp_path / "client_seen_token.txt"
+
+    fake_server = tmp_path / "auth_server.py"
+    fake_server.write_text(
+        "import json, os, pathlib, signal, sys, time\n"
+        "tok = sys.stdin.readline().strip()\n"
+        "pathlib.Path(sys.argv[1]).write_text(tok, encoding='utf-8')\n"
+        "running = True\n"
+        "def stop(_s, _f):\n"
+        "    global running\n"
+        "    running = False\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "print('REMOTE_ARENA_G0_READY ' + json.dumps({'rank': 0, 'pid': os.getpid()}), flush=True)\n"
+        "while running:\n"
+        "    time.sleep(0.05)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_client = tmp_path / "auth_client.py"
+    fake_client.write_text(
+        "import os, pathlib, sys\n"
+        "out = pathlib.Path(sys.argv[1])\n"
+        "tok = os.environ.get('CUTEAFD_G0_AUTH_TOKEN', '')\n"
+        "pathlib.Path(sys.argv[2]).write_text(tok, encoding='utf-8')\n"
+        "(out / 'results.json').write_text('{\"ok\": true}\\n', encoding='utf-8')\n"
+        "(out / 'REPORT.md').write_text('# OK\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    target = mod.SparkTarget(
+        rank=0, host="ostrich", fabric_ip="127.0.0.1", port=18760, container_name="auth-c0"
+    )
+    plan = mod.FleetPlan(
+        mode="rdma",
+        session_id="auth-sess",
+        required_locks=["sparks", "gpu0"],
+        lease_command=[],
+        cuda_device=0,
+        suites="all",
+        arena_bytes=2 * 1024 * 1024,
+        targets=[target],
+        spark_commands={"ostrich": [sys.executable, str(fake_server), str(srv_tok_file)]},
+        spark_cleanup_commands={},
+        coordinator_command=[sys.executable, str(fake_client), str(out_dir), str(cli_tok_file)],
+        output_dir=str(out_dir),
+    )
+
+    rc = mod.run_plan(plan, startup_timeout_s=5.0)
+    assert rc == 0
+
+    srv_tok = srv_tok_file.read_text(encoding="utf-8")
+    cli_tok = cli_tok_file.read_text(encoding="utf-8")
+    assert len(srv_tok) == 64
+    assert srv_tok == cli_tok
+
+    # Verify token does not leak anywhere in output directory artifacts or logs.
+    for artifact in out_dir.rglob("*"):
+        if artifact.is_file():
+            assert srv_tok not in artifact.read_text(encoding="utf-8", errors="replace"), (
+                f"auth token leaked into {artifact}"
+            )
+    sums = (out_dir / "SHA256SUMS").read_text(encoding="utf-8")
+    for expected in ("REPORT.md", "fleet-plan.json", "results.json", "spark-exit-codes.json"):
+        assert f"  {expected}\n" in sums
+
+
+def test_port_collision_teardown_never_kills_unrelated_preexisting_responder(tmp_path: Path):
+    """Finding #10: session-scoped PID + environ cleanup must not kill pre-existing responders."""
+    mod = load_module()
+
+    # Reserve a free localhost port so the test never collides with real services.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    holder_script = tmp_path / "bind_holder.py"
+    holder_script.write_text(
+        "import os, signal, socket, sys, time\n"
+        "port = int(sys.argv[1])\n"
+        "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "sock.bind(('127.0.0.1', port))\n"
+        "sock.listen(1)\n"
+        "print(f'BOUND {os.getpid()}', flush=True)\n"
+        "running = True\n"
+        "def stop(_s, _f):\n"
+        "    global running\n"
+        "    running = False\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "while running:\n"
+        "    time.sleep(0.05)\n"
+        "sock.close()\n",
+        encoding="utf-8",
+    )
+
+    # Start an unrelated pre-existing responder whose cmdline matches the endpoint string
+    # (the exact process a naive `pkill -f ... --listen 127.0.0.1:<port>` would kill!).
+    preexisting = subprocess.Popen(
+        [
+            sys.executable,
+            str(holder_script),
+            str(port),
+            "bench-remote-arena",
+            "--mode",
+            "server",
+            "--listen",
+            f"127.0.0.1:{port}",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    owned_stuck = None
+    try:
+        assert preexisting.stdout is not None
+        bound_line = preexisting.stdout.readline().strip()
+        assert bound_line.startswith("BOUND "), f"preexisting responder failed to bind: {bound_line}"
+
+        # Now launch Run B targeting the same port, using the real session-scoped launch/cleanup logic.
+        sess_b = "sess-collision-b"
+        target_b = mod.SparkTarget(
+            rank=0,
+            host="ostrich",
+            fabric_ip="127.0.0.1",
+            port=port,
+            container_name=f"cuteafd-g0-{sess_b}-r0",
+        )
+        # Verify production cleanup command never uses endpoint-scoped pkill.
+        _, prod_cleanup = mod.build_spark_ssh_command(
+            target=target_b,
+            session_id=sess_b,
+            spark_bin="/bin/cuteafd",
+            spark_native_lib="/lib/libcuteafd_native.so",
+            arena_bytes=2 * 1024 * 1024,
+            qps=4,
+            timeout_ms=5000,
+            watchdog_seconds=60,
+        )
+        assert "pkill" not in prod_cleanup[-1]
+        assert f"CUTEAFD_G0_SESSION_ID=$SESS" in prod_cleanup[-1]
+
+        collision_launch_script = (
+            f"export CUTEAFD_G0_SESSION_ID={shlex.quote(sess_b)}; "
+            f"PIDFILE={shlex.quote(target_b.pidfile)}; "
+            f"{shlex.join([sys.executable, str(holder_script), str(port), 'bench-remote-arena', '--mode', 'server', '--listen', target_b.endpoint])} & "
+            "CHILD_PID=$!; "
+            'printf "%s\\n" "$CHILD_PID" > "$PIDFILE"; '
+            f'printf \'{mod.LAUNCH_PREFIX}{{"rank":0,"session_id":"{sess_b}","pid":%s}}\\n\' "$CHILD_PID"; '
+            'wait "$CHILD_PID"'
+        )
+        local_cleanup = [
+            "sh",
+            "-c",
+            mod.build_session_cleanup_script(session_id=sess_b, pidfile=target_b.pidfile),
+        ]
+        plan_b = mod.FleetPlan(
+            mode="rdma",
+            session_id=sess_b,
+            required_locks=["sparks", "gpu0"],
+            lease_command=[],
+            cuda_device=0,
+            suites="all",
+            arena_bytes=2 * 1024 * 1024,
+            targets=[target_b],
+            spark_commands={"ostrich": ["sh", "-c", collision_launch_script]},
+            spark_cleanup_commands={"ostrich": local_cleanup},
+            coordinator_command=[sys.executable, "-c", "import sys; sys.exit(0)"],
+            output_dir=str(tmp_path / "collision-out"),
+        )
+
+        with pytest.raises(RuntimeError, match="exited early"):
+            mod.run_plan(plan_b, startup_timeout_s=5.0)
+
+        # Critical invariant: the unrelated pre-existing responder on the same port MUST survive!
+        time.sleep(0.2)
+        assert preexisting.poll() is None, "teardown killed unrelated pre-existing responder!"
+
+        # Positive control: a process that DOES belong to session C IS cleanly terminated by
+        # session C's cleanup script, while the unrelated pre-existing responder STILL survives.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe2:
+            probe2.bind(("127.0.0.1", 0))
+            port2 = probe2.getsockname()[1]
+        sess_c = "sess-owned-c"
+        pidfile_c = str(tmp_path / "owned-c.pid")
+        owned_stuck = subprocess.Popen(
+            [
+                sys.executable,
+                str(holder_script),
+                str(port2),
+                "bench-remote-arena",
+                "--mode",
+                "server",
+                "--listen",
+                f"127.0.0.1:{port2}",
+            ],
+            env={**os.environ, "CUTEAFD_G0_SESSION_ID": sess_c},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert owned_stuck.stdout is not None
+        assert owned_stuck.stdout.readline().startswith("BOUND ")
+        Path(pidfile_c).write_text(f"{owned_stuck.pid}\n", encoding="utf-8")
+
+        cleanup_c = mod.build_session_cleanup_script(session_id=sess_c, pidfile=pidfile_c)
+        subprocess.run(["sh", "-c", cleanup_c], check=True, timeout=5)
+        owned_stuck.wait(timeout=5)
+        assert owned_stuck.returncode is not None
+        assert not Path(pidfile_c).exists()
+        assert preexisting.poll() is None, "session C cleanup harmed unrelated pre-existing responder!"
+    finally:
+        for p in (preexisting, owned_stuck):
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=2)

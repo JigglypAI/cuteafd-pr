@@ -682,7 +682,9 @@ pub(crate) fn thp_lifecycle_test_guard() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_arena::engine::{EngineConfig, RemoteArenaEngine, TransferHold, TransferOp};
+    use crate::remote_arena::engine::{
+        EngineConfig, RemoteArenaEngine, TerminalState, TransferHold, TransferOp,
+    };
     use crate::remote_arena::lifecycle::{
         resolve_cluster_two_phase, CommittedRemoteArena, StagedRemoteArena,
     };
@@ -874,6 +876,7 @@ mod tests {
             }
         ));
         assert!(engine.is_terminal());
+        assert_eq!(engine.terminal_state(), Some(TerminalState::Quiescent));
         assert_eq!(engine.in_flight_wrs(), 0);
         assert_eq!(engine.live_table_len(), 0);
         assert!(engine.backend().destroyed);
@@ -951,6 +954,7 @@ mod tests {
             RemoteArenaError::CompletionError { status: 12, .. }
         ));
         assert!(engine.is_terminal());
+        assert_eq!(engine.terminal_state(), Some(TerminalState::Quiescent));
         assert_eq!(engine.in_flight_wrs(), 0);
         assert_eq!(engine.live_table_len(), 0);
         assert_eq!(engine.in_flight_write_bytes(), 0);
@@ -1395,6 +1399,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             }
         ));
         assert!(engine.is_terminal());
+        assert_eq!(engine.terminal_state(), Some(TerminalState::Unproven));
         assert_eq!(engine.in_flight_wrs(), 0);
         assert_eq!(engine.live_table_len(), 0);
         assert_eq!(engine.in_flight_transfers_len(), 0);
@@ -1692,6 +1697,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         )
         .unwrap();
 
+        assert_eq!(engine.terminal_state(), None);
         let started = Instant::now();
         let err = engine.fail_and_drain("Duration::MAX drain bound regression");
         let elapsed = started.elapsed();
@@ -1705,6 +1711,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             }
         ));
         assert!(engine.is_terminal());
+        assert_eq!(engine.terminal_state(), Some(TerminalState::Unproven));
         assert!(
             elapsed >= Duration::from_millis(REMOTE_ARENA_DRAIN_BOUND_MS),
             "clamped drain should wait up to REMOTE_ARENA_DRAIN_BOUND_MS, elapsed={elapsed:?}"

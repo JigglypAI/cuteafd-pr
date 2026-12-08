@@ -11,11 +11,20 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use thiserror::Error;
 
+/// Strict per-trial operation cap enforced before allocating offset/payload vectors.
+/// Covers 11,008 Engram rows and 1,024 KV ops with ample headroom while preventing
+/// wire-driven memory exhaustion or capacity panics in `PrepareTrial` / `FinishTrial`.
+pub const MAX_TRIAL_BATCH_OPS: usize = 65_536;
+
 /// Typed errors for payload/offset generation and verification.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PayloadError {
     #[error("payload_bytes ({payload_bytes}) and batch ({batch}) must be nonzero")]
     ZeroGeometry { payload_bytes: usize, batch: usize },
+    #[error("batch ({batch}) exceeds maximum per-trial operation limit ({limit})")]
+    BatchTooLarge { batch: usize, limit: usize },
+    #[error("failed to reserve capacity for {count} trial items: {detail}")]
+    AllocationFailed { count: usize, detail: String },
     #[error("arena_bytes ({arena_bytes}) is smaller than payload_bytes ({payload_bytes})")]
     ArenaTooSmall {
         arena_bytes: u64,
@@ -117,6 +126,12 @@ pub fn generate_offsets(
             batch,
         });
     }
+    if batch > MAX_TRIAL_BATCH_OPS {
+        return Err(PayloadError::BatchTooLarge {
+            batch,
+            limit: MAX_TRIAL_BATCH_OPS,
+        });
+    }
     let payload_u64 = payload_bytes as u64;
     if arena_bytes < payload_u64 {
         return Err(PayloadError::ArenaTooSmall {
@@ -136,14 +151,29 @@ pub fn generate_offsets(
 
     let mut state = ((rank as u64) << 40) ^ index_seed.wrapping_mul(0x517c_c1b7_2722_0a95) ^ 0xd6e8_feb8_6659_fd93;
     let threshold = slots.wrapping_neg() % slots;
-    let mut offsets = Vec::with_capacity(batch);
+    let mut offsets = Vec::new();
+    offsets
+        .try_reserve_exact(batch)
+        .map_err(|err| PayloadError::AllocationFailed {
+            count: batch,
+            detail: err.to_string(),
+        })?;
 
     if unique_non_overlapping {
-        let mut seen = HashSet::with_capacity(batch);
         // When density exceeds 50% of slots, deterministically pick via Fisher-Yates prefix
         // over slot indices so rejection sampling never slows down on compact test arenas.
         if (batch as u64) * 2 >= slots {
-            let mut pool: Vec<u64> = (0..slots).collect();
+            let slots_usize = usize::try_from(slots).map_err(|err| PayloadError::AllocationFailed {
+                count: batch,
+                detail: err.to_string(),
+            })?;
+            let mut pool = Vec::new();
+            pool.try_reserve_exact(slots_usize)
+                .map_err(|err| PayloadError::AllocationFailed {
+                    count: slots_usize,
+                    detail: err.to_string(),
+                })?;
+            pool.extend(0..slots);
             for i in 0..batch {
                 let remaining = (pool.len() - i) as u64;
                 let rem_thresh = remaining.wrapping_neg() % remaining;
@@ -157,6 +187,12 @@ pub fn generate_offsets(
                 offsets.push(pool[i] * payload_u64);
             }
         } else {
+            let mut seen = HashSet::new();
+            seen.try_reserve(batch)
+                .map_err(|err| PayloadError::AllocationFailed {
+                    count: batch,
+                    detail: err.to_string(),
+                })?;
             while offsets.len() < batch {
                 let draw = splitmix64(&mut state);
                 if draw < threshold {
@@ -485,5 +521,35 @@ mod tests {
         assert!(!bad.passed);
         assert_eq!(bad.mismatched_bytes, 1);
         assert_eq!(bad.first_mismatch_offset, Some(corrupt_off as u64));
+    }
+
+    #[test]
+    fn rejects_oversized_batch_before_allocating() {
+        let arena = 1u64 << 30;
+        // Repeated-offset READ path must reject oversized batch fail-closed instead of OOM/panicking.
+        assert_eq!(
+            generate_offsets(arena, 264, MAX_TRIAL_BATCH_OPS + 1, 0, 1, false),
+            Err(PayloadError::BatchTooLarge {
+                batch: MAX_TRIAL_BATCH_OPS + 1,
+                limit: MAX_TRIAL_BATCH_OPS,
+            })
+        );
+        assert_eq!(
+            generate_offsets(arena, 264, usize::MAX, 0, 1, false),
+            Err(PayloadError::BatchTooLarge {
+                batch: usize::MAX,
+                limit: MAX_TRIAL_BATCH_OPS,
+            })
+        );
+        assert_eq!(
+            generate_offsets(arena, 264, MAX_TRIAL_BATCH_OPS + 1, 0, 1, true),
+            Err(PayloadError::BatchTooLarge {
+                batch: MAX_TRIAL_BATCH_OPS + 1,
+                limit: MAX_TRIAL_BATCH_OPS,
+            })
+        );
+        // Exact boundary succeeds cleanly.
+        let ok = generate_offsets(arena, 264, MAX_TRIAL_BATCH_OPS, 0, 1, false).unwrap();
+        assert_eq!(ok.len(), MAX_TRIAL_BATCH_OPS);
     }
 }
