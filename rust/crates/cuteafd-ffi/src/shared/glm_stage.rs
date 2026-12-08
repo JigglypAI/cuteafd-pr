@@ -171,9 +171,7 @@ fn layout(spec: &ProgramSpec) -> Result<Layout> {
         .rsplit_once("_m")
         .ok_or_else(|| invalid("missing capacity"))?;
     let capacity: u32 = cap.parse().map_err(|_| invalid("malformed capacity"))?;
-    if !(matches!(capacity, 64 | 4096) || (flash && capacity == 128))
-        || spec.capacity_rows != capacity
-    {
+    if !matches!(capacity, 64 | 128 | 4096) || spec.capacity_rows != capacity {
         return Err(invalid("capacity disagrees with stage table"));
     }
     if live_rows && capacity > 128 {
@@ -525,7 +523,7 @@ mod tests {
             geometry: json!({"stage":stage,"max_rows":capacity,"heads":heads,"index_heads":32,
                 "q_lora_rank":2048,"record_bytes":656,"page_rows":64,"query_row":l.query_row,
                 "norm_eps":1e-5,"index_norm_eps":1e-6,"fp8_weights":fp8,
-                "mode":if fp8 { Some(if capacity == 64 {"decode"} else {"prefill"}) } else {None}}),
+                "mode":if fp8 { Some(if capacity <= 128 {"decode"} else {"prefill"}) } else {None}}),
         };
         let pointers: Vec<_> = l.pointers().iter().zip(l.pointer_contract()).map(|(name,(dtype,shape,role))|
             json!({"name":name,"dtype":dtype,"shape":shape,"role":role})).collect();
@@ -539,7 +537,7 @@ mod tests {
     fn all_catalog_contracts() {
         let mut count = 0;
         for heads in [32, 64] {
-            for capacity in [64, 4096] {
+            for capacity in [64, 128, 4096] {
                 for kind in [
                     Kind::RankPack,
                     Kind::QueryRope,
@@ -566,7 +564,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(count, 32);
+        assert_eq!(count, 48);
     }
 
     #[test]

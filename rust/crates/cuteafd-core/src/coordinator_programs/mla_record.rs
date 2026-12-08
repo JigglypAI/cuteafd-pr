@@ -399,15 +399,21 @@ mod tests {
     fn listed(name: &str) -> Listed { listed_in(Lane::Flash, name) }
 
     /// Every listed base program, as the published GLM Flash set names them.
-    const BASES: [&str; 24] = [
+    const BASES: [&str; 36] = [
         "glmf_mla_producer_m64", "glmf_mla_producer_m128", "glmf_mla_producer_m4096",
-        "glmf2_mla_producer_m64", "glmf2_mla_producer_m4096",
+        "glmf2_mla_producer_m64", "glmf2_mla_producer_m128", "glmf2_mla_producer_m4096",
         "glmf_sparse_mla_decode_m64", "glmf_sparse_mla_decode_m128", "glmf_sparse_mla_prefill_m4096",
-        "glmf2_sparse_mla_decode_m64", "glmf2_sparse_mla_prefill_m4096",
-        "glmf_sparse_mla_partial_h0_s1_m64", "glmf_sparse_mla_partial_h0_s4_m64", "glmf_sparse_mla_partial_h0_s9_m64",
-        "glmf_sparse_mla_partial_h0_s11_m64", "glmf_sparse_mla_partial_h0_s33_m64",
-        "glmf_sparse_mla_partial_h32_s1_m64", "glmf_sparse_mla_partial_h32_s4_m64", "glmf_sparse_mla_partial_h32_s9_m64",
-        "glmf_sparse_mla_partial_h32_s11_m64", "glmf_sparse_mla_partial_h32_s33_m64",
+        "glmf2_sparse_mla_decode_m64", "glmf2_sparse_mla_decode_m128", "glmf2_sparse_mla_prefill_m4096",
+        "glmf_sparse_mla_partial_h0_s1_m64", "glmf_sparse_mla_partial_h0_s1_m128",
+        "glmf_sparse_mla_partial_h0_s4_m64", "glmf_sparse_mla_partial_h0_s4_m128",
+        "glmf_sparse_mla_partial_h0_s9_m64", "glmf_sparse_mla_partial_h0_s9_m128",
+        "glmf_sparse_mla_partial_h0_s11_m64", "glmf_sparse_mla_partial_h0_s11_m128",
+        "glmf_sparse_mla_partial_h0_s33_m64", "glmf_sparse_mla_partial_h0_s33_m128",
+        "glmf_sparse_mla_partial_h32_s1_m64", "glmf_sparse_mla_partial_h32_s1_m128",
+        "glmf_sparse_mla_partial_h32_s4_m64", "glmf_sparse_mla_partial_h32_s4_m128",
+        "glmf_sparse_mla_partial_h32_s9_m64", "glmf_sparse_mla_partial_h32_s9_m128",
+        "glmf_sparse_mla_partial_h32_s11_m64", "glmf_sparse_mla_partial_h32_s11_m128",
+        "glmf_sparse_mla_partial_h32_s33_m64", "glmf_sparse_mla_partial_h32_s33_m128",
         "glmf_stage_rank_norm_m64", "glmf_stage_rank_norm_m128", "glmf_stage_rank_norm_m4096",
         "glmf_paged_staging_gather_kv",
     ];

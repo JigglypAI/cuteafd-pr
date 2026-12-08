@@ -1219,13 +1219,19 @@ mod tests {
             bad["geometry"]["live_rows"] = json!(true);
             assert!(try_attach(bad).is_err(), "{}: non-live sets live_rows", base["name"]);
         }
-        // Prefill capacity (`capacity > 128`) and Flash-only `128` capacity rejected for `glm_stage_*_live`.
+        // Prefill capacity (`capacity > 128`) and unsupported capacities (e.g. `256`) fail closed for
+        // `glm_stage_*_live`, while decode `m128_live` is accepted under Track A (`DECODE_ROWS=128`).
         assert!(try_attach(make_live(rank_pack_m4096)).is_err(), "m4096_live must fail closed");
         let mut cap128 = make_live(rank_pack_m64);
         cap128["name"] = json!("glm_stage_rank_pack_m128_live");
         cap128["capacity_rows"] = json!(128);
         cap128["geometry"]["max_rows"] = json!(128);
-        assert!(try_attach(cap128).is_err(), "glm_stage m128_live must fail closed");
+        assert!(try_attach(cap128).is_ok(), "glm_stage m128_live must be accepted");
+        let mut cap256 = make_live(rank_pack_m64);
+        cap256["name"] = json!("glm_stage_rank_pack_m256_live");
+        cap256["capacity_rows"] = json!(256);
+        cap256["geometry"]["max_rows"] = json!(256);
+        assert!(try_attach(cap256).is_err(), "glm_stage m256_live must fail closed");
 
         // Wrong rank-namespace SwiGLU width rejected even with `_live`.
         let mut wrong_width = make_live(swiglu_6144);

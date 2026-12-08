@@ -31,7 +31,7 @@ fn bases(published: &Value) -> Vec<Value> {
         .filter(|p| name(p).starts_with("glmf") && !name(p).ends_with("_bf16")
             && p["pointers"].as_array().unwrap().iter().any(|pointer| pointer["shape"] == shape.as_str()))
         .cloned().collect();
-    assert_eq!(bases.len(), 24);
+    assert_eq!(bases.len(), 36);
     bases
 }
 
@@ -119,7 +119,7 @@ fn the_constructed_records_come_from_the_exporter_and_change_nothing_else() {
     let names: std::collections::BTreeSet<_> = constructed().iter().map(|p| name(p).to_owned()).collect();
     let exports: std::collections::BTreeSet<_> = [Bf16, I8, I4].iter()
         .flat_map(|record| expected.keys().map(|base| export(base, *record))).collect();
-    assert_eq!((names.len(), &names), (72, &exports));
+    assert_eq!((names.len(), &names), (108, &exports));
     // Only a decode reader has card plans, and adding the programs changes no key anywhere else.
     for program in constructed() {
         assert_eq!(program.get("card_plans").is_some(), name(&program).contains("_sparse_mla_decode_"), "{}", name(&program));
@@ -152,7 +152,7 @@ fn constructed_records_are_added_only_where_a_set_lacks_them() {
     let fp8 = fp8_only(&published());
     let count = |manifest: &Value| manifest["programs"].as_array().unwrap().len();
     let mixed = with_constructed_records(&fp8);
-    assert_eq!(count(&mixed), count(&fp8) + 72);
+    assert_eq!(count(&mixed), count(&fp8) + 108);
     assert!(fp8_only(&mixed) == fp8);
     // As if i8 had been published: each program also has what a real build adds.
     let mut some = fp8.clone();
@@ -161,10 +161,10 @@ fn constructed_records_are_added_only_where_a_set_lacks_them() {
         program["object_sha256"] = json!("built");
         some["programs"].as_array_mut().unwrap().push(program);
     }
-    assert_eq!(count(&some), count(&fp8) + 24);
+    assert_eq!(count(&some), count(&fp8) + 36);
     let filled = with_constructed_records(&some);
     let names: std::collections::BTreeSet<_> = filled["programs"].as_array().unwrap().iter().map(name).collect();
-    assert_eq!((count(&filled), names.len()), (count(&fp8) + 72, count(&fp8) + 72), "each program is there once");
+    assert_eq!((count(&filled), names.len()), (count(&fp8) + 108, count(&fp8) + 108), "each program is there once");
     assert!(filled["programs"].as_array().unwrap()[..count(&some)] == some["programs"].as_array().unwrap()[..], "the published ones are kept");
     assert!(add_constructed_records(&filled) == Ok(filled.clone()), "nothing is added to a set that has them all");
     launch_manifest(&raw(&filled), LaunchPrograms { family: "glm5_flash", record: I8, precision: AttentionPrecision::Fp8 }).unwrap();
