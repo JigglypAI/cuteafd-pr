@@ -143,6 +143,9 @@ def export_jobs(ernie55f_target=False):
     experts.update(("inkling2:mxfp8", "inkling2:nvfp4a4", "inkling2:exl3-k45",
                     "inkling2_mini:mxfp8", "inkling2_mini:nvfp4a4", "hy4f:exl3-k45-mul1",
                     "hy4:exl3-k45-mul1"))
+    # GLM 5.3 Flash MC-FITQ routed experts (t4/t6 tiers): no live card yet. Needs a
+    # SparkInfer pin with routed FITQ (require_routed_fitq), i.e. pin bump #2 or later.
+    experts.add("glmf:exl3-k46-fitq")
     geometries = [*compare.GEOMETRIES, "kimik3", "kimik31", "muse", "muse2", "ml4", "hy4f", "hy4f2",
                   "hy4", "hy42",
                   "dense_trellis_k6", "kimi_split", "expert_partial", "expert_reply",
