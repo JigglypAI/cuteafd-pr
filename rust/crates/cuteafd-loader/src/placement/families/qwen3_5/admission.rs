@@ -91,10 +91,24 @@ pub fn sampled_budgets(free: u64, total: u64, logical: Option<u64>, host: (u64, 
     Ok(budgets)
 }
 
+impl DenseFacts<'_> {
+    pub(super) fn kv_page_bytes(&self) -> Result<u64, Refusal> {
+        match self.buffers.bms {
+            Some(bms) => Ok(bms.layout.page_bytes(self.cfg.kv_heads, self.cfg.head_dim, PAGE_ROWS as usize) as u64),
+            None => PAGE_ROWS.checked_mul(self.record_bytes).ok_or(Refusal::Overflow("dense KV page")),
+        }
+    }
+}
+
 pub fn admit(request: Request, mut budgets: Vec<Budget>, facts: DenseFacts<'_>)
     -> Result<ResolvedPlan, Refusal> {
     if matches!(request.onboard, Pin::Exact(layers) if layers > 0) {
         return Err(Refusal::InvalidPin("model has 0 routed-expert layers"));
+    }
+    if facts.buffers.bms.is_some() && facts.drafter.as_ref().is_some_and(|draft| !draft.gemm_head) {
+        return Err(Refusal::InvalidFact(
+            "dense Qwen BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off or use external dSpark".into(),
+        ));
     }
     if facts.weights.layers.len() != facts.cfg.attention.len()
         || facts.record_bytes == 0
@@ -115,7 +129,9 @@ pub fn admit(request: Request, mut budgets: Vec<Budget>, facts: DenseFacts<'_>)
     let mut pool_facts = crate::placement::PoolFacts::new(request.context, requested, PAGE_ROWS);
     // One rank holds every full-attention layer's records: the same page
     // geometry the runtime prefix cache and the KV owners are priced from.
-    let page_bytes = super::host_prefix_geometry(facts.cfg, facts.record_bytes, 0, None).page_bytes;
+    let page_bytes = (facts.cfg.full_layer_count() as u64)
+        .checked_mul(facts.kv_page_bytes()?)
+        .ok_or(Refusal::Overflow("dense KV pool page"))?;
     pool_facts.memory = cards.iter().map(|&available_bytes|
         crate::placement::PoolMemory { available_bytes, bytes_per_unit: page_bytes }).collect();
     pool_facts.encoding_limit = Some(if facts.drafter.is_some() { i32::MAX as u64 } else { u32::MAX as u64 });
@@ -160,8 +176,7 @@ impl Recipe for DenseFacts<'_> {
         // Every full-attention layer and every draft ring is one cudaMalloc
         // sized to the whole admitted pool, so the page count stays unaligned
         // and each allocation prices its own SM120 backing round-up.
-        let kv_page = PAGE_ROWS.checked_mul(self.record_bytes)
-            .ok_or(Refusal::Overflow("dense KV page"))?;
+        let kv_page = self.kv_page_bytes()?;
         for (layer, kind) in self.cfg.attention.iter().enumerate() {
             if *kind == HybridAttention::Full {
                 contract.set_byte_extent(&format!("kv.{layer}"), pool_curve(kv_page, maximum)?)?;
@@ -326,13 +341,25 @@ impl DenseFacts<'_> {
                 }
             }
         }
+        let kv_page = self.kv_page_bytes()?;
         for (layer, kind) in self.cfg.attention.iter().enumerate() {
             if *kind == HybridAttention::Full {
-                add(format!("kv.{layer}"), gpu, pages.checked_mul(PAGE_ROWS)
-                    .and_then(|n| n.checked_mul(self.record_bytes))
+                add(format!("kv.{layer}"), gpu, pages.checked_mul(kv_page)
                     .ok_or(Refusal::Overflow("dense KV"))?,
                     Lifetime::TARGET, Category::Kv, "full GQA KV");
             }
+        }
+        if let Some(bms) = self.buffers.bms {
+            let staging = bms.staging_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+            let launch_rows = bms.launch_rows_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+            let seal_list = bms.seal_list_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+            let staging_slots = bms.staging_slots_bytes();
+            add("bms.staging".into(), gpu, staging, Lifetime::TARGET, Category::Kv, cuteafd_core::KV_BMS_STAGING_OWNER);
+            add("bms.launch-rows".into(), gpu, launch_rows, Lifetime::TARGET, Category::Workspace, cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER);
+            add("bms.seal-list".into(), gpu, seal_list, Lifetime::TARGET, Category::Workspace, cuteafd_core::KV_BMS_SEAL_LIST_OWNER);
+            add("bms.staging-slots".into(), gpu, staging_slots, Lifetime::TARGET, Category::Workspace, cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER);
+            add("bms.seal-list.upload".into(), Location::PINNED, seal_list, Lifetime::TARGET, Category::Staging, "ordered BMS seal list staging");
+            add("bms.staging-slots.upload".into(), Location::PINNED, staging_slots, Lifetime::TARGET, Category::Staging, "ordered BMS staging slots staging");
         }
         if let Some(draft) = self.drafter.as_ref() {
             let life = Lifetime { first: Phase::DraftLoad, last: Phase::Growth };

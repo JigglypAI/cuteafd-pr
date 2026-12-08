@@ -52,7 +52,8 @@ impl<'a> DenseEngine<'a> {
     pub(super) fn layer_blocks(&self, index: usize) -> Blocks<'_, 'a> {
         let rank = self.homes.layers[index].owner;
         Blocks { programs: self.owner_programs(rank), admitted: &self.admitted, cfg: &self.cfg,
-            homes: &self.homes, bank: self.owner_bank(rank), stream: self.owner_stream(rank).raw }
+            homes: &self.homes, bank: self.owner_bank(rank),
+            bms: self.bms.as_ref().map(|bms| (bms, rank)), stream: self.owner_stream(rank).raw }
     }
 
     pub(super) fn enter_layer(&self, index: usize, rows: usize) -> Result<()> {

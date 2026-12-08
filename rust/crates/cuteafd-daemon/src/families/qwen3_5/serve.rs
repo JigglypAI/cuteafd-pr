@@ -20,6 +20,18 @@ impl scheduler::DraftState for DraftState {
     fn close(&mut self, token: u32) { self.anchor = Some(token); }
 }
 
+struct DenseBmsSealer<'e, 'a> {
+    engine: &'e RefCell<DenseEngine<'a>>,
+}
+
+impl crate::shared::bms_seal::BmsPageSealer for DenseBmsSealer<'_, '_> {
+    fn seal(&self, site: crate::shared::bms_seal::SealSite, seals: &[crate::shared::bms_seal::BmsSeal]) -> Result<()> {
+        let engine = self.engine.borrow();
+        let sealer = engine.bms_sealer().context("dense Qwen BMS sealer unavailable")?;
+        sealer.seal(site, seals)
+    }
+}
+
 pub(crate) struct DenseBackend<'e, 'a> {
     pub engine: &'e RefCell<DenseEngine<'a>>,
     pub library: &'a NativeLibrary,
@@ -28,6 +40,7 @@ pub(crate) struct DenseBackend<'e, 'a> {
     profile: RefCell<[f64; 2]>,
     pending: RefCell<Option<DenseMark<'a>>>,
     packing: crate::shared::prefill_packing::PackingMode,
+    bms_sealer: Option<DenseBmsSealer<'e, 'a>>,
 }
 
 impl<'e, 'a> DenseBackend<'e, 'a> {
@@ -41,15 +54,20 @@ impl<'e, 'a> DenseBackend<'e, 'a> {
         let mut output = None;
         // Each tap tile is consumed before the target reuses its residual plane.
         let tile = if self.drafter.is_some() { TAP_ROWS } else { tokens.len() };
-        for (index, chunk) in tokens.chunks(tile).enumerate() {
-            let first = index * tile;
-            let end = first + chunk.len();
+        let units = crate::shared::bms_seal::call_units(
+            self.bms_sealer.is_some(), placement.len, tokens.len(), tile.max(64), 1, 1,
+        )?;
+        let call_end = placement.len.checked_add(tokens.len()).context("dense prefill call_end overflow")?;
+        for unit in units {
+            let first = unit.rows.start;
+            let end = unit.rows.end;
+            let chunk = &tokens[first..end];
             let head_first = tokens.len() - logit_rows;
             ensure!(scoring.is_some() || logit_rows <= chunk.len() || head_first >= end,
                 "dense tapped prefill requires bounded scoring rows");
             let last_layer = engine.cfg.attention.len() - 1;
-            output = Some(engine.prefill_tapped(placement.slot, chunk,
-                if scoring.is_none() && end == tokens.len() { logit_rows } else { 0 }, |layer, hidden| {
+            output = Some(engine.prefill_tapped_at(placement.slot, chunk,
+                if scoring.is_none() && end == tokens.len() { logit_rows } else { 0 }, call_end, |layer, hidden| {
                     if let Some(draft) = &self.drafter {
                         draft.tap_streams_at(layer, hidden.ptr, 1, 0, chunk.len(), 0)?;
                     }
@@ -113,9 +131,10 @@ impl<'e, 'a> DenseBackend<'e, 'a> {
     }
 
     pub fn new(engine: &'e RefCell<DenseEngine<'a>>, library: &'a NativeLibrary) -> Self {
+        let bms_sealer = engine.borrow().bms_sealer().is_some().then_some(DenseBmsSealer { engine });
         Self { engine, library, drafter: None, mtp: None,
             profile: RefCell::new([0.0; 2]), pending: RefCell::new(None),
-            packing: Default::default() }
+            packing: Default::default(), bms_sealer }
     }
 }
 
@@ -269,6 +288,9 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
         } else { Ok(None) }
     }
     fn packed_limits(&self) -> Option<crate::shared::prefill_packing::Limits> {
+        if self.bms_sealer.is_some() {
+            return None;
+        }
         Some(crate::shared::prefill_packing::Limits {
             // The small and prefill FP8 FFNs have different projection arithmetic.
             rows: if self.packing == crate::shared::prefill_packing::PackingMode::Exact { 64 } else { cuteafd_loader::placement::families::qwen3_5::PREFILL_ROWS },
@@ -518,6 +540,9 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
         if let Some(draft) = &self.drafter { draft.discard_context(placement.slot)?; }
         Ok(())
     }
+    fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
+        self.bms_sealer.as_ref().map(|s| s as &dyn crate::shared::bms_seal::BmsPageSealer)
+    }
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -591,6 +616,10 @@ impl ServeArgs {
 
 pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
+    if args.kv_cache.bms_layout().is_some() {
+        ensure!(args.mtp == 0,
+            "dense Qwen GQA_KV_CACHE={} does not support native MTP (RFC #402 C2)", args.kv_cache);
+    }
     let draft_kv_cache = args.resolved_draft_kv_cache();
     let mtp_kv = (args.mtp > 0).then(|| draft_kv_cache.qwen_mtp()).transpose()?;
     args.draft_length.report_inactive(args.draft.is_some() || args.mtp > 0);

@@ -29,8 +29,8 @@ fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core::Gqa
     cuteafd_loader::placement::families::qwen3_5::validate(cfg, op, rows, format, &native(spec))
 }
 
-fn validate_abi(op: &str, rows: usize, spec: &ProgramSpec) -> Result<()> {
-    cuteafd_loader::placement::families::qwen3_5::validate_abi(op, rows, &native(spec))
+fn validate_abi(op: &str, rows: usize, format: cuteafd_core::GqaRowServingLayout, spec: &ProgramSpec) -> Result<()> {
+    cuteafd_loader::placement::families::qwen3_5::validate_abi(op, rows, &native(spec), format)
 }
 
 impl DensePrograms {
@@ -44,18 +44,20 @@ impl DensePrograms {
         };
         ensure!(cfg.gdn.key_dim == 128 && cfg.gdn.value_dim == 128 && cfg.gdn.conv_kernel == 4,
             "dense Qwen exports require GDN128 and conv4");
+        // Fail closed with BmsKernelsNotExported before touching any non-BMS program or weight.
+        super::bms::require_programs(prefix, kv_format, |name| programs.spec(name).is_ok())?;
         let mut scratch_bytes = 0;
         let mut norm = None;
         let mut decode_splits = None;
         let mut required_names = Vec::new();
-        for (op, rows) in cuteafd_loader::placement::families::qwen3_5::native_program_inventory(format.fp8()) {
+        for (op, rows) in cuteafd_loader::placement::families::qwen3_5::native_program_inventory_for_kv(format.fp8(), kv_format) {
             let name = cuteafd_loader::placement::families::qwen3_5::native_program_name(prefix, op, rows, kv_format, format.fp8());
             required_names.push(name.clone());
             let spec = programs.spec(&name)?;
             let native_spec = native(spec);
             cuteafd_loader::placement::families::qwen3_5::validate_projection_format(op, format.fp8(), &native_spec)?;
             validate(cfg, op, rows, kv_format, spec)?;
-            validate_abi(op, rows, spec)?;
+            validate_abi(op, rows, kv_format, spec)?;
             if op == "gdn" {
                 let dtype = norm_dtype(spec)?;
                 ensure!(norm.as_ref().is_none_or(|previous| *previous == dtype), "decode/prefill GDN norm dtype differs");
@@ -105,17 +107,18 @@ mod tests {
             pointers: ["query", "kv_cache", "positions", "page_table", "out", "scratch"]
                 .map(str::to_owned).to_vec(), scalar_kinds: vec![b'i'; 3],
             scratch: [("scratch".into(), 1024)].into(), capacity_rows: 64, geometry: json!({}) };
-        validate_abi("full_gqa", 64, &spec)?;
+        let bf16 = cuteafd_core::GqaRowServingLayout::Bf16;
+        validate_abi("full_gqa", 64, bf16, &spec)?;
         spec.pointers.swap(0, 1);
-        assert!(validate_abi("full_gqa", 64, &spec).is_err());
+        assert!(validate_abi("full_gqa", 64, bf16, &spec).is_err());
         spec.pointers.swap(0, 1);
         spec.scalar_kinds[1] = b'l';
-        assert!(validate_abi("full_gqa", 64, &spec).is_err());
+        assert!(validate_abi("full_gqa", 64, bf16, &spec).is_err());
         spec.scalar_kinds[1] = b'i';
         spec.scratch.insert("scratch".into(), 1023);
-        assert!(validate_abi("full_gqa", 64, &spec).is_err());
+        assert!(validate_abi("full_gqa", 64, bf16, &spec).is_err());
         spec.scratch.clear();
-        assert!(validate_abi("full_gqa", 64, &spec).is_err());
+        assert!(validate_abi("full_gqa", 64, bf16, &spec).is_err());
         Ok(())
     }
 
@@ -162,12 +165,13 @@ mod tests {
                 let mut spec = ProgramSpec { name: format!("{op}_fp8_m{rows}"), pointers,
                     scalar_kinds: vec![b'i'; scalars], scratch: [("scratch".into(), 1024)].into(),
                     capacity_rows: rows as u32, geometry: json!({"fp8_weights":"only"}) };
-                validate_abi(op, rows, &spec)?;
+                let bf16 = cuteafd_core::GqaRowServingLayout::Bf16;
+                validate_abi(op, rows, bf16, &spec)?;
                 spec.pointers.swap(1, 2);
-                assert!(validate_abi(op, rows, &spec).is_err(), "{op} rows={rows}: reordered native operands");
+                assert!(validate_abi(op, rows, bf16, &spec).is_err(), "{op} rows={rows}: reordered native operands");
                 spec.pointers.swap(1, 2);
                 spec.scalar_kinds.push(b'i');
-                assert!(validate_abi(op, rows, &spec).is_err(), "{op} rows={rows}: wrong threshold scalar");
+                assert!(validate_abi(op, rows, bf16, &spec).is_err(), "{op} rows={rows}: wrong threshold scalar");
             }
         }
         Ok(())
@@ -199,6 +203,91 @@ mod tests {
         spec.geometry["zero_centered"] = json!(false);
         assert!(validate(&cfg, "norm", 0, cuteafd_core::GqaRowServingLayout::Bf16, &spec).is_err());
         assert!(norm_dtype(&spec).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bms_program_geometry_and_split_sealer_abi_validate_against_sparkinfer() -> Result<()> {
+        let cfg = cfg();
+        for (layout, fmt, record_bytes, header_bytes, stride, channels) in [
+            (cuteafd_core::GqaRowServingLayout::I4m, "i4m", 1104usize, 1056usize, 74_880usize, 2048usize),
+            (cuteafd_core::GqaRowServingLayout::I8I4m, "i8:i4m", 1632, 528, 106_560, 1024),
+        ] {
+            let post = ProgramSpec {
+                name: format!("qwen35_attn_post{}", layout.program_suffix()),
+                pointers: ["proj", "q_norm", "k_norm", "rope_positions", "kv_slots", "kv_cache",
+                    "query", "gate", "staging", "staging_slots", "launch_rows"]
+                    .map(str::to_owned).to_vec(),
+                scalar_kinds: b"ill".to_vec(),
+                scratch: Default::default(),
+                capacity_rows: 4096,
+                geometry: json!({
+                    "hidden": 4096, "max_rows": 4096, "heads": 16, "kv_heads": 4, "head_dim": 256,
+                    "in_width": 10240, "indexed": false,
+                    "rope_dim": 64, "rope_theta": 1e7, "eps": 1e-6, "zero_centered": true,
+                    "kv_format": fmt, "kv_cache": fmt, "record_bytes": record_bytes, "page_rows": 64,
+                    "bms_version": 1, "kv_bms_page_version": 1, "block_rows": 16,
+                    "header_bytes": header_bytes, "page_stride_bytes": stride,
+                    "staging_channels": channels, "staging_row_bytes": channels * 2
+                }),
+            };
+            validate(&cfg, "attn_post", 4096, layout, &post)?;
+            validate_abi("attn_post", 4096, layout, &post)?;
+            // Passing a non-BMS layout must reject BMS attn_post ABI even if geometry carries bms_version.
+            assert!(validate_abi("attn_post", 4096, cuteafd_core::GqaRowServingLayout::Fp8, &post).is_err());
+
+            let gqa = ProgramSpec {
+                name: format!("qwen35_full_gqa{}_m64", layout.program_suffix()),
+                pointers: ["query", "kv_cache", "positions", "page_table", "out", "scratch"]
+                    .map(str::to_owned).to_vec(),
+                scalar_kinds: b"iii".to_vec(),
+                scratch: [("scratch".into(), 1024)].into(),
+                capacity_rows: 64,
+                geometry: json!({
+                    "max_rows": 64, "heads": 16, "kv_heads": 4, "head_dim": 256,
+                    "record_bytes": record_bytes, "kv_format": fmt, "indexed": false,
+                    "page_rows": 64, "max_splits": 1, "causal": true, "empty_rows_zero": true,
+                    "bms_version": 1, "kv_bms_page_version": 1, "block_rows": 16,
+                    "header_bytes": header_bytes, "page_stride_bytes": stride
+                }),
+            };
+            validate(&cfg, "full_gqa", 64, layout, &gqa)?;
+            validate_abi("full_gqa", 64, layout, &gqa)?;
+
+            let seal = ProgramSpec {
+                name: format!("qwen35_bms_seal{}", layout.program_suffix()),
+                pointers: ["staging", "kv_cache", "source_slots", "page_ids"].map(str::to_owned).to_vec(),
+                scalar_kinds: b"lli".to_vec(),
+                scratch: Default::default(),
+                capacity_rows: 0,
+                geometry: json!({
+                    "kv_heads": 4, "k_dim": 256, "v_dim": 256, "kv_format": fmt, "kv_cache": fmt,
+                    "bms_version": 1, "kv_bms_page_version": 1, "page_rows": 64, "block_rows": 16,
+                    "record_bytes": record_bytes, "header_bytes": header_bytes, "page_stride_bytes": stride,
+                    "staging_channels": channels, "staging_row_bytes": channels * 2, "mode": "staging"
+                }),
+            };
+            validate(&cfg, "bms_seal", 0, layout, &seal)?;
+            validate_abi("bms_seal", 0, layout, &seal)?;
+            assert!(validate_abi("bms_seal", 0, cuteafd_core::GqaRowServingLayout::Fp8, &seal).is_err());
+
+            let seal_from = ProgramSpec {
+                name: format!("qwen35_bms_seal_from{}", layout.program_suffix()),
+                pointers: ["launch_rows", "kv_cache", "token_starts", "page_ids"].map(str::to_owned).to_vec(),
+                scalar_kinds: b"li".to_vec(),
+                scratch: Default::default(),
+                capacity_rows: 0,
+                geometry: json!({
+                    "kv_heads": 4, "k_dim": 256, "v_dim": 256, "kv_format": fmt, "kv_cache": fmt,
+                    "bms_version": 1, "kv_bms_page_version": 1, "page_rows": 64, "block_rows": 16,
+                    "record_bytes": record_bytes, "header_bytes": header_bytes, "page_stride_bytes": stride,
+                    "staging_channels": channels, "staging_row_bytes": channels * 2, "mode": "launch_rows"
+                }),
+            };
+            validate(&cfg, "bms_seal_from", 0, layout, &seal_from)?;
+            validate_abi("bms_seal_from", 0, layout, &seal_from)?;
+            assert!(validate_abi("bms_seal_from", 0, cuteafd_core::GqaRowServingLayout::Fp8, &seal_from).is_err());
+        }
         Ok(())
     }
 }

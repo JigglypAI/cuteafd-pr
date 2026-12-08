@@ -1,8 +1,8 @@
 //! Dense block math over admitted buffers and the shared Qwen recurrent bank.
 //! No allocation, host copies or private cache lifecycle occurs in a block.
-use super::{programs::DensePrograms, weights::DenseLayer};
+use super::{bms::DenseBms, programs::DensePrograms, weights::DenseLayer};
 use crate::shared::qwen::{GdnBank, LayerStateMap, REPLAY_ROWS};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{programs::{Programs, Scalar}, CuteafdDeviceBuffer};
 use cuteafd_loader::families::{qwen::HybridAttention, qwen3_5::Qwen35Config};
 use std::ffi::c_void;
@@ -74,6 +74,7 @@ pub(crate) struct Blocks<'p, 'a> {
     pub(crate) cfg: &'p Qwen35Config,
     pub(crate) homes: &'p LayerStateMap,
     pub(crate) bank: &'p GdnBank<'a>,
+    pub(crate) bms: Option<(&'p DenseBms<'a>, usize)>,
     pub(crate) stream: *mut c_void,
 }
 
@@ -126,7 +127,7 @@ impl Blocks<'_, '_> {
             }
             HybridAttention::Full => {
                 let kv = kv.ok_or_else(|| anyhow::anyhow!("full GQA lacks admitted records"))?;
-                ensure!(!kv.ptr.is_null() && kv.bytes >= 64 * self.admitted.kv_format.record_bytes(self.cfg.kv_heads, self.cfg.head_dim),
+                ensure!(!kv.ptr.is_null() && kv.bytes >= self.admitted.kv_format.page_bytes(self.cfg.kv_heads, self.cfg.head_dim, 64),
                     "full GQA record pool too small");
                 let tables = if step.table_stride == 0 { 1 } else { step.rows };
                 ensure!(!p.page_table.ptr.is_null() && p.page_table.bytes >= tables * step.table_stride.max(1) * 4,
@@ -168,14 +169,47 @@ impl Blocks<'_, '_> {
                 self.launch("attn_projection", Some(step.capacity), &pointers, &rows)?;
                 // The native projection writes BF16 into the same scratch prefix
                 // read by the writer on this stream before GQA reuses scratch.
-                let pointers = [("proj", p.scratch.ptr), ("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
-                    ("rope_positions", p.rope_positions.ptr), ("kv_slots", p.kv_slots.ptr), ("kv_cache", kv.ptr),
-                    ("query", p.query.ptr), ("gate", p.gate.ptr)];
-                self.launch("attn_post", None, &pointers, &rows)?;
+                let mut post_pointers = vec![
+                    ("proj", p.scratch.ptr),
+                    ("q_norm", layer.ptr("q_norm")?),
+                    ("k_norm", layer.ptr("k_norm")?),
+                    ("rope_positions", p.rope_positions.ptr),
+                    ("kv_slots", p.kv_slots.ptr),
+                    ("kv_cache", kv.ptr),
+                    ("query", p.query.ptr),
+                    ("gate", p.gate.ptr),
+                ];
+                if let Some((bms, rank)) = self.bms {
+                    let rank_storage = bms.rank(rank).context("dense BMS missing rank storage")?;
+                    let layer_staging = rank_storage.layer_staging_ptr(index)?;
+                    let is_prefill = bms.is_prefill();
+                    let launch_stride = if is_prefill { rank_storage.launch_rows_stride } else { 0i64 };
+                    post_pointers.extend([
+                        ("staging", layer_staging),
+                        ("staging_slots", rank_storage.staging_slots.buffer.ptr),
+                        ("launch_rows", rank_storage.launch_rows.buffer.ptr),
+                    ]);
+                    self.launch(
+                        "attn_post",
+                        None,
+                        &post_pointers,
+                        &[rows[0], Scalar::I64(rank_storage.slot_stride), Scalar::I64(launch_stride)],
+                    )?;
+                    if is_prefill {
+                        bms.before_attention(index)?;
+                    }
+                } else {
+                    self.launch("attn_post", None, &post_pointers, &rows)?;
+                }
                 self.launch("full_gqa", Some(step.capacity), &[("query", p.query.ptr), ("kv_cache", kv.ptr),
                     ("positions", p.positions.ptr), ("page_table", p.page_table.ptr),
                     ("out", p.attention.ptr), ("scratch", p.scratch.ptr)],
                     &[rows[0], Scalar::I32(i32::try_from(step.table_stride)?), Scalar::I32(i32::try_from(step.splits)?)])?;
+                if let Some((bms, _)) = self.bms {
+                    if bms.is_prefill() {
+                        bms.after_attention(index)?;
+                    }
+                }
                 let mut pointers = vec![("attn", p.attention.ptr), ("gate", p.gate.ptr)];
                 if self.admitted.format.fp8() {
                     for name in ["w_o_fp8", "w_o_scale"] { pointers.push((name, layer.ptr(name)?)); }

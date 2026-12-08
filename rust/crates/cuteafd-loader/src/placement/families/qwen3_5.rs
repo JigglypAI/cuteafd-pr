@@ -212,6 +212,75 @@ pub fn host_prefix_geometry(cfg: &Qwen35Config, record_bytes: u64, mark_bytes: u
         draft_page_bytes: drafter.map_or(0, DrafterBytes::page_bytes) }
 }
 
+/// [`host_prefix_geometry`] using the physical layout's page stride (including BMS block headers).
+pub fn host_prefix_geometry_for_kv(cfg: &Qwen35Config, kv: cuteafd_core::GqaRowServingLayout,
+    mark_bytes: u64, drafter: Option<&DrafterBytes>) -> cuteafd_core::prefix::HostCacheGeometry {
+    cuteafd_core::prefix::HostCacheGeometry { unit_rows: PAGE_ROWS,
+        page_bytes: cfg.full_kv_page_bytes(kv, PAGE_ROWS as usize) as u64, mark_bytes, draft_bytes: 0,
+        draft_page_bytes: drafter.map_or(0, DrafterBytes::page_bytes) }
+}
+
+/// Every exported BMS program dense Qwen (`qwen35` / `qwen38`) requires for `kv`; empty for non-BMS.
+pub fn bms_programs(prefix: &str, kv: cuteafd_core::GqaRowServingLayout) -> Vec<String> {
+    let Some(bms) = kv.bms_layout() else { return Vec::new(); };
+    let suffix = bms.program_suffix();
+    let [seal, seal_from] = cuteafd_core::bms_seal_names(prefix, suffix);
+    vec![
+        format!("{prefix}_attn_post{suffix}"),
+        format!("{prefix}_full_gqa{suffix}_m64"),
+        format!("{prefix}_full_gqa{suffix}_m4096"),
+        seal,
+        seal_from,
+    ]
+}
+
+/// Fail closed with [`cuteafd_core::BmsKernelsNotExported`] while the manifest lacks any program
+/// of the selected BMS layout (no-op for non-BMS layouts).
+pub fn require_bms_programs(prefix: &str, kv: cuteafd_core::GqaRowServingLayout,
+    exported: impl Fn(&str) -> bool) -> Result<(), cuteafd_core::BmsKernelsNotExported> {
+    let Some(bms) = kv.bms_layout() else { return Ok(()); };
+    let names = bms_programs(prefix, kv);
+    cuteafd_core::require_bms_exported("qwen3_5", "GQA_KV_CACHE", bms.label(), &names, exported)
+}
+
+/// One coordinator rank's Option (a) BMS runtime buffers for dense Qwen (`qwen35` / `qwen38`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DenseBmsRank {
+    pub layout: cuteafd_core::GqaRowServingLayout,
+    pub staging: cuteafd_core::BmsStaging,
+    pub launch_rows: cuteafd_core::BmsLaunchRows,
+    pub seal_list: cuteafd_core::BmsSealList,
+    pub staging_slot_rows: usize,
+}
+
+impl DenseBmsRank {
+    pub fn new(cfg: &Qwen35Config, slots: usize, layout: cuteafd_core::GqaRowServingLayout)
+        -> Result<Option<Self>, cuteafd_core::BmsError> {
+        Self::for_layers(cfg, cfg.full_layer_count(), slots, layout)
+    }
+
+    pub fn for_layers(cfg: &Qwen35Config, full: usize, slots: usize, layout: cuteafd_core::GqaRowServingLayout)
+        -> Result<Option<Self>, cuteafd_core::BmsError> {
+        let Some(bms) = layout.bms_layout() else { return Ok(None); };
+        if full == 0 {
+            return Ok(None);
+        }
+        let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
+        let staging = cuteafd_core::BmsStaging::new(slots, full, channels, VERIFY_ROWS)?;
+        let launch_rows = cuteafd_core::BmsLaunchRows { rows: PREFILL_ROWS, channels };
+        launch_rows.bytes()?;
+        let seal_list = cuteafd_core::BmsSealList::new(slots, PREFILL_ROWS)?;
+        seal_list.bytes()?;
+        Ok(Some(Self { layout, staging, launch_rows, seal_list, staging_slot_rows: PREFILL_ROWS }))
+    }
+
+    pub fn staging_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.staging.bytes() }
+    pub fn launch_rows_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.launch_rows.bytes() }
+    pub fn seal_list_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.seal_list.bytes() }
+    pub const fn staging_slots_bytes(self) -> u64 { (self.staging_slot_rows * 4) as u64 }
+    pub const fn mark_segment(self) -> cuteafd_core::BmsMarkSegment { self.staging.mark_segment() }
+}
+
 pub const PREFILL_ROWS: usize = 4096;
 pub const VERIFY_ROWS: usize = 64;
 pub const HEAD_WORKSPACE: usize = 4 << 20;
@@ -315,12 +384,22 @@ pub struct NativeBuffers {
     pub replay_per_layer: usize,
     pub verify: [usize; 3],
     pub prefix: usize,
+    /// GDN recurrent + conv state bytes per slot (used by `verify[0]` checkpoints).
+    pub gdn_mark_bytes: usize,
+    /// Total prefix mark bytes per slot (`gdn_mark_bytes` plus any 16B-aligned BMS open-page segment).
     pub mark_bytes: usize,
     pub marks: usize,
+    /// Option (a) BMS open-page staging, launch rows, split seal list, and staging slots when active.
+    pub bms: Option<DenseBmsRank>,
 }
 
 impl NativeBuffers {
     pub fn new(cfg: &Qwen35Config, scratch: usize, slots: usize, marks: usize) -> Result<Self> {
+        Self::new_for_kv(cfg, scratch, slots, marks, cuteafd_core::GqaRowServingLayout::Bf16)
+    }
+
+    pub fn new_for_kv(cfg: &Qwen35Config, scratch: usize, slots: usize, marks: usize,
+        kv: cuteafd_core::GqaRowServingLayout) -> Result<Self> {
         ensure!((1..=cuteafd_core::concurrency::state_slots(cuteafd_core::concurrency::MAX_CONCURRENCY) as usize).contains(&slots), "dense state storage must be in 1..=128 slots");
         // Bound all products below before computing the native allocation recipe.
         ensure!(cfg.hidden <= 16_777_216 && cfg.vocab <= 16_777_216
@@ -330,12 +409,21 @@ impl NativeBuffers {
         ensure!(g.key_heads > 0 && g.key_heads <= 1024 && g.value_heads > 0 && g.value_heads <= 1024
             && g.key_dim == 128 && g.value_dim == 128 && g.conv_kernel == 4
             && cfg.max_context <= 16_777_216, "unsupported dense native state geometry");
+        if let Some(bms) = kv.bms_layout() {
+            ensure!(!bms.rotated(), "dense Qwen rotated BMS KV layout {} is not supported yet", bms.label());
+        }
         let state_per_layer = g.state_bytes();
         let replay_row = g.key_heads * g.key_dim * 4 + g.value_heads * g.value_dim * 4
             + g.value_heads * 8 + g.conv_width() * 2;
         let replay_per_layer = (VERIFY_ROWS * replay_row).div_ceil(1024) * 1024;
         let gdn = cfg.attention.iter().filter(|&&kind| kind == HybridAttention::Gdn).count();
-        let mark_bytes = gdn.checked_mul(state_per_layer).ok_or_else(|| anyhow::anyhow!("dense mark overflow"))?;
+        let gdn_mark_bytes = gdn.checked_mul(state_per_layer).ok_or_else(|| anyhow::anyhow!("dense mark overflow"))?;
+        let bms = DenseBmsRank::new(cfg, slots, kv)?;
+        let mark_bytes = match bms {
+            Some(rank) => rank.mark_segment().extend(gdn_mark_bytes)
+                .ok_or_else(|| anyhow::anyhow!("dense BMS mark overflow"))?.1,
+            None => gdn_mark_bytes,
+        };
         let hidden = PREFILL_ROWS * cfg.hidden * 2;
         let query = PREFILL_ROWS * cfg.heads * cfg.head_dim * 2;
         let planes = [hidden, hidden, hidden, query, query, query, scratch,
@@ -344,9 +432,10 @@ impl NativeBuffers {
         let head_rows = VERIFY_ROWS;
         Ok(Self { planes, logits: head_rows * cfg.vocab * 4, head_rows, ids: PREFILL_ROWS * 4,
             head: HEAD_WORKSPACE, commit: 3 * VERIFY_ROWS * 4, state_per_layer, replay_per_layer,
-            verify: [mark_bytes.checked_mul(slots).ok_or_else(|| anyhow::anyhow!("dense verify mark overflow"))?.max(256),
+            verify: [gdn_mark_bytes.checked_mul(slots).ok_or_else(|| anyhow::anyhow!("dense verify mark overflow"))?.max(256),
                 VERIFY_ROWS * cfg.vocab * 4, cfg.attention.len() * VERIFY_ROWS * cfg.hidden * 2],
-            prefix: marks.checked_mul(mark_bytes).ok_or_else(|| anyhow::anyhow!("dense prefix overflow"))?, mark_bytes, marks })
+            prefix: marks.checked_mul(mark_bytes).ok_or_else(|| anyhow::anyhow!("dense prefix overflow"))?,
+            gdn_mark_bytes, mark_bytes, marks, bms })
     }
 }
 
@@ -483,6 +572,10 @@ pub fn norm_dtype(spec: &NativeProgram) -> Result<DType> {
 
 /// The complete set used by offline admission, daemon admission and packed rows.
 pub fn native_program_inventory(fp8: bool) -> Vec<(&'static str, usize)> {
+    native_program_inventory_for_kv(fp8, cuteafd_core::GqaRowServingLayout::Bf16)
+}
+
+pub fn native_program_inventory_for_kv(fp8: bool, kv: cuteafd_core::GqaRowServingLayout) -> Vec<(&'static str, usize)> {
     let mut ops = vec![("norm", 0), ("add", 0), ("gdn_commit", 0), ("attn_post", 4096)];
     for rows in [64, 4096] {
         ops.extend([("gdn", rows), ("full_gqa", rows), ("attn_o", rows), ("ffn", rows)]);
@@ -490,15 +583,19 @@ pub fn native_program_inventory(fp8: bool) -> Vec<(&'static str, usize)> {
             ops.push(("attn_projection", rows));
         }
     }
+    if kv.bms_layout().is_some() {
+        ops.push(("bms_seal", 0));
+        ops.push(("bms_seal_from", 0));
+    }
     ops
 }
 
 pub fn native_program_name(prefix: &str, op: &str, rows: usize,
     kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> String {
-    let suffix = if matches!(op, "attn_post" | "full_gqa") { kv.program_suffix() } else { "" };
+    let suffix = if matches!(op, "attn_post" | "full_gqa" | "bms_seal" | "bms_seal_from") { kv.program_suffix() } else { "" };
     // The BF16 projection is row-dynamic, and both step workspaces already
     // charge the maximum scratch. The writer is independent of the projection.
-    let rows = if op == "attn_projection" && !fp8 { 4096 } else if op == "attn_post" { 0 } else { rows };
+    let rows = if op == "attn_projection" && !fp8 { 4096 } else if matches!(op, "attn_post" | "bms_seal" | "bms_seal_from") { 0 } else { rows };
     let weights = if fp8 && matches!(op, "gdn" | "attn_projection" | "attn_o" | "ffn") { "_fp8" } else { "" };
     if rows == 0 { format!("{prefix}_{op}{weights}{suffix}") }
     else { format!("{prefix}_{op}{weights}{suffix}_m{rows}") }
@@ -506,7 +603,7 @@ pub fn native_program_name(prefix: &str, op: &str, rows: usize,
 
 /// Physical export names for the selected checkpoint and record layout.
 pub fn native_program_names(prefix: &str, kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Vec<String> {
-    native_program_inventory(fp8).into_iter()
+    native_program_inventory_for_kv(fp8, kv).into_iter()
         .map(|(op, rows)| native_program_name(prefix, op, rows, kv, fp8)).collect()
 }
 
@@ -565,6 +662,21 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
             integer(spec, "record_bytes", format.record_bytes(cfg.kv_heads, cfg.head_dim))?;
             ensure!(spec.geometry["kv_format"] == format.to_string(), "{}: dense KV format mismatch", spec.name);
             ensure!(spec.geometry["indexed"] == false, "{}: dense attention must not use QSA", spec.name);
+            if let Some(bms) = format.bms_layout() {
+                let page = cuteafd_core::BmsPageLayout::gqa_rows(
+                    bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, cuteafd_core::KV_BMS_SEAL_ROWS);
+                integer(spec, "bms_version", cuteafd_core::KV_BMS_PAGE_VERSION as usize)?;
+                integer(spec, "header_bytes", page.header)?;
+                integer(spec, "page_stride_bytes", page.stride())?;
+                integer(spec, "page_rows", cuteafd_core::KV_BMS_SEAL_ROWS)?;
+                if op == "attn_post" {
+                    let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
+                    ensure!(spec.geometry["kv_cache"] == bms.label(), "{}: dense BMS kv_cache mismatch", spec.name);
+                    integer(spec, "kv_bms_page_version", cuteafd_core::KV_BMS_PAGE_VERSION as usize)?;
+                    integer(spec, "staging_channels", channels)?;
+                    integer(spec, "staging_row_bytes", channels * 2)?;
+                }
+            }
             if op == "attn_post" {
                 integer(spec, "in_width", 2 * (cfg.heads + cfg.kv_heads) * cfg.head_dim)?;
                 integer(spec, "rope_dim", cfg.rope_dim)?;
@@ -575,6 +687,27 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
                 ensure!(spec.geometry["causal"] == true && spec.geometry["empty_rows_zero"] == true,
                     "{}: dense attention requires causal traversal and zero inactive rows", spec.name);
             }
+        }
+        "bms_seal" | "bms_seal_from" => {
+            let bms = format.bms_layout().ok_or_else(|| anyhow::anyhow!("{}: BMS seal requires BMS layout", spec.name))?;
+            let page = cuteafd_core::BmsPageLayout::gqa_rows(
+                bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, cuteafd_core::KV_BMS_SEAL_ROWS);
+            let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
+            let mode = if op == "bms_seal" { "staging" } else { "launch_rows" };
+            integer(spec, "kv_heads", cfg.kv_heads)?;
+            integer(spec, "k_dim", cfg.head_dim)?;
+            integer(spec, "v_dim", cfg.head_dim)?;
+            ensure!(spec.geometry["kv_format"] == bms.label() && spec.geometry["kv_cache"] == bms.label()
+                && spec.geometry["mode"] == mode, "{}: dense BMS seal format or mode mismatch", spec.name);
+            integer(spec, "bms_version", cuteafd_core::KV_BMS_PAGE_VERSION as usize)?;
+            integer(spec, "kv_bms_page_version", cuteafd_core::KV_BMS_PAGE_VERSION as usize)?;
+            integer(spec, "page_rows", cuteafd_core::KV_BMS_SEAL_ROWS)?;
+            integer(spec, "block_rows", cuteafd_core::KV_BMS_BLOCK_ROWS)?;
+            integer(spec, "record_bytes", page.record)?;
+            integer(spec, "header_bytes", page.header)?;
+            integer(spec, "page_stride_bytes", page.stride())?;
+            integer(spec, "staging_channels", channels)?;
+            integer(spec, "staging_row_bytes", channels * 2)?;
         }
         "attn_o" => {
             integer(spec, "width", cfg.heads * cfg.head_dim)?;
@@ -587,7 +720,9 @@ pub fn validate(cfg: &Qwen35Config, op: &str, rows: usize, format: cuteafd_core:
     Ok(())
 }
 
-pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram) -> Result<()> {
+pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram, kv: cuteafd_core::GqaRowServingLayout) -> Result<()> {
+    let is_bms = kv.bms_layout().is_some();
+    let is_bms_post = op == "attn_post" && is_bms;
     let mut pointers: Vec<&str> = match op {
         "norm" => vec!["x", "weight", "out"],
         "add" => vec!["a", "b", "out"],
@@ -595,12 +730,16 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram) -> Result<()> {
         "gdn" => vec!["x", "w_in", "conv_w", "a_log", "dt_bias", "norm_w", "w_out",
             "conv_state", "state", "slots", "seq_first", "out"],
         "attn_projection" => vec!["x", "w_in", "scratch"],
+        "attn_post" if is_bms_post => vec!["proj", "q_norm", "k_norm", "rope_positions", "kv_slots",
+            "kv_cache", "query", "gate", "staging", "staging_slots", "launch_rows"],
         "attn_post" => vec!["proj", "q_norm", "k_norm", "rope_positions", "kv_slots",
             "kv_cache", "query", "gate"],
         "full_gqa" => vec!["query", "kv_cache", "positions", "page_table", "out", "scratch"],
+        "bms_seal" if is_bms => cuteafd_core::KV_BMS_SEAL_POINTERS.to_vec(),
+        "bms_seal_from" if is_bms => cuteafd_core::KV_BMS_SEAL_FROM_POINTERS.to_vec(),
         "attn_o" => vec!["attn", "gate", "w_o", "out", "scratch"],
         "ffn" => vec!["x", "w_gate_up", "w_down", "out", "scratch"],
-        _ => anyhow::bail!("unknown dense Qwen ABI {op}"),
+        _ => anyhow::bail!("unknown dense Qwen ABI {op} for KV layout {kv}"),
     };
     let fp8 = spec.geometry["fp8_weights"] == "only";
     if fp8 {
@@ -618,13 +757,16 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram) -> Result<()> {
         pointers.push("scratch");
     }
     ensure!(spec.pointers == pointers, "{}: native pointer order differs from dense {op} ABI", spec.name);
-    let scalars = match op {
-        "gdn_commit" | "full_gqa" => 3,
-        "gdn" if rows == VERIFY_ROWS => 2,
-        "attn_o" if fp8 && rows > VERIFY_ROWS => 2,
-        _ => 1,
+    let expected_scalars: Vec<u8> = match op {
+        "attn_post" if is_bms_post => b"ill".to_vec(),
+        "bms_seal" => cuteafd_core::bms_seal_scalar_kinds(false),
+        "bms_seal_from" => cuteafd_core::bms_seal_scalar_kinds(true),
+        "gdn_commit" | "full_gqa" => b"iii".to_vec(),
+        "gdn" if rows == VERIFY_ROWS => b"ii".to_vec(),
+        "attn_o" if fp8 && rows > VERIFY_ROWS => b"ii".to_vec(),
+        _ => b"i".to_vec(),
     };
-    ensure!(spec.scalar_kinds == vec![b'i'; scalars], "{}: dense scalar ABI differs", spec.name);
+    ensure!(spec.scalar_kinds == expected_scalars, "{}: dense scalar ABI differs", spec.name);
     if pointers.contains(&"scratch") {
         ensure!(spec.scratch.get("scratch").is_some_and(|&n| n > 0 && n % 1024 == 0),
             "{}: missing or unaligned scratch admission", spec.name);
@@ -639,16 +781,17 @@ pub fn validate_abi(op: &str, rows: usize, spec: &NativeProgram) -> Result<()> {
 pub fn validate_program_inventory(cfg: &Qwen35Config, entries: &[serde_json::Value], prefix: &str,
     kv: cuteafd_core::GqaRowServingLayout, fp8: bool) -> Result<(u64, DType)> {
     use anyhow::Context;
+    require_bms_programs(prefix, kv, |name| entries.iter().any(|entry| entry["name"] == name))?;
     let mut scratch = 0u64;
     let mut norm = None;
-    for (op, rows) in native_program_inventory(fp8) {
+    for (op, rows) in native_program_inventory_for_kv(fp8, kv) {
         let name = native_program_name(prefix, op, rows, kv, fp8);
         let entry = entries.iter().find(|entry| entry["name"] == name)
             .with_context(|| format!("missing native dense program {name}"))?;
         let spec = NativeProgram::from_manifest(entry)?;
         validate_projection_format(op, fp8, &spec)?;
         validate(cfg, op, rows, kv, &spec)?;
-        validate_abi(op, rows, &spec)?;
+        validate_abi(op, rows, &spec, kv)?;
         if op == "full_gqa" {
             validate_full_gqa_splits_and_scratch(cfg, rows, &spec)?;
         }

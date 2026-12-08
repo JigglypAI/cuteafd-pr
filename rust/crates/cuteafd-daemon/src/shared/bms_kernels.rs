@@ -179,20 +179,34 @@ pub(crate) struct SealPrograms<'a> {
     pub from_rows: BoundProgram<'a>,
 }
 
+/// Verify one exported seal program's `ProgramSpec` against the shared GQA seal ABI and `owner`
+/// (scalars, pointers, and all 15 `_bms_geometry_dict` keys). Called by [`bind_seals`] before
+/// loading modules on the device.
+pub(crate) fn validate_seal_spec(
+    name: &str,
+    from: bool,
+    owner: SealOwner,
+    spec: &cuteafd_ffi::programs::ProgramSpec,
+) -> Result<()> {
+    let geometry = owner.geometry();
+    let (pointers, scalars, mode) = cuteafd_core::bms_seal_abi(from);
+    ensure!(spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied()),
+        "{name}: BMS seal pointers {:?} differ from {pointers:?}", spec.pointers);
+    ensure!(spec.scalar_kinds == cuteafd_core::bms_seal_scalar_kinds(from),
+        "{name}: BMS seal scalars {:?} differ from {scalars:?}", String::from_utf8_lossy(&spec.scalar_kinds));
+    ensure!(geometry.matches(&spec.geometry, mode),
+        "{name}: BMS seal geometry differs from {geometry:?}");
+    Ok(())
+}
+
 /// Bind both seal programs of `prefix` and `suffix` on `device` (its modules load in that
 /// device's context) after checking their operands, scalars and geometry against the shared
 /// seal ABI and `owner`: the one binding every GQA family's seals take.
 pub(crate) fn bind_seals<'a>(device: Device<'a>, programs: &Programs<'a>, prefix: &str, suffix: &str,
     owner: SealOwner) -> Result<SealPrograms<'a>> {
-    let geometry = owner.geometry();
     let [staging, from_rows] = seal_names(prefix, suffix);
     for (name, from) in [(&staging, false), (&from_rows, true)] {
-        let spec = programs.spec(name)?;
-        ensure!(spec.scalar_kinds == cuteafd_core::bms_seal_scalar_kinds(from),
-            "{name}: BMS seal scalars {:?} differ from {:?}", String::from_utf8_lossy(&spec.scalar_kinds),
-            cuteafd_core::bms_seal_abi(from).1);
-        ensure!(geometry.matches(&spec.geometry, cuteafd_core::bms_seal_abi(from).2),
-            "{name}: BMS seal geometry differs from {geometry:?}");
+        validate_seal_spec(name, from, owner, programs.spec(name)?)?;
     }
     device.run(|| Ok(SealPrograms { owner, staging: programs.bound(&staging, SEAL_POINTERS)?,
         from_rows: programs.bound(&from_rows, SEAL_FROM_POINTERS)? }))
@@ -215,8 +229,8 @@ pub(crate) trait SplitPageSync {
 /// launch bounds them with, count the rank's own 64-row pages.
 pub(crate) enum SealPages<'a> {
     /// The rank holds every pool page whole, `pool_rows` rows each (`pool_rows / 64` consecutive
-    /// 64-row pages): every GQA family (64-row pool pages) and every MLA launch that keeps a
-    /// layer's pages on one rank.
+    /// 64-row pages): every GQA family (64-row or 256-row pool pages) and every MLA launch that
+    /// keeps a layer's pages on one rank.
     Whole { pool_rows: usize },
     /// ContextSplit parity shards (Kimi K3 and K3.1): of `ranks`, this `rank` holds the pool
     /// pages `unit % ranks == rank`, packed at its own page `unit / ranks`. A page's parity owner
@@ -253,7 +267,12 @@ impl SealPages<'_> {
         ensure!(row % KV_BMS_SEAL_ROWS == 0 && row < pool_rows,
             "BMS seal programs take 64-row pages of {pool_rows}-row pool pages, not a page at row {row}");
         match local {
-            Some(unit) => Ok(Some(i32::try_from(unit * (pool_rows / KV_BMS_SEAL_ROWS) + row / KV_BMS_SEAL_ROWS)?)),
+            Some(unit) => {
+                let page = unit.checked_mul(pool_rows / KV_BMS_SEAL_ROWS)
+                    .and_then(|base| base.checked_add(row / KV_BMS_SEAL_ROWS))
+                    .context("BMS seal page id overflow")?;
+                Ok(Some(i32::try_from(page)?))
+            }
             None => Ok(None),
         }
     }
@@ -286,16 +305,43 @@ pub(crate) struct SealLists {
 /// [`SealLists`] of `seals` on a rank holding `pages`: each seal of a page the rank holds, by
 /// its source ([`FROM_STAGING`] or its first launch row).
 pub(crate) fn encode(seals: &[BmsSeal], entries: usize, pages: &SealPages<'_>) -> Result<SealLists> {
+    encode_checked(seals, entries, pages, None, None)
+}
+
+/// [`encode`] with optional host-side bounds checks against the pool's 64-row page count
+/// (`max_pages`) and the packed `launch_rows` buffer capacity (`max_launch_rows`).
+pub(crate) fn encode_checked(
+    seals: &[BmsSeal],
+    entries: usize,
+    pages: &SealPages<'_>,
+    max_pages: Option<i64>,
+    max_launch_rows: Option<usize>,
+) -> Result<SealLists> {
+    pages.check()?;
     let mut arrays = vec![vec![0i32; entries]; 4];
     let (mut staged, mut launched) = (Vec::new(), 0);
     for seal in seals {
         let Some(page) = pages.page(seal)? else { continue };
         ensure!(staged.len() + launched < entries, "{} BMS seals exceed the {entries}-entry seal list", seals.len());
+        if let Some(num_pages) = max_pages {
+            ensure!(
+                i64::from(page) < num_pages,
+                "BMS seal page {page} is past the pool's {num_pages} pages"
+            );
+        }
         if seal.start == FROM_STAGING {
+            ensure!(seal.slot >= 0, "BMS staging seal has negative slot {}", seal.slot);
             (arrays[0][staged.len()], arrays[1][staged.len()]) = (seal.slot, page);
             staged.push(page);
         } else {
             ensure!(seal.start >= 0, "BMS seal launch row {}", seal.start);
+            if let Some(capacity) = max_launch_rows {
+                let start = usize::try_from(seal.start)?;
+                ensure!(
+                    start.checked_add(KV_BMS_SEAL_ROWS).is_some_and(|end| end <= capacity),
+                    "BMS launch-row seal start {start} + {KV_BMS_SEAL_ROWS} exceeds launch_rows capacity {capacity}"
+                );
+            }
             (arrays[2][launched], arrays[3][launched]) = (seal.start, page);
             launched += 1;
         }
@@ -338,6 +384,8 @@ pub(crate) struct RankSealer<'a> {
     list: Buffer,
     /// BF16 elements between request slots of one layer's staging.
     staging_slot_stride: i64,
+    /// Optional row capacity of the packed `launch_rows` scratch for host-side bounds checks.
+    launch_rows: Option<usize>,
     /// Per layer (the family's layer order), its planes: none for a layer without BMS pages.
     layers: Vec<Vec<SealPlane>>,
     pages: SealPages<'a>,
@@ -406,7 +454,28 @@ impl<'a> RankSealer<'a> {
         // SAFETY: `list` and `stream` belong to `device` and live as long as this sealer (the
         // caller's contract).
         device.run(|| unsafe { device.library.reserve_h2d_ordered(list, stream) })?;
-        Ok(Self { device, stream, staging, from_rows, list, staging_slot_stride, layers, pages })
+        Ok(Self { device, stream, staging, from_rows, list, staging_slot_stride, launch_rows: None, layers, pages })
+    }
+
+    /// Configure the rows per pool allocation unit (a positive multiple of 64, e.g. 256 for
+    /// Qwen4's 4-page units). Defaults to 64.
+    pub(crate) fn with_pool_rows(mut self, pool_rows: usize) -> Result<Self> {
+        match &mut self.pages {
+            SealPages::Whole { pool_rows: current } | SealPages::Parity { pool_rows: current, .. } => {
+                *current = pool_rows;
+            }
+        }
+        self.pages.check()?;
+        Ok(self)
+    }
+
+    /// Configure the packed `launch_rows` row capacity so host-side sealing checks
+    /// `token_start + 64 <= launch_rows` before launching on the GPU.
+    pub(crate) fn with_launch_rows(mut self, launch_rows: usize) -> Result<Self> {
+        ensure!(launch_rows >= KV_BMS_SEAL_ROWS,
+            "BMS rank sealer launch_rows {launch_rows} must hold at least {KV_BMS_SEAL_ROWS} rows");
+        self.launch_rows = Some(launch_rows);
+        Ok(self)
     }
 
     /// Entries of each of the list's four arrays.
@@ -437,20 +506,21 @@ impl BmsPageSealer for ProgramSealer<'_> {
     fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
         ensure!(KV_BMS_SEAL_ROWS == 64, "BMS seal programs seal 64-row pages");
         // Every rank's lists and refusals first: nothing is enqueued for a launch any rank refuses.
-        let lists = self.ranks.iter().map(|rank| {
-            let lists = encode(seals, rank.entries(), &rank.pages)?;
-            let resumed = rank.pages.resumed(site, &lists.staged)?;
-            Ok((lists, resumed))
-        }).collect::<Result<Vec<_>>>()?;
-        for (index, (rank, (lists, resumed))) in self.ranks.iter().zip(lists).enumerate() {
-            let (staged, launched) = (lists.staged.len(), lists.launched);
-            // A rank holding none of these pages (its peers' parity pages) launches nothing.
-            if staged + launched == 0 { continue; }
+        let planned = self.ranks.iter().map(|rank| {
             let layers = match site {
                 SealSite::Commit => &rank.layers[..],
                 SealSite::PrefillBefore { layer } | SealSite::PrefillAfter { layer } =>
                     std::slice::from_ref(rank.layers.get(layer).context("BMS seal of a layer past the family's BMS layers")?),
             };
+            let max_pages = layers.iter().flatten().map(|plane| plane.pages).min();
+            let lists = encode_checked(seals, rank.entries(), &rank.pages, max_pages, rank.launch_rows)?;
+            let resumed = rank.pages.resumed(site, &lists.staged)?;
+            Ok((layers, lists, resumed))
+        }).collect::<Result<Vec<_>>>()?;
+        for (index, (rank, (layers, lists, resumed))) in self.ranks.iter().zip(planned).enumerate() {
+            let (staged, launched) = (lists.staged.len(), lists.launched);
+            // A rank holding none of these pages (its peers' parity pages) launches nothing.
+            if staged + launched == 0 || layers.iter().all(Vec::is_empty) { continue; }
             rank.device.run(|| {
                 let mut uploaded = self.uploaded.borrow_mut();
                 if uploaded[index].as_deref() != Some(&lists.bytes[..]) {
@@ -707,6 +777,31 @@ mod tests {
 
     fn words(bytes: &[u8]) -> Vec<i32> { bytes.chunks(4).map(|word| i32::from_le_bytes(word.try_into().unwrap())).collect() }
 
+    #[test]
+    fn encode_checked_maps_multi_page_units_and_bounds_pages_and_launch_rows() {
+        // 256-row allocation units (Qwen4): unit 7 holds 64-row pages 28..32.
+        let seals = [
+            BmsSeal { slot: 2, unit: 7, row: 0, start: FROM_STAGING },
+            BmsSeal { slot: 0, unit: 7, row: 64, start: 0 },
+            BmsSeal { slot: 0, unit: 7, row: 128, start: 64 },
+            BmsSeal { slot: 5, unit: 7, row: 192, start: FROM_STAGING },
+        ];
+        let qwen = SealPages::Whole { pool_rows: 256 };
+        let lists = encode_checked(&seals, 4, &qwen, Some(32), Some(128)).unwrap();
+        // source_slots | page_ids (staging) | token_starts | page_ids (launch rows)
+        assert_eq!(words(&lists.bytes), [2, 5, 0, 0, 28, 31, 0, 0, 0, 64, 0, 0, 29, 30, 0, 0]);
+        assert_eq!((&lists.staged[..], lists.launched), (&[28, 31][..], 2));
+        // Out-of-bounds pool page fails closed.
+        assert!(encode_checked(&seals, 4, &qwen, Some(31), Some(128)).is_err(), "page 31 >= num_pages 31");
+        // Out-of-bounds launch_rows window (start 64 + 64 > 120) fails closed.
+        assert!(encode_checked(&seals, 4, &qwen, Some(32), Some(120)).is_err(), "launch row past capacity");
+        // Invalid subpage row, pool_rows, or negative staging slot fails closed.
+        assert!(encode_checked(&[BmsSeal { slot: 0, unit: 0, row: 32, start: FROM_STAGING }], 4, &qwen, None, None).is_err());
+        assert!(encode_checked(&[BmsSeal { slot: 0, unit: 0, row: 256, start: FROM_STAGING }], 4, &qwen, None, None).is_err());
+        assert!(encode_checked(&[BmsSeal { slot: 0, unit: 0, row: 0, start: FROM_STAGING }], 4, &SealPages::Whole { pool_rows: 48 }, None, None).is_err());
+        assert!(encode_checked(&[BmsSeal { slot: -1, unit: 0, row: 0, start: FROM_STAGING }], 4, &qwen, None, None).is_err());
+    }
+
     /// Every MLA family's Option (a) exports bind through the one shared ABI: each of the 60
     /// landed manifests is exactly the program its family's [`MlaSealOwner`] names, with the
     /// shared operands, the `lli` / `li` scalars and the owner's geometry, and refuses every
@@ -904,6 +999,54 @@ mod tests {
                     let mut wrong = entry.clone();
                     wrong["pointers"].as_array_mut().unwrap().swap(2, 3);
                     assert!(!cuteafd_core::bms_seal_entry_matches(from, &wrong), "{name}: pointer order");
+                    bound += 1;
+                }
+            }
+        }
+        assert_eq!(bound, programs.len());
+    }
+
+    /// Every Qwen4 / Qwen4-MoE / Dense Qwen (3.5 & 3.8) seal export from SparkInfer `dd15198a4f`
+    /// (`gqa_bms_seal.py`) passes `bind_seals`'s `validate_seal_spec` gate via `SealOwner::Rows`,
+    /// checking pointers, scalars, and all 15 `_bms_geometry_dict` keys fail-closed.
+    #[test]
+    fn qwen_seal_manifests_match_the_shared_abi_and_owner_geometry() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/gqa_bms_seal_programs_qwen_dd15198a.json")).unwrap();
+        let programs = manifest["programs"].as_array().unwrap();
+        assert_eq!(programs.len(), 16, "4 Qwen prefixes x 2 unrotated BMS layouts x 2 seal exports");
+        let mut bound = 0;
+        for (prefix, kv_heads) in [("qwen4", 2usize), ("qwen4moe", 2), ("qwen35", 4), ("qwen38", 4)] {
+            for layout in [GqaBmsKvLayout::I4m, GqaBmsKvLayout::I8I4m] {
+                let owner = SealOwner::Rows { layout, kv_heads, k_dim: 256, v_dim: 256 };
+                let names = seal_names(prefix, layout.program_suffix());
+                for (from, name) in [(false, &names[0]), (true, &names[1])] {
+                    let entry = programs.iter().find(|entry| entry["name"] == name.as_str())
+                        .unwrap_or_else(|| panic!("{name} not exported"));
+                    let g = &entry["geometry"];
+                    assert_eq!(g.as_object().unwrap().len(), 15, "{name}: expected all 15 _bms_geometry_dict keys");
+                    assert!(cuteafd_core::bms_seal_entry_matches(from, entry), "{name}");
+                    assert!(!cuteafd_core::bms_seal_entry_matches(!from, entry), "{name}: opposite mode");
+                    let spec = cuteafd_ffi::programs::ProgramSpec {
+                        name: name.clone(),
+                        pointers: entry["pointers"].as_array().unwrap().iter()
+                            .map(|p| p["name"].as_str().unwrap().to_owned()).collect(),
+                        scalar_kinds: entry["scalars"].as_array().unwrap().iter()
+                            .map(|s| if s["type"] == "int64" { b'l' } else { b'i' }).collect(),
+                        scratch: Default::default(),
+                        capacity_rows: if from { 4096 } else { 64 },
+                        geometry: g.clone(),
+                    };
+                    validate_seal_spec(name, from, owner, &spec)
+                        .unwrap_or_else(|e| panic!("{name}: validate_seal_spec failed: {e:#}"));
+                    assert!(validate_seal_spec(name, !from, owner, &spec).is_err(), "{name}: wrong seal kind");
+                    assert_eq!(entry["pointers"][1]["shape"], format!("[pages,{}]", owner.geometry().page.stride()), "{name}");
+                    // Mutating any single one of the 15 geometry keys must fail validate_seal_spec.
+                    for key in g.as_object().unwrap().keys() {
+                        let mut bad = spec.clone();
+                        bad.geometry[key] = if g[key].is_string() { serde_json::json!("bogus") } else { serde_json::json!(999_999) };
+                        assert!(validate_seal_spec(name, from, owner, &bad).is_err(), "{name}: unguarded key {key}");
+                    }
                     bound += 1;
                 }
             }

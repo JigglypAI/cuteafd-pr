@@ -12,6 +12,20 @@ use std::{
 
 pub(crate) const CORE_RECEIPT_SCHEMA_V2: &str = "qwen4moe.union-core-receipt.v2";
 pub(crate) const EXPECTED_CORE_PROGRAMS: usize = 46;
+pub(crate) const EXPECTED_BMS_CORE_PROGRAMS: usize = 10;
+
+pub(crate) const EXPECTED_BMS_CORE_NAMES: [&str; EXPECTED_BMS_CORE_PROGRAMS] = [
+    "qwen4moe_attn_post_kv_i4m",
+    "qwen4moe_attn_post_kv_i8_i4m",
+    "qwen4moe_bms_seal_from_kv_i4m",
+    "qwen4moe_bms_seal_from_kv_i8_i4m",
+    "qwen4moe_bms_seal_kv_i4m",
+    "qwen4moe_bms_seal_kv_i8_i4m",
+    "qwen4moe_sparse_gqa_kv_i4m_m4096",
+    "qwen4moe_sparse_gqa_kv_i4m_m64",
+    "qwen4moe_sparse_gqa_kv_i8_i4m_m4096",
+    "qwen4moe_sparse_gqa_kv_i8_i4m_m64",
+];
 
 pub(crate) const EXPECTED_CORE_NAMES: [&str; EXPECTED_CORE_PROGRAMS] = [
     "qwen4moe_add",
@@ -72,8 +86,22 @@ impl CorePrograms {
         self.programs.keys().map(String::as_str)
     }
 
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.programs.contains_key(name)
+    }
+
     pub fn receipt_sha256(&self) -> &str {
         &self.receipt_sha256
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_bms_exports(&self) -> Self {
+        let mut programs = self.programs.clone();
+        for name in EXPECTED_BMS_CORE_NAMES {
+            let cap = if name.ends_with("_m64") || name.contains("_bms_seal_kv_") { 64 } else { 4096 };
+            programs.entry(name.to_owned()).or_insert((cap, 0));
+        }
+        Self { programs, receipt_sha256: self.receipt_sha256.clone() }
     }
 
     /// Open coordinator BF16 core programs from a production union-role `ProgramKit` sidecar
@@ -85,9 +113,13 @@ impl CorePrograms {
         kit: &Value,
     ) -> Result<Self> {
         let core_meta = kit["core"].as_object().context("coordinator kit missing core receipt metadata")?;
+        let with_bms_count = (EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS) as u64;
+        let expected_count = match core_meta.get("program_count").and_then(Value::as_u64) {
+            Some(count) if count == EXPECTED_CORE_PROGRAMS as u64 || count == with_bms_count => count as usize,
+            _ => anyhow::bail!("invalid coordinator core receipt metadata in kit.json"),
+        };
         ensure!(
-            core_meta.get("receipt").and_then(Value::as_str) == Some("core/core-receipt.json")
-                && core_meta.get("program_count").and_then(Value::as_u64) == Some(EXPECTED_CORE_PROGRAMS as u64),
+            core_meta.get("receipt").and_then(Value::as_str) == Some("core/core-receipt.json"),
             "invalid coordinator core receipt metadata in kit.json"
         );
         let core_bytes =
@@ -104,7 +136,7 @@ impl CorePrograms {
                 && doc["sm"] == 120
                 && doc["manifest_sha256"] == manifest_sha256
                 && doc["library_sha256"] == kit["library_sha256"]
-                && doc["expected_core_programs"] == EXPECTED_CORE_PROGRAMS,
+                && doc["expected_core_programs"] == expected_count,
             "unqualified union core receipt metadata"
         );
         if let Some(rev) = kit.get("sparkinfer_revision") {
@@ -126,18 +158,24 @@ impl CorePrograms {
             }
         }
         ensure!(
-            core_in_manifest.len() == EXPECTED_CORE_PROGRAMS,
-            "sibling PROGRAMS.json carries {} core qwen4moe templates, expected {EXPECTED_CORE_PROGRAMS}",
+            core_in_manifest.len() == expected_count,
+            "sibling PROGRAMS.json carries {} core qwen4moe templates, expected {expected_count}",
             core_in_manifest.len()
         );
 
-        let expected_names: BTreeSet<&str> = EXPECTED_CORE_NAMES.into_iter().collect();
+        let mut expected_names: BTreeSet<&str> = EXPECTED_CORE_NAMES.into_iter().collect();
+        if expected_count == EXPECTED_CORE_PROGRAMS + EXPECTED_BMS_CORE_PROGRAMS {
+            expected_names.extend(EXPECTED_BMS_CORE_NAMES);
+        }
         let rows = doc["programs"].as_array().context("core receipt programs array")?;
-        ensure!(rows.len() == EXPECTED_CORE_PROGRAMS, "incomplete union core receipt");
+        ensure!(rows.len() == expected_count, "incomplete union core receipt");
         let mut programs = BTreeMap::new();
         for row in rows {
             let name = row["name"].as_str().context("core receipt program name")?;
             ensure!(expected_names.contains(name), "{name}: unexpected Qwen4 MoE core program");
+            if let Some(entry) = core_in_manifest.get(name) {
+                cuteafd_ffi::qwen4::validate_record_entry(name, entry)?;
+            }
             let expected_op = name.strip_prefix("qwen4moe_").context("core program prefix")?;
             let manifest_entry = core_in_manifest
                 .get(name)
@@ -166,7 +204,7 @@ impl CorePrograms {
             );
             ensure!(programs.insert(name.to_owned(), (cap, scratch)).is_none(), "{name}: duplicate core receipt entry");
         }
-        ensure!(programs.len() == EXPECTED_CORE_PROGRAMS, "incomplete union core inventory");
+        ensure!(programs.len() == expected_count, "incomplete union core inventory");
         Ok(Self { programs, receipt_sha256: receipt_sha })
     }
 

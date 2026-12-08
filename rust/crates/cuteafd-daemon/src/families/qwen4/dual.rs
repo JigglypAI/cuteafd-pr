@@ -13,6 +13,11 @@ impl Opened {
         let layers = args.layers.unwrap_or(self.cfg.layers).min(self.cfg.layers);
         let mtp = args.mtp > 0 && layers == self.cfg.layers;
         let decode_rows = args.resolved_decode_rows(args.slots as u64)?;
+        if args.kv_format.bms_layout().is_some() {
+            ensure!(!mtp, "Qwen4 BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
+            ensure!(decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+                "{}", cuteafd_core::BmsError::DecodeRows(decode_rows));
+        }
         cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
         cuteafd_bench::context::set_resolved("mtp", &if mtp { args.mtp.min(engine::DECODE_ROWS - 1) } else { 0 }.to_string());
         let devices = [args.device, peer].map(|id| Device { library: &self.library, id });
@@ -191,10 +196,10 @@ impl Opened {
         let pool = usize::try_from(placement.pool_tokens)?;
         let context = crate::shared::context::pool_context("qwen4", context, pool)?;
         let engine_ranks = [(devices[0], &programs[0], std::rc::Rc::clone(&streams[0])), (devices[1], &programs[1], std::rc::Rc::clone(&streams[1]))];
+        let prefill_shape = args.prefill_shape()?;
         let mut engine = engine::Qwen4Engine::new_placed_with_decode_rows(&self.library, self.cfg.clone(), model, ple, &owners,
-            &engine_ranks, context, args.prefill_rows, pool.div_ceil(engine::PAGE_ROWS), args.slots, decode_rows, args.kv_format, embedding)?;
+            &engine_ranks, context, args.prefill_rows, prefill_shape, pool.div_ceil(engine::PAGE_ROWS), args.slots, decode_rows, args.kv_format, embedding)?;
         engine.use_graphs = args.decode_graphs;
-        engine.prefill_shape = args.prefill_shape()?;
         engine.attention_plan = plan;
         engine.spark_bf16 = self.spark_bf16();
         engine.w8a8_prefill = args.fp8_prefill_w8a8;

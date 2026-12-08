@@ -16,16 +16,119 @@ pub fn kv_record_program(name: &str) -> Option<cuteafd_core::GqaRowServingLayout
     kv_record_operation(name.strip_prefix("qwen4_")?)
 }
 
-/// Record writer/reader ABI for a previously family-qualified operation.
+/// Record writer/reader/sealer ABI for a previously family-qualified operation.
 pub fn kv_record_operation(op: &str) -> Option<cuteafd_core::GqaRowServingLayout> {
     use cuteafd_core::{GqaRowServingLayout, PhysicalKvLayout};
-    GqaRowServingLayout::ALL.iter().copied().find(|layout| {
+    if let Some(layout) = GqaRowServingLayout::ALL.iter().copied().find(|layout| {
         let suffix = layout.program_suffix();
         op.strip_prefix("attn_post") == Some(suffix)
             || op.strip_prefix("sparse_gqa")
                 .and_then(|rest| rest.strip_prefix(suffix))
                 .is_some_and(|rows| matches!(rows, "_m64" | "_m128" | "_m4096"))
+    }) {
+        return Some(layout);
+    }
+    [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m].into_iter().find(|layout| {
+        let suffix = layout.program_suffix();
+        op.strip_prefix("attn_post") == Some(suffix)
+            || op.strip_prefix("bms_seal") == Some(suffix)
+            || op.strip_prefix("bms_seal_from") == Some(suffix)
+            || op.strip_prefix("sparse_gqa")
+                .and_then(|rest| rest.strip_prefix(suffix))
+                .is_some_and(|rows| matches!(rows, "_m64" | "_m4096"))
     })
+}
+
+/// Every exported program a Qwen4 / Qwen4-MoE unrotated BMS layout needs (5 Option (a) programs);
+/// empty for non-BMS layouts.
+pub fn bms_programs(prefix: &str, layout: cuteafd_core::GqaRowServingLayout) -> Vec<String> {
+    let Some(bms) = layout.bms_layout() else { return Vec::new(); };
+    let suffix = bms.program_suffix();
+    let [seal, seal_from] = cuteafd_core::bms_seal_names(prefix, suffix);
+    vec![
+        format!("{prefix}_attn_post{suffix}"),
+        format!("{prefix}_sparse_gqa{suffix}_m64"),
+        format!("{prefix}_sparse_gqa{suffix}_m4096"),
+        seal,
+        seal_from,
+    ]
+}
+
+/// Fail closed with [`cuteafd_core::BmsKernelsNotExported`] while the manifest lacks any program
+/// of the selected BMS layout (no-op for non-BMS layouts).
+pub fn require_bms_programs(
+    family: &'static str,
+    prefix: &str,
+    layout: cuteafd_core::GqaRowServingLayout,
+    exported: impl Fn(&str) -> bool,
+) -> Result<(), cuteafd_core::BmsKernelsNotExported> {
+    let Some(bms) = layout.bms_layout() else { return Ok(()); };
+    let names = bms_programs(prefix, layout);
+    cuteafd_core::require_bms_exported(family, "GQA_KV_CACHE", bms.label(), &names, exported)
+}
+
+/// Widest single-launch row count for Qwen4 / Qwen4-MoE Option (a) BMS `launch_rows`,
+/// `staging_slots`, and `seal_list` sizing — shared by offline admission and runtime allocation.
+pub fn bms_launch_rows(
+    prefill_rows: usize,
+    prefill_shape: Option<crate::serving_capacity::PrefillShape>,
+) -> usize {
+    prefill_shape
+        .map_or(prefill_rows, |shape| shape.unit_rows as usize)
+        .min(4096)
+        .max(cuteafd_core::KV_BMS_SEAL_ROWS)
+}
+
+/// One coordinator rank's Option (a) BMS runtime buffers for Qwen4 / Qwen4-MoE: open-page staging
+/// over the rank's own full-attention layers, shared BF16 launch rows for one prefill unit, the
+/// shared seal list (`16 B/entry`), and the per-launch `staging_slots` (`i32 [rows]`) table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen4BmsRank {
+    pub staging: cuteafd_core::BmsStaging,
+    pub launch_rows: cuteafd_core::BmsLaunchRows,
+    pub seal_list: cuteafd_core::BmsSealList,
+    pub staging_slot_rows: usize,
+}
+
+impl Qwen4BmsRank {
+    pub fn new(
+        cfg: &Qwen4Config,
+        rank_full_layers: usize,
+        slots: usize,
+        launch_rows: usize,
+        decode_rows: usize,
+        layout: cuteafd_core::GqaRowServingLayout,
+    ) -> Result<Option<Self>, cuteafd_core::BmsError> {
+        let Some(bms) = layout.bms_layout() else { return Ok(None); };
+        if decode_rows > cuteafd_core::KV_BMS_SEAL_ROWS {
+            return Err(cuteafd_core::BmsError::DecodeRows(decode_rows));
+        }
+        if rank_full_layers == 0 {
+            return Ok(None);
+        }
+        let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
+        let staging = cuteafd_core::BmsStaging::new(slots, rank_full_layers, channels, decode_rows)?;
+        let rows = launch_rows.max(cuteafd_core::KV_BMS_SEAL_ROWS);
+        let launch = cuteafd_core::BmsLaunchRows { rows, channels };
+        launch.bytes()?;
+        let seal_list = cuteafd_core::BmsSealList::new(slots, rows)?;
+        seal_list.bytes()?;
+        Ok(Some(Self {
+            staging,
+            launch_rows: launch,
+            seal_list,
+            staging_slot_rows: rows.max(decode_rows).max(cuteafd_core::KV_BMS_SEAL_ROWS),
+        }))
+    }
+
+    pub fn staging_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.staging.bytes() }
+    pub fn launch_rows_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.launch_rows.bytes() }
+    pub fn seal_list_bytes(self) -> Result<u64, cuteafd_core::BmsError> { self.seal_list.bytes() }
+    pub const fn staging_slots_bytes(self) -> u64 { (self.staging_slot_rows * 4) as u64 }
+    pub fn pinned_upload_bytes(self) -> Result<u64, cuteafd_core::BmsError> {
+        Ok(self.seal_list_bytes()? + self.staging_slots_bytes())
+    }
+    pub const fn mark_segment(self) -> cuteafd_core::BmsMarkSegment { self.staging.mark_segment() }
 }
 
 /// FlashNext target decode and verify use a row-count-invariant PLE projection.
@@ -48,6 +151,27 @@ pub fn selected_program(name: &str, layout: cuteafd_core::GqaRowServingLayout) -
 pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>,
     layout: cuteafd_core::GqaRowServingLayout, decode_rows: u64) -> anyhow::Result<()> {
     if layout.legacy().is_some() { return Ok(()); }
+    if let Some(bms) = layout.bms_layout() {
+        anyhow::ensure!(!bms.rotated(), "Qwen4 rotated BMS KV layout {} is not supported yet", bms.label());
+        let rows = usize::try_from(decode_rows)?;
+        if rows > cuteafd_core::KV_BMS_SEAL_ROWS {
+            return Err(cuteafd_core::BmsError::DecodeRows(rows).into());
+        }
+        let entries = manifest.and_then(|m| m["programs"].as_array())
+            .ok_or_else(|| anyhow::anyhow!("Qwen4 BMS target requires a native program manifest"))?;
+        let mut by_name = std::collections::BTreeMap::new();
+        for entry in entries {
+            let Some(name) = entry["name"].as_str() else { continue; };
+            let Some((is_moe, candidate, _)) = cuteafd_ffi::qwen4::bms_record_name(name)? else { continue; };
+            if is_moe || candidate != bms { continue; }
+            anyhow::ensure!(by_name.insert(name, entry).is_none(), "duplicate selected Qwen4 BMS target export {name}");
+        }
+        require_bms_programs("qwen4", "qwen4", layout, |name| by_name.contains_key(name))?;
+        for (name, entry) in by_name {
+            cuteafd_ffi::qwen4::validate_record_entry(name, entry)?;
+        }
+        return Ok(());
+    }
     let cap = decode_capacity(usize::try_from(decode_rows)?);
     let suffix = layout.program_suffix();
     let required = [format!("qwen4_attn_post{suffix}"), format!("qwen4_sparse_gqa{suffix}_m{cap}"),
@@ -346,6 +470,48 @@ mod native_record_tests {
             assert!(validate(&corrupt, 64).unwrap_err().to_string().contains(name));
         }
         validate_integer_target_records(None, Layout::Fp8, 128)?;
+        Ok(())
+    }
+
+    #[test]
+    fn bms_target_records_fail_closed_with_bms_kernels_not_exported_and_refuse_decode128() -> anyhow::Result<()> {
+        let empty = serde_json::json!({ "programs": [] });
+        for (layout, choice, suffix) in [
+            (Layout::I4m, "i4m", "_kv_i4m"),
+            (Layout::I8I4m, "i8:i4m", "_kv_i8_i4m"),
+        ] {
+            // Missing BMS programs fail closed with typed BmsKernelsNotExported naming all 5 exports.
+            let err = validate_integer_target_records(Some(&empty), layout, 64).unwrap_err();
+            let bms = err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
+                .expect("missing BMS programs must surface typed BmsKernelsNotExported");
+            assert_eq!((bms.family, bms.key, bms.choice), ("qwen4", "GQA_KV_CACHE", choice));
+            for expected in [
+                format!("qwen4_attn_post{suffix}"),
+                format!("qwen4_sparse_gqa{suffix}_m64"),
+                format!("qwen4_sparse_gqa{suffix}_m4096"),
+                format!("qwen4_bms_seal{suffix}"),
+                format!("qwen4_bms_seal_from{suffix}"),
+            ] {
+                assert!(bms.missing.contains(&expected), "missing list {} lacks {expected}", bms.missing);
+            }
+            // DECODE_ROWS > 64 is refused before even reading PROGRAMS.json.
+            assert!(validate_integer_target_records(None, layout, 128).is_err());
+        }
+        // Rotated BMS layouts are refused fail-closed.
+        assert!(validate_integer_target_records(Some(&empty), Layout::I4mr, 64).is_err());
+        assert!(validate_integer_target_records(Some(&empty), Layout::I8I4mr, 64).is_err());
+        // Shared BMS launch-row sizing respects prefill_shape.unit_rows and [64, 4096] bounds.
+        assert_eq!(bms_launch_rows(4096, None), 4096);
+        assert_eq!(bms_launch_rows(5504, None), 4096);
+        assert_eq!(bms_launch_rows(32, None), 64);
+        assert_eq!(
+            bms_launch_rows(5504, Some(crate::serving_capacity::PrefillShape { unit_rows: 2752, waves: 2 })),
+            2752
+        );
+        assert_eq!(
+            bms_launch_rows(4096, Some(crate::serving_capacity::PrefillShape { unit_rows: 2048, waves: 2 })),
+            2048
+        );
         Ok(())
     }
 }

@@ -24,12 +24,19 @@ pub(super) fn required(layout: cuteafd_core::GqaRowServingLayout) -> Vec<String>
         .map(|program| program.name(arch).to_owned()).collect();
     let prefix = prefix(arch);
     let record = layout.program_suffix();
+    let is_bms = layout.bms_layout().is_some();
     names.push(format!("{prefix}attn_post{record}"));
     for cap in ["m64", "m128", "m4096"] {
         for op in ["gdn", "attn_projection", "attn_o", "index_topk"] {
             names.push(format!("{prefix}{op}_{cap}"));
         }
-        names.push(format!("{prefix}sparse_gqa{record}_{cap}"));
+        if !is_bms || cap != "m128" {
+            names.push(format!("{prefix}sparse_gqa{record}_{cap}"));
+        }
+    }
+    if is_bms {
+        names.push(format!("{prefix}bms_seal{record}"));
+        names.push(format!("{prefix}bms_seal_from{record}"));
     }
     names
 }
@@ -45,32 +52,42 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
     };
     let record = kv_record_operation(op);
     let stem = record.and_then(|layout| stem.strip_suffix(layout.program_suffix())).unwrap_or(stem);
-    let (pointers, nscalar, capacity) = match (stem, cap) {
-        ("hc_pre", None) => ("residual norm w_di w_up y inject scratch", 1, 4096),
-        ("hc_post_pre", None) => ("x residual inject norm w_di w_up residual_out y scratch", 1, 4096),
-        ("hc_post", None) => ("x residual inject out", 1, 4096),
-        ("head", None) => ("streams norm w_down w_up out scratch", 1, 4096),
-        ("mtp_feedback", None) => ("hidden hidden_rows embed norm_hidden norm_embed fc_hidden fc_embed streams delta inject scratch", 1, 4096),
-        ("shared", None) => ("x w_gate_up w_down out scratch", 1, 4096),
-        ("router_scores", None) => ("x w logits", 1, 4096),
-        ("add", None) => ("a b out", 1, 4096),
-        ("ple_fp8", None) => ("streams ids table scale w_kv norm_key norm_query norm_conv conv_w conv_state slots seq_first replay scratch", 2, 4096),
-        ("ple_commit", None | Some(128)) => ("conv_state replay tables", 1, cap.unwrap_or(64)),
-        ("gdn_commit", None | Some(128)) => ("state conv_state replay tables", 3, cap.unwrap_or(64)),
-        ("gdn", Some(rows @ (64 | 128))) => ("x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out replay scratch", 2, rows),
-        ("gdn", Some(4096)) => ("x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out scratch", 1, 4096),
-        ("attn_projection", Some(rows)) => ("x w_in scratch", 1, rows),
-        ("attn_o", Some(rows)) => ("attn gate w_o out scratch", 1, rows),
-        ("attn_post", None) if record.is_some() => ("proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions kv_slots pool_slots kv_cache token_keys index_cache query gate index_q", 1, 4096),
-        ("index_expand", None) => ("positions blocks indices lengths", 1, 4096),
-        ("index_topk", Some(rows)) => ("index_q positions index_cache page_table output_indices scratch", 2, rows),
-        ("sparse_gqa", Some(rows)) if record.is_some() => ("query kv_cache positions page_table indices out scratch", 4, rows),
+    let is_bms = record.is_some_and(|layout| layout.bms_layout().is_some());
+    let (pointers, scalars, capacity): (&str, &[u8], u32) = match (stem, cap) {
+        ("hc_pre", None) => ("residual norm w_di w_up y inject scratch", b"i", 4096),
+        ("hc_post_pre", None) => ("x residual inject norm w_di w_up residual_out y scratch", b"i", 4096),
+        ("hc_post", None) => ("x residual inject out", b"i", 4096),
+        ("head", None) => ("streams norm w_down w_up out scratch", b"i", 4096),
+        ("mtp_feedback", None) => ("hidden hidden_rows embed norm_hidden norm_embed fc_hidden fc_embed streams delta inject scratch", b"i", 4096),
+        ("shared", None) => ("x w_gate_up w_down out scratch", b"i", 4096),
+        ("router_scores", None) => ("x w logits", b"i", 4096),
+        ("add", None) => ("a b out", b"i", 4096),
+        ("ple_fp8", None) => ("streams ids table scale w_kv norm_key norm_query norm_conv conv_w conv_state slots seq_first replay scratch", b"ii", 4096),
+        ("ple_commit", None | Some(128)) => ("conv_state replay tables", b"i", cap.unwrap_or(64)),
+        ("gdn_commit", None | Some(128)) => ("state conv_state replay tables", b"iii", cap.unwrap_or(64)),
+        ("gdn", Some(rows @ (64 | 128))) => ("x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out replay scratch", b"ii", rows),
+        ("gdn", Some(4096)) => ("x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out scratch", b"i", 4096),
+        ("attn_projection", Some(rows)) => ("x w_in scratch", b"i", rows),
+        ("attn_o", Some(rows)) => ("attn gate w_o out scratch", b"i", rows),
+        ("attn_post", None) if is_bms => (
+            "proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions kv_slots pool_slots kv_cache token_keys index_cache query gate index_q staging staging_slots launch_rows",
+            b"ill",
+            4096,
+        ),
+        ("attn_post", None) if record.is_some() => ("proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions kv_slots pool_slots kv_cache token_keys index_cache query gate index_q", b"i", 4096),
+        ("index_expand", None) => ("positions blocks indices lengths", b"i", 4096),
+        ("index_topk", Some(rows)) => ("index_q positions index_cache page_table output_indices scratch", b"ii", rows),
+        ("sparse_gqa", Some(rows @ (64 | 4096))) if is_bms => ("query kv_cache positions page_table indices out scratch", b"iiii", rows),
+        ("sparse_gqa", Some(rows)) if record.is_some() && !is_bms => ("query kv_cache positions page_table indices out scratch", b"iiii", rows),
+        ("bms_seal", None) if is_bms => ("staging kv_cache source_slots page_ids", b"lli", 64),
+        ("bms_seal_from", None) if is_bms => ("launch_rows kv_cache token_starts page_ids", b"li", 4096),
         _ => bail!("{}: no supported Qwen4 MoE nonexpert program", spec.name),
     };
     ensure!(pointers.split_ascii_whitespace().eq(spec.pointers.iter().map(String::as_str)),
         "{}: native pointer order differs from the coordinator", spec.name);
-    ensure!(spec.scalar_kinds.len() == nscalar && spec.scalar_kinds.iter().all(|&kind| kind == b'i'),
-        "{}: expected {nscalar} int32 launch scalars", spec.name);
+    ensure!(spec.scalar_kinds == scalars,
+        "{}: expected launch scalars {:?}, got {:?}",
+        spec.name, String::from_utf8_lossy(scalars), String::from_utf8_lossy(&spec.scalar_kinds));
     ensure!(spec.capacity_rows == capacity, "{}: expected row capacity {capacity}", spec.name);
     let scratch = pointers.ends_with(" scratch");
     ensure!(spec.scratch.len() == usize::from(scratch)
@@ -233,6 +250,80 @@ mod tests {
             assert!(validate(&cfg, 1, &spec).is_err(), "{unsupported}");
             spec.name = "qwen4moe_add".to_owned();
             specs.insert(spec.name.clone(), spec);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_bms_inventory_refuses_missing_exports_and_unvalidated_engine() -> Result<()> {
+        use cuteafd_core::{BmsPageLayout, KV_BMS_BLOCK_ROWS, KV_BMS_PAGE_VERSION, KV_BMS_SEAL_ROWS};
+        let cfg = config()?;
+        let base = exported()?;
+        let mut with_bms = base.clone();
+        for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+            let bms = layout.bms_layout().unwrap();
+            let suffix = layout.program_suffix();
+            let page = BmsPageLayout::gqa_rows(bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, KV_BMS_SEAL_ROWS);
+            let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
+            let mut post = base["qwen4moe_attn_post_kv_i4"].clone();
+            post.name = format!("qwen4moe_attn_post{suffix}");
+            post.pointers.extend(["staging".into(), "staging_slots".into(), "launch_rows".into()]);
+            post.scalar_kinds = b"ill".to_vec();
+            post.geometry["kv_format"] = serde_json::json!(bms.label());
+            post.geometry["kv_cache"] = serde_json::json!(bms.label());
+            post.geometry["record_bytes"] = serde_json::json!(page.record);
+            post.geometry["header_bytes"] = serde_json::json!(page.header);
+            post.geometry["page_stride_bytes"] = serde_json::json!(page.stride());
+            post.geometry["bms_version"] = serde_json::json!(KV_BMS_PAGE_VERSION);
+            post.geometry["kv_bms_page_version"] = serde_json::json!(KV_BMS_PAGE_VERSION);
+            post.geometry["staging_channels"] = serde_json::json!(channels);
+            post.geometry["staging_row_bytes"] = serde_json::json!(channels * 2);
+            with_bms.insert(post.name.clone(), post);
+            for cap in [64u32, 4096] {
+                let mut reader = base[&format!("qwen4moe_sparse_gqa_kv_i4_m{cap}")].clone();
+                reader.name = format!("qwen4moe_sparse_gqa{suffix}_m{cap}");
+                reader.geometry["kv_format"] = serde_json::json!(bms.label());
+                reader.geometry["record_bytes"] = serde_json::json!(page.record);
+                reader.geometry["header_bytes"] = serde_json::json!(page.header);
+                reader.geometry["page_stride_bytes"] = serde_json::json!(page.stride());
+                reader.geometry["page_rows"] = serde_json::json!(KV_BMS_SEAL_ROWS);
+                reader.geometry["bms_version"] = serde_json::json!(KV_BMS_PAGE_VERSION);
+                with_bms.insert(reader.name.clone(), reader);
+            }
+            for (stem, from, cap) in [("bms_seal", false, 64u32), ("bms_seal_from", true, 4096)] {
+                let (ptrs, _, mode) = cuteafd_core::bms_seal_abi(from);
+                let scalars = cuteafd_core::bms_seal_scalar_kinds(from);
+                let name = format!("qwen4moe_{stem}{suffix}");
+                with_bms.insert(name.clone(), ProgramSpec {
+                    name,
+                    pointers: ptrs.iter().map(|&s| s.to_owned()).collect(),
+                    scalar_kinds: scalars,
+                    capacity_rows: cap,
+                    scratch: Default::default(),
+                    geometry: serde_json::json!({
+                        "kv_heads": cfg.kv_heads, "k_dim": cfg.head_dim, "v_dim": cfg.head_dim,
+                        "kv_format": bms.label(), "kv_cache": bms.label(),
+                        "bms_version": KV_BMS_PAGE_VERSION, "kv_bms_page_version": KV_BMS_PAGE_VERSION,
+                        "page_rows": KV_BMS_SEAL_ROWS, "block_rows": KV_BMS_BLOCK_ROWS,
+                        "record_bytes": page.record, "header_bytes": page.header,
+                        "page_stride_bytes": page.stride(),
+                        "staging_channels": channels, "staging_row_bytes": channels * 2,
+                        "mode": mode,
+                    }),
+                });
+            }
+            // Absent exports report BmsKernelsNotExported first.
+            let err = bind(&cfg, layout, &base).unwrap_err();
+            assert!(err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>().is_some(), "{layout}: {err:#}");
+            // Complete 56-program exports still refuse with BmsEngineNotWired until validated.
+            let err = bind(&cfg, layout, &with_bms).unwrap_err();
+            let wired = err.downcast_ref::<cuteafd_core::BmsEngineNotWired>()
+                .unwrap_or_else(|| panic!("{layout}: expected BmsEngineNotWired, got {err:#}"));
+            assert_eq!((wired.family, wired.key, wired.choice), ("qwen4_moe", "GQA_KV_CACHE", layout.label()));
+        }
+        // Non-BMS layouts remain unaffected on the 56-program inventory.
+        for &layout in GqaRowServingLayout::ALL {
+            bind(&cfg, layout, &with_bms)?;
         }
         Ok(())
     }

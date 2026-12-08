@@ -1,0 +1,933 @@
+{
+ "source": "sparkinfer-glmrt dd15198a4f gqa_bms_seal.py seal exports (Qwen4 / Qwen4-MoE / Dense Qwen 3.5 & 3.8): operands, scalars and _bms_geometry_dict from its kv_int_quant/gqa_int_cache layouts and qwen4moe_core/qwen_dense seal compiler arguments",
+ "programs": [
+  {
+   "name": "qwen4_bms_seal_kv_i4m",
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,1024]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,38016]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 2,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i4m",
+    "kv_cache": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 560,
+    "header_bytes": 544,
+    "page_stride_bytes": 38016,
+    "staging_channels": 1024,
+    "staging_row_bytes": 2048,
+    "mode": "staging"
+   }
+  },
+  {
+   "name": "qwen4_bms_seal_from_kv_i4m",
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,1024]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,38016]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 2,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i4m",
+    "kv_cache": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 560,
+    "header_bytes": 544,
+    "page_stride_bytes": 38016,
+    "staging_channels": 1024,
+    "staging_row_bytes": 2048,
+    "mode": "launch_rows"
+   }
+  },
+  {
+   "name": "qwen4_bms_seal_kv_i8_i4m",
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,53312]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 2,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i8:i4m",
+    "kv_cache": "i8:i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 816,
+    "header_bytes": 272,
+    "page_stride_bytes": 53312,
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   }
+  },
+  {
+   "name": "qwen4_bms_seal_from_kv_i8_i4m",
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,53312]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 2,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i8:i4m",
+    "kv_cache": "i8:i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 816,
+    "header_bytes": 272,
+    "page_stride_bytes": 53312,
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   }
+  },
+  {
+   "name": "qwen4moe_bms_seal_kv_i4m",
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,1024]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,38016]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 2,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i4m",
+    "kv_cache": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 560,
+    "header_bytes": 544,
+    "page_stride_bytes": 38016,
+    "staging_channels": 1024,
+    "staging_row_bytes": 2048,
+    "mode": "staging"
+   }
+  },
+  {
+   "name": "qwen4moe_bms_seal_from_kv_i4m",
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,1024]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,38016]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 2,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i4m",
+    "kv_cache": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 560,
+    "header_bytes": 544,
+    "page_stride_bytes": 38016,
+    "staging_channels": 1024,
+    "staging_row_bytes": 2048,
+    "mode": "launch_rows"
+   }
+  },
+  {
+   "name": "qwen4moe_bms_seal_kv_i8_i4m",
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,512]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,53312]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 2,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i8:i4m",
+    "kv_cache": "i8:i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 816,
+    "header_bytes": 272,
+    "page_stride_bytes": 53312,
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "staging"
+   }
+  },
+  {
+   "name": "qwen4moe_bms_seal_from_kv_i8_i4m",
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,512]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,53312]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 2,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i8:i4m",
+    "kv_cache": "i8:i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 816,
+    "header_bytes": 272,
+    "page_stride_bytes": 53312,
+    "staging_channels": 512,
+    "staging_row_bytes": 1024,
+    "mode": "launch_rows"
+   }
+  },
+  {
+   "name": "qwen35_bms_seal_kv_i4m",
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,2048]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,74880]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 4,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i4m",
+    "kv_cache": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 1104,
+    "header_bytes": 1056,
+    "page_stride_bytes": 74880,
+    "staging_channels": 2048,
+    "staging_row_bytes": 4096,
+    "mode": "staging"
+   }
+  },
+  {
+   "name": "qwen35_bms_seal_from_kv_i4m",
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,2048]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,74880]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 4,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i4m",
+    "kv_cache": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 1104,
+    "header_bytes": 1056,
+    "page_stride_bytes": 74880,
+    "staging_channels": 2048,
+    "staging_row_bytes": 4096,
+    "mode": "launch_rows"
+   }
+  },
+  {
+   "name": "qwen35_bms_seal_kv_i8_i4m",
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,1024]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,106560]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 4,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i8:i4m",
+    "kv_cache": "i8:i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 1632,
+    "header_bytes": 528,
+    "page_stride_bytes": 106560,
+    "staging_channels": 1024,
+    "staging_row_bytes": 2048,
+    "mode": "staging"
+   }
+  },
+  {
+   "name": "qwen35_bms_seal_from_kv_i8_i4m",
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,1024]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,106560]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 4,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i8:i4m",
+    "kv_cache": "i8:i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 1632,
+    "header_bytes": 528,
+    "page_stride_bytes": 106560,
+    "staging_channels": 1024,
+    "staging_row_bytes": 2048,
+    "mode": "launch_rows"
+   }
+  },
+  {
+   "name": "qwen38_bms_seal_kv_i4m",
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,2048]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,74880]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 4,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i4m",
+    "kv_cache": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 1104,
+    "header_bytes": 1056,
+    "page_stride_bytes": 74880,
+    "staging_channels": 2048,
+    "staging_row_bytes": 4096,
+    "mode": "staging"
+   }
+  },
+  {
+   "name": "qwen38_bms_seal_from_kv_i4m",
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,2048]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,74880]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 4,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i4m",
+    "kv_cache": "i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 1104,
+    "header_bytes": 1056,
+    "page_stride_bytes": 74880,
+    "staging_channels": 2048,
+    "staging_row_bytes": 4096,
+    "mode": "launch_rows"
+   }
+  },
+  {
+   "name": "qwen38_bms_seal_kv_i8_i4m",
+   "pointers": [
+    {
+     "name": "staging",
+     "dtype": "bfloat16",
+     "shape": "[staging_slots,64,1024]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,106560]",
+     "role": "inout"
+    },
+    {
+     "name": "source_slots",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "staging_slot_stride",
+     "type": "int64"
+    },
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 4,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i8:i4m",
+    "kv_cache": "i8:i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 1632,
+    "header_bytes": 528,
+    "page_stride_bytes": 106560,
+    "staging_channels": 1024,
+    "staging_row_bytes": 2048,
+    "mode": "staging"
+   }
+  },
+  {
+   "name": "qwen38_bms_seal_from_kv_i8_i4m",
+   "pointers": [
+    {
+     "name": "launch_rows",
+     "dtype": "bfloat16",
+     "shape": "[rows,1024]",
+     "role": "in"
+    },
+    {
+     "name": "kv_cache",
+     "dtype": "uint8",
+     "shape": "[pages,106560]",
+     "role": "inout"
+    },
+    {
+     "name": "token_starts",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    },
+    {
+     "name": "page_ids",
+     "dtype": "int32",
+     "shape": "[count]",
+     "role": "in"
+    }
+   ],
+   "scalars": [
+    {
+     "name": "num_pages",
+     "type": "int64"
+    },
+    {
+     "name": "count",
+     "type": "int32"
+    }
+   ],
+   "geometry": {
+    "kv_heads": 4,
+    "k_dim": 256,
+    "v_dim": 256,
+    "kv_format": "i8:i4m",
+    "kv_cache": "i8:i4m",
+    "bms_version": 1,
+    "kv_bms_page_version": 1,
+    "page_rows": 64,
+    "block_rows": 16,
+    "record_bytes": 1632,
+    "header_bytes": 528,
+    "page_stride_bytes": 106560,
+    "staging_channels": 1024,
+    "staging_row_bytes": 2048,
+    "mode": "launch_rows"
+   }
+  }
+ ]
+}

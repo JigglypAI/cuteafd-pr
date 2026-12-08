@@ -57,10 +57,11 @@ const INDEX_DIM_BYTES: usize = INDEX_DIM * 2;
 /// index keys and the pool index keys at aligned offsets. One arena per record
 /// set, so admission prices a single cudaMalloc rounding for the set instead of
 /// one per part (`qwen4.rs` `pooled_backing`).
-fn record_arena_bytes(pages: usize, pool_pages: usize, record_bytes: usize) -> Result<(usize, usize, usize)> {
+fn record_arena_bytes(pages: usize, pool_pages: usize, kv_page_bytes: usize) -> Result<(usize, usize, usize)> {
+    let records = pages.checked_mul(kv_page_bytes).ok_or_else(|| anyhow::anyhow!("Qwen record arena overflow"))?;
     let bytes = |dim: usize, stride: usize| dim.checked_mul(PAGE_ROWS).and_then(|rows| rows.checked_mul(stride))
         .ok_or_else(|| anyhow::anyhow!("Qwen record arena overflow"));
-    Ok((bytes(pages, record_bytes)?, bytes(pages, INDEX_DIM_BYTES)?, bytes(pool_pages, INDEX_DIM_BYTES)?))
+    Ok((records, bytes(pages, INDEX_DIM_BYTES)?, bytes(pool_pages, INDEX_DIM_BYTES)?))
 }
 
 /// Rows of the decode-shaped programs (`_m64`).
@@ -1244,7 +1245,11 @@ pub(crate) struct Qwen4Engine<'a> {
     pub pages: usize,
     pub kv_format: cuteafd_core::GqaRowServingLayout,
     pub kv_record_bytes: usize,
+    /// Bytes of one 64-row KV page (`64 * kv_record_bytes` for non-BMS, `64 * R + 4 * H` for BMS).
+    pub kv_page_bytes: usize,
     pub slots: usize,
+    /// Option (a) BMS open-page staging, launch rows, split sealer and staging slots when BMS is active.
+    bms: Option<super::bms::Qwen4Bms<'a>>,
     /// Per full layer: the K/V record pool.
     kv: Vec<Option<Dev<'a>>>,
     /// One global layer map; recurrent pools are compact only within an owner.
@@ -1359,17 +1364,18 @@ impl<'a> Qwen4Engine<'a> {
     pub fn new(library: &'a NativeLibrary, programs: &'a Programs<'a>, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
         ple: Option<super::ple::PleTable<'a>>, stream: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize,
         pages: usize, slots: usize, kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
-        Self::new_with_decode_rows(library, programs, cfg, weights, ple, stream, max_context, prefill_rows, pages, slots, DECODE_ROWS, kv_format, embedding)
+        Self::new_with_decode_rows(library, programs, cfg, weights, ple, stream, max_context, prefill_rows, None, pages, slots, DECODE_ROWS, kv_format, embedding)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_decode_rows(library: &'a NativeLibrary, programs: &'a Programs<'a>, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
         ple: Option<super::ple::PleTable<'a>>, stream: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize,
+        prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize, kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         let device = Device { library, id: library.cuda_get_device()? };
         let owners = vec![0; weights.layers.len()];
         Self::new_placed_with_decode_rows(library, cfg, weights, ple, &owners, &[(device, programs, stream)],
-            max_context, prefill_rows, pages, slots, decode_rows, kv_format, embedding)
+            max_context, prefill_rows, prefill_shape, pages, slots, decode_rows, kv_format, embedding)
     }
 
     /// Whole-width attention owners; head, embedding and MTP remain on rank zero.
@@ -1381,16 +1387,23 @@ impl<'a> Qwen4Engine<'a> {
         prefill_rows: usize, pages: usize, slots: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         Self::new_placed_with_decode_rows(library, cfg, weights, ple, owners, ranks, max_context, prefill_rows,
-            pages, slots, DECODE_ROWS, kv_format, embedding)
+            None, pages, slots, DECODE_ROWS, kv_format, embedding)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_placed_with_decode_rows(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
         ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
         ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
-        prefill_rows: usize, pages: usize, slots: usize, decode_rows: usize,
+        prefill_rows: usize, prefill_shape: Option<cuteafd_loader::serving_capacity::PrefillShape>,
+        pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
+        if kv_format.bms_layout().is_some() {
+            ensure!(weights.mtp.is_none(),
+                "{} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off", cfg.family_id());
+            ensure!(decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+                "{}", cuteafd_core::BmsError::DecodeRows(decode_rows));
+        }
         let decode_cap = decode_cap_for(decode_rows);
         let gdn_commit = if decode_rows <= DECODE_ROWS { FixedProgram::GdnCommit } else { FixedProgram::GdnCommit128 };
         let gdn_commit_program = gdn_commit.name(cfg.architecture);
@@ -1414,6 +1427,7 @@ impl<'a> Qwen4Engine<'a> {
             super::programs::validate_all(&cfg, programs, max_context, kv_format)?;
         }
         let kv_record_bytes = kv_format.record_bytes(cfg.kv_heads, cfg.head_dim);
+        let kv_page_bytes = kv_format.page_bytes(cfg.kv_heads, cfg.head_dim, PAGE_ROWS);
         let kv_suffix = kv_format.program_suffix();
         let namespace = prefix(cfg.architecture);
         for (owner, (_, owner_programs, _)) in ranks.iter().enumerate() {
@@ -1444,7 +1458,7 @@ impl<'a> Qwen4Engine<'a> {
             let _layer_scope = device.enter()?;
             match layer.attention {
                 Qwen4Attention::Full => {
-                    let (records, keys, pooled) = record_arena_bytes(pages, pool_pages, kv_record_bytes)?;
+                    let (records, keys, pooled) = record_arena_bytes(pages, pool_pages, kv_page_bytes)?;
                     let arena = zeroed(records + keys + pooled, Tag::kv("qwen4/kv-arena"))?;
                     kv.push(Some(Rc::new(Allocation::view(&arena, 0, records)?)));
                     index.push(Some((Rc::new(Allocation::view(&arena, records, keys)?),
@@ -1481,7 +1495,7 @@ impl<'a> Qwen4Engine<'a> {
         // The MTP layer's own attention cache and its per-slot stash of target
         // rows (snapshotted with the rest of a slot's state) are drafter state.
         let (mtp_kv, mtp_pending, mtp_drafts) = if weights.mtp.is_some() {
-            let (records, keys, pooled) = record_arena_bytes(pages, pool_pages, kv_record_bytes)?;
+            let (records, keys, pooled) = record_arena_bytes(pages, pool_pages, kv_page_bytes)?;
             let arena = zeroed(records + keys + pooled, Tag::drafter_kv("qwen4/mtp-kv-arena"))?;
             (Some((Rc::new(Allocation::view(&arena, 0, records)?),
                 Rc::new(Allocation::view(&arena, records, keys)?),
@@ -1491,8 +1505,17 @@ impl<'a> Qwen4Engine<'a> {
         } else {
             (None, None, None)
         };
+        let bms = if kv_format.bms_layout().is_some() {
+            let launch_rows = cuteafd_loader::families::qwen4::bms_launch_rows(prefill_rows, prefill_shape);
+            Some(super::bms::Qwen4Bms::new(
+                &cfg, kv_format, ranks, owners, &kv, pages, UNIT_ROWS, slots,
+                launch_rows, decode_rows,
+            )?)
+        } else {
+            None
+        };
         let graphs = (0..gdn_banks.len()).map(|_| GraphBank::with_family(cfg.family_id())).collect::<Vec<_>>();
-        Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape: None, host_prefix_config: None, host_memory_admitted: false, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_record_bytes, kv, state_map, gdn_banks, index, ple_state, ple_replay, ple_pending: RefCell::new(None),
+        Ok(Self { terminal: Cell::new(crate::shared::peer_split::TerminalState::Active), quantize_grids, active_owner: Cell::new(0), library, programs, cfg, weights, ple, stream, rank_streams, max_context, prefill_rows, prefill_shape, host_prefix_config: None, host_memory_admitted: false, admitted_host: None, request_id: Cell::new(1), pages, slots, kv_format, kv_record_bytes, kv_page_bytes, bms, kv, state_map, gdn_banks, index, ple_state, ple_replay, ple_pending: RefCell::new(None),
             mtp_kv, mtp_pending,
             last_streams: std::cell::Cell::new((false, 0)), last_stream_offset: Cell::new(0), mtp_streams: std::cell::Cell::new((false, 0)),
             pool_pages, workspace: RefCell::new(None), mtp_prefill_workspace: RefCell::new(None),
@@ -2128,6 +2151,47 @@ impl<'a> Qwen4Engine<'a> {
         owners
     }
 
+    pub(crate) fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
+        self.bms.as_ref().map(super::bms::Qwen4Bms::sealer)
+    }
+
+    pub(crate) fn bms_mark_regions(&self, slot: usize)
+        -> Result<Vec<(cuteafd_ffi::CuteafdDeviceBuffer, cuteafd_core::BmsMarkSegment)>> {
+        match &self.bms {
+            Some(bms) => bms.mark_regions(slot),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn stage_bms_slots(
+        &self,
+        owner: usize,
+        tables: &StepTables,
+        explicit_prefill: Option<(&std::ops::Range<usize>, usize)>,
+    ) -> Result<()> {
+        let Some(bms) = &self.bms else { return Ok(()); };
+        let Some(rank) = bms.rank(owner) else { return Ok(()); };
+        let prefill = if tables.decode {
+            None
+        } else if let Some((unit, call_end)) = explicit_prefill {
+            Some((unit.clone(), call_end))
+        } else {
+            Some(
+                bms.active_prefill
+                    .borrow()
+                    .as_ref()
+                    .map(|a| (a.unit.clone(), a.call_end))
+                    .context("Qwen4 BMS prefill staged without active prefill context")?,
+            )
+        };
+        let slots = super::bms::staging_slots(
+            &tables.positions,
+            &tables.slots,
+            prefill.as_ref().map(|(unit, end)| (unit, *end)),
+        )?;
+        rank.upload_staging_slots(&slots)
+    }
+
     /// Every execution owner's (device, stream): the streams that read and write its KV pages
     /// and GDN state (prefix copies fence against them).
     pub(crate) fn owner_streams(&self) -> Vec<(i32, *mut c_void)> {
@@ -2317,6 +2381,9 @@ impl<'a> Qwen4Engine<'a> {
         for region in self.slot_regions(slot) {
             Device { library: self.library, id: region.device_id }.run(||
                 self.library.cuda_zero_bytes(region, region.bytes))?;
+        }
+        if let Some(bms) = &self.bms {
+            bms.zero_slot(slot)?;
         }
         Ok(())
     }
@@ -2560,7 +2627,7 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     /// [`Self::prefill_forced`] leaving the logits on the device.
-    pub fn prefill_device(&self, placement: &mut Qwen4Placement, tokens: &[u32], on_layer: LayerHook<'_>,
+    pub fn prefill_device(&self, placement: &mut Qwen4Placement, tokens: &[u32], mut on_layer: LayerHook<'_>,
         forced: Forced<'_>, logit_rows: usize) -> Result<Option<DeviceLogits>> {
         if self.prefill_shape.is_some() && on_layer.is_none() && forced.is_none() {
             return crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(),
@@ -2568,7 +2635,113 @@ impl<'a> Qwen4Engine<'a> {
         }
         self.last_stream_offset.set(0);
         let (t, start) = (tokens.len(), placement.len);
-        ensure!(t > 0 && t <= self.prefill_rows.min(4096) && start + t <= self.max_context, "prefill of {t} rows at {start}");
+        let max_chunk = if self.bms.is_some() {
+            cuteafd_loader::families::qwen4::bms_launch_rows(self.prefill_rows, self.prefill_shape)
+        } else {
+            self.prefill_rows.min(4096)
+        };
+        ensure!(t > 0 && t <= max_chunk && start + t <= self.max_context, "prefill of {t} rows at {start}");
+        let call_end = start + t;
+        if self.bms.is_some() && start % cuteafd_core::KV_BMS_SEAL_ROWS != 0 {
+            let lead = cuteafd_core::prefill_unit_end(start, call_end, max_chunk)? - start;
+            if lead < t {
+                ensure!(
+                    logit_rows <= t - lead,
+                    "Qwen4 BMS mid-page split prefill_device requested {logit_rows} logit rows (> post-boundary chunk {}); use prefill_consumer",
+                    t - lead
+                );
+                return self.prefill_device_split(
+                    placement, tokens, lead, call_end, &mut on_layer, forced, logit_rows, None,
+                );
+            }
+        }
+        self.prefill_device_chunk(placement, tokens, call_end, &mut on_layer, forced, logit_rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_device_split(
+        &self,
+        placement: &mut Qwen4Placement,
+        tokens: &[u32],
+        lead: usize,
+        call_end: usize,
+        on_layer: &mut LayerHook<'_>,
+        forced: Forced<'_>,
+        logit_rows: usize,
+        scoring: Option<crate::shared::probe::ScoringRows<'_>>,
+    ) -> Result<Option<DeviceLogits>> {
+        let t = tokens.len();
+        let stream_row = HC * self.cfg.hidden * 2;
+        let (first_head, second_head, second_offset) = bms_split_head_rows(lead, t, logit_rows);
+        let mut first_layers: Vec<Option<Vec<u8>>> = Vec::new();
+        let forced_first_fn = |layer: usize| slice_forced_bytes(forced, layer, 0, lead, t, stream_row);
+        let forced_first = forced.map(|_| &forced_first_fn as &dyn Fn(usize) -> Option<Vec<u8>>);
+        let first = if on_layer.is_some() {
+            let mut capture = |layer: usize, bytes: &[u8]| -> Result<()> {
+                if first_layers.len() <= layer {
+                    first_layers.resize(layer + 1, None);
+                }
+                first_layers[layer] = Some(bytes.to_vec());
+                Ok(())
+            };
+            let mut hook: LayerHook<'_> = Some(&mut capture);
+            self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut hook, forced_first, 1)?
+        } else {
+            self.prefill_device_chunk(placement, &tokens[..lead], call_end, &mut None, forced_first, 1)?
+        };
+        if first.is_none() {
+            return Ok(None);
+        }
+        if let Some(scoring) = scoring {
+            if first_head > 0 {
+                let workspace = self.workspace.borrow();
+                let w = workspace.as_ref().context("Qwen scoring workspace")?;
+                let (_, cur) = self.last_streams.get();
+                self.on_owner(0, || self.record_head(w, &w.streams[cur], lead, first_head, scoring))?;
+            }
+        }
+        let forced_second_fn = |layer: usize| slice_forced_bytes(forced, layer, lead, t, t, stream_row);
+        let forced_second = forced.map(|_| &forced_second_fn as &dyn Fn(usize) -> Option<Vec<u8>>);
+        let second_logits_req = if scoring.is_some() { 1 } else { logit_rows.clamp(1, t - lead) };
+        let second = if let Some(user_hook) = on_layer.as_deref_mut() {
+            let mut stitch = |layer: usize, second_bytes: &[u8]| -> Result<()> {
+                let mut combined = first_layers
+                    .get_mut(layer)
+                    .and_then(Option::take)
+                    .with_context(|| format!("Qwen4 BMS split prefill missing layer {layer} chunk 1 output"))?;
+                combined.extend_from_slice(second_bytes);
+                user_hook(layer, &combined)
+            };
+            let mut hook: LayerHook<'_> = Some(&mut stitch);
+            self.prefill_device_chunk(placement, &tokens[lead..], call_end, &mut hook, forced_second, second_logits_req)?
+        } else {
+            self.prefill_device_chunk(placement, &tokens[lead..], call_end, &mut None, forced_second, second_logits_req)?
+        };
+        if second.is_none() {
+            return Ok(None);
+        }
+        if let Some(scoring) = scoring {
+            if second_head > 0 {
+                let workspace = self.workspace.borrow();
+                let w = workspace.as_ref().context("Qwen scoring workspace")?;
+                let (_, cur) = self.last_streams.get();
+                self.on_owner(0, || {
+                    self.record_head(
+                        w,
+                        &w.streams[cur],
+                        t - lead,
+                        second_head,
+                        crate::shared::probe::ScoringRows { position: scoring.position + second_offset, ..scoring },
+                    )
+                })?;
+            }
+        }
+        Ok(second)
+    }
+
+    fn prefill_device_chunk(&self, placement: &mut Qwen4Placement, tokens: &[u32], call_end: usize,
+        on_layer: &mut LayerHook<'_>, forced: Forced<'_>, logit_rows: usize) -> Result<Option<DeviceLogits>> {
+        let (t, start) = (tokens.len(), placement.len);
         if start == 0 {
             self.start(placement)?;
         }
@@ -2576,7 +2749,18 @@ impl<'a> Qwen4Engine<'a> {
             page_stride: 0, pool_stride: 0, page_width: placement.pages.len(), ..Default::default() };
         self.rows(placement, tokens, 0, &mut tables)?;
         let media = embedding_media(&[(placement, start, t)])?;
-        let logits = self.step(&Arc::new(tables), tokens, logit_rows.clamp(1, t), on_layer, forced, &media, true)?;
+        let _bms_prefill = match &self.bms {
+            Some(bms) => {
+                let sealer = super::bms::unit_sealer(placement.slot, &placement.units, UNIT_ROWS, start..start + t, call_end)?;
+                Some(bms.enter_prefill(super::bms::ActivePrefill {
+                    unit: start..start + t, call_end, sealer,
+                }))
+            }
+            None => None,
+        };
+        let mut hook = on_layer.as_mut().map(|f| -> &mut dyn FnMut(usize, &[u8]) -> Result<()> { &mut **f });
+        let logits = self.step(&Arc::new(tables), tokens, logit_rows.clamp(1, t), hook.take(), forced, &media, true)?;
+        drop(_bms_prefill);
         placement.len += t;
         placement.state_len = placement.len;
         Ok(logits)
@@ -2595,13 +2779,33 @@ impl<'a> Qwen4Engine<'a> {
 
     /// Preserve diagnostic layer hooks and transformer cuts while consuming bounded head tiles.
     pub(crate) fn prefill_consumer(&self, placement: &mut Qwen4Placement, tokens: &[u32],
-        on_layer: LayerHook<'_>, forced: Forced<'_>, logit_rows: usize,
+        mut on_layer: LayerHook<'_>, forced: Forced<'_>, logit_rows: usize,
         scoring: crate::shared::probe::ScoringRows<'_>) -> Result<Option<crate::shared::probe::ScoreLogits>> {
         ensure!(logit_rows > 0 && logit_rows <= tokens.len(), "Qwen scoring logits extent");
         crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(), |_| {
             if self.prefill_shape.is_some() && on_layer.is_none() && forced.is_none() {
                 if self.prefill_units_with(placement, tokens, logit_rows, Some(scoring))?.is_none() { return Ok(None); }
             } else {
+                let (t, start) = (tokens.len(), placement.len);
+                let max_chunk = if self.bms.is_some() {
+                    cuteafd_loader::families::qwen4::bms_launch_rows(self.prefill_rows, self.prefill_shape)
+                } else {
+                    self.prefill_rows.min(4096)
+                };
+                if self.bms.is_some() && start % cuteafd_core::KV_BMS_SEAL_ROWS != 0 {
+                    ensure!(t > 0 && t <= max_chunk && start + t <= self.max_context, "prefill of {t} rows at {start}");
+                    let call_end = start + t;
+                    let lead = cuteafd_core::prefill_unit_end(start, call_end, max_chunk)? - start;
+                    if lead < t {
+                        self.last_stream_offset.set(0);
+                        if self.prefill_device_split(
+                            placement, tokens, lead, call_end, &mut on_layer, forced, logit_rows, Some(scoring),
+                        )?.is_none() {
+                            return Ok(None);
+                        }
+                        return Ok(Some(crate::shared::probe::ScoreLogits::Recorded));
+                    }
+                }
                 if self.prefill_device(placement, tokens, on_layer, forced, 1)?.is_none() { return Ok(None); }
                 let workspace = self.workspace.borrow();
                 let w = workspace.as_ref().context("Qwen scoring workspace")?;
@@ -2619,7 +2823,7 @@ impl<'a> Qwen4Engine<'a> {
 
     fn prefill_units_with(&self, placement: &mut Qwen4Placement, tokens: &[u32], logit_rows: usize,
         scoring: Option<crate::shared::probe::ScoringRows<'_>>) -> Result<Option<DeviceLogits>> {
-        use crate::shared::prefill_pipeline::{sequence_units, run_prefill_units};
+        use crate::shared::prefill_pipeline::{run_prefill_units, sequence_units};
         let shape = self.prefill_shape.context("Qwen prefill unit shape")?.validate()?;
         ensure!(self.experts.is_some(), "Qwen prefill units need admitted experts");
         let (t, start) = (tokens.len(), placement.len);
@@ -2630,9 +2834,27 @@ impl<'a> Qwen4Engine<'a> {
             page_width: placement.pages.len(), ..Default::default() };
         self.rows(placement, tokens, 0, &mut tables)?;
         let waves = shape.waves as usize;
-        // Keep the cuts independent of wave count for same-cut identity checks.
-        let mut units = sequence_units(t, shape.unit_rows as usize, 1, self.weights.layers.len())?;
+        // Keep the cuts independent of wave count for same-cut identity checks; on BMS, finish any
+        // mid-page resumed page in its own first unit before page-aligned units.
+        let mut units = if self.bms.is_some() {
+            crate::shared::bms_seal::call_units(
+                true, start, t, shape.unit_rows as usize, 1, self.weights.layers.len(),
+            )?
+        } else {
+            sequence_units(t, shape.unit_rows as usize, 1, self.weights.layers.len())?
+        };
         for unit in &mut units { unit.slot = unit.index % waves; }
+        let bms_prefill = if self.bms.is_some() {
+            let seals = units.iter().map(|unit| {
+                super::bms::unit_sealer(
+                    placement.slot, &placement.units, UNIT_ROWS,
+                    start + unit.rows.start..start + unit.rows.end, start + t,
+                )
+            }).collect::<Result<Vec<_>>>()?;
+            Some((start, start + t, seals))
+        } else {
+            None
+        };
         let retained_rows = if scoring.is_some() { 1 } else { logit_rows };
         for owner in 0..self.gdn_banks.len() {
             self.on_owner(owner, || {
@@ -2672,7 +2894,8 @@ impl<'a> Qwen4Engine<'a> {
         }
         let mut hooks = UnitHooks { engine: self, transports, work, placement, tokens,
             tables: unit_tables, ple_batch, current: vec![[0; 2]; units.len()],
-            entered: vec![false; units.len()], pending: (0..units.len()).map(|_| None).collect(), logit_rows, scoring };
+            entered: vec![false; units.len()], pending: (0..units.len()).map(|_| None).collect(), logit_rows, scoring,
+            bms_prefill };
         let result = run_prefill_units(&mut hooks, &units, waves);
         for w in work.iter().flatten() {
             w.row_offset.set(0); w.logit_offset.set(0); w.position.set(0); w.units.set(false);
@@ -2716,6 +2939,9 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     pub(crate) fn packed_limits(&self) -> Option<crate::shared::prefill_packing::Limits> {
+        if self.kv_format.bms_layout().is_some() {
+            return None;
+        }
         packed_limits_for(
             self.gdn_banks.len(),
             self.hops.is_some(),
@@ -2748,6 +2974,7 @@ impl<'a> Qwen4Engine<'a> {
             && !sequences[..i].iter().any(|p| p.placement.slot == s.placement.slot)),
             "Qwen packed frontier or state-slot alias");
         crate::shared::experts::rtx::pair::submit_recoverable(|| self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(), |_| {
+            ensure!(self.bms.is_none(), "Qwen4 packed prefill is unsupported with BMS KV cache");
             ensure!(self.execution_stream() == self.gdn_banks[0].stream,
                 "Qwen packed tables must share the decode execution stream");
             // A sole lane issues all readers and writers in this stream's order.
@@ -3139,6 +3366,7 @@ impl<'a> Qwen4Engine<'a> {
         self.stage_table(w, &w.cache_lengths, &tables.cache_lengths)?;
         self.stage_table(w, &w.page_table, &tables.page_table)?;
         self.stage_table(w, &w.pool_table, &tables.pool_table)?;
+        self.stage_bms_slots(self.active_owner.get(), &tables, None)?;
         self.stage_table(w, &w.hidden_rows, &hidden_rows)?;
         match tokens {
             MtpTokens::Host(tokens) => self.stage_embedding(w, tokens, 1, &w.x, false)?,
@@ -3169,7 +3397,7 @@ impl<'a> Qwen4Engine<'a> {
         // The embedding branch joins every stream (unit injection), then the attention site.
         self.post_pre(w, dst, &mtp.layer, "attn", rows)?;
         let pages = packed.unwrap_or_else(|| w.attention_tables([0; 2], tables.page_width));
-        self.attend(w, &mtp.layer, kv.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, cap, &tables, pages)?;
+        self.attend(w, None, &mtp.layer, kv.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, cap, &tables, pages)?;
         self.post_pre(w, dst ^ 1, &mtp.layer, "mlp", rows)?;
         self.moe(w, self.cfg.layers, &mtp.layer, t, rows, decode)?;
         let mut out = dst;
@@ -3300,6 +3528,7 @@ impl<'a> Qwen4Engine<'a> {
         self.stage_table(w, &w.cache_lengths, &tables.cache_lengths)?;
         self.stage_table(w, &w.page_table, &tables.page_table)?;
         self.stage_table(w, &w.pool_table, &tables.pool_table)?;
+        self.stage_bms_slots(self.active_owner.get(), tables, None)?;
         match self.ple.as_ref().map(|p| p.mapped()) {
             // Gathers while the layers before the PLE layer are enqueued (`finish_ple`).
             Some(mapped) => {
@@ -3379,6 +3608,15 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     fn stage_step_tables(&self, w: &Workspace<'_>, tables: &StepTables) -> Result<()> {
+        self.stage_step_tables_with_bms(w, tables, None)
+    }
+
+    fn stage_step_tables_with_bms(
+        &self,
+        w: &Workspace<'_>,
+        tables: &StepTables,
+        bms_prefill: Option<(&std::ops::Range<usize>, usize)>,
+    ) -> Result<()> {
         self.stage_table(w, &w.positions, &tables.positions)?;
         self.stage_table(w, &w.rope_positions, &tables.rope_positions)?;
         self.stage_table(w, &w.block_rope_positions, &tables.block_rope_positions)?;
@@ -3392,6 +3630,7 @@ impl<'a> Qwen4Engine<'a> {
         if self.ple.as_ref().map(|p| p.mapped()).is_none() {
             self.stage_table(w, &w.ple_ids, &tables.ple_ids)?;
         }
+        self.stage_bms_slots(self.active_owner.get(), tables, bms_prefill)?;
         Ok(())
     }
 
@@ -4017,34 +4256,54 @@ impl<'a> Qwen4Engine<'a> {
         let cache = self.kv[index].as_ref().context("full attention layer without a record pool")?;
         let (keys, blocks) = self.index[index].as_ref().context("full attention layer without an index cache")?;
         let pages = w.attention_tables([0; 2], tables.page_width);
-        self.attend(w, layer, cache.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, cap, tables, pages)
+        self.attend(w, Some(index), layer, cache.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, cap, tables, pages)
     }
 
     fn packed_full(&self, w: &Workspace<'_>, index: usize, layer: &Qwen4Layer<'_>, rows: Scalar,
         tables: &StepTables, pages: AttentionTables) -> Result<()> {
         let cache = self.kv[index].as_ref().context("full attention layer without a record pool")?;
         let (keys, blocks) = self.index[index].as_ref().context("full attention layer without an index cache")?;
-        self.attend(w, layer, cache.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, "m4096", tables, pages)
+        self.attend(w, Some(index), layer, cache.buffer.ptr, keys.buffer.ptr, blocks.buffer.ptr, rows, "m4096", tables, pages)
     }
 
     /// Full attention of `layer` over the record pool `cache`, raw index keys
     /// `keys` and pooled block keys `blocks` (a target layer's or the MTP layer's).
     #[allow(clippy::too_many_arguments)]
-    fn attend(&self, w: &Workspace<'_>, layer: &Qwen4Layer<'_>, cache: *mut c_void, keys: *mut c_void,
+    fn attend(&self, w: &Workspace<'_>, global_layer: Option<usize>, layer: &Qwen4Layer<'_>, cache: *mut c_void, keys: *mut c_void,
         blocks: *mut c_void, rows: Scalar, cap: &str, tables: &StepTables, pages: AttentionTables) -> Result<()> {
         let mut pointers = vec![("x", w.live(&w.x, self.cfg.hidden * 2))];
         pointers.extend(Self::projection(layer, "w_in")?);
         pointers.push(("scratch", w.scratch.buffer.ptr));
         self.run(&self.program(layer, "attn_projection", cap), &pointers, &self.w8_scalars(layer, rows, cap))?;
         // The BF16 projection is the prefix of the same scratch allocation used by the fused producer.
-        let pointers = [("proj", w.scratch.buffer.ptr), ("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
+        let mut post_pointers = vec![("proj", w.scratch.buffer.ptr), ("q_norm", layer.ptr("q_norm")?), ("k_norm", layer.ptr("k_norm")?),
             ("iq_norm", layer.ptr("iq_norm")?), ("ik_norm", layer.ptr("ik_norm")?),
             ("rope_positions", w.row_table(&w.rope_positions, 12)),
             ("block_rope_positions", w.row_table(&w.block_rope_positions, 12)), ("kv_slots", w.row_table(&w.kv_slots, 8)),
             ("pool_slots", w.row_table(&w.pool_slots, 8)), ("kv_cache", cache), ("token_keys", keys),
             ("index_cache", blocks), ("query", w.query.buffer.ptr), ("gate", w.gate.buffer.ptr),
             ("index_q", w.index_q.buffer.ptr)];
-        self.run(&self.kv_program("attn_post"), &pointers, &[rows])?;
+        if let Some(bms) = &self.bms {
+            let layer_idx = global_layer.context("Qwen4 BMS does not support MTP attention")?;
+            let rank = bms.rank(self.active_owner.get()).context("Qwen4 BMS missing rank storage")?;
+            let layer_staging = rank.layer_staging_ptr(layer_idx)?;
+            let launch_stride = if tables.decode { 0i64 } else { rank.launch_rows_stride };
+            post_pointers.extend([
+                ("staging", layer_staging),
+                ("staging_slots", rank.staging_slots.buffer.ptr),
+                ("launch_rows", rank.launch_rows.buffer.ptr),
+            ]);
+            self.run(
+                &self.kv_program("attn_post"),
+                &post_pointers,
+                &[rows, Scalar::I64(rank.slot_stride), Scalar::I64(launch_stride)],
+            )?;
+            if !tables.decode {
+                bms.before_attention(layer_idx)?;
+            }
+        } else {
+            self.run(&self.kv_program("attn_post"), &post_pointers, &[rows])?;
+        }
         if tables.long {
             self.run(&format!("{}index_topk_{cap}", prefix(self.cfg.architecture)), &[("index_q", w.index_q.buffer.ptr),
                 ("positions", w.row_table(&w.positions, 8)), ("index_cache", blocks),
@@ -4058,6 +4317,12 @@ impl<'a> Qwen4Engine<'a> {
             ("indices", w.indices.buffer.ptr), ("out", w.attn.buffer.ptr), ("scratch", w.scratch.buffer.ptr)],
             &[rows, Scalar::I32(pages.width as i32), Scalar::I32(tables.page_stride as i32),
                 Scalar::I32(self.attention_plan.rows() as i32)])?;
+        if let Some(bms) = &self.bms {
+            if !tables.decode {
+                let layer_idx = global_layer.context("Qwen4 BMS does not support MTP attention")?;
+                bms.after_attention(layer_idx)?;
+            }
+        }
         let mut pointers = vec![("attn", w.attn.buffer.ptr), ("gate", w.gate.buffer.ptr)];
         pointers.extend(Self::projection(layer, "w_o")?);
         pointers.extend([("out", w.live(&w.delta, self.cfg.hidden * 2)), ("scratch", w.scratch.buffer.ptr)]);
@@ -4435,6 +4700,7 @@ struct UnitHooks<'e, 'w, 'p, 't, 'a, 'r, 'n> {
     pending: Vec<Option<crate::shared::mapped_table::PendingRows>>,
     logit_rows: usize,
     scoring: Option<crate::shared::probe::ScoringRows<'t>>,
+    bms_prefill: Option<(usize, usize, Vec<crate::shared::bms_seal::PrefillSealer>)>,
 }
 
 impl<'a, 'w> UnitHooks<'_, 'w, '_, '_, 'a, '_, '_> {
@@ -4445,7 +4711,14 @@ impl<'a, 'w> UnitHooks<'_, 'w, '_, '_, 'a, '_, '_> {
         let w = self.workspace(owner)?;
         w.row_offset.set(Workspace::unit_offset(unit.slot, shape.unit_rows as usize));
         w.position.set(self.tables[unit.index].positions[0] as usize);
-        self.engine.stage_step_tables(w, &self.tables[unit.index])
+        let prefill = self.bms_prefill.as_ref().map(|&(start, call_end, _)| {
+            (start + unit.rows.start..start + unit.rows.end, call_end)
+        });
+        self.engine.stage_step_tables_with_bms(
+            w,
+            &self.tables[unit.index],
+            prefill.as_ref().map(|(range, end)| (range, *end)),
+        )
     }
     fn enter(&mut self, index: usize, unit: &crate::shared::prefill_pipeline::Unit, posted: bool) -> Result<()> {
         let owner = self.owner(index);
@@ -4524,6 +4797,14 @@ impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_, '_, '_,
     }
     fn attention(&mut self, layer: usize, unit: &crate::shared::prefill_pipeline::Unit) -> Result<()> {
         let owner = self.owner(layer);
+        let _bms_prefill = match (&self.engine.bms, &self.bms_prefill) {
+            (Some(bms), Some((start, call_end, seals))) => Some(bms.enter_prefill(super::bms::ActivePrefill {
+                unit: start + unit.rows.start..start + unit.rows.end,
+                call_end: *call_end,
+                sealer: seals[unit.index].clone(),
+            })),
+            _ => None,
+        };
         self.engine.on_owner(owner, || {
             self.select(owner, unit)?;
             if !self.entered[unit.index] { self.enter(layer, unit, false)?; }
@@ -4610,6 +4891,29 @@ impl crate::shared::prefill_pipeline::PrefillHooks for UnitHooks<'_, '_, '_, '_,
         })
     }
     fn commit_unit(&mut self, _: &crate::shared::prefill_pipeline::Unit) -> Result<()> { Ok(()) }
+}
+
+fn slice_forced_bytes(
+    forced: Forced<'_>,
+    layer: usize,
+    row_start: usize,
+    row_end: usize,
+    total_rows: usize,
+    stream_row_bytes: usize,
+) -> Option<Vec<u8>> {
+    let bytes = forced?(layer)?;
+    let expected = total_rows.checked_mul(stream_row_bytes)?;
+    if bytes.len() != expected {
+        return Some(bytes);
+    }
+    Some(bytes[row_start * stream_row_bytes..row_end * stream_row_bytes].to_vec())
+}
+
+fn bms_split_head_rows(lead: usize, total: usize, logit_rows: usize) -> (usize, usize, usize) {
+    let head_first = total.saturating_sub(logit_rows);
+    let first_head = lead.saturating_sub(head_first);
+    let second_head = total.saturating_sub(head_first.max(lead));
+    (first_head, second_head, first_head)
 }
 
 fn packed_upload_error(error: anyhow::Error) -> anyhow::Error {
@@ -5643,6 +5947,10 @@ mod verify_invariance_tests {
         _spec: bool,
     ) -> Result<DecodeVerifyDispatch> {
         let decode_rows = cuteafd_loader::families::qwen4::decode_capacity(decode_rows);
+        if kv_format.bms_layout().is_some() {
+            ensure!(decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+                "{}", cuteafd_core::BmsError::DecodeRows(decode_rows));
+        }
         ensure!(live_rows > 0 && live_rows <= decode_rows, "decode step of {live_rows} rows");
         let cap = decode_cap_for(decode_rows);
         let ple = if !has_ple {
@@ -5809,5 +6117,33 @@ mod verify_invariance_tests {
         let logits = body.split_once("    fn logits(").unwrap().1
             .split_once("    /// Greedy tokens of the first `rows` logits rows").unwrap().0;
         assert!(logits.contains("crate::shared::target_head::launch("));
+    }
+
+    #[test]
+    fn bms_staging_and_split_prefill_invariants() {
+        // 1. No BMS staging call site hardcodes owner 0 (prevents duplicate / cross-device uploads).
+        let source = include_str!("engine.rs");
+        let body = source.split("\n#[cfg(test)]\nmod gather_recovery_tests").next().unwrap();
+        assert!(!body.contains("self.stage_bms_slots(0,"), "stage_bms_slots must never hardcode owner 0");
+
+        // 2. Teacher-forced mid-page split slices each layer's [t, HC, hidden] buffer into [0..lead] and [lead..t].
+        let row_bytes = 8usize;
+        let forced_fn = |layer: usize| -> Option<Vec<u8>> {
+            if layer != 3 { return None; }
+            Some((0u8..40).collect()) // 5 rows * 8 bytes
+        };
+        let forced: Forced<'_> = Some(&forced_fn);
+        assert_eq!(slice_forced_bytes(forced, 2, 0, 2, 5, row_bytes), None);
+        assert_eq!(slice_forced_bytes(forced, 3, 0, 2, 5, row_bytes), Some((0u8..16).collect()));
+        assert_eq!(slice_forced_bytes(forced, 3, 2, 5, 5, row_bytes), Some((16u8..40).collect()));
+        // Wrong-sized teacher buffer passes through unchanged so `step` reports the length error.
+        let short_fn = |_layer: usize| Some(vec![1u8, 2, 3]);
+        assert_eq!(slice_forced_bytes(Some(&short_fn), 0, 0, 2, 5, row_bytes), Some(vec![1u8, 2, 3]));
+
+        // 3. Split scoring head distribution across chunk 1 (0..lead) and chunk 2 (lead..total).
+        assert_eq!(bms_split_head_rows(58, 100, 100), (58, 42, 58));
+        assert_eq!(bms_split_head_rows(58, 100, 1), (0, 1, 0));
+        assert_eq!(bms_split_head_rows(58, 100, 42), (0, 42, 0));
+        assert_eq!(bms_split_head_rows(58, 100, 60), (18, 42, 18));
     }
 }

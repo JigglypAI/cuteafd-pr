@@ -20,7 +20,7 @@
 //! Each logical mark preserves global-layer ordering across owner-local arenas. Copies enqueue
 //! on the owning execution stream; drain retires work on every owner.
 use super::engine::{history_of, Allocator, Qwen4Engine, Qwen4Placement, BLOCK, INDEX_DIM, PAGE_ROWS,
-    UNIT_ROWS};
+    UNIT_PAGES, UNIT_ROWS};
 use crate::shared::memory::device::{Allocation, Device};
 use crate::shared::memory::Tag;
 use std::rc::Rc;
@@ -69,10 +69,14 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         let paged = engine.paged_buffers();
         ensure!(!paged.is_empty(), "{label} without a full-attention layer");
         let regions = engine.snapshot_regions(0);
-        let mark = MarkLayout::new(&regions.iter().map(|r| (r.device_id, r.bytes)).collect::<Vec<_>>())?;
+        let bms_regions = engine.bms_mark_regions(0)?;
+        let all_regions: Vec<_> = regions.iter().map(|r| (r.device_id, r.bytes))
+            .chain(bms_regions.iter().map(|(r, _)| (r.device_id, r.bytes))).collect();
+        let mark = MarkLayout::new(&all_regions)?;
         ensure!(mark.bytes > 0, "{label} without GDN state");
+        let unit_kv_bytes = UNIT_PAGES * engine.kv_page_bytes;
         Ok(FamilyLayout { page_rows: UNIT_ROWS, pages: engine.pool_pages,
-            page_bytes: paged.len() * (UNIT_ROWS * (engine.kv_record_bytes + KEY_BYTES) + POOL_PAGE_BYTES),
+            page_bytes: paged.len() * (unit_kv_bytes + UNIT_ROWS * KEY_BYTES + POOL_PAGE_BYTES),
             mark_bytes: mark.bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 })
     }
@@ -84,15 +88,18 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         let paged = engine.paged_buffers();
         ensure!(!paged.is_empty(), "{label} without a full-attention layer");
         let state_regions = engine.snapshot_regions(0);
-        for buffer in paged.iter().flatten().chain(&state_regions) {
+        let bms_regions = engine.bms_mark_regions(0)?;
+        for buffer in paged.iter().flatten().chain(&state_regions).chain(bms_regions.iter().map(|(b, _)| b)) {
             engine.state_stream(buffer.device_id)?;
         }
         for [records, keys, pools] in &paged {
-            ensure!(records.bytes >= engine.pages * PAGE_ROWS * engine.kv_record_bytes
+            ensure!(records.bytes >= engine.pages * engine.kv_page_bytes
                 && keys.bytes >= engine.pages * PAGE_ROWS * KEY_BYTES
                 && pools.bytes >= engine.pool_pages * POOL_PAGE_BYTES, "attention cache buffers smaller than the units");
         }
-        let mark_layout = MarkLayout::new(&state_regions.iter().map(|r| (r.device_id, r.bytes)).collect::<Vec<_>>())?;
+        let all_regions: Vec<_> = state_regions.iter().map(|r| (r.device_id, r.bytes))
+            .chain(bms_regions.iter().map(|(r, _)| (r.device_id, r.bytes))).collect();
+        let mark_layout = MarkLayout::new(&all_regions)?;
         let mark_bytes = mark_layout.bytes;
         ensure!(mark_bytes > 0, "{label} without GDN state");
         let slots = slots(mark_bytes);
@@ -114,7 +121,8 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
     }
 
     pub fn page_bytes(&self) -> usize {
-        self.paged.len() * (UNIT_ROWS * (self.engine.kv_record_bytes + KEY_BYTES) + POOL_PAGE_BYTES)
+        let unit_kv_bytes = UNIT_PAGES * self.engine.kv_page_bytes;
+        self.paged.len() * (unit_kv_bytes + UNIT_ROWS * KEY_BYTES + POOL_PAGE_BYTES)
     }
 
     pub fn slots(&self) -> usize {
@@ -140,9 +148,10 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
     /// The device ranges of one unit, per paged layer: records, raw index keys, pooled keys.
     fn unit_ranges(&self, unit: u32) -> Result<Vec<CuteafdDeviceBuffer>> {
         let unit = unit as usize;
+        let unit_kv_bytes = UNIT_PAGES * self.engine.kv_page_bytes;
         let mut out = Vec::with_capacity(3 * self.paged.len());
         for &[records, keys, pools] in &self.paged {
-            out.push(view(records, unit * UNIT_ROWS * self.engine.kv_record_bytes, UNIT_ROWS * self.engine.kv_record_bytes)?);
+            out.push(view(records, unit * unit_kv_bytes, unit_kv_bytes)?);
             out.push(view(keys, unit * UNIT_ROWS * KEY_BYTES, UNIT_ROWS * KEY_BYTES)?);
             out.push(view(pools, unit * POOL_PAGE_BYTES, POOL_PAGE_BYTES)?);
         }
@@ -164,17 +173,37 @@ impl<'e, 'a> Qwen4Prefix<'e, 'a> {
         }).collect()
     }
 
-    /// Copy global state-region order without inter-device copies or approximation.
+    /// Copy global state-region order (plus any BMS open-page staging segments) without
+    /// inter-device copies or approximation.
     fn move_mark(&self, slot: MarkSlot, state: i32, capture: bool) -> Result<()> {
+        self.move_mark_at(slot, state, 0, capture)
+    }
+
+    fn move_mark_at(&self, slot: MarkSlot, state: i32, len: usize, capture: bool) -> Result<()> {
         ensure!(state >= 0 && (state as usize) < self.engine.slots, "state slot {state} of {}", self.engine.slots);
-        let regions = self.engine.snapshot_regions(state as usize);
+        let state_idx = state as usize;
+        let regions = self.engine.snapshot_regions(state_idx);
+        let bms_regions = self.engine.bms_mark_regions(state_idx)?;
         let marks = self.mark_buffers(slot)?;
-        ensure!(regions.len() == marks.len(), "Qwen snapshot region count changed");
+        ensure!(regions.len() + bms_regions.len() == marks.len(), "Qwen snapshot region count changed");
+        let (state_marks, bms_marks) = marks.split_at(regions.len());
         let mut copies = Copies::new();
-        for (region, mark) in regions.into_iter().zip(marks) {
+        for (region, &mark) in regions.into_iter().zip(state_marks) {
             if capture { self.copy(&mut copies, mark, region)?; } else { self.copy(&mut copies, region, mark)?; }
         }
-        self.submit(&copies)
+        self.submit(&copies)?;
+        for ((slot_buf, segment), &mark_buf) in bms_regions.into_iter().zip(bms_marks) {
+            let owner = self.owners.iter().position(|&device| device == slot_buf.device_id)
+                .context("Qwen BMS snapshot device without an execution owner")?;
+            // SAFETY: `slot_buf` and `mark_buf` are checked views of live rank staging and mark
+            // arenas, drained before callers reuse either buffer.
+            unsafe {
+                crate::shared::bms_kernels::copy_open_page(
+                    &self.copies, self.engine.library, owner, segment, slot_buf, mark_buf, len, capture,
+                )?;
+            }
+        }
+        Ok(())
     }
 
 }
@@ -207,7 +236,13 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
     type Placement = Qwen4Placement;
 
     fn write_frontier(&self, len: usize) -> usize {
-        if self.engine.weights.mtp.is_some() { len.saturating_sub(1) } else { len }
+        if self.engine.kv_format.bms_layout().is_some() {
+            cuteafd_core::bms_write_frontier(len)
+        } else if self.engine.weights.mtp.is_some() {
+            len.saturating_sub(1)
+        } else {
+            len
+        }
     }
 
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
@@ -270,7 +305,7 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
             return Err(format!("capture at {len}: the placement holds {} rows, its state {}", placement.len,
                 placement.state_len).into());
         }
-        Ok(self.move_mark(slot, placement.slot, true)?)
+        Ok(self.move_mark_at(slot, placement.slot, len, true)?)
     }
 
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Qwen4Placement, len: usize) -> Result<(), BoxError> {
@@ -289,12 +324,38 @@ impl PrefixFamily<Frontier> for Qwen4Prefix<'_, '_> {
 
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
         let blocks = copy.rows / BLOCK;
+        let bms = self.engine.kv_format.bms_layout().is_some();
+        let unit_kv_bytes = UNIT_PAGES * self.engine.kv_page_bytes;
         let mut copies = Copies::new();
         for &[records, keys, pools] in &self.paged {
-            for (buffer, row) in [(records, self.engine.kv_record_bytes), (keys, KEY_BYTES)] {
-                self.copy(&mut copies, view(buffer, copy.to as usize * UNIT_ROWS * row, copy.rows * row)?,
-                    view(buffer, copy.from as usize * UNIT_ROWS * row, copy.rows * row)?)?;
+            if bms {
+                let full_pages = copy.rows / PAGE_ROWS;
+                let rem = copy.rows % PAGE_ROWS;
+                let from_base = copy.from as usize * unit_kv_bytes;
+                let to_base = copy.to as usize * unit_kv_bytes;
+                if full_pages > 0 {
+                    let bytes = full_pages * self.engine.kv_page_bytes;
+                    self.copy(&mut copies, view(records, to_base, bytes)?, view(records, from_base, bytes)?)?;
+                }
+                if rem > 0 {
+                    let sub_offset = full_pages * self.engine.kv_page_bytes;
+                    let rec_bytes = rem * self.engine.kv_record_bytes;
+                    self.copy(&mut copies, view(records, to_base + sub_offset, rec_bytes)?,
+                        view(records, from_base + sub_offset, rec_bytes)?)?;
+                    let hdr_offset = PAGE_ROWS * self.engine.kv_record_bytes;
+                    let hdr_bytes = self.engine.kv_page_bytes - hdr_offset;
+                    if hdr_bytes > 0 {
+                        self.copy(&mut copies, view(records, to_base + sub_offset + hdr_offset, hdr_bytes)?,
+                            view(records, from_base + sub_offset + hdr_offset, hdr_bytes)?)?;
+                    }
+                }
+            } else {
+                let row = self.engine.kv_record_bytes;
+                self.copy(&mut copies, view(records, copy.to as usize * UNIT_ROWS * row, copy.rows * row)?,
+                    view(records, copy.from as usize * UNIT_ROWS * row, copy.rows * row)?)?;
             }
+            self.copy(&mut copies, view(keys, copy.to as usize * UNIT_ROWS * KEY_BYTES, copy.rows * KEY_BYTES)?,
+                view(keys, copy.from as usize * UNIT_ROWS * KEY_BYTES, copy.rows * KEY_BYTES)?)?;
             // The complete blocks' pooled keys.
             if blocks > 0 {
                 let (from, to) = (copy.from as usize * POOL_PAGE_BYTES, copy.to as usize * POOL_PAGE_BYTES);
@@ -395,7 +456,21 @@ fn paged_rows(family: &Qwen4Prefix<'_, '_>, placement: &Qwen4Placement, len: usi
         let rows = (len - u * UNIT_ROWS).min(UNIT_ROWS);
         let unit_blocks = (blocks.saturating_sub(u * PAGE_ROWS)).min(PAGE_ROWS);
         for ranges in family.unit_ranges(unit)?.chunks_exact(3).take(layers) {
-            out.extend_from_slice(&download(family.engine, ranges[0])?[..rows * family.engine.kv_record_bytes]);
+            if family.engine.kv_format.bms_layout().is_some() {
+                let raw = download(family.engine, ranges[0])?;
+                let full_pages = rows / PAGE_ROWS;
+                let rem = rows % PAGE_ROWS;
+                let page_bytes = family.engine.kv_page_bytes;
+                out.extend_from_slice(&raw[..full_pages * page_bytes]);
+                if rem > 0 {
+                    let sub = full_pages * page_bytes;
+                    out.extend_from_slice(&raw[sub..sub + rem * family.engine.kv_record_bytes]);
+                    let hdr = sub + PAGE_ROWS * family.engine.kv_record_bytes;
+                    out.extend_from_slice(&raw[hdr..sub + page_bytes]);
+                }
+            } else {
+                out.extend_from_slice(&download(family.engine, ranges[0])?[..rows * family.engine.kv_record_bytes]);
+            }
             out.extend_from_slice(&download(family.engine, ranges[1])?[..rows * KEY_BYTES]);
             out.extend_from_slice(&download(family.engine, ranges[2])?[..unit_blocks * BLOCK_KEY_BYTES]);
         }

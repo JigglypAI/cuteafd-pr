@@ -1,0 +1,602 @@
+//! Dense Qwen (`qwen3_5` / `qwen3_8`) Option (a) BMS runtime wiring (RFC #402, sparkinfer
+//! `gqa_bms_seal.py` & `_mimo_kernels.py`):
+//! - unrotated `GQA_KV_CACHE=i4m` / `i8:i4m` pages (64 K1 records + 4 `sealkv_i4` headers per
+//!   page; 1 page per 64-row allocation unit);
+//! - five required AOT exports per prefix (`qwen35_` / `qwen38_`): `attn_post`, `full_gqa`
+//!   (`_m64`, `_m4096`), `bms_seal` (`mode="staging"`), and `bms_seal_from`
+//!   (`mode="launch_rows"`), checked early before weight load via [`require_programs`];
+//! - per-rank named device owners (`kv bms open pages`, `kv bms launch rows`, `kv bms seal list`,
+//!   `kv bms staging slots`), shared [`ProgramSealer`] (`SealOwner::Rows`), and prefix open-page marks.
+use crate::shared::bms_kernels::{
+    bind_seals, launch_rows_stride, staging_slot_stride, ProgramSealer, RankSealer, SealLayer, SealOwner,
+};
+use crate::shared::bms_seal::{BmsPageSealer, PrefillSealer};
+use crate::shared::memory::device::{Allocation, Device};
+use crate::shared::memory::Tag;
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{
+    prefill_stages, BmsKernelsNotExported, BmsMarkSegment, GqaRowServingLayout,
+    KV_BMS_LAUNCH_ROWS_OWNER, KV_BMS_SEAL_LIST_OWNER, KV_BMS_SEAL_ROWS, KV_BMS_STAGING_OWNER,
+    KV_BMS_STAGING_SLOTS_OWNER,
+};
+use cuteafd_ffi::programs::Programs;
+use cuteafd_ffi::CuteafdDeviceBuffer;
+use cuteafd_loader::families::qwen3_5::Qwen35Config;
+#[cfg(test)]
+use cuteafd_loader::placement::families::qwen3_5::bms_programs;
+use cuteafd_loader::placement::families::qwen3_5::{require_bms_programs, DenseBmsRank};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::ops::Range;
+use std::rc::Rc;
+
+type Dev<'a> = Rc<Allocation<'a>>;
+
+/// Every BMS program dense Qwen requires for `layout`; empty for non-BMS layouts.
+#[cfg(test)]
+pub(super) fn programs(prefix: &'static str, layout: GqaRowServingLayout) -> Vec<String> {
+    bms_programs(prefix, layout)
+}
+
+/// Fail closed with [`BmsKernelsNotExported`] while the manifest lacks any required BMS program.
+pub(super) fn require_programs(
+    prefix: &'static str,
+    layout: GqaRowServingLayout,
+    exported: impl Fn(&str) -> bool,
+) -> Result<(), BmsKernelsNotExported> {
+    require_bms_programs(prefix, layout, exported)
+}
+
+/// Canonical shared GQA seal owner for dense Qwen (`kv_heads=4, head_dim=256`).
+pub(super) fn seal_owner(cfg: &Qwen35Config, layout: GqaRowServingLayout) -> Result<SealOwner> {
+    let bms = layout.bms_layout().context("dense Qwen BMS seal owner without BMS layout")?;
+    ensure!(!bms.rotated(), "dense Qwen rotated BMS layout {} is unsupported", bms.label());
+    Ok(SealOwner::Rows {
+        layout: bms,
+        kv_heads: cfg.kv_heads,
+        k_dim: cfg.head_dim,
+        v_dim: cfg.head_dim,
+    })
+}
+
+/// Compute `staging_slots: [rows] i32` for one `attn_post` launch (SparkInfer Option (a)):
+/// - on decode/verify (`prefill == None`): every active row stages in its request slot, and no
+///   two rows of the same request slot may cross a 64-token page boundary;
+/// - on prefill (`prefill == Some((unit, call_end))`): rows of pages sealed from staging
+///   ([`prefill_stages`]) stage in their request slot; rows of interior complete pages pass `-1`
+///   so `attn_post` skips `staging` and writes only `launch_rows`.
+pub(super) fn staging_slots(
+    positions: &[i64],
+    slots: &[i32],
+    prefill: Option<(&Range<usize>, usize)>,
+) -> Result<Vec<i32>> {
+    ensure!(positions.len() == slots.len(), "dense Qwen BMS staging_slots length mismatch");
+    let mut out = Vec::with_capacity(positions.len());
+    let mut active_page: Vec<(i32, usize)> = Vec::new();
+    for (&pos, &slot) in positions.iter().zip(slots) {
+        if pos < 0 || slot < 0 {
+            out.push(-1);
+            continue;
+        }
+        let position = usize::try_from(pos)?;
+        let staged = prefill.is_none_or(|(unit, end)| prefill_stages(position, unit, end));
+        if staged {
+            let page = position / KV_BMS_SEAL_ROWS;
+            if let Some(&(_, seen)) = active_page.iter().find(|&&(s, _)| s == slot) {
+                ensure!(
+                    seen == page,
+                    "dense Qwen BMS launch stages slot {slot} across 64-token pages {seen} and {page}"
+                );
+            } else {
+                active_page.push((slot, page));
+            }
+            out.push(slot);
+        } else {
+            out.push(-1);
+        }
+    }
+    Ok(out)
+}
+
+/// Build the per-unit [`PrefillSealer`] for one dense prefill unit `unit` (absolute positions)
+/// of a prefill call ending at `call_end` (dense Qwen allocates 64-row pages).
+pub(super) fn unit_sealer(
+    slot: i32,
+    units: &[u32],
+    unit: Range<usize>,
+    call_end: usize,
+) -> Result<PrefillSealer> {
+    let mut sealer = PrefillSealer::default();
+    sealer.member(slot, units, KV_BMS_SEAL_ROWS, unit, call_end, 0)?;
+    Ok(sealer)
+}
+
+/// Active prefill BMS context set around a prefill unit launch and cleared afterward.
+#[derive(Debug, Clone)]
+pub(super) struct ActivePrefill {
+    pub sealer: PrefillSealer,
+}
+
+/// RAII guard that installs an [`ActivePrefill`] on `slot` and unconditionally clears it on drop
+/// (normal return, `?` error exit, or unwind).
+pub(super) struct ActivePrefillGuard<'g> {
+    slot: &'g RefCell<Option<ActivePrefill>>,
+}
+
+impl<'g> ActivePrefillGuard<'g> {
+    pub(super) fn enter(slot: &'g RefCell<Option<ActivePrefill>>, active: ActivePrefill) -> Self {
+        *slot.borrow_mut() = Some(active);
+        Self { slot }
+    }
+}
+
+impl Drop for ActivePrefillGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.borrow_mut() = None;
+    }
+}
+
+/// One coordinator rank's admitted Option (a) BMS allocations.
+pub(super) struct DenseBmsRankStorage<'a> {
+    pub plan: DenseBmsRank,
+    pub device: Device<'a>,
+    pub stream: *mut c_void,
+    pub staging: Dev<'a>,
+    pub launch_rows: Dev<'a>,
+    pub seal_list: Dev<'a>,
+    pub staging_slots: Dev<'a>,
+    /// BF16 elements between consecutive request slots in `staging`.
+    pub slot_stride: i64,
+    /// BF16 elements between consecutive rows in `launch_rows` (`staging_channels`).
+    pub launch_rows_stride: i64,
+    /// Global layer index -> local full-attention ordinal on this rank (`None` if not owned/not full).
+    pub layer_ordinals: Vec<Option<usize>>,
+}
+
+impl<'a> DenseBmsRankStorage<'a> {
+    /// Device pointer to `(slot=0, local_layer)` in `self.staging`.
+    pub(super) fn layer_staging_ptr(&self, global_layer: usize) -> Result<*mut c_void> {
+        let ordinal = self
+            .layer_ordinals
+            .get(global_layer)
+            .copied()
+            .flatten()
+            .with_context(|| format!("dense Qwen BMS layer {global_layer} is not a full layer on this rank"))?;
+        let offset = self
+            .plan
+            .staging
+            .offset(0, ordinal)
+            .context("dense Qwen BMS layer staging offset overflow")?;
+        Ok(self.staging.buffer.ptr.wrapping_byte_add(offset))
+    }
+
+    /// View of request `slot`'s open-page mark segment (`[owned_full_layers, 64, C]`) in `self.staging`.
+    pub(super) fn slot_mark_view(&self, slot: usize) -> Result<(CuteafdDeviceBuffer, BmsMarkSegment)> {
+        let segment = self.plan.mark_segment();
+        let bytes = segment.checked_bytes().context("dense Qwen BMS mark bytes")?;
+        let offset = self
+            .plan
+            .staging
+            .offset(slot, 0)
+            .with_context(|| format!("dense Qwen BMS slot {slot} outside staging"))?;
+        let view = crate::shared::prefix::view(self.staging.buffer, offset, bytes)?;
+        Ok((view, segment))
+    }
+
+    /// Upload `staging_slots` (`i32 [rows]`) stream-ordered via the startup-reserved pinned staging.
+    pub(super) fn upload_staging_slots(&self, slots: &[i32]) -> Result<()> {
+        let bytes = slots.len() * std::mem::size_of::<i32>();
+        ensure!(
+            bytes <= self.staging_slots.buffer.bytes,
+            "dense Qwen BMS staging_slots ({} rows, {bytes} B) exceed admitted buffer ({} B)",
+            slots.len(),
+            self.staging_slots.buffer.bytes
+        );
+        // SAFETY: `slots` is POD `i32` viewed as bytes for stream-ordered H2D copy.
+        let raw = unsafe { std::slice::from_raw_parts(slots.as_ptr().cast::<u8>(), bytes) };
+        // SAFETY: `self.staging_slots` was reserved on `self.stream` at startup.
+        self.device
+            .run(|| unsafe { self.device.library.copy_h2d_reserved(self.staging_slots.buffer, raw, self.stream) })
+    }
+
+    /// Zero one request slot's open-page staging slice on the rank's execution stream.
+    pub(super) fn zero_slot(&self, slot: usize) -> Result<()> {
+        let (view, _) = self.slot_mark_view(slot)?;
+        // SAFETY: `view` is a checked slice of `self.staging` live for the engine's lifetime.
+        self.device
+            .run(|| unsafe { self.device.library.cuda_zero_bytes_async(view, view.bytes, self.stream) })
+    }
+
+    /// Measured device allocation sizes `[staging, launch_rows, seal_list, staging_slots]`.
+    pub(super) fn allocated_bytes(&self) -> [usize; 4] {
+        [
+            self.staging.buffer.bytes,
+            self.launch_rows.buffer.bytes,
+            self.seal_list.buffer.bytes,
+            self.staging_slots.buffer.bytes,
+        ]
+    }
+}
+
+/// Complete Option (a) BMS runtime state owned by [`super::engine::DenseEngine`].
+pub(super) struct DenseBms<'a> {
+    // Drop sealer before the rank allocations whose pointers it references (`RankSealer::new`).
+    sealer: ProgramSealer<'a>,
+    pub ranks: Vec<Option<DenseBmsRankStorage<'a>>>,
+    active_prefill: RefCell<Option<ActivePrefill>>,
+}
+
+impl<'a> DenseBms<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        cfg: &Qwen35Config,
+        prefix: &'static str,
+        layout: GqaRowServingLayout,
+        ranks: &[(Device<'a>, &'a Programs<'a>, *mut c_void)],
+        owners: &[usize],
+        kv: &[Option<Dev<'a>>],
+        pages: usize,
+        slots: usize,
+    ) -> Result<Self> {
+        let bms = layout.bms_layout().context("DenseBms::new without BMS layout")?;
+        let suffix = bms.program_suffix();
+        let owner = seal_owner(cfg, layout)?;
+        let expected_pool_bytes = pages
+            .checked_mul(owner.geometry().page.stride())
+            .context("dense Qwen BMS pool bytes overflow")?;
+        let mut rank_storages = Vec::with_capacity(ranks.len());
+        let mut rank_sealers = Vec::with_capacity(ranks.len());
+
+        for (rank_idx, &(device, programs, stream)) in ranks.iter().enumerate() {
+            let mut layer_ordinals = vec![None; kv.len()];
+            let mut owned_full = 0usize;
+            for (global_layer, kv_opt) in kv.iter().enumerate() {
+                if kv_opt.is_some() && owners[global_layer] == rank_idx {
+                    layer_ordinals[global_layer] = Some(owned_full);
+                    owned_full += 1;
+                }
+            }
+            let Some(plan) = DenseBmsRank::for_layers(cfg, owned_full, slots, layout)? else {
+                rank_storages.push(None);
+                continue;
+            };
+            let _scope = device.enter()?;
+            let zeroed = |owner_name: &str, bytes: usize, tag: Tag| -> Result<Dev<'a>> {
+                let _owner = cuteafd_ffi::memory_ledger::owner(owner_name);
+                let alloc = Rc::new(Allocation::new(device, bytes, tag)?);
+                device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
+                Ok(alloc)
+            };
+            let staging = zeroed(KV_BMS_STAGING_OWNER, usize::try_from(plan.staging_bytes()?)?, Tag::kv("qwen35/bms-open-pages"))?;
+            let launch_buf = zeroed(KV_BMS_LAUNCH_ROWS_OWNER, usize::try_from(plan.launch_rows_bytes()?)?, Tag::workspace("qwen35/bms-launch-rows"))?;
+            let seal_list = zeroed(KV_BMS_SEAL_LIST_OWNER, usize::try_from(plan.seal_list_bytes()?)?, Tag::workspace("qwen35/bms-seal-list"))?;
+            let staging_slots = zeroed(KV_BMS_STAGING_SLOTS_OWNER, usize::try_from(plan.staging_slots_bytes())?, Tag::workspace("qwen35/bms-staging-slots"))?;
+            // SAFETY: `staging_slots` and `stream` belong to `device` and stay owned inside `DenseBms`.
+            unsafe { device.library.reserve_h2d_ordered(staging_slots.buffer, stream)? };
+
+            let seal_programs = bind_seals(device, programs, prefix, suffix, owner)?;
+            let mut seal_layers = vec![None; kv.len()];
+            for (global_layer, &ordinal) in layer_ordinals.iter().enumerate() {
+                if let Some(local_idx) = ordinal {
+                    let pool = kv[global_layer].as_ref().context("dense Qwen BMS missing KV pool")?.buffer;
+                    ensure!(
+                        pool.bytes == expected_pool_bytes,
+                        "dense Qwen BMS layer {global_layer} pool ({} B) differs from {pages} pages ({expected_pool_bytes} B)",
+                        pool.bytes
+                    );
+                    let offset = plan.staging.offset(0, local_idx).context("dense Qwen BMS staging offset")?;
+                    seal_layers[global_layer] = Some(SealLayer {
+                        staging: staging.buffer.ptr.wrapping_byte_add(offset),
+                        rows: launch_buf.buffer.ptr,
+                        pools: vec![pool],
+                    });
+                }
+            }
+            let slot_stride = staging_slot_stride(plan.staging)?;
+            let launch_stride = launch_rows_stride(plan.staging, true)?;
+            // SAFETY: every buffer belongs to `device` and remains pinned inside `DenseBms` (and
+            // `DenseEngine::kv`, declared after `bms`) for the lifetime of `ProgramSealer`.
+            let rank_sealer = unsafe {
+                RankSealer::new(
+                    device,
+                    stream,
+                    seal_programs,
+                    seal_list.buffer,
+                    slot_stride,
+                    seal_layers,
+                )?
+            }
+            .with_pool_rows(KV_BMS_SEAL_ROWS)?
+            .with_launch_rows(plan.launch_rows.rows)?;
+            rank_sealers.push(rank_sealer);
+            rank_storages.push(Some(DenseBmsRankStorage {
+                plan,
+                device,
+                stream,
+                staging,
+                launch_rows: launch_buf,
+                seal_list,
+                staging_slots,
+                slot_stride,
+                launch_rows_stride: launch_stride,
+                layer_ordinals,
+            }));
+        }
+        Ok(Self {
+            sealer: ProgramSealer::new(rank_sealers),
+            ranks: rank_storages,
+            active_prefill: RefCell::new(None),
+        })
+    }
+
+    pub(super) fn sealer(&self) -> &dyn BmsPageSealer {
+        &self.sealer
+    }
+
+    pub(super) fn rank(&self, owner: usize) -> Option<&DenseBmsRankStorage<'a>> {
+        self.ranks.get(owner).and_then(Option::as_ref)
+    }
+
+    pub(super) fn is_prefill(&self) -> bool {
+        self.active_prefill.borrow().is_some()
+    }
+
+    pub(super) fn enter_prefill(&self, active: ActivePrefill) -> ActivePrefillGuard<'_> {
+        ActivePrefillGuard::enter(&self.active_prefill, active)
+    }
+
+    pub(super) fn upload_staging_slots(
+        &self,
+        positions: &[i64],
+        slots: &[i32],
+        prefill: Option<(&Range<usize>, usize)>,
+    ) -> Result<()> {
+        let computed = staging_slots(positions, slots, prefill)?;
+        for rank in self.ranks.iter().flatten() {
+            rank.upload_staging_slots(&computed)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn mark_regions(&self, slot: usize) -> Result<Vec<(CuteafdDeviceBuffer, BmsMarkSegment)>> {
+        let mut out = Vec::new();
+        for rank in self.ranks.iter().flatten() {
+            out.push(rank.slot_mark_view(slot)?);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn zero_slot(&self, slot: usize) -> Result<()> {
+        for rank in self.ranks.iter().flatten() {
+            rank.zero_slot(slot)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn before_attention(&self, global_layer: usize) -> Result<()> {
+        let guard = self.active_prefill.borrow();
+        if let Some(active) = guard.as_ref() {
+            active.sealer.before_attention(&self.sealer, global_layer)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn after_attention(&self, global_layer: usize) -> Result<()> {
+        let guard = self.active_prefill.borrow();
+        if let Some(active) = guard.as_ref() {
+            active.sealer.after_attention(&self.sealer, global_layer)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_allocated(&self, rank_idx: usize, expected: Option<DenseBmsRank>) -> Result<()> {
+        match (self.rank(rank_idx), expected) {
+            (None, None) => Ok(()),
+            (Some(actual), Some(plan)) => {
+                let expected_bytes = [
+                    usize::try_from(plan.staging_bytes()?)?,
+                    usize::try_from(plan.launch_rows_bytes()?)?,
+                    usize::try_from(plan.seal_list_bytes()?)?,
+                    usize::try_from(plan.staging_slots_bytes())?,
+                ];
+                ensure!(
+                    actual.allocated_bytes() == expected_bytes,
+                    "dense Qwen rank {rank_idx} BMS allocations {:?} differ from admitted {expected_bytes:?}",
+                    actual.allocated_bytes()
+                );
+                Ok(())
+            }
+            (actual, expected) => anyhow::bail!(
+                "dense Qwen rank {rank_idx} BMS presence mismatch: allocated={}, admitted={}",
+                actual.is_some(),
+                expected.is_some()
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_core::{GqaBmsKvLayout, PhysicalKvLayout};
+    use cuteafd_loader::families::qwen::{GdnGeometry, GdnOutputGate, HybridAttention};
+
+    fn qwen38_cfg() -> Qwen35Config {
+        let mut attention = Vec::with_capacity(64);
+        for i in 0..64 {
+            attention.push(if (i + 1) % 4 == 0 {
+                HybridAttention::Full
+            } else {
+                HybridAttention::Gdn
+            });
+        }
+        Qwen35Config {
+            hidden: 5120,
+            intermediate: 17408,
+            vocab: 248320,
+            attention,
+            heads: 24,
+            kv_heads: 4,
+            head_dim: 256,
+            gdn: GdnGeometry {
+                key_heads: 16,
+                value_heads: 48,
+                key_dim: 128,
+                value_dim: 128,
+                conv_kernel: 4,
+                output_gate: GdnOutputGate::Silu,
+            },
+            rope_dim: 64,
+            rope_theta: 1e7,
+            rms_norm_eps: 1e-6,
+            max_context: 262144,
+            mtp_layers: 1,
+            tied_embeddings: false,
+        }
+    }
+
+    #[test]
+    fn dense_qwen_bms_programs_match_upstream_sparkinfer_exports() {
+        for prefix in ["qwen35", "qwen38"] {
+            for &layout in GqaRowServingLayout::ALL {
+                assert!(programs(prefix, layout).is_empty(), "{prefix} {layout}");
+                assert_eq!(require_programs(prefix, layout, |_| false), Ok(()));
+            }
+            for (layout, suffix, choice) in [
+                (GqaRowServingLayout::I4m, "_kv_i4m", "i4m"),
+                (GqaRowServingLayout::I8I4m, "_kv_i8_i4m", "i8:i4m"),
+            ] {
+                let want = vec![
+                    format!("{prefix}_attn_post{suffix}"),
+                    format!("{prefix}_full_gqa{suffix}_m64"),
+                    format!("{prefix}_full_gqa{suffix}_m4096"),
+                    format!("{prefix}_bms_seal{suffix}"),
+                    format!("{prefix}_bms_seal_from{suffix}"),
+                ];
+                assert_eq!(programs(prefix, layout), want);
+                let err = require_programs(prefix, layout, |_| false).unwrap_err();
+                assert_eq!(err.family, "qwen3_5");
+                assert_eq!(err.key, "GQA_KV_CACHE");
+                assert_eq!(err.choice, choice);
+                assert_eq!(err.missing, want.join(", "));
+                assert_eq!(require_programs(prefix, layout, |name| want.iter().any(|w| w == name)), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn dense_qwen_bms_staging_slots_skip_interior_pages_and_guard_crossings() -> Result<()> {
+        let pos: Vec<i64> = (0..130).collect();
+        let slots = vec![1i32; 130];
+        let unit = 0..130;
+        let out = staging_slots(&pos, &slots, Some((&unit, 130)))?;
+        assert!(out[..128].iter().all(|&s| s == -1));
+        assert!(out[128..].iter().all(|&s| s == 1));
+
+        // Mid-page resume 70..128 of call ending at 256: every row stages in slot 0.
+        let rpos: Vec<i64> = (70..128).collect();
+        let rslots = vec![0i32; 58];
+        let runit = 70..128;
+        let out = staging_slots(&rpos, &rslots, Some((&runit, 256)))?;
+        assert!(out.iter().all(|&s| s == 0));
+
+        // Decode/verify: each active row stages in its slot; same-slot page crossing fails closed.
+        assert_eq!(staging_slots(&[62, 63, 64, -1], &[0, 0, 1, 2], None)?, vec![0, 0, 1, -1]);
+        assert!(staging_slots(&[63, 64], &[0, 0], None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dense_qwen_bms_rank_geometry_and_mark_bytes_match_sparkinfer() -> Result<()> {
+        let cfg = qwen38_cfg();
+        let full_layers = cfg.full_layer_count();
+        assert_eq!(full_layers, 16);
+        for (layout, bms, stride, channels) in [
+            (GqaRowServingLayout::I4m, GqaBmsKvLayout::I4m, 74_880usize, 2048usize),
+            (GqaRowServingLayout::I8I4m, GqaBmsKvLayout::I8I4m, 106_560, 1024),
+        ] {
+            let geom = seal_owner(&cfg, layout)?.geometry();
+            assert_eq!(geom.page.stride(), stride);
+            assert_eq!(geom.channels, channels);
+            assert_eq!(geom.kv_format, bms.label());
+            assert_eq!(layout.page_bytes(cfg.kv_heads, cfg.head_dim, 64), stride);
+            assert_eq!(cfg.full_kv_page_bytes(layout, 64), full_layers * stride);
+            let rank = DenseBmsRank::for_layers(&cfg, full_layers, 8, layout)?.unwrap();
+            assert_eq!(rank.staging_bytes()?, (8 * full_layers * 64 * channels * 2) as u64);
+            assert_eq!(rank.launch_rows_bytes()?, (4096 * channels * 2) as u64);
+            assert_eq!(rank.seal_list_bytes()?, ((8 + 4096 / 64) * cuteafd_core::KV_BMS_SEAL_ENTRY_BYTES) as u64);
+            assert_eq!(rank.staging_slots_bytes(), (4096 * 4) as u64);
+            assert_eq!(rank.mark_segment().bytes(), full_layers * 64 * channels * 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_qwen_bms_active_prefill_guard_clears_on_return_and_error() -> Result<()> {
+        let slot = RefCell::new(None);
+        let sealer = unit_sealer(0, &[0], 0..64, 64)?;
+        let err = (|| -> Result<()> {
+            let _guard = ActivePrefillGuard::enter(&slot, ActivePrefill { sealer: sealer.clone() });
+            assert!(slot.borrow().is_some());
+            anyhow::bail!("simulated embed/layer failure");
+        })();
+        assert!(err.is_err());
+        assert!(slot.borrow().is_none(), "ActivePrefillGuard must clear on error exit");
+        {
+            let _guard = ActivePrefillGuard::enter(&slot, ActivePrefill { sealer });
+            assert!(slot.borrow().is_some());
+        }
+        assert!(slot.borrow().is_none(), "ActivePrefillGuard must clear on normal drop");
+        Ok(())
+    }
+
+    #[test]
+    fn dense_qwen_seal_exports_bind_through_shared_owner_and_ffi_validator() -> Result<()> {
+        let cfg = qwen38_cfg();
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/gqa_bms_seal_programs_qwen_dd15198a.json"
+        ))?;
+        let entries = manifest["programs"].as_array().context("programs array")?;
+        for prefix in ["qwen35", "qwen38"] {
+            for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+                let owner = seal_owner(&cfg, layout)?;
+                let names = cuteafd_core::bms_seal_names(prefix, layout.program_suffix());
+                for (from, name) in [(false, &names[0]), (true, &names[1])] {
+                    let entry = entries.iter().find(|e| e["name"] == name.as_str())
+                        .with_context(|| format!("missing fixture entry {name}"))?;
+                    let spec = cuteafd_ffi::programs::ProgramSpec {
+                        name: name.clone(),
+                        pointers: entry["pointers"].as_array().unwrap().iter()
+                            .map(|p| p["name"].as_str().unwrap().to_owned()).collect(),
+                        scalar_kinds: entry["scalars"].as_array().unwrap().iter()
+                            .map(|s| if s["type"] == "int64" { b'l' } else { b'i' }).collect(),
+                        scratch: Default::default(),
+                        capacity_rows: if from { 4096 } else { 64 },
+                        geometry: entry["geometry"].clone(),
+                    };
+                    crate::shared::bms_kernels::validate_seal_spec(name, from, owner, &spec)?;
+                    let mut full_entry = entry.clone();
+                    full_entry["family"] = serde_json::json!(prefix);
+                    full_entry["op"] = serde_json::json!(if from { "bms_seal_from" } else { "bms_seal" });
+                    full_entry["params"] = serde_json::json!({
+                        "kv_format": layout.label(),
+                        "mode": cuteafd_core::bms_seal_abi(from).2,
+                    });
+                    cuteafd_ffi::qwen_dense::validate_record_entry(name, &full_entry)?;
+                    let native = cuteafd_loader::placement::families::qwen3_5::NativeProgram {
+                        name: spec.name,
+                        pointers: spec.pointers,
+                        scalar_kinds: spec.scalar_kinds,
+                        scratch: spec.scratch,
+                        capacity_rows: u64::from(spec.capacity_rows),
+                        geometry: spec.geometry,
+                    };
+                    let op = if from { "bms_seal_from" } else { "bms_seal" };
+                    cuteafd_loader::placement::families::qwen3_5::validate(&cfg, op, 0, layout, &native)?;
+                    cuteafd_loader::placement::families::qwen3_5::validate_abi(op, 0, &native, layout)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

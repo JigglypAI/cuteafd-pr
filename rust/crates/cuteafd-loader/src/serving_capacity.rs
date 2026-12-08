@@ -931,6 +931,26 @@ pub fn qwen_cache_geometry_rows(
             what: "decode rows outside Qwen4 compiled capacity (1..=128)",
         });
     }
+    if let Some(bms) = kv_format.bms_layout() {
+        if bms.rotated() {
+            return Err(CacheGeometryError::Unsupported {
+                family: "qwen4",
+                what: "rotated BMS KV cache (i4mr / i8:i4mr)",
+            });
+        }
+        if mtp {
+            return Err(CacheGeometryError::Unsupported {
+                family: "qwen4",
+                what: "native MTP with BMS KV cache (RFC #402 C2; set SPECULATOR=off)",
+            });
+        }
+        if decode_rows > cuteafd_core::KV_BMS_SEAL_ROWS {
+            return Err(CacheGeometryError::Unsupported {
+                family: "qwen4",
+                what: "BMS KV cache requires DECODE_ROWS <= 64",
+            });
+        }
+    }
     let cap = crate::families::qwen4::decode_capacity(decode_rows) as u64;
     if cfg.kv_heads != 2
         || cfg.head_dim != 256
@@ -1023,17 +1043,33 @@ pub fn qwen_cache_geometry_rows(
     } else {
         0
     };
+    let bms_mark = match kv_format.bms_layout() {
+        Some(bms) => cuteafd_core::BmsMarkSegment {
+            layers: full as usize,
+            channels: bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim),
+        }
+        .checked_bytes()
+        .ok_or(CacheGeometryError::Overflow("Qwen BMS mark segment"))? as u64,
+        None => 0,
+    };
+    // One 256-row Qwen4 unit holds four 64-row KV pages (each 64 records plus any BMS block headers)
+    // plus 256 token-key rows (128 BF16 = 256 B) and 64 pooled block-key rows (256 B).
+    let kv_unit_bytes = product(
+        "Qwen KV unit",
+        &[4, kv_format.page_bytes(cfg.kv_heads, cfg.head_dim, cuteafd_core::KV_BMS_SEAL_ROWS) as u64],
+    )?;
+    let pool_unit_bytes = sum("Qwen pool unit", &[kv_unit_bytes, 256 * 256, 64 * 256])?;
     Ok(FamilyCacheGeometry {
         logical_unit_rows: 256,
         placement: KvPlacement::SingleDevice,
         ranks: vec![RankCacheGeometry {
             persistent_unit_bytes: product(
                 "Qwen full/MTP pools",
-                &[full + u64::from(mtp), 256 * (kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64 + 256) + 64 * 256],
+                &[full + u64::from(mtp), pool_unit_bytes],
             )?,
             pool_metadata_unit_bytes: 0,
             active_state_per_sequence_bytes: sum("Qwen active state", &[mark, mtp_pending])?,
-            retained_mark_bytes: sum("Qwen retained MTP hidden row", &[mark, if mtp { hc_width * 2 } else { 0 }])?,
+            retained_mark_bytes: sum("Qwen retained marks", &[mark, bms_mark, if mtp { hc_width * 2 } else { 0 }])?,
             speculative_replay_bytes: sum(
                 "Qwen replay storage",
                 &[

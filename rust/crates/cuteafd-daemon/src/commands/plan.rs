@@ -1005,8 +1005,8 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 kv.hy4_flash = formats;
             }
             "lfm3" => kv.lfm3 = cuteafd_loader::families::lfm3::cache::KvFormats::resolve(set.gqa, set.swa)?,
-            "qwen4" | "qwen4_moe" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.qwen),
-            "qwen3_5" => kv.dense_qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve).transpose()?.unwrap_or(kv.dense_qwen),
+            "qwen4" | "qwen4_moe" => kv.qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve_unrotated_bms).transpose()?.unwrap_or(kv.qwen),
+            "qwen3_5" => kv.dense_qwen = set.gqa.map(cuteafd_core::GqaRowServingLayout::resolve_unrotated_bms).transpose()?.unwrap_or(kv.dense_qwen),
             "minimax_m3" => kv.minimax = set.gqa.map(cuteafd_ffi::minimax_m3::KvLayout::resolve).transpose()?.unwrap_or(kv.minimax),
             "step5" => {
                 kv.step5 = cuteafd_loader::serving_capacity::step5::Step5KvFormats::resolve(

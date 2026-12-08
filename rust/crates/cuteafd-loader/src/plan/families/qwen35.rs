@@ -107,17 +107,24 @@ impl FamilyModel for Model {
             return Err(CacheGeometryError::Unsupported { family: "qwen3_5", what: "native whole-layer execution needs one or two RTX ranks" });
         }
         let cfg = &self.header.config;
-        let buffers = crate::placement::families::qwen3_5::NativeBuffers::new(cfg, 0, 1, 0)
+        if options.dense_qwen_kv.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
+            return Err(CacheGeometryError::Unsupported {
+                family: "qwen3_5",
+                what: "rotated BMS KV layout is not supported yet",
+            });
+        }
+        let buffers = crate::placement::families::qwen3_5::NativeBuffers::new_for_kv(cfg, 0, 1, 0, options.dense_qwen_kv)
             .map_err(|_| CacheGeometryError::Overflow("dense native cache"))?;
-        let state = buffers.mark_bytes as u64;
+        let state = buffers.gdn_mark_bytes as u64;
+        let retained = buffers.mark_bytes as u64;
         let gdn = cfg.attention.iter().filter(|&&kind| kind == HybridAttention::Gdn).count() as u64;
         if options.coordinator_ranks == 2 {
             return Err(CacheGeometryError::Unsupported { family: "qwen3_5",
                 what: "whole-layer cache owners depend on the solved contiguous cut; see the per-rank phase ledger" });
         }
         Ok(Some(FamilyCacheGeometry { logical_unit_rows: 64, placement: KvPlacement::SingleDevice,
-            ranks: vec![RankCacheGeometry { persistent_unit_bytes: 64 * cfg.full_kv_bytes_per_token(options.dense_qwen_kv) as u64,
-                active_state_per_sequence_bytes: state, retained_mark_bytes: state,
+            ranks: vec![RankCacheGeometry { persistent_unit_bytes: cfg.full_kv_page_bytes(options.dense_qwen_kv, 64) as u64,
+                active_state_per_sequence_bytes: state, retained_mark_bytes: retained,
                 speculative_replay_bytes: gdn * buffers.replay_per_layer as u64, ..Default::default() }] }))
     }
     fn accepts(&self, _role: &TensorRole, stem: &str, operand: &mut format::QuantOperand) -> Result<(), String> {
@@ -136,6 +143,9 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     let spark_vision = matches!(report.vision, crate::plan::MediaMode::Spark(Some(_)))
         || (matches!(report.vision, crate::plan::MediaMode::Spark(_)) && report.spark_ranks > 0);
     cuteafd_core::require_p3d_row_serving("qwen3_5", options.dense_qwen_kv, None)?;
+    if options.dense_qwen_kv.bms_layout().is_some() && options.dense_qwen_mtp {
+        anyhow::bail!("dense Qwen BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off or use external dSpark");
+    }
     let ranks = options.rtx_bytes.len();
     ensure!((1..=2).contains(&ranks) && (report.spark_ranks == 0 || spark_vision),
         "dense Qwen needs one or two coordinator GPUs and zero expert Sparks");
@@ -212,10 +222,10 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     set.scratch.retain(|(name, _)| keep(name));
     let scratch = target_scratch.max(mtp_admission.as_ref().map_or(0, |draft| draft.shared_scratch));
     let slots = usize::try_from(options.resolved_state_slots("qwen3_5"))?;
-    let mark = qwen3_5::NativeBuffers::new(cfg, scratch as usize, slots, 0)?.mark_bytes;
+    let mark = qwen3_5::NativeBuffers::new_for_kv(cfg, scratch as usize, slots, 0, options.dense_qwen_kv)?.mark_bytes;
     let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(options.resolved_concurrency("qwen3_5"),
         options.prefix_entries("qwen3_5"), mark as u64, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
-    let buffers = qwen3_5::NativeBuffers::new(cfg, scratch as usize, slots, usize::try_from(marks)?)?;
+    let buffers = qwen3_5::NativeBuffers::new_for_kv(cfg, scratch as usize, slots, usize::try_from(marks)?, options.dense_qwen_kv)?;
     let weights = qwen3_5::NativeWeights::native(input.checkpoint(), cfg, norm.clone())?;
     let target_arena = crate::families::qwen3_5::weight_layout::target_arena(input.checkpoint(), cfg, norm,
         crate::families::qwen3_5::weight_layout::DenseFormat::detect(input.checkpoint())?)?;
@@ -262,7 +272,7 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
         spark_reply_formats: options.spark_reply_formats,
     };
     let record_bytes = options.dense_qwen_kv.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
-    let geometry = qwen3_5::host_prefix_geometry(cfg, record_bytes, mark as u64, drafter.as_ref());
+    let geometry = qwen3_5::host_prefix_geometry_for_kv(cfg, options.dense_qwen_kv, mark as u64, drafter.as_ref());
     let chunk = geometry.chunk_bytes();
     let quota = if options.prefix_entries("qwen3_5") == 0 || options.host_cache_bytes == Some(0) { 0 }
         else { geometry.resolve(options.host_cache_bytes, cfg.max_context as u64,
@@ -280,16 +290,31 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &crate::pl
     let pool_tokens = plan.pool_tokens;
     if ranks == 2 {
         use crate::serving_capacity::{FamilyCacheGeometry, RankCacheGeometry, KvPlacement};
+        let kv_page_bytes = options.dense_qwen_kv.page_bytes(cfg.kv_heads, cfg.head_dim, 64) as u64;
         let owner_geometry = (0..2).map(|rank| {
             let kinds = cfg.attention.iter().zip(&plan.decisions.attention).filter_map(|(&kind, &mode)|
                 matches!(mode, crate::placement::LayerMode::Whole { gpu, .. } if gpu == rank).then_some(kind)).collect::<Vec<_>>();
             let recurrent = kinds.iter().filter(|&&kind| kind == HybridAttention::Gdn).count() as u64;
             let full = kinds.len() as u64 - recurrent;
-            RankCacheGeometry { persistent_unit_bytes: 64 * full * record_bytes,
-                active_state_per_sequence_bytes: recurrent * buffers.state_per_layer as u64,
-                retained_mark_bytes: recurrent * buffers.state_per_layer as u64,
-                speculative_replay_bytes: recurrent * buffers.replay_per_layer as u64, ..Default::default() }
-        }).collect();
+            let gdn_mark = recurrent * buffers.state_per_layer as u64;
+            let retained_mark_bytes = match options.dense_qwen_kv.bms_layout() {
+                Some(bms) => {
+                    let gdn_usize = usize::try_from(gdn_mark).context("dense dual GDN mark overflow")?;
+                    let (_, end) = cuteafd_core::BmsMarkSegment {
+                        layers: full as usize,
+                        channels: bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim),
+                    }
+                    .extend(gdn_usize)
+                    .context("dense dual BMS mark overflow")?;
+                    end as u64
+                }
+                None => gdn_mark,
+            };
+            Ok(RankCacheGeometry { persistent_unit_bytes: full * kv_page_bytes,
+                active_state_per_sequence_bytes: gdn_mark,
+                retained_mark_bytes,
+                speculative_replay_bytes: recurrent * buffers.replay_per_layer as u64, ..Default::default() })
+        }).collect::<anyhow::Result<Vec<_>>>()?;
         if let Some(cache) = report.cache_requirements.as_mut() {
             cache.target_only_layouts.retain(|layout| layout.ranks.len() != 2);
             cache.target_only_layouts.push(FamilyCacheGeometry { logical_unit_rows: 64,

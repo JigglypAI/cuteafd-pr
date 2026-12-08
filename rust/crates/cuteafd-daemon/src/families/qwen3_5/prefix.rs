@@ -25,6 +25,7 @@ pub(crate) struct DensePrefix<'e, 'a> {
     engine: &'e RefCell<DenseEngine<'a>>,
     layout: FamilyLayout,
     mark: MarkLayout,
+    gdn_region_count: usize,
     drafter: Option<Rc<crate::shared::speculation::block_dspark::DsparkDrafter<'a>>>,
     mtp: Option<Rc<super::mtp::MtpCache<'a>>>,
     /// The prefix copy stream, fenced against the target stream (the drafter's and the MTP
@@ -40,15 +41,20 @@ impl<'e, 'a> DensePrefix<'e, 'a> {
     pub fn with_draft(engine: &'e RefCell<DenseEngine<'a>>,
         drafter: Option<Rc<crate::shared::speculation::block_dspark::DsparkDrafter<'a>>>) -> Result<Self> {
         let target = engine.borrow();
-        let regions = Self::state(&target, 0);
-        let mark = MarkLayout::new(&regions.iter().map(|region| (region.device_id, region.bytes)).collect::<Vec<_>>())?;
+        let gdn_regions = Self::state(&target, 0);
+        let gdn_region_count = gdn_regions.len();
+        let bms_regions = target.bms_mark_regions(0)?;
+        let mark_sizes: Vec<(i32, usize)> = gdn_regions.iter().map(|r| (r.device_id, r.bytes))
+            .chain(bms_regions.iter().map(|(r, _)| (r.device_id, r.bytes)))
+            .collect();
+        let mark = MarkLayout::new(&mark_sizes)?;
         ensure!(mark.bytes > 0 && !target.kv.iter().flatten().collect::<Vec<_>>().is_empty(),
             "dense prefix requires recurrent and full-attention layers");
         ensure!(target.prefix_arena.as_ref().map_or(0, |arena| arena.buffer.bytes)
             + target.peer.as_ref().and_then(|peer| peer.prefix.as_ref()).map_or(0, |arena| arena.buffer.bytes)
             == target.prefix_marks * mark.bytes, "dense prefix marks differ from admission");
         let layout = FamilyLayout { page_rows: 64, pages: target.pool_tokens / 64,
-            page_bytes: 64 * target.cfg.full_kv_bytes_per_token(target.kv_format),
+            page_bytes: target.cfg.full_kv_page_bytes(target.kv_format, 64),
             mark_bytes: mark.bytes, draft_bytes: 0, rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena, page_owners: Default::default(), draft_page_bytes: 0 };
         let readers = (0..target.homes.gdn_layers.len()).map(|rank| {
@@ -57,7 +63,7 @@ impl<'e, 'a> DensePrefix<'e, 'a> {
         }).collect();
         let copies = crate::shared::prefix::PrefixCopies::new(target.stream.device.library, readers)?;
         drop(target);
-        Ok(Self { engine, layout, mark, drafter, mtp: None, copies })
+        Ok(Self { engine, layout, mark, gdn_region_count, drafter, mtp: None, copies })
     }
 
     pub(crate) fn with_mtp(engine: &'e RefCell<DenseEngine<'a>>, mtp: Rc<super::mtp::MtpCache<'a>>) -> Result<Self> {
@@ -70,8 +76,10 @@ impl<'e, 'a> DensePrefix<'e, 'a> {
 
     pub fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
         let target = self.engine.borrow();
-        target.kv.iter().flatten().cloned().chain(target.prefix_arena.iter().cloned())
-            .chain(target.peer.iter().flat_map(|peer| peer.prefix.iter().cloned())).collect()
+        target.kv.iter().flatten().cloned()
+            .chain(target.prefix_arena.iter().cloned())
+            .chain(target.peer.iter().flat_map(|peer| peer.prefix.iter().cloned()))
+            .collect()
     }
 
     fn state(target: &DenseEngine<'_>, slot: usize) -> Vec<CuteafdDeviceBuffer> {
@@ -94,20 +102,36 @@ impl<'e, 'a> DensePrefix<'e, 'a> {
         let marks = self.mark_buffers(mark)?;
         let target = self.engine.borrow();
         ensure!(state < target.slots.len(), "dense prefix state outside admitted slots");
-        let copies: Vec<_> = Self::state(&target, state).into_iter().zip(marks)
+        let (gdn_marks, bms_marks) = marks.split_at(self.gdn_region_count);
+        let copies: Vec<_> = Self::state(&target, state).into_iter().zip(gdn_marks.iter().copied())
             .map(|(live, saved)| {
                 let rank = usize::from(live.device_id != target.stream.device.id);
                 if capture { (rank, saved, live) } else { (rank, live, saved) }
             }).collect();
         // SAFETY: admitted arena and live bank outlive the shared prefix cache's drain.
-        unsafe { self.copies.copy_d2d(&copies) }
+        unsafe { self.copies.copy_d2d(&copies)? };
+        let bms_regions = target.bms_mark_regions(state)?;
+        ensure!(bms_regions.len() == bms_marks.len(), "dense BMS mark region count differs");
+        let len = target.slots[state].position;
+        for ((live, layout), &saved) in bms_regions.into_iter().zip(bms_marks) {
+            let rank = usize::from(live.device_id != target.stream.device.id);
+            // SAFETY: admitted mark arena and open-page staging outlive the prefix cache's drain.
+            unsafe {
+                crate::shared::bms_kernels::copy_open_page(
+                    &self.copies, target.stream.device.library, rank, layout, live, saved, len, capture,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn page_buffers(&self, page: u32, rows: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
         ensure!((page as usize) < self.layout.pages && rows <= 64, "dense prefix page/rows outside admitted pool");
         let target = self.engine.borrow();
         let record = target.kv_format.record_bytes(target.cfg.kv_heads, target.cfg.head_dim);
-        target.kv.iter().flatten().map(|pool| view(pool.buffer, page as usize * 64 * record, rows * record)).collect()
+        let page_bytes = target.kv_format.page_bytes(target.cfg.kv_heads, target.cfg.head_dim, 64);
+        let bytes = if rows == 64 { page_bytes } else { rows * record };
+        target.kv.iter().flatten().map(|pool| view(pool.buffer, page as usize * page_bytes, bytes)).collect()
     }
 }
 
@@ -116,10 +140,12 @@ pub(crate) fn packed_state(engine: &RefCell<DenseEngine<'_>>, placement: &Placem
     target.drain()?;
     let mut regions = DensePrefix::state(&target, placement.slot);
     let record = target.kv_format.record_bytes(target.cfg.kv_heads, target.cfg.head_dim);
+    let page_bytes = target.kv_format.page_bytes(target.cfg.kv_heads, target.cfg.head_dim, 64);
     for (i, &page) in placement.units.iter().enumerate().take(placement.len.div_ceil(64)) {
         let rows = (placement.len - i * 64).min(64);
+        let bytes = if rows == 64 { page_bytes } else { rows * record };
         for pool in target.kv.iter().flatten() {
-            regions.push(view(pool.buffer, page as usize * 64 * record, rows * record)?);
+            regions.push(view(pool.buffer, page as usize * page_bytes, bytes)?);
         }
     }
     let mut bytes = Vec::new();
@@ -410,6 +436,14 @@ impl PrefixFamily for DensePrefix<'_, '_> {
     }
     fn commit_point(&self, placement: &Placement) -> usize { placement.len.min(placement.state_len) }
 
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.engine.borrow().kv_format.bms_layout().is_some() {
+            cuteafd_core::bms_write_frontier(len)
+        } else {
+            len
+        }
+    }
+
     fn bind(&self, placement: &mut Placement) -> Result<(), BoxError> {
         let mut target = self.engine.borrow_mut();
         target.reset_slot(placement.slot)?;
@@ -469,9 +503,24 @@ impl PrefixFamily for DensePrefix<'_, '_> {
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
         let source = self.page_buffers(copy.from, copy.rows)?;
         let destination = self.page_buffers(copy.to, copy.rows)?;
-        let primary = self.engine.borrow().stream.device.id;
-        let copies: Vec<_> = destination.into_iter().zip(source)
+        let target = self.engine.borrow();
+        let primary = target.stream.device.id;
+        let mut copies: Vec<_> = destination.into_iter().zip(source)
             .map(|(dst, src)| (usize::from(dst.device_id != primary), dst, src)).collect();
+        // For a partial BMS page copy (0 < rows < 64), also copy the zeroed/open block headers
+        // trailing the 64 records so the destination page stays clean without stale headers.
+        if target.kv_format.bms_layout().is_some() && copy.rows > 0 && copy.rows < 64 {
+            let record = target.kv_format.record_bytes(target.cfg.kv_heads, target.cfg.head_dim);
+            let page_bytes = target.kv_format.page_bytes(target.cfg.kv_heads, target.cfg.head_dim, 64);
+            let records_bytes = 64 * record;
+            let header_bytes = page_bytes - records_bytes;
+            for pool in target.kv.iter().flatten() {
+                let src = view(pool.buffer, copy.from as usize * page_bytes + records_bytes, header_bytes)?;
+                let dst = view(pool.buffer, copy.to as usize * page_bytes + records_bytes, header_bytes)?;
+                copies.push((usize::from(dst.device_id != primary), dst, src));
+            }
+        }
+        drop(target);
         // SAFETY: shared pool owns both page views until this family drains.
         Ok(unsafe { self.copies.copy_d2d(&copies) }?)
     }

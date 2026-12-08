@@ -732,6 +732,21 @@ impl<'a> QwenMoe<'a> {
         .context("unsupported Qwen4 MoE prefill wave shape")?;
         cuteafd_core::require_p3d_row_serving("qwen4_moe", s.kv_format, None)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if s.kv_format.bms_layout().is_some() {
+            ensure!(!s.mtp, "Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
+            ensure!(s.decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+                "{}", cuteafd_core::BmsError::DecodeRows(s.decode_rows));
+            crate::families::qwen4::require_bms_programs("qwen4_moe", "qwen4moe", s.kv_format, |name| core.contains(name))?;
+            // Even when a 56-program union kit includes the 10 BMS core exports, keep Qwen4 MoE
+            // failing closed until hardware-validated on the shared GQA sealer.
+            return Err(cuteafd_core::BmsEngineNotWired {
+                family: "qwen4_moe",
+                key: "GQA_KV_CACHE",
+                choice: s.kv_format.label(),
+                gap: "Qwen4 MoE BMS serving is not hardware-validated yet (pending SparkInfer pin bump)",
+            }
+            .into());
+        }
         let cfg = &model.model.geometry;
         let layers = cfg.layers;
         let counts: Vec<_> = match (s.sparks, s.onboard) {
@@ -1852,6 +1867,41 @@ impl Model {
                         act,
                     )?;
                 }
+            }
+            let rank_full = owners.iter().zip(&cfg.attention)
+                .filter(|(r, a)| **r == rank && **a == Qwen4Attention::Full).count();
+            let bms_rows = crate::families::qwen4::bms_launch_rows(s.prefill_rows, None);
+            if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::new(
+                cfg, rank_full, s.sequences as usize, bms_rows, s.decode_rows, s.kv_format,
+            )? {
+                let staging = bms.staging_bytes()?;
+                let launch_rows = bms.launch_rows_bytes()?;
+                let seal_list = bms.seal_list_bytes()?;
+                let staging_slots = bms.staging_slots_bytes();
+                let pinned = bms.pinned_upload_bytes()?;
+                for (suffix, group, cat, bytes) in [
+                    ("staging", cuteafd_core::KV_BMS_STAGING_OWNER, Category::Kv, staging),
+                    ("launch-rows", cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, Category::Workspace, launch_rows),
+                    ("seal-list", cuteafd_core::KV_BMS_SEAL_LIST_OWNER, Category::Workspace, seal_list),
+                    ("staging-slots", cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, Category::Workspace, staging_slots),
+                ] {
+                    let id = format!("qwen4moe.rtx{rank}.target.bms.{suffix}");
+                    add_grouped(c, id.clone(), group.into(), loc, cat, Lifetime::TARGET, ByteCurve::fixed(bytes, max), act)?;
+                    if let Some(mut tail) = exact_owner_tail(format!("{id}.tail"), id, loc, Lifetime::TARGET, vec![bytes], max)? {
+                        tail.activation = act.clone();
+                        c.components.push(tail);
+                    }
+                }
+                add_grouped(
+                    c,
+                    format!("qwen4moe.rtx{rank}.target.bms.pinned-uploads"),
+                    "staging/bms-uploads".into(),
+                    Location::PINNED,
+                    Category::Staging,
+                    Lifetime::TARGET,
+                    ByteCurve::fixed(pinned, max),
+                    act,
+                )?;
             }
             // Exact request tails of this rank's own state banks: one `GdnBank` over the GDN
             // layers it owns (two state pools, one replay pool) and the PLE state/replay on
@@ -4787,6 +4837,33 @@ pub(crate) mod tests {
             .find(|g| g.id == "qwen4moe.rtx0.mtp.prefix-marks.tail").expect("mtp.prefix-marks.tail");
         assert_eq!(mark_tail.bytes()?, 512 << 10);
         assert_eq!(mark_tail.lifetime, DRAFT);
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4_moe_bms_refuses_missing_exports_then_engine_not_wired_even_on_56_program_kit() -> Result<()> {
+        let (_dir, expert, core, model) = fixture()?;
+        let core_with_bms = core.with_bms_exports();
+        for layout in [GqaRowServingLayout::I4m, GqaRowServingLayout::I8I4m] {
+            let s = text(1, 0, Some(40), false, 4096, 1, layout);
+            // 46-program kit: absent exports are named first via BmsKernelsNotExported.
+            let missing_err = recipe(&model, &s, sampled_budgets(&s), &expert, &core).err()
+                .expect("46-program kit must refuse BMS");
+            assert!(
+                missing_err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>().is_some(),
+                "{layout}: expected BmsKernelsNotExported, got {missing_err:#}"
+            );
+            // 56-program kit: even with all 10 BMS exports present, refuse with BmsEngineNotWired
+            // until hardware-validated on the shared GQA sealer.
+            let wired_err = recipe(&model, &s, sampled_budgets(&s), &expert, &core_with_bms).err()
+                .expect("56-program kit must still refuse unvalidated Qwen4 MoE BMS");
+            let wired = wired_err.downcast_ref::<cuteafd_core::BmsEngineNotWired>()
+                .unwrap_or_else(|| panic!("{layout}: expected BmsEngineNotWired, got {wired_err:#}"));
+            assert_eq!((wired.family, wired.key, wired.choice), ("qwen4_moe", "GQA_KV_CACHE", layout.label()));
+        }
+        // Non-BMS layouts still plan cleanly on a 56-program kit.
+        let fp8 = text(1, 0, Some(40), false, 4096, 1, GqaRowServingLayout::Fp8);
+        assert!(recipe(&model, &fp8, sampled_budgets(&fp8), &expert, &core_with_bms)?.admit().is_ok());
         Ok(())
     }
 }

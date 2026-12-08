@@ -93,6 +93,10 @@ pub(crate) async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let snapshot: PathBuf = args.engine.snapshot.clone();
     let cfg = Qwen4Config::read(&snapshot)?;
     let family = cfg.family_id();
+    if args.engine.kv_format.bms_layout().is_some() {
+        anyhow::ensure!(args.engine.mtp == 0,
+            "{family} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
+    }
     cuteafd_core::concurrency::validate(family, args.max_sequences as u64)?;
     args.prefix.resolve_entries(args.max_sequences as usize);
     let api = args.api.load()?;
@@ -439,6 +443,9 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     fn accept(&self, verified: &mut [scheduler::Verified<'_, Self::Placement, Self::Draft, Self::History>],
         speculative: bool) -> Result<()> {
         super::speculate::accept(self.engine, verified, speculative)
+    }
+    fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
+        self.engine.bms_sealer()
     }
 }
 

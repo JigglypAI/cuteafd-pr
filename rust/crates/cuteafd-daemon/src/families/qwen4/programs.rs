@@ -54,12 +54,22 @@ pub(super) fn validate_all(cfg: &Qwen4Config, programs: &Programs<'_>, context: 
 
 fn validate_inventory<'a, 'b>(cfg: &Qwen4Config, context: usize, layout: cuteafd_core::GqaRowServingLayout,
     selected_names: impl IntoIterator<Item = &'a str>, spec: impl Fn(&str) -> Result<&'b ProgramSpec>) -> Result<()> {
+    super::bms::require_programs(cfg.architecture, layout, |name| spec(name).is_ok())?;
     if cfg.architecture == Qwen4Architecture::FlashNext {
         cfg.check_programs()?;
     } else {
         for name in moe::required(layout) { spec(&name)?; }
     }
     for name in selected_names { validate(cfg, context, spec(name)?)?; }
+    if cfg.architecture == Qwen4Architecture::Moe && layout.bms_layout().is_some() {
+        return Err(cuteafd_core::BmsEngineNotWired {
+            family: "qwen4_moe",
+            key: "GQA_KV_CACHE",
+            choice: layout.label(),
+            gap: "Qwen4 MoE BMS serving is not hardware-validated yet (pending SparkInfer pin bump)",
+        }
+        .into());
+    }
     Ok(())
 }
 
@@ -160,11 +170,36 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         "index_expand" => json!({"blocks":cfg.index_budget / cfg.index_block,"width":width,"dense_limit":cfg.dense_context()}),
         "sparse_gqa" => json!({"heads":cfg.heads,"kv_heads":cfg.kv_heads,"head_dim":cfg.head_dim,
             "width":width,"softmax_scale":(cfg.head_dim as f64).sqrt().recip()}),
+        "bms_seal" | "bms_seal_from" => {
+            let layout = record.ok_or_else(|| anyhow::anyhow!("{name}: invalid Qwen BMS seal name"))?;
+            let bms = layout.bms_layout().ok_or_else(|| anyhow::anyhow!("{name}: non-BMS seal name"))?;
+            let page = cuteafd_core::BmsPageLayout::gqa_rows(
+                bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, cuteafd_core::KV_BMS_SEAL_ROWS);
+            let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
+            let mode = if stem == "bms_seal" { "staging" } else { "launch_rows" };
+            json!({
+                "kv_heads": cfg.kv_heads, "k_dim": cfg.head_dim, "v_dim": cfg.head_dim,
+                "kv_format": bms.label(), "kv_cache": bms.label(),
+                "bms_version": cuteafd_core::KV_BMS_PAGE_VERSION,
+                "kv_bms_page_version": cuteafd_core::KV_BMS_PAGE_VERSION,
+                "page_rows": cuteafd_core::KV_BMS_SEAL_ROWS,
+                "block_rows": cuteafd_core::KV_BMS_BLOCK_ROWS,
+                "record_bytes": page.record, "header_bytes": page.header,
+                "page_stride_bytes": page.stride(),
+                "staging_channels": channels, "staging_row_bytes": channels * 2,
+                "mode": mode,
+            })
+        }
         _ => bail!("{name}: no Qwen geometry contract"),
     };
     if let Some(rows) = rows {
         if !matches!(stem, "ple_commit" | "gdn_commit") {
-            ensure!([64, 128, 4096].contains(&rows), "{name}: unsupported Qwen row capacity {rows}");
+            let bms_reader = stem == "sparse_gqa" && record.is_some_and(|r| r.bms_layout().is_some());
+            if bms_reader {
+                ensure!([64, 4096].contains(&rows), "{name}: BMS sparse reader supports only m64 and m4096 (got m{rows})");
+            } else {
+                ensure!([64, 128, 4096].contains(&rows), "{name}: unsupported Qwen row capacity {rows}");
+            }
             geometry["max_rows"] = json!(rows);
             let is_decode = rows <= 128;
             if weights == "only" || stem == "sparse_gqa" {
@@ -180,6 +215,21 @@ fn expected(cfg: &Qwen4Config, name: &str) -> Result<Value> {
         let layout = record.ok_or_else(|| anyhow::anyhow!("{name}: invalid Qwen record name"))?;
         geometry["kv_format"] = json!(layout.label());
         geometry["record_bytes"] = json!(layout.record_bytes(cfg.kv_heads, cfg.head_dim));
+        if let Some(bms) = layout.bms_layout() {
+            let page = cuteafd_core::BmsPageLayout::gqa_rows(
+                bms, cfg.kv_heads, cfg.head_dim, cfg.head_dim, cuteafd_core::KV_BMS_SEAL_ROWS);
+            geometry["bms_version"] = json!(cuteafd_core::KV_BMS_PAGE_VERSION);
+            geometry["header_bytes"] = json!(page.header);
+            geometry["page_stride_bytes"] = json!(page.stride());
+            geometry["page_rows"] = json!(cuteafd_core::KV_BMS_SEAL_ROWS);
+            if stem == "attn_post" {
+                let channels = bms.channels(cfg.kv_heads, cfg.head_dim, cfg.head_dim);
+                geometry["kv_cache"] = json!(bms.label());
+                geometry["kv_bms_page_version"] = json!(cuteafd_core::KV_BMS_PAGE_VERSION);
+                geometry["staging_channels"] = json!(channels);
+                geometry["staging_row_bytes"] = json!(channels * 2);
+            }
+        }
     }
     if cfg.architecture == Qwen4Architecture::Moe {
         match stem {

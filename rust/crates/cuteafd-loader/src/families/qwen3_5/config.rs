@@ -111,8 +111,19 @@ impl Qwen35Config {
             tied_embeddings: v["tie_word_embeddings"].as_bool().or(root["tie_word_embeddings"].as_bool()).unwrap_or(false) })
     }
 
+    pub fn full_layer_count(&self) -> usize {
+        self.attention.iter().filter(|&&a| a == HybridAttention::Full).count()
+    }
+
+    pub fn full_kv_page_bytes(&self, format: cuteafd_core::GqaRowServingLayout, page_rows: usize) -> usize {
+        self.full_layer_count() * format.page_bytes(self.kv_heads, self.head_dim, page_rows)
+    }
+
+    /// Approximate KV bytes per token across all full-attention layers.
+    /// For BMS layouts this is `floor(page_stride / 64)` (exact whenever the page stride is a
+    /// multiple of 64, which holds for all shipped layouts; an estimate in general).
     pub fn full_kv_bytes_per_token(&self, format: cuteafd_core::GqaRowServingLayout) -> usize {
-        self.attention.iter().filter(|&&a| a == HybridAttention::Full).count() * format.record_bytes(self.kv_heads, self.head_dim)
+        self.full_kv_page_bytes(format, cuteafd_core::KV_BMS_SEAL_ROWS) / cuteafd_core::KV_BMS_SEAL_ROWS
     }
 
     pub fn recurrent_state_bytes(&self) -> usize {

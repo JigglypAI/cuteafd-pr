@@ -278,10 +278,11 @@ impl<'a> DenseEngine<'a> {
         }
         let kv = |engine: &Self| -> Result<Vec<Vec<u8>>> {
             let record = engine.kv_format.record_bytes(engine.cfg.kv_heads, engine.cfg.head_dim);
+            let page_bytes = engine.kv_format.page_bytes(engine.cfg.kv_heads, engine.cfg.head_dim, 64);
             let mut output = Vec::new();
             for slot in &engine.slots {
                 for position in 0..slot.position {
-                    let offset = (slot.pages[position / 64] as usize * 64 + position % 64) * record;
+                    let offset = slot.pages[position / 64] as usize * page_bytes + (position % 64) * record;
                     for pool in engine.kv.iter().flatten() {
                         let mut bytes = vec![0; record];
                         let stream = if pool.buffer.device_id == engine.stream.device.id { &engine.stream }
@@ -417,6 +418,7 @@ impl<'a> DenseEngine<'a> {
             rows, hidden: self.cfg.hidden, stride: self.cfg.hidden, stream: self.stream.raw }).collect();
         if !tokens.is_empty() {
             self.row_tables(&plan)?;
+            self.stage_bms_slots(&plan.positions, &plan.slots, None)?;
             self.embedding.embed(tokens, self.ids.buffer, 1, self.planes.residual, self.stream.raw)?;
             let step = Step { rows: tokens.len(), capacity: REPLAY_ROWS, table_stride: plan.stride,
                 splits: self.admitted.splits_for_capacity(REPLAY_ROWS), speculative };

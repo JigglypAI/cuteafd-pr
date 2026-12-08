@@ -1,4 +1,5 @@
 //! Native dense Qwen execution, serving and qualification.
+mod bms;
 mod graph_sites;
 mod programs;
 mod weights;
@@ -14,7 +15,7 @@ use cuteafd_loader::families::qwen3_5::Qwen35Checkpoint;
 
 fn parse_target_kv(value: &str) -> Result<cuteafd_core::GqaRowServingLayout, String> {
     use cuteafd_core::{GqaRowServingLayout, KvFormatSet, PhysicalKvLayout};
-    let layout: GqaRowServingLayout = value.parse().map_err(|e: cuteafd_core::KvFormatError| e.to_string())?;
+    let layout = GqaRowServingLayout::parse_unrotated_bms(value).map_err(|e| e.to_string())?;
     let set = KvFormatSet { gqa: Some(layout.format()), ..Default::default() };
     cuteafd_core::require_p3d_kv_serving("qwen3_5", &set, None).map_err(|e| e.to_string())?;
     Ok(layout)
@@ -107,6 +108,12 @@ impl GoldenArgs {
 
 pub(crate) async fn run_golden(args: GoldenArgs) -> Result<()> {
     cuteafd_core::require_p3d_row_serving("qwen3_5", args.kv_cache, None)?;
+    if args.kv_cache.bms_layout().is_some() {
+        ensure!(!args.packed_mtp && args.mtp_golden.is_none(),
+            "dense Qwen GQA_KV_CACHE={} does not support native MTP (RFC #402 C2)", args.kv_cache);
+        ensure!(args.packed_check.is_none(),
+            "dense Qwen GQA_KV_CACHE={} does not support packed prefill", args.kv_cache);
+    }
     let draft_kv_cache = args.resolved_draft_kv_cache();
     let mtp_kv = (args.packed_mtp || args.mtp_golden.is_some())
         .then(|| draft_kv_cache.qwen_mtp()).transpose()?;

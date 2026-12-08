@@ -884,11 +884,16 @@ pub fn require_p3d_row_serving(family: &str, target: GqaRowServingLayout, slidin
 pub fn require_p3d_kv_serving(family: &str, set: &KvFormatSet, draft: Option<&str>) -> Result<(), KvFormatError> {
     use KvPrecision::*;
     let inkling = matches!(family, "inkling2" | "inkling2_mini");
-    if !(inkling || matches!(family, "qwen4" | "qwen4_moe" | "qwen3_5" | "minimax_m3")) {
+    let bms_unrotated = matches!(family, "qwen4" | "qwen4_moe" | "qwen3_5");
+    if !(inkling || bms_unrotated || family == "minimax_m3") {
         return Ok(());
     }
     if let Some(global) = set.gqa {
-        GqaRowServingLayout::resolve(global)?;
+        if bms_unrotated {
+            GqaRowServingLayout::resolve_unrotated_bms(global)?;
+        } else {
+            GqaRowServingLayout::resolve(global)?;
+        }
     }
     if inkling {
         if let Some(swa) = set.swa {
@@ -1293,6 +1298,22 @@ impl GqaRowServingLayout {
                 None => unreachable!(),
             },
         }
+    }
+
+    /// Resolve `format` including the unrotated BMS page formats (`i4m`, `i8:i4m`) for families
+    /// wired for unrotated Option (a) GQA BMS (Qwen4, dense Qwen), while continuing to refuse
+    /// rotated BMS (`i4mr`, `i8:i4mr`) fail-closed until rotated kernels land.
+    pub fn resolve_unrotated_bms(format: GqaKvFormat) -> Result<Self, KvFormatError> {
+        let layout = Self::resolve_with_bms(format)?;
+        if layout.bms_layout().is_some_and(GqaBmsKvLayout::rotated) {
+            return Err(KvFormatError::NeedsBmsRollout { cache: Self::CACHE, choice: format.to_string() });
+        }
+        Ok(layout)
+    }
+
+    /// Parse a launch value accepting [`Self::ALL`] plus unrotated BMS (`i4m`, `i8:i4m`).
+    pub fn parse_unrotated_bms(value: &str) -> Result<Self, KvFormatError> {
+        Self::resolve_unrotated_bms(value.parse::<GqaKvFormat>()?)
     }
 }
 
@@ -2102,8 +2123,26 @@ mod tests {
             let set = gqa(value);
             assert!(refused(value.parse::<GqaRowServingLayout>().map(|_| ())), "{value}");
             assert!(refused(value.parse::<GqaPlaneServingLayout>().map(|_| ())), "{value}");
-            for family in ["qwen4", "qwen4_moe", "qwen3_5", "inkling2", "inkling2_mini", "minimax_m3"] {
+            for family in ["inkling2", "inkling2_mini", "minimax_m3"] {
                 assert!(refused(require_p3d_kv_serving(family, &set, None)), "{family} {value}");
+            }
+            // Qwen4 and dense Qwen (#412) resolve unrotated BMS (i4m, i8:i4m); their installed-program
+            // checks refuse a launch until the BMS kernels are exported, while rotated values remain refused.
+            let rotated = value
+                .parse::<GqaKvFormat>()
+                .ok()
+                .and_then(|f| GqaRowServingLayout::resolve_with_bms(f).ok())
+                .and_then(|l| l.bms_layout())
+                .is_some_and(GqaBmsKvLayout::rotated);
+            for family in ["qwen4", "qwen4_moe", "qwen3_5"] {
+                if rotated {
+                    assert!(refused(require_p3d_kv_serving(family, &set, None)), "{family} {value}");
+                    assert!(refused(GqaRowServingLayout::parse_unrotated_bms(value).map(|_| ())), "{value}");
+                } else {
+                    assert_eq!(require_p3d_kv_serving(family, &set, None), Ok(()), "{family} {value}");
+                    assert_eq!(GqaRowServingLayout::parse_unrotated_bms(value),
+                        GqaRowServingLayout::resolve_with_bms(value.parse().unwrap()), "{value}");
+                }
             }
             assert!(set.gqa_rows(GqaRowKvLayout::Fp8).is_err() && set.gqa_planes(GqaPlaneKvLayout::Fp8).is_err());
         }

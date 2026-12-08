@@ -223,6 +223,9 @@ pub const KV_BMS_WRITER_POINTERS: &[&str] = &["staging", "staging_slots", "launc
 /// The staging seal program of a family prefix and BMS program suffix.
 pub fn seal_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_{KV_BMS_SEAL_STEM}{suffix}") }
 
+/// The one admission owner of a per-launch BMS staging-slot table (`i32 [rows]`).
+pub const KV_BMS_STAGING_SLOTS_OWNER: &str = "kv bms staging slots";
+
 /// The launch-row seal program of a family prefix and BMS program suffix.
 pub fn seal_from_name(prefix: &str, suffix: &str) -> String { format!("{prefix}_{KV_BMS_SEAL_FROM_STEM}{suffix}") }
 

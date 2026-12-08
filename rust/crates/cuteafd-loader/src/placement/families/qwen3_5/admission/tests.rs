@@ -536,3 +536,71 @@ fn prepared_pool_matches_plan_and_runtime_and_preserves_strict_requests() {
         assert_eq!(pinned.pool_tokens, 262_144);
     });
 }
+
+#[test]
+fn bms_admission_charges_named_owners_uses_header_stride_and_refuses_native_mtp_and_missing_exports() {
+    use cuteafd_core::GqaRowServingLayout;
+    let (cfg, weights, plain_buffers, arena) = fixture();
+    let full_layers = cfg.full_layer_count();
+    assert!(full_layers > 0);
+    for (layout, stride, channels, choice, suffix) in [
+        (GqaRowServingLayout::I4m, 74_880u64, 2048usize, "i4m", "_kv_i4m"),
+        (GqaRowServingLayout::I8I4m, 106_560, 1024, "i8:i4m", "_kv_i8_i4m"),
+    ] {
+        let buffers = NativeBuffers::new_for_kv(&cfg, 1 << 20, 4, 8, layout).unwrap();
+        assert_eq!(buffers.gdn_mark_bytes, plain_buffers.gdn_mark_bytes);
+        assert_eq!(
+            buffers.mark_bytes - buffers.gdn_mark_bytes,
+            full_layers * 64 * channels * 2
+        );
+        assert_eq!(buffers.verify[0], plain_buffers.verify[0]);
+        let mut input = facts(&cfg, &weights, &buffers, &arena);
+        input.record_bytes = layout.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
+        assert_eq!(input.kv_page_bytes().unwrap(), stride);
+        let plan = admit(request(), budgets(), input.clone()).unwrap();
+        let ready = plan.items(Location::coordinator(0)).unwrap();
+        let find = |group: &str| ready.iter().find(|i| i.group == group).map(|i| i.bytes);
+        assert_eq!(find(cuteafd_core::KV_BMS_STAGING_OWNER), Some((4 * full_layers * 64 * channels * 2) as u64));
+        assert_eq!(find(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER), Some((4096 * channels * 2) as u64));
+        assert_eq!(find(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), Some(((4 + 4096 / 64) * cuteafd_core::KV_BMS_SEAL_ENTRY_BYTES) as u64));
+        assert_eq!(find(cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER), Some((4096 * 4) as u64));
+        assert!(ready.iter().all(|item| item.group != "other"));
+
+        // Native MTP (gemm_head == false) with BMS fails closed per RFC #402 C2.
+        let mut with_mtp = input.clone();
+        with_mtp.drafter = Some(DrafterBytes {
+            owned: 1 << 20,
+            weights: crate::placement::ResidentWeights(1 << 20),
+            weight_arena: None,
+            host_prefetch: 0,
+            shared_scratch: 0,
+            scratch: 0,
+            workspace_requests: vec![],
+            page_table_bytes: 0,
+            landing: 0,
+            staging: vec![],
+            pools: vec![],
+            gemm_head: false,
+            native_programs: vec![],
+        });
+        assert!(admit(request(), budgets(), with_mtp).is_err(), "{layout} native MTP must fail closed");
+
+        // Missing BMS programs in manifest fail closed with typed BmsKernelsNotExported.
+        let err = super::super::validate_program_inventory(&cfg, &[], "qwen35", layout, false).unwrap_err();
+        let bms = err.downcast_ref::<cuteafd_core::BmsKernelsNotExported>()
+            .expect("missing dense BMS programs must surface typed BmsKernelsNotExported");
+        assert_eq!((bms.family, bms.key, bms.choice), ("qwen3_5", "GQA_KV_CACHE", choice));
+        for expected in [
+            format!("qwen35_attn_post{suffix}"),
+            format!("qwen35_full_gqa{suffix}_m64"),
+            format!("qwen35_full_gqa{suffix}_m4096"),
+            format!("qwen35_bms_seal{suffix}"),
+            format!("qwen35_bms_seal_from{suffix}"),
+        ] {
+            assert!(bms.missing.contains(&expected), "missing {} lacks {expected}", bms.missing);
+        }
+    }
+    // Rotated BMS is refused at NativeBuffers admission.
+    assert!(NativeBuffers::new_for_kv(&cfg, 1 << 20, 4, 8, GqaRowServingLayout::I4mr).is_err());
+    assert!(NativeBuffers::new_for_kv(&cfg, 1 << 20, 4, 8, GqaRowServingLayout::I8I4mr).is_err());
+}

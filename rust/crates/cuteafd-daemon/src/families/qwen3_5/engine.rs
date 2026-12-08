@@ -46,6 +46,8 @@ pub(crate) struct DenseEngine<'a> {
     weights: DenseWeights<'a>,
     homes: LayerStateMap,
     bank: GdnBank<'a>,
+    // Drop BMS sealers before the KV pools they seal (`RankSealer::new`'s contract).
+    bms: Option<super::bms::DenseBms<'a>>,
     kv: Vec<Option<std::rc::Rc<Allocation<'a>>>>,
     planes: Planes,
     _planes: Vec<Allocation<'a>>,
@@ -135,7 +137,8 @@ impl<'a> DenseEngine<'a> {
         use crate::shared::prefill_packing::{coordinator_row_cap, validate_program_inventory, ProgramRows::*};
         // Attention (including its dense projections) runs inside the member loop;
         // FFN projections, norm and add run on the aggregate row span.
-        let inventory = cuteafd_loader::placement::families::qwen3_5::native_program_inventory(self.admitted.format.fp8())
+        let inventory = cuteafd_loader::placement::families::qwen3_5::native_program_inventory_for_kv(
+            self.admitted.format.fp8(), self.admitted.kv_format)
             .into_iter().map(|(op, rows)| {
                 let role = if matches!(op, "norm" | "add" | "ffn") { PackedRows } else { SequenceLocal };
                 (cuteafd_loader::placement::families::qwen3_5::native_program_name(self.admitted.prefix,
@@ -163,6 +166,12 @@ impl<'a> DenseEngine<'a> {
         serving: Option<(&crate::shared::prefix::PrefixArgs, usize, bool, Option<u64>)>, verify_check: bool,
         decode_graphs: bool, peer_programs: Option<(Device<'a>, &'a Programs<'a>)>) -> Result<Self> {
         ensure!((1..=cuteafd_core::concurrency::state_slots(cuteafd_core::concurrency::MAX_CONCURRENCY) as usize).contains(&slots), "dense state storage must be in 1..=64 slots");
+        if kv_format.bms_layout().is_some() {
+            ensure!(
+                drafter.as_ref().is_none_or(|draft| draft.gemm_head),
+                "dense Qwen GQA_KV_CACHE={kv_format} does not support native MTP (RFC #402 C2)"
+            );
+        }
         let reader = WeightReader { library, checkpoint };
         let format = super::weights::DenseFormat::detect(checkpoint)?;
         let admitted = DensePrograms::new(&cfg, programs, kv_format, format)?;
@@ -190,15 +199,16 @@ impl<'a> DenseEngine<'a> {
         let stream = Stream::new(device)?;
         let layout = GdnLayout::new(cfg.gdn)?;
         let homes = LayerStateMap::new(&cfg.attention, &vec![0; cfg.attention.len()], 1)?;
-        let mark_bytes = homes.gdn_layers[0].checked_mul(layout.conv_slot_bytes + layout.state_slot_bytes)
+        let gdn_mark_bytes = homes.gdn_layers[0].checked_mul(layout.conv_slot_bytes + layout.state_slot_bytes)
             .context("dense prefix mark size overflow")?;
-        let prefix_marks = prefix.map_or(0, |rule| rule.slots(mark_bytes));
-        let prefix_bytes = prefix_marks.checked_mul(mark_bytes).context("dense prefix arena overflow")?;
         let shared_scratch = admitted.scratch_bytes.max(drafter.as_ref()
             .map(|draft| usize::try_from(draft.shared_scratch).context("dense MTP shared scratch exceeds usize"))
             .transpose()?.unwrap_or(0));
-        let buffers = NativeBuffers::new(&cfg, shared_scratch, slots, prefix_marks)?;
-        ensure!(buffers.mark_bytes == mark_bytes && buffers.prefix == prefix_bytes,
+        let mark_bytes = NativeBuffers::new_for_kv(&cfg, shared_scratch, slots, 0, kv_format)?.mark_bytes;
+        let prefix_marks = prefix.map_or(0, |rule| rule.slots(mark_bytes));
+        let prefix_bytes = prefix_marks.checked_mul(mark_bytes).context("dense prefix arena overflow")?;
+        let buffers = NativeBuffers::new_for_kv(&cfg, shared_scratch, slots, prefix_marks, kv_format)?;
+        ensure!(buffers.gdn_mark_bytes == gdn_mark_bytes && buffers.mark_bytes == mark_bytes && buffers.prefix == prefix_bytes,
             "dense native prefix admission differs from state layout");
         let logit_bytes = buffers.logits;
         // The live sample fixes the physical witness; the typed admission then
@@ -223,8 +233,7 @@ impl<'a> DenseEngine<'a> {
             resident_weight_limit: Some(crate::shared::memory::budget::resident_weight_limit()),
             spark_reply_formats: cuteafd_core::spark_reply::requested(),
         };
-        let geometry = qwen3_5::host_prefix_geometry(&cfg,
-            kv_format.record_bytes(cfg.kv_heads, cfg.head_dim) as u64, mark_bytes as u64, drafter.as_ref());
+        let geometry = qwen3_5::host_prefix_geometry_for_kv(&cfg, kv_format, mark_bytes as u64, drafter.as_ref());
         let host_config = serving.map(|(prefix, concurrency, _, _)| prefix.resolve_host_config(
             cuteafd_engine::prefix::FamilyLayout { page_rows: 64, pages: cfg.max_context.div_ceil(64),
                 page_bytes: geometry.page_bytes as usize, mark_bytes, draft_bytes: 0,
@@ -255,7 +264,7 @@ impl<'a> DenseEngine<'a> {
             1 + usize::from(peer_programs.is_some()))?;
         let mut local_cfg = cfg.clone();
         local_cfg.attention = cfg.attention.iter().zip(&owners).filter_map(|(&kind, &rank)| (rank == 0).then_some(kind)).collect();
-        let buffers = NativeBuffers::new(&local_cfg, shared_scratch, slots, prefix_marks)?;
+        let buffers = NativeBuffers::new_for_kv(&local_cfg, shared_scratch, slots, prefix_marks, kv_format)?;
         let mut buffers = buffers;
         buffers.verify[2] = cfg.attention.len() * HEAD_ROWS * cfg.hidden * 2;
         let sizes = buffers.planes;
@@ -316,18 +325,41 @@ impl<'a> DenseEngine<'a> {
         let commit = match admitted.prefix { "qwen35" => "qwen35_gdn_commit", "qwen38" => "qwen38_gdn_commit",
             _ => anyhow::bail!("unadmitted dense prefix") };
         let bank = GdnBank::new(library, programs, stream.raw, cfg.gdn, homes.gdn_layers[0], slots, commit)?;
+        let kv_layer_bytes = (pool_tokens / 64).checked_mul(kv_format.page_bytes(cfg.kv_heads, cfg.head_dim, 64))
+            .context("dense KV layer bytes overflow")?;
         let kv: Vec<Option<std::rc::Rc<Allocation<'a>>>> = cfg.attention.iter().zip(&owners).map(|(&kind, &owner)| -> Result<_> {
             if kind == HybridAttention::Gdn { return Ok(None); }
             Ok(Some(std::rc::Rc::new(Allocation::new(devices[owner as usize],
-                pool_tokens * kv_format.record_bytes(cfg.kv_heads, cfg.head_dim), Tag::kv("qwen35/kv"))?)))
+                kv_layer_bytes, Tag::kv("qwen35/kv"))?)))
         }).collect::<Result<_>>()?;
         let verification = verify::Verification::new_placed(device, &cfg, &local_cfg, slots)?;
-        let peer = peer_programs.map(|(device, programs)| {
-            let mut peer_cfg = cfg.clone();
-            peer_cfg.attention = cfg.attention.iter().zip(&owners).filter_map(|(&kind, &owner)| (owner == 1).then_some(kind)).collect();
-            let peer_buffers = NativeBuffers::new(&peer_cfg, shared_scratch, slots, prefix_marks)?;
-            dual::make_peer(device, programs, &cfg, &admitted, &peer_buffers, &homes, &stream, &owners, slots, decode_graphs)
-        }).transpose()?;
+        let (peer, peer_bms_plan) = match peer_programs {
+            Some((peer_dev, peer_progs)) => {
+                let mut peer_cfg = cfg.clone();
+                peer_cfg.attention = cfg.attention.iter().zip(&owners).filter_map(|(&kind, &owner)| (owner == 1).then_some(kind)).collect();
+                let peer_buffers = NativeBuffers::new_for_kv(&peer_cfg, shared_scratch, slots, prefix_marks, kv_format)?;
+                let p = dual::make_peer(peer_dev, peer_progs, &cfg, &admitted, &peer_buffers, &homes, &stream, &owners, slots, decode_graphs)?;
+                (Some(p), peer_buffers.bms)
+            }
+            None => (None, None),
+        };
+        let bms = if kv_format.bms_layout().is_some() {
+            let mut rank_specs = vec![(device, programs, stream.raw)];
+            if let Some(ref p) = peer {
+                rank_specs.push((p.stream.device, p.programs, p.stream.raw));
+            }
+            let owners_usize: Vec<usize> = owners.iter().map(|&r| usize::from(r)).collect();
+            let bms = super::bms::DenseBms::new(
+                &cfg, admitted.prefix, kv_format, &rank_specs, &owners_usize, &kv, pool_tokens / 64, slots,
+            )?;
+            bms.verify_allocated(0, buffers.bms)?;
+            if peer.is_some() {
+                bms.verify_allocated(1, peer_bms_plan)?;
+            }
+            Some(bms)
+        } else {
+            None
+        };
         let prefix_arena = if prefix_bytes == 0 { None } else {
             Some(std::rc::Rc::new(Allocation::new(device, prefix_bytes, Tag::prefix("qwen35/prefix"))?))
         };
@@ -351,7 +383,7 @@ impl<'a> DenseEngine<'a> {
             buffers.commit],
             "dense native planner recurrence/replay differs from actual runtime allocations");
         ensure!(kv.iter().flatten().map(|a| a.buffer.bytes).sum::<usize>()
-            == pool_tokens * cfg.full_kv_bytes_per_token(kv_format),
+            == (pool_tokens / 64) * cfg.full_kv_page_bytes(kv_format, 64),
             "dense native planner KV differs from actual runtime allocations");
         tracing::info!("dense native planner equals actual weight, KV, state, replay, workspace and prefix allocations");
         cfg.max_context = usize::try_from(admitted_plan.served_context())?;
@@ -359,7 +391,7 @@ impl<'a> DenseEngine<'a> {
             let streams = std::iter::once((stream.device.id, stream.raw)).chain(peer.iter().map(|p| (p.stream.device.id,p.stream.raw))).collect::<Vec<_>>();
             Some(crate::shared::decode_graph::device::EventCycles::new(device.library, &streams)?)
         } else { None };
-        Ok(Self { stream, peer, graphs, graph_cycles: std::cell::RefCell::new(graph_cycles), cfg, kv_format, programs, admitted, embedding, weights, homes, bank, kv, planes,
+        Ok(Self { stream, peer, graphs, graph_cycles: std::cell::RefCell::new(graph_cycles), cfg, kv_format, programs, admitted, embedding, weights, homes, bank, kv, bms, planes,
             _planes: std::mem::take(&mut allocated), ids, logits, head, head_rows: buffers.head_rows, _head_workspace: head_workspace,
             pool_tokens, admitted_host_config: host_config, position: 0, slots: vec![rows::Slot { position: 0, pages: Vec::new() }; slots],
             prefix_arena, prefix_marks, healthy: true, tap_layers: None, verification })
@@ -385,6 +417,19 @@ impl<'a> DenseEngine<'a> {
 
     pub(crate) fn slot_count(&self) -> usize { self.slots.len() }
     pub(crate) fn decode_rows(&self) -> usize { HEAD_ROWS }
+    pub(crate) fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
+        self.bms.as_ref().map(super::bms::DenseBms::sealer)
+    }
+    pub(super) fn bms_mark_regions(&self, slot: usize) -> Result<Vec<(CuteafdDeviceBuffer, cuteafd_core::BmsMarkSegment)>> {
+        self.bms.as_ref().map_or_else(|| Ok(Vec::new()), |bms| bms.mark_regions(slot))
+    }
+    pub(super) fn stage_bms_slots(&self, positions: &[i64], slots: &[i32],
+        prefill: Option<(&std::ops::Range<usize>, usize)>) -> Result<()> {
+        if let Some(bms) = &self.bms {
+            bms.upload_staging_slots(positions, slots, prefill)?;
+        }
+        Ok(())
+    }
     pub(crate) fn slot_position(&self, slot: usize) -> Result<usize> {
         self.slots.get(slot).map(|state| state.position).context("dense slot outside admission")
     }
@@ -485,6 +530,9 @@ impl<'a> DenseEngine<'a> {
                 self.stream.device.library.cuda_zero_bytes_async(region, region.bytes, stream.raw)
             })?;
         }
+        if let Some(bms) = &self.bms {
+            bms.zero_slot(slot)?;
+        }
         self.drain()?;
         self.slots[slot].position = 0;
         self.slots[slot].pages.clear();
@@ -496,10 +544,60 @@ impl<'a> DenseEngine<'a> {
     /// Prefill stays on device; the shared selector consumes the last requested
     /// logits before another engine operation reuses the admitted output arena.
     pub(crate) fn prefill_device(&mut self, slot: usize, tokens: &[u32], logit_rows: usize) -> Result<DeviceLogits> {
+        ensure!(slot < self.slots.len() && !tokens.is_empty(), "dense prefill outside admitted slot/row capacity");
+        ensure!(logit_rows <= self.head_rows.min(tokens.len()), "dense prefill head rows outside admission");
+        if self.bms.is_some() {
+            let start = self.slots[slot].position;
+            let units = crate::shared::bms_seal::call_units(true, start, tokens.len(), ROWS, 1, 1)?;
+            let call_end = start.checked_add(tokens.len()).context("dense prefill position overflow")?;
+            if units.len() > 1 {
+                let mut written = 0usize;
+                for unit in &units {
+                    let chunk = &tokens[unit.rows.clone()];
+                    let (unit_head, direct_return) =
+                        bms_split_unit_head(&unit.rows, tokens.len(), logit_rows, written);
+                    if direct_return {
+                        return self.prefill_tapped_at(slot, chunk, logit_rows, call_end, |_, _| Ok(()));
+                    }
+                    self.prefill_tapped_at(slot, chunk, 0, call_end, |_, _| Ok(()))?;
+                    if unit_head > 0 {
+                        let norm = self.programs.program(&format!("{}_norm", self.admitted.prefix), &["x", "weight", "out"])?;
+                        let hidden = CuteafdDeviceBuffer {
+                            ptr: self.planes.residual.ptr.cast::<u8>()
+                                .wrapping_add((chunk.len() - unit_head) * self.cfg.hidden * 2).cast(),
+                            bytes: unit_head * self.cfg.hidden * 2,
+                            ..self.planes.residual
+                        };
+                        // SAFETY: selected hidden rows and owned norm/logits slices remain live on the target stream.
+                        unsafe {
+                            norm.launch(&[hidden.ptr, self.weights.norm.buffer.ptr, self.planes.norm.ptr],
+                                &[Scalar::I32(i32::try_from(unit_head)?)], self.stream.raw)?;
+                        }
+                        let dst = crate::shared::prefix::view(
+                            self.logits.buffer, written * self.cfg.vocab * 4, unit_head * self.cfg.vocab * 4,
+                        )?;
+                        self.target_head(self.planes.norm, dst, unit_head)?;
+                        written += unit_head;
+                    }
+                }
+                ensure!(written == logit_rows, "dense BMS split prefill produced {written}/{logit_rows} logit rows");
+                return Ok(DeviceLogits {
+                    ptr: self.logits.buffer.ptr, rows: logit_rows, vocab: self.cfg.vocab,
+                    stride: self.cfg.vocab, stream: self.stream.raw, greedy: None,
+                });
+            }
+        }
         self.prefill_tapped(slot, tokens, logit_rows, |_, _| Ok(()))
     }
 
     pub(crate) fn prefill_tapped(&mut self, slot: usize, tokens: &[u32], logit_rows: usize,
+        hook: impl FnMut(usize, CuteafdDeviceBuffer) -> Result<()>) -> Result<DeviceLogits> {
+        let start = self.slots.get(slot).context("dense prefill outside admitted slot/row capacity")?.position;
+        let call_end = start.checked_add(tokens.len()).context("dense prefill position overflow")?;
+        self.prefill_tapped_at(slot, tokens, logit_rows, call_end, hook)
+    }
+
+    pub(crate) fn prefill_tapped_at(&mut self, slot: usize, tokens: &[u32], logit_rows: usize, call_end: usize,
         mut hook: impl FnMut(usize, CuteafdDeviceBuffer) -> Result<()>) -> Result<DeviceLogits> {
         ensure!(slot < self.slots.len() && !tokens.is_empty() && tokens.len() <= ROWS,
             "dense prefill outside admitted slot/row capacity");
@@ -509,33 +607,47 @@ impl<'a> DenseEngine<'a> {
         if let Some(peer) = &self.peer { peer.graphs.prefill(); }
         self.embedding.check(tokens)?;
         let state = &self.slots[slot];
-        let end = state.position.checked_add(tokens.len()).context("dense prefill position overflow")?;
+        let start = state.position;
+        let end = start.checked_add(tokens.len()).context("dense prefill position overflow")?;
         ensure!(!state.pages.is_empty() && end <= self.cfg.max_context && end.div_ceil(64) <= state.pages.len(),
             "dense prefill exceeds bound pages/context");
-        let positions = (state.position..end).map(i64::try_from).collect::<std::result::Result<Vec<_>, _>>()?;
-        let kv = (state.position..end).map(|position| {
+        let positions = (start..end).map(i64::try_from).collect::<std::result::Result<Vec<_>, _>>()?;
+        let kv = (start..end).map(|position| {
             i64::try_from(state.pages[position / 64] as usize * 64 + position % 64)
         }).collect::<std::result::Result<Vec<_>, _>>()?;
         let pages = state.pages[..end.div_ceil(64)].iter().copied().map(i32::try_from)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let table = rows::Rows { tokens: Vec::new(), physical: Vec::new(), groups: Vec::new(),
             slots: vec![i32::try_from(slot)?; tokens.len()], first: vec![0; tokens.len()], positions, kv, pages, stride: 0 };
+        let bms_sealer = if self.bms.is_some() {
+            Some(super::bms::unit_sealer(i32::try_from(slot)?, &state.pages, start..end, call_end)?)
+        } else {
+            None
+        };
         // Target, MTP and drafter share this one stream: tables, planes and state
         // are reused in stream order, so prefill queues behind earlier work.
         self.verification.invalidate()?;
         self.healthy = false;
         self.row_tables(&table)?;
+        if let Some(bms) = &self.bms {
+            let unit = start..end;
+            bms.upload_staging_slots(&table.positions, &table.slots, Some((&unit, call_end)))?;
+        }
         self.embedding.embed(tokens, self.ids.buffer, 1, self.planes.residual, self.stream.raw)?;
         let capacity = if tokens.len() <= HEAD_ROWS { HEAD_ROWS } else { ROWS };
         let step = Step { rows: tokens.len(), capacity,
             table_stride: 0, splits: self.admitted.splits_for_capacity(capacity), speculative: false };
-        for (index, layer) in self.weights.layers.iter().enumerate() {
-            self.enter_layer(index, step.rows)?;
-            let rank = self.homes.layers[index].owner;
-            self.owner_stream(rank).device.run(|| self.layer_blocks(index).run(index, layer,
-                self.owner_planes(rank), self.kv[index].as_ref().map(|v| v.buffer), &step))?;
-            if self.tap_layers.as_ref().is_none_or(|layers| layers.contains(&index)) {
-                hook(index, self.primary_tap(index, step.rows)?)?;
+        {
+            let _prefill_guard = self.bms.as_ref().zip(bms_sealer)
+                .map(|(bms, sealer)| bms.enter_prefill(super::bms::ActivePrefill { sealer }));
+            for (index, layer) in self.weights.layers.iter().enumerate() {
+                self.enter_layer(index, step.rows)?;
+                let rank = self.homes.layers[index].owner;
+                self.owner_stream(rank).device.run(|| self.layer_blocks(index).run(index, layer,
+                    self.owner_planes(rank), self.kv[index].as_ref().map(|v| v.buffer), &step))?;
+                if self.tap_layers.as_ref().is_none_or(|layers| layers.contains(&index)) {
+                    hook(index, self.primary_tap(index, step.rows)?)?;
+                }
             }
         }
         self.finish_layers(step.rows)?;
@@ -589,6 +701,7 @@ impl<'a> DenseEngine<'a> {
         limits: &crate::shared::prefill_packing::Limits,
         mut hook: impl FnMut(usize, CuteafdDeviceBuffer, usize) -> Result<()>)
         -> Result<Vec<crate::shared::prefill_packing::Segment>> {
+        ensure!(self.bms.is_none(), "dense Qwen packed prefill is unsupported with BMS KV cache");
         ensure!(self.healthy && self.verification.pending.is_none(), "dense packed prefill requires committed healthy state");
         self.graphs.prefill();
         if let Some(peer) = &self.peer { peer.graphs.prefill(); }
@@ -708,25 +821,59 @@ impl<'a> DenseEngine<'a> {
         mut hook: impl FnMut(usize, CuteafdDeviceBuffer) -> Result<()>, scoring: crate::shared::probe::ScoringRows<'_>)
         -> Result<()> {
         ensure!(!tokens.is_empty() && tokens.len() <= ROWS, "dense evaluation needs 1..4096 input rows");
+        let units = crate::shared::bms_seal::call_units(self.bms.is_some(), self.position, tokens.len(), ROWS, 1, 1)?;
+        let call_end = self.position.checked_add(tokens.len()).context("dense evaluation position overflow")?;
+        for unit in units {
+            let chunk = &tokens[unit.rows.clone()];
+            let sub = crate::shared::probe::ScoringRows {
+                position: scoring.position + unit.rows.start,
+                ..scoring
+            };
+            self.evaluate_consumer_unit(chunk, call_end, &mut hook, sub)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate_consumer_unit(&mut self, tokens: &[u32], call_end: usize,
+        hook: &mut impl FnMut(usize, CuteafdDeviceBuffer) -> Result<()>, scoring: crate::shared::probe::ScoringRows<'_>)
+        -> Result<()> {
+        ensure!(!tokens.is_empty() && tokens.len() <= ROWS, "dense evaluation needs 1..4096 input rows");
         ensure!(self.healthy, "dense target cannot resume after a failed evaluation");
         ensure!(self.verification.pending.is_none(), "dense evaluation requires committed verify state");
         self.embedding.check(tokens)?;
         self.drain()?;
         self.verification.invalidate()?;
         self.healthy = false;
+        let start = self.position;
+        let end = start.checked_add(tokens.len()).context("dense evaluation position overflow")?;
         self.tables(tokens.len())?;
+        let bms_sealer = if let Some(bms) = &self.bms {
+            let identity_pages: Vec<u32> = (0..end.div_ceil(64) as u32).collect();
+            let unit = start..end;
+            let sealer = super::bms::unit_sealer(0, &identity_pages, unit.clone(), call_end)?;
+            let positions: Vec<i64> = (start..end).map(i64::try_from).collect::<std::result::Result<Vec<_>, _>>()?;
+            let slots = vec![0i32; tokens.len()];
+            bms.upload_staging_slots(&positions, &slots, Some((&unit, call_end)))?;
+            Some(sealer)
+        } else {
+            None
+        };
         self.embedding.embed(tokens, self.ids.buffer, 1, self.planes.residual, self.stream.raw)?;
         let capacity = if tokens.len() <= 64 { 64 } else { ROWS };
         let step = Step { rows: tokens.len(), capacity,
             table_stride: 0, splits: self.admitted.splits_for_capacity(capacity), speculative: false };
-        for (index, layer) in self.weights.layers.iter().enumerate() {
-            self.enter_layer(index, step.rows)?;
-            let rank = self.homes.layers[index].owner;
-            self.owner_stream(rank).device.run(|| self.layer_blocks(index).run(index, layer,
-                self.owner_planes(rank), self.kv[index].as_ref().map(|v| v.buffer), &step))?;
-            let hidden = self.primary_tap(index, step.rows)?;
-            self.drain()?;
-            hook(index, hidden)?;
+        {
+            let _prefill_guard = self.bms.as_ref().zip(bms_sealer)
+                .map(|(bms, sealer)| bms.enter_prefill(super::bms::ActivePrefill { sealer }));
+            for (index, layer) in self.weights.layers.iter().enumerate() {
+                self.enter_layer(index, step.rows)?;
+                let rank = self.homes.layers[index].owner;
+                self.owner_stream(rank).device.run(|| self.layer_blocks(index).run(index, layer,
+                    self.owner_planes(rank), self.kv[index].as_ref().map(|v| v.buffer), &step))?;
+                let hidden = self.primary_tap(index, step.rows)?;
+                self.drain()?;
+                hook(index, hidden)?;
+            }
         }
         self.finish_layers(step.rows)?;
         let norm = self.programs.program(&format!("{}_norm", self.admitted.prefix), &["x", "weight", "out"])?;
@@ -756,6 +903,21 @@ impl Drop for DenseEngine<'_> {
     }
 }
 
+fn bms_split_unit_head(
+    unit_rows: &std::ops::Range<usize>,
+    total_rows: usize,
+    logit_rows: usize,
+    written: usize,
+) -> (usize, bool) {
+    let head_first = total_rows - logit_rows;
+    let unit_head = unit_rows.end.saturating_sub(head_first.max(unit_rows.start));
+    let direct_return = logit_rows > 0
+        && unit_rows.end == total_rows
+        && unit_head == logit_rows
+        && written == 0;
+    (unit_head, direct_return)
+}
+
 fn draft_report(kind: crate::shared::draft::report::Kind, devices: &[i32],
     plan: &cuteafd_loader::placement::planner::ResolvedPlan) -> Result<crate::shared::draft::report::DrafterLayout> {
     use crate::shared::draft::report::{self, Placement};
@@ -772,4 +934,29 @@ fn dense_qwen_draft_stays_whole_when_target_layers_split() -> Result<()> {
         assert_eq!(layout.ranks, [Rank::CudaRank(5)]);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn dense_bms_split_prefill_never_short_circuits_on_zero_logit_rows() {
+    let units = [0..30usize, 30..100usize];
+    // logit_rows == 0 must process EVERY unit without returning early on unit 0.
+    let mut written = 0usize;
+    let mut processed = 0usize;
+    for unit in &units {
+        let (unit_head, direct) = bms_split_unit_head(unit, 100, 0, written);
+        assert!(!direct, "zero-logit split prefill must never early-return on unit {unit:?}");
+        assert_eq!(unit_head, 0);
+        written += unit_head;
+        processed += 1;
+    }
+    assert_eq!((processed, written), (2, 0));
+
+    // logit_rows == 10 (entirely in unit 1): unit 0 runs with 0 head rows, unit 1 takes direct return.
+    assert_eq!(bms_split_unit_head(&units[0], 100, 10, 0), (0, false));
+    assert_eq!(bms_split_unit_head(&units[1], 100, 10, 0), (10, true));
+
+    // logit_rows == 80 (straddling units 0 and 1): unit 0 writes 10, unit 1 writes 70 (no direct return).
+    assert_eq!(bms_split_unit_head(&units[0], 100, 80, 0), (10, false));
+    assert_eq!(bms_split_unit_head(&units[1], 100, 80, 10), (70, false));
 }

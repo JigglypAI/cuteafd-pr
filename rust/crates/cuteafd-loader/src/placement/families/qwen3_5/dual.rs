@@ -22,6 +22,11 @@ pub struct DualAdmission {
 /// cut with the smallest residual-headroom gap, including KV and workspaces.
 pub fn admit_dual(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
     -> Result<DualAdmission, Refusal> {
+    if facts.buffers.bms.is_some() && facts.drafter.as_ref().is_some_and(|draft| !draft.gemm_head) {
+        return Err(Refusal::InvalidFact(
+            "dense Qwen BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off or use external dSpark".into(),
+        ));
+    }
     let cards = budgets.iter().filter(|budget| budget.locations.iter()
         .any(|location| matches!(location.device, Device::Coordinator(_))))
         .map(|budget| budget.logical_bytes).collect::<Vec<_>>();
@@ -30,7 +35,9 @@ pub fn admit_dual(request: Request, budgets: Vec<Budget>, facts: DenseFacts<'_>)
     // A whole-layer cut gives either rank a contiguous run of full-attention
     // layers. Sum memory against the checkpoint's total record slope to bound
     // every legal cut, exactly as the single-owner page geometry prices it.
-    let page_bytes = host_prefix_geometry(facts.cfg, facts.record_bytes, 0, None).page_bytes;
+    let page_bytes = (facts.cfg.full_layer_count() as u64)
+        .checked_mul(facts.kv_page_bytes()?)
+        .ok_or(Refusal::Overflow("dense dual KV pool page"))?;
     pool_facts.memory = vec![crate::placement::PoolMemory {
         available_bytes: cards.iter().sum(), bytes_per_unit: page_bytes }];
     pool_facts.encoding_limit = Some(if facts.drafter.is_some() { i32::MAX as u64 } else { u32::MAX as u64 });
@@ -99,7 +106,8 @@ fn prepare(facts: &DenseFacts<'_>, owners: &[u8], arenas: &[WeightArenaLayout; 2
             norm: if rank == 0 { facts.weights.norm } else { 0 },
             head: if rank == 0 { facts.weights.head } else { 0 },
             embedding: if rank == 0 { facts.weights.embedding } else { 0 } };
-        let mut buffers = NativeBuffers::new(&cfg, facts.buffers.planes[6], facts.slots, facts.buffers.marks)
+        let kv_layout = facts.buffers.bms.map_or(cuteafd_core::GqaRowServingLayout::Bf16, |b| b.layout);
+        let mut buffers = NativeBuffers::new_for_kv(&cfg, facts.buffers.planes[6], facts.slots, facts.buffers.marks, kv_layout)
             .map_err(|error| Refusal::InvalidFact(error.to_string()))?;
         if rank == 0 { buffers.verify[2] = facts.buffers.verify[2]; }
         else { buffers.ids = 0; buffers.logits = 0; buffers.head = 0; buffers.verify[1] = 0; buffers.verify[2] = 0; }

@@ -237,12 +237,18 @@ fn live_twin_exact_form(spec: &ProgramSpec, entry: &serde_json::Value)
 
 pub(crate) fn validate_integer_record_operands(name: &str, entry: &serde_json::Value,
     pointers: &[(&str, &str, &str, &str)], scalars: &[&str]) -> Result<()> {
+    let typed: Vec<(&str, &str)> = scalars.iter().map(|&s| (s, "int32")).collect();
+    validate_typed_record_operands(name, entry, pointers, &typed)
+}
+
+pub(crate) fn validate_typed_record_operands(name: &str, entry: &serde_json::Value,
+    pointers: &[(&str, &str, &str, &str)], scalars: &[(&str, &str)]) -> Result<()> {
     ensure!(entry["pointers"].as_array().is_some_and(|values| values.len() == pointers.len()
         && values.iter().zip(pointers).all(|(p, &(name, dtype, shape, role))|
             p["name"] == name && p["dtype"] == dtype && p["shape"] == shape && p["role"] == role)),
         "{name}: integer KV pointer order, dtype, shape or role differs from its native record");
     ensure!(entry["scalars"].as_array().is_some_and(|values| values.len() == scalars.len()
-        && values.iter().zip(scalars).all(|(s, &name)| s["name"] == name && s["type"] == "int32")),
+        && values.iter().zip(scalars).all(|(s, &(name, kind))| s["name"] == name && s["type"] == kind)),
         "{name}: integer KV scalar ABI differs");
     Ok(())
 }

@@ -2,6 +2,7 @@
 //! n-gram table, the coordinator programs' layer chain, and the golden
 //! comparison command.
 mod media;
+mod bms;
 mod graph_census;
 mod graph_spanning;
 pub(crate) mod engine;
@@ -473,6 +474,11 @@ pub(super) fn validate_moe_startup_args(
         decode_rows
     );
     let mtp = args.mtp > 0;
+    if args.kv_format.bms_layout().is_some() {
+        ensure!(!mtp, "Qwen4 MoE BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off");
+        ensure!(decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+            "{}", cuteafd_core::BmsError::DecodeRows(decode_rows));
+    }
     let geometry = cuteafd_loader::serving_capacity::qwen_cache_geometry_rows(
         cfg, cfg.layers, mtp, args.kv_format, decode_rows,
     )?;
@@ -1113,7 +1119,7 @@ fn expert_catalog(args: &EngineArgs) -> Result<Option<cuteafd_loader::OfficialV4
 }
 
 fn parse_qwen4_kv_layout(value: &str) -> std::result::Result<cuteafd_core::GqaRowServingLayout, String> {
-    let layout = value.parse::<cuteafd_core::GqaRowServingLayout>().map_err(|e| e.to_string())?;
+    let layout = cuteafd_core::GqaRowServingLayout::parse_unrotated_bms(value).map_err(|e| e.to_string())?;
     cuteafd_core::require_p3d_row_serving("qwen4", layout, None).map_err(|e| e.to_string())?;
     Ok(layout)
 }
@@ -1121,6 +1127,14 @@ fn parse_qwen4_kv_layout(value: &str) -> std::result::Result<cuteafd_core::GqaRo
 pub(crate) fn open(args: &EngineArgs) -> Result<Opened> {
     let cfg = Qwen4Config::read(&args.snapshot)?;
     cuteafd_core::require_p3d_row_serving(cfg.family_id(), args.kv_format, None)?;
+    if args.kv_format.bms_layout().is_some() {
+        ensure!(args.mtp == 0,
+            "{} BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off", cfg.family_id());
+        if let Some(rows) = args.decode_rows.as_option() {
+            ensure!(usize::try_from(rows)? <= cuteafd_core::KV_BMS_SEAL_ROWS,
+                "{}", cuteafd_core::BmsError::DecodeRows(usize::try_from(rows)?));
+        }
+    }
     let checkpoint = Checkpoint::coordinator(&args.snapshot, args.local_experts, args.mtp > 0)?;
     cuteafd_bench::context::set_family(cfg.family_id());
     let (geometry, moe) = match cfg.architecture {
@@ -1199,6 +1213,10 @@ impl Opened {
             return self.with_dual_engine(args, peer, cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context), media, body);
         }
         let decode_rows = args.resolved_decode_rows(args.slots.max(1) as u64)?;
+        if args.kv_format.bms_layout().is_some() {
+            ensure!(decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+                "{}", cuteafd_core::BmsError::DecodeRows(decode_rows));
+        }
         cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
         let programs = self.library.programs()?.with_manifest(&args.manifest)?;
         programs.capacities().require_context(self.cfg.family_id(), args.max_context)?;
@@ -1336,9 +1354,8 @@ impl Opened {
         let max_context = crate::shared::context::pool_context(self.cfg.family_id(), cuteafd_loader::placement::planner::Context::resolve(args.max_context as u64, requested_context), pool_tokens)?;
         let pages = pool_tokens.div_ceil(engine::PAGE_ROWS);
         let mut engine = engine::Qwen4Engine::new_with_decode_rows(&self.library, &programs, self.cfg.clone(), model, ple, std::rc::Rc::clone(&stream_owner),
-            max_context, args.prefill_rows, pages, args.slots, decode_rows, args.kv_format, embedding)?;
+            max_context, args.prefill_rows, prefill_shape, pages, args.slots, decode_rows, args.kv_format, embedding)?;
         engine.use_graphs = args.decode_graphs;
-        engine.prefill_shape = prefill_shape;
         engine.attention_plan = attention_plan;
         engine.spark_bf16 = self.spark_bf16();
         engine.w8a8_prefill = args.fp8_prefill_w8a8;
@@ -1671,6 +1688,7 @@ impl Opened {
                 .zip(streams.iter())
                 .map(|((device, prog), stream)| (device, prog, std::rc::Rc::clone(stream)))
                 .collect();
+            let prefill_shape = args.prefill_shape_for(Qwen4Architecture::Moe)?;
             engine::Qwen4Engine::new_placed_with_decode_rows(
                 &self.library,
                 self.cfg.clone(),
@@ -1680,6 +1698,7 @@ impl Opened {
                 &engine_ranks,
                 max_context,
                 args.prefill_rows,
+                prefill_shape,
                 pool.div_ceil(engine::PAGE_ROWS),
                 args.slots,
                 plan.decode_rows,
@@ -1689,7 +1708,6 @@ impl Opened {
         };
         engine.use_graphs = args.decode_graphs;
         engine.moe_graph_reserves = Some(exec.graph_reserves);
-        engine.prefill_shape = args.prefill_shape_for(Qwen4Architecture::Moe)?;
         engine.attention_plan = attn_plan;
         engine.spark_bf16 = true;
         engine.w8a8_prefill = false;

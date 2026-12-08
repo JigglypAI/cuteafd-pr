@@ -209,7 +209,7 @@ impl<'a> Mtp<'a> {
                 p.residual.ptr, rows, 2 * self.cfg.hidden, self.cfg.hidden, engine.stream.raw)?;
         }
         let blocks = Blocks { programs: engine.programs, admitted: &self.programs, cfg: &self.cfg,
-            homes: &self.homes, bank: &engine.bank, stream: engine.stream.raw };
+            homes: &self.homes, bank: &engine.bank, bms: None, stream: engine.stream.raw };
         blocks.run(0, &self.layer, p, Some(self.kv.buffer), &Step {
             rows, capacity: HEAD_ROWS, table_stride: 0,
             splits: self.programs.splits_for_capacity(HEAD_ROWS), speculative: false })?;

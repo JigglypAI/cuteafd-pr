@@ -227,6 +227,18 @@ impl<'a> QwenSingle<'a> {
     pub fn new(inputs: &'a QwenInputs<'a>) -> Result<Self, Refusal> {
         cuteafd_core::require_p3d_row_serving("qwen4", inputs.admission.kv_format, None)
             .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+        if inputs.admission.kv_format.bms_layout().is_some() {
+            if inputs.admission.mtp {
+                return Err(Refusal::InvalidFact(
+                    "Qwen4 BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off".into(),
+                ));
+            }
+            if inputs.admission.decode_rows > cuteafd_core::KV_BMS_SEAL_ROWS {
+                return Err(Refusal::InvalidFact(
+                    cuteafd_core::BmsError::DecodeRows(inputs.admission.decode_rows).to_string(),
+                ));
+            }
+        }
         let admission = qwen_admission(&inputs.admission)
             .map_err(|error| Refusal::InvalidFact(format!("Qwen admission: {error}")))?;
         let page = QWEN_UNIT_ROWS as u64;
@@ -389,6 +401,30 @@ impl Recipe for QwenSingle<'_> {
         if inputs.pending_code_bytes > 0 {
             components.push(owner("qwen.loaded.code", gpu, inputs.pending_code_bytes,
                 Category::Runtime, "loaded code", PlanLifetime::RESIDENT, self.maximum_pages));
+        }
+        let rank_full_layers = cfg.attention[..a.layers].iter().filter(|&&k| k == Qwen4Attention::Full).count();
+        let unit_rows = crate::families::qwen4::bms_launch_rows(a.prefill_rows as usize, a.prefill_shape);
+        if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::new(
+            cfg, rank_full_layers, a.slots as usize, unit_rows, a.decode_rows, a.kv_format,
+        ).map_err(|e| Refusal::InvalidFact(e.to_string()))? {
+            let staging = bms.staging_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+            let launch_rows = bms.launch_rows_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+            let seal_list = bms.seal_list_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+            let staging_slots = bms.staging_slots_bytes();
+            let pinned = bms.pinned_upload_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+            for (suffix, group, cat, bytes) in [
+                ("staging", cuteafd_core::KV_BMS_STAGING_OWNER, Category::Kv, staging),
+                ("launch-rows", cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, Category::Workspace, launch_rows),
+                ("seal-list", cuteafd_core::KV_BMS_SEAL_LIST_OWNER, Category::Workspace, seal_list),
+                ("staging-slots", cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, Category::Workspace, staging_slots),
+            ] {
+                let id = format!("qwen.bms.{suffix}");
+                components.push(owner(id.clone(), gpu, bytes, cat, group, PlanLifetime::RESIDENT, self.maximum_pages));
+                components.extend(exact_owner_tail(format!("{id}.tail"), id, gpu,
+                    PlanLifetime::RESIDENT, vec![bytes], self.maximum_pages)?);
+            }
+            components.push(owner("qwen.bms.pinned-uploads", Location::PINNED, pinned,
+                Category::Staging, "staging/bms-uploads", PlanLifetime::RESIDENT, self.maximum_pages));
         }
         if inputs.spark_ranks > 0 && (inputs.preallocation || matches!(inputs.baseline, Baseline::Planned { .. })) {
             // A pre-weight sample cannot already include the future SparkLink.
@@ -890,6 +926,18 @@ impl<'a> QwenDual<'a> {
     pub fn new(inputs: &'a QwenDualInputs<'a>) -> Result<Self, Refusal> {
         cuteafd_core::require_p3d_row_serving("qwen4", inputs.admission.kv_format, None)
             .map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+        if inputs.admission.kv_format.bms_layout().is_some() {
+            if inputs.admission.mtp {
+                return Err(Refusal::InvalidFact(
+                    "Qwen4 BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off".into(),
+                ));
+            }
+            if inputs.admission.decode_rows > cuteafd_core::KV_BMS_SEAL_ROWS {
+                return Err(Refusal::InvalidFact(
+                    cuteafd_core::BmsError::DecodeRows(inputs.admission.decode_rows).to_string(),
+                ));
+            }
+        }
         let a = &inputs.admission;
         let page = QWEN_UNIT_ROWS as u64;
         if a.layers <= 1 || a.layers > a.cfg.layers
@@ -1169,6 +1217,32 @@ impl Recipe for QwenDual<'_> {
                 PlanLifetime::RESIDENT, self.maximum_pages));
             components.push(owner(format!("qwen.owner{gpu}.hops"), location, self.hop_bytes[gpu],
                 Category::Transport, "residual hops", PlanLifetime::RESIDENT, self.maximum_pages));
+            let rank_full_layers = self.owners.iter().zip(&cfg.attention[..a.layers])
+                .filter(|(&owner_gpu, &kind)| owner_gpu == gpu && kind == Qwen4Attention::Full).count();
+            let unit_rows = crate::families::qwen4::bms_launch_rows(a.prefill_rows as usize, a.prefill_shape);
+            if let Some(bms) = crate::families::qwen4::Qwen4BmsRank::new(
+                cfg, rank_full_layers, a.slots as usize, unit_rows, a.decode_rows, a.kv_format,
+            ).map_err(|e| Refusal::InvalidFact(e.to_string()))? {
+                let staging = bms.staging_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+                let launch_rows = bms.launch_rows_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+                let seal_list = bms.seal_list_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+                let staging_slots = bms.staging_slots_bytes();
+                let pinned = bms.pinned_upload_bytes().map_err(|e| Refusal::InvalidFact(e.to_string()))?;
+                for (suffix, group, cat, bytes) in [
+                    ("staging", cuteafd_core::KV_BMS_STAGING_OWNER, Category::Kv, staging),
+                    ("launch-rows", cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER, Category::Workspace, launch_rows),
+                    ("seal-list", cuteafd_core::KV_BMS_SEAL_LIST_OWNER, Category::Workspace, seal_list),
+                    ("staging-slots", cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER, Category::Workspace, staging_slots),
+                ] {
+                    let id = format!("qwen.owner{gpu}.bms.{suffix}");
+                    components.push(owner(id.clone(), location, bytes, cat, group,
+                        PlanLifetime::RESIDENT, self.maximum_pages));
+                    components.extend(exact_owner_tail(format!("{id}.tail"), id, location,
+                        PlanLifetime::RESIDENT, vec![bytes], self.maximum_pages)?);
+                }
+                components.push(owner(format!("qwen.owner{gpu}.bms.pinned-uploads"), Location::PINNED, pinned,
+                    Category::Staging, "staging/bms-uploads", PlanLifetime::RESIDENT, self.maximum_pages));
+            }
             let rank_ple = cfg.ple_layers.iter().any(|&layer| layer < a.layers && self.owners[layer] == gpu);
             let owner_admission = QwenAdmissionInputs { prefill_shape: a.prefill_shape, cfg,
                 layers: a.layers, mtp: gpu == 0 && a.mtp, kv_format: a.kv_format,
@@ -2497,6 +2571,105 @@ mod tests {
             assert_eq!(item(&with_ple, 0) - item(&without_ple, 0), expected_r0, "rank 0 {group}");
             // Rank 1 owns layers 2..4 (no PLE): zero PLE scratch and zero PLE staging.
             assert_eq!(item(&with_ple, 1), item(&without_ple, 1), "rank 1 {group}");
+        }
+    }
+
+    #[test]
+    fn dual_rank_bms_admission_charges_named_owners_and_refuses_mtp_and_decode128() {
+        let config = crate::plan::testing::qwen4_config(4);
+        let cfg = Qwen4Config::from_hf(&config).unwrap();
+        let (_dir, arenas) = dual_fixture(&config, false);
+        let extra = vec![Vec::new(); 4];
+        let experts = vec![None; 4];
+        let gib = 1u64 << 30;
+        let make_inputs = |kv_format: GqaRowServingLayout, mtp: bool, decode_rows: usize| QwenDualInputs {
+            decode_graphs: true, target_pool: None, experts: None,
+            blas_head: crate::placement::planner::serving::BlasHead::Native,
+            resident_weight_limit: None, context: crate::placement::planner::Context::pinned(131_072),
+            admission: QwenAdmissionInputs {
+                prefill_shape: None, cfg: &cfg, layers: 4, mtp,
+                kv_format, manifest: None,
+                prefill_rows: 4096, slots: 8, mark_bytes: 0, ple: None,
+                future_expert_bytes: 0, headroom: 0, decode_rows,
+            },
+            owner_manifests: [None, None],
+            gpus: [GpuBudget { capacity_bytes: 96 * gib, reserve_bytes: 0,
+                baseline: Baseline::Measured { free_bytes: 96 * gib } }; 2],
+            arenas: &arenas, layer_experts: &experts, layer_extra: &extra,
+            fixed: Vec::new(), tp2_workspace: [0; 2], pending_code_bytes: [0; 2],
+            mark_slots: 8, max_context: 131_072, requested_pool: Some(131_072),
+            spark_ranks: 0, onboard: Onboard::Auto,
+            host: QwenHost::ample(&cfg, 2, 4096).unwrap(), encoders: Default::default(),
+        };
+        for (layout, stride, channels) in [
+            (GqaRowServingLayout::I4m, 38_016usize, 1024usize),
+            (GqaRowServingLayout::I8I4m, 53_312, 512),
+        ] {
+            // MTP + BMS and DECODE_ROWS > 64 + BMS fail closed.
+            assert!(dual_placement(&make_inputs(layout, true, 64)).is_err(), "{layout} mtp");
+            assert!(dual_placement(&make_inputs(layout, false, 128)).is_err(), "{layout} decode128");
+            assert!(crate::serving_capacity::qwen_cache_geometry_rows(&cfg, 4, true, layout, 64).is_err());
+            assert!(crate::serving_capacity::qwen_cache_geometry_rows(&cfg, 4, false, layout, 128).is_err());
+
+            // Cache geometry uses exact 4-page BMS unit bytes and extends mark_bytes with open-page segment.
+            let geom = crate::serving_capacity::qwen_cache_geometry_rows(&cfg, 4, false, layout, 64).unwrap();
+            let full_layers = cfg.attention.iter().filter(|&&k| k == crate::families::qwen4::Qwen4Attention::Full).count();
+            let fp8_geom = crate::serving_capacity::qwen_cache_geometry_rows(&cfg, 4, false, GqaRowServingLayout::Fp8, 64).unwrap();
+            let fp8_unit = 256 * GqaRowServingLayout::Fp8.record_bytes(cfg.kv_heads, cfg.head_dim);
+            let bms_unit = 4 * stride;
+            assert_eq!(
+                fp8_geom.ranks[0].persistent_unit_bytes - geom.ranks[0].persistent_unit_bytes,
+                (full_layers * (fp8_unit - bms_unit)) as u64
+            );
+            assert_eq!(
+                geom.ranks[0].retained_mark_bytes - fp8_geom.ranks[0].retained_mark_bytes,
+                (full_layers * 64 * channels * 2) as u64
+            );
+
+            // Admitted 2-RTX placement charges all 4 named BMS device owners on the full-layer owner rank
+            // and never puts BMS bytes in an unnamed/other group.
+            let placed = dual_placement(&make_inputs(layout, false, 64)).unwrap();
+            let owners = dual_owners(4);
+            for gpu in 0..2 {
+                let rank_full = cfg.attention.iter().enumerate()
+                    .filter(|&(i, &k)| owners[i] == gpu && k == crate::families::qwen4::Qwen4Attention::Full)
+                    .count();
+                let find = |group: &str| placed.items[gpu].iter().find(|i| i.group == group).map(|i| i.bytes);
+                if rank_full > 0 {
+                    assert_eq!(find(cuteafd_core::KV_BMS_STAGING_OWNER), Some((8 * rank_full * 64 * channels * 2) as u64));
+                    assert_eq!(find(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER), Some((4096 * channels * 2) as u64));
+                    assert_eq!(find(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), Some(((8 + 4096 / 64) * cuteafd_core::KV_BMS_SEAL_ENTRY_BYTES) as u64));
+                    assert_eq!(find(cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER), Some((4096 * 4) as u64));
+                } else {
+                    assert_eq!(find(cuteafd_core::KV_BMS_STAGING_OWNER), None);
+                }
+                assert!(placed.items[gpu].iter().all(|i| i.group != "other"));
+            }
+
+            // Explicit `prefill_shape` with `unit_rows < prefill_rows` sizes launch_rows,
+            // staging_slots, and seal_list via the shared `bms_launch_rows` helper (unit_rows,
+            // never the wider span `prefill_rows`).
+            let shape = crate::serving_capacity::PrefillShape { unit_rows: 2048, waves: 2 };
+            let mut shaped_inputs = make_inputs(layout, false, 64);
+            shaped_inputs.admission.prefill_shape = Some(shape);
+            shaped_inputs.admission.prefill_rows = 4096;
+            let expected_rows = crate::families::qwen4::bms_launch_rows(4096, Some(shape));
+            assert_eq!(expected_rows, 2048);
+            let placed_shaped = dual_placement(&shaped_inputs).unwrap();
+            for gpu in 0..2 {
+                let rank_full = cfg.attention.iter().enumerate()
+                    .filter(|&(i, &k)| owners[i] == gpu && k == crate::families::qwen4::Qwen4Attention::Full)
+                    .count();
+                let find = |group: &str| placed_shaped.items[gpu].iter().find(|i| i.group == group).map(|i| i.bytes);
+                if rank_full > 0 {
+                    assert_eq!(find(cuteafd_core::KV_BMS_STAGING_OWNER), Some((8 * rank_full * 64 * channels * 2) as u64));
+                    assert_eq!(find(cuteafd_core::KV_BMS_LAUNCH_ROWS_OWNER), Some((expected_rows * channels * 2) as u64));
+                    assert_eq!(find(cuteafd_core::KV_BMS_SEAL_LIST_OWNER), Some(((8 + expected_rows / 64) * cuteafd_core::KV_BMS_SEAL_ENTRY_BYTES) as u64));
+                    assert_eq!(find(cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER), Some((expected_rows * 4) as u64));
+                } else {
+                    assert_eq!(find(cuteafd_core::KV_BMS_STAGING_OWNER), None);
+                }
+            }
         }
     }
 }
