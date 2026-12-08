@@ -1712,8 +1712,11 @@ latter adding ContextSplit's partial readers `<prefix>_mla_dsa_partial_<tag>_h*`
 `<prefix>_paged_staging_gather_kv_<tag>`), with no
 `*_live` twins, so `DECODE_GRAPH_BUCKETS=auto` keeps a BMS launch exact-row; an older pin exports
 none, so the launch refuses. Prefix marks carry each slot's staged open page (rows past the mark
-zeroed), so restores and host offload are exact. ERNIE BMS also refuses `ATTENTION_PLACEMENT=context` (no ContextSplit page writer; use
-`layers` on two RTX). Hy4 and Hy4-flash BMS on two RTX run ContextSplit (the default
+zeroed), so restores and host offload are exact. ERNIE BMS also runs with
+`ATTENTION_PLACEMENT=context` on two RTX: a layer's owner writes, stages and seals its pages in
+both parity banks (the peer's by P2P), its prefill gathers whole pages with their headers
+(`ernie55_context_gather_<tag>`) and each rank's decode partial reads its own pages
+(`ernie55_context_partial_<tag>`). Hy4 and Hy4-flash BMS on two RTX run ContextSplit (the default
 `ATTENTION_PLACEMENT`; `heads` and `layers` are refused): each GPU holds and seals
 its parity pages, a gathered prefill writes and seals a logical copy of the pages in each GPU's
 staging and commits the pages it opened whole, and a call resuming inside a page first copies that
