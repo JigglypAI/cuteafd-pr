@@ -237,10 +237,19 @@ fn listed(lane: Lane, name: &str) -> Listed {
     Listed::No
 }
 
+/// BMS pages verify at most 64 rows per step (one open page per request), so wide-decode
+/// (`_m128`) bases are never exported or required for BMS records (#419 x #436). On a BMS
+/// launch, FP8/K2 `_m128` exports are removed cleanly so they can never be launched.
+fn bms_omits_base(base: &str) -> bool {
+    let core = base.strip_suffix("_live").unwrap_or(base);
+    matches!(core.rsplit_once("_m"), Some((_, "128")))
+}
+
 /// The plan for a launch of `family` (its model family id) with `record`, from the export names
 /// it has. `None` for FP8: that launch is unchanged and keeps its precision selection.
-/// Every program that has any record's export must have the selected record's one too. A `_bf16`
-/// alternate reads FP8 records, so it counts as one, even without its FP8 base.
+/// Every program that has any record's export must have the selected record's one too (except
+/// wide-decode `_m128` bases on BMS launches, which are removed without requiring BMS exports).
+/// A `_bf16` alternate reads FP8 records, so it counts as one, even without its FP8 base.
 pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: impl IntoIterator<Item = &'a str>)
     -> Result<Option<MlaRecordSelection>, MlaRecordError> {
     if record == MlaKvLayout::Fp8 { return Ok(None); }
@@ -260,6 +269,10 @@ pub(super) fn select_mla_record<'a>(family: &str, record: MlaKvLayout, names: im
         match listed(lane, stem.as_ref()) {
             Listed::UnknownTag => return Err(MlaRecordError::UnknownTag(name.into())),
             Listed::Program { base, record: own } => {
+                if record.is_bms() && bms_omits_base(&base) {
+                    selection.remove.insert(name.into());
+                    continue;
+                }
                 if alternate || own != stored_record(record, has_rope(&base)) {
                     selection.remove.insert(name.into());
                 } else if found.insert(base.clone(), name).is_some() {
@@ -295,7 +308,11 @@ pub fn record_exports<'a>(family: &str, record: MlaKvLayout, names: impl IntoIte
             Some((stem, AttentionPrecision::Bf16)) => stem,
             _ => std::borrow::Cow::Borrowed(name),
         };
-        if let Listed::Program { base, .. } = listed(lane, stem.as_ref()) { exports.insert(export_name(&base, record)); }
+        if let Listed::Program { base, .. } = listed(lane, stem.as_ref()) {
+            if !(record.is_bms() && bms_omits_base(&base)) {
+                exports.insert(export_name(&base, record));
+            }
+        }
     }
     Ok(exports)
 }
@@ -893,20 +910,24 @@ mod tests {
     /// any record, and their gate names what a manifest without them lacks.
     #[test]
     fn bms_records_select_their_own_exports() {
-        // Today's manifest: no BMS export, so every listed program is missing for i4m.
+        // Today's manifest: no BMS export, so every non-wide (m64/m4096/gather) listed program is
+        // missing for i4m; wide m128 bases are never required for BMS (DECODE_ROWS <= 64).
         let today = manifest(mixed());
         let names: Vec<&str> = today["programs"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        let bms_bases: Vec<&str> = BASES.iter().copied().filter(|b| !bms_omits_base(b)).collect();
         let exports = record_exports(SELECTING_FAMILY, MlaKvLayout::I4m, names.iter().copied()).unwrap();
-        assert_eq!(exports.len(), BASES.len());
+        assert_eq!(exports.len(), bms_bases.len());
         assert!(exports.contains("glmf_mla_producer_kvi4m_m64") && exports.contains("glmf_paged_staging_gather_kv_kvi4m"));
+        assert!(!exports.iter().any(|name| name.contains("_m128")));
         assert!(exports.iter().all(|name| !names.contains(&name.as_str())));
         assert!(matches!(select_mla_record(SELECTING_FAMILY, MlaKvLayout::I4m, names.iter().copied()),
             Err(MlaRecordError::Missing { .. })));
         assert_eq!(select_mla_record(SELECTING_FAMILY, MlaKvLayout::I4mRopeI8, names.iter().copied()),
             Err(MlaRecordError::Record(MlaKvLayout::I4mRopeI8)));
-        // With them exported, i4m selects them and removes every other record's.
+        // With the non-wide BMS programs exported, i4m selects them and removes every other
+        // record's exports AND every FP8/K2 wide m128 export.
         let mut programs = mixed();
-        programs.extend(BASES.iter().map(|base| {
+        programs.extend(bms_bases.iter().map(|base| {
             let bytes = MlaKvLayout::I4m.nope_record_bytes() as u64;
             let page = MlaKvLayout::I4m.page_bytes(0, 64) as u64;
             let geometry = if base.contains("gather_kv") { json!({"row_bytes": bytes, "page_rows": 64, "page_bytes": page}) }
@@ -915,9 +936,11 @@ mod tests {
         }));
         let mut exported = manifest(programs);
         let selection = select_mla_record_manifest(&mut exported, SELECTING_FAMILY, MlaKvLayout::I4m).unwrap().unwrap();
-        assert_eq!(selection.rename().len(), BASES.len());
-        assert!(selection.rename().keys().all(|name| name.contains("_kvi4m")));
+        assert_eq!(selection.rename().len(), bms_bases.len());
+        assert!(selection.rename().keys().all(|name| name.contains("_kvi4m") && !name.contains("_m128")));
         assert!(selection.remove().contains("glmf_mla_producer_kvi4_m64"));
+        assert!(selection.remove().contains("glmf_mla_producer_m128"));
+        assert!(selection.remove().contains("glmf_mla_producer_kvi4_m128"));
         // A page stride that is the K1 i4 one is not an i4m export.
         let gather = export_name("glmf_paged_staging_gather_kv", MlaKvLayout::I4m);
         assert!(check_mla_record_geometry(&gather, MlaKvLayout::I4m,
@@ -972,9 +995,11 @@ mod tests {
         let programs = published["programs"].as_array().unwrap();
         let name = |p: &Value| p["name"].as_str().unwrap().to_owned();
         let alternate = |name: &str| matches!(sparse_mla_precision_stem(name), Some((_, AttentionPrecision::Bf16)));
-        let sizes: BTreeMap<u64, MlaKvLayout> = ROPE_RECORDS.into_iter().chain([MlaKvLayout::Fp8])
-            .flat_map(|r| [(r.record_bytes() as u64, r)].into_iter()
-                .chain((stored_record(r, false) == r).then(|| (r.nope_record_bytes() as u64, r)))).collect();
+        // Keyed by page bytes: a BMS page ends in its block headers, so its stride is no whole
+        // number of records.
+        let sizes: BTreeMap<u64, MlaKvLayout> = ROPE_RECORDS.into_iter().chain(BMS_RECORDS).chain([MlaKvLayout::Fp8])
+            .flat_map(|r| [(r.page_bytes(64, PAGE_ROWS as usize) as u64, r)].into_iter()
+                .chain((stored_record(r, false) == r).then(|| (r.page_bytes(0, PAGE_ROWS as usize) as u64, r)))).collect();
         for (lane, family, namespaces) in [
             (Lane::Glm, "glm5", &["glm", "glm2", "glm_stage", "glm2_stage"][..]),
             (Lane::Ml4, "mistral_large4", &["ml4", "ml42"])] {
@@ -983,10 +1008,11 @@ mod tests {
                 let name = name(program);
                 assert!(!matches!(listed_in(lane, &name), Listed::UnknownTag), "{name}");
                 let owned = crate::coordinator_programs::program_namespace(&name).is_some_and(|n| namespaces.contains(&n));
-                if !owned || name.starts_with("ml4_draft") || alternate(&name) { continue; }
+                // A BMS seal (`{glm,ml4}_mla_bms_*`) belongs to no listed base: every launch keeps it.
+                if !owned || name.starts_with("ml4_draft") || alternate(&name) || name.contains("_mla_bms_") { continue; }
                 let record = program["pointers"].as_array().unwrap().iter().find_map(|pointer| {
                     let bytes = pointer["shape"].as_str()?.strip_prefix("[pages,")?.strip_suffix(']')?.parse::<u64>().ok()?;
-                    sizes.get(&(bytes / PAGE_ROWS)).copied().filter(|_| bytes % PAGE_ROWS == 0)
+                    sizes.get(&bytes).copied()
                 });
                 if let Some(record) = record { pages.insert(name, record); }
             }

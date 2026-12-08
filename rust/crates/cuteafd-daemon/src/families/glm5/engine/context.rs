@@ -329,7 +329,7 @@ impl<'a> GlmEngine<'a> {
                     e.ml4_core_producer(self.rank, self.w, self.index, self.layer, scalar_rows(self.rows)?, self.cap,
                         kv.buffer, self.w.query.buffer.ptr, false)?;
                 } else {
-                    e.producer(self.rank, self.w, self.layer, self.rows, self.cap, kv.buffer, self.w.query.buffer.ptr)?;
+                    e.producer(self.rank, self.w, self.index, self.layer, self.rows, self.cap, kv.buffer, self.w.query.buffer.ptr)?;
                 }
                 // Each layer's own latent width (576, or 512 on NoPE layers): the assembled
                 // [rows, 64, latent] query the layer's partial reads.
@@ -416,7 +416,7 @@ impl<'a> GlmEngine<'a> {
             self.ml4_core_producer(rank, w, index, layer, scalar_rows(rows)?, cap,
                 kv.buffer, w.query.buffer.ptr, false)?;
         } else {
-            self.producer(rank, w, layer, rows, cap, kv.buffer, w.query.buffer.ptr)?;
+            self.producer(rank, w, index, layer, rows, cap, kv.buffer, w.query.buffer.ptr)?;
         }
         let Some(cache) = cache else { return Ok(()) };
         let split = self.context.as_ref().context("context split")?;
