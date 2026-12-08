@@ -11,6 +11,64 @@ use cuteafd_loader::{families::kimi_k3::config::KimiK3Config, placement::{Demand
 use std::{net::SocketAddr, path::Path, rc::Rc, sync::Arc};
 const HIDDEN: usize = 7168;
 
+/// Whether Kimi K3 / K3.1 bucketed decode graphs have cleared bitwise
+/// `spec == decode`, fidelity, graph VRAM and ABBA qualification (#316).
+/// Qualified after Stage 1B (10/10 lossless + 4-way cross-arm parity on K3 &
+/// K3.1 at C=1 and C=5, baseline fidelity PASS, 0 steady captures/eager,
+/// `other_bytes=0`) and Stage 2B balanced 4-pair ABBA (`kimi-k3-max`
+/// `1.0024 / 0.9957 / 1.0106 / 1.0166`, `-81.0%` / `-2,270 MiB` graph arena;
+/// `kimi-k31-mc-k8-compact-max` `0.9924 / 0.9919 / 0.9950 / 0.9990`,
+/// `-50.5%` / `-560 MiB` graph arena; plus Stage 2 `kimi-k31-mc-k8-compact-min`
+/// `1.0013 / 0.9919 / 1.0052 / 1.0209`).
+pub(crate) const QUALIFIED: bool = true;
+
+/// The mode Kimi K3 resolves: `auto` on an unqualified family stays exact-row.
+pub(crate) fn effective_mode(
+    requested: crate::shared::decode_graph::DecodeGraphBuckets,
+    qualified: bool,
+) -> crate::shared::decode_graph::DecodeGraphBuckets {
+    use crate::shared::decode_graph::DecodeGraphBuckets;
+    match requested {
+        DecodeGraphBuckets::Auto if !qualified => DecodeGraphBuckets::Off,
+        mode => mode,
+    }
+}
+
+/// Resolves `--decode-graph-buckets` for Kimi K3 / K3.1 through the shared
+/// resolver. `on` fails closed on `--decode-graphs false`, missing `*_live`
+/// programs/ABI, or a straddled projection threshold; `auto` stays exact-row
+/// until [`QUALIFIED`].
+pub(crate) fn resolve_decode_graph_buckets_mode(
+    requested: crate::shared::decode_graph::DecodeGraphBuckets,
+    qualified: bool,
+    decode_graphs: bool,
+    buckets: &[usize],
+    requirements: impl FnOnce() -> crate::shared::decode_graph::LiveDecodeRequirements,
+    check_thresholds: impl FnOnce(&[usize]) -> Result<()>,
+) -> Result<bool> {
+    let mode = effective_mode(requested, qualified);
+    if mode != requested {
+        tracing::info!(
+            family = "kimi_k3",
+            ?requested,
+            "decode graph buckets: auto keeps exact-row graphs until Kimi K3 qualifies"
+        );
+    }
+    let active = crate::shared::decode_graph::resolve_decode_graph_buckets(
+        "kimi_k3",
+        mode,
+        decode_graphs,
+        buckets,
+        requirements,
+        check_thresholds,
+    )?;
+    if active {
+        crate::shared::decode_graph::BucketedTailCapturePolicy::ExactRowOutsideGraph
+            .validate("kimi_k3 tail", None)?;
+    }
+    Ok(active)
+}
+
 const MEMORY_PHASE_DIAGNOSTIC: &str = "CUTEAFD_DIAG_KIMI_STARTUP_MEMORY";
 
 fn memory_phase_mode(value: Option<&str>) -> Result<bool> {
@@ -87,6 +145,8 @@ pub(crate) struct Options<'a, const RANKS: usize = 2> {
     pub graphs: bool,
     /// `--decode-graphs` (default on): off charges no graph reserve and runs decode eagerly.
     pub decode_graphs: bool,
+    /// `--decode-graph-buckets` (`auto`, `on`, `off`): zero-waste `*d_live_rows` decode buckets.
+    pub decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets,
     pub ffn_mode: cuteafd_ffi::KimiFfnMode,
     pub hosted_layers: Option<Vec<usize>>,
     pub draft: Option<super::draft::Options>,
@@ -347,13 +407,33 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let expert_modules: [_; RANKS] = expert_modules.try_into()
         .map_err(|_| anyhow::anyhow!("Kimi expert module physical rank inventory"))?;
     memory.sample("modules-rtx-experts")?;
+    let active_decode_rows = decode_rows.min(unit);
+    let decode_buckets = crate::shared::decode_graph::effective_zero_waste_row_buckets(active_decode_rows);
+    let max_bucket_rows = decode_buckets.last().copied().unwrap_or(active_decode_rows);
     let context_programs = devices.iter().map(|device|
         (options.attention == Some(cuteafd_loader::placement::AttentionPlacement::Context))
-            .then(|| device.run(|| super::context::Programs::load_for_config_rows(programs, options.cache_format, full, decode_rows).map(Rc::new)))
+            .then(|| device.run(|| super::context::Programs::load_for_config_rows(
+                programs, options.cache_format, full, decode_rows, max_bucket_rows,
+            ).map(Rc::new)))
             .transpose()).collect::<Result<Vec<_>>>()?;
     let context_programs = context_programs.try_into()
         .map_err(|_| anyhow::anyhow!("Kimi context program rank inventory"))?;
     memory.sample("modules-context-attention")?;
+    let effective_bucket_mode = effective_mode(options.decode_graph_buckets, QUALIFIED);
+    let decode_buckets_active = resolve_decode_graph_buckets_mode(
+        options.decode_graph_buckets,
+        QUALIFIED,
+        options.graphs && options.decode_graphs,
+        &decode_buckets,
+        || combine_rank_live_requirements(&native, &context_programs, active_decode_rows),
+        |buckets| {
+            let mut thresholds = Vec::new();
+            for rank_programs in &native {
+                thresholds.extend(rank_programs.projection_thresholds(active_decode_rows)?);
+            }
+            crate::shared::decode_graph::check_bucket_thresholds(buckets, &thresholds)
+        },
+    )?;
     let diagnostics = cuteafd_loader::serving_capacity::peer_wait_diagnostics();
     let inventory = RuntimeInventory::measure(library, &options.devices, InventoryPhase::PreWeight, |_| {
         if RANKS == 2 {
@@ -593,6 +673,12 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     let engine = Engine::load_admitted(library, streams, lane_streams, draft, draft_records, admitted, options.expert_usage_reader.clone(), checkpoint, native, context_programs, peer, hops,
         options.peers.clone(), cuteafd_transport::TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(), ..Default::default() }, expert_modules, pmul.map(|roles| roles.spark), &mut memory)?
         .with_served_context(options.max_context)?;
+    let decode_buckets_active = resolve_context_live_buckets(
+        effective_bucket_mode,
+        decode_buckets_active,
+        engine.check_context_live_ready(),
+    )?;
+    engine.set_decode_graph_buckets(decode_buckets_active)?;
     std::mem::take(&mut media.push).commit()?;
     if let Some(dump) = options.role.golden_diagnostic(super::dsa_dump::ENV_DIR, super::dsa_dump::DsaDump::from_env)? {
         engine.attach_dsa_dump(dump)?;
@@ -613,15 +699,36 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         let capture_started = std::time::Instant::now();
         // Prewarm reachable decode/verify geometry only; row-window prefill
         // stays eager and unselected replayable geometry can capture lazily.
-        let prewarm = super::graphs::prewarm_keys_with_limit(cfg, &set.keys,
-            cuteafd_loader::serving_capacity::kimi_prewarm::kimi_layout(graph_core, RANKS), options.slots, unit, decode_rows);
         let bases = graph_policies.iter().map(|policy| policy.base_bytes).collect::<Vec<_>>();
         let bootstraps = (0..RANKS).map(|rank|
             cuteafd_loader::serving_capacity::kimi_prewarm::kimi_bootstrap(RANKS, rank)).collect::<Vec<_>>();
-        let prewarm = super::graphs::fit_prewarm(prewarm,
-            cuteafd_loader::serving_capacity::kimi_prewarm::kimi_layout(graph_core, RANKS), &bases, &bootstraps);
+        let prewarm = if decode_buckets_active {
+            let include_speculative = verify_rows > 0 || options.draft.is_some();
+            let prewarm = super::graphs::bucketed_prewarm_keys(
+                &set.keys,
+                &decode_buckets,
+                include_speculative,
+                unit,
+                decode_rows,
+            );
+            // `kimi_prewarm.json` contains exact-row (`DECODE_GRAPH_BUCKETS=off`) records
+            // rather than bucketed live-row geometries, so this branch intentionally ignores
+            // the exact-row layout's `capture_bytes` table and fits whole `(rows, speculative)`
+            // width units against `bases` via `bootstraps[rank]` (`kimi_bootstrap(RANKS, rank)`).
+            // Because `bootstraps[rank]` is the measured census per-executable basis rather than
+            // a proven per-geometry upper bound, `engine.warm_graphs` backs this static fit with
+            // a runtime measured-vs-`base_bytes` guard between non-pinned widths during bucketed
+            // prewarm.
+            super::graphs::fit_bucketed_prewarm(prewarm, &bases, &bootstraps)
+        } else {
+            let prewarm = super::graphs::prewarm_keys_with_limit(cfg, &set.keys,
+                cuteafd_loader::serving_capacity::kimi_prewarm::kimi_layout(graph_core, RANKS), options.slots, unit, decode_rows);
+            super::graphs::fit_prewarm(prewarm,
+                cuteafd_loader::serving_capacity::kimi_prewarm::kimi_layout(graph_core, RANKS), &bases, &bootstraps)
+        };
         tracing::info!(entries = prewarm.len(), attention_entries = prewarm.iter()
             .filter(|key| matches!(key.op, super::graphs::Op::Attention { .. })).count(),
+            decode_buckets_active,
             "Kimi selected startup prewarm keys");
         // Banks attach either way. Under `GRAPH_PREWARM=off` rank-local step banks
         // decline startup tickets and capture on first use; context banks span
@@ -631,6 +738,12 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
             engine.warm_graphs(&prewarm, &graph_policies)?
         };
         let captured = warmup.captured;
+        if !warmup.incomplete_widths.is_empty() {
+            tracing::warn!(
+                incomplete_widths = ?warmup.incomplete_widths,
+                "Kimi bucketed startup prewarm rolled back incomplete widths; those widths will run eagerly without runtime capture"
+            );
+        }
         let capture_elapsed_ms = capture_started.elapsed().as_millis() as u64;
         let after = engine.graph_free_bytes()?;
         let census_table = if RANKS == 2 { "GRAPH_CENSUS_TP2" } else { "GRAPH_CENSUS_BYTES" };
@@ -647,7 +760,8 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
             tracing::info!(rank, executables = count, captured, measured_bytes = bytes,
                 graph_charged_bytes = charged, capture_delta_bytes = %capture_delta, capture_elapsed_ms,
                 bytes_per_executable = bytes.div_ceil(count.max(1)),
-                census_estimate_bytes = reserved, reserve = reserves[rank], reserve_basis = "checked-in layout row",
+                census_estimate_bytes = reserved, base_bytes = bases[rank], reserve = reserves[rank],
+                reserve_basis = "checked-in layout row",
                 "Kimi startup graph census");
             if bytes > reserves[rank] {
                 tracing::warn!(rank, executables = count, measured_bytes = bytes, reserve = reserves[rank],
@@ -679,8 +793,9 @@ fn admission_snapshot(admitted: &admission::Admission<'_>,
 }
 
 /// The programs a launch's module charge counts: its families' exports without the KV programs
-/// `formats` leaves out, its exact per-launch unprefixed `kimi_split` programs for `scope`, and
-/// its resolved native attention programs (the shared offline planner rule).
+/// `formats` leaves out, its exact per-launch unprefixed `kimi_split` programs for `scope`, its
+/// resolved native attention programs, and any loaded `*_live` decode twins of those split/native
+/// programs (the shared offline planner rule).
 pub(super) fn charged_programs<'a>(
     formats: cuteafd_loader::families::kimi_k3::records::KvFormats,
     names: impl IntoIterator<Item = &'a str>,
@@ -696,6 +811,52 @@ fn check_attention(attention: Option<cuteafd_loader::placement::AttentionPlaceme
         ensure!(ranks == 2 && graphs, "Kimi context requires two ranks and startup decode graphs");
     }
     Ok(())
+}
+
+fn resolve_context_live_buckets(
+    mode: crate::shared::decode_graph::DecodeGraphBuckets,
+    admitted: bool,
+    context_live_ready: Result<()>,
+) -> Result<bool> {
+    use crate::shared::decode_graph::DecodeGraphBuckets;
+    if !admitted {
+        return Ok(false);
+    }
+    match context_live_ready {
+        Ok(()) => Ok(true),
+        Err(error) => match mode {
+            DecodeGraphBuckets::On => Err(error.context(
+                "kimi_k3: --decode-graph-buckets on requires initialized live Context row-copy handles on both ranks",
+            )),
+            DecodeGraphBuckets::Auto => {
+                tracing::warn!(
+                    %error,
+                    "kimi_k3: --decode-graph-buckets auto falling back to fixed-row decode graphs because Context live row-copy initialization failed"
+                );
+                Ok(false)
+            }
+            DecodeGraphBuckets::Off => Ok(false),
+        },
+    }
+}
+
+fn combine_rank_live_requirements<const RANKS: usize>(
+    native: &[Rc<NativePrograms<'_>>; RANKS],
+    context_programs: &[Option<Rc<super::context::Programs<'_>>>; RANKS],
+    max_bucket_rows: usize,
+) -> crate::shared::decode_graph::LiveDecodeRequirements {
+    let mut ineligible = Vec::new();
+    let mut missing = Vec::new();
+    for rank in 0..RANKS {
+        let req = native[rank].live_decode_requirements(context_programs[rank].as_deref(), max_bucket_rows);
+        ineligible.extend(req.ineligible);
+        missing.extend(req.missing);
+    }
+    ineligible.sort();
+    ineligible.dedup();
+    missing.sort();
+    missing.dedup();
+    crate::shared::decode_graph::LiveDecodeRequirements::checked(ineligible, missing)
 }
 
 pub(super) fn code_demand(rank: usize, pending: u64) -> Result<Demand> {
@@ -716,16 +877,16 @@ mod tests {
     use cuteafd_loader::families::kimi_k3::core::{CoreInventory,CoreProjection,CoreSplit};
     use cuteafd_loader::families::kimi_k3::records::{DraftKv, KvFormats};
 
-    #[test]
-    fn installed_launches_are_charged_for_no_integer_record_program() -> Result<()> {
+    fn assert_installed_launch_charge_invariants(
+        manifest: &serde_json::Value,
+        expect_live_split_twins: bool,
+    ) -> Result<()> {
         use std::collections::BTreeSet;
         use cuteafd_loader::families::kimi_k3::records::{ProgramChargeScope, program_families};
-        let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
-        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
-            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
-        let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&manifest);
+        let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(manifest);
         let [published, full_names] = [&baseline, &full].map(|manifest| manifest["programs"].as_array().unwrap().iter()
             .map(|program| program["name"].as_str().expect("installed program name")).collect::<Vec<_>>());
+        let published_set: BTreeSet<&str> = published.iter().copied().collect();
         let formats = [cuteafd_core::MlaKvLayout::Bf16, cuteafd_core::MlaKvLayout::Fp8].map(|target|
             KvFormats::new(target, DraftKv::Absent).unwrap());
         for is_k31 in [false, true] {
@@ -739,15 +900,29 @@ mod tests {
                                 cuteafd_loader::placement::ProgramSet::from_names(families, published.iter().copied()));
                             let launch_set: BTreeSet<String> = launch.names.iter().cloned().collect();
                             let split_set: BTreeSet<String> = formats.split_programs(scope)?.into_iter().collect();
+                            assert!(split_set.iter().all(|name| !name.ends_with("_live")),
+                                "{scope:?} {formats:?}: split_programs must stay non-live");
+                            let live_split_set: BTreeSet<String> = split_set.iter()
+                                .map(|name| format!("{name}_live"))
+                                .filter(|live| published_set.contains(live.as_str()))
+                                .collect();
+                            if expect_live_split_twins && !split_set.is_empty() {
+                                assert!(!live_split_set.is_empty(),
+                                    "{scope:?} {formats:?}: expected exported split *_live twins");
+                            }
                             assert!(launch_set.is_disjoint(&split_set), "{scope:?} {formats:?}");
+                            assert!(launch_set.is_disjoint(&live_split_set), "{scope:?} {formats:?}");
+                            assert!(split_set.is_disjoint(&live_split_set), "{scope:?} {formats:?}");
+                            let expected_extra: BTreeSet<String> = split_set.union(&live_split_set).cloned().collect();
 
                             let charged = charged_programs(formats, published.iter().copied(), scope, &[])?;
                             let charged_set: BTreeSet<String> = charged.names.iter().cloned().collect();
                             assert_eq!(charged.names.len(), charged_set.len(), "{scope:?} {formats:?}: duplicate");
                             assert_eq!(charged_set.difference(&launch_set).cloned().collect::<BTreeSet<_>>(),
-                                split_set, "{scope:?} {formats:?}: exact set difference");
+                                expected_extra, "{scope:?} {formats:?}: exact set difference");
 
-                            // Baseline vs full published manifest parity: integer records never enter float launches.
+                            // Baseline vs full published manifest parity: integer records (and their
+                            // `*_live` twins) never enter float launches.
                             let mixed = charged_programs(formats, full_names.iter().copied(), scope, &[])?;
                             assert_eq!(mixed.module_bytes(), charged.module_bytes(), "{scope:?}: serve charges an integer record");
                             assert_eq!(mixed, charged, "{scope:?}: serve counts an integer record");
@@ -760,6 +935,132 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn installed_launches_are_charged_for_no_integer_record_program() -> Result<()> {
+        let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        assert_installed_launch_charge_invariants(&manifest, false)
+    }
+
+    #[test]
+    fn installed_launches_account_for_exported_kimi_split_live_twins() -> Result<()> {
+        use std::collections::BTreeSet;
+        use cuteafd_core::{MlaKvLayout, PhysicalKvLayout};
+        use cuteafd_loader::families::kimi_k3::records::ProgramChargeScope;
+        let path = cuteafd_core::paths::placement_inputs_manifest().context("CuteAFD builds root unavailable")?;
+        let mut with_live: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)
+            .with_context(|| format!("required installed PROGRAMS.json: {}", path.display()))?)?;
+        let existing: BTreeSet<String> = with_live["programs"].as_array().unwrap().iter()
+            .filter_map(|p| p["name"].as_str().map(str::to_string))
+            .collect();
+        // Simulate an installed PROGRAMS.json after `python/tools/aot/live_programs/kimik3.py`'s
+        // `kimi_split_live_programs` twins (plus integer-record `*_live` twins) are exported.
+        let mut live_entries: Vec<(String, &'static str)> = vec![("kda_output_h96_live".into(), "kimi_split")];
+        for rows in [64usize, 128] {
+            live_entries.push((format!("kda_fused_h96_m{rows}_live"), "kimi_split"));
+            for heads in [48usize, 96] {
+                live_entries.push((format!("kda_core_h{heads}_m{rows}_live"), "kimi_split"));
+                for prefix in ["", "kimik31_"] {
+                    live_entries.push((format!("{prefix}mla_query_h{heads}_m{rows}_live"), "kimi_split"));
+                    live_entries.push((format!("{prefix}mla_gate_output_h{heads}_m{rows}_live"), "kimi_split"));
+                }
+            }
+        }
+        for prefix in ["", "kimik31_"] {
+            for &record in MlaKvLayout::ALL {
+                let suffix = record.program_suffix();
+                for stride in [576usize, 640] {
+                    live_entries.push((format!("{prefix}mla_rank_norm_kv{stride}{suffix}_m4096_live"), "kimi_split"));
+                }
+            }
+        }
+        live_entries.extend([
+            ("kimik3_dense_mla_decode_i8_m64_live".into(), "kimik3"),
+            ("kimik31_sparse_mla_i4_m64_live".into(), "kimik31"),
+        ]);
+        let programs = with_live["programs"].as_array_mut().unwrap();
+        for (name, family) in live_entries {
+            if !existing.contains(&name) {
+                programs.push(serde_json::json!({
+                    "name": name,
+                    "family": family,
+                    "scratch_bytes_at_capacity": {"scratch": 4096},
+                }));
+            }
+        }
+
+        // Verify `kimi_record_manifests` strips integer `*_live` twins from `baseline`
+        // and preserves them in `full` (even when `published` synthesizes base integer records).
+        let (baseline, full) = cuteafd_loader::plan::testing::kimi_record_manifests(&with_live);
+        let has_name = |m: &serde_json::Value, name: &str| {
+            m["programs"].as_array().unwrap().iter().any(|p| p["name"] == name)
+        };
+        for int_live in [
+            "mla_rank_norm_kv576_i8_m4096_live",
+            "kimik3_dense_mla_decode_i8_m64_live",
+            "kimik31_sparse_mla_i4_m64_live",
+        ] {
+            assert!(!has_name(&baseline, int_live), "baseline leaked integer live twin {int_live}");
+            assert!(has_name(&full, int_live), "full dropped integer live twin {int_live}");
+        }
+
+        // Full 32-case (16 scopes x BF16/FP8) invariant must pass cleanly with all live twins exported.
+        assert_installed_launch_charge_invariants(&with_live, true)?;
+
+        // Spot-check exact scope gating for key unprefixed `kimi_split_live_programs` twins.
+        let all_names: Vec<&str> = with_live["programs"].as_array().unwrap().iter()
+            .map(|p| p["name"].as_str().unwrap()).collect();
+        let fp8 = KvFormats::new(MlaKvLayout::Fp8, DraftKv::Absent)?;
+        let k3_split_1x = charged_programs(
+            fp8,
+            all_names.iter().copied(),
+            ProgramChargeScope { is_k31: false, has_split_core: true, gpus: 1, decode_rows: 64 },
+            &[],
+        )?;
+        for expected in [
+            "kda_output_h96_live",
+            "kda_fused_h96_m64_live",
+            "kda_core_h96_m64_live",
+            "mla_query_h48_m64_live",
+            "mla_query_h96_m64_live",
+            "mla_gate_output_h48_m64_live",
+            "mla_gate_output_h96_m64_live",
+            "mla_rank_norm_kv576_fp8_m4096_live",
+            "mla_rank_norm_kv640_fp8_m4096_live",
+        ] {
+            assert!(k3_split_1x.names.iter().any(|n| n == expected), "1-RTX K3 split missing {expected}");
+        }
+        for excluded in [
+            "kda_core_h48_m64_live",
+            "kda_fused_h96_m128_live",
+            "mla_rank_norm_kv576_i8_m4096_live",
+            "kimik3_dense_mla_decode_i8_m64_live",
+        ] {
+            assert!(!k3_split_1x.names.iter().any(|n| n == excluded), "1-RTX K3 split leaked {excluded}");
+        }
+
+        let k31_split_2x = charged_programs(
+            fp8,
+            all_names.iter().copied(),
+            ProgramChargeScope { is_k31: true, has_split_core: true, gpus: 2, decode_rows: 64 },
+            &[],
+        )?;
+        assert!(k31_split_2x.names.iter().any(|n| n == "kda_core_h48_m64_live"));
+        for excluded in [
+            "kda_output_h96_live",
+            "kda_fused_h96_m64_live",
+            "kda_core_h96_m64_live",
+            "mla_query_h48_m64_live",
+            "mla_gate_output_h48_m64_live",
+            "kimik31_sparse_mla_i4_m64_live",
+            "kimik31_mla_rank_norm_kv576_i8_m4096_live",
+        ] {
+            assert!(!k31_split_2x.names.iter().any(|n| n == excluded), "2-RTX K3.1 split leaked {excluded}");
         }
         Ok(())
     }
@@ -1201,6 +1502,118 @@ mod decode_extent_tests {
         // Corrupting the selected MCG sibling must still fault MCG preflight.
         std::fs::remove_file(mcg_pkg.join("rtx-tp2/m80/libcuteafd_exl3.so"))?;
         assert!(preflight(&mcg_checkpoint, &manifest, &native_lib).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn context_live_bucket_gate_preserves_init_error_for_on_and_falls_back_for_auto() -> Result<()> {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        assert!(resolve_context_live_buckets(DecodeGraphBuckets::On, true, Ok(()))?);
+        assert!(resolve_context_live_buckets(DecodeGraphBuckets::Auto, true, Ok(()))?);
+        assert!(!resolve_context_live_buckets(DecodeGraphBuckets::Off, false, Err(anyhow::anyhow!("rank 1 init failed")))?);
+        assert!(!resolve_context_live_buckets(DecodeGraphBuckets::Auto, true, Err(anyhow::anyhow!("rank 1 init failed")))?);
+        let err = format!(
+            "{:#}",
+            resolve_context_live_buckets(
+                DecodeGraphBuckets::On,
+                true,
+                Err(anyhow::anyhow!("rank 1: device_row_copy initialization failed: cudaErrorNoDevice")),
+            ).unwrap_err()
+        );
+        assert!(err.contains("rank 1") && err.contains("cudaErrorNoDevice"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_kimi_resolves_auto_and_on_with_fail_closed_checks() -> Result<()> {
+        use crate::shared::decode_graph::{
+            DecodeGraphBuckets, LiveDecodeRequirements, effective_zero_waste_row_buckets,
+        };
+        assert!(QUALIFIED);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, false), DecodeGraphBuckets::Off);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Auto, true), DecodeGraphBuckets::Auto);
+        assert_eq!(effective_mode(DecodeGraphBuckets::On, false), DecodeGraphBuckets::On);
+        assert_eq!(effective_mode(DecodeGraphBuckets::Off, true), DecodeGraphBuckets::Off);
+
+        let buckets_64 = effective_zero_waste_row_buckets(64);
+        let ready = || LiveDecodeRequirements::checked(Vec::new(), Vec::new());
+        let ok = |_: &[usize]| Ok(());
+
+        let probed = std::cell::Cell::new(false);
+        let watch = || {
+            probed.set(true);
+            ready()
+        };
+        assert!(!resolve_decode_graph_buckets_mode(
+            DecodeGraphBuckets::Auto,
+            false,
+            true,
+            &buckets_64,
+            watch,
+            ok,
+        )?);
+        assert!(!probed.get(), "unqualified auto must not probe or capture buckets");
+        assert!(!resolve_decode_graph_buckets_mode(
+            DecodeGraphBuckets::Off,
+            QUALIFIED,
+            true,
+            &buckets_64,
+            ready,
+            ok,
+        )?);
+
+        for max_rows in [64usize, 128] {
+            let buckets = effective_zero_waste_row_buckets(max_rows);
+            assert!(resolve_decode_graph_buckets_mode(
+                DecodeGraphBuckets::On,
+                QUALIFIED,
+                true,
+                &buckets,
+                ready,
+                ok,
+            )?);
+            assert!(resolve_decode_graph_buckets_mode(
+                DecodeGraphBuckets::Auto,
+                QUALIFIED,
+                true,
+                &buckets,
+                ready,
+                ok,
+            )?);
+        }
+
+        let err = resolve_decode_graph_buckets_mode(
+            DecodeGraphBuckets::On,
+            QUALIFIED,
+            false,
+            &buckets_64,
+            ready,
+            ok,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--decode-graphs true"), "{err}");
+
+        let missing = || LiveDecodeRequirements::checked(Vec::new(), vec!["kimik3_kda_m64_live".into()]);
+        assert!(!resolve_decode_graph_buckets_mode(
+            DecodeGraphBuckets::Auto,
+            QUALIFIED,
+            true,
+            &buckets_64,
+            missing,
+            ok,
+        )?);
+        let err = resolve_decode_graph_buckets_mode(
+            DecodeGraphBuckets::On,
+            QUALIFIED,
+            true,
+            &buckets_64,
+            missing,
+            ok,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("kimik3_kda_m64_live"), "{err}");
         Ok(())
     }
 }

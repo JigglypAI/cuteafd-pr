@@ -393,6 +393,11 @@ pub fn disabled(rank: usize) -> Resolved {
 
 /// Kimi K3 selects its arena by checkpoint core format and coordinator rank count: TP2 captures a
 /// different inventory than a single coordinator.
+///
+/// Zero-waste `*d_live_rows` bucketed decode graphs (`#316`) reserve substantially less arena than
+/// exact-row graphs; measured census and ABBA numbers live in
+/// `data/2026/12/07/kimi-live-316-stage2b/REPORT.md`. Exact-row reserve constants in
+/// `kimi_prewarm.json` remain unchanged so `DECODE_GRAPH_BUCKETS=off` stays safe.
 pub fn kimi_default(core: crate::serving_capacity::kimi_prewarm::KimiCoreFormat, ranks: usize, rank: usize) -> (u64, u64) {
     crate::serving_capacity::kimi_prewarm::kimi_reserve(core, ranks, rank)
 }

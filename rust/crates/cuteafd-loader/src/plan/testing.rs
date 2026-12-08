@@ -40,8 +40,12 @@ pub fn kimi_record_manifests(published: &Value) -> (Value, Value) {
     assert!(unique.is_empty() || unique.len() == integer.len(),
         "{} of {} integer-record programs are published", unique.len(), integer.len());
     let mut baseline = published.clone();
-    baseline["programs"].as_array_mut().unwrap().retain(|entry|
-        !entry["name"].as_str().is_some_and(|name| integer.contains(name)));
+    baseline["programs"].as_array_mut().unwrap().retain(|entry| {
+        !entry["name"].as_str().is_some_and(|name| {
+            integer.contains(name)
+                || name.strip_suffix("_live").is_some_and(|base| integer.contains(base))
+        })
+    });
     if !unique.is_empty() { return (baseline, published.clone()); }
     let mut full = baseline.clone();
     let programs = full["programs"].as_array_mut().unwrap();
@@ -56,7 +60,20 @@ pub fn kimi_record_manifests(published: &Value) -> (Value, Value) {
             programs.push(entry);
         }
     }
-    assert_eq!(full["programs"].as_array().unwrap().len(), baseline["programs"].as_array().unwrap().len() + integer.len());
+    let live_integer: Vec<Value> = entries.iter()
+        .filter(|entry| {
+            entry["name"].as_str()
+                .and_then(|name| name.strip_suffix("_live"))
+                .is_some_and(|base| integer.contains(base))
+        })
+        .cloned()
+        .collect();
+    let live_integer_count = live_integer.len();
+    programs.extend(live_integer);
+    assert_eq!(
+        full["programs"].as_array().unwrap().len(),
+        baseline["programs"].as_array().unwrap().len() + integer.len() + live_integer_count,
+    );
     (baseline, full)
 }
 

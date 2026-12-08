@@ -69,7 +69,7 @@ pub enum LiveDecodeAbiSymbol {
     LoadNarrowF32Bf16,
     /// `cuteafd_bf16_f32_add_live_async` (BF16 + F32 -> F32 fused add).
     Bf16F32Add,
-    /// `cuteafd_peer_copy_rows_live_async` (same-device row copy).
+    /// `cuteafd_peer_copy_rows_live_async` (pitched row copy / BF16 gate-up interleave).
     CopyRows,
     /// `cuteafd_zero_rows_live_async` (same-device row zeroing).
     ZeroRows,
