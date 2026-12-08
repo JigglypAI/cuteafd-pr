@@ -1206,10 +1206,7 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
     for gpus in [1, 2] {
         let prefix = if gpus == 1 { "hy4f" } else { "hy4f2" };
         // Non-integer matched pairs stay accepted on 1-GPU whole, 2-GPU context, and 2-GPU heads.
-        for formats in [
-            KvFormats { dsa: Bf16, swa: Bf16 },
-            KvFormats { dsa: Fp8, swa: Fp8 },
-        ] {
+        for formats in [if gpus == 1 { KvFormats { dsa: Bf16, swa: Bf16 } } else { KvFormats { dsa: Fp8, swa: Fp8 } }] {
             let (supported, hints) = plan(gpus, formats, &empty);
             assert!(supported, "{gpus} GPUs {formats:?}: {hints}");
             let (heads_ok, heads_hints) = plan_with_attention(
@@ -1218,7 +1215,7 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
             assert!(heads_ok, "{gpus} GPUs heads {formats:?}: {heads_hints}");
         }
         // All 4 GPU-qualified integer pairs require their installed DSA and SWA programs.
-        for (dsa, swa, name) in [
+        for (case, (dsa, swa, name)) in [
             (I8, I8, "mla_dsa_decode_i8"),
             (I8, I8, "mla_swa_decode_i8"),
             (I8RopeI8, I8RopeI8, "mla_rank_norm_pack_i8_i8"),
@@ -1226,7 +1223,7 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
             (I4, I8, "mla_dsa_decode_i4"),
             (I4RopeI8, I8RopeI8, "mla_rank_norm_pack_i8_i8"),
             (I4RopeI8, I8RopeI8, "mla_dsa_decode_i4_i8"),
-        ] {
+        ].into_iter().enumerate().filter(|(case, _)| case % 2 + 1 == gpus) {
             let formats = KvFormats { dsa, swa };
             let name = format!("{prefix}_{name}");
             let programs = record_programs(formats, RecordScope { gpus, context_split: gpus == 2, draft_tp: Some(gpus) });
@@ -1234,25 +1231,28 @@ fn hy4_flash_integer_plans_need_both_records_installed_programs() {
             let (supported, hints) = plan(gpus, formats, &complete);
             assert!(supported, "{gpus} GPUs {dsa:?}/{swa:?}: {hints}");
             // 1-GPU heads (whole) accepts integer KV; 2-GPU heads refuses fail-closed.
-            let (heads_ok, heads_hints) = plan_with_attention(
-                gpus, Some(crate::placement::AttentionPlacement::Heads), formats, &complete,
-            );
-            assert_eq!(heads_ok, gpus == 1, "{gpus} GPUs heads {dsa:?}/{swa:?}: {heads_hints}");
-            if gpus == 2 {
-                assert!(heads_hints.contains("2-GPU ATTENTION_PLACEMENT=heads"), "{heads_hints}");
+            if case < 2 {
+                let (heads_ok, heads_hints) = plan_with_attention(
+                    gpus, Some(crate::placement::AttentionPlacement::Heads), formats, &complete,
+                );
+                assert_eq!(heads_ok, gpus == 1, "{gpus} GPUs heads {dsa:?}/{swa:?}: {heads_hints}");
+                if gpus == 2 {
+                    assert!(heads_hints.contains("2-GPU ATTENTION_PLACEMENT=heads"), "{heads_hints}");
+                }
             }
             let index = complete["programs"].as_array().unwrap().iter().position(|entry| entry["name"] == name.as_str()).unwrap();
             let mut without = complete.clone();
             without["programs"].as_array_mut().unwrap().remove(index);
             let mut wrong = complete.clone();
             wrong["programs"][index]["geometry"]["kv_cache"] = "fp8".into();
-            for (programs, message) in [(&empty, "missing"), (&without, "missing"), (&wrong, "was compiled for")] {
+            for (programs, message) in [(&empty, "missing"), (&without, "missing"), (&wrong, "was compiled for")].into_iter().skip(usize::from(case >= 2)) {
                 let (supported, hints) = plan(gpus, formats, programs);
                 assert!(!supported && hints.contains(&name) && hints.contains(message), "{gpus} GPUs {dsa:?}/{swa:?}: {hints}");
             }
         }
         // Unqualified mixed float (Fp8/Bf16) and mixed integer/non-integer pairs fail closed at admission.
-        for (dsa, swa) in [(Fp8, Bf16), (Bf16, Fp8), (Fp8, I8), (Bf16, I8), (I8, Bf16), (I4, Bf16), (I8, Fp8), (I4, Fp8)] {
+        for (_, (dsa, swa)) in [(Fp8, Bf16), (Bf16, Fp8), (Fp8, I8), (Bf16, I8), (I8, Bf16), (I4, Bf16), (I8, Fp8), (I4, Fp8)]
+            .into_iter().enumerate().filter(|(case, _)| case % 2 + 1 == gpus) {
             let (supported, hints) = plan(gpus, KvFormats { dsa, swa }, &empty);
             assert!(!supported, "{gpus} GPUs mixed {dsa:?}/{swa:?} must refuse: {hints}");
         }

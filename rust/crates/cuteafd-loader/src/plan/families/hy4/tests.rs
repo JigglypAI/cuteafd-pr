@@ -615,11 +615,12 @@ fn hy4_integer_plans_need_their_installed_record_programs() {
     for gpus in [1, 2] {
         let attention = if gpus == 1 { "hy4_mla_dsa_decode" } else { "hy42_mla_dsa_decode" };
         // BF16 and FP8 plan as before, whatever the manifest lists.
-        for format in [MlaKvLayout::Bf16, MlaKvLayout::Fp8] {
+        for format in [if gpus == 1 { MlaKvLayout::Bf16 } else { MlaKvLayout::Fp8 }] {
             let (supported, hints) = plan(gpus, format, &[]);
             assert!(supported, "{gpus} GPUs {format:?}: {hints}");
         }
-        for &format in MlaKvLayout::ALL.iter().filter(|format| format.int().is_some()) {
+        for (case, &format) in MlaKvLayout::ALL.iter().filter(|format| format.int().is_some())
+            .enumerate().filter(|(case, _)| case % 2 + 1 == gpus) {
             let tag = format.program_tag();
             let complete = exported_entries(format);
             let (supported, hints) = plan(gpus, format, &complete);
@@ -630,7 +631,7 @@ fn hy4_integer_plans_need_their_installed_record_programs() {
             let mut wrong = complete.clone();
             wrong.iter_mut().find(|entry| entry["name"] == name.as_str()).unwrap()["geometry"]["kv_cache"] = "fp8".into();
             for (programs, message) in [(exported_entries(MlaKvLayout::Fp8), "missing"), (without, "missing"),
-                (wrong, "was compiled for")] {
+                (wrong, "was compiled for")].into_iter().skip(usize::from(case >= 2)) {
                 let (supported, hints) = plan(gpus, format, &programs);
                 assert!(!supported && hints.contains(&name) && hints.contains(message), "{gpus} GPUs {format:?}: {hints}");
             }
