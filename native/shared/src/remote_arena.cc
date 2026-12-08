@@ -547,6 +547,8 @@ extern "C" cuteafd_status_t cuteafd_remote_arena_create_set(
     out_qps[i].mtu = static_cast<uint32_t>(ctx->port_attr.active_mtu);
     out_qps[i].cap = local_cap;
     std::memcpy(out_qps[i].gid, ctx->local_gid.raw, sizeof(out_qps[i].gid));
+    out_qps[i].lid = ctx->port_attr.lid;
+    out_qps[i].reserved = 0;
     set->qps.push_back(std::move(slot));
   }
 
@@ -593,6 +595,13 @@ extern "C" cuteafd_status_t cuteafd_remote_arena_connect(
                 "RemoteArena QP is already connected or errored");
   }
 
+  const bool is_ethernet = (ctx->port_attr.link_layer == IBV_LINK_LAYER_ETHERNET);
+  uint16_t dlid = 0;
+  if (!cuteafd::remote_arena_resolve_dlid(is_ethernet, peer->lid, ctx->port_attr.lid, &dlid)) {
+    return fail(CUTEAFD_STATUS_INVALID_ARGUMENT,
+                "RemoteArena InfiniBand RTR requires nonzero peer or local LID");
+  }
+
   const ibv_mtu path_mtu = static_cast<ibv_mtu>(
       cuteafd::remote_arena_path_mtu(static_cast<uint32_t>(ctx->port_attr.active_mtu), peer->mtu));
 
@@ -604,10 +613,11 @@ extern "C" cuteafd_status_t cuteafd_remote_arena_connect(
   rtr.max_dest_rd_atomic =
       set->role == CUTEAFD_REMOTE_ARENA_ROLE_RESPONDER ? static_cast<uint8_t>(depth) : 0u;
   rtr.min_rnr_timer = 12;
+  rtr.ah_attr.dlid = dlid;
   rtr.ah_attr.port_num = static_cast<uint8_t>(ctx->port);
   rtr.ah_attr.sl = 0;
   rtr.ah_attr.src_path_bits = 0;
-  if (ctx->port_attr.link_layer == IBV_LINK_LAYER_ETHERNET) {
+  if (is_ethernet) {
     ibv_gid peer_gid = {};
     std::memcpy(peer_gid.raw, peer->gid, sizeof(peer_gid.raw));
     if (gid_is_zero(peer_gid)) {
@@ -623,11 +633,6 @@ extern "C" cuteafd_status_t cuteafd_remote_arena_connect(
   }
   const int rtr_flags = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
                         IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
-  int rc = ibv_modify_qp(slot.qp, &rtr, rtr_flags);
-  if (rc != 0) {
-    return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
-                std::string("ibv_modify_qp RTR failed for RemoteArena QP: ") + std::strerror(rc));
-  }
 
   ibv_qp_attr rts = {};
   rts.qp_state = IBV_QPS_RTS;
@@ -640,32 +645,58 @@ extern "C" cuteafd_status_t cuteafd_remote_arena_connect(
       set->role == CUTEAFD_REMOTE_ARENA_ROLE_INITIATOR ? static_cast<uint8_t>(depth) : 0u;
   const int rts_flags = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                         IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
-  rc = ibv_modify_qp(slot.qp, &rts, rts_flags);
-  if (rc != 0) {
-    return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
-                std::string("ibv_modify_qp RTS failed for RemoteArena QP: ") + std::strerror(rc));
-  }
 
-  // RFC §1 & Appendix A: verify negotiated path MTU, read depth, and SQ capacity via ibv_query_qp.
-  ibv_qp_attr actual = {};
-  ibv_qp_init_attr actual_init = {};
-  const int query_mask = IBV_QP_STATE | IBV_QP_PATH_MTU | IBV_QP_CAP |
-                         IBV_QP_MAX_QP_RD_ATOMIC | IBV_QP_MAX_DEST_RD_ATOMIC;
-  rc = ibv_query_qp(slot.qp, &actual, query_mask, &actual_init);
-  if (rc != 0) {
-    return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
-                std::string("ibv_query_qp verification failed: ") + std::strerror(rc));
+  const cuteafd_status_t status = cuteafd::remote_arena_connect_qp_sequence(
+      slot.connected, slot.errored,
+      [&]() -> cuteafd_status_t {
+        const int rc = ibv_modify_qp(slot.qp, &rtr, rtr_flags);
+        if (rc != 0) {
+          return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
+                      std::string("ibv_modify_qp RTR failed for RemoteArena QP: ") +
+                          std::strerror(rc));
+        }
+        return CUTEAFD_STATUS_OK;
+      },
+      [&]() -> cuteafd_status_t {
+        const int rc = ibv_modify_qp(slot.qp, &rts, rts_flags);
+        if (rc != 0) {
+          return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
+                      std::string("ibv_modify_qp RTS failed for RemoteArena QP: ") +
+                          std::strerror(rc));
+        }
+        return CUTEAFD_STATUS_OK;
+      },
+      [&]() -> cuteafd_status_t {
+        // RFC §1 & Appendix A: verify negotiated path MTU, read depth, and SQ capacity via
+        // ibv_query_qp.
+        ibv_qp_attr actual = {};
+        ibv_qp_init_attr actual_init = {};
+        const int query_mask = IBV_QP_STATE | IBV_QP_PATH_MTU | IBV_QP_CAP |
+                               IBV_QP_MAX_QP_RD_ATOMIC | IBV_QP_MAX_DEST_RD_ATOMIC;
+        const int rc = ibv_query_qp(slot.qp, &actual, query_mask, &actual_init);
+        if (rc != 0) {
+          return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
+                      std::string("ibv_query_qp verification failed: ") + std::strerror(rc));
+        }
+        const uint32_t actual_depth = set->role == CUTEAFD_REMOTE_ARENA_ROLE_RESPONDER
+                                          ? static_cast<uint32_t>(actual.max_dest_rd_atomic)
+                                          : static_cast<uint32_t>(actual.max_rd_atomic);
+        if (actual.qp_state != IBV_QPS_RTS || actual.path_mtu != path_mtu ||
+            actual_depth != depth || actual_init.cap.max_send_wr < set->sq_wr) {
+          return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
+                      "provider altered negotiated RemoteArena QP state, path MTU, read depth, or SQ cap");
+        }
+        return CUTEAFD_STATUS_OK;
+      },
+      [&]() {
+        // Best-effort transition to ERR so a half-connected QP cannot continue accepting peer traffic.
+        ibv_qp_attr err_attr = {};
+        err_attr.qp_state = IBV_QPS_ERR;
+        (void)ibv_modify_qp(slot.qp, &err_attr, IBV_QP_STATE);
+      });
+  if (status != CUTEAFD_STATUS_OK) {
+    return status;
   }
-  const uint32_t actual_depth = set->role == CUTEAFD_REMOTE_ARENA_ROLE_RESPONDER
-                                    ? static_cast<uint32_t>(actual.max_dest_rd_atomic)
-                                    : static_cast<uint32_t>(actual.max_rd_atomic);
-  if (actual.qp_state != IBV_QPS_RTS || actual.path_mtu != path_mtu ||
-      actual_depth != depth || actual_init.cap.max_send_wr < set->sq_wr) {
-    return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
-                "provider altered negotiated RemoteArena QP state, path MTU, read depth, or SQ cap");
-  }
-
-  slot.connected = true;
   return ok();
 #else
   (void)qp_idx;
@@ -796,6 +827,10 @@ extern "C" cuteafd_status_t cuteafd_remote_arena_poll(
   int polled = 0;
   {
     std::lock_guard<std::mutex> cq_lock(set->cq_mu);
+    if (set->cq == nullptr) {
+      return fail(CUTEAFD_STATUS_INVALID_ARGUMENT,
+                  "RemoteArena CQ has already been destroyed");
+    }
     polled = ibv_poll_cq(set->cq, static_cast<int>(batch), wcs);
   }
   if (polled < 0) {
@@ -885,23 +920,45 @@ extern "C" cuteafd_status_t cuteafd_remote_arena_destroy_set(void* raw_set) {
 #if CUTEAFD_NATIVE_ENABLE_RDMA
   auto* set = static_cast<CuteafdRemoteArenaSet*>(raw_set);
   // Destroy every QP before destroying the CQ; retain all MRs on ctx (and retain
-  // the set itself if any ibv_destroy_qp fails so nothing frees under live DMA).
-  std::vector<ibv_qp*> qp_ptrs;
-  qp_ptrs.reserve(set->qps.size());
-  for (auto& slot : set->qps) {
-    qp_ptrs.push_back(slot ? slot->qp : nullptr);
+  // the set itself if any ibv_destroy_qp/ibv_destroy_cq fails so nothing frees
+  // under live DMA). Zero heap allocations here; already-destroyed QPs are nulled
+  // in place so retrying destroy_set on a half-destroyed set never double-frees.
+  ibv_qp* qp_ptrs[CUTEAFD_REMOTE_ARENA_MAX_QPS_PER_SET] = {};
+  const size_t qp_count =
+      std::min<size_t>(set->qps.size(), CUTEAFD_REMOTE_ARENA_MAX_QPS_PER_SET);
+  for (size_t i = 0; i < qp_count; ++i) {
+    if (set->qps[i]) {
+      std::lock_guard<std::mutex> qp_lock(set->qps[i]->mu);
+      set->qps[i]->connected = false;
+      set->qps[i]->errored = true;
+      qp_ptrs[i] = set->qps[i]->qp;
+    }
   }
-  void* cq_ptr = set->cq;
+  struct QpSlice {
+    ibv_qp** ptr;
+    size_t len;
+    ibv_qp** begin() { return ptr; }
+    ibv_qp** end() { return ptr + len; }
+  } slice{qp_ptrs, qp_count};
+  void* cq_ptr = nullptr;
+  {
+    std::lock_guard<std::mutex> cq_lock(set->cq_mu);
+    cq_ptr = set->cq;
+  }
   const bool destroyed = cuteafd::remote_arena_destroy_qps_then_cq(
-      qp_ptrs, cq_ptr,
+      slice, cq_ptr,
       [](ibv_qp* qp) { return ibv_destroy_qp(qp); },
       [](void* cq) { return ibv_destroy_cq(static_cast<ibv_cq*>(cq)); });
-  for (size_t i = 0; i < set->qps.size(); ++i) {
+  for (size_t i = 0; i < qp_count; ++i) {
     if (set->qps[i]) {
+      std::lock_guard<std::mutex> qp_lock(set->qps[i]->mu);
       set->qps[i]->qp = qp_ptrs[i];
     }
   }
-  set->cq = static_cast<ibv_cq*>(cq_ptr);
+  {
+    std::lock_guard<std::mutex> cq_lock(set->cq_mu);
+    set->cq = static_cast<ibv_cq*>(cq_ptr);
+  }
   if (!destroyed) {
     return fail(CUTEAFD_STATUS_RDMA_UNAVAILABLE,
                 "RemoteArena destroy_set failed; QPs/CQ/MRs retained to preserve DMA safety");

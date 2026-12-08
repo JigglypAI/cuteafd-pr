@@ -6,6 +6,7 @@
 #include "../shared/src/vocabulary_head_policy.h"
 
 #include <cassert>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <vector>
@@ -504,21 +505,138 @@ void test_remote_arena_abi_and_logic() {
   assert(cuteafd_remote_arena_dmabuf_interior(0, 8192, 256, 4096, &out_ptr, &out_bytes) ==
          CUTEAFD_STATUS_INVALID_ARGUMENT);
 
-  // Teardown retains CQ and remaining QPs if any ibv_destroy_qp fails.
-  int qp0 = 1, qp1 = 2, cq_obj = 3;
-  std::vector<int*> qps = {&qp0, &qp1};
-  void* cq = &cq_obj;
-  bool cq_destroyed = false;
-  assert(!cuteafd::remote_arena_destroy_qps_then_cq(
-      qps, cq,
-      [&](int* qp) { return qp == &qp1 ? -1 : 0; },
-      [&](void*) { cq_destroyed = true; return 0; }));
-  assert(qps[0] == nullptr && qps[1] == &qp1 && cq == &cq_obj && !cq_destroyed);
-  assert(cuteafd::remote_arena_destroy_qps_then_cq(
-      qps, cq,
-      [&](int*) { return 0; },
-      [&](void*) { cq_destroyed = true; return 0; }));
-  assert(qps[1] == nullptr && cq == nullptr && cq_destroyed);
+  // QP descriptor C ABI layout (includes LID for native InfiniBand alongside RoCEv2 GID).
+  static_assert(sizeof(cuteafd_remote_arena_qp_t) == 36, "cuteafd_remote_arena_qp_t size");
+  static_assert(alignof(cuteafd_remote_arena_qp_t) == 4, "cuteafd_remote_arena_qp_t align");
+  static_assert(offsetof(cuteafd_remote_arena_qp_t, gid) == 16, "gid offset");
+  static_assert(offsetof(cuteafd_remote_arena_qp_t, lid) == 32, "lid offset");
+  static_assert(offsetof(cuteafd_remote_arena_qp_t, reserved) == 34, "reserved offset");
+
+  // DLID resolution for RoCEv2 vs native InfiniBand (Review #1217 Finding #6).
+  uint16_t dlid = 0x1234;
+  assert(cuteafd::remote_arena_resolve_dlid(true, 0, 0, &dlid) && dlid == 0);
+  assert(cuteafd::remote_arena_resolve_dlid(true, 42, 7, &dlid) && dlid == 0);
+  assert(cuteafd::remote_arena_resolve_dlid(false, 42, 7, &dlid) && dlid == 42);
+  assert(cuteafd::remote_arena_resolve_dlid(false, 0, 7, &dlid) && dlid == 7);
+  assert(!cuteafd::remote_arena_resolve_dlid(false, 0, 0, &dlid) && dlid == 0);
+
+  // Partial connect state transitions (Review #1217 Finding #4):
+  // 1) RTR failure leaves slot non-errored (still INIT).
+  {
+    bool connected = false, errored = false;
+    int err_calls = 0;
+    assert(cuteafd::remote_arena_connect_qp_sequence(
+               connected, errored,
+               []() { return CUTEAFD_STATUS_RDMA_UNAVAILABLE; },
+               []() { return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_OK; },
+               [&]() { ++err_calls; }) == CUTEAFD_STATUS_RDMA_UNAVAILABLE);
+    assert(!connected && !errored && err_calls == 0);
+  }
+  // 2) RTS failure after RTR marks slot errored, transitions QP to ERR, and rejects retry.
+  {
+    bool connected = false, errored = false;
+    int rtr_calls = 0, err_calls = 0;
+    assert(cuteafd::remote_arena_connect_qp_sequence(
+               connected, errored,
+               [&]() { ++rtr_calls; return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_RDMA_UNAVAILABLE; },
+               []() { return CUTEAFD_STATUS_OK; },
+               [&]() { ++err_calls; }) == CUTEAFD_STATUS_RDMA_UNAVAILABLE);
+    assert(!connected && errored && rtr_calls == 1 && err_calls == 1);
+    assert(cuteafd::remote_arena_connect_qp_sequence(
+               connected, errored,
+               [&]() { ++rtr_calls; return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_OK; },
+               [&]() { ++err_calls; }) == CUTEAFD_STATUS_INVALID_ARGUMENT);
+    assert(rtr_calls == 1 && err_calls == 1);
+  }
+  // 3) Post-RTS verify failure marks slot errored, transitions QP to ERR, and rejects retry.
+  {
+    bool connected = false, errored = false;
+    int rtr_calls = 0, err_calls = 0;
+    assert(cuteafd::remote_arena_connect_qp_sequence(
+               connected, errored,
+               [&]() { ++rtr_calls; return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_RDMA_UNAVAILABLE; },
+               [&]() { ++err_calls; }) == CUTEAFD_STATUS_RDMA_UNAVAILABLE);
+    assert(!connected && errored && rtr_calls == 1 && err_calls == 1);
+    assert(cuteafd::remote_arena_connect_qp_sequence(
+               connected, errored,
+               [&]() { ++rtr_calls; return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_OK; },
+               [&]() { ++err_calls; }) == CUTEAFD_STATUS_INVALID_ARGUMENT);
+    assert(rtr_calls == 1 && err_calls == 1);
+  }
+  // 4) Full success marks connected and rejects duplicate connect.
+  {
+    bool connected = false, errored = false;
+    int err_calls = 0;
+    assert(cuteafd::remote_arena_connect_qp_sequence(
+               connected, errored,
+               []() { return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_OK; },
+               [&]() { ++err_calls; }) == CUTEAFD_STATUS_OK);
+    assert(connected && !errored && err_calls == 0);
+    assert(cuteafd::remote_arena_connect_qp_sequence(
+               connected, errored,
+               []() { return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_OK; },
+               []() { return CUTEAFD_STATUS_OK; },
+               [&]() { ++err_calls; }) == CUTEAFD_STATUS_INVALID_ARGUMENT);
+  }
+
+  // Teardown retains CQ and remaining QPs if any ibv_destroy_qp fails, and retry on a
+  // half-destroyed set never double-frees already-destroyed QPs or CQ (Review #1217 Finding #5).
+  {
+    int qp0 = 1, qp1 = 2, cq_obj = 3;
+    std::vector<int*> qps = {&qp0, &qp1};
+    void* cq = &cq_obj;
+    int qp0_calls = 0, qp1_calls = 0, cq_calls = 0;
+    assert(!cuteafd::remote_arena_destroy_qps_then_cq(
+        qps, cq,
+        [&](int* qp) {
+          if (qp == &qp0) { ++qp0_calls; return 0; }
+          ++qp1_calls;
+          return -1;
+        },
+        [&](void*) { ++cq_calls; return 0; }));
+    assert(qps[0] == nullptr && qps[1] == &qp1 && cq == &cq_obj);
+    assert(qp0_calls == 1 && qp1_calls == 1 && cq_calls == 0);
+    // Retry: qp0 MUST NOT be destroyed again; qp1 succeeds and then CQ destroys once.
+    assert(cuteafd::remote_arena_destroy_qps_then_cq(
+        qps, cq,
+        [&](int* qp) {
+          if (qp == &qp0) { ++qp0_calls; return 0; }
+          ++qp1_calls;
+          return 0;
+        },
+        [&](void*) { ++cq_calls; return 0; }));
+    assert(qps[0] == nullptr && qps[1] == nullptr && cq == nullptr);
+    assert(qp0_calls == 1 && qp1_calls == 2 && cq_calls == 1);
+  }
+  // Retry after all QPs destroyed and CQ destroy fails: zero QPs touched on retry.
+  {
+    int qp0 = 1, qp1 = 2, cq_obj = 3;
+    std::vector<int*> qps = {&qp0, &qp1};
+    void* cq = &cq_obj;
+    int qp_calls = 0, cq_calls = 0;
+    assert(!cuteafd::remote_arena_destroy_qps_then_cq(
+        qps, cq,
+        [&](int*) { ++qp_calls; return 0; },
+        [&](void*) { ++cq_calls; return -1; }));
+    assert(qps[0] == nullptr && qps[1] == nullptr && cq == &cq_obj);
+    assert(qp_calls == 2 && cq_calls == 1);
+    assert(cuteafd::remote_arena_destroy_qps_then_cq(
+        qps, cq,
+        [&](int*) { ++qp_calls; return 0; },
+        [&](void*) { ++cq_calls; return 0; }));
+    assert(cq == nullptr && qp_calls == 2 && cq_calls == 2);
+  }
 
   // Public C ABI argument validation and null safety (CPU-only, no HCA required).
   cuteafd_remote_arena_caps_t caps = {};

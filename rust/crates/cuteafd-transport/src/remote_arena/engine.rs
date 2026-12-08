@@ -14,7 +14,7 @@ use cuteafd_ffi::remote_arena::{
     RemoteArenaRole, CUTEAFD_REMOTE_ARENA_WC_SUCCESS,
 };
 use cuteafd_ffi::NativeLibrary;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -263,13 +263,9 @@ struct PendingOp {
     op: TransferOp,
 }
 
-enum TransferStatus {
-    InFlight {
-        remaining_wrs: usize,
-        hold: Option<TransferHold>,
-    },
-    Completed,
-    Failed(String),
+struct InFlightTransfer {
+    remaining_wrs: usize,
+    hold: Option<TransferHold>,
 }
 
 /// Multi-transfer one-sided RDMA verbs engine over one RemoteArena QP set.
@@ -282,7 +278,10 @@ pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
     next_transfer_id: u64,
     next_qp_cursor: usize,
     pending_ops: VecDeque<PendingOp>,
-    transfers: HashMap<TransferId, TransferStatus>,
+    /// Strictly live in-flight transfers; entries are evicted immediately on completion or drain.
+    transfers: HashMap<TransferId, InFlightTransfer>,
+    /// Transfers that were still in-flight when `fail_and_drain` ran; entries are retired on query.
+    failed_transfers: HashSet<TransferId>,
 }
 
 impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
@@ -308,6 +307,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             next_qp_cursor: 0,
             pending_ops: VecDeque::new(),
             transfers: HashMap::new(),
+            failed_transfers: HashSet::new(),
         })
     }
 
@@ -345,6 +345,16 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
     pub fn qp_in_flight(&self, qp_idx: usize) -> usize {
         self.window.qp_in_flight(qp_idx)
+    }
+
+    /// Number of currently tracked in-flight transfers (bounded by live in-flight work; 0 when idle).
+    pub fn in_flight_transfers_len(&self) -> usize {
+        self.transfers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_transfers_len(&self) -> usize {
+        self.failed_transfers.len()
     }
 
     fn ensure_active(&self) -> Result<(), RemoteArenaError> {
@@ -404,7 +414,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         let total = ops.len();
         self.transfers.insert(
             transfer_id,
-            TransferStatus::InFlight {
+            InFlightTransfer {
                 remaining_wrs: total,
                 hold,
             },
@@ -419,7 +429,11 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         }
 
         // RFC I1: post immediately inside submit (no deferred tick-only posting).
-        self.pump()?;
+        if let Err(err) = self.pump() {
+            // `transfer_id` is never returned to the caller on submit failure.
+            self.failed_transfers.remove(&transfer_id);
+            return Err(err);
+        }
         Ok(transfer_id)
     }
 
@@ -603,33 +617,39 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     }
 
     /// Non-blocking completion check that **polls the CQ directly** (RFC I1).
-    /// Returns `Ok(true)` and retires `id` when every WR of `id` has completed.
+    /// Returns `Ok(true)` once every WR of `id` has completed.
     pub fn completed(&mut self, id: TransferId) -> Result<bool, RemoteArenaError> {
-        self.poll_once()?;
-        match self.transfers.get(&id) {
-            Some(TransferStatus::Completed) => {
-                self.transfers.remove(&id);
-                Ok(true)
-            }
-            Some(TransferStatus::InFlight { .. }) => Ok(false),
-            Some(TransferStatus::Failed(reason)) => Err(RemoteArenaError::TransferFailed {
-                transfer_id: id,
-                reason: reason.clone(),
-            }),
-            None => Err(RemoteArenaError::UnknownTransfer(id)),
+        if id.0 == 0 || id.0 >= self.next_transfer_id {
+            return Err(RemoteArenaError::UnknownTransfer(id));
         }
+        if let EngineState::Terminal { reason } = &self.state {
+            if self.failed_transfers.remove(&id) {
+                return Err(RemoteArenaError::TransferFailed {
+                    transfer_id: id,
+                    reason: reason.clone(),
+                });
+            }
+            return Err(RemoteArenaError::Terminal {
+                reason: reason.clone(),
+            });
+        }
+        self.poll_once()?;
+        Ok(!self.transfers.contains_key(&id))
     }
 
     /// Polls the CQ directly up to `timeout` until transfer `id` completes (RFC I1).
-    /// Returns `Ok(true)` when completed (retiring `id`), `Ok(false)` if timed out cleanly.
+    /// Returns `Ok(true)` when completed, `Ok(false)` if timed out cleanly.
+    /// Saturated/overflowing timeouts (e.g. `Duration::MAX`) wait without a deadline.
     pub fn wait(&mut self, id: TransferId, timeout: Duration) -> Result<bool, RemoteArenaError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             if self.completed(id)? {
                 return Ok(true);
             }
-            if Instant::now() >= deadline {
-                return Ok(false);
+            if let Some(deadline) = deadline {
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
             }
             std::hint::spin_loop();
         }
@@ -637,18 +657,22 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
     /// Polls the CQ directly until EVERY submitted and queued WR across the QP set has
     /// completed (RFC I1), ensuring storage can be reused safely.
+    /// Saturated/overflowing timeouts (e.g. `Duration::MAX`) wait without a deadline.
     pub fn release_barrier(&mut self, timeout: Duration) -> Result<(), RemoteArenaError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             self.poll_once()?;
             if self.window.in_flight_wrs() == 0 && self.pending_ops.is_empty() {
+                debug_assert!(self.transfers.is_empty());
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                return Err(RemoteArenaError::Timeout {
-                    operation: "release_barrier",
-                    timeout_ms: timeout.as_millis() as u64,
-                });
+            if let Some(deadline) = deadline {
+                if Instant::now() >= deadline {
+                    return Err(RemoteArenaError::Timeout {
+                        operation: "release_barrier",
+                        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
             }
             std::hint::spin_loop();
         }
@@ -660,7 +684,8 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
     /// 3. Poll CQ bounded by `config.drain_timeout` until every QP's marker flush arrives
     ///    (ignoring `wc.opcode` on all non-SUCCESS completions).
     /// 4. Destroy the QP set (retaining MRs on the parent context).
-    /// 5. Release all transfer holds and mark incomplete transfers failed.
+    /// 5. Release all transfer holds strictly after proven DMA quiescence (or retain via
+    ///    `mem::forget` if quiescence is unproven) and mark incomplete transfers failed.
     /// 6. Call the process-terminal failure sink (`health::record_failure`).
     pub fn fail_and_drain(&mut self, reason: impl Into<String>) -> RemoteArenaError {
         let reason = reason.into();
@@ -681,22 +706,28 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
         // Step 2: Transition every QP to ERR and post a signaled 0-byte flush marker.
         let mut drain_notes = Vec::new();
+        let mut failed_drain_qps = 0usize;
         for qp_idx in 0..self.window.num_qps() {
             let marker = drain_marker_wr_id(qp_idx);
             match self.backend.drain_qp(qp_idx, marker) {
                 Ok(()) => self.window.mark_drain_marker_posted(qp_idx),
-                Err(err) => drain_notes.push(format!("drain_qp({qp_idx}): {err}")),
+                Err(err) => {
+                    failed_drain_qps += 1;
+                    drain_notes.push(format!("drain_qp({qp_idx}): {err}"));
+                }
             }
         }
 
         // Step 3: Poll CQ until every posted marker flushes (bounded by RC timeout ~0.5 s).
-        let deadline = Instant::now() + self.config.drain_timeout;
+        let deadline = Instant::now().checked_add(self.config.drain_timeout);
         let mut wcs = [CuteafdRemoteArenaWc::default(); REMOTE_ARENA_MAX_POLL];
         while !self.window.all_posted_markers_flushed() {
             match self.backend.poll(&mut wcs) {
                 Ok(0) => {
-                    if Instant::now() >= deadline {
-                        break;
+                    if let Some(deadline) = deadline {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
                     }
                     std::hint::spin_loop();
                 }
@@ -734,17 +765,28 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             drain_notes.push(format!("destroy_set: {err}"));
         }
 
-        // Step 5: Release every transfer hold strictly AFTER QP set destruction.
-        let full_reason = if drain_notes.is_empty() {
+        // Step 5: Release transfer holds ONLY when DMA quiescence is proven (every QP drained,
+        // every marker flushed, zero residual WRs, and QP set destroyed). Otherwise retain holds
+        // via `mem::forget` rather than recycling buffers while the HCA may still DMA.
+        let quiescent = drain_notes.is_empty();
+        let full_reason = if quiescent {
             reason
         } else {
             format!("{reason} [drain: {}]", drain_notes.join("; "))
         };
-        for status in self.transfers.values_mut() {
-            if let TransferStatus::InFlight { hold, .. } = status {
-                drop(hold.take());
-                *status = TransferStatus::Failed(full_reason.clone());
+        for (transfer_id, mut inflight) in self.transfers.drain() {
+            if let Some(h) = inflight.hold.take() {
+                if quiescent {
+                    drop(h);
+                } else {
+                    tracing::error!(
+                        transfer_id = transfer_id.0,
+                        "RemoteArena DMA quiescence unproven after drain; retaining TransferHold to prevent use-after-DMA"
+                    );
+                    std::mem::forget(h);
+                }
             }
+            self.failed_transfers.insert(transfer_id);
         }
 
         self.state = EngineState::Terminal {
@@ -754,9 +796,10 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         // Step 6: Record process-terminal failure (`health::record_failure`).
         (self.failure_sink)(&full_reason);
 
-        if unflushed_markers > 0 {
+        let incomplete_qps = unflushed_markers.saturating_add(failed_drain_qps);
+        if incomplete_qps > 0 {
             RemoteArenaError::DrainIncomplete {
-                pending_markers: unflushed_markers,
+                pending_markers: incomplete_qps,
                 detail: full_reason,
             }
         } else {
@@ -768,17 +811,16 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
     fn apply_retired_success(&mut self, retired: &[RetiredWr]) {
         for wr in retired {
-            if let Some(status) = self.transfers.get_mut(&wr.transfer_id) {
-                if let TransferStatus::InFlight {
-                    remaining_wrs,
-                    hold,
-                } = status
-                {
-                    *remaining_wrs = remaining_wrs.saturating_sub(1);
-                    if *remaining_wrs == 0 {
-                        drop(hold.take());
-                        *status = TransferStatus::Completed;
-                    }
+            let finished = if let Some(inflight) = self.transfers.get_mut(&wr.transfer_id) {
+                inflight.remaining_wrs = inflight.remaining_wrs.saturating_sub(1);
+                inflight.remaining_wrs == 0
+            } else {
+                false
+            };
+            if finished {
+                // Drop hold and immediately evict entry so `transfers` stays strictly O(in-flight).
+                if let Some(mut inflight) = self.transfers.remove(&wr.transfer_id) {
+                    drop(inflight.hold.take());
                 }
             }
         }
@@ -786,10 +828,8 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
     fn apply_retired_during_drain(&mut self, retired: &[RetiredWr]) {
         for wr in retired {
-            if let Some(TransferStatus::InFlight { remaining_wrs, .. }) =
-                self.transfers.get_mut(&wr.transfer_id)
-            {
-                *remaining_wrs = remaining_wrs.saturating_sub(1);
+            if let Some(inflight) = self.transfers.get_mut(&wr.transfer_id) {
+                inflight.remaining_wrs = inflight.remaining_wrs.saturating_sub(1);
             }
         }
     }

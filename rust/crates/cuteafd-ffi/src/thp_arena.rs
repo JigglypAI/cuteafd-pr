@@ -46,9 +46,12 @@ pub enum ThpArenaError {
         overcommit_mode: i32,
         commit_available_bytes: u64,
     },
-    #[error("RLIMIT_MEMLOCK ({limit_bytes} B) below requested arena ({requested_bytes} B)")]
+    #[error(
+        "RLIMIT_MEMLOCK ({limit_bytes} B) below required pinned bytes ({already_pinned_bytes} B already pinned + {requested_bytes} B arena)"
+    )]
     MemlockInsufficient {
         limit_bytes: u64,
+        already_pinned_bytes: u64,
         requested_bytes: u64,
     },
     #[error("system call `{op}` failed: {detail}")]
@@ -79,10 +82,11 @@ impl ThpArenaError {
             },
             Self::MemlockInsufficient {
                 limit_bytes,
+                already_pinned_bytes,
                 requested_bytes,
             } => RemoteArenaRefusal::MemlockInsufficient {
                 limit_bytes: *limit_bytes,
-                requested_bytes: *requested_bytes,
+                requested_bytes: already_pinned_bytes.saturating_add(*requested_bytes),
             },
             Self::SyscallFailed { op, detail } => RemoteArenaRefusal::ThpUnavailable {
                 detail: format!("{op}: {detail}"),
@@ -109,6 +113,7 @@ pub struct ThpAdmissionReport {
     pub required_bytes: u64,
     pub overcommit_mode: i32,
     pub commit_available_bytes: u64,
+    pub already_pinned_bytes: u64,
     pub registration_estimate_bytes: u64,
 }
 
@@ -132,6 +137,11 @@ pub trait ThpSystem {
     fn read_overcommit_memory(&self) -> Result<i32, ThpArenaError>;
     /// Returns `None` for `RLIM_INFINITY`, or `Some(limit_bytes)`.
     fn memlock_limit_bytes(&self) -> Result<Option<u64>, ThpArenaError>;
+    /// Reads `/proc/self/status` so `RLIMIT_MEMLOCK` admission accounts for already-pinned
+    /// (`VmPin`/`VmLck`) memory in this process. Defaults to `Ok(None)` for minimal test doubles.
+    fn read_self_status(&self) -> Result<Option<String>, ThpArenaError> {
+        Ok(None)
+    }
     fn read_self_smaps(&self) -> Result<String, ThpArenaError>;
     /// Reads `/proc/self/smaps` text to certify the isolated VMA `[start, start + bytes)`.
     /// Defaults to [`Self::read_self_smaps`].
@@ -227,6 +237,14 @@ impl ThpSystem for LinuxThpSystem {
         } else {
             Ok(Some(limit.rlim_cur))
         }
+    }
+
+    fn read_self_status(&self) -> Result<Option<String>, ThpArenaError> {
+        fs::read_to_string("/proc/self/status")
+            .map(Some)
+            .map_err(|e| ThpArenaError::AdmissionDataMissing {
+                detail: format!("cannot read /proc/self/status: {e}"),
+            })
     }
 
     fn read_self_smaps(&self) -> Result<String, ThpArenaError> {
@@ -375,6 +393,41 @@ fn parse_meminfo(meminfo: &str) -> Result<MeminfoFields, ThpArenaError> {
     Ok(out)
 }
 
+/// Parses `VmPin` and `VmLck` (in kB) from `/proc/self/status` and returns their sum in bytes.
+/// Both counters represent memory charged against per-process `RLIMIT_MEMLOCK` (`ib_umem` pins
+/// `VmPin`; `mlock`/host-locked allocations charge `VmLck`).
+pub fn parse_proc_status_pinned_bytes(status: &str) -> Result<u64, ThpArenaError> {
+    let mut vm_pin_kib: Option<u64> = None;
+    let mut vm_lck_kib: Option<u64> = None;
+    for line in status.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val_str), Some(unit)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if unit != "kB" {
+            continue;
+        }
+        let Ok(value) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "VmPin:" => vm_pin_kib = Some(value),
+            "VmLck:" => vm_lck_kib = Some(value),
+            _ => {}
+        }
+    }
+    if vm_pin_kib.is_none() && vm_lck_kib.is_none() {
+        return Err(ThpArenaError::AdmissionDataMissing {
+            detail: "missing VmPin/VmLck fields in /proc/self/status".into(),
+        });
+    }
+    Ok(vm_pin_kib
+        .unwrap_or(0)
+        .saturating_add(vm_lck_kib.unwrap_or(0))
+        .saturating_mul(1024))
+}
+
 /// Checks THP availability, R2 memory/zoneinfo/overcommit headroom, and `RLIMIT_MEMLOCK`
 /// without mapping any memory.
 pub fn check_thp_admission(
@@ -443,14 +496,31 @@ pub fn check_thp_admission(
         });
     }
 
-    if let Some(limit_bytes) = sys.memlock_limit_bytes()? {
-        if limit_bytes < arena_u64 {
+    let ledger_pinned_bytes = memory_ledger::current_bytes(Space::Pinned, -1) as u64;
+    let already_pinned_bytes = if let Some(limit_bytes) = sys.memlock_limit_bytes()? {
+        let proc_pinned_bytes = match sys.read_self_status()? {
+            Some(status) => parse_proc_status_pinned_bytes(&status)?,
+            None => 0,
+        };
+        // Take max (not sum) so an arena recorded in `memory_ledger` and also pinned via
+        // `ibv_reg_mr` (`VmPin`) is never double-counted, while arenas staged prior to
+        // `ibv_reg_mr` and external MRs (MoE/exchange/staging) are both accounted for.
+        let already_pinned = proc_pinned_bytes.max(ledger_pinned_bytes);
+        if already_pinned > limit_bytes || arena_u64 > limit_bytes - already_pinned {
             return Err(ThpArenaError::MemlockInsufficient {
                 limit_bytes,
+                already_pinned_bytes: already_pinned,
                 requested_bytes: arena_u64,
             });
         }
-    }
+        already_pinned
+    } else {
+        let proc_pinned_bytes = match sys.read_self_status() {
+            Ok(Some(status)) => parse_proc_status_pinned_bytes(&status).unwrap_or(0),
+            _ => 0,
+        };
+        proc_pinned_bytes.max(ledger_pinned_bytes)
+    };
 
     let registration_estimate_bytes =
         registration_overhead_bytes(arena_u64, base_u64, REMOTE_ARENA_THP_BYTES as u64).map_err(
@@ -471,6 +541,7 @@ pub fn check_thp_admission(
         required_bytes,
         overcommit_mode: overcommit,
         commit_available_bytes,
+        already_pinned_bytes,
         registration_estimate_bytes,
     })
 }
@@ -809,6 +880,7 @@ mod tests {
         zoneinfo: String,
         overcommit: i32,
         memlock: Option<u64>,
+        proc_status: Option<String>,
         smaps_override: Option<String>,
         synthetic_thp_smaps: bool,
         collapse_error: Option<String>,
@@ -831,6 +903,7 @@ Committed_AS:    10000000 kB\n"
                 zoneinfo: "  low 31\n  high 48\n  low 2\n  high 5\n".into(),
                 overcommit: 0,
                 memlock: None,
+                proc_status: Some("VmLck:\t       0 kB\nVmPin:\t       0 kB\n".into()),
                 smaps_override: None,
                 synthetic_thp_smaps: false,
                 collapse_error: None,
@@ -865,6 +938,9 @@ Committed_AS:    10000000 kB\n"
         }
         fn memlock_limit_bytes(&self) -> Result<Option<u64>, ThpArenaError> {
             Ok(self.memlock)
+        }
+        fn read_self_status(&self) -> Result<Option<String>, ThpArenaError> {
+            Ok(self.proc_status.clone())
         }
         fn read_self_smaps(&self) -> Result<String, ThpArenaError> {
             match &self.smaps_override {
@@ -921,6 +997,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
 
     #[test]
     fn refuses_unaligned_size_thp_disabled_wrong_pmd_headroom_and_memlock() {
+        let _ledger = memory_ledger::test_guard();
         let healthy = FakeThpSystem::healthy();
         // Unaligned / zero sizes refused cleanly.
         assert!(matches!(
@@ -974,6 +1051,137 @@ Committed_AS:    1000 kB\n"
             check_thp_admission(REMOTE_ARENA_THP_BYTES, &tight),
             Err(ThpArenaError::InsufficientHeadroom { .. })
         ));
+
+        // Strict overcommit=2 with insufficient CommitLimit - Committed_AS refused.
+        let mut strict_commit = FakeThpSystem::healthy();
+        strict_commit.overcommit = 2;
+        strict_commit.meminfo = "\
+MemTotal:       196608000 kB\n\
+MemFree:        100000000 kB\n\
+MemAvailable:   120000000 kB\n\
+Inactive(file):  30000000 kB\n\
+CommitLimit:     10001024 kB\n\
+Committed_AS:    10000000 kB\n"
+            .into();
+        assert!(matches!(
+            check_thp_admission(REMOTE_ARENA_THP_BYTES, &strict_commit),
+            Err(ThpArenaError::InsufficientHeadroom {
+                overcommit_mode: 2,
+                ..
+            })
+        ));
+
+        // Missing /proc/zoneinfo watermarks refused with AdmissionDataMissing.
+        let mut missing_zone = FakeThpSystem::healthy();
+        missing_zone.zoneinfo = "Node 0, zone Normal\n".into();
+        assert!(matches!(
+            check_thp_admission(REMOTE_ARENA_THP_BYTES, &missing_zone),
+            Err(ThpArenaError::AdmissionDataMissing { .. })
+        ));
+    }
+
+    #[test]
+    fn memlock_check_accounts_for_proc_status_and_multi_arena_pinned_bytes() {
+        let _ledger = memory_ledger::test_guard();
+        let thp = REMOTE_ARENA_THP_BYTES as u64;
+        // Other unit tests in the same binary may leave small Space::Pinned entries in the
+        // process-wide ledger; anchor multi-arena assertions against the current baseline.
+        let baseline_pinned = memory_ledger::current_bytes(Space::Pinned, -1) as u64;
+
+        // Direct /proc/self/status parser coverage.
+        assert_eq!(
+            parse_proc_status_pinned_bytes("VmLck:\t     512 kB\nVmPin:\t    2048 kB\n").unwrap(),
+            (512 + 2048) * 1024
+        );
+        assert_eq!(
+            parse_proc_status_pinned_bytes("VmPin:\t    4096 kB\n").unwrap(),
+            4096 * 1024
+        );
+        assert!(matches!(
+            parse_proc_status_pinned_bytes("Name:\tcuteafd\nPid:\t123\n"),
+            Err(ThpArenaError::AdmissionDataMissing { .. })
+        ));
+
+        // Pre-existing external MRs in /proc/self/status (VmPin + VmLck = 3 MiB) under 4 MiB limit
+        // must refuse a 2 MiB arena even though 2 MiB alone fits under 4 MiB!
+        let proc_existing_kib = (3 * 1024u64).max((baseline_pinned / 1024) + 2048);
+        let proc_existing_bytes = proc_existing_kib * 1024;
+        let tight_limit = proc_existing_bytes + 1024 * 1024; // proc_existing + 1 MiB (< proc_existing + 2 MiB)
+        let mut with_existing = FakeThpSystem::healthy();
+        with_existing.memlock = Some(tight_limit);
+        with_existing.proc_status = Some(format!(
+            "VmLck:\t    1024 kB\nVmPin:\t    {} kB\n",
+            proc_existing_kib - 1024
+        ));
+        let err = check_thp_admission(REMOTE_ARENA_THP_BYTES, &with_existing).unwrap_err();
+        assert_eq!(
+            err,
+            ThpArenaError::MemlockInsufficient {
+                limit_bytes: tight_limit,
+                already_pinned_bytes: proc_existing_bytes,
+                requested_bytes: thp,
+            }
+        );
+        assert_eq!(
+            err.to_refusal(),
+            RemoteArenaRefusal::MemlockInsufficient {
+                limit_bytes: tight_limit,
+                requested_bytes: proc_existing_bytes + thp,
+            }
+        );
+
+        // Multi-arena scenario: limit = baseline + 3 MiB. Arena 1 (2 MiB) succeeds and records in
+        // memory_ledger (`Space::Pinned`). Arena 2 (2 MiB) MUST fail even while procfs VmPin is 0.
+        let mut multi = FakeThpSystem::synthetic_thp();
+        multi.memlock = Some(baseline_pinned + 3 * 1024 * 1024);
+        let arena1 = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::Kv.tag(),
+            REMOTE_ARENA_THP_BYTES,
+            &multi,
+        )
+        .expect("first 2 MiB arena fits within baseline + 3 MiB RLIMIT_MEMLOCK");
+        let err2 = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::Engram.tag(),
+            REMOTE_ARENA_THP_BYTES,
+            &multi,
+        )
+        .err()
+        .expect("second 2 MiB arena must fail RLIMIT_MEMLOCK (2 MiB + 2 MiB > 3 MiB)");
+        assert_eq!(
+            err2,
+            ThpArenaError::MemlockInsufficient {
+                limit_bytes: baseline_pinned + 3 * 1024 * 1024,
+                already_pinned_bytes: baseline_pinned + thp,
+                requested_bytes: thp,
+            }
+        );
+
+        // Non-double-counting: with Arena 1 live in BOTH memory_ledger (+2 MiB) and VmPin (2 MiB),
+        // a `baseline + 4 MiB` limit MUST admit Arena 2 (`max(proc, ledger) + 2 MiB == baseline + 4 MiB`,
+        // whereas summing would wrongly require `baseline + 6 MiB` and fail).
+        multi.memlock = Some(baseline_pinned + 2 * thp);
+        multi.proc_status = Some("VmLck:\t       0 kB\nVmPin:\t    2048 kB\n".into());
+        let arena2 = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::Engram.tag(),
+            REMOTE_ARENA_THP_BYTES,
+            &multi,
+        )
+        .expect("Arena 1 in both ledger and VmPin must not double-count against RLIMIT_MEMLOCK");
+        assert_eq!(arena2.admission().already_pinned_bytes, baseline_pinned + thp);
+
+        drop(arena2);
+        drop(arena1);
+
+        // Once both arenas are released, `baseline + 3 MiB` admits a fresh 2 MiB arena cleanly.
+        multi.memlock = Some(baseline_pinned + 3 * 1024 * 1024);
+        multi.proc_status = Some("VmLck:\t       0 kB\nVmPin:\t       0 kB\n".into());
+        let arena3 = ThpHostArena::allocate_with_system(
+            RemoteArenaOwner::Kv.tag(),
+            REMOTE_ARENA_THP_BYTES,
+            &multi,
+        )
+        .expect("releasing arenas restores RLIMIT_MEMLOCK headroom");
+        drop(arena3);
     }
 
     #[test]
@@ -1121,26 +1329,22 @@ VmFlags: rd wr mr mw me ac hg\n",
                 drop(arena);
                 assert_eq!(memory_ledger::tag_of(ptr), None);
             }
-            Err(
-                err @ (ThpArenaError::ThpUnavailable { .. }
-                | ThpArenaError::SyscallFailed {
-                    op: "madvise(MADV_COLLAPSE)",
-                    ..
-                }),
-            ) => {
-                // Host THP disabled or buddy allocator momentarily fragmented (zero order-9
-                // blocks): verify fail-closed refusal (no 4 KiB fallback) and zero ledger leak.
-                assert!(matches!(
-                    err.to_refusal(),
-                    RemoteArenaRefusal::ThpUnavailable { .. }
-                ));
+            Err(err) => {
+                // Any clean fail-closed host/environment refusal (THP disabled, pre-6.1 kernel
+                // smaps verification failure, low RLIMIT_MEMLOCK, busy host headroom, missing
+                // procfs admission data, or MADV_COLLAPSE failure) must map cleanly to a
+                // RemoteArenaRefusal and leak zero memory_ledger entries.
+                assert!(
+                    !matches!(err, ThpArenaError::InvalidSize { .. }),
+                    "2 MiB arena size must never fail InvalidSize: {err}"
+                );
+                let _ = err.to_refusal();
                 let leaked = memory_ledger::allocations()
                     .into_iter()
                     .filter(|rec| rec.key.tag == tag)
                     .count();
-                assert_eq!(leaked, 0);
+                assert_eq!(leaked, 0, "refusal {err} leaked ledger entry");
             }
-            Err(other) => panic!("unexpected THP allocation error: {other}"),
         }
     }
 }

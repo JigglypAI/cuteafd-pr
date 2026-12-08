@@ -34,6 +34,10 @@ pub enum MockFault {
     InjectCqe(CuteafdRemoteArenaWc),
     /// Hold back `drain_qp` marker flushes on `qp_idx` to test bounded drain timeout.
     DropMarkerFlush { qp_idx: usize },
+    /// Fail `drain_qp(qp_idx)` to test unproven-quiescence hold retention.
+    FailDrainQp { qp_idx: usize },
+    /// Fail `destroy_set()` to test unproven-quiescence hold retention.
+    FailDestroySet,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +57,7 @@ struct MockQp {
     errored: bool,
     sq: VecDeque<MockSqEntry>,
     drop_marker_flush: bool,
+    fail_drain_qp: bool,
 }
 
 /// Pure-CPU in-memory one-sided RDMA mock backend that copies real bytes between local
@@ -71,6 +76,7 @@ pub struct MockRemoteArenaBackend {
     pub trace: Arc<Mutex<Vec<String>>>,
     pub auto_execute_on_post: bool,
     pub destroyed: bool,
+    fail_destroy_set: bool,
 }
 
 impl MockRemoteArenaBackend {
@@ -88,6 +94,7 @@ impl MockRemoteArenaBackend {
                 errored: false,
                 sq: VecDeque::new(),
                 drop_marker_flush: false,
+                fail_drain_qp: false,
             })
             .collect();
         Self {
@@ -102,6 +109,7 @@ impl MockRemoteArenaBackend {
             trace: Arc::new(Mutex::new(Vec::new())),
             auto_execute_on_post: true,
             destroyed: false,
+            fail_destroy_set: false,
         }
     }
 
@@ -126,14 +134,22 @@ impl MockRemoteArenaBackend {
     }
 
     pub fn push_fault(&mut self, fault: MockFault) {
-        if let MockFault::InjectCqe(wc) = fault {
-            self.cq.push_back(wc);
-        } else if let MockFault::DropMarkerFlush { qp_idx } = fault {
-            if let Some(qp) = self.qps.get_mut(qp_idx) {
-                qp.drop_marker_flush = true;
+        match fault {
+            MockFault::InjectCqe(wc) => self.cq.push_back(wc),
+            MockFault::DropMarkerFlush { qp_idx } => {
+                if let Some(qp) = self.qps.get_mut(qp_idx) {
+                    qp.drop_marker_flush = true;
+                }
             }
-        } else {
-            self.faults.push_back(fault);
+            MockFault::FailDrainQp { qp_idx } => {
+                if let Some(qp) = self.qps.get_mut(qp_idx) {
+                    qp.fail_drain_qp = true;
+                }
+            }
+            MockFault::FailDestroySet => {
+                self.fail_destroy_set = true;
+            }
+            other => self.faults.push_back(other),
         }
     }
 
@@ -361,6 +377,15 @@ impl RemoteArenaBackend for MockRemoteArenaBackend {
         let qp = self.qps.get_mut(qp_idx).ok_or_else(|| {
             RemoteArenaError::InvalidArgument(format!("mock drain_qp invalid qp_idx {qp_idx}"))
         })?;
+        if qp.fail_drain_qp {
+            self.trace
+                .lock()
+                .unwrap()
+                .push(format!("drain_qp_failed({qp_idx})"));
+            return Err(RemoteArenaError::Backend(format!(
+                "injected drain_qp failure on qp {qp_idx}"
+            )));
+        }
         qp.errored = true;
         self.trace
             .lock()
@@ -392,6 +417,15 @@ impl RemoteArenaBackend for MockRemoteArenaBackend {
     }
 
     fn destroy_set(&mut self) -> Result<(), RemoteArenaError> {
+        if self.fail_destroy_set {
+            self.trace
+                .lock()
+                .unwrap()
+                .push("destroy_set_failed".into());
+            return Err(RemoteArenaError::Backend(
+                "injected destroy_set failure".into(),
+            ));
+        }
         self.destroyed = true;
         self.trace.lock().unwrap().push("destroy_set".into());
         Ok(())
@@ -1119,7 +1153,7 @@ VmFlags: rd wr mr mw me ac sd hg\n",
     }
 
     #[test]
-    fn bounded_drain_timeout_destroys_set_releases_holds_and_records_terminal_failure() {
+    fn bounded_drain_timeout_retains_holds_when_quiescence_unproven_and_records_terminal_failure() {
         let mut backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
         backend.auto_execute_on_post = false;
         backend.push_fault(MockFault::DropMarkerFlush { qp_idx: 1 });
@@ -1169,11 +1203,268 @@ VmFlags: rd wr mr mw me ac sd hg\n",
         assert!(engine.is_terminal());
         assert_eq!(engine.in_flight_wrs(), 0);
         assert_eq!(engine.live_table_len(), 0);
+        assert_eq!(engine.in_flight_transfers_len(), 0);
         assert!(engine.backend().destroyed);
         let events = trace.lock().unwrap().clone();
-        assert!(events.iter().any(|e| e == "timeout_hold_released"));
+        // Review #1217 Finding #5: marker-poll timeout leaves DMA quiescence unproven, so
+        // TransferHold MUST NOT be dropped (buffers must not recycle under live DMA).
+        assert!(
+            !events.iter().any(|e| e == "timeout_hold_released"),
+            "TransferHold must be retained (mem::forget) when drain marker poll times out: {events:?}"
+        );
         assert!(events
             .iter()
             .any(|e| e.starts_with("health_record_failure:")));
+    }
+
+    #[test]
+    fn unproven_quiescence_on_drain_qp_and_destroy_set_failures_retains_holds() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Case A: drain_qp fails on qp 0 -> quiescence unproven -> hold MUST NOT drop.
+        {
+            let mut backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
+            backend.auto_execute_on_post = false;
+            backend.push_fault(MockFault::FailDrainQp { qp_idx: 0 });
+            let rkey = backend.remote_rkey();
+            let trace = Arc::clone(&backend.trace);
+            let mut engine = RemoteArenaEngine::with_failure_sink(
+                backend,
+                EngineConfig::default(),
+                test_sink(trace),
+            )
+            .unwrap();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let hold: TransferHold = Box::new(DropFlag(Arc::clone(&dropped)));
+            let _tid = engine
+                .submit(
+                    RemoteArenaOpcode::Read,
+                    vec![TransferOp {
+                        local_region: 0,
+                        local_offset: 0,
+                        remote_offset: 0,
+                        rkey,
+                        bytes: 256,
+                    }],
+                    Some(hold),
+                )
+                .unwrap();
+            let err = engine.fail_and_drain("drain_qp failure test");
+            assert!(matches!(
+                err,
+                RemoteArenaError::DrainIncomplete {
+                    pending_markers: 1,
+                    ..
+                }
+            ));
+            assert!(engine.is_terminal());
+            assert!(
+                !dropped.load(Ordering::SeqCst),
+                "TransferHold must NOT drop when drain_qp fails"
+            );
+        }
+
+        // Case B: destroy_set fails -> quiescence unproven -> hold MUST NOT drop.
+        {
+            let mut backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
+            backend.auto_execute_on_post = false;
+            backend.push_fault(MockFault::FailDestroySet);
+            let rkey = backend.remote_rkey();
+            let trace = Arc::clone(&backend.trace);
+            let mut engine = RemoteArenaEngine::with_failure_sink(
+                backend,
+                EngineConfig::default(),
+                test_sink(trace),
+            )
+            .unwrap();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let hold: TransferHold = Box::new(DropFlag(Arc::clone(&dropped)));
+            let _tid = engine
+                .submit(
+                    RemoteArenaOpcode::Read,
+                    vec![TransferOp {
+                        local_region: 0,
+                        local_offset: 0,
+                        remote_offset: 0,
+                        rkey,
+                        bytes: 256,
+                    }],
+                    Some(hold),
+                )
+                .unwrap();
+            let err = engine.fail_and_drain("destroy_set failure test");
+            assert!(matches!(err, RemoteArenaError::Terminal { .. }));
+            assert!(engine.is_terminal());
+            assert!(!engine.backend().destroyed);
+            assert!(
+                !dropped.load(Ordering::SeqCst),
+                "TransferHold must NOT drop when destroy_set fails"
+            );
+        }
+
+        // Case C: quiescent drain + destroy_set succeeds -> hold MUST drop.
+        {
+            let mut backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
+            backend.auto_execute_on_post = false;
+            let rkey = backend.remote_rkey();
+            let trace = Arc::clone(&backend.trace);
+            let mut engine = RemoteArenaEngine::with_failure_sink(
+                backend,
+                EngineConfig::default(),
+                test_sink(trace),
+            )
+            .unwrap();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let hold: TransferHold = Box::new(DropFlag(Arc::clone(&dropped)));
+            let _tid = engine
+                .submit(
+                    RemoteArenaOpcode::Read,
+                    vec![TransferOp {
+                        local_region: 0,
+                        local_offset: 0,
+                        remote_offset: 0,
+                        rkey,
+                        bytes: 256,
+                    }],
+                    Some(hold),
+                )
+                .unwrap();
+            let err = engine.fail_and_drain("clean quiescent drain test");
+            assert!(matches!(err, RemoteArenaError::Terminal { .. }));
+            assert!(engine.backend().destroyed);
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "TransferHold MUST drop once drain and destroy_set prove quiescence"
+            );
+        }
+    }
+
+    #[test]
+    fn transfers_map_does_not_leak_across_barrier_dropped_ids_and_failed_transfers() {
+        use crate::remote_arena::window::TransferId;
+
+        let mut backend = MockRemoteArenaBackend::new(2, 16, 8192, 8192);
+        let rkey = backend.remote_rkey();
+        let trace = Arc::clone(&backend.trace);
+        let mut engine = RemoteArenaEngine::with_failure_sink(
+            backend,
+            EngineConfig::default(),
+            test_sink(trace),
+        )
+        .unwrap();
+
+        let single_op = || {
+            vec![TransferOp {
+                local_region: 0,
+                local_offset: 0,
+                remote_offset: 0,
+                rkey,
+                bytes: 256,
+            }]
+        };
+
+        // 1) Synchronize strictly through release_barrier (never call completed/wait): zero leak.
+        for _ in 0..50 {
+            let _id = engine
+                .submit(RemoteArenaOpcode::Write, single_op(), None)
+                .unwrap();
+        }
+        engine.release_barrier(Duration::from_secs(1)).unwrap();
+        assert_eq!(engine.in_flight_transfers_len(), 0);
+
+        // 2) Drop TransferIds and only poll_once(): zero leak.
+        for _ in 0..50 {
+            let _id = engine
+                .submit(RemoteArenaOpcode::Read, single_op(), None)
+                .unwrap();
+            engine.poll_once().unwrap();
+        }
+        assert_eq!(engine.in_flight_transfers_len(), 0);
+
+        // 3) Terminal failure drains transfers map AND makes TransferFailed reachable before Terminal.
+        let t_done = engine
+            .submit(RemoteArenaOpcode::Read, single_op(), None)
+            .unwrap();
+        engine.poll_once().unwrap();
+        assert_eq!(engine.in_flight_transfers_len(), 0);
+
+        engine.backend_mut().auto_execute_on_post = false;
+        let t_fail_1 = engine
+            .submit(RemoteArenaOpcode::Read, single_op(), None)
+            .unwrap();
+        let t_fail_2 = engine
+            .submit(RemoteArenaOpcode::Read, single_op(), None)
+            .unwrap();
+        assert_eq!(engine.in_flight_transfers_len(), 2);
+
+        let _ = engine.fail_and_drain("simulated peer reset");
+        assert_eq!(engine.in_flight_transfers_len(), 0);
+        assert_eq!(engine.failed_transfers_len(), 2);
+
+        // Querying in-flight-at-crash IDs returns TransferFailed and retires each entry!
+        assert!(matches!(
+            engine.completed(t_fail_1),
+            Err(RemoteArenaError::TransferFailed { transfer_id, .. }) if transfer_id == t_fail_1
+        ));
+        assert_eq!(engine.failed_transfers_len(), 1);
+        assert!(matches!(
+            engine.completed(t_fail_1),
+            Err(RemoteArenaError::Terminal { .. })
+        ));
+        assert!(matches!(
+            engine.completed(t_fail_2),
+            Err(RemoteArenaError::TransferFailed { transfer_id, .. }) if transfer_id == t_fail_2
+        ));
+        assert_eq!(engine.failed_transfers_len(), 0);
+
+        // Already-completed transfer queried after terminal returns Terminal; unknown IDs return UnknownTransfer.
+        assert!(matches!(
+            engine.completed(t_done),
+            Err(RemoteArenaError::Terminal { .. })
+        ));
+        assert!(matches!(
+            engine.completed(TransferId(0)),
+            Err(RemoteArenaError::UnknownTransfer(TransferId(0)))
+        ));
+        assert!(matches!(
+            engine.completed(TransferId(999_999)),
+            Err(RemoteArenaError::UnknownTransfer(TransferId(999_999)))
+        ));
+    }
+
+    #[test]
+    fn wait_and_release_barrier_accept_duration_max_without_overflow_panic() {
+        let backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
+        let rkey = backend.remote_rkey();
+        let trace = Arc::clone(&backend.trace);
+        let mut engine = RemoteArenaEngine::with_failure_sink(
+            backend,
+            EngineConfig::default(),
+            test_sink(trace),
+        )
+        .unwrap();
+
+        let tid = engine
+            .submit(
+                RemoteArenaOpcode::Write,
+                vec![TransferOp {
+                    local_region: 0,
+                    local_offset: 0,
+                    remote_offset: 0,
+                    rkey,
+                    bytes: 256,
+                }],
+                None,
+            )
+            .unwrap();
+        assert!(engine.wait(tid, Duration::MAX).unwrap());
+        engine.release_barrier(Duration::MAX).unwrap();
     }
 }

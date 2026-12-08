@@ -8,11 +8,12 @@
 //!   with direct-CQ `completed`/`wait`/`release_barrier` and 5-step `#408` terminal drain.
 //! - [`lifecycle`]: strict 2 MiB THP two-phase `allocate` -> `commit`/`abort` lifecycle,
 //!   MR registration, Engram read-only serving re-registration, and named ledger accounting.
-//! - [`mock`]: deterministic in-memory mock backend & registrar for CPU fault-injection tests.
+//! - `mock` (`#[cfg(test)]`): deterministic in-memory mock backend & registrar for CPU fault-injection tests.
 
 pub mod engine;
 pub mod error;
 pub mod lifecycle;
+#[cfg(test)]
 pub mod mock;
 pub mod window;
 
@@ -27,8 +28,9 @@ pub use cuteafd_core::remote_arena::{
     REMOTE_ARENA_STRIPE_BYTES, REMOTE_ARENA_THP_BYTES,
 };
 pub use cuteafd_ffi::thp_arena::{
-    check_thp_admission, parse_zoneinfo_watermark_pages, verify_smaps_thp, verify_thp_enabled_mode,
-    LinuxThpSystem, SmapsVmaCheck, ThpAdmissionReport, ThpArenaError, ThpHostArena, ThpSystem,
+    check_thp_admission, parse_proc_status_pinned_bytes, parse_zoneinfo_watermark_pages,
+    verify_smaps_thp, verify_thp_enabled_mode, LinuxThpSystem, SmapsVmaCheck, ThpAdmissionReport,
+    ThpArenaError, ThpHostArena, ThpSystem,
 };
 pub use engine::{
     production_failure_sink, EngineConfig, EngineState, FailureSink, NativeRemoteArenaBackend,
@@ -39,6 +41,7 @@ pub use lifecycle::{
     phase1_responder_access, resolve_cluster_two_phase, ArenaRegistrar, CommittedRemoteArena,
     NativeArenaRegistrar, RegisteredMr, StagedRemoteArena,
 };
+#[cfg(test)]
 pub use mock::{MockArenaRegistrar, MockFault, MockRemoteArenaBackend};
 pub use window::{
     drain_marker_wr_id, pack_wr_id, parse_drain_marker_wr_id, unpack_wr_id, CreditWindow,

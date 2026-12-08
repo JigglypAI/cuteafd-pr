@@ -87,11 +87,15 @@ pub enum RemoteArenaContractError {
 /// Models NIC/kernel registration metadata overhead (`remote-arena/registration`) strictly as
 /// a function of `(arena_bytes, 2 MiB)` (RFC I4; refuses any non-2 MiB huge-page size).
 ///
-/// Under 2 MiB THP, each 2 MiB huge page needs one mlx5 MTT entry (8 B) plus kernel
-/// `ib_umem`/`sg_table` descriptor overhead (64 B per 2 MiB scatterlist segment) and
-/// one base-page-table/pinning accounting page per 512 base pages (4 KiB PMD page table),
-/// rounded up to the host base page size. For 31.5 GiB this yields ~2.2 MiB (matching the
-/// RFC §2 / I4 "few MiB" under 2 MiB THP, vs ~126 MiB under 4 KiB fallback).
+/// Under 2 MiB THP, each 2 MiB huge page is charged a flat 136 B:
+/// - 8 B mlx5 MTT entry,
+/// - 64 B kernel `ib_umem`/`sg_table` scatterlist entry, and
+/// - 64 B kernel xarray/page-tracking overhead.
+///
+/// The total (`(arena_bytes / 2 MiB) * 136 B`) is then rounded up to `base_page_bytes` so
+/// every non-empty registration reports at least one host base page. For 31.5 GiB (16,128
+/// 2 MiB huge pages) this yields 2,195,456 B (~2.1 MiB, matching the RFC §2 / I4 "few MiB"
+/// budget under 2 MiB THP, vs ~126 MiB under 4 KiB fallback).
 pub fn registration_overhead_bytes(
     arena_bytes: u64,
     base_page_bytes: u64,
@@ -332,7 +336,7 @@ pub enum RemoteArenaRefusal {
         required_bytes: u64,
         admissible_bytes: u64,
     },
-    #[error("RLIMIT_MEMLOCK ({limit_bytes} B) below requested arena ({requested_bytes} B)")]
+    #[error("RLIMIT_MEMLOCK ({limit_bytes} B) below required pinned bytes ({requested_bytes} B)")]
     MemlockInsufficient {
         limit_bytes: u64,
         requested_bytes: u64,
@@ -501,10 +505,11 @@ mod tests {
 
     #[test]
     fn registration_overhead_enforces_strict_2mib_thp() {
-        // 31.5 GiB Engram shard under 2 MiB THP -> ~2.2 MiB (well under 16 MiB census tolerance).
+        // 31.5 GiB Engram shard under 2 MiB THP -> 2,195,456 B (~2.1 MiB, well under 16 MiB census tolerance).
         let engram_31_5g = 63u64 * (1u64 << 29);
         let reg = registration_overhead_bytes(engram_31_5g, 4096, REMOTE_ARENA_THP_BYTES as u64)
             .unwrap();
+        assert_eq!(reg, 2_195_456);
         assert!(reg > 0 && reg < REMOTE_ARENA_CENSUS_TOLERANCE_BYTES);
         assert_eq!(reg % 4096, 0);
 

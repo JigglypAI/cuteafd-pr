@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cuteafd_native.h"
+#include "cuteafd_remote_arena.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -111,6 +111,53 @@ inline bool remote_arena_compute_dmabuf_interior(
   *out_ptr = aligned_ptr;
   *out_bytes = aligned_len;
   return true;
+}
+
+// Resolves `ah_attr.dlid` for RTR (matching cuteafd_native.cc:358).
+// On RoCEv2 (Ethernet), LIDs are unused (0); on native InfiniBand, uses `peer_lid`
+// (or `local_lid` for loopback when `peer_lid == 0`) and rejects 0.
+inline bool remote_arena_resolve_dlid(
+    bool is_ethernet, uint16_t peer_lid, uint16_t local_lid, uint16_t* out_dlid) {
+  if (out_dlid == nullptr) {
+    return false;
+  }
+  const uint16_t dlid = peer_lid != 0 ? peer_lid : local_lid;
+  if (!is_ethernet && dlid == 0) {
+    *out_dlid = 0;
+    return false;
+  }
+  *out_dlid = is_ethernet ? 0u : dlid;
+  return true;
+}
+
+// Executes INIT -> RTR -> RTS -> post-RTS verification on one QP slot.
+// Any failure AFTER RTR succeeds marks `errored = true` and invokes best-effort `to_err()`
+// so a partially transitioned QP is strictly terminal and never retryable.
+template <typename ToRtr, typename ToRts, typename VerifyRts, typename ToErr>
+inline cuteafd_status_t remote_arena_connect_qp_sequence(
+    bool& connected, bool& errored,
+    ToRtr to_rtr, ToRts to_rts, VerifyRts verify_rts, ToErr to_err) {
+  if (connected || errored) {
+    return CUTEAFD_STATUS_INVALID_ARGUMENT;
+  }
+  cuteafd_status_t st = to_rtr();
+  if (st != CUTEAFD_STATUS_OK) {
+    return st;
+  }
+  st = to_rts();
+  if (st != CUTEAFD_STATUS_OK) {
+    errored = true;
+    to_err();
+    return st;
+  }
+  st = verify_rts();
+  if (st != CUTEAFD_STATUS_OK) {
+    errored = true;
+    to_err();
+    return st;
+  }
+  connected = true;
+  return CUTEAFD_STATUS_OK;
 }
 
 // Teardown ordering guard (mirrors rdma_endpoint_destroy.h): destroy every QP

@@ -135,6 +135,8 @@ pub struct CuteafdRemoteArenaQp {
     pub mtu: u32,
     pub cap: u32,
     pub gid: [u8; 16],
+    pub lid: u16,
+    pub reserved: u16,
 }
 
 #[repr(C)]
@@ -500,8 +502,11 @@ mod tests {
         // Explicit repr(C) size/alignment checks matching cuteafd_remote_arena.h.
         assert_eq!(size_of::<CuteafdRemoteArenaCaps>(), 32);
         assert_eq!(align_of::<CuteafdRemoteArenaCaps>(), 8);
-        assert_eq!(size_of::<CuteafdRemoteArenaQp>(), 32);
+        assert_eq!(size_of::<CuteafdRemoteArenaQp>(), 36);
         assert_eq!(align_of::<CuteafdRemoteArenaQp>(), 4);
+        assert_eq!(std::mem::offset_of!(CuteafdRemoteArenaQp, gid), 16);
+        assert_eq!(std::mem::offset_of!(CuteafdRemoteArenaQp, lid), 32);
+        assert_eq!(std::mem::offset_of!(CuteafdRemoteArenaQp, reserved), 34);
         assert_eq!(size_of::<CuteafdRemoteArenaOp>(), 40);
         assert_eq!(align_of::<CuteafdRemoteArenaOp>(), 8);
         assert_eq!(size_of::<CuteafdRemoteArenaWc>(), 24);

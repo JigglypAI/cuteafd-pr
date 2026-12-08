@@ -21,7 +21,7 @@ pub enum RemoteArenaError {
     InvalidArgument(String),
     #[error("RemoteArena QP set is permanently terminal after drain: {reason}")]
     Terminal { reason: String },
-    #[error("unknown or already-retired RemoteArena transfer {0:?}")]
+    #[error("unknown RemoteArena transfer {0:?}")]
     UnknownTransfer(TransferId),
     #[error("RemoteArena transfer {transfer_id:?} failed: {reason}")]
     TransferFailed {

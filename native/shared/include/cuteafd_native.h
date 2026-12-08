@@ -2,26 +2,13 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "cuteafd_status.h"
 #include "cuteafd_experts.h"
 #include "cuteafd_rdma_gpu_landing_probe.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-typedef enum cuteafd_status_t {
-  CUTEAFD_STATUS_OK = 0,
-  CUTEAFD_STATUS_INVALID_ARGUMENT = 1,
-  CUTEAFD_STATUS_BUFFER_TOO_SMALL = 2,
-  CUTEAFD_STATUS_CUDA_UNAVAILABLE = 3,
-  CUTEAFD_STATUS_ALLOCATION_FAILED = 4,
-  CUTEAFD_STATUS_COPY_FAILED = 5,
-  CUTEAFD_STATUS_INTERNAL_ERROR = 6,
-  CUTEAFD_STATUS_RDMA_UNAVAILABLE = 7,
-  CUTEAFD_STATUS_NCCL_UNAVAILABLE = 8,
-  CUTEAFD_STATUS_CAPTURE_REQUIRES_PREPARE = 9,
-  CUTEAFD_STATUS_GRAPH_TOO_SMALL = 10,
-} cuteafd_status_t;
 
 typedef enum cuteafd_xgrammar_kind_t {
   CUTEAFD_XGRAMMAR_JSON_OBJECT = 1,

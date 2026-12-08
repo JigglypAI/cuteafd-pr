@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "cuteafd_status.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,8 @@ typedef struct cuteafd_remote_arena_qp_t {
   uint32_t mtu;
   uint32_t cap;
   uint8_t gid[16];
+  uint16_t lid;
+  uint16_t reserved;
 } cuteafd_remote_arena_qp_t;
 
 typedef struct cuteafd_remote_arena_op_t {
