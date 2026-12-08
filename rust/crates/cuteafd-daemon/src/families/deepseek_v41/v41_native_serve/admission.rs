@@ -760,6 +760,7 @@ fn resolve_with_owners_for_host(
                 args.resolved_decode_lanes(),
                 args.resolved_decode_rows(),
                 catalog.nvfp4().is_some(),
+                args.peers.len(),
             )?
             .ring_bytes(geometry)? as u64
         };
@@ -2043,6 +2044,7 @@ mod admission_tests {
                 spark6_args.resolved_decode_lanes(),
                 spark6_args.resolved_decode_rows(),
                 false,
+                spark6_args.peers.len(),
             )?
             .ring_bytes(catalog.routed_experts().geometry()?)? as u64;
             let leftovers = families::deepseek_v41::admission::v41_spark_leftover_bytes(
