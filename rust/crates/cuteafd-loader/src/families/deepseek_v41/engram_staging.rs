@@ -1,7 +1,7 @@
 //! Bounded gathered native rows: a lookup in the layer's row cache, then a copy
 //! into the pinned upload staging. Rows the cache does not hold are read here
 //! (and cached when the class has room); rows another reader is filling are waited for.
-use super::engram_prefetch::RowRead;
+use super::engram_prefetch::{RowRead, SparkEngramRead};
 use crate::formats::mapped_table::row_cache::{Lookup, Pins, RowClass};
 use crate::formats::mapped_table::{GatherMode, ReadPriority};
 use crate::{EngramEncoding, EngramTable};
@@ -26,15 +26,35 @@ pub struct EngramBatchStaging {
     dups: Vec<(usize, usize)>,
     ready: Option<(usize, usize, EngramEncoding, f32)>,
 }
+enum EngramPreparedRead {
+    Local {
+        read: RowRead,
+        targets: Vec<(Option<u32>, usize)>,
+        /// When true, this local read is an immediate failover from a failed Spark start_read:
+        /// copy rows directly to staging and leave unpublished cache slots to `Pins::drop`
+        /// (never touching any slot that may remain DMA-quarantined).
+        skip_publish: bool,
+    },
+    Spark {
+        read: Box<dyn SparkEngramRead>,
+        /// `(cache_slot, staging_slot)` for rows landing directly into `RowCache` under `DmaHold`.
+        cached_targets: Vec<(u32, usize)>,
+        /// `staging_slot` for each uncached row landing in the per-lane registered scratch buffer.
+        uncached_targets: Vec<usize>,
+        /// Complete `(row_id, staging_slot)` list so a mid-burst Spark failure can re-read every
+        /// miss cleanly from the local `MappedTable` with zero corrupt bytes (RFC #425 R2 §3, §4c).
+        failover_rows: Vec<(u64, usize)>,
+    },
+}
+
 /// One layer's gather between preparation and completion: the row-cache pins,
 /// rows still being filled elsewhere, and this gather's own reads.
 pub(crate) struct PreparedEngram {
     pins: Pins,
     /// (cache slot, canonical staging slot, row) of rows another reader is filling.
     pending: Vec<(u32, usize, u64)>,
-    /// Rows this gather reads itself (row-cache misses), with each one's cache
-    /// slot when it reserved one and its canonical staging slot.
-    read: Option<(RowRead, Vec<(Option<u32>, usize)>)>,
+    /// Rows this gather reads itself (row-cache misses), either locally or from Spark RemoteArena.
+    read: Option<EngramPreparedRead>,
     rows: usize, layer: usize,
     /// The gather's read priority (layer 0's first-layer rank included).
     priority: ReadPriority,
@@ -209,7 +229,7 @@ impl EngramBatchStaging {
             }
         }
         let class = if priority.is_decode() { RowClass::Decode } else { RowClass::Prefill };
-        let (pins, lookups) = table.cache().acquire_demand(&addresses, class);
+        let (mut pins, lookups) = table.cache().acquire_demand(&addresses, class);
         let mut pending = Vec::new();
         let mut misses = Vec::new();
         for ((lookup, &address), &slot) in lookups.iter().zip(&addresses).zip(&slots) {
@@ -223,10 +243,63 @@ impl EngramBatchStaging {
             }
         }
         let priority = if layer_index == 0 { priority.first() } else { priority };
-        let read = if misses.is_empty() { None } else {
+        let read = if misses.is_empty() {
+            None
+        } else if let Some(reader) = table.spark_reader().filter(|r| r.is_active()) {
+            let mut cached_ids = Vec::new();
+            let mut cached_slots = Vec::new();
+            let mut cached_targets = Vec::new();
+            let mut uncached_ids = Vec::new();
+            let mut uncached_targets = Vec::new();
+            let mut failover_rows = Vec::with_capacity(misses.len());
+            for &(address, cached, staging_slot) in &misses {
+                failover_rows.push((address, staging_slot));
+                match cached {
+                    Some(c) => {
+                        cached_ids.push(address);
+                        cached_slots.push(c);
+                        cached_targets.push((c, staging_slot));
+                    }
+                    None => {
+                        uncached_ids.push(address);
+                        uncached_targets.push(staging_slot);
+                    }
+                }
+            }
+            let hold = if cached_slots.is_empty() {
+                None
+            } else {
+                Some(pins.hold_for_dma(&cached_slots)?)
+            };
+            match reader.start_read(&cached_ids, &cached_slots, hold, &uncached_ids, priority) {
+                Ok(spark_read) => Some(EngramPreparedRead::Spark {
+                    read: spark_read,
+                    cached_targets,
+                    uncached_targets,
+                    failover_rows,
+                }),
+                Err(err) => {
+                    tracing::warn!(
+                        layer = layer_index,
+                        rows = misses.len(),
+                        %err,
+                        "Spark RemoteArena Engram read unavailable at submit; failing over explicitly to local MappedTable"
+                    );
+                    let ids: Vec<u64> = misses.iter().map(|m| m.0).collect();
+                    Some(EngramPreparedRead::Local {
+                        read: table.start_local_read(&ids, priority, GatherMode::default())?,
+                        targets: misses.into_iter().map(|(_, cached, slot)| (cached, slot)).collect(),
+                        skip_publish: true,
+                    })
+                }
+            }
+        } else {
             let ids: Vec<u64> = misses.iter().map(|m| m.0).collect();
-            Some((table.start_read(&ids, priority, GatherMode::default())?,
-                misses.into_iter().map(|(_, cached, slot)| (cached, slot)).collect()))
+            Some(EngramPreparedRead::Local {
+                read: table.start_local_read(&ids, priority, GatherMode::default())?,
+                targets: misses.into_iter().map(|(_, cached, slot)| (cached, slot)).collect(),
+                skip_publish: false,
+            })
         };
         Ok(PreparedEngram { pins, pending, read, rows, layer: layer_index, priority, encoding,
             global_scale: table.global_scale() })
@@ -240,17 +313,61 @@ impl EngramBatchStaging {
         let (weights, rest) = self.payload.bytes_mut().split_at_mut(self.capacity * 24 * 256);
         let (scales, _) = rest.split_at_mut(self.capacity * 24 * 8);
         let (mut fallback, mut device) = (0, 0);
-        if let Some((mut read, targets)) = read {
-            read.finish(table)?;
-            fallback = targets.len();
-            device = read.misses();
-            let mut row = [0u8; 280];
-            pins.publish_all(targets.iter().enumerate().filter_map(|(i, (cached, _))| cached.map(|c| (c, read.row(i)))))?;
-            for (i, &(_, slot)) in targets.iter().enumerate() {
-                let [w, s] = read.row(i);
-                row[..w.len()].copy_from_slice(w);
-                row[w.len()..w.len() + s.len()].copy_from_slice(s);
-                place(weights, scales, scale_base, encoding, slot, &row[..w.len() + s.len()]);
+        if let Some(prepared_read) = read {
+            match prepared_read {
+                EngramPreparedRead::Local { mut read, targets, skip_publish } => {
+                    read.finish(table)?;
+                    fallback = targets.len();
+                    device = read.misses();
+                    let mut row = [0u8; 280];
+                    if !skip_publish {
+                        pins.publish_all(targets.iter().enumerate().filter_map(|(i, (cached, _))| cached.map(|c| (c, read.row(i)))))?;
+                    }
+                    for (i, &(_, slot)) in targets.iter().enumerate() {
+                        let [w, s] = read.row(i);
+                        row[..w.len()].copy_from_slice(w);
+                        row[w.len()..w.len() + s.len()].copy_from_slice(s);
+                        place(weights, scales, scale_base, encoding, slot, &row[..w.len() + s.len()]);
+                    }
+                }
+                EngramPreparedRead::Spark { mut read, cached_targets, uncached_targets, failover_rows } => {
+                    match read.finish() {
+                        Ok(()) => {
+                            fallback = cached_targets.len() + uncached_targets.len();
+                            let cache_slots: Vec<u32> = cached_targets.iter().map(|&(c, _)| c).collect();
+                            pins.publish_landed(&cache_slots)?;
+                            for &(cached, staging_slot) in &cached_targets {
+                                place(weights, scales, scale_base, encoding, staging_slot, pins.row(cached));
+                            }
+                            for (u_idx, &staging_slot) in uncached_targets.iter().enumerate() {
+                                place(weights, scales, scale_base, encoding, staging_slot, read.uncached_row(u_idx));
+                            }
+                        }
+                        Err(err) => {
+                            // RFC #425 R2 §3 & §4c: rank death / arena error mid-burst!
+                            // Never publish partially-landed DMA slots; complete exact bytes
+                            // from the local MappedTable.
+                            tracing::warn!(
+                                layer,
+                                rows = failover_rows.len(),
+                                %err,
+                                "Spark RemoteArena Engram read failed mid-burst; failing over explicitly to local MappedTable"
+                            );
+                            let ids: Vec<u64> = failover_rows.iter().map(|&(id, _)| id).collect();
+                            let mut local = table.start_local_read(&ids, priority, GatherMode::default())?;
+                            local.finish(table)?;
+                            fallback = failover_rows.len();
+                            device = local.misses();
+                            let mut row = [0u8; 280];
+                            for (i, &(_, staging_slot)) in failover_rows.iter().enumerate() {
+                                let [w, s] = local.row(i);
+                                row[..w.len()].copy_from_slice(w);
+                                row[w.len()..w.len() + s.len()].copy_from_slice(s);
+                                place(weights, scales, scale_base, encoding, staging_slot, &row[..w.len() + s.len()]);
+                            }
+                        }
+                    }
+                }
             }
         }
         let mut failed = Vec::new();
@@ -259,9 +376,10 @@ impl EngramBatchStaging {
             else { failed.push((slot, address)); }
         }
         if !failed.is_empty() {
-            // Their filler stopped (cancelled request or failed read): read them here.
+            // RFC #425 R2 §4c & I6: Failed slots are re-read from the local MappedTable
+            // explicitly, NEVER from the Spark.
             let ids: Vec<u64> = failed.iter().map(|f| f.1).collect();
-            let mut read = table.start_read(&ids, priority, GatherMode::default())?;
+            let mut read = table.start_local_read(&ids, priority, GatherMode::default())?;
             read.finish(table)?;
             let mut row = [0u8; 280];
             for (i, &(slot, _)) in failed.iter().enumerate() {
@@ -598,7 +716,7 @@ mod tests {
         let table = unsafe { crate::MappedTable::single(&path, 0, ENGRAM_ROWS[0], crate::RowFormat::of(cuteafd_core::DType::U8, 264)?)? };
         let mut table = EngramTable::new_strided(table)?;
         table.set_cache_shares([24, 1024])?;
-        let mut read = table.start_read(&rows, crate::formats::mapped_table::ReadPriority::Prefill, GatherMode::default())?;
+        let mut read = table.start_local_read(&rows, crate::formats::mapped_table::ReadPriority::Prefill, GatherMode::default())?;
         read.finish(&table)?;
         let mut t = [0f64; 4];
         for _ in 0..10 {
@@ -606,7 +724,7 @@ mod tests {
             let (pins, _) = table.cache().acquire(&rows, RowClass::Prefill);
             drop(pins);
             let b = std::time::Instant::now();
-            let mut read = table.start_read(&rows, crate::formats::mapped_table::ReadPriority::Prefill, GatherMode::default())?;
+            let mut read = table.start_local_read(&rows, crate::formats::mapped_table::ReadPriority::Prefill, GatherMode::default())?;
             let c = std::time::Instant::now();
             read.finish(&table)?;
             let d = std::time::Instant::now();

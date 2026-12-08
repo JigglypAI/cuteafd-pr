@@ -135,6 +135,7 @@ pub struct EngramPipeline {
     decode_gatherer: Arc<EngramGatherer>,
     capacity: usize,
     placement: crate::formats::mapped_preload::MappedPlacement,
+    engram_placement: cuteafd_core::remote_arena::EngramPlacementDecision,
     shape: crate::EngramStagingShape,
     /// Opt-in background page-cache warm; dropping the pipeline stops it.
     warm: Option<crate::formats::mapped_warm::TableWarm>,
@@ -197,8 +198,48 @@ impl EngramPipeline {
     /// Official checkpoint files remain immutable while mappings/jobs are alive.
     pub unsafe fn new_admitted(library: &cuteafd_ffi::NativeLibrary, catalog: &OfficialV41Catalog,
         token_map: EngramTokenMap, shape: crate::EngramStagingShape,
-        mut placement: crate::formats::mapped_preload::MappedPlacement) -> Result<Self> {
+        placement: crate::formats::mapped_preload::MappedPlacement) -> Result<Self> {
+        let decision = cuteafd_core::remote_arena::EngramPlacementDecision {
+            requested: cuteafd_core::remote_arena::EngramPlacementMode::Auto,
+            resolved: cuteafd_core::remote_arena::ResolvedEngramPlacement::Local,
+            reason: if placement.tables_preloaded() {
+                "all Engram table bytes preloaded in coordinator host RAM".into()
+            } else {
+                "local mapped Engram tables".into()
+            },
+        };
+        // SAFETY: forwarded immutable checkpoint contract.
+        unsafe { Self::new_admitted_with_placement(library, catalog, token_map, shape, placement, decision, None) }
+    }
+
+    /// Consume the admitted table placement and resolved `ENGRAM_PLACEMENT` decision,
+    /// optionally attaching Spark RemoteArena readers (`spark_readers`) for both layers
+    /// (RFC #425 R2 §§ 4b, 4c, 5).
+    ///
+    /// # Safety
+    /// Official checkpoint files remain immutable while mappings/jobs are alive.
+    pub unsafe fn new_admitted_with_placement(
+        library: &cuteafd_ffi::NativeLibrary,
+        catalog: &OfficialV41Catalog,
+        token_map: EngramTokenMap,
+        shape: crate::EngramStagingShape,
+        mut placement: crate::formats::mapped_preload::MappedPlacement,
+        engram_placement: cuteafd_core::remote_arena::EngramPlacementDecision,
+        spark_readers: Option<[Arc<dyn crate::SparkEngramReader>; 2]>,
+    ) -> Result<Self> {
+        use cuteafd_core::remote_arena::{EngramPlacementMode, ResolvedEngramPlacement};
         let capacity = shape.rows();
+        if engram_placement.requested == EngramPlacementMode::Spark
+            || engram_placement.resolved == ResolvedEngramPlacement::Spark
+        {
+            // RFC §5: `spark` suppresses local preload cleanly.
+            if placement.preloaded > 0 {
+                placement.mapped += placement.preloaded;
+                placement.preloaded = 0;
+                placement.preloaded_bytes = 0;
+                placement.reason = "suppressed by ENGRAM_PLACEMENT=spark".into();
+            }
+        }
         // SAFETY: forwarded immutable checkpoint contract.
         let mut tables = unsafe { [catalog.map_engram(ENGRAM_LAYERS[0] as usize)?,
             catalog.map_engram(ENGRAM_LAYERS[1] as usize)?] };
@@ -220,6 +261,9 @@ impl EngramPipeline {
         tracing::info!(placement = %placement.label(), scale_bytes, table_bytes,
             preloaded_bytes = placement.preloaded_bytes, cap_bytes = preload_cap,
             host_budget_bytes = host_budget, reason = %placement.reason,
+            engram_placement_requested = %engram_placement.requested,
+            engram_placement_resolved = %engram_placement.resolved,
+            engram_placement_reason = %engram_placement.reason,
             elapsed_ms = elapsed.as_millis(),
             gb_per_s = placement.preloaded_bytes as f64 / elapsed.as_secs_f64().max(1e-9) / 1e9,
             "mapped scale preload admission");
@@ -227,6 +271,10 @@ impl EngramPipeline {
             table.weights().prepare_reads();
             if let Some(scales) = table.scales() { scales.prepare_reads(); }
             table.set_cache_shares(shape.cache_shares())?;
+        }
+        if let Some([r0, r1]) = spark_readers {
+            tables[0].attach_spark_reader(r0);
+            tables[1].attach_spark_reader(r1);
         }
         let tables = tables.map(Arc::new);
         let lookahead = crate::EngramLookahead::new(tables.clone(), shape.decode_lanes())?;
@@ -237,12 +285,16 @@ impl EngramPipeline {
             gatherer: Arc::new(EngramGatherer::new_pinned(library, shape)?),
             decode_gatherer: Arc::new(EngramGatherer::new_decode(library, shape)?),
             capacity,
-            placement, shape,
+            placement,
+            engram_placement,
+            shape,
             warm: None,
             lookahead,
         })
     }
     pub fn placement(&self) -> &crate::formats::mapped_preload::MappedPlacement { &self.placement }
+    pub fn engram_placement(&self) -> &cuteafd_core::remote_arena::EngramPlacementDecision { &self.engram_placement }
+    pub fn tables(&self) -> &[Arc<EngramTable>; 2] { &self.tables }
     pub fn shape(&self) -> crate::EngramStagingShape { self.shape }
     /// Both layers' row caches (rows, index and slot metadata).
     pub fn cache_bytes(&self) -> usize { self.shape.cache_bytes(self.tables[0].row_width()) }
@@ -256,6 +308,11 @@ impl EngramPipeline {
     /// of the weight bytes), then the weights. Preloaded tables are skipped.
     /// Dropping the pipeline stops it between chunks.
     pub fn start_warm(&mut self, readers: usize, ready: impl Fn() -> bool + Send + 'static) -> Result<()> {
+        ensure!(
+            self.engram_placement.requested != cuteafd_core::remote_arena::EngramPlacementMode::Spark
+                && self.engram_placement.resolved != cuteafd_core::remote_arena::ResolvedEngramPlacement::Spark,
+            "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+        );
         ensure!(self.warm.is_none(), "engram warm already started");
         self.warm = Some(crate::formats::mapped_warm::TableWarm::start("engram", self.tables.clone(),
             |[first, second]| first.scales().into_iter().chain(second.scales())

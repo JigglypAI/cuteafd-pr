@@ -80,24 +80,33 @@ fn prefill_limit(tables: usize, decode_lanes: usize, target: usize) -> Result<us
 /// One table the look-ahead fills: its row cache and a reader.
 pub trait LookaheadTable: Send + Sync + 'static {
     fn cache(&self) -> &Arc<RowCache>;
-    /// Start reading `rows` (distinct) into private buffers, holding at most one
-    /// reactor buffer per plane and never waiting for one (the planner polls).
-    fn start_read(&self, rows: &[u64], priority: ReadPriority) -> Result<Box<dyn RowLanding>>;
+    /// Start reading `rows` (distinct) into private buffers or directly into their
+    /// reserved `RowCache` `slots` (holding `pins.hold_for_dma(slots)` for direct DMA
+    /// landings, RFC #425 R2 §4c), holding at most one reactor buffer per plane and
+    /// never waiting for one (the planner polls).
+    fn start_read(&self, rows: &[u64], slots: &[u32], pins: &mut Pins, priority: ReadPriority) -> Result<Box<dyn RowLanding>>;
     /// Where look-ahead rows are counted.
     fn stats(&self) -> &TableStats;
     /// Rows a prompt token reads from this table (an upper bound).
     fn rows_per_token(&self) -> usize;
-    /// Where the table's rows are read from ([`super::placement`]): prompts are
-    /// read ahead only when every table is local.
+    /// Where the table's rows are read from ([`super::placement`]): only FUSE
+    /// [`Placement::Remote`] tables bypass the running call (`Placement::Spark`
+    /// runs full look-ahead, RFC #425 R2 §4c).
     fn placement(&self) -> super::placement::Placement;
 }
 
 /// A read in flight.
 pub trait RowLanding: Send {
-    /// Land whatever has completed without waiting; true once every row is here.
+    /// Land whatever has completed without waiting; true once every row is here
+    /// (and, for direct DMA landings, once every `DmaHold` has been released).
     fn poll(&mut self) -> Result<bool>;
-    /// Row `index` as the cache stores it (one or two parts).
+    /// Row `index` as the cache stores it (one or two parts). Only called when
+    /// [`Self::landed_in_cache`] is `false`.
     fn row(&self, index: usize) -> [&[u8]; 2];
+    /// True when rows were landed directly into their reserved `RowCache` slots
+    /// (`base + slot * width`), so `publish` flips slot states via
+    /// [`Pins::publish_landed`] without copying (RFC #425 R2 §4c).
+    fn landed_in_cache(&self) -> bool { false }
 }
 
 /// A request's prompt as table rows. `rows` is called once per piece, in order,
@@ -522,7 +531,7 @@ fn reserve_batch(step: &mut Step, table: &dyn LookaheadTable) -> Result<[u64; 3]
     // batch of rows, fewer read when some are cached or filled elsewhere.
     let take = batch_rows(table).min(step.queue.len());
     let rows: Vec<u64> = step.queue.drain(..take).collect();
-    let (held, lookups) = table.cache().acquire(&rows, RowClass::Prefill);
+    let (mut held, lookups) = table.cache().acquire(&rows, RowClass::Prefill);
     let (mut ids, mut slots, mut counts) = (Vec::new(), Vec::new(), [rows.len() as u64, 0, 0]);
     for (lookup, &row) in lookups.iter().zip(&rows) {
         match *lookup {
@@ -532,10 +541,13 @@ fn reserve_batch(step: &mut Step, table: &dyn LookaheadTable) -> Result<[u64; 3]
             Lookup::Uncached => {}
         }
     }
-    step.pins.push(held);
     // Look-ahead reads are never due before a demand gather (which reads its
     // first table at PrefillFirst): every table's batches queue at Prefill.
-    if !ids.is_empty() { step.read = Some((table.start_read(&ids, ReadPriority::Prefill)?, slots)); }
+    if !ids.is_empty() {
+        let landing = table.start_read(&ids, &slots, &mut held, ReadPriority::Prefill)?;
+        step.read = Some((landing, slots));
+    }
+    step.pins.push(held);
     Ok(counts)
 }
 
@@ -607,13 +619,17 @@ fn start_decode(rows: &[Vec<u64>], tables: &[Arc<dyn LookaheadTable>]) -> Result
     let mut piece = DecodePiece { pins: Vec::with_capacity(tables.len()), reads: Vec::with_capacity(tables.len()) };
     for (index, table) in tables.iter().enumerate() {
         let rows = distinct(rows.get(index).cloned().unwrap_or_default());
-        let (held, lookups) = table.cache().acquire(&rows, RowClass::Decode);
+        let (mut held, lookups) = table.cache().acquire(&rows, RowClass::Decode);
         let (mut ids, mut slots) = (Vec::new(), Vec::new());
         for (lookup, &row) in lookups.iter().zip(&rows) {
             if let Lookup::Fill(slot) = *lookup { ids.push(row); slots.push(slot); }
         }
         let priority = if index == 0 { ReadPriority::DecodeFirst } else { ReadPriority::Decode };
-        piece.reads.push(if ids.is_empty() { None } else { Some((table.start_read(&ids, priority)?, slots)) });
+        piece.reads.push(if ids.is_empty() {
+            None
+        } else {
+            Some((table.start_read(&ids, &slots, &mut held, priority)?, slots))
+        });
         piece.pins.push(held);
     }
     Ok(piece.reads.iter().any(Option::is_some).then_some(piece))
@@ -639,7 +655,11 @@ fn poll(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) -> Result<bool> {
 }
 
 fn publish(pins: &mut Pins, (read, slots): Read, table: &dyn LookaheadTable, piece: bool) -> Result<u64> {
-    let rows = pins.publish_all(slots.iter().enumerate().map(|(i, &slot)| (slot, read.row(i))))?;
+    let rows = if read.landed_in_cache() {
+        pins.publish_landed(&slots)?
+    } else {
+        pins.publish_all(slots.iter().enumerate().map(|(i, &slot)| (slot, read.row(i))))?
+    };
     table.stats().record_lookahead(rows, piece);
     Ok(rows as u64)
 }
@@ -664,7 +684,7 @@ mod tests {
     struct Shape { cache: Arc<RowCache>, rows: usize, stats: Arc<TableStats> }
     impl LookaheadTable for Shape {
         fn cache(&self) -> &Arc<RowCache> { &self.cache }
-        fn start_read(&self, _: &[u64], _: ReadPriority) -> Result<Box<dyn RowLanding>> { unreachable!() }
+        fn start_read(&self, _: &[u64], _: &[u32], _: &mut Pins, _: ReadPriority) -> Result<Box<dyn RowLanding>> { unreachable!() }
         fn stats(&self) -> &TableStats { &self.stats }
         fn rows_per_token(&self) -> usize { self.rows }
         fn placement(&self) -> super::super::placement::Placement { super::super::placement::Placement::Local }
@@ -688,7 +708,7 @@ mod tests {
     }
     impl LookaheadTable for ControlledTable {
         fn cache(&self) -> &Arc<RowCache> { &self.cache }
-        fn start_read(&self, rows: &[u64], priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
+        fn start_read(&self, rows: &[u64], _: &[u32], _: &mut Pins, priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
             let &[row] = rows else { panic!("expected one distinct row per test piece") };
             let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.started.send((row, priority, Arc::clone(&ready)))?;
@@ -853,5 +873,101 @@ mod tests {
         assert_eq!(due(&plan, &tables), Some((1, 3)));
         plan.pieces[1].steps[3].started = true;
         assert_eq!(due(&plan, &tables), None);
+    }
+
+    /// RFC #425 R2 §4c: `Placement::Spark` is NOT `Placement::Remote` for the look-ahead
+    /// running-call bypass, and direct DMA landings publish via `Pins::publish_landed`
+    /// with zero copies while holding a `DmaHold` until completion.
+    #[test]
+    fn spark_placement_runs_full_lookahead_and_publishes_landed_zero_copy() -> Result<()> {
+        use super::super::placement::Placement;
+        use super::super::row_cache::DmaHold;
+
+        struct SparkDirectTable {
+            cache: Arc<RowCache>,
+            stats: Arc<TableStats>,
+        }
+        struct SparkDirectLanding {
+            hold: Option<DmaHold>,
+            rows: Vec<u64>,
+            slots: Vec<u32>,
+            cache: Arc<RowCache>,
+            polled: bool,
+        }
+        impl RowLanding for SparkDirectLanding {
+            fn poll(&mut self) -> Result<bool> {
+                if !self.polled {
+                    self.polled = true;
+                    // Simulate direct RDMA DMA landing into `base + slot * width`.
+                    for (&row, &slot) in self.rows.iter().zip(&self.slots) {
+                        let payload = (row as u32).to_le_bytes();
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                payload.as_ptr(),
+                                self.cache.backing_ptr().add(self.cache.slot_offset(slot)),
+                                4,
+                            );
+                        }
+                    }
+                    // Release DmaHold upon CQE completion before returning `Ok(true)`.
+                    self.hold.take();
+                }
+                Ok(true)
+            }
+            fn row(&self, _: usize) -> [&[u8]; 2] {
+                unreachable!("zero-copy landed_in_cache() must call publish_landed, never row()")
+            }
+            fn landed_in_cache(&self) -> bool { true }
+        }
+        impl LookaheadTable for SparkDirectTable {
+            fn cache(&self) -> &Arc<RowCache> { &self.cache }
+            fn start_read(&self, rows: &[u64], slots: &[u32], pins: &mut Pins, _: ReadPriority) -> Result<Box<dyn RowLanding>> {
+                let hold = pins.hold_for_dma(slots)?;
+                Ok(Box::new(SparkDirectLanding {
+                    hold: Some(hold),
+                    rows: rows.to_vec(),
+                    slots: slots.to_vec(),
+                    cache: Arc::clone(&self.cache),
+                    polled: false,
+                }))
+            }
+            fn stats(&self) -> &TableStats { &self.stats }
+            fn rows_per_token(&self) -> usize { 1 }
+            fn placement(&self) -> Placement { Placement::Spark }
+        }
+        struct SeqSource(usize);
+        impl RowSource for SeqSource {
+            fn tokens(&self) -> usize { self.0 }
+            fn rows(&mut self, range: Range<usize>) -> Result<Vec<Vec<u64>>> {
+                Ok(vec![range.map(|t| t as u64 + 10).collect()])
+            }
+        }
+
+        let stats = Arc::new(TableStats::default());
+        let cache = RowCache::new(4, [4096, 256], Arc::clone(&stats))?;
+        let table = Arc::new(SparkDirectTable { cache: Arc::clone(&cache), stats: Arc::clone(&stats) });
+        let ahead = Lookahead::new("test-spark", vec![table as Arc<dyn LookaheadTable>], 1)?;
+        // `Placement::Spark` is NOT `Remote` for the running-call bypass!
+        assert!(!ahead.remote());
+
+        let handle = ahead.start(1, 0, Box::new(SeqSource(128)), UnitPlan { ends: vec![64, 128], depth: 1, calls: vec![0, 1] });
+        handle.running();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while stats.snapshot().lookahead_rows < 128 {
+            assert!(std::time::Instant::now() < deadline, "Spark look-ahead did not land running call");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Running call rows (10..74) AND next call rows (74..138) must ALL be Ready with exact bytes!
+        let expected_ids: Vec<u64> = (10..138).collect();
+        let (pins, lookups) = cache.acquire(&expected_ids, RowClass::Decode);
+        for (&id, lookup) in expected_ids.iter().zip(&lookups) {
+            let Lookup::Ready(slot) = *lookup else { panic!("row {id} missing: {lookup:?}") };
+            assert_eq!(pins.row(slot), (id as u32).to_le_bytes());
+        }
+        assert_eq!(cache.dma_held_slots(), 0);
+        drop(pins);
+        drop(handle);
+        drop(ahead);
+        Ok(())
     }
 }

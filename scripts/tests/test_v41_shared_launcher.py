@@ -506,6 +506,58 @@ def test_v41_engram_warm_key_reaches_only_the_coordinator_command(tmp_root, monk
         assert not any("engram-warm" in arg or "ENGRAM_WARM" in arg for arg in worker["argv"])
 
 
+@pytest.mark.parametrize(
+    "placement,warm,err_pattern",
+    [
+        (None, None, None),
+        ("auto", None, None),
+        ("local", None, None),
+        ("spark", None, None),
+        ("spark", "off", None),
+        ("spark", "on", r"ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"),
+        ("remote", None, r"ENGRAM_PLACEMENT must be auto, local or spark"),
+    ],
+)
+def test_v41_engram_placement_key_reaches_only_coordinator_and_refuses_spark_with_warm(
+    tmp_root, monkeypatch, placement, warm, err_pattern
+) -> None:
+    """ENGRAM_PLACEMENT=auto|local|spark defaults to auto; local/spark pass
+    serve-native --engram-placement; spark + ENGRAM_WARM=on fails before any container."""
+    import v41_launch_capture as capture_module
+
+    original = capture_module.example_config
+
+    def with_keys(name, directory):
+        config = original(name, directory)
+        extra = ""
+        if placement is not None:
+            extra += f"ENGRAM_PLACEMENT={placement}\n"
+        if warm is not None:
+            extra += f"ENGRAM_WARM={warm}\n"
+        if extra:
+            config.write_text(config.read_text() + extra)
+        return config
+
+    monkeypatch.setattr(capture_module, "example_config", with_keys)
+    if err_pattern is not None:
+        with pytest.raises(RuntimeError, match=err_pattern):
+            capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+        return
+    result = capture_module.capture(ROOT, "deepseek-v41-mxfp4-max")
+    command = parse_run(result["containers"][0]["argv"])["command"]
+    if placement in (None, "auto"):
+        assert "--engram-placement" not in command
+    else:
+        assert command.count("--engram-placement") == 1
+        assert command[command.index("--engram-placement") + 1] == placement
+    assert not any("engram-placement" in arg for plan in result["plans"] for arg in plan)
+    for worker in result["containers"][1:]:
+        assert not any(
+            "engram-placement" in arg or "ENGRAM_PLACEMENT" in arg
+            for arg in worker["argv"]
+        )
+
+
 @pytest.mark.parametrize("value", [None, "0", "0.2"])
 def test_v41_decode_share_key_reaches_only_the_coordinator_command(tmp_root, monkeypatch, value) -> None:
     """DECODE_SHARE reaches serve-native --decode-share as for every family (#953);

@@ -48,7 +48,7 @@ pub(crate) struct GatherMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReadPriority { DecodeFirst, Decode, PrefillFirst, #[default] Prefill }
 impl ReadPriority {
-    pub(crate) fn is_decode(self) -> bool { matches!(self, Self::DecodeFirst | Self::Decode) }
+    pub fn is_decode(self) -> bool { matches!(self, Self::DecodeFirst | Self::Decode) }
     pub(crate) fn first(self) -> Self {
         if self.is_decode() { Self::DecodeFirst } else { Self::PrefillFirst }
     }
@@ -361,23 +361,31 @@ impl Drop for MappedRows {
     }
 }
 
-/// A preloaded table's bytes in private anonymous memory. The kernel supplies
-/// zero pages on first touch, so a preload pays no zeroing pass before its
-/// reads overwrite every byte, and an allocation failure is an error rather
-/// than an abort.
-struct ResidentBytes {
+/// A preloaded table's (or `RowCache`'s) bytes in private anonymous memory, with
+/// opt-in strict 2 MiB THP backing (`ThpHostArena`, RFC #425 R2 §4c, I6).
+///
+/// The plain `new` path keeps standard anonymous `mmap` (zero overhead for non-RDMA
+/// tables); `new_thp` / `new_thp_with_system` rounds the backing up to 2 MiB and
+/// allocates through `ThpHostArena` (no 4 KiB fallback, guard-isolated VMA, named
+/// `memory_ledger` accounting) for RDMA-registered RowCache landings.
+pub(crate) struct ResidentBytes {
     base: NonNull<u8>,
     len: usize,
+    backing_len: usize,
+    /// Present only for opt-in 2 MiB THP backings; hot-path pointer reads use `base`/`len`
+    /// directly without locking.
+    thp_arena: Option<Mutex<cuteafd_ffi::thp_arena::ThpHostArena>>,
 }
 
-// SAFETY: the mapping is owned and written only through `&mut self` before a
-// table publishes it; afterwards every access is a read.
+// SAFETY: the mapping is owned and written only through `&mut self` (preload) or
+// disjoint slot ownership ordered by `RowCache`'s mutex; `ThpHostArena` is `Send`
+// and wrapped in a `Mutex` for `set_mr_registered`/drop synchronization.
 unsafe impl Send for ResidentBytes {}
-// SAFETY: as above; shared access only reads.
+// SAFETY: as above; shared access only reads or writes disjoint slots ordered by `RowCache`.
 unsafe impl Sync for ResidentBytes {}
 
 impl ResidentBytes {
-    fn new(len: usize) -> Result<Self> {
+    pub(crate) fn new(len: usize) -> Result<Self> {
         if len == 0 || len > isize::MAX as usize {
             return Err(invalid("invalid table preload size"));
         }
@@ -396,7 +404,61 @@ impl ResidentBytes {
             }
             return Err(invalid("table preload mapping returned a null address"));
         };
-        Ok(Self { base, len })
+        Ok(Self { base, len, backing_len: len, thp_arena: None })
+    }
+
+    /// Opt-in strict 2 MiB THP backing for RDMA-registered RowCache storage (RFC §4c, I6).
+    pub(crate) fn new_thp(len: usize, tag: cuteafd_ffi::memory_ledger::Tag) -> Result<Self> {
+        Self::new_thp_with_system(len, tag, &cuteafd_ffi::thp_arena::LinuxThpSystem)
+    }
+
+    /// Opt-in strict 2 MiB THP backing with an injectable [`ThpSystem`] probe for CPU tests.
+    pub(crate) fn new_thp_with_system(
+        len: usize,
+        tag: cuteafd_ffi::memory_ledger::Tag,
+        sys: &dyn cuteafd_ffi::thp_arena::ThpSystem,
+    ) -> Result<Self> {
+        if len == 0 || len > isize::MAX as usize {
+            return Err(invalid("invalid THP resident backing size"));
+        }
+        let thp = cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES;
+        let rem = len % thp;
+        let aligned = if rem == 0 {
+            len
+        } else {
+            len.checked_add(thp - rem)
+                .ok_or_else(|| invalid("THP resident backing size overflow"))?
+        };
+        let arena = cuteafd_ffi::thp_arena::ThpHostArena::allocate_with_system(tag, aligned, sys)
+            .map_err(|err| invalid(format!("strict 2 MiB THP backing refused: {err}")))?;
+        let base = NonNull::new(arena.as_ptr() as *mut u8)
+            .ok_or_else(|| invalid("THP host arena returned null base"))?;
+        let backing_len = arena.len();
+        Ok(Self {
+            base,
+            len,
+            backing_len,
+            thp_arena: Some(Mutex::new(arena)),
+        })
+    }
+
+    pub(crate) fn backing_len(&self) -> usize {
+        self.backing_len
+    }
+
+    pub(crate) fn is_thp(&self) -> bool {
+        self.thp_arena.is_some()
+    }
+
+    pub(crate) fn as_mut_ptr_raw(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+
+    /// Forward MR registration state to `ThpHostArena` so kernel `VmPin` accounting stays exact.
+    pub(crate) fn set_mr_registered(&self, registered: bool) {
+        if let Some(arena) = &self.thp_arena {
+            arena.lock().unwrap_or_else(|p| p.into_inner()).set_mr_registered(registered);
+        }
     }
 }
 
@@ -417,7 +479,11 @@ impl std::ops::DerefMut for ResidentBytes {
 
 impl Drop for ResidentBytes {
     fn drop(&mut self) {
-        // SAFETY: base/len describe the mapping this value owns.
+        if self.thp_arena.is_some() {
+            // `ThpHostArena::drop` owns the guard-isolated `munmap` and `memory_ledger` release.
+            return;
+        }
+        // SAFETY: base/len describe the anonymous `mmap` this value owns.
         unsafe {
             libc::munmap(self.base.as_ptr().cast(), self.len);
         }
@@ -695,15 +761,87 @@ impl MappedTable {
             table.read_chunks(table.payload_chunks(chunk, Some(&mut bytes[..])), readers, &stop, &|_: u64| (),
                 true, "preload")?;
             // Pages shared by two chunks' edges stay cached until every chunk is read.
-            for part in &table.parts {
-                part.drop_cached(0, part.payload_bytes() as usize);
-            }
+            table.drop_cached();
             Ok(bytes)
         }).collect::<Result<Vec<_>>>()?;
         for (table, bytes) in tables.iter_mut().zip(buffers) {
             table.resident = Some(bytes);
             table.stats.resident.store(true, Ordering::Relaxed);
             table.stats.devices.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        }
+        Ok(())
+    }
+
+    /// Release clean OS page cache for every mapped part of this table (`POSIX_FADV_DONTNEED`),
+    /// used after preload and after Remote Engram RDMA fill + spot-check (RFC #425 R2 §4b).
+    pub fn drop_cached(&self) {
+        for part in &self.parts {
+            part.drop_cached(0, part.payload_bytes() as usize);
+        }
+    }
+
+    /// Positioned read of a contiguous row range `[start_row, start_row + row_count)` directly
+    /// into `dst` (without faulting mmap pages), optionally dropping clean page cache behind
+    /// each part slice (`drop_cached`).
+    pub fn read_row_range(
+        &self,
+        start_row: u64,
+        row_count: usize,
+        dst: &mut [u8],
+        drop_cached: bool,
+    ) -> Result<()> {
+        let width = self.row_bytes();
+        let expected_len = row_count
+            .checked_mul(width)
+            .ok_or_else(|| invalid("read_row_range byte size overflow"))?;
+        if dst.len() != expected_len {
+            return Err(invalid("read_row_range destination length differs from requested rows"));
+        }
+        if row_count == 0 {
+            return Ok(());
+        }
+        let end_row = start_row
+            .checked_add(row_count as u64)
+            .ok_or_else(|| invalid("read_row_range end overflow"))?;
+        if end_row > self.rows() {
+            return Err(MappedTableError::RowRange {
+                row: end_row - 1,
+                rows: self.rows(),
+            });
+        }
+        if let Some(resident) = &self.resident {
+            let start_byte = usize::try_from(
+                start_row
+                    .checked_mul(width as u64)
+                    .ok_or_else(|| invalid("resident row range offset overflow"))?,
+            )
+            .map_err(|_| invalid("resident row range offset overflow"))?;
+            dst.copy_from_slice(&resident[start_byte..start_byte + expected_len]);
+            return Ok(());
+        }
+        let mut cursor = start_row;
+        let mut dst_offset = 0usize;
+        while cursor < end_row {
+            let (part_idx, local_row) = self.locate(cursor)?;
+            let part = &self.parts[part_idx];
+            let part_avail = part.rows() - local_row;
+            let take = (end_row - cursor).min(part_avail) as usize;
+            let byte_offset = local_row
+                .checked_mul(width as u64)
+                .ok_or_else(|| invalid("part row range offset overflow"))?;
+            let byte_len = take
+                .checked_mul(width)
+                .ok_or_else(|| invalid("part row range length overflow"))?;
+            part.read_payload(byte_offset, &mut dst[dst_offset..dst_offset + byte_len])
+                .map_err(|source| MappedTableError::Io {
+                    context: "mapped table range read".into(),
+                    source,
+                })?;
+            if drop_cached {
+                part.drop_cached(byte_offset, byte_len);
+            }
+            cursor += take as u64;
+            dst_offset += byte_len;
         }
         Ok(())
     }

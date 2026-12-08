@@ -31,7 +31,7 @@ impl RowLanding for TableLanding {
 
 impl LookaheadTable for TokenTable {
     fn cache(&self) -> &Arc<RowCache> { &self.cache }
-    fn start_read(&self, rows: &[u64], priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
+    fn start_read(&self, rows: &[u64], _slots: &[u32], _pins: &mut super::row_cache::Pins, priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
         let mut bytes = vec![0; rows.len() * self.table.row_bytes()];
         let slots: Vec<usize> = (0..rows.len()).collect();
         let gather = self.table.prepare_gather(rows, &slots, &mut bytes, priority, 1, GatherMode { no_wait: true })?;

@@ -654,15 +654,25 @@ pub(super) fn resolve_with_owners(
     let host_memory = cuteafd_loader::formats::mapped_preload::host_memory_before_process()?;
     #[cfg(test)]
     let host_memory = (1u64 << 40, 1u64 << 40);
+    let engram_placement = args.engram_placement.into_mode();
+    ensure!(
+        !(engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && args.engram_warm),
+        "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+    );
+    ensure!(
+        !(engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Spark && args.peers.is_empty()),
+        "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
+    );
     let catalog = cuteafd_loader::read_expert_catalog(&args.snapshot)?;
-    let host = admission::HostFacts::prepare(&config,
+    let host = admission::HostFacts::prepare_with_engram_placement(&config,
         &catalog.tensors().iter().map(|tensor| &tensor.metadata).collect::<Vec<_>>(),
         prefill, args.resolved_decode_lanes(), ranks, args.peers.len(), context, args.concurrency as u64,
         args.dspark, match args.prefix.host_cache_bytes { crate::shared::prefix::HostBudget::Auto => None,
             crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes) },
         args.prefix.host_cache_bytes.enabled() && args.resolved_prefix_entries() > 0,
         crate::shared::prefix::PrefixArgs::host_chunk_bytes(super::prefix::layout(1, args.dspark)),
-        host_memory, cuteafd_loader::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?, None)?;
+        host_memory, cuteafd_loader::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?, None,
+        engram_placement, false)?;
     if embedding_placement(args.embedding_placement, memory[0].1) == crate::shared::memory::EmbedPlacement::Host {
         let bytes = catalog.tensors().iter().filter(|tensor| tensor.metadata.name == "embed.weight")
             .map(|tensor| tensor.metadata.byte_length).sum();

@@ -1349,6 +1349,25 @@ mod tests {
     }
 
     #[test]
+    fn engram_placement_defaults_auto_and_accepts_local_or_spark() {
+        use clap::Parser;
+        use cuteafd_core::remote_arena::EngramPlacementMode;
+        let base = ["cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so"];
+        for (flags, expected) in [
+            (vec![], EngramPlacementMode::Auto),
+            (vec!["--engram-placement", "auto"], EngramPlacementMode::Auto),
+            (vec!["--engram-placement", "local"], EngramPlacementMode::Local),
+            (vec!["--engram-placement", "spark"], EngramPlacementMode::Spark),
+        ] {
+            let super::Commands::ServeNative(args) = super::Cli::try_parse_from(base.into_iter().chain(flags))
+                .unwrap().command else { panic!("expected native serve"); };
+            assert_eq!(args.engram_placement.into_mode(), expected);
+        }
+        assert!(super::Cli::try_parse_from(base.into_iter().chain(["--engram-placement", "remote"])).is_err());
+        assert!(super::Cli::try_parse_from(["cuteafd", "plan", "/model", "--engram-placement", "spark"]).is_err());
+    }
+
+    #[test]
     fn plan_mimo_prefix_marks_stay_experimental_and_off() {
         use clap::{CommandFactory, Parser};
         let super::Commands::Plan(args) = super::Cli::try_parse_from(
@@ -1865,6 +1884,25 @@ mod tests {
     }
 }
 
+/// CLI spelling for V4.1 `ENGRAM_PLACEMENT=auto|local|spark` (RFC #425 R2 §5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum EngramPlacementArg {
+    #[default]
+    Auto,
+    Local,
+    Spark,
+}
+
+impl EngramPlacementArg {
+    pub const fn into_mode(self) -> cuteafd_core::remote_arena::EngramPlacementMode {
+        match self {
+            Self::Auto => cuteafd_core::remote_arena::EngramPlacementMode::Auto,
+            Self::Local => cuteafd_core::remote_arena::EngramPlacementMode::Local,
+            Self::Spark => cuteafd_core::remote_arena::EngramPlacementMode::Spark,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct NativeServeArgs {
     /// Shared MLA quality tier, independent of KV storage.
@@ -1905,6 +1943,11 @@ pub(crate) struct NativeServeArgs {
     /// 16 GiB). For checkpoint stores with slow random reads.
     #[arg(long)]
     pub engram_warm: bool,
+    /// V4.1 Engram table placement (`ENGRAM_PLACEMENT`): `auto`, `local`, or `spark` (default `auto`).
+    /// `auto` uses `spark` only when local preload leaves Engram bytes un-preloaded and every Spark commits;
+    /// `spark` suppresses local preload and refuses `--engram-warm`.
+    #[arg(long, value_enum, default_value_t = EngramPlacementArg::Auto)]
+    pub engram_placement: EngramPlacementArg,
     /// Checked Spark vision replicas; omitted for local RTX fallback.
     #[arg(long)]
     pub vision_peers: Option<String>,

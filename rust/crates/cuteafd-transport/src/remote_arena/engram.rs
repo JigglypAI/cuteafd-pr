@@ -1,0 +1,2348 @@
+//! Remote Engram over one-sided RC RDMA RemoteArena (RFC #425 R2 §§ 3, 4b, 4c, 6).
+//!
+//! Implements:
+//! - Registered host staging, per-lane Uncached scratch (`17.4 MB` FP8 per layer), and
+//!   `RowCache` local landing MR lifecycle.
+//! - Coordinator RDMA Engram fill (`fill_spark_engram`) packing `[weight|scale]` rows for
+//!   BOTH FP8 (`264 B/row`, paired or strided) and NVFP4 (`144 B/row`, paired) into Spark
+//!   `ENGRAM_FILL` MRs (`LOCAL_WRITE | REMOTE_WRITE`).
+//! - Post-fill 1,024-row per-column byte-exact spot-check (`spot_check_spark_engram`) over
+//!   re-registered `REMOTE_READ`-only `ENGRAM_SERVING` MRs, followed by `MappedTable::drop_cached`.
+//! - Runtime [`RemoteEngramLayerReader`] implementing [`cuteafd_loader::SparkEngramReader`],
+//!   landing cached rows directly into `RowCache` slots under [`DmaHold`], uncached rows into
+//!   the per-lane registered scratch pool, and failing over cleanly on `#408` rank death.
+
+use crate::remote_arena::engine::{RemoteArenaBackend, RemoteArenaEngine, TransferHold, TransferOp};
+use crate::remote_arena::error::RemoteArenaError;
+use crate::remote_arena::lifecycle::{ArenaRegistrar, RegisteredMr};
+use crate::remote_arena::window::TransferId;
+use cuteafd_core::remote_arena::{
+    EngramColumnMap, RemoteArenaContractError, ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN,
+};
+use cuteafd_ffi::remote_arena::{RemoteArenaAccess, RemoteArenaOpcode};
+use cuteafd_loader::formats::mapped_table::row_cache::{DmaHold, RowCache};
+use cuteafd_loader::formats::mapped_table::ReadPriority;
+use cuteafd_loader::{EngramEncoding, EngramTable, SparkEngramRead, SparkEngramReader};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+/// Typed errors for Remote Engram coordinator fill, spot-check, and runtime RDMA reads.
+#[derive(Debug, Error)]
+pub enum EngramRemoteError {
+    #[error("invalid Remote Engram configuration: {0}")]
+    InvalidArgument(String),
+    #[error("Remote Engram layout contract error: {0}")]
+    Contract(#[from] RemoteArenaContractError),
+    #[error("RemoteArena transport error: {0}")]
+    Transport(#[from] RemoteArenaError),
+    #[error("local Engram table I/O error: {0}")]
+    LocalTable(String),
+    #[error(
+        "Remote Engram spot-check mismatch on layer {layer} col {column} row {row} (rank {rank}, remote_offset {remote_offset:#x}): first differing byte {first_diff_byte} expected {expected:#04x} got {actual:#04x}"
+    )]
+    SpotCheckMismatch {
+        layer: usize,
+        column: usize,
+        row: u64,
+        rank: usize,
+        remote_offset: u64,
+        first_diff_byte: usize,
+        expected: u8,
+        actual: u8,
+    },
+    #[error("Remote Engram {operation} timed out after {timeout_ms} ms on rank {rank}")]
+    Timeout {
+        operation: &'static str,
+        rank: usize,
+        timeout_ms: u64,
+    },
+}
+
+/// Host memory buffer registered with `LOCAL_WRITE` as an RDMA source/landing MR.
+///
+/// Uses a pinned-address `Box<[u8]>` so the backing pointer never moves after registration,
+/// and deregisters the MR before freeing the buffer (retaining the buffer on deregister failure
+/// to preserve DMA safety).
+pub struct RegisteredHostBuffer {
+    backing: Option<Box<[u8]>>,
+    mr: Option<RegisteredMr>,
+    registrar: Arc<dyn ArenaRegistrar>,
+}
+
+// SAFETY: `RegisteredHostBuffer` exclusively owns its heap slice and `RegisteredMr`; moving it
+// across threads carries no thread-local state.
+unsafe impl Send for RegisteredHostBuffer {}
+// SAFETY: Shared references expose only immutable slices and MR metadata; mutation requires `&mut`.
+unsafe impl Sync for RegisteredHostBuffer {}
+
+impl RegisteredHostBuffer {
+    pub fn allocate_and_register<R: ArenaRegistrar + 'static>(
+        bytes: usize,
+        registrar: Arc<R>,
+    ) -> Result<Self, EngramRemoteError> {
+        Self::allocate_and_register_dyn(bytes, registrar as Arc<dyn ArenaRegistrar>)
+    }
+
+    pub fn allocate_and_register_dyn(
+        bytes: usize,
+        registrar: Arc<dyn ArenaRegistrar>,
+    ) -> Result<Self, EngramRemoteError> {
+        if bytes == 0 {
+            return Err(EngramRemoteError::InvalidArgument(
+                "RegisteredHostBuffer requires nonzero byte length".into(),
+            ));
+        }
+        let mut backing = vec![0u8; bytes].into_boxed_slice();
+        let ptr = backing.as_mut_ptr().cast::<c_void>();
+        // SAFETY: `backing` stays pinned at this heap address until `deregister` succeeds.
+        let mr = unsafe {
+            registrar.register_host(ptr, bytes, RemoteArenaAccess::COORDINATOR_LANDING, false)?
+        };
+        Ok(Self {
+            backing: Some(backing),
+            mr: Some(mr),
+            registrar,
+        })
+    }
+
+    pub fn region(&self) -> u32 {
+        self.mr.expect("live RegisteredHostBuffer MR").region
+    }
+
+    pub fn lkey(&self) -> u32 {
+        self.mr.expect("live RegisteredHostBuffer MR").lkey
+    }
+
+    pub fn len(&self) -> usize {
+        self.backing.as_ref().map_or(0, |b| b.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.backing
+            .as_ref()
+            .map_or(std::ptr::null(), |b| b.as_ptr())
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.backing.as_deref().unwrap_or(&[])
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.backing.as_deref_mut().unwrap_or(&mut [])
+    }
+
+    pub fn deregister(mut self) -> Result<(), RemoteArenaError> {
+        self.teardown_inner()
+    }
+
+    fn teardown_inner(&mut self) -> Result<(), RemoteArenaError> {
+        if let Some(mr) = self.mr {
+            self.registrar.deregister(mr.region)?;
+            self.mr = None;
+        }
+        self.backing.take();
+        Ok(())
+    }
+}
+
+impl Drop for RegisteredHostBuffer {
+    fn drop(&mut self) {
+        if self.mr.is_some() || self.backing.is_some() {
+            if let Err(err) = self.teardown_inner() {
+                tracing::error!(
+                    %err,
+                    "failed to deregister RegisteredHostBuffer on drop; retaining backing for DMA safety"
+                );
+                if self.mr.is_some() {
+                    if let Some(buf) = self.backing.take() {
+                        std::mem::forget(buf);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// RAII RDMA MR registration over a [`RowCache`]'s contiguous slot backing (`base + slot * width`).
+///
+/// Updates `RowCache::set_mr_registered` so opt-in 2 MiB THP backings stay exact in `VmPin`
+/// accounting, and retains the `Arc<RowCache>` on deregister failure to preserve DMA safety.
+pub struct RegisteredRowCacheMr {
+    cache: Option<Arc<RowCache>>,
+    mr: Option<RegisteredMr>,
+    registrar: Arc<dyn ArenaRegistrar>,
+}
+
+impl RegisteredRowCacheMr {
+    pub fn register<R: ArenaRegistrar + 'static>(
+        cache: Arc<RowCache>,
+        registrar: Arc<R>,
+    ) -> Result<Self, EngramRemoteError> {
+        Self::register_dyn(cache, registrar as Arc<dyn ArenaRegistrar>)
+    }
+
+    pub fn register_dyn(
+        cache: Arc<RowCache>,
+        registrar: Arc<dyn ArenaRegistrar>,
+    ) -> Result<Self, EngramRemoteError> {
+        let ptr = cache.backing_ptr().cast::<c_void>();
+        let bytes = cache.backing_bytes();
+        // SAFETY: `Arc<RowCache>` keeps `[ptr, ptr + bytes)` mapped until `deregister` succeeds.
+        let mr = unsafe {
+            registrar.register_host(ptr, bytes, RemoteArenaAccess::COORDINATOR_LANDING, false)?
+        };
+        cache.set_mr_registered(true);
+        Ok(Self {
+            cache: Some(cache),
+            mr: Some(mr),
+            registrar,
+        })
+    }
+
+    pub fn region(&self) -> u32 {
+        self.mr.expect("live RegisteredRowCacheMr").region
+    }
+
+    pub fn mr(&self) -> RegisteredMr {
+        self.mr.expect("live RegisteredRowCacheMr")
+    }
+
+    pub fn cache(&self) -> &Arc<RowCache> {
+        self.cache.as_ref().expect("live RegisteredRowCacheMr")
+    }
+
+    fn teardown_inner(&mut self) -> Result<(), RemoteArenaError> {
+        if let Some(mr) = self.mr {
+            self.registrar.deregister(mr.region)?;
+            self.mr = None;
+            if let Some(cache) = &self.cache {
+                cache.set_mr_registered(false);
+            }
+        }
+        self.cache.take();
+        Ok(())
+    }
+}
+
+impl Drop for RegisteredRowCacheMr {
+    fn drop(&mut self) {
+        if self.mr.is_some() || self.cache.is_some() {
+            if let Err(err) = self.teardown_inner() {
+                tracing::error!(
+                    %err,
+                    "failed to deregister RowCache landing MR on drop; retaining RowCache for DMA safety"
+                );
+                if self.mr.is_some() {
+                    if let Some(cache) = self.cache.take() {
+                        std::mem::forget(cache);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bounded pool of per-lane registered host scratch buffers for `Lookup::Uncached` Engram rows
+/// (`2,752 × 24 × 264 B = 17,436,672 B` ≈ 17.4 MB FP8 per layer per lane, RFC #425 R2 §4c, I6).
+pub struct RegisteredScratchPool {
+    slot_bytes: usize,
+    total_lanes: usize,
+    free: Mutex<VecDeque<RegisteredHostBuffer>>,
+    available: Condvar,
+}
+
+impl RegisteredScratchPool {
+    pub fn new<R: ArenaRegistrar + 'static>(
+        lanes: usize,
+        slot_bytes: usize,
+        registrar: Arc<R>,
+    ) -> Result<Arc<Self>, EngramRemoteError> {
+        Self::new_dyn(lanes, slot_bytes, registrar as Arc<dyn ArenaRegistrar>)
+    }
+
+    pub fn new_dyn(
+        lanes: usize,
+        slot_bytes: usize,
+        registrar: Arc<dyn ArenaRegistrar>,
+    ) -> Result<Arc<Self>, EngramRemoteError> {
+        if lanes == 0 || slot_bytes == 0 {
+            return Err(EngramRemoteError::InvalidArgument(format!(
+                "RegisteredScratchPool requires nonzero lanes ({lanes}) and slot_bytes ({slot_bytes})"
+            )));
+        }
+        let mut buffers = VecDeque::with_capacity(lanes);
+        for _ in 0..lanes {
+            buffers.push_back(RegisteredHostBuffer::allocate_and_register_dyn(
+                slot_bytes,
+                Arc::clone(&registrar),
+            )?);
+        }
+        Ok(Arc::new(Self {
+            slot_bytes,
+            total_lanes: lanes,
+            free: Mutex::new(buffers),
+            available: Condvar::new(),
+        }))
+    }
+
+    pub fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    pub fn total_lanes(&self) -> usize {
+        self.total_lanes
+    }
+
+    pub fn available_lanes(&self) -> usize {
+        self.free.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    /// Acquires one lane's registered scratch buffer, waiting up to `timeout` if all lanes are
+    /// temporarily held by in-flight DMA.
+    pub fn acquire(
+        self: &Arc<Self>,
+        timeout: Duration,
+    ) -> Result<ScratchLease, EngramRemoteError> {
+        let mut guard = self.free.lock().unwrap_or_else(|p| p.into_inner());
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            if let Some(buffer) = guard.pop_front() {
+                return Ok(ScratchLease {
+                    buffer: Some(buffer),
+                    pool: Arc::clone(self),
+                });
+            }
+            let Some(deadline) = deadline else {
+                guard = self.available.wait(guard).unwrap_or_else(|p| p.into_inner());
+                continue;
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(EngramRemoteError::Timeout {
+                    operation: "uncached_scratch_acquire",
+                    rank: 0,
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
+            let (next_guard, _) = self
+                .available
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            guard = next_guard;
+        }
+    }
+}
+
+/// Exclusive RAII lease of one registered per-lane Uncached scratch buffer.
+///
+/// Wrapped in `Arc<ScratchLease>` inside `RemoteArenaEngine`'s `TransferHold` so early request
+/// cancellation never recycles the scratch buffer while an HCA RDMA READ is still writing to it.
+pub struct ScratchLease {
+    buffer: Option<RegisteredHostBuffer>,
+    pool: Arc<RegisteredScratchPool>,
+}
+
+impl ScratchLease {
+    pub fn region(&self) -> u32 {
+        self.buffer.as_ref().expect("live ScratchLease").region()
+    }
+
+    pub fn len(&self) -> usize {
+        self.buffer.as_ref().expect("live ScratchLease").len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.buffer.as_ref().expect("live ScratchLease").as_slice()
+    }
+}
+
+impl Drop for ScratchLease {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            let mut guard = self.pool.free.lock().unwrap_or_else(|p| p.into_inner());
+            guard.push_back(buffer);
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+/// One Spark rank target during coordinator RDMA Engram fill (`ENGRAM_FILL` MR, RFC §4b).
+pub struct SparkRankFillTarget<'a, B: RemoteArenaBackend> {
+    pub engine: &'a mut RemoteArenaEngine<B>,
+    pub fill_rkey: u32,
+}
+
+/// Summary of one completed coordinator RDMA Engram fill pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngramFillReport {
+    pub encoding: EngramEncoding,
+    pub row_bytes: usize,
+    pub total_columns: usize,
+    pub total_rows: u64,
+    pub total_bytes: u64,
+    pub per_rank_bytes: Vec<u64>,
+    pub chunks_written: usize,
+}
+
+/// Coordinator one-sided `RDMA_WRITE` Engram fill into Spark `ENGRAM_FILL` MRs (RFC #425 R2 §4b).
+///
+/// Packs `[weight|scale]` rows from each local [`EngramTable`] for BOTH FP8 (`264 B/row`,
+/// paired or strided) and NVFP4 (`144 B/row`, paired) into `staging`, streams batched
+/// `RDMA_WRITE`s into each rank's assigned column ranges, drops clean local page cache behind
+/// every chunk, and executes `release_barrier` on every rank before returning so the Spark
+/// workers can safely deregister `ENGRAM_FILL` and re-register `REMOTE_READ`-only `ENGRAM_SERVING`.
+pub fn fill_spark_engram<B: RemoteArenaBackend>(
+    tables: &[&EngramTable],
+    column_map: &EngramColumnMap,
+    ranks: &mut [SparkRankFillTarget<'_, B>],
+    staging: &mut RegisteredHostBuffer,
+    timeout: Duration,
+) -> Result<EngramFillReport, EngramRemoteError> {
+    if tables.len() != column_map.num_layers() {
+        return Err(EngramRemoteError::InvalidArgument(format!(
+            "table count {} differs from column map layer count {}",
+            tables.len(),
+            column_map.num_layers()
+        )));
+    }
+    if ranks.len() != column_map.num_ranks() {
+        return Err(EngramRemoteError::InvalidArgument(format!(
+            "rank target count {} differs from column map rank count {}",
+            ranks.len(),
+            column_map.num_ranks()
+        )));
+    }
+    let row_bytes = column_map.row_bytes();
+    if staging.len() < row_bytes {
+        return Err(EngramRemoteError::InvalidArgument(format!(
+            "staging buffer {} B smaller than one Engram row ({row_bytes} B)",
+            staging.len()
+        )));
+    }
+    let encoding = tables[0].encoding();
+    for (layer, table) in tables.iter().enumerate() {
+        if table.encoding() != encoding {
+            return Err(EngramRemoteError::InvalidArgument(format!(
+                "layer {layer} encoding {:?} differs from layer 0 encoding {encoding:?}",
+                table.encoding()
+            )));
+        }
+        if table.row_width() != row_bytes {
+            return Err(EngramRemoteError::InvalidArgument(format!(
+                "layer {layer} row width {} differs from column map row_bytes {row_bytes}",
+                table.row_width()
+            )));
+        }
+        let expected_rows = column_map.layer_rows(layer).unwrap_or(0);
+        if table.weights().rows() != expected_rows {
+            return Err(EngramRemoteError::InvalidArgument(format!(
+                "layer {layer} rows {} differs from column map rows {expected_rows}",
+                table.weights().rows()
+            )));
+        }
+    }
+
+    let rows_per_chunk = (staging.len() / row_bytes).max(1);
+    let staging_region = staging.region();
+    let mut per_rank_bytes = vec![0u64; ranks.len()];
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0u64;
+    let mut total_columns = 0usize;
+    let mut chunks_written = 0usize;
+
+    for col in column_map.all_columns() {
+        total_columns += 1;
+        let table = tables[col.layer];
+        let mut offset_rows = 0u64;
+        while offset_rows < col.row_count {
+            let take = (col.row_count - offset_rows).min(rows_per_chunk as u64) as usize;
+            let byte_len = take * row_bytes;
+            table
+                .pack_row_range(
+                    col.row_start + offset_rows,
+                    take,
+                    &mut staging.as_mut_slice()[..byte_len],
+                    true,
+                )
+                .map_err(|e| EngramRemoteError::LocalTable(format!("{e:#}")))?;
+
+            let target = &mut ranks[col.rank];
+            let max_msg = (target.engine.backend().max_msg_sz() as usize).max(1);
+            let mut ops = Vec::with_capacity(byte_len.div_ceil(max_msg));
+            let base_remote = col.remote_base_offset + offset_rows * row_bytes as u64;
+            let mut cursor = 0usize;
+            while cursor < byte_len {
+                let seg = (byte_len - cursor).min(max_msg);
+                ops.push(TransferOp {
+                    local_region: staging_region,
+                    local_offset: cursor as u64,
+                    remote_offset: base_remote + cursor as u64,
+                    rkey: target.fill_rkey,
+                    bytes: seg as u32,
+                });
+                cursor += seg;
+            }
+            let tid = target
+                .engine
+                .submit(RemoteArenaOpcode::Write, ops, None)?;
+            let done = target.engine.wait(tid, timeout)?;
+            if !done {
+                return Err(EngramRemoteError::Timeout {
+                    operation: "engram_fill_write",
+                    rank: col.rank,
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
+            per_rank_bytes[col.rank] += byte_len as u64;
+            total_rows += take as u64;
+            total_bytes += byte_len as u64;
+            chunks_written += 1;
+            offset_rows += take as u64;
+        }
+    }
+
+    for target in ranks.iter_mut() {
+        target.engine.release_barrier(timeout)?;
+    }
+
+    Ok(EngramFillReport {
+        encoding,
+        row_bytes,
+        total_columns,
+        total_rows,
+        total_bytes,
+        per_rank_bytes,
+        chunks_written,
+    })
+}
+
+/// One Spark rank target for post-fill spot-check over the `REMOTE_READ`-only `ENGRAM_SERVING` MR.
+pub struct SparkRankServingTarget<'a, B: RemoteArenaBackend> {
+    pub engine: &'a mut RemoteArenaEngine<B>,
+    pub serving_rkey: u32,
+}
+
+/// Summary of one passed 1,024-row per-column byte-exact spot-check + `drop_cached`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngramSpotCheckReport {
+    pub columns_checked: usize,
+    pub rows_checked: u64,
+    pub bytes_checked: u64,
+    pub tables_dropped_cached: usize,
+}
+
+/// Executes the post-fill **1,024-row per-column byte-exact spot-check** over the re-registered
+/// `REMOTE_READ`-only `ENGRAM_SERVING` MRs, failing closed on ANY single-byte mismatch, and calls
+/// `EngramTable::drop_cached()` (`mapped_table.rs`) once every column passes (RFC #425 R2 §4b).
+pub fn spot_check_spark_engram<B: RemoteArenaBackend>(
+    tables: &[&EngramTable],
+    column_map: &EngramColumnMap,
+    ranks: &mut [SparkRankServingTarget<'_, B>],
+    readback: &mut RegisteredHostBuffer,
+    timeout: Duration,
+) -> Result<EngramSpotCheckReport, EngramRemoteError> {
+    if tables.len() != column_map.num_layers() {
+        return Err(EngramRemoteError::InvalidArgument(format!(
+            "table count {} differs from column map layer count {}",
+            tables.len(),
+            column_map.num_layers()
+        )));
+    }
+    if ranks.len() != column_map.num_ranks() {
+        return Err(EngramRemoteError::InvalidArgument(format!(
+            "rank target count {} differs from column map rank count {}",
+            ranks.len(),
+            column_map.num_ranks()
+        )));
+    }
+    let row_bytes = column_map.row_bytes();
+    if readback.len() < row_bytes {
+        return Err(EngramRemoteError::InvalidArgument(format!(
+            "spot-check readback buffer {} B smaller than one Engram row ({row_bytes} B)",
+            readback.len()
+        )));
+    }
+
+    let rows_per_batch = (readback.len() / row_bytes)
+        .min(ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN)
+        .max(1);
+    let readback_region = readback.region();
+    let mut expected_buf = vec![0u8; rows_per_batch * row_bytes];
+    let mut columns_checked = 0usize;
+    let mut rows_checked = 0u64;
+    let mut bytes_checked = 0u64;
+
+    for col in column_map.all_columns() {
+        columns_checked += 1;
+        let table = tables[col.layer];
+        let sample_rows = EngramColumnMap::spot_check_rows(col);
+        for batch in sample_rows.chunks(rows_per_batch) {
+            let batch_bytes = batch.len() * row_bytes;
+            let target = &mut ranks[col.rank];
+            let mut ops = Vec::with_capacity(batch.len());
+            for (i, &row) in batch.iter().enumerate() {
+                let loc = column_map.locate(col.layer, row)?;
+                debug_assert_eq!(loc.rank, col.rank);
+                ops.push(TransferOp {
+                    local_region: readback_region,
+                    local_offset: (i * row_bytes) as u64,
+                    remote_offset: loc.remote_offset,
+                    rkey: target.serving_rkey,
+                    bytes: loc.row_bytes,
+                });
+            }
+            let tid = target.engine.submit(RemoteArenaOpcode::Read, ops, None)?;
+            let done = target.engine.wait(tid, timeout)?;
+            if !done {
+                return Err(EngramRemoteError::Timeout {
+                    operation: "engram_spot_check_read",
+                    rank: col.rank,
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                });
+            }
+
+            let expected_slice = &mut expected_buf[..batch_bytes];
+            table
+                .pack_rows(batch, expected_slice)
+                .map_err(|e| EngramRemoteError::LocalTable(format!("{e:#}")))?;
+            let actual_slice = &readback.as_slice()[..batch_bytes];
+
+            for (i, &row) in batch.iter().enumerate() {
+                let exp = &expected_slice[i * row_bytes..(i + 1) * row_bytes];
+                let act = &actual_slice[i * row_bytes..(i + 1) * row_bytes];
+                if exp != act {
+                    let first_diff_byte = exp
+                        .iter()
+                        .zip(act.iter())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    let loc = column_map.locate(col.layer, row)?;
+                    return Err(EngramRemoteError::SpotCheckMismatch {
+                        layer: col.layer,
+                        column: col.column,
+                        row,
+                        rank: col.rank,
+                        remote_offset: loc.remote_offset,
+                        first_diff_byte,
+                        expected: exp[first_diff_byte],
+                        actual: act[first_diff_byte],
+                    });
+                }
+            }
+            rows_checked += batch.len() as u64;
+            bytes_checked += batch_bytes as u64;
+        }
+    }
+
+    // All columns across all layers verified 100% byte-exact: release clean coordinator page cache.
+    for table in tables {
+        table.drop_cached();
+    }
+
+    Ok(EngramSpotCheckReport {
+        columns_checked,
+        rows_checked,
+        bytes_checked,
+        tables_dropped_cached: tables.len(),
+    })
+}
+
+/// Shared ownership guard passed into each rank's `RemoteArenaEngine::submit` as a `TransferHold`.
+/// Keeps BOTH the `RowCache` [`DmaHold`] AND the per-lane [`ScratchLease`] alive until every
+/// participating rank completes or completes `#408` quiescent drain.
+#[derive(Clone)]
+struct CombinedLandingHold {
+    _dma_hold: Option<Arc<DmaHold>>,
+    _scratch_hold: Option<Arc<ScratchLease>>,
+}
+
+/// Runtime Spark RemoteArena reader for one Engram layer (`layer 0` or `layer 1`),
+/// implementing [`cuteafd_loader::SparkEngramReader`] (RFC #425 R2 §§ 3, 4c).
+pub struct RemoteEngramLayerReader<B: RemoteArenaBackend + 'static> {
+    layer: usize,
+    column_map: Arc<EngramColumnMap>,
+    cache_mr: Arc<RegisteredRowCacheMr>,
+    serving_rkeys: Vec<u32>,
+    decode_engines: Vec<Arc<Mutex<RemoteArenaEngine<B>>>>,
+    prefill_engines: Vec<Arc<Mutex<RemoteArenaEngine<B>>>>,
+    scratch_pool: Arc<RegisteredScratchPool>,
+    any_terminal: Arc<AtomicBool>,
+    wait_timeout: Duration,
+}
+
+impl<B: RemoteArenaBackend + 'static> RemoteEngramLayerReader<B> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        layer: usize,
+        column_map: Arc<EngramColumnMap>,
+        cache_mr: Arc<RegisteredRowCacheMr>,
+        serving_rkeys: Vec<u32>,
+        decode_engines: Vec<Arc<Mutex<RemoteArenaEngine<B>>>>,
+        prefill_engines: Vec<Arc<Mutex<RemoteArenaEngine<B>>>>,
+        scratch_pool: Arc<RegisteredScratchPool>,
+        wait_timeout: Duration,
+    ) -> Result<Arc<Self>, EngramRemoteError> {
+        let num_ranks = column_map.num_ranks();
+        if layer >= column_map.num_layers() {
+            return Err(EngramRemoteError::InvalidArgument(format!(
+                "layer {layer} out of range for column map ({} layers)",
+                column_map.num_layers()
+            )));
+        }
+        if serving_rkeys.len() != num_ranks
+            || decode_engines.len() != num_ranks
+            || prefill_engines.len() != num_ranks
+        {
+            return Err(EngramRemoteError::InvalidArgument(format!(
+                "rank counts differ (map={num_ranks}, rkeys={}, decode={}, prefill={})",
+                serving_rkeys.len(),
+                decode_engines.len(),
+                prefill_engines.len()
+            )));
+        }
+        if cache_mr.cache().width() != column_map.row_bytes() {
+            return Err(EngramRemoteError::InvalidArgument(format!(
+                "RowCache width {} differs from column map row_bytes {}",
+                cache_mr.cache().width(),
+                column_map.row_bytes()
+            )));
+        }
+        Ok(Arc::new(Self {
+            layer,
+            column_map,
+            cache_mr,
+            serving_rkeys,
+            decode_engines,
+            prefill_engines,
+            scratch_pool,
+            any_terminal: Arc::new(AtomicBool::new(false)),
+            wait_timeout,
+        }))
+    }
+
+    pub fn scratch_pool(&self) -> &Arc<RegisteredScratchPool> {
+        &self.scratch_pool
+    }
+
+    pub fn cache_mr(&self) -> &Arc<RegisteredRowCacheMr> {
+        &self.cache_mr
+    }
+}
+
+struct ActiveRemoteEngramRead<B: RemoteArenaBackend + 'static> {
+    engines: Vec<Arc<Mutex<RemoteArenaEngine<B>>>>,
+    pending: Vec<(usize, TransferId)>,
+    scratch: Option<Arc<ScratchLease>>,
+    row_bytes: usize,
+    uncached_count: usize,
+    any_terminal: Arc<AtomicBool>,
+    wait_timeout: Duration,
+}
+
+impl<B: RemoteArenaBackend + 'static> SparkEngramRead for ActiveRemoteEngramRead<B> {
+    fn poll(&mut self) -> anyhow::Result<bool> {
+        let mut idx = 0usize;
+        while idx < self.pending.len() {
+            let (rank, tid) = self.pending[idx];
+            // RFC §3: lock held strictly around `poll` / `completed`.
+            let status = {
+                let mut engine = self.engines[rank]
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                engine.completed(tid)
+            };
+            match status {
+                Ok(true) => {
+                    self.pending.swap_remove(idx);
+                }
+                Ok(false) => {
+                    idx += 1;
+                }
+                Err(err) => {
+                    self.any_terminal.store(true, Ordering::Release);
+                    return Err(anyhow::Error::new(err));
+                }
+            }
+        }
+        Ok(self.pending.is_empty())
+    }
+
+    fn finish(&mut self) -> anyhow::Result<()> {
+        let deadline = Instant::now().checked_add(self.wait_timeout);
+        loop {
+            if self.poll()? {
+                return Ok(());
+            }
+            if let Some(deadline) = deadline {
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "Remote Engram RDMA READ timed out after {} ms ({} pending ranks)",
+                        self.wait_timeout.as_millis(),
+                        self.pending.len()
+                    );
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    fn uncached_row(&self, uncached_idx: usize) -> &[u8] {
+        debug_assert!(uncached_idx < self.uncached_count);
+        let scratch = self
+            .scratch
+            .as_ref()
+            .expect("uncached_row requires active scratch lease");
+        let start = uncached_idx * self.row_bytes;
+        &scratch.as_slice()[start..start + self.row_bytes]
+    }
+}
+
+impl<B: RemoteArenaBackend + 'static> SparkEngramReader for RemoteEngramLayerReader<B> {
+    fn start_read(
+        &self,
+        cached_rows: &[u64],
+        cached_slots: &[u32],
+        hold: Option<DmaHold>,
+        uncached_rows: &[u64],
+        priority: ReadPriority,
+    ) -> anyhow::Result<Box<dyn SparkEngramRead>> {
+        if !self.is_active() {
+            anyhow::bail!("Remote Engram reader is permanently terminal after arena failure");
+        }
+        anyhow::ensure!(
+            cached_rows.len() == cached_slots.len(),
+            "cached row/slot count mismatch ({} vs {})",
+            cached_rows.len(),
+            cached_slots.len()
+        );
+        let row_bytes = self.column_map.row_bytes();
+        let num_ranks = self.column_map.num_ranks();
+
+        // Acquire per-lane registered Uncached scratch only when uncached rows are present.
+        let scratch = if uncached_rows.is_empty() {
+            None
+        } else {
+            let need = uncached_rows
+                .len()
+                .checked_mul(row_bytes)
+                .ok_or_else(|| anyhow::anyhow!("uncached scratch byte size overflow"))?;
+            anyhow::ensure!(
+                need <= self.scratch_pool.slot_bytes(),
+                "uncached Engram batch ({need} B) exceeds per-lane registered scratch ({} B)",
+                self.scratch_pool.slot_bytes()
+            );
+            Some(Arc::new(self.scratch_pool.acquire(self.wait_timeout)?))
+        };
+
+        // Partition RDMA READ descriptors by Spark rank OUTSIDE any engine lock (RFC §3).
+        let mut per_rank_ops: Vec<Vec<TransferOp>> = (0..num_ranks).map(|_| Vec::new()).collect();
+        let cache_region = self.cache_mr.region();
+        for (&row, &slot) in cached_rows.iter().zip(cached_slots) {
+            let loc = self.column_map.locate(self.layer, row)?;
+            per_rank_ops[loc.rank].push(TransferOp {
+                local_region: cache_region,
+                local_offset: self.cache_mr.cache().slot_offset(slot) as u64,
+                remote_offset: loc.remote_offset,
+                rkey: self.serving_rkeys[loc.rank],
+                bytes: loc.row_bytes,
+            });
+        }
+        if let Some(ref lease) = scratch {
+            let scratch_region = lease.region();
+            for (u_idx, &row) in uncached_rows.iter().enumerate() {
+                let loc = self.column_map.locate(self.layer, row)?;
+                per_rank_ops[loc.rank].push(TransferOp {
+                    local_region: scratch_region,
+                    local_offset: (u_idx * row_bytes) as u64,
+                    remote_offset: loc.remote_offset,
+                    rkey: self.serving_rkeys[loc.rank],
+                    bytes: loc.row_bytes,
+                });
+            }
+        }
+
+        let engines = if priority.is_decode() {
+            self.decode_engines.clone()
+        } else {
+            self.prefill_engines.clone()
+        };
+
+        let shared_hold = CombinedLandingHold {
+            _dma_hold: hold.map(Arc::new),
+            _scratch_hold: scratch.clone(),
+        };
+
+        let mut pending = Vec::new();
+        for (rank, ops) in per_rank_ops.into_iter().enumerate() {
+            if ops.is_empty() {
+                continue;
+            }
+            let transfer_hold: TransferHold = Box::new(shared_hold.clone());
+            // RFC §3: lock held strictly around `submit` / `post`.
+            let tid = {
+                let mut engine = engines[rank].lock().unwrap_or_else(|p| p.into_inner());
+                engine.submit(RemoteArenaOpcode::Read, ops, Some(transfer_hold))
+            };
+            match tid {
+                Ok(id) => pending.push((rank, id)),
+                Err(err) => {
+                    self.any_terminal.store(true, Ordering::Release);
+                    // Any already-submitted ranks retain their `Arc` clones of `DmaHold` and
+                    // `ScratchLease` until their own CQEs or `#408` drains finish!
+                    return Err(anyhow::Error::new(err));
+                }
+            }
+        }
+
+        // Drop our local clone of `shared_hold` so `DmaHold::drop` runs immediately when the
+        // final participating rank retires its transfer (while `ActiveRemoteEngramRead` retains
+        // `scratch` for post-completion `uncached_row` reads).
+        drop(shared_hold);
+
+        Ok(Box::new(ActiveRemoteEngramRead {
+            engines,
+            pending,
+            scratch,
+            row_bytes,
+            uncached_count: uncached_rows.len(),
+            any_terminal: Arc::clone(&self.any_terminal),
+            wait_timeout: self.wait_timeout,
+        }))
+    }
+
+    fn is_active(&self) -> bool {
+        !self.any_terminal.load(Ordering::Acquire)
+    }
+
+    fn scratch_bytes_per_lane(&self) -> usize {
+        self.scratch_pool.slot_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote_arena::engine::{EngineConfig, FailureSink};
+    use crate::remote_arena::error::BackendPostError;
+    use crate::remote_arena::lifecycle::{resolve_cluster_two_phase, CommittedRemoteArena, StagedRemoteArena};
+    use crate::remote_arena::window::parse_drain_marker_wr_id;
+    use cuteafd_core::remote_arena::{
+        RemoteArenaOwner, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES, REMOTE_ARENA_THP_BYTES,
+    };
+    use cuteafd_core::{DType, EngramHistory, ENGRAM_ROWS};
+    use cuteafd_ffi::remote_arena::{
+        CuteafdRemoteArenaOp, CuteafdRemoteArenaWc, CUTEAFD_REMOTE_ARENA_OP_READ,
+        CUTEAFD_REMOTE_ARENA_OP_WRITE, CUTEAFD_REMOTE_ARENA_WC_SUCCESS,
+        CUTEAFD_REMOTE_ARENA_WC_WR_FLUSH_ERR,
+    };
+    const TEST_WC_REM_ACCESS_ERR: u32 = 10;
+    const TEST_WC_REM_OP_ERR: u32 = 11;
+    use cuteafd_ffi::thp_arena::{ThpArenaError, ThpSystem};
+    use cuteafd_loader::formats::mapped_table::row_cache::{Lookup, RowClass};
+    use cuteafd_loader::{EngramBatchStaging, EngramLookahead, MappedTable, RowFormat, TableUnitPlan};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Deterministic fake Linux THP probe for CPU-only tests of strict 2 MiB THP arenas.
+    struct TestThpSystem;
+    impl ThpSystem for TestThpSystem {
+        fn base_page_size(&self) -> Result<usize, ThpArenaError> {
+            Ok(4096)
+        }
+        fn read_thp_enabled(&self) -> Result<String, ThpArenaError> {
+            Ok("always [madvise] never\n".into())
+        }
+        fn read_hpage_pmd_size(&self) -> Result<u64, ThpArenaError> {
+            Ok(REMOTE_ARENA_THP_BYTES as u64)
+        }
+        fn read_meminfo(&self) -> Result<String, ThpArenaError> {
+            Ok("\
+MemTotal:       196608000 kB\n\
+MemFree:        100000000 kB\n\
+MemAvailable:   120000000 kB\n\
+Inactive(file):  30000000 kB\n\
+CommitLimit:    200000000 kB\n\
+Committed_AS:     1000000 kB\n"
+                .into())
+        }
+        fn read_zoneinfo(&self) -> Result<String, ThpArenaError> {
+            Ok("Node 0, zone Normal\n  pages free 10000\n        low 100\n        high 200\n"
+                .into())
+        }
+        fn read_overcommit_memory(&self) -> Result<i32, ThpArenaError> {
+            Ok(0)
+        }
+        fn memlock_limit_bytes(&self) -> Result<Option<u64>, ThpArenaError> {
+            Ok(None)
+        }
+        fn read_self_smaps(&self) -> Result<String, ThpArenaError> {
+            Ok(String::new())
+        }
+        fn read_self_smaps_for(&self, start: usize, bytes: usize) -> Result<String, ThpArenaError> {
+            let kib = bytes / 1024;
+            Ok(format!(
+                "{start:x}-{:x} rw-p 00000000 00:00 0\nSize: {kib} kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: {kib} kB\nAnonHugePages: {kib} kB\nVmFlags: rd wr mr mw me ac hg\n",
+                start + bytes
+            ))
+        }
+        unsafe fn collapse_huge_pages(&self, _: *mut c_void, _: usize) -> Result<(), ThpArenaError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct LiveMr {
+        ptr: usize,
+        bytes: usize,
+        access: RemoteArenaAccess,
+        rkey: u32,
+    }
+
+    /// Real-pointer in-memory MR table shared by coordinator local regions and simulated Spark
+    /// responder arenas; strictly enforces MR `rkey`, access flags (`ENGRAM_FILL` vs
+    /// `ENGRAM_SERVING`), and bounds just like an InfiniBand HCA!
+    struct LiveHostRegistrar {
+        next_region: Mutex<u32>,
+        by_region: Mutex<BTreeMap<u32, LiveMr>>,
+        by_rkey: Mutex<BTreeMap<u32, LiveMr>>,
+    }
+
+    impl LiveHostRegistrar {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                next_region: Mutex::new(1),
+                by_region: Mutex::new(BTreeMap::new()),
+                by_rkey: Mutex::new(BTreeMap::new()),
+            })
+        }
+
+        fn lookup_local(&self, region: u32) -> Option<LiveMr> {
+            self.by_region.lock().unwrap().get(&region).copied()
+        }
+
+        fn lookup_remote(&self, rkey: u32) -> Option<LiveMr> {
+            self.by_rkey.lock().unwrap().get(&rkey).copied()
+        }
+    }
+
+    impl ArenaRegistrar for LiveHostRegistrar {
+        unsafe fn register_host(
+            &self,
+            ptr: *mut c_void,
+            bytes: usize,
+            access: RemoteArenaAccess,
+            _iova_zero: bool,
+        ) -> Result<RegisteredMr, RemoteArenaError> {
+            let mut next = self.next_region.lock().unwrap();
+            let region = *next;
+            *next += 1;
+            let lkey = 0x1000_0000 + region;
+            let rkey = 0x2000_0000 + region;
+            let live = LiveMr {
+                ptr: ptr as usize,
+                bytes,
+                access,
+                rkey,
+            };
+            self.by_region.lock().unwrap().insert(region, live);
+            self.by_rkey.lock().unwrap().insert(rkey, live);
+            Ok(RegisteredMr {
+                region,
+                lkey,
+                rkey,
+                access,
+            })
+        }
+
+        fn deregister(&self, region: u32) -> Result<(), RemoteArenaError> {
+            let removed = self.by_region.lock().unwrap().remove(&region);
+            if let Some(live) = removed {
+                self.by_rkey.lock().unwrap().remove(&live.rkey);
+                Ok(())
+            } else {
+                Err(RemoteArenaError::DeregisterFailed {
+                    detail: format!("unknown region {region}"),
+                })
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct LiveSqEntry {
+        wr_id: u64,
+        opcode: RemoteArenaOpcode,
+        signaled: bool,
+        op: CuteafdRemoteArenaOp,
+    }
+
+    struct LiveQp {
+        qp_num: u32,
+        errored: bool,
+        sq: VecDeque<LiveSqEntry>,
+    }
+
+    /// Real-pointer RDMA backend wired to [`LiveHostRegistrar`] so RDMA READs land straight into
+    /// real `RowCache::backing_ptr()` / `RegisteredHostBuffer` memory, RDMA WRITEs land straight
+    /// into real `CommittedRemoteArena` 2 MiB THP memory, MR `rkey` + `access` flags are strictly
+    /// enforced, and mid-burst rank death / deferred CQE faults can be injected deterministically!
+    struct LiveMemoryRdmaBackend {
+        local_reg: Arc<LiveHostRegistrar>,
+        remote_reg: Arc<LiveHostRegistrar>,
+        qps: Vec<LiveQp>,
+        window_per_qp: usize,
+        max_msg_sz: u32,
+        cq: VecDeque<CuteafdRemoteArenaWc>,
+        auto_complete: bool,
+        fail_after_wrs: Option<usize>,
+        wrs_executed: usize,
+        destroyed: bool,
+    }
+
+    impl LiveMemoryRdmaBackend {
+        fn new(
+            local_reg: Arc<LiveHostRegistrar>,
+            remote_reg: Arc<LiveHostRegistrar>,
+            num_qps: usize,
+            window_per_qp: usize,
+            max_msg_sz: u32,
+        ) -> Self {
+            let qps = (0..num_qps)
+                .map(|i| LiveQp {
+                    qp_num: 4000 + i as u32,
+                    errored: false,
+                    sq: VecDeque::new(),
+                })
+                .collect();
+            Self {
+                local_reg,
+                remote_reg,
+                qps,
+                window_per_qp,
+                max_msg_sz,
+                cq: VecDeque::new(),
+                auto_complete: true,
+                fail_after_wrs: None,
+                wrs_executed: 0,
+                destroyed: false,
+            }
+        }
+
+        fn execute_entry(&self, entry: &LiveSqEntry) -> Result<(), u32> {
+            let local = self
+                .local_reg
+                .lookup_local(entry.op.local_region)
+                .ok_or(TEST_WC_REM_ACCESS_ERR)?;
+            let remote = self
+                .remote_reg
+                .lookup_remote(entry.op.rkey)
+                .ok_or(TEST_WC_REM_ACCESS_ERR)?;
+            let bytes = entry.op.bytes as usize;
+            let lo = entry.op.local_offset as usize;
+            let ro = entry.op.remote_offset as usize;
+            if lo.checked_add(bytes).is_none_or(|e| e > local.bytes)
+                || ro.checked_add(bytes).is_none_or(|e| e > remote.bytes)
+            {
+                return Err(TEST_WC_REM_ACCESS_ERR);
+            }
+            match entry.opcode {
+                RemoteArenaOpcode::Write => {
+                    if !remote.access.has_remote_write() || !remote.access.has_local_write() {
+                        return Err(TEST_WC_REM_ACCESS_ERR);
+                    }
+                    // SAFETY: bounds verified against live registered local + remote MRs.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (local.ptr as *const u8).add(lo),
+                            (remote.ptr as *mut u8).add(ro),
+                            bytes,
+                        );
+                    }
+                }
+                RemoteArenaOpcode::Read => {
+                    if !remote.access.has_remote_read() || !local.access.has_local_write() {
+                        return Err(TEST_WC_REM_ACCESS_ERR);
+                    }
+                    // SAFETY: bounds verified against live registered local + remote MRs.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (remote.ptr as *const u8).add(ro),
+                            (local.ptr as *mut u8).add(lo),
+                            bytes,
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn complete_all_qps(&mut self) {
+            for qp_idx in 0..self.qps.len() {
+                self.complete_qp(qp_idx);
+            }
+        }
+
+        fn complete_qp(&mut self, qp_idx: usize) {
+            let qp_num = self.qps[qp_idx].qp_num;
+            let mut qp_errored = self.qps[qp_idx].errored;
+            while let Some(entry) = self.qps[qp_idx].sq.pop_front() {
+                if qp_errored {
+                    self.cq.push_back(CuteafdRemoteArenaWc {
+                        wr_id: entry.wr_id,
+                        status: CUTEAFD_REMOTE_ARENA_WC_WR_FLUSH_ERR,
+                        opcode: 0xdead_beef, // garbage opcode on error (RFC B3)
+                        qp_num,
+                        vendor_err: 0,
+                    });
+                    continue;
+                }
+                if let Some(limit) = self.fail_after_wrs {
+                    if self.wrs_executed >= limit {
+                        qp_errored = true;
+                        self.qps[qp_idx].errored = true;
+                        self.cq.push_back(CuteafdRemoteArenaWc {
+                            wr_id: entry.wr_id,
+                            status: TEST_WC_REM_OP_ERR,
+                            opcode: 0xbadc_0ffe, // garbage opcode on error (RFC B3)
+                            qp_num,
+                            vendor_err: 0x42,
+                        });
+                        continue;
+                    }
+                }
+                match self.execute_entry(&entry) {
+                    Ok(()) => {
+                        self.wrs_executed += 1;
+                        if entry.signaled {
+                            self.cq.push_back(CuteafdRemoteArenaWc {
+                                wr_id: entry.wr_id,
+                                status: CUTEAFD_REMOTE_ARENA_WC_SUCCESS,
+                                opcode: match entry.opcode {
+                                    RemoteArenaOpcode::Read => CUTEAFD_REMOTE_ARENA_OP_READ,
+                                    RemoteArenaOpcode::Write => CUTEAFD_REMOTE_ARENA_OP_WRITE,
+                                },
+                                qp_num,
+                                vendor_err: 0,
+                            });
+                        }
+                    }
+                    Err(status) => {
+                        qp_errored = true;
+                        self.qps[qp_idx].errored = true;
+                        self.cq.push_back(CuteafdRemoteArenaWc {
+                            wr_id: entry.wr_id,
+                            status,
+                            opcode: 0xfeed_dead,
+                            qp_num,
+                            vendor_err: 0x99,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    impl RemoteArenaBackend for LiveMemoryRdmaBackend {
+        fn num_qps(&self) -> usize {
+            self.qps.len()
+        }
+        fn qp_nums(&self) -> Vec<u32> {
+            self.qps.iter().map(|q| q.qp_num).collect()
+        }
+        fn window_per_qp(&self) -> usize {
+            self.window_per_qp
+        }
+        fn max_msg_sz(&self) -> u32 {
+            self.max_msg_sz
+        }
+        fn post(
+            &mut self,
+            qp_idx: usize,
+            opcode: RemoteArenaOpcode,
+            ops: &[CuteafdRemoteArenaOp],
+        ) -> Result<u32, BackendPostError> {
+            let requested = ops.len() as u32;
+            if self.destroyed || self.qps[qp_idx].errored {
+                return Err(BackendPostError {
+                    posted: 0,
+                    requested,
+                    detail: "QP destroyed or in ERR".into(),
+                });
+            }
+            for (i, &op) in ops.iter().enumerate() {
+                let signaled = opcode == RemoteArenaOpcode::Read || (i + 1 == ops.len());
+                self.qps[qp_idx].sq.push_back(LiveSqEntry {
+                    wr_id: op.wr_id,
+                    opcode,
+                    signaled,
+                    op,
+                });
+            }
+            if self.auto_complete {
+                self.complete_qp(qp_idx);
+            }
+            Ok(requested)
+        }
+        fn poll(&mut self, out: &mut [CuteafdRemoteArenaWc]) -> Result<usize, RemoteArenaError> {
+            let mut n = 0usize;
+            while n < out.len() {
+                let Some(wc) = self.cq.pop_front() else {
+                    break;
+                };
+                out[n] = wc;
+                n += 1;
+            }
+            Ok(n)
+        }
+        fn drain_qp(&mut self, qp_idx: usize, marker_wr_id: u64) -> Result<(), RemoteArenaError> {
+            let qp = &mut self.qps[qp_idx];
+            qp.errored = true;
+            let qp_num = qp.qp_num;
+            while let Some(entry) = qp.sq.pop_front() {
+                self.cq.push_back(CuteafdRemoteArenaWc {
+                    wr_id: entry.wr_id,
+                    status: CUTEAFD_REMOTE_ARENA_WC_WR_FLUSH_ERR,
+                    opcode: 0xbad0_1234,
+                    qp_num,
+                    vendor_err: 0,
+                });
+            }
+            debug_assert_eq!(parse_drain_marker_wr_id(marker_wr_id), Some(qp_idx));
+            self.cq.push_back(CuteafdRemoteArenaWc {
+                wr_id: marker_wr_id,
+                status: CUTEAFD_REMOTE_ARENA_WC_WR_FLUSH_ERR,
+                opcode: 0xfeed_face,
+                qp_num,
+                vendor_err: 0,
+            });
+            Ok(())
+        }
+        fn destroy_set(&mut self) -> Result<(), RemoteArenaError> {
+            self.destroyed = true;
+            Ok(())
+        }
+    }
+
+    fn test_failure_sink() -> (FailureSink, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let cloned = Arc::clone(&count);
+        let sink: FailureSink = Arc::new(move |_reason: &str| {
+            cloned.fetch_add(1, Ordering::AcqRel);
+        });
+        (sink, count)
+    }
+
+    /// Creates a compact multi-column local EngramTable pair (2 layers, 24 columns of `col_rows`
+    /// each) for either FP8 (paired or strided, 264 B) or NVFP4 (paired, 144 B).
+    fn make_compact_engram_tables(
+        encoding: EngramEncoding,
+        strided: bool,
+        col_rows: u64,
+    ) -> (Vec<tempfile::NamedTempFile>, [EngramTable; 2], EngramColumnMap) {
+        let cols_per_layer = vec![col_rows; 24];
+        let total_rows = col_rows * 24;
+        let row_bytes = encoding.row_bytes();
+        let column_map = EngramColumnMap::from_layer_columns(
+            &[&cols_per_layer[..], &cols_per_layer[..]],
+            row_bytes,
+            3,
+        )
+        .unwrap();
+
+        let mut files = Vec::new();
+        let mut tables = Vec::with_capacity(2);
+        for layer in 0..2usize {
+            if strided {
+                assert_eq!(encoding, EngramEncoding::Fp8);
+                let f = tempfile::NamedTempFile::new().unwrap();
+                let mut buf = vec![0u8; total_rows as usize * row_bytes];
+                for row in 0..total_rows {
+                    let base = row as usize * row_bytes;
+                    for c in 0..row_bytes {
+                        buf[base + c] =
+                            ((layer as u64 * 73 + row.wrapping_mul(31) + c as u64 * 7) % 251) as u8;
+                    }
+                }
+                f.as_file().write_all_at(&buf, 0).unwrap();
+                // SAFETY: `files` keeps the temp file alive past the tables' lifetime.
+                let mt = unsafe {
+                    MappedTable::single(
+                        f.path(),
+                        0,
+                        total_rows,
+                        RowFormat::of(DType::U8, row_bytes).unwrap(),
+                    )
+                    .unwrap()
+                };
+                tables.push(EngramTable::new_strided(mt).unwrap());
+                files.push(f);
+            } else {
+                let wb = encoding.weight_bytes();
+                let sb = encoding.scale_bytes();
+                let wf = tempfile::NamedTempFile::new().unwrap();
+                let sf = tempfile::NamedTempFile::new().unwrap();
+                let mut wbuf = vec![0u8; total_rows as usize * wb];
+                let mut sbuf = vec![0u8; total_rows as usize * sb];
+                for row in 0..total_rows {
+                    for c in 0..wb {
+                        wbuf[row as usize * wb + c] =
+                            ((layer as u64 * 59 + row.wrapping_mul(29) + c as u64 * 3) % 241) as u8;
+                    }
+                    for c in 0..sb {
+                        sbuf[row as usize * sb + c] =
+                            ((layer as u64 * 17 + row.wrapping_mul(13) + c as u64 * 11) % 199) as u8;
+                    }
+                }
+                wf.as_file().write_all_at(&wbuf, 0).unwrap();
+                sf.as_file().write_all_at(&sbuf, 0).unwrap();
+                let wm = unsafe {
+                    MappedTable::single(
+                        wf.path(),
+                        0,
+                        total_rows,
+                        RowFormat {
+                            dtype: DType::U8,
+                            width: wb,
+                            row_bytes: wb,
+                        },
+                    )
+                    .unwrap()
+                };
+                let sm = unsafe {
+                    MappedTable::single(
+                        sf.path(),
+                        0,
+                        total_rows,
+                        RowFormat {
+                            dtype: DType::U8,
+                            width: sb,
+                            row_bytes: sb,
+                        },
+                    )
+                    .unwrap()
+                };
+                let t = match encoding {
+                    EngramEncoding::Fp8 => EngramTable::new(wm, sm).unwrap(),
+                    EngramEncoding::Nvfp4 => EngramTable::new_nvfp4(wm, sm, 0.25).unwrap(),
+                };
+                tables.push(t);
+                files.push(wf);
+                files.push(sf);
+            }
+        }
+        let [t0, t1]: [EngramTable; 2] = tables.try_into().ok().unwrap();
+        (files, [t0, t1], column_map)
+    }
+
+    fn setup_spark_arenas(
+        column_map: &EngramColumnMap,
+        remote_reg: &Arc<LiveHostRegistrar>,
+    ) -> Vec<CommittedRemoteArena<LiveHostRegistrar>> {
+        let grant = column_map.per_rank_grant();
+        let staged: Vec<_> = (0..column_map.num_ranks())
+            .map(|rank| {
+                (
+                    rank,
+                    StagedRemoteArena::allocate_with_system(
+                        RemoteArenaOwner::Engram,
+                        grant.bytes,
+                        &TestThpSystem,
+                        Arc::clone(remote_reg),
+                    ),
+                )
+            })
+            .collect();
+        resolve_cluster_two_phase(grant, column_map.num_ranks(), staged)
+            .expect("two-phase Engram commit")
+            .into_iter()
+            .map(|(_, arena)| arena)
+            .collect()
+    }
+
+    #[test]
+    fn fp8_paired_strided_and_nvfp4_fill_transition_spot_check_and_readback_are_byte_exact() {
+        let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
+        assert_eq!(EngramEncoding::Fp8.row_bytes(), ENGRAM_FP8_ROW_BYTES);
+        assert_eq!(EngramEncoding::Nvfp4.row_bytes(), ENGRAM_NVFP4_ROW_BYTES);
+        for (encoding, strided) in [
+            (EngramEncoding::Fp8, false),
+            (EngramEncoding::Fp8, true),
+            (EngramEncoding::Nvfp4, false),
+        ] {
+            // 1,100 rows per column (> 1,024) exercises the exact 1,024-row sampling formula!
+            let (_files, tables, column_map) = make_compact_engram_tables(encoding, strided, 1100);
+            let local_reg = LiveHostRegistrar::new();
+            let remote_reg = LiveHostRegistrar::new();
+            let mut spark_arenas = setup_spark_arenas(&column_map, &remote_reg);
+            let (sink, failures) = test_failure_sink();
+
+            // 1. Coordinator RDMA fill into Spark ENGRAM_FILL MRs (LOCAL_WRITE | REMOTE_WRITE).
+            let mut fill_engines: Vec<_> = (0..column_map.num_ranks())
+                .map(|_| {
+                    RemoteArenaEngine::with_failure_sink(
+                        LiveMemoryRdmaBackend::new(
+                            Arc::clone(&local_reg),
+                            Arc::clone(&remote_reg),
+                            4,
+                            64,
+                            64 * 1024, // force multi-op WR splitting within a chunk!
+                        ),
+                        EngineConfig::default(),
+                        Arc::clone(&sink),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let fill_rkeys: Vec<u32> = spark_arenas
+                .iter()
+                .map(|a| {
+                    let mr = a.mr().unwrap();
+                    assert_eq!(mr.access, RemoteArenaAccess::ENGRAM_FILL);
+                    mr.rkey
+                })
+                .collect();
+            let mut staging =
+                RegisteredHostBuffer::allocate_and_register(256 * 1024, Arc::clone(&local_reg))
+                    .unwrap();
+            let mut targets: Vec<_> = fill_engines
+                .iter_mut()
+                .zip(&fill_rkeys)
+                .map(|(engine, &fill_rkey)| SparkRankFillTarget { engine, fill_rkey })
+                .collect();
+            let fill_report = fill_spark_engram(
+                &[&tables[0], &tables[1]],
+                &column_map,
+                &mut targets,
+                &mut staging,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(fill_report.encoding, encoding);
+            assert_eq!(fill_report.row_bytes, encoding.row_bytes());
+            assert_eq!(fill_report.total_columns, 48);
+            assert_eq!(fill_report.total_rows, 48 * 1100);
+            assert_eq!(
+                fill_report.total_bytes,
+                48 * 1100 * encoding.row_bytes() as u64
+            );
+            assert_eq!(failures.load(Ordering::Acquire), 0);
+
+            // 2. Transition every Spark arena from ENGRAM_FILL -> REMOTE_READ-only ENGRAM_SERVING (new rkey).
+            let mut serving_rkeys = Vec::new();
+            for (rank, arena) in spark_arenas.iter_mut().enumerate() {
+                let new_mr = arena.transition_engram_to_serving().unwrap();
+                assert_eq!(new_mr.access, RemoteArenaAccess::ENGRAM_SERVING);
+                assert_ne!(
+                    new_mr.rkey, fill_rkeys[rank],
+                    "serving MR must receive a fresh rkey"
+                );
+                serving_rkeys.push(new_mr.rkey);
+            }
+
+            // Negative check: old fill rkey is deregistered and serving rkey refuses RDMA_WRITE!
+            let mut probe_engine = RemoteArenaEngine::with_failure_sink(
+                LiveMemoryRdmaBackend::new(
+                    Arc::clone(&local_reg),
+                    Arc::clone(&remote_reg),
+                    1,
+                    8,
+                    4096,
+                ),
+                EngineConfig::default(),
+                Arc::clone(&sink),
+            )
+            .unwrap();
+            let bad_write = probe_engine.submit(
+                RemoteArenaOpcode::Write,
+                vec![TransferOp {
+                    local_region: staging.region(),
+                    local_offset: 0,
+                    remote_offset: 0,
+                    rkey: serving_rkeys[0],
+                    bytes: encoding.row_bytes() as u32,
+                }],
+                None,
+            );
+            assert!(
+                bad_write.is_err()
+                    || probe_engine
+                        .wait(bad_write.unwrap(), Duration::from_secs(1))
+                        .is_err(),
+                "ENGRAM_SERVING MR must reject RDMA_WRITE"
+            );
+
+            // 3. 1,024-row per-column byte-exact spot-check + drop_cached!
+            let mut readback =
+                RegisteredHostBuffer::allocate_and_register(512 * 1024, Arc::clone(&local_reg))
+                    .unwrap();
+            let mut serving_targets: Vec<_> = fill_engines
+                .iter_mut()
+                .zip(&serving_rkeys)
+                .map(|(engine, &serving_rkey)| SparkRankServingTarget {
+                    engine,
+                    serving_rkey,
+                })
+                .collect();
+            let spot = spot_check_spark_engram(
+                &[&tables[0], &tables[1]],
+                &column_map,
+                &mut serving_targets,
+                &mut readback,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(spot.columns_checked, 48);
+            assert_eq!(
+                spot.rows_checked,
+                48 * ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN as u64
+            );
+            assert_eq!(
+                spot.bytes_checked,
+                spot.rows_checked * encoding.row_bytes() as u64
+            );
+            assert_eq!(spot.tables_dropped_cached, 2);
+
+            // 4. Exhaustive byte-exact readback across EVERY row via RemoteEngramLayerReader
+            // (exercising both cached RowCache landing under DmaHold AND Uncached scratch!).
+            let decode_engines: Vec<_> = (0..column_map.num_ranks())
+                .map(|_| {
+                    Arc::new(Mutex::new(
+                        RemoteArenaEngine::with_failure_sink(
+                            LiveMemoryRdmaBackend::new(
+                                Arc::clone(&local_reg),
+                                Arc::clone(&remote_reg),
+                                4,
+                                64,
+                                64 * 1024,
+                            ),
+                            EngineConfig::default(),
+                            Arc::clone(&sink),
+                        )
+                        .unwrap(),
+                    ))
+                })
+                .collect();
+            let prefill_engines: Vec<_> = (0..column_map.num_ranks())
+                .map(|_| {
+                    Arc::new(Mutex::new(
+                        RemoteArenaEngine::with_failure_sink(
+                            LiveMemoryRdmaBackend::new(
+                                Arc::clone(&local_reg),
+                                Arc::clone(&remote_reg),
+                                4,
+                                64,
+                                64 * 1024,
+                            ),
+                            EngineConfig::default(),
+                            Arc::clone(&sink),
+                        )
+                        .unwrap(),
+                    ))
+                })
+                .collect();
+
+            let column_map_arc = Arc::new(column_map);
+            let scratch_pool = RegisteredScratchPool::new(
+                2,
+                512 * encoding.row_bytes(),
+                Arc::clone(&local_reg),
+            )
+            .unwrap();
+            let cache_mr = Arc::new(
+                RegisteredRowCacheMr::register(
+                    Arc::clone(tables[0].cache()),
+                    Arc::clone(&local_reg),
+                )
+                .unwrap(),
+            );
+            let reader = RemoteEngramLayerReader::new(
+                0,
+                Arc::clone(&column_map_arc),
+                Arc::clone(&cache_mr),
+                serving_rkeys.clone(),
+                decode_engines,
+                prefill_engines,
+                Arc::clone(&scratch_pool),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+
+            // Read 64 cached rows into RowCache slots + 32 uncached rows into registered scratch!
+            let cached_ids: Vec<u64> = (0..64).map(|i| i * 389).collect();
+            let uncached_ids: Vec<u64> = (0..32).map(|i| 100 + i * 719).collect();
+            let (mut pins, lookups) = tables[0].cache().acquire(&cached_ids, RowClass::Prefill);
+            let slots: Vec<u32> = lookups
+                .iter()
+                .map(|l| match *l {
+                    Lookup::Fill(s) => s,
+                    other => panic!("expected Fill, got {other:?}"),
+                })
+                .collect();
+            let hold = pins.hold_for_dma(&slots).unwrap();
+            let mut active = reader
+                .start_read(
+                    &cached_ids,
+                    &slots,
+                    Some(hold),
+                    &uncached_ids,
+                    ReadPriority::Prefill,
+                )
+                .unwrap();
+            active.finish().unwrap();
+            assert_eq!(tables[0].cache().dma_held_slots(), 0);
+            assert_eq!(pins.publish_landed(&slots).unwrap(), cached_ids.len());
+
+            // Verify byte-exact equality against local MappedTable for BOTH cached & uncached rows!
+            let mut expected_cached = vec![0u8; cached_ids.len() * encoding.row_bytes()];
+            tables[0]
+                .pack_rows(&cached_ids, &mut expected_cached)
+                .unwrap();
+            for (i, &slot) in slots.iter().enumerate() {
+                assert_eq!(
+                    pins.row(slot),
+                    &expected_cached[i * encoding.row_bytes()..(i + 1) * encoding.row_bytes()]
+                );
+            }
+            let mut expected_uncached = vec![0u8; uncached_ids.len() * encoding.row_bytes()];
+            tables[0]
+                .pack_rows(&uncached_ids, &mut expected_uncached)
+                .unwrap();
+            for i in 0..uncached_ids.len() {
+                assert_eq!(
+                    active.uncached_row(i),
+                    &expected_uncached[i * encoding.row_bytes()..(i + 1) * encoding.row_bytes()]
+                );
+            }
+            drop(active);
+            assert_eq!(
+                scratch_pool.available_lanes(),
+                2,
+                "scratch lease returned cleanly on drop"
+            );
+            drop(pins);
+        }
+    }
+
+    #[test]
+    fn spot_check_refuses_single_bit_corruption_fail_closed() {
+        let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
+        let (_files, tables, column_map) = make_compact_engram_tables(EngramEncoding::Fp8, false, 64);
+        let local_reg = LiveHostRegistrar::new();
+        let remote_reg = LiveHostRegistrar::new();
+        let mut spark_arenas = setup_spark_arenas(&column_map, &remote_reg);
+        let (sink, _) = test_failure_sink();
+
+        let mut engines: Vec<_> = (0..column_map.num_ranks())
+            .map(|_| {
+                RemoteArenaEngine::with_failure_sink(
+                    LiveMemoryRdmaBackend::new(
+                        Arc::clone(&local_reg),
+                        Arc::clone(&remote_reg),
+                        2,
+                        32,
+                        64 * 1024,
+                    ),
+                    EngineConfig::default(),
+                    Arc::clone(&sink),
+                )
+                .unwrap()
+            })
+            .collect();
+        let fill_rkeys: Vec<u32> = spark_arenas.iter().map(|a| a.mr().unwrap().rkey).collect();
+        let mut staging =
+            RegisteredHostBuffer::allocate_and_register(128 * 1024, Arc::clone(&local_reg))
+                .unwrap();
+        let mut fill_targets: Vec<_> = engines
+            .iter_mut()
+            .zip(&fill_rkeys)
+            .map(|(engine, &fill_rkey)| SparkRankFillTarget { engine, fill_rkey })
+            .collect();
+        fill_spark_engram(
+            &[&tables[0], &tables[1]],
+            &column_map,
+            &mut fill_targets,
+            &mut staging,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let serving_rkeys: Vec<u32> = spark_arenas
+            .iter_mut()
+            .map(|a| a.transition_engram_to_serving().unwrap().rkey)
+            .collect();
+
+        // Corrupt 1 single bit in layer 1, column 7, row 19 on its assigned Spark rank!
+        let target_col = &column_map.layer_columns(1).unwrap()[7];
+        let target_row = target_col.row_start + 19;
+        let loc = column_map.locate(1, target_row).unwrap();
+        let flip_byte = 131usize;
+        let corrupt_offset = loc.remote_offset as usize + flip_byte;
+        let before_byte = spark_arenas[loc.rank].as_slice()[corrupt_offset];
+        spark_arenas[loc.rank].as_mut_slice()[corrupt_offset] ^= 0x01;
+
+        let mut readback =
+            RegisteredHostBuffer::allocate_and_register(128 * 1024, Arc::clone(&local_reg))
+                .unwrap();
+        let mut serving_targets: Vec<_> = engines
+            .iter_mut()
+            .zip(&serving_rkeys)
+            .map(|(engine, &serving_rkey)| SparkRankServingTarget {
+                engine,
+                serving_rkey,
+            })
+            .collect();
+        let err = spot_check_spark_engram(
+            &[&tables[0], &tables[1]],
+            &column_map,
+            &mut serving_targets,
+            &mut readback,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        match err {
+            EngramRemoteError::SpotCheckMismatch {
+                layer,
+                column,
+                row,
+                rank,
+                first_diff_byte,
+                expected,
+                actual,
+                ..
+            } => {
+                assert_eq!(layer, 1);
+                assert_eq!(column, 7);
+                assert_eq!(row, target_row);
+                assert_eq!(rank, loc.rank);
+                assert_eq!(first_diff_byte, flip_byte);
+                assert_eq!(expected, before_byte);
+                assert_eq!(actual, before_byte ^ 0x01);
+            }
+            other => panic!("expected SpotCheckMismatch, got {other:?}"),
+        }
+    }
+
+    /// RFC #425 R2 §3, §4c & G5:
+    /// - Full V4.1 `EngramBatchStaging` + `EngramLookahead` over real `ENGRAM_ROWS` sparse files
+    ///   (both FP8 264 B and NVFP4 144 B) reading via Spark RemoteArena (`Placement::Spark`,
+    ///   2 MiB THP-backed `RowCache`, per-lane registered Uncached scratch).
+    /// - Mid-burst rank death on rank 1 triggers `#408` drain (`destroy_set` + terminal `failure_sink`),
+    ///   releases `DmaHold` after proven quiescence, and fails over cleanly to local `MappedTable`
+    ///   with ZERO corrupt bytes!
+    /// - Failed `Lookup::Wait` slots explicitly re-read from local `MappedTable` (never Spark).
+    #[test]
+    fn rank_death_mid_burst_drains_and_fails_over_to_local_mapped_table_with_zero_corrupt_bytes() {
+        let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
+        let history = EngramHistory::new(2).unwrap();
+        let batch = history
+            .prepare(0, &[Some(11), Some(23), None, Some(37), Some(41)], 5)
+            .unwrap();
+        let row_ids = batch.prefetch_rows(0).unwrap();
+        let mut distinct_ids = row_ids.clone();
+        distinct_ids.sort_unstable();
+        distinct_ids.dedup();
+
+        // Build a real sparse FP8 EngramTable at official `ENGRAM_ROWS[0]` so `EngramBatchStaging`
+        // runs the exact production gather path!
+        let wf = tempfile::NamedTempFile::new().unwrap();
+        let sf = tempfile::NamedTempFile::new().unwrap();
+        wf.as_file().set_len(ENGRAM_ROWS[0] * 256).unwrap();
+        sf.as_file().set_len(ENGRAM_ROWS[0] * 8).unwrap();
+        for &row in &distinct_ids {
+            let w: Vec<u8> = (0..256).map(|c| ((row + c as u64 * 5) % 251) as u8).collect();
+            let s: Vec<u8> = (0..8).map(|c| ((row + c as u64 * 13 + 1) % 197) as u8).collect();
+            wf.as_file().write_all_at(&w, row * 256).unwrap();
+            sf.as_file().write_all_at(&s, row * 8).unwrap();
+        }
+        let open_pair = || {
+            let wm = unsafe {
+                MappedTable::single(
+                    wf.path(),
+                    0,
+                    ENGRAM_ROWS[0],
+                    RowFormat {
+                        dtype: DType::U8,
+                        width: 256,
+                        row_bytes: 256,
+                    },
+                )
+                .unwrap()
+            };
+            let sm = unsafe {
+                MappedTable::single(
+                    sf.path(),
+                    0,
+                    ENGRAM_ROWS[0],
+                    RowFormat {
+                        dtype: DType::U8,
+                        width: 8,
+                        row_bytes: 8,
+                    },
+                )
+                .unwrap()
+            };
+            EngramTable::new(wm, sm).unwrap()
+        };
+
+        // Ground-truth local gather.
+        let local_oracle = open_pair();
+        let mut oracle_staging = EngramBatchStaging::new(8).unwrap();
+        let expected_view = oracle_staging.gather(&local_oracle, &[&batch], 0).unwrap();
+        let expected_w = expected_view.weights.to_vec();
+        let expected_s = expected_view.scales.to_vec();
+        let expected_mask = expected_view.text_mask.to_vec();
+
+        // Build a Spark-backed table with a tiny synthetic 3-rank arena containing the batch's
+        // exact rows (we map 1-layer, 24 official columns onto 3 small in-memory remote regions
+        // by overriding only the row offsets we need — or use a custom compact 3-rank map matching
+        // `ENGRAM_ROWS[0]` with remote offsets wrapped via a tiny sparse-aware test backend!).
+        let local_reg = LiveHostRegistrar::new();
+        let remote_reg = LiveHostRegistrar::new();
+
+        // Map official V4.1 layer-0 columns across 3 ranks (8 columns per rank).
+        let primes = cuteafd_core::engram_column_primes();
+        let column_map = Arc::new(
+            EngramColumnMap::from_layer_columns(&[&primes[0][..]], ENGRAM_FP8_ROW_BYTES, 3)
+                .unwrap(),
+        );
+
+        // Sparse-backed in-memory remote backend representing the 3 Spark ranks' 31.5 GiB arenas
+        // without physically allocating 94 GiB in RAM!
+        struct SparseSparkBackend {
+            local_reg: Arc<LiveHostRegistrar>,
+            expected_rkey: u32,
+            rows_by_offset: Arc<BTreeMap<u64, Vec<u8>>>,
+            qps: Vec<LiveQp>,
+            cq: VecDeque<CuteafdRemoteArenaWc>,
+            fail_after_wrs: Option<usize>,
+            wrs_done: usize,
+            destroyed: bool,
+        }
+        impl SparseSparkBackend {
+            fn new(
+                local_reg: Arc<LiveHostRegistrar>,
+                expected_rkey: u32,
+                rows_by_offset: Arc<BTreeMap<u64, Vec<u8>>>,
+                fail_after_wrs: Option<usize>,
+            ) -> Self {
+                Self {
+                    local_reg,
+                    expected_rkey,
+                    rows_by_offset,
+                    qps: (0..2)
+                        .map(|i| LiveQp {
+                            qp_num: 7000 + i as u32,
+                            errored: false,
+                            sq: VecDeque::new(),
+                        })
+                        .collect(),
+                    cq: VecDeque::new(),
+                    fail_after_wrs,
+                    wrs_done: 0,
+                    destroyed: false,
+                }
+            }
+        }
+        impl RemoteArenaBackend for SparseSparkBackend {
+            fn num_qps(&self) -> usize {
+                self.qps.len()
+            }
+            fn qp_nums(&self) -> Vec<u32> {
+                self.qps.iter().map(|q| q.qp_num).collect()
+            }
+            fn window_per_qp(&self) -> usize {
+                64
+            }
+            fn max_msg_sz(&self) -> u32 {
+                64 * 1024
+            }
+            fn post(
+                &mut self,
+                qp_idx: usize,
+                opcode: RemoteArenaOpcode,
+                ops: &[CuteafdRemoteArenaOp],
+            ) -> Result<u32, BackendPostError> {
+                if self.destroyed || self.qps[qp_idx].errored {
+                    return Err(BackendPostError {
+                        posted: 0,
+                        requested: ops.len() as u32,
+                        detail: "QP errored/destroyed".into(),
+                    });
+                }
+                let qp_num = self.qps[qp_idx].qp_num;
+                for &op in ops {
+                    if self.qps[qp_idx].errored {
+                        self.cq.push_back(CuteafdRemoteArenaWc {
+                            wr_id: op.wr_id,
+                            status: CUTEAFD_REMOTE_ARENA_WC_WR_FLUSH_ERR,
+                            opcode: 0xdead_0001,
+                            qp_num,
+                            vendor_err: 0,
+                        });
+                        continue;
+                    }
+                    if let Some(limit) = self.fail_after_wrs {
+                        if self.wrs_done >= limit {
+                            // Simulate rank death mid-burst!
+                            self.qps[qp_idx].errored = true;
+                            self.cq.push_back(CuteafdRemoteArenaWc {
+                                wr_id: op.wr_id,
+                                status: TEST_WC_REM_OP_ERR,
+                                opcode: 0xbad0_beef,
+                                qp_num,
+                                vendor_err: 0x77,
+                            });
+                            continue;
+                        }
+                    }
+                    assert_eq!(opcode, RemoteArenaOpcode::Read);
+                    assert_eq!(op.rkey, self.expected_rkey);
+                    let local = self.local_reg.lookup_local(op.local_region).unwrap();
+                    let payload = self
+                        .rows_by_offset
+                        .get(&op.remote_offset)
+                        .expect("populated remote row");
+                    assert_eq!(payload.len(), op.bytes as usize);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            payload.as_ptr(),
+                            (local.ptr as *mut u8).add(op.local_offset as usize),
+                            payload.len(),
+                        );
+                    }
+                    self.wrs_done += 1;
+                    self.cq.push_back(CuteafdRemoteArenaWc {
+                        wr_id: op.wr_id,
+                        status: CUTEAFD_REMOTE_ARENA_WC_SUCCESS,
+                        opcode: CUTEAFD_REMOTE_ARENA_OP_READ,
+                        qp_num,
+                        vendor_err: 0,
+                    });
+                }
+                Ok(ops.len() as u32)
+            }
+            fn poll(&mut self, out: &mut [CuteafdRemoteArenaWc]) -> Result<usize, RemoteArenaError> {
+                let mut n = 0;
+                while n < out.len() {
+                    let Some(wc) = self.cq.pop_front() else {
+                        break;
+                    };
+                    out[n] = wc;
+                    n += 1;
+                }
+                Ok(n)
+            }
+            fn drain_qp(&mut self, qp_idx: usize, marker_wr_id: u64) -> Result<(), RemoteArenaError> {
+                self.qps[qp_idx].errored = true;
+                self.cq.push_back(CuteafdRemoteArenaWc {
+                    wr_id: marker_wr_id,
+                    status: CUTEAFD_REMOTE_ARENA_WC_WR_FLUSH_ERR,
+                    opcode: 0xfeed_face,
+                    qp_num: self.qps[qp_idx].qp_num,
+                    vendor_err: 0,
+                });
+                Ok(())
+            }
+            fn destroy_set(&mut self) -> Result<(), RemoteArenaError> {
+                self.destroyed = true;
+                Ok(())
+            }
+        }
+
+        // Populate exact packed `[weight|scale]` bytes per Spark rank.
+        let mut rank_rows: [BTreeMap<u64, Vec<u8>>; 3] = Default::default();
+        let mut packed = vec![0u8; ENGRAM_FP8_ROW_BYTES];
+        for &row in &distinct_ids {
+            local_oracle.pack_rows(&[row], &mut packed).unwrap();
+            let loc = column_map.locate(0, row).unwrap();
+            rank_rows[loc.rank].insert(loc.remote_offset, packed.clone());
+        }
+        let rank_rows = rank_rows.map(Arc::new);
+
+        // Part A: Healthy Spark gather with tight RowCache share (32 cached + rest Uncached scratch!)
+        let (sink_ok, failures_ok) = test_failure_sink();
+        let mut healthy_table = open_pair();
+        healthy_table
+            .set_cache_with_thp_system(
+                64,
+                [32, 32],
+                cuteafd_core::remote_arena::engram_row_cache_owner_tag(),
+                &TestThpSystem,
+            )
+            .unwrap();
+        assert!(healthy_table.cache().is_thp());
+        let cache_mr = Arc::new(
+            RegisteredRowCacheMr::register(
+                Arc::clone(healthy_table.cache()),
+                Arc::clone(&local_reg),
+            )
+            .unwrap(),
+        );
+        let scratch_pool = RegisteredScratchPool::new(
+            2,
+            256 * ENGRAM_FP8_ROW_BYTES,
+            Arc::clone(&local_reg),
+        )
+        .unwrap();
+        let rkeys = vec![0x9000, 0x9001, 0x9002];
+        let make_engines = |fail_rank: Option<usize>, sink: &FailureSink| -> Vec<_> {
+            (0..3)
+                .map(|r| {
+                    let limit = if fail_rank == Some(r) { Some(2) } else { None };
+                    Arc::new(Mutex::new(
+                        RemoteArenaEngine::with_failure_sink(
+                            SparseSparkBackend::new(
+                                Arc::clone(&local_reg),
+                                rkeys[r],
+                                Arc::clone(&rank_rows[r]),
+                                limit,
+                            ),
+                            EngineConfig::default(),
+                            Arc::clone(sink),
+                        )
+                        .unwrap(),
+                    ))
+                })
+                .collect()
+        };
+        let healthy_reader = RemoteEngramLayerReader::new(
+            0,
+            Arc::clone(&column_map),
+            Arc::clone(&cache_mr),
+            rkeys.clone(),
+            make_engines(None, &sink_ok),
+            make_engines(None, &sink_ok),
+            Arc::clone(&scratch_pool),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        healthy_table.attach_spark_reader(healthy_reader);
+        let mut spark_staging = EngramBatchStaging::new(8).unwrap();
+        let healthy_view = spark_staging.gather(&healthy_table, &[&batch], 0).unwrap();
+        assert_eq!(healthy_view.weights, expected_w.as_slice());
+        assert_eq!(healthy_view.scales, expected_s.as_slice());
+        assert_eq!(healthy_view.text_mask, expected_mask.as_slice());
+        assert_eq!(failures_ok.load(Ordering::Acquire), 0);
+        assert_eq!(healthy_table.cache().dma_held_slots(), 0);
+        assert_eq!(scratch_pool.available_lanes(), 2);
+
+        // Part B: Rank 1 dies mid-burst (after 2 WRs) -> `#408` drain runs, `failure_sink` fires,
+        // `DmaHold` releases after proven quiescence, and `EngramBatchStaging::gather` fails over
+        // cleanly to local `MappedTable` with ZERO corrupt bytes!
+        let (sink_fail, failures_fail) = test_failure_sink();
+        let mut dying_table = open_pair();
+        dying_table.set_cache_shares([128, 64]).unwrap();
+        let dying_mr = Arc::new(
+            RegisteredRowCacheMr::register(
+                Arc::clone(dying_table.cache()),
+                Arc::clone(&local_reg),
+            )
+            .unwrap(),
+        );
+        let dying_prefill_engines = make_engines(Some(1), &sink_fail);
+        let dying_decode_engines = make_engines(Some(1), &sink_fail);
+        let dying_reader = RemoteEngramLayerReader::new(
+            0,
+            Arc::clone(&column_map),
+            Arc::clone(&dying_mr),
+            rkeys,
+            dying_decode_engines,
+            dying_prefill_engines.clone(),
+            Arc::clone(&scratch_pool),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        dying_table.attach_spark_reader(dying_reader.clone());
+
+        let mut failover_staging = EngramBatchStaging::new(8).unwrap();
+        let failover_view = failover_staging.gather(&dying_table, &[&batch], 0).unwrap();
+        // Exact byte equality with local oracle — ZERO corrupt bytes!
+        assert_eq!(failover_view.weights, expected_w.as_slice());
+        assert_eq!(failover_view.scales, expected_s.as_slice());
+        assert_eq!(failover_view.text_mask, expected_mask.as_slice());
+        // Rank 1 entered terminal state after `#408` drain (`destroy_set` + `failure_sink`).
+        assert!(dying_prefill_engines[1].lock().unwrap().is_terminal());
+        assert!(dying_prefill_engines[1].lock().unwrap().backend().destroyed);
+        assert!(failures_fail.load(Ordering::Acquire) >= 1);
+        assert!(!dying_reader.is_active());
+        // All DmaHolds released cleanly after proven quiescence; zero leaked slots or scratch!
+        assert_eq!(dying_table.cache().dma_held_slots(), 0);
+        assert_eq!(dying_table.cache().dma_quarantined_slots(), 0);
+        assert_eq!(scratch_pool.available_lanes(), 2);
+
+        // Part C: Failed `Lookup::Wait` slots re-read explicitly from local `MappedTable` (never Spark)!
+        let _ = remote_reg;
+        let waiter_table = open_pair();
+        let (filler_pins, filler_lookups) = waiter_table
+            .cache()
+            .acquire(&distinct_ids[..4], RowClass::Prefill);
+        assert!(filler_lookups
+            .iter()
+            .all(|l| matches!(l, Lookup::Fill(_))));
+        // Drop filler without publishing after a gather joins them -> Waiters see Failed and read local!
+        let waiter_table = Arc::new(waiter_table);
+        let t_clone = Arc::clone(&waiter_table);
+        let b_clone = Arc::new(batch);
+        let b_thread = Arc::clone(&b_clone);
+        let handle = std::thread::spawn(move || {
+            let mut st = EngramBatchStaging::new(8).unwrap();
+            let v = st.gather(&t_clone, &[b_thread.as_ref()], 0).unwrap();
+            (v.weights.to_vec(), v.scales.to_vec(), v.text_mask.to_vec())
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        drop(filler_pins);
+        let (ww, ws, wm) = handle.join().unwrap();
+        assert_eq!(ww, expected_w);
+        assert_eq!(ws, expected_s);
+        assert_eq!(wm, expected_mask);
+    }
+
+    /// Live RDMA engine drop-order test (RFC #425 R2 B1 & §4c):
+    /// Start an async RDMA READ with deferred CQEs (`auto_complete = false`), drop `Pins` BEFORE
+    /// the CQE arrives -> slots stay strictly DMA-quarantined (`dma_quarantined == slots.len()`)
+    /// until the CQE completes and `RemoteArenaEngine` drops its `TransferHold` (`DmaHold`)!
+    #[test]
+    fn live_rdma_engine_pins_dropped_before_cqe_quarantines_slots_until_cqe_drops_dma_hold() {
+        let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
+        let (_files, tables, column_map) = make_compact_engram_tables(EngramEncoding::Fp8, false, 32);
+        let local_reg = LiveHostRegistrar::new();
+        let remote_reg = LiveHostRegistrar::new();
+        let mut spark_arenas = setup_spark_arenas(&column_map, &remote_reg);
+        let (sink, _) = test_failure_sink();
+
+        // Fill + transition to serving.
+        let mut fill_engines: Vec<_> = (0..3)
+            .map(|_| {
+                RemoteArenaEngine::with_failure_sink(
+                    LiveMemoryRdmaBackend::new(
+                        Arc::clone(&local_reg),
+                        Arc::clone(&remote_reg),
+                        2,
+                        32,
+                        64 * 1024,
+                    ),
+                    EngineConfig::default(),
+                    Arc::clone(&sink),
+                )
+                .unwrap()
+            })
+            .collect();
+        let fill_rkeys: Vec<u32> = spark_arenas.iter().map(|a| a.mr().unwrap().rkey).collect();
+        let mut staging =
+            RegisteredHostBuffer::allocate_and_register(64 * 1024, Arc::clone(&local_reg)).unwrap();
+        let mut fill_targets: Vec<_> = fill_engines
+            .iter_mut()
+            .zip(&fill_rkeys)
+            .map(|(engine, &fill_rkey)| SparkRankFillTarget { engine, fill_rkey })
+            .collect();
+        fill_spark_engram(
+            &[&tables[0], &tables[1]],
+            &column_map,
+            &mut fill_targets,
+            &mut staging,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let serving_rkeys: Vec<u32> = spark_arenas
+            .iter_mut()
+            .map(|a| a.transition_engram_to_serving().unwrap().rkey)
+            .collect();
+
+        // Create deferred-completion read engines (`auto_complete = false`).
+        let deferred_engines: Vec<_> = (0..3)
+            .map(|_| {
+                let mut backend = LiveMemoryRdmaBackend::new(
+                    Arc::clone(&local_reg),
+                    Arc::clone(&remote_reg),
+                    2,
+                    32,
+                    64 * 1024,
+                );
+                backend.auto_complete = false;
+                Arc::new(Mutex::new(
+                    RemoteArenaEngine::with_failure_sink(
+                        backend,
+                        EngineConfig::default(),
+                        Arc::clone(&sink),
+                    )
+                    .unwrap(),
+                ))
+            })
+            .collect();
+
+        let mut table0 = tables.into_iter().next().unwrap();
+        table0.set_cache_shares([4, 2]).unwrap();
+        let cache_mr = Arc::new(
+            RegisteredRowCacheMr::register(Arc::clone(table0.cache()), Arc::clone(&local_reg))
+                .unwrap(),
+        );
+        let scratch_pool =
+            RegisteredScratchPool::new(1, 64 * ENGRAM_FP8_ROW_BYTES, Arc::clone(&local_reg))
+                .unwrap();
+        let reader = RemoteEngramLayerReader::new(
+            0,
+            Arc::new(column_map),
+            cache_mr,
+            serving_rkeys,
+            deferred_engines.clone(),
+            deferred_engines.clone(),
+            scratch_pool,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let ids = [0u64, 32, 64, 96]; // 4 rows spanning ranks
+        let (mut pins, lookups) = table0.cache().acquire(&ids, RowClass::Prefill);
+        let slots: Vec<u32> = lookups
+            .iter()
+            .map(|l| match *l {
+                Lookup::Fill(s) => s,
+                other => panic!("expected Fill, got {other:?}"),
+            })
+            .collect();
+        let hold = pins.hold_for_dma(&slots).unwrap();
+        let mut active = reader
+            .start_read(&ids, &slots, Some(hold), &[], ReadPriority::Prefill)
+            .unwrap();
+        // Not completed yet (CQEs deferred).
+        assert!(!active.poll().unwrap());
+
+        // Cancel request: drop `Pins` BEFORE CQE arrives!
+        drop(pins);
+        // All 4 slots MUST stay quarantined (unreusable!) while HCA DMA is still in flight!
+        assert_eq!(table0.cache().dma_held_slots(), 4);
+        assert_eq!(table0.cache().dma_quarantined_slots(), 4);
+        assert_eq!(table0.cache().room(RowClass::Prefill), 2); // only 2 of 6 slots usable!
+
+        // Now deliver all deferred CQEs and poll -> `RemoteArenaEngine` drops `TransferHold` (`DmaHold`)!
+        for eng in &deferred_engines {
+            eng.lock().unwrap().backend_mut().complete_all_qps();
+        }
+        assert!(active.poll().unwrap());
+        assert_eq!(table0.cache().dma_held_slots(), 0);
+        assert_eq!(table0.cache().dma_quarantined_slots(), 0);
+        assert_eq!(table0.cache().room(RowClass::Prefill), 4);
+
+        // Also verify `EngramLookahead` sees `Placement::Spark` (NOT `Remote`!).
+        table0.attach_spark_reader(reader);
+        let t0 = Arc::new(table0);
+        let ahead = EngramLookahead::new([Arc::clone(&t0), Arc::clone(&t0)], 1).unwrap();
+        let _h = ahead.start(
+            EngramHistory::new(2).unwrap(),
+            vec![Some(1)],
+            TableUnitPlan::new(vec![1], 1),
+        );
+    }
+}

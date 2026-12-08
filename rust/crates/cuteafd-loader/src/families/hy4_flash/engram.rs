@@ -842,9 +842,9 @@ mod tests {
 
     impl LookaheadTable for GatedTable {
         fn cache(&self) -> &Arc<RowCache> { self.table.cache() }
-        fn start_read(&self, rows: &[u64], priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
+        fn start_read(&self, rows: &[u64], slots: &[u32], pins: &mut crate::formats::mapped_table::row_cache::Pins, priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
             self.log.started.lock().unwrap().push((self.index, priority, rows.to_vec()));
-            Ok(Box::new(GatedLanding { inner: self.table.start_read(rows, priority)?, index: self.index, log: Arc::clone(&self.log) }))
+            Ok(Box::new(GatedLanding { inner: self.table.start_read(rows, slots, pins, priority)?, index: self.index, log: Arc::clone(&self.log) }))
         }
         fn stats(&self) -> &TableStats { LookaheadTable::stats(self.table.as_ref()) }
         fn rows_per_token(&self) -> usize { LookaheadTable::rows_per_token(self.table.as_ref()) }

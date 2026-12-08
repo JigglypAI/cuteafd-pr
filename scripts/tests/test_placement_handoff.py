@@ -109,6 +109,7 @@ thermal_args=(-e CUTEAFD_THERMAL=on)
 v41_fp8_head_args=()
 v41_l2_prefetch=
 v41_engram_warm=off
+v41_engram_placement=auto
 v41_decode_lanes=
 resolved_decode_lanes=2
 v41_decode_rows=

@@ -713,6 +713,189 @@ pub struct HostFacts {
     pub estimates: Vec<Opaque>,
     pub prefix_bytes: u64,
     pub mapped: crate::formats::mapped_preload::MappedPlacement,
+    pub engram_placement: cuteafd_core::remote_arena::EngramPlacementMode,
+    pub spark_engram_active: bool,
+}
+
+/// Pure planner outcome for Spark-resident `remote-arena/engram` grant (RFC #425 R2 §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SparkEngramGrantOutcome {
+    Granted {
+        grant: cuteafd_core::remote_arena::RemoteArenaGrant,
+        per_rank_accounting: cuteafd_core::remote_arena::RemoteArenaAccounting,
+        per_rank_remaining_bytes: Vec<u64>,
+    },
+    Insufficient {
+        rank: usize,
+        required_bytes: u64,
+        leftover_bytes: u64,
+    },
+}
+
+/// Pure all-or-nothing Spark RemoteArena planner grant for V4.1 Engram (`remote-arena/engram`,
+/// `MemoryKind::Tables` + `remote-arena/registration`, `MemoryKind::Transport`, `other_bytes == 0`,
+/// RFC #425 R2 §2).
+///
+/// `per_rank_leftover_bytes[r]` is `capacity_r - serve_peak_r - reserve_r` after expert homes are
+/// fixed and the Spark serve peak is known.
+pub fn plan_spark_engram_arena(
+    per_rank_leftover_bytes: &[u64],
+    column_map: &cuteafd_core::remote_arena::EngramColumnMap,
+    base_page_bytes: u64,
+) -> anyhow::Result<SparkEngramGrantOutcome> {
+    anyhow::ensure!(
+        !per_rank_leftover_bytes.is_empty() && per_rank_leftover_bytes.len() == column_map.num_ranks(),
+        "Spark Engram grant rank count {} differs from column map ranks {}",
+        per_rank_leftover_bytes.len(),
+        column_map.num_ranks()
+    );
+    let grant = column_map.per_rank_grant();
+    let per_rank_accounting = column_map.per_rank_accounting(base_page_bytes)?;
+    debug_assert_eq!(per_rank_accounting.other_bytes(), 0);
+    let required_bytes = per_rank_accounting.total_bytes();
+    let mut per_rank_remaining_bytes = Vec::with_capacity(per_rank_leftover_bytes.len());
+    for (rank, &leftover_bytes) in per_rank_leftover_bytes.iter().enumerate() {
+        if leftover_bytes < required_bytes {
+            return Ok(SparkEngramGrantOutcome::Insufficient {
+                rank,
+                required_bytes,
+                leftover_bytes,
+            });
+        }
+        per_rank_remaining_bytes.push(leftover_bytes - required_bytes);
+    }
+    Ok(SparkEngramGrantOutcome::Granted {
+        grant,
+        per_rank_accounting,
+        per_rank_remaining_bytes,
+    })
+}
+
+/// Resolves `ENGRAM_PLACEMENT=auto|local|spark` according to RFC #425 R2 §§ 2 & 5:
+/// - `local` always stays local.
+/// - `spark` refuses `ENGRAM_WARM=on`, requires `spark_ranks > 0`, and requires every Spark rank to
+///   commit (`RemoteArenaDecision::Commit`), failing closed otherwise.
+/// - `auto` resolves to `local` whenever `HostFacts::mapped_placement` preloads all Engram bytes
+///   (preserving existing V4.1 behavior unchanged!), and resolves to `spark` ONLY when Engram bytes
+///   remain un-preloaded locally AND every Spark rank commits; otherwise `local` with one clear
+///   reason string.
+pub fn resolve_engram_placement(
+    requested: cuteafd_core::remote_arena::EngramPlacementMode,
+    engram_warm: bool,
+    mapped: &crate::formats::mapped_preload::MappedPlacement,
+    spark_ranks: usize,
+    spark_commit: Option<&cuteafd_core::remote_arena::RemoteArenaDecision>,
+    unavailable_reason: Option<&str>,
+) -> anyhow::Result<cuteafd_core::remote_arena::EngramPlacementDecision> {
+    use cuteafd_core::remote_arena::{
+        EngramPlacementDecision, EngramPlacementMode, RemoteArenaDecision, ResolvedEngramPlacement,
+    };
+    let decision = match requested {
+        EngramPlacementMode::Local => EngramPlacementDecision {
+            requested,
+            resolved: ResolvedEngramPlacement::Local,
+            reason: "explicit ENGRAM_PLACEMENT=local".into(),
+        },
+        EngramPlacementMode::Spark => {
+            anyhow::ensure!(
+                !engram_warm,
+                "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
+            );
+            anyhow::ensure!(
+                spark_ranks > 0,
+                "ENGRAM_PLACEMENT=spark requires at least one Spark rank"
+            );
+            match spark_commit {
+                Some(RemoteArenaDecision::Commit) => EngramPlacementDecision {
+                    requested,
+                    resolved: ResolvedEngramPlacement::Spark,
+                    reason: format!(
+                        "explicit ENGRAM_PLACEMENT=spark committed across all {spark_ranks} Spark ranks"
+                    ),
+                },
+                Some(RemoteArenaDecision::Abort {
+                    failed_ranks,
+                    missing_ranks,
+                    duplicate_ranks,
+                    mismatched_ranks,
+                }) => {
+                    anyhow::bail!(
+                        "ENGRAM_PLACEMENT=spark refused: two-phase Spark arena admission aborted (failed={}, missing={:?}, duplicate={:?}, mismatched={:?})",
+                        failed_ranks.len(),
+                        missing_ranks,
+                        duplicate_ranks,
+                        mismatched_ranks
+                    );
+                }
+                None => {
+                    anyhow::bail!(
+                        "ENGRAM_PLACEMENT=spark refused: {}",
+                        unavailable_reason.unwrap_or("Spark RemoteArena Engram grant unavailable")
+                    );
+                }
+            }
+        }
+        EngramPlacementMode::Auto => {
+            if mapped.tables_preloaded() {
+                EngramPlacementDecision {
+                    requested,
+                    resolved: ResolvedEngramPlacement::Local,
+                    reason: "all Engram table bytes preloaded in coordinator host RAM".into(),
+                }
+            } else if engram_warm {
+                EngramPlacementDecision {
+                    requested,
+                    resolved: ResolvedEngramPlacement::Local,
+                    reason: "ENGRAM_WARM=on requests local page-cache warming".into(),
+                }
+            } else if spark_ranks == 0 {
+                EngramPlacementDecision {
+                    requested,
+                    resolved: ResolvedEngramPlacement::Local,
+                    reason: "no Spark ranks available".into(),
+                }
+            } else {
+                match spark_commit {
+                    Some(RemoteArenaDecision::Commit) => EngramPlacementDecision {
+                        requested,
+                        resolved: ResolvedEngramPlacement::Spark,
+                        reason: format!(
+                            "local preload left Engram bytes un-preloaded and all {spark_ranks} Spark ranks committed"
+                        ),
+                    },
+                    Some(RemoteArenaDecision::Abort {
+                        failed_ranks,
+                        missing_ranks,
+                        ..
+                    }) => EngramPlacementDecision {
+                        requested,
+                        resolved: ResolvedEngramPlacement::Local,
+                        reason: format!(
+                            "Spark RemoteArena Engram two-phase admission aborted (failed={}, missing={:?}); staying local",
+                            failed_ranks.len(),
+                            missing_ranks
+                        ),
+                    },
+                    None => EngramPlacementDecision {
+                        requested,
+                        resolved: ResolvedEngramPlacement::Local,
+                        reason: unavailable_reason
+                            .unwrap_or("Spark RemoteArena Engram grant not committed; staying local")
+                            .into(),
+                    },
+                }
+            }
+        }
+    };
+    tracing::info!(
+        requested = %decision.requested,
+        resolved = %decision.resolved,
+        reason = %decision.reason,
+        spark_ranks,
+        tables_preloaded = mapped.tables_preloaded(),
+        "V4.1 Engram placement resolved"
+    );
+    Ok(decision)
 }
 
 impl HostFacts {
@@ -741,9 +924,53 @@ impl HostFacts {
         prefill: PrefillShape, decode_lanes: u8, gpus: usize, sparks: usize, context: u64, concurrency: u64,
         draft: bool, prefix: Option<u64>, prefix_enabled: bool, chunk: u64,
         host: (u64, u64), preload_cap: u64, preload_budget: Option<u64>) -> anyhow::Result<Self> {
+        Self::prepare_with_engram_placement(
+            config,
+            headers,
+            prefill,
+            decode_lanes,
+            gpus,
+            sparks,
+            context,
+            concurrency,
+            draft,
+            prefix,
+            prefix_enabled,
+            chunk,
+            host,
+            preload_cap,
+            preload_budget,
+            cuteafd_core::remote_arena::EngramPlacementMode::Auto,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_engram_placement(config: &serde_json::Value, headers: &[&crate::SafetensorsTensorMetadata],
+        prefill: PrefillShape, decode_lanes: u8, gpus: usize, sparks: usize, context: u64, concurrency: u64,
+        draft: bool, prefix: Option<u64>, prefix_enabled: bool, chunk: u64,
+        host: (u64, u64), preload_cap: u64, preload_budget: Option<u64>,
+        engram_placement: cuteafd_core::remote_arena::EngramPlacementMode,
+        spark_engram_committed: bool) -> anyhow::Result<Self> {
         use anyhow::{Context, ensure};
+        use cuteafd_core::remote_arena::EngramPlacementMode;
         let shape = crate::EngramStagingShape::new(prefill.rows as usize, prefill.waves as usize, decode_lanes)?;
-        let mapped = Self::mapped_placement(headers, shape, preload_budget.unwrap_or_else(|| host.1.saturating_sub(host.0 / 10)), preload_cap)?;
+        let suppress_preload = engram_placement == EngramPlacementMode::Spark;
+        let effective_preload_cap = if suppress_preload { 0 } else { preload_cap };
+        let mut mapped = Self::mapped_placement(
+            headers,
+            shape,
+            preload_budget.unwrap_or_else(|| host.1.saturating_sub(host.0 / 10)),
+            effective_preload_cap,
+        )?;
+        if suppress_preload {
+            mapped.reason = "suppressed by ENGRAM_PLACEMENT=spark".into();
+        }
+        let spark_engram_active = engram_placement == EngramPlacementMode::Spark
+            || (engram_placement == EngramPlacementMode::Auto
+                && !mapped.tables_preloaded()
+                && sparks > 0
+                && spark_engram_committed);
         let row_bytes = headers.iter().find(|h| h.name.contains(".engram.embed."))
             .map(|h| if h.name.contains("strided_") { h.shape[1] } else {
                 headers.iter().filter(|other| other.name.split_once(".engram.embed.").map(|v| v.0)
@@ -767,7 +994,31 @@ impl HostFacts {
         add("v41/engram-decode", shape.decode_host_resident_bytes() as u64, true, Category::Staging);
         add("v41/engram-prefill-worker", shape.host_workspace_bytes() as u64, false, Category::Workspace);
         add("v41/engram-decode-worker", shape.decode_host_workspace_bytes() as u64, false, Category::Workspace);
-        add("v41/engram-row-cache", shape.cache_bytes(row_bytes) as u64, false, Category::Workspace);
+        if spark_engram_active {
+            // RFC #425 R2 §2 & I6: Spark Remote Engram charges pinned THP RowCache (data + metadata)
+            // plus per-lane registered Uncached scratch (17.4 MB FP8 per layer).
+            let [prefill_share, decode_share] = shape.cache_shares();
+            let cache_bytes = shape.spark_cache_bytes(row_bytes, prefill_share + decode_share)?;
+            add(
+                cuteafd_core::remote_arena::OWNER_V41_ENGRAM_ROW_CACHE,
+                cache_bytes as u64,
+                true,
+                Category::Workspace,
+            );
+            add(
+                cuteafd_core::remote_arena::OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
+                shape.total_uncached_scratch_bytes(row_bytes) as u64,
+                true,
+                Category::Staging,
+            );
+        } else {
+            add(
+                cuteafd_core::remote_arena::OWNER_V41_ENGRAM_ROW_CACHE,
+                shape.cache_bytes(row_bytes) as u64,
+                false,
+                Category::Workspace,
+            );
+        }
         add("mapped-tables/preloaded (coordinator local)", mapped.preloaded_bytes, false, Category::Tables);
         add("workspace/table-read-reactor", crate::formats::mapped_table::table_reactor_workspace_bytes(mapped.mapped) as u64,
             false, Category::Workspace);
@@ -798,7 +1049,15 @@ impl HostFacts {
         }
         estimate("workspace/router", (prefill.rows + 64) * (5120 * 2 + 8 * 8), false);
         estimate("staging/tables-and-sync", (prefill.rows + 64) * 5120 * 8 + (2 << 20), true);
-        Ok(Self { engram_shape: shape, owners, estimates, prefix_bytes, mapped })
+        Ok(Self {
+            engram_shape: shape,
+            owners,
+            estimates,
+            prefix_bytes,
+            mapped,
+            engram_placement,
+            spark_engram_active,
+        })
     }
 }
 
@@ -2087,5 +2346,416 @@ mod measured_adoption_tests {
         // A pool with room to spare keeps every page.
         let (mut slack, owners, _) = plan(12, 24 * (1 << 20));
         assert_eq!(refit_pool(&mut slack, &owners, 0).unwrap().pages, 12);
+    }
+
+    #[test]
+    fn engram_placement_resolution_honors_auto_local_spark_and_preload_rules() {
+        use crate::formats::mapped_preload::MappedPlacement;
+        use cuteafd_core::remote_arena::{
+            EngramPlacementMode, RemoteArenaDecision, RemoteArenaRefusal, ResolvedEngramPlacement,
+        };
+
+        let full_preload = MappedPlacement::resolve(4, 2, 6 << 30, 200 << 30, 200 << 30)
+            .admit_tables(189 << 30);
+        assert!(full_preload.tables_preloaded());
+
+        let unpreloaded = MappedPlacement::resolve(4, 2, 6 << 30, 0, 100 << 30)
+            .admit_tables(189 << 30);
+        assert!(!unpreloaded.tables_preloaded());
+
+        // Constraint #5: ENGRAM_PLACEMENT=auto MUST stay local whenever mapped_placement preloads
+        // all Engram bytes, even if every Spark rank commits!
+        let auto_preloaded = resolve_engram_placement(
+            EngramPlacementMode::Auto,
+            false,
+            &full_preload,
+            6,
+            Some(&RemoteArenaDecision::Commit),
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_preloaded.resolved, ResolvedEngramPlacement::Local);
+        assert!(auto_preloaded.reason.contains("preloaded"));
+
+        // auto resolves to spark ONLY when un-preloaded AND every Spark commits.
+        let auto_spark = resolve_engram_placement(
+            EngramPlacementMode::Auto,
+            false,
+            &unpreloaded,
+            6,
+            Some(&RemoteArenaDecision::Commit),
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_spark.resolved, ResolvedEngramPlacement::Spark);
+
+        // auto falls back to local with reason on two-phase abort.
+        let abort = RemoteArenaDecision::Abort {
+            failed_ranks: vec![(
+                5,
+                RemoteArenaRefusal::ThpUnavailable {
+                    detail: "never".into(),
+                },
+            )],
+            missing_ranks: vec![],
+            duplicate_ranks: vec![],
+            mismatched_ranks: vec![],
+        };
+        let auto_abort = resolve_engram_placement(
+            EngramPlacementMode::Auto,
+            false,
+            &unpreloaded,
+            6,
+            Some(&abort),
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_abort.resolved, ResolvedEngramPlacement::Local);
+        assert!(auto_abort.reason.contains("aborted"));
+
+        // auto with ENGRAM_WARM=on stays local.
+        let auto_warm = resolve_engram_placement(
+            EngramPlacementMode::Auto,
+            true,
+            &unpreloaded,
+            6,
+            Some(&RemoteArenaDecision::Commit),
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_warm.resolved, ResolvedEngramPlacement::Local);
+
+        // Explicit local always stays local.
+        let explicit_local = resolve_engram_placement(
+            EngramPlacementMode::Local,
+            false,
+            &unpreloaded,
+            6,
+            Some(&RemoteArenaDecision::Commit),
+            None,
+        )
+        .unwrap();
+        assert_eq!(explicit_local.resolved, ResolvedEngramPlacement::Local);
+
+        // Explicit spark refuses ENGRAM_WARM=on fail-closed.
+        let warm_err = resolve_engram_placement(
+            EngramPlacementMode::Spark,
+            true,
+            &unpreloaded,
+            6,
+            Some(&RemoteArenaDecision::Commit),
+            None,
+        )
+        .unwrap_err();
+        assert!(warm_err.to_string().contains("ENGRAM_WARM=on"));
+
+        // Explicit spark refuses 0 Spark ranks fail-closed.
+        assert!(resolve_engram_placement(
+            EngramPlacementMode::Spark,
+            false,
+            &unpreloaded,
+            0,
+            None,
+            None,
+        )
+        .is_err());
+
+        // Explicit spark refuses two-phase abort fail-closed.
+        assert!(resolve_engram_placement(
+            EngramPlacementMode::Spark,
+            false,
+            &unpreloaded,
+            6,
+            Some(&abort),
+            None,
+        )
+        .is_err());
+
+        // Explicit spark succeeds when all ranks commit.
+        let explicit_spark = resolve_engram_placement(
+            EngramPlacementMode::Spark,
+            false,
+            &unpreloaded,
+            6,
+            Some(&RemoteArenaDecision::Commit),
+            None,
+        )
+        .unwrap();
+        assert_eq!(explicit_spark.resolved, ResolvedEngramPlacement::Spark);
+    }
+
+    #[test]
+    fn spark_engram_host_and_spark_named_owners_have_zero_other_bytes() {
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, EngramPlacementMode, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
+            OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION, OWNER_V41_ENGRAM_ROW_CACHE,
+            OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
+        };
+
+        // Verify Spark grant planning and zero other_bytes for both FP8 and NVFP4.
+        for row_bytes in [ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES] {
+            let map = EngramColumnMap::for_v41(row_bytes, 6).unwrap();
+            let acc = map.per_rank_accounting(4096).unwrap();
+            assert_eq!(acc.other_bytes(), 0);
+            let names: Vec<&str> = acc.named_entries().into_iter().map(|(n, _, _)| n).collect();
+            assert_eq!(names, vec![OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_REGISTRATION]);
+
+            // All 6 ranks have 40 GiB leftover -> granted all-or-nothing.
+            let leftovers = [40u64 << 30; 6];
+            match plan_spark_engram_arena(&leftovers, &map, 4096).unwrap() {
+                SparkEngramGrantOutcome::Granted {
+                    grant,
+                    per_rank_accounting,
+                    per_rank_remaining_bytes,
+                } => {
+                    assert_eq!(grant.bytes, map.per_rank_arena_bytes());
+                    assert_eq!(per_rank_accounting.other_bytes(), 0);
+                    assert_eq!(per_rank_remaining_bytes.len(), 6);
+                    for &rem in &per_rank_remaining_bytes {
+                        assert_eq!(rem + per_rank_accounting.total_bytes(), 40u64 << 30);
+                    }
+                }
+                other => panic!("expected Granted, got {other:?}"),
+            }
+
+            // One rank 1 byte short -> all-or-nothing Insufficient.
+            let mut short = [40u64 << 30; 6];
+            short[4] = acc.total_bytes() - 1;
+            match plan_spark_engram_arena(&short, &map, 4096).unwrap() {
+                SparkEngramGrantOutcome::Insufficient { rank, .. } => assert_eq!(rank, 4),
+                other => panic!("expected Insufficient on rank 4, got {other:?}"),
+            }
+        }
+
+        // Verify HostFacts under ENGRAM_PLACEMENT=spark suppresses preload and charges pinned
+        // `v41/engram-row-cache` (data + metadata) and `v41/engram-uncached-scratch` (17.4 MB/layer/lane FP8).
+        let ratios: Vec<u64> = (0..40)
+            .map(|l| if l < 2 { 0 } else if l < 20 { 2 } else { 1 })
+            .collect();
+        let config = serde_json::json!({
+            "model_type": "deepseek_v41",
+            "vocab_size": 129280,
+            "num_hidden_layers": 40,
+            "hidden_size": 5120,
+            "num_attention_heads": 64,
+            "head_dim": 512,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "sliding_window": 128,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "compress_ratios": ratios,
+            "index_head_dim": 128,
+            "index_n_heads": 32,
+            "v_head_dim": 128,
+            "qk_nope_head_dim": 128,
+        });
+        let headers_owned = vec![
+            crate::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.weight".into(),
+                dtype: cuteafd_core::DType::F8E4M3,
+                shape: vec![cuteafd_core::ENGRAM_ROWS[0] as usize, 256],
+                byte_offset: 0,
+                byte_length: cuteafd_core::ENGRAM_ROWS[0] * 256,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.1.engram.embed.scale".into(),
+                dtype: cuteafd_core::DType::F8E8M0,
+                shape: vec![cuteafd_core::ENGRAM_ROWS[0] as usize, 8],
+                byte_offset: 0,
+                byte_length: cuteafd_core::ENGRAM_ROWS[0] * 8,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.weight".into(),
+                dtype: cuteafd_core::DType::F8E4M3,
+                shape: vec![cuteafd_core::ENGRAM_ROWS[1] as usize, 256],
+                byte_offset: 0,
+                byte_length: cuteafd_core::ENGRAM_ROWS[1] * 256,
+            },
+            crate::SafetensorsTensorMetadata {
+                name: "layers.14.engram.embed.scale".into(),
+                dtype: cuteafd_core::DType::F8E8M0,
+                shape: vec![cuteafd_core::ENGRAM_ROWS[1] as usize, 8],
+                byte_offset: 0,
+                byte_length: cuteafd_core::ENGRAM_ROWS[1] * 8,
+            },
+        ];
+        let header_refs: Vec<&crate::SafetensorsTensorMetadata> = headers_owned.iter().collect();
+        let prefill = PrefillShape { rows: 2752, waves: 3 };
+        let host_facts = HostFacts::prepare_with_engram_placement(
+            &config,
+            &header_refs,
+            prefill,
+            1,
+            1,
+            6,
+            262144,
+            16,
+            false,
+            None,
+            false,
+            256 << 20,
+            (512u64 << 30, 480u64 << 30),
+            256u64 << 30, // plenty of preload cap, yet ENGRAM_PLACEMENT=spark MUST suppress it!
+            None,
+            EngramPlacementMode::Spark,
+            true,
+        )
+        .unwrap();
+        assert_eq!(host_facts.mapped.preloaded_bytes, 0, "spark must suppress local preload");
+        assert!(host_facts.spark_engram_active);
+        let row_cache = host_facts
+            .owners
+            .iter()
+            .find(|o| o.group == OWNER_V41_ENGRAM_ROW_CACHE)
+            .expect("v41/engram-row-cache owner");
+        assert_eq!(row_cache.location, Location::PINNED);
+        let shares = host_facts.engram_shape.cache_shares();
+        assert_eq!(
+            row_cache.bytes,
+            host_facts
+                .engram_shape
+                .spark_cache_bytes(264, shares[0] + shares[1])
+                .unwrap() as u64
+        );
+        let scratch = host_facts
+            .owners
+            .iter()
+            .find(|o| o.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH)
+            .expect("v41/engram-uncached-scratch owner");
+        assert_eq!(scratch.location, Location::PINNED);
+        assert_eq!(
+            host_facts.engram_shape.uncached_scratch_per_layer_lane(264),
+            2752 * 24 * 264 // 17,436,672 B (~17.4 MB FP8 per layer per lane)
+        );
+        assert_eq!(
+            scratch.bytes,
+            host_facts.engram_shape.total_uncached_scratch_bytes(264) as u64
+        );
+    }
+
+    /// RFC #425 R2 §6 G3 & N4: deterministic CPU-only n-gram replay verifying `RowCache`
+    /// capacity curve accounting (TOTAL OVER BOTH LAYERS, row data + index/slot metadata)
+    /// across both FP8 (264 B) and NVFP4 (144 B).
+    #[test]
+    fn row_cache_capacity_curve_ngram_replay_accounts_both_layers_and_improves_monotonically() {
+        use crate::formats::mapped_table::row_cache::{Lookup, RowCache, RowClass};
+        use crate::formats::mapped_table::TableStats;
+        use cuteafd_core::remote_arena::{ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES};
+        use cuteafd_core::EngramHistory;
+        use std::sync::Arc;
+
+        // Build a deterministic Zipf-like multi-turn token corpus (shared system prefix +
+        // recurring power-law n-grams across turns) hashed through real `EngramHistory`.
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let system_prefix: Vec<Option<u32>> = (0..24).map(|i| Some(100 + i)).collect();
+        let mut turns: Vec<Vec<Option<u32>>> = Vec::new();
+        for _turn in 0..8 {
+            let mut toks = system_prefix.clone();
+            for _ in 0..32 {
+                // Skewed vocabulary (hot head + medium tail) mimics real n-gram locality.
+                let r = next_u64() % 100;
+                let id = if r < 60 {
+                    (next_u64() % 16) as u32
+                } else if r < 90 {
+                    16 + (next_u64() % 48) as u32
+                } else {
+                    64 + (next_u64() % 256) as u32
+                };
+                toks.push(Some(id));
+            }
+            turns.push(toks);
+        }
+
+        // Precompute real layer-1 and layer-14 distinct row batches per turn.
+        let mut turn_layer_rows: Vec<[Vec<u64>; 2]> = Vec::new();
+        for turn in &turns {
+            let history = EngramHistory::new(2).unwrap();
+            let batch = history.prepare(0, turn, turn.len()).unwrap();
+            let mut l0 = batch.prefetch_rows(0).unwrap();
+            let mut l1 = batch.prefetch_rows(1).unwrap();
+            l0.sort_unstable();
+            l0.dedup();
+            l1.sort_unstable();
+            l1.dedup();
+            turn_layer_rows.push([l0, l1]);
+        }
+
+        let per_slot_meta = std::mem::size_of::<[u64; 4]>() + 4 + 2 * 17; // Slot(32)+4+34 = 70 B
+        let shares = [128usize, 64usize]; // min capacity per layer = 192
+
+        for row_bytes in [ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES] {
+            let bytes_per_slot = row_bytes + per_slot_meta;
+            // Four total-over-both-layers budgets from tight (just above shares) to spacious.
+            let total_budgets: [usize; 4] = [
+                2 * 256 * bytes_per_slot,
+                2 * 512 * bytes_per_slot,
+                2 * 1536 * bytes_per_slot,
+                2 * 8192 * bytes_per_slot,
+            ];
+            let mut prev_hit_rate = -1.0f64;
+            let mut prev_evictions = u64::MAX;
+            let mut first_hit_rate = 0.0f64;
+            let mut last_hit_rate = 0.0f64;
+
+            for (idx, &total_budget) in total_budgets.iter().enumerate() {
+                let per_layer_budget = total_budget / 2;
+                let per_layer_slots = per_layer_budget / bytes_per_slot;
+                assert!(per_layer_slots >= shares[0] + shares[1]);
+                // Exact total-over-both-layers accounting (data + metadata).
+                let total_accounted = 2 * RowCache::host_bytes_for_capacity(row_bytes, per_layer_slots);
+                assert!(total_accounted <= total_budget);
+                assert_eq!(total_accounted, 2 * per_layer_slots * bytes_per_slot);
+
+                let stats = [Arc::new(TableStats::default()), Arc::new(TableStats::default())];
+                let caches = [
+                    RowCache::with_capacity(row_bytes, per_layer_slots, shares, Arc::clone(&stats[0])).unwrap(),
+                    RowCache::with_capacity(row_bytes, per_layer_slots, shares, Arc::clone(&stats[1])).unwrap(),
+                ];
+                let dummy = vec![0x5Au8; row_bytes];
+                for layer_rows in &turn_layer_rows {
+                    for layer in 0..2 {
+                        // Replay in chunks fitting `shares[0]` (prefill share) just like lookahead/gather.
+                        for chunk in layer_rows[layer].chunks(shares[0]) {
+                            let (mut pins, lookups) = caches[layer].acquire_demand(chunk, RowClass::Prefill);
+                            for lookup in lookups {
+                                if let Lookup::Fill(slot) = lookup {
+                                    pins.publish(slot, &[&dummy]).unwrap();
+                                }
+                            }
+                        }
+                    }
+                }
+                let snaps = [stats[0].snapshot(), stats[1].snapshot()];
+                let demand_rows = snaps[0].demand_rows + snaps[1].demand_rows;
+                let demand_hits = snaps[0].demand_hit_rows + snaps[1].demand_hit_rows;
+                let evictions = snaps[0].cache_evictions + snaps[1].cache_evictions;
+                assert!(demand_rows > 0 && demand_hits <= demand_rows);
+                let hit_rate = demand_hits as f64 / demand_rows as f64;
+                assert!(
+                    hit_rate + 1e-12 >= prev_hit_rate,
+                    "row_bytes={row_bytes}: hit_rate decreased from {prev_hit_rate} to {hit_rate}"
+                );
+                assert!(
+                    evictions <= prev_evictions,
+                    "row_bytes={row_bytes}: evictions increased from {prev_evictions} to {evictions}"
+                );
+                if idx == 0 {
+                    first_hit_rate = hit_rate;
+                }
+                last_hit_rate = hit_rate;
+                prev_hit_rate = hit_rate;
+                prev_evictions = evictions;
+            }
+            assert!(
+                last_hit_rate > first_hit_rate,
+                "row_bytes={row_bytes}: larger RowCache must strictly improve hit rate ({first_hit_rate:.3} -> {last_hit_rate:.3})"
+            );
+        }
     }
 }

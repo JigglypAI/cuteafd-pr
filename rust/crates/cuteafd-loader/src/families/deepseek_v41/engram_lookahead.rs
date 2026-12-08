@@ -3,9 +3,9 @@
 //! request's rows come from a forked Engram history (nothing is committed),
 //! hashed once per piece for both layers; layer 14 of a unit is read once layer
 //! 1 has landed through the units in flight (the shared N-layer deadline rule).
-use super::engram_prefetch::RowRead;
+use super::engram_prefetch::{RowRead, SparkEngramRead};
 use crate::formats::mapped_table::lookahead::{self, LookaheadTable, RowLanding, RowSource};
-use crate::formats::mapped_table::row_cache::RowCache;
+use crate::formats::mapped_table::row_cache::{Pins, RowCache};
 use crate::formats::mapped_table::{placement::Placement, GatherMode, ReadPriority, TableStats};
 use crate::EngramTable;
 use anyhow::Result;
@@ -15,24 +15,46 @@ use std::sync::Arc;
 
 pub use lookahead::{window_units, LookaheadHandle, UnitPlan};
 
-/// A V4.1 table read for the look-ahead: one reactor buffer per plane, never waited for.
+/// A V4.1 local table read for the look-ahead: one reactor buffer per plane, never waited for.
 struct EngramLanding { read: RowRead, table: Arc<EngramTable> }
 impl RowLanding for EngramLanding {
     fn poll(&mut self) -> Result<bool> { self.read.poll(&self.table) }
     fn row(&self, index: usize) -> [&[u8]; 2] { self.read.row(index) }
 }
 
+/// A V4.1 Spark RemoteArena look-ahead read: rows land directly into reserved `RowCache` slots
+/// under a `DmaHold`, so `lookahead::publish` flips slot states via `Pins::publish_landed`
+/// with zero copying (RFC #425 R2 §4c).
+struct SparkEngramLanding { read: Box<dyn SparkEngramRead> }
+impl RowLanding for SparkEngramLanding {
+    fn poll(&mut self) -> Result<bool> { self.read.poll() }
+    fn row(&self, _index: usize) -> [&[u8]; 2] {
+        unreachable!("SparkEngramLanding lands directly in RowCache; call publish_landed")
+    }
+    fn landed_in_cache(&self) -> bool { true }
+}
+
 /// One Engram layer as a look-ahead table.
 struct EngramLayer(Arc<EngramTable>);
 impl LookaheadTable for EngramLayer {
     fn cache(&self) -> &Arc<RowCache> { self.0.cache() }
-    fn start_read(&self, rows: &[u64], priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
+    fn start_read(&self, rows: &[u64], slots: &[u32], pins: &mut Pins, priority: ReadPriority) -> Result<Box<dyn RowLanding>> {
+        if let Some(reader) = self.0.spark_reader() {
+            if reader.is_active() {
+                let hold = pins.hold_for_dma(slots)?;
+                let read = reader.start_read(rows, slots, Some(hold), &[], priority)?;
+                return Ok(Box::new(SparkEngramLanding { read }));
+            }
+        }
         let read = self.0.start_read_window(rows, priority, 1, GatherMode { no_wait: true })?;
         Ok(Box::new(EngramLanding { read, table: Arc::clone(&self.0) }))
     }
     fn stats(&self) -> &TableStats { self.0.weights().stats() }
     fn rows_per_token(&self) -> usize { 24 }
     fn placement(&self) -> Placement {
+        if self.0.is_spark_backed() {
+            return Placement::Spark;
+        }
         let weights = self.0.weights().placement();
         let scales = self.0.scales().map_or(Placement::Local, |scales| scales.placement());
         if weights == Placement::Local && scales == Placement::Local { Placement::Local } else { Placement::Remote }

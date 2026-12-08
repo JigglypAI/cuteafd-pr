@@ -1,17 +1,55 @@
 //! Native paired or row-interleaved engram tables on the shared mapped-table
 //! infrastructure (`formats::mapped_table`): mapping, the layer's bounded row
 //! cache, row reads through the shared read reactor, and per-table stats.
-use crate::formats::mapped_table::row_cache::RowCache;
+use crate::formats::mapped_table::row_cache::{DmaHold, RowCache};
 use crate::formats::mapped_table::{GatherMode, PreparedTableGather, ReadPriority};
 use crate::{MappedTable, RowFormat};
 use anyhow::{ensure, Context, Result};
 use std::sync::Arc;
+
+/// One in-flight one-sided RDMA READ batch of Engram rows from Spark RemoteArenas
+/// (RFC #425 R2 §4c).
+///
+/// Cached rows (`Lookup::Fill(slot)`) land directly into `RowCache` at `base + slot * width`
+/// under a [`DmaHold`]; uncached rows (`Lookup::Uncached`) land into a per-lane registered
+/// host scratch buffer (17.4 MB FP8 per layer).
+pub trait SparkEngramRead: Send {
+    /// Non-blocking CQ poll (RFC I1). Returns `Ok(true)` once every row has landed and
+    /// its [`DmaHold`] has been released.
+    fn poll(&mut self) -> Result<bool>;
+    /// Polls the CQ directly until every row lands or the arena fails and completes `#408` drain.
+    fn finish(&mut self) -> Result<()>;
+    /// Packed `[weight|scale]` bytes of the `uncached_idx`-th uncached row passed to `start_read`.
+    fn uncached_row(&self, uncached_idx: usize) -> &[u8];
+}
+
+/// Spark RemoteArena reader attached to one [`EngramTable`] layer.
+pub trait SparkEngramReader: Send + Sync + 'static {
+    /// Starts an asynchronous one-sided RDMA READ for `cached_rows` (landing directly into
+    /// `RowCache` slots `cached_slots`, guarded by `hold`) and `uncached_rows` (landing into
+    /// a per-lane registered scratch buffer).
+    fn start_read(
+        &self,
+        cached_rows: &[u64],
+        cached_slots: &[u32],
+        hold: Option<DmaHold>,
+        uncached_rows: &[u64],
+        priority: ReadPriority,
+    ) -> Result<Box<dyn SparkEngramRead>>;
+
+    /// True while the underlying RemoteArena QP sets remain active (not `#408` terminal).
+    fn is_active(&self) -> bool;
+
+    /// Registered scratch capacity per lane in bytes (e.g. 17,436,672 B for FP8 2,752×24×264).
+    fn scratch_bytes_per_lane(&self) -> usize;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngramEncoding { Fp8, Nvfp4 }
 impl EngramEncoding {
     pub fn weight_bytes(self) -> usize { match self { Self::Fp8 => 256, Self::Nvfp4 => 128 } }
     pub fn scale_bytes(self) -> usize { match self { Self::Fp8 => 8, Self::Nvfp4 => 16 } }
+    pub fn row_bytes(self) -> usize { self.weight_bytes() + self.scale_bytes() }
 }
 
 pub struct EngramTable {
@@ -21,6 +59,8 @@ pub struct EngramTable {
     global_scale: f32,
     /// The layer's bounded row cache: every gather and look-ahead read lands here.
     cache: Arc<RowCache>,
+    /// Optional Spark RemoteArena one-sided RDMA reader (`ENGRAM_PLACEMENT=spark` / `auto`).
+    spark_reader: Option<Arc<dyn SparkEngramReader>>,
 }
 
 /// A small cache for tables built outside the serving pipeline (tests, tools);
@@ -74,7 +114,7 @@ impl EngramTable {
         -> Result<Self> {
         let width = weights.row_bytes() + scales.as_ref().map_or(0, MappedTable::row_bytes);
         let cache = RowCache::new(width, DEFAULT_SHARES, weights.shared_stats())?;
-        Ok(Self { weights, scales, encoding, global_scale, cache })
+        Ok(Self { weights, scales, encoding, global_scale, cache, spark_reader: None })
     }
     /// Replace the row cache with one of `shares` (prefill, decode) rows, before
     /// the table is shared.
@@ -82,13 +122,147 @@ impl EngramTable {
         self.cache = RowCache::new(self.cache.width(), shares, self.weights.shared_stats())?;
         Ok(())
     }
-    pub(crate) fn cache(&self) -> &Arc<RowCache> { &self.cache }
+    /// Replace the row cache with explicit `capacity >= shares[0] + shares[1]` on plain anonymous memory.
+    pub fn set_cache_capacity(&mut self, capacity: usize, shares: [usize; 2]) -> Result<()> {
+        self.cache = RowCache::with_capacity(self.cache.width(), capacity, shares, self.weights.shared_stats())?;
+        Ok(())
+    }
+    /// Replace the row cache with an opt-in strict 2 MiB THP-backed [`RowCache`] for RDMA landings.
+    pub fn set_cache_with_thp(
+        &mut self,
+        capacity: usize,
+        shares: [usize; 2],
+        tag: cuteafd_ffi::memory_ledger::Tag,
+    ) -> Result<()> {
+        self.cache = RowCache::with_thp_backing(self.cache.width(), capacity, shares, self.weights.shared_stats(), tag)?;
+        Ok(())
+    }
+    /// Replace the row cache with an opt-in strict 2 MiB THP-backed [`RowCache`] using an
+    /// injectable [`ThpSystem`] probe for deterministic CPU tests.
+    pub fn set_cache_with_thp_system(
+        &mut self,
+        capacity: usize,
+        shares: [usize; 2],
+        tag: cuteafd_ffi::memory_ledger::Tag,
+        sys: &dyn cuteafd_ffi::thp_arena::ThpSystem,
+    ) -> Result<()> {
+        self.cache = RowCache::with_thp_backing_system(
+            self.cache.width(),
+            capacity,
+            shares,
+            self.weights.shared_stats(),
+            tag,
+            sys,
+        )?;
+        Ok(())
+    }
+    /// Attach a Spark RemoteArena one-sided RDMA reader before sharing the table.
+    pub fn attach_spark_reader(&mut self, reader: Arc<dyn SparkEngramReader>) {
+        self.spark_reader = Some(reader);
+    }
+    pub fn spark_reader(&self) -> Option<&Arc<dyn SparkEngramReader>> {
+        self.spark_reader.as_ref()
+    }
+    pub fn is_spark_backed(&self) -> bool {
+        self.spark_reader.is_some()
+    }
+    pub fn cache(&self) -> &Arc<RowCache> { &self.cache }
     /// Bytes of one cached row: weight then scale.
     pub fn row_width(&self) -> usize { self.cache.width() }
 
-    /// Start reading `rows` (distinct) into private buffers; resident rows are
-    /// copied on this thread, misses go to the shared read reactor.
-    pub(crate) fn start_read(&self, rows: &[u64], priority: ReadPriority, mode: GatherMode) -> Result<RowRead> {
+    /// Release clean OS page cache behind the local weight and scale mappings (`POSIX_FADV_DONTNEED`),
+    /// called after coordinator RDMA Engram fill + 1,024-row spot-check (RFC #425 R2 §4b).
+    pub fn drop_cached(&self) {
+        self.weights.drop_cached();
+        if let Some(scales) = &self.scales {
+            scales.drop_cached();
+        }
+    }
+
+    /// Packs contiguous rows `[start_row, start_row + row_count)` in `[weight|scale]` byte order
+    /// into `dst` for BOTH FP8 (264 B/row, paired or strided) and NVFP4 (144 B/row, paired),
+    /// optionally dropping clean page cache behind each read slice (RFC #425 R2 §4b).
+    pub fn pack_row_range(
+        &self,
+        start_row: u64,
+        row_count: usize,
+        dst: &mut [u8],
+        drop_cached: bool,
+    ) -> Result<()> {
+        let width = self.row_width();
+        let expected = row_count
+            .checked_mul(width)
+            .context("engram pack_row_range byte length overflow")?;
+        ensure!(
+            dst.len() == expected,
+            "engram pack_row_range destination length {} != expected {expected}",
+            dst.len()
+        );
+        if row_count == 0 {
+            return Ok(());
+        }
+        match &self.scales {
+            None => {
+                // Strided FP8 already stores `[weight(256)|scale(8)]` contiguously per row.
+                self.weights.read_row_range(start_row, row_count, dst, drop_cached)?;
+            }
+            Some(scales) => {
+                let w = self.weights.row_bytes();
+                let s = scales.row_bytes();
+                let mut w_buf = vec![0u8; row_count * w];
+                let mut s_buf = vec![0u8; row_count * s];
+                self.weights.read_row_range(start_row, row_count, &mut w_buf, drop_cached)?;
+                scales.read_row_range(start_row, row_count, &mut s_buf, drop_cached)?;
+                for i in 0..row_count {
+                    let row_dst = &mut dst[i * width..(i + 1) * width];
+                    row_dst[..w].copy_from_slice(&w_buf[i * w..(i + 1) * w]);
+                    row_dst[w..].copy_from_slice(&s_buf[i * s..(i + 1) * s]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Packs arbitrary row IDs in `[weight|scale]` byte order from the local `MappedTable`s
+    /// into `dst` (used by the post-fill 1,024-row per-column spot-check, RFC #425 R2 §4b).
+    pub fn pack_rows(&self, rows: &[u64], dst: &mut [u8]) -> Result<()> {
+        let width = self.row_width();
+        let expected = rows
+            .len()
+            .checked_mul(width)
+            .context("engram pack_rows byte length overflow")?;
+        ensure!(
+            dst.len() == expected,
+            "engram pack_rows destination length {} != expected {expected}",
+            dst.len()
+        );
+        if rows.is_empty() {
+            return Ok(());
+        }
+        match &self.scales {
+            None => {
+                self.weights.gather_into(rows, dst)?;
+            }
+            Some(scales) => {
+                let w = self.weights.row_bytes();
+                let s = scales.row_bytes();
+                let mut w_buf = vec![0u8; rows.len() * w];
+                let mut s_buf = vec![0u8; rows.len() * s];
+                self.weights.gather_into(rows, &mut w_buf)?;
+                scales.gather_into(rows, &mut s_buf)?;
+                for i in 0..rows.len() {
+                    let row_dst = &mut dst[i * width..(i + 1) * width];
+                    row_dst[..w].copy_from_slice(&w_buf[i * w..(i + 1) * w]);
+                    row_dst[w..].copy_from_slice(&s_buf[i * s..(i + 1) * s]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicit local `MappedTable` read (NEVER routes to Spark RemoteArena), used for
+    /// failed-slot re-reads and mid-burst Spark failover (RFC #425 R2 §4c, I6).
+    pub(crate) fn start_local_read(&self, rows: &[u64], priority: ReadPriority, mode: GatherMode) -> Result<RowRead> {
         self.start_read_window(rows, priority, 2, mode)
     }
     /// [`Self::start_read`] holding at most `window` reactor buffers per plane

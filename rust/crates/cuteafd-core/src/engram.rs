@@ -59,6 +59,26 @@ fn primes() -> &'static [[u64; 24]; 2] {
     })
 }
 
+/// Official prime row counts for each of the 24 Engram columns in layers 1 and 14.
+pub fn engram_column_primes() -> &'static [[u64; 24]; 2] {
+    primes()
+}
+
+/// Contiguous `(row_start, row_count)` ranges for the 24 columns of Engram `layer` (`0` or `1`).
+pub fn engram_column_ranges(layer: usize) -> Result<[(u64, u64); 24]> {
+    ensure!(
+        layer < ENGRAM_LAYERS.len(),
+        "engram layer index out of range"
+    );
+    let mut ranges = [(0u64, 0u64); 24];
+    let mut offset = 0u64;
+    for (col, &prime) in primes()[layer].iter().enumerate() {
+        ranges[col] = (offset, prime);
+        offset += prime;
+    }
+    Ok(ranges)
+}
+
 pub type EngramHashes = [[u64; 24]; 2];
 
 fn hash(tokens: [u32; 4]) -> EngramHashes {
@@ -389,9 +409,20 @@ mod tests {
     }
     #[test]
     fn official_prime_ranges_match_checkpoint_rows() {
-        for (layer, rows) in primes().iter().zip(ENGRAM_ROWS) {
+        for (layer, rows) in engram_column_primes().iter().zip(ENGRAM_ROWS) {
             assert_eq!(layer.iter().sum::<u64>(), rows);
         }
+        for layer in 0..ENGRAM_LAYERS.len() {
+            let ranges = engram_column_ranges(layer).unwrap();
+            let mut cursor = 0u64;
+            for &(start, count) in &ranges {
+                assert_eq!(start, cursor);
+                assert!(count > 16_000_000);
+                cursor += count;
+            }
+            assert_eq!(cursor, ENGRAM_ROWS[layer]);
+        }
+        assert!(engram_column_ranges(2).is_err());
     }
     #[test]
     fn chunking_acceptance_images_and_request_reuse_preserve_history() -> Result<()> {

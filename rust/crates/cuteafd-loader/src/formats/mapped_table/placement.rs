@@ -52,13 +52,15 @@ pub(super) fn note(placement: Placement) {
 /// Mapped remote files so far.
 pub(super) fn remote_files() -> u64 { REMOTE_FILES.load(std::sync::atomic::Ordering::Acquire) }
 
-/// Whether a file's rows are read from this host.
+/// Whether a table's rows are read locally, from a remote/FUSE file store, or from Spark RemoteArenas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
     /// A copy on this host (or a plain local file).
     Local,
-    /// Every copy on other hosts or archive stores.
+    /// Every copy on other hosts or archive stores (FUSE/network file).
     Remote,
+    /// Sharded across Spark RemoteArenas (one-sided RDMA READ; never triggers the FUSE Remote bypass).
+    Spark,
 }
 
 /// The placement a `user.sparknest.where` value describes: local when any copy
@@ -127,6 +129,7 @@ mod tests {
     fn only_remote_fuse_files_are_capped() -> std::io::Result<()> {
         let file = tempfile::tempfile()?;
         assert_eq!(remote_read_cap(&file, Placement::Local, true), None);
+        assert_eq!(remote_read_cap(&file, Placement::Spark, true), None);
         assert_eq!(remote_read_cap(&file, Placement::Remote, false), None);
         Ok(())
     }

@@ -11,6 +11,7 @@
 //! - `mock` (`#[cfg(test)]`): deterministic in-memory mock backend & registrar for CPU fault-injection tests.
 
 pub mod engine;
+pub mod engram;
 pub mod error;
 pub mod lifecycle;
 #[cfg(test)]
@@ -19,10 +20,14 @@ pub mod window;
 
 pub use cuteafd_core::remote_arena::{
     decide_two_phase, dmabuf_aligned_export_bytes, dmabuf_interior_range, dmabuf_overalloc_bytes,
-    registration_overhead_bytes, registration_owner_tag, DmabufAlignmentError, DmabufInterior,
-    RemoteArenaAccounting, RemoteArenaContractError, RemoteArenaDecision, RemoteArenaGrant,
-    RemoteArenaOwner, RemoteArenaPhase1Outcome, RemoteArenaPhase1Report, RemoteArenaRefusal,
-    OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+    engram_row_cache_owner_tag, engram_uncached_scratch_owner_tag, registration_overhead_bytes,
+    registration_owner_tag, DmabufAlignmentError, DmabufInterior, EngramColumnAssignment,
+    EngramColumnMap, EngramPlacementDecision, EngramPlacementMode, RemoteArenaAccounting,
+    RemoteArenaContractError, RemoteArenaDecision, RemoteArenaGrant, RemoteArenaOwner,
+    RemoteArenaPhase1Outcome, RemoteArenaPhase1Report, RemoteArenaRefusal, RemoteRowLocation,
+    ResolvedEngramPlacement, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES,
+    ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN, OWNER_REMOTE_ARENA_ENGRAM, OWNER_REMOTE_ARENA_KV,
+    OWNER_REMOTE_ARENA_REGISTRATION, OWNER_V41_ENGRAM_ROW_CACHE, OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
     REMOTE_ARENA_DEFAULT_QPS, REMOTE_ARENA_DEFAULT_WINDOW, REMOTE_ARENA_DMABUF_ALIGN,
     REMOTE_ARENA_DRAIN_BOUND_MS, REMOTE_ARENA_MAX_CHAIN, REMOTE_ARENA_MAX_POLL,
     REMOTE_ARENA_STRIPE_BYTES, REMOTE_ARENA_THP_BYTES,
@@ -35,6 +40,11 @@ pub use cuteafd_ffi::thp_arena::{
 pub use engine::{
     production_failure_sink, EngineConfig, EngineState, FailureSink, NativeRemoteArenaBackend,
     RemoteArenaBackend, RemoteArenaEngine, TransferHold, TransferOp,
+};
+pub use engram::{
+    fill_spark_engram, spot_check_spark_engram, EngramFillReport, EngramRemoteError,
+    EngramSpotCheckReport, RegisteredHostBuffer, RegisteredRowCacheMr, RegisteredScratchPool,
+    RemoteEngramLayerReader, ScratchLease, SparkRankFillTarget, SparkRankServingTarget,
 };
 pub use error::{BackendPostError, RemoteArenaError};
 pub use lifecycle::{

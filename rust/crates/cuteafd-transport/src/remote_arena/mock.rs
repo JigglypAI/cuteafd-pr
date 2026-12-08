@@ -521,6 +521,11 @@ impl ArenaRegistrar for MockArenaRegistrar {
     }
 }
 
+pub(crate) fn thp_lifecycle_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,11 +542,6 @@ mod tests {
     use cuteafd_ffi::memory_ledger;
     use cuteafd_ffi::thp_arena::{unregistered_thp_bytes, ThpArenaError, ThpSystem};
     use std::time::{Duration, Instant};
-
-    fn thp_lifecycle_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     struct DropRecorder {
         label: String,

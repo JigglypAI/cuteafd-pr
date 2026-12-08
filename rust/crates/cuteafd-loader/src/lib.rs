@@ -33,7 +33,9 @@ pub use families::deepseek_v41::v41_config::{
     V41TextConfig, V41VisionConfig,
 };
 pub use families::deepseek_v41::engram_tokenizer::EngramTokenMap;
-pub use families::deepseek_v41::engram_prefetch::{EngramEncoding, EngramTable};
+pub use families::deepseek_v41::engram_prefetch::{
+    EngramEncoding, EngramTable, SparkEngramRead, SparkEngramReader,
+};
 pub use families::deepseek_v41::engram_lookahead::EngramLookahead;
 pub use formats::mapped_table::lookahead::{LookaheadHandle, UnitPlan as TableUnitPlan};
 pub use formats::mapped_table::{

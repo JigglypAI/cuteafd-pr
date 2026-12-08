@@ -82,6 +82,27 @@ impl EngramStagingShape {
     pub fn cache_bytes(self, row_width: usize) -> usize {
         2 * crate::formats::mapped_table::row_cache::RowCache::host_bytes(row_width, self.cache_shares())
     }
+    /// Both layers' 2 MiB THP-backed pinned row caches (data rounded to 2 MiB + index/slot metadata)
+    /// for `capacity_per_layer >= shares[0] + shares[1]` (RFC #425 R2 §2, §4c, I6).
+    pub fn spark_cache_bytes(self, row_width: usize, capacity_per_layer: usize) -> Result<usize> {
+        let [prefill, decode] = self.cache_shares();
+        let min_cap = prefill.checked_add(decode).context("engram cache share overflow")?;
+        ensure!(
+            capacity_per_layer >= min_cap,
+            "engram RowCache capacity {capacity_per_layer} below minimum share sum {min_cap}"
+        );
+        Ok(2 * crate::formats::mapped_table::row_cache::RowCache::host_bytes_thp(row_width, capacity_per_layer))
+    }
+    /// Per-lane registered Uncached scratch for one Engram layer: one prefill unit of 24 rows/token
+    /// (for V4.1 default `2752 * 24 * 264 = 17,436,672 B` ≈ 17.4 MB FP8, RFC #425 R2 §4c, I6).
+    pub fn uncached_scratch_per_layer_lane(self, row_width: usize) -> usize {
+        self.rows * 24 * row_width
+    }
+    /// Total pinned Uncached scratch across both Engram layers and all active lanes
+    /// (1 prefill lane + `decode_lanes` decode lanes).
+    pub fn total_uncached_scratch_bytes(self, row_width: usize) -> usize {
+        2 * (1 + usize::from(self.decode_lanes)) * self.uncached_scratch_per_layer_lane(row_width)
+    }
     pub fn validate_slots(self, available: usize) -> std::result::Result<(), EngramStagingError> {
         if available != self.host_slots() { return Err(EngramStagingError::Slots {
             required: self.host_slots(), available }); }

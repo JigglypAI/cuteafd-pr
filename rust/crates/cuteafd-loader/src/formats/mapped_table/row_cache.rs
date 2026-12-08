@@ -32,7 +32,9 @@ pub enum RowClass { Prefill = 0, Decode = 1 }
 enum State { Free, Filling, Ready, Failed }
 
 #[derive(Clone, Copy)]
-struct Slot { row: u64, state: State, pins: [u32; 2], owner: u8, prev: u32, next: u32, listed: bool }
+struct Slot { row: u64, state: State, pins: [u32; 2], owner: u8, prev: u32, next: u32, listed: bool, dma_held: bool }
+
+const _: () = assert!(std::mem::size_of::<Slot>() == 32);
 
 /// Row ids are already hash values; one multiply spreads their high bits.
 #[derive(Default)]
@@ -53,6 +55,10 @@ struct Inner {
     tail: u32,
     /// Pinned slots charged to each class.
     held: [usize; 2],
+    /// Slots currently owned by a live [`DmaHold`] (in-flight RDMA READ landing).
+    dma_held_count: usize,
+    /// Unpinned `Failed` slots quarantined until their [`DmaHold`] drops after CQE or `#408` drain.
+    dma_quarantined: usize,
 }
 
 /// What a reserving caller does with one requested row.
@@ -70,6 +76,7 @@ pub enum Lookup {
 
 pub struct RowCache {
     width: usize,
+    capacity: usize,
     shares: [usize; 2],
     bytes: ResidentBytes,
     inner: Mutex<Inner>,
@@ -78,30 +85,105 @@ pub struct RowCache {
 }
 
 // SAFETY: slot bytes are written only by the single owner of a `Filling` slot
-// and read only through pins of `Ready` slots, which are never reassigned while
-// pinned; the mutex orders publication before every read.
+// (CPU write or one-sided RDMA READ under a `DmaHold`) and read only through pins
+// of `Ready` slots, which are never reassigned while pinned or DMA-held; the mutex
+// orders publication before every read.
 unsafe impl Sync for RowCache {}
 
 impl RowCache {
-    /// Host bytes a cache of these shares holds: rows plus index and slot metadata.
-    pub fn host_bytes(width: usize, shares: [usize; 2]) -> usize {
-        let capacity = shares[0] + shares[1];
+    /// Host bytes a cache of `capacity` slots of `width` holds: rows plus index and slot metadata.
+    pub fn host_bytes_for_capacity(width: usize, capacity: usize) -> usize {
         capacity * width + capacity * (std::mem::size_of::<Slot>() + 4) + capacity * 2 * 17
     }
 
-    /// `shares` are the prefill and decode slot counts; `stats` receives the cache counters.
+    /// Host bytes a cache of these shares (`capacity == shares[0] + shares[1]`) holds:
+    /// rows plus index and slot metadata.
+    pub fn host_bytes(width: usize, shares: [usize; 2]) -> usize {
+        Self::host_bytes_for_capacity(width, shares[0] + shares[1])
+    }
+
+    /// Host bytes a 2 MiB THP-backed cache of `capacity` slots holds: 2 MiB-aligned row backing
+    /// plus index and slot metadata (RFC #425 R2 §2, §4c, I6).
+    pub fn host_bytes_thp(width: usize, capacity: usize) -> usize {
+        let thp = cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES;
+        let raw_data = capacity * width;
+        let aligned_data = raw_data.div_ceil(thp) * thp;
+        aligned_data + capacity * (std::mem::size_of::<Slot>() + 4) + capacity * 2 * 17
+    }
+
+    /// `shares` are the prefill and decode slot counts (`capacity == shares[0] + shares[1]`);
+    /// `stats` receives the cache counters.
     pub fn new(width: usize, shares: [usize; 2], stats: Arc<TableStats>) -> Result<Arc<Self>> {
         let capacity = shares[0].checked_add(shares[1]).ok_or_else(|| invalid("row cache size overflow"))?;
-        if width == 0 || shares.contains(&0) || capacity >= NIL as usize {
+        Self::with_capacity(width, capacity, shares, stats)
+    }
+
+    /// Builds a cache with explicit `capacity >= shares[0] + shares[1]` on plain anonymous memory
+    /// (RFC #425 R2 §4c).
+    pub fn with_capacity(width: usize, capacity: usize, shares: [usize; 2], stats: Arc<TableStats>) -> Result<Arc<Self>> {
+        let data_bytes = Self::validate_geometry(width, capacity, shares)?;
+        let bytes = ResidentBytes::new(data_bytes)?;
+        Ok(Self::from_backing(width, capacity, shares, bytes, stats))
+    }
+
+    /// Opt-in strict 2 MiB THP-backed `RowCache` for RDMA-registered Remote Engram landings
+    /// (RFC #425 R2 §4c, I6). Refuses cleanly if 2 MiB THP is unavailable (no 4 KiB fallback).
+    pub fn with_thp_backing(
+        width: usize,
+        capacity: usize,
+        shares: [usize; 2],
+        stats: Arc<TableStats>,
+        tag: cuteafd_ffi::memory_ledger::Tag,
+    ) -> Result<Arc<Self>> {
+        let data_bytes = Self::validate_geometry(width, capacity, shares)?;
+        let bytes = ResidentBytes::new_thp(data_bytes, tag)?;
+        Ok(Self::from_backing(width, capacity, shares, bytes, stats))
+    }
+
+    /// Opt-in strict 2 MiB THP-backed `RowCache` with an injectable [`ThpSystem`] probe for
+    /// deterministic CPU tests.
+    pub fn with_thp_backing_system(
+        width: usize,
+        capacity: usize,
+        shares: [usize; 2],
+        stats: Arc<TableStats>,
+        tag: cuteafd_ffi::memory_ledger::Tag,
+        sys: &dyn cuteafd_ffi::thp_arena::ThpSystem,
+    ) -> Result<Arc<Self>> {
+        let data_bytes = Self::validate_geometry(width, capacity, shares)?;
+        let bytes = ResidentBytes::new_thp_with_system(data_bytes, tag, sys)?;
+        Ok(Self::from_backing(width, capacity, shares, bytes, stats))
+    }
+
+    fn validate_geometry(width: usize, capacity: usize, shares: [usize; 2]) -> Result<usize> {
+        let min_capacity = shares[0].checked_add(shares[1]).ok_or_else(|| invalid("row cache size overflow"))?;
+        if width == 0 || shares.contains(&0) || capacity < min_capacity || capacity >= NIL as usize {
             return Err(invalid("invalid row cache geometry"));
         }
-        let bytes = ResidentBytes::new(capacity.checked_mul(width).ok_or_else(|| invalid("row cache size overflow"))?)?;
-        let empty = Slot { row: 0, state: State::Free, pins: [0; 2], owner: 0, prev: NIL, next: NIL, listed: false };
+        capacity.checked_mul(width).ok_or_else(|| invalid("row cache size overflow"))
+    }
+
+    fn from_backing(
+        width: usize,
+        capacity: usize,
+        shares: [usize; 2],
+        bytes: ResidentBytes,
+        stats: Arc<TableStats>,
+    ) -> Arc<Self> {
+        let empty = Slot { row: 0, state: State::Free, pins: [0; 2], owner: 0, prev: NIL, next: NIL, listed: false, dma_held: false };
         let mut index = HashMap::with_capacity_and_hasher(capacity, Default::default());
         index.reserve(capacity);
-        let inner = Inner { index, slots: vec![empty; capacity], free: (0..capacity as u32).rev().collect(),
-            head: NIL, tail: NIL, held: [0; 2] };
-        Ok(Arc::new(Self { width, shares, bytes, inner: Mutex::new(inner), published: Condvar::new(), stats }))
+        let inner = Inner {
+            index,
+            slots: vec![empty; capacity],
+            free: (0..capacity as u32).rev().collect(),
+            head: NIL,
+            tail: NIL,
+            held: [0; 2],
+            dma_held_count: 0,
+            dma_quarantined: 0,
+        };
+        Arc::new(Self { width, capacity, shares, bytes, inner: Mutex::new(inner), published: Condvar::new(), stats })
     }
 
     /// Extents of the *constructed* row-cache backings, not RSS/working-set
@@ -110,23 +192,41 @@ impl RowCache {
     pub fn diagnostic_backing_extents(&self) -> serde_json::Value {
         let inner = self.lock();
         serde_json::json!({
-            "anonymous_mmap_extent_bytes": self.bytes.len(),
+            "anonymous_mmap_extent_bytes": self.bytes.backing_len(),
             "slot_vec_capacity_bytes": inner.slots.capacity().checked_mul(std::mem::size_of::<Slot>()),
             "free_vec_capacity_bytes": inner.free.capacity().checked_mul(std::mem::size_of::<u32>()),
             "hash_index_capacity_entries": inner.index.capacity(),
             "hash_index_backing_bytes": null,
             "physical_commit_bytes": null,
+            "thp_backed": self.bytes.is_thp(),
         })
     }
 
     pub fn width(&self) -> usize { self.width }
+    /// Base pointer of the contiguous slot backing (`base + slot * width`), for RDMA MR registration.
+    pub fn backing_ptr(&self) -> *mut u8 { self.bytes.as_mut_ptr_raw() }
+    /// Total allocated byte extent of the slot backing (2 MiB-aligned when THP-backed).
+    pub fn backing_bytes(&self) -> usize { self.bytes.backing_len() }
+    /// Logical byte extent (`capacity * width`).
+    pub fn logical_bytes(&self) -> usize { self.bytes.len() }
+    /// True when constructed with strict 2 MiB THP backing (`ThpHostArena`).
+    pub fn is_thp(&self) -> bool { self.bytes.is_thp() }
+    /// Updates `ThpHostArena` MR registration accounting when the backing is registered/deregistered.
+    pub fn set_mr_registered(&self, registered: bool) { self.bytes.set_mr_registered(registered); }
+    /// Byte offset of `slot` from [`Self::backing_ptr`].
+    pub fn slot_offset(&self, slot: u32) -> usize { slot as usize * self.width }
+    /// Count of slots currently held by a live [`DmaHold`].
+    pub fn dma_held_slots(&self) -> usize { self.lock().dma_held_count }
+    /// Count of unpinned `Failed` slots currently quarantined waiting for their [`DmaHold`] to drop.
+    pub fn dma_quarantined_slots(&self) -> usize { self.lock().dma_quarantined }
     /// New slots `class` could reserve now.
     pub fn room(&self, class: RowClass) -> usize {
         let inner = self.lock();
         let c = class as usize;
-        self.shares[c].saturating_sub(inner.held[c]).min(self.capacity() - inner.held[0] - inner.held[1])
+        let unavailable = inner.held[0] + inner.held[1] + inner.dma_quarantined;
+        self.shares[c].saturating_sub(inner.held[c]).min(self.capacity.saturating_sub(unavailable))
     }
-    pub fn capacity(&self) -> usize { self.shares[0] + self.shares[1] }
+    pub fn capacity(&self) -> usize { self.capacity }
     /// Slots `class` may hold.
     pub fn share(&self, class: RowClass) -> usize { self.shares[class as usize] }
 
@@ -152,7 +252,7 @@ impl RowCache {
                             _ => { waits += 1; Lookup::Wait(slot) },
                         }
                     }
-                    None => match inner.reserve(row, class, self.shares, &mut evicted) {
+                    None => match inner.reserve(row, class, self.capacity, self.shares, &mut evicted) {
                         Some(slot) => { pins.slots.push(slot); pins.filling.insert(slot); Lookup::Fill(slot) },
                         None => { denied += 1; Lookup::Uncached },
                     },
@@ -182,7 +282,7 @@ impl RowCache {
     /// The caller holds a pin on `slot`, which is `Ready`.
     unsafe fn row(&self, slot: u32) -> &[u8] {
         // SAFETY: slot < capacity; a pinned Ready slot is never written again.
-        unsafe { std::slice::from_raw_parts(self.bytes.base.as_ptr().add(slot as usize * self.width), self.width) }
+        unsafe { std::slice::from_raw_parts(self.bytes.as_mut_ptr_raw().add(slot as usize * self.width), self.width) }
     }
 
     /// # Safety
@@ -192,7 +292,7 @@ impl RowCache {
         for part in parts {
             // SAFETY: the parts total `width` bytes (checked by the caller) inside
             // this slot, which no reader touches before publication.
-            unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), self.bytes.base.as_ptr().add(at), part.len()) };
+            unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), self.bytes.as_mut_ptr_raw().add(at), part.len()) };
             at += part.len();
         }
     }
@@ -226,14 +326,14 @@ impl Inner {
         }
         self.slots[slot as usize].pins[c] += 1;
     }
-    /// Charge a new slot to `class` when its share and the capacity allow.
-    fn reserve(&mut self, row: u64, class: RowClass, shares: [usize; 2], evicted: &mut u64) -> Option<u32> {
+    /// Charge a new slot to `class` when its share and the available capacity allow.
+    fn reserve(&mut self, row: u64, class: RowClass, capacity: usize, shares: [usize; 2], evicted: &mut u64) -> Option<u32> {
         let c = class as usize;
-        if self.held[c] >= shares[c] || self.held[0] + self.held[1] >= shares[0] + shares[1] { return None; }
+        if self.held[c] >= shares[c] || self.held[0] + self.held[1] + self.dma_quarantined >= capacity { return None; }
         let slot = match self.free.pop() {
             Some(slot) => slot,
             None => {
-                // Every unpinned slot that is not free is Ready and listed.
+                // Every unpinned slot that is neither free nor DMA-quarantined is Ready and listed.
                 let victim = self.head;
                 debug_assert_ne!(victim, NIL, "an unpinned slot exists below capacity");
                 if victim == NIL { return None; }
@@ -244,14 +344,15 @@ impl Inner {
                 victim
             }
         };
+        debug_assert!(!self.slots[slot as usize].dma_held, "reusing a DMA-held slot");
         self.index.insert(row, slot);
         self.slots[slot as usize] = Slot { row, state: State::Filling, pins: [0; 2], owner: class as u8,
-            prev: NIL, next: NIL, listed: false };
+            prev: NIL, next: NIL, listed: false, dma_held: false };
         self.pin(slot, class);
         Some(slot)
     }
     /// Drop one pin of `class`; the slot's charge moves to the other class
-    /// while it still pins, and the slot becomes evictable (or free) at zero.
+    /// while it still pins, and the slot becomes evictable (or free / DMA-quarantined) at zero.
     fn unpin(&mut self, slot: u32, class: RowClass) {
         let c = class as usize;
         let entry = &mut self.slots[slot as usize];
@@ -267,8 +368,59 @@ impl Inner {
         }
         match entry.state {
             State::Ready => self.push_tail(slot),
-            State::Failed | State::Free => { self.slots[slot as usize].state = State::Free; self.free.push(slot); },
+            State::Failed | State::Free => {
+                if entry.dma_held {
+                    // RFC #425 R2 B1 & §4c: keep failed slot unreusable until `DmaHold::drop`
+                    // proves DMA quiescence (CQE completion or `#408` drain).
+                    entry.state = State::Failed;
+                    self.dma_quarantined += 1;
+                } else {
+                    entry.state = State::Free;
+                    self.free.push(slot);
+                }
+            }
             State::Filling => unreachable!("a filling slot keeps its filler's pin"),
+        }
+    }
+}
+
+/// DMA lifetime guard for `RowCache` slots receiving direct one-sided RDMA READs
+/// (`base + slot * width`, RFC #425 R2 B1 & §4c).
+///
+/// Implements `Send + 'static` so it passes straight into `RemoteArenaEngine::submit` as a
+/// `TransferHold` (`Box<dyn Send>`). If the caller drops [`Pins`] while DMA is still in flight,
+/// `Pins::drop` marks these slots `Failed` and unindexes them (waking waiters immediately)
+/// WITHOUT returning them to `free`; only `DmaHold::drop` (after CQE or `#408` drain) frees them.
+pub struct DmaHold {
+    cache: Arc<RowCache>,
+    slots: Vec<u32>,
+}
+
+impl DmaHold {
+    pub fn slots(&self) -> &[u32] { &self.slots }
+    pub fn cache(&self) -> &Arc<RowCache> { &self.cache }
+    pub fn slot_offset(&self, slot: u32) -> usize { self.cache.slot_offset(slot) }
+}
+
+impl Drop for DmaHold {
+    fn drop(&mut self) {
+        if self.slots.is_empty() { return; }
+        let mut guard = self.cache.lock();
+        let inner = &mut *guard;
+        for &slot in &self.slots {
+            let entry = &mut inner.slots[slot as usize];
+            debug_assert!(entry.dma_held, "DmaHold released slot {slot} that was not dma_held");
+            entry.dma_held = false;
+            let free_now = entry.pins == [0, 0] && matches!(entry.state, State::Failed | State::Free);
+            if free_now {
+                entry.state = State::Free;
+            }
+            inner.dma_held_count -= 1;
+            if free_now {
+                debug_assert!(inner.dma_quarantined > 0);
+                inner.dma_quarantined -= 1;
+                inner.free.push(slot);
+            }
         }
     }
 }
@@ -285,11 +437,76 @@ pub struct Pins {
 impl Pins {
     pub fn class(&self) -> RowClass { self.class }
 
+    /// Acquire a [`DmaHold`] over reserved `Filling` slots before posting one-sided RDMA READs
+    /// into `base + slot * width` (RFC #425 R2 B1 & §4c).
+    pub fn hold_for_dma(&mut self, slots: &[u32]) -> Result<DmaHold> {
+        if slots.is_empty() {
+            return Ok(DmaHold { cache: Arc::clone(&self.cache), slots: Vec::new() });
+        }
+        let mut seen = SlotSet::default();
+        seen.reserve(slots.len());
+        let mut inner = self.cache.lock();
+        for &slot in slots {
+            if !self.filling.contains(&slot) {
+                return Err(invalid("holding an unreserved row slot for DMA"));
+            }
+            if !seen.insert(slot) {
+                return Err(invalid("duplicate row slot in DMA hold"));
+            }
+            if inner.slots[slot as usize].dma_held {
+                return Err(invalid("row slot already held for DMA"));
+            }
+        }
+        for &slot in slots {
+            inner.slots[slot as usize].dma_held = true;
+            inner.dma_held_count += 1;
+        }
+        Ok(DmaHold { cache: Arc::clone(&self.cache), slots: slots.to_vec() })
+    }
+
+    /// True if `slot` currently has an active [`DmaHold`].
+    pub fn is_dma_held(&self, slot: u32) -> bool {
+        self.cache.lock().slots.get(slot as usize).is_some_and(|s| s.dma_held)
+    }
+
+    /// Flip reserved slots whose bytes were landed directly via DMA (`base + slot * width`)
+    /// from `Filling` to `Ready` with zero copying (RFC #425 R2 §4c).
+    ///
+    /// Fails closed if any slot is unreserved, duplicated, or still has an active [`DmaHold`].
+    pub fn publish_landed(&mut self, slots: &[u32]) -> Result<usize> {
+        if slots.is_empty() { return Ok(0); }
+        let mut seen = SlotSet::default();
+        seen.reserve(slots.len());
+        {
+            let mut inner = self.cache.lock();
+            for &slot in slots {
+                if !self.filling.contains(&slot) {
+                    return Err(invalid("publishing an unreserved landed row"));
+                }
+                if !seen.insert(slot) {
+                    return Err(invalid("duplicate row slot in publish_landed"));
+                }
+                if inner.slots[slot as usize].dma_held {
+                    return Err(invalid("cannot publish row slot while DmaHold is still active"));
+                }
+            }
+            for &slot in slots {
+                inner.slots[slot as usize].state = State::Ready;
+            }
+        }
+        for &slot in slots { self.filling.remove(&slot); }
+        self.cache.published.notify_all();
+        Ok(slots.len())
+    }
+
     /// Write a reserved slot's row (`parts` total the cache width) and publish it.
     pub fn publish(&mut self, slot: u32, parts: &[&[u8]]) -> Result<()> {
         if !self.filling.contains(&slot) { return Err(invalid("publishing an unreserved row")); }
         if parts.iter().map(|p| p.len()).sum::<usize>() != self.cache.width {
             return Err(invalid("published row width differs from the cache"));
+        }
+        if self.cache.lock().slots[slot as usize].dma_held {
+            return Err(invalid("cannot CPU-publish row slot while DmaHold is still active"));
         }
         // SAFETY: `slot` is reserved by these pins and not yet published.
         unsafe { self.cache.write(slot, parts) };
@@ -306,6 +523,9 @@ impl Pins {
             if !self.filling.contains(&slot) { return Err(invalid("publishing an unreserved row")); }
             if parts[0].len() + parts[1].len() != self.cache.width {
                 return Err(invalid("published row width differs from the cache"));
+            }
+            if self.cache.lock().slots[slot as usize].dma_held {
+                return Err(invalid("cannot CPU-publish row slot while DmaHold is still active"));
             }
             // SAFETY: `slot` is reserved by these pins and not yet published.
             unsafe { self.cache.write(slot, &parts) };
@@ -514,6 +734,195 @@ mod tests {
         let rows = 2 * 24;
         assert!(hits > rows, "the old denominator reproduces the >100 % shape");
         assert!(100 * hits / rows > 100, "the old ratio reads {} %", 100 * hits / rows);
-        assert!(100 * hits / distinct <= 100, "the new ratio cannot exceed 100 %");
+        assert_eq!(100 * hits / distinct <= 100, true);
+    }
+
+    /// RFC #425 R2 B1 & §4c: dropping `Pins` while a `DmaHold` is still alive MUST mark the
+    /// slots `Failed`, unindex them, and wake waiters immediately WITHOUT pushing them to `free`;
+    /// the slots stay strictly unreusable until `DmaHold::drop` runs after CQE or `#408` drain.
+    #[test]
+    fn dma_hold_keeps_failed_slots_unreusable_when_pins_drop_first() {
+        let cache = RowCache::with_capacity(4, 3, [2, 1], Arc::new(TableStats::default())).unwrap();
+        let (mut filler, lookups) = cache.acquire(&[100, 101], RowClass::Prefill);
+        let Lookup::Fill(s0) = lookups[0] else { panic!() };
+        let Lookup::Fill(s1) = lookups[1] else { panic!() };
+        let hold = filler.hold_for_dma(&[s0, s1]).unwrap();
+        // DmaHold is `Send + 'static` (can pass straight into `RemoteArenaEngine::submit`).
+        fn assert_transfer_hold<T: Send + 'static>(_: &T) {}
+        assert_transfer_hold(&hold);
+
+        // A waiter joins slot s0 while DMA is in flight.
+        let (waiter, wait_lookups) = cache.acquire(&[100], RowClass::Decode);
+        assert_eq!(wait_lookups, [Lookup::Wait(s0)]);
+        let handle = std::thread::spawn(move || {
+            let ok = waiter.wait(s0);
+            drop(waiter);
+            ok
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        // Drop `Pins` BEFORE `DmaHold`!
+        drop(filler);
+
+        // Waiter wakes immediately with `false` (slot Failed) and drops its pin.
+        assert!(!handle.join().unwrap());
+
+        // Both s0 and s1 are unindexed and DMA-quarantined — NOT in `free`!
+        assert_eq!(cache.dma_held_slots(), 2);
+        assert_eq!(cache.dma_quarantined_slots(), 2);
+        assert_eq!(cache.room(RowClass::Prefill), 1); // only 1 of 3 slots remains usable!
+
+        // Reserving row 100 again MUST NOT reuse s0 or s1; it takes the single remaining slot s2,
+        // and a second row gets `Uncached` because s0 and s1 are quarantined until `DmaHold` drops!
+        let (mut other, other_lookups) = cache.acquire(&[100, 200], RowClass::Prefill);
+        let Lookup::Fill(s2) = other_lookups[0] else { panic!("expected Fill for remaining slot") };
+        assert_ne!(s2, s0);
+        assert_ne!(s2, s1);
+        assert_eq!(other_lookups[1], Lookup::Uncached, "quarantined DMA slots must stay unreusable");
+        other.publish(s2, &[&99u32.to_le_bytes()]).unwrap();
+        drop(other);
+
+        // Even with s2 evictable, trying to reserve 2 rows simultaneously can only take s2;
+        // s0 and s1 remain quarantined while `hold` is alive!
+        let (probe, probe_lookups) = cache.acquire(&[300, 301], RowClass::Prefill);
+        assert_eq!(probe_lookups[0], Lookup::Fill(s2));
+        assert_eq!(probe_lookups[1], Lookup::Uncached);
+        drop(probe);
+
+        // Now CQE / `#408` drain completes and drops `DmaHold`: s0 and s1 return cleanly to `free`.
+        drop(hold);
+        assert_eq!(cache.dma_held_slots(), 0);
+        assert_eq!(cache.dma_quarantined_slots(), 0);
+        assert_eq!(cache.room(RowClass::Prefill), 2);
+        let (after, after_lookups) = cache.acquire(&[400, 401], RowClass::Prefill);
+        assert!(matches!(after_lookups[0], Lookup::Fill(_)));
+        assert!(matches!(after_lookups[1], Lookup::Fill(_)));
+        drop(after);
+    }
+
+    /// Waiter outliving `DmaHold`: slot must NOT be freed while waiter still holds a pin,
+    /// and must be freed cleanly once waiter finally drops.
+    #[test]
+    fn dma_hold_dropped_before_waiter_unpins_frees_slot_once_on_waiter_drop() {
+        let cache = RowCache::with_capacity(4, 2, [1, 1], Arc::new(TableStats::default())).unwrap();
+        let (mut filler, lookups) = cache.acquire(&[77], RowClass::Prefill);
+        let Lookup::Fill(s0) = lookups[0] else { panic!() };
+        let hold = filler.hold_for_dma(&[s0]).unwrap();
+        let (waiter, wait_lookups) = cache.acquire(&[77], RowClass::Decode);
+        assert_eq!(wait_lookups, [Lookup::Wait(s0)]);
+
+        drop(filler);
+        assert!(!waiter.wait(s0));
+        // Waiter still holds pin -> not quarantined yet (still pinned by Decode).
+        assert_eq!(cache.dma_quarantined_slots(), 0);
+        assert_eq!(cache.dma_held_slots(), 1);
+
+        // Drop DmaHold while waiter still pinned: slot must stay pinned (not pushed to free).
+        drop(hold);
+        assert_eq!(cache.dma_held_slots(), 0);
+        assert_eq!(cache.lock().held, [0, 1]);
+        assert_eq!(cache.lock().free.len(), 1);
+
+        // Now waiter drops -> slot freed exactly once!
+        drop(waiter);
+        assert_eq!(cache.lock().held, [0, 0]);
+        assert_eq!(cache.lock().free.len(), 2);
+    }
+
+    #[test]
+    fn publish_landed_flips_state_zero_copy_and_refuses_active_dma_hold() {
+        let cache = RowCache::with_capacity(8, 4, [2, 2], Arc::new(TableStats::default())).unwrap();
+        let (mut pins, lookups) = cache.acquire(&[10, 11], RowClass::Prefill);
+        let Lookup::Fill(s0) = lookups[0] else { panic!() };
+        let Lookup::Fill(s1) = lookups[1] else { panic!() };
+        let hold = pins.hold_for_dma(&[s0, s1]).unwrap();
+
+        // Simulate HCA DMA writing directly into `base + slot * width`.
+        let p0 = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let p1 = [9u8, 10, 11, 12, 13, 14, 15, 16];
+        unsafe {
+            std::ptr::copy_nonoverlapping(p0.as_ptr(), cache.backing_ptr().add(cache.slot_offset(s0)), 8);
+            std::ptr::copy_nonoverlapping(p1.as_ptr(), cache.backing_ptr().add(cache.slot_offset(s1)), 8);
+        }
+
+        // Cannot publish while `DmaHold` is still alive!
+        assert!(pins.publish_landed(&[s0, s1]).is_err());
+        assert!(pins.publish(s0, &[&p0]).is_err());
+
+        // CQE arrives -> `DmaHold` drops -> zero-copy `publish_landed` flips state to Ready!
+        drop(hold);
+        assert_eq!(pins.publish_landed(&[s0, s1]).unwrap(), 2);
+        assert_eq!(pins.row(s0), &p0);
+        assert_eq!(pins.row(s1), &p1);
+        drop(pins);
+
+        // Subsequent reader hits zero-copy landed bytes.
+        let (hit_pins, hits) = cache.acquire(&[10, 11], RowClass::Decode);
+        assert_eq!(hits, [Lookup::Ready(s0), Lookup::Ready(s1)]);
+        assert_eq!(hit_pins.row(s0), &p0);
+        assert_eq!(hit_pins.row(s1), &p1);
+    }
+
+    #[test]
+    fn capacity_must_be_at_least_sum_of_shares_and_extra_capacity_retains_more_rows() {
+        let stats = Arc::new(TableStats::default());
+        assert!(RowCache::with_capacity(4, 3, [2, 2], Arc::clone(&stats)).is_err());
+        let cache = RowCache::with_capacity(4, 6, [2, 2], Arc::clone(&stats)).unwrap();
+        assert_eq!(cache.capacity(), 6);
+        assert_eq!(cache.share(RowClass::Prefill), 2);
+        assert_eq!(cache.share(RowClass::Decode), 2);
+        // Fill 6 distinct rows in 3 waves of 2 (within prefill share 2): zero evictions!
+        for base in [0u64, 2, 4] {
+            let (mut p, l) = cache.acquire(&[base, base + 1], RowClass::Prefill);
+            fill(&mut p, &l, &[base, base + 1]);
+        }
+        assert_eq!(stats.cache_evictions.load(Ordering::Relaxed), 0);
+        let (p, hits) = cache.acquire(&[0, 1, 2, 3, 4, 5], RowClass::Prefill);
+        assert!(hits.iter().all(|h| matches!(h, Lookup::Ready(_))));
+        drop(p);
+    }
+
+    #[test]
+    fn thp_backing_opt_in_enforces_strict_2mib_alignment_and_refuses_4kib_fallback() {
+        use cuteafd_ffi::thp_arena::{ThpArenaError, ThpSystem};
+        use std::ffi::c_void;
+
+        struct MockThp {
+            enabled: String,
+        }
+        impl ThpSystem for MockThp {
+            fn base_page_size(&self) -> std::result::Result<usize, ThpArenaError> { Ok(4096) }
+            fn read_thp_enabled(&self) -> std::result::Result<String, ThpArenaError> { Ok(self.enabled.clone()) }
+            fn read_hpage_pmd_size(&self) -> std::result::Result<u64, ThpArenaError> { Ok(2 * 1024 * 1024) }
+            fn read_meminfo(&self) -> std::result::Result<String, ThpArenaError> {
+                Ok("MemTotal: 196608000 kB\nMemFree: 100000000 kB\nMemAvailable: 120000000 kB\nInactive(file): 30000000 kB\nCommitLimit: 200000000 kB\nCommitted_AS: 1000000 kB\n".into())
+            }
+            fn read_zoneinfo(&self) -> std::result::Result<String, ThpArenaError> {
+                Ok("Node 0, zone Normal\n  pages free 10000\n        low 100\n        high 200\n".into())
+            }
+            fn read_overcommit_memory(&self) -> std::result::Result<i32, ThpArenaError> { Ok(0) }
+            fn memlock_limit_bytes(&self) -> std::result::Result<Option<u64>, ThpArenaError> { Ok(None) }
+            fn read_self_smaps(&self) -> std::result::Result<String, ThpArenaError> { Ok(String::new()) }
+            fn read_self_smaps_for(&self, start: usize, bytes: usize) -> std::result::Result<String, ThpArenaError> {
+                let kib = bytes / 1024;
+                Ok(format!("{start:x}-{:x} rw-p 00000000 00:00 0\nSize: {kib} kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: {kib} kB\nAnonHugePages: {kib} kB\nVmFlags: rd wr mr mw me ac hg\n", start + bytes))
+            }
+            unsafe fn collapse_huge_pages(&self, _: *mut c_void, _: usize) -> std::result::Result<(), ThpArenaError> { Ok(()) }
+        }
+
+        let tag = cuteafd_core::remote_arena::engram_row_cache_owner_tag();
+        // THP disabled -> fails closed (no 4 KiB fallback!).
+        let disabled = MockThp { enabled: "always madvise [never]\n".into() };
+        assert!(RowCache::with_thp_backing_system(264, 64, [32, 32], Arc::new(TableStats::default()), tag, &disabled).is_err());
+
+        // Healthy THP -> allocates strict 2 MiB-aligned backing.
+        let healthy = MockThp { enabled: "always [madvise] never\n".into() };
+        let cache = RowCache::with_thp_backing_system(264, 64, [32, 32], Arc::new(TableStats::default()), tag, &healthy).unwrap();
+        assert!(cache.is_thp());
+        assert_eq!(cache.backing_ptr() as usize % cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES, 0);
+        assert_eq!(cache.backing_bytes(), cuteafd_core::remote_arena::REMOTE_ARENA_THP_BYTES);
+        assert_eq!(cache.logical_bytes(), 64 * 264);
+        cache.set_mr_registered(true);
+        cache.set_mr_registered(false);
     }
 }

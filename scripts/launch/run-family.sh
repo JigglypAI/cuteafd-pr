@@ -673,6 +673,13 @@ v41_l2_prefetch="$(get L2_PREFETCH)"
 # a smaller cap that holds the scales (about 6 GiB) preloads those alone.
 v41_engram_warm="$(get ENGRAM_WARM off)"
 case "$v41_engram_warm" in on|off) ;; *) release_die "ENGRAM_WARM must be on or off" ;; esac
+# ENGRAM_PLACEMENT (auto|local|spark; default auto): auto uses Spark RemoteArenas only when
+# local preload leaves Engram bytes un-preloaded and every Spark commits; spark suppresses
+# local preload and refuses ENGRAM_WARM=on (RFC #425 R2 §5).
+v41_engram_placement="$(get ENGRAM_PLACEMENT auto)"
+case "$v41_engram_placement" in auto|local|spark) ;; *) release_die "ENGRAM_PLACEMENT must be auto, local or spark" ;; esac
+[[ "$v41_engram_placement" != spark || "$v41_engram_warm" != on ]] ||
+  release_die "ENGRAM_PLACEMENT=spark cannot be combined with ENGRAM_WARM=on"
 case "$RTX_GPUS" in auto|1|2) ;; *) release_die "RTX_GPUS must be auto, 1, or 2" ;; esac
 [[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == all || "$RTX_EXPERT_LAYERS" =~ ^[0-9]+$ ]] ||
   release_die "DeepSeek V4.1 RTX_EXPERT_LAYERS must be auto, all or a non-negative layer count"
@@ -1228,6 +1235,7 @@ args+=("${draft_policy_args[@]}")
 [[ "$TP2_DSPARK_EXPERTS" != on ]] || args+=(--tp2-dspark-experts)
 [[ -z "$v41_l2_prefetch" ]] || args+=(--l2-prefetch "$v41_l2_prefetch")
 [[ "$v41_engram_warm" != on ]] || args+=(--engram-warm)
+[[ "${v41_engram_placement:-auto}" == auto ]] || args+=(--engram-placement "$v41_engram_placement")
 release_serving_docker_args
 docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \
   --security-opt "seccomp=$repo_root/docker/seccomp-code-bench.json" \

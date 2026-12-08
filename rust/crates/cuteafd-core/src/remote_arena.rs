@@ -37,6 +37,16 @@ pub const OWNER_REMOTE_ARENA_KV: &str = "remote-arena/kv";
 pub const OWNER_REMOTE_ARENA_ENGRAM: &str = "remote-arena/engram";
 /// Named owner label for NIC/kernel `ib_umem` + MTT registration overhead (`MemoryKind::Transport`).
 pub const OWNER_REMOTE_ARENA_REGISTRATION: &str = "remote-arena/registration";
+/// Named owner label for V4.1 coordinator pinned Engram RowCache (data + metadata, RFC §2, I6).
+pub const OWNER_V41_ENGRAM_ROW_CACHE: &str = "v41/engram-row-cache";
+/// Named owner label for V4.1 per-lane registered Uncached Engram scratch (RFC §4c, I6).
+pub const OWNER_V41_ENGRAM_UNCACHED_SCRATCH: &str = "v41/engram-uncached-scratch";
+/// Byte-exact spot-check row count per Engram column after RDMA fill (RFC §4b).
+pub const ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN: usize = 1024;
+/// Packed `[weight|scale]` byte width of one FP8 Engram row (256 weight + 8 scale).
+pub const ENGRAM_FP8_ROW_BYTES: usize = 264;
+/// Packed `[weight|scale]` byte width of one NVFP4 Engram row (128 weight + 16 scale).
+pub const ENGRAM_NVFP4_ROW_BYTES: usize = 144;
 
 /// Logical owner of a Spark-side RemoteArena backing (RFC §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -71,6 +81,88 @@ pub const fn registration_owner_tag() -> Tag {
     Tag::new(MemoryKind::Transport, OWNER_REMOTE_ARENA_REGISTRATION)
 }
 
+/// Tag for V4.1 coordinator pinned Engram RowCache (`v41/engram-row-cache`).
+pub const fn engram_row_cache_owner_tag() -> Tag {
+    Tag::new(MemoryKind::Workspace, OWNER_V41_ENGRAM_ROW_CACHE)
+}
+
+/// Tag for V4.1 per-lane registered Uncached Engram scratch (`v41/engram-uncached-scratch`).
+pub const fn engram_uncached_scratch_owner_tag() -> Tag {
+    Tag::new(MemoryKind::Staging, OWNER_V41_ENGRAM_UNCACHED_SCRATCH)
+}
+
+/// Requested V4.1 Engram table placement (`ENGRAM_PLACEMENT`, RFC #425 R2 §5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngramPlacementMode {
+    #[default]
+    Auto,
+    Local,
+    Spark,
+}
+
+impl EngramPlacementMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Local => "local",
+            Self::Spark => "spark",
+        }
+    }
+}
+
+impl std::fmt::Display for EngramPlacementMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for EngramPlacementMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "local" => Ok(Self::Local),
+            "spark" => Ok(Self::Spark),
+            other => Err(format!(
+                "invalid ENGRAM_PLACEMENT `{other}`: must be auto, local, or spark"
+            )),
+        }
+    }
+}
+
+/// Effective runtime V4.1 Engram placement after admission resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResolvedEngramPlacement {
+    Local,
+    Spark,
+}
+
+impl ResolvedEngramPlacement {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Spark => "spark",
+        }
+    }
+}
+
+impl std::fmt::Display for ResolvedEngramPlacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Typed resolution outcome for `ENGRAM_PLACEMENT` with one human-readable reason (RFC §5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngramPlacementDecision {
+    pub requested: EngramPlacementMode,
+    pub resolved: ResolvedEngramPlacement,
+    pub reason: String,
+}
+
 /// Typed errors for RemoteArena geometry, registration overhead, and alignment math.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RemoteArenaContractError {
@@ -82,6 +174,10 @@ pub enum RemoteArenaContractError {
     InvalidBasePageSize { page_bytes: u64 },
     #[error("RemoteArena arithmetic overflow")]
     Overflow,
+    #[error("invalid RemoteArena Engram column layout: {detail}")]
+    InvalidColumnLayout { detail: String },
+    #[error("RemoteArena Engram row {row} out of range for layer {layer} ({rows} rows)")]
+    RowOutOfRange { layer: usize, row: u64, rows: u64 },
 }
 
 /// Models NIC/kernel registration metadata overhead (`remote-arena/registration`) strictly as
@@ -440,6 +536,301 @@ pub fn decide_two_phase(
     }
 }
 
+/// Byte-balanced assignment of one Engram `(layer, column)` into a Spark rank's RemoteArena
+/// (RFC #425 R2 §4b). All offsets are 64-bit byte offsets from the rank's IOVA-0 arena base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngramColumnAssignment {
+    pub layer: usize,
+    pub column: usize,
+    pub row_start: u64,
+    pub row_count: u64,
+    pub rank: usize,
+    pub remote_base_offset: u64,
+    pub byte_len: u64,
+}
+
+/// Resolved 64-bit RemoteArena byte address for one Engram row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteRowLocation {
+    pub rank: usize,
+    pub column: usize,
+    pub row_in_column: u64,
+    pub remote_offset: u64,
+    pub row_bytes: u32,
+}
+
+/// Deterministic column-to-Spark rank byte map covering all Engram layers (RFC §4b).
+///
+/// Supports both FP8 (`264 B/row = 256 weight + 8 scale`) and NVFP4 (`144 B/row = 128 weight + 16 scale`)
+/// packed `[weight|scale]` rows. Columns are assigned greedily by byte length (LPT, tie-broken
+/// deterministically by `(layer, column)`) to the least-loaded Spark rank, and every rank receives
+/// the same 2 MiB THP-aligned [`Self::per_rank_arena_bytes`] grant for two-phase admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngramColumnMap {
+    row_bytes: usize,
+    num_ranks: usize,
+    layers: Vec<Vec<EngramColumnAssignment>>,
+    layer_rows: Vec<u64>,
+    rank_used_bytes: Vec<u64>,
+    per_rank_arena_bytes: usize,
+}
+
+impl EngramColumnMap {
+    /// Builds the official DeepSeek V4.1 column map over layers 1 and 14 (`engram.rs:64-75`)
+    /// for `row_bytes` (`ENGRAM_FP8_ROW_BYTES = 264` or `ENGRAM_NVFP4_ROW_BYTES = 144`).
+    pub fn for_v41(row_bytes: usize, num_ranks: usize) -> Result<Self, RemoteArenaContractError> {
+        let primes = crate::engram_column_primes();
+        let layer_slices: [&[u64]; 2] = [&primes[0][..], &primes[1][..]];
+        Self::from_layer_columns(&layer_slices, row_bytes, num_ranks)
+    }
+
+    /// Builds a column-to-Spark rank byte map for arbitrary per-layer column row counts
+    /// (used directly by both official V4.1 and compact deterministic CPU tests).
+    pub fn from_layer_columns(
+        layer_columns: &[&[u64]],
+        row_bytes: usize,
+        num_ranks: usize,
+    ) -> Result<Self, RemoteArenaContractError> {
+        if layer_columns.is_empty() {
+            return Err(RemoteArenaContractError::InvalidColumnLayout {
+                detail: "at least one Engram layer is required".into(),
+            });
+        }
+        if num_ranks == 0 {
+            return Err(RemoteArenaContractError::InvalidColumnLayout {
+                detail: "at least one Spark rank is required".into(),
+            });
+        }
+        if row_bytes == 0 || u32::try_from(row_bytes).is_err() {
+            return Err(RemoteArenaContractError::InvalidColumnLayout {
+                detail: format!("invalid Engram row_bytes {row_bytes}"),
+            });
+        }
+
+        #[derive(Clone, Copy)]
+        struct PendingCol {
+            layer: usize,
+            column: usize,
+            row_start: u64,
+            row_count: u64,
+            byte_len: u64,
+        }
+
+        let mut pending = Vec::new();
+        let mut layer_rows = Vec::with_capacity(layer_columns.len());
+        let mut layer_col_counts = Vec::with_capacity(layer_columns.len());
+        for (layer, cols) in layer_columns.iter().enumerate() {
+            if cols.is_empty() {
+                return Err(RemoteArenaContractError::InvalidColumnLayout {
+                    detail: format!("Engram layer {layer} has zero columns"),
+                });
+            }
+            let mut row_cursor = 0u64;
+            for (column, &row_count) in cols.iter().enumerate() {
+                if row_count == 0 {
+                    return Err(RemoteArenaContractError::InvalidColumnLayout {
+                        detail: format!("Engram layer {layer} column {column} has zero rows"),
+                    });
+                }
+                let byte_len = row_count
+                    .checked_mul(row_bytes as u64)
+                    .ok_or(RemoteArenaContractError::Overflow)?;
+                pending.push(PendingCol {
+                    layer,
+                    column,
+                    row_start: row_cursor,
+                    row_count,
+                    byte_len,
+                });
+                row_cursor = row_cursor
+                    .checked_add(row_count)
+                    .ok_or(RemoteArenaContractError::Overflow)?;
+            }
+            layer_rows.push(row_cursor);
+            layer_col_counts.push(cols.len());
+        }
+
+        // LPT greedy assignment by byte length (descending), tie-broken by `(layer, column)` ascending.
+        pending.sort_by(|a, b| {
+            b.byte_len
+                .cmp(&a.byte_len)
+                .then_with(|| a.layer.cmp(&b.layer))
+                .then_with(|| a.column.cmp(&b.column))
+        });
+
+        let mut rank_used_bytes = vec![0u64; num_ranks];
+        let mut assigned: Vec<Vec<Option<EngramColumnAssignment>>> = layer_col_counts
+            .iter()
+            .map(|&n| vec![None; n])
+            .collect();
+
+        for col in pending {
+            let (best_rank, &base_offset) = rank_used_bytes
+                .iter()
+                .enumerate()
+                .min_by_key(|&(rank, &bytes)| (bytes, rank))
+                .expect("num_ranks > 0");
+            let new_used = base_offset
+                .checked_add(col.byte_len)
+                .ok_or(RemoteArenaContractError::Overflow)?;
+            rank_used_bytes[best_rank] = new_used;
+            assigned[col.layer][col.column] = Some(EngramColumnAssignment {
+                layer: col.layer,
+                column: col.column,
+                row_start: col.row_start,
+                row_count: col.row_count,
+                rank: best_rank,
+                remote_base_offset: base_offset,
+                byte_len: col.byte_len,
+            });
+        }
+
+        let layers: Vec<Vec<EngramColumnAssignment>> = assigned
+            .into_iter()
+            .map(|cols| cols.into_iter().map(|c| c.expect("assigned")).collect())
+            .collect();
+
+        let max_used = rank_used_bytes.iter().copied().max().unwrap_or(0);
+        let thp = REMOTE_ARENA_THP_BYTES as u64;
+        let rem = max_used % thp;
+        let aligned_u64 = if rem == 0 {
+            max_used
+        } else {
+            max_used
+                .checked_add(thp - rem)
+                .ok_or(RemoteArenaContractError::Overflow)?
+        };
+        let per_rank_arena_bytes =
+            usize::try_from(aligned_u64).map_err(|_| RemoteArenaContractError::Overflow)?;
+
+        Ok(Self {
+            row_bytes,
+            num_ranks,
+            layers,
+            layer_rows,
+            rank_used_bytes,
+            per_rank_arena_bytes,
+        })
+    }
+
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    pub fn num_ranks(&self) -> usize {
+        self.num_ranks
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn layer_rows(&self, layer: usize) -> Option<u64> {
+        self.layer_rows.get(layer).copied()
+    }
+
+    pub fn layer_columns(&self, layer: usize) -> Option<&[EngramColumnAssignment]> {
+        self.layers.get(layer).map(Vec::as_slice)
+    }
+
+    pub fn all_columns(&self) -> impl Iterator<Item = &EngramColumnAssignment> {
+        self.layers.iter().flat_map(|cols| cols.iter())
+    }
+
+    pub fn rank_used_bytes(&self, rank: usize) -> Option<u64> {
+        self.rank_used_bytes.get(rank).copied()
+    }
+
+    pub fn total_payload_bytes(&self) -> u64 {
+        self.rank_used_bytes.iter().copied().sum()
+    }
+
+    /// Uniform 2 MiB THP-aligned arena size allocated on every Spark rank.
+    pub fn per_rank_arena_bytes(&self) -> usize {
+        self.per_rank_arena_bytes
+    }
+
+    /// Two-phase `RemoteArenaGrant` for `remote-arena/engram` on every Spark rank.
+    pub fn per_rank_grant(&self) -> RemoteArenaGrant {
+        RemoteArenaGrant {
+            owner: RemoteArenaOwner::Engram,
+            bytes: self.per_rank_arena_bytes,
+        }
+    }
+
+    /// Per-rank named Spark ledger accounting (`remote-arena/engram` + `remote-arena/registration`,
+    /// `other_bytes == 0`).
+    pub fn per_rank_accounting(
+        &self,
+        base_page_bytes: u64,
+    ) -> Result<RemoteArenaAccounting, RemoteArenaContractError> {
+        let arena_bytes = self.per_rank_arena_bytes as u64;
+        let reg = registration_overhead_bytes(
+            arena_bytes,
+            base_page_bytes,
+            REMOTE_ARENA_THP_BYTES as u64,
+        )?;
+        Ok(RemoteArenaAccounting::for_arena(
+            RemoteArenaOwner::Engram,
+            arena_bytes,
+            reg,
+        ))
+    }
+
+    /// Resolves `(layer, row)` to its exact 64-bit `(rank, remote_offset)` inside the Spark arena.
+    pub fn locate(&self, layer: usize, row: u64) -> Result<RemoteRowLocation, RemoteArenaContractError> {
+        let cols = self.layers.get(layer).ok_or_else(|| {
+            RemoteArenaContractError::InvalidColumnLayout {
+                detail: format!("Engram layer {layer} out of range (layers={})", self.layers.len()),
+            }
+        })?;
+        let rows = self.layer_rows[layer];
+        if row >= rows {
+            return Err(RemoteArenaContractError::RowOutOfRange { layer, row, rows });
+        }
+        let idx = cols.partition_point(|c| c.row_start <= row);
+        debug_assert!(idx > 0);
+        let col = &cols[idx - 1];
+        let row_in_column = row - col.row_start;
+        debug_assert!(row_in_column < col.row_count);
+        let byte_delta = row_in_column
+            .checked_mul(self.row_bytes as u64)
+            .ok_or(RemoteArenaContractError::Overflow)?;
+        let remote_offset = col
+            .remote_base_offset
+            .checked_add(byte_delta)
+            .ok_or(RemoteArenaContractError::Overflow)?;
+        Ok(RemoteRowLocation {
+            rank: col.rank,
+            column: col.column,
+            row_in_column,
+            remote_offset,
+            row_bytes: self.row_bytes as u32,
+        })
+    }
+
+    /// Deterministic `min(row_count, 1024)` distinct global row IDs spanning `col`, always
+    /// including both endpoints (`row_start` and `row_start + row_count - 1`) plus uniform
+    /// interior coverage for the post-fill byte-exact spot-check (RFC §4b).
+    pub fn spot_check_rows(col: &EngramColumnAssignment) -> Vec<u64> {
+        let count = col.row_count.min(ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN as u64) as usize;
+        if count == 0 {
+            return Vec::new();
+        }
+        if col.row_count <= ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN as u64 {
+            return (col.row_start..col.row_start + col.row_count).collect();
+        }
+        let span = u128::from(col.row_count - 1);
+        let denom = (ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN - 1) as u128;
+        let mut out = Vec::with_capacity(ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN);
+        for i in 0..ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN {
+            let local = ((i as u128 * span) / denom) as u64;
+            out.push(col.row_start + local);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +1014,91 @@ mod tests {
         let json = serde_json::to_string(&refusal).unwrap();
         let parsed: RemoteArenaRefusal = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, refusal);
+    }
+
+    #[test]
+    fn engram_column_map_balances_fp8_and_nvfp4_across_6_ranks_with_64bit_offsets() {
+        for (row_bytes, expected_total) in [
+            (
+                ENGRAM_FP8_ROW_BYTES,
+                (crate::ENGRAM_ROWS[0] + crate::ENGRAM_ROWS[1]) * 264,
+            ),
+            (
+                ENGRAM_NVFP4_ROW_BYTES,
+                (crate::ENGRAM_ROWS[0] + crate::ENGRAM_ROWS[1]) * 144,
+            ),
+        ] {
+            let map = EngramColumnMap::for_v41(row_bytes, 6).unwrap();
+            assert_eq!(map.num_layers(), 2);
+            assert_eq!(map.num_ranks(), 6);
+            assert_eq!(map.row_bytes(), row_bytes);
+            assert_eq!(map.total_payload_bytes(), expected_total);
+            assert_eq!(map.per_rank_arena_bytes() % REMOTE_ARENA_THP_BYTES, 0);
+
+            // Every rank holds exactly 8 of the 48 official columns.
+            let mut per_rank_cols = [0usize; 6];
+            for col in map.all_columns() {
+                per_rank_cols[col.rank] += 1;
+                assert!(
+                    col.remote_base_offset + col.byte_len <= map.per_rank_arena_bytes() as u64
+                );
+            }
+            assert_eq!(per_rank_cols, [8; 6]);
+
+            // 64-bit locate checks: first and last row of every column, including offsets > 2^31.
+            let mut saw_above_2gib = false;
+            for col in map.all_columns() {
+                let first = map.locate(col.layer, col.row_start).unwrap();
+                assert_eq!(first.rank, col.rank);
+                assert_eq!(first.column, col.column);
+                assert_eq!(first.row_in_column, 0);
+                assert_eq!(first.remote_offset, col.remote_base_offset);
+                assert_eq!(first.row_bytes as usize, row_bytes);
+
+                let last_row = col.row_start + col.row_count - 1;
+                let last = map.locate(col.layer, last_row).unwrap();
+                assert_eq!(last.rank, col.rank);
+                assert_eq!(
+                    last.remote_offset,
+                    col.remote_base_offset + (col.row_count - 1) * row_bytes as u64
+                );
+                if last.remote_offset > (1u64 << 31) {
+                    saw_above_2gib = true;
+                }
+
+                // Spot-check sample returns exact 1,024 strictly increasing distinct rows covering endpoints.
+                let sample = EngramColumnMap::spot_check_rows(col);
+                assert_eq!(sample.len(), ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN);
+                assert_eq!(sample[0], col.row_start);
+                assert_eq!(*sample.last().unwrap(), last_row);
+                assert!(sample.windows(2).all(|w| w[0] < w[1]));
+            }
+            assert!(saw_above_2gib, "official 31.5 GiB arena must exercise >2 GiB 64-bit offsets");
+
+            // Accounting has zero other_bytes and named remote-arena/engram + registration owners.
+            let acc = map.per_rank_accounting(4096).unwrap();
+            assert_eq!(acc.other_bytes(), 0);
+            assert_eq!(acc.engram_bytes, map.per_rank_arena_bytes() as u64);
+            assert_eq!(acc.kv_bytes, 0);
+            assert!(acc.registration_bytes > 0);
+            assert!(acc.registration_bytes < REMOTE_ARENA_CENSUS_TOLERANCE_BYTES);
+
+            // Out-of-range row fails closed.
+            assert!(matches!(
+                map.locate(0, crate::ENGRAM_ROWS[0]),
+                Err(RemoteArenaContractError::RowOutOfRange { layer: 0, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn engram_placement_mode_parses_strict_values() {
+        use std::str::FromStr;
+        assert_eq!(EngramPlacementMode::default(), EngramPlacementMode::Auto);
+        assert_eq!(EngramPlacementMode::from_str("auto").unwrap(), EngramPlacementMode::Auto);
+        assert_eq!(EngramPlacementMode::from_str("local").unwrap(), EngramPlacementMode::Local);
+        assert_eq!(EngramPlacementMode::from_str("spark").unwrap(), EngramPlacementMode::Spark);
+        assert!(EngramPlacementMode::from_str("AUTO").is_err());
+        assert!(EngramPlacementMode::from_str("remote").is_err());
     }
 }
