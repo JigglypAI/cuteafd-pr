@@ -94,9 +94,7 @@ impl<'a> Attention<'a> {
             && global.pages > 0 && global.pages <= i32::MAX as usize,
             "Inkling 2 Mini page geometry differs");
         let mut buffers = self.common(b)?;
-        let record_bytes = self.format.record_bytes(KV_HEADS, HEAD_DIM);
-        let cache = global.pages.checked_mul(PAGE_ROWS)
-            .and_then(|n| n.checked_mul(record_bytes))
+        let cache = global.pages.checked_mul(self.format.page_bytes(KV_HEADS, HEAD_DIM, PAGE_ROWS))
             .context("Inkling 2 Mini cache extent overflow")?;
         ensure!(global.tables > 0, "Inkling 2 Mini page table bank empty");
         let table_bytes = global.tables.checked_mul(global.table_width)
@@ -157,6 +155,10 @@ fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, format: Kv, c
         && spec.capacity_rows as usize == capacity,
         "Inkling 2 Mini attention export ABI/capacity differs");
     let g = &spec.geometry;
+    if let Some(layout) = format.bms_layout() {
+        ensure!(kind == Kind::Global, "Inkling Mini BMS is global-only");
+        crate::inkling2::records::BmsGeometry::new(true, 1, layout)?.validate(layout, g)?;
+    }
     let global_decode = kind == Kind::Global && route == Route::Decode;
     for (key, value) in [
         ("heads", HEADS),
@@ -323,4 +325,19 @@ mod tests {
             "inkling2_mini_kv_pack_i8_i4_bf16_v2");
     }
 
+
+    #[test]
+    fn bms_actual_native_reader_contracts() {
+        let specs = crate::inkling2::records::native_bms_reader_specs("inkling2_mini");
+        assert_eq!(specs.len(), 6);
+        for mut spec in specs {
+
+            let route = if spec.geometry["route"] == "decode" { Route::Decode } else { Route::Prefill };
+            let format = if spec.geometry["kv_format"] == "i4m" { Kv::I4m } else { Kv::I8I4m };
+            let cap = spec.capacity_rows as usize;
+            assert!(validate_manifest(&spec, Kind::Global, route, format, cap).is_ok(), "{}", spec.name);
+            spec.geometry["page_stride_bytes"] = 0.into();
+            assert!(validate_manifest(&spec, Kind::Global, route, format, cap).is_err());
+        }
+    }
 }

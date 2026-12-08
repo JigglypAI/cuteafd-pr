@@ -3,6 +3,7 @@ pub mod admission;
 pub mod config;
 pub mod experts;
 pub mod execution;
+pub mod bms;
 pub mod weight_layout;
 pub mod verify;
 pub mod conv;
@@ -28,6 +29,10 @@ pub fn selected_target_program(name: &str, mini: bool, parts: usize, decode_rows
         return false;
     };
     let tp = if parts == 2 { "_tp2" } else { "" };
+    if op.starts_with("bms_seal_") {
+        return global.bms_layout().is_some() && ["bms_seal_kv", "bms_seal_from_kv"].into_iter()
+            .any(|stem| op == format!("{stem}_{}{tp}", global.program_tag()));
+    }
     if op.starts_with("kv_pack_") {
         return [swa, global].into_iter().any(|format|
             ["bf16", "f32"].into_iter().any(|precision|
@@ -54,8 +59,19 @@ pub fn selected_target_program(name: &str, mini: bool, parts: usize, decode_rows
 pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, mini: bool,
     parts: usize, decode_rows: usize, global: cuteafd_core::GqaRowServingLayout,
     swa: cuteafd_core::GqaRowServingLayout) -> anyhow::Result<()> {
-    execution::validate_global_format(global)?;
     execution::validate_swa_format(swa)?;
+    if let Some(layout) = global.bms_layout() {
+        // Native records may be present before page owners/commit/prefix wiring
+        // lands. Diagnose the exact absent/corrupt records first, but never
+        // accidentally serve a BMS layout through a K1 row owner.
+        validate_bms_target_records(manifest, mini, parts, decode_rows, layout)?;
+        return Err(cuteafd_core::BmsEngineNotWired {
+            family: if mini { "inkling2_mini" } else { "inkling2" },
+            key: "GQA_KV_CACHE", choice: layout.label(),
+            gap: "Inkling BMS staging, separate seal ABIs, page ownership and exact mark/restore are not wired",
+        }.into());
+    }
+    execution::validate_global_format(global)?;
     if global.legacy().is_some() && swa.legacy().is_some() {
         return Ok(());
     }
@@ -85,6 +101,39 @@ pub fn validate_integer_target_records(manifest: Option<&serde_json::Value>, min
     }
     for name in required {
         anyhow::ensure!(seen.contains(name.as_str()), "{family}: missing selected integer target export {name}");
+    }
+    Ok(())
+}
+
+/// Candidate inventory for an exact native Inkling BMS head partition.
+/// Runtime admission remains fail-closed in `validate_integer_target_records`.
+pub fn validate_bms_target_records(manifest: Option<&serde_json::Value>, mini: bool,
+    parts: usize, decode_rows: usize, layout: cuteafd_core::GqaBmsKvLayout) -> anyhow::Result<()> {
+    cuteafd_ffi::inkling2::records::BmsGeometry::new(mini, parts, layout)?;
+    anyhow::ensure!((1..=128).contains(&decode_rows), "Inkling BMS decode capacity outside native range");
+    let family = if mini { "inkling2_mini" } else { "inkling2" };
+    let tp = if parts == 2 { "_tp2" } else { "" };
+    let tag = layout.program_tag();
+    let cap = execution::replay_capacity(decode_rows);
+    let mut names = vec![
+        format!("{family}_kv_pack_{tag}_bf16_v2{tp}"),
+        format!("{family}_kv_pack_{tag}_f32_v2{tp}"),
+        format!("{family}_global_attention_prefill_{tag}_v2_m4096{tp}"),
+        format!("{family}_global_attention_decode_{tag}_v2_m{cap}{tp}"),
+        format!("{family}_bms_seal_kv_{tag}{tp}"),
+        format!("{family}_bms_seal_from_kv_{tag}{tp}"),
+    ];
+    if mini && cap == 128 {
+        names.push(format!("{family}_global_attention_decode_{tag}_v2_m64"));
+    }
+    let entries = manifest.and_then(|m| m["programs"].as_array()).map(Vec::as_slice).unwrap_or_default();
+    cuteafd_core::require_bms_exported(family, "GQA_KV_CACHE", layout.label(), &names,
+        |name| entries.iter().any(|entry| entry["name"] == name))?;
+    for name in names {
+        let mut matches = entries.iter().filter(|entry| entry["name"] == name);
+        let entry = matches.next().expect("required BMS name");
+        anyhow::ensure!(matches.next().is_none(), "{family}: duplicate BMS target export {name}");
+        cuteafd_ffi::inkling2::records::validate_entry(&name, entry)?;
     }
     Ok(())
 }
@@ -123,6 +172,57 @@ mod program_selection_tests {
                     for rows in [64, 128] {
                         assert!(validate_integer_target_records(Some(&manifest), mini, parts,
                             rows, layout, Layout::I8).unwrap_err().to_string().contains("BMS"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inkling_bms_native_records_and_refusal() -> anyhow::Result<()> {
+        use cuteafd_core::{GqaBmsKvLayout, BmsEngineNotWired};
+        // Actual offline SM120 compiler/header records, not synthetic fixtures.
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/inkling2_bms_records.json"))?;
+        let entries = manifest["programs"].as_array().unwrap();
+        assert_eq!(entries.len(), 42);
+        for entry in entries {
+            let name = entry["name"].as_str().unwrap();
+            cuteafd_ffi::inkling2::records::validate_entry(name, entry)?;
+            for field in ["page_stride_bytes", "header_bytes", "staging_row_bytes", "kv_bms_page_version"] {
+                let mut bad = entry.clone();
+                bad["geometry"][field] = 0.into();
+                assert!(cuteafd_ffi::inkling2::records::validate_entry(name, &bad).is_err(), "{name} {field}");
+            }
+            for field in ["dtype", "shape", "role"] {
+                let mut bad = entry.clone();
+                bad["pointers"][0][field] = "wrong".into();
+                assert!(cuteafd_ffi::inkling2::records::validate_entry(name, &bad).is_err(), "{name} {field}");
+            }
+            let mut bad = entry.clone();
+            bad["scalars"][0]["type"] = "float32".into();
+            assert!(cuteafd_ffi::inkling2::records::validate_entry(name, &bad).is_err(), "{name} scalar");
+        }
+        for (mini, parts) in [(false,1), (false,2), (true,1)] {
+            for (layout, global) in [(GqaBmsKvLayout::I4m,Layout::I4m), (GqaBmsKvLayout::I8I4m,Layout::I8I4m)] {
+                for rows in [64, 128] {
+                    validate_bms_target_records(Some(&manifest),mini,parts,rows,layout)?;
+                    let err = validate_integer_target_records(Some(&manifest),mini,parts,rows,global,Layout::I8).unwrap_err();
+                    assert!(err.downcast_ref::<BmsEngineNotWired>().is_some(), "{err}");
+                    for (index, entry) in entries.iter().enumerate() {
+                        let name = entry["name"].as_str().unwrap();
+                        let mut missing = manifest.clone();
+                        missing["programs"].as_array_mut().unwrap().remove(index);
+                        let result = validate_bms_target_records(Some(&missing),mini,parts,rows,layout);
+                        let selected = selected_target_program(name,mini,parts,rows,global,Layout::I8);
+                        assert_eq!(result.is_err(), selected, "{name}: selected={selected}, result={result:?}");
+                        assert!(!selected_target_program(name,mini,parts,rows,Layout::I8,Layout::I8));
+                        if selected {
+                            let mut duplicate = manifest.clone();
+                            duplicate["programs"].as_array_mut().unwrap().push(entry.clone());
+                            assert!(validate_bms_target_records(Some(&duplicate),mini,parts,rows,layout).is_err());
+                        }
                     }
                 }
             }

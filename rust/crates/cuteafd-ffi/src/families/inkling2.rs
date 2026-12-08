@@ -128,7 +128,7 @@ impl<'a> Attention<'a> {
             && global.pages > 0 && global.pages <= i32::MAX as usize,
             "Inkling page geometry differs");
         let mut buffers = self.common(b)?;
-        let cache = global.pages.checked_mul(PAGE_ROWS).and_then(|n| n.checked_mul(self.format.record_bytes(8 / self.head_parts, 128)))
+        let cache = global.pages.checked_mul(self.format.page_bytes(8 / self.head_parts, 128, PAGE_ROWS))
             .context("Inkling cache extent overflow")?;
         let stride = global.table_width;
         let tables = global.tables;
@@ -166,6 +166,10 @@ fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, format: Kv, p
         && spec.scalar_kinds == scalars && spec.capacity_rows as usize == capacity,
         "Inkling attention export ABI/capacity differs");
     let g = &spec.geometry;
+    if let Some(layout) = format.bms_layout() {
+        ensure!(kind == Kind::Global, "Inkling BMS is global-only");
+        records::BmsGeometry::new(false, parts, layout)?.validate(layout, g)?;
+    }
     let global_decode = kind == Kind::Global && route == Route::Decode;
     for (key, value) in [("heads", 48 / parts), ("kv_heads", 8 / parts), ("head_dim", 128), ("record_elems", 2048 / parts),
         ("record_bytes", format.record_bytes(8 / parts, 128)), ("cache_abi", 2),
@@ -330,4 +334,19 @@ mod tests {
             "inkling2_kv_pack_i8_i4_f32_v2_tp2");
     }
 
+
+    #[test]
+    fn bms_actual_native_reader_contracts() {
+        let specs = crate::inkling2::records::native_bms_reader_specs("inkling2");
+        assert_eq!(specs.len(), 12);
+        for mut spec in specs {
+            let parts = if spec.name.ends_with("_tp2") { 2 } else { 1 };
+            let route = if spec.geometry["route"] == "decode" { Route::Decode } else { Route::Prefill };
+            let format = if spec.geometry["kv_format"] == "i4m" { Kv::I4m } else { Kv::I8I4m };
+            let cap = spec.capacity_rows as usize;
+            assert!(validate_manifest(&spec, Kind::Global, route, format, parts, cap).is_ok(), "{}", spec.name);
+            spec.geometry["page_stride_bytes"] = 0.into();
+            assert!(validate_manifest(&spec, Kind::Global, route, format, parts, cap).is_err());
+        }
+    }
 }

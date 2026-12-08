@@ -70,6 +70,8 @@ impl<'a> Producer<'a> {
         Self::load_rank(programs, op, 1)
     }
     pub fn load_rank(programs: &'a Programs<'a>, op: Op, parts: usize) -> Result<Self> {
+        ensure!(!matches!(op, Op::KvPack { format, .. } if format.bms_layout().is_some()),
+            "Inkling BMS writer requires the separate staging/launch-row ABI");
         let program = programs.program(&op.rank_name(parts)?, op.pointers())?;
         let spec = program.spec();
         let kinds: &[u8] = if matches!(op, Op::Residual { .. }) { b"iii" } else if matches!(op, Op::Convolution { .. }) { b"il" } else { b"i" };

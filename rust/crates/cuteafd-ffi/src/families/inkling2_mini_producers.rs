@@ -166,6 +166,8 @@ pub struct Producer<'a> {
 
 impl<'a> Producer<'a> {
     pub fn load(programs: &'a Programs<'a>, op: Op) -> Result<Self> {
+        ensure!(!matches!(op, Op::KvPack { format, .. } if format.bms_layout().is_some()),
+            "Inkling BMS writer requires the separate staging/launch-row ABI");
         let program = programs.program(&op.name()?, op.pointers())?;
         let spec = program.spec();
         let kinds: &[u8] = match op {
