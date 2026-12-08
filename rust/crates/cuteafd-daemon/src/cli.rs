@@ -359,6 +359,7 @@ pub(crate) enum Commands {
     Bench(crate::commands::bench::BenchArgs),
     BenchRdma(BenchRdmaArgs),
     BenchRdmaRing(BenchRdmaRingArgs),
+    BenchRemoteArena(BenchRemoteArenaArgs),
     TransportCapabilities(TransportCapabilitiesArgs),
 }
 
@@ -954,6 +955,91 @@ pub(crate) struct BenchRdmaRingArgs {
     pub(crate) native_lib: Option<PathBuf>,
     #[arg(long, default_value_t = 30_000)]
     pub(crate) timeout_ms: u64,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct BenchRemoteArenaArgs {
+    /// Execution role: `server` (Spark target) or `client` (RTX initiator).
+    #[arg(long, default_value = "client")]
+    pub(crate) mode: String,
+    /// Server listen address (`HOST:PORT`).
+    #[arg(long, default_value = "0.0.0.0:18760")]
+    pub(crate) listen: String,
+    /// Server Spark rank index (0..N-1).
+    #[arg(long, default_value_t = 0)]
+    pub(crate) rank: usize,
+    /// Comma-separated Spark server `HOST:PORT` peers for client mode.
+    #[arg(long)]
+    pub(crate) peers: Option<String>,
+    /// Server 2 MiB THP arena size in bytes (default: 1 GiB; use 33822867456 for 31.5 GiB).
+    #[arg(long, default_value_t = 1 << 30)]
+    pub(crate) arena_bytes: usize,
+    /// G0 suites to run: `all` or comma-separated `decisive,write-congestion,write-inflight-ab,gpu-ro-ab`.
+    #[arg(long, default_value = "all")]
+    pub(crate) suites: String,
+    /// CUDA device ordinal on the RTX initiator (0 = gpu0, 1 = gpu1).
+    #[arg(long, default_value_t = 0)]
+    pub(crate) cuda_device: i32,
+    /// RC QPs per RemoteArena QP set (RFC §1 default: 4).
+    #[arg(long, default_value_t = 4)]
+    pub(crate) qps: u32,
+    /// Send-queue WR window per QP (RFC §1 default: 256).
+    #[arg(long, default_value_t = 256)]
+    pub(crate) window: u32,
+    /// Warmup trials excluded from reported timing statistics.
+    #[arg(long, default_value_t = 1)]
+    pub(crate) warmup: usize,
+    /// Timed warm repetitions per cell/arm.
+    #[arg(long, default_value_t = 5)]
+    pub(crate) repeats: usize,
+    /// Comma-separated Engram 264 B READ row counts per Spark (Suite 1).
+    #[arg(long, default_value = "4,256,11008")]
+    pub(crate) engram_batches: String,
+    /// Comma-separated KV payload sizes in bytes (Suites 1-4).
+    #[arg(long, default_value = "41984,91136")]
+    pub(crate) kv_sizes: String,
+    /// KV operations per Spark rank per trial (Suites 1-4).
+    #[arg(long, default_value_t = 1024)]
+    pub(crate) kv_batch: usize,
+    /// Comma-separated concurrent Spark rank counts for Suites 2 & 3.
+    #[arg(long, default_value = "1,2,6")]
+    pub(crate) rank_counts: String,
+    /// Comma-separated `max_inflight_write_bytes` limits for Suite 3 matched interleaved A/B.
+    #[arg(long, default_value = "1048576,2097152,unbounded")]
+    pub(crate) write_limits: String,
+    /// Path to `libcuteafd_native.so` (or set `CUTEAFD_NATIVE_LIB`).
+    #[arg(long)]
+    pub(crate) native_lib: Option<PathBuf>,
+    /// Optional explicit RDMA HCA device name (e.g. `mlx5_0`).
+    #[arg(long)]
+    pub(crate) rdma_device: Option<String>,
+    /// Optional explicit RDMA port number (1-based).
+    #[arg(long)]
+    pub(crate) rdma_port: Option<u32>,
+    /// Optional explicit RoCEv2 GID index.
+    #[arg(long)]
+    pub(crate) gid_index: Option<u32>,
+    /// Sysfs root for InfiniBand/RoCE/netdev counter snapshots (default: `/sys`).
+    #[arg(long, default_value = "/sys")]
+    pub(crate) sysfs_root: PathBuf,
+    /// Output directory for `results.json` and `REPORT.md`.
+    #[arg(long, default_value = "remote-arena-g0-out")]
+    pub(crate) output_dir: PathBuf,
+    /// Control and RDMA barrier timeout in milliseconds.
+    #[arg(long, default_value_t = 60_000)]
+    pub(crate) timeout_ms: u64,
+    /// Skip startup `gpu_landing_probe` loopback check.
+    #[arg(long, default_value_t = false)]
+    pub(crate) skip_gpu_probe: bool,
+    /// Opt-in CPU loopback/mock mode driving real `RemoteArenaEngine` without RDMA/CUDA hardware.
+    #[arg(long, default_value_t = false)]
+    pub(crate) mock: bool,
+    /// Simulated Spark rank count in `--mock` mode.
+    #[arg(long, default_value_t = 6)]
+    pub(crate) mock_ranks: usize,
+    /// Simulated Spark arena bytes per rank in `--mock` mode (2 MiB-aligned).
+    #[arg(long, default_value_t = 128 * 1024 * 1024)]
+    pub(crate) mock_arena_bytes: usize,
 }
 
 

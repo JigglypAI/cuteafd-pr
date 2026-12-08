@@ -7,7 +7,9 @@ use cuteafd_core::remote_arena::{
     RemoteArenaOwner, RemoteArenaPhase1Outcome, RemoteArenaPhase1Report, RemoteArenaRefusal,
 };
 use cuteafd_ffi::remote_arena::{CuteafdRemoteArenaRegion, RemoteArenaAccess};
-use cuteafd_ffi::thp_arena::{LinuxThpSystem, ThpHostArena, ThpSystem};
+use cuteafd_ffi::thp_arena::{
+    LinuxThpSystem, SmapsVmaCheck, ThpAdmissionReport, ThpHostArena, ThpSystem,
+};
 use cuteafd_ffi::NativeLibrary;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -210,6 +212,14 @@ impl<R: ArenaRegistrar> StagedRemoteArena<R> {
         RemoteArenaAccounting::for_arena(self.owner, self.bytes() as u64, self.registration_bytes)
     }
 
+    pub fn smaps_check(&self) -> Option<SmapsVmaCheck> {
+        self.arena.as_ref().map(ThpHostArena::smaps_check)
+    }
+
+    pub fn admission(&self) -> Option<ThpAdmissionReport> {
+        self.arena.as_ref().map(ThpHostArena::admission)
+    }
+
     /// Phase 2 commit: promotes this staged arena into a committed serving arena.
     pub fn commit(mut self) -> CommittedRemoteArena<R> {
         CommittedRemoteArena {
@@ -296,6 +306,14 @@ impl<R: ArenaRegistrar> CommittedRemoteArena<R> {
 
     pub fn accounting(&self) -> RemoteArenaAccounting {
         RemoteArenaAccounting::for_arena(self.owner, self.bytes() as u64, self.registration_bytes)
+    }
+
+    pub fn smaps_check(&self) -> Option<SmapsVmaCheck> {
+        self.arena.as_ref().map(ThpHostArena::smaps_check)
+    }
+
+    pub fn admission(&self) -> Option<ThpAdmissionReport> {
+        self.arena.as_ref().map(ThpHostArena::admission)
     }
 
     pub fn as_slice(&self) -> &[u8] {

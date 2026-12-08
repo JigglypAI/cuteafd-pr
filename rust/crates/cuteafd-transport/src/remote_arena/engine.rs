@@ -325,6 +325,22 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         self.config
     }
 
+    /// Updates `max_inflight_write_bytes` between idle trials on an active engine (RFC I7 / G0
+    /// matched interleaved A/B without QP teardown or switch flow-hash re-rolls).
+    pub fn set_max_inflight_write_bytes(
+        &mut self,
+        limit: Option<usize>,
+    ) -> Result<(), RemoteArenaError> {
+        self.ensure_active()?;
+        if self.window.in_flight_wrs() != 0 || !self.pending_ops.is_empty() {
+            return Err(RemoteArenaError::InvalidArgument(
+                "cannot update max_inflight_write_bytes while operations are in flight or pending"
+                    .into(),
+            ));
+        }
+        self.config.max_inflight_write_bytes = limit;
+        Ok(())
+    }
     pub fn is_terminal(&self) -> bool {
         matches!(self.state, EngineState::Terminal { .. })
     }

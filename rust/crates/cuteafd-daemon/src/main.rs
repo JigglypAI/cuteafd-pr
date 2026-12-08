@@ -20,6 +20,7 @@ mod test_support;
 use cli::{Cli, Commands};
 use commands::bench_rdma::run_bench_rdma;
 use commands::bench_rdma_ring::run_bench_rdma_ring;
+use commands::bench_remote_arena::run_bench_remote_arena;
 use commands::doctor::run_doctor;
 use commands::plan::run_plan;
 use commands::transport_capabilities::run_transport_capabilities;
@@ -737,6 +738,7 @@ async fn run() -> Result<()> {
         Commands::Bench(args) => tokio::task::spawn_blocking(move || commands::bench::run(args)).await?,
         Commands::BenchRdma(args) => run_bench_rdma(args),
         Commands::BenchRdmaRing(args) => run_bench_rdma_ring(args),
+        Commands::BenchRemoteArena(args) => run_bench_remote_arena(args),
         Commands::TransportCapabilities(args) => run_transport_capabilities(args),
     }
 }

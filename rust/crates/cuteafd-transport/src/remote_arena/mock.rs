@@ -1758,4 +1758,52 @@ VmFlags: rd wr mr mw me ac sd hg\n",
             "PartialPost must record only the posted prefix"
         );
     }
+
+    #[test]
+    fn set_max_inflight_write_bytes_updates_when_idle_and_rejects_inflight_or_terminal() {
+        let mut backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
+        backend.auto_execute_on_post = false;
+        let rkey = backend.remote_rkey();
+        let trace = Arc::clone(&backend.trace);
+        let mut engine = RemoteArenaEngine::with_failure_sink(
+            backend,
+            EngineConfig::default(),
+            test_sink(trace),
+        )
+        .unwrap();
+
+        assert_eq!(engine.config().max_inflight_write_bytes, None);
+        engine.set_max_inflight_write_bytes(Some(1_048_576)).unwrap();
+        assert_eq!(engine.config().max_inflight_write_bytes, Some(1_048_576));
+        engine.set_max_inflight_write_bytes(Some(2_097_152)).unwrap();
+        assert_eq!(engine.config().max_inflight_write_bytes, Some(2_097_152));
+        engine.set_max_inflight_write_bytes(None).unwrap();
+        assert_eq!(engine.config().max_inflight_write_bytes, None);
+
+        // Submit an op without completing it -> update must fail closed while in flight.
+        engine
+            .submit(
+                RemoteArenaOpcode::Write,
+                vec![TransferOp {
+                    local_region: 0,
+                    local_offset: 0,
+                    remote_offset: 0,
+                    rkey,
+                    bytes: 256,
+                }],
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.set_max_inflight_write_bytes(Some(1_048_576)),
+            Err(RemoteArenaError::InvalidArgument(_))
+        ));
+
+        // Drain to terminal -> update must fail closed with Terminal.
+        let _ = engine.fail_and_drain("test terminal");
+        assert!(matches!(
+            engine.set_max_inflight_write_bytes(Some(1_048_576)),
+            Err(RemoteArenaError::Terminal { .. })
+        ));
+    }
 }

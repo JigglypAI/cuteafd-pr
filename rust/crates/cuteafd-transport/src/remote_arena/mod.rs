@@ -10,9 +10,11 @@
 //!   MR registration, Engram read-only serving re-registration, and named ledger accounting.
 //! - `mock` (`#[cfg(test)]`): deterministic in-memory mock backend & registrar for CPU fault-injection tests.
 
+pub mod counters;
 pub mod engine;
 pub mod engram;
 pub mod error;
+pub mod g0;
 pub mod lifecycle;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
