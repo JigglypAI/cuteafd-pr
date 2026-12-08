@@ -4176,7 +4176,7 @@ pub(crate) mod tests {
                 ));
             }
         }
-        assert!(pools[0].1 > pools[1].1 && pools[1].1 > pools[2].1, "larger trial cap leaves smaller KV pool: {pools:?}");
+        assert!(pools.len() == 2 && pools.windows(2).all(|pair| pair[0].1 > pair[1].1), "larger trial cap leaves smaller KV pool: {pools:?}");
 
         // Offline forecast (`cuteafd plan`) MUST reject the golden-only trial cap.
         let forecast_trial = recipe(&model, &on, forecast_budgets(&budgets), &expert, &core)?
@@ -4298,7 +4298,7 @@ pub(crate) mod tests {
             assert!(solved.pool_tokens < off.pool_tokens, "pre-KV Dual0Spark graph charge ({cap} B/rank) must shrink unpinned KV pool");
             pools.push((cap, solved.pool_tokens));
         }
-        assert!(pools[0].1 > pools[1].1 && pools[1].1 > pools[2].1, "larger Dual0Spark trial cap leaves smaller KV pool: {pools:?}");
+        assert!(pools.len() == 2 && pools.windows(2).all(|pair| pair[0].1 > pair[1].1), "larger Dual0Spark trial cap leaves smaller KV pool: {pools:?}");
 
         // Offline forecast (`cuteafd plan`) MUST reject Dual0Spark golden-only trial cap.
         let forecast_trial = recipe(&model, &on, forecast_budgets(&budgets), &expert, &core)?
@@ -4443,7 +4443,7 @@ pub(crate) mod tests {
                 pools.push((cap, solved.pool_tokens));
             }
             assert!(
-                pools[0].1 > pools[1].1 && pools[1].1 > pools[2].1,
+                pools.len() == 2 && pools.windows(2).all(|pair| pair[0].1 > pair[1].1),
                 "{label}: larger trial cap leaves smaller KV pool: {pools:?}"
             );
 
