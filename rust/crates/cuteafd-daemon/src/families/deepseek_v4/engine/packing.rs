@@ -38,7 +38,10 @@ pub(super) fn coordinator_inventory(family: &str, split: Option<&str>, rows: usi
     // preparation do not execute in packed prefill; no row role is inferred for them.
     let required = cuteafd_core::coordinator_programs::CoordinatorPrograms { family, split_family: split }
         .v4_required(rows as u64, rows as u64).into_iter()
-        .filter(|name| !name.contains("_decode_") && !name.ends_with("_block_fp8_scale_prep"))
+        .filter(|name| !name.contains("_decode_") && !name.ends_with("_block_fp8_scale_prep")
+            && !name.ends_with(&format!("_router_scores_m{rows}"))
+            && !name.ends_with(&format!("_compressor_continuation_c4_m{rows}"))
+            && !name.ends_with(&format!("_compressor_continuation_c128_m{rows}")))
         .chain(context.then(|| [format!("{family}_paged_staging_gather_c4"),
             format!("{family}_paged_staging_gather_index")]).into_iter().flatten())
         .collect::<Vec<_>>();
@@ -291,10 +294,10 @@ impl<'a> Engine<'a> {
                 self.context_units.borrow_mut()[0][rank] = context.clone();
             }
             self.attention_front(0, layer, &self.weights.layers[layer], &member.tables,
-                &member.views[0], w, rows, self.prefill_rows, pre)?;
+                &member.views[0], w, rows, super::StepPhase::Prefill, pre)?;
             if let Some(w1) = w1 {
                 self.attention_front(1, layer, &self.peer()?.layers[layer], &member.tables,
-                    &member.views[1], w1, rows, self.prefill_rows, pre)?;
+                    &member.views[1], w1, rows, super::StepPhase::Prefill, pre)?;
                 self.attention_sum(0, layer, 0, w, rows)?;
                 self.attention_sum(1, layer, 0, w1, rows)?;
             }
@@ -330,13 +333,13 @@ impl<'a> Engine<'a> {
                     total * self.cfg.dim * 2, self.stream_of(rank)) }
             })?;
             let weights = if rank == 0 { &self.weights.layers[layer] } else { &self.peer()?.layers[layer] };
-            self.attention_back(rank, layer, false, weights, lane, work, rows, self.prefill_rows, work.delta.buffer.ptr)?;
+            self.attention_back(rank, layer, super::StepPhase::Prefill, weights, lane, work, rows, work.delta.buffer.ptr)?;
             if rank == 1 {
                 self.run_on(1, weights.ffn_split, &format!("shared_ffn_m{}", self.prefill_kernel_rows), &[
                     ("x", work.y.buffer.ptr), ("w13", weights.ptr("w13")?), ("w13_scale", weights.ptr("w13_scale")?),
                     ("w2", weights.ptr("w2")?), ("w2_scale", weights.ptr("w2_scale")?),
                     ("out", lane.shared.buffer.ptr), ("scratch", work.scratch.buffer.ptr)], &[rows])?;
-                if self.tp2_layer(layer) { self.tp2_experts(1, layer, 0, work, total)?; }
+                if self.tp2_layer(layer) { self.tp2_experts(1, layer, 0, work, total, false)?; }
                 else {
                     self.exchange()?.push(1, slot(layer, true, 0), lane.shared.buffer.ptr, total * self.cfg.dim * 2)?;
                     self.record_peer(1, "ffn", slot(layer, true, 0), true, layer, 0);

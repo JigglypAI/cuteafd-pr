@@ -69,11 +69,21 @@ fn pro_bucket_reserve_requires_the_measured_topology() {
     ] {
         check(&unmeasured, EXACT, None);
     }
-    for (decode_graphs, decode_rows) in [(false, 64), (true, 65)] {
+    for (decode_graphs, decode_rows) in [(false, 64), (true, 129)] {
         let forced = V4Inputs { decode_graph_buckets: BucketsMode::On, decode_graphs, decode_rows, ..input.clone() };
         let error = prepare(&forced).err().expect("unsupported forced buckets").to_string();
-        assert!(error.contains("requires decode graphs and at most 64"), "{error}");
+        assert!(error.contains("requires decode graphs and at most 128"), "{error}");
     }
+    let wide = V4Inputs { decode_graph_buckets: BucketsMode::On, decode_rows: 128, spark_decode_rows: 128, ..input.clone() };
+    let wide_expected: [u64; 2] = crate::serving_capacity::v4_graphs::v4_reserves_for_rows(2, true, true, 128)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(wide_expected[0] > EXACT[0] && wide_expected[1] > EXACT[1],
+        "wide m128 reserve must scale above m64 exact reserve: {wide_expected:?} vs {EXACT:?}");
+    check(&wide, wide_expected, None);
+    let wide_auto = V4Inputs { decode_graph_buckets: BucketsMode::Auto, decode_rows: 128, spark_decode_rows: 128, ..input.clone() };
+    check(&wide_auto, wide_expected, None);
 }
 
 #[test]
