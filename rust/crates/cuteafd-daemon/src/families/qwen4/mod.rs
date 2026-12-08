@@ -753,8 +753,11 @@ mod weight_representation_tests {
             let rows_arg = rows.to_string();
             let waves_arg = waves.to_string();
             let parsed = args(&["--shared-only", "--prefill-units", &rows_arg, "--prefill-waves", &waves_arg])?;
+            // This seam stops at admission inputs; graph mode resolves only after the
+            // selected programs and graph cache are configured by the serve loop.
             let shape = crate::commands::bench::assert_resolved_family_seam("qwen4",
-                &["max-context-tokens", "pool-tokens", "slots", "mtp", "rtx-expert-layers", "attention-plan-rows", "decode-rows"], || {
+                &["max-context-tokens", "pool-tokens", "slots", "mtp", "rtx-expert-layers", "attention-plan-rows", "decode-rows",
+                    "decode-graph-buckets"], || {
                     crate::commands::bench::fixture_prefix().resolve_entries(16);
                     let cfg = Qwen4Config::from_hf(&cuteafd_loader::plan::testing::qwen4_config(48))?;
                     let inputs = admission::inputs(&parsed, &cfg, 48, false, None, Some((160, true)), 0)?;
