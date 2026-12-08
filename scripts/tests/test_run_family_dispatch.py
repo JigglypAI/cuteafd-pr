@@ -2767,4 +2767,23 @@ def test_qwen_bucket_mode_and_packing_reach_plan_and_serve(tmp_path, family, mod
         assert _kv_flag(command, "--decode-graph-buckets") == mode
         assert _kv_flag(command, "--prefill-packing") == "exact"
 
+def test_qwen_moe_auto_encoder_fallback_keeps_exact_graph_owner(tmp_path):
+    config = _qwen4_moe_config()
+    config["vision_config"] = {"model_type": "qwen4_vision"}
+    plan = {"placement_supported": True, "fits": True, "max_image_tokens": 1024,
+            "encoder_plan_hash": "ab" * 32, "encoder": {"kind": {"kind": "off"}, "replicas": []}}
+    keys = ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\n"
+            "DECODE_GRAPHS=on\nVISION=auto\nPREFILL_PACKING=exact\n")
+    result = _family_launch_result(tmp_path / "auto", config, "Qwen/Qwen4-35B-A3B-FP8",
+                                   keys + "DECODE_GRAPH_BUCKETS=auto\n", encoder_plan=plan, root_launcher=True)
+    assert result.returncode == 0, result.stderr
+    plan_args = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    serve = next(line for line in result.stderr.splitlines() if "serve-qwen4 --snapshot" in line)
+    assert _kv_flag(plan_args, "--decode-graph-buckets") == "off"
+    assert _kv_flag(serve, "--decode-graph-buckets") == "off"
+    assert _kv_flag(serve, "--vision") == "off"
+    refused = _family_launch_result(tmp_path / "on", config, "Qwen/Qwen4-35B-A3B-FP8",
+                                    keys + "DECODE_GRAPH_BUCKETS=on\n", encoder_plan=plan, root_launcher=True)
+    assert refused.returncode != 0 and "requires VISION=off" in refused.stderr
+
 

@@ -18,6 +18,12 @@ pub(crate) fn layout(report: &mut PlanReport, model: &dyn super::super::FamilyMo
             "Use SPECULATOR=off; executing multiple native MTP layers requires a new executor.");
         return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![] };
     }
+    if options.qwen_kv.bms_layout().is_some()
+        && options.decode_graph_buckets == crate::serving_capacity::decode_graph_buckets::BucketsMode::On {
+        let what = "Qwen4 BMS live decode is unqualified".to_string();
+        report.refuse_placement(what.clone(), "Set DECODE_GRAPH_BUCKETS=auto or off for BMS KV.");
+        return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![what] };
+    }
     if options.qwen_kv.bms_layout().is_some() && options.native_mtp_layers > 0 {
         let what = "Qwen4 BMS KV cache refuses native MTP (RFC #402 C2); set SPECULATOR=off".to_string();
         report.refuse_placement(what.clone(), "Set SPECULATOR=off when using GQA_KV_CACHE=i4m or i8:i4m.");

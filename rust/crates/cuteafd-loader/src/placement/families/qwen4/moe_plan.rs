@@ -2613,7 +2613,7 @@ pub(crate) mod tests {
     use cuteafd_core::{DType, PhysicalKvLayout as _};
     use serde_json::{json, Value};
 
-    fn shape() -> Shape {
+    pub(super) fn shape() -> Shape {
         Shape {
             live_core: false,
             rtx: 1,
