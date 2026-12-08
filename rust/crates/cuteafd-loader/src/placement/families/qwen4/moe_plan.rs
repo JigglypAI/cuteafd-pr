@@ -4176,7 +4176,7 @@ pub(crate) mod tests {
                 ));
             }
         }
-        assert!(pools.len() == 2 && pools.windows(2).all(|pair| pair[0].1 > pair[1].1), "larger trial cap leaves smaller KV pool: {pools:?}");
+        assert!(pools[0].1 > pools[1].1 && pools[1].1 > pools[2].1, "larger trial cap leaves smaller KV pool: {pools:?}");
 
         // Offline forecast (`cuteafd plan`) MUST reject the golden-only trial cap.
         let forecast_trial = recipe(&model, &on, forecast_budgets(&budgets), &expert, &core)?
