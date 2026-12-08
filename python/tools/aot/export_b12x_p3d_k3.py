@@ -7,6 +7,10 @@ from functools import partial
 from pathlib import Path
 import sys
 
+# The placement worker also loads exporters by file path, not just as scripts.
+_aot_dir = str(Path(__file__).resolve().parent)
+if _aot_dir not in sys.path:
+    sys.path.insert(0, _aot_dir)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
 
@@ -131,6 +135,8 @@ def programs(geometries, decode_rows, prefill_rows):
                         add(family, f"kv_pack_{tag}_{dtype_tag}_v2{suffix}", "kv_pack",
                             compile_inkling2_kv_pack_aot, params)
                         work[-1][3]["input_dtype"] = str(dtype).removeprefix("torch.")
+            from export_b12x_inkling_bms import programs as inkling_bms_programs
+            work.extend(inkling_bms_programs(family, decode_rows, prefill_rows))
         else:
             from b12x.integration.cuteafd import minimax
             from b12x.integration.cuteafd.minimax import compile_minimax_kv_pack_aot
