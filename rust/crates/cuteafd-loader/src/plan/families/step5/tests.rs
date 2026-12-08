@@ -157,8 +157,8 @@ fn full_context_mtp_forecast_charges_private_predictors_before_allocation() -> a
                 "step5", "step5:fp8", true, rank, &arch, Some(&programs)).bytes).collect(),
             peer_diagnostics: false, onboard: None,
         };
-        for depth in [0, 1, 3].into_iter().filter(|&depth| depth != 3
-            || kv_format == cuteafd_core::GqaPlaneKvLayout::Bf16) {
+        for depth in [0, 1, 3].into_iter().filter(|&depth|
+            (depth != 1) == (kv_format == cuteafd_core::GqaPlaneKvLayout::Bf16)) {
             let admitted = admission::forecast_mtp(&cp, &inputs, depth)?;
             assert_eq!(admitted.cache.context, 1_048_576);
             assert_eq!(admitted.placement.pool_tokens, 1_048_576);

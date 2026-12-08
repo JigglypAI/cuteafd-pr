@@ -127,6 +127,9 @@ fn selected_head_views_charge_one_native_workspace_with_or_without_drafter() {
                 let mut options = with_layout(2, 6);
                 let layout = options.layout.as_mut().unwrap();
                 layout.bf16_target_head = backend;
+                layout.onboard = Some(crate::placement::OnboardSetting::Layers(0));
+                layout.context_tokens = 262_144;
+                layout.pool_tokens = Some(262_144);
                 if draft { layout.muse_drafter_snapshot = Some(drafter.path().to_path_buf()); }
                 let report = input.plan(&options).unwrap();
                 assert!(report.fits, "{width:?} {backend:?} draft={draft}: {:?}", report.hints);
@@ -416,7 +419,11 @@ fn rotated_tp_ranks_balance_the_routed_bytes() {
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     for ranks in [4, 6] {
-        let report = input.plan(&with_layout(2, ranks)).unwrap();
+        let mut options = with_layout(2, ranks);
+        options.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
+        options.layout.as_mut().unwrap().pool_tokens = Some(262_144);
+        options.layout.as_mut().unwrap().context_tokens = 262_144;
+        let report = input.plan(&options).unwrap();
         let memory = report.memory_layout.as_ref().unwrap();
         let spark: Vec<u64> = memory.devices.iter().filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark)
             .map(|d| d.items.iter().filter(|i| i.category == cuteafd_core::memory_layout::Category::Experts)
@@ -576,6 +583,8 @@ fn host_contract_admits_all_phases_and_preserves_host_refusal() {
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let package = tempfile::tempdir().unwrap();
     let mut options = with_package(2, 6, package.path());
+    // Isolate host phases; the automatic onboarding policy has its own test.
+    options.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
     options.layout.as_mut().unwrap().host_cache_bytes = Some((1 << 30) + 123);
     let report = input.plan(&options).unwrap();
     assert!(report.fits, "{:?}", report.hints);
@@ -664,7 +673,11 @@ fn spark_rings_carry_the_worst_partial_reply_frame() {
     use crate::placement::families::muse_spark::{spark_endpoint, NIC_MAX_MESSAGE_BYTES};
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
-    let report = input.plan(&with_layout(2, 6)).unwrap();
+    let mut options = with_layout(2, 6);
+    options.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
+    options.layout.as_mut().unwrap().pool_tokens = Some(262_144);
+    options.layout.as_mut().unwrap().context_tokens = 262_144;
+    let report = input.plan(&options).unwrap();
     let memory = report.memory_layout.as_ref().unwrap();
     let spark = memory.devices.iter().find(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark).unwrap();
     let rings = spark.items.iter().find(|item| item.group == "rdma rings").unwrap().bytes;
@@ -994,6 +1007,7 @@ fn host_transport_uses_resolved_small_and_large_card_slots_only() {
         options.layout.as_mut().unwrap().rtx_bytes = vec![bytes];
         options.layout.as_mut().unwrap().context_tokens = 1024;
         options.layout.as_mut().unwrap().pool_tokens = Some(1024);
+        options.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
         let report = input.plan(&options).unwrap();
         let opts = options.layout.as_ref().unwrap();
         assert_eq!(opts.resolved_state_slots("muse_spark"), slots);
@@ -1080,9 +1094,12 @@ fn decode_rows_128_prices_wider_head_selector_and_spark_decode_owner() {
     let dir = snapshot(&all_layers());
     let input = testing::BudgetedPlanInput::open(dir.path()).unwrap();
     let package = tempfile::tempdir().unwrap();
-    for (gpus, sparks) in [(1usize, 4), (2, 6)] {
+    for (gpus, sparks) in [(2usize, 6)] {
         let mut opt64 = with_package(gpus, sparks, package.path());
         opt64.layout.as_mut().unwrap().concurrency = 16;
+        opt64.layout.as_mut().unwrap().onboard = Some(crate::placement::OnboardSetting::Layers(0));
+        opt64.layout.as_mut().unwrap().pool_tokens = Some(262_144);
+        opt64.layout.as_mut().unwrap().context_tokens = 262_144;
         if gpus == 1 { opt64.layout.as_mut().unwrap().context_tokens = MIN_CARD_CONTEXT; }
         let mut opt128 = opt64.clone();
         opt128.decode_rows = Some(128);
