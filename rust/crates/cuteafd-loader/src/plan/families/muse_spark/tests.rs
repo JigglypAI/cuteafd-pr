@@ -441,7 +441,7 @@ fn rotated_tp_ranks_balance_the_routed_bytes() {
 fn layout_picks_its_spark_range_and_onboards_by_default() { plan_matrix(2); }
 
 #[test]
-fn layout_admits_one_rtx_at_minimum_and_qualified_worlds() { plan_matrix(1); }
+fn layout_plans_every_spark_world_on_one_rtx() { plan_matrix(1); }
 
 /// Automatic context follows the admitted pool (default `i8` reaches 1M on one
 /// RTX); an explicit 1M pin under BF16 still reports the typed capacity shortfall.
@@ -473,7 +473,8 @@ fn automatic_context_fits_one_rtx_and_full_context_pin_reports_shortfall() {
     assert!(hint.contains("pass a lower explicit context"), "{hint}");
 }
 
-/// The plan matrix (#923) of one coordinator column: every Spark world the
+/// The plan matrix (#923): every one-RTX Spark world for the full gate; a
+/// qualified two-RTX witness in the merge gate. Every Spark world the
 /// shared range data gives the width; each packages (no 'no layout' hint),
 /// and the worlds at or above the minimum fit.
 fn plan_matrix(column: usize) {
@@ -482,7 +483,7 @@ fn plan_matrix(column: usize) {
     let worlds = crate::plan::experts::spark_worlds(super::PACKAGE, 4096);
     assert_eq!(worlds, [2, 3, 4, 5, 6, 7, 8], "range data for muse:exl3-k45");
     let package = tempfile::tempdir().unwrap();
-    for (rtx, ranks) in worlds.iter().copied().filter(|ranks| if column == 1 { *ranks == 4 } else { *ranks == 6 }).map(|ranks| (column, ranks)) {
+    for (rtx, ranks) in worlds.iter().copied().filter(|ranks| column == 1 || *ranks == 6).map(|ranks| (column, ranks)) {
         let mut options = with_package(rtx, ranks, package.path());
         if column == 1 { options.layout.as_mut().unwrap().context_tokens = MIN_CARD_CONTEXT; }
         let report = input.plan(&options).unwrap();
