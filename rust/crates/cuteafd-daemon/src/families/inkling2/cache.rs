@@ -134,10 +134,16 @@ impl<'a> CacheBank<'a> {
     }
     pub fn copy_page_rows(&self, from: usize, to: usize, rows: usize) -> Result<()> {
         ensure!(from != to && (1..=64).contains(&rows), "Inkling page tail copy aliases or exceeds page");
-        let bytes = self.layout.page_bytes / 64 * rows;
-        let copies = self.layout.global_layers.iter().map(|&layer|
-            Ok((0, view(self.page(layer, to)?, 0, bytes)?, view(self.page(layer, from)?, 0, bytes)?)))
-            .collect::<Result<Vec<_>>>()?;
+        let spans = cuteafd_loader::families::inkling2::bms::copy_page_spans(
+            self.layout.kv_format, 8 / self.layout.head_parts, 128, self.layout.page_bytes, rows)?;
+        let mut copies = Vec::new();
+        for &layer in &self.layout.global_layers {
+            let src = self.page(layer, from)?;
+            let dst = self.page(layer, to)?;
+            for span in &spans {
+                copies.push((0, view(dst, span.start, span.len())?, view(src, span.start, span.len())?));
+            }
+        }
         // SAFETY: physical page IDs are distinct; the retained bank owns every
         // source/destination until the shared prefix fence drains.
         unsafe { self.copies.copy_d2d(&copies) }
@@ -318,6 +324,9 @@ impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
         if copy.owner.is_some() { return Err("Inkling whole-rank pages have no parity owner".into()); }
         for bank in self.banks() { bank.copy_page_rows(copy.from as usize, copy.to as usize, copy.rows)?; }
         Ok(())
+    }
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.bank.layout.kv_format.bms_layout().is_some() { cuteafd_core::bms_write_frontier(len) } else { len }
     }
     fn drain(&self) -> Result<(), cuteafd_engine::prefix::BoxError> {
         for bank in self.banks() { bank.drain()?; }

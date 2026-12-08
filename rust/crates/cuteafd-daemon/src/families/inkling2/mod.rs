@@ -4,6 +4,7 @@ mod graphs;
 pub(crate) mod weights;
 pub(crate) mod owners;
 pub(crate) mod cache;
+pub(crate) mod bms;
 pub(crate) mod experts;
 pub(crate) mod layers;
 pub(crate) mod head;

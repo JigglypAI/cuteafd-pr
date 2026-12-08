@@ -230,19 +230,16 @@ impl<'a> CacheBank<'a> {
             from != to && (1..=64).contains(&rows),
             "Inkling 2 Mini page tail copy aliases or exceeds page"
         );
-        let bytes = self.layout.page_bytes / 64 * rows;
-        let copies = self
-            .layout
-            .global_slots
-            .iter()
-            .map(|&slot| {
-                Ok((
-                    0,
-                    view(self.page(slot, to)?, 0, bytes)?,
-                    view(self.page(slot, from)?, 0, bytes)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let spans = cuteafd_loader::families::inkling2::bms::copy_page_spans(
+            self.layout.kv_format, 8, 128, self.layout.page_bytes, rows)?;
+        let mut copies = Vec::new();
+        for &slot in &self.layout.global_slots {
+            let src = self.page(slot, from)?;
+            let dst = self.page(slot, to)?;
+            for span in &spans {
+                copies.push((0, view(dst, span.start, span.len())?, view(src, span.start, span.len())?));
+            }
+        }
         // SAFETY: physical page IDs are distinct; retained bank owns every buffer.
         unsafe { self.copies.copy_d2d(&copies) }
     }
@@ -561,6 +558,9 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
         Ok(())
     }
 
+    fn write_frontier(&self, len: usize) -> usize {
+        if self.bank.layout.kv_format.bms_layout().is_some() { cuteafd_core::bms_write_frontier(len) } else { len }
+    }
     fn drain(&self) -> Result<(), cuteafd_engine::prefix::BoxError> {
         self.bank.drain()?;
         if let Some(draft) = &self.draft {

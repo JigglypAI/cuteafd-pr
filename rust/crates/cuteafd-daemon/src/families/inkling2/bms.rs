@@ -1,0 +1,298 @@
+//! Family-local lifecycle preparation for Small head TP1/TP2 and Mini TP1.
+//! No activation: the loader's direct layouts and launch gate still refuse
+//! BMS. This rank owner is constructed only after admission is wired.
+use crate::shared::{
+    bms_kernels::{bind_seals, copy_open_page, seal_names, staging_slot_stride, ProgramSealer,
+        RankSealer, SealLayer, SealOwner},
+    bms_seal::{commit_seals, seal_commits, BmsPageSealer, BmsSeal, PrefillSealer},
+    memory::{device::{Allocation, Stream}, Tag},
+    prefix::{view, PrefixCopies},
+};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{prefill_stages, prefill_unit_end, GqaBmsKvLayout, KV_BMS_LAUNCH_ROWS_OWNER,
+    KV_BMS_SEAL_LIST_OWNER, KV_BMS_STAGING_OWNER};
+use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer};
+use cuteafd_loader::families::inkling2::bms::BmsOwners;
+use std::{collections::BTreeSet, ops::Range, rc::Rc};
+
+/// Both checkpoints visit the same 48 logical cache layers, with eight
+/// global pools (Mini's physical weights repeat, its cache visits do not).
+pub(crate) const GLOBAL_VISITS: [usize; 8] = [5,11,17,23,29,35,41,47];
+
+fn global_index(layer: usize) -> Result<usize> {
+    GLOBAL_VISITS.iter().position(|&visit| visit == layer).context("Inkling BMS requested for local cache visit")
+}
+
+/// Every row/pool is the caller's admitted geometry. Per-rank storage owns
+/// the three named BMS allocations; the cache bank owns the global page pools.
+pub(crate) struct RankBms<'a> {
+    // The bound sealer must drop before its stream and dependent storage.
+    sealer: ProgramSealer<'a>,
+    stream: Rc<Stream<'a>>,
+    pub plan: BmsOwners,
+    staging: Allocation<'a>,
+    rows: Allocation<'a>,
+    _list: Allocation<'a>,
+}
+
+impl<'a> RankBms<'a> {
+    /// Construct for the exact admitted rank and bind the approved shared
+    /// owner-driven sealer. Callers charge these three owners before allocation.
+    ///
+    /// # Safety
+    /// All eight pools belong to the rank's cache bank, have the native
+    /// page stride and outlive this owner and all queued uses. No unrelated
+    /// producer or copy can mutate these pools while the sealed writes run.
+    pub unsafe fn allocate_and_bind(programs: &Programs<'a>, stream: Rc<Stream<'a>>,
+        mini: bool, parts: usize, layout: GqaBmsKvLayout, plan: BmsOwners,
+        pool_pages: usize, pools: &[(usize, Buffer)]) -> Result<Self> {
+        let device = stream.device;
+        let expected = cuteafd_ffi::inkling2::records::BmsGeometry::new(mini, parts, layout)?;
+        ensure!(expected == plan.geometry && plan.staging.layers == GLOBAL_VISITS.len()
+            && plan.staging.channels == expected.channels
+            && plan.launch_rows.channels == expected.channels, "Inkling BMS rank plan geometry differs");
+        ensure!(pools.len() == GLOBAL_VISITS.len() && pools.iter().map(|(visit,_)| *visit).eq(GLOBAL_VISITS),
+            "Inkling BMS requires eight global cache visits in order");
+        let pool_bytes = expected.page.stride().checked_mul(pool_pages).context("Inkling BMS pool extent overflow")?;
+        ensure!(pool_pages > 0 && pool_pages <= i32::MAX as usize && pools.iter().all(|(_,b)|
+            b.bytes == pool_bytes && b.device_id == device.id && b.flags == 0 && !b.ptr.is_null() && b.ptr as usize % 16 == 0),
+            "Inkling BMS physical pool extent/device differs");
+        let owner = SealOwner::Rows { layout, kv_heads: expected.kv_heads, k_dim:128, v_dim:128 };
+        ensure!(owner.geometry().page == expected.page && owner.channels() == expected.channels,
+            "Inkling BMS rank seal owner differs");
+        let prefix = if mini { "inkling2_mini" } else { "inkling2" };
+        let suffix = format!("{}{}",layout.program_suffix(),if parts == 2 {"_tp2"} else {""});
+        let bound = bind_seals(device,programs,prefix,&suffix,owner)?;
+        let alloc = |name: &str, bytes: u64, tag: &'static str| -> Result<Allocation<'a>> {
+            let _owner = cuteafd_ffi::memory_ledger::owner(name);
+            Allocation::new(device,usize::try_from(bytes)?,Tag::kv(tag))
+        };
+        let staging = alloc(KV_BMS_STAGING_OWNER,plan.staging.bytes()?,"inkling/kv-bms-staging")?;
+        let rows = alloc(KV_BMS_LAUNCH_ROWS_OWNER,plan.launch_rows.bytes()?,"inkling/kv-bms-launch-rows")?;
+        let list = alloc(KV_BMS_SEAL_LIST_OWNER,plan.seal_list.bytes()?,"inkling/kv-bms-seal-list")?;
+        let mut layers: Vec<Option<SealLayer>> = (0..48).map(|_| None).collect();
+        for (index,&(visit,pool)) in pools.iter().enumerate() {
+            let span = plan.layer_staging(index)?;
+            layers[visit] = Some(SealLayer { staging: view(staging.buffer,span.start,span.len())?.ptr,
+                rows: rows.buffer.ptr,pools:vec![pool] });
+        }
+        // SAFETY: the caller retains the pools; this owner retains the
+        // stream, list, packed launch rows and every layer's staging slices.
+        // All buffers and bound programs are on device with checked extents.
+        let rank = unsafe { RankSealer::new(device,stream.raw,bound,list.buffer,
+            staging_slot_stride(plan.staging)?,layers)? };
+        Ok(Self {sealer:ProgramSealer::new(vec![rank]),stream,plan,staging,rows,_list:list})
+    }
+
+    /// Global writer views for this logical cache visit, with the complete
+    /// slot-strided staging extent (not one layer's contiguous 64 rows alone).
+    pub fn writer_buffers(&self, layer: usize) -> Result<(Buffer,Buffer)> {
+        let span = self.plan.layer_staging(global_index(layer)?)?;
+        Ok((view(self.staging.buffer,span.start,span.len())?,self.rows.buffer))
+    }
+
+    pub fn sealer(&self) -> &dyn BmsPageSealer { &self.sealer }
+
+    pub fn seal_commits(&self, seals: &[BmsSeal]) -> Result<()> {
+        seal_commits(&self.sealer,seals)
+    }
+
+    /// # Safety
+    /// `copies` fences this rank's registered readers and writers; it drains
+    /// before the staging allocation is dropped.
+    pub unsafe fn reset_slot(&self,copies:&PrefixCopies<'_>,seq:usize) -> Result<()> {
+        let span = self.plan.staging_slot(seq)?;
+        let slot = view(self.staging.buffer,span.start,span.len())?;
+        copies.ordered(0, |stream| {
+            // SAFETY: the rank's prefix copy stream fences all registered
+            // arithmetic readers and the requested slot lies inside staging.
+            unsafe { self.stream.device.library.cuda_zero_bytes_async(slot,slot.bytes,stream) }
+        })
+    }
+
+    /// Capture exact staged rows into the mark suffix, zeroing stale rows in
+    /// each layer, or restore the exact suffix into this request slot.
+    /// The caller enforces len==committed==state_len at capture.
+    ///
+    /// # Safety
+    /// `mark` is a live allocation on this rank until copies drains; the
+    /// copy stream fences all readers/writers of this mark and staging.
+    pub unsafe fn copy_mark(&self,copies:&PrefixCopies<'_>,seq:usize,mark:Buffer,base:usize,len:usize,capture:bool) -> Result<()> {
+        let layout = self.plan.mark();
+        let (offset,total) = layout.extend(base).context("Inkling BMS mark size overflow")?;
+        ensure!(offset == base && mark.bytes == total, "Inkling BMS mark base must be aligned and extent exact");
+        let range = self.plan.staging_slot(seq)?;
+        let slot = view(self.staging.buffer,range.start,range.len())?;
+        let segment = view(mark,offset,layout.bytes())?;
+        // SAFETY: the caller retains the mark until drain; staging lives in
+        // this owner. Both views are exact extents on the same cache rank.
+        unsafe { copy_open_page(copies,self.stream.device.library,0,layout,slot,segment,len,capture) }
+    }
+}
+
+/// Exact seal names for the rank geometry (including both TP2 suffixes).
+pub(crate) fn seal_program_names(mini: bool,parts:usize,layout:GqaBmsKvLayout) -> Result<[String;2]> {
+    cuteafd_ffi::inkling2::records::BmsGeometry::new(mini,parts,layout)?;
+    let prefix = if mini {"inkling2_mini"} else {"inkling2"};
+    Ok(seal_names(prefix,&format!("{}{}",layout.program_suffix(),if parts==2 {"_tp2"} else {""})))
+}
+
+/// BMS prefill launches cannot cross a resumed leading partial page. The
+/// family eventually consumes these call-relative spans in its shared waves.
+pub(crate) fn call_spans(start:usize,span:usize,unit_rows:usize) -> Result<Vec<Range<usize>>> {
+    let end = start.checked_add(span).context("Inkling BMS call end overflow")?;
+    ensure!(span > 0 && (64..=4096).contains(&unit_rows),"Inkling BMS prefill extent");
+    let mut units = Vec::new();
+    let mut first = start;
+    while first < end {
+        let last = prefill_unit_end(first,end,unit_rows)?;
+        units.push(first-start..last-start);
+        first = last;
+    }
+    Ok(units)
+}
+
+pub(crate) struct PrefillMember<'p> {
+    pub slot: usize,
+    pub pages: &'p [u32],
+    pub positions: Range<usize>,
+    pub call_end: usize,
+}
+
+pub(crate) struct PrefillLaunch {
+    pub staging_slots: Vec<i32>,
+    seals: PrefillSealer,
+}
+
+impl PrefillLaunch {
+    /// Members occupy contiguous packed launch rows in order. Each slot
+    /// contributes only one unit in a launch, so its persistent staging can
+    /// never be overwritten by another page ahead of its seal.
+    pub fn new(members:&[PrefillMember<'_>],slots:usize,capacity:usize,pool_pages:usize) -> Result<Self> {
+        let mut seen = BTreeSet::new();
+        let mut written_pages = BTreeSet::new();
+        let mut staging_slots = Vec::new();
+        let mut seals = PrefillSealer::default();
+        for member in members {
+            ensure!(member.slot < slots && seen.insert(member.slot),"Inkling BMS prefill repeats or exceeds request slots");
+            ensure!(!member.positions.is_empty(), "Inkling BMS prefill member has no rows");
+            for logical in member.positions.start/64..=(member.positions.end-1)/64 {
+                let page = *member.pages.get(logical).context("Inkling BMS prefill missing physical page")?;
+                ensure!((page as usize) < pool_pages && written_pages.insert(page),
+                    "Inkling BMS prefill writes an aliased/out-of-range page");
+            }
+            let slot = i32::try_from(member.slot)?;
+            let first = staging_slots.len();
+            let last = first.checked_add(member.positions.len()).context("Inkling BMS packed rows overflow")?;
+            ensure!(last <= capacity && last <= 4096,"Inkling BMS prefill packed extent");
+            // Shared member validation rejects a mid-page straddling unit
+            // and verifies every page to be sealed has a physical owner.
+            seals.member(slot,member.pages,64,member.positions.clone(),member.call_end,first)?;
+            staging_slots.extend(member.positions.clone().map(|p|
+                if prefill_stages(p,&member.positions,member.call_end) {slot} else {-1}));
+        }
+        ensure!(!staging_slots.is_empty(),"Inkling BMS prefill has no rows");
+        Ok(Self {staging_slots,seals})
+    }
+
+    /// Deliberate per-global-visit order, before the shared launch rows can
+    /// be overwritten by another visit. Both closures enqueue on the rank's
+    /// engine stream; the same sealer is used by commit.
+    pub fn global_layer(&self,layer:usize,sealer:&dyn BmsPageSealer,
+        writer:impl FnOnce()->Result<()>,attention:impl FnOnce()->Result<()>) -> Result<()> {
+        global_index(layer)?;
+        writer()?;
+        self.seals.before_attention(sealer,layer)?;
+        attention()?;
+        self.seals.after_attention(sealer,layer)
+    }
+}
+
+/// Decode/verify rows all stage, but cannot cross a 64-token page within a
+/// request. Acceptance must seal only completed committed pages.
+pub(crate) fn decode_staging_slots(members:&[(usize,Range<usize>)],slots:usize)->Result<Vec<i32>> {
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::new();
+    for (slot,positions) in members {
+        ensure!(*slot < slots && seen.insert(*slot) && !positions.is_empty()
+            && positions.start/64 == (positions.end-1)/64,
+            "Inkling BMS decode unit crosses a page or repeats a slot");
+        ensure!(result.len().checked_add(positions.len()).is_some_and(|r| r<=64),"Inkling BMS decode rows exceed 64");
+        result.extend(std::iter::repeat_n(i32::try_from(*slot)?,positions.len()));
+    }
+    ensure!(!result.is_empty(),"Inkling BMS decode has no rows");
+    Ok(result)
+}
+
+pub(crate) fn commit_list(slot:usize,pages:&[u32],before:usize,after:usize)->Result<Vec<BmsSeal>> {
+    ensure!(after >= before && (after == before || before/64 == (after-1)/64),
+        "Inkling BMS commit crosses a verify page");
+    commit_seals(i32::try_from(slot)?,pages,64,before,after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::bms_seal::{RecordingSealer,SealSite,FROM_STAGING};
+
+    #[test]
+    fn inkling_bms_rank_uses_shared_native_seal_names() -> Result<()> {
+        for (mini,parts) in [(false,1),(false,2),(true,1)] {
+            for layout in [GqaBmsKvLayout::I4m,GqaBmsKvLayout::I8I4m] {
+                let names = seal_program_names(mini,parts,layout)?;
+                let manifest: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../../../cuteafd-loader/tests/fixtures/inkling2_bms_records.json"))?;
+                for name in names {
+                    assert!(manifest["programs"].as_array().unwrap().iter().any(|e| e["name"] == name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inkling_bms_packed_prefill_and_commit_visit_order() -> Result<()> {
+        assert_eq!(call_spans(31,225,128)?,vec![0..33,33..161,161..225]);
+        let leading = PrefillLaunch::new(&[
+            PrefillMember {slot:1,pages:&[9,11],positions:31..64,call_end:128},
+            PrefillMember {slot:3,pages:&[12,13],positions:0..64,call_end:64},
+        ],4,256,97)?;
+        assert_eq!(leading.staging_slots, [vec![1;33],vec![3;64]].concat());
+        let sealer = RecordingSealer::default();
+        let order = std::cell::RefCell::new(Vec::new());
+        leading.global_layer(5,&sealer,||{order.borrow_mut().push("writer");Ok(())},||{
+            assert_eq!(sealer.launches.borrow().len(),1);
+            order.borrow_mut().push("attention");Ok(())
+        })?;
+        assert_eq!(*order.borrow(),vec!["writer","attention"]);
+        let launches = sealer.launches.borrow();
+        assert_eq!(launches[0].0,SealSite::PrefillBefore {layer:5});
+        assert_eq!((launches[0].1[0].unit,launches[0].1[0].start),(9,FROM_STAGING));
+        assert_eq!(launches[1].0,SealSite::PrefillAfter {layer:5});
+        assert_eq!((launches[1].1[0].unit,launches[1].1[0].start),(12,FROM_STAGING));
+        drop(launches);
+        let packed = PrefillLaunch::new(&[
+            PrefillMember {slot:1,pages:&[7],positions:0..17,call_end:17},
+            PrefillMember {slot:2,pages:&[15,16],positions:0..128,call_end:128},
+        ],4,256,97)?;
+        assert_eq!(packed.staging_slots,[vec![1;17],vec![-1;64],vec![2;64]].concat());
+        assert!(PrefillLaunch::new(&[
+            PrefillMember {slot:1,pages:&[7],positions:0..17,call_end:17},
+            PrefillMember {slot:2,pages:&[7],positions:0..64,call_end:64},
+        ],4,256,97).is_err());
+        assert!(PrefillLaunch::new(&[
+            PrefillMember {slot:1,pages:&[97],positions:0..17,call_end:17},
+        ],4,256,97).is_err());
+        let sealer = RecordingSealer::default();
+        packed.global_layer(47,&sealer,||Ok(()),||Ok(()))?;
+        assert_eq!(sealer.launches.borrow()[0].1[0].start,17);
+        assert_eq!(sealer.launches.borrow()[1].1[0].start,FROM_STAGING);
+        assert!(packed.global_layer(46,&sealer,||Ok(()),||Ok(())).is_err());
+        assert_eq!(decode_staging_slots(&[(0,61..64),(1,119..120)],4)?,vec![0,0,0,1]);
+        assert!(decode_staging_slots(&[(0,63..65)],4).is_err());
+        assert!(commit_list(0,&[9,11],63,63)?.is_empty());
+        let commit = commit_list(0,&[9,11],63,64)?;
+        assert_eq!((commit[0].unit,commit[0].start),(9,FROM_STAGING));
+        Ok(())
+    }
+}

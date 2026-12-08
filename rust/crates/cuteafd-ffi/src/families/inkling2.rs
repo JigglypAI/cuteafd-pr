@@ -5,6 +5,8 @@
 pub mod producers;
 #[path = "inkling2_records.rs"]
 pub mod records;
+#[path = "inkling2_bms.rs"]
+pub mod bms;
 use crate::{programs::{Program, ProgramSpec, Programs, Scalar}, CuteafdDeviceBuffer as Buffer};
 use anyhow::{ensure, Context, Result};
 use std::ffi::c_void;
