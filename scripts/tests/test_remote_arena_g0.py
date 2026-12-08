@@ -176,6 +176,7 @@ def test_dry_run_containerized_spark_commands_and_mock_plan(tmp_path: Path):
     assert ostrich_ssh[ostrich_ssh.index("-L") + 1] == "127.0.0.1:18760:127.0.0.1:18760"
     assert "ExitOnForwardFailure=yes" in ostrich_ssh
     assert "docker run --rm --name cuteafd-g0-sess42-r0" in ostrich_ssh[-1]
+    assert "--gpus all" in ostrich_ssh[-1]
     assert "--listen 127.0.0.1:18760" in ostrich_ssh[-1]
     assert "--device=/dev/infiniband" in ostrich_ssh[-1]
     assert "docker rm -f cuteafd-g0-sess42-r0" in plan.spark_cleanup_commands["ostrich"][-1]

@@ -382,6 +382,8 @@ def build_spark_ssh_command(
             "--rm",
             "--name",
             target.container_name,
+            "--gpus",
+            "all",
             "--network",
             "host",
             "--ipc",
