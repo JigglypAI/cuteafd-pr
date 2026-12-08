@@ -233,6 +233,22 @@ pub const fn prefix_mark_bytes(dspark: bool) -> u64 {
     40 * (128 * 528 + 8) + 4 * 4096 + if dspark { 3 * 128 * 528 } else { 0 }
 }
 
+fn map_dmabuf_alignment_error(
+    what: &'static str,
+    err: cuteafd_core::remote_arena::DmabufAlignmentError,
+) -> crate::placement::PlacementError {
+    use cuteafd_core::remote_arena::DmabufAlignmentError;
+    match err {
+        DmabufAlignmentError::Overflow => crate::placement::PlacementError::Overflow(what),
+        source @ (DmabufAlignmentError::ZeroLength
+        | DmabufAlignmentError::NullPointer
+        | DmabufAlignmentError::InvalidPageSize { .. }
+        | DmabufAlignmentError::InsufficientSlack { .. }) => {
+            crate::placement::PlacementError::DmabufAlignment { what, source }
+        }
+    }
+}
+
 /// Physical dma-buf exportable dSpark draft-mark arena bytes for `slots` slots.
 /// Shared by offline layout (`plan/layout/v41.rs`), `prefix_arena_bytes`, and daemon admission.
 pub fn draft_prefix_arena_bytes(slots: u64) -> Result<u64, crate::placement::PlacementError> {
@@ -249,12 +265,7 @@ pub fn draft_prefix_arena_bytes(slots: u64) -> Result<u64, crate::placement::Pla
         cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
     )
     .map(|bytes| bytes as u64)
-    .map_err(|err| match err {
-        cuteafd_core::remote_arena::DmabufAlignmentError::Overflow => {
-            crate::placement::PlacementError::Overflow("V4.1 draft prefix mark arena dma-buf")
-        }
-        _ => crate::placement::PlacementError::Inventory("V4.1 draft prefix mark arena dma-buf"),
-    })
+    .map_err(|err| map_dmabuf_alignment_error("V4.1 draft prefix mark arena dma-buf", err))
 }
 
 pub fn prefix_arena_bytes(slots: u64, dspark: bool, ranks: usize) -> Result<Vec<u64>, crate::placement::PlacementError> {
@@ -277,12 +288,7 @@ pub fn prefix_arena_bytes(slots: u64, dspark: bool, ranks: usize) -> Result<Vec<
         target_usize,
         cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN,
     )
-    .map_err(|err| match err {
-        cuteafd_core::remote_arena::DmabufAlignmentError::Overflow => {
-            crate::placement::PlacementError::Overflow("V4.1 target prefix mark arena dma-buf")
-        }
-        _ => crate::placement::PlacementError::Inventory("V4.1 target prefix mark arena dma-buf"),
-    })? as u64;
+    .map_err(|err| map_dmabuf_alignment_error("V4.1 target prefix mark arena dma-buf", err))? as u64;
     if dspark {
         let draft = draft_prefix_arena_bytes(slots)?;
         bytes[ranks - 1] = bytes[ranks - 1]
@@ -461,6 +467,27 @@ mod tests {
         assert!(prefix_bytes(u64::MAX, true, 2).is_err());
         assert!(draft_prefix_arena_bytes(u64::MAX).is_err());
         assert!(prefix_arena_bytes(1, false, 0).is_err());
+        // Non-overflow DmabufAlignmentError variants preserve their exact cause and source error.
+        let invalid_page = map_dmabuf_alignment_error(
+            "V4.1 draft prefix mark arena dma-buf",
+            cuteafd_core::remote_arena::DmabufAlignmentError::InvalidPageSize { page_bytes: 2048 },
+        );
+        assert_eq!(
+            invalid_page,
+            crate::placement::PlacementError::DmabufAlignment {
+                what: "V4.1 draft prefix mark arena dma-buf",
+                source: cuteafd_core::remote_arena::DmabufAlignmentError::InvalidPageSize { page_bytes: 2048 },
+            }
+        );
+        assert!(invalid_page.to_string().contains("2048"));
+        assert!(std::error::Error::source(&invalid_page).is_some());
+        assert_eq!(
+            map_dmabuf_alignment_error(
+                "V4.1 target prefix mark arena dma-buf",
+                cuteafd_core::remote_arena::DmabufAlignmentError::Overflow,
+            ),
+            crate::placement::PlacementError::Overflow("V4.1 target prefix mark arena dma-buf")
+        );
         assert_eq!(dspark_cache_bytes(16, 4096), 15_831_552);
     }
 

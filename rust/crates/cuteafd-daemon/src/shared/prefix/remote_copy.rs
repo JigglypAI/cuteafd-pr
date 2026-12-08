@@ -41,16 +41,11 @@ pub(crate) const MAX_RELEASE_BARRIER_TIMEOUT: Duration = Duration::from_secs(60)
 
 /// Validates the coordinator host's kernel page size against [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB).
 ///
-/// GPUDirect dma-buf exports (`Allocation::dmabuf_exportable` / `validate_dmabuf_export_buffer`)
-/// execute exclusively on the RTX coordinator side — Spark workers back their RemoteArenas with
-/// `ThpHostArena`, which handles any power-of-two base page size `<= 2 MiB`.
-///
-/// Verified `getconf PAGESIZE == 4096` across both x86_64 RTX coordinators (`raptor`, `maxq`) and
-/// aarch64 GB10 Spark hosts (`kakapo`, `cassowary`, `rhea`, `moa`). For any host kernel with
-/// `page <= 4096`, alignment is pinned to [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB) to match loader
-/// admission and planner budgets byte-for-byte. Hosts with `page > 4096` (e.g. 16K/64K ARM
-/// kernels) fail closed with an explicit diagnostic rather than silently diverging from the
-/// planner's 4 KiB `REMOTE_ARENA_DMABUF_ALIGN` budget.
+/// For any power-of-two host kernel page size `<= 4 KiB`, coordinator GPUDirect dma-buf export
+/// alignment is pinned to [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB) to match loader admission and
+/// planner budgets byte-for-byte. Kernels with `page > 4 KiB` (or non-power-of-two/invalid
+/// values) fail closed so physical dma-buf allocations can never silently diverge from the
+/// planner's 4 KiB budget.
 fn validate_dmabuf_host_page_size(host_page: isize) -> Result<usize> {
     ensure!(
         host_page > 0,
@@ -59,19 +54,17 @@ fn validate_dmabuf_host_page_size(host_page: isize) -> Result<usize> {
     let page = host_page as usize;
     ensure!(
         page.is_power_of_two() && page <= REMOTE_ARENA_DMABUF_ALIGN,
-        "host page size {page} B exceeds pinned REMOTE_ARENA_DMABUF_ALIGN ({REMOTE_ARENA_DMABUF_ALIGN} B); \
+        "host page size {page} B is incompatible with pinned REMOTE_ARENA_DMABUF_ALIGN ({REMOTE_ARENA_DMABUF_ALIGN} B); \
          planner and loader admission budgets assume a <=4 KiB coordinator host page size for GPUDirect \
-         dma-buf exports (verified 4096 B on x86_64 RTX coordinators and aarch64 GB10 Spark hosts); \
-         supporting >4 KiB coordinator kernels requires threading host page size into planner admission"
+         dma-buf exports; supporting >4 KiB coordinator kernels requires threading host page size into planner admission"
     );
     Ok(REMOTE_ARENA_DMABUF_ALIGN)
 }
 
-/// Pinned host-page alignment enforced for coordinator GPUDirect dma-buf device exports
-/// (`native.cc:4714-4720`). Pins to [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB) on all `<=4 KiB`
-/// coordinator kernels (verified 4096 B on `raptor`, `maxq`, and GB10 Spark hosts `kakapo` /
-/// `cassowary` / `rhea` / `moa`) and fails closed if a coordinator runs a `>4 KiB` kernel so
-/// planner budgets and physical dma-buf receipts can never silently diverge.
+/// Pinned host-page alignment enforced for coordinator GPUDirect dma-buf device exports.
+///
+/// Pins to [`REMOTE_ARENA_DMABUF_ALIGN`] (4 KiB) on all `<=4 KiB` coordinator kernels and fails
+/// closed on `>4 KiB` kernels so planner budgets and physical dma-buf receipts never diverge.
 pub(crate) fn dmabuf_export_align() -> Result<usize> {
     // SAFETY: `sysconf(_SC_PAGESIZE)` has no safety preconditions.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as isize;

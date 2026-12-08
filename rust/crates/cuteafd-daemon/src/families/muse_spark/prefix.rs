@@ -97,15 +97,15 @@ impl<'r, 'a> MusePrefix<'r, 'a> {
     }
 
     /// Physical raw device allocation bytes for one rank's `Allocation::dmabuf_exportable` mark
-    /// arena on this coordinator host (`dmabuf_overalloc_bytes(arena_logical_bytes, align)`).
+    /// arena on a `<= 4 KiB`-page coordinator host (delegates to the same
+    /// `shared::memory::dmabuf_raw_bytes` helper used by `Allocation::dmabuf_exportable`).
     #[cfg(test)]
     pub(crate) fn arena_physical_bytes(slots: usize, mark: usize) -> Result<usize> {
         if slots == 0 {
             return Ok(0);
         }
         let logical = Self::arena_logical_bytes(slots, mark)?;
-        let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
-        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical, align)
+        crate::shared::memory::dmabuf_raw_bytes(logical)
             .context("Muse mark arena dma-buf size overflow")
     }
 
@@ -351,8 +351,12 @@ mod tests {
     }
 
     /// Each rank's logical mark matches `total_mark_bytes / ranks`, and `MusePrefix`'s
-    /// dma-buf exportable mark arena sizing matches loader admission's `mark_arena_bytes`
+    /// dma-buf exportable mark arena sizing (`shared::memory::dmabuf_raw_bytes`, called directly
+    /// by `Allocation::dmabuf_exportable`) matches loader admission's `mark_arena_bytes`
     /// byte-for-byte (including zero slots, tiny `< 256` B floor, and overflow refusal).
+    ///
+    /// Requires a `<= 4 KiB`-page coordinator host (`dmabuf_export_align` fails closed on `> 4 KiB`
+    /// kernels).
     #[test]
     fn mark_arena_equals_the_charge() -> anyhow::Result<()> {
         use cuteafd_loader::families::muse_spark::{cache::{MuseCacheLayout, MuseStateLayout}, MuseSparkConfig};

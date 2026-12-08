@@ -150,8 +150,7 @@ impl<'a> Arenas<'a> {
         let logical = slots
             .checked_mul(super::speculative::DRAFT_MARK_BYTES)
             .context("V4.1 draft mark size overflow")?;
-        let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
-        cuteafd_core::remote_arena::dmabuf_overalloc_bytes(logical, align)
+        crate::shared::memory::dmabuf_raw_bytes(logical)
             .context("V4.1 draft mark dma-buf size overflow")
     }
     pub fn device_bytes(slots: usize, draft: bool) -> Result<usize> {
@@ -161,8 +160,7 @@ impl<'a> Arenas<'a> {
         let target_logical = slots
             .checked_mul(BackboneMark::BYTES)
             .context("V4.1 target mark size overflow")?;
-        let align = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
-        let target = cuteafd_core::remote_arena::dmabuf_overalloc_bytes(target_logical, align)
+        let target = crate::shared::memory::dmabuf_raw_bytes(target_logical)
             .context("V4.1 target mark dma-buf size overflow")?;
         let draft_bytes = if draft { Self::draft_mark_bytes(slots)? } else { 0 };
         target.checked_add(draft_bytes).context("V4.1 prefix arena size overflow")

@@ -40,12 +40,17 @@ static THP_ADMISSION_LOCK: Mutex<()> = Mutex::new(());
 /// and re-registration). Disjoint from `/proc/self/status` `VmPin + VmLck`.
 static UNREGISTERED_THP_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Total bytes of in-progress [`ThpHostArena`] allocations that have passed admission under
-/// `THP_ADMISSION_LOCK` and have not yet completed base-page fault-in. Subtracted from live
-/// `/proc/meminfo` headroom (`admissible_bytes` and `commit_available_bytes`) so concurrent
-/// allocations cannot double-spend uncommitted RAM before fault-in completes. Released
-/// immediately after fault-in (before `MADV_COLLAPSE` / `smaps` verification), once the kernel
-/// already reflects the faulted pages in `/proc/meminfo`.
+/// Total bytes of in-progress [`ThpHostArena`] memory headroom reserved after admission under
+/// `THP_ADMISSION_LOCK`:
+/// - Pre-fault arena bytes (`bytes`), released immediately after base-page fault-in completes
+///   (once `/proc/meminfo`'s `MemAvailable` and `MemFree` reflect the resident pages;
+///   `Committed_AS` is charged earlier at `mprotect` RW mapping setup).
+/// - Collapse scratch bytes (`REMOTE_ARENA_THP_BYTES`, 2 MiB), retained until `MADV_COLLAPSE`
+///   completes (or initial `smaps` proves no collapse is needed) so concurrent admissions cannot
+///   consume the compaction headroom budgeted by `check_thp_admission_locked`.
+///
+/// Subtracted from live `/proc/meminfo` headroom (`admissible_bytes` and `commit_available_bytes`)
+/// so concurrent allocations cannot double-spend uncommitted RAM or collapse scratch.
 static IN_FLIGHT_THP_RESERVATION_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn thp_admission_lock() -> MutexGuard<'static, ()> {
@@ -116,18 +121,19 @@ impl Drop for UnregisteredReservationGuard {
     }
 }
 
-/// RAII guard for bytes reserved in `IN_FLIGHT_THP_RESERVATION_BYTES` across the pre-fault
-/// window (`mmap`, `mprotect`, `madvise`, and base-page fault-in). Explicitly dropped right after
-/// fault-in completes (before `MADV_COLLAPSE` / `smaps` verification) once `/proc/meminfo`
-/// accounts for the resident pages, and automatically released on any early pre-fault error.
+/// RAII guard for one slice of `IN_FLIGHT_THP_RESERVATION_BYTES` (either the pre-fault arena
+/// reservation dropped right after base-page fault-in, or the 2 MiB `collapse_scratch_bytes`
+/// reservation dropped right after `MADV_COLLAPSE` / initial-THP `smaps` certification).
+/// Automatically released on any early error or unwind.
 struct InFlightReservationGuard {
     bytes: u64,
+    context: &'static str,
 }
 
 impl Drop for InFlightReservationGuard {
     fn drop(&mut self) {
         let _admission_guard = thp_admission_lock();
-        sub_in_flight_thp_bytes(self.bytes, "ThpHostArena::allocate in-flight release");
+        sub_in_flight_thp_bytes(self.bytes, self.context);
     }
 }
 
@@ -137,8 +143,9 @@ pub fn unregistered_thp_bytes() -> u64 {
     UNREGISTERED_THP_BYTES.load(Ordering::Acquire)
 }
 
-/// Returns the current byte total of in-progress [`ThpHostArena`] allocations in the pre-fault
-/// window (admitted, awaiting base-page fault-in completion).
+/// Returns the current byte total reserved in `IN_FLIGHT_THP_RESERVATION_BYTES` across
+/// in-progress [`ThpHostArena`] allocations (pre-fault arena bytes plus active 2 MiB collapse
+/// scratch).
 pub fn in_flight_thp_reservation_bytes() -> u64 {
     IN_FLIGHT_THP_RESERVATION_BYTES.load(Ordering::Acquire)
 }
@@ -830,18 +837,19 @@ impl ThpHostArena {
 
     /// Allocates a strict 2 MiB THP host arena with an explicit `memory_ledger::Tag` and
     /// injectable [`ThpSystem`] probe. Checks admission and reserves both `UNREGISTERED_THP_BYTES`
-    /// and `IN_FLIGHT_THP_RESERVATION_BYTES` under [`THP_ADMISSION_LOCK`], releases the lock
-    /// across slow `mmap`/fault-in/`MADV_COLLAPSE`/`smaps` work, releases the pre-fault
-    /// `IN_FLIGHT_THP_RESERVATION_BYTES` reservation immediately after fault-in (before
-    /// `MADV_COLLAPSE`/`smaps` verification so already-resident pages are not double-counted
-    /// against `/proc/meminfo`), and rolls back cleanly on any failure.
+    /// and `IN_FLIGHT_THP_RESERVATION_BYTES` (`bytes` + `collapse_scratch_bytes`) under
+    /// [`THP_ADMISSION_LOCK`], releases the lock across slow `mmap`/fault-in/`MADV_COLLAPSE`/
+    /// `smaps` work, releases the arena pre-fault reservation right after fault-in (so already-
+    /// resident pages are not double-counted against `/proc/meminfo`), retains the 2 MiB collapse
+    /// scratch reservation until `MADV_COLLAPSE` finishes (or initial `smaps` confirms 100% 2 MiB
+    /// PMDs), and rolls back cleanly on any failure.
     #[track_caller]
     pub fn allocate_with_system(
         tag: Tag,
         bytes: usize,
         sys: &dyn ThpSystem,
     ) -> Result<Self, ThpArenaError> {
-        Self::allocate_with_system_inner(tag, bytes, sys, || {})
+        Self::allocate_with_system_inner(tag, bytes, sys, || {}, || {})
     }
 
     #[track_caller]
@@ -850,12 +858,17 @@ impl ThpHostArena {
         bytes: usize,
         sys: &dyn ThpSystem,
         before_fault_in: impl FnOnce(),
+        after_fault_in: impl FnOnce(),
     ) -> Result<Self, ThpArenaError> {
-        let (admission, reservation_guard, in_flight_guard) = {
+        let (admission, reservation_guard, arena_in_flight_guard, collapse_scratch_guard) = {
             let _admission_guard = thp_admission_lock();
             let admission = check_thp_admission_locked(bytes, sys)?;
+            let collapse_scratch = admission.collapse_scratch_bytes;
             UNREGISTERED_THP_BYTES.fetch_add(bytes as u64, Ordering::AcqRel);
-            IN_FLIGHT_THP_RESERVATION_BYTES.fetch_add(bytes as u64, Ordering::AcqRel);
+            IN_FLIGHT_THP_RESERVATION_BYTES.fetch_add(
+                (bytes as u64).saturating_add(collapse_scratch),
+                Ordering::AcqRel,
+            );
             (
                 admission,
                 UnregisteredReservationGuard {
@@ -864,6 +877,11 @@ impl ThpHostArena {
                 },
                 InFlightReservationGuard {
                     bytes: bytes as u64,
+                    context: "ThpHostArena::allocate pre-fault arena release",
+                },
+                InFlightReservationGuard {
+                    bytes: collapse_scratch,
+                    context: "ThpHostArena::allocate collapse scratch release",
                 },
             )
         };
@@ -945,11 +963,15 @@ impl ThpHostArena {
             offset += base_page;
         }
 
-        // All base pages are now resident and accounted by the kernel in `/proc/meminfo`
-        // (`MemAvailable`, `MemFree`, `Committed_AS`). Release the pre-fault in-flight reservation
-        // before `MADV_COLLAPSE` and `smaps` verification so concurrent allocations do not
-        // double-count already-faulted pages against `/proc/meminfo`.
-        drop(in_flight_guard);
+        after_fault_in();
+
+        // All base pages are now resident and reflected in `/proc/meminfo`'s `MemAvailable` and
+        // `MemFree` (`Committed_AS` was already charged at `mprotect` RW mapping setup). Release
+        // the arena's pre-fault reservation now so concurrent allocations do not double-count
+        // already-faulted pages against `/proc/meminfo`, while keeping `collapse_scratch_guard`
+        // (2 MiB) reserved until `MADV_COLLAPSE` completes (or initial `smaps` proves no collapse
+        // is needed) so concurrent admissions cannot consume our compaction headroom.
+        drop(arena_in_flight_guard);
 
         // Certify 100% 2 MiB THP backing via /proc/self/smaps. If MADV_HUGEPAGE fault-in
         // already produced 100% 2 MiB PMDs we avoid redundant compaction; otherwise invoke
@@ -958,10 +980,14 @@ impl ThpHostArena {
             .read_self_smaps_for(inner_addr, bytes)
             .and_then(|text| verify_smaps_thp(&text, inner_addr, bytes))
         {
-            Ok(check) => check,
+            Ok(check) => {
+                drop(collapse_scratch_guard);
+                check
+            }
             Err(_) => {
                 // SAFETY: `[data_ptr, data_ptr + bytes)` is a live 2 MiB-aligned RW anonymous VMA.
                 unsafe { sys.collapse_huge_pages(data_ptr, bytes)? };
+                drop(collapse_scratch_guard);
                 let smaps_text = sys.read_self_smaps_for(inner_addr, bytes)?;
                 verify_smaps_thp(&smaps_text, inner_addr, bytes)?
             }
@@ -1553,15 +1579,14 @@ Committed_AS:    10000000 kB\n"
                     &notifying,
                 )
             });
-            while !entered_smaps.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            // While slow allocation is inside smaps_delay (post-fault-in), both unregistered
-            // reservations are visible (2 * thp), while the pre-fault in-flight reservation has
-            // already been released (0) so `/proc/meminfo` is not double-counted, and
+            wait_for_worker_flag(&entered_smaps, &handle, "slow_alloc.entered_smaps");
+            // While slow allocation is inside initial smaps_delay (post-fault-in, prior to
+            // confirming whether MADV_COLLAPSE is needed), both unregistered reservations are
+            // visible (2 * thp), the pre-fault arena reservation has already been released,
+            // only the 2 MiB collapse scratch reservation remains (`thp`), and
             // `set_mr_registered` + `drop` complete without blocking behind the 80 ms smaps check.
             assert_eq!(unregistered_thp_bytes(), 2 * thp);
-            assert_eq!(in_flight_thp_reservation_bytes(), 0);
+            assert_eq!(in_flight_thp_reservation_bytes(), thp);
             let t0 = std::time::Instant::now();
             existing.set_mr_registered(true);
             existing.set_mr_registered(false);
@@ -1593,14 +1618,54 @@ Committed_AS:    10000000 kB\n"
         assert_eq!(in_flight_thp_reservation_bytes(), 0);
     }
 
+    /// RAII drop guard ensuring a test release flag is always set on scope exit or panic unwind,
+    /// so `std::thread::scope` can never hang joining a paused worker thread.
+    struct ReleaseOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn wait_for_flag(flag: &std::sync::atomic::AtomicBool, label: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !flag.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for `{label}`"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn wait_for_worker_flag<T>(
+        flag: &std::sync::atomic::AtomicBool,
+        handle: &std::thread::ScopedJoinHandle<'_, T>,
+        label: &str,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !flag.load(Ordering::Acquire) {
+            if handle.is_finished() && !flag.load(Ordering::Acquire) {
+                panic!("worker thread exited before setting `{label}`");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for `{label}`"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn concurrent_thp_allocations_cannot_double_spend_mem_available_or_commit_limit() {
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
 
         let _ledger = memory_ledger::test_guard();
         assert_eq!(unregistered_thp_bytes(), 0);
         assert_eq!(in_flight_thp_reservation_bytes(), 0);
         let thp = REMOTE_ARENA_THP_BYTES as u64;
+        let thp_kib = thp / 1024;
 
         // Case A: Pre-fault concurrency against MemAvailable — headroom fits exactly ONE 2 MiB
         // arena (+ 2 MiB collapse scratch + 80 KiB zone watermarks + 8 KiB metadata = 4,184 KiB),
@@ -1626,16 +1691,16 @@ Committed_AS:    10000000 kB\n"
                         &sys,
                         || {
                             entered_prefault.store(true, Ordering::Release);
-                            while !release_prefault.load(Ordering::Acquire) {
-                                std::thread::yield_now();
-                            }
+                            wait_for_flag(&release_prefault, "case_a.release_prefault");
                         },
+                        || {},
                     )
                 });
-                while !entered_prefault.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
-                assert_eq!(in_flight_thp_reservation_bytes(), thp);
+                let _release_guard = ReleaseOnDrop(&release_prefault);
+                wait_for_worker_flag(&entered_prefault, &handle, "case_a.entered_prefault");
+                // Pre-fault in-flight reservation holds both arena bytes (`thp`) and 2 MiB
+                // collapse scratch (`thp`).
+                assert_eq!(in_flight_thp_reservation_bytes(), 2 * thp);
                 assert_eq!(unregistered_thp_bytes(), thp);
                 let second = ThpHostArena::allocate_with_system(
                     RemoteArenaOwner::Kv.tag(),
@@ -1681,16 +1746,14 @@ Committed_AS:    10000000 kB\n"
                         &sys,
                         || {
                             entered_prefault.store(true, Ordering::Release);
-                            while !release_prefault.load(Ordering::Acquire) {
-                                std::thread::yield_now();
-                            }
+                            wait_for_flag(&release_prefault, "case_b.release_prefault");
                         },
+                        || {},
                     )
                 });
-                while !entered_prefault.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
-                assert_eq!(in_flight_thp_reservation_bytes(), thp);
+                let _release_guard = ReleaseOnDrop(&release_prefault);
+                wait_for_worker_flag(&entered_prefault, &handle, "case_b.entered_prefault");
+                assert_eq!(in_flight_thp_reservation_bytes(), 2 * thp);
                 let second = ThpHostArena::allocate_with_system(
                     RemoteArenaOwner::Engram.tag(),
                     REMOTE_ARENA_THP_BYTES,
@@ -1716,30 +1779,80 @@ Committed_AS:    10000000 kB\n"
             assert_eq!(unregistered_thp_bytes(), 0);
         }
 
-        // Case C: Post-fault-in release BEFORE `allocate_with_system` returns — once fault-in
-        // finishes and execution enters `smaps` verification, `in_flight_thp_reservation_bytes()`
-        // has already dropped to 0 so already-resident pages are NOT double-counted against
-        // `/proc/meminfo` (a concurrent allocation seeing post-fault headroom for one more arena
-        // succeeds instead of hitting a false InsufficientHeadroom rejection).
+        // Case C: Two-stage release with dynamic `/proc/meminfo` accounting (`MemAvailable` drops
+        // and `Committed_AS` rises by `faulted_kib` once fault-in runs):
+        // 1) After fault-in completes and while `MADV_COLLAPSE` is in progress, the arena's own
+        //    2 MiB pre-fault reservation has dropped while the 2 MiB collapse scratch stays
+        //    reserved (`in_flight_thp_reservation_bytes() == thp`), blocking a concurrent
+        //    allocation from stealing collapse headroom (`4952 - 2048 = 2904 < 4184 KiB`).
+        // 2) Immediately after `MADV_COLLAPSE` completes — while thread 1 is still paused inside
+        //    post-collapse `smaps` verification before returning — `in_flight_thp_reservation_bytes()`
+        //    drops to 0. Thread 2 observes the post-fault dynamic `/proc/meminfo` (`MemAvailable =
+        //    4952 kB >= 4184 kB`, `CommitLimit - Committed_AS = 2048 kB >= 2048 kB`) and succeeds,
+        //    proving zero double-counting of thread 1's already-faulted pages.
         {
-            let mut sys = FakeThpSystem::synthetic_thp();
-            sys.meminfo = "\
-MemTotal:       196608000 kB\n\
-MemFree:             5000 kB\n\
-MemAvailable:        5000 kB\n\
-Inactive(file):         0 kB\n\
-CommitLimit:     98304000 kB\n\
-Committed_AS:    10000000 kB\n"
-                .into();
+            const INITIAL_MEM_AVAILABLE_KIB: u64 = 7000;
+            const INITIAL_COMMITTED_AS_KIB: u64 = 10_000_000;
+            const COMMIT_LIMIT_KIB: u64 = INITIAL_COMMITTED_AS_KIB + 4096;
 
-            let entered_smaps = AtomicBool::new(false);
-            let release_smaps = AtomicBool::new(false);
-            struct PausingSmapsSys<'a> {
+            let mut base_sys = FakeThpSystem::synthetic_thp();
+            base_sys.overcommit = 2;
+            let faulted_kib = AtomicU64::new(0);
+
+            struct DynamicMeminfoSys<'a> {
                 inner: &'a FakeThpSystem,
-                entered: &'a AtomicBool,
-                release: &'a AtomicBool,
+                faulted_kib: &'a AtomicU64,
             }
-            impl ThpSystem for PausingSmapsSys<'_> {
+            impl ThpSystem for DynamicMeminfoSys<'_> {
+                fn base_page_size(&self) -> Result<usize, ThpArenaError> { self.inner.base_page_size() }
+                fn read_thp_enabled(&self) -> Result<String, ThpArenaError> { self.inner.read_thp_enabled() }
+                fn read_hpage_pmd_size(&self) -> Result<u64, ThpArenaError> { self.inner.read_hpage_pmd_size() }
+                fn read_meminfo(&self) -> Result<String, ThpArenaError> {
+                    let faulted = self.faulted_kib.load(Ordering::Acquire);
+                    let avail = INITIAL_MEM_AVAILABLE_KIB.saturating_sub(faulted);
+                    let committed = INITIAL_COMMITTED_AS_KIB.saturating_add(faulted);
+                    Ok(format!(
+                        "MemTotal:       196608000 kB\n\
+                         MemFree:        {avail} kB\n\
+                         MemAvailable:   {avail} kB\n\
+                         Inactive(file): 0 kB\n\
+                         CommitLimit:    {COMMIT_LIMIT_KIB} kB\n\
+                         Committed_AS:   {committed} kB\n"
+                    ))
+                }
+                fn read_zoneinfo(&self) -> Result<String, ThpArenaError> { self.inner.read_zoneinfo() }
+                fn read_overcommit_memory(&self) -> Result<i32, ThpArenaError> { self.inner.read_overcommit_memory() }
+                fn memlock_limit_bytes(&self) -> Result<Option<u64>, ThpArenaError> { self.inner.memlock_limit_bytes() }
+                fn read_self_status(&self) -> Result<Option<String>, ThpArenaError> { self.inner.read_self_status() }
+                fn read_self_smaps(&self) -> Result<String, ThpArenaError> { self.inner.read_self_smaps() }
+                fn read_self_smaps_for(&self, start: usize, bytes: usize) -> Result<String, ThpArenaError> {
+                    self.inner.read_self_smaps_for(start, bytes)
+                }
+                unsafe fn collapse_huge_pages(&self, ptr: *mut c_void, bytes: usize) -> Result<(), ThpArenaError> {
+                    unsafe { self.inner.collapse_huge_pages(ptr, bytes) }
+                }
+            }
+
+            let dynamic_sys = DynamicMeminfoSys {
+                inner: &base_sys,
+                faulted_kib: &faulted_kib,
+            };
+
+            let entered_collapse = AtomicBool::new(false);
+            let release_collapse = AtomicBool::new(false);
+            let entered_post_collapse_smaps = AtomicBool::new(false);
+            let release_post_collapse_smaps = AtomicBool::new(false);
+            let smaps_calls = AtomicUsize::new(0);
+
+            struct PausingCollapseSmapsSys<'a> {
+                inner: &'a DynamicMeminfoSys<'a>,
+                smaps_calls: &'a AtomicUsize,
+                entered_collapse: &'a AtomicBool,
+                release_collapse: &'a AtomicBool,
+                entered_post_collapse_smaps: &'a AtomicBool,
+                release_post_collapse_smaps: &'a AtomicBool,
+            }
+            impl ThpSystem for PausingCollapseSmapsSys<'_> {
                 fn base_page_size(&self) -> Result<usize, ThpArenaError> { self.inner.base_page_size() }
                 fn read_thp_enabled(&self) -> Result<String, ThpArenaError> { self.inner.read_thp_enabled() }
                 fn read_hpage_pmd_size(&self) -> Result<u64, ThpArenaError> { self.inner.read_hpage_pmd_size() }
@@ -1750,50 +1863,116 @@ Committed_AS:    10000000 kB\n"
                 fn read_self_status(&self) -> Result<Option<String>, ThpArenaError> { self.inner.read_self_status() }
                 fn read_self_smaps(&self) -> Result<String, ThpArenaError> { self.inner.read_self_smaps() }
                 fn read_self_smaps_for(&self, start: usize, bytes: usize) -> Result<String, ThpArenaError> {
-                    self.entered.store(true, Ordering::Release);
-                    while !self.release.load(Ordering::Acquire) {
-                        std::thread::yield_now();
+                    let call = self.smaps_calls.fetch_add(1, Ordering::AcqRel);
+                    if call == 0 {
+                        // First smaps reports 4 KiB pages so the allocator must run MADV_COLLAPSE.
+                        let kib = bytes / 1024;
+                        return Ok(format!(
+                            "{start:x}-{:x} rw-p 00000000 00:00 0\n\
+                             Size:               {kib} kB\n\
+                             KernelPageSize:        4 kB\n\
+                             MMUPageSize:           4 kB\n\
+                             Rss:                {kib} kB\n\
+                             AnonHugePages:         0 kB\n\
+                             VmFlags: rd wr mr mw me ac sd hg\n",
+                            start + bytes
+                        ));
                     }
+                    // Second (post-collapse) smaps pauses before returning 100% 2 MiB THP.
+                    self.entered_post_collapse_smaps.store(true, Ordering::Release);
+                    wait_for_flag(
+                        self.release_post_collapse_smaps,
+                        "case_c.release_post_collapse_smaps",
+                    );
                     self.inner.read_self_smaps_for(start, bytes)
                 }
                 unsafe fn collapse_huge_pages(&self, ptr: *mut c_void, bytes: usize) -> Result<(), ThpArenaError> {
+                    self.entered_collapse.store(true, Ordering::Release);
+                    wait_for_flag(self.release_collapse, "case_c.release_collapse");
                     unsafe { self.inner.collapse_huge_pages(ptr, bytes) }
                 }
             }
-            let pausing = PausingSmapsSys {
-                inner: &sys,
-                entered: &entered_smaps,
-                release: &release_smaps,
+
+            let pausing = PausingCollapseSmapsSys {
+                inner: &dynamic_sys,
+                smaps_calls: &smaps_calls,
+                entered_collapse: &entered_collapse,
+                release_collapse: &release_collapse,
+                entered_post_collapse_smaps: &entered_post_collapse_smaps,
+                release_post_collapse_smaps: &release_post_collapse_smaps,
             };
 
             let (arena1, arena2) = std::thread::scope(|scope| {
                 let handle = scope.spawn(|| {
-                    ThpHostArena::allocate_with_system(
+                    ThpHostArena::allocate_with_system_inner(
                         RemoteArenaOwner::Kv.tag(),
                         REMOTE_ARENA_THP_BYTES,
                         &pausing,
+                        || {},
+                        || {
+                            faulted_kib.fetch_add(thp_kib, Ordering::AcqRel);
+                        },
                     )
                 });
-                while !entered_smaps.load(Ordering::Acquire) {
-                    std::thread::yield_now();
-                }
-                // Thread 1 has finished fault-in and is paused inside smaps verification before
-                // returning: in-flight pre-fault bytes MUST already be 0, while unregistered
-                // memlock bytes remain reserved (`thp`).
-                assert_eq!(in_flight_thp_reservation_bytes(), 0);
+                let _release_collapse_guard = ReleaseOnDrop(&release_collapse);
+                let _release_smaps_guard = ReleaseOnDrop(&release_post_collapse_smaps);
+
+                // Phase 1: Thread 1 has finished fault-in (dynamic meminfo now reflects
+                // MemAvailable = 4952 kB, Committed_AS = 10_002_048 kB) and is paused inside
+                // MADV_COLLAPSE: arena bytes are released while 2 MiB collapse scratch stays
+                // reserved (`thp`), blocking a concurrent allocation from consuming collapse RAM.
+                wait_for_worker_flag(&entered_collapse, &handle, "case_c.entered_collapse");
+                assert_eq!(faulted_kib.load(Ordering::Acquire), thp_kib);
+                assert_eq!(in_flight_thp_reservation_bytes(), thp);
                 assert_eq!(unregistered_thp_bytes(), thp);
-                // Thread 2 sees post-fault `/proc/meminfo` (5000 kB remaining -> fits 1 arena) and
-                // must NOT be falsely rejected by double-counting thread 1's already-faulted pages.
-                let arena2 = ThpHostArena::allocate_with_system(
+                let during_collapse = ThpHostArena::allocate_with_system(
                     RemoteArenaOwner::Engram.tag(),
                     REMOTE_ARENA_THP_BYTES,
-                    &sys,
+                    &dynamic_sys,
                 )
-                .expect("post-fault allocation must not double-count against /proc/meminfo");
-                release_smaps.store(true, Ordering::Release);
+                .err();
+                assert!(
+                    matches!(during_collapse, Some(ThpArenaError::InsufficientHeadroom { .. })),
+                    "2 MiB collapse scratch reservation must block concurrent admission during MADV_COLLAPSE, got {during_collapse:?}"
+                );
+
+                // Phase 2: Release MADV_COLLAPSE and pause inside post-collapse smaps verification
+                // (still before thread 1 returns): collapse scratch has dropped to 0, dynamic
+                // meminfo reflects thread 1's faulted 2 MiB (4952 kB MemAvailable, 2048 kB
+                // CommitLimit headroom), and thread 2 MUST succeed without double-counting.
+                release_collapse.store(true, Ordering::Release);
+                wait_for_worker_flag(
+                    &entered_post_collapse_smaps,
+                    &handle,
+                    "case_c.entered_post_collapse_smaps",
+                );
+                assert_eq!(in_flight_thp_reservation_bytes(), 0);
+                assert_eq!(unregistered_thp_bytes(), thp);
+                let arena2 = ThpHostArena::allocate_with_system_inner(
+                    RemoteArenaOwner::Engram.tag(),
+                    REMOTE_ARENA_THP_BYTES,
+                    &dynamic_sys,
+                    || {},
+                    || {
+                        faulted_kib.fetch_add(thp_kib, Ordering::AcqRel);
+                    },
+                )
+                .expect("post-fault/post-collapse allocation must not double-count against dynamic /proc/meminfo");
+                assert_eq!(
+                    arena2.admission().mem_available_bytes,
+                    (INITIAL_MEM_AVAILABLE_KIB - thp_kib) * 1024
+                );
+                assert_eq!(
+                    arena2.admission().admissible_bytes,
+                    (INITIAL_MEM_AVAILABLE_KIB - thp_kib) * 1024
+                );
+                assert_eq!(arena2.admission().commit_available_bytes, thp);
+
+                release_post_collapse_smaps.store(true, Ordering::Release);
                 let arena1 = handle.join().unwrap().unwrap();
                 (arena1, arena2)
             });
+            assert_eq!(smaps_calls.load(Ordering::Acquire), 2);
             assert_eq!(in_flight_thp_reservation_bytes(), 0);
             assert_eq!(unregistered_thp_bytes(), 2 * thp);
             drop(arena1);
@@ -1811,6 +1990,7 @@ Committed_AS:    10000000 kB\n"
                     REMOTE_ARENA_THP_BYTES,
                     &healthy,
                     || panic!("simulated pre-fault abort"),
+                    || {},
                 );
             }));
             assert!(panicked.is_err());

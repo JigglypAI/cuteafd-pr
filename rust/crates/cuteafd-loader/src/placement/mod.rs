@@ -823,6 +823,12 @@ pub enum PlacementError {
     MissingContextPrograms { family: &'static str, programs: String },
     #[error("placement arithmetic overflows: {0}")]
     Overflow(&'static str),
+    #[error("{what} dma-buf alignment failed: {source}")]
+    DmabufAlignment {
+        what: &'static str,
+        #[source]
+        source: cuteafd_core::remote_arena::DmabufAlignmentError,
+    },
 }
 
 impl From<PlacementError> for crate::serving_capacity::CacheGeometryError {
