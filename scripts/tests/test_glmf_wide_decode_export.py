@@ -1786,8 +1786,8 @@ def test_mimo_live_twins_are_default_and_sealed_exactly(exporter):
     from live_programs import mimo as live
     import live_programs
     assert "mimo" in live_programs.available_namespaces()
-    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4,step5,mimo,qwen4,qwen4moe}' in (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
-    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe" CACHE STRING' in (ROOT / "native/CMakeLists.txt").read_text()
+    assert 'CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f}' in (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    assert 'set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f" CACHE STRING' in (ROOT / "native/CMakeLists.txt").read_text()
     assert "--live-rows" not in (ROOT / "scripts/build/placement-jobs.json").read_text()
     text = json.dumps(json.loads((ROOT / "scripts/build/placement-sources.json").read_text()))
     assert text.count("python/tools/aot/live_programs/mimo.py") == text.count(

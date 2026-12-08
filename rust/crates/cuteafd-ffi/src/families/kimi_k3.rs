@@ -1563,7 +1563,7 @@ impl KimiBmsDenseContract {
                 || spec.pointers.iter().map(String::as_str).ne(ATTENTION.iter().copied().chain(["active_splits"])) {
                 return Err(KimiMlaError::Invalid("BMS dense partial name/pointers"));
             }
-            validate_partial_manifest(spec, begin, rows, layout)?;
+            validate_partial_manifest_with_live(spec, begin, rows, layout, false)?;
         } else if name.starts_with("kimik31_sparse_mla") {
             let heads = field("heads")?;
             let begin = if name.contains("_partial") { Some(field("head_begin")?) } else { None };
@@ -1572,7 +1572,7 @@ impl KimiBmsDenseContract {
             if !matches!(rows, 64 | 4096) || name != expected || field("row_chunk_size")? != 64 {
                 return Err(KimiMlaError::Invalid("BMS sparse name/capacity/chunk"));
             }
-            validate_sparse_manifest(spec, heads, rows, layout, begin)?;
+            validate_sparse_manifest_with_live(spec, heads, rows, layout, begin, false)?;
         } else if name.contains("mla_rank_norm_kv") || name.contains("mla_packed_rank_norm") {
             if rows != 4096 || field("max_rows")? != rows || field("kv_lora_rank")? != 512
                 || field("q_lora_rank")? != 1536 || field("staging_channels")? != 512

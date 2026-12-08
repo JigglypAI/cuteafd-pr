@@ -559,9 +559,15 @@ def test_kimik3_k8_shared_down_owned_unfused_edges_vs_fused_live_invariance(kimi
     fused_k8_py = b12x_root / "gemm" / "trellis_linear" / "_fused_k8.py"
     trellis_aot_py = b12x_root / "integration" / "cuteafd" / "trellis_linear.py"
 
+    fitq_py = b12x_root / "gemm" / "trellis_linear" / "_fitq.py"
+    fitq_scope = _exec_ast_symbols(
+        fitq_py,
+        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
+    )
     glmf_scope = _exec_ast_symbols(
         glmf_k8_py,
         names={"_GLMF_K8_SHAPES", "is_glmf_k8_mcg", "glmf_k8_route_thresholds"},
+        extra_scope=fitq_scope,
     )
     glmf_pkg = types.ModuleType("_kimi_contract_trellis")
     glmf_pkg.__path__ = []
@@ -588,11 +594,12 @@ def test_kimik3_k8_shared_down_owned_unfused_edges_vs_fused_live_invariance(kimi
             "decode_rows",
             "decode_route_thresholds",
         },
-        extra_scope={"__package__": "_kimi_contract_trellis"},
+        extra_scope={"__package__": "_kimi_contract_trellis", **fitq_scope},
     )
     trellis_scope = _exec_ast_symbols(
         trellis_aot_py,
         names={"ABI_VERSION", "CTAS_PER_SM", "geometry"},
+        extra_scope=fitq_scope,
     )
     fused_scope = _exec_ast_symbols(fused_k8_py, names={"FUSED_DECODE_MAX_ROWS"})
 
@@ -707,9 +714,15 @@ def test_kimik3_grouped_trellis_g4_live_contract_matches_pinned_sparkinfer(kimi_
     trellis_aot_py = b12x_root / "integration" / "cuteafd" / "trellis_linear.py"
     transform_aot_py = b12x_root / "integration" / "cuteafd" / "trellis_transform.py"
 
+    fitq_py = b12x_root / "gemm" / "trellis_linear" / "_fitq.py"
+    fitq_scope = _exec_ast_symbols(
+        fitq_py,
+        names={"FITQ_T4", "FITQ_T6", "FITQ_PLAIN8", "FITQ_BITS", "FITQ_CODEBOOKS", "is_fitq"},
+    )
     glmf_scope = _exec_ast_symbols(
         glmf_k8_py,
         names={"_GLMF_K8_SHAPES", "is_glmf_k8_mcg", "glmf_k8_route_thresholds"},
+        extra_scope=fitq_scope,
     )
     glmf_pkg = types.ModuleType("_kimi_g4_contract_trellis")
     glmf_pkg.__path__ = []
@@ -738,11 +751,12 @@ def test_kimik3_grouped_trellis_g4_live_contract_matches_pinned_sparkinfer(kimi_
             "decode_route_thresholds",
             "live_rows_unsupported",
         },
-        extra_scope={"__package__": "_kimi_g4_contract_trellis"},
+        extra_scope={"__package__": "_kimi_g4_contract_trellis", **fitq_scope},
     )
     trellis_scope = _exec_ast_symbols(
         trellis_aot_py,
         names={"ABI_VERSION", "CTAS_PER_SM", "geometry"},
+        extra_scope=fitq_scope,
     )
 
     assert native_scope["LIVE_DECODE_MAX_ROWS"] == 64

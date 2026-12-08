@@ -190,7 +190,7 @@ mod tests {
     fn ladder_is_the_shared_ladder_clamped_and_every_edge_is_a_rung() {
         use cuteafd_loader::serving_capacity::decode_graph_buckets::ZERO_WASTE_ROW_BUCKETS;
         assert_eq!(ladder(64), ZERO_WASTE_ROW_BUCKETS);
-        assert_eq!(ladder(cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS), [1, 4, 8, 16, 32, 48, 64]);
+        assert_eq!(ladder(cuteafd_loader::families::ergo::lane::MAX_DECODE_ROWS), [1, 4, 8, 16, 32, 48, 64, 96, 128]);
         assert_eq!(ladder(24), [1, 4, 8, 16, 24]);
         assert_eq!(ladder(1), [1]);
         for max_rows in 1..=64 {

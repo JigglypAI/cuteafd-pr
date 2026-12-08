@@ -2243,7 +2243,7 @@ GLMF_CONFIG = {"model_type": "glm5_next", "num_hidden_layers": 2, "mlp_layer_typ
 
 
 @pytest.mark.parametrize("family,config,subcmd,model", [
-    ("glm5_flash", SPLIT_CONFIGS["glm5_flash"], "cuteafd serve-glmf", "test/glmf"),
+    ("glm5_flash", GLMF_CONFIG, "cuteafd serve-glmf", "test/glmf"),
     ("glm5", {"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3},
      "cuteafd serve-glm", "test/glm5"),
     ("mistral_large4", {"architectures": ["MistralLarge4ForConditionalGeneration"], "model_type": "mistral_large4",

@@ -61,11 +61,6 @@ pub fn static_decode_capacity(rows: usize) -> Result<usize> {
     Ok(if rows <= 64 { 64 } else { 128 })
 }
 
-fn validate(spec: &ProgramSpec, k: usize, n: usize, output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
-    let capacity = capacity(spec.capacity_rows as usize)?;
-    validate_at_capacity(spec, k, n, capacity, output, schedule)
-}
-
 fn validate_at_capacity(spec: &ProgramSpec, k: usize, n: usize, capacity: usize,
     output: ProjectionOutput, schedule: ProjectionSchedule) -> Result<()> {
     let g = &spec.geometry;
